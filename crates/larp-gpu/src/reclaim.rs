@@ -18,6 +18,12 @@
 //! held. This module takes only the translation cache's mutex, which never
 //! takes `xmem`'s table (nor `SHADERS`, `QUEUE`, `DONE` or `making`), so the
 //! order is `xmem` -> translation cache and never the reverse.
+//!
+//! Only the Windows `VirtualAlloc`/`VirtualAlloc2` paths use this retry:
+//! they set `ERROR_COMMITMENT_LIMIT` in the thread's last-error. Rust's
+//! `alloc_zeroed` does not document or guarantee that, so `resource`'s own
+//! contiguous allocator deliberately does not retry (a stale last-error
+//! could evict translations for an unrelated OOM).
 
 use std::io::Error;
 

@@ -722,7 +722,7 @@ fn log_memory() {
         misses = cache.misses,
         evictions = cache.evictions,
         reloads = cache.reloads,
-        "shader translation cache"
+        "shader translation cache (entries and bytes include leased translations; leased ones may exceed the budget)"
     );
     tracing::debug!(
         "memory of textures: {} title textures have no host copy yet ({:.0} MB of title memory); \

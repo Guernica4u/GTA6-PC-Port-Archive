@@ -1135,15 +1135,13 @@ impl Memory {
             .filter(|&(size, _)| size > 0)
             .and_then(|(size, align)| Layout::from_size_align(size, align).ok())
             .ok_or(E_INVALIDARG)?;
-        let mut allocate = || {
-            // SAFETY: the size is non-zero.
-            let ptr = unsafe { alloc_zeroed(layout) };
-            NonNull::new(ptr).ok_or_else(std::io::Error::last_os_error)
-        };
-        // A large committed heap may fail for want of commit: let go of
-        // unleased translations and try exactly once more (`crate::reclaim`).
-        let retry = crate::retry_commit_limit(&mut allocate, || crate::reclaim_commit(info.size));
-        let ptr = retry.result.map_err(|_| E_OUTOFMEMORY)?;
+        // No commit-limit retry here: Rust's allocator does not reliably set
+        // the thread's last-error on failure, so `last_os_error` could name a
+        // stale `ERROR_COMMITMENT_LIMIT` and this would evict translations for
+        // an unrelated OOM. The retries are on the Windows `VirtualAlloc`
+        // paths in `xmem` (`crate::reclaim`), where last-error is reliable.
+        // SAFETY: the size is non-zero.
+        let ptr = NonNull::new(unsafe { alloc_zeroed(layout) }).ok_or(E_OUTOFMEMORY)?;
         // The big ones are named in the log: the memory line counts our own
         // allocations by size, and these are the title's memory given out
         // of ours (a heap it made through the device, a descriptor heap).

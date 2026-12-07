@@ -26,6 +26,13 @@
 //! removes after the lock is let go. The commit-failure path may call it
 //! while `larp-hle`'s `xmem` holds its physical-pages table; no path in this
 //! module takes that table, so there is no inversion.
+//!
+//! `get`, `insert`, budget eviction and [`reclaim_unleased`] all take that one
+//! mutex, so they cannot race each other's map or LRU. `get_or_make_in` lets
+//! the lock go while `make` runs; a reclaim in that window can let go other
+//! unleased entries but not the key being made (it is not inserted yet) nor
+//! any entry a [`Lease`] holds (`Arc::strong_count > 1`). The lease returned
+//! by `insert` makes the new entry un-evictable before the lock is released.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::Hash;
@@ -39,6 +46,9 @@ const DEFAULT_MB: u64 = 512;
 
 /// The most entries one insert looks at while it looks for room.
 const EVICT_SCAN: usize = 256;
+/// The most evicted keys remembered to count reloads. Past this the set is
+/// cleared: it is only a gauge, and must not grow for the run.
+const EVICTED_MOST: usize = 4096;
 
 /// What identifies a cached translation: its container's full BLAKE3, and
 /// whether it is the translation or the pixel program's quad mask variant.
@@ -101,11 +111,13 @@ impl<V> Deref for Lease<V> {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TranslationCacheStats {
     /// Translations kept (the base translation and the quad mask variant each
-    /// count once).
+    /// count once), leased ones included.
     pub entries: u64,
-    /// Their bytes: the host code of each, as `HostShader::dxil`.
+    /// Their bytes: the host code of each, as `HostShader::dxil`. Leased
+    /// entries are included and can take this past [`Self::capacity_bytes`],
+    /// which bounds only eviction of unleased entries.
     pub bytes: u64,
-    /// The budget; 0 keeps every translation for the run.
+    /// The budget for unleased entries; 0 keeps every translation for the run.
     pub capacity_bytes: u64,
     /// Requests that found a translation.
     pub hits: u64,
@@ -139,7 +151,8 @@ pub(crate) struct Cache<K, V> {
     capacity: u64,
     clock: u64,
     /// Keys whose entries were let go while unleased: a later insert of one
-    /// is a reload.
+    /// is a reload. Bounded to [`EVICTED_MOST`] (cleared when full), so this
+    /// gauge cannot grow for the run.
     evicted: HashSet<K>,
     hits: u64,
     misses: u64,
@@ -239,7 +252,7 @@ impl<K: Copy + Eq + Hash, V> Cache<K, V> {
             if let Some(entry) = self.remove(key) {
                 self.bytes = self.bytes.saturating_sub(entry.bytes);
                 self.evictions += 1;
-                self.evicted.insert(key);
+                self.note_evicted(key);
                 bytes += entry.bytes;
                 removed.push(entry.value);
             }
@@ -323,8 +336,15 @@ impl<K: Copy + Eq + Hash, V> Cache<K, V> {
             };
             self.bytes = self.bytes.saturating_sub(entry.bytes);
             self.evictions += 1;
-            self.evicted.insert(key);
+            self.note_evicted(key);
         }
+    }
+
+    fn note_evicted(&mut self, key: K) {
+        if self.evicted.len() >= EVICTED_MOST {
+            self.evicted.clear();
+        }
+        self.evicted.insert(key);
     }
 }
 
@@ -445,7 +465,27 @@ fn mb_from(value: Option<&str>) -> u64 {
     }
 }
 
-/// For `super::kept`: translations kept and their bytes.
+#[cfg(test)]
+pub(crate) fn put_for_test(key: Key, value: Arc<Translated>, bytes: u64) -> Lease<Translated> {
+    let mut cache = cache();
+    cache
+        .get_or_insert_with(|| Cache::new(capacity()))
+        .insert(key, value, bytes)
+}
+
+#[cfg(test)]
+pub(crate) fn contains_for_test(key: Key) -> bool {
+    cache().as_ref().is_some_and(|cache| cache.contains(key))
+}
+
+#[cfg(test)]
+pub(crate) fn remove_for_test(key: Key) -> bool {
+    let mut cache = cache();
+    cache.as_mut().and_then(|cache| cache.remove(key)).is_some()
+}
+
+/// For `super::kept`: translations kept and their bytes. Leased entries are
+/// included: the budget bounds eviction of unleased ones, not live use.
 pub(crate) fn resident() -> (u64, u64) {
     let cache = cache();
     cache.as_ref().map_or((0, 0), |cache| {
@@ -555,6 +595,31 @@ mod tests {
         assert_eq!(mb_from(Some("0")), 0);
         assert_eq!(mb_from(Some(" 128 ")), 128);
         assert_eq!(mb_from(Some("not a number")), DEFAULT_MB);
+    }
+
+    #[test]
+    fn insert_eviction_and_reclaim_keep_a_held_lease() {
+        let cache = Arc::new(Mutex::new(Cache::new(80)));
+        let lease = cache.lock().unwrap().insert(1u32, value(1, 40), 40);
+        let worker = {
+            let cache = Arc::clone(&cache);
+            std::thread::spawn(move || {
+                for n in 0..100u32 {
+                    let mut cache = cache.lock().unwrap();
+                    let key = 100 + n;
+                    let just_made = cache.insert(key, value((n % 255) as u8, 40), 40);
+                    drop(just_made);
+                    let (_, removed) = cache.reclaim_unleased(0);
+                    drop(removed);
+                }
+            })
+        };
+        worker.join().unwrap();
+        // Insertion, budget eviction and reclaim all took the same lock; the
+        // lease holder's value is still valid and still cached.
+        assert_eq!(lease.len(), 40);
+        assert!(lease.iter().all(|&b| b == 1));
+        assert!(cache.lock().unwrap().contains(1));
     }
 
     #[test]

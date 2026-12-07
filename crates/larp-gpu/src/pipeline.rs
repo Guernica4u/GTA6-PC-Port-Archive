@@ -20,7 +20,7 @@
 
 use std::collections::HashMap;
 use std::mem::offset_of;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::object::{self, E_INVALIDARG, HRESULT, Iid, Object, PIPELINE, Table, This, guid};
@@ -91,26 +91,35 @@ impl std::fmt::Debug for Shader {
     }
 }
 
+/// [`Shader::failed`] bit: its quad mask variant is none because the base
+/// translation is a replacement's. Set and warned of once, so later quad
+/// requests do not lease (or, after an eviction, remake) the base again.
+const QUAD_NONE: u8 = 1 << 2;
+
 /// Every container seen, by full content hash. Containers stay for the run in
 /// this slice; only translations are leased and bounded
-/// ([`translations`]).
+/// ([`translations`]). Lookup only: its counts are [`CONTAINERS`], so the
+/// memory line does not hold this lock over the whole table.
 static SHADERS: Mutex<Option<HashMap<[u8; 32], Arc<Shader>>>> = Mutex::new(None);
+
+/// Containers kept and their bytes. They never drop in this slice, so these
+/// are updated on insertion and read without the table's lock.
+static CONTAINERS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// What the shader table keeps in memory: containers and their bytes,
 /// translations kept and the bytes of their host code. Containers stay for
-/// the run; translations are bounded by `LARP_TRANSLATION_CACHE_MB`.
+/// the run; translations are bounded by `LARP_TRANSLATION_CACHE_MB`, but a
+/// translation a live host pipeline leases stays past that budget (it is
+/// included in these counts).
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 pub(crate) fn kept() -> [u64; 4] {
-    let shaders = SHADERS.lock().unwrap_or_else(|e| e.into_inner());
-    let (containers, container_bytes) = match shaders.as_ref() {
-        Some(shaders) => (
-            shaders.len() as u64,
-            shaders.values().map(|s| s.container.len() as u64).sum(),
-        ),
-        None => (0, 0),
-    };
     let (translations, translation_bytes) = translations::resident();
-    [containers, container_bytes, translations, translation_bytes]
+    [
+        CONTAINERS[0].load(Ordering::Relaxed),
+        CONTAINERS[1].load(Ordering::Relaxed),
+        translations,
+        translation_bytes,
+    ]
 }
 
 /// What the translation cache holds now and has done since the start.
@@ -137,6 +146,8 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
         .get_or_insert_with(HashMap::new)
         .entry(*full.as_bytes())
         .or_insert_with(|| {
+            CONTAINERS[0].fetch_add(1, Ordering::Relaxed);
+            CONTAINERS[1].fetch_add(bytes.len() as u64, Ordering::Relaxed);
             Arc::new(Shader {
                 stage,
                 hash: full.to_hex()[..16].to_owned(),
@@ -189,13 +200,21 @@ impl Shader {
         if self.stage != "pixel" || self.inline.is_some() {
             return None;
         }
+        // Decided once: the base replacement has no quad variant, and asking
+        // again must not lease or remake the base to find that out.
+        if self.failed.load(Ordering::Relaxed) & QUAD_NONE != 0 {
+            return None;
+        }
         let base = self.translated()?;
         if base.replaced {
-            tracing::warn!(
-                hash = %self.hash,
-                "quad mask variant: none for a replaced pixel program, its draws with a quad sample \
-                 mask are drawn whole"
-            );
+            let already = self.failed.fetch_or(QUAD_NONE, Ordering::Relaxed) & QUAD_NONE != 0;
+            if !already {
+                tracing::warn!(
+                    hash = %self.hash,
+                    "quad mask variant: none for a replaced pixel program, its draws with a quad sample \
+                     mask are drawn whole"
+                );
+            }
             return None;
         }
         drop(base);
@@ -1186,6 +1205,65 @@ pub(crate) fn live_quads_report() {
 #[cfg(test)]
 mod translation_tests {
     use super::*;
+
+    fn replaced_translation() -> Arc<Translated> {
+        Arc::new(Translated {
+            host: larp_shader::emit::HostShader {
+                stage: larp_shader::HwStage::Ps,
+                dxil: vec![1; 8],
+                user_data: Vec::new(),
+                samplers: Vec::new(),
+                static_samplers: Vec::new(),
+                root_cbvs: Vec::new(),
+                root_srvs: Vec::new(),
+                root_uavs: Vec::new(),
+                root_indexed_views: Vec::new(),
+                half_views: Vec::new(),
+                half_accesses: 0,
+                lds_meetings: [0; 2],
+                constant_reads: Vec::new(),
+                slot_views: Vec::new(),
+            },
+            used: Vec::new(),
+            stores: false,
+            stores_by_address: false,
+            stores_images: false,
+            threads: None,
+            replaced: true,
+        })
+    }
+
+    #[test]
+    fn a_replaced_base_decides_the_quad_variant_once() {
+        let key = TranslationKey {
+            shader: [0x5a; 32],
+            variant: Variant::Base,
+        };
+        drop(translations::put_for_test(key, replaced_translation(), 8));
+        let shader = Shader {
+            stage: "pixel",
+            hash: "5a5a5a5a5a5a5a5a".to_owned(),
+            key: [0x5a; 32],
+            container: Vec::new(),
+            making: [const { Mutex::new(()) }; 2],
+            failed: AtomicU8::new(0),
+            inline: None,
+        };
+        assert!(shader.quad_translated().is_none());
+        assert_ne!(shader.failed.load(Ordering::Relaxed) & QUAD_NONE, 0);
+        assert_eq!(
+            shader.failed.load(Ordering::Relaxed) & Variant::Base.bit(),
+            0,
+            "the base was reused, not made again"
+        );
+        assert!(translations::remove_for_test(key));
+        assert!(!translations::contains_for_test(key));
+        assert!(shader.quad_translated().is_none());
+        // A second lease or remake of the base would have failed on the empty
+        // container and set its failure bit; the memo must short-circuit it.
+        assert_eq!(shader.failed.load(Ordering::Relaxed) & Variant::Base.bit(), 0);
+        assert!(!translations::contains_for_test(key));
+    }
 
     #[test]
     fn a_failed_translation_is_not_tried_again() {
