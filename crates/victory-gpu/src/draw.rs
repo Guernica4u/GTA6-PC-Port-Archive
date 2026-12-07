@@ -2697,11 +2697,8 @@ impl State {
                 continue;
             }
             if crate::um::cpu_ask(table, u64::from(group.max_dword) * 4 + 32, "record table") {
-                if let Some(copy) = self.beside(list, table, group.max_dword / 8 + 1, &[]) {
-                    made.push((
-                        group.slot,
-                        self.scan(list, c, group, table, copy, false, compute),
-                    ));
+                if let Some(copy) = self.scan_copied(list, c, group, table, compute) {
+                    made.push((group.slot, copy));
                     continue;
                 }
                 crate::host::fail(format_args!(
@@ -2720,12 +2717,9 @@ impl State {
                 if self.heap_of(table).is_some_and(|h| {
                     h.index(table)
                         .is_some_and(|i| u64::from(i) + u64::from(n) <= u64::from(h.count()))
-                }) && let Some(copy) = self.beside(list, table, n, &[])
+                }) && let Some(copy) = self.scan_copied(list, c, group, table, compute)
                 {
-                    made.push((
-                        group.slot,
-                        self.scan(list, c, group, table, copy, false, compute),
-                    ));
+                    made.push((group.slot, copy));
                     continue;
                 }
                 once!(
@@ -2738,14 +2732,29 @@ impl State {
             crate::um::heat(table, bytes);
             made.push((
                 group.slot,
-                self.scan(list, c, group, table, direct as u32, true, compute),
+                self.scan::<false>(list, c, group, table, direct as u32, true, compute)
+                    .expect("direct table already has an offset"),
             ));
         }
         made
     }
 
+    fn scan_copied(
+        &mut self, list: &HostList, c: &'static crate::records::Canon,
+        group: &TableGroup, table: u64, compute: bool,
+    ) -> Option<u32> {
+        let eager = !group.uavs.is_empty();
+        #[cfg(test)]
+        let eager = eager || TEST_TABLE_EAGER.get();
+        if eager {
+            let offset = self.beside(list, table, group.max_dword / 8 + 1, &[])?;
+            return self.scan::<false>(list, c, group, table, offset, false, compute);
+        }
+        self.scan::<true>(list, c, group, table, 0, false, compute)
+    }
+
     #[allow(clippy::too_many_arguments)]
-    fn scan(
+    fn scan<const LAZY: bool>(
         &mut self,
         list: &HostList,
         c: &'static crate::records::Canon,
@@ -2754,7 +2763,7 @@ impl State {
         direct: u32,
         is_direct: bool,
         compute: bool,
-    ) -> u32 {
+    ) -> Option<u32> {
         use crate::records::{BUFFER, SLOT, UNCOVERED};
         let tested = TESTED_DEPTH.get();
         let key = (
@@ -2787,8 +2796,13 @@ impl State {
             if depth {
                 TESTED_DEPTH.set((tested.0, true));
             }
-            return offset;
+            return Some(offset);
         }
+        // A read-only scan hit returns the previous offset, not a fresh
+        // snapshot. Allocate and copy only when the scan actually needs it.
+        let direct = if LAZY {
+            self.beside(list, table, group.max_dword / 8 + 1, &[])?
+        } else { direct };
         let uav_only = hit.is_some();
         if !uav_only {
             self.counts[0] += 1;
@@ -2908,7 +2922,7 @@ impl State {
         }
         TESTED_DEPTH.set((tested.0, tested.1 || read_depth));
         if let Some((_, offset, _)) = hit {
-            return offset;
+            return Some(offset);
         }
         let offset = if uncovered.is_empty() {
             direct
@@ -2922,12 +2936,25 @@ impl State {
         {
             self.scanned.insert(key, (list.epoch(), offset, read_depth));
         }
-        offset
+        Some(offset)
     }
 
     fn beside(&mut self, list: &HostList, table: u64, n: u32, uncovered: &[u32]) -> Option<u32> {
         let bytes = n as usize * 32;
+        #[cfg(not(test))]
         let to = crate::records::aside(bytes)?;
+        #[cfg(test)]
+        let to = TEST_TABLE_ASIDE.with(|state| {
+            let mut state = state.borrow_mut();
+            if let Some((ptr, capacity, used, copies)) = state.as_mut() {
+                let end = used.checked_add(bytes)?;
+                if end > *capacity { return None; }
+                let at = *ptr + *used;
+                *used = end;
+                *copies += 1;
+                Some(at)
+            } else { crate::records::aside(bytes) }
+        })?;
         unsafe { std::ptr::copy_nonoverlapping(table as *const u8, to as *mut u8, bytes) };
         for &k in uncovered {
             let record = (to + k as usize * 32) as *mut [u32; 4];
@@ -6600,4 +6627,88 @@ fn builder_burst(nanos: u64) {
     }
     COUNT.fetch_add(1, Ordering::Relaxed);
     NANOS.fetch_add(nanos, Ordering::Relaxed);
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_TABLE_EAGER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    // Test-only mapped arena: same production copy, with no dependency on
+    // WARP exposing the title's fixed unified-memory address window.
+    static TEST_TABLE_ASIDE: std::cell::RefCell<Option<(usize,usize,usize,usize)>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+#[test]
+fn dr14_lazy_table_snapshot_real_recording() {
+    use std::{hint::black_box,time::Instant};
+    let host = crate::host::host().expect("WARP host");
+    let canon = crate::records::canon();
+    let space = u64::from(victory_shader::emit::RECORDS_SPACE);
+    let heap = crate::descriptor::canon_heap(1024).expect("title descriptor heap");
+    let table = heap.start;
+    assert!(table.checked_sub(space).is_none_or(|at| at+32768>0xE000_0000),
+        "fixture must exercise copied table route");
+    let buffer = crate::resource::test_buffer(65536);
+    assert!(!buffer.is_null());
+    let desc = [42,1,5768,0,0,0,16,0,0,0];
+    for slot in [0,1023] {
+        crate::descriptor::create_srv(std::ptr::null(),buffer,&desc,heap.handle(slot).unwrap());
+    }
+    let bytes = 1024*32;
+    let mut arena = vec![0u64; bytes*260/8];
+    let ptr = arena.as_mut_ptr() as usize;
+    assert!(ptr as u64 >= space);
+    let entries = [0,1023*8].map(|offset| UsedResource {
+        kind:ResourceType::Srv,root:RootType::Table,table_offset_dwords:offset,
+        lower_bound:0,stride:8,dwords:8,user_data:0,slot:0,
+    });
+    let plan=TablePlan::new(&entries,&[]);
+    let mut write_plan=TablePlan::new(&entries,&[]);
+    // Nonadmission control for copied groups with potential writes; keep
+    // real read-only views so the fixture never binds an incompatible UAV.
+    write_plan.groups[0].uavs.push(0);
+    let run=|candidate:bool,case:&str| {
+        TEST_TABLE_EAGER.set(!candidate);
+        TEST_TABLE_ASIDE.with(|s|*s.borrow_mut()=Some((ptr,arena.len()*8,0,0)));
+        let list=host.new_list().expect("list");
+        let mut state=State::default();
+        state.heaps=[std::ptr::from_ref(heap) as usize,0];
+        state.set_table(true,0,table);
+        let mut prior=None;
+        let began=Instant::now();
+        for n in 0..256 {
+            if case=="mutation" || case=="mixed" && n%16==0 {
+                list.changed_something();
+            }
+            let p=if case=="uav" {&write_plan} else {&plan};
+            let made=state.record_tables(&list,canon,p,true);
+            assert_eq!(made.len(),1);
+            let got=made.iter().next().unwrap().1;
+            if case=="warm" && n>0 { assert_eq!(prior,Some(got)); }
+            prior=Some(got);
+            black_box(got);
+        }
+        let ns=began.elapsed().as_nanos();
+        assert!(state.counts[1]>0,"production resource preparation did not activate");
+        let (_,_,used,copies)=TEST_TABLE_ASIDE.with(|s|s.borrow_mut().take().unwrap());
+        assert_eq!(used,copies*bytes);
+        let expected=if !candidate {256} else { match case { "warm"=>1,"mixed"=>16,_=>256 } };
+        assert_eq!(copies,expected);
+        let src=unsafe {std::slice::from_raw_parts(table as *const u8,bytes)};
+        for i in 0..copies {
+            let dst=unsafe {std::slice::from_raw_parts((ptr+i*bytes) as *const u8,bytes)};
+            assert_eq!(dst,src);
+        }
+        TEST_TABLE_EAGER.set(false);
+        (ns,copies)
+    };
+    for case in ["warm","mixed","mutation","uav"] {
+        for candidate in [false,true] {run(candidate,case);}
+        for block in 0..8 {
+            for candidate in if block%2==0 {[false,true,true,false]} else {[true,false,false,true]} {
+                let (ns,copies)=run(candidate,case);
+                println!("DR14_TABLE_SNAPSHOT case={case} block={block} candidate={candidate} ns={ns} copies={copies} bytes={}",copies*bytes);
+            }
+        }
+    }
 }
