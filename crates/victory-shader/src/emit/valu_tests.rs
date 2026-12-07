@@ -2879,3 +2879,78 @@ fn v_mul_legacy_f32_treats_denormals_as_zero() {
         );
     });
 }
+
+
+fn dr21_carry_bodies() -> [Vec<u32>; 7] {
+    let scalar = [sop2(0, 6, 0, 1), sop2(4, 7, 2, 3)];
+    let scalar_high = [scalar.as_slice(), &[vop1(1, 0, sgpr(7))]].concat();
+    let scalar_flag = [scalar.as_slice(), &[sop2(0xa, 7, 129, 128), vop1(1, 0, sgpr(7))]].concat();
+    let mut lo = vop3(0x30f, 5, vgpr(1), vgpr(2), 0);
+    lo[0] |= 6 << 8;
+    let mut hi = vop3(0x128, 0, vgpr(3), vgpr(4), sgpr(6));
+    hi[0] |= 7 << 8;
+    let vector_high = [lo, hi].concat();
+    let vector_flag = [lo, hi, vop3(0x101, 0, 128, 129, sgpr(7))].concat();
+    [
+        scalar_high, scalar_flag, vector_high, vector_flag,
+        vop3_mod(0x36d, 0, vgpr(1), vgpr(2), vgpr(3), 0, 0, 0, true).to_vec(),
+        vop3(0x126, 0, vgpr(1), vgpr(2), 0).to_vec(),
+        vop3(0x14a, 0, vgpr(1), vgpr(2), vgpr(3)).to_vec(),
+    ]
+}
+
+#[test]
+#[ignore = "actual WARP carry chain differential"]
+fn dr21_carry_exact() {
+    let edge = [0u32, 1, 0x7fff_ffff, 0x8000_0000, 0xffff_fffe, u32::MAX];
+    let mut inputs: Vec<[u32;4]> = (0..128u32).map(|i| {
+        let a = 0x9e37_79b9u32.wrapping_mul(i+1);
+        [a, a.rotate_left(i&31), !a, a.wrapping_add(i)]
+    }).collect();
+    for a in edge {
+        for b in edge {
+            inputs.push([a,b,a,b]);
+        }
+    }
+    let mut ran = 0;
+    for fast in [false,true] {
+        lower::TEST_NATIVE_CARRY.set(fast);
+        for (case,body) in dr21_carry_bodies().iter().enumerate() {
+            let shader=build_valu_cs(body);
+            run_cases_on(&shader,&inputs,&[("warp",true)],|_,_,inp,got| {
+                let low = u64::from(inp[0])+u64::from(inp[1]);
+                let high = u64::from(inp[2])+u64::from(inp[3])+(low>>32);
+                let want = match case {
+                    0|2 => high as u32,
+                    1|3 => (high>>32) as u32,
+                    4 => inp[0].saturating_add(inp[1]).saturating_add(inp[2]),
+                    5 => inp[0].wrapping_sub(inp[1]),
+                    _ => (inp[0]&inp[1])|(!inp[0]&inp[2]),
+                };
+                assert_eq!(got,want,"carry case={case} fast={fast} {inp:?}");
+                ran+=1;
+            });
+        }
+    }
+    lower::TEST_NATIVE_CARRY.set(true);
+    assert_eq!(ran,2296);
+    println!("DR21_CARRY_EXACT count={ran}");
+}
+
+#[test]
+#[ignore = "paired native carry compiler exports"]
+fn dr21_carry_export() {
+    let dir=std::path::PathBuf::from(std::env::var_os("VICTORY_DPP_EXPORT").unwrap());
+    std::fs::create_dir_all(&dir).unwrap();
+    for (case,body) in dr21_carry_bodies().iter().enumerate() {
+        for mode in [0,1] {
+            lower::TEST_NATIVE_CARRY.set(mode==1);
+            let shader=build_valu_cs(body);
+            let stem=dir.join(format!("dpp-quad-{case}-{mode}"));
+            std::fs::write(stem.with_extension("dxil"),&shader.dxil).unwrap();
+            std::fs::write(stem.with_extension("words"),shader.user_data_dwords().to_string()).unwrap();
+            println!("DR21_CARRY_EXPORT case={case} mode={mode}");
+        }
+    }
+    lower::TEST_NATIVE_CARRY.set(true);
+}
