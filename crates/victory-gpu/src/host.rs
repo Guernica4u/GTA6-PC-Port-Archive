@@ -6473,6 +6473,11 @@ impl HostList {
         }
     }
 
+    /// Retain a known D3D12 resource without a redundant QueryInterface.
+    pub(crate) fn keep_hwrt_resource(&self, object: &ID3D12Resource) {
+        self.deferred().kept.push(object.clone().into());
+    }
+
     /// Whether this is the first time since the reset that the list asks
     /// about `key` (a texture to bring up to date).
     pub(crate) fn first_use(&self, key: usize) -> bool {
