@@ -179,6 +179,13 @@ thread_local! {
     static HUD: Cell<usize> = const { Cell::new(0) };
 }
 
+/// `LARP_PROMPT_PROBE=1`: the probe places its hooks (then
+/// `crate::promptroute` does not place its own on the same functions;
+/// [`action_token_hook`] notes the prompts of the key routes instead).
+pub(crate) fn requested() -> bool {
+    *PROBE_ON
+}
+
 /// The probe is in (its tick work is wanted).
 pub(crate) fn active() -> bool {
     ACTIVE.load(Ordering::Relaxed)
@@ -403,7 +410,26 @@ unsafe extern "C" fn action_token_hook(records: usize, user_now: usize, out: *mu
     let user = (user & 0xff) as u8;
     // SAFETY: the title's out slot, just written.
     let hash = if out.is_null() { 0 } else { unsafe { out.read_unaligned() } };
+    // The key table's routes by prompt (`crate::promptroute`'s work while
+    // the probe holds these hooks): the prompt's text, now.
+    if hash != 0 && crate::keymap::prompt_watched(hash) {
+        crate::keymap::note_prompt(hash, &prompt_text_now());
+    }
     note(id, user, hash, (user_now & 0xff) as u8);
+}
+
+/// The first text (`+0x38`) of the prompts this thread's builders work on
+/// now (`0xbb75b0`'s and `0x47e480`/`0xb1ea80`'s), for the routes by prompt.
+fn prompt_text_now() -> String {
+    let mut text = String::new();
+    for prompt in [PROMPT.with(Cell::get), WORLD.with(Cell::get)] {
+        if prompt != 0 {
+            // SAFETY: the prompt a builder of this thread is filling now (as `note` reads it).
+            text.push_str(&unsafe { prompt_string(prompt, 0x38) });
+            text.push(' ');
+        }
+    }
+    text
 }
 
 fn note(id: u16, user: u8, hash: u32, user_now: u8) {

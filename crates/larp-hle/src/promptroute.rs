@@ -23,6 +23,10 @@
 //! (the prompt is on screen when its text has the rule's marker). A key
 //! routed by prompt then goes to that action while the title keeps
 //! rebuilding the prompt (`LARP_PROMPT_ROUTE_MS`, default 250 ms).
+//!
+//! With the prompt probe on (`diagnostics` builds, `LARP_PROMPT_PROBE=1`)
+//! these hooks are not placed: the probe detours the same functions and
+//! notes the routes' prompts itself.
 
 use std::cell::Cell;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -207,6 +211,11 @@ fn bytes_match(base: usize, rva: usize, expected: &[u8]) -> bool {
 /// `base` is the mapped title image and no title thread runs yet.
 pub unsafe fn install(base: usize) {
     if !crate::keymap::prompt_routes_wanted() {
+        return;
+    }
+    #[cfg(feature = "diagnostics")]
+    if crate::promptprobe::requested() {
+        tracing::info!("prompt routes: the prompt probe (LARP_PROMPT_PROBE=1) holds the prompt hooks and notes the routes' prompts");
         return;
     }
     let checks: [(&str, usize, &[u8]); 2] = [

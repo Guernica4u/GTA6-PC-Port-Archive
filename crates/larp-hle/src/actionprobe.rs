@@ -287,6 +287,10 @@ fn watched() -> Vec<Watched> {
             .unwrap_or_else(|| joaat(action));
         add(hash, (*action).to_owned());
     }
+    // The aircraft's axes the native flight mouse drives (`LARP_NATIVE_FLIGHT_MOUSE`).
+    for (action, _) in crate::menumappings::flight_mouse_axes() {
+        add(joaat(action), (*action).to_owned());
+    }
     for b in crate::keymap::bindings() {
         let pad = b.pad.split('/').next().unwrap_or("");
         if WATCHED_PADS.contains(&pad)
