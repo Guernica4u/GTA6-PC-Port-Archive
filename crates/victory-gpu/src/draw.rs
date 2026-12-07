@@ -689,6 +689,7 @@ pub(crate) struct State {
     host_pipeline: usize,
     /// Graphics, compute.
     host_roots: [usize; 2],
+    published_root_constants: [u64; 2],
     host_heaps: [usize; 2],
     /// The dynamic slots the list holds: title heap, first, count; given
     /// back when the list has run, is reset or released.
@@ -1466,6 +1467,9 @@ impl State {
     }
 
     pub(crate) fn set_pipeline(&mut self, pipeline: This) {
+        if self.pipeline != pipeline as usize {
+            self.published_root_constants = [0; 2];
+        }
         self.pipeline = pipeline as usize;
     }
 
@@ -1473,6 +1477,7 @@ impl State {
     pub(crate) fn external_compute(&mut self) {
         self.host_pipeline = 0;
         self.host_roots = [0; 2];
+        self.published_root_constants = [0; 2];
         self.host_heaps = [usize::MAX; 2];
     }
 
@@ -1487,6 +1492,7 @@ impl State {
     }
 
     fn roots(&mut self, compute: bool) -> &mut Vec<Root> {
+        self.published_root_constants[usize::from(compute)] = 0;
         if compute {
             &mut self.compute
         } else {
@@ -1710,6 +1716,7 @@ impl State {
         self.settled = (u64::MAX, 0, 0);
         self.host_pipeline = 0;
         self.host_roots = [0; 2];
+        self.published_root_constants = [0; 2];
         self.host_heaps = [0; 2];
         if self.topology_set {
             self.set_topology(list, self.topology);
@@ -1739,6 +1746,29 @@ impl State {
 
     /// The user-data value of a root argument, as translated shaders read
     /// it: a table's byte offset in its heap, a constant's value.
+    fn copy_constant_span(&self, compute: bool, slot: u8, start: u32, values: &mut [u32]) -> bool {
+        let Some(Root::Constants(words)) = self.roots_ref(compute).get(usize::from(slot)) else {
+            return false;
+        };
+        let start = start as usize;
+        let Some(end) = start.checked_add(values.len()) else { return false; };
+        let Some(source) = words.get(start..end) else { return false; };
+        values.copy_from_slice(source);
+        true
+    }
+
+    fn constant_published(&self, compute: bool, param: u32) -> bool {
+        param < 64 && self.published_root_constants[usize::from(compute)] & (1u64 << param) != 0
+    }
+
+    fn publish_constant(&mut self, compute: bool, param: u32, admitted: bool) {
+        if param < 64 {
+            let bits = &mut self.published_root_constants[usize::from(compute)];
+            *bits &= !(1u64 << param);
+            if admitted { *bits |= 1u64 << param; }
+        }
+    }
+
     fn user_value(&self, compute: bool, slot: u8, root: RootType, dword: u32) -> u32 {
         match (self.roots_ref(compute).get(usize::from(slot)), root) {
             (Some(Root::Table(handle)), RootType::Table) => match self.heap_of(*handle) {
@@ -2257,6 +2287,16 @@ impl State {
     fn bind_native(&mut self, list: &HostList, p: &HostPipeline, compute: bool,
         native: &[u32]) -> bool
     {
+        if p.stages.len()==1 && p.stages[0].constant_payload.is_some() {
+            self.bind_native_payload::<true>(list,p,compute,native)
+        }else{
+            self.bind_native_payload::<false>(list,p,compute,native)
+        }
+    }
+
+    fn bind_native_payload<const ADMITTED:bool>(&mut self,list:&HostList,p:&HostPipeline,
+        compute:bool,native:&[u32])->bool
+    {
         #[cfg(feature = "diagnostics")]
         if crate::gpuvm::on() {
             list.gpuvm
@@ -2305,6 +2345,7 @@ impl State {
             unsafe { l.SetDescriptorHeaps(&heaps) };
             self.host_heaps = self.heaps;
             self.host_roots = [0; 2];
+        self.published_root_constants = [0; 2];
         }
         // The depth target a draw only tests, for the views of it that the
         // draw's shaders read (`readable`).
@@ -2325,6 +2366,7 @@ impl State {
                 }
             }
             self.host_roots[usize::from(compute)] = root;
+            self.published_root_constants[usize::from(compute)] = 0;
         }
         // By host object: a title pipeline released and another made at its
         // address is another host pipeline (the list keeps the old one).
@@ -2332,6 +2374,7 @@ impl State {
             // SAFETY: an open list and a live pipeline.
             unsafe { l.SetPipelineState(&p.pso) };
             self.host_pipeline = p.pso.as_raw() as usize;
+            self.published_root_constants = [0; 2];
             // The title may release the pipeline before it submits the list.
             list.bind_pipeline(&p.name, &p.pso, &p.root);
         }
@@ -2372,6 +2415,7 @@ impl State {
                     l.SetComputeRootSignature(&p.root);
                     l.SetPipelineState(&p.pso);
                 }
+                self.published_root_constants[1] = 0;
             }
             // What the shader stores through root views and raw addresses is
             // copied back into title memory afterwards.
@@ -2424,84 +2468,104 @@ impl State {
                 None
             };
             if let Some((param, dwords)) = stage.user_data {
-                // (A root signature holds 64 dwords.)
-                let mut room = [0u32; 64];
-                let mut more = Vec::new();
-                let values: &mut [u32] = match room.get_mut(..dwords as usize) {
-                    Some(values) => values,
-                    None => {
-                        more.resize(dwords as usize, 0);
-                        &mut more
+                'payload: {
+                    if ADMITTED && let Some((slot,start,n)) = stage.constant_payload {
+                        let bit=1u64 << param;
+                        let bind=usize::from(compute);
+                        if self.published_root_constants[bind] & bit != 0 {break 'payload;}
+                        if let Some(Root::Constants(words)) = self.roots_ref(compute).get(slot as usize)
+                            && let Some(values)=words.get(start as usize..start as usize+n) {
+                            unsafe {
+                                if compute {
+                                    l.SetComputeRoot32BitConstants(param,dwords,values.as_ptr().cast(),0);
+                                } else {
+                                    l.SetGraphicsRoot32BitConstants(param,dwords,values.as_ptr().cast(),0);
+                                }
+                            }
+                            self.published_root_constants[bind] |= bit;
+                            break 'payload;
+                        }
                     }
-                };
-                for (user_index,u) in t.host.user_data.iter().enumerate() {
-                    if matches!(u.root, RootType::Other(victory_shader::emit::USER_NATIVE_RAW_SRV
-                        | victory_shader::emit::USER_NATIVE_TEXTURE_SRV
-                        | victory_shader::emit::USER_NATIVE_DYNAMIC_CBV
-                        | victory_shader::emit::USER_NATIVE_DYNAMIC_TEXTURE)) {
-                        let Some(index)=native_stage_binding(native,stage_base,&t.tables.native_user_slots,user_index) else {
-                            return false;
-                        };
-                        values[u.index as usize] = index;
-                        continue;
-                    }
-                    if let RootType::Other(kind) = u.root {
-                        use victory_shader::emit::USER_ROOT_ADDRESS;
-                        values[u.index as usize] =
-                            if kind == USER_ROOT_ADDRESS || kind == USER_ROOT_ADDRESS + 1 {
-                                self.root_word(
-                                    list,
-                                    compute,
-                                    kind == USER_ROOT_ADDRESS,
-                                    u.slot,
-                                    t.used.iter().any(|v| {
-                                        v.slot == u.slot
-                                            && v.root == RootType::Descriptor
-                                            && v.kind == ResourceType::Uav
-                                    }),
-                                )
-                            } else {
-                                self.host_word(compute, kind, u.slot, u.dword, memory.as_ref())
-                            };
-                        continue;
-                    }
-                    let fresh = made
-                        .iter()
-                        .find(|m| m.0 == u.slot && u.root == RootType::Table);
-                    values[u.index as usize] = match fresh {
-                        Some(&(_, offset)) => offset,
-                        None => self.user_value(compute, u.slot, u.root, u.dword),
+                    // Preserve the original projection and publication on the nonadmitted path.
+                    // (A root signature holds 64 dwords.)
+                    let mut room = [0u32; 64];
+                    let mut more = Vec::new();
+                    let values: &mut [u32] = match room.get_mut(..dwords as usize) {
+                        Some(values) => values,
+                        None => {
+                            more.resize(dwords as usize, 0);
+                            &mut more
+                        }
                     };
-                }
-                if let Some(fields) = stage.shader.material_fields
-                    && t.host
-                        .user_data
-                        .iter()
-                        .any(|u| u.index == 8 && u.root == RootType::Table && u.slot == 0)
-                    && t.host
-                        .user_data
-                        .iter()
-                        .any(|u| u.index == 14 && u.root == RootType::Constants)
-                    && let Some(&Root::Table(table)) = self.roots_ref(false).first()
-                    && let Some(heap) = self.heap_of(table).filter(|h| !h.samplers())
-                    && let (Some(&bound), Some(&record)) = (values.get(8), values.get(14))
-                {
-                    canon
-                        .host
-                        .materials
-                        .record(list, heap, canon.host, table, bound, record, fields);
-                }
-                #[cfg(feature = "diagnostics")]
-                {
-                    self.user.clear();
-                    self.user.extend_from_slice(values);
-                }
-                // SAFETY: an open list; `values` covers the parameter.
-                unsafe {
-                    if compute {
-                        l.SetComputeRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
-                    } else {
-                        l.SetGraphicsRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
+                    for (user_index,u) in t.host.user_data.iter().enumerate() {
+                        if matches!(u.root, RootType::Other(victory_shader::emit::USER_NATIVE_RAW_SRV
+                            | victory_shader::emit::USER_NATIVE_TEXTURE_SRV
+                            | victory_shader::emit::USER_NATIVE_DYNAMIC_CBV
+                            | victory_shader::emit::USER_NATIVE_DYNAMIC_TEXTURE)) {
+                            let Some(index)=native_stage_binding(native,stage_base,&t.tables.native_user_slots,user_index) else {
+                                return false;
+                            };
+                            values[u.index as usize] = index;
+                            continue;
+                        }
+                        if let RootType::Other(kind) = u.root {
+                            use victory_shader::emit::USER_ROOT_ADDRESS;
+                            values[u.index as usize] =
+                                if kind == USER_ROOT_ADDRESS || kind == USER_ROOT_ADDRESS + 1 {
+                                    self.root_word(
+                                        list,
+                                        compute,
+                                        kind == USER_ROOT_ADDRESS,
+                                        u.slot,
+                                        t.used.iter().any(|v| {
+                                            v.slot == u.slot
+                                                && v.root == RootType::Descriptor
+                                                && v.kind == ResourceType::Uav
+                                        }),
+                                    )
+                                } else {
+                                    self.host_word(compute, kind, u.slot, u.dword, memory.as_ref())
+                                };
+                            continue;
+                        }
+                        let fresh = made
+                            .iter()
+                            .find(|m| m.0 == u.slot && u.root == RootType::Table);
+                        values[u.index as usize] = match fresh {
+                            Some(&(_, offset)) => offset,
+                            None => self.user_value(compute, u.slot, u.root, u.dword),
+                        };
+                    }
+                    if let Some(fields) = stage.shader.material_fields
+                        && t.host
+                            .user_data
+                            .iter()
+                            .any(|u| u.index == 8 && u.root == RootType::Table && u.slot == 0)
+                        && t.host
+                            .user_data
+                            .iter()
+                            .any(|u| u.index == 14 && u.root == RootType::Constants)
+                        && let Some(&Root::Table(table)) = self.roots_ref(false).first()
+                        && let Some(heap) = self.heap_of(table).filter(|h| !h.samplers())
+                        && let (Some(&bound), Some(&record)) = (values.get(8), values.get(14))
+                    {
+                        canon
+                            .host
+                            .materials
+                            .record(list, heap, canon.host, table, bound, record, fields);
+                    }
+                    #[cfg(feature = "diagnostics")]
+                    {
+                        self.user.clear();
+                        self.user.extend_from_slice(values);
+                    }
+                    // SAFETY: an open list; `values` covers the parameter.
+                    unsafe {
+                        if compute {
+                            l.SetComputeRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
+                        } else {
+                            l.SetGraphicsRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
+                        }
                     }
                 }
             }
@@ -4802,6 +4866,7 @@ impl State {
                     list.list
                         .SetComputeRoot32BitConstant(param, threads[0], word)
                 };
+                self.published_root_constants[1] = 0;
             }
         }
         #[cfg(feature = "diagnostics")]
@@ -4871,6 +4936,7 @@ impl State {
             }
             self.host_pipeline = 0;
             self.host_roots[1] = 0;
+            self.published_root_constants[1] = 0;
         }
         if p.stages.first().is_some_and(|s| s.shader.probe.is_some()) {
             self.light_probe(list, p, true);
@@ -5161,6 +5227,7 @@ impl State {
         if done {
             self.host_pipeline = 0;
             self.host_roots[1] = 0;
+            self.published_root_constants[1] = 0;
         }
     }
 
@@ -5974,6 +6041,7 @@ impl State {
             crate::indirect::open_batch(list, (id, &args.buffer), &argument_copies(args))?;
         self.host_pipeline = 0;
         self.host_roots[1] = 0;
+            self.published_root_constants[1] = 0;
         let at = table.place(id, offset, kind)?;
         self.batch = Some(Batch {
             table,
@@ -6192,6 +6260,7 @@ impl State {
                 };
                 self.host_pipeline = 0;
                 self.host_roots[1] = 0;
+            self.published_root_constants[1] = 0;
                 self.window = windowed.then(|| Window {
                     copy: args.id(),
                     kind,
@@ -6979,4 +7048,578 @@ fn builder_burst(nanos: u64) {
     }
     COUNT.fetch_add(1, Ordering::Relaxed);
     NANOS.fetch_add(nanos, Ordering::Relaxed);
+}
+
+
+pub(crate) fn constant_payload_span(mut words: impl Iterator<Item=(RootType,u8,u32,usize)>) -> Option<(u8,u32,usize)> {
+    let (root,slot,start,index)=words.next()?;
+    if root!=RootType::Constants || index!=0 {return None;}
+    let mut count=1usize;
+    for (root,source,dword,index) in words {
+        if root!=RootType::Constants || source!=slot || index!=count
+            || start.checked_add(count as u32)!=Some(dword) || count>=64 {return None;}
+        count+=1;
+    }
+    Some((slot,start,count))
+}
+
+#[cfg(test)]
+#[test]
+fn prc_constant_span_publication_exact() {
+    let c=RootType::Constants;
+    assert_eq!(constant_payload_span([(c,2,4,0),(c,2,5,1)].into_iter()),Some((2,4,2)));
+    assert!(constant_payload_span([(c,2,4,0),(c,3,5,1)].into_iter()).is_none());
+    assert!(constant_payload_span([(c,2,4,0),(c,2,6,1)].into_iter()).is_none());
+    let mut state=State::default();
+    state.set_constants(false,2,&[10,20,30,40],0);
+    let mut out=[0;2];
+    assert!(state.copy_constant_span(false,2,1,&mut out));
+    assert_eq!(out,[20,30]);
+    assert!(!state.copy_constant_span(false,2,3,&mut out));
+    state.publish_constant(false,3,true);
+    state.publish_constant(true,3,true);
+    assert!(state.constant_published(false,3));
+    state.set_constants(false,2,&[21],1);
+    assert!(!state.constant_published(false,3));
+    assert!(state.constant_published(true,3));
+    state.publish_constant(false,3,true);
+    state.set_pipeline(8usize as This);
+    assert!(!state.constant_published(false,3));
+    assert!(!state.constant_published(true,3));
+    state.publish_constant(false,3,true);
+    state.publish_constant(false,3,false);
+    assert!(!state.constant_published(false,3));
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "release paired CPU preparation timings"]
+fn prc_constant_span_paired() {
+    for dwords in [4usize,16,64] {
+        for stride in [1usize,8,4096] {
+            for pair in 0..8 {
+                let mut times=[0u128;2];
+                let mut writes=[0usize;2];
+                let mut finals=[[0u32;64];2];
+                for mode in [pair%2,1-pair%2] {
+                    let mut state=State::default();
+                    let mut words=[0u32;64];
+                    let mut payload=[0u32;64];
+                    let began=std::time::Instant::now();
+                    for i in 0..4096 {
+                        if i%stride==0 {
+                            words[0]=i as u32;
+                            state.set_constants(false,2,&words[..dwords],0);
+                        }
+                        if mode==1 && state.constant_published(false,3) {continue;}
+                        if mode==0 || !state.copy_constant_span(false,2,0,&mut payload[..dwords]) {
+                            for (word,v) in payload[..dwords].iter_mut().enumerate() {
+                                *v=state.user_value(false,2,RootType::Constants,word as u32);
+                            }
+                        }
+                        std::hint::black_box(&payload[..dwords]);
+                        writes[mode]+=1;
+                        if mode==1 {state.publish_constant(false,3,true);}
+                    }
+                    times[mode]=began.elapsed().as_nanos();
+                    finals[mode]=payload;
+                }
+                assert_eq!(finals[0],finals[1]);
+                assert_eq!(writes,[4096,4096usize.div_ceil(stride)]);
+                println!("PRC_CONSTANT_SPAN dwords={dwords} stride={stride} pair={pair} baseline_ns={} candidate_ns={} baseline_writes={} candidate_writes={}",times[0],times[1],writes[0],writes[1]);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+impl State {
+    fn prc_baseline_bind_native(&mut self, list: &HostList, p: &HostPipeline, compute: bool,
+        native: &[u32]) -> bool
+    {
+        #[cfg(feature = "diagnostics")]
+        if crate::gpuvm::on() {
+            list.gpuvm
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .bind(self.pipeline, &p.name);
+        }
+        let l = &list.list;
+        // Textures picked by index, before anything asks for them.
+        self.early_textures(list, p, compute);
+        if crate::host::walls_trace() {
+            self.walls_census(p, compute);
+        }
+        let canon = crate::records::canon();
+        {
+            static FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+            let frame = crate::frame::current();
+            if FRAME.swap(frame, Ordering::Relaxed) != frame {
+                self.heap_textures(list, canon.heap(), canon.host);
+            }
+        }
+        // Heaps first: a root signature with directly indexed heaps must be set
+        // after them, with both a view heap and a sampler heap bound.
+        if self.host_heaps != self.heaps {
+            let mut sampler_heap: Option<ID3D12DescriptorHeap> = None;
+            for &h in &self.heaps {
+                if h == 0 {
+                    continue;
+                }
+                let title_heap = crate::descriptor::heap(h as This);
+                if title_heap.samplers()
+                    && let Some(host_heap) = title_heap.host()
+                {
+                    sampler_heap = Some(host_heap.heap.clone());
+                }
+            }
+            let view_heap = canon.host.heap.clone();
+            let mut heaps: Vec<Option<ID3D12DescriptorHeap>> = Vec::with_capacity(2);
+            list.keep(&view_heap);
+            heaps.push(Some(view_heap));
+            if let Some(h) = sampler_heap {
+                list.keep(&h);
+                heaps.push(Some(h));
+            }
+            // SAFETY: an open list and shader-visible heaps.
+            unsafe { l.SetDescriptorHeaps(&heaps) };
+            self.host_heaps = self.heaps;
+            self.host_roots = [0; 2];
+        }
+        // The depth target a draw only tests, for the views of it that the
+        // draw's shaders read (`readable`).
+        let tested = if !compute && self.depth_state == DEPTH_READ {
+            self.depth
+        } else {
+            0
+        };
+        TESTED_DEPTH.set((tested, false));
+        let root = p.root.as_raw() as usize;
+        if self.host_roots[usize::from(compute)] != root {
+            // SAFETY: an open list and a live root signature.
+            unsafe {
+                if compute {
+                    l.SetComputeRootSignature(&p.root);
+                } else {
+                    l.SetGraphicsRootSignature(&p.root);
+                }
+            }
+            self.host_roots[usize::from(compute)] = root;
+        }
+        // By host object: a title pipeline released and another made at its
+        // address is another host pipeline (the list keeps the old one).
+        if self.host_pipeline != p.pso.as_raw() as usize {
+            // SAFETY: an open list and a live pipeline.
+            unsafe { l.SetPipelineState(&p.pso) };
+            self.host_pipeline = p.pso.as_raw() as usize;
+            // The title may release the pipeline before it submits the list.
+            list.bind_pipeline(&p.name, &p.pso, &p.root);
+        }
+        let mut native_base=0;
+        for stage in &p.stages {
+            let t = stage.translated();
+            let stage_base=native_base;
+            native_base+=t.tables.native_bindings.len();
+            STORES.set(t.stores);
+            WRITE_PAGES.set(stage.page_param.is_some());
+            let made = self.record_tables(list, canon, &t.tables, compute);
+            WRITE_PAGES.set(false);
+            #[cfg(feature = "diagnostics")]
+            {
+                self.rec_trace(&stage.shader.hash, &t.tables, compute, canon);
+                self.rec_audit(&stage.shader.hash, &t.tables, compute);
+            }
+            if let Some(param) = stage.page_param {
+                unsafe {
+                    l.SetComputeRootUnorderedAccessView(param, list.write_page_target());
+                }
+            }
+            STORES.set(true);
+            if made.iter().any(|m| m.1 == u32::MAX) {
+                once!("a draw whose descriptor table found no free slots is dropped");
+                return false;
+            }
+            if stage.shader.ambient.is_some() || stage.shader.probe.is_some() {
+                self.ambient_tables.clear();
+                self.ambient_tables.extend(made.iter().copied());
+            }
+            if compute
+                && stage.shader.ambient == Some(crate::ambient::Role::ScreenHits)
+                && let Some(miss) = self.reflection_miss.take()
+                && self.reflect_before_hits(list, t, &miss)
+            {
+                unsafe {
+                    l.SetComputeRootSignature(&p.root);
+                    l.SetPipelineState(&p.pso);
+                }
+            }
+            // What the shader stores through root views and raw addresses is
+            // copied back into title memory afterwards.
+            let writes = (t.stores) && !crate::pipeline::builder_quarantined(self.pipeline as This);
+            // Title memory by address: what the shader finds it by.
+            let uses_memory = t
+                .host
+                .root_srvs
+                .contains(&victory_shader::emit::SLOT_MEMORY);
+            let uses_card = t
+                .host
+                .user_data
+                .iter()
+                .any(|u| u.root == RootType::Other(victory_shader::emit::USER_MEMORY_CARD));
+            let memory = if uses_memory || uses_card {
+                // Only through a store by address: what it stores through
+                // views is declared with them.
+                let use_ = if crate::pipeline::is_builder(self.pipeline as This)
+                    || writes && t.stores_by_address
+                {
+                    crate::memory::Use::Builds { back: writes }
+                } else {
+                    crate::memory::Use::Reads
+                };
+                #[cfg(feature = "diagnostics")]
+                let readying = crate::clock::Instant::now();
+                let ready = self.memory_ready(list, t, compute, use_);
+                #[cfg(feature = "diagnostics")]
+                BURST_PARTS[1].fetch_add(readying.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                if uses_card {
+                    let barrier = D3D12_RESOURCE_BARRIER {
+                        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                        ..Default::default()
+                    };
+                    // SAFETY: an open list; global UAV barrier flushes BVH builder writes
+                    // before hardware image_bvh64_intersect_ray reads raw title addresses.
+                    unsafe { l.ResourceBarrier(&[barrier]) };
+                }
+                match ready {
+                    Some(ready) => Some(ready),
+                    None if uses_memory => {
+                        once!(
+                            "a shader that reads title memory by address without a view heap to hold its views: the draw is dropped"
+                        );
+                        return false;
+                    }
+                    None => None,
+                }
+            } else {
+                None
+            };
+            if let Some((param, dwords)) = stage.user_data {
+                // (A root signature holds 64 dwords.)
+                let mut room = [0u32; 64];
+                let mut more = Vec::new();
+                let values: &mut [u32] = match room.get_mut(..dwords as usize) {
+                    Some(values) => values,
+                    None => {
+                        more.resize(dwords as usize, 0);
+                        &mut more
+                    }
+                };
+                for (user_index,u) in t.host.user_data.iter().enumerate() {
+                    if matches!(u.root, RootType::Other(victory_shader::emit::USER_NATIVE_RAW_SRV
+                        | victory_shader::emit::USER_NATIVE_TEXTURE_SRV
+                        | victory_shader::emit::USER_NATIVE_DYNAMIC_CBV
+                        | victory_shader::emit::USER_NATIVE_DYNAMIC_TEXTURE)) {
+                        let Some(index)=native_stage_binding(native,stage_base,&t.tables.native_user_slots,user_index) else {
+                            return false;
+                        };
+                        values[u.index as usize] = index;
+                        continue;
+                    }
+                    if let RootType::Other(kind) = u.root {
+                        use victory_shader::emit::USER_ROOT_ADDRESS;
+                        values[u.index as usize] =
+                            if kind == USER_ROOT_ADDRESS || kind == USER_ROOT_ADDRESS + 1 {
+                                self.root_word(
+                                    list,
+                                    compute,
+                                    kind == USER_ROOT_ADDRESS,
+                                    u.slot,
+                                    t.used.iter().any(|v| {
+                                        v.slot == u.slot
+                                            && v.root == RootType::Descriptor
+                                            && v.kind == ResourceType::Uav
+                                    }),
+                                )
+                            } else {
+                                self.host_word(compute, kind, u.slot, u.dword, memory.as_ref())
+                            };
+                        continue;
+                    }
+                    let fresh = made
+                        .iter()
+                        .find(|m| m.0 == u.slot && u.root == RootType::Table);
+                    values[u.index as usize] = match fresh {
+                        Some(&(_, offset)) => offset,
+                        None => self.user_value(compute, u.slot, u.root, u.dword),
+                    };
+                }
+                if let Some(fields) = stage.shader.material_fields
+                    && t.host
+                        .user_data
+                        .iter()
+                        .any(|u| u.index == 8 && u.root == RootType::Table && u.slot == 0)
+                    && t.host
+                        .user_data
+                        .iter()
+                        .any(|u| u.index == 14 && u.root == RootType::Constants)
+                    && let Some(&Root::Table(table)) = self.roots_ref(false).first()
+                    && let Some(heap) = self.heap_of(table).filter(|h| !h.samplers())
+                    && let (Some(&bound), Some(&record)) = (values.get(8), values.get(14))
+                {
+                    canon
+                        .host
+                        .materials
+                        .record(list, heap, canon.host, table, bound, record, fields);
+                }
+                #[cfg(feature = "diagnostics")]
+                {
+                    self.user.clear();
+                    self.user.extend_from_slice(values);
+                }
+                // SAFETY: an open list; `values` covers the parameter.
+                unsafe {
+                    if compute {
+                        l.SetComputeRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
+                    } else {
+                        l.SetGraphicsRoot32BitConstants(param, dwords, values.as_ptr().cast(), 0);
+                    }
+                }
+            }
+            for (views, srv) in [(&stage.root_cbvs, false), (&stage.root_srvs, true)] {
+                for &(slot, param) in views {
+                    if srv && slot == victory_shader::emit::SLOT_MEMORY {
+                        // Ours: the directory of title memory by address.
+                        if let Some(m) = &memory {
+                            // SAFETY: an open list; the directory lives as
+                            // long as the process and the list holds it.
+                            unsafe {
+                                if compute {
+                                    l.SetComputeRootShaderResourceView(param, m.directory);
+                                } else {
+                                    l.SetGraphicsRootShaderResourceView(param, m.directory);
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    if srv && slot == victory_shader::emit::SLOT_STRIDES {
+                        // Ours, not the title's: the shader picks buffers
+                        // from the view heap by an index it computes.
+                        match self.heap_buffers(list) {
+                            // SAFETY: an open list; the table lives as long
+                            // as the heap the list holds.
+                            Some(gpu) => unsafe {
+                                if compute {
+                                    l.SetComputeRootShaderResourceView(param, gpu);
+                                } else {
+                                    l.SetGraphicsRootShaderResourceView(param, gpu);
+                                }
+                            },
+                            None => {
+                                once!("a shader picks buffers from a view heap that is not set")
+                            }
+                        }
+                        continue;
+                    }
+                    let tabled = srv;
+                    let Some(&Root::View(address)) = self.roots_ref(compute).get(usize::from(slot))
+                    else {
+                        once!(slot, "a shader reads a root view the title did not set");
+                        // A table left unset is undefined: a null view.
+                        if tabled && !self.root_srv_table(list, None, param, compute, false) {
+                            return false;
+                        }
+                        continue;
+                    };
+                    // The shader adds the bytes a raw view begins early by.
+                    let biased = srv
+                        && t.host.user_data.iter().any(|u| {
+                            u.slot == slot
+                                && u.root == RootType::Other(victory_shader::emit::USER_VIEW_BIAS)
+                        });
+                    if tabled {
+                        if !self.root_srv_table(list, Some(address), param, compute, biased) {
+                            return false;
+                        }
+                        continue;
+                    }
+                    let Some(mut gpu) = root_view(list, address, srv) else {
+                        continue;
+                    };
+                    if biased {
+                        gpu -= u64::from(self.host_word(
+                            compute,
+                            victory_shader::emit::USER_VIEW_BIAS,
+                            slot,
+                            0,
+                            None,
+                        ));
+                    }
+                    // SAFETY: an open list; the address is in live memory.
+                    unsafe {
+                        match (compute, srv) {
+                            (false, false) => l.SetGraphicsRootConstantBufferView(param, gpu),
+                            (false, true) => l.SetGraphicsRootShaderResourceView(param, gpu),
+                            (true, false) => l.SetComputeRootConstantBufferView(param, gpu),
+                            (true, true) => l.SetComputeRootShaderResourceView(param, gpu),
+                        }
+                    }
+                }
+            }
+            for &(slot, param) in &stage.root_uavs {
+                if Some(param) == stage.page_param {
+                    continue;
+                }
+                if slot == victory_shader::emit::SLOT_FAULTS {
+                    // Ours: where shaders note the pages they found empty.
+                    if let Some(m) = &memory {
+                        // SAFETY: an open list; the buffer lives as long as
+                        // the process and the list holds it.
+                        unsafe {
+                            if compute {
+                                l.SetComputeRootUnorderedAccessView(param, m.faults);
+                            } else {
+                                l.SetGraphicsRootUnorderedAccessView(param, m.faults);
+                            }
+                        }
+                    }
+                    continue;
+                }
+                let address = match self.roots_ref(compute).get(usize::from(slot)) {
+                    Some(&Root::View(address)) => Some(address),
+                    _ => {
+                        once!(
+                            slot,
+                            "a shader writes through a root view the title did not set"
+                        );
+                        None
+                    }
+                };
+                if !self.root_uav(list, address, param, compute, writes) {
+                    return false;
+                }
+            }
+            if writes {
+                self.root_writes(list, t, compute);
+            }
+        }
+        // Depth textures it writes through unordered access: their colour
+        // twins hold what they lack from here on.
+        list.twins_written();
+        true
+    }
+
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires a D3D12 host"]
+fn prc_constant_actual_host_bind_dispatch() {
+    use windows::Win32::Graphics::Direct3D::{ID3DBlob, Fxc::D3DCompile};
+    use windows::core::s;
+    use crate::pipeline::host::Stage;
+    let host = crate::host::host().expect("D3D12 host");
+    const HLSL: &str = r#"
+#define RS "RootConstants(num32BitConstants=4,b0), UAV(u0)"
+cbuffer C : register(b0) { uint4 value; };
+RWByteAddressBuffer output : register(u0);
+[RootSignature(RS)]
+[numthreads(1,1,1)]
+void main() { output.Store(0,value.x + value.y*3 + value.z*7 + value.w*11); }
+"#;
+    let make = |span| {
+        let mut code: Option<ID3DBlob> = None;
+        unsafe {
+            D3DCompile(HLSL.as_ptr().cast(),HLSL.len(),s!("prc"),None,None,
+                s!("main"),s!("cs_5_1"),0,0,&mut code,None).unwrap();
+            let code=code.unwrap();
+            let bytes=std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(),code.GetBufferSize());
+            let root: ID3D12RootSignature=host.device.CreateRootSignature(0,bytes).unwrap();
+            let pso=host.device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::transmute_copy(&root),
+                CS: D3D12_SHADER_BYTECODE { pShaderBytecode:bytes.as_ptr().cast(),BytecodeLength:bytes.len() },
+                ..Default::default()
+            }).unwrap();
+            HostPipeline {
+                compute:true, mesh:false, pso, root,
+                stages:vec![Stage { shader:crate::pipeline::prc_fixture_constant_shader(span),
+                    user_data:Some((0,4)), constant_payload:(!cfg!(feature="diagnostics") && span).then_some((2,0,4)), root_cbvs:Vec::new(),root_srvs:Vec::new(),
+                    root_uavs:Vec::new(),page_param:None }],
+                slots:0,inputs:Vec::new(),rects:false,name:"prc-constant-fixture".into(),state:String::new(),
+            }
+        }
+    };
+    let contiguous=make(true);
+    let fallback=make(false);
+    let heap_desc=[1u64 | (1 << 32),1,0,0];
+    let mut heap=std::ptr::null();
+    assert_eq!(crate::descriptor::create_heap(std::ptr::null(),heap_desc.as_ptr().cast(),
+        &crate::object::IUNKNOWN,&mut heap),crate::object::S_OK);
+    const N:usize=256;
+    const STRIDE:usize=256;
+    for workload in [0,1,2,3] {
+        let measure=|candidate:bool| {
+            let list=host.new_list().unwrap();
+            let out=host.uav_buffer((N*STRIDE) as u64).unwrap();
+            let back=host.read_back_buffer((N*STRIDE) as u64).unwrap();
+            let mut state=State::default();
+            state.set_heaps(&[heap]);
+            let mut expected=Vec::with_capacity(N);
+            let mut values=[0u32;8];
+            let mut writes=0usize;
+            let mut elapsed=0u128;
+            unsafe { list.list.ResourceBarrier(&[crate::host::transition(&out,
+                D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]); }
+            for i in 0..N {
+                let nonadmitted=workload==3 || (workload==2 && i%5==0);
+                let p=if nonadmitted {&fallback} else {&contiguous};
+                if i==0 || workload==1 || (workload==2 && i%8==0) {
+                    for (n,v) in values.iter_mut().enumerate() {*v=(i*17+n*3+1) as u32;}
+                    state.set_constants(true,2,&values,0);
+                }
+                if workload==2 && i%17==0 {state.external_compute();}
+                let beg=std::time::Instant::now();
+                assert!(if candidate {state.bind_native(&list,p,true,&[])}
+                    else {state.prc_baseline_bind_native(&list,p,true,&[])});
+                elapsed+=beg.elapsed().as_nanos();
+                if candidate && !nonadmitted { assert!(state.constant_published(true,0)); }
+                if nonadmitted { assert!(!state.constant_published(true,0)); }
+                unsafe {
+                    list.list.SetComputeRootUnorderedAccessView(1,out.GetGPUVirtualAddress()+(i*STRIDE) as u64);
+                    list.list.Dispatch(1,1,1);
+                }
+                let s=if nonadmitted {2} else {1};
+                expected.push(values[0]+values[s]*3+values[2*s]*7+values[3*s]*11);
+                writes+=1;
+            }
+            assert_eq!(writes,N);
+            unsafe {
+                list.list.ResourceBarrier(&[crate::host::transition(&out,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                list.list.CopyBufferRegion(&back,0,&out,0,(N*STRIDE) as u64);
+            }
+            list.close();
+            host.execute(&[&list]);
+            let mut ptr=std::ptr::null_mut();
+            unsafe {
+                back.Map(0,None,Some(&mut ptr)).unwrap();
+                for (i,&v) in expected.iter().enumerate() {
+                    assert_eq!(*ptr.cast::<u32>().add(i*STRIDE/4),v,"workload {workload}, dispatch {i}");
+                }
+                back.Unmap(0,None);
+            }
+            elapsed
+        };
+        let _=(measure(false),measure(true));
+        for pair in 0..8 {
+            let (baseline,candidate)=if pair%2==0 {(measure(false),measure(true))}
+                else {let c=measure(true);(measure(false),c)};
+            println!("PRC_CONSTANT_BIND workload={workload} pair={pair} baseline_ns={baseline} candidate_ns={candidate}");
+        }
+    }
+    unsafe {
+        let table=*(heap as *const *const usize);
+        let release:extern "system" fn(This)->u32=std::mem::transmute(*table.add(2));
+        release(heap);
+    }
 }
