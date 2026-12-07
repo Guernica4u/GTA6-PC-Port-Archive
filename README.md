@@ -230,6 +230,7 @@ Useful `-More` overrides:
 |---|---|
 | `VICTORY_FRAME_INTERVAL_MS = '0'` | Uncapped fps (`'16.667'` = 60 fps, `'25.000'` = 40 fps, `'33.333'` = 30 fps) |
 | `VICTORY_OUTPUT = '2560x1440'` | Custom output resolution (or `'native'`; Series S caps at `1920x1080`) |
+| `VICTORY_SPLIT_UI_4K = '1'` | Opt in to the title's 4K interface plane at 1080p/720p: the scene stays at the output size, the interface is drawn at 3840x2160 and composed down by the host. Off by default (the root-size UI path is the default fix; 1440p stays on it) |
 | `VICTORY_ULTRAWIDE = '1'` | Force the Hor+ ultrawide aspect-ratio patch (auto-enabled for non-16:9 outputs) |
 | `VICTORY_THIN_SPLIT = '1'` | Opt-in parallel splitting of large command lists across translating threads (~40–50% faster thin translation) |
 | `VICTORY_PIPELINE_WORKERS = 'high'` | Host pipeline compile workers: `low`, `medium`, `high`, `max`/`full`, or 1–64 (default: two thirds of the logical processors, 2–16, capped by installed RAM) |

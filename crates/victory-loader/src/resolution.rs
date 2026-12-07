@@ -1,8 +1,9 @@
 //! The title's output size, ultrawide aspect-ratio patch, and render scale
 //! (`VICTORY_OUTPUT`, `VICTORY_ULTRAWIDE`, `VICTORY_RENDER_SCALE`,
-//! `VICTORY_FFX_SCALE`, `VICTORY_UPSCALER`; each off without it): places in
-//! the title's code/rodata changed at load, each compared byte for byte first
-//! and left alone, said so, if it differs (another build of the title).
+//! `VICTORY_FFX_SCALE`, `VICTORY_UPSCALER`, `VICTORY_SPLIT_UI_4K`; each off
+//! without it): places in the title's code/rodata changed at load, each
+//! compared byte for byte first and left alone, said so, if it differs
+//! (another build of the title).
 //!
 //! What the title does (game_scarlett_master.exe 1.0.2.1, image offsets):
 //!
@@ -60,6 +61,18 @@
 //!      `(w, h)` by `scale` and normalizes its internal scale factor to `1.0`
 //!      so SafeZone containers lay out in virtual 4K space instead of
 //!      double-scaling under `root+0x108`.
+//! - **Split interface plane (opt-in).** `VICTORY_SPLIT_UI_4K=1` at
+//!   `1920x1080` or `1280x720` also writes `video/uiResolution = 3840x2160`
+//!   and `video/uiOverlay = true` into the settings (`+0x1ec`/`+0x1e8`) and
+//!   grows the Series X back-buffer pool to 82 MiB, so the title presents its
+//!   4K interface as a second plane and `victory_gpu::compose` downsamples it
+//!   onto the output-size scene (the SlaktarnVI `VICTORY_UI_PLANE` layout,
+//!   ported from closed PR #79). The root size from
+//!   [`ui_root_scale_for`] still lays the interface out at 4K. It is off by
+//!   default: the one-plane root-size path is the default fix, and the split
+//!   path is an alternative presentation that needs an A/B. `2560x1440`
+//!   (1.5x) is not supported: the 61-byte `OUTPUT` site has no room for a
+//!   non-integer `lea`, so it stays on the one-plane path.
 //! - **Render scale.** The upscaler the title picks (+0x7e93f0: 6, its own,
 //!   except on Series S with a flag, 7, AMD FidelityFX) gives the render
 //!   size from the output size (+0x7e92f0 → the upscaler's +0x50 method):
@@ -75,6 +88,9 @@
 //!   `kind` (pull request #53): 6 the title's own, 7 FidelityFX.
 
 use crate::frame_rate::Patched;
+
+#[cfg(any(windows, test))]
+mod ui_plane;
 
 /// Stock modes left untouched when slot 1 (`1664x936`) is repurposed for a
 /// custom or ultrawide resolution.
@@ -1017,6 +1033,9 @@ pub fn ui_root_code(width: u32, height: u32) -> Vec<u8> {
 /// `fsr_4k` has already patched the upscaler picker and FidelityFX scale).
 /// Output resolution (`VICTORY_OUTPUT`) and the ultrawide aspect-ratio patch
 /// (`VICTORY_ULTRAWIDE`) are always applied regardless of upscaler mode.
+/// With `VICTORY_SPLIT_UI_4K=1` the 1080p/720p output patch instead gives the
+/// interface a 4K plane of its own (see [`ui_plane`]) when the three sites it
+/// touches are the expected bytes.
 ///
 /// `own_interface`: the title fits its interface to the output itself, so
 /// the interface scale ([`ui_scale_for_output`]) is not written, nor the
@@ -1034,9 +1053,37 @@ pub unsafe fn apply_asked(base: usize, size: usize, allow_upscaler_override: boo
     let mut asked: Vec<(&Site, Vec<u8>, String)> = Vec::new();
     let mut patch_aspect = asked_ultrawide();
     if let Some((w, h)) = asked_output() {
-        asked.push((&OUTPUT, output_code(w, h), format!("{w}x{h}")));
-        if (w, h) != (3840, 2160) {
-            asked.push((&POOL_CHECK, pool_check_code(), format!("{w}x{h}")));
+        // A split interface plane needs the title's own OUTPUT, pool-check and
+        // pool-size bytes to be the expected ones; otherwise the one-plane
+        // path below stays in charge and nothing is half-patched.
+        // SAFETY: caller guarantees the image of `size` bytes at `base` is mapped.
+        let split_ui = !own_interface
+            && ui_plane::requested(
+                (w, h),
+                std::env::var_os("VICTORY_SPLIT_UI_4K").as_deref(),
+            )
+            .is_some()
+            && unsafe {
+                [&OUTPUT, &POOL_CHECK, &POOL_SIZE]
+                    .iter()
+                    .all(|site| matches(base, size, site) == Patched::Done)
+            };
+        if split_ui {
+            let value = format!("{w}x{h} scene, 3840x2160 interface");
+            // `requested` checked above, so the patch exists.
+            let code = ui_plane::output_code(w, h).expect("split output has a patch");
+            asked.push((&POOL_CHECK, pool_check_code(), value.clone()));
+            asked.push((
+                &POOL_SIZE,
+                pool_size_code(ui_plane::SPLIT_POOL_BYTES),
+                format!("{} MiB for {value}", ui_plane::SPLIT_POOL_BYTES >> 20),
+            ));
+            asked.push((&OUTPUT, code, value));
+        } else {
+            asked.push((&OUTPUT, output_code(w, h), format!("{w}x{h}")));
+            if (w, h) != (3840, 2160) {
+                asked.push((&POOL_CHECK, pool_check_code(), format!("{w}x{h}")));
+            }
         }
         let pixels = u64::from(w) * u64::from(h);
         if pixels > 3840u64 * 2160u64 {
