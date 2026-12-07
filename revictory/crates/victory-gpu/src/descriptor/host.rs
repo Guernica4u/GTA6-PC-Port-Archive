@@ -1778,9 +1778,10 @@ fn holds_other(view: &View) -> bool {
 }
 
 /// Whether a slot that shows a texture and is written with a view of
-/// another texture of the same dimension and format ([`Kin::Other`]: another
-/// level of detail of a tree, say) goes on showing the old one until the new
-/// one is shown (`VICTORY_KEEP_OTHER=1`; off by default; A/B-able). The
+/// another texture of the same dimension and format ([`Kin::Other`] /
+/// [`Kin::Sized`]: another level of detail of a tree or mip-chain resize)
+/// goes on showing the old one until the new one is shown
+/// (`VICTORY_KEEP_OTHER`, on by default; `0`: off; A/B-able). The
 /// console shows the new one at once; here it waits for its copy, and the
 /// slot showed the stand-in meanwhile, alpha 0.5 or 1 (and leaves cut out by
 /// it). The old copy is watched as [`keep_moved`]'s are, and kept for
@@ -1791,15 +1792,14 @@ fn keep_other() -> bool {
     if let Some(on) = crate::ab::pick("VICTORY_KEEP_OTHER") {
         return on;
     }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on("VICTORY_KEEP_OTHER"))
+    crate::toggled!("VICTORY_KEEP_OTHER")
 }
 
 /// The most a slot shows another texture by [`keep_other`]
-/// (`VICTORY_KEEP_OTHER_MS`, 1,000).
+/// (`VICTORY_KEEP_OTHER_MS`, 500).
 fn keep_other_ms() -> u64 {
     static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *MS.get_or_init(|| std::env::var("VICTORY_KEEP_OTHER_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1000))
+    *MS.get_or_init(|| std::env::var("VICTORY_KEEP_OTHER_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(500))
 }
 
 /// Since the start, slots asked about by [`keep_other`]: kept, refused as
@@ -1813,10 +1813,10 @@ static OTHER_COUNTS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::ato
 /// never match BC7 albedos.
 fn view_shape(view: &View) -> Option<(u32, u32)> {
     match view {
-        View::Shader(_, Some(desc)) => Some((desc[0], desc[1])),
+        View::Shader(_, Some(desc)) if desc[0] != 0 => Some((desc[0], desc[1])),
         View::Placed(false, resource, desc) if resource[0] != 1 => {
             let fmt = if desc[0] != 0 { desc[0] } else { resource[8] };
-            Some((fmt, desc[1]))
+            (fmt != 0).then_some((fmt, desc[1]))
         }
         _ => None,
     }
@@ -4554,7 +4554,7 @@ impl HostHeap {
             if keep_moved() && kin == Kin::Moved && self.keep_safely(index, (shown, &old), (key, &view), handle) {
                 return false;
             }
-            if kin == Kin::Other && self.keep_other(index, (shown, &old), (key, &view), handle) {
+            if matches!(kin, Kin::Sized | Kin::Other) && self.keep_other(index, (shown, &old), (key, &view), handle) {
                 return false;
             }
             let class = match kin {
@@ -4600,7 +4600,7 @@ impl HostHeap {
                 // A refusal is asked again after a while: the new place may
                 // be filled by then.
                 if k.kept || now.saturating_sub(k.at) < REFUSED_MS {
-                    let keeps = k.kept && k.intact();
+                    let keeps = k.holds_now(now);
                     #[cfg(feature = "diagnostics")]
                     keep_said(index, || format!("moved: asked before, kept {} intact {}", k.kept, k.intact()));
                     return keeps;
@@ -4615,13 +4615,12 @@ impl HostHeap {
         if shows.is_null() {
             return false;
         }
-        // The copy the slot shows, if it is the texture's copy now (the one
-        // a slot showing the old address fills): watched, and what it was
-        // filled from is known.
+        // The copy the slot shows, whether it is the texture's current copy
+        // (watched if still mutable) or a recently replaced copy (from a mip
+        // upgrade or sparse-block repack, now immutable).
         let texture = crate::resource::texture_at(a, resource);
-        let current = texture
-            .and_then(crate::resource::made_copy)
-            .filter(|c| windows::core::Interface::as_raw(&c.texture) == shows);
+        let matched = texture.and_then(|t| crate::resource::copy_matching(t, shows));
+        let current = matched.as_ref().filter(|(_, is_cur)| *is_cur).map(|(c, _)| c);
         // The new place holds what the copy was filled from (the old one may
         // be unmapped by now: with soft pages a move remaps its pages). That
         // both places are alike says nothing of the copy: both may hold
@@ -4637,17 +4636,23 @@ impl HostHeap {
         };
         // A copy whose fills are not told by a digest (levels on demand, a
         // refresh that took none) could change unseen: not kept.
-        let blind = current.as_ref().is_some_and(|c| c.holds.lock().unwrap_or_else(|e| e.into_inner()).is_none());
-        let there = match (alike, texture, &current) {
+        let blind = current.is_some_and(|c| c.holds.lock().unwrap_or_else(|e| e.into_inner()).is_none());
+        let there = match (alike, texture, &matched) {
             _ if blind => HeldThere::Unknown,
             (true, ..) if !keep_moved_held() => HeldThere::Same,
-            (_, Some(texture), Some(_)) => crate::texture::holds_at(texture, b, crate::resource::first_mip(to)),
+            (_, Some(texture), Some((c, _))) => {
+                crate::texture::holds_copy_at(texture, c, b, crate::resource::first_mip(to))
+            }
             _ => HeldThere::Unknown,
         };
-        let kept = there == HeldThere::Same;
+        // If the new address isn't filled yet (zeros/unreadable while pages
+        // stream in), hold the previous copy briefly (`keep_other_ms`, watched
+        // via `SafeKeep`) instead of flashing gray while DirectStorage lands.
+        let streaming = matches!(there, HeldThere::Zeros | HeldThere::Unreadable) && !blind && keep_other();
+        let kept = there == HeldThere::Same || streaming;
         #[cfg(feature = "diagnostics")]
         keep_said(index, || {
-            let held = current.as_ref().and_then(|c| *c.holds.lock().unwrap_or_else(|e| e.into_inner())).map(|h| h.0);
+            let held = matched.as_ref().and_then(|(c, _)| *c.holds.lock().unwrap_or_else(|e| e.into_inner())).map(|h| h.0);
             let first = crate::resource::first_mip(to);
             let (shown, whole) =
                 (crate::resource::placed_bytes_from(resource, first), crate::resource::placed_bytes(resource));
@@ -4657,19 +4662,19 @@ impl HostHeap {
             format!(
                 "moved: alike {alike} blind {blind} its copy {} there {there:?} held from {held:?} shown from {first}, {shown:?} of {whole:?} bytes, \
                  read {got:?} same {} zeros {}",
-                current.is_some(),
+                matched.is_some(),
                 x == y,
                 y.iter().all(|&v| v == 0)
             )
         });
         if alike && !kept {
-            let n = ALIKE_REFUSED[usize::from(current.is_none() || there != HeldThere::Other)].fetch_add(1, Relaxed);
+            let n = ALIKE_REFUSED[usize::from(matched.is_none() || there != HeldThere::Other)].fetch_add(1, Relaxed);
             if n < 16 {
                 tracing::info!(
                     slot = index,
                     from = format_args!("{a:#x}"),
                     to = format_args!("{b:#x}"),
-                    shows_its_copy = current.is_some(),
+                    shows_its_copy = matched.is_some(),
                     ?there,
                     "a texture moved, both places alike, and the copy the slot shows is not told to hold that (VICTORY_KEEP_MOVED_HELD)"
                 );
@@ -4688,7 +4693,8 @@ impl HostHeap {
             let held = *c.holds.lock().unwrap_or_else(|e| e.into_inner());
             (c.holds.clone(), held)
         });
-        let entry = SafeKeep { shown, new, handle, copy, kept, at: now, until: None };
+        let until = streaming.then(|| now + keep_other_ms());
+        let entry = SafeKeep { shown, new, handle, copy, kept, at: now, until };
         SAFE_KEPT.lock().unwrap_or_else(|e| e.into_inner()).insert((own, index), entry);
         kept
     }
@@ -4868,6 +4874,32 @@ impl HostHeap {
         }
     }
 
+    /// Whether slot `index`, currently showing `old` (`shown`), can safely keep
+    /// showing `old` while `view` (`new`) waits for its upload or prior lists.
+    fn can_keep_previous(&self, index: u32, (shown, old): (u64, &View), (new, view): (u64, &View), handle: u64) -> (Kin, bool) {
+        let kin = kin(old, view);
+        if kin == Kin::Same {
+            return (kin, true);
+        }
+        if !is_texture_view(old) {
+            return (kin, false);
+        }
+        let tabled_keep = is_texture_view(view)
+            && self.tabled_within(index, crate::frame::current(), 4)
+            && view_shape(old).is_some_and(|shape| view_shape(view) == Some(shape))
+            && self
+                .kept
+                .get(index as usize)
+                .is_some_and(|p| !p.load(std::sync::atomic::Ordering::Acquire).is_null());
+        let kept = tabled_keep
+            || match kin {
+                Kin::Moved if keep_moved() => self.keep_safely(index, (shown, old), (new, view), handle),
+                Kin::Sized | Kin::Other => self.keep_other(index, (shown, old), (new, view), handle) || keeps_shown(kin),
+                _ => keeps_shown(kin),
+            };
+        (kin, kept)
+    }
+
     /// What slot `index` shows until the texture the record at `handle` views
     /// is shown. False: it shows it, or there is none.
     fn show_later(&self, index: u32, handle: u64) -> bool {
@@ -4888,7 +4920,8 @@ impl HostHeap {
             // (As `mirror`.)
             let stale = self.note_buffer(index, Some(&view), true);
             let old = view_at(shown as u32, (shown >> 32) as u32);
-            let kept = old.is_some_and(|old| keeps_shown(kin(&old, &view)));
+            let kept = shown != 0
+                && old.is_some_and(|old| self.can_keep_previous(index, (shown, &old), (key, &view), handle).1);
             if shown == 0 || !kept {
                 #[cfg(feature = "diagnostics")]
                 note_before(index, shown, "neutral");
@@ -5425,35 +5458,8 @@ impl HostHeap {
         tabled_out() && stamp != 0 && u64::from(now.wrapping_sub(stamp)) <= window
     }
 
-    /// A draw of `frame` is about to read title slot `index` through the
-    /// title's own table: said before it reads the slot's record, so that
-    /// the title's write of the slot either is the record the draw then
-    /// reads (and the draw makes the slot from it), or finds the slot read
-    /// in this frame ([`HostHeap::table_read_now`]) and makes it itself
-    /// (`crate::tablewrite`). For that, the stamp is stored with a full
-    /// barrier before the record is read; the writer's is the slot's lock,
-    /// taken between its write of the record and its look at the stamp.
-    /// Once per slot and frame.
-    #[inline]
-    pub(crate) fn table_reads(&self, index: u32, frame: u64) {
-        use std::sync::atomic::Ordering::{Relaxed, SeqCst};
-        if self.sampler {
-            return;
-        }
-        let Some(meta) = self.slot_meta.get(index as usize) else {
-            return;
-        };
-        let stamp = &meta.table_read;
-        let now = (frame as u32).wrapping_add(1).max(1);
-        let old = stamp.load(Relaxed);
-        if old != now {
-            // (Lost to another thread's stamp: as good as this one.)
-            let _ = stamp.compare_exchange(old, now, SeqCst, Relaxed);
-        }
-    }
-
     /// Whether a draw of the frame under way has read title slot `index`
-    /// through the title's own table ([`HostHeap::table_reads`]). (Never
+    /// through the title's own table ([`HostHeap::read_table_slot_and_check`]). (Never
     /// for a title that does not wait for frames: it has no frame count,
     /// and a slot read once would count as read for good.)
     fn table_read_now(&self, index: u32) -> bool {
@@ -5534,12 +5540,6 @@ impl HostHeap {
         } else {
             textures.remove(index);
         }
-    }
-
-    /// Title slot `index` lies in a table a draw reads or had made afresh:
-    /// what it holds is the draw's to make ([`HostHeap::copied_tabled`]).
-    pub(crate) fn slot_tabled(&self, index: u32) {
-        self.tabled_in(index, false, crate::frame::current());
     }
 
     /// The title slots that hold buffer views.
@@ -7204,29 +7204,7 @@ impl HostHeap {
                 // ([`keep_shown`]): black, then grey for a frame or two is
                 // what popped.
                 if is_texture_view(&old) && !another {
-                    // A slot read through a descriptor table within the last few frames
-                    // (e.g. HZB occlusion culling on R32_FLOAT slots 341409/341413)
-                    // will be remade at `for_draw = true` before the next draw uses it;
-                    // avoid overwriting its live GPU descriptor with NULL/neutral on a
-                    // CPU store while in-flight GPU work may still sample it — ONLY when
-                    // the incoming view has the exact same format & dimension so a
-                    // recycled bindless slot never displays an unrelated BC4/BC5/BC7 or
-                    // mismatched-dimension texture for 1 frame (rainbow/B&W mosaic flash).
-                    let tabled_keep = is_texture_view(&view)
-                        && self.tabled_within(index, crate::frame::current(), 4)
-                        && view_shape(&old).is_some_and(|shape| view_shape(&view) == Some(shape))
-                        && self
-                            .kept
-                            .get(index as usize)
-                            .is_some_and(|p| !p.load(std::sync::atomic::Ordering::Acquire).is_null());
-                    // The same texture moved: kept, room or not, while its
-                    // copy stays as it is ([`keep_moved`]).
-                    let kept = tabled_keep
-                        || match kin {
-                            Kin::Moved if keep_moved() => self.keep_safely(index, (shown, &old), (key, &view), handle),
-                            Kin::Other => self.keep_other(index, (shown, &old), (key, &view), handle) || keeps_shown(kin),
-                            _ => keeps_shown(kin),
-                        };
+                    let (kin, kept) = self.can_keep_previous(index, (shown, &old), (key, &view), handle);
                     rewritten(kin, kept);
                     if kept {
                         drop(held);
@@ -7254,15 +7232,8 @@ impl HostHeap {
                     return Some(view);
                 }
                 let old = view_at(shown as u32, (shown >> 32) as u32);
-                let kept = old.is_some_and(|old| {
-                    let kin = kin(&old, &view);
-                    keeps_shown(kin)
-                        || kin == Kin::Moved
-                            && keep_moved()
-                            && is_texture_view(&old)
-                            && self.keep_safely(index, (shown, &old), (key, &view), handle)
-                        || kin == Kin::Other && is_texture_view(&old) && self.keep_other(index, (shown, &old), (key, &view), handle)
-                });
+                let kept = shown != 0
+                    && old.is_some_and(|old| self.can_keep_previous(index, (shown, &old), (key, &view), handle).1);
                 if shown == 0 || !kept {
                     #[cfg(feature = "diagnostics")]
                     note_before(index, shown, "neutral, new texture");
@@ -7443,6 +7414,43 @@ impl HostHeap {
             && index < self.count
             && self.slot_meta.get(index as usize).is_some_and(|m| m.quick.load(std::sync::atomic::Ordering::Acquire) == key)
             && super::record_live(i, generation)
+    }
+
+    /// Combined hot-path check for [`crate::draw::State::table_entry`]:
+    /// records `table_read` (`SeqCst`, strictly BEFORE reading the title
+    /// descriptor record at `handle`), reads `words`, and checks whether the
+    /// host slot was already mirrored from `words` using a single `slot_meta`
+    /// lookup.
+    #[inline]
+    pub(crate) fn read_table_slot_and_check(
+        &self,
+        index: u32,
+        handle: u64,
+        frame: u64,
+        mark_read: bool,
+        entry_quick: bool,
+    ) -> ([u32; 3], bool) {
+        use std::sync::atomic::Ordering::{Acquire, Relaxed, SeqCst};
+        let meta = self.slot_meta.get(index as usize);
+        if mark_read
+            && !self.sampler
+            && let Some(m) = meta
+        {
+            let now = (frame as u32).wrapping_add(1).max(1);
+            let old = m.table_read.load(Relaxed);
+            if old != now {
+                let _ = m.table_read.compare_exchange(old, now, SeqCst, Relaxed);
+            }
+        }
+        // SAFETY: a descriptor slot in title memory, as `mirror` reads it.
+        let words = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+        let [tag, i, generation] = words;
+        if !entry_quick || tag != VIEW_TAG || index >= self.count || !quick_mirror() {
+            return (words, false);
+        }
+        let key = u64::from(generation) << 32 | u64::from(i);
+        let already = meta.is_some_and(|m| m.quick.load(Acquire) == key) && super::record_live(i, generation);
+        (words, already)
     }
 
     /// Notes (or forgets) a slot holding a ray-tracing structure's view, for

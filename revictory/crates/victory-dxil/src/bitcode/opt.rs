@@ -108,6 +108,7 @@ pub struct Usage {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum Key {
     BufferRead(usize, u32, Vec<V>),
+    RayQueryRead(usize, u32, Vec<V>),
     Bin(u8, u8, V, V),
     Cast(u8, Ty, V),
     Cmp(u8, V, V),
@@ -2807,6 +2808,8 @@ impl Module {
                     || short.starts_with("cutStream")
                     || short.starts_with("discard")
                     || short.starts_with("textureStore")
+                    || short.starts_with("rayQuery_")
+                    || short == "allocateRayQuery"
                 {
                     return false;
                 }
@@ -2853,6 +2856,70 @@ impl Module {
             );
         }
         entry
+    }
+
+    /// Whether instruction `i` mutates per-lane `RayQuery` handle state
+    /// (`TraceRayInline`, `Proceed`, `Abort`, `CommitNonOpaqueTriangleHit`,
+    /// `CommitProceduralPrimitiveHit`).
+    fn is_rayquery_mutator(&self, i: u32) -> bool {
+        let Op::Call(f, _) = &self.insts[i as usize].op else {
+            return false;
+        };
+        matches!(
+            self.funcs[*f as usize].name.as_str(),
+            "dx.op.rayQuery_TraceRayInline"
+                | "dx.op.rayQuery_Proceed.i1"
+                | "dx.op.rayQuery_Abort"
+                | "dx.op.rayQuery_CommitNonOpaqueTriangleHit"
+                | "dx.op.rayQuery_CommitProceduralPrimitiveHit"
+        )
+    }
+
+    /// Whether instruction `i` is a side-effect-free `RayQuery` state read
+    /// (`StateScalar`, `StateVector`, `StateMatrix`), returning `(func, args)`.
+    fn rayquery_state_read(&self, i: u32) -> Option<(u32, &[V])> {
+        let Op::Call(f, args) = &self.insts[i as usize].op else {
+            return None;
+        };
+        let name = self.funcs[*f as usize].name.as_str();
+        (name.starts_with("dx.op.rayQuery_StateScalar.")
+            || name.starts_with("dx.op.rayQuery_StateVector.")
+            || name.starts_with("dx.op.rayQuery_StateMatrix."))
+            .then_some((*f, args.as_slice()))
+    }
+
+    /// Per-block `RayQuery` state regions for dominator-tree CSE of
+    /// `rayQuery_State*` reads across blocks with no intervening mutating
+    /// `rayQuery_*` call (`TraceRayInline`, `Proceed`, `Abort`, `Commit*`).
+    /// Returns `None` immediately for non-RT shaders (zero overhead).
+    fn rayquery_regions(&self, tree: &Tree) -> Option<Vec<usize>> {
+        let any_rq = tree
+            .order
+            .iter()
+            .any(|&b| self.blocks[b].body.iter().any(|&i| self.rayquery_state_read(i).is_some()));
+        if !any_rq {
+            return None;
+        }
+        let n = self.blocks.len();
+        let mut entry: Vec<_> = (0..n).collect();
+        let mut exit = vec![None; n];
+        for &b in &tree.order {
+            if let Some((&p, rest)) = tree.preds[b].split_first()
+                && let Some(region) = exit[p]
+                && rest.iter().all(|&p| exit[p] == Some(region))
+            {
+                entry[b] = region;
+            }
+            exit[b] = Some(
+                self.blocks[b]
+                    .body
+                    .iter()
+                    .rev()
+                    .find(|&&i| self.is_rayquery_mutator(i))
+                    .map_or(entry[b], |&i| n + i as usize),
+            );
+        }
+        Some(entry)
     }
 
     /// For a raw-buffer SRV `dx.op.rawBufferLoad.*` (`ResourceProperties` kind
@@ -2963,6 +3030,9 @@ impl Module {
         let effects = self.effects();
         let tree = self.dominator_tree();
         let regions = (passes & DOM_LOADS != 0).then(|| self.srv_memory_regions(&tree, &effects));
+        let rq_regions = (passes & (LOADS | DOM_LOADS) != 0)
+            .then(|| self.rayquery_regions(&tree))
+            .flatten();
         let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
         let mut changed = false;
         // Joins of one value: until none is left (one gone can leave
@@ -3059,6 +3129,7 @@ impl Module {
                 None => v,
             };
             let mut region = regions.as_ref().map_or(0, |r| r[b]);
+            let mut rq_region = rq_regions.as_ref().map_or(0, |r| r[b]);
             read.clear();
             // Two joins of the same values from the same blocks are one.
             if passes & REUSE != 0 && self.blocks[b].phis.len() > 1 {
@@ -3123,8 +3194,16 @@ impl Module {
                 let class = self.class(&effects, i);
                 let across = if passes & REUSE != 0 && class == Effect::Pure {
                     self.key(i)
-                } else if regions.is_some() && class == Effect::Reads {
-                    self.raw_srv_key(i, region)
+                } else if class == Effect::Reads {
+                    if rq_regions.is_some()
+                        && let Some((f, args)) = self.rayquery_state_read(i)
+                    {
+                        Some(Key::RayQueryRead(rq_region, f, args.to_vec()))
+                    } else if regions.is_some() {
+                        self.raw_srv_key(i, region)
+                    } else {
+                        None
+                    }
                 } else {
                     None
                 };
@@ -3153,6 +3232,9 @@ impl Module {
                 if class == Effect::Writes {
                     if self.is_global_buffer_write(&effects, i) {
                         region = self.blocks.len() + i as usize;
+                    }
+                    if rq_regions.is_some() && self.is_rayquery_mutator(i) {
+                        rq_region = self.blocks.len() + i as usize;
                     }
                     read.clear();
                 }

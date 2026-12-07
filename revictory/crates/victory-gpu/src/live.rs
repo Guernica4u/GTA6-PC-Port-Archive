@@ -346,8 +346,11 @@ pub(crate) static FRAME_INTERVAL_MS: LiveF32 = LiveF32::new("VICTORY_FRAME_INTER
 });
 /// The waiting for host pipelines allowed per title frame
 /// (`crate::pipeline` make, `VICTORY_PIPELINE_WAIT_MS`).
+/// Defaults to 4 ms so cached PSO library loads (0.2-2 ms) still land on the
+/// first frame while cold compiles during streaming/cruise never hitch a frame
+/// for 50-500 ms (screen passes and `Lasting` pipelines use their own budgets).
 pub(crate) static PIPELINE_WAIT_MS: LiveF32 = LiveF32::new("VICTORY_PIPELINE_WAIT_MS", || {
-    let millis = std::env::var("VICTORY_PIPELINE_WAIT_MS").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(500);
+    let millis = std::env::var("VICTORY_PIPELINE_WAIT_MS").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(4);
     tracing::info!(millis, "host pipeline wait budget per frame");
     millis as f32
 });

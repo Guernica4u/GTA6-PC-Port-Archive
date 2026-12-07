@@ -1698,14 +1698,15 @@ thread_local! {
 static BY_THREAD: Mutex<BTreeMap<u32, [u64; 4]>> = Mutex::new(BTreeMap::new());
 
 /// How many pages after one a thread touched, the one after the page it touched
-/// before, are mapped ahead beside it (`VICTORY_SOFT_AHEAD`, 0; at most 64).
+/// before, are mapped ahead beside it (`VICTORY_SOFT_AHEAD`, default 4; at
+/// most 64; 0 disables prefetch).
 fn ahead() -> usize {
     static AHEAD: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     #[cfg(test)]
     if let Some(n) = AHEAD_IN_TEST.get() {
         return n;
     }
-    *AHEAD.get_or_init(|| std::env::var("VICTORY_SOFT_AHEAD").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0usize).min(64))
+    *AHEAD.get_or_init(|| std::env::var("VICTORY_SOFT_AHEAD").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(4usize).min(64))
 }
 
 #[cfg(test)]

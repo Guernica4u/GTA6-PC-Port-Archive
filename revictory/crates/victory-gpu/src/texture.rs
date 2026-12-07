@@ -2651,6 +2651,13 @@ pub(crate) fn holds_at(resource: This, address: u64, first: u32) -> HeldThere {
     let Some(copy) = crate::resource::made_copy(resource) else {
         return HeldThere::Unknown;
     };
+    holds_copy_at(resource, &copy, address, first)
+}
+
+/// Same as [`holds_at`], checked against a specific host copy `copy` (current
+/// or recently replaced by a mip upgrade / sparse repack) that a slot still
+/// holds.
+pub(crate) fn holds_copy_at(resource: This, copy: &crate::resource::HostTexture, address: u64, first: u32) -> HeldThere {
     let Some((from, held)) = *copy.holds.lock().unwrap_or_else(|e| e.into_inner()) else {
         return HeldThere::Unknown;
     };

@@ -755,10 +755,12 @@ fn a_kept_copy_is_intact_until_it_is_filled_again() {
 /// buffer views none.
 #[test]
 fn a_slot_kept_as_another_texture_holds_for_its_time() {
-    let other = SafeKeep { shown: 1, new: 2, handle: 0, copy: None, kept: true, at: 0, until: Some(1000) };
-    // (`VICTORY_KEEP_OTHER` is off unless set.)
+    let other = SafeKeep { shown: 1, new: 2, handle: 0, copy: None, kept: true, at: 0, until: Some(500) };
+    // (`VICTORY_KEEP_OTHER` is on by default unless set to `0`.)
+    assert!(keep_other(), "VICTORY_KEEP_OTHER should default on");
+    assert_eq!(keep_other_ms(), 500);
     assert_eq!(other.holds_now(10), keep_other());
-    assert!(!other.holds_now(1000), "its time is up");
+    assert!(!other.holds_now(500), "its time is up");
     let moved = SafeKeep { until: None, ..other };
     assert_eq!(moved.holds_now(5000), keep_moved());
     assert!(!SafeKeep { kept: false, ..moved }.holds_now(0));
@@ -771,6 +773,7 @@ fn a_slot_kept_as_another_texture_holds_for_its_time() {
     buffer[0] = 1;
     assert_eq!(view_shape(&View::Placed(false, buffer, desc)), None);
     assert_eq!(view_shape(&View::Shader(0, Some([71, 4, 0, 0, 0, 0, 0, 0, 0, 0]))), Some((71, 4)));
+    assert_eq!(view_shape(&View::Shader(0, Some([0, 4, 0, 0, 0, 0, 0, 0, 0, 0]))), None);
 }
 /// The stand-in is gray; transparent by default (smoke and other alpha-blended
 /// billboards must not draw as gray quads, MiniVI #420), opaque when asked.

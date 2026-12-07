@@ -70,8 +70,9 @@ pub fn more() -> bool {
 /// the title keeps alive until the list has run. `1` holds a deferred enhanced
 /// global barrier (coalesced across `Rec::quiet` and across legacy transitions
 /// with no work between, so `VICTORY_JOIN_BARRIERS_MORE` still folds depth and
-/// buffer round-trips).
-struct Held(Vec<D3D12_RESOURCE_BARRIER>, Option<crate::list::groups::Scopes>);
+/// buffer round-trips); `2` holds deferred enhanced buffer barriers emitted in
+/// the same `ID3D12GraphicsCommandList7::Barrier` call as `1`.
+struct Held(Vec<D3D12_RESOURCE_BARRIER>, Option<crate::list::groups::Scopes>, Vec<D3D12_BUFFER_BARRIER>);
 
 // SAFETY: borrowed interface pointers of free-threaded objects.
 unsafe impl Send for Held {}
@@ -287,7 +288,13 @@ impl Rec {
         } else {
             None
         };
-        Self { list, list1, list6, list7, any: AtomicBool::new(false), held: Mutex::new(Held(Vec::new(), None)) }
+        Self { list, list1, list6, list7, any: AtomicBool::new(false), held: Mutex::new(Held(Vec::new(), None, Vec::new())) }
+    }
+
+    /// Whether this command list supports D3D12 Enhanced Barriers (`ID3D12GraphicsCommandList7`).
+    #[inline]
+    pub(crate) fn has_enhanced(&self) -> bool {
+        self.list7.is_some()
     }
 
     /// Records `barriers` now, or holds them for the next use of the list.
@@ -401,7 +408,7 @@ impl Rec {
             }
         }
         STATS[0].fetch_add(1, Relaxed);
-        self.any.store(!held.0.is_empty() || held.1.is_some(), Relaxed);
+        self.any.store(!held.0.is_empty() || held.1.is_some() || !held.2.is_empty(), Relaxed);
     }
 
     /// The list for state that no barrier has to go before: the root
@@ -433,6 +440,15 @@ impl Rec {
             self.flush();
         }
         self.list6.as_ref()
+    }
+
+    /// Cached `ID3D12GraphicsCommandList7`, with held barriers recorded first
+    /// (for direct enhanced barriers in host passes such as HWRT).
+    pub(crate) fn list7(&self) -> Option<&ID3D12GraphicsCommandList7> {
+        if self.any.load(Relaxed) {
+            self.flush();
+        }
+        self.list7.as_ref()
     }
 
     /// Records one enhanced global barrier (held and coalesced with adjacent
@@ -498,6 +514,51 @@ impl Rec {
         true
     }
 
+    /// Records one enhanced buffer barrier (held and coalesced into the same
+    /// `ID3D12GraphicsCommandList7::Barrier` call as a pending enhanced global
+    /// barrier when `on()` is enabled); `false` if enhanced barriers are
+    /// unavailable on this list.
+    ///
+    /// # Safety
+    /// An open list; `barrier.pResource` is kept alive until the list finishes.
+    pub(crate) unsafe fn buffer_barrier(&self, barrier: D3D12_BUFFER_BARRIER) -> bool {
+        let Some(list7) = self.list7.as_ref() else {
+            return false;
+        };
+        if on() {
+            let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+            let target_raw = barrier.pResource.as_ref().map(|r| windows::core::Interface::as_raw(r) as usize);
+            let dup = target_raw.is_some()
+                && held.2.iter().any(|h| {
+                    h.pResource.as_ref().map(|r| windows::core::Interface::as_raw(r) as usize) == target_raw
+                });
+            if dup {
+                let group = D3D12_BARRIER_GROUP {
+                    Type: D3D12_BARRIER_TYPE_BUFFER,
+                    NumBarriers: held.2.len() as u32,
+                    Anonymous: D3D12_BARRIER_GROUP_0 { pBufferBarriers: held.2.as_ptr() },
+                };
+                // SAFETY: open list; buffered resources stay alive until reset.
+                unsafe { list7.Barrier(&[group]) };
+                held.2.clear();
+            }
+            held.2.push(barrier);
+            self.any.store(true, Relaxed);
+            return true;
+        }
+        if self.any.load(Relaxed) {
+            self.flush();
+        }
+        let group = D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_BUFFER,
+            NumBarriers: 1,
+            Anonymous: D3D12_BARRIER_GROUP_0 { pBufferBarriers: &barrier },
+        };
+        // SAFETY: open list; `barrier` outlives the call.
+        unsafe { list7.Barrier(&[group]) };
+        true
+    }
+
     /// What is held goes to the list, in one call.
     fn flush(&self) {
         let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
@@ -509,17 +570,33 @@ impl Rec {
             held.0.clear();
             STATS[1].fetch_add(1, Relaxed);
         }
-        if let Some(scopes) = held.1.take()
+        let g = held.1.take();
+        let has_bufs = !held.2.is_empty();
+        if (g.is_some() || has_bufs)
             && let Some(list7) = self.list7.as_ref()
         {
-            let barrier = to_d3d12_global(scopes);
-            let group = D3D12_BARRIER_GROUP {
-                Type: D3D12_BARRIER_TYPE_GLOBAL,
-                NumBarriers: 1,
-                Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: &barrier },
-            };
-            // SAFETY: open list; `barrier` outlives the call.
-            unsafe { list7.Barrier(&[group]) };
+            let global_b = g.map(to_d3d12_global);
+            let mut groups: [D3D12_BARRIER_GROUP; 2] = [D3D12_BARRIER_GROUP::default(); 2];
+            let mut n = 0usize;
+            if let Some(ref gb) = global_b {
+                groups[n] = D3D12_BARRIER_GROUP {
+                    Type: D3D12_BARRIER_TYPE_GLOBAL,
+                    NumBarriers: 1,
+                    Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: gb },
+                };
+                n += 1;
+            }
+            if has_bufs {
+                groups[n] = D3D12_BARRIER_GROUP {
+                    Type: D3D12_BARRIER_TYPE_BUFFER,
+                    NumBarriers: held.2.len() as u32,
+                    Anonymous: D3D12_BARRIER_GROUP_0 { pBufferBarriers: held.2.as_ptr() },
+                };
+                n += 1;
+            }
+            // SAFETY: open list; `global_b` and `held.2` outlive the call.
+            unsafe { list7.Barrier(&groups[..n]) };
+            held.2.clear();
         }
     }
 }
@@ -849,7 +926,7 @@ mod tests {
             access_before: access::UNORDERED_ACCESS,
             access_after: access::INDIRECT_ARGUMENT | access::SHADER_RESOURCE,
         };
-        let mut held = Held(vec![tr, named_uav], Some(partial));
+        let mut held = Held(vec![tr, named_uav], Some(partial), Vec::new());
         // Generic null UAV widens partial global barrier to full ALL/COMMON -> ALL/COMMON
         // and folds held named/null UAVs (never downgrading to UAV-only).
         assert_eq!(held.absorb_null_uav(&null_uav), Some(2));
@@ -882,7 +959,7 @@ mod tests {
             access_before: access::UNORDERED_ACCESS,
             access_after: access::INDIRECT_ARGUMENT | access::SHADER_RESOURCE,
         };
-        let mut held = Held(vec![tr, uav], Some(partial));
+        let mut held = Held(vec![tr, uav], Some(partial), Vec::new());
         assert_eq!(held.fold_held_null_uav(), 1);
         assert_eq!(held.0.len(), 1);
         assert_eq!(held.0[0].Type, D3D12_RESOURCE_BARRIER_TYPE_TRANSITION);

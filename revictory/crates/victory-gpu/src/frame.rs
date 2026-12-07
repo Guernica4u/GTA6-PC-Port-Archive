@@ -255,6 +255,7 @@ pub(crate) extern "system" fn wait(
         // Tokens count frames (consecutive), not ticks.
         let frame = FRAME.fetch_add(1, Ordering::Relaxed) + 1;
         pace::begun();
+        bench_record_frame();
         if !token.is_null() {
             // SAFETY: checked non-null; the title passes its token.
             unsafe { token.write(frame) };
@@ -363,6 +364,38 @@ pub(crate) extern "system" fn statistics(
         unsafe { count.write(0) };
     }
     S_OK
+}
+
+/// Exact per-frame frametime capture for automated benchmarks (zero overhead
+/// when inactive — gated by a single relaxed atomic load).
+static BENCH_SAMPLING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static BENCH_SAMPLES: Mutex<(Option<Instant>, Vec<f64>)> = Mutex::new((None, Vec::new()));
+
+#[inline]
+fn bench_record_frame() {
+    if !BENCH_SAMPLING.load(Ordering::Relaxed) {
+        return;
+    }
+    let now = Instant::now();
+    let mut guard = BENCH_SAMPLES.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(prev) = guard.0.replace(now) {
+        guard.1.push(now.duration_since(prev).as_secs_f64() * 1000.0);
+    }
+}
+
+pub(crate) fn bench_sample_begin() {
+    let mut guard = BENCH_SAMPLES.lock().unwrap_or_else(|e| e.into_inner());
+    guard.0 = Some(Instant::now());
+    guard.1.clear();
+    guard.1.reserve(2048);
+    BENCH_SAMPLING.store(true, Ordering::Release);
+}
+
+pub(crate) fn bench_sample_end() -> Vec<f64> {
+    BENCH_SAMPLING.store(false, Ordering::Release);
+    let mut guard = BENCH_SAMPLES.lock().unwrap_or_else(|e| e.into_inner());
+    guard.0 = None;
+    std::mem::take(&mut guard.1)
 }
 
 #[cfg(test)]

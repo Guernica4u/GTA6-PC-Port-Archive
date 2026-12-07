@@ -6077,19 +6077,10 @@ impl State {
         now: &mut MemoStamp,
         buf_epoch: &mut u64,
     ) {
-        // (Said before the record is read: `HostHeap::table_reads`.)
-        if crate::tablewrite::on() {
-            host.table_reads(index, frame);
-        }
-        // SAFETY: a descriptor slot in title memory, as `mirror` reads it.
-        let words = unsafe { (handle as *const [u32; 3]).read_unaligned() };
-        // Made from this record already, as `mirror` would find first, and
-        // gone through by this list with nothing changed since: nothing to
-        // do but say so, without the view (`VICTORY_ENTRY_QUICK`, on; `0`:
-        // the view made each time). Most entries of most draws (105,925 of
-        // 185,417 a frame, play-1127-1026), each a view looked up and copied
-        // for nothing (4 % of the translating threads' time).
-        let already_made = entry_quick && host.made_from(index, words);
+        // Record `table_read` before reading the title record, then check if
+        // the host slot was already mirrored from these words (`VICTORY_ENTRY_QUICK`).
+        let (words, already_made) =
+            host.read_table_slot_and_check(index, handle, frame, crate::tablewrite::on(), entry_quick);
         if already_made {
             if kept && kind == ResourceType::Cbv {
                 if let Some(size) = crate::descriptor::inline_constant_size(words) {
@@ -6700,16 +6691,13 @@ impl State {
             let recording = self.recording;
             let heap_ptr = std::ptr::from_ref(heap) as usize;
             let mut from_slab = false;
-            let first_opt = if victory_shader::emit::nvidia_mode()
-                && self.dyn_slab.0 == heap_ptr
-                && self.dyn_slab.2 >= n
-            {
+            let first_opt = if self.dyn_slab.0 == heap_ptr && self.dyn_slab.2 >= n {
                 let f = self.dyn_slab.1;
                 self.dyn_slab.1 += n;
                 self.dyn_slab.2 -= n;
                 from_slab = true;
                 Some(f)
-            } else if victory_shader::emit::nvidia_mode() && n < 32 {
+            } else if n < 32 {
                 const SLAB: u32 = 32;
                 if let Some(slab_first) = Self::take_dynamic(host, SLAB) {
                     self.dynamic.push((heap_ptr, slab_first, SLAB));
@@ -6731,7 +6719,7 @@ impl State {
                 made.push((slot, u32::MAX));
                 continue;
             };
-            self.fresh_tables.insert(key, FreshTable { first, epoch: 0, ready: Vec::new(), part });
+            self.fresh_tables.insert(key, FreshTable { first, epoch: 0, ready: Few::default(), part });
             if !from_slab {
                 self.dynamic.push((heap_ptr, first, n));
                 if holds && crate::descriptor::host::null_released() {
@@ -6745,9 +6733,10 @@ impl State {
             // They are such a table's, whatever they hold. (Of a big one,
             // which may lie over slots shaders pick by index, only the ones
             // the shader names.)
+            let frame_now = crate::frame::current();
             if let Some(title) = title_first {
                 for k in (0..n).filter(|&k| n <= 64 || group.entry(k).is_some()) {
-                    host.slot_tabled(title + k);
+                    host.tabled_in(title + k, false, frame_now);
                 }
             }
             // The whole range: a shader may index past the entries its
@@ -7663,6 +7652,11 @@ impl<T: Copy, const N: usize> Few<T, N> {
             self.many.push(what);
         }
     }
+
+    fn clear(&mut self) {
+        self.len = 0;
+        self.many.clear();
+    }
 }
 
 impl<T, const N: usize> std::ops::Deref for Few<T, N> {
@@ -7696,7 +7690,7 @@ struct FreshTable {
     /// tested depth target) read were brought up to date, and whether that read the
     /// tested depth target.
     epoch: u64,
-    ready: Vec<((usize, usize, bool, usize), bool)>,
+    ready: Few<((usize, usize, bool, usize), bool), 4>,
 }
 
 /// Since the last frame-rate line: draws and dispatches whose table was made

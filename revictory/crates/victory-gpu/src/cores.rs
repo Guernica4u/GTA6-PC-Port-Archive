@@ -330,14 +330,18 @@ fn lane_core() -> bool {
     if explicit.is_some() {
         return lane_core_from(explicit, true, false);
     }
-    static SYMMETRIC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static MULTI_CCD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let cache_on = cache_cores();
-    let symmetric = cache_on
-        && *SYMMETRIC.get_or_init(|| {
+    let multi_ccd = cache_on
+        && *MULTI_CCD.get_or_init(|| {
             let sets = cpu_sets();
-            fast_by_class(&sets).is_empty() && symmetric_complexes(&sets, cached_l3_complexes()).is_some()
+            if !fast_by_class(&sets).is_empty() {
+                return false;
+            }
+            symmetric_complexes(&sets, cached_l3_complexes()).is_some()
+                || !fast_by_cache(&sets, &l3_of_sets()).is_empty()
         });
-    lane_core_from(None, cache_on, symmetric)
+    lane_core_from(None, cache_on, multi_ccd)
 }
 
 /// Whether the submitting thread and those it waits for run at a priority the

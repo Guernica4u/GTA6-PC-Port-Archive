@@ -965,6 +965,84 @@ pub(crate) fn module() -> HleModule {
     }
 }
 
+/// Mutes all WASAPI audio sessions belonging to this process when
+/// `VICTORY_MUTE=1` (used by automated benchmarks so overnight runs stay
+/// silent without touching system master volume or audio timer resolution).
+#[cfg(windows)]
+pub fn start_mute_if_requested() {
+    if std::env::var_os("VICTORY_MUTE").is_none_or(|v| v != "1") {
+        return;
+    }
+    static STARTED: OnceLock<()> = OnceLock::new();
+    STARTED.get_or_init(|| {
+        let _ = std::thread::Builder::new()
+            .name("victory-mute".into())
+            .spawn(mute_own_sessions_loop);
+    });
+}
+
+#[cfg(windows)]
+fn mute_own_sessions_loop() {
+    use windows::Win32::Media::Audio::{
+        IAudioSessionControl2, IAudioSessionManager2, IMMDeviceEnumerator, ISimpleAudioVolume,
+        MMDeviceEnumerator, eConsole, eMultimedia, eRender,
+    };
+    use windows::Win32::System::Com::{
+        CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
+    };
+    use windows::core::Interface;
+
+    let pid = std::process::id();
+    // SAFETY: standard MTA COM initialization on a dedicated thread.
+    let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+    let mut logged = false;
+    let started = Instant::now();
+    loop {
+        let mut muted_any = false;
+        // SAFETY: read-only WASAPI session enumeration + ISimpleAudioVolume::SetMute for our own PID.
+        unsafe {
+            if let Ok(enumerator) =
+                CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL)
+            {
+                for role in [eMultimedia, eConsole] {
+                    let Ok(device) = enumerator.GetDefaultAudioEndpoint(eRender, role) else {
+                        continue;
+                    };
+                    let Ok(mgr) = device.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) else {
+                        continue;
+                    };
+                    let Ok(sessions) = mgr.GetSessionEnumerator() else {
+                        continue;
+                    };
+                    let count = sessions.GetCount().unwrap_or(0);
+                    for i in 0..count {
+                        let Ok(ctrl) = sessions.GetSession(i) else {
+                            continue;
+                        };
+                        let Ok(ctrl2) = ctrl.cast::<IAudioSessionControl2>() else {
+                            continue;
+                        };
+                        if ctrl2.GetProcessId().ok() != Some(pid) {
+                            continue;
+                        }
+                        if let Ok(vol) = ctrl.cast::<ISimpleAudioVolume>()
+                            && vol.SetMute(true, std::ptr::null()).is_ok()
+                        {
+                            muted_any = true;
+                        }
+                    }
+                }
+            }
+        }
+        if muted_any && !logged {
+            logged = true;
+            tracing::info!(pid, "audio muted for this process (VICTORY_MUTE=1)");
+        }
+        let sleep_ms = if started.elapsed().as_secs() < 30 { 100 } else { 1000 };
+        std::thread::sleep(std::time::Duration::from_millis(sleep_ms));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

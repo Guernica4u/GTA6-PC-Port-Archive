@@ -674,6 +674,10 @@ struct Lower<'a> {
     rq: rayquery::Plan,
     /// `RayQuery` handle per lifted query.
     rq_handles: HashMap<usize, V>,
+    /// Shared `RayQuery` handles keyed by interference-colored handle slot
+    /// (`Plan::handle_slots`) so sequential / mutually exclusive queries with
+    /// identical `const_ray_flags` reuse one handle (cutting VGPR pressure).
+    rq_slot_handles: HashMap<usize, V>,
     /// Selector join per merged query ([`rayquery::MergedQuery`]).
     rq_merge_phis: HashMap<usize, V>,
     /// `(tlas_root_slot, table_root_slot, table_dword)` of the lifted queries.
@@ -1365,6 +1369,7 @@ impl<'a> Lower<'a> {
             tlas_srvs: rq.tlas_bindings.clone(),
             rq,
             rq_handles: HashMap::new(),
+            rq_slot_handles: HashMap::new(),
             rq_merge_phis: HashMap::new(),
         }
     }

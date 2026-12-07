@@ -201,6 +201,16 @@ fn borderless_cell() -> &'static std::sync::atomic::AtomicBool {
 pub fn frames_begun() -> u64 {
     frame::current()
 }
+
+/// Begins collecting per-frame deltas (in ms) for automated benchmarks.
+pub fn bench_sample_begin() {
+    frame::bench_sample_begin();
+}
+
+/// Stops collecting per-frame deltas and returns all recorded frame times (ms).
+pub fn bench_sample_end() -> Vec<f64> {
+    frame::bench_sample_end()
+}
 #[cfg(windows)]
 pub use memory::ready_ahead as title_memory_ready_ahead;
 #[cfg(windows)]

@@ -319,6 +319,10 @@ pub(super) struct Plan {
     pub merged_by_block: HashMap<usize, Vec<usize>>,
     /// Unique `(tlas_slot, table_root_slot, table_dword)` bindings to declare.
     pub tlas_bindings: Vec<(u8, u8, u32)>,
+    /// Interference-colored handle slot per query in `query_list`. Queries
+    /// assigned the same slot share one `allocateRayQuery` handle (they have
+    /// identical `const_ray_flags` and provably disjoint live ranges).
+    pub handle_slots: Vec<usize>,
     /// Traversal loops found (`bvh64` sites, `bvh32` outer loops and lone
     /// sites) and lifted, for the counters ([`super::super::RayQueries`]).
     pub found: [u16; 2],
@@ -1121,7 +1125,127 @@ pub(super) fn analyze(parts: &Parts<'_>) -> Plan {
         .map(|((table_slot, table_dword), tlas_slot)| (tlas_slot, table_slot, table_dword))
         .collect();
     plan.tlas_bindings.sort_unstable();
+    assign_handle_slots(parts.p, &mut plan);
     plan
+}
+
+/// Assigns shared `RayQuery` handle slots (`plan.handle_slots`) via greedy
+/// interference graph coloring across `plan.query_list`.
+///
+/// Two queries may share a single `dx.op.allocateRayQuery` handle iff:
+/// 1. They have identical `const_ray_flags`, AND
+/// 2. Neither query's `header` lies inside the other query's live-block set
+///    (from `header` through every callback/post-loop block that reads its
+///    committed/candidate state), guaranteeing neither `TraceRayInline` can
+///    ever clobber a handle whose committed state is still live.
+fn assign_handle_slots(p: &Program, plan: &mut Plan) {
+    let n = plan.query_list.len();
+    plan.handle_slots.clear();
+    if n == 0 {
+        return;
+    }
+    if n == 1 {
+        plan.handle_slots.push(0);
+        return;
+    }
+    // Collect all IR blocks that read each query's handle (loop blocks + attr loads).
+    let mut use_blocks: Vec<HashSet<usize>> = plan
+        .query_list
+        .iter()
+        .map(|q| {
+            let mut s = q.loop_blocks.clone();
+            s.insert(q.header);
+            s
+        })
+        .collect();
+    for (&site, al) in &plan.attr_loads {
+        match al.source {
+            AttrSource::Single(qidx) => {
+                if qidx < n {
+                    use_blocks[qidx].insert(site.0);
+                }
+            }
+            AttrSource::Merged(midx) => {
+                if let Some(mq) = plan.merged_queries.get(midx) {
+                    for &qidx in &mq.queries {
+                        if qidx < n {
+                            use_blocks[qidx].insert(site.0);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Compute live block set for each query: blocks reachable forward from
+    // `header` AND backward from `use_blocks` without crossing `header` again.
+    let mut live_blocks: Vec<HashSet<usize>> = Vec::with_capacity(n);
+    for (qidx, q) in plan.query_list.iter().enumerate() {
+        let mut fwd = HashSet::new();
+        let mut stack = vec![q.header];
+        while let Some(b) = stack.pop() {
+            if !fwd.insert(b) {
+                continue;
+            }
+            if let Some(blk) = p.blocks.get(b) {
+                for succ in blk.exit.successors() {
+                    if !fwd.contains(&succ) {
+                        stack.push(succ);
+                    }
+                }
+            }
+        }
+        let mut bwd = HashSet::new();
+        let mut bstack: Vec<usize> = use_blocks[qidx].iter().copied().collect();
+        while let Some(b) = bstack.pop() {
+            if !bwd.insert(b) || b == q.header {
+                continue;
+            }
+            if let Some(blk) = p.blocks.get(b) {
+                for &pred in &blk.preds {
+                    if !bwd.contains(&pred) {
+                        bstack.push(pred);
+                    }
+                }
+            }
+        }
+        let mut live: HashSet<usize> = fwd.into_iter().filter(|b| bwd.contains(b)).collect();
+        live.extend(q.loop_blocks.iter().copied());
+        live.insert(q.header);
+        live_blocks.push(live);
+    }
+
+    // Greedy graph coloring per `const_ray_flags`.
+    let mut slot_members: Vec<(u32, Vec<usize>)> = Vec::new();
+    plan.handle_slots.resize(n, 0);
+    for qidx in 0..n {
+        let flags = plan.query_list[qidx].const_ray_flags;
+        let hdr = plan.query_list[qidx].header;
+        let mut chosen = None;
+        for (slot, (s_flags, members)) in slot_members.iter().enumerate() {
+            if *s_flags != flags {
+                continue;
+            }
+            let conflicts = members.iter().any(|&m| {
+                live_blocks[m].contains(&hdr) || live_blocks[qidx].contains(&plan.query_list[m].header)
+            });
+            if !conflicts {
+                chosen = Some(slot);
+                break;
+            }
+        }
+        match chosen {
+            Some(slot) => {
+                slot_members[slot].1.push(qidx);
+                plan.handle_slots[qidx] = slot;
+            }
+            None => {
+                let slot = slot_members.len();
+                slot_members.push((flags, vec![qidx]));
+                plan.handle_slots[qidx] = slot;
+            }
+        }
+    }
 }
 
 struct SurvivingMeta {
@@ -6792,9 +6916,18 @@ impl<'a> Lower<'a> {
             }
         }
 
-        // 2. Allocate `RayQuery` handle in entry block (dominates all post-loop uses!)
-        //    and obtain the TLAS SRV handle (either root TLAS SRV or `ResourceDescriptorHeap`).
-        let rq = self.s.allocate_ray_query(self.s.entry, q.const_ray_flags);
+        // 2. Allocate (or reuse a disjoint-lifetime same-flags) `RayQuery` handle
+        //    in entry block (dominates all post-loop uses!) and obtain the TLAS
+        //    SRV handle (either root TLAS SRV or `ResourceDescriptorHeap`).
+        let handle_slot = self.rq.handle_slots.get(qidx).copied().unwrap_or(qidx);
+        let rq = match self.rq_slot_handles.get(&handle_slot).copied() {
+            Some(existing) => existing,
+            None => {
+                let h = self.s.allocate_ray_query(self.s.entry, q.const_ray_flags);
+                self.rq_slot_handles.insert(handle_slot, h);
+                h
+            }
+        };
         self.rq_handles.insert(qidx, rq);
         let tlas_handle = match q.tlas {
             TlasSource::RootTable { tlas_slot, .. } => self.s.root_tlas_handle(tlas_slot),
@@ -7501,15 +7634,64 @@ impl<'a> Lower<'a> {
                 }
             }
             AttrSource::Merged(midx) => {
-                let sel_phi = *self
-                    .rq_merge_phis
-                    .get(&midx)
-                    .ok_or("RayQuery merge selector PHI not yet created")?;
                 let queries = self.rq.merged_queries[midx].queries.clone();
                 let has_none = self.rq.merged_queries[midx]
                     .pred_query
                     .iter()
                     .any(|x| x.is_none());
+                // Fast path: when every incoming path carries a query and all of
+                // them share one interference-colored `RayQuery` handle, read it
+                // directly without branching on `sel_phi`!
+                let shared_rq = if !has_none && !queries.is_empty() {
+                    let first = self.rq_handles.get(&queries[0]).copied();
+                    first.filter(|&h| {
+                        queries[1..]
+                            .iter()
+                            .all(|q| self.rq_handles.get(q).copied() == Some(h))
+                    })
+                } else {
+                    None
+                };
+                if let Some(rq) = shared_rq {
+                    if let Some(g) = guard {
+                        let word_count = match al.kind {
+                            AttrKind::ObjToWorldRow(_) => 4,
+                            AttrKind::SynthTriVertex(_) => 3,
+                            _ => 1,
+                        };
+                        let zero = self.s.m.i32(0);
+                        let pre_blk = self.cur;
+                        let read_blk = self.s.m.new_block();
+                        let join_blk = self.s.m.new_block();
+                        self.s
+                            .m
+                            .terminate(pre_blk, Term::CondBr(g, read_blk, join_blk));
+                        self.cur = read_blk;
+                        let words = self.emit_rq_attr_words(rq, false, al.kind);
+                        let end_blk = self.cur;
+                        self.s.m.terminate(end_blk, Term::Br(join_blk));
+                        self.cur = join_blk;
+                        let mut phis = Vec::with_capacity(word_count);
+                        for w in words.into_iter().take(word_count) {
+                            let phi = self.s.m.phi(join_blk, self.s.t.i32);
+                            self.s.m.set_phi(phi, vec![(zero, pre_blk), (w, end_blk)]);
+                            phis.push(phi);
+                        }
+                        for (comp, phi) in phis.into_iter().enumerate() {
+                            self.write(inst, Reg::V(reg.wrapping_add(comp as u8)), phi, guard);
+                        }
+                    } else {
+                        let words = self.emit_rq_attr_words(rq, false, al.kind);
+                        for (comp, w) in words.into_iter().enumerate() {
+                            self.write(inst, Reg::V(reg.wrapping_add(comp as u8)), w, None);
+                        }
+                    }
+                    return Ok(());
+                }
+                let sel_phi = *self
+                    .rq_merge_phis
+                    .get(&midx)
+                    .ok_or("RayQuery merge selector PHI not yet created")?;
                 let word_count = match al.kind {
                     AttrKind::ObjToWorldRow(_) => 4,
                     AttrKind::SynthTriVertex(_) => 3,

@@ -628,6 +628,8 @@ pub fn run(
     // (VICTORY_TITLE_SETTINGS_EDIT, on unless 0): its settings update
     // calls ours first, on its thread.
     #[cfg(windows)]
+    victory_hle::modules::audio::start_mute_if_requested();
+    #[cfg(windows)]
     if execute {
         let size = image.info().size_of_image as usize;
         let hook: extern "system" fn(*mut u8) = victory_hle::title_settings_update_hook;

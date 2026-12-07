@@ -136,6 +136,24 @@ impl Shape {
             s += &format!("    if (source == {i}) return src{i}.Load(at);\n");
         }
         s += &format!("    return src{}.Load(at);\n}}\n", n - 1);
+        s += "void load_record(uint source, uint at, uint words, out uint r[5]) {\n";
+        s += "    r[0] = 0; r[1] = 0; r[2] = 0; r[3] = 0; r[4] = 0;\n";
+        for i in 0..n {
+            let cond = if i == 0 {
+                format!("    if (source == {i}) {{\n")
+            } else if i + 1 < n {
+                format!("    }} else if (source == {i}) {{\n")
+            } else {
+                "    } else {\n".to_string()
+            };
+            s += &cond;
+            s += &format!(
+                "        if (words == 3) {{ uint3 v = src{i}.Load3(at); r[0] = v.x; r[1] = v.y; r[2] = v.z; }}\n\
+                         else if (words == 4) {{ uint4 v = src{i}.Load4(at); r[0] = v.x; r[1] = v.y; r[2] = v.z; r[3] = v.w; }}\n\
+                         else {{ uint4 v = src{i}.Load4(at); r[0] = v.x; r[1] = v.y; r[2] = v.z; r[3] = v.w; if (words >= 5) r[4] = src{i}.Load(at + 16); }}\n"
+            );
+        }
+        s += "    }\n}\n";
         s += OUT;
         s += BOUND;
         s += "#if !CHECK_BUDGET\n";
@@ -213,15 +231,20 @@ void main(uint gi : SV_GroupIndex) {
         uint4 job = jobs.Load4(16 + idx * 16);
         uint kind = (job.x >> 4) & 15;
         uint words = min((job.x >> 8) & 15, 5);
-        uint record[5] = {0, 0, 0, 0, 0};
-        for (uint w = 0; w < words; w++) {
-            record[w] = load(job.x & 15, job.y + w * 4);
-        }
+        uint record[5];
+        load_record(job.x & 15, job.y, words, record);
         uint cost = 0;
         uint asked = 0;
         bound(kind, record, cost, asked);
-        for (uint s = 0; s < words; s++) {
-            dst_args.Store(job.z + s * 4, record[s]);
+        if (words == 3) {
+            dst_args.Store3(job.z, uint3(record[0], record[1], record[2]));
+        } else if (words == 4) {
+            dst_args.Store4(job.z, uint4(record[0], record[1], record[2], record[3]));
+        } else {
+            dst_args.Store4(job.z, uint4(record[0], record[1], record[2], record[3]));
+            if (words >= 5) {
+                dst_args.Store(job.z + 16, record[4]);
+            }
         }
     }
 }
@@ -609,13 +632,35 @@ pub(super) fn record(
     }
 }
 
+/// Borrowed enhanced buffer barrier on `dst` (no COM AddRef; `dst` is kept alive
+/// by `HostList::batch_args` until reset).
+pub(super) fn buf_barrier(
+    dst: &ID3D12Resource,
+    sync_before: D3D12_BARRIER_SYNC,
+    sync_after: D3D12_BARRIER_SYNC,
+    access_before: D3D12_BARRIER_ACCESS,
+    access_after: D3D12_BARRIER_ACCESS,
+) -> D3D12_BUFFER_BARRIER {
+    D3D12_BUFFER_BARRIER {
+        SyncBefore: sync_before,
+        SyncAfter: sync_after,
+        AccessBefore: access_before,
+        AccessAfter: access_after,
+        // SAFETY: borrowed COM pointer; `ManuallyDrop` prevents release.
+        pResource: std::mem::ManuallyDrop::new(unsafe { std::mem::transmute_copy(dst) }),
+        Offset: 0,
+        Size: u64::MAX,
+    }
+}
+
 /// Same as [`record`], recording through [`crate::host::rec::Rec`] so that:
-/// - when `join_first` ([`join_barriers`]) is set, `first` coalesces with
-///   previously held barriers and flushes right before `Dispatch` (via `Deref`
-///   on `rec`) instead of prematurely flushing before `record_rec` is entered;
-/// - the trailing `dst: UAV -> INDIRECT_ARGUMENT` transition goes through
-///   `rec.barriers` so it coalesces with following title barriers before the
-///   next `ExecuteIndirect`.
+/// - when `crate::list::enhanced()` and `rec.has_enhanced()` are true, uses
+///   narrow Enhanced Buffer Barriers (`COMPUTE_SHADING/UAV <->
+///   EXECUTE_INDIRECT/INDIRECT_ARGUMENT`) coalesced into a single
+///   `ID3D12GraphicsCommandList7::Barrier` call with the preceding global
+///   barrier, avoiding legacy/enhanced barrier mixing and leaving `dst` in
+///   `COMMON` (zero closing transitions in `batches_common`);
+/// - otherwise coalesces legacy barriers through `rec.barriers` as before.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn record_rec(
     c: &Clamp,
@@ -627,18 +672,39 @@ pub(super) fn record_rec(
     sources: &[u64],
     jobs: u64,
 ) {
-    let after = transition(
-        dst,
-        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-        D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
-    );
     // A buffer in `COMMON` implicitly promotes to `UNORDERED_ACCESS` on first
     // GPU access in D3D12; skip the redundant `COMMON -> UAV` transition.
     let need_trans = before != D3D12_RESOURCE_STATE_COMMON;
+    let use_enhanced = crate::list::enhanced() && rec.has_enhanced();
     // SAFETY: an open list; our root signature and pipeline; live buffers:
     // the sources and the table are read in the common state (promoted).
     unsafe {
-        if join_first {
+        if use_enhanced {
+            if join_first {
+                let _ = rec.global(&crate::host::rec::uav_global_barrier());
+                if need_trans {
+                    let _ = rec.buffer_barrier(buf_barrier(
+                        dst,
+                        D3D12_BARRIER_SYNC_EXECUTE_INDIRECT,
+                        D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                        D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT,
+                        D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                    ));
+                }
+            } else {
+                let first = [uav_barrier()];
+                rec.ResourceBarrier(&first);
+                if need_trans {
+                    let _ = rec.buffer_barrier(buf_barrier(
+                        dst,
+                        D3D12_BARRIER_SYNC_EXECUTE_INDIRECT,
+                        D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                        D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT,
+                        D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                    ));
+                }
+            }
+        } else if join_first {
             if crate::list::enhanced() && rec.global(&crate::host::rec::uav_global_barrier()) {
                 if need_trans {
                     rec.barriers(&[transition(dst, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
@@ -668,6 +734,21 @@ pub(super) fn record_rec(
         rec.Dispatch(shape.groups(), 1, 1);
         // Nothing else the pass writes is read before the next full wait
         // (the budget, by the next pass): only the records have to be there.
-        rec.barriers(&[after]);
+        if use_enhanced {
+            let _ = rec.buffer_barrier(buf_barrier(
+                dst,
+                D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                D3D12_BARRIER_SYNC_EXECUTE_INDIRECT,
+                D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT,
+            ));
+        } else {
+            let after = transition(
+                dst,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+            );
+            rec.barriers(&[after]);
+        }
     }
 }

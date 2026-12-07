@@ -659,23 +659,35 @@ fn record_clamp_rec(
     let waits = crate::copystat::barrier_test() & 2 == 0;
     #[cfg(not(feature = "diagnostics"))]
     let waits = true;
-    let trans = transition(dst, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-    let after = transition(
-        dst,
-        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-        D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
-    );
+    let enhanced_buf = use_enhanced && rec.has_enhanced();
+    let need_trans = before != D3D12_RESOURCE_STATE_COMMON;
     unsafe {
-        if join_barriers {
-            if !waits || (use_enhanced && rec.global(&crate::host::rec::uav_global_barrier())) {
-                rec.barriers(&[trans]);
-            } else {
-                rec.barriers(&[uav_barrier(), trans]);
+        if enhanced_buf {
+            if waits {
+                let _ = rec.global(&crate::host::rec::uav_global_barrier());
+            }
+            if need_trans {
+                let _ = rec.buffer_barrier(batch::buf_barrier(
+                    dst,
+                    D3D12_BARRIER_SYNC_EXECUTE_INDIRECT,
+                    D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                    D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT,
+                    D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                ));
             }
         } else {
-            let first = [uav_barrier(), trans];
-            let skip = usize::from(!waits);
-            rec.ResourceBarrier(&first[skip..]);
+            let trans = transition(dst, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            if join_barriers {
+                if !waits || (use_enhanced && rec.global(&crate::host::rec::uav_global_barrier())) {
+                    rec.barriers(&[trans]);
+                } else {
+                    rec.barriers(&[uav_barrier(), trans]);
+                }
+            } else {
+                let first = [uav_barrier(), trans];
+                let skip = usize::from(!waits);
+                rec.ResourceBarrier(&first[skip..]);
+            }
         }
         if records > 0 {
             let s = rec.quiet();
@@ -691,10 +703,27 @@ fn record_clamp_rec(
         // Only `dst` is read before the next clamp pass (which starts with a UAV
         // barrier for `budget`): transitioning `dst` to `INDIRECT_ARGUMENT`
         // suffices without a trailing global UAV drain.
-        if join_barriers {
-            rec.barriers(&[after]);
+        if enhanced_buf {
+            if records > 0 {
+                let _ = rec.buffer_barrier(batch::buf_barrier(
+                    dst,
+                    D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                    D3D12_BARRIER_SYNC_EXECUTE_INDIRECT,
+                    D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                    D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT,
+                ));
+            }
         } else {
-            rec.ResourceBarrier(&[after]);
+            let after = transition(
+                dst,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+            );
+            if join_barriers {
+                rec.barriers(&[after]);
+            } else {
+                rec.ResourceBarrier(&[after]);
+            }
         }
     }
     true

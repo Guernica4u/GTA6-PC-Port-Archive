@@ -1621,6 +1621,7 @@ mod title {
                     GLIDE_ACTIVE.store(true, Relaxed);
                     let frames_start = crate::frames_begun();
                     if *measure {
+                        victory_gpu::bench_sample_begin();
                         tracing::info!(
                             spot = %name,
                             seconds = format_args!("{dur_s:.2}"),
@@ -1650,6 +1651,7 @@ mod title {
                     }
                     GLIDE_ACTIVE.store(false, Relaxed);
                     *ACTIVE_GLIDE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                    let glide_samples = if *measure { victory_gpu::bench_sample_end() } else { Vec::new() };
                     // Land cleanly at exact endpoint.
                     let _ = run_on_game_thread(
                         GameOp::Teleport {
@@ -1666,11 +1668,18 @@ mod title {
                         let frames_end = crate::frames_begun();
                         let delta_frames = frames_end.saturating_sub(frames_start);
                         let avg_fps = if elapsed > 0.0 { delta_frames as f64 / elapsed } else { 0.0 };
+                        let (p1_low, p95_ms, p99_ms, max_ms, gt50, gt100) = summarize_frametimes(&glide_samples);
                         tracing::info!(
                             spot = %name,
                             elapsed_s = format_args!("{elapsed:.2}"),
                             frames = delta_frames,
                             avg_fps = format_args!("{avg_fps:.2}"),
+                            p1_low = format_args!("{p1_low:.2}"),
+                            p95_ms = format_args!("{p95_ms:.1}"),
+                            p99_ms = format_args!("{p99_ms:.1}"),
+                            max_ms = format_args!("{max_ms:.1}"),
+                            gt50,
+                            gt100,
                             "BENCH_SPOT_END"
                         );
                     }
@@ -1682,6 +1691,7 @@ mod title {
                     }
                     let frames_start = crate::frames_begun();
                     let pose_start = read_player_pose(base).map(|(p, _)| p);
+                    victory_gpu::bench_sample_begin();
                     tracing::info!(
                         spot = %name,
                         seconds,
@@ -1693,15 +1703,23 @@ mod title {
                     );
                     let measure_start = Instant::now();
                     std::thread::sleep(Duration::from_secs_f64((*seconds).max(0.1)));
+                    let samples = victory_gpu::bench_sample_end();
                     let elapsed = measure_start.elapsed().as_secs_f64();
                     let frames_end = crate::frames_begun();
                     let delta_frames = frames_end.saturating_sub(frames_start);
                     let avg_fps = if elapsed > 0.0 { delta_frames as f64 / elapsed } else { 0.0 };
+                    let (p1_low, p95_ms, p99_ms, max_ms, gt50, gt100) = summarize_frametimes(&samples);
                     tracing::info!(
                         spot = %name,
                         elapsed_s = format_args!("{elapsed:.2}"),
                         frames = delta_frames,
                         avg_fps = format_args!("{avg_fps:.2}"),
+                        p1_low = format_args!("{p1_low:.2}"),
+                        p95_ms = format_args!("{p95_ms:.1}"),
+                        p99_ms = format_args!("{p99_ms:.1}"),
+                        max_ms = format_args!("{max_ms:.1}"),
+                        gt50,
+                        gt100,
                         "BENCH_SPOT_END"
                     );
                 }
@@ -1775,6 +1793,30 @@ pub(crate) fn queue_point() {
 #[inline]
 pub(crate) fn update_point() {
     title::update_point();
+}
+
+/// Summarizes per-frame durations (ms) into `(p1_low_fps, p95_ms, p99_ms, max_ms, gt50, gt100)`.
+fn summarize_frametimes(samples: &[f64]) -> (f64, f64, f64, f64, usize, usize) {
+    if samples.is_empty() {
+        return (0.0, 0.0, 0.0, 0.0, 0, 0);
+    }
+    let mut sorted: Vec<f64> = samples.iter().copied().filter(|v| v.is_finite() && *v > 0.0).collect();
+    if sorted.is_empty() {
+        return (0.0, 0.0, 0.0, 0.0, 0, 0);
+    }
+    sorted.sort_by(|a, b| a.total_cmp(b));
+    let n = sorted.len();
+    let pct = |p: f64| sorted[((n - 1) as f64 * p).floor() as usize];
+    let p95 = pct(0.95);
+    let p99 = pct(0.99);
+    let max_ms = sorted[n - 1];
+    // 1% low FPS = 1000 / mean of slowest 1% of frames (at least 1 frame).
+    let tail_n = (n / 100).max(1);
+    let tail_mean = sorted[n - tail_n..].iter().sum::<f64>() / tail_n as f64;
+    let p1_low = if tail_mean > 0.0 { 1000.0 / tail_mean } else { 0.0 };
+    let gt50 = sorted.iter().filter(|&&v| v > 50.0).count();
+    let gt100 = sorted.iter().filter(|&&v| v > 100.0).count();
+    (p1_low, p95, p99, max_ms, gt50, gt100)
 }
 
 #[cfg(test)]

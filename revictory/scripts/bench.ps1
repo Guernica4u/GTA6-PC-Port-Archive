@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     Automated multi-location benchmark runner, coordinate bookmarker, and log summary parser.
 
@@ -64,6 +64,7 @@ param(
     [switch]$RayTracing,
     [switch]$Safe,
     [switch]$Report,
+    [switch]$Unmute,
     [hashtable]$More = @{}
 )
 
@@ -86,6 +87,12 @@ function Parse-BenchLog {
             $cur = [PSCustomObject]@{
                 Spot        = $Matches[1].Trim('"')
                 AvgFpsEnd   = $null
+                P1Low       = $null
+                P95Ms       = $null
+                P99Ms       = $null
+                MaxMs       = $null
+                Gt50        = $null
+                Gt100       = $null
                 DurationS   = $null
                 Frames      = $null
                 Fps         = [System.Collections.Generic.List[double]]::new()
@@ -104,6 +111,12 @@ function Parse-BenchLog {
             if ($line -match 'elapsed_s=([0-9.]+)') { $cur.DurationS = [double]$Matches[1] }
             if ($line -match 'frames=([0-9]+)') { $cur.Frames = [int]$Matches[1] }
             if ($line -match 'avg_fps=([0-9.]+)') { $cur.AvgFpsEnd = [double]$Matches[1] }
+            if ($line -match 'p1_low=([0-9.]+)') { $cur.P1Low = [double]$Matches[1] }
+            if ($line -match 'p95_ms=([0-9.]+)') { $cur.P95Ms = [double]$Matches[1] }
+            if ($line -match 'p99_ms=([0-9.]+)') { $cur.P99Ms = [double]$Matches[1] }
+            if ($line -match 'max_ms=([0-9.]+)') { $cur.MaxMs = [double]$Matches[1] }
+            if ($line -match 'gt50=([0-9]+)') { $cur.Gt50 = [int]$Matches[1] }
+            if ($line -match 'gt100=([0-9]+)') { $cur.Gt100 = [int]$Matches[1] }
             $spots.Add($cur)
             $cur = $null
             continue
@@ -144,11 +157,14 @@ function Parse-BenchLog {
             Spot        = $s.Spot
             Sec         = if ($null -ne $s.DurationS) { '{0:N1}' -f $s.DurationS } else { '-' }
             AvgFPS      = if ($null -ne $s.AvgFpsEnd) { '{0:N1}' -f $s.AvgFpsEnd } else { & $avg $s.Fps }
+            P1Low       = if ($null -ne $s.P1Low) { '{0:N1}' -f $s.P1Low } else { '-' }
             FrameMs     = & $avg $s.FrameMs
+            P95Ms       = if ($null -ne $s.P95Ms) { '{0:N1}' -f $s.P95Ms } else { '-' }
+            P99Ms       = if ($null -ne $s.P99Ms) { '{0:N1}' -f $s.P99Ms } else { '-' }
+            MaxMs       = if ($null -ne $s.MaxMs) { '{0:N1}' -f $s.MaxMs } else { '-' }
+            Gt50        = if ($null -ne $s.Gt50) { $s.Gt50 } else { '-' }
             PrepMs      = & $avg $s.PrepMs
             ThinStallMs = & $avg $s.ThinStallMs
-            WatchMs     = & $avg $s.WatchMs
-            RefreshMs   = & $avg $s.RefreshMs
             Draws       = if ($s.Draws.Count -gt 0) { '{0:N0}' -f (($s.Draws | Measure-Object -Average).Average) } else { '-' }
         }
     }
@@ -248,6 +264,9 @@ $envOverrides = @{}
 foreach ($k in $More.Keys) { $envOverrides[$k] = $More[$k] }
 if ($Recomp -and -not $envOverrides.ContainsKey('VICTORY_RECOMP')) {
     $envOverrides['VICTORY_RECOMP'] = $Recomp
+}
+if (-not $Unmute -and -not $Bookmark -and -not $envOverrides.ContainsKey('VICTORY_MUTE')) {
+    $envOverrides['VICTORY_MUTE'] = '1'
 }
 
 $beforeLogs = @(Get-ChildItem -Path $logsDir -Filter 'play-*.log' -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName })
