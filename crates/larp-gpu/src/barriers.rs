@@ -280,6 +280,10 @@ fn side(layout: u32, access: u32, sync: u32, depth_unordered: bool) -> (u32, u32
         }
     };
     match layout {
+        LAYOUT_DISPLAYED if sync == SYNC_SPLIT => (LAYOUT_COMMON, ACCESS_COMMON, SYNC_SPLIT),
+        LAYOUT_DISPLAYED if sync == SYNC_NONE && access == ACCESS_NO_ACCESS => {
+            (LAYOUT_COMMON, ACCESS_NO_ACCESS, SYNC_NONE)
+        }
         LAYOUT_DISPLAYED => (LAYOUT_COMMON, ACCESS_COMMON, SYNC_ALL),
         LAYOUT_COMPUTE_COMMON | LAYOUT_VIDEO_COMMON => (LAYOUT_COMMON, access, sync),
         LAYOUT_COMPUTE_COPY_SOURCE => (LAYOUT_COPY_SOURCE, access, sync),
@@ -1798,5 +1802,39 @@ mod tests {
             assert_eq!(layout_holds(LAYOUT_COMPUTE_COPY_DEST), 0x400);
             assert_eq!(layout_holds(LAYOUT_DIRECT_GENERIC_READ_COMPUTE_ACCESSIBLE), layout_holds(LAYOUT_DIRECT_GENERIC_READ));
         }
+    }
+
+    #[test]
+    fn displayed_layout_preserves_split_and_no_access_barriers() {
+        // Split barrier targeting or leaving LAYOUT_DISPLAYED preserves SYNC_SPLIT.
+        assert_eq!(
+            side(LAYOUT_DISPLAYED, ACCESS_COMMON, SYNC_SPLIT, false),
+            (LAYOUT_COMMON, ACCESS_COMMON, SYNC_SPLIT)
+        );
+        assert_eq!(
+            side(LAYOUT_DISPLAYED, 0x8, SYNC_SPLIT, false),
+            (LAYOUT_COMMON, ACCESS_COMMON, SYNC_SPLIT)
+        );
+        // No-access / no-sync barrier targeting or leaving LAYOUT_DISPLAYED
+        // preserves SYNC_NONE and ACCESS_NO_ACCESS.
+        assert_eq!(
+            side(LAYOUT_DISPLAYED, ACCESS_NO_ACCESS, SYNC_NONE, false),
+            (LAYOUT_COMMON, ACCESS_NO_ACCESS, SYNC_NONE)
+        );
+        // Ordinary transitions involving LAYOUT_DISPLAYED still normalize to
+        // COMMON / ACCESS_COMMON / SYNC_ALL.
+        assert_eq!(
+            side(LAYOUT_DISPLAYED, ACCESS_COMMON, SYNC_ALL, false),
+            (LAYOUT_COMMON, ACCESS_COMMON, SYNC_ALL)
+        );
+        assert_eq!(
+            side(LAYOUT_DISPLAYED, 0x8, 0x40, false),
+            (LAYOUT_COMMON, ACCESS_COMMON, SYNC_ALL)
+        );
+        assert_eq!(
+            side(LAYOUT_DISPLAYED, ACCESS_COMMON, SYNC_NONE, false),
+            (LAYOUT_COMMON, ACCESS_COMMON, SYNC_ALL)
+        );
+        assert_eq!(made_in(LAYOUT_DISPLAYED, false), LAYOUT_COMMON);
     }
 }

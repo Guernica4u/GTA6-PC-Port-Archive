@@ -1956,4 +1956,48 @@ mod tests {
         assert_eq!(super::release(out), 0);
         assert!(super::shader_slot(h.start).is_none());
     }
+
+    #[test]
+    fn unbounded_sampler_heap_clamps_host_count_above_2048() {
+        assert_eq!(super::host::sampler_bounds(0), (0, 2048));
+        assert_eq!(super::host::sampler_bounds(128), (128, 2048));
+        assert_eq!(super::host::sampler_bounds(2048), (2048, 2048));
+        assert_eq!(super::host::sampler_bounds(2049), (2048, 2048));
+        assert_eq!(super::host::sampler_bounds(4096), (2048, 2048));
+        assert_eq!(super::host::sampler_bounds(u32::MAX), (2048, 2048));
+
+        let desc = super::HeapDesc {
+            kind: super::SAMPLERS_UNBOUNDED,
+            count: 4096,
+            flags: super::SHADER_VISIBLE,
+            nodes: 0,
+        };
+        let mut out = std::ptr::null();
+        let hr = super::create_heap(std::ptr::null(), &desc, &super::HEAP_IIDS[0], &mut out);
+        assert_eq!(hr, crate::object::S_OK);
+        assert!(!out.is_null());
+
+        let h = super::heap(out);
+        assert!(h.samplers());
+        assert_eq!(h.handle(4095), Some(h.start + 4095 * 16));
+        assert_eq!(h.index(h.start + 4095 * 16), Some(4095));
+        assert_eq!(h.end(), h.start + 4096 * 16);
+
+        // Queue both an in-bounds and an out-of-host-bounds pending slot before
+        // lazy host heap creation.
+        super::mirror(h.start + 3 * 16, super::host::By::Write);
+        super::mirror(h.start + 3000 * 16, super::host::By::Write);
+
+        if crate::host::host().is_some() {
+            let host_heap = h
+                .host()
+                .expect("unbounded sampler heap > 2048 must clamp on PC");
+            assert_eq!(host_heap.count(), 2048);
+            // SAFETY: live D3D12 descriptor heap owned by `host_heap`.
+            let d3d_desc = unsafe { host_heap.heap.GetDesc() };
+            assert_eq!(d3d_desc.NumDescriptors, 2048);
+        }
+
+        assert_eq!(super::release(out), 0);
+    }
 }

@@ -363,6 +363,14 @@ pub(crate) static DEVICE_WRITES: [std::sync::atomic::AtomicU64; 2] =
 /// computed sampler index to.
 const SAMPLERS: u32 = 2048;
 
+/// Host sampler heap `(fitted, size)` bounds for a title sampler heap of
+/// `count` slots: PC caps shader-visible sampler heaps at [`SAMPLERS`]
+/// (2,048), which is also what translated shaders clamp computed sampler
+/// indices to.
+pub(super) fn sampler_bounds(count: u32) -> (u32, u32) {
+    (count.min(SAMPLERS), SAMPLERS)
+}
+
 impl HostHeap {
     pub(crate) fn new(sampler: bool, count: u32) -> Option<Self> {
         let host = host()?;
@@ -414,8 +422,16 @@ impl HostHeap {
             // it. Under vkd3d-proton that stopped the card (an MMU fault in
             // the draw of PS_DecorationBlend, whose title heap has 128
             // samplers; its breadcrumbs named the draw). The slots past the
-            // title's hold a plain sampler.
-            let size = count.max(SAMPLERS);
+            // title's hold a plain sampler; console unbounded sampler heaps
+            // (`SAMPLERS_UNBOUNDED`, > 2,048 slots) clamp to `SAMPLERS` on PC.
+            if count > SAMPLERS {
+                tracing::warn!(
+                    count,
+                    end = SAMPLERS,
+                    "host sampler heap: title slots past {SAMPLERS} are clamped on PC"
+                );
+            }
+            let (fitted, size) = sampler_bounds(count);
             match make(size) {
                 Ok(heap) => {
                     // SAFETY: a live heap; slots inside it.
@@ -431,14 +447,14 @@ impl HostHeap {
                             MaxAnisotropy: 1,
                             ..Default::default()
                         };
-                        for i in count..size {
+                        for i in fitted..size {
                             host.device.CreateSampler(
                                 &plain,
                                 D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start + i as usize * step },
                             );
                         }
                     }
-                    (heap, count, size)
+                    (heap, fitted, size)
                 }
                 Err(e) => {
                     tracing::warn!(error = %e, count, sampler, "host descriptor heap: not made");

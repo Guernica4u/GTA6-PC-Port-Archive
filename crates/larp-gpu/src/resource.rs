@@ -879,6 +879,47 @@ impl ResourceDesc1 {
             flags: self.flags,
         }
     }
+
+    fn from_desc(desc: ResourceDesc) -> Self {
+        Self {
+            dimension: desc.dimension,
+            alignment: desc.alignment,
+            width: desc.width,
+            height: desc.height,
+            depth_or_array_size: desc.depth_or_array_size,
+            mip_levels: desc.mip_levels,
+            format: desc.format,
+            sample_count: desc.sample_count,
+            sample_quality: desc.sample_quality,
+            layout: desc.layout,
+            flags: desc.flags,
+            mip_region: [0; 3],
+        }
+    }
+}
+
+/// Reads a canonical 14-word `D3D12_RESOURCE_DESC` image from a raw 64-byte
+/// `D3D12_RESOURCE_DESC1` pointer before struct conversion: word 1 (alignment
+/// padding after `dimension`) is left untouched via `MaybeUninit<u32>` so
+/// uninitialized struct padding bytes are never read as `u32`, and word 13
+/// (`SamplerFeedbackMipRegion.Width` in `DESC1`, tail padding in `DESC`) is
+/// zeroed.
+unsafe fn desc1_words(desc: *const ResourceDesc1) -> [u32; 14] {
+    // SAFETY: caller ensures `desc` points to a readable 64-byte `ResourceDesc1`.
+    let raw = unsafe {
+        desc.cast::<[std::mem::MaybeUninit<u32>; 16]>()
+            .read_unaligned()
+    };
+    let mut words = [0u32; 14];
+    // SAFETY: word 0 (`dimension`) and words 2..13 (`alignment`..`flags`) are
+    // initialized non-padding fields of `ResourceDesc1`.
+    unsafe {
+        words[0] = raw[0].assume_init();
+        for i in 2..13 {
+            words[i] = raw[i].assume_init();
+        }
+    }
+    words
 }
 
 /// Where one resource goes in [`allocation_info2`]'s placement.
@@ -2673,7 +2714,7 @@ pub(crate) extern "system" fn create_committed3(
     _: This,
     heap: *const HeapProperties,
     heap_flags: u32,
-    desc: *const ResourceDesc,
+    desc: *const ResourceDesc1,
     layout: u32,
     clear: *const c_void,
     _protected: This,
@@ -2682,6 +2723,8 @@ pub(crate) extern "system" fn create_committed3(
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
+    // SAFETY: the title passes a description (null is tolerated).
+    let desc = unsafe { desc.as_ref() }.map(ResourceDesc1::as_desc);
     let casts: &[u32] = if castable_count == 0 || castable.is_null() {
         &[]
     } else {
@@ -2692,12 +2735,15 @@ pub(crate) extern "system" fn create_committed3(
         crate::formatviews::add(crate::formatviews::N::TitleLists, 1);
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| {
-            // SAFETY: the title passes a description (null is tolerated).
-            let desc = unsafe { desc.as_ref() }.copied();
-            tracing::debug!(?desc, ?casts, "format views: the title made a committed resource with a castable list (said once; counted)");
+            tracing::debug!(
+                ?desc,
+                ?casts,
+                "format views: the title made a committed resource with a castable list (said once; counted)"
+            );
         });
     }
-    committed(heap, heap_flags, desc, layout, clear, casts, iid, out)
+    let desc_ptr = desc.as_ref().map_or(std::ptr::null(), std::ptr::from_ref);
+    committed(heap, heap_flags, desc_ptr, layout, clear, casts, iid, out)
 }
 
 /// Device method 0x428, one of the `ID3D12Device9` to `ID3D12Device11`
@@ -2710,28 +2756,29 @@ pub(crate) extern "system" fn create_committed3(
 pub(crate) extern "system" fn create_at_address(
     this: This,
     address: u64,
-    desc: *const ResourceDesc,
+    desc: *const ResourceDesc1,
     layout: u32,
     clear: *const c_void,
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
-    // SAFETY: the title passes a description (null is tolerated).
-    let Some(&desc) = (unsafe { desc.as_ref() }) else {
+    if desc.is_null() {
         return E_INVALIDARG;
-    };
+    }
+    // Read raw words from the caller's `D3D12_RESOURCE_DESC1` pointer before
+    // `as_desc()` constructs a Rust `ResourceDesc` with uninitialized padding.
+    // SAFETY: `desc` is non-null; the title passes a 64-byte `D3D12_RESOURCE_DESC1`.
+    let (words, desc) = unsafe { (desc1_words(desc), (*desc).as_desc()) };
     if address == 0 {
         return E_INVALIDARG;
     }
     if crate::mips::is_handle(address) {
-        return at_handle(address, desc, layout, clear, iid, out);
+        return at_handle(address, desc, &words, layout, clear, iid, out);
     }
     // A texture object of the title's in the streaming arena: in a
     // resource's chunk, where a loaded texture's object is at its handle,
     // it is counted (`crate::mips::arena_texture`).
     if !this.is_null() && desc.dimension != BUFFER && crate::pager::in_arena(address as usize, 1) {
-        // SAFETY: 56 bytes in the description's layout.
-        let words = unsafe { std::ptr::from_ref(&desc).cast::<[u32; 14]>().read_unaligned() };
         crate::mips::arena_texture(address, false, &words);
     }
     tracing::trace!(
@@ -2818,10 +2865,16 @@ pub(crate) extern "system" fn create_at_address(
 /// passed to it, and it is in its resting state when any list that names
 /// it runs (its upload's drain goes ahead of every list of the submission
 /// that first could; `crate::mips` counts a layout that writes).
-fn at_handle(handle: u64, desc: ResourceDesc, layout: u32, clear: *const c_void, iid: *const Iid, out: *mut This) -> HRESULT {
-    // SAFETY: 56 bytes in the description's layout.
-    let words = unsafe { std::ptr::from_ref(&desc).cast::<[u32; 14]>().read_unaligned() };
-    let (texture, rest) = match crate::mips::object_asked(handle, &words, layout) {
+fn at_handle(
+    handle: u64,
+    desc: ResourceDesc,
+    words: &[u32; 14],
+    layout: u32,
+    clear: *const c_void,
+    iid: *const Iid,
+    out: *mut This,
+) -> HRESULT {
+    let (texture, rest) = match crate::mips::object_asked(handle, words, layout) {
         crate::mips::AtHandle::Mip => {
             if !out.is_null() {
                 // SAFETY: the title's out pointer.
@@ -3257,11 +3310,12 @@ fn texture_at_table(address: u64, desc: &[u32; 14]) -> Option<This> {
     if d.dimension == BUFFER {
         return None;
     }
+    let d1 = ResourceDesc1::from_desc(d);
     let mut out = std::ptr::null();
     let made = create_at_address(
         std::ptr::null(),
         address,
-        &d,
+        &d1,
         0,
         std::ptr::null(),
         &RESOURCE_IIDS[0],
@@ -3684,5 +3738,177 @@ mod resource_desc1_tests {
         assert_eq!(each[1].size, 128 * 1024);
         assert_eq!(total.size, 192 * 1024);
         assert_eq!(total.alignment, KIB_64);
+    }
+
+    #[test]
+    fn create_committed3_and_create_at_address_accept_desc1_without_reading_padding() {
+        use std::mem::MaybeUninit;
+
+        assert_eq!(offset_of!(ResourceDesc1, dimension), 0);
+        assert_eq!(offset_of!(ResourceDesc1, alignment), 8);
+        assert_eq!(offset_of!(ResourceDesc1, width), 16);
+        assert_eq!(offset_of!(ResourceDesc1, height), 24);
+        assert_eq!(offset_of!(ResourceDesc1, depth_or_array_size), 28);
+        assert_eq!(offset_of!(ResourceDesc1, mip_levels), 30);
+        assert_eq!(offset_of!(ResourceDesc1, format), 32);
+        assert_eq!(offset_of!(ResourceDesc1, sample_count), 36);
+        assert_eq!(offset_of!(ResourceDesc1, sample_quality), 40);
+        assert_eq!(offset_of!(ResourceDesc1, layout), 44);
+        assert_eq!(offset_of!(ResourceDesc1, flags), 48);
+        assert_eq!(offset_of!(ResourceDesc1, mip_region), 52);
+
+        // Build a raw 16-word `D3D12_RESOURCE_DESC1` image where word 1 (alignment
+        // padding) stays `MaybeUninit::uninit()` and words 13..16 hold non-zero
+        // `SamplerFeedbackMipRegion` values.
+        let mut raw = [MaybeUninit::<u32>::uninit(); 16];
+        raw[0].write(3); // TEXTURE2D
+        // raw[1] intentionally stays uninitialized padding!
+        raw[2].write(0x1_0000);
+        raw[3].write(0);
+        raw[4].write(512);
+        raw[5].write(0);
+        raw[6].write(256);
+        raw[7].write(1 | (4 << 16)); // depth_or_array_size = 1, mip_levels = 4
+        raw[8].write(28); // DXGI_FORMAT_R8G8B8A8_UNORM
+        raw[9].write(1);
+        raw[10].write(0);
+        raw[11].write(0);
+        raw[12].write(0x4); // ALLOW_UNORDERED_ACCESS
+        raw[13].write(0xCAFE_BABE); // SamplerFeedbackMipRegion.Width
+        raw[14].write(0xBAAD_F00D); // SamplerFeedbackMipRegion.Height
+        raw[15].write(0x1234_5678); // SamplerFeedbackMipRegion.Depth
+
+        // SAFETY: `raw` is a 64-byte `ResourceDesc1` with all non-padding fields initialized.
+        let words = unsafe { desc1_words(raw.as_ptr().cast::<ResourceDesc1>()) };
+        assert_eq!(words[0], 3);
+        assert_eq!(
+            words[1], 0,
+            "struct alignment padding word 1 must be zeroed"
+        );
+        assert_eq!(words[2], 0x1_0000);
+        assert_eq!(words[4], 512);
+        assert_eq!(words[6], 256);
+        assert_eq!(words[7], 1 | (4 << 16));
+        assert_eq!(words[8], 28);
+        assert_eq!(words[9], 1);
+        assert_eq!(words[12], 0x4);
+        assert_eq!(
+            words[13], 0,
+            "SamplerFeedbackMipRegion.Width at word 13 must not leak into 14-word desc"
+        );
+        assert_eq!(placed_desc_key(&words), words);
+
+        let desc1 = D3D12_RESOURCE_DESC1 {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Alignment: 0,
+            Width: 4096,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: Default::default(),
+            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: Default::default(),
+            SamplerFeedbackMipRegion: D3D12_MIP_REGION {
+                Width: 4,
+                Height: 8,
+                Depth: 1,
+            },
+        };
+        let heap = HeapProperties {
+            kind: 1,
+            cpu_pages: 0,
+            pool: 0,
+            creation_nodes: 1,
+            visible_nodes: 1,
+        };
+        let casts = [28u32, 29u32];
+
+        let mut out = std::ptr::null();
+        assert_eq!(
+            create_committed3(
+                std::ptr::null(),
+                &heap,
+                0,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                &RESOURCE_IIDS[0],
+                &mut out,
+            ),
+            E_INVALIDARG
+        );
+        assert_eq!(
+            create_committed3(
+                std::ptr::null(),
+                &heap,
+                0,
+                (&raw const desc1).cast::<ResourceDesc1>(),
+                0,
+                std::ptr::null(),
+                std::ptr::null(),
+                casts.len() as u32,
+                casts.as_ptr(),
+                &RESOURCE_IIDS[0],
+                &mut out,
+            ),
+            S_OK
+        );
+        assert!(!out.is_null());
+        assert_eq!(resource(out).desc.dimension, BUFFER);
+        assert_eq!(resource(out).desc.width, 4096);
+        assert_eq!(&*resource(out).host.casts, &casts);
+        assert_eq!(resource_release(out), 0);
+
+        let backing = [0u8; 4096];
+        let addr = backing.as_ptr() as u64;
+        let mut placed_out = std::ptr::null();
+        assert_eq!(
+            create_at_address(
+                std::ptr::null(),
+                addr,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                &RESOURCE_IIDS[0],
+                &mut placed_out,
+            ),
+            E_INVALIDARG
+        );
+        assert_eq!(
+            create_at_address(
+                std::ptr::null(),
+                0,
+                (&raw const desc1).cast::<ResourceDesc1>(),
+                0,
+                std::ptr::null(),
+                &RESOURCE_IIDS[0],
+                &mut placed_out,
+            ),
+            E_INVALIDARG
+        );
+        assert_eq!(
+            create_at_address(
+                std::ptr::null(),
+                addr,
+                (&raw const desc1).cast::<ResourceDesc1>(),
+                0,
+                std::ptr::null(),
+                &RESOURCE_IIDS[0],
+                &mut placed_out,
+            ),
+            S_OK
+        );
+        assert!(!placed_out.is_null());
+        assert_eq!(resource(placed_out).desc.dimension, BUFFER);
+        assert_eq!(resource(placed_out).desc.width, 4096);
+        assert_eq!(gpu_address(placed_out), addr);
+        assert_eq!(resource_release(placed_out), 0);
     }
 }
