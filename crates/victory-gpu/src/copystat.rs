@@ -340,6 +340,26 @@ fn big_blocks() -> String {
 
 struct Counting;
 
+fn count_reallocation(
+    at: *mut u8,
+    old_size: usize,
+    new_size: usize,
+    resize: impl FnOnce() -> *mut u8,
+) -> *mut u8 {
+    // A moved allocation's address can be reused before resize returns.
+    // Clear the diagnostic entry while the old address is still ours.
+    big(at, old_size, false);
+    let moved = resize();
+    if moved.is_null() {
+        big(at, old_size, true);
+    } else {
+        own(old_size, false);
+        own(new_size, true);
+        big(moved, new_size, true);
+    }
+    moved
+}
+
 unsafe impl std::alloc::GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
         // SAFETY: the caller's contract, passed on.
@@ -369,15 +389,10 @@ unsafe impl std::alloc::GlobalAlloc for Counting {
     }
 
     unsafe fn realloc(&self, at: *mut u8, layout: std::alloc::Layout, size: usize) -> *mut u8 {
-        // SAFETY: the caller's contract, passed on.
-        let moved = unsafe { crate::port_heap::PortHeap.realloc(at, layout, size) };
-        if !moved.is_null() {
-            own(layout.size(), false);
-            own(size, true);
-            big(at, layout.size(), false);
-            big(moved, size, true);
-        }
-        moved
+        count_reallocation(at, layout.size(), size, || {
+            // SAFETY: the caller's contract, passed on.
+            unsafe { crate::port_heap::PortHeap.realloc(at, layout, size) }
+        })
     }
 }
 
@@ -389,7 +404,7 @@ mod command_tests {}
 
 #[cfg(test)]
 mod own_tests {
-    use super::{block_class, category_text, owned};
+    use super::{BIG_AT, BIG_BYTES, big, block_class, category_text, count_reallocation, own, owned};
     use std::sync::atomic::Ordering::Relaxed;
 
     #[test]
@@ -428,6 +443,62 @@ mod own_tests {
         assert!(super::big_blocks().contains("48.00"));
         drop(block);
         assert!(!listed(at));
+    }
+
+    fn block_sizes_at(at: *mut u8) -> Vec<u64> {
+        BIG_AT
+            .iter()
+            .zip(&BIG_BYTES)
+            .filter(|(place, _)| place.load(Relaxed) == at as usize)
+            .map(|(_, bytes)| bytes.load(Relaxed))
+            .collect()
+    }
+
+    #[test]
+    fn reallocating_big_block_keeps_the_reused_address() {
+        const MIB: usize = 1 << 20;
+        // These are diagnostic keys only. No memory is accessed at them.
+        let old = 0x7100_0000_0000usize as *mut u8;
+        let new = 0x7200_0000_0000usize as *mut u8;
+        let filler = 0x7300_0000_0000usize as *mut u8;
+        big(filler, 32 * MIB, true);
+        big(old, 64 * MIB, true);
+        own(64 * MIB, true);
+        big(filler, 32 * MIB, false);
+
+        let result = count_reallocation(old, 64 * MIB, 128 * MIB, || {
+            // A second allocation can take the old address and the earlier
+            // free table slot before the first resize caller runs again.
+            big(old, 48 * MIB, true);
+            own(48 * MIB, true);
+            new
+        });
+        let sizes = (block_sizes_at(old), block_sizes_at(new));
+        for &size in &sizes.0 {
+            big(old, size as usize, false);
+        }
+        big(new, 128 * MIB, false);
+        own(48 * MIB, false);
+        own(128 * MIB, false);
+
+        assert_eq!(result, new);
+        assert_eq!(sizes.0, [(48 * MIB) as u64]);
+        assert_eq!(sizes.1, [(128 * MIB) as u64]);
+    }
+
+    #[test]
+    fn failed_reallocation_restores_the_original_block() {
+        const SIZE: usize = 64 << 20;
+        let at = 0x7400_0000_0000usize as *mut u8;
+        big(at, SIZE, true);
+        own(SIZE, true);
+        let result = count_reallocation(at, SIZE, SIZE * 2, std::ptr::null_mut);
+        let sizes = block_sizes_at(at);
+        big(at, SIZE, false);
+        own(SIZE, false);
+
+        assert!(result.is_null());
+        assert_eq!(sizes, [SIZE as u64]);
     }
 
     /// A big block shows in the counters while it lives (other tests
