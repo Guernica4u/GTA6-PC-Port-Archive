@@ -11,7 +11,12 @@
 //! The output is deterministic: no timestamps, and every list has a fixed
 //! order, so two reports from the same machine can be compared directly.
 //! Absolute paths are not part of the data; [`redact`] is applied to every
-//! free-form string as well (usernames in paths become `<user>`).
+//! free-form string as well (usernames in paths become `<user>`, the machine
+//! name and domain become `<host>`/`<domain>`).
+//!
+//! This is a diagnostic report, not an acceptance gate: missing capabilities
+//! are WARN/FAIL lines and the command still exits 0. The runtime DXR
+//! fail-fast policy belongs to #1830, not to this module.
 
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
@@ -113,6 +118,19 @@ pub struct Features {
     pub max_gpu_va_bits_per_process: u32,
 }
 
+/// Whether an optional library file could be inspected.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LibraryStatus {
+    /// The file was found and read; `version` says whether it has a version
+    /// resource.
+    Found,
+    /// The file is present but could not be read (locked, denied, or not a
+    /// file), so its version is unknown.
+    Unreadable,
+    /// No such file in any folder searched.
+    Missing,
+}
+
 /// One file an upscaler or frame generator loads. `location` is a folder
 /// relative to the executable (`""` for the executable's own folder), never
 /// an absolute path.
@@ -122,11 +140,23 @@ pub struct LibraryInfo {
     pub library: &'static str,
     /// The file name only.
     pub file: &'static str,
+    /// Whether the file was found/read, present but unreadable, or missing.
+    pub status: LibraryStatus,
     /// The folder it was found in, relative to the executable; `None` where
     /// it was not found.
     pub location: Option<String>,
     /// The file's `VS_FIXEDFILEINFO` version.
     pub version: Option<[u16; 4]>,
+}
+
+/// Another hardware adapter on a multi-GPU system, named so a report from a
+/// hybrid machine is not mistaken for a single-GPU one. Only the adapter the
+/// D3D12 device was made on is probed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AdapterSummary {
+    pub description: String,
+    pub vendor_id: u32,
+    pub device_id: u32,
 }
 
 /// A WARN/FAIL-style line for triage.
@@ -148,6 +178,9 @@ pub struct Capabilities {
     /// The version of `D3D12\D3D12Core.dll` beside the executable.
     pub agility_core_version: Option<[u16; 4]>,
     pub libraries: Vec<LibraryInfo>,
+    /// Hardware adapters D3D12 could see beside the selected one (hybrid
+    /// laptops and desktops with an iGPU); empty on a single-adapter system.
+    pub other_adapters: Vec<AdapterSummary>,
     pub diagnostics: Vec<Diagnostic>,
     /// Why no device could be made (`None` on success).
     pub device_error: Option<String>,
@@ -158,13 +191,13 @@ impl Capabilities {
     /// [`Capabilities::device_error`], not returned as an error: the report
     /// still says what the machine and its files look like.
     pub fn collect(agility: Option<AgilityRuntime>) -> Self {
-        let (adapter, features, device_error) = match open_device() {
-            Ok((device, desc, adapter3)) => {
+        let (adapter, features, other_adapters, device_error) = match open_device() {
+            Ok((device, desc, adapter3, other_adapters)) => {
                 let adapter = adapter_info(&device, &desc, adapter3.as_ref());
                 let features = Features::query(&device);
-                (Some(adapter), Some(features), None)
+                (Some(adapter), Some(features), other_adapters, None)
             }
-            Err(error) => (None, None, Some(error)),
+            Err(error) => (None, None, Vec::new(), Some(error)),
         };
         let exe_dir = std::env::current_exe()
             .ok()
@@ -183,6 +216,7 @@ impl Capabilities {
             agility,
             agility_core_version,
             libraries,
+            other_adapters,
             diagnostics,
             device_error,
         }
@@ -199,6 +233,10 @@ impl Capabilities {
         } else {
             out.push_str("- **Host device**: D3D12 device created\n");
         }
+        out.push_str(
+            "- **Scope**: diagnostic report only; missing capabilities are listed, not enforced. \
+             The DXR fail-fast policy is #1830's, not this command's.\n",
+        );
         out.push_str("\n## Adapter\n\n");
         match &self.adapter {
             Some(adapter) => {
@@ -217,6 +255,17 @@ impl Capabilities {
                 match adapter.bar1_bytes {
                     Some(bytes) => row(&mut out, "BAR1 (CPU-visible VRAM, NVAPI)", &size_text(bytes)),
                     None => row(&mut out, "BAR1 (CPU-visible VRAM, NVAPI)", "not reported"),
+                }
+                if !self.other_adapters.is_empty() {
+                    out.push_str("\nOther hardware adapters seen (not queried; the report names the adapter the D3D12 device was made on):\n\n");
+                    for other in &self.other_adapters {
+                        out.push_str(&format!(
+                            "- {} ({:#06x}:{:#06x})\n",
+                            redact(&other.description),
+                            other.vendor_id,
+                            other.device_id
+                        ));
+                    }
                 }
             }
             None => out.push_str("(no adapter was queried)\n"),
@@ -273,19 +322,32 @@ impl Capabilities {
             None => out.push_str("(the runtime choice was not recorded)\n"),
         }
         out.push_str("\n## Upscaler and frame-generation libraries\n\n");
-        out.push_str("| Library | File | Location | Version |\n|---|---|---|---|\n");
+        out.push_str("| Library | File | Status | Location | Version |\n|---|---|---|---|---|\n");
         if self.libraries.is_empty() {
-            out.push_str("| (none looked for) | | | |\n");
+            out.push_str("| (none looked for) | | | | |\n");
         }
         for library in &self.libraries {
-            let location = library.location.as_deref().unwrap_or("not found");
-            let version = library.version.map(version_text).unwrap_or_else(|| {
-                if library.location.is_some() { "no version resource".to_owned() } else { "-".to_owned() }
-            });
+            let (status, location, version) = match library.status {
+                LibraryStatus::Found => (
+                    "found",
+                    library.location.as_deref().unwrap_or("beside larp.exe"),
+                    library
+                        .version
+                        .map(version_text)
+                        .unwrap_or_else(|| "no version resource".to_owned()),
+                ),
+                LibraryStatus::Unreadable => (
+                    "unreadable",
+                    library.location.as_deref().unwrap_or("present"),
+                    "not inspected".to_owned(),
+                ),
+                LibraryStatus::Missing => ("missing", "-", "-".to_owned()),
+            };
             out.push_str(&format!(
-                "| {} | {} | {} | {} |\n",
+                "| {} | {} | {} | {} | {} |\n",
                 cell(library.library),
                 cell(library.file),
+                status,
                 cell(location),
                 cell(&version)
             ));
@@ -312,6 +374,13 @@ impl Capabilities {
         let fields = vec![
             ("schema", Json::Num(SCHEMA)),
             ("generator", Json::Str("larp gpu-report".to_owned())),
+            (
+                "note",
+                Json::Str(
+                    "diagnostic report only; missing capabilities are listed, not enforced (#1830 owns the DXR fail-fast policy)"
+                        .to_owned(),
+                ),
+            ),
             ("larp_version", Json::Str(self.larp_version.to_owned())),
             ("os", self.os_json()),
             (
@@ -335,6 +404,10 @@ impl Capabilities {
             (
                 "libraries",
                 Json::Arr(self.libraries.iter().map(LibraryInfo::json).collect()),
+            ),
+            (
+                "other_adapters",
+                Json::Arr(self.other_adapters.iter().map(AdapterSummary::json).collect()),
             ),
             (
                 "diagnostics",
@@ -584,11 +657,32 @@ impl LibraryInfo {
         Json::obj(vec![
             ("library", Json::Str(self.library.to_owned())),
             ("file", Json::Str(self.file.to_owned())),
+            ("status", Json::Str(self.status.json().to_owned())),
             ("location", self.location.clone().map(Json::Str).unwrap_or(Json::Null)),
             (
                 "version",
                 self.version.map(|v| Json::Str(version_text(v))).unwrap_or(Json::Null),
             ),
+        ])
+    }
+}
+
+impl LibraryStatus {
+    fn json(self) -> &'static str {
+        match self {
+            Self::Found => "found",
+            Self::Unreadable => "unreadable",
+            Self::Missing => "missing",
+        }
+    }
+}
+
+impl AdapterSummary {
+    fn json(&self) -> Json {
+        Json::obj(vec![
+            ("description", Json::Str(redact(&self.description))),
+            ("vendor_id", Json::Num(u64::from(self.vendor_id))),
+            ("device_id", Json::Num(u64::from(self.device_id))),
         ])
     }
 }
@@ -678,18 +772,26 @@ fn json_string(out: &mut String, value: &str) {
 }
 
 /// Replaces usernames in paths with `<user>`: `\Users\<name>`, `/Users/<name>`
-/// and `/home/<name>`, and the process' own `USERNAME` wherever it appears.
-/// Absolute paths are not part of the report; this is a second line of
-/// defence for error messages and adapter names from drivers.
+/// and `/home/<name>`, and the process' own `USERNAME`, `USERDOMAIN` and
+/// `COMPUTERNAME` (as `<domain>` and `<host>`) wherever they appear. The report
+/// never collects hostnames, serial numbers or machine GUIDs in the first
+/// place; this is a second line of defence for error messages and adapter
+/// names from drivers.
 pub fn redact(text: &str) -> String {
     let mut out = redact_user_paths(text);
-    if let Ok(user) = std::env::var("USERNAME") {
-        let user = user.trim();
-        if user.len() >= 3 && out.contains(user) {
-            out = out.replace(user, "<user>");
-        }
-    }
+    out = redact_variable(&out, "USERNAME", "<user>");
+    out = redact_variable(&out, "COMPUTERNAME", "<host>");
+    out = redact_variable(&out, "USERDOMAIN", "<domain>");
     out
+}
+
+fn redact_variable(text: &str, name: &str, placeholder: &str) -> String {
+    match std::env::var(name) {
+        Ok(value) if value.trim().len() >= 3 && text.contains(value.trim()) => {
+            text.replace(value.trim(), placeholder)
+        }
+        _ => text.to_owned(),
+    }
 }
 
 fn redact_user_paths(text: &str) -> String {
@@ -801,15 +903,17 @@ fn query<T: Default>(device: &ID3D12Device, feature: D3D12_FEATURE) -> Option<T>
     ok.then_some(value)
 }
 
-type Device = (ID3D12Device, DXGI_ADAPTER_DESC1, Option<IDXGIAdapter3>);
+type Device = (ID3D12Device, DXGI_ADAPTER_DESC1, Option<IDXGIAdapter3>, Vec<AdapterSummary>);
 
 /// A bare D3D12 device on the high-performance hardware adapter, as
 /// `crate::host` picks it, without queues, a swap chain or debug layers.
+/// The other hardware adapters are named (but not queried), so a hybrid or
+/// multi-GPU report says which one the device is on.
 fn open_device() -> Result<Device, String> {
     // SAFETY: plain D3D12/DXGI object creation with valid descriptions; the
     // device is only used for feature queries.
     unsafe {
-        let mut last_error: Option<String> = None;
+        let mut adapters: Vec<(IDXGIAdapter1, DXGI_ADAPTER_DESC1)> = Vec::new();
         if let Ok(factory) = CreateDXGIFactory2::<IDXGIFactory6>(DXGI_CREATE_FACTORY_FLAGS(0)) {
             let mut index = 0u32;
             loop {
@@ -820,50 +924,72 @@ fn open_device() -> Result<Device, String> {
                     Err(_) => break,
                 };
                 index += 1;
-                let desc = match adapter.GetDesc1() {
-                    Ok(desc) => desc,
-                    Err(_) => continue,
-                };
+                let Ok(desc) = adapter.GetDesc1() else { continue };
                 if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 {
                     continue;
                 }
-                let mut candidate: Option<ID3D12Device> = None;
-                if D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut candidate).is_ok()
-                    && let Some(device) = candidate
-                {
-                    return Ok((device, desc, adapter.cast::<IDXGIAdapter3>().ok()));
-                }
-                last_error.get_or_insert_with(|| {
-                    format!(
-                        "adapter #{index} ({}) does not make a D3D12 device",
-                        adapter_name(&desc)
-                    )
-                });
+                adapters.push((adapter, desc));
             }
         }
-        let mut device: Option<ID3D12Device> = None;
-        D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).map_err(|error| {
-            last_error
-                .clone()
-                .unwrap_or_else(|| format!("D3D12CreateDevice failed: {error}"))
-        })?;
-        let device = device.ok_or_else(|| {
-            last_error
-                .clone()
-                .unwrap_or_else(|| "D3D12CreateDevice returned no device".to_owned())
-        })?;
-        let luid = device.GetAdapterLuid();
-        let found = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
-            .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter1>(luid));
-        let desc = match &found {
-            Ok(adapter) => adapter.GetDesc1().unwrap_or(DXGI_ADAPTER_DESC1 {
-                AdapterLuid: luid,
-                ..Default::default()
-            }),
-            Err(_) => DXGI_ADAPTER_DESC1 { AdapterLuid: luid, ..Default::default() },
+        let mut last_error: Option<String> = None;
+        let mut selected: Option<(ID3D12Device, DXGI_ADAPTER_DESC1, Option<IDXGIAdapter3>)> = None;
+        for (index, (adapter, desc)) in adapters.iter().enumerate() {
+            let mut candidate: Option<ID3D12Device> = None;
+            if D3D12CreateDevice(adapter, D3D_FEATURE_LEVEL_12_0, &mut candidate).is_ok()
+                && let Some(device) = candidate
+            {
+                selected = Some((device, *desc, adapter.cast::<IDXGIAdapter3>().ok()));
+                break;
+            }
+            last_error.get_or_insert_with(|| {
+                format!(
+                    "adapter #{} ({}) does not make a D3D12 device",
+                    index + 1,
+                    adapter_name(desc)
+                )
+            });
+        }
+        let (device, desc, adapter3) = match selected {
+            Some(selected) => selected,
+            None => {
+                let mut device: Option<ID3D12Device> = None;
+                D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).map_err(|error| {
+                    last_error
+                        .clone()
+                        .unwrap_or_else(|| format!("D3D12CreateDevice failed: {error}"))
+                })?;
+                let device = device.ok_or_else(|| {
+                    last_error
+                        .clone()
+                        .unwrap_or_else(|| "D3D12CreateDevice returned no device".to_owned())
+                })?;
+                let luid = device.GetAdapterLuid();
+                let found = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
+                    .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter1>(luid));
+                let desc = match &found {
+                    Ok(adapter) => adapter.GetDesc1().unwrap_or(DXGI_ADAPTER_DESC1 {
+                        AdapterLuid: luid,
+                        ..Default::default()
+                    }),
+                    Err(_) => DXGI_ADAPTER_DESC1 { AdapterLuid: luid, ..Default::default() },
+                };
+                let adapter3 = found.ok().and_then(|adapter| adapter.cast::<IDXGIAdapter3>().ok());
+                (device, desc, adapter3)
+            }
         };
-        let adapter3 = found.ok().and_then(|adapter| adapter.cast::<IDXGIAdapter3>().ok());
-        Ok((device, desc, adapter3))
+        let other_adapters = adapters
+            .iter()
+            .filter(|(_, other)| {
+                other.AdapterLuid.LowPart != desc.AdapterLuid.LowPart
+                    || other.AdapterLuid.HighPart != desc.AdapterLuid.HighPart
+            })
+            .map(|(_, other)| AdapterSummary {
+                description: adapter_name(other),
+                vendor_id: other.VendorId,
+                device_id: other.DeviceId,
+            })
+            .collect();
+        Ok((device, desc, adapter3, other_adapters))
     }
 }
 
@@ -1140,7 +1266,13 @@ fn libraries_beside(exe_dir: Option<&Path>) -> Vec<LibraryInfo> {
     let Some(exe_dir) = exe_dir else {
         return FILES
             .iter()
-            .map(|&(library, file)| LibraryInfo { library, file, location: None, version: None })
+            .map(|&(library, file)| LibraryInfo {
+                library,
+                file,
+                status: LibraryStatus::Missing,
+                location: None,
+                version: None,
+            })
             .collect();
     };
     FILES
@@ -1152,16 +1284,46 @@ fn libraries_beside(exe_dir: Option<&Path>) -> Vec<LibraryInfo> {
                 } else {
                     exe_dir.join(folder).join(file)
                 };
-                if let Ok(bytes) = std::fs::read(&path) {
-                    return LibraryInfo {
-                        library,
-                        file,
-                        location: Some(if folder.is_empty() { "beside larp.exe".to_owned() } else { format!("{folder}\\") }),
-                        version: crate::dlssfg::file_version(&bytes),
-                    };
+                match std::fs::read(&path) {
+                    Ok(bytes) => {
+                        return LibraryInfo {
+                            library,
+                            file,
+                            status: LibraryStatus::Found,
+                            location: Some(if folder.is_empty() {
+                                "beside larp.exe".to_owned()
+                            } else {
+                                format!("{folder}\\")
+                            }),
+                            version: crate::dlssfg::file_version(&bytes),
+                        };
+                    }
+                    // Not in this folder: the next one may have it.
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                    // Present but locked, denied or not a file: naming it as
+                    // missing would hide a file larp itself might load.
+                    Err(_) => {
+                        return LibraryInfo {
+                            library,
+                            file,
+                            status: LibraryStatus::Unreadable,
+                            location: Some(if folder.is_empty() {
+                                "beside larp.exe".to_owned()
+                            } else {
+                                format!("{folder}\\")
+                            }),
+                            version: None,
+                        };
+                    }
                 }
             }
-            LibraryInfo { library, file, location: None, version: None }
+            LibraryInfo {
+                library,
+                file,
+                status: LibraryStatus::Missing,
+                location: None,
+                version: None,
+            }
         })
         .collect()
 }
@@ -1176,8 +1338,22 @@ fn diagnostics(
     let mut out = Vec::new();
     let warn = |out: &mut Vec<Diagnostic>, text: String| out.push(Diagnostic { level: "warn", text });
     let info = |out: &mut Vec<Diagnostic>, text: String| out.push(Diagnostic { level: "info", text });
+    let unreadable = |out: &mut Vec<Diagnostic>| {
+        for library in libraries.iter().filter(|library| library.status == LibraryStatus::Unreadable) {
+            warn(
+                out,
+                format!(
+                    "{} ({}) is present in {} but could not be read; its version is unknown",
+                    library.file,
+                    library.library,
+                    library.location.as_deref().unwrap_or("a searched folder")
+                ),
+            );
+        }
+    };
     if let Some(error) = device_error {
         out.push(Diagnostic { level: "fail", text: format!("no D3D12 host device: {error}") });
+        unreadable(&mut out);
         return out;
     }
     let Some(features) = features else { return out };
@@ -1194,7 +1370,8 @@ fn diagnostics(
         warn(
             &mut out,
             format!(
-                "raytracing tier is {}; larp's ray tracing needs DXR 1.1 (inline ray queries and the tier-1.1 vertex formats)",
+                "raytracing tier is {}; the layer's ray tracing path expects DXR 1.1 (inline ray queries and the tier-1.1 vertex formats). \
+                 This is a diagnostic only: #1830 owns the runtime DXR fail-fast policy",
                 tier_text(features.raytracing_tier)
             ),
         );
@@ -1255,14 +1432,29 @@ fn diagnostics(
             );
         }
     }
-    let found = libraries.iter().filter(|library| library.location.is_some()).count();
+    let found = libraries
+        .iter()
+        .filter(|library| library.status == LibraryStatus::Found)
+        .count();
+    let unreadable_count = libraries
+        .iter()
+        .filter(|library| library.status == LibraryStatus::Unreadable)
+        .count();
     info(
         &mut out,
-        format!(
-            "{found} of {} upscaler/frame-generation library files found beside larp.exe",
-            libraries.len()
-        ),
+        if unreadable_count == 0 {
+            format!(
+                "{found} of {} upscaler/frame-generation library files found beside larp.exe",
+                libraries.len()
+            )
+        } else {
+            format!(
+                "{found} of {} upscaler/frame-generation library files found beside larp.exe; {unreadable_count} present but unreadable",
+                libraries.len()
+            )
+        },
     );
+    unreadable(&mut out);
     out
 }
 
@@ -1334,14 +1526,173 @@ mod tests {
             libraries: vec![LibraryInfo {
                 library: "DLSS super resolution",
                 file: "nvngx_dlss.dll",
+                status: LibraryStatus::Found,
                 location: Some(r"dlss\".to_owned()),
                 version: Some([310, 2, 1, 0]),
             }],
+            other_adapters: Vec::new(),
             diagnostics: vec![Diagnostic {
                 level: "warn",
                 text: "raytracing tier is 1.0; larp's ray tracing needs DXR 1.1".to_owned(),
             }],
             device_error: None,
+        }
+    }
+
+    /// A hybrid, non-NVIDIA machine: an AMD discrete GPU the device was made
+    /// on, an Intel iGPU D3D12 also sees, and library files in every state a
+    /// public report can show. Synthesised: no such hardware is required.
+    fn non_nvidia_multi_adapter_fixture() -> Capabilities {
+        Capabilities {
+            larp_version: "0.1.0",
+            os: OsInfo {
+                name: "Windows 10 Pro".to_owned(),
+                display_version: Some("22H2".to_owned()),
+                build: Some("19045".to_owned()),
+                ubr: Some(5487),
+                arch: "x86_64",
+            },
+            adapter: Some(AdapterInfo {
+                description: "AMD Radeon RX 7900 XTX".to_owned(),
+                vendor_id: 0x1002,
+                device_id: 0x744c,
+                subsystem_id: 0x0e3a_1da2,
+                revision: 0xc8,
+                luid_high: 1,
+                luid_low: 0x0000_abcd,
+                dedicated_video_memory: 24 << 30,
+                dedicated_system_memory: 0,
+                shared_system_memory: 16 << 30,
+                driver_version: Some("32.0.21001.1005".to_owned()),
+                driver_date: Some("2026-05-12".to_owned()),
+                bar1_bytes: None,
+            }),
+            features: Some(Features {
+                feature_level: "12_2".to_owned(),
+                shader_model: Some(103),
+                resource_binding_tier: 3,
+                tiled_resources_tier: 4,
+                resource_heap_tier: 2,
+                conservative_rasterization_tier: 3,
+                raytracing_tier: 11,
+                render_passes_tier: 1,
+                mesh_shader_tier: 10,
+                sampler_feedback_tier: 100,
+                wave_mma_tier: 10,
+                variable_shading_rate_tier: 2,
+                view_instancing_tier: 3,
+                programmable_sample_positions_tier: 1,
+                cross_node_sharing_tier: 0,
+                work_graphs_tier: 0,
+                enhanced_barriers: true,
+                relaxed_format_casting: true,
+                gpu_upload_heap: true,
+                barycentrics: true,
+                wave_lane_min: 32,
+                wave_lane_max: 64,
+                int64_shader_ops: true,
+                native_16_bit_shader_ops: true,
+                uma: false,
+                tile_based_renderer: false,
+                max_gpu_va_bits_per_resource: 40,
+                max_gpu_va_bits_per_process: 47,
+            }),
+            agility: Some(AgilityRuntime {
+                requested_sdk_version: 616,
+                system_sdk_version: 616,
+                source: "no D3D12\\D3D12Core.dll beside larp.exe".to_owned(),
+            }),
+            agility_core_version: None,
+            libraries: vec![
+                LibraryInfo {
+                    library: "FSR loader",
+                    file: "amd_fidelityfx_loader_dx12.dll",
+                    status: LibraryStatus::Found,
+                    location: Some(r"fsr\".to_owned()),
+                    version: Some([2, 2, 1, 0]),
+                },
+                LibraryInfo {
+                    library: "FSR upscaler",
+                    file: "amd_fidelityfx_upscaler_dx12.dll",
+                    status: LibraryStatus::Found,
+                    location: Some(r"fsr\".to_owned()),
+                    version: None,
+                },
+                LibraryInfo {
+                    library: "DLSS super resolution",
+                    file: "nvngx_dlss.dll",
+                    status: LibraryStatus::Unreadable,
+                    location: Some("beside larp.exe".to_owned()),
+                    version: None,
+                },
+                LibraryInfo {
+                    library: "Streamline interposer",
+                    file: "sl.interposer.dll",
+                    status: LibraryStatus::Missing,
+                    location: None,
+                    version: None,
+                },
+            ],
+            other_adapters: vec![AdapterSummary {
+                description: "Intel(R) UHD Graphics 770".to_owned(),
+                vendor_id: 0x8086,
+                device_id: 0x4680,
+            }],
+            diagnostics: Vec::new(),
+            device_error: None,
+        }
+    }
+
+    /// The report a machine with no usable D3D12 adapter produces: no
+    /// adapter, no feature table, and a FAIL line, while the library table
+    /// still names what could and could not be inspected.
+    fn device_failure_fixture() -> Capabilities {
+        let libraries = vec![
+            LibraryInfo {
+                library: "FSR loader",
+                file: "amd_fidelityfx_loader_dx12.dll",
+                status: LibraryStatus::Found,
+                location: Some(r"fsr\".to_owned()),
+                version: Some([2, 2, 1, 0]),
+            },
+            LibraryInfo {
+                library: "DLSS frame generation",
+                file: "nvngx_dlssg.dll",
+                status: LibraryStatus::Unreadable,
+                location: Some("beside larp.exe".to_owned()),
+                version: None,
+            },
+            LibraryInfo {
+                library: "Streamline PCL",
+                file: "sl.pcl.dll",
+                status: LibraryStatus::Missing,
+                location: None,
+                version: None,
+            },
+        ];
+        let device_error =
+            "adapter #1 (Microsoft Basic Render Driver) does not make a D3D12 device".to_owned();
+        Capabilities {
+            larp_version: "0.1.0",
+            os: OsInfo {
+                name: "Windows 10 Pro".to_owned(),
+                display_version: Some("22H2".to_owned()),
+                build: Some("19045".to_owned()),
+                ubr: Some(5487),
+                arch: "x86_64",
+            },
+            adapter: None,
+            features: None,
+            agility: Some(AgilityRuntime {
+                requested_sdk_version: 616,
+                system_sdk_version: 616,
+                source: "no D3D12\\D3D12Core.dll beside larp.exe".to_owned(),
+            }),
+            agility_core_version: None,
+            diagnostics: diagnostics(None, None, None, &libraries, Some(&device_error)),
+            libraries,
+            other_adapters: Vec::new(),
+            device_error: Some(device_error),
         }
     }
 
@@ -1422,12 +1773,15 @@ mod tests {
         for field in [
             "\"schema\": 1",
             "\"generator\": \"larp gpu-report\"",
+            "\"note\": \"diagnostic report only",
             "\"adapter\"",
             "\"features\"",
             "\"agility\"",
             "\"libraries\"",
+            "\"other_adapters\"",
             "\"diagnostics\"",
             "\"device_error\": null",
+            "\"status\": \"found\"",
         ] {
             assert!(json.contains(field), "missing {field}\n{json}");
         }
@@ -1453,6 +1807,117 @@ mod tests {
         let json = capabilities.to_json();
         assert!(json.contains("\"adapter\": null"));
         assert!(json.contains("\"device_error\": \"no adapter\""));
+    }
+
+    #[test]
+    fn device_failure_fixture_renders_fail_and_library_states() {
+        let capabilities = device_failure_fixture();
+        let markdown = capabilities.to_markdown();
+        assert!(
+            markdown.contains(
+                "**FAIL**: no D3D12 host device: adapter #1 (Microsoft Basic Render Driver) does not make a D3D12 device"
+            ),
+            "{markdown}"
+        );
+        assert!(markdown.contains("| DLSS frame generation | nvngx_dlssg.dll | unreadable | beside larp.exe | not inspected |"), "{markdown}");
+        assert!(markdown.contains("present in beside larp.exe but could not be read"), "{markdown}");
+        assert!(markdown.contains("| FSR loader | amd_fidelityfx_loader_dx12.dll | found | fsr\\ | 2.2.1.0 |"), "{markdown}");
+        assert!(markdown.contains("| Streamline PCL | sl.pcl.dll | missing | - | - |"), "{markdown}");
+        assert!(markdown.contains("(no adapter was queried)"), "{markdown}");
+        assert!(markdown.contains("(no device was queried)"), "{markdown}");
+        let json = capabilities.to_json();
+        assert!(json.contains("\"adapter\": null"));
+        assert!(json.contains("\"features\": null"));
+        assert!(json.contains("\"device_error\": \"adapter #1"));
+        assert!(json.contains("\"status\": \"unreadable\""));
+        assert!(json.contains("\"status\": \"missing\""));
+        assert!(json.contains("\"status\": \"found\""));
+    }
+
+    #[test]
+    fn unreadable_optional_library_is_detected_not_called_missing() {
+        let dir = std::env::temp_dir().join(format!("larp-gpu-report-unreadable-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("nvngx_dlss.dll")).unwrap();
+        let libraries = libraries_beside(Some(&dir));
+        let dlss = libraries.iter().find(|library| library.file == "nvngx_dlss.dll").unwrap();
+        assert_eq!(dlss.status, LibraryStatus::Unreadable);
+        assert_eq!(dlss.location.as_deref(), Some("beside larp.exe"));
+        let missing = libraries.iter().find(|library| library.file == "nvngx_dlssg.dll").unwrap();
+        assert_eq!(missing.status, LibraryStatus::Missing);
+        assert_eq!(missing.location, None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn multi_adapter_non_nvidia_fixture_is_sharing_safe() {
+        let mut capabilities = non_nvidia_multi_adapter_fixture();
+        capabilities.diagnostics = diagnostics(
+            capabilities.adapter.as_ref(),
+            capabilities.features.as_ref(),
+            capabilities.agility.as_ref(),
+            &capabilities.libraries,
+            None,
+        );
+        let markdown = capabilities.to_markdown();
+        let json = capabilities.to_json();
+        assert!(markdown.contains("AMD Radeon RX 7900 XTX"), "{markdown}");
+        assert!(markdown.contains("AMD") && markdown.contains("0x1002"));
+        assert!(markdown.contains("Intel(R) UHD Graphics 770"), "{markdown}");
+        assert!(markdown.contains("| FSR loader | amd_fidelityfx_loader_dx12.dll | found | fsr\\ | 2.2.1.0 |"), "{markdown}");
+        assert!(markdown.contains("| FSR upscaler | amd_fidelityfx_upscaler_dx12.dll | found | fsr\\ | no version resource |"), "{markdown}");
+        assert!(markdown.contains("| DLSS super resolution | nvngx_dlss.dll | unreadable | beside larp.exe | not inspected |"), "{markdown}");
+        assert!(markdown.contains("| Streamline interposer | sl.interposer.dll | missing | - | - |"), "{markdown}");
+        assert!(markdown.contains("**WARN**"), "{markdown}");
+        assert!(json.contains("\"status\": \"unreadable\""));
+        assert!(json.contains("\"other_adapters\""));
+        assert!(json.contains("\"description\": \"Intel(R) UHD Graphics 770\""));
+        for output in [&markdown, &json] {
+            let lower = output.to_ascii_lowercase();
+            assert!(!output.contains("C:\\"), "absolute path leaked: {output}");
+            assert!(!lower.contains("users\\"), "profile path leaked: {output}");
+            assert!(!lower.contains("hostname"), "hostname field leaked: {output}");
+            assert!(!lower.contains("serial"), "serial field leaked: {output}");
+            assert!(!lower.contains("machine_guid"), "machine GUID field leaked: {output}");
+        }
+    }
+
+    #[test]
+    fn the_machine_name_and_domain_are_redacted_when_present() {
+        for variable in ["COMPUTERNAME", "USERDOMAIN"] {
+            let Ok(value) = std::env::var(variable) else { continue };
+            let value = value.trim();
+            if value.len() < 3 {
+                continue;
+            }
+            let redacted = redact(&format!("seen on {value}"));
+            assert!(!redacted.contains(value), "{variable} leaked: {redacted}");
+            assert!(
+                redacted.contains("<host>") || redacted.contains("<domain>"),
+                "{variable} -> {redacted}"
+            );
+        }
+    }
+
+    /// Prints the fixtures used in the PR discussion when asked to; a normal
+    /// `cargo test` run stays quiet.
+    #[test]
+    fn render_fixtures_for_review() {
+        if std::env::var_os("LARP_REPORT_FIXTURES").is_none() {
+            return;
+        }
+        let mut multi = non_nvidia_multi_adapter_fixture();
+        multi.diagnostics = diagnostics(
+            multi.adapter.as_ref(),
+            multi.features.as_ref(),
+            multi.agility.as_ref(),
+            &multi.libraries,
+            None,
+        );
+        println!("===== multi-adapter / non-NVIDIA fixture =====\n{}", multi.to_markdown());
+        let failure = device_failure_fixture();
+        println!("===== device creation failure fixture =====\n{}", failure.to_markdown());
+        println!("===== device creation failure fixture (JSON) =====\n{}", failure.to_json());
     }
 
     #[test]

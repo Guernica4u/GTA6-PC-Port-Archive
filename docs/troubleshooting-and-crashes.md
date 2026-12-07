@@ -205,7 +205,7 @@ If your issue isn't solved above, bundle your logs with the following steps. The
    & "C:\path\to\Larp\bin\larp.exe" zip-logs
    & "C:\path\to\Larp\bin\larp.exe" gpu-report --out "$env:TEMP\larp-gpu-report.md"
    ```
-   `gpu-report` writes the adapter, driver and D3D12 capability lines (and the upscaler files beside `larp.exe`) to a file with no absolute paths or usernames. Add `--json` for a single machine-readable object.
+   `gpu-report` writes the adapter, driver and D3D12 capability lines (and the upscaler files beside `larp.exe`) with no absolute paths or usernames. Add `--json` for a single machine-readable object.
 2. Find the generated `larp-logs-<timestamp>.zip` inside **`Larp\logs\`**.
 3. Open a new issue at **[github.com/larpcity/larp/issues](https://github.com/larpcity/larp/issues)** and attach:
    - The `larp-logs-*.zip` file
@@ -213,31 +213,17 @@ If your issue isn't solved above, bundle your logs with the following steps. The
    - Your **GPU model + VRAM**, **driver version**, **CPU**, and **RAM** (builds that print the header below already have them in the log)
    - Whether you launched **`series-s.cmd`** or **`series-x.cmd`**
 
-The `.bat` launchers from `docs/launchers` run `zip-logs` by themselves when the game ends with a code other than `0`, and print the zip's path before the window closes.
-
-**What the zip holds:** every `*.log` and `*.txt` in `logs\` and `bin\logs\`, `options.ini`, `BUILD.txt`, `controls.ini`, each title's `crashes.log` and `settings.ini`, and the text files beside the compiled pipelines (`static-samplers.txt`, `quad-pipelines.txt`, `drawn-pipelines.txt`, under `cache/pipelines/` in the zip). Compiled pipelines, saves and Aftermath dumps are not included.
-
-### What the first lines of `play.log` say
-
-Each run starts its log with which larp it is and what it runs on, so a report can be read without asking:
-
-```
-larp           build v1.3.0-amd (AMD build), commit 0123456789ab
-exe            larp.exe 41234432 bytes, SHA-256 <64 hex digits>
-os             Windows 10.0 build 26100
-cpu            AMD Ryzen 7 7800X3D 8-Core Processor, 16 logical processors
-memory         32768 MB of RAM; commit limit 40960 MB (RAM and page file)
-launch         --console series-s --execute; LARP_CONTROLS=mnk LARP_DATA_DIR=<path> ...
-```
-
-- `larp`: the release the program was built as. If it is not the version you meant to install, an older copy is being started.
-- `exe`: compare the SHA-256 with the release's file to rule out a damaged or modified `larp.exe`.
-- `os`: under Wine or Proton it names Wine's version and the host's kernel.
-- `launch`: the options of `larp run` and every `LARP_*` variable set. A variable whose value is a path is listed by name only.
-- `gpu` follows a few lines later, once the D3D12 device is made: the card's name, vendor and device id, driver version, its memory and the budget Windows gives the game.
-
-No computer name, account name or serial number is written.
-
-### "does not translate" lines
-
 `shader: 29 of the title's 29 compute programs without a DXIL part did not translate ... (known, harmless, see #81)` is expected on every run that translates shaders and is not a crash cause. A `WARN ... shader: does not translate` line with a `hash=` is a different program: include it in a report.
+
+### What `gpu-report` shares (redaction contract)
+
+`gpu-report` is built for public issue threads. It does **not** collect or emit:
+
+- Windows usernames or user profile names (profile paths such as `C:\Users\<name>` are not part of the report; free-form strings are scrubbed to `<user>`)
+- absolute paths (library entries are file names plus relative folders such as `dlss\`)
+- computer/host names or domains (free-form strings are scrubbed to `<host>` / `<domain>`)
+- serial numbers, machine GUIDs, Windows product IDs, MAC addresses, IP addresses or account identifiers
+
+It **intentionally includes** the fields support needs: adapter description, vendor/device/subsystem IDs, revision, the per-boot LUID, dedicated/shared VRAM and BAR1 sizes, driver version and date, Windows edition/build, D3D12 feature levels and tiers, Agility SDK versions, and upscaler library file names, relative folders and file versions. On a multi-GPU system the Adapter section names the adapter the D3D12 device was made on and lists the other hardware adapters by name and vendor/device ID only.
+
+This is a **diagnostic report, not an acceptance gate**: missing capabilities are shown as WARN/FAIL lines and the command still exits 0. PR #1830 owns the runtime DXR fail-fast policy; the DXR line here is for triage only.
