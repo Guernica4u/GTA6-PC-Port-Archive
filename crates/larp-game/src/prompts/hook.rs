@@ -231,27 +231,21 @@ impl<'a> InMemory<'a> {
     /// `None` when the text names no movie, or one shorter than a movie's
     /// header or larger than this module copies.
     fn parse(text: &'a str) -> Option<Self> {
+        Self::parse_up_to(text, LARGEST_MOVIE_BYTES)
+    }
+
+    /// As [`Self::parse`], for a movie of up to `most` bytes.
+    fn parse_up_to(text: &'a str, most: usize) -> Option<Self> {
         let (fields, tag) = text.strip_prefix("memory:$")?.split_once(':')?;
         let mut fields = fields.split(',');
         let address = usize::from_str_radix(fields.next()?, 16).ok()?;
         let len: usize = fields.next()?.parse().ok()?;
-        (address != 0 && (gfx::HEADER_BYTES..=LARGEST_MOVIE_BYTES).contains(&len)).then_some(Self {
+        (address != 0 && (gfx::HEADER_BYTES..=most).contains(&len)).then_some(Self {
             address,
             len,
             tag,
         })
     }
-}
-
-/// The address and length an address text names, for a movie of any size
-/// up to [`LARGEST_WATCHED_BYTES`].
-fn in_memory_any(text: &str) -> Option<(usize, usize)> {
-    let (fields, _) = text.strip_prefix("memory:$")?.split_once(':')?;
-    let mut fields = fields.split(',');
-    let address = usize::from_str_radix(fields.next()?, 16).ok()?;
-    let len: usize = fields.next()?.parse().ok()?;
-    (address != 0 && (gfx::HEADER_BYTES..=LARGEST_WATCHED_BYTES).contains(&len))
-        .then_some((address, len))
 }
 
 /// The address text for one of our movies, tagged with the name the movie
@@ -486,7 +480,8 @@ extern "system" fn movie_address(this: *mut c_void, out: *mut UiString, location
     };
     if request == Request::HandedOver
         && let Some(watcher) = WATCHER.get()
-        && let Some((address, len)) = in_memory_any(answer.as_str())
+        && let Some(InMemory { address, len, .. }) =
+            InMemory::parse_up_to(answer.as_str(), LARGEST_WATCHED_BYTES)
     {
         // SAFETY: the store has just read the movie into the bytes it names,
         // readable for this call.

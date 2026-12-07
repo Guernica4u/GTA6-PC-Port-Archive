@@ -30,7 +30,6 @@ pub struct Glyph {
 /// ascent and descent (em units, 0 without a layout).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Font {
-    pub name: String,
     pub ascent: i32,
     pub descent: i32,
     pub glyphs: HashMap<char, Glyph>,
@@ -47,7 +46,6 @@ pub(super) fn name(body: &[u8]) -> Option<&[u8]> {
 /// body is cut short or a wanted glyph's shape cannot be read.
 pub(super) fn read(body: &[u8], chars: &str) -> Option<Font> {
     let flags = *body.get(2)?;
-    let font_name = String::from_utf8_lossy(name(body)?).into_owned();
     let mut at = 5 + usize::from(*body.get(4)?);
     let count = usize::from(u16_at(body, at)?);
     at += 2;
@@ -102,7 +100,6 @@ pub(super) fn read(body: &[u8], chars: &str) -> Option<Font> {
         );
     }
     Some(Font {
-        name: font_name,
         ascent,
         descent,
         glyphs,
@@ -289,8 +286,9 @@ mod tests {
 
     #[test]
     fn a_wanted_glyph_is_read_with_its_outline_and_advance() {
-        let f = read(&font(u16::from(b'A')), "AB").unwrap();
-        assert_eq!(f.name, "test_font");
+        let body = font(u16::from(b'A'));
+        assert_eq!(name(&body), Some(&b"test_font"[..]));
+        let f = read(&body, "AB").unwrap();
         assert_eq!((f.ascent, f.descent), (900, 200));
         assert_eq!(f.glyphs.len(), 1);
         let a = &f.glyphs[&'A'];

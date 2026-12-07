@@ -2,16 +2,14 @@
 //! the bar at the top.
 //!
 //! While the title is held at its start the line stands in the bottom left
-//! corner (a spinner, then "Precompiling shaders, please wait (42%)"); later
-//! batches show it in the bottom right ("Compiling shaders (42%)"). Its
+//! corner (a spinner, then "Precompiling shaders, please wait (x%)"); later
+//! batches show it in the bottom right ("Compiling shaders (x%)"). Its
 //! letters are the title's own font, read from the font library movie as
-//! the title loads it ([`font_movie`]; `LARP_LOADER_FONT` names another of
-//! its fonts), so nothing of the title's ships with larp; until it is read,
-//! only the spinner shows. `LARP_LOADER_TEXT_SIZE` sets how tall the
-//! capitals are.
+//! the title loads it ([`font_movie`]), so nothing of the title's ships with
+//! larp; until it is read, only the spinner shows.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// Sizes are given for a 1440 high output and scale with its height.
@@ -28,19 +26,9 @@ pub fn wanted() -> bool {
     *WANTED.get_or_init(|| std::env::var("LARP_LOADER").is_ok_and(|v| v.trim() == "line"))
 }
 
-/// How tall the line's capitals are on a 1440 high output, pixels:
-/// `LARP_LOADER_TEXT_SIZE`, by default 12 (small, as other games' shader
-/// lines; the title's own button prompts' are 24).
-fn cap_height() -> f32 {
-    static CAP: OnceLock<f32> = OnceLock::new();
-    *CAP.get_or_init(|| {
-        std::env::var("LARP_LOADER_TEXT_SIZE")
-            .ok()
-            .and_then(|v| v.trim().parse::<f32>().ok())
-            .filter(|v| (4.0..=96.0).contains(v))
-            .unwrap_or(12.0)
-    })
-}
+/// How tall the line's capitals are on a 1440 high output, pixels: small, as
+/// other games' shader lines (the title's own button prompts' are 24).
+const CAP_HEIGHT: f32 = 12.0;
 
 /// The line's words: while the title is `held` the shaders are made ahead
 /// of play (precompiled, also those from the cache); later batches are made
@@ -56,22 +44,30 @@ fn line_words(held: bool, percent: u32) -> String {
 /// The characters the line is written with.
 const LINE_CHARS: &str = "Precompiling Compiling shaders, please wait (0123456789%)";
 
+/// The title's font the line is written in, as its font library names it.
+const FONT_NAME: &str = "gta_art_deco_regular";
+
 /// The title's font for the line, once read from its font library.
 static GAME_FONT: OnceLock<larp_formats::gfx::font::Font> = OnceLock::new();
 
-/// Looks in a movie the title has loaded for its font (`gta_art_deco_regular`,
-/// or `LARP_LOADER_FONT`) and keeps the line's glyphs from the first that has
-/// them. Called for every movie the streaming store hands over, on its
-/// thread, with the movie readable for the call.
+/// Looks in a movie the title has loaded for its font ([`FONT_NAME`]) and
+/// keeps the line's glyphs from the first that has them. Called for every
+/// movie the streaming store hands over, on its thread, with the movie
+/// readable for the call, until the font is read.
 pub fn font_movie(bytes: &[u8]) {
     if GAME_FONT.get().is_some() || !wanted() {
+        return;
+    }
+    // Only a movie that has the font's name in it is parsed: the others go
+    // by with one scan of their bytes.
+    let name = FONT_NAME.as_bytes();
+    if !bytes.windows(name.len()).any(|w| w == name) {
         return;
     }
     let Some(movie) = larp_formats::gfx::Movie::parse(bytes) else {
         return;
     };
-    let name = std::env::var("LARP_LOADER_FONT").unwrap_or_else(|_| "gta_art_deco_regular".into());
-    let Some(font) = movie.font(&name, LINE_CHARS) else {
+    let Some(font) = movie.font(FONT_NAME, LINE_CHARS) else {
         return;
     };
     let missing: String = LINE_CHARS
@@ -79,10 +75,14 @@ pub fn font_movie(bytes: &[u8]) {
         .filter(|c| *c != ' ' && !font.glyphs.contains_key(c))
         .collect();
     if !missing.is_empty() {
-        tracing::warn!(font = %name, %missing, "loader: the title's font lacks letters of the line");
+        tracing::warn!(font = FONT_NAME, %missing, "loader: the title's font lacks letters of the line");
         return;
     }
-    tracing::info!(font = %name, glyphs = font.glyphs.len(), "loader: the line is written in the title's font");
+    tracing::info!(
+        font = FONT_NAME,
+        glyphs = font.glyphs.len(),
+        "loader: the line is written in the title's font"
+    );
     let _ = GAME_FONT.set(font);
 }
 
@@ -207,6 +207,26 @@ fn game_text(text: &str, em: f32) -> Option<Caption> {
     })
 }
 
+/// The words last made, by which side they stand on, their percent and em:
+/// the text changes only with the percent, while the spinner turns every
+/// tick and the fade only scales the finished cover.
+static WORDS: Mutex<Option<((bool, u32, u32), Arc<Caption>)>> = Mutex::new(None);
+
+/// The line's words at `percent` for the side `right`, made once for each
+/// percent; `None` until the font is read.
+fn words(right: bool, percent: u32, em: f32) -> Option<Arc<Caption>> {
+    let key = (right, percent, em.to_bits());
+    let mut last = WORDS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, words)) = last.as_ref()
+        && *at == key
+    {
+        return Some(words.clone());
+    }
+    let words = Arc::new(game_text(&line_words(!right, percent), em)?);
+    *last = Some((key, words.clone()));
+    Some(words)
+}
+
 /// Spreads `cover` (`w` x `h`) by a box blur of radius `r`, twice.
 fn blurred(cover: &[f32], w: usize, h: usize, r: usize) -> Vec<f32> {
     let mut out = cover.to_vec();
@@ -250,8 +270,8 @@ fn paint(
     solid: f32,
 ) -> Option<(u32, u32, Vec<[u8; 4]>)> {
     let s = height as f32 / AT_HEIGHT;
-    let em = cap_height() / CAP_OF_EM * s;
-    let words = game_text(&line_words(!right, percent.min(100)), em);
+    let em = CAP_HEIGHT / CAP_OF_EM * s;
+    let words = words(right, percent.min(100), em);
     let cap = (em * CAP_OF_EM).max(4.0);
     let margin = (PROMPT_MARGIN * s).round() as usize;
     let blur = ((3.0 * s).ceil() as usize).max(1);
