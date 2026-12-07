@@ -542,6 +542,45 @@ impl Module {
         }
     }
 
+    // Normalise a dynamic CBV address to a shared 16-byte row origin.
+    // Peel wrapping constant additions; never assume a dynamic alignment.
+    pub(crate) fn canonical_cbv_row(&mut self, block: usize, value: V) -> Option<(V,u32)> {
+        fn split(m: &Module, v: V, depth: u8) -> (V,u32) {
+            if depth != 0
+                && let V::Inst(i) = v
+                && let Op::Bin(Bin::Add, a, b) = m.insts[i as usize].op
+            {
+                for (base, offset) in [(a,b),(b,a)] {
+                    if let Some(k) = m.int_value(offset) {
+                        let (base, off) = split(m,base,depth-1);
+                        return (base,off.wrapping_add(k as u32));
+                    }
+                }
+            }
+            (v,0)
+        }
+        let (base,offset) = split(self,value,6);
+        if matches!(base,V::Const(_)) { return None; }
+        let (bits, mut low) = self.low_bits_of(base,8);
+        if bits < 4 {
+            // The per-lane CBV path multiplies its row index by 16.
+            let V::Inst(i) = base else { return None };
+            let Op::Bin(Bin::Mul,a,b) = self.insts[i as usize].op else { return None };
+            if ![a,b].into_iter().any(|v| self.int_value(v).is_some_and(|k| k as u32 & 15 == 0)) {
+                return None;
+            }
+            low = 0;
+        }
+        let residue = low.wrapping_add(offset) & 15;
+        let delta = offset.wrapping_sub(residue);
+        let aligned = if delta == 0 { base } else {
+            let k = self.i32(delta);
+            self.bin(block,Bin::Add,base,k)
+        };
+        let four = self.i32(4);
+        Some((self.bin(block,Bin::LShr,aligned,four),residue >> 2))
+    }
+
     pub(crate) fn type_of(&self, v: V) -> Ty {
         match v {
             V::Global(i) => self.globals[i as usize].ptr,
