@@ -146,9 +146,18 @@ pub fn run(
     //   LARP_PROMPTS=keys|keycaps|keyboard|kb: force PC keyboard key-cap prompts
     //   LARP_PROMPTS=xbox: keep stock Xbox prompts
     {
-        let prompts_env = std::env::var("LARP_PROMPTS").ok();
-        let env_lc = prompts_env.as_deref().map(|s| s.trim().to_ascii_lowercase());
-        let style = match env_lc.as_deref() {
+        let words = [
+            "auto",
+            "playstation",
+            "ps",
+            "dualsense",
+            "keys",
+            "keycaps",
+            "keyboard",
+            "kb",
+            "xbox",
+        ];
+        let style = match larp_core::switch::word("LARP_PROMPTS", &words) {
             Some("xbox") => None,
             Some("playstation" | "ps" | "dualsense") => Some(larp_game::prompts::Style::PlayStation),
             Some("keys" | "keycaps" | "keyboard" | "kb") => Some(larp_game::prompts::Style::KeyCaps),

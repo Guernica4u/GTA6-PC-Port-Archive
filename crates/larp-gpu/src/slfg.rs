@@ -77,10 +77,8 @@ macro_rules! once {
 pub fn backend_streamline() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var("LARP_FG_BACKEND")
-            .ok()
-            .map(|v| v.trim().to_ascii_lowercase())
-            .is_some_and(|v| v == "streamline" || v == "sl");
+        let backend = larp_core::switch::word("LARP_FG_BACKEND", &["ngx", "streamline", "sl"]);
+        let on = matches!(backend, Some("streamline" | "sl"));
         if on {
             tracing::info!("frame generation: Streamline backend asked for (LARP_FG_BACKEND=streamline)");
         }
