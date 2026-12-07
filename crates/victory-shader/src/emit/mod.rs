@@ -536,6 +536,53 @@ pub fn graphics_container(stage: &crate::native::GraphicsStage) -> Result<Vec<u8
 }
 
 pub const USER_NATIVE_RAW_SRV: u32 = 0x10B;
+
+// The one root word still carries the SRV index; its metadata identifies
+// a descriptor with exactly one fixed, whole-access minimum extent.
+const NATIVE_MINIMUM_BASE: u32 = 0x20_0000;
+/// The binder selects a typed null raw SRV if the whole access exceeds
+/// the exact immutable descriptor extent.
+#[inline]
+pub fn native_minimum_needs_null(len: u32, end: u32) -> bool {
+    len < end
+}
+
+pub fn native_minimum_kind(end: u32) -> Option<u32> {
+    if end >= 8 && end <= 4108 && end.is_multiple_of(4) {
+        Some(NATIVE_MINIMUM_BASE + end)
+    } else { None }
+}
+
+#[inline]
+pub fn native_raw_minimum(kind: u32) -> Option<u32> {
+    let end = kind.checked_sub(NATIVE_MINIMUM_BASE)?;
+    (end >= 8 && end <= 4108 && end.is_multiple_of(4)).then_some(end)
+}
+
+#[inline]
+pub fn native_raw_root(root: RootType) -> bool {
+    matches!(root, RootType::Other(k) if k == USER_NATIVE_RAW_SRV || native_raw_minimum(k).is_some())
+}
+
+#[inline]
+pub fn native_resource_root(root: RootType) -> bool {
+    root == RootType::Other(USER_NATIVE_TEXTURE_SRV) || native_raw_root(root)
+}
+
+#[test]
+fn native_minimum_kind_roundtrip() {
+    for end in 0..=4112 {
+        assert_eq!(native_minimum_kind(end).and_then(native_raw_minimum),
+            (end >= 8 && end <= 4108 && end.is_multiple_of(4)).then_some(end));
+    }
+    for end in [8,12,16,4108] {
+        assert!(!native_minimum_needs_null(end,end));
+        assert!(native_minimum_needs_null(end-1,end));
+    }
+    assert!(native_raw_root(RootType::Other(USER_NATIVE_RAW_SRV)));
+    assert!(native_resource_root(RootType::Other(USER_NATIVE_TEXTURE_SRV)));
+    assert!(!native_raw_root(RootType::Other(USER_NATIVE_TEXTURE_SRV)));
+}
 /// A pinned canonical texture slot, retaining the ordinary texture refresh path.
 pub const USER_NATIVE_TEXTURE_SRV: u32 = 0x10C;
 
@@ -543,8 +590,7 @@ pub const USER_NATIVE_TEXTURE_SRV: u32 = 0x10C;
 /// generation-validated, retained raw SRV before selecting this pipeline.
 pub fn translate_native_resource(container: &[u8]) -> Result<Option<HostShader>, ShaderError> {
     let host = lower::with_native_fixed(|| translate(container))?;
-    Ok(host.user_data.iter().any(|u| matches!(u.root,
-        RootType::Other(USER_NATIVE_RAW_SRV | USER_NATIVE_TEXTURE_SRV))).then_some(host))
+    Ok(host.user_data.iter().any(|u| native_resource_root(u.root)).then_some(host))
 }
 
 pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
@@ -3983,5 +4029,20 @@ mod barycentric_tests {
         // Round-trips through container::signature without shift overflow.
         assert!(!super::container::signature(&zw, false).is_empty());
         assert!(!super::container::signature(&xw, false).is_empty());
+    }
+}
+
+
+#[test]
+fn native_minimum_null_preserves_whole_access() {
+    for width in [8u32,12,16] {
+        for off in (0..=4108-width).step_by(4) {
+            let end=off+width;
+            if native_minimum_kind(end).is_none() { continue; }
+            for len in [0,off,off+4,end-1,end,end+4,u32::MAX] {
+                assert_eq!(native_minimum_needs_null(len,end),
+                    off.checked_add(width).is_none_or(|last|last>len));
+            }
+        }
     }
 }
