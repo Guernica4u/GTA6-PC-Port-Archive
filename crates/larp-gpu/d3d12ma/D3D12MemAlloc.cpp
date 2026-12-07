@@ -21,13 +21,14 @@
 //
 
 #include "D3D12MemAlloc.h"
+#include <atomic>
 // LARP_TEX_PRERESERVE (set from shim.cpp): `larp_d3d12ma_ready_on` is non-zero when a new block takes the heap
 // made ahead; `larp_d3d12ma_ready_bytes` is the bytes of the heaps made ahead and not yet taken by a block, which
 // the allocator's budget does not count (`larp_d3d12ma_bytes` adds them); `larp_d3d12ma_wake` is the event a pool
 // sets when it makes a block, which wakes the thread that makes heaps ahead.
 extern "C" { unsigned long larp_d3d12ma_ready_on = 0; volatile LONG64 larp_d3d12ma_ready_bytes = 0; void* larp_d3d12ma_wake = NULL; }
 // Tests only (null otherwise): called by MakeReady between making its heap and publishing it, to force an interleaving.
-extern "C" { void (*larp_d3d12ma_ready_hook)(void) = NULL; }
+std::atomic<void (*)(void)> larp_d3d12ma_ready_hook{nullptr};
 
 #include <combaseapi.h>
 #include <mutex>
@@ -9164,7 +9165,7 @@ UINT32 BlockVector::MakeReady()
     m_hAllocator->SetResidencyPriority(heap, m_ResidencyPriority);
     // Counted at once: the budget sees it from the moment it exists.
     InterlockedAdd64(&larp_d3d12ma_ready_bytes, (LONG64)m_PreferredBlockSize);
-    if (larp_d3d12ma_ready_hook) larp_d3d12ma_ready_hook();
+    if (void (*hook)(void) = larp_d3d12ma_ready_hook.load(std::memory_order_acquire)) hook();
     AcquireSRWLockExclusive(&m_ReadyLock);
     // Re-checked under the lock: a DropReady for the budget, or an idle one, between the check above
     // and here cancels this heap, so it is not published after being let go.
@@ -9191,9 +9192,11 @@ UINT32 BlockVector::DropReady(UINT64 idleMs)
     // A drop for the budget (idleMs == 0) cancels a MakeReady in flight too, so its heap is not published after.
     if (idleMs == 0) ++m_ReadyEpoch;
     ID3D12Heap* heap = NULL;
+    UINT64 heapSize = 0;
     if (m_Ready && (idleMs == 0 || GetTickCount64() - m_ReadySince >= idleMs))
     {
         heap = m_Ready;
+        heapSize = m_ReadyHeapSize;
         m_Ready = NULL;
         // Let go for being idle: not made again until a block is made.
         if (idleMs != 0) m_ReadyWanted = false;
@@ -9201,7 +9204,7 @@ UINT32 BlockVector::DropReady(UINT64 idleMs)
     ReleaseSRWLockExclusive(&m_ReadyLock);
     if (!heap) return 0;
     heap->Release();
-    InterlockedAdd64(&larp_d3d12ma_ready_bytes, -(LONG64)m_ReadyHeapSize);
+    InterlockedAdd64(&larp_d3d12ma_ready_bytes, -(LONG64)heapSize);
     return 1;
 }
 

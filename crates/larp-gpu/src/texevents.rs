@@ -696,7 +696,10 @@ impl Drop for Hosted {
 pub(crate) fn ahead_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| match std::env::var("LARP_TEX_PLACE_AHEAD") {
-        Ok(v) => !matches!(v.as_str(), "0" | "off" | ""),
+        Ok(v) => {
+            let v = v.trim();
+            !(v.is_empty() || v == "0" || v.eq_ignore_ascii_case("off"))
+        }
         // Unset: follows PRERESERVE, so the threads do not contend on the pool mutex without it.
         Err(_) => crate::texheap::prereserve(),
     })

@@ -21,6 +21,7 @@
 //
 // The piece is the texture's private data, so it goes back to the allocator when the host destroys
 // the texture, whoever held it last.
+#include <atomic>
 #include "D3D12MemAlloc.h"
 #include <map>
 #include <tuple>
@@ -29,10 +30,10 @@
 static const GUID PIECE = { 0x5c2e8e1b, 0x93f4, 0x4b0c, { 0xa6, 0xd1, 0x3e, 0x7f, 0x0b, 0x2a, 0x9c, 0x44 } };
 
 extern "C" { extern unsigned long larp_d3d12ma_ready_on; extern volatile LONG64 larp_d3d12ma_ready_bytes; extern void* larp_d3d12ma_wake; }
-extern "C" { extern void (*larp_d3d12ma_ready_hook)(void); }
+extern std::atomic<void (*)(void)> larp_d3d12ma_ready_hook;
 
 // Tests only: see `larp_d3d12ma_ready_hook`.
-extern "C" void larp_d3d12ma_set_ready_hook(void (*hook)(void)) { larp_d3d12ma_ready_hook = hook; }
+extern "C" void larp_d3d12ma_set_ready_hook(void (*hook)(void)) { larp_d3d12ma_ready_hook.store(hook, std::memory_order_release); }
 
 // Tests only: the bytes of the heaps made ahead and not yet taken.
 extern "C" LONG64 larp_d3d12ma_ready_bytes_now() { return larp_d3d12ma_ready_bytes; }

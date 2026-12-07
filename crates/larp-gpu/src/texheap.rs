@@ -254,7 +254,10 @@ const AHEAD_LOOK_MS: u32 = 500;
 
 /// A switch that is on unless set to `0`/`off`/empty.
 fn flag_on(name: &str) -> bool {
-    std::env::var(name).map_or(true, |v| !matches!(v.as_str(), "0" | "off" | ""))
+    std::env::var(name).map_or(true, |v| {
+        let v = v.trim();
+        !(v.is_empty() || v == "0" || v.eq_ignore_ascii_case("off"))
+    })
 }
 
 /// `LARP_TEX_PRERESERVE` (on by default, `=0` or `off` turns it off): a thread keeps one heap of each pool made
@@ -348,7 +351,22 @@ mod tests {
             larp_d3d12ma_create(device.as_raw(), adapter.as_raw(), BLOCK, &mut heaps).unwrap();
         }
         HEAPS.store(heaps, Ordering::SeqCst);
+        HOOKED.store(0, Ordering::SeqCst);
+        /// Puts the switches back however the test ends (a failed assert unwinds through it).
+        struct Restore;
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                unsafe {
+                    larp_d3d12ma_set_ready_hook(None);
+                    larp_d3d12ma_prereserve(0);
+                }
+            }
+        }
+        let _restore = Restore;
 
+        // The hook is in before any allocation: nothing here starts the thread that makes heaps ahead
+        // (only `texture` does), so `MakeReady` runs only from the calls below, on this thread.
+        unsafe { larp_d3d12ma_set_ready_hook(Some(drop_in_between)) };
         // A first texture makes its pool's first block: that pool now wants a heap made ahead.
         let desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
@@ -368,7 +386,6 @@ mod tests {
             drop(ID3D12Resource::from_raw(texture));
         }
 
-        unsafe { larp_d3d12ma_set_ready_hook(Some(drop_in_between)) };
         for which in 0..3 {
             WHICH.store(which, Ordering::SeqCst);
             let made = unsafe { larp_d3d12ma_ready(heaps, which) };
