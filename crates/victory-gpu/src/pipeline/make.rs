@@ -30,6 +30,12 @@ use std::time::Duration;
 use super::Shader;
 use super::host::{GraphicsState, HostPipeline};
 
+struct UniformMask {
+    effective:u32,
+    pending:Arc<Pending>,
+    next:OnceLock<Box<UniformMask>>,
+}
+
 /// What a host pipeline is made from, and the host pipeline once made.
 pub(crate) struct Pending {
     shaders: Vec<Arc<Shader>>,
@@ -38,6 +44,12 @@ pub(crate) struct Pending {
     /// Taken by a worker from [`Queue::slow`].
     was_slow: AtomicBool,
     made: OnceLock<Option<HostPipeline>>,
+    // The mask variant is independent of the worker's plain PSO.
+    coverage: OnceLock<Option<Arc<Pending>>>,
+    uniform_masks: OnceLock<Box<UniformMask>>,
+    coverage_mode: bool,
+    uniform_coverage: bool,
+    coverage_warned: AtomicBool,
     /// What identifies it across runs (shader containers and state), and
     /// whether a draw or dispatch has requested it yet.
     key: String,
@@ -73,9 +85,103 @@ impl Pending {
             queue_state: AtomicU8::new(NOT_QUEUED),
             was_slow: AtomicBool::new(false),
             made: OnceLock::new(),
+            coverage: OnceLock::new(),
+            uniform_masks: OnceLock::new(),
+            coverage_mode: false,
+            uniform_coverage: false,
+            coverage_warned: AtomicBool::new(false),
             key: key.finalize().to_hex()[..32].to_owned(),
             used: AtomicBool::new(false),
         }
+    }
+
+    // Clone only when a masked variant is actually requested. Input names
+    // are owned by the new graphics state; never copy dangling pointers.
+    fn coverage_variant(&self) -> Option<&Arc<Pending>> {
+        self.coverage.get_or_init(|| {
+            let g = self.graphics.as_deref()?;
+            if self.coverage_mode || g.inputs.len() != g.names.len()
+                || !matches!(g.samples.Count,1|2|4|8|16) || g.rasterizer.ForcedSampleCount != 0
+                || (g.depth.DepthEnable.as_bool() && g.depth_format != windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_D32_FLOAT) || g.depth.StencilEnable.as_bool()
+                || g.depth_bounds || g.blend.AlphaToCoverageEnable.as_bool()
+                || g.topology.0 == 19 || !self.shaders.iter().any(|s|s.stage=="pixel") {
+                return None;
+            }
+            let state=Self::owned_graphics(g);
+            let mut child=Pending::new(self.shaders.clone(),Some(Box::new(state)));
+            child.coverage_mode=true;
+            let form=if g.samples.Count==1 {"victory coverage pending v1"} else {"victory nonuniform samples pending v1"};
+            child.key=blake3::derive_key(form,self.key.as_bytes())
+                .iter().take(16).map(|b|format!("{b:02x}")).collect();
+            Some(Arc::new(child))
+        }).as_ref()
+    }
+
+    fn owned_graphics(g:&GraphicsState)->GraphicsState {
+            let names = g.names.clone();
+            let inputs = g.inputs.iter().zip(&names).map(|(e,n)| {
+                windows::Win32::Graphics::Direct3D12::D3D12_INPUT_ELEMENT_DESC {
+                    SemanticName: windows::core::PCSTR(n.as_ptr().cast()), ..*e
+                }
+            }).collect();
+            GraphicsState {
+                blend:g.blend, sample_mask:g.sample_mask, rasterizer:g.rasterizer,
+                depth:g.depth, depth_bounds:g.depth_bounds, inputs,names,
+                strip_cut:g.strip_cut, topology:g.topology, targets:g.targets,
+                depth_format:g.depth_format, samples:g.samples,
+            }
+
+    }
+
+    // Only samples enabled by the existing static mask can contribute.
+    // Differences in statically disabled bits do not require a shader variant.
+    fn uniform_mask(&self,mask:u64)->Option<u32> {
+        let g=self.graphics.as_deref()?;
+        if !matches!(g.samples.Count,2|4|8|16) || g.rasterizer.ForcedSampleCount!=0 {
+            return None;
+        }
+        let active=((1u32<<g.samples.Count)-1) & g.sample_mask;
+        let first=mask as u32 & active;
+        if (1..4).all(|lane| ((mask>>(16*lane)) as u32 & active)==first) {
+            Some(first)
+        } else { None }
+    }
+
+    fn uniform_variant(&self,effective:u32)->Option<&Arc<Pending>> {
+        let g=self.graphics.as_deref()?;
+        if self.coverage_mode || self.uniform_coverage || g.inputs.len()!=g.names.len() {
+            return None;
+        }
+        let mut cell=&self.uniform_masks;
+        loop {
+            let variant=cell.get_or_init(|| {
+                let mut state=Self::owned_graphics(g);
+                state.sample_mask=effective;
+                let mut child=Pending::new(self.shaders.clone(),Some(Box::new(state)));
+                child.uniform_coverage=true;
+                child.key=blake3::derive_key("victory uniform coverage pending v1",child.key.as_bytes())
+                    .iter().take(16).map(|b|format!("{b:02x}")).collect();
+                Box::new(UniformMask {effective,pending:Arc::new(child),next:OnceLock::new()})
+            });
+            if variant.effective==effective { return Some(&variant.pending); }
+            cell=&variant.next;
+        }
+    }
+
+    fn coverage_pipeline(&self) -> Option<HostPipeline> {
+        let g = self.graphics.as_deref()?;
+        if !matches!(g.samples.Count,1|2|4|8|16) || g.rasterizer.ForcedSampleCount != 0
+            || (g.depth.DepthEnable.as_bool() && g.depth_format != windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_D32_FLOAT) || g.depth.StencilEnable.as_bool()
+            || g.depth_bounds || g.blend.AlphaToCoverageEnable.as_bool()
+            || g.topology.0 == 19 {
+            return None;
+        }
+        let mut shaders = self.shaders.clone();
+        let ps = shaders.iter_mut().find(|s| s.stage == "pixel")?;
+        *ps = super::coverage_shader(ps,g.samples.Count!=1)?;
+        // This runs on the normal guarded worker, using the distinct
+        // crash key and immutable mask shader.
+        HostPipeline::new(&shaders,Some(g))
     }
 
     pub(crate) fn without_host() -> Pending {
@@ -101,9 +207,35 @@ impl Pending {
             } else {
                 let _building = crate::timeline::span("pipeline: build a host pipeline");
                 let began = Instant::now();
-                let made = super::prepared::restoring(&self.key, || {
-                    HostPipeline::new(&self.shaders, self.graphics.as_deref())
-                });
+                let made = if self.coverage_mode || self.uniform_coverage {
+                    let build=|| if self.coverage_mode {
+                        self.coverage_pipeline()
+                    } else {
+                        HostPipeline::new(&self.shaders,self.graphics.as_deref())
+                    };
+                    // A prepared-cache directory is optional for coverage.
+                    // Without one, use the normal driver pipeline path.
+                    // Do not turn a cache configuration into a draw refusal.
+                    if super::library::folder().is_some() {
+                        // A cached blob may fail even when ordinary PSO
+                        // creation works. Retry only the exact same coverage
+                        // variant via the normal library, never the plain PSO.
+                        super::prepared::restoring(&self.key, &build).or_else(build)
+                    } else {
+                        build()
+                    }
+                } else {
+                    // A plain native variant also uses the exact normal
+                    // driver construction path when no prepared cache is
+                    // configured. Otherwise prepared::pipeline refuses
+                    // before calling the driver, even for valid shaders.
+                    let build=||HostPipeline::new(&self.shaders,self.graphics.as_deref());
+                    if super::library::folder().is_some() {
+                        super::prepared::restoring(&self.key, &build).or_else(build)
+                    } else {
+                        build()
+                    }
+                };
                 super::library::note_time(&self.key, began.elapsed().as_millis() as u64);
                 made
             };
@@ -411,6 +543,92 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     p.made.get()?.as_ref()
 }
 
+// Graphics recordings can query the same published PSO several times
+// per draw. Once usage has been recorded, its result is immutable: avoid
+// the full ready() call and duplicate OnceLock lookup on the hot path.
+// The ordinary worker, accounting and wait policy still handle first use.
+#[inline]
+pub(crate) fn ready_graphics(p:&Arc<Pending>)->Option<&HostPipeline> {
+    if p.used.load(Ordering::Relaxed) {
+        if let Some(made)=p.made.get() {
+            return made.as_ref();
+        }
+    }
+    ready(p)
+}
+
+fn needs_coverage(p:&Pending,mask:u64)->bool {
+    const SAMPLE_ZERO:u64=0x0001_0001_0001_0001;
+    let Some(g)=p.graphics.as_deref() else { return false; };
+    if mask==u64::MAX { return false; }
+    if g.samples.Count==1 && g.rasterizer.ForcedSampleCount==0
+        && (g.sample_mask&1==0 || mask&SAMPLE_ZERO==SAMPLE_ZERO) {
+        return false;
+    }
+    !p.uniform_mask(mask).is_some_and(|m| m==(g.sample_mask&((1u32<<g.samples.Count)-1)))
+}
+
+/// Queue the actual variant as soon as the legacy list records a mask.
+pub(crate) fn request_coverage(p:&Arc<Pending>,mask:u64)->bool {
+    if !needs_coverage(p,mask) { return false; }
+    if let Some(effective)=p.uniform_mask(mask) {
+        if let Some(child)=p.uniform_variant(effective) { start(child,REQUESTED); }
+    } else if let Some(child)=p.coverage_variant() {
+        start(child,REQUESTED);
+    }
+    true
+}
+
+/// The ordinary PSO's readiness is not the masked variant's readiness.
+/// Use the guarded worker and bounded wait, never compile on the draw thread
+/// when workers are available. Failure/timeout remains an explicit legacy
+/// fallback, not a claim that the draw has corrected coverage.
+pub(crate) fn ready_for_coverage(p: &Arc<Pending>, mask: u64) -> Option<&HostPipeline> {
+    if !needs_coverage(p,mask) { return ready_graphics(p); }
+    let selected=if let Some(effective)=p.uniform_mask(mask) {
+        p.uniform_variant(effective)
+    } else { p.coverage_variant() };
+    if let Some(child)=selected {
+        if let Some(made)=ready_graphics(child) { return Some(made); }
+        if child.made.get().is_none() {
+            let left=coverage_wait_left(crate::frame::current());
+            if !left.is_zero() {
+                join(child,left);
+            }
+            if let Some(Some(made))=child.made.get() { return Some(made); }
+        }
+    }
+    if !p.coverage_warned.swap(true,Ordering::Relaxed) {
+        tracing::warn!(key=%p.key,
+            "partial sample mask unsupported or not ready; retaining legacy coverage, not dropping geometry");
+    }
+    ready_graphics(p)
+}
+
+// Bound the extra masked-pipeline wait across the whole frame, not
+// once per draw. Ordinary readiness retains its original frame budget.
+fn coverage_wait_left(frame:u64)->Duration {
+    #[cfg(test)]
+    if DR20_NO_COVERAGE_WAIT.get() { return Duration::ZERO; }
+    static SINCE:Mutex<Option<(u64,Instant)>>=Mutex::new(None);
+    let began=Instant::now();
+    let mut since=SINCE.lock().unwrap_or_else(|e|e.into_inner());
+    let first=match *since {
+        Some((of,_)) if of>frame => return Duration::ZERO,
+        Some((of,first)) if of==frame => first,
+        _ => {
+            *since=Some((frame,began));
+            began
+        }
+    };
+    Duration::from_secs(8).saturating_sub(began.saturating_duration_since(first))
+}
+
+#[cfg(test)]
+thread_local! {
+    static DR20_NO_COVERAGE_WAIT:std::cell::Cell<bool>=const {std::cell::Cell::new(false)};
+}
+
 /// Makes `p` on this thread if it is not made yet (waiting for a worker
 /// that is making it); whether it has a host pipeline.
 pub(crate) fn now(p: &Arc<Pending>) -> bool {
@@ -497,6 +715,8 @@ impl Waited {
 
 /// Waits for `p` while frame `frame` has budget left.
 fn wait(p: &Pending, frame: u64) {
+    #[cfg(test)]
+    if DR20_NO_COVERAGE_WAIT.get() {return;}
     let screen = p.screen && screens_first();
     let budget = if screen {
         screen_budget()
@@ -941,4 +1161,40 @@ mod tests {
         assert!(queue.pop(true, 1).is_none());
         assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &world));
     }
+}
+
+#[cfg(test)]
+impl Pending {
+    pub(super) fn dr19_ready_graphics(pso: HostPipeline, graphics: GraphicsState) -> Self {
+        let shaders=pso.stages.iter().map(|s| s.shader.clone()).collect();
+        let p=Self::new(shaders,Some(Box::new(graphics)));
+        assert!(p.made.set(Some(pso)).is_ok());
+        p.used.store(true,Ordering::Relaxed);
+        p
+    }
+}
+
+#[cfg(test)]
+pub(super) fn dr20_verify_coverage_fallback(p:&Arc<Pending>,mask:u64) {
+    let ordinary=ready(p).expect("ordinary exact PSO");
+    let child=p.uniform_variant(p.uniform_mask(mask).expect("uniform test mask")).unwrap();
+    // Model an actual queued worker that has not published. Prevent
+    // starting another worker or spending the real frame wait budget.
+    assert!(child.made.get().is_none());
+    child.queue_state.store(MAKING,Ordering::Relaxed);
+    DR20_NO_COVERAGE_WAIT.set(true);
+    // ready(child) normally waits in the ordinary frame budget as well;
+    // bypass that wait in this explicit injected timeout case.
+    for _ in 0..4 {
+        let selected=ready_for_coverage(p,mask).expect("pending legacy fallback");
+        assert!(std::ptr::eq(selected,ordinary));
+    }
+    assert!(child.made.get().is_none());
+    assert!(p.coverage_warned.load(Ordering::Relaxed));
+    assert!(child.made.set(None).is_ok());
+    let selected=ready_for_coverage(p,mask).expect("refused legacy fallback");
+    assert!(std::ptr::eq(selected,ordinary));
+    DR20_NO_COVERAGE_WAIT.set(false);
+    assert!(std::ptr::eq(ready_for_coverage(p,u64::MAX).unwrap(),ordinary));
+    println!("DR20_MASK_FALLBACK_IDENTITY pending/refused/ordinary exact");
 }
