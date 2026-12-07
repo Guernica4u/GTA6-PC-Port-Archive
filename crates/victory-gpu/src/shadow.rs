@@ -993,6 +993,12 @@ impl Shadow {
     /// over it in a heap opened on it. Shaped as a copy so that everything
     /// that binds, views or keeps a copy works on it unchanged; what
     /// copies does nothing ([`Shadow::update`], [`Shadow::gpu_writes`]).
+    #[cfg(test)]
+    pub(crate) fn test_placed_copy_target(placed: crate::inplace::Placed, start: u64, len: u64) -> Arc<Self> {
+        crate::inplace::counted(false, len);
+        Arc::new(Self::placed(placed, start, len, false))
+    }
+
     fn placed(placed: crate::inplace::Placed, start: u64, len: u64, window: bool) -> Shadow {
         crate::host::name(&placed.buffer, || {
             format!("title memory {start:#x}+{len:#x} in place")
