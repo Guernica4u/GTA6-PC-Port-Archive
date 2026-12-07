@@ -2480,6 +2480,7 @@ fn say_drained() {
             shader_cache_entries = translations.entries,
             shader_cache_mb = translations.bytes >> 20,
             shader_cache_capacity_mb = translations.capacity_bytes >> 20,
+            shader_cache_unbounded = translations.capacity_bytes == 0,
             shader_cache_hits = translations.hits,
             shader_cache_misses = translations.misses,
             shader_cache_evictions = translations.evictions,

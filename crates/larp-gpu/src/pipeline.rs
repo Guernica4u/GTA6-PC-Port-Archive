@@ -8,8 +8,8 @@
 //! seconds and draws with a few dozen (decision 0007, step 3). Shader
 //! containers are shared by content hash and translated on first
 //! use (decision 0003); a translation is leased by the host pipelines that
-//! use it, and one nothing leases may be let go and made again
-//! (`translations`, `LARP_TRANSLATION_CACHE_MB`).
+//! use it, and when the opt-in `LARP_TRANSLATION_CACHE_MB` budget is set, one
+//! nothing leases may be let go and made again (`translations`).
 //!
 //! shortcut: only vertex plus pixel pipelines from streams and compute
 //! pipelines get host pipelines; mesh, tessellation and geometry stages,
@@ -108,9 +108,9 @@ static CONTAINERS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// What the shader table keeps in memory: containers and their bytes,
 /// translations kept and the bytes of their host code. Containers stay for
-/// the run; translations are bounded by `LARP_TRANSLATION_CACHE_MB`, but a
-/// translation a live host pipeline leases stays past that budget (it is
-/// included in these counts).
+/// the run; translations are kept for the run unless the opt-in
+/// `LARP_TRANSLATION_CACHE_MB` bounds them, and a translation a live host
+/// pipeline leases stays past that budget (it is included in these counts).
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 pub(crate) fn kept() -> [u64; 4] {
     let (translations, translation_bytes) = translations::resident();

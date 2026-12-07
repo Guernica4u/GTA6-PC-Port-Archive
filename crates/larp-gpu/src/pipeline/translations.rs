@@ -16,8 +16,10 @@
 //! [`SHADERS`](super::SHADERS) for the run in this slice; see the commit
 //! message for what a full container-ownership change would need.
 //!
-//! `LARP_TRANSLATION_CACHE_MB=0` turns eviction off: every translation made in
-//! the run is kept, as before. The default budget is 512 MiB.
+//! `LARP_TRANSLATION_CACHE_MB` is opt-in. Unset (or `0`) keeps every
+//! translation made in the run, as on main, and a positive value bounds the
+//! cache in MiB. The bound has not been measured in a game run yet, so it is
+//! not the default.
 //!
 //! Locks: the cache's lock is never held while a translation runs or reads
 //! the disk. Translation is serialized per shader by the `making` locks in
@@ -42,8 +44,10 @@ use std::time::{Duration, Instant};
 
 use super::Translated;
 
-/// The default in-memory budget for translations, in MiB.
-const DEFAULT_MB: u64 = 512;
+/// The default in-memory budget for translations, in MiB: `0`, no budget, so
+/// every translation made in the run is kept as on main. The bounded cache is
+/// opt-in with a positive `LARP_TRANSLATION_CACHE_MB`.
+const DEFAULT_MB: u64 = 0;
 
 /// The most entries one insert looks at while it looks for room.
 const EVICT_SCAN: usize = 256;
@@ -118,7 +122,8 @@ pub struct TranslationCacheStats {
     /// entries are included and can take this past [`Self::capacity_bytes`],
     /// which bounds only eviction of unleased entries.
     pub bytes: u64,
-    /// The budget for unleased entries; 0 keeps every translation for the run.
+    /// The budget for unleased entries; `0` keeps every translation for the
+    /// run. `0` is the default: the bounded cache is opt-in.
     pub capacity_bytes: u64,
     /// Requests that found a translation.
     pub hits: u64,
@@ -422,8 +427,8 @@ fn get_or_make_in<K: Copy + Eq + Hash, V>(
 /// Lets go of unleased translations, oldest use first, up to `target` bytes
 /// (`0` for every unleased one), for a failed host commit. Only the cache's
 /// lock is taken; the translations removed are freed after it is let go.
-/// Returns the bytes let go; 0 when the cache is unbounded
-/// (`LARP_TRANSLATION_CACHE_MB=0`).
+/// Returns the bytes let go; 0 when the cache is unbounded (the default, with
+/// `LARP_TRANSLATION_CACHE_MB` unset or `0`).
 pub(crate) fn reclaim_unleased(target: u64) -> u64 {
     let (bytes, removed) = {
         let mut cache = cache();
@@ -448,8 +453,10 @@ pub(crate) fn stats() -> TranslationCacheStats {
     }
 }
 
-/// The cache's budget in bytes, from `LARP_TRANSLATION_CACHE_MB`: 512 MiB by
-/// default, 0 for no eviction (as before this cache was bounded).
+/// The cache's budget in bytes, from `LARP_TRANSLATION_CACHE_MB`. Unset or `0`
+/// is no budget (every translation is kept, as on main); a positive value is
+/// the bound in MiB. The bounded mode is opt-in and has not been measured in a
+/// game run yet.
 fn capacity() -> u64 {
     static CAPACITY: OnceLock<u64> = OnceLock::new();
     *CAPACITY.get_or_init(|| {
@@ -457,19 +464,21 @@ fn capacity() -> u64 {
         let mb = mb_from(value.as_deref());
         if mb == 0 {
             tracing::info!(
-                "shader translations: kept for the whole run (LARP_TRANSLATION_CACHE_MB=0), as before"
+                budget_mb = "none",
+                "shader translations: no byte budget (LARP_TRANSLATION_CACHE_MB unset or 0); every translation made in the run is kept, as on main"
             );
         } else {
             tracing::info!(
                 mb,
-                "shader translations: bounded in memory; unleased translations are let go and made again when next needed"
+                "shader translations: bounded in memory by LARP_TRANSLATION_CACHE_MB (opt-in, not measured in a game run yet); unleased translations are let go and made again when next needed"
             );
         }
         mb.saturating_mul(1 << 20)
     })
 }
 
-/// The megabyte count in `LARP_TRANSLATION_CACHE_MB`; junk is the default.
+/// The megabyte count in `LARP_TRANSLATION_CACHE_MB`; junk keeps the unbounded
+/// default.
 fn mb_from(value: Option<&str>) -> u64 {
     let Some(value) = value else {
         return DEFAULT_MB;
@@ -480,7 +489,7 @@ fn mb_from(value: Option<&str>) -> u64 {
             tracing::warn!(
                 value,
                 default_mb = DEFAULT_MB,
-                "shader translations: LARP_TRANSLATION_CACHE_MB is not a megabyte count, the default is used"
+                "shader translations: LARP_TRANSLATION_CACHE_MB is not a megabyte count, the unbounded default is used"
             );
             DEFAULT_MB
         }
@@ -613,10 +622,52 @@ mod tests {
 
     #[test]
     fn the_budget_is_read_from_megabytes() {
-        assert_eq!(mb_from(None), DEFAULT_MB);
-        assert_eq!(mb_from(Some("0")), 0);
+        assert_eq!(mb_from(None), 0, "unset is unbounded, as on main");
+        assert_eq!(mb_from(Some("0")), 0, "0 is unbounded too");
         assert_eq!(mb_from(Some(" 128 ")), 128);
-        assert_eq!(mb_from(Some("not a number")), DEFAULT_MB);
+        assert_eq!(
+            mb_from(Some("not a number")),
+            0,
+            "junk keeps the unbounded default"
+        );
+    }
+
+    #[test]
+    fn the_unbounded_default_keeps_translations_past_the_old_512_mib_cap() {
+        for setting in [None, Some("0")] {
+            let budget = mb_from(setting).saturating_mul(1 << 20);
+            assert_eq!(budget, 0, "unset and 0 both mean no budget");
+            let mut cache = Cache::new(budget);
+            // 600 MiB is past the old 512 MiB default threshold; both stay
+            // because an unbounded cache never evicts.
+            let first = cache.insert(1u32, value(1, 1), 300 << 20);
+            let second = cache.insert(2u32, value(2, 1), 300 << 20);
+            assert!(cache.contains(1));
+            assert!(cache.contains(2));
+            let stats = cache.stats();
+            assert_eq!(stats.bytes, 600 << 20);
+            assert_eq!(stats.evictions, 0);
+            assert_eq!(stats.reloads, 0);
+            drop((first, second));
+        }
+    }
+
+    #[test]
+    fn a_positive_megabyte_budget_evicts_and_a_later_request_reloads() {
+        let budget = mb_from(Some("1")).saturating_mul(1 << 20);
+        let mut cache = Cache::new(budget);
+        let mib = 1u64 << 20;
+        let first = cache.insert(1u32, value(1, 1), mib);
+        drop(first);
+        let second = cache.insert(2u32, value(2, 1), mib);
+        assert!(!cache.contains(1), "the unleased oldest is evicted");
+        assert!(cache.contains(2));
+        drop(second);
+        assert!(cache.get(1).is_none(), "it was evicted, so this is a miss");
+        cache.insert(1u32, value(1, 1), mib);
+        let stats = cache.stats();
+        assert_eq!(stats.reloads, 1);
+        assert_eq!(stats.evictions, 2);
     }
 
     #[test]
