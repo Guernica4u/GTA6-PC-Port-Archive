@@ -701,7 +701,34 @@ pub(crate) fn wanted_camera() -> bool {
 /// this value, so a lumpy one is shown as judder in the generated ones.
 fn ema_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_FRAMEGEN_EMA").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| {
+        let on = ema_requested(std::env::var_os("VICTORY_FRAMEGEN_EMA").as_deref());
+        if on {
+            tracing::info!(
+                "frame generation paces FFX with the smoothed frame time (VICTORY_FRAMEGEN_EMA=1)"
+            );
+        }
+        on
+    })
+}
+
+/// Whether the value asks for the smoothing: exactly `1`, so unset, `0` and
+/// anything else keep the title's own frame time.
+fn ema_requested(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_some_and(|value| value == "1")
+}
+
+/// The frame time handed to FFX for one prepare: the title's own `raw_ms`
+/// unless the smoothing is on, in which case [`Pacing::step`]'s smoothed
+/// value. Split out so the off branch is testable without the environment.
+fn paced_frame_time(enabled: bool, raw_ms: f32, reset: bool) -> f32 {
+    if !enabled {
+        return raw_ms;
+    }
+    PACING
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .step(raw_ms, reset)
 }
 
 /// The smoothing state of [`ema_step`].
@@ -902,14 +929,7 @@ pub fn prepare(list: &crate::external::Recording<'_>, inputs: &PrepareInputs) ->
     // under the state's lock. Which present a pass is for is known when its
     // list is submitted: [`submitted_prepare`].)
     let frame = PREPARE_ID.load(Relaxed) + 1;
-    let frame_time_ms = if ema_enabled() {
-        PACING
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .step(inputs.frame_time_ms, inputs.reset)
-    } else {
-        inputs.frame_time_ms
-    };
+    let frame_time_ms = paced_frame_time(ema_enabled(), inputs.frame_time_ms, inputs.reset);
     let v1 = ffi::Prepare {
         header: ffi::Header::new(ffi::PREPARE),
         frame,
@@ -2057,6 +2077,27 @@ mod tests {
         pacing.last = Some(Instant::now() - std::time::Duration::from_millis(300));
         pacing.reset();
         assert_eq!(pacing.step(16.7, false), 16.7);
+    }
+
+    /// The switch is strictly opt-in: only `1` turns the smoothing on; unset,
+    /// `0`, empty and anything else leave the title's own frame time.
+    #[test]
+    fn the_ema_is_opt_in_and_parses_its_value() {
+        use std::ffi::OsStr;
+        for value in [None, Some(OsStr::new("0")), Some(OsStr::new("")), Some(OsStr::new("true")), Some(OsStr::new("2"))] {
+            assert!(!ema_requested(value), "{value:?} leaves it off");
+        }
+        assert!(ema_requested(Some(OsStr::new("1"))));
+    }
+
+    /// Off, the value handed to FFX is the title's own, byte for byte: the
+    /// smoothing state is not touched and nothing is clamped or reset.
+    #[test]
+    fn off_hands_ffx_the_titles_frame_time_unchanged() {
+        for raw in [0.0f32, 7.5, 16.7, 500.0, 1_000_000.0] {
+            assert_eq!(paced_frame_time(false, raw, false), raw);
+            assert_eq!(paced_frame_time(false, raw, true), raw);
+        }
     }
 
     #[test]
