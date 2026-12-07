@@ -513,10 +513,12 @@ pub extern "system" fn AcpHalAllocateShapeContexts(contexts: *mut ShapeContexts)
     xma.slots = (0..counts[4]).map(|_| Slot::default()).collect();
     drop(xma);
     // Every voice's buffers, made now rather than as the voices play.
-    let mut spare = lock(&BUFFERS);
-    spare.reserve(counts[4] as usize);
-    while spare.len() < counts[4] as usize {
-        spare.push(VoiceBuffers::new());
+    let mut pool = lock(&BUFFERS);
+    let limit = counts[4] as usize;
+    pool.limit = limit;
+    pool.kept.reserve(limit);
+    while pool.kept.len() < limit {
+        pool.kept.push(VoiceBuffers::new());
     }
     S_OK
 }
@@ -526,6 +528,13 @@ pub extern "system" fn AcpHalReleaseShapeContexts() -> HRESULT {
         Some(arrays) => {
             *XMA.write().unwrap_or_else(|e| e.into_inner()) = Xma::EMPTY;
             lock(&CARRIES).kept.clear();
+            // No voices without contexts: their buffers go too.
+            let kept = {
+                let mut pool = lock(&BUFFERS);
+                pool.limit = 0;
+                std::mem::take(&mut pool.kept)
+            };
+            drop(kept);
             arrays.iter().for_each(|&p| heap_free(p as *mut u8));
             S_OK
         }
@@ -755,23 +764,30 @@ impl VoiceBuffers {
 /// decoder's, both on a deadline: neither allocates or frees for a voice
 /// once there are buffers (the process heap's lock is every thread's, and a
 /// long session makes it slow to get; see `apu`'s `State`).
-static BUFFERS: Mutex<Vec<VoiceBuffers>> = Mutex::new(Vec::new());
+static BUFFERS: Mutex<BufferPool> = Mutex::new(BufferPool { kept: Vec::new(), limit: 0 });
+
+/// The kept buffers, at most `limit` of them: one per XMA context, set
+/// when the context array is allocated and back to 0 when it is released.
+struct BufferPool {
+    kept: Vec<VoiceBuffers>,
+    limit: usize,
+}
 
 /// Room for a frame and a block on their way out, per channel.
 const VOICE_SAMPLES: usize = xma::FRAME_SAMPLES + SAMPLES_PER_BLOCK;
 
 fn take_buffers() -> VoiceBuffers {
-    lock(&BUFFERS).pop().unwrap_or_else(VoiceBuffers::new)
+    lock(&BUFFERS).kept.pop().unwrap_or_else(VoiceBuffers::new)
 }
 
 fn give_buffers(buffers: VoiceBuffers) {
     let buffers = buffers.cleared();
-    let mut spare = lock(&BUFFERS);
-    // (Room for every voice was made with the context array.)
-    if spare.len() < spare.capacity() {
-        spare.push(buffers);
+    let mut pool = lock(&BUFFERS);
+    if pool.kept.len() < pool.limit {
+        pool.kept.push(buffers);
     } else {
-        drop(spare);
+        // Freed outside the lock.
+        drop(pool);
         drop(buffers);
     }
 }
@@ -2438,6 +2454,34 @@ mod tests {
         assert!(lock(&CARRIES).kept.is_empty());
         assert!(resume_carry(context, 1, 48_000).is_none());
         ApuFree(buffer);
+    }
+
+    /// The voice-buffer pool holds one set per XMA context, made with the
+    /// context array: buffers given back past that are freed, and
+    /// releasing the contexts empties it.
+    #[test]
+    fn the_voice_buffer_pool_is_bounded_and_goes_with_the_contexts() {
+        let _serial = lock(&CONTEXT_TESTS);
+        let mut request = ShapeContexts {
+            counts: [0, 0, 0, 0, 3, 0],
+            arrays: [std::ptr::null_mut(); 6],
+            apu: [0; 6],
+        };
+        assert_eq!(AcpHalAllocateShapeContexts(&mut request), S_OK);
+        assert_eq!(lock(&BUFFERS).kept.len(), 3, "made with the contexts");
+        let taken: Vec<VoiceBuffers> = (0..3).map(|_| take_buffers()).collect();
+        assert!(lock(&BUFFERS).kept.is_empty());
+        // One more than there are contexts comes back: the pool keeps 3.
+        taken.into_iter().chain([VoiceBuffers::new()]).for_each(give_buffers);
+        assert_eq!(lock(&BUFFERS).kept.len(), 3);
+
+        assert_eq!(AcpHalReleaseShapeContexts(), S_OK);
+        let pool = lock(&BUFFERS);
+        assert!(pool.kept.is_empty() && pool.limit == 0);
+        drop(pool);
+        // With no contexts, nothing given back is kept.
+        give_buffers(VoiceBuffers::new());
+        assert!(lock(&BUFFERS).kept.is_empty());
     }
 
     /// A loop over the first two frames, which ends after the second

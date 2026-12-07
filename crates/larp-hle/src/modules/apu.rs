@@ -325,7 +325,12 @@ pub extern "system" fn XApuEnqueueCommand(
             };
         }
         DEACTIVATE => {
-            if let Some(s) = slot.take() {
+            // Kept for the next activation, at most one per stream of the
+            // connection (with both channel counts in turn, more could
+            // pile up); past that it goes.
+            if let Some(s) = slot.take()
+                && state_ref.spare.len() < state_ref.streams.len()
+            {
                 state_ref.spare.push(s);
             }
             #[cfg(feature = "diagnostics")]
@@ -1319,6 +1324,86 @@ mod tests {
         assert_eq!(second.len(), 100);
         assert_eq!(scratch.capacity(), cap);
         assert_eq!(scratch.as_ptr(), ptr, "scratch buffer should be reused in place");
+    }
+
+    /// Deactivated streams are kept at most one per stream of the
+    /// connection, however the channel counts alternate.
+    #[test]
+    fn spare_streams_are_bounded_by_the_connection() {
+        // Two streams (see `connect`).
+        let (handle, _) = connect(DECODE_OPUS, 0, 0);
+        let spare = || lock(unsafe { &*handle }).spare.len();
+        let cycle = |stream: u32, channels: u32| {
+            let start = activate(stream, channels, 1.0);
+            let error = run(handle, (&raw const start).cast()).error;
+            assert_eq!(error, S_OK);
+        };
+        let stop = |stream: u32| {
+            let stop = id(DEACTIVATE, stream);
+            let error = run(handle, (&raw const stop).cast()).error;
+            assert_eq!(error, S_OK);
+        };
+        // Both streams mono, then both stereo: no kept stream fits the
+        // other count, so each round makes two new ones (four kept without
+        // the bound).
+        for _ in 0..8 {
+            for channels in [1, 2] {
+                cycle(0, channels);
+                cycle(1, channels);
+                stop(0);
+                stop(1);
+                // SAFETY (in `spare`): a connection from `connect`.
+                assert!(spare() <= 2, "{} spare streams for 2 streams", spare());
+            }
+        }
+        assert_eq!(XApuDisconnect(handle), S_OK);
+    }
+
+    /// A kept Opus stream, restarted, decodes a packet exactly as a new
+    /// stream does: nothing of the packets it decoded before is left.
+    #[test]
+    fn a_restarted_opus_stream_decodes_as_a_new_one() {
+        let packet = |hz: f32| {
+            let tone: Vec<f32> = (0..960).map(|i| (i as f32 * hz * std::f32::consts::TAU / 48_000.0).sin() * 0.5).collect();
+            let mut encoder = OpusEncoder::new(48_000, 1, Application::Audio).unwrap();
+            let mut packet = [0u8; 1500];
+            let n = encoder.encode(&tone, 960, &mut packet).unwrap();
+            packet[..n].to_vec()
+        };
+        let (earlier, probe) = (packet(1000.0), packet(440.0));
+        let decode = |stream: &mut Stream, bytes: &[u8]| {
+            let mut pcm = vec![0f32; MAX_FRAMES];
+            let n = stream.decoder.as_mut().unwrap().decode(bytes, MAX_FRAMES, &mut pcm).unwrap();
+            pcm.truncate(n);
+            pcm
+        };
+        let mut fresh = Stream::new(DECODE_OPUS, 1, 1.0).unwrap();
+        let expected = decode(&mut fresh, &probe);
+        let mut kept = Stream::new(DECODE_OPUS, 1, 1.0).unwrap();
+        for _ in 0..3 {
+            decode(&mut kept, &earlier);
+        }
+        kept.restart(1.0);
+        assert_eq!(decode(&mut kept, &probe), expected);
+    }
+
+    /// A restarted converter is as a new one at its new start pitch, with
+    /// its buffers' memory kept.
+    #[test]
+    fn a_restarted_converter_is_as_new_and_keeps_its_memory() {
+        let mut c = Converter::new(2, 0.5);
+        c.input.extend(std::iter::repeat_n(0.25, 2 * 600));
+        c.run(2.0, 0.01);
+        assert!(!c.output.is_empty());
+        let (input_room, output_room) = (c.input.capacity(), c.output.capacity());
+        c.restart(3.0);
+        let new = Converter::new(2, 3.0);
+        assert_eq!((c.start_pitch, c.pitch, c.pos, c.input_head), (new.start_pitch, new.pitch, new.pos, new.input_head));
+        assert!(c.input.is_empty() && c.output.is_empty());
+        assert_eq!((c.input.capacity(), c.output.capacity()), (input_room, output_room));
+        // A start pitch out of range is taken to the nearest, as by `new`.
+        c.restart(20.0);
+        assert_eq!(c.start_pitch, 8.0);
     }
 }
 
