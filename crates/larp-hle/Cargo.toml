@@ -19,8 +19,7 @@ zlib-rs.workspace = true
 blake3.workspace = true
 tracing.workspace = true
 larp-tracy.workspace = true
-# Folder dialog (`settings/folders.rs`), file dialog (`settings/share.rs`)
-# and DualSense audio/haptics (`gameinput/haptics.rs`).
+# File dialog (`settings/share.rs`) and DualSense audio/haptics (`gameinput/haptics.rs`).
 windows = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Media_Audio",
