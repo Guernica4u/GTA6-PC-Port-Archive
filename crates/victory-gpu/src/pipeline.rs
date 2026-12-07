@@ -209,11 +209,73 @@ impl Shader {
     }
 }
 
+// A separate immutable shader instance retains the original title identity
+// and metadata while its host code has a distinct translation cache key.
+// Only masked draws ask for one; the ordinary shader map stays unchanged.
 #[cfg(windows)]
-impl Shader {}
+type CoverageCell = Arc<OnceLock<Option<Arc<Shader>>>>;
+
+#[cfg(windows)]
+static COVERAGE_SHADERS: Mutex<Option<HashMap<([u8;32],bool),CoverageCell>>> = Mutex::new(None);
+
+#[cfg(windows)]
+fn coverage_cell(shader: &Shader,multisample:bool) -> CoverageCell {
+    let full = *blake3::hash(&shader.container).as_bytes();
+    COVERAGE_SHADERS.lock().unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(HashMap::new)
+        .entry((full,multisample)).or_insert_with(|| Arc::new(OnceLock::new())).clone()
+}
+
+#[cfg(windows)]
+fn coverage_shader(shader: &Arc<Shader>,multisample:bool) -> Option<Arc<Shader>> {
+    if shader.stage != "pixel" { return None; }
+    let cell=coverage_cell(shader,multisample);
+    if let Some(done)=cell.get() { return done.clone(); }
+    // Never hold the new variant's OnceLock in initialization across
+    // translator/driver work: the crash guard can abandon that worker.
+    // Concurrent first builds may race, but publish only one immutable
+    // result and do not strand other variant users.
+    let translated_shader=(|| {
+        let original = shader.translated()?;
+        if original.stores || original.stores_by_address || !original.host.root_uavs.is_empty() {
+            return None;
+        }
+        let kind=if multisample {victory_shader::emit::USER_PIXEL_SAMPLES} else {victory_shader::emit::USER_PIXEL_MASK};
+        let translated = match translate_mode(&shader.container,Some(multisample)) {
+            Ok(t) if !t.stores && !t.stores_by_address && t.host.root_uavs.is_empty()
+                && t.host.user_data.iter().any(|u| u.root ==
+                    victory_shader::RootType::Other(kind)) => t,
+            Ok(_) => return None,
+            Err(error) => {
+                tracing::warn!(hash=%shader.hash,%error,"masked pixel translation refused");
+                return None;
+            }
+        };
+        Some(Arc::new(Shader {
+            stage: shader.stage, hash: shader.hash.clone(),
+            material_fields: shader.material_fields, container: shader.container.clone(),
+            ambient: shader.ambient, probe: shader.probe, bake: shader.bake,
+            translated: OnceLock::from(Some(translated)),
+        }))
+    })();
+    let counts=translated_shader.as_ref().map(|s| (s.container.len() as u64,
+        s.translated.get().and_then(Option::as_ref).map_or(0,|t|t.host.dxil.len() as u64)));
+    if cell.set(translated_shader).is_ok() && let Some((container,dxil))=counts {
+        KEPT[0].fetch_add(1,std::sync::atomic::Ordering::Relaxed);
+        KEPT[1].fetch_add(container,std::sync::atomic::Ordering::Relaxed);
+        KEPT[2].fetch_add(1,std::sync::atomic::Ordering::Relaxed);
+        KEPT[3].fetch_add(dxil,std::sync::atomic::Ordering::Relaxed);
+    }
+    cell.get().and_then(|done|done.clone())
+}
 
 #[cfg(windows)]
 fn translate(container: &[u8]) -> Result<Translated, String> {
+    translate_mode(container,None)
+}
+
+#[cfg(windows)]
+fn translate_mode(container: &[u8], coverage: Option<bool>) -> Result<Translated, String> {
     use victory_shader::{Container, FourCC, HwStage};
     // The translation depends on it (a view index past a capped heap).
     crate::descriptor::host::probe_view_limit();
@@ -222,7 +284,11 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
         Some(part) => victory_shader::native_programs(part.data).map_err(|e| e.to_string())?,
         None => Vec::new(),
     };
-    let host = crate::shader_cache::host_shader(container)?;
+    let host = if let Some(multisample)=coverage {
+        crate::shader_cache::host_shader_quad_coverage(container,multisample)?
+    } else {
+        crate::shader_cache::host_shader(container)?
+    };
     let stores = programs.is_empty() || programs.iter().any(stores);
     let threads = programs.iter().find_map(|p| match &p.io {
         victory_shader::native::StageIo::Cs(cs) if cs.threads.iter().all(|&n| n > 0) => {
@@ -566,15 +632,58 @@ pub(crate) fn host_pipeline_for_draw<'a>(
     this: This,
     bound: &host::Bound,
 ) -> Option<&'a host::HostPipeline> {
-    if this.is_null() {
-        return None;
-    }
-    let p = pipeline(this);
-    let Some(n) = &p.native else {
-        return make::ready(&p.host);
+    host_pipeline_for_draw_impl::<false>(this,bound)
+}
+
+#[cfg(all(test,windows))]
+pub(crate) fn dr20_host_pipeline_for_draw_legacy<'a>(
+    this:This,bound:&host::Bound
+)->Option<&'a host::HostPipeline> {
+    host_pipeline_for_draw_impl::<true>(this,bound)
+}
+
+#[cfg(windows)]
+#[inline]
+fn host_pipeline_for_draw_impl<'a,const LEGACY:bool>(
+    this:This,bound:&host::Bound
+)->Option<&'a host::HostPipeline> {
+    if this.is_null() {return None;}
+    let p=pipeline(this);
+    let pending=match &p.native {
+        None=>&p.host,
+        Some(n)=>n.variant(&p.shaders,bound).made.as_ref().ok()?,
     };
-    let variant = n.variant(&p.shaders, bound);
-    make::ready(variant.made.as_ref().ok()?)
+    if LEGACY {make::ready(pending)} else {make::ready_graphics(pending)}
+}
+
+// The legacy pipeline already has the exact graphics state. Native
+// variants must instead wait for the real draw's target binding.
+#[cfg(windows)]
+pub(crate) fn request_sample_mask(this:This,mask:u64)->bool {
+    if mask==u64::MAX {return false;}
+    if this.is_null() {return true;}
+    let p=pipeline(this);
+    // Native variants depend on the bound target; do not normalize their
+    // raw masks before the actual target and sample count are known.
+    if p.native.is_none() && p.host.graphics.is_some() {
+        return make::request_coverage(&p.host,mask);
+    }
+    true
+}
+
+// The raw mask is retained in State across list cuts. Selection is based
+// on the actual native target variant, not the title pipeline alone.
+#[cfg(windows)]
+pub(crate) fn host_pipeline_for_draw_mask<'a>(
+    this: This, bound: &host::Bound, mask: u64,
+) -> Option<&'a host::HostPipeline> {
+    if this.is_null() { return None; }
+    let p = pipeline(this);
+    let pending = match &p.native {
+        Some(n) => n.variant(&p.shaders,bound).made.as_ref().ok()?,
+        None => &p.host,
+    };
+    make::ready_for_coverage(pending,mask)
 }
 
 #[cfg(windows)]
@@ -1176,4 +1285,63 @@ mod tests {
             );
         }
     }
+}
+
+#[cfg(all(test,windows))]
+pub(crate) fn dr19_register_test_coverage(plain: &Arc<Shader>, masked: Arc<Shader>) {
+    assert!(coverage_cell(plain,false).set(Some(masked)).is_ok());
+}
+
+#[cfg(all(test,windows))]
+pub(crate) fn dr19_register_test_multisample(plain:&Arc<Shader>,masked:Arc<Shader>) {
+    assert!(coverage_cell(plain,true).set(Some(masked)).is_ok());
+}
+
+#[cfg(all(test,windows))]
+pub(crate) fn dr19_with_test_native_graphics<R>(
+    shaders:Vec<Arc<Shader>>, f:impl FnOnce(This)->R
+)->R {
+    let state=victory_shader::native::RenderState {
+        blend:[0;8],color_control:0xcc0010,target_mask:0xf,clip_cntl:0,mode_cntl:0,
+        poly_offset:[0;3],depth_control:0,stencil_control:0,stencil_ref_mask:0,stencil_ref_mask_bf:0,
+    };
+    let pipeline=Box::new(Pipeline {
+        object:Object::new(&FUNCTIONS),packet:[0;8],shaders,
+        bound:std::sync::atomic::AtomicBool::new(true),
+        host:Arc::new(make::Pending::without_host()),
+        builder:false,native:Some(Box::new(NativeGraphics {
+            key:0x19,state,fixed_triangle:false,variants:OnceLock::new(),
+        })),
+    });
+    let result=f(std::ptr::from_ref(&*pipeline).cast());
+    drop(pipeline);
+    result
+}
+
+#[cfg(all(test,windows))]
+pub(crate) fn dr20_verify_coverage_fallback(this:This,mask:u64) {
+    make::dr20_verify_coverage_fallback(&pipeline(this).host,mask);
+}
+
+#[cfg(all(test,windows))]
+pub(crate) fn dr19_with_test_graphics<R>(
+    pso:host::HostPipeline, graphics:host::GraphicsState, f:impl FnOnce(This)->R
+)->R {
+    let pipeline=Box::new(Pipeline {
+        object:Object::new(&FUNCTIONS),packet:[0;8],shaders:Vec::new(),
+        bound:std::sync::atomic::AtomicBool::new(true),
+        host:Arc::new(make::Pending::dr19_ready_graphics(pso,graphics)),
+        builder:false,native:None,
+    });
+    let result=f(std::ptr::from_ref(&*pipeline).cast());
+    drop(pipeline);
+    result
+}
+
+#[cfg(windows)]
+pub(crate) fn is_graphics(this: This) -> bool {
+    if this.is_null() { return false; }
+    let p = pipeline(this);
+    p.native.is_some() || p.host.graphics.is_some()
+        || p.shaders.iter().any(|s| matches!(s.stage, "vertex" | "mesh" | "pixel"))
 }
