@@ -1,0 +1,148 @@
+#!/usr/bin/env python3
+"""Build, validate, and run the layer from a checkout."""
+
+import argparse
+import os
+from pathlib import Path
+import platform
+import shutil
+import subprocess
+import sys
+
+ROOT = Path(__file__).resolve().parents[2]
+PORTABLE = ("core", "formats", "game", "pe", "pipeline", "shader", "tracy")
+
+
+def command(args, *, cwd=ROOT, **kwargs):
+    print("+", subprocess.list2cmdline([str(arg) for arg in args]), file=sys.stderr)
+    subprocess.run(args, cwd=cwd, check=True, **kwargs)
+
+
+def external_path(path):
+    path = path.resolve()
+    if any((parent / ".larp-root").is_file() for parent in (path, *path.parents)):
+        raise ValueError("runtime inputs and outputs must be outside the source tree")
+    return path
+
+
+def check(args):
+    if args.suite == "portable":
+        command(["cargo", "test", "--locked", *[
+            flag for name in PORTABLE for flag in ("-p", f"larp-{name}")
+        ]])
+    elif args.suite == "windows":
+        require_windows()
+        command(["cargo", "test", "--locked", "--workspace"])
+    else:
+        require_windows()
+        test = "shader_page_boundaries_dispatch" if args.suite == "gpu" else "same_page_x4_dxil"
+        if args.suite == "dxil" and not shutil.which("dxc"):
+            raise ValueError("put dxc on PATH to run the DXIL checks")
+        command([
+            "cargo", "test", "--locked", "-p", "larp-shader", "--features", "host",
+            "--test", "page_boundaries", test, "--", "--ignored", "--nocapture",
+        ])
+
+
+def require_windows():
+    if sys.platform != "win32":
+        raise ValueError("this workflow requires native Windows; see docs/agent-workflows.md")
+
+
+def doctor(_args):
+    print(f"{platform.platform()} / Python {platform.python_version()}")
+    for tool in ("cargo", "rustc", "cargo-xwin", "clang-cl", "lld-link", "dxc", "wine"):
+        print(f"{tool:12} {shutil.which(tool) or 'not found'}")
+
+
+def build(args):
+    cargo = ["cargo"]
+    target = []
+    if args.xwin:
+        if not shutil.which("cargo-xwin"):
+            raise ValueError("put cargo-xwin on PATH for --xwin")
+        cargo.append("xwin")
+        target = ["--target", "x86_64-pc-windows-msvc"]
+    else:
+        require_windows()
+    flags = ["--features", "diagnostics"] if args.profile == "diag" else []
+    command([*cargo, "build", "--locked", "-p", "larp", "--profile", args.profile, *target, *flags])
+
+
+def windows_path(path, runner):
+    # A Wine runner uses the standard Z: mapping for host absolute paths.
+    return "Z:" + str(path).replace("/", "\\") if runner and sys.platform != "win32" else str(path)
+
+
+def runtime(args):
+    binary = args.binary.resolve(strict=True)
+    runner = args.runner or []
+    if not runner:
+        require_windows()
+    launch = [*runner, str(binary)]
+    if args.action == "smoke":
+        command([*launch, "--help"])
+        if args.title:
+            title = windows_path(external_path(args.title).resolve(strict=True), runner)
+            command([*launch, "inspect", title, "--imports"])
+        return
+
+    title = external_path(args.title).resolve(strict=True)
+    if not title.is_file():
+        raise ValueError("title must be an executable file")
+    state = external_path(args.state)
+    state.mkdir(parents=True, exist_ok=True)
+    env = os.environ.copy()
+    for key, name in (("LARP_CACHE_DIR", "cache"), ("LARP_DATA_DIR", "data")):
+        env[key] = windows_path(external_path(state / name), runner)
+    replacements = ROOT / "target" / "shader-replace"
+    if binary.is_relative_to(ROOT / "target") and replacements.is_dir():
+        env.setdefault("LARP_SHADER_REPLACE", windows_path(replacements, runner))
+    if args.capture_dir:
+        capture = external_path(args.capture_dir)
+        capture.mkdir(parents=True, exist_ok=False)
+        env["LARP_CAPTURE"] = windows_path(capture, runner)
+    command([
+        *launch, "run", windows_path(title, runner), "--console", args.console, "--execute",
+    ], cwd=state, env=env)
+
+
+def parser():
+    top = argparse.ArgumentParser(description=__doc__)
+    sub = top.add_subparsers(dest="action", required=True)
+
+    sub.add_parser("doctor", help="list available build and test tools").set_defaults(handler=doctor)
+
+    checks = sub.add_parser("check", help="run one explicit test suite")
+    checks.add_argument("suite", nargs="?", choices=("portable", "windows", "gpu", "dxil"),
+                        default="portable")
+    checks.set_defaults(handler=check)
+
+    build_cmd = sub.add_parser("build", help="build the Windows launcher")
+    build_cmd.add_argument("--profile", choices=("release", "diag"), default="release")
+    build_cmd.add_argument("--xwin", action="store_true", help="cross-build with cargo-xwin")
+    build_cmd.set_defaults(handler=build)
+
+    for name in ("smoke", "run"):
+        launches = sub.add_parser(name, help=("check the CLI and optionally inspect a PE"
+                                              if name == "smoke" else "launch an explicit local title"))
+        launches.add_argument("--binary", type=Path, required=True)
+        launches.add_argument("--runner", action="append",
+                              help="Wine command or argument (repeat for multiple arguments)")
+        launches.add_argument("--title", type=Path, required=name == "run")
+        if name == "run":
+            launches.add_argument("--state", type=Path, required=True)
+            launches.add_argument("--capture-dir", type=Path)
+            launches.add_argument("--console", choices=("series-s", "series-x"), default="series-x")
+        launches.set_defaults(handler=runtime)
+    return top
+
+
+if __name__ == "__main__":
+    options = parser().parse_args()
+    try:
+        options.handler(options)
+    except subprocess.CalledProcessError as error:
+        sys.exit(error.returncode if error.returncode > 0 else 128 - error.returncode)
+    except (OSError, ValueError) as error:
+        sys.exit(f"error: {error}")
