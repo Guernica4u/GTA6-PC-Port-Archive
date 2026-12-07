@@ -9,6 +9,9 @@ use super::paint::{O_CYAN, O_LABEL, O_WHITE, Snapshot};
 /// screen's own.
 const REF_H: f32 = 941.0;
 
+/// The labels' size against the figures', so that their capitals are as tall as the figures.
+const LABEL_SIZE: f32 = 1.2;
+
 /// Reference units to pixels for a screen `height` high.
 pub(super) fn scale(height: u32) -> f32 {
     (height as f32 / REF_H).max(0.5)
@@ -73,7 +76,9 @@ pub(super) fn paint(s: &Snapshot, height: u32) -> Canvas {
     // (Each text's middle on the box's: the figures are drawn larger than the size asked,
     // `canvas::FIGURES`, and Bahnschrift sits a little lower in its cell.)
     let figure_top = ((8.0 + 9.0) - 1.5 - size * super::canvas::FIGURES * 0.62) * k;
-    let label_top = ((8.0 + 9.0) - size * 0.62) * k;
+    // The labels' capitals as tall as the figures.
+    let label_size = size * LABEL_SIZE;
+    let label_top = ((8.0 + 9.0) - label_size * 0.62) * k;
     let digit = ('0'..='9')
         .map(|d| c.measure(size * k, 600, &d.to_string()))
         .fold(0.0, f32::max);
@@ -88,16 +93,16 @@ pub(super) fn paint(s: &Snapshot, height: u32) -> Canvas {
         let dots = sec.figure.matches('.').count() as f32;
         let own = c.measure(size * k, 600, &sec.figure);
         let room = (digit * sec.digits as f32 + dot * dots).max(own) / k;
-        let label = c.measure(size * k, 400, sec.label) / k;
+        let label = c.measure(label_size * k, 400, sec.label) / k;
         if sec.label_first {
-            c.text(x * k, label_top, size * k, 400, O_LABEL, 1.0, Align::Left, sec.label);
+            c.text(x * k, label_top, label_size * k, 400, O_LABEL, 1.0, Align::Left, sec.label);
             x += label + inner;
             c.text(x * k, figure_top, size * k, 600, sec.colour, 1.0, Align::Left, &sec.figure);
             x += room;
         } else {
             c.text((x + room) * k, figure_top, size * k, 600, sec.colour, 1.0, Align::Right, &sec.figure);
             x += room + inner;
-            c.text(x * k, label_top, size * k, 400, O_LABEL, 1.0, Align::Left, sec.label);
+            c.text(x * k, label_top, label_size * k, 400, O_LABEL, 1.0, Align::Left, sec.label);
             x += label;
         }
     }
