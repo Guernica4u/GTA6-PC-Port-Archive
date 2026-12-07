@@ -704,8 +704,14 @@ pub fn run(
         // Launch-build CWeather progression bugfixes (VICTORY_WEATHER_FIX, on by default).
         unsafe { victory_loader::weather_fix::apply_asked(image.base(), size) };
         unsafe { victory_loader::glass_ssr::apply_asked(image.base(), size) };
-        // Opt-in PC ray-tracing GI preset tuning (VICTORY_RT_PRESET=balanced|performance).
+        // Opt-in PC ray-tracing GI preset tuning (VICTORY_RT_PRESET=balanced|performance|nort).
         unsafe { victory_loader::rt_preset::apply_asked(image.base(), size) };
+        // Zero-hit RT shader-binning & RT gather pruning when no BVH builder or
+        // hardware RT is running (`VICTORY_NORT_PRUNE`, default Tier 2; `=0` off).
+        let rt_active = std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1")
+            || victory_gpu::hwrt::requested();
+        // SAFETY: the image stays mapped and nothing of it has run yet.
+        unsafe { victory_loader::nort_prune::apply_asked(image.base(), size, &hash, rt_active) };
         // Opt-in persistent LOD, culling and RAGE 9 overrides
         // (VICTORY_LOD_SCALE, VICTORY_SMALL_CULL, VICTORY_VEHICLE_LOD_BIAS,
         // VICTORY_LOW_SHADOWS, VICTORY_SHADOW_CASCADES, VICTORY_SHADOW_DIST,

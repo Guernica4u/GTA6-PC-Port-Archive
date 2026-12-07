@@ -43,6 +43,7 @@ pub mod graphics_menu;
 pub mod haptics;
 #[cfg(windows)]
 mod minidump;
+pub mod nort_prune;
 pub mod pad_effects;
 pub mod prepare;
 pub mod postfx;
