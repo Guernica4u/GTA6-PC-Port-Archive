@@ -554,6 +554,93 @@ fn settle(waiting: &[(usize, u64)], keep: impl Fn(usize) -> bool) {
     }
 }
 
+/// The pages of `pages` (sorted, deduplicated page numbers) are not the table's
+/// any more: their stamps go in one batched lock acquisition.
+fn unstamp_pages(pages: &[usize]) {
+    if pages.is_empty() || !ANY.load(Ordering::Acquire) {
+        return;
+    }
+    let mut removed = Vec::new();
+    {
+        let mut stamps = STAMPS.write().unwrap_or_else(|e| e.into_inner());
+        for &page in pages {
+            if stamps.remove(&page).is_some() {
+                STAMPED.set(page, false);
+                removed.push(page);
+            }
+        }
+    }
+    if !removed.is_empty() {
+        let mut frames = STAMP_FRAMES.write().unwrap_or_else(|e| e.into_inner());
+        for page in removed {
+            frames.remove(&page);
+        }
+    }
+}
+
+/// Coalesces sorted page numbers into contiguous `(byte_start, byte_len)` runs.
+fn page_runs(pages: &[usize]) -> Vec<(usize, usize)> {
+    let mut out: Vec<(usize, usize)> = Vec::new();
+    for &page in pages {
+        match out.last_mut() {
+            Some((start, count)) if *start + *count == page => *count += 1,
+            _ => out.push((page, 1)),
+        }
+    }
+    out.into_iter().map(|(first, count)| (first * PAGE, count * PAGE)).collect()
+}
+
+/// Lock-free clear of `at`'s soft-table bit for use while the runtime holds its
+/// table write lock, paired with [`title_memory_soft_batch`] immediately after
+/// releasing the table lock so GPU-side locks (`STAMPS`, `FINALS`, descriptors)
+/// are never acquired under the table write lock.
+pub fn title_memory_soft_clear_bit(at: usize) {
+    SOFT.set(at / PAGE, false);
+}
+
+/// Batched version of [`title_memory_soft`] for 64 KiB page-aligned addresses
+/// `removed` (transitions to non-soft) and `added` (transitions to soft).
+/// Processes `removed` before `added` so an address present in both preserves
+/// exact `(at, false)` then `(at, true)` semantics while taking each GPU-side
+/// lock (`STAMPS`, `STAMP_FRAMES`, `FINALS`, descriptor remap) once per batch.
+pub fn title_memory_soft_batch(removed: &[usize], added: &[usize]) {
+    if !removed.is_empty() {
+        let mut rem_pages: Vec<usize> = removed.iter().map(|&at| at / PAGE).collect();
+        rem_pages.sort_unstable();
+        rem_pages.dedup();
+        for &page in &rem_pages {
+            SOFT.set(page, false);
+        }
+        quiet_lost(&rem_pages);
+        let rem_runs = page_runs(&rem_pages);
+        for &(at, bytes) in &rem_runs {
+            quiet_lost(&shown_with(at, bytes));
+            crate::watch::note_other_pages(at, bytes);
+        }
+        unstamp_pages(&rem_pages);
+    }
+    if !added.is_empty() {
+        ANY.store(true, Ordering::Release);
+        let mut add_pages: Vec<usize> = added.iter().map(|&at| at / PAGE).collect();
+        add_pages.sort_unstable();
+        add_pages.dedup();
+        quiet_lost(&add_pages);
+        for &page in &add_pages {
+            SOFT.set(page, true);
+        }
+        let add_runs = page_runs(&add_pages);
+        for &(at, bytes) in &add_runs {
+            crate::watch::note_other_pages(at, bytes);
+            if crate::watch::gpu_only(at, at.saturating_add(bytes)) {
+                COUNTS[5].fetch_add((bytes / PAGE) as u64, Ordering::Relaxed);
+            }
+            #[cfg(feature = "diagnostics")]
+            crate::late::mapped(at, bytes);
+        }
+        note(&add_pages, Seen::Done);
+    }
+}
+
 /// The pages of `[at, at + len)` are not the table's any more: their stamps
 /// go (the guards and the runtime's notes of the mapping answer for them).
 fn unstamp(at: usize, len: usize) {
@@ -1524,6 +1611,37 @@ mod preguarded_tests {
         assert!(!is_preguarded(base + 4 * PAGE, base + 8 * PAGE));
         drop(guard);
         assert!(!is_preguarded(base, base + PAGE));
+    }
+
+    #[test]
+    fn soft_batch_add_and_remove_updates_bits_and_stamps() {
+        let base = 0x24_0000_0000usize;
+        let a = base;
+        let b = base + PAGE;
+        let c = base + 3 * PAGE;
+        title_memory_soft_batch(&[], &[c, a, b, a]);
+        assert!(any(a, a + PAGE));
+        assert!(any(b, b + PAGE));
+        assert!(any(c, c + PAGE));
+        assert!(stamp_of(a / PAGE).is_some());
+        assert!(stamp_of(b / PAGE).is_some());
+        assert!(stamp_of(c / PAGE).is_some());
+
+        // Simultaneous remove + re-add of `b` preserves exact false-then-true order.
+        title_memory_soft_clear_bit(a);
+        title_memory_soft_clear_bit(b);
+        title_memory_soft_batch(&[a, b], &[b]);
+        assert!(!any(a, a + PAGE));
+        assert!(stamp_of(a / PAGE).is_none());
+        assert!(any(b, b + PAGE));
+        assert!(stamp_of(b / PAGE).is_some());
+
+        // Cleanup.
+        title_memory_soft_batch(&[b, c], &[]);
+        assert!(!any(b, b + PAGE));
+        assert!(!any(c, c + PAGE));
+        assert!(stamp_of(b / PAGE).is_none());
+        assert!(stamp_of(c / PAGE).is_none());
     }
 
     #[test]

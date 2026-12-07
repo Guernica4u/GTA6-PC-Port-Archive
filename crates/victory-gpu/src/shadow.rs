@@ -6087,43 +6087,50 @@ impl Shadow {
         self.update_free(from, to)
     }
 
-    /// Lock-free fast subset of [`Shadow::nothing_new`]: returns `true` only
-    /// when `[address, address + len)` is provably unchanged without taking any
-    /// per-shadow locks (`pending` or `copied`). Safe to run on the submitting
-    /// thread across thousands of spans before sorting or waking refresh workers.
-    pub(crate) fn nothing_new_fast(&self, address: usize, len: usize) -> bool {
+    /// Lock-free fast subset of [`Shadow::nothing_new`]: classifies `[address, address + len)`
+    /// without taking per-shadow locks (`pending` or `copied`):
+    /// - `Some(true)`: provably unchanged (skip refresh completely).
+    /// - `Some(false)`: provably needs an asking (`watch::nothing_new_quick` returned `Some(false)`
+    ///   and not held in `finals`), so worker threads can skip re-running `nothing_new()`.
+    /// - `None`: per-page check in [`Shadow::nothing_new`] may still prove clean.
+    pub(crate) fn nothing_new_fast_state(&self, address: usize, len: usize) -> Option<bool> {
         if self.place.is_some() || self.gpu_only || crate::watch::gpu_only(address, address + len) {
-            return true;
+            return Some(true);
         }
         if self.is_recomp_gpu_only_synced() {
             crate::recomp_mem::note_refresh_skipped();
-            return true;
+            return Some(true);
         }
         if crate::recomp_mem::is_gpu_only_range_synced(address as u64, len as u64) {
-            return true;
+            return Some(true);
         }
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (address.max(start), (address + len).min(end));
         if from >= to {
-            return true;
+            return Some(true);
         }
         if self.pending_any.load(Ordering::Acquire) {
-            return false;
+            return None;
         }
         // Check lock-free `watch::nothing_new_quick` first (3 ns, no locks)
         // before `finals::is_held` (which acquires `FINALS.read()`).
-        if matches!(self.watched.load(Ordering::Relaxed), 1 | GUARDED) {
+        let watched = matches!(self.watched.load(Ordering::Relaxed), 1 | GUARDED);
+        let quick = if watched {
             let ranged = self.ranged(from, to);
-            if crate::watch::nothing_new_quick(from, to, ranged) == Some(true) {
+            let q = crate::watch::nothing_new_quick(from, to, ranged);
+            if q == Some(true) {
                 #[cfg(feature = "diagnostics")]
                 {
                     use crate::copystat::{C, add};
                     add(C::Checked, (to - from) as u64);
                     add(C::Unchanged, (to - from) as u64);
                 }
-                return true;
+                return Some(true);
             }
-        }
+            q
+        } else {
+            None
+        };
         if crate::finals::is_held(&self.finals, from, to) {
             #[cfg(feature = "diagnostics")]
             {
@@ -6131,9 +6138,20 @@ impl Shadow {
                 add(C::Checked, (to - from) as u64);
                 add(C::Unchanged, (to - from) as u64);
             }
-            return true;
+            return Some(true);
         }
-        false
+        if !watched || quick == Some(false) {
+            return Some(false);
+        }
+        None
+    }
+
+    /// Lock-free fast subset of [`Shadow::nothing_new`]: returns `true` only
+    /// when `[address, address + len)` is provably unchanged without taking any
+    /// per-shadow locks (`pending` or `copied`). Safe to run on the submitting
+    /// thread across thousands of spans before sorting or waking refresh workers.
+    pub(crate) fn nothing_new_fast(&self, address: usize, len: usize) -> bool {
+        self.nothing_new_fast_state(address, len) == Some(true)
     }
 
     /// Whether [`Shadow::update`] of `[address, address + len)` would copy

@@ -2406,11 +2406,13 @@ fn writes_of_views(start: usize, end: usize, guarded: bool) -> Option<(u64, Vec<
         }
         (now, j.notes.range(first, last))
     };
-    // Noted: what the guards made clean of it is known by its bits from
-    // now on. (The range is still held: no other asking of any of it came
-    // between.)
-    if guards_asked && light() {
-        publish(&pages.iter().map(|p| p.0).collect::<Vec<_>>());
+    // Noted: what the guards made clean (or already knew clean/held) in
+    // `[first, last)` is known by its bits from now on, so mixed ranges with
+    // one dirty/resting block still publish all clean/held sibling blocks and
+    // avoid repeated `nothing_new_soft` `matter = 3` misses. (The range is
+    // still held: no other asking of any of it came between.)
+    if guards_asked && light() && !published(first * PAGE, last * PAGE) {
+        publish_range(first, last);
     }
     Some(answer)
 }
@@ -3350,64 +3352,42 @@ fn guards_settled(g: &Guards, first: usize, last: usize) {
     }
 }
 
-/// An asking made blocks of `pages` clean and noted them in the journal.
-fn publish(pages: &[usize]) {
-    if port_guard() {
-        // A block's claim while its bit is set: a fault opening it meanwhile
-        // clears the bit after this sets it, never before.
-        let g = guards_shared();
-        for &page in pages {
-            let _claim = Claims::wait_for(&[page]);
-            if g.clean.contains(page) || g.held.contains(page) {
-                PUBLISHED.set(page);
-                if BESIDE.any(page, page + 1) {
-                    PUBLISHED.clear(page);
-                }
-            }
-        }
-        return;
-    }
-    let g = guards();
-    for &page in pages {
-        if g.clean.contains(page) || g.held.contains(page) {
-            PUBLISHED.set(page);
-            // (Put there since: whoever did clears the bit after this is
-            // set, or its own bit is found here.)
-            if BESIDE.any(page, page + 1) {
-                PUBLISHED.clear(page);
-            }
-        }
-    }
-}
-
 /// Publishes all clean or known-placeholder (`held`) blocks in `[first, last)`
-/// that do not yet have `PUBLISHED` set.
+/// that do not yet have `PUBLISHED` set, scanning 64 blocks per word.
 fn publish_range(first: usize, last: usize) {
     if first >= last {
         return;
     }
     if port_guard() {
         let g = guards_shared();
-        for page in first..last {
-            if PUBLISHED.any(page, page + 1)
-                || BESIDE.any(page, page + 1)
-                || (!g.clean.contains(page) && !g.held.contains(page))
-            {
-                continue;
-            }
-            let _claim = Claims::wait_for(&[page]);
-            if g.clean.contains(page) || g.held.contains(page) {
-                PUBLISHED.set(page);
-                if BESIDE.any(page, page + 1) {
-                    PUBLISHED.clear(page);
+        for word in first / 64..last.div_ceil(64) {
+            let mask = in_word(word * 64, first, last);
+            let candidates = mask
+                & !PUBLISHED.word(word)
+                & !BESIDE.word(word)
+                & (g.clean.word(word) | g.held.word(word));
+            for bit in BitsOf(candidates) {
+                let page = word * 64 + bit;
+                let _claim = Claims::wait_for(&[page]);
+                if g.clean.contains(page) || g.held.contains(page) {
+                    PUBLISHED.set(page);
+                    if BESIDE.any(page, page + 1) {
+                        PUBLISHED.clear(page);
+                    }
                 }
             }
         }
         return;
     }
     let g = guards();
-    for page in first..last {
-        if (g.clean.contains(page) || g.held.contains(page)) && !BESIDE.any(page, page + 1) {
+    for word in first / 64..last.div_ceil(64) {
+        let mask = in_word(word * 64, first, last);
+        let candidates = mask
+            & !PUBLISHED.word(word)
+            & !BESIDE.word(word)
+            & (g.clean.word(word) | g.held.word(word));
+        for bit in BitsOf(candidates) {
+            let page = word * 64 + bit;
             PUBLISHED.set(page);
             if BESIDE.any(page, page + 1) {
                 PUBLISHED.clear(page);

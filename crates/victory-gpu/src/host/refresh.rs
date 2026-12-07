@@ -804,15 +804,23 @@ impl Batch {
         for (shadow, from, to) in &spans {
             self.ahead.insert(std::sync::Arc::as_ptr(shadow) as usize, (*from, *to));
         }
-        let mut spans = spans;
-        // Lock-free fast-filter BEFORE ask_ahead, sorting, or
-        // waking worker threads: drops ~80%+ of no-op refreshes in ~0.1 ms.
+        // Lock-free fast-filter BEFORE ask_ahead, sorting, or waking worker
+        // threads: drops ~80%+ of no-op refreshes in ~0.1 ms, and marks spans
+        // where `nothing_new_quick` already returned `Some(false)` so worker
+        // threads skip redundant second `nothing_new()` calls.
         #[cfg(feature = "diagnostics")]
         let all_before_fast = spans.len();
-        spans.retain(|(shadow, from, to)| !shadow.nothing_new_fast(*from, *to - *from));
+        let mut work: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize, bool)> = Vec::with_capacity(spans.len());
+        for (shadow, from, to) in spans {
+            match shadow.nothing_new_fast_state(from, to - from) {
+                Some(true) => {}
+                Some(false) => work.push((shadow, from, to, false)),
+                None => work.push((shadow, from, to, true)),
+            }
+        }
         #[cfg(feature = "diagnostics")]
-        FLUSHES[2].fetch_add((all_before_fast - spans.len()) as u64, Ordering::Relaxed);
-        if spans.is_empty() && due.is_empty() {
+        FLUSHES[2].fetch_add((all_before_fast - work.len()) as u64, Ordering::Relaxed);
+        if work.is_empty() && due.is_empty() {
             return;
         }
         #[cfg(feature = "diagnostics")]
@@ -827,29 +835,31 @@ impl Batch {
         // many: then beside the others.
         const FEW: usize = 256;
         // (Renderer port #6: on the threads beside, whatever their number.)
-        let many = spans.len() > FEW || crate::watch::port_guard_plan() && spans.len() + due.len() >= 4;
+        let many = work.len() > FEW || crate::watch::port_guard_plan() && work.len() + due.len() >= 4;
         if !many {
             let _known = crate::timeline::span("refreshes in front: those known to copy nothing");
             #[cfg(feature = "diagnostics")]
-            let all = spans.len();
-            spans.retain(|(shadow, from, to)| !shadow.nothing_new(*from, *to - *from));
+            let all = work.len();
+            work.retain(|(shadow, from, to, check_per_page)| !(*check_per_page && shadow.nothing_new(*from, *to - *from)));
             #[cfg(feature = "diagnostics")]
-            FLUSHES[2].fetch_add((all - spans.len()) as u64, Ordering::Relaxed);
+            FLUSHES[2].fetch_add((all - work.len()) as u64, Ordering::Relaxed);
         }
-        let ahead = spans.len() > 1 && !crate::watch::once_kept();
+        let ahead = work.len() > 1 && !crate::watch::once_kept();
         if ahead {
-            let ranges: Vec<(usize, usize)> = spans.iter().filter(|r| r.0.asked_ahead()).map(|r| (r.1, r.2)).collect();
+            let ranges: Vec<(usize, usize)> = work.iter().filter(|r| r.0.asked_ahead()).map(|r| (r.1, r.2)).collect();
             crate::watch::ask_ahead(&ranges);
         }
-        let _soft_preguarded = if spans.len() > 1 {
-            let sr: Vec<(usize, usize)> = spans.iter().filter(|r| crate::soft::any(r.1, r.2)).map(|r| (r.1, r.2)).collect();
+        let _soft_preguarded = if work.len() > 1 {
+            let sr: Vec<(usize, usize)> = work.iter().filter(|r| crate::soft::any(r.1, r.2)).map(|r| (r.1, r.2)).collect();
             (!sr.is_empty()).then(|| crate::soft::guard_views_ranges_scoped(&sr))
         } else {
             None
         };
         #[cfg(feature = "diagnostics")]
-        FLUSHES[3].fetch_add(spans.len() as u64, Ordering::Relaxed);
-        longest_first(&mut spans);
+        FLUSHES[3].fetch_add(work.len() as u64, Ordering::Relaxed);
+        if longest_first_on() && work.len() > 2 {
+            work.sort_by_key(|r| std::cmp::Reverse(r.2.saturating_sub(r.1)));
+        }
         // Dominant multi-megabyte spans (sorted `longest_first`) would otherwise
         // run on one worker inside `refresh_each` (`IN_WIDE=true` blocks
         // `Shadow::take_all` fan-out), straggling while other workers sit idle.
@@ -857,19 +867,19 @@ impl Batch {
         // are fewer work items than threads or a single `>= 4 MiB` span exceeds
         // an equal share of the flush's bytes.
         let threads = crate::shadow::wide_threads_count() + 1;
-        let total_bytes: usize = spans.iter().map(|(_, from, to)| to.saturating_sub(*from)).sum();
+        let total_bytes: usize = work.iter().map(|(_, from, to, _)| to.saturating_sub(*from)).sum();
         let share = (total_bytes / threads.max(1)).max(4 << 20);
-        let underfilled = spans.len() + due.len() < threads;
+        let underfilled = work.len() + due.len() < threads;
         let min_fanout = if underfilled { 2 << 20 } else { share };
-        let big = spans
+        let big = work
             .iter()
             .take(2)
-            .take_while(|(_, from, to)| to.saturating_sub(*from) >= min_fanout)
+            .take_while(|(_, from, to, _)| to.saturating_sub(*from) >= min_fanout)
             .count();
         let max_span_ns = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
-        for (shadow, from, to) in spans.drain(..big) {
+        for (shadow, from, to, check_per_page) in work.drain(..big) {
             let t0 = std::time::Instant::now();
-            if many && shadow.nothing_new(from, to - from) {
+            if many && check_per_page && shadow.nothing_new(from, to - from) {
                 #[cfg(feature = "diagnostics")]
                 FLUSHES[2].fetch_add(1, Ordering::Relaxed);
                 continue;
@@ -877,14 +887,14 @@ impl Batch {
             Self::update(&shadow, from, to);
             max_span_ns.fetch_max(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
         }
-        if !spans.is_empty() || !due.is_empty() {
+        if !work.is_empty() || !due.is_empty() {
             let max_span_seen = max_span_ns.clone();
-            refresh_each(spans.len() + due.len(), move |i| {
+            refresh_each(work.len() + due.len(), move |i| {
                 let t0 = std::time::Instant::now();
                 // The textures first: they are the longer pieces.
                 if let Some(i) = i.checked_sub(due.len()) {
-                    let (shadow, from, to) = &spans[i];
-                    if many && shadow.nothing_new(*from, *to - *from) {
+                    let (shadow, from, to, check_per_page) = &work[i];
+                    if many && *check_per_page && shadow.nothing_new(*from, *to - *from) {
                         #[cfg(feature = "diagnostics")]
                         FLUSHES[2].fetch_add(1, Ordering::Relaxed);
                         return;
