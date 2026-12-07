@@ -1005,7 +1005,11 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
                 crate::texture::upload(list, src, from);
             }
             // Depth textures shaders also write: what they wrote, first.
-            list.twin_use(dst, false, true);
+            if same {
+                list.twin_use(dst, false, true);
+            } else {
+                list.twin_copy_destination(dst, src, to, from);
+            }
             list.twin_use(src, false, false);
             if same {
                 SELF_COPIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
