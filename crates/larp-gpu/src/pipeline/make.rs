@@ -2236,10 +2236,28 @@ fn boost_maker(p: &Pending) {
         return;
     }
     BOOSTS.fetch_add(1, Ordering::Relaxed);
-    // SAFETY: a handle of ours with the right to set the priority, never closed.
-    unsafe {
-        use windows_sys::Win32::System::Threading::{SetThreadPriority, THREAD_PRIORITY_NORMAL};
-        let _ = SetThreadPriority(handle as windows_sys::Win32::Foundation::HANDLE, THREAD_PRIORITY_NORMAL);
+    raise_marked(&BOOSTED, i, || {
+        // SAFETY: a handle of ours with the right to set the priority, never closed.
+        unsafe {
+            use windows_sys::Win32::System::Threading::{SetThreadPriority, THREAD_PRIORITY_NORMAL};
+            let _ = SetThreadPriority(handle as windows_sys::Win32::Foundation::HANDLE, THREAD_PRIORITY_NORMAL);
+        }
+    });
+}
+
+/// Raises worker `i` (`raise`) for a waiter that marked it
+/// ([`mark_boosted`]), and leaves it marked after the raise. Between the
+/// mark and the raise the worker can finish, clear the mark
+/// ([`after_made`]) and set itself back: unmarked, it would then keep that
+/// raise as its own priority for good. Marked again, and raised again for
+/// the pipeline it set itself back for, it sets itself back after that one.
+fn raise_marked(boosted: &[AtomicBool], i: usize, mut raise: impl FnMut()) {
+    let Some(mark) = boosted.get(i) else { return };
+    loop {
+        raise();
+        if mark.swap(true, Ordering::SeqCst) {
+            return;
+        }
     }
 }
 
@@ -2771,6 +2789,38 @@ mod tests {
         // A worker past the slots is never raised, nor reset.
         assert!(!mark_boosted(&boosted, 5));
         assert_eq!(after_made(&boosted, 5, Some(true)), Some(true));
+    }
+
+    /// A waiter that marked a worker but raises it only after the worker
+    /// finished, cleared the mark and set itself back: the raise must not
+    /// outlast the mark, or the worker keeps it as its priority for good.
+    #[test]
+    fn a_late_raise_leaves_the_worker_marked_to_set_itself_back() {
+        let boosted = [const { AtomicBool::new(false) }];
+        assert!(mark_boosted(&boosted, 0));
+        let mut raises = 0;
+        let mut raised = Some(false);
+        raise_marked(&boosted, 0, || {
+            raises += 1;
+            if raises == 1 {
+                // The worker, between the waiter's mark and its raise.
+                raised = after_made(&boosted, 0, raised);
+                assert_eq!(raised, None);
+                raised = Some(false);
+            }
+        });
+        assert_eq!(raises, 2, "raised again for the pipeline it set itself back for");
+        assert!(boosted[0].load(Ordering::SeqCst), "still marked after the raise");
+        // So the worker sets itself back after that pipeline.
+        assert_eq!(after_made(&boosted, 0, raised), None);
+        // A raise with no worker in between is done once and stays marked.
+        assert!(mark_boosted(&boosted, 0));
+        let mut once = 0;
+        raise_marked(&boosted, 0, || once += 1);
+        assert_eq!(once, 1);
+        assert!(boosted[0].load(Ordering::SeqCst));
+        // Past the slots: never raised.
+        raise_marked(&boosted, 3, || panic!("no slot, no raise"));
     }
 
     /// A pipeline a draw asked for while it was still queued: a thread that

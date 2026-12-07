@@ -237,6 +237,9 @@ struct Disk {
     quads: HashSet<String>,
     drawn: HashSet<String>,
     drawn_whole: u64,
+    /// Seeded ([`Disk::seeded`]) and not yet checked against the files by
+    /// a save ([`Disk::still_seeded_lengths`]).
+    from_start: bool,
 }
 
 static DISK: Mutex<Option<Disk>> = Mutex::new(None);
@@ -261,7 +264,21 @@ impl Disk {
             // Index drawn keys on their first save, independently of the shader catalog.
             drawn: HashSet::new(),
             drawn_whole: 0,
+            from_start: false,
         })
+    }
+
+    /// Whether the list and the shader store are still as long as the seed
+    /// found them ([`Disk::seeded`]): no other larp instance sharing the
+    /// cache folder appended to them since, and no torn record follows the
+    /// last whole one. A file that cannot be looked at is taken as changed.
+    fn still_seeded_lengths(&self, dir: &Path) -> bool {
+        let len = |name: &str| match std::fs::metadata(dir.join(name)) {
+            Ok(meta) => Some(meta.len()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Some(0),
+            Err(_) => None,
+        };
+        len(FILE) == Some(self.whole) && len(SHADERS_FILE) == Some(self.shaders_whole)
     }
 
     fn append_drawn(&mut self, path: &Path, pending: &mut Vec<String>) -> io::Result<()> {
@@ -302,14 +319,12 @@ impl Disk {
     ///
     /// The boundaries are those of the files when the listed thread read
     /// them at the start, not when the first save runs. A save writes at its
-    /// boundary (`open_at`, `set_len`), so records another larp instance
-    /// sharing the cache folder appended after that read are cut off by this
-    /// instance's first save, where reading at the first save would have
-    /// kept those appended before it. Two instances writing one cache
-    /// folder already lose each other's appends this way after the first
-    /// save; seeding only widens that window back to the start. One
-    /// instance per cache folder loses nothing: only its own saves move the
-    /// boundaries, and they keep the index up to date.
+    /// boundary (`open_at`, `set_len`), so the first save checks them
+    /// against the files ([`Disk::still_seeded_lengths`]) and reads the
+    /// files again if either changed: records another larp instance sharing
+    /// the cache folder appended since the start are kept, as without a
+    /// seed. Two instances writing one cache folder at once can still lose
+    /// each other's appends after that, as they could before seeding.
     fn seeded(dir: &Path, read: ListedRead) -> io::Result<Self> {
         let ListedRead { keys, whole, shaders, shaders_whole, without_shader: _ } = read;
         Ok(Self {
@@ -322,6 +337,7 @@ impl Disk {
             // and repairs a torn drawn file then (#1313).
             drawn: HashSet::new(),
             drawn_whole: 0,
+            from_start: true,
         })
     }
 }
@@ -333,7 +349,7 @@ impl Disk {
 /// folder, or if a key file does not read, nothing is seeded and the first
 /// save reads the files as before. Seeding takes the files' boundaries at
 /// the start rather than at the first save ([`Disk::seeded`] on what that
-/// means for a second instance sharing the cache folder).
+/// means, and how the first save checks them).
 pub(crate) fn seed(read: ListedRead) -> bool {
     let Some(dir) = super::blobs::dir() else { return false };
     seed_into(&DISK, dir, read)
@@ -447,6 +463,15 @@ fn save_to(
             noted.fresh_drawn.extend(new_drawn);
         }
     };
+    // A seed's boundaries are the files' at the start: read the files
+    // instead if they changed since, rather than cut what another instance
+    // appended off at them ([`Disk::seeded`]).
+    if disk.as_ref().is_some_and(|seed| seed.from_start && !seed.still_seeded_lengths(dir)) {
+        *disk = None;
+    }
+    if let Some(seed) = disk.as_mut() {
+        seed.from_start = false;
+    }
     let disk = match disk {
         Some(disk) => disk,
         slot => match Disk::read(dir) {
@@ -1438,6 +1463,9 @@ mod seed_tests {
             let disk = Mutex::new(None);
             assert!(seed_like_listed(&dir, &disk).unwrap(), "{name}: seeded");
             let seeded = disk.into_inner().unwrap().unwrap();
+            // Left for the first save to check against the files.
+            assert!(seeded.from_start, "{name}");
+            let seeded = Disk { from_start: false, ..seeded };
             let read = Disk::read(&dir).unwrap();
             assert_eq!(seeded, read, "{name}");
             if name == "full" {
@@ -1452,6 +1480,35 @@ mod seed_tests {
             if name == "wrong-tags" || name == "empty" {
                 assert_eq!((seeded.whole, seeded.shaders_whole), (0, 0));
             }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// Another larp instance sharing the cache folder appends between this
+    /// one's start (the seed) and its first save: the save keeps those
+    /// records, as one that read the files itself would.
+    #[test]
+    fn a_first_save_keeps_records_appended_since_the_seed() {
+        let (ours, theirs, mine) = (body(&[(1, 1)], false), body(&[(1, 2)], false), body(&[(1, 3)], false));
+        let noted_mine = || Mutex::new(Some(Noted { fresh: vec![("mine".to_owned(), mine.clone())], ..Noted::default() }));
+        for grown in [false, true] {
+            let dir = temp_dir(if grown { "grown" } else { "unchanged" });
+            std::fs::write(dir.join(FILE), file_of(TAG, &[&ours], None)).unwrap();
+            let seed = Mutex::new(None);
+            assert!(seed_like_listed(&dir, &seed).unwrap());
+            let mut disk = seed.into_inner().unwrap();
+            let before: &[&[u8]] = if grown {
+                std::fs::write(dir.join(FILE), file_of(TAG, &[&ours, &theirs], None)).unwrap();
+                &[&ours, &theirs]
+            } else {
+                &[&ours]
+            };
+            assert!(matches!(save_to(&dir, &mut disk, &noted_mine(), append_shaders), Some(Ok((1, _)))), "{grown}");
+            let after: Vec<&[u8]> = before.iter().copied().chain([mine.as_slice()]).collect();
+            assert_eq!(std::fs::read(dir.join(FILE)).unwrap(), file_of(TAG, &after, None), "{grown}");
+            let disk = disk.unwrap();
+            assert!(!disk.from_start, "{grown}: checked once");
+            assert_eq!(disk.keys.len(), after.len(), "{grown}");
             let _ = std::fs::remove_dir_all(&dir);
         }
     }
