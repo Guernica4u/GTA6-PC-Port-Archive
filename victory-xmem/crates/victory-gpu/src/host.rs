@@ -9348,6 +9348,7 @@ impl Host {
             );
         }
         if status == windows::Win32::Foundation::S_OK {
+            crate::framegen::direct_generated_presented();
             *deferred = Some(frame);
             crate::framegen::deferred(flown);
             showing.end();

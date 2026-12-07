@@ -14,6 +14,37 @@ x86_64-w64-mingw32-strip widl cargo rustup make flex bison
 systemd-run unshare
 ```
 
+The list above contains executable names, not package names. For Debian/Ubuntu
+(including Kubuntu and Mint), the corresponding packages include:
+
+| Executable | Package |
+| --- | --- |
+| `xz` | `xz-utils` |
+| `ninja` | `ninja-build` |
+| `glslangValidator` | `glslang-tools` |
+| `clang-cl`, `lld-link`, `llvm-lib` | `clang`, `lld`, `llvm` |
+| `x86_64-w64-mingw32-gcc`, `g++`, `strip` (prefixed) | `gcc-mingw-w64-x86-64`, `g++-mingw-w64-x86-64`, `binutils-mingw-w64-x86-64` |
+| `widl` / `widl-stable` / `x86_64-w64-mingw32-widl` | `wine64-tools` or `mingw-w64-tools` |
+| `systemd-run`, `unshare` | `systemd`, `util-linux` |
+| Python virtual environments | `python3-venv` |
+
+Some Debian/Ubuntu LLVM packages install the unversioned Windows tools only
+inside the versioned LLVM bin directory. If `clang-cl`, `lld-link` or
+`llvm-lib` is still missing after installing the packages, add that directory
+to your PATH (with the matching LLVM packages installed):
+
+```sh
+export PATH="$(dirname "$(readlink -f "$(command -v clang)")"):$PATH"
+```
+
+Install Rust through [rustup](https://rustup.rs/) and open a new shell before
+running setup. The checkout selects its pinned Rust toolchain automatically.
+
+The packages supplied by an older distribution may not meet the Mesa minimum
+versions below. If setup reports a version mismatch, reinstalling the same
+package will not fix it. A newer build environment (for example a Fedora
+Distrobox, as reported in #388) is an alternative to upgrading host libraries.
+
 `wine` is also required when Proton is not used.
 
 Mesa `pkg-config` requirements:

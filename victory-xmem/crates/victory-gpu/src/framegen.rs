@@ -423,6 +423,17 @@ pub(crate) fn direct() -> bool {
     API.get().is_some() && (direct_switch() || ml_enabled())
 }
 
+/// Successful generated presents, kept independently of the periodically reset log stats.
+static DIRECT_GENERATED_PRESENTS: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn direct_generated_presented() {
+    DIRECT_GENERATED_PRESENTS.fetch_add(1, Ordering::Relaxed);
+}
+
+pub(crate) fn direct_generated_count() -> u64 {
+    DIRECT_GENERATED_PRESENTS.load(Ordering::Relaxed)
+}
+
 static DIRECT_WARNED: AtomicBool = AtomicBool::new(false);
 static DIRECT_CONFIGURED: AtomicBool = AtomicBool::new(false);
 static DIRECT_REFUSED: AtomicBool = AtomicBool::new(false);

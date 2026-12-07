@@ -150,8 +150,19 @@ impl<'a> Lower<'a> {
             .iter()
             .map(|&v| self.as_float(v))
             .collect();
+        // `VICTORY_RAY_EXTENT_MAX`: the extent no longer than the ceiling
+        // (`dx.op.binary` FMin 36), on both forms of the test.
+        let extent = match crate::emit::ray_extent_max() {
+            0 => f[0],
+            bits => {
+                let ceiling = self.s.m.f32(bits);
+                let f32t = self.s.t.f32;
+                self.s
+                    .op(self.cur, "binary.f32", Attr::ReadNone, f32t, 36, &[f[0], ceiling])
+            }
+        };
         let ray = Ray {
-            extent: f[0],
+            extent,
             origin: [f[1], f[2], f[3]],
             direction: [f[4], f[5], f[6]],
             inverse: [f[7], f[8], f[9]],

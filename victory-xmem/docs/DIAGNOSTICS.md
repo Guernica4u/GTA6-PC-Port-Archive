@@ -13,6 +13,7 @@ PROFILE=diag ./build.sh
 | `VICTORY_PAGE_SAMPLE=1`, `VICTORY_LOOP_PROBE=<shader hash prefix>` | Samples pages visited by a selected BVH traversal shader (diagnostics build) |
 | `VICTORY_RT_STAMPS=1` | GPU dispatch timings for comparing runs (diagnostics build) |
 | `VICTORY_RECORD`, `VICTORY_RECORD_FRAMES` | Diagnostics capture |
+| `VICTORY_PARK_ABORT=<offset>` | A title thread that writes to address 0 at this hex offset of its module (`23cf683` in Series X 1.0.2.1: the watchdog that ends a long `VICTORY_RECORD` capture, #441) sleeps instead, and the title goes on. Off unless set |
 | `VICTORY_SHADER_OPT=63` or `191` | `63`: default shader optimization passes. `191`: adds the experimental pass |
 | `VICTORY_NATIVE_GRAPHICS=1` | Native pipeline variants |
 | `VICTORY_FIDELITYFX_FRAMEGEN_DEBUG=7` | Frame-generation overlay bits, summed: 1 tear lines, 2 reset indicators, 4 debug view, 16 pacing lines (proxy only) |

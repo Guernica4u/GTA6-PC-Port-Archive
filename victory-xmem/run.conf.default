@@ -215,6 +215,11 @@ VICTORY_TILE_HEAP_MB=
 # label: RAM left for the system
 KEEP_FREE=8192
 
+# Maximum swap in MiB for this run's scope; 0 disables swap for the scope.
+# choices: 0|2048|4096|6144|8192|12288
+# label: Maximum swap
+SWAP_MAX_MB=2048
+
 # Title memory paging (0: memory stays where it starts, RAM or card).
 # label: Memory paging (RAM and VRAM)
 VICTORY_PAGES=
@@ -228,6 +233,11 @@ VICTORY_PAGE_PASS_MS=400
 # choices: 16|32|64|128
 # label: Paging amount per pass
 VICTORY_PAGE_MOVE_MB=32
+
+# Free VRAM kept unallocated by paged title memory promotions, in MiB (384 to 2048; default 768).
+# choices: 384|512|768|1024
+# label: Paging VRAM reserve (MiB)
+VICTORY_PAGE_RESERVE_MB=
 
 # Adjust the paging budget using migration time and present intervals.
 # label: Adaptive paging

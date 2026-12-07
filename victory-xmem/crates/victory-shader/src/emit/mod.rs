@@ -225,6 +225,22 @@ pub fn uniform_guest_loads() -> bool {
     *ON.get_or_init(|| crate::envs::var_os("VICTORY_UNIFORM_GUEST_LOADS").is_some_and(|v| v == "1"))
     }
 
+/// A ceiling on the extent of every ray the title's node tests take
+/// (`VICTORY_RAY_EXTENT_MAX`, a positive finite float in the title's own
+/// units; unset, 0 or anything else: no ceiling), as the bits of an f32, 0
+/// for none. Shorter rays visit fewer nodes; what lay farther is missed (sky
+/// light leaks where far geometry shaded it). The host translation cache
+/// keys on it when set.
+pub fn ray_extent_max() -> u32 {
+    static BITS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *BITS.get_or_init(|| {
+        crate::envs::var_os("VICTORY_RAY_EXTENT_MAX")
+            .and_then(|v| v.to_str()?.trim().parse::<f32>().ok())
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .map_or(0, f32::to_bits)
+    })
+}
+
 /// Group consecutive guest loads only where their page and guard are proven.
 pub fn cluster_guest_loads() -> bool {
     #[cfg(test)]

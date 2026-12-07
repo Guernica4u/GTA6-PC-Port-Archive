@@ -124,6 +124,16 @@ if [ -f "$root/run.conf" ]; then
 fi
 export VICTORY_MENU_FILE=$(win "$root/run.conf") VICTORY_MENU_STATE=$(win "$root/local") VICTORY_MENU_DEFS=$(win "$root/run.conf.default")
 for kv in "$@"; do case "$kv" in *=*) export "$kv";; esac; done
+# Preserve the existing 2 GiB limit unless explicitly overridden.
+swap_limit() {
+  local mb=${SWAP_MAX_MB:-2048}
+  if [[ ! $mb =~ ^(0|[1-9][0-9]{0,8})$ ]]; then
+    echo "invalid SWAP_MAX_MB: use a non-negative integer in MiB" >&2
+    return 1
+  fi
+  printf '%sM\n' "$mb"
+}
+swap_max=$(swap_limit) || exit 1
 if [ "$mode" = play ] && [ -n "${VICTORY_BENCH_ROUTE:-}" ]; then
   route=${VICTORY_BENCH_ROUTE}
   route=${route#"${route%%[![:space:]]*}"}
@@ -294,10 +304,10 @@ if command -v systemd-inhibit >/dev/null && systemd-inhibit --what=sleep:idle tr
   inhibit=(systemd-inhibit --what=sleep:idle --who=VIctory "--why=game running ($mode)")
 fi
 if [ -n "${PROTON_DIR:-}" ]; then
-  "${inhibit[@]}" systemd-run --user --scope --collect -q --unit "um-$mode-$$" -p "MemoryMax=${cap}M" -p MemorySwapMax=2G -- \
+  "${inhibit[@]}" systemd-run --user --scope --collect -q --unit "um-$mode-$$" -p "MemoryMax=${cap}M" -p "MemorySwapMax=$swap_max" -- \
     "$root/tools/play-wine.sh" "$exe" "${args[@]}"
 else
-  "${inhibit[@]}" systemd-run --user --scope --collect -q --unit "um-$mode-$$" -p "MemoryMax=${cap}M" -p MemorySwapMax=2G -- \
+  "${inhibit[@]}" systemd-run --user --scope --collect -q --unit "um-$mode-$$" -p "MemoryMax=${cap}M" -p "MemorySwapMax=$swap_max" -- \
     unshare -rnm --propagation private "$root/tools/play-wine.sh" "$exe" "${args[@]}"
 fi
 code=$?

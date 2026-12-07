@@ -534,12 +534,52 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
     if unsafe { emulate_amd_only(info) } {
         return -1; // EXCEPTION_CONTINUE_EXECUTION
     }
+    // Diagnostics, `VICTORY_PARK_ABORT=<offset in hex>`: a thread of the title
+    // that writes to address 0 at that offset of the module it runs in sleeps
+    // for good instead of the exception going on. The title's watchdog ends
+    // the process this way about 30 s into a `VICTORY_RECORD` capture, which
+    // holds one frame for minutes (#441); parked, the capture finishes and the
+    // title carries on. Off unless set.
+    // SAFETY: the system passes valid exception pointers.
+    unsafe {
+        let record = &*(*info).ExceptionRecord;
+        if record.ExceptionCode == EXCEPTION_ACCESS_VIOLATION
+            && record.ExceptionInformation[0] == 1
+            && record.ExceptionInformation[1] == 0
+            && let Some(rva) = park_rva()
+        {
+            let at = record.ExceptionAddress as usize;
+            let mut module: HMODULE = null_mut();
+            let found = GetModuleHandleExW(
+                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS
+                    | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                at as *const u16,
+                &mut module,
+            ) != 0;
+            if found && at.wrapping_sub(module as usize) == rva {
+                eprintln!(
+                    "VIctory: the title's abort at +{rva:#x} is parked (VICTORY_PARK_ABORT): its thread sleeps from here on"
+                );
+                loop {
+                    windows_sys::Win32::System::Threading::Sleep(u32::MAX);
+                }
+            }
+        }
+    }
     // SAFETY: as above.
     if FATAL.contains(&unsafe { (*(*info).ExceptionRecord).ExceptionCode }) {
         // SAFETY: as above.
         unsafe { report("first-chance exception", info, false) };
     }
     EXCEPTION_CONTINUE_SEARCH
+}
+
+fn park_rva() -> Option<usize> {
+    static RVA: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    *RVA.get_or_init(|| {
+        let text = std::env::var("VICTORY_PARK_ABORT").ok()?;
+        usize::from_str_radix(text.trim().trim_start_matches("0x"), 16).ok()
+    })
 }
 
 /// For an unhandled-exception filter: reports the exception that is about

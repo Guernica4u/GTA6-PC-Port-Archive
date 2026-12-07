@@ -287,6 +287,24 @@ freeze, minutes or hours in, points to a known Wine wait-on-address race. It is
 fixed by Wine commit `81e52628b` (2026-10-14). `tools/wake-race.sh` tests
 whether your Wine or Proton has the fix.
 
+### Loading screen never finishes in Distrobox
+
+If menus or the benchmark work but story mode never loads, check the audio
+runtime as well as GPU memory. In a minimal Arch Distrobox on Bazzite, missing
+audio libraries prevented Wine's PulseAudio driver from loading and stalled
+the story loading thread ([#619](https://github.com/lobomfz/VIctory-xmem/issues/619)).
+
+The reporter restored gameplay by installing these packages **inside the
+container**, not on the host:
+
+```sh
+sudo pacman -S --needed libpulse alsa-lib alsa-plugins gst-plugins-base-libs gst-plugins-good
+```
+
+If it still hangs, run `VERBOSE=1 WINEDEBUG=warn+all ./run.sh play` to retain Wine's
+diagnostic messages and check for audio-driver or missing-library errors. This is one
+confirmed cause of an infinite loading screen, not a fix for every such hang.
+
 ## Patches
 
 Changes to Mesa, vkd3d-proton and Wine are in `patches/`. Edit under

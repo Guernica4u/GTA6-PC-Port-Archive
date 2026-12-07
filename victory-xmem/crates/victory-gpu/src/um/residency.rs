@@ -13,6 +13,18 @@ const PROBATION: u8 = 10;
 const WARM: u8 = 2;
 const RESERVE: u64 = 768 << 20;
 const LOW: u64 = 384 << 20;
+
+fn reserve_from(spec: Option<&str>) -> u64 {
+    spec.and_then(|v| v.trim().parse::<u64>().ok())
+        .map_or(RESERVE, |mb| mb.clamp(LOW >> 20, 2048) << 20)
+}
+
+/// Free VRAM kept unallocated by paged title memory promotions:
+/// `VICTORY_PAGE_RESERVE_MB` (384 to 2048 MiB), else [`RESERVE`] (768 MiB).
+fn reserve() -> u64 {
+    static ON: OnceLock<u64> = OnceLock::new();
+    *ON.get_or_init(|| reserve_from(std::env::var("VICTORY_PAGE_RESERVE_MB").ok().as_deref()))
+}
 const RUN: usize = 16;
 /// Default of [`wave`]: a pass every second tick (400 ms). Every fifth
 /// (one a second) left hot pages waiting up to a second for their move.
@@ -803,7 +815,7 @@ fn tick(ticks: u64, budget: &mut usize) {
         let live = LIVE_VRAM.load(Ordering::Relaxed);
         let space = room
             .saturating_sub(live)
-            .min((free + freed).saturating_sub(RESERVE));
+            .min((free + freed).saturating_sub(reserve()));
         let mut most = (space / K64 as u64) as usize;
         let lacking = up.len().min(remaining).saturating_sub(most);
         if lacking != 0 {
@@ -1002,6 +1014,16 @@ mod tests {
         for origin in [OPENED, UNTOUCHED, WATCHED, COMBINED] {
             assert_eq!((origin | HEATED_UP) & ORIGIN, origin);
         }
+    }
+
+    #[test]
+    fn page_reserve_defaults_and_clamps_to_safe_bounds() {
+        const MIB: u64 = 1 << 20;
+        assert_eq!(reserve_from(None), RESERVE);
+        assert_eq!(reserve_from(Some("invalid")), RESERVE);
+        assert_eq!(reserve_from(Some("512")), 512 * MIB);
+        assert_eq!(reserve_from(Some("128")), LOW);
+        assert_eq!(reserve_from(Some("4096")), 2048 * MIB);
     }
 }
 

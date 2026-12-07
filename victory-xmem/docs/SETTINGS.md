@@ -19,6 +19,12 @@ choices or the accepted range.
 | `VICTORY_PILLARBOX` | unset | 0, 1 | With `VICTORY_FULLSCREEN=1`, black bars on non-16:9 screens. Uses a little more VRAM |
 | `VICTORY_FRAME_INTERVAL_MS` | unset | 0, 16.667, 20, 33.333, 50, 100 | Frame interval in ms: 16.667 is 60 fps, 33.333 is 30 fps, 0 is no wait. Unset follows the title |
 
+With direct frame generation, the performance panel displays `real>presented FPS`:
+for example, `25.0>50.0 FPS` means 25 successful real presents per second and
+50 successful presents including generated frames. This is a submission rate,
+not a display scanout or input-latency measurement. The frame-time graph and
+1% low continue to describe real frames.
+
 ### Upscaling and frame generation
 
 | Setting | Default | Values | Effect |
@@ -65,6 +71,7 @@ The audio coprocessor's convolutions (reverbs) are not computed. A convolution w
 | `VICTORY_PAGES` | unset | 0, 1 | `0`: no title-memory paging; memory stays where it starts (RAM or card) |
 | `VICTORY_PAGE_PASS_MS` | `400` | 200, 400, 800 | Paging interval in ms |
 | `VICTORY_PAGE_MOVE_MB` | `32` | 16, 32, 64, 128 | Paging pass budget in MiB |
+| `VICTORY_PAGE_RESERVE_MB` | `768` | 384 to 2048 | Free VRAM kept unallocated by paged title memory promotions (in MiB; lower values such as `512` help 8 GB cards keep pages resident during long sessions while preserving the 384 MiB low-memory watermark) |
 | `VICTORY_PAGE_ADAPTIVE` | unset | 0, 1 | Adjusts the paging budget using migration time and present intervals |
 | `VICTORY_CLUSTER_GUEST_LOADS` | `0` | 0, 1 | Opt in to grouping up to eight consecutive global loads with a shared, available guard and a proven common directory page |
 | `VICTORY_REUSE_GUEST_PAGES` | `0` | 0, 1 | Opt in to reusing immutable guest page-directory lookups across provably in-page offsets. Fault reporting and payload accesses keep their original ordering. |
@@ -77,6 +84,7 @@ The audio coprocessor's convolutions (reverbs) are not computed. A convolution w
 | `VICTORY_GPU_GUARD_PERCENT` | `85` | 80, 85, 90 | GTT percentage at which `VICTORY_GPU_GUARD` stops the run |
 | `VICTORY_RAM_GUARD_STALL` | `40` | 0, 20, 30, 40, 50 | With the guard on: RAM-pressure `full` percentage over 10 s that stops the run; 0 turns this off |
 | `KEEP_FREE` | `8192` | 2048, 4096, 8192, 12288 | MiB of RAM left to the system. 2048 by default on hosts with 18 GiB or less |
+| `SWAP_MAX_MB` | `2048` | Non-negative integer (MiB) | Maximum swap for the launcher's systemd scope. `0` disables swap for that scope. A larger limit does not increase RAM or GPU memory and may cause stutter; the GPU guard is unchanged |
 | `VICTORY_TILE_HEAP_MB` | unset | 3977, 4500, 5000, 5500 | Series X streaming heap in MiB (the title's own is 6236). 3977 is Series S's size: much less pinned RAM, for PCs with 16 GB. Series X may stream more and count on the larger heap, so it can show late or blurry textures or other issues. See [16 GB of RAM](../README.md#16-gb-of-ram) |
 
 `VICTORY_CARD_PULL`:
