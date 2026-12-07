@@ -190,6 +190,9 @@ impl Front {
         }
         self.put(CLOSE, &[]);
         self.closed = true;
+        if let Some(recording) = &self.recording {
+            recording.front_closed.store(true, Release);
+        }
         self.hand_over();
     }
 }
@@ -293,7 +296,7 @@ impl Recording {
                     if check && seq > 0 && ahead.marks.len() < 4096 {
                         ahead.marks.push_back((seq, ahead.shadow.digest()));
                     }
-                    if split && seq > self.taken.load(Relaxed) && matches!(self.kind, 0 | 2) {
+                    if split && seq > self.taken.load(Relaxed) && self.kind == 0 && !self.has_external.load(Acquire) {
                         let taken = self.taken.load(Relaxed);
                         while ahead.snaps.front().is_some_and(|s| s.0 < taken) || ahead.snaps.len() >= 256 {
                             ahead.snaps.pop_front();
@@ -742,6 +745,13 @@ pub(crate) struct Recording {
     /// Claimed once by an R2 `SubmissionPrep` (prevents background inspection
     /// if the same recording is ever submitted twice without reset).
     prep_claimed: AtomicBool,
+    /// Set if any `EXTERNAL` op (such as DXR BLAS/TLAS builds or copies) was
+    /// recorded on this list; such lists mutate global manager/heap state in
+    /// strict recording order and must never be split across threads.
+    has_external: AtomicBool,
+    /// Set once `Front::close` has appended `CLOSE` and no further ops (in
+    /// particular `EXTERNAL` ops) can arrive on this recording.
+    front_closed: AtomicBool,
 }
 
 /// Since the last line, of the recordings translated to their end: the one
@@ -868,6 +878,8 @@ impl Recording {
             base: AtomicU64::new(0),
             part: AtomicU32::new(0),
             prep_claimed: AtomicBool::new(false),
+            has_external: AtomicBool::new(false),
+            front_closed: AtomicBool::new(false),
         }
     }
 
@@ -977,8 +989,14 @@ impl Recording {
             return;
         }
         // (Pieces are numbered in the whole recording, whose first part
-        // follows what the title set.)
+        // follows what the title set.) Only split once the title has finished
+        // recording into this list (`front_closed`) and recorded no `EXTERNAL`
+        // (e.g. DXR BLAS/TLAS build/copy) ops, which mutate global state and
+        // TLAS descriptors in strict recording order.
         let Some(root) = self.root() else { return };
+        if !root.front_closed.load(Acquire) || root.has_external.load(Acquire) {
+            return;
+        }
         let seq = seq + self.base.load(Relaxed);
         let target = seq + 1 + split_keep(left, part, split_parts());
         let snap = {
@@ -1137,7 +1155,7 @@ impl Recording {
                 self.check(seq, back);
             }
             #[cfg(windows)]
-            if left >= SPLIT_MIN && crate::live::THIN_SPLIT.get() && matches!(self.kind, 0 | 2) {
+            if left >= SPLIT_MIN && crate::live::THIN_SPLIT.get() && self.kind == 0 {
                 self.split(seq, left);
             }
             let began = std::time::Instant::now();
@@ -1658,9 +1676,13 @@ pub(super) fn put_external(this: This, work: super::External) -> Result<(), supe
         return Err(work);
     }
     let front = front(this);
-    if front.closed || front.recording.is_none() {
+    let Some(recording) = &front.recording else {
+        return Err(work);
+    };
+    if front.closed {
         return Err(work);
     }
+    recording.has_external.store(true, Release);
     front.put(EXTERNAL, &[Box::into_raw(Box::new(work)) as u64]);
     Ok(())
 }

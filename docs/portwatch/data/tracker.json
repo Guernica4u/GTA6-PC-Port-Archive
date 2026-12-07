@@ -1,5 +1,5 @@
 {
-  "updated": "2026-12-07T01:32:07.179Z",
+  "updated": "2026-12-07T04:31:43.726Z",
   "site": {
     "title": "PortWatch VI",
     "heroImage": "assets/img/hero-miami.jpg"
@@ -1899,7 +1899,7 @@
         "drycheetah84/TomBox"
       ],
       "stats": {
-        "stars": 1833,
+        "stars": 1832,
         "forks": 117,
         "openIssues": 58,
         "createdAt": "2026-11-21T08:08:39Z",
@@ -2522,7 +2522,7 @@
         "pushedAt": "2026-11-30T03:06:17Z",
         "archived": false,
         "missing": false,
-        "commits7d": 4,
+        "commits7d": 0,
         "missingStatus": 404
       },
       "assessedAt": "2026-11-25",
@@ -2575,7 +2575,7 @@
         "openIssues": 13,
         "createdAt": "2026-11-20T00:25:27Z",
         "pushedAt": "2026-12-04T08:43:16Z",
-        "commits7d": 8,
+        "commits7d": 5,
         "archived": false,
         "missing": false
       },
@@ -2675,7 +2675,7 @@
       },
       "verification": "self-reported",
       "stats": {
-        "stars": 4,
+        "stars": 5,
         "forks": 3,
         "openIssues": 1,
         "createdAt": "2026-11-20T22:59:15Z",
@@ -3603,7 +3603,7 @@
       "desc": "CLI and desktop app: models to glTF, textures and map data from your own install.",
       "stats": {
         "stars": 173,
-        "pushedAt": "2026-12-07T01:24:33Z"
+        "pushedAt": "2026-12-07T02:32:24Z"
       }
     },
     {
@@ -3612,7 +3612,7 @@
       "kind": "Archive explorer",
       "desc": "Fast Rust RPF9 explorer with a Bink2 player and ADAT Opus audio decoder.",
       "stats": {
-        "stars": 131,
+        "stars": 132,
         "pushedAt": "2026-11-29T15:27:54Z"
       }
     },
@@ -3642,7 +3642,7 @@
       "kind": "RE toolkit",
       "desc": "Explore and analyse RPF9 / TTPF archives.",
       "stats": {
-        "stars": 60,
+        "stars": 61,
         "pushedAt": "2026-12-05T20:30:39Z"
       }
     },
@@ -3673,7 +3673,7 @@
       "kind": "Curated list",
       "desc": "Running list of open-source GTA VI reverse-engineering tools and layers.",
       "stats": {
-        "stars": 1074,
+        "stars": 1079,
         "pushedAt": "2026-12-06T07:21:25Z"
       }
     },
@@ -3906,7 +3906,7 @@
       "language": "Rust",
       "stars": 80,
       "createdAt": "2026-11-26T15:13:55Z",
-      "pushedAt": "2026-12-07T01:21:11Z",
+      "pushedAt": "2026-12-07T03:25:33Z",
       "defaultBranch": "main",
       "sources": [
         "GitHub search"
@@ -4031,7 +4031,7 @@
       "language": "Rust",
       "stars": 42,
       "createdAt": "2026-11-23T00:25:30Z",
-      "pushedAt": "2026-12-07T00:47:48Z",
+      "pushedAt": "2026-12-07T04:06:48Z",
       "defaultBranch": "main",
       "sources": [
         "GitHub search"
@@ -4286,7 +4286,7 @@
       "language": "C++",
       "stars": 1,
       "createdAt": "2026-11-28T19:14:45Z",
-      "pushedAt": "2026-12-05T23:39:16Z",
+      "pushedAt": "2026-12-07T02:25:50Z",
       "defaultBranch": "main",
       "sources": [
         "GitHub search"
@@ -11128,21 +11128,64 @@
       "pushedAt": "2026-12-06T23:17:44Z"
     },
     {
-      "repo": "DinosaurPlanetRecomp/dino-recomp",
-      "reason": "off-topic (not about GTA VI or Xbox Series)",
-      "auto": true,
-      "seenAt": "2026-12-07",
-      "pushedAt": "2026-12-06T23:10:27Z"
-    },
-    {
       "repo": "arianrhodsandlot/retroassembly",
       "reason": "off-topic (not about GTA VI or Xbox Series)",
       "auto": true,
       "seenAt": "2026-12-07",
       "pushedAt": "2026-12-06T13:36:10Z"
+    },
+    {
+      "repo": "lobu-ai/gta6-xbox-mcp",
+      "reason": "thin (substance 22)",
+      "auto": true,
+      "seenAt": "2026-12-07",
+      "pushedAt": "2026-12-07T04:20:30Z"
+    },
+    {
+      "repo": "myvoow/gta6-save-editor",
+      "reason": "thin (substance 5)",
+      "auto": true,
+      "seenAt": "2026-12-07",
+      "pushedAt": "2026-12-07T03:36:42Z"
+    },
+    {
+      "repo": "dexifried/cnf-launcher",
+      "reason": "thin (substance 11)",
+      "auto": true,
+      "seenAt": "2026-12-07",
+      "pushedAt": "2026-12-07T02:25:18Z"
+    },
+    {
+      "repo": "sdelectron/larp-dlss5-guide",
+      "reason": "thin (substance 18)",
+      "auto": true,
+      "seenAt": "2026-12-07",
+      "pushedAt": "2026-12-07T02:15:36Z"
+    },
+    {
+      "repo": "DinosaurPlanetRecomp/dino-recomp",
+      "reason": "off-topic (not about GTA VI or Xbox Series)",
+      "auto": true,
+      "seenAt": "2026-12-07",
+      "pushedAt": "2026-12-06T23:10:27Z"
     }
   ],
   "changes": [
+    {
+      "date": "2026-12-07",
+      "kind": "new",
+      "text": "Scout spotted Pawnik/XSE (possible effort, substance 71)."
+    },
+    {
+      "date": "2026-12-07",
+      "kind": "new",
+      "text": "Scout spotted adamirshad/sable (possible effort, substance 46)."
+    },
+    {
+      "date": "2026-12-07",
+      "kind": "new",
+      "text": "Scout spotted Bebrik229/VIctory-NVIDIA-Hybrid (possible effort, substance 68)."
+    },
     {
       "date": "2026-12-07",
       "kind": "new",
@@ -11166,12 +11209,7 @@
     {
       "date": "2026-12-07",
       "kind": "new",
-      "text": "Scout spotted dankxylese/LeoTux (possible effort, substance 70)."
-    },
-    {
-      "date": "2026-12-07",
-      "kind": "new",
-      "text": "Scout spotted modpapi/scripthook-vi (possible effort, substance 82)."
+      "text": "Scout spotted aashiqkhan9568-ctrl/project-leonida-gta-vi-port (possible effort, substance 67)."
     },
     {
       "date": "2026-12-07",
@@ -11181,7 +11219,12 @@
     {
       "date": "2026-12-07",
       "kind": "new",
-      "text": "Scout spotted aashiqkhan9568-ctrl/project-leonida-gta-vi-port (possible effort, substance 67)."
+      "text": "Scout spotted dankxylese/LeoTux (possible effort, substance 70)."
+    },
+    {
+      "date": "2026-12-07",
+      "kind": "new",
+      "text": "Scout spotted modpapi/scripthook-vi (possible effort, substance 82)."
     },
     {
       "date": "2026-12-07",
@@ -11211,7 +11254,7 @@
     {
       "date": "2026-12-07",
       "kind": "new",
-      "text": "Scout spotted cbw2580147369-commits/victory-arc-b580 (possible effort, substance 56)."
+      "text": "Scout spotted cbw2580147369-commits/victory-arc-b580 (possible effort, substance 57)."
     },
     {
       "date": "2026-12-07",
@@ -11221,7 +11264,7 @@
     {
       "date": "2026-12-07",
       "kind": "new",
-      "text": "Scout spotted Lumice/victory-linux (possible effort, substance 70)."
+      "text": "Scout spotted Lumice/victory-linux (possible effort, substance 60)."
     },
     {
       "date": "2026-12-07",
@@ -11256,22 +11299,12 @@
     {
       "date": "2026-12-07",
       "kind": "new",
-      "text": "Scout spotted antocorvo3000/SixPort (possible effort, substance 73)."
-    },
-    {
-      "date": "2026-12-07",
-      "kind": "new",
-      "text": "Scout spotted Noamb15/gta6-ps5-to-victory (possible effort, substance 58)."
-    },
-    {
-      "date": "2026-12-07",
-      "kind": "new",
       "text": "Scout spotted lukinhasnojento/gta6-port-knowledge (possible effort, substance 61)."
     },
     {
       "date": "2026-12-07",
       "kind": "new",
-      "text": "Scout spotted imyatesy-cmd/gta6-pc-tracker (possible effort, substance 37)."
+      "text": "Scout spotted imyatesy-cmd/gta6-pc-tracker (possible effort, substance 36)."
     },
     {
       "date": "2026-12-07",
@@ -11301,7 +11334,7 @@
     {
       "date": "2026-12-07",
       "kind": "new",
-      "text": "Scout spotted caiocpl/victory-low-end (possible effort, substance 83)."
+      "text": "Scout spotted caiocpl/victory-low-end (possible effort, substance 82)."
     },
     {
       "date": "2026-12-07",
@@ -11447,11 +11480,6 @@
       "date": "2026-12-07",
       "kind": "new",
       "text": "Scout spotted VictoryX-dev/ProjectZero (possible effort, substance 90)."
-    },
-    {
-      "date": "2026-12-07",
-      "kind": "new",
-      "text": "Scout spotted cat-project-hat/wave64 (possible effort, substance 77)."
     },
     {
       "date": "2026-12-07",
@@ -11721,9 +11749,9 @@
       "xbox series emulator"
     ],
     "x": "(\"gta 6\" OR \"gta vi\" OR gta6) (recomp OR emulator OR \"pc port\" OR scarlett) github.com -is:retweet",
-    "lastRun": "2026-12-07T01:32:07.179Z",
-    "lastSummary": "17 refreshed, 0 READMEs changed, 149 new candidates, 0 flagged.",
-    "lastDmcaCheck": "2026-12-07T01:32:07.179Z",
+    "lastRun": "2026-12-07T04:31:43.726Z",
+    "lastSummary": "17 refreshed, 0 READMEs changed, 147 new candidates, 0 flagged.",
+    "lastDmcaCheck": "2026-12-07T04:31:43.726Z",
     "lastEditorRun": "2026-11-26T09:13:40.493Z"
   },
   "headlines": [
@@ -11731,7 +11759,7 @@
       "title": "Unofficial GTA 6 PC Port is Making Big Progress Again",
       "outlet": "OpenCritic",
       "link": "https://news.google.com/rss/articles/CBMikAFBVV95cUxPNkg1a2pmRXNzdVNCOG96a2MtSXVod3NUVmJybE93bjk0SVJiZlBjc0lMT0JrNW02WXYzeXB2UXdoVVhIbzVlVEs1N1VTblYtSUVKb2RLWi15Nm8yem42VFlFOGh1elNuMmtYdi1zLXZJaU5DQ0wtSVViRDNkSHRDclNFOXdjYWt6WTk2c2RkVFM?oc=5",
-      "date": "2026-12-06T22:10:49.000Z",
+      "date": "2026-12-06T23:35:11.000Z",
       "via": "Google News"
     },
     {

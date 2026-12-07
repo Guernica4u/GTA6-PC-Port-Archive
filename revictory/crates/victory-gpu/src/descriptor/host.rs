@@ -6686,7 +6686,7 @@ impl HostHeap {
             size,
             stamp_range: (address, u64::from(size)),
         };
-        self.note_buffer_meta(index, meta, true, true, true, false);
+        self.note_buffer_meta(index, meta, true, true, true, true);
         self.quick_is(index, 0);
         self.made.set(index, key);
         self.note_tlas_slot(index, None);
@@ -6760,17 +6760,27 @@ impl HostHeap {
             size,
             stamp_range: (address, u64::from(size)),
         };
-        self.note_buffer_meta(index, meta, true, true, true, false);
+        self.note_buffer_meta(index, meta, true, true, true, true);
         self.quick_is(index, 0);
         self.made.set(index, key);
         self.note_tlas_slot(index, None);
+        let cbv = if gpu.is_multiple_of(256) && room >= 256 {
+            D3D12_CONSTANT_BUFFER_VIEW_DESC {
+                BufferLocation: gpu,
+                SizeInBytes: constant_bytes(size).min((room & !255) as u32),
+            }
+        } else {
+            D3D12_CONSTANT_BUFFER_VIEW_DESC::default()
+        };
         let bytes = u64::from(constant_bytes(size)).min(room) & !3;
+        let dst = self.cpu(index);
         let dst_twin = self.cpu(self.raw + index);
-        // SAFETY: valid CPU descriptor handle of our shader-visible heap;
-        // `offset..offset+bytes` lies in `buffer`. Under `VICTORY_PORT_CBV=1`
-        // (`port_cbv::tables_on`), shaders read tabled CBVs strictly through
-        // the raw SRV twin, so the main CBV slot needs no COM write.
+        // SAFETY: valid CPU descriptor handles of our shader-visible heap;
+        // `offset..offset+bytes` lies in `buffer`. Always overwrite the main
+        // slot too (matching `constant_twinned`) so replacing `self.kept[index]`
+        // can never leave a stale descriptor pointing at a freed resource.
         unsafe {
+            host.device.CreateConstantBufferView(Some(&cbv), dst);
             if bytes == 0 {
                 null_buffer_view(dst_twin);
             } else {
@@ -6790,13 +6800,13 @@ impl HostHeap {
                 host.device.CreateShaderResourceView(buffer, Some(&raw), dst_twin);
             }
         }
-        let _ = gpu;
         crate::port_cbv::twinned();
         if keep_lent() {
             self.keep_ref(index, Some(buffer));
         } else {
             self.keep(index, Some(buffer.clone()));
         }
+        self.note_written(index);
         self.note_written(self.raw + index);
         if let Some(shown) = self.twins.get(index as usize) {
             shown.store(true, std::sync::atomic::Ordering::Relaxed);
