@@ -1167,6 +1167,33 @@ pub(crate) mod tests {
         assert_eq!(px[7], 128);
     }
 
+    /// The small panel keeps its width while the figures move.
+    #[test]
+    fn small_width_stays_while_figures_move() {
+        let at = |fps: f64, ms: f64, low: f64| {
+            let s = Snapshot {
+                fps,
+                frame_ms: ms,
+                low1_fps: low,
+                generation: (2, false),
+                screen_fps: fps * 2.0,
+                counted: true,
+                height: 1440,
+                ..Default::default()
+            };
+            small::paint(&s, 1440).w
+        };
+        let base = at(60.0, 16.7, 55.0);
+        for (fps, ms, low) in [
+            (59.0, 17.0, 48.0),
+            (61.0, 16.4, 60.0),
+            (88.0, 11.4, 70.0),
+            (9.0, 9.5, 9.0),
+        ] {
+            assert_eq!(at(fps, ms, low), base, "{fps} fps, {ms} ms, 1 % {low}");
+        }
+    }
+
     /// The small and the medium panel over a grey picture, at several screens' sizes, written
     /// where `LARP_PANEL_PICTURES` says (nothing is written without it).
     #[test]
