@@ -1295,6 +1295,30 @@ pub(crate) fn view_of(i: u32, generation: u32) -> Option<View> {
     view_at(i, generation)
 }
 
+// Compare the decoded view without reconstructing or cloning its description.
+#[cfg(any(windows, test))]
+pub(crate) fn view_matches(i: u32, generation: u32, expected: &View) -> bool {
+    match generation >> KIND_SHIFT {
+        0 => {
+            let views = views_read();
+            views.list.get(i as usize)
+                .is_some_and(|(view, current)| *current == generation && view == expected)
+        }
+        CONSTANT => &constant_of(i, generation) == expected,
+        PLACED => {
+            let View::Placed(unordered, resource, desc) = expected else { return false; };
+            let p = payload(i, generation);
+            let address = p & ((1 << PLACED_ADDRESS_BITS) - 1);
+            if u64::from(desc[10]) | u64::from(desc[11]) << 32 != address { return false; }
+            let views = views_read();
+            views.shapes.get((p >> PLACED_ADDRESS_BITS) as usize)
+                .is_some_and(|(u, r, rest)| u == unordered && r == resource
+                    && desc[..10] == rest[..10] && desc[12..] == rest[10..])
+        }
+        _ => false,
+    }
+}
+
 /// The title released `resource`: the views naming it go stale.
 pub(crate) fn forget(resource: usize) {
     #[cfg(windows)]
@@ -1974,6 +1998,44 @@ mod tests {
         // A size that does not match the count is not a placement.
         assert_eq!(create(desc, Placement { address, size: 7 }, &mut h), S_OK);
         assert_ne!(slot::<extern "system" fn(This) -> u64>(h, 0x48)(h), address);
+    }
+
+    #[test]
+    fn dev2_exact_view_match_equivalence() {
+        let address = 0x12_3456_7800u64;
+        let mut desc = [0u32;16];
+        desc[10] = address as u32;
+        desc[11] = (address >> 32) as u32;
+        let mut resource = [0u32;14];
+        resource[0] = 1;
+        let view = View::Placed(false, resource, desc);
+        let (shape, _) = shape_of(false, &resource, &desc);
+        let number = views_write().shape(shape).unwrap();
+        let placed = placed_words(number, address);
+        let exact = view_at(placed[0], placed[1]).unwrap();
+        let mut candidates = vec![view, exact.clone(), View::Constant(address,256), View::Sampler([77;13])];
+        let View::Placed(u,r,d) = exact else { panic!("placed") };
+        for i in 0..14 {
+            let mut r = r;
+            r[i] ^= 1;
+            candidates.push(View::Placed(u,r,d));
+        }
+        for i in 0..16 {
+            let mut d = d;
+            d[i] ^= 1;
+            candidates.push(View::Placed(u,r,d));
+        }
+        candidates.push(View::Placed(!u,r,d));
+        let table = views_write().entry(View::Sampler([77;13]));
+        let constant = constant_words(address,256).unwrap();
+        for [i,g] in [placed,placed_words(number,address+4),placed_words((SHAPES-1) as u32,address),
+            table,[table[0],table[1]^1],constant,[constant[0],constant[1]^1],[0,3<<KIND_SHIFT]] {
+            let old = view_at(i,g);
+            for v in &candidates {
+                assert_eq!(view_matches(i,g,v),old.as_ref()==Some(v));
+            }
+        }
+        println!("DEV2_A5_VIEW_MATCH_EXACT");
     }
 
     #[test]
