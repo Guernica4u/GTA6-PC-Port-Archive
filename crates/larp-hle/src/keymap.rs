@@ -107,8 +107,7 @@ const PAUSE_ACTIONS: [u32; 2] = [joaat("INPUT_FRONTEND_PAUSE"), joaat("INPUT_FRO
 /// driver sends them; the title's key table, `crate::inputnames`, names
 /// none of them; test `aliases_are_no_real_key`). The list is
 /// `larp_game::prompts`' (the icon of each alias shows its key).
-pub(crate) const ALIAS_CODES: [u32; 18] =
-    [0x97, 0x98, 0x99, 0x9A, 0x9B, 0x9C, 0x9D, 0x9E, 0x9F, 0x3A, 0x3B, 0x3C, 0x3D, 0x3E, 0x3F, 0x40, 0x0E, 0x0F];
+pub(crate) const ALIAS_CODES: [u32; 18] = larp_game::prompts::KEY_ALIAS_CODES;
 
 /// `param` is one of the aliases.
 pub(crate) fn is_alias(param: u32) -> bool {
@@ -463,6 +462,7 @@ fn alias_for(key: u32, route: &Route) -> Option<u32> {
     };
     list.push((key, route.clone(), alias));
     drop(list);
+    larp_game::prompts::set_key_alias(alias, key);
     tracing::info!(
         key = %key_name(key),
         route = %route.text(),
@@ -592,6 +592,17 @@ pub(crate) fn note_prompt(action: u32, text: &str) {
 pub(crate) fn prompts_seen() -> Vec<(u32, u64)> {
     let now = now_us();
     PROMPTS_SEEN.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|(&a, &at)| (a, now.saturating_sub(at))).collect()
+}
+
+/// The alias of `action`'s route by prompt while its prompt is on screen
+/// (built within the window): the key that does the action now, for its
+/// icon (`crate::prompticons`: the "Arrombar" F in front of the R).
+pub(crate) fn prompt_alias_on_screen(action: u32) -> Option<u32> {
+    let seen = PROMPTS_SEEN.lock().unwrap_or_else(|e| e.into_inner()).get(&action).copied()?;
+    if now_us().saturating_sub(seen) > prompt_window(action) {
+        return None;
+    }
+    ALIASES.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|(_, r, _)| r.prompt == Some(action)).map(|&(_, _, a)| a)
 }
 
 static PROMPT_ROUTE_LINES: AtomicU32 = AtomicU32::new(0);
@@ -1647,7 +1658,7 @@ pub(crate) fn actions_on(param: u32) -> Vec<(u32, String)> {
     let mouse = crate::nativekbm::mouse_requested();
     let mut out: Vec<(u32, String)> = Vec::new();
     for b in &table().bindings {
-        if b.keys.iter().any(|&k| k.is_some() && slot_param(b, k, mouse) == param) && !out.iter().any(|(h, _)| *h == b.action_hash) {
+        if b.keys.iter().any(|&k| k.is_some() && slot_params(b, k, mouse).contains(&param)) && !out.iter().any(|(h, _)| *h == b.action_hash) {
             out.push((b.action_hash, b.action.clone()));
         }
     }
@@ -1953,7 +1964,7 @@ mod tests {
         assert_eq!(memory.param(MOUSE_RIGHT, false, &car, &[]), MOUSE_RIGHT, "into the car with it held");
         // The wheel is never routed.
         assert_eq!(memory.param(0x1008, true, &car, &[]), 0x1008);
-        assert!(aliases_of_key(MOUSE_RIGHT).iter().all(|(_, r)| r.prompt.is_none()), "no route by prompt left on the button");
+        assert_eq!(prompt_alias_on_screen(LOCKON_VEH), None, "no route by prompt left on the button");
         assert!(alias_key(aim) == Some(MOUSE_RIGHT) && alias_key(interact) == Some(MOUSE_RIGHT));
     }
 

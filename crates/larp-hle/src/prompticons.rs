@@ -421,6 +421,20 @@ static FIRST_BINDING_KEYS: LazyLock<bool> = LazyLock::new(|| {
 /// it reaches the mapper as there (`keymap::KEY_ESC_GAME`).
 static KEY_ORDER: OnceLock<HashMap<u32, Vec<u32>>> = OnceLock::new();
 
+/// The action's keys in the key table's order, but with its route by prompt
+/// active (its prompt on screen now) the routed key's alias first: the icon
+/// shows the key that does it now ("Arrombar": F, not the R of the blow).
+fn key_order_now(hash: u32, order: &[u32]) -> std::borrow::Cow<'_, [u32]> {
+    match crate::keymap::prompt_alias_on_screen(hash) {
+        Some(alias) => {
+            let mut keys = vec![alias];
+            keys.extend(order.iter().copied().filter(|&k| k != alias));
+            std::borrow::Cow::Owned(keys)
+        }
+        None => std::borrow::Cow::Borrowed(order),
+    }
+}
+
 fn key_order_of_table() -> HashMap<u32, Vec<u32>> {
     let mut order: HashMap<u32, Vec<u32>> = HashMap::new();
     for binding in crate::keymap::bindings() {
@@ -432,6 +446,10 @@ fn key_order_of_table() -> HashMap<u32, Vec<u32>> {
             keys.push(key);
             if key == crate::keymap::KEY_ESCAPE {
                 keys.push(crate::keymap::KEY_ESC_GAME);
+            }
+            // A key routed by context reaches the mapper as its alias (drawn as the key).
+            if let Some(alias) = crate::keymap::routed_param(&binding, key) {
+                keys.push(alias);
             }
         }
     }
@@ -780,8 +798,7 @@ unsafe fn pick(sources: usize, walk: &mut Walk) {
         .and_then(|(id, user)| action_hash(id, user))
         .zip(KEY_ORDER.get())
         .and_then(|(hash, order)| {
-            order
-                .get(&hash)?
+            key_order_now(hash, order.get(&hash)?)
                 .iter()
                 .find_map(|&wanted| candidates.iter().copied().find(|&(param, _)| param == wanted))
         });
@@ -1005,11 +1022,13 @@ unsafe fn put_key_binding_first(armed: Armed, key: usize, vector: usize) {
             binding_seen(binding)
         })
         .collect();
-    let order = action_hash(id, user).zip(KEY_ORDER.get()).and_then(|(hash, order)| order.get(&hash));
+    let order = action_hash(id, user)
+        .zip(KEY_ORDER.get())
+        .and_then(|(hash, order)| Some(key_order_now(hash, order.get(&hash)?)));
     // The first binding that holds one of the action's keys, in the key
     // table's order, among those `fits` accepts.
     let by_order = |fits: &dyn Fn(&BindingSeen, u32) -> bool| {
-        order.and_then(|wanted| {
+        order.as_deref().and_then(|wanted| {
             wanted.iter().find_map(|&k| seen.iter().position(|b| b.as_ref().is_some_and(|b| fits(b, k))))
         })
     };
@@ -1392,7 +1411,7 @@ fn check_route(action: u32, param: u32) {
     }
     let now = now_us();
     // The key the user presses for this cap (the pause's 0xE8 is drawn as Esc).
-    let physical = if param == KEY_ESC_GAME { KEY_ESCAPE } else { param };
+    let physical = if param == KEY_ESC_GAME { KEY_ESCAPE } else { crate::keymap::alias_key(param).unwrap_or(param) };
     let route = crate::nativekbm::route_key(physical);
     let esc = crate::contextprobe::esc_route_now();
     let esc_key = esc.map(|r| r.map(|c| c.context));
