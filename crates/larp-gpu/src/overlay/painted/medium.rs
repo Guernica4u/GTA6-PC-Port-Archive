@@ -331,13 +331,13 @@ pub(super) fn paint_at(s: &Snapshot, e: &Extra, k: f32) -> Canvas {
     } else {
         (format!("FG \u{00d7}{times}"), O_CYAN)
     };
-    let bw = c.measure(13.0 * k, 700, &badge) / k + 18.0;
+    let bw = c.measure(17.0 * k, 700, &badge) / k + 22.0;
     c.round_outline(
         (right - bw) * k,
-        16.0 * k,
+        13.0 * k,
         bw * k,
-        22.0 * k,
-        4.0 * k,
+        28.0 * k,
+        5.0 * k,
         k.max(1.0),
         badge_tint,
     );
@@ -345,7 +345,7 @@ pub(super) fn paint_at(s: &Snapshot, e: &Extra, k: f32) -> Canvas {
         &mut c,
         right - bw / 2.0,
         27.0,
-        13.0,
+        17.0,
         700,
         badge_tint,
         Align::Center,
