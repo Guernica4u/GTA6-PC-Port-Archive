@@ -2565,6 +2565,7 @@ fn relay_spent(which: usize, from: crate::clock::Instant) -> crate::clock::Insta
 /// `completed`: everything ahead of the first flight it has not run. A
 /// later flight never lands before an earlier one, and what follows a
 /// flight (its bottom-of-pipe writes, signals) never before the flight.
+#[cfg(test)]
 fn landable(line: &[Option<u64>], completed: u64) -> usize {
     line.iter()
         .position(|f| f.is_some_and(|f| f > completed))
@@ -3554,6 +3555,47 @@ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
 /// the card, or for a flight. It takes neither the submission lock nor
 /// anything a caller of [`Host::settle`] may hold: resetting the landed
 /// lists and looking at what queues stand at are left to [`late_helper`].
+fn relay_take<const LEGACY:bool>(line:&mut Line, completed:u64)->Result<Vec<Late>,u64> {
+    #[cfg(test)]
+    if LEGACY {
+        let fences:Vec<Option<u64>>=line.line.iter().map(|l|match l {
+            Late::Run(flight)=>Some(flight.fence),
+            _=>None,
+        }).collect();
+        let n=landable(&fences,completed);
+        if n==0 {return Err(fences.first().copied().flatten().unwrap_or(0));}
+        line.settling=true;
+        let items:Vec<Late>=line.line.drain(..n).collect();
+        line.in_hand=items.iter().filter_map(|l|match l {
+            Late::Write(at,what,bytes)=>Some((*at,*what,*bytes)),
+            _=>None,
+        }).collect();
+        return Ok(items);
+    }
+    // Scan the actual queue once, stopping at the first incomplete flight.
+    // No intermediate fence vector or full traversal of blocked work.
+    let blocked=line.line.iter().enumerate().find_map(|(i,l)|match l {
+        Late::Run(flight) if flight.fence>completed=>Some((i,flight.fence)),
+        _=>None,
+    });
+    let n=match blocked {
+        Some((0,fence))=>return Err(fence),
+        Some((n,_))=>n,
+        None=>line.line.len(),
+    };
+    if n==0 {return Err(0);}
+    line.settling=true;
+    let items:Vec<Late>=line.line.drain(..n).collect();
+    // Retain the allocation across settled batches, as relay_land clears
+    // this vector under the same lock before the next relay_take call.
+    line.in_hand.clear();
+    line.in_hand.extend(items.iter().filter_map(|l|match l {
+        Late::Write(at,what,bytes)=>Some((*at,*what,*bytes)),
+        _=>None,
+    }));
+    Ok(items)
+}
+
 fn relay_worker() {
     crate::cores::keep_on_fast_cores("victory-relay");
     let Some(host) = host() else {
@@ -3573,31 +3615,9 @@ fn relay_worker() {
                     line = RELAY_MOVED.wait(line).unwrap_or_else(|e| e.into_inner());
                     continue;
                 }
-                let fences: Vec<Option<u64>> = line
-                    .line
-                    .iter()
-                    .map(|l| match l {
-                        Late::Run(flight) => Some(flight.fence),
-                        _ => None,
-                    })
-                    .collect();
                 // SAFETY: a plain query.
                 let completed = unsafe { host.fence.GetCompletedValue() };
-                let n = landable(&fences, completed);
-                if n == 0 {
-                    // The first thing is a flight the card has not run.
-                    break Err(fences[0].unwrap_or(0));
-                }
-                line.settling = true;
-                let items: Vec<Late> = line.line.drain(..n).collect();
-                line.in_hand = items
-                    .iter()
-                    .filter_map(|l| match l {
-                        Late::Write(at, what, bytes) => Some((*at, *what, *bytes)),
-                        _ => None,
-                    })
-                    .collect();
-                break Ok(items);
+                break relay_take::<false>(&mut line,completed);
             }
         };
         match next {
@@ -10482,5 +10502,84 @@ fn long_frame() {
                 "long frame"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod dr20_relay_direct_prefix {
+    use super::*;
+    use std::hint::black_box;
+
+    fn fixture(flights:usize,writes:usize)->Line {
+        let mut line=Line {
+            line:Vec::new(),written:Vec::new(),lists:flights,settling:false,
+            poke:false,landed:Vec::new(),in_hand:Vec::with_capacity(flights*writes),
+        };
+        for i in 0..flights {
+            let fence=i as u64+1;
+            line.line.push(Late::Run(Flight {
+                number:fence,fence,lists:Vec::new(),order:Vec::new(),card:None,texture_back_ranges:Vec::new(),
+            }));
+            for j in 0..writes {
+                line.line.push(Late::Write(i*4096+j*8,crate::queue::Written::Value(fence),8));
+            }
+            line.line.push(Late::Signal(i+1,fence));
+        }
+        line
+    }
+
+    fn signature(items:&[Late])->Vec<(u64,u64,u64)> {
+        items.iter().map(|item|match item {
+            Late::Run(f)=>(0,f.number,f.fence),
+            Late::Write(at,crate::queue::Written::Value(v),bytes)=>(1,*at as u64,*v^(*bytes as u64)),
+            Late::Write(..)=>panic!("unexpected fixture write"),
+            Late::Signal(f,v)=>(2,*f as u64,*v),
+        }).collect()
+    }
+    fn result_signature(result:Result<Vec<Late>,u64>)->Result<Vec<(u64,u64,u64)>,u64> {
+        result.map(|items|signature(&items))
+    }
+
+    #[test]
+    fn dr20_relay_exact_and_elapsed() {
+        for flights in [1,4,32,256] {
+            for writes in [0,1,4] {
+                for completed in 0..=flights as u64 {
+                    let mut a=fixture(flights,writes);
+                    let mut b=fixture(flights,writes);
+                    assert_eq!(result_signature(relay_take::<true>(&mut a,completed)),
+                        result_signature(relay_take::<false>(&mut b,completed)));
+                    assert_eq!(signature(&a.line),signature(&b.line));
+                    assert_eq!(a.settling,b.settling);
+                    assert_eq!(format!("{:?}",a.in_hand),format!("{:?}",b.in_hand));
+                }
+            }
+        }
+        let mut failures=Vec::new();
+        for (flights,writes,completed) in [(1,0,0),(1,0,1),(4,1,2),(32,4,0),(32,4,16),(256,1,256)] {
+            let measure=|legacy| {
+                let mut lines:Vec<_>=(0..128).map(|_|fixture(flights,writes)).collect();
+                let start=std::time::Instant::now();
+                for line in &mut lines {
+                    let result=if legacy {relay_take::<true>(line,black_box(completed))}
+                        else {relay_take::<false>(line,black_box(completed))};
+                    drop(black_box(result));
+                }
+                start.elapsed().as_nanos()
+            };
+            measure(true);measure(false);
+            let mut deltas=Vec::new();
+            for pair in 0..16 {
+                let (baseline,candidate)=if pair%2==0 {(measure(true),measure(false))}
+                    else {let c=measure(false);(measure(true),c)};
+                deltas.push((candidate as f64/baseline as f64-1.0)*100.0);
+                println!("DR20_RELAY_PAIR flights={flights} writes={writes} completed={completed} pair={pair} baseline_ns={baseline} candidate_ns={candidate}");
+            }
+            deltas.sort_by(f64::total_cmp);
+            let median=(deltas[7]+deltas[8])/2.0;
+            println!("DR20_RELAY_GATE flights={flights} writes={writes} completed={completed} paired_pct={median:+.6}");
+            if median>0.0 {failures.push((flights,writes,completed,median));}
+        }
+        assert!(failures.is_empty(),"positive medians: {failures:?}");
     }
 }
