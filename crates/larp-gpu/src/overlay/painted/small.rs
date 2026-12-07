@@ -18,80 +18,87 @@ pub(super) fn scale(height: u32) -> f32 {
 /// generation the rate shown), then unless hidden the frame time and the 1 % low.
 pub(super) fn paint(s: &Snapshot, height: u32) -> Canvas {
     let k = scale(height) * panels::scale();
-    let mut parts: Vec<(String, i32, [u8; 3])> = vec![
-        (format!("{:.0}", s.fps), 600, O_WHITE),
-        ("FPS".into(), 400, O_LABEL),
-    ];
+    // The sections: a figure, its label, whether the label comes first, and the digits its room
+    // is kept for (more digits make the panel grow, fewer do not make it shrink).
+    struct Section {
+        figure: String,
+        colour: [u8; 3],
+        label: &'static str,
+        label_first: bool,
+        digits: usize,
+    }
+    let mut sections = vec![Section {
+        figure: format!("{:.0}", s.fps),
+        colour: O_WHITE,
+        label: "FPS",
+        label_first: false,
+        digits: 2,
+    }];
     if s.generation.0 > 1 {
-        parts.push(("FG".into(), 400, O_LABEL));
-        parts.push((format!("{:.0}", s.screen_fps), 600, O_CYAN));
+        sections.push(Section {
+            figure: format!("{:.0}", s.screen_fps),
+            colour: O_CYAN,
+            label: "FG",
+            label_first: true,
+            digits: 3,
+        });
     }
     if panels::shows(Part::SmallDetail) {
-        parts.push((format!("{:.1}", s.frame_ms), 600, O_WHITE));
-        parts.push(("ms".into(), 400, O_LABEL));
+        sections.push(Section {
+            figure: format!("{:.1}", s.frame_ms),
+            colour: O_WHITE,
+            label: "ms",
+            label_first: false,
+            digits: 3,
+        });
         if s.counted {
-            parts.push(("1%".into(), 400, O_LABEL));
-            parts.push((format!("{:.0}", s.low1_fps), 600, O_WHITE));
+            sections.push(Section {
+                figure: format!("{:.0}", s.low1_fps),
+                colour: O_WHITE,
+                label: "1%",
+                label_first: true,
+                digits: 2,
+            });
         }
     }
     let size = 18.0;
     let pad = 14.0;
-    let gaps: Vec<f32> = parts
-        .iter()
-        .enumerate()
-        .map(|(i, p)| {
-            if i == 0 {
-                0.0
-            } else if p.1 == 600
-                && parts[i - 1].1 == 400
-                && parts[i - 1].0 != "FG"
-                && parts[i - 1].0 != "1%"
-            {
-                14.0
-            } else {
-                6.0
-            }
-        })
-        .collect();
+    // Between a figure and its label, the same everywhere; between sections, more.
+    let inner = 6.0;
+    let between = 22.0;
     // Drawn on a wide picture first, then cut to what it took: the same room at both ends.
     let h = ((16.0 + 18.0) * k).ceil() as u32;
     let mut c = Canvas::new((1400.0 * k).ceil() as u32, h);
     c.k = k;
+    // (Each text's middle on the box's: the figures are drawn larger than the size asked,
+    // `canvas::FIGURES`, and Bahnschrift sits a little lower in its cell.)
+    let figure_top = ((8.0 + 9.0) - 1.5 - size * super::canvas::FIGURES * 0.62) * k;
+    let label_top = ((8.0 + 9.0) - size * 0.62) * k;
+    let digit = ('0'..='9')
+        .map(|d| c.measure(size * k, 600, &d.to_string()))
+        .fold(0.0, f32::max);
+    let dot = c.measure(size * k, 600, ".");
     let mut x = pad;
-    for (i, (t, weight, colour)) in parts.iter().enumerate() {
-        x += gaps[i];
-        // (Each text's middle on the box's: the figures are drawn larger than the size asked,
-        // `canvas::FIGURES`, and Bahnschrift sits a little lower in its cell.)
-        let (drawn, lift) = if *weight >= 600 {
-            (size * super::canvas::FIGURES, 1.5)
-        } else {
-            (size, 0.0)
-        };
-        let mid = (8.0 + 9.0) - lift;
-        // A figure has a room of its own, as wide as the widest figures of its kind: the panel
-        // keeps its width while the numbers move (more digits make it grow).
-        let at = (mid - drawn * 0.62) * k;
-        if *weight >= 600 {
-            let digit = ('0'..='9')
-                .map(|d| c.measure(size * k, *weight, &d.to_string()))
-                .fold(0.0, f32::max);
-            let dots = t.matches('.').count() as f32;
-            let digits = (t.chars().filter(char::is_ascii_digit).count() as f32).max(3.0);
-            let reserved = digit * digits + dots * c.measure(size * k, *weight, ".");
-            let room = reserved.max(c.measure(size * k, *weight, t)) / k;
-            c.text(
-                (x + room) * k,
-                at,
-                size * k,
-                *weight,
-                *colour,
-                1.0,
-                Align::Right,
-                t,
-            );
+    for (i, sec) in sections.iter().enumerate() {
+        if i > 0 {
+            x += between;
+        }
+        // The figure's room: as wide as the widest figures of its kind, so that the panel keeps
+        // its width while the numbers move.
+        let dots = sec.figure.matches('.').count() as f32;
+        let own = c.measure(size * k, 600, &sec.figure);
+        let room = (digit * sec.digits as f32 + dot * dots).max(own) / k;
+        let label = c.measure(size * k, 400, sec.label) / k;
+        if sec.label_first {
+            c.text(x * k, label_top, size * k, 400, O_LABEL, 1.0, Align::Left, sec.label);
+            x += label + inner;
+            c.text(x * k, figure_top, size * k, 600, sec.colour, 1.0, Align::Left, &sec.figure);
             x += room;
         } else {
-            x += c.text(x * k, at, size * k, *weight, *colour, 1.0, Align::Left, t) / k;
+            c.text((x + room) * k, figure_top, size * k, 600, sec.colour, 1.0, Align::Right, &sec.figure);
+            x += room + inner;
+            c.text(x * k, label_top, size * k, 400, O_LABEL, 1.0, Align::Left, sec.label);
+            x += label;
         }
     }
     let w = (((x + pad) * k).ceil() as u32).min(c.w);
