@@ -57,6 +57,14 @@ pub(super) trait Work: Send {
     type Ask;
     fn ask(&self) -> Option<Self::Ask>;
     fn met(ask: &Self::Ask) -> bool;
+    /// Optional downstream host queue hint (`Some(Some(q))` = fixed host queue,
+    /// `Some(None)` = mixed or not yet unfolded, `None` = non-submitting item).
+    fn consumer_queue(&self) -> Option<Option<usize>> {
+        None
+    }
+    fn met_for(_queue: usize, _consumer: Option<Option<usize>>, ask: &Self::Ask) -> bool {
+        Self::met(ask)
+    }
     /// Whether it is a present: everything before it goes first, met or not.
     fn shows(&self) -> bool;
     /// Whether it is a submission.
@@ -78,6 +86,12 @@ pub(super) trait Work: Send {
     fn before_unfold(&self) {}
     /// Waits until a folded one is free to go.
     fn settle(_: &Self::Ask) {}
+    /// Whether this entry, while coalescing behind itself, can accept `next`
+    /// (`next.runs()` and not folded). Keeps waits attached to the following
+    /// submission instead of swallowing them onto an incompatible host queue.
+    fn can_take_run(&self, _next: &Self) -> bool {
+        true
+    }
     /// Takes `next`, what its queue was given behind it, along to be done with
     /// it; or gives it back. Whether it is a submission that was taken.
     fn take_along(&mut self, next: Self) -> Result<bool, Self>
@@ -446,6 +460,35 @@ impl<W: Work> Lane<W> {
     /// again. `Ok`: the wait was taken; `Err`: it was not (it is given
     /// back; what was taken of the other queue stays taken, in its order).
     /// `runs` and `mark` grow by what was taken.
+    /// Pops the next entry of `queue` before `limit` for coalescing behind
+    /// `taking`. Refuses to pop a wait (`borrows()` or non-folded `ask()`)
+    /// unless a compatible `Run` behind it on `queue` will join `taking`.
+    fn pop_along(&self, queue: usize, limit: u64, taking: &W, allow_folded: bool) -> Result<(usize, Entry<W>), bool> {
+        let is_wait = |w: &W| w.borrows() || (w.ask().is_some() && !w.folded());
+        let mut state = self.lock();
+        let Some(at) = state.items.iter().position(|e| e.queue == queue && e.number < limit) else {
+            return Err(false);
+        };
+        if state.items[at].what.folded() && !allow_folded {
+            return Err(true);
+        }
+        if is_wait(&state.items[at].what) {
+            let cand = state
+                .items
+                .iter()
+                .skip(at + 1)
+                .take_while(|e| e.number < limit)
+                .filter(|e| e.queue == queue)
+                .find(|e| !is_wait(&e.what));
+            match cand {
+                Some(c) if !c.what.folded() && c.what.runs() && taking.can_take_run(&c.what) => {}
+                Some(c) => return Err(c.what.folded()),
+                None => return Err(false),
+            }
+        }
+        Ok((at, state.items.remove(at).ok_or(false)?))
+    }
+
     fn borrow(&self, taking: &mut W, queue: usize, wait: W, limit: u64, runs: &mut usize, mark: &mut u64) -> Result<(), W> {
         let plan = Self::borrow_plan(&self.lock(), queue, &wait, limit);
         W::borrow_seen(queue, &wait, plan);
@@ -455,20 +498,12 @@ impl<W: Work> Lane<W> {
         W::borrowing(true);
         let mut all = true;
         for _ in 0..count {
-            let next = {
-                let mut state = self.lock();
-                let at = state.items.iter().position(|e| e.queue == other && e.number < limit);
-                at.and_then(|at| state.items.remove(at))
-            };
-            let Some(Entry { number, queue: theirs_queue, what, mark: theirs }) = next else {
+            let Ok((_, Entry { number, queue: theirs_queue, what, mark: theirs })) =
+                self.pop_along(other, limit, taking, false)
+            else {
                 all = false;
                 break;
             };
-            if what.folded() {
-                Self::reinsert(&mut self.lock(), Entry { number, queue: theirs_queue, what, mark: theirs });
-                all = false;
-                break;
-            }
             let waits = what.ask().is_some() && what.raises();
             match taking.take_along(what) {
                 Ok(run) => {
@@ -508,15 +543,23 @@ impl<W: Work> Lane<W> {
     /// Does one entry: the oldest that is the first of its queue and free to
     /// run. Whether there was one. Only one thread calls this.
     fn step(&self, limit: u64) -> bool {
-        // Each queue's first entry, oldest first.
-        let mut heads: Vec<(u64, usize, Option<W::Ask>, bool)> = Vec::new();
+        // Each queue's first entry, oldest first (alongside its first downstream
+        // host queue hint for value waits).
+        let mut heads: Vec<(u64, usize, Option<Option<usize>>, Option<W::Ask>, bool)> = Vec::new();
         // Whether one of them stands for others not known yet.
         let mut folded = false;
         {
             let state = self.lock();
-            for e in state.items.iter().take_while(|e| e.number < limit) {
+            for (idx, e) in state.items.iter().take_while(|e| e.number < limit).enumerate() {
                 if !heads.iter().any(|h| h.1 == e.queue) {
-                    heads.push((e.number, e.queue, e.what.ask(), e.what.shows()));
+                    let consumer = state
+                        .items
+                        .iter()
+                        .skip(idx + 1)
+                        .take_while(|n| n.number < limit)
+                        .filter(|n| n.queue == e.queue)
+                        .find_map(|n| n.what.consumer_queue());
+                    heads.push((e.number, e.queue, consumer, e.what.ask(), e.what.shows()));
                     folded |= e.what.folded();
                 }
             }
@@ -524,8 +567,8 @@ impl<W: Work> Lane<W> {
         let Some(&(first, ..)) = heads.first() else {
             return false;
         };
-        let ready = heads.iter().find(|(number, _, ask, shows)| match ask {
-            Some(ask) => W::met(ask),
+        let ready = heads.iter().find(|(number, q, consumer, ask, shows)| match ask {
+            Some(ask) => W::met_for(*q, *consumer, ask),
             // A present comes behind everything given before it.
             None => !shows || *number == first || !super::forces(),
         });
@@ -583,18 +626,16 @@ impl<W: Work> Lane<W> {
         // What follows it in its queue, if that can go with it. (Nobody else
         // takes anything out, and what comes in goes to the end.)
         while runs > 0 && !forced {
-            let next = {
-                let mut state = self.lock();
-                let at = state.items.iter().position(|e| e.queue == entry.queue && e.number < limit);
-                at.and_then(|at| Some((at, state.items.remove(at)?)))
-            };
-            let Some((at, next)) = next else {
-                W::along_ended(false);
-                break;
+            let (at, next) = match self.pop_along(entry.queue, limit, &entry.what, true) {
+                Ok(pair) => pair,
+                Err(untranslated) => {
+                    W::along_ended(untranslated);
+                    break;
+                }
             };
             // (Back where it was: parts of one submission share a number.)
             if next.what.folded() {
-                let free = next.what.ask().is_none_or(|ask| W::met(&ask));
+                let free = next.what.ask().is_none_or(|ask| W::met_for(next.queue, next.what.consumer_queue(), &ask));
                 if free {
                     next.what.before_unfold();
                 }
@@ -780,9 +821,35 @@ impl Work for Job {
     }
 
     fn met(ask: &Ask) -> bool {
+        Self::met_for(0, None, ask)
+    }
+
+    fn consumer_queue(&self) -> Option<Option<usize>> {
+        match self {
+            Job::Run(_, lists, order) | Job::Joined(_, lists, order, ..) if !order.is_empty() => {
+                Some(crate::host::consumer_queue_for(2, order.iter().map(|&i| lists[i].host())))
+            }
+            Job::Lists(q, ..) => Some(
+                (super::queue(*q as This).kind != 2).then_some(crate::queues::GRAPHICS),
+            ),
+            Job::Present(..) => Some(Some(crate::queues::GRAPHICS)),
+            _ => None,
+        }
+    }
+
+    fn met_for(queue: usize, consumer: Option<Option<usize>>, ask: &Ask) -> bool {
         match ask {
             &Ask::Wait(fence, value) => crate::fence::completed(fence as This) >= value,
-            Ask::Value(wait) => super::value_met(wait),
+            Ask::Value(wait) => {
+                let resolved = match consumer {
+                    Some(c) => c,
+                    None if queue != 0 && super::queue(queue as This).kind != 2 => {
+                        Some(crate::queues::GRAPHICS)
+                    }
+                    None => None,
+                };
+                super::value_met_for(wait, resolved)
+            }
             Ask::Lists(recordings) => recordings.iter().all(|r| r.done()),
         }
     }
@@ -875,15 +942,25 @@ impl Work for Job {
         }
     }
 
+    fn can_take_run(&self, next: &Job) -> bool {
+        let (most, most_lists) = crate::host::joins();
+        let (cur_queue, count, lists) = match self {
+            Job::Run(q, lists, order) => (*q, 1, (&**lists, &**order)),
+            Job::Joined(q, lists, order, parts, _) => (*q, 1 + parts.len(), (&**lists, &**order)),
+            _ => return false,
+        };
+        check_join_run_with_limits(most, most_lists, cur_queue, count, lists, next).is_ok()
+    }
+
     fn take_along(&mut self, next: Job) -> Result<bool, Job> {
         let (most, most_lists) = crate::host::joins();
         if most < 2 {
             return Err(next);
         }
         // Nothing but waits and signals that a submission may follow.
-        let (count, lists, signals) = match self {
-            Job::Run(_, lists, order) => (1, (&*lists, &*order), &[][..]),
-            Job::Joined(_, lists, order, parts, signals) => (1 + parts.len(), (&*lists, &*order), &signals[..]),
+        let (cur_queue, count, lists, signals) = match self {
+            Job::Run(q, lists, order) => (*q, 1, (&*lists, &*order), &[][..]),
+            Job::Joined(q, lists, order, parts, signals) => (*q, 1 + parts.len(), (&*lists, &*order), &signals[..]),
             _ => return Err(next),
         };
         let hosts = || lists.1.iter().map(|&i| lists.0[i].host());
@@ -899,12 +976,15 @@ impl Work for Job {
         let mut wait_on_gpu = false;
         match &next {
             Job::Value(wait) => {
-                let already = wait.met() || crate::host::late_met_known(wait) == Some(true);
-                if !already {
-                    if !hosts().any(|list| crate::host::will_meet(list, wait)) {
+                let consumer = crate::host::consumer_queue_for(super::queue(cur_queue as This).kind, hosts());
+                if !wait.met() {
+                    if crate::host::late_met_known_for(wait, consumer) == Some(true) {
+                        wait_on_gpu = true;
+                    } else if !hosts().any(|list| crate::host::will_meet(list, wait)) {
                         return refused(END_VALUE, next);
+                    } else {
+                        wait_on_gpu = true;
                     }
-                    wait_on_gpu = true;
                 }
             }
             &Job::Wait(fence, value) => {
@@ -916,18 +996,11 @@ impl Work for Job {
                 }
             }
             Job::Signal(..) => {}
-            Job::Run(_, more, order) => {
-                let runs: Vec<&crate::host::HostList> = order.iter().map(|&i| more[i].host()).collect();
-                if count >= most {
-                    return refused(END_PARTS, next);
-                }
-                if lists.1.len() + runs.len() > most_lists {
-                    return refused(END_LISTS, next);
-                }
-                match crate::host::joinable(hosts(), &runs) {
-                    Ok(()) => {}
-                    Err(crate::host::JoinRefused::CpuStep) => return refused(END_CPU_STEP, next),
-                    Err(crate::host::JoinRefused::Reads) => return refused(END_READS, next),
+            Job::Run(..) => {
+                if let Err(why) =
+                    check_join_run_with_limits(most, most_lists, cur_queue, count, (lists.0, lists.1), &next)
+                {
+                    return refused(why, next);
                 }
             }
             Job::Present(..) => return refused(END_PRESENT, next),
@@ -1513,6 +1586,82 @@ pub(super) fn line(frames: f64) {
     );
 }
 
+fn host_queue_mismatch_with(
+    async_enabled: bool,
+    cur_queue: usize,
+    cur_hosts: &[&crate::host::HostList],
+    next_queue: usize,
+    runs: &[&crate::host::HostList],
+) -> bool {
+    if !async_enabled {
+        return false;
+    }
+    let uniform = |q: usize, hosts: &[&crate::host::HostList]| -> Option<usize> {
+        let Some((first, rest)) = hosts.split_first() else {
+            return Some(crate::queues::for_kind_with(super::queue(q as This).kind, async_enabled));
+        };
+        let compute = first.is_compute();
+        rest.iter().all(|h| h.is_compute() == compute).then_some(usize::from(compute))
+    };
+    match (uniform(cur_queue, cur_hosts), uniform(next_queue, runs)) {
+        (Some(a), Some(b)) => a != b,
+        _ => true,
+    }
+}
+
+fn check_join_run_with_limits_for(
+    async_enabled: bool,
+    most: usize,
+    most_lists: usize,
+    cur_queue: usize,
+    cur_count: usize,
+    cur_lists: (&[crate::list::Detached], &[usize]),
+    next: &Job,
+) -> Result<(), usize> {
+    if most < 2 {
+        return Err(END_OTHER);
+    }
+    let Job::Run(other, more, order) = next else {
+        return Err(END_OTHER);
+    };
+    let runs: Vec<&crate::host::HostList> = order.iter().map(|&i| more[i].host()).collect();
+    let cur_hosts: Vec<&crate::host::HostList> = cur_lists.1.iter().map(|&i| cur_lists.0[i].host()).collect();
+    if host_queue_mismatch_with(async_enabled, cur_queue, &cur_hosts, *other, &runs) {
+        return Err(END_OTHER);
+    }
+    if cur_count >= most {
+        return Err(END_PARTS);
+    }
+    if cur_lists.1.len() + runs.len() > most_lists {
+        return Err(END_LISTS);
+    }
+    let hosts = cur_lists.1.iter().map(|&i| cur_lists.0[i].host());
+    match crate::host::joinable(hosts, &runs) {
+        Ok(()) => Ok(()),
+        Err(crate::host::JoinRefused::CpuStep) => Err(END_CPU_STEP),
+        Err(crate::host::JoinRefused::Reads) => Err(END_READS),
+    }
+}
+
+fn check_join_run_with_limits(
+    most: usize,
+    most_lists: usize,
+    cur_queue: usize,
+    cur_count: usize,
+    cur_lists: (&[crate::list::Detached], &[usize]),
+    next: &Job,
+) -> Result<(), usize> {
+    check_join_run_with_limits_for(
+        crate::queues::enabled(),
+        most,
+        most_lists,
+        cur_queue,
+        cur_count,
+        cur_lists,
+        next,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1569,6 +1718,12 @@ mod tests {
                 let free = lane.state.try_lock().is_ok();
                 log.lock().unwrap().push(format!("{name} {}", if free { "free" } else { "under the line's lock" }));
             }
+        }
+        fn can_take_run(&self, next: &T) -> bool {
+            let T::Group(names, ..) = self else {
+                return false;
+            };
+            matches!(next, T::Group(..) if names.len() < 3)
         }
         fn take_along(&mut self, next: T) -> Result<bool, T> {
             let T::Group(names, _, signals) = self else {
@@ -1968,5 +2123,112 @@ mod tests {
         assert!(!lane.has_wait(1));
         assert_eq!(PREP_FLOORS.take(), [1]);
         assert_eq!(*log.lock().unwrap(), ["other_queue", "behind_wait"]);
+    }
+
+    #[test]
+    fn mixed_compute_and_direct_queues_never_coalesce() {
+        use super::super::{QUEUE_IIDS, QueueDesc, create};
+        let null = std::ptr::null();
+        let mut q_direct = null;
+        let mut q_compute = null;
+        let direct_desc = QueueDesc { kind: 0, priority: 0, flags: 0, nodes: 0 };
+        let compute_desc = QueueDesc { kind: 2, priority: 0, flags: 0, nodes: 0 };
+        assert_eq!(create(null, &direct_desc, &QUEUE_IIDS[0], &mut q_direct), crate::object::S_OK);
+        assert_eq!(create(null, &compute_desc, &QUEUE_IIDS[0], &mut q_compute), crate::object::S_OK);
+        assert!(!host_queue_mismatch_with(false, q_direct as usize, &[], q_compute as usize, &[]));
+        assert!(host_queue_mismatch_with(true, q_direct as usize, &[], q_compute as usize, &[]));
+        assert!(host_queue_mismatch_with(true, q_compute as usize, &[], q_direct as usize, &[]));
+        assert!(!host_queue_mismatch_with(true, q_compute as usize, &[], q_compute as usize, &[]));
+        assert!(!host_queue_mismatch_with(true, q_direct as usize, &[], q_direct as usize, &[]));
+        if let Some(host) = crate::host::host() {
+            let (Ok(c_host), Ok(d_host)) = (host.new_list_for(true), host.new_list_for(false)) else {
+                return;
+            };
+            assert!(host_queue_mismatch_with(true, q_compute as usize, &[&c_host, &d_host], q_direct as usize, &[&d_host]));
+            assert!(host_queue_mismatch_with(true, q_direct as usize, &[&d_host], q_compute as usize, &[&c_host, &d_host]));
+            assert!(!host_queue_mismatch_with(true, q_compute as usize, &[&c_host], q_compute as usize, &[&c_host]));
+            assert!(host_queue_mismatch_with(true, q_compute as usize, &[&d_host], q_compute as usize, &[&c_host]));
+        }
+    }
+
+    #[test]
+    fn wait_ahead_of_unjoinable_run_is_not_swallowed_in_step_or_borrow() {
+        PREP_FLOORS.take();
+        SEEN.take();
+        DONE.take();
+        BORROW_HERE.set(false);
+        let log: Log = Default::default();
+        let f = fence();
+        let part = |name| T::Group(vec![name], log.clone(), Vec::new());
+
+        // Step (fence wait): Wait(f, 0) ahead of non-joinable T::Run stays in the queue.
+        let lane = Lane::new();
+        lane.push(1, [part("a"), T::Wait(f, 0), T::Run("mismatched", log.clone())]);
+        let limit = lane.lock().next;
+        assert!(lane.step(limit));
+        assert!(lane.has_wait(1), "met wait ahead of incompatible run must remain queued");
+        assert!(PREP_FLOORS.take().is_empty());
+        assert_eq!(*log.lock().unwrap(), ["a"]);
+        look(&lane);
+        assert!(!lane.has_wait(1));
+        assert_eq!(PREP_FLOORS.take(), [1]);
+        assert_eq!(*log.lock().unwrap(), ["a", "mismatched"]);
+        log.lock().unwrap().clear();
+
+        // Step (value wait): stays in line without even triggering borrow lookup for preceded group.
+        let lane = Lane::new();
+        lane.push(1, [part("a"), T::Value("a"), T::Run("mismatched", log.clone())]);
+        look(&lane);
+        assert!(SEEN.take().is_empty());
+        assert_eq!(*log.lock().unwrap(), ["a", "mismatched"]);
+        let state = lane.lock();
+        assert_eq!((state.runs, state.items.len()), (0, 0));
+        drop(state);
+        log.lock().unwrap().clear();
+
+        // Borrow: stops before a wait on the other queue when the run behind it cannot fit.
+        BORROW_HERE.set(true);
+        let lane = Lane::new();
+        lane.push(1, [part("a"), T::Value("wX"), part("b")]);
+        lane.push(2, [part("b1"), part("b2"), T::Wait(f, 0), part("wX")]);
+        let limit = lane.lock().next;
+        assert!(lane.step(limit));
+        assert!(lane.has_wait(2), "wait on borrowed queue must stay ahead of untaken writer");
+        assert!(PREP_FLOORS.take().is_empty());
+        assert_eq!(DONE.take(), [false]);
+        SEEN.take();
+        assert_eq!(*log.lock().unwrap(), ["a+b1+b2"]);
+        look(&lane);
+        assert_eq!(PREP_FLOORS.take(), [2]);
+        assert_eq!(*log.lock().unwrap(), ["a+b1+b2", "b", "wX"]);
+        BORROW_HERE.set(false);
+    }
+
+    #[test]
+    fn job_check_join_run_rejects_mismatched_host_queue_lists() {
+        use super::super::{QUEUE_IIDS, QueueDesc, create};
+        let null = std::ptr::null();
+        let mut q_compute = null;
+        let compute_desc = QueueDesc { kind: 2, priority: 0, flags: 0, nodes: 0 };
+        assert_eq!(create(null, &compute_desc, &QUEUE_IIDS[0], &mut q_compute), crate::object::S_OK);
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        let (Ok(c1), Ok(c2), Ok(d1)) = (host.new_list_for(true), host.new_list_for(true), host.new_list_for(false)) else {
+            return;
+        };
+        let job_c = Job::Run(q_compute as usize, vec![crate::list::Detached::new_for_test(c1)], vec![0]);
+        let job_c2 = Job::Run(q_compute as usize, vec![crate::list::Detached::new_for_test(c2)], vec![0]);
+        let job_d = Job::Run(q_compute as usize, vec![crate::list::Detached::new_for_test(d1)], vec![0]);
+        assert!(!job_c.can_take_run(&job_d));
+        let Job::Run(cq, clists, corder) = &job_c else { unreachable!() };
+        assert!(check_join_run_with_limits_for(false, 8, 48, *cq, 1, (clists, corder), &job_d).is_ok());
+        assert!(check_join_run_with_limits_for(true, 8, 48, *cq, 1, (clists, corder), &job_c2).is_ok());
+        assert!(check_join_run_with_limits_for(true, 8, 48, *cq, 1, (clists, corder), &job_d).is_err());
+        let (Job::Run(_, c2_lists, c2_order), Job::Run(dq, d_lists, d_order)) = (&job_c2, &job_d) else {
+            unreachable!()
+        };
+        assert!(check_join_run_with_limits_for(true, 8, 48, *cq, 1, (c2_lists, c2_order), &job_c).is_ok());
+        assert!(check_join_run_with_limits_for(true, 8, 48, *dq, 1, (d_lists, d_order), &job_c).is_err());
     }
 }

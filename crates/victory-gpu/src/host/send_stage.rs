@@ -74,6 +74,7 @@ pub(super) fn on() -> bool {
 pub(super) struct PreSync {
     pub(super) up_wait: Option<(windows::Win32::Graphics::Direct3D12::ID3D12Fence, u64)>,
     pub(super) sync: Option<ID3D12CommandList>,
+    pub(super) extra: Vec<ID3D12CommandList>,
     pub(super) sent_as: u64,
 }
 
@@ -101,6 +102,8 @@ pub(super) struct Job {
     /// The textures made since the last submission, whose waiting slots are
     /// made before the lists run (`crate::descriptor::take_made_late`).
     pub(super) made: Vec<usize>,
+    /// Whether deferred prelude lists belong to the `COMPUTE` command list pool.
+    pub(super) compute: bool,
     /// Deferred prelude recordings `(index_in_lists, plan)` recorded on
     /// `victory-send` in parallel with `heaps` before `ExecuteCommandLists`.
     pub(super) preludes: Vec<(usize, super::PreludePlan)>,
@@ -279,6 +282,7 @@ fn send(host: &super::Host, job: Job) {
         heaps,
         heaps_on,
         made,
+        compute,
         preludes,
         mut lists,
         cuts,
@@ -304,9 +308,16 @@ fn send(host: &super::Host, job: Job) {
                 let _ = unsafe { fence.SetEventOnCompletion(val, windows::Win32::Foundation::HANDLE::default()) };
             }
         }
-        if let Some(sync) = pre.sync {
-            // SAFETY: closed sync list; live buffers held by the flight's CardPlan.
-            unsafe { host.queue.ExecuteCommandLists(&[Some(sync)]) };
+        if !pre.extra.is_empty() || pre.sync.is_some() {
+            let mut batch: Vec<Option<ID3D12CommandList>> = Vec::with_capacity(pre.extra.len() + 1);
+            if let Some(sync) = pre.sync {
+                batch.push(Some(sync));
+            }
+            for cmd in pre.extra {
+                batch.push(Some(cmd));
+            }
+            // SAFETY: closed sync / pre-transition lists; live buffers/textures held by the flight.
+            unsafe { host.queue.ExecuteCommandLists(&batch) };
         }
         if pre.sent_as > 0 {
             *order = (*order).max(pre.sent_as);
@@ -327,7 +338,7 @@ fn send(host: &super::Host, job: Job) {
         let _rec = crate::timeline::span("send stage: recording preludes");
         let mut kept = Vec::new();
         for (idx, plan) in preludes {
-            lists[idx] = Some(plan.record_pooled(host, submission, &mut |r| kept.push(r.clone())));
+            lists[idx] = Some(plan.record_pooled(host, compute, submission, &mut |r| kept.push(r.clone())));
         }
         if !kept.is_empty() {
             PRELUDE_KEPT.lock().unwrap_or_else(|e| e.into_inner()).0.push_back((submission, kept));

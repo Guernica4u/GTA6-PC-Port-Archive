@@ -97,8 +97,12 @@ impl Front {
 
     /// Begins a recording, with `pipeline` bound.
     pub(super) fn begin(&mut self, kind: u32, pipeline: This) {
+        self.begin_with_async(kind, pipeline, crate::queues::enabled());
+    }
+
+    fn begin_with_async(&mut self, kind: u32, pipeline: This, async_enabled: bool) {
         self.leave();
-        self.recording = Some(Arc::new(Recording::new(kind)));
+        self.recording = Some(Arc::new(Recording::new_with_async(kind, async_enabled)));
         self.closed = false;
         self.submitted = false;
         self.put(RESET, &[pipeline as u64]);
@@ -108,6 +112,13 @@ impl Front {
     fn put(&mut self, op: u64, args: &[u64]) {
         if self.closed || self.recording.is_none() {
             return;
+        }
+        if let Some(recording) = &self.recording
+            && recording.compute_legal.load(Relaxed)
+            && op_requires_direct(op, args)
+            && recording.compute_legal.swap(false, AcqRel)
+        {
+            crate::queues::fallback();
         }
         self.words.push(op | (args.len() as u64) << 16);
         self.words.extend_from_slice(args);
@@ -120,6 +131,13 @@ impl Front {
     fn put_with(&mut self, op: u64, args: &[u64], blobs: &[&[u8]]) {
         if self.closed || self.recording.is_none() {
             return;
+        }
+        if let Some(recording) = &self.recording
+            && recording.compute_legal.load(Relaxed)
+            && op_requires_direct(op, args)
+            && recording.compute_legal.swap(false, AcqRel)
+        {
+            crate::queues::fallback();
         }
         let at = self.words.len();
         self.words.push(0);
@@ -752,6 +770,12 @@ pub(crate) struct Recording {
     /// Set once `Front::close` has appended `CLOSE` and no further ops (in
     /// particular `EXTERNAL` ops) can arrive on this recording.
     front_closed: AtomicBool,
+    /// Whether the dedicated async compute queue was enabled when this
+    /// recording started (`crate::queues::enabled()`, parameterized for tests).
+    async_enabled: bool,
+    /// Whether this recording (`kind == 2`) has stayed compute-queue legal so
+    /// far (no graphics-only ops or states).
+    compute_legal: AtomicBool,
 }
 
 /// Since the last line, of the recordings translated to their end: the one
@@ -852,7 +876,12 @@ struct Inner {
 }
 
 impl Recording {
+    #[cfg(test)]
     fn new(kind: u32) -> Self {
+        Self::new_with_async(kind, crate::queues::enabled())
+    }
+
+    fn new_with_async(kind: u32, async_enabled: bool) -> Self {
         Recording {
             kind,
             inner: Mutex::default(),
@@ -880,6 +909,8 @@ impl Recording {
             prep_claimed: AtomicBool::new(false),
             has_external: AtomicBool::new(false),
             front_closed: AtomicBool::new(false),
+            async_enabled,
+            compute_legal: AtomicBool::new(kind == 2 && async_enabled),
         }
     }
 
@@ -1012,11 +1043,11 @@ impl Recording {
             SPLITS[3].fetch_add(1, Relaxed);
             return;
         };
-        let child = Arc::new(Recording::new(self.kind));
+        let child = Arc::new(Recording::new_with_async(self.kind, self.async_enabled));
         let _ = child.parent.set(Arc::downgrade(self));
         child.base.store(at, Relaxed);
         child.part.store(part + 1, Relaxed);
-        let back = back_list(self.kind);
+        let back = back_list_for(self.kind, false);
         held(&child.inner).back = back as usize;
         let mut records = Box::default();
         if !super::begin_split(back, &shadow, &mut records) {
@@ -1146,7 +1177,8 @@ impl Recording {
                     return;
                 };
                 if inner.back == 0 {
-                    inner.back = back_list(self.kind) as usize;
+                    let allow_compute = self.kind == 2 && self.compute_legal.load(Acquire) && self.async_enabled;
+                    inner.back = back_list_for(self.kind, allow_compute) as usize;
                 }
                 (chunk, inner.back as This, seq, left)
             };
@@ -1175,6 +1207,13 @@ impl Recording {
             STATS[1].fetch_add(us, Relaxed);
             self.busy.fetch_add(us, Relaxed);
             self.calls.fetch_add(calls, Relaxed);
+            #[cfg(windows)]
+            if self.compute_legal.load(Relaxed)
+                && super::host_list(back).is_some_and(|h| !h.is_compute())
+                && self.compute_legal.swap(false, AcqRel)
+            {
+                crate::queues::fallback();
+            }
             let mut inner = held(&self.inner);
             inner.kept.push(chunk);
             if closed {
@@ -1289,13 +1328,53 @@ fn give_back(streams: Vec<Vec<u64>>) {
 }
 
 /// A list of ours, closed (no host command allocator until its first `reset`).
-fn back_list(kind: u32) -> This {
+fn back_list_for(kind: u32, allow_compute: bool) -> This {
     if let Some(back) = held(&BACKS).pop() {
         // SAFETY: a list of ours nobody uses.
-        unsafe { (*(back as *mut List)).kind = kind };
+        unsafe {
+            let l = &mut *(back as *mut List);
+            l.kind = kind;
+            l.allow_compute = allow_compute;
+        }
         return back as This;
     }
-    Box::into_raw(super::boxed_lazy(kind)).cast_const().cast()
+    let mut boxed = super::boxed_lazy(kind);
+    boxed.allow_compute = allow_compute;
+    Box::into_raw(boxed).cast_const().cast()
+}
+
+fn op_requires_direct(op: u64, args: &[u64]) -> bool {
+    if op == Plain::EXECUTE_INDIRECT as u64 {
+        let sig = args.first().copied().unwrap_or(0) as This;
+        return crate::signature::layout(sig)
+            .is_none_or(|(_, entries)| !matches!(entries, [[kind, ..]] if *kind == 2 || *kind == 105));
+    }
+    matches!(
+        op,
+        VIEWPORTS
+            | SCISSORS
+            | BLEND_FACTOR
+            | GRAPHICS_CONSTANTS
+            | INDEX_BUFFER
+            | VERTEX_BUFFERS
+            | TARGETS
+            | CLEAR_RTV
+            | CLEAR_DSV
+    ) || matches!(
+        op,
+        o if o == Plain::TOPOLOGY as u64
+            || o == Plain::STENCIL_REF as u64
+            || o == Plain::DEPTH_BOUNDS as u64
+            || o == Plain::GRAPHICS_TABLE as u64
+            || o == Plain::GRAPHICS_CONSTANT as u64
+            || o == Plain::GRAPHICS_VIEW as u64
+            || o == Plain::DRAW as u64
+            || o == Plain::DRAW_INDEXED as u64
+            || o == Plain::DISPATCH_MESH as u64
+            || o == Plain::DISPATCH_MESH_X as u64
+            || o == Plain::RESOLVE as u64
+            || o == Plain::SAMPLE_MASK as u64
+    )
 }
 
 /// The fewest translating threads there are, even on a machine that cannot
@@ -1914,6 +1993,7 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool,
     #[cfg(windows)]
     let mut state_hold = super::StateHold::acquire(list);
     while i < stream.len() {
+        let op_start = i;
         let (op, len) = (stream[i] & 0xffff, (stream[i] >> 16) as usize);
         let w = &stream[i + 1..i + 1 + len];
         i += 1 + len;
@@ -1936,6 +2016,11 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool,
             // (A recording let go of drops it unrun.)
             if !skip {
                 super::run_external(list, work);
+                if super::host_list(list).is_some_and(|h| h.is_compute() && !h.is_compute_legal()) {
+                    drop(state_hold.take());
+                    super::fallback_to_direct(list);
+                    state_hold = super::StateHold::acquire(list);
+                }
             }
             continue;
         }
@@ -1948,6 +2033,13 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool,
         if run_plain(op, list, w) {
             if let Some(t0) = work_t0 {
                 work_ns = work_ns.wrapping_add(t0.elapsed().as_nanos() as u64);
+            }
+            #[cfg(windows)]
+            if super::host_list(list).is_some_and(|h| h.is_compute() && !h.is_compute_legal()) {
+                drop(state_hold.take());
+                super::fallback_to_direct(list);
+                state_hold = super::StateHold::acquire(list);
+                i = op_start;
             }
             continue;
         }
@@ -1968,6 +2060,10 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool,
                 #[cfg(windows)]
                 drop(state_hold.take());
                 super::close(list);
+                #[cfg(windows)]
+                if super::host_list(list).is_some_and(|h| h.is_compute() && !h.is_compute_legal()) {
+                    super::fallback_close_to_direct(list);
+                }
                 closed = true;
             }
             BARRIER => {
@@ -2042,6 +2138,17 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool,
         }
         if let Some(t0) = work_t0 {
             work_ns = work_ns.wrapping_add(t0.elapsed().as_nanos() as u64);
+        }
+        #[cfg(windows)]
+        if op != CLOSE
+            && op != RESET
+            && super::host_list(list).is_some_and(|h| h.is_compute() && !h.is_compute_legal())
+        {
+            drop(state_hold.take());
+            super::fallback_to_direct(list);
+            state_hold = super::StateHold::acquire(list);
+            i = op_start;
+            continue;
         }
     }
     (calls, closed, work, work_ns)
@@ -2385,5 +2492,127 @@ mod tests {
         assert_eq!(split_keep(10, 0, 8), 4);
         assert_eq!(split_keep(6, 0, 8), 3);
         assert_eq!(split_keep(4, 0, 8), 2);
+    }
+
+    #[test]
+    fn compute_recording_stays_compute_and_mid_translation_fallback_preserves_uploads() {
+        use std::sync::atomic::AtomicUsize;
+
+        // Default / async-disabled compute list must stay off the async compute queue.
+        let mut f_off = Front::default();
+        f_off.begin_with_async(2, std::ptr::null(), false);
+        assert!(!f_off.recording.as_ref().unwrap().compute_legal.load(Acquire));
+        f_off.recording = None;
+        if std::env::var_os("VICTORY_ASYNC_COMPUTE_QUEUE").as_deref() != Some(std::ffi::OsStr::new("1")) {
+            let rec_default = Recording::new(2);
+            assert!(!rec_default.compute_legal.load(Acquire));
+        }
+
+        let mut f = Front::default();
+        f.begin_with_async(2, std::ptr::null(), true);
+        let rec = f.recording.clone().unwrap();
+        assert!(rec.compute_legal.load(Acquire));
+        f.put_with(COMPUTE_CONSTANTS, &[0, 1], &[bytes_of([42u32].as_ptr(), 1)]);
+        f.put(Plain::DISPATCH as u64, &[1, 1, 1]);
+        assert!(rec.compute_legal.load(Acquire), "compute ops keep recording on COMPUTE");
+        f.put(Plain::DRAW as u64, &[3, 1, 0, 0]);
+        assert!(!rec.compute_legal.load(Acquire), "draw flips compute_legal to false");
+        f.recording = None;
+
+        // Mid-translation fallback (`fallback_to_direct`) when compute list hits
+        // a runtime compute-illegal operation during `run`: closes and preserves
+        // the `COMPUTE` host list in `earlier`, opens a fresh `DIRECT` host list
+        // for subsequent commands, runs `EXTERNAL` / `UPLOAD` strictly once,
+        // and preserves uploads past `RESET`.
+        #[cfg(windows)]
+        if crate::host::host().is_some() {
+            let Some(block) = crate::upload::Upload::new(64) else { return };
+            let ext_calls = Arc::new(AtomicUsize::new(0));
+            let ext_calls_cb = ext_calls.clone();
+            let rec2 = Arc::new(Recording::new_with_async(2, true));
+            let mut f2 = Front::default();
+            f2.recording = Some(rec2.clone());
+            f2.put(RESET, &[0]);
+            f2.put(UPLOAD, &[Box::into_raw(Box::new(block)) as u64]);
+            let ext: super::External = Box::new(move |h| {
+                ext_calls_cb.fetch_add(1, Relaxed);
+                assert!(h.is_compute(), "first pass starts on COMPUTE");
+                h.mark_compute_illegal();
+                false
+            });
+            f2.put(EXTERNAL, &[Box::into_raw(Box::new(ext)) as u64]);
+            f2.put(CLOSE, &[]);
+            let words = std::mem::take(&mut f2.words);
+            f2.recording = None;
+            {
+                let mut inner = held(&rec2.inner);
+                inner.chunks.push_back(words);
+                inner.scheduled = true;
+            }
+            rec2.run();
+
+            assert!(!rec2.compute_legal.load(Acquire), "fallback marked compute_legal false");
+            assert_eq!(ext_calls.load(Relaxed), 1, "EXTERNAL must run only once during fallback");
+            let inner = held(&rec2.inner);
+            assert!(inner.closed);
+            let back = inner.back as This;
+            assert!(!back.is_null());
+            let back_host = super::super::host_list(back).expect("fallback host list attached");
+            assert!(!back_host.is_compute(), "switched onto DIRECT host list");
+            // SAFETY: `back` is closed and owned solely by `rec2` in this test.
+            let (uploads_len, earlier_compute) = unsafe {
+                let list_ref = &*back.cast::<super::super::List>();
+                let ulen = list_ref.uploads.lock().unwrap_or_else(|e| e.into_inner()).len();
+                let ec: Vec<bool> = list_ref.earlier.iter().map(|p| p.host.is_compute()).collect();
+                (ulen, ec)
+            };
+            assert_eq!(earlier_compute, vec![true], "prior COMPUTE work preserved in earlier");
+            assert_eq!(uploads_len, 1, "uploads preserved past RESET and fallback");
+            drop(inner);
+
+            // Second case: `EXTERNAL` runs cleanly before a later graphics op triggers
+            // fallback -> `EXTERNAL` runs once on COMPUTE (`earlier`), and the failing
+            // op re-executes on the new DIRECT list!
+            let ext2_calls = Arc::new(AtomicUsize::new(0));
+            let ext2_cb = ext2_calls.clone();
+            let saw_topology_direct = Arc::new(AtomicBool::new(false));
+            let rec3 = Arc::new(Recording::new_with_async(2, true));
+            let mut f3 = Front::default();
+            f3.recording = Some(rec3.clone());
+            f3.put(RESET, &[0]);
+            let ext2: super::External = Box::new(move |h| {
+                ext2_cb.fetch_add(1, Relaxed);
+                assert!(h.is_compute(), "pre-fallback EXTERNAL runs on COMPUTE");
+                false
+            });
+            f3.put(EXTERNAL, &[Box::into_raw(Box::new(ext2)) as u64]);
+            // Bypass `op_requires_direct` (`Front::put`) by writing raw word to simulate
+            // a runtime fallback after prior EXTERNAL work.
+            f3.words.push((Plain::TOPOLOGY as u64) | (1u64 << 16));
+            f3.words.push(4);
+            f3.put(CLOSE, &[]);
+            let words3 = std::mem::take(&mut f3.words);
+            f3.recording = None;
+            {
+                let mut inner = held(&rec3.inner);
+                inner.chunks.push_back(words3);
+                inner.scheduled = true;
+            }
+            rec3.run();
+            assert_eq!(ext2_calls.load(Relaxed), 1, "EXTERNAL before fallback must execute once, never dropped");
+            let inner3 = held(&rec3.inner);
+            let back3 = inner3.back as This;
+            assert!(!super::super::host_list(back3).unwrap().is_compute());
+            // SAFETY: `back3` is closed and owned solely by `rec3` in this test.
+            unsafe {
+                let list_ref = &*back3.cast::<super::super::List>();
+                assert_eq!(list_ref.earlier.len(), 1);
+                assert!(list_ref.earlier[0].host.is_compute());
+                let st = list_ref.state.lock().unwrap_or_else(|e| e.into_inner());
+                saw_topology_direct.store(st.title_digest()[0] != 0, Relaxed);
+            }
+            assert!(saw_topology_direct.load(Relaxed), "failing op re-executed cleanly on DIRECT list");
+            drop(inner3);
+        }
     }
 }

@@ -253,6 +253,7 @@ pub(crate) struct Rec {
     list1: Option<ID3D12GraphicsCommandList1>,
     list6: Option<ID3D12GraphicsCommandList6>,
     list7: Option<ID3D12GraphicsCommandList7>,
+    compute: bool,
     any: AtomicBool,
     held: Mutex<Held>,
 }
@@ -278,7 +279,12 @@ fn enhanced_barriers_supported() -> bool {
 }
 
 impl Rec {
+    #[allow(dead_code)]
     pub(crate) fn new(list: ID3D12GraphicsCommandList) -> Self {
+        Self::new_with(list, false)
+    }
+
+    pub(crate) fn new_with(list: ID3D12GraphicsCommandList, compute: bool) -> Self {
         let list1 = windows::core::Interface::cast::<ID3D12GraphicsCommandList1>(&list).ok();
         let list6 = windows::core::Interface::cast::<ID3D12GraphicsCommandList6>(&list).ok();
         // The QI succeeds even where the device cannot do enhanced barriers, and the
@@ -288,13 +294,19 @@ impl Rec {
         } else {
             None
         };
-        Self { list, list1, list6, list7, any: AtomicBool::new(false), held: Mutex::new(Held(Vec::new(), None, Vec::new())) }
+        Self { list, list1, list6, list7, compute, any: AtomicBool::new(false), held: Mutex::new(Held(Vec::new(), None, Vec::new())) }
     }
 
     /// Whether this command list supports D3D12 Enhanced Barriers (`ID3D12GraphicsCommandList7`).
     #[inline]
     pub(crate) fn has_enhanced(&self) -> bool {
         self.list7.is_some()
+    }
+
+    /// Whether this command list records onto `D3D12_COMMAND_LIST_TYPE_COMPUTE`.
+    #[inline]
+    pub(crate) fn is_compute(&self) -> bool {
+        self.compute
     }
 
     /// Records `barriers` now, or holds them for the next use of the list.
@@ -462,11 +474,16 @@ impl Rec {
         let Some(list7) = self.list7.as_ref() else {
             return false;
         };
-        let scopes = crate::list::groups::Scopes {
+        let raw_scopes = crate::list::groups::Scopes {
             sync_before: barrier.SyncBefore.0 as u32,
             sync_after: barrier.SyncAfter.0 as u32,
             access_before: barrier.AccessBefore.0 as u32,
             access_after: barrier.AccessAfter.0 as u32,
+        };
+        let scopes = if self.compute {
+            crate::list::groups::for_compute(raw_scopes)
+        } else {
+            raw_scopes
         };
         if on() {
             let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
@@ -504,12 +521,13 @@ impl Rec {
         if self.any.load(Relaxed) {
             self.flush();
         }
+        let sanitized = to_d3d12_global(scopes);
         let group = D3D12_BARRIER_GROUP {
             Type: D3D12_BARRIER_TYPE_GLOBAL,
             NumBarriers: 1,
-            Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: barrier },
+            Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: &sanitized },
         };
-        // SAFETY: the caller's; the barrier outlives the call.
+        // SAFETY: the caller's; `sanitized` outlives the call.
         unsafe { list7.Barrier(&[group]) };
         true
     }
@@ -521,10 +539,22 @@ impl Rec {
     ///
     /// # Safety
     /// An open list; `barrier.pResource` is kept alive until the list finishes.
-    pub(crate) unsafe fn buffer_barrier(&self, barrier: D3D12_BUFFER_BARRIER) -> bool {
+    pub(crate) unsafe fn buffer_barrier(&self, mut barrier: D3D12_BUFFER_BARRIER) -> bool {
         let Some(list7) = self.list7.as_ref() else {
             return false;
         };
+        if self.compute {
+            let scopes = crate::list::groups::for_compute(crate::list::groups::Scopes {
+                sync_before: barrier.SyncBefore.0 as u32,
+                sync_after: barrier.SyncAfter.0 as u32,
+                access_before: barrier.AccessBefore.0 as u32,
+                access_after: barrier.AccessAfter.0 as u32,
+            });
+            barrier.SyncBefore = D3D12_BARRIER_SYNC(scopes.sync_before as i32);
+            barrier.SyncAfter = D3D12_BARRIER_SYNC(scopes.sync_after as i32);
+            barrier.AccessBefore = D3D12_BARRIER_ACCESS(scopes.access_before as i32);
+            barrier.AccessAfter = D3D12_BARRIER_ACCESS(scopes.access_after as i32);
+        }
         if on() {
             let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
             let target_raw = barrier.pResource.as_ref().map(|r| windows::core::Interface::as_raw(r) as usize);
@@ -1034,5 +1064,34 @@ mod tests {
         assert_eq!(merged.sync_after & sync::ALL, 0, "merged sync_after must not widen to sync::ALL");
         assert_ne!(merged.sync_after & sync::COMPUTE_SHADING, 0);
         assert_ne!(merged.sync_after & sync::EXECUTE_INDIRECT, 0);
+    }
+
+    #[test]
+    fn compute_rec_sanitizes_global_barriers() {
+        use crate::list::groups::{Scopes, access, scopes_valid, sync};
+        let Some(host) = crate::host::host() else { return };
+        let Ok(hl) = host.new_list_for(true) else { return };
+        let rec = &hl.list;
+        if rec.list7.is_none() {
+            hl.close();
+            return;
+        }
+        assert!(rec.is_compute());
+        let gfx_global = Scopes {
+            sync_before: sync::ALL_SHADING | sync::INDEX_INPUT,
+            sync_after: sync::PIXEL_SHADING,
+            access_before: access::VERTEX_BUFFER | access::SHADER_RESOURCE,
+            access_after: access::RENDER_TARGET | access::UNORDERED_ACCESS,
+        };
+        let d3d = to_d3d12_global(gfx_global);
+        let expected = crate::list::groups::for_compute(gfx_global);
+        assert!(scopes_valid(&expected));
+        // SAFETY: open compute command list with valid D3D12 global barrier description.
+        assert!(unsafe { rec.global(&d3d) });
+        if on() {
+            assert_eq!(rec.held.lock().unwrap().1, Some(expected));
+        }
+        hl.close();
+        assert_eq!(host.log_messages(), None);
     }
 }

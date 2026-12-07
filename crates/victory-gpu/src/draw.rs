@@ -5759,7 +5759,11 @@ impl State {
         // (Bound for the dispatch by now, in a state of its own, which it goes
         // back to; or not a texture of this list's yet, read through a slot:
         // it begins as what is copied here and goes on as what shaders read.)
-        let shaders = (D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE).0 as u32;
+        let shaders = if list.is_compute() {
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0 as u32
+        } else {
+            (D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE).0 as u32
+        };
         let before = bring(D3D12_RESOURCE_STATE_COPY_SOURCE.0 as u32).unwrap_or(shaders);
         let buffer: &ID3D12Resource = &back;
         for (i, footprint) in footprints.iter().enumerate() {
@@ -5902,7 +5906,11 @@ impl State {
             unsafe { list.list.ResourceBarrier(&[crate::host::transition(texture, state(before), state(wanted))]) };
             Some(before)
         };
-        let shaders = (D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE).0 as u32;
+        let shaders = if list.is_compute() {
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0 as u32
+        } else {
+            (D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE).0 as u32
+        };
         let before = bring(D3D12_RESOURCE_STATE_COPY_SOURCE.0 as u32).unwrap_or(shaders);
         let buffer: &ID3D12Resource = &back;
         for (i, footprint) in footprints.iter().enumerate() {
@@ -7249,6 +7257,10 @@ impl State {
             DISPATCH => p.compute,
             _ => false,
         };
+        if list.is_compute() && kind != DISPATCH {
+            list.mark_compute_illegal();
+            return false;
+        }
         if !matches_kind {
             why(&format!(
                 "pipeline mismatch (compute {}, mesh {}, topology {})",
@@ -8222,11 +8234,12 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) -> bool {
             // The depth target the draw only tests is read in both ways at
             // once: both read states, which its preparation asks for too.
             let (tested, _) = TESTED_DEPTH.get();
+            let base_srv = if list.is_compute() { 0x40 } else { SHADER_RESOURCE };
             let state = if tested != 0 && tested == *resource {
                 TESTED_DEPTH.set((tested, true));
-                DEPTH_READ | SHADER_RESOURCE
+                DEPTH_READ | base_srv
             } else {
-                SHADER_RESOURCE
+                base_srv
             };
             crate::phone_screen::maybe_blit(list, tracked);
             crate::list::ensure_state(list, tracked, state);

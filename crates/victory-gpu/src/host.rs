@@ -35,6 +35,33 @@ pub(crate) fn texture_state(state: u32) -> u32 {
     pc_state(state) & !BUFFER_ONLY
 }
 
+/// Resource states allowed on a `D3D12_COMMAND_LIST_TYPE_COMPUTE` command list.
+const COMPUTE_ALLOWED_STATES: u32 = 0x1 | 0x8 | 0x40 | 0x200 | 0x400 | 0x800 | 0x40_0000;
+
+/// Legacy `D3D12_RESOURCE_STATES` bits forbidden on a `D3D12_COMMAND_LIST_TYPE_COMPUTE`
+/// command list (`INDEX_BUFFER`, `RENDER_TARGET`, `DEPTH_*`, `PIXEL_SHADER_RESOURCE`,
+/// `STREAM_OUT`, `RESOLVE_*`, etc.).
+pub(crate) const COMPUTE_ILLEGAL_STATES: u32 = !COMPUTE_ALLOWED_STATES;
+
+/// Adapts a host resource `state` for a `D3D12_COMMAND_LIST_TYPE_COMPUTE` list:
+/// promotes `PIXEL_SHADER_RESOURCE` (`0x80`) to `NON_PIXEL_SHADER_RESOURCE` (`0x40`),
+/// strips `INDEX_BUFFER` (`0x2`) when combined with other read-only bits, applies
+/// `legal_for`, and returns `None` if graphics-only bits remain.
+pub(crate) fn compute_legal_state(flags: u32, mut state: u32) -> Option<u32> {
+    const PIXEL_SRV: u32 = 0x80;
+    const NON_PIXEL_SRV: u32 = 0x40;
+    const INDEX_BUFFER: u32 = 0x2;
+    const OTHER_COMPUTE_READS: u32 = 0x1 | 0x40 | 0x200 | 0x800;
+    if state & PIXEL_SRV != 0 {
+        state = (state & !PIXEL_SRV) | NON_PIXEL_SRV;
+    }
+    if state & INDEX_BUFFER != 0 && state & OTHER_COMPUTE_READS != 0 {
+        state &= !INDEX_BUFFER;
+    }
+    let legal = legal_for(flags, state);
+    (legal & COMPUTE_ILLEGAL_STATES == 0).then_some(legal)
+}
+
 /// Render target views live only until their command is recorded, so a
 /// ring of host descriptors is enough.
 const RTV_RING: u32 = 1024;
@@ -81,6 +108,8 @@ pub(crate) struct Host {
     fallback_sampler: OnceLock<Option<ID3D12DescriptorHeap>>,
     /// Cached Direct queue timestamp frequency (`ID3D12CommandQueue::GetTimestampFrequency`).
     timestamp_freq: OnceLock<u64>,
+    /// Cached Compute queue timestamp frequency.
+    compute_timestamp_freq: OnceLock<u64>,
     /// Keeps the AMD D3D12 shader-extension interface alive while hardware BVH
     /// pipelines are compiled (`VICTORY_HW_BVH`).
     _amd_ext: Option<victory_shader::emit::host::AmdExtGuard>,
@@ -1612,6 +1641,7 @@ fn create() -> windows::core::Result<Host> {
             fallback_view: OnceLock::new(),
             fallback_sampler: OnceLock::new(),
             timestamp_freq: OnceLock::new(),
+            compute_timestamp_freq: OnceLock::new(),
             _amd_ext: amd_ext,
         };
         // Said at startup, not on the first window or submission that wants
@@ -1636,12 +1666,19 @@ pub(crate) fn dedicated_vram_mb() -> u64 {
 }
 
 impl Host {
-    /// Cached Direct queue timestamp frequency in ticks/second (0 if unavailable).
-    pub(crate) fn timestamp_frequency(&self) -> u64 {
-        *self.timestamp_freq.get_or_init(|| {
-            // SAFETY: plain query on our live Direct command queue.
-            unsafe { self.queue.GetTimestampFrequency() }.unwrap_or(0)
-        })
+    /// Cached timestamp frequency in ticks/second for `queue` (`GRAPHICS` or `COMPUTE`).
+    pub(crate) fn timestamp_frequency_for(&self, queue: usize) -> u64 {
+        if queue == crate::queues::COMPUTE {
+            *self.compute_timestamp_freq.get_or_init(|| {
+                // SAFETY: plain query on our live Compute command queue.
+                unsafe { self.compute_queue.GetTimestampFrequency() }.unwrap_or(0)
+            })
+        } else {
+            *self.timestamp_freq.get_or_init(|| {
+                // SAFETY: plain query on our live Direct command queue.
+                unsafe { self.queue.GetTimestampFrequency() }.unwrap_or(0)
+            })
+        }
     }
 
     /// The driver's version, as the system counts it (0: not known).
@@ -1930,9 +1967,17 @@ pub(crate) struct HostList {
     allocator: ID3D12CommandAllocator,
     /// With barriers held and joined (`rec`).
     pub(crate) list: rec::Rec,
+    /// Whether this list and its allocator are `D3D12_COMMAND_LIST_TYPE_COMPUTE`.
+    compute: bool,
+    /// Set if recording encountered a graphics-only op or resource state while
+    /// `compute` was true so `thin::Recording` can re-translate onto `DIRECT`.
+    compute_illegal: std::sync::atomic::AtomicBool,
     /// Work for submission time, in recorded order. `RwLock` allows `Plan::start`
     /// workers and `card_steps`/`blocked_by` to read concurrently with zero stall.
     deferred: std::sync::RwLock<Deferred>,
+    /// Depth-plane passes deferred from `COMPUTE` `twins_to_depth` when the
+    /// list closes onto a `DIRECT` fallback part.
+    pending_plane_passes: Mutex<Vec<(std::sync::Arc<crate::resource::HostTexture>, std::sync::Arc<crate::resource::Twin>)>>,
     /// Upload memory for data the list's draws make (expanded vertices),
     /// reused after a reset.
     scratch: Mutex<Scratch>,
@@ -2028,6 +2073,20 @@ pub(crate) struct HostList {
     /// With `VICTORY_GPU_TIMINGS=1`: release-safe coalesced GPU timestamp
     /// spans for this list (never allocated when off).
     timings: OnceLock<Option<gpu_timings::ListTimer>>,
+}
+
+impl HostList {
+    pub(crate) fn is_compute(&self) -> bool {
+        self.compute
+    }
+
+    pub(crate) fn mark_compute_illegal(&self) {
+        self.compute_illegal.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn is_compute_legal(&self) -> bool {
+        !self.compute_illegal.load(Ordering::Acquire)
+    }
 }
 
 impl Drop for HostList {
@@ -2407,6 +2466,34 @@ pub(super) struct PreludePlan {
     barriers: Vec<D3D12_RESOURCE_BARRIER>,
 }
 
+/// Records legacy pre-transitions (graphics state -> `COMMON`) onto a pooled
+/// `DIRECT` command list so a subsequent `COMPUTE` queue submission can wait on
+/// them without mentioning graphics-only states on a compute command list.
+pub(super) fn record_pre_transitions_list(
+    host: &Host,
+    submission: u64,
+    pre_transitions: &[D3D12_RESOURCE_BARRIER],
+) -> ID3D12CommandList {
+    let (_allocator, list) = match preludes::take(&host.device, false, submission, FINISHED.load(Ordering::Acquire)) {
+        Ok(pair) => pair,
+        Err(e) => fail(format_args!("no host list for compute pre-transitions ({e})")),
+    };
+    // SAFETY: pooled DIRECT list is freshly reset and open; referenced textures
+    // are kept alive by the flight's `HostList` states/twins.
+    let recorded = unsafe {
+        list.ResourceBarrier(pre_transitions);
+        list.Close()
+    };
+    if let Err(e) = recorded {
+        fail(format_args!("compute pre-transitions list did not record ({e})"));
+    }
+    preludes::recorded(false, submission, list.clone());
+    match list.cast() {
+        Ok(cmd) => cmd,
+        Err(e) => fail(format_args!("compute pre-transitions list did not cast ({e})")),
+    }
+}
+
 // SAFETY: D3D12 resources and barriers (referencing resources kept alive by
 // `syncs`, `uploads`, and the flight's `HostList`s until GPU completion) are
 // free-threaded and recorded exclusively by one thread before submission.
@@ -2444,10 +2531,11 @@ impl PreludePlan {
     pub(super) fn record_pooled(
         &self,
         host: &Host,
+        compute: bool,
         submission: u64,
         keep: &mut impl FnMut(&ID3D12Resource),
     ) -> ID3D12CommandList {
-        let (_allocator, list) = match preludes::take(&host.device, submission, FINISHED.load(Ordering::Acquire)) {
+        let (_allocator, list) = match preludes::take(&host.device, compute, submission, FINISHED.load(Ordering::Acquire)) {
             Ok(pair) => pair,
             Err(e) => fail(format_args!("no host list for a state prelude ({e})")),
         };
@@ -2460,7 +2548,7 @@ impl PreludePlan {
         if let Err(e) = recorded {
             fail(format_args!("a host state prelude did not record ({e})"));
         }
-        preludes::recorded(submission, list.clone());
+        preludes::recorded(compute, submission, list.clone());
         match list.cast() {
             Ok(cmd) => cmd,
             Err(e) => fail(format_args!("a host state prelude did not cast ({e})")),
@@ -2693,8 +2781,8 @@ struct CardWork {
     /// that submissions sent ahead ([`late`]) each have their own.
     sync: Vec<Prelude>,
     /// After them, in the same submission: the compare of the declared
-    /// ranges with their bytes from before. As `sync`.
-    check: Vec<Prelude>,
+    /// ranges with their bytes from before (`[0]` direct, `[1]` compute). As `sync`.
+    check: [Vec<Prelude>; 2],
     /// After it ran: the pieces that differ come down.
     fetch: Prelude,
     root: ID3D12RootSignature,
@@ -2935,9 +3023,11 @@ struct CardPlan {
     /// Active-flight guards acquired by `card_dirty` so R2 early-prep does not
     /// mutate `card.staging` while this submission uploads from it.
     _flight_guards: Vec<crate::shadow::FlightGuard>,
-    /// The lists of ours the plan recorded (whether the compare, the
-    /// list), given back by `Host::card_done`.
-    lists: Vec<(bool, Prelude)>,
+    /// The lists of ours the plan recorded (`0` sync, `1` direct check, `2` compute check),
+    /// given back by `Host::card_done`.
+    lists: Vec<(u8, Prelude)>,
+    /// Shadow pointers (`Arc::as_ptr`) uploaded in `dirty` for this plan.
+    dirty_shadows: Vec<usize>,
     /// With [`relay`]: the number of the send to copies in the card's memory
     /// that the submission ran behind ([`QUEUE_ORDER`]).
     sent_as: u64,
@@ -3757,10 +3847,14 @@ struct Line {
     /// locks).
     landed: Vec<(Vec<crate::list::Detached>, Vec<usize>)>,
     /// With [`relay`]: the bottom-of-pipe writes of the flights being
-    /// landed (taken out of `line`, not done yet), for [`late_met`].
+    /// landed (taken out of `line`, not done yet), for [`late_met_for`].
     in_hand: Vec<(usize, crate::queue::Written, usize)>,
     /// With [`card_steps`]: what the flights being landed write.
     landing: Vec<card_steps::Writer>,
+    /// Pending cross-queue GPU fence barriers (`[GRAPHICS, COMPUTE]` by consumer)
+    /// when a memory-value wait was resolved in-flight by a `Late::Write` from
+    /// the opposite host queue.
+    cross_wait: [u64; 2],
 }
 
 // SAFETY: D3D12 objects (free-threaded) and host lists nothing records
@@ -3777,6 +3871,7 @@ static LINE: Mutex<Line> = Mutex::new(Line {
     landed: Vec::new(),
     in_hand: Vec::new(),
     landing: Vec::new(),
+    cross_wait: [0; 2],
 });
 /// Told when a flight joins [`LINE`] or it is poked.
 static LINE_MOVED: std::sync::Condvar = std::sync::Condvar::new();
@@ -4425,6 +4520,56 @@ fn split<T>(lists: Vec<T>, order: Vec<usize>, cut: usize) -> Result<[Run<T>; 2],
     Ok([(a, x), (b, y)])
 }
 
+/// Calls `run` on each maximal contiguous slice of `lists` sharing `is_compute()`,
+/// passing `is_last = true` only for the final chunk.
+fn for_each_queue_run<'a>(lists: &'a [&'a HostList], mut run: impl FnMut(&'a [&'a HostList], bool)) {
+    let mut from = 0;
+    while from < lists.len() {
+        let compute = lists[from].is_compute();
+        let end = lists[from + 1..]
+            .iter()
+            .position(|l| l.is_compute() != compute)
+            .map_or(lists.len(), |off| from + 1 + off);
+        run(&lists[from..end], end == lists.len());
+        from = end;
+    }
+}
+
+/// Splits `order` at `cut` into two compact `Run`s so each side owns only the
+/// `Detached` handles it references (`Detached` is cloned if referenced on
+/// both sides across a mixed compute/direct queue boundary).
+fn split_queue_boundary(
+    lists: Vec<crate::list::Detached>,
+    order: Vec<usize>,
+    cut: usize,
+) -> [Run<crate::list::Detached>; 2] {
+    match split(lists, order, cut) {
+        Ok(halves) => halves,
+        Err((lists, order)) => {
+            let (first, second) = order.split_at(cut);
+            let compact = |slice: &[usize]| -> Run<crate::list::Detached> {
+                let mut map: Vec<Option<usize>> = vec![None; lists.len()];
+                let mut out_lists = Vec::new();
+                let mut out_order = Vec::with_capacity(slice.len());
+                for &idx in slice {
+                    let mapped = match map[idx] {
+                        Some(pos) => pos,
+                        None => {
+                            let pos = out_lists.len();
+                            out_lists.push(lists[idx].clone());
+                            map[idx] = Some(pos);
+                            pos
+                        }
+                    };
+                    out_order.push(mapped);
+                }
+                (out_lists, out_order)
+            };
+            [compact(first), compact(second)]
+        }
+    }
+}
+
 /// A fence signal on a queue ([`late`]): goes behind the flights in the
 /// air, if there are any, and is set when they are settled. Whether it
 /// did; if not the caller sets the fence now.
@@ -4446,54 +4591,130 @@ pub(crate) fn late_signal(fence: usize, value: u64) -> bool {
     true
 }
 
+/// Determines the host queue (`GRAPHICS` or `COMPUTE`) a run batch will execute on
+/// from its `HostList::is_compute()` flags and title queue `kind` when `async_enabled`
+/// is true, returning `None` if mixed or not yet determined (`title_kind == 2` with no lists).
+pub(crate) fn consumer_queue_with<'a>(
+    async_enabled: bool,
+    title_kind: u32,
+    runs: impl IntoIterator<Item = &'a HostList>,
+) -> Option<usize> {
+    if !async_enabled {
+        return Some(crate::queues::GRAPHICS);
+    }
+    let mut iter = runs.into_iter();
+    let Some(first) = iter.next() else {
+        return (title_kind != 2).then_some(crate::queues::GRAPHICS);
+    };
+    let compute = first.is_compute();
+    iter.all(|h| h.is_compute() == compute).then_some(usize::from(compute))
+}
+
+/// Determines the host queue (`GRAPHICS` or `COMPUTE`) a run batch will execute on
+/// from its `HostList::is_compute()` flags and title queue `kind`, returning `None`
+/// if mixed or not yet determined (`title_kind == 2` with no lists).
+pub(crate) fn consumer_queue_for<'a>(
+    title_kind: u32,
+    runs: impl IntoIterator<Item = &'a HostList>,
+) -> Option<usize> {
+    consumer_queue_with(crate::queues::enabled(), title_kind, runs)
+}
+
 /// A queue stands at `wait`, which memory does not meet now ([`late`]):
-/// whether it is met once the flights in the air have run. A flight's
-/// bottom-of-pipe write of a value that meets it says yes without a wait
-/// for the card: the part behind the wait goes to the card behind that
-/// flight, which is the order the wait asks for. If the flights may write
-/// the value in a way not known here (shaders, a timestamp, another
-/// width), they are settled and memory is asked again.
-pub(crate) fn late_met(wait: &crate::list::ValueWait) -> bool {
-    if let Some(met) = late_met_known(wait) {
+/// whether it is met once the flights in the air have run. Scoped to an
+/// explicit consumer host queue (`Some(GRAPHICS)`, `Some(COMPUTE)`, or `None`
+/// when unknown/mixed); when satisfied by an in-flight `Late::Write` from a
+/// flight on the opposite host queue, records the producing fence in
+/// `Line::cross_wait` so the consumer synchronizes on GPU before executing.
+pub(crate) fn late_met_for(wait: &crate::list::ValueWait, consumer: Option<usize>) -> bool {
+    if let Some(met) = late_met_known_for(wait, consumer) {
         return met;
     }
     settle_now(WHY_VALUE);
     wait.met()
 }
 
-/// [`late_met`] without a wait for the card; `None`: it has to be waited for.
-pub(crate) fn late_met_known(wait: &crate::list::ValueWait) -> Option<bool> {
+fn late_met_source_locked(
+    line: &Line,
+    wait: &crate::list::ValueWait,
+) -> Option<(bool, Option<(usize, u64)>)> {
     let (address, bytes) = wait.place();
-    {
-        let line = line();
-        if line.line.is_empty() && line.in_hand.is_empty() {
-            return Some(false);
+    if line.line.is_empty() && line.in_hand.is_empty() {
+        return Some((false, None));
+    }
+    let mut unsure = touches(&line.written, address, address + bytes);
+    // (With the relay: first the writes of flights being landed.)
+    for (at, what, n) in &line.in_hand {
+        if *at >= address + bytes || address >= *at + *n {
+            continue;
         }
-        let mut unsure = touches(&line.written, address, address + bytes);
-        // (With the relay: first the writes of flights being landed.)
-        let writes = line.in_hand.iter().map(|(at, what, n)| (at, what, n)).chain(line.line.iter().filter_map(|item| match item {
-            Late::Write(at, what, n) => Some((at, what, n)),
-            _ => None,
-        }));
-        for (at, what, n) in writes {
-            if *at >= address + bytes || address >= *at + *n {
-                continue;
-            }
-            match what {
-                crate::queue::Written::Value(v) if *at == address && *n >= bytes => {
-                    if wait.holds_for(*v) {
-                        LATE_STATS[13].fetch_add(1, Ordering::Relaxed);
-                        return Some(true);
-                    }
+        match what {
+            crate::queue::Written::Value(v) if *at == address && *n >= bytes => {
+                if wait.holds_for(*v) {
+                    LATE_STATS[13].fetch_add(1, Ordering::Relaxed);
+                    return Some((true, None));
                 }
-                _ => unsure = true,
             }
-        }
-        if !unsure {
-            return Some(false);
+            _ => unsure = true,
         }
     }
+    let mut owner: Option<(usize, u64)> = None;
+    for item in &line.line {
+        match item {
+            Late::Run(f) => owner = Some((f.queue, f.fence)),
+            Late::Write(at, what, n) => {
+                if *at >= address + bytes || address >= *at + *n {
+                    continue;
+                }
+                match what {
+                    crate::queue::Written::Value(v) if *at == address && *n >= bytes => {
+                        if wait.holds_for(*v) {
+                            LATE_STATS[13].fetch_add(1, Ordering::Relaxed);
+                            return Some((true, owner));
+                        }
+                    }
+                    _ => unsure = true,
+                }
+            }
+            Late::Signal(..) => {}
+        }
+    }
+    if !unsure {
+        return Some((false, None));
+    }
     None
+}
+
+fn note_cross_wait_with(
+    async_enabled: bool,
+    cross_wait: &mut [u64; 2],
+    prod_q: usize,
+    prod_fence: u64,
+    consumer: Option<usize>,
+) {
+    if !async_enabled {
+        return;
+    }
+    let target = match consumer {
+        Some(c) if c == prod_q => return,
+        Some(c) => c,
+        None => crate::queues::other(prod_q),
+    };
+    cross_wait[target] = cross_wait[target].max(prod_fence);
+}
+
+fn note_cross_wait(cross_wait: &mut [u64; 2], prod_q: usize, prod_fence: u64, consumer: Option<usize>) {
+    note_cross_wait_with(crate::queues::enabled(), cross_wait, prod_q, prod_fence, consumer);
+}
+
+/// [`late_met_for`] without a wait for the card; `None`: it has to be waited for.
+pub(crate) fn late_met_known_for(wait: &crate::list::ValueWait, consumer: Option<usize>) -> Option<bool> {
+    let mut line = line();
+    let (met, owner) = late_met_source_locked(&line, wait)?;
+    if met && let Some((prod_q, prod_fence)) = owner {
+        note_cross_wait(&mut line.cross_wait, prod_q, prod_fence, consumer);
+    }
+    Some(met)
 }
 
 /// Settles the flights in the air, if any ([`Host::settle`]), for reason
@@ -5139,6 +5360,274 @@ mod late_tests {
         }
         assert!(!touches(&[], 0, usize::MAX));
     }
+
+    #[test]
+    fn flight_touch_conflicts_respect_shared_textures_and_ranges() {
+        use super::FlightTouch;
+        let a = FlightTouch {
+            textures: vec![(100, true)],
+            reads: vec![(1, 0, 64)],
+            writes: vec![(2, 0, 64)],
+            has_uploads: true,
+            has_sync: false,
+        };
+        let disjoint = FlightTouch {
+            textures: vec![(200, true)],
+            reads: vec![(1, 0, 64)],
+            writes: vec![(2, 64, 128)],
+            has_uploads: false,
+            has_sync: false,
+        };
+        assert!(!a.conflicts(&disjoint));
+
+        let shared_read_only = FlightTouch {
+            textures: vec![(100, false)],
+            reads: Vec::new(),
+            writes: Vec::new(),
+            has_uploads: false,
+            has_sync: false,
+        };
+        let other_read_only = FlightTouch {
+            textures: vec![(100, false)],
+            reads: Vec::new(),
+            writes: Vec::new(),
+            has_uploads: false,
+            has_sync: false,
+        };
+        assert!(!shared_read_only.conflicts(&other_read_only));
+        assert!(a.conflicts(&shared_read_only));
+
+        let overlapping_write = FlightTouch {
+            textures: Vec::new(),
+            reads: vec![(2, 32, 96)],
+            writes: Vec::new(),
+            has_uploads: false,
+            has_sync: false,
+        };
+        assert!(a.conflicts(&overlapping_write));
+    }
+
+    #[test]
+    fn split_queue_boundary_splits_heterogeneous_and_duplicate_runs() {
+        let Some(host) = super::host() else { return };
+        let (Ok(c0), Ok(d1)) = (host.new_list_for(true), host.new_list_for(false)) else {
+            return;
+        };
+        let detached = vec![
+            crate::list::Detached::new_for_test(c0),
+            crate::list::Detached::new_for_test(d1),
+        ];
+        // Duplicate list index 0 (`COMPUTE`) straddling index 1 (`DIRECT`): `[0, 1, 0]`.
+        let order = vec![0usize, 1, 0];
+        let [(first_lists, first_order), (rest_lists, rest_order)] =
+            super::split_queue_boundary(detached, order, 1);
+        assert_eq!(first_lists.len(), 1);
+        assert_eq!(first_order, vec![0]);
+        assert!(first_lists[0].host().is_compute());
+        assert_eq!(rest_lists.len(), 2);
+        assert_eq!(rest_order, vec![0, 1]);
+        assert!(!rest_lists[0].host().is_compute());
+        assert!(rest_lists[1].host().is_compute());
+
+        let (Ok(c_extra), Ok(d_extra)) = (host.new_list_for(true), host.new_list_for(false)) else {
+            drop((first_lists, rest_lists));
+            return;
+        };
+        // Normal disjoint split at `cut = 1`.
+        let detached2 = vec![
+            crate::list::Detached::new_for_test(c_extra),
+            crate::list::Detached::new_for_test(d_extra),
+        ];
+        let [(a_lists, a_order), (b_lists, b_order)] =
+            super::split_queue_boundary(detached2, vec![0, 1], 1);
+        assert_eq!(a_order, vec![0]);
+        assert_eq!(b_order, vec![0]);
+        assert!(a_lists[0].host().is_compute());
+        assert!(!b_lists[0].host().is_compute());
+        drop((first_lists, rest_lists, a_lists, b_lists));
+    }
+
+    #[test]
+    fn late_met_known_for_records_cross_queue_fence_only_across_queues() {
+        let Some(host) = super::host() else { return };
+        let Ok(gfx_list) = host.new_list_for(false) else { return };
+        let val = Box::new(0u64);
+        let addr = std::ptr::from_ref(&*val) as usize;
+        let wait = crate::list::ValueWait::for_test(addr as u64, 99);
+
+        let mut test_line = super::Line {
+            line: vec![
+                super::Late::Run(super::Flight {
+                    number: 1,
+                    queue: crate::queues::GRAPHICS,
+                    fence: 42,
+                    touch: None,
+                    lists: vec![crate::list::Detached::new_for_test(gfx_list)],
+                    order: vec![0],
+                    card: None,
+                    back: Vec::new(),
+                    own: None,
+                    texture_back_ranges: Vec::new(),
+                    _flight_guards: Vec::new(),
+                }),
+                super::Late::Write(addr, crate::queue::Written::Value(99), 8),
+            ],
+            written: Vec::new(),
+            lists: 1,
+            target: [42, 0],
+            settling: false,
+            poke: false,
+            landed: Vec::new(),
+            in_hand: Vec::new(),
+            landing: Vec::new(),
+            cross_wait: [0; 2],
+        };
+        let got = super::late_met_source_locked(&test_line, &wait);
+        assert_eq!(got, Some((true, Some((crate::queues::GRAPHICS, 42)))));
+        if let (Ok(c_host), Ok(d_host)) = (host.new_list_for(true), host.new_list_for(false)) {
+            // Single-queue mode collapses all kinds/lists to `GRAPHICS` and records no cross-wait.
+            assert_eq!(super::consumer_queue_with(false, 2, [&c_host]), Some(crate::queues::GRAPHICS));
+            super::note_cross_wait_with(false, &mut test_line.cross_wait, crate::queues::GRAPHICS, 42, Some(crate::queues::COMPUTE));
+            assert_eq!(test_line.cross_wait, [0, 0]);
+
+            // With async compute enabled: title `kind == 2` that fell back to DIRECT resolves to `GRAPHICS`, never `COMPUTE`.
+            assert_eq!(super::consumer_queue_with(true, 2, [&d_host]), Some(crate::queues::GRAPHICS));
+            assert_eq!(super::consumer_queue_with(true, 2, [&c_host]), Some(crate::queues::COMPUTE));
+            assert_eq!(super::consumer_queue_with(true, 2, [&c_host, &d_host]), None);
+            assert_eq!(super::consumer_queue_with(true, 2, std::iter::empty()), None);
+            assert_eq!(super::consumer_queue_with(true, 0, std::iter::empty()), Some(crate::queues::GRAPHICS));
+
+            // `COMPUTE` producer -> `kind == 2` DIRECT fallback (`GRAPHICS` consumer) sets `cross_wait[GRAPHICS]`.
+            super::note_cross_wait_with(
+                true,
+                &mut test_line.cross_wait,
+                crate::queues::COMPUTE,
+                55,
+                super::consumer_queue_with(true, 2, [&d_host]),
+            );
+            assert_eq!(test_line.cross_wait, [55, 0]);
+            // Same-queue wait (`GRAPHICS` -> `GRAPHICS`) leaves `cross_wait` untouched.
+            super::note_cross_wait_with(true, &mut test_line.cross_wait, crate::queues::GRAPHICS, 99, Some(crate::queues::GRAPHICS));
+            assert_eq!(test_line.cross_wait, [55, 0]);
+            // Cross-queue wait (`GRAPHICS` -> `COMPUTE`) sets `cross_wait[COMPUTE]`.
+            super::note_cross_wait_with(true, &mut test_line.cross_wait, crate::queues::GRAPHICS, 42, Some(crate::queues::COMPUTE));
+            assert_eq!(test_line.cross_wait, [55, 42]);
+            // Unknown consumer (`None`) conservatively protects `other(prod_q)`.
+            super::note_cross_wait_with(true, &mut test_line.cross_wait, crate::queues::COMPUTE, 88, None);
+            assert_eq!(test_line.cross_wait, [88, 42]);
+        }
+        test_line.line.clear();
+        drop(test_line);
+    }
+
+    #[test]
+    fn compute_queue_pre_transitions_and_cross_queue_sync_run_without_debug_errors() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
+        use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
+        use windows::core::Interface;
+
+        let Some(host) = super::host() else { return };
+        let compute_list = match host.new_list_for(true) {
+            Ok(l) => l,
+            Err(_) => return,
+        };
+        assert!(compute_list.is_compute());
+        assert!(compute_list.is_compute_legal());
+
+        // SAFETY: self-contained committed texture, lists, and fence waited on before drop.
+        unsafe {
+            let before_msgs = host.messages.as_ref().map_or(0, |q| q.GetNumStoredMessages());
+            let mut tex: Option<ID3D12Resource> = None;
+            host.device
+                .CreateCommittedResource(
+                    &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                    D3D12_HEAP_FLAG_NONE,
+                    &D3D12_RESOURCE_DESC {
+                        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                        Width: 64,
+                        Height: 64,
+                        DepthOrArraySize: 1,
+                        MipLevels: 1,
+                        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                        Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET
+                            | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                        ..Default::default()
+                    },
+                    D3D12_RESOURCE_STATE_RENDER_TARGET,
+                    None,
+                    &mut tex,
+                )
+                .unwrap();
+            let tex = tex.unwrap();
+
+            assert_eq!(compute_list.legal_state_for(&tex, 0x40 | 0x80), Some(0x40));
+            let illegal_probe = host.new_list_for(true).unwrap();
+            assert_eq!(illegal_probe.legal_state_for(&tex, 0x4), None);
+            assert!(!illegal_probe.is_compute_legal());
+            illegal_probe.close();
+
+            let pre_barriers = [super::transition(
+                &tex,
+                D3D12_RESOURCE_STATE_RENDER_TARGET,
+                D3D12_RESOURCE_STATE_COMMON,
+            )];
+            let pre_cmd = super::record_pre_transitions_list(host, 100, &pre_barriers);
+            host.queue.ExecuteCommandLists(&[Some(pre_cmd)]);
+            let fence: ID3D12Fence = host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            host.queue.Signal(&fence, 1).unwrap();
+            host.compute_queue.Wait(&fence, 1).unwrap();
+
+            compute_list.list.barriers(&[super::transition(
+                &tex,
+                D3D12_RESOURCE_STATE_COMMON,
+                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+            )]);
+            compute_list.list.barriers(&[super::transition(
+                &tex,
+                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            )]);
+            compute_list.list.barriers(&[super::transition(
+                &tex,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_COMMON,
+            )]);
+            compute_list.close();
+            let cmd: ID3D12CommandList = compute_list.list.cast().unwrap();
+            host.compute_queue.ExecuteCommandLists(&[Some(cmd)]);
+            let event = CreateEventW(None, false, false, None).unwrap();
+            host.compute_queue.Signal(&fence, 2).unwrap();
+            fence.SetEventOnCompletion(2, event).unwrap();
+            WaitForSingleObject(event, INFINITE);
+            assert!(host.device.GetDeviceRemovedReason().is_ok());
+
+            if let Some(q) = host.messages.as_ref() {
+                let total = q.GetNumStoredMessages();
+                let mut errors = Vec::new();
+                for i in before_msgs..total {
+                    let mut len = 0usize;
+                    let _ = q.GetMessage(i, None, &mut len);
+                    let mut bytes = vec![0u64; len.div_ceil(8)];
+                    let msg = bytes.as_mut_ptr().cast::<D3D12_MESSAGE>();
+                    if q.GetMessage(i, Some(msg), &mut len).is_ok()
+                        && matches!(
+                            (*msg).Severity,
+                            D3D12_MESSAGE_SEVERITY_ERROR | D3D12_MESSAGE_SEVERITY_CORRUPTION
+                        )
+                    {
+                        errors.push(
+                            std::ffi::CStr::from_ptr((*msg).pDescription.cast())
+                                .to_string_lossy()
+                                .into_owned(),
+                        );
+                    }
+                }
+                assert!(errors.is_empty(), "cross-queue D3D12 errors: {errors:?}");
+            }
+        }
+    }
 }
 
 /// Whether a title buffer copy that continues the one recorded before it
@@ -5633,13 +6122,18 @@ impl Host {
         })
     }
 
-    /// A new list, open for recording.
+    /// A new direct list, open for recording.
     pub(crate) fn new_list(&self) -> windows::core::Result<HostList> {
+        self.new_list_for(false)
+    }
+
+    /// A new host list (`D3D12_COMMAND_LIST_TYPE_COMPUTE` if `compute`), open for recording.
+    pub(crate) fn new_list_for(&self, compute: bool) -> windows::core::Result<HostList> {
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
         let before = private_bytes();
-        let list = self.make_list();
+        let list = self.make_list_for(compute);
         LISTS[0].fetch_add(1, Ordering::Relaxed);
         // (May shrink while a list is made, on another thread's account:
         // added as it is, the sum is what counts.)
@@ -5654,16 +6148,26 @@ impl Host {
         list
     }
 
-    /// An allocator and a closed list for a prelude.
+    /// An allocator and a closed list for a direct prelude.
     fn make_prelude(&self) -> Option<Prelude> {
+        self.make_prelude_for(false)
+    }
+
+    /// An allocator and a closed list for a prelude (`COMPUTE` if `compute`).
+    fn make_prelude_for(&self, compute: bool) -> Option<Prelude> {
+        let list_type = if compute {
+            D3D12_COMMAND_LIST_TYPE_COMPUTE
+        } else {
+            D3D12_COMMAND_LIST_TYPE_DIRECT
+        };
         // SAFETY: plain object creation.
         let made: windows::core::Result<Prelude> = unsafe {
             (|| {
                 let allocator: ID3D12CommandAllocator =
-                    self.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
+                    self.device.CreateCommandAllocator(list_type)?;
                 let list: ID3D12GraphicsCommandList =
                     self.device
-                        .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
+                        .CreateCommandList(0, list_type, &allocator, None)?;
                 list.Close()?;
                 Ok((allocator, list))
             })()
@@ -5678,22 +6182,27 @@ impl Host {
         }
     }
 
-    fn make_list(&self) -> windows::core::Result<HostList> {
+    fn make_list_for(&self, compute: bool) -> windows::core::Result<HostList> {
+        let list_type = if compute {
+            D3D12_COMMAND_LIST_TYPE_COMPUTE
+        } else {
+            D3D12_COMMAND_LIST_TYPE_DIRECT
+        };
         // SAFETY: plain object creation.
         unsafe {
             let allocator: ID3D12CommandAllocator = self
                 .device
-                .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
+                .CreateCommandAllocator(list_type)?;
             let list: ID3D12GraphicsCommandList = self.device.CreateCommandList(
                 0,
-                D3D12_COMMAND_LIST_TYPE_DIRECT,
+                list_type,
                 &allocator,
                 None,
             )?;
             let prelude = OnceLock::new();
             let alive = Counted::new();
             if !lazy_prelude() && !preludes::on() {
-                let made = self.make_prelude();
+                let made = self.make_prelude_for(compute);
                 if made.is_some() {
                     alive.has_prelude();
                 }
@@ -5729,8 +6238,11 @@ impl Host {
                 prep: Mutex::new(None),
                 timings: OnceLock::new(),
                 allocator,
-                list: rec::Rec::new(list),
+                list: rec::Rec::new_with(list, compute),
+                compute,
+                compute_illegal: std::sync::atomic::AtomicBool::new(false),
                 deferred: std::sync::RwLock::default(),
+                pending_plane_passes: Mutex::default(),
                 scratch: Mutex::default(),
                 states: Mutex::default(),
                 twins: Mutex::default(),
@@ -5844,7 +6356,8 @@ impl Host {
             )?;
         }
         let code = code.ok_or_else(windows::core::Error::empty)?;
-        let list = || self.make_prelude().ok_or_else(windows::core::Error::empty);
+        let direct_list = || self.make_prelude_for(false).ok_or_else(windows::core::Error::empty);
+        let compute_list = || self.make_prelude_for(true).ok_or_else(windows::core::Error::empty);
         // A megabyte of results: 262,144 pieces, 16 GB of declared ranges
         // in one submission.
         const RESULTS: u64 = 1 << 20;
@@ -5866,9 +6379,9 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             name(&pso, || crate::replay::wire::COMPARE.into());
             Ok(CardWork {
-                sync: vec![list()?],
-                check: vec![list()?],
-                fetch: list()?,
+                sync: vec![direct_list()?],
+                check: [vec![direct_list()?], vec![compute_list()?]],
+                fetch: direct_list()?,
                 root,
                 pso,
                 differs: (differs, data as usize, RESULTS),
@@ -5891,7 +6404,14 @@ impl Host {
     /// `relay`).
     /// `picked`: ranges that may be written too, and ranges to look at
     /// (`crate::picked`).
-    fn card_before(&self, declared: &[Declared], picked: &crate::picked::Ranges, flown: bool, defer_sync: bool) -> Option<CardPlan> {
+    fn card_before(
+        &self,
+        declared: &[Declared],
+        picked: &crate::picked::Ranges,
+        flown: bool,
+        defer_sync: bool,
+        compute: bool,
+    ) -> Option<CardPlan> {
         use std::sync::Arc;
         if !crate::shadow::cards() {
             return None;
@@ -5941,7 +6461,8 @@ impl Host {
                 }
             }
         }
-        let mut used: Vec<(bool, Prelude)> = Vec::new();
+        let dirty_shadows: Vec<usize> = dirty.iter().map(|(s, _)| Arc::as_ptr(s) as usize).collect();
+        let mut used: Vec<(u8, Prelude)> = Vec::new();
         let mut looks = None;
         let mut up = None;
         let mut pre_sync = None;
@@ -6105,12 +6626,22 @@ impl Host {
                 Err(e) => fail(format_args!("host copies in the card's memory could not be brought up to date ({e})")),
             };
             if let Some(cmd) = deferred_cmd {
-                pre_sync = Some(send_stage::PreSync { up_wait, sync: Some(cmd), sent_as });
+                pre_sync = Some(send_stage::PreSync {
+                    up_wait,
+                    sync: Some(cmd),
+                    extra: Vec::new(),
+                    sent_as,
+                });
             }
-            used.push((false, sync));
+            used.push((0, sync));
         } else if sent_as > 0 {
             if defer_sync {
-                pre_sync = Some(send_stage::PreSync { up_wait: None, sync: None, sent_as });
+                pre_sync = Some(send_stage::PreSync {
+                    up_wait: None,
+                    sync: None,
+                    extra: Vec::new(),
+                    sent_as,
+                });
             } else {
                 send_stage::drain();
                 let mut order = DRAW_ORDER.lock().unwrap_or_else(|e| e.into_inner());
@@ -6123,6 +6654,7 @@ impl Host {
             _synced: dirty.into_iter().map(|(shadow, _)| shadow).collect(),
             _flight_guards: card_guards,
             lists: used,
+            dirty_shadows,
             sent_as,
             looks,
             sends: own.map(send::Own::memory),
@@ -6180,7 +6712,10 @@ impl Host {
         }
         work.taken = at;
         if plan.ranges.iter().any(|r| r.compared) {
-            let Some(check) = work.check.pop().or_else(|| self.make_prelude()) else {
+            let Some(check) = work.check[usize::from(compute)]
+                .pop()
+                .or_else(|| self.make_prelude_for(compute))
+            else {
                 fail(format_args!("no host list for the compare of host copies in the card's memory"));
             };
             let (allocator, list) = &check;
@@ -6236,7 +6771,7 @@ impl Host {
                 Ok(list) => plan.check = Some(list),
                 Err(e) => fail(format_args!("the compare of host copies in the card's memory could not be recorded ({e})")),
             }
-            plan.lists.push((true, check));
+            plan.lists.push((1 + u8::from(compute), check));
         }
         work.out += 1;
         Some(plan)
@@ -6271,8 +6806,12 @@ impl Host {
         let Some(work) = work.as_mut() else {
             return;
         };
-        for (check, list) in plan.lists {
-            if check { work.check.push(list) } else { work.sync.push(list) }
+        for (kind, list) in plan.lists {
+            match kind {
+                0 => work.sync.push(list),
+                1 => work.check[0].push(list),
+                _ => work.check[1].push(list),
+            }
         }
         work.out = work.out.saturating_sub(1);
         // With the relay other plans may be on the card, their results
@@ -6951,7 +7490,9 @@ impl Host {
     pub(crate) fn execute(&self, runs: &[&HostList]) {
         // Behind what the title's queues were given before it.
         crate::queue::before_sync();
-        let _ = self.submit(runs, &[], false);
+        for_each_queue_run(runs, |chunk, _| {
+            let _ = self.submit(chunk, &[], false, false);
+        });
     }
 
     /// A queue's submission with [`late`]: the host lists `lists`, taken
@@ -6969,11 +7510,33 @@ impl Host {
     /// whether a GPU-satisfied wait or cross-queue borrow separated that part
     /// from the one before it (requiring a GPU joint barrier).
     pub(crate) fn execute_parts(&self, lists: Vec<crate::list::Detached>, order: Vec<usize>, parts: &[(usize, bool)]) {
+        self.execute_parts_inner(lists, order, parts, false);
+    }
+
+    fn execute_parts_inner(
+        &self,
+        lists: Vec<crate::list::Detached>,
+        order: Vec<usize>,
+        parts: &[(usize, bool)],
+        after_queue_split: bool,
+    ) {
         if order.is_empty() {
             crate::list::recycle(lists, &order);
             return;
         }
         late_threads();
+        if let Some(cut) = {
+            let runs: Vec<&HostList> = order.iter().map(|&i| lists[i].host()).collect();
+            runs.first()
+                .and_then(|first| runs.iter().position(|r| r.is_compute() != first.is_compute()))
+        } {
+            let [(lists, order), (more, behind)] = split_queue_boundary(lists, order, cut);
+            let first: Vec<(usize, bool)> = parts.iter().copied().filter(|&(p, _)| p < cut).collect();
+            let second: Vec<(usize, bool)> = parts.iter().filter(|&&(p, _)| p > cut).map(|&(p, w)| (p - cut, w)).collect();
+            self.execute_parts_inner(lists, order, &first, after_queue_split);
+            self.execute_parts_inner(more, behind, &second, true);
+            return;
+        }
         if let Some(cut) = {
             let runs: Vec<&HostList> = order.iter().map(|&i| lists[i].host()).collect();
             card_steps::cut_for(&runs).into_iter().chain(early::cut_for(&runs)).min()
@@ -6982,14 +7545,14 @@ impl Host {
                 Ok([(lists, order), (more, behind)]) => {
                     let first: Vec<(usize, bool)> = parts.iter().copied().filter(|&(p, _)| p < cut).collect();
                     let second: Vec<(usize, bool)> = parts.iter().filter(|&&(p, _)| p > cut).map(|&(p, w)| (p - cut, w)).collect();
-                    self.execute_parts(lists, order, &first);
-                    self.execute_parts(more, behind, &second);
+                    self.execute_parts_inner(lists, order, &first, after_queue_split);
+                    self.execute_parts_inner(more, behind, &second, false);
                 }
-                Err((lists, order)) => self.send_late(lists, order, parts),
+                Err((lists, order)) => self.send_late(lists, order, parts, after_queue_split),
             }
             return;
         }
-        self.send_late(lists, order, parts);
+        self.send_late(lists, order, parts, after_queue_split);
     }
 
     /// Whether the adapter's shared (NON_LOCAL) aperture is tight, as
@@ -7051,7 +7614,7 @@ impl Host {
         state.react(now_ms(), batch)
     }
 
-    fn send_late(&self, lists: Vec<crate::list::Detached>, order: Vec<usize>, parts: &[(usize, bool)]) {
+    fn send_late(&self, lists: Vec<crate::list::Detached>, order: Vec<usize>, parts: &[(usize, bool)], cross_sync: bool) {
         let tight = self.shared_tight();
         if tight {
             crate::list::trim_idle();
@@ -7059,7 +7622,7 @@ impl Host {
         }
         let sent = {
             let runs: Vec<&HostList> = order.iter().map(|&i| lists[i].host()).collect();
-            self.submit(&runs, parts, true)
+            self.submit(&runs, parts, cross_sync, true)
         };
         let Some((mut submitted, sent)) = sent else {
             // (Not reached: a submission sent ahead always comes back.)
@@ -7142,9 +7705,21 @@ impl Host {
 
     /// [`Host::execute_own`] of several lists, in order.
     fn execute_owns(&self, lists: &[&HostList]) -> u64 {
+        if lists.is_empty() {
+            return 0;
+        }
+        if let Some(first) = lists.first()
+            && lists.iter().any(|l| l.is_compute() != first.is_compute())
+        {
+            let mut last = 0;
+            for_each_queue_run(lists, |chunk, _| {
+                last = self.execute_owns(chunk);
+            });
+            return last;
+        }
         late_threads();
         OWN_LIST.set(own_needs_no_records());
-        let submitted = self.submit(lists, &[], true);
+        let submitted = self.submit(lists, &[], false, true);
         OWN_LIST.set(false);
         let Some((submitted, sent)) = submitted else {
             return 0;
@@ -7234,6 +7809,7 @@ impl Host {
                 line.settling = true;
                 line.written.clear();
                 line.lists = 0;
+                line.cross_wait = [0; 2];
                 (std::mem::take(&mut line.line), line.target)
             };
             let flights = items.iter().filter(|i| matches!(i, Late::Run(_))).count();
@@ -7462,8 +8038,9 @@ impl Host {
     /// # Safety
     /// As `ExecuteCommandLists`'s: closed lists.
     pub(super) unsafe fn send_parts_on(&self, queue: usize, lists: &[Option<ID3D12CommandList>], cuts: Vec<usize>, value: u64) {
+        // Only direct queues use `joints` (which are `D3D12_COMMAND_LIST_TYPE_DIRECT`).
         // SAFETY: the caller's.
-        unsafe { self.send_parts_as(queue, lists, cuts, value, join_send()) }
+        unsafe { self.send_parts_as(queue, lists, cuts, value, join_send() && queue == crate::queues::GRAPHICS) }
     }
 
     /// [`Host::send_parts_on`], joined in one call or not as `join` says.
@@ -7508,7 +8085,14 @@ impl Host {
     /// `parts`: the lists of `runs` at which another part begins
     /// ([`joins`]): those go to the queue in calls of their own, one after the
     /// other, as they would have.
-    fn submit<'a>(&'a self, runs: &[&HostList], parts: &[(usize, bool)], late: bool) -> Option<(std::sync::MutexGuard<'a, u64>, Sent)> {
+    fn submit<'a>(
+        &'a self,
+        runs: &[&HostList],
+        parts: &[(usize, bool)],
+        cross_sync: bool,
+        late: bool,
+    ) -> Option<(std::sync::MutexGuard<'a, u64>, Sent)> {
+        debug_assert!(runs.windows(2).all(|w| w[0].is_compute() == w[1].is_compute()));
         // Any submission carrying a one-shot linear RT capture (e.g. phone photo
         // or selfie) lands synchronously so CPU encoders reading 2 frames later
         // never race ahead of GPU completion.
@@ -7826,8 +8410,9 @@ impl Host {
         PREP_PHASE_US[1].fetch_add(t_front_end.saturating_duration_since(t_ask_end).as_micros() as u64, Ordering::Relaxed);
         stage.next("submit: the lists' steps");
         let valid_fills = turn_prep.as_ref().map(|tp| &tp.valid_fills);
-        let mut queue_idx = if late && !OWN_LIST.get() {
-            crate::queues::for_kind(current_title_queue_kind())
+        let all_compute = !runs.is_empty() && runs.iter().all(|l| l.is_compute());
+        let queue_idx = if all_compute && crate::queues::enabled() {
+            crate::queues::COMPUTE
         } else {
             crate::queues::GRAPHICS
         };
@@ -7873,11 +8458,13 @@ impl Host {
                 reads,
                 writes,
                 has_uploads: own.is_some(),
-                has_sync: !parts.is_empty() || runs.iter().any(|l| !l.deferred_read().texture_backs.is_empty()),
+                has_sync: cross_sync || !parts.is_empty() || runs.iter().any(|l| !l.deferred_read().texture_backs.is_empty()),
             }
         });
         let defer_preludes = late && send_stage::on() && preludes::on();
         let mut prelude_plans: Vec<(usize, PreludePlan)> = Vec::new();
+        let mut pre_transitions: Vec<D3D12_RESOURCE_BARRIER> = Vec::new();
+        let mut pre_trans_keys: Vec<usize> = Vec::new();
         #[cfg_attr(not(feature = "diagnostics"), allow(clippy::unused_enumerate_index))]
         for (_run, list) in runs.iter().enumerate() {
             let uploads = list.run_deferred(&mut batch, &air, valid_fills, |i| own.as_ref().is_some_and(|own| own.takes(list, i)));
@@ -7890,13 +8477,13 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             let preluding = std::time::Instant::now();
             if defer_preludes {
-                if let Some(plan) = list.plan_prelude(uploads) {
+                if let Some(plan) = list.plan_prelude_with(uploads, &mut pre_transitions, &mut pre_trans_keys) {
                     #[cfg(feature = "diagnostics")]
                     marks.push((lists.len(), crate::copystat::Timed::Prelude));
                     prelude_plans.push((lists.len(), plan));
                     lists.push(None);
                 }
-            } else if let Some(prelude) = list.prelude(uploads, this_submission) {
+            } else if let Some(prelude) = list.prelude_with(uploads, this_submission, &mut pre_transitions, &mut pre_trans_keys) {
                 #[cfg(feature = "diagnostics")]
                 marks.push((lists.len(), crate::copystat::Timed::Prelude));
                 lists.push(Some(prelude));
@@ -7982,8 +8569,64 @@ impl Host {
                 self.order(crate::queues::GRAPHICS, latest_compute, crate::queues::WHY_SEND);
             }
         }
-        let mut card = self.card_before(&declared, &picked, flown, defer_sync);
-        let pre_sync = card.as_mut().and_then(|c| c.pre_sync.take());
+        let mut card = self.card_before(
+            &declared,
+            &picked,
+            flown,
+            defer_sync,
+            queue_idx == crate::queues::COMPUTE,
+        );
+        let mut pre_sync = card.as_mut().and_then(|c| c.pre_sync.take());
+        let had_card_pre_sync = pre_sync.is_some();
+        let dirty_shadows = card.as_ref().map(|c| c.dirty_shadows.as_slice()).unwrap_or(&[]);
+        let pre_trans_cmd = (!pre_transitions.is_empty()).then(|| {
+            record_pre_transitions_list(self, this_submission, &pre_transitions)
+        });
+        if let Some(cmd) = pre_trans_cmd {
+            if defer_sync {
+                pre_sync
+                    .get_or_insert_with(|| send_stage::PreSync {
+                        up_wait: None,
+                        sync: None,
+                        extra: Vec::new(),
+                        sent_as: 0,
+                    })
+                    .extra
+                    .push(cmd);
+            } else {
+                send_stage::drain();
+                if queue_idx == crate::queues::COMPUTE && dual_queues {
+                    let pre_wait = {
+                        let line = line();
+                        let mut conflict = 0u64;
+                        for item in &line.line {
+                            if let Late::Run(f) = item
+                                && f.queue == crate::queues::COMPUTE
+                                && f.touch.as_ref().is_none_or(|th| {
+                                    pre_trans_keys.iter().any(|k| th.textures.binary_search_by_key(k, |t| t.0).is_ok())
+                                })
+                            {
+                                conflict = conflict.max(f.fence);
+                            }
+                        }
+                        conflict
+                    };
+                    self.order(crate::queues::GRAPHICS, pre_wait, crate::queues::WHY_SEND);
+                }
+                // SAFETY: closed DIRECT pre-transitions list; live textures held by `runs`.
+                unsafe { self.queue.ExecuteCommandLists(&[Some(cmd)]) };
+                if queue_idx == crate::queues::COMPUTE {
+                    *submitted += 1;
+                    let pre_val = *submitted;
+                    // SAFETY: graphics queue and fence under submission lock.
+                    if let Err(e) = unsafe { self.queue.Signal(&self.fence, pre_val) } {
+                        fail(format_args!("pre-transition signal on graphics queue failed ({e})"));
+                    }
+                    self.signalled[crate::queues::GRAPHICS].store(pre_val, Ordering::Release);
+                    self.order(crate::queues::COMPUTE, pre_val, crate::queues::WHY_SEND);
+                }
+            }
+        }
         // If `card_before` uploaded directly on `GRAPHICS` (send_stage off),
         // signal `GRAPHICS` so subsequent compute submissions wait for it.
         if !defer_sync && dual_queues && card.as_ref().is_some_and(|c| c.sent_as > 0) {
@@ -7997,7 +8640,7 @@ impl Host {
             self.sends_at[crate::queues::GRAPHICS].store(pre_val, Ordering::Release);
         }
         if let Some(t) = touch.as_mut() {
-            if pre_sync.is_some() || card.as_ref().is_some_and(|c| c.sent_as > 0) {
+            if had_card_pre_sync || card.as_ref().is_some_and(|c| c.sent_as > 0) {
                 t.has_uploads = true;
             }
             for (shadow, ranges) in &declared {
@@ -8052,7 +8695,7 @@ impl Host {
         stage.next("submit: sending");
         // When it runs on the card, for the timeline.
         #[cfg(feature = "diagnostics")]
-        let stamp = stamps::take();
+        let stamp = if queue_idx == crate::queues::GRAPHICS { stamps::take() } else { None };
         #[cfg(feature = "diagnostics")]
         if let Some((ahead, behind)) = stamp.and_then(stamps::lists) {
             lists.insert(0, Some(ahead));
@@ -8069,36 +8712,45 @@ impl Host {
             // Compute cross-queue GPU fence waits before allocating this
             // submission's own fence value(s), guaranteeing every wait target
             // is strictly smaller than our fence value (acyclic DAG).
-            // If a compute submission carries `pre_sync` uploads (which execute
-            // on `GRAPHICS`), run the submission on `GRAPHICS` directly to avoid
-            // a 3-way WDDM cross-queue fence ping-pong with zero overlap.
-            if dual_queues && queue_idx == crate::queues::COMPUTE && pre_sync.is_some() {
-                queue_idx = crate::queues::GRAPHICS;
-            }
-            let (mut pre_wait_compute, pre_sync_signal, mut wait_other, mut wait_why) =
+            let (mut pre_wait_compute, mut pre_sync_signal, mut wait_other, mut wait_why) =
                 (0u64, 0u64, 0u64, crate::queues::WHY_SHARED);
             if dual_queues {
                 let other = crate::queues::other(queue_idx);
-                let (other_latest, conflict_fence) = {
-                    let line = line();
+                let (other_latest, conflict_fence, compute_pre_conflict, cross_wait) = {
+                    let mut line = line();
+                    let cross_wait = std::mem::take(&mut line.cross_wait[queue_idx]);
                     let mut conflict = 0u64;
                     let mut latest = 0u64;
+                    let mut pre_c = 0u64;
                     for item in &line.line {
-                        if let Late::Run(f) = item
-                            && f.queue == other
-                        {
-                            latest = latest.max(f.fence);
-                            if let (Some(ours), Some(theirs)) = (touch.as_ref(), f.touch.as_ref())
-                                && ours.conflicts(theirs)
-                            {
-                                conflict = conflict.max(f.fence);
+                        if let Late::Run(f) = item {
+                            if f.queue == other {
+                                latest = latest.max(f.fence);
+                                if let (Some(ours), Some(theirs)) = (touch.as_ref(), f.touch.as_ref())
+                                    && ours.conflicts(theirs)
+                                {
+                                    conflict = conflict.max(f.fence);
+                                }
+                            }
+                            if pre_sync.is_some() && f.queue == crate::queues::COMPUTE {
+                                let touches_pre = f.touch.as_ref().is_none_or(|th| {
+                                    dirty_shadows.iter().any(|s| {
+                                        th.reads.binary_search_by_key(s, |r| r.0).is_ok()
+                                            || th.writes.binary_search_by_key(s, |w| w.0).is_ok()
+                                    }) || pre_trans_keys
+                                        .iter()
+                                        .any(|k| th.textures.binary_search_by_key(k, |t| t.0).is_ok())
+                                });
+                                if touches_pre {
+                                    pre_c = pre_c.max(f.fence);
+                                }
                             }
                         }
                     }
-                    (latest, conflict)
+                    (latest, conflict, pre_c, cross_wait)
                 };
                 if pre_sync.is_some() {
-                    pre_wait_compute = other_latest;
+                    pre_wait_compute = compute_pre_conflict;
                 }
                 if OWN_LIST.get() {
                     // Present / upscaler / framegen on GRAPHICS waits for all active COMPUTE work.
@@ -8116,23 +8768,33 @@ impl Host {
                         wait_other = conflict_fence;
                         wait_why = crate::queues::WHY_SHARED;
                     }
+                    if cross_wait > wait_other {
+                        wait_other = cross_wait;
+                        wait_why = crate::queues::WHY_SETUP;
+                    }
                     if touch.as_ref().is_some_and(|t| t.has_sync) && other_latest > wait_other {
                         wait_other = other_latest;
                         wait_why = crate::queues::WHY_SETUP;
                     }
                 }
+                if queue_idx == crate::queues::COMPUTE && pre_sync.is_some() {
+                    *submitted += 1;
+                    pre_sync_signal = *submitted;
+                    if pre_sync_signal > wait_other {
+                        wait_other = pre_sync_signal;
+                        wait_why = crate::queues::WHY_SEND;
+                    }
+                }
             }
             *submitted += 1;
             let this_fence = *submitted;
-            if dual_queues
-                && touch
-                    .as_ref()
-                    .is_some_and(|t| t.has_uploads || t.textures.iter().any(|&(_, mutated)| mutated))
-            {
+            if dual_queues && touch.as_ref().is_some_and(|t| t.has_uploads) {
                 self.sends_at[queue_idx].store(this_fence, Ordering::Release);
             }
             #[cfg(feature = "diagnostics")]
-            if let Some([front, behind]) = self.span_lists() {
+            if queue_idx == crate::queues::GRAPHICS
+                && let Some([front, behind]) = self.span_lists()
+            {
                 lists.insert(0, Some(front));
                 lists.push(Some(behind));
                 firsts.iter_mut().for_each(|first| *first += 1);
@@ -8171,6 +8833,7 @@ impl Host {
                     heaps,
                     heaps_on,
                     made,
+                    compute: queue_idx == crate::queues::COMPUTE,
                     preludes: prelude_plans,
                     lists,
                     cuts,
@@ -8255,17 +8918,20 @@ impl Host {
                 l.mark_submitted();
             }
         }
+        let target_queue = self.queue_of(queue_idx);
+        let target_fence = self.fence_of(queue_idx);
         for (_i, &(group, _kind)) in groups.iter().enumerate() {
             *submitted += 1;
             let started = std::time::Instant::now();
             // SAFETY: closed lists; the fence and event are ours.
             unsafe {
-                self.queue.ExecuteCommandLists(group);
-                self.card_sent();
-                let waited = self
-                    .queue
-                    .Signal(&self.fence, *submitted)
-                    .and_then(|()| self.fence.SetEventOnCompletion(*submitted, self.event));
+                target_queue.ExecuteCommandLists(group);
+                if queue_idx == crate::queues::GRAPHICS {
+                    self.card_sent();
+                }
+                let waited = target_queue
+                    .Signal(target_fence, *submitted)
+                    .and_then(|()| target_fence.SetEventOnCompletion(*submitted, self.event));
                 #[cfg(feature = "diagnostics")]
                 crate::timeline::sent(sending, *submitted, stamp);
                 match waited {
@@ -8290,8 +8956,7 @@ impl Host {
                 let wall = started.elapsed().as_micros() as u64;
                 let mut noted = 0.0;
                 if let crate::copystat::Timed::Title(run) = _kind {
-                    // SAFETY: a plain query.
-                    let frequency = unsafe { self.queue.GetTimestampFrequency() }.unwrap_or(1);
+                    let frequency = self.timestamp_frequency_for(queue_idx).max(1);
                     for (ms, op) in runs[run].slowest(frequency, usize::MAX) {
                         crate::copystat::command_took(&op, ms);
                         noted += ms;
@@ -8304,8 +8969,7 @@ impl Host {
             // frame, each a submission of its own, printed nothing.
             #[cfg(feature = "diagnostics")]
             if let (true, crate::copystat::Timed::Title(i)) = (timing() && started.elapsed() > std::time::Duration::from_millis(50), _kind) {
-                // SAFETY: a plain query.
-                let frequency = unsafe { self.queue.GetTimestampFrequency() }.unwrap_or(1);
+                let frequency = self.timestamp_frequency_for(queue_idx).max(1);
                 let commands = runs[i].notes.lock().unwrap_or_else(|e| e.into_inner()).len();
                 tracing::warn!(ms = started.elapsed().as_millis(), commands, "slow host list");
                 for (ms, op) in runs[i].slowest(frequency, 6) {
@@ -8958,7 +9622,9 @@ impl HostList {
         *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *self.picks.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.deferred().clear_for_reuse();
+        self.pending_plane_passes.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.use_id.store(next_epoch(), Ordering::Relaxed);
+        self.compute_illegal.store(false, Ordering::Release);
         self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.has_writing_twins.store(false, Ordering::Relaxed);
@@ -9022,6 +9688,28 @@ impl HostList {
         self.buffer_epoch.load(Ordering::Relaxed)
     }
 
+    fn legal_for_list(&self, flags: u32, wanted: u32) -> Option<u32> {
+        if self.compute {
+            match compute_legal_state(flags, wanted) {
+                Some(legal) => Some(legal),
+                None => {
+                    self.mark_compute_illegal();
+                    None
+                }
+            }
+        } else {
+            Some(legal_for(flags, wanted))
+        }
+    }
+
+    /// Computes a host resource state clamped to `self`'s command list type
+    /// and `texture`'s D3D12 resource flags.
+    pub(crate) fn legal_state_for(&self, texture: &ID3D12Resource, wanted: u32) -> Option<u32> {
+        // SAFETY: plain query on a live texture.
+        let flags = unsafe { texture.GetDesc() }.Flags.0 as u32;
+        self.legal_for_list(flags, wanted)
+    }
+
     /// Moves a title texture's host copy to `wanted` (a host state) in this
     /// list: the host texture and the state it leaves, if that is a change.
     /// The list's first use of a texture records nothing: its prelude brings
@@ -9043,7 +9731,7 @@ impl HostList {
                 let texture: &'static ID3D12Resource = unsafe { &*std::ptr::from_ref(&copy.texture) };
                 (std::sync::Arc::as_ptr(copy) as usize, texture, copy.flags())
             })?;
-            let legal = legal_for(flags, wanted);
+            let legal = self.legal_for_list(flags, wanted)?;
             let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
             // Held there under the same address: the same copy, alive.
             if let Some(held) = states.get_mut(&at) {
@@ -9064,7 +9752,7 @@ impl HostList {
         // SAFETY: as in `crate::resource::host_resource`; the list's states
         // hold the copy from here on.
         let texture: &'static ID3D12Resource = unsafe { &*std::ptr::from_ref(&copy.texture) };
-        let wanted = legal_for(copy.flags(), wanted);
+        let wanted = self.legal_for_list(copy.flags(), wanted)?;
         let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
         match states.entry(std::sync::Arc::as_ptr(&copy) as usize) {
             std::collections::hash_map::Entry::Vacant(v) => {
@@ -9088,7 +9776,9 @@ impl HostList {
     /// records the barrier: for textures that are not a title resource's
     /// host copy (colour twins) and for the copies between the two.
     fn settle(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32) {
-        let wanted = legal_for(copy.flags(), wanted);
+        let Some(wanted) = self.legal_for_list(copy.flags(), wanted) else {
+            return;
+        };
         let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
         let before = match states.entry(std::sync::Arc::as_ptr(copy) as usize) {
             std::collections::hash_map::Entry::Vacant(v) => {
@@ -9145,6 +9835,15 @@ impl HostList {
         };
         let side = usize::from(colour);
         let mut twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
+        let needs_copy = twins
+            .get(&(std::sync::Arc::as_ptr(&twin) as usize))
+            .is_some_and(|u| u.behind[side] == Some(true));
+        let early_plane_now = needs_copy && !colour && twin.plane.is_some() && plane_now();
+        if self.compute && early_plane_now {
+            drop(twins);
+            self.mark_compute_illegal();
+            return true;
+        }
         let u = twins
             .entry(std::sync::Arc::as_ptr(&twin) as usize)
             .or_insert_with(|| TwinUse {
@@ -9186,6 +9885,11 @@ impl HostList {
         // the tiled lighting's class depth), and the pass ran when the list
         // closed (`twins_to_depth`). Counted.
         let plane_now = copy && !colour && twin.plane.is_some() && plane_now();
+        if self.compute && plane_now {
+            drop(twins);
+            self.mark_compute_illegal();
+            return true;
+        }
         if copy && !colour && twin.plane.is_some() && !plane_now {
             u.late = true;
             crate::resource::PLANES[2].fetch_add(1, Ordering::Relaxed);
@@ -9264,7 +9968,7 @@ impl HostList {
     /// (in a captured frame of the title no table names a shadow
     /// map for reading but the pass that fills the next one).
     fn twins_to_depth(&self) {
-        const SHADER_RESOURCE: u32 = 0x40 | 0x80;
+        let shader_resource = if self.compute { 0x40 } else { 0x40 | 0x80 };
         let mut twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
         let written: Vec<_> = twins
             .values_mut()
@@ -9280,13 +9984,34 @@ impl HostList {
             .collect();
         drop(twins);
         for (depth, twin, copy) in &written {
+            if twin.plane.is_some() && self.compute {
+                if *copy {
+                    self.twin_copy(depth, twin, false);
+                }
+                self.pending_plane_passes
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push((depth.clone(), twin.clone()));
+                self.mark_compute_illegal();
+                continue;
+            }
             if *copy {
                 self.twin_copy(depth, twin, false);
             }
             // Nothing of the title's is recorded after this: the pass may
             // leave its own pipeline and target set.
             self.pass_plane(depth, twin);
-            self.settle(depth, SHADER_RESOURCE);
+            self.settle(depth, shader_resource);
+        }
+    }
+
+    /// Runs depth-plane graphics passes handed over from a closed `COMPUTE`
+    /// host list onto this `DIRECT` list.
+    pub(crate) fn flush_pending_planes(&self, from: &HostList) {
+        let pending = std::mem::take(&mut *from.pending_plane_passes.lock().unwrap_or_else(|e| e.into_inner()));
+        for (depth, twin) in pending {
+            self.pass_plane(&depth, &twin);
+            self.settle(&depth, 0x40 | 0x80);
         }
     }
 
@@ -9362,12 +10087,39 @@ impl HostList {
 
     /// Plans the prelude work for this list (updating shared texture and twin
     /// state atomics strictly in submission order on the submitting thread).
-    /// Returns `None` if no transitions, twin syncs, or uploads are needed.
-    fn plan_prelude(&self, uploads: Vec<(crate::texture::PreludeUpload, bool)>) -> Option<PreludePlan> {
+    /// When `self.compute` is true, any texture whose `real` state holds
+    /// graphics-only bits is appended to `pre_transitions` (`real -> COMMON`)
+    /// so the compute prelude only sees compute-legal resource states.
+    fn plan_prelude_with(
+        &self,
+        uploads: Vec<(crate::texture::PreludeUpload, bool)>,
+        pre_transitions: &mut Vec<D3D12_RESOURCE_BARRIER>,
+        pre_keys: &mut Vec<usize>,
+    ) -> Option<PreludePlan> {
         const COPY_DEST: u32 = 0x400;
         const COPY_SOURCE: u32 = 0x800;
         let host_state = |state: u32| D3D12_RESOURCE_STATES(state as i32);
         let states = self.states.lock().unwrap_or_else(|e| e.into_inner());
+        let mut pre_seen: Vec<usize> = Vec::new();
+        let mut sanitize_real = |key: usize,
+                                 texture: &std::sync::Arc<crate::resource::HostTexture>,
+                                 real: u32,
+                                 restore_on_miss: bool|
+         -> u32 {
+            if self.compute && (real & COMPUTE_ILLEGAL_STATES) != 0 {
+                if !pre_seen.contains(&key) {
+                    pre_seen.push(key);
+                    pre_keys.push(key);
+                    pre_transitions.push(transition(&texture.texture, host_state(real), host_state(0)));
+                }
+                if restore_on_miss && !states.contains_key(&key) {
+                    texture.state.store(0, Ordering::Relaxed);
+                }
+                0
+            } else {
+                real
+            }
+        };
         // The copies (depth texture, twin, whether into the twin); the
         // sides are then as this list leaves them.
         let mut syncs = Vec::new();
@@ -9413,7 +10165,7 @@ impl HostList {
             };
             for (texture, state) in [(from, COPY_SOURCE), (to, COPY_DEST)] {
                 let key = std::sync::Arc::as_ptr(texture) as usize;
-                let real = texture.state.load(Ordering::Relaxed);
+                let real = sanitize_real(key, texture, texture.state.load(Ordering::Relaxed), true);
                 copying.insert(key, state);
                 if real != state {
                     to_copy.push(transition(
@@ -9449,7 +10201,10 @@ impl HostList {
                     },
                 });
             }
-            let real = copying.get(&key).copied().unwrap_or_else(|| copy.state.load(Ordering::Relaxed));
+            let real = copying
+                .get(&key)
+                .copied()
+                .unwrap_or_else(|| sanitize_real(key, copy, copy.state.load(Ordering::Relaxed), true));
             if real != COPY_DEST {
                 to_copy.push(transition(
                     &copy.texture,
@@ -9491,7 +10246,7 @@ impl HostList {
             if copying.get(&key) == Some(&COPY_SOURCE) {
                 continue;
             }
-            let real = old.state.load(Ordering::Relaxed);
+            let real = sanitize_real(key, old, old.state.load(Ordering::Relaxed), true);
             copying.insert(key, COPY_SOURCE);
             if real != COPY_SOURCE {
                 to_copy.push(transition(&old.texture, host_state(real), host_state(COPY_SOURCE)));
@@ -9505,9 +10260,9 @@ impl HostList {
         barriers.extend(states.iter().filter_map(|(key, (first, last, copy))| {
             let real = copy.state.swap(*last, Ordering::Relaxed);
             let real = if has_copying {
-                copying.get(key).copied().unwrap_or(real)
+                copying.get(key).copied().unwrap_or_else(|| sanitize_real(*key, copy, real, false))
             } else {
-                real
+                sanitize_real(*key, copy, real, false)
             };
             (real != *first)
                 .then(|| transition(&copy.texture, host_state(real), host_state(*first)))
@@ -9524,23 +10279,20 @@ impl HostList {
         })
     }
 
-    /// At submission: the list that moves each texture this list uses from
-    /// its real state to the one the list starts with; the textures' real
-    /// states become those the list ends with. For depth textures with a
-    /// colour twin it first copies the side the list uses as it finds it
-    /// from the other, if a list submitted earlier left it behind. For
-    /// title-written textures refreshed on this submission (`uploads`), it
-    /// records `CopyTextureRegion` right before the list runs.
-    /// `submission`: the number of the submission it runs in ([`preludes`]
-    /// takes its allocator and list again once that has finished).
-    fn prelude(&self, uploads: Vec<(crate::texture::PreludeUpload, bool)>, submission: u64) -> Option<ID3D12CommandList> {
-        let plan = self.plan_prelude(uploads)?;
+    fn prelude_with(
+        &self,
+        uploads: Vec<(crate::texture::PreludeUpload, bool)>,
+        submission: u64,
+        pre_transitions: &mut Vec<D3D12_RESOURCE_BARRIER>,
+        pre_keys: &mut Vec<usize>,
+    ) -> Option<ID3D12CommandList> {
+        let plan = self.plan_prelude_with(uploads, pre_transitions, pre_keys)?;
         // From the pool shared by every list (`VICTORY_PRELUDE_POOL`): open
         // already; else the list's own, reset here.
         let pooled = preludes::on().then(|| {
             let taken = host()
                 .ok_or_else(windows::core::Error::empty)
-                .and_then(|h| preludes::take(&h.device, submission, FINISHED.load(Ordering::Acquire)));
+                .and_then(|h| preludes::take(&h.device, self.compute, submission, FINISHED.load(Ordering::Acquire)));
             match taken {
                 Ok(pair) => pair,
                 Err(e) => fail(format_args!("no host list for a state prelude ({e})")),
@@ -9552,7 +10304,7 @@ impl HostList {
                 let Some((allocator, list)) = self
                     .prelude
                     .get_or_init(|| {
-                        let made = host().and_then(|h| h.make_prelude());
+                        let made = host().and_then(|h| h.make_prelude_for(self.compute));
                         if made.is_some() {
                             self._alive.has_prelude();
                         }
@@ -9577,7 +10329,7 @@ impl HostList {
             fail(format_args!("a host state prelude did not record ({e})"));
         }
         if pooled.is_some() {
-            preludes::recorded(submission, list.clone());
+            preludes::recorded(self.compute, submission, list.clone());
         }
         list.cast().ok()
     }
@@ -9724,7 +10476,7 @@ impl HostList {
         if let Some(Some(timer)) = self.timings.get()
             && let Some(h) = host()
         {
-            timer.harvest(h.timestamp_frequency());
+            timer.harvest(h.timestamp_frequency_for(usize::from(self.compute)));
         }
     }
 
@@ -11442,24 +12194,13 @@ fn coming_at_submit() -> bool {
     crate::toggled!("VICTORY_COMING_AT_SUBMIT")
 }
 
-thread_local! {
-    /// Title command-queue kind (`0` direct, `1` mixed/joined, `2` compute)
-    /// for the submission currently entering `Host::execute_late` / `execute_parts`.
-    static TITLE_QUEUE_KIND: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
-}
-
-fn current_title_queue_kind() -> u32 {
-    TITLE_QUEUE_KIND.get()
-}
-
 /// The submission this thread makes next is of a title queue of `kind`
 /// (`0` direct, `1` mixed/joined, `2` compute) for dual-queue routing and
 /// diagnostics spans.
 #[inline]
-pub(crate) fn title_queue_kind(kind: u32) {
-    TITLE_QUEUE_KIND.set(kind);
+pub(crate) fn title_queue_kind(_kind: u32) {
     #[cfg(feature = "diagnostics")]
-    spans::title_queue_kind(kind);
+    spans::title_queue_kind(_kind);
 }
 
 #[cfg(test)]

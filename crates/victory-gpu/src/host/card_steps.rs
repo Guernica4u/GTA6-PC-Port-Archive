@@ -674,6 +674,7 @@ enum To {
 /// as the submission's lists expect them.
 fn record(
     first: bool,
+    compute: bool,
     list: &ID3D12GraphicsCommandList,
     between: &ID3D12Resource,
     reads: &[(&ID3D12Resource, u64, u64, u64)],
@@ -691,10 +692,12 @@ fn record(
         }
     }
     let both = |b: &ID3D12Resource| dests.iter().any(|d| d.as_raw() == b.as_raw());
-    let constants = source
+    let mut constants = source
         | D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER
-        | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
-        | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+        | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    if !compute {
+        constants |= D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+    }
     let mut barriers = vec![transition(between, dest, constants)];
     barriers.extend(sources.iter().map(|b| transition(b, source, if both(b) { dest } else { common })));
     let done: Vec<D3D12_RESOURCE_BARRIER> = dests.iter().map(|b| transition(b, dest, common)).collect();
@@ -740,8 +743,8 @@ struct Own {
 // lands it, then nobody until it is taken out of `POOL`).
 unsafe impl Send for Own {}
 
-/// Those that have landed: closed, their steps dropped.
-static POOL: Mutex<Vec<Own>> = Mutex::new(Vec::new());
+/// Those that have landed: closed, their steps dropped (index `0` direct, `1` compute).
+static POOL: [Mutex<Vec<Own>>; 2] = [const { Mutex::new(Vec::new()) }; 2];
 
 /// Since the last frame-rate line: fills and copies done on the card, their
 /// bytes, and submissions that waited instead, refused by a check.
@@ -780,7 +783,8 @@ impl Taken {
         // The host copies its steps held go; its commands stay until the
         // next use resets it.
         drop(std::mem::take(&mut *self.own.list.deferred()));
-        POOL.lock().unwrap_or_else(|e| e.into_inner()).push(self.own);
+        let idx = usize::from(self.own.list.is_compute());
+        POOL[idx].lock().unwrap_or_else(|e| e.into_inner()).push(self.own);
     }
 }
 
@@ -931,7 +935,9 @@ impl Host {
             });
         }
         spent.next("steps on the card: the list");
-        let Some(own) = self.own_list() else {
+        debug_assert!(runs.windows(2).all(|w| w[0].is_compute() == w[1].is_compute()));
+        let compute = runs.first().is_some_and(|l| l.is_compute());
+        let Some(own) = self.own_list(compute) else {
             return Err("no host list or buffer for it");
         };
         // First every refresh, then the writes: the bytes compared with are
@@ -978,7 +984,7 @@ impl Host {
                     To::Slot(..) => {}
                 }
             }
-            record(level == 0, &own.list.list, &own.between, &reads, &writes);
+            record(level == 0, compute, &own.list.list, &own.between, &reads, &writes);
         }
         own.list.close();
         // SAFETY: a live buffer.
@@ -1013,15 +1019,15 @@ impl Host {
     }
 
     /// A list of ours open for recording, and its buffer.
-    fn own_list(&self) -> Option<Own> {
-        let pooled = POOL.lock().unwrap_or_else(|e| e.into_inner()).pop();
+    fn own_list(&self, compute: bool) -> Option<Own> {
+        let pooled = POOL[usize::from(compute)].lock().unwrap_or_else(|e| e.into_inner()).pop();
         if let Some(own) = pooled {
             own.list.reset();
             return Some(own);
         }
         let between = self.uav_buffer(BETWEEN)?;
         name(&between, || "copies of title memory on the card".into());
-        let list = self.new_list().ok()?;
+        let list = self.new_list_for(compute).ok()?;
         Some(Own { list, between })
     }
 }
@@ -1364,17 +1370,18 @@ mod tests {
             (*x, *y) = (i as u8 ^ (i >> 8) as u8, 0xee);
         }
         let was = a_bytes.to_vec();
-        let own = host.own_list().unwrap();
+        let own = host.own_list(false).unwrap();
         // Within `a` (there and back), from `a` to `b`, and a read alone.
         record(
             true,
+            false,
             &own.list.list,
             &own.between,
             &[(&a, 33, 0, 100), (&a, 2000, 256, 100), (&a, 5001, 512, 7), (&a, 9, 1024, 4)],
             &[(&a, 2000, 0, 100), (&a, 33, 256, 100), (&b, 77, 512, 7)],
         );
         // A level behind it, of what it wrote.
-        record(false, &own.list.list, &own.between, &[(&b, 77, 2048, 7)], &[(&b, 1077, 2048, 7)]);
+        record(false, false, &own.list.list, &own.between, &[(&b, 77, 2048, 7)], &[(&b, 1077, 2048, 7)]);
         own.list.close();
         // A list behind it that uses the buffers in other ways.
         let next = host.new_list().unwrap();
@@ -1400,8 +1407,8 @@ mod tests {
         a_bytes[33..133].copy_from_slice(&was[33..133]);
         assert_eq!(a_bytes, &was[..]);
         // As the landing does: its next use records anew.
-        POOL.lock().unwrap().push(own);
-        let own = host.own_list().unwrap();
+        POOL[0].lock().unwrap().push(own);
+        let own = host.own_list(false).unwrap();
         own.list.close();
     }
 

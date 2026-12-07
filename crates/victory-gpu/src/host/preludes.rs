@@ -28,7 +28,8 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::Mutex;
 
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_COMMAND_LIST_TYPE_DIRECT, ID3D12CommandAllocator, ID3D12Device, ID3D12GraphicsCommandList,
+    D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_COMMAND_LIST_TYPE_DIRECT, ID3D12CommandAllocator, ID3D12Device,
+    ID3D12GraphicsCommandList,
 };
 
 /// Preludes always come from the shared pool.
@@ -46,18 +47,21 @@ struct Pool {
     lists: VecDeque<(u64, ID3D12GraphicsCommandList)>,
 }
 
+impl Pool {
+    const fn new() -> Self {
+        Self { current: None, allocators: VecDeque::new(), lists: VecDeque::new() }
+    }
+}
+
 // SAFETY: D3D12 objects are free-threaded; the pool's lock orders who
 // takes them.
 unsafe impl Send for Pool {}
 
-static POOL: Mutex<Pool> = Mutex::new(Pool {
-    current: None,
-    allocators: VecDeque::new(),
-    lists: VecDeque::new(),
-});
+/// Separate prelude pools for `DIRECT` (`[0]`) and `COMPUTE` (`[1]`) queues.
+static POOLS: [Mutex<Pool>; 2] = [const { Mutex::new(Pool::new()) }; 2];
 
-fn pool() -> std::sync::MutexGuard<'static, Pool> {
-    POOL.lock().unwrap_or_else(|e| e.into_inner())
+fn pool(compute: bool) -> std::sync::MutexGuard<'static, Pool> {
+    POOLS[usize::from(compute)].lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Allocators and lists made since the start.
@@ -78,11 +82,17 @@ fn finished_front<T>(queue: &mut VecDeque<(u64, T)>, finished: u64) -> Option<T>
 /// after another (one thread prepares a submission).
 pub(super) fn take(
     device: &ID3D12Device,
+    compute: bool,
     submission: u64,
     finished: u64,
 ) -> windows::core::Result<(ID3D12CommandAllocator, ID3D12GraphicsCommandList)> {
+    let list_type = if compute {
+        D3D12_COMMAND_LIST_TYPE_COMPUTE
+    } else {
+        D3D12_COMMAND_LIST_TYPE_DIRECT
+    };
     let (allocator, fresh, list) = {
-        let mut pool = pool();
+        let mut pool = pool(compute);
         let (allocator, fresh) = match &pool.current {
             Some((s, allocator)) if *s == submission => (Some(allocator.clone()), false),
             _ => {
@@ -107,14 +117,14 @@ pub(super) fn take(
             }
             None => {
                 MADE[0].fetch_add(1, Relaxed);
-                device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?
+                device.CreateCommandAllocator(list_type)?
             }
         };
         if fresh {
             // Another submission's allocator that came in meanwhile waits
             // for its submission like the others (it is never dropped while
             // its lists may run).
-            let mut pool = pool();
+            let mut pool = pool(compute);
             if let Some(other) = pool.current.replace((submission, allocator.clone())) {
                 pool.allocators.push_back(other);
             }
@@ -126,7 +136,7 @@ pub(super) fn take(
             }
             None => {
                 MADE[1].fetch_add(1, Relaxed);
-                device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?
+                device.CreateCommandList(0, list_type, &allocator, None)?
             }
         };
         Ok((allocator, list))
@@ -135,8 +145,8 @@ pub(super) fn take(
 
 /// The closed prelude `list` of submission `submission`: taken again once
 /// that submission has finished.
-pub(super) fn recorded(submission: u64, list: ID3D12GraphicsCommandList) {
-    pool().lists.push_back((submission, list));
+pub(super) fn recorded(compute: bool, submission: u64, list: ID3D12GraphicsCommandList) {
+    pool(compute).lists.push_back((submission, list));
 }
 
 /// Lets go of what finished submissions left beyond a few (under the commit
@@ -146,24 +156,23 @@ pub(super) fn recorded(submission: u64, list: ID3D12GraphicsCommandList) {
 pub(super) fn trim(finished: u64) {
     const KEEP_ALLOCATORS: usize = 4;
     const KEEP_LISTS: usize = 64;
-    let (allocators, lists) = {
-        let mut pool = pool();
-        let mut allocators = Vec::new();
+    let mut allocators = Vec::new();
+    let mut lists = Vec::new();
+    for compute in [false, true] {
+        let mut pool = pool(compute);
         while pool.allocators.len() > KEEP_ALLOCATORS {
             match finished_front(&mut pool.allocators, finished) {
                 Some(a) => allocators.push(a),
                 None => break,
             }
         }
-        let mut lists = Vec::new();
         while pool.lists.len() > KEEP_LISTS {
             match finished_front(&mut pool.lists, finished) {
                 Some(l) => lists.push(l),
                 None => break,
             }
         }
-        (allocators, lists)
-    };
+    }
     // Freed outside the lock.
     drop((allocators, lists));
 }
@@ -172,13 +181,14 @@ pub(super) fn trim(finished: u64) {
 /// kept now (the current allocator among them).
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 pub(crate) fn counts() -> [u64; 4] {
-    let pool = pool();
-    [
-        MADE[0].load(Relaxed),
-        MADE[1].load(Relaxed),
-        (pool.allocators.len() + usize::from(pool.current.is_some())) as u64,
-        pool.lists.len() as u64,
-    ]
+    let mut kept_allocators = 0u64;
+    let mut kept_lists = 0u64;
+    for compute in [false, true] {
+        let pool = pool(compute);
+        kept_allocators += (pool.allocators.len() + usize::from(pool.current.is_some())) as u64;
+        kept_lists += pool.lists.len() as u64;
+    }
+    [MADE[0].load(Relaxed), MADE[1].load(Relaxed), kept_allocators, kept_lists]
 }
 
 #[cfg(test)]
@@ -233,9 +243,9 @@ mod tests {
             for submission in BASE + 1..=BASE + 6 {
                 let mut lists = Vec::new();
                 for _ in 0..3 {
-                    let (_, list) = take(&device, submission, finished).unwrap();
+                    let (_, list) = take(&device, false, submission, finished).unwrap();
                     list.Close().unwrap();
-                    recorded(submission, list.clone());
+                    recorded(false, submission, list.clone());
                     lists.push(Some(list.cast::<ID3D12CommandList>().unwrap()));
                 }
                 queue.ExecuteCommandLists(&lists);
@@ -288,5 +298,61 @@ mod tests {
         assert_eq!(finished_front(&mut queue, 4), Some("b"));
         assert_eq!(finished_front(&mut queue, 5), None);
         assert_eq!(queue.len(), 1);
+    }
+
+    #[test]
+    fn compute_preludes_run_on_compute_queue_and_stay_isolated_from_direct() {
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: plain device creation for unit test.
+        unsafe {
+            let _ = D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device);
+        }
+        let Some(device) = device else { return };
+        const BASE: u64 = 1 << 41;
+        // SAFETY: compute queue, compute preludes, and fence synchronized before cleanup.
+        unsafe {
+            let info_q = device.cast::<ID3D12InfoQueue>().ok();
+            let before_msgs = info_q.as_ref().map_or(0, |q| q.GetNumStoredMessages());
+            let queue: ID3D12CommandQueue = device
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                    Type: D3D12_COMMAND_LIST_TYPE_COMPUTE,
+                    ..Default::default()
+                })
+                .unwrap();
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            for submission in BASE + 1..=BASE + 4 {
+                let (_, list) = take(&device, true, submission, submission.saturating_sub(2)).unwrap();
+                list.Close().unwrap();
+                recorded(true, submission, list.clone());
+                queue.ExecuteCommandLists(&[Some(list.cast::<ID3D12CommandList>().unwrap())]);
+                queue.Signal(&fence, submission).unwrap();
+                fence
+                    .SetEventOnCompletion(submission, windows::Win32::Foundation::HANDLE::default())
+                    .unwrap();
+            }
+            if let Some(info) = info_q {
+                let total = info.GetNumStoredMessages();
+                let mut errors = Vec::new();
+                for i in before_msgs..total {
+                    let mut len = 0usize;
+                    let _ = info.GetMessage(i, None, &mut len);
+                    let mut bytes = vec![0u64; len.div_ceil(8)];
+                    let message = bytes.as_mut_ptr().cast::<D3D12_MESSAGE>();
+                    if info.GetMessage(i, Some(message), &mut len).is_ok()
+                        && matches!(
+                            (*message).Severity,
+                            D3D12_MESSAGE_SEVERITY_ERROR | D3D12_MESSAGE_SEVERITY_CORRUPTION
+                        )
+                    {
+                        errors.push(
+                            std::ffi::CStr::from_ptr((*message).pDescription.cast())
+                                .to_string_lossy()
+                                .into_owned(),
+                        );
+                    }
+                }
+                assert!(errors.is_empty(), "{errors:?}");
+            }
+        }
     }
 }

@@ -138,6 +138,10 @@ struct List {
     /// ([`thin`]; then there is no `host`).
     #[cfg(windows)]
     thin: thin::Front,
+    /// Whether `kind == 2` recordings may acquire a `D3D12_COMMAND_LIST_TYPE_COMPUTE`
+    /// host list (`false` for direct/non-thin lists or after fallback to `DIRECT`).
+    #[cfg(windows)]
+    allow_compute: bool,
 }
 
 /// One part of a title list cut at its waits: the waits the queue stands
@@ -309,7 +313,8 @@ pub(crate) fn host_list<'a>(this: This) -> Option<&'a crate::host::HostList> {
 /// on its way through the line of submissions, each grown as it came. The
 /// growing was a fifth of what the submitting thread spent in the heap.)
 #[cfg(windows)]
-pub(crate) struct Detached(Box<Taken>);
+#[derive(Clone)]
+pub(crate) struct Detached(std::sync::Arc<Taken>);
 
 #[cfg(windows)]
 struct Taken {
@@ -317,6 +322,15 @@ struct Taken {
     _uploads: Vec<Upload>,
     _state: crate::draw::State,
 }
+
+// SAFETY: `Taken` holds a closed `HostList` (whose methods serialize interior
+// state via locks/atomics) plus `_uploads`/`_state` that are only mutated or
+// dropped when uniquely owned (`Arc::get_mut` / `Arc::try_unwrap`).
+#[cfg(windows)]
+unsafe impl Send for Taken {}
+// SAFETY: same invariant as `Send` above (`host()` only takes shared `&HostList`).
+#[cfg(windows)]
+unsafe impl Sync for Taken {}
 
 #[cfg(windows)]
 impl Detached {
@@ -328,7 +342,18 @@ impl Detached {
     /// has completed, without waiting for the full `bury_lag` (64 submissions)
     /// allocator delay: preventing dynamic slot exhaustion at ~10k draws/frame.
     pub(crate) fn release_tables(&mut self) {
-        self.0._state.tables_done();
+        if let Some(taken) = std::sync::Arc::get_mut(&mut self.0) {
+            taken._state.tables_done();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_for_test(host: crate::host::HostList) -> Self {
+        Self(std::sync::Arc::new(Taken {
+            host,
+            _uploads: Vec::new(),
+            _state: crate::draw::State::default(),
+        }))
     }
 }
 
@@ -350,7 +375,7 @@ unsafe impl Send for Idle {}
 /// four in ten a budget and an argument buffer (run 61: "104 host lists
 /// made 21.2 ms" a frame, and the graphics kernel's time to free them).
 #[cfg(windows)]
-static IDLE: std::sync::Mutex<(Vec<Idle>, u64)> = std::sync::Mutex::new((Vec::new(), 0));
+static IDLE: std::sync::Mutex<([Vec<Idle>; 2], u64)> = std::sync::Mutex::new(([Vec::new(), Vec::new()], 0));
 
 /// The most host lists kept idle (128 were too few: flights land several at
 /// a time, so lists were thrown away and others made in the same frame, with
@@ -367,7 +392,9 @@ pub(crate) fn trim_idle() {
     let dropped = {
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
         idle.1 = 0;
-        std::mem::take(&mut idle.0)
+        let a = std::mem::take(&mut idle.0[0]);
+        let b = std::mem::take(&mut idle.0[1]);
+        (a, b)
     };
     drop(dropped);
 }
@@ -379,13 +406,14 @@ const fn pools() -> bool {
     true
 }
 
-/// A host list open for recording: one that has run, as a title's list is
-/// after its reset, or a new one.
+/// A host list open for recording (`COMPUTE` if `compute`): one that has run,
+/// as a title's list is after its reset, or a new one.
 #[cfg(windows)]
-fn fresh_list() -> Option<crate::host::HostList> {
+fn fresh_list_for(compute: bool) -> Option<crate::host::HostList> {
+    let idx = usize::from(compute);
     let idle = {
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-        let taken = idle.0.pop();
+        let taken = idle.0[idx].pop();
         if let Some(Idle(_, bytes)) = &taken {
             idle.1 -= bytes;
         }
@@ -393,14 +421,32 @@ fn fresh_list() -> Option<crate::host::HostList> {
     };
     match idle {
         Some(Idle(list, _)) => Some(list),
-        None => crate::host::host().and_then(|h| h.new_list().ok()),
+        None => crate::host::host().and_then(|h| h.new_list_for(compute).ok()),
+    }
+}
+
+#[cfg(windows)]
+fn recycle_host(host: crate::host::HostList) {
+    if !pools() {
+        return;
+    }
+    let idx = usize::from(host.is_compute());
+    if IDLE.lock().unwrap_or_else(|e| e.into_inner()).0[idx].len() >= IDLE_MOST.0 {
+        return;
+    }
+    host.reset_for_pool();
+    let bytes = host.scratch_kept();
+    let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+    if idle.0[idx].len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
+        idle.0[idx].push(Idle(host, bytes));
+        idle.1 += bytes;
     }
 }
 
 /// The host sides of lists whose submission has run (submissions are
 /// waited for; `ran` names the ones it ran, by their place in `lists`):
 /// what they held is let go, as before, and the host lists are reset and
-/// kept for [`fresh_list`].
+/// kept for [`fresh_list_for`].
 #[cfg(windows)]
 pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
     let lag = crate::host::bury_lag() > 0;
@@ -408,7 +454,9 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
     if !pools() {
         if lag {
             for Detached(taken) in lists {
-                let Taken { host, _uploads, _state } = *taken;
+                let Ok(Taken { host, _uploads, _state }) = std::sync::Arc::try_unwrap(taken) else {
+                    continue;
+                };
                 retired.push((_uploads, _state));
                 drop(host);
             }
@@ -419,7 +467,9 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         return;
     }
     for (i, Detached(taken)) in lists.into_iter().enumerate() {
-        let Taken { host, _uploads, _state } = *taken;
+        let Ok(Taken { host, _uploads, _state }) = std::sync::Arc::try_unwrap(taken) else {
+            continue;
+        };
         // Batch retired upload/state drops into one `retire()` call per
         // `recycle()` instead of locking the graveyard mutex per list.
         if lag {
@@ -428,18 +478,10 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
             drop(_state);
             drop(_uploads);
         }
-        if !ran.contains(&i) || IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= IDLE_MOST.0 {
+        if !ran.contains(&i) {
             continue;
         }
-        // As the title's reset does: what the list kept for its commands
-        // goes (or retires), its allocator stays.
-        host.reset_for_pool();
-        let bytes = host.scratch_kept();
-        let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-        if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
-            idle.0.push(Idle(host, bytes));
-            idle.1 += bytes;
-        }
+        recycle_host(host);
     }
     if !retired.is_empty() {
         crate::host::retire(retired);
@@ -478,7 +520,7 @@ fn cut(this: This, wait: ValueWait) {
         list.gate.push(wait);
         return;
     }
-    let Some(fresh) = fresh_list() else {
+    let Some(fresh) = fresh_list_for(current.is_compute()) else {
         // shortcut: without a new host list the wait stands before the part
         // it was recorded in.
         static ONCE: std::sync::Once = std::sync::Once::new();
@@ -499,6 +541,55 @@ fn cut(this: This, wait: ValueWait) {
     if list.host.is_some() {
         with_state(this, |host, s| s.replay(host));
     }
+}
+
+/// Switches an open `COMPUTE` title list onto a fresh `DIRECT` host list when
+/// an op requires graphics capabilities: closes and preserves any prior
+/// `COMPUTE` work as an earlier `Part` so nothing (`EXTERNAL`, `UPLOAD`,
+/// `texture::host_written`) is lost or re-executed twice.
+#[cfg(windows)]
+pub(crate) fn fallback_to_direct(this: This) {
+    if this.is_null() {
+        return;
+    }
+    // SAFETY: `thin::translate` is the sole mutator of `this` while translating.
+    let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+    list.allow_compute = false;
+    let Some(fresh) = fresh_list_for(false) else {
+        return;
+    };
+    if let Some(old) = list.host.take() {
+        old.close();
+        fresh.flush_pending_planes(&old);
+        let waits = std::mem::take(&mut list.gate);
+        list.earlier.push(Part { waits, host: old, state: None });
+    }
+    list.host = Some(fresh);
+    with_state(this, |host, s| s.replay(host));
+}
+
+/// Completes fallback when `HostList::close` discovers depth-plane passes that
+/// require a `DIRECT` queue: keeps the already-closed `COMPUTE` list in
+/// `earlier`, runs its queued plane passes on a fresh `DIRECT` list, and closes
+/// it.
+#[cfg(windows)]
+pub(crate) fn fallback_close_to_direct(this: This) {
+    if this.is_null() {
+        return;
+    }
+    // SAFETY: `thin::translate` is the sole mutator of `this` while translating.
+    let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+    list.allow_compute = false;
+    let Some(fresh) = fresh_list_for(false) else {
+        return;
+    };
+    if let Some(old) = list.host.take() {
+        fresh.flush_pending_planes(&old);
+        let waits = std::mem::take(&mut list.gate);
+        list.earlier.push(Part { waits, host: old, state: None });
+    }
+    fresh.close();
+    list.host = Some(fresh);
 }
 
 /// List `second` translated the later pieces of a recording whose earlier
@@ -654,7 +745,7 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
             .map(|part| {
                 (
                     part.waits,
-                    Detached(Box::new(Taken {
+                    Detached(std::sync::Arc::new(Taken {
                         host: part.host,
                         _uploads: Vec::new(),
                         _state: part.state.unwrap_or_default(),
@@ -664,7 +755,7 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
             .collect();
         pieces.push((
             gate,
-            Detached(Box::new(Taken {
+            Detached(std::sync::Arc::new(Taken {
                 host,
                 _uploads: uploads,
                 _state: state,
@@ -721,7 +812,7 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
         order.push(taken.len());
         taken.push((
             this,
-            Detached(Box::new(Taken {
+            Detached(std::sync::Arc::new(Taken {
                 host,
                 _uploads: uploads,
                 _state: state,
@@ -860,6 +951,8 @@ fn boxed_inner(kind: u32, pipeline: This, thin: bool, with_host: bool) -> Box<Li
         gate: Vec::new(),
         #[cfg(windows)]
         thin: Default::default(),
+        #[cfg(windows)]
+        allow_compute: false,
     });
     #[cfg(not(windows))]
     let _ = pipeline;
@@ -923,8 +1016,15 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
         list.earlier.clear();
         list.gate.clear();
+        let want_compute = list.allow_compute && list.kind == 2;
+        if let Some(existing) = list.host.as_ref()
+            && existing.is_compute() != want_compute
+            && let Some(old) = list.host.take()
+        {
+            drop(old);
+        }
         if list.host.is_none() {
-            list.host = fresh_list();
+            list.host = fresh_list_for(want_compute);
             true
         } else {
             false
@@ -973,12 +1073,13 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
             // (`HostList::transition`); subresources are not told apart.
             let wanted = crate::host::texture_state(b.last as u32);
             let (texture, before) = list.transition(b.first, wanted)?;
+            let last = list.legal_state_for(texture, wanted)?;
             Some(Barrier {
                 kind: 0,
                 flags: 0,
                 first: texture.as_raw().cast_const().cast(),
                 second: 0xffff_ffff | (u64::from(before) << 32),
-                last: u64::from(crate::host::legal_state(texture, wanted)),
+                last: u64::from(last),
             })
         }
         1 => Some(Barrier {
@@ -1077,7 +1178,9 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
 pub(crate) fn ensure_state_from(list: &crate::host::HostList, resource: This, state: u32) -> Option<u32> {
     use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATES as State;
     let (texture, before) = list.transition(resource, state)?;
-    let state = crate::host::legal_state(texture, state);
+    let Some(state) = list.legal_state_for(texture, state) else {
+        return Some(before);
+    };
     let barrier = crate::host::transition(texture, State(before as i32), State(state as i32));
     // SAFETY: an open list and a live texture (the list's states hold
     // it).
@@ -1600,6 +1703,10 @@ extern "system" fn resolve(
         use windows::core::Interface;
         const RESOLVE_DEST: u32 = 0x1000;
         const RESOLVE_SOURCE: u32 = 0x2000;
+        if list.is_compute() {
+            list.mark_compute_illegal();
+            return;
+        }
         if unlike(dst, src) {
             return;
         }
@@ -1686,6 +1793,10 @@ extern "system" fn clear_rtv(
             unsafe { std::slice::from_raw_parts(rects.cast(), count as usize) }
         });
         const RENDER_TARGET: u32 = 0x4;
+        if list.is_compute() {
+            list.mark_compute_illegal();
+            return;
+        }
         let rtv = host.rtv(Some(texture), record.desc().as_ref());
         // SAFETY: an open list, a fresh view of a live texture.
         unsafe {
@@ -1722,6 +1833,10 @@ extern "system" fn clear_dsv(
         else {
             return;
         };
+        if list.is_compute() {
+            list.mark_compute_illegal();
+            return;
+        }
         let (Some(texture), Some(host)) = (
             crate::resource::host_resource(record.resource),
             crate::host::host(),
@@ -2098,7 +2213,13 @@ extern "system" fn sample_mask_x(this: This, mask: u64) {
         return;
     }
     #[cfg(windows)]
-    with_state(this, |_, s| s.set_sample_mask(mask));
+    with_state(this, |list, s| {
+        if list.is_compute() {
+            list.mark_compute_illegal();
+            return;
+        }
+        s.set_sample_mask(mask);
+    });
     #[cfg(not(windows))]
     let _ = this;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -2147,7 +2268,13 @@ mod state {
     }
 
     pub(super) extern "system" fn topology(this: This, topology: u32) {
-        with_state(this, |list, s| s.set_topology(list, topology));
+        with_state(this, |list, s| {
+            if list.is_compute() {
+                list.mark_compute_illegal();
+                return;
+            }
+            s.set_topology(list, topology);
+        });
     }
     pub(super) extern "system" fn viewports(
         this: This,
@@ -2156,22 +2283,50 @@ mod state {
     ) {
         // (Through the draw state, which keeps them for the host list
         // that continues this one after a cut: `State::replay`.)
-        with_state(this, |list, s| s.set_viewports(list, items(viewports, count)));
+        with_state(this, |list, s| {
+            if list.is_compute() {
+                list.mark_compute_illegal();
+                return;
+            }
+            s.set_viewports(list, items(viewports, count));
+        });
     }
     pub(super) extern "system" fn scissors(this: This, count: u32, rects: *const RECT) {
-        with_state(this, |list, s| s.set_scissors(list, items(rects, count)));
+        with_state(this, |list, s| {
+            if list.is_compute() {
+                list.mark_compute_illegal();
+                return;
+            }
+            s.set_scissors(list, items(rects, count));
+        });
     }
     pub(super) extern "system" fn blend_factor(this: This, factor: *const [f32; 4]) {
         with_state(this, |list, s| {
+            if list.is_compute() {
+                list.mark_compute_illegal();
+                return;
+            }
             // SAFETY: the title passes four floats or null.
             s.set_blend_factor(list, unsafe { factor.as_ref() })
         });
     }
     pub(super) extern "system" fn stencil_ref(this: This, reference: u32) {
-        with_state(this, |list, s| s.set_stencil_ref(list, reference));
+        with_state(this, |list, s| {
+            if list.is_compute() {
+                list.mark_compute_illegal();
+                return;
+            }
+            s.set_stencil_ref(list, reference);
+        });
     }
     pub(super) extern "system" fn depth_bounds(this: This, min: f32, max: f32) {
-        with_state(this, |list, s| s.set_depth_bounds(list, min, max));
+        with_state(this, |list, s| {
+            if list.is_compute() {
+                list.mark_compute_illegal();
+                return;
+            }
+            s.set_depth_bounds(list, min, max);
+        });
     }
     pub(super) extern "system" fn heaps(this: This, count: u32, heaps: *const This) {
         with_state(this, |_, s| s.set_heaps(items(heaps, count)));
@@ -2180,7 +2335,13 @@ mod state {
         with_state(this, |_, s| s.set_table(true, slot, handle));
     }
     pub(super) extern "system" fn graphics_table(this: This, slot: u32, handle: u64) {
-        with_state(this, |_, s| s.set_table(false, slot, handle));
+        with_state(this, |list, s| {
+            if list.is_compute() {
+                list.mark_compute_illegal();
+                return;
+            }
+            s.set_table(false, slot, handle);
+        });
     }
     pub(super) extern "system" fn compute_constant(this: This, slot: u32, value: u32, offset: u32) {
         with_state(this, |_, s| s.set_constants(true, slot, &[value], offset));
@@ -2191,7 +2352,13 @@ mod state {
         value: u32,
         offset: u32,
     ) {
-        with_state(this, |_, s| s.set_constants(false, slot, &[value], offset));
+        with_state(this, |list, s| {
+            if list.is_compute() {
+                list.mark_compute_illegal();
+                return;
+            }
+            s.set_constants(false, slot, &[value], offset);
+        });
     }
     pub(super) extern "system" fn compute_constants(
         this: This,
@@ -2211,8 +2378,12 @@ mod state {
         values: *const u32,
         offset: u32,
     ) {
-        with_state(this, |_, s| {
-            s.set_constants(false, slot, items(values, count), offset)
+        with_state(this, |list, s| {
+            if list.is_compute() {
+                list.mark_compute_illegal();
+                return;
+            }
+            s.set_constants(false, slot, items(values, count), offset);
         });
     }
     /// Root constant buffer, shader resource and unordered access views.
@@ -2220,11 +2391,23 @@ mod state {
         with_state(this, |_, s| s.set_view(true, slot, address));
     }
     pub(super) extern "system" fn graphics_view(this: This, slot: u32, address: u64) {
-        with_state(this, |_, s| s.set_view(false, slot, address));
+        with_state(this, |list, s| {
+            if list.is_compute() {
+                list.mark_compute_illegal();
+                return;
+            }
+            s.set_view(false, slot, address);
+        });
     }
     pub(super) extern "system" fn index_buffer(this: This, view: *const IndexView) {
         // SAFETY: the title passes a view or null.
-        with_state(this, |_, s| s.set_index_buffer(unsafe { view.as_ref() }));
+        with_state(this, |list, s| {
+            if list.is_compute() {
+                list.mark_compute_illegal();
+                return;
+            }
+            s.set_index_buffer(unsafe { view.as_ref() });
+        });
     }
     pub(super) extern "system" fn vertex_buffers(
         this: This,
@@ -2232,7 +2415,11 @@ mod state {
         count: u32,
         views: *const VertexView,
     ) {
-        with_state(this, |_, s| {
+        with_state(this, |list, s| {
+            if list.is_compute() {
+                list.mark_compute_illegal();
+                return;
+            }
             if views.is_null() {
                 s.clear_vertex_buffers(start, count);
             } else {
@@ -2264,7 +2451,13 @@ mod state {
             } else {
                 items(handles, count)
             };
-            with_state(this, |list, s| s.set_targets(list, slice, depth));
+            with_state(this, |list, s| {
+                if list.is_compute() {
+                    list.mark_compute_illegal();
+                    return;
+                }
+                s.set_targets(list, slice, depth);
+            });
             return;
         }
         let handles: Vec<u64> = if one_range != 0 && !handles.is_null() {
@@ -2274,7 +2467,13 @@ mod state {
         } else {
             items(handles, count).to_vec()
         };
-        with_state(this, |list, s| s.set_targets(list, &handles, depth));
+        with_state(this, |list, s| {
+            if list.is_compute() {
+                list.mark_compute_illegal();
+                return;
+            }
+            s.set_targets(list, &handles, depth);
+        });
     }
     pub(super) extern "system" fn draw(
         this: This,
@@ -2285,6 +2484,10 @@ mod state {
     ) {
         super::count_draw();
         with_state(this, |list, s| {
+            if list.is_compute() {
+                list.mark_compute_illegal();
+                return;
+            }
             s.draw(list, vertices, instances, first, first_instance)
         });
     }
@@ -2300,7 +2503,13 @@ mod state {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!(x, y, z, "a mesh dispatch with y or z groups"));
         }
-        with_state(this, |list, s| s.dispatch_mesh(list, x));
+        with_state(this, |list, s| {
+            if list.is_compute() {
+                list.mark_compute_illegal();
+                return;
+            }
+            s.dispatch_mesh(list, x);
+        });
     }
     /// `DispatchMeshX(x, flags, indirect arguments, payload)`.
     /// shortcut: dispatches whose group count is in GPU memory (indirect)
@@ -2319,7 +2528,13 @@ mod state {
             ONCE.call_once(|| tracing::warn!("indirect mesh dispatches dropped"));
             return;
         }
-        with_state(this, |list, s| s.dispatch_mesh(list, x));
+        with_state(this, |list, s| {
+            if list.is_compute() {
+                list.mark_compute_illegal();
+                return;
+            }
+            s.dispatch_mesh(list, x);
+        });
     }
     pub(super) extern "system" fn draw_indexed(
         this: This,
@@ -2331,6 +2546,10 @@ mod state {
     ) {
         super::count_draw();
         with_state(this, |list, s| {
+            if list.is_compute() {
+                list.mark_compute_illegal();
+                return;
+            }
             s.draw_indexed(list, indices, instances, first, base, first_instance)
         });
     }
@@ -2584,6 +2803,17 @@ impl ValueWait {
             _ => true,
         }
     }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(address: u64, reference: u64) -> Self {
+        Self {
+            address,
+            comparison: 3,
+            reference,
+            wide: true,
+            mask: u32::MAX,
+        }
+    }
 }
 
 /// The waits lists recorded since their last reset, by list.
@@ -2747,10 +2977,11 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
         // barrier requests those accesses/layouts so they do not stay stuck in
         // either state across ExecuteCommandLists.
         let mut split_items: Option<Vec<groups::Item>> = None;
+        let compute = list.is_compute();
         if let Some(raw) = items.as_deref() {
             use windows::Win32::Graphics::Direct3D12::*;
             const UNORDERED_ACCESS: u32 = 0x8;
-            const SHADER_READ: u32 = 0x40 | 0x80; // NON_PIXEL_SHADER_RESOURCE | PIXEL_SHADER_RESOURCE
+            let shader_read: u32 = if compute { 0x40 } else { 0x40 | 0x80 };
             let is_uav_layout = |layout: u32| {
                 layout == D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS.0 as u32
                     || layout == D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_UNORDERED_ACCESS.0 as u32
@@ -2768,10 +2999,11 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
                     || layout == D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_SHADER_RESOURCE.0 as u32
             };
             let yt_open = crate::phone_screen::is_youtube_open();
-            let split_depth = groups::on() && groups::targets() && enhanced();
+            let split_depth = !compute && groups::on() && groups::targets() && enhanced();
             let split_uav = groups::on() && enhanced();
             for (i, item) in raw.iter().enumerate() {
-                if yt_open
+                if !compute
+                    && yt_open
                     && let groups::Item::Texture(tb) = item
                     && tb.scopes.access_before & groups::access::RENDER_TARGET != 0
                     && !tb.resource.is_null()
@@ -2790,7 +3022,7 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
                         && (tb.scopes.access_after & groups::access::SHADER_RESOURCE != 0
                             || is_read_layout(tb.layout_after))
                     {
-                        let prev = ensure_state_from(list, tb.resource, SHADER_READ);
+                        let prev = ensure_state_from(list, tb.resource, shader_read);
                         if split_uav
                             && prev == Some(UNORDERED_ACCESS)
                             && texture_kind(tb.resource) == groups::Texture::Plain
@@ -3055,7 +3287,7 @@ fn value_written(this: This, address: u64, value: u64) {
         let Some(current) = list.host.as_ref() else {
             return;
         };
-        let Some(fresh) = fresh_list() else {
+        let Some(fresh) = fresh_list_for(current.is_compute()) else {
             return;
         };
         current.close();

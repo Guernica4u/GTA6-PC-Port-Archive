@@ -691,6 +691,65 @@ pub(crate) fn valid(s: Scopes) -> Option<Scopes> {
     scopes_valid(&v).then_some(v)
 }
 
+/// Sanitizes an enhanced global barrier's sync and access scopes so it is valid
+/// on a `D3D12_COMMAND_LIST_TYPE_COMPUTE` command list.
+pub(crate) fn for_compute(s: Scopes) -> Scopes {
+    const GRAPHICS_ONLY_SYNC: u32 = sync::DRAW
+        | sync::INDEX_INPUT
+        | sync::VERTEX_SHADING
+        | sync::PIXEL_SHADING
+        | sync::DEPTH_STENCIL
+        | sync::RENDER_TARGET
+        | sync::RESOLVE
+        | sync::ALL_SHADING
+        | sync::NON_PIXEL_SHADING;
+    const COMPUTE_ALLOWED_ACCESS: u32 = access::CONSTANT_BUFFER
+        | access::UNORDERED_ACCESS
+        | access::SHADER_RESOURCE
+        | access::INDIRECT_ARGUMENT
+        | access::COPY_DEST
+        | access::COPY_SOURCE
+        | access::NO_ACCESS;
+    let sanitize_sync = |mut sy: u32| {
+        if sy == sync::NONE {
+            return sync::NONE;
+        }
+        if sy & sync::ALL != 0 {
+            return sync::ALL;
+        }
+        if sy & GRAPHICS_ONLY_SYNC != 0 {
+            sy = (sy & !GRAPHICS_ONLY_SYNC) | sync::COMPUTE_SHADING;
+        }
+        sy & (sync::COMPUTE_SHADING | sync::COPY | sync::EXECUTE_INDIRECT | sync::CLEAR_UNORDERED_ACCESS_VIEW | sync::SPLIT)
+    };
+    let sanitize_access = |a: u32| {
+        if a == access::COMMON {
+            access::COMMON
+        } else {
+            let masked = a & COMPUTE_ALLOWED_ACCESS;
+            if masked == 0 { access::COMMON } else { masked }
+        }
+    };
+    let candidate = Scopes {
+        sync_before: sanitize_sync(s.sync_before),
+        sync_after: sanitize_sync(s.sync_after),
+        access_before: sanitize_access(s.access_before),
+        access_after: sanitize_access(s.access_after),
+    };
+    let fallback = Scopes {
+        sync_before: sync::ALL,
+        sync_after: sync::ALL,
+        access_before: access::COMMON,
+        access_after: access::COMMON,
+    };
+    let Some(mut out) = valid(candidate) else {
+        return fallback;
+    };
+    out.sync_before = sanitize_sync(out.sync_before);
+    out.sync_after = sanitize_sync(out.sync_after);
+    if scopes_valid(&out) { out } else { fallback }
+}
+
 /// D3D12 `D3D12_BARRIER_LAYOUT` integer values used by enhanced texture barriers.
 #[allow(dead_code)]
 pub(crate) mod layout {
@@ -1474,6 +1533,47 @@ mod tests {
             Plan::Global(scopes(sync::ALL_SHADING, SRV, sync::ALL_SHADING, UAV))
         );
     }
+
+    #[test]
+    fn for_compute_strips_graphics_sync_and_access_and_preserves_valid() {
+        const FORBIDDEN_SYNC: u32 = sync::DRAW
+            | sync::INDEX_INPUT
+            | sync::VERTEX_SHADING
+            | sync::PIXEL_SHADING
+            | sync::DEPTH_STENCIL
+            | sync::RENDER_TARGET
+            | sync::RESOLVE
+            | sync::ALL_SHADING
+            | sync::NON_PIXEL_SHADING;
+        const FORBIDDEN_ACCESS: u32 = access::VERTEX_BUFFER
+            | access::INDEX_BUFFER
+            | access::RENDER_TARGET
+            | access::DEPTH_STENCIL_WRITE
+            | access::DEPTH_STENCIL_READ
+            | access::RESOLVE_DEST
+            | access::RESOLVE_SOURCE
+            | access::SHADING_RATE_SOURCE;
+        for &(sb, ab) in super::title::SIDES.iter() {
+            for &(sa, aa) in super::title::SIDES.iter() {
+                let c = for_compute(scopes(sb, ab, sa, aa));
+                assert!(scopes_valid(&c), "invalid compute scope: {c:x?}");
+                assert_eq!(c.sync_before & FORBIDDEN_SYNC, 0, "sync_before {c:x?}");
+                assert_eq!(c.sync_after & FORBIDDEN_SYNC, 0, "sync_after {c:x?}");
+                assert_eq!(c.access_before & FORBIDDEN_ACCESS, 0, "access_before {c:x?}");
+                assert_eq!(c.access_after & FORBIDDEN_ACCESS, 0, "access_after {c:x?}");
+            }
+        }
+        // COPY + PIXEL_SHADING with SRV + COPY_SOURCE previously triggered
+        // `usual_sync(SHADER_RESOURCE) -> ALL_SHADING` inside `valid()`.
+        let tricky = for_compute(scopes(
+            sync::COPY,
+            access::SHADER_RESOURCE | access::COPY_SOURCE,
+            sync::PIXEL_SHADING,
+            access::SHADER_RESOURCE,
+        ));
+        assert!(scopes_valid(&tricky), "{tricky:x?}");
+        assert_eq!((tricky.sync_before | tricky.sync_after) & FORBIDDEN_SYNC, 0, "{tricky:x?}");
+    }
 }
 
 /// On the card (returns early without one that takes enhanced barriers): a
@@ -1923,6 +2023,119 @@ mod gpu {
         assert_eq!(mixed.sync_before, sync::COMPUTE_SHADING | sync::RENDER_TARGET);
         assert_eq!(mixed.access_before, access::RENDER_TARGET);
         assert!(valid(mixed).is_some());
+    }
+
+    #[test]
+    fn every_compute_sanitized_global_barrier_closes_and_runs() {
+        // SAFETY: objects of our own device and queue; fenced before release.
+        unsafe {
+            // Enabling the D3D12 debug layer after an existing live device in
+            // the same process removes all prior devices (`0x887A0005`).
+            if crate::host::made_host().is_none() && std::env::var_os("VICTORY_TEST_D3D_DEBUG").is_some() {
+                let mut layer: Option<ID3D12Debug> = None;
+                if D3D12GetDebugInterface(&mut layer).is_ok()
+                    && let Some(layer) = layer
+                {
+                    layer.EnableDebugLayer();
+                }
+            }
+            let mut device: Option<ID3D12Device> = None;
+            if D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).is_err() {
+                return;
+            }
+            let Some(device) = device else { return };
+            let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS12::default();
+            let enhanced = device
+                .CheckFeatureSupport(
+                    D3D12_FEATURE_D3D12_OPTIONS12,
+                    (&raw mut o).cast(),
+                    size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS12>() as u32,
+                )
+                .is_ok()
+                && o.EnhancedBarriersSupported.as_bool();
+            if !enhanced {
+                return;
+            }
+            let info_q = device.cast::<ID3D12InfoQueue>().ok();
+            let before_msgs = info_q.as_ref().map_or(0, |q| q.GetNumStoredMessages());
+
+            let queue: ID3D12CommandQueue = device
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                    Type: D3D12_COMMAND_LIST_TYPE_COMPUTE,
+                    ..Default::default()
+                })
+                .unwrap();
+            let allocator: ID3D12CommandAllocator = device
+                .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COMPUTE)
+                .unwrap();
+            let list: ID3D12GraphicsCommandList7 = device
+                .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COMPUTE, &allocator, None)
+                .unwrap();
+
+            let mut barriers = Vec::new();
+            for s in super::title::planned() {
+                let c = for_compute(s);
+                if !barriers.contains(&c) {
+                    barriers.push(c);
+                }
+            }
+            for &(sb, ab) in super::title::SIDES.iter() {
+                for &(sa, aa) in super::title::SIDES.iter() {
+                    let c = for_compute(Scopes { sync_before: sb, sync_after: sa, access_before: ab, access_after: aa });
+                    if !barriers.contains(&c) {
+                        barriers.push(c);
+                    }
+                }
+            }
+            let d3d: Vec<D3D12_GLOBAL_BARRIER> = barriers
+                .iter()
+                .map(|s| D3D12_GLOBAL_BARRIER {
+                    SyncBefore: D3D12_BARRIER_SYNC(s.sync_before as i32),
+                    SyncAfter: D3D12_BARRIER_SYNC(s.sync_after as i32),
+                    AccessBefore: D3D12_BARRIER_ACCESS(s.access_before as i32),
+                    AccessAfter: D3D12_BARRIER_ACCESS(s.access_after as i32),
+                })
+                .collect();
+            list.Barrier(&[D3D12_BARRIER_GROUP {
+                Type: D3D12_BARRIER_TYPE_GLOBAL,
+                NumBarriers: d3d.len() as u32,
+                Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: d3d.as_ptr() },
+            }]);
+            list.Close().unwrap();
+
+            let cl: ID3D12CommandList = list.cast().unwrap();
+            queue.ExecuteCommandLists(&[Some(cl)]);
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            let event = CreateEventW(None, false, false, None).unwrap();
+            queue.Signal(&fence, 1).unwrap();
+            fence.SetEventOnCompletion(1, event).unwrap();
+            WaitForSingleObject(event, INFINITE);
+            assert!(device.GetDeviceRemovedReason().is_ok());
+
+            if let Some(q) = info_q {
+                let total = q.GetNumStoredMessages();
+                let mut errors = Vec::new();
+                for i in before_msgs..total {
+                    let mut len = 0usize;
+                    let _ = q.GetMessage(i, None, &mut len);
+                    let mut bytes = vec![0u64; len.div_ceil(8)];
+                    let msg = bytes.as_mut_ptr().cast::<D3D12_MESSAGE>();
+                    if q.GetMessage(i, Some(msg), &mut len).is_ok()
+                        && matches!(
+                            (*msg).Severity,
+                            D3D12_MESSAGE_SEVERITY_ERROR | D3D12_MESSAGE_SEVERITY_CORRUPTION
+                        )
+                    {
+                        errors.push(
+                            std::ffi::CStr::from_ptr((*msg).pDescription.cast())
+                                .to_string_lossy()
+                                .into_owned(),
+                        );
+                    }
+                }
+                assert!(errors.is_empty(), "compute barrier D3D12 errors: {errors:?}");
+            }
+        }
     }
 }
 

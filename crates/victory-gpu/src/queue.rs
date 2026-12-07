@@ -301,6 +301,26 @@ fn hold(this: This, what: impl FnOnce() -> Held) -> bool {
     true
 }
 
+/// Host consumer queue (`Some(idx)`) for the next non-empty `Held::Run`, if any.
+#[cfg(windows)]
+fn held_next_consumer_with(q_kind: u32, items: &[Held], async_enabled: bool) -> Option<usize> {
+    if q_kind != 2 {
+        return Some(crate::queues::GRAPHICS);
+    }
+    items.iter().find_map(|h| match h {
+        Held::Run(lists, order) if !order.is_empty() => {
+            Some(crate::host::consumer_queue_with(async_enabled, q_kind, order.iter().map(|&i| lists[i].host())))
+        }
+        _ => None,
+    })?
+}
+
+/// Host consumer queue (`Some(idx)`) for the next non-empty `Held::Run`, if any.
+#[cfg(windows)]
+fn held_next_consumer(q_kind: u32, items: &[Held]) -> Option<usize> {
+    held_next_consumer_with(q_kind, items, crate::queues::enabled())
+}
+
 /// Runs what waiting queues hold as far as their fences have been reached
 /// (`all`: all of it), each queue's in the order it was given. Called
 /// where a fence may have moved: after a signal and after a submission (a
@@ -324,26 +344,34 @@ pub(crate) fn release_held(all: bool) {
         let queues = lock(&WAITING).clone();
         let mut moved = false;
         for q in queues {
-            // SAFETY: a live queue: one released is taken off the list.
+            // SAFETY: live queue on `WAITING`.
+            let q_kind = unsafe { (*(q as *const Queue)).kind };
+            // SAFETY: as above.
             let held = unsafe { &(*(q as *const Queue)).held };
             let mut held = lock(held);
             loop {
-                match held.first() {
+                let consumer = match held.first() {
                     None => break,
                     Some(&Held::Wait(fence, value))
                         if !all && crate::fence::completed(fence as This) < value =>
                     {
                         break;
                     }
-                    Some(Held::Value(wait)) if !all && !value_met(wait) => break,
-                    Some(_) => {}
-                }
+                    Some(Held::Value(wait)) => {
+                        let consumer = held_next_consumer(q_kind, &held);
+                        if !all && !value_met_for(wait, consumer) {
+                            break;
+                        }
+                        consumer
+                    }
+                    Some(_) => None,
+                };
                 match held.remove(0) {
                     Held::Wait(..) => {}
                     Held::Value(wait) => {
                         // Passed at a present without being met: what the
                         // queue stood at.
-                        if all && !value_met(&wait) {
+                        if all && !value_met_for(&wait, consumer) {
                             static SEEN: AtomicU64 = AtomicU64::new(0);
                             if SEEN.fetch_add(1, Ordering::Relaxed) < 16 {
                                 tracing::warn!(
@@ -490,8 +518,8 @@ pub(crate) fn behind_stood_ms(frames: f64, reset: bool) -> (f64, f64) {
 /// submissions sent to the card without a wait (`crate::host::late`), it
 /// will once those in the air have run.
 #[cfg(windows)]
-fn value_met(wait: &crate::list::ValueWait) -> bool {
-    wait.met() || (crate::host::late() && crate::host::late_met(wait))
+fn value_met_for(wait: &crate::list::ValueWait, consumer: Option<usize>) -> bool {
+    wait.met() || (crate::host::late() && crate::host::late_met_for(wait, consumer))
 }
 
 fn queue<'a>(this: This) -> &'a Queue {
@@ -1535,5 +1563,29 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(2));
         Written::GpuTimestamp.write(at[1..].as_mut_ptr().cast(), 8);
         assert!(at[1] > first);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn held_next_consumer_finds_run_before_and_after_wait_removal() {
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        let (Ok(c_host), Ok(d_host)) = (host.new_list_for(true), host.new_list_for(false)) else {
+            return;
+        };
+        let c_detached = crate::list::Detached::new_for_test(c_host);
+        let d_detached = crate::list::Detached::new_for_test(d_host);
+        let items = vec![
+            Held::Value(crate::list::ValueWait::for_test(0, 1)),
+            Held::Run(vec![d_detached], vec![0]),
+            Held::Run(vec![c_detached], vec![0]),
+        ];
+        assert_eq!(held_next_consumer(2, &items), Some(crate::queues::GRAPHICS));
+        // After popping Held::Value(wait), the waiting Run sits at index 0 and must not be skipped.
+        assert_eq!(held_next_consumer(2, &items[1..]), Some(crate::queues::GRAPHICS));
+        assert_eq!(held_next_consumer(0, &items[1..]), Some(crate::queues::GRAPHICS));
+        assert_eq!(held_next_consumer_with(2, &items[2..], false), Some(crate::queues::GRAPHICS));
+        assert_eq!(held_next_consumer_with(2, &items[2..], true), Some(crate::queues::COMPUTE));
     }
 }

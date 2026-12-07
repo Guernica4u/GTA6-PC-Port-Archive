@@ -425,19 +425,32 @@ unsafe fn copy_barrier(host: &Host, rec: &super::rec::Rec, before: bool) {
         | access::INDIRECT_ARGUMENT
         | access::COPY_DEST
         | access::COPY_SOURCE;
+    let (shader_sync, buffer_access) = if rec.is_compute() {
+        (
+            sync::COMPUTE_SHADING | sync::COPY | sync::EXECUTE_INDIRECT,
+            access::CONSTANT_BUFFER
+                | access::UNORDERED_ACCESS
+                | access::SHADER_RESOURCE
+                | access::INDIRECT_ARGUMENT
+                | access::COPY_DEST
+                | access::COPY_SOURCE,
+        )
+    } else {
+        (SHADER_SYNC, BUFFER_ACCESS)
+    };
     let barrier = if before {
         D3D12_GLOBAL_BARRIER {
-            SyncBefore: D3D12_BARRIER_SYNC(SHADER_SYNC as i32),
+            SyncBefore: D3D12_BARRIER_SYNC(shader_sync as i32),
             SyncAfter: D3D12_BARRIER_SYNC(sync::COPY as i32),
-            AccessBefore: D3D12_BARRIER_ACCESS(BUFFER_ACCESS as i32),
+            AccessBefore: D3D12_BARRIER_ACCESS(buffer_access as i32),
             AccessAfter: D3D12_BARRIER_ACCESS((access::COPY_DEST | access::COPY_SOURCE) as i32),
         }
     } else {
         D3D12_GLOBAL_BARRIER {
             SyncBefore: D3D12_BARRIER_SYNC(sync::COPY as i32),
-            SyncAfter: D3D12_BARRIER_SYNC(SHADER_SYNC as i32),
+            SyncAfter: D3D12_BARRIER_SYNC(shader_sync as i32),
             AccessBefore: D3D12_BARRIER_ACCESS(access::COPY_DEST as i32),
-            AccessAfter: D3D12_BARRIER_ACCESS(BUFFER_ACCESS as i32),
+            AccessAfter: D3D12_BARRIER_ACCESS(buffer_access as i32),
         }
     };
     // SAFETY: caller's open list; `barrier` has valid D3D12 sync/access scopes.
