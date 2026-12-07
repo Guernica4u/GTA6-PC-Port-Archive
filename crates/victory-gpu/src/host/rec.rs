@@ -20,6 +20,12 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
+/// Whether `VICTORY_JOIN_BARRIERS` value `val` enables held barriers (`=1`).
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn on_for(val: Option<&std::ffi::OsStr>) -> bool {
+    val.is_some_and(|v| v == "1")
+}
+
 /// Whether barriers are held now (`VICTORY_JOIN_BARRIERS=1`, or its phase
 /// of `VICTORY_AB`).
 pub(crate) fn on() -> bool {
@@ -28,7 +34,14 @@ pub(crate) fn on() -> bool {
         return on;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_JOIN_BARRIERS").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| on_for(std::env::var_os("VICTORY_JOIN_BARRIERS").as_deref()))
+}
+
+/// Whether `VICTORY_JOIN_BARRIERS_MORE` value `val` enables extended barrier
+/// folding (`base_on && val == "1"`).
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn more_for(base_on: bool, val: Option<&std::ffi::OsStr>) -> bool {
+    base_on && val.is_some_and(|v| v == "1")
 }
 
 /// Whether, with [`on`], more barrier calls are joined
@@ -62,7 +75,8 @@ pub fn more() -> bool {
         return on && self::on();
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    on() && *ON.get_or_init(|| std::env::var_os("VICTORY_JOIN_BARRIERS_MORE").is_some_and(|v| v == "1"))
+    let base_on = on();
+    *ON.get_or_init(|| more_for(base_on, std::env::var_os("VICTORY_JOIN_BARRIERS_MORE").as_deref()))
 }
 
 /// Barriers held. Their resources are borrowed: the list's states hold the
@@ -127,15 +141,28 @@ fn is_null_uav(b: &D3D12_RESOURCE_BARRIER) -> bool {
 
 /// Enhanced global barrier scopes covering prior shader/clear UAV writes before
 /// the indirect-clamp compute pass reads indirect arguments (and updates the
-/// budget UAV when enabled), without stalling unrelated graphics/copy stages.
-pub(crate) fn uav_global_barrier() -> D3D12_GLOBAL_BARRIER {
+/// budget UAV when enabled). When `gfx_dirty` is false, narrows `sync_before`
+/// from `ALL_SHADING` to `COMPUTE_SHADING`.
+pub(crate) fn uav_global_barrier_for(gfx_dirty: bool) -> D3D12_GLOBAL_BARRIER {
     use crate::list::groups::{Scopes, access, sync};
+    let sync_before = if gfx_dirty {
+        sync::ALL_SHADING | sync::CLEAR_UNORDERED_ACCESS_VIEW
+    } else {
+        sync::COMPUTE_SHADING | sync::CLEAR_UNORDERED_ACCESS_VIEW
+    };
     to_d3d12_global(Scopes {
-        sync_before: sync::ALL_SHADING | sync::CLEAR_UNORDERED_ACCESS_VIEW,
+        sync_before,
         sync_after: sync::COMPUTE_SHADING,
         access_before: access::UNORDERED_ACCESS,
         access_after: access::UNORDERED_ACCESS | access::SHADER_RESOURCE,
     })
+}
+
+/// Conservative enhanced global barrier covering all shading UAV writers before
+/// indirect-clamp reads.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn uav_global_barrier() -> D3D12_GLOBAL_BARRIER {
+    uav_global_barrier_for(true)
 }
 
 /// Full enhanced global barrier scopes (`ALL/COMMON -> ALL/COMMON`) used when
@@ -253,6 +280,10 @@ pub(crate) struct Rec {
     list6: Option<ID3D12GraphicsCommandList6>,
     list7: Option<ID3D12GraphicsCommandList7>,
     any: AtomicBool,
+    /// True if a graphics (`VS`/`MS`/`PS`) UAV writer or uncategorized `Deref`
+    /// command may have run on this list since the last `ALL_SHADING` UAV
+    /// drain (initialized `true` to stay conservative across lists).
+    gfx_uav_dirty: AtomicBool,
     held: Mutex<Held>,
 }
 
@@ -287,7 +318,28 @@ impl Rec {
         } else {
             None
         };
-        Self { list, list1, list6, list7, any: AtomicBool::new(false), held: Mutex::new(Held(Vec::new(), None)) }
+        Self {
+            list,
+            list1,
+            list6,
+            list7,
+            any: AtomicBool::new(false),
+            gfx_uav_dirty: AtomicBool::new(true),
+            held: Mutex::new(Held(Vec::new(), None)),
+        }
+    }
+
+    /// Raw COM interface pointer identity for diagnostics without flushing barriers
+    /// or marking `gfx_uav_dirty`.
+    #[inline]
+    pub(crate) fn raw_id(&self) -> usize {
+        windows::core::Interface::as_raw(&self.list) as usize
+    }
+
+    /// Resets per-list barrier tracking when reusing a host list after GPU completion.
+    #[inline]
+    pub(crate) fn reset_state(&self) {
+        self.gfx_uav_dirty.store(true, Relaxed);
     }
 
     /// Records `barriers` now, or holds them for the next use of the list.
@@ -303,12 +355,18 @@ impl Rec {
             if self.any.load(Relaxed) {
                 self.flush();
             }
+            if barriers.iter().any(is_null_uav) {
+                self.gfx_uav_dirty.store(false, Relaxed);
+            }
             // SAFETY: the caller's.
             unsafe { self.list.ResourceBarrier(barriers) };
             return;
         }
         let more = more();
         let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+        if barriers.iter().any(is_null_uav) {
+            self.gfx_uav_dirty.store(false, Relaxed);
+        }
         let mut g_scopes = held.1;
         if barriers.len() <= 64 {
             let mut keep = 0u64;
@@ -404,17 +462,36 @@ impl Rec {
         self.any.store(!held.0.is_empty() || held.1.is_some(), Relaxed);
     }
 
+    /// Flushes any held barriers and records `barriers` immediately without
+    /// marking `gfx_uav_dirty`.
+    ///
+    /// # Safety
+    /// As `ResourceBarrier`'s: an open list, live resources.
+    pub(crate) unsafe fn barriers_now(&self, barriers: &[D3D12_RESOURCE_BARRIER]) {
+        if barriers.is_empty() {
+            return;
+        }
+        if self.any.load(Relaxed) {
+            self.flush();
+        }
+        if barriers.iter().any(is_null_uav) {
+            self.gfx_uav_dirty.store(false, Relaxed);
+        }
+        // SAFETY: the caller's.
+        unsafe { self.list.ResourceBarrier(barriers) };
+    }
+
     /// The list for state that no barrier has to go before: the root
     /// signature, the pipeline, view heaps, root constants, root views,
     /// vertex/index buffers, targets, topology, viewports, scissors, blend
     /// factor, stencil reference and depth bounds (none of them reads or
-    /// writes a resource until a draw, clear or dispatch, which goes through
-    /// `Deref`). With [`more`] what is held stays held; else as `Deref`.
+    /// writes a resource until a draw, clear or dispatch). With [`more`]
+    /// what is held stays held; else held barriers flush first.
     pub(crate) fn quiet(&self) -> &ID3D12GraphicsCommandList {
-        if more() {
-            return &self.list;
+        if !more() && self.any.load(Relaxed) {
+            self.flush();
         }
-        self
+        &self.list
     }
 
     /// Cached `ID3D12GraphicsCommandList1`, leaving held barriers held when
@@ -427,12 +504,64 @@ impl Rec {
     }
 
     /// Cached `ID3D12GraphicsCommandList6`, with held barriers recorded first
-    /// (for `DispatchMesh`).
+    /// (for `DispatchMesh`), conservatively setting `gfx_uav_dirty`.
+    #[cfg(test)]
     pub(crate) fn list6(&self) -> Option<&ID3D12GraphicsCommandList6> {
         if self.any.load(Relaxed) {
             self.flush();
         }
+        self.gfx_uav_dirty.store(true, Relaxed);
         self.list6.as_ref()
+    }
+
+    /// Flushes any held barriers for a graphics draw or graphics
+    /// `ExecuteIndirect`, dirtying `gfx_uav_dirty` only when `writes_uav` is
+    /// true.
+    pub(crate) fn list_for_draw(&self, writes_uav: bool) -> &ID3D12GraphicsCommandList {
+        if self.any.load(Relaxed) {
+            self.flush();
+        }
+        if writes_uav {
+            self.gfx_uav_dirty.store(true, Relaxed);
+        }
+        &self.list
+    }
+
+    /// Flushes any held barriers for `DispatchMesh`, dirtying `gfx_uav_dirty`
+    /// only when `writes_uav` is true.
+    pub(crate) fn list6_for_draw(&self, writes_uav: bool) -> Option<&ID3D12GraphicsCommandList6> {
+        if self.any.load(Relaxed) {
+            self.flush();
+        }
+        if writes_uav {
+            self.gfx_uav_dirty.store(true, Relaxed);
+        }
+        self.list6.as_ref()
+    }
+
+    /// Flushes any held barriers for a compute `Dispatch` or indirect dispatch
+    /// without dirtying `gfx_uav_dirty`.
+    pub(crate) fn list_for_compute(&self) -> &ID3D12GraphicsCommandList {
+        if self.any.load(Relaxed) {
+            self.flush();
+        }
+        &self.list
+    }
+
+    /// Flushes any held barriers for an internal indirect-clamp `Dispatch`
+    /// without dirtying `gfx_uav_dirty`.
+    pub(crate) fn list_for_clamp(&self) -> &ID3D12GraphicsCommandList {
+        if self.any.load(Relaxed) {
+            self.flush();
+        }
+        &self.list
+    }
+
+    /// Whether a clamp source barrier must drain graphics shading stages
+    /// (`ALL_SHADING`) rather than compute alone (`COMPUTE_SHADING`).
+    #[inline]
+    pub(crate) fn clamp_src_needs_gfx_drain(&self) -> bool {
+        self.gfx_uav_dirty.load(Relaxed)
     }
 
     /// Records one enhanced global barrier (held and coalesced with adjacent
@@ -443,6 +572,7 @@ impl Rec {
     /// # Safety
     /// An open list.
     pub(crate) unsafe fn global(&self, barrier: &D3D12_GLOBAL_BARRIER) -> bool {
+        use crate::list::groups::{access, sync};
         let Some(list7) = self.list7.as_ref() else {
             return false;
         };
@@ -452,6 +582,11 @@ impl Rec {
             access_before: barrier.AccessBefore.0 as u32,
             access_after: barrier.AccessAfter.0 as u32,
         };
+        if (scopes.sync_before & (sync::ALL | sync::ALL_SHADING)) != 0
+            && (scopes.access_before == access::COMMON || (scopes.access_before & access::UNORDERED_ACCESS) != 0)
+        {
+            self.gfx_uav_dirty.store(false, Relaxed);
+        }
         if on() {
             let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
             match held.1 {
@@ -645,6 +780,7 @@ impl std::ops::Deref for Rec {
         if self.any.load(Relaxed) {
             self.flush();
         }
+        self.gfx_uav_dirty.store(true, Relaxed);
         &self.list
     }
 }
@@ -957,5 +1093,109 @@ mod tests {
         assert_eq!(merged.sync_after & sync::ALL, 0, "merged sync_after must not widen to sync::ALL");
         assert_ne!(merged.sync_after & sync::COMPUTE_SHADING, 0);
         assert_ne!(merged.sync_after & sync::EXECUTE_INDIRECT, 0);
+    }
+
+    #[test]
+    fn uav_global_barrier_for_narrows_to_compute_when_gfx_uav_clean() {
+        use crate::list::groups::{access, scopes_valid, sync};
+        let dirty = uav_global_barrier_for(true);
+        let clean = uav_global_barrier_for(false);
+        assert_eq!(dirty.SyncBefore.0 as u32, sync::ALL_SHADING | sync::CLEAR_UNORDERED_ACCESS_VIEW);
+        assert_eq!(clean.SyncBefore.0 as u32, sync::COMPUTE_SHADING | sync::CLEAR_UNORDERED_ACCESS_VIEW);
+        for b in [dirty, clean] {
+            let s = crate::list::groups::Scopes {
+                sync_before: b.SyncBefore.0 as u32,
+                sync_after: b.SyncAfter.0 as u32,
+                access_before: b.AccessBefore.0 as u32,
+                access_after: b.AccessAfter.0 as u32,
+            };
+            assert!(scopes_valid(&s));
+            assert_eq!(s.sync_after, sync::COMPUTE_SHADING);
+            assert_eq!(s.access_before, access::UNORDERED_ACCESS);
+            assert_eq!(s.access_after, access::UNORDERED_ACCESS | access::SHADER_RESOURCE);
+        }
+    }
+
+    #[test]
+    fn gfx_uav_dirty_tracks_draws_compute_barriers_and_resets() {
+        let Some(host) = crate::host::host() else { return };
+        let Ok(list) = host.new_list() else { return };
+        let rec = &list.list;
+        // Starts conservative (`gfx_uav_dirty == true`).
+        assert!(rec.clamp_src_needs_gfx_drain());
+
+        let null_uav = || D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                    pResource: std::mem::ManuallyDrop::new(None),
+                }),
+            },
+        };
+        // SAFETY: open list.
+        unsafe { rec.barriers_now(&[null_uav()]) };
+        assert!(!rec.clamp_src_needs_gfx_drain());
+
+        // State setup (`quiet`), read-only graphics draws, compute dispatches,
+        // and clamp dispatches leave `gfx_uav_dirty` clear.
+        let _ = rec.quiet();
+        let _ = rec.list_for_draw(false);
+        let _ = rec.list6_for_draw(false);
+        let _ = rec.list_for_compute();
+        let _ = rec.list_for_clamp();
+        assert!(!rec.clamp_src_needs_gfx_drain());
+
+        // Graphics draw with UAV stores sets `gfx_uav_dirty`.
+        let _ = rec.list_for_draw(true);
+        assert!(rec.clamp_src_needs_gfx_drain());
+
+        // Cleared again by an ALL_SHADING enhanced global barrier (if supported) or null UAV barrier.
+        if crate::list::enhanced() {
+            // SAFETY: open list.
+            assert!(unsafe { rec.global(&uav_global_barrier_for(true)) });
+        } else {
+            // SAFETY: open list.
+            unsafe { rec.barriers(&[null_uav()]) };
+        }
+        assert!(!rec.clamp_src_needs_gfx_drain());
+
+        // Generic `Deref` command conservatively marks `gfx_uav_dirty`.
+        let _ = &**rec;
+        assert!(rec.clamp_src_needs_gfx_drain());
+
+        // SAFETY: open list.
+        unsafe { rec.barriers_now(&[null_uav()]) };
+        assert!(!rec.clamp_src_needs_gfx_drain());
+        let _ = rec.list6_for_draw(true);
+        assert!(rec.clamp_src_needs_gfx_drain());
+
+        // Conservative `list6` fallback also marks `gfx_uav_dirty`.
+        unsafe { rec.barriers_now(&[null_uav()]) };
+        assert!(!rec.clamp_src_needs_gfx_drain());
+        let _ = rec.list6();
+        assert!(rec.clamp_src_needs_gfx_drain());
+
+        // `reset_state` restores conservative `true`.
+        unsafe { rec.barriers_now(&[null_uav()]) };
+        assert!(!rec.clamp_src_needs_gfx_drain());
+        rec.reset_state();
+        assert!(rec.clamp_src_needs_gfx_drain());
+        list.close();
+    }
+
+    #[test]
+    fn join_barriers_and_more_default_off_and_honor_one_opt_in() {
+        use std::ffi::OsStr;
+        assert!(!on_for(None));
+        assert!(!on_for(Some(OsStr::new("0"))));
+        assert!(!on_for(Some(OsStr::new(""))));
+        assert!(on_for(Some(OsStr::new("1"))));
+
+        assert!(!more_for(false, None));
+        assert!(!more_for(false, Some(OsStr::new("1"))));
+        assert!(!more_for(true, None));
+        assert!(!more_for(true, Some(OsStr::new("0"))));
+        assert!(more_for(true, Some(OsStr::new("1"))));
     }
 }

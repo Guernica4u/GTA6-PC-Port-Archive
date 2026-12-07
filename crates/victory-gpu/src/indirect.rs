@@ -667,7 +667,10 @@ fn record_clamp_rec(
     );
     unsafe {
         if join_barriers {
-            if !waits || (use_enhanced && rec.global(&crate::host::rec::uav_global_barrier())) {
+            if !waits
+                || (use_enhanced
+                    && rec.global(&crate::host::rec::uav_global_barrier_for(rec.clamp_src_needs_gfx_drain())))
+            {
                 rec.barriers(&[trans]);
             } else {
                 rec.barriers(&[uav_barrier(), trans]);
@@ -675,7 +678,7 @@ fn record_clamp_rec(
         } else {
             let first = [uav_barrier(), trans];
             let skip = usize::from(!waits);
-            rec.ResourceBarrier(&first[skip..]);
+            rec.barriers_now(&first[skip..]);
         }
         if records > 0 {
             let s = rec.quiet();
@@ -686,7 +689,7 @@ fn record_clamp_rec(
             s.SetComputeRootShaderResourceView(2, count_gpu);
             s.SetComputeRootUnorderedAccessView(3, dst_gpu);
             s.SetComputeRootUnorderedAccessView(4, budget);
-            rec.Dispatch(records.div_ceil(64), 1, 1);
+            rec.list_for_clamp().Dispatch(records.div_ceil(64), 1, 1);
         }
         // Only `dst` is read before the next clamp pass (which starts with a UAV
         // barrier for `budget`): transitioning `dst` to `INDIRECT_ARGUMENT`
@@ -2781,6 +2784,144 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
         assert_eq!(read_u32(off_mesh + 16, 3), [0, 0, 0]);
         let _ = &src_buf;
     }
+
+    #[test]
+    fn warp_batch_mesh_split_matches_bound_split_and_distinct_split_slots() {
+        let Some(mut warp) = WarpHarness::new() else {
+            return;
+        };
+        let shape = batch::Shape {
+            jobs: batch::WIDE_JOBS,
+            sources: batch::MOST_SOURCES,
+            scan: true,
+        };
+        let unbudgeted = make_from_with(&warp.device, &shape.source(), false)
+            .expect("unbudgeted split batch shader must compile on WARP");
+        let budgeted = make_from_with(&warp.device, &shape.source(), true)
+            .expect("budgeted split batch shader must compile on WARP");
+        let (_budget_u, _, budget_gpu_u) = warp.shared_buffer(256);
+        let (_budget_b, _, budget_gpu_b) = warp.shared_buffer(256);
+        let (src_buf, src_ptr, src_gpu) = warp.shared_buffer(4096);
+        let (back, back_ptr, _) = warp.shared_buffer(4096);
+        let (_table_u, table_ptr_u, table_gpu_u) = warp.shared_buffer(shape.table());
+        let (_table_b, table_ptr_b, table_gpu_b) = warp.shared_buffer(shape.table());
+        let dst_u = warp.default_uav(u64::from(shape.jobs) * u64::from(batch::SLOT));
+        let dst_b = warp.default_uav(u64::from(shape.jobs) * u64::from(batch::SLOT));
+        let dst_single = warp.default_uav(256);
+
+        // Source layout:
+        //  0: [40, 2, 3]          (same offset tested with split=4, split=2, and split=1)
+        // 32: [20_000, 1, 1]      (overflows 65_535 under split=4 -> clamped to 65_535)
+        // 64: [70_000, 1, 1]      (exceeds 65_535 before split -> zeroed even with split=3)
+        // 96: contiguous 2 records stride=16: [15, 2, 1], [30_000, 3, 2] (tested with place_many_with_split(..., 3))
+        // SAFETY: mapped buffers within 4096 bytes.
+        unsafe {
+            std::ptr::write_bytes(back_ptr, 0, 4096);
+            for (byte_off, vals) in [
+                (0usize, [40u32, 2, 3]),
+                (32, [20_000, 1, 1]),
+                (64, [70_000, 1, 1]),
+                (96, [15, 2, 1]),
+                (112, [30_000, 3, 2]),
+            ] {
+                for (w, &v) in vals.iter().enumerate() {
+                    src_ptr.add(byte_off).cast::<u32>().add(w).write_volatile(v);
+                }
+            }
+        }
+
+        // Single reference clamp with `split = 3` at offset 96 (2 records).
+        assert!(record_clamp_as(
+            &warp.clamp,
+            &warp.list,
+            (&dst_single, D3D12_RESOURCE_STATE_COMMON),
+            budget_gpu_u,
+            (&src_buf, 96),
+            None,
+            (10 | (3 << 8), 16, 2),
+            false,
+        ));
+        batch::record_with_budget(
+            &unbudgeted,
+            shape,
+            &warp.list,
+            None,
+            (&dst_u, D3D12_RESOURCE_STATE_COMMON),
+            budget_gpu_u,
+            &[src_gpu; batch::MOST_SOURCES],
+            table_gpu_u,
+            false,
+        );
+        batch::record_with_budget(
+            &budgeted,
+            shape,
+            &warp.list,
+            None,
+            (&dst_b, D3D12_RESOURCE_STATE_COMMON),
+            budget_gpu_b,
+            &[src_gpu; batch::MOST_SOURCES],
+            table_gpu_b,
+            true,
+        );
+
+        let fill_table = |mut table: batch::Table| {
+            let s4 = table.place_with_split(1, 0, 10, 4).unwrap();
+            // Same `(id, off, kind, split)` deduplicates; distinct split allocates a distinct slot.
+            assert_eq!(table.place_with_split(1, 0, 10, 4), Some(s4));
+            let s2 = table.place_with_split(1, 0, 10, 2).unwrap();
+            assert_ne!(s2, s4);
+            let s_sat = table.place_with_split(1, 32, 10, 4).unwrap();
+            let s_over = table.place_with_split(1, 64, 10, 3).unwrap();
+            let s_many = table.place_many_with_split(1, 96, 10, 16, 2, 3).unwrap();
+            // Legacy 0-fourth-dword job (`split = 1` keeps `job.w == 0`) behaves as unsplit (1x).
+            let raw_zero = table.place_with_split(1, 0, 10, 1).unwrap();
+            (s4, s2, s_sat, s_over, s_many, raw_zero)
+        };
+        // SAFETY: mapped tables outlive list recording.
+        let t_u = unsafe { batch::Table::with_jobs_budget(table_ptr_u, 0, &[1], shape.jobs, false) };
+        let t_b = unsafe { batch::Table::with_jobs_budget(table_ptr_b, 0, &[1], shape.jobs, true) };
+        let (u_s4, u_s2, u_ssat, u_sover, u_smany, u_s1) = fill_table(t_u);
+        // Verify unsplit `split = 1` keeps `job.w == 0` for replay compatibility and runs as `1x`.
+        // SAFETY: slot index 6 (`16 + 6 * 16 + 12`) is within `table_ptr_u` (2 jobs came from `place_many_with_split`).
+        assert_eq!(unsafe { table_ptr_u.add(16 + 6 * 16 + 12).cast::<u32>().read_volatile() }, 0);
+        let (b_s4, b_s2, b_ssat, b_sover, b_smany, b_s1) = fill_table(t_b);
+        assert_eq!((u_s4, u_s2, u_ssat, u_sover, u_smany, u_s1), (b_s4, b_s2, b_ssat, b_sover, b_smany, b_s1));
+
+        // Copy results back: [0..512] single `bound_split`, [512..1024] unbudgeted batch, [1024..1536] budgeted batch.
+        // SAFETY: open list; all buffers left in `INDIRECT_ARGUMENT`.
+        unsafe {
+            warp.list.ResourceBarrier(&[
+                transition(&dst_single, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                transition(&dst_u, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                transition(&dst_b, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COPY_SOURCE),
+            ]);
+            warp.list.CopyBufferRegion(&back, 0, &dst_single, 0, 32);
+            warp.list.CopyBufferRegion(&back, 512, &dst_u, 0, 256);
+            warp.list.CopyBufferRegion(&back, 1024, &dst_b, 0, 256);
+        }
+        warp.submit_and_wait();
+
+        let read_u32 = |base: usize, byte_off: u64, n: usize| -> Vec<u32> {
+            (0..n)
+                .map(|w| unsafe { back_ptr.add(base + byte_off as usize).cast::<u32>().add(w).read_volatile() })
+                .collect()
+        };
+        let ref_many_0 = read_u32(0, 0, 3);
+        let ref_many_1 = read_u32(0, 16, 3);
+        assert_eq!(ref_many_0, [45, 1, 1]);
+        assert_eq!(ref_many_1, [65_535, 1, 1]);
+
+        for base in [512usize, 1024usize] {
+            assert_eq!(read_u32(base, u_s4, 3), [160, 1, 1]);
+            assert_eq!(read_u32(base, u_s2, 3), [80, 1, 1]);
+            assert_eq!(read_u32(base, u_ssat, 3), [65_535, 1, 1]);
+            assert_eq!(read_u32(base, u_sover, 3), [0, 0, 0]);
+            assert_eq!(read_u32(base, u_smany, 3), ref_many_0);
+            assert_eq!(read_u32(base, u_smany + 16, 3), ref_many_1);
+            assert_eq!(read_u32(base, u_s1, 3), [40, 1, 1]);
+        }
+        let _ = &src_buf;
+    }
 }
 
 /// The clamp is compiled when the first list runs: a source that does not
@@ -2850,9 +2991,11 @@ mod source_tests {
             sources: super::batch::MOST_SOURCES,
             scan: true,
         };
-        assert_eq!(old.dispatch_groups(false), 1);
+        let small = super::batch::Shape { jobs: 64, ..old };
+        assert_eq!(small.dispatch_groups(false), 1);
+        assert_eq!(old.dispatch_groups(false), 4);
         assert_eq!(wide_scan.dispatch_groups(false), 4);
-        assert_eq!(old.groups_for(false), 1);
+        assert_eq!(old.groups_for(false), 4);
         assert_eq!(wide_scan.groups_for(false), 4);
         assert_eq!(old.dispatch_groups(true), super::batch::JOBS / 64);
         assert_eq!(wide_scan.dispatch_groups(true), 1);

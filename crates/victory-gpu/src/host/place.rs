@@ -535,8 +535,8 @@ fn in_place() -> bool {
 }
 
 impl HostList {
-    /// Copies `len` bytes of title memory at `src` to `dst`, at this place of
-    /// the list (see the file). `false` if it is to be done at submission.
+    /// [`HostList::place_copy_id`] returning whether the copy could be placed.
+    #[cfg(test)]
     pub(crate) fn place_copy(&self, dst: usize, src: usize, len: usize) -> bool {
         self.place_copy_id(dst, src, len).is_some()
     }

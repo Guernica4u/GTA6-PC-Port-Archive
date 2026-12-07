@@ -282,7 +282,8 @@ if ($Fast -or $Cbv) {
     $settings.VICTORY_PORT_GUARD = '1'; $settings.VICTORY_PORT_JOURNAL = '1'
     $settings.VICTORY_PORT_DESCRIPTORS = '1'; $settings.VICTORY_PORT_CONSTANTS = '1'
     $settings.VICTORY_CARD_BUFFERS_MIN_KB = '1024'; $settings.VICTORY_UP_QUEUE = '1'
-    $settings.VICTORY_JOIN_BARRIERS = '1'; $settings.VICTORY_WIDE_SPIN = '200'
+    $settings.VICTORY_WIDE_SPIN = '200'
+    # Opt-in only: $settings.VICTORY_JOIN_BARRIERS = '1'
     # VICTORY_THIN_THREADS left unset: the game scales it to the machine's CPUs.
     $settings.VICTORY_PLACED_ORDER = '1'
     $settings.VICTORY_GPU_ONLY = '1'; $settings.VICTORY_ASYNC_ALIAS = '1'
@@ -317,7 +318,7 @@ if ($SoftPages) {
 }
 if ($Memory) { $settings.VICTORY_POOL_BLOCK_MB = '32'; $settings.VICTORY_POOL_EVACUATE = '1' }
 if ($GpuOpt) {
-    $settings.VICTORY_JOIN_BARRIERS_MORE = '1'; $settings.VICTORY_JOIN_CLAMP_BARRIERS = '1'
+    # Opt-in only: VICTORY_JOIN_BARRIERS=1 / VICTORY_JOIN_BARRIERS_MORE=1 / VICTORY_JOIN_CLAMP_BARRIERS=1
     $settings.VICTORY_TARGET_BARRIERS = '1'; $settings.VICTORY_CARD_BUFFERS_MIN_KB = '256'
     $settings.VICTORY_LEGACY_MUL = 'data'; $settings.VICTORY_SUBMIT_PREP = 'full'
     $settings.VICTORY_PORT_CBV = '1'; $settings.VICTORY_WINDOWS_BAR_MB = '1024'

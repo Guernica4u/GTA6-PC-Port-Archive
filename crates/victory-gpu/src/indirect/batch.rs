@@ -136,6 +136,7 @@ impl Shape {
     }
 
     /// Backward-compatible alias for [`Shape::dispatch_groups`].
+    #[cfg(test)]
     pub fn groups_for(&self, check_budget: bool) -> u32 {
         self.dispatch_groups(check_budget)
     }
@@ -156,7 +157,8 @@ impl Shape {
         s += &format!(
             "// The count, 12 bytes of nothing, then per job: source (bits 0-3), kind\n\
              // (4-7), words (8-11) and the executions that read it (16-31); the\n\
-             // record's offset in the source; its place in the scratch buffer; nothing.\n\
+             // record's offset in the source; its place in the scratch buffer;\n\
+             // optional mesh group split multiplier (0 or 1: unsplit).\n\
              ByteAddressBuffer jobs : register(t{n});\n"
         );
         s += "uint load(uint source, uint at) {\n";
@@ -187,7 +189,7 @@ pub fn old_source() -> String {
 const BOUND: &str = r#"
 static const uint BUDGET = 1u << 27;
 static const uint GROUPS = 1u << 20;
-void bound(uint kind, inout uint record[5], out uint cost, out uint asked) {
+void bound(uint kind, uint split, inout uint record[5], out uint cost, out uint asked) {
     cost = 0;
     asked = 0;
     if (kind <= 1) {
@@ -214,8 +216,10 @@ void bound(uint kind, inout uint record[5], out uint cost, out uint asked) {
             record[2] = 0;
         }
         asked = record[0];
+        uint mul = min(max(split, 1u), 65535u);
         // The counts after the first mean nothing (`super::one_dim`).
         bool one = ONE_DIM && record[0] > 0;
+        record[0] = min(record[0] * mul, 65535u);
         record[1] = one ? 1u : min(record[1], 1u);
         record[2] = one ? 1u : min(record[2], 1u);
         cost = record[0] * record[1] * record[2] * 128u;
@@ -251,7 +255,7 @@ void main(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID) {
         }
         uint cost;
         uint asked;
-        bound(kind, record, cost, asked);
+        bound(kind, job.w, record, cost, asked);
         for (uint s = 0; s < words; s++) {
             dst_args.Store(job.z + s * 4, record[s]);
         }
@@ -297,7 +301,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         for (uint w = 0; w < words; w++) {
             record[w] = load(job.x & 15, job.y + w * 4);
         }
-        bound(kind, record, cost, asked);
+        bound(kind, job.w, record, cost, asked);
         cost *= job.x >> 16;
     }
 #if CHECK_BUDGET
@@ -420,7 +424,7 @@ void main(uint3 group : SV_GroupID, uint gi : SV_GroupIndex) {
         record[w] = load(job.x & 15, job.y + w * 4);
     }
     if (active) {
-        bound(kind, record, cost, asked);
+        bound(kind, job.w, record, cost, asked);
         cost *= job.x >> 16;
     }
 #if CHECK_BUDGET
@@ -523,8 +527,8 @@ pub struct Table {
     times: Vec<u32>,
     /// Whether this table enforces per-job budget reuse counts (`CHECK_BUDGET=1`).
     charge_budget: bool,
-    /// The job of a record (source, offset, kind).
-    known: std::collections::HashMap<(u32, u32, u32), u32>,
+    /// The job of a record (source, offset, kind, split).
+    known: std::collections::HashMap<(u32, u32, u32, u32), u32>,
 }
 
 impl Table {
@@ -589,15 +593,22 @@ impl Table {
         Some(idx)
     }
 
-    /// The place in the scratch buffer of the record of `kind` at `offset`
-    /// of the host copy `id`, once the pass has run: a job of it is added if
-    /// there is none. `None` if the pass cannot read that copy or has no
-    /// room for another job.
+    /// Places a single indirect record in this batch (`split = 1`).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn place(&mut self, id: u64, offset: u64, kind: u32) -> Option<u64> {
+        self.place_with_split(id, offset, kind, 1)
+    }
+
+    /// The place in the scratch buffer of the record of `kind` at `offset`
+    /// of the host copy `id`, multiplying mesh group counts by `split`, once
+    /// the pass has run: a job of it is added if there is none. `None` if the
+    /// pass cannot read that copy or has no room for another job.
+    pub fn place_with_split(&mut self, id: u64, offset: u64, kind: u32, split: u32) -> Option<u64> {
         let source = self.source_index(id)?;
         let offset = u32::try_from(offset).ok().filter(|o| o.is_multiple_of(4))?;
         offset.checked_add(words(kind)? * 4)?;
-        let key = (source, offset, kind);
+        let eff_split = if kind > 2 { split.max(1) } else { 1 };
+        let key = (source, offset, kind, eff_split);
         let table = self.at as *mut u32;
         if let Some(&i) = self.known.get(&key) {
             let at = u64::from(self.base + self.places[i as usize]);
@@ -621,19 +632,36 @@ impl Table {
         self.places.push(dst_off);
         self.times.push(1);
         self.known.insert(key, i);
+        let job_split = if eff_split > 1 { eff_split } else { 0 };
         // SAFETY: inside the table: fewer than `jobs` jobs before it, 4-byte aligned.
         unsafe {
             let to = table.add(4 + 4 * i as usize).cast::<[u32; 4]>();
-            to.write_volatile([job(source, kind, 1), offset, self.base + dst_off, 0]);
+            to.write_volatile([job(source, kind, 1), offset, self.base + dst_off, job_split]);
             table.write_volatile(i + 1);
         }
         Some(u64::from(self.base + dst_off))
     }
 
     /// Places `count` contiguous indirect records (`stride` bytes apart from
-    /// `offset` in source copy `id`) into this batch's scratch slice so
-    /// multi-record and small counted indirect calls coalesce into the batch.
+    /// `offset` in source copy `id`) into this batch's scratch slice (`split = 1`).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn place_many(&mut self, id: u64, offset: u64, kind: u32, stride: u32, count: u32) -> Option<u64> {
+        self.place_many_with_split(id, offset, kind, stride, count, 1)
+    }
+
+    /// Places `count` contiguous indirect records (`stride` bytes apart from
+    /// `offset` in source copy `id`, multiplying mesh group counts by `split`)
+    /// into this batch's scratch slice so multi-record and small counted
+    /// indirect calls coalesce into the batch.
+    pub fn place_many_with_split(
+        &mut self,
+        id: u64,
+        offset: u64,
+        kind: u32,
+        stride: u32,
+        count: u32,
+        split: u32,
+    ) -> Option<u64> {
         if count == 0 {
             return None;
         }
@@ -642,6 +670,7 @@ impl Table {
         if stride < elem_bytes || !stride.is_multiple_of(4) {
             return None;
         }
+        let eff_split = if kind > 2 { split.max(1) } else { 1 };
         let src_off = u32::try_from(offset).ok().filter(|o| o.is_multiple_of(4))?;
         let src_span = count.checked_sub(1)?.checked_mul(stride)?.checked_add(elem_bytes)?;
         src_off.checked_add(src_span)?;
@@ -656,6 +685,7 @@ impl Table {
         self.places.reserve(count as usize);
         self.times.reserve(count as usize);
         let table = self.at as *mut u32;
+        let job_split = if eff_split > 1 { eff_split } else { 0 };
         // SAFETY: all `count` jobs fit inside the `jobs`-entry mapped table,
         // 4-byte aligned, and `dst` lies within `scratch_bytes`.
         unsafe {
@@ -667,7 +697,7 @@ impl Table {
                 self.times.push(1);
                 base_job
                     .add(r as usize)
-                    .write_volatile([job(source, kind, 1), src_off + off, self.base + dst_off, 0]);
+                    .write_volatile([job(source, kind, 1), src_off + off, self.base + dst_off, job_split]);
             }
             table.write_volatile(start + count);
         }
@@ -779,7 +809,9 @@ pub(super) fn record_rec(
     // the sources and the table are read in the common state (promoted).
     unsafe {
         if join_first {
-            if crate::list::enhanced() && rec.global(&crate::host::rec::uav_global_barrier()) {
+            if crate::list::enhanced()
+                && rec.global(&crate::host::rec::uav_global_barrier_for(rec.clamp_src_needs_gfx_drain()))
+            {
                 if need_trans {
                     rec.barriers(&[transition(dst, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
                 }
@@ -790,10 +822,10 @@ pub(super) fn record_rec(
             }
         } else if need_trans {
             let first = [uav_barrier(), transition(dst, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)];
-            rec.ResourceBarrier(&first);
+            rec.barriers_now(&first);
         } else {
             let first = [uav_barrier()];
-            rec.ResourceBarrier(&first);
+            rec.barriers_now(&first);
         }
         let s = rec.quiet();
         s.SetComputeRootSignature(&c.root);
@@ -805,7 +837,7 @@ pub(super) fn record_rec(
         s.SetComputeRootShaderResourceView(n, jobs);
         s.SetComputeRootUnorderedAccessView(n + 1, dst.GetGPUVirtualAddress());
         s.SetComputeRootUnorderedAccessView(n + 2, budget);
-        rec.Dispatch(shape.groups(), 1, 1);
+        rec.list_for_clamp().Dispatch(shape.groups(), 1, 1);
         // Nothing else the pass writes is read before the next full wait
         // (the budget, by the next pass): only the records have to be there.
         rec.barriers(&[after]);

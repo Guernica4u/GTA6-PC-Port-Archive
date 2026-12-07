@@ -4750,7 +4750,7 @@ impl State {
         if crate::flashrec::recording()
             && let Some(name) = p.stages.iter().find_map(|s| crate::flashrec::culls(s.shader.hash.as_str()))
         {
-            crate::flashrec::in_list(list.list.as_raw() as usize, || self.culling_text(name, [x, y, z]));
+            crate::flashrec::in_list(list.id(), || self.culling_text(name, [x, y, z]));
             self.culling_watched(list, name);
             if name == "tree" {
                 self.inspect_tree_hzb(list);
@@ -4791,7 +4791,7 @@ impl State {
         #[cfg(feature = "diagnostics")]
         let rt = self.rt_begin(list, p);
         // SAFETY: an open list with everything set.
-        unsafe { list.list.Dispatch(x, y, z) };
+        unsafe { list.list.list_for_compute().Dispatch(x, y, z) };
         #[cfg(feature = "diagnostics")]
         list.rt_end(rt);
         self.buffers_written();
@@ -5625,7 +5625,7 @@ impl State {
                 Some(DropReason::Other)
             } else if !self.prepare_with(list, p, false, true) {
                 Some(DropReason::Prepare)
-            } else if let Some(l6) = list.list.list6() {
+            } else if let Some(l6) = list.list.list6_for_draw(p.any_stores) {
                 #[cfg(feature = "diagnostics")]
                 list.note_op(|| self.op_text(format!("mesh {x}"), false));
                 self.mesh_scissor(list, true);
@@ -6950,6 +6950,7 @@ impl State {
                     // SAFETY: an open list with everything set.
                     unsafe {
                         list.list
+                            .list_for_draw(p.any_stores)
                             .DrawInstanced(count, instances, from, first_instance)
                     };
                     self.drew(list, Some(p));
@@ -7083,6 +7084,7 @@ impl State {
                 // SAFETY: an open list with everything set.
                 unsafe {
                     list.list
+                        .list_for_draw(p.any_stores)
                         .DrawIndexedInstanced(indices, instances, first, base, first_instance)
                 };
                 self.drew(list, Some(p));
@@ -7166,8 +7168,10 @@ impl State {
     }
 
     /// Where the clamped record(s) of `kind` (`max` records `stride` bytes
-    /// apart from `arguments`) of the copy `args` are, from the open batch or
-    /// a new one ([`batches`]). `None` if they cannot be clamped in one.
+    /// apart from `arguments`, with mesh `split` multiplier) of the copy
+    /// `args` are, from the open batch or a new one ([`batches`]). `None` if
+    /// they cannot be clamped in one.
+    #[allow(clippy::too_many_arguments)]
     fn batched_many(
         &mut self,
         list: &HostList,
@@ -7176,6 +7180,7 @@ impl State {
         kind: u32,
         stride: u32,
         max: u32,
+        split: u32,
     ) -> Option<(ID3D12Resource, u64)> {
         const DISPATCH: u32 = 2;
         // Another host list, or this one after its reset ([`windows`]).
@@ -7192,9 +7197,9 @@ impl State {
         let (id, offset) = (args.id(), args.offset(arguments));
         let place_in = |table: &mut crate::indirect::batch::Table| {
             if max == 1 {
-                table.place(id, offset, kind)
+                table.place_with_split(id, offset, kind, split)
             } else {
-                table.place_many(id, offset, kind, stride, max)
+                table.place_many_with_split(id, offset, kind, stride, max, split)
             }
         };
         if let Some(b) = &mut self.batch
@@ -7239,14 +7244,14 @@ impl State {
         const MESH: u32 = 10;
         #[cfg(feature = "diagnostics")]
         let why = |what: &str| {
-            crate::flashrec::left_out(list.list.as_raw() as usize, || format!("indirect {kind}: {what}"));
+            crate::flashrec::left_out(list.id(), || format!("indirect {kind}: {what}"));
             crate::pipeline::note_why(format!("indirect kind {kind}: {what}"));
         };
         #[cfg(not(feature = "diagnostics"))]
         let why = |_: &str| {};
         let Some(p) = self.graphics_pipeline() else {
             #[cfg(feature = "diagnostics")]
-            crate::flashrec::left_out(list.list.as_raw() as usize, || format!("indirect {kind}: no host pipeline"));
+            crate::flashrec::left_out(list.id(), || format!("indirect {kind}: no host pipeline"));
             #[cfg(feature = "diagnostics")]
             crate::pipeline::note_drop(self.pipeline as This);
             return false;
@@ -7346,12 +7351,12 @@ impl State {
         let batch_fits = max >= 1
             && u64::from(max) <= u64::from(shape.jobs)
             && u64::from(max) * u64::from(stride) <= u64::from(shape.jobs) * u64::from(crate::indirect::batch::SLOT);
-        let batch = if direct.is_none() && split == 1 && batch_counted && batch_fits {
+        let batch = if direct.is_none() && batch_counted && batch_fits {
             args.refresh(list, arguments, len);
             if let Some((s, at)) = &counter {
                 s.refresh(list, *at, 4);
             }
-            self.batched_many(list, &args, arguments, kind, stride, max)
+            self.batched_many(list, &args, arguments, kind, stride, max, split)
         } else {
             None
         };
@@ -7464,7 +7469,7 @@ impl State {
         list.ran_indirect(p.pso.as_raw() as usize, &p.name, kind, max, &self.user);
         #[cfg(feature = "diagnostics")]
         crate::flashrec::executed(
-            list.list.as_raw() as usize,
+            list.id(),
             &p.name,
             crate::flashrec::Exec { pipeline: p.pso.as_raw() as usize, kind, stride, max, arguments },
         );
@@ -7473,10 +7478,15 @@ impl State {
         }
         #[cfg(feature = "diagnostics")]
         let rt = if kind == DISPATCH { self.rt_begin(list, p) } else { None };
+        let exec_list = if kind == DISPATCH {
+            list.list.list_for_compute()
+        } else {
+            list.list.list_for_draw(p.any_stores)
+        };
         // SAFETY: an open list with everything set; the scratch buffer and
         // host copies are kept alive by the list, and the signature is cached.
         unsafe {
-            list.list.ExecuteIndirect(
+            exec_list.ExecuteIndirect(
                 signature,
                 max,
                 &bounded,

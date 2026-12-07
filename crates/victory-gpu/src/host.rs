@@ -8918,7 +8918,7 @@ impl HostList {
 
     /// Stable identity of this host list across moves into `Detached` (R2).
     pub(crate) fn id(&self) -> usize {
-        self.list.as_raw() as usize
+        self.list.raw_id()
     }
 
     /// Attaches an R2 `SubmissionPrep` (and this list's cut part index) to this
@@ -9030,9 +9030,10 @@ impl HostList {
             crate::flash::ran(self);
         }
         #[cfg(feature = "diagnostics")]
-        crate::flashrec::reset(self.list.as_raw() as usize);
+        crate::flashrec::reset(self.id());
         #[cfg(feature = "diagnostics")]
         self.rt_ran();
+        self.list.reset_state();
         self.changed_buffers();
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
