@@ -82,47 +82,13 @@ static const uint BUDGET = 1u << 27;
 static const uint MOST_DRAW = 1u << 23;
 // Groups of one dispatch; more run empty.
 static const uint GROUPS = 1u << 20;
-// Each group charges the budget once: the costs of its records go here, one
-// thread charges their sum, saturating as each record would in lane order, and
-// every thread then reads whether its own record fitted. A compare and swap per
-// record, 64 threads racing for one word, cost a round for each record of a
-// window, and in memory the CPU maps every atomic crosses the bus on a card of
-// its own.
-#if !SINGLE_RECORD
-groupshared uint costs[64];
-groupshared uint fits[64];
-groupshared uint largest_asked;
-groupshared uint all_asked;
-#endif
-[RootSignature(RS)]
-#if SINGLE_RECORD
-[numthreads(1, 1, 1)]
-#else
-[numthreads(64, 1, 1)]
-#endif
-void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
-    uint eff_count = records;
-    bool ahead = (has_count & 2u) != 0;
-    if ((has_count & 1u) != 0) {
-        eff_count = min(eff_count, count_buf.Load(count_offset));
-    }
-    // Threads past the records take part in the group's charge (cost 0)
-    // and store nothing.
-    bool active = id.x < eff_count;
-    uint src_at = args_offset + id.x * stride;
-    uint dst_at = id.x * stride;
-    uint cost = 0;
-    uint asked = 0;
-    uint2 draw_counts = uint2(0, 0);
-    uint3 groups = uint3(0, 0, 0);
-#if SINGLE_RECORD
-    if (!active) return;
-#else
-    if (gi == 0) {
-        largest_asked = 0;
-        all_asked = 0;
-    }
-#endif
+// Keep sanitization and output fields identical for all clamp widths.
+void record_cost(bool active, uint src_at, bool ahead, out uint cost,
+                 out uint asked, out uint2 draw_counts, out uint3 groups) {
+    cost = 0;
+    asked = 0;
+    draw_counts = uint2(0, 0);
+    groups = uint3(0, 0, 0);
     if (active && kind <= 1) {
         // Draws: vertex or index count, then instances.
         uint2 want = src_args.Load2(src_at);
@@ -167,6 +133,134 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         cost = g.x * g.y * g.z * 128u;
         groups = g;
     }
+}
+void store_record(uint src_at, uint dst_at, bool over, uint2 draw_counts, uint3 groups) {
+    if (kind <= 1) {
+        if (over) {
+            draw_counts = uint2(0, 0);
+        }
+        dst_args.Store2(dst_at, draw_counts);
+        for (uint off = 8; off < stride; off += 4) {
+            dst_args.Store(dst_at + off, src_args.Load(src_at + off));
+        }
+    } else {
+        if (over) {
+            groups = uint3(0, 0, 0);
+        }
+        dst_args.Store3(dst_at, groups);
+        for (uint off = 12; off < stride; off += 4) {
+            dst_args.Store(dst_at + off, src_args.Load(src_at + off));
+        }
+    }
+}
+
+#if SMALL_RECORDS
+// A single lane retains the fixed-size group in private registers.
+// The whole ordered group is reserved by one successful CAS, as in the LDS path.
+[RootSignature(RS)]
+[numthreads(1, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID) {
+    if (id.x != 0 || records != SMALL_RECORDS) return;
+    uint n = records;
+    if ((has_count & 1u) != 0) n = min(n, count_buf.Load(count_offset));
+    if (n == 0) return;
+    bool ahead = (has_count & 2u) != 0;
+    uint costs[SMALL_RECORDS];
+    uint2 draws[SMALL_RECORDS];
+    uint3 dispatches[SMALL_RECORDS];
+    uint largest = 0;
+    uint total = 0;
+    [unroll]
+    for (uint j = 0; j < SMALL_RECORDS; ++j) {
+        uint asked;
+        record_cost(j < n, args_offset + j * stride, ahead,
+                    costs[j], asked, draws[j], dispatches[j]);
+        largest = max(largest, asked);
+        total += min(asked, 1u << 24);
+    }
+    uint before;
+    budget.InterlockedOr(0, 0, before);
+    [allow_uav_condition]
+    while (before < BUDGET) {
+        uint next = before;
+        [unroll]
+        for (uint j = 0; j < SMALL_RECORDS; ++j) {
+            uint c = costs[j];
+            if (c > 0 && next < BUDGET)
+                next = BUDGET - next < c ? (REST ? BUDGET : next) : next + c;
+        }
+        if (next == before) break;
+        uint prev;
+        budget.InterlockedCompareExchange(0, before, next, prev);
+        if (prev == before) break;
+        before = prev;
+    }
+    uint at = before;
+    uint refused = 0;
+    uint biggest = 0;
+    [unroll]
+    for (uint j = 0; j < SMALL_RECORDS; ++j) {
+        uint c = costs[j];
+        bool over = c > 0 && (at >= BUDGET || BUDGET - at < c);
+        if (c > 0) {
+            at = over ? (REST ? BUDGET : at) : at + c;
+            refused += over ? 1u : 0u;
+            biggest = max(biggest, c);
+        }
+        if (j < n)
+            store_record(args_offset + j * stride, j * stride, over, draws[j], dispatches[j]);
+    }
+    uint told;
+    if (refused > 0) budget.InterlockedAdd(12, refused, told);
+    if (biggest >= (1u << 22)) budget.InterlockedMax(16, biggest, told);
+    if (kind > 2) {
+        budget.InterlockedMax(4, largest, told);
+        budget.InterlockedAdd(8, total, told);
+    }
+}
+#else
+// Each group charges the budget once: the costs of its records go here, one
+// thread charges their sum, saturating as each record would in lane order, and
+// every thread then reads whether its own record fitted. A compare and swap per
+// record, 64 threads racing for one word, cost a round for each record of a
+// window, and in memory the CPU maps every atomic crosses the bus on a card of
+// its own.
+#if !SINGLE_RECORD
+groupshared uint costs[64];
+groupshared uint fits[64];
+groupshared uint largest_asked;
+groupshared uint all_asked;
+#endif
+[RootSignature(RS)]
+#if SINGLE_RECORD
+[numthreads(1, 1, 1)]
+#else
+[numthreads(64, 1, 1)]
+#endif
+void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
+    uint eff_count = records;
+    bool ahead = (has_count & 2u) != 0;
+    if ((has_count & 1u) != 0) {
+        eff_count = min(eff_count, count_buf.Load(count_offset));
+    }
+    // Threads past the records take part in the group's charge (cost 0)
+    // and store nothing.
+    bool active = id.x < eff_count;
+    uint src_at = args_offset + id.x * stride;
+    uint dst_at = id.x * stride;
+    uint cost = 0;
+    uint asked = 0;
+    uint2 draw_counts = uint2(0, 0);
+    uint3 groups = uint3(0, 0, 0);
+#if SINGLE_RECORD
+    if (!active) return;
+#else
+    if (gi == 0) {
+        largest_asked = 0;
+        all_asked = 0;
+    }
+#endif
+    record_cost(active, src_at, ahead, cost, asked, draw_counts, groups);
 #if SINGLE_RECORD
     // Same saturating reservation as the one-record group, without LDS.
     uint before;
@@ -261,24 +355,9 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     }
     bool over = fits[gi] == 0;
 #endif
-    if (kind <= 1) {
-        if (over) {
-            draw_counts = uint2(0, 0);
-        }
-        dst_args.Store2(dst_at, draw_counts);
-        for (uint off = 8; off < stride; off += 4) {
-            dst_args.Store(dst_at + off, src_args.Load(src_at + off));
-        }
-    } else {
-        if (over) {
-            groups = uint3(0, 0, 0);
-        }
-        dst_args.Store3(dst_at, groups);
-        for (uint off = 12; off < stride; off += 4) {
-            dst_args.Store(dst_at + off, src_args.Load(src_at + off));
-        }
-    }
+    store_record(src_at, dst_at, over, draw_counts, groups);
 }
+#endif
 "#;
 
 struct Clamp {
@@ -317,6 +396,30 @@ fn single_record_clamp() -> Option<&'static Clamp> {
     CLAMP.get_or_init(|| {
         let device = &host()?.device;
         make_from(device, &single_record_source()).ok()
+    }).as_ref()
+}
+
+fn small_record_source(records: u32) -> String {
+    assert!(matches!(records, 2 | 4 | 8));
+    format!("#define SMALL_RECORDS {records}\n{SOURCE}")
+}
+
+// Only width two demonstrated a credible initial paired benefit.
+#[cfg(test)]
+static SMALL_RECORD_APPLIED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn small_record_clamp(records: u32) -> Option<&'static Clamp> {
+    if records != 2 {
+        return None;
+    }
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ENABLED.get_or_init(|| std::env::var("VICTORY_INDIRECT_SMALL_RECORDS").as_deref() == Ok("1")) {
+        return None;
+    }
+    static CLAMP: std::sync::OnceLock<Option<Clamp>> = std::sync::OnceLock::new();
+    CLAMP.get_or_init(|| {
+        let device = &host()?.device;
+        make_from(device, &small_record_source(2)).ok()
     }).as_ref()
 }
 
@@ -495,6 +598,10 @@ pub(crate) fn bound(
     let bytes = validate_layout(spec, src.1, count.map(|(_, off)| off))?;
     let c = if spec.2 == 1 {
         single_record_clamp().or_else(clamp)?
+    } else if let Some(small) = small_record_clamp(spec.2) {
+        #[cfg(test)]
+        SMALL_RECORD_APPLIED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        small
     } else {
         clamp()?
     };
@@ -3150,6 +3257,70 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
         assert_eq!(hits, 1, "the budget starts empty at the next submission");
     }
 
+    #[test]
+    fn host_two_record_admission_and_fallback() {
+        let _turn = warp_turn();
+        let host = super::host().expect("WARP host");
+        let list = host.new_list().expect("host list");
+        let worker = compile_cs(&host.device, WORKER_CS).expect("worker shader");
+        let enabled = std::env::var("VICTORY_INDIRECT_SMALL_RECORDS").as_deref() == Ok("1");
+        assert_eq!(super::small_record_clamp(2).is_some(), enabled);
+        for records in [1, 3, 4, 8] {
+            assert!(super::small_record_clamp(records).is_none());
+        }
+        const KIND_DISPATCH: u32 = 2;
+        const STRIDE: u32 = 12;
+        let signature = {
+            let arg = D3D12_INDIRECT_ARGUMENT_DESC {
+                Type: D3D12_INDIRECT_ARGUMENT_TYPE(KIND_DISPATCH as i32),
+                ..Default::default()
+            };
+            let desc = D3D12_COMMAND_SIGNATURE_DESC {
+                ByteStride: STRIDE,
+                NumArgumentDescs: 1,
+                pArgumentDescs: &arg,
+                NodeMask: 0,
+            };
+            let mut sig: Option<ID3D12CommandSignature> = None;
+            // SAFETY: a valid single-argument command signature description.
+            unsafe {
+                host.device
+                    .CreateCommandSignature(&desc, None::<&ID3D12RootSignature>, &mut sig)
+                    .unwrap();
+            }
+            sig.unwrap()
+        };
+
+        let (src, src_ptr) = host.shared_buffer(96).expect("argument buffer");
+        let (hits_buf, hits_ptr) = host.shared_buffer(256).expect("hits buffer");
+        unsafe {
+            for i in 0..8 {
+                std::ptr::copy_nonoverlapping([1u32, 1, 1].as_ptr().cast::<u8>(), src_ptr.add(i * 12), 12);
+            }
+            std::ptr::write_bytes(hits_ptr, 0, 256);
+        }
+        let order = std::sync::atomic::Ordering::Relaxed;
+        let before = super::SMALL_RECORD_APPLIED.load(order);
+        let mut total = 0;
+        for records in [2, 3, 4, 8, 2] {
+            let scratch = bound(&list, (&src, 0), None, (KIND_DISPATCH, STRIDE, records)).unwrap();
+            unsafe {
+                list.list.SetComputeRootSignature(&worker.root);
+                list.list.SetPipelineState(&worker.pso);
+                list.list.SetComputeRootUnorderedAccessView(0, hits_buf.GetGPUVirtualAddress());
+                list.list.ExecuteIndirect(&signature, records, &scratch, 0, None, 0);
+            }
+            total += records;
+            list.close();
+            host.execute(&[&list]);
+            list.reset();
+            assert_eq!(unsafe { (hits_ptr as *const u32).read_volatile() }, total);
+        }
+        let applied = super::SMALL_RECORD_APPLIED.load(order) - before;
+        assert_eq!(applied, if enabled { 2 } else { 0 });
+        println!("DR16_TWO_RECORD_ACTIVATION enabled={enabled} hits={total} applied={applied}");
+    }
+
     /// Records the dispatch records `groups` (three words each, `step`
     /// bytes apart, the rest of each record ones) into a fresh mapped
     /// buffer of `warp`'s device.
@@ -3673,6 +3844,90 @@ void main() { args.Store3(0, uint3(groups,1,1)); }
     }
 
     #[test]
+    fn warp_small_record_gpu_chain_paired() {
+        let mut warp = WarpHarness::new().expect("WARP required for GPU chain");
+        let baseline = make_for(&warp.device).expect("baseline PSO");
+        
+        let producer = compile_cs(&warp.device, r#"
+#define RS "RootConstants(num32BitConstants=1,b0), UAV(u0)"
+cbuffer C : register(b0) { uint groups; };
+RWByteAddressBuffer args : register(u0);
+[RootSignature(RS)]
+[numthreads(1,1,1)]
+void main() { for (uint j = 0; j < 8; ++j) args.Store3(j * 12, uint3(groups + j,1,1)); }
+"#).expect("GPU argument producer");
+        let src = warp.default_uav(256);
+        let dst = warp.default_uav(256);
+        let (_budget, budget_ptr, budget_gpu) = warp.shared_buffer(256);
+        let (_hits, hits_ptr, hits_gpu) = warp.shared_buffer(256);
+        let sig = warp.signature(2, 12);
+        // No CPU readback or submit between the argument producer and consumer.
+        // Overwrite the same source and scratch in the same list repeatedly.
+        for records in [2u32, 4, 8] {
+        let small = make_from(&warp.device, &small_record_source(records)).expect("small-record PSO");
+        let passes = [&baseline, &small];
+        for block in 0..9 {
+          for mode in [block % 2, 1 - block % 2] {
+            let pass = passes[mode];
+            unsafe {
+                std::ptr::write_bytes(budget_ptr, 0, 256);
+                std::ptr::write_bytes(hits_ptr, 0, 256);
+            }
+            let mut dst_state = D3D12_RESOURCE_STATE_COMMON;
+            let mut src_state = D3D12_RESOURCE_STATE_COMMON;
+            let begin = std::time::Instant::now();
+            for groups in [3u32, 0, 17, 1, 7, 29].into_iter().cycle().take(96) {
+                unsafe {
+                    warp.list.ResourceBarrier(&[transition(
+                        &src, src_state, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    )]);
+                    warp.list.SetComputeRootSignature(&producer.root);
+                    warp.list.SetPipelineState(&producer.pso);
+                    warp.list.SetComputeRoot32BitConstants(0, 1, (&groups as *const u32).cast(), 0);
+                    warp.list.SetComputeRootUnorderedAccessView(1, src.GetGPUVirtualAddress());
+                    warp.list.Dispatch(1, 1, 1);
+                    warp.list.ResourceBarrier(&[transition(
+                        &src, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                    )]);
+                }
+                src_state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+                assert!(record_clamp_as(
+                    pass, &warp.list, (&dst, dst_state), budget_gpu, (&src, 0),
+                    None, (2, 12, records), false,
+                ));
+                dst_state = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
+                unsafe {
+                    warp.list.SetComputeRootSignature(&warp.worker.root);
+                    warp.list.SetPipelineState(&warp.worker.pso);
+                    warp.list.SetComputeRootUnorderedAccessView(0, hits_gpu);
+                    warp.list.ExecuteIndirect(&sig, records, &dst, 0, None, 0);
+                    warp.list.ResourceBarrier(&[uav_barrier()]);
+                }
+            }
+            unsafe {
+                warp.list.ResourceBarrier(&[
+                    transition(&src, src_state, D3D12_RESOURCE_STATE_COMMON),
+                    transition(&dst, dst_state, D3D12_RESOURCE_STATE_COMMON),
+                ]);
+            }
+            let record_us = begin.elapsed().as_secs_f64() * 1e6;
+            let submit = std::time::Instant::now();
+            warp.submit_and_wait();
+            let submit_us = submit.elapsed().as_secs_f64() * 1e6;
+            let hits = unsafe { hits_ptr.cast::<u32>().read_volatile() };
+            let spent = unsafe { budget_ptr.cast::<u32>().read_volatile() };
+            let expected = (3 + 17 + 1 + 7 + 29) * 16 * records + 96 * records * (records - 1) / 2;
+            assert_eq!(hits, expected);
+            assert_eq!(spent, expected * 64);
+            if block != 0 {
+                println!("DR16_SMALL_GPU_CHAIN width={records} block={block} mode={mode} batches=96 record_us={record_us:.3} submit_us={submit_us:.3} hits={hits} budget={spent}");
+            }
+          }
+        }
+        }
+    }
+
+    #[test]
     fn warp_single_record_clamp_exact() {
         let mut warp = WarpHarness::new().expect("WARP required for exact single-record gate");
         let baseline = make_for(&warp.device).expect("baseline PSO");
@@ -3749,6 +4004,91 @@ void main() { args.Store3(0, uint3(groups,1,1)); }
         }
         println!("DR14_SINGLE_INDIRECT_EXACT cases={checked}");
         assert_eq!(checked, 384);
+    }
+
+    #[test]
+    fn warp_small_record_clamp_exact() {
+        let mut warp = WarpHarness::new().expect("WARP required for exact single-record gate");
+        let baseline = make_for(&warp.device).expect("baseline PSO");
+        
+        let (upload, upload_ptr, _) = warp.shared_buffer(1024);
+        let src = warp.default_uav(1024);
+        let (back, back_ptr, _) = warp.shared_buffer(1024);
+        let (_budget, budget_ptr, budget_gpu) = warp.shared_buffer(1024);
+        let dst = warp.default_uav(1024);
+        let mut checked = 0;
+        for records in [2u32, 4, 8] {
+        let small = make_from(&warp.device, &small_record_source(records)).expect("small-record PSO");
+        for kind in [0u32, 1, 2, 10] {
+            for (i, words) in [
+                [0, 0, 0], [1, 1, 1], [65535, 2, 1], [65536, 1, 1],
+                [1 << 20, 1, 1], [1 << 23, u32::MAX, 1],
+                [1 << 22, 16, 1], [u32::MAX, u32::MAX, u32::MAX],
+            ].into_iter().enumerate() {
+                for count in [None, Some(0u32), Some(1u32), Some(records - 1), Some(records), Some(9u32)] {
+                    for seed in [0u32, (1 << 27) - 1, 1 << 27] {
+                        let mut seen = Vec::new();
+                        for c in [&baseline, &small] {
+                            // GPU copy supplies the arguments immediately before the clamp.
+                            unsafe {
+                                std::ptr::write_bytes(upload_ptr, 0xa5, 1024);
+                                let p = upload_ptr.cast::<u32>();
+                                for record in 0..records as usize {
+                                    let values = if record % 2 == 0 { words } else { [1, 2, 1] };
+                                    for (j, word) in values.into_iter().enumerate() {
+                                        p.add(8 + record * 8 + j).write_volatile(word);
+                                    }
+                                }
+                                p.add(96).write_volatile(count.unwrap_or(0));
+                                std::ptr::write_bytes(budget_ptr, 0, 1024);
+                                budget_ptr.cast::<u32>().write_volatile(seed);
+                                warp.list.ResourceBarrier(&[transition(
+                                    &src, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST,
+                                )]);
+                                warp.list.CopyBufferRegion(&src, 0, &upload, 0, 1024);
+                                warp.list.ResourceBarrier(&[transition(
+                                    &src, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                )]);
+                                warp.list.ResourceBarrier(&[transition(
+                                    &dst, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST,
+                                )]);
+                                warp.list.CopyBufferRegion(&dst, 0, &upload, 512, u64::from(records) * 32);
+                                warp.list.ResourceBarrier(&[transition(
+                                    &dst, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON,
+                                )]);
+                            }
+                            assert!(record_clamp_as(
+                                c, &warp.list, (&dst, D3D12_RESOURCE_STATE_COMMON),
+                                budget_gpu, (&src, 32), count.map(|_| (&src, 384)),
+                                (kind, 32, records), false,
+                            ));
+                            unsafe {
+                                warp.list.ResourceBarrier(&[transition(
+                                    &dst, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                )]);
+                                warp.list.CopyBufferRegion(&back, 0, &dst, 0, u64::from(records) * 32);
+                                warp.list.ResourceBarrier(&[transition(&src, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON)]);
+                                warp.list.ResourceBarrier(&[transition(
+                                    &dst, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON,
+                                )]);
+                            }
+                            warp.submit_and_wait();
+                            unsafe {
+                                seen.push((
+                                    std::slice::from_raw_parts(back_ptr.cast::<u32>(), records as usize * 8).to_vec(),
+                                    std::slice::from_raw_parts(budget_ptr.cast::<u32>(), 5).to_vec(),
+                                ));
+                            }
+                        }
+                        assert_eq!(seen[0], seen[1], "records={records} kind={kind} case={i} count={count:?} seed={seed}");
+                        checked += 1;
+                    }
+                }
+            }
+        }
+        }
+        println!("DR16_SMALL_INDIRECT_EXACT cases={checked}");
+        assert_eq!(checked, 1728);
     }
 
     #[test]
