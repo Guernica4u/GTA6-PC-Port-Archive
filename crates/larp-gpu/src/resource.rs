@@ -2780,12 +2780,13 @@ pub(crate) extern "system" fn create_committed3(
     committed(heap, heap_flags, desc_ptr, layout, clear, casts, iid, out)
 }
 
-/// Device method 0x428 (`ID3D12Device11::CreatePlacedResourceX1`). From the
-/// title's call: a resource at a virtual address the title mapped itself,
-/// `(address, desc1, initial barrier layout, clear value, iid, out)`. GPU
-/// addresses are CPU addresses, so the resource is a view of that memory.
-/// `D3D12_RESOURCE_DESC1` starts like the plain description; its sampler
-/// feedback region is not needed.
+/// Device method 0x428, one of the `ID3D12Device9` to `ID3D12Device11`
+/// additions. From the title's call: a resource at a virtual
+/// address the title mapped itself, `(address, desc1, initial barrier
+/// layout, clear value, iid, out)`, as `CreatePlacedResourceX` with
+/// enhanced barriers. GPU addresses are CPU addresses, so the resource is
+/// a view of that memory. `D3D12_RESOURCE_DESC1` starts like the plain
+/// description; its sampler feedback region is not needed.
 pub(crate) extern "system" fn create_at_address(
     this: This,
     address: u64,
