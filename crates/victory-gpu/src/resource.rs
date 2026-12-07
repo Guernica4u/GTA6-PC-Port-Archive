@@ -684,6 +684,69 @@ pub(crate) struct PlacedFootprint {
 }
 
 impl PlacedFootprint {
+    #[cfg(test)]
+    pub(crate) fn pr_test_rgba_footprint(height:u32)->Self {Self{offset:0,format:28,width:64,height,depth:1,row_pitch:256}}
+
+    /// Describe a linear source footprint for a copy into an existing
+    /// private 2D color target. For block formats require complete blocks;
+    /// edge, typeless, depth and planar cases keep the original snapshot.
+    #[cfg(windows)]
+    pub(crate) fn direct_region_desc(&self, target:&windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC,
+        sub:u32, dst:[u32;3], source_box:Option<[u32;6]>)
+        -> Option<windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC>
+    {
+        use windows::Win32::Graphics::Direct3D12::*;
+        let block=match self.format {
+            2|10|11|28|29|87|91=>1,
+            71|72|74|75|77|78|80|81|83|84|95|96|98|99=>4,
+            _=>return None,
+        };
+        let [x,y,z]=dst;
+        let [left,top,front,right,bottom,back]=source_box.unwrap_or([0,0,0,self.width,self.height,1]);
+        if target.Dimension!=D3D12_RESOURCE_DIMENSION_TEXTURE2D
+            ||target.SampleDesc.Count!=1||target.Format.0 as u32!=self.format
+            ||target.MipLevels==0||sub>=u32::from(target.MipLevels)*u32::from(target.DepthOrArraySize)
+            ||self.depth!=1||z!=0||front!=0||back!=1||left>=right||top>=bottom
+            ||right>self.width||bottom>self.height
+            ||[self.width,self.height,left,top,right,bottom,x,y].iter().any(|v|v%block!=0)
+        {return None;}
+        let mip=sub%u32::from(target.MipLevels);
+        let width=target.Width.checked_shr(mip).unwrap_or(0).max(1);
+        let height=target.Height.checked_shr(mip).unwrap_or(0).max(1);
+        if u64::from(x.checked_add(right-left)?)>width||y.checked_add(bottom-top)?>height{return None;}
+        let mut source=*target;
+        source.Width=u64::from(self.width);
+        source.Height=self.height;
+        source.DepthOrArraySize=1;
+        source.MipLevels=1;
+        source.Alignment=0;
+        source.Flags=D3D12_RESOURCE_FLAG_NONE;
+        source.Layout=D3D12_TEXTURE_LAYOUT_UNKNOWN;
+        Some(source)
+    }
+
+    /// Describe a footprint that receives the entire selected color box.
+    /// No unwritten texels or partial blocks may be landed from staging.
+    #[cfg(windows)]
+    pub(crate) fn direct_readback_region_desc(&self, source: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC,
+        sub: u32, region: [u32;6]) -> Option<windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC> {
+        let [left,top,front,right,bottom,back] = region;
+        if front != 0 || back != 1
+            || right.checked_sub(left) != Some(self.width)
+            || bottom.checked_sub(top) != Some(self.height) { return None; }
+        // The inverse of an exact upload of the entire footprint into the
+        // selected rectangle. Reuse its mip, format and block proof.
+        self.direct_region_desc(source, sub, [left,top,0], None)
+    }
+
+
+    #[cfg(windows)]
+    pub(crate) fn exact_host_copy(&self, native:&windows::Win32::Graphics::Direct3D12::D3D12_SUBRESOURCE_FOOTPRINT)->bool{
+        self.format==native.Format.0 as u32&&self.width==native.Width
+            &&self.height==native.Height&&self.depth==native.Depth
+            &&self.row_pitch==native.RowPitch
+    }
+
     /// The bytes it spans in a buffer: every row pitched but the last.
     pub(crate) fn bytes(&self) -> Option<u64> {
         let (element, block) = element(self.format)?;
@@ -3011,6 +3074,14 @@ fn host_bytes(texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource) ->
 
 #[cfg(windows)]
 impl HostTexture {
+    // The host copy is created by host_texture_in (reserved=false) or a
+    // committed twin constructor. Exclude block-pool pieces: this path
+    // admits only private committed textures, not guest/imported heaps.
+    pub(crate) fn private_copy_target(&self) -> bool {
+        self.piece.is_none()
+    }
+
+
     pub(crate) fn flags(&self) -> u32 {
         self.flags
     }
@@ -3382,6 +3453,18 @@ pub(crate) fn texture_memory(this: This) -> Option<(*const u8, ResourceDesc)> {
     }
     let r = resource(this);
     (r.desc.dimension != BUFFER).then(|| (r.data().cast_const(), r.desc))
+}
+
+/// Exact allocation span for a texture with a known guest layout.
+#[cfg(windows)]
+pub(crate) fn texture_copy_span(this: This) -> Option<(u64, u64)> {
+    if this.is_null() { return None; }
+    let r = resource(this);
+    if r.desc.dimension == BUFFER { return None; }
+    texture_layout(&r.desc)?;
+    let len = footprint(&r.desc)?.size;
+    let start = r.data() as u64;
+    (len != 0 && start != 0 && start.checked_add(len).is_some()).then_some((start, len))
 }
 
 /// A buffer's host memory and size; `None` for textures.
@@ -6220,4 +6303,34 @@ float4 lit() : SV_Target { return 1.0; }
         assert!(!copy_target_needs_detach(false, true, true, true));
         assert!(!copy_target_needs_detach(false, false, true, true));
     }
+}
+
+#[cfg(test)]
+mod prc_direct_readback_tests {
+    use super::*;
+    #[cfg(windows)]
+    #[test]
+    fn direct_readback_region_requires_complete_footprint() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT,DXGI_SAMPLE_DESC};
+        let source = D3D12_RESOURCE_DESC { Dimension:D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width:2048,Height:2048,DepthOrArraySize:6,MipLevels:2,Format:DXGI_FORMAT(28),
+            SampleDesc:DXGI_SAMPLE_DESC {Count:1,Quality:0},..Default::default() };
+        let dst = PlacedFootprint {offset:512,format:28,width:256,height:256,depth:1,row_pitch:1024};
+        let region = [128,256,0,384,512,1];
+        for sub in [0,1,2,11] {
+            let desc = dst.direct_readback_region_desc(&source,sub,region).unwrap();
+            assert_eq!((desc.Width,desc.Height,desc.MipLevels,desc.DepthOrArraySize),(256,256,1,1));
+        }
+        assert!(dst.direct_readback_region_desc(&source,12,region).is_none());
+        assert!(dst.direct_readback_region_desc(&source,0,[128,256,0,383,512,1]).is_none());
+        assert!(dst.direct_readback_region_desc(&source,0,[2000,0,0,2256,256,1]).is_none());
+        assert!(dst.direct_readback_region_desc(&source,0,[128,256,1,384,512,2]).is_none());
+        let bc_source = D3D12_RESOURCE_DESC {Format:DXGI_FORMAT(77),..source};
+        let bc = PlacedFootprint {format:77,..dst};
+        assert!(bc.direct_readback_region_desc(&bc_source,0,[4,4,0,260,260,1]).is_some());
+        assert!(bc.direct_readback_region_desc(&bc_source,0,[2,4,0,258,260,1]).is_none());
+    }
+
+
 }
