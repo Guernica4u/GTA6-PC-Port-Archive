@@ -1422,18 +1422,44 @@ pub(crate) fn card_over_budget_lately() -> bool {
     over
 }
 
+fn allocator_remake_spread() -> u64 {
+    static SPREAD: OnceLock<u64> = OnceLock::new();
+    *SPREAD.get_or_init(|| {
+        std::env::var("VICTORY_ALLOCATOR_REMAKE_SPREAD_MS")
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or(0)
+    })
+}
+
+fn allocator_remake_offset(allocator: usize, spread: u64) -> u64 {
+    // Drop the alignment bits before spreading nearby heap addresses.
+    let mixed = ((allocator as u64) >> 4).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    ((u128::from(mixed) * u128::from(spread)) >> 64) as u64
+}
+
 fn allocator_refresh(slot: &mut Aged, count: &std::sync::atomic::AtomicU64) -> bool {
     let now = now_ms();
     let age = now.saturating_sub(slot.1);
-    if age < ALLOCATOR_TRIM * 1000 {
+    let trim_age = ALLOCATOR_TRIM * 1000;
+    if age < trim_age {
         return false;
     }
     let keep = keep_host_buffers();
-    if !remake_for_age(age, keep, keep && card_over_budget_lately()) {
+    let spread = allocator_remake_spread();
+    let over_budget = (keep || spread != 0) && card_over_budget_lately();
+    if !remake_for_age(age, keep, over_budget) {
         // Kept: counted once a trim period, as a remake it spares.
         slot.1 = now;
         let preludes = std::ptr::eq(count, &ALLOCATOR_TRIMS[1]);
         ALLOCATOR_KEPT[usize::from(preludes)].fetch_add(1, Ordering::Relaxed);
+        return false;
+    }
+    // Startup cohorts get independent deadlines while the GPU has room.
+    if spread != 0
+        && !over_budget
+        && age - trim_age < allocator_remake_offset(slot.0.as_raw() as usize, spread)
+    {
         return false;
     }
     let Some(host) = host() else {
@@ -1517,9 +1543,24 @@ fn command_memory_line() {
 
 #[cfg(test)]
 mod keep_tests {
-    use super::{ALLOCATOR_TRIM, COMMAND_COUNTS, command_memory_rates, remake_for_age};
+    use super::{
+        ALLOCATOR_TRIM, COMMAND_COUNTS, allocator_remake_offset, command_memory_rates, remake_for_age,
+    };
 
     const AGE: u64 = ALLOCATOR_TRIM * 1000;
+
+    #[test]
+    fn allocator_replacement_deadlines_spread_aligned_handles() {
+        const SPREAD: u64 = 12_000;
+        let mut seconds = [false; 12];
+        for handle in (0x10_000..0x30_000).step_by(0x100) {
+            let delay = allocator_remake_offset(handle, SPREAD);
+            assert!(delay < SPREAD);
+            seconds[(delay / 1000) as usize] = true;
+            assert_eq!(allocator_remake_offset(handle, 0), 0);
+        }
+        assert!(seconds.into_iter().all(|used| used));
+    }
 
     #[test]
     fn young_allocators_are_kept_either_way() {
