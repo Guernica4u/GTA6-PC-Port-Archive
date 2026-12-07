@@ -15036,7 +15036,7 @@ mod meter_tests {
             meter.frame(hwnd);
         });
         let lines = lines.lock().unwrap();
-        let hitch = line(&lines, "hitch: ");
+        let hitch = line(&texts(&lines), "hitch: ");
         assert!(hitch.contains("ms (previous "), "{hitch}");
         assert!(
             hitch.contains("card clock unknown") || hitch.contains("card busy"),
@@ -15060,7 +15060,7 @@ mod meter_tests {
             meter.frame(hwnd);
         });
         let lines = lines.lock().unwrap();
-        assert!(!lines.iter().any(|l| l.starts_with("hitch: ")), "{lines:#?}");
+        assert!(!texts(&lines).iter().any(|l| l.starts_with("hitch: ")), "{lines:#?}");
     }
 
     #[test]
@@ -15076,7 +15076,7 @@ mod meter_tests {
             meter.frame(hwnd);
         });
         let lines = lines.lock().unwrap();
-        assert!(!lines.iter().any(|l| l.starts_with("hitch: ")), "{lines:#?}");
+        assert!(!texts(&lines).iter().any(|l| l.starts_with("hitch: ")), "{lines:#?}");
     }
 
     #[test]
