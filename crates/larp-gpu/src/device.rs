@@ -344,10 +344,13 @@ fn feature_levels(data: *mut c_void) -> HRESULT {
 /// Device methods 0x1c8 and 0x218 (`SLOT`): the title's fast path into its
 /// precompiled pipeline library, tried in one burst at the shader load.
 /// Both fail here with `out` null, and for each pipeline the title falls
-/// back to a creation method the layer implements.
+/// back to a creation method the layer implements. What they are given is
+/// written out when someone asks to see it (`crate::slots_dump`,
+/// `LARP_DUMP_UNKNOWN_PIPELINES=<folder outside the repository>`); unset,
+/// nothing is read and the call answers exactly as before.
 extern "system" fn unknown_pipeline<const SLOT: usize>(
     _: This,
-    _desc: *const u8,
+    desc: *const u8,
     _iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
@@ -355,6 +358,7 @@ extern "system" fn unknown_pipeline<const SLOT: usize>(
         // SAFETY: the title's out pointer (a local of its own).
         unsafe { *out = std::ptr::null() };
     }
+    crate::slots_dump::note(SLOT, desc);
     E_NOTIMPL
 }
 

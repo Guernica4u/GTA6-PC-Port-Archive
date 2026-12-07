@@ -28,6 +28,8 @@ mod pix;
 mod made;
 mod heaps;
 mod sparse;
+/// The refused pipeline slots' descriptions, written out on request (`slots_dump`).
+mod slots_dump;
 pub mod cardmem;
 mod hostmem;
 mod poolheap;
