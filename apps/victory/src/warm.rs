@@ -310,10 +310,18 @@ pub fn run(
             known::DRIVER_CACHE_PARTS
         );
     }
+    let library_pass =
+        library_pass_after(is_nvidia, used, want_library, std::env::var("VICTORY_WARM_LIBRARY").ok().as_deref());
     if is_nvidia && all.len() > 2_000 && !want_library {
+        // (Not "set the Shader Cache Size to Unlimited": on driver 617.42 an
+        // Unlimited cache was written but never read back.)
         println!(
-            "note: NVIDIA GPU detected — set NVIDIA Control Panel -> Shader Cache Size to Unlimited (or >= 10 GB) \
-             so warmed pipelines are not evicted from DXCache"
+            "note: NVIDIA GPU detected: the driver's shader cache may not keep every pipeline this warm makes{}",
+            if library_pass {
+                "; the runs' early pipelines are made into the run's pipeline library at the end"
+            } else {
+                ""
+            }
         );
     }
     println!(
@@ -425,7 +433,60 @@ pub fn run(
         times.last().copied().unwrap_or(0.0),
         times.iter().sum::<f64>() / 1e3
     );
+    if library_pass {
+        // A full warm on NVIDIA makes its pipelines in the driver's cache only,
+        // and at the driver's default cache size the ~84,000 made after the
+        // runs' own (those come first) push those out of it again: the runs
+        // then compiled 1,100-2,300 of them live (draws left out, a black
+        // screen for minutes), while `warm-done.txt` said all were made, so
+        // neither `-Warm` nor the auto-warm before a play made them again. So
+        // the pipelines the runs start early are made once more, last, into
+        // the run's own pipeline library (as `--used` does on NVIDIA),
+        // whatever the ledger says: one already there loads in ms.
+        let none = HashSet::new();
+        let early_all = select_pipelines_grouped(&keys, &groups, &none, &bad, &early, false, true, None);
+        let pass_began = Instant::now();
+        println!(
+            "then the {} pipelines the runs start early, into the run's pipeline library (VICTORY_WARM_LIBRARY=0: not)",
+            early_all.len()
+        );
+        let pass = Mutex::new((0usize, 0usize));
+        run_persistent_batches(
+            &early_all,
+            1,
+            jobs,
+            true,
+            |n, ms, _there| {
+                if ms >= SLOW_MS {
+                    let _ = writeln!(lock(&slow_out), "\n{} {ms:.0}", keys[n]);
+                }
+                let mut pass = lock(&pass);
+                pass.0 += 1;
+                pass.1 += usize::from(ms >= CACHED_MS);
+                if pass.0.is_multiple_of(1000) {
+                    println!("{} of {}, {:.0} s", pass.0, early_all.len(), pass_began.elapsed().as_secs_f64());
+                }
+            },
+            |n, why| {
+                println!("pipeline {n} {}: {why}", keys[n]);
+                let _ = writeln!(lock(&bad_out), "{}", known::format_bad_entry(&keys[n], &fingerprint, &why));
+            },
+        )?;
+        let (made, compiled) = pass.into_inner().unwrap_or_else(|e| e.into_inner());
+        println!(
+            "{made} in the run's pipeline library in {:.0} s ({compiled} were compiled: the driver's cache had lost them)",
+            pass_began.elapsed().as_secs_f64()
+        );
+    }
     Ok(())
+}
+
+/// Whether a warm ends with the runs' early pipelines made into the run's
+/// pipeline library: after a full warm (not `--used`) on NVIDIA that made its
+/// pipelines in the driver's cache only. `VICTORY_WARM_LIBRARY=0` leaves it
+/// out (`=1` makes the whole warm save into the library already).
+fn library_pass_after(is_nvidia: bool, used: bool, want_library: bool, env: Option<&str>) -> bool {
+    is_nvidia && !used && !want_library && env.is_none_or(|v| v.trim() != "0")
 }
 
 /// How a worker process ended that did not end well.
@@ -972,6 +1033,22 @@ mod tests {
             .stdout(stdout)
             .stderr(Stdio::null())
             .spawn()?)
+    }
+
+    #[test]
+    fn full_nvidia_warm_ends_with_the_early_pipelines_in_the_library() {
+        // A full warm on NVIDIA (driver's cache only) gets the closing pass.
+        assert!(library_pass_after(true, false, false, None));
+        assert!(library_pass_after(true, false, false, Some("")));
+        // Unless asked not to.
+        assert!(!library_pass_after(true, false, false, Some("0")));
+        assert!(!library_pass_after(true, false, false, Some(" 0 ")));
+        // `--used` and a warm saving the library already put them there.
+        assert!(!library_pass_after(true, true, true, None));
+        assert!(!library_pass_after(true, true, false, None));
+        assert!(!library_pass_after(true, false, true, Some("1")));
+        // Not on AMD, whose library holds no compiled code.
+        assert!(!library_pass_after(false, false, false, None));
     }
 
     #[test]
