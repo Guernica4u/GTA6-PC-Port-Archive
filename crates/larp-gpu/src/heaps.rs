@@ -189,6 +189,19 @@ fn pools() -> std::sync::MutexGuard<'static, [Pool; 4]> {
     POOLS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// A heap of `kind` could not be made: its placed buffers are committed from
+/// now on (said once per kind). Shared by a real creation failure and the
+/// `alloc-oom@host-heap` fault.
+fn no_heap(kind: Kind) -> Option<(ID3D12Heap, usize, u64)> {
+    let mut pools = pools();
+    let pool = &mut pools[kind as usize];
+    if !pool.refused {
+        pool.refused = true;
+        tracing::warn!(kind = kind as usize, "no heap for placed buffers: buffers of this kind are committed from now on");
+    }
+    None
+}
+
 /// A piece of `len` bytes of a heap of `kind`: the heap, its number and the
 /// offset. Taken from the fullest heap with a free piece that long (module
 /// comment, "Heaps go back"), first fit within it; a heap is made when none
@@ -227,6 +240,13 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
             return None;
         }
     }
+    #[cfg(feature = "diagnostics")]
+    if let Some(fired) = crate::faults::hit(crate::faults::Kind::AllocationOom, "host-heap", || {
+        format!("{HEAP} bytes, kind {}", kind as usize)
+    }) {
+        crate::faults::report(&fired);
+        return no_heap(kind);
+    }
     let desc = D3D12_HEAP_DESC {
         SizeInBytes: HEAP,
         Properties: match kind {
@@ -247,13 +267,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     // SAFETY: plain creation.
     let made = unsafe { device.CreateHeap(&desc, &mut heap) };
     let Some(heap) = made.ok().and(heap) else {
-        let mut pools = pools();
-        let pool = &mut pools[kind as usize];
-        if !pool.refused {
-            pool.refused = true;
-            tracing::warn!(kind = kind as usize, "no heap for placed buffers: buffers of this kind are committed from now on");
-        }
-        return None;
+        return no_heap(kind);
     };
     crate::made::at("heap of placed buffers", HEAP);
     crate::hostmem::heap_of_pieces(kind.place(), HEAP);

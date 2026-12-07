@@ -1018,12 +1018,29 @@ fn dynamic_refusal_due(failures: u64) -> bool {
     failures == 1 || failures % 1024 == 0
 }
 
+/// Diagnostics: a `descriptor-exhaustion` fault refuses a run of `n` slots,
+/// reported once, exactly as a full heap does. No slot is taken.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn fault_refuses(n: u32) -> bool {
+    match crate::faults::hit(crate::faults::Kind::DescriptorExhaustion, "dynamic", || format!("{n} slots")) {
+        Some(fired) => {
+            crate::faults::report(&fired);
+            true
+        }
+        None => false,
+    }
+}
+
 impl HostHeap {
     /// `n` consecutive free dynamic slots (view heaps only), taken until
     /// [`HostHeap::release`]: the first's index.
     pub(crate) fn dynamic(&self, n: u32) -> Option<u32> {
         let _zone = larp_tracy::zone_fine!("tables: take dynamic slots");
         if self.sampler || n == 0 || n > self.dynamic {
+            return None;
+        }
+        #[cfg(feature = "diagnostics")]
+        if fault_refuses(n) {
             return None;
         }
         #[cfg(feature = "diagnostics")]
