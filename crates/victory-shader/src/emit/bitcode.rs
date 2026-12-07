@@ -542,6 +542,17 @@ impl Module {
         }
     }
 
+    // Recover the independent source of an exactly four-bit byte shift.
+    pub(crate) fn shifted_row_source(&self, v: V) -> Option<V> {
+        let V::Inst(i) = v else { return None };
+        let Op::Bin(Bin::Shl, source, amount) = self.insts[i as usize].op else { return None };
+        if !matches!(self.types[self.type_of(v).0 as usize], TypeDef::Int(32)) {
+            return None;
+        }
+        let (bits, shift) = self.low_bits_of(amount, 8);
+        (bits == 32 && shift == 4).then_some(source)
+    }
+
     pub(crate) fn type_of(&self, v: V) -> Ty {
         match v {
             V::Global(i) => self.globals[i as usize].ptr,
