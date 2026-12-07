@@ -23,9 +23,11 @@ pub(super) fn stats() -> Stats {
 
 pub(super) struct MeshletBlock {
     id: u64,
-    pub buffer: ID3D12Resource,
+    buffer: std::mem::ManuallyDrop<ID3D12Resource>,
     pub gpu_va: u64,
     pub charge: u64,
+    #[cfg(test)]
+    reference_retirement: bool,
 }
 
 // SAFETY: D3D12 resources are free-threaded; mapped writes are serialized
@@ -37,7 +39,16 @@ impl Drop for MeshletBlock {
     fn drop(&mut self) {
         LIVE.fetch_sub(1, Ordering::Relaxed);
         BYTES.fetch_sub(self.charge, Ordering::Relaxed);
-        retire_resource(self.buffer.clone());
+        #[cfg(test)]
+        if self.reference_retirement {
+            retire_resource((&*self.buffer).clone());
+            // SAFETY: reproduce the old clone-then-drop ownership.
+            unsafe { std::mem::ManuallyDrop::drop(&mut self.buffer); }
+            return;
+        }
+        // SAFETY: the last Arc owner is dropping, and ManuallyDrop does
+        // not release the transferred handle again after this destructor.
+        retire_resource(unsafe { std::mem::ManuallyDrop::take(&mut self.buffer) });
     }
 }
 
@@ -67,7 +78,7 @@ impl Writer {
         assert!(id<=u64::MAX>>1,"meshlet block identity exhausted");
         LIVE.fetch_add(1, Ordering::Relaxed);
         BYTES.fetch_add(charge, Ordering::Relaxed);
-        Ok(Self { block: Arc::new(MeshletBlock { id, buffer, gpu_va, charge }), ptr: ptr as usize, capacity, used: 0 })
+        Ok(Self { block: Arc::new(MeshletBlock { id, buffer: std::mem::ManuallyDrop::new(buffer), gpu_va, charge, #[cfg(test)] reference_retirement:false }), ptr: ptr as usize, capacity, used: 0 })
     }
 
     fn append(&mut self, bytes: &[u8], width: u64) -> Option<(Arc<MeshletBlock>, u64)> {
@@ -360,6 +371,53 @@ mod tests {
         unsafe { back.Unmap(0, None); }
         list.reset();
         (elapsed, blocks.len(), blocks.values().sum())
+    }
+
+    #[test]
+    #[ignore="requires WARP device; paired real COM retirement transfer"]
+    fn meshlet_block_retirement_transfer_exact() {
+        assert_eq!(std::env::var("VICTORY_D3D12_WARP").as_deref(),Ok("1"));
+        let h=host().expect("software D3D12 host");
+        assert_eq!(u32::from_le_bytes(h.adapter_id()[..4].try_into().unwrap()),0x1414);
+        for size in [BLOCK,MEDIUM_BLOCK] {
+            let arm=|transfer:bool| {
+                let payload:Vec<u8>=(0..size as usize).map(|i|((i*73+19)&255) as u8).collect();
+                let mut blocks=Vec::new();
+                let mut list=h.new_list().unwrap();
+                let l=list4(&list).unwrap();
+                let back=h.read_back_buffer(size*16).unwrap();
+                for i in 0..16 {
+                    let mut writer=Writer::new(&h.device,size).unwrap();
+                    let (mut block,_)=writer.append(&payload,size).unwrap();
+                    drop(writer);
+                    Arc::get_mut(&mut block).expect("last owner").reference_retirement=!transfer;
+                    list.keep_hwrt_resource(&*block.buffer);
+                    unsafe {l.CopyBufferRegion(&back,i*size,&*block.buffer,0,size);}
+                    blocks.push(block);
+                }
+                list.keep(&back);
+                // Both arms start with the same live list-owned references.
+                // The old arm's clone and original release are preserved.
+                let start=Instant::now();
+                for block in blocks {drop(block);}
+                let ns=start.elapsed().as_nanos();
+                list.close();h.execute(&[&list]);
+                assert!(unsafe {h.device.GetDeviceRemovedReason()}.is_ok());
+                let mut ptr=std::ptr::null_mut();
+                unsafe {back.Map(0,None,Some(&mut ptr)).unwrap();}
+                let actual=unsafe {std::slice::from_raw_parts(ptr.cast::<u8>(),(size*16) as usize)};
+                for chunk in actual.chunks_exact(size as usize) {assert_eq!(chunk,payload.as_slice());}
+                unsafe {back.Unmap(0,None);}
+                list.reset();
+                ns
+            };
+            arm(false);arm(true);
+            for b in 0..24 {
+                for new in if b%2==0 {[false,true,true,false]} else {[true,false,false,true]} {
+                    println!("block_retire,{size},{b},{new},{}",arm(new));
+                }
+            }
+        }
     }
 
     #[test]
