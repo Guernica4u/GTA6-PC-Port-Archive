@@ -28,8 +28,9 @@ This proposal adds a **versioned C ABI** beside the existing loader:
 - the host calls four lifecycle points (`on_host_ready`, `on_title_mapped`,
   `on_frame`, `on_shutdown`) with documented threads and timing;
 - every struct is versioned and size-negotiated;
-- crashes and C++/SEH exceptions are contained by a guard boundary; hangs are
-  detected and the mod is quarantined where that is safe;
+- specific callback faults (access violations and C++ exceptions) are caught by
+  a guard boundary; that is fault containment, not a sandbox, and a spinning
+  thread cannot be preempted in-process;
 - the title build (BLAKE3), console, title id, layer version, and per-mod data
   directory are available through the host table;
 - existing DLLs/ASI that export nothing keep working exactly as they do today;
@@ -53,9 +54,11 @@ process can do.
 2. **Correct lifecycle timing.** A mod can act when the host is ready, when the
    title image is mapped but before title code runs, once per presented frame,
    and once at shutdown.
-3. **Safe failure.** A mod that returns an error, throws, or faults must not take
-   down the layer; it is logged, quarantined, and the title continues. A hang is
-   contained as far as an in-process native callback can be.
+3. **Fault containment, not sandboxing.** A mod that returns an error, throws, or
+   faults in a guarded callback should not take down the layer; it is logged,
+   quarantined, and the title continues where that is safe. This is not a
+   capability boundary: a spinning thread cannot be preempted, and a malicious
+   mod has the process's full privileges.
 4. **Build awareness.** The host reports the original executable's BLAKE3, the
    layer's known-build status, console, title id, and layer version. Mods can
    declare tested builds and require a known build.
@@ -82,8 +85,8 @@ process can do.
   a separate asset override design with validation and a safe disable path; a
   native host ABI does not solve it.
 - **No sandbox.** Native DLLs are fully trusted code in the `larp` process. The
-  API can provide safer defaults and boundaries for well-behaved mods, but it
-  cannot make a malicious DLL safe.
+  API can provide safer defaults and fault containment for well-behaved mods,
+  but it cannot make a malicious DLL safe or restrict what it may access.
 - **No graphics API in v1.** No D3D12 device, swap chain, command queue, or
   title memory is exposed. Mods that need rendering hook the title themselves;
   v1 only reports frame timing and dimensions.
@@ -147,7 +150,7 @@ hook, and a mod has no notification before the process disappears.
 | **No build identity at load** | The BLAKE3 is computed later in `run::run`; a `DllMain` hook cannot decide whether the build is tested. |
 | **No manifest or metadata** | There is no id, version, publisher, tested-build list, or declared dependency. Duplicate file names are silently resolved by root order. |
 | **Implicit load order** | Roots and lexicographic file order are deterministic but undocumented as a contract. There is no way to say "load after X". |
-| **No failure isolation** | A fault in `DllMain` or in a hook a mod installs is just a process crash. Nothing catches it per mod. |
+| **No per-mod fault containment** | A fault in `DllMain` or in a hook a mod installs is just a process crash. Nothing catches it per mod. |
 | **No diagnostics** | Startup says only "mod loaded" or "Windows error N". `zip-logs` has no mod section. |
 | **No thread contract** | Mods guess which thread is safe for their work; nothing tells them which thread a callback or host function runs on. |
 | **No shutdown path** | `TerminateProcess` means no orderly save, flush, or release. |
@@ -188,9 +191,11 @@ requests are not conflated.
 
 ### 5.1 Trust model and opt-in
 
-Native mods are code in the `larp` process. There is no meaningful sandbox for a
-DLL once it is loaded. The proposal therefore uses explicit trust boundaries
-rather than a false security claim:
+Native mods are code in the `larp` process. Once loaded, a DLL runs with the
+same user token, handles, filesystem access, and network access as `larp`. There
+is no capability isolation, no filesystem jail, and no meaningful in-process
+sandbox. The proposal therefore uses explicit trust boundaries rather than a
+false security claim:
 
 1. **Presence in `mods\` is the opt-in.** The user put the file there. v1 does
    not add a silent download or a background installer.
@@ -206,7 +211,7 @@ rather than a false security claim:
    download, update, or telemetry helper.
 
 A future settings-menu toggle (`Mods: off / legacy only / API mods`) would make
-the opt-in visible in the UI; see [§13](#13-open-questions-for-maintainers).
+the opt-in visible in the UI; see [§14](#14-open-questions-for-maintainers).
 
 ### 5.2 Discovery and manifest
 
@@ -347,8 +352,8 @@ The names are part of the v1 contract; the exact function signatures are in
 |---|---|---|---|
 | `on_host_ready` | The thread that called `larp.exe run --execute` (main/loader thread), synchronously | After the title has been identified, the console chosen, and the image mapped, but before title DLLs are bound and before any title thread exists. | Host functions are live. `title()` is valid. Do not assume title code has run. Keep it short (target under 50 ms). |
 | `on_title_mapped` | Same main/loader thread, synchronously | After title DLLs are mapped, imports are bound, and larp's hooks are installed; immediately before `spawn_main`. No title thread has started. | This is the ScriptHook VI point. Read `title()`, install hooks, create your own threads if needed. Do not call title code that expects a running game loop. Target under 500 ms. |
-| `on_frame` | The layer's present thread (the thread that called `IDXGISwapChain::Present`), serialized; never concurrent with itself | After a successful present, once per presented frame. | Host functions are thread-safe. Do not block, sleep, join, or wait on the render thread. No D3D12/game calls unless the mod owns those hooks itself. Target under 1 ms. A skipped frame is normal if a previous callback is still running. |
-| `on_shutdown` | A host shutdown thread, serialized; the host stops frame dispatch first | Once, after the title's suspend notifications, before `TerminateProcess` / before `run` returns. | Flush and release. No `on_frame` or `on_title_mapped` follows. The host waits up to 1 s; if the callback does not return, it logs the overrun and proceeds to terminate. |
+| `on_frame` | The layer's present thread (the thread that called `IDXGISwapChain::Present`), serialized; never concurrent with itself | After a successful present, once per presented frame. | Host functions are thread-safe. Do not block, sleep, join, or wait on the render thread. No D3D12/game calls unless the mod owns those hooks itself. Target under 1 ms. A long callback delays the next present; the host never calls it concurrently with itself. |
+| `on_shutdown` | A host shutdown thread, serialized; the host stops frame dispatch first | Once, after the title's suspend notifications, before `TerminateProcess` / before `run` returns. | Flush and release. No `on_frame` or `on_title_mapped` follows. The host waits up to 1 s; if the callback does not return, it logs the overrun and proceeds to terminate. That hard stop may lose data. |
 
 **Thread rules:**
 
@@ -363,7 +368,7 @@ The names are part of the v1 contract; the exact function signatures are in
 - A mod must not assume `on_frame` is the game's update tick. It is a present
   boundary. A future `on_tick` (phase 2) can cover game-logic timing.
 
-### 5.6 Failure isolation
+### 5.6 Fault containment (not a sandbox)
 
 Every host-to-mod call goes through one guard:
 
@@ -376,14 +381,18 @@ host -> larp_mod_call_guarded(fn, user, args...) -> mod callback
 
 The guard is a tiny C shim (`apps/larp/src/mods/guard.c`, compiled by `cc` in
 `build.rs`) because stable Rust has no `__try`/`__except`. It catches access
-violations and C++ exceptions. It **cannot** catch:
+violations and C++ exceptions **in the guarded call path**. It is a fault
+boundary, not a sandbox: it does not restrict what the mod may do, and it
+**cannot** catch:
 
 - `TerminateProcess`, `ExitProcess`, fast-fail, or a deliberate `int 3` handled
   as a fatal break;
 - stack overflow or heap corruption outside the callback's own frame;
-- a callback that hangs or deadlocks;
+- a callback that hangs or deadlocks (see [Callback hangs](#57-callback-hangs));
 - a Rust panic that aborts at the `extern "C"` boundary (Rust mods must not
-  unwind across it).
+  unwind across it);
+- a malicious mod reading memory, files, the network, or the user's saves. The
+  guard only catches some faults that happen inside a call it wraps.
 
 The host also wraps its own Rust-side registration/dispatch in
 `catch_unwind`, so a host bug in the callback path does not abort the process.
@@ -391,21 +400,46 @@ The host also wraps its own Rust-side registration/dispatch in
 **Crash policy:** a fault in any callback logs the mod id, callback, exception
 code, and address; the mod is marked **faulted**; `on_frame` is never called
 again; `on_shutdown` is still attempted inside the guard so a well-behaved mod
-can release resources. The title continues.
-
-**Hang policy:** a watchdog records a warning if a callback exceeds its target.
-The host cannot safely preempt a running native callback in-process. For
-`on_frame`, a slow callback is skipped until it returns and repeated slowness
-quarantines it. For `on_title_mapped`, a hang is a documented hard limit: the
-layer logs the overrun and cannot safely continue into title code while the mod
-may be mid-install. Mods must treat `on_title_mapped` as bounded work; hard
-isolation for arbitrary code needs a separate process (out of scope, phase 3).
+can release resources. The title continues where it is safe to do so.
 
 **Load failure:** a file that fails PE parsing, `LoadLibraryW`, the entry call,
 or ABI validation is logged and skipped. It does not abort the scan and does not
 prevent other mods from loading.
 
-### 5.7 Build and version negotiation
+### 5.7 Callback hangs
+
+The host detects a callback that does not return with a watchdog and logs the
+mod id, callback, elapsed time, and thread. Detection is not recovery: the host
+cannot preempt, suspend, or safely kill a spinning native thread inside the
+`larp` process. There is no in-process timeout that is also a safe preemption
+mechanism.
+
+What the host does, and does not do:
+
+- **Quarantine where safe.** After a callback overruns, the mod is marked slow
+  or faulted. The host can stop scheduling *future* optional callbacks (notably
+  `on_frame`), and will not re-enter a callback that is already running.
+- **No preemption.** If `on_frame` runs on the present thread and never returns,
+  the title's present stops; the host cannot skip to the next frame because it
+  is still inside the call. If `on_title_mapped` hangs before `spawn_main`, the
+  title never starts and the layer cannot safely proceed while the mod may be
+  mid-install. If a mod spins on its own thread, that thread remains until the
+  process ends.
+- **Only a hard stop is `TerminateProcess`.** The layer's shutdown path can
+  call `on_shutdown` with a best-effort deadline, then proceed to
+  `TerminateProcess`. That is not safe preemption: it may interrupt a save, a
+  file write, the title's suspend routines, or a mod's own flush, and can lose
+  data. It is the only in-process way to end a spinning thread.
+- **A worker thread does not fix this.** Moving `on_frame` to a mod worker can
+  keep the present thread responsive and let the host quarantine future calls,
+  but it still cannot kill the spinning worker. Only a separate process (phase
+  3) gives enforceable isolation and timeouts.
+- **Mod contract.** Callbacks must be bounded, must not block on locks held by
+  the layer, and must not wait for the title or another callback. A mod that
+  needs long work should copy what it needs and use its own thread, while
+  respecting the host-function thread rules.
+
+### 5.8 Build and version negotiation
 
 The host knows three facts independently:
 
@@ -436,7 +470,7 @@ Negotiation order:
 base. `image_size` is `ImageInfo::size_of_image`. `exe_path` is the path
 `run::run` was given, kept alive for the whole run.
 
-### 5.8 Diagnostics and logging
+### 5.9 Diagnostics and logging
 
 Startup (the `println!` summary in `run.rs`) gets a `mods` block:
 
@@ -798,7 +832,54 @@ proxy gets ScriptHook VI's own path.
 
 ---
 
-## 9. Security, privacy, and trust
+## 9. Trust boundary, security, and privacy
+
+### Trust boundary: fully trusted native code
+
+Mods are native DLLs loaded into the `larp` process. They run with **the same
+privileges as `larp`**: the same user token and integrity level, the same open
+handles, the same filesystem view, and the same network access. The API adds no
+capability tokens, no filesystem jail, no per-mod user profile, and no process
+boundary.
+
+Consequently:
+
+- **There is no sandbox and no capability isolation.** A loaded mod can read,
+  write, or delete anything the user can, including saves, game files, `larp`'s
+  logs and configuration, the user's profile, and credentials available to the
+  process.
+- **The host cannot guarantee that a malicious mod cannot read saves, game
+  files, or the network.** It cannot prevent process injection, token theft,
+  file exfiltration, or network access from the mod's own threads. The host only
+  controls which files it chooses to load and what its own helper functions do.
+- **`data_dir`, `config_get`, and `config_set` are conveniences, not security
+  controls.** They give a well-behaved mod a private-looking place to store
+  state; they do not stop the same mod from opening any other path.
+- **The SEH/C++ guard and watchdog are fault containment, not isolation.** They
+  catch some faults in a guarded call and detect some overruns. A mod can bypass
+  them, corrupt memory, call `TerminateProcess`, or spin forever.
+- **Loading is an explicit user decision and the user's responsibility.** Putting
+  a DLL/ASI in `mods\` is the opt-in. `LARP_NO_MODS=1` is an all-or-nothing
+  switch, not a sandbox, and there is no per-mod permission prompt in v1.
+- **Signature and publisher checks are reporting only.** They are not
+  enforcement, not a trust allowlist, and not a safety signal. A signed mod can
+  be malicious or incompatible; an unsigned mod can be fine.
+- **The only real isolation options are outside this API:** do not load the
+  mod, run `larp` as a separate Windows user or in a VM/container with limited
+  access, or wait for the out-of-process host (phase 3). v1 does not implement
+  any of those as a security boundary.
+
+| Question | v1 answer |
+|---|---|
+| Can `larp` stop a mod reading my saves? | No. It can only avoid loading the mod. |
+| Can `larp` stop a mod using the network? | No. `larp` does not proxy or police the mod's sockets. |
+| Can `larp` stop a mod writing outside its data folder? | No. `data_dir` is a convention, not a jail. |
+| Does the fault guard make a malicious mod safe? | No. It catches some faults in wrapped calls; it is not a sandbox. |
+| Does a valid signature mean the mod is safe? | No. It reports who signed it, if anyone; it does not grant trust. |
+| Can a mod be unloaded or killed if it hangs? | Not safely in-process. `TerminateProcess` is the hard stop and may lose data. |
+
+The practical contract is therefore: **only load native mods you trust, from a
+source you trust, and treat them as part of `larp` itself.**
 
 ### No game files, no DRM bypass, no downloads
 
@@ -841,29 +922,102 @@ only title metadata it exposes is what the layer already prints at startup
 
 ### User data boundaries
 
-- `data_dir` is `data\<title-id>\mods\<mod-id>\`; `config_get`/`config_set`
-  operate only inside it.
+- `data_dir` is `data\<title-id>\mods\<mod-id>\`; the `config_get`/`config_set`
+  host helpers operate only inside it. A mod that calls the filesystem directly
+  is not restricted by them.
 - The API does not expose the title's save folder, storage quota, settings file,
-  or cache. A mod that wants them must use the filesystem directly and is
-  outside the supported contract.
+  or cache. This is an API boundary, not a sandbox: a mod can still open those
+  paths itself, and that is outside the supported contract.
 - Uninstalling means deleting the DLL and its data folder; v1 does not add an
   automatic cleanup command. A `larp mods list/remove` command is phase 2.
 - The host does not send telemetry about installed mods. `zip-logs` is a local
   archive the user chooses to create.
 
-### Trust boundary summary
+---
 
-| Boundary | What the API guarantees | What it cannot guarantee |
-|---|---|---|
-| Load | Only files under documented roots or explicit env paths are loaded. | A malicious DLL can do anything after `LoadLibrary`. |
-| Callback | Faults are caught; the layer logs and quarantines. | A hang, `TerminateProcess`, or fast-fail can still end the process. |
-| Metadata | Build hash, console, exe path, layer version are accurate snapshots. | A mod cannot infer title offsets are safe from a matching hash. |
-| Data | A per-mod directory and config are provided and isolated by convention. | Native code can open any path the user can. |
-| Signature | Reported, not enforced. | A signature is not a safety or compatibility guarantee. |
+## 10. Buffer ownership
+
+Pointers cross a DLL boundary with no shared allocator and no ownership transfer.
+The rule is simple: **each side owns what it allocated, the other side reads it
+only for the documented lifetime, and nobody frees memory it did not allocate.**
+
+### Ownership and lifetime
+
+| Pointer | Owner | Valid until | Mod may write? | Host may retain? |
+|---|---|---|---|---|
+| `larp_host_v1 *` and its function table | host | whole process | No | n/a |
+| `larp_title_v1 *` from `title()` | host | `on_shutdown` returns | No | n/a |
+| `larp_frame_v1 *` passed to `on_frame` | host | the callback returns | No | No |
+| `larp_mod_v1 *` entry | mod | `on_shutdown` returns | Only while filling it in `larp_mod_v1` | Host may copy fields; does not own/free it |
+| `entry->user` | mod | `on_shutdown` returns | Yes, mod-owned | Host passes it back unchanged; never dereferences |
+| `data_dir` / `config_get` output buffers | caller (mod) | caller chooses | Host writes into them | No |
+| `log` / `report_error` message strings | mod | the call returns | No | Host copies before returning |
+| `config_set` key/value strings | mod | the call returns | No | Host copies before returning |
+| `TitleInfo` and `exe_path` for `victory_on_title_mapped` | host | the call (`exe_path`: whole run) | No | ScriptHook VI may keep `exe_path`; it must copy anything else |
+
+**The mod must copy anything it wants to keep after a callback returns.** A frame
+snapshot or a log string is not valid after the call. v1 has no pointer that is
+valid "until the next callback"; anything not marked host-lifetime is call-scoped.
+The title snapshot is the one long-lived exception: its pointer is stable until
+shutdown, but it is still read-only.
+
+**The host must copy anything it wants to keep.** The host may read the entry's
+metadata strings for diagnostics, but it must not free them, and it must not
+assume they remain valid after `on_shutdown` returns (or after the process ends,
+whichever comes first). The simplest mod implementation uses static strings or
+leaks them for the process lifetime.
+
+### `struct_size` rules
+
+- The caller sets `struct_size` to the number of bytes it can accept before the
+  call. The callee must not read or write past that value.
+- The callee sets `struct_size` to the number of bytes it actually wrote. The
+  host accepts the result only if it is at least the v1 minimum and no larger
+  than the capacity it passed.
+- The host reads only the fields covered by the smaller of the host capacity and
+  the callee's reported size. It ignores a newer tail it does not know.
+- A callee that reports a larger size than the caller's capacity has violated the
+  contract. The host rejects the entry and logs it; it does not trust the extra
+  bytes.
+- Reserved fields must be zero. `abi_version` must be exactly
+  `LARP_MOD_ABI_V1`; a different major is a different symbol/struct, not a
+  same-struct reinterpretation.
+- A size field is a contract, not memory protection. A mod that writes past its
+  own buffer can corrupt the host even if `struct_size` looks correct.
+
+### No cross-allocator frees
+
+- The host never calls `free`, `delete`, `CoTaskMemFree`, or any other
+  deallocator on memory the mod allocated.
+- The mod never frees the host table, the title snapshot, a frame snapshot, or
+  any string supplied by the host.
+- Strings are copied explicitly. There is no `BSTR`, no shared `std::string`, and
+  no allocator handshake in v1.
+- If a mod receives a buffer to fill, the buffer belongs to the caller. The host
+  fills at most `capacity` bytes/characters and never retains the pointer.
+  A too-small buffer returns `LARP_ERR_BUFFER` and the required size; the mod
+  allocates a larger buffer and calls again.
+
+### If a mod writes out of bounds
+
+The API cannot validate an arbitrary non-null pointer or the true size of a
+caller-provided buffer. The host checks null, capacity, and `struct_size`, but a
+mod that lies about capacity or passes a bad pointer is outside the contract:
+
+- an out-of-bounds write may corrupt host memory inside the same page and go
+  undetected by SEH;
+- passing an invalid output buffer to `data_dir` or `config_get` may fault in
+  host code, which the mod guard does not wrap because the call is host code;
+- writing past the entry's reported size may make the host read garbage;
+- the result can be a crash, corrupted state, or silent misbehaviour. This is a
+  mod bug, not something the API promises to contain.
+
+That is one more reason the trust boundary is explicit: the ABI is a contract
+for cooperating native code, not a memory-safety boundary.
 
 ---
 
-## 10. Phases
+## 11. Phases
 
 ### Phase 1 — MVP
 
@@ -878,9 +1032,11 @@ starting point:
 - Host functions: `log`, `title`, `report_error`, `capabilities`.
   (`data_dir`, `config_get`, `config_set` may land in phase 1 if the config
   layout is agreed; otherwise phase 2.)
-- SEH/C++ guard shim and per-mod fault quarantine.
+- SEH/C++ guard shim and per-mod fault quarantine; explicitly fault containment,
+  not a sandbox.
 - Build hash/known-build flags; `requires_known_build`.
-- Diagnostics in startup and `zip-logs`.
+- Diagnostics in startup and `zip-logs`, including the trust boundary and
+  buffer-ownership rules in the modding guide.
 - ScriptHook VI `victory_on_title_mapped` shim and `LARP_LOAD_DLLS` /
   `VICTORY_LOAD_DLLS`.
 - Mock mod source in `tools/mock-mod/` (built by CI, never committed as a
@@ -900,7 +1056,8 @@ starting point:
 ### Phase 3 — Larger surface
 
 - Graphics/present extension (swap chain, overlay) as a separate opt-in ABI.
-- Out-of-process mod host for hard isolation and timeouts.
+- Out-of-process mod host for hard isolation and enforceable timeouts; this is
+  the only place hard preemption is possible.
 - Asset override pipeline for #533, with its own manifest, validation, and safe
   disable.
 - ScriptHook VI plugin host integration only if ScriptHook VI asks for it; it
@@ -908,7 +1065,7 @@ starting point:
 
 ---
 
-## 11. Test strategy
+## 12. Test strategy
 
 No test in this section is run by this design PR. They are the acceptance plan
 for the implementation PR.
@@ -918,10 +1075,12 @@ for the implementation PR.
 | Discovery order | Temp roots with same-named files; assert full path order and first-root dedupe. | Exactly the documented order; duplicates reported once. |
 | PE classification | DLLs with `larp_mod_v1`, only `victory_on_title_mapped`, neither, and a non-x64 file. | API / legacy+SHVI / legacy / skipped with a reason. |
 | ABI too old/new | Mock returns `abi_version = 2`, a too-small `struct_size`, a missing `on_title_mapped`, and a non-zero status. | Each rejected with a specific log; other mods still load. |
-| Entry crash | Mock faults in `larp_mod_v1`. | Guard catches; mod faulted; no callbacks; layer continues. |
-| Callback crash | Mock faults in each of `on_host_ready`, `on_title_mapped`, `on_frame`, `on_shutdown`. | Same; `on_frame` never called again; shutdown attempted once. |
+| Entry crash | Mock raises a simple access violation in `larp_mod_v1`. | Guard catches the exception; mod faulted; no callbacks; layer continues. |
+| Callback crash | Mock raises a simple access violation in each of `on_host_ready`, `on_title_mapped`, `on_frame`, `on_shutdown`. | Same; `on_frame` never called again; shutdown attempted once. Heap corruption or a fast-fail is outside this guarantee. |
 | C++ exception | Mock throws `std::runtime_error` from a callback. | Guard built with `/EHa` catches; quarantine; layer continues. |
-| Hang | Mock sleeps 30 s in `on_frame`. | Watchdog warning; frame callbacks skipped; no deadlock in the layer; process exits after shutdown. |
+| Buffer contract | Mock passes a too-small `data_dir`/`config_get` buffer, then retries; copies frame data before returning. | `LARP_ERR_BUFFER` with the needed size; retry succeeds; no crash. |
+| Out-of-bounds write | Mock deliberately writes past a host-provided buffer. | No host guarantee: it may corrupt memory or crash. The test records the limit; only process isolation would contain it. |
+| Hang | Mock spins in `on_frame`, `on_title_mapped`, or `on_shutdown`. | Watchdog logs the overrun; the host cannot preempt the thread. `on_frame` on the present thread can stall the title; `on_title_mapped` can prevent the title from starting; `on_shutdown` proceeds after the best-effort deadline to `TerminateProcess`, possibly losing data. The harness may need to kill the process; no recovery is claimed. |
 | Shutdown once | Mock records every callback to a file. | `on_shutdown` exactly once, after all other callbacks, before process end. |
 | Build mismatch | Mock requires a known build; host reports unknown/other. | `on_title_mapped`/`on_frame` skipped; explicit log; `on_shutdown` still called. |
 | Legacy mod | Existing trainer-like DLL with only `DllMain`. | Loads exactly as today; no host functions; no callbacks. |
@@ -938,7 +1097,7 @@ honestly with GPU/driver/OS, as the PR rules require.
 
 ---
 
-## 12. File and API sketch
+## 13. File and API sketch
 
 No files below are created by this design PR; this is the intended shape for
 the implementation.
@@ -976,20 +1135,22 @@ thin `repr(C)` wrapper over the same header.
 
 ---
 
-## 13. Open questions for maintainers
+## 14. Open questions for maintainers
 
 1. **Is automatic loading of `larp_mod_v1` acceptable, or should API mods require
-   a settings/environment flag?** Presence in `mods\` is already an opt-in, but
-   API mods get more power (callbacks, data dir). A `LARP_MOD_API=1` gate would
-   be safer but adds friction.
+   a settings/environment flag?** Presence in `mods\` is already an opt-in. A
+   `LARP_MOD_API=1` gate would reduce accidental loading but is not a security
+   boundary; API mods still run with full process privileges.
 2. **Should `on_frame` run on the present thread or a dedicated mod worker?**
-   Present-thread is low-latency and matches render timing, but a hang blocks
-   rendering and cannot be preempted. A worker gives real timeouts but changes
-   what mods can safely touch.
+   The present thread is low-latency and matches render timing, but a hang stops
+   presenting and the host cannot recover. A worker keeps the present thread
+   responsive and lets the host quarantine future calls, but it still cannot
+   kill a spinning worker; only an out-of-process host can enforce a timeout.
 3. **Is the C shim (`cc` + `/EHa`) acceptable?** It is the only practical way to
    catch both SEH and C++ exceptions in-process. If adding a C build step is
-   not acceptable, v1 must document a weaker guarantee (SEH only, or no
-   isolation) and move hard isolation to phase 3.
+   not acceptable, v1 must document weaker fault containment (SEH only, or no
+   guard) and move hard isolation to phase 3. In all cases, the guard is not a
+   sandbox.
 4. **Where should the header live for distribution?** `apps/larp/include` is
    simple, but mod authors may expect a versioned SDK zip or a `larp-sdk`
    repository. The header must be versioned with the layer.
@@ -1011,18 +1172,23 @@ thin `repr(C)` wrapper over the same header.
    the startup summary? Do not turn this into enforcement without a separate
    trust design.
 10. **Shutdown semantics.** Is a best-effort `on_shutdown` before
-    `TerminateProcess` enough, or should the layer delay termination for a
-    fixed deadline (for example 1 s) so mods can flush? Delaying can make a
-    window close feel slow.
+    `TerminateProcess` enough, or should the layer delay termination for a fixed
+    deadline (for example 1 s) so mods can flush? Delaying can make a window
+    close feel slow, and it still cannot preempt a spinning callback. The only
+    hard stop is `TerminateProcess`, which may lose data.
 11. **Game tick vs present.** Do mods need `on_tick` (game update thread) in
     phase 1 for script-like work, or is `on_frame` enough until a real mod asks?
 12. **Data directory naming.** `data\<title-id>\mods\<mod-id>\` uses the mod's
     self-declared id; two mods can claim the same id. Should the host enforce
     uniqueness and refuse the second, or namespace by file name as a fallback?
+13. **How visible should the trust boundary be?** Should the first load show a
+    one-time warning that mods run with full process privileges, and should
+    `larp mods list` label publisher/signature data as "reported, not
+    verified"? This is documentation/UX, not enforcement.
 
 ---
 
-## 14. References
+## 15. References
 
 - [Current `mods\` loader and controls documentation](controls-and-input.md#4-native-mods-loader--trainers-worldsmith--z-rox--kerosene)
 - [Environment variables (`LARP_NO_MODS`, `LARP_HOST_NAME`)](environment-variables.md)
