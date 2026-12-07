@@ -14281,6 +14281,9 @@ struct Presenter {
     /// again once that one has finished).
     ahead: Vec<(HostList, u64)>,
     hwnd: HWND,
+    /// `true` when `hwnd` is `larp`'s own fallback window rather than one found
+    /// via `title_window`.
+    fallback: bool,
     meter: Meter,
 }
 
@@ -16736,6 +16739,7 @@ impl Host {
         // (#1325: the title's first window went at frame 3 and another took
         // its place). Presents to a dead window show nothing, so the visible
         // one stayed white: make the swap chain again for the current window.
+        let mut exclude_old_fallback: Option<HWND> = None;
         if let Some(p) = presenter.as_ref()
             && !window_alive(p.hwnd)
         {
@@ -16752,9 +16756,31 @@ impl Host {
             // for another, the helpers that read it find none.
             SHOWN_IN.store(0, Ordering::Release);
             *presenter = None;
+        } else if let Some(p) = presenter.as_ref()
+            && should_check_adopt_title_window(p.fallback, TITLE_WINDOW_COUNT.load(Ordering::Acquire))
+            && let Some(title_hwnd) = title_window_excluding(Some(p.hwnd))
+            && is_title_window(title_hwnd.0)
+        {
+            let old_fallback = p.hwnd;
+            tracing::info!(
+                fallback_hwnd = format_args!("{:p}", old_fallback.0),
+                title_hwnd = format_args!("{:p}", title_hwnd.0),
+                frame,
+                "swap chain: title window appeared; switching from fallback window"
+            );
+            settle_now(WHY_SYNC);
+            crate::dlssfg::before_resize();
+            crate::slfg::resizing();
+            SHOWN_IN.store(0, Ordering::Release);
+            *presenter = None;
+            exclude_old_fallback = Some(old_fallback);
+            // SAFETY: asks the retiring fallback window thread to close cleanly.
+            unsafe {
+                let _ = PostMessageW(Some(old_fallback), WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
         }
         if presenter.is_none() {
-            *presenter = match self.presenter(width, height, format) {
+            *presenter = match self.presenter(width, height, format, exclude_old_fallback) {
                 Ok(p) => Some(p),
                 Err(e) => {
                     tracing::warn!(error = %e, "swap chain: not made");
@@ -16944,10 +16970,11 @@ impl Host {
         width: u32,
         height: u32,
         format: DXGI_FORMAT,
+        exclude: Option<HWND>,
     ) -> windows::core::Result<Presenter> {
-        let hwnd = match title_window() {
-            Some(hwnd) => hwnd,
-            None => window(width, height)?,
+        let (hwnd, fallback) = match title_window_excluding(exclude) {
+            Some(hwnd) => (hwnd, false),
+            None => (window(width, height)?, true),
         };
         self.log_video_memory("right before the swap chain is made");
         // SAFETY: plain object creation for our window.
@@ -17084,39 +17111,239 @@ impl Host {
                 copy,
                 ahead: Vec::new(),
                 hwnd,
+                fallback,
                 meter: Meter::new(),
             })
         }
     }
 }
 
-/// A visible top-level window of this process: the one the title made, if
-/// it made one.
+static TITLE_WINDOWS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+static TITLE_WINDOW_COUNT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// Records `hwnd` as a window created and subclassed by `larp-hle`'s
+/// lifecycle hook. Kept in process-local state rather than a Win32 window
+/// property so `larp-gpu` remains independent of `larp-hle`'s wndproc
+/// storage.
+pub fn note_title_window(hwnd: *mut std::ffi::c_void) {
+    let raw = hwnd as usize;
+    if raw == 0 {
+        return;
+    }
+    let mut list = TITLE_WINDOWS.lock().unwrap_or_else(|e| e.into_inner());
+    if !list.contains(&raw) {
+        list.push(raw);
+        TITLE_WINDOW_COUNT.store(list.len(), Ordering::Release);
+    }
+}
+
+/// Removes `hwnd` from the title-window registry on `WM_NCDESTROY`.
+pub fn forget_title_window(hwnd: *mut std::ffi::c_void) {
+    let raw = hwnd as usize;
+    if raw == 0 {
+        return;
+    }
+    let mut list = TITLE_WINDOWS.lock().unwrap_or_else(|e| e.into_inner());
+    let before = list.len();
+    list.retain(|&h| h != raw);
+    if list.len() != before {
+        TITLE_WINDOW_COUNT.store(list.len(), Ordering::Release);
+    }
+}
+
+/// Whether `hwnd` is currently registered as a title window.
+pub fn is_title_window(hwnd: *mut std::ffi::c_void) -> bool {
+    let raw = hwnd as usize;
+    if raw == 0 {
+        return false;
+    }
+    TITLE_WINDOWS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(&raw)
+}
+
+/// Whether the presenter loop should check for a newly appeared title window
+/// to replace the active fallback window. Pure, for testing.
+fn should_check_adopt_title_window(on_fallback: bool, registered_title_windows: usize) -> bool {
+    on_fallback && registered_title_windows > 0
+}
+
+/// A visible top-level window of this process, as [`title_window`] finds it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Candidate {
+    hwnd: usize,
+    /// Registered via [`note_title_window`]: a window the title made.
+    hooked: bool,
+    /// Its client area is not empty.
+    sized: bool,
+}
+
+/// Which of `candidates` (in z-order, topmost first) is the title's:
+/// hooked with a non-empty client area first, then any hooked window, then
+/// the first unhooked window with a non-empty client area. Pure, for testing.
+fn pick_title_window(candidates: &[Candidate]) -> Option<usize> {
+    candidates
+        .iter()
+        .find(|c| c.hooked && c.sized)
+        .or_else(|| candidates.iter().find(|c| c.hooked))
+        .or_else(|| candidates.iter().find(|c| c.sized))
+        .map(|c| c.hwnd)
+}
+
 /// Whether `hwnd` still names a window (`IsWindow`).
 fn window_alive(hwnd: HWND) -> bool {
     // SAFETY: `IsWindow` takes any handle and only asks whether it is a window.
     unsafe { IsWindow(Some(hwnd)) }.as_bool()
 }
 
-fn title_window() -> Option<HWND> {
-    extern "system" fn visit(hwnd: HWND, found: LPARAM) -> windows::core::BOOL {
+fn window_class_name(hwnd: HWND) -> String {
+    let mut buf = [0u16; 128];
+    // SAFETY: valid stack buffer passed to `GetClassNameW`.
+    let len = unsafe { GetClassNameW(hwnd, &mut buf) };
+    if len <= 0 {
+        return String::new();
+    }
+    String::from_utf16_lossy(&buf[..len as usize])
+}
+
+/// A visible top-level window of this process: the one the title made, if
+/// it made one (optionally excluding `exclude`, e.g. a retiring fallback).
+/// Not simply the first visible one: started under a pseudoconsole (from
+/// Windows Terminal, or by a process that has one), this process also owns
+/// a visible `PseudoConsoleWindow` of 0x0 pixels. When that one was above
+/// the title's window in z-order, the swap chain was made for it, and the
+/// title's window stayed white with no frame ever shown.
+fn title_window_excluding(exclude: Option<HWND>) -> Option<HWND> {
+    struct VisitState {
+        exclude: usize,
+        found: Vec<Candidate>,
+    }
+    extern "system" fn visit(hwnd: HWND, state: LPARAM) -> windows::core::BOOL {
+        let state = unsafe { &mut *(state.0 as *mut VisitState) };
+        if state.exclude != 0 && hwnd.0 as usize == state.exclude {
+            return true.into();
+        }
         let mut process = 0;
-        // SAFETY: a window handle from the enumeration; `found` is ours.
+        // SAFETY: a window handle from the enumeration; `state` is ours.
         unsafe {
             GetWindowThreadProcessId(hwnd, Some(&mut process));
             if process == windows::Win32::System::Threading::GetCurrentProcessId()
                 && IsWindowVisible(hwnd).as_bool()
             {
-                *(found.0 as *mut Option<HWND>) = Some(hwnd);
-                return false.into();
+                let mut area = RECT::default();
+                let sized = GetClientRect(hwnd, &mut area).is_ok()
+                    && area.right > area.left
+                    && area.bottom > area.top;
+                let hooked = is_title_window(hwnd.0);
+                state.found.push(Candidate {
+                    hwnd: hwnd.0 as usize,
+                    hooked,
+                    sized,
+                });
             }
         }
         true.into()
     }
-    let mut found: Option<HWND> = None;
-    // SAFETY: the callback only writes `found`, which outlives the call.
-    let _ = unsafe { EnumWindows(Some(visit), LPARAM(&raw mut found as isize)) };
-    found
+    let mut state = VisitState {
+        exclude: exclude.map_or(0, |h| h.0 as usize),
+        found: Vec::new(),
+    };
+    // SAFETY: the callback only adds to `state.found`, which outlives the call.
+    let _ = unsafe { EnumWindows(Some(visit), LPARAM(&raw mut state as isize)) };
+    let picked = pick_title_window(&state.found);
+    if let Some(chosen_hwnd) = picked {
+        let hwnd = HWND(chosen_hwnd as *mut _);
+        let mut area = RECT::default();
+        // SAFETY: `hwnd` was just returned by `EnumWindows`.
+        let (w, h) = if unsafe { GetClientRect(hwnd, &mut area) }.is_ok() {
+            (area.right - area.left, area.bottom - area.top)
+        } else {
+            (0, 0)
+        };
+        let class = window_class_name(hwnd);
+        let chosen = state.found.iter().find(|c| c.hwnd == chosen_hwnd);
+        tracing::info!(
+            hwnd = format_args!("{:p}", hwnd.0),
+            width = w,
+            height = h,
+            class = %class,
+            hooked = chosen.is_some_and(|c| c.hooked),
+            sized = chosen.is_some_and(|c| c.sized),
+            candidates = state.found.len(),
+            "title window: selected"
+        );
+    }
+    if !state.found.iter().any(|c| c.hooked) {
+        tracing::info!(
+            windows = state.found.len(),
+            "no window of the title's among ours: presenting to the first with a client area, if any"
+        );
+    }
+    picked.map(|hwnd| HWND(hwnd as *mut _))
+}
+
+#[cfg(test)]
+mod title_window_tests {
+    use super::{
+        Candidate, forget_title_window, is_title_window, note_title_window, pick_title_window,
+        should_check_adopt_title_window,
+    };
+
+    fn window(hwnd: usize, hooked: bool, sized: bool) -> Candidate {
+        Candidate { hwnd, hooked, sized }
+    }
+
+    /// A pseudoconsole's 0x0 window above the title's in z-order.
+    #[test]
+    fn the_titles_window_wins_over_a_pseudo_console_above_it() {
+        let found = [window(1, false, false), window(2, true, true)];
+        assert_eq!(pick_title_window(&found), Some(2));
+    }
+
+    #[test]
+    fn hooked_sized_window_wins_over_hooked_zero_sized_window() {
+        let found = [
+            window(1, false, false),
+            window(2, true, false),
+            window(3, true, true),
+        ];
+        assert_eq!(pick_title_window(&found), Some(3));
+    }
+
+    #[test]
+    fn the_titles_window_counts_when_no_hooked_window_is_sized() {
+        let found = [window(1, false, true), window(2, true, false)];
+        assert_eq!(pick_title_window(&found), Some(2));
+    }
+
+    #[test]
+    fn without_one_of_the_titles_the_first_with_a_client_area() {
+        let found = [window(1, false, false), window(2, false, true), window(3, false, true)];
+        assert_eq!(pick_title_window(&found), Some(2));
+    }
+
+    #[test]
+    fn a_pseudo_console_alone_is_no_window_to_present_to() {
+        assert_eq!(pick_title_window(&[window(1, false, false)]), None);
+        assert_eq!(pick_title_window(&[]), None);
+    }
+
+    #[test]
+    fn title_window_registry_and_adoption_check() {
+        let fake = 0x1_0001usize as *mut std::ffi::c_void;
+        forget_title_window(fake);
+        assert!(!is_title_window(fake));
+        note_title_window(fake);
+        note_title_window(fake);
+        assert!(is_title_window(fake));
+        assert!(should_check_adopt_title_window(true, 1));
+        assert!(!should_check_adopt_title_window(false, 1));
+        assert!(!should_check_adopt_title_window(true, 0));
+        forget_title_window(fake);
+        assert!(!is_title_window(fake));
+    }
 }
 
 /// The window the swap chain shows the picture in; 0 before there is one.
@@ -17968,6 +18195,11 @@ extern "system" fn window_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if message == WM_DESTROY {
+        // SAFETY: ends only the retiring `larp-window` fallback thread's pump.
+        unsafe { PostQuitMessage(0) };
+        return LRESULT(0);
+    }
     if handle_presenter_window_proc(hwnd.0, message, wparam.0, lparam.0) {
         return LRESULT(0);
     }

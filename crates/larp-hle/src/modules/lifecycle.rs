@@ -241,6 +241,8 @@ fn hook(hwnd: HWND) {
     if hwnd.is_null() {
         return;
     }
+    #[cfg(windows)]
+    larp_gpu::note_title_window(hwnd);
     // SAFETY: a window this thread just created. The title's procedure is
     // stored before ours can run.
     unsafe {
@@ -315,6 +317,8 @@ extern "system" fn window_proc(
         let title = wm::GetPropW(hwnd, TITLE_PROC);
         if message == wm::WM_NCDESTROY {
             wm::RemovePropW(hwnd, TITLE_PROC);
+            #[cfg(windows)]
+            larp_gpu::forget_title_window(hwnd);
         }
         let title = std::mem::transmute::<*mut c_void, wm::WNDPROC>(title);
         wm::CallWindowProcW(title, hwnd, message, wparam, lparam)
@@ -435,5 +439,62 @@ pub(crate) fn module() -> HleModule {
             hle_export!(CreateWindowExW),
             hle_export!(CreateWindowExA),
         ],
+    }
+}
+
+#[cfg(test)]
+mod title_window_hook_tests {
+    use super::*;
+
+    #[test]
+    fn hooked_window_is_registered_with_gpu_and_forgotten_on_destroy() {
+        // SAFETY: self-contained Win32 STATIC popup windows created and destroyed
+        // on this test thread, exercising `hook` -> `note_title_window` and
+        // `WM_NCDESTROY` -> `forget_title_window` across create/destroy/recreate.
+        unsafe {
+            let hwnd1 = wm::CreateWindowExW(
+                0,
+                w!("STATIC"),
+                w!("larp-title-test-1"),
+                wm::WS_POPUP,
+                0,
+                0,
+                320,
+                240,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+            );
+            assert!(!hwnd1.is_null());
+            assert!(!larp_gpu::is_title_window(hwnd1));
+            hook(hwnd1);
+            assert!(larp_gpu::is_title_window(hwnd1));
+
+            assert_ne!(wm::DestroyWindow(hwnd1), 0);
+            assert!(!larp_gpu::is_title_window(hwnd1));
+
+            let hwnd2 = wm::CreateWindowExW(
+                0,
+                w!("STATIC"),
+                w!("larp-title-test-2"),
+                wm::WS_POPUP,
+                0,
+                0,
+                320,
+                240,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+            );
+            assert!(!hwnd2.is_null());
+            hook(hwnd2);
+            assert!(larp_gpu::is_title_window(hwnd2));
+            assert!(!larp_gpu::is_title_window(hwnd1));
+
+            assert_ne!(wm::DestroyWindow(hwnd2), 0);
+            assert!(!larp_gpu::is_title_window(hwnd2));
+        }
     }
 }
