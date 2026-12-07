@@ -380,7 +380,7 @@ impl Recorder {
         e.reflex = Some(crate::reflex::active());
         e.hdr_nits = crate::hdr::hdr_active().then(crate::hdr::paper_white);
         e.gpu_wait_ms = figure(&GPU_MS);
-        e.build = env!("LARP_BUILD").to_owned();
+        e.build = larp_core::build().to_owned();
         e.rays = crate::rt::pool().is_some();
         e.making = (crate::pipeline::making() as u64, 0);
         e.submit = [
