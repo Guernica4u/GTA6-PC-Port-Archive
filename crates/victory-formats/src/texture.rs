@@ -651,6 +651,139 @@ impl Layout {
         self.walk::<true>(tiled, linear, mip, slice, row_pitch, depth_pitch)
     }
 
+    /// The bands a single non-XOR BC subresource may be streamed through:
+    /// the bytes of one block row of the mip and how many it has. A band is
+    /// contiguous in tiled memory (as are its rows' runs inside it), so
+    /// reading whole bands reads the subresource itself, in order, without
+    /// an intermediate copy of it: 2D, one sample, one depth slice, no mip
+    /// tail, blocks of 4 elements, and the `S` (4 KiB) or `D` (64 KiB)
+    /// swizzle. `None` otherwise.
+    pub fn bc_bands(&self, mip: u32) -> Option<(usize, usize)> {
+        let m = self.mips.get(mip as usize)?;
+        let d = &self.desc;
+        if d.dimension != Dimension::Tex2d
+            || d.samples != 1
+            || d.block != 4
+            || !matches!(d.swizzle, Swizzle::SW_4KB_S | Swizzle::SW_64KB_D)
+            || m.depth != 1
+            || m.tail.is_some()
+            || !self.addressable()
+        {
+            return None;
+        }
+        let [bw, bh, _] = self.block;
+        let n = d.element_bytes as usize;
+        let bytes = (m.width as usize).checked_mul(n)?;
+        let band = (m.pitch as usize)
+            .checked_div(bw as usize)?
+            .checked_mul(self.alignment as usize)?;
+        if band == 0 || band > 1 << 20 {
+            return None;
+        }
+        let bands = (m.height as usize).div_ceil(bh as usize);
+        let span = band.checked_mul(bands)?;
+        if span as u64 > self.slice_size {
+            return None;
+        }
+        // No column bit may be moved by the row's pattern (an XOR mode), and
+        // every row's bytes must lie inside its own block row.
+        let columns = self.pattern[0].iter().fold(0u32, |all, &bit| all | bit);
+        for y in 0..m.height {
+            let block_row = (y / bh) as usize;
+            let rel = self.row(m, y, 0) as usize;
+            if rel < block_row * band
+                || rel.checked_add(bytes)? > (block_row + 1) * band
+                || self.pattern[1][(y % bh) as usize] & columns != 0
+            {
+                return None;
+            }
+        }
+        Some((band, bands))
+    }
+
+    /// Copies one BC subresource out of tiled memory a band of block rows at
+    /// a time ([`Layout::bc_bands`]): `read` fills each requested band (`at`,
+    /// the subresource's byte offset and the bytes wanted), and no buffer of
+    /// the whole texture is needed. Bytes of a band not needed are left as
+    /// they were in `scratch`. Returns the bytes read.
+    pub fn detile_bc_bands(
+        &self,
+        mip: u32,
+        slice: u32,
+        linear: &mut [u8],
+        row_pitch: usize,
+        scratch: &mut Vec<u8>,
+        mut read: impl FnMut(u64, &mut [u8]),
+    ) -> Result<usize, Error> {
+        let (band, bands) = self.bc_bands(mip).ok_or(Error::Unsupported)?;
+        let m = self.mips.get(mip as usize).ok_or(Error::Invalid)?;
+        if slice >= self.slices {
+            return Err(Error::Invalid);
+        }
+        let n = self.desc.element_bytes as usize;
+        let bytes = m.width as usize * n;
+        let need = (m.height as usize - 1)
+            .checked_mul(row_pitch)
+            .and_then(|offset| offset.checked_add(bytes))
+            .ok_or(Error::TooSmall)?;
+        if row_pitch < bytes || linear.len() < need {
+            return Err(Error::TooSmall);
+        }
+        let base = u64::from(slice) * self.slice_size + m.offset;
+        let span = band.checked_mul(bands).ok_or(Error::TooSmall)?;
+        if base.checked_add(span as u64).is_none_or(|end| end > self.size) {
+            return Err(Error::TooSmall);
+        }
+        let mut runs = Vec::new();
+        let mut first_linear = 0;
+        let mut first_tiled = self.column(m, 0) as usize;
+        for x in 1..m.width {
+            let at = x as usize * n;
+            let offset = self.column(m, x) as usize;
+            if offset != first_tiled + at - first_linear {
+                runs.push((first_tiled, first_linear, at - first_linear));
+                first_tiled = offset;
+                first_linear = at;
+            }
+        }
+        runs.push((first_tiled, first_linear, bytes - first_linear));
+        let (body, last) = runs.split_at(runs.len().saturating_sub(1));
+        let chunk_size = body.first().map(|run| run.2).filter(|&size| {
+            body.iter()
+                .all(|&(offset, _, len)| len == size && offset.is_multiple_of(size))
+        });
+        let [_, bh, _] = self.block;
+        // Whole bands of block rows, as many as the scratch buffer holds.
+        let group = ((1 << 20) / band).max(1);
+        scratch.resize(group.min(bands).saturating_mul(band), 0);
+        let mut read_bytes = 0;
+        for start in (0..bands).step_by(group) {
+            let count = group.min(bands - start);
+            let block = &mut scratch[..count * band];
+            read(base + (start * band) as u64, block);
+            read_bytes += block.len();
+            let rows = start * bh as usize..((start + count) * bh as usize).min(m.height as usize);
+            for y in rows {
+                let tiled_row = self.row(m, y as u32, 0) as usize - start * band;
+                let linear_row = y * row_pitch;
+                match chunk_size {
+                    Some(8) if tiled_row.is_multiple_of(8) => {
+                        copy_runs::<8, true>(block, linear, body, tiled_row, linear_row)
+                    }
+                    Some(16) if tiled_row.is_multiple_of(16) => {
+                        copy_runs::<16, true>(block, linear, body, tiled_row, linear_row)
+                    }
+                    Some(32) if tiled_row.is_multiple_of(32) => {
+                        copy_runs::<32, true>(block, linear, body, tiled_row, linear_row)
+                    }
+                    _ => copy_runs::<0, true>(block, linear, body, tiled_row, linear_row),
+                }
+                copy_runs::<0, true>(block, linear, last, tiled_row, linear_row);
+            }
+        }
+        Ok(read_bytes)
+    }
+
     /// The reverse of [`Layout::detile`]: linear rows into tiled memory.
     pub fn tile(
         &self,
@@ -1533,5 +1666,70 @@ mod tests {
             Err(Error::TooSmall)
         );
         assert_eq!(l.offset(0, 64, 0, 0), Err(Error::Invalid));
+    }
+
+    /// A large BC texture is streamed a block row at a time (`VICTORY_UPLOAD_BANDS`):
+    /// 4 KiB-swizzled 16-byte blocks in 256 KiB bands, 64 KiB ones in 1 MiB
+    /// bands, each band exactly one block row and the bands exactly the
+    /// image.
+    #[test]
+    fn a_large_bc_texture_upload_splits_into_tile_row_bands() {
+        for (swizzle, band_bytes) in [
+            (Swizzle::SW_4KB_S, 256 << 10),
+            (Swizzle::SW_64KB_D, 1 << 20),
+        ] {
+            let l = Layout::new(&Desc {
+                dimension: Dimension::Tex2d,
+                block: 4,
+                ..desc(4096, 4096, 1, 16, swizzle)
+            })
+            .unwrap();
+            let (band, bands) = l.bc_bands(0).expect("a large BC subresource streams");
+            assert_eq!(band, band_bytes);
+            assert_eq!(band * bands, l.size as usize);
+            assert!(band <= 1 << 20, "a band fits the streaming scratch");
+        }
+        // Linear memory, or blocks of one element, have no bands.
+        for swizzle in [Swizzle::LINEAR, Swizzle::SW_4KB_S] {
+            let l = Layout::new(&desc(64, 64, 1, 4, swizzle)).unwrap();
+            assert_eq!(l.bc_bands(0), None);
+        }
+    }
+
+    /// The bands copy the same bytes as detiling the whole subresource, and
+    /// read exactly it once.
+    #[test]
+    fn a_bc_texture_upload_streams_the_same_image_in_bands() {
+        for swizzle in [Swizzle::SW_4KB_S, Swizzle::SW_64KB_D] {
+            for element_bytes in [8, 16] {
+                let l = Layout::new(&Desc {
+                    dimension: Dimension::Tex2d,
+                    block: 4,
+                    ..desc(2048, 1024, 1, element_bytes, swizzle)
+                })
+                .unwrap();
+                let tiled: Vec<u8> = (0..l.size as usize)
+                    .map(|i| (i.wrapping_mul(73) ^ (i >> 8)) as u8)
+                    .collect();
+                let m = &l.mips[0];
+                let pitch = m.width as usize * element_bytes as usize;
+                let mut whole = vec![0u8; pitch * m.height as usize];
+                l.detile(&tiled, 0, 0, &mut whole, pitch, pitch * m.height as usize)
+                    .unwrap();
+                let mut banded = vec![0xA5u8; whole.len()];
+                let mut scratch = Vec::new();
+                let mut read_bytes = 0;
+                let reported = l
+                    .detile_bc_bands(0, 0, &mut banded, pitch, &mut scratch, |at, dst| {
+                        dst.copy_from_slice(&tiled[at as usize..at as usize + dst.len()]);
+                        read_bytes += dst.len();
+                    })
+                    .unwrap();
+                assert_eq!(reported, read_bytes);
+                assert_eq!(reported, l.size as usize, "the bands are the image");
+                assert_eq!(banded, whole, "{swizzle:?} {element_bytes}-byte blocks");
+                assert!(scratch.len() <= 1 << 20);
+            }
+        }
     }
 }

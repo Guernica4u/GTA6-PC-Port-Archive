@@ -1164,47 +1164,102 @@ fn once() -> bool {
 /// cryptographic one, which took 0.27 ms a megabyte, four times the detiling
 /// it was to spare; nobody makes up textures to collide.)
 pub(crate) fn digest(bytes: &[u8]) -> Digest {
-    const K: [u64; 8] = [
-        0xa076_1d64_78bd_642f,
-        0xe703_7ed1_a0b4_28db,
-        0x8ebc_6af0_9c88_c6e3,
-        0x5899_65cc_7537_4cc3,
-        0x1d8e_4e27_c47d_124f,
-        0xeb44_acca_b455_d165,
-        0x9e37_79b9_7f4a_7c15,
-        0xc2b2_ae3d_27d4_eb4f,
-    ];
-    let fold = |a: u64, b: u64| {
-        let p = u128::from(a) * u128::from(b);
-        p as u64 ^ (p >> 64) as u64
-    };
-    let word = |b: &[u8]| {
-        let mut w = [0; 8];
-        w[..b.len()].copy_from_slice(b);
-        u64::from_le_bytes(w)
-    };
-    let mut lanes = [K[0], K[1], K[2], K[3]];
-    let mut step = |block: &[u8; 64]| {
-        for (i, lane) in lanes.iter_mut().enumerate() {
-            let a = word(&block[16 * i..16 * i + 8]);
-            let b = word(&block[16 * i + 8..16 * i + 16]);
+    let mut digesting = Digesting::new();
+    digesting.update(bytes);
+    digesting.finish()
+}
+
+const DIGEST_K: [u64; 8] = [
+    0xa076_1d64_78bd_642f,
+    0xe703_7ed1_a0b4_28db,
+    0x8ebc_6af0_9c88_c6e3,
+    0x5899_65cc_7537_4cc3,
+    0x1d8e_4e27_c47d_124f,
+    0xeb44_acca_b455_d165,
+    0x9e37_79b9_7f4a_7c15,
+    0xc2b2_ae3d_27d4_eb4f,
+];
+
+fn digest_fold(a: u64, b: u64) -> u64 {
+    let p = u128::from(a) * u128::from(b);
+    p as u64 ^ (p >> 64) as u64
+}
+
+fn digest_word(b: &[u8]) -> u64 {
+    let mut w = [0; 8];
+    w[..b.len()].copy_from_slice(b);
+    u64::from_le_bytes(w)
+}
+
+/// [`digest`] fed in parts, the parts in order: a tile band streamed into
+/// the staging buffer is hashed as it is read, so that a large upload needs
+/// no buffer of the whole texture (`VICTORY_UPLOAD_BANDS`).
+struct Digesting {
+    lanes: [u64; 4],
+    carry: [u8; 64],
+    filled: usize,
+    len: u64,
+}
+
+impl Digesting {
+    fn new() -> Digesting {
+        Digesting {
+            lanes: [DIGEST_K[0], DIGEST_K[1], DIGEST_K[2], DIGEST_K[3]],
+            carry: [0; 64],
+            filled: 0,
+            len: 0,
+        }
+    }
+
+    fn block(&mut self, block: &[u8; 64]) {
+        for (i, lane) in self.lanes.iter_mut().enumerate() {
+            let a = digest_word(&block[16 * i..16 * i + 8]);
+            let b = digest_word(&block[16 * i + 8..16 * i + 16]);
             // (What went in is added again: a product with a factor of zero
             // forgets neither the lane nor the block.)
-            *lane = fold(a ^ K[4 + i], b ^ *lane).wrapping_add(a.rotate_left(23) ^ lane.rotate_left(41)) ^ b;
+            *lane = digest_fold(a ^ DIGEST_K[4 + i], b ^ *lane)
+                .wrapping_add(a.rotate_left(23) ^ lane.rotate_left(41))
+                ^ b;
         }
-    };
-    let mut blocks = bytes.chunks_exact(64);
-    for block in &mut blocks {
-        step(block.try_into().unwrap_or(&[0; 64]));
     }
-    let rest = blocks.remainder();
-    let mut last = [0u8; 64];
-    last[..rest.len()].copy_from_slice(rest);
-    step(&last);
-    let len = bytes.len() as u64;
-    let low = fold(lanes[0] ^ K[1], lanes[1] ^ len) ^ fold(lanes[2] ^ K[3], lanes[3] ^ K[5]);
-    let high = fold(lanes[0].rotate_left(32) ^ K[6], lanes[2] ^ len) ^ fold(lanes[1].rotate_left(32) ^ K[7], lanes[3] ^ K[2]);
-    Digest(u128::from(low) << 64 | u128::from(high))
+
+    fn update(&mut self, bytes: &[u8]) {
+        self.len += bytes.len() as u64;
+        let mut rest = bytes;
+        if self.filled > 0 {
+            let take = (64 - self.filled).min(rest.len());
+            self.carry[self.filled..self.filled + take].copy_from_slice(&rest[..take]);
+            self.filled += take;
+            rest = &rest[take..];
+            if self.filled == 64 {
+                let block = self.carry;
+                self.block(&block);
+                self.filled = 0;
+            }
+        }
+        let mut blocks = rest.chunks_exact(64);
+        for block in &mut blocks {
+            self.block(block.try_into().unwrap_or(&[0; 64]));
+        }
+        let rest = blocks.remainder();
+        if !rest.is_empty() {
+            self.carry[..rest.len()].copy_from_slice(rest);
+            self.filled = rest.len();
+        }
+    }
+
+    fn finish(mut self) -> Digest {
+        let len = self.len;
+        self.carry[self.filled..].fill(0);
+        let block = self.carry;
+        self.block(&block);
+        let lanes = self.lanes;
+        let low = digest_fold(lanes[0] ^ DIGEST_K[1], lanes[1] ^ len)
+            ^ digest_fold(lanes[2] ^ DIGEST_K[3], lanes[3] ^ DIGEST_K[5]);
+        let high = digest_fold(lanes[0].rotate_left(32) ^ DIGEST_K[6], lanes[2] ^ len)
+            ^ digest_fold(lanes[1].rotate_left(32) ^ DIGEST_K[7], lanes[3] ^ DIGEST_K[2]);
+        Digest(u128::from(low) << 64 | u128::from(high))
+    }
 }
 
 /// See [`digest`].
@@ -1852,7 +1907,229 @@ pub(crate) fn card_writes(list: &HostList, resource: This, texture: &ID3D12Resou
     });
 }
 
+/// Whether a tightly packed linear upload goes straight into the staging
+/// buffer, without the intermediate read buffer and its detiling
+/// (`VICTORY_UPLOAD_LINEAR=1`; off by default: every upload is read into the
+/// read buffer and detiled from there, as before).
+fn linear_upload_switch(value: Option<&str>) -> bool {
+    value == Some("1")
+}
+
+fn linear_upload() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_UPLOAD_LINEAR") {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| linear_upload_switch(std::env::var("VICTORY_UPLOAD_LINEAR").ok().as_deref()))
+}
+
+/// The bytes of a single linear subresource that may be copied straight into
+/// the staging buffer, `None` if the copy is not proven tight: the memory
+/// must already be in the staging buffer's own layout, so that a copy is the
+/// detiling. That is one 2D subresource, no samples, no mips or slices, no
+/// mip tail, a staging footprint at the start of the buffer whose row pitch
+/// is exactly the row's bytes, and the whole image inside the buffer.
+fn direct_linear_bytes(
+    enabled: bool,
+    layout: &victory_formats::texture::Layout,
+    footprint: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+    rows: u32,
+    read: usize,
+    capacity: u64,
+) -> Option<usize> {
+    use victory_formats::texture::{Dimension, Swizzle};
+    if !enabled {
+        return None;
+    }
+    let d = &layout.desc;
+    if d.swizzle != Swizzle::LINEAR
+        || d.dimension != Dimension::Tex2d
+        || d.samples != 1
+        || d.depth != 1
+        || d.mips != 1
+        || layout.slices != 1
+        || layout.mips.len() != 1
+        || footprint.Footprint.Depth != 1
+        || footprint.Offset != 0
+    {
+        return None;
+    }
+    let m = layout.mips.first()?;
+    let row = m.width.checked_mul(d.element_bytes)?;
+    let bytes = (row as usize).checked_mul(rows as usize)?;
+    if m.offset != 0
+        || m.tail.is_some()
+        || m.depth != 1
+        || m.pitch != m.width
+        || m.rows != m.height
+        || rows != m.height
+        || footprint.Footprint.RowPitch != row
+        || bytes == 0
+        || bytes != read
+        || bytes as u64 != layout.size
+        || bytes as u64 > capacity
+    {
+        return None;
+    }
+    Some(bytes)
+}
+
+/// Whether a large block-compressed texture is streamed a band of block rows
+/// at a time straight into the staging buffer (`VICTORY_UPLOAD_BANDS=1`; off
+/// by default: the whole texture is read into the read buffer and detiled
+/// from there, as before).
+fn band_upload_switch(value: Option<&str>) -> bool {
+    value == Some("1")
+}
+
+fn band_upload() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_UPLOAD_BANDS") {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| band_upload_switch(std::env::var("VICTORY_UPLOAD_BANDS").ok().as_deref()))
+}
+
 impl Staging {
+    /// A proven tight linear upload copied straight into the staging buffer:
+    /// its bytes are already in the buffer's layout, so the read buffer and
+    /// the detiling are one copy fewer. What a detiling of the same bytes
+    /// notes is noted here besides, the digest taken of the staging buffer,
+    /// which holds exactly what title memory held
+    /// (`VICTORY_UPLOAD_LINEAR=1`).
+    fn stream_linear(&self, last: &mut Last, coming_before: u64) -> Option<usize> {
+        if !linear_upload()
+            || self.first != 0
+            || self.level0 != 0
+            || self.on_demand
+            || self.footprints.len() != 1
+            || self.rows.len() != 1
+            || self.dirty.load(std::sync::atomic::Ordering::Acquire)
+            || !matches!(*self.card.lock().unwrap_or_else(|e| e.into_inner()), Card::None)
+        {
+            return None;
+        }
+        let bytes = direct_linear_bytes(
+            true,
+            &self.layout,
+            &self.footprints[0],
+            self.rows[0],
+            self.read,
+            self.bytes,
+        )?;
+        // The same fault-tolerant source copy as the read into the read
+        // buffer: pages that are not there read as zeros, as they would.
+        crate::host::copy_mapped(self.data, self.memory, bytes, false);
+        // A copy that raced a page coming in is torn. It is left in the
+        // staging buffer, which no upload reads: the buffer was not due
+        // (`dirty` above), and the caller's read through the read buffer
+        // asks for the refresh again.
+        let start = self.memory as usize;
+        if crate::soft::coming_waits() && crate::soft::coming_since(start, start.saturating_add(bytes), coming_before) {
+            return None;
+        }
+        // SAFETY: the staging buffer's mapped bytes, which the copy wrote
+        // whole; nothing else writes them meanwhile.
+        let staged = unsafe { std::slice::from_raw_parts(self.data, bytes) };
+        last.hash = Some(digest(staged));
+        let (held, kept) = self.note_detiled(staged);
+        debug_assert_eq!(
+            (held, kept),
+            (u32::MAX, u32::MAX),
+            "a tight linear upload holds and keeps every level"
+        );
+        self.finish_detile();
+        static STREAMED: std::sync::Once = std::sync::Once::new();
+        STREAMED.call_once(|| {
+            tracing::info!(bytes, "linear texture uploads streamed straight into staging (VICTORY_UPLOAD_LINEAR=1)");
+        });
+        Some(bytes)
+    }
+
+    /// A large block-compressed upload read a band of block rows at a time
+    /// straight from title memory, detiled into the staging buffer as it is
+    /// read: no read buffer of the whole texture (`VICTORY_UPLOAD_BANDS=1`;
+    /// off by default). The digest is taken of the bands as they are read,
+    /// so they need neither a second copy nor a second look.
+    fn stream_bands(&self, last: &mut Last, coming_before: u64) -> Option<usize> {
+        use std::sync::atomic::Ordering::Acquire;
+        if !band_upload()
+            || self.first != 0
+            || self.level0 != 0
+            || self.on_demand
+            || self.footprints.len() != 1
+            || self.rows.len() != 1
+            || self.read < (2 << 20)
+            || self.read as u64 != self.layout.size
+            || self.dirty.load(Acquire)
+            || !matches!(*self.card.lock().unwrap_or_else(|e| e.into_inner()), Card::None)
+        {
+            return None;
+        }
+        let (band, bands) = self.layout.bc_bands(0)?;
+        if (band * bands) as u64 != self.layout.size {
+            return None;
+        }
+        let footprint = &self.footprints[0];
+        let f = footprint.Footprint;
+        let rows = self.rows[0];
+        let pitch = f.RowPitch as usize;
+        let m = self.layout.mips.first()?;
+        let row = m.width as usize * self.layout.desc.element_bytes as usize;
+        let offered = self.bytes.saturating_sub(footprint.Offset) as usize;
+        let len = (pitch.saturating_mul(rows as usize)).min(offered);
+        let need = (m.height as usize - 1)
+            .saturating_mul(pitch)
+            .saturating_add(row);
+        if f.Depth != 1 || row == 0 || pitch < row || len < need {
+            return None;
+        }
+        // SAFETY: the footprint's part of the staging buffer, which the bands
+        // write whole (the last row is not padded to its pitch).
+        let output =
+            unsafe { std::slice::from_raw_parts_mut(self.data.add(footprint.Offset as usize), len) };
+        let start = self.memory as usize;
+        let mut digesting = Digesting::new();
+        thread_local! {
+            static BANDS: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        let read = BANDS.with_borrow_mut(|scratch| {
+            self.layout
+                .detile_bc_bands(0, 0, output, pitch, scratch, |at, dst| {
+                    crate::host::copy_mapped(
+                        dst.as_mut_ptr(),
+                        self.memory.wrapping_add(at as usize),
+                        dst.len(),
+                        false,
+                    );
+                    digesting.update(dst);
+                })
+                .ok()
+        })?;
+        // A read that raced a page coming in is torn; as in `stream_linear` it
+        // is left in the staging buffer, which no upload reads.
+        if crate::soft::coming_waits()
+            && crate::soft::coming_since(start, start.saturating_add(read), coming_before)
+        {
+            return None;
+        }
+        last.hash = Some(digesting.finish());
+        let (held, kept) = self.note_detiled(output);
+        debug_assert_eq!(
+            (held, kept),
+            (u32::MAX, u32::MAX),
+            "a streamed BC upload holds and keeps every level"
+        );
+        self.finish_detile();
+        static STREAMED: std::sync::Once = std::sync::Once::new();
+        STREAMED.call_once(|| {
+            tracing::info!(bytes = read, band, "BC tile bands streamed straight into staging (VICTORY_UPLOAD_BANDS=1)");
+        });
+        Some(read)
+    }
+
     /// Levels on demand: what says, beside the mapping, which levels of
     /// the texture are the title's now. First the lowest level a live view
     /// of the texture shows (0 without a view that says): the title's own
@@ -2043,6 +2320,21 @@ impl Staging {
                 return 0;
             }
             last.asked = now;
+            // A proven tight linear upload is copied straight into the
+            // staging buffer, one copy fewer (`VICTORY_UPLOAD_LINEAR=1`;
+            // off by default: read through the read buffer as before).
+            if let Some(bytes) = self.stream_linear(last, coming_before) {
+                #[cfg(feature = "diagnostics")]
+                crate::copystat::add(crate::copystat::C::TexWatched, bytes as u64);
+                return bytes;
+            }
+            // Large block-compressed uploads are read a band of block rows at
+            // a time (`VICTORY_UPLOAD_BANDS=1`; off by default).
+            if let Some(bytes) = self.stream_bands(last, coming_before) {
+                #[cfg(feature = "diagnostics")]
+                crate::copystat::add(crate::copystat::C::TexWatched, bytes as u64);
+                return bytes;
+            }
             // Read through the copy, which stands unmapped pages: memory of
             // big pools is too slow to ask page by page.
             let mut raced = false;
@@ -2363,6 +2655,17 @@ impl Staging {
 
     /// Detiles `tiled` (the texture's memory) into the staging buffer.
     fn detile(&self, tiled: &[u8]) {
+        let (held, kept) = self.note_detiled(tiled);
+        self.detile_levels(tiled, held, 0..kept);
+        self.finish_detile();
+    }
+
+    /// What a detiling of `tiled` notes before its bytes are written into
+    /// the staging buffer: the digests of its later levels and the asking it
+    /// read title memory at, which levels are the title's, and the first one
+    /// a copy on the card keeps ([`Staging::keep_from`]). Returns the held
+    /// levels (a bit a level) and that first kept level.
+    fn note_detiled(&self, tiled: &[u8]) -> (u32, u32) {
         *self.parts.lock().unwrap_or_else(|e| e.into_inner()) = level_digests(&self.layout, self.first, tiled);
         // (Read whole, unless the caller says otherwise after this.)
         let began = self.began.load(std::sync::atomic::Ordering::Relaxed);
@@ -2392,7 +2695,12 @@ impl Staging {
                 "a sampled texture's memory is all zero (not streamed yet, or a failed BCPack read)"
             );
         }
-        self.detile_levels(tiled, held, 0..kept);
+        (held, kept)
+    }
+
+    /// After a detiling's bytes are in the staging buffer: the pages are
+    /// noted read and the upload made due.
+    fn finish_detile(&self) {
         crate::descriptor::host::read_all(self.memory as u64);
         use std::sync::atomic::Ordering::Release;
         self.dirty.store(true, Release);
@@ -3610,5 +3918,110 @@ mod gpu_written_tests {
         assert!(HOST_WRITTEN_AT.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
         // Restore prior counter state for any parallel tests.
         HERO_LEADS_SAID.store(prev_said, Ordering::SeqCst);
+    }
+}
+
+#[cfg(test)]
+mod upload_path_tests {
+    use super::{Digesting, band_upload_switch, digest, direct_linear_bytes, linear_upload_switch};
+    use victory_formats::texture::{Desc, Dimension, Layout, Swizzle};
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM;
+
+    fn linear(width: u32, height: u32) -> Layout {
+        Layout::new(&Desc {
+            dimension: Dimension::Tex2d,
+            width,
+            height,
+            depth: 1,
+            mips: 1,
+            element_bytes: 4,
+            block: 1,
+            samples: 1,
+            swizzle: Swizzle::LINEAR,
+        })
+        .unwrap()
+    }
+
+    fn footprint(width: u32, height: u32, pitch: u32) -> windows::Win32::Graphics::Direct3D12::D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+        windows::Win32::Graphics::Direct3D12::D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+            Offset: 0,
+            Footprint: windows::Win32::Graphics::Direct3D12::D3D12_SUBRESOURCE_FOOTPRINT {
+                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                Width: width,
+                Height: height,
+                Depth: 1,
+                RowPitch: pitch,
+            },
+        }
+    }
+
+    /// A copy qualifies only for one tight linear image that fits where the
+    /// staging buffer puts it. A padded row, an offset into the buffer, a
+    /// short read or a buffer too small does not.
+    #[test]
+    fn a_linear_texture_upload_goes_straight_into_staging_only_when_tight() {
+        let layout = linear(256, 64);
+        let size = layout.size as usize;
+        let tight = footprint(256, 64, 1024);
+        assert_eq!(
+            direct_linear_bytes(true, &layout, &tight, 64, size, size as u64),
+            Some(size)
+        );
+
+        let mut padded = tight;
+        padded.Footprint.RowPitch += 256;
+        assert_eq!(direct_linear_bytes(true, &layout, &padded, 64, size, size as u64), None);
+
+        let mut offset = tight;
+        offset.Offset = 512;
+        assert_eq!(direct_linear_bytes(true, &layout, &offset, 64, size, size as u64 + 512), None);
+
+        assert_eq!(direct_linear_bytes(true, &layout, &tight, 63, size, size as u64), None);
+        assert_eq!(direct_linear_bytes(true, &layout, &tight, 64, size - 1, size as u64), None);
+        assert_eq!(direct_linear_bytes(true, &layout, &tight, 64, size, size as u64 - 1), None);
+
+        // 65 texels a row: the layout pads them out to 256 bytes, so the
+        // memory is not in the staging buffer's own layout.
+        let wide = linear(65, 4);
+        let wide_size = wide.size as usize;
+        assert!(wide_size > 65 * 4 * 4, "the layout pads the row: {wide_size}");
+        assert_eq!(
+            direct_linear_bytes(true, &wide, &footprint(65, 4, 65 * 4), 4, wide_size, wide_size as u64),
+            None
+        );
+    }
+
+    /// Default off: only `VICTORY_UPLOAD_LINEAR=1` turns the direct copy on,
+    /// and a tight upload takes the old read buffer then.
+    #[test]
+    fn a_linear_texture_upload_is_off_by_default() {
+        assert!(!linear_upload_switch(None));
+        assert!(!linear_upload_switch(Some("0")));
+        assert!(!linear_upload_switch(Some("yes")));
+        assert!(linear_upload_switch(Some("1")));
+        let layout = linear(256, 64);
+        let size = layout.size as usize;
+        let tight = footprint(256, 64, 1024);
+        assert_eq!(direct_linear_bytes(false, &layout, &tight, 64, size, size as u64), None);
+    }
+
+    /// The BC band switch is off by default as well, and the digest a band
+    /// stream takes as it reads is the digest of the whole image.
+    #[test]
+    fn a_bc_texture_upload_is_off_by_default_and_digests_the_same_in_bands() {
+        assert!(!band_upload_switch(None));
+        assert!(!band_upload_switch(Some("0")));
+        assert!(!band_upload_switch(Some("yes")));
+        assert!(band_upload_switch(Some("1")));
+        for len in [0usize, 1, 63, 64, 65, 127, 128, 1000, 4096] {
+            let bytes: Vec<u8> = (0..len)
+                .map(|i| (i.wrapping_mul(73) ^ (i >> 8)) as u8)
+                .collect();
+            let mut banded = Digesting::new();
+            for part in bytes.chunks(37) {
+                banded.update(part);
+            }
+            assert_eq!(banded.finish(), digest(&bytes), "len {len}");
+        }
     }
 }
