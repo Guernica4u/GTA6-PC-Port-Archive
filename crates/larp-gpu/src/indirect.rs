@@ -1026,8 +1026,10 @@ mod clamp_shader_tests {
 
         // 2. Final-gather records across split boundaries, through native 5K.
         let split_cases = [
-            (None, 115_200), (None, 2 * PART), (None, 2 * PART + 1), (None, 259_200),
-            (Some((5120, 2880)), 204_480), (Some((5120, 2880)), 460_800),
+            ((1920, 1080), 65_280), ((2560, 1440), 115_200),
+            ((3440, 1440), 154_800), ((5120, 1440), 230_400),
+            ((3840, 2160), 2 * PART), ((3840, 2160), 2 * PART + 1), ((3840, 2160), 259_200),
+            ((5120, 2880), 204_480), ((5120, 2880), 460_800),
         ].map(|(output, groups)| {
             let parts = Split::Full.parts(output);
             let (src, src_p) = make_shared(256);
