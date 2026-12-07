@@ -43,6 +43,10 @@
 
 .PARAMETER DryRun
     Do not launch the title. Write synthetic logs and exercise report output.
+
+.PARAMETER DryRunScenario
+    Synthetic log content for -DryRun. Used by scripts/bench.tests.ps1 to
+    exercise run.phase values without a game install.
 #>
 [CmdletBinding()]
 param(
@@ -68,7 +72,10 @@ param(
 
     [string]$LarpExe = '',
 
-    [switch]$DryRun
+    [switch]$DryRun,
+
+    [ValidateSet('default', 'startup-stopped', 'playable-first-frame', 'clean-no-markers')]
+    [string]$DryRunScenario = 'default'
 )
 
 Set-StrictMode -Version Latest
@@ -1161,9 +1168,20 @@ function Write-MarkdownSummary {
     & $append ('- Wall time: {0} s' -f (Format-Number $Report.run.wall_seconds))
     & $append ('- Exit code: {0}' -f (Format-Number $Report.run.exit_code))
     & $append ('- Timed out: {0}; stopped by harness: {1}' -f (Format-Number $Report.run.timed_out), (Format-Number $Report.run.stopped_by_harness))
+    & $append ('- Phase: **{0}** ({1})' -f $Report.run.phase, $Report.run.phase_reason)
     & $append ('- Build: {0}' -f $(if ($Report.logs.play_log.build.found) { '{0} ({1})' -f $Report.logs.play_log.build.label, $Report.logs.play_log.build.hash } else { 'not logged' }))
     & $append ('- Console: {0}' -f $(if ($Report.logs.play_log.console.found) { $Report.logs.play_log.console.value } else { 'not logged' }))
     & $append ''
+
+    if ($Report.run.phase -eq 'startup') {
+        & $append '> **Warning: this run did not reach a playable frame.** The window ended during startup/compilation, so wall time and cache/pipeline counts are not playable-state performance. Do not compare them with a run that reached gameplay.'
+        & $append ''
+    }
+    elseif ($Report.run.phase -eq 'unknown') {
+        & $append '> **Note: the run phase could not be classified.** The first-frame and input-released markers were missing, so this run may or may not have reached gameplay. Treat its wall time and cache/pipeline counts as unclassified.'
+        & $append ''
+    }
+
     & $append '## Pipeline and shader metrics'
     & $append ''
     & $append '| Metric | Value |'
@@ -1311,7 +1329,9 @@ function Invoke-DryRun {
         [Parameter(Mandatory = $true)][string]$GameExe,
         [Parameter(Mandatory = $true)][string]$LarpExe,
         [Parameter(Mandatory = $true)][string]$DataDir,
-        [AllowNull()][string]$PipelineCacheDir
+        [AllowNull()][string]$PipelineCacheDir,
+        [ValidateSet('default', 'startup-stopped', 'playable-first-frame', 'clean-no-markers')]
+        [string]$Scenario = 'default'
     )
     $lines = @(
         'build          LARP dry-run (b99f876b74d4a77f)',
@@ -1331,14 +1351,63 @@ function Invoke-DryRun {
         '2026-12-06T12:03:20.200000Z  INFO larp_hle::modules::kernel: title: exits code=0 from=example',
         'title exited with 0'
     )
+    $wallSeconds = 42.5
+    $exitCode = [long]0
+    $timedOut = $false
+    $stopped = $false
+    $stopMethod = $null
+    switch ($Scenario) {
+        'startup-stopped' {
+            $lines = @(
+                'build          LARP dry-run (b99f876b74d4a77f)',
+                'mapped at      0x7ff600000000 (preferred 0x140000000)',
+                'title          7952987A, storage C:\Users\BenchUser\Larp\data\7952987A\storage (0 MB)',
+                'console        Series X',
+                '2026-12-06T12:00:00.000000Z  INFO larp_gpu::pipeline::make: pipelines: those of the title''s creations in earlier runs are queued listed=58003 queued=57000 quad_mask_variants=1200 without_a_stored_shader=1003 ms=120',
+                '2026-12-06T12:00:00.100000Z  INFO larp_gpu::pipeline::make: host pipeline workers: started workers=24 while_held=24 logical=32 ram_gib=Some(64)',
+                '2026-12-06T12:01:20.000000Z  INFO larp_gpu::pipeline::make: pipelines: the title''s render phases are built, it was held until every queued pipeline was made queued_at_its_start=0 ms=23',
+                '2026-12-06T12:01:25.000000Z DEBUG larp_gpu::queue: shaders: from the cache and translated so far hits=120000 misses=500',
+                '2026-12-06T12:01:25.100000Z DEBUG larp_gpu::shader_replace: shader replacements since the start: programs replaced, of which without a translation, files refused, files for programs that do not translate replaced=7 without_translation=0 refused=1 untranslated=0'
+            )
+            $wallSeconds = 85.0
+            $exitCode = [long]-1
+            $timedOut = $true
+            $stopped = $true
+            $stopMethod = 'kill'
+        }
+        'playable-first-frame' {
+            $lines = @(
+                'build          LARP dry-run (b99f876b74d4a77f)',
+                'mapped at      0x7ff600000000 (preferred 0x140000000)',
+                'title          7952987A, storage C:\Users\BenchUser\Larp\data\7952987A\storage (0 MB)',
+                'console        Series X',
+                '2026-12-06T12:00:00.000000Z  INFO larp_gpu::pipeline::make: pipelines: those of the title''s creations in earlier runs are queued listed=58003 queued=57000 quad_mask_variants=1200 without_a_stored_shader=1003 ms=120',
+                '2026-12-06T12:00:20.000000Z  INFO larp_gpu::pipeline::make: pipelines: the title''s render phases are built, it was held until every queued pipeline was made queued_at_its_start=0 ms=23',
+                '2026-12-06T12:00:25.000000Z  INFO larp_gpu::queue: first frame presented after pipeline compilation',
+                '2026-12-06T12:03:20.200000Z  INFO larp_hle::modules::kernel: title: exits code=0 from=example',
+                'title exited with 0'
+            )
+        }
+        'clean-no-markers' {
+            $lines = @(
+                'build          LARP dry-run (b99f876b74d4a77f)',
+                'mapped at      0x7ff600000000 (preferred 0x140000000)',
+                'title          7952987A, storage C:\Users\BenchUser\Larp\data\7952987A\storage (0 MB)',
+                'console        Series X',
+                '2026-12-06T12:00:05.000000Z  INFO larp_hle::modules::kernel: title: exits code=0 from=example',
+                'title exited with 0'
+            )
+            $wallSeconds = 5.0
+        }
+    }
     Write-TextFile -Path $LogPath -Text (($lines -join "`n") + "`n")
     Complete-DryRunFixtures -CacheDir $CacheDir
     return [ordered]@{
-        wall_seconds      = 42.5
-        exit_code         = [long]0
-        timed_out         = $false
-        stopped_by_harness = $false
-        stop_method       = $null
+        wall_seconds      = $wallSeconds
+        exit_code         = $exitCode
+        timed_out         = $timedOut
+        stopped_by_harness = $stopped
+        stop_method       = $stopMethod
         launched          = $false
         command           = @($LarpExe, 'run', $GameExe, '--execute', '--console', $Profile)
         environment       = [ordered]@{
@@ -1542,6 +1611,91 @@ function Get-CrashStatus {
     }
 }
 
+function Test-CompileActivity {
+    param([Parameter(Mandatory = $true)]$Play)
+    $pipeline = $Play.pipeline
+    if ($pipeline.listed.found -or $pipeline.workers.found -or $pipeline.render_phases.found -or
+        $pipeline.input_released.found -or $pipeline.preload.found -or $pipeline.blobs.found -or
+        $pipeline.left_out.count -gt 0 -or $pipeline.refused.count -gt 0) {
+        return $true
+    }
+    $shaders = $Play.shaders
+    if ($shaders.cache.found -or $shaders.replacements.found -or
+        $shaders.replacement_refused.count -gt 0 -or $shaders.replacement_skipped.count -gt 0 -or
+        $shaders.cache_open_failures.count -gt 0) {
+        return $true
+    }
+    return $false
+}
+
+function Get-RunPhase {
+    param(
+        [Parameter(Mandatory = $true)]$RunInfo,
+        [Parameter(Mandatory = $true)]$Play
+    )
+    if ($Play.time_markers.input_released.found) {
+        return [ordered]@{
+            phase  = 'playable'
+            reason = ('input-released marker found at play.log line {0}; the title reached playable state' -f $Play.time_markers.input_released.line)
+        }
+    }
+    if ($Play.time_markers.first_frame.found) {
+        return [ordered]@{
+            phase  = 'playable'
+            reason = ('first-frame marker found at play.log line {0}; the title rendered a frame' -f $Play.time_markers.first_frame.line)
+        }
+    }
+
+    $stopped = [bool]$RunInfo.timed_out -or [bool]$RunInfo.stopped_by_harness
+    $exitText = $null
+    if ($null -eq $RunInfo.exit_code) {
+        $exitText = 'the process did not exit normally'
+    }
+    elseif ([long]$RunInfo.exit_code -ne 0) {
+        $exitText = ('process exit code {0}' -f $RunInfo.exit_code)
+    }
+    elseif ($null -ne $Play.exit.title_exit_code -and [long]$Play.exit.title_exit_code -ne 0) {
+        $exitText = ('title exit code {0}' -f $Play.exit.title_exit_code)
+    }
+    $activity = Test-CompileActivity -Play $Play
+
+    if ($stopped) {
+        $activityText = $(if ($activity) { ' with pipeline or shader activity logged' } else { '' })
+        return [ordered]@{
+            phase  = 'startup'
+            reason = ('no first-frame or input-released marker; the harness stopped the run after the window{0}' -f $activityText)
+        }
+    }
+    if ($null -ne $exitText -and $activity) {
+        return [ordered]@{
+            phase  = 'startup'
+            reason = ('no first-frame or input-released marker; {0} while pipeline or shader activity was present' -f $exitText)
+        }
+    }
+    if (-not $Play.present) {
+        return [ordered]@{
+            phase  = 'unknown'
+            reason = 'no first-frame or input-released marker; play.log was not written'
+        }
+    }
+    if ($null -ne $exitText) {
+        return [ordered]@{
+            phase  = 'unknown'
+            reason = ('no first-frame or input-released marker; {0}, but no pipeline or shader activity was logged' -f $exitText)
+        }
+    }
+    if ($activity) {
+        return [ordered]@{
+            phase  = 'unknown'
+            reason = 'no first-frame or input-released marker; the process exited normally, so startup was not inferred despite pipeline or shader activity'
+        }
+    }
+    return [ordered]@{
+        phase  = 'unknown'
+        reason = 'no first-frame or input-released marker; the process exited normally and no pipeline or shader activity was logged'
+    }
+}
+
 # ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
@@ -1674,7 +1828,7 @@ try {
     $crashesBefore = Get-CrashHashes -DataDir $dataDir
 
     if ($DryRun) {
-        $runInfo = Invoke-DryRun -LogPath $playLogPath -CacheDir $cacheDir -Profile $Profile -GameDir $gamePath -GameExe $gameExe -LarpExe $larpPath -DataDir $dataDir -PipelineCacheDir $pipelineCacheDir
+        $runInfo = Invoke-DryRun -LogPath $playLogPath -CacheDir $cacheDir -Profile $Profile -GameDir $gamePath -GameExe $gameExe -LarpExe $larpPath -DataDir $dataDir -PipelineCacheDir $pipelineCacheDir -Scenario $DryRunScenario
     }
     else {
         $runInfo = Invoke-LarpProcess -LarpExe $larpPath -GameExe $gameExe -Profile $Profile -Seconds $Seconds -GameDir $gamePath -RuntimeDir $runtimePath -CacheDir $cacheDir -DataDir $dataDir -LogPath $playLogPath -PipelineCacheDir $pipelineCacheDir
@@ -1688,6 +1842,7 @@ try {
     $crashPath = Select-CrashFile -DataDir $dataDir -TitleId $play.title.id -BeforeHashes $crashesBefore
     $crashes = Parse-CrashLog -Path $crashPath -BeforeHashes $crashesBefore
     $crash = Get-CrashStatus -RunInfo $runInfo -Play $play -Crashes $crashes
+    $phase = Get-RunPhase -RunInfo $runInfo -Play $play
 
     $report = [ordered]@{
         schema_version = $script:SchemaVersion
@@ -1709,6 +1864,8 @@ try {
             timed_out          = [bool]$runInfo.timed_out
             stopped_by_harness = [bool]$runInfo.stopped_by_harness
             stop_method        = $runInfo.stop_method
+            phase              = $phase.phase
+            phase_reason       = $phase.reason
             launched           = [bool]$runInfo.launched
             command            = $runInfo.command
             environment        = $runInfo.environment
@@ -1768,7 +1925,7 @@ try {
     Write-MarkdownSummary -Report $report -Path $markdownPath
 
     Write-Host ('larp benchmark: {0}' -f $runId)
-    Write-Host ('Profile: {0}; wall {1} s; exit {2}; crash status {3}' -f $Profile, (Format-Number $report.run.wall_seconds), (Format-Number $report.run.exit_code), $report.crash.status)
+    Write-Host ('Profile: {0}; wall {1} s; exit {2}; crash status {3}; phase {4}' -f $Profile, (Format-Number $report.run.wall_seconds), (Format-Number $report.run.exit_code), $report.crash.status, $report.run.phase)
     Write-Host ('Report:  {0}' -f $jsonPath)
     Write-Host ('Summary: {0}' -f $markdownPath)
     if ($null -ne $report.baseline) {

@@ -68,6 +68,7 @@ title.
 | `-ColdCache` | off | Use a new cache folder inside this run's output folder. The normal runtime cache is not read or written. |
 | `-LarpExe` | `RuntimeDir\bin\larp.exe` | Override the larp executable. |
 | `-DryRun` | off | Write synthetic logs and exercise report output without launching the title. Paths are still validated. |
+| `-DryRunScenario` | `default` | Synthetic log variant for `-DryRun` (`startup-stopped`, `playable-first-frame`, `clean-no-markers`). Test-only; real runs ignore it. |
 
 ## Environment used for the run
 
@@ -116,6 +117,12 @@ The report includes local paths so runs can be rerun. Do not publish
 `report.json` without checking those paths. Log excerpts in the summary have
 usernames and absolute paths replaced with `<user>` and `<path>`.
 
+`summary.md` starts with the run phase. For `startup` it shows a prominent
+warning that the window ended during startup/compilation and that wall time and
+cache/pipeline counts are not playable-state performance. For `unknown` it says
+the first-frame and input-released markers were missing and the phase could not
+be classified.
+
 ## What the metrics mean
 
 ### Run
@@ -124,7 +131,37 @@ usernames and absolute paths replaced with `<user>` and `<path>`.
 - `run.exit_code`: the process exit code. On Windows this may be negative.
 - `run.timed_out`, `run.stopped_by_harness`: whether the window ended and how
   the process was stopped.
+- `run.phase`: `playable`, `startup`, or `unknown`. See below.
+- `run.phase_reason`: a short explanation of how the phase was chosen.
 - `run.launched`: false for `-DryRun`.
+
+### Run phase
+
+`run.phase` separates "the title reached gameplay" from "the window ended
+during startup", because a `stopped` crash status alone can look like a
+completed benchmark. A field report of two 85-second warm/cold runs that were
+both stopped during pipeline compilation is the motivating case: both reported
+`crash.status = stopped`, but neither had reached a playable frame.
+
+- `playable`: a first-frame or input-released marker was found. The
+  input-released marker is the stronger signal and is preferred when both are
+  present. Wall time and cache/pipeline counts from this run describe a run
+  that reached gameplay.
+- `startup`: there was no first-frame or input-released marker, and either the
+  harness stopped/timed out the run, or the process did not exit normally while
+  pipeline or shader activity was logged. The window ended during startup or
+  compilation.
+- `unknown`: there was no first-frame or input-released marker and not enough
+  evidence to call it startup. A clean exit with no markers is the usual case.
+  The markers were missing, so the phase cannot be classified.
+
+A startup-phase run does **not** measure playable performance. Its wall time
+includes unfinished compilation, and its cache/pipeline counts are partial.
+Do not compare them with a playable run. The Markdown summary prints a warning
+for `startup` and a note for `unknown`; it prints nothing for `playable`.
+
+`run.phase` is additive: reports from before the field existed still parse, and
+`-Baseline` deltas are unchanged.
 
 ### Build, console, title
 
@@ -261,7 +298,8 @@ measurements.
   Do not mix those runs with borderless/fullscreen runs or overlay-off runs.
 - The title is stopped after the window; the last few frames may not flush
   pipeline blobs or log lines. A window that ends while compilation is still
-  running produces partial metrics and a `stopped` crash status.
+  running produces partial metrics and a `stopped` crash status; check
+  `run.phase = startup` before treating the numbers as playable performance.
 - Compilation workers use the machine's normal defaults. Changing
   `LARP_PRELOAD_THREADS` or other compile switches invalidates comparisons.
 - Mods in `mods\`, replacement shaders in `bin\shader-replace\`, and any
@@ -288,6 +326,8 @@ They cover:
 - the PowerShell parser and the documented parameter names;
 - `-DryRun` JSON and summary output;
 - stable JSON schema and metric values across two dry runs;
-- `-Baseline` comparison output;
+- `run.phase` classification for a stopped startup run, a first-frame run, and
+  a clean exit with no markers;
+- `-Baseline` comparison output, including a startup-phase baseline;
 - refusal of an `OutDir` below `.larp-root`;
 - that a dry run does not create or replace the runtime's cache/data files.

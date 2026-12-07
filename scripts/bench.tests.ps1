@@ -94,7 +94,7 @@ try {
     if ($null -ne $ast.ParamBlock) {
         $parameterNames = @($ast.ParamBlock.Parameters | ForEach-Object { $_.Name.VariablePath.UserPath })
     }
-    foreach ($expected in @('RuntimeDir', 'GameDir', 'Profile', 'Seconds', 'OutDir', 'Label', 'Baseline', 'ColdCache', 'LarpExe', 'DryRun')) {
+    foreach ($expected in @('RuntimeDir', 'GameDir', 'Profile', 'Seconds', 'OutDir', 'Label', 'Baseline', 'ColdCache', 'LarpExe', 'DryRun', 'DryRunScenario')) {
         Check ('parameter {0}' -f $expected) ($parameterNames -contains $expected) (($parameterNames -join ', '))
     }
 
@@ -156,6 +156,8 @@ try {
         Check 'old crash log is parsed' ($report1.logs.crashes_log.entries -eq 1)
         Check 'old crash log is not treated as current' ($report1.logs.crashes_log.changed_during_run -eq $false)
         Check 'crash status is ok' ($report1.crash.status -eq 'ok')
+        Check 'default dry run is playable from input release' ($report1.run.phase -eq 'playable')
+        Check 'default dry run phase reason names the input marker' ($report1.run.phase_reason -match 'input-released marker')
         Check 'settings were hashed' (@($report1.settings.files | Where-Object { $_.path -eq 'options.ini' }).Count -eq 1)
 
         $summary1 = [System.IO.File]::ReadAllText($summary1Path)
@@ -164,6 +166,80 @@ try {
         Check 'summary redacts absolute paths from excerpts' (-not $summary1.Contains('C:\Users\BenchUser'))
         Check 'summary redacts paths with spaces from excerpts' (-not $summary1.Contains('Larp Folder'))
     }
+
+    # --- run phase: stopped during startup compilation ---------------------
+    $out5 = Join-Path $root 'out5'
+    $run5 = Invoke-Bench -Arguments @{
+        RuntimeDir      = $runtime
+        GameDir         = $game
+        Profile         = 'series-x'
+        Seconds         = 5
+        OutDir          = $out5
+        Label           = 'startup'
+        DryRun          = $true
+        DryRunScenario  = 'startup-stopped'
+    }
+    Check 'startup scenario exits 0' ($run5.code -eq 0) $run5.output
+    $report5Path = Get-ReportPath $out5
+    $report5 = [System.IO.File]::ReadAllText($report5Path) | ConvertFrom-Json
+    $summary5Path = Join-Path (Split-Path -Parent $report5Path) 'summary.md'
+    $summary5 = [System.IO.File]::ReadAllText($summary5Path)
+    Check 'startup scenario is marked stopped' ($report5.run.stopped_by_harness -eq $true)
+    Check 'startup scenario has pipeline activity' ($report5.logs.play_log.pipeline.listed.found -eq $true)
+    Check 'startup scenario has no first-frame marker' ($report5.logs.play_log.time_markers.first_frame.found -eq $false)
+    Check 'startup scenario has no input-released marker' ($report5.logs.play_log.time_markers.input_released.found -eq $false)
+    Check 'startup phase is classified' ($report5.run.phase -eq 'startup')
+    Check 'startup phase reason names the missing markers' ($report5.run.phase_reason -match 'no first-frame or input-released marker')
+    Check 'startup summary warns about startup/compilation' ($summary5.Contains('startup/compilation'))
+    Check 'startup summary says metrics are not playable-state' ($summary5.Contains('not playable-state performance'))
+
+    # --- run phase: first frame is playable --------------------------------
+    $out6 = Join-Path $root 'out6'
+    $run6 = Invoke-Bench -Arguments @{
+        RuntimeDir      = $runtime
+        GameDir         = $game
+        Profile         = 'series-x'
+        Seconds         = 5
+        OutDir          = $out6
+        Label           = 'first-frame'
+        DryRun          = $true
+        DryRunScenario  = 'playable-first-frame'
+    }
+    Check 'first-frame scenario exits 0' ($run6.code -eq 0) $run6.output
+    $report6Path = Get-ReportPath $out6
+    $report6 = [System.IO.File]::ReadAllText($report6Path) | ConvertFrom-Json
+    $summary6Path = Join-Path (Split-Path -Parent $report6Path) 'summary.md'
+    $summary6 = [System.IO.File]::ReadAllText($summary6Path)
+    Check 'first-frame marker is found' ($report6.logs.play_log.time_markers.first_frame.found -eq $true)
+    Check 'first-frame scenario has no input-released marker' ($report6.logs.play_log.time_markers.input_released.found -eq $false)
+    Check 'first-frame phase is playable' ($report6.run.phase -eq 'playable')
+    Check 'first-frame phase reason names the marker' ($report6.run.phase_reason -match 'first-frame marker')
+    Check 'playable summary has no startup warning' (-not $summary6.Contains('did not reach a playable frame'))
+    Check 'playable summary has no phase-unknown note' (-not $summary6.Contains('could not be classified'))
+
+    # --- run phase: clean exit without markers -----------------------------
+    $out7 = Join-Path $root 'out7'
+    $run7 = Invoke-Bench -Arguments @{
+        RuntimeDir      = $runtime
+        GameDir         = $game
+        Profile         = 'series-x'
+        Seconds         = 5
+        OutDir          = $out7
+        Label           = 'clean-no-markers'
+        DryRun          = $true
+        DryRunScenario  = 'clean-no-markers'
+    }
+    Check 'clean scenario exits 0' ($run7.code -eq 0) $run7.output
+    $report7Path = Get-ReportPath $out7
+    $report7 = [System.IO.File]::ReadAllText($report7Path) | ConvertFrom-Json
+    $summary7Path = Join-Path (Split-Path -Parent $report7Path) 'summary.md'
+    $summary7 = [System.IO.File]::ReadAllText($summary7Path)
+    Check 'clean scenario has no first-frame marker' ($report7.logs.play_log.time_markers.first_frame.found -eq $false)
+    Check 'clean scenario has no input-released marker' ($report7.logs.play_log.time_markers.input_released.found -eq $false)
+    Check 'clean scenario phase is unknown' ($report7.run.phase -eq 'unknown')
+    Check 'unknown phase reason is recorded' (-not [string]::IsNullOrEmpty($report7.run.phase_reason))
+    Check 'unknown summary says markers were missing' ($summary7.Contains('markers were missing'))
+    Check 'unknown summary says the phase could not be classified' ($summary7.Contains('could not be classified'))
 
     # --- JSON stability ----------------------------------------------------
     $out2 = Join-Path $root 'out2'
@@ -230,6 +306,24 @@ try {
     Check 'baseline wall delta is zero' ($report3.baseline.deltas.wall_seconds.delta -eq 0)
     Check 'baseline crash status is recorded' ($report3.baseline.deltas.crash_status.current -eq 'ok')
     Check 'baseline prints a comparison' ($run3.output.Contains('Baseline deltas:'))
+
+    # --- baseline accepts a startup-phase report --------------------------
+    $out8 = Join-Path $root 'out8'
+    $run8 = Invoke-Bench -Arguments @{
+        RuntimeDir = $runtime
+        GameDir    = $game
+        Profile    = 'series-x'
+        Seconds    = 5
+        OutDir     = $out8
+        Label      = 'baseline-startup'
+        Baseline   = $report5Path
+        DryRun     = $true
+    }
+    Check 'startup-phase baseline exits 0' ($run8.code -eq 0) $run8.output
+    $report8Path = Get-ReportPath $out8
+    $report8 = [System.IO.File]::ReadAllText($report8Path) | ConvertFrom-Json
+    Check 'baseline parsing keeps new phase fields' ($report8.baseline.schema_version -eq 1)
+    Check 'baseline wall delta uses the startup report' ([math]::Abs([double]$report8.baseline.deltas.wall_seconds.delta + 42.5) -lt 0.001)
 
     # --- cold cache --------------------------------------------------------
     $out4 = Join-Path $root 'out4'
