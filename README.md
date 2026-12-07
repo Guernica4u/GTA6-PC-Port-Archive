@@ -232,6 +232,7 @@ Useful `-More` overrides:
 | `VICTORY_OUTPUT = '2560x1440'` | Custom output resolution (or `'native'`; Series S caps at `1920x1080`) |
 | `VICTORY_ULTRAWIDE = '1'` | Force the Hor+ ultrawide aspect-ratio patch (auto-enabled for non-16:9 outputs) |
 | `VICTORY_THIN_SPLIT = '1'` | Opt-in parallel splitting of large command lists across translating threads (~40–50% faster thin translation) |
+| `VICTORY_DECODE_SLOTS_LAZY = '1'` | Opt-in: grow the shader decoder's reachability index only as control flow reaches instructions, not one entry per input word; unreachable trailing data costs nothing and the emitted DXIL is identical |
 | `VICTORY_PIPELINE_WORKERS = 'high'` | Host pipeline compile workers: `low`, `medium`, `high`, `max`/`full`, or 1–64 (default: two thirds of the logical processors, 2–16, capped by installed RAM) |
 | `VICTORY_BCPACK_FAST_BC7 = '1'` | Opt-in BMI2/SSE2 packed BC7 texture decoder (fast on Zen 3+ / Intel Haswell+) |
 | `VICTORY_COPY_FILTER = '1'` | Opt-in: skip writing whole 256-byte blocks of a title-to-PC copy whose contents match what was last copied there; `'check'` also reads every skipped block back and verifies it (diagnostic) |

@@ -80,6 +80,38 @@ pub fn decode(code: &[u8]) -> Result<Vec<Instruction>, ShaderError> {
     if !code.len().is_multiple_of(4) {
         return Err(isa(code.len(), "code size is not a multiple of 4"));
     }
+    if grown_slots() {
+        decode_grown_slots(code)
+    } else {
+        decode_indexed(code)
+    }
+}
+
+/// `VICTORY_DECODE_SLOTS_LAZY=1`: the decode index (word offset to position in
+/// the instruction list) is grown only as control flow reaches new offsets,
+/// instead of reserving one entry per input word up front (larp #2088). The
+/// input can carry padding or another payload after the program's end, which
+/// the old index paid for word by word. Bounded: a far jump still fills every
+/// slot up to its target, and growth may reserve extra capacity. Off by
+/// default; the emitted modules are identical either way.
+pub(crate) fn grown_slots() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_GROWN_SLOTS.with(std::cell::Cell::get) {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_DECODE_SLOTS_LAZY").is_some_and(|v| v == "1");
+        if on {
+            eprintln!("victory-shader: decode slots grow on reach (VICTORY_DECODE_SLOTS_LAZY=1)");
+        }
+        on
+    })
+}
+
+/// The default decode: a `BTreeMap` from offset, which keeps only reached
+/// instructions but pays a node allocation for each of them.
+fn decode_indexed(code: &[u8]) -> Result<Vec<Instruction>, ShaderError> {
     let mut found = BTreeMap::new();
     let mut pending = vec![0usize];
     while let Some(mut offset) = pending.pop() {
@@ -101,7 +133,66 @@ pub fn decode(code: &[u8]) -> Result<Vec<Instruction>, ShaderError> {
             }
         }
     }
-    let list: Vec<Instruction> = found.into_values().collect();
+    finish(found.into_values().collect())
+}
+
+/// [`decode`] with [`grown_slots`]: a flat word index against the list, its
+/// initialized length grown up to each reachable offset. A slot is only
+/// written where control flow reaches the instruction that fills it.
+fn decode_grown_slots(code: &[u8]) -> Result<Vec<Instruction>, ShaderError> {
+    let words = code.len() / 4;
+    let mut slot: Vec<u32> = Vec::with_capacity(words.min(8192));
+    let mut list: Vec<Instruction> = Vec::with_capacity((words / 2).min(4096));
+    #[cfg(test)]
+    let mut writes = 0usize;
+    let mut pending = vec![0usize];
+    while let Some(mut offset) = pending.pop() {
+        while slot.get(offset / 4).is_none_or(|&id| id == u32::MAX) {
+            let inst = instruction(code, offset)?;
+            let next = offset + 4 * inst.words.len();
+            let flow = control(&inst, code.len(), |at| {
+                let end = at.div_ceil(4).min(slot.len());
+                (0..end)
+                    .rev()
+                    .find_map(|idx| (slot[idx] != u32::MAX).then(|| &list[slot[idx] as usize]))
+            })?;
+            let index = offset / 4;
+            #[cfg(test)]
+            {
+                writes += 1;
+            }
+            if index == slot.len() {
+                slot.push(list.len() as u32);
+            } else {
+                if index > slot.len() {
+                    // A jump grows the index through its target in one reservation.
+                    slot.resize(index + 1, u32::MAX);
+                }
+                slot[index] = list.len() as u32;
+            }
+            list.push(inst);
+            match flow {
+                Flow::Next => offset = next,
+                Flow::Stop => break,
+                Flow::Jump(target) => offset = target,
+                Flow::Branch(target) => {
+                    pending.push(target);
+                    offset = next;
+                }
+            }
+        }
+    }
+    #[cfg(test)]
+    {
+        SLOT_WRITES.set(writes);
+        SLOT_LEN.set(slot.len());
+    }
+    list.sort_unstable_by_key(|i| i.offset);
+    finish(list)
+}
+
+/// The checks both decode indices share: instructions may not overlap.
+fn finish(list: Vec<Instruction>) -> Result<Vec<Instruction>, ShaderError> {
     if let Some(w) = list
         .windows(2)
         .find(|w| w[0].offset + 4 * w[0].words.len() > w[1].offset)
@@ -109,6 +200,26 @@ pub fn decode(code: &[u8]) -> Result<Vec<Instruction>, ShaderError> {
         return Err(isa(w[1].offset, "a branch lands inside an instruction"));
     }
     Ok(list)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Forces [`grown_slots`] for one thread (`Some`), or leaves it to
+    /// `VICTORY_DECODE_SLOTS_LAZY` (`None`): tests drive both states without
+    /// racing on the process environment.
+    static TEST_GROWN_SLOTS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// Slots [`decode_grown_slots`] wrote on this thread, its last call.
+    static SLOT_WRITES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Initialized length of its slot index, its last call.
+    static SLOT_LEN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_grown_slots<T>(on: bool, f: impl FnOnce() -> T) -> T {
+    let previous = TEST_GROWN_SLOTS.replace(Some(on));
+    let out = f();
+    TEST_GROWN_SLOTS.set(previous);
+    out
 }
 
 /// Where execution goes after an instruction.
@@ -379,11 +490,90 @@ mod tests {
     }
 
     fn summary(code: &[u32]) -> Vec<(usize, usize, &'static str)> {
-        decode(&bytes(code))
-            .unwrap()
+        let code = bytes(code);
+        let eager = decode_indexed(&code).unwrap();
+        let lazy = with_grown_slots(true, || decode(&code)).unwrap();
+        assert_eq!(lazy, eager, "the grown slot index decodes as the map");
+        eager
             .iter()
             .map(|i| (i.offset, i.words.len(), i.name().unwrap_or("?")))
             .collect()
+    }
+
+    /// The same program through both decode indices, eager first.
+    fn either(code: &[u32]) -> (Vec<Instruction>, Vec<Instruction>) {
+        let code = bytes(code);
+        (
+            with_grown_slots(false, || decode(&code)).unwrap(),
+            with_grown_slots(true, || decode(&code)).unwrap(),
+        )
+    }
+
+    #[test]
+    fn grown_slots_decode_an_instruction_the_branch_skips_as_before() {
+        // s_cmp_eq_u32 s0, s1; s_cbranch_scc1 over two moves to s_endpgm.
+        // Both arms are reachable, so both decode; the arms control flow does
+        // not take in a run must keep the value the eager index gave them.
+        let code = [
+            0xBF06_0100,
+            0xBF85_0002,
+            0x7E02_0280,
+            0x7E04_0280,
+            S_ENDPGM,
+        ];
+        let (eager, lazy) = either(&code);
+        assert_eq!(lazy, eager, "a skipped instruction keeps its eager decode");
+        assert_eq!(
+            lazy.iter().map(|i| i.offset).collect::<Vec<_>>(),
+            [0, 4, 8, 12, 16]
+        );
+    }
+
+    #[test]
+    fn grown_slots_initialize_a_shared_target_once() {
+        // Two conditional branches to the same s_endpgm: the second arrival
+        // must find the slot filled instead of writing it again.
+        let code = [
+            0xBF06_0100,
+            0xBF85_0003,
+            0xBF06_0100,
+            0xBF84_0001,
+            0x7E02_0280,
+            S_ENDPGM,
+        ];
+        let (eager, lazy) = either(&code);
+        assert_eq!(lazy, eager);
+        assert_eq!(lazy.iter().filter(|i| i.offset == 20).count(), 1);
+        assert_eq!(
+            SLOT_WRITES.with(std::cell::Cell::get),
+            lazy.len(),
+            "each reached instruction fills exactly one slot, the shared target once"
+        );
+    }
+
+    #[test]
+    fn grown_slots_ignore_a_trailing_payload() {
+        // s_branch over a skipped move to s_endpgm, then padding as a real
+        // input may carry: 32 KiB more words do not touch the index.
+        let code = [0xBF82_0001, 0x7E02_0280, S_ENDPGM];
+        let mut bytes = bytes(&code);
+        let (eager, lazy) = either(&code);
+        assert_eq!(lazy, eager);
+        let (writes, len) = (
+            SLOT_WRITES.with(std::cell::Cell::get),
+            SLOT_LEN.with(std::cell::Cell::get),
+        );
+        assert_eq!(lazy.iter().map(|i| i.offset).collect::<Vec<_>>(), [0, 8]);
+        let padding = vec![0xA5u8; 32 * 1024];
+        bytes.extend_from_slice(&padding);
+        assert_eq!(with_grown_slots(true, || decode(&bytes)).unwrap(), lazy);
+        assert_eq!(with_grown_slots(false, || decode(&bytes)).unwrap(), eager);
+        assert_eq!(SLOT_WRITES.with(std::cell::Cell::get), writes);
+        assert_eq!(
+            SLOT_LEN.with(std::cell::Cell::get),
+            len,
+            "the index stops at the program's end, not at the input's"
+        );
     }
 
     #[test]
@@ -526,20 +716,27 @@ mod tests {
 
     #[test]
     fn rejects_bad_code() {
-        assert!(decode(&[0; 3]).is_err(), "size not a multiple of 4");
-        assert!(
-            decode(&bytes(&[sopp(0x02, 100)])).is_err(),
-            "branch out of range"
-        );
-        assert!(
-            decode(&bytes(&[0xBE80_03FF])).is_err(),
-            "literal past the end"
-        );
-        assert!(
-            decode(&bytes(&[0xE400_0000, 0])).is_err(),
-            "unknown encoding"
-        );
-        // s_cbranch_scc0 into the literal of the s_mov_b32 at 4.
-        assert!(decode(&bytes(&[sopp(0x04, 1), 0xBE80_03FF, S_ENDPGM, S_ENDPGM])).is_err());
+        // Both decode indices must refuse the same malformed programs.
+        for lazy in [false, true] {
+            let err = |code: &[u8]| with_grown_slots(lazy, || decode(code)).is_err();
+            assert!(err(&[0; 3]), "size not a multiple of 4 (grown {lazy})");
+            assert!(
+                err(&bytes(&[sopp(0x02, 100)])),
+                "branch out of range (grown {lazy})"
+            );
+            assert!(
+                err(&bytes(&[0xBE80_03FF])),
+                "literal past the end (grown {lazy})"
+            );
+            assert!(
+                err(&bytes(&[0xE400_0000, 0])),
+                "unknown encoding (grown {lazy})"
+            );
+            // s_cbranch_scc0 into the literal of the s_mov_b32 at 4.
+            assert!(
+                err(&bytes(&[sopp(0x04, 1), 0xBE80_03FF, S_ENDPGM, S_ENDPGM])),
+                "branch into an instruction (grown {lazy})"
+            );
+        }
     }
 }

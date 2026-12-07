@@ -2794,3 +2794,97 @@ mod barycentric_tests {
         }
     }
 }
+
+/// `VICTORY_DECODE_SLOTS_LAZY`: the decoder's reachability index grows only as
+/// control flow reaches instructions. A branchy program translates the same
+/// either way, and the default off keeps the module shape it had before.
+#[cfg(test)]
+mod decode_slot_tests {
+    use super::*;
+
+    /// A wave32 compute program with a branch: one arm writes two VGPRs and
+    /// the other (taken here) skips them, so a run's control flow reaches
+    /// only part of the decoded program.
+    fn branchy_compute() -> Result<HostShader, crate::ShaderError> {
+        use crate::native::{ComputeIo, HwStage, NativeProgram, StageIo};
+        let words = [
+            0xBE80_0381u32, // s_mov_b32 s0, 1
+            0xBE81_0381,    // s_mov_b32 s1, 1
+            0xBF06_0100,    // s_cmp_eq_u32 s0, s1 (SCC set)
+            0xBF85_0002,    // s_cbranch_scc1 over both moves to s_endpgm
+            0x7E02_0280,    // v_mov_b32 v1, 0
+            0x7E04_0280,    // v_mov_b32 v2, 0
+            0xBF81_0000,    // s_endpgm
+        ];
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 4,
+            layout: Vec::new(),
+            used: Vec::new(),
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 2 << 1,
+                threads: [1, 1, 1],
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = crate::ir::build(&native.code, native.wave64, native.vgprs)?;
+        let st = crate::structure::structure(&p)?;
+        let res = crate::resource::track(&p, &native.layout, native.stage, Some(&st))?;
+        let io = crate::io::raise(&p, &native)?;
+        let lowered = lower::lower(&lower::Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+        })?;
+        Ok(HostShader {
+            stage: HwStage::Cs,
+            dxil: lowered.dxil,
+            user_data: lowered.user_data,
+            samplers: lowered.samplers,
+            static_samplers: Vec::new(),
+            root_cbvs: lowered.root_cbvs,
+            root_srvs: lowered.root_srvs,
+            root_uavs: lowered.root_uavs,
+            root_indexed_views: Vec::new(),
+            ray_queries: RayQueries::default(),
+        })
+    }
+
+    /// The grown index translates to the same module as the eager one (so
+    /// `TRANSLATOR_VERSION` stays), the default off keeps the old module
+    /// shape, and both states validate.
+    #[test]
+    fn decode_slots_lazy_keeps_the_translated_module() {
+        let lower_with = |lazy| {
+            crate::gfx10::with_grown_slots(lazy, branchy_compute).expect("lower the branchy program")
+        };
+        let eager = lower_with(false);
+        let lazy = lower_with(true);
+        assert_eq!(lazy.dxil, eager.dxil, "the lazy index changes no emitted byte");
+        assert_eq!(lazy.user_data, eager.user_data);
+        if crate::gfx10::grown_slots() {
+            eprintln!("VICTORY_DECODE_SLOTS_LAZY set; the default-shape check skipped");
+        } else {
+            let default = branchy_compute().expect("lower by default");
+            assert_eq!(
+                default.dxil, eager.dxil,
+                "default off keeps the old module shape"
+            );
+        }
+        if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+            for (state, shader) in [("default", eager), ("lazy", lazy)] {
+                v.validate(&mut shader.dxil.clone())
+                    .unwrap_or_else(|e| panic!("{state} state DXIL does not validate: {e}"));
+            }
+        } else {
+            eprintln!("no dxil.dll; DXIL validation skipped");
+        }
+    }
+}
