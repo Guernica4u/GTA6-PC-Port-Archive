@@ -187,6 +187,53 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
     }
 }
 
+// The ordinary cache identity is unchanged. Masked DXIL has its own
+// build fingerprint even for the same guest container.
+fn quad_coverage_build(build: &[u8;32]) -> [u8;32] {
+    blake3::derive_key("victory pixel quad coverage late discard v1", build)
+}
+
+fn multisample_coverage_build(build:&[u8;32])->[u8;32] {
+    blake3::derive_key("victory nonuniform pixel samples output coverage v1",build)
+}
+
+pub(crate) fn host_shader_quad_coverage(container: &[u8], multisample:bool) -> Result<HostShader, String> {
+    let translate = |c: &[u8]| {
+        let run=|| victory_shader::emit::translate(c);
+        let shader=if multisample {victory_shader::emit::with_multisample_quad_coverage(run)}
+            else {victory_shader::emit::with_quad_coverage(run)}.map_err(|e|e.to_string())?;
+        let kind=if multisample {victory_shader::emit::USER_PIXEL_SAMPLES} else {victory_shader::emit::USER_PIXEL_MASK};
+        if !(0..if multisample {2} else {1}).all(|dword| shader.user_data.iter().any(|u| u.root ==
+            victory_shader::RootType::Other(kind) && u.dword==dword)) {
+            return Err("translation lacks quad coverage".to_owned());
+        }
+        Ok(shader)
+    };
+    match CACHE.get() {
+        Some(cache) => {
+            let build=build();
+            let key=if multisample {multisample_coverage_build(&build)} else {quad_coverage_build(&build)};
+            cached(cache,&key,container,translate)
+        },
+        None => translate(container),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn dr19_quad_coverage_cache_identity() {
+    let build = [41u8;32];
+    let mask_build = quad_coverage_build(&build);
+    let container = b"pixel quad coverage identity";
+    assert_ne!(mask_build,build);
+    let sample_build=multisample_coverage_build(&build);
+    assert_ne!(sample_build,mask_build);
+    assert_ne!(sample_build,build);
+    assert_ne!(shader_input(&build,container),shader_input(&mask_build,container));
+    assert_eq!(mask_build,quad_coverage_build(&build));
+    assert_eq!(&shader_input(&mask_build,container)[32..],container);
+}
+
 /// The cache entry's converter: the build and the container in, the
 /// encoded translation out. `ran` tells a miss from a hit.
 struct Translate<'a, F> {
