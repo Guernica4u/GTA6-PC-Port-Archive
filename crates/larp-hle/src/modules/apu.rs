@@ -235,7 +235,6 @@ fn apu_worker(inner: Arc<Inner>) {
         unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
     }
     let mut pcm_scratch = vec![0f32; MAX_FRAMES * 2];
-    let mut prev_written = 0usize;
 
     loop {
         let stream_idx = {
@@ -274,7 +273,7 @@ fn apu_worker(inner: Arc<Inner>) {
             }
         }
 
-        let result = execute_work_item(&inner, slot, stream_idx, &item, &mut pcm_scratch, &mut prev_written);
+        let result = execute_work_item(&inner, slot, stream_idx, &item, &mut pcm_scratch);
         publish_result(&inner, item.ticket, result);
 
         // If this stream has more queued items, re-queue at the back of the
@@ -304,7 +303,6 @@ fn execute_work_item(
     stream: usize,
     item: &WorkItem,
     pcm_scratch: &mut [f32],
-    prev_written: &mut usize,
 ) -> ApuResult {
     let mut result = ApuResult {
         id: item.id,
@@ -357,9 +355,9 @@ fn execute_work_item(
         WorkCmd::Process(ref command) => {
             match &mut *guard {
                 Some(Stream { decoder: Some(d), converter: None, .. }) => {
-                    process(d, inner.options, command, &mut result, pcm_scratch, prev_written);
+                    process(d, inner.options, command, &mut result, pcm_scratch);
                 }
-                Some(s) => s.convert(inner.options, inner.chunk, command, &mut result, pcm_scratch, prev_written),
+                Some(s) => s.convert(inner.options, inner.chunk, command, &mut result, pcm_scratch),
                 None => result.error = INVALID_STREAM,
             }
             #[cfg(feature = "diagnostics")]
@@ -705,7 +703,6 @@ impl Stream {
         command: &Process,
         result: &mut ApuResult,
         pcm_scratch: &mut [f32],
-        prev_written: &mut usize,
     ) {
         let Some(converter) = &mut self.converter else {
             result.error = INVALID_STREAM;
@@ -727,7 +724,6 @@ impl Stream {
                     decoder,
                     bytes,
                     pcm_scratch,
-                    prev_written,
                     command.first_frame,
                     command.frame_count as usize,
                 ) else {
@@ -935,24 +931,12 @@ fn decode_into_scratch<'a>(
     decoder: &mut OpusDecoder,
     packet: &[u8],
     pcm_scratch: &'a mut [f32],
-    prev_written: &mut usize,
     first_frame: u32,
     max_frames: usize,
 ) -> Option<&'a [f32]> {
     let channels = decoder.channels();
     let pcm = &mut pcm_scratch[..MAX_FRAMES * channels];
-    let clear = (*prev_written).min(pcm.len());
-    pcm[..clear].fill(0.0);
-    let decoded = match decoder.decode(packet, MAX_FRAMES, pcm) {
-        Ok(n) => {
-            *prev_written = n * channels;
-            n
-        }
-        Err(_) => {
-            *prev_written = pcm.len();
-            return None;
-        }
-    };
+    let decoded = decoder.decode(packet, MAX_FRAMES, pcm).ok()?;
     let first = (first_frame as usize).min(decoded);
     let count = (decoded - first).min(max_frames);
     Some(&pcm[first * channels..(first + count) * channels])
@@ -966,7 +950,6 @@ fn process(
     command: &Process,
     result: &mut ApuResult,
     pcm_scratch: &mut [f32],
-    prev_written: &mut usize,
 ) {
     let channels = decoder.channels();
     let (input, input_length) = (command.input, command.input_length);
@@ -981,17 +964,17 @@ fn process(
     // SAFETY: the title's packet in its connection memory.
     let packet = unsafe { std::slice::from_raw_parts(input, input_length as usize) };
     let max_frames = (command.frame_count as usize).min(output_length as usize / (4 * channels));
-    let Some(kept) = decode_into_scratch(decoder, packet, pcm_scratch, prev_written, command.first_frame, max_frames) else {
+    let Some(kept) = decode_into_scratch(decoder, packet, pcm_scratch, command.first_frame, max_frames) else {
         result.error = BAD_PACKET;
         return;
     };
     let frames = kept.len() / channels;
     let bytes = kept.len() * 4;
     if bytes > 0 {
+        // SAFETY: `output` is non-null and holds at least `bytes <= output_length` bytes;
+        // writing raw bytes avoids requiring 4-byte alignment on the title's `*mut u8`.
+        let out = unsafe { std::slice::from_raw_parts_mut(output, bytes) };
         if options & DEINTERLEAVED_OUTPUT != 0 && channels == 2 {
-            // SAFETY: `output` is non-null and holds at least `bytes <= output_length` bytes;
-            // writing raw bytes avoids requiring 4-byte alignment on the title's `*mut u8`.
-            let out = unsafe { std::slice::from_raw_parts_mut(output, bytes) };
             let (left, right) = out.split_at_mut(frames * 4);
             let (left, _) = left.as_chunks_mut::<4>();
             let (right, _) = right.as_chunks_mut::<4>();
@@ -1000,18 +983,8 @@ fn process(
                 right[i] = frame[1].to_le_bytes();
             }
         } else {
-            // SAFETY: on little-endian hosts, `kept` bytes match IEEE-754 LE f32
-            // layout; `copy_nonoverlapping` accepts unaligned `output`.
-            #[cfg(target_endian = "little")]
-            unsafe {
-                std::ptr::copy_nonoverlapping(kept.as_ptr().cast::<u8>(), output, bytes);
-            }
-            #[cfg(not(target_endian = "little"))]
-            {
-                let out = unsafe { std::slice::from_raw_parts_mut(output, bytes) };
-                for (dst, &sample) in out.as_chunks_mut::<4>().0.iter_mut().zip(kept) {
-                    *dst = sample.to_le_bytes();
-                }
+            for (dst, &sample) in out.as_chunks_mut::<4>().0.iter_mut().zip(kept) {
+                *dst = sample.to_le_bytes();
             }
         }
     }
@@ -1076,6 +1049,24 @@ mod tests {
             options: 0,
             context: 0x1234,
         }
+    }
+
+    fn opus_tone_packet() -> ([u8; 1500], usize) {
+        // A 20 ms stereo packet with distinct tones in the two channels.
+        let tone: Vec<f32> = (0..960 * 2)
+            .map(|i| {
+                let phase = (i / 2) as f32 * std::f32::consts::TAU / 48_000.0;
+                if i % 2 == 0 {
+                    (phase * 440.0).sin() * 0.5
+                } else {
+                    (phase * 880.0).sin() * 0.25
+                }
+            })
+            .collect();
+        let mut encoder = OpusEncoder::new(48_000, 2, Application::Audio).unwrap();
+        let mut packet = [0u8; 1500];
+        let n = encoder.encode(&tone, 960, &mut packet).unwrap();
+        (packet, n)
     }
 
     #[test]
@@ -1285,13 +1276,7 @@ mod tests {
             S_OK
         );
 
-        // A 20 ms stereo packet of a 440 Hz tone.
-        let tone: Vec<f32> = (0..960 * 2)
-            .map(|i| ((i / 2) as f32 * 440.0 * std::f32::consts::TAU / 48_000.0).sin() * 0.5)
-            .collect();
-        let mut encoder = OpusEncoder::new(48_000, 2, Application::Audio).unwrap();
-        let mut packet = [0u8; 1500];
-        let n = encoder.encode(&tone, 960, &mut packet).unwrap();
+        let (packet, n) = opus_tone_packet();
         // SAFETY: inside the connection memory.
         unsafe { std::ptr::copy_nonoverlapping(packet.as_ptr(), base, n) };
         let process = Process {
@@ -1358,19 +1343,7 @@ mod tests {
 
     #[test]
     fn decodes_into_unaligned_output_interleaved_and_deinterleaved() {
-        let tone: Vec<f32> = (0..960 * 2)
-            .map(|i| {
-                let phase = (i / 2) as f32 * std::f32::consts::TAU / 48_000.0;
-                if i % 2 == 0 {
-                    (phase * 440.0).sin() * 0.5
-                } else {
-                    (phase * 880.0).sin() * 0.25
-                }
-            })
-            .collect();
-        let mut encoder = OpusEncoder::new(48_000, 2, Application::Audio).unwrap();
-        let mut packet = [0u8; 1500];
-        let n = encoder.encode(&tone, 960, &mut packet).unwrap();
+        let (packet, n) = opus_tone_packet();
 
         for (options, deinterleaved) in [(0u32, false), (DEINTERLEAVED_OUTPUT, true)] {
             let input = ConnectInput {
@@ -1473,12 +1446,7 @@ mod tests {
 
     #[test]
     fn parallel_multi_stream_decode_preserves_order_and_output() {
-        let tone: Vec<f32> = (0..960 * 2)
-            .map(|i| ((i / 2) as f32 * 440.0 * std::f32::consts::TAU / 48_000.0).sin() * 0.5)
-            .collect();
-        let mut encoder = OpusEncoder::new(48_000, 2, Application::Audio).unwrap();
-        let mut packet = [0u8; 1500];
-        let n = encoder.encode(&tone, 960, &mut packet).unwrap();
+        let (packet, n) = opus_tone_packet();
 
         const STREAMS: usize = 32;
         const OUT_STRIDE: usize = 960 * 8;
@@ -1548,12 +1516,7 @@ mod tests {
 
     #[test]
     fn disconnect_drains_queued_commands_before_exiting() {
-        let tone: Vec<f32> = (0..960 * 2)
-            .map(|i| ((i / 2) as f32 * 440.0 * std::f32::consts::TAU / 48_000.0).sin() * 0.5)
-            .collect();
-        let mut encoder = OpusEncoder::new(48_000, 2, Application::Audio).unwrap();
-        let mut packet = [0u8; 1500];
-        let n = encoder.encode(&tone, 960, &mut packet).unwrap();
+        let (packet, n) = opus_tone_packet();
 
         const STREAMS: usize = 16;
         const PROCS_PER_STREAM: usize = 3;
@@ -1717,19 +1680,19 @@ mod tests {
         let n = encoder.encode(&tone, 960, &mut packet).unwrap();
 
         let mut decoder = OpusDecoder::new(48_000, 1).unwrap();
-        let mut scratch = vec![0.0; MAX_FRAMES * 2];
-        let mut prev_written = 0;
-        let first_len = decode_into_scratch(&mut decoder, &packet[..n], &mut scratch, &mut prev_written, 0, 960)
-            .expect("first decode")
-            .len();
-        assert_eq!(first_len, 960);
+        let mut scratch = vec![f32::NAN; MAX_FRAMES * 2];
+        let first = decode_into_scratch(&mut decoder, &packet[..n], &mut scratch, 0, 960)
+            .expect("first decode");
+        assert_eq!(first.len(), 960);
+        assert!(first.iter().all(|sample| sample.is_finite()));
         let cap = scratch.capacity();
         let ptr = scratch.as_ptr();
         assert!(cap >= MAX_FRAMES);
 
-        let second = decode_into_scratch(&mut decoder, &packet[..n], &mut scratch, &mut prev_written, 10, 100)
+        let second = decode_into_scratch(&mut decoder, &packet[..n], &mut scratch, 10, 100)
             .expect("second decode");
         assert_eq!(second.len(), 100);
+        assert!(second.iter().all(|sample| sample.is_finite()));
         assert_eq!(scratch.capacity(), cap);
         assert_eq!(scratch.as_ptr(), ptr, "scratch buffer should be reused in place");
     }

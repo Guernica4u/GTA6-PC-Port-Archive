@@ -473,17 +473,21 @@ fn dsp_worker(pool: Arc<DspPool>) {
             }
         }
 
-        // SAFETY: `stream.status` stays allocated until `StreamInner::drop`,
-        // which only runs after `XDspDeactivate` waits for `idle_cv`.
-        // The release fence ensures output samples are visible before `completed`.
-        unsafe {
-            std::ptr::write_volatile(&mut (*stream.status).result, S_OK);
-            fence(Ordering::Release);
-            std::ptr::write_volatile(&mut (*stream.status).completed, job.ticket);
-        }
-
         let requeue = {
             let mut st = stream.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(input) = job.input {
+                st.free_inputs.push(input);
+            }
+            // Recycle the input before publishing completion so the next block
+            // can reuse it as soon as the title observes the completed ticket.
+            // SAFETY: `stream.status` stays allocated until `StreamInner::drop`,
+            // which only runs after `XDspDeactivate` waits for `idle_cv`.
+            // The release fence ensures output samples are visible before `completed`.
+            unsafe {
+                std::ptr::write_volatile(&mut (*stream.status).result, S_OK);
+                fence(Ordering::Release);
+                std::ptr::write_volatile(&mut (*stream.status).completed, job.ticket);
+            }
             if st.pending.is_empty() {
                 st.running = false;
                 stream.idle_cv.notify_all();
@@ -537,6 +541,7 @@ struct DspJob {
 
 struct StreamQueueState {
     pending: VecDeque<DspJob>,
+    free_inputs: Vec<Box<[f32; BLOCK_SIZE]>>,
     running: bool,
 }
 
@@ -702,6 +707,7 @@ pub extern "system" fn XDspActivate(
         convolution: Mutex::new(convolution),
         state: Mutex::new(StreamQueueState {
             pending: VecDeque::new(),
+            free_inputs: Vec::new(),
             running: false,
         }),
         idle_cv: Condvar::new(),
@@ -771,20 +777,22 @@ pub extern "system" fn XDspSubmitCommand(
         stream.has_convolution && stream.has_workers && !command.output.is_null() && !command.input.is_null();
 
     if use_async_conv {
-        let mut input_copy = Box::new([0.0f32; BLOCK_SIZE]);
         // SAFETY: mono 1024-sample convolution stream; title provides one `BLOCK_SIZE` block.
         let src = unsafe { std::slice::from_raw_parts(command.input, BLOCK_SIZE) };
-        input_copy.copy_from_slice(src);
-        let job = DspJob {
-            ticket: next,
-            gains: command.gains,
-            input: Some(input_copy),
-            output: command.output as usize,
-            silence_samples: 0,
-        };
         let need_sched = {
             let mut st = stream.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-            st.pending.push_back(job);
+            let mut input_copy = st
+                .free_inputs
+                .pop()
+                .unwrap_or_else(|| Box::new([0.0; BLOCK_SIZE]));
+            input_copy.copy_from_slice(src);
+            st.pending.push_back(DspJob {
+                ticket: next,
+                gains: command.gains,
+                input: Some(input_copy),
+                output: command.output as usize,
+                silence_samples: 0,
+            });
             if !st.running {
                 st.running = true;
                 true
@@ -1058,14 +1066,20 @@ mod tests {
         let mut stream = std::ptr::null_mut();
         assert_eq!(XDspActivate(dsp, &desc, &mut status_ptr, &mut stream), S_OK);
 
+        // SAFETY: the stream remains live until deactivation below.
+        let inner = unsafe { Arc::clone(&(*stream).inner) };
+        let input_copy = Box::new([f32::NAN; BLOCK_SIZE]);
+        let input_copy_ptr = input_copy.as_ptr();
+        inner.state.lock().unwrap().free_inputs.push(input_copy);
+
         let mut input = vec![0.0f32; BLOCK_SIZE];
-        for (i, s) in input.iter_mut().enumerate() {
-            *s = ((i as f32) * 0.13).sin() * 0.5;
-        }
         let mut out_async = vec![0.0f32; BLOCK_SIZE];
         let mut out_sync = vec![0.0f32; BLOCK_SIZE];
 
         for block in 1u32..=5 {
+            for (i, s) in input.iter_mut().enumerate() {
+                *s = ((i as f32) * 0.13 + block as f32).sin() * 0.5;
+            }
             let gains = [0.25 * block as f32, 0.25 * (block + 1) as f32];
             ref_conv.process(&input, &mut out_sync, gains);
             let cmd = Command {
@@ -1100,6 +1114,9 @@ mod tests {
                     out_sync[i]
                 );
             }
+            let st = inner.state.lock().unwrap();
+            assert_eq!(st.free_inputs.len(), 1);
+            assert_eq!(st.free_inputs[0].as_ptr(), input_copy_ptr);
         }
 
         assert_eq!(XDspDeactivate(stream), S_OK);
