@@ -51,6 +51,8 @@ pub(super) enum Item {
     Heap,
     /// One of `super::extra::STARTS`.
     Start(usize),
+    /// Opens the keyboard and mouse binding editor.
+    KeyBindings,
     /// Writes every F10 setting to a shareable `.ini` (`super::share`).
     Export,
     /// Reads such a file, chosen in a dialog, and applies it.
@@ -87,7 +89,10 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
     (
         "look.tab.controls",
         &[
-            ("look.section.mouse", &["+sensitivity", "+invert_y", "+wheel_invert"]),
+            (
+                "look.section.mouse",
+                &["*key_bindings", "+sensitivity", "+invert_y", "+wheel_invert"],
+            ),
             ("look.section.camera", &["first_person", "+vehicle_auto_center"]),
             ("look.section.vehicle", &["*keyboard_driving"]),
             ("look.section.pad", &["+controls", "+prompts", "+ds_triggers"]),
@@ -176,6 +181,9 @@ fn tabs(s: &State) -> Vec<Tab> {
                             }
                             if k == "*restart" {
                                 return Some(Item::Restart);
+                            }
+                            if k == "*key_bindings" {
+                                return Some(Item::KeyBindings);
                             }
                             if k == "*export" {
                                 return Some(Item::Export);
@@ -284,7 +292,7 @@ fn set_to(s: &mut State, item: Item, to: usize) {
             }
         }
         Item::KeyboardDriving => menu::set_keyboard_driving(s, to != 0),
-        Item::Restart | Item::Export | Item::Import => {}
+        Item::KeyBindings | Item::Restart | Item::Export | Item::Import => {}
     }
 }
 
@@ -351,6 +359,11 @@ pub(super) fn act_on(s: &mut State, act: u32) {
     } else if act & (LEFT | RIGHT | CONFIRM | RESET) != 0 {
         let back = act & LEFT != 0;
         match list.get(at) {
+            Some(Item::KeyBindings) => {
+                if act & CONFIRM != 0 {
+                    menu::open_key_bindings(s);
+                }
+            }
             Some(Item::Export) => {
                 if act & CONFIRM != 0 {
                     s.menu.note = Some(super::share::export(s));
@@ -569,6 +582,14 @@ fn view(s: &State) -> View {
                     dim: false,
                     pending: false,
                 },
+                Item::KeyBindings => Line::Row {
+                    label: t("look.bindings.label").to_owned(),
+                    value: t("look.bindings.open").to_owned(),
+                    values: Vec::new(),
+                    control: Control::Choice,
+                    dim: false,
+                    pending: false,
+                },
                 Item::Export => Line::Row {
                     label: t("look.share.export.label").to_owned(),
                     value: t("look.share.export.value").to_owned(),
@@ -709,6 +730,12 @@ fn view(s: &State) -> View {
             larp_core::i18n::format("look.share.export.about", &[&super::share::FILE_NAME]),
             Vec::new(),
             vec![t("look.share.effect").to_owned()],
+        ),
+        Some(Item::KeyBindings) => (
+            t("look.bindings.label").to_owned(),
+            t("look.bindings.about").to_owned(),
+            Vec::new(),
+            Vec::new(),
         ),
         Some(Item::Import) => (
             t("look.share.import.label").to_owned(),

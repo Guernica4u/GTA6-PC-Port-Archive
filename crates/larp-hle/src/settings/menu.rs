@@ -114,6 +114,8 @@ pub(super) struct Menu {
     edit: Option<usize>,
     /// While waiting for the user to press a key to rebind.
     rebind: Option<Rebind>,
+    /// The binding editor opened from the new look's Controls tab.
+    key_bindings_open: bool,
     /// Ignore navigation keys until all keys are released after a rebind finishes.
     rebind_swallow: bool,
     /// After the import's file dialog closed: the menu and the title get no
@@ -458,6 +460,7 @@ pub(super) fn close(s: &mut State) {
     super::set_menu_open(false);
     s.menu.edit = None;
     s.menu.rebind = None;
+    s.menu.key_bindings_open = false;
     s.menu.rebind_swallow = false;
     s.menu.dialog_release = None;
     mouse::set_capturing_rebind(false);
@@ -467,8 +470,17 @@ pub(super) fn close(s: &mut State) {
     overlay::hide();
 }
 
+pub(super) fn open_key_bindings(s: &mut State) {
+    s.menu.key_bindings_open = true;
+    keep_cursor_in_view(s);
+}
+
 fn keep_cursor_in_view(s: &mut State) {
-    let page = s.menu.page;
+    let page = if s.menu.key_bindings_open {
+        TAB_CONTROLS
+    } else {
+        s.menu.page
+    };
     let at = s.menu.cursor[page];
     let top = &mut s.menu.top[page];
     if at < *top {
@@ -479,6 +491,10 @@ fn keep_cursor_in_view(s: &mut State) {
 }
 
 fn act_on(s: &mut State, act: u32) {
+    if s.menu.key_bindings_open {
+        act_on_controls(s, act);
+        return;
+    }
     if !classic(s) {
         super::look::act_on(s, act);
         return;
@@ -753,9 +769,9 @@ fn act_on_controls(s: &mut State, act: u32) {
         s.menu.cursor[TAB_CONTROLS] = (at + rows.len() - 1) % rows.len();
     } else if act & DOWN != 0 {
         s.menu.cursor[TAB_CONTROLS] = (at + 1) % rows.len();
-    } else if act & (LEFT | PREV_PAGE) != 0 {
+    } else if !s.menu.key_bindings_open && act & (LEFT | PREV_PAGE) != 0 {
         s.menu.page = (TAB_CONTROLS + PAGE_COUNT - 1) % PAGE_COUNT;
-    } else if act & (RIGHT | NEXT_PAGE) != 0 {
+    } else if !s.menu.key_bindings_open && act & (RIGHT | NEXT_PAGE) != 0 {
         s.menu.page = (TAB_CONTROLS + 1) % PAGE_COUNT;
     } else if act & CONFIRM != 0 {
         match cur {
@@ -779,7 +795,11 @@ fn act_on_controls(s: &mut State, act: u32) {
             }
         }
     } else if act & BACK != 0 {
-        close(s);
+        if s.menu.key_bindings_open {
+            s.menu.key_bindings_open = false;
+        } else {
+            close(s);
+        }
         return;
     }
     keep_cursor_in_view(s);
@@ -1016,12 +1036,19 @@ fn control_row_info(item: ControlRow) -> (&'static str, String, &'static str, &'
     }
 }
 
-fn show_controls(s: &State) {
+fn controls_panel(s: &State) -> Panel {
     let list = control_rows();
     let at = s.menu.cursor[TAB_CONTROLS].min(list.len().saturating_sub(1));
     let top = s.menu.top[TAB_CONTROLS];
     let mut rows = Vec::new();
-    rows.push(title_row(TAB_CONTROLS));
+    rows.push(if s.menu.key_bindings_open {
+        row(
+            Band::Title,
+            vec![span(1, larp_core::i18n::text("look.bindings.label"), Tone::Heading)],
+        )
+    } else {
+        title_row(TAB_CONTROLS)
+    });
     rows.push(row(
         Band::Plain,
         vec![
@@ -1136,19 +1163,25 @@ fn show_controls(s: &State) {
         "Press new key/Mouse3-5   Esc cancel   Delete clear"
     } else if s.menu.edit.is_some() {
         "Left/Right choose   A/Enter set   B/Esc cancel"
+    } else if s.menu.key_bindings_open {
+        larp_core::i18n::text("look.bindings.hints")
     } else {
         "Up/Down move  Left/Right tab  Enter edit/rebind  Esc close  F10 hide"
     };
     rows.push(row(Band::Plain, vec![span(1, hints, Tone::Dim)]));
-    overlay::show(Panel {
+    Panel {
         columns: COLUMNS,
         rows,
-    });
+    }
 }
 
 /// The menu as it stands, shown from the next present: the new look, or
 /// the classic panel if it is chosen or the new look cannot be painted.
 fn show(s: &State) {
+    if s.menu.key_bindings_open {
+        overlay::show(controls_panel(s));
+        return;
+    }
     if !classic(s) && super::look::show(s) {
         return;
     }
@@ -1159,7 +1192,7 @@ fn show(s: &State) {
 fn show_classic(s: &State) {
     let page = s.menu.page;
     if page == TAB_CONTROLS {
-        show_controls(s);
+        overlay::show(controls_panel(s));
         return;
     }
     let list = on_page(s, page);
@@ -1312,8 +1345,54 @@ fn show_classic(s: &State) {
 }
 
 #[cfg(test)]
-mod release_tests {
+mod tests {
     use super::*;
+
+    #[test]
+    fn new_look_key_bindings_returns_to_the_same_selection() {
+        let mut s = State {
+            path: std::path::PathBuf::new(),
+            file: file::File::parse(""),
+            opts: Vec::new(),
+            menu: Menu {
+                open: true,
+                page: TAB_UNTESTED,
+                values: Some([("style".to_owned(), "new".to_owned())].into()),
+                ..Menu::default()
+            },
+            manager: None,
+            live: false,
+            applied: false,
+        };
+
+        act_on(&mut s, NEXT_PAGE);
+        act_on(&mut s, RIGHT);
+        assert!(!s.menu.key_bindings_open);
+        act_on(&mut s, CONFIRM);
+        assert!(s.menu.key_bindings_open);
+
+        act_on(&mut s, NEXT_PAGE);
+        act_on(&mut s, LEFT);
+        assert_eq!(s.menu.page, TAB_UNTESTED);
+        assert!(s.menu.key_bindings_open);
+        act_on(&mut s, DOWN);
+        act_on(&mut s, DOWN);
+        assert_eq!(s.menu.cursor[TAB_CONTROLS], 2);
+        act_on(&mut s, CONFIRM);
+        assert!(s.menu.edit.is_some());
+
+        act_on(&mut s, BACK);
+        assert!(s.menu.edit.is_none());
+        assert!(s.menu.key_bindings_open);
+        act_on(&mut s, BACK);
+        assert!(!s.menu.key_bindings_open);
+        assert!(s.menu.open);
+        assert!(!classic(&s));
+
+        act_on(&mut s, CONFIRM);
+        assert!(s.menu.key_bindings_open);
+        assert_eq!(s.menu.cursor[TAB_CONTROLS], 2);
+    }
 
     #[test]
     fn keys_still_down_after_the_dialog_keep_the_menu_waiting() {
