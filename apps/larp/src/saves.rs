@@ -8,7 +8,7 @@
 
 use std::collections::BTreeSet;
 use std::fs::{self, File};
-use std::io::{BufReader, Read};
+use std::io::{self, BufReader, Read};
 use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -866,6 +866,14 @@ fn fresh_path(path: PathBuf) -> PathBuf {
 /// Archives `root` (or its parent's `7952987A`) to `out`. `out` must be
 /// outside every larp source tree and must not exist yet.
 pub fn backup_at(root: &Path, out: &Path) -> Result<BackupReport> {
+    backup_at_with_hook(root, out, None)
+}
+
+fn backup_at_with_hook<'a>(
+    root: &Path,
+    out: &Path,
+    mut hook: Option<Box<dyn FnMut() + 'a>>,
+) -> Result<BackupReport> {
     let root = resolve_root(root);
     let saves = root.join("saves");
     let storage = root.join("storage");
@@ -884,8 +892,8 @@ pub fn backup_at(root: &Path, out: &Path) -> Result<BackupReport> {
     larp_core::ensure_outside_repo(out)
         .with_context(|| format!("refusing to write {}", out.display()))?;
 
-    let canonical_root = fs::canonicalize(&root)
-        .with_context(|| format!("resolving {}", root.display()))?;
+    let canonical_root =
+        fs::canonicalize(&root).with_context(|| format!("resolving {}", root.display()))?;
     for dir in [&saves, &storage] {
         let canonical =
             fs::canonicalize(dir).with_context(|| format!("resolving {}", dir.display()))?;
@@ -903,63 +911,143 @@ pub fn backup_at(root: &Path, out: &Path) -> Result<BackupReport> {
     files_under(&storage, &canonical_root, &mut files)?;
     files.sort_by(|a, b| a.1.cmp(&b.1));
 
-    let mut entries: Vec<ziplogs::ZipEntry<'_>> = Vec::with_capacity(files.len() + 1);
-    let mut manifest = String::from("# larp saves backup manifest v1\n# blake3\tsize\tpath\n");
-    let mut bytes = 0u64;
-    for (path, name) in &files {
-        let (size, crc, hash) = digest_file(path)?;
-        bytes += size;
-        manifest.push_str(&format!("{hash}\t{size}\t{name}\n"));
-        entries.push(ziplogs::ZipEntry {
-            name: name.clone(),
-            crc,
-            size,
-            data: ziplogs::ZipData::File(path),
-        });
-    }
-    let manifest_bytes = manifest.into_bytes();
-    let manifest_hash = blake3::hash(&manifest_bytes).to_hex().to_string();
-    entries.push(ziplogs::ZipEntry {
-        name: MANIFEST_ENTRY.to_owned(),
-        crc: ziplogs::crc32(&manifest_bytes),
-        size: manifest_bytes.len() as u64,
-        data: ziplogs::ZipData::Bytes(&manifest_bytes),
-    });
-
     if let Some(parent) = out.parent() {
         fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
     }
-    ziplogs::write_zip_stream(out, &entries)?;
 
-    Ok(BackupReport {
-        path: out.to_path_buf(),
-        root,
-        files: files.len(),
-        bytes,
-        manifest_hash,
+    match write_archive(out, &files, &mut hook) {
+        Ok((bytes, manifest_hash)) => Ok(BackupReport {
+            path: out.to_path_buf(),
+            root,
+            files: files.len(),
+            bytes,
+            manifest_hash,
+        }),
+        Err(error) => {
+            // A backup that changed under us is not a verified snapshot.
+            if !is_already_exists(&error) {
+                let _ = fs::remove_file(out);
+            }
+            Err(error)
+        }
+    }
+}
+
+fn is_already_exists(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<io::Error>()
+            .is_some_and(|error| error.kind() == io::ErrorKind::AlreadyExists)
     })
 }
 
-/// Size, CRC-32 and BLAKE3 of one file, read in bounded chunks.
-fn digest_file(path: &Path) -> Result<(u64, u32, String)> {
-    let file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
-    let mut reader = BufReader::new(file);
-    let mut crc = ziplogs::Crc32::new();
-    let mut hasher = blake3::Hasher::new();
-    let mut buffer = [0u8; 64 * 1024];
-    let mut size = 0u64;
-    loop {
-        let n = reader
-            .read(&mut buffer)
+/// Streams every source file once, hashes exactly the bytes written, and
+/// builds the manifest from those measurements.
+fn write_archive<'a>(
+    out: &Path,
+    files: &[(PathBuf, String)],
+    hook: &mut Option<Box<dyn FnMut() + 'a>>,
+) -> Result<(u64, String)> {
+    let mut zip = ziplogs::ZipWriter::create(out)?;
+    let mut manifest = String::from("# larp saves backup manifest v1\n# blake3\tsize\tcrc\tpath\n");
+    let mut bytes = 0u64;
+    const MUTATE_AFTER: u64 = 64 * 1024;
+
+    for (path, name) in files {
+        let file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
+        let before = file
+            .metadata()
             .with_context(|| format!("reading {}", path.display()))?;
-        if n == 0 {
-            break;
+        let file_hook = if before.len() >= MUTATE_AFTER {
+            hook.take()
+        } else {
+            None
+        };
+        let mut reader = DigestReader::new(BufReader::new(file), file_hook, MUTATE_AFTER);
+        let digest = zip
+            .add_reader(name, &mut reader)
+            .with_context(|| format!("archiving {}", path.display()))?;
+        let after = reader
+            .metadata()
+            .with_context(|| format!("reading {}", path.display()))?;
+        let changed = digest.size != before.len()
+            || after.len() != before.len()
+            || match (before.modified().ok(), after.modified().ok()) {
+                (Some(before), Some(after)) => before != after,
+                _ => false,
+            };
+        if changed {
+            bail!(
+                "{} changed while it was being backed up; the archive was removed",
+                path.display()
+            );
         }
-        size += n as u64;
-        crc.update(&buffer[..n]);
-        hasher.update(&buffer[..n]);
+        let hash = reader.finish();
+        bytes += digest.size;
+        manifest.push_str(&format!(
+            "{hash}\t{}\t{:08x}\t{name}\n",
+            digest.size, digest.crc
+        ));
     }
-    Ok((size, crc.finish(), hasher.finalize().to_hex().to_string()))
+
+    let manifest_bytes = manifest.into_bytes();
+    let manifest_hash = blake3::hash(&manifest_bytes).to_hex().to_string();
+    zip.add_bytes(MANIFEST_ENTRY, &manifest_bytes)?;
+    zip.finish()?;
+    Ok((bytes, manifest_hash))
+}
+
+/// A reader that hashes and optionally mutates the source partway through,
+/// so tests can prove a changed file aborts the backup.
+struct DigestReader<'a> {
+    inner: BufReader<File>,
+    hasher: blake3::Hasher,
+    hook: Option<Box<dyn FnMut() + 'a>>,
+    mutate_after: u64,
+    read: u64,
+    fired: bool,
+}
+
+impl<'a> DigestReader<'a> {
+    fn new(
+        inner: BufReader<File>,
+        hook: Option<Box<dyn FnMut() + 'a>>,
+        mutate_after: u64,
+    ) -> Self {
+        Self {
+            inner,
+            hasher: blake3::Hasher::new(),
+            hook,
+            mutate_after,
+            read: 0,
+            fired: false,
+        }
+    }
+
+    fn metadata(&self) -> io::Result<fs::Metadata> {
+        self.inner.get_ref().metadata()
+    }
+
+    fn finish(self) -> String {
+        self.hasher.finalize().to_hex().to_string()
+    }
+}
+
+impl Read for DigestReader<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buffer)?;
+        if n > 0 {
+            self.hasher.update(&buffer[..n]);
+            self.read += n as u64;
+        }
+        if !self.fired && self.read >= self.mutate_after {
+            self.fired = true;
+            if let Some(hook) = self.hook.as_mut() {
+                hook();
+            }
+        }
+        Ok(n)
+    }
 }
 
 fn files_under(dir: &Path, root: &Path, files: &mut Vec<(PathBuf, String)>) -> Result<()> {
@@ -1308,10 +1396,16 @@ mod tests {
 
     // --- backup ---
 
-    fn read_zip(bytes: &[u8]) -> Vec<(String, Vec<u8>)> {
+    fn read_zip(bytes: &[u8]) -> Vec<(String, u32, Vec<u8>)> {
         let mut out = Vec::new();
         let mut pos = 0usize;
         while pos + 30 <= bytes.len() && bytes[pos..pos + 4] == [0x50, 0x4b, 0x03, 0x04] {
+            let crc = u32::from_le_bytes([
+                bytes[pos + 14],
+                bytes[pos + 15],
+                bytes[pos + 16],
+                bytes[pos + 17],
+            ]);
             let name_len = u16::from_le_bytes([bytes[pos + 26], bytes[pos + 27]]) as usize;
             let extra_len = u16::from_le_bytes([bytes[pos + 28], bytes[pos + 29]]) as usize;
             let size = u32::from_le_bytes([
@@ -1322,7 +1416,7 @@ mod tests {
             ]) as usize;
             let start = pos + 30 + name_len + extra_len;
             let name = String::from_utf8(bytes[pos + 30..pos + 30 + name_len].to_vec()).unwrap();
-            out.push((name, bytes[start..start + size].to_vec()));
+            out.push((name, crc, bytes[start..start + size].to_vec()));
             pos = start + size;
         }
         out
@@ -1339,15 +1433,18 @@ mod tests {
         assert_eq!(report.bytes, 6 + manifest_len + 7);
 
         let entries = read_zip(&fs::read(&out).unwrap());
-        let names = entries.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>();
+        let names = entries
+            .iter()
+            .map(|(n, _, _)| n.as_str())
+            .collect::<Vec<_>>();
         assert!(names.contains(&"saves/0000000000000001/default/game~0123456789abcdef/v1/0"));
         assert!(names.contains(&"storage/cache.bin"));
         assert!(names.contains(&MANIFEST_ENTRY));
 
         let manifest = entries
             .iter()
-            .find(|(n, _)| n == MANIFEST_ENTRY)
-            .map(|(_, d)| d.clone())
+            .find(|(n, _, _)| n == MANIFEST_ENTRY)
+            .map(|(_, _, d)| d.clone())
             .unwrap();
         assert_eq!(
             report.manifest_hash,
@@ -1360,11 +1457,42 @@ mod tests {
             let mut fields = line.split('\t');
             let hash = fields.next().unwrap();
             let size = fields.next().unwrap();
+            let crc = fields.next().unwrap();
             let name = fields.next().unwrap();
-            let (_, data) = entries.iter().find(|(n, _)| n == name).unwrap();
+            let (_, zip_crc, data) = entries.iter().find(|(n, _, _)| n == name).unwrap();
             assert_eq!(size.parse::<usize>().unwrap(), data.len());
             assert_eq!(hash, blake3::hash(data).to_hex().as_str());
+            assert_eq!(u32::from_str_radix(crc, 16).unwrap(), *zip_crc);
+            assert_eq!(*zip_crc, ziplogs::crc32(data));
         }
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn backup_aborts_and_removes_the_archive_when_a_file_changes_mid_stream() {
+        let base = scratch("backup-changed");
+        let root = base.join(TITLE_FOLDER);
+        fs::create_dir_all(root.join("saves")).unwrap();
+        let big = root.join("storage").join("big.bin");
+        put(&big, &vec![7u8; 256 * 1024]);
+        let out = base.join("out.zip");
+
+        let target = big.clone();
+        let hook = move || {
+            let file = fs::OpenOptions::new()
+                .write(true)
+                .open(&target)
+                .expect("a write handle for the mutation test");
+            file.set_len(128 * 1024).unwrap();
+        };
+        let error = backup_at_with_hook(&root, &out, Some(Box::new(hook))).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("changed while it was being backed up"),
+            "{error}"
+        );
+        assert!(!out.exists(), "the partial archive must be removed");
         let _ = fs::remove_dir_all(&base);
     }
 
@@ -1406,7 +1534,10 @@ mod tests {
         let out = base.join("out.zip");
         let report = backup_at(&root, &out).expect("a complete tree with links backs up");
         let entries = read_zip(&fs::read(&out).unwrap());
-        let names = entries.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>();
+        let names = entries
+            .iter()
+            .map(|(n, _, _)| n.as_str())
+            .collect::<Vec<_>>();
         assert!(names.contains(&"storage/cache.bin"));
         assert!(
             !names
@@ -1416,7 +1547,7 @@ mod tests {
         let secret = b"outside-secret";
         assert!(!entries
             .iter()
-            .any(|(_, data)| data.windows(secret.len()).any(|w| w == secret)));
+            .any(|(_, _, data)| data.windows(secret.len()).any(|w| w == secret)));
         assert_eq!(report.files, 4, "only regular files are archived");
         let _ = fs::remove_dir_all(&base);
     }

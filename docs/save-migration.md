@@ -79,7 +79,7 @@ The zip is a standard uncompressed (Store) zip containing:
 
 - `saves/...`
 - `storage/...`
-- `manifest.txt` — one line per file: BLAKE3, size, relative path
+- `manifest.txt` — one line per file: BLAKE3, size, CRC-32, relative path
 
 `--json` prints the zip path, file count, total bytes and the BLAKE3 hash of the
 manifest. Safety rules:
@@ -91,6 +91,10 @@ manifest. Safety rules:
 - The output is refused inside any folder that contains a `.larp-root` marker
   (a Larp source tree).
 - The game is not started.
+- Each file is read once while being archived. If a save changes during the
+  backup (for example, the game or a sync tool writes to it), the backup aborts
+  and the partial zip is removed instead of leaving a backup that does not match
+  the manifest.
 
 **Restoring is manual for now:** extract the zip and copy its `saves\` and
 `storage\` folders into `Larp\data\7952987A\`, keeping the same level. Do not copy
