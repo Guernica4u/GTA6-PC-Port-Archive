@@ -186,7 +186,8 @@ impl WaitDetail {
             ms_since_created = ?self.ms_since_created,
             made_ms = ?self.making.map(|m| m.whole.as_millis() as u64),
             blob = ?self.making.and_then(|m| m.tried).map(|b| b.found),
-            blob_load_ms = format_args!("{:.1}", self.making.and_then(|m| m.tried).map_or(0.0, |b| ms(b.load))),
+            blob_read_ms = format_args!("{:.1}", self.making.and_then(|m| m.tried).map_or(0.0, |b| ms(b.read))),
+            driver_from_blob_ms = format_args!("{:.1}", self.making.and_then(|m| m.tried).map_or(0.0, |b| ms(b.from_blob))),
             driver_compile_ms = format_args!("{:.1}", self.making.and_then(|m| m.tried).map_or(0.0, |b| ms(b.compile))),
             workers = self.load.workers,
             workers_busy = self.load.workers_busy,
@@ -251,7 +252,8 @@ mod tests {
         });
         let tried = Tried {
             found: Meeting::Refused,
-            load: ms(4),
+            read: ms(2),
+            from_blob: ms(4),
             compile: ms(900),
         };
         p.seen.begin_making();
@@ -304,7 +306,8 @@ mod tests {
         let p = pending("pixel", "px");
         let first = Tried {
             found: Meeting::Absent,
-            load: Duration::ZERO,
+            read: ms(1),
+            from_blob: Duration::ZERO,
             compile: ms(800),
         };
         p.seen.note_made(Some(first), ms(2000));

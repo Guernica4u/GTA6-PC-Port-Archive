@@ -426,8 +426,12 @@ pub(crate) fn passed_over() -> bool {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Tried {
     pub(crate) found: Meeting,
-    /// Creating from the blob: the time it took, taken or refused.
-    pub(crate) load: Duration,
+    /// [`read`]'s time: the store's lookup, file read and check; zero with
+    /// no store.
+    pub(crate) read: Duration,
+    /// The driver creating the pipeline from the blob, taken or refused; the
+    /// read is [`Tried::read`].
+    pub(crate) from_blob: Duration,
     /// The host's create without a blob (the driver's compile); the rest of
     /// a making (translation, root signature, the read) is not in it.
     pub(crate) compile: Duration,
@@ -658,7 +662,16 @@ fn pipeline_in<T>(
     let refused_in = std::cell::Cell::new(None::<Duration>);
     #[cfg(feature = "diagnostics")]
     let damaged = std::cell::Cell::new(false);
-    let (found, replace) = match store.map_or(Found::Absent, |store| read(store, name)) {
+    #[cfg(feature = "diagnostics")]
+    let reading = Instant::now();
+    let met = store.map_or(Found::Absent, |store| read(store, name));
+    #[cfg(feature = "diagnostics")]
+    let read_in = if store.is_some() {
+        reading.elapsed()
+    } else {
+        Duration::ZERO
+    };
+    let (found, replace) = match met {
         Found::Blob(blob) => {
             let created = Instant::now();
             let made = {
@@ -671,7 +684,8 @@ fn pipeline_in<T>(
                     #[cfg(feature = "diagnostics")]
                     TRIED.set(Some(Tried {
                         found: Meeting::Loaded,
-                        load: driver,
+                        read: read_in,
+                        from_blob: driver,
                         compile: Duration::ZERO,
                     }));
                     COUNTS.with_blob[kind].add(driver);
@@ -734,7 +748,8 @@ fn pipeline_in<T>(
             (None, false, true) => Meeting::NoStore,
             (None, false, false) => Meeting::Absent,
         },
-        load: refused_in.get().unwrap_or(Duration::ZERO),
+        read: read_in,
+        from_blob: refused_in.get().unwrap_or(Duration::ZERO),
         compile: driver,
     }));
     let pso = pso?;
