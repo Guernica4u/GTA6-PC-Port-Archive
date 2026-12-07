@@ -82,6 +82,37 @@ extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT
 extern "system" fn release(this: This) -> u32 {
     object::release_boxed::<Fence>(this)
 }
+// Queue work owns the actual title fence, not just its address. No
+// allocation is needed; the original atomic COM refcount is sufficient.
+#[cfg(windows)]
+pub(crate) struct QueuedFence(usize);
+
+#[cfg(windows)]
+impl QueuedFence {
+    pub(crate) fn new(this:This)->Self {
+        assert!(!this.is_null());
+        object::add_ref(this);
+        Self(this as usize)
+    }
+    pub(crate) fn address(&self)->usize {self.0}
+    pub(crate) fn this(&self)->This {self.0 as This}
+    // Internal replacement sentinel, never used as a queue entry.
+    pub(crate) fn empty()->Self {Self(0)}
+}
+
+#[cfg(windows)]
+impl Clone for QueuedFence {
+    fn clone(&self)->Self {
+        if self.0==0 {Self::empty()} else {Self::new(self.this())}
+    }
+}
+#[cfg(windows)]
+impl Drop for QueuedFence {
+    fn drop(&mut self) {
+        if self.0!=0 {release(self.this());}
+    }
+}
+
 pub(crate) extern "system" fn completed(this: This) -> u64 {
     fence(this).value.load(Ordering::Acquire)
 }
