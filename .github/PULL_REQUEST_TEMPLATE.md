@@ -6,9 +6,9 @@
 
 ## Shader / Pipeline Cache Impact
 <!-- Check ONE — required for release milestone batching -->
-- [ ] **NONE** — does not modify `crates/larp-shader/`, `shaders/`, or blob keys (eligible for `v1.2.1 (Cache: NONE)`)
+- [ ] **NONE** — does not modify `crates/larp-shader/`, `shaders/`, `crates/larp-gpu/src/shader_cache.rs`, or anything else in the translation or pipeline-blob keys (eligible for `v1.2.1 (Cache: NONE)`)
 - [ ] **PARTIAL** — changes specific shaders or replacement shaders only
-- [ ] **FULL** — changes shader translation or cache layout globally (batched into `v1.2.2 (Cache: FULL)`)
+- [ ] **FULL** — changes shader translation, cache layout, or any translation or pipeline-blob key, wherever the change is (batched into `v1.2.2 (Cache: FULL)`)
 
 ## Before / After Evidence (Required for `perf`, `shader`, or `gpu` PRs)
 <!-- Unmeasured perf claims or speculative shader/RT rewrites will be held until evidence is attached -->
