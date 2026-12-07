@@ -2670,6 +2670,117 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
             let _ = &src_buf;
         }
     }
+
+    #[test]
+    fn table_place_many_interleaves_with_single_place_and_bounds_capacity() {
+        use batch::{SLOT, TABLE, Table, job};
+        let mut memory = vec![0u32; TABLE as usize / 4 + 1];
+        // SAFETY: `memory` holds `TABLE` bytes and outlives `table`.
+        let mut table = unsafe { Table::with_jobs_budget(memory.as_mut_ptr().cast(), 4096, &[7, 11], 8, false) };
+        assert!(table.has_source(7));
+        assert!(table.has_source(11));
+        assert!(!table.has_source(99));
+
+        // 1 single draw (32 bytes scratch), 3 multi-record draws (stride 20 = 60 bytes), 1 single draw.
+        assert_eq!(table.place(7, 64, 0), Some(4096));
+        assert_eq!(table.place_many(11, 128, 1, 20, 3), Some(4096 + u64::from(SLOT)));
+        assert_eq!(table.place(7, 256, 2), Some(4096 + u64::from(SLOT) + 60));
+        assert_eq!(memory[0], 5);
+        assert_eq!(memory[4..8], [job(0, 0, 1), 64, 4096, 0]);
+        assert_eq!(memory[8..12], [job(1, 1, 1), 128, 4096 + SLOT, 0]);
+        assert_eq!(memory[12..16], [job(1, 1, 1), 148, 4096 + SLOT + 20, 0]);
+        assert_eq!(memory[16..20], [job(1, 1, 1), 168, 4096 + SLOT + 40, 0]);
+        assert_eq!(memory[20..24], [job(0, 2, 1), 256, 4096 + SLOT + 60, 0]);
+
+        // Overflowing remaining jobs (3 left, ask for 4) leaves state untouched.
+        assert_eq!(table.place_many(7, 512, 0, 16, 4), None);
+        assert_eq!(memory[0], 5);
+        // Stride exceeding remaining scratch bytes (8 * 32 = 256; 132 left; ask 3 * 64 = 192) fails cleanly.
+        assert_eq!(table.place_many(7, 512, 0, 64, 3), None);
+        assert_eq!(table.place_many(7, 512, 0, 16, 3), Some(4096 + u64::from(SLOT) * 2 + 60));
+        assert_eq!(memory[0], 8);
+    }
+
+    #[test]
+    fn warp_unbudgeted_place_many_interleaved_clamps_contiguous_records() {
+        let Some(mut warp) = WarpHarness::new() else {
+            return;
+        };
+        let shape = batch::Shape {
+            jobs: batch::WIDE_JOBS,
+            sources: batch::MOST_SOURCES,
+            scan: true,
+        };
+        let unbudgeted = make_from_with(&warp.device, &shape.source(), false)
+            .expect("unbudgeted batch shader must compile on WARP");
+        let (_budget, _, budget_gpu) = warp.shared_buffer(256);
+        let (src_buf, src_ptr, src_gpu) = warp.shared_buffer(4096);
+        let (back, back_ptr, _) = warp.shared_buffer(4096);
+        let (_table, table_ptr, table_gpu) = warp.shared_buffer(shape.table());
+        let dst = warp.default_uav(u64::from(shape.jobs) * u64::from(batch::SLOT));
+
+        // Seed 1 single dispatch at 0, 3 indexed draws stride=20 at 64, and 2 mesh dispatches stride=16 at 256.
+        // SAFETY: mapped buffers within 4096 bytes.
+        unsafe {
+            std::ptr::write_bytes(back_ptr, 0, 4096);
+            for (w, &v) in [2_000_000u32, 1, 1].iter().enumerate() {
+                src_ptr.cast::<u32>().add(w).write_volatile(v);
+            }
+            for (r, rec) in [
+                [100u32, 2, 0, 0, 0],
+                [500u32, 1 << 26, 3, 4, 5],
+                [1u32 << 23, 4, 1, 2, 3],
+            ]
+            .iter()
+            .enumerate()
+            {
+                for (w, &v) in rec.iter().enumerate() {
+                    src_ptr.cast::<u32>().add(16 + r * 5 + w).write_volatile(v);
+                }
+            }
+            for (r, rec) in [[42u32, 3, 4], [70_000u32, 1, 1]].iter().enumerate() {
+                for (w, &v) in rec.iter().enumerate() {
+                    src_ptr.cast::<u32>().add(64 + r * 4 + w).write_volatile(v);
+                }
+            }
+        }
+        batch::record_with_budget(
+            &unbudgeted,
+            shape,
+            &warp.list,
+            None,
+            (&dst, D3D12_RESOURCE_STATE_COMMON),
+            budget_gpu,
+            &[src_gpu; batch::MOST_SOURCES],
+            table_gpu,
+            false,
+        );
+        // SAFETY: mapped table outlives list recording.
+        let mut table = unsafe { batch::Table::with_jobs_budget(table_ptr, 0, &[1], shape.jobs, false) };
+        assert_eq!(table.place(1, 0, 2), Some(0));
+        let off_indexed = table.place_many(1, 64, 1, 20, 3).unwrap();
+        assert_eq!(off_indexed, u64::from(batch::SLOT));
+        let off_mesh = table.place_many(1, 256, 10, 16, 2).unwrap();
+        assert_eq!(off_mesh, u64::from(batch::SLOT) + 60);
+        // SAFETY: open list; `dst` left in `INDIRECT_ARGUMENT`.
+        unsafe {
+            warp.list.ResourceBarrier(&[transition(&dst, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            warp.list.CopyBufferRegion(&back, 0, &dst, 0, off_mesh + 32);
+        }
+        warp.submit_and_wait();
+        let read_u32 = |byte_off: u64, n: usize| -> Vec<u32> {
+            (0..n)
+                .map(|w| unsafe { back_ptr.add(byte_off as usize).cast::<u32>().add(w).read_volatile() })
+                .collect()
+        };
+        assert_eq!(read_u32(0, 3), [65_535, 1, 1]);
+        assert_eq!(read_u32(off_indexed, 5), [100, 2, 0, 0, 0]);
+        assert_eq!(read_u32(off_indexed + 20, 5), [500, (1 << 26) / 500, 3, 4, 5]);
+        assert_eq!(read_u32(off_indexed + 40, 5), [0, 0, 1, 2, 3]);
+        assert_eq!(read_u32(off_mesh, 3), [42, 1, 1]);
+        assert_eq!(read_u32(off_mesh + 16, 3), [0, 0, 0]);
+        let _ = &src_buf;
+    }
 }
 
 /// The clamp is compiled when the first list runs: a source that does not

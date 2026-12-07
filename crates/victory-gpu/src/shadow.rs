@@ -3957,10 +3957,10 @@ fn wc_no_back_applies(enabled: bool, has_card: bool, len: u64, min_bytes: u64) -
 /// protections (such as the 32-bit graphics heap's CPU-written constant ring
 /// with `PAGE_GRAPHICS_EXECUTE_READ` followed by GPU-written culling/indirect
 /// pools with `PAGE_GRAPHICS_READWRITE`) and bind one raw UAV over the whole
-/// buffer. Under `VICTORY_NVIDIA`, subtracting these GPU-read-only intervals
-/// from shader UAV write declarations avoids false read-after-write waits on
-/// CPU constant fills (`step="a fill of upload memory"`) and skips readback of
-/// pages shaders cannot write.
+/// buffer. Subtracting these GPU-read-only intervals from shader UAV write
+/// declarations avoids false read-after-write waits on CPU constant fills
+/// (`step="a fill of upload memory"`) and skips readback of pages shaders
+/// cannot write.
 static GPU_READONLY: RwLock<Vec<(u64, u64)>> = RwLock::new(Vec::new());
 
 /// Lowest start and highest end across [`GPU_READONLY`] (both `0` when empty),
@@ -3976,12 +3976,12 @@ fn update_gpu_ro_bounds(all: &[(u64, u64)]) {
     GPU_READONLY_BOUNDS[1].store(hi, Ordering::Relaxed);
 }
 
-fn gpu_ro_skip_for(nvidia: bool, disabled: bool) -> bool {
-    nvidia && !disabled
+fn gpu_ro_skip_for(_nvidia: bool, disabled: bool) -> bool {
+    !disabled
 }
 
-/// `VICTORY_GPU_RO_SKIP=1` forces it on (AMD included); `=0` turns it off;
-/// unset: only in NVIDIA mode.
+/// `VICTORY_GPU_RO_SKIP=0` disables GPU-read-only subrange clipping; unset or
+/// `=1` keeps it active on all adapters (AMD included).
 fn gpu_ro_skip_override() -> Option<bool> {
     match std::env::var("VICTORY_GPU_RO_SKIP").ok().as_deref().map(str::trim) {
         Some("1") => Some(true),
@@ -5186,11 +5186,10 @@ impl Shadow {
 
     /// Shaders of `list` may write `[address, address + len)` through an
     /// unordered-access view. Unlike [`Shadow::gpu_writes`] (which also serves
-    /// explicit host-recorded `CopyBufferRegion` destinations), under
-    /// `VICTORY_NVIDIA` this subtracts sub-ranges whose title page protection
-    /// forbids GPU writes ([`title_memory_gpu_readonly`]) and also honors
-    /// `VICTORY_WC_NO_BACK` on any remaining write-combined/non-coherent
-    /// writable sub-range.
+    /// explicit host-recorded `CopyBufferRegion` destinations), this subtracts
+    /// sub-ranges whose title page protection forbids GPU writes
+    /// ([`title_memory_gpu_readonly`]) and also honors `VICTORY_WC_NO_BACK` on
+    /// any remaining write-combined/non-coherent writable sub-range.
     pub(crate) fn shader_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
         if self.gpu_only || (self.place.is_some() && !self.place_tells) {
             return;
@@ -9874,8 +9873,8 @@ mod held_tests {
     }
 
     #[test]
-    fn gpu_ro_skip_clips_readonly_subranges_only_under_nvidia_mode() {
-        assert!(!super::gpu_ro_skip_for(false, false));
+    fn gpu_ro_skip_clips_readonly_subranges_for_all_adapters() {
+        assert!(super::gpu_ro_skip_for(false, false));
         assert!(!super::gpu_ro_skip_for(false, true));
         assert!(super::gpu_ro_skip_for(true, false));
         assert!(!super::gpu_ro_skip_for(true, true));

@@ -7137,10 +7137,15 @@ impl State {
         }
     }
 
-    /// A buffer was copied to: what was clamped of it ahead is clamped anew.
-    pub(crate) fn copied(&mut self) {
-        self.window = None;
-        self.batch = None;
+    /// A buffer copy wrote host copy `dst` (`None` if unknown): invalidates an
+    /// open window or batch only when its source buffers include `dst`.
+    pub(crate) fn copied_shadow(&mut self, dst: Option<u64>) {
+        if self.window.as_ref().is_some_and(|w| dst.is_none_or(|id| w.copy == id)) {
+            self.window = None;
+        }
+        if self.batch.as_ref().is_some_and(|b| dst.is_none_or(|id| b.table.has_source(id))) {
+            self.batch = None;
+        }
     }
 
     /// The title waits for earlier work (a barrier or a pipeline sync).
@@ -7160,15 +7165,17 @@ impl State {
         }
     }
 
-    /// Where the clamped record of `kind` at `arguments` of the copy `args`
-    /// is, from the open batch or a new one ([`batches`]). `None` if it
-    /// cannot be clamped in one.
-    fn batched(
+    /// Where the clamped record(s) of `kind` (`max` records `stride` bytes
+    /// apart from `arguments`) of the copy `args` are, from the open batch or
+    /// a new one ([`batches`]). `None` if they cannot be clamped in one.
+    fn batched_many(
         &mut self,
         list: &HostList,
         args: &std::sync::Arc<crate::shadow::Shadow>,
         arguments: u64,
         kind: u32,
+        stride: u32,
+        max: u32,
     ) -> Option<(ID3D12Resource, u64)> {
         const DISPATCH: u32 = 2;
         // Another host list, or this one after its reset ([`windows`]).
@@ -7183,8 +7190,15 @@ impl State {
             self.batch = None;
         }
         let (id, offset) = (args.id(), args.offset(arguments));
+        let place_in = |table: &mut crate::indirect::batch::Table| {
+            if max == 1 {
+                table.place(id, offset, kind)
+            } else {
+                table.place_many(id, offset, kind, stride, max)
+            }
+        };
         if let Some(b) = &mut self.batch
-            && let Some(at) = b.table.place(id, offset, kind)
+            && let Some(at) = place_in(&mut b.table)
         {
             return Some((b.scratch.clone(), at));
         }
@@ -7192,7 +7206,7 @@ impl State {
         let (mut table, scratch) = crate::indirect::open_batch(list, (id, &args.buffer), &argument_copies(args))?;
         self.host_pipeline = 0;
         self.host_roots[1] = 0;
-        let at = table.place(id, offset, kind)?;
+        let at = place_in(&mut table)?;
         self.batch = Some(Batch { table, scratch: scratch.clone(), wrote: false, drew_stores: false });
         Some((scratch, at))
     }
@@ -7324,10 +7338,20 @@ impl State {
         } else {
             None
         };
-        // One record without a count: clamped in a batch.
-        let batch = if direct.is_none() && split == 1 && max == 1 && count.is_none() {
+        // Coalesce single-record, multi-record, and (when budgeting is off)
+        // small counted indirect executions into the open clamp batch.
+        const COUNTED_BATCH_MAX: u32 = 128;
+        let shape = crate::indirect::batch::Shape::current();
+        let batch_counted = count.is_none() || (!crate::indirect::budget_enabled() && max <= COUNTED_BATCH_MAX);
+        let batch_fits = max >= 1
+            && u64::from(max) <= u64::from(shape.jobs)
+            && u64::from(max) * u64::from(stride) <= u64::from(shape.jobs) * u64::from(crate::indirect::batch::SLOT);
+        let batch = if direct.is_none() && split == 1 && batch_counted && batch_fits {
             args.refresh(list, arguments, len);
-            self.batched(list, &args, arguments, kind)
+            if let Some((s, at)) = &counter {
+                s.refresh(list, *at, 4);
+            }
+            self.batched_many(list, &args, arguments, kind, stride, max)
         } else {
             None
         };
@@ -8851,6 +8875,35 @@ mod memo_tests {
             .join()
             .expect("thread");
         assert_eq!(other, Some(first as *const _ as usize));
+    }
+
+    #[test]
+    fn copied_shadow_preserves_batch_unless_copy_writes_batch_source() {
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        let Some((scratch, _)) = host.shared_buffer(4096) else {
+            return;
+        };
+        let mut memory = vec![0u32; crate::indirect::batch::TABLE as usize / 4 + 1];
+        let mut state = super::State::default();
+        // SAFETY: `memory` holds `TABLE` bytes and outlives `state.batch`.
+        let table = unsafe { crate::indirect::batch::Table::new(memory.as_mut_ptr().cast(), 0, [11, 22, 0, 0]) };
+        state.batch = Some(super::Batch { table, scratch: scratch.clone(), wrote: false, drew_stores: false });
+
+        // Unrelated buffer copy destination keeps the open batch alive.
+        state.copied_shadow(Some(99));
+        assert!(state.batch.is_some());
+
+        // Copy targeting one of this batch's bound source copies invalidates it.
+        state.copied_shadow(Some(22));
+        assert!(state.batch.is_none());
+
+        // Unknown (`None`) copy destination falls back to full invalidation.
+        let table = unsafe { crate::indirect::batch::Table::new(memory.as_mut_ptr().cast(), 0, [11, 0, 0, 0]) };
+        state.batch = Some(super::Batch { table, scratch, wrote: false, drew_stores: false });
+        state.copied_shadow(None);
+        assert!(state.batch.is_none());
     }
 }
 

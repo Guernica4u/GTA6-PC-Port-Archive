@@ -508,9 +508,17 @@ pub struct Table {
     base: u32,
     /// The jobs it has room for.
     jobs: u32,
+    /// Total byte capacity available in the scratch slice for this table.
+    scratch_bytes: u32,
+    /// Next free byte offset relative to `base` in the scratch slice.
+    next_dst: u32,
     /// The host copies it can read, by number ([`crate::shadow::Shadow::id`];
     /// 0: none).
     sources: [u64; MOST_SOURCES],
+    /// 1-entry cache `(id, source_idx)` for consecutive calls on the same copy.
+    last_source: (u64, u32),
+    /// Per-job relative byte offset inside this batch's scratch slice.
+    places: Vec<u32>,
     /// How many executions each job is charged for so far.
     times: Vec<u32>,
     /// Whether this table enforces per-job budget reuse counts (`CHECK_BUDGET=1`).
@@ -553,7 +561,32 @@ impl Table {
         for (to, from) in named.iter_mut().zip(sources) {
             *to = *from;
         }
-        Table { at: at as usize, base, jobs, sources: named, charge_budget, ..Table::default() }
+        Table {
+            at: at as usize,
+            base,
+            jobs,
+            scratch_bytes: jobs.saturating_mul(SLOT),
+            sources: named,
+            charge_budget,
+            ..Table::default()
+        }
+    }
+
+    /// Whether `id` is one of the source copies readable by this batch.
+    pub fn has_source(&self, id: u64) -> bool {
+        id != 0 && (self.last_source.0 == id || self.sources.contains(&id))
+    }
+
+    fn source_index(&mut self, id: u64) -> Option<u32> {
+        if id == 0 {
+            return None;
+        }
+        if self.last_source.0 == id {
+            return Some(self.last_source.1);
+        }
+        let idx = self.sources.iter().position(|&s| s == id)? as u32;
+        self.last_source = (id, idx);
+        Some(idx)
     }
 
     /// The place in the scratch buffer of the record of `kind` at `offset`
@@ -561,39 +594,84 @@ impl Table {
     /// there is none. `None` if the pass cannot read that copy or has no
     /// room for another job.
     pub fn place(&mut self, id: u64, offset: u64, kind: u32) -> Option<u64> {
-        let source = self.sources.iter().position(|&s| s == id && s != 0)? as u32;
+        let source = self.source_index(id)?;
         let offset = u32::try_from(offset).ok().filter(|o| o.is_multiple_of(4))?;
         offset.checked_add(words(kind)? * 4)?;
         let key = (source, offset, kind);
         let table = self.at as *mut u32;
-        let place = |i: u32| u64::from(self.base + i * SLOT);
         if let Some(&i) = self.known.get(&key) {
+            let at = u64::from(self.base + self.places[i as usize]);
             if !self.charge_budget {
-                return Some(place(i));
+                return Some(at);
             }
             if self.times[i as usize] < TIMES {
                 self.times[i as usize] += 1;
                 // SAFETY: the job's own word of the table ([`Table::new`]).
                 unsafe { table.add(4 + 4 * i as usize).write_volatile(job(source, kind, self.times[i as usize])) };
-                return Some(place(i));
+                return Some(at);
             }
         }
         let i = self.times.len() as u32;
+        let dst_off = self.next_dst;
+        let next_dst = dst_off.checked_add(SLOT).filter(|&end| end <= self.scratch_bytes)?;
         if i == self.jobs {
             return None;
         }
+        self.next_dst = next_dst;
+        self.places.push(dst_off);
         self.times.push(1);
         self.known.insert(key, i);
-        // SAFETY: inside the table: fewer than `jobs` jobs before it.
+        // SAFETY: inside the table: fewer than `jobs` jobs before it, 4-byte aligned.
         unsafe {
-            let to = table.add(4 + 4 * i as usize);
-            to.write_volatile(job(source, kind, 1));
-            to.add(1).write_volatile(offset);
-            to.add(2).write_volatile(self.base + i * SLOT);
-            to.add(3).write_volatile(0);
+            let to = table.add(4 + 4 * i as usize).cast::<[u32; 4]>();
+            to.write_volatile([job(source, kind, 1), offset, self.base + dst_off, 0]);
             table.write_volatile(i + 1);
         }
-        Some(place(i))
+        Some(u64::from(self.base + dst_off))
+    }
+
+    /// Places `count` contiguous indirect records (`stride` bytes apart from
+    /// `offset` in source copy `id`) into this batch's scratch slice so
+    /// multi-record and small counted indirect calls coalesce into the batch.
+    pub fn place_many(&mut self, id: u64, offset: u64, kind: u32, stride: u32, count: u32) -> Option<u64> {
+        if count == 0 {
+            return None;
+        }
+        let source = self.source_index(id)?;
+        let elem_bytes = words(kind)?.checked_mul(4)?;
+        if stride < elem_bytes || !stride.is_multiple_of(4) {
+            return None;
+        }
+        let src_off = u32::try_from(offset).ok().filter(|o| o.is_multiple_of(4))?;
+        let src_span = count.checked_sub(1)?.checked_mul(stride)?.checked_add(elem_bytes)?;
+        src_off.checked_add(src_span)?;
+        let total_scratch = count.checked_mul(stride)?;
+        let start = self.times.len() as u32;
+        if count > self.jobs.saturating_sub(start) {
+            return None;
+        }
+        let dst_base = self.next_dst;
+        let next_dst = dst_base.checked_add(total_scratch).filter(|&end| end <= self.scratch_bytes)?;
+        self.next_dst = next_dst;
+        self.places.reserve(count as usize);
+        self.times.reserve(count as usize);
+        let table = self.at as *mut u32;
+        // SAFETY: all `count` jobs fit inside the `jobs`-entry mapped table,
+        // 4-byte aligned, and `dst` lies within `scratch_bytes`.
+        unsafe {
+            let base_job = table.add(4 + 4 * start as usize).cast::<[u32; 4]>();
+            for r in 0..count {
+                let off = r * stride;
+                let dst_off = dst_base + off;
+                self.places.push(dst_off);
+                self.times.push(1);
+                base_job
+                    .add(r as usize)
+                    .write_volatile([job(source, kind, 1), src_off + off, self.base + dst_off, 0]);
+            }
+            table.write_volatile(start + count);
+        }
+        Some(u64::from(self.base + dst_base))
     }
 }
 

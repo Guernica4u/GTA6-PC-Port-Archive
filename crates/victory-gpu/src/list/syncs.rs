@@ -79,7 +79,9 @@ pub(crate) fn groups_hold_parser(items: Option<&[super::groups::Item]>) -> bool 
     items.iter().any(|item| {
         let s = match item {
             Item::Global(s) => s,
-            Item::Texture(t) => &t.scopes,
+            // Texture barriers synchronize only texture subresources, never
+            // indirect command argument buffers.
+            Item::Texture(_) => return false,
             Item::Buffer(b) => &b.scopes,
         };
         if s.sync_after == sync::NONE || s.access_after == access::NO_ACCESS {
@@ -258,6 +260,22 @@ mod tests {
         });
         assert!(groups_hold_parser(Some(&[buffer])));
         assert!(groups_hold_parser(None));
+
+        let tex = Item::Texture(super::super::groups::TextureBarrier {
+            scopes: Scopes {
+                sync_before: sync::RENDER_TARGET,
+                sync_after: sync::ALL,
+                access_before: access::RENDER_TARGET,
+                access_after: access::COMMON,
+            },
+            resource: std::ptr::null(),
+            layout_before: 0,
+            layout_after: 0,
+            subresources: [0, u32::MAX, 0, u32::MAX, 0, u32::MAX],
+            flags: 0,
+        });
+        assert!(!groups_hold_parser(Some(&[tex])));
+        assert!(groups_hold_parser(Some(&[tex, buffer])));
     }
 
     /// Waits for work stay full waits, with cache operations beside them or

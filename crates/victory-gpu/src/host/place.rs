@@ -538,12 +538,16 @@ impl HostList {
     /// Copies `len` bytes of title memory at `src` to `dst`, at this place of
     /// the list (see the file). `false` if it is to be done at submission.
     pub(crate) fn place_copy(&self, dst: usize, src: usize, len: usize) -> bool {
+        self.place_copy_id(dst, src, len).is_some()
+    }
+
+    /// Like [`HostList::place_copy`], returning the destination shadow's
+    /// [`Shadow::id`](crate::shadow::Shadow::id) when placed on the card.
+    pub(crate) fn place_copy_id(&self, dst: usize, src: usize, len: usize) -> Option<u64> {
         if !on() {
-            return false;
+            return None;
         }
-        let Some(host) = host() else {
-            return false;
-        };
+        let host = host()?;
         // Into memory only the GPU uses: its host copy, made now if there is
         // none yet (a copy into title memory at submission would reach no
         // copy, and nothing brings title memory up there).
@@ -570,17 +574,12 @@ impl HostList {
             }
             to => to,
         };
-        let Some(to) = to.filter(|s| !s.in_place()) else {
-            return false;
-        };
+        let to = to.filter(|s| !s.in_place())?;
         let own = shaders_own(src, len);
         let scratch = match &own {
             Some(_) => None,
-            None if len <= MOST => match self.scratch_at(len as u64) {
-                Some(scratch) => Some(scratch),
-                None => return false,
-            },
-            None => return false,
+            None if len <= MOST => Some(self.scratch_at(len as u64)?),
+            None => return None,
         };
         let at = to.offset(dst as u64);
         // What the title's CPU wrote around and under it so far goes first.
@@ -593,9 +592,7 @@ impl HostList {
                 from.refresh(self, src as u64, len as u64);
                 let offset = from.offset(src as u64);
                 if from.buffer.as_raw() == to.buffer.as_raw() {
-                    let Some(between) = self.between(host, len as u64) else {
-                        return false;
-                    };
+                    let between = self.between(host, len as u64)?;
                     unsafe {
                         self.list.CopyBufferRegion(&between, 0, &from.buffer, offset, len as u64);
                         self.list.barriers(&[transition(&between, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
@@ -610,12 +607,13 @@ impl HostList {
             (None, Some((from, offset, _))) => unsafe {
                 self.list.CopyBufferRegion(&to.buffer, at, from, *offset, len as u64);
             },
-            (None, None) => return false,
+            (None, None) => return None,
         }
         unsafe { copy_barrier(host, &self.list, false) };
         STATS[0].fetch_add(1, Ordering::Relaxed);
         STATS[1].fetch_add(len as u64, Ordering::Relaxed);
         to.gpu_writes(self, dst as u64, len as u64);
+        let to_id = to.id();
         let reads_on_cpu = scratch.is_some();
         let mut deferred = self.deferred();
         let idx = deferred.copies.len();
@@ -637,7 +635,7 @@ impl HostList {
         }
         deferred.title_written();
         self.changed_buffers();
-        true
+        Some(to_id)
     }
 
     /// For a copy of `[src, src + len)` into a texture: a buffer (readable by

@@ -1022,17 +1022,25 @@ const UAV_BARRIER: Barrier = Barrier {
     last: 0,
 };
 
+/// Whether legacy resource barrier `b` may synchronize shader writes to an
+/// indirect command buffer (forcing indirect clamp batch invalidation): excludes
+/// aliasing barriers (`kind == 1`) and single-texture barriers (`!null` non-buffer).
+#[cfg(windows)]
+fn barrier_may_sync_args(b: &Barrier) -> bool {
+    b.kind != 1 && (b.first.is_null() || crate::resource::buffer_bytes(b.first).is_some())
+}
+
 /// Returns the console's barrier "actions" (none).
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
     #[cfg(windows)]
     if let Some(list) = host_list(this)
         && !barriers.is_null()
     {
-        if count > 0 {
-            with_state(this, |_, state| state.synced());
-        }
         // SAFETY: the title passes `count` barriers.
         let barriers = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
+        if barriers.iter().any(barrier_may_sync_args) {
+            with_state(this, |_, state| state.synced());
+        }
         if crate::phone_screen::is_youtube_open() {
             for b in barriers {
                 if b.kind == 0 && !b.first.is_null() && (b.last as u32 & (0x40 | 0x80)) != 0 {
@@ -1117,8 +1125,8 @@ fn buffer_copy(this: This, list: &crate::host::HostList, to: *mut u8, from: *con
         return;
     }
     crate::bake::copied_into(to as usize, len);
-    if list.place_copy(to as usize, from as usize, len) {
-        with_state(this, |_, state| state.copied());
+    if let Some(dst_id) = list.place_copy_id(to as usize, from as usize, len) {
+        with_state(this, |_, state| state.copied_shadow(Some(dst_id)));
     } else {
         list.defer_copy(to, from, len);
     }
@@ -1765,11 +1773,10 @@ extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags:
         if let Some((tex, copy, layout, is_rt)) = crate::resource::target_copy_at(src)
             && list.texture_copy_to_memory(tex, copy, layout, is_rt, dst as usize, len)
         {
-            with_state(this, |_, state| state.copied());
             return;
         }
-        if list.place_copy(dst as usize, src as usize, len) {
-            with_state(this, |_, state| state.copied());
+        if let Some(dst_id) = list.place_copy_id(dst as usize, src as usize, len) {
+            with_state(this, |_, state| state.copied_shadow(Some(dst_id)));
             return;
         }
         list.defer_copy(dst as usize as *mut u8, src as usize as *const u8, len);
@@ -3364,6 +3371,22 @@ mod tests {
             assert!(sample_mask_switch(Some(std::ffi::OsStr::new(on))), "{on:?}");
         }
         assert!(!sample_mask_switch(Some(std::ffi::OsStr::new("0"))));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn legacy_texture_and_aliasing_barriers_do_not_sync_indirect_args() {
+        let tex = crate::resource::test_texture(32, 32, 87);
+        let buf = crate::resource::test_buffer(64);
+        assert!(!barrier_may_sync_args(&Barrier { kind: 0, flags: 0, first: tex, second: 0, last: 0x40 }));
+        assert!(!barrier_may_sync_args(&Barrier { kind: 2, flags: 0, first: tex, second: 0, last: 0 }));
+        assert!(!barrier_may_sync_args(&Barrier { kind: 1, flags: 0, first: buf, second: 0, last: 0 }));
+        assert!(barrier_may_sync_args(&Barrier { kind: 0, flags: 0, first: buf, second: 0, last: 0x40 }));
+        assert!(barrier_may_sync_args(&Barrier { kind: 2, flags: 0, first: buf, second: 0, last: 0 }));
+        assert!(barrier_may_sync_args(&Barrier { kind: 2, flags: 0, first: std::ptr::null(), second: 0, last: 0 }));
+        let release = |o: This| slot::<extern "system" fn(This) -> u32>(o, 0x10)(o);
+        assert_eq!(release(tex), 0);
+        assert_eq!(release(buf), 0);
     }
 
 }
