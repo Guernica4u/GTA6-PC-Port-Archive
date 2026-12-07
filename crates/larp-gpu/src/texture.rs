@@ -32,6 +32,37 @@ type AliasPart = (
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
 );
 
+/// Resource-description fields that determine copyable footprints and copy
+/// compatibility for one side of a cached [`Through`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct AliasShape {
+    dimension: D3D12_RESOURCE_DIMENSION,
+    width: u64,
+    height: u32,
+    depth_or_array_size: u16,
+    mip_levels: u16,
+    format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
+    sample_count: u32,
+    sample_quality: u32,
+    layout: D3D12_TEXTURE_LAYOUT,
+}
+
+impl AliasShape {
+    fn from_desc(d: &D3D12_RESOURCE_DESC) -> Self {
+        Self {
+            dimension: d.Dimension,
+            width: d.Width,
+            height: d.Height,
+            depth_or_array_size: d.DepthOrArraySize,
+            mip_levels: d.MipLevels,
+            format: d.Format,
+            sample_count: d.SampleDesc.Count,
+            sample_quality: d.SampleDesc.Quality,
+            layout: d.Layout,
+        }
+    }
+}
+
 /// The buffer a texture the host writes is copied through into the texture
 /// of a view the title placed in its memory in another format
 /// ([`alias`]): every level of every layer as each of the two formats lays
@@ -40,12 +71,21 @@ type AliasPart = (
 /// straight across without an intermediate buffer.
 struct Through {
     buffer: Option<ID3D12Resource>,
+    written: AliasShape,
+    read: AliasShape,
     parts: Vec<AliasPart>,
 }
 
 impl Through {
     fn fits(&self, written: &D3D12_RESOURCE_DESC, read: &D3D12_RESOURCE_DESC) -> bool {
-        through_fits(&self.parts, self.buffer.is_some(), written, read)
+        through_fits(
+            self.written,
+            self.read,
+            self.parts.len(),
+            self.buffer.is_some(),
+            written,
+            read,
+        )
     }
 }
 
@@ -59,35 +99,24 @@ fn alias_parts(d: &D3D12_RESOURCE_DESC) -> u32 {
     u32::from(d.MipLevels) * layers
 }
 
-/// Whether the layouts `parts` (and a buffer, `buffered`) that [`alias`] made
-/// once for a view still hold for copies from a written texture of `written`
-/// into the view's texture of `read`: as many parts on both sides, matching
-/// format and dimensions on each side, and a buffer exactly when the two
-/// formats do not copy straight across ([`direct`]).
+/// Whether the cached [`Through`] shapes (`cached_written`, `cached_read`),
+/// subresource count (`part_count`), and buffer mode (`buffered`) still hold
+/// for copies from a written texture of `written` into the view's texture of
+/// `read`.
 fn through_fits(
-    parts: &[AliasPart],
+    cached_written: AliasShape,
+    cached_read: AliasShape,
+    part_count: usize,
     buffered: bool,
     written: &D3D12_RESOURCE_DESC,
     read: &D3D12_RESOURCE_DESC,
 ) -> bool {
-    let Some((w, r)) = parts.first() else { return false };
-    let depth = |d: &D3D12_RESOURCE_DESC| {
-        if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
-            u32::from(d.DepthOrArraySize)
-        } else {
-            1
-        }
-    };
-    parts.len() == alias_parts(written) as usize
-        && parts.len() == alias_parts(read) as usize
-        && w.Footprint.Format == written.Format
-        && r.Footprint.Format == read.Format
-        && w.Footprint.Width == written.Width as u32
-        && w.Footprint.Height == written.Height
-        && w.Footprint.Depth == depth(written)
-        && r.Footprint.Width == read.Width as u32
-        && r.Footprint.Height == read.Height
-        && r.Footprint.Depth == depth(read)
+    let expected = alias_parts(written) as usize;
+    expected != 0
+        && part_count == expected
+        && part_count == alias_parts(read) as usize
+        && cached_written == AliasShape::from_desc(written)
+        && cached_read == AliasShape::from_desc(read)
         && buffered != direct(written.Format, read.Format)
 }
 
@@ -162,13 +191,12 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
         if let Some(stale) = stale {
             let n = THROUGH_STALE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
             if n <= 8 || n.is_power_of_two() {
-                let formats = |(w, r): &AliasPart| (w.Footprint.Format.0, r.Footprint.Format.0);
                 tracing::debug!(
                     times = n,
                     view = ?placed,
                     texture = ?source,
                     parts = stale.parts.len(),
-                    made_for = ?stale.parts.first().map(formats),
+                    made_for = ?(stale.written.format.0, stale.read.format.0),
                     formats_now = ?(of_from.Format.0, of_to.Format.0),
                     parts_now = ?(alias_parts(&of_from), alias_parts(&of_to)),
                     "alias copies: cached layouts no longer match source/view textures; rebuilding"
@@ -246,6 +274,8 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                 let [of_written, of_read] = rows;
                 let through = Arc::new(Through {
                     buffer,
+                    written: AliasShape::from_desc(&of_from),
+                    read: AliasShape::from_desc(&of_to),
                     parts: of_written.into_iter().zip(of_read).collect(),
                 });
                 map.insert(placed as usize, through.clone());
@@ -357,59 +387,90 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
 
 #[cfg(test)]
 mod alias_layout_tests {
-    use super::{AliasPart, direct_pair, through_fits};
+    use super::{AliasShape, alias_parts, direct_pair, through_fits};
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::Win32::Graphics::Dxgi::Common::*;
 
-    fn texture(format: DXGI_FORMAT, levels: u16, width: u64, height: u32) -> D3D12_RESOURCE_DESC {
+    fn texture(
+        format: DXGI_FORMAT,
+        levels: u16,
+        layers: u16,
+        width: u64,
+        height: u32,
+    ) -> D3D12_RESOURCE_DESC {
         D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
             Width: width,
             Height: height,
-            DepthOrArraySize: 1,
+            DepthOrArraySize: layers,
             MipLevels: levels,
             Format: format,
             SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
             ..Default::default()
         }
     }
 
-    fn layouts(written: &D3D12_RESOURCE_DESC, read: &D3D12_RESOURCE_DESC) -> Vec<AliasPart> {
-        let part = |d: &D3D12_RESOURCE_DESC, level: u32| D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
-            Offset: 0,
-            Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
-                Format: d.Format,
-                Width: (d.Width >> level) as u32,
-                Height: d.Height >> level,
-                Depth: 1,
-                RowPitch: 1024,
-            },
-        };
-        (0..u32::from(written.MipLevels))
-            .map(|level| (part(written, level), part(read, level)))
-            .collect()
+    #[test]
+    fn alias_layouts_rebuild_when_source_or_view_changes() {
+        let written = texture(DXGI_FORMAT_R32_UINT, 3, 1, 256, 256);
+        let read = texture(DXGI_FORMAT_R9G9B9E5_SHAREDEXP, 3, 1, 256, 256);
+        let cw = AliasShape::from_desc(&written);
+        let cr = AliasShape::from_desc(&read);
+        let parts = alias_parts(&written) as usize;
+        assert!(through_fits(cw, cr, parts, true, &written, &read));
+
+        // Different format of the same texel width at the same address.
+        let other_fmt = texture(DXGI_FORMAT_R16G16_FLOAT, 3, 1, 256, 256);
+        assert!(!through_fits(cw, cr, parts, true, &other_fmt, &read));
+
+        // Different mip count on either side.
+        let fewer_written = texture(DXGI_FORMAT_R32_UINT, 2, 1, 256, 256);
+        assert!(!through_fits(cw, cr, parts, true, &fewer_written, &read));
+        let fewer_read = texture(DXGI_FORMAT_R9G9B9E5_SHAREDEXP, 1, 1, 256, 256);
+        assert!(!through_fits(cw, cr, parts, true, &written, &fewer_read));
+
+        // Different dimensions with the same format and mip count.
+        let resized = texture(DXGI_FORMAT_R32_UINT, 3, 1, 128, 256);
+        assert!(!through_fits(cw, cr, parts, true, &resized, &read));
+
+        // Different resource dimension, sample desc, or texture layout.
+        let mut as_3d = written;
+        as_3d.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+        assert!(!through_fits(cw, cr, parts, true, &as_3d, &read));
+        let mut msaa = written;
+        msaa.SampleDesc.Count = 4;
+        assert!(!through_fits(cw, cr, parts, true, &msaa, &read));
+        let mut row_major = read;
+        row_major.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        assert!(!through_fits(cw, cr, parts, true, &written, &row_major));
+
+        // Buffer presence mismatch or zero parts.
+        assert!(!through_fits(cw, cr, parts, false, &written, &read));
+        assert!(!through_fits(cw, cr, 0, true, &written, &read));
     }
 
     #[test]
-    fn alias_layouts_rebuild_when_source_or_view_changes() {
-        let written = texture(DXGI_FORMAT_R32_UINT, 3, 256, 256);
-        let read = texture(DXGI_FORMAT_R9G9B9E5_SHAREDEXP, 3, 256, 256);
-        let parts = layouts(&written, &read);
-        assert!(through_fits(&parts, true, &written, &read));
-        // Different format of the same texel width at the same address.
-        let other_fmt = texture(DXGI_FORMAT_R16G16_FLOAT, 3, 256, 256);
-        assert!(!through_fits(&parts, true, &other_fmt, &read));
-        // Different mip count on either side.
-        let fewer_written = texture(DXGI_FORMAT_R32_UINT, 2, 256, 256);
-        assert!(!through_fits(&parts, true, &fewer_written, &read));
-        let fewer_read = texture(DXGI_FORMAT_R9G9B9E5_SHAREDEXP, 1, 256, 256);
-        assert!(!through_fits(&parts, true, &written, &fewer_read));
-        // Different dimensions with the same format and mip count.
-        let resized = texture(DXGI_FORMAT_R32_UINT, 3, 128, 256);
-        assert!(!through_fits(&parts, true, &resized, &read));
-        // Buffer presence mismatch or empty parts.
-        assert!(!through_fits(&parts, false, &written, &read));
-        assert!(!through_fits(&[], true, &written, &read));
+    fn alias_layouts_reject_same_part_count_with_different_mip_layer_split() {
+        // Both shapes have alias_parts() == 4 and identical mip-0 dimensions,
+        // but 2 layers x 2 mips has 128x128 subresources while 4 layers x 1 mip
+        // has four 256x256 slices.
+        let written_2x2 = texture(DXGI_FORMAT_R32_UINT, 2, 2, 256, 256);
+        let read_2x2 = texture(DXGI_FORMAT_R9G9B9E5_SHAREDEXP, 2, 2, 256, 256);
+        let written_4x1 = texture(DXGI_FORMAT_R32_UINT, 1, 4, 256, 256);
+        let read_4x1 = texture(DXGI_FORMAT_R9G9B9E5_SHAREDEXP, 1, 4, 256, 256);
+
+        assert_eq!(alias_parts(&written_2x2), 4);
+        assert_eq!(alias_parts(&written_4x1), 4);
+        assert_eq!(alias_parts(&read_2x2), 4);
+        assert_eq!(alias_parts(&read_4x1), 4);
+
+        let cw = AliasShape::from_desc(&written_2x2);
+        let cr = AliasShape::from_desc(&read_2x2);
+        assert!(through_fits(cw, cr, 4, true, &written_2x2, &read_2x2));
+        assert!(!through_fits(cw, cr, 4, true, &written_4x1, &read_4x1));
+        assert!(!through_fits(cw, cr, 4, true, &written_4x1, &read_2x2));
+        assert!(!through_fits(cw, cr, 4, true, &written_2x2, &read_4x1));
     }
 
     #[test]
