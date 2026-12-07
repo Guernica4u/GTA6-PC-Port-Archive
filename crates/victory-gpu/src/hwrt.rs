@@ -7121,7 +7121,7 @@ impl HwRtManager {
             if src_base < dst_base.checked_add(*dst_size)? && *dst_base < src_base.checked_add(src_size)? { return None; }
             let task = SanitizeTask::checked(src.checked_sub(src_base)?, dst.checked_sub(*dst_base)?,
                 src_size, *dst_size, count, limit, mode, kind)?;
-            Some((shadow.buffer.clone(), buffer.clone(), src_base, *dst_base, task))
+            Some((shadow.buffer.as_raw(), buffer.as_raw(), src_base, *dst_base, task))
         })();
         let Some((source, dest, src_base, dst_base, task)) = candidate else {
             self.flush_sanitize_graph(list, work);
@@ -7139,24 +7139,25 @@ impl HwRtManager {
             self.flush_sanitize_graph(list, work);
         }
         if let Some(i) = work.sanitize_graphs.iter().position(|g|
-            g.src.as_raw() == source.as_raw() && g.dst.as_raw() == dest.as_raw()
+            g.src.as_raw() == source && g.dst.as_raw() == dest
                 && g.src_base == src_base && g.dst_base == dst_base
                 && g.tasks.first().is_some_and(|t| (t.kind, t.mode) == (task.kind, task.mode)))
         {
             let graph = &mut work.sanitize_graphs[i];
             if graph.tasks.len() < 7 {
+                // Each checked task has at most two groups and the
+                // global overlap check above excludes every prior write.
+                // Seven tasks cannot exceed the dispatch limit.
                 graph.tasks.push(task);
-                // Partial groups may grow into an admissible group; final
-                // minimum count and padding are checked only at recording.
-                if pack_sanitize_graph(&graph.tasks).is_some() { return; }
-                graph.tasks.pop();
+                return;
             }
             self.record_graph(list, work.sanitize_graphs.swap_remove(i));
         }
         if work.sanitize_graphs.len() == 8 {
             self.flush_sanitize_graph(list, work);
         }
-        work.sanitize_graphs.push(SanitizeGraph { src: source, dst: dest, src_base, dst_base, tasks: vec![task] });
+        work.sanitize_graphs.push(SanitizeGraph { src: shadow.expect("validated shadow").buffer.clone(),
+            dst: work.piece.as_ref().expect("validated scratch").0.clone(), src_base, dst_base, tasks: vec![task] });
     }
 
     /// An empty geometry in the place of one of the title's (NaN vertices or
@@ -10735,6 +10736,46 @@ mod tests {
                 println!("SANITIZE_GRAPH_ADAPTIVE tasks={n} case={case} block={block} order={order:?} ns={ns:?} gpu_ns={gpu_ns:?} record_ns={record_ns:?} oracle=exact saved={saved} homogeneous={} frequency={frequency}", compact.is_some() as u8);
             }
         }
+        }
+    }
+
+    #[test]
+    fn checked_nonoverlapping_appends_always_pack() {
+        for len in 1..=7 {
+            let tasks:Vec<_>=(0..len).map(|i| SanitizeTask::checked(
+                i*2048,i*2048,65536,65536,if i%2==0 {65}else{64},20,0,0).unwrap()).collect();
+            for n in 1..=len as usize {
+                assert!(pack_sanitize_graph(&tasks[..n]).is_some());
+                for i in 0..n {
+                    for j in 0..i {
+                        assert!(!sanitize_destinations_overlap(0,tasks[i],0,tasks[j]));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore="paired sanitation append benchmark"]
+    fn sanitize_append_bench() {
+        use std::{hint::black_box,time::Instant};
+        for n in [2,5,7] {
+            let tasks:Vec<_>=(0..n).map(|i|SanitizeTask::checked(i*2048,i*2048,65536,65536,65,20,0,0).unwrap()).collect();
+            for block in 0..8 {
+                for new in if block%2==0 {[false,true,true,false]} else {[true,false,false,true]} {
+                    let mut group=Vec::with_capacity(n as usize);
+                    let start=Instant::now();
+                    for _ in 0..65536 {
+                        group.clear();
+                        for task in black_box(&tasks) {
+                            group.push(*task);
+                            if !new {assert!(black_box(pack_sanitize_graph(black_box(&group))).is_some());}
+                        }
+                        black_box(&group);
+                    }
+                    println!("sanitize_append,{n},{block},{new},{}",start.elapsed().as_nanos());
+                }
+            }
         }
     }
 
