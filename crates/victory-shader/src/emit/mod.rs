@@ -157,6 +157,15 @@ pub use shader::{
 /// The loop limit without an override: 2^20.
 pub const DEFAULT_LOOP_LIMIT: u32 = lower::LOOP_LIMIT;
 
+/// Use an in-bounds LDS address for masked-off reads.
+/// The shader cache keys on this option.
+pub fn guard_idle_lds_reads() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        crate::envs::var_os("VICTORY_GUARD_IDLE_LDS_READS").is_some_and(|value| value == "1")
+    })
+}
+
 /// Whether a pixel lane the console kills keeps running (`VICTORY_KILL_CONTINUE=1`; off unless
 /// set). A lane branch whose one side ends the program with no export (a kill: the console clears
 /// the lane's EXEC bit and jumps to `s_endpgm`) becomes a discard of the lanes that take it and a

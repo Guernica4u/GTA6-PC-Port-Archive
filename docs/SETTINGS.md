@@ -138,6 +138,7 @@ takes precedence over `VICTORY_WARM_JOBS`.
 | `VICTORY_QUAD_GUARD` | unset | 1, 2 | Gives 0 for a pixel quad read from a neighbour that did not run the block, against noise; 2 also covers pixel swizzle quad reads |
 | `VICTORY_KILL_CONTINUE` | unset | 0, 1 | Keeps killed pixels in their quad, for blinking frosted-glass lines |
 | `VICTORY_INDIRECT_SPLIT_AFTER_WRITE` | `1` | 0, 1 | An indirect draw recorded after a compute shader that writes buffers gets its own clamp pass, after that write, instead of one clamped before the title's culling rewrote its arguments (vehicle bodies missing or black, [#523](https://github.com/lobomfz/VIctory-xmem/issues/523)). Dispatches are not split. `0`: as before |
+| `VICTORY_GUARD_IDLE_LDS_READS` | unset | 0, 1 | Selects an in-bounds shared memory address for inactive lane reads. Uses a separate shader cache identity |
 
 ### Experimental speed switches
 

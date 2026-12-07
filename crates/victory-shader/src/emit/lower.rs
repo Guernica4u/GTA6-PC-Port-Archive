@@ -7826,6 +7826,11 @@ impl<'a> Lower<'a> {
             return Ok(());
         }
         let a = self.vgprs(inst, addr.as_ref().ok_or("an LDS address")?, 1)?[0];
+        let read_guard = if name.starts_with("ds_read") && super::guard_idle_lds_reads() {
+            guard
+        } else {
+            None
+        };
         // shortcut: LDS addresses are taken as dword-aligned and in bounds
         // (out-of-bounds console accesses read 0 and drop writes).
         let dword = |l: &mut Self, bytes: u32| -> V {
@@ -7833,7 +7838,12 @@ impl<'a> Lower<'a> {
             let o = l.s.m.i32(bytes);
             let at = l.s.m.bin(c, Bin::Add, a, o);
             let two = l.s.m.i32(2);
-            let index = l.s.m.bin(c, Bin::LShr, at, two);
+            let mut index = l.s.m.bin(c, Bin::LShr, at, two);
+            if let Some(active) = read_guard {
+                // Inactive lanes keep their destination but still reach the load.
+                let zero = l.s.m.i32(0);
+                index = l.s.m.select(c, active, index, zero);
+            }
             let lds = l.s.lds();
             l.s.m.element(c, lds, index)
         };
