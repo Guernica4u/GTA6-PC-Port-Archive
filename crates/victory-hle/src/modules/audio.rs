@@ -672,6 +672,12 @@ fn wake_decoder() {
     static DECODER: OnceLock<std::thread::Thread> = OnceLock::new();
     DECODER
         .get_or_init(|| {
+            if xma::f32_imdct_enabled() {
+                tracing::info!(
+                    avx2_fma = xma::f32_imdct_avx2_fma(),
+                    "XMA2 IMDCT uses the f32 fast path (VICTORY_XMA_F32=1)"
+                );
+            }
             std::thread::Builder::new()
                 .name("victory XMA decoder".into())
                 .spawn(|| {

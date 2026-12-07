@@ -476,7 +476,8 @@ fn parse_xma_f32(raw: &str) -> bool {
     )
 }
 
-fn xma_f32_on() -> bool {
+/// Whether the opt-in `f32` IMDCT path is active (`VICTORY_XMA_F32=1`; off by default).
+pub fn f32_imdct_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         std::env::var("VICTORY_XMA_F32")
@@ -485,8 +486,20 @@ fn xma_f32_on() -> bool {
     })
 }
 
+/// Whether this CPU supports the AVX2+FMA `f32` IMDCT butterfly kernel.
+pub fn f32_imdct_avx2_fma() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
 fn imdct_half(input: &[f32], out: &mut [f32], scale: f32) {
-    if xma_f32_on() {
+    if f32_imdct_enabled() {
         imdct_half_f32(input, out, scale);
     } else {
         imdct_half_f64(input, out, scale);
@@ -726,8 +739,7 @@ impl Rotations {
         }
         let mut len = 8;
         #[cfg(target_arch = "x86_64")]
-        let use_avx2_fma = std::arch::is_x86_feature_detected!("avx2")
-            && std::arch::is_x86_feature_detected!("fma");
+        let use_avx2_fma = f32_imdct_avx2_fma();
         while len <= m {
             let half = len / 2;
             let wr = &self.twiddle_re_f32[half - 1..][..half];
