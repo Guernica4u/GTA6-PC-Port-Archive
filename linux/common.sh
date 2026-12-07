@@ -413,7 +413,9 @@ larp_reexec_in_nix() {
 #     reported, for desktops without an inhibitor service (tiling window
 #     managers). Not under gamescope (Steam Deck Game Mode): xset there
 #     reaches only its nested Xwayland. The old settings are also saved to
-#     $XDG_RUNTIME_DIR, so the next launch restores them after a SIGKILL.
+#     $XDG_RUNTIME_DIR, one file per display, so the next launch on that
+#     display restores them after a SIGKILL, whether or not it changes them
+#     again.
 LARP_IDLE_HOLDER_PID=""
 LARP_IDLE_XSET_TIMEOUT=""
 LARP_IDLE_XSET_CYCLE=""
@@ -458,20 +460,45 @@ larp_idle_holder_running() {
 # Succeeds when the X server's screensaver and DPMS are the ones that blank
 # this screen and xset is there to change them.
 larp_xset_applies() {
+  local desktop=":${XDG_CURRENT_DESKTOP:-}:"
+  desktop="${desktop^^}"
   [[ -n "${DISPLAY:-}" && -z "${WAYLAND_DISPLAY:-}" && "${XDG_SESSION_TYPE:-x11}" != "wayland" ]] \
-    && [[ -z "${GAMESCOPE_WAYLAND_DISPLAY:-}" && "${XDG_CURRENT_DESKTOP:-}" != "gamescope" ]] \
+    && [[ -z "${GAMESCOPE_WAYLAND_DISPLAY:-}" && "$desktop" != *:GAMESCOPE:* ]] \
     && command -v xset >/dev/null 2>&1
 }
 
+# Prints the file that holds the settings to put back on this display; fails
+# without $XDG_RUNTIME_DIR or $DISPLAY.
+larp_xset_saved_file() {
+  [[ -n "${XDG_RUNTIME_DIR:-}" && -n "${DISPLAY:-}" ]] || return 1
+  printf '%s/larp-xset-idle-%s\n' "$XDG_RUNTIME_DIR" "${DISPLAY//[^A-Za-z0-9._-]/_}"
+}
+
+# Prints the start time of process <pid> (field 22 of /proc/<pid>/stat, in
+# clock ticks since boot); fails without /proc or that process.
+larp_proc_start_time() {
+  local stat
+  local -a fields
+  { read -r stat < "/proc/$1/stat"; } 2>/dev/null || return 1
+  # The command name (field 2) is in parentheses and may hold spaces.
+  read -r -a fields <<< "${stat##*) }"
+  [[ "${fields[19]:-}" =~ ^[0-9]+$ ]] || return 1
+  printf '%s\n' "${fields[19]}"
+}
+
 # Puts back the settings a launcher that was killed (SIGKILL) left in <file>:
-# "<pid> <display> <timeout or -> <cycle or -> <dpms: 1 if switched off>".
-# Fails while that launcher is still running; the settings are its to restore.
+# "<pid> <start time or -> <display> <timeout or -> <cycle or ->
+# <dpms: 1 if switched off>". Fails while that launcher is still running; the
+# settings are its to restore.
 larp_xset_restore_saved() {
-  local file="$1" pid="" display="" timeout="" cycle="" dpms=""
+  local file="$1" pid="" start="" display="" timeout="" cycle="" dpms="" now
   [[ -f "$file" ]] || return 0
-  read -r pid display timeout cycle dpms < "$file" || true
+  read -r pid start display timeout cycle dpms < "$file" || true
   if [[ "$pid" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null; then
-    return 1
+    # Another process may have the dead launcher's PID by now; the start time
+    # tells them apart. Without /proc, the PID alone has to do.
+    now="$(larp_proc_start_time "$pid")" || now="-"
+    [[ "$start" != "-" && "$now" != "-" && "$start" != "$now" ]] || return 1
   fi
   if [[ "$display" == "$DISPLAY" ]]; then
     [[ "$timeout" == "-" ]] || xset s "$timeout" "$cycle" 2>/dev/null || true
@@ -481,12 +508,10 @@ larp_xset_restore_saved() {
   return 0
 }
 
+# Switches the X server's screensaver and DPMS off, recording the old settings
+# in <saved file> (none if empty).
 larp_xset_idle_start() {
-  local saved="" state timeout cycle dpms
-  if [[ -n "${XDG_RUNTIME_DIR:-}" ]]; then
-    saved="$XDG_RUNTIME_DIR/larp-xset-idle"
-    larp_xset_restore_saved "$saved" || return 0
-  fi
+  local saved="$1" state timeout cycle dpms start
   state="$(larp_xset_idle_state)" || return 0
   read -r timeout cycle dpms <<< "$state"
 
@@ -495,7 +520,8 @@ larp_xset_idle_start() {
   [[ "$timeout" -eq 0 ]] || { LARP_IDLE_XSET_TIMEOUT="$timeout"; LARP_IDLE_XSET_CYCLE="$cycle"; }
   [[ "$dpms" != "on" ]] || LARP_IDLE_XSET_DPMS=1
   [[ -n "$LARP_IDLE_XSET_TIMEOUT" || "$LARP_IDLE_XSET_DPMS" -eq 1 ]] || return 0
-  if [[ -n "$saved" ]] && printf '%s %s %s %s %s\n' "$$" "$DISPLAY" \
+  start="$(larp_proc_start_time "$$")" || start="-"
+  if [[ -n "$saved" ]] && printf '%s %s %s %s %s %s\n' "$$" "$start" "$DISPLAY" \
     "${LARP_IDLE_XSET_TIMEOUT:--}" "${LARP_IDLE_XSET_CYCLE:--}" "$LARP_IDLE_XSET_DPMS" \
     > "$saved" 2>/dev/null; then
     LARP_IDLE_XSET_SAVED="$saved"
@@ -515,6 +541,12 @@ larp_xset_idle_start() {
 # Call as `larp_inhibit_idle_start || true`: a failure here (a closed standard
 # error, say) must not stop the game from starting.
 larp_inhibit_idle_start() {
+  # Settings a killed launcher left changed are put back first, also when
+  # this launch will not change them (turned off, or an inhibitor is held).
+  local saved="" saved_owned=0
+  if saved="$(larp_xset_saved_file)"; then
+    larp_xset_restore_saved "$saved" || saved_owned=1
+  fi
   larp_inhibit_idle_enabled || return 0
 
   local desktop=":${XDG_CURRENT_DESKTOP:-}:" tool=""
@@ -547,9 +579,10 @@ larp_inhibit_idle_start() {
     printf 'info: %s is not installed, so the desktop may blank the screen mid-game (gamepad input is not idle input).\n' "$tool" >&2
   fi
 
-  # A desktop that holds an inhibitor manages the X server's settings itself.
-  if [[ -z "$LARP_IDLE_HOLDER_PID" ]] && larp_xset_applies; then
-    larp_xset_idle_start
+  # A desktop that holds an inhibitor manages the X server's settings itself;
+  # a launcher still running on this display has already changed them.
+  if [[ -z "$LARP_IDLE_HOLDER_PID" && "$saved_owned" -eq 0 ]] && larp_xset_applies; then
+    larp_xset_idle_start "$saved"
   fi
   return 0
 }

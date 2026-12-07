@@ -52,12 +52,13 @@ for tool in bash env dirname basename mkdir mktemp rm sed tr realpath cat sleep 
 done
 
 # A model of the X server's screensaver and DPMS, kept in $XSET_STATE as
-# "<timeout> <cycle> <dpms: on|off|none>". It reads and prints what `xset q`
+# "<timeout> <cycle> <dpms: on|off|none>", for any display named ":fake*".
+# It reads and prints what `xset q`
 # does, and records every call in $LOG/xset.calls.
 cat > "$BIN/xset" <<'EOF'
 #!/usr/bin/env bash
 [[ -n "${XSET_NOLOG:-}" ]] || printf '%s\n' "$*" >> "$LOG/xset.calls"
-[[ "${DISPLAY:-}" == ":fake" ]] || { echo "xset: unable to open display" >&2; exit 1; }
+[[ "${DISPLAY:-}" == ":fake"* ]] || { echo "xset: unable to open display" >&2; exit 1; }
 read -r timeout cycle dpms < "$XSET_STATE"
 case "$*" in
   q)
@@ -407,6 +408,11 @@ assert_eq "gamescope (GAMESCOPE_WAYLAND_DISPLAY): xset is never called, nothing 
 run_case gamescope-desktop DISPLAY=:fake XDG_CURRENT_DESKTOP=gamescope --
 assert_eq "gamescope (XDG_CURRENT_DESKTOP=gamescope): xset is never called, nothing is claimed" \
   "|" "$(calls)|$(infos)"
+run_case gamescope-case DISPLAY=:fake XDG_CURRENT_DESKTOP=Gamescope --
+assert_eq "gamescope (XDG_CURRENT_DESKTOP=Gamescope, any case): xset is never called" "" "$(calls)"
+run_case gamescope-list DISPLAY=:fake XDG_CURRENT_DESKTOP=KDE:gamescope EXPECT_TOOL=kde-inhibit \
+  INHIBIT_EXIT=1 --
+assert_eq "gamescope (XDG_CURRENT_DESKTOP=KDE:gamescope, a list): xset is never called" "" "$(calls)"
 
 hide gnome-session-inhibit
 run_case gnome-missing DISPLAY=:fake WAYLAND_DISPLAY=wayland-0 XDG_SESSION_TYPE=wayland \
@@ -506,6 +512,74 @@ run_case kill-x11 DISPLAY=:fake XDG_SESSION_TYPE=x11 XDG_RUNTIME_DIR="$WORK/runt
 assert_eq "SIGKILL on X11: the next launch holds the screen awake, then restores the old settings" \
   "0 Disabled |$INITIAL" "$(xset_during)|$(state_after)"
 assert_eq "SIGKILL on X11: nothing is left saved after a clean exit" "" "$(ls "$WORK/runtime")"
+
+# kill_x11 <name> [VAR=value ...] : a launcher on X11 that is SIGKILLed while
+# the game runs, leaving the screen held awake and the old settings saved.
+kill_x11() {
+  local name="$1"
+  shift
+  start_bg "$name" DISPLAY=:fake XDG_SESSION_TYPE=x11 XDG_RUNTIME_DIR="$WORK/runtime" UMU_HOLD=1 "$@"
+  wait_for "$LOG/umu.started"
+  kill -KILL "$pid" 2>/dev/null
+  wait "$pid" 2>/dev/null
+  kill -KILL -- "-$pid" 2>/dev/null
+}
+
+# The saved settings are put back even when this launch does not change them.
+kill_x11 kill-optout
+run_case kill-optout DISPLAY=:fake XDG_SESSION_TYPE=x11 XDG_RUNTIME_DIR="$WORK/runtime" \
+  LARP_LINUX_INHIBIT_IDLE=0 --
+assert_eq "SIGKILL on X11, next launch with LARP_LINUX_INHIBIT_IDLE=0: the old settings are restored" \
+  "$INITIAL|" "$(state_after)|$(ls "$WORK/runtime")"
+
+kill_x11 kill-inhibitor
+run_case kill-inhibitor DISPLAY=:fake XDG_SESSION_TYPE=x11 XDG_RUNTIME_DIR="$WORK/runtime" \
+  XDG_CURRENT_DESKTOP=KDE EXPECT_TOOL=kde-inhibit --
+assert_eq "SIGKILL on X11, next launch holds an inhibitor: the old settings are restored" \
+  "kde-inhibit |$INITIAL|" "$(tools_during)|$(state_after)|$(ls "$WORK/runtime")"
+
+# One display's saved settings are not another display's to use or drop.
+kill_x11 kill-display
+run_case kill-display-other DISPLAY=:fake2 XDG_SESSION_TYPE=x11 XDG_RUNTIME_DIR="$WORK/runtime" --
+run_case kill-display DISPLAY=:fake XDG_SESSION_TYPE=x11 XDG_RUNTIME_DIR="$WORK/runtime" --
+assert_eq "SIGKILL on X11, a launch on another display first: the next launch here still restores" \
+  "$INITIAL|" "$(state_after)|$(ls "$WORK/runtime")"
+
+# The saved file names a PID that a later process may get once the launcher is
+# dead; only the PID together with its start time means the launcher is alive.
+# reown <file> <pid> [start time] : points the saved settings at <pid>.
+reown() {
+  local file="$1" new_pid="$2" start="${3:-}" fields
+  read -r -a fields < "$file"
+  fields[0]="$new_pid"
+  [[ -z "$start" ]] || fields[1]="$start"
+  printf '%s\n' "${fields[*]}" > "$file"
+}
+proc_start() { local s f; read -r s < "/proc/$1/stat"; read -r -a f <<< "${s##*) }"; echo "${f[19]}"; }
+saved_file() { ls "$WORK/runtime"/larp-xset-idle* 2>/dev/null; }
+
+kill_x11 kill-reused
+sleep 0.1
+sleep 30 &
+reuser=$!
+reown "$(saved_file)" "$reuser"
+run_case kill-reused DISPLAY=:fake XDG_SESSION_TYPE=x11 XDG_RUNTIME_DIR="$WORK/runtime" --
+assert_eq "SIGKILL on X11, its PID reused by another process: the next launch restores" \
+  "$INITIAL|" "$(state_after)|$(saved_file)"
+kill "$reuser" 2>/dev/null
+
+# Positive control: a PID whose start time matches is a launcher still
+# running, and its settings are left alone.
+kill_x11 kill-alive
+command rm -f "$LOG/xset.calls"
+sleep 30 &
+alive=$!
+reown "$(saved_file)" "$alive" "$(proc_start "$alive")"
+run_case kill-alive DISPLAY=:fake XDG_SESSION_TYPE=x11 XDG_RUNTIME_DIR="$WORK/runtime" --
+assert_eq "a launcher still running on this display: its saved settings are left alone" \
+  "0 600 off|1|" "$(state_after)|$(saved_file | wc -l | tr -d ' ')|$(calls)"
+kill "$alive" 2>/dev/null
+command rm -f "$WORK/runtime"/larp-xset-idle*
 set +m
 
 if [[ "$FAILED" -ne 0 ]]; then
