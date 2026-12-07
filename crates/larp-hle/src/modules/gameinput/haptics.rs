@@ -81,6 +81,7 @@ static HOOKED: AtomicBool = AtomicBool::new(false);
 static PLAYER_STARTED: AtomicBool = AtomicBool::new(false);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static STREAMING: AtomicBool = AtomicBool::new(false);
+static LIVE_DISABLED: AtomicBool = AtomicBool::new(false);
 static STOPPING: AtomicBool = AtomicBool::new(false);
 static LOG: AtomicBool = AtomicBool::new(false);
 static DESCRIBED: AtomicBool = AtomicBool::new(false);
@@ -152,7 +153,7 @@ fn rumble_mix_from_env() -> f32 {
 /// DualSense hardware does not mute USB channels 3 and 4.
 #[cfg(any(windows, test))]
 pub(super) fn is_streaming() -> bool {
-    STREAMING.load(Ordering::Acquire)
+    STREAMING.load(Ordering::Acquire) && !LIVE_DISABLED.load(Ordering::Acquire)
 }
 
 /// Records the title's latest `SetRumbleState(low, high)` main-motor levels for
@@ -614,10 +615,71 @@ fn wait_for_retry(since_seq: u64, timeout: std::time::Duration) {
 /// on USB replug instead of waiting out the 3-second retry sleep.
 #[cfg(windows)]
 pub(super) fn on_playstation_connected() {
-    if HOOKED.load(Ordering::Acquire) && !STOPPING.load(Ordering::Acquire) {
+    if HOOKED.load(Ordering::Acquire)
+        && !STOPPING.load(Ordering::Acquire)
+        && !LIVE_DISABLED.load(Ordering::Acquire)
+    {
         start_player();
         wake_player();
     }
+}
+
+/// Updates the USB actuator gain live in dB (clamped to `-24..=24` dB).
+pub(super) fn set_gain_db(db: f32) {
+    if !db.is_finite() {
+        return;
+    }
+    let linear = 10f32.powf(db.clamp(-24.0, 24.0) / 20.0);
+    GAIN.store(linear.to_bits(), Ordering::Relaxed);
+}
+
+/// Whether the PadHaptics mixer hook is installed (so live toggling is available).
+#[cfg(windows)]
+pub(super) fn is_hooked() -> bool {
+    HOOKED.load(Ordering::Acquire)
+}
+
+/// Applies a live USB PadHaptics mode (`"0"`, `"1"`, or `"auto"`) from the F10
+/// menu. Returns `true` if applied immediately, or `false` if the mixer hook
+/// was disabled at startup (requires restart).
+#[cfg(windows)]
+pub(super) fn set_live_mode(mode: &str) -> bool {
+    if !HOOKED.load(Ordering::Acquire) || STOPPING.load(Ordering::Acquire) {
+        return false;
+    }
+    match parse_haptics_setting(Some(mode)) {
+        HapticsSetting::Off => {
+            LIVE_DISABLED.store(true, Ordering::Release);
+            ACTIVE.store(false, Ordering::Release);
+            if let Some(ring) = lock().as_mut() {
+                ring.clear();
+            }
+        }
+        HapticsSetting::ForceOn => {
+            LIVE_DISABLED.store(false, Ordering::Release);
+            if PLAYER_STARTED.load(Ordering::Acquire) {
+                ACTIVE.store(true, Ordering::Release);
+            } else {
+                start_player();
+            }
+        }
+        HapticsSetting::Auto => {
+            LIVE_DISABLED.store(false, Ordering::Release);
+            if super::playstation::present() {
+                if PLAYER_STARTED.load(Ordering::Acquire) {
+                    ACTIVE.store(true, Ordering::Release);
+                } else {
+                    start_player();
+                }
+            } else {
+                ACTIVE.store(false, Ordering::Release);
+                if let Some(ring) = lock().as_mut() {
+                    ring.clear();
+                }
+            }
+        }
+    }
+    true
 }
 
 /// Stops ring capture and signals the WASAPI player thread to stop on exit.
@@ -644,6 +706,7 @@ pub(super) fn reset_for_test() {
     STOPPING.store(false, Ordering::Release);
     ACTIVE.store(false, Ordering::Release);
     STREAMING.store(false, Ordering::Release);
+    LIVE_DISABLED.store(false, Ordering::Release);
     RUMBLE_LEVELS.store(0, Ordering::Relaxed);
 }
 
@@ -763,8 +826,8 @@ pub(super) unsafe fn apply_asked(base: usize, size: usize) {
 #[cfg(windows)]
 mod player {
     use super::{
-        BACKLOG, FRAME, GAIN, LOG, RATE, RUMBLE_MIX, Resampler, RumbleSynth, STOPPING, STREAMING,
-        current_rumble, interleave_limited, lock,
+        BACKLOG, FRAME, GAIN, LIVE_DISABLED, LOG, RATE, RUMBLE_MIX, Resampler, RumbleSynth,
+        STOPPING, STREAMING, current_rumble, interleave_limited, lock,
     };
     use std::sync::atomic::Ordering;
     use std::time::{Duration, Instant};
@@ -993,6 +1056,10 @@ mod player {
                 std::thread::sleep(Duration::from_millis(3));
                 if STOPPING.load(Ordering::Acquire) {
                     break;
+                }
+                if LIVE_DISABLED.load(Ordering::Acquire) {
+                    synth = RumbleSynth::new();
+                    continue;
                 }
                 let padding = client.GetCurrentPadding()?;
                 if padding >= target {
@@ -1327,5 +1394,22 @@ mod tests {
         assert_eq!(parse_rumble_mix(Some("1.0")), 1.0);
         assert_eq!(parse_rumble_mix(Some("5.0")), 1.5);
         assert_eq!(parse_rumble_mix(Some("nan")), DEFAULT_RUMBLE_MIX);
+    }
+
+    #[test]
+    fn live_gain_updates_linear_scale_and_clamps() {
+        set_gain_db(0.0);
+        assert!((f32::from_bits(GAIN.load(Ordering::Relaxed)) - 1.0).abs() < 1e-5);
+        set_gain_db(6.0);
+        assert!((f32::from_bits(GAIN.load(Ordering::Relaxed)) - 1.995_262).abs() < 1e-4);
+        set_gain_db(100.0);
+        let max_scale = 10f32.powf(24.0 / 20.0);
+        assert!((f32::from_bits(GAIN.load(Ordering::Relaxed)) - max_scale).abs() < 1e-4);
+        set_gain_db(-100.0);
+        let min_scale = 10f32.powf(-24.0 / 20.0);
+        assert!((f32::from_bits(GAIN.load(Ordering::Relaxed)) - min_scale).abs() < 1e-5);
+        set_gain_db(f32::NAN);
+        set_gain_db(f32::INFINITY);
+        assert!((f32::from_bits(GAIN.load(Ordering::Relaxed)) - min_scale).abs() < 1e-5);
     }
 }
