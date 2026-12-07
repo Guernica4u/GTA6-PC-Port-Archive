@@ -37,7 +37,6 @@
 //! bytes are compared on the CPU afterwards, as for any unordered access
 //! view): a dirty-page mask written by the shader would bound both.
 
-use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use larp_shader::emit::{MEMORY_FAULTS, MEMORY_PAGES};
@@ -45,7 +44,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 
 use crate::askwhy::{Ask, Who};
 use crate::descriptor::host::HostHeap;
-use crate::host::{HostList, host};
+use crate::host::{FastMap, FastSet, HostList, host};
 use crate::shadow::Shadow;
 
 /// Copies that can be numbered (the run of heap slots is one longer). A
@@ -74,7 +73,7 @@ struct Memory {
     copies: Vec<Option<Numbered>>,
     /// Numbered copies by their `Arc` (its address while numbered) and
     /// section ([`Numbered::section`]; `u64::MAX` for a whole copy).
-    by_shadow: HashMap<(usize, u64), CopyNumber>,
+    by_shadow: FastMap<(usize, u64), CopyNumber>,
     /// Zero-based copy indices given back, free.
     free: Vec<CopyNumber>,
     /// Numbers handed out so far: each hand-out's id (`Numbered::id`).
@@ -82,13 +81,13 @@ struct Memory {
     /// Per host view heap (by address): the first slot of its run, the
     /// hand-out whose view each slot shows (0: the null view), and
     /// `handed` when the run was last brought up to date.
-    heaps: HashMap<usize, HeapRun>,
+    heaps: FastMap<usize, HeapRun>,
     /// The frame the faults were last read in.
     frame: u64,
     /// The frame now, for `Numbered::used`.
     now: u64,
     /// Pages asked for this frame that are not the title's memory.
-    refused: std::collections::HashSet<u64>,
+    refused: FastSet<u64>,
 }
 
 /// A numbered copy.
@@ -271,13 +270,13 @@ impl Memory {
             copy_numbers: vec![0; MEMORY_PAGES as usize],
             faults,
             copies: Vec::new(),
-            by_shadow: HashMap::new(),
+            by_shadow: FastMap::default(),
             free: Vec::new(),
             handed: 0,
-            heaps: HashMap::new(),
+            heaps: FastMap::default(),
             frame: u64::MAX,
             now: crate::frame::current(),
-            refused: Default::default(),
+            refused: FastSet::default(),
         })
     }
 
@@ -353,23 +352,15 @@ impl Memory {
                 // for: a structure is more than 64 KiB.
                 // shortcut: a page of a title buffer inside this one that
                 // has a copy of its own is given this copy too.
-                let mut pages = Vec::new();
+                let copy_num = CopyNumber::try_from(n + 1).expect("copy number is bounded by COPIES");
                 let (first, len) = {
                     let (first, len) = shadow.span();
                     section.map_or((first, len), |(at, n)| (first + at, n))
                 };
-                let mut at = first.next_multiple_of(PAGE);
-                while at + PAGE <= first + len && at / PAGE < u64::from(MEMORY_PAGES) - 1 {
-                    if self.copy_number(at / PAGE) == 0 {
-                        self.fill(
-                            at / PAGE,
-                            CopyNumber::try_from(n + 1).expect("copy number is bounded by COPIES"),
-                            (at - first) as u32,
-                        );
-                        pages.push((at / PAGE) as u32);
-                    }
-                    at += PAGE;
-                }
+                // SAFETY: `self.directory.1` maps `MEMORY_PAGES * 2` u32s.
+                let pages = unsafe {
+                    fill_directory_span(self.directory.1, &mut self.copy_numbers, first, len, copy_num)
+                };
                 self.copies[n] = Some(Numbered {
                     shadow: shadow.clone(),
                     id: self.handed,
@@ -419,21 +410,6 @@ impl Memory {
         }
     }
 
-    /// Empties directory entry `page`: the number first, so that a shader
-    /// that sees no number reads no offset.
-    fn empty(&mut self, page: u64) {
-        let page = page as usize;
-        let at = page * 2;
-        self.copy_numbers[page] = 0;
-        // SAFETY: inside the directory's mapping.
-        unsafe {
-            let entry = self.directory.1.add(at);
-            entry.write_volatile(0);
-            std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
-            entry.add(1).write_volatile(0);
-        }
-    }
-
     /// A free number (index into `copies`, whose entry is then None): a
     /// new one while there are, else one given back, else the one whose
     /// copy was named longest ago, if that was [`IDLE_FRAMES`] or more ago.
@@ -468,12 +444,12 @@ impl Memory {
 
     /// [`Memory::give_back`], with the copy that had the number.
     fn take_back(&mut self, n: usize) -> Option<Numbered> {
-        let c = self.copies.get_mut(n).and_then(Option::take)?;
+        let mut c = self.copies.get_mut(n).and_then(Option::take)?;
         let number = CopyNumber::try_from(n + 1).expect("copy number is bounded by COPIES");
-        for &page in &c.pages {
-            if self.copy_number(u64::from(page)) == number {
-                self.empty(u64::from(page));
-            }
+        // SAFETY: `self.directory.1` maps `MEMORY_PAGES * 2` u32s and every page in
+        // `c.pages` is in bounds of `self.copy_numbers`.
+        unsafe {
+            empty_directory_pages(self.directory.1, &mut self.copy_numbers, &mut c.pages, number);
         }
         self.by_shadow.remove(&c.key());
         self.free
@@ -547,6 +523,87 @@ impl Memory {
     fn name(&mut self, address: u64) {
         let _ = self.map(address);
         let _ = self.map((address & !(CELL - 1)) + CELL);
+    }
+}
+
+/// Fills every empty directory page fully contained in `[first, first + len)`
+/// with `copy_num` and its byte offset from `first`, issuing **one** `SeqCst`
+/// fence between writing all offsets and publishing all copy numbers (instead
+/// of one fence per 64 KiB page).
+///
+/// # Safety
+/// `dir` must point to at least `copy_numbers.len() * 2` writable `u32` slots.
+unsafe fn fill_directory_span(
+    dir: *mut u32,
+    copy_numbers: &mut [CopyNumber],
+    first: u64,
+    len: u64,
+    copy_num: CopyNumber,
+) -> Vec<u32> {
+    let limit = (copy_numbers.len() as u64).saturating_sub(1);
+    let mut pages = Vec::new();
+    let Some(mut at) = first.checked_next_multiple_of(PAGE) else {
+        return pages;
+    };
+    let end = first.saturating_add(len);
+    // Pass 1: stream all offsets while copy numbers remain 0 (invisible to shaders).
+    while at.saturating_add(PAGE) <= end && at / PAGE < limit {
+        let p = (at / PAGE) as usize;
+        if copy_numbers[p] == 0 {
+            let offset = (at - first) as u32;
+            // SAFETY: `p < copy_numbers.len()` and caller guarantees `dir` has `len * 2` u32s.
+            unsafe { dir.add(p * 2 + 1).write_volatile(offset) };
+            pages.push(p as u32);
+        }
+        at += PAGE;
+    }
+    if !pages.is_empty() {
+        // One fence guarantees every offset is visible in WC/device memory
+        // before any copy number transitions from 0 to `copy_num`.
+        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+        let n = u32::from(copy_num);
+        for &page in &pages {
+            let p = page as usize;
+            copy_numbers[p] = copy_num;
+            // SAFETY: `p < copy_numbers.len()` as above.
+            unsafe { dir.add(p * 2).write_volatile(n) };
+        }
+    }
+    pages
+}
+
+/// Empties every page in `pages` that still holds `number`, issuing **one**
+/// `SeqCst` fence between zeroing all copy numbers and zeroing all offsets.
+///
+/// # Safety
+/// `dir` must point to at least `copy_numbers.len() * 2` writable `u32` slots,
+/// and every entry in `pages` must be `< copy_numbers.len()`.
+unsafe fn empty_directory_pages(
+    dir: *mut u32,
+    copy_numbers: &mut [CopyNumber],
+    pages: &mut Vec<u32>,
+    number: CopyNumber,
+) {
+    // Pass 1: zero every matching page's copy number first so shaders stop
+    // reading its offset.
+    pages.retain(|&page| {
+        let p = page as usize;
+        if copy_numbers[p] == number {
+            copy_numbers[p] = 0;
+            // SAFETY: caller guarantees `p < copy_numbers.len()` and `dir` length.
+            unsafe { dir.add(p * 2).write_volatile(0) };
+            true
+        } else {
+            false
+        }
+    });
+    if !pages.is_empty() {
+        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+        for &page in pages.iter() {
+            let p = page as usize;
+            // SAFETY: as above.
+            unsafe { dir.add(p * 2 + 1).write_volatile(0) };
+        }
     }
 }
 
@@ -758,6 +815,8 @@ pub(crate) fn ready(
     let key = |kind: usize, value: u64| 3 << 62 | kind << 59 | (value as usize & ((1 << 59) - 1));
     let looks = [(0, 2, true), (1, 3, writes)];
     let now = m.now;
+    let mut to_refresh: Vec<(Arc<Shadow>, u64, u64)> = Vec::new();
+    let mut to_write: Vec<(Arc<Shadow>, u64, u64)> = Vec::new();
     for (epoch, each, wanted) in looks {
         if !wanted || !list.first_use(key(epoch, m.handed)) {
             continue;
@@ -782,7 +841,7 @@ pub(crate) fn ready(
             }
             if each == 2 {
                 count(W_REFRESHED, len);
-                c.shadow.refresh(list, start, len, Ask::sizeless(Who::RtWhole));
+                to_refresh.push((c.shadow.clone(), start, len));
             } else if c.shadow.uploaded() {
                 // A buffer object the title made for the CPU to write and the
                 // GPU to read: that a program storing by address could reach
@@ -790,15 +849,27 @@ pub(crate) fn ready(
                 // (counted).
                 crate::bufobj::directory_declared();
             } else {
-                c.shadow.gpu_writes(list, start, len);
+                to_write.push((c.shadow.clone(), start, len));
             }
         }
     }
-    if first_read {
-        list.keep(&m.directory.0);
-        list.keep(&m.faults.0);
+    let keep_buffers = first_read.then(|| (m.directory.0.clone(), m.faults.0.clone()));
+    let ready = Ready { directory: m.directory.2, faults: m.faults.2, base };
+    // Release `MEMORY` before running potentially expensive `Shadow::refresh` /
+    // `Shadow::gpu_writes` / `list.keep` work so other recording threads are
+    // never serialized behind this list's shadow updates.
+    drop(guard);
+    for (shadow, start, len) in to_refresh {
+        shadow.refresh(list, start, len, Ask::sizeless(Who::RtWhole));
     }
-    Some(Ready { directory: m.directory.2, faults: m.faults.2, base })
+    for (shadow, start, len) in to_write {
+        shadow.gpu_writes(list, start, len);
+    }
+    if let Some((directory, faults)) = keep_buffers {
+        list.keep(&directory);
+        list.keep(&faults);
+    }
+    Some(ready)
 }
 
 #[cfg(test)]
@@ -831,5 +902,108 @@ mod tests {
         // Named in a frame after the one asked about (another thread moved
         // the frame on): not idle.
         assert!(!orphaned(1, used, used - 1));
+    }
+
+    #[test]
+    fn batched_directory_fill_and_empty_preserve_other_copies_and_offsets() {
+        const TOTAL_PAGES: usize = 256;
+        let mut dir = vec![0u32; TOTAL_PAGES * 2];
+        let mut copy_numbers = vec![0 as CopyNumber; TOTAL_PAGES];
+
+        // Pre-populate page 12 with another copy (number 9) to verify fill does not overwrite it.
+        copy_numbers[12] = 9;
+        dir[12 * 2] = 9;
+        dir[12 * 2 + 1] = 0x1234;
+
+        // Fill an unaligned span covering full pages 10..20 (skipping already-occupied page 12).
+        let first = 10 * PAGE - 0x400;
+        let len = 10 * PAGE + 0x800;
+        // SAFETY: `dir` holds `TOTAL_PAGES * 2` u32s.
+        let mut pages = unsafe {
+            fill_directory_span(dir.as_mut_ptr(), &mut copy_numbers, first, len, 5)
+        };
+        assert_eq!(pages, vec![10, 11, 13, 14, 15, 16, 17, 18, 19]);
+        assert_eq!(copy_numbers[12], 9);
+        assert_eq!(dir[12 * 2], 9);
+        assert_eq!(dir[12 * 2 + 1], 0x1234);
+        for &p in &pages {
+            let p = p as usize;
+            assert_eq!(copy_numbers[p], 5);
+            assert_eq!(dir[p * 2], 5);
+            assert_eq!(dir[p * 2 + 1], (p as u64 * PAGE - first) as u32);
+        }
+
+        // Simulate page 14 being reassigned to another copy before eviction; empty must leave it alone.
+        copy_numbers[14] = 7;
+        dir[14 * 2] = 7;
+        dir[14 * 2 + 1] = 0x5678;
+
+        // SAFETY: `pages` indices are all `< TOTAL_PAGES`.
+        unsafe {
+            empty_directory_pages(dir.as_mut_ptr(), &mut copy_numbers, &mut pages, 5);
+        }
+        assert_eq!(copy_numbers[14], 7);
+        assert_eq!(dir[14 * 2], 7);
+        assert_eq!(dir[14 * 2 + 1], 0x5678);
+        for p in [10usize, 11, 13, 15, 16, 17, 18, 19] {
+            assert_eq!(copy_numbers[p], 0);
+            assert_eq!(dir[p * 2], 0);
+            assert_eq!(dir[p * 2 + 1], 0);
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_directory_batch_vs_per_page_fence() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        const PAGES: usize = 8_192; // 512 MiB section
+        const RUNS: usize = 1_000;
+        let mut dir = vec![0u32; (PAGES + 2) * 2];
+        let mut copy_numbers = vec![0 as CopyNumber; PAGES + 2];
+
+        // Old: per-page SeqCst fence on fill + empty.
+        let t0 = Instant::now();
+        for _ in 0..RUNS {
+            for p in 0..PAGES {
+                copy_numbers[p] = 1;
+                unsafe {
+                    let e = dir.as_mut_ptr().add(p * 2);
+                    e.add(1).write_volatile((p as u32) * PAGE as u32);
+                    std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+                    e.write_volatile(1);
+                }
+            }
+            for p in 0..PAGES {
+                copy_numbers[p] = 0;
+                unsafe {
+                    let e = dir.as_mut_ptr().add(p * 2);
+                    e.write_volatile(0);
+                    std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+                    e.add(1).write_volatile(0);
+                }
+            }
+        }
+        let old_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        black_box(&dir);
+
+        // New: one SeqCst fence per batch fill + one per batch empty.
+        let t0 = Instant::now();
+        for _ in 0..RUNS {
+            let mut pages = unsafe {
+                fill_directory_span(dir.as_mut_ptr(), &mut copy_numbers, 0, PAGES as u64 * PAGE, 1)
+            };
+            unsafe {
+                empty_directory_pages(dir.as_mut_ptr(), &mut copy_numbers, &mut pages, 1);
+            }
+        }
+        let new_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        black_box(&dir);
+
+        eprintln!(
+            "directory fill+empty ({RUNS} x {PAGES} pages): per-page mfence {old_ms:.2} ms -> batched 1 mfence {new_ms:.2} ms ({:.1}x)",
+            old_ms / new_ms.max(0.001)
+        );
     }
 }
