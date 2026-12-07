@@ -17391,6 +17391,20 @@ impl Host {
             StreamlineHudlessPlan::BlitSinglePlane => {
                 let dst = crate::hudless::plane_copy([width, height], format);
                 let blit = single_copy.zip(dst);
+                if blit.is_some() {
+                    static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                    if !ONCE.swap(true, Ordering::Relaxed) {
+                        tracing::info!(
+                            first = ?own,
+                            picture = ?(width, height),
+                            format = format.0,
+                            exposure = crate::planes::exposure_ev(),
+                            aspect_viewport = crate::planes::aspect_viewport([width, height]).is_some(),
+                            whole,
+                            "Streamline: scaled single-plane present — blitting HUD-less copy to output size"
+                        );
+                    }
+                }
                 let tagged = blit.as_ref().map(|(_, dst)| dst.clone());
                 (tagged, blit, None, None)
             }
