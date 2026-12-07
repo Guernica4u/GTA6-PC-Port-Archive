@@ -91,8 +91,10 @@ impl Sensors {
 mod tests {
     use super::*;
 
-    /// This PC's processor answers.
+    /// This PC's processor answers (it reads the machine's own counters, so it is run by hand:
+    /// `cargo test -- --ignored the_processor_is_read`).
     #[test]
+    #[ignore = "reads this machine's performance counters"]
     fn the_processor_is_read() {
         let mut s = Sensors::default();
         s.read();

@@ -312,13 +312,3 @@ impl GameMeter {
         pct
     }
 }
-
-#[cfg(test)]
-mod tests {
-    /// This PC's modules are named (printed with `--nocapture`).
-    #[test]
-    fn the_memory_is_read() {
-        println!("memory: {:?}", super::memory_modules());
-        println!("processor: {:?}", super::cpu_name());
-    }
-}
