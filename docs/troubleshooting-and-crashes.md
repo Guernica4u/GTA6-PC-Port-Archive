@@ -85,6 +85,7 @@ Use this guide to diagnose any startup error, exit code, or mid-game crash in se
 - **`unsupported build`:** the BLAKE3 hash of `game_scarlett_master.exe` is not the supported Xbox Series master. Replace the executable/dump with a complete supported package; other builds have no hooks and are not runnable.
 - **`ttdb graphics` / `rpf` `FAIL` or `WARN`:** the line names the missing or short file and its one-line fix. Restore `data\ttdb\graphics\ttdb_graphics.ttpf` (`34,411,776` bytes) and the top-level `.rpf` archives (`appdata0.rpf`, `common.rpf`, `levels.rpf`, …) from a complete dump, keeping them beside `game_scarlett_master.exe`.
 - `--json` prints the same result as one object (`build`, `hash`, `checks`, `exit_status`) for scripts; without it the report is human-readable. `--strict` makes warnings (such as a missing `MicrosoftGame.config` or an optional archive) exit `1`.
+- **`verify` vs `doctor`:** they answer different questions. `larp verify` owns the game-build and dump-completeness contract: is this the supported `game_scarlett_master.exe` BLAKE3, with the files the layer reads? The separate `larp doctor` command owns the runtime layout/configuration/toolchain contract: is `larp.exe` packaged with its shader-replace, D3D12 runtime, DLSS/FSR and cache/data folders? Both may inspect the same game files, but a passing `verify` does not replace `doctor` (and vice versa). `verify` asks the layer's own `larp_game::identify` for build support; it keeps no second build table.
 
 ---
 

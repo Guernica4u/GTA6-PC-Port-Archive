@@ -1,8 +1,12 @@
 //! `larp verify`: is this game dump a supported, complete build?
 //!
-//! The layer identifies a build by the BLAKE3 hash of the original title
-//! executable; the same hash, the same build table and the same file checks
-//! are used here, so a dump that passes can be handed to `larp run`.
+//! This is the game-build and dump-completeness contract: the BLAKE3 hash of
+//! the original title executable, the build table the layer itself uses
+//! (`larp_game::identify`), and the files the layer reads from the dump.
+//! The runtime's layout, configuration and toolchain are `larp doctor`'s
+//! contract; both may look at the same game files, but they answer different
+//! questions. Build support is always asked of `larp_game::identify`, never
+//! answered from a table copied here.
 
 use std::fmt::Write as _;
 use std::io::Read;
@@ -638,6 +642,30 @@ mod tests {
                 .any(|check| check.id == "ttdb-graphics" && check.fix.is_some())
         );
         assert_eq!(evaluate(&facts, true, supported).exit_status, 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The JSON object and the report's exit status are one value, not two:
+    /// a supported dump with exactly one warning is `0` normally and `1`
+    /// with `--strict`, in both places. The process-level half of this is
+    /// `tests/verify_cli.rs`.
+    #[test]
+    fn a_single_warning_is_zero_normally_and_one_in_json_and_report_under_strict() {
+        let dir = fake_dump("json-strict-parity");
+        std::fs::remove_file(dir.join(MANIFEST)).expect("removing the manifest");
+        let facts = collect(&dir);
+        for (strict, expected) in [(false, 0_u8), (true, 1_u8)] {
+            let report = evaluate(&facts, strict, supported);
+            assert!(report.supported, "{report:?}");
+            assert_eq!(report.summary.warn, 1, "{report:?}");
+            assert_eq!(report.summary.fail, 0, "{report:?}");
+            assert_eq!(report.exit_status, expected, "{report:?}");
+            let json = report.to_json();
+            assert!(
+                json.contains(&format!("\"exit_status\": {expected}")),
+                "strict={strict}, expected {expected}:\n{json}"
+            );
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 
