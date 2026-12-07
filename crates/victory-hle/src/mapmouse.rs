@@ -12,10 +12,14 @@
 //! - the map's own cursor follows the Windows cursor;
 //! - a left click (no drag) presses A: a waypoint where the cursor is, or the
 //!   blip under it;
-//! - left or middle drag pans the map 1:1 under the cursor;
+//! - holding the left button and moving pans the map 1:1 under the cursor for
+//!   the whole hold (the pan is fed by every move and, while the button is
+//!   down, by the pad poll too, so a lost move message cannot stop it); letting
+//!   go — on the map or off it, with the focus or after the map closed — ends
+//!   the pan;
 //! - the wheel zooms around the cursor;
 //! - a middle click presses X, a right click B (back), the side buttons LB and
-//!   RB.
+//!   RB. The middle button never pans: only the left one does.
 //!
 //! Hooks: `MapInputHandler` update / bind / unbind / destructor (which handler
 //! is live), the call that fetches the handler's `MapCam` (where the cursor,
@@ -84,12 +88,12 @@ enum MapButton {
 }
 
 /// The pad press a map click makes: the left button on release (so a drag is
-/// not a click), the middle on release, the right and the side buttons on
-/// press, as in play.
+/// not a click), the middle, right and side buttons on press, as in play.
+/// The middle button is X and nothing else; it does not drag.
 fn click_press(button: MapButton, down: bool) -> Option<Press> {
     match (button, down) {
         (MapButton::Left, false) => Some(Press::A),
-        (MapButton::Middle, false) => Some(Press::X),
+        (MapButton::Middle, true) => Some(Press::X),
         (MapButton::Right, true) => Some(Press::B),
         (MapButton::Side1, true) => Some(Press::LeftShoulder),
         (MapButton::Side2, true) => Some(Press::RightShoulder),
@@ -224,13 +228,54 @@ fn clamp_drag_ray_pair(prev_norm: [f32; 2], cur_norm: [f32; 2]) -> ([f32; 2], [f
     )
 }
 
-/// One mouse button held on the map: where it went down and was last seen.
+/// Where the pointer is: client pixels and its share of the map.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Pointer {
+    x: i32,
+    y: i32,
+    norm: [f32; 2],
+}
+
+/// A pan the left button is holding: where the press went down and where the
+/// pointer was last seen, so every move of the hold adds its own step.
 #[derive(Clone, Copy, Debug)]
-struct Held {
+struct Drag {
     origin: (i32, i32),
     last: (i32, i32),
     last_norm: [f32; 2],
-    dragged: bool,
+    /// The press has moved past the threshold: it pans, and it is not a click.
+    moved: bool,
+}
+
+impl Drag {
+    fn new(at: Pointer) -> Self {
+        Self {
+            origin: (at.x, at.y),
+            last: (at.x, at.y),
+            last_norm: at.norm,
+            moved: false,
+        }
+    }
+
+    /// The pan `at` makes: the whole move from the press on the first step
+    /// past the threshold, then each move's own step, for as long as the
+    /// button is held.
+    fn step(&mut self, at: Pointer) -> Option<(i32, i32, [f32; 2])> {
+        let step = if self.moved {
+            Some((at.x - self.last.0, at.y - self.last.1, self.last_norm))
+        } else {
+            let (dx, dy) = (at.x - self.origin.0, at.y - self.origin.1);
+            (dx * dx + dy * dy >= MAP_DRAG_THRESHOLD_SQ).then(|| {
+                self.moved = true;
+                (dx, dy, self.last_norm)
+            })
+        };
+        if self.moved {
+            self.last = (at.x, at.y);
+            self.last_norm = at.norm;
+        }
+        step
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -244,8 +289,8 @@ struct Pulse {
 struct Ui {
     /// The map was open at the last look.
     on_map: bool,
-    lmb: Option<Held>,
-    mmb: Option<Held>,
+    /// The left button's pan, from its press to its release.
+    drag: Option<Drag>,
     /// Buttons held when the map opened: theirs until let go.
     swallow_lmb: bool,
     swallow_mmb: bool,
@@ -257,8 +302,7 @@ impl Ui {
     const fn new() -> Self {
         Self {
             on_map: false,
-            lmb: None,
-            mmb: None,
+            drag: None,
             swallow_lmb: false,
             swallow_mmb: false,
             swallow_rmb: false,
@@ -275,29 +319,40 @@ impl Ui {
         });
     }
 
-    /// A move to `(x, y)`: the drag it makes, if any.
-    fn moved(&mut self, x: i32, y: i32, norm: [f32; 2]) -> Option<(i32, i32, [f32; 2])> {
-        let mut out = None;
-        for held in [self.lmb.as_mut(), self.mmb.as_mut()].into_iter().flatten() {
-            let step = if held.dragged {
-                Some((x - held.last.0, y - held.last.1, held.last_norm))
-            } else {
-                let (dx, dy) = (x - held.origin.0, y - held.origin.1);
-                (dx * dx + dy * dy >= MAP_DRAG_THRESHOLD_SQ).then(|| {
-                    held.dragged = true;
-                    (dx, dy, held.last_norm)
-                })
-            };
-            if held.dragged {
-                held.last = (x, y);
-                held.last_norm = norm;
-            }
-            // Both buttons dragging: one of them moves the map.
-            if out.is_none() {
-                out = step;
-            }
+    /// The left button went down at `at`: the pan (if any) starts here.
+    fn begin_drag(&mut self, at: Pointer) {
+        self.drag = Some(Drag::new(at));
+    }
+
+    /// A click's press: the middle is X, the right B, the side buttons LB and
+    /// RB. The left button's A comes on release, and only when it did not pan.
+    fn press_button(&mut self, button: MapButton, now: u64) {
+        if let Some(press) = click_press(button, true) {
+            self.push(press, now);
         }
-        out
+    }
+
+    /// The left button is up, wherever that happened: the pan ends, and the
+    /// press was a drag only if it moved past the threshold.
+    fn end_drag(&mut self) -> Option<bool> {
+        self.drag.take().map(|drag| drag.moved)
+    }
+
+    fn dragging(&self) -> bool {
+        self.drag.is_some()
+    }
+
+    /// A move to `at`: the pan step it makes while the left button is held.
+    fn moved(&mut self, at: Pointer) -> Option<(i32, i32, [f32; 2])> {
+        self.drag.as_mut().and_then(|drag| drag.step(at))
+    }
+
+    /// Nothing of the map's is held any more (the map closed, the focus went):
+    /// a press in progress is forgotten, so its release is not a click.
+    fn clear(&mut self) {
+        let on_map = self.on_map;
+        *self = Self::new();
+        self.on_map = on_map;
     }
 }
 
@@ -351,8 +406,9 @@ mod win {
     use std::sync::{LazyLock, Mutex, MutexGuard};
     use std::time::Instant;
 
-    use windows_sys::Win32::Foundation::{HWND, RECT};
-    use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+    use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
+    use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
     use windows_sys::Win32::UI::WindowsAndMessaging as wm;
 
     use victory_loader::callhook::{self, Regs};
@@ -402,6 +458,9 @@ mod win {
     const PULSE_MIN_US: u64 = 60_000;
     const PULSE_MIN_POLLS: u32 = 2;
     const PULSE_MAX_US: u64 = 150_000;
+    /// The window's moves have not landed for this long: the pad poll takes
+    /// over feeding the drag from the pointer (see `keep_drag`).
+    const MOVE_STALE_US: u64 = 40_000;
 
     /// The image, once the map hooks are in (0: not hooked).
     static BASE: AtomicUsize = AtomicUsize::new(0);
@@ -417,8 +476,13 @@ mod win {
     /// The Windows cursor over the window, as a share of its client area.
     static CURSOR_NX: AtomicU32 = AtomicU32::new(0x3f00_0000);
     static CURSOR_NY: AtomicU32 = AtomicU32::new(0x3f00_0000);
+    /// The window the map's mouse messages come from (0: none yet).
+    static MAP_HWND: AtomicUsize = AtomicUsize::new(0);
     /// The mouse has moved on the open map: the map's cursor follows it.
     static CURSOR_ACTIVE: AtomicBool = AtomicBool::new(false);
+    /// When the last `WM_MOUSEMOVE` landed (the pad poll feeds the drag when
+    /// they stop; see `keep_drag`).
+    static LAST_MOVE_US: AtomicU64 = AtomicU64::new(0);
     /// Wheel turns not yet handed to the map thread.
     static WHEEL_DELTA: AtomicI32 = AtomicI32::new(0);
     static DRAG_STEP: Mutex<Option<DragStep>> = Mutex::new(None);
@@ -918,6 +982,69 @@ mod win {
         }
     }
 
+    /// Where the Windows cursor is over `hwnd` now: client pixels and their
+    /// share of the map.
+    fn pointer_now(hwnd: HWND) -> Option<Pointer> {
+        let mut point = POINT { x: 0, y: 0 };
+        // SAFETY: plain queries on the desktop's cursor and a live window.
+        if unsafe { wm::GetCursorPos(&mut point) } == 0
+            || unsafe { ScreenToClient(hwnd, &mut point) } == 0
+        {
+            return None;
+        }
+        Some(Pointer {
+            x: point.x,
+            y: point.y,
+            norm: client_norm(hwnd, point.x, point.y)?,
+        })
+    }
+
+    /// Keeps the held left drag fed from the pointer: every poll while the
+    /// button is down adds the move since the last one, so the pan goes on for
+    /// the whole hold even when move messages stop; a button that is already
+    /// up ends it, wherever it was released. The press that never became a
+    /// drag still clicks A, as its button-up would have.
+    ///
+    /// The window's own moves feed the drag while they land; the poll only
+    /// reads the pointer once they have been quiet for [`MOVE_STALE_US`], so
+    /// it cannot race a queued (older) move and step the pan backwards.
+    fn keep_drag(ui: &mut Ui, now: u64) {
+        if !ui.dragging() {
+            return;
+        }
+        // SAFETY: a plain key-state query.
+        let down = unsafe { GetAsyncKeyState(i32::from(VK_LBUTTON)) } < 0;
+        if !down {
+            if let Some(was_drag) = ui.end_drag() {
+                *lock(&DRAG_STEP) = None;
+                if !was_drag && let Some(press) = click_press(MapButton::Left, false) {
+                    ui.push(press, now);
+                }
+            }
+            return;
+        }
+        if now.saturating_sub(LAST_MOVE_US.load(Ordering::Relaxed)) < MOVE_STALE_US {
+            return;
+        }
+        let hwnd = MAP_HWND.load(Ordering::Relaxed) as HWND;
+        if hwnd.is_null() {
+            return;
+        }
+        let Some(at) = pointer_now(hwnd) else {
+            return;
+        };
+        // The map's cursor follows the polled pointer too, should a move
+        // message not have landed.
+        CURSOR_NX.store(at.norm[0].to_bits(), Ordering::Relaxed);
+        CURSOR_NY.store(at.norm[1].to_bits(), Ordering::Relaxed);
+        CURSOR_ACTIVE.store(true, Ordering::Relaxed);
+        if let Some((dx, dy, prev_norm)) = ui.moved(at)
+            && (dx != 0 || dy != 0)
+        {
+            queue_drag(dx, dy, prev_norm, at.norm);
+        }
+    }
+
     /// The window's mouse messages (its thread). The title still gets them.
     pub(crate) fn on_message(hwnd: HWND, message: u32, wparam: usize, lparam: isize) {
         if BASE.load(Ordering::Relaxed) == 0 {
@@ -927,6 +1054,7 @@ mod win {
         if !ui.sync(is_map_active()) {
             return;
         }
+        MAP_HWND.store(hwnd as usize, Ordering::Relaxed);
         let (x, y) = (
             (lparam & 0xffff) as i16 as i32,
             ((lparam >> 16) & 0xffff) as i16 as i32,
@@ -940,54 +1068,45 @@ mod win {
                 CURSOR_NX.store(norm[0].to_bits(), Ordering::Relaxed);
                 CURSOR_NY.store(norm[1].to_bits(), Ordering::Relaxed);
                 CURSOR_ACTIVE.store(true, Ordering::Relaxed);
-                if let Some((dx, dy, prev_norm)) = ui.moved(x, y, norm)
+                LAST_MOVE_US.store(now, Ordering::Relaxed);
+                if let Some((dx, dy, prev_norm)) = ui.moved(Pointer { x, y, norm })
                     && (dx != 0 || dy != 0)
                 {
                     queue_drag(dx, dy, prev_norm, norm);
                 }
             }
-            wm::WM_LBUTTONDOWN | wm::WM_MBUTTONDOWN => {
+            wm::WM_LBUTTONDOWN => {
                 let norm = client_norm(hwnd, x, y).unwrap_or_else(cursor_norm);
                 CURSOR_NX.store(norm[0].to_bits(), Ordering::Relaxed);
                 CURSOR_NY.store(norm[1].to_bits(), Ordering::Relaxed);
                 CURSOR_ACTIVE.store(true, Ordering::Relaxed);
-                let held = Some(Held {
-                    origin: (x, y),
-                    last: (x, y),
-                    last_norm: norm,
-                    dragged: false,
-                });
-                if message == wm::WM_LBUTTONDOWN {
-                    if !ui.swallow_lmb {
-                        ui.lmb = held;
-                    }
-                } else if !ui.swallow_mmb {
-                    ui.mmb = held;
+                if !ui.swallow_lmb {
+                    ui.begin_drag(Pointer { x, y, norm });
                 }
             }
             wm::WM_LBUTTONUP => {
                 ui.swallow_lmb = false;
-                if let Some(held) = ui.lmb.take()
-                    && !held.dragged
+                if ui.end_drag() == Some(false)
                     && let Some(press) = click_press(MapButton::Left, false)
                 {
                     ui.push(press, now);
                 }
             }
-            wm::WM_MBUTTONUP => {
-                ui.swallow_mmb = false;
-                if let Some(held) = ui.mmb.take()
-                    && !held.dragged
-                    && let Some(press) = click_press(MapButton::Middle, false)
-                {
-                    ui.push(press, now);
+            wm::WM_MBUTTONDOWN => {
+                let norm = client_norm(hwnd, x, y).unwrap_or_else(cursor_norm);
+                CURSOR_NX.store(norm[0].to_bits(), Ordering::Relaxed);
+                CURSOR_NY.store(norm[1].to_bits(), Ordering::Relaxed);
+                CURSOR_ACTIVE.store(true, Ordering::Relaxed);
+                // The middle button is X, never a pan (it does not touch
+                // `drag`).
+                if !ui.swallow_mmb {
+                    ui.press_button(MapButton::Middle, now);
                 }
             }
+            wm::WM_MBUTTONUP => ui.swallow_mmb = false,
             wm::WM_RBUTTONDOWN => {
-                if !ui.swallow_rmb
-                    && let Some(press) = click_press(MapButton::Right, true)
-                {
-                    ui.push(press, now);
+                if !ui.swallow_rmb {
+                    ui.press_button(MapButton::Right, now);
                 }
             }
             wm::WM_RBUTTONUP => ui.swallow_rmb = false,
@@ -997,10 +1116,8 @@ mod win {
                     2 => Some(MapButton::Side2),
                     _ => None,
                 };
-                if let Some(side) = side
-                    && let Some(press) = click_press(side, true)
-                {
-                    ui.push(press, now);
+                if let Some(side) = side {
+                    ui.press_button(side, now);
                 }
             }
             wm::WM_MOUSEWHEEL => {
@@ -1020,14 +1137,13 @@ mod win {
     /// The window lost the focus: no button-up messages are coming.
     pub(crate) fn on_focus_lost() {
         let mut ui = lock(&UI);
-        let on_map = ui.on_map;
-        *ui = Ui::new();
-        ui.on_map = on_map;
+        ui.clear();
         *lock(&DRAG_STEP) = None;
         WHEEL_DELTA.store(0, Ordering::Relaxed);
     }
 
-    /// The map's share of one poll of the pad: the clicks' pulses.
+    /// The map's share of one poll of the pad: the clicks' pulses, and the
+    /// left drag kept fed (or let go) from the pointer.
     pub(crate) fn pad() -> MapPad {
         let mut pad = MapPad::default();
         if BASE.load(Ordering::Relaxed) == 0 {
@@ -1038,6 +1154,7 @@ mod win {
             return pad;
         }
         let now = now_us();
+        keep_drag(&mut ui, now);
         ui.pulses.retain(|p| {
             let age = now.saturating_sub(p.start_us);
             age < PULSE_MAX_US && (age < PULSE_MIN_US || p.polls < PULSE_MIN_POLLS)
@@ -1053,8 +1170,10 @@ mod win {
         /// Follows the map opening and closing; true while it is open.
         fn sync(&mut self, on_map: bool) -> bool {
             if on_map != self.on_map {
-                *self = Self::new();
+                self.clear();
                 self.on_map = on_map;
+                // What was queued for the map must not land on the next open.
+                *lock(&DRAG_STEP) = None;
                 if on_map {
                     // SAFETY: plain key state queries.
                     let down = |vk: u16| unsafe { GetAsyncKeyState(i32::from(vk)) < 0 };
@@ -1296,12 +1415,12 @@ mod tests {
 
     #[test]
     fn a_click_presses_the_pads_button() {
-        // Left on release (a drag is not a click), middle X on release, right
-        // B on press, the side buttons LB and RB on press.
+        // Left on release (a drag is not a click), middle X on press (it never
+        // drags), right B on press, the side buttons LB and RB on press.
         assert_eq!(click_press(MapButton::Left, false), Some(Press::A));
         assert_eq!(click_press(MapButton::Left, true), None);
-        assert_eq!(click_press(MapButton::Middle, false), Some(Press::X));
-        assert_eq!(click_press(MapButton::Middle, true), None);
+        assert_eq!(click_press(MapButton::Middle, true), Some(Press::X));
+        assert_eq!(click_press(MapButton::Middle, false), None);
         assert_eq!(click_press(MapButton::Right, true), Some(Press::B));
         assert_eq!(click_press(MapButton::Right, false), None);
         assert_eq!(
@@ -1422,27 +1541,170 @@ mod tests {
     #[test]
     fn a_short_press_is_no_drag() {
         let mut ui = Ui::new();
-        ui.lmb = Some(Held {
-            origin: (100, 100),
-            last: (100, 100),
-            last_norm: [0.5, 0.5],
-            dragged: false,
+        ui.begin_drag(Pointer {
+            x: 100,
+            y: 100,
+            norm: [0.5, 0.5],
         });
-        assert_eq!(ui.moved(102, 102, [0.5, 0.5]), None);
-        assert!(!ui.lmb.unwrap().dragged);
+        assert_eq!(
+            ui.moved(Pointer {
+                x: 102,
+                y: 102,
+                norm: [0.5, 0.5]
+            }),
+            None
+        );
+        assert!(!ui.end_drag().expect("the press was held"));
     }
 
     #[test]
     fn a_long_move_drags_from_the_origin_then_steps() {
         let mut ui = Ui::new();
-        ui.lmb = Some(Held {
-            origin: (100, 100),
-            last: (100, 100),
-            last_norm: [0.1, 0.1],
-            dragged: false,
+        ui.begin_drag(Pointer {
+            x: 100,
+            y: 100,
+            norm: [0.1, 0.1],
         });
-        assert_eq!(ui.moved(105, 100, [0.2, 0.1]), Some((5, 0, [0.1, 0.1])));
-        assert_eq!(ui.moved(107, 103, [0.3, 0.2]), Some((2, 3, [0.2, 0.1])));
+        assert_eq!(
+            ui.moved(Pointer {
+                x: 105,
+                y: 100,
+                norm: [0.2, 0.1]
+            }),
+            Some((5, 0, [0.1, 0.1]))
+        );
+        assert_eq!(
+            ui.moved(Pointer {
+                x: 107,
+                y: 103,
+                norm: [0.3, 0.2]
+            }),
+            Some((2, 3, [0.2, 0.1]))
+        );
+    }
+
+    #[test]
+    fn a_held_drag_pans_on_every_move_until_the_button_is_released() {
+        let at = |x, y| Pointer {
+            x,
+            y,
+            norm: [x as f32 / 200.0, y as f32 / 200.0],
+        };
+        let mut ui = Ui::new();
+        ui.begin_drag(at(100, 100));
+        assert!(ui.dragging());
+        // Short of the threshold: no pan yet, and still a click's press.
+        assert_eq!(ui.moved(at(102, 101)), None);
+        // Past it: the move from the press pans, and so does every move after
+        // it for as long as the button is held — not one pulse per press.
+        assert_eq!(ui.moved(at(110, 100)), Some((10, 0, [0.5, 0.5])));
+        assert_eq!(ui.moved(at(115, 104)), Some((5, 4, [0.55, 0.5])));
+        assert_eq!(ui.moved(at(120, 104)), Some((5, 0, [0.575, 0.52])));
+        // Letting go ends the pan; a release with no drag in it is a click.
+        assert_eq!(ui.end_drag(), Some(true));
+        assert!(!ui.dragging());
+        assert_eq!(ui.moved(at(130, 104)), None);
+        assert_eq!(ui.end_drag(), None);
+    }
+
+    #[test]
+    fn losing_the_drag_ends_it() {
+        // The focus went, the map closed, or the button came up where no
+        // button-up message was coming: the pan is gone, and the release is
+        // not a click (it was a drag).
+        let mut ui = Ui::new();
+        ui.begin_drag(Pointer {
+            x: 100,
+            y: 100,
+            norm: [0.1, 0.1],
+        });
+        assert!(
+            ui.moved(Pointer {
+                x: 120,
+                y: 100,
+                norm: [0.2, 0.1]
+            })
+            .is_some()
+        );
+        ui.clear();
+        assert!(!ui.dragging());
+        assert_eq!(
+            ui.moved(Pointer {
+                x: 140,
+                y: 100,
+                norm: [0.4, 0.1]
+            }),
+            None
+        );
+        assert_eq!(ui.end_drag(), None);
+
+        // A release outside the map is the same: the drag ends, no click.
+        ui.begin_drag(Pointer {
+            x: 100,
+            y: 100,
+            norm: [0.1, 0.1],
+        });
+        let _ = ui.moved(Pointer {
+            x: 110,
+            y: 100,
+            norm: [0.2, 0.1],
+        });
+        assert_eq!(ui.end_drag(), Some(true));
+    }
+
+    #[test]
+    fn the_middle_button_presses_x_and_never_drags() {
+        // A middle press is X, on the press itself; its release presses
+        // nothing else.
+        assert_eq!(click_press(MapButton::Middle, true), Some(Press::X));
+        assert_eq!(click_press(MapButton::Middle, false), None);
+        // The press that the window's middle-button message makes is one X
+        // pulse, and it starts no pan (only the left button has a drag).
+        let mut ui = Ui::new();
+        ui.press_button(MapButton::Middle, 0);
+        assert!(!ui.dragging());
+        assert_eq!(ui.pulses.len(), 1);
+        assert_eq!(ui.pulses[0].press, Press::X);
+        // Moves with no left press held make no pan step at all.
+        assert_eq!(
+            ui.moved(Pointer {
+                x: 40,
+                y: 40,
+                norm: [0.2, 0.2]
+            }),
+            None
+        );
+        assert_eq!(ui.end_drag(), None);
+        // A middle click must not swallow its X press while the left button
+        // pans: both go their own way.
+        ui.begin_drag(Pointer {
+            x: 100,
+            y: 100,
+            norm: [0.1, 0.1],
+        });
+        let _ = ui.moved(Pointer {
+            x: 110,
+            y: 100,
+            norm: [0.2, 0.1],
+        });
+        ui.press_button(MapButton::Middle, 10);
+        assert!(ui.dragging());
+        assert!(
+            ui.pulses
+                .iter()
+                .any(|p| p.press == Press::X && p.start_us == 10),
+            "a middle click still presses X while the left button pans"
+        );
+        // The press becomes the pad's X bit, and only that.
+        let mut pad = MapPad::default();
+        pad.press(Press::X);
+        assert_eq!(
+            pad,
+            MapPad {
+                x: true,
+                ..Default::default()
+            }
+        );
     }
 
     #[test]
