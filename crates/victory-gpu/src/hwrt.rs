@@ -37,7 +37,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -1183,31 +1183,15 @@ impl UploadSlabPool {
     }
 }
 
-/// Retired BLAS `DEFAULT` buffer: returned to `blas_pool` ONLY when dropped
-/// inside `retire(...)` after all GPU fences referencing it have completed.
-struct BlasRecycle {
-    buffer: Option<ID3D12Resource>,
-    bucket: u64,
-    _memory: Arc<BlasMemory>,
-}
+/// Free-threaded wrapper for a pooled BLAS `DEFAULT` buffer held inside
+/// [`BlasMemory`] or [`HwRtManager::blas_pool`].
+struct BlasPoolBuffer(ID3D12Resource);
 
-// SAFETY: D3D12 resources are free-threaded; recycled only past GPU fences.
-unsafe impl Send for BlasRecycle {}
-
-impl Drop for BlasRecycle {
-    fn drop(&mut self) {
-        if let Some(buffer) = self.buffer.take()
-            && let Some(mgr) = manager()
-        {
-            let over = mgr
-                .blas_pool
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .give_capped(self.bucket, buffer, BLAS_POOL_SPARE);
-            drop(over);
-        }
-    }
-}
+// SAFETY: D3D12 resources are free-threaded; recycled only past GPU fences
+// and all logical [`BlasMemory`] holders.
+unsafe impl Send for BlasPoolBuffer {}
+// SAFETY: as above.
+unsafe impl Sync for BlasPoolBuffer {}
 
 /// Exact DXR 1.1 `GetRaytracingAccelerationStructurePrebuildInfo` cache key
 /// (depends only on build flags and geometry counts/formats/flags, never VAs).
@@ -1371,29 +1355,67 @@ static LEDGER: Ledger = Ledger {
     freed_evicted: AtomicU64::new(0),
 };
 
-/// The bytes of one BLAS, from its making until no holder is left: the
-/// lookup table ([`HostAs`], retired past the fences at its drop) and every
-/// TLAS or table in flight that may name it ([`BlasRefs`], retired likewise).
-/// Counted freed at its drop, never before.
-struct BlasMemory {
+/// The bytes and buffer-recycling ownership of one BLAS, from its making until
+/// no holder is left: the lookup table ([`HostAs`], retired past the GPU fences
+/// at its drop) and every TLAS, [`Shown`], [`BlasRefs`], or [`CachedBlasTable`]
+/// snapshot in flight that may name it.
+///
+/// Counted freed and returned to `blas_pool` ONLY at its final drop (when the
+/// last `Arc<BlasMemory>` drops), never earlier, so a GPU buffer / VA can never
+/// be reused for a new BLAS build while any GPU fence or logical holder still
+/// references it.
+struct BlasMemory<T = BlasPoolBuffer> {
     bytes: u64,
     evicted: std::sync::atomic::AtomicBool,
     ledger: &'static Ledger,
+    recycle: Option<(T, Weak<Mutex<LeasePool<T>>>, u64)>,
 }
 
-impl BlasMemory {
+impl<T> BlasMemory<T> {
+    #[cfg(test)]
     fn new(bytes: u64, ledger: &'static Ledger) -> Self {
         ledger.alive.fetch_add(bytes, Ordering::Relaxed);
-        BlasMemory { bytes, evicted: std::sync::atomic::AtomicBool::new(false), ledger }
+        BlasMemory {
+            bytes,
+            evicted: std::sync::atomic::AtomicBool::new(false),
+            ledger,
+            recycle: None,
+        }
+    }
+
+    fn with_pool(
+        bytes: u64,
+        ledger: &'static Ledger,
+        buffer: T,
+        pool: Weak<Mutex<LeasePool<T>>>,
+        max_spare: u64,
+    ) -> Self {
+        ledger.alive.fetch_add(bytes, Ordering::Relaxed);
+        BlasMemory {
+            bytes,
+            evicted: std::sync::atomic::AtomicBool::new(false),
+            ledger,
+            recycle: Some((buffer, pool, max_spare)),
+        }
     }
 }
 
-impl Drop for BlasMemory {
+impl<T> Drop for BlasMemory<T> {
     fn drop(&mut self) {
         self.ledger.alive.fetch_sub(self.bytes, Ordering::Relaxed);
         self.ledger.freed.fetch_add(self.bytes, Ordering::Relaxed);
         if self.evicted.load(Ordering::Relaxed) {
             self.ledger.freed_evicted.fetch_add(self.bytes, Ordering::Relaxed);
+        }
+        if let Some((buffer, pool, max_spare)) = self.recycle.take() {
+            let over = match pool.upgrade() {
+                Some(pool) => pool
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .give_capped(self.bytes, buffer, max_spare),
+                None => Some(buffer),
+            };
+            drop(over);
         }
     }
 }
@@ -2300,15 +2322,12 @@ unsafe impl Sync for HostAs {}
 impl Drop for HostAs {
     fn drop(&mut self) {
         STATS[14].fetch_sub(self.size, Ordering::Relaxed);
-        // Defer GPU resource release past in-flight submissions; a BLAS's
-        // buffer is returned to `blas_pool` once all fences complete, and its
-        // bytes are counted freed then too.
+        // Defer GPU resource release past in-flight submissions. For a BLAS,
+        // retiring its `Arc<BlasMemory>` keeps both the COM resource and its
+        // pool-return ownership alive until BOTH all GPU fences complete AND
+        // every `Shown` / `BlasRefs` / `CachedBlasTable` clone has dropped.
         match self.memory.take() {
-            Some(memory) => retire(BlasRecycle {
-                buffer: Some(self.buffer.clone()),
-                bucket: self.size,
-                _memory: memory,
-            }),
+            Some(memory) => retire(memory),
             None => retire_resource(self.buffer.clone()),
         }
         if let Some(refs) = self.refs.get_mut().unwrap_or_else(|e| e.into_inner()).take() {
@@ -2438,8 +2457,9 @@ struct HwRtManager {
     lru: Mutex<BlasLru>,
     /// Readback buffers for the TLASes' marks ([`Feedback`]).
     readbacks: Mutex<LeasePool<ID3D12Resource>>,
-    /// Recycled BLAS `DEFAULT` buffers returned past GPU fences ([`BlasRecycle`]).
-    blas_pool: Mutex<LeasePool<ID3D12Resource>>,
+    /// Recycled BLAS `DEFAULT` buffers returned only when the final
+    /// [`BlasMemory`] drops (past GPU fences and all logical holders).
+    blas_pool: Arc<Mutex<LeasePool<BlasPoolBuffer>>>,
     /// Persistently-mapped `UPLOAD` slabs for cached decoded meshlet IBs.
     upload_slabs: Mutex<UploadSlabPool>,
     /// Exact cache for `GetRaytracingAccelerationStructurePrebuildInfo`.
@@ -2842,7 +2862,7 @@ impl HwRtManager {
             queue: Mutex::new(BlasQueue { budget: Budget::new(CAPS), waiting: Backlog::new() }),
             lru: Mutex::new(BlasLru::new(BLAS_KEEP_FRAMES)),
             readbacks: Mutex::new(LeasePool::new()),
-            blas_pool: Mutex::new(LeasePool::new()),
+            blas_pool: Arc::new(Mutex::new(LeasePool::new())),
             upload_slabs: Mutex::new(UploadSlabPool::default()),
             prebuild_cache: RwLock::new(HashMap::new()),
             blas_budget: Mutex::new((BLAS_BUDGET_LEAST, u64::MAX)),
@@ -3203,7 +3223,11 @@ impl HwRtManager {
             need.next_power_of_two().max(4096)
         };
         let recycled = if kind == AsKind::Blas {
-            self.blas_pool.lock().unwrap_or_else(|e| e.into_inner()).take(alloc_size)
+            self.blas_pool
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take(alloc_size)
+                .map(|b| b.0)
         } else {
             None
         };
@@ -3220,6 +3244,15 @@ impl HwRtManager {
         // SAFETY: live resource.
         let gpu_va = unsafe { buffer.GetGPUVirtualAddress() };
         STATS[14].fetch_add(alloc_size, Ordering::Relaxed);
+        let memory = (kind == AsKind::Blas).then(|| {
+            Arc::new(BlasMemory::with_pool(
+                alloc_size,
+                &LEDGER,
+                BlasPoolBuffer(buffer.clone()),
+                Arc::downgrade(&self.blas_pool),
+                BLAS_POOL_SPARE,
+            ))
+        });
         let entry = Arc::new(HostAs {
             kind,
             buffer,
@@ -3231,7 +3264,7 @@ impl HwRtManager {
             geom_keys,
             num_descs,
             refs: Mutex::new(None),
-            memory: (kind == AsKind::Blas).then(|| Arc::new(BlasMemory::new(alloc_size, &LEDGER))),
+            memory,
         });
         let replaced_tlas = {
             let mut map = self.as_map.write().unwrap_or_else(|e| e.into_inner());
@@ -3563,13 +3596,20 @@ impl HwRtManager {
             Vec::new()
         };
 
+        let mut wave_mems: Vec<Arc<BlasMemory>> = Vec::with_capacity(wave.len());
         for r in wave.iter() {
             list.keep(&r.dest_as.buffer);
+            if let Some(ref mem) = r.dest_as.memory {
+                wave_mems.push(mem.clone());
+            }
             if list7.is_none() {
                 uav_barriers.push(uav_barrier_for(&r.dest_as.buffer));
             }
             if let Some(ref src) = r.src_as {
                 list.keep(&src.buffer);
+                if let Some(ref mem) = src.memory {
+                    wave_mems.push(mem.clone());
+                }
             }
             let inputs = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
                 Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL,
@@ -3593,6 +3633,9 @@ impl HwRtManager {
                     None,
                 );
             }
+        }
+        if !wave_mems.is_empty() {
+            list.hold(Box::new(wave_mems));
         }
         // Complete all concurrent BLAS builds/refits in this wave without
         // draining unrelated graphics/compute work in flight.
@@ -4633,6 +4676,7 @@ impl HwRtManager {
             let n = b.num_descs;
             let mut host_inst_va = 0u64;
             let mut dst_inst_used: Option<ID3D12Resource> = None;
+            let mut recorded_tlas_slot: Option<Arc<OnceLock<Arc<HostAs>>>> = None;
             if n > 0 && b.instance_descs_va != 0 {
                 let ibytes = u64::from(n) * 64;
                 let Some(src_shadow) = crate::shadow::find(b.instance_descs_va, ibytes) else {
@@ -4674,7 +4718,6 @@ impl HwRtManager {
                 // the WC upload copy, GPU readback, and CPU feedback scan.
                 let cap = (((approx_blas + 256) * 3) / 2).next_power_of_two().max(4096) as u32;
                 let table_bytes = u64::from(cap) * 16;
-                let tlas_va = b.dest_va;
                 // The marks of the BLASes its instances name (#3706): sampled
                 // every `FEEDBACK_FRAME_STRIDE` frames (30 full samples inside
                 // `BLAS_KEEP_FRAMES = 120`) to avoid 75% of readback & CPU scan churn.
@@ -4691,6 +4734,13 @@ impl HwRtManager {
                     None
                 };
                 let given_fill = feedback_res.as_ref().map(|f| f.4.clone());
+                // Exact TLAS `HostAs` generation allocated below during recording.
+                // Storing it in an `OnceLock` ensures the submit-time closure
+                // attaches `refs` to the recorded destination generation rather
+                // than a newer `as_map` entry written a frame ahead.
+                let recorded_tlas: Arc<OnceLock<Arc<HostAs>>> = Arc::new(OnceLock::new());
+                let recorded_tlas_fill = recorded_tlas.clone();
+                recorded_tlas_slot = Some(recorded_tlas);
                 let Some(table_buf) = list.plane_upload(table_bytes, (0, 0), move |dst_ptr| {
                     let Some(mgr) = manager() else { return };
                     let t0 = std::time::Instant::now();
@@ -4702,19 +4752,16 @@ impl HwRtManager {
                     // next build (those its builds in flight name are
                     // retired, past them). Skip replacing/retiring when the
                     // TLAS already holds this exact `BlasRefs` snapshot.
-                    let old = {
-                        let map = mgr.as_map.read().unwrap_or_else(|e| e.into_inner());
-                        match map.get(&tlas_va).filter(|e| e.kind == AsKind::Tlas) {
-                            Some(tlas) => {
-                                let mut slot = tlas.refs.lock().unwrap_or_else(|e| e.into_inner());
-                                if slot.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &refs)) {
-                                    None
-                                } else {
-                                    slot.replace(refs)
-                                }
+                    let old = match recorded_tlas_fill.get() {
+                        Some(tlas) => {
+                            let mut slot = tlas.refs.lock().unwrap_or_else(|e| e.into_inner());
+                            if slot.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &refs)) {
+                                None
+                            } else {
+                                slot.replace(refs)
                             }
-                            None => Some(refs),
                         }
+                        None => Some(refs),
                     };
                     if let Some(old) = old {
                         retire(old);
@@ -4862,6 +4909,10 @@ impl HwRtManager {
                 return;
             };
             list.keep(&dest_as.buffer);
+            list.hold(Box::new(dest_as.clone()));
+            if let Some(ref slot) = recorded_tlas_slot {
+                let _ = slot.set(dest_as.clone());
+            }
 
             // SAFETY: open list, live resources kept on list.
             unsafe {
@@ -6133,7 +6184,7 @@ mod tests {
     #[test]
     fn memory_is_counted_freed_only_past_the_last_fence() {
         let ledger: &'static Ledger = Box::leak(Box::default());
-        let memory = std::sync::Arc::new(BlasMemory::new(4096, ledger));
+        let memory = std::sync::Arc::new(BlasMemory::<()>::new(4096, ledger));
         let in_tlas = memory.clone();
         assert_eq!(ledger.alive.load(super::Ordering::Relaxed), 4096);
         memory.evicted.store(true, super::Ordering::Relaxed);
@@ -6148,13 +6199,142 @@ mod tests {
         assert_eq!(ledger.freed.load(super::Ordering::Relaxed), 4096);
         assert_eq!(ledger.freed_evicted.load(super::Ordering::Relaxed), 4096);
         // The other way round: the fence passes first, a TLAS holds it on.
-        let memory = std::sync::Arc::new(BlasMemory::new(512, ledger));
+        let memory = std::sync::Arc::new(BlasMemory::<()>::new(512, ledger));
         let in_tlas = memory.clone();
         drop(memory);
         assert_eq!(ledger.freed.load(super::Ordering::Relaxed), 4096, "the TLAS still holds it");
         drop(in_tlas);
         assert_eq!(ledger.freed.load(super::Ordering::Relaxed), 4096 + 512);
         assert_eq!(ledger.freed_evicted.load(super::Ordering::Relaxed), 4096, "not evicted");
+    }
+
+    #[test]
+    fn blas_buffer_is_not_recycled_while_logical_holder_lives_past_fence() {
+        use std::sync::{Arc, Mutex};
+        let ledger: &'static Ledger = Box::leak(Box::default());
+        let pool = Arc::new(Mutex::new(super::LeasePool::<u64>::new()));
+        let host_as_mem = Arc::new(BlasMemory::with_pool(
+            4096,
+            ledger,
+            0xDEAD_BEEF,
+            Arc::downgrade(&pool),
+            super::BLAS_POOL_SPARE,
+        ));
+        // Logical clone held by `Shown` / `BlasRefs` / `CachedBlasTable`.
+        let shown_or_tlas = host_as_mem.clone();
+        // `HostAs::drop` retires its `Arc<BlasMemory>` through the GPU fence queue.
+        let mut retired_fence = vec![host_as_mem];
+
+        // GPU fence completes while `shown_or_tlas` is still alive: buffer MUST
+        // NOT return to the pool (would alias/overwrite a live TLAS reference).
+        retired_fence.clear();
+        assert_eq!(pool.lock().unwrap().free_bytes, 0);
+        assert_eq!(pool.lock().unwrap().take(4096), None, "must not recycle while logical holder lives");
+        assert_eq!(ledger.alive.load(super::Ordering::Relaxed), 4096);
+        assert_eq!(ledger.freed.load(super::Ordering::Relaxed), 0);
+
+        // Final `Arc<BlasMemory>` drops: ledger updates and buffer returns to pool.
+        drop(shown_or_tlas);
+        assert_eq!(ledger.alive.load(super::Ordering::Relaxed), 0);
+        assert_eq!(ledger.freed.load(super::Ordering::Relaxed), 4096);
+        assert_eq!(pool.lock().unwrap().free_bytes, 4096);
+        assert_eq!(pool.lock().unwrap().take(4096), Some(0xDEAD_BEEF));
+        assert_eq!(pool.lock().unwrap().free_bytes, 0);
+    }
+
+    #[test]
+    fn blas_buffer_is_not_recycled_before_fence_completes() {
+        use std::sync::{Arc, Mutex};
+        let ledger: &'static Ledger = Box::leak(Box::default());
+        let pool = Arc::new(Mutex::new(super::LeasePool::<u64>::new()));
+        let host_as_mem = Arc::new(BlasMemory::with_pool(
+            4096,
+            ledger,
+            0xCAFE_BABE,
+            Arc::downgrade(&pool),
+            super::BLAS_POOL_SPARE,
+        ));
+        let shown = host_as_mem.clone();
+        let mut retired_fence = vec![host_as_mem];
+
+        // Logical holder drops before the GPU fence completes: buffer MUST wait
+        // for the fence retirement to drop.
+        drop(shown);
+        assert_eq!(pool.lock().unwrap().take(4096), None, "must not recycle before fence completes");
+        assert_eq!(ledger.alive.load(super::Ordering::Relaxed), 4096);
+        assert_eq!(ledger.freed.load(super::Ordering::Relaxed), 0);
+
+        retired_fence.clear();
+        assert_eq!(ledger.alive.load(super::Ordering::Relaxed), 0);
+        assert_eq!(ledger.freed.load(super::Ordering::Relaxed), 4096);
+        assert_eq!(pool.lock().unwrap().take(4096), Some(0xCAFE_BABE));
+    }
+
+    #[test]
+    fn blas_pool_respects_spare_cap_and_releases_overflow_and_on_teardown() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        struct MockBuf {
+            id: u64,
+            released: Arc<AtomicU64>,
+        }
+        impl Drop for MockBuf {
+            fn drop(&mut self) {
+                self.released.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let ledger: &'static Ledger = Box::leak(Box::default());
+        let released = Arc::new(AtomicU64::new(0));
+        let pool = Arc::new(Mutex::new(super::LeasePool::<MockBuf>::new()));
+        let cap = 8192;
+
+        let make = |id| {
+            Arc::new(BlasMemory::with_pool(
+                4096,
+                ledger,
+                MockBuf { id, released: released.clone() },
+                Arc::downgrade(&pool),
+                cap,
+            ))
+        };
+
+        let m1 = make(1);
+        let m2 = make(2);
+        m2.evicted.store(true, Ordering::Relaxed);
+        let m3 = make(3);
+        let m4 = make(4);
+        assert_eq!(ledger.alive.load(Ordering::Relaxed), 16384);
+
+        // First two fit inside the 8192-byte spare cap and stay pooled (not released).
+        drop(m1);
+        drop(m2);
+        assert_eq!(pool.lock().unwrap().free_bytes, 8192);
+        assert_eq!(released.load(Ordering::Relaxed), 0);
+        assert_eq!(ledger.alive.load(Ordering::Relaxed), 8192);
+        assert_eq!(ledger.freed.load(Ordering::Relaxed), 8192);
+        assert_eq!(ledger.freed_evicted.load(Ordering::Relaxed), 4096);
+
+        // Third exceeds the spare cap: rejected by `give_capped` and released immediately.
+        drop(m3);
+        assert_eq!(pool.lock().unwrap().free_bytes, 8192);
+        assert_eq!(released.load(Ordering::Relaxed), 1);
+        assert_eq!(ledger.alive.load(Ordering::Relaxed), 4096);
+        assert_eq!(ledger.freed.load(Ordering::Relaxed), 12288);
+
+        // Dropping the pool (manager teardown) releases pooled idle buffers without
+        // an Arc cycle; `m4` then upgrades `Weak` to `None` and releases cleanly.
+        assert_eq!(pool.lock().unwrap().take(4096).map(|b| b.id), Some(2));
+        // Taking `m2`'s buffer dropped it immediately in this statement -> released == 2.
+        assert_eq!(released.load(Ordering::Relaxed), 2);
+        drop(pool);
+        // Pool drop released `m1`'s idle buffer -> released == 3.
+        assert_eq!(released.load(Ordering::Relaxed), 3);
+        drop(m4);
+        assert_eq!(released.load(Ordering::Relaxed), 4);
+        assert_eq!(ledger.alive.load(Ordering::Relaxed), 0);
+        assert_eq!(ledger.freed.load(Ordering::Relaxed), 16384);
     }
 
     #[test]
