@@ -1490,6 +1490,11 @@ pub(crate) fn touches_card(at: usize, len: usize) -> bool {
     a < b && pte_words(a, b).any(|(i, mask)| VRAM_PTES[i].load(Ordering::Acquire) & mask != 0)
 }
 
+/// Fast rejection of batches before any card-backed pages have been mapped.
+pub(crate) fn card_range_active() -> bool {
+    VRAM_LOW.load(Ordering::Relaxed) < VRAM_HIGH.load(Ordering::Relaxed)
+}
+
 #[cfg(feature = "diagnostics")]
 pub(crate) fn card_pages(at: usize, len: usize) -> usize {
     if len == 0 || !inside(at, len) {
