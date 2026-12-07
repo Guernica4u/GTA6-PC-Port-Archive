@@ -497,6 +497,8 @@ pub(crate) struct Stage {
     pub(crate) shader: Arc<Shader>,
     /// The root parameter of its user data, and its size in dwords.
     pub(crate) user_data: Option<(u32, u32)>,
+    /// Immutable single-stage constant-only payload admission.
+    pub(crate) constant_payload: Option<(u8,u32,usize)>,
     /// Root parameters of its root views: (title root parameter, ours).
     pub(crate) root_cbvs: Vec<(u8, u32)>,
     pub(crate) root_srvs: Vec<(u8, u32)>,
@@ -622,6 +624,7 @@ impl HostPipeline {
             let mut stage = Stage {
                 shader: shader.clone(),
                 user_data: None,
+                constant_payload: None,
                 root_cbvs: Vec::new(),
                 root_srvs: Vec::new(),
                 root_uavs: Vec::new(),
@@ -630,6 +633,10 @@ impl HostPipeline {
             let dwords = t.user_data_dwords();
             if dwords > 0 {
                 stage.user_data = Some((params.len() as u32, dwords));
+                if !cfg!(feature = "diagnostics") && stages.len()==1
+                    && shader.material_fields.is_none() && params.len()<64 {
+                    stage.constant_payload=shader.translated()?.constant_span.filter(|&(_,_,n)|n==dwords as usize);
+                }
                 params.push(D3D12_ROOT_PARAMETER1 {
                     ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
                     Anonymous: D3D12_ROOT_PARAMETER1_0 {
