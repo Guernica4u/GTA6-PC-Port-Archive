@@ -379,6 +379,7 @@ function sanitizeUntrustedMarkdown(value) {
   let text = String(value ?? '')
     .replace(/\r\n?/g, '\n')
     .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, '')
+    .replace(/[\u202A-\u202E\u2066-\u2069]/g, '')
     .replaceAll(MARKER, '');
 
   // No raw HTML in the report. This also removes any forged hidden markers.
