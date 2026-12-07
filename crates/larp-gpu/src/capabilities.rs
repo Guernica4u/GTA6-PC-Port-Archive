@@ -21,6 +21,7 @@
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 
+use windows::Win32::Foundation::LUID;
 use windows::Win32::Graphics::Direct3D::{
     D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_12_0, D3D_FEATURE_LEVEL_12_1,
     D3D_FEATURE_LEVEL_12_2,
@@ -28,6 +29,8 @@ use windows::Win32::Graphics::Direct3D::{
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::*;
 use windows::core::Interface;
+
+use crate::dlss::wide;
 
 /// The version of the report's layout: bump when a field is removed or its
 /// meaning changes. Fields may be added without a bump.
@@ -82,40 +85,35 @@ pub struct AdapterInfo {
     pub bar1_bytes: Option<u64>,
 }
 
-/// The D3D12 feature tiers and options the device reports. Tier numbers are
-/// D3D12's own values (`D3D12_RAYTRACING_TIER_1_1` is 11, and so on).
+/// The D3D12 feature tiers the probe reads, each because a triage decision
+/// or a layer code path depends on it:
+///
+/// - `feature_level` and `shader_model`: the host device level and the
+///   shader model translated shaders target.
+/// - `tiled_resources_tier`: the sparse/reserved resources path
+///   (`crate::sparse`, the ray-tracing pool).
+/// - `raytracing_tier`: the DXR 1.1 diagnostic (runtime policy is #1830's).
+/// - `mesh_shader_tier`: whether the host can make mesh pipelines
+///   (`crate::host`).
+/// - `enhanced_barriers`: required by the host device.
+/// - `relaxed_format_casting` and `gpu_upload_heap`: host paths that fall
+///   back when absent (`crate::host`).
+/// - `wave_lane_min`/`wave_lane_max`: the wave width shader translation is
+///   sized for (`crate::host`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Features {
     /// `11_0`, `11_1`, `12_0`, `12_1` or `12_2`.
     pub feature_level: String,
     /// `HighestShaderModel`: 96 is 6.0, 107 would be 6.11.
     pub shader_model: Option<u32>,
-    pub resource_binding_tier: u32,
     pub tiled_resources_tier: u32,
-    pub resource_heap_tier: u32,
-    pub conservative_rasterization_tier: u32,
     pub raytracing_tier: u32,
-    pub render_passes_tier: u32,
     pub mesh_shader_tier: u32,
-    pub sampler_feedback_tier: u32,
-    pub wave_mma_tier: u32,
-    pub variable_shading_rate_tier: u32,
-    pub view_instancing_tier: u32,
-    pub programmable_sample_positions_tier: u32,
-    pub cross_node_sharing_tier: u32,
-    pub work_graphs_tier: u32,
     pub enhanced_barriers: bool,
     pub relaxed_format_casting: bool,
     pub gpu_upload_heap: bool,
-    pub barycentrics: bool,
     pub wave_lane_min: u32,
     pub wave_lane_max: u32,
-    pub int64_shader_ops: bool,
-    pub native_16_bit_shader_ops: bool,
-    pub uma: bool,
-    pub tile_based_renderer: bool,
-    pub max_gpu_va_bits_per_resource: u32,
-    pub max_gpu_va_bits_per_process: u32,
 }
 
 /// Whether an optional library file could be inspected.
@@ -149,16 +147,6 @@ pub struct LibraryInfo {
     pub version: Option<[u16; 4]>,
 }
 
-/// Another hardware adapter on a multi-GPU system, named so a report from a
-/// hybrid machine is not mistaken for a single-GPU one. Only the adapter the
-/// D3D12 device was made on is probed.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AdapterSummary {
-    pub description: String,
-    pub vendor_id: u32,
-    pub device_id: u32,
-}
-
 /// A WARN/FAIL-style line for triage.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Diagnostic {
@@ -178,9 +166,6 @@ pub struct Capabilities {
     /// The version of `D3D12\D3D12Core.dll` beside the executable.
     pub agility_core_version: Option<[u16; 4]>,
     pub libraries: Vec<LibraryInfo>,
-    /// Hardware adapters D3D12 could see beside the selected one (hybrid
-    /// laptops and desktops with an iGPU); empty on a single-adapter system.
-    pub other_adapters: Vec<AdapterSummary>,
     pub diagnostics: Vec<Diagnostic>,
     /// Why no device could be made (`None` on success).
     pub device_error: Option<String>,
@@ -191,13 +176,13 @@ impl Capabilities {
     /// [`Capabilities::device_error`], not returned as an error: the report
     /// still says what the machine and its files look like.
     pub fn collect(agility: Option<AgilityRuntime>) -> Self {
-        let (adapter, features, other_adapters, device_error) = match open_device() {
-            Ok((device, desc, adapter3, other_adapters)) => {
+        let (adapter, features, device_error) = match open_device() {
+            Ok((device, desc, adapter3)) => {
                 let adapter = adapter_info(&device, &desc, adapter3.as_ref());
                 let features = Features::query(&device);
-                (Some(adapter), Some(features), other_adapters, None)
+                (Some(adapter), Some(features), None)
             }
-            Err(error) => (None, None, Vec::new(), Some(error)),
+            Err(error) => (None, None, Some(error)),
         };
         let exe_dir = std::env::current_exe()
             .ok()
@@ -216,7 +201,6 @@ impl Capabilities {
             agility,
             agility_core_version,
             libraries,
-            other_adapters,
             diagnostics,
             device_error,
         }
@@ -256,17 +240,6 @@ impl Capabilities {
                     Some(bytes) => row(&mut out, "BAR1 (CPU-visible VRAM, NVAPI)", &size_text(bytes)),
                     None => row(&mut out, "BAR1 (CPU-visible VRAM, NVAPI)", "not reported"),
                 }
-                if !self.other_adapters.is_empty() {
-                    out.push_str("\nOther hardware adapters seen (not queried; the report names the adapter the D3D12 device was made on):\n\n");
-                    for other in &self.other_adapters {
-                        out.push_str(&format!(
-                            "- {} ({:#06x}:{:#06x})\n",
-                            redact(&other.description),
-                            other.vendor_id,
-                            other.device_id
-                        ));
-                    }
-                }
             }
             None => out.push_str("(no adapter was queried)\n"),
         }
@@ -276,33 +249,17 @@ impl Capabilities {
                 out.push_str("| Feature | Value |\n|---|---|\n");
                 row(&mut out, "Feature level", &f.feature_level);
                 row(&mut out, "Highest shader model", &f.shader_model_text());
-                row(&mut out, "Resource binding tier", &f.resource_binding_tier.to_string());
                 row(&mut out, "Tiled resources tier", &plain_tier_text(f.tiled_resources_tier));
-                row(&mut out, "Resource heap tier", &f.resource_heap_tier.to_string());
                 row(&mut out, "Raytracing tier (DXR)", &tier_text(f.raytracing_tier));
                 row(&mut out, "Mesh shader tier", &tier_text(f.mesh_shader_tier));
-                row(&mut out, "Sampler feedback tier", &decimal_tier_text(f.sampler_feedback_tier));
-                row(&mut out, "Wave MMA tier", &tier_text(f.wave_mma_tier));
-                row(&mut out, "Variable shading rate tier", &f.variable_shading_rate_tier.to_string());
-                row(&mut out, "Render passes tier", &f.render_passes_tier.to_string());
-                row(&mut out, "Conservative rasterization tier", &f.conservative_rasterization_tier.to_string());
-                row(&mut out, "View instancing tier", &f.view_instancing_tier.to_string());
-                row(&mut out, "Programmable sample positions tier", &f.programmable_sample_positions_tier.to_string());
-                row(&mut out, "Cross-node sharing tier", &f.cross_node_sharing_tier.to_string());
-                row(&mut out, "Work graphs tier", &tier_text(f.work_graphs_tier));
                 row(&mut out, "Enhanced barriers", &yes_no(f.enhanced_barriers));
                 row(&mut out, "Relaxed format casting", &yes_no(f.relaxed_format_casting));
                 row(&mut out, "GPU upload heap", &yes_no(f.gpu_upload_heap));
-                row(&mut out, "Barycentrics", &yes_no(f.barycentrics));
                 row(
                     &mut out,
                     "Wave lanes (min..max)",
                     &format!("{}..{}", f.wave_lane_min, f.wave_lane_max),
                 );
-                row(&mut out, "64-bit shader ops", &yes_no(f.int64_shader_ops));
-                row(&mut out, "16-bit shader ops", &yes_no(f.native_16_bit_shader_ops));
-                row(&mut out, "UMA / tile-based renderer", &format!("{} / {}", yes_no(f.uma), yes_no(f.tile_based_renderer)));
-                row(&mut out, "GPU virtual address bits (resource / process)", &format!("{} / {}", f.max_gpu_va_bits_per_resource, f.max_gpu_va_bits_per_process));
             }
             None => out.push_str("(no device was queried)\n"),
         }
@@ -406,10 +363,6 @@ impl Capabilities {
                 Json::Arr(self.libraries.iter().map(LibraryInfo::json).collect()),
             ),
             (
-                "other_adapters",
-                Json::Arr(self.other_adapters.iter().map(AdapterSummary::json).collect()),
-            ),
-            (
                 "diagnostics",
                 Json::Arr(
                     self.diagnostics
@@ -502,62 +455,26 @@ impl Features {
             query(device, D3D12_FEATURE_D3D12_OPTIONS).unwrap_or_default();
         let options1: D3D12_FEATURE_DATA_D3D12_OPTIONS1 =
             query(device, D3D12_FEATURE_D3D12_OPTIONS1).unwrap_or_default();
-        let options2: D3D12_FEATURE_DATA_D3D12_OPTIONS2 =
-            query(device, D3D12_FEATURE_D3D12_OPTIONS2).unwrap_or_default();
-        let options3: D3D12_FEATURE_DATA_D3D12_OPTIONS3 =
-            query(device, D3D12_FEATURE_D3D12_OPTIONS3).unwrap_or_default();
-        let options4: D3D12_FEATURE_DATA_D3D12_OPTIONS4 =
-            query(device, D3D12_FEATURE_D3D12_OPTIONS4).unwrap_or_default();
         let options5: D3D12_FEATURE_DATA_D3D12_OPTIONS5 =
             query(device, D3D12_FEATURE_D3D12_OPTIONS5).unwrap_or_default();
-        let options6: D3D12_FEATURE_DATA_D3D12_OPTIONS6 =
-            query(device, D3D12_FEATURE_D3D12_OPTIONS6).unwrap_or_default();
         let options7: D3D12_FEATURE_DATA_D3D12_OPTIONS7 =
             query(device, D3D12_FEATURE_D3D12_OPTIONS7).unwrap_or_default();
-        let options9: D3D12_FEATURE_DATA_D3D12_OPTIONS9 =
-            query(device, D3D12_FEATURE_D3D12_OPTIONS9).unwrap_or_default();
         let options12: D3D12_FEATURE_DATA_D3D12_OPTIONS12 =
             query(device, D3D12_FEATURE_D3D12_OPTIONS12).unwrap_or_default();
         let options16: D3D12_FEATURE_DATA_D3D12_OPTIONS16 =
             query(device, D3D12_FEATURE_D3D12_OPTIONS16).unwrap_or_default();
-        let options21: D3D12_FEATURE_DATA_D3D12_OPTIONS21 =
-            query(device, D3D12_FEATURE_D3D12_OPTIONS21).unwrap_or_default();
-        let architecture: D3D12_FEATURE_DATA_ARCHITECTURE =
-            query(device, D3D12_FEATURE_ARCHITECTURE).unwrap_or_default();
-        let virtual_addresses: D3D12_FEATURE_DATA_GPU_VIRTUAL_ADDRESS_SUPPORT =
-            query(device, D3D12_FEATURE_GPU_VIRTUAL_ADDRESS_SUPPORT).unwrap_or_default();
 
         Self {
             feature_level,
             shader_model,
-            resource_binding_tier: options.ResourceBindingTier.0 as u32,
             tiled_resources_tier: options.TiledResourcesTier.0 as u32,
-            resource_heap_tier: options.ResourceHeapTier.0 as u32,
-            conservative_rasterization_tier: options.ConservativeRasterizationTier.0 as u32,
             raytracing_tier: options5.RaytracingTier.0 as u32,
-            render_passes_tier: options5.RenderPassesTier.0 as u32,
             mesh_shader_tier: options7.MeshShaderTier.0 as u32,
-            sampler_feedback_tier: options7.SamplerFeedbackTier.0 as u32,
-            wave_mma_tier: options9.WaveMMATier.0 as u32,
-            variable_shading_rate_tier: options6.VariableShadingRateTier.0 as u32,
-            view_instancing_tier: options3.ViewInstancingTier.0 as u32,
-            programmable_sample_positions_tier: options2.ProgrammableSamplePositionsTier.0 as u32,
-            cross_node_sharing_tier: options.CrossNodeSharingTier.0 as u32,
-            work_graphs_tier: options21.WorkGraphsTier.0 as u32,
             enhanced_barriers: options12.EnhancedBarriersSupported.as_bool(),
             relaxed_format_casting: options12.RelaxedFormatCastingSupported.as_bool(),
             gpu_upload_heap: options16.GPUUploadHeapSupported.as_bool(),
-            barycentrics: options3.BarycentricsSupported.as_bool(),
             wave_lane_min: options1.WaveLaneCountMin,
             wave_lane_max: options1.WaveLaneCountMax,
-            int64_shader_ops: options1.Int64ShaderOps.as_bool(),
-            native_16_bit_shader_ops: options4.Native16BitShaderOpsSupported.as_bool(),
-            uma: architecture.UMA.as_bool(),
-            tile_based_renderer: architecture.TileBasedRenderer.as_bool(),
-            max_gpu_va_bits_per_resource: virtual_addresses
-                .MaxGPUVirtualAddressBitsPerResource
-                .max(options.MaxGPUVirtualAddressBitsPerResource),
-            max_gpu_va_bits_per_process: virtual_addresses.MaxGPUVirtualAddressBitsPerProcess,
         }
     }
 
@@ -574,47 +491,14 @@ impl Features {
                 "shader_model",
                 self.shader_model.map(|v| Json::Str(format!("{}.{}", v >> 4, v & 0xf))).unwrap_or(Json::Null),
             ),
-            ("resource_binding_tier", Json::Num(u64::from(self.resource_binding_tier))),
             ("tiled_resources_tier", Json::Num(u64::from(self.tiled_resources_tier))),
-            ("resource_heap_tier", Json::Num(u64::from(self.resource_heap_tier))),
-            (
-                "conservative_rasterization_tier",
-                Json::Num(u64::from(self.conservative_rasterization_tier)),
-            ),
             ("raytracing_tier", Json::Num(u64::from(self.raytracing_tier))),
-            ("render_passes_tier", Json::Num(u64::from(self.render_passes_tier))),
             ("mesh_shader_tier", Json::Num(u64::from(self.mesh_shader_tier))),
-            ("sampler_feedback_tier", Json::Num(u64::from(self.sampler_feedback_tier))),
-            ("wave_mma_tier", Json::Num(u64::from(self.wave_mma_tier))),
-            (
-                "variable_shading_rate_tier",
-                Json::Num(u64::from(self.variable_shading_rate_tier)),
-            ),
-            ("view_instancing_tier", Json::Num(u64::from(self.view_instancing_tier))),
-            (
-                "programmable_sample_positions_tier",
-                Json::Num(u64::from(self.programmable_sample_positions_tier)),
-            ),
-            ("cross_node_sharing_tier", Json::Num(u64::from(self.cross_node_sharing_tier))),
-            ("work_graphs_tier", Json::Num(u64::from(self.work_graphs_tier))),
             ("enhanced_barriers", Json::Bool(self.enhanced_barriers)),
             ("relaxed_format_casting", Json::Bool(self.relaxed_format_casting)),
             ("gpu_upload_heap", Json::Bool(self.gpu_upload_heap)),
-            ("barycentrics", Json::Bool(self.barycentrics)),
             ("wave_lane_min", Json::Num(u64::from(self.wave_lane_min))),
             ("wave_lane_max", Json::Num(u64::from(self.wave_lane_max))),
-            ("int64_shader_ops", Json::Bool(self.int64_shader_ops)),
-            ("native_16_bit_shader_ops", Json::Bool(self.native_16_bit_shader_ops)),
-            ("uma", Json::Bool(self.uma)),
-            ("tile_based_renderer", Json::Bool(self.tile_based_renderer)),
-            (
-                "max_gpu_va_bits_per_resource",
-                Json::Num(u64::from(self.max_gpu_va_bits_per_resource)),
-            ),
-            (
-                "max_gpu_va_bits_per_process",
-                Json::Num(u64::from(self.max_gpu_va_bits_per_process)),
-            ),
         ])
     }
 }
@@ -674,16 +558,6 @@ impl LibraryStatus {
             Self::Unreadable => "unreadable",
             Self::Missing => "missing",
         }
-    }
-}
-
-impl AdapterSummary {
-    fn json(&self) -> Json {
-        Json::obj(vec![
-            ("description", Json::Str(redact(&self.description))),
-            ("vendor_id", Json::Num(u64::from(self.vendor_id))),
-            ("device_id", Json::Num(u64::from(self.device_id))),
-        ])
     }
 }
 
@@ -851,10 +725,6 @@ fn plain_tier_text(tier: u32) -> String {
     if tier == 0 { "not supported".to_owned() } else { tier.to_string() }
 }
 
-fn decimal_tier_text(tier: u32) -> String {
-    if tier == 0 { "not supported".to_owned() } else { format!("{}.{}", tier / 100, (tier % 100) / 10) }
-}
-
 fn feature_level_text(level: i32) -> String {
     match level {
         0xb000 => "11_0",
@@ -903,93 +773,40 @@ fn query<T: Default>(device: &ID3D12Device, feature: D3D12_FEATURE) -> Option<T>
     ok.then_some(value)
 }
 
-type Device = (ID3D12Device, DXGI_ADAPTER_DESC1, Option<IDXGIAdapter3>, Vec<AdapterSummary>);
+type Device = (ID3D12Device, DXGI_ADAPTER_DESC1, Option<IDXGIAdapter3>);
 
-/// A bare D3D12 device on the high-performance hardware adapter, as
-/// `crate::host` picks it, without queues, a swap chain or debug layers.
-/// The other hardware adapters are named (but not queried), so a hybrid or
-/// multi-GPU report says which one the device is on.
+/// The device a run would get (`crate::host::create_host_device`), then the
+/// adapter that device names by LUID. Reusing the host selection keeps this
+/// report on the same adapter, including its enhanced-barriers fallback.
 fn open_device() -> Result<Device, String> {
-    // SAFETY: plain D3D12/DXGI object creation with valid descriptions; the
-    // device is only used for feature queries.
+    let device = unsafe { crate::host::create_host_device() }.map_err(|error| error.to_string())?;
+    // SAFETY: a live device and a plain DXGI query.
+    let luid = unsafe { device.GetAdapterLuid() };
+    let (desc, adapter3) = adapter_for_luid(luid);
+    Ok((device, desc, adapter3))
+}
+
+/// The adapter named by `luid`, or a synthetic description carrying only the
+/// LUID if DXGI does not name it (the device still knows the LUID).
+fn adapter_for_luid(luid: LUID) -> (DXGI_ADAPTER_DESC1, Option<IDXGIAdapter3>) {
+    // SAFETY: plain DXGI factory and adapter queries.
     unsafe {
-        let mut adapters: Vec<(IDXGIAdapter1, DXGI_ADAPTER_DESC1)> = Vec::new();
-        if let Ok(factory) = CreateDXGIFactory2::<IDXGIFactory6>(DXGI_CREATE_FACTORY_FLAGS(0)) {
-            let mut index = 0u32;
-            loop {
-                let adapter = match factory
-                    .EnumAdapterByGpuPreference::<IDXGIAdapter1>(index, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE)
-                {
-                    Ok(adapter) => adapter,
-                    Err(_) => break,
-                };
-                index += 1;
-                let Ok(desc) = adapter.GetDesc1() else { continue };
-                if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 {
-                    continue;
-                }
-                adapters.push((adapter, desc));
-            }
+        let found = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
+            .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter1>(luid))
+            .ok();
+        match found {
+            Some(adapter) => (
+                adapter.GetDesc1().unwrap_or(DXGI_ADAPTER_DESC1 {
+                    AdapterLuid: luid,
+                    ..Default::default()
+                }),
+                adapter.cast::<IDXGIAdapter3>().ok(),
+            ),
+            None => (
+                DXGI_ADAPTER_DESC1 { AdapterLuid: luid, ..Default::default() },
+                None,
+            ),
         }
-        let mut last_error: Option<String> = None;
-        let mut selected: Option<(ID3D12Device, DXGI_ADAPTER_DESC1, Option<IDXGIAdapter3>)> = None;
-        for (index, (adapter, desc)) in adapters.iter().enumerate() {
-            let mut candidate: Option<ID3D12Device> = None;
-            if D3D12CreateDevice(adapter, D3D_FEATURE_LEVEL_12_0, &mut candidate).is_ok()
-                && let Some(device) = candidate
-            {
-                selected = Some((device, *desc, adapter.cast::<IDXGIAdapter3>().ok()));
-                break;
-            }
-            last_error.get_or_insert_with(|| {
-                format!(
-                    "adapter #{} ({}) does not make a D3D12 device",
-                    index + 1,
-                    adapter_name(desc)
-                )
-            });
-        }
-        let (device, desc, adapter3) = match selected {
-            Some(selected) => selected,
-            None => {
-                let mut device: Option<ID3D12Device> = None;
-                D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).map_err(|error| {
-                    last_error
-                        .clone()
-                        .unwrap_or_else(|| format!("D3D12CreateDevice failed: {error}"))
-                })?;
-                let device = device.ok_or_else(|| {
-                    last_error
-                        .clone()
-                        .unwrap_or_else(|| "D3D12CreateDevice returned no device".to_owned())
-                })?;
-                let luid = device.GetAdapterLuid();
-                let found = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
-                    .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter1>(luid));
-                let desc = match &found {
-                    Ok(adapter) => adapter.GetDesc1().unwrap_or(DXGI_ADAPTER_DESC1 {
-                        AdapterLuid: luid,
-                        ..Default::default()
-                    }),
-                    Err(_) => DXGI_ADAPTER_DESC1 { AdapterLuid: luid, ..Default::default() },
-                };
-                let adapter3 = found.ok().and_then(|adapter| adapter.cast::<IDXGIAdapter3>().ok());
-                (device, desc, adapter3)
-            }
-        };
-        let other_adapters = adapters
-            .iter()
-            .filter(|(_, other)| {
-                other.AdapterLuid.LowPart != desc.AdapterLuid.LowPart
-                    || other.AdapterLuid.HighPart != desc.AdapterLuid.HighPart
-            })
-            .map(|(_, other)| AdapterSummary {
-                description: adapter_name(other),
-                vendor_id: other.VendorId,
-                device_id: other.DeviceId,
-            })
-            .collect();
-        Ok((device, desc, adapter3, other_adapters))
     }
 }
 
@@ -1239,10 +1056,6 @@ fn reg_string(key: &str, value: &str) -> Option<String> {
     Some(String::from_utf16_lossy(&buffer[..len]))
 }
 
-fn wide(text: &str) -> Vec<u16> {
-    text.encode_utf16().chain(Some(0)).collect()
-}
-
 /// The upscaler/frame-generation files `larp` knows, looked for in the
 /// executable's folder and the folders it loads them from (`dlss\`,
 /// `streamline\`, `fsr\`, `dittosr\`). Relative names only.
@@ -1357,15 +1170,6 @@ fn diagnostics(
         return out;
     }
     let Some(features) = features else { return out };
-    if features.feature_level.as_str() < "12_1" && features.feature_level != "unknown" {
-        warn(
-            &mut out,
-            format!(
-                "feature level {} is below 12_1; that is the level the layer's host device is made at",
-                features.feature_level
-            ),
-        );
-    }
     if features.raytracing_tier < D3D12_RAYTRACING_TIER_1_1.0 as u32 {
         warn(
             &mut out,
@@ -1490,32 +1294,14 @@ mod tests {
             features: Some(Features {
                 feature_level: "12_2".to_owned(),
                 shader_model: Some(103),
-                resource_binding_tier: 3,
                 tiled_resources_tier: 4,
-                resource_heap_tier: 2,
-                conservative_rasterization_tier: 3,
                 raytracing_tier: 11,
-                render_passes_tier: 1,
                 mesh_shader_tier: 10,
-                sampler_feedback_tier: 100,
-                wave_mma_tier: 10,
-                variable_shading_rate_tier: 2,
-                view_instancing_tier: 3,
-                programmable_sample_positions_tier: 1,
-                cross_node_sharing_tier: 0,
-                work_graphs_tier: 0,
                 enhanced_barriers: true,
                 relaxed_format_casting: true,
                 gpu_upload_heap: true,
-                barycentrics: true,
                 wave_lane_min: 32,
                 wave_lane_max: 32,
-                int64_shader_ops: true,
-                native_16_bit_shader_ops: true,
-                uma: false,
-                tile_based_renderer: false,
-                max_gpu_va_bits_per_resource: 40,
-                max_gpu_va_bits_per_process: 48,
             }),
             agility: Some(AgilityRuntime {
                 requested_sdk_version: 620,
@@ -1530,7 +1316,6 @@ mod tests {
                 location: Some(r"dlss\".to_owned()),
                 version: Some([310, 2, 1, 0]),
             }],
-            other_adapters: Vec::new(),
             diagnostics: vec![Diagnostic {
                 level: "warn",
                 text: "raytracing tier is 1.0; larp's ray tracing needs DXR 1.1".to_owned(),
@@ -1540,9 +1325,9 @@ mod tests {
     }
 
     /// A hybrid, non-NVIDIA machine: an AMD discrete GPU the device was made
-    /// on, an Intel iGPU D3D12 also sees, and library files in every state a
-    /// public report can show. Synthesised: no such hardware is required.
-    fn non_nvidia_multi_adapter_fixture() -> Capabilities {
+    /// on and library files in every state a public report can show.
+    /// Synthesised: no such hardware is required.
+    fn non_nvidia_fixture() -> Capabilities {
         Capabilities {
             larp_version: "0.1.0",
             os: OsInfo {
@@ -1568,34 +1353,8 @@ mod tests {
                 bar1_bytes: None,
             }),
             features: Some(Features {
-                feature_level: "12_2".to_owned(),
-                shader_model: Some(103),
-                resource_binding_tier: 3,
-                tiled_resources_tier: 4,
-                resource_heap_tier: 2,
-                conservative_rasterization_tier: 3,
-                raytracing_tier: 11,
-                render_passes_tier: 1,
-                mesh_shader_tier: 10,
-                sampler_feedback_tier: 100,
-                wave_mma_tier: 10,
-                variable_shading_rate_tier: 2,
-                view_instancing_tier: 3,
-                programmable_sample_positions_tier: 1,
-                cross_node_sharing_tier: 0,
-                work_graphs_tier: 0,
-                enhanced_barriers: true,
-                relaxed_format_casting: true,
-                gpu_upload_heap: true,
-                barycentrics: true,
-                wave_lane_min: 32,
                 wave_lane_max: 64,
-                int64_shader_ops: true,
-                native_16_bit_shader_ops: true,
-                uma: false,
-                tile_based_renderer: false,
-                max_gpu_va_bits_per_resource: 40,
-                max_gpu_va_bits_per_process: 47,
+                ..sample_capabilities().features.unwrap()
             }),
             agility: Some(AgilityRuntime {
                 requested_sdk_version: 616,
@@ -1633,11 +1392,6 @@ mod tests {
                     version: None,
                 },
             ],
-            other_adapters: vec![AdapterSummary {
-                description: "Intel(R) UHD Graphics 770".to_owned(),
-                vendor_id: 0x8086,
-                device_id: 0x4680,
-            }],
             diagnostics: Vec::new(),
             device_error: None,
         }
@@ -1691,7 +1445,6 @@ mod tests {
             agility_core_version: None,
             diagnostics: diagnostics(None, None, None, &libraries, Some(&device_error)),
             libraries,
-            other_adapters: Vec::new(),
             device_error: Some(device_error),
         }
     }
@@ -1720,9 +1473,6 @@ mod tests {
         assert_eq!(tier_text(20), "2.0");
         assert_eq!(plain_tier_text(0), "not supported");
         assert_eq!(plain_tier_text(4), "4");
-        assert_eq!(decimal_tier_text(0), "not supported");
-        assert_eq!(decimal_tier_text(90), "0.9");
-        assert_eq!(decimal_tier_text(100), "1.0");
         assert_eq!(feature_level_text(0xc200), "12_2");
         assert_eq!(feature_level_text(0xc100), "12_1");
         let features = sample_capabilities().features.unwrap();
@@ -1778,7 +1528,6 @@ mod tests {
             "\"features\"",
             "\"agility\"",
             "\"libraries\"",
-            "\"other_adapters\"",
             "\"diagnostics\"",
             "\"device_error\": null",
             "\"status\": \"found\"",
@@ -1850,8 +1599,8 @@ mod tests {
     }
 
     #[test]
-    fn multi_adapter_non_nvidia_fixture_is_sharing_safe() {
-        let mut capabilities = non_nvidia_multi_adapter_fixture();
+    fn non_nvidia_fixture_is_sharing_safe() {
+        let mut capabilities = non_nvidia_fixture();
         capabilities.diagnostics = diagnostics(
             capabilities.adapter.as_ref(),
             capabilities.features.as_ref(),
@@ -1862,16 +1611,13 @@ mod tests {
         let markdown = capabilities.to_markdown();
         let json = capabilities.to_json();
         assert!(markdown.contains("AMD Radeon RX 7900 XTX"), "{markdown}");
-        assert!(markdown.contains("AMD") && markdown.contains("0x1002"));
-        assert!(markdown.contains("Intel(R) UHD Graphics 770"), "{markdown}");
+        assert!(markdown.contains("Vendor ID | 0x1002"), "{markdown}");
         assert!(markdown.contains("| FSR loader | amd_fidelityfx_loader_dx12.dll | found | fsr\\ | 2.2.1.0 |"), "{markdown}");
         assert!(markdown.contains("| FSR upscaler | amd_fidelityfx_upscaler_dx12.dll | found | fsr\\ | no version resource |"), "{markdown}");
         assert!(markdown.contains("| DLSS super resolution | nvngx_dlss.dll | unreadable | beside larp.exe | not inspected |"), "{markdown}");
         assert!(markdown.contains("| Streamline interposer | sl.interposer.dll | missing | - | - |"), "{markdown}");
         assert!(markdown.contains("**WARN**"), "{markdown}");
         assert!(json.contains("\"status\": \"unreadable\""));
-        assert!(json.contains("\"other_adapters\""));
-        assert!(json.contains("\"description\": \"Intel(R) UHD Graphics 770\""));
         for output in [&markdown, &json] {
             let lower = output.to_ascii_lowercase();
             assert!(!output.contains("C:\\"), "absolute path leaked: {output}");
@@ -1899,29 +1645,50 @@ mod tests {
         }
     }
 
-    /// Prints the fixtures used in the PR discussion when asked to; a normal
-    /// `cargo test` run stays quiet.
     #[test]
-    fn render_fixtures_for_review() {
-        if std::env::var_os("LARP_REPORT_FIXTURES").is_none() {
-            return;
-        }
-        let mut multi = non_nvidia_multi_adapter_fixture();
-        multi.diagnostics = diagnostics(
-            multi.adapter.as_ref(),
-            multi.features.as_ref(),
-            multi.agility.as_ref(),
-            &multi.libraries,
-            None,
-        );
-        println!("===== multi-adapter / non-NVIDIA fixture =====\n{}", multi.to_markdown());
-        let failure = device_failure_fixture();
-        println!("===== device creation failure fixture =====\n{}", failure.to_markdown());
-        println!("===== device creation failure fixture (JSON) =====\n{}", failure.to_json());
+    fn the_report_adapter_is_named_by_the_device_luid() {
+        // A LUID no adapter should have: the description still carries it,
+        // so a report always names which LUID the device came from.
+        let luid = LUID { LowPart: 0xffff_fffe, HighPart: 0x7fff_ffff };
+        let (desc, _) = adapter_for_luid(luid);
+        assert_eq!(desc.AdapterLuid.HighPart, luid.HighPart);
+        assert_eq!(desc.AdapterLuid.LowPart, luid.LowPart);
+
+        // And on a machine with a D3D12 device, the live selection is by the
+        // device's own LUID. Skipped where no device can be made.
+        let Ok((device, desc, _)) = open_device() else { return };
+        let luid = unsafe { device.GetAdapterLuid() };
+        assert_eq!(desc.AdapterLuid.HighPart, luid.HighPart);
+        assert_eq!(desc.AdapterLuid.LowPart, luid.LowPart);
     }
 
     #[test]
-    fn missing_capabilities_warn_without_failing_the_report() {
+    fn the_report_keeps_only_features_a_triage_decision_uses() {
+        let json = sample_capabilities().to_json();
+        for removed in [
+            "resource_binding_tier",
+            "resource_heap_tier",
+            "sampler_feedback_tier",
+            "wave_mma_tier",
+            "variable_shading_rate_tier",
+            "view_instancing_tier",
+            "programmable_sample_positions_tier",
+            "cross_node_sharing_tier",
+            "work_graphs_tier",
+            "barycentrics",
+            "int64_shader_ops",
+            "native_16_bit_shader_ops",
+            "uma",
+            "tile_based_renderer",
+            "max_gpu_va_bits_per_resource",
+            "max_gpu_va_bits_per_process",
+        ] {
+            assert!(!json.contains(removed), "{removed} should not be in the report");
+        }
+    }
+
+    #[test]
+    fn missing_capabilities_warn_but_12_0_is_not_itself_warned_about() {
         let features = Features {
             feature_level: "12_0".to_owned(),
             shader_model: Some(101),
@@ -1931,7 +1698,7 @@ mod tests {
         };
         let diagnostics = diagnostics(None, Some(&features), None, &[], None);
         let texts: Vec<&str> = diagnostics.iter().map(|d| d.text.as_str()).collect();
-        assert!(texts.iter().any(|text| text.contains("below 12_1")), "{texts:?}");
+        assert!(!texts.iter().any(|text| text.contains("12_1") || text.contains("feature level")), "{texts:?}");
         assert!(texts.iter().any(|text| text.contains("raytracing tier is 1.0")), "{texts:?}");
         assert!(texts.iter().any(|text| text.contains("6.5")), "{texts:?}");
         assert!(texts.iter().any(|text| text.contains("enhanced barriers")), "{texts:?}");

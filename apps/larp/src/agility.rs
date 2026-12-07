@@ -43,36 +43,43 @@ pub fn choose() {
     let off = std::env::var("LARP_AGILITY").is_ok_and(|v| matches!(v.trim(), "0" | "off" | "system"));
     let core = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("D3D12").join("D3D12Core.dll")));
     let bytes = core.as_ref().and_then(|c| std::fs::read(c).ok());
-    let system = os_runtime();
-    let local = bytes.as_deref().map(agility_version);
-    let (version, why, quiet) = match (off, local) {
-        (true, _) => (system, "LARP_AGILITY=0", false),
-        (false, None) => (system, "no D3D12\\D3D12Core.dll beside larp.exe", false),
-        (false, Some(None)) => (system, "D3D12\\D3D12Core.dll is no Agility SDK runtime", false),
-        (false, Some(Some(620))) => (620, "the version of D3D12\\D3D12Core.dll beside larp.exe", true),
-        (false, Some(Some(v))) => (v, "the version of D3D12\\D3D12Core.dll beside larp.exe", false),
-    };
-    let _ = RUNTIME.set(AgilityRuntime {
-        requested_sdk_version: version,
-        system_sdk_version: system,
-        source: why.to_owned(),
-    });
-    if version != D3D12SDKVersion.load(Ordering::Relaxed) {
-        D3D12SDKVersion.store(version, Ordering::Relaxed);
-    }
-    if !quiet {
+    let (version, why, tell) = decide(off, bytes.as_deref().map(agility_version), os_runtime);
+    let _ = DECISION.set((version, why));
+    D3D12SDKVersion.store(version, Ordering::Relaxed);
+    if tell {
         eprintln!("D3D12 runtime: asking Windows for SDK version {version} ({why})");
     }
 }
 
-/// The runtime choice [`choose`] made, for `larp gpu-report`. `None` only if
-/// no report ever asked before `choose` ran (it runs first in `main`).
-pub fn runtime() -> Option<AgilityRuntime> {
-    RUNTIME.get().cloned()
+/// What [`choose`] decides, with the system runtime resolved only by the
+/// branches that need it: the common local-Agility-620 path never reads
+/// System32's `D3D12Core.dll`.
+fn decide(off: bool, local: Option<Option<u32>>, os_runtime: impl FnOnce() -> u32) -> (u32, &'static str, bool) {
+    match (off, local) {
+        (true, _) => (os_runtime(), "LARP_AGILITY=0", true),
+        (false, None) => (os_runtime(), "no D3D12\\D3D12Core.dll beside larp.exe", true),
+        (false, Some(None)) => (os_runtime(), "D3D12\\D3D12Core.dll is no Agility SDK runtime", true),
+        (false, Some(Some(620))) => (620, "the version of D3D12\\D3D12Core.dll beside larp.exe", false),
+        (false, Some(Some(v))) => (v, "the version of D3D12\\D3D12Core.dll", true),
+    }
 }
 
-/// What [`choose`] decided, once.
-static RUNTIME: OnceLock<AgilityRuntime> = OnceLock::new();
+/// The runtime choice [`choose`] made, for `larp gpu-report`. `None` only if
+/// no report ever asked before `choose` ran (it runs first in `main`). The
+/// system runtime's version is resolved here, so a normal launch does not
+/// read System32's `D3D12Core.dll` for a report it will not print.
+pub fn runtime() -> Option<AgilityRuntime> {
+    let (requested_sdk_version, source) = *DECISION.get()?;
+    Some(AgilityRuntime {
+        requested_sdk_version,
+        system_sdk_version: os_runtime(),
+        source: source.to_owned(),
+    })
+}
+
+/// The choice [`choose`] made, without allocating: the report's accessor
+/// fills in the system runtime only when it is asked for.
+static DECISION: OnceLock<(u32, &'static str)> = OnceLock::new();
 
 /// The Agility SDK version of a `D3D12Core.dll` (its file version is
 /// `1.<sdk>.<patch>.0`, e.g. 1.620.2.0): from its `VS_FIXEDFILEINFO`.
@@ -448,5 +455,35 @@ mod tests {
         padded[0x260..0x264].copy_from_slice(&620u32.to_le_bytes());
         padded[0x200 + 0x28..0x200 + 0x2c].copy_from_slice(&0x1060u32.to_le_bytes());
         assert_eq!(exported_sdk_version(&padded), None);
+    }
+
+    #[test]
+    fn the_system_runtime_is_resolved_only_where_a_launch_needs_it() {
+        use std::cell::Cell;
+        for (off, local, expected_version, expect_call, expect_tell) in [
+            (false, Some(Some(620)), 620, false, false),
+            (false, None, 616, true, true),
+            (false, Some(None), 616, true, true),
+            (true, Some(Some(620)), 616, true, true),
+            (false, Some(Some(614)), 614, false, true),
+        ] {
+            let calls = Cell::new(0u32);
+            let (version, why, tell) = decide(off, local, || {
+                calls.set(calls.get() + 1);
+                616
+            });
+            assert_eq!(version, expected_version, "off={off} local={local:?}");
+            assert_eq!(calls.get(), u32::from(expect_call), "off={off} local={local:?}");
+            assert_eq!(tell, expect_tell, "off={off} local={local:?}");
+            assert!(!why.is_empty());
+        }
+    }
+
+    #[test]
+    fn the_620_decision_does_not_mention_a_system_runtime() {
+        let (version, why, tell) = decide(false, Some(Some(620)), || panic!("must stay lazy"));
+        assert_eq!(version, 620);
+        assert_eq!(why, "the version of D3D12\\D3D12Core.dll beside larp.exe");
+        assert!(!tell);
     }
 }
