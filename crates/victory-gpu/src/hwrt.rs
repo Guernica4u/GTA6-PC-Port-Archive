@@ -3553,6 +3553,31 @@ fn wave_size_runs<T>(
 // A duplicated output slot must keep its original write order. Never sort
 // such a set, even if a future allocator or aliased view produces it.
 fn wave_sizes_unique<T>(slots: &[T], key: impl Fn(&T) -> (usize, usize, u64, u64)) -> bool {
+    // The usual wave is already a contiguous run in a single page.
+    // Strictly increasing offsets and GPU addresses prove all three
+    // uniqueness conditions without allocating any hash table.
+    if let Some(first) = slots.first() {
+        let (page, rb, mut off, mut at) = key(first);
+        if off % 8 != 0 || at % 8 != 0 { return false; }
+        let mut monotonic = true;
+        for slot in &slots[1..] {
+            let (next_page, next_rb, next_off, next_at) = key(slot);
+            if page != next_page || rb != next_rb || next_off % 8 != 0 || next_at % 8 != 0
+                || next_off <= off || next_at <= at {
+                monotonic = false;
+                break;
+            }
+            off = next_off;
+            at = next_at;
+        }
+        if monotonic { return true; }
+    } else { return true; }
+    wave_sizes_unique_scattered(slots, key)
+}
+
+#[cold]
+#[inline(never)]
+fn wave_sizes_unique_scattered<T>(slots: &[T], key: impl Fn(&T) -> (usize, usize, u64, u64)) -> bool {
     let mut gpu = std::collections::HashSet::with_capacity(slots.len());
     let mut pages = std::collections::HashSet::with_capacity(slots.len());
     let mut readback = std::collections::HashSet::with_capacity(slots.len());
@@ -10274,6 +10299,45 @@ mod tests {
     use super::*;
     use std::collections::BTreeMap;
     use victory_shader::emit::RayQueries;
+
+    #[test]
+    fn wave_unique_fast_path_matches_hash_oracle() {
+        let mut seed=17u64;
+        for len in 0..96 {
+            for mode in 0..5 {
+                let slots:Vec<_>=(0..len).map(|i|{
+                    seed=seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    match mode {
+                        0=>(1,2,i*8,0x10000+i*8),
+                        1=>(1,2,i*16,0x10000+i*16),
+                        2=>(1,2,(seed%32)*8,0x10000+i*8),
+                        3=>((seed%4) as usize,(seed%8) as usize,i*8,0x10000+(seed%64)*8),
+                        _=>(1,2,i*8,0x10000+i*8+u64::from(i==3)),
+                    }
+                }).collect();
+                assert_eq!(wave_sizes_unique(&slots,|v|*v),wave_sizes_unique_scattered(&slots,|v|*v));
+            }
+        }
+    }
+
+    #[test]
+    #[ignore="paired wave uniqueness benchmark"]
+    fn wave_unique_fast_path_bench() {
+        use std::{hint::black_box,time::Instant};
+        for (scenario,n) in [("single",1),("contiguous8",8),("contiguous64",64),("scattered64",64)] {
+            let slots:Vec<_>=(0..n).map(|i| (if scenario=="scattered64" {i as usize%2} else {1},2,i*8,0x10000+i*8)).collect();
+            for block in 0..8 {
+                for new in if block%2==0 {[false,true,true,false]} else {[true,false,false,true]} {
+                    let start=Instant::now();
+                    for _ in 0..4096 {
+                        let slots=black_box(&slots);
+                        assert!(if new {wave_sizes_unique(slots,|v|*v)} else {wave_sizes_unique_scattered(slots,|v|*v)});
+                    }
+                    println!("wave_unique,{scenario},{block},{new},{}",start.elapsed().as_nanos());
+                }
+            }
+        }
+    }
 
     #[test]
     fn wave_size_runs_do_not_overwrite_gaps_or_cross_pages() {
