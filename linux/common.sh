@@ -462,6 +462,8 @@ larp_inhibit_idle_start() {
       >/dev/null 2>&1 &
     LARP_IDLE_HOLDER_PID=$!
     printf 'info: keeping the screen awake while the game runs (%s).\n' "$tool" >&2
+  elif [[ -n "$tool" ]]; then
+    printf 'info: %s is not installed, so the desktop may blank the screen mid-game (gamepad input is not idle input).\n' "$tool" >&2
   fi
 
   if [[ -n "${DISPLAY:-}" && -z "${WAYLAND_DISPLAY:-}" && "${XDG_SESSION_TYPE:-x11}" != "wayland" ]] \

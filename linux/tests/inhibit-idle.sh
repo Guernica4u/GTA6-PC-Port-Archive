@@ -286,6 +286,8 @@ run_case gnome-missing DISPLAY=:fake WAYLAND_DISPLAY=wayland-0 XDG_SESSION_TYPE=
   XDG_CURRENT_DESKTOP=GNOME EXPECT_TOOL=never --
 mv "$WORK/gsi.away" "$BIN/gnome-session-inhibit"
 assert_eq "GNOME without gnome-session-inhibit: the game still runs" "0|" "$RC|$(tools_during)"
+assert_eq "GNOME without gnome-session-inhibit: the launcher says the tool is missing" "1" \
+  "$(grep -c 'gnome-session-inhibit is not installed' "$LOG/err")"
 
 # --- only what is needed is changed ----------------------------------------------------
 
