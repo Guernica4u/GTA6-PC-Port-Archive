@@ -3,7 +3,7 @@
 //! two (the frames the log reports) is saved as `frame-<n>.png`, at half
 //! size. The target dumps, the operations, cells and bytes are in builds
 //! with diagnostics only: for the frames `LARP_CAPTURE_FRAMES` lists with
-//! `LARP_DUMP_TARGETS` set, and for a frame asked for on demand
+//! `LARP_DUMP_TARGETS` on, and for a frame asked for on demand
 //! ([`key`], F7; or a file named `now` in the folder).
 
 use std::path::PathBuf;
@@ -208,10 +208,10 @@ static RING: std::sync::Mutex<std::collections::VecDeque<String>> =
 #[cfg(feature = "diagnostics")]
 const RING_LINES: usize = 6000;
 
-/// Whether `LARP_CAPTURE_WORLD` is set.
+/// Whether `LARP_CAPTURE_WORLD` is on.
 fn world_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("LARP_CAPTURE_WORLD").is_some())
+    *ON.get_or_init(|| larp_core::switch::on("LARP_CAPTURE_WORLD"))
 }
 
 /// The first frame that ran 500 draws or more (`LARP_CAPTURE_WORLD`).
@@ -452,7 +452,7 @@ static TARGETS: std::sync::Mutex<Vec<(usize, std::sync::Arc<crate::resource::Hos
 
 /// Whether the targets, cells and bytes of what is recorded now (`window`:
 /// the frame the next present shows) are dumped: a capture asked for on
-/// demand ([`key`], the file `now`), or with `LARP_DUMP_TARGETS` set
+/// demand ([`key`], the file `now`), or with `LARP_DUMP_TARGETS` on
 /// every captured frame ([`recorded`]).
 #[cfg(feature = "diagnostics")]
 fn dumped(window: u64) -> bool {
@@ -460,8 +460,7 @@ fn dumped(window: u64) -> bool {
     // `recorded` first: its `listed` is what finds the file.
     recorded(window).is_some_and(|frame| {
         folder().is_some()
-            && (on_demand(frame)
-                || *ALL.get_or_init(|| std::env::var_os("LARP_DUMP_TARGETS").is_some()))
+            && (on_demand(frame) || *ALL.get_or_init(|| larp_core::switch::on("LARP_DUMP_TARGETS")))
     })
 }
 
@@ -1483,6 +1482,21 @@ const GRID: u32 = 4;
 const SLOT: u64 = 512;
 
 #[cfg(feature = "diagnostics")]
+/// Whether [`probe`] may copy from a resource: a single-sampled,
+/// non-degenerate TEXTURE2D of one of the 8-bit colour formats the grid's
+/// 256-byte footprints name. The guards [`probe_cells`] applies before it
+/// copies a pixel box: a multisampled, 3D or volume resource, or one under
+/// 64 pixels on a side, is a validation error (device removal on strict
+/// drivers) at `CopyTextureRegion`.
+fn probeable(format: i32, samples: u32, dimension: i32, width: u64, height: u64) -> bool {
+    matches!(format, 27..=29 | 87 | 90 | 91)
+        && samples == 1
+        && dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D.0
+        && width >= 64
+        && height >= 64
+}
+
+#[cfg(feature = "diagnostics")]
 /// Records copies of a grid of pixels of `texture` (8-bit color, in the
 /// copy-source state) into a readback buffer, to tell black frames.
 pub(crate) fn probe(
@@ -1492,7 +1506,7 @@ pub(crate) fn probe(
 ) -> Option<ID3D12Resource> {
     // SAFETY: a live resource.
     let d = unsafe { texture.GetDesc() };
-    if !matches!(d.Format.0, 27..=29 | 87 | 90 | 91) {
+    if !probeable(d.Format.0, d.SampleDesc.Count, d.Dimension.0, d.Width, d.Height as u64) {
         return None;
     }
     let desc = D3D12_RESOURCE_DESC {
@@ -1605,4 +1619,40 @@ static LEVELS: std::sync::Mutex<std::collections::VecDeque<u8>> =
 pub(crate) fn recent_levels() -> Vec<u8> {
     let levels = LEVELS.lock().unwrap_or_else(|e| e.into_inner());
     levels.iter().copied().collect()
+}
+
+#[cfg(all(test, feature = "diagnostics"))]
+mod probe_shape_tests {
+    use super::probeable;
+
+    const TEXTURE2D: i32 = 3;
+    const TEXTURE1D: i32 = 2;
+    const TEXTURE3D: i32 = 4;
+
+    #[test]
+    fn probe_rejects_shapes_copy_texture_region_cannot_read() {
+        // Multisampled (SampleDesc.Count > 1).
+        assert!(!probeable(27, 2, TEXTURE2D, 1920, 1080), "2x MSAA target");
+        assert!(!probeable(27, 4, TEXTURE2D, 1920, 1080), "4x MSAA target");
+        // Non-TEXTURE2D.
+        assert!(!probeable(27, 1, TEXTURE1D, 1920, 1080), "1D texture");
+        assert!(!probeable(27, 1, TEXTURE3D, 1920, 1080), "3D texture");
+        assert!(!probeable(27, 1, 0, 1920, 1080), "buffer");
+        // Degenerate extents (the pixel box would fall outside).
+        assert!(!probeable(27, 1, TEXTURE2D, 63, 1080), "width 63");
+        assert!(!probeable(27, 1, TEXTURE2D, 1920, 0), "height 0");
+        assert!(!probeable(27, 1, TEXTURE2D, 0, 0), "zero-sized");
+        // Formats outside the 8-bit colour set the footprints name.
+        assert!(!probeable(0, 1, TEXTURE2D, 1920, 1080), "R32G32B32A32_FLOAT");
+    }
+
+    #[test]
+    fn probe_still_accepts_single_sampled_texture2d_targets() {
+        // The formats the pre-fix check accepted, single-sampled and at
+        // least 64 on a side: still probed.
+        for format in [27i32, 28, 29, 87, 90, 91] {
+            assert!(probeable(format, 1, TEXTURE2D, 1920, 1080), "format {format}");
+            assert!(probeable(format, 1, TEXTURE2D, 64, 64), "format {format} at 64x64");
+        }
+    }
 }
