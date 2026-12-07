@@ -182,8 +182,14 @@ impl Drop for WinHttpHandle {
 }
 
 /// Performs an HTTPS GET request via WinHTTP (following HTTPS redirects
-/// automatically) and streams the response body into memory.
-fn download_https<F>(host: &str, path: &str, mut on_progress: F) -> Result<Vec<u8>>
+/// automatically) and streams the response body into memory, bounded by
+/// `max_bytes`.
+pub(super) fn download_https_with_limit<F>(
+    host: &str,
+    path: &str,
+    max_bytes: usize,
+    mut on_progress: F,
+) -> Result<Vec<u8>>
 where
     F: FnMut(usize, usize),
 {
@@ -195,10 +201,11 @@ where
     if session.0.is_null() {
         bail!("WinHttpOpen failed: {}", std::io::Error::last_os_error());
     }
-    // Keep connect/resolve short so offline users never wait long before play.
+    // Keep connect/resolve short so offline users never wait long before play,
+    // while allowing large downloads sufficient receive timeout per read.
     // SAFETY: valid session handle.
     unsafe {
-        WinHttpSetTimeouts(session.0, 6_000, 8_000, 10_000, 15_000);
+        WinHttpSetTimeouts(session.0, 6_000, 10_000, 15_000, 30_000);
     }
 
     let host_w = wide(host);
@@ -274,11 +281,11 @@ where
     } else {
         0
     };
-    if total > MAX_ARCHIVE_BYTES {
+    if total > max_bytes {
         bail!("archive too large ({total} bytes)");
     }
 
-    let mut body = Vec::with_capacity(total.min(4 * 1024 * 1024));
+    let mut body = Vec::with_capacity(total.min(16 * 1024 * 1024));
     let mut last_report = 0usize;
     loop {
         if CANCELLED.load(Ordering::Acquire) {
@@ -292,9 +299,9 @@ where
         if avail == 0 {
             break;
         }
-        let chunk_len = (avail as usize).min(64 * 1024);
-        if body.len().saturating_add(chunk_len) > MAX_ARCHIVE_BYTES {
-            bail!("archive exceeded {MAX_ARCHIVE_BYTES} bytes");
+        let chunk_len = (avail as usize).min(256 * 1024);
+        if body.len().saturating_add(chunk_len) > max_bytes {
+            bail!("archive exceeded {max_bytes} bytes");
         }
         let start = body.len();
         body.resize(start + chunk_len, 0);
@@ -310,13 +317,20 @@ where
         if read == 0 {
             break;
         }
-        if body.len() - last_report >= 64 * 1024 || (total > 0 && body.len() >= total) {
+        if body.len() - last_report >= 128 * 1024 || (total > 0 && body.len() >= total) {
             on_progress(body.len(), total);
             last_report = body.len();
         }
     }
     on_progress(body.len(), total.max(body.len()));
     Ok(body)
+}
+
+fn download_https<F>(host: &str, path: &str, on_progress: F) -> Result<Vec<u8>>
+where
+    F: FnMut(usize, usize),
+{
+    download_https_with_limit(host, path, MAX_ARCHIVE_BYTES, on_progress)
 }
 
 /// Validates and maps an archive entry path to its destination under `home`.
@@ -349,8 +363,8 @@ fn classify_entry(name: &str) -> Option<Target> {
     }
 }
 
-struct ZipEntry<'a> {
-    name: &'a str,
+pub(super) struct ZipEntry<'a> {
+    pub(super) name: &'a str,
     method: u16,
     comp_size: usize,
     uncomp_size: usize,
@@ -367,7 +381,7 @@ fn read_u32(b: &[u8], at: usize) -> Option<u32> {
 
 /// Parses the ZIP End of Central Directory and returns all Central Directory
 /// entries (using Central Directory sizes so data-descriptor entries work).
-fn parse_zip_directory(data: &[u8]) -> Result<Vec<ZipEntry<'_>>> {
+pub(super) fn parse_zip_directory(data: &[u8]) -> Result<Vec<ZipEntry<'_>>> {
     if data.len() < 22 {
         bail!("zip archive truncated");
     }
@@ -423,8 +437,12 @@ fn parse_zip_directory(data: &[u8]) -> Result<Vec<ZipEntry<'_>>> {
     Ok(entries)
 }
 
-fn extract_entry_bytes(data: &[u8], entry: &ZipEntry<'_>) -> Result<Vec<u8>> {
-    if entry.uncomp_size > MAX_ENTRY_BYTES {
+pub(super) fn extract_entry_bytes_with_limit(
+    data: &[u8],
+    entry: &ZipEntry<'_>,
+    max_entry_bytes: usize,
+) -> Result<Vec<u8>> {
+    if entry.uncomp_size > max_entry_bytes {
         bail!("entry {} exceeds size limit ({} bytes)", entry.name, entry.uncomp_size);
     }
     let lh = entry.local_header_offset;
@@ -443,12 +461,16 @@ fn extract_entry_bytes(data: &[u8], entry: &ZipEntry<'_>) -> Result<Vec<u8>> {
 
     match entry.method {
         0 => Ok(compressed.to_vec()),
-        8 => inflate_raw(compressed, entry.uncomp_size, entry.name),
+        8 => inflate_raw(compressed, entry.uncomp_size, max_entry_bytes, entry.name),
         other => bail!("unsupported ZIP compression method {other} for {}", entry.name),
     }
 }
 
-fn inflate_raw(compressed: &[u8], expected_len: usize, name: &str) -> Result<Vec<u8>> {
+fn extract_entry_bytes(data: &[u8], entry: &ZipEntry<'_>) -> Result<Vec<u8>> {
+    extract_entry_bytes_with_limit(data, entry, MAX_ENTRY_BYTES)
+}
+
+fn inflate_raw(compressed: &[u8], expected_len: usize, max_entry_bytes: usize, name: &str) -> Result<Vec<u8>> {
     // Raw RFC 1951 deflate stream (no zlib wrapper header).
     let mut state = zlib_rs::Inflate::new(false, 15);
     let mut out = vec![0u8; expected_len.max(1)];
@@ -456,7 +478,7 @@ fn inflate_raw(compressed: &[u8], expected_len: usize, name: &str) -> Result<Vec
     let mut out_pos = 0usize;
     loop {
         if out_pos == out.len() {
-            let next = out.len().saturating_mul(2).min(MAX_ENTRY_BYTES);
+            let next = out.len().saturating_mul(2).min(max_entry_bytes);
             if next == out.len() {
                 bail!("decompressed size exceeded limit for {name}");
             }

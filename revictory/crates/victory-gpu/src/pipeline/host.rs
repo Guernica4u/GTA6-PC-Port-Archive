@@ -193,6 +193,14 @@ impl GraphicsState {
             && self.topology == D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE
     }
 
+    /// Whether this graphics pipeline is a depth-tested world-geometry,
+    /// depth-only, or shadow-map pass (depth test enabled with a real
+    /// depth-stencil format), safe to compile asynchronously on workers
+    /// while keeping lighting, sky, LUT, and compute passes synchronous.
+    pub(crate) fn is_depth_tested_geometry(&self) -> bool {
+        self.depth.DepthEnable.as_bool() && self.depth_format != DXGI_FORMAT_UNKNOWN
+    }
+
     /// Takes in one subobject of a stream: its type, then its data at +4
     /// (+8 for those holding pointers).
     ///

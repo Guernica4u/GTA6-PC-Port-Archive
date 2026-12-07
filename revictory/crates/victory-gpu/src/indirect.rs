@@ -2613,4 +2613,18 @@ mod source_tests {
         assert_eq!(super::rest_for(true, Some("0")), 0);
         assert_eq!(super::rest_for(true, Some("1")), 1);
     }
+
+    #[test]
+    fn no_budget_batch_dispatches_single_wave_group() {
+        let old = super::batch::Shape::OLD;
+        let wide_scan = super::batch::Shape {
+            jobs: super::batch::WIDE_JOBS,
+            sources: super::batch::MOST_SOURCES,
+            scan: true,
+        };
+        assert_eq!(old.groups_for(false), 1);
+        assert_eq!(wide_scan.groups_for(false), 1);
+        assert_eq!(old.groups_for(true), super::batch::JOBS / 64);
+        assert_eq!(wide_scan.groups_for(true), 1);
+    }
 }

@@ -1995,8 +1995,11 @@ enum RunOp {
 }
 
 thread_local! {
-    static RUN_SCRATCH: std::cell::RefCell<(Vec<std::sync::Arc<super::Section>>, Vec<RunOp>)> =
-        const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
+    static RUN_SCRATCH: std::cell::RefCell<(
+        Vec<std::sync::Arc<super::Section>>,
+        Vec<RunOp>,
+        Vec<(usize, usize)>,
+    )> = const { std::cell::RefCell::new((Vec::new(), Vec::new(), Vec::new())) };
 }
 
 fn read_write_run_with(
@@ -2006,9 +2009,11 @@ fn read_write_run_with(
     write: bool,
     sections: &mut Vec<std::sync::Arc<super::Section>>,
     ops: &mut Vec<RunOp>,
+    read_keys: &mut Vec<(usize, usize)>,
 ) -> usize {
     sections.clear();
     ops.clear();
+    read_keys.clear();
     let end = match title.checked_add(len) {
         Some(e) => e,
         None => return 0,
@@ -2019,10 +2024,10 @@ fn read_write_run_with(
     for _attempt in 0..3 {
         sections.clear();
         ops.clear();
+        read_keys.clear();
         let mut zero_pages = 0u64;
         let mut handled = 0usize;
         let mut coming_hit = false;
-        let mut read_keys: Vec<(usize, usize)> = Vec::new();
         let coming_seq = COMING_SLICES_SEQ.load(Ordering::Acquire);
         let epoch;
 
@@ -2182,11 +2187,11 @@ fn read_write_run(title: usize, host: *mut u8, len: usize, write: bool) -> usize
     }
     RUN_SCRATCH.with(|cell| {
         if let Ok(mut guard) = cell.try_borrow_mut() {
-            let (sections, ops) = &mut *guard;
-            read_write_run_with(title, host, len, write, sections, ops)
+            let (sections, ops, read_keys) = &mut *guard;
+            read_write_run_with(title, host, len, write, sections, ops, read_keys)
         } else {
-            let (mut sections, mut ops) = (Vec::new(), Vec::new());
-            read_write_run_with(title, host, len, write, &mut sections, &mut ops)
+            let (mut sections, mut ops, mut read_keys) = (Vec::new(), Vec::new(), Vec::new());
+            read_write_run_with(title, host, len, write, &mut sections, &mut ops, &mut read_keys)
         }
     })
 }

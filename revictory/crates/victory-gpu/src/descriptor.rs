@@ -1481,15 +1481,24 @@ fn constant_of(i: u32, generation: u32) -> View {
     View::Constant(payload & ((1 << CONSTANT_ADDRESS_BITS) - 1), size)
 }
 
-/// Fast-path inline decode of a constant buffer view's byte size from its 3
-/// record words without touching `VIEWS` (`None` if not an inline CBV record).
-pub(crate) fn inline_constant_size([tag, i, generation]: [u32; 3]) -> Option<u32> {
+/// Fast-path inline decode of a constant buffer view's `(address, size)` from
+/// its 3 record words without touching `VIEWS` (`None` if not an inline CBV).
+#[inline]
+pub(crate) fn inline_constant([tag, i, generation]: [u32; 3]) -> Option<(u64, u32)> {
     if tag != VIEW_TAG || (generation >> KIND_SHIFT) != CONSTANT {
         return None;
     }
     let payload = payload(i, generation);
     let code = (payload >> CONSTANT_ADDRESS_BITS) as u32;
-    Some(if code >> 14 == 0 { code } else { (code & 0x3fff) << 8 })
+    let size = if code >> 14 == 0 { code } else { (code & 0x3fff) << 8 };
+    Some((payload & ((1 << CONSTANT_ADDRESS_BITS) - 1), size))
+}
+
+/// Fast-path inline decode of a constant buffer view's byte size from its 3
+/// record words without touching `VIEWS` (`None` if not an inline CBV record).
+#[inline]
+pub(crate) fn inline_constant_size(words: [u32; 3]) -> Option<u32> {
+    inline_constant(words).map(|(_, size)| size)
 }
 
 /// A placed view's shape and its address.

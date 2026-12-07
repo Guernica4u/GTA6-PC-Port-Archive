@@ -76,6 +76,22 @@ pub(super) static FLUSHES: [std::sync::atomic::AtomicU64; 4] = [const { std::syn
 #[cfg(feature = "diagnostics")]
 pub(super) static FLUSH_SHAPE: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
 
+/// Release-mode `copy_mapped` sparse-fallback timing (`[ns, calls]`) and
+/// `refresh_spans` straggler telemetry (`[wall_ns, max_span_ns, flushes]`).
+static SPARSE_STATS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+static REFRESH_SPAN_STATS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+pub(super) fn refresh_diag_stats() -> ([u64; 2], [u64; 3]) {
+    (
+        [SPARSE_STATS[0].swap(0, Ordering::Relaxed), SPARSE_STATS[1].swap(0, Ordering::Relaxed)],
+        [
+            REFRESH_SPAN_STATS[0].swap(0, Ordering::Relaxed),
+            REFRESH_SPAN_STATS[1].swap(0, Ordering::Relaxed),
+            REFRESH_SPAN_STATS[2].swap(0, Ordering::Relaxed),
+        ],
+    )
+}
+
 /// [`crate::shadow::wide_each`] for a flush of refreshes; in diagnostics
 /// builds each refresh timed for [`FLUSH_SHAPE`].
 pub(super) fn refresh_each(n: usize, work: impl Fn(usize) + Send + Sync + 'static) {
@@ -834,20 +850,55 @@ impl Batch {
         #[cfg(feature = "diagnostics")]
         FLUSHES[3].fetch_add(spans.len() as u64, Ordering::Relaxed);
         longest_first(&mut spans);
-        refresh_each(spans.len() + due.len(), move |i| {
-            // The textures first: they are the longer pieces.
-            let Some(i) = i.checked_sub(due.len()) else {
-                due[i].refresh();
-                return;
-            };
-            let (shadow, from, to) = &spans[i];
-            if many && shadow.nothing_new(*from, *to - *from) {
+        // Dominant multi-megabyte spans (sorted `longest_first`) would otherwise
+        // run on one worker inside `refresh_each` (`IN_WIDE=true` blocks
+        // `Shadow::take_all` fan-out), straggling while other workers sit idle.
+        // Fan out up to 2 dominant spans before `refresh_each` when either there
+        // are fewer work items than threads or a single `>= 4 MiB` span exceeds
+        // an equal share of the flush's bytes.
+        let threads = crate::shadow::wide_threads_count() + 1;
+        let total_bytes: usize = spans.iter().map(|(_, from, to)| to.saturating_sub(*from)).sum();
+        let share = (total_bytes / threads.max(1)).max(4 << 20);
+        let underfilled = spans.len() + due.len() < threads;
+        let min_fanout = if underfilled { 2 << 20 } else { share };
+        let big = spans
+            .iter()
+            .take(2)
+            .take_while(|(_, from, to)| to.saturating_sub(*from) >= min_fanout)
+            .count();
+        let max_span_ns = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        for (shadow, from, to) in spans.drain(..big) {
+            let t0 = std::time::Instant::now();
+            if many && shadow.nothing_new(from, to - from) {
                 #[cfg(feature = "diagnostics")]
                 FLUSHES[2].fetch_add(1, Ordering::Relaxed);
-                return;
+                continue;
             }
-            Self::update(shadow, *from, *to);
-        });
+            Self::update(&shadow, from, to);
+            max_span_ns.fetch_max(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
+        if !spans.is_empty() || !due.is_empty() {
+            let max_span_seen = max_span_ns.clone();
+            refresh_each(spans.len() + due.len(), move |i| {
+                let t0 = std::time::Instant::now();
+                // The textures first: they are the longer pieces.
+                if let Some(i) = i.checked_sub(due.len()) {
+                    let (shadow, from, to) = &spans[i];
+                    if many && shadow.nothing_new(*from, *to - *from) {
+                        #[cfg(feature = "diagnostics")]
+                        FLUSHES[2].fetch_add(1, Ordering::Relaxed);
+                        return;
+                    }
+                    Self::update(shadow, *from, *to);
+                } else {
+                    due[i].refresh();
+                }
+                max_span_seen.fetch_max(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            });
+        }
+        REFRESH_SPAN_STATS[0].fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        REFRESH_SPAN_STATS[1].fetch_add(max_span_ns.load(Ordering::Relaxed), Ordering::Relaxed);
+        REFRESH_SPAN_STATS[2].fetch_add(1, Ordering::Relaxed);
         if ahead {
             crate::watch::ask_ahead_done();
         }
@@ -1158,15 +1209,17 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
     }
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::Fallbacks, 1);
-    #[cfg(feature = "diagnostics")]
     let sparse = std::time::Instant::now();
     if !title_dst && len >= 64 << 10 {
         read_sparse(src, dst, len);
     } else {
         read_pieces(src, dst, len);
     }
+    let sparse_elapsed = sparse.elapsed();
+    SPARSE_STATS[0].fetch_add(sparse_elapsed.as_nanos() as u64, Ordering::Relaxed);
+    SPARSE_STATS[1].fetch_add(1, Ordering::Relaxed);
     #[cfg(feature = "diagnostics")]
-    crate::copystat::add(crate::copystat::C::SparseUs, sparse.elapsed().as_micros() as u64);
+    crate::copystat::add(crate::copystat::C::SparseUs, sparse_elapsed.as_micros() as u64);
     false
 }
 
@@ -1181,6 +1234,53 @@ pub(super) fn read_sparse(src: *const u8, dst: *mut u8, len: usize) {
         let at = src.wrapping_add(offset);
         let to = dst.wrapping_add(offset);
         let remaining = len - offset;
+        let at_usize = at as usize;
+        // Fast O(log V) VAD lookup (~1 us) avoids `VirtualQuery`'s full PTE walk
+        // (1-2 ms per call in the title's 24 GiB graphics pools) for placeholders,
+        // wholly-uncommitted or wholly-committed private VADs, and mapped views.
+        if let Some(region) = crate::watch::query_region_addr(at_usize) {
+            let n = region
+                .allocation_base
+                .saturating_add(region.region_size)
+                .saturating_sub(at_usize)
+                .min(remaining);
+            if n > 0 {
+                let is_placeholder = region.region_type & crate::watch::REGION_PLACEHOLDER != 0;
+                let is_private = region.region_type & crate::watch::REGION_PRIVATE != 0;
+                let is_mapped = !is_placeholder && region.region_type & crate::watch::REGION_MAPPED_PAGEFILE != 0;
+                if is_placeholder || (is_private && region.commit_size == 0) {
+                    if crate::soft::any(at_usize, at_usize + n) {
+                        for_pieces(at_usize, n, 64 << 10, |piece, k| {
+                            let into = to.wrapping_add(piece - at_usize);
+                            if crate::soft::any(piece, piece + k) {
+                                if !read(piece as *const u8, into, k) {
+                                    read_pieces(piece as *const u8, into, k);
+                                }
+                            } else {
+                                // SAFETY: writable host destination.
+                                unsafe { into.write_bytes(0, k) };
+                            }
+                        });
+                    } else {
+                        #[cfg(feature = "diagnostics")]
+                        crate::copystat::add(crate::copystat::C::Unmapped, n as u64);
+                        // SAFETY: writable host destination.
+                        unsafe { to.write_bytes(0, n) };
+                    }
+                    offset += n;
+                    continue;
+                }
+                if (is_mapped || (is_private && region.commit_size >= region.region_size))
+                    && region.allocation_protect != PAGE_NOACCESS
+                {
+                    if !read(at, to, n) {
+                        read_pieces(at, to, n);
+                    }
+                    offset += n;
+                    continue;
+                }
+            }
+        }
         // SAFETY: the query inspects an address and fills a local structure.
         let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
         let size = unsafe { VirtualQuery(at.cast(), &mut info, size_of_val(&info)) };
@@ -1632,5 +1732,34 @@ impl Host {
                 None
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod read_sparse_tests {
+    use super::read_sparse;
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+    };
+
+    #[test]
+    fn read_sparse_handles_uncommitted_and_committed_regions() {
+        const PAGE: usize = 64 << 10;
+        // SAFETY: reserve 3 contiguous 64 KiB pages, commit only the middle one.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), 3 * PAGE, MEM_RESERVE, PAGE_READWRITE) } as *mut u8;
+        assert!(!base.is_null());
+        let mid = unsafe { VirtualAlloc(base.add(PAGE).cast(), PAGE, MEM_COMMIT, PAGE_READWRITE) } as *mut u8;
+        assert_eq!(mid, unsafe { base.add(PAGE) });
+        unsafe { std::ptr::write_bytes(mid, 0x5A, PAGE) };
+
+        let mut dst = vec![0xFFu8; 3 * PAGE];
+        read_sparse(base.cast_const(), dst.as_mut_ptr(), dst.len());
+
+        assert!(dst[..PAGE].iter().all(|&b| b == 0), "leading hole must zero-fill");
+        assert!(dst[PAGE..2 * PAGE].iter().all(|&b| b == 0x5A), "committed page must copy");
+        assert!(dst[2 * PAGE..].iter().all(|&b| b == 0), "trailing hole must zero-fill");
+
+        // SAFETY: releases our test reservation.
+        unsafe { VirtualFree(base.cast(), 0, MEM_RELEASE) };
     }
 }

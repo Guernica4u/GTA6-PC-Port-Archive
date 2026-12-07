@@ -173,7 +173,7 @@ impl Shader {
     pub(crate) fn translated(&self) -> Option<&Translated> {
         self.translated
             .get_or_init(|| {
-                let done = {
+                let mut done = {
                     let _translation = crate::timeline::span("pipeline: translate a shader");
                     translate(&self.container, self.mask)
                 };
@@ -188,6 +188,11 @@ impl Shader {
                     if let Ok(t) = &done {
                         let _ = std::fs::write(dir.join(format!("{stem}.dxil")), &t.host.dxil);
                     }
+                }
+                if self.mask.is_none()
+                    && let Ok(t) = &mut done
+                {
+                    let _ = crate::shader_replace::apply(&self.hash, self.stage, &mut t.host);
                 }
                 if let Ok(t) = &done {
                     KEPT[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -619,6 +624,16 @@ pub(crate) fn making() -> u64 {
 #[cfg(windows)]
 pub(crate) fn compile_progress() -> (u64, u64, u64) {
     make::progress()
+}
+
+/// Monotonic count of host pipelines that actually required driver compilation
+/// (slow loads/creations >= `VICTORY_PIPELINE_CACHED_MS`), excluding fast
+/// library and driver-cache hits.
+#[cfg(windows)]
+pub(crate) fn fresh_compile_count() -> u64 {
+    use std::sync::atomic::Ordering::Relaxed;
+    library::PATHS[library::LIBRARY_COMPILED][0].load(Relaxed)
+        + library::PATHS[library::FRESH][0].load(Relaxed)
 }
 
 /// Draws and dispatches dropped since the last [`take_drops`], by reason

@@ -1746,3 +1746,176 @@ fn is_nan_f16_preserved_for_data_loads_and_nonfinite() {
     assert_eq!(cmps, 2, "both rawBufferLoad+Trunc and nonfinite-derived is_nan_f16 checks must remain");
     m.write();
 }
+
+#[test]
+fn host_table_reads_hoist_out_of_loops_and_reuse_across_writes() {
+    let Kit { mut m, b: pre, writes, .. } = kit();
+    let i1t = m.int(1);
+    let i8t = m.int(8);
+    let i32t = m.int(32);
+    let bind_ty = m.named_struct("dx.types.ResBind", vec![i32t, i32t, i32t, i8t]);
+    let props_ty = m.named_struct("dx.types.ResourceProperties", vec![i32t, i32t]);
+    let create_ty = m.func_ty(i32t, vec![i32t, bind_ty, i32t, i1t]);
+    let create = m.function("dx.op.createHandleFromBinding", create_ty, Some(Attr::ReadNone), false);
+    let ann_ty = m.func_ty(i32t, vec![i32t, i32t, props_ty]);
+    let annotate = m.function("dx.op.annotateHandle", ann_ty, Some(Attr::ReadNone), false);
+    let load_ty = m.func_ty(i32t, vec![i32t, i32t, i32t]);
+    let load = m.function("dx.op.rawBufferLoad.i32", load_ty, Some(Attr::ReadOnly), false);
+    let gid_ty = m.func_ty(i32t, vec![i32t]);
+    let gid_fn = m.function("dx.op.groupId.i32", gid_ty, Some(Attr::ReadNone), false);
+
+    let slot_c = m.i32(254);
+    let space_c = m.i32(1);
+    let srv_kind = m.i8(0);
+    let bind = m.aggregate(bind_ty, &[slot_c, slot_c, space_c, srv_kind]);
+    let (zero, one, limit, eleven) = (m.i32(0), m.i32(1), m.i32(4), m.i32(11));
+    let props = m.aggregate(props_ty, &[eleven, zero]);
+    let (op_create, op_ann, op_load, f_false) = (m.i32(217), m.i32(216), m.i32(139), m.bool(false));
+
+    let hdr = m.new_block();
+    let exit = m.new_block();
+    let idx = m.call(pre, gid_fn, vec![zero]);
+    m.terminate(pre, Term::Br(hdr));
+
+    let iv = m.phi(hdr, i32t);
+    let raw_tbl = m.call(hdr, create, vec![op_create, bind, slot_c, f_false]);
+    let tbl = m.call(hdr, annotate, vec![op_ann, raw_tbl, props]);
+    let inv_read = m.call(hdr, load, vec![op_load, tbl, idx]);
+    let var_read = m.call(hdr, load, vec![op_load, tbl, iv]);
+    m.call(hdr, writes, vec![inv_read, var_read]);
+    let next_iv = m.bin(hdr, Bin::Add, iv, one);
+    m.set_phi(iv, vec![(zero, pre), (next_iv, hdr)]);
+    let cond = m.cmp(hdr, pred::IULT, next_iv, limit);
+    m.terminate(hdr, Term::CondBr(cond, hdr, exit));
+    m.terminate(exit, Term::Ret);
+
+    m.optimise(REUSE);
+
+    let pre_loads = m.blocks[pre]
+        .body
+        .iter()
+        .filter(|&&id| matches!(m.insts[id as usize].op, Op::Call(f, _) if m.funcs[f as usize].name == "dx.op.rawBufferLoad.i32"))
+        .count();
+    let hdr_loads = m.blocks[hdr]
+        .body
+        .iter()
+        .filter(|&&id| matches!(m.insts[id as usize].op, Op::Call(f, _) if m.funcs[f as usize].name == "dx.op.rawBufferLoad.i32"))
+        .count();
+    assert_eq!(pre_loads, 1, "loop-invariant host table read should hoist to preheader");
+    assert_eq!(hdr_loads, 1, "only loop-variant host table read should remain in loop");
+}
+
+#[test]
+fn empty_and_invariant_wave_waterfalls_and_uniform_reads_collapse() {
+    let Kit { mut m, b: entry, writes, .. } = kit();
+    let i1t = m.int(1);
+    let i32t = m.int(32);
+    let k0 = m.i32(0);
+    let k1 = m.i32(1);
+    let k5 = m.i32(5);
+    let k256 = m.i32(256);
+    let bfalse = m.bool(false);
+    let btrue = m.bool(true);
+
+    let gid_ty = m.func_ty(i32t, vec![i32t, i32t]);
+    let gid_fn = m.function("dx.op.groupId.i32", gid_ty, Some(Attr::ReadNone), false);
+    let rlf_ty = m.func_ty(i32t, vec![i32t, i32t]);
+    let rlf_fn = m.function("dx.op.waveReadLaneFirst.i32", rlf_ty, Some(Attr::NoUnwind), false);
+    let heap_ty = m.func_ty(i32t, vec![i32t, i32t, i1t, i1t]);
+    let heap_fn = m.function("dx.op.createHandleFromHeap", heap_ty, Some(Attr::ReadNone), false);
+    let load_in_ty = m.func_ty(i32t, vec![i32t, i32t, i32t]);
+    let load_in = m.function("dx.op.loadInput.i32", load_in_ty, Some(Attr::ReadNone), false);
+
+    // 1. Uniform waveReadLaneFirst + uniform heap handle nonUniformIndex clearing
+    let k94 = m.i32(94);
+    let k118 = m.i32(118);
+    let k218 = m.i32(218);
+    let k4 = m.i32(4);
+    let gid = m.call(entry, gid_fn, vec![k94, k0]);
+    let scaled = m.bin(entry, Bin::Shl, gid, k5);
+    let rlf_uni = m.call(entry, rlf_fn, vec![k118, scaled]);
+    let nu_h = m.call(entry, heap_fn, vec![k218, rlf_uni, bfalse, btrue]);
+
+    // 2. Empty waveReadLaneFirst waterfall spinloop
+    let idx = m.call(entry, load_in, vec![k4, k0, k0]);
+    let hdr = m.new_block();
+    let exit = m.new_block();
+    m.terminate(entry, Term::Br(hdr));
+    let i_phi = m.phi(hdr, i32t);
+    let rlf = m.call(hdr, rlf_fn, vec![k118, idx]);
+    let eq = m.cmp(hdr, pred::EQ, rlf, idx);
+    let i_next = m.bin(hdr, Bin::Add, i_phi, k1);
+    let bound = m.cmp(hdr, pred::IUGE, i_next, k256);
+    let exit_cond = m.bin(hdr, Bin::Or, eq, bound);
+    m.terminate(hdr, Term::CondBr(exit_cond, exit, hdr));
+    m.set_phi(i_phi, vec![(k0, entry), (i_next, hdr)]);
+
+    m.call(exit, writes, vec![nu_h, idx]);
+    m.terminate(exit, Term::Ret);
+
+    m.optimise(ALL);
+    let reached = m.reached();
+    assert!(!reached[hdr], "empty waterfall spinloop should collapse");
+    for (b, blk) in m.blocks.iter().enumerate() {
+        if !reached[b] {
+            continue;
+        }
+        for &id in &blk.body {
+            if let Op::Call(f, args) = &m.insts[id as usize].op {
+                assert_ne!(m.funcs[*f as usize].name, "dx.op.waveReadLaneFirst.i32");
+                if m.funcs[*f as usize].name == "dx.op.createHandleFromHeap" {
+                    assert_eq!(m.int_k(args[3]), Some((1, 0)), "uniform heap handle clears nonUniformIndex");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn countbits_mask_pair_and_select_facts_fold() {
+    let Kit { mut m, b: entry, reads, writes, .. } = kit();
+    let i32t = m.int(32);
+    let fty = m.func_ty(i32t, vec![i32t, i32t]);
+    let unary_bits = m.function("dx.op.unaryBits.i32", fty, Some(Attr::ReadNone), false);
+    let (k63, k32, k31, k1, k0, km1) = (m.i32(63), m.i32(32), m.i32(31), m.i32(1), m.i32(0), m.i32(u32::MAX));
+
+    let tid = m.call(entry, reads, vec![k0, k0]);
+    let cl = m.bin(entry, Bin::And, tid, k63);
+    // Low half countbits
+    let sh_lo = m.bin(entry, Bin::And, cl, k31);
+    let s1_lo = m.bin(entry, Bin::Shl, k1, sh_lo);
+    let sub_lo = m.bin(entry, Bin::Sub, s1_lo, k1);
+    let uge_lo = m.cmp(entry, pred::IUGE, cl, k32);
+    let sel_lo = m.select(entry, uge_lo, km1, sub_lo);
+    let cnt_lo = m.call(entry, unary_bits, vec![k31, sel_lo]);
+    // High half countbits
+    let ult_cl = m.cmp(entry, pred::IULT, cl, k32);
+    let cl_m32 = m.bin(entry, Bin::Sub, cl, k32);
+    let below_hi = m.select(entry, ult_cl, k0, cl_m32);
+    let sh_hi = m.bin(entry, Bin::And, below_hi, k31);
+    let s1_hi = m.bin(entry, Bin::Shl, k1, sh_hi);
+    let sub_hi = m.bin(entry, Bin::Sub, s1_hi, k1);
+    let uge_hi = m.cmp(entry, pred::IUGE, below_hi, k32);
+    let sel_hi = m.select(entry, uge_hi, km1, sub_hi);
+    let cnt_hi = m.call(entry, unary_bits, vec![k31, sel_hi]);
+    let total = m.bin(entry, Bin::Add, cnt_hi, cnt_lo);
+    // Also test add/sub constant cancellation: (total + 17336) - 17336 -> total
+    let k17336 = m.i32(17336);
+    let plus = m.bin(entry, Bin::Add, total, k17336);
+    let cancel = m.bin(entry, Bin::Sub, plus, k17336);
+    m.call(entry, writes, vec![cancel, k0]);
+    m.terminate(entry, Term::Ret);
+
+    m.optimise(ALL);
+    let kept_cb = m.blocks[entry]
+        .body
+        .iter()
+        .filter(|&&id| matches!(m.insts[id as usize].op, Op::Call(f, _) if m.funcs[f as usize].name == "dx.op.unaryBits.i32"))
+        .count();
+    assert_eq!(kept_cb, 0, "countbits low+high pair should collapse to console lane");
+    let has_17336 = m.blocks[entry].body.iter().any(|&id| match m.insts[id as usize].op {
+        Op::Bin(Bin::Add | Bin::Sub, _, k) => m.int_k(k) == Some((32, 17336)),
+        _ => false,
+    });
+    assert!(!has_17336, "add/sub constant pair should cancel");
+}

@@ -37,6 +37,14 @@ impl Slots {
         }
     }
 
+    #[inline]
+    fn contains(&self, slot: u32) -> bool {
+        let bit = 1u64 << (slot % 64);
+        self.0
+            .get(slot as usize / 64)
+            .is_some_and(|bits| bits.load(std::sync::atomic::Ordering::Acquire) & bit != 0)
+    }
+
     /// Whether it was there.
     fn remove(&self, slot: u32) -> bool {
         use std::sync::atomic::Ordering::{AcqRel, Acquire};
@@ -297,6 +305,10 @@ pub(crate) struct HostHeap {
     /// is built again elsewhere (a larger buffer). Empty without the switch.
     /// (Port of VIctory-NVIDIA PR #3706, GPL-3.0.)
     has_tlas_slots: std::sync::atomic::AtomicBool,
+    /// Per-slot bitset of slots present in `tlas_slots` so non-TLAS buffer/CBV
+    /// descriptor commits (~75k/frame across 16 translator threads) skip locking
+    /// `tlas_slots` in O(1) lock-free.
+    tlas_marked: Slots,
     tlas_slots: Mutex<std::collections::HashMap<u32, u64>>,
 }
 
@@ -3631,6 +3643,7 @@ impl HostHeap {
             },
             spanned: Slots::new((count + extra) as usize),
             has_tlas_slots: std::sync::atomic::AtomicBool::new(false),
+            tlas_marked: Slots::new(if sampler { 0 } else { count as usize }),
             tlas_slots: Mutex::default(),
         };
         // A slot never written is undefined: shaders reading one (a slot
@@ -6161,8 +6174,8 @@ impl HostHeap {
     /// does nothing for a record it made already): title memory let go and
     /// opened again in place, or a host copy then and in place now, is not
     /// the buffer a table kept in place must show.
-    pub(crate) fn shows_or_unmade(&self, index: u32, handle: u64, buffer: &ID3D12Resource) -> bool {
-        let key = record_key(handle);
+    #[inline]
+    pub(crate) fn shows_or_unmade_key(&self, index: u32, key: u64, buffer: &ID3D12Resource) -> bool {
         if key == 0 || self.made.get(index) != Some(key) {
             return true;
         }
@@ -6630,20 +6643,16 @@ impl HostHeap {
     /// `draw::State::constants_direct`: writes `CreateConstantBufferView`
     /// directly to the host slot (and its raw twin) without a second `view_at`,
     /// second `shadow::find_with`, or staging copy.
-    pub(crate) fn commit_direct_cbv(
+    pub(crate) fn commit_direct_cbv_key(
         &self,
         index: u32,
-        handle: u64,
+        key: u64,
         address: u64,
         size: u32,
         gpu: u64,
         buffer: &ID3D12Resource,
     ) {
-        if self.sampler || index >= self.count {
-            return;
-        }
-        let key = record_key(handle);
-        if key == 0 {
+        if self.sampler || index >= self.count || key == 0 {
             return;
         }
         if quick_mirror()
@@ -6697,16 +6706,16 @@ impl HostHeap {
     }
 
     /// Fast commit of a validated port-5 in-place CBV straight from
-    /// `draw::State::constants_in_place`: writes the CBV (when 256B-aligned)
-    /// and its raw SRV twin directly into the shader-visible heap using cached
-    /// `(gpu, offset, width)` from `Shadow` â€” zero `GetGPUVirtualAddress` /
-    /// `GetDesc` COM calls, zero staging `CopyDescriptorsSimple`, and zero
-    /// second `view_at` / `shadow::find_with` / `mirror_inner` round-trip.
+    /// `draw::State::constants_in_place`: writes the raw SRV twin directly
+    /// into the shader-visible heap using cached `(offset, width)` from
+    /// `Shadow` — zero `GetGPUVirtualAddress` / `GetDesc` COM calls, zero
+    /// staging `CopyDescriptorsSimple`, and zero second `view_at` /
+    /// `shadow::find_with` / `mirror_inner` round-trip.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn commit_in_place_cbv(
+    pub(crate) fn commit_in_place_cbv_key(
         &self,
         index: u32,
-        handle: u64,
+        key: u64,
         address: u64,
         size: u32,
         gpu: u64,
@@ -6714,11 +6723,7 @@ impl HostHeap {
         width: u64,
         buffer: &ID3D12Resource,
     ) {
-        if self.sampler || index >= self.count || index >= self.twins.len() as u32 {
-            return;
-        }
-        let key = record_key(handle);
-        if key == 0 {
+        if self.sampler || index >= self.count || index >= self.twins.len() as u32 || key == 0 {
             return;
         }
         if quick_mirror()
@@ -7415,10 +7420,12 @@ impl HostHeap {
         if let Some(va) = console_va.filter(|_| crate::hwrt::active()) {
             let mut slots = self.tlas_slots.lock().unwrap_or_else(|e| e.into_inner());
             slots.insert(index, va);
+            self.tlas_marked.put(index);
             self.has_tlas_slots.store(true, Release);
-        } else if self.has_tlas_slots.load(Acquire) {
+        } else if self.has_tlas_slots.load(Acquire) && self.tlas_marked.contains(index) {
             let mut slots = self.tlas_slots.lock().unwrap_or_else(|e| e.into_inner());
             slots.remove(&index);
+            self.tlas_marked.remove(index);
             if slots.is_empty() {
                 self.has_tlas_slots.store(false, Release);
             }

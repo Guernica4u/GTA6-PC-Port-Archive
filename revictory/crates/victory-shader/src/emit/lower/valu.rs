@@ -1208,7 +1208,15 @@ impl Lower<'_> {
                     }
                     let cl = self.console_lane();
                     let is = self.s.m.cmp(self.cur, pred::EQ, cl, lane);
-                    let k = self.exchange_pair(slot);
+                    let (bank, k) = if self.exchange_banks {
+                        let bank = self.exchange_next;
+                        if self.exchange_dirty == Some(bank) {
+                            self.group_sync(self.cur);
+                        }
+                        (bank, self.exchange_pair_bank(slot, bank))
+                    } else {
+                        (0, self.exchange_pair(slot))
+                    };
                     let at = self.begin_guarded(Some(is));
                     let lds = self.s.lds();
                     let ptr = self.s.m.element(self.cur, lds, k);
@@ -1218,7 +1226,12 @@ impl Lower<'_> {
                     self.group_sync(c2);
                     let ptr = self.s.m.element(c2, lds, k);
                     let r = self.s.m.load(c2, ptr);
-                    self.group_sync(c2);
+                    if self.exchange_banks {
+                        self.exchange_dirty = Some(bank);
+                        self.exchange_next = bank ^ 2;
+                    } else {
+                        self.group_sync(c2);
+                    }
                     return int(self, r);
                 }
                 let r = self.read_lane(a, lane);
@@ -1321,7 +1334,7 @@ impl Lower<'_> {
                 int(self, r)
             }
             _ => {
-                let r = self.integer(inst, name)?;
+                let r = self.integer(inst, name, guard)?;
                 int(self, r)
             }
         }
@@ -2378,7 +2391,7 @@ impl Lower<'_> {
         Ok(())
     }
 
-    fn integer(&mut self, inst: &Inst, name: &'static str) -> Result<V, Why> {
+    fn integer(&mut self, inst: &Inst, name: &'static str, guard: Option<V>) -> Result<V, Why> {
         let c = self.cur;
         let s = |l: &mut Self, k| l.src(inst, k);
         let k = |l: &mut Self, x: u32| l.s.m.i32(x);
@@ -2602,29 +2615,40 @@ impl Lower<'_> {
             | "v_med3_u32" => {
                 let (a, b, d) = (s(self, 0)?, s(self, 1)?, s(self, 2)?);
                 let signed = name.ends_with("i32");
-                let (lt, gt) = if signed {
-                    (pred::SLT, pred::SGT)
-                } else {
-                    (pred::IULT, pred::IUGT)
-                };
-                let pick = |l: &mut Self, p, x, y| {
-                    let t = l.s.m.cmp(c, p, x, y);
-                    l.s.m.select(c, t, x, y)
+                // IMax 37, IMin 38, UMax 39, UMin 40
+                let (min_code, max_code) = if signed { (38, 37) } else { (40, 39) };
+                let i32t = self.s.t.i32;
+                let bin = |l: &mut Self, code, x, y| {
+                    l.s.op(c, "binary.i32", Attr::ReadNone, i32t, code, &[x, y])
                 };
                 match &name[2..6] {
                     "min3" => {
-                        let t = pick(self, lt, a, b);
-                        pick(self, lt, t, d)
+                        let t = bin(self, min_code, a, b);
+                        bin(self, min_code, t, d)
                     }
                     "max3" => {
-                        let t = pick(self, gt, a, b);
-                        pick(self, gt, t, d)
+                        let t = bin(self, max_code, a, b);
+                        bin(self, max_code, t, d)
                     }
                     _ => {
-                        let lo = pick(self, lt, a, b);
-                        let hi = pick(self, gt, a, b);
-                        let t = pick(self, lt, hi, d);
-                        pick(self, gt, lo, t)
+                        let ks = [a, b, d].map(|x| self.s.m.int_k(x).map(|(_, v)| v as u32));
+                        let ordered = match ks {
+                            [None, Some(x), Some(y)] => Some((a, b, d, x, y)),
+                            [Some(x), None, Some(y)] => Some((b, a, d, x, y)),
+                            [Some(x), Some(y), None] => Some((d, a, b, x, y)),
+                            _ => None,
+                        };
+                        if let Some((v, p, q, x, y)) = ordered {
+                            let le = if signed { (x as i32) <= (y as i32) } else { x <= y };
+                            let (low, high) = if le { (p, q) } else { (q, p) };
+                            let t = bin(self, max_code, v, low);
+                            bin(self, min_code, t, high)
+                        } else {
+                            let lo = bin(self, min_code, a, b);
+                            let hi = bin(self, max_code, a, b);
+                            let t = bin(self, min_code, hi, d);
+                            bin(self, max_code, lo, t)
+                        }
                     }
                 }
             }
@@ -2754,15 +2778,16 @@ impl Lower<'_> {
                 // Bits of the mask's low (high) half below this lane, plus src1:
                 // with an all-ones mask, the lane index.
                 let (a, b) = (s(self, 0)?, s(self, 1)?);
+                let Fields::Valu(v) = &inst.fields else {
+                    unreachable!()
+                };
                 // Mesh lanes are the console's by construction; pixel and
                 // vertex lanes are the host's, as their masks are.
                 if self.mask_data == MaskData::Host {
                     // Host lanes: the mask must be one (a ballot) or all lanes.
-                    let Fields::Valu(v) = &inst.fields else {
-                        unreachable!()
-                    };
                     let host = match v.src.first() {
                         Some(&Operand::Const(193)) => true,
+                        Some(&Operand::Literal(u32::MAX)) => true,
                         Some(&Operand::Scalar { code, .. }) => {
                             inst.read(Reg::S(code)).is_some_and(|m| {
                                 self.x.st.masks.contains_key(&m) || self.x.st.highs.contains_key(&m)
@@ -2777,7 +2802,68 @@ impl Lower<'_> {
                 } else if self.s.mesh.is_none() {
                     self.cross_lane(false)?;
                 }
+                let mask_imm = match v.src.first() {
+                    Some(&Operand::Const(code)) => crate::resource::inline(code),
+                    Some(&Operand::Literal(lit)) => Some(lit),
+                    _ => None,
+                };
+                if mask_imm == Some(0) {
+                    return Ok(b);
+                }
                 let lane = self.console_lane();
+                let zero_addend = matches!(
+                    v.src.get(1),
+                    Some(&Operand::Const(128)) | Some(&Operand::Literal(0))
+                );
+                if mask_imm == Some(u32::MAX) {
+                    let small_group = self
+                        .s
+                        .threads
+                        .is_some_and(|t| t.iter().product::<u32>() <= 32);
+                    if name == "v_mbcnt_lo_u32_b32" {
+                        let count = if small_group {
+                            lane
+                        } else {
+                            let k32 = k(self, 32);
+                            self.s
+                                .op(c, "binary.i32", Attr::ReadNone, self.s.t.i32, 40, &[lane, k32])
+                        };
+                        if guard.is_none()
+                            && let Some(&(_, dst)) = inst.writes.first()
+                        {
+                            self.mbcnt_lo_full
+                                .insert(dst, if zero_addend { None } else { Some(b) });
+                        }
+                        return Ok(if zero_addend {
+                            count
+                        } else {
+                            self.s.m.bin(c, Bin::Add, count, b)
+                        });
+                    }
+                    if small_group {
+                        return Ok(b);
+                    }
+                    if guard.is_none()
+                        && let Some(&Operand::Vector { reg, .. }) = v.src.get(1)
+                        && let Some(lo_val) = inst.read(Reg::V(reg))
+                        && self.def_block.get(&lo_val) == Some(&self.cur_ir)
+                        && let Some(&orig_addend) = self.mbcnt_lo_full.get(&lo_val)
+                    {
+                        return Ok(match orig_addend {
+                            None => lane,
+                            Some(addend) => self.s.m.bin(c, Bin::Add, lane, addend),
+                        });
+                    }
+                    let (k32, z) = (k(self, 32), k(self, 0));
+                    let t = self.s.m.bin(c, Bin::Sub, lane, k32);
+                    let low = self.s.m.cmp(c, pred::IULT, lane, k32);
+                    let count = self.s.m.select(c, low, z, t);
+                    return Ok(if zero_addend {
+                        count
+                    } else {
+                        self.s.m.bin(c, Bin::Add, count, b)
+                    });
+                }
                 let below = if name == "v_mbcnt_lo_u32_b32" {
                     lane
                 } else {

@@ -526,10 +526,15 @@ static POOL: OnceLock<Pool> = OnceLock::new();
 fn threads_count() -> usize {
     static N: OnceLock<usize> = OnceLock::new();
     *N.get_or_init(|| {
+        let default = if std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get) >= 24 {
+            6usize
+        } else {
+            4usize
+        };
         std::env::var("VICTORY_SUBMIT_PREP_THREADS")
             .ok()
             .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(4usize)
+            .unwrap_or(default)
             .clamp(1, 8)
     })
 }

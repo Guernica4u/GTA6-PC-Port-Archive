@@ -435,6 +435,9 @@ pub fn run(
                 );
             }
         }
+        // Starting screen ("WELCOME TO / ReVIctory") centered logo watcher.
+        // SAFETY: the title image is mapped and stays mapped for the run.
+        unsafe { crate::boot_screen::start(image.base(), &hash) };
         // In-world 3D phone YouTube app (VICTORY_PHONE_YOUTUBE, default on).
         // SAFETY: the title image is mapped and has not started executing yet.
         unsafe { crate::phone_yt::install_if_enabled(image.base(), &hash) };

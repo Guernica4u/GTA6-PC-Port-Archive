@@ -3234,54 +3234,55 @@ mod kernel_write_tests {
         // it to hot=0) keeps its heat instead of falling into a per-frame VirtualProtect death spiral.
         let g = super::guards();
         let block = 0x7_7777usize;
+        let shard = &g.opened[block % super::OPENED_SHARDS].0;
         let hot5 = super::Opened { at: std::time::Instant::now(), hot: 5, late: 0 }.rest(block, rest);
         {
-            let mut map = g.opened.lock().unwrap();
+            let mut map = shard.lock().unwrap();
             map.insert(
                 block,
                 super::Opened { at: std::time::Instant::now() - hot5 - std::time::Duration::from_millis(110), hot: 5, late: 0 },
             );
         }
         g.opened(block);
-        let after_hitch = g.opened.lock().unwrap().get(&block).copied().unwrap();
+        let after_hitch = shard.lock().unwrap().get(&block).copied().unwrap();
         assert_eq!(after_hitch.hot, 5, "expected the heat kept after a 110ms hitch");
         assert_eq!(after_hitch.late, 1);
 
         // Late for the third time in a row, it is no hitch: the block is written every few frames,
         // and goes cold.
         {
-            let mut map = g.opened.lock().unwrap();
+            let mut map = shard.lock().unwrap();
             map.insert(
                 block,
                 super::Opened { at: std::time::Instant::now() - hot5 - std::time::Duration::from_millis(110), hot: 5, late: 2 },
             );
         }
         g.opened(block);
-        let third = g.opened.lock().unwrap().get(&block).copied().unwrap();
+        let third = shard.lock().unwrap().get(&block).copied().unwrap();
         assert_eq!((third.hot, third.late), (0, 0), "expected a block late three times in a row to go cold");
 
         // A cold block written again 110 ms later (every third frame or so) stays cold: resting it
         // would refresh every copy over it at every asking for one write in three frames.
         {
-            let mut map = g.opened.lock().unwrap();
+            let mut map = shard.lock().unwrap();
             map.insert(block, super::Opened { at: std::time::Instant::now() - std::time::Duration::from_millis(110), hot: 0, late: 0 });
         }
         g.opened(block);
-        let cold = g.opened.lock().unwrap().get(&block).copied().unwrap();
+        let cold = shard.lock().unwrap().get(&block).copied().unwrap();
         assert_eq!(cold.hot, 0, "expected a cold block to stay cold after 110ms");
 
         // A cold block written again 20 ms later (the next frame) grows hot.
         {
-            let mut map = g.opened.lock().unwrap();
+            let mut map = shard.lock().unwrap();
             map.insert(block, super::Opened { at: std::time::Instant::now() - std::time::Duration::from_millis(20), hot: 0, late: 0 });
         }
         g.opened(block);
-        let entered = g.opened.lock().unwrap().get(&block).copied().unwrap();
+        let entered = shard.lock().unwrap().get(&block).copied().unwrap();
         assert_eq!(entered.hot, 2, "expected hot promotion on a next-frame write");
 
         // After a longer pause (> HOT_GRACE past rest, < HOT_COOLDOWN), step down gently instead of snapping to 0.
         {
-            let mut map = g.opened.lock().unwrap();
+            let mut map = shard.lock().unwrap();
             map.insert(
                 block,
                 super::Opened {
@@ -3292,9 +3293,9 @@ mod kernel_write_tests {
             );
         }
         g.opened(block);
-        let after_pause = g.opened.lock().unwrap().get(&block).copied().unwrap();
+        let after_pause = shard.lock().unwrap().get(&block).copied().unwrap();
         assert_eq!(after_pause.hot, 7, "expected gentle cooldown from 8 -> 7");
-        g.opened.lock().unwrap().remove(&block);
+        shard.lock().unwrap().remove(&block);
     }
 
     #[test]
@@ -3369,5 +3370,25 @@ mod kernel_write_tests {
             UnmapViewOfFile(view);
             CloseHandle(section);
         }
+    }
+
+    #[test]
+    fn coalesce_ask_ranges_merges_overlaps_and_same_page_preserving_alloc_boundaries() {
+        // Overlapping and same-64KiB-page ranges merge, while ranges in different
+        // 64KiB pages stay separate so VirtualAlloc boundaries are preserved.
+        let p = super::PAGE;
+        let input = [
+            (p * 2 + 100, p * 2 + 200),
+            (p * 2 + 50, p * 2 + 120),
+            (p * 2 + 4000, p * 2 + 5000),
+            (p * 3, p * 3 + 64), // next 64 KiB page: must NOT merge with p*2..p*2+5000
+            (p * 3 + 128, p * 4 + 16), // crosses into page 4
+            (p * 4 + 32, p * 4 + 64),  // same page 4: merges
+            (10, 10),                  // empty: dropped
+        ];
+        assert_eq!(
+            super::coalesce_ask_ranges(&input),
+            vec![(p * 2 + 50, p * 2 + 5000), (p * 3, p * 4 + 64)]
+        );
     }
 }

@@ -386,11 +386,28 @@ impl<'a> Lower<'a> {
             .map_or(self.x.p.blocks[b].offset, |i| i.machine.offset);
         let term = match self.x.st.exits[b] {
             LaneExit::Jump(t) if self.counters.contains_key(&t) && self.rpo[t] <= self.rpo[b] => {
+                if self.exchange_dirty.take().is_some() {
+                    self.group_sync(self.cur);
+                }
                 let ok = self.count_iteration(t, pred::IULT);
                 let abort = self.abort_block();
                 Term::CondBr(ok, self.block[t].expect("reachable"), abort)
             }
             LaneExit::Jump(t) => {
+                let forward_single = t != b
+                    && self.rpo[b] < self.rpo[t]
+                    && !self.counters.contains_key(&t)
+                    && self.x.p.blocks[t]
+                        .preds
+                        .iter()
+                        .filter(|&&q| self.block[q].is_some())
+                        .count()
+                        == 1;
+                if forward_single {
+                    self.exchange_out[b] = (self.exchange_next, self.exchange_dirty);
+                } else if self.exchange_dirty.take().is_some() {
+                    self.group_sync(self.cur);
+                }
                 self.enter_loop(b, t, self.cur);
                 Term::Br(self.block[t].expect("reachable"))
             }
@@ -435,6 +452,9 @@ impl<'a> Lower<'a> {
                 // Critical edges get a block of their own, so loops have
                 // dedicated exits and preheaders as DXC emits them.
                 let (t, f) = (self.edge(b, taken), self.edge(b, not_taken));
+                if self.exchange_dirty.take().is_some() {
+                    self.group_sync(self.cur);
+                }
                 for (to, via) in [(taken, t), (not_taken, f)] {
                     if !back(self, to) {
                         // From an edge block, or from here.

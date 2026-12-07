@@ -125,13 +125,14 @@ fn is_null_uav(b: &D3D12_RESOURCE_BARRIER) -> bool {
         && unsafe { b.Anonymous.UAV.pResource.as_ref() }.is_none()
 }
 
-/// Enhanced global barrier scopes covering indirect-clamp UAV writes before
-/// subsequent indirect/compute UAV or SRV reads.
+/// Enhanced global barrier scopes covering prior shader/clear UAV writes before
+/// the indirect-clamp compute pass reads indirect arguments (and updates the
+/// budget UAV when enabled), without stalling unrelated graphics/copy stages.
 pub(crate) fn uav_global_barrier() -> D3D12_GLOBAL_BARRIER {
     use crate::list::groups::{Scopes, access, sync};
     to_d3d12_global(Scopes {
-        sync_before: sync::ALL,
-        sync_after: sync::ALL,
+        sync_before: sync::ALL_SHADING | sync::CLEAR_UNORDERED_ACCESS_VIEW,
+        sync_after: sync::COMPUTE_SHADING,
         access_before: access::UNORDERED_ACCESS,
         access_after: access::UNORDERED_ACCESS | access::SHADER_RESOURCE,
     })
@@ -932,5 +933,29 @@ mod tests {
             let _ = list.list.global(&uav_global_barrier());
         }
         list.close();
+    }
+
+    #[test]
+    fn uav_global_barrier_stays_narrow_when_merged_with_compute_barrier() {
+        use crate::list::groups::{Scopes, access, scopes_valid, sync};
+        let b = uav_global_barrier();
+        let clamp = Scopes {
+            sync_before: b.SyncBefore.0 as u32,
+            sync_after: b.SyncAfter.0 as u32,
+            access_before: b.AccessBefore.0 as u32,
+            access_after: b.AccessAfter.0 as u32,
+        };
+        assert!(scopes_valid(&clamp), "uav_global_barrier must be valid D3D12 enhanced scopes");
+        assert_eq!(clamp.sync_after, sync::COMPUTE_SHADING);
+        let title = Scopes {
+            sync_before: sync::COMPUTE_SHADING,
+            sync_after: sync::COMPUTE_SHADING | sync::EXECUTE_INDIRECT,
+            access_before: access::UNORDERED_ACCESS,
+            access_after: access::SHADER_RESOURCE | access::INDIRECT_ARGUMENT,
+        };
+        let merged = merge_scopes(title, clamp).expect("title + clamp scopes merge cleanly");
+        assert_eq!(merged.sync_after & sync::ALL, 0, "merged sync_after must not widen to sync::ALL");
+        assert_ne!(merged.sync_after & sync::COMPUTE_SHADING, 0);
+        assert_ne!(merged.sync_after & sync::EXECUTE_INDIRECT, 0);
     }
 }

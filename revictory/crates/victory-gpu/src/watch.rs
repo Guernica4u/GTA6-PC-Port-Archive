@@ -201,8 +201,7 @@ pub(crate) fn nothing_new_quick(start: usize, end: usize, ranged: u64) -> Option
         return nothing_new_soft(first, last, ranged);
     }
     let known = published(start, end);
-    let j = journal();
-    if !known && !j.ahead.holds(first, last) && !local_ahead_holds(first, last) {
+    if !known && !local_ahead_holds(first, last) && !journal().ahead.holds(first, last) {
         return Some(false);
     }
     if ranged == 0 || !quick_clean() {
@@ -1173,6 +1172,32 @@ fn same_watch_reservation(res: Option<(usize, usize)>, has_watched: bool, last: 
     }
 }
 
+/// Coalesces overlapping and same-64 KiB-page ranges so `ask_ahead` and
+/// `ask_once` never process redundant overlapping spans, while preserving
+/// boundaries between separate `VirtualAlloc` regions.
+pub(crate) fn coalesce_ask_ranges(ranges: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    if ranges.len() <= 1 {
+        return ranges.iter().copied().filter(|&(a, b)| a < b).collect();
+    }
+    let mut sorted: Vec<(usize, usize)> = ranges.iter().copied().filter(|&(a, b)| a < b).collect();
+    if sorted.len() <= 1 {
+        return sorted;
+    }
+    sorted.sort_unstable_by_key(|&(a, _)| a);
+    let mut write = 0;
+    for read in 1..sorted.len() {
+        let (a, b) = sorted[read];
+        if a < sorted[write].1 || a / PAGE == (sorted[write].1 - 1) / PAGE {
+            sorted[write].1 = sorted[write].1.max(b);
+        } else {
+            write += 1;
+            sorted[write] = (a, b);
+        }
+    }
+    sorted.truncate(write + 1);
+    sorted
+}
+
 /// [`ask_ahead`]; `held`: the caller holds everything ([`Asking::hold_all`]).
 fn ask_ahead_held(ranges: &[(usize, usize)], held: bool) {
     // The submission's one asking stands ([`ask_once`]): what it does not
@@ -1180,8 +1205,9 @@ fn ask_ahead_held(ranges: &[(usize, usize)], held: bool) {
     if journal().kept {
         return;
     }
-    let mut pieces: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
-    let asked_of = ranges
+    let merged = coalesce_ask_ranges(ranges);
+    let mut pieces: Vec<(usize, usize)> = Vec::with_capacity(merged.len());
+    let asked_of = merged
         .iter()
         // Not view memory known by its bits or soft-page ranges: the kernel
         // would refuse the asking (and, asked together with others, theirs).
@@ -1481,9 +1507,10 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
 
 /// Single-pass coalesced + singleton asking while [`Asking::hold_all`] is held.
 fn ask_once_held(ranges: &[(usize, usize)]) {
-    let mut pieces: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+    let merged = coalesce_ask_ranges(ranges);
+    let mut pieces: Vec<(usize, usize)> = Vec::with_capacity(merged.len());
     pieces.extend(
-        ranges
+        merged
             .iter()
             .filter(|r| {
                 r.0 < r.1
@@ -3403,25 +3430,37 @@ fn known_holes() -> bool {
 
 /// `MEMORY_REGION_INFORMATION` (ntddk, class `MemoryRegionInformationEx = 7`).
 #[repr(C)]
-#[derive(Default)]
-struct RegionInfo {
-    allocation_base: usize,
-    allocation_protect: u32,
-    region_type: u32,
-    region_size: usize,
-    commit_size: usize,
+#[derive(Default, Clone, Copy)]
+pub(crate) struct RegionInfo {
+    pub(crate) allocation_base: usize,
+    pub(crate) allocation_protect: u32,
+    pub(crate) region_type: u32,
+    pub(crate) region_size: usize,
+    pub(crate) commit_size: usize,
     partition_id: usize,
     node_preference: usize,
 }
 
-const REGION_PRIVATE: u32 = 1 << 0;
-const REGION_PLACEHOLDER: u32 = 1 << 8;
+pub(crate) const REGION_PRIVATE: u32 = 1 << 0;
+pub(crate) const REGION_MAPPED_PAGEFILE: u32 = 1 << 3;
+pub(crate) const REGION_PLACEHOLDER: u32 = 1 << 8;
+
+/// Release-mode `VirtualProtect` timing (`[ns, calls]`) across `protect_here`
+/// and `protect_aliases_batch` for `prep breakdown per frame`.
+static VP_STATS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+pub(crate) fn vp_stats() -> [u64; 2] {
+    [
+        VP_STATS[0].swap(0, std::sync::atomic::Ordering::Relaxed),
+        VP_STATS[1].swap(0, std::sync::atomic::Ordering::Relaxed),
+    ]
+}
 
 /// VAD-level region query via `NtQueryVirtualMemory(MemoryRegionInformationEx)`:
 /// O(log V) kernel lookup (~1 us) that does NOT walk 4 KiB page tables, unlike
 /// `VirtualQuery` which walks PTEs to the end of a region (1-2 ms in the
 /// title's 24 GiB graphics pools). Returns `None` for `MEM_FREE` addresses.
-fn query_region(block: usize) -> Option<RegionInfo> {
+pub(crate) fn query_region_addr(addr: usize) -> Option<RegionInfo> {
     #[link(name = "ntdll", kind = "raw-dylib")]
     unsafe extern "system" {
         fn NtQueryVirtualMemory(
@@ -3440,7 +3479,7 @@ fn query_region(block: usize) -> Option<RegionInfo> {
     let status = unsafe {
         NtQueryVirtualMemory(
             windows_sys::Win32::System::Threading::GetCurrentProcess(),
-            (block * BLOCK) as *const _,
+            addr as *const _,
             MEMORY_REGION_INFORMATION_EX,
             (&raw mut region).cast(),
             size_of::<RegionInfo>(),
@@ -3448,6 +3487,10 @@ fn query_region(block: usize) -> Option<RegionInfo> {
         )
     };
     (status >= 0).then_some(region)
+}
+
+fn query_region(block: usize) -> Option<RegionInfo> {
+    query_region_addr(block * BLOCK)
 }
 
 #[cfg(test)]
@@ -3743,9 +3786,23 @@ struct Guards {
     /// these are looked up.) ([`ALIASED_BLOCKS`], as `protected`.)
     aliased: &'static Blocks,
     /// Blocks opened by a write fault, and when ([`rest`]); and how hot each
-    /// is ([`hot_rest`]). Behind a lock of its own: faults note in it holding
-    /// [`GUARDS`] shared.
-    opened: Mutex<std::collections::HashMap<usize, Opened, std::hash::BuildHasherDefault<PageHash>>>,
+    /// is ([`hot_rest`]). Sharded by `block % OPENED_SHARDS` to avoid global
+    /// mutex contention across parallel refresh workers.
+    opened: [OpenedShard; OPENED_SHARDS],
+}
+
+/// Number of cache-line-aligned shards for [`Guards::opened`].
+const OPENED_SHARDS: usize = 64;
+
+#[repr(align(64))]
+struct OpenedShard(Mutex<std::collections::HashMap<usize, Opened, std::hash::BuildHasherDefault<PageHash>>>);
+
+impl OpenedShard {
+    const fn new() -> Self {
+        Self(Mutex::new(std::collections::HashMap::with_hasher(
+            std::hash::BuildHasherDefault::new(),
+        )))
+    }
 }
 
 /// When a write fault opened a block, and how often it had been written again
@@ -3979,7 +4036,7 @@ impl Guards {
         if rest.is_zero() || !RESTING.has(block) {
             return false;
         }
-        let opened = self.opened.lock().unwrap_or_else(|e| e.into_inner());
+        let opened = self.opened[block % OPENED_SHARDS].0.lock().unwrap_or_else(|e| e.into_inner());
         let resting = opened.get(&block).is_some_and(|o| {
             let elapsed = o.at.elapsed();
             let longer = o.rest(block, rest).min(cap.max(rest));
@@ -4002,15 +4059,15 @@ impl Guards {
 
     /// A write fault opened `block`.
     fn opened(&self, block: usize) {
-        const MANY: usize = 1 << 14;
+        const MANY_PER_SHARD: usize = (1 << 14) / OPENED_SHARDS;
         let rest = rest();
         RESTING.set(block);
-        let mut opened = self.opened.lock().unwrap_or_else(|e| e.into_inner());
-        if opened.len() >= MANY {
+        let mut opened = self.opened[block % OPENED_SHARDS].0.lock().unwrap_or_else(|e| e.into_inner());
+        if opened.len() >= MANY_PER_SHARD {
             let max_hot = hot_rest().saturating_mul(5) / 4;
             let keep = HOT_GRACE.max(max_hot + HOT_COOLDOWN);
             opened.retain(|_, o| o.at.elapsed() < keep);
-            if opened.len() >= MANY {
+            if opened.len() >= MANY_PER_SHARD {
                 opened.clear();
             }
         }
@@ -4064,7 +4121,7 @@ static GUARDS: RwLock<Guards> = RwLock::new(Guards {
     held: Blocks::new(),
     foreign: Blocks::new(),
     aliased: &ALIASED_BLOCKS,
-    opened: Mutex::new(std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new())),
+    opened: [const { OpenedShard::new() }; OPENED_SHARDS],
 });
 
 /// [`Guards::protected`] and [`Guards::aliased`], atomic words as all the
@@ -4370,6 +4427,7 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     // runtime's. Windows is asked with the lock not held (the range is, no
     // other thread asks about it: `ASKING`); what the runtime tells meanwhile
     // takes the block out of the set, and it is looked at as any other.
+    let rest = rest();
     let unsure: Vec<usize> = {
         let of = |g: &Guards| -> Option<Vec<usize>> {
             if g.clean.count_union_in(&g.held, first, last) == last - first && !BESIDE.any(first, last) {
@@ -4377,16 +4435,33 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
             }
             Some(g.absent.range(first..last).filter(|block| !g.held.contains(*block)).collect())
         };
-        // (Renderer port #6: shared, a look only. A block a fault opens
-        // meanwhile was clean, read-only and unwritten when looked at.)
-        let unsure = if port_guard() { of(&guards_timed_shared()) } else { of(&guards_timed()) };
-        match unsure {
-            Some(unsure) => unsure,
-            None => {
-                // Nothing written, mapped or new since the range was last taken.
-                #[cfg(feature = "diagnostics")]
-                tally(3, 1);
-                return Some(Vec::new());
+        if port_guard() {
+            // Keep the single shared `GUARDS` lock straight into `guard_shared_held`
+            // on the common path where no uncommitted holes need out-of-lock queries.
+            let g = guards_timed_shared();
+            match of(&g) {
+                None => {
+                    #[cfg(feature = "diagnostics")]
+                    tally(3, 1);
+                    return Some(Vec::new());
+                }
+                Some(unsure) if unsure.is_empty() => {
+                    if !VIEWS.all(first, last) {
+                        (first..last).for_each(|block| VIEWS.set(block));
+                    }
+                    return Some(guard_shared_held(g, first, last, &[], rest));
+                }
+                Some(unsure) => unsure,
+            }
+        } else {
+            match of(&guards_timed()) {
+                Some(unsure) => unsure,
+                None => {
+                    // Nothing written, mapped or new since the range was last taken.
+                    #[cfg(feature = "diagnostics")]
+                    tally(3, 1);
+                    return Some(Vec::new());
+                }
             }
         }
     };
@@ -4405,7 +4480,6 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
             came.push((block, is_view(block * BLOCK, (block + 1) * BLOCK)));
         }
     }
-    let rest = rest();
     if port_guard() {
         // (Renderer port #6: known for a view from now on.)
         if !VIEWS.all(first, last) {
@@ -4480,10 +4554,19 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
 /// another range's) is left as it is, written: told so now, and looked at
 /// again at the next asking.
 fn guard_shared(first: usize, last: usize, came: &[(usize, bool)], rest: std::time::Duration) -> Vec<usize> {
+    guard_shared_held(guards_timed_shared(), first, last, came, rest)
+}
+
+fn guard_shared_held(
+    g: std::sync::RwLockReadGuard<'static, Guards>,
+    first: usize,
+    last: usize,
+    came: &[(usize, bool)],
+    rest: std::time::Duration,
+) -> Vec<usize> {
     if !came.is_empty() {
         // `absent` and `foreign` are both atomic bitsets and `Asking::hold(first, last)`
         // keeps other askings off this range: no exclusive `GUARDS` lock needed.
-        let g = guards_timed_shared();
         for &(block, view) in came {
             if g.absent.remove(block) && !view {
                 g.foreign.insert(block);
@@ -4491,7 +4574,6 @@ fn guard_shared(first: usize, last: usize, came: &[(usize, bool)], rest: std::ti
         }
     }
     port6_count(P6_GUARDS, 1);
-    let g = guards_timed_shared();
     #[cfg(feature = "diagnostics")]
     tally(4, 1);
     let mut written = Vec::new();
@@ -4585,6 +4667,26 @@ fn is_view(start: usize, end: usize) -> bool {
     let holes = *HOLES.get_or_init(|| std::env::var_os("VICTORY_GUARD_HOLES").is_none_or(|v| v != "0"));
     let mut at = start;
     loop {
+        if let Some(region) = query_region_addr(at) {
+            let is_placeholder = region.region_type & REGION_PLACEHOLDER != 0;
+            if !is_placeholder && region.region_type & REGION_MAPPED_PAGEFILE != 0 {
+                return true;
+            }
+            if !is_placeholder && region.region_type & REGION_PRIVATE != 0 && region.commit_size >= region.region_size {
+                return false;
+            }
+            if is_placeholder || (region.region_type & REGION_PRIVATE != 0 && region.commit_size == 0) {
+                if !holes {
+                    return false;
+                }
+                let next = region.allocation_base.saturating_add(region.region_size);
+                if next <= at || next >= end {
+                    return true;
+                }
+                at = next;
+                continue;
+            }
+        }
         // SAFETY: plain data filled in by the query.
         let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
         // SAFETY: a valid out pointer of the right size.
@@ -4814,15 +4916,17 @@ fn protect_aliases_batch(g: &Guards, blocks: &[usize], mut claims: Option<&mut C
     let protect_one = |pos: usize, results: &mut [(bool, bool)]| {
         let block = blocks[pos];
         let mut old = 0;
-        #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         // SAFETY: title view memory; only its protection changes.
         let done = unsafe { VirtualProtect((block * BLOCK) as *const _, BLOCK, PAGE_READONLY, &mut old) } != 0;
+        let vp_ns = started.elapsed().as_nanos() as u64;
+        VP_STATS[0].fetch_add(vp_ns, std::sync::atomic::Ordering::Relaxed);
+        VP_STATS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         guard_class(block, 1);
         #[cfg(feature = "diagnostics")]
         {
             tally(5, 1);
-            tally(8, started.elapsed().as_nanos() as u64);
+            tally(8, vp_ns);
         }
         if done && matches!(old, PAGE_READWRITE | PAGE_READONLY) {
             #[cfg(test)]
@@ -4851,7 +4955,6 @@ fn protect_aliases_batch(g: &Guards, blocks: &[usize], mut claims: Option<&mut C
         } else {
             let from = blocks[need_vp[i]];
             let mut old = 0;
-            #[cfg(feature = "diagnostics")]
             let started = std::time::Instant::now();
             // SAFETY: title view memory; only its protection changes.
             let done = unsafe {
@@ -4862,8 +4965,11 @@ fn protect_aliases_batch(g: &Guards, blocks: &[usize], mut claims: Option<&mut C
                     &mut old,
                 ) != 0
             };
+            let vp_ns = started.elapsed().as_nanos() as u64;
+            VP_STATS[0].fetch_add(vp_ns, std::sync::atomic::Ordering::Relaxed);
+            VP_STATS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
-            tally(8, started.elapsed().as_nanos() as u64);
+            tally(8, vp_ns);
             if done && matches!(old, PAGE_READWRITE | PAGE_READONLY) {
                 guard_class(from, run_len);
                 #[cfg(feature = "diagnostics")]
@@ -5509,7 +5615,6 @@ fn protect_here(g: &Guards, from: usize, to: usize) {
     use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
     let set = |from: usize, to: usize| {
         let mut old = 0;
-        #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         // SAFETY: title view memory; only its protection changes.
         let mut done = unsafe {
@@ -5527,13 +5632,16 @@ fn protect_here(g: &Guards, from: usize, to: usize) {
             unsafe { VirtualProtect((from * BLOCK) as *const _, (to - from) * BLOCK, old, &mut old) };
             done = false;
         }
+        let vp_ns = started.elapsed().as_nanos() as u64;
+        VP_STATS[0].fetch_add(vp_ns, std::sync::atomic::Ordering::Relaxed);
+        VP_STATS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if done || to - from == 1 {
             guard_class(from, to - from);
             #[cfg(feature = "diagnostics")]
             tally(5, (to - from) as u64);
         }
         #[cfg(feature = "diagnostics")]
-        tally(8, started.elapsed().as_nanos() as u64);
+        tally(8, vp_ns);
         done
     };
     let note = |g: &Guards, from: usize, to: usize| {

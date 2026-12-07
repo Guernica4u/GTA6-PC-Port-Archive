@@ -615,6 +615,18 @@ struct Lower<'a> {
     clane: Option<V>,
     /// The first exchange dword of this thread's console wave ([`Self::exchange_pair`]).
     pair: Option<V>,
+    /// Second exchange bank (`pair + 2`) for double-buffered `exchange_halves`.
+    pair_alt: Option<V>,
+    /// Whether `exchange` has two 2-dword banks per console wave, halving group barriers.
+    exchange_banks: bool,
+    /// Next exchange bank offset (`0` or `2`) and the bank whose LDS reads still
+    /// need a barrier before that bank can be overwritten.
+    exchange_next: u32,
+    exchange_dirty: Option<u32>,
+    /// `(exchange_next, exchange_dirty)` carried out of single-target forward jumps.
+    exchange_out: Vec<(u32, Option<u32>)>,
+    /// `v_mbcnt_lo_u32_b32(-1, src1)` results by written SSA `Value` (`None` if `src1 == 0`).
+    mbcnt_lo_full: HashMap<Value, Option<V>>,
     /// A console wave64 program in host waves of 32: the LDS dword counting the console threads
     /// handed to host waves (`wave_base`), and the base made in the entry block.
     halves: Option<u32>,
@@ -956,6 +968,7 @@ impl<'a> Lower<'a> {
         let mut lds_meet: Option<(Vec<bool>, Vec<(bool, bool)>)> = None;
         // a console wave64 program in two host waves of 32 (`exchange`)
         let mut exchange: Option<(u32, bool, Vec<bool>)> = None;
+        let mut exchange_banks = false;
         // a console wave64 program in host waves of 32: the LDS dword of `wave_base`'s counter
         let mut halves: Option<u32> = None;
         let mut tickets: Option<u32> = None;
@@ -1049,9 +1062,13 @@ impl<'a> Lower<'a> {
                             split_lds = s.lds_dwords > 0 && group > 32;
                             if crosses {
                                 // lanes 32..63 are the other host wave: masks, lane reads and lane
-                                // numbers go through two exchange dwords past the program's LDS
+                                // numbers go through exchange dwords past the program's LDS
+                                // (two 2-dword banks when LDS fits, halving group barriers)
                                 exchange = Some((s.lds_dwords, group <= 32, all));
-                                s.lds_dwords += 2 * group.div_ceil(64);
+                                exchange_banks = group > 32
+                                    && s.lds_dwords + 4 * group.div_ceil(64) + 1 <= 8192;
+                                s.lds_dwords +=
+                                    if exchange_banks { 4 } else { 2 } * group.div_ceil(64);
                             }
                         }
                     }
@@ -1303,6 +1320,12 @@ impl<'a> Lower<'a> {
             exchange,
             clane: None,
             pair: None,
+            pair_alt: None,
+            exchange_banks,
+            exchange_next: 0,
+            exchange_dirty: None,
+            exchange_out: vec![(0, None); p.blocks.len()],
+            mbcnt_lo_full: HashMap::new(),
             halves,
             tickets,
             partial_active: None,
@@ -2086,6 +2109,16 @@ impl<'a> Lower<'a> {
                 .copied()
                 .filter(|&q| self.block[q].is_some())
                 .collect();
+            if preds.len() == 1
+                && let q = preds[0]
+                && self.rpo[q] < self.rpo[b]
+                && matches!(self.x.st.exits[q], LaneExit::Jump(t) if t == b)
+                && !self.counters.contains_key(&b)
+            {
+                (self.exchange_next, self.exchange_dirty) = self.exchange_out[q];
+            } else {
+                (self.exchange_next, self.exchange_dirty) = (0, None);
+            }
             self.exported[b] = !preds.is_empty() && preds.iter().all(|&q| self.exported_out(q));
             if self.rq.by_header.contains_key(&b) {
                 self.emit_ray_query(b)?;

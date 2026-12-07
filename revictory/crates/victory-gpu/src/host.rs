@@ -1105,6 +1105,49 @@ pub(crate) fn log_removal_context() {
 static SUBMISSION_US: [std::sync::atomic::AtomicU64; 2] =
     [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
 
+/// Lightweight per-phase breakdown of CPU `prep` (microseconds since the last
+/// frame-rate line), logged when `VICTORY_STATS_LOG=1` even in release builds:
+/// `[0]` ask write-watch + fold/guards, `[1]` `refresh_front`,
+/// `[2]` `run_deferred` + `batch.fill` + `batch.flush` + preludes,
+/// `[3]` snapshots + `card_before` + `picked`, `[4]` heaps wait.
+static PREP_PHASE_US: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
+pub(super) fn prep_phase_line(frames: f64) {
+    let ms = [0, 1, 2, 3, 4].map(|i| PREP_PHASE_US[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames);
+    let sum: f64 = ms.iter().sum();
+    tracing::info!(
+        "prep breakdown per frame: {sum:.2}ms total (ask {:.2}ms, refresh_front {:.2}ms, deferred+fills+preludes {:.2}ms, snapshots+card {:.2}ms, heaps {:.2}ms)",
+        ms[0],
+        ms[1],
+        ms[2],
+        ms[3],
+        ms[4],
+    );
+    let [watch_ns, copy_stale_ns, nw_ns, nw_bytes, ask_calls] = crate::shadow::update_diag_stats();
+    let [vp_ns, vp_calls] = crate::watch::vp_stats();
+    let ([sparse_ns, sparse_calls], [flush_wall_ns, flush_max_ns, flushes]) = refresh::refresh_diag_stats();
+    let soft_ns = crate::soft::through_ns();
+    if flushes > 0 || ask_calls > 0 || nw_bytes > 0 {
+        let to_ms = |ns: u64| ns as f64 / 1e6 / frames;
+        tracing::info!(
+            "refresh detail per frame: flushes={:.1} wall={:.2}ms straggler_sum={:.2}ms | threads' sum: watch={:.2}ms ({:.0} calls, vp={:.2}ms/{:.0}), copy_stale={:.2}ms, not_watched={:.2}ms ({:.1} MB), sparse={:.2}ms/{:.1}, soft_rw={:.2}ms",
+            flushes as f64 / frames,
+            to_ms(flush_wall_ns),
+            to_ms(flush_max_ns),
+            to_ms(watch_ns),
+            ask_calls as f64 / frames,
+            to_ms(vp_ns),
+            vp_calls as f64 / frames,
+            to_ms(copy_stale_ns),
+            to_ms(nw_ns),
+            nw_bytes as f64 / 1e6 / frames,
+            to_ms(sparse_ns),
+            sparse_calls as f64 / frames,
+            to_ms(soft_ns),
+        );
+    }
+}
+
 /// After submissions: shader-written ranges compared and copied back into
 /// title memory (microseconds, bytes that differed), since the last
 /// frame-rate line.
@@ -2843,6 +2886,30 @@ struct CardRange {
     picked: bool,
 }
 
+/// Whether declared carded buffers that repeatedly return zero GPU write diffs
+/// skip redundant compare passes between periodic re-checks (`VICTORY_CARD_COMPARE_SKIP=0`
+/// to compare every submission).
+fn card_compare_skip() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("VICTORY_CARD_COMPARE_SKIP")
+            .or_else(|| std::env::var_os("OCEAN_CARD_COMPARE_SKIP"))
+            .is_none_or(|v| v != "0")
+    })
+}
+
+fn note_card_compare(
+    notes: &mut Vec<(std::sync::Arc<crate::shadow::Shadow>, bool)>,
+    shadow: &std::sync::Arc<crate::shadow::Shadow>,
+    had_diff: bool,
+) {
+    if let Some((_, had)) = notes.iter_mut().find(|(s, _)| std::sync::Arc::ptr_eq(s, shadow)) {
+        *had |= had_diff;
+    } else {
+        notes.push((shadow.clone(), had_diff));
+    }
+}
+
 impl CardPlan {
     /// `crate::picked` is told where what it looked at changed, by the
     /// compare's results.
@@ -3748,18 +3815,27 @@ fn touches(ranges: &[(usize, usize)], from: usize, to: usize) -> bool {
     ranges.get(at).is_some_and(|r| r.0 < to)
 }
 
-/// `ranges` with `more`, in order, joined where they overlap or touch.
+/// `ranges` with `more`, in order, joined where they overlap or touch (in-place).
 fn join_ranges(ranges: &mut Vec<(usize, usize)>, more: impl IntoIterator<Item = (usize, usize)>) {
+    let before = ranges.len();
     ranges.extend(more.into_iter().filter(|r| r.0 < r.1));
-    ranges.sort_unstable();
-    let mut out: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
-    for &(from, to) in ranges.iter() {
-        match out.last_mut() {
-            Some(last) if from <= last.1 => last.1 = last.1.max(to),
-            _ => out.push((from, to)),
+    if ranges.len() <= 1 || ranges.len() == before {
+        return;
+    }
+    if !ranges.is_sorted_by_key(|&(from, _)| from) {
+        ranges.sort_unstable();
+    }
+    let mut write = 0;
+    for read in 1..ranges.len() {
+        let (from, to) = ranges[read];
+        if from <= ranges[write].1 {
+            ranges[write].1 = ranges[write].1.max(to);
+        } else {
+            write += 1;
+            ranges[write] = (from, to);
         }
     }
-    *ranges = out;
+    ranges.truncate(write + 1);
 }
 
 std::thread_local! {
@@ -5822,10 +5898,14 @@ impl Host {
         let defer_sync = defer_sync && !upcheck::on();
         // The ranges this submission's shaders may write, per copy.
         let declared: Vec<Declared> = declared.iter().filter(|(shadow, _)| shadow.carded()).cloned().collect();
-        let declared = if crate::picked::lands() { crate::picked::with(declared, &picked.written) } else { declared };
+        let mut declared = if crate::picked::lands() { crate::picked::with(declared, &picked.written) } else { declared };
         // (Of a copy with a declared range here, that says it.)
-        let looked: Vec<&crate::picked::Range> =
+        let mut looked: Vec<&crate::picked::Range> =
             picked.looked.iter().filter(|l| !declared.iter().any(|(s, _)| Arc::ptr_eq(s, &l.0))).collect();
+        if card_compare_skip() && !upcheck::on() {
+            declared.retain(|(shadow, _)| !shadow.card_compare_should_skip());
+            looked.retain(|l| !l.0.card_compare_should_skip());
+        }
         // With the relay: each taking of dirty ranges gets a monotonic number;
         // `DRAW_ORDER` is updated only once the corresponding sync list is
         // actually submitted to the drawing queue.
@@ -6275,8 +6355,14 @@ impl Host {
             // Pieces caught while a later flight was at them (`torn`).
             let suspects = fetch.as_ref().map(|f| &f.suspects);
             let mut seen = std::collections::HashSet::new();
+            let mut compare_notes: Vec<(std::sync::Arc<crate::shadow::Shadow>, bool)> = Vec::new();
             for &(plan, behind) in plans {
                 plan.picked_found(differs);
+                for r in plan.ranges.iter().filter(|r| r.picked && r.compared) {
+                    let diff = (0..r.span.pieces)
+                        .any(|p| differs.get((r.at + p) as usize).is_some_and(|&d| torn::flagged(d)));
+                    note_card_compare(&mut compare_notes, &r.shadow, diff);
+                }
                 let flags: Vec<(usize, u32, bool)> = plan
                     .ranges
                     .iter()
@@ -6291,6 +6377,11 @@ impl Host {
                     .collect();
                 let fetched = flagged_pieces(&flags);
                 for r in plan.ranges.iter().filter(|r| !r.picked) {
+                    if r.compared {
+                        let diff = (0..r.span.pieces)
+                            .any(|p| differs.get((r.at + p) as usize).is_some_and(|&d| torn::flagged(d)));
+                        note_card_compare(&mut compare_notes, &r.shadow, diff);
+                    }
                     let copy = std::sync::Arc::as_ptr(&r.shadow) as usize;
                     if upcheck::on() {
                         upcheck::declared(r.shadow.id(), r.span.from as usize, r.span.to as usize);
@@ -6319,6 +6410,9 @@ impl Host {
                     }
                     crate::shadow::CARD_STATS[2].fetch_add(u64::from(r.span.pieces), Ordering::Relaxed);
                 }
+            }
+            for (shadow, had_diff) in compare_notes {
+                shadow.card_note_diff(had_diff);
             }
         }
         if land::on() {
@@ -6727,10 +6821,20 @@ impl Host {
         let mut pieces: Vec<(usize, usize, usize, u64)> = Vec::new();
         let mut total = 0u64;
         plan.picked_found(differs);
+        let mut compare_notes: Vec<(std::sync::Arc<crate::shadow::Shadow>, bool)> = Vec::new();
+        for r in plan.ranges.iter().filter(|r| r.picked && r.compared) {
+            let diff = (0..r.span.pieces)
+                .any(|p| differs.get((r.at + p) as usize).is_some_and(|&d| torn::flagged(d)));
+            note_card_compare(&mut compare_notes, &r.shadow, diff);
+        }
         for (i, r) in plan.ranges.iter().enumerate().filter(|(_, r)| !r.picked) {
+            let mut range_diff = false;
             for p in 0..r.span.pieces {
                 if r.compared && !torn::flagged(differs[(r.at + p) as usize]) {
                     continue;
+                }
+                if r.compared {
+                    range_diff = true;
                 }
                 let (lo, hi) = r.shadow.card_piece(&r.span, p);
                 if lo < hi && seen.insert((std::sync::Arc::as_ptr(&r.shadow) as usize, lo, hi)) {
@@ -6738,7 +6842,13 @@ impl Host {
                     total += (hi - lo) as u64;
                 }
             }
+            if r.compared {
+                note_card_compare(&mut compare_notes, &r.shadow, range_diff);
+            }
             crate::shadow::CARD_STATS[2].fetch_add(u64::from(r.span.pieces), Ordering::Relaxed);
+        }
+        for (shadow, had_diff) in compare_notes {
+            shadow.card_note_diff(had_diff);
         }
         let mut written = vec![0usize; plan.ranges.len()];
         if !pieces.is_empty() {
@@ -6957,16 +7067,18 @@ impl Host {
         };
         let told = !sent.writes.is_empty();
         let sizes = crate::memory::asked_sizes(order.iter().map(|&i| lists[i].host()));
+        let mut new_written: Vec<(usize, usize)> = Vec::new();
+        join_ranges(
+            &mut new_written,
+            sent.back
+                .iter()
+                .flat_map(|(_, ranges)| ranges.iter().copied())
+                .chain(sent.texture_back_ranges.iter().copied()),
+        );
         let most = {
             let mut line = line();
             let Line { line: items, written, lists: flying, target, .. } = &mut *line;
-            join_ranges(
-                written,
-                sent.back
-                    .iter()
-                    .flat_map(|(_, ranges)| ranges.iter().copied())
-                    .chain(sent.texture_back_ranges.iter().copied()),
-            );
+            join_ranges(written, new_written);
             *flying += order.len();
             target[sent.queue] = target[sent.queue].max(sent.fence);
             items.push(Late::Run(Flight {
@@ -7037,16 +7149,18 @@ impl Host {
             return 0;
         };
         let number = sent.number;
+        let mut new_written: Vec<(usize, usize)> = Vec::new();
+        join_ranges(
+            &mut new_written,
+            sent.back
+                .iter()
+                .flat_map(|(_, ranges)| ranges.iter().copied())
+                .chain(sent.texture_back_ranges.iter().copied()),
+        );
         {
             let mut line = line();
             let Line { line: items, written, lists: flying, target, .. } = &mut *line;
-            join_ranges(
-                written,
-                sent.back
-                    .iter()
-                    .flat_map(|(_, ranges)| ranges.iter().copied())
-                    .chain(sent.texture_back_ranges.iter().copied()),
-            );
+            join_ranges(written, new_written);
             *flying += lists.len();
             target[sent.queue] = target[sent.queue].max(sent.fence);
             items.push(Late::Run(Flight {
@@ -7691,6 +7805,11 @@ impl Host {
         }
         #[cfg(feature = "diagnostics")]
         split.part(1);
+        let t_ask_end = std::time::Instant::now();
+        PREP_PHASE_US[0].fetch_add(
+            t_ask_end.saturating_duration_since(started).saturating_sub(settled).as_micros() as u64,
+            Ordering::Relaxed,
+        );
         // What flights in the air may write.
         let air = line().written.clone();
         batch.unlanded = early::Unlanded::begin(&air);
@@ -7702,6 +7821,8 @@ impl Host {
         } else if ahead_of_writes() {
             batch.refresh_ahead(runs, |list, i| own.as_ref().is_some_and(|own| own.takes(list, i)));
         }
+        let t_front_end = std::time::Instant::now();
+        PREP_PHASE_US[1].fetch_add(t_front_end.saturating_duration_since(t_ask_end).as_micros() as u64, Ordering::Relaxed);
         stage.next("submit: the lists' steps");
         let valid_fills = turn_prep.as_ref().map(|tp| &tp.valid_fills);
         let mut queue_idx = if late && !OWN_LIST.get() {
@@ -7809,6 +7930,8 @@ impl Host {
         }
         #[cfg(feature = "diagnostics")]
         split.part(2);
+        let t_deferred_end = std::time::Instant::now();
+        PREP_PHASE_US[2].fetch_add(t_deferred_end.saturating_duration_since(t_front_end).as_micros() as u64, Ordering::Relaxed);
         stage.next("submit: snapshots");
         // The snapshots of the ranges shaders may write, if they were left
         // for now (`crate::shadow::wide_back`): the refreshes are done, the
@@ -7903,6 +8026,8 @@ impl Host {
         }
         #[cfg(feature = "diagnostics")]
         split.part(4);
+        let t_card_end = std::time::Instant::now();
+        PREP_PHASE_US[3].fetch_add(t_card_end.saturating_duration_since(t_deferred_end).as_micros() as u64, Ordering::Relaxed);
         stage.next("submit: waiting for the heaps' records");
         // With the send stage a submission sent ahead leaves the wait for
         // its round and the slots that waited for a texture (taken now:
@@ -7922,6 +8047,7 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         split.part(15);
         let prepared = std::time::Instant::now();
+        PREP_PHASE_US[4].fetch_add(prepared.saturating_duration_since(t_card_end).as_micros() as u64, Ordering::Relaxed);
         stage.next("submit: sending");
         // When it runs on the card, for the timeline.
         #[cfg(feature = "diagnostics")]

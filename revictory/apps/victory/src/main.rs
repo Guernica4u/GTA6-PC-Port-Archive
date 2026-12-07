@@ -3,6 +3,8 @@
 //! Every command reads the user's own files and writes only to stdout or to
 //! the user's cache directory (outside the repository).
 
+#[cfg(windows)]
+mod boot_screen;
 mod census;
 #[cfg(windows)]
 mod discord;
@@ -570,6 +572,14 @@ fn main() -> Result<()> {
                 .and_then(|v| v.parse().ok())
             {
                 victory_shader::emit::set_view_heap_limit(n);
+            }
+            // `VICTORY_RAW_VIEWS=<first raw twin>`: translate with raw buffer twins at `first + slot`
+            if let Some(n) = std::env::var("VICTORY_RAW_VIEWS")
+                .ok()
+                .and_then(|v| v.parse::<u32>().ok())
+                .filter(|&n| n == 0 || n.is_power_of_two())
+            {
+                victory_shader::emit::set_raw_views(n);
             }
             let wave = translate::host_wave::select(
                 std::env::var_os("VICTORY_HOST_WAVE").as_deref(),

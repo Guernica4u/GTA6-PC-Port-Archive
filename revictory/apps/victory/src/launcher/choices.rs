@@ -15,7 +15,7 @@ const BASE: Set = &[
 ];
 const SAFE: Set = &[("VICTORY_UNDER_WIDE", "0"), ("VICTORY_LAND_ECHO", "0")];
 const NOT_SAFE: Set = &[("VICTORY_THIN", "1"), ("VICTORY_JOIN_PARTS", "8"), ("VICTORY_UPLOAD_AHEAD", "1")];
-const RAY_TRACING: Set = &[("VICTORY_BVH_BUILDER", "1")];
+const RAY_TRACING: Set = &[("VICTORY_HW_RT", "1")];
 const BORDERLESS: Set = &[("VICTORY_BORDERLESS", "1")];
 const SKIP_INTRO: Set = &[("VICTORY_SKIP_BINK", "intro")];
 const FRAMEGEN: Set = &[("VICTORY_FSR_FRAMEGEN", "1")];
@@ -175,6 +175,8 @@ pub(super) struct Choices {
     /// Active save profile name (`""` = built-in `"Default"` profile backed by
     /// the existing `<data>/<TitleId>/saves` folder).
     pub save_profile: String,
+    /// Whether the first-launch optimized shader pack prompt has already been shown.
+    pub shader_pack_prompted: bool,
     /// `NAME=value` settings with `;` between them, over all others.
     pub extra: String,
 }
@@ -283,6 +285,7 @@ impl Default for Choices {
             kbm: true,
             phone_youtube: false,
             save_profile: String::new(),
+            shader_pack_prompted: false,
             extra: String::new(),
         }
     }
@@ -443,6 +446,7 @@ impl Choices {
         c.kbm = on("kbm", c.kbm);
         c.phone_youtube = on("phone_youtube", c.phone_youtube);
         c.save_profile = own.get("save_profile").cloned().unwrap_or_default();
+        c.shader_pack_prompted = on("shader_pack_prompted", c.shader_pack_prompted);
         if let Some(profile) = menu.get("fsr_profile") {
             c.fsr = PROFILES.iter().position(|(k, _)| k == profile).unwrap_or(0);
         }
@@ -491,6 +495,7 @@ impl Choices {
             ("kbm", bit(self.kbm)),
             ("phone_youtube", bit(self.phone_youtube)),
             ("save_profile", self.save_profile.as_str()),
+            ("shader_pack_prompted", bit(self.shader_pack_prompted)),
             ("extra", self.extra.as_str()),
         ];
         all.iter().map(|(k, v)| format!("{k}={}\n", v.replace(['\r', '\n'], " "))).collect()
@@ -747,6 +752,7 @@ mod tests {
             kbm: false,
             phone_youtube: true,
             save_profile: "Testing".into(),
+            shader_pack_prompted: true,
             extra: "VICTORY_A=1; VICTORY_B=2=3".into(),
         };
         let menu = c.menu("cheats=1\nfsr_profile=quality\n");

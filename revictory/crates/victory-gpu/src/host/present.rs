@@ -331,6 +331,7 @@ impl Meter {
                     "{fps:.1} fps | {ms:.1}ms (prep {cpu:.1}ms, gpu {gpu:.1}ms, present {present_ms:.1}ms, idle {idle_ms:.1}ms, thin {thin_ms:.1}ms, readback {back_ms:.1}ms) | focused={focused} | draws={draws:.0}{pipe_note}"
                 );
             }
+            super::gpu_timings::line(frames);
             if !stats {
                 let _ = (copy_ms, copy_mb, texture_ms, texture_mb, back_mb, &samples);
                 #[cfg(feature = "diagnostics")]
@@ -364,10 +365,10 @@ impl Meter {
             );
             crate::shadow::exact_line(frames);
             crate::descriptor::sync_line(frames);
+            super::prep_phase_line(frames);
             late_line(frames);
             crate::queue::behind_line(frames);
             card_clock_line(frames, ms);
-            super::gpu_timings::line(frames);
             upq::line(frames);
             rec::line(frames);
             joints::line(frames);

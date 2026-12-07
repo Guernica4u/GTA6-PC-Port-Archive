@@ -243,7 +243,7 @@ if ($Safe) {
 } else {
     $settings.VICTORY_THIN = '1'; $settings.VICTORY_JOIN_PARTS = '8'; $settings.VICTORY_UPLOAD_AHEAD = '1'
 }
-if ($RayTracing) { $settings.VICTORY_BVH_BUILDER = '1' }
+if ($RayTracing) { $settings.VICTORY_HW_RT = '1' }
 if ($PcQuality) {
     $settings.VICTORY_TITLE_QUALITY = 'directionalShadowQuality=1,localShadowQuality=1,volumetricsQuality=2,volumetricsRaymarchQuality=0,waterQuality=2,decalQuality=1,computeScratchQuality=1'
     $settings.VICTORY_SMALL_CULL = '1.35'; $settings.VICTORY_LOD_SCALE = '0.85'

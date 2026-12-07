@@ -16,13 +16,22 @@
 //! indexed heaps keep what their first use copied.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
 use crate::host::{HostList, host};
 use crate::watch::PAGE;
+
+/// Number of lock-free whole-range clean slots cached per [`Shadow`]
+/// (slot 0 holds the longest range; slots 1..RANGED_SLOTS form a round-robin
+/// cache of recently refreshed ranges so multi-region buffers don't thrash).
+const RANGED_SLOTS: usize = 8;
+
+/// Maximum gap (bytes) bridged when coalescing adjacent dirty card ranges that
+/// do not cross any in-flight GPU-written interval.
+const CARD_UPLOAD_COALESCE_GAP: usize = 4096;
 
 /// A title buffer's host copy.
 pub(crate) struct Shadow {
@@ -43,16 +52,16 @@ pub(crate) struct Shadow {
     /// Per page of title memory from `start`'s on: the write-watch asking
     /// after which it was last copied (0: never).
     copied: Mutex<Vec<u64>>,
-    /// Two ranges of title memory taken whole, the last one and the longest,
-    /// and the asking after which each was ([`Shadow::copy_stale`]). A page
-    /// a range holds in part cannot say so in `copied`. Locked inside
-    /// `copied`'s lock; mirrored into the seqlock below for lock-free reads.
-    ranged: Mutex<[(usize, usize, u64); 2]>,
+    /// Up to [`RANGED_SLOTS`] ranges of title memory taken whole (slot 0: the
+    /// longest; slots 1..: recent round-robin ring), and the asking after which
+    /// each was ([`Shadow::copy_stale`]). Locked inside `copied`'s lock;
+    /// mirrored into the seqlock below for lock-free reads.
+    ranged: Mutex<([(usize, usize, u64); RANGED_SLOTS], usize)>,
     /// Seqlock mirror of `ranged` (odd while a writer updates `ranged_slots`,
     /// 0 while never ranged): lets [`Shadow::ranged`] read without locking or
     /// writing any shared cache line.
     ranged_seq: AtomicU64,
-    ranged_slots: [(AtomicUsize, AtomicUsize, AtomicU64); 2],
+    ranged_slots: [(AtomicUsize, AtomicUsize, AtomicU64); RANGED_SLOTS],
     /// Whether the memory is write-watched: unknown, yes, no.
     watched: AtomicU8,
     /// Ranges shaders of a submission not yet copied back may be writing:
@@ -97,6 +106,10 @@ pub(crate) struct Shadow {
     /// With [`cards`], for a big title buffer: `buffer` is in the card's
     /// own memory, and this is the rest of the copy.
     card: Option<Card>,
+    /// Consecutive card-compare submissions on this shadow that returned zero
+    /// differing pieces; once at `CARD_SKIP_AFTER`, subsequent submissions skip
+    /// GPU compare except periodic re-checks every `CARD_RECHECK_EVERY`.
+    card_zero_streak: AtomicU32,
     /// A window of title memory outside buffers, not a title buffer's copy.
     window: bool,
     /// Of a copy with two sides: only the dwords the title changed go up,
@@ -1138,6 +1151,59 @@ impl SentRuns {
 /// that send knows the card did not hold these bytes yet
 /// ([`Shadow::card_merge_relay`]). Notes of sends that every fetch still to
 /// be merged came after are dropped.
+/// Coalesces sorted non-overlapping ranges whose gap is `<= max_gap`.
+fn coalesce_card_ranges(ranges: &mut Vec<(usize, usize)>, max_gap: usize) {
+    if ranges.len() <= 1 {
+        return;
+    }
+    let mut write = 0;
+    for read in 1..ranges.len() {
+        let (from, to) = ranges[read];
+        if from <= ranges[write].1.saturating_add(max_gap) {
+            ranges[write].1 = ranges[write].1.max(to);
+        } else {
+            write += 1;
+            ranges[write] = (from, to);
+        }
+    }
+    ranges.truncate(write + 1);
+}
+
+/// Coalesces adjacent dirty ranges with gaps `<= max_gap` while never bridging
+/// across any interval in `avoid` (sorted, non-overlapping in-flight GPU writes).
+pub(crate) fn coalesce_card_ranges_avoiding(
+    ranges: &mut Vec<(usize, usize)>,
+    max_gap: usize,
+    avoid: &[(usize, usize)],
+) {
+    if ranges.len() <= 1 {
+        return;
+    }
+    if avoid.is_empty() {
+        coalesce_card_ranges(ranges, max_gap);
+        return;
+    }
+    let mut write = 0;
+    let mut avoid_idx = 0;
+    for read in 1..ranges.len() {
+        let (from, to) = ranges[read];
+        let prev_end = ranges[write].1;
+        if from <= prev_end.saturating_add(max_gap) {
+            while avoid_idx < avoid.len() && avoid[avoid_idx].1 <= prev_end {
+                avoid_idx += 1;
+            }
+            let blocked = avoid_idx < avoid.len() && avoid[avoid_idx].0 < from;
+            if !blocked {
+                ranges[write].1 = prev_end.max(to);
+                continue;
+            }
+        }
+        write += 1;
+        ranges[write] = (from, to);
+    }
+    ranges.truncate(write + 1);
+}
+
 pub(crate) fn card_dirty(sent_as: u64) -> (Vec<(Arc<Shadow>, Vec<(usize, usize)>)>, Vec<FlightGuard>) {
     let mut out = Vec::new();
     let mut guards = Vec::new();
@@ -1162,13 +1228,40 @@ pub(crate) fn card_dirty(sent_as: u64) -> (Vec<(Arc<Shadow>, Vec<(usize, usize)>
         } else {
             None
         };
+        let (can_coalesce, avoid) = if !shadow.card.as_ref().is_some_and(|c| c.before.get().is_some()) {
+            (true, Vec::new())
+        } else if shadow.pending_any.load(Ordering::Acquire) {
+            (false, Vec::new())
+        } else {
+            let flights = shadow.flights.lock().unwrap_or_else(|e| e.into_inner());
+            if flights.0.is_empty() {
+                (true, Vec::new())
+            } else {
+                let base = shadow.span().0 as usize;
+                let mut intervals: Vec<(usize, usize)> = flights
+                    .0
+                    .keys()
+                    .filter_map(|&(a, b)| {
+                        let lo = a.saturating_sub(base);
+                        let hi = b.saturating_sub(base);
+                        (lo < hi).then_some((lo, hi))
+                    })
+                    .collect();
+                intervals.sort_unstable_by_key(|&(a, _)| a);
+                coalesce_card_ranges(&mut intervals, 0);
+                (true, intervals)
+            }
+        };
         let ranges = shadow
             .card
             .as_ref()
             .filter(|c| c.touched.swap(false, Ordering::AcqRel))
             .map(|c| {
                 let mut dirty = c.dirty.lock().unwrap_or_else(|e| e.into_inner());
-                let ranges = joined(std::mem::take(&mut *dirty));
+                let mut ranges = joined(std::mem::take(&mut *dirty));
+                if can_coalesce && ranges.len() > 1 {
+                    coalesce_card_ranges_avoiding(&mut ranges, CARD_UPLOAD_COALESCE_GAP, &avoid);
+                }
                 if relay() {
                     let mut sent = c.sent.lock().unwrap_or_else(|e| e.into_inner());
                     sent.forget(fetched);
@@ -2314,10 +2407,24 @@ fn wide_threads() -> usize {
     })
 }
 
+/// [`wide_threads`], for refresh fan-out heuristics and frame lines.
+pub(crate) fn wide_threads_count() -> usize {
+    wide_threads()
+}
+
 /// [`wide_threads`], for the frame lines.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn kept_threads() -> usize {
     wide_threads()
+}
+
+/// Release-mode `Shadow::update_free_plain` timing breakdown (threads' sum):
+/// `[0]` `watch::writes` ns, `[1]` `copy_stale` ns, `[2]` `NOT_WATCHED` copy ns,
+/// `[3]` `NOT_WATCHED` bytes, `[4]` `watch::writes` calls.
+static SHADOW_UPDATE_DIAG: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+pub(crate) fn update_diag_stats() -> [u64; 5] {
+    std::array::from_fn(|i| SHADOW_UPDATE_DIAG[i].swap(0, Ordering::Relaxed))
 }
 
 fn wide_threads_for(setting: Option<&str>, logical: Option<usize>) -> usize {
@@ -3149,31 +3256,54 @@ fn copy_filter_mode(value: Option<&str>) -> u8 {
     }
 }
 
+/// Raw parsed `VICTORY_COPY_FILTER` override (`None` when unset so single-sided
+/// windows and ReBAR-mapped windows can default-enable filtering while explicit
+/// `=0` disables it everywhere).
+fn copy_filter_env() -> Option<u8> {
+    static ENV: std::sync::OnceLock<Option<u8>> = std::sync::OnceLock::new();
+    *ENV.get_or_init(|| {
+        let raw = std::env::var("VICTORY_COPY_FILTER").ok()?;
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        Some(copy_filter_mode(Some(trimmed)))
+    })
+}
+
+/// Effective [`Shadow::copy_filtered`] mode for a copy: explicit
+/// `VICTORY_COPY_FILTER` overrides everything; when unset, single-sided windows
+/// (`window`) and ReBAR-mapped windows (`mapped`) enable filtering by default
+/// to avoid blasting unchanged 64 KiB guarded/hot pages across PCIe/RAM.
+fn effective_copy_filter_for(env: Option<u8>, mapped: bool, window: bool) -> u8 {
+    match env {
+        Some(mode) => mode,
+        None => u8::from(mapped || window),
+    }
+}
+
 /// Whether a single-sided copy into a copy in the PC's memory skips 256-byte
-/// blocks whose contents match what was last copied there (off by default;
-/// `VICTORY_COPY_FILTER=1`: on; `check`: read back and verify every skipped
-/// block). Ported from MiniVI's `VICTORY_COPY_FILTER` (`crates/victory-gpu/src/shadow.rs`,
+/// blocks whose contents match what was last copied there (`VICTORY_COPY_FILTER=0`:
+/// off everywhere; `=1`: on for all single-sided copies; `check`: read back and
+/// verify every skipped block; unset: on for windows / ReBAR-mapped windows).
+/// Ported from MiniVI's `VICTORY_COPY_FILTER` (`crates/victory-gpu/src/shadow.rs`,
 /// commit `4f09e058`, adapted from `ReZOnGithub/VIctory-lap` `0388407`, GPL-3.0).
 /// 0: off, 1: on, 2: check.
-fn copy_filter() -> u8 {
+fn copy_filter_for(mapped: bool, window: bool) -> u8 {
     #[cfg(all(windows, feature = "diagnostics"))]
     if let Some(on) = crate::ab::pick("VICTORY_COPY_FILTER") {
         return u8::from(on && crate::copystat::mode() == 0);
     }
-    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    *MODE.get_or_init(|| {
-        let raw = std::env::var("VICTORY_COPY_FILTER").ok();
-        let mode = copy_filter_mode(raw.as_deref());
-        #[cfg(all(windows, feature = "diagnostics"))]
-        {
-            // The copies of `crate::copystat` are not copies: the filter would
-            // hide bytes it has to account for.
-            if mode != 0 && crate::copystat::mode() != 0 {
-                return 0;
-            }
+    let mode = effective_copy_filter_for(copy_filter_env(), mapped, window);
+    #[cfg(all(windows, feature = "diagnostics"))]
+    {
+        // The copies of `crate::copystat` are not copies: the filter would
+        // hide bytes it has to account for.
+        if mode != 0 && crate::copystat::mode() != 0 {
+            return 0;
         }
-        mode
-    })
+    }
+    mode
 }
 
 /// Bytes [`Shadow::copy_filtered`] inspected, skipped as unchanged, written,
@@ -4911,7 +5041,7 @@ impl Shadow {
             start,
             len,
             copied: Mutex::new(vec![0; pages as usize]),
-            ranged: Mutex::default(),
+            ranged: Mutex::new(([(0, 0, 0); RANGED_SLOTS], 1)),
             ranged_seq: AtomicU64::new(0),
             ranged_slots: std::array::from_fn(|_| (AtomicUsize::new(0), AtomicUsize::new(0), AtomicU64::new(0))),
             watched: AtomicU8::new(0),
@@ -4930,6 +5060,7 @@ impl Shadow {
                 NEXT.fetch_add(1, Ordering::Relaxed)
             },
             card: None,
+            card_zero_streak: AtomicU32::new(0),
             window: false,
             changes_only: Default::default(),
             filter: std::sync::OnceLock::new(),
@@ -6127,16 +6258,17 @@ impl Shadow {
     /// / guards or copies `[from, to)` whole.
     fn update_free_plain(&self, from: usize, to: usize) -> usize {
         if self.watched.load(Ordering::Relaxed) != NOT_WATCHED {
-            #[cfg(feature = "diagnostics")]
             let asking = std::time::Instant::now();
             let answer = crate::watch::writes(from, to, true);
+            let taking = std::time::Instant::now();
+            let ask_ns = taking.saturating_duration_since(asking).as_nanos() as u64;
+            SHADOW_UPDATE_DIAG[0].fetch_add(ask_ns, Ordering::Relaxed);
+            SHADOW_UPDATE_DIAG[4].fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
-            let taking = {
-                let now = std::time::Instant::now();
-                UPDATE_NS[0].fetch_add((now - asking).as_nanos() as u64, Ordering::Relaxed);
+            {
+                UPDATE_NS[0].fetch_add(ask_ns, Ordering::Relaxed);
                 UPDATE_NS[2].fetch_add(1, Ordering::Relaxed);
-                now
-            };
+            }
             if let Some((now, written)) = answer {
                 // (A range whose blocks rest after a write has no guard now;
                 // soft-page ranges are tracked via soft::writes and never
@@ -6146,8 +6278,10 @@ impl Shadow {
                     || self.watched.load(Ordering::Relaxed) == GUARDED;
                 self.watched.store(if guarded { GUARDED } else { 1 }, Ordering::Relaxed);
                 let copied = self.copy_stale(from, to, now, &written);
+                let copy_ns = taking.elapsed().as_nanos() as u64;
+                SHADOW_UPDATE_DIAG[1].fetch_add(copy_ns, Ordering::Relaxed);
                 #[cfg(feature = "diagnostics")]
-                UPDATE_NS[1].fetch_add(taking.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                UPDATE_NS[1].fetch_add(copy_ns, Ordering::Relaxed);
                 self.refresh_check(from, to, now, &written);
                 #[cfg(feature = "diagnostics")]
                 {
@@ -6161,11 +6295,13 @@ impl Shadow {
         }
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::WholeBytes, (to - from) as u64);
-        #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
-        self.copy(from, to);
+        self.take_all(vec![(from, to, false)]);
+        let nw_elapsed = started.elapsed();
+        SHADOW_UPDATE_DIAG[2].fetch_add(nw_elapsed.as_nanos() as u64, Ordering::Relaxed);
+        SHADOW_UPDATE_DIAG[3].fetch_add((to - from) as u64, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
-        crate::copystat::whole(from, to - from, started.elapsed().as_micros() as u64);
+        crate::copystat::whole(from, to - from, nw_elapsed.as_micros() as u64);
         to - from
     }
 
@@ -6332,23 +6468,32 @@ impl Shadow {
         let bytes = self.take_all(runs);
         if crate::watch::light() {
             // All of the range is in the copy as of this asking.
-            let mut ranged = self.ranged.lock().unwrap_or_else(|e| e.into_inner());
-            ranged[0] = (from, to, now);
-            let update_longest = to - from >= ranged[1].1 - ranged[1].0;
+            let mut state = self.ranged.lock().unwrap_or_else(|e| e.into_inner());
+            let (ref mut slots, ref mut next) = *state;
+            let update_longest = to - from >= slots[0].1 - slots[0].0;
             if update_longest {
-                ranged[1] = (from, to, now);
+                slots[0] = (from, to, now);
             }
+            // Update an existing slot covering/matching this range, else advance round-robin in 1..RANGED_SLOTS.
+            let target = if let Some(pos) = slots[1..].iter().position(|s| s.0 == from && s.1 == to) {
+                pos + 1
+            } else {
+                let idx = *next;
+                *next = if idx + 1 >= RANGED_SLOTS { 1 } else { idx + 1 };
+                idx
+            };
+            slots[target] = (from, to, now);
             let seq = self.ranged_seq.load(Ordering::Relaxed);
             self.ranged_seq.store(seq + 1, Ordering::Relaxed);
             std::sync::atomic::fence(Ordering::Release);
-            self.ranged_slots[0].0.store(from, Ordering::Relaxed);
-            self.ranged_slots[0].1.store(to, Ordering::Relaxed);
-            self.ranged_slots[0].2.store(now, Ordering::Relaxed);
             if update_longest {
-                self.ranged_slots[1].0.store(from, Ordering::Relaxed);
-                self.ranged_slots[1].1.store(to, Ordering::Relaxed);
-                self.ranged_slots[1].2.store(now, Ordering::Relaxed);
+                self.ranged_slots[0].0.store(from, Ordering::Relaxed);
+                self.ranged_slots[0].1.store(to, Ordering::Relaxed);
+                self.ranged_slots[0].2.store(now, Ordering::Relaxed);
             }
+            self.ranged_slots[target].0.store(from, Ordering::Relaxed);
+            self.ranged_slots[target].1.store(to, Ordering::Relaxed);
+            self.ranged_slots[target].2.store(now, Ordering::Relaxed);
             self.ranged_seq.store(seq + 2, Ordering::Release);
         }
         bytes
@@ -6358,21 +6503,25 @@ impl Shadow {
     /// they are long: the big heap's copy has some 4 MB of them in each of
     /// 14 refreshes a frame, on one thread while the others had nothing.
     fn take_all(&self, runs: Vec<(usize, usize, bool)>) -> usize {
-        const LONG: usize = 512 << 10;
-        const PART: usize = 128 << 10;
-        let bytes = runs.iter().map(|r| r.1 - r.0).sum();
+        const LONG: usize = 128 << 10;
+        let bytes: usize = runs.iter().map(|r| r.1 - r.0).sum();
         if bytes < LONG || !crate::watch::light() || IN_WIDE.with(std::cell::Cell::get) {
             for (from, to, known) in runs {
                 self.take(from, to, known);
             }
             return bytes;
         }
-        let mut parts = Vec::with_capacity(bytes / PART + runs.len());
+        // Scale chunk size to ~2 chunks per worker (clamped to [64 KiB, 1 MiB],
+        // page-aligned) to keep every worker fed without 256x per-chunk lock/epoch overhead.
+        let target_chunks = ((wide_threads() + 1) * 2).max(1);
+        let part = bytes.div_ceil(target_chunks).div_ceil(PAGE).max(1) * PAGE;
+        let part = part.min(1 << 20);
+        let mut parts = Vec::with_capacity(bytes / part + runs.len());
         for (from, to, known) in runs {
             let mut at = from;
             while at < to {
                 // Whole pages to a part.
-                let next = ((at / PAGE) * PAGE + PART).min(to);
+                let next = ((at / PAGE) * PAGE + part).min(to);
                 parts.push((at, next, known));
                 at = next;
             }
@@ -6562,7 +6711,7 @@ impl Shadow {
             && !self.written()
             && !self.changes_only.load(Ordering::Relaxed)
         {
-            let mode = copy_filter();
+            let mode = copy_filter_for(self.mapped, self.window);
             if mode != 0
                 && let Some(copied) = self.copy_filtered(from, to, mode == 2)
             {
@@ -6659,6 +6808,36 @@ impl Shadow {
                 crate::host::copy_mapped(title.as_mut_ptr(), at as *const u8, n, false);
                 let first = at - start;
                 let mut o = first;
+                // Coalesce consecutive dirty 256-byte blocks into a single WC/RAM
+                // `copy_nonoverlapping` burst and one `filter_epoch` check per run.
+                let mut dirty_run: Option<(usize, usize)> = None;
+                let mut pending_hashes = [(0usize, 0u64, false); PIECE / BLOCK + 2];
+                let mut pending_len = 0usize;
+                let flush_dirty = |dirty_run: &mut Option<(usize, usize)>,
+                                   pending_hashes: &[(usize, u64, bool)],
+                                   pending_len: &mut usize,
+                                   written: &mut Vec<(usize, usize)>,
+                                   sent: &mut u64| {
+                    if let Some((run_lo, run_hi)) = dirty_run.take() {
+                        let count = run_hi - run_lo;
+                        // SAFETY: inside the copy's mapping; ranges refreshed lie apart.
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(
+                                title.as_ptr().add(run_lo - first),
+                                self.data.add(run_lo),
+                                count,
+                            );
+                        }
+                        let epoch_now = self.filter_epoch.load(Ordering::Acquire);
+                        for &(b, hash, whole) in &pending_hashes[..*pending_len] {
+                            let store = filter_record(whole, raw_epoch, epoch_now, hash);
+                            filter[b].store(store, Ordering::Relaxed);
+                        }
+                        *pending_len = 0;
+                        *sent += count as u64;
+                        push_written(written, run_lo, run_hi);
+                    }
+                };
                 while o < first + n {
                     let b = o / BLOCK;
                     let block_end = ((b + 1) * BLOCK).min(len);
@@ -6671,6 +6850,7 @@ impl Shadow {
                     if filter_skips(whole, filter[b].load(Ordering::Relaxed), hash)
                         && self.filter_epoch.load(Ordering::Acquire) == raw_epoch
                     {
+                        flush_dirty(&mut dirty_run, &pending_hashes, &mut pending_len, &mut written, &mut sent);
                         same += (hi - lo) as u64;
                         if check {
                             // SAFETY: inside the copy's mapping; diagnostic readback of a skipped block.
@@ -6683,15 +6863,20 @@ impl Shadow {
                             }
                         }
                     } else {
-                        // SAFETY: inside the copy's mapping; the ranges refreshed lie apart.
-                        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.data.add(lo), hi - lo) };
-                        let store = filter_record(whole, raw_epoch, self.filter_epoch.load(Ordering::Acquire), hash);
-                        filter[b].store(store, Ordering::Relaxed);
-                        sent += (hi - lo) as u64;
-                        push_written(&mut written, lo, hi);
+                        match dirty_run {
+                            Some((_, ref mut end)) if *end == lo => *end = hi,
+                            Some(_) => {
+                                flush_dirty(&mut dirty_run, &pending_hashes, &mut pending_len, &mut written, &mut sent);
+                                dirty_run = Some((lo, hi));
+                            }
+                            None => dirty_run = Some((lo, hi)),
+                        }
+                        pending_hashes[pending_len] = (b, hash, whole);
+                        pending_len += 1;
                     }
                     o = hi;
                 }
+                flush_dirty(&mut dirty_run, &pending_hashes, &mut pending_len, &mut written, &mut sent);
                 at += n;
             }
         });
@@ -6729,6 +6914,33 @@ impl Shadow {
     /// ([`cards`]).
     pub(crate) fn carded(&self) -> bool {
         self.card.is_some()
+    }
+
+    const CARD_SKIP_AFTER: u32 = 4;
+    const CARD_RECHECK_EVERY: u32 = 128;
+
+    /// Returns true if card compare passes for declared GPU writes on this
+    /// shadow can be skipped because it has repeatedly produced zero diffs,
+    /// leaving a periodic re-check every `CARD_RECHECK_EVERY` skips.
+    #[inline]
+    pub(crate) fn card_compare_should_skip(&self) -> bool {
+        if self.card_zero_streak.load(Ordering::Relaxed) < Self::CARD_SKIP_AFTER {
+            return false;
+        }
+        let prev = self.card_zero_streak.fetch_add(1, Ordering::Relaxed);
+        prev >= Self::CARD_SKIP_AFTER && (prev - Self::CARD_SKIP_AFTER) % Self::CARD_RECHECK_EVERY != 0
+    }
+
+    /// Updates this shadow's zero-diff streak from a completed card compare.
+    #[inline]
+    pub(crate) fn card_note_diff(&self, had_diff: bool) {
+        if had_diff {
+            self.card_zero_streak.store(0, Ordering::Relaxed);
+        } else {
+            let _ = self.card_zero_streak.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |s| {
+                (s < Self::CARD_SKIP_AFTER).then_some(s + 1)
+            });
+        }
     }
 
     /// Shaders store in it what is not declared: from here on only the dwords
@@ -7168,7 +7380,7 @@ impl Shadow {
 
     /// What is to go up to the card, taken.
     pub(crate) fn take_dirty(&self) -> Vec<(usize, usize)> {
-        std::mem::take(&mut *self.card.as_ref().unwrap().dirty.lock().unwrap())
+        joined(std::mem::take(&mut *self.card.as_ref().unwrap().dirty.lock().unwrap()))
     }
 }
 
@@ -9772,6 +9984,17 @@ mod copy_filter_tests {
     }
 
     #[test]
+    fn copy_filter_defaults_on_for_windows_and_respects_explicit_override() {
+        assert_eq!(effective_copy_filter_for(None, false, false), 0);
+        assert_eq!(effective_copy_filter_for(None, true, false), 1);
+        assert_eq!(effective_copy_filter_for(None, false, true), 1);
+        assert_eq!(effective_copy_filter_for(None, true, true), 1);
+        assert_eq!(effective_copy_filter_for(Some(0), true, true), 0);
+        assert_eq!(effective_copy_filter_for(Some(1), false, false), 1);
+        assert_eq!(effective_copy_filter_for(Some(2), true, true), 2);
+    }
+
+    #[test]
     fn a_record_is_not_stored_once_the_epoch_moves() {
         let bytes = [0x5Au8; BLOCK];
         let raw_epoch = 9;
@@ -9843,7 +10066,7 @@ mod copy_filter_tests {
 
     #[test]
     fn the_filter_off_copies_like_the_plain_copy() {
-        if copy_filter() != 0 {
+        if copy_filter_for(false, false) != 0 {
             // The switch is set in this environment: nothing to compare to.
             return;
         }
@@ -9954,5 +10177,60 @@ mod copy_filter_tests {
         let kept = shadow.kept.lock().unwrap_or_else(|e| e.into_inner());
         assert!(!kept.0[0], "the piece holding the written block is not current");
         assert!(kept.0[1], "the piece whose blocks all skipped is still current");
+    }
+
+    #[test]
+    fn coalesce_card_ranges_avoiding_respects_in_flight_gpu_writes() {
+        let mut ranges = vec![(0, 1024), (2048, 3072), (4096, 5120), (20000, 21024)];
+        // In-flight GPU write sits in [3072, 4096): blocks bridging (2048..3072) and (4096..5120),
+        // while (0..1024) and (2048..3072) still coalesce (gap 1024 <= 4096).
+        let avoid = [(3200, 3800)];
+        super::coalesce_card_ranges_avoiding(&mut ranges, super::CARD_UPLOAD_COALESCE_GAP, &avoid);
+        assert_eq!(ranges, vec![(0, 3072), (4096, 5120), (20000, 21024)]);
+
+        // Without avoid intervals, all gaps <= 4096 merge.
+        let mut ranges2 = vec![(0, 1024), (2048, 3072), (4096, 5120), (20000, 21024)];
+        super::coalesce_card_ranges_avoiding(&mut ranges2, super::CARD_UPLOAD_COALESCE_GAP, &[]);
+        assert_eq!(ranges2, vec![(0, 5120), (20000, 21024)]);
+    }
+
+    #[test]
+    fn card_compare_skip_streak_rechecks_periodically_and_resets_on_diff() {
+        let streak = std::sync::atomic::AtomicU32::new(0);
+        // Simulate Shadow's CARD_SKIP_AFTER=4, CARD_RECHECK_EVERY=128 logic via helper on a real Shadow-free check
+        // and verify constants directly.
+        assert_eq!(Shadow::CARD_SKIP_AFTER, 4);
+        assert_eq!(Shadow::CARD_RECHECK_EVERY, 128);
+        let should_skip = |s: &std::sync::atomic::AtomicU32| {
+            if s.load(Ordering::Relaxed) < Shadow::CARD_SKIP_AFTER {
+                return false;
+            }
+            let prev = s.fetch_add(1, Ordering::Relaxed);
+            prev >= Shadow::CARD_SKIP_AFTER
+                && (prev - Shadow::CARD_SKIP_AFTER) % Shadow::CARD_RECHECK_EVERY != 0
+        };
+        let note_diff = |s: &std::sync::atomic::AtomicU32, had_diff: bool| {
+            if had_diff {
+                s.store(0, Ordering::Relaxed);
+            } else {
+                let _ = s.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+                    (v < Shadow::CARD_SKIP_AFTER).then_some(v + 1)
+                });
+            }
+        };
+        for _ in 0..4 {
+            assert!(!should_skip(&streak));
+            note_diff(&streak, false);
+        }
+        // First call at streak == 4 is a recheck (0 % 128 == 0), next 127 calls skip.
+        assert!(!should_skip(&streak));
+        for _ in 0..127 {
+            assert!(should_skip(&streak));
+        }
+        // 128th call rechecks again.
+        assert!(!should_skip(&streak));
+        // A diff resets streak back to 0.
+        note_diff(&streak, true);
+        assert!(!should_skip(&streak));
     }
 }

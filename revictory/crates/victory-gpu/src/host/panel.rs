@@ -282,10 +282,17 @@ fn quantile(history: &VecDeque<(f32, f32)>, since: f32, q: f64) -> Option<f64> {
 
 /// Tracks a background pipeline compilation burst for the top-center progress
 /// banner so it starts cleanly at `0 / N`, glides smoothly to `100%`, and fades
-/// out once compilation finishes.
+/// out once compilation finishes. Fast pre-warmed cache loads (where pipelines
+/// stream out of the library / driver cache in milliseconds with zero fresh
+/// compiles) stay hidden so the banner only appears when shaders are actually
+/// compiling.
 struct CompileBannerState {
     active: bool,
+    in_burst: bool,
     batch_start_done: u64,
+    batch_start_fresh: u64,
+    last_done: u64,
+    last_done_at: Instant,
     last_total: u64,
     display_frac: f32,
     finished_at: Option<Instant>,
@@ -294,10 +301,19 @@ struct CompileBannerState {
 }
 
 impl CompileBannerState {
+    /// How long `waiting > 0` must stall without completing a cached load
+    /// before we treat the in-flight pipeline as a real driver compile and
+    /// surface the banner.
+    const STALL_TRIGGER: Duration = Duration::from_millis(200);
+
     fn new(now: Instant) -> Self {
         Self {
             active: false,
+            in_burst: false,
             batch_start_done: 0,
+            batch_start_fresh: 0,
+            last_done: 0,
+            last_done_at: now,
             last_total: 0,
             display_frac: 0.0,
             finished_at: None,
@@ -307,19 +323,51 @@ impl CompileBannerState {
     }
 
     fn update(&mut self, now: Instant, began: Instant, enabled: bool) -> Option<ui::PipelineBanner> {
+        let (waiting, _total_queued, total_done) = crate::pipeline::compile_progress();
+        let fresh = crate::pipeline::fresh_compile_count();
+        self.update_with(now, began, enabled, waiting, total_done, fresh)
+    }
+
+    fn update_with(
+        &mut self,
+        now: Instant,
+        began: Instant,
+        enabled: bool,
+        waiting: u64,
+        total_done: u64,
+        fresh: u64,
+    ) -> Option<ui::PipelineBanner> {
         let dt = now.saturating_duration_since(self.last_sample).as_secs_f32().clamp(0.0, 0.25);
         self.last_sample = now;
         if !enabled {
             self.active = false;
+            self.in_burst = false;
             self.finished_at = None;
             self.snapshot = None;
             return None;
         }
-        let (waiting, _total_queued, total_done) = crate::pipeline::compile_progress();
         if waiting > 0 {
+            if !self.in_burst {
+                self.in_burst = true;
+                self.batch_start_fresh = fresh;
+                self.last_done = total_done;
+                self.last_done_at = now;
+            } else if total_done != self.last_done {
+                self.last_done = total_done;
+                self.last_done_at = now;
+            }
             if !self.active {
+                let fresh_in_burst = fresh.saturating_sub(self.batch_start_fresh);
+                let stalled = now.saturating_duration_since(self.last_done_at) >= Self::STALL_TRIGGER;
+                if fresh_in_burst == 0 && !stalled {
+                    self.snapshot = None;
+                    return None;
+                }
                 self.active = true;
-                self.batch_start_done = total_done;
+                // Exclude earlier fast cached loads from the displayed batch
+                // count so a single un-warmed shader after 2,500 cached loads
+                // shows `0 / 1` instead of `2500 / 2501`.
+                self.batch_start_done = total_done.saturating_sub(fresh_in_burst);
                 self.display_frac = 0.0;
             }
             self.finished_at = None;
@@ -340,6 +388,7 @@ impl CompileBannerState {
             self.snapshot = Some(banner);
             return self.snapshot;
         }
+        self.in_burst = false;
         if !self.active {
             self.snapshot = None;
             return None;
@@ -399,7 +448,8 @@ pub(super) struct Panel {
     failed: bool,
     /// The last frame's meshes, at that scale and for that size.
     primitives: Vec<ClippedPrimitive>,
-    drawn_for: (f32, (u32, u32), bool, bool, bool, bool, bool, Option<u32>),
+    drawn_for: (f32, (u32, u32), bool, bool, bool, bool, bool, bool, Option<u32>),
+    boot_logo_since: Option<Instant>,
     speedo_seq: u64,
     speedo_metric: bool,
     menu: MenuState,
@@ -443,11 +493,13 @@ impl Panel {
             || overlay::picker::is_open()
             || overlay::hud_shown()
             || overlay::speedo_shown()
+            || overlay::boot_logo_shown()
             || banner_on
             || overlay::achievement_shown()
             || rec_mark().is_some();
         if !shown {
             self.primitives.clear();
+            self.boot_logo_since = None;
         }
         shown
     }
@@ -473,7 +525,8 @@ impl Panel {
             painter: None,
             failed: false,
             primitives: Vec::new(),
-            drawn_for: (0.0, (0, 0), false, false, false, false, false, None),
+            drawn_for: (0.0, (0, 0), false, false, false, false, false, false, None),
+            boot_logo_since: None,
             speedo_seq: 0,
             speedo_metric: false,
             menu: MenuState::default(),
@@ -710,6 +763,7 @@ impl Panel {
         hud: bool,
         speedo: bool,
         speedo_metric: bool,
+        boot_welcome: Option<f32>,
         toast: bool,
     ) {
         let ctx = self.ctx.get_or_insert_with(|| {
@@ -739,6 +793,9 @@ impl Panel {
         let ambient_on = crate::ambient::on();
         let mut closed = false;
         let output = ctx.run(raw, |ctx| {
+            if let Some(elapsed) = boot_welcome {
+                ui::boot_welcome(ctx, elapsed);
+            }
             if hud {
                 ui::hud(ctx, stats);
             }
@@ -831,6 +888,14 @@ impl Panel {
             && !picker
             && (!menu || crate::achieve::toast_is_preview());
         let toast_id = if toast { crate::achieve::active_toast_id() } else { None };
+        let boot_logo = overlay::boot_logo_shown() && !menu && !picker;
+        if boot_logo {
+            self.boot_logo_since.get_or_insert_with(Instant::now);
+        } else {
+            self.boot_logo_since = None;
+        }
+        let boot_elapsed = self.boot_logo_since.map_or(0.0, |t| t.elapsed().as_secs_f32());
+        let boot_animating = boot_logo && boot_elapsed < ui::BOOT_WELCOME_FADE_S + 0.05;
         if !self.showing() {
             return false;
         }
@@ -859,6 +924,7 @@ impl Panel {
             picker,
             hud,
             speedo,
+            boot_logo,
             banner_visible,
             toast_id,
         );
@@ -871,6 +937,7 @@ impl Panel {
             || picker
             || self.fresh
             || speedo_dirty
+            || boot_animating
             || banner_visible
             || toast
             || self.primitives.is_empty()
@@ -880,7 +947,19 @@ impl Panel {
             self.mark = mark;
             self.speedo_seq = speedo_seq;
             self.speedo_metric = speedo_metric;
-            self.run(host, list, (width, height), pixels_per_point, menu, picker, hud, speedo, speedo_metric, toast);
+            self.run(
+                host,
+                list,
+                (width, height),
+                pixels_per_point,
+                menu,
+                picker,
+                hud,
+                speedo,
+                speedo_metric,
+                boot_logo.then_some(boot_elapsed),
+                toast,
+            );
             self.drawn_for = drawn_for;
         }
         for action in std::mem::take(&mut self.actions) {
@@ -1039,5 +1118,38 @@ mod tests {
             identity_lines("0.6.0", "", "Series S", "RX 9070 XT", ""),
             ["v0.6.0 · Series S".to_owned(), "GPU  RX 9070 XT".to_owned(), String::new()]
         );
+    }
+
+    #[test]
+    fn compile_banner_stays_hidden_for_fast_cached_loads() {
+        let t0 = Instant::now();
+        let mut banner = CompileBannerState::new(t0);
+        // 2,500 pre-warmed PSOs streaming from cache in 10 ms increments with 0 fresh compiles.
+        for i in 0..25u64 {
+            let t = t0 + Duration::from_millis(i * 10);
+            let done = i * 100;
+            let waiting = 2500 - done;
+            assert!(banner.update_with(t, t0, true, waiting, done, 0).is_none());
+        }
+        assert!(banner.update_with(t0 + Duration::from_millis(260), t0, true, 0, 2500, 0).is_none());
+    }
+
+    #[test]
+    fn compile_banner_shows_only_real_compiles_after_cached_loads() {
+        let t0 = Instant::now();
+        let mut banner = CompileBannerState::new(t0);
+        // Fast cached loads advance rapidly without showing the banner.
+        assert!(banner.update_with(t0, t0, true, 1000, 0, 0).is_none());
+        assert!(banner.update_with(t0 + Duration::from_millis(50), t0, true, 1, 999, 0).is_none());
+        // Last pipeline stalls >= 200 ms compiling fresh -> banner surfaces at 0 / 1 (not 999 / 1000).
+        let shown = banner
+            .update_with(t0 + Duration::from_millis(260), t0, true, 1, 999, 0)
+            .expect("stalled compile shows banner");
+        assert_eq!((shown.done, shown.total, shown.remaining), (0, 1, 1));
+        // Finishes -> holds at 1 / 1 ready.
+        let done = banner
+            .update_with(t0 + Duration::from_millis(900), t0, true, 0, 1000, 1)
+            .expect("finished banner holds");
+        assert_eq!((done.done, done.total, done.remaining), (1, 1, 0));
     }
 }

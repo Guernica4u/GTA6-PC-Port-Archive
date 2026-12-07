@@ -2,6 +2,8 @@
 //! the `dx.op` declarations it calls, its signatures and bound resources,
 //! and the metadata and container that wrap it up (SM 6.6, validator 1.6).
 
+use std::collections::HashMap;
+
 use super::bitcode::{Attr, Md, Module, Ty, V};
 use super::container::{self, Binding, Psv, SigElement};
 
@@ -388,6 +390,8 @@ pub(crate) struct Shader {
     fault_slot: Option<V>,
     main: V,
     pub entry: usize,
+    /// Constant-index uniform heap handles hoisted into `entry` and reused across blocks.
+    const_handles: HashMap<(V, bool, (u32, u32), bool), V>,
 }
 
 impl Shader {
@@ -457,6 +461,7 @@ impl Shader {
             fault_slot: None,
             main,
             entry,
+            const_handles: HashMap::new(),
         }
     }
 
@@ -889,14 +894,21 @@ impl Shader {
         } else {
             index
         };
+        let hoist = matches!(index, V::Const(_)) && !nonuniform;
+        if hoist
+            && let Some(&cached) = self.const_handles.get(&(index, sampler, props, bounded))
+        {
+            return cached;
+        }
+        let emit_block = if hoist { self.entry } else { block };
         // a view index past the host heap (`set_view_heap_limit`) reads its null slot instead
         // (the raw twins of buffer views lie past it: such an index comes bounded)
         let limit = if bounded { 0 } else { VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed) };
         // (as `dx.op.binary` UMin: a compare and select emitted here made the bitcode invalid)
-        let index = if !sampler && limit != 0 {
+        let clamped = if !sampler && limit != 0 {
             let null = self.m.i32(limit);
             let i32t = self.t.i32;
-            let v = self.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[index, null]);
+            let v = self.op(emit_block, "binary.i32", Attr::ReadNone, i32t, 40, &[index, null]);
             self.m.tag(v, super::bitcode::Tag::Clamp);
             v
         } else if sampler {
@@ -907,7 +919,7 @@ impl Shader {
             // heap smaller than 2,048 would need.
             let last = self.m.i32(2047);
             let i32t = self.t.i32;
-            let v = self.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[index, last]);
+            let v = self.op(emit_block, "binary.i32", Attr::ReadNone, i32t, 40, &[index, last]);
             self.m.tag(v, super::bitcode::Tag::Clamp);
             v
         } else {
@@ -921,14 +933,18 @@ impl Shader {
         self.nonuniform_handles += u32::from(nonuniform);
         let (s, n) = (self.m.bool(sampler), self.m.bool(nonuniform));
         let h = self.op(
-            block,
+            emit_block,
             "createHandleFromHeap",
             Attr::ReadNone,
             self.t.handle,
             218,
-            &[index, s, n],
+            &[clamped, s, n],
         );
-        self.annotate(block, h, props.0, props.1)
+        let annotated = self.annotate(emit_block, h, props.0, props.1);
+        if hoist {
+            self.const_handles.insert((index, sampler, props, bounded), annotated);
+        }
+        annotated
     }
 
     /// The finished container.
@@ -980,6 +996,9 @@ impl Shader {
                 if !used {
                     self.flags &= !flag;
                 }
+            }
+            if used.wave_ops {
+                self.flags |= flags::WAVE_OPS;
             }
         }
         // Mark the SV_Position def-use chain `!dx.precise` (with fast-math

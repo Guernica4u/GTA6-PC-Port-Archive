@@ -2471,6 +2471,134 @@ fn draw_steam_toast(ctx: &egui::Context, entry: &crate::achieve::Entry, elapsed:
     tp.galley(pos2(text_x, start_y + head_galley.size().y + gap), name_galley, Color32::TRANSPARENT);
 }
 
+/// Embedded ReVIctory starting-screen emblem PNG (transparent RGBA).
+const BOOT_LOGO_PNG: &[u8] = include_bytes!("../../assets/boot-logo.png");
+
+/// Fade-in duration (seconds) for the starting-screen welcome logo.
+pub(crate) const BOOT_WELCOME_FADE_S: f32 = 0.45;
+
+#[derive(Clone, Default)]
+struct BootLogoCache(std::sync::Arc<std::sync::Mutex<Option<Option<egui::TextureHandle>>>>);
+
+/// Loads the starting-screen logo PNG: an optional user override
+/// (`%LOCALAPPDATA%\revictory\boot-logo.png` or `boot-logo.png` beside
+/// `victory.exe`), falling back to the embedded [`BOOT_LOGO_PNG`].
+fn load_boot_logo_rgba() -> Option<(u32, u32, Vec<u8>)> {
+    let mut candidates = Vec::new();
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        candidates.push(std::path::PathBuf::from(local).join("revictory").join("boot-logo.png"));
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        candidates.push(dir.join("boot-logo.png"));
+    }
+    for path in candidates {
+        if let Ok(bytes) = std::fs::read(&path)
+            && let Some(decoded) = crate::achieve::decode_png_rgba(&bytes)
+        {
+            tracing::info!(path = %path.display(), w = decoded.0, h = decoded.1, "boot_logo: loaded custom override");
+            return Some(decoded);
+        }
+    }
+    crate::achieve::decode_png_rgba(BOOT_LOGO_PNG)
+}
+
+fn boot_logo_texture(ctx: &egui::Context) -> Option<egui::TextureHandle> {
+    let cache = ctx.data_mut(|d| {
+        d.get_temp_mut_or_default::<BootLogoCache>(egui::Id::new("victory_boot_logo")).clone()
+    });
+    if let Ok(slot) = cache.0.lock()
+        && let Some(cached) = slot.as_ref()
+    {
+        return cached.clone();
+    }
+    let loaded = load_boot_logo_rgba().map(|(w, h, rgba)| {
+        let image = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
+        ctx.load_texture("victory_boot_logo_tex", image, egui::TextureOptions::LINEAR)
+    });
+    if let Ok(mut slot) = cache.0.lock() {
+        *slot = Some(loaded.clone());
+    }
+    loaded
+}
+
+/// Centered `"WELCOME TO"` + ReVIctory emblem shown on the title's dark
+/// `boot_flow` starting screen (`ACCOUNT PICKER (Y) / PLAYER (A)`), leaving
+/// the bottom-right native prompts completely untouched.
+pub(crate) fn boot_welcome(ctx: &egui::Context, elapsed: f32) {
+    let screen = ctx.content_rect();
+    if screen.width() < 64.0 || screen.height() < 64.0 {
+        return;
+    }
+    let t = (elapsed / BOOT_WELCOME_FADE_S).clamp(0.0, 1.0);
+    let alpha = ease_out_cubic(t);
+    if alpha <= 0.005 {
+        return;
+    }
+    let lift = (1.0 - alpha) * 12.0;
+
+    let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Background, egui::Id::new("victory boot welcome")));
+    let cx = screen.center().x;
+
+    let heading_size = (screen.height() * 0.025).clamp(18.0, 28.0);
+    let heading_font = FontId::proportional(heading_size);
+    let heading_text = "W E L C O M E   T O".to_owned();
+    let heading_galley = p.layout_no_wrap(heading_text.clone(), heading_font.clone(), rgba_f(242, 236, 255, 0.92 * alpha));
+    let heading_shadow = p.layout_no_wrap(heading_text, heading_font, rgba_f(8, 6, 16, 0.65 * alpha));
+    let heading_size_px = heading_galley.size();
+
+    let tex = boot_logo_texture(ctx);
+    let (logo_w, logo_h) = if let Some(ref tex) = tex {
+        let [tw, th] = tex.size();
+        let aspect = (tw as f32 / (th.max(1) as f32)).max(0.1);
+        let mut h = (screen.height() * 0.36).clamp(150.0, 360.0);
+        let mut w = h * aspect;
+        let max_w = screen.width() * 0.62;
+        if w > max_w {
+            w = max_w;
+            h = w / aspect;
+        }
+        (w, h)
+    } else {
+        (0.0, 0.0)
+    };
+
+    let gap = if logo_h > 0.0 { (screen.height() * 0.022).clamp(14.0, 26.0) } else { 0.0 };
+    let total_h = heading_size_px.y + gap + logo_h;
+    // Slightly above dead center so the bottom-right prompt bar has generous breathing room.
+    let top_y = screen.center().y - total_h * 0.5 - screen.height() * 0.015 + lift;
+
+    // Subtle Vice-City accent hairlines flanking "WELCOME TO".
+    let rule_y = top_y + heading_size_px.y * 0.5;
+    let rule_gap = 18.0;
+    let rule_len = (logo_w * 0.16).clamp(36.0, 84.0);
+    let heading_left = cx - heading_size_px.x * 0.5;
+    let heading_right = cx + heading_size_px.x * 0.5;
+    let rule_stroke = Stroke::new(1.5_f32, rgba_f(244, 138, 114, 0.62 * alpha));
+    p.line_segment(
+        [pos2(heading_left - rule_gap - rule_len, rule_y), pos2(heading_left - rule_gap, rule_y)],
+        rule_stroke,
+    );
+    p.line_segment(
+        [pos2(heading_right + rule_gap, rule_y), pos2(heading_right + rule_gap + rule_len, rule_y)],
+        rule_stroke,
+    );
+
+    let text_pos = pos2(heading_left, top_y);
+    p.galley(text_pos + vec2(0.0, 2.0), heading_shadow, Color32::TRANSPARENT);
+    p.galley(text_pos, heading_galley, Color32::TRANSPARENT);
+
+    if let Some(tex) = tex {
+        let logo_rect = Rect::from_min_size(
+            pos2(cx - logo_w * 0.5, top_y + heading_size_px.y + gap),
+            vec2(logo_w, logo_h),
+        );
+        let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+        p.image(tex.id(), logo_rect, uv, Color32::from_white_alpha((alpha * 255.0).round() as u8));
+    }
+}
+
 /// An achievement just reached (`crate::achieve`): animated Xbox (bottom-center),
 /// PS5 (top-right), or Steam (bottom-right) popup with its matching chime.
 pub(crate) fn achievement_toast(ctx: &egui::Context) {
@@ -7866,6 +7994,28 @@ pub(crate) mod tests {
                 let steam_tris = ctx.tessellate(steam_out.shapes, steam_out.pixels_per_point);
                 assert!(!steam_tris.is_empty(), "steam toast produced no geometry at t={t}");
             }
+        }
+    }
+
+    #[test]
+    fn boot_welcome_decodes_embedded_logo_and_renders() {
+        let (w, h, rgba) = crate::achieve::decode_png_rgba(BOOT_LOGO_PNG)
+            .expect("embedded boot-logo.png should decode cleanly");
+        assert_eq!((w, h), (1358, 777));
+        assert_eq!(rgba.len(), (w * h * 4) as usize);
+
+        let ctx = egui::Context::default();
+        apply_style(&ctx);
+        for &t in &[0.05_f32, 0.25, 0.5, 2.0] {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(1920.0, 1080.0))),
+                ..Default::default()
+            };
+            let out = ctx.run(input, |ctx| {
+                boot_welcome(ctx, t);
+            });
+            let tris = ctx.tessellate(out.shapes, out.pixels_per_point);
+            assert!(!tris.is_empty(), "boot_welcome produced no geometry at t={t}");
         }
     }
 }

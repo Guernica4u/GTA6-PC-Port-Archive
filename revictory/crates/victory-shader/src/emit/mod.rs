@@ -166,6 +166,12 @@ pub use shader::{
     constants_raw, raw_views, set_raw_views, set_view_heap_limit, size_from_table, view_heap_limit,
 };
 
+/// The 16-byte DXBC MD5 digest D3D12 checks over a container's bytes past the
+/// 20-byte header (`bytes[20..]`).
+pub fn container_digest(bytes: &[u8]) -> [u8; 16] {
+    container::hash(bytes.get(20..).unwrap_or_default())
+}
+
 /// The loop limit without an override: 2^20.
 pub const DEFAULT_LOOP_LIMIT: u32 = lower::LOOP_LIMIT;
 

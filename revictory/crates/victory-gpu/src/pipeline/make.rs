@@ -87,6 +87,9 @@ impl Pending {
             if let Some(mask) = s.mask {
                 key.update(b"masked");
                 key.update(&mask.position_row.map_or(u64::MAX, u64::from).to_le_bytes());
+            } else if let Some(rep) = crate::shader_replace::key_digest(&s.hash, s.stage) {
+                key.update(b"replace");
+                key.update(rep);
             }
 
         }
@@ -127,6 +130,34 @@ impl Pending {
     /// Ported from gamingwithhomie/larp commit c048b3a (GPL-3.0-or-later).
     fn lasting(&self) -> bool {
         !self.shaders.is_empty() && lasting(self.computes(), self.shaders.iter().map(|s| s.hash.as_str()))
+    }
+
+    /// Whether this pipeline is a non-lasting depth-tested world-geometry,
+    /// depth-only, shadow-map, or quad-masked geometry pass eligible for
+    /// non-blocking background compilation on first use.
+    fn is_async_geometry(&self) -> bool {
+        !self.lasting()
+            && !self.screen
+            && self
+                .graphics
+                .as_deref()
+                .is_some_and(GraphicsState::is_depth_tested_geometry)
+    }
+
+    fn stall_kind(&self) -> &'static str {
+        if self.computes() {
+            "compute"
+        } else if self.lasting() {
+            "bake"
+        } else if self
+            .graphics
+            .as_deref()
+            .is_some_and(GraphicsState::is_depth_tested_geometry)
+        {
+            "graphics_depth"
+        } else {
+            "graphics_no_depth"
+        }
     }
 
     fn make(&self) {
@@ -619,6 +650,18 @@ pub(crate) fn progress() -> (u64, u64, u64) {
     )
 }
 
+/// Whether depth-tested world-geometry, depth-only, shadow-map, and quad-mask
+/// PSOs compile asynchronously without blocking the title thread on first use
+/// (on by default; `VICTORY_ASYNC_GEOMETRY_PSO=0` or `VICTORY_WAIT_PIPELINES=1`
+/// restores synchronous budgeted waits for all graphics PSOs).
+fn async_geometry_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("VICTORY_ASYNC_GEOMETRY_PSO").is_none_or(|v| v != "0")
+            && !std::env::var_os("VICTORY_WAIT_PIPELINES").is_some_and(|v| v == "1")
+    })
+}
+
 /// The host pipeline if it is made (or is made within the frame's budget);
 /// queues it on first use. A losing budgeted drop never takes one-time work
 /// that cannot be made again ([`first_use_wait`], #335).
@@ -642,6 +685,9 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
             .compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed)
             .is_ok();
     start(p, REQUESTED);
+    if p.is_async_geometry() && async_geometry_on() {
+        return p.made.get()?.as_ref();
+    }
     let lasting = p.lasting();
     match first_use_wait(lasting, p.dropped_once.load(Ordering::Relaxed), keep_once().is_some()) {
         FirstUseWait::Budgeted => {
@@ -837,9 +883,22 @@ fn wait(p: &Pending, frame: u64) {
     if screen && waited > Duration::from_millis(500) {
         tracing::info!(
             ms = waited.as_millis() as u64,
+            kind = p.stall_kind(),
+            rts = p.graphics.as_deref().map_or(0, |g| g.targets.NumRenderTargets),
             made = p.made.get().is_some(),
             shaders = ?p.shaders,
             "a pass over the screen was waited for (VICTORY_SCREEN_WAIT_MS=0: dropped past half a second a frame)"
+        );
+    } else if waited >= Duration::from_millis(50) {
+        tracing::info!(
+            ms = waited.as_millis() as u64,
+            kind = p.stall_kind(),
+            rts = p.graphics.as_deref().map_or(0, |g| g.targets.NumRenderTargets),
+            frame,
+            being_made = self::waiting(),
+            made = p.made.get().is_some(),
+            shaders = ?p.shaders,
+            "pipeline compile wait stalled frame"
         );
     }
     {
@@ -1750,5 +1809,44 @@ mod tests {
         assert!(Arc::ptr_eq(&queue.pop(false, usize::MAX).unwrap(), &taken));
         queue.bump(&taken);
         assert!(queue.pop(false, usize::MAX).is_none());
+    }
+
+    #[test]
+    fn selective_async_geometry_matches_depth_tested_and_shadow_psos_only() {
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_UNKNOWN};
+
+        // Depth-tested world geometry (depth + RT) -> async
+        let mut world = GraphicsState::default();
+        world.depth.DepthEnable = true.into();
+        world.depth_format = DXGI_FORMAT_D32_FLOAT;
+        world.targets.NumRenderTargets = 1;
+        world.targets.RTFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+        let p_world = Pending::new(Vec::new(), Some(Box::new(world)));
+        assert!(p_world.is_async_geometry());
+        assert_eq!(p_world.stall_kind(), "graphics_depth");
+
+        // Depth-only / shadow-map pass (depth, 0 RTs) -> async
+        let mut shadow = GraphicsState::default();
+        shadow.depth.DepthEnable = true.into();
+        shadow.depth_format = DXGI_FORMAT_D32_FLOAT;
+        shadow.targets.NumRenderTargets = 0;
+        let p_shadow = Pending::new(Vec::new(), Some(Box::new(shadow)));
+        assert!(p_shadow.is_async_geometry());
+        assert_eq!(p_shadow.stall_kind(), "graphics_depth");
+
+        // Fullscreen lighting / post-FX pass (no depth) -> synchronous
+        let mut light = GraphicsState::default();
+        light.depth.DepthEnable = false.into();
+        light.depth_format = DXGI_FORMAT_UNKNOWN;
+        light.targets.NumRenderTargets = 1;
+        light.targets.RTFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+        let p_light = Pending::new(Vec::new(), Some(Box::new(light)));
+        assert!(!p_light.is_async_geometry());
+        assert_eq!(p_light.stall_kind(), "graphics_no_depth");
+
+        // Compute pass -> synchronous
+        let p_compute = Pending::new(Vec::new(), None);
+        assert!(!p_compute.is_async_geometry());
+        assert_eq!(p_compute.stall_kind(), "compute");
     }
 }

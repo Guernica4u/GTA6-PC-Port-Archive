@@ -43,9 +43,10 @@ use super::choices::{
 use super::overrides::{self, OverrideSpec};
 use super::pagefile::{self, PagefileHealth, PagefileInfo};
 use super::profile_dialog;
+use super::shader_pack::{self, InstallStats as ShaderPackStats};
 use super::{
-    BUSY, CANCELLED_CODE, CacheHealth, Job, Progress, TITLE, cancel, detected_gpus, fmt_num, home, keep, kept,
-    load_save_profiles, probe_cache, selected_gpu, start, wide,
+    BUSY, CANCELLED, CANCELLED_CODE, CacheHealth, Job, Progress, TITLE, cancel, detected_gpus, fmt_num, home, keep,
+    kept, load_save_profiles, probe_cache, selected_gpu, start, wide,
 };
 use victory_hle::profiles::{self, ProfileInfo};
 use victory_shader::emit::host::{AdapterInfo, GpuVendor};
@@ -64,6 +65,11 @@ static CACHE_CLEAR_RESULT: Mutex<Option<CacheClearReport>> = Mutex::new(None);
 const UPDATE_DONE: u32 = WM_APP + 5;
 static UPDATE_CHECKING: AtomicBool = AtomicBool::new(false);
 static UPDATE_RESULT: Mutex<Option<Result<(String, String), String>>> = Mutex::new(None);
+/// Startup check for first-launch optimized shader pack offer.
+const SHADER_PACK_CHECK: u32 = WM_APP + 6;
+/// Background optimized shader pack download & extraction finished.
+const SHADER_PACK_DONE: u32 = WM_APP + 7;
+static SHADER_PACK_RESULT: Mutex<Option<Result<ShaderPackStats, String>>> = Mutex::new(None);
 
 const RELEASES_PREFIX: &str = "https://github.com/ReTerryDavis/ReVIctory/releases/";
 const RELEASES_FALLBACK: &str = "https://github.com/ReTerryDavis/ReVIctory/releases/latest";
@@ -105,6 +111,15 @@ const MODAL_CAT_BOX: [i32; 4] = [MODAL_X + 482, MODAL_Y + 50, 184, 34];
 const MODAL_LIST_Y: i32 = MODAL_Y + 96;
 const MODAL_ROW_H: i32 = 45;
 const MODAL_VISIBLE_ROWS: usize = 7;
+
+// Optimized Shader Pack modal geometry (96-DPI logical px).
+const SP_MODAL_W: i32 = 540;
+const SP_MODAL_H: i32 = 264;
+const SP_MODAL_X: i32 = (WIDTH - SP_MODAL_W) / 2;
+const SP_MODAL_Y: i32 = 176;
+const SP_CLOSE_RECT: [i32; 4] = [SP_MODAL_X + SP_MODAL_W - 40, SP_MODAL_Y + 8, 30, 26];
+const SP_CONFIRM_RECT: [i32; 4] = [SP_MODAL_X + SP_MODAL_W - 208, SP_MODAL_Y + SP_MODAL_H - 52, 188, 36];
+const SP_CANCEL_RECT: [i32; 4] = [SP_MODAL_X + SP_MODAL_W - 332, SP_MODAL_Y + SP_MODAL_H - 52, 114, 36];
 
 const WIDTH: i32 = 1152;
 const HEIGHT: i32 = 648;
@@ -265,8 +280,8 @@ enum What {
     Inplace,
     ToolsPagefile,
     Shaders,
-    Warm,
     WarmAll,
+    ShaderPack,
     ClearCaches,
     // Settings -> Launch Overrides
     OverrideAdd,
@@ -346,10 +361,10 @@ const WIDGETS: [Widget; 62] = [
     Widget { what: What::HomeDisplayCard, scope: Scope::Tab(Tab::Play), kind: Kind::HomeCard, label: "Display & Upscaling", help: "Click to configure resolution, ultrawide, upscaling, frame generation, and frame cap.", at: [336, 478, 346, 94] },
     Widget { what: What::HomeHealthCard, scope: Scope::Tab(Tab::Play), kind: Kind::HomeCard, label: "Shader & Pipeline Cache", help: "Click to inspect shader cache, game executable, or pagefile setup.", at: [682, 478, 280, 94] },
     Widget { what: What::HomeStatusArea, scope: Scope::Tab(Tab::Play), kind: Kind::BottomLink, label: "System status", help: "Click to inspect Engine & Cache or fix any pending setup alerts.", at: [24, 578, 850, 64] },
-    button(What::HomePlay, Scope::Tab(Tab::Play), "LAUNCH", [896, 587, 228, 46], "Starts the game once warm; when showing WARM FIRST, click to translate shaders and warm used pipelines."),
+    button(What::HomePlay, Scope::Tab(Tab::Play), "LAUNCH", [896, 587, 228, 46], "Starts the game once warm; when showing WARM FIRST, click to translate shaders and warm every known pipeline."),
     // --- Shared bottom command bar (Settings & Profiles) ---
     Widget { what: What::DockStatusArea, scope: Scope::Dock, kind: Kind::BottomLink, label: "System status", help: "Click to open Engine & Cache or locate the game executable.", at: [24, 578, 850, 64] },
-    button(What::DockPlay, Scope::Dock, "LAUNCH", [896, 587, 228, 46], "Starts the game once warm; when showing WARM FIRST, click to translate shaders and warm used pipelines."),
+    button(What::DockPlay, Scope::Dock, "LAUNCH", [896, 587, 228, 46], "Starts the game once warm; when showing WARM FIRST, click to translate shaders and warm every known pipeline."),
     // --- Settings left navigation rail (5 clean single-column categories, no numbers) ---
     Widget { what: What::SubDisplay, scope: Scope::Tab(Tab::Settings), kind: Kind::SubTab, label: "Display & Output", help: "Output resolution, Hor+ ultrawide patch, frame cap, fullscreen, and console target.", at: [0, 86, 226, 40] },
     Widget { what: What::SubUpscaling, scope: Scope::Tab(Tab::Settings), kind: Kind::SubTab, label: "Upscaling & Quality", help: "NVIDIA DLSS / AMD FSR tier, upscaler engine, frame generation, ray tracing, and PC High preset.", at: [0, 126, 226, 40] },
@@ -375,7 +390,7 @@ const WIDGETS: [Widget; 62] = [
     game_row(What::Prompts, Kind::Dropdown, "Button prompts", 220, "Auto swaps prompts live mid-game (Xbox, PlayStation, Keyboard) based on your active input device, or locks one style (VICTORY_PROMPTS)."),
     game_row(What::SkipIntro, Kind::Switch, "Skip starting intro", 266, "Skips only the game's 4K startup intro movie. In-game cutscenes, TVs, phone calls, and menu backgrounds still play normally."),
     game_row(What::PhoneYoutube, Kind::Switch, "Phone web apps", 312, "Adds live YouTube & DuckDuckGo apps (via Edge WebView2) to the in-game 3D phone home screen (VICTORY_PHONE_YOUTUBE=1). Off by default."),
-    game_row(What::Prepare, Kind::Switch, "Auto-warm before playing", 358, "Automatically translates shaders and warms used pipelines before each launch. Quick when already up to date."),
+    game_row(What::Prepare, Kind::Switch, "Auto-warm before playing", 358, "Automatically translates shaders and warms every known pipeline before each launch. Quick when already up to date."),
     button(What::ToolsLogs, Scope::Settings(SettingsSub::Game), "OPEN FOLDER", [894, 413, 114, 28], "Opens the folder where run logs and launcher output are kept."),
     game_row(What::Log, Kind::Switch, "Write run logs", 404, "Saves a log of each run in %LOCALAPPDATA%\\revictory\\logs."),
     game_row(What::LogStats, Kind::Switch, "Extra diagnostic logging", 450, "Enables VICTORY_STATS_LOG=1 and VICTORY_MEM_BREAKDOWN=1: logs per-second frame pacing (p50/p95/p99/1% low), >50ms stutter spikes, GPU timings, queue stalls, VRAM and memory breakdown."),
@@ -393,8 +408,8 @@ const WIDGETS: [Widget; 62] = [
     eng_row(What::Inplace, Kind::Dropdown, "In-place memory", 216, "Exposes title RAM directly to the GPU (ID3D12Device13) instead of shadow-copying it. Pins up to 4 GiB of RAM up front; no shader rebuild needed."),
     button(What::ToolsPagefile, Scope::Settings(SettingsSub::Engine), "PAGEFILE SETUP", [976, 285, 140, 28], "Checks your Windows pagefile (32 GB+ recommended to prevent streaming stutter and OOM crashes) and helps configure it automatically or manually."),
     button(What::Shaders, Scope::Settings(SettingsSub::Engine), "TRANSLATE SHADERS", [276, 498, 164, 32], "Translates the game's shaders ahead of time. Run once after updates or renderer changes."),
-    button(What::Warm, Scope::Settings(SettingsSub::Engine), "WARM USED", [448, 498, 122, 32], "Compiles pipelines you have met so far so gameplay does not stutter next time."),
-    button(What::WarmAll, Scope::Settings(SettingsSub::Engine), "WARM ALL", [578, 498, 114, 32], "Compiles every known pipeline. Long the first time; resumes where it stopped."),
+    button(What::WarmAll, Scope::Settings(SettingsSub::Engine), "WARM ALL", [448, 498, 134, 32], "Compiles every known pipeline so gameplay does not stutter. Long the first time; resumes where it stopped."),
+    button(What::ShaderPack, Scope::Settings(SettingsSub::Engine), "SHADER PACK", [590, 498, 148, 32], "Downloads the optimized DXIL shader pack (~77 MB) into shader-replace\\ beside victory.exe for higher GPU performance."),
     button(What::ClearCaches, Scope::Settings(SettingsSub::Engine), "CLEAR CACHES", [960, 498, 140, 32], "Deletes translated shaders, compiled pipelines and cached images. Saves, settings and profiles stay; the next launch rebuilds them."),
     // --- Settings -> Launch Overrides ---
     button(What::OverrideClearAll, Scope::Settings(SettingsSub::Overrides), "CLEAR ALL", [866, 58, 102, 28], "Removes all custom launch overrides from the list."),
@@ -542,6 +557,24 @@ impl OverrideModal {
     }
 }
 
+#[derive(Clone, Debug, Default)]
+struct ShaderPackModal {
+    /// Number of valid `.dxil` files already installed (0 = first-time install).
+    installed_count: usize,
+    /// `true` when triggered automatically on first launch (persists
+    /// `shader_pack_prompted = true` on dismiss or confirm).
+    first_launch: bool,
+    hot_close: bool,
+    hot_confirm: bool,
+    hot_cancel: bool,
+}
+
+impl ShaderPackModal {
+    fn contains(x: i32, y: i32) -> bool {
+        (SP_MODAL_X..SP_MODAL_X + SP_MODAL_W).contains(&x) && (SP_MODAL_Y..SP_MODAL_Y + SP_MODAL_H).contains(&y)
+    }
+}
+
 struct State {
     choices: Choices,
     tab: Tab,
@@ -555,6 +588,7 @@ struct State {
     override_editing: Option<usize>,
     override_hot: Option<OverrideHit>,
     override_modal: Option<OverrideModal>,
+    shader_pack_modal: Option<ShaderPackModal>,
     open_dropdown: Option<OpenDropdown>,
     /// Last focused/hovered setting on the active settings sub-tab (drives the contextual help panel).
     selected: Option<usize>,
@@ -908,7 +942,7 @@ fn usable(what: What, c: &Choices, cache: CacheHealth, has_progress: bool) -> bo
         What::HomePlay | What::DockPlay => {
             (!BUSY.load(Ordering::Acquire) && !matches!(cache, CacheHealth::Checking)) || has_progress
         }
-        What::Shaders | What::Warm | What::WarmAll => !BUSY.load(Ordering::Acquire),
+        What::Shaders | What::WarmAll | What::ShaderPack => !BUSY.load(Ordering::Acquire),
         What::ClearCaches => !BUSY.load(Ordering::Acquire) && !matches!(cache, CacheHealth::Checking),
         What::CheckUpdates => !UPDATE_CHECKING.load(Ordering::Acquire),
         What::OverrideClearAll => !overrides::parse_extra(&c.extra).is_empty(),
@@ -918,14 +952,14 @@ fn usable(what: What, c: &Choices, cache: CacheHealth, has_progress: bool) -> bo
 
 fn warm_jobs_for(cache: CacheHealth) -> Vec<Job> {
     match cache {
-        CacheHealth::Cold => vec![Job::Shaders, Job::Warm],
+        CacheHealth::Cold => vec![Job::Shaders, Job::WarmAll],
         CacheHealth::NeedsWork(c) => {
             let mut jobs = Vec::new();
             if !c.shaders_fresh {
                 jobs.push(Job::Shaders);
             }
-            if !c.shaders_fresh || c.used_missing > 0 {
-                jobs.push(Job::Warm);
+            if !c.shaders_fresh || c.known_missing > 0 {
+                jobs.push(Job::WarmAll);
             }
             jobs
         }
@@ -937,34 +971,23 @@ fn cache_summary(health: CacheHealth) -> (String, u32) {
     match health {
         CacheHealth::Checking => ("Checking cache...".into(), SUBTEXT),
         CacheHealth::Cold => ("Cache empty \u{2014} Translate & Warm needed".into(), AMBER),
-        CacheHealth::NeedsWork(c) => match (!c.shaders_fresh, c.used_missing > 0) {
+        CacheHealth::NeedsWork(c) => match (!c.shaders_fresh, c.known_missing > 0) {
             (true, true) => (
-                format!("Shaders stale \u{00b7} {} used to warm", fmt_num(c.used_missing)),
+                format!("Shaders stale \u{00b7} {} pipelines to warm", fmt_num(c.known_missing)),
                 AMBER,
             ),
             (true, false) => ("Shaders out of date for current settings".into(), AMBER),
             (false, true) => (
-                format!("{} of {} used pipelines to warm", fmt_num(c.used_missing), fmt_num(c.used_total)),
+                format!("{} of {} pipelines to warm", fmt_num(c.known_missing), fmt_num(c.known_total)),
                 AMBER,
             ),
             (false, false) => ("Up to date".into(), GOOD),
         },
         CacheHealth::Warm(c) => {
-            if c.used_total > 0 {
-                (format!("Warm \u{00b7} {} pipelines", fmt_num(c.used_total)), GOOD)
-            } else if c.known_total > 0 && c.known_missing * 10 < c.known_total {
-                // Warm All has made (nearly) every known pipeline, though none
-                // is recorded as used yet: nothing left to hitch on.
-                (format!("Shaders ready ({})", fmt_num(c.shaders_count)), GOOD)
+            if c.known_total > 0 {
+                (format!("Warm \u{00b7} {} pipelines", fmt_num(c.known_total)), GOOD)
             } else {
-                // Shaders are translated but no pipeline has been recorded yet
-                // (first run of this profile/build): the first session builds
-                // its pipelines while playing, so new places hitch until the
-                // next start warms them. Said here so it is not taken for a bug.
-                (
-                    "Shaders ready \u{00b7} first run records pipelines".into(),
-                    AMBER,
-                )
+                (format!("Shaders ready ({})", fmt_num(c.shaders_count)), GOOD)
             }
         }
     }
@@ -1656,7 +1679,7 @@ fn short_row_desc(what: What) -> Option<&'static str> {
         What::Kbm => "Full PC KB+M: direct 1:1 raw mouse camera, W/S driving & free vehicle camera (F2/` locks mouse).",
         What::Prompts => "In-game HUD button glyphs (Auto dynamic mid-game swap, Xbox, PlayStation, or Keyboard).",
         What::PhoneYoutube => "Adds live WebView2 YouTube & DuckDuckGo apps to the in-game 3D phone.",
-        What::Prepare => "Automatically translates stale shaders and warms used pipelines on launch.",
+        What::Prepare => "Automatically translates stale shaders and warms every known pipeline on launch.",
         What::Log => "Saves a per-run diagnostic log in %LOCALAPPDATA%\\revictory\\logs.",
         What::LogStats => "Logs frame pacing (p99/1% low), >50ms stutter spikes, GPU timings, VRAM & memory breakdown.",
         What::Threads => "Parallel command-list translation thread budget scaled to your CPU.",
@@ -1769,7 +1792,7 @@ fn draw_button(c: &Canvas, w: &Widget, rect: [i32; 4], s: &State, on: bool, hot:
     let is_active_preset = (w.what == What::PresetFast && !s.choices.safe()) || (w.what == What::Safe && s.choices.safe());
     let needs_action = on
         && ((w.what == What::Shaders && s.cache.needs_shaders())
-            || (w.what == What::Warm && s.cache.needs_warm())
+            || (w.what == What::WarmAll && s.cache.needs_warm())
             || (w.what == What::ToolsPagefile && s.pagefile.needs_attention()));
 
     if w.what == What::AdvancedToggle {
@@ -2096,6 +2119,74 @@ fn draw_overrides_tab(c: &Canvas, s: &State) {
     let n = s.override_entries.len();
     let count_lbl = format!("{n} active override{}", if n == 1 { "" } else { "s" });
     c.text(&count_lbl, [OV_TABLE_X + OV_TABLE_W - 180, OV_TABLE_Y + OV_TABLE_H + 10, 180, 18], 11, 600, DIM, LINE | DT_RIGHT);
+}
+
+fn draw_shader_pack_modal(c: &Canvas, modal: &ShaderPackModal) {
+    c.fill_rect_argb([0, TOP_H, WIDTH, HEIGHT - TOP_H], 0xc807080b);
+
+    let box_rect = [SP_MODAL_X, SP_MODAL_Y, SP_MODAL_W, SP_MODAL_H];
+    c.round_argb([SP_MODAL_X - 2, SP_MODAL_Y + 6, SP_MODAL_W + 4, SP_MODAL_H + 4], 3, 0x90030406);
+    c.slate_panel(box_rect, 0xff101319, 0xff00_0000 | ACCENT);
+
+    // Header
+    c.fill_rect_argb([SP_MODAL_X + 16, SP_MODAL_Y + 15, 2, 13], 0xff00_0000 | ACCENT);
+    c.text("OPTIMIZED SHADER PACK", [SP_MODAL_X + 26, SP_MODAL_Y + 10, 360, 22], 12, 700, INK, LINE);
+    if modal.hot_close {
+        c.slate_panel(SP_CLOSE_RECT, PANEL_HOVER_ARGB, BORDER_HOT_ARGB);
+    }
+    c.text("\u{2715}", SP_CLOSE_RECT, 12, 700, if modal.hot_close { INK } else { DIM }, LINE | DT_CENTER);
+    c.line_argb(SP_MODAL_X, SP_MODAL_Y + 42, SP_MODAL_X + SP_MODAL_W, SP_MODAL_Y + 42, 1.0, HAIRLINE_ARGB);
+
+    // Body copy
+    let pad_x = SP_MODAL_X + 22;
+    let text_w = SP_MODAL_W - 44;
+    let headline = if modal.installed_count == 0 {
+        "Download the optimized shader pack for better performance?".to_owned()
+    } else {
+        format!(
+            "Optimized shader pack installed ({} shaders).",
+            fmt_num(modal.installed_count)
+        )
+    };
+    let detail = if modal.installed_count == 0 {
+        "Downloads pre-optimized DXIL shaders (~77 MB) from GitHub into shader-replace\\ beside victory.exe to boost GPU frame rates across gameplay."
+    } else {
+        "Download the latest shader-replace.zip (~77 MB) from GitHub to update or repair your installed optimized shaders?"
+    };
+    let footnote = if modal.first_launch {
+        "You can download or update this pack anytime in Settings \u{2192} Engine & Cache.".to_owned()
+    } else {
+        format!("Install folder: {}", shader_pack::target_dir().display())
+    };
+    c.text(&headline, [pad_x, SP_MODAL_Y + 58, text_w, 24], 14, 700, INK, LINE);
+    c.text(detail, [pad_x, SP_MODAL_Y + 90, text_w, 60], 12, 400, SUBTEXT, DT_WORDBREAK | DT_NOPREFIX);
+    c.text(&footnote, [pad_x, SP_MODAL_Y + 156, text_w, 34], 11, 400, DIM, DT_WORDBREAK | DT_NOPREFIX);
+
+    c.line_argb(
+        SP_MODAL_X,
+        SP_MODAL_Y + SP_MODAL_H - 68,
+        SP_MODAL_X + SP_MODAL_W,
+        SP_MODAL_Y + SP_MODAL_H - 68,
+        1.0,
+        HAIRLINE_ARGB,
+    );
+
+    // Secondary button ("NOT NOW" / "CANCEL")
+    let cancel_bg = if modal.hot_cancel { PANEL_HOVER_ARGB } else { SIDEBAR_BG_ARGB };
+    let cancel_border = if modal.hot_cancel { BORDER_HOT_ARGB } else { BORDER_CRISP_ARGB };
+    c.slate_panel(SP_CANCEL_RECT, cancel_bg, cancel_border);
+    let cancel_label = if modal.first_launch { "NOT NOW" } else { "CANCEL" };
+    c.text(cancel_label, SP_CANCEL_RECT, 11, 700, if modal.hot_cancel { INK } else { SUBTEXT }, LINE | DT_CENTER);
+
+    // Primary button ("DOWNLOAD & INSTALL" / "UPDATE PACK")
+    let confirm_bg = if modal.hot_confirm { 0xff00_0000 | ACCENT_HOT } else { 0xff00_0000 | ACCENT };
+    c.slate_panel(SP_CONFIRM_RECT, confirm_bg, 0xff00_0000 | ACCENT_HOT);
+    let confirm_label = if modal.installed_count == 0 {
+        "DOWNLOAD & INSTALL"
+    } else {
+        "UPDATE SHADER PACK"
+    };
+    c.text(confirm_label, SP_CONFIRM_RECT, 11, 700, 0x0b0d11, LINE | DT_CENTER);
 }
 
 fn draw_override_modal(c: &Canvas, s: &State, modal: &OverrideModal) {
@@ -2428,8 +2519,8 @@ fn draw_settings(c: &Canvas, s: &State) {
                     "Not translated".into(),
                     "Run Translate Shaders first",
                     AMBER,
-                    "None recorded".into(),
-                    "Populates after first play or Warm All".into(),
+                    "None warmed".into(),
+                    "Run Warm All after translating".into(),
                     DIM,
                     AMBER,
                 ),
@@ -2441,12 +2532,12 @@ fn draw_settings(c: &Canvas, s: &State) {
                     } else {
                         ("Not translated".into(), "Run Translate Shaders first", AMBER)
                     };
-                    let (pv, ps, pc) = if cnt.used_total == 0 {
-                        ("None recorded yet".into(), "Run once or use Warm All".into(), DIM)
-                    } else if cnt.used_missing > 0 {
-                        (format!("{} to warm", fmt_num(cnt.used_missing)), format!("{} total used recorded", fmt_num(cnt.used_total)), AMBER)
+                    let (pv, ps, pc) = if cnt.known_total == 0 {
+                        ("None recorded yet".into(), "Populates on first run".into(), DIM)
+                    } else if cnt.known_missing > 0 {
+                        (format!("{} to warm", fmt_num(cnt.known_missing)), format!("{} total known pipelines", fmt_num(cnt.known_total)), AMBER)
                     } else {
-                        (format!("{} / {} warm", fmt_num(cnt.used_total), fmt_num(cnt.used_total)), "Ready for launch".into(), GOOD)
+                        (format!("{} / {} warm", fmt_num(cnt.known_total), fmt_num(cnt.known_total)), "Ready for launch".into(), GOOD)
                     };
                     let sc_bar = if matches!(s.cache, CacheHealth::Warm(_)) { GOOD } else { AMBER };
                     (sv, ss, sc, pv, ps, pc, sc_bar)
@@ -2463,7 +2554,7 @@ fn draw_settings(c: &Canvas, s: &State) {
             let mid_x = cache_box[0] + 428;
             c.line_argb(mid_x, cache_box[1] + 16, mid_x, cache_box[1] + 74, 1.0, HAIRLINE_SOFT_ARGB);
 
-            c.text("USED PIPELINES", [mid_x + 20, cache_box[1] + 14, 380, 15], 10, 700, FAINT, LINE);
+            c.text("KNOWN PIPELINES", [mid_x + 20, cache_box[1] + 14, 380, 15], 10, 700, FAINT, LINE);
             c.text(&pl_val, [mid_x + 20, cache_box[1] + 33, 390, 22], 14, 700, pl_col, LINE);
             c.text(&pl_sub, [mid_x + 20, cache_box[1] + 55, 390, 16], 11, 400, DIM, LINE);
 
@@ -2750,6 +2841,10 @@ fn draw(c: &Canvas, s: &State) {
         draw_override_modal(c, s, modal);
     }
 
+    if let Some(modal) = &s.shader_pack_modal {
+        draw_shader_pack_modal(c, modal);
+    }
+
     if let Some(drop) = &s.open_dropdown {
         draw_dropdown_popup(c, drop);
     }
@@ -2794,7 +2889,7 @@ fn again(window: HWND) {
 
 fn sync_edits(window: HWND, tab: Tab, sub: SettingsSub) {
     let (modal_open, editing_rect) = with(|s| {
-        let modal_open = s.override_modal.is_some();
+        let modal_open = s.override_modal.is_some() || s.shader_pack_modal.is_some();
         let editing_rect = if !modal_open && tab == Tab::Settings && sub == SettingsSub::Overrides {
             s.override_editing.and_then(|row_i| {
                 let vis_i = row_i.checked_sub(s.override_scroll)?;
@@ -2897,6 +2992,66 @@ fn begin_override_edit(window: HWND, row_i: usize) {
         }
     }
     again(window);
+}
+
+fn open_shader_pack_modal(window: HWND, first_launch: bool) {
+    commit_override_edit(window);
+    let installed_count = shader_pack::installed_count();
+    with(|s| {
+        s.open_dropdown = None;
+        s.override_modal = None;
+        s.shader_pack_modal = Some(ShaderPackModal {
+            installed_count,
+            first_launch,
+            hot_close: false,
+            hot_confirm: false,
+            hot_cancel: false,
+        });
+    });
+    if let Some((tab, sub)) = with(|s| (s.tab, s.settings_sub)) {
+        sync_edits(window, tab, sub);
+    }
+    again(window);
+}
+
+fn close_shader_pack_modal(window: HWND, mark_prompted: bool) {
+    let mut should_save = false;
+    let closed = with(|s| {
+        let was = s.shader_pack_modal.take();
+        if mark_prompted && !s.choices.shader_pack_prompted {
+            s.choices.shader_pack_prompted = true;
+            should_save = true;
+        }
+        was.is_some()
+    })
+    .unwrap_or(false);
+    if should_save {
+        let _ = keep(&chosen(window));
+    }
+    if closed {
+        if let Some((tab, sub)) = with(|s| (s.tab, s.settings_sub)) {
+            sync_edits(window, tab, sub);
+        }
+        again(window);
+    }
+}
+
+fn start_shader_pack_install(window: HWND) {
+    close_shader_pack_modal(window, true);
+    if BUSY.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    CANCELLED.store(false, Ordering::Release);
+    status(window, "Downloading optimized shader pack (~77 MB)...");
+    again(window);
+    let hwnd = window as usize;
+    std::thread::spawn(move || {
+        let res = shader_pack::download_and_install(hwnd as HWND).map_err(|e| format!("{e:#}"));
+        progress(hwnd as HWND, None);
+        *SHADER_PACK_RESULT.lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
+        // SAFETY: posts completion back to our launcher window.
+        unsafe { PostMessageW(hwnd as HWND, SHADER_PACK_DONE, 0, 0) };
+    });
 }
 
 fn open_override_modal(window: HWND) {
@@ -3929,6 +4084,7 @@ fn act(window: HWND, what: What) {
                     adapter: cur.adapter,
                     save_profile: cur.save_profile,
                     prompts: cur.prompts,
+                    shader_pack_prompted: cur.shader_pack_prompted,
                     ..Choices::default_for(vendor)
                 },
             );
@@ -4001,8 +4157,13 @@ fn act(window: HWND, what: What) {
             return;
         }
         What::Shaders => vec![Job::Shaders],
-        What::Warm => vec![Job::Warm],
         What::WarmAll => vec![Job::WarmAll],
+        What::ShaderPack => {
+            if !BUSY.load(Ordering::Acquire) {
+                open_shader_pack_modal(window, false);
+            }
+            return;
+        }
         w if is_play(w) && with(|s| s.progress.is_some()).unwrap_or(false) => {
             cancel();
             status(window, "Cancelling...");
@@ -4018,7 +4179,7 @@ fn act(window: HWND, what: What) {
             match cache {
                 CacheHealth::Checking => return,
                 CacheHealth::Cold | CacheHealth::NeedsWork(_) => warm_jobs_for(cache),
-                CacheHealth::Warm(_) if prepare => vec![Job::Shaders, Job::Warm, Job::Play],
+                CacheHealth::Warm(_) if prepare => vec![Job::Shaders, Job::WarmAll, Job::Play],
                 CacheHealth::Warm(_) => vec![Job::Play],
             }
         }
@@ -4031,7 +4192,7 @@ fn act(window: HWND, what: What) {
     if let Err(e) = keep(&c) {
         say(window, &format!("The settings could not be saved: {e:#}"));
     }
-    if jobs.iter().any(|j| matches!(j, Job::Warm | Job::WarmAll | Job::Play)) && agility::needs_install() {
+    if jobs.iter().any(|j| matches!(j, Job::WarmAll | Job::Play)) && agility::needs_install() {
         match agility::prompt_before_launch(window) {
             PromptChoice::Install => {
                 start_agility_install(window);
@@ -4063,6 +4224,19 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
                     let next_hot = drop.item_at(x, y);
                     let diff = drop.hot_item != next_hot;
                     drop.hot_item = next_hot;
+                    return diff;
+                }
+                if let Some(modal) = &mut s.shader_pack_modal {
+                    let hit = |r: [i32; 4]| (r[0]..r[0] + r[2]).contains(&x) && (r[1]..r[1] + r[3]).contains(&y);
+                    let next_close = hit(SP_CLOSE_RECT);
+                    let next_confirm = hit(SP_CONFIRM_RECT);
+                    let next_cancel = hit(SP_CANCEL_RECT);
+                    let diff = modal.hot_close != next_close
+                        || modal.hot_confirm != next_confirm
+                        || modal.hot_cancel != next_cancel;
+                    modal.hot_close = next_close;
+                    modal.hot_confirm = next_confirm;
+                    modal.hot_cancel = next_cancel;
                     return diff;
                 }
                 if let Some(modal) = &mut s.override_modal {
@@ -4116,6 +4290,11 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
                     modal.hot_close = false;
                     modal.hot_cat = false;
                 }
+                if let Some(modal) = &mut s.shader_pack_modal {
+                    modal.hot_close = false;
+                    modal.hot_confirm = false;
+                    modal.hot_cancel = false;
+                }
                 if let Some(drop) = &mut s.open_dropdown {
                     drop.hot_item = None;
                 }
@@ -4137,6 +4316,9 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
                     let diff = next != drop.scroll;
                     drop.scroll = next;
                     return diff;
+                }
+                if s.shader_pack_modal.is_some() {
+                    return false;
                 }
                 if let Some(modal) = &mut s.override_modal {
                     let max_s = modal.max_scroll(modal.rows().len());
@@ -4209,6 +4391,36 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
                         return 0;
                     }
                 }
+            }
+
+            // If the Optimized Shader Pack modal is open, it owns clicks on the stage.
+            enum SpClick {
+                Confirm,
+                Dismiss,
+                Inside,
+            }
+            let sp_click = with(|s| {
+                s.shader_pack_modal.as_ref()?;
+                let hit = |r: [i32; 4]| (r[0]..r[0] + r[2]).contains(&x) && (r[1]..r[1] + r[3]).contains(&y);
+                if hit(SP_CONFIRM_RECT) {
+                    Some(SpClick::Confirm)
+                } else if hit(SP_CLOSE_RECT) || hit(SP_CANCEL_RECT) || !ShaderPackModal::contains(x, y) {
+                    Some(SpClick::Dismiss)
+                } else {
+                    Some(SpClick::Inside)
+                }
+            })
+            .flatten();
+
+            if let Some(sc) = sp_click {
+                if !back {
+                    match sc {
+                        SpClick::Confirm => start_shader_pack_install(window),
+                        SpClick::Dismiss => close_shader_pack_modal(window, true),
+                        SpClick::Inside => {}
+                    }
+                }
+                return 0;
             }
 
             // If the `+ Add Override` modal is open, it owns clicks on the stage.
@@ -4358,6 +4570,14 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
                     if let Some(drop) = &s.open_dropdown {
                         return if drop.item_at(cx, cy).is_some() { 1 } else { 0 };
                     }
+                    if s.shader_pack_modal.is_some() {
+                        let hit = |r: [i32; 4]| (r[0]..r[0] + r[2]).contains(&cx) && (r[1]..r[1] + r[3]).contains(&cy);
+                        return if hit(SP_CLOSE_RECT) || hit(SP_CONFIRM_RECT) || hit(SP_CANCEL_RECT) {
+                            1
+                        } else {
+                            0
+                        };
+                    }
                     if let Some(modal) = &s.override_modal {
                         let on_close = (MODAL_CLOSE_RECT[0]..MODAL_CLOSE_RECT[0] + MODAL_CLOSE_RECT[2]).contains(&cx)
                             && (MODAL_CLOSE_RECT[1]..MODAL_CLOSE_RECT[1] + MODAL_CLOSE_RECT[3]).contains(&cy);
@@ -4442,6 +4662,10 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
             0
         }
         WM_KEYDOWN if w == usize::from(VK_RETURN) => {
+            if with(|s| s.shader_pack_modal.is_some()).unwrap_or(false) {
+                start_shader_pack_install(window);
+                return 0;
+            }
             if with(|s| s.override_editing.is_some()).unwrap_or(false) {
                 commit_override_edit(window);
                 // SAFETY: return focus to launcher window after committing inline value.
@@ -4470,6 +4694,10 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
             let closed_drop = with(|s| s.open_dropdown.take().is_some()).unwrap_or(false);
             if closed_drop {
                 again(window);
+                return 0;
+            }
+            if with(|s| s.shader_pack_modal.is_some()).unwrap_or(false) {
+                close_shader_pack_modal(window, true);
                 return 0;
             }
             if with(|s| s.override_modal.is_some()).unwrap_or(false) {
@@ -4503,13 +4731,18 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
                 && agility::prompt_on_startup(window)
             {
                 start_agility_install(window);
+            } else {
+                // SAFETY: posts first-launch shader pack offer after Agility check.
+                unsafe { PostMessageW(window, SHADER_PACK_CHECK, 0, 0) };
             }
             0
         }
         AGILITY_DONE => {
             BUSY.store(false, Ordering::Release);
+            let mut ok = false;
             if let Some(result) = AGILITY_RESULT.lock().unwrap_or_else(|e| e.into_inner()).take() {
                 if result.is_ok() {
+                    ok = true;
                     status(
                         window,
                         &format!("D3D12 Agility SDK {} installed. Ready.", agility::SDK_VERSION),
@@ -4519,6 +4752,55 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
                 }
                 again(window);
                 agility::notify_result(window, &result);
+            }
+            if ok {
+                // SAFETY: offer optimized shader pack once Agility finishes installing.
+                unsafe { PostMessageW(window, SHADER_PACK_CHECK, 0, 0) };
+            }
+            0
+        }
+        SHADER_PACK_CHECK => {
+            let should_offer = !BUSY.load(Ordering::Acquire)
+                && with(|s| !s.choices.shader_pack_prompted && s.shader_pack_modal.is_none()).unwrap_or(false)
+                && !shader_pack::is_installed();
+            if should_offer {
+                open_shader_pack_modal(window, true);
+            }
+            0
+        }
+        SHADER_PACK_DONE => {
+            BUSY.store(false, Ordering::Release);
+            if let Some(result) = SHADER_PACK_RESULT.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                match result {
+                    Result::Ok(stats) => {
+                        status(
+                            window,
+                            &format!(
+                                "Optimized shader pack installed ({} shaders, {:.1} MB). Click WARM FIRST to compile.",
+                                fmt_num(stats.written),
+                                stats.bytes as f64 / (1024.0 * 1024.0),
+                            ),
+                        );
+                        refresh_cache(window);
+                    }
+                    Err(err) if err.eq_ignore_ascii_case("cancelled") => {
+                        status(window, "Shader pack download cancelled.");
+                    }
+                    Err(err) => {
+                        status(window, "Optimized shader pack download failed.");
+                        say(
+                            window,
+                            &format!(
+                                "Could not download the optimized shader pack:\n{err}\n\n\
+                                 You can retry anytime from Settings \u{2192} Engine & Cache \u{2192} SHADER PACK, \
+                                 or manually extract:\n{}\ninto:\n{}",
+                                shader_pack::DOWNLOAD_URL,
+                                shader_pack::target_dir().display(),
+                            ),
+                        );
+                    }
+                }
+                again(window);
             }
             0
         }
@@ -4737,6 +5019,7 @@ pub(super) fn run() -> Result<()> {
         override_editing: None,
         override_hot: None,
         override_modal: None,
+        shader_pack_modal: None,
         open_dropdown: None,
         selected: first_inspectable(SettingsSub::Display),
         status: ready.to_owned(),
@@ -4832,6 +5115,7 @@ impl State {
             override_editing: self.override_editing,
             override_hot: self.override_hot,
             override_modal: self.override_modal.clone(),
+            shader_pack_modal: self.shader_pack_modal.clone(),
             open_dropdown: self.open_dropdown.clone(),
             selected: self.selected,
             status: self.status.clone(),
@@ -4874,6 +5158,7 @@ mod tests {
             override_editing: None,
             override_hot: None,
             override_modal: None,
+            shader_pack_modal: None,
             open_dropdown: None,
             selected: first_inspectable(sub),
             status: "Ready.".into(),
@@ -5007,38 +5292,32 @@ mod tests {
 
     #[test]
     fn cache_summary_warns_when_no_pipeline_is_recorded() {
-        let first_run = CacheHealth::Warm(crate::launcher::CacheCounts {
+        let partial = CacheHealth::NeedsWork(crate::launcher::CacheCounts {
             shaders_fresh: true,
             shaders_any: true,
             shaders_count: 25_985,
-            used_total: 0,
-            used_missing: 0,
             known_total: 83_702,
             known_missing: 80_874,
         });
-        let (msg, col) = cache_summary(first_run);
-        assert!(msg.contains("first run records pipelines"), "{msg}");
+        let (msg, col) = cache_summary(partial);
+        assert!(msg.contains("pipelines to warm"), "{msg}");
         assert_eq!(col, AMBER);
         let warmed_all = CacheHealth::Warm(crate::launcher::CacheCounts {
             shaders_fresh: true,
             shaders_any: true,
             shaders_count: 25_985,
-            used_total: 0,
-            used_missing: 0,
             known_total: 84_000,
             known_missing: 0,
         });
         assert_eq!(cache_summary(warmed_all).1, GOOD);
-        let warm = CacheHealth::Warm(crate::launcher::CacheCounts {
+        let no_known = CacheHealth::Warm(crate::launcher::CacheCounts {
             shaders_fresh: true,
             shaders_any: true,
             shaders_count: 25_985,
-            used_total: 2_100,
-            used_missing: 0,
-            known_total: 84_000,
-            known_missing: 81_900,
+            known_total: 0,
+            known_missing: 0,
         });
-        assert_eq!(cache_summary(warm).1, GOOD);
+        assert_eq!(cache_summary(no_known).1, GOOD);
     }
 
     #[test]
@@ -5048,17 +5327,13 @@ mod tests {
             shaders_fresh: true,
             shaders_any: true,
             shaders_count: 15_000,
-            used_total: 2_100,
-            used_missing: 0,
             known_total: 84_000,
-            known_missing: 81_900,
+            known_missing: 0,
         });
         let warm_only = CacheHealth::NeedsWork(crate::launcher::CacheCounts {
             shaders_fresh: true,
             shaders_any: true,
             shaders_count: 15_000,
-            used_total: 2_100,
-            used_missing: 120,
             known_total: 84_000,
             known_missing: 82_020,
         });
@@ -5066,8 +5341,6 @@ mod tests {
             shaders_fresh: false,
             shaders_any: true,
             shaders_count: 0,
-            used_total: 2_100,
-            used_missing: 2_100,
             known_total: 84_000,
             known_missing: 84_000,
         });
@@ -5076,9 +5349,9 @@ mod tests {
         assert!(usable(What::HomePlay, &c, warm_only, false));
         assert!(usable(What::HomePlay, &c, warm, false));
         assert!(usable(What::DockPlay, &c, CacheHealth::Checking, true));
-        assert_eq!(warm_jobs_for(CacheHealth::Cold), vec![Job::Shaders, Job::Warm]);
-        assert_eq!(warm_jobs_for(stale_both), vec![Job::Shaders, Job::Warm]);
-        assert_eq!(warm_jobs_for(warm_only), vec![Job::Warm]);
+        assert_eq!(warm_jobs_for(CacheHealth::Cold), vec![Job::Shaders, Job::WarmAll]);
+        assert_eq!(warm_jobs_for(stale_both), vec![Job::Shaders, Job::WarmAll]);
+        assert_eq!(warm_jobs_for(warm_only), vec![Job::WarmAll]);
         assert!(warm_jobs_for(warm).is_empty());
     }
 
@@ -5154,10 +5427,8 @@ mod tests {
             shaders_fresh: true,
             shaders_any: true,
             shaders_count: 15_000,
-            used_total: 2_100,
-            used_missing: 0,
             known_total: 84_000,
-            known_missing: 81_900,
+            known_missing: 0,
         });
 
         let sample_overrides = vec![
@@ -5182,6 +5453,7 @@ mod tests {
                     override_editing: None,
                     override_hot: None,
                     override_modal: None,
+                    shader_pack_modal: None,
                     open_dropdown: None,
                     selected: None,
                     status: "Ready.".into(),
@@ -5209,6 +5481,7 @@ mod tests {
                     override_editing: None,
                     override_hot: None,
                     override_modal: None,
+                    shader_pack_modal: None,
                     open_dropdown: None,
                     selected: first_inspectable(SettingsSub::Display),
                     status: "Ready.".into(),
@@ -5236,6 +5509,7 @@ mod tests {
                     override_editing: None,
                     override_hot: None,
                     override_modal: None,
+                    shader_pack_modal: None,
                     open_dropdown: None,
                     selected: first_inspectable(SettingsSub::Upscaling),
                     status: "Ready.".into(),
@@ -5263,6 +5537,7 @@ mod tests {
                     override_editing: None,
                     override_hot: None,
                     override_modal: None,
+                    shader_pack_modal: None,
                     open_dropdown: None,
                     selected: first_inspectable(SettingsSub::Game),
                     status: "Ready.".into(),
@@ -5290,6 +5565,7 @@ mod tests {
                     override_editing: None,
                     override_hot: None,
                     override_modal: None,
+                    shader_pack_modal: None,
                     open_dropdown: None,
                     selected: first_inspectable(SettingsSub::Engine),
                     status: "Ready.".into(),
@@ -5317,6 +5593,7 @@ mod tests {
                     override_editing: None,
                     override_hot: None,
                     override_modal: None,
+                    shader_pack_modal: None,
                     open_dropdown: None,
                     selected: first_inspectable(SettingsSub::Engine),
                     status: "Ready.".into(),
@@ -5344,6 +5621,7 @@ mod tests {
                     override_editing: None,
                     override_hot: Some(OverrideHit::Row(0)),
                     override_modal: None,
+                    shader_pack_modal: None,
                     open_dropdown: None,
                     selected: None,
                     status: "Ready.".into(),
@@ -5371,6 +5649,41 @@ mod tests {
                     override_editing: None,
                     override_hot: None,
                     override_modal: Some(OverrideModal::default()),
+                    shader_pack_modal: None,
+                    open_dropdown: None,
+                    selected: None,
+                    status: "Ready.".into(),
+                    cache: warm_cache,
+                    progress: None,
+                    gpu: amd_gpu.clone(),
+                    gpus: vec![amd_gpu.clone().unwrap()],
+                    pagefile: pf_ok.clone(),
+                    title_data_dir: Some(PathBuf::from(r"C:\Data\7952987A")),
+                    profiles: sample_profiles.clone(),
+                },
+            ),
+            (
+                "shader_pack_modal_open",
+                State {
+                    choices: sample.clone(),
+                    tab: Tab::Play,
+                    settings_sub: SettingsSub::Display,
+                    advanced_engine: false,
+                    hot: None,
+                    hot_profile_row: None,
+                    profile_scroll: 0,
+                    override_entries: Vec::new(),
+                    override_scroll: 0,
+                    override_editing: None,
+                    override_hot: None,
+                    override_modal: None,
+                    shader_pack_modal: Some(ShaderPackModal {
+                        installed_count: 0,
+                        first_launch: true,
+                        hot_close: false,
+                        hot_confirm: true,
+                        hot_cancel: false,
+                    }),
                     open_dropdown: None,
                     selected: None,
                     status: "Ready.".into(),
@@ -5398,6 +5711,7 @@ mod tests {
                     override_editing: None,
                     override_hot: None,
                     override_modal: None,
+                    shader_pack_modal: None,
                     open_dropdown: None,
                     selected: None,
                     status: "Ready.".into(),
@@ -5425,6 +5739,7 @@ mod tests {
                     override_editing: None,
                     override_hot: None,
                     override_modal: None,
+                    shader_pack_modal: None,
                     open_dropdown: None,
                     selected: None,
                     status: "Warming the pipelines you have used ...".into(),

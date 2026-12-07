@@ -106,7 +106,15 @@ impl Shape {
 
     /// The groups the pass is dispatched with.
     pub fn groups(&self) -> u32 {
-        if self.scan { 1 } else { self.jobs.div_ceil(64) }
+        self.groups_for(super::budget_enabled())
+    }
+
+    /// The groups the pass is dispatched with for a given `check_budget` mode.
+    /// With `check_budget == false` (release builds), the compact 1-Wave64
+    /// loop handles all `count` jobs in a single `Dispatch(1, 1, 1)` group
+    /// without launching 16 waves or stalling for full-WGP occupancy.
+    pub fn groups_for(&self, check_budget: bool) -> u32 {
+        if !check_budget || self.scan { 1 } else { self.jobs.div_ceil(64) }
     }
 
     /// Its HLSL.
@@ -130,7 +138,11 @@ impl Shape {
         s += &format!("    return src{}.Load(at);\n}}\n", n - 1);
         s += OUT;
         s += BOUND;
+        s += "#if !CHECK_BUDGET\n";
+        s += FAST_BODY;
+        s += "#else\n";
         s += if self.scan { SCAN_BODY } else { BODY };
+        s += "#endif\n";
         s
     }
 }
@@ -187,6 +199,32 @@ void bound(uint kind, inout uint record[5], out uint cost, out uint asked) {
 const OUT: &str = r#"
 RWByteAddressBuffer dst_args : register(u0);
 RWByteAddressBuffer budget : register(u1);
+"#;
+
+/// Compact single-Wave64 kernel when `CHECK_BUDGET == 0` (release builds):
+/// `Dispatch(1, 1, 1)` launches 1 Wave64 instead of 16 waves (1,024 threads on
+/// one CU), reads `count` once, and loops over `count` jobs in strides of 64.
+const FAST_BODY: &str = r#"
+[RootSignature(RS)]
+[numthreads(64, 1, 1)]
+void main(uint gi : SV_GroupIndex) {
+    uint count = jobs.Load(0);
+    for (uint idx = gi; idx < count; idx += 64u) {
+        uint4 job = jobs.Load4(16 + idx * 16);
+        uint kind = (job.x >> 4) & 15;
+        uint words = min((job.x >> 8) & 15, 5);
+        uint record[5] = {0, 0, 0, 0, 0};
+        for (uint w = 0; w < words; w++) {
+            record[w] = load(job.x & 15, job.y + w * 4);
+        }
+        uint cost = 0;
+        uint asked = 0;
+        bound(kind, record, cost, asked);
+        for (uint s = 0; s < words; s++) {
+            dst_args.Store(job.z + s * 4, record[s]);
+        }
+    }
+}
 "#;
 
 /// Groups of 64, each charging the budget with a compare and swap (after
@@ -594,18 +632,27 @@ pub(super) fn record_rec(
         D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
         D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
     );
-    let trans = transition(dst, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    // A buffer in `COMMON` implicitly promotes to `UNORDERED_ACCESS` on first
+    // GPU access in D3D12; skip the redundant `COMMON -> UAV` transition.
+    let need_trans = before != D3D12_RESOURCE_STATE_COMMON;
     // SAFETY: an open list; our root signature and pipeline; live buffers:
     // the sources and the table are read in the common state (promoted).
     unsafe {
         if join_first {
             if crate::list::enhanced() && rec.global(&crate::host::rec::uav_global_barrier()) {
-                rec.barriers(&[trans]);
+                if need_trans {
+                    rec.barriers(&[transition(dst, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+                }
+            } else if need_trans {
+                rec.barriers(&[uav_barrier(), transition(dst, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
             } else {
-                rec.barriers(&[uav_barrier(), trans]);
+                rec.barriers(&[uav_barrier()]);
             }
+        } else if need_trans {
+            let first = [uav_barrier(), transition(dst, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)];
+            rec.ResourceBarrier(&first);
         } else {
-            let first = [uav_barrier(), trans];
+            let first = [uav_barrier()];
             rec.ResourceBarrier(&first);
         }
         let s = rec.quiet();

@@ -11,6 +11,7 @@ mod last_run;
 mod overrides;
 mod pagefile;
 mod profile_dialog;
+mod shader_pack;
 mod support;
 mod window;
 
@@ -58,8 +59,6 @@ struct CacheCounts {
     shaders_fresh: bool,
     shaders_any: bool,
     shaders_count: usize,
-    used_total: usize,
-    used_missing: usize,
     known_total: usize,
     known_missing: usize,
 }
@@ -74,9 +73,9 @@ enum CacheHealth {
 
 impl CacheHealth {
     fn from_counts(c: CacheCounts) -> Self {
-        if !c.shaders_any && c.used_total == 0 && c.known_total == 0 {
+        if !c.shaders_any && c.known_total == 0 {
             Self::Cold
-        } else if !c.shaders_fresh || c.used_missing > 0 {
+        } else if !c.shaders_fresh || c.known_missing > 0 {
             Self::NeedsWork(c)
         } else {
             Self::Warm(c)
@@ -93,7 +92,7 @@ impl CacheHealth {
 
     fn needs_warm(self) -> bool {
         match self {
-            Self::NeedsWork(c) => c.used_missing > 0,
+            Self::NeedsWork(c) => c.known_missing > 0,
             Self::Checking | Self::Cold | Self::Warm(_) => false,
         }
     }
@@ -139,8 +138,6 @@ fn parse_cache_status(line: &str) -> Option<CacheHealth> {
             "shaders_fresh" => c.shaders_fresh = v == "1",
             "shaders_any" => c.shaders_any = v == "1",
             "shaders_count" => c.shaders_count = v.parse().unwrap_or(0),
-            "used_total" => c.used_total = v.parse().unwrap_or(0),
-            "used_missing" => c.used_missing = v.parse().unwrap_or(0),
             "known_total" => c.known_total = v.parse().unwrap_or(0),
             "known_missing" => c.known_missing = v.parse().unwrap_or(0),
             _ => {}
@@ -235,7 +232,7 @@ fn probe_cache_sync(c: &Choices) -> Result<CacheHealth> {
     let here = here();
     let dir = Path::new(&c.exe).parent().filter(|p| p.is_dir()).unwrap_or(&here);
     let home = home()?;
-    let env = job_env(Job::Warm, c, dir, &home, &here, 0)?;
+    let env = job_env(Job::WarmAll, c, dir, &home, &here, 0)?;
     let exe = std::env::current_exe()?;
     let mut cmd = Command::new(&exe);
     cmd.args(["warm", "--check"]);
@@ -260,7 +257,6 @@ fn probe_cache_sync(c: &Choices) -> Result<CacheHealth> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Job {
     Shaders,
-    Warm,
     WarmAll,
     Play,
 }
@@ -269,7 +265,6 @@ impl Job {
     fn name(self) -> &'static str {
         match self {
             Job::Shaders => "Translating shaders",
-            Job::Warm => "Warming the pipelines you have used",
             Job::WarmAll => "Warming every known pipeline",
             Job::Play => "The game",
         }
@@ -278,7 +273,6 @@ impl Job {
     fn arguments(self) -> &'static [&'static str] {
         match self {
             Job::Shaders => &["shaders"],
-            Job::Warm => &["warm", "--used"],
             Job::WarmAll => &["warm"],
             Job::Play => &["run"],
         }
@@ -1047,17 +1041,24 @@ mod tests {
         assert!(stale.needs_shaders() && stale.needs_warm());
 
         let warm = parse_cache_status(
-            "CACHE_STATUS shaders_fresh=1 shaders_any=1 shaders_count=15000 used_total=2100 used_missing=0 known_total=84000 known_missing=81900 fp=abc",
+            "CACHE_STATUS shaders_fresh=1 shaders_any=1 shaders_count=15000 used_total=2100 used_missing=0 known_total=84000 known_missing=0 fp=abc",
         )
         .unwrap();
         assert!(matches!(warm, CacheHealth::Warm(_)));
         assert!(!warm.needs_shaders() && !warm.needs_warm());
 
+        let partial = parse_cache_status(
+            "CACHE_STATUS shaders_fresh=1 shaders_any=1 shaders_count=15000 used_total=2100 used_missing=0 known_total=84000 known_missing=81900 fp=abc",
+        )
+        .unwrap();
+        assert!(matches!(partial, CacheHealth::NeedsWork(_)));
+        assert!(!partial.needs_shaders() && partial.needs_warm());
+
         let p = parse_progress("PROGRESS shaders 18 42 14200 12", Job::Shaders, 1, 2).unwrap();
         assert_eq!((p.step, p.steps, p.done, p.total), (1, 2, 18, 42));
         assert!(p.detail.contains("14,200") && p.detail.contains("18 / 42") && p.detail.contains("12s"));
 
-        let w = parse_progress("PROGRESS warm 1280 2000 420 860 75", Job::Warm, 2, 2).unwrap();
+        let w = parse_progress("PROGRESS warm 1280 2000 420 860 75", Job::WarmAll, 2, 2).unwrap();
         assert_eq!((w.done, w.total), (1280, 2000));
         assert!(w.detail.contains("1,280 / 2,000") && w.detail.contains("420 cached") && w.detail.contains("1m 15s"));
     }

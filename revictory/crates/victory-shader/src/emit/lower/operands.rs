@@ -1002,6 +1002,14 @@ impl<'a> Lower<'a> {
         if let Some(base) = self.wave_base() {
             return self.s.m.bin(e, Bin::Add, base, lane);
         }
+        if self
+            .s
+            .threads
+            .is_some_and(|t| t.iter().product::<u32>() <= self.s.wave_size.unwrap_or(32))
+        {
+            self.s.flags |= flags::WAVE_OPS;
+            return lane;
+        }
         let flat = self.s.op(e, "flattenedThreadIdInGroup.i32", Attr::ReadNone, i32t, 96, &[]);
         let first = self.s.op(e, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[flat]);
         let wave = self.s.wave_size.unwrap_or(32);
@@ -1034,6 +1042,7 @@ impl<'a> Lower<'a> {
         let mode = self.s.m.i32(meeting_mode());
         let void = self.s.t.void;
         self.s.op(block, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+        self.exchange_dirty = None;
     }
 
     /// `exchange`: each host wave gives `mine` (the same in all its lanes) for its half; both get
@@ -1057,7 +1066,11 @@ impl<'a> Lower<'a> {
             return (lo, hi);
         }
         // the pair of dwords of this thread's console wave: its half's, then both
-        let pair = self.exchange_pair(slot);
+        let bank = if self.exchange_banks { self.exchange_next } else { 0 };
+        if self.exchange_dirty == Some(bank) {
+            self.group_sync(at);
+        }
+        let pair = self.exchange_pair_bank(slot, bank);
         let cl = self.console_lane();
         let five = self.s.m.i32(5);
         let half = self.s.m.bin(at, Bin::LShr, cl, five);
@@ -1072,27 +1085,51 @@ impl<'a> Lower<'a> {
         let p1 = self.s.m.element(at, lds, k1);
         let lo = self.s.m.load(at, p0);
         let hi = self.s.m.load(at, p1);
-        // the slots are written again only after every thread read them
-        self.group_sync(at);
+        // With two banks (`exchange_banks`), the other bank handles the next exchange;
+        // barrier 1 of that next exchange ensures every thread finished reading `bank`
+        // before `bank` is ever written again.
+        if self.exchange_banks {
+            self.exchange_dirty = Some(bank);
+            self.exchange_next = bank ^ 2;
+        } else {
+            self.group_sync(at);
+        }
         (lo, hi)
     }
 
     /// The first of the two exchange dwords of this thread's console wave (made in the entry
-    /// block): a group of several console waves has a pair for each.
+    /// block): a group of several console waves has two (or four with two banks) for each.
     pub(super) fn exchange_pair(&mut self, slot: u32) -> V {
-        if let Some(v) = self.pair {
+        self.exchange_pair_bank(slot, 0)
+    }
+
+    pub(super) fn exchange_pair_bank(&mut self, slot: u32, bank: u32) -> V {
+        if bank != 0
+            && let Some(v) = self.pair_alt
+        {
             return v;
         }
-        let e = self.s.entry;
-        let thread = self.console_thread();
-        let six = self.s.m.i32(6);
-        let wave = self.s.m.bin(e, Bin::LShr, thread, six);
-        let one = self.s.m.i32(1);
-        let twice = self.s.m.bin(e, Bin::Shl, wave, one);
-        let base = self.s.m.i32(slot);
-        let v = self.s.m.bin(e, Bin::Add, base, twice);
-        self.pair = Some(v);
-        v
+        let base = if let Some(v) = self.pair {
+            v
+        } else {
+            let e = self.s.entry;
+            let thread = self.console_thread();
+            let six = self.s.m.i32(6);
+            let wave = self.s.m.bin(e, Bin::LShr, thread, six);
+            let shift = self.s.m.i32(if self.exchange_banks { 2 } else { 1 });
+            let scaled = self.s.m.bin(e, Bin::Shl, wave, shift);
+            let base = self.s.m.i32(slot);
+            let v = self.s.m.bin(e, Bin::Add, base, scaled);
+            self.pair = Some(v);
+            v
+        };
+        if bank == 0 {
+            return base;
+        }
+        let two = self.s.m.i32(2);
+        let alt = self.s.m.bin(self.s.entry, Bin::Add, base, two);
+        self.pair_alt = Some(alt);
+        alt
     }
 
     /// The console's decision of the branch closing IR block `b`, which the wave takes

@@ -239,11 +239,72 @@ pub fn count(dir: &Path) -> usize {
     n
 }
 
-/// The key of each pipeline known in `dir`, as the early list has it.
+/// Effective warm key and primary shader group hash for one `known-pipelines.bin`
+/// entry. Untouched pipelines keep their stored 32-hex-char key verbatim so
+/// existing `warm-done.txt` entries stay valid; pipelines that reference an
+/// active `shader-replace/` override fold the override's BLAKE3 digest into the
+/// key so `victory warm` and `--check` automatically detect and warm only the
+/// affected pipelines.
+fn entry_key_and_group(
+    e: &[u8],
+    replace_lookup: impl Fn(&str, &str) -> Option<[u8; 32]>,
+) -> (String, [u8; 32]) {
+    let base_bytes = e.get(..16).unwrap_or_default();
+    let mut best_hash = [0u8; 32];
+    let mut best_rank = 0u8;
+    let mut replaced: Vec<(u8, [u8; 32])> = Vec::new();
+    if let Some(mut rest) = e.get(16..)
+        && let Some((&count, after)) = rest.split_first()
+    {
+        rest = after;
+        for i in 0..count {
+            let Some((head, after)) = rest.split_first_chunk::<33>() else { break };
+            rest = after;
+            let stage_idx = head[0];
+            let rank = stage_group_rank(stage_idx);
+            if i == 0 || rank > best_rank {
+                best_rank = rank;
+                best_hash.copy_from_slice(&head[1..]);
+            }
+            if let Some(&stage) = STAGES.get(usize::from(stage_idx)) {
+                let mut short = String::with_capacity(16);
+                for b in &head[1..9] {
+                    use std::fmt::Write;
+                    let _ = write!(short, "{b:02x}");
+                }
+                if let Some(rep) = replace_lookup(&short, stage) {
+                    replaced.push((stage_idx, rep));
+                }
+            }
+        }
+    }
+    let key = if replaced.is_empty() {
+        base_bytes.iter().map(|b| format!("{b:02x}")).collect()
+    } else {
+        let mut h = blake3::Hasher::new();
+        h.update(base_bytes);
+        h.update(b"shader-replace");
+        for (stage_idx, rep) in replaced {
+            h.update(&[stage_idx]);
+            h.update(&rep);
+        }
+        h.finalize().to_hex()[..32].to_owned()
+    };
+    (key, best_hash)
+}
+
+/// The key of each pipeline known in `dir`, as the early list has it (with
+/// active `shader-replace/` digests folded into affected pipelines).
 pub fn keys(dir: &Path) -> Vec<String> {
+    let has_rep = crate::shader_replace::has_any();
     let mut all = Vec::new();
     walk_pipelines(dir, |_, e| {
-        all.push(e.get(..16).unwrap_or_default().iter().map(|b| format!("{b:02x}")).collect());
+        if !has_rep {
+            all.push(e.get(..16).unwrap_or_default().iter().map(|b| format!("{b:02x}")).collect());
+        } else {
+            let (key, _) = entry_key_and_group(e, |h, s| crate::shader_replace::key_digest(h, s).copied());
+            all.push(key);
+        }
     });
     all
 }
@@ -266,26 +327,14 @@ fn stage_group_rank(stage_idx: u8) -> u8 {
 
 /// Returns `(key_hex, primary_shader_hash)` for every pipeline known in `dir`.
 pub fn keys_with_groups(dir: &Path) -> Vec<(String, [u8; 32])> {
+    let has_rep = crate::shader_replace::has_any();
     let mut all = Vec::new();
     walk_pipelines(dir, |_, e| {
-        let key: String = e.get(..16).unwrap_or_default().iter().map(|b| format!("{b:02x}")).collect();
-        let mut best_hash = [0u8; 32];
-        let mut best_rank = 0u8;
-        if let Some(mut rest) = e.get(16..)
-            && let Some((&count, after)) = rest.split_first()
-        {
-            rest = after;
-            for i in 0..count {
-                let Some((head, after)) = rest.split_first_chunk::<33>() else { break };
-                rest = after;
-                let rank = stage_group_rank(head[0]);
-                if i == 0 || rank > best_rank {
-                    best_rank = rank;
-                    best_hash.copy_from_slice(&head[1..]);
-                }
-            }
+        if !has_rep {
+            all.push(entry_key_and_group(e, |_, _| None));
+        } else {
+            all.push(entry_key_and_group(e, |h, s| crate::shader_replace::key_digest(h, s).copied()));
         }
-        all.push((key, best_hash));
     });
     all
 }
@@ -1089,5 +1138,36 @@ mod tests {
                 k_bad_tag,
             ])
         );
+    }
+
+    #[test]
+    fn shader_replace_changes_only_affected_pipeline_keys() {
+        let mut entry = vec![0xabu8; 16];
+        entry.push(1); // 1 shader
+        entry.push(5); // compute
+        let mut sh = [0u8; 32];
+        sh[..8].copy_from_slice(&[0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde, 0xf0]);
+        entry.extend_from_slice(&sh);
+        entry.push(0); // no graphics state
+
+        let (plain_key, group) = entry_key_and_group(&entry, |_, _| None);
+        assert_eq!(plain_key, "ab".repeat(16));
+        assert_eq!(group, sh);
+
+        let (other_key, _) = entry_key_and_group(&entry, |h, s| {
+            (h == "0000000000000000" && s == "compute").then_some([1u8; 32])
+        });
+        assert_eq!(other_key, plain_key);
+
+        let (rep_v1, _) = entry_key_and_group(&entry, |h, s| {
+            (h == "123456789abcdef0" && s == "compute").then_some([1u8; 32])
+        });
+        let (rep_v2, _) = entry_key_and_group(&entry, |h, s| {
+            (h == "123456789abcdef0" && s == "compute").then_some([2u8; 32])
+        });
+        assert_ne!(rep_v1, plain_key);
+        assert_ne!(rep_v2, plain_key);
+        assert_ne!(rep_v1, rep_v2);
+        assert_eq!(rep_v1.len(), 32);
     }
 }

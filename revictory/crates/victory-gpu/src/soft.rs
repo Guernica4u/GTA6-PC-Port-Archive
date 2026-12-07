@@ -1398,6 +1398,14 @@ pub(crate) fn merge(
     (now, all)
 }
 
+/// Cumulative nanoseconds spent inside [`through`] when at least one soft
+/// page is present, for `prep breakdown per frame`.
+static SOFT_THROUGH_NS: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn through_ns() -> u64 {
+    SOFT_THROUGH_NS.swap(0, Ordering::Relaxed)
+}
+
 /// Copies between title memory `[at, at + len)` and host memory at `host`
 /// (`write`: into title memory): the pages the table shows through it, the
 /// others with `plain(at, host, len)`. Whether every byte was copied; `None`
@@ -1414,6 +1422,7 @@ pub(crate) fn through(
         return None;
     }
     let hooks = HOOKS.get()?;
+    let started = std::time::Instant::now();
     let mut ok = true;
     // A run of pages not the table's, copied in one go.
     let mut run: Option<usize> = None;
@@ -1473,6 +1482,7 @@ pub(crate) fn through(
     if let Some(from) = run {
         ok &= plain(from, host.wrapping_add(from - at), end - from);
     }
+    SOFT_THROUGH_NS.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
     Some(ok)
 }
 

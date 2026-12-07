@@ -160,10 +160,17 @@ pub(super) const CATALOG: &[OverrideSpec] = &[
         hints: &["nort", "default"],
     },
     OverrideSpec {
+        key: "VICTORY_HW_RT",
+        default: "1",
+        category: "Graphics & Lighting",
+        desc: "Enable hardware DXR 1.1 ray tracing (native BLAS/TLAS + lifted RayQuery).",
+        hints: &["0", "1"],
+    },
+    OverrideSpec {
         key: "VICTORY_BVH_BUILDER",
         default: "1",
         category: "Graphics & Lighting",
-        desc: "Enable ray-tracing BVH builder and traced indirect lighting.",
+        desc: "Enable software ray-tracing BVH builder (fallback when VICTORY_HW_RT=0).",
         hints: &["0", "1"],
     },
     // --- Performance & GPU ---

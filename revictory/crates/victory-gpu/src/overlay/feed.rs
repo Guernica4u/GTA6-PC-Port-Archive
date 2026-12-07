@@ -1428,6 +1428,22 @@ pub(crate) fn vehicle_telemetry() -> VehicleTelemetry {
     VEHICLE_TELEMETRY.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
+/// Whether the title is currently on its initial `boot_flow` starting screen
+/// (`ACCOUNT PICKER (Y) / PLAYER (A)`), where the centered ReVIctory welcome
+/// logo is drawn.
+static BOOT_SCREEN_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// Updates whether the title is on its initial starting screen.
+pub fn set_boot_screen_active(active: bool) {
+    BOOT_SCREEN_ACTIVE.store(active, Relaxed);
+}
+
+/// Fast lock-free check for whether the centered welcome logo should show.
+#[inline]
+pub(crate) fn boot_screen_active() -> bool {
+    BOOT_SCREEN_ACTIVE.load(Relaxed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

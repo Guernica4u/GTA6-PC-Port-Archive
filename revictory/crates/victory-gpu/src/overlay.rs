@@ -48,6 +48,25 @@ pub(crate) fn achievement_shown() -> bool {
     enabled() && crate::achieve::toast_active()
 }
 
+/// Whether the centered starting-screen ReVIctory welcome logo is enabled
+/// (`VICTORY_BOOT_LOGO`, on unless `0` / `off` / `false`).
+pub(crate) fn boot_logo_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("VICTORY_BOOT_LOGO").is_none_or(|v| {
+            !matches!(
+                v.to_string_lossy().trim().to_ascii_lowercase().as_str(),
+                "0" | "off" | "false"
+            )
+        })
+    })
+}
+
+/// Whether the centered starting-screen welcome logo should be drawn this frame.
+pub(crate) fn boot_logo_shown() -> bool {
+    enabled() && boot_logo_enabled() && feed::boot_screen_active()
+}
+
 /// The overlay's settings kept from run to run: `key=value` lines in
 /// `%LOCALAPPDATA%\revictory\overlay.txt`.
 fn settings_file() -> Option<std::path::PathBuf> {
