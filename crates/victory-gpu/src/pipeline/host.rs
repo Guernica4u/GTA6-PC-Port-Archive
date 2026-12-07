@@ -1757,6 +1757,694 @@ mod tests {
         );
     }
 
+
+    #[test]
+    fn dr19_sample_mask_actual_coverage_oracle() {
+        dr19_mask_oracle(false);
+    }
+
+    #[test]
+    fn dr19_sample_mask_actual_coverage_oracle_depth() {
+        dr19_mask_oracle(true);
+    }
+
+    fn dr19_mask_oracle(depth_on:bool) {
+        let host=host().expect("WARP host");
+        let device=&host.device;
+        let dxc=dxc().expect("Windows SDK dxc");
+        let dir=tempfile::tempdir().unwrap();
+        let vs=compile(&dxc,dir.path(),VS,"vs_6_6");
+        let plain_ps=compile(&dxc,dir.path(),PS,"ps_6_6");
+        let ps=compile(&dxc,dir.path(),r#"
+cbuffer Mask : register(b0) { uint mask; }
+float4 main(float4 pos : SV_Position) : SV_Target {
+    uint2 xy = (uint2)pos.xy & 1;
+    if ((mask & (1u << (xy.x + 2 * xy.y))) == 0) discard;
+    return 1.0;
+}
+"#,"ps_6_6");
+        let mut g=GraphicsState::default();
+        g.depth.DepthEnable=depth_on.into();
+        if depth_on {
+            g.depth_format=DXGI_FORMAT_D32_FLOAT;
+            g.depth.DepthFunc=D3D12_COMPARISON_FUNC_LESS;
+            g.depth.DepthWriteMask=D3D12_DEPTH_WRITE_MASK_ALL;
+        }
+        g.rasterizer.CullMode=D3D12_CULL_MODE_NONE;
+        g.targets.NumRenderTargets=1;
+        g.targets.RTFormats[0]=DXGI_FORMAT_R8G8B8A8_UNORM;
+        g.topology=D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        let stage = |stage, hw_stage, dxil, user_data| Arc::new(Shader {
+            stage, hash: format!("dr19-mask-{stage}"), material_fields: None,
+            container: format!("dr19-mask-{stage}-{depth_on}").into_bytes(), ambient: None, probe: None, bake: false,
+            translated: std::sync::OnceLock::from(Some(Translated {
+                host: victory_shader::emit::HostShader {
+                    stage:hw_stage, dxil, user_data, samplers:Vec::new(),static_samplers:Vec::new(),
+                    root_cbvs:Vec::new(),root_srvs:Vec::new(),root_uavs:Vec::new(),
+                    root_indexed_views:Vec::new(),half_views:Vec::new()
+                },threads:None,used:Vec::new(),tables:crate::draw::TablePlan::new(&[],&[]),
+                stores:false,stores_by_address:false
+            }))
+        });
+        let masked = stage("pixel", victory_shader::HwStage::Ps, ps, vec![victory_shader::emit::UserData {
+            index:0,slot:0,root:victory_shader::RootType::Other(victory_shader::emit::USER_PIXEL_MASK),dword:0
+        }]);
+        let plain = stage("pixel", victory_shader::HwStage::Ps, plain_ps, Vec::new());
+        crate::pipeline::dr19_register_test_coverage(&plain,masked);
+        let shaders = [
+            stage("vertex", victory_shader::HwStage::Vs, vs, Vec::new()),
+            plain,
+        ];
+        let pipeline = HostPipeline::new(&shaders,Some(&g)).expect("actual plain PSO");
+        let mut color:Option<ID3D12Resource>=None;
+        let mut readback:Option<ID3D12Resource>=None;
+        unsafe {
+            device.CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES{Type:D3D12_HEAP_TYPE_DEFAULT,..Default::default()},
+                D3D12_HEAP_FLAG_NONE,&D3D12_RESOURCE_DESC {
+                    Dimension:D3D12_RESOURCE_DIMENSION_TEXTURE2D,Width:4,Height:4,DepthOrArraySize:1,
+                    MipLevels:1,Format:DXGI_FORMAT_R8G8B8A8_UNORM,SampleDesc:g.samples,
+                    Flags:D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,..Default::default()
+                },D3D12_RESOURCE_STATE_RENDER_TARGET,None,&mut color).unwrap();
+            device.CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES{Type:D3D12_HEAP_TYPE_READBACK,..Default::default()},
+                D3D12_HEAP_FLAG_NONE,&D3D12_RESOURCE_DESC{
+                    Dimension:D3D12_RESOURCE_DIMENSION_BUFFER,Width:1024,Height:1,DepthOrArraySize:1,
+                    MipLevels:1,SampleDesc:g.samples,Layout:D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                    ..Default::default()
+                },D3D12_RESOURCE_STATE_COPY_DEST,None,&mut readback).unwrap();
+        }
+        let color=color.unwrap();
+        let readback=readback.unwrap();
+        let depth=depth_on.then(|| {
+            let mut resource:Option<ID3D12Resource>=None;
+            unsafe {
+                device.CreateCommittedResource(
+                    &D3D12_HEAP_PROPERTIES{Type:D3D12_HEAP_TYPE_DEFAULT,..Default::default()},
+                    D3D12_HEAP_FLAG_NONE,&D3D12_RESOURCE_DESC {
+                        Dimension:D3D12_RESOURCE_DIMENSION_TEXTURE2D,Width:4,Height:4,DepthOrArraySize:1,
+                        MipLevels:1,Format:DXGI_FORMAT_D32_FLOAT,SampleDesc:g.samples,
+                        Flags:D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,..Default::default()
+                    },D3D12_RESOURCE_STATE_DEPTH_WRITE,None,&mut resource).unwrap();
+            }
+            resource.unwrap()
+        });
+        let dsv=depth.as_ref().map(|r|host.dsv(r,None));
+        crate::pipeline::dr19_with_test_graphics(pipeline,g,|pipeline| {
+            // The all-on control must execute correctly before testing the
+            // missing slot. Then exercise complementary masks, empty, and
+            // every single-sample 2x2 pattern, not just a popcount.
+            for bits in [15u32,5,10,0,1,2,4,8,3,6,9,12,7,11,13,14] {
+                let mask=(0..4).fold(0u64,|m,i|m|(u64::from((bits>>i)&1)<<(16*i)));
+                let rtv=host.rtv(Some(&color),None);
+                let draw = |mask:u64,clear_depth:bool,count:u32,legacy:bool| {
+                crate::list::dr19_record_mask_probe_count(pipeline,mask,count,legacy,|list,state| {
+                    let vp=D3D12_VIEWPORT{TopLeftX:0.0,TopLeftY:0.0,Width:4.0,Height:4.0,MinDepth:0.0,MaxDepth:1.0};
+                    let rect=windows::Win32::Foundation::RECT{left:0,top:0,right:4,bottom:4};
+                    state.set_topology(list,4);
+                    state.set_viewports(list,&[vp]);
+                    state.set_scissors(list,&[rect]);
+                    unsafe {
+                        list.list.ClearRenderTargetView(rtv,&[0.0;4],None);
+                        if clear_depth && let Some(dsv)=dsv {
+                            list.list.ClearDepthStencilView(dsv,D3D12_CLEAR_FLAG_DEPTH,1.0,0,None);
+                        }
+                        list.list.OMSetRenderTargets(1,Some(&rtv),false,dsv.as_ref().map(std::ptr::from_ref));
+                    }
+                },|list| {
+                    unsafe {
+                        list.list.ResourceBarrier(&[crate::host::transition(&color,
+                            D3D12_RESOURCE_STATE_RENDER_TARGET,D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                        let dst=D3D12_TEXTURE_COPY_LOCATION{
+                            pResource:std::mem::transmute_copy(&readback),
+                            Type:D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                            Anonymous:D3D12_TEXTURE_COPY_LOCATION_0{PlacedFootprint:D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                                Offset:0,Footprint:D3D12_SUBRESOURCE_FOOTPRINT{Format:DXGI_FORMAT_R8G8B8A8_UNORM,
+                                    Width:4,Height:4,Depth:1,RowPitch:256}
+                            }}
+                        };
+                        let src=D3D12_TEXTURE_COPY_LOCATION{
+                            pResource:std::mem::transmute_copy(&color),Type:D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                            Anonymous:D3D12_TEXTURE_COPY_LOCATION_0{SubresourceIndex:0}
+                        };
+                        list.list.CopyTextureRegion(&dst,0,0,0,&src,None);
+                        list.list.ResourceBarrier(&[crate::host::transition(&color,
+                            D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_RENDER_TARGET)]);
+                    }
+                    list.close();
+                    host.execute(&[list]);
+                });
+                let mut ptr=std::ptr::null_mut();
+                let actual:[u32;16]=unsafe {
+                    device.GetDeviceRemovedReason().unwrap();
+                    readback.Map(0,None,Some(&mut ptr)).unwrap();
+                    let pixels=std::array::from_fn(|i|ptr.cast::<u32>().add((i/4)*64+i%4).read_volatile());
+                    readback.Unmap(0,None);
+                    pixels
+                };
+                actual
+                };
+                let actual=draw(mask,true,1,false);
+                let expected:[u32;16]=std::array::from_fn(|i| {
+                    let lane=(i%2)+2*((i/4)%2);
+                    if bits&(1<<lane)!=0 {u32::MAX}else{0}
+                });
+                println!("DR19_SAMPLE_MASK_EXECUTED bits={bits:#x} covered={} expected={}",
+                    actual.iter().filter(|&&v|v==u32::MAX).count(),expected.iter().filter(|&&v|v==u32::MAX).count());
+                assert_eq!(actual,expected,"sample-mask coverage mismatch bits={bits:#x}");
+                if depth_on {
+                    // Same depth and strict LESS: only samples that the
+                    // masked draw did not write can pass the second draw.
+                    let complement=expected.map(|p|!p);
+                    assert_eq!(draw(u64::MAX,false,1,false),complement,"masked depth writes bits={bits:#x}");
+                    println!("DR19_MASK_DEPTH_EXACT bits={bits:#x}");
+                }
+                let ordinary = crate::pipeline::host_pipeline_for_draw(pipeline,&Bound::default()).unwrap();
+                let selected = crate::pipeline::host_pipeline_for_draw_mask(pipeline,&Bound::default(),mask).unwrap();
+                assert_eq!(std::ptr::eq(ordinary,selected),bits==15);
+                assert_eq!(selected.stages[1].translated().host.user_data.iter().any(|u|
+                    u.root==victory_shader::RootType::Other(victory_shader::emit::USER_PIXEL_MASK)),bits!=15);
+                let full = crate::pipeline::host_pipeline_for_draw_mask(pipeline,&Bound::default(),u64::MAX).unwrap();
+                assert!(std::ptr::eq(ordinary,full));
+                if !depth_on && bits==15 {
+                    // Same actual title regular-list recording, WARP execution
+                    // and readback. No mask-dependent shader in either arm.
+                    use std::time::Instant;
+                    let mut failures = Vec::new();
+                    for (kind,mask) in [("unmasked",u64::MAX),("effective_all",0x0001_0001_0001_0001)] {
+                        let measure=|legacy| {
+                            let began=Instant::now();
+                            let actual=draw(mask,true,512,legacy);
+                            let elapsed=began.elapsed().as_nanos();
+                            assert_eq!(actual,[u32::MAX;16]);
+                            elapsed
+                        };
+                        for baseline in [true,false] {measure(baseline);}
+                        let mut deltas=Vec::new();
+                        for pair in 0..16 {
+                            let (baseline,candidate)=if pair%2==0 {
+                                (measure(true),measure(false))
+                            } else {
+                                let candidate=measure(false);
+                                (measure(true),candidate)
+                            };
+                            deltas.push((candidate as f64/baseline as f64-1.0)*100.0);
+                            println!("DR20_MASK_UNAFFECTED_PAIR kind={kind} pair={pair} baseline_ns={baseline} candidate_ns={candidate}");
+                        }
+                        deltas.sort_by(f64::total_cmp);
+                        let median=(deltas[7]+deltas[8])/2.0;
+                        println!("DR20_MASK_UNAFFECTED_GATE kind={kind} paired_pct={median:+.6}");
+                        if median > 0.0 { failures.push((kind, median)); }
+                    }
+                    assert!(failures.is_empty(), "positive unaffected-path medians {failures:?}");
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn dr19_sample_mask_actual_coverage_oracle_msaa() {
+        dr19_mask_msaa_fixture(0xd,false,false);
+    }
+
+    #[test]
+    fn dr19_sample_mask_actual_coverage_oracle_msaa_nonuniform() {
+        // With only one static sample enabled at a time, a resolved pixel
+        // identifies that sample, not merely a popcount.
+        for sample in 0..4 {
+            dr19_mask_msaa_fixture(1<<sample,true,false);
+        }
+    }
+
+    #[test]
+    fn dr19_sample_mask_actual_coverage_oracle_msaa_static_equivalence() {
+        for sample in 0..4 {
+            dr19_mask_msaa_fixture(1<<sample,false,true);
+        }
+    }
+
+
+    #[test]
+    fn dr19_sample_mask_actual_coverage_oracle_native_replay() {
+        let host=host().expect("WARP host");
+        let device=&host.device;
+        let dxc=dxc().expect("Windows SDK dxc");
+        let dir=tempfile::tempdir().unwrap();
+        let vs=compile(&dxc,dir.path(),VS,"vs_6_6");
+        let ps=compile(&dxc,dir.path(),"float main() : SV_Target { return 1.0; }","ps_6_6");
+        let code=compile(&dxc,dir.path(),r#"
+cbuffer Mask : register(b0) { uint low; uint high; }
+float main(float4 pos : SV_Position, out uint coverage : SV_Coverage) : SV_Target {
+    uint2 xy=(uint2)pos.xy&1;
+    coverage=((xy.y!=0 ? high : low)>>(16*xy.x))&65535;
+    return 1.0;
+}
+"#,"ps_6_6");
+        let stage=|stage, hw_stage, dxil,user_data| Arc::new(Shader {
+            stage,hash:format!("dr19-native-mask-{stage}"),material_fields:None,
+            container:format!("dr19-native-mask-{stage}").into_bytes(),ambient:None,probe:None,bake:false,
+            translated:std::sync::OnceLock::from(Some(Translated {
+                host:victory_shader::emit::HostShader {
+                    stage:hw_stage,dxil,user_data,samplers:Vec::new(),static_samplers:Vec::new(),
+                    root_cbvs:Vec::new(),root_srvs:Vec::new(),root_uavs:Vec::new(),
+                    root_indexed_views:Vec::new(),half_views:Vec::new(),
+                },threads:None,used:Vec::new(),tables:crate::draw::TablePlan::new(&[],&[]),
+                stores:false,stores_by_address:false,
+            })),
+        });
+        let plain=stage("pixel",victory_shader::HwStage::Ps,ps,Vec::new());
+        let masked=stage("pixel",victory_shader::HwStage::Ps,code,(0..2).map(|dword|
+            victory_shader::emit::UserData {
+                index:dword,slot:0,root:victory_shader::RootType::Other(victory_shader::emit::USER_PIXEL_SAMPLES),dword
+            }).collect());
+        crate::pipeline::dr19_register_test_multisample(&plain,masked);
+        let shaders=vec![stage("vertex",victory_shader::HwStage::Vs,vs,Vec::new()),plain];
+        let target=crate::resource::dr19_test_render_target(DXGI_FORMAT_R32_FLOAT.0 as u32,4);
+        let color=crate::resource::host_resource(target).expect("actual title render target");
+        assert_eq!(unsafe{color.GetDesc()}.SampleDesc.Count,4);
+        let mut slot=[0u64;16];
+        let handle=slot.as_mut_ptr() as u64;
+        // A native MSAA view has the multisampled dimension, not a 2D
+        // view of mip zero. The test must use the actual title descriptor.
+        let view=[DXGI_FORMAT_R32_FLOAT.0 as u32,D3D12_RTV_DIMENSION_TEXTURE2DMS.0 as u32,0,0,0,0];
+        crate::descriptor::create_rtv(std::ptr::null(),target,&view,handle);
+        let make=|desc:&D3D12_RESOURCE_DESC,heap,state| {
+            let mut out:Option<ID3D12Resource>=None;
+            unsafe {device.CreateCommittedResource(&D3D12_HEAP_PROPERTIES{Type:heap,..Default::default()},
+                D3D12_HEAP_FLAG_NONE,desc,state,None,&mut out).unwrap();}
+            out.unwrap()
+        };
+        let single=DXGI_SAMPLE_DESC{Count:1,Quality:0};
+        let resolved=make(&D3D12_RESOURCE_DESC{
+            Dimension:D3D12_RESOURCE_DIMENSION_TEXTURE2D,Width:4,Height:4,DepthOrArraySize:1,
+            MipLevels:1,Format:DXGI_FORMAT_R32_FLOAT,SampleDesc:single,..Default::default()
+        },D3D12_HEAP_TYPE_DEFAULT,D3D12_RESOURCE_STATE_RESOLVE_DEST);
+        let readback=make(&D3D12_RESOURCE_DESC{
+            Dimension:D3D12_RESOURCE_DIMENSION_BUFFER,Width:1024,Height:1,DepthOrArraySize:1,
+            MipLevels:1,SampleDesc:single,Layout:D3D12_TEXTURE_LAYOUT_ROW_MAJOR,..Default::default()
+        },D3D12_HEAP_TYPE_READBACK,D3D12_RESOURCE_STATE_COPY_DEST);
+        crate::pipeline::dr19_with_test_native_graphics(shaders,|pipeline| {
+            for lanes in [[15,15,15,15],[0,0,0,0],[5,5,5,5],[1,2,4,8],[0,5,10,15],[15,15,15,15]] {
+                let mask=lanes.into_iter().enumerate().fold(0u64,|m,(i,l)|m|(u64::from(l as u32)<<(16*i)));
+                crate::list::dr19_record_native_mask_replay(pipeline,mask,handle,|list,state| {
+                    state.set_topology(list,4);
+                    state.set_viewports(list,&[D3D12_VIEWPORT{TopLeftX:0.0,TopLeftY:0.0,
+                        Width:4.0,Height:4.0,MinDepth:0.0,MaxDepth:1.0}]);
+                    state.set_scissors(list,&[windows::Win32::Foundation::RECT{left:0,top:0,right:4,bottom:4}]);
+                },|list| {
+                    unsafe {
+                        if let Some((_,before))=list.transition(target,D3D12_RESOURCE_STATE_RESOLVE_SOURCE.0 as u32) {
+                            list.list.ResourceBarrier(&[crate::host::transition(color,
+                                D3D12_RESOURCE_STATES(before as i32),D3D12_RESOURCE_STATE_RESOLVE_SOURCE)]);
+                        }
+                        list.list.ResolveSubresource(&resolved,0,color,0,DXGI_FORMAT_R32_FLOAT);
+                        list.list.ResourceBarrier(&[crate::host::transition(&resolved,
+                            D3D12_RESOURCE_STATE_RESOLVE_DEST,D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                        let dst=D3D12_TEXTURE_COPY_LOCATION{
+                            pResource:std::mem::transmute_copy(&readback),Type:D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                            Anonymous:D3D12_TEXTURE_COPY_LOCATION_0{PlacedFootprint:D3D12_PLACED_SUBRESOURCE_FOOTPRINT{
+                                Offset:0,Footprint:D3D12_SUBRESOURCE_FOOTPRINT{Format:DXGI_FORMAT_R32_FLOAT,
+                                    Width:4,Height:4,Depth:1,RowPitch:256}}}
+                        };
+                        let src=D3D12_TEXTURE_COPY_LOCATION{
+                            pResource:std::mem::transmute_copy(&resolved),Type:D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                            Anonymous:D3D12_TEXTURE_COPY_LOCATION_0{SubresourceIndex:0}
+                        };
+                        list.list.CopyTextureRegion(&dst,0,0,0,&src,None);
+                        list.list.ResourceBarrier(&[crate::host::transition(&resolved,
+                            D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_RESOLVE_DEST)]);
+                    }
+                    list.close();
+                    host.execute(&[list]);
+                });
+                let expected:[u32;16]=std::array::from_fn(|i|
+                    ((lanes[i%2+2*((i/4)%2)] as u32).count_ones() as f32/4.0).to_bits());
+                let mut ptr=std::ptr::null_mut();
+                let actual:[u32;16]=unsafe{
+                    device.GetDeviceRemovedReason().unwrap();
+                    readback.Map(0,None,Some(&mut ptr)).unwrap();
+                    let pixels=std::array::from_fn(|i|ptr.cast::<u32>().add((i/4)*64+i%4).read_volatile());
+                    readback.Unmap(0,None);
+                    pixels
+                };
+                assert_eq!(actual,expected,"native target/replay mask={mask:#x}");
+                println!("DR19_NATIVE_REPLAY_EXACT mask={mask:#x}");
+            }
+        });
+        crate::object::slot::<extern "system" fn(crate::object::This)->u32>(target,0x10)(target);
+    }
+
+    #[test]
+    fn dr19_sample_mask_actual_coverage_oracle_stencil_early_side_effects() {
+        let host=host().expect("WARP host");
+        let device=&host.device;
+        let dxc=dxc().expect("Windows SDK dxc");
+        let dir=tempfile::tempdir().unwrap();
+        let vs=compile(&dxc,dir.path(),VS,"vs_6_6");
+        let writer=compile(&dxc,dir.path(),r#"
+RWByteAddressBuffer counts : register(u0, space1);
+[earlydepthstencil]
+float main(uint sample_id : SV_SampleIndex) : SV_Target {
+    uint old;
+    counts.InterlockedAdd(sample_id*4,1,old);
+    return 0.0;
+}
+"#,"ps_6_6");
+        let reader=compile(&dxc,dir.path(),
+            "float main(uint sample_id : SV_SampleIndex) : SV_Target { return float(1u << sample_id); }","ps_6_6");
+        let stage=|stage,hw_stage,dxil,write:bool| Arc::new(Shader {
+            stage,hash:format!("dr19-stencil-{stage}-{write}"),material_fields:None,
+            container:format!("dr19-stencil-{stage}-{write}").into_bytes(),ambient:None,probe:None,bake:false,
+            translated:std::sync::OnceLock::from(Some(Translated {
+                host:victory_shader::emit::HostShader {
+                    stage:hw_stage,dxil,user_data:Vec::new(),samplers:Vec::new(),static_samplers:Vec::new(),
+                    root_cbvs:Vec::new(),root_srvs:Vec::new(),root_uavs:if write {vec![0]} else {Vec::new()},
+                    root_indexed_views:Vec::new(),half_views:Vec::new(),
+                },threads:None,used:Vec::new(),tables:crate::draw::TablePlan::new(&[],&[]),
+                stores:write,stores_by_address:false,
+            })),
+        });
+        let vs=stage("vertex",victory_shader::HwStage::Vs,vs,false);
+        let write_stages=[vs.clone(),stage("pixel",victory_shader::HwStage::Ps,writer,true)];
+        let read_stages=[vs,stage("pixel",victory_shader::HwStage::Ps,reader,false)];
+        let graphics=|write:bool| {
+            let mut g=GraphicsState::default();
+            g.depth.DepthEnable=write.into();
+            g.depth.DepthWriteMask=D3D12_DEPTH_WRITE_MASK_ZERO;
+            g.depth.DepthFunc=D3D12_COMPARISON_FUNC_LESS;
+            g.depth.StencilEnable=true.into();
+            g.depth.FrontFace=D3D12_DEPTH_STENCILOP_DESC {
+                StencilFailOp:D3D12_STENCIL_OP_KEEP,StencilDepthFailOp:D3D12_STENCIL_OP_KEEP,
+                StencilPassOp:if write {D3D12_STENCIL_OP_REPLACE} else {D3D12_STENCIL_OP_KEEP},
+                StencilFunc:if write {D3D12_COMPARISON_FUNC_ALWAYS} else {D3D12_COMPARISON_FUNC_EQUAL},
+            };
+            g.depth.BackFace=g.depth.FrontFace;
+            g.depth_format=DXGI_FORMAT_D24_UNORM_S8_UINT;
+            g.rasterizer.CullMode=D3D12_CULL_MODE_NONE;
+            g.rasterizer.MultisampleEnable=true.into();
+            g.targets.NumRenderTargets=1;
+            g.targets.RTFormats[0]=DXGI_FORMAT_R32_FLOAT;
+            g.samples=DXGI_SAMPLE_DESC{Count:4,Quality:0};
+            g.topology=D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+            g
+        };
+        let g=graphics(true);
+        let write=HostPipeline::new(&write_stages,Some(&g)).expect("early depth stencil writer");
+        let read=HostPipeline::new(&read_stages,Some(&graphics(false))).expect("stencil reader");
+        let make=|desc:&D3D12_RESOURCE_DESC,heap,state| {
+            let mut out:Option<ID3D12Resource>=None;
+            unsafe {device.CreateCommittedResource(&D3D12_HEAP_PROPERTIES{Type:heap,..Default::default()},
+                D3D12_HEAP_FLAG_NONE,desc,state,None,&mut out).unwrap();}
+            out.unwrap()
+        };
+        let tex=|format,samples,flags| D3D12_RESOURCE_DESC{
+            Dimension:D3D12_RESOURCE_DIMENSION_TEXTURE2D,Width:4,Height:4,DepthOrArraySize:1,
+            MipLevels:1,Format:format,SampleDesc:DXGI_SAMPLE_DESC{Count:samples,Quality:0},Flags:flags,
+            ..Default::default()
+        };
+        let color=make(&tex(DXGI_FORMAT_R32_FLOAT,4,D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET),
+            D3D12_HEAP_TYPE_DEFAULT,D3D12_RESOURCE_STATE_RENDER_TARGET);
+        let depth=make(&tex(DXGI_FORMAT_D24_UNORM_S8_UINT,4,D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL),
+            D3D12_HEAP_TYPE_DEFAULT,D3D12_RESOURCE_STATE_DEPTH_WRITE);
+        let resolved=make(&tex(DXGI_FORMAT_R32_FLOAT,1,D3D12_RESOURCE_FLAG_NONE),
+            D3D12_HEAP_TYPE_DEFAULT,D3D12_RESOURCE_STATE_RESOLVE_DEST);
+        let readback=make(&D3D12_RESOURCE_DESC{
+            Dimension:D3D12_RESOURCE_DIMENSION_BUFFER,Width:1024,Height:1,DepthOrArraySize:1,
+            MipLevels:1,SampleDesc:DXGI_SAMPLE_DESC{Count:1,Quality:0},
+            Layout:D3D12_TEXTURE_LAYOUT_ROW_MAJOR,..Default::default()
+        },D3D12_HEAP_TYPE_READBACK,D3D12_RESOURCE_STATE_COPY_DEST);
+        let (output,data)=host.shared_buffer(65536).expect("UAV counters");
+        let heap:ID3D12DescriptorHeap=unsafe {device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+            Type:D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,NumDescriptors:1,
+            Flags:D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,..Default::default()
+        }).unwrap()};
+        let gpu=unsafe{heap.GetGPUDescriptorHandleForHeapStart()};
+        unsafe {
+            device.CreateUnorderedAccessView(&output,None::<&ID3D12Resource>,Some(&D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format:DXGI_FORMAT_R32_TYPELESS,ViewDimension:D3D12_UAV_DIMENSION_BUFFER,
+                Anonymous:D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                    Buffer:D3D12_BUFFER_UAV{FirstElement:0,NumElements:16384,Flags:D3D12_BUFFER_UAV_FLAG_RAW,..Default::default()}
+                },
+            }),heap.GetCPUDescriptorHandleForHeapStart());
+        }
+        let rtv=host.rtv(Some(&color),None);
+        let dsv=host.dsv(&depth,None);
+        crate::pipeline::dr19_with_test_graphics(write,g,|pipeline| {
+            for depth_pass in [true,false] {
+                for case in 0u32..17 {
+                    // A nonuniform mask with stencil/early side effects is
+                    // outside exact coverage-shader admission. The old
+                    // original PSO must remain bit-exact for this case.
+                    let refused=case==16;
+                    let bits=if refused {15} else {case};
+                    let mask=if refused {0x0008_0004_0002_0001}
+                        else {u64::from(bits)*0x0001_0001_0001_0001};
+                    let p=crate::pipeline::host_pipeline_for_draw_mask(pipeline,&Bound::default(),mask).unwrap();
+                    if refused {
+                        assert!(std::ptr::eq(p,crate::pipeline::host_pipeline_for_draw(pipeline,&Bound::default()).unwrap()));
+                    }
+                    assert!(p.stages[1].translated().host.user_data.is_empty(),"uniform or original fallback must retain shader");
+                    let list=host.new_list().unwrap();
+                    unsafe {
+                        std::ptr::write_bytes(data.cast::<u32>(),0,4);
+                        list.list.ClearRenderTargetView(rtv,&[0.0;4],None);
+                        list.list.ClearDepthStencilView(dsv,D3D12_CLEAR_FLAG_DEPTH|D3D12_CLEAR_FLAG_STENCIL,
+                            if depth_pass {1.0} else {0.0},0,None);
+                        list.list.OMSetRenderTargets(1,Some(&rtv),false,Some(&dsv));
+                        list.list.OMSetStencilRef(7);
+                        list.list.RSSetViewports(&[D3D12_VIEWPORT{TopLeftX:0.0,TopLeftY:0.0,Width:4.0,Height:4.0,MinDepth:0.0,MaxDepth:1.0}]);
+                        list.list.RSSetScissorRects(&[windows::Win32::Foundation::RECT{left:0,top:0,right:4,bottom:4}]);
+                        list.list.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                        list.list.SetDescriptorHeaps(&[Some(heap.clone())]);
+                        list.list.SetGraphicsRootSignature(&p.root);
+                        list.list.SetPipelineState(&p.pso);
+                        list.list.SetGraphicsRootDescriptorTable(p.stages[1].root_uavs[0].1,gpu);
+                        list.list.DrawInstanced(3,1,0,0);
+                        list.list.ClearRenderTargetView(rtv,&[0.0;4],None);
+                        list.list.SetGraphicsRootSignature(&read.root);
+                        list.list.SetPipelineState(&read.pso);
+                        list.list.DrawInstanced(3,1,0,0);
+                        list.list.ResourceBarrier(&[crate::host::transition(&color,D3D12_RESOURCE_STATE_RENDER_TARGET,D3D12_RESOURCE_STATE_RESOLVE_SOURCE)]);
+                        list.list.ResolveSubresource(&resolved,0,&color,0,DXGI_FORMAT_R32_FLOAT);
+                        list.list.ResourceBarrier(&[crate::host::transition(&resolved,D3D12_RESOURCE_STATE_RESOLVE_DEST,D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                        let dst=D3D12_TEXTURE_COPY_LOCATION{
+                            pResource:std::mem::transmute_copy(&readback),Type:D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                            Anonymous:D3D12_TEXTURE_COPY_LOCATION_0{PlacedFootprint:D3D12_PLACED_SUBRESOURCE_FOOTPRINT{
+                                Offset:0,Footprint:D3D12_SUBRESOURCE_FOOTPRINT{Format:DXGI_FORMAT_R32_FLOAT,Width:4,Height:4,Depth:1,RowPitch:256}}}
+                        };
+                        let src=D3D12_TEXTURE_COPY_LOCATION{
+                            pResource:std::mem::transmute_copy(&resolved),Type:D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                            Anonymous:D3D12_TEXTURE_COPY_LOCATION_0{SubresourceIndex:0}
+                        };
+                        list.list.CopyTextureRegion(&dst,0,0,0,&src,None);
+                        list.list.ResourceBarrier(&[
+                            crate::host::transition(&resolved,D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_RESOLVE_DEST),
+                            crate::host::transition(&color,D3D12_RESOURCE_STATE_RESOLVE_SOURCE,D3D12_RESOURCE_STATE_RENDER_TARGET)
+                        ]);
+                    }
+                    list.close();
+                    host.execute(&[&list]);
+                    let effective=if depth_pass {bits} else {0};
+                    unsafe {
+                        device.GetDeviceRemovedReason().unwrap();
+                        let counts=std::slice::from_raw_parts(data.cast::<u32>(),4);
+                        let expected_counts:[u32;4]=std::array::from_fn(|i|if effective&(1<<i)!=0 {16}else{0});
+                        assert_eq!(counts,&expected_counts,"early depth/UAV bits={bits:#x} pass={depth_pass}");
+                        let mut ptr=std::ptr::null_mut();
+                        readback.Map(0,None,Some(&mut ptr)).unwrap();
+                        for i in 0..16 {
+                            let actual=ptr.cast::<u32>().add((i/4)*64+i%4).read_volatile();
+                            assert_eq!(actual,(effective as f32/4.0).to_bits(),"stencil bits={bits:#x} pass={depth_pass}");
+                        }
+                        readback.Unmap(0,None);
+                    }
+                    if refused {
+                        println!("DR20_MASK_STENCIL_NONUNIFORM_LEGACY_EXACT depth_pass={depth_pass}");
+                    } else {
+                        println!("DR19_MASK_STENCIL_EARLY_UAV_EXACT bits={bits:#x} depth_pass={depth_pass}");
+                    }
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn dr19_sample_mask_actual_coverage_oracle_legacy_fallback() {
+        dr20_mask_msaa_fixture(0xd,false,false,true);
+    }
+
+    fn dr19_mask_msaa_fixture(static_mask:u32,nonuniform:bool,vary_inactive:bool) {
+        dr20_mask_msaa_fixture(static_mask,nonuniform,vary_inactive,false);
+    }
+
+    fn dr20_mask_msaa_fixture(static_mask:u32,nonuniform:bool,vary_inactive:bool,fallback:bool) {
+        let host=host().expect("WARP host");
+        let device=&host.device;
+        let dxc=dxc().expect("Windows SDK dxc");
+        let dir=tempfile::tempdir().unwrap();
+        let vs=compile(&dxc,dir.path(),VS,"vs_6_6");
+        let ps=compile(&dxc,dir.path(),if nonuniform {
+            "float main() : SV_Target { return 1.0; }"
+        } else {
+            "float main(uint sample_id : SV_SampleIndex) : SV_Target { return float(1u << sample_id); }"
+        },"ps_6_6");
+        let stage=|stage, hw_stage, dxil,user_data| Arc::new(Shader {
+            stage,hash:format!("dr19-msaa-{stage}"),material_fields:None,
+            container:format!("dr19-msaa-{stage}-{static_mask}-{nonuniform}").into_bytes(),ambient:None,probe:None,bake:false,
+            translated:std::sync::OnceLock::from(Some(Translated {
+                host:victory_shader::emit::HostShader {
+                    stage:hw_stage,dxil,user_data,samplers:Vec::new(),
+                    static_samplers:Vec::new(),root_cbvs:Vec::new(),root_srvs:Vec::new(),root_uavs:Vec::new(),
+                    root_indexed_views:Vec::new(),half_views:Vec::new(),
+                },threads:None,used:Vec::new(),tables:crate::draw::TablePlan::new(&[],&[]),
+                stores:false,stores_by_address:false,
+            })),
+        });
+        let pixel=stage("pixel",victory_shader::HwStage::Ps,ps,Vec::new());
+        if nonuniform {
+            let code=compile(&dxc,dir.path(),r#"
+cbuffer Mask : register(b0) { uint low; uint high; }
+float main(float4 pos : SV_Position, out uint coverage : SV_Coverage) : SV_Target {
+    uint2 xy=(uint2)pos.xy&1;
+    coverage=((xy.y!=0 ? high : low)>>(16*xy.x))&65535;
+    return 1.0;
+}
+"#,"ps_6_6");
+            let masked=stage("pixel",victory_shader::HwStage::Ps,code,(0..2).map(|dword|
+                victory_shader::emit::UserData {
+                    index:dword,slot:0,root:victory_shader::RootType::Other(victory_shader::emit::USER_PIXEL_SAMPLES),dword
+                }).collect());
+            crate::pipeline::dr19_register_test_multisample(&pixel,masked);
+        }
+        let shaders=[stage("vertex",victory_shader::HwStage::Vs,vs,Vec::new()),pixel];
+        let mut g=GraphicsState::default();
+        g.depth.DepthEnable=false.into();
+        g.rasterizer.CullMode=D3D12_CULL_MODE_NONE;
+        g.rasterizer.MultisampleEnable=true.into();
+        g.targets.NumRenderTargets=1;
+        g.targets.RTFormats[0]=DXGI_FORMAT_R32_FLOAT;
+        g.samples=DXGI_SAMPLE_DESC{Count:4,Quality:0};
+        g.topology=D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        // Test the combination of title static and dynamic coverage masks.
+        g.sample_mask=static_mask;
+        let p=HostPipeline::new(&shaders,Some(&g)).expect("actual 4x MSAA PSO");
+        let make_texture=|samples,flags,state| {
+            let mut r:Option<ID3D12Resource>=None;
+            unsafe {
+                device.CreateCommittedResource(
+                    &D3D12_HEAP_PROPERTIES{Type:D3D12_HEAP_TYPE_DEFAULT,..Default::default()},
+                    D3D12_HEAP_FLAG_NONE,&D3D12_RESOURCE_DESC {
+                        Dimension:D3D12_RESOURCE_DIMENSION_TEXTURE2D,Width:4,Height:4,DepthOrArraySize:1,
+                        MipLevels:1,Format:DXGI_FORMAT_R32_FLOAT,SampleDesc:samples,Flags:flags,
+                        ..Default::default()
+                    },state,None,&mut r).unwrap();
+            }
+            r.unwrap()
+        };
+        let color=make_texture(g.samples,D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,D3D12_RESOURCE_STATE_RENDER_TARGET);
+        let one=DXGI_SAMPLE_DESC{Count:1,Quality:0};
+        let resolved=make_texture(one,D3D12_RESOURCE_FLAG_NONE,D3D12_RESOURCE_STATE_RESOLVE_DEST);
+        let mut readback:Option<ID3D12Resource>=None;
+        unsafe {
+            device.CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES{Type:D3D12_HEAP_TYPE_READBACK,..Default::default()},
+                D3D12_HEAP_FLAG_NONE,&D3D12_RESOURCE_DESC {
+                    Dimension:D3D12_RESOURCE_DIMENSION_BUFFER,Width:1024,Height:1,DepthOrArraySize:1,
+                    MipLevels:1,SampleDesc:one,Layout:D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                    ..Default::default()
+                },D3D12_RESOURCE_STATE_COPY_DEST,None,&mut readback).unwrap();
+        }
+        let readback=readback.unwrap();
+        crate::pipeline::dr19_with_test_graphics(p,g,|pipeline| {
+            let cases:Vec<u32>=if fallback {
+                // Refuse the exact zero-coverage variant before recording.
+                // The fallback must render identically to the original PSO,
+                // not pretend the rejected mask was implemented.
+                crate::pipeline::dr20_verify_coverage_fallback(pipeline,0);
+                vec![0,15,0]
+            } else {(0u32..16).chain([15,5,0,15]).collect()};
+            for bits in cases {
+                let lanes=if nonuniform {
+                    [bits,bits^15,((bits<<1)|(bits>>3))&15,bits^5]
+                } else if vary_inactive {
+                    [bits,bits^(15&!static_mask),bits^(5&!static_mask),bits^(10&!static_mask)]
+                } else {[bits;4]};
+                let mask=lanes.into_iter().enumerate().fold(0u64,|m,(i,l)|m|(u64::from(l)<<(16*i)));
+                let rtv=host.rtv(Some(&color),None);
+                crate::list::dr19_record_mask_probe(pipeline,mask,|list,state| {
+                    let vp=D3D12_VIEWPORT{TopLeftX:0.0,TopLeftY:0.0,Width:4.0,Height:4.0,MinDepth:0.0,MaxDepth:1.0};
+                    let rect=windows::Win32::Foundation::RECT{left:0,top:0,right:4,bottom:4};
+                    state.set_topology(list,4);
+                    state.set_viewports(list,&[vp]);
+                    state.set_scissors(list,&[rect]);
+                    unsafe {
+                        list.list.ClearRenderTargetView(rtv,&[0.0;4],None);
+                        list.list.OMSetRenderTargets(1,Some(&rtv),false,None);
+                    }
+                },|list| {
+                    unsafe {
+                        let moved=crate::host::transition;
+                        list.list.ResourceBarrier(&[moved(&color,D3D12_RESOURCE_STATE_RENDER_TARGET,D3D12_RESOURCE_STATE_RESOLVE_SOURCE)]);
+                        list.list.ResolveSubresource(&resolved,0,&color,0,DXGI_FORMAT_R32_FLOAT);
+                        list.list.ResourceBarrier(&[
+                            moved(&color,D3D12_RESOURCE_STATE_RESOLVE_SOURCE,D3D12_RESOURCE_STATE_RENDER_TARGET),
+                            moved(&resolved,D3D12_RESOURCE_STATE_RESOLVE_DEST,D3D12_RESOURCE_STATE_COPY_SOURCE),
+                        ]);
+                        let dst=D3D12_TEXTURE_COPY_LOCATION{
+                            pResource:std::mem::transmute_copy(&readback),
+                            Type:D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                            Anonymous:D3D12_TEXTURE_COPY_LOCATION_0{PlacedFootprint:D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                                Offset:0,Footprint:D3D12_SUBRESOURCE_FOOTPRINT{Format:DXGI_FORMAT_R32_FLOAT,
+                                    Width:4,Height:4,Depth:1,RowPitch:256}
+                            }}
+                        };
+                        let src=D3D12_TEXTURE_COPY_LOCATION{
+                            pResource:std::mem::transmute_copy(&resolved),
+                            Type:D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                            Anonymous:D3D12_TEXTURE_COPY_LOCATION_0{SubresourceIndex:0}
+                        };
+                        list.list.CopyTextureRegion(&dst,0,0,0,&src,None);
+                        list.list.ResourceBarrier(&[moved(&resolved,D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_RESOLVE_DEST)]);
+                    }
+                    list.close();
+                    host.execute(&[list]);
+                });
+                let expected:[u32;16]=std::array::from_fn(|i| {
+                    let lane=i%2+2*((i/4)%2);
+                    let covered=if fallback {static_mask} else {lanes[lane]&static_mask};
+                    (if nonuniform {covered.count_ones() as f32/4.0} else {covered as f32/4.0}).to_bits()
+                });
+                let mut ptr=std::ptr::null_mut();
+                let actual:[u32;16]=unsafe {
+                    device.GetDeviceRemovedReason().unwrap();
+                    readback.Map(0,None,Some(&mut ptr)).unwrap();
+                    let pixels=std::array::from_fn(|i|ptr.cast::<u32>().add((i/4)*64+i%4).read_volatile());
+                    readback.Unmap(0,None);
+                    pixels
+                };
+                assert_eq!(actual,expected,"MSAA coverage bits={bits:#x} static={static_mask:#x}");
+                let ordinary=crate::pipeline::host_pipeline_for_draw(pipeline,&Bound::default()).unwrap();
+                let selected=crate::pipeline::host_pipeline_for_draw_mask(pipeline,&Bound::default(),mask).unwrap();
+                if nonuniform {
+                    assert!(!std::ptr::eq(ordinary,selected));
+                    assert!(selected.stages[1].translated().host.user_data.iter().any(|u|
+                        u.root==victory_shader::RootType::Other(victory_shader::emit::USER_PIXEL_SAMPLES)));
+                } else {
+                    assert_eq!(std::ptr::eq(ordinary,selected),fallback || bits&static_mask==static_mask);
+                }
+                let full=crate::pipeline::host_pipeline_for_draw_mask(pipeline,&Bound::default(),u64::MAX).unwrap();
+                assert!(std::ptr::eq(ordinary,full));
+                if vary_inactive {
+                    // The sample-frequency shader must remain unmodified.
+                    assert!(selected.stages[1].translated().host.user_data.is_empty());
+                    assert!(std::ptr::eq(selected,crate::pipeline::host_pipeline_for_draw_mask(
+                        pipeline,&Bound::default(),u64::from(bits)*0x0001_0001_0001_0001).unwrap()));
+                }
+                println!("DR19_MASK_MSAA_EXACT bits={bits:#x} static={static_mask:#x} nonuniform={nonuniform} inactive_equivalence={vary_inactive}");
+            }
+        });
+    }
+
     fn element(format: DXGI_FORMAT, offset: u32) -> D3D12_INPUT_ELEMENT_DESC {
         D3D12_INPUT_ELEMENT_DESC {
             SemanticName: PCSTR(c"TEXCOORD".as_ptr().cast()),
