@@ -254,7 +254,32 @@ pub fn run(
         }
     }
     if fsr.is_none() {
-        victory_hle::modules::fidelityfx::without_upscaler();
+        // VICTORY_FSR_PC=1: the title's console FidelityFX served by the PC
+        // upscaler at the title's own output size, in the non-4K Series X run
+        // `resolution.rs` picks it for (it returns 7 there). With no profile
+        // asked for, this is the only PC upscaler a run can have.
+        if victory_loader::resolution::asked_pc_upscaler(matches!(console, Console::SeriesS)) {
+            let output = victory_loader::resolution::asked_output().unwrap_or((3840, 2160));
+            let dir = cfg.fidelityfx_dir.as_deref().context(
+                "VICTORY_FSR_PC=1 requires amd_fidelityfx_upscaler_dx12.dll. Set \
+                 VICTORY_FIDELITYFX_DIR or [paths].fidelityfx_dir to its folder.",
+            )?;
+            victory_hle::modules::fidelityfx::use_host_dir(dir)
+                .map_err(anyhow::Error::msg)
+                .with_context(|| {
+                    format!(
+                        "loading the PC FSR upscaler from {} (VICTORY_FSR_PC=1)",
+                        dir.display()
+                    )
+                })?;
+            tracing::info!(
+                folder = %dir.display(),
+                output = ?[output.0, output.1],
+                "PC FSR: the title's console FidelityFX served by the PC upscaler at the title's own output size"
+            );
+        } else {
+            victory_hle::modules::fidelityfx::without_upscaler();
+        }
     }
     let image = victory_loader::load(&prepared, fsr_cache.as_deref().unwrap_or(&images))?;
     // The program is mapped from the copy `load` wrote: the file's bytes

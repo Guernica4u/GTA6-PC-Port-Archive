@@ -1,6 +1,7 @@
-//! The title's output size, ultrawide aspect-ratio patch, and render scale
-//! (`VICTORY_OUTPUT`, `VICTORY_ULTRAWIDE`, `VICTORY_RENDER_SCALE`,
-//! `VICTORY_FFX_SCALE`, `VICTORY_UPSCALER`; each off without it): places in
+//! The title's output size, ultrawide aspect-ratio patch, render scale, and
+//! PC-upscaler picker (`VICTORY_OUTPUT`, `VICTORY_ULTRAWIDE`,
+//! `VICTORY_RENDER_SCALE`, `VICTORY_FFX_SCALE`, `VICTORY_UPSCALER`,
+//! `VICTORY_FSR_PC`; each off without it): places in
 //! the title's code/rodata changed at load, each compared byte for byte first
 //! and left alone, said so, if it differs (another build of the title).
 //!
@@ -187,6 +188,36 @@ pub fn asked_upscaler() -> Option<u32> {
         eprintln!("VIctory: VICTORY_UPSCALER={spec}: expected 6 (the title's own) or 7 (FidelityFX)");
     }
     kind
+}
+
+/// `VICTORY_FSR_PC=1` (off without it): the PC upscaler in place of the
+/// title's console FidelityFX at the title's own output size, in a Series X
+/// run whose `VICTORY_OUTPUT` size is not 3840x2160. Series S keeps its own
+/// path (`series_s`: it writes 1920x1080 itself) and a 4K output is
+/// unchanged; so is an explicit `VICTORY_UPSCALER=6` (7 is the same PC
+/// upscaler).
+pub fn asked_pc_upscaler(series_s: bool) -> bool {
+    pc_upscaler_at_native(
+        series_s,
+        asked_output(),
+        asked_upscaler(),
+        std::env::var("VICTORY_FSR_PC").ok().as_deref(),
+    )
+}
+
+/// [`asked_pc_upscaler`] from its inputs: `series_s`, the output size asked
+/// for (`VICTORY_OUTPUT`), `VICTORY_UPSCALER`'s kind, and `VICTORY_FSR_PC`'s
+/// value.
+pub fn pc_upscaler_at_native(
+    series_s: bool,
+    asked: Option<(u32, u32)>,
+    upscaler: Option<u32>,
+    value: Option<&str>,
+) -> bool {
+    value == Some("1")
+        && !series_s
+        && !matches!(upscaler, Some(6))
+        && asked.is_some_and(|(w, h)| (w, h) != (3840, 2160))
 }
 
 /// A place to change: its offset in the image and the bytes there
@@ -1136,6 +1167,12 @@ pub unsafe fn apply_asked(base: usize, size: usize, allow_upscaler_override: boo
         }
         if let Some(kind) = asked_upscaler() {
             asked.push((&PICKER, picker_code(kind), format!("returns {kind}")));
+        } else if asked_pc_upscaler(own_interface) {
+            asked.push((
+                &PICKER,
+                picker_code(7),
+                "returns 7 (the PC upscaler at the title's own output size)".to_owned(),
+            ));
         }
     }
     for (site, code, value) in asked {
@@ -1154,6 +1191,30 @@ pub unsafe fn apply_asked(base: usize, size: usize, allow_upscaler_override: boo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Series S keeps its path, a 4K output is unchanged, and only the
+    /// PC-upscaler-at-native case changes: a Series X run whose asked output
+    /// size is not 3840x2160, with `VICTORY_FSR_PC=1`.
+    #[test]
+    fn the_pc_upscaler_changes_only_a_series_x_run_off_the_4k_output() {
+        let pc = |series_s, asked| pc_upscaler_at_native(series_s, asked, None, Some("1"));
+        for size in [(1920, 1080), (2560, 1440), (1664, 936), (1280, 720), (5120, 2160)] {
+            assert!(pc(false, Some(size)), "{size:?}");
+        }
+        // Series S keeps its own path (it writes 1920x1080 itself).
+        assert!(!pc(true, Some((1920, 1080))));
+        // A 4K output, and one the title decides (stock 4K), are unchanged.
+        assert!(!pc(false, Some((3840, 2160))));
+        assert!(!pc(false, None));
+        // Off without `VICTORY_FSR_PC=1` exactly.
+        for off in [None, Some("0"), Some(""), Some("true"), Some("on")] {
+            assert!(!pc_upscaler_at_native(false, Some((1920, 1080)), None, off));
+        }
+        // An explicit VICTORY_UPSCALER=6 is the title's own: unchanged; 7 is
+        // the same PC upscaler this switch selects.
+        assert!(!pc_upscaler_at_native(false, Some((1920, 1080)), Some(6), Some("1")));
+        assert!(pc_upscaler_at_native(false, Some((1920, 1080)), Some(7), Some("1")));
+    }
 
     /// The two stores land on the title's root size, the block keeps its
     /// length, and the bytes replaced are the title's two stores to it.

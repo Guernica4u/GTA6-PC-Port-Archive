@@ -1,6 +1,7 @@
 //! `amd_fidelityfx_loader_xbox.dll`: AMD FidelityFX's API, served by the
 //! host's PC build of it on the host GPU when the user names a folder that
-//! holds one (`VICTORY_FIDELITYFX_DIR`) and selects a 4K FSR profile.
+//! holds one (`VICTORY_FIDELITYFX_DIR`) and selects a 4K FSR profile or
+//! `VICTORY_FSR_PC=1` (the PC upscaler at the title's own output size).
 //! Other profiles keep the title's own console DLLs. The PC DLL holds
 //! several upscaler versions; the context is made with the one
 //! `VICTORY_FSR_VERSION` asks for ([`FsrVersion`]: the newest FSR 3.1 by
