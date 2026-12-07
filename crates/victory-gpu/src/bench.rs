@@ -125,6 +125,8 @@ pub(crate) fn presented(memory: impl FnOnce() -> (u64, u64)) {
     let now = Instant::now();
     let route = bench::route();
     with(|r| {
+        #[cfg(victory_pgo_gen)]
+        maybe_reset_pgo_profile(r.started);
         if r.started.is_none() {
             if route.is_some() {
                 match bench::route_state() {
@@ -301,6 +303,47 @@ pub(crate) fn finish(shot: Option<ReadBack>) -> ! {
     flush_pgo_profile();
     tracing::info!(folder = %folder.display(), "benchmark: done, closing");
     std::process::exit(0);
+}
+
+#[cfg(victory_pgo_gen)]
+fn pgo_reset_after_s() -> Option<f64> {
+    static RESET_AFTER_S: std::sync::OnceLock<Option<f64>> = std::sync::OnceLock::new();
+    *RESET_AFTER_S.get_or_init(|| {
+        std::env::var("VICTORY_PGO_RESET_AFTER_S")
+            .ok()
+            .and_then(|s| s.trim().parse::<f64>().ok())
+            .filter(|v| v.is_finite() && *v > 0.0)
+    })
+}
+
+#[cfg(victory_pgo_gen)]
+fn maybe_reset_pgo_profile(started: Option<Instant>) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static RESET_DONE: AtomicBool = AtomicBool::new(false);
+    if RESET_DONE.load(Ordering::Relaxed) {
+        return;
+    }
+    let (Some(reset_after_s), Some(started)) = (pgo_reset_after_s(), started) else {
+        return;
+    };
+    let elapsed_s = started.elapsed().as_secs_f64();
+    if elapsed_s >= reset_after_s && !RESET_DONE.swap(true, Ordering::AcqRel) {
+        unsafe extern "C" {
+            fn __llvm_profile_reset_counters();
+        }
+        // SAFETY: linked from `profiler_builtins` when built with
+        // `--cfg victory_pgo_gen -Cprofile-generate=...`. Resets PGO counters
+        // once per run after `VICTORY_PGO_RESET_AFTER_S` seconds anchored to
+        // `r.started` (route start when a route is active, excluding load time).
+        unsafe {
+            __llvm_profile_reset_counters();
+        }
+        tracing::info!(
+            elapsed_s,
+            reset_after_s,
+            "benchmark: reset LLVM PGO counters"
+        );
+    }
 }
 
 #[cfg(victory_pgo_gen)]

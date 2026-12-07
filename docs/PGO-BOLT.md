@@ -23,10 +23,19 @@ At the end of a benchmark run, `crates/victory-gpu/src/bench.rs` terminates with
 `std::process::exit(0)`. On `x86_64-pc-windows-msvc`, `ExitProcess` bypasses CRT
 `atexit` hooks, which otherwise drops LLVM's buffered `.profraw` counters.
 
-Passing `--cfg victory_pgo_gen` alongside `-Cprofile-generate=...` enables a
-single call to `__llvm_profile_write_file()` right before `std::process::exit(0)`
-and logs `benchmark: flushed LLVM PGO profile`. Without `--cfg victory_pgo_gen`,
-the hook is compiled out completely (zero instructions, zero runtime cost).
+Passing `--cfg victory_pgo_gen` alongside `-Cprofile-generate=...` enables two
+opt-in hooks in `crates/victory-gpu/src/bench.rs`:
+
+- **Exit flush**: calls `__llvm_profile_write_file()` right before
+  `std::process::exit(0)` and logs `benchmark: flushed LLVM PGO profile`.
+- **Disjoint-window counter reset (`VICTORY_PGO_RESET_AFTER_S`)**: when set to a
+  positive number of seconds, calls `__llvm_profile_reset_counters()` once after
+  that many seconds from benchmark/route start (`r.started`) and logs
+  `benchmark: reset LLVM PGO counters`. This lets you capture later windows of a
+  long route without double-counting the opening segment.
+
+Without `--cfg victory_pgo_gen`, both hooks are compiled out completely (zero
+instructions, zero runtime cost).
 
 ### Requirements
 
@@ -73,6 +82,20 @@ Use `tools/pgo-bolt.sh` (pass `--dry-run` to inspect commands before running):
      --profdata local/pgo/merged.profdata
    ```
 
+   **Multi-segment disjoint capture & weighted merge:** to combine multiple
+   routes or disjoint time windows (e.g. open-world drives plus the heavy later
+   segment of a mixed route) without double-counting early frames, capture the
+   later segment with `VICTORY_PGO_RESET_AFTER_S=<seconds>` (for example `90` s)
+   and merge with explicit weights via `llvm-profdata merge` (such as `1:1:2:2`):
+
+   ```sh
+   llvm-profdata merge -o local/pgo/merged.profdata \
+     --weighted-input=1,local/pgo/raw/route_a.profraw \
+     --weighted-input=1,local/pgo/raw/route_b.profraw \
+     --weighted-input=2,local/pgo/raw/window_early.profraw \
+     --weighted-input=2,local/pgo/raw/window_late_reset90.profraw
+   ```
+
 4. **Build the PGO-optimized binary**:
 
    ```sh
@@ -88,11 +111,11 @@ Use `tools/pgo-bolt.sh` (pass `--dry-run` to inspect commands before running):
 
 - `-Cllvm-args=-pgo-warn-missing-function` verifies profile consumption during
   `pgo-use`.
-- Expect a single benign CFG hash mismatch warning on
-  `victory_gpu::bench::finish` (because `flush_pgo_profile()` is compiled in
-  during `pgo-gen` and compiled out during `pgo-use`) and one benign
-  partial-ignore warning on `victory::main` (no-return `exit(0)` path). Zero
-  missing-function warnings confirms the profile matched the release build.
+- Expect benign CFG hash mismatch warnings on `victory_gpu::bench::finish` and
+  `victory_gpu::bench::presented` (because the `#[cfg(victory_pgo_gen)]` hooks
+  are compiled in during `pgo-gen` and compiled out during `pgo-use`) and one
+  benign partial-ignore warning on `victory::main` (no-return `exit(0)` path).
+  Zero missing-function warnings confirms the profile matched the release build.
 - Generated shader output is unaffected (`0 B` diff in `crates/victory-shader`).
 
 ## 2. Post-link `llvm-bolt` for Mesa RADV (`libvulkan_radeon.so`)
@@ -113,6 +136,19 @@ Use `tools/pgo-bolt.sh` (pass `--dry-run` to inspect commands before running):
    `PT_GNU_STACK` fails `dlopen` (`cannot enable executable stack as shared
    object requires`). Omitting `-use-gnu-stack` lets `llvm-bolt` allocate a new
    program header table while preserving `PT_GNU_STACK`.
+3. **Match the presentation mode between profile capture and target runs.**
+   Always capture PGO (`victory.exe`) and BOLT (`libvulkan_radeon.so`) profiles
+   in the same presentation mode you plan to ship. Capturing RADV BOLT LBR
+   profiles exclusively in Non-FG mode starved Direct Frame Generation
+   (`VICTORY_FIDELITYFX_FRAMEGEN_DIRECT=1`) present/wait paths
+   (`x11_manage_present_queue` share `-82%`, `vk_common_WaitSemaphores` `-53%`),
+   pushing them deeper into the hot text tail and regressing Direct FG indoor
+   base FPS by `-0.97` FPS until re-matched with a Direct-FG-captured BOLT
+   profile (`+0.97` indoor base / `+1.36` displayed Direct FG FPS recovery).
+   When combining multiple LBR captures across disjoint windows, convert each
+   recording with `perf2bolt --strict=false` and combine them with `merge-fdata`
+   (repeating entries or scaling weights, e.g. `1:1:2:2`) before running
+   `llvm-bolt`.
 
 ### Requirements
 
