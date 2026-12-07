@@ -67,8 +67,8 @@ pub(super) struct Extra {
     pub fps_history: Vec<f32>,
 }
 
-/// The share of what fits the room down that the box is at 100 % in the menu; a little more than
-/// 100 % takes it to all of that (about 115 %), less is smaller in proportion.
+/// The share of what fits the room down that the box with every part is at 100 % in the menu.
+/// Past about 115 % it grows while the parts that show still fit.
 const AT_100: f32 = 1.3 / 1.5;
 
 /// The box's width and the reference's height.
@@ -126,13 +126,13 @@ pub(super) fn full_extra(e: &Extra) -> Extra {
 /// The box painted for `s`, on a transparent picture the box's size: at the screen's scale, or
 /// smaller where it would not fit the screen's height.
 pub(super) fn paint(s: &Snapshot, e: &Extra, height: u32) -> Canvas {
-    // The tallest the box has been with every part shown, at the screen's own scale, since the
-    // screen last changed: the figures' rows come and go, and the size must not follow them (nor
-    // the parts that show). It only grows, and the box fits the room down at that height.
-    static TALLEST: std::sync::Mutex<(u32, f32, u64)> = std::sync::Mutex::new((0, 0.0, 0));
+    // At the screen's own scale, since the screen last changed: the tallest the box has been with
+    // every part shown (the size follows neither the figures' rows nor, up to what fits, the
+    // parts that show), and its height with the parts that show now (what a larger size fits by).
+    static TALLEST: std::sync::Mutex<(u32, f32, u64, f32)> = std::sync::Mutex::new((0, 0.0, 0, 0.0));
     let mut tallest = TALLEST.lock().unwrap_or_else(|e| e.into_inner());
     if tallest.0 != height {
-        *tallest = (height, 0.0, 0);
+        *tallest = (height, 0.0, 0, 0.0);
     }
     // The room down: the screen's height, less the margins; where the window is not 16:9 the
     // panel is drawn squeezed down as the picture is (`overlay::squeeze_of`), and that much
@@ -141,18 +141,19 @@ pub(super) fn paint(s: &Snapshot, e: &Extra, height: u32) -> Canvas {
     let (_, down) = super::super::squeeze_of(s.width, height);
     let most =
         (height as f32 - 2.0 * (14.0 * height as f32 / 941.0).ceil()) * 4096.0 / down.max(1) as f32;
-    // (Measured with a picture of its own, so only the first time, at a change of screen and
-    // with a longer list of pools than the room kept.)
-    let shape = e.pools.len().max(POOL_ROOM) as u64;
+    // (Measured with pictures of their own, so only the first time, at a change of screen or of
+    // the parts that show and with a longer list of pools than the room kept.)
+    let shape = (e.pools.len().max(POOL_ROOM) as u64) << 32 | u64::from(panels::hidden());
     if tallest.2 != shape {
-        let full = panels::with_all(|| paint_at(s, &full_extra(e), k));
-        tallest.1 = tallest.1.max(full.h as f32);
+        let full = full_extra(e);
+        tallest.1 = tallest.1.max(panels::with_all(|| paint_at(s, &full, k)).h as f32);
+        tallest.3 = paint_at(s, &full, k).h as f32;
         tallest.2 = shape;
     }
     // The most the box can be made larger than the screen's scale and still fit.
     let fits = most / tallest.1.max(1.0) * 0.99;
-    // A steady function of the menu's scale, whichever parts show.
-    let size = fits * (AT_100 * panels::scale()).min(1.0);
+    // A steady function of the menu's scale, as long as what shows fits.
+    let size = (fits * AT_100 * panels::scale()).min(most / tallest.3.max(1.0) * 0.99);
     paint_at(s, e, k * size)
 }
 

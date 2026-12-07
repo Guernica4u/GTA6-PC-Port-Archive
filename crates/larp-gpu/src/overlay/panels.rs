@@ -109,7 +109,7 @@ fn off(value: &str) -> bool {
     matches!(value.trim(), "0" | "off" | "false")
 }
 
-fn hidden() -> u32 {
+pub(crate) fn hidden() -> u32 {
     let h = HIDDEN.load(Ordering::Acquire);
     if h != UNREAD {
         return h;
