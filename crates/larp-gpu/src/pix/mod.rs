@@ -4,14 +4,12 @@
 //! launched under PIX with `WinPixGpuCapturer.dll` /
 //! `WinPixTimingCapturer.dll` loaded), or when `LARP_PIX_MARKERS` opts in,
 //! D3D12.X `SetMarker` / `BeginEvent` / `EndEvent` / `InsertGpuMarker`
-//! payloads (GDK `261000` `GXDK/gameKit/Include/Scarlett/d3d12_xs.h`:
-//! `ID3D12GraphicsCommandList` lines `18885`/`18891`/`18897`,
-//! `ID3D12XboxDmaCommandList` lines `20790`/`20796`/`20802`, and
-//! `ID3D12CommandQueue` lines `21553`/`21559`/`21565`) are decoded from GDK
-//! wire formats (`pixeventscommon.h` and `pix3_xbox.h`) into UTF-16LE strings
-//! and forwarded to host D3D12 (and/or logged under `tracing`). When disabled,
-//! [`enabled`] is a single atomic load in release builds (`tracing::enabled!`
-//! for `TRACE` is checked only with the `diagnostics` feature).
+//! payloads on `ID3D12GraphicsCommandList`, `ID3D12XboxDmaCommandList`, and
+//! `ID3D12CommandQueue` are decoded from the PIX3 binary wire format into
+//! UTF-16LE strings and forwarded to host D3D12 (and/or logged under
+//! `tracing`). When disabled, [`enabled`] is a single atomic load in release
+//! builds (`tracing::enabled!` for `TRACE` is checked only with the
+//! `diagnostics` feature).
 
 mod events;
 mod format;

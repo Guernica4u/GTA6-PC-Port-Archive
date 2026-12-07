@@ -1,17 +1,17 @@
 use super::format::format_pix_string;
 
-/// D3D12 / PIX metadata versions (`pix3_xbox.h` and `pix_win.h`).
+/// D3D12 / PIX metadata versions.
 pub(crate) const METADATA_UNICODE: u32 = 0; // PIX_EVENT_UNICODE_VERSION / D3D12_EVENT_METADATA
 pub(crate) const METADATA_ANSI: u32 = 1; // PIX_EVENT_ANSI_VERSION
 pub(crate) const METADATA_PIX3BLOB: u32 = 2; // WINPIX_EVENT_PIX3BLOB_VERSION
 pub(crate) const METADATA_PIX3BLOB_V2: u32 = 6_345_127; // WINPIX_EVENT_PIX3BLOB_V2
 
-/// `PIXEventType` wire opcodes (`pixeventscommon.h`).
+/// `PIXEventType` wire opcodes.
 pub(crate) const EVENT_END: u8 = 0x00;
 pub(crate) const EVENT_BEGIN: u8 = 0x01;
 pub(crate) const EVENT_MARKER: u8 = 0x02;
 
-/// `PIXEncodeEventInfo` bitfields (`pixeventscommon.h`).
+/// `PIXEncodeEventInfo` bitfields.
 const EVENT_SIZE_MASK: u64 = 0x7F; // bits 00..06 (size in QWORDs)
 const EVENT_TYPE_SHIFT: u32 = 7;
 const EVENT_TYPE_MASK: u64 = 0x1F; // bits 07..11
@@ -20,12 +20,12 @@ const EVENT_META_MASK: u64 = 0xFF; // bits 12..19
 const EVENT_TIMESTAMP_SHIFT: u32 = 20;
 const EVENT_TIMESTAMP_MASK: u64 = 0x0000_0FFF_FFFF_FFFF; // bits 20..63
 
-/// `PIX_EVENT_METADATA_*` flags (`pixeventscommon.h`).
+/// `PIX_EVENT_METADATA_*` flags.
 const META_ON_CONTEXT: u8 = 0x01;
 const META_STRING_IS_ANSI: u8 = 0x02;
 const META_HAS_COLOR: u8 = 0xF0;
 
-/// `PIXEncodeStringInfo` bitfields (`pixeventscommon.h`).
+/// `PIXEncodeStringInfo` bitfields.
 pub(super) const STRING_ALIGNMENT_SHIFT: u32 = 60;
 pub(super) const STRING_ALIGNMENT_MASK: u64 = 0x0F; // bits 60..63
 pub(super) const STRING_CHUNK_SIZE_SHIFT: u32 = 55;
@@ -45,7 +45,7 @@ pub(crate) enum EventKind {
     SetMarker,
 }
 
-/// Color encoded inside a PIX3 blob (`pixeventscommon.h`).
+/// Color encoded inside a PIX3 blob.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MarkerColor {
     None,
@@ -146,7 +146,7 @@ pub(crate) fn decode_marker(
     }
 }
 
-/// Decodes an Xbox `InsertGpuMarker(opcode, pData, Size)` payload (`pix3_xbox.h`, `pixevents.h`).
+/// Decodes an Xbox `InsertGpuMarker(opcode, pData, Size)` payload.
 ///
 /// The `opcode` (`PIXEventType`) determines [`DecodedMarker::kind`]; unknown
 /// opcodes return `None`.
@@ -187,8 +187,7 @@ pub(crate) fn decode_gpu_marker(opcode: u8, data: &[u8]) -> Option<DecodedMarker
     })
 }
 
-/// Heuristic to recognize a PIX3 GPU blob passed with `D3D12_EVENT_METADATA (0)`
-/// (`pixeventscommon.h` `PIXBeginGPUEventOnContext` / `PIXSetGPUMarkerOnContext`),
+/// Heuristic to recognize a PIX3 GPU blob passed with `D3D12_EVENT_METADATA (0)`,
 /// without misidentifying plain UTF-16LE strings.
 fn looks_like_pix3_gpu_blob(data: &[u8]) -> bool {
     if data.len() < 8 || !data.len().is_multiple_of(8) {
@@ -266,7 +265,7 @@ fn decode_plain_unicode_or_ascii(data: &[u8]) -> String {
     decode_plain_ansi(data)
 }
 
-/// Decodes a PIX3 binary event blob (`pixeventscommon.h`).
+/// Decodes a PIX3 binary event blob.
 pub(crate) fn decode_pix3_blob(data: &[u8]) -> Option<DecodedMarker> {
     let header = read_le_u64(data, 0)?;
     let event_size = (header & EVENT_SIZE_MASK) as usize;
@@ -317,8 +316,8 @@ pub(crate) fn decode_pix3_blob(data: &[u8]) -> Option<DecodedMarker> {
         }
     };
 
-    // Note: on Xbox (`PIX_XBOX` defined in `pixevents.h`), `PIX_EVENT_METADATA_ON_CONTEXT`
-    // is set in `event_meta` while `PIXCopyStringArgumentsWithContext` skips the context pointer.
+    // Note: on Xbox targets, `PIX_EVENT_METADATA_ON_CONTEXT`
+    // is set in `event_meta` while no context pointer precedes the format string.
     let _on_context = (event_meta & META_ON_CONTEXT) != 0;
     let fmt_is_ansi = (event_meta & META_STRING_IS_ANSI) != 0;
 
@@ -395,21 +394,13 @@ pub(super) fn read_blob_string(
 mod tests {
     use super::*;
 
-    /// Literal golden PIX3 V2 byte vectors derived directly from Microsoft GDK `261000`
-    /// headers without calling any test encoder helper:
-    /// - `C:\Program Files (x86)\Microsoft GDK\261000\GXDK\gameKit\Include\Scarlett\pix3_xbox.h:53-54`
-    ///   (`WINPIX_EVENT_PIX3BLOB_VERSION = 2`, `WINPIX_EVENT_PIX3BLOB_V2 = 6345127`,
-    ///   `D3D12_EVENT_METADATA = 0` at line 56).
-    /// - `C:\Program Files (x86)\Microsoft GDK\261000\GXDK\gameKit\Include\pixeventscommon.h:66-160`
-    ///   (`PIX_EVENT_METADATA_NONE = 0x0`, `PIX_EVENT_METADATA_ON_CONTEXT = 0x1`,
-    ///   `PIX_EVENT_METADATA_STRING_IS_ANSI = 0x2`, `PIX_EVENT_METADATA_HAS_COLOR = 0xF0`;
-    ///   `enum PIXEventType : UINT8` EndEvent=0x00, BeginEvent=0x01, SetMarker=0x02;
-    ///   `PIXEncodeEventInfo(ts, type, qwords, meta)` bit fields `[0..6]=qwords`,
-    ///   `[7..11]=type`, `[12..19]=metadata`, `[20..63]=ts`;
-    ///   `PIXEncodeIndexColor(c) = (c & 0x7) << 4`;
-    ///   `PIXEncodeStringInfo`: bits `[55..59]=sizeof(UINT64)=8`, bit `[54]=isANSI`).
+    /// Literal golden PIX3 V2 byte vectors verifying the documented wire bit
+    /// layouts (`WINPIX_EVENT_PIX3BLOB_VERSION = 2`,
+    /// `WINPIX_EVENT_PIX3BLOB_V2 = 6345127`, `D3D12_EVENT_METADATA = 0`,
+    /// `PIXEventType`, `PIXEncodeEventInfo`, `PIXEncodeStringInfo`) without
+    /// calling any test encoder helper.
     #[rustfmt::skip]
-    const GOLDEN_GDK_BEGIN_ANSI_V2: [u8; 72] = [
+    const GOLDEN_PIX3_BEGIN_ANSI_V2: [u8; 72] = [
         // QWORD 0: PIXEncodeEventInfo(ts=0x0123_4567_89AB, PIXEvent_BeginEvent=1, size=9, meta=0xF3)
         //   (0x0123_4567_89AB << 20) | (0xF3 << 12) | (0x01 << 7) | 0x09 = 0x1234_5678_9ABF_3089
         0x89, 0x30, 0xBF, 0x9A, 0x78, 0x56, 0x34, 0x12,
@@ -429,13 +420,11 @@ mod tests {
         0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x40,
     ];
 
-    /// Literal golden UTF-16LE GPU-context `PIXEvent_SetMarker` V2 image from GDK `261000`
-    /// (`C:\Program Files (x86)\Microsoft GDK\261000\GXDK\gameKit\Include\Scarlett\pix3_xbox.h:53-54`
-    /// and `C:\Program Files (x86)\Microsoft GDK\261000\GXDK\gameKit\Include\pixeventscommon.h:66-160`):
+    /// Literal golden UTF-16LE GPU-context `PIXEvent_SetMarker` V2 image:
     /// `timestamp = 0`, `PIXEvent_SetMarker = 2`, `size = 5` QWORDs,
-    /// `metadata = PIX_EVENT_METADATA_ON_CONTEXT (0x01) | PIXEncodeIndexColor(3) (0x30) = 0x31`.
+    /// `metadata = PIX_EVENT_METADATA_ON_CONTEXT (0x01) | IndexedColor(3) (0x30) = 0x31`.
     #[rustfmt::skip]
-    const GOLDEN_GDK_MARKER_UTF16_INDEXED: [u8; 40] = [
+    const GOLDEN_PIX3_MARKER_UTF16_INDEXED: [u8; 40] = [
         // QWORD 0: (0 << 20) | (0x31 << 12) | (0x02 << 7) | 0x05 = 0x0000_0000_0003_1105
         0x05, 0x11, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00,
         // QWORDs 1..=2: UTF-16LE format string L"Cue:%ls\0" (8 u16 units = 16 bytes)
@@ -447,22 +436,21 @@ mod tests {
         b'S', 0x00, b'u', 0x00, b'n', 0x00, 0x00, 0x00,
     ];
 
-    /// Literal golden `PIXEvent_EndEvent` V2 image from GDK `261000`
-    /// (`C:\Program Files (x86)\Microsoft GDK\261000\GXDK\gameKit\Include\pixeventscommon.h:66-160`):
+    /// Literal golden `PIXEvent_EndEvent` V2 image:
     /// `timestamp = 0x42`, `PIXEvent_EndEvent = 0`, `size = 1` QWORD, `metadata = 0`.
     #[rustfmt::skip]
-    const GOLDEN_GDK_END_V2: [u8; 8] = [
+    const GOLDEN_PIX3_END_V2: [u8; 8] = [
         // (0x42 << 20) | 0x01 = 0x0000_0000_0420_0001
         0x01, 0x00, 0x20, 0x04, 0x00, 0x00, 0x00, 0x00,
     ];
 
     /// Literal golden GPU-context `PIXEvent_EndEvent` (`timestamp = 0`, `size = 1`, `type = 0`).
     #[rustfmt::skip]
-    const GOLDEN_GDK_GPU_END_V2: [u8; 8] = [
+    const GOLDEN_PIX3_GPU_END_V2: [u8; 8] = [
         0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
     ];
 
-    /// Encodes a `PIXEncodeEventInfo` header matching `pixeventscommon.h`.
+    /// Encodes a `PIXEncodeEventInfo` header.
     fn encode_event_info(timestamp: u64, event_type: u8, event_size: u8, event_meta: u8) -> u64 {
         ((timestamp & EVENT_TIMESTAMP_MASK) << EVENT_TIMESTAMP_SHIFT)
             | ((u64::from(event_type) & EVENT_TYPE_MASK) << EVENT_TYPE_SHIFT)
@@ -470,7 +458,7 @@ mod tests {
             | (u64::from(event_size) & EVENT_SIZE_MASK)
     }
 
-    /// Encodes `PIXEncodeStringInfo` matching `pixeventscommon.h`.
+    /// Encodes `PIXEncodeStringInfo`.
     fn encode_string_info(is_ansi: bool, chunk_size: u8, alignment: u8) -> u64 {
         ((u64::from(alignment) & STRING_ALIGNMENT_MASK) << STRING_ALIGNMENT_SHIFT)
             | ((u64::from(chunk_size) & STRING_CHUNK_SIZE_MASK) << STRING_CHUNK_SIZE_SHIFT)
@@ -510,15 +498,14 @@ mod tests {
     }
 
     #[test]
-    fn gdk_261000_golden_pix3_v2_vectors_and_trailing_bytes_positive_control() {
-        // Constants match pix3_xbox.h:53-54 verbatim.
+    fn golden_pix3_v2_vectors_and_trailing_bytes_positive_control() {
         assert_eq!(METADATA_PIX3BLOB, 2);
         assert_eq!(METADATA_PIX3BLOB_V2, 6_345_127);
 
         let begin = decode_marker(
             EventKind::BeginEvent,
             METADATA_PIX3BLOB_V2,
-            &GOLDEN_GDK_BEGIN_ANSI_V2,
+            &GOLDEN_PIX3_BEGIN_ANSI_V2,
         )
         .unwrap();
         assert_eq!(begin.kind, EventKind::BeginEvent);
@@ -529,7 +516,7 @@ mod tests {
         let marker_v1 = decode_marker(
             EventKind::SetMarker,
             METADATA_PIX3BLOB,
-            &GOLDEN_GDK_MARKER_UTF16_INDEXED,
+            &GOLDEN_PIX3_MARKER_UTF16_INDEXED,
         )
         .unwrap();
         assert_eq!(marker_v1.kind, EventKind::SetMarker);
@@ -537,24 +524,24 @@ mod tests {
         assert_eq!(marker_v1.color, MarkerColor::Indexed(3));
         assert_eq!(marker_v1.timestamp, 0);
 
-        // Same GPU-context V2 blob passed via D3D12_EVENT_METADATA (0) (`pixeventscommon.h:582-585`).
+        // Same GPU-context V2 blob passed via D3D12_EVENT_METADATA (0).
         let marker_d3d12_meta0 = decode_marker(
             EventKind::SetMarker,
             METADATA_UNICODE,
-            &GOLDEN_GDK_MARKER_UTF16_INDEXED,
+            &GOLDEN_PIX3_MARKER_UTF16_INDEXED,
         )
         .unwrap();
         assert_eq!(marker_d3d12_meta0, marker_v1);
 
-        let end = decode_gpu_marker(EVENT_END, &GOLDEN_GDK_END_V2).unwrap();
+        let end = decode_gpu_marker(EVENT_END, &GOLDEN_PIX3_END_V2).unwrap();
         assert_eq!(end.kind, EventKind::EndEvent);
         assert!(end.name.is_empty());
         assert_eq!(end.timestamp, 0x42);
 
         // Positive control: valid PIX3 V2 blob followed by `PIXEventsBlockEndMarker`
-        // (`0x0000_0000_000F_FF80`, `pixeventscommon.h:95`) and arbitrary trailing bytes
-        // stops strictly at `eventSize` QWORDs and still decodes cleanly.
-        let mut with_trailing = GOLDEN_GDK_BEGIN_ANSI_V2.to_vec();
+        // (`0x0000_0000_000F_FF80`) and arbitrary trailing bytes stops strictly at
+        // `eventSize` QWORDs and still decodes cleanly.
+        let mut with_trailing = GOLDEN_PIX3_BEGIN_ANSI_V2.to_vec();
         with_trailing.extend_from_slice(&[0x80, 0xFF, 0x0F, 0x00, 0x00, 0x00, 0x00, 0x00]);
         with_trailing.extend_from_slice(&[0xFF, 0xDE, 0xAD, 0xBE, 0xEF, 0x13, 0x37]);
         assert_eq!(
@@ -576,10 +563,10 @@ mod tests {
             METADATA_UNICODE,
             999,
         ] {
-            let m = decode_marker(EventKind::SetMarker, meta, &GOLDEN_GDK_GPU_END_V2).unwrap();
+            let m = decode_marker(EventKind::SetMarker, meta, &GOLDEN_PIX3_GPU_END_V2).unwrap();
             assert_eq!(m.kind, EventKind::SetMarker, "meta={meta}");
         }
-        let gpu_set_with_end = decode_gpu_marker(EVENT_MARKER, &GOLDEN_GDK_END_V2).unwrap();
+        let gpu_set_with_end = decode_gpu_marker(EVENT_MARKER, &GOLDEN_PIX3_END_V2).unwrap();
         assert_eq!(gpu_set_with_end.kind, EventKind::SetMarker);
         assert_eq!(gpu_set_with_end.timestamp, 0x42);
 
@@ -593,7 +580,7 @@ mod tests {
             let m = decode_marker(
                 EventKind::BeginEvent,
                 meta,
-                &GOLDEN_GDK_MARKER_UTF16_INDEXED,
+                &GOLDEN_PIX3_MARKER_UTF16_INDEXED,
             )
             .unwrap();
             assert_eq!(m.kind, EventKind::BeginEvent, "meta={meta}");
@@ -601,21 +588,21 @@ mod tests {
             assert_eq!(m.color, MarkerColor::Indexed(3), "meta={meta}");
         }
         let gpu_begin_with_marker =
-            decode_gpu_marker(EVENT_BEGIN, &GOLDEN_GDK_MARKER_UTF16_INDEXED).unwrap();
+            decode_gpu_marker(EVENT_BEGIN, &GOLDEN_PIX3_MARKER_UTF16_INDEXED).unwrap();
         assert_eq!(gpu_begin_with_marker.kind, EventKind::BeginEvent);
         assert_eq!(gpu_begin_with_marker.name, "Cue:Sun");
 
         // Unknown GPU-marker opcodes -> None (even when payload is a valid PIX3 blob or text).
         for bad_opcode in [3u8, 4, 7, 0x7F, 0xFF] {
             assert_eq!(
-                decode_gpu_marker(bad_opcode, &GOLDEN_GDK_BEGIN_ANSI_V2),
+                decode_gpu_marker(bad_opcode, &GOLDEN_PIX3_BEGIN_ANSI_V2),
                 None
             );
             assert_eq!(
-                decode_gpu_marker(bad_opcode, &GOLDEN_GDK_MARKER_UTF16_INDEXED),
+                decode_gpu_marker(bad_opcode, &GOLDEN_PIX3_MARKER_UTF16_INDEXED),
                 None
             );
-            assert_eq!(decode_gpu_marker(bad_opcode, &GOLDEN_GDK_END_V2), None);
+            assert_eq!(decode_gpu_marker(bad_opcode, &GOLDEN_PIX3_END_V2), None);
             assert_eq!(decode_gpu_marker(bad_opcode, b"PlainLabel\0"), None);
             assert_eq!(decode_gpu_marker(bad_opcode, &[]), None);
         }
@@ -853,9 +840,9 @@ mod tests {
             assert!(decode_gpu_marker(7, &bytes).is_none());
 
             // Positive control every 32 iterations: arbitrary fuzzed trailing bytes
-            // appended after GOLDEN_GDK_MARKER_UTF16_INDEXED never corrupt decoding.
+            // appended after GOLDEN_PIX3_MARKER_UTF16_INDEXED never corrupt decoding.
             if iter % 32 == 0 {
-                let mut valid_plus_tail = GOLDEN_GDK_MARKER_UTF16_INDEXED.to_vec();
+                let mut valid_plus_tail = GOLDEN_PIX3_MARKER_UTF16_INDEXED.to_vec();
                 valid_plus_tail.extend_from_slice(&bytes);
                 let ok =
                     decode_marker(EventKind::SetMarker, METADATA_PIX3BLOB_V2, &valid_plus_tail)

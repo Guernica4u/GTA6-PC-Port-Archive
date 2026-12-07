@@ -1369,22 +1369,20 @@ const METHODS: [(usize, *const ()); 16] = [
     (32, signal2_x as *const ()),            // 0x100
 ];
 
-/// Newer titles' queues (`261000` `GXDK/gameKit/Include/Scarlett/d3d12_xs.h`
-/// `ID3D12CommandQueue`: `SetMarker` at line 21553, `BeginEvent` at 21559,
-/// `EndEvent` at 21565) have two more methods before `Signal` (line 21578),
-/// which moved from 0x70 to 0x80: slot 14 (0x70) = `InsertGpuMarker` (line
-/// 21568) and slot 15 (0x78) = `InsertTimingMarker` (line 21574), so every
-/// slot from 0x70 (`>= 14`) on is two later (the methods before it kept in
-/// place). Inferred from the title's calls: `Signal` 0x80 `(fence, value)`,
-/// timestamp frequency 0x90 (title+0x24841a6), suspend and resume 0xb8/0xc0,
-/// `PresentX` 0x100, the frame-token submission 0x118 `(count, lists, token,
-/// flags)` (title+0x24821dd).
+/// Newer titles' queues (`ID3D12CommandQueue`) have two more methods after
+/// `SetMarker` (11 / 0x58), `BeginEvent` (12 / 0x60), and `EndEvent`
+/// (13 / 0x68) and before `Signal`: slot 14 (0x70) = `InsertGpuMarker` and
+/// slot 15 (0x78) = `InsertTimingMarker`, so every slot from 0x70 (`>= 14`)
+/// on is two later (the methods before it kept in place). Inferred from the
+/// title's calls: `Signal` 0x80 `(fence, value)`, timestamp frequency 0x90
+/// (title+0x24841a6), suspend and resume 0xb8/0xc0, `PresentX` 0x100, the
+/// frame-token submission 0x118 `(count, lists, token, flags)`
+/// (title+0x24821dd).
 const fn newer_slot(slot: usize) -> usize {
     if slot >= 14 { slot + 2 } else { slot }
 }
 
-/// Methods only present in newer GDK command queue vtables
-/// (`261000` `GXDK/gameKit/Include/Scarlett/d3d12_xs.h` lines 21568/21574).
+/// Methods only present in newer title command queue vtables (`0x70`/`0x78`).
 const NEWER_METHODS: [(usize, *const ()); 2] = [
     (14, insert_gpu_marker as *const ()),
     (15, insert_timing_marker as *const ()),
@@ -1482,7 +1480,7 @@ mod tests {
     }
 
     #[test]
-    fn old_and_newer_queue_marker_slots_match_gdk() {
+    fn old_and_newer_queue_marker_slots_match_title_layout() {
         let older = queue_table(false);
         assert_eq!(older[11], set_marker as *const ());
         assert_eq!(older[12], begin_event as *const ());

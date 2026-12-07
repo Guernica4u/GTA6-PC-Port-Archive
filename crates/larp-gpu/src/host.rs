@@ -16276,14 +16276,47 @@ pub(crate) mod pix_test_support {
         vtbl: *const [*const (); VTBL_SLOTS],
         refs: AtomicU32,
         ops: Arc<Mutex<Vec<MockListPixOp>>>,
+        failures: Arc<Mutex<Vec<String>>>,
     }
 
-    fn decode_wide_arg(metadata: u32, data: *const c_void, size: u32) -> String {
-        assert_eq!(metadata, 0, "host list forwards UTF-16LE (metadata 0)");
-        assert!(!data.is_null() && size >= 2 && size.is_multiple_of(2));
+    pub(crate) struct MockListLog {
+        pub(crate) ops: Arc<Mutex<Vec<MockListPixOp>>>,
+        pub(crate) failures: Arc<Mutex<Vec<String>>>,
+    }
+
+    static UNEXPECTED_MOCK_CALLS: AtomicU32 = AtomicU32::new(0);
+
+    impl MockListLog {
+        pub(crate) fn assert_no_failures(&self) {
+            let failures = self.failures.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(
+                failures.is_empty(),
+                "mock D3D12 command list failures: {failures:?}"
+            );
+            assert_eq!(
+                UNEXPECTED_MOCK_CALLS.load(Ordering::Relaxed),
+                0,
+                "unexpected D3D12 command list vtable call in unit test"
+            );
+        }
+    }
+
+    fn decode_wide_arg(metadata: u32, data: *const c_void, size: u32) -> Result<String, String> {
+        if metadata != 0 {
+            return Err(format!(
+                "host list must forward UTF-16LE (metadata 0), got {metadata}"
+            ));
+        }
+        if data.is_null() || size < 2 || !size.is_multiple_of(2) {
+            return Err(format!(
+                "invalid wide marker buffer: is_null={}, size={size}",
+                data.is_null()
+            ));
+        }
+        // SAFETY: checked non-null and even `size >= 2` matching UTF-16LE buffer.
         let units = unsafe { std::slice::from_raw_parts(data.cast::<u16>(), (size / 2) as usize) };
         let end = units.iter().position(|&u| u == 0).unwrap_or(units.len());
-        String::from_utf16_lossy(&units[..end])
+        Ok(String::from_utf16_lossy(&units[..end]))
     }
 
     unsafe extern "system" fn mock_add_ref(this: *mut c_void) -> u32 {
@@ -16325,11 +16358,18 @@ pub(crate) mod pix_test_support {
         size: u32,
     ) {
         let obj = unsafe { &*this.cast::<MockD3D12List>() };
-        let text = decode_wide_arg(metadata, data, size);
-        obj.ops
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(MockListPixOp::SetMarker(text));
+        match decode_wide_arg(metadata, data, size) {
+            Ok(text) => obj
+                .ops
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(MockListPixOp::SetMarker(text)),
+            Err(err) => obj
+                .failures
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(format!("SetMarker: {err}")),
+        }
     }
 
     unsafe extern "system" fn mock_begin_event(
@@ -16339,11 +16379,18 @@ pub(crate) mod pix_test_support {
         size: u32,
     ) {
         let obj = unsafe { &*this.cast::<MockD3D12List>() };
-        let text = decode_wide_arg(metadata, data, size);
-        obj.ops
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(MockListPixOp::BeginEvent(text));
+        match decode_wide_arg(metadata, data, size) {
+            Ok(text) => obj
+                .ops
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(MockListPixOp::BeginEvent(text)),
+            Err(err) => obj
+                .failures
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(format!("BeginEvent: {err}")),
+        }
     }
 
     unsafe extern "system" fn mock_end_event(this: *mut c_void) {
@@ -16354,8 +16401,16 @@ pub(crate) mod pix_test_support {
             .push(MockListPixOp::EndEvent);
     }
 
-    unsafe extern "system" fn mock_unexpected() {
-        panic!("unexpected D3D12 command list vtable call in unit test");
+    unsafe extern "system" fn mock_unexpected(this: *mut c_void) -> usize {
+        UNEXPECTED_MOCK_CALLS.fetch_add(1, Ordering::Relaxed);
+        if !this.is_null() {
+            let obj = unsafe { &*this.cast::<MockD3D12List>() };
+            obj.failures
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push("unexpected D3D12 command list vtable call in unit test".to_owned());
+        }
+        0
     }
 
     const fn build_mock_vtbl() -> [*const (); VTBL_SLOTS] {
@@ -16378,12 +16433,14 @@ pub(crate) mod pix_test_support {
 
     /// Builds a standalone [`HostList`] backed by an in-memory COM vtable so
     /// list PIX marker/depth/close unit tests never create a hardware D3D12 device.
-    pub(crate) fn mock_host_list() -> (HostList, Arc<Mutex<Vec<MockListPixOp>>>) {
+    pub(crate) fn mock_host_list() -> (HostList, MockListLog) {
         let ops = Arc::new(Mutex::new(Vec::new()));
+        let failures = Arc::new(Mutex::new(Vec::new()));
         let raw = Box::into_raw(Box::new(MockD3D12List {
             vtbl: &raw const MOCK_VTBL.0,
             refs: AtomicU32::new(2),
             ops: Arc::clone(&ops),
+            failures: Arc::clone(&failures),
         }));
         let list = unsafe { ID3D12GraphicsCommandList::from_raw(raw.cast()) };
         let list7 = unsafe { ID3D12GraphicsCommandList7::from_raw(raw.cast()) };
@@ -16428,18 +16485,18 @@ pub(crate) mod pix_test_support {
             #[cfg(feature = "diagnostics")]
             barrier_marks: Mutex::default(),
         };
-        (host_list, ops)
+        (host_list, MockListLog { ops, failures })
     }
 
     #[test]
     fn host_list_pix_depth_tracks_scopes_and_balances_unclosed_begins_on_close() {
-        let (host_list, ops) = mock_host_list();
+        let (host_list, log) = mock_host_list();
         assert_eq!(host_list.pix_depth(), 0);
 
         // Unmatched EndEvent at depth 0 is a no-op and never underflows.
         host_list.pix_end_event();
         assert_eq!(host_list.pix_depth(), 0);
-        assert!(ops.lock().unwrap().is_empty());
+        assert!(log.ops.lock().unwrap().is_empty());
 
         host_list.pix_begin_event("Frame");
         host_list.pix_set_marker("Checkpoint");
@@ -16455,8 +16512,9 @@ pub(crate) mod pix_test_support {
         // and resets pix_depth to 0.
         host_list.close();
         assert_eq!(host_list.pix_depth(), 0);
+        log.assert_no_failures();
         assert_eq!(
-            *ops.lock().unwrap(),
+            *log.ops.lock().unwrap(),
             vec![
                 MockListPixOp::BeginEvent("Frame".to_owned()),
                 MockListPixOp::SetMarker("Checkpoint".to_owned()),
