@@ -1721,3 +1721,194 @@ fn ps_unused_native_f16_signature_validates_with_dxil_dll() {
     let sfi0 = u64::from_le_bytes(c.part(crate::dxbc::FourCC::SFI0).unwrap().data[..8].try_into().unwrap());
     assert_eq!(sfi0 & 0x4_0000, 0, "SFI0 must not claim live 16-bit IR ops: {sfi0:#x}");
 }
+
+#[test]
+fn mesh_and_compute_enable_sink_while_pixel_keeps_sink_disabled_and_validates() {
+    use super::super::{container::SigElement, validator::Validator};
+    use crate::native::{ComputeIo, MeshIo};
+
+    let head = [
+        0x8006_8509u32, // s_add_u32 s6, s9, 5
+        0x8F07_8206,    // s_lshl_b32 s7, s6, 2
+        0xBF06_8008,    // s_cmp_eq_u32 s8, 0
+    ];
+
+    let build_and_lower = |stage: HwStage,
+                           words: &[u32],
+                           io_kind: StageIo,
+                           outputs: Vec<SigElement>|
+     -> Lowered {
+        let layout = vec![RootParam {
+            sgprs: 2,
+            ..root(RootType::Constants, 8 - stage.user_sgpr(0), 0)
+        }];
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let p = ir::build(&code, false, 8).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let native = NativeProgram {
+            stage,
+            wave64: false,
+            vgprs: 8,
+            layout: layout.clone(),
+            used: vec![],
+            io: io_kind,
+            code,
+        };
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+        let io = io::raise(&p, &native).unwrap();
+        let mut lowered = lower(&Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: vec![],
+            outputs,
+            prims: vec![],
+            mesh_stride: if stage == HwStage::Ms { 64 } else { 0 },
+        })
+        .expect("stage sink shader lowers");
+        if let Some(mut v) = Validator::default_path().and_then(|p| Validator::load(Some(&p)).ok()) {
+            v.validate(&mut lowered.dxil)
+                .unwrap_or_else(|e| panic!("{stage:?} DXIL failed validation: {e:?}"));
+        }
+        lowered
+    };
+
+    // Compute: branch skips 5 dwords (v_mov v2, 0; v_mov v3, s7; ds_write_b32(2 dwords); s_endpgm).
+    let cs_words: Vec<u32> = head
+        .into_iter()
+        .chain([
+            0xBF85_0005, // s_cbranch_scc1 +5 -> fallback branch
+            0x7E04_0280, // v_mov_b32 v2, 0
+            0x7E06_0207, // v_mov_b32 v3, s7
+            0xD834_0000,
+            0x0000_0302, // ds_write_b32 v2, v3
+            S_ENDPGM,
+            0x7E04_0280, // v_mov_b32 v2, 0
+            0x7E06_0209, // v_mov_b32 v3, s9
+            0xD834_0000,
+            0x0000_0302, // ds_write_b32 v2, v3
+            S_ENDPGM,
+        ])
+        .collect();
+    let cs = build_and_lower(
+        HwStage::Cs,
+        &cs_words,
+        StageIo::Cs(ComputeIo {
+            threads: [64, 1, 1],
+            rsrc2: 1 << 15,
+        }),
+        vec![],
+    );
+
+    // Mesh: branch skips 6 dwords (v_mov v3, s7; exp prim(2); exp pos0(2); s_endpgm).
+    let ms_words: Vec<u32> = head
+        .into_iter()
+        .chain([
+            0xBF85_0006, // s_cbranch_scc1 +6 -> fallback branch
+            0x7E06_0207, // v_mov_b32 v3, s7
+            0xF800_0141,
+            0x0000_0000, // exp prim
+            0xF800_08CF,
+            0x0303_0303, // exp pos0 v3, v3, v3, v3 done
+            S_ENDPGM,
+            0x7E06_0209, // v_mov_b32 v3, s9
+            0xF800_0141,
+            0x0000_0000, // exp prim
+            0xF800_08CF,
+            0x0303_0303, // exp pos0 v3, v3, v3, v3 done
+            S_ENDPGM,
+        ])
+        .collect();
+    let pos_sig = vec![SigElement {
+        name: "SV_Position".into(),
+        index: 0,
+        kind: 3,
+        comp: 9,
+        interp: 1,
+        row: Some(0),
+        col: 0,
+        cols: 4,
+        usage: 0xF,
+        half: false,
+    }];
+    let ms = build_and_lower(
+        HwStage::Ms,
+        &ms_words,
+        StageIo::Ms(MeshIo {
+            threads: 64,
+            max_vertices: 64,
+            max_primitives: 64,
+            topology: 2,
+            clip_cntl: 0,
+            lds_bytes: 0,
+            outputs: vec![],
+        }),
+        pos_sig,
+    );
+
+    // Pixel: branch skips 4 dwords (v_mov v3, s7; exp mrt0(2); s_endpgm).
+    let ps_words: Vec<u32> = head
+        .into_iter()
+        .chain([
+            0xBF85_0004, // s_cbranch_scc1 +4 -> fallback branch
+            0x7E06_0207, // v_mov_b32 v3, s7
+            0xF800_180F,
+            0x0303_0303, // exp mrt0 v3, v3, v3, v3 done vm
+            S_ENDPGM,
+            0x7E06_0209, // v_mov_b32 v3, s9
+            0xF800_180F,
+            0x0303_0303, // exp mrt0 v3, v3, v3, v3 done vm
+            S_ENDPGM,
+        ])
+        .collect();
+    let ps = build_and_lower(
+        HwStage::Ps,
+        &ps_words,
+        StageIo::Ps {
+            inputs: vec![],
+            input_addr: 0,
+            db_shader_control: 0,
+            patches: vec![],
+        },
+        vec![SigElement {
+            name: "SV_Target".into(),
+            index: 0,
+            kind: 16,
+            comp: 9,
+            interp: 0,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 0,
+            half: false,
+        }],
+    );
+
+    #[cfg(windows)]
+    {
+        let first_line_matching = |ll: &str, needle: &str| -> usize {
+            ll.lines()
+                .position(|l| l.contains(needle))
+                .unwrap_or_else(|| panic!("missing `{needle}` in DXIL:\n{ll}"))
+        };
+        if let Some(ll) = dump_test_dxil(&cs.dxil) {
+            let br = first_line_matching(&ll, "br i1 ");
+            let add5 = first_line_matching(&ll, ", 5");
+            let shl2 = first_line_matching(&ll, ", 2");
+            assert!(add5 > br && shl2 > br, "CS must sink pure ops after `br i1`:\n{ll}");
+        }
+        if let Some(ll) = dump_test_dxil(&ms.dxil) {
+            let br = first_line_matching(&ll, "br i1 ");
+            let add5 = first_line_matching(&ll, ", 5");
+            let shl2 = first_line_matching(&ll, ", 2");
+            assert!(add5 > br && shl2 > br, "MS must sink pure ops after `br i1`:\n{ll}");
+        }
+        if let Some(ll) = dump_test_dxil(&ps.dxil) {
+            let br = first_line_matching(&ll, "br i1 ");
+            let add5 = first_line_matching(&ll, ", 5");
+            assert!(add5 < br, "PS must NOT enable SINK:\n{ll}");
+        }
+    }
+}

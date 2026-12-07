@@ -1919,3 +1919,105 @@ fn countbits_mask_pair_and_select_facts_fold() {
     });
     assert!(!has_17336, "add/sub constant pair should cancel");
 }
+
+#[test]
+fn sink_moves_net_saving_pure_chain_to_use_branch() {
+    let Kit {
+        mut m,
+        b,
+        pure,
+        reads,
+        writes,
+    } = kit();
+    let (one, two) = (m.i32(1), m.i32(2));
+    let (left, right) = (m.new_block(), m.new_block());
+
+    let cond_val = m.call(b, reads, vec![one, two]);
+    let cond = m.cmp(b, pred::IULT, cond_val, one);
+    let shared = m.call(b, reads, vec![two, one]);
+    // Pure chain used exclusively in `left`, while `shared` is already live in `right`
+    // (`added_deps = 0`, `saved = 1`, `grp.len() = 2`).
+    let step1 = m.bin(b, Bin::Add, shared, one);
+    let step2 = m.call(b, pure, vec![step1, two]);
+    m.terminate(b, Term::CondBr(cond, left, right));
+
+    m.call(left, writes, vec![step2, one]);
+    m.terminate(left, Term::Ret);
+    m.call(right, writes, vec![shared, two]);
+    m.terminate(right, Term::Ret);
+
+    let (V::Inst(step1_i), V::Inst(step2_i)) = (step1, step2) else {
+        panic!("expected instruction values");
+    };
+    m.optimise(SINK);
+    assert_eq!(body(&m, b), 3, "only loads and cmp remain in entry block");
+    assert!(!m.blocks[b].body.contains(&step1_i));
+    assert!(!m.blocks[b].body.contains(&step2_i));
+    assert_eq!(&m.blocks[left].body[..2], &[step1_i, step2_i]);
+    m.write();
+}
+
+#[test]
+fn sink_rejects_pressure_expansion_and_over_cap_subtrees() {
+    // 1. Net pressure expansion (`saved = 1` vs `added_deps = 2`) must stay put.
+    {
+        let Kit {
+            mut m,
+            b,
+            reads,
+            writes,
+            ..
+        } = kit();
+        let (one, two) = (m.i32(1), m.i32(2));
+        let (left, right) = (m.new_block(), m.new_block());
+
+        let cond_val = m.call(b, reads, vec![one, two]);
+        let cond = m.cmp(b, pred::IULT, cond_val, one);
+        let x = m.call(b, reads, vec![one, one]);
+        let y = m.call(b, reads, vec![two, two]);
+        let sum = m.bin(b, Bin::Add, x, y);
+        m.terminate(b, Term::CondBr(cond, left, right));
+
+        m.call(left, writes, vec![sum, one]);
+        m.terminate(left, Term::Ret);
+        m.terminate(right, Term::Ret);
+
+        let V::Inst(sum_i) = sum else { unreachable!() };
+        m.optimise(SINK);
+        assert!(m.blocks[b].body.contains(&sum_i), "net-expanding sink must be rejected");
+        assert_eq!(body(&m, left), 1, "only the store should be in `left`");
+        m.write();
+    }
+
+    // 2. Large pure chain exceeding `MAX_OPS_PER_SAVED` (11 ops for 1 saved root) stays put.
+    {
+        let Kit {
+            mut m,
+            b,
+            reads,
+            writes,
+            ..
+        } = kit();
+        let (one, two) = (m.i32(1), m.i32(2));
+        let (left, right) = (m.new_block(), m.new_block());
+
+        let cond_val = m.call(b, reads, vec![one, two]);
+        let cond = m.cmp(b, pred::IULT, cond_val, one);
+        let shared = m.call(b, reads, vec![two, one]);
+        let mut cur = shared;
+        for _ in 0..11 {
+            cur = m.bin(b, Bin::Add, cur, one);
+        }
+        m.terminate(b, Term::CondBr(cond, left, right));
+
+        m.call(left, writes, vec![cur, one]);
+        m.terminate(left, Term::Ret);
+        m.call(right, writes, vec![shared, two]);
+        m.terminate(right, Term::Ret);
+
+        m.optimise(SINK);
+        assert_eq!(body(&m, b), 14, "all 11 ops must stay in `b` when exceeding ops-per-saved cap");
+        assert_eq!(body(&m, left), 1, "only the store should be in `left`");
+        m.write();
+    }
+}

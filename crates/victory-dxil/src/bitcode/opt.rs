@@ -72,13 +72,16 @@ pub const WIDE: u32 = 64;
 /// every path preserves its memory. Opt in (`VICTORY_SHADER_OPT=191`) until
 /// replay timings are verified.
 pub const DOM_LOADS: u32 = 128;
+/// Pressure-aware sinking of pure expressions across dominating branches
+/// (`emit::shader` enables this on mesh and compute stages).
+pub const SINK: u32 = 256;
 /// The passes over the module.
-pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | DOM_LOADS;
+pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | DOM_LOADS | SINK;
 /// Every pass.
 pub const ALL: u32 = MODULE | FIRST | WIDE;
-/// The established passes (`63`). [`WIDE`] (`127`) and [`DOM_LOADS`] (`191`)
-/// can be opted into separately via `VICTORY_SHADER_OPT`.
-pub const DEFAULT: u32 = ALL & !(WIDE | DOM_LOADS);
+/// The established passes (`63`). [`WIDE`] (`127`), [`DOM_LOADS`] (`191`),
+/// and stage-targeted [`SINK`] (`256`) are orthogonal to this default mask.
+pub const DEFAULT: u32 = ALL & !(WIDE | DOM_LOADS | SINK);
 
 /// What the instructions a module writes use, of the features a shader
 /// declares by flag (the validator's "flags must match usage").
@@ -368,6 +371,366 @@ impl Module {
             self.drop_dead();
             if passes & FOLD != 0 && self.simplify_cfg() {
                 self.drop_dead();
+            }
+        }
+        if passes & SINK != 0 {
+            self.sink();
+        }
+    }
+
+    /// Dominator DFS timestamps (`tin`, `tout`), postorder, and per-block loop depth.
+    fn dfs_and_loop_depths(&self, tree: &Tree) -> (Vec<usize>, Vec<usize>, Vec<usize>, Vec<u32>) {
+        let n = self.blocks.len();
+        let mut tin = vec![0usize; n];
+        let mut tout = vec![0usize; n];
+        let mut post = Vec::with_capacity(n);
+        let mut time = 0usize;
+        enum Dfs {
+            Enter(usize),
+            Exit(usize),
+        }
+        let mut stk = vec![Dfs::Enter(0)];
+        while let Some(ev) = stk.pop() {
+            match ev {
+                Dfs::Enter(b) => {
+                    time += 1;
+                    tin[b] = time;
+                    stk.push(Dfs::Exit(b));
+                    for &c in tree.children[b].iter().rev() {
+                        stk.push(Dfs::Enter(c));
+                    }
+                }
+                Dfs::Exit(b) => {
+                    tout[b] = time;
+                    post.push(b);
+                }
+            }
+        }
+        let dominates = |a: usize, b: usize| tin[a] != 0 && tin[a] <= tin[b] && tout[b] <= tout[a];
+        let mut loop_depth = vec![0u32; n];
+        for b in 0..n {
+            if tin[b] == 0 {
+                continue;
+            }
+            let Some(term) = self.blocks[b].term else {
+                continue;
+            };
+            for &h in successors(Some(term)).iter() {
+                if !dominates(h, b) {
+                    continue;
+                }
+                let mut in_loop = vec![false; n];
+                in_loop[h] = true;
+                let mut w = Vec::new();
+                if b != h {
+                    in_loop[b] = true;
+                    w.push(b);
+                }
+                while let Some(cur) = w.pop() {
+                    for &p in &tree.preds[cur] {
+                        if !in_loop[p] && dominates(h, p) {
+                            in_loop[p] = true;
+                            w.push(p);
+                        }
+                    }
+                }
+                for (blk_i, &inside) in in_loop.iter().enumerate() {
+                    if inside {
+                        loop_depth[blk_i] += 1;
+                    }
+                }
+            }
+        }
+        (tin, tout, post, loop_depth)
+    }
+
+    /// Deepest valid sink target block for pure instruction `i` in block `b`,
+    /// staying at or outside `b`'s loop depth.
+    #[allow(clippy::too_many_arguments)]
+    fn sink_lca(
+        &self,
+        i: u32,
+        b: usize,
+        effects: &[Effect],
+        tree: &Tree,
+        tin: &[usize],
+        tout: &[usize],
+        loop_depth: &[u32],
+        def_blk: &[usize],
+        use_insts: &[Vec<u32>],
+        term_uses: &[Vec<usize>],
+    ) -> Option<usize> {
+        let safe_op = match &self.insts[i as usize].op {
+            // Keep `Extract` adjacent to its multi-word `ResRet`/`CBufRet` producer,
+            // and keep handle constructors/annotators pinned for driver/DXIL rules.
+            Op::Phi(_) | Op::Load(_) | Op::Extract(..) => false,
+            Op::Call(f, _) => {
+                let name = self.funcs[*f as usize].name.as_str();
+                !matches!(
+                    name,
+                    "dx.op.getDimensions"
+                        | "dx.op.createHandleFromHeap"
+                        | "dx.op.createHandleFromBinding"
+                        | "dx.op.annotateHandle"
+                ) && self.class(effects, i) == Effect::Pure
+            }
+            _ => self.class(effects, i) == Effect::Pure,
+        };
+        if !safe_op {
+            return None;
+        }
+        let dominates = |a: usize, x: usize| tin[a] != 0 && tin[a] <= tin[x] && tout[x] <= tout[a];
+        let lca_two = |mut x: usize, mut y: usize| -> usize {
+            while !dominates(x, y) {
+                x = tree.idom[x];
+            }
+            while !dominates(y, x) {
+                y = tree.idom[y];
+            }
+            if dominates(x, y) { x } else { y }
+        };
+        let mut lca: Option<usize> = None;
+        for &tb in &term_uses[i as usize] {
+            lca = Some(lca.map_or(tb, |cur| lca_two(cur, tb)));
+        }
+        for &ui in &use_insts[i as usize] {
+            if let Op::Phi(inc) = &self.insts[ui as usize].op {
+                for &(v, pred_b) in inc {
+                    if v == V::Inst(i) {
+                        if tin[pred_b] == 0 {
+                            return None;
+                        }
+                        lca = Some(lca.map_or(pred_b, |cur| lca_two(cur, pred_b)));
+                    }
+                }
+            } else {
+                let ub = def_blk[ui as usize];
+                if ub == usize::MAX || tin[ub] == 0 {
+                    return None;
+                }
+                lca = Some(lca.map_or(ub, |cur| lca_two(cur, ub)));
+            }
+        }
+        let mut target = lca?;
+        if !dominates(b, target) {
+            return None;
+        }
+        while target != b && loop_depth[target] > loop_depth[b] {
+            target = tree.idom[target];
+        }
+        (target != b).then_some(target)
+    }
+
+    /// Strips `Cast::Bitcast` chains so vector register accounting tracks unique
+    /// underlying values rather than type aliases or `i1` predicates.
+    fn strip_bitcast(&self, mut v_inst: u32) -> u32 {
+        while let Op::Cast(Cast::Bitcast, V::Inst(inner)) = self.insts[v_inst as usize].op {
+            v_inst = inner;
+        }
+        v_inst
+    }
+
+    /// Whether sinking `grp` out of block `b` avoids expanding live registers across
+    /// intermediate blocks (`saved >= added_deps` and within the ops-per-saved cap).
+    fn sink_worthwhile(
+        &self,
+        b: usize,
+        grp: &[u32],
+        in_group: &[bool],
+        def_blk: &[usize],
+        use_insts: &[Vec<u32>],
+        term_uses: &[Vec<usize>],
+    ) -> bool {
+        // Reject large multi-op subtrees that collapse only a couple of live values;
+        // moving hundreds of ops downstream tends to stack temporaries in the target block.
+        const MAX_OPS_PER_SAVED: usize = 10;
+
+        let is_real_vgpr = |v_inst: u32| -> bool {
+            let root = self.strip_bitcast(v_inst);
+            !matches!(
+                &self.types[self.insts[root as usize].ty.0 as usize],
+                TypeDef::Int(1) | TypeDef::Struct(..) | TypeDef::Void
+            )
+        };
+        let mut saved_roots: Vec<u32> = Vec::new();
+        let mut added_deps: Vec<u32> = Vec::new();
+        for &i in grp {
+            if !is_real_vgpr(i) {
+                continue;
+            }
+            let used_outside = !term_uses[i as usize].is_empty()
+                || use_insts[i as usize].iter().any(|&ui| !in_group[ui as usize]);
+            if used_outside {
+                let root = self.strip_bitcast(i);
+                if !saved_roots.contains(&root) {
+                    saved_roots.push(root);
+                }
+            }
+            for_each_operand(&self.insts[i as usize].op, |v| {
+                let V::Inst(d) = v else { return };
+                if in_group[d as usize] || !is_real_vgpr(d) {
+                    return;
+                }
+                let d_root = self.strip_bitcast(d);
+                if in_group[d_root as usize] || added_deps.contains(&d_root) {
+                    return;
+                }
+                let already_live_out = term_uses[d as usize].iter().any(|&tb| tb != b)
+                    || use_insts[d as usize].iter().any(|&ui| {
+                        if in_group[ui as usize] {
+                            return false;
+                        }
+                        if let Op::Phi(inc) = &self.insts[ui as usize].op {
+                            inc.iter().any(|&(val, from)| val == V::Inst(d) && from != b)
+                        } else {
+                            def_blk[ui as usize] != b
+                        }
+                    });
+                if !already_live_out {
+                    added_deps.push(d_root);
+                }
+            });
+        }
+        let saved = saved_roots.len();
+        saved >= added_deps.len()
+            && saved > 0
+            && grp.len() <= MAX_OPS_PER_SAVED.saturating_mul(saved)
+    }
+
+    /// Reverts a rejected sink target `tgt` back into block `b`, pulling back any
+    /// tentatively sunk operand in `b` whose use just returned to `b`.
+    fn revert_sink_target(
+        &self,
+        b: usize,
+        tgt: usize,
+        tent: &mut [(u32, usize)],
+        def_blk: &mut [usize],
+        use_insts: &[Vec<u32>],
+    ) {
+        for pos in (0..tent.len()).rev() {
+            let (i, t) = tent[pos];
+            if t == tgt {
+                tent[pos].1 = b;
+                def_blk[i as usize] = b;
+            } else if t != b {
+                let used_in_b = use_insts[i as usize].iter().any(|&ui| {
+                    if let Op::Phi(inc) = &self.insts[ui as usize].op {
+                        inc.iter().any(|&(v, from)| v == V::Inst(i) && from == b)
+                    } else {
+                        def_blk[ui as usize] == b
+                    }
+                });
+                if used_in_b {
+                    tent[pos].1 = b;
+                    def_blk[i as usize] = b;
+                }
+            }
+        }
+    }
+
+    /// [`SINK`]: sinks pure expression groups from dominating blocks down to the
+    /// lowest common ancestor of their uses (outside deeper loops) when doing so
+    /// shrinks or preserves live register count across intermediate blocks.
+    fn sink(&mut self) {
+        if self.blocks.is_empty() {
+            return;
+        }
+        let effects = self.effects();
+        let tree = self.dominator_tree();
+        let n = self.blocks.len();
+        let (tin, tout, post, loop_depth) = self.dfs_and_loop_depths(&tree);
+
+        let mut def_blk = vec![usize::MAX; self.insts.len()];
+        let mut use_insts: Vec<Vec<u32>> = vec![Vec::new(); self.insts.len()];
+        let mut term_uses: Vec<Vec<usize>> = vec![Vec::new(); self.insts.len()];
+        for &b in &tree.order {
+            for &p in &self.blocks[b].phis {
+                def_blk[p as usize] = b;
+                for_each_operand(&self.insts[p as usize].op, |v| {
+                    if let V::Inst(d) = v {
+                        use_insts[d as usize].push(p);
+                    }
+                });
+            }
+            for &i in &self.blocks[b].body {
+                def_blk[i as usize] = b;
+                for_each_operand(&self.insts[i as usize].op, |v| {
+                    if let V::Inst(d) = v {
+                        use_insts[d as usize].push(i);
+                    }
+                });
+            }
+            if let Some(Term::CondBr(V::Inst(c), ..)) = self.blocks[b].term {
+                term_uses[c as usize].push(b);
+            }
+        }
+
+        let mut in_group = vec![false; self.insts.len()];
+        let mut sunk_front: Vec<Vec<u32>> = vec![Vec::new(); n];
+        for &b in &post {
+            if self.blocks[b].body.is_empty() {
+                continue;
+            }
+            let body_len = self.blocks[b].body.len();
+            let mut tent: Vec<(u32, usize)> = vec![(0, b); body_len];
+            for pos in (0..body_len).rev() {
+                let i = self.blocks[b].body[pos];
+                tent[pos] = (i, b);
+                if let Some(target) = self.sink_lca(
+                    i,
+                    b,
+                    &effects,
+                    &tree,
+                    &tin,
+                    &tout,
+                    &loop_depth,
+                    &def_blk,
+                    &use_insts,
+                    &term_uses,
+                ) {
+                    def_blk[i as usize] = target;
+                    tent[pos].1 = target;
+                }
+            }
+            let mut targets: Vec<usize> = tent
+                .iter()
+                .filter_map(|&(_, t)| (t != b).then_some(t))
+                .collect();
+            targets.sort_unstable_by(|&x, &y| tin[y].cmp(&tin[x]));
+            targets.dedup();
+            for tgt in targets {
+                let mut grp: Vec<u32> = Vec::new();
+                for &(i, t) in &tent {
+                    if t == tgt {
+                        grp.push(i);
+                        in_group[i as usize] = true;
+                    }
+                }
+                if !grp.is_empty()
+                    && !self.sink_worthwhile(b, &grp, &in_group, &def_blk, &use_insts, &term_uses)
+                {
+                    self.revert_sink_target(b, tgt, &mut tent, &mut def_blk, &use_insts);
+                }
+                for &i in &grp {
+                    in_group[i as usize] = false;
+                }
+            }
+            let mut new_body = Vec::with_capacity(tent.len());
+            for &(i, t) in tent.iter().rev() {
+                if t == b {
+                    new_body.push(i);
+                } else {
+                    sunk_front[t].push(i);
+                }
+            }
+            new_body.reverse();
+            self.blocks[b].body = new_body;
+        }
+        for (target, mut front) in sunk_front.into_iter().enumerate() {
+            if !front.is_empty() {
+                front.reverse();
+                front.extend(std::mem::take(&mut self.blocks[target].body));
+                self.blocks[target].body = front;
             }
         }
     }

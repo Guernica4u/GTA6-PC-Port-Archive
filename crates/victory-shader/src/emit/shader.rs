@@ -975,8 +975,15 @@ impl Shader {
         // The clean-up, before anything is declared about the code: a
         // feature whose last use it removed must not be declared (the
         // validator compares the flags with what the code uses).
-        let passes = super::shader_opt() & super::bitcode::opt::MODULE;
+        let compute = self.threads.is_some() && self.mesh.is_none() && self.geometry.is_none();
+        let mut passes = super::shader_opt() & super::bitcode::opt::MODULE;
         if passes != 0 {
+            if !self.pixel
+                && (self.mesh.is_some() || compute)
+                && (passes & super::bitcode::opt::FOLD) != 0
+            {
+                passes |= super::bitcode::opt::SINK;
+            }
             self.m.fast_math = super::fast_math();
             self.m.threads = self.threads;
             self.m.wave_size = self.wave_size;
@@ -1013,7 +1020,6 @@ impl Shader {
         // Unordered views outside pixel and compute programs (memory by
         // address), as DXC counts them: ranges declared below, not views
         // picked from the heap (VIctory a1a2077a).
-        let compute = self.threads.is_some() && self.mesh.is_none() && self.geometry.is_none();
         if !self.root_uavs.is_empty() && !self.pixel && !compute {
             self.flags |= flags::UAVS_EVERY_STAGE;
         }
