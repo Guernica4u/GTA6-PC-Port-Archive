@@ -2879,3 +2879,60 @@ fn v_mul_legacy_f32_treats_denormals_as_zero() {
         );
     });
 }
+
+
+#[test]
+#[ignore = "exact vector signed BFE width/offset oracle on WARP"]
+fn dr19_signed_bfe_exact() {
+    let inputs:Vec<[u32;4]>=(0..32u32).flat_map(|off| {
+        (0..32u32).map(move |w| {
+            let a=0x9E37_79B9u32.wrapping_mul(1+off*32+w).rotate_left(w);
+            [a,off|0x80,w|0x40,0]
+        })
+    }).collect();
+    let mut ran=0;
+    for fast in [false,true] {
+        lower::TEST_SIGNED_BFE.set(fast);
+        let shader=build_valu_cs(&vop3(0x149,0,vgpr(1),vgpr(2),vgpr(3)));
+        run_cases_on(&shader,&inputs,&[("warp",true)],|_,_,inp,got| {
+            let off=inp[1]&31;
+            let w=inp[2]&31;
+            let shifted=(inp[0] as i32 >> off) as u32;
+            let want=if w==0 {0} else {
+                let field=shifted & ((1u32<<w)-1);
+                if field & (1u32<<(w-1))!=0 {field | (u32::MAX<<w)} else {field}
+            };
+            assert_eq!(got,want,"fast={fast} {inp:?}");
+            ran+=1;
+        });
+        println!("DR19_BFE_EXACT fast={fast} count={ran}");
+    }
+    assert_eq!(ran,2048);
+    lower::TEST_SIGNED_BFE.set(true);
+}
+
+#[test]
+#[ignore = "paired dynamic and literal BFE exports"]
+fn dr19_signed_bfe_export() {
+    let dir=std::path::PathBuf::from(std::env::var_os("VICTORY_DPP_EXPORT").unwrap());
+    std::fs::create_dir_all(&dir).unwrap();
+    // variable width, constant width, zero width, unsigned and scalar controls
+    let bodies=[
+        vop3(0x149,0,vgpr(1),vgpr(2),vgpr(3)).to_vec(),
+        vop3(0x149,0,vgpr(1),vgpr(2),128+7).to_vec(),
+        vop3(0x149,0,vgpr(1),vgpr(2),128).to_vec(),
+        vop3(0x148,0,vgpr(1),vgpr(2),vgpr(3)).to_vec(),
+        vec![sop2(0x28,6,0,1),vop1(1,0,sgpr(6))],
+    ];
+    for (case,body) in bodies.iter().enumerate() {
+        for mode in [0,1] {
+            lower::TEST_SIGNED_BFE.set(mode==1);
+            let shader=build_valu_cs(body);
+            let stem=dir.join(format!("dpp-quad-{case}-{mode}"));
+            std::fs::write(stem.with_extension("dxil"),&shader.dxil).unwrap();
+            std::fs::write(stem.with_extension("words"),shader.user_data_dwords().to_string()).unwrap();
+            println!("DR19_BFE_EXPORT case={case} mode={mode}");
+        }
+    }
+    lower::TEST_SIGNED_BFE.set(true);
+}
