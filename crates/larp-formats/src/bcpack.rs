@@ -1,8 +1,7 @@
 //! BCPack: lossless packing of BC1-BC7 block streams, as the console's
-//! DirectStorage hardware unpacks them. Decode only; BC2 is left out (no
-//! title data uses it).
+//! DirectStorage hardware unpacks them.
 //!
-//! A packed stream has no header. It is 12 or 16 interleaved rANS *lanes*;
+//! A packed stream has no header. It uses 12, 15 or 16 interleaved rANS *lanes*;
 //! each lane is a run of fragments (header byte, length, payload) coded with
 //! one of 128 static models, and a fixed schedule decides which lane takes
 //! the next input byte. The lanes' symbols form one record per block: two
@@ -10,10 +9,13 @@
 //! dictionary that stands in for blocks -1 to -255) and the residuals of the
 //! endpoints and indices against them. The models, the index rank tables,
 //! the BC7 control codes and the dictionaries are constants of the format,
-//! kept in `bcpack-tables.bin` beside this file ([`Tables::builtin`]).
+//! kept in `bcpack-tables.bin` ([`Tables::builtin`]) and `bcpack_bc2_tables.rs`.
 
 use std::cell::RefCell;
 use std::fmt;
+
+#[path = "bcpack_bc2_tables.rs"]
+mod bc2_tables;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Error(pub &'static str);
@@ -40,8 +42,12 @@ const BUILTIN: &[u8] = include_bytes!("bcpack-tables.bin");
 
 /// What decides this decoder's output: its source and its tables. The
 /// storage module's store of decoded results is valid only for the decoder
-/// that filled it, and is emptied when either changes.
-pub const IDENTITY: [&[u8]; 2] = [include_bytes!("bcpack.rs"), BUILTIN];
+/// that filled it, and is emptied when any of these inputs changes.
+pub const IDENTITY: [&[u8]; 3] = [
+    include_bytes!("bcpack.rs"),
+    include_bytes!("bcpack_bc2_tables.rs"),
+    BUILTIN,
+];
 
 /// Bytes of the table file (see [`Tables::parse`]).
 pub const TABLES_SIZE: usize = MODELS * BUCKETS * 2
@@ -292,13 +298,13 @@ thread_local! {
     static RECORDS: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 
-/// Unpacks `src` (BC number `bc`, 1 and 3-7) into `dst`, whose length gives
-/// the block count. The stream carries no size: bytes after the last one the
-/// lanes need are ignored, a stream that runs out is an error.
+/// Unpacks `src` (BC number `bc`, 1 through 7) into `dst`, whose length gives
+/// the block count. Zero padding may follow the stream. Truncation, invalid
+/// lane states, and nonzero tails are errors.
 pub fn decode(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(), Error> {
     let block = match bc {
         1 | 4 => 8,
-        3 | 5 | 6 | 7 => 16,
+        2 | 3 | 5 | 6 | 7 => 16,
         _ => return Err(Error("unsupported BC format")),
     };
     if dst.is_empty() || !dst.len().is_multiple_of(block) {
@@ -307,6 +313,7 @@ pub fn decode(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(),
     let blocks = dst.len() / block;
     let (widths, per): (&[u8], usize) = match bc {
         1 => (&[7, 7, 4, 5, 4, 4, 5, 4, 7, 7, 7, 7], 1),
+        2 => (&[3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 4, 5, 4, 7, 7], 2),
         3 => (&[3, 3, 7, 5, 5, 5, 5, 4, 5, 4, 7, 7], 2),
         4 => (&[7, 7, 7, 7, 5, 5, 5, 5, 5, 5, 5, 5], 1),
         5 => (&[3, 3, 7, 7, 5, 5, 5, 5, 5, 5, 5, 5], 2),
@@ -314,18 +321,24 @@ pub fn decode(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(),
         _ => (&[3, 3, 7, 7, 7, 7, 7, 6, 6, 4, 5, 7, 7, 7, 7, 4], 2),
     };
     let stride = widths.len() * per;
+    let count = blocks
+        .checked_mul(stride)
+        .ok_or(Error("symbol count overflow"))?;
     RECORDS.with(|scratch| {
         let mut records = scratch.borrow_mut();
-        records.clear();
-        records.resize(blocks * stride, 0);
+        records.resize(count, 0);
         let res = (|| {
             let mut next = src.iter().copied();
-            lanes(tables, widths, per, blocks, |_| next.next(), &mut records)?;
+            lanes(tables, widths, per, blocks, &mut next, &mut records)?;
+            if next.any(|b| b != 0) {
+                return Err(Error("nonzero data after the stream"));
+            }
             let records = records.chunks_exact(stride);
             let out = dst.chunks_exact_mut(block);
             let t = tables;
             match bc {
                 1 => plain(records, out, &t.bc1, &BC1, |s| bc1_residual(t, s), bc1_pack),
+                2 => bc2(records, out),
                 3 => plain(records, out, &t.bc3, &BC3, |s| bc3_residual(t, s), bc3_pack),
                 4 => plain(records, out, &t.bc4, &BC4, |s| bc4_residual(t, s), bc4_pack),
                 5 => plain(records, out, &t.bc5, &BC5, |s| bc5_residual(t, s), bc5_pack),
@@ -343,39 +356,52 @@ pub fn decode(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(),
 
 // Lanes.
 
-#[derive(Clone, Copy, Default)]
-struct Lane {
-    /// Symbol bits - 1 at the full alphabet.
-    width: u8,
-    /// 0 header, 1 length (low byte), 2 length high byte, 3 payload.
-    phase: u8,
-    long: bool,
-    reset: bool,
-    model: u8,
-    need: bool,
-    latch: Option<u8>,
-    out: Option<u8>,
-    stalled: bool,
-    x: u32,
-    left: u32,
+/// The bucket holding `slot` (below 65536): the last whose start is at or
+/// below it. The window table gives the bucket of the window's first slot;
+/// later buckets that start inside the window are stepped over.
+#[inline]
+fn bucket_of(t: &Tables, model: u8, slot: u32) -> usize {
+    let start = &t.start[usize::from(model)];
+    let mut b = usize::from(t.bucket[usize::from(model)][(slot >> 8) as usize]);
+    while start[b + 1] <= slot {
+        b += 1;
+    }
+    b
 }
 
-impl Lane {
-    /// One step: take the latched byte (header, length or payload) and
-    /// decode at most one symbol.
-    fn step(&mut self, t: &Tables) -> Result<(), Error> {
-        if self.phase != 3 {
+/// A complete lane tracks its output budget independently. Finished lanes must
+/// stop asking for bytes while other lanes drain their final symbols.
+#[derive(Clone, Copy, Default)]
+struct StreamLane {
+    phase: u8, // 0/1/2 header, 3 payload, 4 drain, 5 finished
+    model: u8,
+    x: u32,
+    left: u32,
+    remaining: usize,
+    reset: bool,
+    long: bool,
+    zeros: u8,
+    latch: Option<u8>,
+    out: Option<u8>,
+}
+
+impl StreamLane {
+    #[inline]
+    fn step(&mut self, t: &Tables, width: u8) -> Result<(), Error> {
+        if self.phase < 3 {
             let Some(b) = self.latch.take() else {
                 return Ok(());
             };
-            self.need = true;
             match self.phase {
                 0 => {
-                    // The top two bits shrink the alphabet; width >= 3.
-                    let group = self.width - (b >> 6);
+                    let group = width
+                        .checked_sub(b >> 6)
+                        .filter(|&g| g < 8)
+                        .ok_or(Error("invalid lane alphabet"))?;
                     self.model = group * 16 + (b & 15);
                     self.reset = b & 0x10 != 0;
                     self.long = b & 0x20 != 0;
+                    self.zeros = 0;
                     self.left = 0;
                     self.phase = 1;
                 }
@@ -394,130 +420,155 @@ impl Lane {
             }
             return Ok(());
         }
-        let mut x = self.x;
-        if x < LOW
+        if self.phase == 3
+            && self.x < LOW
+            && self.left > 0
             && let Some(b) = self.latch.take()
         {
-            self.left = self.left.wrapping_sub(1);
-            x = x << 8 | u32::from(b);
+            self.x = self.x << 8 | u32::from(b);
+            self.left -= 1;
         }
-        self.need = self.left != 0 && self.latch.is_none();
-        if x > LOW {
-            let freq = &t.freq[usize::from(self.model)];
-            let start = &t.start[usize::from(self.model)];
-            let slot = x & 0xffff;
-            // The bucket: starts are ascending, and 65536 past the model's last.
+        // A flushed fragment can omit up to two zero bytes from its final state.
+        if self.reset && self.left == 0 {
+            while self.x != 0 && self.x < LOW && self.zeros < 2 {
+                self.x <<= 8;
+                self.zeros += 1;
+            }
+        }
+        let before = self.x;
+        if before > LOW && self.remaining > 0 {
+            let model = usize::from(self.model);
+            let slot = before & 0xffff;
+            if slot == 0 {
+                return Err(Error("unused rANS slot"));
+            }
             let b = bucket_of(t, self.model, slot);
-            // Bucket 0 holds symbol 0, which owns slots 1 .. f[0] - 1 (slot 0
-            // is never used). Bucket b > 0 holds 2^(b-1) symbols of frequency
-            // f[b] from start[b] on; offset and frequency are below 2^16, where
-            // the reciprocal divides exactly.
-            let (sym, f, rem) = if b == 0 {
-                (0, freq[0] - 1, slot.wrapping_sub(1))
+            let (sym, freq, rem) = if b == 0 {
+                (0, t.freq[model][0] - 1, slot - 1)
             } else {
-                let offset = slot - start[b];
-                let q = ((u64::from(offset) * t.recip[usize::from(self.model)][b]) >> 32) as u32;
-                ((1u32 << (b - 1)) + q, freq[b], offset - q * freq[b])
+                let offset = slot - t.start[model][b];
+                let q = ((u64::from(offset) * t.recip[model][b]) >> 32) as u32;
+                (
+                    (1u32 << (b - 1)) + q,
+                    t.freq[model][b],
+                    offset - q * t.freq[model][b],
+                )
             };
-            self.x = (x >> 16).wrapping_mul(f).wrapping_add(rem);
+            if sym >= 1u32 << (u32::from(self.model / 16) + 1) {
+                return Err(Error("symbol outside lane alphabet"));
+            }
+            self.x = (before >> 16).wrapping_mul(freq).wrapping_add(rem);
             self.out = Some(sym as u8);
-        } else if self.left != 0 {
-            // At exactly 2^24 the lane neither reads nor decodes again; only a
-            // lane that has delivered its symbols may end up there.
-            self.x = x;
-        } else {
-            // The fragment ends; a byte read in this step does not reach the carried state.
-            self.phase = 0;
-            self.need = self.latch.is_none();
-            if self.reset {
-                self.x = 0;
+            self.remaining -= 1;
+        }
+        if self.phase == 3 && self.left == 0 {
+            if self.remaining == 0 {
+                self.phase = 5;
+            } else if before == LOW {
+                self.phase = 0;
+                self.zeros = 0;
+                if self.reset {
+                    self.x = 0;
+                }
+            } else {
+                self.phase = 4;
+            }
+        } else if self.phase == 4 && before <= LOW {
+            if self.remaining == 0 {
+                self.phase = 5;
+            } else {
+                if self.reset && before != LOW {
+                    return Err(Error("invalid flushed fragment"));
+                }
+                self.phase = 0;
+                self.zeros = 0;
+                if self.reset {
+                    self.x = 0;
+                }
             }
         }
         Ok(())
     }
 }
 
-/// The bucket holding `slot` (below 65536): the last whose start is at or
-/// below it. The window table gives the bucket of the window's first slot;
-/// later buckets that start inside the window are stepped over.
-#[inline]
-fn bucket_of(t: &Tables, model: u8, slot: u32) -> usize {
-    let start = &t.start[usize::from(model)];
-    let mut b = usize::from(t.bucket[usize::from(model)][(slot >> 8) as usize]);
-    while start[b + 1] <= slot {
-        b += 1;
-    }
-    b
-}
-
-/// Decodes `per` symbols per block on every lane into `records` (one record
-/// of `widths.len() * per` symbols per block), taking input from `fetch`
-/// (given the lane that takes the byte) in the order of the schedule: each
-/// round the lanes step in order and take at most 8 bytes between them.
-// shortcut: one lane step at a time (BC1 roughly 30-60 MB/s, BC7 15-20 MB/s
-// on one core); if texture streaming needs more, run the schedule only to
-// split the input per lane and decode the lanes apart.
+/// Schedules at most eight input bytes per round. Each lane grants input
+/// and publishes its previous symbol before stepping. Other lanes only see
+/// its input grant until the output slots rotate at the end of the round.
+/// Adapted from the MIT silicon-rans scheduler via Xbox2Windows and Mandy.
 fn lanes(
     t: &Tables,
     widths: &[u8],
     per: usize,
     blocks: usize,
-    mut fetch: impl FnMut(usize) -> Option<u8>,
+    source: &mut impl Iterator<Item = u8>,
     records: &mut [u8],
 ) -> Result<(), Error> {
-    let mut lanes = [Lane::default(); 16];
-    let lanes = &mut lanes[..widths.len()];
-    for (lane, &width) in lanes.iter_mut().zip(widths) {
-        lane.width = width;
-        lane.need = true;
-    }
+    let target = blocks * per;
     let stride = widths.len() * per;
+    let mut state = [StreamLane::default(); 16];
+    let state = &mut state[..widths.len()];
+    for lane in state.iter_mut() {
+        lane.remaining = target;
+    }
     let full = (1u32 << widths.len()) - 1;
-    let (mut pos, mut done, mut idle) = (0, 0u32, 0);
-    // Where symbol `pos` of lane 0 goes; lane j's is `per * j` further on.
-    let mut at = 0;
-    while pos < blocks * per {
-        let (mut taken, mut moved) = (0, false);
-        for (j, lane) in lanes.iter_mut().enumerate() {
+    let (mut slots, mut pos, mut at) = (0u32, 0usize, 0);
+    let mut idle = 0;
+    loop {
+        let mut taken = 0;
+        let mut progress = false;
+        let mut finished = true;
+        for (j, (lane, &width)) in state.iter_mut().zip(widths).enumerate() {
             let bit = 1 << j;
-            let before = taken;
-            if !lane.stalled {
-                lane.step(t)?;
+            if slots & bit != 0 && lane.out.is_some() {
+                finished = false;
+                continue;
             }
-            let waiting = lane.out.is_some() && done & bit != 0;
-            if lane.need && !waiting && taken < ROUND_BYTES {
-                // Past the end nothing arrives; in a valid stream only finished lanes ask there.
-                if let Some(b) = fetch(j) {
-                    lane.latch = Some(b);
-                    taken += 1;
+            let need = lane.latch.is_none() && (lane.phase < 3 || lane.phase == 3 && lane.left > 0);
+            if need {
+                if taken == ROUND_BYTES {
+                    finished = false;
+                    continue;
                 }
+                let Some(byte) = source.next() else {
+                    finished = false;
+                    continue;
+                };
+                lane.latch = Some(byte);
+                taken += 1;
+                progress = true;
             }
-            lane.stalled = (lane.need && before >= ROUND_BYTES) || waiting;
-            if !lane.stalled
-                && let Some(sym) = lane.out.take()
-            {
+            if let Some(sym) = lane.out.take() {
                 records[at + j * per] = sym;
-                done |= bit;
-                moved = true;
+                slots |= bit;
+                progress = true;
             }
+            if lane.phase != 5 {
+                let phase = lane.phase;
+                lane.step(t, width)?;
+                progress |= phase != lane.phase;
+            }
+            finished &= lane.phase == 5 && lane.out.is_none();
         }
-        if done == full {
+        if slots == full {
+            slots = 0;
             pos += 1;
             at += if pos.is_multiple_of(per) {
                 stride - per + 1
             } else {
                 1
             };
-            done = 0;
-            moved = true;
         }
-        // Nothing read and nothing delivered for a few rounds: no lane can go on.
-        idle = if taken > 0 || moved { 0 } else { idle + 1 };
-        if idle > 3 {
+        if finished {
+            if pos != target || state.iter().any(|lane| !matches!(lane.x, LOW | 0x10000 | 0x100)) {
+                return Err(Error("invalid lane terminal state"));
+            }
+            return Ok(());
+        }
+        idle = if progress { 0 } else { idle + 1 };
+        if idle > 64 {
             return Err(Error("the stream ends early or is corrupt"));
         }
     }
-    Ok(())
 }
 
 // Blocks.
@@ -709,6 +760,46 @@ fn bc4_pack(v: &Plain, out: &mut [u8]) {
 fn bc5_pack(v: &Plain, out: &mut [u8]) {
     bc4_alpha(v.ep[0], v.ep[1], &v.ix[..16], &mut out[..8]);
     bc4_alpha(v.ep[2], v.ep[3], &v.ix[16..], &mut out[8..]);
+}
+
+/// Explicit BC2 alpha follows endpoint history; colour indices select their
+/// own predictor. Ported from Xbox2Windows' MIT standalone reconstruction.
+fn bc2<'a>(
+    records: impl Iterator<Item = &'a [u8]>,
+    out: impl Iterator<Item = &'a mut [u8]>,
+) -> Result<(), Error> {
+    let zero = ([0u8; 16], [0u8; 6], [0u8; 16]);
+    let mut history = [zero; HISTORY];
+    for (i, (s, dst)) in records.zip(out).enumerate() {
+        let (er, xr) = references(s, true);
+        let ep = *pick(i, er, &history, &bc2_tables::DICTIONARY, &zero);
+        let ix = *pick(i, xr, &history, &bc2_tables::DICTIONARY, &zero);
+        let mut state = zero;
+        let mut alpha = 0u64;
+        for p in 0..16 {
+            state.0[p] = ep.0[p].wrapping_add(zz(s[4 + p], 4)) & 15;
+            alpha |= u64::from(state.0[p] ^ 8) << (4 * p);
+        }
+        for c in 0..3 {
+            let bits = if c == 1 { 6 } else { 5 };
+            for e in 0..2 {
+                let p = 3 * e + c;
+                state.1[p] = ep.1[p].wrapping_add(zz(s[20 + 2 * c + e], bits)) & ((1 << bits) - 1);
+            }
+        }
+        for q in 0..4 {
+            let base = (q >> 1) * 8 + (q & 1) * 2;
+            let ranks = bc2_tables::RANK[usize::from(s[26 + q])];
+            for (offset, rank) in [0, 1, 4, 5].into_iter().zip(ranks) {
+                let p = base + offset;
+                state.2[p] = ix.2[p].wrapping_add(rank) & 3;
+            }
+        }
+        dst[..8].copy_from_slice(&alpha.to_le_bytes());
+        bc1_color(&state.1, &state.2, &mut dst[8..]);
+        history[i % HISTORY] = state;
+    }
+    Ok(())
 }
 
 /// A byte's even and odd bits as two zigzag-coded 4-bit residuals.
