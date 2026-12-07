@@ -14477,21 +14477,23 @@ impl Host {
                 if streamline {
                     crate::slfg::before_present(crate::reflex::presenting(), [width, height]);
                 }
-                let own = crate::present_queue::get();
-                if let Some(own) = own {
+                // On the present queue: in this present's turn, until the
+                // signal behind it.
+                let turn = crate::present_queue::get().map(|own| own.present());
+                if let Some(turn) = &turn {
                     let graphics = &self.queues[crate::queues::GRAPHICS];
                     match &staged {
                         Some(staging) => {
-                            own.copy_to_back(&self.device, graphics, &buffer, staging);
+                            turn.copy_to_back(&self.device, graphics, &buffer, staging);
                         }
                         None => {
-                            own.behind(graphics);
+                            turn.behind(graphics);
                         }
                     }
                 }
                 presented(p.swap_chain.Present(0, present_flags()));
-                if let Some(own) = own {
-                    own.presented();
+                if let Some(turn) = turn {
+                    turn.presented();
                 }
                 if streamline {
                     crate::slfg::after_present();

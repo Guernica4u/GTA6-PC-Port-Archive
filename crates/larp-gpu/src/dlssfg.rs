@@ -1672,25 +1672,27 @@ impl Presenting {
     /// into in its place ([`Self::show_from`]).
     fn present(&self, host: &Host, staged: Option<(&ID3D12Resource, &ID3D12Resource)>) {
         let _zone = larp_tracy::zone!("frame generation: swap chain Present");
-        let own = crate::present_queue::get();
+        // On the present queue: in this present's turn, until the signal
+        // behind it.
+        let turn = crate::present_queue::get().map(|own| own.present());
         // Our list ran on the graphics queue: the present waits for it,
         // behind the copy of what it drew into the buffer.
         if self.on_queue.is_none()
-            && let Some(own) = own
+            && let Some(turn) = &turn
         {
             match staged {
                 Some((buffer, staging)) => {
-                    own.copy_to_back(&host.device, host.graphics_queue(), buffer, staging);
+                    turn.copy_to_back(&host.device, host.graphics_queue(), buffer, staging);
                 }
                 None => {
-                    own.behind(host.graphics_queue());
+                    turn.behind(host.graphics_queue());
                 }
             }
         }
         // SAFETY: our swap chain, whose current buffer a list on the queue writes.
         crate::host::presented(unsafe { self.swap_chain.Present(0, crate::host::present_flags()) });
-        if let Some(own) = own {
-            own.presented();
+        if let Some(turn) = turn {
+            turn.presented();
         }
         PRESENTED.fetch_add(1, Relaxed);
     }
