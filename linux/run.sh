@@ -344,7 +344,7 @@ if [[ "$NO_TAIL" -eq 0 ]]; then
 fi
 
 if [[ "$DRY_RUN" -eq 0 ]]; then
-  larp_inhibit_idle_start
+  larp_inhibit_idle_start || true
 fi
 
 set +e

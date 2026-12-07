@@ -111,9 +111,9 @@ Once configured, you can start the game simply with:
 
 Gamepad input is not X or Wayland input, so the screensaver, DPMS or the desktop's idle timer can blank the screen in the middle of a game. While the game runs, `linux/run.sh` keeps it awake and leaves your settings as they were afterwards:
 
-- **GNOME and KDE (Wayland or X11)**: holds a session inhibitor with `gnome-session-inhibit` or `kde-inhibit` (from `gnome-session` / `kde-cli-tools`) when it is installed; without it, the launcher says so. On KDE the inhibitor (`kde-inhibit --power --screenSaver`) also holds off suspend while the game runs.
-- **X11**: switches off the X server's screensaver and DPMS with `xset`, then restores the timeout and cycle that `xset q` reported (and re-enables DPMS only if it was enabled). This covers tiling window managers without a desktop environment. A launcher killed with `SIGKILL` cannot restore them; run `xset s <timeout> <cycle> +dpms` yourself.
-- Other Wayland compositors are not handled yet.
+- **GNOME and KDE (Wayland or X11)**: holds a session inhibitor with `gnome-session-inhibit` or `kde-inhibit` (from `gnome-session` / `kde-cli-tools`) when it is installed; without it, or if it exits at once, the launcher says so. On KDE the inhibitor (`kde-inhibit --power --screenSaver`) also holds off suspend while the game runs.
+- **X11 without a session inhibitor**: switches off the X server's screensaver and DPMS with `xset`, then restores the timeout and cycle that `xset q` reported (and re-enables DPMS only if it was enabled). This covers window managers without a desktop environment, but not idle daemons such as `xscreensaver`, `xautolock` or `xidlehook`, which keep their own timers. If the launcher is killed with `SIGKILL`, the next launch restores the old settings (saved in `$XDG_RUNTIME_DIR`); to restore the defaults by hand, run `xset s default +dpms`.
+- gamescope (Steam Deck Game Mode) is left alone. Other Wayland compositors are not handled yet.
 
 Set `LARP_LINUX_INHIBIT_IDLE=0` (environment or `linux.env`) to turn this off.
 
