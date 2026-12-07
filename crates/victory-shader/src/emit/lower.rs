@@ -44,6 +44,8 @@ fn stays_on_guest_page(bits: u32, residue: u32, offset: i32) -> bool {
 
 thread_local! {
     static NATIVE_FIXED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    #[cfg(test)]
+    static NATIVE_MINIMUM: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
 }
 
 pub(super) fn with_native_fixed<T>(f: impl FnOnce() -> T) -> T {
@@ -12231,6 +12233,46 @@ impl<'a> Lower<'a> {
         Some((root.slot, word))
     }
 
+    // A null descriptor is equivalent only if every
+    // use of its descriptor needs the same wide read. Initially require
+    // one consumer and one descriptor producer at this table location.
+    fn native_fixed_minimum(&self, load: Site) -> Option<u32> {
+        #[cfg(test)]
+        if !NATIVE_MINIMUM.get() { return None; }
+        if self.x.native.stage != HwStage::Cs { return None; }
+        let (slot, word) = self.native_fixed_descriptor(load)?;
+        let a = self.scalar.get(&load)?;
+        let root = self.x.native.layout.get(a.param)?;
+        let used = self.x.native.used.iter().find(|u| u.root == RootType::Table
+            && u.user_data == root.user_data && u.table_offset_dwords == word)?;
+        if used.kind != ResourceType::Srv || used.stride != 1 { return None; }
+        if self.scalar.iter().any(|(&other, addr)| other != load
+            && self.x.native.layout.get(addr.param).is_some_and(|r|
+                r.root == RootType::Table && r.slot == slot)
+            && (addr.dynamic.is_some() || addr.dynamic2.is_some() || addr.offset / 4 == word))
+        { return None; }
+        let mut consumers = self.x.res.descriptors.iter().filter(|d| d.source.leaves().iter().any(|leaf|
+            matches!(leaf, Source::Loaded { load: l, .. } if *l == load)));
+        let d = consumers.next()?;
+        if consumers.next().is_some() || d.role != Role::Resource
+            || !matches!(&d.source, Source::Loaded { load: l, first: 0 } if *l == load)
+        { return None; }
+        let inst = &self.x.p.blocks[d.site.0].insts[d.site.1];
+        let bytes = match inst.name() {
+            "buffer_load_dwordx2" => 8,
+            "buffer_load_dwordx3" => 12,
+            "buffer_load_dwordx4" => 16,
+            _ => return None,
+        };
+        let Fields::Buffer { idxen: false, offen: false, format: None,
+            lds: false, tfe: false, offset,
+            soffset: Operand::Const(128) | Operand::Scalar { code: NULL, .. }, ..
+        } = &inst.fields else { return None; };
+        let end = u32::from(*offset).checked_add(bytes)?;
+        super::native_minimum_kind(end)?;
+        Some(end)
+    }
+
     // First texture family: a fixed eight-dword SRV, read only by image
     // loads, with no numerical descriptor uses or waterfall selection.
     fn native_texture_descriptor(&self, load: Site) -> Option<(u8, u32)> {
@@ -12283,7 +12325,9 @@ impl<'a> Lower<'a> {
                 {
                     let key = (self.cur, *load, *first, sampler, props);
                     if let Some(&h) = self.handles.get(&key) { return Ok(h); }
-                    let index = self.host_word(RootType::Other(super::USER_NATIVE_RAW_SRV), slot, word);
+                    let kind = self.native_fixed_minimum(*load).and_then(super::native_minimum_kind)
+                        .unwrap_or(super::USER_NATIVE_RAW_SRV);
+                    let index = self.host_word(RootType::Other(kind), slot, word);
                     let h = self.s.heap_handle_at(self.cur, index, false, false, props, true);
                     self.handles.insert(key, h);
                     return Ok(h);
@@ -18426,7 +18470,18 @@ impl<'a> Lower<'a> {
                         && matches!(src, Source::Loaded { load, first: 0 }
                             if self.native_fixed_descriptor(*load).is_some())
                     {
-                        self.native_wide_at(h, off, 4 * count)
+                        let Source::Loaded { load, .. } = src else { unreachable!() };
+                        if let Some(end) = self.native_fixed_minimum(*load) {
+                            if self.s.m.int_value(off).and_then(|v| u32::try_from(v).ok())
+                                .and_then(|at| at.checked_add(4 * count)) != Some(end)
+                            { return Err("native minimum access changed"); }
+                            // The binder publishes either the exact raw SRV
+                            // or a permanent, typed null raw SRV. Both use the
+                            // original literal address, with no shader guard.
+                            off
+                        } else {
+                            self.native_wide_at(h, off, 4 * count)
+                        }
                     } else { self.at(h, off, 4 * count) };
                     self.s.op(
                         c,
@@ -21366,7 +21421,30 @@ mod tests {
             let native=super::with_native_fixed(|| lower_group_with_lds(&words, layout(), used(), false, [lanes,1,1], 0)).unwrap();
             assert!(native.record_ranges.1 < base.record_ranges.1);
             assert!(native.user_data.iter().all(|u|u.root!=RootType::Table||u.slot!=0));
-            for (mode, lowered) in [base,native].into_iter().enumerate() {
+            let variants = if width > 1 {
+                super::NATIVE_MINIMUM.set(false);
+                let prior = super::with_native_fixed(|| lower_group_with_lds(&words, layout(), used(), false, [lanes,1,1], 0)).unwrap();
+                super::NATIVE_MINIMUM.set(true);
+                assert_eq!(prior.user_data.len(), native.user_data.len(), "no extra root word");
+                assert!(native.user_data.iter().any(|u| matches!(u.root,
+                    RootType::Other(k) if super::super::native_raw_minimum(k) == Some(offset + width * 4))));
+                if width == 2 && offset == 0 {
+                    let mut shared = words.clone();
+                    assert_eq!(shared.pop(), Some(S_ENDPGM));
+                    shared.extend([0xE0300000 | (width_opcode << 18) | 4, 0x80020200,
+                        0xBF8C0F70, 0xE0700000 | (width_opcode << 18) | 16, 0x80040200, S_ENDPGM]);
+                    super::NATIVE_MINIMUM.set(false);
+                    let shared_prior = super::with_native_fixed(|| lower_group_with_lds(&shared, layout(), used(), false, [lanes,1,1], 0)).unwrap();
+                    super::NATIVE_MINIMUM.set(true);
+                    let shared_candidate = super::with_native_fixed(|| lower_group_with_lds(&shared, layout(), used(), false, [lanes,1,1], 0)).unwrap();
+                    assert_eq!(shared_prior.dxil, shared_candidate.dxil, "shared descriptor must retain prior code");
+                    assert!(shared_candidate.user_data.iter().all(|u| !matches!(u.root,
+                        RootType::Other(k) if super::super::native_raw_minimum(k).is_some())));
+                    println!("DEV2_A5_SHARED_FALLBACK_EXACT");
+                }
+                vec![base, prior, native]
+            } else { vec![base, native] };
+            for (mode, lowered) in variants.into_iter().enumerate() {
                 assert_eq!(lowered.wave_size,None,"lane-independent fixture must not require a fixed wave");
                 let mut shader=HostShader {
                     stage: HwStage::Cs, dxil: lowered.dxil, user_data: lowered.user_data,
@@ -21389,13 +21467,18 @@ mod tests {
                     constants[u.index as usize]=match (u.root,u.slot) {
                         (RootType::Table,0)=>0,
                         (RootType::Table,1)=>32,
-                        (RootType::Other(k),0) if k==super::super::USER_NATIVE_RAW_SRV=>0,
+                        (RootType::Other(k),0) if super::super::native_raw_root(RootType::Other(k))=>0,
                         _=>panic!("unexpected ABI root {u:?}"),
                     };
                 }
                 for pattern in [[0x12345678,0xdeadbeef,0x0fedcba9,0x76543210],
                     [0x89abcdef,0x01020304,0xc0ffee00,0x10203040]] {
-                    let data = &pattern[..if width == 1 { 2 } else { 4 }];
+                    // Keep the original three-way 16-byte oracle and add
+                    // short-view execution only for the newly admitted null path.
+                    let lengths: &[usize] = if width == 1 { &[2] }
+                        else if mode == 2 { &[4,1,2,3] } else { &[4] };
+                    for &len in lengths {
+                    let data = &pattern[..len];
                     let mut records=vec![0u32;16+data.len()];
                     for (n,(address,len)) in [(u64::from(RECORDS_SPACE)+64,data.len() as u32*4),
                         (u64::from(RECORDS_SPACE),lanes*width*4)].into_iter().enumerate() {
@@ -21406,8 +21489,16 @@ mod tests {
                     }
                     records[16..].copy_from_slice(data);
                     let mut views: Vec<_>=(0..2+RECORDS_CHUNKS).map(|_|View::NullTexture).collect();
+                    for u in &shader.user_data {
+                        if let RootType::Other(k)=u.root
+                            && let Some(end)=super::super::native_raw_minimum(k)
+                        {
+                            constants[u.index as usize]=if super::super::native_minimum_needs_null(data.len() as u32*4,end) {2} else {0};
+                        }
+                    }
                     views[0]=View::Buffer{data,stride:Stride::Raw};
                     views[1]=View::Buffer{data:&records,stride:Stride::Raw};
+                    views[2]=View::NullRaw;
                     views[(1+RECORDS_CHUNKS) as usize]=View::RawUav(lanes*width);
                     let got=host.dispatch(&root,&pso,&Dispatch {roots:vec![(0,Root::Constants(constants.clone()))],
                         views:&views,samplers:&[],groups:[1,1,1]}).unwrap();
@@ -21417,7 +21508,11 @@ mod tests {
                         data.get((offset/4) as usize..(offset/4+width) as usize)
                             .map_or_else(|| vec![0; width as usize], |v| v.to_vec())
                     };
-                    assert_eq!(got,vec![expected], "structured={structured} width={width} offset={offset} mode={mode}");
+                    assert_eq!(got,vec![expected], "structured={structured} width={width} offset={offset} mode={mode} len={len}");
+                    if width > 1 && mode == 2 && len < 4 {
+                        println!("DR21_A5_SHORT_NULL_EXACT width={width} offset={offset} len={len}");
+                    }
+                    }
                 }
                 println!("DR12_ABI_GPU_EXACT structured={structured} width={width} offset={offset} mode={mode}");
             }
