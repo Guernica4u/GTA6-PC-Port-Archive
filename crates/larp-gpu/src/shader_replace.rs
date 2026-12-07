@@ -281,8 +281,13 @@ struct Interface {
 fn entry(hash: &str, stage: &str) -> Option<&'static File> {
     let stage = STAGES.iter().find(|s| s.0 == stage)?.0;
     let key = ReplacementHash::parse(hash)?;
-    let file = files().get(&(key, stage))?;
-    if file.rays && !larp_shader::emit::host_inline_rt() {
+    select(files().get(&(key, stage))?, larp_shader::emit::host_inline_rt(), hash, stage)
+}
+
+/// The build of `file` a host runs: `file` itself, or on a host without inline ray queries
+/// (`inline_rt` false) its build without them if it has ray queries, or none.
+fn select<'a>(file: &'a File, inline_rt: bool, hash: &str, stage: &str) -> Option<&'a File> {
+    if file.rays && !inline_rt {
         // Its build without ray queries, where it has one: every ray a miss, as the
         // translations' on this host. The light shadow passes need it: they do not translate,
         // and without a replacement their dispatches are dropped, leaving their tiles of the
@@ -1611,6 +1616,93 @@ mod tests {
         assert!(!needs(Some(0x1)));
         assert!(!needs(Some(0)));
         assert!(!needs(None));
+    }
+
+    /// A container of these parts, in order.
+    fn container(parts: &[(&[u8; 4], Vec<u8>)]) -> Vec<u8> {
+        let header = 0x20 + 4 * parts.len();
+        let total = header + parts.iter().map(|(_, d)| 8 + d.len()).sum::<usize>();
+        let mut c = b"DXBC".to_vec();
+        c.extend([0; 16]);
+        c.extend(1u16.to_le_bytes());
+        c.extend(0u16.to_le_bytes());
+        c.extend((total as u32).to_le_bytes());
+        c.extend((parts.len() as u32).to_le_bytes());
+        let mut at = header;
+        for (_, data) in parts {
+            c.extend((at as u32).to_le_bytes());
+            at += 8 + data.len();
+        }
+        for (fourcc, data) in parts {
+            c.extend(*fourcc);
+            c.extend((data.len() as u32).to_le_bytes());
+            c.extend(data);
+        }
+        c
+    }
+
+    /// A compute replacement `load` accepts: a DXIL part (a program of shader model 6.6 whose
+    /// bitcode is its magic only), a `PSV0` part binding nothing, and an `SFI0` part of these
+    /// feature flags.
+    fn compute_replacement(flags: u64) -> Vec<u8> {
+        let mut dxil = ((5u32 << 16) | 0x66).to_le_bytes().to_vec();
+        dxil.extend(7u32.to_le_bytes()); // 28 bytes, in dwords
+        dxil.extend(b"DXIL");
+        dxil.extend(0x106u32.to_le_bytes());
+        dxil.extend(16u32.to_le_bytes()); // the bitcode, from byte 8 + 16
+        dxil.extend(4u32.to_le_bytes());
+        dxil.extend([0x42, 0x43, 0xC0, 0xDE]);
+        let psv = [0u32, 0].iter().flat_map(|w| w.to_le_bytes()).collect();
+        container(&[(b"DXIL", dxil), (b"PSV0", psv), (b"SFI0", flags.to_le_bytes().to_vec())])
+    }
+
+    /// On a host without inline ray queries, a replacement with ray queries is swapped for its
+    /// `no-rt/` build, which binds no structure view and picks none from the heap; one without
+    /// that build is not used (the translation stays); a host with them keeps the replacement.
+    /// The two hosts' translations are cached under different build keys.
+    #[test]
+    fn without_inline_ray_queries_the_no_rt_build_is_selected_without_structure_views() {
+        const TRACED: &str = "07c93bfb77fecebb";
+        const ALONE: &str = "96ccb14ef981fd85";
+        let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("larp-shader-replace-no-rt-{}-{unique}", std::process::id()));
+        std::fs::create_dir_all(dir.join("no-rt")).unwrap();
+        let rays = compute_replacement(super::SFI0_RAYTRACING_TIER_1_1);
+        for hash in [TRACED, ALONE] {
+            std::fs::write(dir.join(format!("{hash}.compute.dxil")), &rays).unwrap();
+            std::fs::write(dir.join(format!("{hash}.compute.views")), "0 3 0
+heap
+").unwrap();
+        }
+        std::fs::write(dir.join("no-rt").join(format!("{TRACED}.compute.dxil")), compute_replacement(0)).unwrap();
+        let files = super::read(&dir);
+        std::fs::remove_dir_all(&dir).unwrap();
+        let files = files.unwrap();
+
+        let traced = &files[&(TRACED.to_owned(), "compute")];
+        assert!(traced.rays);
+        assert!(!traced.views.is_empty() && traced.heap);
+        let no_rt = traced.no_rt.as_deref().expect("its no-rt build was attached");
+        assert!(!no_rt.rays);
+        assert!(no_rt.views.is_empty(), "the no-rt build binds no structure view");
+        assert!(!no_rt.heap, "the no-rt build picks no structure from the heap");
+
+        let select = |file, inline_rt| super::select(file, inline_rt, TRACED, "compute");
+        assert!(select(traced, false).is_some_and(|f| std::ptr::eq(f, no_rt)));
+        assert!(select(traced, true).is_some_and(|f| std::ptr::eq(f, traced)));
+        let alone = &files[&(ALONE.to_owned(), "compute")];
+        assert!(alone.rays && alone.no_rt.is_none());
+        assert!(select(alone, false).is_none(), "a ray-query build is never used without inline ray queries");
+        assert!(select(alone, true).is_some_and(|f| std::ptr::eq(f, alone)));
+
+        let key = |inline_rt| {
+            let mut hash = blake3::Hasher::new();
+            hash.update(b"the rest of the build key");
+            crate::shader_cache::hash_inline_rt(&mut hash, inline_rt);
+            *hash.finalize().as_bytes()
+        };
+        assert_ne!(key(false), key(true));
+        assert_eq!(key(true), *blake3::hash(b"the rest of the build key").as_bytes());
     }
 }
 
