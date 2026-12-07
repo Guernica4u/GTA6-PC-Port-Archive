@@ -2008,28 +2008,16 @@ impl State {
     /// descriptors its tables hold.
     /// False if the draw or dispatch must not run: a root SRV it reads
     /// could not be given a view.
-    pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
-        #[cfg(feature = "diagnostics")]
-        if crate::gpuvm::on() {
-            list.gpuvm
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .bind(self.pipeline, &p.name);
+    fn heap_textures_once(&self,list:&HostList,canon:&'static crate::records::Canon){
+        static FRAME:AtomicU64=AtomicU64::new(u64::MAX);
+        let frame=crate::frame::current();
+        if FRAME.swap(frame,Ordering::Relaxed)!=frame{
+            self.heap_textures(list,canon.heap(),canon.host);
         }
-        let l = &list.list;
-        // Textures picked by index, before anything asks for them.
-        self.early_textures(list, p, compute);
-        if crate::host::walls_trace() {
-            self.walls_census(p, compute);
-        }
-        let canon = crate::records::canon();
-        {
-            static FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
-            let frame = crate::frame::current();
-            if FRAME.swap(frame, Ordering::Relaxed) != frame {
-                self.heap_textures(list, canon.heap(), canon.host);
-            }
-        }
+    }
+
+    fn bind_heaps(&mut self,list:&HostList,canon:&'static crate::records::Canon){
+        let l=&list.list;
         // Heaps first: a root signature with directly indexed heaps must be set
         // after them, with both a view heap and a sampler heap bound.
         if self.host_heaps != self.heaps {
@@ -2058,6 +2046,43 @@ impl State {
             self.host_heaps = self.heaps;
             self.host_roots = [0; 2];
         }
+    }
+
+    // The canonical view heap is owned by the process-lifetime Canon.
+    // In the view-only native clear path it needs no per-list COM owner,
+    // title-heap reclassification or temporary heap vector.
+    fn bind_fill_heaps(&mut self, list: &HostList) {
+        let canon = crate::records::canon();
+        if self.heaps[1] != 0 {
+            self.bind_heaps(list, canon);
+            return;
+        }
+        if self.host_heaps != self.heaps {
+            // SAFETY: the canonical Heap is leaked by canon_heap(), and
+            // its HostHeap's OnceLock remains owned for the process lifetime.
+            unsafe { list.list.SetDescriptorHeaps(&[Some(canon.host.heap.clone())]); }
+            self.host_heaps = self.heaps;
+            self.host_roots = [0; 2];
+        }
+    }
+
+    pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
+        #[cfg(feature = "diagnostics")]
+        if crate::gpuvm::on() {
+            list.gpuvm
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .bind(self.pipeline, &p.name);
+        }
+        let l = &list.list;
+        // Textures picked by index, before anything asks for them.
+        self.early_textures(list, p, compute);
+        if crate::host::walls_trace() {
+            self.walls_census(p, compute);
+        }
+        let canon = crate::records::canon();
+        self.heap_textures_once(list,canon);
+        self.bind_heaps(list,canon);
         // The depth target a draw only tests, for the views of it that the
         // draw's shaders read (`readable`).
         let tested = if !compute && self.depth_state == DEPTH_READ {
@@ -2396,6 +2421,10 @@ impl State {
         let Some(&Root::View(address)) = self.roots_ref(compute).get(usize::from(slot)) else {
             return 0;
         };
+        #[cfg(test)]
+        if let Some(mapped)=crate::shadow::dr42_fixture_root(address){
+            return if low {mapped as u32}else{(mapped>>32) as u32};
+        }
         let cpu = crate::um::cpu_ask(address, 4, "root buffer");
         if cpu && writable {
             crate::um::cpu_pointer(address, 1, "writable pointer in root constants");
@@ -4462,6 +4491,32 @@ impl State {
             once!("a dispatch with a graphics pipeline");
             return;
         }
+        let eligible=!cfg!(feature="diagnostics") && flags==0 && y==1 && z==1
+            && (256..=32768).contains(&x) && p.stages.len()==1
+            && p.stages[0].translated().native_fill
+            && p.stages[0].shader.ambient.is_none() && p.stages[0].shader.probe.is_none()
+            && Self::native_fill_enabled();
+        let early=eligible && !crate::host::walls_trace() && self.heaps[0]!=0
+            && p.stages[0].page_param.is_none()
+            && p.stages[0].translated().tables.groups.is_empty()
+            && !p.stages[0].translated().host.root_srvs.contains(&victory_shader::emit::SLOT_MEMORY)
+            && !p.stages[0].translated().host.user_data.iter().any(|u|u.root==RootType::Other(victory_shader::emit::USER_MEMORY_CARD))
+            && !list.has_plane_late();
+        if early {
+            self.heap_textures_once(list,crate::records::canon());
+            if self.try_native_fill_with(list,x,true){
+                #[cfg(test)]
+                {
+                    DR36_NATIVE_ACTIVATIONS.set(DR36_NATIVE_ACTIVATIONS.get()+1);
+                    DR44_EARLY_FILL.set(DR44_EARLY_FILL.get()+1);
+                }
+                self.copied();
+                self.buffers_written();
+                DISPATCHED.fetch_add(1,Ordering::Relaxed);
+                self.after_dispatch(list,p);
+                return;
+            }
+        }
         #[cfg(feature = "diagnostics")]
         let binding = crate::clock::Instant::now();
         let bound = self.bind(list, p, true) && (!self.planes_due(list) || self.bind(list, p, true));
@@ -4523,7 +4578,16 @@ impl State {
         let _sample = crate::host::rtstamps::sample(|| &list.list, "game: compute");
         #[cfg(feature = "diagnostics")]
         self.tiled(list, p, true, false, None);
-        unsafe { list.list.Dispatch(x, y, z) };
+        let native_fill=eligible && !early && self.try_native_fill_with(list,x,false);
+        #[cfg(test)]
+        if native_fill {DR36_NATIVE_ACTIVATIONS.set(DR36_NATIVE_ACTIVATIONS.get()+1);}
+        if native_fill {
+            self.copied();
+            // The clear uses the already-bound canonical view heap.
+            // Neither root arguments nor the sampler heap changed.
+        } else {
+            unsafe { list.list.Dispatch(x, y, z) };
+        }
         #[cfg(feature = "diagnostics")]
         drop(_sample);
         #[cfg(feature = "diagnostics")]
@@ -4545,6 +4609,30 @@ impl State {
         self.buffers_written();
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
         self.after_dispatch(list, p);
+    }
+
+    fn native_fill_enabled()->bool{
+        #[cfg(test)]
+        if DR43_FORCE_TRANSFER_FALLBACK.get(){return false;}
+        static ON:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
+        *ON.get_or_init(||std::env::var_os("VICTORY_NATIVE_SEMANTIC_FILL").is_some_and(|v|v=="1"))
+    }
+
+    fn try_native_fill_with(&mut self,list:&HostList,groups:u32,early:bool)->bool{
+        if !early && (self.host_heaps!=self.heaps || self.host_roots[1]==0){return false;}
+        let roots=self.roots_ref(true);
+        let (Some(Root::View(dst)),Some(Root::Constants(values)))=(roots.first(),roots.get(1)) else{return false;};
+        let Some(&value)=values.first() else{return false;};
+        let dst=*dst;
+        list.native_fill_in_place(dst,u64::from(groups)*64*4,value,||{
+            if early{
+                self.bind_fill_heaps(list);
+                TESTED_DEPTH.set((0,false));
+                STORES.set(true);
+                WRITE_PAGES.set(false);
+                list.twins_written();
+            }
+        })
     }
 
     fn after_dispatch(&mut self, list: &HostList, p: &HostPipeline) {
@@ -6600,4 +6688,161 @@ fn builder_burst(nanos: u64) {
     }
     COUNT.fetch_add(1, Ordering::Relaxed);
     NANOS.fetch_add(nanos, Ordering::Relaxed);
+}
+
+#[cfg(test)]
+thread_local! {
+    static DR36_NATIVE_ACTIVATIONS:std::cell::Cell<usize>=const{std::cell::Cell::new(0)};
+    static DR43_FORCE_TRANSFER_FALLBACK:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};
+    static DR44_EARLY_FILL:std::cell::Cell<usize>=const{std::cell::Cell::new(0)};
+}
+
+#[test]
+fn dr43_native_fill_guest_paired(){
+    let _turn=crate::indirect::tests::warp_turn();
+    let host=crate::host::host().expect("WARP host");
+    let p=crate::pipeline::dr36_native_fill_guest_pipeline();
+    let heap=crate::records::canon().heap();
+    let mut failures=Vec::new();
+    for groups in [1u32,256,1024,32768]{
+        let n=groups as usize*64;
+        let words=n+64;
+        let dst=crate::shadow::dr36_placed_fixture((words*4) as u64);
+        let value=0x7fc00001u32;
+        let run=|native:bool|{
+            DR43_FORCE_TRANSFER_FALLBACK.set(!native);
+            unsafe{std::slice::from_raw_parts_mut(dst.data.cast::<u32>(),words).fill(0x5a5a5a5a);}
+            let list=host.new_list().unwrap();
+            let mut state=State::default();
+            state.set_pipeline(p);
+            state.set_heaps(&[std::ptr::from_ref(heap) as This]);
+            state.set_view(true,0,dst.address+128);
+            state.set_constants(true,1,&[value],0);
+            let before=DR36_NATIVE_ACTIVATIONS.get();
+            let early_before=DR44_EARLY_FILL.get();
+            let began=std::time::Instant::now();
+            state.dispatch_now(&list,groups,1,1,0);
+            let dispatch=began.elapsed().as_nanos();
+            assert_eq!(DR36_NATIVE_ACTIVATIONS.get()-before,usize::from(native&&groups>=256));
+            assert_eq!(DR44_EARLY_FILL.get()-early_before,usize::from(native&&groups>=256));
+            list.close();
+            let record=began.elapsed().as_nanos();
+            host.execute(&[&list]);
+            let total=began.elapsed().as_nanos();
+            unsafe{
+                let out=std::slice::from_raw_parts(dst.data.cast::<u32>(),words);
+                assert!(out[32..32+n].iter().all(|&x|x==value));
+                assert!(out[..32].iter().chain(&out[32+n..]).all(|&x|x==0x5a5a5a5a));
+                assert!(host.device.GetDeviceRemovedReason().is_ok());
+            }
+            list.reset();
+            DR43_FORCE_TRANSFER_FALLBACK.set(false);
+            (dispatch,record,total)
+        };
+        let cache_before=crate::descriptor::host::dr56_fill_cpu_hits();
+        for native in [false,true]{let _=run(native);}
+        let mut record=Vec::new();
+        let mut total=Vec::new();
+        for pair in 0..16{
+            let (b,c)=if pair%2==0{(run(false),run(true))}
+                else{let c=run(true);(run(false),c)};
+            println!("DR43_TRANSFER_GUEST mode=fill groups={groups} pair={pair} dispatch_ns={}/{} record_ns={}/{} total_ns={}/{}",b.0,c.0,b.1,c.1,b.2,c.2);
+            record.push((c.1 as f64/b.1 as f64-1.0)*100.0);
+            total.push((c.2 as f64/b.2 as f64-1.0)*100.0);
+        }
+        record.sort_by(f64::total_cmp);total.sort_by(f64::total_cmp);
+        let r=(record[7]+record[8])/2.0;
+        let t=(total[7]+total[8])/2.0;
+        println!("DR43_TRANSFER_GUEST_GATE mode=fill groups={groups} record_pct={r:+.6} total_pct={t:+.6}");
+        if r>0.0||t>0.0{failures.push((groups,r,t));}
+        if groups>=256 {
+            let hits=crate::descriptor::host::dr56_fill_cpu_hits()-cache_before;
+            assert!(hits>=16,"repeated exact placed fills must reuse dedicated CPU staging");
+            println!("DR56_FILL_CPU_CACHE groups={groups} hits={hits}");
+        }
+        // Independent same-route control; never changes the strict A/B gate.
+        if groups == 1 {
+            let mut aa_record = Vec::new();
+            let mut aa_total = Vec::new();
+            for _ in 0..16 {
+                let a = run(false);
+                let b = run(false);
+                aa_record.push((b.1 as f64/a.1 as f64-1.0)*100.0);
+                aa_total.push((b.2 as f64/a.2 as f64-1.0)*100.0);
+            }
+            aa_record.sort_by(f64::total_cmp);
+            aa_total.sort_by(f64::total_cmp);
+            println!("DR47_TRANSFER_AA mode=fill groups=1 record_pct={:+.6} total_pct={:+.6}",
+                (aa_record[7]+aa_record[8])/2.0,(aa_total[7]+aa_total[8])/2.0);
+        }
+    }
+    crate::object::slot::<extern "system" fn(This)->u32>(p,0x10)(p);
+    assert!(failures.is_empty(),"positive medians: {failures:?}");
+}
+
+#[test]
+fn dr36_native_fill_guest_activation_same_list() {
+    let _turn=crate::indirect::tests::warp_turn();
+    let host=crate::host::host().expect("WARP host");
+    let p=crate::pipeline::dr36_native_fill_guest_pipeline();
+    let heap=crate::records::canon().heap();
+    let dst=crate::shadow::dr36_placed_fixture(65536+512);
+    let words=(65536+512)/4;
+    unsafe {std::slice::from_raw_parts_mut(dst.data.cast::<u32>(),words).fill(0x5a5a5a5a);}
+    let list=host.new_list().unwrap();
+    let mut state=State::default();
+    state.set_pipeline(p);
+    state.set_heaps(&[std::ptr::from_ref(heap) as This]);
+    let before=DR36_NATIVE_ACTIVATIONS.get();
+    for (groups,offset,value) in [(256u32,128u64,1u32),(1,65536+128,2),(256,128,3)] {
+        state.set_view(true,0,dst.address+offset);
+        state.set_constants(true,1,&[value],0);
+        state.dispatch_now(&list,groups,1,1,0);
+    }
+    assert_eq!(DR36_NATIVE_ACTIVATIONS.get()-before,2);
+    list.close();
+    host.execute(&[&list]);
+    unsafe {
+        let out=std::slice::from_raw_parts(dst.data.cast::<u32>(),words);
+        assert!(out[..32].iter().all(|&x|x==0x5a5a5a5a));
+        assert!(out[32..16416].iter().all(|&x|x==3));
+        assert!(out[16416..16480].iter().all(|&x|x==2));
+        assert!(out[16480..].iter().all(|&x|x==0x5a5a5a5a));
+        assert!(host.device.GetDeviceRemovedReason().is_ok());
+    }
+    list.reset();
+    crate::object::slot::<extern "system" fn(This)->u32>(p,0x10)(p);
+    println!("DR58_FILL_SAME_LIST exact native/fallback/native");
+}
+
+#[test]
+fn dr36_native_fill_guest_activation() {
+    let _turn=crate::indirect::tests::warp_turn();
+    let host=crate::host::host().expect("WARP host");
+    let p=crate::pipeline::dr36_native_fill_guest_pipeline();
+    let heap=crate::records::canon().heap();
+    let dst=crate::shadow::dr36_placed_fixture(65536+256);
+    for groups in [256u32,1]{
+        let n=groups as usize*64;
+        unsafe{std::slice::from_raw_parts_mut(dst.data.cast::<u32>(),16448).fill(0x5a5a5a5a);}
+        let list=host.new_list().unwrap();
+        let mut state=State::default();
+        state.set_pipeline(p);
+        state.set_heaps(&[std::ptr::from_ref(heap) as This]);
+        state.set_view(true,0,dst.address+128);
+        state.set_constants(true,1,&[0x7fc00001],0);
+        let before=DR36_NATIVE_ACTIVATIONS.get();
+        state.dispatch_now(&list,groups,1,1,0);
+        assert_eq!(DR36_NATIVE_ACTIVATIONS.get()-before,usize::from(groups==256));
+        list.close();host.execute(&[&list]);
+        unsafe{
+            let out=std::slice::from_raw_parts(dst.data.cast::<u32>(),16448);
+            assert!(out[32..32+n].iter().all(|&x|x==0x7fc00001));
+            assert!(out[..32].iter().chain(&out[32+n..]).all(|&x|x==0x5a5a5a5a));
+            assert!(host.device.GetDeviceRemovedReason().is_ok());
+        }
+        list.reset();
+        println!("DR36_GUEST_FILL_EXACT groups={groups} native={}",groups==256);
+    }
+    crate::object::slot::<extern "system" fn(This)->u32>(p,0x10)(p);
 }

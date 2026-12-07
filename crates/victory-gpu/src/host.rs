@@ -2422,6 +2422,7 @@ struct Deferred {
     /// descriptor heaps): the title may release its objects before it
     /// submits the list.
     kept: Vec<windows::core::IUnknown>,
+    native_fill_slots: Vec<place::FillLease>,
     /// The pipelines [`HostList::bind_pipeline`] kept, by address.
     bound: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
     /// Title memory in place the list's commands read, by address: alive
@@ -3739,6 +3740,7 @@ pub(crate) mod indirects;
 pub mod node_test;
 mod panel;
 mod place;
+pub(crate) use place::FillCache;
 pub(crate) mod rec;
 #[cfg(test)]
 mod rtbench;
@@ -5482,6 +5484,10 @@ impl HostList {
     }
 
     /// The depth planes used before their pass since the last call.
+    pub(crate) fn has_plane_late(&self)->bool {
+        !self.plane_late.lock().unwrap_or_else(|e|e.into_inner()).is_empty()
+    }
+
     pub(crate) fn take_plane_late(&self) -> Vec<LatePlane> {
         std::mem::take(&mut *self.plane_late.lock().unwrap_or_else(|e| e.into_inner()))
     }

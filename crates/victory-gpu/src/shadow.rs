@@ -31,6 +31,9 @@ use crate::watch::PAGE;
 pub(crate) struct Shadow {
     /// The bytes of `buffer`, once asked.
     width: std::sync::OnceLock<u64>,
+    // Immutable descriptor facts for native transfer admission.
+    native_buffer: std::sync::OnceLock<Option<(u64,bool)>>,
+    pub(crate) native_fill_cache: std::sync::OnceLock<crate::host::FillCache>,
     pub(crate) buffer: ID3D12Resource,
     data: *mut u8,
     gpu: u64,
@@ -1045,6 +1048,27 @@ impl Shadow {
     }
 
     /// The bytes of the host buffer.
+    // Validate the entire guest range and its placed host extent together.
+    pub(crate) fn native_buffer_offset(&self,address:u64,len:u64,uav:bool)->Option<u64>{
+        let placed=self.place.as_ref()?;
+        let guest=address.checked_sub(self.start)?;
+        if len==0 || guest.checked_add(len)?>self.len {return None;}
+        let offset=guest.checked_add(placed.1)?;
+        if offset.checked_add(len)?>self.native_buffer_width(uav)? {return None;}
+        Some(offset)
+    }
+
+    pub(crate) fn native_buffer_width(&self, uav:bool) -> Option<u64> {
+        use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_DIMENSION_BUFFER,D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
+        let (width, writable)=(*self.native_buffer.get_or_init(|| {
+            // SAFETY: immutable metadata of this retained resource.
+            let desc=unsafe {self.buffer.GetDesc()};
+            (desc.Dimension==D3D12_RESOURCE_DIMENSION_BUFFER).then_some(
+                (desc.Width,desc.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)))
+        }))?;
+        (!uav || writable).then_some(width)
+    }
+
     pub(crate) fn width(&self) -> u64 {
         // SAFETY: a live buffer.
         *self
@@ -1058,6 +1082,8 @@ impl Shadow {
         LIVE[1].fetch_add(len, Ordering::Relaxed);
         Shadow {
             width: Default::default(),
+            native_buffer: Default::default(),
+            native_fill_cache: Default::default(),
             buffer,
             data,
             gpu,
@@ -2062,4 +2088,93 @@ pub(crate) fn near(va: u64) -> String {
         ));
     }
     text
+}
+
+#[cfg(test)]
+thread_local! {
+    static DR36_PLACED:std::cell::RefCell<Vec<(u64,u64)>>=const{std::cell::RefCell::new(Vec::new())};
+}
+
+#[cfg(test)]
+pub(crate) fn dr36_fixture_placeable(at:u64,len:u64)->bool {
+    DR36_PLACED.with(|ranges|ranges.borrow().iter().any(|&(start,end)|
+        at>=start && at.checked_add(len).is_some_and(|last|last<=end)))
+}
+
+#[cfg(test)]
+pub(crate) struct Dr36Placed {
+    pub(crate) address:u64,
+    pub(crate) data:*mut u8,
+    chunk:u32,
+}
+
+// Test-only modeled UM range. Real placed buffers and canonical SRV/UAV
+// descriptors are used by the unmodified translated shader.
+#[cfg(test)]
+pub(crate) fn dr42_fixture_root(at:u64)->Option<u64>{
+    DR36_PLACED.with(|ranges|{
+        let ranges=ranges.borrow();
+        let i=ranges.iter().position(|&(a,b)|at>=a&&at<b)?;
+        let start=ranges[i].0;
+        Some(u64::from(victory_shader::emit::RECORDS_SPACE)+(i as u64+1)*(2<<30)+(at-start))
+    })
+}
+
+#[cfg(test)]
+impl Drop for Dr36Placed {
+    fn drop(&mut self){
+        let canon=crate::records::canon().host;
+        let first=victory_shader::emit::records();
+        canon.null_raw_at(first+self.chunk);
+        canon.null_raw_uav_at(first+victory_shader::emit::RECORDS_CHUNKS+self.chunk);
+        unregister(self.address as usize,self.address);
+        DR36_PLACED.with(|r|r.borrow_mut().retain(|&(a,_)|a!=self.address));
+    }
+}
+
+// Real WARP placed buffers model the platform UM mapping boundary only.
+// The normal Shadow registry, ownership, range lookup and GPU writes run.
+#[cfg(test)]
+pub(crate) fn dr36_placed_fixture(len:u64)->Dr36Placed {
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+    let host=crate::host::host().expect("WARP host");
+    let desc=D3D12_RESOURCE_DESC {
+        Dimension:D3D12_RESOURCE_DIMENSION_BUFFER,Width:len,Height:1,
+        DepthOrArraySize:1,MipLevels:1,SampleDesc:DXGI_SAMPLE_DESC{Count:1,Quality:0},
+        Layout:D3D12_TEXTURE_LAYOUT_ROW_MAJOR,Flags:D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        ..Default::default()
+    };
+    let allocation=unsafe{host.device.GetResourceAllocationInfo(0,&[desc])};
+    let mut heap:Option<ID3D12Heap>=None;
+    unsafe{host.device.CreateHeap(&D3D12_HEAP_DESC {
+        SizeInBytes:allocation.SizeInBytes,Alignment:allocation.Alignment,
+        Properties:D3D12_HEAP_PROPERTIES{Type:D3D12_HEAP_TYPE_CUSTOM,
+            CPUPageProperty:D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
+            MemoryPoolPreference:D3D12_MEMORY_POOL_L0,..Default::default()},
+        Flags:D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+    },&mut heap).unwrap();}
+    let heap=heap.unwrap();
+    let mut buffer:Option<ID3D12Resource>=None;
+    unsafe{host.device.CreatePlacedResource(&heap,0,&desc,D3D12_RESOURCE_STATE_COMMON,None,&mut buffer).unwrap();}
+    let buffer=buffer.unwrap();
+    let mut data=std::ptr::null_mut();
+    unsafe{buffer.Map(0,None,Some(&mut data)).unwrap();}
+    let address=data as u64;
+    let gpu=unsafe{buffer.GetGPUVirtualAddress()};
+    crate::inplace::counted(false,len);
+    let shadow=Arc::new(Shadow::placed(crate::inplace::Placed{buffer,heap,gpu,bias:0},address,len,false));
+    buffers().insert((address,address as usize),Entry{end:address+len,shadow:Some(shadow)});
+    let chunk=DR36_PLACED.with(|r|{
+        let mut r=r.borrow_mut();
+        let chunk=r.len() as u32+1;
+        r.push((address,address+len));
+        chunk
+    });
+    let canon=crate::records::canon().host;
+    let first=victory_shader::emit::records();
+    let shadow=crate::shadow::find(address,1).expect("fixture shadow");
+    canon.raw_at(first+chunk,&shadow.buffer,0,len);
+    canon.raw_uav_at(first+victory_shader::emit::RECORDS_CHUNKS+chunk,&shadow.buffer,0,len);
+    Dr36Placed{address,data:data.cast(),chunk}
 }

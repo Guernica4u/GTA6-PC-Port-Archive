@@ -194,3 +194,48 @@ fn global_subdword_loads_read_all_bytes_and_extend_the_sign() {
         "neither hardware nor WARP exercised all load forms"
     );
 }
+
+#[test]
+fn dr32_native_fill_original_shader_exact() {
+    let _one=super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e|e.into_inner());
+    let root=|kind,slot,user_data,sgprs| RootParam { root:kind,table_offset_dwords:0,
+        sgprs,base_register:0,user_data,slot };
+    let used=|kind,slot,user_data| UsedResource { kind,root:RootType::Descriptor,
+        table_offset_dwords:0,lower_bound:0,stride:1,dwords:4,user_data,slot };
+    let native=NativeProgram { stage:HwStage::Cs,wave64:false,vgprs:3,
+        layout:vec![root(RootType::Descriptor,0,0,2),root(RootType::Constants,1,2,1)],
+        used:vec![used(ResourceType::Uav,0,0)],
+        io:StageIo::Cs(ComputeIo { rsrc2:3 << 1 | 1 << 7,threads:[64,1,1] }),
+        code:[0x8F04_8803u32,0x3404_0082,0x4A04_0404,0x7E02_0202,0xDC70_8000,0x0000_0102,0xBF81_0000].into_iter().flat_map(u32::to_le_bytes).collect() };
+    let p=ir::build(&native.code,native.wave64,native.vgprs).expect("native IR");
+    let st=structure::structure(&p).expect("structure");
+    let res=resource::track(&p,&native.layout,native.stage,Some(&st)).expect("resources");
+    let io=io::raise(&p,&native).expect("IO");
+    let l=lower::lower(&lower::Parts {native:&native,p:&p,st:&st,io:&io,res:&res,
+        inputs:Vec::new(),outputs:Vec::new(),prims:Vec::new(),mesh_stride:0}).expect("lower");
+    let shader=HostShader {stage:HwStage::Cs,dxil:l.dxil,user_data:l.user_data,samplers:l.samplers,
+        static_samplers:Vec::new(),root_cbvs:l.root_cbvs,root_srvs:l.root_srvs,root_uavs:l.root_uavs,
+        root_indexed_views:res.root_indexed_views,half_views:l.half_views};
+    if let Ok(mut v)=validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        v.validate(&mut shader.dxil.clone()).expect("DXIL validation");
+    }
+    assert!(shader.root_cbvs.is_empty());
+    assert_eq!(shader.root_srvs, Vec::<u8>::new());
+    assert_eq!(shader.root_uavs, vec![0]);
+    let host=Host::new(true).expect("WARP host");
+    let (root,pso)=host.compute_pipeline(&shader).expect("pipeline");
+    for groups in [1u32,257,1024] {
+        let n=(groups*64) as usize;
+        let sentinel=0x5a5a5a5a;
+        for value in [0u32,0x7fc00001] {
+            let mut ud=vec![0u32;shader.user_data_dwords().max(1) as usize];
+            let u=shader.user_data.iter().find(|u|u.root==RootType::Constants&&u.slot==1&&u.dword==0).expect("fill constant");
+            ud[u.index as usize]=value;
+            let out=host.dispatch(&root,&pso,&Dispatch {roots:vec![(0,Root::Constants(ud)),(1,Root::Uav(vec![sentinel;n+64]))],
+                views:&[],samplers:&[],groups:[groups,1,1]}).expect("translated fill");
+            assert!(out[0][..n].iter().all(|&v|v==value));
+            assert!(out[0][n..].iter().all(|&v|v==sentinel));
+        }
+        println!("DR32_FILL_ORIGINAL_EXACT groups={groups}");
+    }
+}
