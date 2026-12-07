@@ -4,7 +4,7 @@
 
 use std::ffi::c_void;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::object::{self, E_NOTIMPL, FENCE, HRESULT, Iid, Object, S_OK, Table, This, guid};
 use crate::resource::PAGEABLE_IIDS;
@@ -28,6 +28,9 @@ struct Fence {
     /// address.
     value: AtomicU64,
     flags: u32,
+    /// True while `waiters` may be non-empty; paired with `value` via `SeqCst`
+    /// Dekker ordering so [`set`] skips locking `waiters` when nobody waits.
+    has_waiters: AtomicBool,
     /// Events to set once the value reaches theirs (handles as integers).
     waiters: Mutex<Vec<(u64, usize)>>,
 }
@@ -49,6 +52,7 @@ pub(crate) extern "system" fn create(
         object: Object::new(&FUNCTIONS),
         value: AtomicU64::new(initial),
         flags,
+        has_waiters: AtomicBool::new(false),
         waiters: Mutex::new(Vec::new()),
     });
     object::hand_out(FENCE, fence, iid, &FENCE_IIDS, out)
@@ -82,7 +86,7 @@ pub(crate) fn value(this: This) -> u64 {
 extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c_void) -> HRESULT {
     let _zone = larp_tracy::zone!("fence: SetEventOnCompletion");
     let fence = fence(this);
-    let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
+    // Lock-free fast path when the fence has already reached `value`.
     if fence.value.load(Ordering::Acquire) >= value {
         if !event.is_null() {
             set_event(event as usize);
@@ -94,7 +98,6 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
         // (`crate::host::late`) the signal may be behind them: they are
         // settled, which sets it.
         if crate::host::late() {
-            drop(waiters);
             crate::host::settle_for_fence();
             if fence.value.load(Ordering::Acquire) >= value {
                 return S_OK;
@@ -107,26 +110,62 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
         tracing::warn!(value, "fence: a blocking wait (no event) is not implemented; refused");
         return E_NOTIMPL;
     }
-    waiters.push((value, event as usize));
-    #[cfg(feature = "diagnostics")]
-    crate::copystat::fence_asked(event as usize);
+    let reached_now = {
+        let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
+        // Dekker pair with `set`: publish `has_waiters = true` with SeqCst
+        // before re-reading `value` with SeqCst.
+        fence.has_waiters.store(true, Ordering::SeqCst);
+        if fence.value.load(Ordering::SeqCst) >= value {
+            if waiters.is_empty() {
+                fence.has_waiters.store(false, Ordering::Release);
+            }
+            true
+        } else {
+            waiters.push((value, event as usize));
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::fence_asked(event as usize);
+            false
+        }
+    };
+    if reached_now {
+        set_event(event as usize);
+    }
     S_OK
 }
 /// Moves the fence to `value` and sets the events that waited for it.
 pub(crate) fn set(this: This, value: u64) {
     let fence = fence(this);
-    let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
-    fence.value.store(value, Ordering::Release);
+    // Dekker pair with `set_event_on_completion`: publish `value` with SeqCst
+    // before checking `has_waiters` with SeqCst.
+    fence.value.store(value, Ordering::SeqCst);
     crate::framewaits::reached(this as usize, value);
-    waiters.retain(|&(wanted, event)| {
-        let reached = wanted <= value;
-        if reached {
-            set_event(event);
-            #[cfg(feature = "diagnostics")]
-            crate::copystat::fence_set(event);
-        }
-        !reached
-    });
+    if !fence.has_waiters.load(Ordering::SeqCst) {
+        return;
+    }
+    let mut inline = [0usize; 8];
+    let mut inline_len = 0usize;
+    let mut overflow: Vec<usize> = Vec::new();
+    {
+        let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
+        waiters.retain(|&(wanted, event)| {
+            let reached = wanted <= value;
+            if reached {
+                if inline_len < inline.len() {
+                    inline[inline_len] = event;
+                    inline_len += 1;
+                } else {
+                    overflow.push(event);
+                }
+            }
+            !reached
+        });
+        fence.has_waiters.store(!waiters.is_empty(), Ordering::Release);
+    }
+    for &event in inline[..inline_len].iter().chain(overflow.iter()) {
+        set_event(event);
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::fence_set(event);
+    }
 }
 pub(crate) extern "system" fn signal(this: This, value: u64) -> HRESULT {
     set(this, value);
@@ -157,3 +196,103 @@ static FUNCTIONS: Table<24> = {
     f[12] = gpu_address as *const (); // 0x60
     Table(f)
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Barrier};
+    use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+    use windows_sys::Win32::System::Threading::{CreateEventW, ResetEvent, WaitForSingleObject};
+
+    struct OwnedFence(This);
+    // SAFETY: `Fence` is thread-safe (`AtomicU64` + `AtomicBool` + `Mutex`).
+    unsafe impl Send for OwnedFence {}
+    unsafe impl Sync for OwnedFence {}
+
+    impl OwnedFence {
+        fn new(initial: u64) -> Self {
+            let mut out = std::ptr::null();
+            let hr = create(std::ptr::null(), initial, 0, &FENCE_IIDS[0], &mut out);
+            assert_eq!(hr, S_OK);
+            assert!(!out.is_null());
+            Self(out)
+        }
+    }
+
+    impl Drop for OwnedFence {
+        fn drop(&mut self) {
+            release(self.0);
+        }
+    }
+
+    #[test]
+    fn set_and_set_event_on_completion_dekker_race_never_loses_wakeup() {
+        const ITERS: u64 = 5_000;
+        let f = Arc::new(OwnedFence::new(0));
+        // SAFETY: creating a manual-reset Win32 event.
+        let event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+        assert!(!event.is_null());
+
+        let ready = Arc::new(Barrier::new(2));
+        let done_step = Arc::new(Barrier::new(2));
+
+        let f_sig = f.clone();
+        let r_sig = ready.clone();
+        let d_sig = done_step.clone();
+        let signaler = std::thread::spawn(move || {
+            for target in 1..=ITERS {
+                r_sig.wait();
+                set(f_sig.0, target);
+                d_sig.wait();
+            }
+        });
+
+        for target in 1..=ITERS {
+            // SAFETY: valid event handle.
+            unsafe { ResetEvent(event) };
+            ready.wait();
+            assert_eq!(set_event_on_completion(f.0, target, event), S_OK);
+            // SAFETY: valid event handle; must become signaled promptly with zero lost wakeups.
+            let waited = unsafe { WaitForSingleObject(event, 5_000) };
+            assert_eq!(waited, WAIT_OBJECT_0, "lost fence wakeup at target {target}");
+            done_step.wait();
+        }
+
+        signaler.join().unwrap();
+        // SAFETY: valid event handle.
+        unsafe { CloseHandle(event) };
+        assert!(!fence(f.0).has_waiters.load(Ordering::Acquire));
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_uncontended_fence_set_lockfree_vs_mutex() {
+        use std::time::Instant;
+
+        const ITERS: u64 = 2_000_000;
+        let f = OwnedFence::new(0);
+
+        // Baseline: Mutex lock + store on every signal.
+        let m = Mutex::new(Vec::<(u64, usize)>::new());
+        let val = AtomicU64::new(0);
+        let t0 = Instant::now();
+        for i in 1..=ITERS {
+            let mut g = m.lock().unwrap();
+            val.store(i, Ordering::Release);
+            g.retain(|&(w, _)| w > i);
+        }
+        let mutex_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        // New: lock-free Dekker check when no waiters are registered.
+        let t0 = Instant::now();
+        for i in 1..=ITERS {
+            set(f.0, i);
+        }
+        let fast_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        eprintln!(
+            "fence::set without waiters ({ITERS} signals): Mutex {mutex_ms:.2} ms -> Dekker fast-path {fast_ms:.2} ms ({:.2}x)",
+            mutex_ms / fast_ms.max(0.001)
+        );
+    }
+}
