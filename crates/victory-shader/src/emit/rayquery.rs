@@ -458,7 +458,31 @@ impl<'a> IrIndex<'a> {
 
     /// Computes the natural loop for header `h` (union of all back-edges `u -> h`
     /// where `h` dominates `u`).
-    fn natural_loop(&self, h: usize) -> Option<HashSet<usize>> {
+    fn natural_loop(&self,h:usize)->Option<HashSet<usize>> {
+        let rank=self.rpo[h];
+        if rank==usize::MAX {return None;}
+        // A reachable dominator cannot follow its dominated node in RPO.
+        // Forward predecessors cannot be back-edges; avoid walking idoms.
+        let mut edges=self.p.blocks[h].preds.iter().copied()
+            .filter(|&pred|self.rpo.get(pred).is_some_and(|&r|r!=usize::MAX&&r>=rank)
+                && self.dominates(h,pred));
+        let first=edges.next()?;
+        let mut body=HashSet::new();
+        body.insert(h);
+        let mut work=Vec::new();
+        for u in std::iter::once(first).chain(edges) {
+            if body.insert(u) {work.push(u);}
+        }
+        while let Some(b)=work.pop() {
+            for &pred in &self.p.blocks[b].preds {
+                if body.insert(pred) {work.push(pred);}
+            }
+        }
+        Some(body)
+    }
+
+    #[cfg(test)]
+    fn natural_loop_prior(&self, h: usize) -> Option<HashSet<usize>> {
         let mut back_edges = Vec::new();
         for &pred in &self.p.blocks[h].preds {
             if self.dominates(h, pred) {
@@ -517,7 +541,7 @@ impl<'a> IrIndex<'a> {
             if !self.dominates(h, target_block) {
                 continue;
             }
-            if let Some(body) = self.natural_loop(h)
+            if let Some(body) = self.natural_loop_prior(h)
                 && body.contains(&target_block)
             {
                 let better = best
@@ -8243,6 +8267,51 @@ mod tests {
         words.push(0xBF81_0000);
         let code:Vec<_>=words.iter().flat_map(|w|w.to_le_bytes()).collect();
         crate::ir::build(&code,false,8).unwrap()
+    }
+
+    #[test]
+    fn backedge_prefilter_matches_original_every_header() {
+        for n in [1,2,8,64,256] {
+            for back_edge in [false,true] {
+                let p=loop_fixture(n,back_edge);
+                let ir=IrIndex::build(&p);
+                for h in 0..p.blocks.len() {
+                    assert_eq!(ir.natural_loop(h),ir.natural_loop_prior(h));
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore="paired incremental backedge analysis benchmark"]
+    fn natural_loop_prefilter_bench() {
+        use std::{hint::black_box,time::Instant};
+        for n in [8,64,256] {
+            for back_edge in [false,true] {
+                let p=loop_fixture(n,back_edge);
+                let ir=IrIndex::build(&p);
+                let arm=|new:bool| {
+                    let start=Instant::now();
+                    let mut digest=0usize;
+                    for _ in 0..128 {
+                        for h in 0..p.blocks.len() {
+                            let body=if new {ir.natural_loop(black_box(h))}
+                                else {ir.natural_loop_prior(black_box(h))};
+                            digest=digest.wrapping_add(body.as_ref().map_or(0,HashSet::len));
+                            black_box(body);
+                        }
+                    }
+                    (start.elapsed().as_nanos(),digest)
+                };
+                let expected=arm(false).1;assert_eq!(arm(true).1,expected);
+                for block in 0..16 {
+                    for new in if block%2==0 {[false,true,true,false]} else {[true,false,false,true]} {
+                        let (ns,digest)=arm(new);assert_eq!(digest,expected);
+                        println!("natural_loop,{n}_{back_edge},{block},{new},{ns},{digest}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]
