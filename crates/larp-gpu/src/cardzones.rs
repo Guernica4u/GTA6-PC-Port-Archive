@@ -237,6 +237,12 @@ impl OnList {
     }
 }
 
+/// Discards any recorded marks on a list that is skipped without submission,
+/// so `landed` does not read stale or unpopulated GPU timestamps for it.
+pub(crate) fn discard(list: &HostList) {
+    list.zones.reset();
+}
+
 /// A heap of `count` timestamps for a list and its read-back buffer: one
 /// for each mark the list may take, the close's, and the one a close that
 /// measures its read-back takes.
@@ -955,7 +961,10 @@ pub(crate) fn report() {
     // Per queue, by the waits put on it: how its submissions stood.
     let mut stood: Vec<String> = Vec::new();
     for queue in 0..2 {
-        let hz = crate::host::host().and_then(|h| h.queue_clock(queue)).map(|(_, hz)| hz).filter(|&hz| hz != 0);
+        let hz = crate::host::host_if_initialized()
+            .and_then(|h| h.queue_clock(queue))
+            .map(|(_, hz)| hz)
+            .filter(|&hz| hz != 0);
         let gaps = between(queue, hz.map_or(0, |hz| hz * SENT_LATE_MS / 1000));
         let Some(sums) = SUMS[queue].lock().unwrap_or_else(|e| e.into_inner()).take() else {
             continue;
