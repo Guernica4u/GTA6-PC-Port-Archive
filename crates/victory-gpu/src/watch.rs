@@ -216,6 +216,26 @@ pub(crate) fn nothing_new_quick(start: usize, end: usize, ranged: u64) -> Option
     }
 }
 
+/// Lock-free check whether `[start, end)` is known by its guard or soft-table
+/// bits and high-water stamps to be unchanged since `asking` (captured via
+/// [`next_asking`] before reading the title bytes). Returns `false`
+/// conservatively when the range is empty, GPU-only, not published/settled, or
+/// has a write/remap stamp newer than `asking`. Never acquires the journal lock
+/// or mutates diagnostic counters.
+pub(crate) fn unchanged_by_bits(start: usize, end: usize, asking: u64) -> bool {
+    if start >= end || asking == 0 || !quick_clean() || gpu_only(start, end) {
+        return false;
+    }
+    let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+    if crate::soft::involved(start, end) {
+        return soft_known()
+            && soft_blocks_settled(first, last)
+            && newest_in(first, last).is_some_and(|newest| newest <= asking)
+            && crate::soft::newest_in(first, last).is_some_and(|newest| newest <= asking);
+    }
+    published(start, end) && newest_in(first, last).is_some_and(|newest| newest <= asking)
+}
+
 /// Whether a range that the runtime's table shows in part or whole is said
 /// to have nothing new from its bits (`VICTORY_SOFT_KNOWN=0`: asked, as
 /// before; A/B-able by that name).
@@ -7296,6 +7316,38 @@ mod watch_reservation_tests {
         // Zero-length forget removes B by containing address.
         forget_watch_reservations(base_b + PAGE, 0);
         assert_eq!(registered_watch_reservation(base_b), None);
+    }
+
+    #[test]
+    fn unchanged_by_bits_tracks_published_newest_and_beside() {
+        let _one = one_test_at_a_time();
+        let page = 0x5_4000_0000usize / PAGE;
+        let start = page * PAGE;
+        let end = start + PAGE;
+
+        PUBLISHED.clear(page);
+        BESIDE.clear(page);
+
+        let before = next_asking();
+        assert!(!unchanged_by_bits(start, start, before), "empty range is never clean");
+        assert!(!unchanged_by_bits(start, end, 0), "asking == 0 is never clean");
+        assert!(!unchanged_by_bits(start, end, before), "unpublished block is not clean");
+
+        PUBLISHED.set(page);
+        assert!(unchanged_by_bits(start, end, before), "published block with no newer write is clean");
+
+        // A newer note in this bucket invalidates the earlier asking.
+        let newer = next_asking();
+        newest_raise(page, newer);
+        assert!(!unchanged_by_bits(start, end, before), "write after asking invalidates");
+        assert!(unchanged_by_bits(start, end, newer), "asking at or after write is clean again");
+
+        // A write placed beside the guard clears cleanliness even while PUBLISHED is set.
+        BESIDE.set(page);
+        assert!(!unchanged_by_bits(start, end, newer), "BESIDE invalidates");
+
+        BESIDE.clear(page);
+        PUBLISHED.clear(page);
     }
 }
 
