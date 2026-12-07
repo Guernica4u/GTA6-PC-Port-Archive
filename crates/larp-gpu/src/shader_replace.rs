@@ -1670,9 +1670,7 @@ mod tests {
         let rays = compute_replacement(super::SFI0_RAYTRACING_TIER_1_1);
         for hash in [TRACED, ALONE] {
             std::fs::write(dir.join(format!("{hash}.compute.dxil")), &rays).unwrap();
-            std::fs::write(dir.join(format!("{hash}.compute.views")), "0 3 0
-heap
-").unwrap();
+            std::fs::write(dir.join(format!("{hash}.compute.views")), "0 3 0\nheap\n").unwrap();
         }
         std::fs::write(dir.join("no-rt").join(format!("{TRACED}.compute.dxil")), compute_replacement(0)).unwrap();
         let files = super::read(&dir);

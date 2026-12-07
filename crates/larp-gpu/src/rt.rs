@@ -231,7 +231,7 @@ fn made() -> Option<&'static Ready> {
 /// title's structure builder stays hooked and builds nothing, as without the tier before.
 pub(crate) fn inline_rt(device: &ID3D12Device) -> bool {
     let tier = crate::host::raytracing_tier(device).unwrap_or(0);
-    let env = std::env::var("LARP_RT").is_ok_and(|v| matches!(v.trim(), "0" | "off"));
+    let env = larp_core::switch::off("LARP_RT");
     let off = env || TURNED_OFF.load(Ordering::Relaxed);
     let on = tier >= D3D12_RAYTRACING_TIER_1_1.0 && !off;
     if !on {
