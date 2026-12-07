@@ -121,7 +121,7 @@ impl Pool {
             tracing::warn!(error = %e, "heap for small buffers could not be made resident; committed ones are made");
             return None;
         }
-        crate::ledger::note(&heap, crate::ledger::slot_at("card buffer pool", caller, true), BLOCK, || {
+        crate::ledger::note_owned(&heap, crate::ledger::slot_at("card buffer pool", caller, true), BLOCK, crate::memowners::Heap::Default, || {
             format!("a {} MB heap of small card buffers", BLOCK >> 20)
         });
         self.blocks.push(Block { heap, used: 0 });

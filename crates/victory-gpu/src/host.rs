@@ -10813,9 +10813,13 @@ impl Host {
         if made.is_ok()
             && let Some(b) = &buffer
         {
-            crate::ledger::note(b, crate::ledger::slot_at("shared buffers", caller, false), crate::ledger::buffer_bytes(size), || {
-                format!("a shared buffer of {} MB", size >> 20)
-            });
+            crate::ledger::note_owned(
+                b,
+                crate::ledger::slot_at("shared buffers", caller, false),
+                crate::ledger::buffer_bytes(size),
+                crate::memowners::Heap::Custom,
+                || format!("a shared buffer of {} MB", size >> 20),
+            );
         }
         match made {
             Ok(()) => Some((buffer?, data.cast())),
@@ -10913,9 +10917,13 @@ impl Host {
         if made.is_ok()
             && let Some(b) = &buffer
         {
-            crate::ledger::note(b, crate::ledger::slot_at("mapped card buffers", caller, true), crate::ledger::buffer_bytes(size), || {
-                format!("a mapped card buffer of {} MB", size >> 20)
-            });
+            crate::ledger::note_owned(
+                b,
+                crate::ledger::slot_at("mapped card buffers", caller, true),
+                crate::ledger::buffer_bytes(size),
+                crate::memowners::Heap::GpuUpload,
+                || format!("a mapped card buffer of {} MB", size >> 20),
+            );
         }
         match made {
             Ok(()) => Some((buffer?, data.cast())),
@@ -10986,9 +10994,13 @@ impl Host {
         if made.is_ok()
             && let Some(b) = &buffer
         {
-            crate::ledger::note(b, crate::ledger::slot_at("card buffers", caller, true), crate::ledger::buffer_bytes(size), || {
-                format!("a card buffer of {} MB", size >> 20)
-            });
+            crate::ledger::note_owned(
+                b,
+                crate::ledger::slot_at("card buffers", caller, true),
+                crate::ledger::buffer_bytes(size),
+                crate::memowners::Heap::Default,
+                || format!("a card buffer of {} MB", size >> 20),
+            );
         }
         match made {
             Ok(()) => buffer,
@@ -11145,7 +11157,7 @@ impl Host {
             tracing::warn!(error = %e, "tile mapping fence wait failed");
             return None;
         }
-        crate::ledger::note(&heap, crate::ledger::slot_at("card buffers", caller, true), size, || {
+        crate::ledger::note_owned(&heap, crate::ledger::slot_at("card buffers", caller, true), size, crate::memowners::Heap::Default, || {
             format!("reserved arena tiles of {} MB", size >> 20)
         });
         Some(heap)

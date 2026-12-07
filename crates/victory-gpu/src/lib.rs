@@ -85,6 +85,8 @@ mod port_journal;
 mod land;
 #[cfg(windows)]
 mod ledger;
+#[cfg(windows)]
+mod memowners;
 pub mod list;
 mod live;
 pub mod object;

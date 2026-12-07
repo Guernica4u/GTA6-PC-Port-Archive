@@ -87,16 +87,22 @@ struct Entry {
     bytes: u64,
     /// Its number among the big ones; 0: not one.
     big: u64,
+    /// Its `(heap type, creation stack)` bucket, when the owners switch
+    /// (`crate::memowners`) noted it.
+    owner: Option<crate::memowners::Owner>,
 }
 
 impl Entry {
-    fn new(slot: usize, bytes: u64, what: impl FnOnce() -> String) -> Box<Entry> {
+    fn new(slot: usize, bytes: u64, owner: Option<crate::memowners::Owner>, what: impl FnOnce() -> String) -> Box<Entry> {
         let slot = slot.min(SLOTS - 1);
         let c = &COUNTS[slot];
         c[0].fetch_add(1, Relaxed);
         let now = c[1].fetch_add(bytes, Relaxed) + bytes;
         c[2].fetch_max(now, Relaxed);
         c[3].fetch_add(1, Relaxed);
+        if let Some(owner) = owner {
+            crate::memowners::alive(owner, bytes);
+        }
         let big = if bytes >= BIG {
             let n = NEXT_BIG.fetch_add(1, Relaxed);
             lock(&BIGS).insert(n, (slot, bytes, what()));
@@ -104,7 +110,7 @@ impl Entry {
         } else {
             0
         };
-        Box::new(Entry { methods: &METHODS.0, references: AtomicU32::new(1), slot, bytes, big })
+        Box::new(Entry { methods: &METHODS.0, references: AtomicU32::new(1), slot, bytes, big, owner })
     }
 }
 
@@ -115,6 +121,9 @@ impl Drop for Entry {
         c[1].fetch_sub(self.bytes, Relaxed);
         if self.big != 0 {
             lock(&BIGS).remove(&self.big);
+        }
+        if let Some(owner) = self.owner {
+            crate::memowners::dead(owner, self.bytes);
         }
     }
 }
@@ -158,16 +167,36 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
     }
 }
 
-/// Notes `object` (a resource or a heap) of `bytes` made by the maker of
-/// `slot`; `what` names it if it is a big one. Noting the same object again
-/// takes the place of the note before (its count goes).
-pub(crate) fn note(object: &impl Interface, slot: usize, bytes: u64, what: impl FnOnce() -> String) {
+/// Notes `object` (a resource or a heap) of `bytes` for the memory owners
+/// line (`crate::memowners`): `heap` is the heap type, and the creation stack
+/// is captured here when `VICTORY_MEM_OWNERS` is on (off: nothing is
+/// captured, and the entry keeps `None`). The ledger counts it as before.
+pub(crate) fn note_owned(
+    object: &impl Interface,
+    slot: usize,
+    bytes: u64,
+    heap: crate::memowners::Heap,
+    what: impl FnOnce() -> String,
+) {
+    if !on() || bytes == 0 {
+        return;
+    }
+    note_inner(object, slot, bytes, crate::memowners::owner(heap), what);
+}
+
+fn note_inner(
+    object: &impl Interface,
+    slot: usize,
+    bytes: u64,
+    owner: Option<crate::memowners::Owner>,
+    what: impl FnOnce() -> String,
+) {
     const KEY: GUID = GUID::from_u128(0x3c1d_9b7e_51a4_4f0e_8e62_a0b5_17c4_d2f9);
     if !on() || bytes == 0 {
         return;
     }
     let Ok(object) = object.cast::<ID3D12Object>() else { return };
-    let made = Box::into_raw(Entry::new(slot, bytes, what));
+    let made = Box::into_raw(Entry::new(slot, bytes, owner, what));
     // SAFETY: a COM object of ours with one reference, which this takes and
     // drops at the end; the resource takes its own. If the resource does
     // not take it, the drop is its last release: the counts are as before.
@@ -324,7 +353,7 @@ mod tests {
 
     /// An entry as `note` makes it, released as the resource would.
     fn noted(slot: usize, bytes: u64, what: &str) -> *mut c_void {
-        Box::into_raw(Entry::new(slot, bytes, || what.to_owned())).cast()
+        Box::into_raw(Entry::new(slot, bytes, None, || what.to_owned())).cast()
     }
 
     #[test]

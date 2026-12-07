@@ -174,8 +174,17 @@ impl Pending {
                 let _building = crate::timeline::span("pipeline: build a host pipeline");
                 let began = Instant::now();
                 let made = HostPipeline::new(&self.shaders, self.graphics.as_deref());
-                let ms = began.elapsed().as_millis() as u64;
+                let took = began.elapsed();
+                let ms = took.as_millis() as u64;
                 super::library::note_time(&self.key, ms);
+                // Who made it and how long it took, for a hitch line
+                // (`crate::pipeline::hitch`); off unless VICTORY_HITCH_LOG_MS
+                // names a threshold.
+                super::hitch::pipeline_made(
+                    WORKER_SLOT.with(|slot| slot.get() != usize::MAX),
+                    took.as_secs_f64() * 1e3,
+                    &self.key,
+                );
                 if slow_log_ms().is_some_and(|limit| ms >= limit) {
                     // Timestamped like the presenter's fps lines, so a hitch
                     // in play can be matched with the pipeline behind it.
@@ -880,6 +889,8 @@ fn wait(p: &Pending, frame: u64) {
     until_made(p, left);
     let waited = started.elapsed().min(left);
     waiting.end();
+    // Attributed beside the frame time (`crate::pipeline::hitch`).
+    super::hitch::pipeline_waited(waited.as_secs_f64() * 1e3);
     if screen && waited > Duration::from_millis(500) {
         tracing::info!(
             ms = waited.as_millis() as u64,

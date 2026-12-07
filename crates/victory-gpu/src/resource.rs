@@ -524,7 +524,7 @@ fn twin_texture(
     });
     static TWIN_SLOT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     if crate::ledger::on() {
-        crate::ledger::note(&texture, crate::ledger::slot_in(&TWIN_SLOT, "depth twins", true), host_bytes(&texture), || {
+        crate::ledger::note_owned(&texture, crate::ledger::slot_in(&TWIN_SLOT, "depth twins", true), host_bytes(&texture), crate::memowners::Heap::Default, || {
             format!("depth twin {}x{}x{} f{}", d.width, d.height, d.depth_or_array_size, d.format)
         });
     }
@@ -590,7 +590,7 @@ fn twin_texture(
                 format!("depth plane twin {}x{} f{}", d.width, d.height, d.format)
             });
             if crate::ledger::on() {
-                crate::ledger::note(&texture, crate::ledger::slot_in(&TWIN_SLOT, "depth twins", true), host_bytes(&texture), || {
+                crate::ledger::note_owned(&texture, crate::ledger::slot_in(&TWIN_SLOT, "depth twins", true), host_bytes(&texture), crate::memowners::Heap::Default, || {
                     format!("depth plane twin {}x{}x{} f{}", d.width, d.height, d.depth_or_array_size, d.format)
                 });
             }
@@ -4419,7 +4419,7 @@ fn host_texture_as(
             } else {
                 3
             };
-            crate::ledger::note(t, crate::ledger::slot_in(&SLOTS[kind], NAMES[kind], true), host_bytes(t), || {
+            crate::ledger::note_owned(t, crate::ledger::slot_in(&SLOTS[kind], NAMES[kind], true), host_bytes(t), crate::memowners::Heap::Default, || {
                 format!("{} {}x{}x{} f{} levels {}", NAMES[kind], d.width, d.height, d.depth_or_array_size, d.format, d.mip_levels)
             });
         }

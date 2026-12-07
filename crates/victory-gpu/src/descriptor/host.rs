@@ -3559,7 +3559,7 @@ impl HostHeap {
         {
             static SLOT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
             let slot = crate::ledger::slot_in(&SLOT, "descriptor heaps the shaders see (slots times their size)", true);
-            crate::ledger::note(&heap, slot, u64::from(size) * u64::from(step), || {
+            crate::ledger::note_owned(&heap, slot, u64::from(size) * u64::from(step), crate::memowners::Heap::Descriptor, || {
                 format!("a {} heap of {size} slots", if sampler { "sampler" } else { "view" })
             });
         }
