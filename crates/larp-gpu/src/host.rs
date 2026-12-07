@@ -13823,14 +13823,20 @@ mod meter_tests {
     fn a_debug_second_leaves_the_host_uncreated() {
         if std::env::var_os(UNCREATED_CHILD).is_some() {
             let lines = Arc::new(Mutex::new(Vec::new()));
-            tracing::subscriber::with_default(Lines(lines, tracing::Level::DEBUG), || {
+            let capture = Lines(lines.clone(), tracing::Level::DEBUG);
+            let budget = tracing::subscriber::with_default(capture, || {
                 let hwnd = window();
                 let mut meter = Meter::new();
                 second(&mut meter, hwnd, 10, Duration::from_secs(5));
                 // The card's budget part of the host memory line, which a
                 // second writes only every 30 seconds, never at the first.
-                crate::cardmem::line(&crate::hostmem::now(), 0);
+                crate::cardmem::line(&crate::hostmem::now(), 0)
             });
+            // The second was logged at debug level, with the card's times.
+            let lines = lines.lock().unwrap();
+            line(&lines, "indirect mesh dispatches: ");
+            line(&lines, "the card's time by what ran (LARP_CARD_TIMES), ");
+            assert!(budget.starts_with("; the card's budget: "), "{budget}");
             assert!(
                 HOST.get().is_none(),
                 "the logged second created the host device"
