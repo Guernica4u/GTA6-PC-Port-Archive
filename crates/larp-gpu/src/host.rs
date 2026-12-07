@@ -2433,7 +2433,11 @@ pub(crate) struct HostList {
 
 /// An allocator and a closed list of their own (the card copies' lists,
 /// [`Host::own_pair`]).
-type Prelude = (ID3D12CommandAllocator, ID3D12GraphicsCommandList);
+type Prelude = (
+    ID3D12CommandAllocator,
+    ID3D12GraphicsCommandList,
+    Option<ID3D12GraphicsCommandList7>,
+);
 
 /// The places in [`HostList::leases`].
 const LEASE_LIST: usize = 0;
@@ -6640,8 +6644,9 @@ impl Host {
                 let list: ID3D12GraphicsCommandList =
                     self.device
                         .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
+                let list7 = list.cast::<ID3D12GraphicsCommandList7>().ok();
                 list.Close()?;
-                Ok((allocator, list))
+                Ok((allocator, list, list7))
             })()
         };
         match made {
@@ -6954,11 +6959,7 @@ impl Host {
         // with the list until this one has).
         let sent = unsafe {
             (|| -> windows::core::Result<()> {
-                crate::barriers::global_or_legacy_uav(
-                    &list,
-                    crate::barriers::host_enhanced_barriers(),
-                    crate::barriers::HostBarrierSite::ReadbackUploadBatched,
-                );
+                crate::barriers::uav_or_global(&list, crate::barriers::HostBarrierSite::ReadbackUploadBatched);
                 for send in &owned {
                     list.CopyBufferRegion(&send.copy.buffer, 0, &send.upload, send.offset, send.len);
                 }
@@ -7035,11 +7036,7 @@ impl Host {
         let sent = unsafe {
             (|| -> windows::core::Result<()> {
                 // What shaders or copies of submissions before read/wrote, first.
-                crate::barriers::global_or_legacy_uav(
-                    &list,
-                    crate::barriers::host_enhanced_barriers(),
-                    crate::barriers::HostBarrierSite::ReadbackUploadSmall,
-                );
+                crate::barriers::uav_or_global(&list, crate::barriers::HostBarrierSite::ReadbackUploadSmall);
                 // In the order they were made: a later one holds later bytes.
                 for send in &owned {
                     list.CopyBufferRegion(&send.copy.buffer, 0, &send.upload, send.offset, send.len);
@@ -8024,7 +8021,7 @@ impl Host {
             let Some(sync) = work.sync.pop().or_else(|| self.own_pair()) else {
                 fail(format_args!("no host list to bring host copies in the card's memory up to date"));
             };
-            let (allocator, list) = &sync;
+            let (allocator, list, _) = &sync;
             // SAFETY: the list's last run finished (it ran ahead of a
             // submission that was waited for, and came back after that);
             // live buffers, and the ranges lie in them.
@@ -8116,7 +8113,7 @@ impl Host {
             let Some(sync) = work.sync.pop().or_else(|| self.own_pair()) else {
                 fail(format_args!("no host list for copies between host copies on the card"));
             };
-            let (allocator, list) = &sync;
+            let (allocator, list, _) = &sync;
             // SAFETY: as for the send-up's list; the ranges lie in the
             // buffers (checked when they were planned).
             let recorded = unsafe {
@@ -8192,7 +8189,7 @@ impl Host {
             let Some(check) = work.check.pop().or_else(|| self.own_pair()) else {
                 fail(format_args!("no host list for the compare of host copies in the card's memory"));
             };
-            let (allocator, list) = &check;
+            let (allocator, list, list7) = &check;
             // SAFETY: the list's last run finished (its submission was
             // waited for, and it came back after that); live buffers; the
             // compare's own root signature.
@@ -8202,9 +8199,9 @@ impl Host {
                     list.Reset(allocator, None)?;
                     crate::cardzones::layer(list, false, "layer: compare of card copies");
                     // What the submission's shaders or copies wrote, first.
-                    crate::barriers::global_or_legacy_uav(
+                    crate::barriers::uav_or_global_with_list7(
                         list,
-                        crate::barriers::host_enhanced_barriers(),
+                        list7.as_ref(),
                         crate::barriers::HostBarrierSite::CompareEntry,
                     );
                     list.SetComputeRootSignature(&work.root);
@@ -8226,9 +8223,9 @@ impl Host {
                     // every compare of the list, the pieces they flagged go
                     // to slots in the PC's memory.
                     if flown && let Some(inflight) = &work.inflight {
-                        crate::barriers::global_or_legacy_uav(
+                        crate::barriers::uav_or_global_with_list7(
                             list,
-                            crate::barriers::host_enhanced_barriers(),
+                            list7.as_ref(),
                             crate::barriers::HostBarrierSite::CompareToInflightFetch,
                         );
                         list.SetComputeRootSignature(&inflight.root);
@@ -8352,7 +8349,7 @@ impl Host {
         let o = own.as_mut()?;
         let buffer = self.read_back_buffer(Pool::ReadBack, total)?;
         o.sent += 1;
-        let ((allocator, list), fence, event, sent) = (&o.list, &o.fence, o.event, o.sent);
+        let ((allocator, list, _), fence, event, sent) = (&o.list, &o.fence, o.event, o.sent);
         // SAFETY: the list's last run was waited for under this lock; a live
         // texture and buffer, footprints inside the buffer, subresources of
         // the texture; the fence and the event are ours.
@@ -8496,7 +8493,7 @@ impl Host {
             fail(format_args!("no memory to fetch what shaders wrote to the card's memory ({total} bytes)"));
         };
         f.sent += 1;
-        let ((allocator, list), fence, event, sent) = (f.list.clone(), f.fence.clone(), f.event, f.sent);
+        let ((allocator, list, _), fence, event, sent) = (f.list.clone(), f.fence.clone(), f.event, f.sent);
         let waiting = std::time::Instant::now();
         // SAFETY: the list's last run was waited for by this thread; live
         // buffers (the copies are held by the plans); the fence and the
@@ -8951,7 +8948,7 @@ impl Host {
                 fail(format_args!("no memory to fetch what shaders wrote to the card's memory ({total} bytes)"));
             };
             let waiting = std::time::Instant::now();
-            let (allocator, list) = &work.fetch;
+            let (allocator, list, _) = &work.fetch;
             // SAFETY: the list's last run was waited for; live buffers; the
             // fence and event are ours, under the submission lock.
             let ran = unsafe {
@@ -10982,11 +10979,7 @@ impl HostList {
                 // common state, taken to the copy state by the copy),
                 // which the list's draws then read.
                 FILL_LATE[5].fetch_add(1, Ordering::Relaxed);
-                crate::barriers::global_or_legacy_uav(
-                    list,
-                    crate::barriers::host_enhanced_barriers(),
-                    crate::barriers::HostBarrierSite::PreludeFillCopy,
-                );
+                crate::barriers::uav_or_global(list, crate::barriers::HostBarrierSite::PreludeFillCopy);
                 let mut chunks: Vec<&ID3D12Resource> = Vec::new();
                 for (chunk, at, shadow, from, len) in &fills {
                     list.CopyBufferRegion(chunk, *at, &shadow.buffer, *from, *len);
@@ -11218,9 +11211,9 @@ impl HostList {
             // What shaders or copies of this list wrote to the copy before, first.
             // Narrowed away from RTAS build stages so mid-list constant copies
             // avoid breaking acceleration-structure build batching.
-            crate::barriers::host_list_global_or_uav(
-                self,
-                crate::barriers::host_enhanced_barriers(),
+            crate::barriers::uav_or_global_with_list7(
+                &self.list,
+                Some(&self.list7),
                 crate::barriers::HostBarrierSite::CardConstantsCopy,
             );
             self.list.CopyBufferRegion(buffer, at, &shadow.buffer, offset, len);

@@ -432,11 +432,7 @@ pub(super) fn record(list: &ID3D12GraphicsCommandList, copies: &[Copy]) {
     // (the copies hold them); each range lies inside both (the read-back
     // buffer has the object's size, the card buffer at least that).
     unsafe {
-        crate::barriers::global_or_legacy_uav(
-            list,
-            crate::barriers::host_enhanced_barriers(),
-            crate::barriers::HostBarrierSite::ReadbackCopy,
-        );
+        crate::barriers::uav_or_global(list, crate::barriers::HostBarrierSite::ReadbackCopy);
         for c in copies {
             for &(from, to) in &c.ranges {
                 list.CopyBufferRegion(&c.buffer, from as u64, &c.shadow.buffer, from as u64, (to - from) as u64);

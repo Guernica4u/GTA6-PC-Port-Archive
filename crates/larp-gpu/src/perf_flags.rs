@@ -23,6 +23,22 @@ fn flag_on(value: Option<&std::ffi::OsStr>) -> bool {
         .is_none_or(|v| v != "0" && !v.eq_ignore_ascii_case("off"))
 }
 
+/// Whether an opt-in environment variable (`var`) is explicitly enabled via
+/// `1`, `on`, `true`, or `yes` (trimmed, ASCII case-insensitive). Unset or
+/// any other value returns `false`.
+pub(crate) fn opt_in(var: &str) -> bool {
+    opt_in_value(std::env::var(var).ok().as_deref())
+}
+
+fn opt_in_value(value: Option<&str>) -> bool {
+    value.is_some_and(|v| {
+        let trimmed = v.trim();
+        ["1", "on", "true", "yes"]
+            .iter()
+            .any(|t| trimmed.eq_ignore_ascii_case(t))
+    })
+}
+
 #[inline]
 pub(crate) fn fast_heap_tables() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -59,7 +75,7 @@ pub(crate) fn opt_release_held() -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::flag_on;
+    use super::{flag_on, opt_in_value};
     use std::ffi::OsStr;
 
     #[test]
@@ -77,6 +93,17 @@ mod tests {
                 !flag_on(Some(OsStr::new(v))),
                 "{v:?} should turn the flag off"
             );
+        }
+    }
+
+    #[test]
+    fn opt_in_defaults_off_and_honors_enable_values() {
+        assert!(!opt_in_value(None));
+        for v in ["", "0", "off", "FALSE", " no ", "invalid"] {
+            assert!(!opt_in_value(Some(v)), "{v:?} should keep opt-in off");
+        }
+        for v in ["1", "on", "TRUE", " yes ", " 1 "] {
+            assert!(opt_in_value(Some(v)), "{v:?} should enable opt-in");
         }
     }
 }
