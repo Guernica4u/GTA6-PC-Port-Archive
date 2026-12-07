@@ -180,8 +180,8 @@ enum Content {
 static SLOTS: [Slot; 3] = [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None) } }; 3];
 /// Whether any panel shows: the one thing the present reads while none does.
 static SHOWN: AtomicBool = AtomicBool::new(false);
-/// Held while a place's flag and [`SHOWN`] change together, so that one
-/// place hiding does not clear [`SHOWN`] while the other is being shown.
+/// Held while a place's panel, its flag and [`SHOWN`] change together, so that one place hiding
+/// does not clear [`SHOWN`] while another is being shown, nor drop a panel just put.
 static CHANGING: Mutex<()> = Mutex::new(());
 static NUMBER: AtomicU64 = AtomicU64::new(0);
 
@@ -192,21 +192,46 @@ fn put(place: Place, panel: Panel) {
 fn put_content(place: Place, panel: Content) {
     let slot = &SLOTS[place as usize];
     let number = NUMBER.fetch_add(1, Ordering::Relaxed) + 1;
-    *slot.panel.lock().unwrap_or_else(|e| e.into_inner()) = Some((number, panel));
-    let _changing = CHANGING.lock().unwrap_or_else(|e| e.into_inner());
-    slot.shown.store(true, Ordering::Release);
-    SHOWN.store(true, Ordering::Release);
+    let before;
+    {
+        let _changing = CHANGING.lock().unwrap_or_else(|e| e.into_inner());
+        before = slot.panel.lock().unwrap_or_else(|e| e.into_inner()).replace((number, panel));
+        slot.shown.store(true, Ordering::Release);
+        SHOWN.store(true, Ordering::Release);
+    }
+    // (Let go outside the lock: a painted picture's pixels can be large.)
+    drop(before);
 }
 
 fn take_away(place: Place) {
+    let slot = &SLOTS[place as usize];
+    let before;
     {
         let _changing = CHANGING.lock().unwrap_or_else(|e| e.into_inner());
-        SLOTS[place as usize].shown.store(false, Ordering::Release);
+        slot.shown.store(false, Ordering::Release);
+        // What it showed is let go too (a painted picture keeps its pixels: some 10 MB for the
+        // large panel's bars at 4K); showing again puts new content.
+        before = slot.panel.lock().unwrap_or_else(|e| e.into_inner()).take();
         SHOWN.store(SLOTS.iter().any(|s| s.shown.load(Ordering::Acquire)), Ordering::Release);
     }
-    // What it showed is let go too (a painted picture keeps its pixels: some 10 MB for the large
-    // panel's bars at 4K); showing again puts new content.
-    *SLOTS[place as usize].panel.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    drop(before);
+}
+
+#[cfg(test)]
+#[test]
+fn a_place_hidden_while_shown_again_keeps_its_panel() {
+    let slot = &SLOTS[Place::Top as usize];
+    let blank: Painter = std::sync::Arc::new(|_, _| None);
+    std::thread::scope(|scope| {
+        scope.spawn(|| (0..20_000).for_each(|_| put_content(Place::Top, Content::Painted(blank.clone(), true))));
+        scope.spawn(|| (0..20_000).for_each(|_| take_away(Place::Top)));
+        for _ in 0..20_000 {
+            let _changing = CHANGING.lock().unwrap_or_else(|e| e.into_inner());
+            let panel = slot.panel.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(slot.shown.load(Ordering::Acquire), panel.is_some());
+        }
+    });
+    take_away(Place::Top);
 }
 
 /// Shows `panel` in the middle from the next present on, in place of the
