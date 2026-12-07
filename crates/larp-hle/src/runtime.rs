@@ -220,3 +220,27 @@ pub fn use_console_timers() {
         timeBeginPeriod(1);
     }
 }
+
+/// The title's streaming thread runs below normal priority (on the console
+/// nobody else wants its core) and does all of the title's loading: a
+/// program that keeps the processors busy at normal priority (a build, a
+/// virus scan) starved it, loading took 40 to 60 s instead of 28 to 33, and
+/// the opening ran without the models that were to be there.
+/// `LARP_PROCESS_PRIORITY=above` (or `1`, `on`) runs the process above
+/// normal, as long as it runs; unset, it stays as it was started. Above
+/// normal covers all of the process's threads: its pipeline workers (below
+/// normal within it) then come ahead of other programs' normal threads, so
+/// a stream encoder or voice chat may stutter while shaders compile.
+pub fn ahead_of_other_programs() {
+    use windows_sys::Win32::System::Threading::{
+        ABOVE_NORMAL_PRIORITY_CLASS, GetCurrentProcess, SetPriorityClass,
+    };
+    if !std::env::var("LARP_PROCESS_PRIORITY")
+        .is_ok_and(|v| ["above", "1", "on"].iter().any(|on| v.trim().eq_ignore_ascii_case(on)))
+    {
+        return;
+    }
+    // SAFETY: a plain process setting.
+    let set = unsafe { SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS) } != 0;
+    tracing::info!(set, "the process runs above normal priority (LARP_PROCESS_PRIORITY)");
+}
