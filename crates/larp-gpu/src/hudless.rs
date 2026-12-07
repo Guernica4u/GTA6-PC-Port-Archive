@@ -1,10 +1,10 @@
 //! The colour of a presented frame without the title's interface, for
-//! frame generation's UI exclusion (DLSS-G's `DLSSG.HUDLess`, FSR's
-//! `hudless`): where the interface is drawn into the texture the title
-//! presents by one triangle of the interface composite, the texture as it
-//! is before that draw is copied into one of our textures in front of it,
-//! and the present after the list's submission tags the frame with the
-//! copy. Mirrors `victory-gpu`'s `streamline.rs` hudless capture.
+//! frame generation's UI exclusion (DLSS-G's `DLSSG.HUDLess` and Streamline's
+//! `BUFFER_HUDLESS_COLOR`, FSR's `hudless`): where the interface is drawn into
+//! the texture the title presents by one triangle of the interface composite,
+//! the texture as it is before that draw is copied into one of our textures in
+//! front of it, and the present after the list's submission tags the frame with
+//! the copy. Mirrors `victory-gpu`'s `streamline.rs` hudless capture.
 //!
 //! A copy is recorded by [`before_target_draw`], called from
 //! `crate::draw` before a draw into a single colour target with no
@@ -14,21 +14,29 @@
 //! instance). One copy a list ([`crate::host::HostList::hudless`]); a
 //! list that recorded one has it taken at its submission
 //! ([`submitted`], from `crate::host`), and the present of its target
-//! ([`presented`], from `crate::dlssfg`) takes the first copy submitted
-//! for it since the target's last present.
+//! ([`presented`], from `crate::dlssfg` or `crate::host` for `crate::slfg`)
+//! takes the first copy submitted for it since the target's last present.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST,
-    ID3D12Resource,
+    D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+    D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST,
+    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATES, ID3D12Resource,
+};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_SAMPLE_DESC,
 };
 use windows::core::Interface;
 
 use crate::host::HostList;
 use crate::object::This;
 use crate::pipeline::host::HostPipeline;
+
+/// The state of rest of our hudless copy textures: readable by NGX, FSR,
+/// MVFG and Streamline compute shaders without extra present-time barriers.
+pub(crate) const REST: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
 
 /// The title's interface composite where the interface is no plane of the
 /// present: one triangle that blends the interface target over the
@@ -38,10 +46,10 @@ use crate::pipeline::host::HostPipeline;
 pub(crate) const INTERFACE_COMPOSITE: [&str; 2] = ["0602c2384acbb3b2", "a78d088fa55aa495"];
 
 /// Whether draws are looked at for the colour without the interface:
-/// frame generation is on (`crate::dlssfg`), and the capture has not been
-/// switched off with `LARP_FG_HUDLESS=0` (the escape hatch if the composite
-/// detection ever misbehaves on a machine: frame generation then works
-/// exactly as it did before this capture existed).
+/// frame generation is on (`crate::dlssfg` or `crate::slfg`), and the capture
+/// has not been switched off with `LARP_FG_HUDLESS=0` (the escape hatch if the
+/// composite detection ever misbehaves on a machine: frame generation then
+/// works exactly as it did before this capture existed).
 #[inline]
 pub(crate) fn wanted() -> bool {
     static OFF: AtomicBool = AtomicBool::new(false);
@@ -55,7 +63,17 @@ pub(crate) fn wanted() -> bool {
             tracing::info!("hudless: LARP_FG_HUDLESS=0, interface capture off");
         }
     }
-    !OFF.load(Ordering::Relaxed) && crate::dlssfg::generated_each() != 0
+    capture_wanted(
+        OFF.load(Ordering::Relaxed),
+        crate::dlssfg::generated_each(),
+        crate::slfg::live(),
+        crate::dlssfg::asked_count(),
+    )
+}
+
+#[inline]
+fn capture_wanted(off: bool, ngx_generated_each: u32, streamline_live: bool, asked_count: u32) -> bool {
+    !off && (ngx_generated_each != 0 || (streamline_live && asked_count != 0))
 }
 
 /// The host textures of the last presents (their addresses): the textures
@@ -77,15 +95,147 @@ static HUD_PENDING: Mutex<Vec<Copied>> = Mutex::new(Vec::new());
 static HUD_SUBMITTED: Mutex<Vec<Copied>> = Mutex::new(Vec::new());
 static HUD_NEXT_ID: AtomicU64 = AtomicU64::new(0);
 
-/// The textures the copies go to in turn (a present reads one while later
-/// lists may already be recorded), with their size and format.
-struct HudlessTextures {
+/// A ring of HUD-less or UI textures of one size, format and creation flags,
+/// tracking the present sequence at which each slot was last handed out so a
+/// slot is never overwritten while in-flight Streamline presents may still
+/// read it.
+struct HudlessRing {
     size: [u32; 2],
     format: i32,
-    textures: [ID3D12Resource; 4],
+    flags: u32,
+    textures: Vec<ID3D12Resource>,
+    last_presented: Vec<u64>,
 }
 
-static HUD_TEXTURES: Mutex<Option<HudlessTextures>> = Mutex::new(None);
+static PRESENT_SEQ: AtomicU64 = AtomicU64::new(0);
+static HUD_TEXTURES: Mutex<Option<HudlessRing>> = Mutex::new(None);
+static PLANE_TEXTURES: Mutex<Option<HudlessRing>> = Mutex::new(None);
+static PLANE_NEXT: AtomicU64 = AtomicU64::new(0);
+static UI_TEXTURES: Mutex<Option<HudlessRing>> = Mutex::new(None);
+static UI_NEXT: AtomicU64 = AtomicU64::new(0);
+
+/// Number of in-flight presents that may still read a tagged texture:
+/// Streamline owns up to `slfg::buffers()` swap-chain back buffers in flight;
+/// NGX/FSR evaluate synchronously on our own list per present.
+#[inline]
+fn in_flight_window(streamline_live: bool, sl_buffers: u32) -> usize {
+    if streamline_live { (sl_buffers as usize).clamp(2, 8) } else { 1 }
+}
+
+/// Ring slot count: always at least `in_flight + 1` (minimum 4) so at least one
+/// slot has aged past every in-flight present even while the next frame records.
+#[inline]
+fn ring_len(in_flight: usize) -> usize {
+    (in_flight + 1).max(4)
+}
+
+/// Picks the first ring slot starting at `start` that is neither externally
+/// busy (pending/submitted copy) nor presented within the last `in_flight`
+/// presents.
+fn pick_ring_slot(
+    last_presented: &[u64],
+    start: usize,
+    present_seq: u64,
+    in_flight: usize,
+    is_busy: impl Fn(usize) -> bool,
+) -> Option<usize> {
+    let len = last_presented.len();
+    if len == 0 {
+        return None;
+    }
+    let guard = in_flight as u64;
+    for i in 0..len {
+        let pick = (start + i) % len;
+        if is_busy(pick) {
+            continue;
+        }
+        let last = last_presented[pick];
+        if last != 0 && present_seq.saturating_sub(last) < guard {
+            continue;
+        }
+        return Some(pick);
+    }
+    None
+}
+
+fn ensure_ring<'a>(
+    slot: &'a mut Option<HudlessRing>,
+    size: [u32; 2],
+    format: DXGI_FORMAT,
+    flags: windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAGS,
+    count: usize,
+) -> Option<&'a mut HudlessRing> {
+    let needs_new = slot
+        .as_ref()
+        .is_none_or(|t| t.size != size || t.format != format.0 || t.flags != flags.0 as u32 || t.textures.len() < count);
+    if needs_new {
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: u64::from(size[0]),
+            Height: size[1],
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: format,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Flags: flags,
+            ..Default::default()
+        };
+        let textures = (0..count)
+            .map(|_| crate::dlssfg::texture(&desc, REST))
+            .collect::<Option<Vec<_>>>()?;
+        *slot = Some(HudlessRing {
+            size,
+            format: format.0,
+            flags: flags.0 as u32,
+            last_presented: vec![0; textures.len()],
+            textures,
+        });
+    }
+    slot.as_mut()
+}
+
+/// Format of Streamline's `BUFFER_UI_COLOR_AND_ALPHA` target for a swap chain
+/// of `swap_format`: Streamline requires full alpha precision (never 2-bit
+/// `R10G10B10A2_UNORM`) and does not support FP16 in DLSS-G, so HDR10 uses
+/// `R8G8B8A8_UNORM`.
+pub(crate) fn ui_format(swap_format: DXGI_FORMAT) -> DXGI_FORMAT {
+    if swap_format == DXGI_FORMAT_R10G10B10A2_UNORM {
+        DXGI_FORMAT_R8G8B8A8_UNORM
+    } else {
+        swap_format
+    }
+}
+
+/// One of a ring of `size` and `format` textures in [`REST`] state (created
+/// with `ALLOW_RENDER_TARGET` so it can receive either a direct `CopyResource`
+/// or a scaled `planes::record` blit) for Streamline's `BUFFER_HUDLESS_COLOR`.
+pub(crate) fn plane_copy(size: [u32; 2], format: DXGI_FORMAT) -> Option<ID3D12Resource> {
+    let in_flight = in_flight_window(crate::slfg::live(), crate::slfg::buffers());
+    let count = ring_len(in_flight);
+    let seq = PRESENT_SEQ.load(Ordering::Relaxed);
+    let mut slot = lock(&PLANE_TEXTURES);
+    let ring = ensure_ring(&mut slot, size, format, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, count)?;
+    let start = PLANE_NEXT.fetch_add(1, Ordering::Relaxed) as usize;
+    let pick = pick_ring_slot(&ring.last_presented, start, seq, in_flight, |_| false)?;
+    ring.last_presented[pick] = seq;
+    Some(ring.textures[pick].clone())
+}
+
+/// One of a render-target ring of `size` and [`ui_format`] in [`REST`] state,
+/// for rendering the premultiplied `over` interface planes into
+/// `BUFFER_UI_COLOR_AND_ALPHA` at the swap chain's exact resolution.
+pub(crate) fn ui_target(size: [u32; 2], swap_format: DXGI_FORMAT) -> Option<(ID3D12Resource, DXGI_FORMAT)> {
+    let format = ui_format(swap_format);
+    let in_flight = in_flight_window(crate::slfg::live(), crate::slfg::buffers());
+    let count = ring_len(in_flight);
+    let seq = PRESENT_SEQ.load(Ordering::Relaxed);
+    let mut slot = lock(&UI_TEXTURES);
+    let ring = ensure_ring(&mut slot, size, format, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, count)?;
+    let start = UI_NEXT.fetch_add(1, Ordering::Relaxed) as usize;
+    let pick = pick_ring_slot(&ring.last_presented, start, seq, in_flight, |_| false)?;
+    ring.last_presented[pick] = seq;
+    Some((ring.textures[pick].clone(), format))
+}
 
 // Since the last line about it (every ten seconds): copies recorded,
 // presents tagged with one, presents with frame generation on that had
@@ -171,13 +321,17 @@ pub(crate) fn before_target_draw(list: &HostList, target: This, pipeline: &HostP
     let Some(copy) = hudless_texture(texture, id) else { return };
     crate::cardzones::own(list, CARD_COPY);
     // To a layout that holds the copy's read, the copy, back to the layout
-    // the draw's own preparation finds it in.
+    // the draw's own preparation finds it in; our copy texture rests in `REST`.
     let [to, back] = crate::barriers::around(texture, crate::barriers::WHOLE, layout, crate::barriers::ACCESS_COPY_SOURCE);
     crate::barriers::record_textures(&list.list, std::slice::from_ref(&to));
     // SAFETY: an open list; the source is in a copy-source layout in it,
-    // ours is a copy's destination; same size, one level, formats of one
-    // family.
-    unsafe { list.list.CopyResource(&copy, texture) };
+    // ours is transitioned from its state of rest to a copy's destination
+    // and back; same size, one level, formats of one family.
+    unsafe {
+        list.list.ResourceBarrier(&[crate::host::transition(&copy, REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
+        list.list.CopyResource(&copy, texture);
+        list.list.ResourceBarrier(&[crate::host::transition(&copy, D3D12_RESOURCE_STATE_COPY_DEST, REST)]);
+    }
     crate::barriers::record_textures(&list.list, std::slice::from_ref(&back));
     list.keep(&copy);
     // The host copy outlives the title's release of its resource until the
@@ -232,31 +386,21 @@ fn hudless_texture(target: &ID3D12Resource, id: u64) -> Option<ID3D12Resource> {
         return None;
     };
     let size = [desc.Width as u32, desc.Height];
+    let in_flight = in_flight_window(crate::slfg::live(), crate::slfg::buffers());
+    let count = ring_len(in_flight);
+    let seq = PRESENT_SEQ.load(Ordering::Relaxed);
     let mut slot = lock(&HUD_TEXTURES);
-    if slot.as_ref().is_none_or(|t| t.size != size || t.format != format.0) {
-        let mut ours = desc;
-        ours.Format = format;
-        ours.Flags = D3D12_RESOURCE_FLAG_NONE;
-        ours.Alignment = 0;
-        let textures = (0..4)
-            .map(|_| crate::dlssfg::texture(&ours, D3D12_RESOURCE_STATE_COPY_DEST))
-            .collect::<Option<Vec<_>>>()?;
-        let textures: [ID3D12Resource; 4] = textures.try_into().ok()?;
-        *slot = Some(HudlessTextures { size, format: format.0, textures });
-    }
-    let textures = &slot.as_ref()?.textures;
-    // A texture a copy still to be presented names is not written over.
+    let ring = ensure_ring(&mut slot, size, format, D3D12_RESOURCE_FLAG_NONE, count)?;
+    // A texture a copy still to be presented names, or one tagged in an
+    // in-flight Streamline present, is not written over.
     let pending = lock(&HUD_PENDING);
     let submitted = lock(&HUD_SUBMITTED);
-    let busy = |t: &ID3D12Resource| {
-        let at = t.as_raw() as usize;
+    let is_busy = |idx: usize| {
+        let at = ring.textures[idx].as_raw() as usize;
         pending.iter().chain(submitted.iter()).any(|c| c.texture.as_raw() as usize == at)
     };
-    for i in 0..4 {
-        let pick = (id as usize + i) % 4;
-        if !busy(&textures[pick]) {
-            return Some(textures[pick].clone());
-        }
+    if let Some(pick) = pick_ring_slot(&ring.last_presented, id as usize, seq, in_flight, is_busy) {
+        return Some(ring.textures[pick].clone());
     }
     drop((pending, submitted));
     HUD_COUNTS[HUD_BUSY].fetch_add(1, Ordering::Relaxed);
@@ -289,6 +433,7 @@ pub(crate) fn submitted(id: u64) {
 /// present, frame generation or not: a copy is never left for a later
 /// frame's present to take.
 pub(crate) fn presented(shown: &ID3D12Resource) -> Option<ID3D12Resource> {
+    let seq = PRESENT_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
     let shown_addr = shown.as_raw() as usize;
     if !SHOWN.iter().any(|s| s.load(Ordering::Relaxed) == shown_addr) {
         SHOWN[SHOWN_NEXT.fetch_add(1, Ordering::Relaxed) as usize % SHOWN.len()].store(shown_addr, Ordering::Relaxed);
@@ -296,7 +441,15 @@ pub(crate) fn presented(shown: &ID3D12Resource) -> Option<ID3D12Resource> {
     let mut submitted = lock(&HUD_SUBMITTED);
     let first = submitted.iter().position(|c| c.target == shown_addr).map(|i| submitted.remove(i));
     submitted.retain(|c| c.target != shown_addr);
-    if first.is_some() {
+    drop(submitted);
+    if let Some(copied) = &first {
+        let at = copied.texture.as_raw() as usize;
+        let mut slot = lock(&HUD_TEXTURES);
+        if let Some(ring) = slot.as_mut()
+            && let Some(idx) = ring.textures.iter().position(|t| t.as_raw() as usize == at)
+        {
+            ring.last_presented[idx] = seq;
+        }
         HUD_COUNTS[HUD_TAGGED].fetch_add(1, Ordering::Relaxed);
     } else if wanted() {
         HUD_COUNTS[HUD_MISSING].fetch_add(1, Ordering::Relaxed);
@@ -321,4 +474,66 @@ pub(crate) fn presented(shown: &ID3D12Resource) -> Option<ID3D12Resource> {
         );
     }
     first.map(|c| c.texture)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capture_wanted_tracks_ngx_streamline_and_escape_hatch() {
+        assert!(!capture_wanted(false, 0, false, 0));
+        assert!(!capture_wanted(false, 0, false, 1));
+        assert!(!capture_wanted(false, 0, true, 0));
+        assert!(capture_wanted(false, 1, false, 0));
+        assert!(capture_wanted(false, 0, true, 1));
+        assert!(capture_wanted(false, 0, true, 3));
+        assert!(!capture_wanted(true, 1, false, 1));
+        assert!(!capture_wanted(true, 0, true, 1));
+    }
+
+    #[test]
+    fn ui_format_avoids_two_bit_alpha_for_streamline() {
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+        assert_eq!(ui_format(DXGI_FORMAT_R8G8B8A8_UNORM), DXGI_FORMAT_R8G8B8A8_UNORM);
+        assert_eq!(ui_format(DXGI_FORMAT_B8G8R8A8_UNORM), DXGI_FORMAT_B8G8R8A8_UNORM);
+        assert_eq!(ui_format(DXGI_FORMAT_R10G10B10A2_UNORM), DXGI_FORMAT_R8G8B8A8_UNORM);
+    }
+
+    #[test]
+    fn ring_never_reuses_a_slot_within_streamline_in_flight_window() {
+        for buffers in [4u32, 8u32] {
+            let in_flight = in_flight_window(true, buffers);
+            let len = ring_len(in_flight);
+            assert_eq!(len, buffers as usize + 1);
+            let mut last_presented = vec![0u64; len];
+            // Simulate 16 consecutive presents where frame N+1 records while
+            // PRESENT_SEQ is still N (before present N+1 stamps its slot).
+            for seq in 1..=16u64 {
+                let record_seq = seq - 1;
+                let pick = pick_ring_slot(&last_presented, seq as usize, record_seq, in_flight, |_| false)
+                    .expect("a free slot past the in-flight window");
+                let prev = last_presented[pick];
+                if prev != 0 {
+                    assert!(
+                        record_seq - prev >= in_flight as u64,
+                        "buffers={buffers}: slot {pick} reused at seq={record_seq} after prev={prev}"
+                    );
+                }
+                last_presented[pick] = seq;
+            }
+        }
+    }
+
+    #[test]
+    fn ring_skips_busy_slots_and_resets_cleanly_on_replacement() {
+        let mut last_presented = vec![0u64; 5];
+        last_presented[0] = 10;
+        last_presented[1] = 11;
+        // Slot 2 is externally busy (pending/submitted); slot 3 is free.
+        assert_eq!(pick_ring_slot(&last_presented, 0, 12, 4, |idx| idx == 2), Some(3));
+        // Ring replacement starts with zeroed `last_presented`: slot 0 is immediately usable.
+        let replaced = vec![0u64; 5];
+        assert_eq!(pick_ring_slot(&replaced, 0, 12, 4, |_| false), Some(0));
+    }
 }

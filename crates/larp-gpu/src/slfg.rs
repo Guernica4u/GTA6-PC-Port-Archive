@@ -13,8 +13,10 @@
 //!   proxy, so the swap chain is Streamline's and DLSS-G generates and paces
 //!   the frames itself at each of our presents. Every present is tagged with
 //!   the copies of the frame's depth and motion vectors that
-//!   [`crate::dlssfg`] takes at the title's upscaler dispatch, and with
-//!   constants made from the same camera. Reflex's sleep and PCL markers
+//!   [`crate::dlssfg`] takes at the title's upscaler dispatch, the HUD-less
+//!   colour that [`crate::hudless`] captures in front of the title's interface
+//!   composite (unless disabled with `LARP_FG_HUDLESS=0`), and constants made
+//!   from the same camera. Reflex's sleep and PCL markers
 //!   ([`crate::reflex`]) go through Streamline (DLSS-G needs them).
 //! - `ngx` (the default, on Windows and under Wine alike): larp's own path, NGX's frame generation
 //!   evaluated by the layer and paced by its own thread ([`crate::dlssfg`]).
@@ -60,7 +62,7 @@ const ENGINE_VERSION: &CStr = c"larp 0.1";
 /// Frame generation wants viewport 0.
 const VIEWPORT_FG: u32 = 0;
 /// `D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE`: the state of rest of
-/// the input copies of `crate::dlssfg`.
+/// the input copies of `crate::dlssfg` and `crate::hudless`.
 const INPUT_STATE: u32 = 0x40;
 
 macro_rules! once {
@@ -824,6 +826,19 @@ struct State {
     most: u32,
     /// True after `slDLSSGSetOptions` stepped down from a rejected higher count.
     stepped_down: bool,
+    /// Native DXGI format last passed as `DlssgOptions::hud_less_buffer_format`
+    /// (0 while no HUD-less buffer has been seen).
+    hudless_format: u32,
+    /// Native DXGI format last passed as `DlssgOptions::ui_buffer_format`
+    /// (0 while no separate UI colour+alpha buffer has been seen).
+    ui_format: u32,
+    /// True if `slDLSSGSetOptions` rejected `enable_user_interface_recomposition`.
+    ui_recomp_rejected: bool,
+    /// True once a `BUFFER_HUDLESS_COLOR` tag has been handed to Streamline, so
+    /// frames without one explicitly clear it with a null tag.
+    hudless_seen: bool,
+    /// True once a `BUFFER_UI_COLOR_AND_ALPHA` tag has been handed to Streamline.
+    ui_seen: bool,
     /// The input copies tagged last: kept until a later present.
     kept: Vec<Box<dyn std::any::Any + Send>>,
     /// Render, motion-vector and output sizes of the last usable present.
@@ -834,15 +849,34 @@ static STATE: Mutex<Option<State>> = Mutex::new(None);
 static FG_PER: AtomicU32 = AtomicU32::new(1);
 static FG_STATUS: AtomicU32 = AtomicU32::new(0);
 static TAGGED: AtomicU64 = AtomicU64::new(0);
+static HUDLESS_TAGGED: AtomicU64 = AtomicU64::new(0);
+static UI_TAGGED: AtomicU64 = AtomicU64::new(0);
 static UNTAGGED: AtomicU64 = AtomicU64::new(0);
 static SHOWN: AtomicU64 = AtomicU64::new(0);
 static PRESENTS: AtomicU64 = AtomicU64::new(0);
 
+/// Whether Streamline's dedicated UI recomposition (`enableUserInterfaceRecomposition`)
+/// is requested when both `BUFFER_HUDLESS_COLOR` and `BUFFER_UI_COLOR_AND_ALPHA`
+/// are tagged (`LARP_SL_UI_RECOMP=0` disables it while keeping UI alpha tagging).
+fn ui_recomposition_allowed() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_SL_UI_RECOMP")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    })
+}
+
 /// Before the present of frame `frame` (its Reflex number) of a picture of
-/// `size` (the back buffer's): the frame's constants and tags, and frame
-/// generation switched as the layer's setting asks. Call only on a swap
-/// chain that is Streamline's ([`live`]).
-pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
+/// `size` (the back buffer's): the frame's constants and tags (including
+/// `BUFFER_HUDLESS_COLOR` and `BUFFER_UI_COLOR_AND_ALPHA` when present and
+/// matching `size`), and frame generation switched as the layer's setting asks.
+/// Call only on a swap chain that is Streamline's ([`live`]).
+pub(crate) fn before_present(
+    frame: u64,
+    size: [u32; 2],
+    hudless: Option<ID3D12Resource>,
+    ui: Option<ID3D12Resource>,
+) {
     if !live() {
         return;
     }
@@ -853,17 +887,24 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
     let state = state.get_or_insert_with(State::default);
     let inputs = crate::dlssfg::for_streamline(wanted != 0 && frame != 0);
     let previous_sizes = state.previous_sizes.take();
+    let match_size = |tex: ID3D12Resource| {
+        // SAFETY: a live texture from `crate::hudless`.
+        let desc = unsafe { tex.GetDesc() };
+        ([desc.Width as u32, desc.Height] == size).then_some((tex, desc.Format.0 as u32))
+    };
+    let hudless = hudless.filter(|_| wanted != 0).and_then(match_size);
+    let ui = ui.filter(|_| wanted != 0 && hudless.is_some()).and_then(match_size);
     if frame == 0 {
         // Reflex is not active: no frame number, no markers, no generation.
         if wanted != 0 {
             once!(warn, "Streamline: a present without a Reflex frame number (Reflex refused?): frame generation needs Reflex");
         }
-        switch(functions, state, false, wanted, size);
+        switch(functions, state, false, wanted, size, state.hudless_format, state.ui_format);
         return;
     }
     let Some(token) = frame_token(sl, index(frame)) else {
         once!(warn, frame, "Streamline: no frame token");
-        switch(functions, state, false, wanted, size);
+        switch(functions, state, false, wanted, size, state.hudless_format, state.ui_format);
         return;
     };
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
@@ -878,16 +919,57 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
         }
         let mut depth = abi::Resource::texture(f.depth.as_raw(), INPUT_STATE);
         let mut vectors = abi::Resource::texture(f.vectors.as_raw(), INPUT_STATE);
-        let tags = [
-            abi::ResourceTag::new(&mut depth, abi::BUFFER_DEPTH, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(f.render)),
-            abi::ResourceTag::new(&mut vectors, abi::BUFFER_MOTION_VECTORS, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(f.vectors_size)),
-        ];
+        let mut hudless_res = hudless.as_ref().map(|(tex, _)| abi::Resource::texture(tex.as_raw(), INPUT_STATE));
+        let mut ui_res = ui.as_ref().map(|(tex, _)| abi::Resource::texture(tex.as_raw(), INPUT_STATE));
+        let mut tags = Vec::with_capacity(4);
+        tags.push(abi::ResourceTag::new(&mut depth, abi::BUFFER_DEPTH, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(f.render)));
+        tags.push(abi::ResourceTag::new(&mut vectors, abi::BUFFER_MOTION_VECTORS, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(f.vectors_size)));
+        if let Some(res) = hudless_res.as_mut() {
+            tags.push(abi::ResourceTag::new(res, abi::BUFFER_HUDLESS_COLOR, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(size)));
+        } else if state.hudless_seen {
+            tags.push(abi::ResourceTag::new(
+                std::ptr::null_mut(),
+                abi::BUFFER_HUDLESS_COLOR,
+                abi::VALID_UNTIL_PRESENT,
+                abi::Extent::sized(size),
+            ));
+        }
+        if let Some(res) = ui_res.as_mut() {
+            tags.push(abi::ResourceTag::new(res, abi::BUFFER_UI_COLOR_AND_ALPHA, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(size)));
+        } else if state.ui_seen {
+            tags.push(abi::ResourceTag::new(
+                std::ptr::null_mut(),
+                abi::BUFFER_UI_COLOR_AND_ALPHA,
+                abi::VALID_UNTIL_PRESENT,
+                abi::Extent::sized(size),
+            ));
+        }
         // SAFETY: tags of live textures of ours in their state of rest;
         // the lists that wrote them were submitted before this present.
         let code = unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) };
         if code != 0 {
             once!(warn, "Streamline: slSetTagForFrame: {} ({code})", abi::result_name(code));
             return false;
+        }
+        if let Some((_, format)) = &hudless {
+            state.hudless_seen = true;
+            HUDLESS_TAGGED.fetch_add(1, Relaxed);
+            once!(
+                info,
+                size = ?size,
+                format = *format,
+                "Streamline: the first frame with HUD-less colour tagged (BUFFER_HUDLESS_COLOR)"
+            );
+        }
+        if let Some((_, format)) = &ui {
+            state.ui_seen = true;
+            UI_TAGGED.fetch_add(1, Relaxed);
+            once!(
+                info,
+                size = ?size,
+                format = *format,
+                "Streamline: the first frame with UI colour and alpha tagged (BUFFER_UI_COLOR_AND_ALPHA)"
+            );
         }
         once!(
             info,
@@ -907,34 +989,100 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
     });
     if !tagged && state.on {
         // A menu, load or rejected input invalidates the previous tags.
-        let tags = [abi::BUFFER_DEPTH, abi::BUFFER_MOTION_VECTORS]
-            .map(|kind| abi::ResourceTag::new(std::ptr::null_mut(), kind, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(size)));
+        let mut tags = Vec::with_capacity(4);
+        for kind in [abi::BUFFER_DEPTH, abi::BUFFER_MOTION_VECTORS] {
+            tags.push(abi::ResourceTag::new(std::ptr::null_mut(), kind, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(size)));
+        }
+        if state.hudless_seen {
+            tags.push(abi::ResourceTag::new(
+                std::ptr::null_mut(),
+                abi::BUFFER_HUDLESS_COLOR,
+                abi::VALID_UNTIL_PRESENT,
+                abi::Extent::sized(size),
+            ));
+        }
+        if state.ui_seen {
+            tags.push(abi::ResourceTag::new(
+                std::ptr::null_mut(),
+                abi::BUFFER_UI_COLOR_AND_ALPHA,
+                abi::VALID_UNTIL_PRESENT,
+                abi::Extent::sized(size),
+            ));
+        }
         // SAFETY: null tags.
         unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) };
     }
     if tagged { &TAGGED } else { &UNTAGGED }.fetch_add(1, Relaxed);
+    let hudless_format = hudless.as_ref().map(|(_, format)| *format).unwrap_or(state.hudless_format);
+    let ui_format = ui.as_ref().map(|(_, format)| *format).unwrap_or(state.ui_format);
+    let hudless_tex = hudless.map(|(tex, _)| tex);
+    let ui_tex = ui.map(|(tex, _)| tex);
     if let Some(f) = inputs {
-        state.kept.push(f.keep);
-        if state.kept.len() > 4 {
+        let kept: Box<dyn std::any::Any + Send> = match (hudless_tex, ui_tex) {
+            (Some(h), Some(u)) => Box::new((f.keep, h, u)),
+            (Some(h), None) => Box::new((f.keep, h)),
+            (None, Some(u)) => Box::new((f.keep, u)),
+            (None, None) => f.keep,
+        };
+        state.kept.push(kept);
+        let keep_limit = (buffers() as usize).max(4) + 1;
+        while state.kept.len() > keep_limit {
             state.kept.remove(0);
         }
     }
-    switch(functions, state, tagged, wanted, size);
+    switch(functions, state, tagged, wanted, size, hudless_format, ui_format);
     if tagged && state.on {
         state.previous_sizes = sizes;
     }
 }
 
-fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size: [u32; 2]) {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct OptionsKey {
+    on: bool,
+    generated: u32,
+    hudless_format: u32,
+    ui_format: u32,
+}
+
+/// Decides whether `slDLSSGSetOptions` must be called and which
+/// `hud_less_buffer_format` / `ui_buffer_format` to advertise: keeps the last
+/// seen formats across frames that momentarily lack a capture (menus, loads)
+/// so options do not flap, while updating once a real format arrives or changes.
+fn options_need_update(current: OptionsKey, requested: OptionsKey) -> (bool, u32, u32) {
+    let desired_hudless =
+        if requested.on && requested.hudless_format != 0 { requested.hudless_format } else { current.hudless_format };
+    let desired_ui = if requested.on && requested.ui_format != 0 { requested.ui_format } else { current.ui_format };
+    let changed = requested.on != current.on
+        || requested.generated != current.generated
+        || (requested.on && (desired_hudless != current.hudless_format || desired_ui != current.ui_format));
+    (changed, desired_hudless, desired_ui)
+}
+
+fn switch(
+    functions: &Functions,
+    state: &mut State,
+    on: bool,
+    wanted: u32,
+    size: [u32; 2],
+    hudless_format: u32,
+    ui_format: u32,
+) {
     let Some(set_options) = functions.dlssg_set_options else { return };
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
     let on = on && wanted != 0;
+    let use_recomp = |h_fmt: u32, u_fmt: u32, rejected: bool| -> bool {
+        h_fmt != 0 && u_fmt != 0 && !rejected && ui_recomposition_allowed()
+    };
     if on && state.native_most == 0 {
         crate::mfg::try_unlock_loaded_providers();
         let mut options = abi::DlssgOptions::new(abi::DLSSG_ON);
         options.num_back_buffers = buffers();
         options.color_width = size[0];
         options.color_height = size[1];
+        options.hud_less_buffer_format = hudless_format;
+        options.ui_buffer_format = ui_format;
+        options.enable_user_interface_recomposition =
+            abi::boolean(use_recomp(hudless_format, ui_format, state.ui_recomp_rejected));
         let mut s = abi::DlssgState::default();
         // SAFETY: a structure to fill, options informing the estimate.
         let code = functions.dlssg_get_state.map_or(-1, |get| unsafe { get(&viewport, &mut s, &options) });
@@ -950,32 +1098,66 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
         }
     }
     let generated = if on { wanted.min(state.most.max(1)) } else { 0 };
-    if on == state.on && generated == state.generated {
+    let (changed, desired_hudless, desired_ui) = options_need_update(
+        OptionsKey {
+            on: state.on,
+            generated: state.generated,
+            hudless_format: state.hudless_format,
+            ui_format: state.ui_format,
+        },
+        OptionsKey { on, generated, hudless_format, ui_format },
+    );
+    if !changed {
         return;
     }
     if on {
         crate::mfg::try_unlock_loaded_providers();
     }
-    let try_set = |enable: bool, gen_count: u32| -> i32 {
+    let try_set = |enable: bool, gen_count: u32, recomp: bool| -> i32 {
         let mut options = abi::DlssgOptions::new(if enable { abi::DLSSG_ON } else { abi::DLSSG_OFF });
         options.num_frames_to_generate = gen_count.max(1);
         options.flags = abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF;
         options.num_back_buffers = buffers();
         options.color_width = size[0];
         options.color_height = size[1];
+        options.hud_less_buffer_format = desired_hudless;
+        options.ui_buffer_format = desired_ui;
+        options.enable_user_interface_recomposition = abi::boolean(recomp);
         options.on_error_callback = Some(present_error);
         // SAFETY: filled options for viewport 0, on the presenting thread.
         unsafe { set_options(&viewport, &options) }
     };
     let was_on = state.on;
-    let code = try_set(on, generated);
-    tracing::info!(on, times = if on { generated + 1 } else { 1 }, code, result = abi::result_name(code), "Streamline: DLSS Frame Generation switched");
+    let mut recomp = use_recomp(desired_hudless, desired_ui, state.ui_recomp_rejected);
+    let mut code = try_set(on, generated, recomp);
+    if on && recomp && code != abi::RESULT_OK && code != abi::RESULT_WARN_OUT_OF_VRAM {
+        tracing::warn!(
+            code,
+            result = abi::result_name(code),
+            "Streamline: slDLSSGSetOptions rejected UI recomposition; retrying with UI alpha tagging alone"
+        );
+        state.ui_recomp_rejected = true;
+        recomp = false;
+        code = try_set(on, generated, false);
+    }
+    tracing::info!(
+        on,
+        times = if on { generated + 1 } else { 1 },
+        hudless_format = desired_hudless,
+        ui_format = desired_ui,
+        ui_recomposition = recomp,
+        code,
+        result = abi::result_name(code),
+        "Streamline: DLSS Frame Generation switched"
+    );
     if code == abi::RESULT_OK || code == abi::RESULT_WARN_OUT_OF_VRAM {
         if on && !was_on {
             crate::mfg::try_unlock_loaded_providers();
         }
         state.on = on;
         state.generated = generated;
+        state.hudless_format = desired_hudless;
+        state.ui_format = desired_ui;
         if on && !crate::mfg::gate_patched() {
             crate::mfg::try_unlock_loaded_providers();
             let unlocked = crate::mfg::effective_max_generated(state.native_most.max(1)).clamp(1, 5);
@@ -1000,7 +1182,7 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
             fallbacks.push(1);
         }
         for fallback in fallbacks {
-            let code = try_set(true, fallback);
+            let code = try_set(true, fallback, recomp);
             tracing::warn!(
                 requested_times = generated + 1,
                 fallback_times = fallback + 1,
@@ -1011,6 +1193,8 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
             if code == abi::RESULT_OK || code == abi::RESULT_WARN_OUT_OF_VRAM {
                 state.on = true;
                 state.generated = fallback;
+                state.hudless_format = desired_hudless;
+                state.ui_format = desired_ui;
                 state.most = state.most.min(fallback);
                 state.stepped_down = true;
                 return;
@@ -1069,6 +1253,8 @@ pub(crate) fn resizing() {
         s.on = false;
         s.generated = 0;
         s.previous_sizes = None;
+        s.hudless_format = 0;
+        s.ui_format = 0;
         FG_PER.store(1, Relaxed);
     }
 }
@@ -1114,9 +1300,11 @@ pub(crate) fn line(frames: f64) {
         return;
     }
     tracing::debug!(
-        "  Streamline frame generation: {presents} presents ({:.2} per title frame), {} tagged, {} without inputs, {} frames shown by DLSS-G, status {:#x}",
+        "  Streamline frame generation: {presents} presents ({:.2} per title frame), {} tagged ({} hudless, {} ui), {} without inputs, {} frames shown by DLSS-G, status {:#x}",
         presents as f64 / frames.max(1.0),
         TAGGED.swap(0, Relaxed),
+        HUDLESS_TAGGED.swap(0, Relaxed),
+        UI_TAGGED.swap(0, Relaxed),
         UNTAGGED.swap(0, Relaxed),
         SHOWN.swap(0, Relaxed),
         FG_STATUS.load(Relaxed),
@@ -1156,5 +1344,33 @@ mod tests {
         let sl_variant = Path::new(r"c:/larp/bin/streamline/");
         assert_eq!(plugin_search_paths(sl, Some(sl_variant)).len(), 1);
         assert_eq!(plugin_search_paths(sl, None).len(), 1);
+    }
+
+    #[test]
+    fn hudless_rest_state_matches_streamline_input_state() {
+        assert_eq!(crate::hudless::REST.0 as u32, INPUT_STATE);
+    }
+
+    #[test]
+    fn options_update_on_first_hudless_and_ui_formats_without_flapping_on_missing_frames() {
+        let k = |on, generated, hudless_format, ui_format| OptionsKey {
+            on,
+            generated,
+            hudless_format,
+            ui_format,
+        };
+        // Frame 1: turn on before a HUD-less or UI copy exists.
+        assert_eq!(options_need_update(k(false, 0, 0, 0), k(true, 1, 0, 0)), (true, 0, 0));
+        // Frame 2: HUD-less + UI copies arrive (DXGI_FORMAT_R8G8B8A8_UNORM = 28).
+        assert_eq!(options_need_update(k(true, 1, 0, 0), k(true, 1, 28, 28)), (true, 28, 28));
+        // Steady state with same formats: no redundant slDLSSGSetOptions call.
+        assert_eq!(options_need_update(k(true, 1, 28, 28), k(true, 1, 28, 28)), (false, 28, 28));
+        // Single frame missing HUD-less/UI copies: keep 28 without flapping.
+        assert_eq!(options_need_update(k(true, 1, 28, 28), k(true, 1, 0, 0)), (false, 28, 28));
+        // SDR -> HDR10 format change (R10G10B10A2 = 24 hudless, R8G8B8A8 = 28 ui): updates.
+        assert_eq!(options_need_update(k(true, 1, 28, 28), k(true, 1, 24, 28)), (true, 24, 28));
+        // Turning off keeps formats until resize/re-enable.
+        assert_eq!(options_need_update(k(true, 1, 28, 28), k(false, 0, 28, 28)), (true, 28, 28));
+        assert_eq!(options_need_update(k(false, 0, 28, 28), k(false, 0, 0, 0)), (false, 28, 28));
     }
 }
