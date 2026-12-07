@@ -232,10 +232,10 @@ fn is_digit(unit: u16) -> bool {
     (u16::from(b'0')..=u16::from(b'9')).contains(&unit)
 }
 
-/// Whether a text is laid out digit by digit: Segoe UI's semibold digits differ in width (its
-/// regular and bold ones do not). (Not with a surrogate pair, which must not be split.)
+/// Whether a text is laid out digit by digit: the figures' face (Bahnschrift) has digits of
+/// different widths (the labels' does not). (Not with a surrogate pair, which must not be split.)
 fn tabular(weight: i32, wide: &[u16]) -> bool {
-    weight == 600
+    weight >= 600
         && wide.iter().any(|&u| is_digit(u))
         && !wide.iter().any(|u| (0xD800..0xE000).contains(u))
 }
@@ -365,7 +365,7 @@ impl Gdi {
         let times = self.times(size);
         self.font(size.round() * times as f32, weight);
         let wide: Vec<u16> = text.encode_utf16().collect();
-        if self.face == Face::Plain && tabular(weight, &wide) {
+        if tabular(weight, &wide) {
             return self.places(&wide).1.div_ceil(times);
         }
         let mut sz = windows_sys::Win32::Foundation::SIZE::default();
@@ -448,7 +448,7 @@ impl Gdi {
         unsafe {
             GetTextExtentPoint32W(self.dc, wide.as_ptr(), wide.len() as i32, &mut sz);
             let places =
-                (self.face == Face::Plain && tabular(weight, &wide)).then(|| self.places(&wide));
+                tabular(weight, &wide).then(|| self.places(&wide));
             if let Some((_, total)) = &places {
                 sz.cx = *total as i32;
             }
