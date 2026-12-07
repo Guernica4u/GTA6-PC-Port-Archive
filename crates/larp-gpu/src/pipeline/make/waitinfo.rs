@@ -13,7 +13,7 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use super::{BUSY, HERE_NOW, MAKING, NOT_QUEUED, Pending, QUEUED, REQUESTED, WORKERS, waiting};
-use crate::pipeline::blobs::{Meeting, Tried};
+use crate::pipeline::blobs::Tried;
 
 /// What a pipeline's life has shown so far, read by its waits.
 #[derive(Default)]
@@ -208,6 +208,7 @@ pub(super) fn waited(p: &Pending, load: Load, began: Instant, waited: Duration, 
 mod tests {
     use super::*;
     use crate::pipeline::Shader;
+    use crate::pipeline::blobs::Meeting;
     use std::sync::{Arc, OnceLock};
 
     fn pending(stage: &'static str, name: &str) -> Pending {
