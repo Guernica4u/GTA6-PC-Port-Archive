@@ -3115,6 +3115,33 @@ pub(crate) fn is_resource(this: This) -> bool {
 
 /// A title texture's host copy, shared, for a list to hold.
 #[cfg(windows)]
+pub(crate) fn barrier_copy<T>(this: This, uav: bool,
+    select: impl FnOnce(&std::sync::Arc<HostTexture>) -> T) -> Option<T> {
+    if this.is_null() {return None;}
+    use std::sync::atomic::Ordering::Relaxed;
+    let r = resource(this);
+    if r.desc.dimension == BUFFER { return None; }
+    // Published backing: use the same lock and touch as hosted(), without
+    // entering its large allocation/creation path or cloning a Made pair.
+    {
+        let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((host, twin)) = made.as_ref() {
+            let now = crate::host::moment();
+            if r.host.used.load(Relaxed) != now {
+                r.host.used.store(now, Relaxed);
+            }
+            let copy = if uav { twin.as_ref().map_or(host, |t| &t.colour) } else { host };
+            return Some(select(copy));
+        }
+    }
+    // Cold publication remains entirely in the original implementation.
+    let (host, twin) = hosted(this, true)?;
+    let copy = if uav { twin.as_ref().map_or(&host, |t| &t.colour) } else { &host };
+    Some(select(copy))
+}
+
+/// The exact owner of the resource's host copy.
+#[cfg(windows)]
 pub(crate) fn host_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {
     if this.is_null() {
         return None;
@@ -4208,6 +4235,54 @@ static RESOURCE_FUNCTIONS: Table<32> = {
     f[14] = heap_properties as *const (); // 0x70
     Table(f)
 };
+
+#[cfg(all(test,windows))]
+pub(crate) fn dr20_test_uav_texture() -> This {
+    dr20_test_barrier_texture(28,4)
+}
+
+#[cfg(all(test,windows))]
+pub(crate) fn dr20_test_barrier_texture(format:u32,flags:u32)->This {
+    let heap=HeapProperties {kind:1,cpu_pages:0,pool:0,creation_nodes:0,visible_nodes:0};
+    let desc=ResourceDesc {dimension:3,alignment:0,width:4,height:4,depth_or_array_size:1,
+        mip_levels:1,format,sample_count:1,sample_quality:0,layout:0,flags};
+    let mut out=std::ptr::null();
+    assert_eq!(create_committed(std::ptr::null(),&heap,0,&desc,0,std::ptr::null(),
+        &RESOURCE_IIDS[0],&mut out),S_OK);
+    out
+}
+
+// Actual overlapping D3D12 placed textures for the aliasing oracle.
+// The ordinary title fixture is a committed texture and cannot stand
+// in for a valid host aliasing workload on WARP.
+#[cfg(all(test,windows))]
+pub(crate) fn dr20_test_alias_pair()->([This;2],windows::Win32::Graphics::Direct3D12::ID3D12Heap) {
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::*;
+    let host=crate::host::host().expect("WARP host");
+    let desc=D3D12_RESOURCE_DESC {
+        Dimension:D3D12_RESOURCE_DIMENSION_TEXTURE2D,Width:4,Height:4,DepthOrArraySize:1,
+        MipLevels:1,Format:DXGI_FORMAT_R8G8B8A8_UNORM,SampleDesc:DXGI_SAMPLE_DESC{Count:1,Quality:0},
+        Flags:D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,..Default::default()
+    };
+    let info=unsafe{host.device.GetResourceAllocationInfo(0,&[desc])};
+    let mut heap:Option<ID3D12Heap>=None;
+    unsafe{host.device.CreateHeap(&D3D12_HEAP_DESC {
+        SizeInBytes:info.SizeInBytes,Alignment:info.Alignment,
+        Properties:D3D12_HEAP_PROPERTIES{Type:D3D12_HEAP_TYPE_DEFAULT,..Default::default()},
+        Flags:D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES,
+    },&mut heap).unwrap();}
+    let heap=heap.unwrap();
+    let pair=std::array::from_fn(|_|{
+        let title=dr20_test_uav_texture();
+        let mut made:Option<ID3D12Resource>=None;
+        unsafe{host.device.CreatePlacedResource(&heap,0,&desc,D3D12_RESOURCE_STATE_COMMON,None,&mut made).unwrap();}
+        *resource(title).host.made.lock().unwrap()=
+            Some((std::sync::Arc::new(HostTexture::new(made.unwrap(),0)),None));
+        title
+    });
+    (pair,heap)
+}
 
 #[cfg(test)]
 pub(crate) fn test_buffer(width: u64) -> This {
