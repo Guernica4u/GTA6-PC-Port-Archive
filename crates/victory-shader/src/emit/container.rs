@@ -144,23 +144,19 @@ pub fn signature(elements: &[SigElement], input: bool) -> Vec<u8> {
 /// The most a mesh shader's outputs may take, in bytes (D3D12).
 pub const MESH_OUTPUT_LIMIT: u64 = 32 * 1024;
 
-/// A mesh shader's output size in LDS bytes against [`MESH_OUTPUT_LIMIT`]:
-/// 2 bytes per native f16 (`comp == 8`) component and 4 bytes per 32-bit
-/// component of every vertex and primitive element, times the maxima rounded up
-/// to multiples of 32.
+/// A mesh shader's output size as the DXIL validator measures it against
+/// [`MESH_OUTPUT_LIMIT`]: 4 bytes per component of every vertex element
+/// and primitive element (including native `f16` `comp == 8`), times the
+/// maxima rounded up to multiples of 32.
 pub fn mesh_output_bytes(
     vertex: &[SigElement],
     primitive: &[SigElement],
     max_vertices: u32,
     max_primitives: u32,
 ) -> u64 {
-    let bytes = |els: &[SigElement]| {
-        els.iter()
-            .map(|e| u64::from(e.cols) * if e.comp == 8 { 2 } else { 4 })
-            .sum::<u64>()
-    };
+    let scalars = |els: &[SigElement]| els.iter().map(|e| u64::from(e.cols)).sum::<u64>();
     let align = |n: u32| u64::from(n).next_multiple_of(32);
-    bytes(vertex) * align(max_vertices) + bytes(primitive) * align(max_primitives)
+    4 * (scalars(vertex) * align(max_vertices) + scalars(primitive) * align(max_primitives))
 }
 
 /// A resource bound by register, as `PSV0` lists it.
@@ -592,11 +588,13 @@ mod tests {
         assert_eq!(recovered[1].comp, 8);
         assert!(recovered[1].half);
 
-        // 1 f32x4 + 16 f16x4 at 128 vertices: fits within 32 KiB as native f16
-        // (18,432 B <= 32,768 B) instead of 34,816 B widened as f32.
+        // DXIL validator enforces 4B/component even for `comp == 8`:
+        // 1 f32x4 + 15 f16x4 (64 scalars) fits at 128 verts (32,768 B);
+        // 1 f32x4 + 16 f16x4 (68 scalars) exceeds 32 KiB at 128 verts (34,816 B)
+        // and fits at 96 split verts (26,112 B).
         let mut half_outs = vec![pos.clone()];
         let mut wide_outs = vec![pos];
-        for i in 0..16u32 {
+        for i in 0..15u32 {
             half_outs.push(SigElement {
                 index: i,
                 row: Some(i + 1),
@@ -609,8 +607,23 @@ mod tests {
                 ..half_tc.clone()
             });
         }
-        assert_eq!(mesh_output_bytes(&half_outs, &[], 128, 128), 18_432);
+        assert_eq!(mesh_output_bytes(&half_outs, &[], 128, 128), 32_768);
         assert!(mesh_output_bytes(&half_outs, &[], 128, 128) <= MESH_OUTPUT_LIMIT);
+        half_outs.push(SigElement {
+            index: 15,
+            row: Some(16),
+            ..half_tc.clone()
+        });
+        wide_outs.push(SigElement {
+            index: 15,
+            row: Some(16),
+            comp: 9,
+            ..half_tc
+        });
+        assert_eq!(mesh_output_bytes(&half_outs, &[], 128, 128), 34_816);
+        assert!(mesh_output_bytes(&half_outs, &[], 128, 128) > MESH_OUTPUT_LIMIT);
+        assert_eq!(mesh_output_bytes(&half_outs, &[], 96, 128), 26_112);
+        assert!(mesh_output_bytes(&half_outs, &[], 96, 128) <= MESH_OUTPUT_LIMIT);
         assert_eq!(mesh_output_bytes(&wide_outs, &[], 128, 128), 34_816);
         assert!(mesh_output_bytes(&wide_outs, &[], 128, 128) > MESH_OUTPUT_LIMIT);
     }

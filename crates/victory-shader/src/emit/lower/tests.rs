@@ -1284,7 +1284,7 @@ fn mesh_dynamic_counts_rejects_divergent_and_cross_wave_m0() {
 }
 
 #[test]
-fn mesh_native_f16_exports_avoid_f32_widening_and_eliminate_mesh_split() {
+fn mesh_native_f16_exports_avoid_f32_widening_and_validate_dxil() {
     use super::super::container::{SigElement, signature};
     use super::super::shader::USER_MESH_SPLIT;
     use super::super::validator::Validator;
@@ -1383,36 +1383,53 @@ fn mesh_native_f16_exports_avoid_f32_widening_and_eliminate_mesh_split() {
         assert!(!ll.contains("legacyF16ToF32"), "unexpected legacyF16ToF32 expansion:\n{ll}");
     }
 
-    // Part 2: 1 f32x4 + 16 f16x4 (17 vectors) at 128 verts -> fits in 18,432 B
-    // (`MESH_SPLIT` eliminated), whereas widening to `comp == 9` triggers split to 96 verts.
-    let mut split_words = vec![0xF800_0141u32, 0x0000_0000];
-    let mut half_meta = Vec::new();
-    let mut wide_meta = Vec::new();
-    let mut half_sigs = vec![pos.clone()];
-    let mut wide_sigs = vec![pos];
-    for r in 0..16u32 {
-        let tgt = (32 + r) << 4;
-        split_words.push(0xF800_000F | tgt);
-        split_words.push(0x0000_0000);
-        half_meta.push(VsOutput { usage: Usage::Generic, row: (r + 1) as u8, param: r as u8, fp16: true, pack2: false });
-        wide_meta.push(VsOutput { usage: Usage::Generic, row: (r + 1) as u8, param: r as u8, fp16: true, pack2: false });
-        half_sigs.push(f16_el(r));
-        wide_sigs.push(SigElement { comp: 9, ..f16_el(r) });
-    }
-    split_words.extend([0xF800_08CF, 0x0000_0000, S_ENDPGM]);
-    let native_big = lower_custom_ms(&split_words, half_meta, half_sigs, false);
+    // Part 2: 1 f32x4 + 15 f16x4 (64 scalars = 32,768 B) stays unsplit at 128 verts;
+    // 1 f32x4 + 16 f16x4 (68 scalars = 34,816 B > 32,768 B under DXIL 4B/comp)
+    // retains native f16 exports while splitting to 96 verts so `dxil.dll` validates cleanly.
+    let build_big = |extra_rows: u32, comp: u8| {
+        let mut split_words = vec![0xF800_0141u32, 0x0000_0000];
+        let mut meta = Vec::new();
+        let mut sigs = vec![pos.clone()];
+        for r in 0..extra_rows {
+            let tgt = (32 + r) << 4;
+            split_words.push(0xF800_000F | tgt);
+            split_words.push(0x0000_0000);
+            meta.push(VsOutput { usage: Usage::Generic, row: (r + 1) as u8, param: r as u8, fp16: true, pack2: false });
+            sigs.push(SigElement { comp, ..f16_el(r) });
+        }
+        split_words.extend([0xF800_08CF, 0x0000_0000, S_ENDPGM]);
+        lower_custom_ms(&split_words, meta, sigs, true)
+    };
+    let native_fit = build_big(15, 8);
     assert!(
-        native_big.user_data.iter().all(|u| u.root != RootType::Other(USER_MESH_SPLIT)),
-        "expected MESH_SPLIT eliminated for native f16 outputs"
+        native_fit.user_data.iter().all(|u| u.root != RootType::Other(USER_MESH_SPLIT)),
+        "expected <= 64 scalar native f16 MS to stay unsplit"
     );
+    let psv_fit = crate::dxbc::Container::parse(&native_fit.dxil)
+        .unwrap()
+        .part(crate::dxbc::FourCC::PSV0)
+        .unwrap()
+        .data;
+    assert_eq!(u16::from_le_bytes(psv_fit[16..18].try_into().unwrap()), 128);
+
+    let native_big = build_big(16, 8);
+    assert!(
+        native_big.user_data.iter().any(|u| u.root == RootType::Other(USER_MESH_SPLIT)),
+        "expected > 64 scalar native f16 MS to keep MESH_SPLIT for DXIL 32 KiB compliance"
+    );
+    #[cfg(windows)]
+    if let Some(ll) = dump_test_dxil(&native_big.dxil) {
+        assert!(ll.contains("@dx.op.storeVertexOutput.f16("), "expected native f16 vertex store on split MS:\n{ll}");
+        assert!(!ll.contains("legacyF16ToF32"), "unexpected legacyF16ToF32 expansion on split MS:\n{ll}");
+    }
     let psv_native = crate::dxbc::Container::parse(&native_big.dxil)
         .unwrap()
         .part(crate::dxbc::FourCC::PSV0)
         .unwrap()
         .data;
-    assert_eq!(u16::from_le_bytes(psv_native[16..18].try_into().unwrap()), 128);
+    assert_eq!(u16::from_le_bytes(psv_native[16..18].try_into().unwrap()), 96);
 
-    let wide_big = lower_custom_ms(&split_words, wide_meta, wide_sigs, false);
+    let wide_big = build_big(16, 9);
     assert!(
         wide_big.user_data.iter().any(|u| u.root == RootType::Other(USER_MESH_SPLIT)),
         "expected widened f32 fallback to still split"
