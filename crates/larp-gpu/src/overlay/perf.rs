@@ -156,6 +156,39 @@ pub(crate) fn dropped(per_frame: f64) {
     super::painted::dropped(per_frame);
 }
 
+/// Frame times (ms) for the 1% low, 0.1% low, and longest frame. Both F9
+/// panels use the mean duration of the slowest fraction of title frames.
+pub(super) fn frame_lows(times: impl ExactSizeIterator<Item = f32>) -> Option<[f32; 3]> {
+    let count = times.len();
+    if count < 100 {
+        return None;
+    }
+    let mut samples: Vec<_> = times.collect();
+    let one = count.div_ceil(100);
+    let tenth = count.div_ceil(1000);
+    let descending = |a: &f32, b: &f32| b.total_cmp(a);
+    samples.select_nth_unstable_by(one - 1, descending);
+    let tail = &mut samples[..one];
+    tail.sort_unstable_by(descending);
+    Some([tail.iter().sum::<f32>() / one as f32, tail[..tenth].iter().sum::<f32>() / tenth as f32, tail[0]])
+}
+
+#[cfg(test)]
+#[test]
+fn frame_lows_match_the_sorted_tail_across_cutoffs_and_ties() {
+    for n in [0usize, 99, 100, 101, 200, 999, 1000, 1001, 3600] {
+        let mut times: Vec<_> = (0..n).map(|i| (i * 37 % 53 + 5) as f32).collect();
+        let got = frame_lows(times.iter().copied());
+        if n < 100 {
+            assert_eq!(got, None);
+            continue;
+        }
+        times.sort_by(|a, b| b.total_cmp(a));
+        let mean = |k: usize| times[..k].iter().sum::<f32>() / k as f32;
+        assert_eq!(got, Some([mean(n.div_ceil(100)), mean(n.div_ceil(1000)), times[0]]));
+    }
+}
+
 /// Megabytes of title memory a frame copied in the frame line's last second (0 before it).
 pub(super) fn copied() -> f32 {
     let v = f32::from_bits(COPIED.load(Ordering::Relaxed));

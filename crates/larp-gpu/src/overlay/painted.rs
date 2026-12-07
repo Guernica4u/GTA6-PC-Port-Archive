@@ -67,8 +67,8 @@ fn bin_ms(bin: usize) -> f32 {
 const WARM_MS: f64 = 2000.0;
 /// The shortest while a rate is figured over.
 const MIN_RATE_MS: f64 = 100.0;
-/// The fewest frames of the last minute for a 1 % low to be shown (fewer, it is the worst frame, not
-/// a low; the medium panel waits for as many).
+/// The fewest frames of the last minute for its lows to be shown (fewer, the slowest is the worst
+/// frame, not a low; `perf::frame_lows` waits for as many).
 const LOWS_LEAST: usize = 100;
 
 /// The host's figures of its last second, as f32 bits (NaN before the
@@ -404,16 +404,10 @@ impl Recorder {
     fn small_snapshot(&self, rates: &Rates) -> Snapshot {
         // The 1 % low (a copy and a sort of the minute) only where the detail shows it.
         let detail = super::panels::shows(super::panels::Part::SmallDetail);
+        // (The mean of the slowest hundredth, as the medium panel and main's text panel give it;
+        // from 100 frames on.)
+        let lows = if detail { super::perf::frame_lows(self.minute.iter().map(|f| f.1)) } else { None };
         let counted = self.minute.len() >= LOWS_LEAST;
-        let mut p99 = 0.0;
-        if detail {
-            let mut minute: Vec<f32> = self.minute.iter().map(|f| f.1).collect();
-            minute.sort_by(f32::total_cmp);
-            p99 = minute
-                .get(((minute.len() as f32 * 0.99) as usize).min(minute.len().saturating_sub(1)))
-                .copied()
-                .unwrap_or(0.0);
-        }
         let (times, _, amd, streamline) = super::perf::generation();
         SHOWN.store(if times > 1 { times } else { 1 }, Ordering::Relaxed);
         OWN_PRESENTS.store(times > 1 && !streamline, Ordering::Relaxed);
@@ -421,7 +415,7 @@ impl Recorder {
         Snapshot {
             fps: title,
             frame_ms: if title > 0.0 { 1000.0 / title } else { 0.0 },
-            low1_fps: if p99 > 0.0 { 1000.0 / f64::from(p99) } else { 0.0 },
+            low1_fps: lows.map_or(0.0, |[ms, _, _]| 1000.0 / f64::from(ms)),
             generation: (times, amd),
             // (Through Streamline our presents are the title's: the generated ones are its own.)
             screen_fps: if times > 1 && streamline {
@@ -914,7 +908,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// The 1 % low is shown from `LOWS_LEAST` frames, not before.
+    /// The 1 % low is shown from 100 frames and includes the whole slow tail.
     #[test]
     fn low_needs_enough_frames() {
         assert!(!recorder_with(0).snapshot(1000.0, &Rates::default(), 0.0, None).counted);
