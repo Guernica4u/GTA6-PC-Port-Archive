@@ -511,6 +511,456 @@ fn raw_twins_at() -> u32 {
     std::env::var("VICTORY_REPLAY_RAW_VIEWS").ok().and_then(|v| v.parse().ok()).unwrap_or(2_097_152)
 }
 
+// ---------------------------------------- views the card takes, or refuses --
+
+/// The format family a DXGI format belongs to: the typeless format of the
+/// family it is one of, or itself for the formats that have no typeless one.
+/// A view's format is made on a resource of its family ([`format_fits`]).
+fn format_family(format: i32) -> i32 {
+    match format {
+        1..=4 => 1,
+        5..=8 => 5,
+        9..=14 => 9,
+        15..=18 => 15,
+        19..=22 => 19,
+        23..=25 => 23,
+        27..=32 => 27,
+        33..=38 => 33,
+        39..=43 => 39,
+        44..=47 => 44,
+        48..=52 => 48,
+        53..=59 => 53,
+        60..=64 => 60,
+        70..=73 => 70,
+        74..=77 => 74,
+        78..=80 => 78,
+        81..=83 => 81,
+        84..=86 => 84,
+        87..=89 => 87,
+        90..=92 => 90,
+        other => other,
+    }
+}
+
+/// Whether `format` is a typeless DXGI format: a view of one is not a call the
+/// card takes (typeless formats are for resources; views name typed formats).
+fn is_typeless(format: i32) -> bool {
+    matches!(
+        format,
+        1 | 5 | 9 | 15 | 19 | 23 | 27 | 33 | 39 | 44 | 48 | 53 | 60 | 70 | 74 | 78 | 81 | 84 | 87 | 90
+    )
+}
+
+/// Whether the card takes a view of format `format` on a resource of format
+/// `resource`: the same typed format, a depth resource read as its colour
+/// counterpart (D32_FLOAT as R32_FLOAT, ...), or a typed format of the family
+/// of a typeless resource.
+fn format_fits(format: i32, resource: i32) -> bool {
+    if format <= 0 || format >= 190 || is_typeless(format) {
+        return false;
+    }
+    if format == resource {
+        return true;
+    }
+    // A depth resource read as its colour counterpart.
+    if matches!(
+        (resource, format),
+        (40, 41) | (20, 21) | (45, 46) | (55, 56)
+    ) {
+        return true;
+    }
+    is_typeless(resource) && format_family(format) == format_family(resource)
+}
+
+/// Whether `format` can be a typed view's format at all (a typed null view
+/// takes no typeless one).
+fn format_is_typed(format: i32) -> bool {
+    format > 0 && format < 190 && !is_typeless(format)
+}
+
+/// The resource's kind a view dimension is of: 1 buffer, 2 Texture1D,
+/// 3 Texture2D, 4 Texture3D; `None` for a dimension no view of `kind` has.
+fn view_resource_dimension(kind: u8, dimension: i32) -> Option<u8> {
+    Some(match (kind, dimension) {
+        (slot::SRV, 1 | 11) => 1,
+        (slot::SRV, 2 | 3) => 2,
+        (slot::SRV, 4..=7 | 9 | 10) => 3,
+        (slot::SRV, 8) => 4,
+        (slot::UAV, 1) => 1,
+        (slot::UAV, 2 | 3) => 2,
+        (slot::UAV, 4 | 5) => 3,
+        (slot::UAV, 8) => 4,
+        (slot::RTV, 1 | 2) => 2,
+        (slot::RTV, 3..=6) => 3,
+        (slot::RTV, 7) => 4,
+        (slot::DSV, 1 | 2) => 2,
+        (slot::DSV, 3..=6) => 3,
+        _ => return None,
+    })
+}
+
+/// Whether `format` is a depth or depth-stencil format (a shader-resource view
+/// of a depth resource names its colour counterpart, not it).
+fn is_depth_format(format: i32) -> bool {
+    matches!(format, 20 | 40 | 45 | 55)
+}
+
+/// Whether the view `s` is one the card takes on `resource`: the recorded
+/// slot bytes can name a format or a dimension the resource was not made with
+/// (the heap held another view when they were taken), and `Create*View` for it
+/// is an invalid call that removes the device. `va` is the resource's GPU
+/// address (a constant buffer's location is relative to it).
+fn view_takes(s: &Slot, resource: &wire::Resource, va: u64) -> bool {
+    let d = &s.desc;
+    let at = |i: usize| u32::from_ne_bytes([d[i], d[i + 1], d[i + 2], d[i + 3]]);
+    let format = at(0) as i32;
+    let view_dimension = at(4) as i32;
+    let flags = resource.desc.flags;
+    match s.kind {
+        slot::CBV => {
+            // A buffer's range in 256-byte steps (a constant buffer's start
+            // must be 256-byte aligned).
+            resource.desc.dimension == 1 && (va + s.address()) % 256 == 0 && at(8) % 256 == 0
+        }
+        slot::SRV | slot::UAV => {
+            let Some(resource_dimension) = view_resource_dimension(s.kind, view_dimension) else {
+                return false;
+            };
+            if resource_dimension != resource.desc.dimension as u8 {
+                return false;
+            }
+            // A resource can deny the access, and a UAV needs the flag.
+            if s.kind == slot::UAV {
+                if flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 as i32 == 0 {
+                    return false;
+                }
+            } else if flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE.0 as i32 != 0 {
+                return false;
+            }
+            if resource_dimension == 1 {
+                // A ray-tracing structure's view of its buffer, then the
+                // formats: a raw view names R32_TYPELESS, a structured one no
+                // format, and both need a buffer made without one; a typed
+                // view of a buffer made without one is fine, of one with a
+                // format has to fit it.
+                if view_dimension == 11 {
+                    return flags & D3D12_RESOURCE_FLAG_RAYTRACING_ACCELERATION_STRUCTURE.0 as i32
+                        != 0;
+                }
+                return if format == 0 || format == 39 {
+                    resource.desc.format == 0
+                } else if resource.desc.format == 0 {
+                    format_is_typed(format) && !is_depth_format(format)
+                } else {
+                    format_fits(format, resource.desc.format) && !is_depth_format(format)
+                };
+            }
+            if !format_fits(format, resource.desc.format) || is_depth_format(format) {
+                return false;
+            }
+            // The mip levels a shader-resource view names, the mip other kinds
+            // start at, and the slices, against what the resource has.
+            let mips = u32::from(resource.desc.mips).max(1);
+            let depth = u32::from(resource.desc.depth).max(1);
+            let slices_fit = |first: u32, size: u32, all: u32| {
+                first < all
+                    && (size == u32::MAX
+                        || size == 0
+                        || u64::from(first) + u64::from(size) <= u64::from(all))
+            };
+            let (detailed, levels, slices) = match (s.kind, view_dimension) {
+                // Shader-resource views: the mip, its levels, the slices.
+                (slot::SRV, 2 | 4 | 8 | 9) => (Some(at(16)), Some(at(20)), None),
+                (slot::SRV, 3 | 5 | 10) => (Some(at(16)), Some(at(20)), Some((at(24), at(28)))),
+                (slot::SRV, 6) => (None, None, None),
+                (slot::SRV, 7) => (None, None, Some((at(16), at(20)))),
+                // Unordered-access views: the mip, the slices.
+                (slot::UAV, 2) => (Some(at(16)), None, None),
+                (slot::UAV, 3) => (Some(at(16)), None, Some((at(20), at(24)))),
+                (slot::UAV, 4) => (Some(at(16)), None, None),
+                (slot::UAV, 5) => (Some(at(16)), None, Some((at(24), at(28)))),
+                (slot::UAV, 8) => (Some(at(16)), None, Some((at(20), at(24)))),
+                _ => return false,
+            };
+            if let Some(detailed) = detailed {
+                if detailed >= mips {
+                    return false;
+                }
+                if let Some(levels) = levels
+                    && levels != u32::MAX
+                    && levels != 0
+                    && u64::from(detailed) + u64::from(levels) > u64::from(mips)
+                {
+                    return false;
+                }
+            }
+            if let Some((first, size)) = slices {
+                // Cubes' slices count in cubes; the resource's depth in faces.
+                let all = if view_dimension == 10 { depth / 6 } else { depth };
+                if !slices_fit(first, size, all.max(1)) {
+                    return false;
+                }
+            }
+            // A multisampled view needs a multisampled resource.
+            if matches!(view_dimension, 6 | 7) != (resource.desc.samples[0] > 1) {
+                return false;
+            }
+            true
+        }
+        _ => true,
+    }
+}
+
+/// Whether the card takes the render-target or depth view `s` on `resource`
+/// (`depth`: a depth-stencil view): the same rules as [`view_takes`], with a
+/// target's flag and a depth view's depth format.
+fn target_takes(depth_view: bool, s: &Slot, resource: &wire::Resource) -> bool {
+    let d = &s.desc;
+    let at = |i: usize| u32::from_ne_bytes([d[i], d[i + 1], d[i + 2], d[i + 3]]);
+    let format = at(0) as i32;
+    let dimension = at(4) as i32;
+    let flags = resource.desc.flags;
+    let mips = u32::from(resource.desc.mips).max(1);
+    let array = u32::from(resource.desc.depth).max(1);
+    let samples = resource.desc.samples[0];
+    let slices = |first: u32, size: u32| {
+        first < array
+            && (size == u32::MAX || size == 0 || u64::from(first) + u64::from(size) <= u64::from(array))
+    };
+    if depth_view {
+        if flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0 as i32 == 0
+            || !is_depth_format(format)
+            || !format_fits(format, resource.desc.format)
+        {
+            return false;
+        }
+        match (dimension, resource.desc.dimension) {
+            (1 | 2, 2) => {}
+            (3 | 4, 3) => {}
+            (5 | 6, 3) if samples > 1 => {}
+            _ => return false,
+        }
+        match dimension {
+            1 | 3 => at(16) < mips,
+            2 | 4 => at(16) < mips && slices(at(20), at(24)),
+            6 => slices(at(16), at(20)),
+            _ => true,
+        }
+    } else {
+        if flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET.0 as i32 == 0
+            || is_depth_format(format)
+            || !format_fits(format, resource.desc.format)
+        {
+            return false;
+        }
+        match (dimension, resource.desc.dimension) {
+            (1 | 2, 2) => {}
+            (3 | 4, 3) => {}
+            (5 | 6, 3) if samples > 1 => {}
+            (7, 4) => {}
+            _ => return false,
+        }
+        match dimension {
+            1 | 3 | 7 => at(16) < mips,
+            2 => slices(at(20), at(24)),
+            4 => at(16) < mips && slices(at(24), at(28)),
+            6 => slices(at(16), at(20)),
+            _ => true,
+        }
+    }
+}
+
+/// Whether a recorded description alone makes a view the card takes: a null
+/// typed view (`res` names no resource) still needs a format and a dimension
+/// its kind has (a raw buffer view names R32_TYPELESS, as the host layer's own
+/// null buffer views do; a texture names a typed one).
+fn null_desc_takes(s: &Slot) -> bool {
+    let d = &s.desc;
+    let at = |i: usize| u32::from_ne_bytes([d[i], d[i + 1], d[i + 2], d[i + 3]]);
+    let format = at(0) as i32;
+    let dimension = at(4) as i32;
+    match s.kind {
+        // The size of a null constant buffer's range (its location is 0).
+        slot::CBV => at(8) % 256 == 0,
+        slot::SRV => {
+            if dimension == 11 {
+                // A ray-tracing structure's view names no format.
+                format == 0
+            } else if dimension == 1 {
+                // A buffer: a structured view names no format, a raw one
+                // R32_TYPELESS (the host layer's own null buffer view), a
+                // typed one its.
+                format == 0 || format == 39 || (format_is_typed(format) && !is_depth_format(format))
+            } else {
+                format_is_typed(format)
+                    && !is_depth_format(format)
+                    && matches!(dimension, 2..=10)
+            }
+        }
+        slot::UAV => {
+            let uav = matches!(
+                format,
+                2..=4 | 6..=8 | 10..=14 | 16..=18 | 24..=26 | 28..=32 | 34..=38 | 41..=43
+                    | 49..=52 | 54..=59 | 61..=64
+            );
+            (uav || (dimension == 1 && (format == 0 || format == 39))) && matches!(dimension, 1..=8)
+        }
+        _ => true,
+    }
+}
+
+/// The most descriptors one `CopyDescriptorsSimple` copies (D3D12 refuses a
+/// bigger call: invalid, and it removes the device — this capture's bindless
+/// heap holds 4,194,304 views, and copying it whole was the descriptor-stage
+/// crash after the views were made).
+const COPY_AT_MOST: u32 = 1 << 16;
+
+/// What the loading after the descriptor heaps (the contents and the copies to
+/// restore from) is left of the card's memory: version heaps are made only
+/// from what is over this.
+const VERSION_ROOM: u64 = 3 << 30;
+
+/// Copies `count` descriptor slots `step` bytes apart, from `from` to `to`.
+///
+/// # Safety
+/// Both name slots of heaps of the view type, with `count` slots from each.
+unsafe fn copy_views(
+    device: &ID3D12Device,
+    count: u32,
+    step: usize,
+    to: D3D12_CPU_DESCRIPTOR_HANDLE,
+    from: D3D12_CPU_DESCRIPTOR_HANDLE,
+    kind: D3D12_DESCRIPTOR_HEAP_TYPE,
+) {
+    let at = |base: D3D12_CPU_DESCRIPTOR_HANDLE, i: u32| D3D12_CPU_DESCRIPTOR_HANDLE {
+        ptr: base.ptr + i as usize * step,
+    };
+    let mut done = 0;
+    while done < count {
+        let n = (count - done).min(COPY_AT_MOST);
+        // SAFETY: the caller's.
+        unsafe { device.CopyDescriptorsSimple(n, at(to, done), at(from, done), kind) };
+        done += n;
+    }
+}
+/// Whether `format`'s channels are integers (the class a typed null view has
+/// to keep: a view of the other class under a typed handle removes the device,
+/// our #335's null-UAV rule).
+fn format_is_int(format: i32) -> bool {
+    matches!(
+        format,
+        3 | 4 | 7 | 8 | 12 | 14 | 17 | 18 | 25 | 30 | 32 | 36 | 38 | 42 | 43 | 50 | 52 | 57 | 59 | 62 | 64
+    )
+}
+
+/// The format of a typed null unordered-access view replacing `format`: the
+/// recorded one when it can be a UAV's, else the class's (R32_FLOAT or
+/// R32_UINT — a typed handle of the other class removes the device, our
+/// #335's rule; typeless formats read as floats, as the host layer's null
+/// views have them).
+fn null_uav_format(format: i32) -> i32 {
+    let uav = matches!(
+        format,
+        2..=4 | 6..=8 | 10..=14 | 16..=18 | 24..=26 | 28..=32 | 34..=38 | 41..=43 | 49..=52 | 54..=59 | 61..=64
+    );
+    if uav {
+        format
+    } else if format_is_int(format) {
+        42 // R32_UINT
+    } else {
+        41 // R32_FLOAT
+    }
+}
+
+/// The format of a typed null shader-resource view replacing `format`: the
+/// recorded one when it can be one, else the class's (a depth resource reads
+/// as its colour format; typeless as floats).
+fn null_srv_format(format: i32) -> i32 {
+    match format {
+        40 | 41 => 41, // D32_FLOAT as R32_FLOAT, R32_FLOAT
+        20 | 55 => 41,
+        45 | 46 => 42,
+        _ if format_is_typed(format) => format,
+        _ if format_is_int(format) => 42,
+        _ => 41,
+    }
+}
+
+/// The default sampler: `MIN_MAG_MIP_POINT`, addressing clamped.
+fn default_sampler() -> D3D12_SAMPLER_DESC {
+    D3D12_SAMPLER_DESC {
+        Filter: D3D12_FILTER_MIN_MAG_MIP_POINT,
+        AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+        AddressV: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+        AddressW: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+        MaxLOD: f32::MAX,
+        ComparisonFunc: D3D12_COMPARISON_FUNC_NONE,
+        ..Default::default()
+    }
+}
+
+/// The view a slot gets instead of one the card refuses: a typed null of the
+/// recorded kind and dimension, its format when a null view takes it, and one
+/// of its channel class otherwise (the host layer's own null views; a typed
+/// handle of the other class removes the device).
+///
+/// # Safety
+/// `at` is a slot of a heap of the view's type.
+unsafe fn null_view(
+    device: &ID3D12Device,
+    s: &Slot,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    sampler: bool,
+) {
+    let d = &s.desc;
+    let at32 = |i: usize| u32::from_ne_bytes([d[i], d[i + 1], d[i + 2], d[i + 3]]);
+    let format = at32(0) as i32;
+    let dimension = at32(4) as i32;
+    // SAFETY: a slot of the heap, and a description of the view's kind.
+    unsafe {
+        match s.kind {
+            slot::CBV => device.CreateConstantBufferView(Some(&Default::default()), at),
+            slot::SAMPLER => device.CreateSampler(&default_sampler(), at),
+            slot::UAV => {
+                let dimension = if (1..=8).contains(&dimension) { dimension } else { 4 };
+                let d = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                    Format: DXGI_FORMAT(null_uav_format(format)),
+                    ViewDimension: D3D12_UAV_DIMENSION(dimension),
+                    ..Default::default()
+                };
+                device.CreateUnorderedAccessView(None::<&ID3D12Resource>, None::<&ID3D12Resource>, Some(&d), at);
+            }
+            _ if dimension == 1 && format == 39 => {
+                // The host layer's null raw buffer view (`null_buffer_view`):
+                // R32_TYPELESS with the raw flag, reading zeros.
+                let d = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                    Format: DXGI_FORMAT(39),
+                    ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                        Buffer: D3D12_BUFFER_SRV {
+                            NumElements: 1,
+                            Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+                            ..Default::default()
+                        },
+                    },
+                };
+                device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&d), at);
+            }
+            _ => {
+                let dimension = if (1..=11).contains(&dimension) { dimension } else { 4 };
+                let d = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                    Format: DXGI_FORMAT(null_srv_format(format)),
+                    ViewDimension: D3D12_SRV_DIMENSION(dimension),
+                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                    ..Default::default()
+                };
+                device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&d), at);
+            }
+        }
+    }
+    let _ = sampler;
+}
 fn median(v: &[f64]) -> f64 {
     let mut v = v.to_vec();
     v.sort_by(f64::total_cmp);
@@ -1415,18 +1865,95 @@ impl Player {
             .collect()
     }
 
-    /// Makes a view; one of a resource that is not there is null.
+    /// The card's removal reason, while it is there `None`.
+    fn removed(&self) -> Option<windows::core::Error> {
+        // SAFETY: a plain query.
+        unsafe { self.device.GetDeviceRemovedReason() }.err()
+    }
+
+    /// Makes a view; one of a resource that is not there is null. `heap` and
+    /// `slot` name the slot for what a lost card says. `Ok(false)`: the
+    /// recorded view is one the card refuses (a format or dimension the
+    /// resource was not made with) and a null view is made in its place.
     ///
     /// # Safety
     /// `at` is a slot of a heap of the view's type.
-    unsafe fn view(&self, s: &Slot, at: D3D12_CPU_DESCRIPTOR_HANDLE, sampler: bool) {
+    unsafe fn view(
+        &self,
+        heap: u32,
+        slot: u32,
+        s: &Slot,
+        at: D3D12_CPU_DESCRIPTOR_HANDLE,
+        sampler: bool,
+    ) -> Result<bool> {
         let gone = s.res != NONE && !self.objects.contains_key(&s.res);
-        let res = self.objects.get(&s.res).map(|o| &o.res);
+        let object = self.objects.get(&s.res);
+        let res = object.map(|o| &o.res);
         let counter = self.objects.get(&s.counter).map(|o| &o.res);
+        let recorded = s.described != 0 && !gone;
+        let format = i32::from_ne_bytes(s.desc[0..4].try_into().unwrap_or_default());
+        let dimension = i32::from_ne_bytes(s.desc[4..8].try_into().unwrap_or_default());
+        tracing::debug!(
+            heap,
+            slot,
+            kind = s.kind,
+            described = s.described,
+            res = s.res,
+            gone,
+            counter = s.counter,
+            counter_view = counter.is_some(),
+            sampler,
+            desc = ?&s.desc[..16],
+            "a view of a descriptor heap"
+        );
+        // A recorded view whose bytes name a format or dimension the resource
+        // was not made with is a call the card refuses (and removes the device
+        // for): the slot gets a typed null view instead, and the warning says
+        // what the capture had there.
+        let refused = recorded
+            && s.kind != slot::SAMPLER
+            && !match object {
+                Some(o) => self
+                    .frame
+                    .resources
+                    .get(o.index)
+                    .is_some_and(|r| view_takes(s, r, o.va)),
+                // A null typed view names no resource: its description alone
+                // has to be one the card takes.
+                None => null_desc_takes(s),
+            };
+        if refused {
+            if let Some(o) = object {
+                let resource = self.frame.resources.get(o.index);
+                tracing::debug!(
+                    heap,
+                    slot,
+                    kind = s.kind,
+                    format,
+                    dimension,
+                    res = s.res,
+                    resource = ?resource.map(|r| (r.name.as_str(), r.desc.format, r.desc.dimension)),
+                    "a recorded view the card would refuse: the slot is made a null view"
+                );
+            }
+            // A typed null view of the recorded kind and dimension: what the
+            // slot hold then reads zeros of the class the capture's shader
+            // expects (a wrong class removes the device, our #335's rule).
+            //
+            // SAFETY: a slot of the heap.
+            unsafe { null_view(&self.device, s, at, sampler) };
+            if self.removed().is_some() {
+                bail!(
+                    "the card was lost making the null view of descriptor heap {heap} slot {slot} in place of a refused one{}",
+                    self.lost()
+                );
+            }
+            return Ok(false);
+        }
         // The descriptions lie in the slot unaligned.
         // SAFETY: the slot's description is of its kind; the resources live.
         unsafe {
-            match (s.kind, s.described != 0 && !gone) {
+            match (s.kind, recorded) {
                 (slot::CBV, described) => {
                     let mut d: D3D12_CONSTANT_BUFFER_VIEW_DESC = Default::default();
                     if described && let Some(o) = self.objects.get(&s.res) {
@@ -1506,6 +2033,22 @@ impl Player {
                 }
             }
         }
+        // A card lost making this view is lost to this view: name the slot and
+        // what it holds, which the removal reason alone does not (a typed null
+        // or counter view, or a format the card does not take for it).
+        if let Some(e) = self.removed() {
+            let desc: String = s.desc.iter().map(|b| format!("{b:02x}")).collect();
+            bail!(
+                "the card was lost making the view of descriptor heap {heap} slot {slot}: kind {}, described {}, res {}, gone {gone}, counter {}, desc {desc}, resource {:?}: {e}{}",
+                s.kind,
+                s.described,
+                s.res,
+                s.counter,
+                self.objects.get(&s.res).and_then(|o| self.frame.resources.get(o.index)).map(|r| (r.name.as_str(), r.desc.format, r.desc.dimension)),
+                self.lost()
+            );
+        }
+        Ok(true)
     }
 
     /// The raw twin `twin` (slot `at`) of buffer view `main` moved to where
@@ -1589,7 +2132,31 @@ impl Player {
         }
         let mut made = HashMap::new();
         let mut full = 0;
+        // Recorded views the card refuses (a format or dimension the resource
+        // was not made with): their slots are made null views instead (iew).
+        let mut refused = 0u64;
         for h in &self.frame.descriptor_heaps {
+            // What the versions of this heap cost on the card (a whole heap
+            // again each): said once, for the memory the frame's loading
+            // needs (`VERSION_ROOM`).
+            let h_versions = versions
+                .iter()
+                .filter(|changes| changes.iter().any(|(id, _, _)| *id == h.id))
+                .count();
+            // SAFETY: a plain query.
+            let slot_bytes = unsafe {
+                self.device
+                    .GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE(h.kind))
+            } as u64;
+            tracing::info!(
+                heap = h.id,
+                kind = h.kind,
+                count = h.count,
+                runs = h.runs.len(),
+                versions = h_versions,
+                bytes_per_version = u64::from(h.count) * slot_bytes,
+                "a descriptor heap of the frame"
+            );
             let sampler = h.kind == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER.0;
             let kind = D3D12_DESCRIPTOR_HEAP_TYPE(h.kind);
             let make = |flags| -> windows::core::Result<ID3D12DescriptorHeap> {
@@ -1610,21 +2177,39 @@ impl Player {
                 let at = |i: u32| D3D12_CPU_DESCRIPTOR_HANDLE {
                     ptr: start.ptr + i as usize * step,
                 };
-                self.view(&Slot::EMPTY, start, sampler);
-                let mut filled = 1;
-                while filled < h.count {
-                    let n = filled.min(h.count - filled).min(1 << 16);
-                    // Sources and destinations do not overlap.
-                    self.device
-                        .CopyDescriptorsSimple(n, at(filled), start, kind);
-                    filled += n;
+                self.view(h.id, 0, &Slot::EMPTY, start, sampler)?;
+                if h.count > 1 {
+                    // SAFETY: the heap's slots; sources and destinations do
+                    // not overlap.
+                    copy_views(&self.device, h.count - 1, step, at(1), start, kind);
+                }
+                if self.removed().is_some() {
+                    bail!(
+                        "the card was lost copying the null view into the slots of descriptor heap {} ({} slots, kind {}, sampler {}){}",
+                        h.id,
+                        h.count,
+                        h.kind,
+                        sampler,
+                        self.lost()
+                    );
                 }
                 for (first, n, s) in &h.runs {
-                    self.view(s, at(*first), sampler);
+                    refused += u64::from(!self.view(h.id, *first, s, at(*first), sampler)?);
                     for i in 1..*n {
                         self.device
                             .CopyDescriptorsSimple(1, at(first + i), at(*first), kind);
                     }
+                }
+                if self.removed().is_some() {
+                    bail!(
+                        "the card was lost copying the views of descriptor heap {} ({} slots, {} runs, kind {}, sampler {}){}",
+                        h.id,
+                        h.count,
+                        h.runs.len(),
+                        h.kind,
+                        sampler,
+                        self.lost()
+                    );
                 }
                 // Twins moved where their views begin (`move_twin`).
                 let raw = raw_twins_at();
@@ -1652,9 +2237,10 @@ impl Player {
                 for changes in &versions {
                     let mine: Vec<&(u32, u32, Slot)> =
                         changes.iter().filter(|(id, _, _)| *id == h.id).collect();
+                    tracing::debug!(heap = h.id, version = all.len(), changes = mine.len(), "a descriptor heap version");
                     for (_, i, s) in &mine {
                         if *i < h.count {
-                            self.view(s, at(*i), sampler);
+                            refused += u64::from(!self.view(h.id, *i, s, at(*i), sampler)?);
                             current.insert(*i, *s);
                         }
                     }
@@ -1678,7 +2264,26 @@ impl Player {
                         all.push(same);
                         continue;
                     }
-                    let heap = match make(D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE) {
+                    // A version heap is every slot of the heap again (128 MB
+                    // for this capture's 4,194,304-slot view heap) and the
+                    // frame replaces views over 40 submissions: past what the
+                    // card has to spare, the changes go into the last one, as
+                    // when a heap cannot be made (the loading after this needs
+                    // its room too: the contents and the copies to restore
+                    // from).
+                    let version_bytes = u64::from(h.count) * step as u64;
+                    let roomy = all.is_empty()
+                        || self.room().is_none_or(|room| {
+                            version_bytes <= room.saturating_sub(VERSION_ROOM) / 2
+                        });
+                    let made = if roomy {
+                        make(D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE)
+                    } else {
+                        Err(windows::core::Error::from(
+                            windows::Win32::Foundation::E_OUTOFMEMORY,
+                        ))
+                    };
+                    let heap = match made {
                         Ok(heap) => heap,
                         // Room for no more of them: the changes go into the
                         // last one, and lists before see them too.
@@ -1691,8 +2296,11 @@ impl Player {
                                 heap: ID3D12DescriptorHeap::clone(heap),
                                 gpu: *gpu,
                             };
-                            self.device.CopyDescriptorsSimple(
+                            // SAFETY: slots of both heaps.
+                            copy_views(
+                                &self.device,
                                 h.count,
+                                step,
                                 same.heap.GetCPUDescriptorHandleForHeapStart(),
                                 start,
                                 kind,
@@ -1702,16 +2310,56 @@ impl Player {
                         }
                         Err(e) => return Err(e.into()),
                     };
-                    self.device.CopyDescriptorsSimple(
+                    if self.removed().is_some() {
+                        bail!(
+                            "the card was lost making version heap {} of descriptor heap {} ({} slots, {} bytes){}",
+                            all.len(),
+                            h.id,
+                            h.count,
+                            u64::from(h.count) * { self.device.GetDescriptorHandleIncrementSize(kind) as u64 },
+                            self.lost()
+                        );
+                    }
+                    // SAFETY: slots of the version heap and the one read.
+                    copy_views(
+                        &self.device,
                         h.count,
+                        step,
                         heap.GetCPUDescriptorHandleForHeapStart(),
                         start,
                         kind,
                     );
+                    if self.removed().is_some() {
+                        bail!(
+                            "the card was lost copying the views into version heap {} of descriptor heap {} ({} slots){}",
+                            all.len(),
+                            h.id,
+                            h.count,
+                            self.lost()
+                        );
+                    }
                     let gpu = heap.GetGPUDescriptorHandleForHeapStart().ptr;
+                    tracing::debug!(
+                        heap = h.id,
+                        version = all.len(),
+                        count = h.count,
+                        "a descriptor heap version made"
+                    );
                     all.push(Version { heap, gpu });
                 }
                 made.insert(h.id, (all, step as u64));
+                // A card lost making this heap's views is lost in this heap:
+                // say which, with what the system knows of it (`lost`).
+                if self.removed().is_some() {
+                    bail!(
+                        "the card was lost making the views of descriptor heap {} ({} slots, {} runs, sampler {}){}",
+                        h.id,
+                        h.count,
+                        h.runs.len(),
+                        sampler,
+                        self.lost()
+                    );
+                }
                 if moved > 0 {
                     tracing::info!(heap = h.id, moved, "raw twins moved where their views begin (VICTORY_REPLAY_MOVED_TWINS)");
                     self.notes.push(format!(
@@ -1765,6 +2413,41 @@ impl Player {
                 let mut at = heap.GetCPUDescriptorHandleForHeapStart();
                 for s in all {
                     let res = self.objects.get(&s.res).map(|o| &o.res);
+                    let format = i32::from_ne_bytes(s.desc[0..4].try_into().unwrap_or_default());
+                    let dimension = i32::from_ne_bytes(s.desc[4..8].try_into().unwrap_or_default());
+                    tracing::debug!(
+                        render_target = i == 0,
+                        described = s.described,
+                        res = s.res,
+                        made = res.is_some(),
+                        format,
+                        dimension,
+                        "a render target or depth view"
+                    );
+                    // A recorded target view whose bytes name another resource
+                    // is a call the card refuses (and removes the device for):
+                    // the slot is made a null view instead.
+                    let resource = self
+                        .objects
+                        .get(&s.res)
+                        .and_then(|o| self.frame.resources.get(o.index));
+                    let takes = s.described == 0
+                        || resource.is_some_and(|r| target_takes(i == 1, s, r));
+                    if s.described != 0 && !takes {
+                        refused += 1;
+                        tracing::warn!(
+                            render_target = i == 0,
+                            res = s.res,
+                            format,
+                            dimension,
+                            resource = ?resource.map(|r| (r.name.as_str(), r.desc.format, r.desc.dimension)),
+                            "a recorded target view the card would refuse: the slot is made a null view"
+                        );
+                    }
+                    // A refused view is made a null one: no resource with a
+                    // null description (a description naming a typeless format
+                    // with the resource is the invalid call again).
+                    let res = res.filter(|_| takes);
                     if i == 0 {
                         let d = s
                             .desc
@@ -1777,9 +2460,9 @@ impl Player {
                             ViewDimension: D3D12_RTV_DIMENSION_TEXTURE2D,
                             ..Default::default()
                         };
-                        let d = if s.described != 0 {
+                        let d = if s.described != 0 && takes {
                             Some(&d as *const _)
-                        } else if res.is_none() {
+                        } else if s.described != 0 || res.is_none() {
                             Some(&null as *const _)
                         } else {
                             None
@@ -1796,20 +2479,36 @@ impl Player {
                             ViewDimension: D3D12_DSV_DIMENSION_TEXTURE2D,
                             ..Default::default()
                         };
-                        let d = if s.described != 0 {
+                        let d = if s.described != 0 && takes {
                             Some(&d as *const _)
-                        } else if res.is_none() {
+                        } else if s.described != 0 || res.is_none() {
                             Some(&null as *const _)
                         } else {
                             None
                         };
                         self.device.CreateDepthStencilView(res, d, at);
                     }
+                    if self.removed().is_some() {
+                        let desc: String = s.desc.iter().map(|b| format!("{b:02x}")).collect();
+                        bail!(
+                            "the card was lost making the {} view of the target heaps: res {}, described {}, made {}, format {format}, dimension {dimension}, desc {desc}{}",
+                            if i == 0 { "render target" } else { "depth" },
+                            s.res,
+                            s.described,
+                            res.is_some(),
+                            self.lost()
+                        );
+                    }
                     self.targets.insert(*s, at);
                     at.ptr += step;
                 }
                 self._target_heaps.push(heap);
             }
+        }
+        if refused > 0 {
+            self.note(format!(
+                "{refused} recorded views were a format or dimension their resource was not made with: their slots are null views, so what the capture held there is missing"
+            ));
         }
         Ok(())
     }
@@ -4753,5 +5452,186 @@ mod tests {
             ..Default::default()
         };
         assert!(o.edited() && !o.plain().edited() && o.plain().buffers == Buffers::Card);
+        // (The views the card takes, below.)
     }
-}
+
+    /// A resource as the replay makes it (tests): `dimension` 1 buffer,
+    /// 3 Texture2D, 4 Texture3D; `format` 0 for a buffer made without one.
+    fn resource(
+        dimension: i32,
+        format: i32,
+        mips: u16,
+        depth: u16,
+        samples: u32,
+        flags: i32,
+    ) -> wire::Resource {
+        wire::Resource {
+            id: 278,
+            place: wire::Place::BackBuffer {},
+            desc: wire::Desc {
+                dimension,
+                alignment: 0,
+                width: 64,
+                height: 64,
+                depth,
+                mips,
+                format,
+                samples: [samples, 0],
+                layout: 0,
+                flags,
+            },
+            made_in: 0,
+            clear: None,
+            state: Vec::new(),
+            idle: false,
+            late: false,
+            name: "resource".to_owned(),
+        }
+    }
+
+    /// A slot holding a described view (tests): `fields` are the description's
+    /// dwords, at their offsets in it.
+    fn view(kind: u8, res: u32, fields: &[(usize, i32)]) -> Slot {
+        let mut desc = [0u8; 52];
+        for &(at, value) in fields {
+            desc[at..at + 4].copy_from_slice(&value.to_ne_bytes());
+        }
+        Slot {
+            kind,
+            described: 1,
+            pad: 0,
+            res,
+            counter: NONE,
+            desc,
+        }
+    }
+
+    /// A shader-resource view: format, view dimension, component mapping.
+    fn srv(res: u32, format: i32, dimension: i32) -> Slot {
+        view(slot::SRV, res, &[(0, format), (4, dimension), (8, 0x1688)])
+    }
+
+    #[test]
+    fn format_families_and_depth_pairs_are_what_a_view_may_name() {
+        assert!(format_fits(42, 42), "the same typed format");
+        assert!(format_fits(28, 27), "R8G8B8A8_UNORM of R8G8B8A8_TYPELESS");
+        assert!(format_fits(41, 39), "R32_FLOAT of R32_TYPELESS");
+        assert!(format_fits(41, 40), "R32_FLOAT of D32_FLOAT");
+        assert!(format_fits(46, 45), "R24_UNORM_X8_TYPELESS of D24_UNORM_S8_UINT");
+        assert!(!format_fits(67, 42), "R9G9B9E5 of R32_UINT");
+        assert!(!format_fits(42, 28), "R32_UINT of R8G8B8A8_UNORM");
+        assert!(!format_fits(39, 39), "a typeless view");
+        assert!(!format_fits(0, 0), "no format");
+        assert!(!format_fits(200, 200), "a format that is not one");
+    }
+
+    #[test]
+    fn a_view_of_another_format_than_its_resource_is_not_one_the_card_takes() {
+        // The saved 6 GB capture (2026-12-08): heap 172 slot 64, an SRV whose
+        // bytes name R9G9B9E5_SHAREDEXP (67) TEXTURE2D over resource 278, a
+        // texture of R32_UINT: `CreateShaderResourceView` is an invalid call
+        // there and removed the device. (The recorder's slot bytes were of
+        // another view than the resource the slot names.)
+        let s = srv(278, 67, 4);
+        assert!(!view_takes(&s, &resource(3, 42, 1, 1, 1, 0), 0));
+        // The same view over a texture of that format, and a typeless one,
+        // are views the card takes.
+        assert!(view_takes(&s, &resource(3, 67, 1, 1, 1, 0), 0));
+        let r32 = srv(278, 41, 4);
+        assert!(view_takes(&r32, &resource(3, 39, 1, 1, 1, 0), 0), "R32_TYPELESS");
+        // A texture view of a buffer, and a buffer view of a texture.
+        assert!(!view_takes(&srv(278, 42, 4), &resource(1, 42, 1, 1, 1, 0), 0));
+        assert!(!view_takes(&srv(278, 42, 1), &resource(3, 42, 1, 1, 1, 0), 0));
+    }
+
+    #[test]
+    fn buffer_views_follow_the_buffers_format() {
+        // A structured view (no format) needs a buffer made without one.
+        let structured = srv(5, 0, 1);
+        assert!(view_takes(&structured, &resource(1, 0, 1, 1, 1, 0), 0));
+        assert!(!view_takes(&structured, &resource(1, 42, 1, 1, 1, 0), 0));
+        // A typed view of a buffer made without a format, and of one of that
+        // format; not of one of another.
+        let typed = srv(5, 42, 1);
+        assert!(view_takes(&typed, &resource(1, 0, 1, 1, 1, 0), 0));
+        assert!(view_takes(&typed, &resource(1, 42, 1, 1, 1, 0), 0));
+        assert!(!view_takes(&typed, &resource(1, 28, 1, 1, 1, 0), 0));
+    }
+
+    #[test]
+    fn views_of_more_mips_or_slices_than_the_resource_has_are_not_taken() {
+        // The mip a texture2D view starts at, and its levels.
+        let at_mip = |mip: i32, levels: i32| {
+            view(
+                slot::SRV,
+                5,
+                &[(0, 42), (4, 4), (8, 0x1688), (16, mip), (20, levels)],
+            )
+        };
+        assert!(view_takes(&at_mip(0, 1), &resource(3, 42, 1, 1, 1, 0), 0));
+        assert!(!view_takes(&at_mip(0, 4), &resource(3, 42, 1, 1, 1, 0), 0), "more levels");
+        assert!(!view_takes(&at_mip(1, 1), &resource(3, 42, 1, 1, 1, 0), 0), "a mip it has not");
+        assert!(view_takes(&at_mip(2, 2), &resource(3, 42, 4, 1, 1, 0), 0));
+        // The slice a texture2D array view starts at, and its size.
+        let array = |first: i32, size: i32| {
+            view(
+                slot::SRV,
+                5,
+                &[(0, 42), (4, 5), (8, 0x1688), (16, 0), (20, 1), (24, first), (28, size)],
+            )
+        };
+        assert!(view_takes(&array(0, 2), &resource(3, 42, 1, 2, 1, 0), 0));
+        assert!(!view_takes(&array(0, 2), &resource(3, 42, 1, 1, 1, 0), 0), "more slices");
+        assert!(!view_takes(&array(1, 2), &resource(3, 42, 1, 2, 1, 0), 0), "past the last");
+    }
+
+    #[test]
+    fn a_constant_buffer_view_needs_a_buffer_and_256_byte_steps() {
+        // (Offset in the buffer, size): both in 256-byte steps.
+        let cbv = |offset: i32, size: i32| view(slot::CBV, 5, &[(0, offset), (8, size)]);
+        assert!(view_takes(&cbv(0, 256), &resource(1, 0, 1, 1, 1, 0), 0));
+        assert!(!view_takes(&cbv(8, 256), &resource(1, 0, 1, 1, 1, 0), 0), "unaligned");
+        assert!(!view_takes(&cbv(0, 128), &resource(1, 0, 1, 1, 1, 0), 0), "odd size");
+        assert!(!view_takes(&cbv(0, 256), &resource(3, 28, 1, 1, 1, 0), 0), "a texture");
+    }
+
+    #[test]
+    fn target_views_follow_the_resources_flags_and_format() {
+        let allow_rt = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET.0 as i32;
+        let allow_ds = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0 as i32;
+        let rtv = view(slot::RTV, 5, &[(0, 28), (4, 3)]);
+        assert!(target_takes(false, &rtv, &resource(3, 28, 1, 1, 1, allow_rt)));
+        assert!(!target_takes(false, &rtv, &resource(3, 28, 1, 1, 1, 0)), "no flag");
+        assert!(!target_takes(false, &rtv, &resource(3, 42, 1, 1, 1, allow_rt)), "another format");
+        assert!(!target_takes(true, &rtv, &resource(3, 28, 1, 1, 1, allow_ds)), "a depth view");
+        let dsv = view(slot::DSV, 5, &[(0, 40), (4, 3)]);
+        assert!(target_takes(true, &dsv, &resource(3, 40, 1, 1, 1, allow_ds)));
+        assert!(!target_takes(true, &dsv, &resource(3, 40, 1, 1, 1, 0)), "no flag");
+        assert!(!target_takes(false, &dsv, &resource(3, 40, 1, 1, 1, allow_rt)));
+    }
+
+    #[test]
+    fn raw_and_structured_buffer_views_are_taken() {
+        // A raw buffer view names R32_TYPELESS (39) and no stride; its buffer
+        // is made without a format.
+        let raw = view(
+            slot::SRV,
+            5,
+            &[(0, 39), (4, 1), (8, 0x1688), (24, 1), (32, D3D12_BUFFER_SRV_FLAG_RAW.0 as i32)],
+        );
+        assert!(view_takes(&raw, &resource(1, 0, 1, 1, 1, 0), 0));
+        assert!(!view_takes(&raw, &resource(1, 42, 1, 1, 1, 0), 0), "a typed buffer");
+        // The same description names no resource: the host layer's own null
+        // raw buffer view (R32_TYPELESS, raw), which a null view does take.
+        assert!(null_desc_takes(&raw));
+        // A structured view (no format) does; so does a typed one.
+        let structured = srv(NONE, 0, 1);
+        assert!(null_desc_takes(&structured));
+        assert!(null_desc_takes(&srv(NONE, 41, 4)));
+        assert!(!null_desc_takes(&srv(NONE, 39, 4)), "a typeless format");
+        assert!(
+            !null_desc_takes(&view(slot::UAV, NONE, &[(0, 42), (4, 9)])),
+            "a dimension no UAV has"
+        );
+        assert!(null_desc_takes(&view(slot::UAV, NONE, &[(0, 42), (4, 1)])));
+    }}
