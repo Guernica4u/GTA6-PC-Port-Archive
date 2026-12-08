@@ -133,11 +133,11 @@ _CURATED: dict[str, SettingMeta] = {
         ),
         default_label="Default (Game's native console settings)",
         choice_labels={
-            "potato": "Potato — Lowest detail, 8 GB GPUs / slow CPUs",
-            "low": "Low — Greatly reduced shadows & detail (8–12 GB GPUs)",
-            "medium": "Medium — Balanced visuals & FPS (12–16 GB GPUs)",
-            "high": "High — Crisp detail, ray tracing off (16 GB+ GPUs)",
-            "ultra": "Ultra — Full console detail with ray tracing on (16–20 GB+)",
+            "potato": "Potato — Lowest detail + 2-band mip drop (8 GB GPUs / slow CPUs)",
+            "low": "Low — Reduced shadows/detail + 1-band mip drop (8–12 GB GPUs)",
+            "medium": "Medium — Balanced visuals, full textures, RT off (12–16 GB GPUs)",
+            "high": "High — Crisp shadows & detail, FSR Quality, RT off (16 GB+ GPUs)",
+            "ultra": "Ultra — Full console detail + ray tracing on, FSR Balanced (16–20 GB+)",
         },
         impacts=("FPS: High", "VRAM: High"),
     ),
@@ -190,12 +190,12 @@ _CURATED: dict[str, SettingMeta] = {
         title="Ray Tracing",
         group="Essential",
         summary=(
-            "Enables hardware-accelerated ray-traced lighting and reflections. Turning this OFF gives much higher FPS, "
-            "fewer driver memory stalls, and cleaner visuals on RDNA 2 & RDNA 3 cards."
+            "Enables hardware-accelerated ray-traced lighting and reflections (~34 fps avg at 1440p FSR Balanced "
+            "on RX 7900 XT). Turning this OFF boosts FPS (~40+ fps) and saves ~1–2 GB of VRAM."
         ),
         default_label="Default (On — Ray tracing enabled)",
         choice_labels={
-            "0": "Off — Higher FPS, fewer stalls (recommended for RDNA 2/3)",
+            "0": "Off — Higher FPS & lower VRAM (recommended on <=16 GB or 4K)",
             "1": "On — Ray-traced reflections & global illumination",
         },
         impacts=("FPS: High", "Visuals: High", "VRAM: Medium"),
@@ -230,7 +230,7 @@ _CURATED: dict[str, SettingMeta] = {
             "Renders the 3D scene at a lower internal resolution and upscales it with AMD FSR 4 to your Output Resolution. "
             "Requires running './setup.sh fsr4' once. Lower tiers give more FPS with a slightly softer image."
         ),
-        default_label="Default (Off — Native rendering)",
+        default_label="Default (Off — Built-in upscaler at 2/3 scale)",
         choice_labels={
             "quality": "Quality — Sharpest image, solid FPS boost",
             "balanced": "Balanced — Good balance of sharpness and FPS",
@@ -263,6 +263,25 @@ _CURATED: dict[str, SettingMeta] = {
         ),
         default_label="Default (Off)",
         choice_labels={"0": "Off", "1": "On — Route game's upscaler to FSR 4"},
+    ),
+    "VICTORY_RENDER_SCALE": SettingMeta(
+        key="VICTORY_RENDER_SCALE",
+        title="Built-in Render Scale (Native Resolution)",
+        group="Upscaling & Display",
+        summary=(
+            "Sets the internal render scale for the game's built-in console upscaler on Series X when "
+            "FSR 4 Upscaling is Off. Unset uses the console default (2/3, e.g. 1706×960 for 1440p); "
+            "set to 1.0 for true native output resolution with no upscaling."
+        ),
+        default_label="Default (2/3 — Console built-in upscaler)",
+        choice_labels={
+            "0.5": "0.50 (50%) — Half resolution",
+            "0.67": "0.67 (67%) — Default console 2/3 scale",
+            "0.75": "0.75 (75%) — Higher internal resolution",
+            "0.85": "0.85 (85%) — Near-native resolution",
+            "1.0": "1.00 (100%) — True native resolution (no upscaling)",
+        },
+        impacts=("FPS: High", "Requires FSR 4 Upscaling = Off"),
     ),
     "VICTORY_FIDELITYFX_FRAMEGEN": SettingMeta(
         key="VICTORY_FIDELITYFX_FRAMEGEN",
@@ -408,8 +427,8 @@ _CURATED: dict[str, SettingMeta] = {
         default_label="Default (1.0 — Normal culling)",
         choice_labels={
             "1.0": "1.0 — Default (all small props)",
-            "2.0": "2.0 — Light culling",
-            "2.5": "2.5 — High preset level",
+            "2.0": "2.0 — Light culling (High preset)",
+            "2.5": "2.5 — Mild culling",
             "3.5": "3.5 — Moderate culling",
             "5.0": "5.0 — Medium preset level",
             "8.0": "8.0 — Aggressive culling",
@@ -440,11 +459,11 @@ _CURATED: dict[str, SettingMeta] = {
         summary="Caps shadow map texture resolution. Lower values make shadows softer but save GPU work and VRAM.",
         default_label="Default (Game's native shadow resolution)",
         choice_labels={
-            "512": "512 px — Very soft (lowest cost)",
+            "512": "512 px — Very soft (Potato)",
             "768": "768 px — Soft (Low)",
-            "1024": "1024 px — Balanced (Medium/High)",
+            "1024": "1024 px — Balanced (Medium)",
             "1280": "1280 px — Crisp",
-            "1536": "1536 px — Very crisp",
+            "1536": "1536 px — Very crisp (High)",
             "2048": "2048 px — Ultra crisp",
         },
         impacts=("FPS: Medium", "VRAM: Low"),
@@ -741,23 +760,23 @@ _CURATED: dict[str, SettingMeta] = {
     ),
     "VICTORY_PAGES": SettingMeta(
         key="VICTORY_PAGES",
-        title="Unified Memory Paging (RAM ↔ VRAM)",
+        title="Dynamic 64 KiB Page Migration (RAM ↔ VRAM)",
         group="Performance & Memory",
         summary=(
-            "Automatically moves hot game memory pages from system RAM onto fast GPU VRAM. "
-            "Leave at Default (On) — turning this OFF slows every frame dramatically."
+            "Opt-in dynamic 64 KiB page residency migration between RAM and VRAM. Off by default: static/demand "
+            "2 MiB VRAM pools stay active while avoiding 64 KiB page-move and CPU touch-wait stalls."
         ),
-        default_label="Default (On)",
-        choice_labels={"0": "Off — Keep memory where it starts (much slower)", "1": "On — Move hot pages to VRAM"},
-        impacts=("FPS: High",),
+        default_label="Default (Off — demand 2 MiB VRAM pools stay active)",
+        choice_labels={"0": "Off — No 64 KiB page-move stalls (default)", "1": "On — Enable dynamic 64 KiB paging"},
+        impacts=("Frame pacing",),
     ),
     "VICTORY_PAGES_SEEN": SettingMeta(
         key="VICTORY_PAGES_SEEN",
         title="Pre-Move Seen-Only Pages to VRAM",
         group="Performance & Memory",
         summary=(
-            "Also promotes memory pages that the GPU was shown even if not read heavily yet. "
-            "Uses more VRAM; helpful mainly on 16–20 GB+ cards."
+            "Only applies when Dynamic 64 KiB Page Migration (VICTORY_PAGES=1) is enabled: also promotes memory "
+            "pages the GPU was shown even if not read heavily yet."
         ),
         default_label="Default (Off)",
         choice_labels={"0": "Off — Promote only hot pages", "1": "On — Promote seen pages too"},
@@ -776,8 +795,8 @@ _CURATED: dict[str, SettingMeta] = {
         title="Preserve GPU-Written Mips on Deferred Uploads",
         group="Performance & Memory",
         summary="Preserves individual GPU-written mip levels across deferred CPU texture uploads.",
-        default_label="Default (Off)",
-        choice_labels={"0": "Off", "1": "On"},
+        default_label="Default (On)",
+        choice_labels={"0": "Off", "1": "On — Preserve GPU-written mips (default)"},
     ),
     "VICTORY_WARM": SettingMeta(
         key="VICTORY_WARM",
@@ -991,9 +1010,9 @@ _CURATED: dict[str, SettingMeta] = {
         key="VICTORY_BAKE_SOURCES_ONLY",
         title="Lighter Decoration Bakes",
         group="Advanced & Experimental",
-        summary="Experimental: prepares only named source textures during decoration bakes when layouts match.",
-        default_label="Default (Off)",
-        choice_labels={"0": "Off", "1": "On (Experimental)"},
+        summary="Prepares only named source textures during decoration bakes when layouts match (on by default).",
+        default_label="Default (On)",
+        choice_labels={"0": "Off — Full texture pass before bakes", "1": "On — Named bake sources only (default)"},
     ),
     "VICTORY_PRESENT_TIMING": SettingMeta(
         key="VICTORY_PRESENT_TIMING",

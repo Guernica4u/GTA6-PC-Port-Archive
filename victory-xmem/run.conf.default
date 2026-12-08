@@ -54,6 +54,12 @@ VICTORY_FSR_HOST=
 # label: FSR sharpening
 VICTORY_FSR_SHARPNESS=0.0
 
+# Internal render scale for the game's built-in upscaler when VICTORY_FSR is off
+# (0.5 to 1.0; unset is 2/3, 1.0 renders at true native VICTORY_OUTPUT).
+# choices: 0.5|0.67|0.75|0.85|1.0
+# label: Built-in render scale
+VICTORY_RENDER_SCALE=
+
 # AMD frame generation on top of FSR 4. Set it together with
 # VICTORY_FIDELITYFX_FRAMEGEN_DIRECT=1 and VICTORY_UI_PLANE=3840x2160:
 # without them the interface glitches and fewer frames are rendered.
@@ -226,13 +232,14 @@ VICTORY_STAGING_LINGER_MB=
 # label: RAM left for the system
 KEEP_FREE=8192
 
-# Title memory paging (0: memory stays where it starts, RAM or card).
+# Dynamic 64 KiB page residency migration (1: on; off by default — static/demand
+# 2 MiB VRAM pools stay active without 64 KiB page-move stalls).
 # label: Memory paging (RAM and VRAM)
-VICTORY_PAGES=
+VICTORY_PAGES=0
 
-# Also move to the card pages it was only shown, never read hot.
+# With VICTORY_PAGES=1: also move to the card pages it was only shown, never read hot.
 # label: Page memory only shown
-VICTORY_PAGES_SEEN=
+VICTORY_PAGES_SEEN=0
 
 # Drain occupied sparse texture blocks so fragmented 64 MiB heaps return to VRAM (0: off).
 # label: Compact texture memory
@@ -247,9 +254,9 @@ VICTORY_PLACED_COPIED=
 # label: Texture mip drop
 VICTORY_MIP_DROP=0
 
-# Keep individual GPU-written mips through deferred uploads.
+# Keep individual GPU-written mips through deferred uploads (0: off).
 # label: Keep GPU-written mips
-VICTORY_KEEP_GPU_WRITTEN=
+VICTORY_KEEP_GPU_WRITTEN=1
 
 # 0: open the game without preparing pipelines first (made at first use).
 # label: Prepare pipelines at start
@@ -307,9 +314,9 @@ VICTORY_UNIFORM_GUEST_LOADS=
 VICTORY_CLUSTER_GUEST_LOADS=
 
 # Decoration bakes: prepare only their named textures when the layout is fully
-# recognized. Experimental.
+# recognized (0: off).
 # label: Lighter decoration bakes
-VICTORY_BAKE_SOURCES_ONLY=
+VICTORY_BAKE_SOURCES_ONLY=1
 
 # Ray tracing: after shader faults, show up to four following 4 MiB cells
 # ahead of need. Experimental.

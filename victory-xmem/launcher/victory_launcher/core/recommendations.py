@@ -163,7 +163,7 @@ def generate_recommendations(
                 title=f"{gpu.vendor.value} GPU detected — AMD RADV required",
                 detail=(
                     "VIctory-xmem patches AMD's RADV Vulkan driver for unified memory sharing. "
-                    "This fork does not run on NVIDIA or Intel graphics cards."
+                    "It does not run on NVIDIA or Intel graphics cards."
                 ),
             )
         )
@@ -197,9 +197,8 @@ def generate_recommendations(
                 severity="info",
                 title="AMD RDNA 4 (RX 9000 Series) detected",
                 detail=(
-                    "This branch is tuned on RDNA 2/3 (RX 6000/7000). On RDNA 4, turning off Cross-Queue Submission "
-                    "Joining (VICTORY_CROSS_QUEUE_JOIN=0) prevents frame-rate drops, and upstream lobomfz/VIctory-xmem "
-                    "targets RDNA 4 directly."
+                    "VIctory-xmem is measured on RDNA 3 (RX 7900 XT). On RDNA 4 (RX 9000), turning off "
+                    "Cross-Queue Submission Joining (VICTORY_CROSS_QUEUE_JOIN=0) prevents frame-rate drops."
                 ),
             )
         )
@@ -232,33 +231,52 @@ def generate_recommendations(
     if vram_gib >= 18.5 and gpu.arch in (GpuArch.RDNA3, GpuArch.RDNA4):
         tier_label = "High-VRAM Enthusiast (20 GB+ AMD)"
         target_res = normalize_output_resolution(profile.display_resolution, max_height=2160)
-        fsr_tier = "balanced" if target_res == "3840x2160" else "quality"
+        is_4k = target_res == "3840x2160"
+        preset = "high" if is_4k else "ultra"
+        rt_val = "0" if is_4k else "1"
         add("CONSOLE", "series-x", f"Your {gpu.vram_gb_label} VRAM easily handles Xbox Series X assets.")
+        add(
+            "VICTORY_PRESET",
+            preset,
+            (
+                "High preset keeps 4K above 30 fps with ray tracing off."
+                if is_4k
+                else "Ultra preset gives full console detail with ray tracing on (~34 fps avg at 1440p on RX 7900 XT)."
+            ),
+        )
         add("VICTORY_OUTPUT", target_res, f"Matches your {profile.display_resolution or target_res} display cleanly.")
         add("VICTORY_FULLSCREEN", "1", "Borderless fullscreen avoids desktop compositor overhead.")
         add("VICTORY_FULLSCREEN_RES", target_res, "Matches your output resolution for crisp scaling.")
         add(
             "VICTORY_FSR",
-            fsr_tier,
-            f"FSR 4 {fsr_tier.title()} gives sharp image quality at {target_res} with strong GPU headroom (requires ./setup.sh fsr4).",
+            "balanced",
+            f"FSR 4 Balanced keeps {target_res} smooth with sharp image quality (requires ./setup.sh fsr4).",
         )
         add(
             "VICTORY_BVH_BUILDER",
-            "0",
-            "Disabling ray tracing gives higher, smoother FPS and far fewer driver memory stalls on RDNA 2/3.",
+            rt_val,
+            (
+                "Keeps ray tracing off at 4K to stay above 30 fps (switch to 1440p for smooth 30+ fps ray tracing)."
+                if is_4k
+                else "Ray tracing runs smoothly at 1440p FSR Balanced on 20 GB+ cards (turn off for 40+ fps)."
+            ),
         )
     elif vram_gib >= 14.5:
         tier_label = "Mid-High VRAM (16 GB AMD)"
         target_res = normalize_output_resolution(profile.display_resolution, max_height=1440)
         fsr_tier = "quality" if target_res == "1920x1080" else "balanced"
-        preset = "high" if ("7900" in gpu.model or "6900" in gpu.model or "6950" in gpu.model or "9070" in gpu.model) else "medium"
+        preset = (
+            "high"
+            if any(m in gpu.model for m in ("7900", "7800", "6900", "6950", "6800", "9070"))
+            else "medium"
+        )
         add("CONSOLE", "series-x", f"16 GB VRAM fits Series X with the '{preset}' preset.")
         add("VICTORY_PRESET", preset, f"Balances visual detail and VRAM safety on {gpu.model} ({gpu.vram_gb_label}).")
         add("VICTORY_OUTPUT", target_res, f"Targets {target_res} for stable frame times on 16 GB VRAM.")
         add("VICTORY_FULLSCREEN", "1", "Borderless fullscreen avoids desktop overhead.")
         add("VICTORY_FULLSCREEN_RES", target_res, "Matches output size.")
         add("VICTORY_FSR", fsr_tier, f"FSR 4 {fsr_tier.title()} keeps 16 GB cards smooth at {target_res}.")
-        add("VICTORY_BVH_BUILDER", "0", "Keeps ray tracing off to avoid VRAM pressure and mapping stalls.")
+        add("VICTORY_BVH_BUILDER", "0", "Keeps ray tracing off for higher FPS and extra VRAM headroom on 16 GB cards.")
     elif vram_gib >= 9.5:
         tier_label = "Midrange VRAM (10–12 GB AMD)"
         target_res = normalize_output_resolution(profile.display_resolution, max_height=1440)

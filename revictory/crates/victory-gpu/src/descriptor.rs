@@ -2418,9 +2418,14 @@ pub(crate) fn forget_resource(resource: usize, is_buffer: bool) {
     drop(views);
     #[cfg(windows)]
     if !forgotten.is_empty() {
-        // Wait until every submission already started or queued at release time
-        // has finished on the GPU before mutating live shader-visible title slots.
-        let ready_after = crate::host::submissions().0.saturating_add(crate::queue::queued());
+        // Wait until every submission already started, queued, or currently
+        // being recorded on thin-list worker threads has finished on the GPU
+        // before mutating live shader-visible title slots.
+        const FORGOTTEN_GRACE_SUBMISSIONS: u64 = 64;
+        let ready_after = crate::host::submissions()
+            .0
+            .saturating_add(crate::queue::queued())
+            .saturating_add(FORGOTTEN_GRACE_SUBMISSIONS);
         let mut queue = PENDING_FORGOTTEN.lock().unwrap_or_else(|e| e.into_inner());
         if queue.len() >= 16_384 {
             queue.pop_front();

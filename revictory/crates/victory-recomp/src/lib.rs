@@ -51,6 +51,7 @@ pub mod mem;
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub mod render;
 pub mod ring;
+pub mod rt_bvh;
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub mod spatial;
 #[allow(clippy::not_unsafe_ptr_arg_deref)]

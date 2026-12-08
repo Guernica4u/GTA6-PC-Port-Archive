@@ -16,7 +16,7 @@
 //! see there.
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering::Relaxed};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -207,6 +207,22 @@ fn global_covers_barrier(s: crate::list::groups::Scopes, b: &D3D12_RESOURCE_BARR
     }
 }
 
+/// Whether an enhanced global barrier `g` makes prior compute UAV writes (plus
+/// `COPY_DEST` writes when `copy_dirty` is true) visible to `EXECUTE_INDIRECT`
+/// `INDIRECT_ARGUMENT` reads (issuing PFP sync on AMD).
+pub(crate) fn scope_covers_indirect_arg_with(g: crate::list::groups::Scopes, copy_dirty: bool) -> bool {
+    use crate::list::groups::{access, sync};
+    let cs_before =
+        (g.sync_before & (sync::ALL | sync::COMPUTE_SHADING | sync::ALL_SHADING | sync::NON_PIXEL_SHADING)) != 0;
+    let uav_before = g.access_before == access::COMMON || (g.access_before & access::UNORDERED_ACCESS) != 0;
+    let copy_before = !copy_dirty
+        || ((g.sync_before & (sync::ALL | sync::COPY)) != 0
+            && (g.access_before == access::COMMON || (g.access_before & access::COPY_DEST) != 0));
+    let indirect_after = (g.sync_after & (sync::ALL | sync::EXECUTE_INDIRECT | sync::DRAW)) != 0
+        && (g.access_after == access::COMMON || (g.access_after & access::INDIRECT_ARGUMENT) != 0);
+    cs_before && uav_before && copy_before && indirect_after
+}
+
 /// Removes legacy UAV barriers from `held` that are covered by an enhanced
 /// global barrier, optionally keeping generic null UAV barriers when only
 /// named UAV writes are covered (`cover_null == false`), returning how many
@@ -254,6 +270,25 @@ pub(crate) struct Rec {
     list6: Option<ID3D12GraphicsCommandList6>,
     list7: Option<ID3D12GraphicsCommandList7>,
     any: AtomicBool,
+    /// True once a global barrier covering pending compute UAV writes (and
+    /// `COPY_DEST` when `copy_dirty` was set) -> `EXECUTE_INDIRECT`
+    /// `INDIRECT_ARGUMENT` has been recorded with no intervening GPU writer.
+    uav_synced_indirect: AtomicBool,
+    /// True if a `Deref` command (e.g. `CopyBufferRegion` / `WriteBufferImmediate`)
+    /// may have written a buffer on this list without syncing `COPY_DEST -> INDIRECT_ARGUMENT`.
+    copy_dirty: AtomicBool,
+    /// True if Scarlett `Plan::Arguments` (`0xc3c0` `PFP_SYNC_ME`) fired on
+    /// this list and has not yet been honored by a barrier or direct indirect.
+    pfp_sync_pending: AtomicBool,
+    /// Monotonic epoch bumped whenever any GPU writer or
+    /// [`Self::invalidate_indirect_sync`] invalidates per-buffer
+    /// `EXECUTE_INDIRECT` synchronization (never 0).
+    indirect_sync_gen: AtomicU32,
+    /// Lock-free 4-slot cache of `(resource_raw_ptr, sync_gen)` pairs that have
+    /// already received a targeted `-> EXECUTE_INDIRECT` buffer barrier at the
+    /// current `indirect_sync_gen`.
+    indirect_synced_bufs: [(AtomicUsize, AtomicU32); 4],
+    indirect_synced_next: AtomicU8,
     held: Mutex<Held>,
 }
 
@@ -288,7 +323,73 @@ impl Rec {
         } else {
             None
         };
-        Self { list, list1, list6, list7, any: AtomicBool::new(false), held: Mutex::new(Held(Vec::new(), None, Vec::new())) }
+        Self {
+            list,
+            list1,
+            list6,
+            list7,
+            any: AtomicBool::new(false),
+            uav_synced_indirect: AtomicBool::new(false),
+            copy_dirty: AtomicBool::new(false),
+            pfp_sync_pending: AtomicBool::new(false),
+            indirect_sync_gen: AtomicU32::new(1),
+            indirect_synced_bufs: [const { (AtomicUsize::new(0), AtomicU32::new(0)) }; 4],
+            indirect_synced_next: AtomicU8::new(0),
+            held: Mutex::new(Held(Vec::new(), None, Vec::new())),
+        }
+    }
+
+    #[inline]
+    fn bump_indirect_gen(&self) {
+        let next = self.indirect_sync_gen.fetch_add(1, Relaxed).wrapping_add(1);
+        if next == 0 {
+            self.indirect_sync_gen.store(1, Relaxed);
+            for (ptr, epoch) in &self.indirect_synced_bufs {
+                ptr.store(0, Relaxed);
+                epoch.store(0, Relaxed);
+            }
+        }
+    }
+
+    /// Resets per-recording indirect sync tracking when the owning `HostList`
+    /// is reset for reuse.
+    #[inline]
+    pub(crate) fn reset_indirect_state(&self) {
+        self.uav_synced_indirect.store(false, Relaxed);
+        self.copy_dirty.store(false, Relaxed);
+        self.pfp_sync_pending.store(false, Relaxed);
+        self.bump_indirect_gen();
+    }
+
+    /// Marks indirect argument buffers unsynced (e.g. Scarlett `0xc3c0`
+    /// `Plan::Arguments` / `PFP_SYNC_ME`) so the next direct `ExecuteIndirect`
+    /// of any kind emits a targeted `-> EXECUTE_INDIRECT` buffer barrier.
+    #[inline]
+    pub(crate) fn invalidate_indirect_sync(&self) {
+        self.uav_synced_indirect.store(false, Relaxed);
+        self.pfp_sync_pending.store(true, Relaxed);
+        self.bump_indirect_gen();
+    }
+
+    /// Whether a deferred `Plan::Arguments` (`0xc3c0`) PFP sync is pending on
+    /// this command list.
+    #[inline]
+    pub(crate) fn has_pfp_sync_pending(&self) -> bool {
+        self.pfp_sync_pending.load(Relaxed)
+    }
+
+    /// Command list for `ExecuteIndirect`: flushes held barriers and invalidates
+    /// indirect argument sync only when the indirect operation may write UAVs.
+    #[inline]
+    pub(crate) fn list_for_indirect(&self, writes_uav: bool) -> &ID3D12GraphicsCommandList {
+        if self.any.load(Relaxed) {
+            self.flush();
+        }
+        if writes_uav {
+            self.uav_synced_indirect.store(false, Relaxed);
+            self.bump_indirect_gen();
+        }
+        &self.list
     }
 
     /// Whether this command list supports D3D12 Enhanced Barriers (`ID3D12GraphicsCommandList7`).
@@ -304,6 +405,9 @@ impl Rec {
     pub(crate) unsafe fn barriers(&self, barriers: &[D3D12_RESOURCE_BARRIER]) {
         if barriers.is_empty() {
             return;
+        }
+        if barriers.iter().any(is_null_uav) && !self.copy_dirty.load(Relaxed) {
+            self.uav_synced_indirect.store(true, Relaxed);
         }
         if !on() {
             // (What was held while it was on goes first.)
@@ -439,6 +543,8 @@ impl Rec {
         if self.any.load(Relaxed) {
             self.flush();
         }
+        self.uav_synced_indirect.store(false, Relaxed);
+        self.bump_indirect_gen();
         self.list6.as_ref()
     }
 
@@ -468,6 +574,11 @@ impl Rec {
             access_before: barrier.AccessBefore.0 as u32,
             access_after: barrier.AccessAfter.0 as u32,
         };
+        if scope_covers_indirect_arg_with(scopes, self.copy_dirty.load(Relaxed)) {
+            self.uav_synced_indirect.store(true, Relaxed);
+            self.copy_dirty.store(false, Relaxed);
+            self.pfp_sync_pending.store(false, Relaxed);
+        }
         if on() {
             let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
             match held.1 {
@@ -557,6 +668,86 @@ impl Rec {
         // SAFETY: open list; `barrier` outlives the call.
         unsafe { list7.Barrier(&[group]) };
         true
+    }
+
+    #[inline]
+    #[cfg(test)]
+    pub(crate) fn indirect_arg_synced(&self) -> bool {
+        self.uav_synced_indirect.load(Relaxed)
+    }
+
+    /// Ensures `args` (and optional `counter`) have a targeted
+    /// `COMPUTE_SHADING [| COPY] -> EXECUTE_INDIRECT` enhanced buffer barrier
+    /// recorded before direct `ExecuteIndirect`, skipping buffers already
+    /// covered by a global barrier or the 4-slot current-epoch cache.
+    ///
+    /// # Safety
+    /// Open command list; `args` and `counter` stay alive until GPU completion.
+    pub(crate) unsafe fn sync_indirect_arg_bufs(
+        &self,
+        args: &ID3D12Resource,
+        counter: Option<&ID3D12Resource>,
+    ) -> Option<usize> {
+        self.list7.as_ref()?;
+        if self.uav_synced_indirect.load(Relaxed) {
+            return Some(0);
+        }
+        let epoch = self.indirect_sync_gen.load(Relaxed);
+        let is_synced = |raw: usize| {
+            self.indirect_synced_bufs
+                .iter()
+                .any(|(p, g)| g.load(Relaxed) == epoch && p.load(Relaxed) == raw)
+        };
+        let mut need = [None; 2];
+        let mut n = 0usize;
+        let args_raw = windows::core::Interface::as_raw(args) as usize;
+        if !is_synced(args_raw) {
+            need[n] = Some((args, args_raw));
+            n += 1;
+        }
+        if let Some(cnt) = counter {
+            let cnt_raw = windows::core::Interface::as_raw(cnt) as usize;
+            if cnt_raw != args_raw && !is_synced(cnt_raw) {
+                need[n] = Some((cnt, cnt_raw));
+                n += 1;
+            }
+        }
+        if n == 0 {
+            return Some(0);
+        }
+        use crate::list::groups::{access, sync};
+        let copy_dirty = self.copy_dirty.load(Relaxed);
+        let mut sb = sync::COMPUTE_SHADING;
+        let mut ab = access::UNORDERED_ACCESS;
+        if copy_dirty {
+            sb |= sync::COPY;
+            ab |= access::COPY_DEST;
+        }
+        for slot in need.iter().take(n) {
+            let (res, _) = slot.expect("populated above");
+            let b = D3D12_BUFFER_BARRIER {
+                SyncBefore: D3D12_BARRIER_SYNC(sb as i32),
+                SyncAfter: D3D12_BARRIER_SYNC_EXECUTE_INDIRECT,
+                AccessBefore: D3D12_BARRIER_ACCESS(ab as i32),
+                AccessAfter: D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT,
+                // SAFETY: borrowed COM pointer kept alive by caller (`list.keep`); `ManuallyDrop` prevents release.
+                pResource: std::mem::ManuallyDrop::new(unsafe { std::mem::transmute_copy(res) }),
+                Offset: 0,
+                Size: u64::MAX,
+            };
+            // SAFETY: caller guarantees open list and live resources.
+            if !unsafe { self.buffer_barrier(b) } {
+                return None;
+            }
+        }
+        self.pfp_sync_pending.store(false, Relaxed);
+        for slot in need.iter().take(n) {
+            let (_, raw) = slot.expect("populated above");
+            let idx = (self.indirect_synced_next.fetch_add(1, Relaxed) as usize) & 3;
+            self.indirect_synced_bufs[idx].0.store(raw, Relaxed);
+            self.indirect_synced_bufs[idx].1.store(epoch, Relaxed);
+        }
+        Some(n)
     }
 
     /// What is held goes to the list, in one call.
@@ -722,6 +913,9 @@ impl std::ops::Deref for Rec {
         if self.any.load(Relaxed) {
             self.flush();
         }
+        self.uav_synced_indirect.store(false, Relaxed);
+        self.copy_dirty.store(true, Relaxed);
+        self.bump_indirect_gen();
         &self.list
     }
 }
@@ -1034,5 +1228,89 @@ mod tests {
         assert_eq!(merged.sync_after & sync::ALL, 0, "merged sync_after must not widen to sync::ALL");
         assert_ne!(merged.sync_after & sync::COMPUTE_SHADING, 0);
         assert_ne!(merged.sync_after & sync::EXECUTE_INDIRECT, 0);
+    }
+
+    #[test]
+    fn sync_indirect_arg_bufs_tracks_globals_copies_and_per_buf_cache() {
+        use crate::list::groups::{Scopes, access, sync};
+        let Some(host) = crate::host::host() else { return };
+        if !crate::list::enhanced() {
+            return;
+        }
+        let Some(buf_a) = buffer() else { return };
+        let Some(buf_b) = buffer() else { return };
+        let Ok(hl) = host.new_list() else { return };
+        let rec = &hl.list;
+        if !rec.has_enhanced() {
+            hl.close();
+            return;
+        }
+        let _ = host.log_messages();
+
+        let cs_srv_only = Scopes {
+            sync_before: sync::ALL_SHADING,
+            sync_after: sync::COMPUTE_SHADING,
+            access_before: access::UNORDERED_ACCESS,
+            access_after: access::SHADER_RESOURCE,
+        };
+        let uav_to_indirect = Scopes {
+            sync_before: sync::COMPUTE_SHADING,
+            sync_after: sync::EXECUTE_INDIRECT,
+            access_before: access::UNORDERED_ACCESS,
+            access_after: access::INDIRECT_ARGUMENT,
+        };
+        let copy_uav_to_indirect = Scopes {
+            sync_before: sync::ALL_SHADING | sync::COPY,
+            sync_after: sync::EXECUTE_INDIRECT,
+            access_before: access::UNORDERED_ACCESS | access::COPY_DEST,
+            access_after: access::INDIRECT_ARGUMENT,
+        };
+
+        assert!(!scope_covers_indirect_arg_with(cs_srv_only, false));
+        assert!(scope_covers_indirect_arg_with(uav_to_indirect, false));
+        assert!(!scope_covers_indirect_arg_with(uav_to_indirect, true));
+        assert!(scope_covers_indirect_arg_with(copy_uav_to_indirect, true));
+
+        assert!(!rec.indirect_arg_synced());
+        // SAFETY: open list, live buffers.
+        assert_eq!(unsafe { rec.sync_indirect_arg_bufs(&buf_a, None) }, Some(1));
+        let _ = rec.list_for_indirect(false);
+        assert_eq!(unsafe { rec.sync_indirect_arg_bufs(&buf_a, None) }, Some(0));
+        assert_eq!(unsafe { rec.sync_indirect_arg_bufs(&buf_a, Some(&buf_b)) }, Some(1));
+        assert_eq!(unsafe { rec.sync_indirect_arg_bufs(&buf_a, Some(&buf_b)) }, Some(0));
+
+        // Writer invalidates cache; CS-SRV-only global does not cover EXECUTE_INDIRECT.
+        let _ = rec.list_for_indirect(true);
+        assert!(unsafe { rec.global(&to_d3d12_global(cs_srv_only)) });
+        assert!(!rec.indirect_arg_synced());
+        assert_eq!(unsafe { rec.sync_indirect_arg_bufs(&buf_a, None) }, Some(1));
+
+        // UAV->EXECUTE_INDIRECT global covers all buffers when !copy_dirty.
+        let _ = rec.list_for_indirect(true);
+        assert!(unsafe { rec.global(&to_d3d12_global(uav_to_indirect)) });
+        assert!(rec.indirect_arg_synced());
+        assert_eq!(unsafe { rec.sync_indirect_arg_bufs(&buf_b, None) }, Some(0));
+
+        // `invalidate_indirect_sync` (0xc3c0) sets pfp_sync_pending and forces targeted barrier.
+        assert!(!rec.has_pfp_sync_pending());
+        rec.invalidate_indirect_sync();
+        assert!(rec.has_pfp_sync_pending());
+        assert!(!rec.indirect_arg_synced());
+        assert_eq!(unsafe { rec.sync_indirect_arg_bufs(&buf_b, None) }, Some(1));
+        assert!(!rec.has_pfp_sync_pending());
+
+        // `Deref` (CopyBufferRegion) marks copy_dirty: UAV-only global is insufficient.
+        let _ = &**rec;
+        assert!(unsafe { rec.global(&to_d3d12_global(uav_to_indirect)) });
+        assert!(!rec.indirect_arg_synced());
+        assert_eq!(unsafe { rec.sync_indirect_arg_bufs(&buf_a, None) }, Some(1));
+
+        // COPY|ALL_SHADING -> EXECUTE_INDIRECT global clears copy_dirty and syncs.
+        assert!(unsafe { rec.global(&to_d3d12_global(copy_uav_to_indirect)) });
+        assert!(rec.indirect_arg_synced());
+        assert_eq!(unsafe { rec.sync_indirect_arg_bufs(&buf_b, None) }, Some(0));
+
+        hl.close();
+        assert_eq!(host.log_messages(), None);
     }
 }

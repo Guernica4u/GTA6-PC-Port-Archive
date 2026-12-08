@@ -2,7 +2,7 @@
 
 <img src="docs/brand/readme-banner.svg" alt="VIctory xmem in white on black, beside the launcher's white and orange X: VIctory on Linux for AMD cards, set up and played from Xmemlauncher.">
 
-[Install](#install) · [Xmemlauncher](#xmemlauncher) · [Settings](#all-settings) · [Troubleshooting](#when-something-goes-wrong) ·
+[Install](#install) · [Xmemlauncher](#xmemlauncher) · [Benchmarks](benchmarks/README.md) · [Settings](#all-settings) · [Troubleshooting](#when-something-goes-wrong) ·
 [Report a bug](https://github.com/lobomfz/VIctory-xmem/issues/new) ·
 [Open questions](https://github.com/lobomfz/VIctory-xmem/issues?q=is%3Aissue+is%3Aopen+label%3Ainvestigate)
 
@@ -42,9 +42,11 @@ Options go after `bash -s --`: `--dir <path>` picks the folder without asking, `
 
 ## Status
 
-Playable, and not finished. On the machine it is measured on, an RX 7900 XT at 2560x1440, the open world runs at
-about 30 fps and textures arrive on time. There are still short hitches while driving. The figures are under
-[How it runs here](#how-it-runs-here-2026-12-02). An RX 6900 XT (RDNA 2) runs it well too.
+Playable, and not finished. On the machine it is measured on, an RX 7900 XT at 2560x1440 (FSR 4 Balanced), the
+standardized `downtown` route runs at **34.2 fps average / 21.9 fps 1% low** with ray tracing on (and **40.1 fps /
+28.9 1% low** with ray tracing off), with textures arriving cleanly. Full results, hardware stack and PR benchmark
+instructions live in [`benchmarks/`](benchmarks/README.md) and under
+[How it runs here](#how-it-runs-here-2026-12-07). An RX 6900 XT (RDNA 2) runs it well too.
 
 VIctory xmem supports every AMD RDNA generation: RDNA 2 (RX 6000), RDNA 3 (RX 7000) and RDNA 4 (RX 9000). lobomfz
 created it on an RX 9070 XT (RDNA 4); it is now developed and measured on an RX 7900 XT (RDNA 3), and a change stays
@@ -445,6 +447,9 @@ foot and a minute driving, measured this way.
 
 ### Benchmark routes
 
+See [`benchmarks/README.md`](benchmarks/README.md) for the standardized benchmark workflow, published reference
+results, system stack and the copy-pasteable PR proof template ([`benchmarks/PR-TEMPLATE.md`](benchmarks/PR-TEMPLATE.md)).
+
 ```sh
 ./run.sh play VICTORY_BENCH=nort VICTORY_BENCH_MINUTES=6 VICTORY_BENCH_ROUTE=downtown BENCH_NO_RESTART=1
 ./run.sh play VICTORY_BENCH=rt VICTORY_BENCH_MINUTES=6 VICTORY_BENCH_ROUTE=downtown BENCH_NO_RESTART=1
@@ -495,28 +500,34 @@ library:
 PYTHONPATH=launcher python3 -m unittest discover -s launcher/tests -v
 ```
 
-## How it runs here (2026-12-02)
+## How it runs here (2026-12-07)
 
 | | |
 |---|---|
-| CPU, GPU, RAM | Ryzen 7 7800X3D, RX 7900 XT 20 GB, 32 GB |
-| System | Bazzite 45, kernel 7.3.5, GNOME on Wayland |
-| Runtime | GE-Proton11-16, Mesa 26.3.1 with the RADV patch of this repository |
-| Settings | Series X profile, 2560x1440 full screen, FSR 4 `quality`, ray tracing off, no frame cap |
+| CPU, GPU, RAM | Ryzen 7 7800X3D, RX 7900 XT 20 GB (ReBAR on), 32 GB |
+| System | Bazzite 45 (`bazzite-dx-gnome`, GNOME on Wayland), kernel `7.3.6-ogc4.1.fc45.x86_64` |
+| Runtime | `GE-Proton11-16`, patched Mesa `26.3.1` (RADV), patched `vkd3d-proton` (`71cae091`), FSR 4 SDK `v2.4.0` |
+| Settings | Series X profile, `2560x1440` full screen, FSR 4 `balanced`, `VICTORY_UI_PLANE=3840x2160`, uncapped |
 
-The figure comes from one run of two minutes in the open world, a minute on foot and a minute driving: 29.3 fps on
-average, 34.5 ms a frame at about 9,840 draws a frame. Averages over five seconds ranged from 22.5 to 34.9 fps. The
-card was busy 98.6 % of the time, and about 2.2 GB of its 20 GB stayed free.
+On the automated 6-minute `downtown` benchmark route (`330 s` measured after `30 s` skip, `BENCH_USE_CONF=1`):
 
-The `run.conf` behind that figure, besides `GAME`:
+- **Ray tracing ON (`cd7ed51`, `20261207-203350-rt-conf`):** **34.2 fps** average, **21.9 fps** 1% low (20.9–71.2 fps 1 s min/max), `6,748` draws/f, `gpu_wait 15.95 ms`, `14.2 GB` peak VRAM, `5.0 GB` RAM, `0` errors and `0` clock gaps `> 1.4 s` (`+4.1` avg / `+8.6` 1% low over the Dec 6 `b2676d6` baseline).
+- **Ray tracing OFF (`d50eae9`, `20261207-201920-nort-conf`, 90 s quick check):** **40.1 fps** average, **28.9 fps** 1% low (34.0–48.8 fps), `13.7 GB` peak VRAM, `4.6 GB` RAM.
+
+See [`benchmarks/results/2026-12-07-rx7900xt-reference.md`](benchmarks/results/2026-12-07-rx7900xt-reference.md) for the
+full progression table and raw `bench_stats.txt` outputs, and [`benchmarks/README.md`](benchmarks/README.md) for how to
+run and attach benchmark proof to a pull request.
+
+The `run.conf` behind those figures, besides `GAME`:
 
 ```sh
 CONSOLE=series-x
 VICTORY_OUTPUT=2560x1440
 VICTORY_FULLSCREEN=1
 VICTORY_FULLSCREEN_RES=2560x1440
-VICTORY_FSR=quality
-VICTORY_BVH_BUILDER=0
+VICTORY_FSR=balanced
+VICTORY_BVH_BUILDER=1
+VICTORY_UI_PLANE=3840x2160
 VICTORY_FRAME_INTERVAL_MS=10
 ```
 
@@ -547,6 +558,7 @@ VICTORY_FRAME_INTERVAL_MS=10
 | `VICTORY_FULLSCREEN_RES=2560x1440` | Its size, if not the screen's |
 | `VICTORY_FSR=quality` | FSR 4 (`quality`, `balanced`, `performance`) to the `VICTORY_OUTPUT` size, after `./setup.sh fsr4` |
 | `VICTORY_FSR_SHARPNESS=0.0` | FSR RCAS sharpening strength (`0.0` to `1.0`, off at `0.0`) |
+| `VICTORY_RENDER_SCALE=1.0` | Internal render scale for the title's built-in upscaler on Series X when `VICTORY_FSR` is off (`0.5` to `1.0`; unset is `2/3`, `1.0` renders at true native `VICTORY_OUTPUT`) |
 | `VICTORY_MIP_DROP=0` | Drop the finest `0`, `1` or `2` streamed mip bands across all streamed textures (`0`: default full detail) |
 | `VICTORY_FRAME_INTERVAL_MS=33` | Frame pacing: `33` caps at about 30 fps for steadier frame times, `10` leaves the frame rate uncapped here |
 | `VICTORY_BVH_BUILDER=0` | No ray tracing |

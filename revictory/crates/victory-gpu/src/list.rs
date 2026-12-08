@@ -1992,6 +1992,9 @@ extern "system" fn sync(this: This, flags: u32, control: u32, address: u64, size
             with_state(this, |_, state| state.waited_without_parser());
         }
         if plan == syncs::Plan::Arguments {
+            if let Some(list) = host_list(this) {
+                list.list.invalidate_indirect_sync();
+            }
             return;
         }
         if let Some(list) = host_list(this) {

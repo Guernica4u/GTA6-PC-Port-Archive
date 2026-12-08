@@ -116,8 +116,6 @@ fn run(base: usize) {
     }
     let mut last: Option<Vec<u32>> = None;
     let mut start: Option<Vec<u32>> = None;
-    // The wrong `taa` level already asked about (`enforce_taa`).
-    let mut asked_taa: Option<u32> = None;
     // One-shot startup apply of the Graphics menu's Low (Performance) preset
     // when `VICTORY_PERFORMANCE_MODE=1`.
     let mut applied_perf_mode = !performance_mode_on();
@@ -133,7 +131,7 @@ fn run(base: usize) {
         } else {
             ready_polls = 0;
         }
-        enforce_taa(base, &now, &mut asked_taa);
+        enforce_taa(base, &now);
         // Before the settings are loaded the object is all zeros but for
         // what the constructor set: the first values that are not all zero
         // and hold still over two looks are the run's start.
@@ -160,36 +158,34 @@ fn run(base: usize) {
     }
 }
 
-/// Global pointer dereferenced without a null check (`mov al, [rax+0x13]`) by
-/// the settings-changed listener at `+0x577d570` (`+0x577d590` loads this
-/// slot). Early startup runs `settings_update` before this subsystem exists;
-/// firing a runtime settings request before it is initialized crashes with
-/// `0xc0000005` reading `0x13`.
+/// Global pointer dereferenced without a null check (`[rax+0x13]`) by the
+/// settings-changed listener at `+0x577d570` (`+0x577d590` loads this slot).
 const SETTINGS_LISTENER_SINGLETON: usize = 0x07b9_7610;
+/// `"radar"` TXD singleton loaded at `+0x577d44d` and dereferenced without a
+/// null check (`[rsi+0xc68]`) at `+0x577d480` inside `+0x577d3c0`, downstream
+/// of `SETTINGS_LISTENER_SINGLETON` in the boot init DAG (`+0x15ddc0f`).
+const RADAR_TXD_SINGLETON: usize = 0x0861_5fe8;
+/// Global pointer dereferenced without a null check by device-reset listener
+/// `[35]` (`+0x22d38f0 -> +0x2a615a0`, at `+0x2a615de`) in `+0x75ddc18`.
+const RESET_LISTENER_35_SINGLETON: usize = 0x07bc_7e78;
+/// Boot init DAG pointer allocated by `+0x5bf0b10` and zeroed at `+0x21b8d30`
+/// only after `+0x21b8bd0` drains every DAG init task for all ~48 listeners.
+const BOOT_INIT_DAG: usize = 0x0984_4898;
 
-/// Global pointer dereferenced without a null check (`[rcx+0xc68]` and
-/// `[rcx+0xc78]`) by the render-thread settings-rebuild callback at
-/// `+0x577d3c0` (faulting at `+0x577d480` reading `0xc68`) when
-/// `SetSystemSettingsAndApply` runs during early `Game Init` before the render
-/// graph finishes initializing.
-const RENDER_SETTINGS_SINGLETON: usize = 0x0861_5fe8;
+fn listeners_initialized(read: impl Fn(usize) -> Option<u64>) -> bool {
+    read(SETTINGS_LISTENER_SINGLETON).is_some_and(|p| p >= 0x1_0000)
+        && read(RADAR_TXD_SINGLETON).is_some_and(|p| p >= 0x1_0000)
+        && read(RESET_LISTENER_35_SINGLETON).is_some_and(|p| p >= 0x1_0000)
+        && read(BOOT_INIT_DAG) == Some(0)
+}
 
 fn listener_ready(base: usize) -> bool {
-    if base == 0 {
+    if base == 0 || !listeners_initialized(|rva| peek(base + rva, 8)) {
         return false;
     }
-    let Some(settings_ptr) = peek(base + SETTINGS_LISTENER_SINGLETON, 8) else {
+    let Some(render_ptr) = peek(base + RADAR_TXD_SINGLETON, 8) else {
         return false;
     };
-    if settings_ptr < 0x1_0000 {
-        return false;
-    }
-    let Some(render_ptr) = peek(base + RENDER_SETTINGS_SINGLETON, 8) else {
-        return false;
-    };
-    if render_ptr < 0x1_0000 {
-        return false;
-    }
     peek(render_ptr as usize + 0xc68, 8).is_some_and(|p| p >= 0x1_0000)
         && peek(render_ptr as usize + 0xc78, 8).is_some_and(|p| p >= 0x1_0000)
 }
@@ -220,9 +216,8 @@ fn low_preset_changes(now: &[u32]) -> Vec<(&'static str, u32)> {
 
 /// Applies the Graphics menu's Low (Performance) preset once on startup when
 /// `VICTORY_PERFORMANCE_MODE=1` is set, after initial settings have loaded and
-/// the render-thread settings-rebuild singletons have been initialized for at
-/// least two consecutive polls (`ready_polls >= 2`). Leaves every knob unlocked
-/// for subsequent live edits in the F1 Graphics menu.
+/// the boot init DAG + render-thread settings-rebuild singletons have been
+/// initialized for at least two consecutive polls (`ready_polls >= 2`).
 fn apply_performance_mode(base: usize, now: &[u32], started: bool, ready_polls: u32, applied: &mut bool) {
     if *applied
         || !started
@@ -245,27 +240,122 @@ fn apply_performance_mode(base: usize, now: &[u32], started: bool, ready_polls: 
     *applied = true;
 }
 
+/// Whether the settings manager holds an unapplied immediate (`+0xf40`,
+/// `APPLY_FLAG`) or deferred device-reset (`+0x1638`, `DEFERRED_FLAG`) request.
+/// Unreadable flags are treated as pending so we never race or overwrite one.
+fn manager_flags_idle(read_u8: impl Fn(usize) -> Option<u8>) -> bool {
+    read_u8(settings_hook::APPLY_FLAG) == Some(0) && read_u8(settings_hook::DEFERRED_FLAG) == Some(0)
+}
+
+fn manager_pending(manager: *mut u8) -> bool {
+    let addr = manager as usize;
+    addr == 0 || !manager_flags_idle(|offset| peek(addr + offset, 1).map(|v| v as u8))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct TaaAsk {
+    live: u32,
+    want: u32,
+    at_ms: u64,
+    rejected: bool,
+    attempts: u8,
+}
+
+static LAST_TAA_ASK: Mutex<Option<TaaAsk>> = Mutex::new(None);
+const TAA_RETRY_COOLDOWN_MS: u64 = 2_000;
+const TAA_MAX_ATTEMPTS: u8 = 2;
+
+/// Serializes `take` between `update_hook` and `title_thread_point` without
+/// blocking on re-entrancy.
+static TAKING: AtomicBool = AtomicBool::new(false);
+
+struct TakingGuard;
+
+impl Drop for TakingGuard {
+    fn drop(&mut self) {
+        TAKING.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+fn try_begin_taking() -> Option<TakingGuard> {
+    TAKING
+        .compare_exchange(false, true, std::sync::atomic::Ordering::AcqRel, std::sync::atomic::Ordering::Acquire)
+        .ok()
+        .map(|_| TakingGuard)
+}
+
+/// Decides whether the automatic TAA bypass/enforcement should ask for `want`
+/// given the live `taa` level, pending manager state, and prior attempts.
+fn next_auto_taa(live: u32, want: Option<u32>, pending: bool, now: u64, last: &mut Option<TaaAsk>) -> Option<u32> {
+    let want = want?;
+    if live == want {
+        *last = None;
+        return None;
+    }
+    if pending {
+        return None;
+    }
+    if let Some(prev) = *last
+        && prev.live == live
+        && prev.want == want
+        && (prev.rejected || prev.attempts >= TAA_MAX_ATTEMPTS || now.saturating_sub(prev.at_ms) < TAA_RETRY_COOLDOWN_MS)
+    {
+        return None;
+    }
+    Some(want)
+}
+
+fn record_auto_taa_ask(live: u32, want: u32, rejected: bool, now: u64, last: &mut Option<TaaAsk>) {
+    let attempts = match *last {
+        Some(prev) if prev.live == live && prev.want == want => prev.attempts.saturating_add(1),
+        _ => 1,
+    };
+    *last = Some(TaaAsk { live, want, at_ms: now, rejected, attempts });
+}
+
+fn mark_auto_taa_rejected_if_pending(want: u32) {
+    let mut last = LAST_TAA_ASK.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(prev) = last.as_mut()
+        && prev.want == want
+    {
+        prev.rejected = true;
+    }
+}
+
+fn live_taa_in_manager(manager: *mut u8) -> Option<u32> {
+    let offset = KNOBS.iter().find(|k| k.name == taa::TAA)?.offset;
+    let at = manager as usize + settings_hook::CURRENT + settings_hook::COLLECTION + offset;
+    peek(at, 4).map(|v| v as u32)
+}
+
 /// The title's TAA, held at the level the layer wants while an external
 /// upscaler answers: when the title holds another level again (its own
-/// menu, a settings file reloaded), the layer's change is asked the menu's
-/// way and made at a call of the title's into ours (`title_thread_point`).
-/// One ask per level seen, so a refused one is not asked every second.
-fn enforce_taa(base: usize, now: &[u32], asked: &mut Option<u32>) {
+/// menu, a settings file reloaded), and the game's settings update has gone
+/// idle (`>= 1 s`), the layer's change is asked via the fallback queue.
+fn enforce_taa(base: usize, now: &[u32]) {
     if !matches!(settings_hook::hooked(), Some(Ok(()))) || !listener_ready(base) {
         return;
     }
+    let last_update = UPDATE_LAST_MS.load(Relaxed);
+    if UPDATE_THREAD.load(Relaxed) == 0 || now_ms().saturating_sub(last_update) < 1000 {
+        return;
+    }
+    let Some(mgr) = manager(base) else { return };
+    if manager_pending(mgr as *mut u8) {
+        return;
+    }
     let Some(&live) = taa_index().and_then(|i| now.get(i)) else { return };
-    let Some(want) = taa::forced_taa() else { return };
-    if live == want {
-        *asked = None;
+    let want = {
+        let mut last = LAST_TAA_ASK.lock().unwrap_or_else(|e| e.into_inner());
+        next_auto_taa(live, taa::forced_taa(), false, now_ms(), &mut last)
+    };
+    let Some(want) = want else { return };
+    if victory_gpu::overlay::feed::title_settings_pending() {
         return;
     }
-    if *asked == Some(live) || victory_gpu::overlay::feed::title_settings_pending() {
-        return;
-    }
+    record_auto_taa_ask(live, want, false, now_ms(), &mut LAST_TAA_ASK.lock().unwrap_or_else(|e| e.into_inner()));
     tracing::info!(live, want, "title settings: the title's TAA is not the level the layer wants; its own settings request is asked for it");
     victory_gpu::overlay::feed::request_title_settings_quiet(vec![(taa::TAA, want)]);
-    *asked = Some(live);
 }
 
 /// The `taa` member's place in [`KNOBS`].
@@ -273,15 +363,14 @@ fn taa_index() -> Option<usize> {
     KNOBS.iter().position(|k| k.name == taa::TAA)
 }
 
-/// The `taa` level the layer wants the title to hold now, if it holds
-/// another: what [`taa::forced_taa`] says (the user's own level, or 0 while
-/// the bypass is on), read from the current settings wrapper.
-fn taa_wanted(manager: *mut u8) -> Option<u32> {
+/// The `(live, wanted)` `taa` transition the layer wants the title to make,
+/// read from the current settings wrapper on the update thread.
+fn taa_wanted(manager: *mut u8) -> Option<(u32, u32)> {
     let want = taa::forced_taa()?;
-    let offset = KNOBS.iter().find(|k| k.name == taa::TAA)?.offset;
-    let at = manager as usize + settings_hook::CURRENT + settings_hook::COLLECTION + offset;
-    // The member as `request` reads it, on the thread that applies settings.
-    (peek(at, 4)? as u32 != want).then_some(want)
+    let live = live_taa_in_manager(manager)?;
+    let pending = manager_pending(manager);
+    let mut last = LAST_TAA_ASK.lock().unwrap_or_else(|e| e.into_inner());
+    next_auto_taa(live, Some(want), pending, now_ms(), &mut last).map(|w| (live, w))
 }
 
 /// The changes to ask of the title's settings: the menu's, plus the `taa`
@@ -361,23 +450,31 @@ pub extern "system" fn update_hook(manager: *mut u8) {
         crate::title_cheats::update_point();
         crate::bench::update_point();
     }
+    let Some(base) = crate::runtime::main_image() else { return };
+    // Never fire a settings request (manual or automatic TAA) until the boot
+    // init DAG has drained and all ~48 device-reset listeners' singletons are
+    // live, or while the manager already has an immediate/deferred request
+    // waiting to apply (`APPLY_FLAG` `+0x2488` / `DEFERRED_FLAG` `+0x248b`).
+    if !listener_ready(base) || manager_pending(manager) {
+        return;
+    }
+    let Some(_guard) = try_begin_taking() else { return };
     let asked = if victory_gpu::overlay::feed::title_settings_pending() {
         victory_gpu::overlay::feed::take_title_settings_request().unwrap_or_default()
     } else {
         Vec::new()
     };
-    let Some(base) = crate::runtime::main_image() else { return };
-    // The title's TAA, held at the level the layer wants while an external
-    // upscaler answers, beside whatever the menu asked for; this update
-    // applies both right after — once the settings-changed listeners'
-    // subsystems are initialized so early startup never faults on a null
-    // singleton (`+0x577d579` reading `[0x0 + 0x13]`).
-    let taa_want = if listener_ready(base) { taa_wanted(manager) } else { None };
-    let changes = with_taa(asked, taa_want);
+    let explicit_taa = asked.iter().any(|(name, _)| *name == taa::TAA);
+    let taa_auto = if explicit_taa { None } else { taa_wanted(manager) };
+    let changes = with_taa(asked, taa_auto.map(|(_, want)| want));
     if changes.is_empty() {
         return;
     }
-    take(base, manager, &changes, Path::Update);
+    let changed = take(base, manager, &changes, Path::Update);
+    if let Some((live, want)) = taa_auto {
+        let rejected = !matches!(changed, Ok(true));
+        record_auto_taa_ask(live, want, rejected, now_ms(), &mut LAST_TAA_ASK.lock().unwrap_or_else(|e| e.into_inner()));
+    }
 }
 
 /// The title called into our layer (`overlay::feed::title_thread_point`,
@@ -413,16 +510,26 @@ fn title_thread_point() {
     let Some(manager) = peek(base + MANAGER, 8).and_then(|holder| peek(holder as usize + 8, 8)) else {
         return;
     };
+    let manager = manager as usize as *mut u8;
+    if !listener_ready(base) || manager_pending(manager) {
+        return;
+    }
+    let Some(_guard) = try_begin_taking() else { return };
     let Some(changes) = victory_gpu::overlay::feed::take_title_settings_request() else {
         return;
     };
     tracing::info!(thread, on = thread_id(), forced, since_update_s = since_update / 1000, "title settings: the game's settings update has not run lately; the change is made at a call of the title's into ours");
-    take(base, manager as usize as *mut u8, &changes, Path::Fallback);
+    let changed = take(base, manager, &changes, Path::Fallback);
+    if !matches!(changed, Ok(true))
+        && let Some(&(_, want)) = changes.iter().find(|(name, _)| *name == taa::TAA)
+    {
+        mark_auto_taa_rejected_if_pending(want);
+    }
 }
 
 /// Makes the request (and, on the fallback, the apply) and says what came
-/// of it.
-fn take(base: usize, manager: *mut u8, changes: &[(&'static str, u32)], path: Path) {
+/// of it. Returns `Ok(changed)` when the title's request function ran.
+fn take(base: usize, manager: *mut u8, changes: &[(&'static str, u32)], path: Path) -> Result<bool, ()> {
     use victory_gpu::overlay::feed::{Outcome, title_settings_outcome};
     // (A panic must not unwind into the title's code.)
     let done = std::panic::catch_unwind(|| {
@@ -443,14 +550,17 @@ fn take(base: usize, manager: *mut u8, changes: &[(&'static str, u32)], path: Pa
             *EXPECTED.lock().unwrap_or_else(|e| e.into_inner()) = Some((std::time::Instant::now(), set));
             tracing::info!(levels = %what, by, "menu: the title's quality levels asked of its settings request; reading them back");
             title_settings_outcome(Outcome::Waiting, format!("Taken by {by}: {what}; reading the levels back."));
+            Ok(true)
         }
         Ok((what, false)) => {
             tracing::info!(levels = %what, by, "menu: the title's settings request saw no change (forced apply ran)");
             title_settings_outcome(Outcome::Applied, format!("Applied ({what})."));
+            Ok(false)
         }
         Err(why) => {
             tracing::warn!(why, by, "title settings: the menu's levels not asked of the title");
             title_settings_outcome(Outcome::Refused, format!("Not applied: {why}."));
+            Err(())
         }
     }
 }
@@ -660,12 +770,12 @@ mod tests {
             // applies it after (not we).
             let flag = m.add(settings_hook::APPLY_FLAG);
             flag.write(0);
-            take(base, m, &[("directionalShadowQuality", 2)], Path::Update);
+            assert_eq!(take(base, m, &[("directionalShadowQuality", 2)], Path::Update), Ok(true));
             assert_eq!((flag.read(), m.add(0x20).cast::<u32>().read()), (1, 0));
             // Taken by the fallback: applied as the update would, the flag
             // cleared.
             flag.write(0);
-            take(base, m, &[("directionalShadowQuality", 1)], Path::Fallback);
+            assert_eq!(take(base, m, &[("directionalShadowQuality", 1)], Path::Fallback), Ok(true));
             assert_eq!(m.add(0x10).cast::<u32>().read(), 1);
             assert_eq!((flag.read(), m.add(0x20).cast::<u32>().read()), (0, 0x5a));
             // A change the request leaves for the deferred apply (no flag):
@@ -677,5 +787,74 @@ mod tests {
             assert_eq!(m.add(0x20).cast::<u32>().read(), 0x5a);
             VirtualFree(base as *mut _, 0, MEM_RELEASE);
         }
+    }
+
+    #[test]
+    fn listener_readiness_requires_all_singletons_and_drained_boot_dag() {
+        let ready = |rva| match rva {
+            SETTINGS_LISTENER_SINGLETON | RADAR_TXD_SINGLETON | RESET_LISTENER_35_SINGLETON => Some(0x2000_0000),
+            BOOT_INIT_DAG => Some(0),
+            _ => None,
+        };
+        assert!(listeners_initialized(ready));
+
+        // Any missing singleton or non-zero boot DAG pointer blocks requests.
+        for missing in [SETTINGS_LISTENER_SINGLETON, RADAR_TXD_SINGLETON, RESET_LISTENER_35_SINGLETON] {
+            assert!(!listeners_initialized(|rva| if rva == missing { Some(0) } else { ready(rva) }));
+            assert!(!listeners_initialized(|rva| if rva == missing { Some(0xffff) } else { ready(rva) }));
+            assert!(!listeners_initialized(|rva| if rva == missing { None } else { ready(rva) }));
+        }
+        assert!(!listeners_initialized(|rva| if rva == BOOT_INIT_DAG { Some(0x2000_1234) } else { ready(rva) }));
+        assert!(!listeners_initialized(|rva| if rva == BOOT_INIT_DAG { None } else { ready(rva) }));
+        assert!(!listener_ready(0));
+    }
+
+    #[test]
+    fn manager_pending_checks_apply_and_deferred_flags() {
+        assert!(manager_flags_idle(|_| Some(0)));
+        assert!(!manager_flags_idle(|o| Some(u8::from(o == settings_hook::APPLY_FLAG))));
+        assert!(!manager_flags_idle(|o| Some(u8::from(o == settings_hook::DEFERRED_FLAG))));
+        assert!(!manager_flags_idle(|o| (o != settings_hook::DEFERRED_FLAG).then_some(0)));
+
+        let mut buf = vec![0u8; 0x2500];
+        let ptr = buf.as_mut_ptr();
+        assert!(!manager_pending(ptr));
+        assert!(manager_pending(std::ptr::null_mut()));
+        buf[settings_hook::DEFERRED_FLAG] = 1;
+        assert!(manager_pending(ptr));
+        buf[settings_hook::DEFERRED_FLAG] = 0;
+        buf[settings_hook::APPLY_FLAG] = 1;
+        assert!(manager_pending(ptr));
+    }
+
+    #[test]
+    fn auto_taa_request_is_deduplicated_while_pending_and_resets_when_applied() {
+        let mut last = None;
+        // First transition 2 -> 0 is requested once.
+        assert_eq!(next_auto_taa(2, Some(0), false, 1000, &mut last), Some(0));
+        record_auto_taa_ask(2, 0, false, 1000, &mut last);
+
+        // While DEFERRED_FLAG / APPLY_FLAG is set, never re-request.
+        assert_eq!(next_auto_taa(2, Some(0), true, 1005, &mut last), None);
+        assert_eq!(next_auto_taa(2, Some(0), true, 5000, &mut last), None);
+
+        // Even if flags cleared early before CURRENT updated, wait cooldown.
+        assert_eq!(next_auto_taa(2, Some(0), false, 1500, &mut last), None);
+
+        // After cooldown, one retry is allowed if still unapplied...
+        assert_eq!(next_auto_taa(2, Some(0), false, 3000, &mut last), Some(0));
+        record_auto_taa_ask(2, 0, false, 3000, &mut last);
+        // ...then capped so a stubborn title cannot loop.
+        assert_eq!(next_auto_taa(2, Some(0), false, 10000, &mut last), None);
+
+        // Once the title commits taa=0, state resets cleanly so a later reload
+        // putting taa=2 back is caught again.
+        assert_eq!(next_auto_taa(0, Some(0), false, 3050, &mut last), None);
+        assert!(last.is_none());
+        assert_eq!(next_auto_taa(2, Some(0), false, 3100, &mut last), Some(0));
+
+        // A rejected request stops immediately without retry.
+        record_auto_taa_ask(2, 0, true, 3100, &mut last);
+        assert_eq!(next_auto_taa(2, Some(0), false, 99999, &mut last), None);
     }
 }

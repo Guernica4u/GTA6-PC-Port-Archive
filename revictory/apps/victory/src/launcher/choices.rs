@@ -180,6 +180,8 @@ pub(super) struct Choices {
     pub save_profile: String,
     /// Whether the first-launch optimized shader pack prompt has already been shown.
     pub shader_pack_prompted: bool,
+    /// Last shader pack GitHub release `version_id` the user dismissed with "NOT NOW".
+    pub shader_pack_dismissed: String,
     /// `NAME=value` settings with `;` between them, over all others.
     pub extra: String,
 }
@@ -290,6 +292,7 @@ impl Default for Choices {
             phone_youtube: false,
             save_profile: String::new(),
             shader_pack_prompted: false,
+            shader_pack_dismissed: String::new(),
             extra: String::new(),
         }
     }
@@ -452,6 +455,7 @@ impl Choices {
         c.phone_youtube = on("phone_youtube", c.phone_youtube);
         c.save_profile = own.get("save_profile").cloned().unwrap_or_default();
         c.shader_pack_prompted = on("shader_pack_prompted", c.shader_pack_prompted);
+        c.shader_pack_dismissed = own.get("shader_pack_dismissed").cloned().unwrap_or_default();
         if let Some(profile) = menu.get("fsr_profile") {
             c.fsr = PROFILES.iter().position(|(k, _)| k == profile).unwrap_or(0);
         }
@@ -502,6 +506,7 @@ impl Choices {
             ("phone_youtube", bit(self.phone_youtube)),
             ("save_profile", self.save_profile.as_str()),
             ("shader_pack_prompted", bit(self.shader_pack_prompted)),
+            ("shader_pack_dismissed", self.shader_pack_dismissed.as_str()),
             ("extra", self.extra.as_str()),
         ];
         all.iter().map(|(k, v)| format!("{k}={}\n", v.replace(['\r', '\n'], " "))).collect()
@@ -769,6 +774,7 @@ mod tests {
             phone_youtube: true,
             save_profile: "Testing".into(),
             shader_pack_prompted: true,
+            shader_pack_dismissed: "2@2026-12-08T01:05:00Z".into(),
             extra: "VICTORY_A=1; VICTORY_B=2=3".into(),
         };
         let menu = c.menu("cheats=1\nfsr_profile=quality\n");

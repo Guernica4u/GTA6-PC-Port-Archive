@@ -50,7 +50,12 @@
   <content_rating type="oars-1.1" />
 
   <releases>
-    <release version="@VERSION@" date="2026-12-07">
+    <release version="@VERSION@" date="2026-12-08">
+      <description>
+        <p>Expose Built-in Render Scale (VICTORY_RENDER_SCALE, 1.0 for true native resolution) in Game Settings, refresh hardware recommendations and presets against latest benchmarks, and fix stale default descriptions.</p>
+      </description>
+    </release>
+    <release version="0.2.0" date="2026-12-07">
       <description>
         <p>Run the game inside gamescope with every option as a dropdown, create a crash and diagnostic report in one click, and install the checkout, missing build programs, a build container and launcher updates from the launcher itself.</p>
       </description>

@@ -43,7 +43,7 @@ use super::choices::{
 use super::overrides::{self, OverrideSpec};
 use super::pagefile::{self, PagefileHealth, PagefileInfo};
 use super::profile_dialog;
-use super::shader_pack::{self, InstallStats as ShaderPackStats};
+use super::shader_pack::{self, InstallStats as ShaderPackStats, ReleaseInfo as ShaderPackRelease};
 use super::{
     BUSY, CANCELLED, CANCELLED_CODE, CacheHealth, Job, Progress, TITLE, cancel, detected_gpus, fmt_num, home, keep,
     kept, load_save_profiles, probe_cache, selected_gpu, start, wide,
@@ -65,11 +65,15 @@ static CACHE_CLEAR_RESULT: Mutex<Option<CacheClearReport>> = Mutex::new(None);
 const UPDATE_DONE: u32 = WM_APP + 5;
 static UPDATE_CHECKING: AtomicBool = AtomicBool::new(false);
 static UPDATE_RESULT: Mutex<Option<Result<(String, String), String>>> = Mutex::new(None);
-/// Startup check for first-launch optimized shader pack offer.
+/// Startup check for first-launch optimized shader pack offer / update check.
 const SHADER_PACK_CHECK: u32 = WM_APP + 6;
 /// Background optimized shader pack download & extraction finished.
 const SHADER_PACK_DONE: u32 = WM_APP + 7;
 static SHADER_PACK_RESULT: Mutex<Option<Result<ShaderPackStats, String>>> = Mutex::new(None);
+/// Background GitHub release check found a newer optimized shader pack.
+const SHADER_PACK_UPDATE: u32 = WM_APP + 8;
+static SHADER_PACK_CHECKING: AtomicBool = AtomicBool::new(false);
+static SHADER_PACK_UPDATE_RESULT: Mutex<Option<ShaderPackRelease>> = Mutex::new(None);
 
 const RELEASES_PREFIX: &str = "https://github.com/ReTerryDavis/ReVIctory/releases/";
 const RELEASES_FALLBACK: &str = "https://github.com/ReTerryDavis/ReVIctory/releases/latest";
@@ -563,6 +567,10 @@ impl OverrideModal {
 struct ShaderPackModal {
     /// Number of valid `.dxil` files already installed (0 = first-time install).
     installed_count: usize,
+    /// Display tag of the currently installed shader pack (e.g. `"v1"`), if installed.
+    installed_tag: Option<String>,
+    /// Newer release found on GitHub Releases when prompting an automatic update.
+    available_update: Option<ShaderPackRelease>,
     /// `true` when triggered automatically on first launch (persists
     /// `shader_pack_prompted = true` on dismiss or confirm).
     first_launch: bool,
@@ -2144,26 +2152,50 @@ fn draw_shader_pack_modal(c: &Canvas, modal: &ShaderPackModal) {
     // Body copy
     let pad_x = SP_MODAL_X + 22;
     let text_w = SP_MODAL_W - 44;
-    let headline = if modal.installed_count == 0 {
-        "Download the optimized shader pack for better performance?".to_owned()
+    let (headline, detail, footnote) = if let Some(rel) = &modal.available_update {
+        let size_note = if rel.size_bytes > 0 {
+            format!(" ({:.0} MB)", rel.size_bytes as f64 / (1024.0 * 1024.0))
+        } else {
+            String::new()
+        };
+        let cur_note = match &modal.installed_tag {
+            Some(cur) => format!("installed: {cur}, {} shaders", fmt_num(modal.installed_count)),
+            None => format!("{} shaders installed", fmt_num(modal.installed_count)),
+        };
+        (
+            format!("Shader pack update available ({})", rel.display_tag()),
+            format!(
+                "A newer optimized DXIL shader pack ({}{size_note}) is available on GitHub ({cur_note}). Update your shader pack now?",
+                rel.display_tag(),
+            ),
+            "You can also update anytime in Settings \u{2192} Engine & Cache.".to_owned(),
+        )
+    } else if modal.installed_count == 0 {
+        (
+            "Download the optimized shader pack for better performance?".to_owned(),
+            "Downloads pre-optimized DXIL shaders (~77 MB) from GitHub into shader-replace\\ beside victory.exe to boost GPU frame rates across gameplay.".to_owned(),
+            if modal.first_launch {
+                "You can download or update this pack anytime in Settings \u{2192} Engine & Cache.".to_owned()
+            } else {
+                format!("Install folder: {}", shader_pack::target_dir().display())
+            },
+        )
     } else {
-        format!(
-            "Optimized shader pack installed ({} shaders).",
-            fmt_num(modal.installed_count)
+        let ver_note = match &modal.installed_tag {
+            Some(cur) => format!("{cur}, "),
+            None => String::new(),
+        };
+        (
+            format!(
+                "Optimized shader pack installed ({ver_note}{} shaders).",
+                fmt_num(modal.installed_count)
+            ),
+            "Download the latest shader-replace.zip from GitHub Releases to update or repair your installed optimized shaders?".to_owned(),
+            format!("Install folder: {}", shader_pack::target_dir().display()),
         )
     };
-    let detail = if modal.installed_count == 0 {
-        "Downloads pre-optimized DXIL shaders (~77 MB) from GitHub into shader-replace\\ beside victory.exe to boost GPU frame rates across gameplay."
-    } else {
-        "Download the latest shader-replace.zip (~77 MB) from GitHub to update or repair your installed optimized shaders?"
-    };
-    let footnote = if modal.first_launch {
-        "You can download or update this pack anytime in Settings \u{2192} Engine & Cache.".to_owned()
-    } else {
-        format!("Install folder: {}", shader_pack::target_dir().display())
-    };
     c.text(&headline, [pad_x, SP_MODAL_Y + 58, text_w, 24], 14, 700, INK, LINE);
-    c.text(detail, [pad_x, SP_MODAL_Y + 90, text_w, 60], 12, 400, SUBTEXT, DT_WORDBREAK | DT_NOPREFIX);
+    c.text(&detail, [pad_x, SP_MODAL_Y + 90, text_w, 60], 12, 400, SUBTEXT, DT_WORDBREAK | DT_NOPREFIX);
     c.text(&footnote, [pad_x, SP_MODAL_Y + 156, text_w, 34], 11, 400, DIM, DT_WORDBREAK | DT_NOPREFIX);
 
     c.line_argb(
@@ -2179,7 +2211,11 @@ fn draw_shader_pack_modal(c: &Canvas, modal: &ShaderPackModal) {
     let cancel_bg = if modal.hot_cancel { PANEL_HOVER_ARGB } else { SIDEBAR_BG_ARGB };
     let cancel_border = if modal.hot_cancel { BORDER_HOT_ARGB } else { BORDER_CRISP_ARGB };
     c.slate_panel(SP_CANCEL_RECT, cancel_bg, cancel_border);
-    let cancel_label = if modal.first_launch { "NOT NOW" } else { "CANCEL" };
+    let cancel_label = if modal.first_launch || modal.available_update.is_some() {
+        "NOT NOW"
+    } else {
+        "CANCEL"
+    };
     c.text(cancel_label, SP_CANCEL_RECT, 11, 700, if modal.hot_cancel { INK } else { SUBTEXT }, LINE | DT_CENTER);
 
     // Primary button ("DOWNLOAD & INSTALL" / "UPDATE PACK")
@@ -2998,14 +3034,21 @@ fn begin_override_edit(window: HWND, row_i: usize) {
     again(window);
 }
 
-fn open_shader_pack_modal(window: HWND, first_launch: bool) {
+fn open_shader_pack_modal(
+    window: HWND,
+    first_launch: bool,
+    available_update: Option<ShaderPackRelease>,
+) {
     commit_override_edit(window);
     let installed_count = shader_pack::installed_count();
+    let installed_tag = shader_pack::installed_version().map(|v| v.display_tag());
     with(|s| {
         s.open_dropdown = None;
         s.override_modal = None;
         s.shader_pack_modal = Some(ShaderPackModal {
             installed_count,
+            installed_tag,
+            available_update,
             first_launch,
             hot_close: false,
             hot_confirm: false,
@@ -3018,13 +3061,24 @@ fn open_shader_pack_modal(window: HWND, first_launch: bool) {
     again(window);
 }
 
-fn close_shader_pack_modal(window: HWND, mark_prompted: bool) {
+fn close_shader_pack_modal(window: HWND, mark_dismissed: bool) {
     let mut should_save = false;
     let closed = with(|s| {
         let was = s.shader_pack_modal.take();
-        if mark_prompted && !s.choices.shader_pack_prompted {
-            s.choices.shader_pack_prompted = true;
-            should_save = true;
+        if let Some(modal) = &was
+            && mark_dismissed
+        {
+            if !s.choices.shader_pack_prompted {
+                s.choices.shader_pack_prompted = true;
+                should_save = true;
+            }
+            if let Some(rel) = &modal.available_update {
+                let id = rel.version_id();
+                if s.choices.shader_pack_dismissed != id {
+                    s.choices.shader_pack_dismissed = id;
+                    should_save = true;
+                }
+            }
         }
         was.is_some()
     })
@@ -3041,20 +3095,68 @@ fn close_shader_pack_modal(window: HWND, mark_prompted: bool) {
 }
 
 fn start_shader_pack_install(window: HWND) {
+    let release = with(|s| {
+        s.shader_pack_modal
+            .as_mut()
+            .and_then(|m| m.available_update.take())
+    })
+    .flatten();
     close_shader_pack_modal(window, true);
     if BUSY.swap(true, Ordering::AcqRel) {
         return;
     }
     CANCELLED.store(false, Ordering::Release);
-    status(window, "Downloading optimized shader pack (~77 MB)...");
+    let label = match &release {
+        Some(r) => format!("Downloading optimized shader pack {}...", r.display_tag()),
+        None => "Downloading optimized shader pack...".to_owned(),
+    };
+    status(window, &label);
     again(window);
     let hwnd = window as usize;
     std::thread::spawn(move || {
-        let res = shader_pack::download_and_install(hwnd as HWND).map_err(|e| format!("{e:#}"));
+        let res = shader_pack::download_and_install(hwnd as HWND, release)
+            .map_err(|e| format!("{e:#}"));
         progress(hwnd as HWND, None);
         *SHADER_PACK_RESULT.lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
         // SAFETY: posts completion back to our launcher window.
         unsafe { PostMessageW(hwnd as HWND, SHADER_PACK_DONE, 0, 0) };
+    });
+}
+
+fn start_shader_pack_update_check(window: HWND) {
+    if SHADER_PACK_CHECKING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let Some(installed) = shader_pack::installed_version() else {
+        SHADER_PACK_CHECKING.store(false, Ordering::Release);
+        return;
+    };
+    let dismissed = with(|s| s.choices.shader_pack_dismissed.clone()).unwrap_or_default();
+    let hwnd = window as usize;
+    std::thread::spawn(move || {
+        let found = match shader_pack::fetch_latest_release() {
+            Result::Ok(latest) => {
+                if shader_pack::is_update_available(&installed, &latest)
+                    && latest.version_id() != dismissed
+                {
+                    Some(latest)
+                } else {
+                    None
+                }
+            }
+            Err(err) => {
+                tracing::debug!(%err, "shader_pack: background update check skipped");
+                None
+            }
+        };
+        SHADER_PACK_CHECKING.store(false, Ordering::Release);
+        if let Some(rel) = found {
+            *SHADER_PACK_UPDATE_RESULT
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(rel);
+            // SAFETY: notifies launcher window that a newer shader pack release is available.
+            unsafe { PostMessageW(hwnd as HWND, SHADER_PACK_UPDATE, 0, 0) };
+        }
     });
 }
 
@@ -4089,6 +4191,7 @@ fn act(window: HWND, what: What) {
                     save_profile: cur.save_profile,
                     prompts: cur.prompts,
                     shader_pack_prompted: cur.shader_pack_prompted,
+                    shader_pack_dismissed: cur.shader_pack_dismissed,
                     ..Choices::default_for(vendor)
                 },
             );
@@ -4165,7 +4268,7 @@ fn act(window: HWND, what: What) {
         What::WarmAll => vec![Job::WarmAll],
         What::ShaderPack => {
             if !BUSY.load(Ordering::Acquire) {
-                open_shader_pack_modal(window, false);
+                open_shader_pack_modal(window, false, None);
             }
             return;
         }
@@ -4765,11 +4868,34 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
             0
         }
         SHADER_PACK_CHECK => {
-            let should_offer = !BUSY.load(Ordering::Acquire)
-                && with(|s| !s.choices.shader_pack_prompted && s.shader_pack_modal.is_none()).unwrap_or(false)
-                && !shader_pack::is_installed();
-            if should_offer {
-                open_shader_pack_modal(window, true);
+            if !BUSY.load(Ordering::Acquire) {
+                if shader_pack::is_installed() {
+                    start_shader_pack_update_check(window);
+                } else {
+                    let should_offer = with(|s| {
+                        !s.choices.shader_pack_prompted && s.shader_pack_modal.is_none()
+                    })
+                    .unwrap_or(false);
+                    if should_offer {
+                        open_shader_pack_modal(window, true, None);
+                    }
+                }
+            }
+            0
+        }
+        SHADER_PACK_UPDATE => {
+            if let Some(rel) = SHADER_PACK_UPDATE_RESULT
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+            {
+                let can_prompt = !BUSY.load(Ordering::Acquire)
+                    && with(|s| s.shader_pack_modal.is_none() && s.override_modal.is_none())
+                        .unwrap_or(false)
+                    && shader_pack::is_installed();
+                if can_prompt {
+                    open_shader_pack_modal(window, false, Some(rel));
+                }
             }
             0
         }
@@ -4778,10 +4904,27 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
             if let Some(result) = SHADER_PACK_RESULT.lock().unwrap_or_else(|e| e.into_inner()).take() {
                 match result {
                     Result::Ok(stats) => {
+                        let cleared = with(|s| {
+                            if !s.choices.shader_pack_dismissed.is_empty() {
+                                s.choices.shader_pack_dismissed.clear();
+                                true
+                            } else {
+                                false
+                            }
+                        })
+                        .unwrap_or(false);
+                        if cleared {
+                            let _ = keep(&chosen(window));
+                        }
+                        let ver = if stats.tag.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" {}", stats.tag)
+                        };
                         status(
                             window,
                             &format!(
-                                "Optimized shader pack installed ({} shaders, {:.1} MB). Click WARM FIRST to compile.",
+                                "Optimized shader pack{ver} installed ({} shaders, {:.1} MB). Click WARM FIRST to compile.",
                                 fmt_num(stats.written),
                                 stats.bytes as f64 / (1024.0 * 1024.0),
                             ),
@@ -5684,6 +5827,8 @@ mod tests {
                     override_modal: None,
                     shader_pack_modal: Some(ShaderPackModal {
                         installed_count: 0,
+                        installed_tag: None,
+                        available_update: None,
                         first_launch: true,
                         hot_close: false,
                         hot_confirm: true,

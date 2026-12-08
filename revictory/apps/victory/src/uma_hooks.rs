@@ -161,12 +161,26 @@ extern "system" fn hook_stream_place(map: *const u8) {
     }
 }
 
+#[inline]
+fn forget_hwrt_stream_range(w: StreamWindows, addr: usize, len: usize) {
+    if len == 0 || !victory_gpu::hwrt::requested() {
+        return;
+    }
+    victory_gpu::hwrt::forget_geometry_range(addr, len);
+    if w.size != 0 && addr >= w.cpu && addr.saturating_sub(w.cpu) < w.size {
+        let gpu_va = w.gpu.wrapping_add(addr - w.cpu);
+        victory_gpu::hwrt::forget_geometry_range(gpu_va, len);
+    }
+}
+
 extern "system" fn hook_stream_release(address: u64, size: u64, is_physical: u64) -> u64 {
     // SAFETY: trampoline stored by `detour::detour` before activation.
     let original: extern "system" fn(u64, u64, u64) -> u64 =
         unsafe { std::mem::transmute(ORIG_STREAM_RELEASE.load(Ordering::Acquire)) };
     if is_physical & 0xff != 0 {
-        finals::streamed_released(pager_windows(), address as usize, size as usize);
+        let w = pager_windows();
+        finals::streamed_released(w, address as usize, size as usize);
+        forget_hwrt_stream_range(w, address as usize, size as usize);
     }
     original(address, size, is_physical)
 }
@@ -182,7 +196,13 @@ extern "system" fn hook_stream_release_map(manager: usize, map: *const u8) -> u6
             .filter(|&(address, _)| address != 0)
             .collect();
         if !to_release.is_empty() {
-            finals::streamed_released_batch(pager_windows(), &to_release);
+            let w = pager_windows();
+            finals::streamed_released_batch(w, &to_release);
+            if victory_gpu::hwrt::requested() {
+                for &(addr, len) in &to_release {
+                    forget_hwrt_stream_range(w, addr, len);
+                }
+            }
         }
     }
     original(manager, map)
@@ -207,7 +227,9 @@ fn vertex_copy_filled<const N: usize>(owner: u64, b: u64, c: u64, d: u64) -> u64
             }
         };
         if memory != 0 && len != 0 {
-            finals::streamed_filled(pager_windows(), memory, len);
+            let w = pager_windows();
+            finals::streamed_filled(w, memory, len);
+            forget_hwrt_stream_range(w, memory, len);
         }
     }
     result

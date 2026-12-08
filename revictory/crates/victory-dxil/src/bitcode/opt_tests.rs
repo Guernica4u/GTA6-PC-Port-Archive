@@ -1919,3 +1919,242 @@ fn countbits_mask_pair_and_select_facts_fold() {
     });
     assert!(!has_17336, "add/sub constant pair should cancel");
 }
+
+#[test]
+fn divergent_heap_handles_do_not_hoist_out_of_loops_or_across_branches() {
+    let Kit { mut m, b: entry, writes, .. } = kit();
+    let i1t = m.int(1);
+    let i32t = m.int(32);
+    let (k0, k1, k4, k40, k100, k218) = (
+        m.i32(0),
+        m.i32(1),
+        m.i32(4),
+        m.i32(40),
+        m.i32(100),
+        m.i32(218),
+    );
+    let bfalse = m.bool(false);
+
+    let load_in_ty = m.func_ty(i32t, vec![i32t, i32t, i32t]);
+    let load_in = m.function("dx.op.loadInput.i32", load_in_ty, Some(Attr::ReadNone), false);
+    let bin_ty = m.func_ty(i32t, vec![i32t, i32t, i32t]);
+    let bin_fn = m.function("dx.op.binary.i32", bin_ty, Some(Attr::ReadNone), false);
+    let heap_ty = m.func_ty(i32t, vec![i32t, i32t, i1t, i1t]);
+    let heap_fn = m.function("dx.op.createHandleFromHeap", heap_ty, Some(Attr::ReadNone), false);
+
+    // Divergent per-lane index, clamped to heap limit (as with VICTORY_HEAP_FIRST_LANE=0).
+    let lane_idx = m.call(entry, load_in, vec![k4, k0, k0]);
+    let clamped = m.call(entry, bin_fn, vec![k40, lane_idx, k100]);
+    let cond = m.cmp(entry, pred::EQ, lane_idx, k0);
+
+    // 1. Sibling divergent branches each create a uniform handle on `clamped`.
+    // Must NOT hoist to `entry` (LCA) because `clamped` is divergent at `entry`.
+    let then_b = m.new_block();
+    let else_b = m.new_block();
+    let join_b = m.new_block();
+    m.terminate(entry, Term::CondBr(cond, then_b, else_b));
+
+    let h_then = m.call(then_b, heap_fn, vec![k218, clamped, bfalse, bfalse]);
+    m.call(then_b, writes, vec![h_then, k0]);
+    m.terminate(then_b, Term::Br(join_b));
+
+    let h_else = m.call(else_b, heap_fn, vec![k218, clamped, bfalse, bfalse]);
+    m.call(else_b, writes, vec![h_else, k1]);
+    m.terminate(else_b, Term::Br(join_b));
+
+    // 2. Natural loop with a guarded body creating a uniform handle on `clamped`.
+    // Must NOT hoist into `join_b` (the preheader) because `clamped` is divergent there.
+    let hdr = m.new_block();
+    let body = m.new_block();
+    let exit = m.new_block();
+    m.terminate(join_b, Term::Br(hdr));
+
+    let iv = m.phi(hdr, i32t);
+    let m_cond = m.cmp(hdr, pred::EQ, lane_idx, iv);
+    m.terminate(hdr, Term::CondBr(m_cond, body, exit));
+
+    let h_loop = m.call(body, heap_fn, vec![k218, clamped, bfalse, bfalse]);
+    m.call(body, writes, vec![h_loop, iv]);
+    let next_iv = m.bin(body, Bin::Add, iv, k1);
+    m.set_phi(iv, vec![(k0, join_b), (next_iv, body)]);
+    m.terminate(body, Term::Br(hdr));
+    m.terminate(exit, Term::Ret);
+
+    m.optimise(ALL);
+
+    let count_heap_in = |blk: usize| -> usize {
+        m.blocks[blk]
+            .body
+            .iter()
+            .filter(|&&id| matches!(m.insts[id as usize].op, Op::Call(f, _) if m.funcs[f as usize].name == "dx.op.createHandleFromHeap"))
+            .count()
+    };
+    assert_eq!(count_heap_in(entry), 0, "divergent heap handle must not hoist across branches to LCA");
+    assert_eq!(count_heap_in(join_b), 0, "divergent heap handle must not hoist out of loop to preheader");
+    assert_eq!(count_heap_in(then_b), 1, "then-branch heap handle must remain in then_b");
+    assert_eq!(count_heap_in(else_b), 1, "else-branch heap handle must remain in else_b");
+    assert_eq!(count_heap_in(body), 1, "loop-body heap handle must remain in body");
+}
+
+#[test]
+fn wave_read_lane_first_from_divergent_loop_is_not_uniform_at_exit() {
+    let Kit { mut m, b: pre, writes, .. } = kit();
+    let i1t = m.int(1);
+    let i32t = m.int(32);
+    let (k0, k1, k4, k118, k218) = (m.i32(0), m.i32(1), m.i32(4), m.i32(118), m.i32(218));
+    let bfalse = m.bool(false);
+    let btrue = m.bool(true);
+
+    let load_in_ty = m.func_ty(i32t, vec![i32t, i32t, i32t]);
+    let load_in = m.function("dx.op.loadInput.i32", load_in_ty, Some(Attr::ReadNone), false);
+    let rlf_ty = m.func_ty(i32t, vec![i32t, i32t]);
+    let rlf_fn = m.function("dx.op.waveReadLaneFirst.i32", rlf_ty, Some(Attr::NoUnwind), false);
+    let heap_ty = m.func_ty(i32t, vec![i32t, i32t, i1t, i1t]);
+    let heap_fn = m.function("dx.op.createHandleFromHeap", heap_ty, Some(Attr::ReadNone), false);
+
+    let lane_val = m.call(pre, load_in, vec![k4, k0, k0]);
+    let hdr = m.new_block();
+    let exit = m.new_block();
+    m.terminate(pre, Term::Br(hdr));
+
+    let iv = m.phi(hdr, i32t);
+    let rlf = m.call(hdr, rlf_fn, vec![k118, lane_val]);
+    let matched = m.cmp(hdr, pred::EQ, rlf, lane_val);
+    let next_iv = m.bin(hdr, Bin::Add, iv, k1);
+    m.set_phi(iv, vec![(k0, pre), (next_iv, hdr)]);
+    // Lanes exit on different iterations, so `rlf` holds different per-lane values at `exit`!
+    m.terminate(hdr, Term::CondBr(matched, exit, hdr));
+
+    // At `exit`, `rlf` is temporally divergent: `nonUniformIndex` must stay true and
+    // a new `waveReadLaneFirst(rlf)` must NOT be eliminated.
+    let nu_h = m.call(exit, heap_fn, vec![k218, rlf, bfalse, btrue]);
+    let rlf2 = m.call(exit, rlf_fn, vec![k118, rlf]);
+    m.call(exit, writes, vec![nu_h, rlf2]);
+    m.terminate(exit, Term::Ret);
+
+    m.optimise(ALL);
+
+    let mut saw_heap = false;
+    let mut saw_exit_rlf = false;
+    for &id in &m.blocks[exit].body {
+        if let Op::Call(f, args) = &m.insts[id as usize].op {
+            let name = m.funcs[*f as usize].name.as_str();
+            if name == "dx.op.createHandleFromHeap" {
+                saw_heap = true;
+                assert_eq!(
+                    m.int_k(args[3]),
+                    Some((1, 1)),
+                    "post-loop heap handle from divergent loop's waveReadLaneFirst must keep nonUniformIndex=true"
+                );
+            } else if name == "dx.op.waveReadLaneFirst.i32" {
+                saw_exit_rlf = true;
+            }
+        }
+    }
+    assert!(saw_heap, "expected heap handle in exit block");
+    assert!(saw_exit_rlf, "post-loop waveReadLaneFirst must not be folded away");
+}
+
+#[test]
+fn divergent_nonuniform_false_handle_does_not_taint_raw_srv_load_as_uniform() {
+    let Kit { mut m, b: entry, writes, .. } = kit();
+    let i1t = m.int(1);
+    let i32t = m.int(32);
+    let props_ty = m.named_struct("dx.types.ResourceProperties", vec![i32t, i32t]);
+    let (k0, k4, k11, k139, k216, k218) = (
+        m.i32(0),
+        m.i32(4),
+        m.i32(11),
+        m.i32(139),
+        m.i32(216),
+        m.i32(218),
+    );
+    let props = m.aggregate(props_ty, &[k11, k0]);
+    let bfalse = m.bool(false);
+    let btrue = m.bool(true);
+
+    let load_in_ty = m.func_ty(i32t, vec![i32t, i32t, i32t]);
+    let load_in = m.function("dx.op.loadInput.i32", load_in_ty, Some(Attr::ReadNone), false);
+    let heap_ty = m.func_ty(i32t, vec![i32t, i32t, i1t, i1t]);
+    let heap_fn = m.function("dx.op.createHandleFromHeap", heap_ty, Some(Attr::ReadNone), false);
+    let ann_ty = m.func_ty(i32t, vec![i32t, i32t, props_ty]);
+    let ann_fn = m.function("dx.op.annotateHandle", ann_ty, Some(Attr::ReadNone), false);
+    let load_ty = m.func_ty(i32t, vec![i32t, i32t, i32t]);
+    let raw_load = m.function("dx.op.rawBufferLoad.i32", load_ty, Some(Attr::ReadOnly), false);
+
+    // Handle has `nonUniform=false` (e.g. VICTORY_HEAP_FIRST_LANE=0) on a divergent index.
+    let lane_idx = m.call(entry, load_in, vec![k4, k0, k0]);
+    let h1 = m.call(entry, heap_fn, vec![k218, lane_idx, bfalse, bfalse]);
+    let ah1 = m.call(entry, ann_fn, vec![k216, h1, props]);
+    let loaded_idx = m.call(entry, raw_load, vec![k139, ah1, k0]);
+    // Downstream non-uniform heap handle using `loaded_idx` MUST keep nonUniform=true!
+    let h2 = m.call(entry, heap_fn, vec![k218, loaded_idx, bfalse, btrue]);
+    m.call(entry, writes, vec![h2, k0]);
+    m.terminate(entry, Term::Ret);
+
+    m.optimise(ALL);
+
+    let V::Inst(h2_id) = h2 else { unreachable!() };
+    let Op::Call(_, args) = &m.insts[h2_id as usize].op else {
+        unreachable!();
+    };
+    assert_eq!(
+        m.int_k(args[3]),
+        Some((1, 1)),
+        "rawBufferLoad from a divergent nonUniform=false handle must not clear downstream nonUniformIndex"
+    );
+}
+
+#[test]
+fn waterfall_with_divergent_uniform_heap_handle_does_not_collapse() {
+    let Kit { mut m, b: pre, writes, .. } = kit();
+    let i1t = m.int(1);
+    let i32t = m.int(32);
+    let (k0, k1, k4, k118, k218, k256) = (
+        m.i32(0),
+        m.i32(1),
+        m.i32(4),
+        m.i32(118),
+        m.i32(218),
+        m.i32(256),
+    );
+    let bfalse = m.bool(false);
+
+    let load_in_ty = m.func_ty(i32t, vec![i32t, i32t, i32t]);
+    let load_in = m.function("dx.op.loadInput.i32", load_in_ty, Some(Attr::ReadNone), false);
+    let rlf_ty = m.func_ty(i32t, vec![i32t, i32t]);
+    let rlf_fn = m.function("dx.op.waveReadLaneFirst.i32", rlf_ty, Some(Attr::NoUnwind), false);
+    let heap_ty = m.func_ty(i32t, vec![i32t, i32t, i1t, i1t]);
+    let heap_fn = m.function("dx.op.createHandleFromHeap", heap_ty, Some(Attr::ReadNone), false);
+
+    let lane_idx = m.call(pre, load_in, vec![k4, k0, k0]);
+    let hdr = m.new_block();
+    let exit = m.new_block();
+    m.terminate(pre, Term::Br(hdr));
+
+    let i_phi = m.phi(hdr, i32t);
+    let acc_phi = m.phi(hdr, i32t);
+    let rlf = m.call(hdr, rlf_fn, vec![k118, lane_idx]);
+    let matched = m.cmp(hdr, pred::EQ, rlf, lane_idx);
+    // Uniform handle created inside the waterfall loop on `lane_idx`: collapsing the
+    // loop would hoist this into `pre` where `lane_idx` is divergent!
+    let h = m.call(hdr, heap_fn, vec![k218, lane_idx, bfalse, bfalse]);
+    let upd = m.select(hdr, matched, h, acc_phi);
+    let i_next = m.bin(hdr, Bin::Add, i_phi, k1);
+    let bound = m.cmp(hdr, pred::IUGE, i_next, k256);
+    let exit_cond = m.bin(hdr, Bin::Or, matched, bound);
+    m.set_phi(i_phi, vec![(k0, pre), (i_next, hdr)]);
+    m.set_phi(acc_phi, vec![(k0, pre), (upd, hdr)]);
+    m.terminate(hdr, Term::CondBr(exit_cond, exit, hdr));
+
+    m.call(exit, writes, vec![upd, k0]);
+    m.terminate(exit, Term::Ret);
+
+    m.optimise(ALL);
+
+    let reached = m.reached();
+    assert!(
+        reached[hdr],
+        "waterfall loop whose payload creates a non-uniform-indexed uniform heap handle must NOT collapse"
+    );
+}

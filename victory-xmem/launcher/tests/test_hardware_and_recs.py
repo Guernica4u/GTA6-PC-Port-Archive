@@ -82,10 +82,11 @@ class HardwareAndRecommendationTests(unittest.TestCase):
         plan = generate_recommendations(profile)
         rec_map = {r.key: r.recommended for r in plan.recommendations}
         self.assertEqual(rec_map["CONSOLE"], "series-x")
+        self.assertEqual(rec_map["VICTORY_PRESET"], "ultra")
         self.assertEqual(rec_map["VICTORY_OUTPUT"], "2560x1440")
-        self.assertEqual(rec_map["VICTORY_FSR"], "quality")
+        self.assertEqual(rec_map["VICTORY_FSR"], "balanced")
         self.assertEqual(rec_map["VICTORY_UI_PLANE"], "3840x2160")
-        self.assertEqual(rec_map["VICTORY_BVH_BUILDER"], "0")
+        self.assertEqual(rec_map["VICTORY_BVH_BUILDER"], "1")
         # 7800X3D + RDNA 3 benefits from cross-queue join, so it should NOT be forced off.
         self.assertNotIn("VICTORY_CROSS_QUEUE_JOIN", rec_map)
         self.assertNotIn("VICTORY_STAGING_LINGER_MB", rec_map)
@@ -201,6 +202,8 @@ class HardwareAndRecommendationTests(unittest.TestCase):
         plan_4k = generate_recommendations(profile_4k)
         rec_map_4k = {r.key: r.recommended for r in plan_4k.recommendations}
         self.assertEqual(rec_map_4k["VICTORY_OUTPUT"], "3840x2160")
+        self.assertEqual(rec_map_4k["VICTORY_PRESET"], "high")
+        self.assertEqual(rec_map_4k["VICTORY_BVH_BUILDER"], "0")
         self.assertNotIn("VICTORY_UI_PLANE", rec_map_4k)
 
         # Below 4K without explicit 3840x2160 needs the separate HUD plane.

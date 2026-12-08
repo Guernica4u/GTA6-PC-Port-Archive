@@ -314,8 +314,9 @@ struct Memory {
     arena_pools: Vec<ArenaPool>,
     /// Chunk shadows backed inside `arena_pools` (refreshed in [`bring_up`]).
     arena_chunks: Vec<ArenaChunk>,
-    /// Last frame in which `directory` was modified (`fill`/`close`/`gone`).
-    directory_dirty_frame: u64,
+    /// Per-64-KiB chunk dirty frames for `directory` and `vas` so [`bring_up`]
+    /// refreshes only the exact modified chunks instead of scanning all 64 MiB.
+    dir_dirty: DirDirtyChunks,
     /// Monotonic counter bumped whenever `directory` or an `ArenaChunk`
     /// transitions to dirty in the current frame.
     dirty_epoch: u64,
@@ -402,6 +403,134 @@ unsafe impl Send for Memory {}
 
 static MEMORY: Mutex<Option<Memory>> = Mutex::new(None);
 
+/// Granularity (64 KiB = 8,192 8-byte entries = 512 MiB of guest VA space) for
+/// incremental refreshes of the 64 MiB GPU page directory & VA table.
+const DIR_CHUNK_BYTES: usize = 64 << 10;
+const DIR_CHUNK_ENTRIES: u64 = (DIR_CHUNK_BYTES / 8) as u64;
+const DIR_CHUNKS: usize = (MEMORY_PAGES as usize * 8).div_ceil(DIR_CHUNK_BYTES);
+const DIR_MASK_WORDS: usize = DIR_CHUNKS.div_ceil(64);
+
+/// Tracks which 64 KiB chunks of the 64 MiB GPU page directory / VA table were
+/// modified within `DIRTY_WINDOW` frames so [`Memory::bring_up`] issues targeted
+/// 64–128 KiB `GetWriteWatch` refreshes instead of scanning all 64 MiB (`16,384`
+/// kernel pages) per list submission.
+struct DirDirtyChunks {
+    frames: Box<[u64; DIR_CHUNKS]>,
+    mask: [u64; DIR_MASK_WORDS],
+}
+
+impl DirDirtyChunks {
+    fn new() -> Self {
+        Self {
+            frames: Box::new([0u64; DIR_CHUNKS]),
+            mask: [0u64; DIR_MASK_WORDS],
+        }
+    }
+
+    #[inline]
+    fn mark_chunk(&mut self, chunk: usize, frame: u64) -> bool {
+        if chunk >= DIR_CHUNKS {
+            return false;
+        }
+        let word = chunk >> 6;
+        let bit = 1u64 << (chunk & 63);
+        let was_same = (self.mask[word] & bit) != 0 && self.frames[chunk] == frame;
+        self.mask[word] |= bit;
+        self.frames[chunk] = frame;
+        !was_same
+    }
+
+    /// Marks the 64 KiB directory chunk holding `page` (and `page - 1`'s chunk
+    /// if `page` sits on a chunk boundary, since `write_va_entry` may update
+    /// `page - 1`'s `NEXT_PAGE_CONTIGUOUS` bit). Returns true if any chunk
+    /// transitioned to dirty in `frame`.
+    #[inline]
+    fn mark_page(&mut self, page: u64, frame: u64) -> bool {
+        let chunk = (page / DIR_CHUNK_ENTRIES) as usize;
+        let mut changed = self.mark_chunk(chunk, frame);
+        if page > 0 && page.is_multiple_of(DIR_CHUNK_ENTRIES) && chunk > 0 {
+            changed |= self.mark_chunk(chunk - 1, frame);
+        }
+        changed
+    }
+
+    /// Marks every 64 KiB directory chunk intersecting `[first_page, last_page]`
+    /// (inclusive, plus boundary `first_page - 1`).
+    fn mark_page_range(&mut self, first_page: u64, last_page: u64, frame: u64) -> bool {
+        if first_page > last_page {
+            return false;
+        }
+        let mut c0 = (first_page / DIR_CHUNK_ENTRIES) as usize;
+        if first_page > 0 && first_page.is_multiple_of(DIR_CHUNK_ENTRIES) && c0 > 0 {
+            c0 -= 1;
+        }
+        let c1 = ((last_page / DIR_CHUNK_ENTRIES) as usize).min(DIR_CHUNKS - 1);
+        let mut changed = false;
+        for c in c0..=c1 {
+            changed |= self.mark_chunk(c, frame);
+        }
+        changed
+    }
+
+    /// Clears bitmask entries whose dirty frame fell outside `window`.
+    fn prune(&mut self, frame: u64, window: u64) {
+        for (w, bits) in self.mask.iter_mut().enumerate() {
+            let mut m = *bits;
+            while m != 0 {
+                let tz = m.trailing_zeros() as usize;
+                let c = (w << 6) + tz;
+                if c < DIR_CHUNKS && frame > self.frames[c].saturating_add(window) {
+                    *bits &= !(1u64 << tz);
+                }
+                m &= m - 1;
+            }
+        }
+    }
+
+    /// Invokes `f(byte_offset, byte_len)` for each coalesced run of 64 KiB
+    /// chunks active within `[frame - window, frame]`.
+    fn for_each_active_run(&self, frame: u64, window: u64, total_bytes: u64, mut f: impl FnMut(u64, u64)) {
+        let mut run_start: Option<usize> = None;
+        let mut run_end: usize = 0;
+        let flush = |s: usize, e: usize, f: &mut dyn FnMut(u64, u64)| {
+            let off = (s * DIR_CHUNK_BYTES) as u64;
+            let len = (((e - s) * DIR_CHUNK_BYTES) as u64).min(total_bytes.saturating_sub(off));
+            if len > 0 {
+                f(off, len);
+            }
+        };
+        for (w, &bits) in self.mask.iter().enumerate() {
+            let mut m = bits;
+            while m != 0 {
+                let tz = m.trailing_zeros() as usize;
+                let c = (w << 6) + tz;
+                m &= m - 1;
+                if c >= DIR_CHUNKS || frame > self.frames[c].saturating_add(window) {
+                    continue;
+                }
+                match run_start {
+                    Some(_) if c == run_end => run_end = c + 1,
+                    Some(s) => {
+                        flush(s, run_end, &mut f);
+                        run_start = Some(c);
+                        run_end = c + 1;
+                    }
+                    None => {
+                        run_start = Some(c);
+                        run_end = c + 1;
+                    }
+                }
+            }
+        }
+        if let Some(s) = run_start {
+            flush(s, run_end, &mut f);
+        }
+    }
+}
+
+/// Last frame in which `directory` was modified (`fill`/`close`/`gone`).
+const DIR_DIRTY_WINDOW: u64 = YOUNG + 4;
+
 /// What a draw binds.
 pub(crate) struct Ready {
     pub(crate) directory: u64,
@@ -471,7 +600,7 @@ impl Memory {
             slot_shadows,
             arena_pools,
             arena_chunks: Vec::new(),
-            directory_dirty_frame: 0,
+            dir_dirty: DirDirtyChunks::new(),
             dirty_epoch: 0,
             numbers: HashMap::new(),
             arenas: Vec::new(),
@@ -644,26 +773,23 @@ impl Memory {
             if fresh {
                 let (first, len) = shadow.span();
                 let mut at = first.next_multiple_of(PAGE);
-                let mut wrote = false;
                 while at + PAGE <= first + len && at / PAGE < u64::from(MEMORY_PAGES) - 1 {
-                    let entry = self.entry(at / PAGE);
+                    let p = at / PAGE;
+                    let entry = self.entry(p);
                     // SAFETY: an entry of the directory.
                     if unsafe { entry.read() } == 0 {
                         close(entry, n, at - first);
-                        self.set_va(at / PAGE, n, at - first);
-                        wrote = true;
+                        self.set_va(p, n, at - first);
+                        self.mark_directory_page_dirty(p);
                     }
                     at += PAGE;
-                }
-                if wrote {
-                    self.mark_directory_dirty();
                 }
             }
             // SAFETY: as above.
             if unsafe { self.entry(page).read() } == 0 {
                 close(self.entry(page), n, start - shadow.span().0);
                 self.set_va(page, n, start - shadow.span().0);
-                self.mark_directory_dirty();
+                self.mark_directory_page_dirty(page);
             }
             return true;
         }
@@ -676,7 +802,7 @@ impl Memory {
                 self.windows += 1;
                 fill(self.entry(page), n, 0);
                 self.set_va(page, n, 0);
-                self.mark_directory_dirty();
+                self.mark_directory_page_dirty(page);
                 return true;
             }
             return false;
@@ -700,11 +826,18 @@ impl Memory {
         true
     }
 
-    /// Marks the directory as modified in the current frame so [`bring_up`]
-    /// refreshes it while in-flight lists may still need the new entries.
-    fn mark_directory_dirty(&mut self) {
-        if self.directory_dirty_frame != self.frame {
-            self.directory_dirty_frame = self.frame;
+    /// Marks the 64 KiB directory chunk holding `page` as modified in the
+    /// current frame so [`bring_up`] refreshes only the touched chunks.
+    fn mark_directory_page_dirty(&mut self, page: u64) {
+        if self.dir_dirty.mark_page(page, self.frame) {
+            self.dirty_epoch = self.dirty_epoch.wrapping_add(1);
+        }
+    }
+
+    /// Marks every 64 KiB directory chunk intersecting `[first_page, last_page]`
+    /// as modified in the current frame.
+    fn mark_directory_range_dirty(&mut self, first_page: u64, last_page: u64) {
+        if self.dir_dirty.mark_page_range(first_page, last_page, self.frame) {
             self.dirty_epoch = self.dirty_epoch.wrapping_add(1);
         }
     }
@@ -843,12 +976,12 @@ impl Memory {
         self.order.push(page);
         fill(self.entry(page), slot, gpu_offset);
         let prev_va = self.set_va(page, slot, gpu_offset);
-        self.mark_directory_dirty();
+        self.mark_directory_page_dirty(page);
         prev_va
     }
 
     /// `page`'s place in its arena is free again and the directory has no
-    /// entry of it (the caller marks the directory dirty).
+    /// entry of it.
     fn give_back(&mut self, page: u64) {
         let Some(held) = self.pages.remove(&page) else { return };
         if let Some(ci) = held.chunk
@@ -866,13 +999,13 @@ impl Memory {
         self.clear_va(page);
         // SAFETY: an entry of the directory, under the mutex.
         unsafe { self.entry(page).write_volatile(0) };
+        self.mark_directory_page_dirty(page);
     }
 
     /// The packed structure at `address` is gone: the pages it alone had are
     /// given back.
     fn gone(&mut self, address: u64) {
         let Some(packed) = self.packed.remove(&address) else { return };
-        let mut cleared = false;
         let last = (address + packed.len - 1) / PAGE;
         // Its own pages, and those past its end that were taken for the
         // builder's view of this address before it was known how long it is.
@@ -886,11 +1019,7 @@ impl Memory {
             if held.owners == 0 && held.theirs {
                 self.give_back(page);
                 self.stats.given += 1;
-                cleared = true;
             }
-        }
-        if cleared {
-            self.mark_directory_dirty();
         }
         self.stats.gone += 1;
     }
@@ -944,7 +1073,6 @@ impl Memory {
                 });
             if stale {
                 self.give_back(page);
-                self.mark_directory_dirty();
                 if self.evicted.len() >= 1 << 18 {
                     self.evicted.clear();
                 }
@@ -994,15 +1122,11 @@ impl Memory {
             len,
             "title memory by address: the structure builder may store in a title buffer"
         );
-        let mut wrote = false;
         for page in first.div_ceil(PAGE)..(first + len) / PAGE {
             if self.copy_of(page) == Some(n) {
                 fill(self.entry(page), n, page * PAGE - first);
-                wrote = true;
+                self.mark_directory_page_dirty(page);
             }
-        }
-        if wrote {
-            self.mark_directory_dirty();
         }
     }
 
@@ -1012,6 +1136,7 @@ impl Memory {
             return;
         }
         self.frame = frame;
+        self.dir_dirty.prune(frame, DIR_DIRTY_WINDOW);
         self.refused.clear();
         self.take_faults();
         #[cfg(feature = "diagnostics")]
@@ -1359,14 +1484,32 @@ impl Memory {
     /// `victory-submit` does not issue hundreds of 64 MiB `GetWriteWatch`
     /// kernel scans per frame over static unpacked arenas.
     fn bring_up(&self, list: &HostList, has_land: bool) {
-        const DIRTY_WINDOW: u64 = YOUNG + 4;
-        if has_land || self.frame <= self.directory_dirty_frame.saturating_add(DIRTY_WINDOW) {
-            let (start, len) = self.directory.1.span();
-            self.directory.1.refresh(list, start, len);
+        const DIRTY_WINDOW: u64 = DIR_DIRTY_WINDOW;
+        let (dir_start, dir_len) = self.directory.1.span();
+        let refresh_dir = |off: u64, len: u64| {
+            self.directory.1.refresh(list, dir_start + off, len);
             if let Some((_, vas)) = &self.vas {
                 let (vstart, vlen) = vas.span();
-                vas.refresh(list, vstart, vlen);
+                let rlen = len.min(vlen.saturating_sub(off));
+                if rlen > 0 {
+                    vas.refresh(list, vstart + off, rlen);
+                }
             }
+        };
+        if has_land {
+            refresh_dir(0, dir_len);
+        } else {
+            self.dir_dirty.for_each_active_run(self.frame, DIRTY_WINDOW, dir_len, refresh_dir);
+        }
+        // Keep the directory and VA buffers alive on `list` even when zero
+        // chunks were dirty in `DIRTY_WINDOW`.
+        if list.first_use(1 << 62 | Arc::as_ptr(&self.directory.1) as usize) {
+            list.keep(&self.directory.1.buffer);
+        }
+        if let Some((_, vas)) = &self.vas
+            && list.first_use(1 << 62 | Arc::as_ptr(vas) as usize)
+        {
+            list.keep(&vas.buffer);
         }
         for shadow in self.slot_shadows.iter().flatten() {
             let (start, len) = shadow.span();
@@ -1771,8 +1914,12 @@ pub(crate) fn ready(
                 m.bring(at / PAGE, (at + len - 1) / PAGE + 1);
             }
             // Mark chunks of any already-mapped pages that `land(at)` may update
-            // at submit time so `bring_up(list, true)` covers them.
+            // at submit time, plus the 1-2 64 KiB directory chunks covering
+            // `[at, at + PACKED)` so `bring_up(list, true)` refreshes only those
+            // chunks instead of all 64 MiB.
             let land_end = m.packed.get(&at).map_or(VIEW, |p| p.len);
+            let max_land_page = (at.saturating_add(land_end.max(PACKED).saturating_sub(1))) / PAGE;
+            m.mark_directory_range_dirty(at / PAGE, max_land_page);
             for page in at / PAGE..=(at + land_end.saturating_sub(1)) / PAGE {
                 if let Some(chunk) = m.pages.get(&page).and_then(|h| h.chunk) {
                     m.mark_chunk_dirty(Some(chunk));
@@ -2338,5 +2485,49 @@ mod headroom_tests {
         assert_eq!(most_pages_for(16384, Some(2048)), 2048 * PAGES_PER_MIB);
         assert_eq!(fault_pages_for(8192, Some(usize::MAX)), MOST);
         assert_eq!(fault_pages_for(8192, Some(64)), 64);
+    }
+
+    #[test]
+    fn dir_dirty_chunks_coalesces_boundary_and_prunes_expired() {
+        use super::{DIR_CHUNK_BYTES, DIR_CHUNK_ENTRIES, DirDirtyChunks};
+        let total = u64::from(super::MEMORY_PAGES) * 8;
+        let collect = |d: &DirDirtyChunks, frame: u64, win: u64| {
+            let mut runs = Vec::new();
+            d.for_each_active_run(frame, win, total, |off, len| runs.push((off, len)));
+            runs
+        };
+        let mut d = DirDirtyChunks::new();
+        assert!(collect(&d, 10, 8).is_empty());
+
+        // Marking a boundary page (`DIR_CHUNK_ENTRIES * 5`) marks chunk 5 AND
+        // chunk 4 (for `write_va_entry`'s `page - 1` contiguous bit), coalescing
+        // into one 128 KiB run.
+        assert!(d.mark_page(DIR_CHUNK_ENTRIES * 5, 10));
+        assert!(!d.mark_page(DIR_CHUNK_ENTRIES * 5, 10));
+        assert_eq!(
+            collect(&d, 10, 8),
+            vec![(4 * DIR_CHUNK_BYTES as u64, 2 * DIR_CHUNK_BYTES as u64)]
+        );
+
+        // Disjoint chunk 100 produces a second separate 64 KiB run.
+        assert!(d.mark_page(DIR_CHUNK_ENTRIES * 100 + 7, 15));
+        assert_eq!(
+            collect(&d, 15, 8),
+            vec![
+                (4 * DIR_CHUNK_BYTES as u64, 2 * DIR_CHUNK_BYTES as u64),
+                (100 * DIR_CHUNK_BYTES as u64, DIR_CHUNK_BYTES as u64),
+            ]
+        );
+
+        // At frame 20 with window 8: chunks from frame 10 expire, chunk 100 stays.
+        d.prune(20, 8);
+        assert_eq!(
+            collect(&d, 20, 8),
+            vec![(100 * DIR_CHUNK_BYTES as u64, DIR_CHUNK_BYTES as u64)]
+        );
+
+        // At frame 30: everything pruned.
+        d.prune(30, 8);
+        assert!(collect(&d, 30, 8).is_empty());
     }
 }

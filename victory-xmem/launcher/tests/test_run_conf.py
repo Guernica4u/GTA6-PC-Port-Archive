@@ -158,6 +158,23 @@ class RunConfTests(unittest.TestCase):
         updated = apply_edits("", {"GAME": "/home/tim/My Games/GTA VI"})
         self.assertEqual(parse_conf_values(updated)["GAME"], "/home/tim/My Games/GTA VI")
 
+    def test_real_presets_match_run_conf_default_choices(self) -> None:
+        doc = RunConfDocument.load(REPO_ROOT)
+        defs_by_name = {d.name: d for d in doc.defaults}
+        preset_def = defs_by_name["VICTORY_PRESET"]
+        self.assertEqual(sorted(doc.presets.keys()), sorted(preset_def.choices))
+        for preset_name, values in doc.presets.items():
+            self.assertTrue(values, f"preset {preset_name} is empty")
+            for key, val in values.items():
+                self.assertIn(key, defs_by_name, f"{preset_name}.conf sets unknown key {key}")
+                sdef = defs_by_name[key]
+                if sdef.choices:
+                    self.assertIn(
+                        val,
+                        sdef.choices,
+                        f"{preset_name}.conf sets {key}={val!r}, not in choices {sdef.choices}",
+                    )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,20 +1,19 @@
-//! The title's own temporal anti-aliasing, off while an external upscaler
-//! answers in its place (`VICTORY_KEEP_GAME_TAA=1` keeps it).
+//! The title's own temporal anti-aliasing, kept on by default (`VICTORY_KEEP_GAME_TAA=0`
+//! disables it while an external upscaler answers in its place).
 //!
 //! With NVIDIA DLSS or AMD FSR active, the upscaler already does the
 //! temporal filtering from the same jittered frames; the title's own TAA
 //! pass on top of it filters them a second time (and adds its own jitter on
-//! the upscaler's), which softens the picture and can ghost. So while one of
-//! our upscalers answers the title's FidelityFX imports
-//! ([`external_active`]), the layer holds the title's `taa` level at 0 --
-//! no TAA, no jitter -- unless the user set that level themselves (the
-//! overlay's Graphics tab, or `VICTORY_TITLE_QUALITY=taa=N`) or asked for
-//! the title's pass to stay with `VICTORY_KEEP_GAME_TAA`
-//! (`1`/`true`/`on`/`yes`, case ignored; off by default).
+//! the upscaler's), which softens the picture and can ghost. When
+//! `VICTORY_KEEP_GAME_TAA=0` opts in to the bypass while one of our upscalers
+//! answers the title's FidelityFX imports ([`external_active`]), the layer
+//! holds the title's `taa` level at 0 -- no console TAA pass -- unless the
+//! user set that level themselves (the overlay's Graphics tab, or
+//! `VICTORY_TITLE_QUALITY=taa=N`).
 //!
 //! The precedence is the one of the upstream patch: an explicit level wins
-//! over the bypass, the bypass wins over the title's own (1), and no other
-//! knob is touched.
+//! over the bypass, the bypass wins over the title's own, and no other knob
+//! is touched.
 //!
 //! Ported from gamingwithhomie/larp #518 (GPL-3.0-or-later).
 
@@ -25,10 +24,12 @@ use std::sync::atomic::{AtomicI32, Ordering::Relaxed};
 /// `victory_loader::title_quality::KNOBS`.
 pub const TAA: &str = "taa";
 
-/// `VICTORY_KEEP_GAME_TAA`: defaults to **on** (`true`) because forcing
-/// `taa = 0` at runtime through the title's `settings_request` crashes inside
-/// the title's settings-changed listener (`+0x577d3fa` → `+0x577d480`,
-/// dereferencing a null context `[rsi + 0xc68]`) when PC FSR/DLSS is active.
+/// `VICTORY_KEEP_GAME_TAA`: defaults to **on** (`true`) pending live FSR 4
+/// A/B visual/dither verification (`+0xab46648` feeds both console TAA at
+/// `+0x29037c5` and dither/stipple helpers, while FSR 4 projection jitter stays
+/// active); `title_settings` now waits for the boot init DAG (`+0x0984_4898`)
+/// and listener singletons (`+0x07b9_7610`, `+0x0861_5fe8`, `+0x07bc_7e78`)
+/// before requesting `taa = 0` so `+0x577d480` / `+0x2a615de` do not fault.
 /// Set `VICTORY_KEEP_GAME_TAA=0` (`0`/`false`/`off`/`no`) to opt in to the
 /// automatic bypass.
 pub fn keep_game_taa() -> bool {
@@ -113,7 +114,7 @@ mod tests {
 
     #[test]
     fn the_switch_defaults_to_keep_and_0_false_off_or_no_opts_in_to_bypass() {
-        assert!(!switch_off(None), "unset keeps game TAA (avoids +0x577d480 crash)");
+        assert!(!switch_off(None), "unset keeps game TAA (pending live FSR 4 A/B; +0x577d480 guarded)");
         for off in ["0", " 0 ", "false", "FALSE", " off ", "off", "No"] {
             assert!(switch_off(Some(off)), "{off:?} opts in to bypass");
         }

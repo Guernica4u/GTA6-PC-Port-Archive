@@ -354,38 +354,62 @@ const fn windows() -> bool {
 }
 
 /// Whether indirect executions read the title's arguments directly, without
-/// the clamp pass (`VICTORY_INDIRECT_CLAMP`: `0` or `off` always, `auto` once
-/// past frame 120; `1`, `on` or unset: never, every card).
+/// the clamp pass (`VICTORY_INDIRECT_CLAMP`):
+/// - unset or `sync` (default): **Synced Direct** after frame 120 for
+///   `DRAW | INDEXED | DISPATCH` on Enhanced-Barriers devices — skips the
+///   `indirect_clamp` compute pass while emitting a targeted
+///   `UAV [| COPY_DEST] -> EXECUTE_INDIRECT / INDIRECT_ARGUMENT` buffer
+///   barrier (`PFP_SYNC_ME` on AMD) whenever the argument/count buffer is not
+///   already synced on the command list. Keeps `MESH` clamped so Scarlett's
+///   `(n, 0, 0)` `ONE_DIM` terrain tessellation records and `mesh_split > 1`
+///   are preserved intact.
+/// - `1`, `on`, or `clamp`: always run the legacy `indirect_clamp` compute pass.
+/// - `auto`: legacy unsynced direct execution after frame 120.
+/// - `0` or `off`: legacy unsynced direct execution on every frame.
 ///
-/// Direct execution saves the clamp dispatches and their scratch barriers,
-/// but the clamp pass also bounds the records and is the full wait between
-/// the commands that write the arguments and the execution that reads them.
-/// Without it (AMD's default from f6c1302 until this; NVIDIA kept the clamp)
-/// the water surface on an RX 9070 XT kept older frames' waves in blocks that
-/// trailed behind a moving camera; `VICTORY_INDIRECT_CLAMP=1` alone cleared
-/// it. Which of the two the water needs is not known yet.
-fn indirect_clamp_skip() -> bool {
+/// Decompilation of all 5 command signatures and 167 `ExecuteIndirect` sites
+/// proved the RX 9070 XT trailing water-wave artifact under `=0`/`auto` was
+/// caused by missing `EXECUTE_INDIRECT` PFP synchronization (e.g. `water_shading`
+/// skipping `0x106`, `CS_BatchCullInitArgs` emitting `5->2` instead of `5->6`,
+/// and `Plan::Arguments` dropping `0xc3c0`), not bounds clamping.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DirectIndirect {
+    Off,
+    Unsynced,
+    Synced,
+}
+
+fn indirect_direct_mode() -> DirectIndirect {
     static MODE: std::sync::OnceLock<ClampMode> = std::sync::OnceLock::new();
     match *MODE.get_or_init(|| clamp_mode(std::env::var("VICTORY_INDIRECT_CLAMP").ok().as_deref())) {
-        ClampMode::Never => true,
-        ClampMode::AfterStartup => crate::frame::current() > 120,
-        ClampMode::Always => false,
+        ClampMode::Never => DirectIndirect::Unsynced,
+        ClampMode::AfterStartup => {
+            if crate::frame::current() > 120 { DirectIndirect::Unsynced } else { DirectIndirect::Off }
+        }
+        ClampMode::SyncedAfterStartup => {
+            if crate::frame::current() > 120 { DirectIndirect::Synced } else { DirectIndirect::Off }
+        }
+        ClampMode::Always => DirectIndirect::Off,
     }
 }
 
-/// When indirect arguments are clamped ([`indirect_clamp_skip`]).
+/// When indirect arguments are clamped ([`indirect_direct_mode`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ClampMode {
     Always,
     AfterStartup,
+    SyncedAfterStartup,
     Never,
 }
 
-/// The clamp mode `VICTORY_INDIRECT_CLAMP` asks for: always, unless named.
+/// The clamp mode `VICTORY_INDIRECT_CLAMP` asks for: `SyncedAfterStartup` by
+/// default (`None` or `"sync"`), `"1"`/`"on"`/`"clamp"` forces full clamping.
 fn clamp_mode(setting: Option<&str>) -> ClampMode {
     match setting.map(str::trim) {
+        None | Some("sync") => ClampMode::SyncedAfterStartup,
         Some("0") | Some("off") => ClampMode::Never,
         Some("auto") => ClampMode::AfterStartup,
+        Some("1") | Some("on") | Some("clamp") => ClampMode::Always,
         _ => ClampMode::Always,
     }
 }
@@ -394,13 +418,15 @@ fn clamp_mode(setting: Option<&str>) -> ClampMode {
 mod clamp_tests {
     use super::{ClampMode, clamp_mode};
 
-    /// Unset clamps on every card: skipping it lost the water's tile lists
-    /// on AMD.
+    /// Default (`None` or `"sync"`) uses synced direct indirect execution after
+    /// startup; explicit `"1"`/`"on"`/`"clamp"` or unknown strings keep full clamping.
     #[test]
-    fn arguments_are_clamped_unless_asked_not_to() {
-        assert_eq!(clamp_mode(None), ClampMode::Always);
+    fn arguments_clamp_mode_parses_sync_default_and_overrides() {
+        assert_eq!(clamp_mode(None), ClampMode::SyncedAfterStartup);
+        assert_eq!(clamp_mode(Some(" sync ")), ClampMode::SyncedAfterStartup);
         assert_eq!(clamp_mode(Some("1")), ClampMode::Always);
         assert_eq!(clamp_mode(Some("on")), ClampMode::Always);
+        assert_eq!(clamp_mode(Some("clamp")), ClampMode::Always);
         assert_eq!(clamp_mode(Some("other")), ClampMode::Always);
         assert_eq!(clamp_mode(Some(" auto ")), ClampMode::AfterStartup);
         assert_eq!(clamp_mode(Some("0")), ClampMode::Never);
@@ -7297,16 +7323,54 @@ impl State {
                 );
             });
         }
-        // Optional direct indirect execution (`VICTORY_INDIRECT_CLAMP=0` or `auto`
-        // after startup): skips clamp compute passes and scratch UAV barriers when
-        // `split == 1` and arguments are 4-byte aligned within `args`.
-        let direct = if split == 1 && indirect_clamp_skip() && arguments.is_multiple_of(4) && args.left(arguments) >= len {
+        // Direct indirect execution:
+        // - `Synced` (default after frame 120): skips `indirect_clamp` for
+        //   `DRAW | INDEXED | DISPATCH` on Enhanced-Barriers hosts and emits a
+        //   targeted `COMPUTE_SHADING [| COPY] -> EXECUTE_INDIRECT` buffer
+        //   barrier when unsynced; keeps `MESH` clamped for Scarlett `(n, 0, 0)`
+        //   `ONE_DIM` terrain tessellation and `mesh_split > 1`.
+        // - `Unsynced` (`0`/`off`/`auto`): legacy direct execution without sync.
+        let direct_mode = indirect_direct_mode();
+        let can_direct = match direct_mode {
+            DirectIndirect::Off => false,
+            DirectIndirect::Synced => {
+                kind != MESH
+                    && split == 1
+                    && list.list.has_enhanced()
+                    && arguments.is_multiple_of(4)
+                    && args.left(arguments) >= len
+                    && counter.as_ref().is_none_or(|(s, at)| at.is_multiple_of(4) && s.left(*at) >= 4)
+            }
+            DirectIndirect::Unsynced => {
+                split == 1 && arguments.is_multiple_of(4) && args.left(arguments) >= len
+            }
+        };
+        let direct = if can_direct {
             args.refresh(list, arguments, len);
             if let Some((s, at)) = &counter {
                 s.refresh(list, *at, 4);
+                if list.first_use(1 << 62 | std::sync::Arc::as_ptr(s) as usize) {
+                    list.keep(&s.buffer);
+                }
             }
             if list.first_use(1 << 62 | std::sync::Arc::as_ptr(&args) as usize) {
                 list.keep(&args.buffer);
+            }
+            if direct_mode == DirectIndirect::Synced
+                && (kind != DISPATCH || list.list.has_pfp_sync_pending())
+            {
+                // Graphics indirect draws (`DRAW | INDEXED`, e.g. `water_shading`
+                // `qword_14876E7B0` / `qword_147B9A040` which skips `0x106` on
+                // `v14 != 0`) and explicit Scarlett `0xc3c0` (`Plan::Arguments`)
+                // sync requests receive a targeted `COMPUTE_SHADING [| COPY] ->
+                // EXECUTE_INDIRECT` buffer barrier; compute indirect dispatches
+                // rely on the title's own enhanced `0x106` barriers to avoid
+                // redundant PFP stalls on overlapping compute waves.
+                // SAFETY: open list; `args.buffer` and `counter` buffer are kept alive above.
+                let _ = unsafe {
+                    list.list
+                        .sync_indirect_arg_bufs(&args.buffer, counter.as_ref().map(|(s, _)| &s.buffer))
+                };
             }
             self.window = None;
             Some((args.buffer.clone(), args.offset(arguments)))
@@ -7441,7 +7505,7 @@ impl State {
         // SAFETY: an open list with everything set; the scratch buffer and
         // host copies are kept alive by the list, and the signature is cached.
         unsafe {
-            list.list.ExecuteIndirect(
+            list.list.list_for_indirect(kind == DISPATCH || p.any_stores).ExecuteIndirect(
                 signature,
                 max,
                 &bounded,
