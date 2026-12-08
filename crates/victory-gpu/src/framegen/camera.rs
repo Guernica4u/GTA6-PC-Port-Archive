@@ -18,7 +18,10 @@
 //! What is read is validated (finite words, orthonormal inverse axes, fixed
 //! projection words) and matched to an upscale by viewport == render size and
 //! projection offset ≈ FSR jitter. A frame without exactly one match is given
-//! the fixed camera the prepare pass had before ([`FIXED`]).
+//! the fixed camera the prepare pass had before ([`FIXED`]) once the last good
+//! camera has stood in for a few frames in a row ([`sustained`], ported from
+//! ByBogdy/victory-bogdy v1.4), and a change of the render, motion-vector or
+//! output size drops it: another frame's camera it is not.
 
 use std::sync::Mutex;
 
@@ -50,6 +53,91 @@ pub(crate) const FIXED: Pose = Pose {
 /// `FIXED` otherwise (the fallback this item must keep safe).
 pub(crate) fn or_fixed(pose: Option<Pose>) -> Pose {
     pose.unwrap_or(FIXED)
+}
+
+/// The sizes whose change drops the last good camera: a pose recorded at one
+/// render, motion-vector or output size is not another frame's (their history
+/// is not either, and the generation starts anew on such a change:
+/// [`crate::framegen::prepare`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Key {
+    pub render: [u32; 2],
+    pub vectors: [u32; 2],
+    pub display: [u32; 2],
+}
+
+/// Frames in a row whose velocity pass gave no camera that the last good one
+/// stands in for (`VICTORY_FRAMEGEN_CAMERA_MISSES`, 8; `0`: none, the fixed
+/// camera, as before). Ported from ByBogdy/victory-bogdy v1.4 (PR #109,
+/// GPL-3.0), which took it from gamingwithhomie/larp `6b3e6c00` and ReVIctory
+/// PR #262: a frame or a few without the pass are expected (menus, loading), and
+/// generation goes on without a reset — the camera's motion is left to the
+/// title's motion vectors, the clip-to-clip step is none.
+const DEFAULT_MISSES: u8 = 8;
+
+fn misses_allowed() -> u8 {
+    static N: Mutex<Option<u8>> = Mutex::new(None);
+    let mut cached = N.lock().unwrap_or_else(|e| e.into_inner());
+    *cached.get_or_insert_with(|| {
+        parse_misses(std::env::var("VICTORY_FRAMEGEN_CAMERA_MISSES").ok().as_deref())
+    })
+}
+
+fn parse_misses(value: Option<&str>) -> u8 {
+    value
+        .and_then(|value| value.trim().parse::<u32>().ok())
+        .map_or(DEFAULT_MISSES as u32, |misses| misses.min(64)) as u8
+}
+
+/// The last camera that was the dispatch's, and the frames in a row since
+/// whose record was not.
+#[derive(Default)]
+struct LastGood {
+    pose: Option<Pose>,
+    misses: u8,
+    key: Option<Key>,
+}
+
+impl LastGood {
+    /// The pose this prepare pass is given: the title's own when one was
+    /// matched, else the last good one for up to `allowed` frames without
+    /// one; `None` when there is none left to stand in (the caller falls back
+    /// to [`FIXED`]). A change of the frame's sizes drops the history.
+    fn sustain(&mut self, matched: Option<Pose>, key: Key, allowed: u8) -> Option<Pose> {
+        if self.key.is_some_and(|last| last != key) {
+            // Another size: the camera is not this frame's.
+            *self = LastGood::default();
+        }
+        self.key = Some(key);
+        if let Some(pose) = matched {
+            self.pose = Some(pose);
+            self.misses = 0;
+            return Some(pose);
+        }
+        self.misses = self.misses.saturating_add(1);
+        if self.misses <= allowed {
+            self.pose
+        } else {
+            self.pose = None;
+            None
+        }
+    }
+}
+
+static LAST_GOOD: Mutex<LastGood> = Mutex::new(LastGood {
+    pose: None,
+    misses: 0,
+    key: None,
+});
+
+/// The pose to give this prepare pass: the title's when one was matched, the
+/// last good one for a few frames without, else none (the fixed camera stands
+/// in, [`or_fixed`]).
+pub(crate) fn sustained(matched: Option<Pose>, key: Key) -> Option<Pose> {
+    LAST_GOOD
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .sustain(matched, key, misses_allowed())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -201,6 +289,9 @@ pub(crate) fn take_matching(render: [u32; 2], jitter: [f32; 2]) -> Option<Pose> 
 
 pub(crate) fn clear() {
     CANDIDATES.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    // A pause (generation off, a context recreated) makes the last one stale
+    // too, as a camera cut does.
+    *LAST_GOOD.lock().unwrap_or_else(|e| e.into_inner()) = LastGood::default();
 }
 
 fn unique_match(candidates: &[Sample], render: [u32; 2], jitter: [f32; 2]) -> Option<Pose> {
@@ -295,6 +386,76 @@ mod tests {
         assert_eq!(FIXED.forward, [0.0, 0.0, 1.0]);
         let sample = Sample::decode(&buffer_words(), [1920.0, 1080.0]).unwrap();
         assert_eq!(or_fixed(Some(sample.pose)), sample.pose);
+    }
+
+    /// The last good camera stands in for a few frames without one, then the
+    /// fixed camera does; another size drops it (ByBogdy/victory-bogdy v1.4).
+    #[test]
+    fn keeps_the_last_good_camera_for_a_few_frames_without_one() {
+        let key = Key {
+            render: [1920, 1080],
+            vectors: [1920, 1080],
+            display: [1920, 1080],
+        };
+        let other = Key {
+            render: [2560, 1440],
+            ..key
+        };
+        let sample = Sample::decode(&buffer_words(), [1920.0, 1080.0]).unwrap();
+        let mut last = LastGood::default();
+        let allowed = DEFAULT_MISSES;
+        assert_eq!(
+            last.sustain(Some(sample.pose), key, allowed),
+            Some(sample.pose)
+        );
+        for _ in 0..allowed {
+            assert_eq!(last.sustain(None, key, allowed), Some(sample.pose));
+        }
+        // Past the allowance: none to stand in, the fixed camera does.
+        assert_eq!(last.sustain(None, key, allowed), None);
+        assert_eq!(last.sustain(None, key, allowed), None);
+        // A matched one starts it over.
+        assert_eq!(
+            last.sustain(Some(sample.pose), key, allowed),
+            Some(sample.pose)
+        );
+        for _ in 0..allowed {
+            assert_eq!(last.sustain(None, key, allowed), Some(sample.pose));
+        }
+        // Another render, motion-vector or output size: not this frame's.
+        assert_eq!(last.sustain(None, other, allowed), None);
+        assert_eq!(last.sustain(None, key, allowed), None);
+        // `0` stands in for none, as before v1.4.
+        assert_eq!(
+            last.sustain(Some(sample.pose), key, 0),
+            Some(sample.pose)
+        );
+        assert_eq!(last.sustain(None, key, 0), None);
+    }
+
+    /// The allowance's switch parses like the upstream one: 8 unless asked
+    /// for another, at most 64.
+    #[test]
+    fn the_camera_miss_allowance_parses_its_value() {
+        assert_eq!(parse_misses(None), 8);
+        assert_eq!(parse_misses(Some("0")), 0);
+        assert_eq!(parse_misses(Some(" 3 ")), 3);
+        assert_eq!(parse_misses(Some("1000")), 64);
+        assert_eq!(parse_misses(Some("no")), 8);
+    }
+
+    /// A pause drops the last good camera as a camera cut does.
+    #[test]
+    fn a_pause_drops_the_last_good_camera() {
+        let sample = Sample::decode(&buffer_words(), [1920.0, 1080.0]).unwrap();
+        let key = Key {
+            render: [1920, 1080],
+            vectors: [1920, 1080],
+            display: [1920, 1080],
+        };
+        assert_eq!(sustained(Some(sample.pose), key), Some(sample.pose));
+        clear();
+        assert_eq!(sustained(None, key), None);
     }
 
     #[test]

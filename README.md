@@ -437,10 +437,21 @@ Both **AMD FidelityFX SDK 2.4.0** (FSR 4 / FSR 3.1) and **NVIDIA Streamline SDK 
 .\scripts\play.ps1 -Exe <exe> -Log -Dlss quality -DlssFrameGen -DlssFgMult 2
 ```
 
-- **HUD-less frame generation (`VICTORY_FRAMEGEN_HUDLESS`, on by default):** Keeps text
-  and the minimap out of interpolation. In **Series S** mode, the UI sits on a separate
-  overlay plane, so both FidelityFX and DLSS frame generation use the base display plane
-  directly as the HUD-less source.
+- **HUD-less frame generation (`VICTORY_FRAMEGEN_HUDLESS`; on for DLSS Frame
+  Generation, opt-in for AMD FSR):** Keeps text and the minimap out of interpolation. It
+  needs the title's picture before its UI composite as a copy, and under AMD's
+  frame-interpolation swap chain the runtime is given the composited back buffer
+  instead, so the copy stays off there (`VICTORY_FRAMEGEN_HUDLESS=1` turns it on). In
+  **Series S** mode, the UI sits on a separate overlay plane, so both FidelityFX and
+  DLSS frame generation use the base display plane directly as the HUD-less source.
+- **Paced frame time (`VICTORY_FRAMEGEN_SMOOTH_MS`, on by default):** FSR frame
+  generation is given the mean of the last 8 steps between the title's frames
+  (`VICTORY_FRAMEGEN_PACE_FRAMES`, 1–64) as its frame time, so one long frame is not
+  paced out as judder in the generated ones; `0` hands it the title's own frame time.
+- **Last good camera (`VICTORY_FRAMEGEN_CAMERA_MISSES`, 8):** FSR 4's ML frame
+  generation keeps the last camera read from the title's velocity pass for that many
+  frames without one, so generation goes on without a reset; `0` falls back to the
+  fixed camera on the first frame without one.
 - **DLSS Frame Generation multiplier (`-DlssFgMult 2`..`6`,
   `VICTORY_DLSS_FG_MULT`):** 2x needs an RTX 40 or later; 3x–6x Multi Frame Gen needs
   an RTX 50. The runtime clamps the request to what the card reports it can do

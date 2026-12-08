@@ -103,14 +103,76 @@ pub(super) fn pillarbox(image: (u32, u32), client: (u32, u32)) -> Option<((u32, 
         .then(|| (client, ((client.0 - image.0) / 2, (client.1 - image.1) / 2)))
 }
 
-/// The client area's size of `hwnd`; (0, 0) if minimized or unknown.
-pub(super) fn client_size(hwnd: HWND) -> (u32, u32) {
-    let mut rect = RECT::default();
-    // SAFETY: a plain query of a window of this process.
-    if unsafe { GetClientRect(hwnd, &mut rect) }.is_err() {
-        return (0, 0);
+/// The client area of `hwnd` in its monitor's pixels, whatever the process
+/// declared of its DPI (asked as a per-monitor aware thread), at most the
+/// monitor's size; none while it has no area (minimised) or no monitor.
+///
+/// Ported from ByBogdy/victory-bogdy v1.4 (PR #109, GPL-3.0): the swap
+/// chain's buffers are the window's client area, DPI-aware and never larger
+/// than the monitor, rather than the title's largest plane.
+fn window_pixels(hwnd: HWND) -> Option<(u32, u32)> {
+    use windows::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+    };
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn SetThreadDpiAwarenessContext(context: isize) -> isize;
     }
-    ((rect.right - rect.left).max(0) as u32, (rect.bottom - rect.top).max(0) as u32)
+    /// `DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2`.
+    const PER_MONITOR: isize = -4;
+    // Asked once per window every so often: the presenter asks it each frame.
+    static LAST: Mutex<Option<(std::time::Instant, usize, Option<(u32, u32)>)>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, of, size)) = *last
+        && of == hwnd.0 as usize
+        && at.elapsed() < std::time::Duration::from_millis(250)
+    {
+        return size;
+    }
+    // SAFETY: plain queries of a window of this process; the thread's DPI
+    // context is put back as it was.
+    let size = unsafe {
+        let was = SetThreadDpiAwarenessContext(PER_MONITOR);
+        let mut client = RECT::default();
+        let sized = GetClientRect(hwnd, &mut client);
+        let mut monitor = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        let on = GetMonitorInfoW(
+            MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST),
+            &mut monitor,
+        )
+        .as_bool();
+        if was != 0 {
+            SetThreadDpiAwarenessContext(was);
+        }
+        let w = (client.right - client.left).max(0) as u32;
+        let h = (client.bottom - client.top).max(0) as u32;
+        let (mw, mh) = (
+            (monitor.rcMonitor.right - monitor.rcMonitor.left).max(0) as u32,
+            (monitor.rcMonitor.bottom - monitor.rcMonitor.top).max(0) as u32,
+        );
+        let (w, h) = if on && mw > 0 && mh > 0 {
+            (w.min(mw), h.min(mh))
+        } else {
+            (w, h)
+        };
+        (sized.is_ok() && w >= 64 && h >= 64).then_some((w, h))
+    };
+    *last = Some((std::time::Instant::now(), hwnd.0 as usize, size));
+    size
+}
+
+/// The swap chain's buffers' size for the title's `picture` in a window whose
+/// client area is `client` ([`window_pixels`]): the window's, so the picture is
+/// boxed into it at its own size ([`pillarbox`]); the picture's where the
+/// window is not one it is boxed in (smaller, unknown, another aspect). From
+/// ByBogdy/victory-bogdy v1.4 (PR #109, GPL-3.0).
+fn window_extent(picture: (u32, u32), client: Option<(u32, u32)>) -> (u32, u32) {
+    client
+        .filter(|&client| pillarbox(picture, client).is_some())
+        .unwrap_or(picture)
 }
 
 /// The frame rate, shown in the window's caption every second and logged
@@ -800,10 +862,7 @@ impl Host {
         // in the middle of them at its own size. Minimized (no client area),
         // as the buffers are.
         let boxed = if planes.is_none() && crate::borderless() {
-            let client = match client_size(p.hwnd) {
-                (0, _) | (_, 0) => (p.width, p.height),
-                client => client,
-            };
+            let client = window_pixels(p.hwnd).unwrap_or((p.width, p.height));
             pillarbox((width, height), client)
         } else {
             None
@@ -1163,7 +1222,7 @@ impl Host {
                 // plane of its own): the base plane is the picture without the
                 // UI, back in `state` after the composite.
                 let base = (two_plane && composed).then_some((texture, state));
-                let hudless = fg.hudless(self, copy, (width, height), at, buffer_size, format, base);
+                let hudless = fg.hudless(self, copy, frame, (width, height), at, buffer_size, format, base);
                 // The scene's viewport in the composited buffer, the one the
                 // picture is drawn into it at: the generation rectangle is the
                 // same one (`crate::framegen::frame_geometry`).
@@ -1363,9 +1422,18 @@ impl Host {
                     .is_ok()
                         && supported.as_bool()
                 });
+            // The buffers are the window's client area (DPI-aware, at most the
+            // monitor) when borderless boxes the picture into it, so the first
+            // present does not make them again: the swap chain is made at the
+            // size it will keep (ByBogdy/victory-bogdy v1.4 PR #109).
+            let (buffer_width, buffer_height) = if crate::borderless() {
+                window_extent((width, height), window_pixels(hwnd))
+            } else {
+                (width, height)
+            };
             let desc = DXGI_SWAP_CHAIN_DESC1 {
-                Width: width,
-                Height: height,
+                Width: buffer_width,
+                Height: buffer_height,
                 Format: format,
                 SampleDesc: DXGI_SAMPLE_DESC {
                     Count: 1,
@@ -1409,13 +1477,21 @@ impl Host {
             let _ = factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
             let copy = self.new_list()?;
             copy.close();
-            tracing::info!(width, height, format = format.0, buffers = BUFFERS, allow_tearing, "presenting to a window");
+            tracing::info!(
+                width = buffer_width,
+                height = buffer_height,
+                picture = ?(width, height),
+                format = format.0,
+                buffers = BUFFERS,
+                allow_tearing,
+                "presenting to a window"
+            );
             self.log_video_memory("right after the swap chain is made");
             Ok(Presenter {
                 swap_chain,
                 allow_tearing,
-                width,
-                height,
+                width: buffer_width,
+                height: buffer_height,
                 format,
                 copy,
                 ahead: Vec::new(),
@@ -1494,5 +1570,23 @@ mod present_status_tests {
         assert!(meter.record_present(hwnd, S_OK));
         assert_eq!(meter.frames, 2);
         assert_eq!(meter.last_present, S_OK);
+    }
+
+    /// The swap chain is made at the window's client area where the picture is
+    /// boxed into it (DPI-aware, at most the monitor: [`window_pixels`]), so
+    /// the first present does not resize it; elsewhere at the picture's size
+    /// as before (ByBogdy/victory-bogdy v1.4 PR #109).
+    #[test]
+    fn the_swap_chain_starts_at_the_window_size_only_where_the_picture_is_boxed() {
+        use super::window_extent;
+        // A 1440p picture in an ultrawide window: boxed, the buffers are the
+        // window's.
+        assert_eq!(window_extent((2560, 1440), Some((3440, 1440))), (3440, 1440));
+        // The picture's own aspect in a larger window: not boxed, the
+        // picture's size.
+        assert_eq!(window_extent((2560, 1440), Some((3840, 2160))), (2560, 1440));
+        // A window smaller than the picture, none (minimised), no client.
+        assert_eq!(window_extent((2560, 1440), Some((1920, 1080))), (2560, 1440));
+        assert_eq!(window_extent((2560, 1440), None), (2560, 1440));
     }
 }

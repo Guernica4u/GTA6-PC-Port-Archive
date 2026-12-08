@@ -13,14 +13,21 @@
 //!   ([`Swap::create`]): FFX's frame-interpolation swap chain, which stands
 //!   in for the DXGI one (same buffers, same `Present`), presents the real
 //!   frames and the generated ones in between on its own thread, and paces
-//!   them.
+//!   them. The swap chain is made the window's client area's size, DPI-aware
+//!   and at most the monitor's, where the picture is boxed into it
+//!   (`crate::host::present::window_pixels`), so the first present does not
+//!   make the buffers again; it has three of them.
 //! - [`prepare`], called by the upscaler bridge right after it recorded the
 //!   title's upscaling on the title's list: the same depth and motion
 //!   vectors in the same states, the jitter, the frame time and the camera
-//!   values go to FFX's prepare pass on that list. FSR 4's ML generation
-//!   wants the camera's position and axes too, which the title's upscaling
-//!   gives none of: they come from its velocity pass's constant buffer
-//!   ([`camera`]), or the fixed ones stand in where that does not validate.
+//!   values go to FFX's prepare pass on that list. The frame time is the
+//!   mean of the last steps between the title's frames ([`pacing`]), so one
+//!   long frame is not paced out as judder in the generated ones, and the
+//!   generation starts anew where the render, motion-vector or picture size
+//!   changed. FSR 4's ML generation wants the camera's position and axes too,
+//!   which the title's upscaling gives none of: they come from its velocity
+//!   pass's constant buffer ([`camera`]), the last good ones for a few frames
+//!   without it, or the fixed ones stand in where that does not validate.
 //!   The frame generation context is made at the first one, for the swap
 //!   chain's size and format and the upscaler's flags and largest render
 //!   size.
@@ -45,7 +52,11 @@
 //!   before it is drawn again. The title's HUD is kept out of interpolation by
 //!   the picture as it was before the title's UI composite, given to FFX as
 //!   the HUD-less picture ([`hudless_on`], [`capture_hudless`],
-//!   [`Swap::hudless`]) only where it matches the proxy's input geometry.
+//!   [`Swap::hudless`]) where it matches the proxy's input geometry and is
+//!   asked for (NVIDIA DLSS frame generation, or `VICTORY_FRAMEGEN_HUDLESS`):
+//!   under AMD's swap chain the runtime is given the composited back buffer,
+//!   and the copies kept in flight come from a [`pool`], so a late generated
+//!   frame's one is not written over.
 //!
 //! The FFI below is written by hand after the public API headers of AMD's
 //! FidelityFX SDK v2.4.0 (`ffx_api.h`, `ffx_api_types.h`,
@@ -69,6 +80,12 @@ use windows::core::Interface;
 /// The title's world camera from its velocity pass, for FSR 4's ML
 /// generation (`PrepareV2`).
 pub(crate) mod camera;
+/// The steps between the title's frames, whose mean is the frame time FSR is
+/// given (ByBogdy/victory-bogdy v1.4's pacer, adapted).
+pub(crate) mod pacing;
+/// The pictures of ours that a presented frame may still read, in flight
+/// (ByBogdy/victory-bogdy v1.4's picture pool, for the HUD-less copies).
+pub(crate) mod pool;
 
 /// The DLL frame generation needs, next to the upscaler's.
 pub const DLL: &str = "amd_fidelityfx_framegeneration_dx12.dll";
@@ -835,7 +852,12 @@ pub fn prepare(list: &crate::external::Recording<'_>, inputs: &PrepareInputs) ->
             state.retired.push((old, frame));
         }
         match create_generator(api, key) {
-            Ok(g) => state.current = Some(g),
+            Ok(g) => {
+                state.current = Some(g);
+                // The steps before the context was made are not the frames it
+                // paces (a teardown gap is not a frame time).
+                pacing::reset();
+            }
             Err(code) => {
                 tracing::warn!(
                     code,
@@ -854,6 +876,33 @@ pub fn prepare(list: &crate::external::Recording<'_>, inputs: &PrepareInputs) ->
     // under the state's lock. Which present a pass is for is known when its
     // list is submitted: [`submitted_prepare`].)
     let frame = PREPARE_ID.load(Relaxed) + 1;
+    // The generation starts anew where the render, motion-vector or picture
+    // size changed: the history of another size is not this frame's
+    // (ByBogdy/victory-bogdy v1.4 PR #109, from gamingwithhomie/larp
+    // 6b3e6c00 and ReVIctory PR #262).
+    let sizes = [
+        inputs.render_size,
+        [inputs.motion.description[2], inputs.motion.description[3]],
+        [screen.size.0, screen.size.1],
+    ];
+    static SIZES: Mutex<Option<[[u32; 2]; 3]>> = Mutex::new(None);
+    let resized = {
+        let mut last = SIZES.lock().unwrap_or_else(|e| e.into_inner());
+        let resized = last.is_some_and(|last| last != sizes);
+        *last = Some(sizes);
+        resized
+    };
+    if resized {
+        RESET.store(true, Relaxed);
+        tracing::info!(
+            ?sizes,
+            "FidelityFX frame generation: the render, motion-vector or picture size changed; the interpolation starts anew"
+        );
+    }
+    // The frame time FSR is given: the paced mean of the steps between the
+    // title's frames, so a long one is not shown as judder in the generated
+    // frames ([`pacing`]).
+    let frame_time_ms = pacing::frame_time(inputs.frame_time_ms);
     let v1 = ffi::Prepare {
         header: ffi::Header::new(ffi::PREPARE),
         frame,
@@ -862,7 +911,7 @@ pub fn prepare(list: &crate::external::Recording<'_>, inputs: &PrepareInputs) ->
         render_size: inputs.render_size,
         jitter: inputs.jitter,
         motion_scale: inputs.motion_scale,
-        frame_time_ms: inputs.frame_time_ms,
+        frame_time_ms,
         reset: inputs.reset,
         near: inputs.near,
         far: inputs.far,
@@ -873,8 +922,9 @@ pub fn prepare(list: &crate::external::Recording<'_>, inputs: &PrepareInputs) ->
     };
     // FSR 4's ML generation wants the title's camera, read from the velocity
     // pass while the title records its list (`camera::record`), so it is
-    // here if that pass ran before this upscale. Without a match the fixed
-    // camera stands in, exactly as before the pose was read.
+    // here if that pass ran before this upscale. Without a match the last good
+    // camera stands in for a few frames, then the fixed one does, exactly as
+    // before the pose was read.
     let pose = if ml_active() {
         let matched = camera::take_matching(inputs.render_size, inputs.jitter);
         static MISSING: Mutex<camera::MissingCameraWarning> = Mutex::new(camera::MissingCameraWarning {
@@ -897,7 +947,22 @@ pub fn prepare(list: &crate::external::Recording<'_>, inputs: &PrepareInputs) ->
                 "FidelityFX frame generation: the camera comes from the title's velocity pass"
             );
         }
-        camera::or_fixed(matched)
+        // A frame or a few without the pass (menus, loading) get the last
+        // good camera, so generation goes on without a reset; past those, the
+        // fixed one (ByBogdy/victory-bogdy v1.4's `BOGDY_FG_CAMERA_MISSES`).
+        let camera_key = camera::Key {
+            render: inputs.render_size,
+            vectors: [inputs.motion.description[2], inputs.motion.description[3]],
+            display: [screen.size.0, screen.size.1],
+        };
+        let sustained = camera::sustained(matched, camera_key);
+        if sustained.is_some() && matched.is_none() {
+            once!(
+                info,
+                "FidelityFX frame generation: the last good camera stands in for frames whose velocity pass gave none (VICTORY_FRAMEGEN_CAMERA_MISSES)"
+            );
+        }
+        camera::or_fixed(sustained)
     } else {
         camera::FIXED
     };
@@ -938,7 +1003,7 @@ pub fn prepare(list: &crate::external::Recording<'_>, inputs: &PrepareInputs) ->
             render = ?inputs.render_size,
             jitter = ?inputs.jitter,
             motion_scale = ?inputs.motion_scale,
-            frame_time_ms = inputs.frame_time_ms,
+            frame_time_ms,
             reset = inputs.reset,
             near = inputs.near,
             far = inputs.far,
@@ -1063,8 +1128,9 @@ fn debug_flags() -> u32 {
 
 /// HUD-less copies kept in turn: one per back buffer of the swap chain
 /// (`host::present::BUFFERS`), so the one a generation still reads is not
-/// written while that frame is in flight.
-const HUDLESS_SLOTS: usize = 3;
+/// written while that frame is in flight. The pool that hands them out keeps
+/// the presents in flight apart ([`pool`]).
+const HUDLESS_SLOTS: usize = pool::PRESENTS_IN_FLIGHT as usize;
 
 fn configuration(
     swap_chain: usize,
@@ -1177,11 +1243,12 @@ pub(crate) struct Swap {
     /// Generated frames given a HUD-less picture since the last rate.
     with_hudless: u32,
     /// The HUD-less picture as FFX takes it: the swap chain's buffers' size
-    /// and format, the title's picture where the presenter puts it. Two, one
-    /// a present in turn: on async compute FFX reads one while the next frame
-    /// fills the other.
+    /// and format, the title's picture where the presenter puts it. One per
+    /// back buffer, a present in turn ([`pool`]): on async compute FFX reads
+    /// one while the next frame fills another, and a late generated frame's
+    /// one is not written again over the presents it may still be read by.
     hudless_full: [Option<(ID3D12Resource, (u32, u32), DXGI_FORMAT)>; HUDLESS_SLOTS],
-    hudless_turn: usize,
+    hudless_pool: pool::Pool,
 }
 
 impl Swap {
@@ -1278,7 +1345,7 @@ impl Swap {
                 rate: None,
                 with_hudless: 0,
                 hudless_full: [None, None, None],
-                hudless_turn: 0,
+                hudless_pool: pool::Pool::new(HUDLESS_SLOTS),
             },
             swap_chain,
         ))
@@ -1695,17 +1762,18 @@ impl Swap {
         self.with_hudless = 0;
     }
 
-    /// This present's HUD-less picture: the copy taken on the title's list
-    /// before its UI composite ([`capture_hudless`]), if one was taken since
-    /// the last present and is of the picture's size, put where the picture
-    /// goes in the buffer (`at`, borderless; black around it as on the
-    /// buffer). Recorded on the presenter's `list`, which runs after the
-    /// title's lists and before the present; none (empty) otherwise.
+    /// This present (title frame `frame`) HUD-less picture: the copy taken on
+    /// the title's list before its UI composite ([`capture_hudless`]), if one
+    /// was taken since the last present and is of the picture's size, put
+    /// where the picture goes in the buffer (`at`, borderless; black around it
+    /// as on the buffer). Recorded on the presenter's `list`, which runs after
+    /// the title's lists and before the present; none (empty) otherwise.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn hudless(
         &mut self,
         host: &crate::host::Host,
         list: &crate::host::HostList,
+        frame: u64,
         picture: (u32, u32),
         at: Option<(u32, u32)>,
         buffer: (u32, u32),
@@ -1745,8 +1813,11 @@ impl Swap {
             };
             (title, size, D3D12_RESOURCE_STATE_COMMON)
         };
-        self.hudless_turn = (self.hudless_turn + 1) % HUDLESS_SLOTS;
-        let slot = &mut self.hudless_full[self.hudless_turn];
+        // A slot of the pool: one given to a present whose generated frame
+        // may be read still is not written again over it ([`pool`]).
+        let slot = self.hudless_pool.acquire(frame);
+        debug_assert!(slot < self.hudless_pool.len(), "a picture slot of the pool");
+        let slot = &mut self.hudless_full[slot];
         if slot.as_ref().is_none_or(|(_, s, f)| (*s, *f) != (buffer, format)) {
             *slot = texture(&host.device, buffer, format, Self::HUDLESS_STATE, true)
                 .map(|t| (t, buffer, format));
@@ -1840,10 +1911,11 @@ impl Swap {
     }
 }
 
-/// The HUD-less picture (`VICTORY_FRAMEGEN_HUDLESS`, on unless `0`; only
-/// with frame generation asked for): the title's picture as it is right
-/// before its UI composite, given to FFX with each generated frame so that
-/// the UI's pixels are kept out of interpolation.
+/// The HUD-less picture (`VICTORY_FRAMEGEN_HUDLESS`, only with frame
+/// generation asked for; on for NVIDIA DLSS frame generation, off for AMD's
+/// swap chain unless asked for): the title's picture as it is right before its
+/// UI composite, given to FFX with each generated frame so that the UI's
+/// pixels are kept out of interpolation.
 ///
 /// The title draws its HUD (Scaleform) into a target of its own, cleared
 /// each frame, then lays it over the finished picture with one triangle over
@@ -1859,16 +1931,34 @@ pub(crate) fn hudless_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let possible = asked() || API.get().is_some() || crate::dlss::fg_requested() || crate::dlss::fg_ready();
-        let on = possible && hudless_switch(std::env::var("VICTORY_FRAMEGEN_HUDLESS").ok().as_deref());
+        // DLSS frame generation takes the HUD-less picture itself; AMD's
+        // swap chain is given the composited back buffer instead, so the copy
+        // is off for it unless asked for (ByBogdy/victory-bogdy v1.4: "hudless
+        // stays off for FSR").
+        let dlss = crate::dlss::fg_requested() || crate::dlss::fg_ready();
+        let asked_value = std::env::var("VICTORY_FRAMEGEN_HUDLESS").ok();
+        let on = possible && hudless_default(dlss, asked_value.as_deref());
         if possible {
-            tracing::info!(on, "frame generation: the HUD-less picture before the title's UI composite (VICTORY_FRAMEGEN_HUDLESS)");
+            tracing::info!(
+                on,
+                dlss,
+                "frame generation: the HUD-less picture before the title's UI composite (VICTORY_FRAMEGEN_HUDLESS; off for AMD's swap chain unless asked for)"
+            );
         }
         on
     })
 }
 
-fn hudless_switch(value: Option<&str>) -> bool {
-    value.map(str::trim) != Some("0")
+/// Whether the HUD-less picture is taken: the switch's value when set (`0`:
+/// off, anything else: on), else on only for NVIDIA DLSS frame generation
+/// (with AMD's swap chain the runtime is given the composited back buffer,
+/// not our copy of the picture).
+fn hudless_default(dlss: bool, value: Option<&str>) -> bool {
+    match value.map(str::trim) {
+        Some("0") => false,
+        Some("") | None => dlss,
+        Some(_) => true,
+    }
 }
 
 /// A program of the title's UI composite.
@@ -2234,7 +2324,21 @@ mod tests {
             None
         );
         assert_eq!(ui_part_of("compute", &container("default_ps_tex")), None);
-        assert!(hudless_switch(None) && hudless_switch(Some("1")) && !hudless_switch(Some(" 0")));
+    }
+
+    /// The HUD-less picture is on for DLSS frame generation, off for AMD's
+    /// swap chain unless the switch asks for it (ByBogdy/victory-bogdy v1.4).
+    #[test]
+    fn the_hudless_picture_follows_its_switch_and_the_generator() {
+        // DLSS frame generation takes it itself.
+        assert!(hudless_default(true, None));
+        assert!(hudless_default(true, Some("1")));
+        assert!(!hudless_default(true, Some("0")));
+        // AMD's swap chain: the colour input is the composited back buffer.
+        assert!(!hudless_default(false, None));
+        assert!(!hudless_default(false, Some("")));
+        assert!(!hudless_default(false, Some(" 0 ")));
+        assert!(hudless_default(false, Some("1")));
     }
 
     /// The copy is taken only of a target that is the presented picture:
