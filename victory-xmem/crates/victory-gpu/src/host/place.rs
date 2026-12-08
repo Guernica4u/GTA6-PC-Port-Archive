@@ -713,6 +713,7 @@ impl HostList {
         if !from.in_place() {
             from.refresh(self, src as u64, len as u64);
         }
+        self.keep(&from.buffer);
         STATS[3].fetch_add(1, Ordering::Relaxed);
         let (ran, dirty) = self.since_wait();
         // SAFETY: an open list; live buffers, ranges inside them.

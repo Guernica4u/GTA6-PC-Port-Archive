@@ -649,7 +649,7 @@ VICTORY_FRAME_INTERVAL_MS=10
 | `VICTORY_SKIP_IMAGE_HEAP_CLEAR=0` | On by default (`run.sh`): passes `memory_allocator_skip_image_heap_clear` in `VKD3D_CONFIG` to skip redundant GPU `FillBuffer` zero-clears on `DENY_BUFFERS` texture pool heaps |
 | `VICTORY_DISABLE_DCC_STORES=0` | On by default (`run.sh`): sets Mesa's `radv_disable_dcc_stores=true` (GFX10–GFX11.5 / RDNA 2–3 only) so `STORAGE` images stay hardware L2-coherent on `tcc_rb_non_coherent` GPUs instead of forcing per-barrier L2 invalidations, while keeping DCC/HTILE active on non-`STORAGE` render and depth targets |
 | `VICTORY_TEXTURE_PREWARM_MB=<MB>` | Pre-warmed 64 MiB texture-pool VRAM blocks allocated during startup (defaults to `8192` MiB / 128 blocks on ≥16 GiB budgets, `0` disables) to avoid mid-gameplay `bo_create` / `vm_update_wait` stalls |
-| `VICTORY_IMAGE_FENCE=1` | Off by default (RADV handles `RADEON_FLAG_UM_IMAGE_WAIT` inline on `bo_create` when unified memory is active); set to `1` to force per-image host fence waits before descriptor publication |
+| `VICTORY_IMAGE_FENCE=<0\|1>` | Auto by default: always fences newly allocated committed buffers before shared descriptor publication, and fences committed textures unless RADV confirms inline `RADEON_FLAG_UM_IMAGE_WAIT` (large image chunks and dedicated VRAM images) via `VK_MEMORY_ALIAS_IMAGE_WAIT_BIT_RADV`; set `=1` to force full graphics-fence waits on all committed textures too, or `=0` to disable |
 | `VICTORY_PLACE_COMPUTE_COPY=0` | On by default: routes eligible placed-buffer copies through the compute copy shader instead of `CopyBufferRegion` to avoid transfer-queue / PFP synchronization overhead |
 | `VICTORY_BAKE_SOURCES_ONLY=0` | On by default: restricts placed-copy source tracking to active bake sources rather than scanning every placed resource |
 | `VICTORY_THIN_PRIORITY=<n>` | Optional Win32 thread priority override for `list::thin` background translation workers |
@@ -662,7 +662,6 @@ VICTORY_FRAME_INTERVAL_MS=10
 | `VICTORY_UNIFORM_GUEST_LOADS=1` | Off by default, experimental: uniform descriptor selection for guest loads proven uniform across a dispatch |
 | `VICTORY_CLUSTER_GUEST_LOADS=1` | Off by default, experimental: group up to eight consecutive guest loads proven on a common page |
 | `VICTORY_BAKE_SOURCES_ONLY=0` | On by default: prepare only named source textures for decoration bakes when the layout is recognized (`=0` forces the full broad texture pass before every bake) |
-| `VICTORY_IMAGE_FENCE=1` | Off by default under unified memory (where RADV waits on immediate VM PTE maps at allocation time); set `=1` to wait on the full graphics fence before publishing newly allocated textures to shared descriptor heaps |
 | `VICTORY_PLACE_COMPUTE_COPY=0` | On by default: run aligned non-overlapping placed buffer copies (up to 4 MiB) on a compute copy shader instead of `CopyBufferRegion` to avoid `TRANSFER_WRITE` CB/DB EOP flushes and intermediate copy buffers (`=0` uses `CopyBufferRegion`) |
 
 To compare raw SRV load reuse across branches, use `VICTORY_SHADER_OPT=319` for the default passes (which include

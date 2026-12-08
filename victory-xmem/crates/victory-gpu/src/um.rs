@@ -62,6 +62,7 @@ const ON_CARD: u32 = 0x0200_0000;
 const USAGE: u32 = 0x0100_0000;
 const REPLICA: u32 = 0x0080_0000;
 const NOACCESS: u32 = 0x0040_0000;
+const IMAGE_WAIT: u32 = 0x0020_0000;
 const STRIDE: usize = 2 << 30;
 const CHUNK: usize = 0xf000_0000;
 
@@ -253,6 +254,7 @@ struct Um {
     ram: u32,
     vram: Option<(u32, u64)>,
     anchor: u64,
+    image_vm_wait: bool,
     state: Mutex<State>,
 }
 
@@ -765,6 +767,7 @@ fn load() -> Option<Um> {
         ram,
         vram,
         anchor: 0,
+        image_vm_wait: false,
         state: Mutex::new(State {
             pools: Vec::new(),
             views: BTreeMap::new(),
@@ -807,6 +810,12 @@ fn load() -> Option<Um> {
         tracing::info!("unified memory: the driver does not take the title's address space");
         return None;
     }
+    um.image_vm_wait = um.probe_image_wait();
+    if !um.image_vm_wait {
+        tracing::warn!(
+            "unified memory: RADV lacks inline image VM waits (rebuild Mesa with ./setup.sh mesa); keeping host image publication fence active"
+        );
+    }
     if !lazy::probe(&um) || !lazy::probe_card(&um) {
         tracing::error!(
             "unified memory: the driver does not map title pages on demand (not the RADV that setup.sh builds, or RADV_VUM_KEEP is not set)"
@@ -817,6 +826,7 @@ fn load() -> Option<Um> {
         ram,
         vram = ?vram.map(|(kind, _)| kind),
         card_mb_for_title = vram.map_or(0, |(_, room)| room >> 20),
+        image_vm_wait = um.image_vm_wait,
         "unified memory: title graphics memory is the card driver's own, shown to the title where it asks"
     );
     Some(um)
@@ -827,8 +837,18 @@ fn get() -> Option<&'static Um> {
     UM.get_or_init(load).as_ref()
 }
 
+#[cfg(test)]
 pub(crate) fn active() -> bool {
     get().is_some()
+}
+
+/// Whether the loaded RADV confirmed (`VK_MEMORY_ALIAS_IMAGE_WAIT_BIT_RADV`)
+/// that it waits inline for immediate SDMA VM PTE updates on private GPU-only
+/// VRAM image heaps/chunks and dedicated application VRAM images. Older or
+/// un-rebuilt Mesa builds return `false`, keeping `image_fence` active for all
+/// committed textures.
+pub(crate) fn image_vm_wait() -> bool {
+    get().is_some_and(|u| u.image_vm_wait)
 }
 
 /// Whether any 64 KiB page in `[at, at + len)` is currently undergoing a
@@ -1185,6 +1205,26 @@ impl Um {
             address: std::ptr::null_mut(),
             size: 0,
             protection: NODE_TEST,
+        };
+        let info = MapInfo {
+            kind: MEMORY_MAP_INFO,
+            next: (&raw const alias).cast(),
+            flags: 0,
+            memory: self.anchor,
+            offset: 0,
+            size: 0,
+        };
+        let mut out = std::ptr::null_mut();
+        unsafe { (self.map2)(self.device, &info, &mut out) == 0 }
+    }
+
+    fn probe_image_wait(&self) -> bool {
+        let alias = AliasInfo {
+            kind: MEMORY_ALIAS_INFO_RADV,
+            next: std::ptr::null(),
+            address: std::ptr::null_mut(),
+            size: 0,
+            protection: IMAGE_WAIT,
         };
         let info = MapInfo {
             kind: MEMORY_MAP_INFO,

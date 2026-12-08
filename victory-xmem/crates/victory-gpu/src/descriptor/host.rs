@@ -3492,10 +3492,11 @@ impl HostHeap {
         handle: u64,
     ) {
         let (heap, key) = (std::ptr::from_ref(self) as usize, record_key(handle));
+        let after = job.begun_before();
         let asked = crate::host::now_ms();
         job.then(move || {
             let flip = Flip {
-                after: 0,
+                after,
                 heap,
                 index,
                 handle,
@@ -3519,11 +3520,12 @@ impl HostHeap {
             return;
         }
         let (heap, key) = (std::ptr::from_ref(self) as usize, record_key(handle));
+        let after = job.begun_before();
         let late = Some(crate::frame::current());
         let asked = crate::host::now_ms();
         job.then(move || {
             let flip = Flip {
-                after: 0,
+                after,
                 heap,
                 index,
                 handle,
@@ -4173,6 +4175,7 @@ impl HostHeap {
                 },
             },
         };
+        crate::host::image_fence::before(resource);
         unsafe {
             host()
                 .unwrap()
@@ -4204,6 +4207,7 @@ impl HostHeap {
                 },
             },
         };
+        crate::host::image_fence::before(buffer);
         // SAFETY: a slot of our heap and a live buffer covering the range.
         unsafe {
             host.device
@@ -4244,6 +4248,7 @@ impl HostHeap {
                 },
             },
         };
+        crate::host::image_fence::before(buffer);
         // SAFETY: a slot of our heap and a live buffer covering the range.
         unsafe {
             host.device.CreateUnorderedAccessView(
@@ -5290,6 +5295,7 @@ fn buffer_srv(
     mut desc: D3D12_SHADER_RESOURCE_VIEW_DESC,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
     twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
+    shared: bool,
 ) -> Option<Kept> {
     if let Some(kept) = mirrored_srv(address, desc, at, twin) {
         return Some(kept);
@@ -5390,6 +5396,9 @@ fn buffer_srv(
     if !shadow.in_place() {
         crate::records::apart(address, len, desc.Format.0 as u32, false);
     }
+    if shared {
+        crate::host::image_fence::before(&shadow.buffer);
+    }
     // SAFETY: a live buffer and a slot of our heap.
     unsafe {
         host.device
@@ -5419,6 +5428,7 @@ fn buffer_uav(
     mut desc: D3D12_UNORDERED_ACCESS_VIEW_DESC,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
     twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
+    shared: bool,
 ) -> Option<Kept> {
     if let Some(kept) = mirrored_uav(address, desc, at, twin) {
         return Some(kept);
@@ -5525,6 +5535,9 @@ fn buffer_uav(
     let host = host()?;
     if !shadow.in_place() {
         crate::records::apart(address, len, desc.Format.0 as u32, true);
+    }
+    if shared {
+        crate::host::image_fence::before(&shadow.buffer);
     }
     // SAFETY: a live buffer and a slot of our heap.
     unsafe {
@@ -5844,8 +5857,12 @@ fn constant_twinned(
     size: u32,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
     twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
+    shared: bool,
 ) -> bool {
     let Some(host) = host() else { return false };
+    if shared {
+        crate::host::image_fence::before(buffer);
+    }
     // SAFETY: a live buffer.
     let (base, width) = unsafe { (buffer.GetGPUVirtualAddress(), buffer.GetDesc().Width) };
     let Some(offset) = gpu
@@ -5909,7 +5926,7 @@ fn make_descriptor(
             // Renderer port 5: shaders read constant buffers as raw bytes
             // through the twin; a constant buffer view there would be read
             // raw, with no end on AMD.
-            return constant_twinned(&shadow.buffer, gpu, size, at, twin)
+            return constant_twinned(&shadow.buffer, gpu, size, at, twin, shared)
                 .then(|| Some(shadow.buffer.clone()));
             // SAFETY: slots of our heap; the range lies in the host copy.
         }
@@ -6073,7 +6090,7 @@ fn make_descriptor(
             } else if let (Some((data, len)), Some(desc)) =
                 (crate::resource::buffer_bytes(resource), desc)
             {
-                buffer_srv(data as u64, len, srv_desc(desc), at, twin)
+                buffer_srv(data as u64, len, srv_desc(desc), at, twin, shared)
             } else {
                 None
             }
@@ -6083,7 +6100,7 @@ fn make_descriptor(
             let Some(copy) = crate::resource::host_copy(resource) else {
                 return match (crate::resource::buffer_bytes(resource), desc) {
                     (Some((data, len)), Some(desc)) => {
-                        buffer_uav(data as u64, len, uav_desc(desc), at, twin)
+                        buffer_uav(data as u64, len, uav_desc(desc), at, twin, shared)
                     }
                     _ => None,
                 };
@@ -6208,9 +6225,9 @@ fn make_descriptor(
                 return None;
             }
             if *unordered {
-                buffer_uav(address, len, uav_desc(words), at, twin)
+                buffer_uav(address, len, uav_desc(words), at, twin, shared)
             } else {
-                buffer_srv(address, len, srv_desc(words), at, twin)
+                buffer_srv(address, len, srv_desc(words), at, twin, shared)
             }
         }
     }

@@ -1653,9 +1653,14 @@ pub(crate) fn register(resource: usize, start: u64, len: u64) {
     );
 }
 
-/// The title released it; lists that still hold its copy keep it alive.
+/// The title released it; retire any host copy asynchronously so in-flight
+/// submissions cannot lose a buffer mid-flight.
 pub(crate) fn unregister(resource: usize, start: u64) {
-    buffers().remove(&(start, resource));
+    if let Some(entry) = buffers().remove(&(start, resource))
+        && let Some(shadow) = entry.shadow
+    {
+        crate::host::retire(shadow);
+    }
 }
 
 /// The title buffer holding `address`, as (start, length), without making
@@ -2147,6 +2152,31 @@ mod window_tests {
             assert!(start <= address && start + len >= end);
             assert!(start % g == 0 && len % g == 0);
         }
+    }
+
+    #[test]
+    fn unregister_retires_buffer_shadow_instead_of_dropping_immediately() {
+        use super::{Arc, Entry, Shadow, buffers, host, unregister};
+        let Some(h) = host() else { return };
+        let (buffer, data) = h.shared_buffer(4096).expect("shared buffer");
+        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+        let start = 0x7_0000_1000_0000u64;
+        let resource = 0xdead_beef_usize;
+        let shadow = Arc::new(Shadow::new(buffer, data, gpu, start, 4096));
+        let weak = Arc::downgrade(&shadow);
+        buffers().insert(
+            (start, resource),
+            Entry {
+                end: start + 4096,
+                shadow: Some(shadow),
+            },
+        );
+        unregister(resource, start);
+        assert_eq!(
+            weak.strong_count(),
+            1,
+            "unregistered buffer shadow must stay alive in host::retire until buried"
+        );
     }
 }
 
