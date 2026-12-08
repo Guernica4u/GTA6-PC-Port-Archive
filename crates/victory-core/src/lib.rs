@@ -2,6 +2,7 @@
 //!
 //! * [`config`]: where the user's files live (never inside the repository).
 //! * [`bindings`]: the player's keyboard and mouse bindings (`bindings.txt`).
+//! * [`host_os`]: Windows, or the Wine/Proton host the layer runs on.
 //! * [`policy`]: the runtime half of rule #1, refusing to write
 //!   game-derived data into the source tree.
 //! * [`logging`]: one tracing setup for all binaries.
@@ -9,6 +10,7 @@
 
 pub mod bindings;
 pub mod config;
+pub mod host_os;
 pub mod last_words;
 pub mod logging;
 pub mod policy;

@@ -297,6 +297,9 @@ pub(crate) struct Stats {
     pub(crate) size: (u32, u32),
     pub(crate) gpu_name: String,
     pub(crate) cpu_name: String,
+    /// The Wine/Proton host (empty on Windows: no HUD row), from
+    /// [`victory_core::host_os`].
+    pub(crate) host_os: String,
     pub(crate) cpu_pct: f32,
     /// The game process's own share of the processor (percent).
     pub(crate) cpu_game_pct: f32,
@@ -1014,6 +1017,7 @@ fn hud_identity(ui: &mut egui::Ui, stats: &Stats) {
         crate::console::current().mode(),
         &stats.gpu_name,
         &stats.cpu_name,
+        &stats.host_os,
     ) {
         if !line.is_empty() {
             ui.label(RichText::new(line).size(10.0).monospace().color(DIM));
@@ -1030,6 +1034,7 @@ fn hud_identity_shadowed(ui: &mut egui::Ui, stats: &Stats, shadow_a: f32) {
         crate::console::current().mode(),
         &stats.gpu_name,
         &stats.cpu_name,
+        &stats.host_os,
     ) {
         if !line.is_empty() {
             let (r, _) = ui.allocate_exact_size(vec2(246.0, 13.0), Sense::hover());

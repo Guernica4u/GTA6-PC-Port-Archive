@@ -1,7 +1,8 @@
 //! `victory zip-logs`: one `.zip` a user can attach to a bug report, holding
 //! their recent logs, overlay & launcher settings, the configured
 //! `victory.toml`, the title's crash log and a short system summary, with
-//! their Windows user name and user paths replaced by `<user>`.
+//! their Windows user name and user paths (and, under Wine/Proton, the host
+//! user's Linux home) replaced by `<user>`.
 //!
 //! Ported from gamingwithhomie/larp `6ad6d87` (`apps/larp/src/ziplogs.rs`,
 //! GPL-3.0-or-later): the same `Store`-method ZIP writer and the same user
@@ -121,9 +122,16 @@ fn replace_ci(text: &str, from: &str, to: &str) -> String {
 
 /// `text` with the Windows user name and computer name (and the user's folder
 /// path, which is that name with a prefix) replaced by `<user>` and
-/// `<computer>`. Everything else, including other people's paths, is left as
+/// `<computer>`, and under Wine the host user's home in the Linux paths the
+/// host shows (`/home/<user>`, `Z:\home\<user>`, a Wine drive letter mapped
+/// to `/home`). Everything else, including other people's paths, is left as
 /// it is.
-fn sanitize(text: &str, user: Option<&str>, computer: Option<&str>) -> String {
+fn sanitize(
+    text: &str,
+    user: Option<&str>,
+    computer: Option<&str>,
+    host_user: Option<&str>,
+) -> String {
     let mut out = text.to_owned();
     if let Some(user) = user.map(str::trim).filter(|u| u.len() >= 2) {
         if user.len() >= 3 {
@@ -137,6 +145,41 @@ fn sanitize(text: &str, user: Option<&str>, computer: Option<&str>) -> String {
     if let Some(computer) = computer.map(str::trim).filter(|c| c.len() >= 3) {
         out = replace_ci(&out, computer, "<computer>");
     }
+    if let Some(host) = host_user.map(str::trim).filter(|u| !u.is_empty()) {
+        out = redact_home(&out, host);
+    }
+    out
+}
+
+/// `user` replaced by `<user>` where it is a whole path component after
+/// `/home/`, `\home\` or a Wine drive letter (`S:\`, `s:/`), followed by a
+/// separator, a quote, white space or the end: `al` leaves `/home/alice`.
+/// (iceboerg00/larp-amd #561.)
+fn redact_home(text: &str, user: &str) -> String {
+    if user.len() < 2 {
+        return text.to_owned();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find(user) {
+        let (before, after) = (&rest[..at], &rest[at + user.len()..]);
+        let lead = before.ends_with("/home/")
+            || before.ends_with("\\home\\")
+            || before.len() >= 3 && {
+                let b = before.as_bytes();
+                b[b.len() - 3].is_ascii_alphabetic()
+                    && b[b.len() - 2] == b':'
+                    && matches!(b[b.len() - 1], b'\\' | b'/')
+            };
+        let tail = after
+            .chars()
+            .next()
+            .is_none_or(|c| matches!(c, '/' | '\\' | '"' | '\'') || c.is_whitespace());
+        out.push_str(before);
+        out.push_str(if lead && tail { "<user>" } else { user });
+        rest = after;
+    }
+    out.push_str(rest);
     out
 }
 
@@ -233,14 +276,22 @@ fn dump_names(temp: &Path) -> Vec<String> {
 }
 
 /// The short system summary at the top of the bundle; `env` is the process's
-/// environment so that the function stays testable.
+/// environment so that the function stays testable, and `host_os` /
+/// `gpu_driver` the Wine/Proton host the run was under (`Windows` and `None`
+/// on Windows), as [`victory_core::host_os`] names it.
 fn system_summary(
     env: impl Fn(&str) -> Option<String>,
+    host_os: &str,
+    gpu_driver: Option<&str>,
     entries: &[String],
     dumps: &[String],
 ) -> String {
     let mut out = String::new();
     out.push_str(&format!("victory        : {}\n", env!("CARGO_PKG_VERSION")));
+    out.push_str(&format!("host os        : {host_os}\n"));
+    if let Some(driver) = gpu_driver {
+        out.push_str(&format!("gpu driver     : {driver}\n"));
+    }
     out.push_str(&format!(
         "host           : {} {}\n",
         std::env::consts::OS,
@@ -277,11 +328,13 @@ pub fn run(out: Option<PathBuf>) -> Result<()> {
     let home = home()?;
     let user = std::env::var("USERNAME").ok();
     let computer = std::env::var("COMPUTERNAME").ok();
+    // (Under Wine the host's own user shows in the Linux paths of its logs.)
+    let host_user = std::env::var("USER").ok().or_else(|| std::env::var("LOGNAME").ok());
     let config = victory_core::Config::load().ok();
     let data = config
         .as_ref()
         .map_or_else(|| home.join("data"), |c| c.data_dir.clone());
-    let clean = |text: &str| sanitize(text, user.as_deref(), computer.as_deref());
+    let clean = |text: &str| sanitize(text, user.as_deref(), computer.as_deref(), host_user.as_deref());
 
     let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
     for (n, path) in log_files(&home).into_iter().enumerate() {
@@ -319,7 +372,9 @@ pub fn run(out: Option<PathBuf>) -> Result<()> {
     let mut names = vec!["system.txt".to_owned()];
     names.extend(entries.iter().map(|(name, _)| name.clone()));
     let env = |name: &str| std::env::var(name).ok();
-    let summary = system_summary(env, &names, &dumps);
+    let host_os = victory_core::host_os::summary();
+    let gpu_driver = victory_core::host_os::gpu_driver();
+    let summary = system_summary(env, &host_os, gpu_driver.as_deref(), &names, &dumps);
     entries.insert(0, ("system.txt".to_owned(), clean(&summary).into_bytes()));
 
     let out_dir = out.unwrap_or_else(|| home.join("logs"));
@@ -338,7 +393,7 @@ pub fn run(out: Option<PathBuf>) -> Result<()> {
     }
     let kb = fs::metadata(&path).map_or(0, |m| m.len()).div_ceil(1024);
     println!(
-        "Logs zipped ({kb} KB, Windows user name and user paths stripped): {}",
+        "Logs zipped ({kb} KB, Windows user name and user paths, and the Wine host's home, stripped): {}",
         path.display()
     );
     Ok(())
@@ -399,28 +454,50 @@ mod tests {
     fn the_username_and_computer_are_stripped_from_paths_and_text() {
         let user = Some("menski");
         assert_eq!(
-            sanitize(r"loading C:\Users\menski\AppData\Local\revictory\overlay.txt", user, None),
+            sanitize(r"loading C:\Users\menski\AppData\Local\revictory\overlay.txt", user, None, None),
             r"loading C:\Users\<user>\AppData\Local\revictory\overlay.txt"
         );
         // (the same path in any case or with forward slashes)
         assert_eq!(
-            sanitize("open c:/users/MENSKI/save and C:\\Users\\Menski\\x", user, None),
+            sanitize("open c:/users/MENSKI/save and C:\\Users\\Menski\\x", user, None, None),
             "open c:/users/<user>/save and C:\\Users\\<user>\\x"
         );
         // (elsewhere in free text too)
-        assert_eq!(sanitize("hello menski", user, None), "hello <user>");
+        assert_eq!(sanitize("hello menski", user, None, None), "hello <user>");
         // (a two-character name is still stripped where it is the user folder)
         assert_eq!(
-            sanitize(r"D:\Users\ab\data", Some("ab"), None),
+            sanitize(r"D:\Users\ab\data", Some("ab"), None, None),
             r"D:\Users\<user>\data"
         );
         // (the computer name as well)
         assert_eq!(
-            sanitize(r"\\DESKTOP-1A2B3C\share", None, Some("DESKTOP-1A2B3C")),
+            sanitize(r"\\DESKTOP-1A2B3C\share", None, Some("DESKTOP-1A2B3C"), None),
             r"\\<computer>\share"
         );
         // (nothing to strip: unchanged)
-        assert_eq!(sanitize("no names here", None, None), "no names here");
+        assert_eq!(sanitize("no names here", None, None, None), "no names here");
+    }
+
+    /// Under Wine the host's home shows in Linux paths
+    /// (iceboerg00/larp-amd #561).
+    #[test]
+    fn a_linux_home_is_redacted_in_both_slash_forms() {
+        let line = r"cache Z:\home\alice\ReVIctory\cache and /home/alice/ReVIctory/bin";
+        assert_eq!(
+            redact_home(line, "alice"),
+            r"cache Z:\home\<user>\ReVIctory\cache and /home/<user>/ReVIctory/bin"
+        );
+        assert_eq!(redact_home("/home/al/x", "a"), "/home/al/x", "too short a name is left");
+        assert_eq!(
+            redact_home(r"file=S:\alice\ReVIctory\bin\x.dxil", "alice"),
+            r"file=S:\<user>\ReVIctory\bin\x.dxil"
+        );
+        assert_eq!(redact_home("/home/alice/x", "al"), "/home/alice/x", "a longer name is not cut");
+        assert_eq!(
+            redact_home(r"s:/alice and S:\alice", "alice"),
+            r"s:/<user> and S:\<user>"
+        );
+        assert_eq!(redact_home("alice wrote /home/alice", "alice"), "alice wrote /home/<user>");
     }
 
     #[test]
@@ -441,8 +518,16 @@ mod tests {
             "PROCESSOR_IDENTIFIER" => Some("AMD64 Family 26 Model 0 Stepping 0, AuthenticAMD".to_owned()),
             _ => None,
         };
-        let summary = system_summary(env, &["system.txt".to_owned(), "logs/play-1.log".to_owned()], &["victory-1-2-crash.dmp".to_owned()]);
+        let summary = system_summary(
+            env,
+            "Linux 6.12.1, wayland, Wine 11.0",
+            Some("NVIDIA 620.85.02"),
+            &["system.txt".to_owned(), "logs/play-1.log".to_owned()],
+            &["victory-1-2-crash.dmp".to_owned()],
+        );
         assert!(summary.contains(&format!("victory        : {}", env!("CARGO_PKG_VERSION"))));
+        assert!(summary.contains("host os        : Linux 6.12.1, wayland, Wine 11.0"));
+        assert!(summary.contains("gpu driver     : NVIDIA 620.85.02"));
         assert!(summary.contains("processors     : 24"));
         assert!(summary.contains("  logs/play-1.log"));
         assert!(summary.contains("not in this zip"));

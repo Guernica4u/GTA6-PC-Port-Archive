@@ -31,11 +31,18 @@ pub(crate) const VERSION: &str = env!("VICTORY_VERSION");
 pub(crate) const BUILD: &str = env!("VICTORY_BUILD");
 
 /// The F3 HUD's identity labels: the build and the console the title runs as,
-/// then the card and the CPU. A part that is unknown is left out, and a line
-/// with nothing left is empty. Short enough for the HUD's width (the build
-/// line is `v0.6.0 (68-g985d218a) · Series X`). Pure: the strings, not the
-/// HUD.
-pub(crate) fn identity_lines(version: &str, build: &str, console: &str, card: &str, cpu: &str) -> [String; 3] {
+/// then the card, the CPU and (under Wine/Proton; nothing on Windows) the
+/// host. A part that is unknown is left out, and a line with nothing left is
+/// empty. Short enough for the HUD's width (the build line is
+/// `v0.6.0 (68-g985d218a) · Series X`). Pure: the strings, not the HUD.
+pub(crate) fn identity_lines(
+    version: &str,
+    build: &str,
+    console: &str,
+    card: &str,
+    cpu: &str,
+    host: &str,
+) -> [String; 4] {
     let mut title = if version.trim().is_empty() { "ReVIctory".to_owned() } else { format!("v{}", version.trim()) };
     if !build.trim().is_empty() {
         title.push_str(&format!(" ({})", build.trim()));
@@ -47,7 +54,13 @@ pub(crate) fn identity_lines(version: &str, build: &str, console: &str, card: &s
         let name = name.trim();
         if name.is_empty() { String::new() } else { format!("{label}  {name}") }
     };
-    [title, hardware("GPU", card), hardware("CPU", cpu)]
+    [title, hardware("GPU", card), hardware("CPU", cpu), hardware("host", host)]
+}
+
+/// The Wine/Proton host row's value ([`victory_core::host_os`]): empty on
+/// Windows, where the HUD shows no host row (as upstream).
+fn host_line() -> String {
+    victory_core::host_os::panel_line().unwrap_or_default()
 }
 
 /// Asks the title to shut down as its own window's close menu does: a
@@ -677,6 +690,7 @@ impl Panel {
         s.size = self.last_size;
         s.gpu_name = gpu_name;
         s.cpu_name = cpu_name().to_owned();
+        s.host_os = host_line();
         s.cpu_pct = self.cpu.total_pct;
         s.cpu_game_pct = self.cpu.proc_pct;
         s.cores_pct.clone_from(&self.cpu.cores_pct);
@@ -1108,17 +1122,32 @@ mod tests {
         assert_eq!(busy_pct((500, 1_000), (400, 1_100)), 100.0);
     }
 
-    /// The F3 HUD's identity: version, build, console, card and CPU, in the
-    /// order the panel shows them.
+    /// The F3 HUD's identity: version, build, console, card, CPU and (under
+    /// Wine/Proton) the host, in the order the panel shows them.
     #[test]
     fn the_f3_identity_names_the_build_the_console_and_the_hardware() {
         assert!(!VERSION.is_empty(), "the product's version");
         assert_eq!(
-            identity_lines("0.6.0", "68-g985d218a", "Series X", "AMD Radeon RX 9070 XT", "AMD Ryzen 7 9800X3D"),
+            identity_lines("0.6.0", "68-g985d218a", "Series X", "AMD Radeon RX 9070 XT", "AMD Ryzen 7 9800X3D", ""),
             [
                 "v0.6.0 (68-g985d218a) · Series X".to_owned(),
                 "GPU  AMD Radeon RX 9070 XT".to_owned(),
                 "CPU  AMD Ryzen 7 9800X3D".to_owned(),
+                String::new(),
+            ]
+        );
+    }
+
+    /// Under Wine/Proton the host is a fourth row; on Windows no row is drawn.
+    #[test]
+    fn under_wine_the_host_is_a_fourth_row() {
+        assert_eq!(
+            identity_lines("0.6.0", "", "Series X", "RX 9070 XT", "Ryzen 7 9800X3D", "Linux 6.12.1 · Proton 10.0"),
+            [
+                "v0.6.0 · Series X".to_owned(),
+                "GPU  RX 9070 XT".to_owned(),
+                "CPU  Ryzen 7 9800X3D".to_owned(),
+                "host  Linux 6.12.1 · Proton 10.0".to_owned(),
             ]
         );
     }
@@ -1127,10 +1156,13 @@ mod tests {
     /// label or a doubled separator.
     #[test]
     fn unknown_identity_parts_are_left_out() {
-        assert_eq!(identity_lines("", "", "", "", ""), ["ReVIctory".to_owned(), String::new(), String::new()]);
         assert_eq!(
-            identity_lines("0.6.0", "", "Series S", "RX 9070 XT", ""),
-            ["v0.6.0 · Series S".to_owned(), "GPU  RX 9070 XT".to_owned(), String::new()]
+            identity_lines("", "", "", "", "", ""),
+            ["ReVIctory".to_owned(), String::new(), String::new(), String::new()]
+        );
+        assert_eq!(
+            identity_lines("0.6.0", "", "Series S", "RX 9070 XT", "", ""),
+            ["v0.6.0 · Series S".to_owned(), "GPU  RX 9070 XT".to_owned(), String::new(), String::new()]
         );
     }
 
