@@ -2790,10 +2790,25 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
                 {
                     if tb.scopes.access_before & groups::access::UNORDERED_ACCESS != 0
                         && tb.scopes.access_after & (groups::access::WRITES | groups::access::TARGET_WRITES) == 0
-                        && (tb.scopes.access_after & groups::access::SHADER_RESOURCE != 0
+                        && (tb.scopes.access_after
+                            & (groups::access::SHADER_RESOURCE | groups::access::COPY_SOURCE)
+                            != 0
                             || is_read_layout(tb.layout_after))
                     {
-                        let prev = ensure_state_from(list, tb.resource, SHADER_READ);
+                        let want_copy = tb.scopes.access_after & groups::access::COPY_SOURCE != 0;
+                        let want_srv = tb.scopes.access_after & groups::access::SHADER_RESOURCE != 0
+                            || is_read_layout(tb.layout_after);
+                        let desired = match (want_srv, want_copy) {
+                            (true, true) => SHADER_READ | COPY_SOURCE,
+                            (false, true) => COPY_SOURCE,
+                            _ => SHADER_READ,
+                        };
+                        let target_state = if crate::host::legal_for(copy.flags(), desired) == desired {
+                            desired
+                        } else {
+                            SHADER_READ
+                        };
+                        let prev = ensure_state_from(list, tb.resource, target_state);
                         if split_uav
                             && prev == Some(UNORDERED_ACCESS)
                             && texture_kind(tb.resource) == groups::Texture::Plain
@@ -2803,7 +2818,14 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
                             && tb.scopes.access_before
                                 & (groups::access::TARGET_WRITES | groups::access::COPY_DEST | groups::access::STREAM_OUTPUT)
                                 == 0
-                            && tb.scopes.access_after == groups::access::SHADER_RESOURCE
+                            && tb.scopes.access_after != 0
+                            && tb.scopes.access_after
+                                & !(groups::access::SHADER_RESOURCE | groups::access::COPY_SOURCE)
+                                == 0
+                            && (tb.scopes.access_after & groups::access::SHADER_RESOURCE == 0
+                                || (target_state & SHADER_READ) == SHADER_READ)
+                            && (tb.scopes.access_after & groups::access::COPY_SOURCE == 0
+                                || (target_state & COPY_SOURCE) != 0)
                         {
                             let edited = split_items.get_or_insert_with(|| raw.to_vec());
                             if let groups::Item::Texture(dst) = &mut edited[i] {
@@ -2815,7 +2837,31 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
                             || is_uav_layout(tb.layout_after))
                         && copy.flags() & 0x4 != 0
                     {
-                        ensure_state(list, tb.resource, UNORDERED_ACCESS);
+                        let prev = ensure_state_from(list, tb.resource, UNORDERED_ACCESS);
+                        if split_uav
+                            && let Some(prev_state) = prev
+                            && prev_state != UNORDERED_ACCESS
+                            && texture_kind(tb.resource) == groups::Texture::Plain
+                            && tb.scopes.sync_before != groups::sync::NONE
+                            && (tb.scopes.sync_before | tb.scopes.sync_after) & groups::sync::SPLIT == 0
+                            && tb.scopes.access_before != groups::access::COMMON
+                            && tb.scopes.access_before
+                                & (groups::access::NO_ACCESS | groups::access::WRITES | groups::access::TARGET_WRITES)
+                                == 0
+                            && tb.scopes.access_before
+                                & !(groups::access::SHADER_RESOURCE | groups::access::COPY_SOURCE)
+                                == 0
+                            && (tb.scopes.access_before & groups::access::SHADER_RESOURCE == 0
+                                || (prev_state & SHADER_READ) == SHADER_READ)
+                            && (tb.scopes.access_before & groups::access::COPY_SOURCE == 0
+                                || (prev_state & COPY_SOURCE) != 0)
+                            && tb.scopes.access_after == groups::access::UNORDERED_ACCESS
+                        {
+                            let edited = split_items.get_or_insert_with(|| raw.to_vec());
+                            if let groups::Item::Texture(dst) = &mut edited[i] {
+                                dst.scopes = groups::strip_uav_after(dst.scopes);
+                            }
+                        }
                     }
                 }
                 if split_depth

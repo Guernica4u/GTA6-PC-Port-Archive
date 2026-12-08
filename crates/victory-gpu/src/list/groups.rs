@@ -792,6 +792,22 @@ pub(crate) fn strip_uav_write(mut s: Scopes) -> Scopes {
     s
 }
 
+/// Strips `UNORDERED_ACCESS` from a texture barrier's `after` scopes after
+/// `ensure_state_from` has emitted a legacy read-to-`UNORDERED_ACCESS`
+/// transition on the plain host texture. Uses `(sync::NONE, access::NO_ACCESS)`
+/// when nothing remains so `side()` does not treat `COMMON` (`0`) as an
+/// all-access global barrier.
+pub(crate) fn strip_uav_after(mut s: Scopes) -> Scopes {
+    let rest = s.access_after & !access::UNORDERED_ACCESS;
+    if rest == 0 {
+        s.sync_after = sync::NONE;
+        s.access_after = access::NO_ACCESS;
+    } else {
+        s.access_after = rest;
+    }
+    s
+}
+
 /// One side of a barrier: no access, every access, or these accesses of a
 /// buffer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1922,6 +1938,47 @@ mod gpu {
         });
         assert_eq!(mixed.sync_before, sync::COMPUTE_SHADING | sync::RENDER_TARGET);
         assert_eq!(mixed.access_before, access::RENDER_TARGET);
+        assert!(valid(mixed).is_some());
+    }
+
+    #[test]
+    fn strip_uav_after_clears_single_or_combined_access() {
+        let srv_to_uav = TextureBarrier {
+            scopes: Scopes {
+                sync_before: sync::ALL_SHADING,
+                sync_after: sync::COMPUTE_SHADING,
+                access_before: access::SHADER_RESOURCE,
+                access_after: access::UNORDERED_ACCESS,
+            },
+            layout_before: 0,
+            layout_after: 0,
+            resource: 1 as This,
+            subresources: [0; 6],
+            flags: 0,
+        };
+        // Unstripped SRV -> UAV texture barrier produces a global barrier.
+        assert!(matches!(
+            plan_with_info(&[Item::Texture(srv_to_uav)], true, true, |_| Texture::Plain),
+            (Plan::Global(_), false)
+        ));
+        // After stripping UAV on the after side, it becomes Plan::Nothing.
+        let mut stripped_tb = srv_to_uav;
+        stripped_tb.scopes = strip_uav_after(stripped_tb.scopes);
+        assert_eq!(stripped_tb.scopes.sync_after, sync::NONE);
+        assert_eq!(stripped_tb.scopes.access_after, access::NO_ACCESS);
+        assert_eq!(
+            plan_with_info(&[Item::Texture(stripped_tb)], true, true, |_| Texture::Plain),
+            (Plan::Nothing, false)
+        );
+        // Combined after-access preserves non-UAV bits.
+        let mixed = strip_uav_after(Scopes {
+            sync_before: sync::ALL_SHADING,
+            sync_after: sync::ALL_SHADING,
+            access_before: access::SHADER_RESOURCE,
+            access_after: access::UNORDERED_ACCESS | access::SHADER_RESOURCE,
+        });
+        assert_eq!(mixed.sync_after, sync::ALL_SHADING);
+        assert_eq!(mixed.access_after, access::SHADER_RESOURCE);
         assert!(valid(mixed).is_some());
     }
 }

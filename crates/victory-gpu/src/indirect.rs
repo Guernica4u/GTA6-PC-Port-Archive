@@ -698,7 +698,7 @@ fn record_clamp_rec(
             s.SetComputeRootShaderResourceView(2, count_gpu);
             s.SetComputeRootUnorderedAccessView(3, dst_gpu);
             s.SetComputeRootUnorderedAccessView(4, budget);
-            rec.Dispatch(records.div_ceil(64), 1, 1);
+            rec.list_for_compute().Dispatch(records.div_ceil(64), 1, 1);
         }
         // Only `dst` is read before the next clamp pass (which starts with a UAV
         // barrier for `budget`): transitioning `dst` to `INDIRECT_ARGUMENT`

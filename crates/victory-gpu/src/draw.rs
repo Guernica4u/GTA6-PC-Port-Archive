@@ -4776,7 +4776,7 @@ impl State {
         if crate::flashrec::recording()
             && let Some(name) = p.stages.iter().find_map(|s| crate::flashrec::culls(s.shader.hash.as_str()))
         {
-            crate::flashrec::in_list(list.list.as_raw() as usize, || self.culling_text(name, [x, y, z]));
+            crate::flashrec::in_list(list.list.raw(), || self.culling_text(name, [x, y, z]));
             self.culling_watched(list, name);
             if name == "tree" {
                 self.inspect_tree_hzb(list);
@@ -4817,7 +4817,7 @@ impl State {
         #[cfg(feature = "diagnostics")]
         let rt = self.rt_begin(list, p);
         // SAFETY: an open list with everything set.
-        unsafe { list.list.Dispatch(x, y, z) };
+        unsafe { list.list.list_for_compute().Dispatch(x, y, z) };
         #[cfg(feature = "diagnostics")]
         list.rt_end(rt);
         self.buffers_written();
@@ -5651,7 +5651,7 @@ impl State {
                 Some(DropReason::Other)
             } else if !self.prepare_with(list, p, false, true) {
                 Some(DropReason::Prepare)
-            } else if let Some(l6) = list.list.list6() {
+            } else if let Some(l6) = list.list.list6(p.any_stores) {
                 #[cfg(feature = "diagnostics")]
                 list.note_op(|| self.op_text(format!("mesh {x}"), false));
                 self.mesh_scissor(list, true);
@@ -5745,7 +5745,7 @@ impl State {
         unsafe { list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
         bring(D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         let image = crate::flashrec::Image { what: "pyramid", back, levels: vec![footprint] };
-        crate::flashrec::image(list.list.as_raw() as usize, image);
+        crate::flashrec::image(list.list.raw(), image);
     }
 
     /// For the frame recording: copies out the pyramid's levels behind the
@@ -5806,7 +5806,7 @@ impl State {
         }
         bring(before);
         let image = crate::flashrec::Image { what: "level", back, levels: footprints };
-        crate::flashrec::image(list.list.as_raw() as usize, image);
+        crate::flashrec::image(list.list.raw(), image);
     }
 
     /// For the frame recording: inspects the real `55679a0547649d0b` (`cull tree`)
@@ -5822,7 +5822,7 @@ impl State {
         if *t0 == 0 || *t1 == 0 {
             return;
         }
-        let key = list.list.as_raw() as usize;
+        let key = list.list.raw();
         let read_u32 = |addr: u64| -> Option<u32> {
             let mut b = [0u8; 4];
             crate::host::read_into(addr as *const u8, &mut b).then(|| u32::from_le_bytes(b))
@@ -5949,7 +5949,7 @@ impl State {
         }
         bring(before);
         let image = crate::flashrec::Image { what, back, levels: footprints };
-        crate::flashrec::image(list.list.as_raw() as usize, image);
+        crate::flashrec::image(list.list.raw(), image);
     }
 
     /// For the frame recording: the buffers a culling dispatch is given.
@@ -5958,7 +5958,7 @@ impl State {
         if !matches!(name, "tree" | "prop" | "slod" | "pyramid" | "meshlet_args") {
             return;
         }
-        let key = list.list.as_raw() as usize;
+        let key = list.list.raw();
         for (slot, root) in self.compute.iter().enumerate() {
             match root {
                 Root::Table(at) if *at != 0 => {
@@ -6965,6 +6965,7 @@ impl State {
                     // SAFETY: an open list with everything set.
                     unsafe {
                         list.list
+                            .list_for_graphics(p.any_stores)
                             .DrawInstanced(count, instances, from, first_instance)
                     };
                     self.drew(list, Some(p));
@@ -7098,6 +7099,7 @@ impl State {
                 // SAFETY: an open list with everything set.
                 unsafe {
                     list.list
+                        .list_for_graphics(p.any_stores)
                         .DrawIndexedInstanced(indices, instances, first, base, first_instance)
                 };
                 self.drew(list, Some(p));
@@ -7240,14 +7242,14 @@ impl State {
         const MESH: u32 = 10;
         #[cfg(feature = "diagnostics")]
         let why = |what: &str| {
-            crate::flashrec::left_out(list.list.as_raw() as usize, || format!("indirect {kind}: {what}"));
+            crate::flashrec::left_out(list.list.raw(), || format!("indirect {kind}: {what}"));
             crate::pipeline::note_why(format!("indirect kind {kind}: {what}"));
         };
         #[cfg(not(feature = "diagnostics"))]
         let why = |_: &str| {};
         let Some(p) = self.graphics_pipeline() else {
             #[cfg(feature = "diagnostics")]
-            crate::flashrec::left_out(list.list.as_raw() as usize, || format!("indirect {kind}: no host pipeline"));
+            crate::flashrec::left_out(list.list.raw(), || format!("indirect {kind}: no host pipeline"));
             #[cfg(feature = "diagnostics")]
             crate::pipeline::note_drop(self.pipeline as This);
             return false;
@@ -7493,7 +7495,7 @@ impl State {
         list.ran_indirect(p.pso.as_raw() as usize, &p.name, kind, max, &self.user);
         #[cfg(feature = "diagnostics")]
         crate::flashrec::executed(
-            list.list.as_raw() as usize,
+            list.list.raw(),
             &p.name,
             crate::flashrec::Exec { pipeline: p.pso.as_raw() as usize, kind, stride, max, arguments },
         );
@@ -7505,7 +7507,7 @@ impl State {
         // SAFETY: an open list with everything set; the scratch buffer and
         // host copies are kept alive by the list, and the signature is cached.
         unsafe {
-            list.list.list_for_indirect(kind == DISPATCH || p.any_stores).ExecuteIndirect(
+            list.list.list_for_indirect(kind == DISPATCH, kind == DISPATCH || p.any_stores).ExecuteIndirect(
                 signature,
                 max,
                 &bounded,

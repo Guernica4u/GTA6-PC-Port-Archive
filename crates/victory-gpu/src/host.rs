@@ -7926,7 +7926,7 @@ impl Host {
             let kind = spans::title_kind();
             crate::flashrec::goes(|| format!("run {this_submission} kind {kind} of {} lists, parts at {parts:?}", runs.len()));
             for list in runs {
-                crate::flashrec::list_goes(list.list.as_raw() as usize, || list.said_briefly());
+                crate::flashrec::list_goes(list.list.raw(), || list.said_briefly());
             }
         }
         #[cfg(feature = "diagnostics")]
@@ -8830,7 +8830,7 @@ impl HostList {
 
     /// Stable identity of this host list across moves into `Detached` (R2).
     pub(crate) fn id(&self) -> usize {
-        self.list.as_raw() as usize
+        self.list.raw()
     }
 
     /// Attaches an R2 `SubmissionPrep` (and this list's cut part index) to this
@@ -8942,7 +8942,7 @@ impl HostList {
             crate::flash::ran(self);
         }
         #[cfg(feature = "diagnostics")]
-        crate::flashrec::reset(self.list.as_raw() as usize);
+        crate::flashrec::reset(self.list.raw());
         #[cfg(feature = "diagnostics")]
         self.rt_ran();
         self.changed_buffers();
@@ -9697,7 +9697,7 @@ impl HostList {
     #[inline]
     pub(crate) fn time_pipeline(&self, name: &str) {
         if let Some(timer) = self.list_timer() {
-            timer.mark(&self.list, name);
+            timer.mark(self.list.quiet(), name);
         }
     }
 
@@ -9705,7 +9705,7 @@ impl HostList {
     #[inline]
     pub(crate) fn time_tag(&self, tag: &str) {
         if let Some(timer) = self.list_timer() {
-            timer.mark(&self.list, tag);
+            timer.mark(self.list.quiet(), tag);
         }
     }
 
@@ -9738,7 +9738,7 @@ impl HostList {
         let refreshes = deferred.copies.iter().filter(|s| matches!(s, Step::Refresh(..))).count();
         format!(
             "{:#x} steps {} refreshes {refreshes} programs {} writes [{}]",
-            self.list.as_raw() as usize,
+            self.list.raw(),
             deferred.copies.len(),
             deferred.programs.said(),
             writes.join(" ")
