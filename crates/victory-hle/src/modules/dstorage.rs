@@ -700,7 +700,7 @@ fn scheduler() -> Option<&'static Scheduler> {
             .count();
         tracing::info!(
             workers = started,
-            below_normal = workers_below(),
+            priority = worker_priority().name(),
             order = if order_oldest() { "oldest batch first, its costliest reads first" } else { "fair between queues" },
             wake = if wake_one() { "one per read" } else { "all" },
             "dstorage: workers (VICTORY_DSTORAGE_WORKERS, _PRIORITY, _ORDER, _WAKE)"
@@ -943,14 +943,61 @@ fn workers() -> usize {
         .unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()))
 }
 
-/// Whether the workers run below normal priority (`VICTORY_DSTORAGE_PRIORITY=below`).
-/// The console inflates in hardware beside the CPU; here a worker per
-/// processor inflating zlib at world entry (4 GB in ten seconds, 14-20 ms a
-/// request) took the processors from the title's own threads. Below normal
-/// they still take every processor the title leaves idle.
-fn workers_below() -> bool {
-    static BELOW: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *BELOW.get_or_init(|| std::env::var("VICTORY_DSTORAGE_PRIORITY").is_ok_and(|v| v.trim() == "below"))
+/// The class of priority the workers run at: their own, `normal`, unless a
+/// switch asks for `below` (MiniXS #501).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Priority {
+    Below,
+    Normal,
+}
+
+impl Priority {
+    /// As the line in the log names it.
+    fn name(self) -> &'static str {
+        match self {
+            Priority::Below => "below normal",
+            Priority::Normal => "normal",
+        }
+    }
+}
+
+/// [`Priority`] `value` names, if any: `below` or `normal` (the switches).
+fn priority_named(value: Option<&str>) -> Option<Priority> {
+    match value.map(str::trim) {
+        Some("below") => Some(Priority::Below),
+        Some("normal") => Some(Priority::Normal),
+        _ => None,
+    }
+}
+
+/// [`Priority`] from the two switches: `VICTORY_DSTORAGE_WORKER_PRIORITY`
+/// (`below` or `normal`) first, the older `VICTORY_DSTORAGE_PRIORITY=below`
+/// kept as an alias of its `below`; `normal` when neither says a word this
+/// knows.
+fn priority_from(worker_priority: Option<&str>, legacy: Option<&str>) -> Priority {
+    priority_named(worker_priority)
+        .or_else(|| priority_named(legacy))
+        .unwrap_or(Priority::Normal)
+}
+
+/// The priority the workers run at (MiniXS #501: `NORMAL`, the class of the
+/// title's own threads, not `BELOW_NORMAL`). The console inflates in
+/// hardware beside the CPU; here a worker per processor inflating zlib at
+/// world entry (4 GB in ten seconds, 14-20 ms a request) took the processors
+/// from the title's own threads, which is why they started below normal. On
+/// a 6-core/12-thread CPU (Ryzen 5 3600 / 5600 class) that also put every
+/// worker behind every normal-priority thread the title runs, and the field
+/// reports of MiniXS #501 measured multi-second freezes while streaming. The
+/// workers are made from a thread of the title's, so they would also inherit
+/// whatever class it had lowered itself to: the class is set, not inherited.
+fn worker_priority() -> Priority {
+    static PRIORITY: std::sync::OnceLock<Priority> = std::sync::OnceLock::new();
+    *PRIORITY.get_or_init(|| {
+        priority_from(
+            std::env::var("VICTORY_DSTORAGE_WORKER_PRIORITY").ok().as_deref(),
+            std::env::var("VICTORY_DSTORAGE_PRIORITY").ok().as_deref(),
+        )
+    })
 }
 
 /// `VICTORY_DSTORAGE_ORDER`: in which order the workers start the reads of
@@ -1036,14 +1083,15 @@ fn cost(request: &Request) -> u64 {
 }
 
 fn work(scheduler: &'static Scheduler) {
-    if workers_below() {
-        // SAFETY: this thread's own priority.
-        unsafe {
-            windows_sys::Win32::System::Threading::SetThreadPriority(
-                windows_sys::Win32::System::Threading::GetCurrentThread(),
-                windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL,
-            );
-        }
+    // SAFETY: this thread's own priority; the class is the switch's
+    // ([`worker_priority`]), not the one the thread was made with.
+    unsafe {
+        let thread = windows_sys::Win32::System::Threading::GetCurrentThread();
+        let priority = match worker_priority() {
+            Priority::Below => windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL,
+            Priority::Normal => windows_sys::Win32::System::Threading::THREAD_PRIORITY_NORMAL,
+        };
+        windows_sys::Win32::System::Threading::SetThreadPriority(thread, priority);
     }
     let mut lanes = scheduler.lock();
     loop {

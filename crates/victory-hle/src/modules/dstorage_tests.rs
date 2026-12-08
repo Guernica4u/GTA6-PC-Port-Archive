@@ -1040,3 +1040,24 @@ fn scratch_buffers_are_kept_between_requests() {
     assert_eq!(scratch(&KEPT, 100_000, |b| b.as_ptr() as usize), first);
 }
 
+/// MiniXS #501: the workers run at `NORMAL` (their own class) unless a
+/// switch asks for `below`; the old `_PRIORITY=below` is kept working, and
+/// the newer `_WORKER_PRIORITY` wins over it either way.
+#[test]
+fn workers_run_at_normal_priority_unless_a_switch_asks_for_below() {
+    assert_eq!(priority_from(None, None), Priority::Normal);
+    assert_eq!(priority_from(Some("below"), None), Priority::Below);
+    assert_eq!(priority_from(Some("normal"), None), Priority::Normal);
+    // The alias, and the new switch winning over it.
+    assert_eq!(priority_from(None, Some("below")), Priority::Below);
+    assert_eq!(priority_from(Some("normal"), Some("below")), Priority::Normal);
+    assert_eq!(priority_from(Some("below"), Some("normal")), Priority::Below);
+    // Anything else, and whitespace around a word, as the title may set it.
+    assert_eq!(priority_from(Some("below normal"), None), Priority::Normal);
+    assert_eq!(priority_from(Some("BELOW"), None), Priority::Normal);
+    assert_eq!(priority_from(Some(""), Some("")), Priority::Normal);
+    assert_eq!(priority_from(Some(" below "), None), Priority::Below);
+    assert_eq!(priority_from(Some(" normal "), None), Priority::Normal);
+    assert_eq!(Priority::Normal.name(), "normal");
+    assert_eq!(Priority::Below.name(), "below normal");
+}
