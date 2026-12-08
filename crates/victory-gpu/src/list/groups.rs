@@ -1830,10 +1830,20 @@ mod gpu {
             subresources: [0; 6],
             flags: 0,
         });
+        // With enhanced barriers and target folding a depth-write barrier is
+        // one global barrier (its sync only; the target write folded in), not
+        // a full drain.
+        let (plan, targets) = plan_with_info(&[depth_item], true, true, |_| Texture::Plain);
         assert_eq!(
-            plan_with_info(&[depth_item], true, true, |_| Texture::Plain),
-            (Plan::Drain(Why::Target), false)
+            plan,
+            Plan::Global(Scopes {
+                sync_before: sync::DEPTH_STENCIL,
+                sync_after: sync::COMPUTE_SHADING,
+                access_before: 0,
+                access_after: 0,
+            })
         );
+        assert!(targets, "the depth write was folded into the global barrier");
 
         let Item::Texture(mut stripped_tb) = depth_item else { unreachable!() };
         stripped_tb.scopes = strip_depth_write(stripped_tb.scopes);
@@ -2088,3 +2098,4 @@ mod title {
         made
     }
 }
+

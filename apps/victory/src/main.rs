@@ -494,6 +494,18 @@ fn parse_jobs(value: &str) -> Result<usize, &'static str> {
         .map_err(|_| "expected a worker count of 1 or more")
 }
 
+/// Parses the command line on a thread with a larger stack: clap's generated
+/// code for the diagnostics commands asks for a stack frame of over half a
+/// megabyte in debug builds, more than the 1 MiB main thread has left by the
+/// time parsing starts (it overflowed `victory census`).
+fn parse_cli() -> Cli {
+    std::thread::Builder::new()
+        .stack_size(16 << 20)
+        .spawn(Cli::parse)
+        .expect("a thread for the command line")
+        .join()
+        .expect("the command line parser")
+}
 fn main() -> Result<()> {
     #[cfg(windows)]
     let agility_local = agility::init();
@@ -539,7 +551,7 @@ fn main() -> Result<()> {
     if std::env::args_os().len() <= 1 {
         return launcher::run();
     }
-    let cli = Cli::parse();
+    let cli = parse_cli();
     match cli.command {
         Command::Inspect {
             file,
@@ -806,3 +818,5 @@ mod tests {
         assert_eq!(err.to_string(), "2 policy violation(s)");
     }
 }
+
+
