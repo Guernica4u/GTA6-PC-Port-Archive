@@ -2032,26 +2032,23 @@ impl State {
     /// The title's topology; console-only ones become host lists (see
     /// [`crate::primitive`]).
     pub(crate) fn set_topology(&mut self, list: &HostList, topology: u32) {
+        if self.cache_topology(topology) {
+            emit_topology(list, topology);
+        }
+    }
+
+    /// Whether the host list needs [`set_topology`](Self::set_topology)'s
+    /// topology: false when it already holds it (a repeated call is dropped).
+    /// Kept for [`State::replay`].
+    fn cache_topology(&mut self, topology: u32) -> bool {
+        let host = host_topology(topology);
         self.topology = topology;
         self.topology_set = true;
-        let host = match topology {
-            RECTANGLES => 4,
-            TRIANGLE_FAN | LINE_LOOP | QUADS | QUAD_STRIP => {
-                once!(topology, "console topology drawn as a triangle list");
-                4
-            }
-            t => t,
-        };
         if bind_cache() && self.host_topology == Some(host) {
-            return;
+            return false;
         }
         self.host_topology = Some(host);
-        // SAFETY: an open list.
-        unsafe {
-            list.list
-                .quiet()
-                .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(host as i32))
-        };
+        true
     }
 
     pub(crate) fn set_pipeline(&mut self, pipeline: This) {
@@ -2152,8 +2149,8 @@ impl State {
     /// Render targets and depth, set on the host list at once, unless it has
     /// the same ones already: the title sets the same targets again and
     /// again, each time a host view per target and a call of the driver
-    /// (25,662 times in a frame of another fork). `VICTORY_BIND_CACHE=0`
-    /// sets them every time.
+    /// (25,662 times in a frame of another fork), so a repeated call is
+    /// dropped ([`bind_cache`]).
     pub(crate) fn set_targets(&mut self, list: &HostList, handles: &[u64], depth: u64) {
         let Some(host) = crate::host::host() else {
             return;
@@ -2264,29 +2261,28 @@ impl State {
         if let Some(v) = viewports.first() {
             crate::host::spans::viewport(v.Width as u32, v.Height as u32);
         }
+        if self.cache_viewports(viewports) {
+            crate::draw::viewports(list, viewports);
+        }
+    }
+
+    /// Whether the host list needs [`set_viewports`](Self::set_viewports)'s
+    /// viewports: false when it already holds the same ones (a repeated call
+    /// is dropped). Kept for [`State::replay`].
+    fn cache_viewports(&mut self, viewports: &[D3D12_VIEWPORT]) -> bool {
         if bind_cache() && self.host_viewports_set && same_viewports(&self.viewports, viewports) {
-            return;
+            return false;
         }
         self.viewports.clear();
         self.viewports.extend_from_slice(viewports);
         self.host_viewports_set = true;
-        crate::draw::viewports(list, viewports);
+        true
     }
 
     pub(crate) fn set_scissors(&mut self, list: &HostList, rects: &[RECT]) {
-        if bind_cache()
-            && self.host_scissors_set
-            && (if scissor_test() { self.scissors.len() == rects.len() } else { self.scissors.as_slice() == rects })
-        {
-            if scissor_test() {
-                self.scissors.clear();
-                self.scissors.extend_from_slice(rects);
-            }
+        if !self.cache_scissors(rects) {
             return;
         }
-        self.scissors.clear();
-        self.scissors.extend_from_slice(rects);
-        self.host_scissors_set = true;
         if scissor_test() {
             // The experiment: every rectangle the title sets is widened to
             // the largest target there is, so nothing is cut by one. What
@@ -2303,33 +2299,83 @@ impl State {
         crate::draw::scissors(list, rects);
     }
 
+    /// Whether the host list needs [`set_scissors`](Self::set_scissors)'s
+    /// rectangles: false when it already holds them (a repeated call is
+    /// dropped). Kept for [`State::replay`].
+    fn cache_scissors(&mut self, rects: &[RECT]) -> bool {
+        let test = scissor_test();
+        if bind_cache()
+            && self.host_scissors_set
+            && (if test { self.scissors.len() == rects.len() } else { self.scissors.as_slice() == rects })
+        {
+            // The experiment sets full-screen rectangles, so equal lengths
+            // are enough there; the title's own are kept for the replay.
+            if test {
+                self.scissors.clear();
+                self.scissors.extend_from_slice(rects);
+            }
+            return false;
+        }
+        self.scissors.clear();
+        self.scissors.extend_from_slice(rects);
+        self.host_scissors_set = true;
+        true
+    }
+
     pub(crate) fn set_blend_factor(&mut self, list: &HostList, factor: Option<&[f32; 4]>) {
+        if self.cache_blend_factor(factor) {
+            crate::draw::blend_factor(list, factor);
+        }
+    }
+
+    /// Whether the host list needs [`set_blend_factor`](Self::set_blend_factor)'s
+    /// factor: false when it already holds the same bits (a repeated call is
+    /// dropped). Kept for [`State::replay`].
+    fn cache_blend_factor(&mut self, factor: Option<&[f32; 4]>) -> bool {
         let next = factor.copied();
         if bind_cache() && self.host_blend_set && same_blend(self.blend, next) {
-            return;
+            return false;
         }
         self.blend = next;
         self.host_blend_set = true;
-        crate::draw::blend_factor(list, factor);
+        true
     }
 
     pub(crate) fn set_stencil_ref(&mut self, list: &HostList, reference: u32) {
+        if self.cache_stencil_ref(reference) {
+            crate::draw::stencil_ref(list, reference);
+        }
+    }
+
+    /// Whether the host list needs [`set_stencil_ref`](Self::set_stencil_ref)'s
+    /// reference: false when it already holds it (a repeated call is
+    /// dropped). Kept for [`State::replay`].
+    fn cache_stencil_ref(&mut self, reference: u32) -> bool {
         if bind_cache() && self.host_stencil_set && self.stencil == Some(reference) {
-            return;
+            return false;
         }
         self.stencil = Some(reference);
         self.host_stencil_set = true;
-        crate::draw::stencil_ref(list, reference);
+        true
     }
 
     pub(crate) fn set_depth_bounds(&mut self, list: &HostList, min: f32, max: f32) {
+        if self.cache_depth_bounds(min, max) {
+            crate::draw::depth_bounds(list, min, max);
+        }
+    }
+
+    /// Whether the host list needs [`set_depth_bounds`](Self::set_depth_bounds)'s
+    /// bounds: false when it already holds the same bits (a repeated call is
+    /// dropped). Kept for [`State::replay`].
+    fn cache_depth_bounds(&mut self, min: f32, max: f32) -> bool {
         let next = [min, max];
         if bind_cache() && self.host_depth_bounds_set && same_bounds(self.depth_bounds, next) {
-            return;
+            return false;
         }
         self.depth_bounds = Some(next);
         self.host_depth_bounds_set = true;
-        crate::draw::depth_bounds(list, min, max);
+        true
     }
 
     /// `list` is a new host list that continues the title's list (it was
@@ -8482,8 +8528,9 @@ const QUAD_STRIP: u32 = 20;
 
 /// Whether redundant host state-setting calls (targets, topology, viewports,
 /// scissors, blend factor, stencil ref, depth bounds) are skipped when the
-/// host list already holds the same state (`VICTORY_BIND_CACHE=0`: set every
-/// time).
+/// host list already holds the same state. Always on: it is free CPU when the
+/// title repeats a call, and A/B runs compare against unstripped builds
+/// instead of a runtime switch.
 const fn bind_cache() -> bool {
     true
 }
@@ -8511,6 +8558,28 @@ fn same_blend(a: Option<[f32; 4]>, b: Option<[f32; 4]>) -> bool {
 
 fn same_bounds(a: Option<[f32; 2]>, b: [f32; 2]) -> bool {
     a.is_some_and(|x| x.map(f32::to_bits) == b.map(f32::to_bits))
+}
+
+/// The topology the host list is drawn with for the title's `topology`:
+/// console-only ones become triangle lists (see [`crate::primitive`]).
+fn host_topology(topology: u32) -> u32 {
+    match topology {
+        RECTANGLES => 4,
+        TRIANGLE_FAN | LINE_LOOP | QUADS | QUAD_STRIP => {
+            once!(topology, "console topology drawn as a triangle list");
+            4
+        }
+        t => t,
+    }
+}
+
+fn emit_topology(list: &HostList, topology: u32) {
+    // SAFETY: an open list.
+    unsafe {
+        list.list
+            .quiet()
+            .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(host_topology(topology) as i32))
+    };
 }
 
 /// Fixed-function state, straight onto the host list.
@@ -9393,3 +9462,149 @@ pub(crate) mod checkpoint {
         }
     }
 }
+
+/// The fixed-function state cache: what the host list already holds is not
+/// set again, and a new submission forgets all of it (ported from
+/// larpcity/larp#1557's tests).
+#[cfg(test)]
+mod fixed_state_cache_tests {
+    use super::*;
+
+    fn viewport(x: f32) -> D3D12_VIEWPORT {
+        D3D12_VIEWPORT {
+            TopLeftX: x,
+            TopLeftY: 0.0,
+            Width: 1920.0,
+            Height: 1080.0,
+            MinDepth: 0.0,
+            MaxDepth: 1.0,
+        }
+    }
+
+    fn rect(right: i32) -> RECT {
+        RECT {
+            left: 0,
+            top: 0,
+            right,
+            bottom: 1080,
+        }
+    }
+
+    /// A call the host list already holds is dropped, and one with another
+    /// value is kept (its value becomes the one later calls compare against).
+    #[test]
+    fn repeated_fixed_state_calls_are_dropped_and_changed_ones_kept() {
+        let mut state = State::default();
+        assert!(state.cache_viewports(&[viewport(0.0)]));
+        assert!(!state.cache_viewports(&[viewport(0.0)]));
+        assert!(state.cache_viewports(&[viewport(1.0)]));
+        assert!(!state.cache_viewports(&[viewport(1.0)]));
+
+        assert!(state.cache_scissors(&[rect(1920)]));
+        assert!(!state.cache_scissors(&[rect(1920)]));
+        assert!(state.cache_scissors(&[rect(1280)]));
+        assert!(!state.cache_scissors(&[rect(1280)]));
+
+        assert!(state.cache_topology(4));
+        assert!(!state.cache_topology(4));
+        assert!(state.cache_topology(3));
+        assert!(!state.cache_topology(3));
+
+        assert!(state.cache_blend_factor(Some(&[1.0, 0.5, 0.25, 1.0])));
+        assert!(!state.cache_blend_factor(Some(&[1.0, 0.5, 0.25, 1.0])));
+        assert!(state.cache_blend_factor(None));
+        assert!(!state.cache_blend_factor(None));
+
+        assert!(state.cache_stencil_ref(0x7f));
+        assert!(!state.cache_stencil_ref(0x7f));
+        assert!(state.cache_stencil_ref(0x01));
+
+        assert!(state.cache_depth_bounds(0.1, 0.9));
+        assert!(!state.cache_depth_bounds(0.1, 0.9));
+        assert!(state.cache_depth_bounds(0.0, 1.0));
+        assert!(!state.cache_depth_bounds(0.0, 1.0));
+    }
+
+    /// Two calls that differ only in the bits the host list is given are
+    /// kept: -0.0 is not 0.0 there.
+    #[test]
+    fn changed_bits_are_kept_even_when_the_numbers_are_equal() {
+        let mut state = State::default();
+        assert!(state.cache_viewports(&[viewport(0.0)]));
+        assert!(state.cache_viewports(&[viewport(-0.0)]));
+        assert!(!state.cache_viewports(&[viewport(-0.0)]));
+        assert!(state.cache_blend_factor(Some(&[0.0; 4])));
+        assert!(state.cache_blend_factor(Some(&[-0.0, 0.0, 0.0, 0.0])));
+        assert!(state.cache_depth_bounds(0.0, 1.0));
+        assert!(state.cache_depth_bounds(-0.0, 1.0));
+    }
+
+    /// An empty update is kept when the host list holds another state, and a
+    /// repeated empty one is dropped: it holds no viewports too.
+    #[test]
+    fn empty_fixed_state_updates_are_kept_when_changed() {
+        let mut state = State::default();
+        assert!(state.cache_viewports(&[]));
+        assert!(!state.cache_viewports(&[]));
+        assert!(state.cache_viewports(&[viewport(0.0)]));
+        assert!(state.cache_viewports(&[]));
+        assert!(!state.cache_viewports(&[]));
+
+        assert!(state.cache_scissors(&[]));
+        assert!(!state.cache_scissors(&[]));
+        assert!(state.cache_scissors(&[rect(1920)]));
+        assert!(state.cache_scissors(&[]));
+        assert!(!state.cache_scissors(&[]));
+    }
+
+    /// A pipeline switch keeps the fixed-function state (a draw does not set
+    /// it again); a new submission ([`State::reset`]) forgets all of it.
+    #[test]
+    fn reset_invalidates_the_fixed_function_cache_and_a_pipeline_switch_keeps_it() {
+        let mut state = State::default();
+        let viewport = [viewport(0.0)];
+        let scissors = [rect(1920)];
+        let blend = [1.0, 0.5, 0.25, 1.0];
+        assert!(state.cache_topology(4));
+        assert!(state.cache_viewports(&viewport));
+        assert!(state.cache_scissors(&scissors));
+        assert!(state.cache_blend_factor(Some(&blend)));
+        assert!(state.cache_stencil_ref(0x7f));
+        assert!(state.cache_depth_bounds(0.25, 0.75));
+
+        state.set_pipeline(0x1000 as This);
+        assert!(!state.cache_topology(4));
+        assert!(!state.cache_viewports(&viewport));
+        assert!(!state.cache_scissors(&scissors));
+        assert!(!state.cache_blend_factor(Some(&blend)));
+        assert!(!state.cache_stencil_ref(0x7f));
+        assert!(!state.cache_depth_bounds(0.25, 0.75));
+
+        state.reset(0x2000 as This);
+        assert!(state.cache_topology(4));
+        assert!(state.cache_viewports(&viewport));
+        assert!(state.cache_scissors(&scissors));
+        assert!(state.cache_blend_factor(Some(&blend)));
+        assert!(state.cache_stencil_ref(0x7f));
+        assert!(state.cache_depth_bounds(0.25, 0.75));
+    }
+
+    /// A console-only topology is drawn as a triangle list, so the host list
+    /// that already was given one needs nothing set again.
+    #[test]
+    fn console_topologies_are_drawn_as_triangle_lists() {
+        assert_eq!(host_topology(RECTANGLES), 4);
+        assert_eq!(host_topology(TRIANGLE_FAN), 4);
+        assert_eq!(host_topology(LINE_LOOP), 4);
+        assert_eq!(host_topology(QUADS), 4);
+        assert_eq!(host_topology(QUAD_STRIP), 4);
+        assert_eq!(host_topology(4), 4);
+        assert_eq!(host_topology(5), 5);
+
+        let mut state = State::default();
+        assert!(state.cache_topology(4));
+        assert!(!state.cache_topology(RECTANGLES));
+        assert!(!state.cache_topology(QUADS));
+    }
+}
+
