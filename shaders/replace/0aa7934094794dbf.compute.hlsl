@@ -49,6 +49,12 @@ uint readWork(globallycoherent RWBuffer<uint> workspace, uint base, uint index) 
     return workspace[base + index];
 }
 
+uint4 loadInitial(uint packed, uint controls, uint2 offsets,
+                  RWBuffer<uint4> controls4, RWBuffer<uint4> constants4) {
+    if (packed < controls) return controls4[offsets.x + packed];
+    return constants4[offsets.y + packed - controls];
+}
+
 [numthreads(GroupSize, 1, 1)]
 void main(uint3 group : SV_GroupID, uint thread : SV_GroupIndex) {
     // Match the translated dispatch index when the host splits a dispatch.
@@ -74,23 +80,29 @@ void main(uint3 group : SV_GroupID, uint thread : SV_GroupIndex) {
     uint controls = (header.x + 3) / 4;
     uint constants = (header.y + 3) / 4;
     uint initialGroups = controls + constants;
-    // Each group initializes its private cache from the inputs. The backing
-    // stores use the original dispatch index and packed view.
-    for (uint i = thread; i < max(SharedWords / 4, initialGroups); i += GroupSize) {
-        uint4 value = 0;
-        if (i < initialGroups) {
-            if (i < controls) value = controls4[offsets.z * 2 + i];
-            else value = constants4[offsets.w * 2 + i - controls];
-            if (i >= groupBase) packedWorkspace[entry.y * 2 + i] = value;
-            value |= ValidWord;
+    uint2 inputOffsets = offsets.zw * 2;
+
+    // Each lane seeds one packed slot of this group's private cache.
+    uint4 seed = 0;
+    uint4 cached = 0;
+    if (thread < initialGroups) {
+        seed = loadInitial(thread, controls, inputOffsets, controls4, constants4);
+        cached = seed | ValidWord;
+    }
+    uint word = thread * 4;
+    sharedWork[word + 0] = cached.x;
+    sharedWork[word + 1] = cached.y;
+    sharedWork[word + 2] = cached.z;
+    sharedWork[word + 3] = cached.w;
+
+    // Backing-buffer writes start at the original global dispatch index.
+    // The first group can reuse the same value it loaded for its cache.
+    for (uint packed = id; packed < initialGroups; packed += GroupSize) {
+        uint4 value = seed;
+        if (packed != thread) {
+            value = loadInitial(packed, controls, inputOffsets, controls4, constants4);
         }
-        if (i < SharedWords / 4) {
-            uint word = i * 4;
-            sharedWork[word + 0] = value.x;
-            sharedWork[word + 1] = value.y;
-            sharedWork[word + 2] = value.z;
-            sharedWork[word + 3] = value.w;
-        }
+        packedWorkspace[entry.y * 2 + packed] = value;
     }
 
     uint width = header.z;
