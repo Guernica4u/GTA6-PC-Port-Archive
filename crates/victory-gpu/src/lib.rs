@@ -97,6 +97,8 @@ pub mod pipeline;
 mod picked;
 #[cfg(windows)]
 mod card_pool;
+#[cfg(windows)]
+mod copyheaps;
 mod shared_pool;
 #[cfg(windows)]
 mod pool;

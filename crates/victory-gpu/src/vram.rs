@@ -1247,6 +1247,53 @@ pub(crate) mod small_card {
     }
 }
 
+/// Whether small buffers of the card's memory are packed four to a 256 KiB
+/// heap they share, rather than in [`crate::card_pool`]'s blocks of 4 MiB
+/// ([`crate::copyheaps`]).
+///
+/// A committed buffer of 64 KiB takes an allocation of 256 KiB on AMD's
+/// driver, and a heap of four is let go with its last buffer: the packing is
+/// for a card short of memory, an AMD adapter whose budget is under
+/// [`PACK_UNDER`] (the system gives an 8 GB card about 6.5 to 7.4 GB). Other
+/// cards keep their small buffers in the blocks of 4 MiB, as before. Packing
+/// saves memory and nothing else. `VICTORY_PACK_COPIES=1` or `0` says it for
+/// the run, whatever the card (larp-amd #716's `LARP_PACK_COPIES`).
+///
+/// The card's figures are the first the system gives, kept for the run: the
+/// budget moves while the title runs, and heaps laid out are not taken apart.
+pub(crate) fn pack_copies() -> bool {
+    static ASKED: std::sync::LazyLock<Option<bool>> =
+        std::sync::LazyLock::new(|| pack_copies_setting(std::env::var("VICTORY_PACK_COPIES").ok().as_deref()));
+    static BY_CARD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    ASKED.unwrap_or_else(|| match BY_CARD.get() {
+        Some(&pack) => pack,
+        None => crate::host::host()
+            .and_then(|h| h.video_memory())
+            .is_some_and(|[budget, ..]| *BY_CARD.get_or_init(|| packs_on(victory_shader::emit::host_amd(), budget))),
+    })
+}
+
+/// [`pack_copies`]' rule by the card: an AMD card's, with a budget under
+/// [`PACK_UNDER`].
+fn packs_on(amd: bool, budget: u64) -> bool {
+    amd && budget < PACK_UNDER
+}
+
+/// The budget under which small buffers are packed ([`pack_copies`]): 10 GiB.
+/// (The system's budget is under the card's size: a card of 10 GB has about
+/// 9, and one of 8 GB 6.5 to 7.4.)
+const PACK_UNDER: u64 = 10 << 30;
+
+/// [`pack_copies`] for a `VICTORY_PACK_COPIES` value: `1` yes, `0` no,
+/// anything else (or none) the card's rule ([`packs_on`]).
+fn pack_copies_setting(value: Option<&str>) -> Option<bool> {
+    match value.map(str::trim) {
+        Some("1") => Some(true),
+        Some("0") => Some(false),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1696,6 +1743,34 @@ mod tests {
                 own[3] >> 20,
             );
             assert!(own[3] > 0, "CurrentReservation should be non-zero after Host init");
+        }
+    }
+
+    /// Small buffers are packed on an AMD card whose budget is under 10 GiB,
+    /// and nowhere else.
+    #[test]
+    fn small_buffers_are_packed_only_on_an_amd_card_short_of_memory() {
+        let gb = |n: u64| n << 30;
+        // An 8 GB AMD card (a budget of about 6.5 to 7.4 GB): packed.
+        assert!(packs_on(true, gb(6) + (512 << 20)));
+        assert!(packs_on(true, gb(10) - 1));
+        // A larger AMD card, and any other vendor's: as before.
+        assert!(!packs_on(true, gb(10)));
+        assert!(!packs_on(true, gb(15)));
+        assert!(!packs_on(false, gb(6)));
+        assert!(!packs_on(false, gb(23)));
+    }
+
+    /// `VICTORY_PACK_COPIES` says yes or no for the run; unset (or anything
+    /// else) leaves the card's rule to decide.
+    #[test]
+    fn the_pack_switch_says_yes_no_or_the_cards_rule() {
+        assert_eq!(pack_copies_setting(Some("1")), Some(true));
+        assert_eq!(pack_copies_setting(Some(" 1 ")), Some(true));
+        assert_eq!(pack_copies_setting(Some("0")), Some(false));
+        assert_eq!(pack_copies_setting(Some(" 0 ")), Some(false));
+        for asked in [None, Some(""), Some("true"), Some("auto"), Some("on"), Some("2")] {
+            assert_eq!(pack_copies_setting(asked), None, "{asked:?}");
         }
     }
 }

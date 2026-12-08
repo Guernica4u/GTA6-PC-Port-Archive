@@ -11,6 +11,13 @@
 //! Buffers of [`MOST`] bytes or less are placed in [`BLOCK`]-byte heaps of
 //! their own instead, at [`SLOT`] multiples (a buffer's own alignment).
 //!
+//! On an AMD card whose budget is under 10 GiB, and for a buffer of up to
+//! `copyheaps::MOST` bytes, the buffer is placed in a 256 KiB heap of four
+//! instead ([`crate::copyheaps`]): smaller heaps, each let go with its last
+//! buffer, pin less of a card short of memory. `VICTORY_PACK_COPIES=1` packs
+//! on any card, `=0` never (the card's own rule otherwise:
+//! [`crate::vram::pack_copies`]).
+//!
 //! The pool keeps a reference to each buffer it placed. A slot is free again
 //! once that reference is the last one: no copy, list or heap slot holds the
 //! buffer, so no work recorded or in flight can read it ([`Pool::reclaim`]).
@@ -127,12 +134,17 @@ impl Pool {
         self.blocks.push(Block { heap, used: 0 });
         if self.blocks.len() % 16 == 1 {
             let used: u64 = self.blocks.iter().map(|b| u64::from(b.used.count_ones()) * SLOT).sum();
+            let [packed, packed_heaps, packed_refused] = crate::copyheaps::counts();
             tracing::info!(
                 blocks = self.blocks.len(),
                 mb = (self.blocks.len() as u64 * BLOCK) >> 20,
                 used_mb = used >> 20,
                 buffers = self.live.len(),
-                "small device-local buffers: a heap more (VICTORY_CARD_POOL)"
+                packed,
+                packed_heaps,
+                packed_refused,
+                "small device-local buffers: a heap more (VICTORY_CARD_POOL); packed four to a 256 KiB heap since the \
+                 start (VICTORY_PACK_COPIES): {packed} buffers in {packed_heaps} heaps, {packed_refused} left to these blocks"
             );
         }
         Some((self.blocks.len() - 1, 0))
@@ -145,6 +157,10 @@ impl Pool {
 /// too big for the pool, the pool is off, or the heap or the buffer could
 /// not be made (the caller then makes a committed one).
 ///
+/// On a card short of memory a buffer of up to [`crate::copyheaps::MOST`]
+/// bytes is packed four to a 256 KiB heap instead
+/// ([`crate::vram::pack_copies`], [`crate::copyheaps`]).
+///
 /// Only use for buffers that are fully written or zeroed before being read:
 /// reused slots can hold bytes from an earlier dropped buffer.
 #[track_caller]
@@ -153,6 +169,20 @@ pub(crate) fn buffer(device: &ID3D12Device, size: u64) -> Option<ID3D12Resource>
         return None;
     }
     let caller = std::panic::Location::caller();
+    if crate::vram::pack_copies()
+        && let Some(buffer) = crate::copyheaps::buffer(device, size, caller)
+    {
+        return Some(buffer);
+    }
+    buffer_in_blocks(device, size, caller)
+}
+
+/// [`buffer`] in a [`BLOCK`]-byte heap of this pool, the packing aside.
+fn buffer_in_blocks(
+    device: &ID3D12Device,
+    size: u64,
+    caller: &'static std::panic::Location<'static>,
+) -> Option<ID3D12Resource> {
     let n = size.div_ceil(SLOT) as u32;
     let mut guard = POOL.lock().unwrap_or_else(|e| e.into_inner());
     let pool = guard.get_or_insert_with(Pool::default);
@@ -243,6 +273,27 @@ mod tests {
         assert_eq!(pool.room(2), None);
     }
 
+    /// A buffer small enough for a copy heap is packed there when
+    /// [`crate::copyheaps`] is asked for it (the rule by the card is
+    /// [`crate::vram::pack_copies`]), and in the blocks when it is not.
+    #[test]
+    fn a_small_buffer_is_packed_in_a_copy_heap_when_asked_for() {
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        let caller = std::panic::Location::caller();
+        let before = crate::copyheaps::counts();
+        let packed = crate::copyheaps::buffer(&host.device, 64 << 10, caller).expect("packed");
+        let after = crate::copyheaps::counts();
+        assert!(after[0] > before[0], "a buffer of 64 KiB is packed");
+        assert!(after[1] >= before[1], "in a heap of its own or one with room");
+        drop(packed);
+        let before = crate::copyheaps::counts();
+        let block = buffer_in_blocks(&host.device, 64 << 10, caller).expect("placed");
+        assert_eq!(crate::copyheaps::counts()[0], before[0], "the blocks do not pack");
+        drop(block);
+    }
+
     /// A slot is placed again only once nothing but the pool holds the buffer
     /// that was there.
     #[test]
@@ -250,11 +301,14 @@ mod tests {
         let Some(host) = crate::host::host() else {
             return;
         };
+        let caller = std::panic::Location::caller();
         let at = |r: &ID3D12Resource| unsafe { r.GetGPUVirtualAddress() };
-        let held = buffer(&host.device, 64 << 10).expect("placed");
+        let held = buffer_in_blocks(&host.device, 64 << 10, caller).expect("placed");
         let place = at(&held);
         // Many more while it is held: none lands on its slot.
-        let others: Vec<_> = (0..200).map(|_| buffer(&host.device, 256).expect("placed")).collect();
+        let others: Vec<_> = (0..200)
+            .map(|_| buffer_in_blocks(&host.device, 256, caller).expect("placed"))
+            .collect();
         assert!(others.iter().all(|o| at(o) != place), "a held buffer's slot is not given out");
         drop(others);
         drop(held);
