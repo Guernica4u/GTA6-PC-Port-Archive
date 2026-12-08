@@ -11,6 +11,12 @@
 //! - `VICTORY_BENCH_COORDS=1`: logs the player's world coordinates every 5 s
 //!   and bookmarks the current position to `%LOCALAPPDATA%\ReVIctory\bench_bookmarks.toml`
 //!   whenever `F9` is pressed.
+//! - `VICTORY_BENCH_WORLD_SECONDS=<15..14400>`: anchor the clock to the first
+//!   in-world frame and measure one strict in-world window (menu/loading
+//!   frames and the initial world load excluded), logged as
+//!   `BENCH_WORLD_START` / `BENCH_WORLD_END`.
+//! - `VICTORY_BENCH_FAST_ENTER=1`: tap the start-screen button at 2.5 Hz from
+//!   1 s instead of 1 Hz from 4 s, for faster repeated automated launches.
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -824,6 +830,57 @@ pub fn format_bookmark_toml(name: &str, pos: WorldPos) -> String {
 }
 
 // ---------------------------------------------------------------------------
+// World-anchored timing (`VICTORY_BENCH_WORLD_SECONDS`, `VICTORY_BENCH_FAST_ENTER`)
+// ---------------------------------------------------------------------------
+
+fn parse_world_seconds(raw: &str) -> Option<u64> {
+    raw.trim()
+        .parse::<u64>()
+        .ok()
+        .filter(|s| (15..=14_400).contains(s))
+}
+
+/// Optional world-anchored duration in seconds (`VICTORY_BENCH_WORLD_SECONDS`,
+/// `15..=14_400`). When set, the runner waits for the player to enter the world,
+/// starts its clock there (not at process start), and measures one strict
+/// in-world window of this length, leaving menu and loading frames out.
+pub fn world_seconds() -> Option<u64> {
+    static SECONDS: OnceLock<Option<u64>> = OnceLock::new();
+    *SECONDS.get_or_init(|| {
+        std::env::var("VICTORY_BENCH_WORLD_SECONDS")
+            .ok()
+            .and_then(|v| parse_world_seconds(&v))
+    })
+}
+
+/// Initial world-load window left out of a world-anchored summary: `15` s, or
+/// `10` s for short (`<= 45` s) runs (`Recorder::world_skip_seconds` upstream).
+pub fn world_skip_seconds(world_secs: u64) -> f64 {
+    if world_secs <= 45 { 10.0 } else { 15.0 }
+}
+
+fn parse_fast_enter(raw: &str) -> bool {
+    matches!(raw.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes")
+}
+
+/// Tap the start-screen button at 2.5 Hz from 1 s instead of 1 Hz from 4 s
+/// (`VICTORY_BENCH_FAST_ENTER=1`), so repeated automated launches reach the
+/// world sooner. Off by default.
+pub fn fast_enter() -> bool {
+    static FAST: OnceLock<bool> = OnceLock::new();
+    *FAST.get_or_init(|| std::env::var("VICTORY_BENCH_FAST_ENTER").map(|v| parse_fast_enter(&v)).unwrap_or(false))
+}
+
+/// When the first start-screen tap may go, and how often to tap after it.
+fn enter_cadence(fast: bool) -> (Duration, Duration) {
+    if fast {
+        (Duration::from_secs(1), Duration::from_millis(400))
+    } else {
+        (Duration::from_secs(4), Duration::from_millis(1600))
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Windows x86_64 game integration: position probe, teleport, clock/weather
 // ---------------------------------------------------------------------------
 
@@ -1406,6 +1463,49 @@ mod title {
         }
     }
 
+    /// One world-anchored frame-time window (`VICTORY_BENCH_WORLD_SECONDS`):
+    /// the clock starts at the world-start marker, the initial world-load
+    /// seconds are skipped, and `BENCH_WORLD_END` then carries the same fields
+    /// as a spot marker so the log parser can read it alike.
+    fn world_window(run_start: Instant, world_secs: u64) {
+        let skip = world_skip_seconds(world_secs);
+        let world_start_s = run_start.elapsed().as_secs_f64();
+        tracing::info!(
+            world_start_s = format_args!("{world_start_s:.1}"),
+            draws = victory_gpu::draws_total(),
+            seconds = world_secs,
+            skip_s = skip,
+            "BENCH_WORLD_START: clock anchored to the first in-world frame"
+        );
+        if skip > 0.0 {
+            tracing::info!(skip_s = skip, "BENCH_WORLD_SKIP: leaving the initial world load out of the summary");
+            std::thread::sleep(Duration::from_secs_f64(skip));
+        }
+        let frames_start = crate::frames_begun();
+        victory_gpu::bench_sample_begin();
+        let started = Instant::now();
+        std::thread::sleep(Duration::from_secs_f64(world_secs as f64));
+        let samples = victory_gpu::bench_sample_end();
+        let elapsed = started.elapsed().as_secs_f64();
+        let frames = crate::frames_begun().saturating_sub(frames_start);
+        let avg_fps = if elapsed > 0.0 { frames as f64 / elapsed } else { 0.0 };
+        let (p1_low, p95_ms, p99_ms, max_ms, gt50, gt100) = summarize_frametimes(&samples);
+        tracing::info!(
+            seconds = world_secs,
+            world_start_s = format_args!("{world_start_s:.1}"),
+            elapsed_s = format_args!("{elapsed:.2}"),
+            frames,
+            avg_fps = format_args!("{avg_fps:.2}"),
+            p1_low = format_args!("{p1_low:.2}"),
+            p95_ms = format_args!("{p95_ms:.1}"),
+            p99_ms = format_args!("{p99_ms:.1}"),
+            max_ms = format_args!("{max_ms:.1}"),
+            gt50,
+            gt100,
+            "BENCH_WORLD_END"
+        );
+    }
+
     fn run_script(base: usize, spec: String, cfg: BenchConfig) {
         tracing::info!(
             spec = %spec,
@@ -1417,7 +1517,18 @@ mod title {
         for (idx, step) in cfg.steps.iter().enumerate() {
             match step {
                 Step::WaitWorld { press_a, timeout_s, settle_s } => {
-                    tracing::info!(step = idx + 1, press_a, timeout_s, settle_s, "BENCH_STEP: waiting for player in 3D world");
+                    let fast = fast_enter();
+                    let (first_press, press_interval) = enter_cadence(fast);
+                    tracing::info!(
+                        step = idx + 1,
+                        press_a,
+                        timeout_s,
+                        settle_s,
+                        fast_enter = fast,
+                        first_press_s = first_press.as_secs_f64(),
+                        press_interval_ms = press_interval.as_millis() as u64,
+                        "BENCH_STEP: waiting for player in 3D world"
+                    );
                     let start = Instant::now();
                     let limit = Duration::from_secs_f64((*timeout_s).max(1.0));
                     let mut last_press = Instant::now() - Duration::from_secs(10);
@@ -1429,6 +1540,8 @@ mod title {
                             clear_pad_state();
                             tracing::info!(
                                 elapsed_s = format_args!("{:.1}", start.elapsed().as_secs_f64()),
+                                world_start_s = format_args!("{:.1}", run_start.elapsed().as_secs_f64()),
+                                draws = victory_gpu::draws_total(),
                                 x = format_args!("{:.2}", pos.x),
                                 y = format_args!("{:.2}", pos.y),
                                 z = format_args!("{:.2}", pos.z),
@@ -1439,13 +1552,13 @@ mod title {
                             entered = true;
                             break;
                         }
-                        if *press_a && start.elapsed() >= Duration::from_secs(4) && last_press.elapsed() >= Duration::from_millis(1600) {
+                        if *press_a && start.elapsed() >= first_press && last_press.elapsed() >= press_interval {
                             set_pad_state(BenchPad { buttons: BTN_A, ..BenchPad::default() });
                             std::thread::sleep(Duration::from_millis(140));
                             clear_pad_state();
                             last_press = Instant::now();
                         } else {
-                            std::thread::sleep(Duration::from_millis(200));
+                            std::thread::sleep(Duration::from_millis(if fast { 150 } else { 200 }));
                         }
                     }
                     clear_pad_state();
@@ -1457,6 +1570,12 @@ mod title {
                     if *settle_s > 0.0 {
                         tracing::info!(settle_s, "BENCH_WORLD_SETTLE: waiting for post-load world intro / camera handoff");
                         std::thread::sleep(Duration::from_secs_f64(*settle_s));
+                    }
+                    // Opt-in world-anchored window (`VICTORY_BENCH_WORLD_SECONDS`):
+                    // the clock starts here, not at process start, and the summary
+                    // covers strictly in-world frames past the load skip.
+                    if let Some(world_secs) = world_seconds() {
+                        world_window(run_start, world_secs);
                     }
                 }
                 Step::FreePlayer { exit_vehicle, nudge_s } => {
@@ -2055,6 +2174,45 @@ mod tests {
         assert_eq!(pad_state(), Some(p));
         clear_pad_state();
         assert_eq!(pad_state(), None);
+    }
+
+    #[test]
+    fn world_seconds_parses_bounds() {
+        assert_eq!(parse_world_seconds("14"), None);
+        assert_eq!(parse_world_seconds("15"), Some(15));
+        assert_eq!(parse_world_seconds(" 120 "), Some(120));
+        assert_eq!(parse_world_seconds("14400"), Some(14_400));
+        assert_eq!(parse_world_seconds("14401"), None);
+        assert_eq!(parse_world_seconds("abc"), None);
+    }
+
+    #[test]
+    fn world_skip_is_ten_seconds_for_short_runs() {
+        assert_eq!(world_skip_seconds(15), 10.0);
+        assert_eq!(world_skip_seconds(45), 10.0);
+        assert_eq!(world_skip_seconds(46), 15.0);
+        assert_eq!(world_skip_seconds(14_400), 15.0);
+    }
+
+    #[test]
+    fn fast_enter_switch_parses_common_spellings() {
+        for on in ["1", "true", "on", "yes", " TRUE "] {
+            assert!(parse_fast_enter(on), "{on:?} turns fast enter on");
+        }
+        for off in ["0", "", "false", "off", "2", "fast"] {
+            assert!(!parse_fast_enter(off), "{off:?} leaves fast enter off");
+        }
+    }
+
+    #[test]
+    fn fast_enter_taps_sooner_and_faster_than_the_default() {
+        let (first, interval) = enter_cadence(false);
+        assert_eq!(first, Duration::from_secs(4));
+        assert_eq!(interval, Duration::from_millis(1600));
+        let (fast_first, fast_interval) = enter_cadence(true);
+        assert_eq!(fast_first, Duration::from_secs(1));
+        assert_eq!(fast_interval, Duration::from_millis(400));
+        assert!(fast_first < first && fast_interval < interval);
     }
 
     #[cfg(all(windows, target_arch = "x86_64"))]

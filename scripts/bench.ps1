@@ -47,6 +47,11 @@
 .EXAMPLE
     # Parse the latest log without running the game:
     scripts\bench.ps1 -ParseLog
+
+.EXAMPLE
+    # Anchor the summary to the first in-world frame and get past the start
+    # screens faster on repeated launches (xmem #701):
+    scripts\bench.ps1 -Exe C:\path\to\your\title.exe -WorldSeconds 120 -FastEnter
 #>
 param(
     [string]$Exe,
@@ -65,6 +70,11 @@ param(
     [switch]$Safe,
     [switch]$Report,
     [switch]$Unmute,
+    # World-anchored timing (xmem #701): the countdown starts on the first
+    # in-world frame instead of process start, and menu/loading frames are
+    # excluded from the summary.
+    [ValidateRange(15, 14400)][int]$WorldSeconds = -1,
+    [switch]$FastEnter,
     [hashtable]$More = @{}
 )
 
@@ -81,8 +91,45 @@ function Parse-BenchLog {
     $lines = Get-Content -Path $Path
     $spots = [System.Collections.Generic.List[object]]::new()
     $cur = $null
+    # World-anchored window (`VICTORY_BENCH_WORLD_SECONDS`): starts on the first
+    # in-world frame, so its seconds are directly comparable across launches.
+    $world = $null
 
     foreach ($line in $lines) {
+        if ($line -match 'BENCH_WORLD_START') {
+            $world = [PSCustomObject]@{
+                WorldStartS = $null
+                Draws       = $null
+                SkipS       = $null
+                Seconds     = $null
+                ElapsedS    = $null
+                Frames      = $null
+                AvgFps      = $null
+                P1Low       = $null
+                P95Ms       = $null
+                P99Ms       = $null
+                MaxMs       = $null
+                Gt50        = $null
+                Gt100       = $null
+            }
+            if ($line -match 'world_start_s=([0-9.]+)') { $world.WorldStartS = [double]$Matches[1] }
+            if ($line -match 'draws=([0-9]+)') { $world.Draws = [int]$Matches[1] }
+            if ($line -match 'skip_s=([0-9.]+)') { $world.SkipS = [double]$Matches[1] }
+            if ($line -match 'seconds=([0-9]+)') { $world.Seconds = [int]$Matches[1] }
+            continue
+        }
+        if ($line -match 'BENCH_WORLD_END' -and $null -ne $world) {
+            if ($line -match 'elapsed_s=([0-9.]+)') { $world.ElapsedS = [double]$Matches[1] }
+            if ($line -match 'frames=([0-9]+)') { $world.Frames = [int]$Matches[1] }
+            if ($line -match 'avg_fps=([0-9.]+)') { $world.AvgFps = [double]$Matches[1] }
+            if ($line -match 'p1_low=([0-9.]+)') { $world.P1Low = [double]$Matches[1] }
+            if ($line -match 'p95_ms=([0-9.]+)') { $world.P95Ms = [double]$Matches[1] }
+            if ($line -match 'p99_ms=([0-9.]+)') { $world.P99Ms = [double]$Matches[1] }
+            if ($line -match 'max_ms=([0-9.]+)') { $world.MaxMs = [double]$Matches[1] }
+            if ($line -match 'gt50=([0-9]+)') { $world.Gt50 = [int]$Matches[1] }
+            if ($line -match 'gt100=([0-9]+)') { $world.Gt100 = [int]$Matches[1] }
+            continue
+        }
         if ($line -match 'BENCH_SPOT_START.*spot=(\S+)' -or $line -match 'spot=(\S+).*BENCH_SPOT_START') {
             $cur = [PSCustomObject]@{
                 Spot        = $Matches[1].Trim('"')
@@ -139,8 +186,30 @@ function Parse-BenchLog {
         }
     }
 
+    $fmt = {
+        param($value, $format)
+        if ($null -ne $value) { $format -f $value } else { '-' }
+    }
+
     if ($spots.Count -eq 0) {
-        Write-Host "No BENCH_SPOT_START / BENCH_SPOT_END markers found in $Path" -ForegroundColor Yellow
+        if ($null -eq $world) {
+            Write-Host "No BENCH_SPOT_START / BENCH_SPOT_END or BENCH_WORLD_START markers found in $Path" -ForegroundColor Yellow
+            return
+        }
+        Write-Host ""
+        Write-Host "World-anchored summary: $Path" -ForegroundColor Cyan
+        [PSCustomObject]@{
+            'World start (s)' = & $fmt $world.WorldStartS '{0:N1}'
+            'Window (s)'      = & $fmt $world.Seconds '{0:N0}'
+            'Skipped (s)'     = & $fmt $world.SkipS '{0:N1}'
+            'Elapsed (s)'     = & $fmt $world.ElapsedS '{0:N1}'
+            Frames            = & $fmt $world.Frames '{0:N0}'
+            AvgFPS            = & $fmt $world.AvgFps '{0:N1}'
+            'P1 low'          = & $fmt $world.P1Low '{0:N1}'
+            'P95 ms'          = & $fmt $world.P95Ms '{0:N1}'
+            'P99 ms'          = & $fmt $world.P99Ms '{0:N1}'
+            'Max ms'          = & $fmt $world.MaxMs '{0:N1}'
+        } | Format-Table -AutoSize
         return
     }
 
@@ -169,6 +238,19 @@ function Parse-BenchLog {
         }
     }
     $rows | Format-Table -AutoSize
+
+    if ($null -ne $world) {
+        Write-Host ("World-anchored window: {0} s from world start (skipped {1} s, {2} frames, {3} fps avg, 1% low {4}, p99 {5} ms)" -f
+            (& $fmt $world.Seconds '{0:N0}'),
+            (& $fmt $world.SkipS '{0:N1}'),
+            (& $fmt $world.Frames '{0:N0}'),
+            (& $fmt $world.AvgFps '{0:N1}'),
+            (& $fmt $world.P1Low '{0:N1}'),
+            (& $fmt $world.P99Ms '{0:N1}')) -ForegroundColor Cyan
+        Write-Host ("  world_start_s={0} draws={1}" -f
+            (& $fmt $world.WorldStartS '{0:N1}'),
+            (& $fmt $world.Draws '{0:N0}')) -ForegroundColor DarkGray
+    }
 
     if ($Report) {
         # A machine-readable scorecard and a zip of it with the log, for
@@ -205,6 +287,22 @@ function Parse-BenchLog {
             gpu       = if ($gpu) { $gpu.Name } else { $null }
             driver    = if ($gpu) { $gpu.DriverVersion } else { $null }
             spots     = @($reportSpots)
+            world     = if ($null -ne $world) {
+                [PSCustomObject]@{
+                    world_start_s = $world.WorldStartS
+                    seconds       = $world.Seconds
+                    skip_s        = $world.SkipS
+                    elapsed_s     = $world.ElapsedS
+                    frames        = $world.Frames
+                    avg_fps       = $world.AvgFps
+                    p1_low        = $world.P1Low
+                    p95_ms        = $world.P95Ms
+                    p99_ms        = $world.P99Ms
+                    max_ms        = $world.MaxMs
+                    gt50          = $world.Gt50
+                    gt100         = $world.Gt100
+                }
+            } else { $null }
         }
         $json = [System.IO.Path]::ChangeExtension($Path, '.scorecard.json')
         $zip = [System.IO.Path]::ChangeExtension($Path, '.scorecard.zip')
@@ -262,6 +360,13 @@ if (-not $Exe) {
 $playScript = Join-Path $PSScriptRoot 'play.ps1'
 $envOverrides = @{}
 foreach ($k in $More.Keys) { $envOverrides[$k] = $More[$k] }
+if ($WorldSeconds -ge 0) { $envOverrides['VICTORY_BENCH_WORLD_SECONDS'] = [string]$WorldSeconds }
+if ($FastEnter) { $envOverrides['VICTORY_BENCH_FAST_ENTER'] = '1' }
+if ($WorldSeconds -ge 0 -or $FastEnter) {
+    Write-Host ("World-anchored timing: {0}{1}" -f
+        $(if ($WorldSeconds -ge 0) { "window=$($WorldSeconds)s" } else { 'window=from process start' }),
+        $(if ($FastEnter) { ', fast enter' } else { '' })) -ForegroundColor Cyan
+}
 if ($Recomp -and -not $envOverrides.ContainsKey('VICTORY_RECOMP')) {
     $envOverrides['VICTORY_RECOMP'] = $Recomp
 }

@@ -202,6 +202,14 @@ pub fn frames_begun() -> u64 {
     frame::current()
 }
 
+/// Draws the host has run for the title so far. The benchmark's world-start
+/// marker logs it, so a `BENCH_WORLD_START` line can be matched against the
+/// title's first in-world frame (`draws >= 500`) even when tooling re-reads
+/// the log later.
+pub fn draws_total() -> u64 {
+    draw::drawn()
+}
+
 /// Begins collecting per-frame deltas (in ms) for automated benchmarks.
 pub fn bench_sample_begin() {
     frame::bench_sample_begin();
