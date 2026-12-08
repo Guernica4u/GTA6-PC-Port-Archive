@@ -43,6 +43,17 @@ const CACHED_MS: f64 = 100.0;
 /// a run (or another tool) started meanwhile, one is the warm's own.
 const PROCESSES: usize = 8;
 
+/// A GiB in bytes.
+const GIB: u64 = 1 << 30;
+
+/// Free memory kept for the rest of the PC before warm jobs are counted
+/// (RAZDA4A-ENGINE P01.1's reserve).
+const MEMORY_RESERVE: u64 = GIB;
+
+/// What one warm job at once is estimated to hold of that memory (RAZDA4A-ENGINE
+/// P01.1: 512 MiB for each process that opens its own graphics device).
+const MEMORY_PER_JOB: u64 = 512 << 20;
+
 /// After the fingerprint in `warm-done.txt`: made by a warm that kept to the
 /// driver's cache parts. Lines of earlier warms (the fingerprint alone) may
 /// have been made where no run reads them: they are made again (most come
@@ -78,6 +89,39 @@ fn processes_and_threads_for(
 #[cfg(test)]
 fn processes_and_threads(jobs: usize, others: usize, asked: Option<usize>) -> Option<(usize, usize)> {
     processes_and_threads_for(jobs, others, asked, true)
+}
+
+/// How many warm jobs at once `avail_phys` and `avail_pagefile` bytes of free
+/// memory fit at [`MEMORY_PER_JOB`] each after [`MEMORY_RESERVE`] is left for
+/// everything else: at least one, and never more than the logical CPUs
+/// (RAZDA4A-ENGINE P01.1's `PipelineJobs` estimate).
+fn jobs_memory_allows(avail_phys: u64, avail_pagefile: u64, cores: usize) -> usize {
+    let free = avail_phys.min(avail_pagefile);
+    let budget = free.saturating_sub(MEMORY_RESERVE) / MEMORY_PER_JOB;
+    budget.clamp(1, cores.max(1) as u64) as usize
+}
+
+/// The jobs at once to warm with: `asked`, or fewer when the free memory
+/// [`available_memory`] found fits fewer; `asked` when it could not be read.
+/// `asked` is what `--jobs` asked for (or the default), so this never starts
+/// more jobs at once than were asked for.
+fn jobs_at_once(asked: usize, memory: Option<(u64, u64)>, cores: usize) -> usize {
+    let Some((avail_phys, avail_pagefile)) = memory else {
+        return asked;
+    };
+    asked.min(jobs_memory_allows(avail_phys, avail_pagefile, cores))
+}
+
+/// Free physical memory and free pagefile (commit), in bytes, from
+/// `GlobalMemoryStatusEx`; `None` when Windows will not say.
+fn available_memory() -> Option<(u64, u64)> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    // SAFETY: plain data the call fills in.
+    let mut status: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    status.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+    // SAFETY: a sized structure.
+    let ok = unsafe { GlobalMemoryStatusEx(&mut status) } != 0;
+    ok.then_some((status.ullAvailPhys, status.ullAvailPageFile))
 }
 
 /// How a process ends that stopped at a pipeline the host refused (see
@@ -278,7 +322,29 @@ pub fn run(
     let all = select_pipelines_grouped(&keys, &groups, &done, &bad, &early, again, used, limit);
     let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
     let default_jobs = if cores > 4 { cores - 1 } else { cores };
-    let jobs = jobs.unwrap_or(default_jobs).max(1);
+    let asked_jobs = jobs.unwrap_or(default_jobs).max(1);
+    let memory = available_memory();
+    let jobs = jobs_at_once(asked_jobs, memory, cores);
+    match memory {
+        Some((avail_phys, avail_pagefile)) => {
+            let allows = jobs_memory_allows(avail_phys, avail_pagefile, cores);
+            let free_gib = avail_phys.min(avail_pagefile) as f64 / GIB as f64;
+            if jobs < asked_jobs {
+                println!(
+                    "note: {free_gib:.1} GiB free (physical and commit) fits {allows} warm jobs at once after a 1 GiB \
+                     reserve at 512 MiB each (each job's process opens a graphics device): {jobs} at once, not {asked_jobs}"
+                );
+            } else {
+                println!(
+                    "note: {free_gib:.1} GiB free (physical and commit) fits {allows} warm jobs at once after a 1 GiB \
+                     reserve at 512 MiB each: memory is not the limit, {jobs} at once"
+                );
+            }
+        }
+        None => println!(
+            "note: could not read free memory (GlobalMemoryStatusEx failed): {jobs} warm jobs at once, as before"
+        ),
+    }
     let adapter = victory_shader::emit::host::probe_preferred_adapter();
     let is_nvidia = adapter.as_ref().is_some_and(|a| a.vendor.is_nvidia());
     let amd_cache_limit = !is_nvidia;
@@ -1139,6 +1205,40 @@ mod tests {
         assert_eq!(processes_and_threads(2, 0, Some(5)), Some((2, 1)));
         // NVIDIA does not hit AMD's 10-part DxcCache limit.
         assert_eq!(processes_and_threads_for(21, 9, None, false), Some((8, 3)));
+    }
+
+    #[test]
+    fn memory_aware_jobs_table() {
+        let gib = |n: u64| n << 30;
+        // High RAM: the logical CPUs are the limit, not memory.
+        assert_eq!(jobs_memory_allows(gib(64), gib(64), 16), 16);
+        assert_eq!(jobs_memory_allows(gib(64), gib(64), 4), 4);
+        // 8 GiB free: (8 - 1) GiB of budget / 512 MiB each.
+        assert_eq!(jobs_memory_allows(gib(8), gib(8), 16), 14);
+        // Low RAM: the 1 GiB reserve rounds the budget away, but one job always runs.
+        assert_eq!(jobs_memory_allows(gib(2), gib(2), 16), 2);
+        assert_eq!(jobs_memory_allows(gib(1), gib(1), 16), 1);
+        assert_eq!(jobs_memory_allows(0, 0, 16), 1);
+        // Pagefile (commit) limited: the smaller of the two counts.
+        assert_eq!(jobs_memory_allows(gib(32), gib(3), 16), 4);
+        assert_eq!(jobs_memory_allows(gib(32), gib(1), 16), 1);
+        // No logical processors counted is still one job.
+        assert_eq!(jobs_memory_allows(gib(64), gib(64), 0), 1);
+    }
+
+    #[test]
+    fn memory_aware_jobs_never_exceed_jobs_asked_and_keep_the_old_count_when_memory_is_unknown() {
+        let gib = |n: u64| n << 30;
+        // --jobs asks for a ceiling: free memory cannot raise it.
+        assert_eq!(jobs_at_once(4, Some((gib(64), gib(64))), 16), 4);
+        // ... and it lowers it when free memory fits fewer, never under one.
+        assert_eq!(jobs_at_once(8, Some((gib(2), gib(2))), 16), 2);
+        assert_eq!(jobs_at_once(1, Some((gib(2), gib(2))), 16), 1);
+        // The default (cores - 1) is capped by available memory.
+        assert_eq!(jobs_at_once(15, Some((gib(3), gib(3))), 16), 4);
+        // Unknown free memory: exactly what was asked, as before this cap.
+        assert_eq!(jobs_at_once(15, None, 16), 15);
+        assert_eq!(jobs_at_once(32, None, 16), 32);
     }
 
     #[test]

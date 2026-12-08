@@ -348,10 +348,11 @@ enum Command {
     /// for this invocation.
     #[cfg(windows)]
     Warm {
-        /// Pipelines made at once (default: two thirds of the logical cores),
-        /// on threads of at most 8 processes: AMD's driver keeps what only 10
-        /// processes of one executable compile at a time where the runs read
-        /// it (`VICTORY_WARM_PROCESSES` sets the processes).
+        /// Pipelines made at once (default: one less than the logical cores;
+        /// free memory may start fewer), on threads of at most 8 processes:
+        /// AMD's driver keeps what only 10 processes of one executable compile
+        /// at a time where the runs read it (`VICTORY_WARM_PROCESSES` sets the
+        /// processes).
         #[arg(long, value_parser = parse_jobs)]
         jobs: Option<usize>,
         /// At most this many pipelines.
