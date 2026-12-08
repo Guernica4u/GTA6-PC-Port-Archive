@@ -853,7 +853,7 @@ impl State {
         self.root_uav_slots.clear();
         // The lists name the slots given back: built again at their next
         // bind (the tables stay described).
-        self.table_slots.iter_mut().flatten().for_each(SlotTable::release);
+        release_table_slots(&mut self.table_slots, SLOT_HISTORY_KEEP_BYTES);
         for (_, mut b) in self.persistent.drain() {
             b.reuse();
             if self.built_pool.len() < BUILT_POOL_MOST {
@@ -1035,16 +1035,29 @@ struct SlotTable {
     /// Pointer-swapped with `built` (8 B swap instead of moving `Built`).
     #[allow(clippy::vec_box)]
     history: Vec<Box<Built>>,
+    /// Cached retained bytes of `history` after the last `release()`, so
+    /// untouched slots are summed without chasing `Box<Built>` pointers.
+    history_bytes: usize,
     next_evict: u8,
+    /// Set whenever this slot is bound or mutated; cleared by `release()` so
+    /// `State::tables_done` skips untouched root slots.
+    touched: bool,
 }
 
 /// Max capacity kept per vector inside a [`Built`] across list resets.
 const BUILT_KEEP_BYTES: usize = 4 << 10;
+/// Max aggregate bytes retained across all [`SlotTable::history`] entries of
+/// one [`State`] after list end or reset.
+const SLOT_HISTORY_KEEP_BYTES: usize = 256 << 10;
 /// Max recycled [`Built`] boxes kept per idle [`State`].
 const BUILT_POOL_MOST: usize = 8;
 
+fn vec_bytes<T>(v: &Vec<T>) -> usize {
+    v.capacity().saturating_mul(std::mem::size_of::<T>())
+}
+
 fn reuse_built_vec<T>(v: &mut Vec<T>) {
-    if v.capacity().saturating_mul(std::mem::size_of::<T>()) > BUILT_KEEP_BYTES {
+    if vec_bytes(v) > BUILT_KEEP_BYTES {
         *v = Vec::new();
     } else {
         v.clear();
@@ -1052,6 +1065,20 @@ fn reuse_built_vec<T>(v: &mut Vec<T>) {
 }
 
 impl Built {
+    /// Approximate heap bytes retained by this [`Built`] box and its vectors.
+    fn retained_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            .saturating_add(vec_bytes(&self.entries))
+            .saturating_add(vec_bytes(&self.owing))
+            .saturating_add(vec_bytes(&self.at))
+            .saturating_add(vec_bytes(&self.words))
+            .saturating_add(vec_bytes(&self.bytes))
+            .saturating_add(vec_bytes(&self.records))
+            .saturating_add(vec_bytes(&self.before))
+            .saturating_add(vec_bytes(&self.before_bytes))
+            .saturating_add(vec_bytes(&self.found))
+    }
+
     /// Empties the built list and drops oversized per-vector capacities so
     /// idle command lists do not retain megabytes of descriptor-table scratch.
     fn reuse(&mut self) {
@@ -1072,13 +1099,38 @@ impl Built {
 
 impl SlotTable {
     fn release(&mut self) {
+        if !self.touched {
+            return;
+        }
+        self.touched = false;
         self.built.reuse();
-        self.history.iter_mut().for_each(|h| h.reuse());
+        let mut bytes = 0usize;
+        for h in &mut self.history {
+            h.reuse();
+            bytes = bytes.saturating_add(h.retained_bytes());
+        }
+        self.history_bytes = bytes;
+    }
+
+    fn evict_history_to_fit(&mut self, excess: &mut usize) {
+        while *excess > 0 {
+            let Some(popped) = self.history.pop() else {
+                break;
+            };
+            let b = popped.retained_bytes();
+            *excess = excess.saturating_sub(b);
+            self.history_bytes = self.history_bytes.saturating_sub(b);
+        }
+        if self.history.is_empty() {
+            self.history.shrink_to_fit();
+            self.next_evict = 0;
+        }
     }
 
     fn forget(&mut self) {
         self.table = 0;
         self.described = Described::None;
+        self.touched = true;
         self.release();
         self.built.layout = 0;
         for h in &mut self.history {
@@ -1088,6 +1140,7 @@ impl SlotTable {
     }
 
     fn select_layout(&mut self, layout: u64) {
+        self.touched = true;
         if self.built.layout == layout {
             self.built.prior = self.built.made;
             self.built.made = false;
@@ -1112,6 +1165,41 @@ impl SlotTable {
         self.built.prior = false;
         self.built.made = false;
     }
+}
+
+fn trim_history_budget(table_slots: &mut [Vec<SlotTable>; 2], total_history: usize, budget: usize) {
+    if total_history <= budget {
+        return;
+    }
+    let mut excess = total_history - budget;
+    for s in table_slots.iter_mut().flatten() {
+        if excess == 0 {
+            break;
+        }
+        if s.history_bytes > 0 {
+            s.evict_history_to_fit(&mut excess);
+        }
+    }
+}
+
+fn release_table_slots(table_slots: &mut [Vec<SlotTable>; 2], budget: usize) {
+    let mut total_history = 0usize;
+    for s in table_slots.iter_mut().flatten() {
+        if s.touched {
+            s.release();
+        }
+        total_history = total_history.saturating_add(s.history_bytes);
+    }
+    trim_history_budget(table_slots, total_history, budget);
+}
+
+fn forget_table_slots(table_slots: &mut [Vec<SlotTable>; 2], budget: usize) {
+    let mut total_history = 0usize;
+    for s in table_slots.iter_mut().flatten() {
+        s.forget();
+        total_history = total_history.saturating_add(s.history_bytes);
+    }
+    trim_history_budget(table_slots, total_history, budget);
 }
 
 /// What an entry's word in a list is, for a walk again of the list
@@ -2422,7 +2510,7 @@ impl State {
         seen.clear();
         root_uav_slots.reuse();
         // (Kept with bounded vectors' room: a list reset forgets them.)
-        table_slots.iter_mut().flatten().for_each(SlotTable::forget);
+        forget_table_slots(table_slots, SLOT_HISTORY_KEEP_BYTES);
         for (_, mut b) in persistent.drain() {
             b.reuse();
             if built_pool.len() < BUILT_POOL_MOST {
@@ -2664,6 +2752,7 @@ impl State {
             at.select_layout(layout);
             (at.table, at.described) = (handle, Described::Transient(layout));
         } else if at.table != handle || at.described == Described::None {
+            at.touched = true;
             (at.table, at.described, at.built.made) = (handle, crate::tablefill::unfilled(handle), false);
         }
         set(self.roots(compute), slot, Root::Table(handle));
@@ -5954,7 +6043,11 @@ impl State {
     /// persistent table's), made empty where there is none yet.
     fn built_mut(&mut self, compute: bool, at: At) -> &mut Box<Built> {
         match at {
-            At::Slot(slot) => &mut self.table_slots[usize::from(compute)][usize::from(slot)].built,
+            At::Slot(slot) => {
+                let s = &mut self.table_slots[usize::from(compute)][usize::from(slot)];
+                s.touched = true;
+                &mut s.built
+            }
             At::Persistent(i) => {
                 let pool = &mut self.built_pool;
                 self.persistent.entry(i).or_insert_with(|| pool.pop().unwrap_or_default())
@@ -8036,6 +8129,215 @@ mod slot_table_tests {
             slot.select_layout(layout);
             assert!(!slot.built.prior, "after forget(), layout {layout} must not report prior");
         }
+    }
+
+    #[test]
+    fn slot_table_history_release_enforces_aggregate_byte_budget_and_skips_untouched() {
+        let mut table_slots: [Vec<SlotTable>; 2] = [
+            (0..8).map(|_| SlotTable::default()).collect(),
+            (0..4).map(|_| SlotTable::default()).collect(),
+        ];
+
+        // Fill 12 slots across graphics + compute with 5 alternating layouts each
+        // (1 current + 4 in history) and allocate scratch vectors under the per-vec cap.
+        for (kind, slots) in table_slots.iter_mut().enumerate() {
+            for (idx, slot) in slots.iter_mut().enumerate() {
+                let base = ((kind as u64) << 16) | ((idx as u64) << 8);
+                for step in 1..=5u64 {
+                    let layout = base + step;
+                    slot.select_layout(layout);
+                    slot.built.layout = layout;
+                    slot.built.made = true;
+                    slot.built.words.reserve(512);
+                    slot.built.records.reserve(64);
+                    slot.built.entries.reserve(256);
+                }
+                assert_eq!(slot.history.len(), 4);
+                assert!(slot.touched);
+            }
+        }
+
+        // First verify the real state budget (256 KiB) and also a tighter budget (32 KiB)
+        // that forces eviction across multiple slots.
+        let tight_budget = 32 << 10;
+        let raw_before: usize = table_slots
+            .iter()
+            .flatten()
+            .flat_map(|s| s.history.iter())
+            .map(|h| h.retained_bytes())
+            .sum();
+        assert!(raw_before > tight_budget, "test setup must exceed budget ({raw_before} <= {tight_budget})");
+
+        super::release_table_slots(&mut table_slots, tight_budget);
+
+        let actual_after: usize = table_slots
+            .iter()
+            .flatten()
+            .flat_map(|s| s.history.iter())
+            .map(|h| h.retained_bytes())
+            .sum();
+        let cached_after: usize = table_slots.iter().flatten().map(|s| s.history_bytes).sum();
+        assert_eq!(actual_after, cached_after, "cached history_bytes must match actual retained bytes");
+        assert!(
+            actual_after <= tight_budget,
+            "aggregate retained history bytes {actual_after} exceeded budget {tight_budget}"
+        );
+        for slot in table_slots.iter().flatten() {
+            assert!(!slot.touched, "release_table_slots must clear touched flag");
+            assert!(!slot.built.made);
+            for h in &slot.history {
+                assert!(!h.made);
+            }
+        }
+
+        // Releasing again when no slot was touched must keep bytes bounded and untouched.
+        super::release_table_slots(&mut table_slots, super::SLOT_HISTORY_KEEP_BYTES);
+        assert!(table_slots.iter().flatten().all(|s| !s.touched));
+        assert!(table_slots.iter().flatten().map(|s| s.history_bytes).sum::<usize>() <= tight_budget);
+    }
+
+    #[test]
+    #[ignore = "benchmark"]
+    fn benchmark_slot_table_alternating_layouts_ab() {
+        const SLOTS: usize = 8;
+        const LAYOUTS: usize = 4;
+        const ENTRIES: usize = 64;
+        const FILLS: usize = 20_000;
+        const TRIALS: usize = 11;
+
+        // Pre-built raw 32-byte descriptor records (valid staged-record shape) per layout.
+        let raw_tables: Vec<Vec<[u64; 4]>> = (1..=LAYOUTS as u64)
+            .map(|layout| {
+                (0..ENTRIES as u64)
+                    .map(|k| [layout.wrapping_mul(0x1000) + k * 64, 0x100, k, layout])
+                    .collect()
+            })
+            .collect();
+
+        fn rebuild_entry(raw: [u64; 4]) -> u32 {
+            // Mirrors the real miss path: decode the 32-byte record via staged_record_from_raw
+            // and view_from_raw instead of carrying the cached word.
+            let decoded = crate::descriptor::staged_record_from_raw(raw);
+            let tag = match decoded {
+                Some(r) => u64::from(r.i).wrapping_add(u64::from(r.generation)),
+                None => u64::from(crate::descriptor::view_from_raw(raw).is_some()) ^ raw[0],
+            };
+            std::hint::black_box((tag ^ (tag >> 32)) as u32)
+        }
+
+        fn run_single_built(raw_tables: &[Vec<[u64; 4]>]) -> (std::time::Duration, usize, usize) {
+            let mut built: Vec<Box<super::Built>> = (0..SLOTS).map(|_| Default::default()).collect();
+            let mut scratch = vec![0u32; ENTRIES];
+            let mut hits = 0usize;
+            let start = std::time::Instant::now();
+            for step in 0..FILLS {
+                let s = step % SLOTS;
+                let li = (step / SLOTS) % LAYOUTS;
+                let layout = li as u64 + 1;
+                let table = &raw_tables[li];
+                let b = &mut built[s];
+                if b.layout == layout && b.made && b.words.len() == ENTRIES {
+                    let mut same = true;
+                    for k in 0..ENTRIES {
+                        if b.records[k] != Some(table[k]) {
+                            same = false;
+                            break;
+                        }
+                    }
+                    if same {
+                        hits += 1;
+                        continue;
+                    }
+                }
+                b.layout = layout;
+                b.made = true;
+                b.words.clear();
+                b.records.clear();
+                for &raw in table {
+                    b.words.push(rebuild_entry(raw));
+                    b.records.push(Some(raw));
+                }
+                scratch.copy_from_slice(&b.words);
+                std::hint::black_box(&scratch);
+            }
+            let elapsed = start.elapsed();
+            for b in &mut built {
+                b.reuse();
+            }
+            let retained: usize = built.iter().map(|b| b.retained_bytes()).sum();
+            (elapsed, hits, retained)
+        }
+
+        fn run_history_4way(raw_tables: &[Vec<[u64; 4]>]) -> (std::time::Duration, usize, usize) {
+            let mut table_slots: [Vec<SlotTable>; 2] = [
+                (0..SLOTS).map(|_| SlotTable::default()).collect(),
+                Vec::new(),
+            ];
+            let mut scratch = vec![0u32; ENTRIES];
+            let mut hits = 0usize;
+            let start = std::time::Instant::now();
+            for step in 0..FILLS {
+                let s = step % SLOTS;
+                let li = (step / SLOTS) % LAYOUTS;
+                let layout = li as u64 + 1;
+                let table = &raw_tables[li];
+                let slot = &mut table_slots[0][s];
+                slot.select_layout(layout);
+                if slot.built.prior && slot.built.layout == layout && slot.built.words.len() == ENTRIES {
+                    let mut same = true;
+                    for k in 0..ENTRIES {
+                        if slot.built.records[k] != Some(table[k]) {
+                            same = false;
+                            break;
+                        }
+                    }
+                    if same {
+                        hits += 1;
+                        slot.built.made = true;
+                        continue;
+                    }
+                }
+                slot.built.layout = layout;
+                slot.built.words.clear();
+                slot.built.records.clear();
+                for &raw in table {
+                    slot.built.words.push(rebuild_entry(raw));
+                    slot.built.records.push(Some(raw));
+                }
+                scratch.copy_from_slice(&slot.built.words);
+                std::hint::black_box(&scratch);
+                slot.built.made = true;
+            }
+            let elapsed = start.elapsed();
+            super::release_table_slots(&mut table_slots, super::SLOT_HISTORY_KEEP_BYTES);
+            let retained_current: usize = table_slots[0].iter().map(|s| s.built.retained_bytes()).sum();
+            let retained_history: usize = table_slots[0].iter().map(|s| s.history_bytes).sum();
+            (elapsed, hits, retained_current + retained_history)
+        }
+
+        let mut base_times = Vec::with_capacity(TRIALS);
+        let mut hist_times = Vec::with_capacity(TRIALS);
+        let (mut base_hits, mut base_bytes) = (0, 0);
+        let (mut hist_hits, mut hist_bytes) = (0, 0);
+        for _ in 0..TRIALS {
+            let (t0, h0, b0) = run_single_built(&raw_tables);
+            let (t1, h1, b1) = run_history_4way(&raw_tables);
+            base_times.push(t0);
+            hist_times.push(t1);
+            (base_hits, base_bytes) = (h0, b0);
+            (hist_hits, hist_bytes) = (h1, b1);
+        }
+        base_times.sort();
+        hist_times.sort();
+        let med_base = base_times[TRIALS / 2].as_nanos() as f64 / FILLS as f64;
+        let med_hist = hist_times[TRIALS / 2].as_nanos() as f64 / FILLS as f64;
+        println!(
+            "SlotTable alternating 4 layouts x {SLOTS} slots ({FILLS} fills, {ENTRIES} entries):\n  baseline (1-way): median {med_base:.1} ns/fill, hits {base_hits}/{FILLS}, retained {base_bytes} B\n  PR #1229 (4-way): median {med_hist:.1} ns/fill, hits {hist_hits}/{FILLS}, retained {hist_bytes} B (history budget {} B)",
+            super::SLOT_HISTORY_KEEP_BYTES
+        );
+        assert!(hist_hits > base_hits);
+        assert!(med_hist < med_base);
+        assert!(hist_bytes <= super::SLOT_HISTORY_KEEP_BYTES + SLOTS * 40_000);
     }
 }
 

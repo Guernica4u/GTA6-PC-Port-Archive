@@ -5281,4 +5281,87 @@ mod tests {
         unsafe { host.device.CreateShaderResourceView(None::<&ID3D12Resource>, None, heap.cpu(0)) };
         assert!(host.log_messages().is_some(), "the debug layer is not on: the test told nothing");
     }
+
+    #[test]
+    #[ignore = "benchmark"]
+    fn benchmark_sampler_mirror_fast_vs_locked_ab() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::sync::{Arc, Barrier, Mutex};
+
+        const SLOTS: usize = 64;
+        const OPS_PER_THREAD: usize = 200_000;
+        const TRIALS: usize = 11;
+
+        let keys: Vec<u64> = (1..=SLOTS as u64).map(|i| i.wrapping_mul(0x9E37_79B9_7F4A_7C15)).collect();
+        let made_atomic: Arc<Vec<AtomicU64>> =
+            Arc::new(keys.iter().map(|&k| AtomicU64::new(k)).collect());
+        let stripe_lock: Arc<Mutex<Vec<u64>>> = Arc::new(Mutex::new(keys.clone()));
+
+        for threads in [1usize, 4usize] {
+            let mut locked_ns = Vec::with_capacity(TRIALS);
+            let mut fast_ns = Vec::with_capacity(TRIALS);
+
+            for _ in 0..TRIALS {
+                // Pre-change path: take stripe mutex and compare key.
+                let b0 = Arc::new(Barrier::new(threads));
+                let t0 = std::time::Instant::now();
+                std::thread::scope(|s| {
+                    for tid in 0..threads {
+                        let lock = Arc::clone(&stripe_lock);
+                        let keys_ref = &keys;
+                        let bar = Arc::clone(&b0);
+                        s.spawn(move || {
+                            bar.wait();
+                            let mut hits = 0usize;
+                            for i in 0..OPS_PER_THREAD {
+                                let idx = (i + tid * 7) & (SLOTS - 1);
+                                let k = keys_ref[idx];
+                                let g = lock.lock().unwrap();
+                                if g[idx] == k {
+                                    hits += 1;
+                                }
+                            }
+                            std::hint::black_box(hits);
+                        });
+                    }
+                });
+                locked_ns.push(t0.elapsed().as_nanos() as f64 / (OPS_PER_THREAD * threads) as f64);
+
+                // PR #1229 path: lock-free Acquire load on HostHeap::made[index].
+                let b1 = Arc::new(Barrier::new(threads));
+                let t1 = std::time::Instant::now();
+                std::thread::scope(|s| {
+                    for tid in 0..threads {
+                        let made = Arc::clone(&made_atomic);
+                        let keys_ref = &keys;
+                        let bar = Arc::clone(&b1);
+                        s.spawn(move || {
+                            bar.wait();
+                            let mut hits = 0usize;
+                            for i in 0..OPS_PER_THREAD {
+                                let idx = (i + tid * 7) & (SLOTS - 1);
+                                let k = keys_ref[idx];
+                                if made[idx].load(Ordering::Acquire) == k {
+                                    hits += 1;
+                                }
+                            }
+                            std::hint::black_box(hits);
+                        });
+                    }
+                });
+                fast_ns.push(t1.elapsed().as_nanos() as f64 / (OPS_PER_THREAD * threads) as f64);
+            }
+
+            locked_ns.sort_by(f64::total_cmp);
+            fast_ns.sort_by(f64::total_cmp);
+            let med_locked = locked_ns[TRIALS / 2];
+            let med_fast = fast_ns[TRIALS / 2];
+            println!(
+                "Sampler mirror hit ({threads} thread(s), {} ops): locked median {med_locked:.2} ns/op vs fast Acquire median {med_fast:.2} ns/op ({:.1}x faster)",
+                OPS_PER_THREAD * threads,
+                med_locked / med_fast.max(0.01)
+            );
+            assert!(med_fast < med_locked);
+        }
+    }
 }
