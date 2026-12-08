@@ -461,3 +461,7 @@ fieldset:disabled .step { opacity: .55; }
    on the badge is 4.6:1 or more. --need-ink (the testers meter) is set with the theme colours at the top. */
 .card.need { border: 2px solid transparent; background: linear-gradient(var(--bg), var(--bg)) padding-box, linear-gradient(120deg, #38bdf8 0%, #2f8cff 50%, #6366f1 100%) border-box; box-shadow: 0 6px 22px rgba(47, 140, 255, .16); }
 @keyframes need-shine { 0%, 62% { transform: translateX(-120%); } 100% { transform: translateX(120%); } }
+/* Nominate: Build | Mod (the mods catalogue, mods/). */
+.kind-switch { display: inline-flex; gap: 2px; padding: 4px; margin-bottom: 18px; border-radius: 999px; background: var(--soft); border: 1px solid var(--line); }
+.kind-switch a { padding: 7px 18px; border-radius: 999px; font-weight: 700; font-size: 14px; color: var(--muted); text-decoration: none; }
+.kind-switch a[aria-selected="true"] { background: var(--bg); color: var(--ink); box-shadow: var(--shadow); }

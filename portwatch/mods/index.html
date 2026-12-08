@@ -1,0 +1,112 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>GTA VI PC mods: open source launchers, menus and multiplayer | PortWatch</title>
+  <meta name="description" content="A catalogue of open source mods for the GTA VI PC builds: launchers, mod menus, multiplayer, script hooks, graphics and fixes, with testers' likes and which ports each one works on.">
+  <link rel="canonical" href="https://portwatch-vi.xyz/mods/">
+  <link rel="icon" href="../assets/img/favicon.svg" type="image/svg+xml">
+  <meta name="theme-color" content="#ffffff">
+  <meta property="og:title" content="GTA VI PC mods catalogue">
+  <meta property="og:description" content="Open source mods for the GTA VI PC builds, and which ports they work on, from PortWatch Lab testers.">
+  <meta property="og:url" content="https://portwatch-vi.xyz/mods/">
+  <!-- The site's light / dark / system setting (shared with the homepage and the Lab). -->
+  <script src="../assets/js/theme.js"></script>
+  <link rel="stylesheet" href="../assets/css/lab.css">
+  <link rel="stylesheet" href="../assets/css/mods.css">
+</head>
+<body class="mods-page">
+<div class="wrap">
+  <header class="lab-top nav-inner">
+    <a class="brand" href="../">PortWatch <b>Mods</b></a>
+    <nav>
+      <a href="../">Tracker</a>
+      <a href="../lab/">Lab</a>
+      <a href="../fps/">FPS estimator</a>
+      <a href="../lab/#nominate/mod">Nominate a mod</a>
+      <span id="who"></span>
+    </nav>
+  </header>
+
+  <section class="cat-hero">
+    <div>
+      <h1>Mods for the GTA VI PC builds</h1>
+    </div>
+    <!-- Three numbers, drawn by mods-app.js. -->
+    <div class="cat-stats" id="cat-stats"></div>
+  </section>
+
+  <div id="flash" class="notice hidden" role="status"></div>
+  <div id="pick"></div>
+
+  <!-- Filters: search, category, sort and "works on". Remembered in the address (#cat=…, #on=…). -->
+  <div class="cat-tools" role="search">
+    <label class="cat-search"><span class="sr-only">Search mods</span>
+      <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+      <input id="q" type="search" placeholder="Search mods" autocomplete="off">
+    </label>
+    <label class="cat-select"><span>Sort</span>
+      <select id="sort">
+        <option value="trending">Trending</option>
+        <option value="likes">Most liked</option>
+        <option value="stars">Most stars</option>
+        <option value="updated">Recently updated</option>
+        <option value="new">Newest</option>
+      </select>
+    </label>
+    <label class="cat-select"><span>Works on</span>
+      <select id="on"><option value="">Any port</option></select>
+    </label>
+  </div>
+  <div class="cat-chips" id="cats" role="group" aria-label="Categories"></div>
+
+  <div id="grid" class="cat-grid" aria-live="polite"><p class="muted">Loading the catalogue…</p></div>
+
+  <section id="waiting" class="cat-waiting" hidden>
+    <h2>Waiting for endorsements</h2>
+    <p class="muted small">Five endorsement points from Trusted Testers put a mod on the shelf. A Veteran's endorsement counts double.</p>
+    <div class="nom-grid" id="waiting-list"></div>
+  </section>
+
+  <details class="card how">
+    <summary><b>How the catalogue works</b></summary>
+    <ul class="how-list">
+      <li><b>Open source only.</b> Every mod is a public GitHub repository with a licence GitHub recognises (MIT, GPL, Apache and so on). A mod that loses its licence or its repository leaves the shelves.</li>
+      <li><b>Nominated like builds.</b> Trusted Testers nominate a mod in the Lab; five endorsement points list it. Staff can move or remove one.</li>
+      <li><b>Likes and "worked on" answers</b> come from Lab testers (anyone who has saved a PC). Three answers on a port make a verdict: it works when three in four say it worked. One or two answers show as an outline.</li>
+      <li><b>Repo details</b> (description, stars, last commit, licence) are read from GitHub every 2 hours. Trending is the stars gained in the last 7 days; mods with no commit for 60 days drop down.</li>
+      <li><b>Mod menus are for single-player and your own servers.</b> Anything that cheats in other people's sessions, or ships or links game files, is removed. PortWatch links source code only.</li>
+    </ul>
+  </details>
+</div>
+
+<!-- "Did it work?": the tester picks a build open in the Lab and says yes or no. -->
+<dialog class="mod-dlg" id="works-dlg" aria-labelledby="works-title">
+  <form method="dialog" id="works-form">
+    <h2 id="works-title">Did it work?</h2>
+    <p class="muted small" id="works-sub"></p>
+    <label>On which build? <select name="build" required></select></label>
+    <p class="small muted" id="works-current"></p>
+    <div class="works-pick">
+      <button class="btn yes" type="submit" value="yes">Yes, it worked</button>
+      <button class="btn no" type="submit" value="no">No, it didn't</button>
+    </div>
+    <div class="dlg-foot"><button class="btn link" type="submit" value="clear" id="works-clear" hidden>Take my answer back</button><button class="btn" type="submit" value="cancel" formnovalidate>Close</button></div>
+  </form>
+</dialog>
+
+<!-- Flag: Trusted Testers only; it goes to staff and changes nothing on the site. -->
+<dialog class="mod-dlg" id="flag-dlg" aria-labelledby="flag-title">
+  <form method="dialog" id="flag-form">
+    <h2 id="flag-title">Flag this mod</h2>
+    <p class="muted small">Staff read every flag. Nothing changes on the site until they act.</p>
+    <label>Why? <select name="reason" required></select></label>
+    <label>Note <em class="opt">optional</em> <textarea name="note" rows="2" maxlength="300"></textarea></label>
+    <div class="dlg-foot"><button class="btn" type="submit" value="cancel" formnovalidate>Cancel</button><button class="btn primary" type="submit" value="send">Send to staff</button></div>
+  </form>
+</dialog>
+
+<script type="module" src="../assets/js/mods-app.js"></script>
+</body>
+</html>

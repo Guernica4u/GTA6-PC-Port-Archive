@@ -286,6 +286,7 @@ export function buildSite(data) {
     { loc: SITE_URL, lastmod: updated || undefined },
     { loc: `${SITE_URL}news/`, lastmod: news[0]?.date },
     { loc: `${SITE_URL}fps/` }, // the fps estimator (fps/index.html, a static page; its data is live)
+    { loc: `${SITE_URL}mods/` }, // the mods catalogue (mods/index.html; data/mods.json and the Lab API)
     ...news.map((n) => ({ loc: articleUrl(n), lastmod: isDay(n.updatedAt) ? n.updatedAt : n.date })),
   ];
   const files = {

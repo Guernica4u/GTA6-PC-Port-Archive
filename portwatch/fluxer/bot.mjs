@@ -17,7 +17,7 @@
 //  - Every two minutes, asks the Lab API to send queued role changes (levels → roles).
 //  - Banned words staff add with !banword (removed + a warning) or !censor (removed only), !unbanword and
 //    !bannedwords: kept in the Lab database, read every 2 minutes.
-//  - Staff commands: !open, !hold, !reject, !retire, !untrust, !trust, !grant, !verify, !warn, !warnings,
+//  - Staff commands: !open, !hold, !reject, !retire, !mod, !modcat, !untrust, !trust, !grant, !verify, !warn, !warnings,
 //    !clearwarns, !mute, !unmute, !banword, !censor, !unbanword, !bannedwords.
 //
 // Optional settings: FLUXER_API (default https://fluxer.com/api/v1, the "api_public" address in
@@ -338,6 +338,17 @@ async function command(msg, member) {
     case '!hold': return act({ action: 'build', id: args[0], status: 'held' }, `\`${args[0]}\` is on hold: no new reports, scores frozen.`);
     case '!reject': return act({ action: 'build', id: args[0], status: 'rejected' }, `\`${args[0]}\` rejected.`);
     case '!retire': return act({ action: 'build', id: args[0], status: 'retired' }, `\`${args[0]}\` retired.`);
+    // Mods catalogue (mods/): !mod <id> <list|hold|reject|wait> and !modcat <id> <category>.
+    case '!mod': {
+      const MOD_STATUS = { list: 'listed', listed: 'listed', hold: 'held', reject: 'rejected', wait: 'nominated' };
+      const st = MOD_STATUS[(args[1] || '').toLowerCase()];
+      if (!args[0] || !st) return reply('Usage: `!mod <id> <list|hold|reject|wait>`');
+      return act({ action: 'mod', id: args[0], status: st }, `Mod \`${args[0]}\` is now ${st}.`);
+    }
+    case '!modcat': {
+      if (!args[0] || !args[1]) return reply('Usage: `!modcat <id> <launchers|menus|multiplayer|hooks|graphics|fixes|other>`');
+      return act({ action: 'mod', id: args[0], category: args[1].toLowerCase() }, `Mod \`${args[0]}\` moved to ${args[1].toLowerCase()}.`);
+    }
     case '!untrust': return act({ action: 'untrust', user: user(args[0]) }, 'Done. Their reports now count for nothing, and they keep at most the Tester role. They aren\'t told.');
     case '!trust': return act({ action: 'trust', user: user(args[0]) }, 'Done.');
     case '!grant': return act({ action: 'grant', user: user(args[0]), level: (args[1] || '').toLowerCase() }, `Done: they keep at least ${args[1] || '?'} until \`!grant <@user> none\`. Roles follow within a couple of minutes.`);
@@ -408,7 +419,7 @@ async function command(msg, member) {
       try { await mute(uid, null); } catch (e) { return reply(`Failed: ${e.message}`); }
       return reply('Unmuted.');
     }
-    case '!staffhelp': return reply('`!open <id> <owner/repo or -> <name>` · `!hold <id>` · `!reject <id>` · `!retire <id>` · `!untrust <@user>` · `!trust <@user>` · `!grant <@user> <tester|trusted|veteran|lead|none>` · `!verify <reportId>` · `!delreport <reportId>`\nModeration: `!labban <@user> [reason]` · `!labunban <@user>` (the Lab site; a Fluxer ban also bans there) · `!warn <@user> <reason>` · `!warnings <@user>` · `!clearwarns <@user>` · `!mute <@user> [hours] [reason]` · `!unmute <@user>`\nBanned words: `!banword <word>` (removed + a warning) · `!censor <word>` (removed, no warning) · `!unbanword <word>` · `!bannedwords` (sent by DM). Whole words only; `word*` or `*word` also catches longer words. Every third warning in 30 days mutes automatically: 1 h, then 24 h, then a week.');
+    case '!staffhelp': return reply('`!open <id> <owner/repo or -> <name>` · `!hold <id>` · `!reject <id>` · `!retire <id>` · `!mod <id> <list|hold|reject|wait>` · `!modcat <id> <category>` · `!untrust <@user>` · `!trust <@user>` · `!grant <@user> <tester|trusted|veteran|lead|none>` · `!verify <reportId>` · `!delreport <reportId>`\nModeration: `!labban <@user> [reason]` · `!labunban <@user>` (the Lab site; a Fluxer ban also bans there) · `!warn <@user> <reason>` · `!warnings <@user>` · `!clearwarns <@user>` · `!mute <@user> [hours] [reason]` · `!unmute <@user>`\nBanned words: `!banword <word>` (removed + a warning) · `!censor <word>` (removed, no warning) · `!unbanword <word>` · `!bannedwords` (sent by DM). Whole words only; `word*` or `*word` also catches longer words. Every third warning in 30 days mutes automatically: 1 h, then 24 h, then a week.');
   }
 }
 

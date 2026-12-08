@@ -170,6 +170,12 @@
   </section>
 
   <section id="view-nominate" class="view hidden">
+    <!-- Builds or mods (the mods catalogue, mods/). #nominate/mod opens on Mod. -->
+    <div class="kind-switch" role="tablist" aria-label="What to nominate">
+      <a role="tab" href="#nominate" data-kind="build" aria-selected="true">Build</a>
+      <a role="tab" href="#nominate/mod" data-kind="mod" aria-selected="false">Mod</a>
+    </div>
+    <div id="nominate-build">
     <h1>Nominate a build</h1>
     <!-- How a nomination opens, as a three-step strip (the squares are filled in by lab-app.js). -->
     <ol class="flow" id="nom-flow">
@@ -186,6 +192,21 @@
       <label>Why should it be tested? <textarea name="reason" rows="3" required minlength="20" maxlength="500"></textarea></label>
       <p><button class="btn primary" type="submit">Nominate</button></p>
     </form>
+    </div>
+
+    <div id="nominate-mod" hidden>
+    <h1>Nominate a mod</h1>
+    <p class="lede">For the <a href="../mods/">mods catalogue</a>: open source mods for the PC builds. Five endorsement points from Trusted Testers put it on the shelf.</p>
+    <div class="notice warn-line"><b>Open source GitHub repositories only</b>, with a licence GitHub recognises (MIT, GPL, Apache…). Mod menus must be for single-player or your own servers: nothing that cheats in other people's sessions, and no game files.</div>
+    <form id="mod-nominate-form" class="card">
+      <div class="row">
+        <label>GitHub repository <input name="repo" required placeholder="owner/name"></label>
+        <label>Category <select name="category" required></select></label>
+      </div>
+      <label>What does it do, and why does it belong here? <textarea name="reason" rows="3" required minlength="20" maxlength="500"></textarea></label>
+      <p><button class="btn primary" type="submit">Nominate mod</button></p>
+    </form>
+    </div>
   </section>
 
   <section id="view-me" class="view hidden">

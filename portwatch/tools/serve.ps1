@@ -7,7 +7,7 @@ param([int]$Port = 8080)
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $rootPrefix = $root.TrimEnd('\') + '\'
 $publicFiles = @('index.html', 'board.html')
-$publicDirs = @('assets', 'dashboard', 'data', 'lab', 'fps')
+$publicDirs = @('assets', 'dashboard', 'data', 'lab', 'fps', 'mods')
 # Also the list of file types that may be served.
 $mime = @{
   '.html' = 'text/html; charset=utf-8'; '.css' = 'text/css; charset=utf-8'

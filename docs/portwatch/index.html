@@ -35,6 +35,7 @@
   <link rel="preload" as="image" href="assets/img/hero-miami.jpg" fetchpriority="high">
   <link rel="stylesheet" href="assets/css/style.css">
   <link rel="stylesheet" href="assets/css/stats.css">
+  <link rel="stylesheet" href="assets/css/mods.css">
   <script src="assets/js/theme.js"></script>
   <script type="module" src="assets/js/app.js"></script>
 </head>
@@ -54,6 +55,7 @@
       </a>
       <nav class="nav-links" aria-label="Sections" data-i18n-attr="aria-label:nav.sections">
         <a href="#race" data-i18n="nav.race">Race</a>
+        <a href="mods/" data-i18n="nav.mods">Mods</a>
         <a href="#news" data-i18n="nav.news">News</a>
         <a href="#method" data-i18n="nav.scoring">Scoring</a>
         <!-- The Lab is a page of its own, so its tab wears the Lab's colours. -->
@@ -271,6 +273,21 @@
       </div>
     </section>
 
+    <!-- Mods: a small strip from the open source mods catalogue (data/mods.json, renderModsShelf in mods-shelf.js).
+         The whole catalogue is its own page, mods/. The deals banner goes after this, then News. -->
+    <section class="wrap section mods-section" id="mods" aria-labelledby="mods-title">
+      <div class="mods-card">
+        <div class="mods-head">
+          <div>
+            <h2 id="mods-title" data-i18n="mods.title">Mods</h2>
+            <p class="sub" data-i18n="mods.sub">Launchers, menus, multiplayer and fixes for the PC builds, nominated and tried by Lab testers.</p>
+          </div>
+          <a class="more-link" href="mods/" data-i18n="mods.all">Browse all mods</a>
+        </div>
+        <div id="mods-shelf"></div>
+      </div>
+    </section>
+
     <section class="wrap section" id="news" aria-labelledby="news-title">
       <div class="section-head">
         <div>
@@ -293,16 +310,16 @@
         <div>
           <p class="kicker" data-i18n="method.kicker">Methodology</p>
           <h2 id="method-title" data-i18n="method.title">How the progress bar works</h2>
-          <p class="sub" data-i18n="method.sub">One scale for every project, in two parts. Getting in is a ladder to 50%: groundwork fills the first 10%, then each step needs the one before it, up to Playable. Playing well fills the rest: how far you can play, how right it looks, how fast it runs and how long it keeps running. 100% is the whole game, finished.</p>
+          <p class="sub" data-i18n="method.sub">Every build is scored by the players who run it, in PortWatch Lab. Getting in is a ladder to 30%: each step needs the one before it, up to Playable. Playing well fills the other 70%: frame rate, how close it looks to the Xbox Series X and how much memory it needs. 100% means console looks at 30 fps on a mid-range PC.</p>
         </div>
       </div>
       <div class="method">
         <ol class="ladder-explain" id="ladder-explain"></ol>
         <div class="card gw-explain">
-          <h3 data-i18n="method.gwTitle">Groundwork, weighted</h3>
+          <h3 data-i18n="method.gwTitle">The rules</h3>
           <ul id="gw-explain"></ul>
-          <p class="fine" data-i18n="method.fine1">Partial steps, such as a menu that renders but is broken, count half. The four tracks only count once a build is Playable: you can't judge how well a game plays before you can play it.</p>
-          <p class="fine" data-i18n="method.fine2">Maintain a project and think it's mis-scored? Open an issue with a link to your evidence.</p>
+          <p class="fine" data-i18n="method.fine1">A step counts once at least three testers reach it; from In the world up, they need a screenshot or log too. The tracks only count once a build is Playable: you can't judge how well a game plays before you can play it.</p>
+          <p class="fine" data-i18n="method.fine2">Think a build is mis-scored? Test it yourself in the Lab: every report counts.</p>
         </div>
       </div>
     </section>

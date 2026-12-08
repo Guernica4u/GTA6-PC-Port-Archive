@@ -1,0 +1,67 @@
+name: Mods catalogue
+
+# Refreshes data/mods.json, the repo details behind the homepage's Mods shelf and the mods/ catalogue
+# (scripts/update-mods.mjs): description, stars, last commit, licence and testers' likes and "worked on" answers.
+on:
+  schedule:
+    - cron: '23 */2 * * *' # every 2 hours, at 00:23, 02:23 … UTC
+  push:
+    branches: [main]
+    paths: [scripts/update-mods.mjs, .github/workflows/mods.yml]
+  workflow_dispatch: {}
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+concurrency:
+  group: mods
+  cancel-in-progress: false
+
+jobs:
+  repos:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      pushed: ${{ steps.commit.outputs.pushed }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      # The workflow's own token gives GitHub's API 1,000 calls an hour instead of 60.
+      - name: Read the repositories
+        run: node scripts/update-mods.mjs
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      # The Lab's scoring run pushes to main often, so a push can lose the race: rebase and try again.
+      - name: Commit the catalogue
+        id: commit
+        run: |
+          git config user.name "portwatch-mods[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add data/mods.json
+          if git diff --cached --quiet; then
+            echo "No changes."
+            exit 0
+          fi
+          git commit -m "mods: catalogue $(date -u '+%F %H:%M') UTC"
+          for attempt in 1 2 3; do
+            if git pull --rebase origin "${GITHUB_REF_NAME}" && git push; then
+              echo "pushed=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            sleep $((attempt * 15))
+          done
+          exit 1
+
+  # A push made with the workflow's own token doesn't start "Deploy site", so deploy here, as the deals job does.
+  deploy:
+    needs: repos
+    if: needs.repos.outputs.pushed == 'true'
+    uses: ./.github/workflows/pages.yml
+    secrets: inherit

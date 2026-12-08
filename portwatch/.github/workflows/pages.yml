@@ -34,7 +34,7 @@ jobs:
       - name: Collect site files
         run: |
           mkdir -p _site
-          cp -r index.html assets data lab fps _site/   # dashboard/ is private and never deployed; the board was removed 2026-11-24; lab/ is the PortWatch Lab (LAB.md); fps/ the fps estimator
+          cp -r index.html assets data lab fps mods _site/   # dashboard/ is private and never deployed; the board was removed 2026-11-24; lab/ is the PortWatch Lab (LAB.md); fps/ the fps estimator; mods/ the mods catalogue
           rm -f _site/lab/sim.html _site/assets/js/lab-sim.js   # the Lab simulator shows how cheating is caught; the owner keeps it off the live site (2026-11-29), it's for local testing only
           cp google*.html _site/   # Google Search Console ownership file; keep it, or Google un-verifies the site
           touch _site/.nojekyll

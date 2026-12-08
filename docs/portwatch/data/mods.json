@@ -1,0 +1,54 @@
+{
+ "updated": "2026-12-08T12:19:04.981Z",
+ "pick": {
+  "id": "vise",
+  "week": "2026-W50"
+ },
+ "testers": 0,
+ "mods": [
+  {
+   "id": "vise",
+   "name": "VISE",
+   "repo": "letilav0/VISE",
+   "category": "hooks",
+   "listedAt": "2026-12-08T12:18:16.915Z",
+   "createdAt": "2026-12-08T12:18:16.915Z",
+   "likes": 0,
+   "works": [],
+   "endorsePoints": 0,
+   "gh": {
+    "fullName": "letilav0/VISE",
+    "description": "VI Script Extender: open C/C++ (.asi) and Luau modding framework for GTA VI",
+    "lead": "VISE (VI Script Extender) is an open-source mod loader, scripting framework (hot-reloadable Luau + C++ .asi/.so), and built-in trainer menu (vise-menu.asi) for offline single-player GTA VI (1.0.2.1).",
+    "stars": 49,
+    "forks": 7,
+    "pushedAt": "2026-12-08T11:17:29Z",
+    "createdAt": "2026-12-03T22:36:32Z",
+    "licence": "MIT",
+    "language": "C++",
+    "topics": [
+     "cpp",
+     "gta6",
+     "gtavi",
+     "luau",
+     "modding",
+     "script-extender"
+    ],
+    "homepage": null,
+    "archived": false,
+    "release": {
+     "tag": "v0.3.1",
+     "at": "2026-12-08T10:40:57Z"
+    }
+   },
+   "trending": 0,
+   "stale": false
+  }
+ ],
+ "waiting": [],
+ "history": {
+  "vise": {
+   "2026-12-08": 49
+  }
+ }
+}
