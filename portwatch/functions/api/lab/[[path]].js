@@ -339,6 +339,35 @@ function ensureSource(env) {
   return sourceReady;
 }
 
+// ---------- the public lists, kept at the edge ----------
+// /builds and /mods are read by every visitor, and each read used to go to the database. On 2026-12-08 a flood of
+// ~100 requests a second on /mods overloaded it and about half the Lab's calls failed. Now each Cloudflare location
+// keeps a copy for a minute. The copy is held for an hour, so if the database fails the last one is still served.
+// A change made through the API drops the copies at that location (dropLists), so whoever made it sees it at once.
+const LIST_TTL = 60e3;
+const listKey = (req, path) => new Request(new URL(`/api/lab/_list/${path}`, req.url).toString());
+async function cachedList(req, env, ctx, path, make) {
+  const cache = globalThis.caches?.default;
+  const key = listKey(req, path);
+  const reply = (body, source) => new Response(body, { headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'public, max-age=60', 'X-Lab-Cache': source } });
+  let old = null;
+  try { old = (cache && await cache.match(key)) || null; } catch { /* a cache problem must not stop the answer */ }
+  const at = Date.now();
+  if (old && at - Number(old.headers.get('X-Lab-At')) < LIST_TTL) return reply(old.body, 'cache');
+  let body;
+  try { body = await (await make(req, env)).text(); } catch (err) {
+    if (old) return reply(old.body, 'old');
+    throw err;
+  }
+  if (cache) ctx.waitUntil(cache.put(key, new Response(body, { headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'public, max-age=3600', 'X-Lab-At': String(at) } })).catch(() => {}));
+  return reply(body, 'fresh');
+}
+async function dropLists(req, res) {
+  const cache = globalThis.caches?.default;
+  if (cache && res.ok) await Promise.all(['builds', 'mods'].map((p) => cache.delete(listKey(req, p)))).catch(() => {});
+  return res;
+}
+
 // endorse_points is what opens a build (endorse()): Veterans and up count 2, untrusted testers nothing. The Lab
 // page fills one square per point; endorsements is the plain head count.
 async function builds(req, env) {
@@ -1663,8 +1692,8 @@ export async function onRequest(context) {
       return res;
     }
     if (path === 'me' && method === 'GET') return me(req, env);
-    if (path === 'builds' && method === 'GET') return builds(req, env);
-    if (path === 'mods' && method === 'GET') return modsList(req, env);
+    if (path === 'builds' && method === 'GET') return await cachedList(req, env, context, 'builds', builds);
+    if (path === 'mods' && method === 'GET') return await cachedList(req, env, context, 'mods', modsList);
     if (path.startsWith('user/') && method === 'GET') return publicUser(env, path.slice(5).replace(/\D/g, ''));
     if (path.startsWith('stats/') && method === 'GET') return buildStats(req, env, context, path.slice(6));
     if (path === 'samples' && method === 'GET') return samples(req, env, context);
@@ -1684,7 +1713,7 @@ export async function onRequest(context) {
       if (path === 'admin/evidence' && method === 'GET') return adminEvidence(env);
       if (path === 'admin/leaderboard' && method === 'GET') return adminLeaderboard(req, env);
       if (path === 'admin/fluxer' && method === 'POST') return adminFluxer(req, env);
-      if (path === 'admin/action' && method === 'POST') return adminAction(req, env);
+      if (path === 'admin/action' && method === 'POST') return await dropLists(req, await adminAction(req, env));
       return fail(404, 'Not found');
     }
     if (method === 'POST') {
@@ -1695,18 +1724,18 @@ export async function onRequest(context) {
       if (banned !== null) return fail(403, `You're banned from the PortWatch Lab${banned ? ` (${banned})` : ''}, so you can't send anything.`);
       if (!(await stillMember(env, user.id))) return fail(403, `Only members of the PortWatch Lab server on Fluxer can send anything${env.LAB_INVITE_URL ? `. Join here: ${env.LAB_INVITE_URL}` : '.'}`);
       if (path === 'rig') return saveRig(req, env, user, context);
-      if (path === 'report') return submitReport(req, env, user, context);
-      if (path === 'nominate') return nominate(req, env, user, context);
-      if (path === 'endorse') return endorse(req, env, user, context);
-      if (path === 'unendorse') return unendorse(req, env, user);
+      if (path === 'report') return await dropLists(req, await submitReport(req, env, user, context));
+      if (path === 'nominate') return await dropLists(req, await nominate(req, env, user, context));
+      if (path === 'endorse') return await dropLists(req, await endorse(req, env, user, context));
+      if (path === 'unendorse') return await dropLists(req, await unendorse(req, env, user));
       if (path === 'flag') return flagBuild(req, env, user, context);
-      if (path === 'mod-nominate') return modNominate(req, env, user, context);
-      if (path === 'mod-endorse') return modEndorse(req, env, user, context, false);
-      if (path === 'mod-unendorse') return modEndorse(req, env, user, context, true);
-      if (path === 'mod-like') return modLike(req, env, user);
-      if (path === 'mod-works') return modWorks(req, env, user);
+      if (path === 'mod-nominate') return await dropLists(req, await modNominate(req, env, user, context));
+      if (path === 'mod-endorse') return await dropLists(req, await modEndorse(req, env, user, context, false));
+      if (path === 'mod-unendorse') return await dropLists(req, await modEndorse(req, env, user, context, true));
+      if (path === 'mod-like') return await dropLists(req, await modLike(req, env, user));
+      if (path === 'mod-works') return await dropLists(req, await modWorks(req, env, user));
       if (path === 'mod-flag') return modFlag(req, env, user, context);
-      if (path === 'mod-comment') return modComment(req, env, user);
+      if (path === 'mod-comment') return await dropLists(req, await modComment(req, env, user));
     }
     return fail(404, 'Not found');
   } catch (err) {
