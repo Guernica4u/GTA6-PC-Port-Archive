@@ -1070,7 +1070,7 @@ impl<'a> Lower<'a> {
                                 // (two 2-dword banks when LDS fits, halving group barriers)
                                 exchange = Some((s.lds_dwords, group <= 32, all));
                                 exchange_banks = group > 32
-                                    && s.lds_dwords + 4 * group.div_ceil(64) + 1 <= 8192;
+                                    && s.lds_dwords + 4 * group.div_ceil(64) < 8192;
                                 s.lds_dwords +=
                                     if exchange_banks { 4 } else { 2 } * group.div_ceil(64);
                             }
@@ -2904,3 +2904,4 @@ fn interp_mode(kind: Barycentric) -> Option<u8> {
 
 #[cfg(test)]
 mod tests;
+

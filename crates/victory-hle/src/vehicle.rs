@@ -1063,7 +1063,7 @@ mod tests {
         // with the after stub in its return slot.
         let before = 0x1122_3344_5566_7788usize;
         let after = 0x8877_6655_4433_2211usize;
-        let target = 0x1_400b_69900usize;
+        let target = 0x1400b_69900usize;
         let code = redirect_stub(before, after, target);
         assert_eq!(
             &code[..8],
@@ -1076,13 +1076,13 @@ mod tests {
         // `mov rax, before ; call rax`.
         let at = code
             .windows(10)
-            .position(|w| w[0] == 0x48 && w[1] == 0xb8 && &w[2..] == &before.to_le_bytes()[..])
+            .position(|w| w[0] == 0x48 && w[1] == 0xb8 && w[2..] == before.to_le_bytes()[..])
             .expect("before's address");
         assert_eq!(&code[at + 10..at + 12], &[0xff, 0xd0][..]);
         // `mov rax, after ; mov [rsp], rax ; jmp [rip] ; target`.
         let at = code
             .windows(10)
-            .position(|w| w[0] == 0x48 && w[1] == 0xb8 && &w[2..] == &after.to_le_bytes()[..])
+            .position(|w| w[0] == 0x48 && w[1] == 0xb8 && w[2..] == after.to_le_bytes()[..])
             .expect("the after stub's address");
         assert_eq!(
             &code[at + 10..at + 20],
@@ -1151,3 +1151,6 @@ mod tests {
         unsafe { VirtualFree(page as *mut _, 0, MEM_RELEASE) };
     }
 }
+
+
+

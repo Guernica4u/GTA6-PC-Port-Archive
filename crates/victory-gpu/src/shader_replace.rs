@@ -320,9 +320,9 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
 }
 
 fn apply_file(file: &ReplaceFile, host: &mut HostShader) -> Result<(), String> {
-    let undeclared = file.bindings.iter().find_map(|b| {
+    let undeclared = file.bindings.iter().find(|b| {
         let unbounded = b.upper < b.lower || b.upper - b.lower >= 256;
-        (unbounded || (b.lower..=b.upper).any(|r| !declared(host, b, r))).then_some(b)
+        unbounded || (b.lower..=b.upper).any(|r| !declared(host, b, r))
     });
     if let Some(b) = undeclared {
         return Err(format!(
@@ -470,3 +470,4 @@ mod tests {
         assert_eq!(host.dxil, vec![1, 2, 3]);
     }
 }
+

@@ -4450,16 +4450,15 @@ impl Module {
                             {
                                 local_uni.insert(id);
                             }
-                        } else if short.starts_with("unary.")
+                        } else if (short.starts_with("unary.")
                             || short.starts_with("unaryBits.")
                             || short.starts_with("binary.")
                             || short.starts_with("tertiary.")
                             || short.starts_with("isSpecialFloat.")
-                            || short.starts_with("dot")
+                            || short.starts_with("dot"))
+                            && args.iter().skip(1).all(|&a| is_u(a, &local_uni))
                         {
-                            if args.iter().skip(1).all(|&a| is_u(a, &local_uni)) {
-                                local_uni.insert(id);
-                            }
+                            local_uni.insert(id);
                         }
                     }
                     _ => {}

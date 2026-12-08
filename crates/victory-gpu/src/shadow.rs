@@ -6928,7 +6928,7 @@ impl Shadow {
             return false;
         }
         let prev = self.card_zero_streak.fetch_add(1, Ordering::Relaxed);
-        prev >= Self::CARD_SKIP_AFTER && (prev - Self::CARD_SKIP_AFTER) % Self::CARD_RECHECK_EVERY != 0
+        prev >= Self::CARD_SKIP_AFTER && !(prev - Self::CARD_SKIP_AFTER).is_multiple_of(Self::CARD_RECHECK_EVERY)
     }
 
     /// Updates this shadow's zero-diff streak from a completed card compare.
@@ -10204,7 +10204,7 @@ mod copy_filter_tests {
             }
             let prev = s.fetch_add(1, Ordering::Relaxed);
             prev >= Shadow::CARD_SKIP_AFTER
-                && (prev - Shadow::CARD_SKIP_AFTER) % Shadow::CARD_RECHECK_EVERY != 0
+                && !(prev - Shadow::CARD_SKIP_AFTER).is_multiple_of(Shadow::CARD_RECHECK_EVERY)
         };
         let note_diff = |s: &std::sync::atomic::AtomicU32, had_diff: bool| {
             if had_diff {
@@ -10231,3 +10231,5 @@ mod copy_filter_tests {
         assert!(!should_skip(&streak));
     }
 }
+
+

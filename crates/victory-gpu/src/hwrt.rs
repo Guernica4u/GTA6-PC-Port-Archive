@@ -1233,7 +1233,7 @@ struct VaBuckets {
 impl VaBuckets {
     fn new() -> Arc<Self> {
         let vec: Vec<AtomicU32> = (0..VA_BUCKETS).map(|_| AtomicU32::new(0)).collect();
-        let counts: Box<[AtomicU32; VA_BUCKETS]> = vec.into_boxed_slice().try_into().ok().expect("VA_BUCKETS length");
+        let counts: Box<[AtomicU32; VA_BUCKETS]> = vec.into_boxed_slice().try_into().expect("VA_BUCKETS length");
         Arc::new(Self { counts })
     }
 
@@ -7203,3 +7203,4 @@ mod tests {
         }
     }
 }
+

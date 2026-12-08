@@ -1857,7 +1857,7 @@ fn draw_settings_help(c: &Canvas, s: &State, active_idx: Option<usize>) {
 
     // On the Launch Overrides tab, hovering or editing an override row shows its details in the rail.
     if s.settings_sub == SettingsSub::Overrides {
-        let focus_row = s.override_editing.or_else(|| match s.override_hot {
+        let focus_row = s.override_editing.or(match s.override_hot {
             Some(
                 OverrideHit::Row(i)
                 | OverrideHit::Value(i)
@@ -2082,7 +2082,7 @@ fn draw_overrides_tab(c: &Canvas, s: &State) {
             let desc_w = (desc_right - OV_COL_DESC_X).max(60);
             let desc = spec.map_or("Custom VICTORY_* environment override.", |sp| sp.desc);
             c.text(desc, [OV_COL_DESC_X, r[1], desc_w, r[3]], 11, 400, SUBTEXT, LINE);
-            for (hi, (hint, pr)) in hints.iter().zip(prects.into_iter()).enumerate() {
+            for (hi, (hint, pr)) in hints.iter().zip(prects).enumerate() {
                 let active_h = val == hint;
                 let hot_h = s.override_hot == Some(OverrideHit::Preset(row_i, hi));
                 let (bg, bd, fg) = if active_h {
@@ -2589,7 +2589,7 @@ fn draw_settings(c: &Canvas, s: &State) {
             // Top half: 2 side-by-side status columns.
             c.text("TRANSLATED SHADERS", [cache_box[0] + 18, cache_box[1] + 14, 380, 15], 10, 700, FAINT, LINE);
             c.text(&sh_val, [cache_box[0] + 18, cache_box[1] + 33, 390, 22], 14, 700, sh_col, LINE);
-            c.text(&sh_sub, [cache_box[0] + 18, cache_box[1] + 55, 390, 16], 11, 400, DIM, LINE);
+            c.text(sh_sub, [cache_box[0] + 18, cache_box[1] + 55, 390, 16], 11, 400, DIM, LINE);
 
             let mid_x = cache_box[0] + 428;
             c.line_argb(mid_x, cache_box[1] + 16, mid_x, cache_box[1] + 74, 1.0, HAIRLINE_SOFT_ARGB);
@@ -3028,7 +3028,7 @@ fn begin_override_edit(window: HWND, row_i: usize) {
         let edit = GetDlgItem(window, OVERRIDE_VAL_EDIT);
         if !edit.is_null() {
             SetFocus(edit);
-            SendMessageW(edit, EM_SETSEL as u32, 0, -1);
+            SendMessageW(edit, EM_SETSEL, 0, -1);
         }
     }
     again(window);
@@ -6000,3 +6000,7 @@ mod tests {
         assert_eq!(json_string_field(sample, "missing"), None);
     }
 }
+
+
+
+
