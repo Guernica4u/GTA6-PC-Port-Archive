@@ -1353,9 +1353,11 @@ fn video_memory_percent() -> u64 {
 }
 
 /// How many of a streamed placed 2D texture's largest mips to skip so no side
-/// passes `VICTORY_TEXTURE_MAX` (0: uncapped; unset: 1024, then 512 from 92 %
-/// of the VRAM budget and 256 from 97 %, after `VIctory-vitesse` 7ada43b6).
-/// Keeps 16 GB cards from filling VRAM and stalling thousands of textures.
+/// passes `VICTORY_TEXTURE_MAX` (0: uncapped; unset: the governor's stage
+/// when it is armed — 2,048, 1,024 or 512 texels a side — else 1024, then
+/// 512 from 92 % of the VRAM budget and 256 from 97 %, after
+/// `VIctory-vitesse` 7ada43b6). Keeps 16 GB cards from filling VRAM and
+/// stalling thousands of textures.
 #[cfg(windows)]
 fn over_cap(desc: &ResourceDesc) -> u32 {
     static SET: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
@@ -1367,7 +1369,7 @@ fn over_cap(desc: &ResourceDesc) -> u32 {
     if set == Some(0) {
         return 0;
     }
-    let max = set.unwrap_or_else(|| pressure_side_now(video_memory_percent()));
+    let max = set.unwrap_or_else(streamed_texture_max);
     let mut skip = 0u32;
     while (desc.width >> skip) > max || (u64::from(desc.height) >> skip) > max {
         if skip + 1 >= u32::from(desc.mip_levels) {
@@ -1376,6 +1378,20 @@ fn over_cap(desc: &ResourceDesc) -> u32 {
         skip += 1;
     }
     skip
+}
+
+/// The largest side a new host copy of a streamed placed texture gets now:
+/// the graduated governor's stage when it is armed (`crate::vram::governor`,
+/// 2,048/1,024/512 with 2/5/15 s of hysteresis), else the steps of the card's
+/// pressure as they are ([`pressure_side_now`]). `VICTORY_TEXTURE_MAX` is
+/// absolute and never reaches here.
+#[cfg(windows)]
+fn streamed_texture_max() -> u64 {
+    if crate::vram::governor::armed() {
+        crate::vram::governor::texture_max()
+    } else {
+        pressure_side_now(video_memory_percent())
+    }
 }
 
 /// [`pressure_side`] at `percent` of the budget in use with the lines as
@@ -1427,12 +1443,13 @@ fn note_pressed(desc: &ResourceDesc, first: u32, base: u32) {
     if base <= first || over_cap(desc) <= first {
         return;
     }
-    // (`VICTORY_TEXTURE_MAX` set: the fourth count.)
+    // (`VICTORY_TEXTURE_MAX` set: the fourth count. The governor's 2,048
+    // stage is above the first band's 1,024, so it is counted there too.)
     static SET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let slot = if *SET.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_MAX").is_some()) {
         3
     } else {
-        match pressure_side_now(video_memory_percent()) {
+        match streamed_texture_max() {
             1024 => 0,
             512 => 1,
             256 => 2,
@@ -1519,30 +1536,35 @@ fn base_from(desc: &ResourceDesc, first: u32) -> u32 {
     base
 }
 
-/// Top levels left out of host copies of placed textures the title fills
-/// (`VICTORY_TEXTURE_MIP_DROP=0..3`, `0` if unset: none). A copy starts at
-/// that level, views below it show it (`descriptor::host::from_base`), and
-/// uploads read from it.
+/// Top levels left out of host copies of placed textures the title fills:
+/// `VICTORY_TEXTURE_MIP_DROP=0..3` where it is set (absolute), else the
+/// graduated governor's stage when it is armed (0, 1 or 2 with the texture
+/// pressure, `crate::vram::governor`), else 0. A copy starts at that level,
+/// views below it show it (`descriptor::host::from_base`), and uploads read
+/// from it.
 #[cfg(windows)]
 pub(crate) fn texture_mip_drop() -> u32 {
-    static DROP: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *DROP.get_or_init(|| {
-        let drop = std::env::var("VICTORY_TEXTURE_MIP_DROP")
+    static SET: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    let set = *SET.get_or_init(|| {
+        let asked = std::env::var("VICTORY_TEXTURE_MIP_DROP")
             .ok()
             .and_then(|v| v.trim().parse::<u32>().ok())
-            .unwrap_or(0)
-            .min(3);
-        if drop > 0 {
+            .map(|drop| drop.min(3));
+        if let Some(drop) = asked.filter(|drop| *drop > 0) {
             tracing::info!(
                 mip_drop = drop,
                 min_size = mip_drop_min_size(),
                 levels_on_demand = crate::tiles::wanted(),
                 held_levels = held_only(),
-                "texture mip drop: host copies of placed textures start that many levels down"
+                "texture mip drop: host copies of placed textures start that many levels down (VICTORY_TEXTURE_MIP_DROP)"
             );
         }
-        drop
-    })
+        asked
+    });
+    if let Some(drop) = set {
+        return drop;
+    }
+    if crate::vram::governor::armed() { crate::vram::governor::texture_drop() } else { 0 }
 }
 
 /// Width and height a texture needs for [`texture_mip_drop`]

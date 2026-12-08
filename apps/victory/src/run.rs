@@ -621,12 +621,16 @@ pub fn run(
     }
     // The title's streaming limits sized for the console
     // (VICTORY_TITLE_STREAM_RING, VICTORY_TITLE_TEX_JOB_CAPS; each off
-    // without it): more batches in its ring, bigger texture job lists.
+    // without it): more batches in its ring, bigger texture job lists. And
+    // the pool's budget when neither VICTORY_STREAM_BUDGET_MB nor the older
+    // VICTORY_TITLE_TEX_POOL_MB asks for one (VICTORY_STREAM_CATEGORIES):
+    // derived from the card and the output by `stream_limits::auto_plan`.
     #[cfg(windows)]
     if execute {
         let size = image.info().size_of_image as usize;
+        let host = stream_budget_host(console);
         // SAFETY: the image stays mapped and nothing of it has run yet.
-        unsafe { victory_loader::stream_limits::apply_asked(image.base(), size) };
+        unsafe { victory_loader::stream_limits::apply_asked(image.base(), size, Some(host)) };
     }
     // The title's quality levels settings.xml cannot hold (VICTORY_TITLE_QUALITY;
     // off without it): enum members of its settings put in place when they are
@@ -789,6 +793,23 @@ pub fn run(
     victory_recomp::log_summary();
     println!("title exited with {code}");
     Ok(())
+}
+
+/// What the app's probes say of the host, for the auto stream budget
+/// ([`victory_loader::stream_limits::auto_plan`]): the adapter's dedicated
+/// video memory and the process's current card budget (DXGI, through the
+/// shader crate's read-only probes, honouring `VICTORY_D3D12_ADAPTER` as the
+/// device will), and the output size the title will run at (`VICTORY_OUTPUT`;
+/// else the console's own front end, 4K or Series S mode's 1080p).
+#[cfg(windows)]
+fn stream_budget_host(console: Console) -> victory_loader::stream_limits::HostMemory {
+    let physical_mb = victory_shader::emit::host::probe_preferred_adapter().map_or(0, |info| info.vram_mb);
+    let process_budget_mb = victory_shader::emit::host::probe_preferred_budget_mb();
+    let (width, height) = victory_loader::resolution::asked_output().unwrap_or(match console {
+        Console::SeriesS => (1920, 1080),
+        Console::SeriesX => (3840, 2160),
+    });
+    victory_loader::stream_limits::HostMemory { physical_mb, process_budget_mb, width, height }
 }
 
 /// The debugging aids (README): scheduled stack dumps, watched values and

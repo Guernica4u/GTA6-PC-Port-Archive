@@ -393,6 +393,45 @@ pub fn probe_preferred_adapter() -> Option<AdapterInfo> {
     }
 }
 
+/// The process's card-memory budget on the adapter [`probe_preferred_adapter`]
+/// names, in MiB (0 when it cannot be asked). What Windows gives this process
+/// of the card's own memory now, which moves with other programs; unlike
+/// [`AdapterInfo::vram_mb`] it is not the card's size. Read-only DXGI.
+pub fn probe_preferred_budget_mb() -> u64 {
+    let Some(info) = probe_preferred_adapter() else {
+        return 0;
+    };
+    // SAFETY: plain read-only DXGI enumeration and budget queries.
+    unsafe {
+        let Ok(factory) = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0)) else {
+            return 0;
+        };
+        for index in 0.. {
+            let Ok(adapter) = factory.EnumAdapters1(index) else {
+                break;
+            };
+            let Ok(desc) = adapter.GetDesc1() else {
+                continue;
+            };
+            if software(&desc) || (desc.DedicatedVideoMemory as u64) >> 20 != info.vram_mb {
+                continue;
+            }
+            let name = String::from_utf16_lossy(&desc.Description);
+            if name.trim_end_matches('\0').trim() != info.name {
+                continue;
+            }
+            let Ok(adapter) = adapter.cast::<IDXGIAdapter3>() else {
+                continue;
+            };
+            let mut memory = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+            if adapter.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut memory).is_ok() {
+                return memory.Budget >> 20;
+            }
+        }
+    }
+    0
+}
+
 /// Enumerates all unique hardware (non-software) D3D12 DXGI adapters on this
 /// machine, sorted by dedicated VRAM descending (discrete GPUs first).
 pub fn probe_all_adapters() -> Vec<AdapterInfo> {

@@ -259,6 +259,27 @@ pub(super) const CATALOG: &[OverrideSpec] = &[
         desc: "Texture pool allocation block granularity in MiB.",
         hints: &["16", "32", "64"],
     },
+    OverrideSpec {
+        key: "VICTORY_STREAM_BUDGET_MB",
+        default: "2048",
+        category: "Memory & Streaming",
+        desc: "Title streaming pool in MiB (1024-6236). Unset: derived from the card's memory and the output; VICTORY_TITLE_TEX_POOL_MB is the old name.",
+        hints: &["1024", "1536", "2048", "2800", "3500"],
+    },
+    OverrideSpec {
+        key: "VICTORY_STREAM_CATEGORIES",
+        default: "keep",
+        category: "Memory & Streaming",
+        desc: "Title streaming category budgets when the pool is lowered: keep (the title's own) or scale (never below 85%).",
+        hints: &["keep", "scale"],
+    },
+    OverrideSpec {
+        key: "VICTORY_VRAM_GOVERNOR",
+        default: "1",
+        category: "Memory & Streaming",
+        desc: "Graduated VRAM governor: 1 = on, 0 = off. Unset on cards of 6-12 GB: 2048/1024/512 texel stages with 0/1/2 mips dropped.",
+        hints: &["0", "1"],
+    },
     // --- Gameplay & UI ---
     OverrideSpec {
         key: "VICTORY_SKIP_BINK",

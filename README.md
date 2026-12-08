@@ -241,6 +241,8 @@ Useful `-More` overrides:
 | `VICTORY_AUDIO_MMCSS = '0'` | Leave the XMA decoder, Opus decoder and DSP threads out of Windows' "Pro Audio" multimedia class (`avrt.dll`); on by default, so a CPU whose cores are all busy does not delay them into a stutter |
 | `VICTORY_LOW_WINDOW_MB = '0'` | Disable the `< 4 GiB` reserved placeholder stretch for the 32-bit graphics heap |
 | `VICTORY_TILE_HEAP_MB = '3977'` | Series X streaming heap size in MiB (1,024-6,236; the title asks for 6,236, Series S for 3,977) - less pinned RAM on 16 GB hosts |
+| `VICTORY_STREAM_BUDGET_MB = '2048'` | The title streaming pool in MiB, 1,024-6,236 (the older `VICTORY_TITLE_TEX_POOL_MB` is the same switch). Unset, it is derived from the card's memory and the output: 1,024 MB on 6 GB cards, 1,536 at 8, 2,048 at 10, 2,800 at 12, up to the 3,500 cap at 16; above 16 GB the title's own 6,236 stays |
+| `VICTORY_VRAM_GOVERNOR = '0'` | Turn the graduated VRAM governor off (on, unless `0`, for cards of 6-12 GB: host-copy texture caps 2,048/1,024/512 texels a side and 0/1/2 top mips dropped, moved by live pressure with 2/5/15 s of hysteresis and logged on each change). `VICTORY_STREAM_CATEGORIES=scale` lowers the title's ten streaming category budgets with the pool, never below 85 % of its own (default `keep`) |
 | `VICTORY_HID_PADS = '0'` / `VICTORY_HID_GENERIC = '1'` | Disable raw HID pad polling / opt in to non-Sony generic HID gamepads |
 | `VICTORY_OCCLUSION_FAR = '0'` / `VICTORY_SNAPSHOT_UAV_TABLES = '0'` | A/B toggles for the CPU occlusion far-depth stand-in and record-time UAV table snapshots |
 | `VICTORY_COMING_WAITS = '0'` | Disable deferring texture uploads whose pages are actively written by DirectStorage |
@@ -489,6 +491,21 @@ Both **AMD FidelityFX SDK 2.4.0** (FSR 4 / FSR 3.1) and **NVIDIA Streamline SDK 
   old ordering). Off unless asked for: cards above 8 GiB and runs without the switch keep
   the policy above. Ported from VIctory-8GB; measured on the author's 8 GB card, not yet
   A/B-measured here.
+- **Zero-config stream budget & graduated VRAM governor:** no switch needed. When
+  nothing asks for a stream budget, the title's console-sized streaming pool (6,236 MB)
+  is lowered to a tier from the adapter's dedicated memory and the output's pixels —
+  1,024 MB on 6 GB cards, 1,536 at 8, 2,048 at 10, 2,800 at 12, up to the 3,500 MB cap
+  at 16 (cards above 16 GB keep the title's own), two fifths of what the card and the
+  process's WDDM budget both leave at most. The title's ten streaming category budgets
+  stay at its own (larp #2689); `VICTORY_STREAM_CATEGORIES=scale` lowers them with the
+  pool but never below 85 % of the title's own. On 6–12 GB cards a graduated governor
+  (`VICTORY_VRAM_GOVERNOR=0` off) moves host-copy texture caps between 2,048, 1,024 and
+  512 texels a side and drops 0–2 top mips as the live pressure rises and falls, with
+  2/5/15 s of hysteresis, and logs each stage change. `VICTORY_TEXTURE_MAX` and
+  `VICTORY_TEXTURE_MIP_DROP`, where set, stay absolute. The tiers and stages are the
+  Smart Memory Engine of MiniXS #500/#502, larp's auto budget (`a0864080`/#1122, #2136)
+  and #2689; MiniXS reports 87.4 % playability (+12.5 % vs 2.0.2) and 16/16 crash-free
+  on 6/8/12 GB, and nothing here has been A/B-measured yet.
 - **Shared-memory pressure (`VICTORY_SEGMENT_TIGHT`, off by default):** strictly
   opt-in. Set it to a percent of the adapter's shared (NON_LOCAL) aperture budget
   (`1`–`100`; `92` is the threshold it was designed around) to react when a card's

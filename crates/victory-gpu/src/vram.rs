@@ -895,11 +895,14 @@ pub(crate) fn tick(memory: Option<[u64; 4]>) {
     // over the line and their bytes, blocks let go, budget changes, looks.
     static BEFORE: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
     let Some([budget, used, _, shared]) = memory else { return };
+    let now = crate::host::now_ms();
+    // The graduated governor's stage from the pressure as it is now
+    // (`VICTORY_VRAM_GOVERNOR`; the stages caps live in `resource`).
+    governor::observe(budget, used, now);
     let line = budget / 100 * target_percent();
     LOOKS[0].fetch_add(1, Relaxed);
     LOOKS[1].fetch_add(u64::from(used > budget), Relaxed);
     LOOKS[2].fetch_add(u64::from(used > line), Relaxed);
-    let now = crate::host::now_ms();
     let last = BEFORE[0].load(Relaxed);
     if now < last + 5_000 || BEFORE[0].compare_exchange(last, now, Relaxed, Relaxed).is_err() {
         return;
@@ -955,6 +958,17 @@ pub(crate) fn tick(memory: Option<[u64; 4]>) {
         mb(buffers + bvh),
         mb(rest + measured),
     );
+    if governor::armed() {
+        tracing::info!(
+            "graduated texture pressure (VICTORY_VRAM_GOVERNOR): stage {} ({}), new host copies of streamed textures to at most {} texels a side with {} top mips dropped; since the start {} escalations and {} relaxations",
+            governor::stage(),
+            governor::NAMES[usize::from(governor::stage())],
+            governor::texture_max(),
+            governor::texture_drop(),
+            governor::MOVES[0].load(Relaxed),
+            governor::MOVES[1].load(Relaxed),
+        );
+    }
     if !victory_core::logging::stats_enabled() {
         return;
     }
@@ -1244,6 +1258,217 @@ pub(crate) mod small_card {
     /// [`Policy::block_bytes`] now, if the policy is on.
     pub(crate) fn block_bytes() -> Option<u64> {
         on().then(|| policy_for(budget()).block_bytes)
+    }
+}
+
+/// A graduated governor of texture pressure (`VICTORY_VRAM_GOVERNOR`; on by
+/// default for cards of 6 to 12 GiB of dedicated memory, `0` off, `1` on
+/// whatever the card).
+///
+/// Three stages, each a cap on the largest side a new host copy of a
+/// streamed texture gets and a number of its top mips it drops ([`SIDES`],
+/// [`DROPS`]): "roomy" 2,048 texels and none, "watch" 1,024 and one, "trim"
+/// 512 and two. The stage follows the live VRAM pressure (the system's
+/// count of the card's budget in use, looked at by [`observe`] from the
+/// sweep, once a second) with hysteresis: up to "watch" after 5 s at 88 % or
+/// more, up to "trim" after 2 s at 94 %, and down a stage after 15 s under
+/// the stage's own line, so a card that lightens for a moment does not go
+/// back. A change is logged with the pressure it happened at.
+///
+/// Under the VRAM policy the card rides at the policy's line (85 % by
+/// default, so "watch" is where it plays and "roomy" what comes back when
+/// the pressure does). The stages take the place of the instantaneous steps
+/// of `resource::pressure_side_now`; an explicit `VICTORY_TEXTURE_MAX` or
+/// `VICTORY_TEXTURE_MIP_DROP` stays absolute.
+pub(crate) mod governor {
+    use std::sync::Mutex;
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicU64, AtomicU8, Ordering::Relaxed};
+
+    /// The largest side, in texels, a new host copy of a streamed texture is
+    /// held to in each stage.
+    pub(crate) const SIDES: [u64; 3] = [2_048, 1_024, 512];
+    /// The top mips such a copy drops in each stage.
+    pub(crate) const DROPS: [u32; 3] = [0, 1, 2];
+    /// The stages' names, for the log.
+    pub(crate) const NAMES: [&str; 3] = ["roomy", "watch", "trim"];
+
+    /// From this share of the card's budget in use, in percent, the pressure
+    /// asks for "watch" or "trim".
+    const WATCH_PCT: u64 = 88;
+    const TRIM_PCT: u64 = 94;
+    /// How long the pressure must ask before the stage moves: 5 s to
+    /// "watch", 2 s to "trim", and 15 s per stage back down.
+    const WATCH_AFTER_MS: u64 = 5_000;
+    const TRIM_AFTER_MS: u64 = 2_000;
+    const RELAX_AFTER_MS: u64 = 15_000;
+    /// The most dedicated video memory, in MiB, the governor is on for
+    /// without being asked: 12 GiB (the cards it is for, 6 to 12).
+    pub(crate) const MOST_DEDICATED_MB: u64 = 12 * 1024;
+
+    /// Whether the governor is on, decided once and logged. A card whose
+    /// dedicated memory is not known yet (0 before the device is made) does
+    /// not decide the unset case: the first look after the host knows.
+    pub(crate) fn armed() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        if let Some(&on) = ON.get() {
+            return on;
+        }
+        let setting = std::env::var("VICTORY_VRAM_GOVERNOR").ok();
+        let dedicated_mb = crate::host::dedicated_vram_mb();
+        let asked_for = setting.as_deref().map(str::trim);
+        let on = asked(asked_for, dedicated_mb);
+        let decided = asked_for.is_some() || dedicated_mb != 0;
+        if decided {
+            let _ = ON.set(on);
+            match asked_for {
+                Some("1") | Some("on") => tracing::info!(
+                    dedicated_vram_mb = dedicated_mb,
+                    "a graduated VRAM governor on (VICTORY_VRAM_GOVERNOR=1): texture stages 2048/1024/512 texels a side, 0/1/2 top mips dropped, moved by live pressure with 2/5/15 s of hysteresis"
+                ),
+                Some("0") | Some("off") => {
+                    tracing::info!("the graduated VRAM governor off (VICTORY_VRAM_GOVERNOR=0): the pressure steps of before")
+                }
+                None => tracing::info!(
+                    dedicated_mb,
+                    on,
+                    "the graduated VRAM governor: {} (cards of 6144 to 12288 MiB of dedicated memory run it unless VICTORY_VRAM_GOVERNOR=0)",
+                    if on { "on" } else { "off" }
+                ),
+                Some(other) => tracing::warn!(
+                    value = other,
+                    "VICTORY_VRAM_GOVERNOR takes 0, 1 or unset; off"
+                ),
+            }
+        }
+        on
+    }
+
+    /// Whether the governor is on for a `setting` (the `VICTORY_VRAM_GOVERNOR`
+    /// value, `None` unset) and `dedicated_mb` MiB of dedicated memory: `1`
+    /// (or `on`) yes whatever the card, `0` (or `off`) no, unset only for 6
+    /// to 12 GiB.
+    pub(crate) fn asked(setting: Option<&str>, dedicated_mb: u64) -> bool {
+        match setting.map(str::trim) {
+            Some("1") | Some("on") => true,
+            Some("0") | Some("off") => false,
+            None => (6 * 1024..=MOST_DEDICATED_MB).contains(&dedicated_mb),
+            _ => false,
+        }
+    }
+
+    /// The stage machine: the stage now, the one the pressure asks for and
+    /// since when. Pure so the tests need no globals.
+    #[derive(Clone, Copy, Debug)]
+    pub(crate) struct Machine {
+        stage: u8,
+        want: u8,
+        since: u64,
+    }
+
+    impl Machine {
+        pub(crate) const fn new() -> Machine {
+            Machine { stage: 0, want: 0, since: 0 }
+        }
+
+        /// The stage `pct` of the budget in use asks for.
+        fn wanted(pct: u64) -> u8 {
+            if pct >= TRIM_PCT {
+                2
+            } else if pct >= WATCH_PCT {
+                1
+            } else {
+                0
+            }
+        }
+
+        /// One look at `pct` at `now` ms: `(from, to)` when the stage moved,
+        /// `None` otherwise. Up jumps to the stage the pressure asks for once
+        /// its own dwell passed (2 s to "trim", 5 s to "watch"); down moves
+        /// one stage per [`RELAX_AFTER_MS`], so the way back is gradual too.
+        pub(crate) fn observe(&mut self, pct: u64, now: u64) -> Option<(u8, u8)> {
+            let want = Self::wanted(pct);
+            if want != self.want {
+                self.want = want;
+                self.since = now;
+                return None;
+            }
+            if want == self.stage {
+                return None;
+            }
+            let (next, after) = if want > self.stage {
+                (want, if want >= 2 { TRIM_AFTER_MS } else { WATCH_AFTER_MS })
+            } else {
+                (self.stage - 1, RELAX_AFTER_MS)
+            };
+            if now.saturating_sub(self.since) < after {
+                return None;
+            }
+            let from = self.stage;
+            self.stage = next;
+            self.since = now;
+            (from != next).then_some((from, next))
+        }
+
+        /// The stage now (the tests' look; the game's reads go through
+        /// [`stage`], the atomic mirror).
+        #[cfg(test)]
+        pub(crate) fn stage(&self) -> u8 {
+            self.stage
+        }
+    }
+
+    /// The machine, looked at once a second from the sweep.
+    static MACHINE: Mutex<Machine> = Mutex::new(Machine::new());
+    /// The stage, for the texture path's reads without the lock.
+    static STAGE: AtomicU8 = AtomicU8::new(0);
+    /// Since the start: escalations, then relaxations.
+    pub(crate) static MOVES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+    /// One look at the live pressure: `budget` and `used` bytes of the card's
+    /// own memory, `now` ms. The stage moves only when its hysteresis says
+    /// so ([`Machine::observe`]); a move is logged with the pressure.
+    pub(crate) fn observe(budget: u64, used: u64, now: u64) {
+        if !armed() || budget == 0 {
+            return;
+        }
+        let percent = (u128::from(used) * 100 / u128::from(budget)).min(100) as u64;
+        let mut machine = MACHINE.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((from, to)) = machine.observe(percent, now) else { return };
+        STAGE.store(to, Relaxed);
+        // (Up is to a higher stage; down is a relaxation.)
+        MOVES[usize::from(to < from)].fetch_add(1, Relaxed);
+        let at = usize::from(to);
+        tracing::info!(
+            from = NAMES[usize::from(from)],
+            to = NAMES[at],
+            stage = to,
+            percent,
+            budget_mb = budget >> 20,
+            used_mb = used >> 20,
+            texture_max = SIDES[at],
+            mip_drop = DROPS[at],
+            "VRAM governor (VICTORY_VRAM_GOVERNOR): texture pressure stage {} -> {} at {}% of {} MB",
+            NAMES[usize::from(from)],
+            NAMES[at],
+            percent,
+            budget >> 20
+        );
+    }
+
+    /// The stage now (0 "roomy" to 2 "trim").
+    pub(crate) fn stage() -> u8 {
+        STAGE.load(Relaxed).min(2)
+    }
+
+    /// The largest side a new host copy of a streamed texture gets now.
+    pub(crate) fn texture_max() -> u64 {
+        SIDES[usize::from(stage())]
+    }
+
+    /// The top mips such a copy drops now.
+    pub(crate) fn texture_drop() -> u32 {
+        DROPS[usize::from(stage())]
     }
 }
 
@@ -1697,5 +1922,88 @@ mod tests {
             );
             assert!(own[3] > 0, "CurrentReservation should be non-zero after Host init");
         }
+    }
+
+    /// The governor's stages are the MiniXS ones: 2,048/1,024/512 texels and
+    /// 0/1/2 mips dropped.
+    #[test]
+    fn the_governor_has_three_texture_stages() {
+        assert_eq!(governor::SIDES, [2_048, 1_024, 512]);
+        assert_eq!(governor::DROPS, [0, 1, 2]);
+        assert_eq!(governor::NAMES.len(), 3);
+        assert_eq!(governor::MOST_DEDICATED_MB, 12 * 1024);
+    }
+
+    /// On by default for 6 to 12 GiB of dedicated memory, on whatever the
+    /// card with `VICTORY_VRAM_GOVERNOR=1`, off with `0`.
+    #[test]
+    fn the_governor_asks_only_for_its_cards() {
+        assert!(governor::asked(None, 6 * 1024));
+        assert!(governor::asked(None, 8 * 1024));
+        assert!(governor::asked(None, 12 * 1024));
+        assert!(!governor::asked(None, 4 * 1024));
+        assert!(!governor::asked(None, 16 * 1024));
+        assert!(!governor::asked(None, 0));
+        assert!(governor::asked(Some("1"), 16 * 1024));
+        assert!(governor::asked(Some("on"), 0));
+        assert!(governor::asked(Some(" 1 "), 8 * 1024));
+        assert!(!governor::asked(Some("0"), 8 * 1024));
+        assert!(!governor::asked(Some("off"), 8 * 1024));
+        assert!(!governor::asked(Some("junk"), 8 * 1024));
+    }
+
+    /// Up fast (2 s to "trim", 5 s to "watch"), down a stage at a time with
+    /// 15 s each, and a pressure that comes back before its dwell resets it.
+    #[test]
+    fn the_governor_escalates_fast_and_relaxes_slowly() {
+        let mut machine = governor::Machine::new();
+        assert_eq!(machine.stage(), 0);
+        // Nothing at half the budget, ever.
+        assert_eq!(machine.observe(50, 0), None);
+        assert_eq!(machine.observe(50, 60_000), None);
+        assert_eq!(machine.stage(), 0);
+        // 92 % asks for "watch": the first look starts the dwell, 5 s later
+        // the stage moves.
+        assert_eq!(machine.observe(92, 100_000), None);
+        assert_eq!(machine.observe(92, 104_999), None);
+        assert_eq!(machine.observe(92, 105_000), Some((0, 1)));
+        assert_eq!(machine.stage(), 1);
+        // 96 % asks for "trim": 2 s.
+        assert_eq!(machine.observe(96, 110_000), None);
+        assert_eq!(machine.observe(96, 111_999), None);
+        assert_eq!(machine.observe(96, 112_000), Some((1, 2)));
+        assert_eq!(machine.stage(), 2);
+        // 80 %: one stage down after 15 s, the next after 15 more.
+        assert_eq!(machine.observe(80, 120_000), None);
+        assert_eq!(machine.observe(80, 134_999), None);
+        assert_eq!(machine.observe(80, 135_000), Some((2, 1)));
+        assert_eq!(machine.stage(), 1);
+        assert_eq!(machine.observe(80, 149_999), None);
+        assert_eq!(machine.observe(80, 150_000), Some((1, 0)));
+        assert_eq!(machine.stage(), 0);
+        // A dip that does not hold does not relax: 92 % at 160 s, then back
+        // up to "watch" after its own dwell.
+        assert_eq!(machine.observe(92, 160_000), None);
+        assert_eq!(machine.observe(92, 165_000), Some((0, 1)));
+        assert_eq!(machine.observe(50, 170_000), None, "the dwell starts again");
+        assert_eq!(machine.observe(50, 184_999), None);
+        assert_eq!(machine.observe(50, 185_000), Some((1, 0)));
+    }
+
+    /// Severe pressure jumps straight to "trim" after its 2 s; the first look
+    /// only starts the dwell, and a new level resets it.
+    #[test]
+    fn the_governor_jumps_to_trim_under_severe_pressure() {
+        let mut machine = governor::Machine::new();
+        assert_eq!(machine.observe(96, 0), None);
+        assert_eq!(machine.observe(96, 2_000), Some((0, 2)));
+        assert_eq!(machine.stage(), 2);
+        // Back to "watch" before its dwell ends: no move.
+        let mut machine = governor::Machine::new();
+        assert_eq!(machine.observe(92, 0), None);
+        assert_eq!(machine.observe(50, 4_000), None);
+        assert_eq!(machine.observe(92, 4_500), None);
+        assert_eq!(machine.observe(92, 9_000), None);
+        assert_eq!(machine.observe(92, 9_500), Some((0, 1)));
     }
 }
