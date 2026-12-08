@@ -368,11 +368,12 @@ pub(crate) fn before_target_draw(list: &HostList, target: This, pipeline: &HostP
     }
 }
 
-/// One of the four textures the colour without the interface is copied to
-/// (the first of them, from `id` on, that no pending or submitted copy
-/// still names), made like `target` in the swap chain's format; `None` if
-/// `target` is no plain 2D texture of a format that is shown, or all four
-/// are in use.
+/// One of the ring of textures (`async_ring_len(in_flight)` slots, at least 4)
+/// the colour without the interface is copied to (the first of them, from `id`
+/// on, that no pending or submitted copy still names and that has aged past
+/// in-flight Streamline presents), made like `target` in the swap chain's
+/// format; `None` if `target` is no plain 2D texture of a format that is shown,
+/// or every slot is in use.
 fn hudless_texture(target: &ID3D12Resource, id: u64) -> Option<ID3D12Resource> {
     // SAFETY: a live texture.
     let desc = unsafe { target.GetDesc() };
@@ -447,18 +448,23 @@ pub(crate) fn presented(shown: &ID3D12Resource) -> Option<ID3D12Resource> {
     if !SHOWN.iter().any(|s| s.load(Ordering::Relaxed) == shown_addr) {
         SHOWN[SHOWN_NEXT.fetch_add(1, Ordering::Relaxed) as usize % SHOWN.len()].store(shown_addr, Ordering::Relaxed);
     }
+    // Lock `HUD_TEXTURES` before `HUD_SUBMITTED` (same order as `hudless_texture`)
+    // so removing the copy from `HUD_SUBMITTED` and stamping `last_presented`
+    // happen atomically without a reuse race window.
+    let mut slot = lock(&HUD_TEXTURES);
     let mut submitted = lock(&HUD_SUBMITTED);
     let first = submitted.iter().position(|c| c.target == shown_addr).map(|i| submitted.remove(i));
     submitted.retain(|c| c.target != shown_addr);
-    drop(submitted);
     if let Some(copied) = &first {
         let at = copied.texture.as_raw() as usize;
-        let mut slot = lock(&HUD_TEXTURES);
         if let Some(ring) = slot.as_mut()
             && let Some(idx) = ring.textures.iter().position(|t| t.as_raw() as usize == at)
         {
             ring.last_presented[idx] = seq;
         }
+    }
+    drop((submitted, slot));
+    if first.is_some() {
         HUD_COUNTS[HUD_TAGGED].fetch_add(1, Ordering::Relaxed);
     } else if wanted() {
         HUD_COUNTS[HUD_MISSING].fetch_add(1, Ordering::Relaxed);
