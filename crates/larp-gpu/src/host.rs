@@ -14536,8 +14536,10 @@ impl Meter {
                     );
                 }
             }
+            // The line swapped the counters: the spike baseline starts at
+            // zero with them. This runs only here, not on every present.
+            self.spike.taken();
         }
-        self.spike.taken();
         if self.caption.is_none() {
             // The window's own text, read without a message.
             let mut buffer = vec![0u16; 512];
