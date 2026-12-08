@@ -1881,6 +1881,329 @@ pub(crate) fn want_level(this: This, first: u32) {
 pub(crate) static KINDS: [std::sync::atomic::AtomicU64; 7] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 7];
 
+/// Placed filled textures currently holding a host copy, indexed by
+/// `(first_page_guest_va, resource_ptr)` so unmap notifications from
+/// `watch::title_memory_unmapping` / `title_memory_freed` can reclaim dead
+/// VRAM in O(log N + k) instead of holding ~1.6-2.1 GB of unmapped textures
+/// until DXGI budget pressure forces a full drain.
+#[cfg(windows)]
+static PLACED_HOST_BY_VA: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::BTreeSet<(u64, usize)>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// Fast count of entries in [`PLACED_HOST_BY_VA`] so unmap hooks skip locking
+/// completely before any placed filled texture has a host copy.
+#[cfg(windows)]
+static PLACED_HOST_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Guest VA half-open ranges `[start, end)` unmapped or freed by the title
+/// since the last sweep, drained by [`reclaim_unmapped_placed`].
+#[cfg(windows)]
+static PENDING_UNMAPPED: std::sync::LazyLock<std::sync::Mutex<Vec<(u64, u64)>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Placed filled textures whose first page was unmapped while still pinned by
+/// an in-flight list, a descriptor slot, or the short `host_resource` grace
+/// window; retried on subsequent sweeps with bounded attempts.
+#[cfg(windows)]
+static DEFERRED_UNMAPPED: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::BTreeMap<(u64, usize), u8>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// Whether proactive deterministic reclamation of unmapped placed filled
+/// textures is enabled (`VICTORY_RECLAIM_UNMAPPED_TEXTURES`, default ON;
+/// `=0` disables).
+#[cfg(windows)]
+fn reclaim_unmapped_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("VICTORY_RECLAIM_UNMAPPED_TEXTURES").is_none_or(|v| v != "0")
+    })
+}
+
+#[cfg(windows)]
+fn note_placed_host_made(va: u64, res: usize) {
+    let mut map = PLACED_HOST_BY_VA.lock().unwrap_or_else(|e| e.into_inner());
+    if map.insert((va, res)) {
+        PLACED_HOST_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+#[cfg(windows)]
+fn note_placed_host_gone(va: u64, res: usize) {
+    if PLACED_HOST_COUNT.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+        return;
+    }
+    let mut map = PLACED_HOST_BY_VA.lock().unwrap_or_else(|e| e.into_inner());
+    if map.remove(&(va, res)) {
+        PLACED_HOST_COUNT.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Records that the title unmapped or freed `[at, at + len)` so the next sweep
+/// can proactively retire host copies of placed filled textures whose first
+/// page (smallest mips) lies inside the unmapped range.
+///
+/// Lock-ordering: touches only the leaf [`PENDING_UNMAPPED`] mutex (never
+/// `TEXTURES` or `Resource::host.made`), so it is safe from any `soft`/`watch`
+/// callback thread.
+#[cfg(windows)]
+pub(crate) fn note_title_memory_unmapped(at: usize, len: usize) {
+    if len == 0
+        || !reclaim_unmapped_enabled()
+        || PLACED_HOST_COUNT.load(std::sync::atomic::Ordering::Relaxed) == 0
+    {
+        return;
+    }
+    let start = at as u64;
+    let end = start.saturating_add(len as u64);
+    if end <= start {
+        return;
+    }
+    let mut pending = PENDING_UNMAPPED.lock().unwrap_or_else(|e| e.into_inner());
+    // Coalesce adjacent/overlapping tail entry in O(1) to keep bursts tiny.
+    if let Some(last) = pending.last_mut()
+        && start <= last.1
+        && end >= last.0
+    {
+        last.0 = last.0.min(start);
+        last.1 = last.1.max(end);
+        return;
+    }
+    // Cap raw queue growth during massive teardown/streaming bursts; older
+    // unmapped textures still get caught by the normal sweep if overflowed.
+    const MAX_PENDING_RANGES: usize = 65_536;
+    if pending.len() < MAX_PENDING_RANGES {
+        pending.push((start, end));
+    }
+}
+
+/// Sorts and merges overlapping or adjacent half-open intervals `[start, end)`.
+fn merge_unmapped_ranges(ranges: &mut Vec<(u64, u64)>) {
+    ranges.retain(|&(s, e)| e > s);
+    if ranges.len() <= 1 {
+        return;
+    }
+    ranges.sort_unstable_by_key(|&(s, e)| (s, e));
+    let mut write = 0usize;
+    for read in 1..ranges.len() {
+        let (s, e) = ranges[read];
+        if s <= ranges[write].1 {
+            ranges[write].1 = ranges[write].1.max(e);
+        } else {
+            write += 1;
+            ranges[write] = (s, e);
+        }
+    }
+    ranges.truncate(write + 1);
+}
+
+/// Collects all `(va, res)` entries from `index` whose `va` falls in any
+/// sorted, merged half-open interval `[start, end)`.
+fn collect_placed_in_ranges(
+    index: &std::collections::BTreeSet<(u64, usize)>,
+    ranges: &[(u64, u64)],
+) -> Vec<(u64, usize)> {
+    use std::ops::Bound::{Excluded, Included};
+    let mut out = Vec::new();
+    for &(start, end) in ranges {
+        if end <= start {
+            continue;
+        }
+        let hi = if end == u64::MAX {
+            Included((u64::MAX, usize::MAX))
+        } else {
+            Excluded((end, 0))
+        };
+        for &entry in index.range((Included((start, 0)), hi)) {
+            out.push(entry);
+        }
+    }
+    out
+}
+
+/// Proactively retires host copies of placed filled textures whose first page
+/// was unmapped by the title and that no list or descriptor slot holds.
+/// Runs at the start of [`let_go_idle`] before querying DXGI VRAM pressure.
+#[cfg(windows)]
+fn reclaim_unmapped_placed() {
+    use std::sync::atomic::Ordering::Relaxed;
+    const UNMAPPED_IDLE_MS: u64 = 250;
+    const UNMAPPED_IDLE_FRAMES: u64 = 4;
+    const MAX_RECLAIM_US: u128 = 1_500;
+    const MAX_DEFERRED: usize = 8_192;
+    const INITIAL_RETRIES: u8 = 16;
+
+    if !reclaim_unmapped_enabled() {
+        return;
+    }
+    let mut ranges = {
+        let mut pending = PENDING_UNMAPPED.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut *pending)
+    };
+    let mut deferred = {
+        let mut guard = DEFERRED_UNMAPPED.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut *guard)
+    };
+    if ranges.is_empty() && deferred.is_empty() {
+        return;
+    }
+    merge_unmapped_ranges(&mut ranges);
+    if !ranges.is_empty() {
+        let hits = {
+            let index = PLACED_HOST_BY_VA.lock().unwrap_or_else(|e| e.into_inner());
+            collect_placed_in_ranges(&index, &ranges)
+        };
+        for key in hits {
+            deferred.insert(key, INITIAL_RETRIES);
+        }
+    }
+    if deferred.is_empty() {
+        return;
+    }
+    let candidates: Vec<(usize, u64, usize, u8)> = deferred
+        .into_iter()
+        .enumerate()
+        .map(|(idx, ((va, at), tries))| (idx, va, at, tries))
+        .collect();
+    let mut prune_index: Vec<(u64, usize)> = Vec::new();
+    let mut keep_deferred: Vec<(u64, usize, u8)> = Vec::new();
+    let (mut went, mut bytes, mut first) = (0u64, 0u64, None);
+    let mut looked = 0usize;
+    let began = std::time::Instant::now();
+    let parts = table_parts();
+    let mut stopped_at: Option<usize> = None;
+
+    in_parts_of(
+        &TEXTURES,
+        &TEXTURES_WANTED,
+        parts,
+        &candidates,
+        |&(_, _, at, _)| at,
+        |&(idx, va, at, tries)| {
+            if looked > 0 && (looked & 15) == 0 && began.elapsed().as_micros() >= MAX_RECLAIM_US {
+                stopped_at = Some(idx);
+                return false;
+            }
+            looked += 1;
+            // SAFETY: `in_parts_of` holds `TEXTURES` and verified `at` is present.
+            let r = unsafe { &*(at as *const Resource) };
+            if !r.host.placed.load(Relaxed)
+                || !fills(&r.desc)
+                || crate::texture::host_wrote(at)
+            {
+                prune_index.push((va, at));
+                return true;
+            }
+            // If the title remapped a new texture at `va`, it is live again.
+            if crate::texture::committed(r.data().cast_const(), 1) {
+                return true;
+            }
+            let used = r.host.used.load(Relaxed);
+            // Honor a short grace window for `host_resource`'s unheld shortcut.
+            if used != 0 && !crate::host::long_ago(used, UNMAPPED_IDLE_MS, UNMAPPED_IDLE_FRAMES) {
+                if tries > 1 {
+                    keep_deferred.push((va, at, tries - 1));
+                }
+                return true;
+            }
+            let Ok(mut made) = r.host.made.try_lock() else {
+                if tries > 1 {
+                    keep_deferred.push((va, at, tries - 1));
+                }
+                return true;
+            };
+            let gone = match made.as_ref() {
+                None => {
+                    prune_index.push((va, at));
+                    None
+                }
+                Some((host, _)) => {
+                    let idle = (used == 0
+                        || crate::host::long_ago(
+                            r.host.used.load(Relaxed),
+                            UNMAPPED_IDLE_MS,
+                            UNMAPPED_IDLE_FRAMES,
+                        ))
+                        && std::sync::Arc::strong_count(host) == 1
+                        && crate::host::references(&host.texture) == 1;
+                    if idle {
+                        crate::texture::unstage(at as This);
+                        r.host.wanted.store(u32::MAX, Relaxed);
+                        made.take()
+                    } else {
+                        if tries > 1 {
+                            keep_deferred.push((va, at, tries - 1));
+                        }
+                        None
+                    }
+                }
+            };
+            drop(made);
+            if let Some((host, _)) = gone {
+                r.host.gone.store(true, Relaxed);
+                #[cfg(feature = "diagnostics")]
+                crate::late::let_go(at, host.base);
+                KINDS[2].fetch_add(1, Relaxed);
+                KINDS[3].fetch_add(host.bytes, Relaxed);
+                crate::vram::LET_GO_AS[crate::vram::Backing::Gone as usize][0]
+                    .fetch_add(1, Relaxed);
+                crate::vram::LET_GO_AS[crate::vram::Backing::Gone as usize][1]
+                    .fetch_add(host.bytes, Relaxed);
+                went += 1;
+                bytes += host.bytes;
+                if first.is_none() {
+                    first = Some(at);
+                }
+                if !host.retired_counted.swap(true, Relaxed) {
+                    RETIRED_TEXTURE_BYTES.fetch_add(host.bytes, Relaxed);
+                }
+                crate::host::retire(host);
+                prune_index.push((va, at));
+            }
+            true
+        },
+    );
+
+    // Re-queue any candidates not visited due to the 1.5 ms time budget.
+    if let Some(from_idx) = stopped_at {
+        for &(_, va, at, tries) in &candidates[from_idx..] {
+            keep_deferred.push((va, at, tries));
+        }
+    }
+    if !prune_index.is_empty() {
+        let mut index = PLACED_HOST_BY_VA.lock().unwrap_or_else(|e| e.into_inner());
+        let mut removed = 0usize;
+        for key in prune_index {
+            if index.remove(&key) {
+                removed += 1;
+            }
+        }
+        if removed > 0 {
+            PLACED_HOST_COUNT.fetch_sub(removed, Relaxed);
+        }
+    }
+    if !keep_deferred.is_empty() {
+        let mut guard = DEFERRED_UNMAPPED.lock().unwrap_or_else(|e| e.into_inner());
+        for (va, at, tries) in keep_deferred {
+            if guard.len() >= MAX_DEFERRED && !guard.contains_key(&(va, at)) {
+                break;
+            }
+            guard.insert((va, at), tries);
+        }
+    }
+    if went > 0 {
+        crate::vram::let_go(went, bytes, false);
+        crate::host::trail(|| {
+            format!(
+                "unmapped reclaim: {went} host copies of unmapped placed textures let go ({} KiB); first: {:#x}",
+                bytes >> 10,
+                first.unwrap_or(0)
+            )
+        });
+    }
+}
+
 /// Every title texture alive (not buffers), by address: for the sweep and
 /// the memory line. A texture leaves the table before it is freed.
 #[cfg(windows)]
@@ -2387,6 +2710,9 @@ fn hosted_with<T>(this: This, make: bool, f: impl FnOnce(&Made) -> T) -> Option<
         if host.filled {
             KINDS[0].fetch_add(1, Relaxed);
             KINDS[1].fetch_add(host.bytes, Relaxed);
+            if r.host.placed.load(Relaxed) {
+                note_placed_host_made(r.data() as u64, this as usize);
+            }
         }
         if r.host.gone.load(Relaxed) {
             KINDS[4].fetch_add(1, Relaxed);
@@ -3574,6 +3900,7 @@ pub(crate) fn let_go_idle() {
             crate::host::retire(made);
         }
     }
+    reclaim_unmapped_placed();
     block_census();
     let memory = crate::host::host().and_then(|h| h.video_memory());
     static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -3815,6 +4142,9 @@ pub(crate) fn let_go_idle() {
             }
         };
         if let Some((host, _)) = gone {
+            if r.host.placed.load(Relaxed) {
+                note_placed_host_gone(r.data() as u64, at);
+            }
             r.host.gone.store(true, Relaxed);
             #[cfg(feature = "diagnostics")]
             crate::late::let_go(at, host.base);
@@ -4695,6 +5025,9 @@ impl Drop for Resource {
             #[cfg(feature = "diagnostics")]
             crate::late::texture_gone(address);
             textures().remove(&address);
+            if self.host.placed.load(std::sync::atomic::Ordering::Relaxed) {
+                note_placed_host_gone(self.data() as u64, address);
+            }
             if !fills(&self.desc) {
                 let at = self.data() as u64;
                 let removed = {
@@ -5556,5 +5889,37 @@ mod mip_drop_tests {
         assert_eq!(mip_drop_base_with(&wide, 2, 1024), 0);
         let big = desc(2048, 2048, 12);
         assert_eq!(mip_drop_base_with(&big, 0, 1024), 0);
+    }
+
+    #[test]
+    fn merge_unmapped_ranges_coalesces_overlapping_and_adjacent_intervals() {
+        let mut ranges = vec![
+            (0x3000, 0x4000),
+            (0x1000, 0x2000),
+            (0x2000, 0x2800),
+            (0x1500, 0x1800),
+            (0x5000, 0x5000),
+            (0x2800, 0x3000),
+        ];
+        merge_unmapped_ranges(&mut ranges);
+        assert_eq!(ranges, vec![(0x1000, 0x4000)]);
+    }
+
+    #[test]
+    fn collect_placed_in_ranges_returns_all_matching_textures_including_shared_va() {
+        let mut index = std::collections::BTreeSet::new();
+        index.insert((0x0FFF, 1));
+        index.insert((0x1000, 2));
+        index.insert((0x1000, 3));
+        index.insert((0x1FFF, 4));
+        index.insert((0x2000, 5));
+        index.insert((0x5000, 6));
+        index.insert((u64::MAX, 7));
+
+        let hits = collect_placed_in_ranges(&index, &[(0x1000, 0x2000), (0x4000, u64::MAX)]);
+        assert_eq!(
+            hits,
+            vec![(0x1000, 2), (0x1000, 3), (0x1FFF, 4), (0x5000, 6), (u64::MAX, 7)]
+        );
     }
 }
