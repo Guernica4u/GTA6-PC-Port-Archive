@@ -1,5 +1,5 @@
 {
- "updated": "2026-12-08T15:27:21.639Z",
+ "updated": "2026-12-08T17:28:17.090Z",
  "pick": {
   "id": "vise",
   "day": "2026-12-08",
@@ -7,7 +7,7 @@
    "vise"
   ]
  },
- "testers": 17,
+ "testers": 25,
  "mods": [
   {
    "id": "protagonist-swap-mod",
@@ -17,13 +17,13 @@
    "also": [],
    "listedAt": "2026-12-08T13:30:18.218Z",
    "createdAt": "2026-12-08T13:30:18.218Z",
-   "likes": 0,
+   "likes": 2,
    "works": [
     {
      "build": "cnf",
      "name": "LarpCity",
-     "yes": 0,
-     "n": 2
+     "yes": 2,
+     "n": 4
     }
    ],
    "endorsePoints": 0,
@@ -31,7 +31,7 @@
     "fullName": "Sweet-Victory/protagonist-swap-mod",
     "description": "Play as a side character in place of Lucia or Jason. One drop-in file for the official Darner and CNF, with an F5 menu.",
     "lead": "Play the game with any story character in place of Lucia or Jason: their own face, body, hair and outfits, with the protagonist's moves, phone, missions and cutscenes unchanged.",
-    "stars": 50,
+    "stars": 55,
     "forks": 1,
     "pushedAt": "2026-12-07T20:21:46Z",
     "createdAt": "2026-12-06T00:49:18Z",
@@ -64,7 +64,7 @@
     "fullName": "jackonick/Manual-6",
     "description": "Semi-realistic controller manual gearbox for GTA VI on VIctory-family PC layers (drives the game's own gearbox)",
     "lead": "Manual 6 is a semi-realistic manual gearbox for GTA VI (Xbox Series build 1.0.2.1) on VIctory-family PC layers (VIctory forks, Darner, cherrypick and other Rust forks of VIctory), played with a controller.",
-    "stars": 10,
+    "stars": 12,
     "forks": 0,
     "pushedAt": "2026-12-07T04:17:15Z",
     "createdAt": "2026-12-04T22:22:12Z",
@@ -87,16 +87,16 @@
    "also": [],
    "listedAt": "2026-12-08T13:30:16.978Z",
    "createdAt": "2026-12-08T13:30:16.978Z",
-   "likes": 0,
+   "likes": 1,
    "works": [],
    "endorsePoints": 0,
    "gh": {
     "fullName": "figa-0/vicemods6-app",
     "description": "",
     "lead": "A mod manager and launcher for GTA VI on PC. Browse, install and update mods, manage profiles and publish from Creator Studio.",
-    "stars": 5,
+    "stars": 7,
     "forks": 0,
-    "pushedAt": "2026-12-08T15:15:54Z",
+    "pushedAt": "2026-12-08T16:48:05Z",
     "createdAt": "2026-12-05T23:58:52Z",
     "licence": "No licence",
     "language": "Rust",
@@ -104,8 +104,8 @@
     "homepage": null,
     "archived": false,
     "release": {
-     "tag": "app-v0.2.12",
-     "at": "2026-12-08T14:53:51Z"
+     "tag": "app-v0.2.13",
+     "at": "2026-12-08T15:35:38Z"
     }
    },
    "trending": 0,
@@ -120,8 +120,14 @@
    "also": [],
    "listedAt": "2026-12-08T13:30:16.394Z",
    "createdAt": "2026-12-08T13:30:16.394Z",
-   "likes": 1,
+   "likes": 2,
    "works": [
+    {
+     "build": "cnf",
+     "name": "LarpCity",
+     "yes": 1,
+     "n": 1
+    },
     {
      "build": "darner",
      "name": "Darner",
@@ -134,7 +140,7 @@
     "fullName": "sov87/hdr-larp",
     "description": "fixes hdr for larp and associated forks",
     "lead": "A ReShade 6.8+ add-on (larp-hdr.addon64) that unlocks and fixes native HDR10 / scRGB rendering for larp and larp-based forks (including larp-dilih and other D3D12 forks).",
-    "stars": 5,
+    "stars": 7,
     "forks": 0,
     "pushedAt": "2026-12-08T00:23:04Z",
     "createdAt": "2026-12-07T02:28:04Z",
@@ -167,7 +173,7 @@
     "fullName": "zro-zro-zro-zro/Ignition",
     "description": "Unofficial Windows launcher for larp (the VIctory fork). Fan project, not affiliated with Rockstar Games.",
     "lead": "A launcher for [larp][larp] and [Darner][darner], which run the Xbox Series build of GTA VI on Windows.",
-    "stars": 22,
+    "stars": 24,
     "forks": 1,
     "pushedAt": "2026-12-08T14:59:36Z",
     "createdAt": "2026-12-06T03:01:55Z",
@@ -193,7 +199,7 @@
    "also": [],
    "listedAt": "2026-12-08T14:25:46.411Z",
    "createdAt": "2026-12-08T13:30:13.471Z",
-   "likes": 2,
+   "likes": 3,
    "works": [
     {
      "build": "cnf",
@@ -210,8 +216,8 @@
     {
      "build": "minixs",
      "name": "MiniXS",
-     "yes": 2,
-     "n": 2
+     "yes": 3,
+     "n": 3
     }
    ],
    "endorsePoints": 5,
@@ -219,9 +225,9 @@
     "fullName": "Androtim/MiniXS-Launcher",
     "description": "MiniXS Launcher (formerly MiniVI-Launcher): desktop GUI launcher for MiniXS — one-click updates, GPU/VRAM-aware presets, Agility SDK & upscaler setup, Lab Runs, and sanitized log exports.",
     "lead": "A lightweight, beginner-friendly Windows desktop launcher for Androtim/MiniXS built with Tauri v2, Rust, and React/TypeScript.",
-    "stars": 7,
-    "forks": 2,
-    "pushedAt": "2026-12-08T14:59:50Z",
+    "stars": 8,
+    "forks": 3,
+    "pushedAt": "2026-12-08T16:06:23Z",
     "createdAt": "2026-12-01T11:38:02Z",
     "licence": "GPL-3.0",
     "language": "Rust",
@@ -229,8 +235,8 @@
     "homepage": "https://playability.minixs.dev",
     "archived": false,
     "release": {
-     "tag": "v0.2.8",
-     "at": "2026-12-08T15:05:28Z"
+     "tag": "v0.2.9",
+     "at": "2026-12-08T16:12:57Z"
     }
    },
    "trending": 0,
@@ -245,7 +251,7 @@
    "also": [],
    "listedAt": "2026-12-08T12:35:29.383Z",
    "createdAt": "2026-12-08T12:35:29.383Z",
-   "likes": 3,
+   "likes": 5,
    "works": [
     {
      "build": "cnf",
@@ -257,8 +263,8 @@
     {
      "build": "darner",
      "name": "Darner",
-     "yes": 2,
-     "n": 2,
+     "yes": 3,
+     "n": 3,
      "dev": true
     },
     {
@@ -271,8 +277,8 @@
     {
      "build": "larp-amd",
      "name": "larp-amd",
-     "yes": 3,
-     "n": 3,
+     "yes": 4,
+     "n": 4,
      "dev": true
     },
     {
@@ -294,8 +300,8 @@
     "fullName": "ACDevkit/Kerosene",
     "description": "GTA VI Mod Menu / Trainer for VIctory, foxhound & darner",
     "lead": "A story-mode menu for GTA VI (Xbox Series build 1.0.2.1) running under VIctory, foxhound, darner, larp (listed as CNF, including forks of it such as GIMZZY's build and larp-amd) or Ocean Drive, built on the ViceHook SDK. Offline only.",
-    "stars": 175,
-    "forks": 17,
+    "stars": 177,
+    "forks": 18,
     "pushedAt": "2026-12-07T23:18:10Z",
     "createdAt": "2026-12-03T21:40:03Z",
     "licence": "MIT",
@@ -327,13 +333,13 @@
    "also": [],
    "listedAt": "2026-12-08T12:39:36.382Z",
    "createdAt": "2026-12-08T12:34:29.779Z",
-   "likes": 9,
+   "likes": 11,
    "works": [
     {
      "build": "cnf",
      "name": "LarpCity",
-     "yes": 3,
-     "n": 3
+     "yes": 5,
+     "n": 5
     },
     {
      "build": "darner",
@@ -377,9 +383,9 @@
     "fullName": "isaac-btw/AmericasLauncher",
     "description": "A modern Windows launcher that automatically sets up, updates, builds, and launches Xbox Series X|S (GDK) compatibility layers on Windows — with live port progress tracking built in.",
     "lead": "☕ BUY ME A COFFEE You can buy me a coffee to support and develop Americas Launcher. Remember, the Launcher is free and will always remain free!",
-    "stars": 2542,
-    "forks": 198,
-    "pushedAt": "2026-12-08T15:21:39Z",
+    "stars": 2563,
+    "forks": 203,
+    "pushedAt": "2026-12-08T17:16:17Z",
     "createdAt": "2026-11-25T11:02:41Z",
     "licence": "GPL-3.0",
     "language": "C#",
@@ -392,8 +398,8 @@
     "homepage": null,
     "archived": false,
     "release": {
-     "tag": "v2.5.1",
-     "at": "2026-12-07T22:25:15Z"
+     "tag": "v2.5.3",
+     "at": "2026-12-08T17:16:17Z"
     }
    },
    "trending": 0,
@@ -408,45 +414,45 @@
    "also": [],
    "listedAt": "2026-12-08T12:39:36.885Z",
    "createdAt": "2026-12-08T12:27:31.872Z",
-   "likes": 0,
+   "likes": 1,
    "works": [
     {
      "build": "cnf",
      "name": "LarpCity",
-     "yes": 0,
+     "yes": 1,
      "n": 1
     },
     {
      "build": "larp-amd",
      "name": "larp-amd",
      "yes": 0,
-     "n": 2
+     "n": 3
     }
    ],
    "endorsePoints": 2,
    "gh": {
     "fullName": "Modmee/modmee-character-editor",
-    "description": "In-game character editor for GTA VI: body sliders with the game's own names, size, bounce, clothes fit and whole looks. Press F5. VISE plugin for CNF-Larp.",
+    "description": "In-game character editor for GTA VI: body sliders with the game's own names, size, bounce, clothes fit and whole looks. Press F5. A VISE plugin.",
     "lead": "An in-game character editor for GTA VI. Press F5 and reshape the character you play: body sliders with the game's own names, size, bounce, clothes fit, or the whole look of another adult of the game.",
-    "stars": 10,
+    "stars": 2,
     "forks": 0,
-    "pushedAt": "2026-12-08T14:56:11Z",
+    "pushedAt": "2026-12-08T16:57:28Z",
     "createdAt": "2026-12-08T05:02:25Z",
     "licence": "GPL-3.0",
     "language": "C++",
     "topics": [
      "character-creator",
      "character-editor",
-     "cnf-larp",
      "gta-vi",
      "gta6",
-     "gta6-mods"
+     "gta6-mods",
+     "mod"
     ],
     "homepage": null,
     "archived": false,
     "release": {
-     "tag": "v0.22.0",
-     "at": "2026-12-08T14:56:12Z"
+     "tag": "v0.22.1",
+     "at": "2026-12-08T16:57:29Z"
     }
    },
    "trending": 0,
@@ -463,7 +469,7 @@
    ],
    "listedAt": "2026-12-08T12:30:05.604Z",
    "createdAt": "2026-12-08T12:23:42.041Z",
-   "likes": 5,
+   "likes": 6,
    "works": [
     {
      "build": "cnf",
@@ -486,8 +492,14 @@
     {
      "build": "larp-amd",
      "name": "larp-amd",
-     "yes": 3,
-     "n": 3
+     "yes": 5,
+     "n": 5
+    },
+    {
+     "build": "minixs",
+     "name": "MiniXS",
+     "yes": 2,
+     "n": 2
     }
    ],
    "endorsePoints": 5,
@@ -495,9 +507,9 @@
     "fullName": "joeplenty/menyoo-dx12",
     "description": "DirectX 12 overlay, trainer, and co-op mod menu for Windows — 4K UI, vehicle mods, 6-DOF spooner, Plugin SDK, and P2P multiplayer.",
     "lead": "A DirectX 12 trainer, overlay, and co-op mod menu for Windows.",
-    "stars": 146,
+    "stars": 151,
     "forks": 21,
-    "pushedAt": "2026-12-08T15:08:21Z",
+    "pushedAt": "2026-12-08T16:55:12Z",
     "createdAt": "2026-11-28T00:22:47Z",
     "licence": "Custom licence",
     "language": "PowerShell",
@@ -512,8 +524,8 @@
     "homepage": null,
     "archived": false,
     "release": {
-     "tag": "v3.3.5",
-     "at": "2026-12-08T15:08:21Z"
+     "tag": "v3.3.7",
+     "at": "2026-12-08T16:55:12Z"
     }
    },
    "trending": 0,
@@ -528,13 +540,13 @@
    "also": [],
    "listedAt": "2026-12-08T12:18:16.915Z",
    "createdAt": "2026-12-08T12:18:16.915Z",
-   "likes": 12,
+   "likes": 14,
    "works": [
     {
      "build": "cnf",
      "name": "LarpCity",
-     "yes": 3,
-     "n": 3
+     "yes": 4,
+     "n": 4
     },
     {
      "build": "gimmzy",
@@ -566,9 +578,9 @@
     "fullName": "letilav0/VISE",
     "description": "VI Script Extender: open C/C++ (.asi) and Luau modding framework for GTA VI",
     "lead": "VISE (VI Script Extender) is an open-source mod loader, scripting framework (hot-reloadable Luau + C++ .asi/.so), and built-in trainer menu (vise-menu.asi) for offline single-player GTA VI (1.0.2.1).",
-    "stars": 74,
+    "stars": 85,
     "forks": 9,
-    "pushedAt": "2026-12-08T14:52:40Z",
+    "pushedAt": "2026-12-08T16:55:44Z",
     "createdAt": "2026-12-03T22:36:32Z",
     "licence": "MIT",
     "language": "C++",
@@ -595,37 +607,37 @@
  "waiting": [],
  "history": {
   "protagonist-swap-mod": {
-   "2026-12-08": 50
+   "2026-12-08": 55
   },
   "manual-6": {
-   "2026-12-08": 10
+   "2026-12-08": 12
   },
   "vicemods6-app": {
-   "2026-12-08": 5
-  },
-  "hdr-larp": {
-   "2026-12-08": 5
-  },
-  "ignition": {
-   "2026-12-08": 22
-  },
-  "minixs-launcher": {
    "2026-12-08": 7
   },
+  "hdr-larp": {
+   "2026-12-08": 7
+  },
+  "ignition": {
+   "2026-12-08": 24
+  },
+  "minixs-launcher": {
+   "2026-12-08": 8
+  },
   "kerosene": {
-   "2026-12-08": 175
+   "2026-12-08": 177
   },
   "americaslauncher": {
-   "2026-12-08": 2542
+   "2026-12-08": 2563
   },
   "modmee-character-editor": {
-   "2026-12-08": 10
+   "2026-12-08": 2
   },
   "menyoo-dx12": {
-   "2026-12-08": 146
+   "2026-12-08": 151
   },
   "vise": {
-   "2026-12-08": 74
+   "2026-12-08": 85
   }
  }
 }
