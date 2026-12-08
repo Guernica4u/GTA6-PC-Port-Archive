@@ -750,21 +750,30 @@ impl Lower<'_> {
                 // largest float below the integer range, so a number past
                 // it saturates to the range's top afterwards (+inf and
                 // 2^31 give 0x7fffffff, not 0x7fffff80; `isa_tests`).
-                let (low, high, top) = if name == "v_cvt_u32_f32" {
+                let is_unsigned = name == "v_cvt_u32_f32";
+                let (low, high, top) = if is_unsigned {
                     (0.0f32, 4_294_967_040.0f32, u32::MAX)
                 } else {
                     (-2_147_483_648.0f32, 2_147_483_520.0f32, i32::MAX as u32)
                 };
-                let nan = self.is_nan_f32(a);
                 let low = self.s.m.f32(low.to_bits());
                 let high = self.s.m.f32(high.to_bits());
+                // For unsigned (`low == 0.0`), DXIL `FMax(NaN, 0.0)` already
+                // returns `0.0` (and `fcmp ogt NaN, high` is false), so no
+                // explicit `is_nan_f32` guard is needed. Signed (`low == -2^31`)
+                // still requires the explicit NaN -> 0.0 select.
+                let nan = (!is_unsigned).then(|| self.is_nan_f32(a));
                 let t = self.binary(35, a, low);
                 let t = self.binary(36, t, high);
-                let zero = self.s.m.f32(0);
                 let c = self.cur;
                 let over = self.s.m.cmp(c, pred::OGT, a, high);
-                a = self.s.m.select(c, nan, zero, t);
-                let op = if name == "v_cvt_u32_f32" {
+                a = if let Some(nan) = nan {
+                    let zero = self.s.m.f32(0);
+                    self.s.m.select(c, nan, zero, t)
+                } else {
+                    t
+                };
+                let op = if is_unsigned {
                     Cast::FpToUi
                 } else {
                     Cast::FpToSi

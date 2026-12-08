@@ -2158,3 +2158,179 @@ fn waterfall_with_divergent_uniform_heap_handle_does_not_collapse() {
         "waterfall loop whose payload creates a non-uniform-indexed uniform heap handle must NOT collapse"
     );
 }
+
+#[test]
+fn oct_decode_rsqrt_and_frisvad_onb_div_are_proven_finite() {
+    let mut k = kit();
+    k.m.finite_reads = true;
+    let (i32t, f32t) = (k.m.int(32), k.m.float());
+    let unary_ty = k.m.func_ty(f32t, vec![i32t, f32t]);
+    let unary = k.m.function("dx.op.unary.f32", unary_ty, Some(Attr::ReadNone), false);
+    let binary_ty = k.m.func_ty(f32t, vec![i32t, f32t, f32t]);
+    let binary = k.m.function("dx.op.binary.f32", binary_ty, Some(Attr::ReadNone), false);
+    let tert_ty = k.m.func_ty(f32t, vec![i32t, f32t, f32t, f32t]);
+    let tert = k.m.function("dx.op.tertiary.f32", tert_ty, Some(Attr::ReadNone), false);
+
+    let (k0, k1, k2) = (k.m.i32(0), k.m.i32(1), k.m.i32(2));
+    let (op_abs, op_sat, op_rsqrt, op_fmax, op_fmad) =
+        (k.m.i32(6), k.m.i32(7), k.m.i32(25), k.m.i32(35), k.m.i32(46));
+    let (f0, fn0, f1, fm1) = (
+        k.m.f32(0.0f32.to_bits()),
+        k.m.f32((-0.0f32).to_bits()),
+        k.m.f32(1.0f32.to_bits()),
+        k.m.f32((-1.0f32).to_bits()),
+    );
+
+    let rx = k.m.call(k.b, k.reads, vec![k0, k1]);
+    let ry = k.m.call(k.b, k.reads, vec![k1, k0]);
+    let rw = k.m.call(k.b, k.reads, vec![k2, k0]);
+    let x = k.m.cast(k.b, Cast::Bitcast, rx, f32t);
+    let y = k.m.cast(k.b, Cast::Bitcast, ry, f32t);
+    let w = k.m.cast(k.b, Cast::Bitcast, rw, f32t);
+
+    // Octahedral decode: z = 1 - |x| - |y|, t = sat(max(-z, -z)), x' = x + (x>=0?-t:t), y' = y + (y>=0?-t:t)
+    let ax = k.m.call(k.b, unary, vec![op_abs, x]);
+    let ay = k.m.call(k.b, unary, vec![op_abs, y]);
+    let z0 = k.m.bin(k.b, Bin::Sub, f1, ax);
+    let z = k.m.bin(k.b, Bin::Sub, z0, ay);
+    let nz = k.m.bin(k.b, Bin::Sub, fn0, z);
+    let nz_m = k.m.call(k.b, binary, vec![op_fmax, nz, nz]);
+    let t = k.m.call(k.b, unary, vec![op_sat, nz_m]);
+    let nt = k.m.bin(k.b, Bin::Sub, fn0, t);
+    let cx = k.m.cmp(k.b, pred::OLE, f0, x);
+    let cy = k.m.cmp(k.b, pred::OLE, f0, y);
+    let dx = k.m.select(k.b, cx, nt, t);
+    let dy = k.m.select(k.b, cy, nt, t);
+    let xp = k.m.bin(k.b, Bin::Add, dx, x);
+    let yp = k.m.bin(k.b, Bin::Add, dy, y);
+    let y2 = k.m.bin(k.b, Bin::Mul, yp, yp);
+    let xy2 = k.m.call(k.b, tert, vec![op_fmad, xp, xp, y2]);
+    let len2 = k.m.call(k.b, tert, vec![op_fmad, z, z, xy2]);
+    let rlen = k.m.call(k.b, unary, vec![op_rsqrt, len2]);
+
+    // Legacy product `rlen * z` should drop its zero guard because `rlen` is finite.
+    let m_nz = k.m.bin(k.b, Bin::Mul, rlen, z);
+    let cz = k.m.cmp(k.b, pred::OEQ, z, f0);
+    let leg_nz = k.m.select(k.b, cz, f0, m_nz);
+    if let V::Inst(id) = leg_nz {
+        k.m.legacy.insert(id);
+    }
+
+    // Frisvad ONB safe denominator: `FMad(rlen, z, select(0 <= leg_nz, 1.0, -1.0))` -> strictly nonzero!
+    let c_sgn = k.m.cmp(k.b, pred::OLE, f0, leg_nz);
+    let sgn = k.m.select(k.b, c_sgn, f1, fm1);
+    let onb_den = k.m.call(k.b, tert, vec![op_fmad, rlen, z, sgn]);
+    let onb_rcp = k.m.bin(k.b, Bin::SDiv, f1, onb_den);
+    let m_onb = k.m.bin(k.b, Bin::Mul, w, onb_rcp);
+    let cw = k.m.cmp(k.b, pred::OEQ, w, f0);
+    let leg_onb = k.m.select(k.b, cw, f0, m_onb);
+    if let V::Inst(id) = leg_onb {
+        k.m.legacy.insert(id);
+    }
+
+    // Unsafe opposite-sign denominator: `w + select(0 <= w, -1.0, 1.0)` CAN be zero at `w = +-1`!
+    let cw_ge = k.m.cmp(k.b, pred::OLE, f0, w);
+    let bad_sgn = k.m.select(k.b, cw_ge, fm1, f1);
+    let bad_den = k.m.bin(k.b, Bin::Add, w, bad_sgn);
+    let bad_rcp = k.m.bin(k.b, Bin::SDiv, f1, bad_den);
+    let m_bad = k.m.bin(k.b, Bin::Mul, x, bad_rcp);
+    let cx0 = k.m.cmp(k.b, pred::OEQ, x, f0);
+    let leg_bad = k.m.select(k.b, cx0, f0, m_bad);
+    if let V::Inst(id) = leg_bad {
+        k.m.legacy.insert(id);
+    }
+
+    let b1 = k.m.cast(k.b, Cast::Bitcast, leg_onb, i32t);
+    let b2 = k.m.cast(k.b, Cast::Bitcast, leg_bad, i32t);
+    k.m.call(k.b, k.writes, vec![b1, b2]);
+    k.m.terminate(k.b, Term::Ret);
+
+    k.m.optimise(ALL);
+
+    let legacy_selects_left = k.m.blocks[k.b]
+        .body
+        .iter()
+        .filter(|&&id| k.m.legacy.contains(&id) && matches!(k.m.insts[id as usize].op, Op::Select(..)))
+        .count();
+    assert_eq!(
+        legacy_selects_left, 1,
+        "OctDecode rsqrt and Frisvad ONB legacy_muls must drop, while opposite-sign unsafe denom stays guarded"
+    );
+    k.m.write();
+}
+
+#[test]
+fn bool_select_and_nested_select_lowering_preserves_semantics() {
+    let mut k = kit();
+    let i32t = k.m.int(32);
+    let (k0, k1, k2, k3) = (k.m.i32(0), k.m.i32(1), k.m.i32(2), k.m.i32(3));
+    let (bt, bf) = (k.m.bool(true), k.m.bool(false));
+
+    let a = k.m.call(k.b, k.reads, vec![k0, k1]);
+    let b = k.m.call(k.b, k.reads, vec![k1, k0]);
+    let c = k.m.call(k.b, k.reads, vec![k2, k0]);
+    let d = k.m.call(k.b, k.reads, vec![k3, k0]);
+    let c1 = k.m.cmp(k.b, pred::NE, a, k0);
+    let c2 = k.m.cmp(k.b, pred::NE, b, k0);
+    let c3 = k.m.cmp(k.b, pred::NE, c, k0);
+
+    // 1. `select c1, false, !c2` -> `!(c1 | c2)` (no i1 select left)
+    let nc2 = k.m.bin(k.b, Bin::Xor, c2, bt);
+    let s_false_not = k.m.select(k.b, c1, bf, nc2);
+    // 2. `select c1, c2, (c2 & c3)` -> `c2 & (c1 | c3)` (no i1 select left)
+    let c23 = k.m.bin(k.b, Bin::And, c2, c3);
+    let s_absorb = k.m.select(k.b, c1, c2, c23);
+    // 3. `select !c1, a, b` -> `select c1, b, a`
+    let nc1 = k.m.bin(k.b, Bin::Xor, c1, bt);
+    let s_neg = k.m.select(k.b, nc1, a, b);
+    // 4. Single-use nested i32 select: `select(c1, select(c2, c, d), d)` -> `select(c1 & c2, c, d)`
+    let inner = k.m.select(k.b, c2, c, d);
+    let outer = k.m.select(k.b, c1, inner, d);
+
+    let z1 = k.m.cast(k.b, Cast::ZExt, s_false_not, i32t);
+    let z2 = k.m.cast(k.b, Cast::ZExt, s_absorb, i32t);
+    let sum1 = k.m.bin(k.b, Bin::Add, z1, z2);
+    let sum2 = k.m.bin(k.b, Bin::Add, s_neg, outer);
+
+    // 5. Negated branch `CondBr(!c3, t_blk, f_blk)` -> `CondBr(c3, f_blk, t_blk)`
+    let nc3 = k.m.bin(k.b, Bin::Xor, c3, bt);
+    let t_blk = k.m.new_block();
+    let f_blk = k.m.new_block();
+    k.m.terminate(k.b, Term::CondBr(nc3, t_blk, f_blk));
+    k.m.call(t_blk, k.writes, vec![sum1, sum2]);
+    k.m.terminate(t_blk, Term::Ret);
+    k.m.call(f_blk, k.writes, vec![sum2, sum1]);
+    k.m.terminate(f_blk, Term::Ret);
+
+    k.m.optimise(ALL);
+
+    let i1_selects = k.m.blocks[k.b]
+        .body
+        .iter()
+        .filter(|&&id| {
+            k.m.int_bits(k.m.insts[id as usize].ty) == Some(1)
+                && matches!(k.m.insts[id as usize].op, Op::Select(..))
+        })
+        .count();
+    assert_eq!(i1_selects, 0, "constant-arm and absorption i1 selects must lower to SALU boolean ops");
+
+    let i32_selects = k.m.blocks[k.b]
+        .body
+        .iter()
+        .filter(|&&id| {
+            k.m.int_bits(k.m.insts[id as usize].ty) == Some(32)
+                && matches!(k.m.insts[id as usize].op, Op::Select(..))
+        })
+        .count();
+    assert_eq!(i32_selects, 2, "single-use nested i32 select must collapse from 2 selects to 1");
+
+    assert!(
+        matches!(
+            k.m.blocks[k.b].term,
+            Some(Term::CondBr(c, tb, fb)) if c == c3 && tb == f_blk && fb == t_blk
+        ),
+        "CondBr(!c3, t, f) must invert to CondBr(c3, f, t), got {:?}",
+        k.m.blocks[k.b].term
+    );
+    k.m.write();
+}
