@@ -370,6 +370,7 @@ impl Meter {
             crate::queue::behind_line(frames);
             card_clock_line(frames, ms);
             upq::line(frames);
+            crate::ahead::line();
             rec::line(frames);
             joints::line(frames);
             crate::queues::line(frames);

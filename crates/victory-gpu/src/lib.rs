@@ -15,6 +15,8 @@
 //! share, [`console`] which console model the title sees.
 
 #[cfg(windows)]
+mod ahead;
+#[cfg(windows)]
 pub mod achieve;
 #[cfg(windows)]
 mod ambient;

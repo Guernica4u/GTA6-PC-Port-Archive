@@ -8,6 +8,15 @@
 //! (via COM `SetPrivateDataInterface` reclamation, matching [`crate::pool`])
 //! so `Shadow::drop` continues returning buffers to `EXACT_SPARE` /
 //! `SHARED_RESIDENT_SPARE` cleanly.
+//!
+//! With `VICTORY_COPIES_PLACED` (on by default; `0`/`off` disables) no heap is
+//! made on the thread that places a copy when the pool has no room: the next
+//! slab heap is made by `crate::ahead`'s parked thread ([`make_ahead`]),
+//! asked for when the slab placed in is three quarters used and at the start.
+//! A placement that finds no slab and no heap made ahead still makes one
+//! inline, as before (larpcity/larp #3662 commits the copy instead; keeping
+//! the inline fallback is this tree's conservative choice: it is exactly the
+//! old path, and the ahead heap removes it when the parked thread keeps up).
 
 use std::ffi::c_void;
 use std::sync::Mutex;
@@ -40,6 +49,85 @@ fn slab_config(limited: bool) -> (u64, u64) {
     } else {
         (BLOCK_NORMAL, MAX_ONE_NORMAL)
     }
+}
+
+/// The slots a copy of `size` bytes takes in a slab heap, if it is placed in
+/// one at all: up to the slab's largest power-of-two buffer (`4 MiB` on a host
+/// with limited RAM, `8 MiB` elsewhere, so `1 MiB` and below always is), on the
+/// 64 KiB slot and a power of two of them. `None`: no slab holds it, and it is
+/// made as a committed buffer, as before.
+fn slot_class(size: u64, limited: bool) -> Option<usize> {
+    let (_, max_one) = slab_config(limited);
+    let slots = (size / SLOT) as usize;
+    (size > 0 && size <= max_one && size.is_multiple_of(SLOT) && slots.is_power_of_two() && slots <= 128).then_some(slots)
+}
+
+/// The slab heap made ahead (`crate::ahead`'s `Job::CopiesHeap`): its heap,
+/// its block's bytes and its slots, for a placement that finds no room. `None`:
+/// none was made (its thread is off, or nothing was asked for yet), and the
+/// placement makes one inline as before.
+static NEXT: Mutex<Option<(ID3D12Heap, u64, usize)>> = Mutex::new(None);
+
+/// Whether the heap made ahead is one the placement may take: a slab of this
+/// configuration (`block_bytes` a slab, `slots` in it). The host's RAM class
+/// (`crate::residency::limited_host_ram`) does not change in a run, so this
+/// only guards a switch of it.
+fn next_fits(block: u64, held: usize, block_bytes: u64, slots: usize) -> bool {
+    block == block_bytes && held == slots
+}
+
+/// The heap made ahead, if one is there for this configuration (`block_bytes`
+/// bytes a slab, `slots` in it).
+fn take_next(block_bytes: u64, slots: usize) -> Option<(ID3D12Heap, u64, usize)> {
+    let mut next = NEXT.lock().unwrap_or_else(|e| e.into_inner());
+    let fits = next.as_ref().is_some_and(|(_, block, held)| next_fits(*block, *held, block_bytes, slots));
+    if fits { next.take() } else { None }
+}
+
+/// Whether a slab with `free` of `total` slots free is three quarters used:
+/// time to have the next heap made (`crate::ahead`).
+fn nearly_full(free: usize, total: usize) -> bool {
+    free * 4 < total
+}
+
+/// Asks `crate::ahead`'s thread for the next slab heap (no lock is taken by
+/// the ask: `want` may be called under any lock of the layer's).
+fn ask_ahead() {
+    if crate::ahead::flags::copies_placed() {
+        crate::ahead::want(crate::ahead::Job::CopiesHeap);
+    }
+}
+
+/// `crate::ahead`'s `Job::CopiesHeap`: a slab heap, made and resident ahead,
+/// put in [`NEXT`] if one is still wanted and the host has the memory to
+/// spare. It places no copy: the [`buffer`] that finds no room does.
+pub(crate) fn make_ahead() -> crate::ahead::Step {
+    use crate::ahead::Step;
+    use crate::ahead::counter::{COPY_HEAP_AHEAD, COPY_HEAP_SURPLUS};
+    if !crate::ahead::flags::copies_placed() {
+        return Step::Done;
+    }
+    if NEXT.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+        return Step::Done;
+    }
+    // The same floor the inline path leaves to the host: under pressure the
+    // heap is made where it is needed, and let go with the copies.
+    if !crate::ahead::may_make() {
+        return Step::Later;
+    }
+    let Some(host) = crate::host::host() else { return Step::Failed };
+    let (block_bytes, _) = slab_config(crate::residency::limited_host_ram());
+    let slots = (block_bytes / SLOT) as usize;
+    let Some(heap) = create_slab_heap(&host.device, block_bytes, std::panic::Location::caller()) else {
+        return Step::Failed;
+    };
+    let surplus = NEXT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .replace((heap, block_bytes, slots));
+    crate::ahead::count(if surplus.is_some() { COPY_HEAP_SURPLUS } else { COPY_HEAP_AHEAD });
+    drop(surplus);
+    Step::Done
 }
 
 struct SlabBits {
@@ -188,6 +276,16 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
     }
 }
 
+/// Whether an emptied slab is dropped: one idle slab is kept warm, its heap
+/// not torn down, so that the next copy placed in it needs no `CreateHeap` (and
+/// no residency wait) at all; only extra empties go. The slots of a slab being
+/// held (a copy's `ID3D12Resource` alive) are not given back at all: the COM
+/// `Reclaim` object does that on the copy's last release ([`release_slots`]),
+/// so nothing is placed over memory the card may still read.
+fn drop_emptied(empty: bool, slabs: usize) -> bool {
+    empty && slabs > 1
+}
+
 fn release_slots(slab_id: u64, first: usize, n: usize) {
     // Drop any emptied `ID3D12Heap` outside the pool lock.
     let dropped_heap: Option<ID3D12Heap> = {
@@ -196,9 +294,7 @@ fn release_slots(slab_id: u64, first: usize, n: usize) {
         for (i, slab) in pool.slabs.iter_mut().enumerate() {
             if slab.id == slab_id {
                 let empty = slab.bits.give(first, n);
-                // Keep at most one idle slab warm so rapid churn does not
-                // immediately recreate a heap; release extra empty slabs.
-                if empty && pool.slabs.len() > 1 {
+                if drop_emptied(empty, pool.slabs.len()) {
                     drop_idx = Some(i);
                 }
                 break;
@@ -267,30 +363,57 @@ fn create_slab_heap(
 /// Allocates a persistently mapped write-back (`L0`) UAV-capable shared buffer of
 /// `size` bytes placed inside a resident shared `ID3D12Heap`, returning `None`
 /// if `size` is ineligible or placement fails (caller falls back to committed).
+///
+/// With `VICTORY_COPIES_PLACED` the slab heap needed is the one `crate::ahead`'s
+/// thread made ahead if there is one; else it is made here, as before, and the
+/// next one is asked for once the slab placed in is three quarters used.
 #[track_caller]
 pub(crate) fn buffer(host: &crate::host::Host, size: u64, zero: bool) -> Option<(ID3D12Resource, *mut u8)> {
-    let (block_bytes, max_one) = slab_config(crate::residency::limited_host_ram());
-    if !on() || size == 0 || size > max_one || !size.is_multiple_of(SLOT) {
+    if !on() {
         return None;
     }
-    let n = (size / SLOT) as usize;
-    if !n.is_power_of_two() || n > 128 {
-        return None;
-    }
+    let limited = crate::residency::limited_host_ram();
+    let (block_bytes, _) = slab_config(limited);
+    let n = slot_class(size, limited)?;
+    let total_slots = (block_bytes / SLOT) as usize;
     let caller = std::panic::Location::caller();
 
-    // 1. Try reserving slots in an existing slab.
-    let mut reserved: Option<(u64, ID3D12Heap, usize, bool)> = {
+    // 1. Try reserving slots in an existing slab (and note whether the slab
+    // placed in is three quarters used: then the next heap is asked for).
+    let mut reserved: Option<(u64, ID3D12Heap, usize, bool, bool)> = {
         let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
         pool.slabs.iter_mut().find_map(|slab| {
-            slab.bits.take(n).map(|(first, fresh)| (slab.id, slab.heap.clone(), first, fresh))
+            slab.bits.take(n).map(|(first, fresh)| {
+                let ask = nearly_full(slab.bits.free, slab.bits.total);
+                (slab.id, slab.heap.clone(), first, fresh, ask)
+            })
         })
     };
 
-    // 2. If no slab had room, allocate a new resident heap OUTSIDE the lock.
+    // 2. No slab had room: the heap made ahead (taken and installed as a
+    // slab), else a new resident heap made here, as before. The `CreateHeap`
+    // and its residency wait happen OUTSIDE the lock: they are the calls this
+    // pool exists to keep off the placing thread.
+    if reserved.is_none() {
+        if let Some((heap, _, slots)) = take_next(block_bytes, total_slots) {
+            crate::ahead::count(crate::ahead::counter::COPY_HEAP_TAKEN);
+            let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+            let id = pool.next_id;
+            pool.next_id = id.wrapping_add(1).max(1);
+            let mut bits = SlabBits::new(slots);
+            if let Some((first, fresh)) = bits.take(n) {
+                let heap_clone = heap.clone();
+                pool.slabs.push(Slab { id, heap, bits });
+                reserved = Some((id, heap_clone, first, fresh, false));
+            }
+        }
+    }
     if reserved.is_none() {
         let heap = create_slab_heap(&host.device, block_bytes, caller)?;
-        let total_slots = (block_bytes / SLOT) as usize;
+        crate::ahead::count(crate::ahead::counter::COPY_HEAP_INLINE);
+        // A miss: nothing was ahead for it (or it was refused), so ask now
+        // (the caller is waiting; the ask takes no lock).
+        crate::ahead::want_now(crate::ahead::Job::CopiesHeap);
         let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
         let id = pool.next_id;
         pool.next_id = id.wrapping_add(1).max(1);
@@ -298,10 +421,14 @@ pub(crate) fn buffer(host: &crate::host::Host, size: u64, zero: bool) -> Option<
         let (first, fresh) = bits.take(n)?;
         let heap_clone = heap.clone();
         pool.slabs.push(Slab { id, heap, bits });
-        reserved = Some((id, heap_clone, first, fresh));
+        reserved = Some((id, heap_clone, first, fresh, false));
     }
 
-    let (slab_id, heap, first, fresh) = reserved?;
+    let (slab_id, heap, first, fresh, ask) = reserved?;
+    if ask {
+        // (No lock is held here: the arenas' and this pool's locks were let go.)
+        ask_ahead();
+    }
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
         Width: size,
@@ -347,8 +474,10 @@ pub(crate) fn buffer(host: &crate::host::Host, size: u64, zero: bool) -> Option<
     Some((buffer, ptr))
 }
 
-/// Drops any completely empty shared slabs immediately (called on memory trim).
+/// Drops any completely empty shared slabs immediately (called on memory trim),
+/// and the heap made ahead, if one waits.
 pub(crate) fn trim_empty() {
+    let ahead = NEXT.lock().unwrap_or_else(|e| e.into_inner()).take();
     let dropped: Vec<ID3D12Heap> = {
         let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
         let mut out = Vec::new();
@@ -362,6 +491,7 @@ pub(crate) fn trim_empty() {
         }
         out
     };
+    drop(ahead);
     drop(dropped);
 }
 
@@ -404,5 +534,75 @@ mod tests {
         assert!(!bits.give(208, 16));
         assert!(bits.give(224, 32));
         assert_eq!(bits.free, 256);
+    }
+
+    #[test]
+    fn slots_are_not_handed_out_again_until_their_holder_lets_go() {
+        let mut bits = SlabBits::new(256);
+        let (first, fresh) = bits.take(4).unwrap();
+        assert_eq!((first, fresh), (0, true));
+        // A second holder gets other slots, not the first's.
+        let (second, _) = bits.take(4).unwrap();
+        assert_eq!(second, 4);
+        // The first lets go: nothing is empty yet (the second still holds).
+        assert!(!bits.give(first, 4));
+        // The range is handed out again, and not fresh any more (it may hold
+        // the old bytes, which the caller zeroes).
+        assert_eq!(bits.take(4), Some((0, false)));
+        // Only the last release empties the slab.
+        assert!(!bits.give(second, 4));
+        assert!(bits.give(0, 4));
+    }
+
+    /// A copy of up to 1 MiB (the size larp's `LARP_COPIES_PLACED` places) is
+    /// placed in a shared slab heap with reuse, not made as a committed buffer;
+    /// so are bigger ones up to the slab's largest, and larger ones are not.
+    #[test]
+    fn copies_up_to_a_megabyte_are_placed_in_slab_heaps() {
+        const KIB: u64 = 1 << 10;
+        assert_eq!(slot_class(64 * KIB, false), Some(1));
+        assert_eq!(slot_class(256 * KIB, false), Some(4));
+        assert_eq!(slot_class(1 << 20, false), Some(16));
+        assert_eq!(slot_class(8 << 20, false), Some(128));
+        // Not on the 64 KiB slot, not a power of two of them, or past the slab's
+        // largest buffer: committed, as before.
+        assert_eq!(slot_class(0, false), None);
+        assert_eq!(slot_class(64 * KIB + 1, false), None);
+        assert_eq!(slot_class(3 << 20, false), None);
+        assert_eq!(slot_class(9 << 20, false), None);
+        // On a host with limited RAM the slab's largest is 4 MiB.
+        assert_eq!(slot_class(4 << 20, true), Some(64));
+        assert_eq!(slot_class(8 << 20, true), None);
+    }
+
+    /// The heap placed in is asked to be replaced when it is three quarters
+    /// used, not before: the ahead heap arrives before the next copy needs it.
+    #[test]
+    fn the_next_heap_is_wanted_when_the_slab_is_three_quarters_used() {
+        assert!(!nearly_full(64, 64));
+        assert!(!nearly_full(16, 64));
+        assert!(nearly_full(15, 64));
+        assert!(nearly_full(0, 64));
+    }
+
+    /// A heap made ahead is taken only for the slab configuration it was made
+    /// for: a changed RAM class does not put a heap of the wrong block size in.
+    #[test]
+    fn a_heap_made_ahead_is_taken_only_for_its_configuration() {
+        assert!(next_fits(BLOCK_NORMAL, 1024, BLOCK_NORMAL, 1024));
+        assert!(!next_fits(BLOCK_NORMAL, 1024, BLOCK_LIMITED, 256));
+        assert!(!next_fits(BLOCK_LIMITED, 256, BLOCK_LIMITED, 1024));
+    }
+
+    /// An emptied slab is kept warm: its heap is not torn down while reusable,
+    /// and only extra empties are released (with their slots).
+    #[test]
+    fn an_emptied_slab_is_kept_warm_while_reusable() {
+        // The last slab (or the only one) stays: the next copy reuses it.
+        assert!(!drop_emptied(true, 1));
+        assert!(!drop_emptied(false, 1));
+        // An extra empty one goes.
+        assert!(drop_emptied(true, 2));
+        assert!(!drop_emptied(false, 2));
     }
 }

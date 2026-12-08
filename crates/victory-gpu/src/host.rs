@@ -1366,14 +1366,22 @@ pub(crate) fn release_presenter_for_shutdown(settle: bool) -> bool {
 /// The host GPU, created on first use; `None` without one (a run then
 /// behaves as before: nothing executes).
 pub(crate) fn host() -> Option<&'static Host> {
-    HOST.get_or_init(|| match create() {
-        Ok(host) => Some(host),
-        Err(e) => {
-            tracing::warn!(error = %e, "no host D3D12 device; command lists will not run");
-            None
-        }
-    })
-    .as_ref()
+    let host = HOST
+        .get_or_init(|| match create() {
+            Ok(host) => Some(host),
+            Err(e) => {
+                tracing::warn!(error = %e, "no host D3D12 device; command lists will not run");
+                None
+            }
+        })
+        .as_ref();
+    // The thread of memory made ahead starts once the host is published, so
+    // that its jobs find the device there (`crate::ahead`) and its first heaps
+    // are made before the first burst that needs them.
+    if host.is_some() {
+        crate::ahead::start_once();
+    }
+    host
 }
 
 fn create() -> windows::core::Result<Host> {

@@ -133,6 +133,53 @@ impl<T> Spare<T> {
 /// Scratch chunks no list holds.
 pub(super) static SPARE: Mutex<Spare<Chunk>> = Mutex::new(Spare::new());
 
+/// `crate::ahead`'s `Job::Scratch`: a scratch chunk of [`SCRATCH_CHUNK`] bytes
+/// made ahead, put in [`SPARE`], so that the first list of a run that needs one
+/// does not pay its creation (`CreateCommittedResource` and its residency wait)
+/// on its own thread. Made ahead under `VICTORY_UPLOAD_AHEAD_ARENAS` with the
+/// upload arenas; one chunk at most.
+pub(crate) fn scratch_ahead() -> crate::ahead::Step {
+    use crate::ahead::Step;
+    use crate::ahead::counter::{SCRATCH_AHEAD, SCRATCH_SURPLUS};
+    if !crate::ahead::flags::upload_arenas_ahead() || !scratch_pool() {
+        return Step::Done;
+    }
+    if SPARE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .kept
+        .iter()
+        .any(|(_, size)| *size == SCRATCH_CHUNK)
+    {
+        return Step::Done;
+    }
+    // Under memory pressure nothing is made ahead: the list that needs a chunk
+    // makes it (and gives it back), as before.
+    if !crate::ahead::may_make() {
+        return Step::Later;
+    }
+    let Some(host) = host() else { return Step::Failed };
+    let Some((buffer, data)) = host.upload_buffer(SCRATCH_CHUNK) else { return Step::Failed };
+    name(&buffer, || "list scratch".into());
+    let chunk = Chunk { buffer, data: data as usize };
+    let back = SPARE.lock().unwrap_or_else(|e| e.into_inner()).give(chunk, SCRATCH_CHUNK, SPARE_MOST);
+    match back {
+        None => {
+            ALIVE[1].fetch_add(1, Ordering::Relaxed);
+            ALIVE[2].fetch_add(SCRATCH_CHUNK, Ordering::Relaxed);
+            ALIVE[3].fetch_add(1, Ordering::Relaxed);
+            ALIVE[4].fetch_add(SCRATCH_CHUNK, Ordering::Relaxed);
+            crate::ahead::count(SCRATCH_AHEAD);
+        }
+        Some(chunk) => {
+            // One is ahead already (or the spare limit is reached): let it go.
+            drop(chunk);
+            crate::ahead::count(SCRATCH_SURPLUS);
+        }
+    }
+    Step::Done
+}
+
 /// A scratch chunk of `size` bytes: one kept ([`SPARE`]) or a new one.
 pub(super) fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
     if scratch_pool()
@@ -147,6 +194,9 @@ pub(super) fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
     name(&buffer, || "list scratch".into());
     ALIVE[1].fetch_add(1, Ordering::Relaxed);
     ALIVE[2].fetch_add(size, Ordering::Relaxed);
+    // Nothing was ahead for it: ask for the next one now (the caller is
+    // waiting; the ask takes no lock).
+    crate::ahead::want_now(crate::ahead::Job::Scratch);
     Some(Chunk {
         buffer,
         data: data as usize,
@@ -342,4 +392,29 @@ pub(super) fn give_list_uploads(uploads: &mut Vec<HeldUpload>) {
         }
     }
     drop(freed);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A kept thing is taken only for its own size: the sizes the chunks are
+    /// cut in are classes (a 4 MiB chunk does not go for a 256 KiB ask, whose
+    /// place in the pool the small first chunks keep), and the spare's bytes
+    /// follow what it keeps.
+    #[test]
+    fn a_kept_thing_is_taken_only_for_its_own_size() {
+        let mut spare: Spare<u32> = Spare::new();
+        assert!(spare.take(SCRATCH_CHUNK).is_none());
+        assert!(spare.give(1, SCRATCH_CHUNK, SPARE_MOST).is_none());
+        assert!(spare.give(2, SCRATCH_FIRST, SPARE_MOST).is_none());
+        assert_eq!((spare.bytes, spare.kept.len()), (SCRATCH_CHUNK + SCRATCH_FIRST, 2));
+        // The other size is not taken for a chunk of this one.
+        assert_eq!(spare.take(SCRATCH_CHUNK), Some(1));
+        assert_eq!(spare.take(SCRATCH_FIRST), Some(2));
+        assert_eq!((spare.bytes, spare.kept.len()), (0, 0));
+        // Past the limit it comes back (the caller frees it).
+        assert!(spare.give(3, SCRATCH_CHUNK, SCRATCH_CHUNK - 1).is_some());
+        assert_eq!(spare.bytes, 0);
+    }
 }
