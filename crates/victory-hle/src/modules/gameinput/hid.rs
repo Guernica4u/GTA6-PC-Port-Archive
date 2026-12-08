@@ -537,12 +537,36 @@ mod host {
         started: AtomicBool,
     }
 
+    /// Fills `out` with the connected pads' latest states, oldest connection
+    /// first, without the pads that are silent or yet to report; `out`'s
+    /// allocation is reused (`out.clear()`), one snapshot a poll round.
+    fn fill_connected(pads: &[Arc<Pad>], out: &mut Vec<(u64, PadState, bool)>) {
+        out.clear();
+        for pad in pads {
+            if !pad.connected.load(Ordering::Relaxed) {
+                continue;
+            }
+            let Some(state) = *super::super::lock(&pad.state) else {
+                continue;
+            };
+            out.push((pad.id, state, pad.is_sony));
+        }
+    }
+
     impl Pads {
         /// The connected pads' ids, states, and whether each is a Sony pad,
         /// oldest first; starts looking for pads on first use.
         pub fn connected_with_kind(&self) -> Vec<(u64, PadState, bool)> {
+            let mut out = Vec::new();
+            self.connected_with_kind_into(&mut out);
+            out
+        }
+
+        /// [`Pads::connected_with_kind`] into `out`, reusing its allocation.
+        pub fn connected_with_kind_into(&self, out: &mut Vec<(u64, PadState, bool)>) {
             if !hid_pads_on() {
-                return Vec::new();
+                out.clear();
+                return;
             }
             if !self.started.swap(true, Ordering::Relaxed) {
                 let pads = Arc::clone(&self.pads);
@@ -554,10 +578,7 @@ mod host {
                 }
             }
             let pads = super::super::lock(&self.pads);
-            pads.iter()
-                .filter(|p| p.connected.load(Ordering::Relaxed))
-                .filter_map(|p| Some((p.id, (*super::super::lock(&p.state))?, p.is_sony)))
-                .collect()
+            fill_connected(&pads, out);
         }
 
         /// The connected pads' ids and states, oldest first; starts looking
@@ -878,6 +899,45 @@ mod host {
             SetupDiDestroyDeviceInfoList(set);
         }
         paths
+    }
+
+    #[cfg(test)]
+    mod snapshot_tests {
+        use super::*;
+
+        fn pad(id: u64, state: Option<PadState>, connected: bool) -> Arc<Pad> {
+            Arc::new(Pad {
+                id,
+                path: Vec::new(),
+                state: Mutex::new(state),
+                connected: AtomicBool::new(connected),
+                is_sony: false,
+                output: None,
+                rumble: Mutex::new((0, 0, 0)),
+            })
+        }
+
+        #[test]
+        fn filling_the_pads_snapshot_reuses_it_and_skips_silent_pads() {
+            let live = PadState {
+                buttons: 0x4,
+                ..Default::default()
+            };
+            let pads = [
+                pad(1, Some(live), true),
+                pad(2, None, true),
+                pad(3, Some(live), false),
+            ];
+            let mut out = Vec::with_capacity(2);
+            out.push((9, PadState::default(), false));
+            let (before, capacity) = (out.as_ptr(), out.capacity());
+
+            fill_connected(&pads, &mut out);
+
+            assert_eq!(out, [(1, live, false)]);
+            assert_eq!(out.capacity(), capacity);
+            assert_eq!(out.as_ptr(), before);
+        }
     }
 }
 

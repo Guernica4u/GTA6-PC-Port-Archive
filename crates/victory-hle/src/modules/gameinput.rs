@@ -1730,6 +1730,10 @@ mod host {
         /// pads), and which of them sits in each slot XInput leaves empty.
         hid: super::hid::Pads,
         hid_slots: [Option<u64>; PADS],
+        /// The HID pads' states as last read: filled when slot 0 is polled,
+        /// reused by the slots after it (one snapshot a poll round, not one
+        /// per slot) and kept so its allocation is reused from round to round.
+        hid_snapshot: Vec<(u64, PadState, bool)>,
         mouse_locked: bool,
         /// The last locked poll read raw device counts (not cursor deltas).
         raw_live: bool,
@@ -1849,7 +1853,13 @@ mod host {
         /// The HID pad in this slot: the one it had while that one is still
         /// connected, else the oldest one in no slot yet. Returns `(pad, is_sony)`.
         fn hid(&mut self, slot: usize) -> Option<(PadState, bool)> {
-            let connected = self.hid.connected_with_kind();
+            if slot != 0 && self.hid_snapshot.is_empty() {
+                // Slot 0 was not polled this round: read the pads here, once
+                // (no pad connected leaves the snapshot empty and this is
+                // asked again, which reads nothing).
+                self.hid.connected_with_kind_into(&mut self.hid_snapshot);
+            }
+            let connected = &self.hid_snapshot;
             let kept = self.hid_slots[slot].filter(|id| connected.iter().any(|(c, _, _)| c == id));
             let id = kept.or_else(|| {
                 connected
@@ -1859,14 +1869,47 @@ mod host {
             });
             self.hid_slots[slot] = id;
             connected
-                .into_iter()
-                .find(|&(c, _, _)| Some(c) == id)
-                .map(|(_, pad, is_sony)| (pad, is_sony))
+                .iter()
+                .find(|(c, _, _)| Some(*c) == id)
+                .map(|&(_, pad, is_sony)| (pad, is_sony))
+        }
+    }
+
+    /// One key held down, as the title reads it: its scan code and virtual
+    /// key, no characters (code point 0; the title reads scan codes and
+    /// virtual keys only).
+    fn key_state(vk: u8) -> KeyState {
+        KeyState {
+            // SAFETY: plain query.
+            scan_code: unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC_EX) },
+            virtual_key: vk,
+            ..Default::default()
+        }
+    }
+
+    #[cfg(test)]
+    mod key_state_tests {
+        use super::*;
+
+        #[test]
+        fn key_states_keep_their_virtual_keys_and_read_no_characters() {
+            let keys: Vec<KeyState> = b"ABZ".iter().copied().map(key_state).collect();
+
+            assert_eq!(
+                keys.iter().map(|key| key.virtual_key).collect::<Vec<_>>(),
+                [b'A', b'B', b'Z']
+            );
+            assert!(keys.iter().all(|key| key.code_point == 0 && !key.dead_key));
         }
     }
 
     impl Source for Host {
         fn pad(&mut self, slot: usize) -> Option<PadState> {
+            if slot == 0 {
+                // One read of the HID pads for the whole poll round: the
+                // title polls the slots one after the other.
+                self.hid.connected_with_kind_into(&mut self.hid_snapshot);
+            }
             #[cfg_attr(not(feature = "diagnostics"), allow(unused_mut))]
             let (mut pad, device_kind) = match self.xinput(slot) {
                 Some(pad) => {
@@ -1917,32 +1960,32 @@ mod host {
 
         fn keys(&mut self) -> Vec<KeyState> {
             #[cfg(feature = "diagnostics")]
-            let mut down = scripted();
+            let mut down: Vec<KeyState> = scripted().into_iter().map(key_state).collect();
             #[cfg(not(feature = "diagnostics"))]
-            let mut down = Vec::new();
+            let mut down: Vec<KeyState> = Vec::new();
             if focused() {
                 // Left/right modifier keys only, as devices report them; no
-                // mouse buttons (below 0x08).
-                let held: Vec<u8> = (0x08..=0xFE_u8)
-                    .filter(|vk| !(0x10..=0x12).contains(vk) && !down.contains(vk))
+                // mouse buttons (below 0x08). The states go into the one list
+                // the caller gets: no list of the keys held of their own, and
+                // no second pass over it, per poll.
+                let mut gameplay = false;
+                for vk in (0x08..=0xFE_u8)
+                    .filter(|vk| !(0x10..=0x12).contains(vk))
                     // SAFETY: plain queries.
                     .filter(|&vk| unsafe { GetAsyncKeyState(i32::from(vk)) } < 0)
-                    .collect();
-                if !overlay_captured() && held.iter().any(|&vk| is_gameplay_key(vk)) {
+                {
+                    // A key of `VICTORY_KEYS` is already there.
+                    if down.iter().any(|key| key.virtual_key == vk) {
+                        continue;
+                    }
+                    gameplay |= is_gameplay_key(vk);
+                    down.push(key_state(vk));
+                }
+                if !overlay_captured() && gameplay {
                     note_device(victory_core::pad::ActiveDevice::KeyboardMouse);
                 }
-                down.extend(held);
             }
-            down.into_iter()
-                .map(|vk| KeyState {
-                    // SAFETY: plain query.
-                    scan_code: unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC_EX) },
-                    virtual_key: vk,
-                    // shortcut: no characters (code point 0);
-                    // the title reads scan codes and virtual keys only.
-                    ..Default::default()
-                })
-                .collect()
+            down
         }
 
         fn rumble(&mut self, slot: usize, low: u16, high: u16) {

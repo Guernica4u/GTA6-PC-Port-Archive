@@ -155,26 +155,51 @@ fn overlapping(map: &BTreeMap<usize, Arc<Final>>, from: usize, to: usize) -> Vec
     if !has_overlap(map, from, to) {
         return Vec::new();
     }
-    let mut v: Vec<Arc<Final>> = map
-        .range(..to)
-        .rev()
-        .take_while(|(_, f)| f.end > from)
-        .map(|(_, f)| f.clone())
-        .collect();
-    v.reverse();
+    let mut v = Vec::new();
+    overlapping_into(map, from, to, &mut v);
     v
 }
 
+/// The ranges overlapping `[from, to)` (by start) into `out`, reusing its
+/// allocation: the ends of a batch (`end_pages`, `streamed_placed`) take
+/// ranges again and again, and one vector per thread serves them all.
+fn overlapping_into(
+    map: &BTreeMap<usize, Arc<Final>>,
+    from: usize,
+    to: usize,
+    out: &mut Vec<Arc<Final>>,
+) {
+    out.clear();
+    out.extend(
+        map.range(..to)
+            .rev()
+            .take_while(|(_, f)| f.end > from)
+            .map(|(_, f)| f.clone()),
+    );
+    out.reverse();
+}
+
+thread_local! {
+    /// The ranges one end of ranges is taking away, kept for the next end
+    /// (`Vec::new()` allocates nothing until it is filled).
+    static GONE: std::cell::RefCell<Vec<Arc<Final>>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 fn end_in(map: &mut BTreeMap<usize, Arc<Final>>, from: usize, to: usize) {
-    let gone = overlapping(map, from, to);
-    for f in gone {
-        if map.remove(&f.start).is_some() {
-            let c = f.class as usize;
-            LIVE_RANGES[c].fetch_sub(1, Relaxed);
-            LIVE_BYTES[c].fetch_sub((f.end - f.start) as u64, Relaxed);
-            STATS[5].fetch_add(1, Relaxed);
-        }
+    if !has_overlap(map, from, to) {
+        return;
     }
+    GONE.with_borrow_mut(|gone| {
+        overlapping_into(map, from, to, gone);
+        for f in gone.drain(..) {
+            if map.remove(&f.start).is_some() {
+                let c = f.class as usize;
+                LIVE_RANGES[c].fetch_sub(1, Relaxed);
+                LIVE_BYTES[c].fetch_sub((f.end - f.start) as u64, Relaxed);
+                STATS[5].fetch_add(1, Relaxed);
+            }
+        }
+    });
 }
 
 /// Registers `[start, end)` as final under `class` with a fresh generation,
@@ -753,6 +778,44 @@ pub(crate) fn line(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_end_of_ranges_reuses_the_list_it_takes_them_in() {
+        let final_range = |start: usize| {
+            std::sync::Arc::new(Final {
+                start,
+                end: start + 16,
+                generation: 1,
+                class: Class::Streamed,
+                origin: start,
+            })
+        };
+        let mut map = std::collections::BTreeMap::new();
+        for i in 0..4 {
+            let f = final_range(i * 32);
+            map.insert(f.start, f);
+        }
+        let mut out = Vec::new();
+        // [0, 16) touches 15, so all four ranges are taken.
+        overlapping_into(&map, 15, 256, &mut out);
+        assert_eq!(
+            out.iter().map(|f| f.start).collect::<Vec<_>>(),
+            [0, 32, 64, 96]
+        );
+        let (allocation, capacity) = (out.as_ptr(), out.capacity());
+
+        // The same batch again: the list is filled again, not made again.
+        overlapping_into(&map, 15, 256, &mut out);
+        assert_eq!(out.len(), 4);
+        assert_eq!(out.capacity(), capacity);
+        assert_eq!(out.as_ptr(), allocation);
+
+        // A batch with nothing to take empties it and keeps its room.
+        overlapping_into(&map, 200, 256, &mut out);
+        assert!(out.is_empty());
+        assert_eq!(out.capacity(), capacity);
+        assert_eq!(out.as_ptr(), allocation);
+    }
 
     #[test]
     fn streamed_and_wcheap_final_lifecycle() {

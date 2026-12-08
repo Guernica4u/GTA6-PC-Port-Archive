@@ -2155,8 +2155,18 @@ impl State {
     /// (25,662 times in a frame of another fork). `VICTORY_BIND_CACHE=0`
     /// sets them every time.
     pub(crate) fn set_targets(&mut self, list: &HostList, handles: &[u64], depth: u64) {
+        if self.record_targets(list, handles, depth) {
+            self.target_handles.clear();
+            self.target_handles.extend_from_slice(handles);
+        }
+    }
+
+    /// [`State::set_targets`] without keeping the handles: [`State::replay`]
+    /// gives the state's own list of them back as it was. Whether the targets
+    /// were set (there is a host to set them on).
+    fn record_targets(&mut self, list: &HostList, handles: &[u64], depth: u64) -> bool {
         let Some(host) = crate::host::host() else {
-            return;
+            return false;
         };
         let prev_targets = if crate::phone_screen::is_youtube_open() && !self.targets.is_empty() {
             let mut prev = Few::<usize, 8>::default();
@@ -2167,8 +2177,6 @@ impl State {
         } else {
             None
         };
-        self.target_handles.clear();
-        self.target_handles.extend_from_slice(handles);
         self.depth_handle = depth;
         self.targets_set = true;
         self.targets.clear();
@@ -2219,7 +2227,7 @@ impl State {
         });
         let now = (keys, dsv.as_ref().map(|(texture, record)| (texture.as_raw() as usize, record.key())));
         if bind_cache() && self.host_targets.as_ref() == Some(&now) {
-            return;
+            return true;
         }
         self.targets_ready = None;
         self.host_targets = Some(now);
@@ -2244,6 +2252,7 @@ impl State {
                 }
             }
         }
+        true
     }
 
     /// Blits the YouTube phone screen onto any currently bound matching render
@@ -2301,6 +2310,24 @@ impl State {
             return;
         }
         crate::draw::scissors(list, rects);
+    }
+
+    /// [`State::set_scissors`] for [`State::replay`]: what the state keeps is
+    /// recorded on the new list as it is, without copying it into a second
+    /// vector (and the list the state keeps its own in is the same one).
+    fn replay_scissors(&mut self, list: &HostList) {
+        self.host_scissors_set = true;
+        if scissor_test() {
+            let full = RECT {
+                left: 0,
+                top: 0,
+                right: 16384,
+                bottom: 16384,
+            };
+            crate::draw::scissors(list, &vec![full; self.scissors.len()]);
+            return;
+        }
+        crate::draw::scissors(list, &self.scissors);
     }
 
     pub(crate) fn set_blend_factor(&mut self, list: &HostList, factor: Option<&[f32; 4]>) {
@@ -2370,16 +2397,19 @@ impl State {
         }
         self.host_targets = None;
         if self.targets_set {
+            // The handles are the state's own: recorded on the new list, then
+            // put back (taken and copied anew, the state would allocate again
+            // at the next cut).
             let handles = std::mem::take(&mut self.target_handles);
-            self.set_targets(list, &handles, self.depth_handle);
+            self.record_targets(list, &handles, self.depth_handle);
+            self.target_handles = handles;
         }
         if !self.viewports.is_empty() {
             self.host_viewports_set = true;
             crate::draw::viewports(list, &self.viewports);
         }
         if !self.scissors.is_empty() {
-            let rects = std::mem::take(&mut self.scissors);
-            self.set_scissors(list, &rects);
+            self.replay_scissors(list);
         }
         if let Some(factor) = self.blend {
             self.host_blend_set = true;
