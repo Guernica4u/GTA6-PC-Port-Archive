@@ -1498,6 +1498,34 @@ fn create() -> windows::core::Result<Host> {
         }
         let fp16_ok = victory_shader::emit::host::native_fp16_supported(&device);
         victory_shader::emit::set_host_native_fp16(fp16_ok);
+        // Pull-model barycentrics and per-vertex values (`SV_Barycentrics`,
+        // `attributeAtVertex`) need the host's `BarycentricsSupported`: a
+        // system value the device has not got is refused (the shader or the
+        // device, by the driver). Without it the translation falls back
+        // (`victory_shader::emit::no_barycentrics`): a pulled channel is the
+        // triangle's centre, a per-vertex one the interpolated input. Ported
+        // from cgz12345/darner-nomesh-patch (GPL-3.0-or-later).
+        let mut o3 = D3D12_FEATURE_DATA_D3D12_OPTIONS3::default();
+        // SAFETY: plain CheckFeatureSupport query for OPTIONS3.
+        let barycentrics = device
+            .CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS3,
+                (&raw mut o3).cast(),
+                size_of_val(&o3) as u32,
+            )
+            .is_ok()
+            && o3.BarycentricsSupported.as_bool();
+        let fallback = victory_shader::emit::resolve_no_barycentrics(
+            std::env::var("VICTORY_NO_BARYCENTRICS").ok().as_deref(),
+            barycentrics,
+        );
+        victory_shader::emit::set_no_barycentrics(fallback);
+        if fallback {
+            tracing::info!(
+                supported = barycentrics,
+                "host device: no barycentrics for the translated shaders (pulled values at the triangle's centre)"
+            );
+        }
         let warp = cfg!(feature = "diagnostics") && crate::switch::on("VICTORY_D3D12_WARP");
         let amd_ext = if !warp && victory_shader::emit::hw_bvh_switch() {
             victory_shader::emit::host::enable_amd_bvh(&device)

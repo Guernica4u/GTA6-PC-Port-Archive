@@ -203,6 +203,49 @@ pub fn helper_own() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_HELPER_OWN").is_none_or(|v| v != "0"))
 }
 
+static NO_BARYCENTRICS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Tells the translator that the host GPU has no `SV_Barycentrics` /
+/// `attributeAtVertex` (`D3D12_FEATURE_DATA_D3D12_OPTIONS3::
+/// BarycentricsSupported` false): pull-model weights are then taken as the
+/// triangle's centre and per-vertex values as the interpolated input, instead
+/// of a system value the host would refuse (`no_barycentrics`). Ported from
+/// cgz12345/darner-nomesh-patch (`LARP_NO_BARYCENTRICS`, GPL-3.0-or-later).
+pub fn set_no_barycentrics(on: bool) {
+    NO_BARYCENTRICS.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`no_barycentrics`], for its thread only.
+    pub(crate) static TEST_NO_BARYCENTRICS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether the host GPU lacks `SV_Barycentrics` / `attributeAtVertex`
+/// ([`set_no_barycentrics`]; `resolve_no_barycentrics` from the device probe).
+/// Part of the translation: the shader cache keys on it. (Ported from
+/// cgz12345/darner-nomesh-patch, GPL-3.0-or-later.)
+pub fn no_barycentrics() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_NO_BARYCENTRICS.get() {
+        return on;
+    }
+    NO_BARYCENTRICS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// [`set_no_barycentrics`]'s decision from the host's
+/// `BarycentricsSupported` and `VICTORY_NO_BARYCENTRICS`: without the
+/// feature the fallback is on whatever the variable says (the host cannot
+/// take `SV_Barycentrics`); with it, only when the variable asks (`1`, `on`,
+/// `true`, anything but `0`/`off`/`false`/empty); unset or an off word keeps
+/// the host's own barycentrics. Pure helper for testing.
+pub fn resolve_no_barycentrics(env: Option<&str>, supported: bool) -> bool {
+    match env.map(str::trim) {
+        Some("0") | Some("off") | Some("false") | Some("no") | Some("") | None => !supported,
+        Some(_) => true,
+    }
+}
+
 /// Dark screen edges (`VICTORY_DARK_EDGES`): the title's own look is kept
 /// unless the variable is `0`, `off`, `false` or `no`; then the PostFX
 /// composite's screen gradient and the local-exposure grid's copy of it are

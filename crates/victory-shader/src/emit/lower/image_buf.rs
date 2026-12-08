@@ -280,8 +280,15 @@ impl<'a> Lower<'a> {
         let (id, col) = self
             .find_input(row, ch)
             .ok_or("an input the signature lacks")?;
+        // Without `SV_Barycentrics` a float input read per vertex is declared
+        // interpolated at the centre instead (`no_barycentrics`): the weights
+        // are all a third then and the per-vertex reads give the input itself,
+        // so the arithmetic leaves the input's centre value. Integer inputs
+        // have no centre mode; they keep constant interpolation.
+        let is_float = self.s.inputs[id].comp == 9;
         let mode = match eval {
             Eval::Mode(mode) => mode,
+            Eval::Weights { .. } if super::super::no_barycentrics() && is_float => 2,
             Eval::Weights { .. } => 1,
         };
         let e = &mut self.s.inputs[id];
@@ -314,6 +321,15 @@ impl<'a> Lower<'a> {
     /// Vertex `k` (0 the provoking vertex, as `barycentric` orders them)
     /// of a constant input element's channel, as a float.
     pub(super) fn vertex_input(&mut self, id: usize, col: u8, k: u8) -> V {
+        if super::super::no_barycentrics() {
+            // No `attributeAtVertex` on the host: the input itself (the
+            // caller's weights then leave it unchanged), or 0 for an integer
+            // channel that has no float value here.
+            return match self.load_any_input(id, col) {
+                Val::I32(x) => self.s.m.cast(self.cur, Cast::Bitcast, x, self.s.t.f32),
+                _ => self.s.m.f32(0),
+            };
+        }
         let e = &mut self.s.inputs[id];
         e.usage |= 1 << col;
         let int = e.comp != 9;

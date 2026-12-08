@@ -942,6 +942,11 @@ impl<'a> Lower<'a> {
         }
         let mut s = Shader::new(x.native.stage == HwStage::Ps);
         s.inputs = x.inputs.clone();
+        if super::no_barycentrics() {
+            // The console's own barycentrics inputs: a system value the host
+            // without `SV_Barycentrics` refuses.
+            s.inputs.retain(|e| e.kind != 28);
+        }
         s.outputs = x.outputs.clone();
         if super::shader::early_depth() && tests_before(&x.native.io, &s.outputs) {
             s.flags |= flags::EARLY_DEPTH;
@@ -2517,6 +2522,12 @@ impl<'a> Lower<'a> {
     /// shortcut: triangles only; on lines and points the console's i and j
     /// are not checked against the host's weights.
     fn barycentric(&mut self, kind: Barycentric, index: u8) -> Val {
+        if super::no_barycentrics() {
+            // No `SV_Barycentrics` on the host: the triangle's centre, as the
+            // weights of each of its corners, is the best a pulled value can
+            // be (a third each, the constant the darner patch falls back to).
+            return Val::I32(self.s.m.i32((1.0f32 / 3.0f32).to_bits()));
+        }
         let Some(mode) = interp_mode(kind) else {
             return Val::Missing("pull-model barycentrics");
         };

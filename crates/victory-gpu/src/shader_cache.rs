@@ -533,6 +533,12 @@ fn build() -> [u8; 32] {
     if victory_shader::emit::native_fp16() {
         hash.update(b"VICTORY_NATIVE_FP16=1");
     }
+    // A host without barycentrics gets other translations
+    // (`VICTORY_NO_BARYCENTRICS`, `no_barycentrics`): only when on, so hosts
+    // with them keep their keys.
+    if victory_shader::emit::no_barycentrics() {
+        hash.update(b"VICTORY_NO_BARYCENTRICS=1");
+    }
     if !victory_shader::emit::mesh_split_on() {
         hash.update(b"VICTORY_MESH_SPLIT=0");
     }

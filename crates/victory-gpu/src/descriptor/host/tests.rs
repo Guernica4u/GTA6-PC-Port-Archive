@@ -619,20 +619,49 @@ fn a_short_filling_is_looked_at_again_a_few_times() {
 /// wind field), and is 2D when the title names none.
 #[test]
 fn null_uavs_keep_the_titles_dimension() {
-    let d = null_uav_desc(Some(8));
+    let d = null_uav_desc(Some(8), DXGI_FORMAT_R32_UINT);
     assert_eq!(d.ViewDimension, D3D12_UAV_DIMENSION_TEXTURE3D);
     // SAFETY: the member the dimension names.
     assert_eq!(unsafe { d.Anonymous.Texture3D.WSize }, u32::MAX);
-    let d = null_uav_desc(Some(5));
+    let d = null_uav_desc(Some(5), DXGI_FORMAT_R32_UINT);
     assert_eq!(d.ViewDimension, D3D12_UAV_DIMENSION_TEXTURE2DARRAY);
     // SAFETY: the member the dimension names.
     assert_eq!(unsafe { d.Anonymous.Texture2DArray.ArraySize }, 1);
-    let dimension = |d| null_uav_desc(d).ViewDimension;
+    let dimension = |d| null_uav_desc(d, DXGI_FORMAT_R32_UINT).ViewDimension;
     assert_eq!(dimension(Some(2)), D3D12_UAV_DIMENSION_TEXTURE1D);
     assert_eq!(dimension(Some(4)), D3D12_UAV_DIMENSION_TEXTURE2D);
     assert_eq!(dimension(None), D3D12_UAV_DIMENSION_TEXTURE2D);
     // Multisampled UAVs need a cap; they stay 2D.
     assert_eq!(dimension(Some(6)), D3D12_UAV_DIMENSION_TEXTURE2D);
+}
+
+/// A null typed UAV's channel class is the shader's: float where the title's
+/// view format is float or normalized (or typeless, or depth), unsigned
+/// integer where it is integer or names none. A view of the other class under
+/// a typed handle is a mismatch GPU-based validation reports and the device is
+/// removed for (larpcity/larp #704, #819).
+#[test]
+fn null_uavs_use_the_views_channel_class() {
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_UINT};
+    for float in [2u32, 10, 11, 13, 16, 20, 21, 24, 28, 29, 31, 39, 40, 41, 50, 87, 91, 116, 117] {
+        assert_eq!(null_uav_format(Some(float)), DXGI_FORMAT_R32_FLOAT, "{float}");
+    }
+    for integer in [3u32, 4, 12, 14, 17, 18, 25, 30, 38, 42, 43, 57, 59, 64] {
+        assert_eq!(null_uav_format(Some(integer)), DXGI_FORMAT_R32_UINT, "{integer}");
+    }
+    // Names no format (raw or structured), or one no unordered view has.
+    for none in [None, Some(0), Some(94), Some(98), Some(200)] {
+        assert_eq!(null_uav_format(none), DXGI_FORMAT_R32_UINT, "{none:?}");
+    }
+    // The dimension is the title's whichever class.
+    assert_eq!(
+        null_uav_desc(Some(2), null_uav_format(Some(57))).ViewDimension,
+        D3D12_UAV_DIMENSION_TEXTURE1D
+    );
+    assert_eq!(
+        null_uav_desc(None, null_uav_format(Some(28))).ViewDimension,
+        D3D12_UAV_DIMENSION_TEXTURE2D
+    );
 }
 
 /// What the texture code asks of the spans (levels on demand): where
@@ -2290,8 +2319,8 @@ fn unpin_forgotten_title_slots_writes_type_matched_null_descriptors() {
     // and verify the real D3D12 device stays healthy and releases COM refs cleanly.
     let cases = [
         (5u32, 0x1_0000_0005u64, super::super::NullDesc::BufferSrv),
-        (6u32, 0x1_0000_0006u64, super::super::NullDesc::BufferUav),
-        (7u32, 0x1_0000_0007u64, super::super::NullDesc::TextureUav(Some(8))), // 3D UAV
+        (6u32, 0x1_0000_0006u64, super::super::NullDesc::BufferUav(Some(28))),
+        (7u32, 0x1_0000_0007u64, super::super::NullDesc::TextureUav(Some(8), Some(10))), // 3D UAV
         (8u32, 0x1_0000_0008u64, super::super::NullDesc::TextureSrv(Some([28, 9, 0, 0, 0, 0, 0, 0, 0, 0]))), // Cube SRV
         (9u32, 0x1_0000_0009u64, super::super::NullDesc::Cbv),
     ];

@@ -10071,12 +10071,12 @@ fn null_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     };
     let desc = if buffer {
         D3D12_UNORDERED_ACCESS_VIEW_DESC {
-            Format: DXGI_FORMAT_R32_UINT,
+            Format: null_uav_format(view_pc_format(view)),
             ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
             ..Default::default()
         }
     } else {
-        null_uav_desc(dimension)
+        null_uav_desc(dimension, null_uav_format(view_pc_format(view)))
     };
     // SAFETY: a slot of our heap; a null resource is allowed with a desc.
     unsafe {
@@ -10103,9 +10103,9 @@ fn write_null_desc(kind: super::NullDesc, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
             // SAFETY: a slot of our heap; a zero location makes a null view.
             unsafe { host.device.CreateConstantBufferView(Some(&desc), at) };
         }
-        super::NullDesc::BufferUav => {
+        super::NullDesc::BufferUav(format) => {
             let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
-                Format: DXGI_FORMAT_R32_UINT,
+                Format: null_uav_format(format),
                 ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
                 ..Default::default()
             };
@@ -10119,8 +10119,8 @@ fn write_null_desc(kind: super::NullDesc, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
                 )
             };
         }
-        super::NullDesc::TextureUav(dimension) => {
-            let desc = null_uav_desc(dimension);
+        super::NullDesc::TextureUav(dimension, format) => {
+            let desc = null_uav_desc(dimension, null_uav_format(format));
             // SAFETY: a slot of our heap; a null resource is allowed with a desc.
             unsafe {
                 host.device.CreateUnorderedAccessView(
@@ -10134,13 +10134,66 @@ fn write_null_desc(kind: super::NullDesc, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     }
 }
 
+/// The PC format a view of a title slot names: its own, else the resource's;
+/// `None` where it names none (a raw or structured buffer, a view of no
+/// resource).
+fn view_pc_format(view: &View) -> Option<u32> {
+    match view {
+        View::Unordered(r, _, desc) | View::Shader(r, desc) => match desc {
+            Some(d) if d[0] != 0 => Some(crate::resource::pc_format(d[0])),
+            _ => crate::resource::default_view_kind(*r as crate::object::This)
+                .map(|(f, _)| crate::resource::pc_format(f)),
+        },
+        View::Placed(_, resource, desc) if resource[0] != 1 => {
+            let raw = if desc[0] != 0 { desc[0] } else { resource[8] };
+            Some(crate::resource::pc_format(raw))
+        }
+        _ => None,
+    }
+}
+
+/// The channel class a null typed UAV of a view of `format` must have. D3D12
+/// wants the view under a typed handle to be of the handle's channel class,
+/// a null one too, and GPU-based validation reports the pair (larpcity/larp
+/// #704, #819) and the device is removed for it: `R32_FLOAT` where the title's
+/// format is float or normalized (typeless and depth formats too, which the
+/// host shows shaders as floats), `R32_UINT` for integer views (signed too), a
+/// view that names no format, and formats no unordered view has. Ported from
+/// larpcity/larp `dfd23d1b` (GPL-3.0-or-later).
+fn null_uav_format(format: Option<u32>) -> DXGI_FORMAT {
+    match format {
+        Some(f) if float_channel_format(f) => DXGI_FORMAT_R32_FLOAT,
+        _ => DXGI_FORMAT_R32_UINT,
+    }
+}
+
+/// Whether a PC format's channels are floats or normalized numbers (what a
+/// translated shader's typed float loads and stores expect), rather than
+/// integers (typed integer handles, atomics, halves) or a format no unordered
+/// view has.
+fn float_channel_format(format: u32) -> bool {
+    matches!(
+        format,
+        // R32G32B32A32, R32G32B32, R16G16B16A16, R32G32, R10G10B10A2,
+        // R11G11B10, R8G8B8A8, R16G16, R32, R8G8, R16, R8,
+        2 | 6 | 10 | 11 | 13 | 16 | 24 | 26 | 28 | 29 | 31 | 34 | 35 | 37 | 40 | 41
+            | 45 | 47 | 50 | 51 | 53 | 56 | 58
+            // The typeless formats of the same (shown to shaders as floats),
+            // the depth ones, and the console's own 10-bit colour and 3-byte
+            // depth formats.
+            | 1 | 5 | 9 | 15 | 19 | 20 | 21 | 23 | 27 | 33 | 39 | 44 | 49 | 55
+            | 85 | 86 | 87 | 88 | 89 | 90 | 91 | 92 | 93 | 115 | 116 | 117 | 189 | 190 | 191
+    )
+}
+
 /// A null texture UAV of the title's view dimension (1D, 1D or 2D arrays,
 /// 3D), 2D if it names none: a 2D null view where the shader writes a 3D
 /// texture is a mismatch GPU-based validation reports (the world's wind
-/// field, CS_CopyWindFieldBeforeUpdateWithSmooth, 2026-11-24).
-fn null_uav_desc(dimension: Option<u32>) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
+/// field, CS_CopyWindFieldBeforeUpdateWithSmooth, 2026-11-24). `format` is the
+/// channel class its typed loads and stores must match ([`null_uav_format`]).
+fn null_uav_desc(dimension: Option<u32>, format: DXGI_FORMAT) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
     let mut desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
-        Format: DXGI_FORMAT_R32_UINT,
+        Format: format,
         ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
         ..Default::default()
     };

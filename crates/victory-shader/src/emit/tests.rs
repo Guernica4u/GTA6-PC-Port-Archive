@@ -219,6 +219,21 @@ mod tests {
         super::lower::TEST_RDNA.set(None);
         assert_eq!(rdna[3], super::rdna::ALL, "an RDNA host keys as before");
     }
+
+    /// A host without `BarycentricsSupported` gets the fallback whatever
+    /// `VICTORY_NO_BARYCENTRICS` says; a host with it only when asked.
+    #[test]
+    fn the_barycentrics_fallback_is_the_hosts_absence_unless_forced() {
+        let asked = |env, supported| super::resolve_no_barycentrics(env, supported);
+        for env in [None, Some(""), Some("0"), Some("off"), Some("false"), Some("no")] {
+            assert!(asked(env, false), "{env:?} without support");
+            assert!(!asked(env, true), "{env:?} with support");
+        }
+        for on in ["1", "on", "true", "yes", "2"] {
+            assert!(asked(Some(on), true), "{on:?} with support");
+            assert!(asked(Some(on), false), "{on:?} without support");
+        }
+    }
     use super::container::SigElement;
     use super::shader::Shader;
     use super::*;
@@ -2224,6 +2239,25 @@ mod barycentric_tests {
         assert_eq!(features & 0x2_0000, 0);
         assert!(inputs.iter().all(|e| e.kind != 28), "{inputs:?}");
         validate(&shader);
+    }
+
+    /// A host without `SV_Barycentrics` (`no_barycentrics`, the device's
+    /// `BarycentricsSupported` false) gets the fallback: no barycentrics
+    /// system value is declared, the pulled value is the triangle's centre,
+    /// and the translation validates. Hosts with it are unchanged.
+    #[test]
+    fn without_host_barycentrics_a_pulled_value_is_the_triangles_centre() {
+        let [e0, e1] = exp_mrt0(2);
+        let words = [v_add_f32(2, 0, 1), e0, e1, 0xBF81_0000];
+        let plain = pixel(&words, PERSP_CENTER).unwrap();
+        super::TEST_NO_BARYCENTRICS.set(Some(true));
+        let fallback = pixel(&words, PERSP_CENTER).unwrap();
+        super::TEST_NO_BARYCENTRICS.set(None);
+        let (features, inputs) = parts(&fallback);
+        assert_eq!(features & 0x2_0000, 0, "no Barycentrics feature");
+        assert!(inputs.iter().all(|e| e.kind != 28), "{inputs:?}");
+        assert_ne!(plain.dxil, fallback.dxil, "the fallback differs");
+        validate(&fallback);
     }
 
     #[test]
