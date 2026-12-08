@@ -22,6 +22,9 @@ export const MOD_CATEGORIES = [
 ];
 export const MOD_CATEGORY_KEYS = MOD_CATEGORIES.map((c) => c.key);
 export const modCategory = (key) => MOD_CATEGORIES.find((c) => c.key === key) || MOD_CATEGORIES[MOD_CATEGORIES.length - 1];
+// A mod's main category first (its icon and colour), then any extra shelves staff gave it (`also`, 2026-12-08:
+// a menu with co-op is in Mod menus and Multiplayer).
+export const modCats = (m) => [...new Set([m?.category, ...(m?.also || [])].filter((k) => MOD_CATEGORY_KEYS.includes(k)))];
 
 // Why a Trusted Tester can flag a mod. Flags only tell staff in #mod-log; they never take a mod down by themselves
 // (2026-12-08: two testers flagged ten builds offline through the API, see lab-flag-attack).

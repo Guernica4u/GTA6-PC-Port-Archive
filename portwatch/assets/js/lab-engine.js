@@ -595,6 +595,10 @@ export function scoreBuilds({ reports, users = {}, now = Date.now(), config = {}
 // bonus for a report close to everyone else's, no longer paid since 2026-12-01 (step 6 at the top); bonuses already
 // paid were kept.
 export const POINTS = { newBuild: 20, floor: 2, screenshot: 10, log: 25, accurate: 10, report: 10, needsTesters: 10 };
+// "Did this mod work on this build?" (owner, 2026-12-08: small points). Paid once per tester, mod and build, only
+// on a build the tester has a report on (so they really run it), and for at most MOD_ANSWERS_PAID a day.
+export const MOD_ANSWER_POINTS = 2;
+export const MOD_ANSWERS_PAID = 5;
 
 // Testers in one ray-tracing mode at which a build counts as tested enough. A 2026-12-01 simulation of this
 // engine, with fps spreads calibrated to the live builds' ranges, found that once every part is measured a
@@ -647,7 +651,10 @@ export const labNotice = (id, lang = 'en') => {
 // Builds that run on one system only, whatever the reports say (a stray Windows report on one is a mix-up), labelled
 // with that system alone. Owner, 2026-12-01: VIctory-xmem runs on Linux with an AMD card only (patched RADV).
 // VKtory (vktory6/VKtory) is the same: Linux, AMD RDNA2 or newer on RADV, by its README.
-export const LAB_PLATFORMS = { 'victory-xmem': 'Linux', vktory: 'Linux' };
+// SlaktarnVI (Slaktarn700/SlaktarnVI): Linux only, the owner's call on 2026-12-01, though some testers say it runs
+// on Windows too (16 Windows reports with RT off that day). VIctoryNVIDIALINUX (kc01-8/VIctoryNVIDIALINUX): Linux,
+// owner, 2026-12-01 (no system in its reports yet, so it had the assumed Windows label).
+export const LAB_PLATFORMS = { 'victory-xmem': 'Linux', vktory: 'Linux', slaktarnvi: 'Linux', victorynvidialinux: 'Linux' };
 // The systems the labels name. A PC's "System" in the Lab's form is Windows 11, Windows 10, Linux or Other.
 export const LAB_SYSTEM_NAMES = ['Windows', 'Linux'];
 export const osFamily = (os) => (/^windows/i.test(os || '') ? 'Windows' : /^linux/i.test(os || '') ? 'Linux' : null);

@@ -188,3 +188,7 @@
   .cat-select { flex: 1 1 140px; } .cat-select select { min-width: 0; width: 100%; }
 }
 @media (prefers-reduced-motion: reduce) { .like-btn.is-on svg { animation: none; } .cat-pick:hover { transform: none; } }
+
+/* "Did it work?" points hint: the points drawn as a small pill, the rule in its tooltip. */
+.works-pts { margin: 0; }
+.works-pts b { display: inline-block; margin-right: 6px; padding: 1px 8px; border-radius: 999px; background: color-mix(in srgb, var(--mod-pink) 14%, transparent); color: var(--mod-pink); font-weight: 800; }

@@ -1,7 +1,7 @@
 // The homepage's Mods strip (#mods, between the race and the deals banner): the Pick of the week, four more mods,
 // and the categories as links into the full catalogue (mods/). Small on purpose: the catalogue is its own page.
 // Everything comes from data/mods.json (scripts/update-mods.mjs), whose repo text is untrusted, so it's escaped.
-import { MOD_CATEGORIES, modCategory, modVerdict } from './mods-shared.js';
+import { MOD_CATEGORIES, modCategory, modCats, modVerdict } from './mods-shared.js';
 import { modeCounts } from './lab-engine.js';
 
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -56,12 +56,12 @@ export function renderModsShelf(root, data, { t, tn, ago, rank = {} }) {
   const mods = (data?.mods || []).filter(modShown).sort(byTrending);
   const pick = mods.find((m) => m.id === data?.pick?.id) || null;
   const rest = mods.filter((m) => m !== pick).slice(0, pick ? 4 : 6);
-  const counts = Object.fromEntries(MOD_CATEGORIES.map((c) => [c.key, mods.filter((m) => m.category === c.key).length]));
+  const counts = Object.fromEntries(MOD_CATEGORIES.map((c) => [c.key, mods.filter((m) => modCats(m).includes(c.key)).length]));
 
   const worksChip = (m) => {
     const list = modVerdicts(m, rank);
     if (!list.length) return '';
-    const tip = list.map((w) => t('mods.worksTip', { yes: w.yes, n: w.n, build: w.name })).join('\n');
+    const tip = list.map((w) => t('mods.worksTip', { yes: w.yes, n: w.n, build: w.name }) + (w.dev ? ` ${t('mods.worksDev')}` : '')).join('\n');
     // The highest port on the board, and how many more are in the tooltip.
     const lead = list[0];
     const more = list.length - 1;
@@ -75,7 +75,7 @@ export function renderModsShelf(root, data, { t, tn, ago, rank = {} }) {
 
   const tile = (m) => `<a class="mod-tile${m.stale ? ' is-stale' : ''}" href="mods/#${encodeURIComponent(m.id)}">
       ${catIcon(m.category)}
-      <span class="mod-body"><b class="mod-name">${esc(m.name)}</b><span class="mod-cat">${esc(cat(m.category))}</span>
+      <span class="mod-body"><b class="mod-name">${esc(m.name)}</b><span class="mod-cat">${esc(modCats(m).map(cat).join(' + '))}</span>
       <span class="mod-blurb">${esc(modBlurb(m))}</span>
       <span class="mod-foot">${meta(m)}${worksChip(m)}</span></span></a>`;
 

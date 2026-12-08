@@ -21,14 +21,14 @@
       "date": "2026-12-08",
       "publishedAt": "2026-12-08T12:12:00Z",
       "category": "Mods",
-      "title": "New on PortWatch: a catalogue of open-source GTA VI mods, tested on the ports",
+      "title": "New on PortWatch: a catalogue of GTA VI mods, tested on the ports",
       "dek": "Launchers, mod menus, multiplayer and more in one place, with testers saying which builds each mod actually works on.",
       "body": [
-        "PortWatch now has a mods catalogue. A new Mods tab collects the open-source tools growing around GTA VI's PC builds: launchers that set a port up for you, single-player mod menus and trainers, multiplayer and co-op projects, script hooks that other mods run on, graphics presets, performance fixes and everything else. The main page gets a small Mods strip above the deals banner with this week's pick and what's trending.",
-        "Every mod is a public GitHub repository with a licence GitHub recognises, such as MIT, GPL or Apache. Each card shows the project's own description, its stars, its latest release and when it was last worked on, all read straight from GitHub every two hours. Trending means the most stars gained over the last week, and a mod that hasn't had a commit in 60 days slips down the list. If a repository disappears or loses its licence, the mod leaves the shelves.",
+        "PortWatch now has a mods catalogue. A new Mods tab collects the tools growing around GTA VI's PC builds: launchers that set a port up for you, single-player mod menus and trainers, multiplayer and co-op projects, script hooks that other mods run on, graphics presets, performance fixes and everything else. The main page gets a small Mods strip above the deals banner with this week's pick and what's trending.",
+        "Every mod is a public GitHub repository, and its card shows its licence. Each card also shows the project's own description, its stars, its latest release and when it was last worked on, all read straight from GitHub every two hours. Trending means the most stars gained over the last week, and a mod that hasn't had a commit in 60 days slips down the list. If a repository disappears, the mod leaves the shelves.",
         "The question every mod page skips is whether it works with the build you play. Here, testers answer it. Anyone who has saved a PC in the Lab can like a mod and press \"Did it work?\" to say how it went on a build. Once three testers have answered for a build, the card shows a verdict: it works when at least three in four say it did. Builds higher up the race come first on each card, and the \"Works on\" filter shows only the mods that run on yours.",
         "Mods join the same way builds do. Trusted Testers nominate them in the Lab with the new Build | Mod switch, and five endorsement points from other Trusted Testers list them. Mod menus are welcome for single-player and your own servers. Anything that cheats in other people's sessions, or ships or links game files, will be removed: PortWatch links source code only.",
-        "The shelves start small and fill as you nominate. Know an open-source mod that deserves a place? Put it forward in the Lab."
+        "The shelves start small and fill as you nominate. Know a mod that deserves a place? Put it forward in the Lab."
       ],
       "sources": [
         {

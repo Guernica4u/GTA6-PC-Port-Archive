@@ -16,14 +16,14 @@
 //   LAB_ADMIN_TOKEN                          another long random string, shared with the bot and the GitHub Action
 //   optional: FLUXER_API (default https://fluxer.com/api/v1), FLUXER_AUTHORIZE_URL, LAB_INVITE_URL,
 //             LAB_WEBHOOK_NOMINATIONS, LAB_WEBHOOK_TESTING, LAB_WEBHOOK_STAFF (webhook URLs for those channels)
-import { checkReport, reportPoints, evidencePoints, testerPoints, modeTesters, levelFor, nextLevelGap, evidenceSizeOk, osFamily, LEVELS, POINTS, SETTINGS_RULE, LADDER, PICTURE_STEPS, FEATURES } from '../../../assets/js/lab-engine.js';
+import { checkReport, reportPoints, evidencePoints, testerPoints, modeTesters, levelFor, nextLevelGap, evidenceSizeOk, osFamily, LEVELS, POINTS, MOD_ANSWER_POINTS, MOD_ANSWERS_PAID, SETTINGS_RULE, LADDER, PICTURE_STEPS, FEATURES } from '../../../assets/js/lab-engine.js';
 import { findGpu, findCpu, frameStats, framePrints, LOG_RULE } from '../../../assets/js/lab-hardware.js';
-import { MOD_CATEGORY_KEYS, MOD_FLAG_REASONS, modCategory, openLicence } from '../../../assets/js/mods-shared.js';
+import { MOD_CATEGORY_KEYS, MOD_FLAG_REASONS, modCategory } from '../../../assets/js/mods-shared.js';
 
 const DAY = 864e5;
 const ENDORSEMENTS_NEEDED = 5; // Trusted Testers count 1, Veterans and Lab Leads 2
-// report: saved reports in 24 hours, counted from the reports table in submitReport (a resend that replaces a
-// report doesn't add one). reportTry: every press of Send, a looser cap against hammering. Until 2026-11-30 the
+// report: new reports in 24 hours, counted from the reports table in submitReport by first send (a resend that
+// replaces a report, such as an update to a newer version, doesn't add one, then or later). reportTry: every press of Send, a looser cap against hammering. Until 2026-11-30 the
 // 20 counted every attempt, and tester kc01 was stopped after 4 saved reports.
 const LIMITS = { report: [20, DAY], reportTry: [60, DAY], nominate: [3, DAY], endorse: [30, DAY], rig: [10, DAY], flag: [10, DAY],
   modNominate: [3, DAY], modLike: [120, DAY], modWorks: [60, DAY] };
@@ -404,6 +404,15 @@ function ensureLogPrints(env) {
     .catch((e) => { printsReady = null; throw e; });
   return printsReady;
 }
+// When a report was first sent (ms). `at` moves to the latest send, so without this a report updated to a newer
+// version of the build counted against the daily limit again. Since 2026-12-07; the column is added on first use,
+// and older rows (null) fall back to `at`.
+let firstAtReady = null;
+function ensureFirstAt(env) {
+  firstAtReady ||= env.LAB_DB.prepare('ALTER TABLE reports ADD COLUMN first_at INTEGER').run()
+    .catch((e) => { if (!/duplicate column/i.test(String(e?.message || e))) { firstAtReady = null; throw e; } });
+  return firstAtReady;
+}
 // A report's key in log_prints: one per tester, build, PC and RT mode, like the reports table's own.
 const logKey = (userId, buildId, rigId, rt) => `${userId}|${buildId}|${rigId}|${rt}`;
 
@@ -443,12 +452,14 @@ async function submitReport(req, env, user, ctx) {
     if (logWhy) { report.log = null; prints = []; check = checkReport(report); }
   }
   if (logWhy) report.logRefused = logWhy;
-  // The daily limit counts saved reports: the tester's reports sent in the last 24 hours, leaving out the one this
-  // send would replace (same build, PC and RT mode), so correcting a report never uses up another.
+  // The daily limit counts new reports: the tester's reports first sent in the last 24 hours, leaving out the one
+  // this send would replace (same build, PC and RT mode). Correcting a report or updating it to a newer version
+  // never uses one up, then or later, since a resend keeps the report's first_at.
+  await ensureFirstAt(env);
   const [maxReports, reportWindow] = LIMITS.report;
-  const recent = await env.LAB_DB.prepare('SELECT COUNT(*) AS n FROM reports WHERE user_id = ? AND at > ? AND NOT (build_id = ? AND rig_id = ? AND rt = ?)')
+  const recent = await env.LAB_DB.prepare('SELECT COUNT(*) AS n FROM reports WHERE user_id = ? AND COALESCE(first_at, at) > ? AND NOT (build_id = ? AND rig_id = ? AND rt = ?)')
     .bind(user.id, Date.now() - reportWindow, build.id, rig.id, report.rt).first();
-  if ((recent?.n || 0) >= maxReports) return fail(429, `That's ${maxReports} reports in the last 24 hours. Come back tomorrow; you can still correct one you've sent.`);
+  if ((recent?.n || 0) >= maxReports) return fail(429, `That's ${maxReports} new reports in the last 24 hours. Come back tomorrow; you can still update or correct one you've sent.`);
   // Evidence: a frame-time log checked above and/or a screenshot in #evidence the API checks itself.
   let evidence = report.log ? 2 : 0, shot = null;
   const warnings = check.issues.filter((i) => !i.hard).map((i) => i.t);
@@ -477,9 +488,10 @@ async function submitReport(req, env, user, ctx) {
   }
   const points = reportPoints({ evidence, base });
   const stmts = [
-    env.LAB_DB.prepare(`INSERT INTO reports (user_id, build_id, rig_id, rt, version, at, data, evidence, points) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT(user_id, build_id, rig_id, rt) DO UPDATE SET version = excluded.version, at = excluded.at, data = excluded.data, evidence = excluded.evidence, points = excluded.points, bonus = 0, flagged = 0`)
-      .bind(user.id, build.id, rig.id, report.rt, report.version, report.at, JSON.stringify(report), evidence, points),
+    // first_at is set once; a resend keeps it (an older row without one gets its previous `at`).
+    env.LAB_DB.prepare(`INSERT INTO reports (user_id, build_id, rig_id, rt, version, at, first_at, data, evidence, points) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(user_id, build_id, rig_id, rt) DO UPDATE SET first_at = COALESCE(reports.first_at, reports.at), version = excluded.version, at = excluded.at, data = excluded.data, evidence = excluded.evidence, points = excluded.points, bonus = 0, flagged = 0`)
+      .bind(user.id, build.id, rig.id, report.rt, report.version, report.at, report.at, JSON.stringify(report), evidence, points),
     // A replaced report gives back its old points first, so resubmitting doesn't farm points (a flagged one's are
     // already off the total until the next scoring run gives them back). The new one starts unflagged.
     env.LAB_DB.prepare('UPDATE users SET points = points - ? + ?, updated_at = ? WHERE id = ?').bind(old && !old.flagged ? old.points + old.bonus : 0, points, Date.now(), user.id),
@@ -675,6 +687,15 @@ function ensureMods(env) {
       works INTEGER NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (mod_id, user_id, build_id))`),
     env.LAB_DB.prepare(`CREATE TABLE IF NOT EXISTS mod_flags (mod_id TEXT NOT NULL, user_id TEXT NOT NULL, reason TEXT NOT NULL,
       note TEXT, at INTEGER NOT NULL, PRIMARY KEY (mod_id, user_id))`),
+    // Builds a mod's developer says it works on (its README), set by staff. Each counts as one "worked" answer
+    // (owner, 2026-12-08), so on its own it shows as an early outline until testers answer too.
+    env.LAB_DB.prepare('CREATE TABLE IF NOT EXISTS mod_claims (mod_id TEXT NOT NULL, build_id TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (mod_id, build_id))'),
+    // Extra categories beside a mod's main one, set by staff (a menu with co-op is in Multiplayer too).
+    env.LAB_DB.prepare('CREATE TABLE IF NOT EXISTS mod_also (mod_id TEXT NOT NULL, category TEXT NOT NULL, PRIMARY KEY (mod_id, category))'),
+    // Points paid for "did it work?" answers, one row per tester, mod and build, kept when the answer is taken back
+    // so answering again never pays twice.
+    env.LAB_DB.prepare(`CREATE TABLE IF NOT EXISTS mod_points (mod_id TEXT NOT NULL, user_id TEXT NOT NULL, build_id TEXT NOT NULL,
+      points INTEGER NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (mod_id, user_id, build_id))`),
   ]).catch((e) => { modsReady = null; throw e; });
   return modsReady;
 }
@@ -685,7 +706,7 @@ const MOD_ENDORSE_POINTS = `SELECT COALESCE(SUM(CASE WHEN u.level >= 3 THEN 2 EL
 // answers on builds open for testing count, and untrusted testers count for nothing. Cached for a minute.
 async function modsList(req, env) {
   await ensureMods(env);
-  const [mods, works, testers] = await env.LAB_DB.batch([
+  const [mods, works, testers, claims, also] = await env.LAB_DB.batch([
     env.LAB_DB.prepare(`SELECT m.id, m.name, m.repo, m.category, m.licence, m.status, m.created_at, m.listed_at,
         (SELECT COUNT(*) FROM mod_likes l JOIN users u ON u.id = l.user_id WHERE l.mod_id = m.id AND u.untrusted = 0) AS likes,
         (SELECT COALESCE(SUM(CASE WHEN u.level >= 3 THEN 2 ELSE 1 END), 0) FROM mod_endorsements e JOIN users u ON u.id = e.user_id WHERE e.mod_id = m.id AND u.untrusted = 0) AS endorse_points
@@ -697,12 +718,22 @@ async function modsList(req, env) {
     env.LAB_DB.prepare(`SELECT COUNT(DISTINCT w.user_id) AS n FROM mod_works w JOIN users u ON u.id = w.user_id
       JOIN builds b ON b.id = w.build_id JOIN mods m ON m.id = w.mod_id
       WHERE u.untrusted = 0 AND b.status = 'testing' AND m.status = 'listed'`),
+    env.LAB_DB.prepare(`SELECT c.mod_id, c.build_id, b.name AS build_name FROM mod_claims c JOIN builds b ON b.id = c.build_id
+      WHERE b.status = 'testing'`),
+    env.LAB_DB.prepare('SELECT mod_id, category FROM mod_also'),
   ]);
+  const alsoBy = {};
+  for (const a of also.results || []) (alsoBy[a.mod_id] ||= []).push(a.category);
   const byMod = {};
   for (const w of works.results || []) (byMod[w.mod_id] ||= []).push({ build: w.build_id, name: w.build_name, yes: w.yes, n: w.n });
+  for (const c of claims.results || []) {
+    const list = (byMod[c.mod_id] ||= []);
+    const w = list.find((x) => x.build === c.build_id);
+    if (w) { w.yes += 1; w.n += 1; w.dev = true; } else list.push({ build: c.build_id, name: c.build_name, yes: 1, n: 1, dev: true });
+  }
   return json({
     mods: (mods.results || []).map((m) => ({
-      id: m.id, name: m.name, repo: m.repo, category: m.category, licence: m.licence, status: m.status,
+      id: m.id, name: m.name, repo: m.repo, category: m.category, also: (alsoBy[m.id] || []).filter((k) => k !== m.category), licence: m.licence, status: m.status,
       createdAt: m.created_at, listedAt: m.listed_at, likes: m.likes, endorsePoints: m.endorse_points, works: byMod[m.id] || [],
     })),
     endorsementsNeeded: ENDORSEMENTS_NEEDED,
@@ -735,14 +766,8 @@ async function modNominate(req, env, user, ctx) {
   if (!gh || gh.private) return fail(400, 'There\'s no public GitHub repository at that address.');
   if (gh.archived) return fail(400, 'That repository is archived.');
   if (gh.size != null && gh.size < 20) return fail(400, 'That repository has almost no code.');
-  // Open source only. When GitHub's API was busy and only the page answered, the licence is unknown here; the
-  // repo-info job checks it again and keeps a mod without one off the shelves.
+  // Any public repository, licensed or not (owner, 2026-12-08): the card shows its licence, or "No licence".
   const spdx = gh.license === undefined ? null : gh.license?.spdx_id || '';
-  if (spdx !== null && !openLicence(spdx)) {
-    return fail(400, spdx === 'NOASSERTION'
-      ? 'GitHub can\'t tell which licence that repository uses. Only open source mods with a standard licence (MIT, GPL, Apache…) can be listed.'
-      : 'That repository has no licence, so it isn\'t open source. Only open source mods can be listed.');
-  }
   const today = await env.LAB_DB.prepare('SELECT COUNT(*) AS n FROM mods WHERE nominated_by = ? AND created_at > ?').bind(user.id, Date.now() - LIMITS.modNominate[1]).first();
   if ((today?.n || 0) >= LIMITS.modNominate[0]) return fail(429, `That's ${LIMITS.modNominate[0]} mod nominations today.`);
   // The shown name is the repository's own name, never free text (see nominate()).
@@ -809,9 +834,30 @@ async function modWorks(req, env, user) {
     await env.LAB_DB.prepare(`INSERT INTO mod_works (mod_id, user_id, build_id, works, at) VALUES (?, ?, ?, ?, ?)
       ON CONFLICT(mod_id, user_id, build_id) DO UPDATE SET works = excluded.works, at = excluded.at`).bind(mod.id, user.id, build.id, b.works ? 1 : 0, Date.now()).run();
   }
+  // Small points for a first answer on a build the tester has reported (MOD_ANSWER_POINTS, MOD_ANSWERS_PAID a day).
+  let points = 0, why = null;
+  if (b.works !== null && !user.untrusted) {
+    const [paid, ran, today] = await env.LAB_DB.batch([
+      env.LAB_DB.prepare('SELECT 1 FROM mod_points WHERE mod_id = ? AND user_id = ? AND build_id = ?').bind(mod.id, user.id, build.id),
+      env.LAB_DB.prepare('SELECT 1 FROM reports WHERE user_id = ? AND build_id = ? LIMIT 1').bind(user.id, build.id),
+      env.LAB_DB.prepare('SELECT COUNT(*) AS n FROM mod_points WHERE user_id = ? AND at > ?').bind(user.id, Date.now() - DAY),
+    ]);
+    if (paid.results?.length) why = 'paid';
+    else if (!ran.results?.length) why = 'no-report';
+    else if ((today.results?.[0]?.n || 0) >= MOD_ANSWERS_PAID) why = 'daily';
+    else {
+      const r = await env.LAB_DB.prepare('INSERT OR IGNORE INTO mod_points (mod_id, user_id, build_id, points, at) VALUES (?, ?, ?, ?, ?)')
+        .bind(mod.id, user.id, build.id, MOD_ANSWER_POINTS, Date.now()).run();
+      if (r.meta?.changes) {
+        points = MOD_ANSWER_POINTS;
+        await env.LAB_DB.prepare('UPDATE users SET points = points + ?, updated_at = ? WHERE id = ?').bind(points, Date.now(), user.id).run();
+        await relevel(env, user.id);
+      }
+    }
+  }
   const sum = await env.LAB_DB.prepare(`SELECT COALESCE(SUM(w.works), 0) AS yes, COUNT(*) AS n FROM mod_works w JOIN users u ON u.id = w.user_id
     WHERE w.mod_id = ? AND w.build_id = ? AND u.untrusted = 0`).bind(mod.id, build.id).first();
-  return json({ ok: true, build: build.id, name: build.name, yes: sum?.yes || 0, n: sum?.n || 0 });
+  return json({ ok: true, build: build.id, name: build.name, yes: sum?.yes || 0, n: sum?.n || 0, points, noPoints: why });
 }
 
 // Flags on mods only reach staff in #mod-log, like flags on builds since 2026-12-08: nothing changes on the site.
@@ -1263,13 +1309,27 @@ async function adminAction(req, env) {
     if (gh?.down) return fail(503, 'GitHub isn\'t answering right now.');
     if (!gh || gh.private) return fail(400, 'There\'s no public GitHub repository at that address.');
     const spdx = gh.license === undefined ? null : gh.license?.spdx_id || '';
-    if (spdx !== null && !openLicence(spdx)) return fail(400, 'That repository has no open-source licence GitHub recognises.');
     const name = String(gh.full_name || repo).split('/')[1].slice(0, 40);
     let id = slug(name) || slug(repo);
     if (await env.LAB_DB.prepare('SELECT 1 FROM mods WHERE id = ?').bind(id).first()) id = slug(repo.replace('/', '-'));
     await env.LAB_DB.prepare('INSERT INTO mods (id, name, repo, category, licence, status, nominated_by, reason, created_at, listed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
       .bind(id, name, gh.full_name || repo, category, spdx || null, status, null, 'Added by staff.', now, status === 'listed' ? now : null).run();
     return json({ ok: true, id, status, category });
+  }
+  // The builds a mod's developer says it works on: { id, builds: ['cnf', …] } replaces the list ([] clears it).
+  if (b.action === 'mod-claims') {
+    await ensureMods(env);
+    const mod = await env.LAB_DB.prepare('SELECT id FROM mods WHERE id = ?').bind(String(b.id || '')).first();
+    if (!mod) return fail(404, 'No mod with that id.');
+    const want = [...new Set((Array.isArray(b.builds) ? b.builds : []).map(String))];
+    const known = want.length ? (await env.LAB_DB.prepare(`SELECT id FROM builds WHERE id IN (${want.map(() => '?').join(',')})`).bind(...want).all()).results.map((r) => r.id) : [];
+    const unknown = want.filter((x) => !known.includes(x));
+    if (unknown.length) return fail(400, `No Lab build with the id ${unknown.join(', ')}.`);
+    await env.LAB_DB.batch([
+      env.LAB_DB.prepare('DELETE FROM mod_claims WHERE mod_id = ?').bind(mod.id),
+      ...known.map((id) => env.LAB_DB.prepare('INSERT INTO mod_claims (mod_id, build_id, at) VALUES (?, ?, ?)').bind(mod.id, id, now)),
+    ]);
+    return json({ ok: true, id: mod.id, builds: known });
   }
   if (b.action === 'mod') {
     await ensureMods(env);
@@ -1282,8 +1342,19 @@ async function adminAction(req, env) {
     const name = b.name ? String(b.name).trim().slice(0, 40) : mod.name;
     await env.LAB_DB.prepare('UPDATE mods SET status = ?, category = ?, name = ?, listed_at = CASE WHEN ? = \'listed\' THEN COALESCE(listed_at, ?) ELSE listed_at END WHERE id = ?')
       .bind(status, category, name, status, now, mod.id).run();
+    // also: extra categories, replacing the old ones ([] clears them). Left out keeps them.
+    let also;
+    if (Array.isArray(b.also)) {
+      also = [...new Set(b.also.map(String))].filter((k) => k !== category);
+      const bad = also.filter((k) => !MOD_CATEGORY_KEYS.includes(k));
+      if (bad.length) return fail(400, `also must be from ${MOD_CATEGORY_KEYS.join(', ')}`);
+      await env.LAB_DB.batch([
+        env.LAB_DB.prepare('DELETE FROM mod_also WHERE mod_id = ?').bind(mod.id),
+        ...also.map((k) => env.LAB_DB.prepare('INSERT INTO mod_also (mod_id, category) VALUES (?, ?)').bind(mod.id, k)),
+      ]);
+    }
     const by = mod.nominated_by ? await env.LAB_DB.prepare('SELECT id, name FROM users WHERE id = ?').bind(mod.nominated_by).first() : null;
-    return json({ ok: true, id: mod.id, status, category, nominatedBy: by ? { id: by.id, name: by.name } : null });
+    return json({ ok: true, id: mod.id, status, category, also, nominatedBy: by ? { id: by.id, name: by.name } : null });
   }
   if (b.action === 'untrust' || b.action === 'trust') {
     await env.LAB_DB.prepare('UPDATE users SET untrusted = ?, updated_at = ? WHERE id = ?').bind(b.action === 'untrust' ? 1 : 0, now, String(b.user)).run();

@@ -5,11 +5,11 @@
 // Mods shelf and the mods/ page read. Testers' likes and "worked on this port" answers are copied in as they
 // stood, so the homepage needs no API call; the mods/ page reads them live.
 //
-// Open source only: a mod whose licence GitHub can't name is left off the shelves (hidden: 'licence'), and an
-// archived or deleted repository is marked so. Stars are kept per day for 35 days, for "Trending" (stars gained
+// Any public repository, licensed or not (owner, 2026-12-08): cards show the licence, "Custom licence" when GitHub
+// can't name it, or "No licence". A deleted repository is hidden and an archived one marked. Stars are kept per day for 35 days, for "Trending" (stars gained
 // in the last 7 days) and the Pick of the week. Repo text is untrusted: the pages escape everything.
 import { readFile, writeFile } from 'node:fs/promises';
-import { openLicence, MOD_STALE_DAYS } from '../assets/js/mods-shared.js';
+import { MOD_STALE_DAYS } from '../assets/js/mods-shared.js';
 
 const SITE = process.env.LAB_SITE || 'https://portwatch-vi.xyz';
 const OUT = 'data/mods.json';
@@ -83,7 +83,7 @@ async function repoInfo(repo) {
     forks: r.forks_count || 0,
     pushedAt: r.pushed_at || null,
     createdAt: r.created_at || null,
-    licence: r.license?.spdx_id || null,
+    licence: r.license?.spdx_id === 'NOASSERTION' ? 'Custom licence' : r.license?.spdx_id || 'No licence',
     language: r.language || null,
     topics: (r.topics || []).slice(0, 6),
     homepage: /^https:\/\//.test(r.homepage || '') ? r.homepage : null,
@@ -114,14 +114,15 @@ for (const m of api.mods || []) {
     failures += 1;
     console.log(`${m.repo}: ${err.message}; keeping the last details.`);
     info = oldById[m.id]?.gh || null;
+    // Details saved before licences were shown as words (2026-12-08).
+    if (info && !info.gone) info = { ...info, licence: info.licence === 'NOASSERTION' ? 'Custom licence' : info.licence || 'No licence' };
   }
   const entry = {
-    id: m.id, name: m.name, repo: info?.fullName || m.repo, category: m.category,
+    id: m.id, name: m.name, repo: info?.fullName || m.repo, category: m.category, also: m.also || [],
     listedAt: m.listedAt ? new Date(m.listedAt).toISOString() : null, createdAt: new Date(m.createdAt).toISOString(),
     likes: m.likes, works: m.works, endorsePoints: m.endorsePoints, gh: info && !info.gone ? info : null,
   };
   if (info?.gone) entry.hidden = 'gone';
-  else if (info && !openLicence(info.licence)) entry.hidden = 'licence';
   if (m.status === 'nominated') { waiting.push(entry); continue; }
   // Stars per day, the last HISTORY_DAYS days, for Trending.
   const h = { ...(old.history?.[m.id] || {}) };

@@ -52,8 +52,9 @@ CREATE TABLE IF NOT EXISTS reports (
   rig_id INTEGER NOT NULL REFERENCES rigs(id),
   rt TEXT NOT NULL DEFAULT 'off' CHECK (rt IN ('on', 'off')), -- ray tracing: on and off are separate modes
   version TEXT,                        -- commit or release the tester ran
-  at INTEGER NOT NULL,
-  data TEXT NOT NULL,                  -- the report as JSON, with a copy of the rig at the time
+  at INTEGER NOT NULL,                  -- latest send
+  first_at INTEGER,                    -- first send, kept on resends; the daily limit counts this (the API adds it to older tables)
+  data TEXT NOT NULL,                 -- the report as JSON, with a copy of the rig at the time
   evidence INTEGER NOT NULL DEFAULT 0, -- 0 none, 1 screenshot checked by the API, 2 frame-time log, 3 checked by staff
   points INTEGER NOT NULL DEFAULT 0,
   bonus INTEGER NOT NULL DEFAULT 0,    -- accuracy bonus, paid once by the aggregation run until 2026-12-01 (no longer paid)

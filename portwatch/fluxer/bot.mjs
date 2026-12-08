@@ -4,7 +4,7 @@
 //
 // What it does:
 //  - Welcomes new members by DM with the way in: log in at the Lab, add your PC, test.
-//  - Answers !report, !specs, !nominate, !me, !top, !builds, !rule, !4k and !help (Fluxer has no slash commands yet).
+//  - Answers !report, !specs, !nominate, !me, !top, !builds, !rule, !4k, !claim and !help (Fluxer has no slash commands yet).
 //  - Keeps a leaderboard of the top 15 testers as the newest message in #results, checked every 15 minutes.
 //  - Keeps #evidence to screenshots, and reacts ✅ to a 4K (3840×2160) image or ❌ to any other size.
 //  - Automod, because Fluxer has none (new and edited messages, staff exempt): deletes magnet links, torrent
@@ -17,15 +17,17 @@
 //  - Every two minutes, asks the Lab API to send queued role changes (levels → roles).
 //  - Banned words staff add with !banword (removed + a warning) or !censor (removed only), !unbanword and
 //    !bannedwords: kept in the Lab database, read every 2 minutes.
+//  - Developer role claims: !claim lead-dev|mod-dev posts a ticket for staff, who !approve or !deny it.
 //  - Staff commands: !open, !hold, !reject, !retire, !mod, !modcat, !untrust, !trust, !grant, !verify, !warn, !warnings,
-//    !clearwarns, !mute, !unmute, !banword, !censor, !unbanword, !bannedwords.
+//    !clearwarns, !mute, !unmute, !banword, !censor, !unbanword, !bannedwords, !claims, !approve, !deny, !revoke.
 //
 // Optional settings: FLUXER_API (default https://fluxer.com/api/v1, the "api_public" address in
 // https://fluxer.com/.well-known/fluxer), LAB_API (default
 // https://portwatch-vi.xyz/api/lab), LAB_SITE (default https://portwatch-vi.xyz), STAFF_ROLE_IDS (comma
 // separated), HELPER_ROLE_IDS (comma separated, on top of the roles named "helper"), TESTER_ROLE_ID,
 // TRUSTED_ROLE_ID, LAB_EVIDENCE_CHANNEL, LAB_MODLOG_CHANNEL, LAB_LEADERBOARD_CHANNEL
-// (default: the channel named "results"), LAB_BOTCMD_CHANNEL
+// (default: the channel named "results"), LAB_CLAIMS_CHANNEL (default: "role-claims"), LEAD_DEV_ROLE_ID,
+// MOD_DEV_ROLE_ID (default: the roles named "Lead Dev" and "Mod Dev"), LAB_BOTCMD_CHANNEL
 // (commands are answered only there and in DMs, staff excepted, so busy chat channels stay readable).
 //
 // Fluxer's gateway is documented as Discord-like (docs.fluxer.com/gateway). The op codes below are
@@ -52,6 +54,7 @@ const HELP = [
   '• `!top`: the top testers (the full board is in #results)',
   '• `!rule`: the testing rule',
   '• `!4k`: how to play and take screenshots at 4K on a 1440p or 1080p screen',
+  '• `!claim lead-dev <your build and evidence>` or `!claim mod-dev <your mod and evidence>`: ask staff for a developer role',
   'Commands work in #bot-commands and in DMs with the bot.',
   'Never post or ask for download links, game files or executables: they\'re deleted and count as a warning (every third warning mutes you). Copies of builds are a common way to spread malware.',
   'Links unlock at Trusted Tester.',
@@ -250,7 +253,8 @@ function verdict(msg, member) {
   const word = helper ? null : bannedHit(text);
   if (word) return { reason: 'That word isn\'t allowed in this server.', warn: word.warn, detail: `banned word \`${word.word}\`` };
   if (!helper && REQUESTS.some((re) => re.test(text))) return bad('Asking for builds, executables or game files isn\'t allowed. PortWatch never shares them, and copies are a common way to spread malware: build it yourself from the original GitHub repository.');
-  if (!trusted && (text.match(URLS) || []).some((l) => !OWN_LINKS.test(l))) {
+  const claimHere = /^!claim\b/i.test(text.trim()) && (!env.LAB_BOTCMD_CHANNEL || msg.channel_id === env.LAB_BOTCMD_CHANNEL);
+  if (!trusted && !claimHere && (text.match(URLS) || []).some((l) => !OWN_LINKS.test(l))) {
     return { reason: 'Links unlock at Trusted Tester (test 3 builds and earn 50 points; screenshots and logs earn extra). Until then, links to PortWatch and to messages in this server are fine.', warn: false };
   }
   return null;
@@ -295,6 +299,157 @@ async function enforce(msg, { reason, warn: counts, detail }) {
   if (env.LAB_MODLOG_CHANNEL) await send(env.LAB_MODLOG_CHANNEL, `🧹 Removed a message from <@${uid}> in <#${msg.channel_id}>: ${reason}${detail ? ` (${detail})` : ''}${w ? ` (warning ${w.count}${w.muted ? `, muted ${w.muted}` : ''})` : ' (no warning)'}`);
 }
 
+// ---------- developer role claims ----------
+// Owner's ask, 2026-12-08: people who make a build or mod can claim the Lead Dev or Mod Dev role with a ticket
+// that says which build or mod is theirs and shows evidence; staff approve or deny it. `!claim` posts the ticket as
+// an embed in a staff-only channel (LAB_CLAIMS_CHANNEL, else the channel named "role-claims", else the mod log).
+// The ticket message itself is the record, so the bot keeps no state: its footer says whose claim it is and for
+// which role, and its title says whether it's still open. Roles come from LEAD_DEV_ROLE_ID and MOD_DEV_ROLE_ID, or
+// else the server's roles named "Lead Dev" and "Mod Dev" (setup-server.ps1 creates them).
+const DEV_ROLES = {
+  'lead-dev': { label: 'Lead Dev', env: 'LEAD_DEV_ROLE_ID', names: ['leaddev', 'leaddeveloper'], color: 0xf5a623 },
+  'mod-dev': { label: 'Mod Dev', env: 'MOD_DEV_ROLE_ID', names: ['moddev', 'moddeveloper', 'modder'], color: 0x2ecc71 },
+};
+const devKey = (s) => { const k = String(s || '').toLowerCase().replace(/[^a-z]/g, ''); return k.startsWith('lead') ? 'lead-dev' : k.startsWith('mod') ? 'mod-dev' : null; };
+const CLAIM_OPEN = '🎫 Role claim';
+const CLAIM_FOOTER = /^claim (lead-dev|mod-dev) · user (\d+)$/;
+const CLAIM_USAGE = 'Usage: `!claim lead-dev <your build and evidence>` or `!claim mod-dev <your mod and evidence>`. Say which build or mod is yours and show it: a link to the GitHub repo or your profile, your commits, a screenshot of you working on it. Staff check it and give you the role. You can also DM me the command.';
+const claimCooldown = new Map(); // userId → last claim time, so one person can't flood the staff channel
+let cache = { roles: null, channels: null, at: 0 };
+async function guildLists() {
+  if (!cache.roles || Date.now() - cache.at > 300e3) {
+    const [roles, channels] = await Promise.all([rest(`/guilds/${GUILD}/roles`), rest(`/guilds/${GUILD}/channels`)]);
+    cache = { roles: roles || [], channels: channels || [], at: Date.now() };
+  }
+  return cache;
+}
+async function devRoleId(key) {
+  const R = DEV_ROLES[key];
+  if (env[R.env]) return env[R.env];
+  const { roles } = await guildLists();
+  return roles.find((r) => R.names.includes(String(r.name || '').toLowerCase().replace(/[^a-z]/g, '')))?.id || null;
+}
+async function claimsChannel() {
+  if (env.LAB_CLAIMS_CHANNEL) return env.LAB_CLAIMS_CHANNEL;
+  const { channels } = await guildLists();
+  return channels.find((c) => c.name === 'role-claims')?.id || env.LAB_MODLOG_CHANNEL || null;
+}
+// Tickets in the claims channel, newest first (the last 300 messages), with who and which role read off the footer.
+async function tickets(channel) {
+  botId ||= (await rest('/users/@me'))?.id;
+  const out = [];
+  let before = '';
+  for (let page = 0; page < 3; page++) {
+    const batch = (await rest(`/channels/${channel}/messages?limit=100${before}`)) || [];
+    for (const m of batch.sort(newestFirst)) {
+      const e = m.embeds?.[0];
+      const hit = m.author?.id === botId && CLAIM_FOOTER.exec(e?.footer?.text || '');
+      if (hit) out.push({ msg: m, embed: e, key: hit[1], uid: hit[2], open: String(e.title || '').startsWith(CLAIM_OPEN) });
+    }
+    if (batch.length < 100) break;
+    before = `&before=${batch.at(-1).id}`;
+  }
+  return out;
+}
+// An embed as Fluxer sends it back, cut down to what can be sent again.
+const cleanEmbed = (e) => Object.fromEntries(['title', 'description', 'color', 'fields', 'footer', 'image', 'timestamp', 'author'].filter((k) => e[k] != null).map((k) => [k, k === 'image' ? { url: e.image.url } : k === 'footer' ? { text: e.footer.text } : e[k]]));
+const cut = (s, n) => { s = String(s || ''); return s.length > n ? `${s.slice(0, n - 1)}…` : s; };
+const evidenceOf = (msg) => (msg.attachments || []).map((a) => a.url || a.proxy_url).filter(Boolean);
+
+async function claim(msg, args, reply) {
+  const key = devKey(args[0]);
+  const text = args.slice(1).join(' ').trim();
+  const files = evidenceOf(msg);
+  if (!key || (text.length < 20 && !files.length)) return reply(CLAIM_USAGE);
+  const uid = msg.author.id;
+  const R = DEV_ROLES[key];
+  const [channel, roleId, member] = await Promise.all([claimsChannel(), devRoleId(key), rest(`/guilds/${GUILD}/members/${uid}`).catch(() => null)]);
+  if (!channel || !roleId) { log('claims: no channel or no role for', key); return reply(`Role claims aren't set up yet (staff: create the ${R.label} role and a #role-claims channel). Try again later.`); }
+  if (!member) return reply(`Join the PortWatch Lab server first: the ${R.label} role is given there.`);
+  if ((member.roles || []).includes(roleId)) return reply(`You already have the ${R.label} role.`);
+  const open = (await tickets(channel)).find((t) => t.open && t.uid === uid && t.key === key);
+  // A second !claim while one is open adds to it instead of opening another.
+  if (open) {
+    const e = cleanEmbed(open.embed);
+    e.fields = [...(e.fields || []), { name: `More from them, ${new Date().toISOString().slice(0, 16).replace('T', ' ')} UTC`, value: cut([text, ...files].filter(Boolean).join('\n'), 1024) }].slice(-25);
+    if (!e.image && files[0]) e.image = { url: files[0] };
+    await rest(`/channels/${channel}/messages/${open.msg.id}`, { method: 'PATCH', body: JSON.stringify({ embeds: [e], allowed_mentions: { parse: [] } }) });
+    return reply(`Added to your open ${R.label} claim. Staff will look at it soon; I'll DM you when they decide.`);
+  }
+  const last = claimCooldown.get(uid) || 0;
+  if (Date.now() - last < 10 * 60e3) return reply('You just sent a claim: wait a few minutes before sending another.');
+  claimCooldown.set(uid, Date.now());
+  const name = member.nick || msg.author.global_name || msg.author.username || uid;
+  await sendEmbed(channel, {
+    color: R.color,
+    title: `${CLAIM_OPEN}: ${R.label}`,
+    description: cut(text || '(no text, see the evidence)', 3500),
+    fields: [
+      { name: 'Who', value: `<@${uid}> (${plain(name)}, \`${uid}\`)`, inline: true },
+      { name: 'In the server since', value: member.joined_at ? new Date(member.joined_at).toISOString().slice(0, 10) : '?', inline: true },
+      ...(files.length ? [{ name: 'Attached', value: cut(files.join('\n'), 1024) }] : []),
+      { name: 'Decide', value: `\`!approve <@${uid}> ${key}\` · \`!deny <@${uid}> ${key} <reason>\`` },
+    ],
+    ...(files[0] ? { image: { url: files[0] } } : {}),
+    footer: { text: `claim ${key} · user ${uid}` },
+    timestamp: new Date().toISOString(),
+  });
+  log('claim', key, uid);
+  return reply(`Thanks: your ${R.label} claim is with staff. They'll check your evidence and I'll DM you when they decide. Send \`!claim ${key} …\` again to add more.`);
+}
+
+// !approve / !deny <@user> [lead-dev|mod-dev] [note or reason]
+async function decide(msg, args, reply, approve) {
+  const uid = String(args[0] || '').replace(/\D/g, '');
+  let key = devKey(args[1]);
+  const note = args.slice(key ? 2 : 1).join(' ').trim();
+  if (!uid) return reply(`Usage: \`${approve ? '!approve <@user> [lead-dev|mod-dev] [note]' : '!deny <@user> [lead-dev|mod-dev] <reason>'}\``);
+  const channel = await claimsChannel();
+  if (!channel) return reply('No claims channel: create #role-claims or set LAB_CLAIMS_CHANNEL.');
+  const open = (await tickets(channel)).filter((t) => t.open && t.uid === uid && (!key || t.key === key));
+  if (!open.length) return reply(`<@${uid}> has no open ${key ? DEV_ROLES[key].label : 'role'} claim.`);
+  if (open.length > 1) return reply(`<@${uid}> has open claims for both roles: say which, \`${approve ? '!approve' : '!deny'} <@${uid}> lead-dev\` or \`mod-dev\`.`);
+  const t = open[0];
+  key = t.key;
+  const R = DEV_ROLES[key];
+  if (approve) {
+    const roleId = await devRoleId(key);
+    if (!roleId) return reply(`There's no ${R.label} role: create it (or set ${R.env}) and approve again.`);
+    try { await rest(`/guilds/${GUILD}/members/${uid}/roles/${roleId}`, { method: 'PUT' }); } catch (e) { return reply(`Couldn't give the role: ${e.message}. The bot's role has to sit above ${R.label} and have Manage Roles.`); }
+  }
+  const e = cleanEmbed(t.embed);
+  e.title = `${approve ? '✅ Approved' : '❌ Denied'}: ${R.label}`;
+  e.color = approve ? 0x2ecc71 : 0x8a8f98;
+  e.fields = [...(e.fields || []).filter((f) => f.name !== 'Decide'), { name: approve ? 'Approved by' : 'Denied by', value: cut(`<@${msg.author.id}>, ${new Date().toISOString().slice(0, 16).replace('T', ' ')} UTC${note ? `: ${note}` : ''}`, 1024) }];
+  await rest(`/channels/${channel}/messages/${t.msg.id}`, { method: 'PATCH', body: JSON.stringify({ embeds: [e], allowed_mentions: { parse: [] } }) }).catch((err) => log('claim edit failed', err.message));
+  await dm(uid, approve
+    ? `Your **${R.label}** claim in the PortWatch Lab was approved: the role is yours.${note ? ` Note from staff: ${note}` : ''}`
+    : `Your **${R.label}** claim in the PortWatch Lab wasn't approved${note ? `: ${note}` : '.'} You can send a new claim with more evidence: \`!claim ${key} …\``);
+  if (env.LAB_MODLOG_CHANNEL && env.LAB_MODLOG_CHANNEL !== channel) await send(env.LAB_MODLOG_CHANNEL, `${approve ? '✅' : '❌'} <@${msg.author.id}> ${approve ? 'approved' : 'denied'} <@${uid}>'s ${R.label} claim${note ? `: ${note}` : ''}`);
+  return reply(`${approve ? 'Approved' : 'Denied'}: <@${uid}>, ${R.label}. They've been told by DM.`);
+}
+
+async function listClaims(reply) {
+  const channel = await claimsChannel();
+  if (!channel) return reply('No claims channel: create #role-claims or set LAB_CLAIMS_CHANNEL.');
+  const open = (await tickets(channel)).filter((t) => t.open).reverse();
+  if (!open.length) return reply('No open role claims.');
+  return reply([`**Open role claims** (${open.length}, oldest first; the tickets are in <#${channel}>):`, ...open.slice(0, 20).map((t) => `• <@${t.uid}>: ${DEV_ROLES[t.key].label}, since ${String(t.embed.timestamp || '').slice(0, 10)}. \`!approve <@${t.uid}> ${t.key}\``)].join('\n'));
+}
+
+async function revokeDev(msg, args, reply) {
+  const uid = String(args[0] || '').replace(/\D/g, '');
+  const key = devKey(args[1]);
+  if (!uid || !key) return reply('Usage: `!revoke <@user> <lead-dev|mod-dev> [reason]`');
+  const R = DEV_ROLES[key];
+  const roleId = await devRoleId(key);
+  if (!roleId) return reply(`There's no ${R.label} role.`);
+  try { await rest(`/guilds/${GUILD}/members/${uid}/roles/${roleId}`, { method: 'DELETE' }); } catch (e) { return reply(`Failed: ${e.message}`); }
+  const reason = args.slice(2).join(' ');
+  if (env.LAB_MODLOG_CHANNEL) await send(env.LAB_MODLOG_CHANNEL, `➖ <@${msg.author.id}> took ${R.label} from <@${uid}>${reason ? `: ${reason}` : ''}`);
+  return reply(`Took ${R.label} from <@${uid}>. They aren't told.`);
+}
+
 // ---------- commands ----------
 
 async function command(msg, member) {
@@ -307,6 +462,7 @@ async function command(msg, member) {
     case '!4k': case '!screenshot': case '!dsr': return reply(FOURK);
     case '!specs': return reply(`Add your PC here (needed for the Tester role): ${SITE}/lab/#specs`);
     case '!nominate': return reply(`Trusted Testers can nominate a build (public GitHub repo only): ${SITE}/lab/#nominate`);
+    case '!claim': return claim(msg, args, reply);
     case '!report': return reply(`${RULE}\nReport here: ${SITE}/lab/#report${args[0] ? `/${encodeURIComponent(args[0].toLowerCase())}` : ''}`);
     case '!me': {
       try {
@@ -345,9 +501,11 @@ async function command(msg, member) {
       if (!args[0] || !st) return reply('Usage: `!mod <id> <list|hold|reject|wait>`');
       return act({ action: 'mod', id: args[0], status: st }, `Mod \`${args[0]}\` is now ${st}.`);
     }
+    // !modcat <id> <main> [extra…]: the first category is the main one (icon, colour), any more are extra shelves.
     case '!modcat': {
-      if (!args[0] || !args[1]) return reply('Usage: `!modcat <id> <launchers|menus|multiplayer|hooks|graphics|fixes|other>`');
-      return act({ action: 'mod', id: args[0], category: args[1].toLowerCase() }, `Mod \`${args[0]}\` moved to ${args[1].toLowerCase()}.`);
+      if (!args[0] || !args[1]) return reply('Usage: `!modcat <id> <main category> [extra categories…]` from launchers, menus, multiplayer, hooks, graphics, fixes, other');
+      const [main, ...extra] = args.slice(1).map((a) => a.toLowerCase());
+      return act({ action: 'mod', id: args[0], category: main, also: extra }, `Mod \`${args[0]}\` is in ${[main, ...extra].join(' + ')}.`);
     }
     case '!untrust': return act({ action: 'untrust', user: user(args[0]) }, 'Done. Their reports now count for nothing, and they keep at most the Tester role. They aren\'t told.');
     case '!trust': return act({ action: 'trust', user: user(args[0]) }, 'Done.');
@@ -374,6 +532,10 @@ async function command(msg, member) {
     case '!labban': return act({ action: 'ban', user: user(args[0]), reason: args.slice(1).join(' ') || null, by: msg.author.id }, 'Banned from the Lab: they can\'t send anything on the site, and their reports no longer count.');
     case '!labunban': return act({ action: 'unban', user: user(args[0]) }, 'Lab ban lifted. Their reports still don\'t count until `!trust <@user>`.');
     case '!delreport': return act({ action: 'deletereport', report: Number(args[0]) }, `Report ${args[0]} removed and its points taken back.`);
+    case '!approve': return decide(msg, args, reply, true);
+    case '!deny': return decide(msg, args, reply, false);
+    case '!claims': return listClaims(reply);
+    case '!revoke': return revokeDev(msg, args, reply);
     case '!clearwarns': return act({ action: 'clearwarns', user: user(args[0]) }, 'Their warnings are cleared.');
     // Banned words. The command message is deleted so the word isn't left in the channel; the word itself goes to
     // the staff member by DM and to the mod log, never into the reply.
@@ -419,7 +581,8 @@ async function command(msg, member) {
       try { await mute(uid, null); } catch (e) { return reply(`Failed: ${e.message}`); }
       return reply('Unmuted.');
     }
-    case '!staffhelp': return reply('`!open <id> <owner/repo or -> <name>` · `!hold <id>` · `!reject <id>` · `!retire <id>` · `!mod <id> <list|hold|reject|wait>` · `!modcat <id> <category>` · `!untrust <@user>` · `!trust <@user>` · `!grant <@user> <tester|trusted|veteran|lead|none>` · `!verify <reportId>` · `!delreport <reportId>`\nModeration: `!labban <@user> [reason]` · `!labunban <@user>` (the Lab site; a Fluxer ban also bans there) · `!warn <@user> <reason>` · `!warnings <@user>` · `!clearwarns <@user>` · `!mute <@user> [hours] [reason]` · `!unmute <@user>`\nBanned words: `!banword <word>` (removed + a warning) · `!censor <word>` (removed, no warning) · `!unbanword <word>` · `!bannedwords` (sent by DM). Whole words only; `word*` or `*word` also catches longer words. Every third warning in 30 days mutes automatically: 1 h, then 24 h, then a week.');
+    case '!staffhelp': return reply('`!open <id> <owner/repo or -> <name>` · `!hold <id>` · `!reject <id>` · `!retire <id>` · `!mod <id> <list|hold|reject|wait>` · `!modcat <id> <category> [more…]` · `!untrust <@user>` · `!trust <@user>` · `!grant <@user> <tester|trusted|veteran|lead|none>` · `!verify <reportId>` · `!delreport <reportId>`\nModeration: `!labban <@user> [reason]` · `!labunban <@user>` (the Lab site; a Fluxer ban also bans there) · `!warn <@user> <reason>` · `!warnings <@user>` · `!clearwarns <@user>` · `!mute <@user> [hours] [reason]` · `!unmute <@user>`\nBanned words: `!banword <word>` (removed + a warning) · `!censor <word>` (removed, no warning) · `!unbanword <word>` · `!bannedwords` (sent by DM). Whole words only; `word*` or `*word` also catches longer words. Every third warning in 30 days mutes automatically: 1 h, then 24 h, then a week.\nDeveloper roles: `!claims` (open tickets) · `!approve <@user> [lead-dev|mod-dev] [note]` · `!deny <@user> [lead-dev|mod-dev] <reason>` · `!revoke <@user> <lead-dev|mod-dev> [reason]`');
+
   }
 }
 
@@ -656,4 +819,4 @@ setInterval(loadHelpers, 120_000);
 connect().catch((e) => { log('could not connect', e.cause?.code || e.message); reconnectLater(); });
 
 // For tests.
-export { verdict, wordPattern, setBanned, setHelpers };
+export { verdict, wordPattern, setBanned, setHelpers, claim, decide, listClaims };

@@ -4,6 +4,8 @@
   "roles": [
     { "key": "staff", "name": "Lab Staff", "color": 15879757, "hoist": true, "permissions": ["KICK_MEMBERS", "BAN_MEMBERS", "MANAGE_MESSAGES", "MODERATE_MEMBERS", "VIEW_AUDIT_LOG", "MANAGE_NICKNAMES", "MANAGE_THREADS", "PIN_MESSAGES", "BYPASS_SLOWMODE", "MUTE_MEMBERS", "MOVE_MEMBERS", "EMBED_LINKS", "ATTACH_FILES", "ADD_REACTIONS", "USE_EXTERNAL_EMOJIS", "CONNECT", "SPEAK", "USE_VAD"] },
     { "key": "bot", "name": "Lab Bot", "color": 8019199, "hoist": false, "permissions": ["MANAGE_MESSAGES", "MODERATE_MEMBERS", "EMBED_LINKS", "ATTACH_FILES", "ADD_REACTIONS", "READ_MESSAGE_HISTORY", "CONNECT", "SPEAK", "STREAM", "USE_VAD", "PRIORITY_SPEAKER"] },
+    { "key": "leaddev", "name": "Lead Dev", "color": 16098851, "hoist": true, "permissions": [] },
+    { "key": "moddev", "name": "Mod Dev", "color": 3066993, "hoist": true, "permissions": [] },
     { "key": "stage", "name": "Stage Speaker", "color": 16742981, "hoist": false, "permissions": [] },
     { "key": "lead", "name": "Lab Lead", "color": 16761421, "hoist": true, "level": 4, "permissions": ["CREATE_INSTANT_INVITE", "CREATE_PUBLIC_THREADS", "PIN_MESSAGES"] },
     { "key": "veteran", "name": "Veteran Tester", "color": 16723582, "hoist": true, "level": 3, "permissions": ["USE_EXTERNAL_EMOJIS", "USE_EXTERNAL_STICKERS", "CONNECT", "SPEAK", "USE_VAD", "STREAM", "CHANGE_NICKNAME"] },
@@ -73,6 +75,7 @@
       "channels": [
         { "name": "mod-log", "view": "staff", "send": "none", "topic": "What the bot removed, and why" },
         { "name": "staff-chat", "view": "staff", "send": "staff" },
+        { "name": "role-claims", "view": "staff", "send": "none", "topic": "Lead Dev and Mod Dev claims (!claim). !approve <@user> or !deny <@user> <reason>; !claims lists the open ones." },
         { "name": "owner-desk", "view": "staff", "send": "none", "webhook": "LAB_WEBHOOK_STAFF", "topic": "Flags from the scoring run: brigades, held builds, big score moves" },
         { "name": "Staff Voice", "type": "voice", "view": "staff", "send": "staff", "limit": 15 }
       ]
