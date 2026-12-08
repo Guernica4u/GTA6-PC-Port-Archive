@@ -132,6 +132,12 @@ fn run(base: usize) {
     // title menu, the proven-safe case. Ends when the levels read back as
     // asked or after three tries.
     let mut asked = victory_loader::title_quality::asked().map(|stores| (stores, 0u8, None));
+    // Live spec drop: `%LOCALAPPDATA%\revictory\quality-live.txt`, re-read each
+    // poll; a changed `name=value,...` is asked of the title's settings the same
+    // way VICTORY_TITLE_QUALITY's levels are, so knob values can be applied
+    // in-world without the menu (e.g. a bisect).
+    let live_path = std::env::var_os("LOCALAPPDATA").map(|p| std::path::PathBuf::from(p).join("revictory").join("quality-live.txt"));
+    let mut live_last = String::new();
     loop {
         // Once a second, for the overlay's menu.
         std::thread::sleep(Duration::from_secs(1));
@@ -174,6 +180,30 @@ fn run(base: usize) {
                     tracing::info!(?changes, try = *tries + 1, "quality: the levels of VICTORY_TITLE_QUALITY asked of the title's settings");
                     victory_gpu::overlay::feed::request_title_settings_quiet(changes);
                     *tries += 1;
+                }
+            }
+        }
+        if let Some(path) = &live_path {
+            if let Ok(spec) = std::fs::read_to_string(path) {
+                if spec != live_last {
+                    match victory_loader::title_quality::parse(spec.trim()) {
+                        Ok(stores) => {
+                            if listener_ready(base)
+                                && matches!(settings_hook::hooked(), Some(Ok(())))
+                                && !victory_gpu::overlay::feed::title_settings_pending()
+                            {
+                                let changes: Vec<(&'static str, u32)> =
+                                    stores.iter().map(|s| (name_of(s.offset), s.value)).collect();
+                                tracing::info!(?changes, "quality: the levels of quality-live.txt asked of the title's settings");
+                                victory_gpu::overlay::feed::request_title_settings_quiet(changes);
+                                live_last = spec;
+                            }
+                        }
+                        Err(why) => {
+                            tracing::warn!(%why, "quality: the spec in quality-live.txt is not one of the levels offered");
+                            live_last = spec;
+                        }
+                    }
                 }
             }
         }
