@@ -63,9 +63,9 @@ It waits automatically for `victory.exe run`, logs GPU/CPU/clock/power samples t
 
 ### 3. Run the benchmark
 
-Always pass **`BENCH_NO_RESTART=1`** so `run.sh` exits cleanly after writing `bench_stats.txt`, `bench_results.txt`, and `screenshot.png` under `local/benchmark/<ts>-<mode>/` instead of restarting into normal play.
+Always pass **`BENCH_NO_RESTART=1`** so `run.sh` exits cleanly after writing `bench_stats.txt`, `bench_results.txt`, `buildwatch_report.txt`, `buildwatch_benchmark.json`, and `screenshot.png` under `local/benchmark/<ts>-<mode>/` instead of restarting into normal play.
 
-**Standard 4K FSR 4 Quality profile (PortWatch-compatible):**
+**Standard 4K FSR 4 Quality profile ([PortWatch Lab](https://portwatch-vi.xyz/lab/#report)-compatible):**
 
 ```sh
 # Ray tracing ON
@@ -74,6 +74,18 @@ Always pass **`BENCH_NO_RESTART=1`** so `run.sh` exits cleanly after writing `be
 # Ray tracing OFF
 ./run.sh play VICTORY_BENCH=nort VICTORY_BENCH_MINUTES=6 VICTORY_BENCH_ROUTE=downtown BENCH_NO_RESTART=1 > local/run/play-bench-nort.log 2>&1
 ```
+
+**1440p FSR 4 Quality profile ([BuildWatch](https://buildwatch.online/)-aligned, labeled `-buildwatch`):**
+
+```sh
+# Ray tracing OFF (matches BuildWatch's VIctory-xmem test spec: Series X, 2560x1440, FSR Quality, FG off)
+./run.sh play VICTORY_BENCH=nort BENCH_PROFILE=buildwatch VICTORY_BENCH_MINUTES=6 VICTORY_BENCH_ROUTE=downtown BENCH_NO_RESTART=1 > local/run/play-bench-nort-buildwatch.log 2>&1
+
+# Ray tracing ON at 1440p FSR 4 Quality
+./run.sh play VICTORY_BENCH=rt BENCH_PROFILE=buildwatch VICTORY_BENCH_MINUTES=6 VICTORY_BENCH_ROUTE=downtown BENCH_NO_RESTART=1 > local/run/play-bench-rt-buildwatch.log 2>&1
+```
+
+Every `VICTORY_BENCH` run automatically generates both `bench_results.txt` (formatted for PortWatch Lab's form) and `buildwatch_report.txt` + `buildwatch_benchmark.json` (formatted for BuildWatch's Discord review submissions and `builds.js` benchmark telemetry, including `0.1%` low, `Min Equiv`, `median / p90 / p95 / p99 / longest` ms, `> 50 ms` / `> 100 ms` frame counts, and 6-point VRAM growth). On slow or cold-cache storage, pass `VICTORY_BENCH_GROUND_WAIT=120` (valid `60..300`, matching both A/B arms).
 
 **Custom `run.conf` profile (e.g., 1440p FSR 4 Balanced, labeled `-conf`):**
 

@@ -30,9 +30,46 @@ pub fn minutes() -> u64 {
         .unwrap_or(5)
 }
 
+/// Maximum wait for route ground streaming, before timing starts.
+pub fn route_ground_wait_seconds() -> u64 {
+    static WAIT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *WAIT.get_or_init(|| {
+        parse_route_ground_wait(std::env::var("VICTORY_BENCH_GROUND_WAIT").ok().as_deref())
+    })
+}
+
+fn parse_route_ground_wait(value: Option<&str>) -> u64 {
+    value
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&v| (60..=300).contains(&v))
+        .unwrap_or(60)
+}
+
 /// The seconds from the title's first look at the input in which a benchmark
-/// run presses Enter, to get past the start screens.
-const ENTER_SECONDS: std::ops::Range<f64> = 5.0..65.0;
+/// run presses Enter, to get past the start screens. The taps also stop as
+/// soon as real content renders (see `start_screen`), so the window can be
+/// long: slow boots reach the start screen well past a minute.
+const ENTER_SECONDS: std::ops::Range<f64> = 5.0..300.0;
+
+/// The cumulative draw-call count the gpu side reports every presented frame.
+static DRAWN_TOTAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Draw calls since the previous report.
+static DRAWN_DELTA: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Called by the gpu side every presented frame with the cumulative count.
+pub fn note_drawn_total(total: u64) {
+    let last = DRAWN_TOTAL.swap(total, std::sync::atomic::Ordering::Relaxed);
+    DRAWN_DELTA.store(
+        total.saturating_sub(last).min(u32::MAX as u64) as u32,
+        std::sync::atomic::Ordering::Relaxed,
+    );
+}
+
+/// Whether the title still shows its trivial start screen: that draws about
+/// a dozen calls per frame, while menus and the world draw hundreds.
+fn start_screen() -> bool {
+    DRAWN_DELTA.load(std::sync::atomic::Ordering::Relaxed) < 100
+}
 
 /// Whether Enter is down at `seconds`: briefly, once a second.
 fn enter_down(seconds: f64) -> bool {
@@ -46,10 +83,19 @@ pub fn set_first_run() {
     FIRST_RUN.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// Whether a benchmark or a first run holds Enter down now.
+/// Whether a plain play run taps Enter too: `VICTORY_AUTO_ENTER=1`.
+pub fn auto_enter() -> bool {
+    std::env::var("VICTORY_AUTO_ENTER").is_ok_and(|v| v == "1")
+}
+
+/// Whether a benchmark, a first run, or `VICTORY_AUTO_ENTER=1` holds Enter
+/// down now: only while the title is still on its start screen.
 pub fn presses_enter() -> bool {
     static SINCE: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-    (running() || FIRST_RUN.load(std::sync::atomic::Ordering::Relaxed))
+    (running()
+        || auto_enter()
+        || FIRST_RUN.load(std::sync::atomic::Ordering::Relaxed))
+        && start_screen()
         && enter_down(
             SINCE
                 .get_or_init(std::time::Instant::now)
@@ -220,9 +266,64 @@ pub struct Summary {
     pub average: f64,
     /// The frame rate of the frame 99% are quicker than.
     pub low_1pct: f64,
+    /// The frame rate of the frame 99.9% are quicker than.
+    pub low_01pct: f64,
+    /// Equivalent frame rate of the single longest frame (`1 / longest`).
+    pub min_equiv: f64,
     /// The slowest and quickest whole second.
     pub lowest: f64,
     pub highest: f64,
+    /// Frame-time percentiles and worst single frame, in milliseconds.
+    pub median_ms: f64,
+    pub p90_ms: f64,
+    pub p95_ms: f64,
+    pub p99_ms: f64,
+    pub longest_ms: f64,
+    /// Frames slower than 50 ms and slower than 100 ms.
+    pub over_50ms: usize,
+    pub over_100ms: usize,
+}
+
+fn percentile(sorted: &[f64], p: f64) -> f64 {
+    let idx = ((sorted.len() as f64 * p) as usize).min(sorted.len() - 1);
+    sorted[idx]
+}
+
+/// Samples `count` evenly spaced VRAM checkpoints across `[skip, end]` from
+/// `(elapsed_seconds, bytes)` observations taken since timing started.
+pub fn vram_growth_points(
+    samples: &[(f64, u64)],
+    skip: f64,
+    end: Option<f64>,
+    count: usize,
+) -> Vec<u64> {
+    if samples.is_empty() || count == 0 {
+        return Vec::new();
+    }
+    let in_window: Vec<(f64, u64)> = samples
+        .iter()
+        .copied()
+        .filter(|&(t, _)| t >= skip && end.is_none_or(|e| t <= e))
+        .collect();
+    let slice = if in_window.is_empty() {
+        samples
+    } else {
+        &in_window
+    };
+    if count == 1 {
+        return vec![slice[0].1];
+    }
+    let t0 = slice[0].0;
+    let t1 = slice[slice.len() - 1].0;
+    (0..count)
+        .map(|i| {
+            let target = t0 + (t1 - t0) * (i as f64 / (count - 1) as f64);
+            slice
+                .iter()
+                .min_by(|a, b| (a.0 - target).abs().total_cmp(&(b.0 - target).abs()))
+                .map_or(0, |&(_, bytes)| bytes)
+        })
+        .collect()
 }
 
 impl Recorder {
@@ -232,16 +333,20 @@ impl Recorder {
         }
     }
 
-    pub fn summary(&self) -> Option<Summary> {
+    /// Seconds left out by [`Self::summary`] for this recording.
+    pub fn default_skip(&self) -> f64 {
         let total: f64 = self.frames.iter().sum();
         // (A 2 minute run's frames add up to just under 2 minutes: the last
         // one is not among them.)
-        let skip = if total >= 2.0 * SKIPPED_SECONDS - 10.0 {
+        if total >= 2.0 * SKIPPED_SECONDS - 10.0 {
             SKIPPED_SECONDS
         } else {
             0.0
-        };
-        self.summary_skipping(skip)
+        }
+    }
+
+    pub fn summary(&self) -> Option<Summary> {
+        self.summary_skipping(self.default_skip())
     }
 
     /// The figures, leaving out the first `skip` seconds of frames.
@@ -274,7 +379,14 @@ impl Recorder {
         let average = frames.len() as f64 / seconds;
         let mut sorted = frames.to_vec();
         sorted.sort_by(f64::total_cmp);
-        let slow = sorted[((sorted.len() as f64 * 0.99) as usize).min(sorted.len() - 1)];
+        let p50 = percentile(&sorted, 0.50);
+        let p90 = percentile(&sorted, 0.90);
+        let p95 = percentile(&sorted, 0.95);
+        let p99 = percentile(&sorted, 0.99);
+        let p999 = percentile(&sorted, 0.999);
+        let longest = sorted[sorted.len() - 1];
+        let over_50ms = frames.iter().filter(|&&dt| dt > 0.050).count();
+        let over_100ms = frames.iter().filter(|&&dt| dt > 0.100).count();
         let (mut lowest, mut highest) = (f64::INFINITY, 0.0f64);
         let (mut span, mut count) = (0.0, 0u32);
         for dt in frames {
@@ -294,9 +406,18 @@ impl Recorder {
             seconds,
             frames: frames.len(),
             average,
-            low_1pct: 1.0 / slow,
+            low_1pct: 1.0 / p99,
+            low_01pct: 1.0 / p999,
+            min_equiv: 1.0 / longest,
             lowest,
             highest,
+            median_ms: p50 * 1000.0,
+            p90_ms: p90 * 1000.0,
+            p95_ms: p95 * 1000.0,
+            p99_ms: p99 * 1000.0,
+            longest_ms: longest * 1000.0,
+            over_50ms,
+            over_100ms,
         })
     }
 }
@@ -304,6 +425,36 @@ impl Recorder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn route_ground_wait_is_bounded_and_defaults_to_sixty() {
+        for v in [
+            None,
+            Some(""),
+            Some("abc"),
+            Some("-1"),
+            Some("59"),
+            Some("301"),
+            Some("18446744073709551616"),
+        ] {
+            assert_eq!(parse_route_ground_wait(v), 60);
+        }
+        for (v, expected) in [("60", 60), (" 180 ", 180), ("300", 300)] {
+            assert_eq!(parse_route_ground_wait(Some(v)), expected);
+        }
+    }
+
+    #[test]
+    fn start_screen_stops_once_real_draws_begin() {
+        note_drawn_total(0);
+        note_drawn_total(12);
+        assert!(start_screen());
+        note_drawn_total(512);
+        assert!(!start_screen());
+        // Reset so other tests see a clean baseline.
+        note_drawn_total(512);
+        assert!(start_screen());
+    }
 
     #[test]
     fn the_first_minute_of_a_long_run_is_left_out() {
@@ -319,10 +470,10 @@ mod tests {
     }
 
     #[test]
-    fn enter_is_tapped_once_a_second_for_the_first_minute() {
+    fn enter_is_tapped_once_a_second_until_the_window_closes() {
         assert!(!enter_down(1.05));
-        assert!(enter_down(5.05) && !enter_down(5.5) && enter_down(64.1));
-        assert!(!enter_down(65.05));
+        assert!(enter_down(5.05) && !enter_down(5.5) && enter_down(65.05) && enter_down(299.05));
+        assert!(!enter_down(300.05));
     }
 
     #[test]
@@ -376,6 +527,41 @@ mod tests {
         assert!(close(downtown_height(None), 45.0));
         assert!(close(downtown_height(Some(100.0)), 140.0));
         assert!(close(downtown_height(Some(-20.0)), 45.0));
+    }
+
+    #[test]
+    fn frame_time_percentiles_and_spikes_are_reported() {
+        let mut r = Recorder::default();
+        // 980 frames at 20 ms, 15 frames at 60 ms (>50 ms), 4 frames at 120 ms (>100 ms), 1 spike at 250 ms.
+        (0..980).for_each(|_| r.add(0.020));
+        (0..15).for_each(|_| r.add(0.060));
+        (0..4).for_each(|_| r.add(0.120));
+        r.add(0.250);
+        let s = r.summary_skipping(0.0).unwrap();
+        assert_eq!(s.frames, 1000);
+        assert!((s.median_ms - 20.0).abs() < 0.01);
+        assert!((s.p90_ms - 20.0).abs() < 0.01);
+        assert!((s.p95_ms - 20.0).abs() < 0.01);
+        assert!((s.p99_ms - 60.0).abs() < 0.01);
+        assert!((s.low_1pct - (1000.0 / 60.0)).abs() < 0.01);
+        assert!((s.low_01pct - 4.0).abs() < 0.01);
+        assert!((s.min_equiv - 4.0).abs() < 0.01);
+        assert!((s.longest_ms - 250.0).abs() < 0.01);
+        assert_eq!(s.over_50ms, 20);
+        assert_eq!(s.over_100ms, 5);
+    }
+
+    #[test]
+    fn vram_growth_samples_six_checkpoints_in_window() {
+        assert!(vram_growth_points(&[], 0.0, None, 6).is_empty());
+        let samples: Vec<(f64, u64)> = (0..=100).map(|t| (t as f64, 1000 + t * 10)).collect();
+        // Measured window [30, 80] -> 30, 40, 50, 60, 70, 80.
+        assert_eq!(
+            vram_growth_points(&samples, 30.0, Some(80.0), 6),
+            vec![1300, 1400, 1500, 1600, 1700, 1800]
+        );
+        // Falls back to available samples when none fall inside skip window.
+        assert_eq!(vram_growth_points(&[(5.0, 42)], 30.0, None, 6), vec![42; 6]);
     }
 
     #[test]

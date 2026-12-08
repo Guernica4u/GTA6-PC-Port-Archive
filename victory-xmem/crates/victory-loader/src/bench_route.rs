@@ -121,7 +121,9 @@ const SETTLE: Duration = Duration::from_secs(15);
 const REACHED_M: f32 = 40.0;
 const LEG_LIMIT: Duration = Duration::from_secs(600);
 /// The longest a route's start waits for the ground to stream in.
-const GROUND_WAIT: Duration = Duration::from_secs(60);
+fn ground_wait() -> Duration {
+    Duration::from_secs(bench::route_ground_wait_seconds())
+}
 /// Interval before stepping `hold_z` lower when cold collision has not loaded.
 const HOLD_STEP_INTERVAL: Duration = Duration::from_secs(5);
 
@@ -924,11 +926,11 @@ impl Driver {
                         freeze(me, false)?;
                         Phase::FlySpawn(spawn_blista(x, y, z + 0.5, 0.0)?)
                     }
-                    None if since.elapsed() > GROUND_WAIT => {
+                    None if since.elapsed() > ground_wait() => {
                         let pos = coords(player()?).ok();
                         return Err(RouteError::Failed(format!(
                             "the ground at the corner did not load in {} s (hold_z={hold_z:.0}, player={pos:?})",
-                            GROUND_WAIT.as_secs()
+                            ground_wait().as_secs()
                         )));
                     }
                     None => {
@@ -986,11 +988,11 @@ impl Driver {
                         let heading = bench::heading((x, y), (nx, ny));
                         Phase::DriveSpawn(spawn_blista(x, y, z + 0.5, heading)?, z)
                     }
-                    None if since.elapsed() > GROUND_WAIT => {
+                    None if since.elapsed() > ground_wait() => {
                         let pos = coords(player()?).ok();
                         return Err(RouteError::Failed(format!(
                             "the ground at the start did not load in {} s (hold_z={hold_z:.0}, player={pos:?})",
-                            GROUND_WAIT.as_secs()
+                            ground_wait().as_secs()
                         )));
                     }
                     None => {
@@ -1589,8 +1591,17 @@ mod tests {
     #[test]
     fn a_fault_in_a_guarded_call_is_caught() {
         unsafe extern "system" fn fault(_: usize, _: usize) -> u64 {
-            // SAFETY: deliberately unmapped; the guard is what is tested.
-            unsafe { std::ptr::read_volatile(1 as *const u64) }
+            // Deliberate native access violation, not a Rust pointer precondition panic.
+            let value: u64;
+            unsafe {
+                std::arch::asm!(
+                    "mov {value}, qword ptr [{address}]",
+                    address = in(reg) 0usize,
+                    value = lateout(reg) value,
+                    options(nostack, readonly)
+                );
+            }
+            value
         }
         // SAFETY: deliberately faults; the guard catches it.
         let caught = unsafe { guarded(fault as *const () as usize, 0, 0) };

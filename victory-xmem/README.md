@@ -453,6 +453,7 @@ results, system stack and the copy-pasteable PR proof template ([`benchmarks/PR-
 ```sh
 ./run.sh play VICTORY_BENCH=nort VICTORY_BENCH_MINUTES=6 VICTORY_BENCH_ROUTE=downtown BENCH_NO_RESTART=1
 ./run.sh play VICTORY_BENCH=rt VICTORY_BENCH_MINUTES=6 VICTORY_BENCH_ROUTE=downtown BENCH_NO_RESTART=1
+./run.sh play VICTORY_BENCH=nort BENCH_PROFILE=buildwatch VICTORY_BENCH_MINUTES=6 VICTORY_BENCH_ROUTE=downtown BENCH_NO_RESTART=1
 ./run.sh play VICTORY_BENCH_ROUTE=downtown   # watch the route without benchmark timing
 ```
 
@@ -466,13 +467,20 @@ stops the clock at 12:00, holds clear, sunny weather, turns off the wanted level
 - `drive` is experimental and not comparable between runs. The game's AI drives a Blista through traffic between fixed
   road points and may pick different roads each time.
 
-With `VICTORY_BENCH=nort|rt`, a benchmark run forces `VICTORY_FRAME_INTERVAL_MS=0` (uncapped), presses Enter by itself
-from 5 to 65 s, saves `screenshot.png`, `bench_stats.txt` and `bench_results.txt` under `local/benchmark/`, and closes
-the game after `VICTORY_BENCH_MINUTES`. `run.sh` then starts the game again with your normal settings, unless you add
-`BENCH_NO_RESTART=1`, which makes it exit instead; use that for unattended runs. By default a benchmark uses fixed
-settings (4K, FSR quality, the PortWatch standard). `BENCH_USE_CONF=1` keeps the resolution, FSR preset and console of
-your `run.conf` instead; those results go to `local/benchmark/<ts>-<mode>-conf/` and are marked as custom settings,
-not for a PortWatch 4K submission. A `VICTORY_BENCH_ROUTE=...` run without `VICTORY_BENCH` does not close by itself.
+With `VICTORY_BENCH=nort|rt`, a benchmark run forces `VICTORY_FRAME_INTERVAL_MS=0` (uncapped), taps Enter while the
+start screen is showing (up to 5 minutes, stopping as soon as real content renders), saves `screenshot.png`,
+`bench_stats.txt`, `bench_results.txt`, `buildwatch_report.txt` and `buildwatch_benchmark.json` under
+`local/benchmark/`, and closes the game after `VICTORY_BENCH_MINUTES`. `run.sh` then starts the game again with your
+normal settings, unless you add `BENCH_NO_RESTART=1`, which makes it exit instead; use that for unattended runs.
+`bench_stats.txt` records average, 1% low, 0.1% low, `Min Equiv`, slowest/quickest whole second, frame-time percentiles
+(`median`, `p90`, `p95`, `p99`, longest spike), `> 50 ms` / `> 100 ms` frame counts, peak VRAM/RAM and 6-point VRAM
+growth across the measured window. By default a benchmark uses fixed settings (4K, FSR quality, the
+[PortWatch Lab](https://portwatch-vi.xyz/lab/#report) standard). `BENCH_PROFILE=buildwatch` runs the
+[BuildWatch](https://buildwatch.online/) 1440p FSR quality profile (Series X, frame generation off, output in
+`*-buildwatch/`) alongside `buildwatch_report.txt` and `buildwatch_benchmark.json` for posting in the BuildWatch
+Discord. `BENCH_USE_CONF=1` keeps the resolution, FSR preset and console of your `run.conf` instead; those results go
+to `local/benchmark/<ts>-<mode>-conf/` and are marked as custom settings, not for a PortWatch 4K submission. A
+`VICTORY_BENCH_ROUTE=...` run without `VICTORY_BENCH` does not close by itself.
 
 ### Working on the code
 
@@ -623,8 +631,10 @@ VICTORY_FRAME_INTERVAL_MS=10
 | `VICTORY_RECORD_PLACES=0`, `VICTORY_RECORD_RANGES=0` | Both on by default (`1`): textures read their slot-table places from their record (`2` for typed buffers too when ranges are off), and raw/constant buffers read their address range from their record without the host range table. Changing either changes the shader cache key |
 | `VICTORY_EARLY_DEPTH=0` | On by default: emit `ForceEarlyDepthStencil` on every pixel shader that asks for early depth without exporting depth/stencil/coverage (`0`: cell-window prepass only). Changes the shader cache key |
 | `VICTORY_CACHE_PRUNE=1` | Off by default: have `victory shaders` remove translations unused for 14+ days and `victory warm` remove older pipeline-cache key folders (keeping the newest) |
-| `VICTORY_BENCH=rt`, `VICTORY_BENCH=nort` | A benchmark run with fixed settings (4K, FSR quality, `VICTORY_FRAME_INTERVAL_MS=0`, ray tracing on or off) that closes itself after `VICTORY_BENCH_MINUTES` (5); results in `local/benchmark/`. The `F1` menu's benchmark rows start the same run. Add `BENCH_NO_RESTART=1` to exit instead of restarting into normal play, and `BENCH_USE_CONF=1` to keep your `run.conf` resolution/FSR/console settings instead of 4K FSR quality (output in `*-conf/`, marked non-PortWatch) |
+| `VICTORY_BENCH=rt`, `VICTORY_BENCH=nort` | A benchmark run with fixed settings (4K, FSR quality, `VICTORY_FRAME_INTERVAL_MS=0`, ray tracing on or off) that closes itself after `VICTORY_BENCH_MINUTES` (5); writes `bench_stats.txt`, `bench_results.txt` ([PortWatch](https://portwatch-vi.xyz/lab/#report)), `buildwatch_report.txt` and `buildwatch_benchmark.json` ([BuildWatch](https://buildwatch.online/)) under `local/benchmark/`. The `F1` menu's benchmark rows start the same run. Add `BENCH_NO_RESTART=1` to exit instead of restarting into normal play, `BENCH_PROFILE=buildwatch` for BuildWatch's 1440p FSR quality profile (`*-buildwatch/`), or `BENCH_USE_CONF=1` to keep your `run.conf` resolution/FSR/console settings (`*-conf/`, marked non-PortWatch) |
 | `VICTORY_BENCH_ROUTE=downtown` | Fixed benchmark route (`downtown` for reproducible comparisons, or experimental `drive`); see [Benchmark routes](#benchmark-routes) |
+| `VICTORY_BENCH_GROUND_WAIT=<60..300>` | Ground-streaming wait timeout in seconds before route timing starts (default `60`; use the same value in both A/B arms on cold-cache runs) |
+| `VICTORY_AUTO_ENTER=1` | Taps Enter past the title start screen on plain play runs too (stops automatically as soon as menus or the world draw `>= 100` calls/frame; up to 5 minutes) |
 | `VICTORY_KEYS=1` | Log game-side keyboard events as the title reads them |
 | `VICTORY_KEYS_FILE=<file>` | Diagnostics build: holds the keys the file names, to drive a running game from a shell |
 | `VICTORY_DSP_CONVOLVE=0` | On by default: disable mono audio DSP convolutions (falls back to short pass-through / silence) to isolate DSP CPU load |

@@ -3,7 +3,7 @@
 mapfile -d '' given < <(env -0)
 restart_env=()
 for kv in "${given[@]}"; do
-  case "$kv" in VICTORY_BENCH=*|VICTORY_BENCH_MINUTES=*|VICTORY_BENCH_ROUTE=*|BENCH_NO_RESTART=*|BENCH_USE_CONF=*) ;; *) restart_env+=("$kv");; esac
+  case "$kv" in VICTORY_BENCH=*|VICTORY_BENCH_MINUTES=*|VICTORY_BENCH_ROUTE=*|VICTORY_BENCH_GROUND_WAIT=*|BENCH_NO_RESTART=*|BENCH_USE_CONF=*|BENCH_PROFILE=*) ;; *) restart_env+=("$kv");; esac
 done
 source "$(dirname "$(readlink -f "$0")")/env.sh"
 source "$root/tools/built.sh"
@@ -164,18 +164,36 @@ if [ "$mode" = play ] && [ -n "${VICTORY_BENCH_ROUTE:-}" ]; then
     *) echo "VICTORY_BENCH_ROUTE must be downtown or drive (got '$VICTORY_BENCH_ROUTE')"; exit 1;;
   esac
 fi
-# A benchmark run (VICTORY_BENCH=rt|nort): PortWatch's settings over the
-# user's for this run only, unless BENCH_USE_CONF=1 (which keeps run.conf's
-# display/upscaler settings while keeping automated route, panel, uncapped
-# frame interval, and auto-close).
+# A benchmark run (VICTORY_BENCH=rt|nort): PortWatch's 4K FSR Quality settings
+# by default, BENCH_PROFILE=buildwatch for BuildWatch's 1440p FSR Quality
+# profile (Series X, frame generation off), or BENCH_USE_CONF=1 to keep
+# run.conf's display/upscaler settings while keeping automated route, panel,
+# uncapped frame interval, and auto-close.
 bench=
 if [ "$mode" = play ] && [[ ${VICTORY_BENCH:-} =~ ^(rt|nort)$ ]]; then
   bench=$VICTORY_BENCH
+  bench_profile=${BENCH_PROFILE:-}
+  bench_profile=${bench_profile#"${bench_profile%%[![:space:]]*}"}
+  bench_profile=${bench_profile%"${bench_profile##*[![:space:]]}"}
+  bench_profile=${bench_profile,,}
+  case "$bench_profile" in
+    ""|portwatch|buildwatch) ;;
+    *) echo "BENCH_PROFILE must be portwatch or buildwatch (got '$BENCH_PROFILE')"; exit 1;;
+  esac
+  if [ "${BENCH_USE_CONF:-0}" = 1 ] && [ "$bench_profile" = buildwatch ]; then
+    echo "BENCH_USE_CONF=1 cannot be combined with BENCH_PROFILE=buildwatch"
+    exit 1
+  fi
+  export BENCH_PROFILE="$bench_profile"
   if [ "${BENCH_USE_CONF:-0}" != 1 ]; then
     unset VICTORY_FIDELITYFX_FRAMEGEN VICTORY_FSR_HOST VICTORY_UI_PLANE VICTORY_RENDER_SCALE VICTORY_PILLARBOX \
       VICTORY_LOD_SCALE VICTORY_SMALL_CULL VICTORY_VEHICLE_LOD_BIAS VICTORY_QUAD_GUARD VICTORY_BVH_HARDWARE \
       VICTORY_PLACED_COPIED VICTORY_KEEP_GPU_WRITTEN VICTORY_WARM LSFGVK_PROFILE LSFG_PROCESS
-    export CONSOLE=series-x VICTORY_FSR=quality VICTORY_OUTPUT=3840x2160 VICTORY_SKIP_BINK=1 VICTORY_PANEL=full
+    if [ "$bench_profile" = buildwatch ]; then
+      export CONSOLE=series-x VICTORY_FSR=quality VICTORY_OUTPUT=2560x1440 VICTORY_SKIP_BINK=1 VICTORY_PANEL=full
+    else
+      export CONSOLE=series-x VICTORY_FSR=quality VICTORY_OUTPUT=3840x2160 VICTORY_SKIP_BINK=1 VICTORY_PANEL=full
+    fi
   else
     export VICTORY_SKIP_BINK=1 VICTORY_PANEL=full
   fi
@@ -184,11 +202,18 @@ if [ "$mode" = play ] && [[ ${VICTORY_BENCH:-} =~ ^(rt|nort)$ ]]; then
   export VICTORY_BVH_BUILDER=$([ "$bench" = rt ] && echo 1 || echo 0)
   export VICTORY_BENCH_MINUTES=${VICTORY_BENCH_MINUTES:-5}
   bench_tag=$bench
-  [ "${BENCH_USE_CONF:-0}" = 1 ] && bench_tag="${bench}-conf"
+  bench_desc=""
+  if [ "${BENCH_USE_CONF:-0}" = 1 ]; then
+    bench_tag="${bench}-conf"
+    bench_desc=", run.conf settings"
+  elif [ "$bench_profile" = buildwatch ]; then
+    bench_tag="${bench}-buildwatch"
+    bench_desc=", BuildWatch 1440p"
+  fi
   benchdir=$root/local/benchmark/$(date +%Y%m%d-%H%M%S)-$bench_tag
   mkdir -p "$benchdir"
   export VICTORY_BENCH_DIR=$(win "$benchdir")
-  echo "Benchmark (ray tracing $([ "$bench" = rt ] && echo on || echo off)${VICTORY_BENCH_ROUTE:+, route $VICTORY_BENCH_ROUTE}$([ "${BENCH_USE_CONF:-0}" = 1 ] && echo ', run.conf settings')): the game closes itself after $VICTORY_BENCH_MINUTES min of frames. Results: $benchdir"
+  echo "Benchmark (ray tracing $([ "$bench" = rt ] && echo on || echo off)${VICTORY_BENCH_ROUTE:+, route $VICTORY_BENCH_ROUTE}${bench_desc}): the game closes itself after $VICTORY_BENCH_MINUTES min of frames. Results: $benchdir"
 fi
 if [ "${VICTORY_FIDELITYFX_FRAMEGEN:-}" = 1 ] && [ "$mode" = play ] && [ ! -f "$root/deps/fsr4/amd_fidelityfx_framegeneration_dx12.dll" ]; then
   stop "frame generation is not installed" "Run ./setup.sh fsr4 in $root, then start again. (Or take VICTORY_FIDELITYFX_FRAMEGEN out of run.conf.)"
@@ -261,7 +286,7 @@ if [ -n "$bench" ] && [ -z "$again" ]; then
 fi
 if [ -n "$again" ]; then
   restart_args=()
-  for kv in "$@"; do case "$kv" in VICTORY_BENCH=*|VICTORY_BENCH_MINUTES=*|VICTORY_BENCH_ROUTE=*|BENCH_NO_RESTART=*|BENCH_USE_CONF=*) ;; *) restart_args+=("$kv");; esac; done
+  for kv in "$@"; do case "$kv" in VICTORY_BENCH=*|VICTORY_BENCH_MINUTES=*|VICTORY_BENCH_ROUTE=*|VICTORY_BENCH_GROUND_WAIT=*|BENCH_NO_RESTART=*|BENCH_USE_CONF=*|BENCH_PROFILE=*) ;; *) restart_args+=("$kv");; esac; done
   [[ $next =~ ^(rt|nort):([0-9]+)$ ]] && restart_args+=("VICTORY_BENCH=${BASH_REMATCH[1]}" "VICTORY_BENCH_MINUTES=${BASH_REMATCH[2]}")
   echo "Restarting the game..."
   # Let the old session give its memory back first: the RAM cap of the next

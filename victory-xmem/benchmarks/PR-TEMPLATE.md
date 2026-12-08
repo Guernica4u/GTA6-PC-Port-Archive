@@ -19,7 +19,10 @@
 |---|---:|---:|---:|
 | Average FPS | | | |
 | **1% Low FPS** | | | |
+| 0.1% Low / Min Equiv FPS | | | |
 | Lowest / Highest (1 s) | | | |
+| Frame times (`med / p99 / longest` ms) | | | |
+| Slow frames (`>50 ms / >100 ms`) | | | |
 | Draws / frame (`analyze.py`) | | | |
 | `gpu_wait_ms` mean | | | |
 | `preparing_ms` mean | | | |

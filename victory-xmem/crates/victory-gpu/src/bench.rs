@@ -29,6 +29,8 @@ struct Run {
     frames: Recorder,
     vram_peak: u64,
     ram_peak: u64,
+    /// `(elapsed_seconds_since_started, vram_bytes)` sampled once a second.
+    vram_samples: Vec<(f64, u64)>,
     /// Seconds from the route's start to the frame the route stopped on.
     route_stopped_at: Option<f64>,
 }
@@ -161,6 +163,10 @@ pub(crate) fn presented(memory: impl FnOnce() -> (u64, u64)) {
             let (vram, ram) = memory();
             r.vram_peak = r.vram_peak.max(vram);
             r.ram_peak = r.ram_peak.max(ram);
+            if let Some(started) = r.started {
+                r.vram_samples
+                    .push((now.duration_since(started).as_secs_f64(), vram));
+            }
         }
     });
 }
@@ -276,15 +282,30 @@ pub(crate) fn finish(shot: Option<ReadBack>) -> ! {
                 text.push_str("route_invalid=1\n");
             }
         }
-        let summary = if accounting.ran {
-            r.frames.summary_between(accounting.skip, accounting.end)
+        let (skip, end) = if accounting.ran {
+            (accounting.skip, accounting.end)
         } else {
-            r.frames.summary()
+            (r.frames.default_skip(), None)
         };
+        let summary = r.frames.summary_between(skip, end);
         if let Some(s) = summary {
             text.push_str(&format!(
-                "seconds={:.0}\nframes={}\naverage={:.1}\nlow_1pct={:.1}\nlowest={:.1}\nhighest={:.1}\n",
-                s.seconds, s.frames, s.average, s.low_1pct, s.lowest, s.highest
+                "seconds={:.0}\nframes={}\naverage={:.1}\nlow_1pct={:.1}\nlow_01pct={:.1}\nmin_equiv={:.1}\nlowest={:.1}\nhighest={:.1}\nmedian_ms={:.1}\np90_ms={:.1}\np95_ms={:.1}\np99_ms={:.1}\nlongest_ms={:.1}\nover_50ms={}\nover_100ms={}\n",
+                s.seconds,
+                s.frames,
+                s.average,
+                s.low_1pct,
+                s.low_01pct,
+                s.min_equiv,
+                s.lowest,
+                s.highest,
+                s.median_ms,
+                s.p90_ms,
+                s.p95_ms,
+                s.p99_ms,
+                s.longest_ms,
+                s.over_50ms,
+                s.over_100ms
             ));
         }
         let gb = |b: u64| b as f64 / f64::from(1u32 << 30);
@@ -293,6 +314,11 @@ pub(crate) fn finish(shot: Option<ReadBack>) -> ! {
             gb(r.vram_peak),
             gb(r.ram_peak)
         ));
+        let points = bench::vram_growth_points(&r.vram_samples, skip, end, 6);
+        if !points.is_empty() {
+            let formatted: Vec<String> = points.iter().map(|&b| format!("{:.2}", gb(b))).collect();
+            text.push_str(&format!("vram_points={}\n", formatted.join(",")));
+        }
     });
     if let Err(e) = std::fs::write(folder.join("bench_stats.txt"), text) {
         tracing::warn!(error = %e, "benchmark: figures not written");
