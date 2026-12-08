@@ -9937,13 +9937,14 @@ impl HostList {
         Some((unsafe { buffer.GetGPUVirtualAddress() } + at, data))
     }
 
-    /// [`HostList::scratch`] and the buffer it lies in, for a descriptor
-    /// slot to hold: the slot outlives the list's use of it.
-    pub(crate) fn scratch_held(&self, len: u64) -> Option<(ID3D12Resource, u64, *mut u8)> {
+    /// [`HostList::scratch`] together with the buffer it lies in and its byte
+    /// offset within that buffer, so callers creating a raw twin SRV do not
+    /// query `GetGPUVirtualAddress` a second time.
+    pub(crate) fn scratch_held_at(&self, len: u64) -> Option<(ID3D12Resource, u64, u64, *mut u8)> {
         let (buffer, at, data) = self.scratch_at(len)?;
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() } + at;
-        Some((buffer, gpu, data))
+        Some((buffer, gpu, at, data))
     }
 
     /// [`HostList::scratch`]: the buffer, the offset in it and the CPU

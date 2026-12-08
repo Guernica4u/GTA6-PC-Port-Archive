@@ -6346,6 +6346,20 @@ impl State {
         stores: bool,
         tested_depth: usize,
     ) -> Option<bool> {
+        self.entry_done_detail(now, buf_epoch, kind, words, stores, tested_depth)
+            .map(|(texture, _)| texture)
+    }
+
+    #[inline]
+    fn entry_done_detail(
+        &mut self,
+        now: MemoStamp,
+        buf_epoch: u64,
+        kind: ResourceType,
+        words: [u32; 3],
+        stores: bool,
+        tested_depth: usize,
+    ) -> Option<(bool, bool)> {
         let key = (words, kind, stores, tested_depth);
         let &(stamp, depth, texture, tex_epoch) = self.entries_ready.get(&key)?;
         let expected_epoch = if tex_epoch { now.epoch } else { buf_epoch };
@@ -6356,10 +6370,10 @@ impl State {
             TESTED_DEPTH.set((tested_depth, true));
         }
         memo_count(Memo::Entry, true);
-        Some(texture)
+        Some((texture, depth))
     }
 
-    fn entry_readable(&mut self, list: &HostList, kind: ResourceType, handle: u64, words: [u32; 3], view: &View) {
+    fn entry_readable(&mut self, list: &HostList, kind: ResourceType, handle: u64, words: [u32; 3], view: &View) -> (bool, bool) {
         let tested = TESTED_DEPTH.get();
         let key = (words, kind, STORES.get(), tested.0);
         let now = MemoStamp::now(list);
@@ -6374,7 +6388,7 @@ impl State {
                 TESTED_DEPTH.set((tested.0, true));
             }
             memo_count(Memo::Entry, true);
-            return;
+            return (depth, tex_epoch);
         }
         TESTED_DEPTH.set((tested.0, false));
         let tex_epoch = readable(list, kind, view);
@@ -6390,6 +6404,7 @@ impl State {
             self.entries_ready.note(key, (MemoStamp { epoch, ..now }, depth, texture, tex_epoch));
         }
         memo_count(Memo::Entry, false);
+        (depth, tex_epoch)
     }
 
     /// [`root_view`], unless this list brought the same root view up to date
@@ -6613,6 +6628,10 @@ impl State {
             return made;
         }
         let fresh_t0 = measure.then(std::time::Instant::now);
+        let entry_quick = memo_on();
+        let stores = STORES.get();
+        let mut fresh_now = MemoStamp::now(list);
+        let mut fresh_buf_epoch = list.buffer_epoch();
         for (g_idx, group) in plan.groups.iter().enumerate() {
             let slot = group.slot;
             if !selected_slot(&fresh, slot) {
@@ -6656,7 +6675,7 @@ impl State {
             // The table and what its entries hold (record words).
             let key = table_key(table, n, read);
             // Who reads of it, and as what, as far as [`readable`] goes by it.
-            let reader = (std::ptr::from_ref(plan) as usize, plan.direct.len(), STORES.get(), TESTED_DEPTH.get().0);
+            let reader = (std::ptr::from_ref(plan) as usize, plan.direct.len(), stores, TESTED_DEPTH.get().0);
             let part = self.part;
             if let Some(known) = self.fresh_tables.get_mut(&key).filter(|known| known.part == part || !made_before_a_cut(crate::toggled!("VICTORY_CUT_TABLES"))) {
                 let first = known.first;
@@ -6664,8 +6683,11 @@ impl State {
                 // This reader had it brought up to date, and nothing in the
                 // list changed since: nothing to do again.
                 let once = ready_once() && selected.is_empty() && !group.has_uav;
+                let expected_epoch = if known.has_texture { list.epoch() } else { list.buffer_epoch() };
                 if once
-                    && known.epoch == list.epoch()
+                    && known.epoch == expected_epoch
+                    && known.copies == fresh_now.copies
+                    && known.moment == fresh_now.moment
                     && let Some((_, depth)) = known.ready.iter().find(|(r, _)| *r == reader)
                 {
                     if *depth {
@@ -6676,31 +6698,58 @@ impl State {
                 }
                 let depth_before = TESTED_DEPTH.get();
                 TESTED_DEPTH.set((depth_before.0, false));
+                let mut any_tex = false;
                 for u in entries.iter().filter(|u| u.kind != ResourceType::Cbv) {
                     let handle = table + u64::from(u.table_offset_dwords) * 4;
-                    if let Some(view) = crate::descriptor::view(handle) {
-                        readable(list, u.kind, &view);
+                    let words = read(handle);
+                    if words[0] != crate::descriptor::VIEW_TAG {
+                        continue;
                     }
+                    if entry_quick
+                        && let Some((texture, _)) =
+                            self.entry_done_detail(fresh_now, fresh_buf_epoch, u.kind, words, stores, depth_before.0)
+                    {
+                        any_tex |= texture;
+                        continue;
+                    }
+                    let _ = crate::descriptor::view_at_with(words[1], words[2], |view| {
+                        let (_, tex_epoch) = self.entry_readable(list, u.kind, handle, words, view);
+                        any_tex |= tex_epoch || crate::descriptor::host::is_texture_view(view);
+                        fresh_now.epoch = list.epoch();
+                        fresh_buf_epoch = list.buffer_epoch();
+                        fresh_now.copies = crate::shadow::copies_changed();
+                    });
                 }
                 for k in selected {
                     if group.entry(k).is_some() {
                         continue;
                     }
                     let handle = table + u64::from(k) * 32;
-                    if let Some(view) = crate::descriptor::view(handle)
-                        && let Some(kind) = view_kind(&view)
-                    {
-                        readable(list, kind, &view);
+                    let words = read(handle);
+                    if words[0] != crate::descriptor::VIEW_TAG {
+                        continue;
                     }
+                    let _ = crate::descriptor::view_at_with(words[1], words[2], |view| {
+                        if let Some(kind) = view_kind(view) {
+                            let (_, tex_epoch) = self.entry_readable(list, kind, handle, words, view);
+                            any_tex |= tex_epoch || crate::descriptor::host::is_texture_view(view);
+                            fresh_now.epoch = list.epoch();
+                            fresh_buf_epoch = list.buffer_epoch();
+                            fresh_now.copies = crate::shadow::copies_changed();
+                        }
+                    });
                 }
                 let depth = TESTED_DEPTH.get().1;
                 TESTED_DEPTH.set((depth_before.0, depth_before.1 || depth));
                 if once && let Some(known) = self.fresh_tables.get_mut(&key) {
                     // (The epoch as it is now: what this changed itself it
                     // need not do again.)
-                    let epoch = list.epoch();
-                    if known.epoch != epoch {
+                    known.has_texture |= any_tex;
+                    let epoch = if known.has_texture { list.epoch() } else { list.buffer_epoch() };
+                    if known.epoch != epoch || known.copies != fresh_now.copies || known.moment != fresh_now.moment {
                         known.epoch = epoch;
+                        known.copies = fresh_now.copies;
+                        known.moment = fresh_now.moment;
                         known.ready.clear();
                     }
                     if known.ready.len() < 16 {
@@ -6745,7 +6794,6 @@ impl State {
                 made.push((slot, u32::MAX));
                 continue;
             };
-            self.fresh_tables.insert(key, FreshTable { first, epoch: 0, ready: Few::default(), part });
             if !from_slab {
                 self.dynamic.push((heap_ptr, first, n));
                 if holds && crate::descriptor::host::null_released() {
@@ -6767,54 +6815,124 @@ impl State {
             }
             // The whole range: a shader may index past the entries its
             // used-resource list names (descriptor arrays).
+            let depth_before = TESTED_DEPTH.get();
+            TESTED_DEPTH.set((depth_before.0, false));
+            let mut table_has_texture = false;
             let mut pending = crate::descriptor::host::PendingCopies::new();
             for k in 0..n {
                 let index = first + k;
-                // A view this list has made before: its descriptor copied,
-                // and nothing more if nothing changed in the list since.
+                let handle = table + u64::from(k) * 32;
+                let words = read(handle);
+                // Fast-path inline constant buffers directly without borrowing
+                // `LIST_VIEWS` or round-tripping through `view_at` twice.
+                if let Some((address, size)) = crate::descriptor::inline_constant(words) {
+                    fresh_constant(list, heap, host, index, address, size, holds.then_some(&mut self.held));
+                    continue;
+                }
+                if words[0] != crate::descriptor::VIEW_TAG {
+                    host.make_null(index);
+                    if group.entry(k).is_some() {
+                        once!(slot, "a table entry without a view");
+                    }
+                    continue;
+                }
+                // A view served directly from `MirrorCache` (buffers) or cached
+                // per recording in `ListViews` (textures).
                 if list_views
-                    && let Some(words) = crate::descriptor::record_at(table + u64::from(k) * 32)
-                    && let Some(listed) = host.make_listed(recording, words, index, holds.then_some(&mut self.held), &mut pending)
+                    && let Some(listed_slot) =
+                        host.make_listed(recording, words, index, holds.then_some(&mut self.held), &mut pending)
                 {
-                    listed_ready(list, host, group, &selected, title_first, table, recording, k, words, listed);
+                    table_has_texture |= self.listed_ready(
+                        list,
+                        host,
+                        group,
+                        &selected,
+                        title_first,
+                        table,
+                        recording,
+                        k,
+                        words,
+                        listed_slot,
+                        entry_quick,
+                        stores,
+                        &mut fresh_now,
+                        &mut fresh_buf_epoch,
+                        &mut pending,
+                    );
                     continue;
                 }
                 let used = group.entry(k);
-                match crate::descriptor::view(table + u64::from(k) * 32) {
-                    Some(View::Constant(address, size)) => {
-                        fresh_constant(list, heap, host, index, address, size, holds.then_some(&mut self.held));
+                let mut cbv_fallback = None;
+                let mut mirror_tex = None;
+                let found = crate::descriptor::view_at_with(words[1], words[2], |view| match *view {
+                    View::Constant(address, size) => {
+                        cbv_fallback = Some((address, size));
                     }
-                    Some(view) => {
-                        host.make_at(index, &view);
+                    _ => {
+                        host.make_at(index, view);
                         let kind = used.map(|u| u.kind).or_else(|| {
-                            selected.binary_search(&k).ok().and_then(|_| view_kind(&view))
+                            selected.binary_search(&k).ok().and_then(|_| view_kind(view))
                         });
                         if let Some(kind) = kind {
-                            readable(list, kind, &view);
+                            let (_, tex_epoch) = self.entry_readable(list, kind, handle, words, view);
+                            table_has_texture |= tex_epoch;
+                            fresh_now.epoch = list.epoch();
+                            fresh_buf_epoch = list.buffer_epoch();
+                            fresh_now.copies = crate::shadow::copies_changed();
                         }
-                        // The title's slot is a table's: out of the queue
-                        // of textures picked by index if the draw read it
-                        // (its texture is up to date now), and made in
-                        // place as the texture pass would have made it,
-                        // for a shader that picks it by index all the same.
-                        if let Some(title) = title_first
-                            && crate::descriptor::host::is_texture_view(&view)
-                        {
-                            host.texture_slot_tabled(title + k, kind.is_some());
-                            if kind.is_some() {
-                                host.mirror_after(list, title + k, table + u64::from(k) * 32);
+                        if crate::descriptor::host::is_texture_view(view) {
+                            table_has_texture = true;
+                            if let Some(title) = title_first {
+                                mirror_tex = Some((title + k, kind.is_some()));
                             }
                         }
                     }
-                    None => {
-                        host.make_null(index);
-                        if used.is_some() {
-                            once!(slot, "a table entry without a view");
-                        }
+                });
+                if let Some((address, size)) = cbv_fallback {
+                    fresh_constant(list, heap, host, index, address, size, holds.then_some(&mut self.held));
+                } else if let Some((title_slot, was_read)) = mirror_tex {
+                    // The title's slot is a table's: out of the queue of
+                    // textures picked by index if the draw read it (its
+                    // texture is up to date now), and made in place as the
+                    // texture pass would have made it, for a shader that
+                    // picks it by index all the same.
+                    host.texture_slot_tabled(title_slot, was_read);
+                    if was_read {
+                        // Flush buffered `MirrorCache` descriptor copies before
+                        // `mirror_after` can touch `MIRROR_CACHE`.
+                        pending.flush();
+                        host.mirror_after(list, title_slot, handle);
+                    }
+                } else if found.is_none() {
+                    host.make_null(index);
+                    if used.is_some() {
+                        once!(slot, "a table entry without a view");
                     }
                 }
             }
             pending.flush();
+            let depth = TESTED_DEPTH.get().1;
+            TESTED_DEPTH.set((depth_before.0, depth_before.1 || depth));
+            let seed_once = ready_once() && selected.is_empty() && !group.has_uav;
+            let (seed_epoch, seed_ready) = if seed_once {
+                let mut r = Few::default();
+                r.push((reader, depth));
+                (if table_has_texture { list.epoch() } else { list.buffer_epoch() }, r)
+            } else {
+                (0, Few::default())
+            };
+            self.fresh_tables.insert(
+                key,
+                FreshTable {
+                    first,
+                    part,
+                    epoch: seed_epoch,
+                    copies: fresh_now.copies,
+                    moment: fresh_now.moment,
+                    has_texture: table_has_texture,
+                    ready: seed_ready,
+                },
+            );
             made.push((slot, first * 32));
         }
         if let Some(t0) = fresh_t0 {
@@ -7749,11 +7867,13 @@ struct FreshTable {
     first: u32,
     /// The part of the list it was made in ([`State::part`]).
     part: u32,
-    /// The list's epoch ([`HostList::epoch`]) at which all its entries that
-    /// these readers (a stage's list of what it reads, whether it stores, the
-    /// tested depth target) read were brought up to date, and whether that read the
-    /// tested depth target.
+    /// The list's epoch ([`HostList::epoch`] if [`Self::has_texture`], else
+    /// [`HostList::buffer_epoch`]) at which all its entries that these readers
+    /// read were brought up to date, together with shadow `copies` and `moment`.
     epoch: u64,
+    copies: u64,
+    moment: u64,
+    has_texture: bool,
     ready: Few<((usize, usize, bool, usize), bool), 4>,
 }
 
@@ -8149,14 +8269,24 @@ fn fresh_constant(
     index: u32,
     address: u64,
     size: u32,
-    held: Option<&mut crate::descriptor::host::Held>,
+    mut held: Option<&mut crate::descriptor::host::Held>,
 ) {
     // Renderer port 5: title memory in place is the card's to read where it
     // is; nothing is copied.
     if crate::port_cbv::in_place_on() {
         // (The copy lent, `crate::shadow::find_with`.)
         let made = crate::shadow::find_with(address, u64::from(size), |shadow| {
-            shadow.in_place().then(|| host.constant_raw_at(index, &shadow.buffer, shadow.gpu(address), size))
+            shadow.in_place().then(|| {
+                host.constant_raw_at(
+                    index,
+                    &shadow.buffer,
+                    shadow.gpu(address),
+                    shadow.offset(address),
+                    shadow.width(),
+                    size,
+                    held.as_deref_mut(),
+                )
+            })
         });
         match made.flatten() {
             Some(true) => {
@@ -8167,68 +8297,128 @@ fn fresh_constant(
             None => crate::port_cbv::copied(true),
         }
     }
-    let Some((buffer, gpu, to)) = list.scratch_held(u64::from(size)) else {
+    let Some((buffer, gpu, offset, to)) = list.scratch_held_at(u64::from(size)) else {
         host.make_null(index);
         return;
     };
     let slot = (std::ptr::from_ref(heap) as usize, index);
     list.defer_constants(to, address as *const u8, size as usize, slot);
-    host.constant_at(index, &buffer, gpu, size, held);
+    host.constant_at_offset(index, &buffer, gpu, offset, size, held);
 }
 
-/// What the draw reads of slot `k` of a table made in dynamic slots, whose
-/// record `words` names a view this list keeps (`listed`,
-/// [`crate::descriptor::host::HostHeap::make_listed`]), brought up to date,
-/// and nothing more if nothing changed in the list since; and the title's
-/// slot of it a table's (`title_first`: the title's first slot of the table).
-#[allow(clippy::too_many_arguments)]
-fn listed_ready(
-    list: &HostList,
-    host: &crate::descriptor::host::HostHeap,
-    group: &TableGroup,
-    selected: &[u32],
-    title_first: Option<u32>,
-    table: u64,
-    recording: u64,
-    k: u32,
-    words: [u32; 3],
-    mut listed: crate::descriptor::host::Listed,
-) {
-    let kind = group
-        .entry(k)
-        .map(|u| u.kind)
-        .or_else(|| selected.binary_search(&k).ok().and(listed.kind));
-    let was = (listed.ready, listed.tabled);
-    if let Some(kind) = kind {
-        let tested = TESTED_DEPTH.get();
-        let listed_epoch = if listed.texture { list.epoch() } else { list.buffer_epoch() };
-        if kind == ResourceType::Srv && listed.ready.0 == listed_epoch && listed.ready.1 == tested.0 {
-            if listed.ready.2 {
-                TESTED_DEPTH.set((tested.0, true));
+impl State {
+    /// What the draw reads of slot `k` of a table made in dynamic slots, whose
+    /// record `words` names a view this list keeps (`listed`,
+    /// [`crate::descriptor::host::HostHeap::make_listed`]), brought up to date,
+    /// and nothing more if nothing changed in the list since; and the title's
+    /// slot of it a table's (`title_first`: the title's first slot of the table).
+    #[allow(clippy::too_many_arguments)]
+    fn listed_ready(
+        &mut self,
+        list: &HostList,
+        host: &crate::descriptor::host::HostHeap,
+        group: &TableGroup,
+        selected: &[u32],
+        title_first: Option<u32>,
+        table: u64,
+        recording: u64,
+        k: u32,
+        words: [u32; 3],
+        listed_slot: crate::descriptor::host::ListedSlot,
+        entry_quick: bool,
+        stores: bool,
+        now: &mut MemoStamp,
+        buf_epoch: &mut u64,
+        pending: &mut crate::descriptor::host::PendingCopies,
+    ) -> bool {
+        match listed_slot {
+            crate::descriptor::host::ListedSlot::Mirror(mirror_kind) => {
+                let kind = group
+                    .entry(k)
+                    .map(|u| u.kind)
+                    .or_else(|| selected.binary_search(&k).ok().and(mirror_kind));
+                if let Some(kind) = kind {
+                    let tested = TESTED_DEPTH.get();
+                    if entry_quick
+                        && self.entry_done_detail(*now, *buf_epoch, kind, words, stores, tested.0).is_some()
+                    {
+                        return false;
+                    }
+                    let handle = table + u64::from(k) * 32;
+                    let key = u64::from(words[2]) << 32 | u64::from(words[1]);
+                    let mut tex_epoch = false;
+                    let ran = crate::descriptor::host::mirror_cache_view_with(key, |view| {
+                        tex_epoch = self.entry_readable(list, kind, handle, words, view).1;
+                    });
+                    if ran.is_none() {
+                        let _ = crate::descriptor::view_at_with(words[1], words[2], |view| {
+                            tex_epoch = self.entry_readable(list, kind, handle, words, view).1;
+                        });
+                    }
+                    now.epoch = list.epoch();
+                    *buf_epoch = list.buffer_epoch();
+                    now.copies = crate::shadow::copies_changed();
+                    return tex_epoch;
+                }
+                false
             }
-        } else if let Some(view) = crate::descriptor::host::listed_view(recording, words) {
-            TESTED_DEPTH.set((tested.0, false));
-            let tex_epoch = readable(list, kind, &view);
-            let depth = TESTED_DEPTH.get().1;
-            TESTED_DEPTH.set((tested.0, tested.1 || depth));
-            if kind == ResourceType::Srv {
-                let epoch = if listed.texture || tex_epoch { list.epoch() } else { list.buffer_epoch() };
-                listed.ready = (epoch, tested.0, depth);
+            crate::descriptor::host::ListedSlot::List(mut listed) => {
+                let kind = group
+                    .entry(k)
+                    .map(|u| u.kind)
+                    .or_else(|| selected.binary_search(&k).ok().and(listed.kind));
+                let was = (listed.ready, listed.tabled);
+                let mut is_tex = listed.texture;
+                if let Some(kind) = kind {
+                    let tested = TESTED_DEPTH.get();
+                    let listed_epoch = if listed.texture { list.epoch() } else { list.buffer_epoch() };
+                    if kind == ResourceType::Srv && listed.ready.0 == listed_epoch && listed.ready.1 == tested.0 {
+                        if listed.ready.2 {
+                            TESTED_DEPTH.set((tested.0, true));
+                        }
+                    } else if entry_quick
+                        && let Some((texture, depth)) =
+                            self.entry_done_detail(*now, *buf_epoch, kind, words, stores, tested.0)
+                    {
+                        is_tex |= texture;
+                        if kind == ResourceType::Srv {
+                            let epoch = if listed.texture || texture { list.epoch() } else { list.buffer_epoch() };
+                            listed.ready = (epoch, tested.0, depth);
+                        }
+                    } else {
+                        let handle = table + u64::from(k) * 32;
+                        let _ = crate::descriptor::host::listed_view_with(recording, words, |view| {
+                            let (depth, tex_epoch) = self.entry_readable(list, kind, handle, words, view);
+                            is_tex |= tex_epoch;
+                            now.epoch = list.epoch();
+                            *buf_epoch = list.buffer_epoch();
+                            now.copies = crate::shadow::copies_changed();
+                            if kind == ResourceType::Srv {
+                                let epoch = if listed.texture || tex_epoch { list.epoch() } else { list.buffer_epoch() };
+                                listed.ready = (epoch, tested.0, depth);
+                            }
+                        });
+                    }
+                }
+                if let Some(title) = title_first
+                    && listed.texture
+                    && listed.tabled != Some((title + k, kind.is_some()))
+                {
+                    listed.tabled = Some((title + k, kind.is_some()));
+                    host.texture_slot_tabled(title + k, kind.is_some());
+                    if kind.is_some() {
+                        // Flush buffered `MirrorCache` descriptor copies before
+                        // `mirror_after` can touch `MIRROR_CACHE`.
+                        pending.flush();
+                        host.mirror_after(list, title + k, table + u64::from(k) * 32);
+                    }
+                }
+                if was != (listed.ready, listed.tabled) {
+                    crate::descriptor::host::note_listed(recording, words, listed);
+                }
+                is_tex
             }
         }
-    }
-    if let Some(title) = title_first
-        && listed.texture
-        && listed.tabled != Some((title + k, kind.is_some()))
-    {
-        listed.tabled = Some((title + k, kind.is_some()));
-        host.texture_slot_tabled(title + k, kind.is_some());
-        if kind.is_some() {
-            host.mirror_after(list, title + k, table + u64::from(k) * 32);
-        }
-    }
-    if was != (listed.ready, listed.tabled) {
-        crate::descriptor::host::note_listed(recording, words, listed);
     }
 }
 
