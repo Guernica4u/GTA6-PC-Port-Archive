@@ -503,6 +503,11 @@ fn build() -> [u8; 32] {
         // default cache keys stay unchanged while `=0` never collides.
         if !victory_shader::emit::lds_bounds_on() {
             bytes.extend_from_slice(b"VICTORY_LDS_BOUNDS=0");
+            // Masked-off reads at dword 0 where bounds checking is off
+            // (`VICTORY_GUARD_IDLE_LDS_READS=1`): a translation of its own.
+            if victory_shader::emit::guard_idle_lds_reads() {
+                bytes.extend_from_slice(b"VICTORY_GUARD_IDLE_LDS_READS=1");
+            }
         }
         // Hardware ray tracing (`VICTORY_HW_RT=1`, `VICTORY_HW_RT_LIFT=0`),
         // only when enabled so existing default caches keep their key.

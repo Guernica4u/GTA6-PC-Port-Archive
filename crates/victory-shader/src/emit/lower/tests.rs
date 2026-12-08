@@ -961,3 +961,63 @@ fn first_thread_constant_lds_init_lowers_and_validates() {
         v.validate(&mut s.dxil).expect("first_thread_init DXIL validates");
     }
 }
+
+/// Masked-off lanes' LDS reads with full bounds checking off: the load still
+/// runs (the destination is kept), but takes shared-memory dword 0 instead of
+/// an address of the lane's own. Only the `VICTORY_GUARD_IDLE_LDS_READS=1`
+/// form with `VICTORY_LDS_BOUNDS=0` emits the extra select; the default
+/// bounds-clamped path and the switch off keep the old read. (VIctory-xmem
+/// #780, from larp #637.)
+#[test]
+fn masked_off_lds_reads_take_dword_zero_when_bounds_are_off() {
+    let words = [
+        0xBE85_0380, // s_mov_b32 s5, 0
+        0xF408_0202, // s_load_dwordx4 s[8:11], s[4:5], 0 (the UAV's descriptor)
+        0xFA00_0000,
+        0x7DA4_0080, // v_cmpx_eq_u32 exec, 0, v0: only lane 0 runs the read
+        0x7E02_0280, // v_mov_b32 v1, 0
+        0xD8D8_0000, // ds_read_b32 v0, v1
+        0x0000_0001,
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0xE070_0000, // buffer_store_dword v0, off, s[8:11], 0
+        0x8002_0000,
+        S_ENDPGM,
+    ];
+    let constants = RootParam {
+        sgprs: 4,
+        ..root(RootType::Constants, 0, 0)
+    };
+    let buffer = UsedResource {
+        kind: ResourceType::Uav,
+        root: RootType::Table,
+        table_offset_dwords: 0,
+        lower_bound: 0,
+        stride: 0,
+        dwords: 4,
+        user_data: 4,
+        slot: 1,
+    };
+    let lower = || {
+        lower_with(
+            &words,
+            vec![constants, root(RootType::Table, 4, 1)],
+            vec![buffer],
+        )
+    };
+    let was_bounds = super::TEST_LDS_BOUNDS.replace(Some(false));
+    let was_guard = super::TEST_GUARD_IDLE_LDS.replace(Some(true));
+    // Bounds off, switch on: the one masked read is indexed to dword 0.
+    let guarded = lower().expect("masked LDS read lowers").idle_lds_guards;
+    // Bounds off, switch off: the read's own address, as before.
+    super::TEST_GUARD_IDLE_LDS.set(Some(false));
+    let plain = lower().expect("masked LDS read lowers").idle_lds_guards;
+    // Bounds on: the full bounds path already clamps the index.
+    super::TEST_LDS_BOUNDS.set(Some(true));
+    super::TEST_GUARD_IDLE_LDS.set(Some(true));
+    let bounded = lower().expect("masked LDS read lowers").idle_lds_guards;
+    super::TEST_LDS_BOUNDS.set(was_bounds);
+    super::TEST_GUARD_IDLE_LDS.set(was_guard);
+    assert_eq!(guarded, 1, "one masked-off read takes dword 0");
+    assert_eq!(plain, 0, "the switch off leaves the read alone");
+    assert_eq!(bounded, 0, "bounds checking already clamps the read");
+}

@@ -48,7 +48,9 @@ mod settings;
 mod wave_plan;
 
 pub use hdr::hdr_clamp_on;
-pub use lds_gs::lds_bounds_on;
+pub use lds_gs::{guard_idle_lds_reads, lds_bounds_on};
+#[cfg(test)]
+pub(crate) use lds_gs::{TEST_GUARD_IDLE_LDS, TEST_LDS_BOUNDS};
 pub use scrub::nan_scrub_key;
 pub use settings::{
     PixelMask, bvh_va_cache_on, heap_first_lane, host_amd, host_hw_bvh_active, host_hw_bvh_opcode,
@@ -127,6 +129,10 @@ pub(crate) struct Lowered {
     /// Legacy products that test a factor on zero.
     #[cfg(test)]
     pub zero_tests: u32,
+    /// Masked-off LDS reads that take dword 0
+    /// ([`guard_idle_lds_reads`]).
+    #[cfg(test)]
+    pub idle_lds_guards: u32,
     /// Whether the program uses wave operations.
     #[cfg(test)]
     pub wave_ops: bool,
@@ -2199,6 +2205,8 @@ impl<'a> Lower<'a> {
             nonuniform_handles: self.s.nonuniform_handles,
             #[cfg(test)]
             zero_tests: self.s.zero_tests,
+            #[cfg(test)]
+            idle_lds_guards: self.s.idle_lds_guards,
             #[cfg(test)]
             wave_ops: self.s.flags & flags::WAVE_OPS != 0,
             #[cfg(test)]

@@ -375,6 +375,9 @@ pub(crate) struct Shader {
     pub nonuniform_handles: u32,
     /// Legacy products (`v_mul_legacy_f32`...) that test a factor on zero.
     pub zero_tests: u32,
+    /// Masked-off LDS reads that take dword 0 instead of an address of their
+    /// own ([`crate::emit::lower::guard_idle_lds_reads`]).
+    pub idle_lds_guards: u32,
     /// A compute shader with this thread-group size.
     pub threads: Option<[u32; 3]>,
     /// The wave size a compute shader requires (`WaveSize`).
@@ -452,6 +455,7 @@ impl Shader {
             flags: 0,
             nonuniform_handles: 0,
             zero_tests: 0,
+            idle_lds_guards: 0,
             threads: None,
             wave_size: None,
             lds_dwords: 0,

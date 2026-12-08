@@ -10,8 +10,47 @@ fn lds_bounds_value(value: Option<&str>) -> bool {
 }
 
 pub fn lds_bounds_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_LDS_BOUNDS.get() {
+        return on;
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| lds_bounds_value(std::env::var("VICTORY_LDS_BOUNDS").ok().as_deref()))
+}
+
+/// Whether masked-off lanes' LDS reads go to a safe shared-memory dword when
+/// full bounds checking is off (`VICTORY_GUARD_IDLE_LDS_READS=1`): a lane
+/// that does not run at the instruction keeps its destination, but its load
+/// reads dword 0 of the program's shared memory instead of an address of its
+/// own that the console would take as outside the memory. Has an effect only
+/// with `VICTORY_LDS_BOUNDS=0`; full bounds checking already clamps every
+/// read. Off by default; the shader cache keys on it.
+///
+/// Adapted from larp #637 (VIctory-xmem #780).
+fn guard_idle_lds_value(bounds_on: bool, value: Option<&str>) -> bool {
+    !bounds_on && value.is_some_and(|v| v.trim() == "1")
+}
+
+pub fn guard_idle_lds_reads() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_GUARD_IDLE_LDS.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        guard_idle_lds_value(
+            lds_bounds_on(),
+            std::env::var("VICTORY_GUARD_IDLE_LDS_READS").ok().as_deref(),
+        )
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`lds_bounds_on`], for its thread only.
+    pub(crate) static TEST_LDS_BOUNDS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// A test's choice for [`guard_idle_lds_reads`], for its thread only.
+    pub(crate) static TEST_GUARD_IDLE_LDS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// `VICTORY_LDS_INIT=0` turns the thread-0 constant-LDS setup fix off (for bisecting a
@@ -454,6 +493,15 @@ impl<'a> Lower<'a> {
         // `VICTORY_LDS_BOUNDS`). A place outside is given as the last dword
         // inside: reads of it are replaced by 0, writes left out.
         let limit = if lds_bounds_on() { self.s.title_lds_dwords } else { 0 };
+        // (Masked-off lanes' reads, when full bounds checking is off: the
+        // load has to run for their destination's sake, but it reads LDS
+        // dword 0 rather than an address of theirs, which the console takes
+        // as outside the memory.)
+        let idle_guard = if name.starts_with("ds_read") && guard_idle_lds_reads() {
+            guard
+        } else {
+            None
+        };
         let dword_index = |l: &mut Self, bytes: u32| -> (V, Option<V>) {
             let cur = l.cur;
             let o = l.s.m.i32(bytes);
@@ -474,6 +522,10 @@ impl<'a> Lower<'a> {
             if let Some(in_bounds) = inside {
                 let last = l.s.m.i32(limit - 1);
                 index = l.s.m.select(cur, in_bounds, index, last);
+            } else if let Some(active) = idle_guard {
+                let zero = l.s.m.i32(0);
+                index = l.s.m.select(cur, active, index, zero);
+                l.s.idle_lds_guards += 1;
             }
             (l.s.m.element(cur, lds, index), inside)
         };
@@ -907,7 +959,7 @@ impl<'a> Lower<'a> {
 
 #[cfg(test)]
 mod bounds_tests {
-    use super::lds_bounds_value;
+    use super::{guard_idle_lds_value, lds_bounds_value};
 
     #[test]
     fn bounds_are_on_unless_told_otherwise() {
@@ -916,6 +968,18 @@ mod bounds_tests {
         assert!(lds_bounds_value(Some(" yes ")));
         assert!(!lds_bounds_value(Some("0")));
         assert!(!lds_bounds_value(Some(" 0 ")));
+    }
+
+    #[test]
+    fn idle_reads_are_guarded_only_with_bounds_off_and_the_switch_on() {
+        // (the switch alone does nothing while every address is taken as
+        // inside: full bounds checking already clamps the load's index)
+        assert!(!guard_idle_lds_value(true, Some("1")));
+        assert!(!guard_idle_lds_value(false, None));
+        assert!(!guard_idle_lds_value(false, Some("0")));
+        assert!(!guard_idle_lds_value(false, Some(" yes ")));
+        assert!(guard_idle_lds_value(false, Some("1")));
+        assert!(guard_idle_lds_value(false, Some(" 1 ")));
     }
 }
 
