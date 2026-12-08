@@ -597,6 +597,15 @@ extern "system" fn window_proc(
     if message == wm::WM_INPUT {
         super::gameinput::raw_mouse_input(lparam);
     }
+    // Controller-gesture cursor hiding (#3562): the pad poll posted a
+    // REFRESH; the window thread checks the pointer and hides its stationary
+    // cursor, and a real move hands it back. A handled WM_SETCURSOR must
+    // answer TRUE so a child window's default processing (or the title's)
+    // cannot put its class cursor back over ours.
+    #[cfg(windows)]
+    if super::gameinput::pad_cursor::handle(hwnd, message, wparam, lparam) {
+        return isize::from(message == wm::WM_SETCURSOR);
+    }
     // A CJK input method may re-attach itself whenever the window is focused;
     // detach it again (a no-op unless `VICTORY_IME_DETACH=0`).
     if message == wm::WM_SETFOCUS {
@@ -642,8 +651,9 @@ extern "system" fn window_proc(
         return 0;
     }
     // Moving the mouse (>= 4 px from the last position, so synthetic focus
-    // WM_MOUSEMOVE messages are ignored) or clicking restores the cursor after
-    // controller input auto-hid it.
+    // WM_MOUSEMOVE messages are ignored) or clicking switches the prompts to
+    // the keyboard and mouse. The Windows pointer after a controller gesture
+    // is handed back by `gameinput::pad_cursor` on this thread.
     if matches!(
         message,
         wm::WM_MOUSEMOVE
@@ -675,18 +685,13 @@ extern "system" fn window_proc(
         } else {
             true
         };
-        if moved && super::gameinput::note_mouse_activity() {
-            let set_lparam = (wm::HTCLIENT as isize) | ((wm::WM_MOUSEMOVE as isize) << 16);
-            // SAFETY: asynchronous post to our own window on its UI thread.
-            unsafe {
-                let _ = wm::PostMessageW(hwnd, wm::WM_SETCURSOR, hwnd as usize, set_lparam);
-            }
+        if moved {
+            super::gameinput::note_mouse_move();
         }
     }
     // Auto-hide the Windows cursor inside the game window's client area while
-    // GTA mouse-look lock (`~` / `F2`), Free-Cam mouse aim, physical
-    // controller usage or the menu's "Hide cursor" is active, and restore it
-    // immediately when released.
+    // GTA mouse-look lock (`~` / `F2`), Free-Cam mouse aim or the menu's
+    // "Hide cursor" is active, and restore it immediately when released.
     if message == wm::WM_SETCURSOR && (lparam as u32 & 0xFFFF) == wm::HTCLIENT {
         static CURSOR_HIDDEN: AtomicBool = AtomicBool::new(false);
         if (super::gameinput::cursor_locked() || victory_gpu::overlay::hide_cursor())

@@ -106,11 +106,46 @@ const FALLBACK_BUTTONS: [(u8, u32); 14] = [
 #[cfg(windows)]
 static CURSOR_LOCKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Whether the cursor is auto-hidden because a physical controller is actively
-/// being used; cleared on real mouse movement or clicks via [`note_mouse_activity`].
 #[cfg(windows)]
-static GAMEPAD_CURSOR_HIDDEN: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+pub(crate) mod pad_cursor;
+
+/// How long a physical pad's input burst keeps its priority (upstream's
+/// `PadActivity` window): a held control's renewed samples do not count as new
+/// gestures, so the pointer is hidden once per burst, not every poll.
+const PAD_PRIORITY_US: u64 = 300_000;
+
+/// When each pad slot last showed input (µs since [`START`]; 0: none yet).
+///
+/// A physical pad's input is read every 8 ms poll; only the *start* of a
+/// burst is a new gesture (see [`pad_cursor`]): the pointer is hidden once,
+/// and a control held for seconds does not keep re-hiding it after the mouse
+/// took it back. The priority window tells a held control from a fresh press.
+#[cfg_attr(not(windows), allow(dead_code))]
+struct PadActivity([std::sync::atomic::AtomicU64; PADS]);
+
+impl PadActivity {
+    const fn new() -> Self {
+        Self([const { std::sync::atomic::AtomicU64::new(0) }; PADS])
+    }
+
+    /// True at the start of a physical input burst on `slot` (once per burst
+    /// until its priority expires), with the priority renewed meanwhile.
+    fn observe(&self, slot: usize, pad: &PadState, now: u64) -> bool {
+        if !pad_has_activity(pad) {
+            return false;
+        }
+        let previous = self.0[slot].load(Ordering::Relaxed);
+        self.0[slot].store(now.saturating_add(PAD_PRIORITY_US), Ordering::Relaxed);
+        previous <= now
+    }
+
+    /// The slot's pad is gone: its next burst is a new one.
+    fn gone(&self, slot: usize) {
+        self.0[slot].store(0, Ordering::Relaxed);
+    }
+}
+
+static PAD_ACTIVITY: PadActivity = PadActivity::new();
 
 /// Whether a physical controller reading has intentional user input (above a
 /// small deadzone so idle stick drift does not hide the cursor while using KBM).
@@ -131,15 +166,14 @@ fn note_device(device: victory_core::pad::ActiveDevice) {
     }
 }
 
-/// Clears controller-driven cursor hiding when the user moves or clicks the
-/// mouse inside the game window. Returns `true` if the cursor was hidden for
-/// controller input and should be restored immediately.
+/// The user moved or clicked the mouse inside the game window: prompts switch
+/// to the keyboard and mouse. The pointer itself is handed back by the window
+/// thread's [`pad_cursor`] state machine, which watches the same movement.
 #[cfg(windows)]
-pub(crate) fn note_mouse_activity() -> bool {
+pub(crate) fn note_mouse_move() {
     if !overlay_captured() {
         note_device(victory_core::pad::ActiveDevice::KeyboardMouse);
     }
-    GAMEPAD_CURSOR_HIDDEN.swap(false, Ordering::AcqRel)
 }
 
 /// Whether `vk` is a gameplay key (excluding overlay / function hotkeys like
@@ -151,15 +185,15 @@ fn is_gameplay_key(vk: u8) -> bool {
     !(0x70..=0x7B).contains(&vk) && !matches!(vk, 0x13 | 0x14 | 0x2C | 0x90 | 0x91)
 }
 
-/// Returns true while GTA mouse-look lock (`~` / `F2`), Free-Cam flight mouse
-/// aim, or active physical controller input should hide the cursor inside the
-/// client area. Always false while the overlay menu is open so the cursor stays visible.
+/// Returns true while GTA mouse-look lock (`~` / `F2`) or Free-Cam flight
+/// mouse aim should hide the cursor inside the client area. Always false while
+/// the overlay menu is open so the cursor stays visible. A physical
+/// controller's gesture hides the stationary cursor through
+/// [`pad_cursor`] instead.
 #[cfg(windows)]
 pub(crate) fn cursor_locked() -> bool {
     !victory_gpu::overlay::feed::menu_open()
-        && (CURSOR_LOCKED.load(Ordering::Relaxed)
-            || GAMEPAD_CURSOR_HIDDEN.load(Ordering::Relaxed)
-            || victory_gpu::overlay::feed::freecam_enabled())
+        && (CURSOR_LOCKED.load(Ordering::Relaxed) || victory_gpu::overlay::feed::freecam_enabled())
 }
 
 /// Whether the overlay's menu or the in-world phone YouTube app has input:
@@ -1876,7 +1910,11 @@ mod host {
                     (pad, victory_core::pad::ActiveDevice::Xbox)
                 }
                 None => {
-                    let (pad, is_sony) = self.hid(slot)?;
+                    let Some((pad, is_sony)) = self.hid(slot) else {
+                        // The slot's pad is gone: its next burst is a new one.
+                        PAD_ACTIVITY.gone(slot);
+                        return None;
+                    };
                     let kind = if is_sony {
                         victory_core::pad::ActiveDevice::PlayStation
                     } else {
@@ -1885,19 +1923,25 @@ mod host {
                     (pad, kind)
                 }
             };
+            // Every physical pad sample reaches this, before any keyboard
+            // mapping, and both the native HID and packet backends go through
+            // it. Only the start of a burst is a new gesture (the pointer is
+            // hidden once per burst); prompts note the device on any activity.
+            let burst = PAD_ACTIVITY.observe(slot, &pad, now());
             if pad_has_activity(&pad)
                 && !victory_gpu::overlay::feed::menu_open()
                 && !victory_gpu::phone_screen::is_capturing_input()
             {
                 note_device(device_kind);
-                if let Some(hwnd) = foreground_window()
-                    && !GAMEPAD_CURSOR_HIDDEN.swap(true, Ordering::AcqRel)
+                // Auto mode, the KB+M layer on and the game in front: the
+                // stationary Windows pointer is hidden over the client until
+                // the mouse moves (see `pad_cursor`). #3562.
+                #[cfg(windows)]
+                if burst
+                    && gta_kbm()
+                    && let Some(hwnd) = foreground_window()
                 {
-                    let lparam = (HTCLIENT as isize) | ((WM_MOUSEMOVE as isize) << 16);
-                    // SAFETY: asynchronous post to our own process's foreground window.
-                    unsafe {
-                        let _ = PostMessageW(hwnd, WM_SETCURSOR, hwnd as usize, lparam);
-                    }
+                    super::pad_cursor::queue(hwnd as usize);
                 }
             }
             // The scripted keys (`VICTORY_KEYS`) also press the first
@@ -2872,14 +2916,48 @@ mod tests {
             right_trigger: 0.20,
             ..Default::default()
         }));
+    }
 
-        #[cfg(windows)]
-        {
-            GAMEPAD_CURSOR_HIDDEN.store(true, Ordering::Release);
-            assert!(cursor_locked());
-            assert!(note_mouse_activity());
-            assert!(!note_mouse_activity());
-            assert!(!GAMEPAD_CURSOR_HIDDEN.load(Ordering::Acquire));
-        }
+    #[test]
+    fn only_the_start_of_a_controller_burst_is_a_new_cursor_gesture() {
+        // #3562: a held control renews its priority every poll but is one
+        // gesture; a fresh press after the burst expires (or after the pad
+        // was gone) is a new one.
+        let activity = PadActivity::new();
+        let pressed = PadState {
+            buttons: A,
+            ..Default::default()
+        };
+        assert!(
+            !activity.observe(0, &PadState { left_x: 0.1, ..Default::default() }, 10),
+            "drift is not a gesture"
+        );
+        assert!(activity.observe(0, &pressed, 100), "the first press is");
+        assert!(!activity.observe(0, &pressed, 101), "a held control is not a new one");
+        // Polling a held, unchanged packet renews the priority, so it stays
+        // one burst while held.
+        assert!(!activity.observe(0, &pressed, 290_100));
+        // Another slot's burst is its own gesture.
+        assert!(activity.observe(1, &pressed, 300_000));
+        // A pad that left and came back starts a new burst.
+        activity.gone(0);
+        assert!(activity.observe(0, &pressed, 599_999));
+        // A release is not a gesture, and after the priority expires the next
+        // press is a new one.
+        assert!(!activity.observe(0, &PadState::default(), 599_999));
+        assert!(activity.observe(0, &pressed, 900_299));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_mouse_look_lock_is_what_locks_the_cursor() {
+        // #3562 moved controller-gesture hiding out of this switch: it is the
+        // pad_cursor state machine's now, so the mouse-look lock is the only
+        // thing this answers (besides Free-Cam and the overlay's own hide).
+        CURSOR_LOCKED.store(false, Ordering::Release);
+        assert!(!cursor_locked());
+        CURSOR_LOCKED.store(true, Ordering::Release);
+        assert!(cursor_locked());
+        CURSOR_LOCKED.store(false, Ordering::Release);
     }
 }
