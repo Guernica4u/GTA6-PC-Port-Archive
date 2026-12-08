@@ -124,6 +124,64 @@ fn pad_has_activity(pad: &PadState) -> bool {
         || pad.right_y.abs() > 0.25
 }
 
+/// Whether an axis reading is a real push this sample: above the deadzone and
+/// either newly above it or moved by at least this much since the last sample.
+/// A resting stick's drift, a release back to zero and a held control's
+/// unchanged packet are not.
+#[cfg(windows)]
+fn axis_activity(before: f32, now: f32, deadzone: f32) -> bool {
+    now.is_finite()
+        && before.is_finite()
+        && now.abs() > deadzone
+        && (before.abs() <= deadzone || (now - before).abs() >= 0.04)
+}
+
+/// Whether the pad reading changed in a way that is the player's own input this
+/// sample: a newly pressed button, a trigger or stick pushed past its deadzone
+/// or moved on. Held controls, drift and releases are not new activity, so
+/// prompts stay with the device the player is actually using (#658).
+#[cfg(windows)]
+fn pad_activity(before: &PadState, now: &PadState) -> bool {
+    now.buttons & !before.buttons != 0
+        || axis_activity(before.left_trigger, now.left_trigger, 0.15)
+        || axis_activity(before.right_trigger, now.right_trigger, 0.15)
+        || [
+            (before.left_x, now.left_x),
+            (before.left_y, now.left_y),
+            (before.right_x, now.right_x),
+            (before.right_y, now.right_y),
+        ]
+        .into_iter()
+        .any(|(before, now)| axis_activity(before, now, 0.25))
+}
+
+/// The keyboard's keys held at the last poll: prompts switch to the keyboard
+/// and mouse on a *new* press, not while a key stays held, so a held key cannot
+/// keep re-taking the prompts from a pad the player picked up (#658).
+#[cfg(windows)]
+static KEY_WAS_HELD: Mutex<[bool; 256]> = Mutex::new([false; 256]);
+
+/// Whether `held` holds a gameplay key that was not held at the last poll; the
+/// new held set is remembered. A key released and pressed again counts again.
+#[cfg(windows)]
+fn new_key_press(held: &[u8]) -> bool {
+    let mut was = KEY_WAS_HELD.lock().unwrap_or_else(|e| e.into_inner());
+    let mut current = [false; 256];
+    let mut pressed = false;
+    for &vk in held {
+        if !is_gameplay_key(vk) {
+            continue;
+        }
+        let at = usize::from(vk);
+        current[at] = true;
+        if !was[at] {
+            pressed = true;
+        }
+    }
+    *was = current;
+    pressed
+}
+
 #[cfg(windows)]
 fn note_device(device: victory_core::pad::ActiveDevice) {
     if victory_core::pad::note_input_device(device) {
@@ -1743,6 +1801,9 @@ mod host {
         mouse_last_poll: Option<Instant>,
         mouse_look: MouseLook,
         mouse_buttons: MouseButtons,
+        /// The last sample of each host pad, for telling a new press from a
+        /// held control (`pad_activity`, #658).
+        pad_before: [PadState; PADS],
     }
 
     impl Drop for Host {
@@ -1876,7 +1937,11 @@ mod host {
                     (pad, victory_core::pad::ActiveDevice::Xbox)
                 }
                 None => {
-                    let (pad, is_sony) = self.hid(slot)?;
+                    let Some((pad, is_sony)) = self.hid(slot) else {
+                        // The slot's pad is gone: its next sample is a new one.
+                        self.pad_before[slot] = PadState::default();
+                        return None;
+                    };
                     let kind = if is_sony {
                         victory_core::pad::ActiveDevice::PlayStation
                     } else {
@@ -1885,11 +1950,19 @@ mod host {
                     (pad, kind)
                 }
             };
+            // Only a *new* push switches the prompts (#658): a held control's
+            // renewed packets, a resting stick's drift and a release are not
+            // the player picking the pad up, so a key or mouse that is still
+            // in use keeps the prompts.
+            let switching = pad_activity(&self.pad_before[slot], &pad);
+            self.pad_before[slot] = pad;
             if pad_has_activity(&pad)
                 && !victory_gpu::overlay::feed::menu_open()
                 && !victory_gpu::phone_screen::is_capturing_input()
             {
-                note_device(device_kind);
+                if switching {
+                    note_device(device_kind);
+                }
                 if let Some(hwnd) = foreground_window()
                     && !GAMEPAD_CURSOR_HIDDEN.swap(true, Ordering::AcqRel)
                 {
@@ -1928,7 +2001,7 @@ mod host {
                     // SAFETY: plain queries.
                     .filter(|&vk| unsafe { GetAsyncKeyState(i32::from(vk)) } < 0)
                     .collect();
-                if !overlay_captured() && held.iter().any(|&vk| is_gameplay_key(vk)) {
+                if !overlay_captured() && new_key_press(&held) {
                     note_device(victory_core::pad::ActiveDevice::KeyboardMouse);
                 }
                 down.extend(held);
@@ -2881,5 +2954,65 @@ mod tests {
             assert!(!note_mouse_activity());
             assert!(!GAMEPAD_CURSOR_HIDDEN.load(Ordering::Acquire));
         }
+    }
+
+    // The prompt-input detection of upstream #658: only a new push or a new
+    // key press is the player picking a device up.
+    #[cfg(windows)]
+    #[test]
+    fn drift_release_and_held_controls_do_not_take_prompts_back() {
+        let idle = PadState::default();
+        let drift = PadState {
+            left_x: 0.2,
+            right_y: -0.2,
+            left_trigger: 0.1,
+            ..idle
+        };
+        assert!(!pad_activity(&idle, &drift), "resting drift is not the player");
+        let held = PadState {
+            buttons: A,
+            left_x: 0.8,
+            ..idle
+        };
+        assert!(pad_activity(&idle, &held), "a fresh press is");
+        assert!(!pad_activity(&held, &held), "a held control's renewed packet is not");
+        assert!(!pad_activity(&held, &idle), "a release is not");
+        assert!(
+            !pad_activity(&held, &PadState { left_x: 0.81, ..held }),
+            "a held stick's unchanged reading is not"
+        );
+        assert!(
+            pad_activity(&held, &PadState { left_x: -0.8, ..held }),
+            "a real move is"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn triggers_buttons_and_nonfinite_axes() {
+        let idle = PadState::default();
+        assert!(pad_activity(&idle, &PadState { right_trigger: 0.4, ..idle }));
+        assert!(pad_activity(&idle, &PadState { buttons: 1, ..idle }));
+        assert!(
+            !pad_activity(&idle, &PadState { right_x: f32::NAN, ..idle }),
+            "an unreadable axis is not input"
+        );
+        assert!(!pad_activity(&idle, &PadState { left_y: f32::INFINITY, ..idle }));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn prompts_switch_on_a_new_key_press_not_while_a_key_is_held() {
+        // The latch is process-wide, so this test drives it through one
+        // sequence (no other test in the crate uses it).
+        assert!(new_key_press(&[b'W']), "a fresh key press switches the prompts");
+        assert!(!new_key_press(&[b'W']), "holding it does not");
+        assert!(new_key_press(&[b'W', b'A']), "a second key does");
+        assert!(!new_key_press(&[b'W', b'A']));
+        assert!(!new_key_press(&[]), "a release is not a press");
+        assert!(new_key_press(&[b'W']), "pressed again after a release");
+        // Hotkeys and lock keys never switch the prompts (F1, CapsLock).
+        assert!(!new_key_press(&[b'W', 0x70, 0x14]));
+        assert!(!new_key_press(&[0x70, 0x14]));
     }
 }
