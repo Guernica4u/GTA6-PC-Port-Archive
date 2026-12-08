@@ -1,4 +1,4 @@
-﻿//! Refresh batching, memory copy helpers, and pooled read-back buffers.
+//! Refresh batching, memory copy helpers, and pooled read-back buffers.
 
 use super::*;
 
@@ -1625,6 +1625,17 @@ impl Host {
     #[track_caller]
     pub(crate) fn read_back_buffer(&self, size: u64) -> Option<ID3D12Resource> {
         let caller = std::panic::Location::caller();
+        // A piece of one of our read-back heaps, when it fits one
+        // (`crate::upheap`): a copy fills every byte read of it, so a placed
+        // piece needs no zeroing.
+        if crate::upheap::on()
+            && let Some(buffer) = crate::upheap::read_back_buffer(&self.device, size)
+        {
+            crate::ledger::note(&buffer, crate::ledger::slot_at("read-back buffers", caller, false), crate::ledger::buffer_bytes(size), || {
+                format!("a placed read-back buffer of {} MB", size >> 20)
+            });
+            return Some(buffer);
+        }
         let heap = D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_READBACK,
             ..Default::default()
@@ -1675,6 +1686,18 @@ impl Host {
         let caller = std::panic::Location::caller();
         MADE[0].fetch_add(1, Ordering::Relaxed);
         MADE[1].fetch_add(size, Ordering::Relaxed);
+        // A piece of a heap of ours that stays, when it fits one
+        // (`crate::upheap`, ported from larp #3571): making it maps nothing,
+        // and letting it go gives the piece back instead of freeing a heap
+        // during streaming.
+        if crate::upheap::on()
+            && let Some((buffer, data)) = crate::upheap::upload_buffer(&self.device, size)
+        {
+            crate::ledger::note(&buffer, crate::ledger::slot_at("upload buffers", caller, false), crate::ledger::buffer_bytes(size), || {
+                format!("a placed upload buffer of {} MB", size >> 20)
+            });
+            return Some((buffer, data));
+        }
         let heap = D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_UPLOAD,
             ..Default::default()

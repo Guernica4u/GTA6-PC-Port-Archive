@@ -717,9 +717,14 @@ fn sweep() {
     #[cfg(feature = "diagnostics")]
     crate::book::check();
     crate::residency::refresh();
+    // Extra upload/read-back heaps held empty past their grace period go here
+    // (`crate::upheap`): once a second, so an idle system reclaims them even
+    // when no buffer is given back.
+    crate::upheap::trim_idle();
     if crate::residency::pressured() {
         trim_spare_chunks();
         crate::shadow::trim_mapped_card_pool();
+        crate::upheap::trim_pressure();
     }
     // Under the commit floor (`crate::commit`): the spare things this module
     // keeps go too. (The windows, staging buffers and host textures go by
@@ -732,6 +737,7 @@ fn sweep() {
         crate::list::trim_idle();
         crate::shadow::trim_snapshot_pool();
         crate::shadow::trim_mapped_card_pool();
+        crate::upheap::trim_pressure();
         preludes::trim(FINISHED.load(Ordering::Acquire));
     });
     let memory = host().and_then(|h| {
