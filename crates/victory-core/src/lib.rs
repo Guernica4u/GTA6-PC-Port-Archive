@@ -11,6 +11,7 @@ pub mod bindings;
 pub mod config;
 pub mod last_words;
 pub mod logging;
+pub mod mods;
 pub mod policy;
 
 pub use config::Config;

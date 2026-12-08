@@ -20,6 +20,7 @@ use egui::{Align2, Color32, CornerRadius, FontId, Pos2, Rect, Stroke, StrokeKind
 
 use super::feed::{self, Cheat};
 use super::ui;
+use victory_core::mods as modset;
 
 /// GameInput controller button bitmask constants (identical to
 /// `victory_hle::modules::gameinput`).
@@ -433,6 +434,7 @@ enum Page {
     ClothingItems,
     Visuals,
     QuickSettings,
+    Mods,
 }
 
 impl Page {
@@ -455,6 +457,7 @@ impl Page {
             Page::ClothingItems => "WARDROBE › CLOTHING".to_owned(),
             Page::Visuals => "VISUALS & CAMERA".to_owned(),
             Page::QuickSettings => "QUICK SETTINGS".to_owned(),
+            Page::Mods => "MODS › NEXT START".to_owned(),
         }
     }
 }
@@ -541,6 +544,9 @@ enum ItemAction {
     ShowF3Hud,
     ShowSpeedo,
     SpeedoUnitStep,
+    // Mods (next start)
+    ToggleMod(usize),
+    RefreshMods,
     // Global
     ResetAllCheats,
 }
@@ -734,6 +740,12 @@ fn build_items(st: &ModMenuState) -> Vec<MenuItem> {
         kind: ItemKind::Action,
         action,
     };
+    let info = |label: &str, value: &str| MenuItem {
+        label: label.to_owned(),
+        desc: String::new(),
+        kind: ItemKind::Info { value: value.to_owned() },
+        action: ItemAction::None,
+    };
 
     match &st.top().page {
         Page::Root => {
@@ -748,6 +760,12 @@ fn build_items(st: &ModMenuState) -> Vec<MenuItem> {
                 sub("Wardrobe", "Equip or remove live character outfits and clothing items.", Page::Wardrobe, None),
                 sub("Visuals & Camera", "Free-Cam, FOV override, Rockstar visual filters, vignette & DoF.", Page::Visuals, None),
                 sub("Quick Settings", "Live DXR 1.1 Ray Tracing, FPS cap, F3 HUD & Vehicle Speedometer.", Page::QuickSettings, None),
+                sub(
+                    "Mods",
+                    "Which .dll/.asi mods in the mods folders load on the next start. Changes apply after a restart.",
+                    Page::Mods,
+                    mods_badge(),
+                ),
                 MenuItem {
                     label: "Reset All Cheats".to_owned(),
                     desc: "Disables all active trainer toggles and resets gravity, time scale, FOV & visual filter.".to_owned(),
@@ -1104,6 +1122,56 @@ fn build_items(st: &ModMenuState) -> Vec<MenuItem> {
             ));
             items
         }
+
+        Page::Mods => {
+            // The same catalogue `apps/victory` used to load this session (and
+            // will use again next time); scans the folders at most every
+            // `modset::RESCAN`.
+            modset::refresh(false);
+            let report = modset::report();
+            let mut items = Vec::new();
+            if report.blocked {
+                items.push(info("Mods are off", "VICTORY_NO_MODS=1: no folder mod loads."));
+            } else if report.session == modset::Session::Off {
+                items.push(info(
+                    "Not loading this session",
+                    "Start with VICTORY_MODS=1 to load these.",
+                ));
+            }
+            if let Some(error) = &report.error {
+                items.push(info("Saved selection unavailable", error));
+            }
+            for (i, entry) in report.entries.iter().enumerate() {
+                let file = entry
+                    .path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| entry.path.display().to_string());
+                let label = if entry.available {
+                    file
+                } else {
+                    format!("{file} (removed)")
+                };
+                let desc = format!(
+                    "{} — {}. Switches what the NEXT start loads; nothing changes this session.",
+                    entry.status.label(),
+                    entry.path.display()
+                );
+                items.push(tog(&label, &desc, entry.enabled, ItemAction::ToggleMod(i)));
+            }
+            if report.entries.is_empty() {
+                items.push(info(
+                    "No mods found",
+                    "Put .dll/.asi files in the game's mods folder or %LOCALAPPDATA%\\revictory\\mods.",
+                ));
+            }
+            items.push(act(
+                "Rescan Mods Folders",
+                "Re-reads the mods folders and the saved selection now.",
+                ItemAction::RefreshMods,
+            ));
+            items
+        }
     }
 }
 
@@ -1112,6 +1180,18 @@ fn cycle_index(cur: usize, len: usize, delta: i32) -> usize {
         return 0;
     }
     ((cur as isize + delta as isize).rem_euclid(len as isize)) as usize
+}
+
+/// How many discovered mods the saved selection keeps off, for the Mods row's
+/// badge (`None` when everything loads).
+fn mods_badge() -> Option<String> {
+    modset::refresh(false);
+    let off = modset::report()
+        .entries
+        .iter()
+        .filter(|entry| !entry.enabled)
+        .count();
+    (off > 0).then(|| format!("{off} OFF"))
 }
 
 fn apply_item(st: &mut ModMenuState, item: &MenuItem, delta: i32) {
@@ -1436,6 +1516,38 @@ fn apply_item(st: &mut ModMenuState, item: &MenuItem, delta: i32) {
             let next = !super::speedo_metric();
             super::set_speedo_metric(next);
             st.set_status(if next { "Speedo Units: KM/H" } else { "Speedo Units: MPH" }, true);
+        }
+
+        // Mods (next start): the saved selection, never a live load/unload.
+        ItemAction::ToggleMod(index) => {
+            let entries = modset::report().entries;
+            if let Some(entry) = entries.get(index).filter(|entry| entry.available) {
+                match modset::toggle(&entry.path) {
+                    Ok(enabled) => {
+                        modset::refresh(true);
+                        st.set_status(
+                            if enabled {
+                                "Mod enabled for the next start"
+                            } else {
+                                "Mod disabled for the next start"
+                            },
+                            true,
+                        );
+                    }
+                    Err(error) => st.set_status(format!("Mods: {error}"), false),
+                }
+            }
+        }
+        ItemAction::RefreshMods => {
+            let changed = modset::refresh(true);
+            st.set_status(
+                if changed {
+                    "Mods folders re-read: the list changed"
+                } else {
+                    "Mods folders re-read"
+                },
+                true,
+            );
         }
 
         // Global reset

@@ -39,6 +39,8 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+use victory_core::mods::{self as modset, Session, Status};
+
 use windows_sys::Win32::System::LibraryLoader::{
     LOAD_LIBRARY_SEARCH_DEFAULT_DIRS, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR,
 };
@@ -121,6 +123,18 @@ fn env_policy() -> Mods {
     )
 }
 
+impl Mods {
+    /// The same switches, as the shared mod catalogue in `victory-core` names
+    /// them (the in-game Mods page explains what each means).
+    fn session(self) -> Session {
+        match self {
+            Mods::On => Session::On,
+            Mods::Off => Session::Off,
+            Mods::Disabled => Session::Disabled,
+        }
+    }
+}
+
 /// The folders mods are loaded from, in order: the game folder's `mods`, then
 /// `%LOCALAPPDATA%\revictory\mods` (upstream's `%LOCALAPPDATA%\larp\mods`).
 ///
@@ -145,6 +159,7 @@ fn mod_dirs_in(game_dir: &Path, local: Option<PathBuf>) -> Vec<PathBuf> {
 }
 
 /// Whether `path` ends in `.dll` or `.asi`, in any case.
+#[cfg_attr(not(test), allow(dead_code))] // kept as the loader's documented folder rules, exercised by the tests; discovery now runs through `victory_core::mods`
 fn is_mod(path: &Path) -> bool {
     path.extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("dll") || ext.eq_ignore_ascii_case("asi"))
@@ -158,6 +173,7 @@ fn is_mod(path: &Path) -> bool {
 /// The paths are made absolute so that `LoadLibraryExW` opens exactly that
 /// file: a relative path would either go through the process search path or be
 /// refused by the [`LOAD_FLAGS`] it is opened with.
+#[cfg_attr(not(test), allow(dead_code))] // as is_mod: kept as the loader's documented folder rules, exercised by the tests
 fn scan(dirs: &[PathBuf]) -> Vec<PathBuf> {
     let mut seen: HashSet<String> = HashSet::new();
     let mut found = Vec::new();
@@ -191,9 +207,22 @@ fn scan(dirs: &[PathBuf]) -> Vec<PathBuf> {
 /// `dirs` and, only when the folder scan is on, loads each path with `load`,
 /// one by one. A mod that fails does not stop the rest. Returns the paths that
 /// loaded.
+#[cfg_attr(not(test), allow(dead_code))] // the tests drive this with a stand-in `load`
 fn load_paths(
     mods: Mods,
     dirs: &[PathBuf],
+    load: impl FnMut(&Path) -> Result<usize, u32>,
+) -> Vec<(PathBuf, usize)> {
+    load_files(mods, &scan(dirs), load)
+}
+
+/// [`load_paths`] on an already-discovered file list: the saved next-start
+/// selection has been applied to it by [`modset::start`], so what is here is
+/// exactly what this session loads. Each outcome is recorded for the in-game
+/// Mods page (`victory-core` `mods`), which the host starts before this runs.
+fn load_files(
+    mods: Mods,
+    files: &[PathBuf],
     mut load: impl FnMut(&Path) -> Result<usize, u32>,
 ) -> Vec<(PathBuf, usize)> {
     match mods {
@@ -208,16 +237,23 @@ fn load_paths(
         }
     }
     let mut loaded = Vec::new();
-    for dll in scan(dirs) {
+    for dll in files {
+        if !modset::enabled_by_selection(dll) {
+            tracing::debug!(path = %dll.display(), "mods: left out by the saved selection");
+            continue;
+        }
         let name = dll
             .file_stem()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_default();
-        match load(&dll) {
+        match load(dll) {
             Ok(module) => {
                 tracing::info!(mod_name = %name, path = %dll.display(), "mod loaded");
                 eprintln!("Mod {name} loaded ({}).", dll.display());
-                loaded.push((dll, module));
+                if modset::started() {
+                    modset::record(dll, Status::Loaded);
+                }
+                loaded.push((dll.clone(), module));
             }
             Err(code) => {
                 tracing::warn!(
@@ -227,6 +263,9 @@ fn load_paths(
                     "mod failed to load"
                 );
                 eprintln!("Mod {name} did not load (Windows error {code}): running without it.");
+                if modset::started() {
+                    modset::record(dll, Status::Failed);
+                }
             }
         }
     }
@@ -236,7 +275,9 @@ fn load_paths(
 /// Loads the mods of the game folder that holds `title_exe`, before the title
 /// is mapped: `.dll` and `.asi` files in its `mods\` folder, then in
 /// `%LOCALAPPDATA%\revictory\mods` (see the module documentation). Nothing is
-/// loaded unless the session set `VICTORY_MODS=1`.
+/// loaded unless the session set `VICTORY_MODS=1`, and the files the saved
+/// selection (`disabled-mods.txt` in the user's data folder) keeps off are
+/// left out.
 ///
 /// This is `LoadLibraryExW`, so a mod's `DllMain` and the threads it starts run
 /// in the game's process.
@@ -245,7 +286,19 @@ pub fn load_mods(title_exe: &Path) {
         .parent()
         .filter(|dir| !dir.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    let loaded = load_paths(env_policy(), &mod_dirs(game_dir), load_library);
+    let policy = env_policy();
+    // Recorded so the in-game Mods page (in `victory-gpu`) discovers the same
+    // folders this process loads from, without knowing the title's path.
+    modset::set_game_dir(game_dir);
+    let dirs = mod_dirs(game_dir);
+    let files = modset::start(&dirs, policy.session());
+    tracing::debug!(
+        ?policy,
+        dirs = dirs.len(),
+        candidates = files.len(),
+        "mods: folder scan done"
+    );
+    let loaded = load_files(policy, &files, load_library);
     // Kept for `title_mapped`: a mod is only told where the title went if its
     // module (and so its exports) can still be asked.
     LOADED_MODS
