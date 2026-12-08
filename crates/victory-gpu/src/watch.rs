@@ -6111,6 +6111,16 @@ pub fn title_memory_written(at: usize, len: usize, pages: bool) {
     crate::descriptor::host::page_written(at, len);
 }
 
+/// Whether a block of the view `[at, at + len)` about to be told of
+/// (`crate::inplace::title_memory_view`) is guarded now: [`views_mapped`]
+/// must then run to open it, even when no other view shows those bytes (a
+/// guard may have been put there between [`title_memory_remapped`]'s
+/// opening of the range and the telling: a refresh on another thread can
+/// have found the blocks committed and guarded them).
+pub(crate) fn views_may_be_guarded(at: usize, len: usize) -> bool {
+    len != 0 && guards_any(at, len)
+}
+
 /// The runtime mapped a view of the physical bytes `[offset, offset + len)`
 /// of `section` (`crate::inplace::title_memory_view`): the view is
 /// writable, so the same bytes guarded at another view must be checked

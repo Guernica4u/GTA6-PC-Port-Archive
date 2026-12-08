@@ -37,7 +37,11 @@
 
 use std::collections::BTreeMap;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{
+    AtomicBool, AtomicU64, AtomicUsize,
+    Ordering::{Acquire, Relaxed, Release},
+};
+use std::sync::atomic::Ordering;
 
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
@@ -405,6 +409,249 @@ pub(crate) fn place(device: &ID3D12Device, heap: &ID3D12Heap, offset: u64, size:
 // The title's views of its physical pages, as the runtime maps them: the
 // census needs them to say which view memory is one run of a section (one
 // placed buffer could show it) and which is scattered pages.
+//
+// The census is read on hot paths (the refreshes ask of the pages of what
+// they copy, `crate::watch::guard_soft_aliases`; textures ask how much of
+// them is shown, `crate::texture::mapped_bytes`) and written by every view
+// the runtime maps (`xmem`; ~100,000 askings a frame). Two things keep the
+// askings off the map lock:
+//
+// - [`SHOWN`], a seqlock-published copy of the census's coalesced spans:
+//   a range the views show whole is answered with no lock and no map walk
+//   ([`shown_bytes`], [`shown_runs`], [`cover`]).
+// - [`SectionIndex`], one entry per view instead of one set per 64 KiB
+//   block of it: whether a view being mapped shares a block with another
+//   view of its section (the write guards are told of it only then,
+//   `crate::watch::views_mapped`), and whether a section's views at all
+//   overlap ([`shown_elsewhere_into`]'s per-page asks are needed only of
+//   those sections).
+//
+// `VICTORY_TITLEVIEWS_SEQLOCK=0`: the lock-free askings off, as before.
+// `VICTORY_TITLEVIEWS_INDEX=0`: the view-level index off (every mapped
+// view tells the guards, and every page of every view is asked of), as
+// before.
+
+/// The largest number of coalesced spans [`SHOWN`] publishes; past it the
+/// askings take the census lock ([`ShownCache::try_contains`]). Larger in
+/// tests, whose shared census collects the views of every test of the
+/// process.
+const SHOWN_INLINE: usize = if cfg!(test) { 8192 } else { 64 };
+
+/// `VICTORY_TITLEVIEWS_SEQLOCK=0`: the lock-free askings of the census off
+/// (every look takes the census lock, as before; A/B-able by that name).
+fn seqlock_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TITLEVIEWS_SEQLOCK").is_none_or(|v| v != "0"))
+}
+
+/// `VICTORY_TITLEVIEWS_INDEX=0`: the view-level alias index off (every
+/// mapped view tells the guards of it, and every page of every view is
+/// asked of, as before; A/B-able by that name).
+fn view_index_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TITLEVIEWS_INDEX").is_none_or(|v| v != "0"))
+}
+
+/// Whether any view is mapped now ([`Views::views`] non-empty): the
+/// askings' way out with no lock.
+static HAS_VIEWS: AtomicBool = AtomicBool::new(false);
+
+/// Seqlock-published coalesced `[start, end)` spans of the census: where its
+/// views show all the bytes ([`shown_bytes`], [`shown_runs`], [`cover`]).
+///
+/// A reader checks the even sequence number, binary-searches copies and
+/// checks it again, with no lock and no read-modify-write; a writer publishes
+/// under the census lock ([`ShownCache::publish`]). A reader falls back to
+/// the census lock while a writer updates, if the spans do not fit
+/// ([`SHOWN_INLINE`]) and if views overlap each other in memory.
+struct ShownCache {
+    seq: AtomicUsize,
+    count: AtomicUsize,
+    /// The census's views overlap each other in memory (the title's own
+    /// mapping never does): a span then counts bytes more than once, so the
+    /// byte-counting askings cannot use it.
+    overlapped: AtomicBool,
+    slots: [(AtomicUsize, AtomicUsize); SHOWN_INLINE],
+}
+
+impl ShownCache {
+    const fn new() -> Self {
+        Self {
+            seq: AtomicUsize::new(0),
+            count: AtomicUsize::new(0),
+            overlapped: AtomicBool::new(false),
+            slots: [const { (AtomicUsize::new(0), AtomicUsize::new(0)) }; SHOWN_INLINE],
+        }
+    }
+
+    /// Publishes `spans` into the lock-free snapshot (caller holds the
+    /// census write lock).
+    fn publish(&self, spans: &BTreeMap<usize, usize>, overlapped: bool) {
+        let n = spans.len();
+        // Past the inline slots and already so: nothing more to tell readers.
+        if n > SHOWN_INLINE && self.count.load(Relaxed) == usize::MAX {
+            return;
+        }
+        let s = self.seq.load(Relaxed);
+        self.seq.store(s.wrapping_add(1), Relaxed);
+        std::sync::atomic::fence(Release);
+        if n <= SHOWN_INLINE {
+            for (i, (&start, &end)) in spans.iter().enumerate() {
+                self.slots[i].0.store(start, Relaxed);
+                self.slots[i].1.store(end, Relaxed);
+            }
+            self.count.store(n, Relaxed);
+        } else {
+            self.count.store(usize::MAX, Relaxed);
+        }
+        self.overlapped.store(overlapped, Relaxed);
+        self.seq.store(s.wrapping_add(2), Release);
+    }
+
+    /// Whether the census shows all of `[at, end)`, with no lock; `None`
+    /// while it cannot be said (a writer updating, or spans that do not fit).
+    #[inline]
+    fn try_contains(&self, at: usize, end: usize) -> Option<bool> {
+        let s1 = self.seq.load(Acquire);
+        let count = self.count.load(Relaxed);
+        if s1 & 1 != 0 || count > SHOWN_INLINE || self.overlapped.load(Relaxed) {
+            return None;
+        }
+        let (mut lo, mut hi) = (0usize, count);
+        while lo < hi {
+            let mid = lo + ((hi - lo) >> 1);
+            if self.slots[mid].0.load(Relaxed) <= at { lo = mid + 1 } else { hi = mid }
+        }
+        let found = lo > 0 && {
+            let (b, e) = (self.slots[lo - 1].0.load(Relaxed), self.slots[lo - 1].1.load(Relaxed));
+            b <= at && end <= e
+        };
+        std::sync::atomic::fence(Acquire);
+        (self.seq.load(Relaxed) == s1).then_some(found)
+    }
+}
+
+/// The lock-free snapshot of [`Views`]' coalesced spans.
+static SHOWN: ShownCache = ShownCache::new();
+
+/// One section's views in the view-level alias index: one entry per view
+/// instead of one set per 64 KiB block of it, so mapping a view costs a few
+/// `BTreeMap` operations and no heap block per page, and whether a view
+/// shares a block with another is answered without walking its pages.
+///
+/// Views are bucketed by phase (their section offset modulo [`K64`]: views
+/// of other phases never show the same block) and, within a phase, by the
+/// power of two of their block count, so the views that may overlap a range
+/// are found without walking every block of it.
+#[derive(Default)]
+struct SectionIndex {
+    /// By phase: the views with that phase.
+    phases: BTreeMap<u64, PhaseIndex>,
+    /// Views of the section in the index.
+    count: usize,
+    /// True once two of its views were seen to share a block (alias): the
+    /// per-page asks of the section's views are needed then. May stay set
+    /// after the sharing views are gone (an asking then finds nothing).
+    aliased: bool,
+}
+
+impl SectionIndex {
+    fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    /// Adds the view `[base, base + len)` of `offset` in the section;
+    /// whether it shares a block with a view already indexed.
+    fn insert(&mut self, offset: u64, len: usize, base: usize) -> bool {
+        if len == 0 {
+            return false;
+        }
+        let blocks = len.div_ceil(K64);
+        let shared = self.phases.entry(offset % K64 as u64).or_default().insert(offset / K64 as u64, base, blocks);
+        self.count += 1;
+        self.aliased |= shared;
+        shared
+    }
+
+    fn remove(&mut self, offset: u64, len: usize, base: usize) {
+        if len == 0 {
+            return;
+        }
+        let blocks = len.div_ceil(K64);
+        let phase = offset % K64 as u64;
+        if let Some(index) = self.phases.get_mut(&phase) {
+            if index.remove(offset / K64 as u64, base, blocks) {
+                self.count -= 1;
+            }
+            if index.is_empty() {
+                self.phases.remove(&phase);
+            }
+        }
+        if self.count <= 1 {
+            self.aliased = false;
+        }
+    }
+}
+
+/// [`SectionIndex`]'s views of one phase (section offset modulo [`K64`]).
+#[derive(Default)]
+struct PhaseIndex {
+    /// Active size classes, sorted by `blocks.ilog2()`: each mapping
+    /// `(first block, view base)` to the view's block count.
+    classes: Vec<(u8, BTreeMap<(u64, usize), usize>)>,
+}
+
+impl PhaseIndex {
+    fn is_empty(&self) -> bool {
+        self.classes.is_empty()
+    }
+
+    /// Calls `f(first block, end block, view base)` for the views that may
+    /// overlap the blocks `[start, end)`; stops when `f` says so.
+    fn each_overlapping(&self, start: u64, end: u64, mut f: impl FnMut(u64, u64, usize) -> bool) {
+        debug_assert!(start < end);
+        for &(class, ref map) in &self.classes {
+            let max_len = (1u64 << (u32::from(class) + 1)) - 1;
+            let lo = start.saturating_sub(max_len - 1);
+            for (&(v_blk, v_at), &v_cnt) in map.range((lo, 0)..(end, 0)) {
+                let v_end = v_blk.saturating_add(v_cnt as u64);
+                if v_end > start && !f(v_blk, v_end, v_at) {
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Adds a view and returns whether it overlapped one already there.
+    fn insert(&mut self, start: u64, base: usize, blocks: usize) -> bool {
+        debug_assert!(blocks > 0);
+        let mut shared = false;
+        if !self.classes.is_empty() {
+            self.each_overlapping(start, start.saturating_add(blocks as u64), |_, _, _| {
+                shared = true;
+                false
+            });
+        }
+        let class = blocks.ilog2() as u8;
+        match self.classes.binary_search_by_key(&class, |&(c, _)| c) {
+            Ok(i) => {
+                self.classes[i].1.insert((start, base), blocks);
+            }
+            Err(i) => self.classes.insert(i, (class, BTreeMap::from([((start, base), blocks)]))),
+        }
+        shared
+    }
+
+    fn remove(&mut self, start: u64, base: usize, blocks: usize) -> bool {
+        let class = blocks.ilog2() as u8;
+        let Ok(i) = self.classes.binary_search_by_key(&class, |&(c, _)| c) else { return false };
+        let removed = self.classes[i].1.remove(&(start, base)).is_some();
+        if removed && self.classes[i].1.is_empty() {
+            self.classes.remove(i);
+        }
+        removed
+    }
+}
 
 struct Views {
     /// By address: bytes, the section's handle, the offset in it.
@@ -418,6 +665,15 @@ struct Views {
     pages: PageViews,
     /// Of those, how many are shown more than once.
     pages_twice: usize,
+    /// Maximal coalesced contiguous non-empty `[start, end)` spans of
+    /// [`Views::views`]: what [`SHOWN`] publishes.
+    spans: BTreeMap<usize, usize>,
+    /// Whether two views were mapped overlapping each other in memory (the
+    /// title's own mapping never does): the snapshot's byte counting turns
+    /// off then, its spans counting some bytes more than once.
+    overlapped: bool,
+    /// By section handle: its views, for the alias decisions of a mapping.
+    by_section: BTreeMap<usize, SectionIndex>,
     /// Sections by handle: bytes, and whether made committed.
     sections: Vec<(usize, u64, bool)>,
     /// Our own view of a whole section, by its handle (0: the host gave
@@ -435,16 +691,272 @@ static VIEWS: std::sync::RwLock<Views> = std::sync::RwLock::new(Views {
     views: BTreeMap::new(),
     pages: PageViews::with_hasher(std::hash::BuildHasherDefault::new()),
     pages_twice: 0,
+    spans: BTreeMap::new(),
+    overlapped: false,
+    by_section: BTreeMap::new(),
     sections: Vec::new(),
     whole: Vec::new(),
 });
 
+impl Views {
+    /// An empty census of its own, for tests.
+    #[cfg(test)]
+    fn fresh() -> Self {
+        Self {
+            views: BTreeMap::new(),
+            pages: PageViews::default(),
+            pages_twice: 0,
+            spans: BTreeMap::new(),
+            overlapped: false,
+            by_section: BTreeMap::new(),
+            sections: Vec::new(),
+            whole: Vec::new(),
+        }
+    }
+
+    /// Adds `[at, at + len)` to the coalesced spans; true if it changed them.
+    fn add_span(&mut self, at: usize, len: usize) -> bool {
+        let end = at.saturating_add(len);
+        if len == 0 || end <= at {
+            return false;
+        }
+        let (mut start, mut end) = (at, end);
+        if let Some((&prev_start, &prev_end)) = self.spans.range(..=at).next_back() {
+            if prev_end >= end {
+                return false;
+            }
+            if prev_end >= at {
+                self.spans.remove(&prev_start);
+                start = prev_start;
+            }
+        }
+        while let Some((&next_start, &next_end)) = self.spans.range(start..=end).next() {
+            self.spans.remove(&next_start);
+            end = end.max(next_end);
+        }
+        self.spans.insert(start, end);
+        true
+    }
+
+    /// Removes the view `[at, at + len)` from the coalesced spans, cutting
+    /// out the views that shared its span (overlapping views are added
+    /// again); true if it changed them.
+    fn remove_span(&mut self, at: usize, len: usize) -> bool {
+        let end = at.saturating_add(len);
+        if len == 0 || end <= at {
+            return false;
+        }
+        let Some((&start, &span_end)) = self.spans.range(..=at).next_back().filter(|&(_, &e)| e > at) else {
+            return false;
+        };
+        self.spans.remove(&start);
+        if start < at {
+            self.spans.insert(start, at);
+        }
+        if end < span_end {
+            self.spans.insert(end, span_end);
+        }
+        if let Some((&view_at, &(bytes, ..))) = self.views.range(..=at).next_back()
+            && view_at.saturating_add(bytes) > at
+        {
+            self.add_span(view_at, bytes);
+        }
+        let after = at.saturating_add(1);
+        if after < end && self.views.range(after..end).next().is_some() {
+            let rest: Vec<(usize, usize)> = self.views.range(after..end).map(|(&b, &(n, ..))| (b, n)).collect();
+            for (view_at, bytes) in rest {
+                self.add_span(view_at, bytes);
+            }
+        }
+        true
+    }
+
+    /// Whether `[at, at + len)` overlaps a view mapped at another address.
+    fn address_overlaps(&self, at: usize, len: usize) -> bool {
+        if len == 0 || self.views.is_empty() {
+            return false;
+        }
+        let end = at.saturating_add(len);
+        if let Some((&base, &(bytes, ..))) = self.views.range(..at).next_back()
+            && base.saturating_add(bytes) > at
+        {
+            return true;
+        }
+        self.views.range(at.saturating_add(1)..end).next().is_some()
+    }
+
+    /// Adds the page entries of the view `[base, base + len)` of `section`
+    /// from `offset` on.
+    fn add_pages(&mut self, base: usize, len: usize, section: usize, offset: u64) {
+        for k in 0..len.div_ceil(K64) {
+            let shown = self.pages.entry((section, offset + (k * K64) as u64)).or_default();
+            shown.push(base + k * K64);
+            self.pages_twice += usize::from(shown.len() == 2);
+        }
+    }
+
+    /// Removes the page entries [`Views::add_pages`] added.
+    fn remove_pages(&mut self, base: usize, (bytes, section, offset): (usize, usize, u64)) {
+        for k in 0..bytes.div_ceil(K64) {
+            let key = (section, offset + (k * K64) as u64);
+            let Some(shown) = self.pages.get_mut(&key) else { continue };
+            let page = base + k * K64;
+            let before = shown.len();
+            shown.retain(|&at| at != page);
+            let after = shown.len();
+            if after == 0 {
+                self.pages.remove(&key);
+            }
+            self.pages_twice = self.pages_twice.saturating_sub(usize::from(before >= 2 && after < 2));
+        }
+    }
+
+    /// Adds the view to its section's index; whether it shares a block with
+    /// another view of the section.
+    fn add_index(&mut self, at: usize, len: usize, section: usize, offset: u64) -> bool {
+        let index = self.by_section.entry(section).or_default();
+        let shared = index.insert(offset, len, at);
+        if index.is_empty() {
+            self.by_section.remove(&section);
+        }
+        shared
+    }
+
+    fn remove_index(&mut self, at: usize, (len, section, offset): (usize, usize, u64)) {
+        if let Some(index) = self.by_section.get_mut(&section) {
+            index.remove(offset, len, at);
+            if index.is_empty() {
+                self.by_section.remove(&section);
+            }
+        }
+    }
+
+    /// Whether two views of `section` may share a block (aliases).
+    fn section_aliased(&self, section: usize) -> bool {
+        self.by_section.get(&section).is_some_and(|index| index.aliased)
+    }
+
+    /// Whether the census shows all of `[at, end)` by its spans.
+    fn contains_span(&self, at: usize, end: usize) -> bool {
+        self.spans.range(..=at).next_back().is_some_and(|(_, &span_end)| end <= span_end)
+    }
+
+    /// Adds (or replaces) the view and its indexes; `(the lock-free
+    /// snapshot changed, a view of its bytes is shown at another address)`.
+    fn insert_view(&mut self, at: usize, len: usize, section: usize, offset: u64) -> (bool, bool) {
+        let was_overlapped = self.overlapped;
+        if !was_overlapped && self.address_overlaps(at, len) {
+            self.overlapped = true;
+        }
+        let mut snapshot = self.overlapped != was_overlapped;
+        if let Some(old) = self.views.remove(&at) {
+            forget_aliases(self, at, old.0, old.1, old.2);
+            self.remove_pages(at, old);
+            self.remove_index(at, old);
+            if old.0 != len {
+                snapshot |= self.remove_span(at, old.0) | self.add_span(at, len);
+            }
+        } else {
+            snapshot |= self.add_span(at, len);
+        }
+        self.views.insert(at, (len, section, offset));
+        self.add_pages(at, len, section, offset);
+        forget_aliases(self, at, len, section, offset);
+        let aliased = self.add_index(at, len, section, offset);
+        (snapshot, aliased)
+    }
+
+    /// Removes every view that touches `[at, at + len)`; `(views changed,
+    /// the lock-free snapshot changed)`.
+    fn remove_views(&mut self, at: usize, len: usize) -> (bool, bool) {
+        if len == 0 || self.views.is_empty() {
+            return (false, false);
+        }
+        let end = at.saturating_add(len);
+        let after = at.saturating_add(1);
+        let first = self.views.range(..=at).next_back().filter(|(b, w)| (**b).saturating_add(w.0) > at).map(|(&b, _)| b);
+        let mut snapshot = false;
+        if !(after < end && self.views.range(after..end).next().is_some()) {
+            let Some(base) = first else { return (false, false) };
+            let Some(view) = self.views.remove(&base) else { return (false, false) };
+            forget_aliases(self, base, view.0, view.1, view.2);
+            self.remove_pages(base, view);
+            self.remove_index(base, view);
+            snapshot |= self.remove_span(base, view.0);
+            if !self.views.is_empty() {
+                return (true, snapshot);
+            }
+            self.overlapped = false;
+            return (true, true);
+        }
+        let gone: Vec<usize> = first.into_iter().chain(self.views.range(after..end).map(|(&b, _)| b)).collect();
+        let mut views_changed = false;
+        for base in gone {
+            let Some(view) = self.views.remove(&base) else { continue };
+            forget_aliases(self, base, view.0, view.1, view.2);
+            self.remove_pages(base, view);
+            self.remove_index(base, view);
+            snapshot |= self.remove_span(base, view.0);
+            views_changed = true;
+        }
+        if self.overlapped && self.views.is_empty() {
+            self.overlapped = false;
+            snapshot = true;
+        }
+        (views_changed, snapshot)
+    }
+}
+
 fn views() -> std::sync::RwLockReadGuard<'static, Views> {
+    #[cfg(test)]
+    test_locks::forbid_check("read");
     VIEWS.read().unwrap_or_else(|e| e.into_inner())
 }
 
 fn views_mut() -> std::sync::RwLockWriteGuard<'static, Views> {
+    #[cfg(test)]
+    test_locks::forbid_check("write");
     VIEWS.write().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Tests of the lock-free askings assert that they take no lock: while a
+/// test forbids it on its thread, a look at the census is noted.
+#[cfg(test)]
+mod test_locks {
+    use std::cell::Cell;
+
+    thread_local! {
+        /// A path that must take no lock is running on this thread.
+        static FORBIDDEN: Cell<bool> = const { Cell::new(false) };
+        /// A lock was taken on this thread while forbidden.
+        static TAKEN: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// Forbids locks for this thread until dropped.
+    pub(crate) struct Forbid(());
+    impl Drop for Forbid {
+        fn drop(&mut self) {
+            FORBIDDEN.with(|f| f.set(false));
+        }
+    }
+    impl Forbid {
+        /// Whether a lock was taken while this forbade it.
+        pub(crate) fn taken(&self) -> bool {
+            TAKEN.with(|t| t.get())
+        }
+    }
+    pub(crate) fn forbid() -> Forbid {
+        TAKEN.with(|t| t.set(false));
+        FORBIDDEN.with(|f| f.set(true));
+        Forbid(())
+    }
+    pub(crate) fn forbid_check(_what: &str) {
+        FORBIDDEN.with(|f| {
+            if f.get() {
+                TAKEN.with(|t| t.set(true));
+            }
+        });
+    }
 }
 
 /// The runtime made a section of `bytes` for physical pages; `committed`
@@ -476,58 +988,42 @@ pub fn title_memory_section_gone(section: usize) {
 
 /// The runtime mapped `[at, at + len)` as a view of `section` from
 /// `offset` on. Call after [`crate::title_memory_remapped`] of the range.
+///
+/// The view is writable from now on: a guard over the same bytes at another
+/// view must look at them again, and the pages are noted written there
+/// (`crate::watch`). Told of only when the view-level index says another
+/// view shows any of its blocks (or one of its own blocks is guarded, put
+/// there between [`crate::title_memory_remapped`]'s opening and this):
+/// `views_mapped` finds nothing else to do otherwise.
 pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
-    {
+    let notify = {
         let mut v = views_mut();
-        if let Some(&(bytes, section, offset)) = v.views.get(&at) {
-            forget_aliases(&v, at, bytes, section, offset);
+        let (snapshot_changed, aliased) = v.insert_view(at, len, section, offset);
+        if snapshot_changed {
+            SHOWN.publish(&v.spans, v.overlapped);
         }
-        v.views.insert(at, (len, section, offset));
-        for k in 0..len.div_ceil(K64) {
-            let shown = v.pages.entry((section, offset + (k * K64) as u64)).or_default();
-            shown.push(at + k * K64);
-            let twice = shown.len() == 2;
-            v.pages_twice += usize::from(twice);
-        }
-        forget_aliases(&v, at, len, section, offset);
+        HAS_VIEWS.store(!v.views.is_empty(), Release);
+        !view_index_on() || aliased || crate::watch::views_may_be_guarded(at, len)
+    };
+    if notify {
+        crate::watch::views_mapped(section, offset, len);
     }
-    // This view is writable from now on: a guard over the same bytes at
-    // another view must look at them again, and the pages are noted written
-    // there (`crate::watch`).
-    crate::watch::views_mapped(section, offset, len);
 }
 
 /// What `[at, at + len)` showed is gone ([`crate::title_memory_remapped`]):
 /// the views that touch it are forgotten (the runtime tells again those it
 /// maps anew).
 pub(crate) fn views_gone(at: usize, len: usize) {
-    let mut v = views_mut();
-    if v.views.is_empty() {
+    if len == 0 {
         return;
     }
-    let end = at.saturating_add(len);
-    let first = v.views.range(..=at).next_back().filter(|(base, view)| *base + view.0 > at).map(|(base, _)| *base);
-    let gone: Vec<usize> = first.into_iter().chain(v.views.range(at.saturating_add(1)..end).map(|(base, _)| *base)).collect();
-    for base in gone {
-        if let Some(&(bytes, section, offset)) = v.views.get(&base) {
-            forget_aliases(&v, base, bytes, section, offset);
-        }
-        let Some((bytes, section, offset)) = v.views.remove(&base) else {
-            continue;
-        };
-        for k in 0..bytes.div_ceil(K64) {
-            let key = (section, offset + (k * K64) as u64);
-            if let Some(pages) = v.pages.get_mut(&key) {
-                let page = base + k * K64;
-                let before = pages.len();
-                pages.retain(|&shown| shown != page);
-                let after = pages.len();
-                if after == 0 {
-                    v.pages.remove(&key);
-                }
-                v.pages_twice = v.pages_twice.saturating_sub(usize::from(before >= 2 && after < 2));
-            }
-        }
+    let mut v = views_mut();
+    let (views_changed, snapshot_changed) = v.remove_views(at, len);
+    if snapshot_changed {
+        SHOWN.publish(&v.spans, v.overlapped);
+    }
+    if views_changed {
+        HAS_VIEWS.store(!v.views.is_empty(), Release);
     }
 }
 
@@ -541,13 +1037,21 @@ pub(crate) fn shown_elsewhere(start: usize, end: usize) -> Vec<(usize, Vec<usize
 /// [`shown_elsewhere`], with pages shown in up to `most` views (the runtime's
 /// table of streamed pages asks for all: `crate::soft`).
 pub(crate) fn shown_elsewhere_up_to(start: usize, end: usize, most: usize) -> Vec<(usize, Vec<usize>)> {
-    let v = views();
     let mut out = Vec::new();
-    if start >= end || v.pages_twice == 0 {
+    if start >= end || !HAS_VIEWS.load(Acquire) {
+        return out;
+    }
+    let v = views();
+    if v.pages_twice == 0 {
         return out;
     }
     let first = v.views.range(..=start).next_back().filter(|(base, view)| *base + view.0 > start).map(|(base, _)| *base);
     for (&base, &(bytes, section, offset)) in v.views.range(first.unwrap_or(start)..end) {
+        // A section whose views share no block has no page shown twice: its
+        // pages need no asking (the view-level index's way out).
+        if view_index_on() && !v.section_aliased(section) {
+            continue;
+        }
         let from = start.max(base) & !(K64 - 1);
         for page in (from..end.min(base + bytes)).step_by(K64) {
             let Some(shown) = v.pages.get(&(section, offset + (page - base) as u64)) else {
@@ -581,12 +1085,20 @@ pub(crate) fn shown_elsewhere_into(
 ) {
     pages.clear();
     others.clear();
+    if start >= end || !HAS_VIEWS.load(Acquire) {
+        return;
+    }
     let v = views();
-    if start >= end || v.pages_twice == 0 {
+    if v.pages_twice == 0 {
         return;
     }
     let first = v.views.range(..=start).next_back().filter(|(base, view)| *base + view.0 > start).map(|(base, _)| *base);
     for (&base, &(bytes, section, offset)) in v.views.range(first.unwrap_or(start)..end) {
+        // A section whose views share no block has no page shown twice: its
+        // pages need no asking (the view-level index's way out).
+        if view_index_on() && !v.section_aliased(section) {
+            continue;
+        }
         let from = start.max(base) & !(K64 - 1);
         for page in (from..end.min(base + bytes)).step_by(K64) {
             if !keep(page) {
@@ -825,9 +1337,27 @@ pub(crate) fn views_of_section(section: usize, offset: u64, len: usize) -> Vec<(
 /// if no view touches it (nothing is mapped there, or memory of another
 /// kind). The runtime's own record of what it mapped: no question to the
 /// host.
+///
+/// A range the coalesced spans show whole is answered with no lock and no
+/// map walk ([`SHOWN`]; `VICTORY_TITLEVIEWS_SEQLOCK=0`: always under the
+/// lock, as before).
 pub(crate) fn shown_bytes(at: usize, len: usize) -> Option<u64> {
+    if len == 0 {
+        return None;
+    }
     let end = at.saturating_add(len);
+    if seqlock_on()
+        && let Some(true) = SHOWN.try_contains(at, end)
+    {
+        return Some(len as u64);
+    }
+    if !HAS_VIEWS.load(Acquire) {
+        return None;
+    }
     let v = views();
+    if !v.overlapped && v.contains_span(at, end) {
+        return Some(len as u64);
+    }
     let first = v.views.range(..=at).next_back();
     let rest = v.views.range(at.saturating_add(1)..end.max(at.saturating_add(1)));
     let (mut there, mut any) = (0u64, false);
@@ -844,9 +1374,27 @@ pub(crate) fn shown_bytes(at: usize, len: usize) -> Option<u64> {
 /// What of `[at, at + len)` views of physical pages show, in order, pieces
 /// that touch as one: (address, bytes). Empty: nothing, or memory of another
 /// kind.
+///
+/// A range the coalesced spans show whole is answered with no lock and no
+/// map walk ([`SHOWN`]; `VICTORY_TITLEVIEWS_SEQLOCK=0`: always under the
+/// lock, as before).
 pub(crate) fn shown_runs(at: usize, len: usize) -> Vec<(usize, usize)> {
+    if len == 0 {
+        return Vec::new();
+    }
     let end = at.saturating_add(len);
+    if seqlock_on()
+        && let Some(true) = SHOWN.try_contains(at, end)
+    {
+        return vec![(at, len)];
+    }
+    if !HAS_VIEWS.load(Acquire) {
+        return Vec::new();
+    }
     let v = views();
+    if !v.overlapped && v.contains_span(at, end) {
+        return vec![(at, len)];
+    }
     let first = v.views.range(..=at).next_back();
     let rest = v.views.range(at.saturating_add(1)..end.max(at.saturating_add(1)));
     let mut runs: Vec<(usize, usize)> = Vec::new();
@@ -896,6 +1444,13 @@ fn cover_in(views: &BTreeMap<usize, (usize, usize, u64)>, at: usize, len: usize)
 
 /// [`Cover`] of `[at, at + len)` by the title's views as they are now.
 pub(crate) fn cover(at: usize, len: usize) -> Cover {
+    // Nothing the views show where `at` is: no lock needed to say so.
+    if seqlock_on() && SHOWN.try_contains(at, at.saturating_add(1)) == Some(false) {
+        return Cover::None;
+    }
+    if !HAS_VIEWS.load(Acquire) {
+        return Cover::None;
+    }
     cover_in(&views().views, at, len)
 }
 
@@ -1893,5 +2448,444 @@ pub(crate) mod tests {
             views_gone(view as usize, 3 * K64);
             mem::VirtualFree(base as *mut c_void, 0, mem::MEM_RELEASE);
         }
+    }
+
+    /// The census as the port replaced it, for the randomized test and the
+    /// benchmark: by address, and one set of the addresses showing each
+    /// 64 KiB page (the model's answers must be the census's).
+    #[derive(Default)]
+    struct ReferenceViews {
+        views: BTreeMap<usize, (usize, usize, u64)>,
+        pages: BTreeMap<(usize, u64), Vec<usize>>,
+    }
+
+    impl ReferenceViews {
+        fn add_pages(&mut self, base: usize, len: usize, section: usize, offset: u64) {
+            for k in 0..len.div_ceil(K64) {
+                self.pages.entry((section, offset + (k * K64) as u64)).or_default().push(base + k * K64);
+            }
+        }
+
+        fn remove_pages(&mut self, base: usize, (bytes, section, offset): (usize, usize, u64)) {
+            for k in 0..bytes.div_ceil(K64) {
+                let key = (section, offset + (k * K64) as u64);
+                let Some(shown) = self.pages.get_mut(&key) else { continue };
+                shown.retain(|&at| at != base + k * K64);
+                if shown.is_empty() {
+                    self.pages.remove(&key);
+                }
+            }
+        }
+
+        /// Adds the view; whether a block of it was shown at another address
+        /// already.
+        fn insert_view(&mut self, at: usize, len: usize, section: usize, offset: u64) -> bool {
+            if let Some(old) = self.views.remove(&at) {
+                self.remove_pages(at, old);
+            }
+            let aliased = (0..len.div_ceil(K64))
+                .any(|k| self.pages.get(&(section, offset + (k * K64) as u64)).is_some_and(|shown| !shown.is_empty()));
+            self.views.insert(at, (len, section, offset));
+            self.add_pages(at, len, section, offset);
+            aliased
+        }
+
+        fn remove_views(&mut self, at: usize, len: usize) {
+            if len == 0 || self.views.is_empty() {
+                return;
+            }
+            let end = at.saturating_add(len);
+            let after = at.saturating_add(1);
+            let first = self.views.range(..=at).next_back().filter(|(b, w)| (**b).saturating_add(w.0) > at).map(|(&b, _)| b);
+            let gone: Vec<usize> = first
+                .into_iter()
+                .chain((after < end).then(|| self.views.range(after..end).map(|(&b, _)| b)).into_iter().flatten())
+                .collect();
+            for base in gone {
+                if let Some(view) = self.views.remove(&base) {
+                    self.remove_pages(base, view);
+                }
+            }
+        }
+
+        /// Whether the views show all of `[at, at + len)` (the walk the fast
+        /// paths replace).
+        fn shown(&self, at: usize, len: usize) -> bool {
+            let Some(end) = at.checked_add(len.max(1)) else { return false };
+            let Some((&base, &(bytes, ..))) =
+                self.views.range(..=at).next_back().filter(|(b, w)| (**b).saturating_add(w.0) > at)
+            else {
+                return false;
+            };
+            let mut reached = base.saturating_add(bytes);
+            while reached < end {
+                let Some(&(bytes, ..)) = self.views.get(&reached).filter(|w| w.0 > 0) else { return false };
+                reached = reached.saturating_add(bytes);
+            }
+            true
+        }
+
+        /// The coalesced spans the model's views make.
+        fn spans(&self) -> BTreeMap<usize, usize> {
+            let mut spans: BTreeMap<usize, usize> = BTreeMap::new();
+            for (&base, &(bytes, ..)) in &self.views {
+                if bytes == 0 {
+                    continue;
+                }
+                let (mut start, mut end) = (base, base.saturating_add(bytes));
+                if let Some((&prev_start, &prev_end)) = spans.range(..=start).next_back() {
+                    if prev_end >= end {
+                        continue;
+                    }
+                    if prev_end >= start {
+                        spans.remove(&prev_start);
+                        start = prev_start;
+                    }
+                }
+                while let Some((&next_start, &next_end)) = spans.range(start..=end).next() {
+                    spans.remove(&next_start);
+                    end = end.max(next_end);
+                }
+                spans.insert(start, end);
+            }
+            spans
+        }
+
+        fn section_aliased(&self, section: usize) -> bool {
+            self.pages.iter().any(|(&(s, _), shown)| s == section && shown.len() >= 2)
+        }
+
+        fn aliases_of_block(&self, block: usize) -> Vec<usize> {
+            let Some((&base, &(_, section, offset))) =
+                self.views.range(..=block).next_back().filter(|(b, w)| (**b).saturating_add(w.0) > block)
+            else {
+                return Vec::new();
+            };
+            let key = (section, offset + (block - base) as u64);
+            self.pages.get(&key).map(|shown| shown.iter().copied().filter(|&at| at != block).collect()).unwrap_or_default()
+        }
+    }
+
+    /// The view-level index and the coalesced spans are the model's, and the
+    /// mapping's alias answer is exact, over random maps and unmaps (the
+    /// randomized model check of larp #1260).
+    #[test]
+    fn randomized_equivalence_with_the_block_model() {
+        let _one = crate::watch::one_test_at_a_time();
+        let (mut views, cache, mut model) = (Views::fresh(), ShownCache::new(), ReferenceViews::default());
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        const SLOTS: usize = 48;
+        const BASE: usize = 0x1_0000_0000;
+        let publish = |views: &Views, cache: &ShownCache, changed: bool| {
+            if changed {
+                cache.publish(&views.spans, views.overlapped);
+            }
+        };
+        for step in 0..800 {
+            let unaligned = if next() % 8 == 0 { ((next() as usize) % 16) * 4096 } else { 0 };
+            let at = BASE + ((next() as usize) % SLOTS) * K64 + unaligned;
+            if next() % 2 == 0 {
+                let len = [1, 2, 3, 4, 7, 8, 16][(next() as usize) % 7] * K64;
+                let section = ((next() as usize) % 4) + 1;
+                let offset = (next() % 24) * K64 as u64 + if next() % 8 == 0 { ((next() % 16) * 4096) as u64 } else { 0 };
+                let _ = views.remove_views(at, len);
+                model.remove_views(at, len);
+                let (changed, aliased) = views.insert_view(at, len, section, offset);
+                let expected = model.insert_view(at, len, section, offset);
+                assert_eq!(aliased, expected, "step {step}: alias at {at:#x} len {len:#x} section {section}");
+                publish(&views, &cache, changed);
+            } else {
+                let len = ((next() as usize) % 6) * K64;
+                let _ = views.remove_views(at, len);
+                model.remove_views(at, len);
+                publish(&views, &cache, true);
+            }
+            assert_eq!(views.spans, model.spans(), "step {step}: spans");
+            let pages: BTreeMap<(usize, u64), Vec<usize>> =
+                views.pages.iter().map(|(&key, shown)| (key, shown.clone())).collect();
+            assert_eq!(pages, model.pages, "step {step}: pages");
+            assert_eq!(
+                views.pages_twice,
+                model.pages.values().filter(|shown| shown.len() >= 2).count(),
+                "step {step}: pages_twice"
+            );
+            for section in 1..=4 {
+                if model.section_aliased(section) {
+                    assert!(views.section_aliased(section), "step {step}: section {section} alias missed");
+                }
+            }
+            if !views.overlapped {
+                for _ in 0..8 {
+                    let at = BASE + (next() as usize) % ((SLOTS + 4) * K64);
+                    let len = [0, 1, 16, 4096, K64, 3 * K64][(next() as usize) % 6];
+                    let want = model.shown(at, len);
+                    let got = cache.try_contains(at, at + len.max(1)).unwrap_or_else(|| views.contains_span(at, at + len.max(1)));
+                    assert_eq!(got, want, "step {step}: shown at {at:#x} len {len}");
+                }
+            }
+        }
+    }
+
+    /// The coalesced spans, the overflow past [`SHOWN_INLINE`], the snapshot
+    /// turning off for overlapping views, and the alias answer of a mapping.
+    #[test]
+    fn coalescing_overflow_overlap_and_aliases() {
+        let (mut views, cache) = (Views::fresh(), ShownCache::new());
+        let at = 0x10_0000;
+        assert_eq!(views.insert_view(at, K64, 1, 0), (true, false));
+        assert_eq!(views.insert_view(at + K64, K64, 2, 0), (true, false));
+        cache.publish(&views.spans, views.overlapped);
+        assert_eq!(views.spans.len(), 1, "adjacent views coalesce");
+        assert_eq!(cache.try_contains(at, at + 2 * K64), Some(true));
+        assert_eq!(cache.try_contains(at + 2 * K64, at + 2 * K64 + 1), Some(false));
+        assert_eq!(cache.try_contains(at + K64, at + 2 * K64 + 1), Some(false));
+        // A view of the same section bytes at another address: an alias.
+        let alias_at = at + 4 * K64;
+        let (changed, aliased) = views.insert_view(alias_at, K64, 1, 0);
+        assert!(changed && aliased, "the alias's section block is shared");
+        assert!(views.section_aliased(1));
+        assert_eq!(views.pages.get(&(1, 0)).cloned(), Some(vec![at, alias_at]));
+        // The same two bytes at another phase are not the same page.
+        let (_, aliased) = views.insert_view(alias_at + K64, K64, 1, 4096);
+        assert!(!aliased, "another phase never shows the same block");
+        cache.publish(&views.spans, views.overlapped);
+        // Views of one address range overlapping another: the byte-counting
+        // askings turn off.
+        assert!(!views.overlapped);
+        let _ = views.insert_view(at + 8 * K64, 2 * K64, 3, 0);
+        let (_, aliased) = views.insert_view(at + 9 * K64, K64, 4, 0);
+        assert!(!aliased, "another section's view");
+        assert!(views.overlapped, "one view inside another");
+        cache.publish(&views.spans, views.overlapped);
+        assert_eq!(cache.try_contains(at + 9 * K64, at + 9 * K64 + 1), None, "overlapping views");
+
+        // More disjoint spans than the snapshot holds: it turns off, and back
+        // on once the spans fit again.
+        let mut views = Views::fresh();
+        let cache = ShownCache::new();
+        let first = 0x1000_0000usize;
+        for i in 0..SHOWN_INLINE + 16 {
+            views.insert_view(first + i * 2 * K64, K64, 10, (i * K64) as u64);
+        }
+        cache.publish(&views.spans, views.overlapped);
+        assert_eq!(cache.count.load(Relaxed), usize::MAX);
+        assert_eq!(cache.try_contains(first, first + 1), None);
+        for i in 20..SHOWN_INLINE + 16 {
+            let _ = views.remove_views(first + i * 2 * K64, K64);
+        }
+        cache.publish(&views.spans, views.overlapped);
+        assert!(cache.count.load(Relaxed) <= SHOWN_INLINE);
+        assert_eq!(cache.try_contains(first, first + 1), Some(true));
+        assert_eq!(cache.try_contains(first + K64, first + K64 + 1), Some(false), "the gap between two views");
+    }
+
+    /// The snapshot's answer agrees with a walk of the census under a
+    /// concurrent writer (the answers a reader may see are those of some
+    /// moment).
+    #[test]
+    fn concurrent_shown_seqlock_stress() {
+        use std::sync::{Barrier, RwLock};
+        let (views, cache, done, start) =
+            (RwLock::new(Views::fresh()), ShownCache::new(), AtomicBool::new(false), Barrier::new(5));
+        let (pinned_base, pinned_len) = (0x20_0000_0000usize, 8 * K64);
+        {
+            let mut v = views.write().unwrap();
+            v.insert_view(pinned_base, pinned_len, 1, 0);
+            cache.publish(&v.spans, v.overlapped);
+        }
+        let check = |at: usize| {
+            cache.try_contains(at, at + 1).unwrap_or_else(|| views.read().unwrap().contains_span(at, at + 1))
+        };
+        std::thread::scope(|s| {
+            for r in 0..4usize {
+                let (done, start, check) = (&done, &start, &check);
+                s.spawn(move || {
+                    start.wait();
+                    for i in 0usize.. {
+                        if done.load(Acquire) {
+                            break;
+                        }
+                        assert!(check(pinned_base + ((i + r * 997) % pinned_len)));
+                        assert!(!check(0x70_0000_0000usize + (i & 0xFFF)));
+                    }
+                });
+            }
+            let (views, cache, done, start) = (&views, &cache, &done, &start);
+            s.spawn(move || {
+                start.wait();
+                for round in 0..400usize {
+                    let mut v = views.write().unwrap();
+                    let base = 0x30_0000_0000 + (round % 80) * 2 * K64;
+                    let changed = if round % 3 == 0 {
+                        v.remove_views(base, K64).1
+                    } else {
+                        v.insert_view(base, K64, 2, (round * K64) as u64).0
+                    };
+                    if changed {
+                        cache.publish(&v.spans, v.overlapped);
+                    }
+                }
+                done.store(true, Release);
+            });
+        });
+    }
+
+    /// The whole-range askings of the census (`shown_bytes`, `shown_runs`)
+    /// take no lock and no map walk through the snapshot; a partial range
+    /// still falls back to the lock, as before.
+    #[test]
+    fn the_whole_range_askings_take_no_lock() {
+        let _one = crate::watch::one_test_at_a_time();
+        let at = 0x6_4000_0000usize;
+        title_memory_view(at, 4 * K64, 0x5EC1, 0);
+        assert_eq!(shown_bytes(at, 4 * K64), Some(4 * K64 as u64));
+        assert_eq!(shown_runs(at, 4 * K64), vec![(at, 4 * K64)]);
+        if seqlock_on() {
+            let mut lock_free = false;
+            for _ in 0..512 {
+                if SHOWN.try_contains(at, at + 4 * K64) != Some(true) {
+                    // Another test's mapping changed the snapshot a moment
+                    // ago: ask again (readers take the lock meanwhile).
+                    continue;
+                }
+                let forbid = test_locks::forbid();
+                let bytes = shown_bytes(at, 4 * K64);
+                let runs = shown_runs(at, 4 * K64);
+                let locked = forbid.taken();
+                drop(forbid);
+                assert_eq!(bytes, Some(4 * K64 as u64));
+                assert_eq!(runs, vec![(at, 4 * K64)]);
+                if !locked {
+                    lock_free = true;
+                    break;
+                }
+            }
+            assert!(lock_free, "the whole-range askings fell back to the lock and the walk");
+            // A range cut short is not the snapshot's to answer: the lock is
+            // taken (the fast path is a fast path, not a second truth).
+            let forbid = test_locks::forbid();
+            assert_eq!(shown_bytes(at, 4 * K64 + 1), Some(4 * K64 as u64));
+            assert!(forbid.taken(), "a partial range answered with no lock");
+            drop(forbid);
+        }
+        views_gone(at, 4 * K64);
+        assert_eq!(shown_bytes(at, 1), None);
+        assert!(shown_runs(at, K64).is_empty());
+    }
+
+    /// The lock-free askings of the global census answer as they did, and the
+    /// alias answer of a second view of the same page is the same.
+    #[test]
+    fn global_askings_of_a_twice_mapped_page() {
+        let _one = crate::watch::one_test_at_a_time();
+        let (base, alias, section) = (0x6A00_0000_0000usize, 0x6B00_0000_0000usize, 0x7FFF_1235usize);
+        title_memory_view(base, 2 * K64, section, 0);
+        assert_eq!(shown_bytes(base, 2 * K64), Some(2 * K64 as u64));
+        assert_eq!(pages_of(base), vec![base]);
+        assert!(shown_elsewhere(base, base + 2 * K64).is_empty());
+        title_memory_view(alias, K64, section, K64 as u64);
+        assert_eq!(pages_of(base + K64), vec![base + K64, alias]);
+        assert_eq!(shown_elsewhere(base + K64, base + 2 * K64), vec![(base + K64, vec![alias])]);
+        views_gone(base, 2 * K64);
+        views_gone(alias, K64);
+        assert!(!shown_runs(base, K64).iter().any(|&(at, _)| at == base));
+        assert!(pages_of(alias).is_empty());
+    }
+
+    /// The source's benchmark, on this census (larp #1260: `shown()` 8
+    /// threads x 500k queries over 1,500 adjacent 4 MiB views, 328.43 ->
+    /// 3.69 ms; `map_joined` 50 x 64-page growth, 3,200 map/lift steps,
+    /// 16.69 -> 0.70 ms). Not run by default; the structural tests say the
+    /// fast paths are the ones measured.
+    ///
+    /// `cargo test --release -p victory-gpu --lib benchmark_titleviews -- --ignored --nocapture`
+    #[test]
+    #[ignore = "benchmark"]
+    fn benchmark_titleviews_shown_and_map_joined() {
+        use std::sync::{Mutex, RwLock};
+        use std::time::{Duration, Instant};
+
+        let (mut model, mut views, cache) = (ReferenceViews::default(), Views::fresh(), ShownCache::new());
+        for region in 0..4usize {
+            let base = 0x1_0000_0000usize * (region + 1);
+            for i in 0..375usize {
+                let (len, at, offset) = (64 * K64, base + i * 64 * K64, (i * 64 * K64) as u64);
+                model.insert_view(at, len, region + 1, offset);
+                views.insert_view(at, len, region + 1, offset);
+            }
+        }
+        cache.publish(&views.spans, views.overlapped);
+        assert_eq!(views.spans.len(), 4, "375 adjacent views a region coalesce");
+        let (old, new) = (Mutex::new(model), RwLock::new(views));
+        let probes = [(0x1_1234_0000usize, 0x1000usize), (0x2_3FFF_F000, 0x2000), (0x4_2000_0000, 0x4000), (0x9_0000_0000, 0x1000)];
+        let run_8t = |f: &(dyn Fn(usize, usize) -> bool + Sync)| -> Duration {
+            let t = Instant::now();
+            std::thread::scope(|s| {
+                for _ in 0..8usize {
+                    s.spawn(|| {
+                        let mut hits = 0usize;
+                        for i in 0..500_000usize {
+                            hits += usize::from(f(probes[i & 3].0, probes[i & 3].1));
+                        }
+                        std::hint::black_box(hits);
+                    });
+                }
+            });
+            t.elapsed()
+        };
+        let old_shown = run_8t(&|at, len| old.lock().unwrap().shown(at, len));
+        let new_shown = run_8t(&|at, len| {
+            cache.try_contains(at, at + len.max(1)).unwrap_or_else(|| new.read().unwrap().contains_span(at, at + len.max(1)))
+        });
+        // `map_joined`: a view grown one page at a time, each growth followed
+        // by the refresh's alias asks of every page of it.
+        let run_map = |f: &mut dyn FnMut(usize, u64, usize)| -> Duration {
+            let t = Instant::now();
+            for chunk in 0..50usize {
+                let (base, offset) = (0x10_0000_0000usize + chunk * 64 * K64, (chunk * 64 * K64) as u64);
+                for pages in 1..=64usize {
+                    f(base, offset, pages);
+                }
+            }
+            t.elapsed()
+        };
+        let mut reference = ReferenceViews::default();
+        let old_map = run_map(&mut |base, offset, pages| {
+            if pages > 1 {
+                reference.remove_views(base, (pages - 1) * K64);
+            }
+            reference.insert_view(base, pages * K64, 1, offset);
+            for p in 0..pages {
+                std::hint::black_box(reference.aliases_of_block(base + p * K64));
+            }
+        });
+        let mut grown = Views::fresh();
+        let new_map = run_map(&mut |base, offset, pages| {
+            if pages > 1 {
+                let _ = grown.remove_views(base, (pages - 1) * K64);
+            }
+            let _ = grown.insert_view(base, pages * K64, 1, offset);
+            if grown.section_aliased(1) {
+                for p in 0..pages {
+                    std::hint::black_box(grown.pages.get(&(1, offset + (p * K64) as u64)).map(|shown| shown.len()));
+                }
+            }
+        });
+        eprintln!(
+            "shown() 8T x 500k (1,500 adjacent 4 MiB views / 6 GiB): old={:.2} ms -> new={:.2} ms ({:.2}x)\n\
+             map_joined 50x64 growth (3,200 map/lift steps): old={:.2} ms -> new={:.2} ms ({:.2}x)",
+            old_shown.as_secs_f64() * 1e3,
+            new_shown.as_secs_f64() * 1e3,
+            old_shown.as_secs_f64() / new_shown.as_secs_f64(),
+            old_map.as_secs_f64() * 1e3,
+            new_map.as_secs_f64() * 1e3,
+            old_map.as_secs_f64() / new_map.as_secs_f64(),
+        );
     }
 }
