@@ -1207,6 +1207,35 @@ fn end() {
     unsafe { TerminateProcess(GetCurrentProcess(), victory_core::restart::exit_code(0) as u32) };
 }
 
+/// The title's message pump, the host's own. When it finds nothing the queue is
+/// empty and every message before it has been dispatched: the mouse camera
+/// dates the motion those brought by that moment (`gameinput::peek_found_nothing`
+/// -> `mousehook::pump_done`, #3706).
+pub extern "system" fn PeekMessageA(
+    message: *mut wm::MSG,
+    hwnd: HWND,
+    min: u32,
+    max: u32,
+    remove: u32,
+) -> i32 {
+    // SAFETY: the title's own arguments, forwarded.
+    let found = unsafe { wm::PeekMessageA(message, hwnd, min, max, remove) };
+    if found == 0 {
+        super::gameinput::peek_found_nothing(hwnd as usize, min, max);
+    }
+    found
+}
+
+/// The one export the title's ANSI message API set is answered for: the rest of
+/// that set stays the host's, and no other DLL name is answered with it.
+pub(crate) fn message_module() -> HleModule {
+    HleModule {
+        name: "lifecycle-message",
+        dlls: &["ext-ms-win-rtcore-ntuser-message-ansi-*"],
+        exports: vec![hle_export!(PeekMessageA)],
+    }
+}
+
 pub(crate) fn module() -> HleModule {
     HleModule {
         name: "lifecycle",
@@ -1836,5 +1865,38 @@ mod tests {
         assert_eq!(borderless.mode(), WindowMode::Borderless);
         let saved = borderless.saved.as_ref().expect("still the launch's state");
         assert_eq!(saved.placement.rcNormalPosition.left, 5);
+    }
+
+    #[test]
+    fn the_message_api_set_is_answered_for_the_pump_alone() {
+        use crate::registry::lookup;
+
+        let message = "ext-ms-win-rtcore-ntuser-message-ansi-l1-1-0.dll";
+        let window = "ext-ms-win-rtcore-ntuser-window-l1-1-0.dll";
+        let notify = "api-ms-win-core-psm-appnotify-l1-1-0.dll";
+        assert_eq!(
+            lookup(message, "PeekMessageA"),
+            Some(super::PeekMessageA as *const () as usize)
+        );
+        // Nothing else of ours answers under the message set's name: the host's
+        // own does.
+        for name in [
+            "CreateWindowExA",
+            "CreateWindowExW",
+            "RegisterAppStateChangeNotification",
+            "UnregisterAppStateChangeNotification",
+            "RegisterAppConstrainedChangeNotification",
+            "UnregisterAppConstrainedChangeNotification",
+            "DispatchMessageA",
+            "GetMessageA",
+        ] {
+            assert_eq!(lookup(message, name), None, "{name}");
+        }
+        // And the pump is not answered under the names the window and
+        // notification exports have.
+        assert_eq!(lookup(window, "PeekMessageA"), None);
+        assert_eq!(lookup(notify, "PeekMessageA"), None);
+        assert!(lookup(window, "CreateWindowExA").is_some());
+        assert!(lookup(notify, "RegisterAppStateChangeNotification").is_some());
     }
 }

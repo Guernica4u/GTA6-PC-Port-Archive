@@ -71,6 +71,10 @@ pub(crate) fn all() -> Vec<HleModule> {
     all.push(files::module());
     #[cfg(windows)]
     all.push(lifecycle::module());
+    // The title's ANSI message API set: `PeekMessageA` alone, so the direct
+    // mouse camera can date the motion a pump dispatched (#3706).
+    #[cfg(windows)]
+    all.push(lifecycle::message_module());
     #[cfg(windows)]
     all.push(net::module());
     all.push(rpcrt4::module());

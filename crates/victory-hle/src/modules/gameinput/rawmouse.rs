@@ -252,13 +252,14 @@ mod imp {
     }
 
     /// Feed one `WM_INPUT` message. Called from the title window's procedure;
-    /// never consumes the message.
-    pub fn input(lparam: isize) {
+    /// never consumes the message. Returns the relative counts the report
+    /// brought (`None`: not a relative mouse report).
+    pub fn input(lparam: isize) -> Option<(i32, i32)> {
         if !LIVE.load(Ordering::Relaxed) {
-            return;
+            return None;
         }
         if !super::super::CURSOR_LOCKED.load(Ordering::Relaxed) {
-            return;
+            return None;
         }
         // The overlay menu, Free-Cam or the phone owns the pointer: do not
         // bank motion the title will not use.
@@ -268,7 +269,7 @@ mod imp {
         {
             let mut raw = lock();
             raw.pause();
-            return;
+            return None;
         }
         let mut data = MaybeUninit::<RAWINPUT>::zeroed();
         let mut size = size_of::<RAWINPUT>() as u32;
@@ -284,12 +285,12 @@ mod imp {
             )
         };
         if got == u32::MAX {
-            return;
+            return None;
         }
         // SAFETY: `GetRawInputData` wrote a RAWINPUT when it did not fail.
         let data = unsafe { data.assume_init() };
         if data.header.dwType != RIM_TYPEMOUSE {
-            return;
+            return None;
         }
         // SAFETY: the header says this union arm is the mouse.
         let mouse = unsafe { data.data.mouse };
@@ -297,6 +298,17 @@ mod imp {
         let mut raw = lock();
         if raw.enabled && raw.registered {
             raw.add_packet(relative, mouse.lLastX, mouse.lLastY);
+        }
+        relative.then_some((mouse.lLastX, mouse.lLastY))
+    }
+
+    /// The window the sink was registered on (0: not registered).
+    pub fn target() -> usize {
+        let raw = lock();
+        if raw.registered {
+            raw.target as usize
+        } else {
+            0
         }
     }
 
@@ -422,7 +434,7 @@ mod imp {
 }
 
 #[cfg(windows)]
-pub(super) use imp::{begin, end, ensure, input, pause, take};
+pub(super) use imp::{begin, end, ensure, input, pause, take, target};
 
 #[cfg(test)]
 mod tests {

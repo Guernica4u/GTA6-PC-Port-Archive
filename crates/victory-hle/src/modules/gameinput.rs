@@ -33,9 +33,49 @@ mod rawmouse;
 
 /// Feeds one `WM_INPUT` message to the KB+M raw sink. No-op unless the layer
 /// registered it (`VICTORY_KBM_GTA=1` and `VICTORY_MOUSE_RAW` not zero).
+///
+/// The report also feeds the direct mouse camera here, on the thread that
+/// dispatches the window's raw input: that thread's message pump is what dates
+/// the motion for the camera's even hand-out (`mousehook::pump_done`, #3706).
+/// The 8 ms poll must not add the same counts again.
 #[cfg(windows)]
 pub(crate) fn raw_mouse_input(lparam: isize) {
-    rawmouse::input(lparam);
+    let Some((dx, dy)) = rawmouse::input(lparam) else {
+        return;
+    };
+    if dx != 0 || dy != 0 {
+        crate::vehicle::note_mouse_motion();
+    }
+    // Only while the KB+M layer's capture owns the mouse (the poll still gates
+    // whether the camera or the right stick gets it).
+    if CURSOR_LOCKED.load(Ordering::Relaxed) && mousehook::active() {
+        mousehook::add_motion(dx, dy);
+    }
+}
+
+/// Whether a `PeekMessageA` for `hwnd` and the message range `min..=max` that
+/// found nothing means the capturing window's raw input has all been
+/// dispatched: the mouse is captured, and the peek would have found a
+/// `WM_INPUT` for that window had one been queued.
+#[cfg(windows)]
+fn empty_peek_covers_capture(captured: bool, capture_hwnd: usize, hwnd: usize, min: u32, max: u32) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::WM_INPUT;
+    captured
+        && capture_hwnd != 0
+        && (hwnd == 0 || hwnd == capture_hwnd)
+        && ((min == 0 && max == 0) || (min..=max).contains(&WM_INPUT))
+}
+
+/// The title's `PeekMessageA` found nothing: if that says the capturing
+/// window's raw input is dispatched, the direct camera dates the motion it
+/// brought (`mousehook::pump_done`, which takes it only from the thread that
+/// dispatches that input).
+#[cfg(windows)]
+pub(crate) fn peek_found_nothing(hwnd: usize, min: u32, max: u32) {
+    let captured = CURSOR_LOCKED.load(Ordering::Relaxed);
+    if empty_peek_covers_capture(captured, rawmouse::target(), hwnd, min, max) {
+        mousehook::pump_done();
+    }
 }
 
 /// The documented errors.
@@ -2093,9 +2133,11 @@ mod host {
                 self.raw_live = raw_counts.is_some() && self.mouse_locked;
                 if self.mouse_locked {
                     raw = (dx, dy);
-                    if dx != 0 || dy != 0 {
+                    if (dx != 0 || dy != 0) && !self.raw_live {
                         // The vehicle camera's `auto` mode holds it free for
-                        // 1.5 s after the mouse moved (`crate::vehicle`).
+                        // 1.5 s after the mouse moved (`crate::vehicle`). The
+                        // raw path noted this already in `raw_mouse_input`, on
+                        // the window thread.
                         crate::vehicle::note_mouse_motion();
                     }
                     self.mouse_look
@@ -2111,13 +2153,18 @@ mod host {
 
             // `VICTORY_MOUSE_CAMERA` (requires `VICTORY_KBM_GTA=1`): while the
             // title asks for its look camera and no wheel or menu may be up,
-            // the raw counts go to the camera hook and the right stick reads
+            // the motion goes to the camera hook and the right stick reads
             // rest. Otherwise the counts stay on the stick as before, and
             // anything banked is dropped so the view cannot jump later.
+            // The raw path already fed the camera in `raw_mouse_input` (window
+            // thread, whose pump dates the motion); the cursor fallback feeds it
+            // here, from the poll thread.
             if self.mouse_locked && super::mousehook::active() {
                 super::mousehook::refresh_radial_wheel_cache();
                 if super::mousehook::camera_live() {
-                    super::mousehook::add_motion(raw.0, raw.1);
+                    if !self.raw_live {
+                        super::mousehook::add_motion(raw.0, raw.1);
+                    }
                     right_x = 0.0;
                     right_y = 0.0;
                 } else {
@@ -2881,5 +2928,27 @@ mod tests {
             assert!(!note_mouse_activity());
             assert!(!GAMEPAD_CURSOR_HIDDEN.load(Ordering::Acquire));
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn an_empty_peek_dates_the_motion_only_when_it_covers_the_capturing_windows_input() {
+        use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+        let window = 0x1234;
+        // Unfiltered, or for the capturing window, or a range that holds
+        // `WM_INPUT`.
+        assert!(empty_peek_covers_capture(true, window, 0, 0, 0));
+        assert!(empty_peek_covers_capture(true, window, window, 0, 0));
+        assert!(empty_peek_covers_capture(true, window, 0, wm::WM_INPUT, wm::WM_INPUT));
+        assert!(empty_peek_covers_capture(true, window, 0, 0x00f0, 0x0109));
+        // Not captured, or no capturing window.
+        assert!(!empty_peek_covers_capture(false, window, 0, 0, 0));
+        assert!(!empty_peek_covers_capture(true, 0, 0, 0, 0));
+        // Another window's messages, or the thread's own only (`-1`).
+        assert!(!empty_peek_covers_capture(true, window, 0x5678, 0, 0));
+        assert!(!empty_peek_covers_capture(true, window, usize::MAX, 0, 0));
+        // A range without `WM_INPUT`: raw input may still be queued.
+        assert!(!empty_peek_covers_capture(true, window, 0, 0x0100, 0x0109));
+        assert!(!empty_peek_covers_capture(true, window, 0, wm::WM_QUIT, wm::WM_QUIT));
     }
 }
