@@ -2535,3 +2535,25 @@ fn v_cndmask_b32_sdwa_and_dpp_do_not_propagate_stale_f16_vals() {
         assert_eq!(got, 1.0f32.to_bits(), "{backend}: v_cndmask_b32_dpp f16 lane 0");
     });
 }
+
+/// larp #3251: the title sizes its screen-space reflection ray bins with
+/// `ceil(w * rcp(w / 2))`; for `w` 1968 that is 2, but a host whose divide returns `1/984` one ULP
+/// high gets 3 (the console returns 2), and the rays land in the wrong bins. The corrected
+/// reciprocal has to keep it 2 on every host (`VICTORY_FAST_MATH` off leaves the plan divide).
+#[test]
+fn a_corrected_reciprocal_keeps_the_titles_ceil_at_two_on_every_host() {
+    // v2 = rcp(v1); v2 = 1968 * v2; v0 = ceil(v2)
+    let shader = build_valu_cs(&[
+        vop1(0x02A, 2, vgpr(1)),
+        vop2(0x008, 2, 255, 2),
+        1968.0f32.to_bits(),
+        vop1(0x022, 0, vgpr(2)),
+    ]);
+    run_cases(
+        &shader,
+        &[[984.0f32.to_bits(), 0, 0, 0]],
+        |backend, _, _, got| {
+            assert_eq!(got, 2.0f32.to_bits(), "{backend}: ceil(1968 * rcp(984))");
+        },
+    );
+}

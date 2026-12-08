@@ -135,6 +135,10 @@ pub(crate) struct Lowered {
     /// `rawBufferLoad`s the lowering marked pure (`Module::pure_reads`).
     #[cfg(test)]
     pub pure_reads: u32,
+    /// Reciprocals corrected to the rounded quotient
+    /// ([`valu::Lower::rcp_rounded`]).
+    #[cfg(test)]
+    pub rcp_corrections: u32,
 }
 
 pub(crate) struct Parts<'a> {
@@ -682,6 +686,9 @@ struct Lower<'a> {
     rq_merge_phis: HashMap<usize, V>,
     /// `(tlas_root_slot, table_root_slot, table_dword)` of the lifted queries.
     tlas_srvs: Vec<(u8, u8, u32)>,
+    /// Who reads each value, built on the first reciprocal correction question
+    /// ([`valu::Lower::rcp_quantized`]).
+    rcp_readers: Option<valu::RcpReaders>,
 }
 
 /// Iterations after which a loop is left (per entry into it), unless
@@ -1241,6 +1248,7 @@ impl<'a> Lower<'a> {
             x,
             gs,
             bad,
+            rcp_readers: None,
             lane_fail: HashMap::new(),
             vals: HashMap::new(),
             floats: HashMap::new(),
@@ -2205,6 +2213,8 @@ impl<'a> Lower<'a> {
             early_depth: self.s.flags & flags::EARLY_DEPTH != 0,
             #[cfg(test)]
             pure_reads: self.s.m.pure_reads.len() as u32,
+            #[cfg(test)]
+            rcp_corrections: self.s.rcp_corrections,
             dxil: self.s.finish(),
             user_data,
             samplers: self.samplers,
