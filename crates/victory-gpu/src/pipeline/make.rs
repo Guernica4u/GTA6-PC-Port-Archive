@@ -749,6 +749,81 @@ fn leave_out() -> &'static [String] {
     HASHES.get_or_init(|| parse_leave_out(&std::env::var("VICTORY_LEAVE_OUT").unwrap_or_default()))
 }
 
+/// The breakable-glass prepass AMD's shader compiler crashes on (RX 9060/9070,
+/// amdxc64): skipped on AMD cards unless `VICTORY_AMD_GLASS_PREPASS=1`.
+const AMD_GLASS_PREPASS: &str = "cad3ecfdcdcf2a7d";
+
+/// The mesh program at whose dispatch AMD's RX 9000 driver loses the device
+/// (page fault, 0x887A0006): skipped by default on an RX 9000 card
+/// (`VICTORY_AMD_LEAVE_OUT=off` draws it).
+const AMD_MESH_RX9000: &str = "06a8af4c912176a2";
+
+/// The other mesh program a second crash record stopped at: skipped only when
+/// `VICTORY_AMD_LEAVE_OUT` names it.
+const AMD_MESH_ASKED: &str = "4cc64e0e379e2541";
+
+/// Whether an AMD PCI device id is an RX 9000 card (RDNA 4: Navi 48 0x7550,
+/// Navi 44 0x7590), by the id and not by its driver.
+fn amd_rx9000(device_id: u32) -> bool {
+    device_id & 0xff00 == 0x7500
+}
+
+/// The programs `VICTORY_AMD_LEAVE_OUT` leaves out on an AMD card: unset or
+/// `default`, [`AMD_MESH_RX9000`] on an RX 9000 card and none on others; `off`
+/// (or `0`, `none`), none; else a list of `default`, `on` (or `1`: that
+/// program on any AMD card) and 16-digit hashes, as `default,4cc64e0e379e2541`.
+/// A list without `default` replaces it.
+fn amd_leave_out_list(value: Option<&str>, rx9000: bool) -> Vec<String> {
+    let value = value.map(str::trim).filter(|v| !v.is_empty()).unwrap_or("default");
+    if matches!(value.to_ascii_lowercase().as_str(), "off" | "0" | "none") {
+        return Vec::new();
+    }
+    let mut list = Vec::new();
+    for token in value.split(',').map(|t| t.trim().to_ascii_lowercase()) {
+        let add = match token.as_str() {
+            "default" if rx9000 => AMD_MESH_RX9000.to_owned(),
+            "default" => continue,
+            "on" | "1" => AMD_MESH_RX9000.to_owned(),
+            h if h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit()) => token,
+            _ => continue,
+        };
+        if !list.contains(&add) {
+            list.push(add);
+        }
+    }
+    list
+}
+
+/// [`amd_leave_out_list`] for this host: none on a card that is not AMD's.
+fn amd_leave_out() -> &'static [String] {
+    static HASHES: OnceLock<Vec<String>> = OnceLock::new();
+    HASHES.get_or_init(|| {
+        match crate::host::host().and_then(|h| h.adapter_ids()) {
+            Some((0x1002, device)) => amd_leave_out_list(
+                std::env::var("VICTORY_AMD_LEAVE_OUT").ok().as_deref(),
+                amd_rx9000(device),
+            ),
+            _ => Vec::new(),
+        }
+    })
+}
+
+/// The prepass is skipped on every AMD card; `VICTORY_AMD_GLASS_PREPASS=1`
+/// keeps it (the glass then needs the card's compiler not to crash).
+fn amd_glass_left_out(shaders: &[Arc<Shader>]) -> bool {
+    static KEEP: OnceLock<bool> = OnceLock::new();
+    if *KEEP.get_or_init(|| std::env::var_os("VICTORY_AMD_GLASS_PREPASS").is_some_and(|v| v == "1")) {
+        return false;
+    }
+    static IS_AMD: OnceLock<bool> = OnceLock::new();
+    let is_amd = *IS_AMD.get_or_init(|| {
+        crate::host::host()
+            .and_then(|h| h.adapter_ids())
+            .is_some_and(|(vendor, _)| vendor == 0x1002)
+    });
+    is_amd && shaders.iter().any(|s| s.hash.eq_ignore_ascii_case(AMD_GLASS_PREPASS))
+}
+
 /// Tiled volumetric water lighting (`water_shading:CS_TransmissionVolumetrics_Tiled`
 /// and `_Tiled_LocalLights`): single-wave64 compute shaders that only lower
 /// via wave-wide fallback on 32-lane NVIDIA hosts, leaving dark rectangular
@@ -802,6 +877,18 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
     let listed = leave_out();
     if !listed.is_empty() && shaders.iter().any(|s| listed.contains(&s.hash)) {
         return Some("named in VICTORY_LEAVE_OUT");
+    }
+    if amd_glass_left_out(shaders) {
+        return Some("AMD breakable-glass prepass (amdxc64 crash; VICTORY_AMD_GLASS_PREPASS=1 keeps it)");
+    }
+    if let Some(h) = amd_leave_out().iter().find(|h| shaders.iter().any(|s| s.hash == **h)) {
+        return Some(if h == AMD_MESH_RX9000 {
+            "AMD RX 9000: the driver loses the device at this mesh dispatch (VICTORY_AMD_LEAVE_OUT=off draws it)"
+        } else if h == AMD_MESH_ASKED {
+            "AMD: second mesh crash record, named in VICTORY_AMD_LEAVE_OUT"
+        } else {
+            "AMD: named in VICTORY_AMD_LEAVE_OUT"
+        });
     }
     if water_light_left_out(shaders) {
         return Some("water tiled light on NVIDIA wave32 (dark tile blocks; VICTORY_WATER_LIGHT=1 runs it)");
@@ -1654,6 +1741,22 @@ mod tests {
     }
 
     #[test]
+    fn amd_rx9000_ids_and_default_leave_out() {
+        assert!(amd_rx9000(0x7550));
+        assert!(amd_rx9000(0x7590));
+        assert!(!amd_rx9000(0x744c), "RX 7000 is not an RX 9000");
+        assert_eq!(amd_leave_out_list(None, true), vec![AMD_MESH_RX9000.to_owned()]);
+        assert!(amd_leave_out_list(None, false).is_empty());
+        assert!(amd_leave_out_list(Some("off"), true).is_empty());
+        assert_eq!(amd_leave_out_list(Some("on"), false), vec![AMD_MESH_RX9000.to_owned()]);
+        assert_eq!(
+            amd_leave_out_list(Some("4cc64e0e379e2541"), true),
+            vec![AMD_MESH_ASKED.to_owned()]
+        );
+        assert_eq!(amd_leave_out_list(Some("default,4CC64E0E379E2541"), true).len(), 2);
+    }
+
+    #[test]
     fn unasked_release_policy_keeps_compute_screen_and_unbacked_pipelines() {
         // Pre-warmed non-screen graphics PSO backed on disk: eligible for release.
         assert!(should_release_unasked(false, false, true, true));
@@ -1850,3 +1953,4 @@ mod tests {
         assert_eq!(p_compute.stall_kind(), "compute");
     }
 }
+

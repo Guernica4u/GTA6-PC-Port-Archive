@@ -5577,6 +5577,14 @@ mod segment_tight {
 }
 
 impl Host {
+    /// The DXGI vendor and device ids of the adapter this host runs on.
+    pub(crate) fn adapter_ids(&self) -> Option<(u32, u32)> {
+        let adapter: IDXGIAdapter1 = self.adapter.as_ref()?.cast().ok()?;
+        // SAFETY: a plain description query.
+        let desc = unsafe { adapter.GetDesc1() }.ok()?;
+        Some((desc.VendorId, desc.DeviceId))
+    }
+
     /// Whether the host runs mesh shaders at shader model 6.6 (translated
     /// mesh shaders need both); logged once.
     pub(crate) fn mesh_shaders(&self) -> bool {
