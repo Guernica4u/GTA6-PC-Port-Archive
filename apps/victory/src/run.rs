@@ -737,6 +737,16 @@ pub fn run(
         // The PadHaptics submix on the DualSense's actuators (VICTORY_DUALSENSE).
         // SAFETY: as above.
         unsafe { victory_loader::haptics::apply_asked(image.base(), size) };
+        // The HID rumble writer hands its scalar `SetRumbleState` levels to the
+        // fused actuator waveform and keeps the controller's rumble mode bits
+        // clear while USB audio haptics streams (gamingwithhomie/larp#1909);
+        // without the stream the writer sends ordinary HID rumble reports.
+        victory_hle::modules::gameinput::set_rumble_sink(Some(
+            victory_loader::haptics::rumble_sink,
+        ));
+        victory_loader::haptics::set_streaming_reporter(Some(|on| {
+            victory_hle::modules::gameinput::set_usb_haptics_streaming(on)
+        }));
     }
     if !execute {
         println!("not executing (pass --execute to start the title)");

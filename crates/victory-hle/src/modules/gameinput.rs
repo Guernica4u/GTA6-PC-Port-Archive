@@ -13,7 +13,7 @@ use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::ops::Deref;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::thread::ThreadId;
 use std::time::{Duration, Instant};
@@ -30,6 +30,52 @@ pub mod mousehook;
 /// Raw Input mouse counts for the KB+M layer (`VICTORY_MOUSE_RAW`).
 #[cfg(windows)]
 mod rawmouse;
+
+// ---------------------------------------------------------------------------
+// The loader's USB DualSense audio-haptics stream and the HID rumble writer
+// live either side of the crate border (haptics is in `victory-loader`, the
+// HID pad reader here). These two switches are the whole bridge: the loader
+// says when its 4-channel WASAPI stream owns the actuators, and hands over a
+// sink for the title's `SetRumbleState` levels so scalar rumble can be fused
+// into that stream instead of switching the controller to HID rumble
+// emulation (which mutes USB audio haptics — see gamingwithhomie/larp#1909).
+// ---------------------------------------------------------------------------
+
+/// Whether the loader's 4-channel USB DualSense audio-haptics stream is
+/// streaming right now. While it is, HID rumble keeps the DualSense's
+/// mode-select bits clear so the hardware does not mute USB channels 3 and 4.
+static USB_HAPTICS_STREAMING: AtomicBool = AtomicBool::new(false);
+
+/// Called by the loader's `haptics` module when its WASAPI stream starts or stops.
+pub fn set_usb_haptics_streaming(on: bool) {
+    USB_HAPTICS_STREAMING.store(on, Ordering::Release);
+}
+
+/// Whether USB audio haptics currently owns a wired DualSense's actuators.
+pub fn usb_haptics_streaming() -> bool {
+    USB_HAPTICS_STREAMING.load(Ordering::Acquire)
+}
+
+/// A sink for `SetRumbleState` motor levels (each `0.0..=1.0`) while USB audio
+/// haptics streams: the loader's haptics module fuses them into the 48 kHz
+/// actuator waveform.
+pub type RumbleSink = fn(low: f32, high: f32);
+
+static RUMBLE_SINK: AtomicUsize = AtomicUsize::new(0);
+
+/// Registers (or with `None`, clears) the rumble sink; called by the loader's
+/// `haptics` module when its hook is installed.
+pub fn set_rumble_sink(sink: Option<RumbleSink>) {
+    RUMBLE_SINK.store(sink.map_or(0, |f| f as usize), Ordering::Release);
+}
+
+/// The registered sink, if any.
+pub(crate) fn rumble_sink() -> Option<RumbleSink> {
+    let at = RUMBLE_SINK.load(Ordering::Acquire);
+    // SAFETY: only `set_rumble_sink` stores, and only a real `fn(f32, f32)`
+    // address it was given; a cleared sink is zero and never transmuted.
+    (at != 0).then(|| unsafe { std::mem::transmute::<usize, RumbleSink>(at) })
+}
 
 /// Feeds one `WM_INPUT` message to the KB+M raw sink. No-op unless the layer
 /// registered it (`VICTORY_KBM_GTA=1` and `VICTORY_MOUSE_RAW` not zero).
