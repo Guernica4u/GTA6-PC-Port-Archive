@@ -53,9 +53,9 @@ pub use scrub::nan_scrub_key;
 pub use settings::{
     PixelMask, bvh_va_cache_on, heap_first_lane, host_amd, host_hw_bvh_active, host_hw_bvh_opcode,
     host_max_wave, host_native_fp16, host_nvidia, host_settings, hw_bvh_switch, legacy_mul_key,
-    nvidia_mode, parse_nvidia_mode, resolve_heap_first_lane, set_host_amd, set_host_hw_bvh,
-    set_host_max_wave, set_host_native_fp16, set_host_nvidia, set_host_rdna, set_thread_max_wave,
-    with_pixel_mask,
+    nvidia_mode, parse_nvidia_mode, resolve_heap_first_lane, resolve_uniform_loads, set_host_amd,
+    set_host_hw_bvh, set_host_max_wave, set_host_native_fp16, set_host_nvidia, set_host_rdna,
+    set_thread_max_wave, uniform_loads, with_pixel_mask,
 };
 pub(super) use settings::*;
 pub(super) use wave_plan::*;
@@ -135,6 +135,9 @@ pub(crate) struct Lowered {
     /// `rawBufferLoad`s the lowering marked pure (`Module::pure_reads`).
     #[cfg(test)]
     pub pure_reads: u32,
+    /// Wave-uniform loads marked lane-first (`VICTORY_UNIFORM_LOADS`).
+    #[cfg(test)]
+    pub uniform_reads: u32,
 }
 
 pub(crate) struct Parts<'a> {
@@ -2189,6 +2192,19 @@ impl<'a> Lower<'a> {
         let tlas_srvs = std::mem::take(&mut self.tlas_srvs);
         let cmp_samplers = self.s.cmp_samplers;
         let wave_size = self.s.wave_size;
+        #[cfg(test)]
+        let (pure_reads, wave_ops, early_depth, nonuniform_handles, zero_tests) = (
+            self.s.m.pure_reads.len() as u32,
+            self.s.flags & flags::WAVE_OPS != 0,
+            self.s.flags & flags::EARLY_DEPTH != 0,
+            self.s.nonuniform_handles,
+            self.s.zero_tests,
+        );
+        // The container (and, before it, the wave-uniform loads the clean-up
+        // leaves the module with).
+        let dxil = self.s.finish();
+        #[cfg(test)]
+        let uniform_reads = super::shader::LAST_UNIFORM_READS.with(|c| c.get());
         Ok(Lowered {
             wave_size,
             cmp_samplers,
@@ -2196,16 +2212,18 @@ impl<'a> Lower<'a> {
             root_srvs,
             root_uavs,
             #[cfg(test)]
-            nonuniform_handles: self.s.nonuniform_handles,
+            nonuniform_handles,
             #[cfg(test)]
-            zero_tests: self.s.zero_tests,
+            zero_tests,
             #[cfg(test)]
-            wave_ops: self.s.flags & flags::WAVE_OPS != 0,
+            wave_ops,
             #[cfg(test)]
-            early_depth: self.s.flags & flags::EARLY_DEPTH != 0,
+            early_depth,
             #[cfg(test)]
-            pure_reads: self.s.m.pure_reads.len() as u32,
-            dxil: self.s.finish(),
+            pure_reads,
+            #[cfg(test)]
+            uniform_reads,
+            dxil,
             user_data,
             samplers: self.samplers,
             tlas_srvs,

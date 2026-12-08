@@ -344,6 +344,13 @@ pub fn raw_views() -> u32 {
     RAW_VIEWS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The wave-uniform loads [`Shader::finish`] marked in this thread's last
+    /// translation (`VICTORY_UNIFORM_LOADS`, for `Lowered`'s tests).
+    pub(crate) static LAST_UNIFORM_READS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
 pub(crate) struct Shader {
     pub m: Module,
     pub t: Types,
@@ -1014,6 +1021,21 @@ impl Shader {
         // address), as DXC counts them: ranges declared below, not views
         // picked from the heap (VIctory a1a2077a).
         let compute = self.threads.is_some() && self.mesh.is_none() && self.geometry.is_none();
+        // A compute program's buffer and texture reads at provably wave-uniform
+        // addresses go through `WaveReadLaneFirst` (`VICTORY_UNIFORM_LOADS`), so
+        // the AMD compiler keeps each element in a scalar register: cool_fox
+        // `1e316adbe`, one of the title's compute shaders 198 VGPRs and 7 waves
+        // to 192 and 8. After the clean-up, whose fold would take these for
+        // reads of uniform values and drop them. Exact: every lane that runs
+        // the read reads the same element, and the read itself stays.
+        if compute && super::uniform_loads() {
+            let marked = self.m.uniform_reads();
+            if marked > 0 {
+                self.flags |= flags::WAVE_OPS;
+            }
+            #[cfg(test)]
+            LAST_UNIFORM_READS.with(|c| c.set(marked));
+        }
         if !self.root_uavs.is_empty() && !self.pixel && !compute {
             self.flags |= flags::UAVS_EVERY_STAGE;
         }

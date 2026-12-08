@@ -2158,3 +2158,129 @@ fn waterfall_with_divergent_uniform_heap_handle_does_not_collapse() {
         "waterfall loop whose payload creates a non-uniform-indexed uniform heap handle must NOT collapse"
     );
 }
+
+/// A program with one raw-buffer read at `uniform`'s address: a constant
+/// when it is, a per-lane index (`loadInput`) when it is not. Returns the
+/// module and the element the read gives (an extract of it).
+fn raw_read_program(uniform: bool) -> (Module, V) {
+    let mut m = Module::default();
+    let i1t = m.int(1);
+    let i8t = m.int(8);
+    let i32t = m.int(32);
+    let f32t = m.float();
+    let void = m.void();
+    let handle = m.named_struct("dx.types.Handle", vec![i32t]);
+    let res_ret = m.named_struct("dx.types.ResRet.f32", vec![f32t, f32t, f32t, f32t, i32t]);
+    let props = m.named_struct("dx.types.ResourceProperties", vec![i32t, i32t]);
+    let create_ty = m.func_ty(handle, vec![i32t, i32t, i1t, i1t]);
+    let create = m.function("dx.op.createHandleFromHeap", create_ty, Some(Attr::ReadNone), false);
+    let annotate_ty = m.func_ty(handle, vec![i32t, handle, props]);
+    let annotate = m.function("dx.op.annotateHandle", annotate_ty, Some(Attr::ReadNone), false);
+    let load_ty = m.func_ty(res_ret, vec![i32t, handle, i32t, i32t, i8t, i32t]);
+    let load = m.function("dx.op.rawBufferLoad.f32", load_ty, Some(Attr::ReadOnly), false);
+    let group_ty = m.func_ty(i32t, vec![i32t, i32t]);
+    let group = m.function("dx.op.groupId.i32", group_ty, Some(Attr::ReadNone), false);
+    let lane_ty = m.func_ty(i32t, vec![i32t, i32t, i32t]);
+    let lane = m.function("dx.op.loadInput.i32", lane_ty, Some(Attr::ReadNone), false);
+    let store_ty = m.func_ty(void, vec![i32t, i32t]);
+    let store = m.function("dx.op.bufferStore.i32", store_ty, Some(Attr::NoUnwind), false);
+    let main_ty = m.func_ty(void, vec![]);
+    m.ptr(main_ty);
+    m.function("main", main_ty, None, true);
+    let b = m.new_block();
+    let (k218, k94, k216, k11, k0, k4, k118) = (
+        m.i32(218),
+        m.i32(94),
+        m.i32(216),
+        m.i32(11),
+        m.i32(0),
+        m.i32(4),
+        m.i32(118),
+    );
+    let bfalse = m.bool(false);
+    // A heap index the wave agrees on: the group's id (the object the read
+    // is of is the whole group's), or lane 4's own input.
+    let index = m.call(b, group, vec![k94, k0]);
+    let address = if uniform {
+        k0
+    } else {
+        m.call(b, lane, vec![k4, k0, k0])
+    };
+    let created = m.call(b, create, vec![k218, index, bfalse, bfalse]);
+    let words = m.aggregate(props, &[k11, k0]);
+    let handle = m.call(b, annotate, vec![k216, created, words]);
+    let undef = m.undef(i32t);
+    let mask = m.i8(1);
+    let loaded = m.call(b, load, vec![handle, address, undef, mask, k4]);
+    let element = m.extract(b, loaded, 0);
+    m.call(b, store, vec![element, k118]);
+    m.terminate(b, Term::Ret);
+    (m, element)
+}
+
+#[test]
+fn a_read_at_a_wave_uniform_address_is_marked_wave_uniform() {
+    let (mut m, element) = raw_read_program(true);
+    let marked = m.uniform_reads();
+    assert_eq!(marked, 1, "the one element of the read");
+    let rlf: Vec<u32> = m
+        .insts
+        .iter()
+        .enumerate()
+        .filter_map(|(id, inst)| match &inst.op {
+            Op::Call(f, args)
+                if m.funcs[*f as usize].name.starts_with("dx.op.waveReadLaneFirst.")
+                    && m.int_k(args[0]) == Some((32, 118)) =>
+            {
+                Some(id as u32)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(rlf.len(), 1);
+    // The element is read once for the wave, and every read of it is the
+    // wave's value; the lane-first call still reads the element.
+    let V::Inst(e) = element else { panic!("an extract") };
+    let mut uses = 0;
+    for inst in &m.insts {
+        for_each_operand(&inst.op, |v| {
+            if v == V::Inst(e) {
+                uses += 1;
+            }
+        });
+    }
+    for blk in &m.blocks {
+        if let Some(Term::CondBr(V::Inst(c), _, _)) = blk.term
+            && c == e
+        {
+            uses += 1;
+        }
+    }
+    assert_eq!(uses, 1, "the element is read only by the lane-first call");
+    let Op::Call(_, args) = &m.insts[rlf[0] as usize].op else { panic!("a call") };
+    assert_eq!(args[1], V::Inst(e));
+    // It stays in the block after the element it marks.
+    let body = &m.blocks[0].body;
+    let at = body.iter().position(|&id| id == e).unwrap();
+    assert_eq!(body[at + 1], rlf[0]);
+    m.write();
+}
+
+#[test]
+fn a_read_at_a_per_lane_address_is_left_alone() {
+    let (mut m, _) = raw_read_program(false);
+    assert_eq!(m.uniform_reads(), 0, "the lanes read different elements");
+    assert!(
+        !m.funcs.iter().any(|f| f.name.starts_with("dx.op.waveReadLaneFirst.")),
+        "no wave read is declared"
+    );
+}
+
+#[test]
+fn a_program_with_no_reads_is_left_alone() {
+    let Kit { mut m, b, writes, .. } = kit();
+    let zero = m.i32(0);
+    m.call(b, writes, vec![zero, zero]);
+    m.terminate(b, Term::Ret);
+    assert_eq!(m.uniform_reads(), 0);
+}

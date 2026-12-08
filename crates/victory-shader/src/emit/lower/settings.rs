@@ -180,15 +180,17 @@ pub(super) fn own_bits_on() -> bool {
 
 /// What the translator was told of the host, for a cache's key: the widest
 /// wave, the view heap's limit, where the raw twins of its views start, what it
-/// writes for the console's own hardware, and whether heap indices are read as
-/// one value for the wave ([`heap_first_lane`]).
-pub fn host_settings() -> [u32; 5] {
+/// writes for the console's own hardware, whether heap indices are read as
+/// one value for the wave ([`heap_first_lane`]), and whether wave-uniform
+/// loads are read once for the wave ([`uniform_loads`]).
+pub fn host_settings() -> [u32; 6] {
     [
         host_max_wave(),
         super::super::shader::view_heap_limit(),
         super::super::shader::raw_views(),
         host_key(),
         u32::from(heap_first_lane()),
+        u32::from(uniform_loads()),
     ]
 }
 
@@ -321,6 +323,55 @@ pub fn resolve_heap_first_lane(env: Option<&str>, host_amd: bool) -> bool {
         Some("0") | Some("off") | Some("false") => false,
         _ => host_amd,
     }
+}
+
+/// Whether, in a compute program, a buffer or texture read at a provably
+/// wave-uniform address has each of its 32-bit elements read once for the
+/// wave (`WaveReadLaneFirst`), so the AMD compiler keeps it in a scalar
+/// register: on by default on AMD hosts, else off; `VICTORY_UNIFORM_LOADS`
+/// `1`/`on`/`true` forces it on and `0`/`off`/`false` off.
+///
+/// Why: an address the compiler cannot prove uniform leaves the loaded value
+/// in a vector register on RDNA. cool_fox measured one of the title's compute
+/// shaders at 198 VGPRs and 7 waves, and 192 and 8 with this
+/// (`1e316adbe`; larp's `LARP_UNIFORM_LOADS`). Exact on every host: the read
+/// gives every active lane the same element, so the first active lane's value
+/// is each lane's, and the read itself stays.
+///
+/// Ported from cool_fox `1e316adbe` / larpcity/larp #1001 (`LARP_UNIFORM_LOADS`,
+/// GPL-3.0-or-later). Part of the translation: the shader cache keys on it
+/// ([`host_settings`]).
+pub fn uniform_loads() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_UNIFORM_LOADS.get() {
+        return on;
+    }
+    static OVERRIDE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let forced = *OVERRIDE.get_or_init(|| {
+        match std::env::var("VICTORY_UNIFORM_LOADS").ok().as_deref().map(str::trim) {
+            Some("1") | Some("on") | Some("true") => Some(true),
+            Some("0") | Some("off") | Some("false") => Some(false),
+            _ => None,
+        }
+    });
+    forced.unwrap_or_else(host_amd)
+}
+
+/// [`uniform_loads`] without the process environment: `1`/`on`/`true` forces
+/// it on, `0`/`off`/`false` off, anything else (or unset) follows `host_amd`.
+/// Pure helper for testing.
+pub fn resolve_uniform_loads(env: Option<&str>, host_amd: bool) -> bool {
+    match env.map(str::trim) {
+        Some("1") | Some("on") | Some("true") => true,
+        Some("0") | Some("off") | Some("false") => false,
+        _ => host_amd,
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`uniform_loads`], for its thread only.
+    pub(crate) static TEST_UNIFORM_LOADS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// Resolves `VICTORY_NVIDIA` (`"1"` = force on, `"0"` = force off, unset /

@@ -297,6 +297,12 @@ fn map_operands(op: &mut Op, mut f: impl FnMut(V) -> V) {
     }
 }
 
+/// Whether a value of `ty` is a 32-bit lane operand `dx.op.waveReadLaneFirst`
+/// has an overload of.
+fn lane_first_ty(m: &Module, ty: Ty) -> bool {
+    matches!(m.types[ty.0 as usize], TypeDef::Int(32) | TypeDef::Float)
+}
+
 /// What a call does besides returning its result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Effect {
@@ -4488,6 +4494,174 @@ impl Module {
             }
         }
         true
+    }
+
+    /// Wave-uniform loads (`VICTORY_UNIFORM_LOADS`, `victory-shader`'s
+    /// `uniform_loads`): each 32-bit element of a buffer or texture read at a
+    /// provably wave-uniform address goes through `dx.op.waveReadLaneFirst`,
+    /// so the AMD compiler keeps it in scalar registers (cool_fox `1e316adbe`;
+    /// one of the title's compute shaders went 198 VGPRs and 7 waves to 192
+    /// and 8).
+    ///
+    /// Exact: the address, the handle and every other operand are the same in
+    /// every lane that runs the read, so the element every lane reads is the
+    /// same, and the first active lane's is each lane's. The read itself stays:
+    /// the memory is read exactly as before, and only a copy of the value is
+    /// marked wave-uniform. Runs after the clean-up: [`Self::fold_uniform_wave_reads`]
+    /// would take these for reads of provably uniform values and drop them.
+    ///
+    /// The lowerer asks for a compute program (`victory-shader`'s `finish`);
+    /// returns how many elements were marked.
+    pub fn uniform_reads(&mut self) -> u32 {
+        if self.blocks.is_empty() {
+            return 0;
+        }
+        let uni = self.wave_uniform_set();
+        let reached = self.reached();
+        let is_u = |v: V| match v {
+            V::Const(_) | V::Global(_) | V::Func(_) => true,
+            V::Inst(i) => uni[i as usize],
+        };
+        let is_undef = |m: &Self, v: V| matches!(v, V::Const(c) if matches!(m.consts[c as usize].1, Const::Undef));
+        // A read whose operands are all the same for the wave. The handle and
+        // the address are among them: a per-lane one leaves the read alone.
+        let uniform_read = |m: &Self, id: u32| -> bool {
+            let Op::Call(f, args) = &m.insts[id as usize].op else {
+                return false;
+            };
+            let name = m.funcs[*f as usize].name.as_str();
+            let short = name.strip_prefix("dx.op.").unwrap_or(name);
+            const READS: [&str; 9] = [
+                "rawBufferLoad.",
+                "bufferLoad.",
+                "textureLoad.",
+                "sample.",
+                "sampleBias.",
+                "sampleLevel.",
+                "sampleGrad.",
+                "textureGather.",
+                "calculateLOD.",
+            ];
+            READS.iter().any(|p| short.starts_with(p))
+                && args.iter().skip(1).all(|&a| is_u(a) || is_undef(m, a))
+        };
+        let reads: Vec<bool> = (0..self.insts.len() as u32)
+            .map(|id| uniform_read(self, id))
+            .collect();
+        if !reads.iter().any(|&r| r) {
+            return 0;
+        }
+        // A read whose whole result something else reads (not an element of
+        // it) is left as it is: a struct is no wave operand. (A scalar read's
+        // result is wrapped itself, below.)
+        let mut whole = vec![false; self.insts.len()];
+        for inst in &self.insts {
+            if matches!(inst.op, Op::Extract(..)) {
+                continue;
+            }
+            for_each_operand(&inst.op, |v| {
+                if let V::Inst(i) = v
+                    && reads[i as usize]
+                {
+                    whole[i as usize] = true;
+                }
+            });
+        }
+        for blk in &self.blocks {
+            if let Some(Term::CondBr(V::Inst(c), _, _)) = blk.term
+                && reads[c as usize]
+            {
+                whole[c as usize] = true;
+            }
+        }
+        // What to wrap: a read's whole result when it is a 32-bit scalar, an
+        // element extracted from it (32-bit) otherwise.
+        let mut plan: Vec<(usize, usize, V, Ty)> = Vec::new();
+        for (b, blk) in self.blocks.iter().enumerate() {
+            if !reached[b] {
+                continue;
+            }
+            for (pos, &id) in blk.body.iter().enumerate() {
+                match self.insts[id as usize].op {
+                    Op::Extract(x, _) => {
+                        if let V::Inst(ri) = x
+                            && reads[ri as usize]
+                            && !whole[ri as usize]
+                        {
+                            let ty = self.insts[id as usize].ty;
+                            if lane_first_ty(self, ty) {
+                                plan.push((b, pos, V::Inst(id), ty));
+                            }
+                        }
+                    }
+                    Op::Call(f, _) => {
+                        if reads[id as usize]
+                            && !whole[id as usize]
+                            && self.funcs[f as usize].name.starts_with("dx.op.calculateLOD.")
+                        {
+                            let ty = self.insts[id as usize].ty;
+                            if lane_first_ty(self, ty) {
+                                plan.push((b, pos, V::Inst(id), ty));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if plan.is_empty() {
+            return 0;
+        }
+        // The bodies without what the new instructions append to them.
+        let bodies: Vec<Vec<u32>> = self.blocks.iter().map(|b| b.body.clone()).collect();
+        let mut insert: HashMap<(usize, usize), Vec<u32>> = HashMap::new();
+        let mut new_ids: HashSet<u32> = HashSet::new();
+        let mut pairs: Vec<(u32, V)> = Vec::with_capacity(plan.len());
+        let mut marked = 0u32;
+        for (b, pos, old, ty) in plan {
+            let suffix = if self.types[ty.0 as usize] == TypeDef::Float { "f32" } else { "i32" };
+            let i32t = self.int(32);
+            let fty = self.func_ty(ty, vec![i32t, ty]);
+            let f = self.function(&format!("dx.op.waveReadLaneFirst.{suffix}"), fty, Some(Attr::NoUnwind), false);
+            let code = self.i32(118);
+            let v = self.call(b, f, vec![code, old]);
+            let V::Inst(new) = v else { continue };
+            new_ids.insert(new);
+            insert.entry((b, pos)).or_default().push(new);
+            if let V::Inst(o) = old {
+                pairs.push((o, v));
+            }
+            marked += 1;
+        }
+        if marked == 0 {
+            return 0;
+        }
+        let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
+        for (old, new) in pairs {
+            repl[old as usize] = Some(new);
+        }
+        for (id, inst) in self.insts.iter_mut().enumerate() {
+            if new_ids.contains(&(id as u32)) {
+                continue;
+            }
+            map_operands(&mut inst.op, |v| resolve(&repl, v));
+        }
+        for blk in &mut self.blocks {
+            if let Some(Term::CondBr(c, t, f)) = blk.term {
+                blk.term = Some(Term::CondBr(resolve(&repl, c), t, f));
+            }
+        }
+        for (b, blk) in self.blocks.iter_mut().enumerate() {
+            let mut body = Vec::with_capacity(bodies[b].len() + 4);
+            for (pos, &id) in bodies[b].iter().enumerate() {
+                body.push(id);
+                if let Some(ids) = insert.get(&(b, pos)) {
+                    body.extend(ids.iter().copied());
+                }
+            }
+            blk.body = body;
+        }
+        marked
     }
 
     /// Checks that `rlf_v`, after replacing `dx.op.waveReadLaneFirst(118, arg)`

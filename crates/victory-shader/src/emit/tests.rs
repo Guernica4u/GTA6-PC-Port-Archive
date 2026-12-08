@@ -219,6 +219,145 @@ mod tests {
         super::lower::TEST_RDNA.set(None);
         assert_eq!(rdna[3], super::rdna::ALL, "an RDNA host keys as before");
     }
+
+    /// `VICTORY_UNIFORM_LOADS`: `1`/`on`/`true` on, `0`/`off`/`false` off,
+    /// unset or anything else follows the host (on for an AMD adapter).
+    #[test]
+    fn the_uniform_loads_switch_follows_amd_unless_forced() {
+        let asked = |env, amd| super::lower::resolve_uniform_loads(env, amd);
+        for env in [None, Some(""), Some("  "), Some("auto"), Some("2")] {
+            assert_eq!(asked(env, true), true, "{env:?} on AMD");
+            assert_eq!(asked(env, false), false, "{env:?} elsewhere");
+        }
+        for on in ["1", "on", "true", " on "] {
+            assert!(asked(Some(on), false), "{on:?}");
+        }
+        for off in ["0", "off", "false", " off "] {
+            assert!(!asked(Some(off), true), "{off:?}");
+        }
+    }
+
+    /// The wave-uniform loads' switch is in the cache's key (`host_settings`):
+    /// with it on and off the keys differ, and nothing else does.
+    #[test]
+    fn uniform_loads_are_in_the_key() {
+        let key = |on: Option<bool>| {
+            super::lower::TEST_UNIFORM_LOADS.set(on);
+            let settings = super::host_settings();
+            super::lower::TEST_UNIFORM_LOADS.set(None);
+            settings
+        };
+        let (off, on) = (key(Some(false)), key(Some(true)));
+        assert_ne!(off, on, "the key says which translation it is");
+        assert_eq!(off[5], 0);
+        assert_eq!(on[5], 1);
+        assert_eq!(off[..5], on[..5], "only the switch differs");
+    }
+
+    /// A compute program reading a raw SRV at offsets only the constants and
+    /// the group's own id give (no lane's own): with the switch on every
+    /// element of those reads comes through `WaveReadLaneFirst`; without it
+    /// no read does and the DXIL is the translation as before.
+    #[test]
+    fn a_compute_program_reads_wave_uniform_loads_lane_first() {
+        let mut words: Vec<u32> = vec![
+            0xBE85_0380, // s_mov_b32 s5, 0
+            0xF408_0202,
+            0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0x0 (the SRV)
+            0xF408_0302,
+            0xFA00_0020, // s_load_dwordx4 s[12:15], s[4:5], 0x20 (the UAV)
+            0xF42C_0404,
+            0x0000_0000, // s_buffer_load_dwordx8 s[16:23], s[8:11], s0
+            0xF428_0604,
+            0xFA00_0008, // s_buffer_load_dwordx4 s[24:27], s[8:11], 0x8
+        ];
+        let mut out_dword = 0u32;
+        for first in [16u32, 24] {
+            for k in 0..4 {
+                // v_mov_b32 v1, s<first + k>
+                words.push(0x7E00_0000 | 1 << 17 | 0x001 << 9 | (first + k));
+                // buffer_store_dword v1, s[12:15], offset 4 * out_dword
+                words.push(0x38 << 26 | 0x1C << 18 | (4 * out_dword));
+                words.push(0x80 << 24 | (12 >> 2) << 16 | 1 << 8);
+                out_dword += 1;
+            }
+        }
+        words.push(0xBF81_0000); // s_endpgm
+        let table = |kind, at| crate::UsedResource {
+            kind,
+            root: crate::RootType::Table,
+            table_offset_dwords: at,
+            lower_bound: 0,
+            stride: 4,
+            dwords: 4,
+            user_data: 4,
+            slot: 1,
+        };
+        let native = super::NativeProgram {
+            stage: super::HwStage::Cs,
+            wave64: false,
+            vgprs: 4,
+            layout: vec![
+                crate::RootParam {
+                    root: crate::RootType::Constants,
+                    table_offset_dwords: 0,
+                    sgprs: 4,
+                    base_register: 0,
+                    user_data: 0,
+                    slot: 0,
+                },
+                crate::RootParam {
+                    root: crate::RootType::Table,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 4,
+                    slot: 1,
+                },
+            ],
+            used: vec![table(crate::ResourceType::Srv, 0), table(crate::ResourceType::Uav, 8)],
+            io: crate::native::StageIo::Cs(crate::native::ComputeIo {
+                rsrc2: 5 << 1,
+                threads: [1, 1, 1],
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = crate::ir::build(&native.code, native.wave64, native.vgprs).unwrap();
+        let res = crate::resource::track(&p, &native.layout, native.stage, None).unwrap();
+        let io = crate::io::raise(&p, &native).unwrap();
+        let st = crate::structure::structure(&p).unwrap();
+        let translate = |on: bool| {
+            super::lower::TEST_UNIFORM_LOADS.set(Some(on));
+            let l = super::lower::lower(&super::lower::Parts {
+                native: &native,
+                p: &p,
+                st: &st,
+                io: &io,
+                res: &res,
+                inputs: Vec::new(),
+                outputs: Vec::new(),
+                prims: Vec::new(),
+                mesh_stride: 0,
+            })
+            .unwrap();
+            super::lower::TEST_UNIFORM_LOADS.set(None);
+            l
+        };
+        let off = translate(false);
+        let on = translate(true);
+        assert_eq!(off.uniform_reads, 0, "the switch off reads as before");
+        assert!(on.uniform_reads > 0, "the SRV loads at constants are wave-uniform");
+        assert_ne!(off.dxil, on.dxil, "the module differs");
+        // (With dxil.dll present both validate.)
+        for (label, l) in [("off", off), ("on", on)] {
+            let mut dxil = l.dxil;
+            if let Ok(mut v) = super::validator::Validator::load(
+                super::validator::Validator::default_path().as_deref(),
+            ) {
+                v.validate(&mut dxil).unwrap_or_else(|e| panic!("{label}: {e:?}"));
+            }
+        }
+    }
     use super::container::SigElement;
     use super::shader::Shader;
     use super::*;
