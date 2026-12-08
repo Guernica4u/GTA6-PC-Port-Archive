@@ -407,39 +407,59 @@ fn hud_table(base: usize) -> Option<(u64, usize)> {
     (ptr_ok(entries) && (1..=4096).contains(&count)).then_some((entries, count))
 }
 
-/// The wheel/menu state from the title globals. Every unreadable piece makes
-/// the answer [`Wheel::Unknown`], which keeps the mouse on the stick.
-fn wheel_state(base: usize) -> Wheel {
-    let (Some(frontend), Some(user), Some(menu), Some(sys)) = (
+/// The [`hud_state`] decision from what the reads found: whether any pause or
+/// front-end flag is set, whether there is a player in the world, and the
+/// three HUD components (`None`: its read failed). `None` is the answer when
+/// nothing can be trusted: the camera must not run and the keyboard-driving
+/// overrides yield, exactly as with a menu up.
+#[cfg(any(windows, test))]
+fn hud_state_of(
+    paused: bool,
+    player: bool,
+    pause_menu: Option<bool>,
+    shop_menu: Option<bool>,
+    quick_select: Option<bool>,
+) -> Option<(bool, bool)> {
+    if paused {
+        // A pause / front-end flag is up; the wheel may be shown over it.
+        return Some((false, true));
+    }
+    // No player: start screen, load, or a transition. Never the camera.
+    if !player {
+        return None;
+    }
+    Some((quick_select?, pause_menu? || shop_menu?))
+}
+
+/// What the title shows: `(the weapon / equipment / radio wheel, a pause or
+/// shop menu)`. `None`: a read failed or no player is in the world.
+fn hud_state(base: usize) -> Option<(bool, bool)> {
+    let (frontend, user, menu, sys) = (
         read_u8(base + UI_FRONTEND_ACTIVE),
         read_u8(base + USER_PAUSE),
         read_u8(base + MENU_PAUSE),
         read_u8(base + SYS_PAUSE),
-    ) else {
-        return Wheel::Unknown;
+    );
+    let paused = frontend != Some(0) || user != Some(0) || menu != Some(0) || sys != Some(0);
+    let player = read_u64(base + LOCAL_PLAYER).is_some_and(|player| player != 0);
+    let (pause_menu, shop_menu, quick_select) = match hud_table(base) {
+        Some((entries, count)) => (
+            hud_comp_visible(base, entries, count, HUD_PAUSE_MENU),
+            hud_comp_visible(base, entries, count, HUD_SHOP_MENU),
+            hud_comp_visible(base, entries, count, HUD_QUICK_SELECT),
+        ),
+        None => (None, None, None),
     };
-    if frontend != 0 || user != 0 || menu != 0 || sys != 0 {
-        return Wheel::Open;
-    }
-    let Some(player) = read_u64(base + LOCAL_PLAYER) else {
-        return Wheel::Unknown;
-    };
-    // No player: start screen, load, or a transition. Never the camera.
-    if player == 0 {
-        return Wheel::Open;
-    }
-    let Some((entries, count)) = hud_table(base) else {
-        return Wheel::Unknown;
-    };
-    let pause = hud_comp_visible(base, entries, count, HUD_PAUSE_MENU);
-    let shop = hud_comp_visible(base, entries, count, HUD_SHOP_MENU);
-    let quick = hud_comp_visible(base, entries, count, HUD_QUICK_SELECT);
-    if pause == Some(true) || shop == Some(true) || quick == Some(true) {
-        Wheel::Open
-    } else if pause == Some(false) && shop == Some(false) && quick == Some(false) {
-        Wheel::Closed
-    } else {
-        Wheel::Unknown
+    hud_state_of(paused, player, pause_menu, shop_menu, quick_select)
+}
+
+/// The wheel/menu state from the title globals. Every unreadable piece makes
+/// the answer [`Wheel::Unknown`], which keeps the mouse on the stick.
+fn wheel_state(base: usize) -> Wheel {
+    match hud_state(base) {
+        Some((false, false)) => Wheel::Closed,
+        Some(_) => Wheel::Open,
+        None => Wheel::Unknown,
     }
 }
 
@@ -458,18 +478,36 @@ fn current_wheel() -> Wheel {
     }
 }
 
+/// Refreshes the cached HUD state from the 8 ms input poll thread; answers
+/// `(the radial wheel, a pause or shop menu)`.
+///
+/// The keyboard-driving overrides yield while either is up
+/// (`crate::vehicle::seated`): `Tab + Q` sends `RB` instead of the wheel's
+/// radio action, `LMB` / `RMB` stay `RT` / `LT` so the wheel's slot items
+/// cycle, and in a pause / shop menu the keyboard drives the menu (`W` / `S`,
+/// Space, `Q`) instead of firing handbrake / gas / horn. The direct camera
+/// keeps the mouse on the stick while either is up, as before.
+///
+/// An unreadable HUD answers "a menu is up" for the same reason: never risk
+/// the camera, and let the menu have its normal controls. With the hook off
+/// nothing is read and the answer is `(false, false)`.
+pub fn refresh_hud_state_cache() -> (bool, bool) {
+    let base = BASE.load(Ordering::Acquire);
+    if base == 0 {
+        return (false, false);
+    }
+    let (wheel, menu_or_shop) = hud_state(base).unwrap_or((false, true));
+    RADIAL_WHEEL_CACHED.store(wheel || menu_or_shop, Ordering::Relaxed);
+    RADIAL_WHEEL_CACHED_US.store(now_us(), Ordering::Release);
+    (wheel, menu_or_shop)
+}
+
 /// Refreshes the cached wheel/menu state from the 8 ms input poll thread.
 /// Returns whether the mouse must stay on the stick (wheel/menu up or
 /// unknown). With the hook off: no reads, `false`.
 pub fn refresh_radial_wheel_cache() -> bool {
-    let base = BASE.load(Ordering::Acquire);
-    if base == 0 {
-        return false;
-    }
-    let blocked = wheel_state(base) != Wheel::Closed;
-    RADIAL_WHEEL_CACHED.store(blocked, Ordering::Relaxed);
-    RADIAL_WHEEL_CACHED_US.store(now_us(), Ordering::Release);
-    blocked
+    let (wheel, menu_or_shop) = refresh_hud_state_cache();
+    wheel || menu_or_shop
 }
 
 /// Whether the mouse turns the camera directly now: the hook is in, the mouse
@@ -804,5 +842,42 @@ mod tests {
             "asked too long ago (a menu, the map)"
         );
         assert!(live_state(899 + LIVE_US, 900, true, Wheel::Closed));
+    }
+
+    /// [`wheel_state`]'s mapping from [`hud_state`]'s answer, for the tests.
+    fn wheel_state_of(state: Option<(bool, bool)>) -> Wheel {
+        match state {
+            Some((false, false)) => Wheel::Closed,
+            Some(_) => Wheel::Open,
+            None => Wheel::Unknown,
+        }
+    }
+
+    #[test]
+    fn the_hud_state_names_the_wheel_and_the_menus_apart() {
+        // In play with three readable components: the wheel and a menu are
+        // named on their own, so the driving overrides can yield just one way.
+        assert_eq!(hud_state_of(false, true, Some(false), Some(false), Some(false)), Some((false, false)));
+        assert_eq!(hud_state_of(false, true, Some(false), Some(false), Some(true)), Some((true, false)));
+        assert_eq!(hud_state_of(false, true, Some(true), Some(false), Some(false)), Some((false, true)));
+        assert_eq!(hud_state_of(false, true, Some(false), Some(true), Some(false)), Some((false, true)));
+        // A pause / front-end flag counts as a menu whatever the HUD table
+        // says; the flags are read before the table, as upstream does.
+        assert_eq!(hud_state_of(true, true, Some(false), Some(false), Some(true)), Some((false, true)));
+        // No player, or any component unreadable: nothing can be trusted.
+        assert_eq!(hud_state_of(false, false, Some(false), Some(false), Some(false)), None);
+        assert_eq!(hud_state_of(false, true, None, Some(false), Some(false)), None);
+        assert_eq!(hud_state_of(false, true, Some(false), None, Some(false)), None);
+        assert_eq!(hud_state_of(false, true, Some(false), Some(false), None), None);
+    }
+
+    #[test]
+    fn only_a_clear_hud_lets_the_camera_and_the_driving_overrides_run() {
+        // The answer `refresh_hud_state_cache` derives from `hud_state`: a
+        // wheel or a menu blocks; an unreadable HUD blocks too.
+        assert_eq!(wheel_state_of(Some((false, false))), Wheel::Closed);
+        assert_eq!(wheel_state_of(Some((true, false))), Wheel::Open);
+        assert_eq!(wheel_state_of(Some((false, true))), Wheel::Open);
+        assert_eq!(wheel_state_of(None), Wheel::Unknown);
     }
 }
