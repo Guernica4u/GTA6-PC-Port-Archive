@@ -41,13 +41,21 @@
 //! and made at once, before the pipeline that met it; its place is fixed from
 //! the next start on.
 //!
-//! `LARP_SAMPLER_ORDER=0`: in the order the pipelines happen to be made, as
-//! before. On native Windows nothing changes: this was neither seen nor
-//! measured there.
+//! The layer's own static samplers (`crate::sharpen`, `crate::mvfg`,
+//! `crate::planes`) do not pass through [`know`]. In a run that meets no new
+//! title sampler they come after the listed ones, so nothing moves; in a run
+//! where a new title sampler and one of them are first made, the two can come
+//! in another order in the next run, which compiles the pipelines involved
+//! once more, once.
+//!
+//! `LARP_SAMPLER_ORDER=0` (or `off`, `false`, `no`; `larp_core::switch`'s
+//! words): in the order the pipelines happen to be made, as before. On native
+//! Windows nothing changes: this was neither seen nor measured there.
 
 use std::collections::HashSet;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock, RwLock};
 use std::time::Instant;
 
@@ -79,10 +87,13 @@ unsafe impl Send for Made {}
 
 static MADE: Mutex<Option<Made>> = Mutex::new(None);
 
-/// `LARP_SAMPLER_ORDER=0` turns it off.
+/// On unless `LARP_SAMPLER_ORDER` is one of `larp_core::switch`'s off words.
 fn wanted() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("LARP_SAMPLER_ORDER").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| {
+        std::env::var_os("LARP_SAMPLER_ORDER").is_none()
+            || larp_core::switch::on("LARP_SAMPLER_ORDER")
+    })
 }
 
 /// Under Wine, unless turned off.
@@ -100,16 +111,13 @@ pub(crate) fn prime(device: &ID3D12Device) {
     if !on() {
         if crate::host::on_wine() {
             tracing::info!(
-                "static samplers: in the order pipelines are made (LARP_SAMPLER_ORDER=0)"
+                "static samplers: in the order pipelines are made (turned off by LARP_SAMPLER_ORDER)"
             );
         }
         return;
     }
     let began = Instant::now();
-    let listed: Vec<Words> = path()
-        .and_then(|p| std::fs::read_to_string(p).ok())
-        .map(|text| text.lines().filter_map(parse).collect())
-        .unwrap_or_default();
+    let listed = path().map(|p| read_list(&p)).unwrap_or_default();
     let (samplers, pipelines) = make(device, &listed, false);
     tracing::info!(
         samplers,
@@ -148,12 +156,7 @@ fn make(device: &ID3D12Device, given: &[Words], add: bool) -> (usize, usize) {
         kept: Vec::new(),
         pipelines: Vec::new(),
     });
-    let mut new = Vec::new();
-    for w in given {
-        if made.known.insert(*w) {
-            new.push(*w);
-        }
-    }
+    let new = fresh(&mut made.known, given);
     for w in &new {
         match pipeline_with(device, w) {
             Ok((root, pipeline)) => {
@@ -161,13 +164,27 @@ fn make(device: &ID3D12Device, given: &[Words], add: bool) -> (usize, usize) {
                 made.pipelines.push(pipeline);
             }
             Err(e) => {
-                tracing::warn!(error = %e, sampler = line(w), "static samplers: one got no pipeline of its own");
+                // Said once a process, not once a sampler: a driver that
+                // refuses them all would otherwise fill every start's log
+                // with them. `prime`'s line counts them (samplers past
+                // pipelines).
+                static NO_PIPELINE: AtomicBool = AtomicBool::new(false);
+                if !NO_PIPELINE.swap(true, Ordering::Relaxed) {
+                    tracing::warn!(
+                        error = %e,
+                        sampler = line(w),
+                        "static samplers: one got no pipeline of its own (said once)"
+                    );
+                }
                 // Its place is still fixed where root signatures make samplers
                 // (vkd3d-proton without the descriptor-heap path).
                 match root_with(device, w) {
                     Ok(root) => made.kept.push(root),
                     Err(e) => {
-                        tracing::warn!(error = %e, sampler = line(w), "static samplers: one was refused")
+                        static REFUSED: AtomicBool = AtomicBool::new(false);
+                        if !REFUSED.swap(true, Ordering::Relaxed) {
+                            tracing::warn!(error = %e, sampler = line(w), "static samplers: one was refused (said once)");
+                        }
                     }
                 }
             }
@@ -192,19 +209,49 @@ fn make(device: &ID3D12Device, given: &[Words], add: bool) -> (usize, usize) {
     counts
 }
 
+/// The list at `path`: empty where there is none yet, and said where it
+/// cannot be read.
+fn read_list(path: &Path) -> Vec<Words> {
+    match std::fs::read(path) {
+        Ok(bytes) => listed(&String::from_utf8_lossy(&bytes)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => {
+            tracing::warn!(error = %e, "static samplers: the list was not read; their order is this run's own");
+            Vec::new()
+        }
+    }
+}
+
+/// The samplers of the list's `text`, in its order; lines that are not a
+/// sampler (a torn last line) are passed over.
+fn listed(text: &str) -> Vec<Words> {
+    text.lines().filter_map(parse).collect()
+}
+
+/// Those of `given` not in `known`, in their order and each once; they are
+/// added to `known`.
+fn fresh(known: &mut HashSet<Words>, given: &[Words]) -> Vec<Words> {
+    given.iter().copied().filter(|w| known.insert(*w)).collect()
+}
+
 /// Appends `text` to the list, on a line of its own.
 fn append(text: &str) -> std::io::Result<()> {
     let path = path().ok_or_else(|| std::io::Error::other("no pipeline cache folder"))?;
+    append_to(&path, text)
+}
+
+/// Appends `text` to the file at `path`, on a line of its own.
+fn append_to(path: &Path, text: &str) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
     // A list cut short in the middle of a line (a run killed while it wrote)
     // must not glue the next sampler to it.
-    let torn = std::fs::read(&path).is_ok_and(|b| b.last().is_some_and(|&c| c != b'\n'));
+    let torn = std::fs::read(path).is_ok_and(|b| b.last().is_some_and(|&c| c != b'\n'));
     let mut file = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(&path)?;
+        .open(path)?;
     if torn {
         file.write_all(b"\n")?;
     }
@@ -418,5 +465,90 @@ mod tests {
         assert_eq!(parse("15 3 3"), None);
         assert_eq!(parse("15 3 3 3 0 1 1 0 0 41400000 7"), None);
         assert_eq!(parse(""), None);
+    }
+
+    /// A sampler that differs from the others by its least LOD.
+    fn w(n: u32) -> Words {
+        [0x15, 3, 3, 3, 0, 1, 1, 0, n, 0x4140_0000]
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("larp-samplers-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join(FILE)
+    }
+
+    #[test]
+    fn the_list_reads_back_in_its_order_past_lines_that_are_not_samplers() {
+        let text = format!(
+            "{}\nnot a sampler\n{}\n{}\n15 3 3",
+            line(&w(2)),
+            line(&w(1)),
+            line(&w(3))
+        );
+        assert_eq!(listed(&text), [w(2), w(1), w(3)]);
+    }
+
+    #[test]
+    fn a_list_with_a_byte_that_is_not_text_keeps_its_samplers() {
+        let path = scratch("bytes");
+        std::fs::write(
+            &path,
+            [line(&w(1)).as_bytes(), b"\n\xff\n", line(&w(2)).as_bytes()].concat(),
+        )
+        .unwrap();
+        assert_eq!(read_list(&path), [w(1), w(2)]);
+        assert!(read_list(&path.with_extension("missing")).is_empty());
+    }
+
+    #[test]
+    fn only_samplers_not_made_yet_are_new_in_the_order_given() {
+        let mut known = HashSet::from([w(1)]);
+        assert_eq!(fresh(&mut known, &[w(3), w(1), w(2), w(3)]), [w(3), w(2)]);
+        assert!(fresh(&mut known, &[w(2), w(3), w(1)]).is_empty());
+    }
+
+    #[test]
+    fn an_append_after_a_torn_line_starts_a_line_of_its_own() {
+        let path = scratch("torn");
+        std::fs::write(&path, format!("{}\n15 3 3", line(&w(1)))).unwrap();
+        append_to(&path, &(line(&w(2)) + "\n")).unwrap();
+        assert_eq!(read_list(&path), [w(1), w(2)]);
+        // Control: a whole list gets no empty line.
+        std::fs::write(&path, line(&w(1)) + "\n").unwrap();
+        append_to(&path, &(line(&w(2)) + "\n")).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            format!("{}\n{}\n", line(&w(1)), line(&w(2)))
+        );
+    }
+
+    #[test]
+    fn a_sampler_reaches_the_host_as_the_title_gave_it() {
+        let s = StaticSampler {
+            filter: 0x55,
+            address: [1, 2, 3],
+            mip_lod_bias: -0.5,
+            max_anisotropy: 4,
+            comparison: 5,
+            border: 2,
+            min_lod: 1.0,
+            max_lod: 12.0,
+        };
+        let d = sampler_desc(&words(&s));
+        assert_eq!(
+            (
+                d.Filter.0,
+                [d.AddressU.0, d.AddressV.0, d.AddressW.0],
+                d.MipLODBias,
+                d.MaxAnisotropy
+            ),
+            (0x55, [1, 2, 3], -0.5, 4)
+        );
+        assert_eq!(
+            (d.ComparisonFunc.0, d.BorderColor.0, d.MinLOD, d.MaxLOD),
+            (5, 2, 1.0, 12.0)
+        );
     }
 }
