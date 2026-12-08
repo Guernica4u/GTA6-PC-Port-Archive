@@ -1247,6 +1247,11 @@ impl Host {
                 ));
                 list.ResourceBarrier(&post);
             }
+            // The pacing CSV's `gpu_ms` (`VICTORY_FRAME_TIMES_FILE`): the
+            // frame's end on the card stamped and resolved with the beginning
+            // its first submission put in front of its lists (write-on-demand:
+            // a switch check otherwise).
+            crate::diag::gpu_frame_end(list);
             copy.close();
             let flown = match slot {
                 Some(i) => {
@@ -1259,6 +1264,10 @@ impl Host {
                     0
                 }
             };
+            // The submission the frame's Present timestamps were sent in: 0
+            // when it was waited for at once, so the pacing line can say the
+            // card's time of the frame without waiting again.
+            crate::diag::gpu_frame_submitted(flown);
             #[cfg(feature = "diagnostics")]
             if let Some(taken) = watched {
                 crate::popwatch::sent(taken, flown, frame);
