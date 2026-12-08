@@ -2300,6 +2300,93 @@ fn v_cmp_class_f16_matches_rdna2() {
 }
 
 #[test]
+fn v_cmp_class_f32_and_f16_constant_masks_match_rdna2() {
+    let masks: &[u32] = &[
+        0x000, // none
+        0x3FF, // all
+        0x204, // ±inf (symmetric 1-interval equality)
+        0x003, // NaN (symmetric 1-interval upper)
+        0x207, // !finite (symmetric 1-interval upper)
+        0x1F8, // finite (symmetric 1-interval lower)
+        0x060, // ±0 (symmetric 1-interval equality)
+        0x0F0, // ±0 | ±denorm (symmetric 1-interval lower)
+        0x108, // ±normal (symmetric 1-interval middle)
+        0x30C, // ±normal | ±inf (symmetric 1-interval middle)
+        0x1FB, // !±inf (symmetric complement 1-interval)
+        0x264, // ±0 | ±inf (symmetric 2-interval)
+        0x168, // ±0 | ±normal (symmetric 2-interval)
+        0x29B, // complement of ±0 | ±normal (symmetric 2-interval complement)
+        0x200, // +inf (asymmetric 1-interval)
+        0x004, // -inf (asymmetric 1-interval)
+        0x040, // +0 (asymmetric 1-interval)
+        0x020, // -0 (asymmetric 1-interval)
+        0x03C, // negative finite/inf (asymmetric 1-interval)
+        0x3C0, // positive finite/inf (asymmetric 1-interval)
+        0x3FF ^ 0x200, // !+inf (asymmetric 1-interval complement)
+        0x200 | 0x040, // +0 | +inf (asymmetric 2-interval)
+        0x001, // sNaN only (fallback path)
+        0x002, // qNaN only (fallback path)
+    ];
+
+    let f32_classes: &[(u32, u32)] = &[
+        (0x7F80_0001, 0), // +sNaN
+        (0xFFBF_FFFF, 0), // -sNaN
+        (0x7FC0_0000, 1), // +qNaN
+        (0xFFFF_FFFF, 1), // -qNaN
+        (0xFF80_0000, 2), // -inf
+        (0xBF80_0000, 3), // -1.0
+        (0x8000_0001, 4), // -denorm
+        (0x8000_0000, 5), // -0.0
+        (0x0000_0000, 6), // +0.0
+        (0x0000_0001, 7), // +denorm
+        (0x3F80_0000, 8), // +1.0
+        (0x7F80_0000, 9), // +inf
+    ];
+    let f32_inputs: Vec<[u32; 4]> = f32_classes.iter().map(|&(b, _)| [b, 0, 0, 0]).collect();
+
+    let f16_classes: &[(u32, u32)] = &[
+        (0x7C01, 0),
+        (0xFDFF, 0),
+        (0x7E00, 1),
+        (0xFE01, 1),
+        (0xFC00, 2),
+        (0xBC00, 3),
+        (0x8001, 4),
+        (0x8000, 5),
+        (0x0000, 6),
+        (0x0001, 7),
+        (0x3C00, 8),
+        (0x7C00, 9),
+    ];
+    let f16_inputs: Vec<[u32; 4]> = f16_classes.iter().map(|&(b, _)| [b, 0, 0, 0]).collect();
+
+    for &mask in masks {
+        let [w0, w1] = vop3(0x088, 6, vgpr(1), 0xFF, 0);
+        let [c0, c1] = vop3(0x101, 0, 0x80, 0x81, sgpr(6));
+        let shader32 = build_valu_cs(&[w0, w1, mask, c0, c1]);
+        run_cases(&shader32, &f32_inputs, |backend, i, inp, got| {
+            let want = u32::from((mask >> f32_classes[i].1) & 1 != 0);
+            assert_eq!(
+                got, want,
+                "{backend}: v_cmp_class_f32({:#010x}, {mask:#05x}) = {got}, want {want}",
+                inp[0],
+            );
+        });
+
+        let [h0, h1] = vop3(0x08f, 6, vgpr(1), 0xFF, 0);
+        let shader16 = build_valu_cs(&[h0, h1, mask, c0, c1]);
+        run_cases(&shader16, &f16_inputs, |backend, i, inp, got| {
+            let want = u32::from((mask >> f16_classes[i].1) & 1 != 0);
+            assert_eq!(
+                got, want,
+                "{backend}: v_cmp_class_f16({:#06x}, {mask:#05x}) = {got}, want {want}",
+                inp[0],
+            );
+        });
+    }
+}
+
+#[test]
 fn v_cmp_class_f64_matches_rdna2() {
     // v_cmp_class_f64_e64 s6, v[1:2], v3; turn its result into a stored 0 or 1.
     let cmp = vop3(0x0a8, 6, vgpr(1), vgpr(3), 0x80);
@@ -2876,6 +2963,135 @@ fn v_mul_legacy_f32_treats_denormals_as_zero() {
             got, want,
             "{backend}: v_mul_legacy_f32({:#010x}, {:#010x}) = {got:#010x}, want {want:#010x}",
             inp[0], inp[1],
+        );
+    });
+}
+
+#[test]
+fn stage9_rdna_trig_legacy_fmad_legacy_mul_and_lds_sink_match_hardware() {
+    let f = f32::to_bits;
+    lower::TEST_RDNA.set(Some(super::rdna::ALL));
+    let sin_shader = build_valu_cs(&[vop1(0x035, 0, vgpr(1))]);
+    let cos_shader = build_valu_cs(&[vop1(0x036, 0, vgpr(1))]);
+    let mad_shader = build_valu_cs(&vop3(0x140, 0, vgpr(1), vgpr(2), vgpr(3)));
+    let mac_shader = build_valu_cs(&[vop2(0x06, 3, vgpr(1), 2), vop1(0x001, 0, vgpr(3))]);
+    let mul_shader = build_valu_cs(&vop3(0x107, 0, vgpr(1), vgpr(2), vgpr(0)));
+    // Branchless VICTORY_LDS_BOUNDS sink: 512 bytes = 128 title dwords, sink at dword 128.
+    // v5 = 508 (last valid dword); LDS[508] = v3; LDS[v1] = v2; v0 = LDS[v4].
+    let mut lds_body = vec![vop1(0x001, 5, 255), 508];
+    lds_body.extend(ds(DS_WRITE_B32, 0, 5, 3));
+    lds_body.extend(ds(DS_WRITE_B32, 0, 1, 2));
+    lds_body.extend(ds(DS_READ_B32, 0, 4, 0));
+    let lds_sink_shader = build_cs(&lds_body, 1, 512);
+    lower::TEST_RDNA.set(None);
+
+    // 1. RDNA trig_turns (v_sin_f32 / v_cos_f32)
+    let half_sqrt2 = std::f32::consts::FRAC_1_SQRT_2;
+    let sin_cases: &[(u32, Option<f32>, Option<u32>)] = &[
+        (0x0000_0000, Some(0.0), Some(0x0000_0000)),
+        (0x8000_0000, Some(-0.0), Some(0x8000_0000)),
+        (f(0.25), Some(1.0), None),
+        (f(0.5), Some(0.0), Some(0x0000_0000)),
+        (f(255.0), Some(0.0), Some(0x0000_0000)),
+        (f(255.5), Some(0.0), Some(0x0000_0000)),
+        (f(255.25), Some(1.0), None),
+        (f(10_000.125), Some(half_sqrt2), None),
+        (f(f32::INFINITY), None, None),
+        (f(f32::NEG_INFINITY), None, None),
+        (f(f32::NAN), None, None),
+    ];
+    let sin_in: Vec<[u32; 4]> = sin_cases.iter().map(|&(x, _, _)| [x, 0, 0, 0]).collect();
+    run_cases_on(&sin_shader, &sin_in, &[("hardware", false)], |b, i, inp, got| {
+        let (_, approx, exact) = sin_cases[i];
+        if let Some(w) = exact {
+            assert_eq!(got, w, "{b}: rdna v_sin_f32({:#010x}) = {got:#010x}, want {w:#010x}", inp[0]);
+        } else if let Some(w) = approx {
+            let gf = f32::from_bits(got);
+            assert!((gf - w).abs() < 1e-5, "{b}: rdna v_sin_f32({}) = {gf}, want {w}", f32::from_bits(inp[0]));
+        } else {
+            assert!(f32::from_bits(got).is_nan(), "{b}: rdna v_sin_f32({}) = {got:#010x}, want NaN", f32::from_bits(inp[0]));
+        }
+    });
+    let cos_cases: &[(u32, Option<f32>, Option<u32>)] = &[
+        (f(0.0), Some(1.0), None),
+        (f(0.25), Some(0.0), Some(0x0000_0000)),
+        (f(255.0), Some(1.0), None),
+        (f(255.25), Some(0.0), Some(0x0000_0000)),
+        (f(255.5), Some(-1.0), None),
+        (f(-255.5), Some(-1.0), None),
+        (f(10_000.125), Some(half_sqrt2), None),
+        (f(f32::INFINITY), None, None),
+        (f(f32::NAN), None, None),
+    ];
+    let cos_in: Vec<[u32; 4]> = cos_cases.iter().map(|&(x, _, _)| [x, 0, 0, 0]).collect();
+    run_cases_on(&cos_shader, &cos_in, &[("hardware", false)], |b, i, inp, got| {
+        let (_, approx, exact) = cos_cases[i];
+        if let Some(w) = exact {
+            assert_eq!(got, w, "{b}: rdna v_cos_f32({:#010x}) = {got:#010x}, want {w:#010x}", inp[0]);
+        } else if let Some(w) = approx {
+            let gf = f32::from_bits(got);
+            assert!((gf - w).abs() < 1e-5, "{b}: rdna v_cos_f32({}) = {gf}, want {w}", f32::from_bits(inp[0]));
+        } else {
+            assert!(f32::from_bits(got).is_nan(), "{b}: rdna v_cos_f32({}) = {got:#010x}, want NaN", f32::from_bits(inp[0]));
+        }
+    });
+
+    // 2. RDNA legacy_fmad (v_mad_legacy_f32 / v_mac_legacy_f32)
+    let mad_cases = [
+        [0x3f80_0001, 0x3f7f_fffe, 0xbf80_0000, 0],
+        [0x0000_0001, 0x3f80_0000, 0x0000_0000, 0],
+        [0x0000_0001, 0x7f80_0000, 0x3f80_0000, 0],
+        [0, 0x7f80_0000, 0x3f80_0000, 0],
+        [0, 0xbf80_0000, 0x8000_0000, 0],
+        [0, 0x3f80_0000, 0x0000_0001, 0],
+    ];
+    let mad_want = [
+        0xa880_0000u32,
+        0x0000_0000,
+        0x3f80_0000,
+        0x3f80_0000,
+        0x0000_0000,
+        0x0000_0000,
+    ];
+    for (name, sh) in [("v_mad_legacy_f32", &mad_shader), ("v_mac_legacy_f32", &mac_shader)] {
+        run_cases_on(sh, &mad_cases, &[("hardware", false)], |b, i, _, got| {
+            assert_eq!(got, mad_want[i], "{b}: rdna {name} case {i}: got {got:#010x}, want {:#010x}", mad_want[i]);
+        });
+    }
+
+    // 3. RDNA legacy_mul with denormals
+    let (denorm, neg_denorm, min_normal) = (0x0000_0001u32, 0x8040_0000u32, 0x0080_0000u32);
+    let mul_cases: &[(u32, u32, u32)] = &[
+        (f(0.0), f(f32::INFINITY), f(0.0)),
+        (f(-0.0), f(f32::NAN), f(0.0)),
+        (f(f32::NAN), f(0.0), f(0.0)),
+        (denorm, f(f32::INFINITY), f(0.0)),
+        (f(f32::NAN), neg_denorm, f(0.0)),
+        (denorm, f(2.0f32.powi(100)), f(0.0)),
+        (min_normal, f(2.0), f(f32::MIN_POSITIVE * 2.0)),
+        (f(1.5), f(-4.0), f(-6.0)),
+    ];
+    let mul_in: Vec<[u32; 4]> = mul_cases.iter().map(|&(a, b, _)| [a, b, 0, 0]).collect();
+    run_cases_on(&mul_shader, &mul_in, &[("hardware", false)], |b, i, inp, got| {
+        assert_eq!(got, mul_cases[i].2, "{b}: rdna v_mul_legacy_f32({:#010x}, {:#010x}) = {got:#010x}, want {:#010x}", inp[0], inp[1], mul_cases[i].2);
+    });
+
+    // 4. Branchless LDS sink: OOB writes hit sink (dword 128), never clobbering dword 127,
+    // and OOB reads return 0 (never reading back OOB sink writes).
+    let lds_cases: &[([u32; 4], u32)] = &[
+        ([512, 0xDEAD_BEEF, 0xCAFE_BABE, 508], 0xCAFE_BABE),
+        ([1024, 0xDEAD_BEEF, 0xCAFE_BABE, 508], 0xCAFE_BABE),
+        ([0xFFFF_FFF0, 0xDEAD_BEEF, 0xCAFE_BABE, 508], 0xCAFE_BABE),
+        ([512, 0xDEAD_BEEF, 0xCAFE_BABE, 512], 0x0000_0000),
+        ([508, 0xDEAD_BEEF, 0xCAFE_BABE, 508], 0xDEAD_BEEF),
+        ([0, 0x1234_5678, 0xCAFE_BABE, 0], 0x1234_5678),
+    ];
+    let lds_in: Vec<[u32; 4]> = lds_cases.iter().map(|&(c, _)| c).collect();
+    run_cases_on(&lds_sink_shader, &lds_in, &[("hardware", false)], |b, i, inp, got| {
+        assert_eq!(
+            got, lds_cases[i].1,
+            "{b}: lds_sink case {i} (write@{}, read@{}) = {got:#010x}, want {:#010x}",
+            inp[0], inp[3], lds_cases[i].1
         );
     });
 }

@@ -495,11 +495,38 @@ fn land_should_drain(remaining: usize, landed_frame: u64, current_frame: u64) ->
             && current_frame.saturating_sub(landed_frame) >= BURY_LAG_FRAMES)
 }
 
+/// Background dropper for retired D3D12 resources (`bury`): keeps 2,000-6,400
+/// texture destruction bursts from `victory-sweep` off the relay thread so
+/// `FINISHED`, title fence wakes, and present pacing never stall.
+fn burier() -> Option<&'static std::sync::mpsc::SyncSender<Vec<(u64, u64, Retired)>>> {
+    static TX: OnceLock<Option<std::sync::mpsc::SyncSender<Vec<(u64, u64, Retired)>>>> =
+        OnceLock::new();
+    TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<(u64, u64, Retired)>>(64);
+        std::thread::Builder::new()
+            .name("victory-bury".into())
+            .spawn(move || {
+                // SAFETY: plain priority call on our own background thread.
+                unsafe {
+                    use windows::Win32::System::Threading::*;
+                    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                }
+                while let Ok(batch) = rx.recv() {
+                    drop(batch);
+                }
+            })
+            .ok()?;
+        Some(tx)
+    })
+    .as_ref()
+}
+
 /// Drops what waited for submissions up to `finished` ([`bury_ready`]). The
 /// numbers come in order, but for threads that overtake each other: one of
 /// those is dropped a little later than it could be.
 fn bury(finished: u64) {
     let frame = crate::frame::current();
+    let tx = burier();
     for part in &RETIRED {
         let done: Vec<(u64, u64, Retired)> = {
             let mut retired = part.lock().unwrap_or_else(|e| e.into_inner());
@@ -512,7 +539,15 @@ fn bury(finished: u64) {
             }
             retired.drain(..n).collect()
         };
-        drop(done);
+        if let Some(tx) = tx {
+            if let Err(std::sync::mpsc::TrySendError::Full(batch) | std::sync::mpsc::TrySendError::Disconnected(batch)) =
+                tx.try_send(done)
+            {
+                drop(batch);
+            }
+        } else {
+            drop(done);
+        }
     }
 }
 
@@ -1523,8 +1558,12 @@ pub(crate) struct HostList {
     rb_dirty: std::sync::atomic::AtomicBool,
     /// Whether this list recorded any copy/resolve/clear/twin/upload since reset.
     had_copies: std::sync::atomic::AtomicBool,
+    /// Whether this list recorded a renderable texture copy/resolve/twin copy since reset.
+    had_rb_copies: std::sync::atomic::AtomicBool,
     /// Whether this list recorded any graphics draw/clear/resolve since reset.
     had_draws: std::sync::atomic::AtomicBool,
+    /// Whether this list bound an index buffer or recorded an indexed draw since reset.
+    had_indexed: std::sync::atomic::AtomicBool,
     /// Whether this list recorded any indirect execution since reset.
     had_indirect: std::sync::atomic::AtomicBool,
     /// The title command list type (0 direct, 2 compute).
@@ -1757,6 +1796,10 @@ struct Pooled {
     sent: u64,
 }
 
+// SAFETY: D3D12 command allocators and command lists are free-threaded when
+// each pair is accessed exclusively by one thread at a time.
+unsafe impl Send for Pooled {}
+
 static PRELUDE_POOL: Mutex<Vec<Pooled>> = Mutex::new(Vec::new());
 
 pub(crate) static PRELUDE_POOL_STATS: [std::sync::atomic::AtomicU64; 3] =
@@ -1789,6 +1832,136 @@ fn take_prelude(host: &Host) -> Option<Pooled> {
         fence: 0,
         sent: 0,
     })
+}
+
+/// Checks out `count` prelude allocator/list pairs in one `GetCompletedValue`
+/// and one `PRELUDE_POOL` lock; the boolean flags entries reused from the pool
+/// whose allocator still needs `Reset()` (which can then run in parallel).
+fn take_preludes(host: &Host, count: usize) -> Vec<(Pooled, bool)> {
+    if count == 0 {
+        return Vec::new();
+    }
+    let completed = unsafe { host.fence.GetCompletedValue() };
+    let mut out = Vec::with_capacity(count);
+    {
+        let mut pool = PRELUDE_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        let ready = pool.partition_point(|p| p.fence <= completed);
+        let take = ready.min(count);
+        if take > 0 {
+            let start = ready - take;
+            out.extend(pool.drain(start..ready).map(|p| (p, true)));
+        }
+        while out.len() < count {
+            let Some(at) = pool.iter().rposition(|p| p.fence <= completed) else {
+                break;
+            };
+            out.push((pool.remove(at), true));
+        }
+    }
+    while out.len() < count {
+        let Some((allocator, list)) = host.make_prelude() else {
+            fail(format_args!("no host list for a state prelude"));
+        };
+        PRELUDE_POOL_STATS[0].fetch_add(1, Ordering::Relaxed);
+        PRELUDE_POOL_STATS[1].fetch_add(1, Ordering::Relaxed);
+        out.push((
+            Pooled {
+                allocator: (allocator, now_ms()),
+                list,
+                fence: 0,
+                sent: 0,
+            },
+            false,
+        ));
+    }
+    out
+}
+
+/// Pure-CPU plan produced sequentially in submission order by
+/// [`HostList::plan_prelude`] so the D3D12 command recording (`allocator.Reset`,
+/// `list.Reset`, barriers, copies, `list.Close`) can run in parallel across
+/// worker threads.
+struct PreludePlan {
+    host_list: *const HostList,
+    syncs: Vec<(
+        std::sync::Arc<crate::resource::HostTexture>,
+        std::sync::Arc<crate::resource::Twin>,
+        bool,
+    )>,
+    to_copy: Vec<D3D12_RESOURCE_BARRIER>,
+    barriers: Vec<D3D12_RESOURCE_BARRIER>,
+    uploads: Vec<(crate::texture::PreludeUpload, (bool, u32))>,
+    joint_before: Option<JointBefore>,
+    arena: Vec<crate::memory::card::Job>,
+}
+
+struct PreludeJob {
+    plan: PreludePlan,
+    pooled: Pooled,
+    needs_reset: bool,
+    out: Option<ID3D12CommandList>,
+}
+
+impl PreludeJob {
+    fn record(&mut self, host: &Host) {
+        if self.needs_reset
+            && !allocator_refresh(&mut self.pooled.allocator, &ALLOCATOR_TRIMS[1])
+            && let Err(e) = unsafe { self.pooled.allocator.0.Reset() }
+        {
+            fail(format_args!(
+                "a pooled prelude's allocator did not reset ({e})"
+            ));
+        }
+        let allocator = &self.pooled.allocator.0;
+        let list = &self.pooled.list;
+        let plan = &self.plan;
+        // SAFETY: `runs` outlives the synchronous prelude-recording phase and
+        // `HostList` is thread-safe; each prelude uses its own allocator/list.
+        let host_list = unsafe { &*plan.host_list };
+        let recorded = unsafe {
+            list.Reset(allocator, None).and_then(|()| {
+                if let Some(jb) = plan.joint_before {
+                    record_joint(host, list, jb);
+                }
+                {
+                    #[cfg(feature = "diagnostics")]
+                    let _port = (!plan.to_copy.is_empty())
+                        .then(|| rtstamps::port(|| list, "port: prelude barriers before"))
+                        .flatten();
+                    HOST_BARRIERS[2].fetch_add(plan.to_copy.len() as u64, Ordering::Relaxed);
+                    if !plan.to_copy.is_empty() {
+                        list.ResourceBarrier(&plan.to_copy);
+                    }
+                }
+                for (depth, twin, colour) in &plan.syncs {
+                    record_twin_copy(list, &depth.texture, twin, *colour);
+                }
+                crate::memory::card::record(host_list, list, &plan.arena);
+                {
+                    #[cfg(feature = "diagnostics")]
+                    let _port = (!plan.uploads.is_empty())
+                        .then(|| rtstamps::port(|| list, "port: texture uploads"))
+                        .flatten();
+                    for (upload, (_, levels)) in &plan.uploads {
+                        upload.record(list, *levels);
+                    }
+                }
+                if !plan.barriers.is_empty() {
+                    #[cfg(feature = "diagnostics")]
+                    let _port = rtstamps::port(|| list, "port: prelude barriers after");
+                    HOST_BARRIERS[2].fetch_add(plan.barriers.len() as u64, Ordering::Relaxed);
+                    list.ResourceBarrier(&plan.barriers);
+                }
+                #[cfg(feature = "diagnostics")]
+                rtstamps::close(list);
+                list.Close()
+            })
+        };
+        if let Err(e) = recorded {
+            fail(format_args!("a host state prelude did not record ({e})"));
+        }
+        self.out = list.cast().ok();
+    }
 }
 
 fn preludes_sent(sent: Vec<Pooled>, fence: u64, completed: u64) {
@@ -1868,90 +2041,173 @@ pub(crate) fn note_same_queue_joint_skipped() {
 /// Summary of work before and after a joined submission boundary.
 #[derive(Clone, Copy)]
 struct JointBefore {
-    draws: bool,
-    copies: bool,
-    after_pfp: bool,
+    before_draws: bool,
+    before_rb_copies: bool,
+    before_buf_copies: bool,
+    after_draws: bool,
+    after_copies: bool,
+    after_indexed: bool,
 }
 
 impl JointBefore {
     #[cfg(test)]
     const ALL: Self = Self {
-        draws: true,
-        copies: true,
-        after_pfp: true,
+        before_draws: true,
+        before_rb_copies: true,
+        before_buf_copies: true,
+        after_draws: true,
+        after_copies: true,
+        after_indexed: true,
     };
 
     fn between(before: &[&HostList], after: &[&HostList]) -> Self {
         if before.is_empty() {
             return Self {
-                draws: true,
-                copies: true,
-                after_pfp: true,
+                before_draws: true,
+                before_rb_copies: true,
+                before_buf_copies: true,
+                after_draws: true,
+                after_copies: true,
+                after_indexed: true,
             };
         }
+        let before_draws = before.iter().any(|l| l.had_draws());
+        let before_rb_copies = before.iter().any(|l| l.had_rb_copies());
+        let before_buf_copies = !before_rb_copies && before.iter().any(|l| l.had_copies());
+        let after_draws = after.iter().any(|l| l.had_draws() || l.has_twins());
+        let after_copies = after.iter().any(|l| l.had_copies() || l.has_prelude_copies());
+        // Indirect argument buffers are read by our compute clamp shaders
+        // (covered by `COMPUTE_SHADING` / `SHADER_RESOURCE`, followed by
+        // `waits::CLAMPED` `PFP_SYNC_ME`), and mesh shaders do not read IA
+        // index buffers; joints only need `INDEX_INPUT` PFP sync when a
+        // subsequent list actually binds/reads an index buffer.
+        let after_indexed = after.iter().any(|l| l.had_indexed());
         Self {
-            draws: before.iter().any(|l| l.had_draws()),
-            copies: before.iter().any(|l| l.had_copies()),
-            after_pfp: after.iter().any(|l| l.had_draws() || l.had_indirect()),
+            before_draws,
+            before_rb_copies,
+            before_buf_copies,
+            after_draws,
+            after_copies,
+            after_indexed,
         }
     }
 }
 
-fn record_joint(host: &Host, list: &ID3D12GraphicsCommandList, before: JointBefore) {
+fn record_joint(host: &Host, list: &ID3D12GraphicsCommandList, jb: JointBefore) {
     #[cfg(feature = "diagnostics")]
     let _port = rtstamps::port(|| list, "port: joint");
     let precise = crate::waits::precise()
         .then(|| list.cast::<ID3D12GraphicsCommandList7>().ok())
         .flatten();
     if let Some(precise) = precise {
-        if !before.draws && !before.copies {
+        if !jb.before_draws && !jb.before_rb_copies {
             JOINTS_COMPUTE.fetch_add(1, Ordering::Relaxed);
         } else {
             HOST_BARRIERS[0].fetch_add(1, Ordering::Relaxed);
         }
-        let mut sync_before = D3D12_BARRIER_SYNC_COMPUTE_SHADING.0
-            | D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE.0
-            | D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE.0;
-        let mut access_before = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0
-            | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE.0;
-        if before.draws {
+        let mut sync_before = D3D12_BARRIER_SYNC_COMPUTE_SHADING.0;
+        let mut access_before = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0;
+        if jb.before_draws {
             sync_before |= D3D12_BARRIER_SYNC_DRAW.0;
             access_before |= D3D12_BARRIER_ACCESS_RENDER_TARGET.0
                 | D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE.0;
         }
-        if before.copies {
+        if jb.before_rb_copies {
             sync_before |= D3D12_BARRIER_SYNC_COPY.0
                 | D3D12_BARRIER_SYNC_RESOLVE.0
                 | D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW.0;
             access_before |=
                 D3D12_BARRIER_ACCESS_COPY_DEST.0 | D3D12_BARRIER_ACCESS_RESOLVE_DEST.0;
         }
-        let mut sync_after = D3D12_BARRIER_SYNC_ALL_SHADING.0
-            | D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE.0
-            | D3D12_BARRIER_SYNC_COPY.0
-            | D3D12_BARRIER_SYNC_RESOLVE.0
-            | D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW.0
-            | D3D12_BARRIER_SYNC_RENDER_TARGET.0
-            | D3D12_BARRIER_SYNC_DEPTH_STENCIL.0;
+        let mut sync_after = if jb.after_draws {
+            D3D12_BARRIER_SYNC_ALL_SHADING.0
+        } else {
+            D3D12_BARRIER_SYNC_COMPUTE_SHADING.0
+        };
         let mut access_after = D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0
             | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0
-            | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ.0
-            | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE.0
-            | D3D12_BARRIER_ACCESS_VERTEX_BUFFER.0
-            | D3D12_BARRIER_ACCESS_CONSTANT_BUFFER.0
-            | D3D12_BARRIER_ACCESS_COPY_SOURCE.0
-            | D3D12_BARRIER_ACCESS_COPY_DEST.0
-            | D3D12_BARRIER_ACCESS_RESOLVE_SOURCE.0
-            | D3D12_BARRIER_ACCESS_RESOLVE_DEST.0
-            | D3D12_BARRIER_ACCESS_RENDER_TARGET.0
-            | D3D12_BARRIER_ACCESS_DEPTH_STENCIL_READ.0
-            | D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE.0;
-        if before.after_pfp {
-            sync_after |= D3D12_BARRIER_SYNC_INDEX_INPUT.0
-                | D3D12_BARRIER_SYNC_EXECUTE_INDIRECT.0
-                | D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE.0;
+            | D3D12_BARRIER_ACCESS_CONSTANT_BUFFER.0;
+        if jb.after_draws {
+            access_after |= D3D12_BARRIER_ACCESS_VERTEX_BUFFER.0;
+            // Only flush/invalidate CB/DB on dst when `before` actually wrote
+            // via CB/DB or renderable copies; UAV->RT/DS transitions in `after`'s
+            // prelude and `radv_CmdBeginRendering` handle STORAGE attachments
+            // without forcing bogus CB/DB drains on compute-only joints.
+            if jb.before_draws || jb.before_rb_copies {
+                sync_after |= D3D12_BARRIER_SYNC_RENDER_TARGET.0
+                    | D3D12_BARRIER_SYNC_DEPTH_STENCIL.0;
+                access_after |= D3D12_BARRIER_ACCESS_RENDER_TARGET.0
+                    | D3D12_BARRIER_ACCESS_DEPTH_STENCIL_READ.0
+                    | D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE.0;
+            }
+        }
+        if jb.after_copies {
+            sync_after |= D3D12_BARRIER_SYNC_COPY.0
+                | D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW.0;
             access_after |=
-                D3D12_BARRIER_ACCESS_INDEX_BUFFER.0 | D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT.0;
+                D3D12_BARRIER_ACCESS_COPY_SOURCE.0 | D3D12_BARRIER_ACCESS_COPY_DEST.0;
+            if jb.after_draws {
+                sync_after |= D3D12_BARRIER_SYNC_RESOLVE.0;
+                access_after |= D3D12_BARRIER_ACCESS_RESOLVE_SOURCE.0
+                    | D3D12_BARRIER_ACCESS_RESOLVE_DEST.0;
+            }
+        }
+        if jb.after_indexed {
+            sync_after |= D3D12_BARRIER_SYNC_INDEX_INPUT.0;
+            access_after |= D3D12_BARRIER_ACCESS_INDEX_BUFFER.0;
+        }
+        // When `before` only ran buffer/non-renderable copies (no draws or
+        // renderable copies), emit the `COPY_DEST` flush as a `BUFFER` barrier
+        // alongside the `COMPUTE` global barrier so RADV skips bogus CB/DB/INV_L2.
+        if jb.before_buf_copies && !jb.before_draws && !jb.before_rb_copies {
+            if let Some(sentinel) = crate::waits::buffer_sentinel() {
+                let global = D3D12_GLOBAL_BARRIER {
+                    SyncBefore: D3D12_BARRIER_SYNC(sync_before),
+                    SyncAfter: D3D12_BARRIER_SYNC(sync_after),
+                    AccessBefore: D3D12_BARRIER_ACCESS(access_before),
+                    AccessAfter: D3D12_BARRIER_ACCESS(access_after),
+                };
+                // SAFETY: `sentinel` outlives `list.Barrier` and `ManuallyDrop` never drops.
+                let buf = D3D12_BUFFER_BARRIER {
+                    SyncBefore: D3D12_BARRIER_SYNC(
+                        D3D12_BARRIER_SYNC_COPY.0
+                            | D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW.0,
+                    ),
+                    SyncAfter: D3D12_BARRIER_SYNC(sync_after),
+                    AccessBefore: D3D12_BARRIER_ACCESS(
+                        D3D12_BARRIER_ACCESS_COPY_DEST.0
+                            | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0,
+                    ),
+                    AccessAfter: D3D12_BARRIER_ACCESS(access_after),
+                    pResource: std::mem::ManuallyDrop::new(Some(unsafe {
+                        std::ptr::read(sentinel)
+                    })),
+                    Offset: 0,
+                    Size: u64::MAX,
+                };
+                unsafe {
+                    precise.Barrier(&[
+                        D3D12_BARRIER_GROUP {
+                            Type: D3D12_BARRIER_TYPE_GLOBAL,
+                            NumBarriers: 1,
+                            Anonymous: D3D12_BARRIER_GROUP_0 {
+                                pGlobalBarriers: &global,
+                            },
+                        },
+                        D3D12_BARRIER_GROUP {
+                            Type: D3D12_BARRIER_TYPE_BUFFER,
+                            NumBarriers: 1,
+                            Anonymous: D3D12_BARRIER_GROUP_0 {
+                                pBufferBarriers: &buf,
+                            },
+                        },
+                    ]);
+                }
+                return;
+            }
+            sync_before |= D3D12_BARRIER_SYNC_COPY.0
+                | D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW.0;
+            access_before |= D3D12_BARRIER_ACCESS_COPY_DEST.0;
         }
         let barrier = D3D12_GLOBAL_BARRIER {
             SyncBefore: D3D12_BARRIER_SYNC(sync_before),
@@ -4393,7 +4649,9 @@ impl Host {
                 )),
                 rb_dirty: std::sync::atomic::AtomicBool::new(true),
                 had_copies: std::sync::atomic::AtomicBool::new(false),
+                had_rb_copies: std::sync::atomic::AtomicBool::new(false),
                 had_draws: std::sync::atomic::AtomicBool::new(false),
+                had_indexed: std::sync::atomic::AtomicBool::new(false),
                 had_indirect: std::sync::atomic::AtomicBool::new(false),
                 title_kind: std::sync::atomic::AtomicU8::new(0),
                 _alive: Counted::new(),
@@ -4652,7 +4910,7 @@ impl Host {
     pub(crate) fn execute(&self, runs: &[&HostList]) {
         // Behind what the title's queues were given before it.
         crate::queue::before_sync();
-        let _ = self.submit(runs, &[], false);
+        let _ = self.submit(runs, &[], false, true);
     }
 
     /// A queue's submission with [`Flight`]: the host lists `lists`, taken
@@ -4692,7 +4950,7 @@ impl Host {
                 .chain(order.iter().map(|&i| lists[i].host()))
                 .collect();
             let parts: Vec<usize> = parts.iter().map(|part| part + riders.len()).collect();
-            self.submit(&runs, &parts, true)
+            self.submit(&runs, &parts, true, true)
         };
         let Some((submitted, sent)) = sent else {
             // (Not reached: a submission sent ahead always comes back.)
@@ -4754,7 +5012,9 @@ impl Host {
     /// it ran and was waited for after all.
     fn execute_own(&self, list: &HostList) -> u64 {
         late_threads();
-        let Some((submitted, sent)) = self.submit(&[list], &[], true) else {
+        // Host-only display/present/FSR4 lists never read the title's descriptor
+        // heap, so skip triggering a synchronous heap-sync round on Present.
+        let Some((submitted, sent)) = self.submit(&[list], &[], true, false) else {
             return 0;
         };
         let number = sent.number;
@@ -4840,6 +5100,7 @@ impl Host {
         runs: &[&HostList],
         parts: &[usize],
         late: bool,
+        sync_heaps: bool,
     ) -> Option<(std::sync::MutexGuard<'a, u64>, Sent)> {
         let called = crate::clock::Instant::now();
         #[cfg(feature = "diagnostics")]
@@ -4879,10 +5140,10 @@ impl Host {
         // command lists that index those slots are submitted.
         // Renderer port #7 (from renderer patch #4): the round asked for when
         // the title submitted it, if that is known (`crate::port_journal`).
-        let heaps_synced = match crate::port_journal::needed() {
+        let heaps_synced = sync_heaps.then(|| match crate::port_journal::needed() {
             0 => crate::descriptor::begin_sync_heaps(),
             mark => crate::descriptor::begin_sync_heaps_after(mark),
-        };
+        });
         stage.next("submit: the sweep");
         // Idle sweep runs on its own background thread (`victory-sweep`) so
         // submitting never stalls behind a full GPU settle or texture table
@@ -4943,11 +5204,13 @@ impl Host {
         let mut part_idx = 0usize;
         let mut prev_part = 0usize;
         let mut merged_joints = 0usize;
-        let mut pooled = Vec::new();
+        let mut plans: Vec<Option<PreludePlan>> = Vec::with_capacity(runs.len());
+        let mut prelude_count = 0usize;
         for (i, list) in runs.iter().enumerate() {
             let uploads = list.run_deferred(&mut batch, &air);
             let joint_before = if merge_joints && part_idx < parts.len() && parts[part_idx] == i {
-                let jb = JointBefore::between(&runs[prev_part..i], &runs[i..]);
+                let next_cut = parts.get(part_idx + 1).copied().unwrap_or(runs.len());
+                let jb = JointBefore::between(&runs[prev_part..i], &runs[i..next_cut]);
                 prev_part = i;
                 part_idx += 1;
                 merged_joints += 1;
@@ -4955,11 +5218,73 @@ impl Host {
             } else {
                 None
             };
-            firsts.push(lists.len());
-            if let Some(prelude) = list.prelude(self, &uploads, joint_before, &mut pooled) {
-                lists.push(Some(prelude));
+            let plan = list.plan_prelude(uploads, joint_before);
+            if plan.is_some() {
+                prelude_count += 1;
             }
-            lists.push(list.list.cast().ok());
+            plans.push(plan);
+        }
+        let mut pooled = Vec::with_capacity(prelude_count);
+        if prelude_count > 0 {
+            let mut taken = take_preludes(self, prelude_count).into_iter();
+            let mut jobs: Vec<PreludeJob> = Vec::with_capacity(prelude_count);
+            let mut job_index: Vec<Option<usize>> = Vec::with_capacity(runs.len());
+            for plan in plans {
+                if let Some(plan) = plan {
+                    let (p, needs_reset) = taken.next().unwrap();
+                    let idx = jobs.len();
+                    jobs.push(PreludeJob {
+                        plan,
+                        pooled: p,
+                        needs_reset,
+                        out: None,
+                    });
+                    job_index.push(Some(idx));
+                } else {
+                    job_index.push(None);
+                }
+            }
+            const WIDE_PRELUDES: usize = 4;
+            if jobs.len() >= WIDE_PRELUDES {
+                #[derive(Clone, Copy)]
+                struct PreludeWork(*const Host, *mut PreludeJob, usize);
+                // SAFETY: `self`, `runs`, and `jobs` outlive `wide_each`, which
+                // waits for every worker before returning; each index `n` is
+                // visited exclusively once.
+                unsafe impl Send for PreludeWork {}
+                unsafe impl Sync for PreludeWork {}
+                let work = PreludeWork(std::ptr::from_ref(self), jobs.as_mut_ptr(), jobs.len());
+                crate::shadow::wide_each(jobs.len(), move |n| {
+                    let work = work;
+                    debug_assert!(n < work.2);
+                    // SAFETY: disjoint element `n` owned for this call.
+                    let (host, job) = unsafe { (&*work.0, &mut *work.1.add(n)) };
+                    job.record(host);
+                });
+            } else {
+                for job in &mut jobs {
+                    job.record(self);
+                }
+            }
+            let mut outs: Vec<Option<ID3D12CommandList>> = Vec::with_capacity(jobs.len());
+            for job in jobs {
+                outs.push(job.out);
+                pooled.push(job.pooled);
+            }
+            for (list, slot) in runs.iter().zip(job_index) {
+                firsts.push(lists.len());
+                if let Some(idx) = slot {
+                    if let Some(prelude) = outs[idx].take() {
+                        lists.push(Some(prelude));
+                    }
+                }
+                lists.push(list.list.cast().ok());
+            }
+        } else {
+            for list in runs {
+                firsts.push(lists.len());
+                lists.push(list.list.cast().ok());
+            }
         }
         batch.fill();
         stage.next("submit: the last refreshes");
@@ -4978,14 +5303,16 @@ impl Host {
             shadow.placed_copy(at, &bytes);
         }
         split.part(split::CARD);
-        stage.next("submit: waiting for the heaps' records");
-        let heaps_began = crate::clock::Instant::now();
-        drop(heaps_synced);
-        crate::port_journal::heaps_waited(heaps_began.elapsed().as_nanos() as u64);
-        // The slots that waited for a texture's host copy, before the
-        // lists that may read them run.
-        crate::descriptor::make_waiting();
-        crate::records::before_send();
+        if let Some(heaps_synced) = heaps_synced {
+            stage.next("submit: waiting for the heaps' records");
+            let heaps_began = crate::clock::Instant::now();
+            drop(heaps_synced);
+            crate::port_journal::heaps_waited(heaps_began.elapsed().as_nanos() as u64);
+            // The slots that waited for a texture's host copy, before the
+            // lists that may read them run.
+            crate::descriptor::make_waiting();
+            crate::records::before_send();
+        }
         split.part(split::HEAPS);
         let prepared = crate::clock::Instant::now();
         stage.next("submit: sending");
@@ -5036,9 +5363,11 @@ impl Host {
                             let mut prev = 0usize;
                             parts
                                 .iter()
-                                .filter_map(|&n| firsts.get(n).map(|_| n))
-                                .map(|part| {
-                                    let jb = JointBefore::between(&runs[prev..part], &runs[part..]);
+                                .enumerate()
+                                .filter_map(|(idx, &n)| firsts.get(n).map(|_| (idx, n)))
+                                .map(|(idx, part)| {
+                                    let next_cut = parts.get(idx + 1).copied().unwrap_or(runs.len());
+                                    let jb = JointBefore::between(&runs[prev..part], &runs[part..next_cut]);
                                     prev = part;
                                     joint(self, &mut pooled, jb).map(Some)
                                 })
@@ -5547,7 +5876,9 @@ impl HostList {
         );
         self.rb_dirty.store(true, Ordering::Relaxed);
         self.had_copies.store(false, Ordering::Relaxed);
+        self.had_rb_copies.store(false, Ordering::Relaxed);
         self.had_draws.store(false, Ordering::Relaxed);
+        self.had_indexed.store(false, Ordering::Relaxed);
         self.had_indirect.store(false, Ordering::Relaxed);
         // What a list that was not closed still holds back goes with it.
         self.list.forget();
@@ -5639,6 +5970,7 @@ impl HostList {
         }
         if (ran | dirty) & (crate::waits::COPIES | crate::waits::CLEARS) != 0 {
             self.had_copies.store(true, Ordering::Relaxed);
+            self.had_rb_copies.store(true, Ordering::Relaxed);
         }
         if (ran | dirty) & crate::waits::DRAWS != 0 {
             self.had_draws.store(true, Ordering::Relaxed);
@@ -5646,6 +5978,14 @@ impl HostList {
         if (ran | dirty) & crate::waits::DRAWS_PIXEL != 0 {
             self.rb_dirty.store(true, Ordering::Relaxed);
         }
+    }
+
+    /// Records a pure buffer or non-renderable texture copy (never writes CB/DB).
+    pub(crate) fn ran_buf_copy(&self) {
+        let bits = pack_consumers(crate::waits::COPIES, crate::waits::SHADERS);
+        self.ran.fetch_or(bits, Ordering::Relaxed);
+        self.dirty.fetch_or(bits, Ordering::Relaxed);
+        self.had_copies.store(true, Ordering::Relaxed);
     }
 
     /// Marks that CB/DB (`RENDER_TARGET` or `DEPTH_STENCIL_WRITE`) writes ran on this list.
@@ -5740,9 +6080,36 @@ impl HostList {
         self.had_copies.load(Ordering::Relaxed)
     }
 
+    /// Whether this list recorded any renderable texture copy, resolve, or twin sync since reset.
+    pub(crate) fn had_rb_copies(&self) -> bool {
+        self.had_rb_copies.load(Ordering::Relaxed)
+    }
+
+    /// Whether this list has pending prelude uploads, arena copies, or twin syncs.
+    fn has_prelude_copies(&self) -> bool {
+        self.arena_uses.load(Ordering::Relaxed)
+            || !self.deferred().uploads.is_empty()
+            || !self.twins.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+    }
+
+    /// Whether this list has depth/colour twin syncs that run in its prelude.
+    fn has_twins(&self) -> bool {
+        !self.twins.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+    }
+
     /// Whether this list recorded any graphics draw/clear/resolve since reset.
     pub(crate) fn had_draws(&self) -> bool {
         self.had_draws.load(Ordering::Relaxed)
+    }
+
+    /// Notes that this list bound an index buffer or recorded an indexed draw.
+    pub(crate) fn mark_indexed(&self) {
+        self.had_indexed.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether this list bound an index buffer or recorded an indexed draw since reset.
+    pub(crate) fn had_indexed(&self) -> bool {
+        self.had_indexed.load(Ordering::Relaxed)
     }
 
     /// Notes that this list recorded an indirect draw or dispatch.
@@ -5751,6 +6118,7 @@ impl HostList {
     }
 
     /// Whether this list recorded any indirect execution since reset.
+    #[allow(dead_code)]
     pub(crate) fn had_indirect(&self) -> bool {
         self.had_indirect.load(Ordering::Relaxed)
     }
@@ -6130,13 +6498,16 @@ impl HostList {
     /// from the other, if a list submitted earlier left it behind. For
     /// title-written textures refreshed on this submission (`uploads`), it
     /// records `CopyTextureRegion` right before the list runs.
-    fn prelude(
+    ///
+    /// Phase 1 (sequential in exact submission order): updates tracked texture
+    /// states, twin dirty flags, and list summary flags, returning a
+    /// self-contained [`PreludePlan`] whose D3D12 command recording can run in
+    /// parallel across worker threads.
+    fn plan_prelude(
         &self,
-        host: &Host,
-        uploads: &[(crate::texture::PreludeUpload, (bool, u32))],
+        uploads: Vec<(crate::texture::PreludeUpload, (bool, u32))>,
         joint_before: Option<JointBefore>,
-        pooled: &mut Vec<Pooled>,
-    ) -> Option<ID3D12CommandList> {
+    ) -> Option<PreludePlan> {
         const COPY_DEST: u32 = 0x400;
         const COPY_SOURCE: u32 = 0x800;
         let host_state = |state: u32| D3D12_RESOURCE_STATES(state as i32);
@@ -6169,61 +6540,68 @@ impl HostList {
         // on every direct-queue texture upload (matching `texture::ahead`).
         let mut to_copy = Vec::new();
         let mut barriers = Vec::new();
-        let mut copying = std::collections::HashMap::new();
-        for (depth, twin, colour) in &syncs {
-            let (from, to) = if *colour {
-                (depth, &twin.colour)
-            } else {
-                (&twin.colour, depth)
-            };
-            for (texture, state) in [(from, COPY_SOURCE), (to, COPY_DEST)] {
-                let key = std::sync::Arc::as_ptr(texture) as usize;
-                let real = texture.state.load(Ordering::Relaxed);
-                copying.insert(key, state);
-                if real != state {
-                    to_copy.push(transition(
-                        &texture.texture,
-                        host_state(real),
-                        host_state(state),
-                    ));
-                    if !states.contains_key(&key) {
-                        barriers.push(transition(
+        let mut copying: Option<std::collections::HashMap<usize, u32>> =
+            (!syncs.is_empty() || !uploads.is_empty())
+                .then(|| std::collections::HashMap::with_capacity(syncs.len() * 2 + uploads.len()));
+        if let Some(copying) = copying.as_mut() {
+            for (depth, twin, colour) in &syncs {
+                let (from, to) = if *colour {
+                    (depth, &twin.colour)
+                } else {
+                    (&twin.colour, depth)
+                };
+                for (texture, state) in [(from, COPY_SOURCE), (to, COPY_DEST)] {
+                    let key = std::sync::Arc::as_ptr(texture) as usize;
+                    let real = texture.state.load(Ordering::Relaxed);
+                    copying.insert(key, state);
+                    if real != state {
+                        to_copy.push(transition(
                             &texture.texture,
-                            host_state(state),
                             host_state(real),
+                            host_state(state),
                         ));
+                        if !states.contains_key(&key) {
+                            barriers.push(transition(
+                                &texture.texture,
+                                host_state(state),
+                                host_state(real),
+                            ));
+                        }
                     }
                 }
             }
-        }
-        for (upload, _) in uploads {
-            let copy = &upload.copy;
-            let key = std::sync::Arc::as_ptr(copy) as usize;
-            let real = copying
-                .get(&key)
-                .copied()
-                .unwrap_or_else(|| copy.state.load(Ordering::Relaxed));
-            if real != COPY_DEST {
-                to_copy.push(transition(
-                    &copy.texture,
-                    host_state(real),
-                    host_state(COPY_DEST),
-                ));
-                copying.insert(key, COPY_DEST);
-                if !states.contains_key(&key) {
-                    barriers.push(transition(
+            for (upload, _) in &uploads {
+                let copy = &upload.copy;
+                let key = std::sync::Arc::as_ptr(copy) as usize;
+                let real = copying
+                    .get(&key)
+                    .copied()
+                    .unwrap_or_else(|| copy.state.load(Ordering::Relaxed));
+                if real != COPY_DEST {
+                    to_copy.push(transition(
                         &copy.texture,
-                        host_state(COPY_DEST),
                         host_state(real),
+                        host_state(COPY_DEST),
                     ));
+                    copying.insert(key, COPY_DEST);
+                    if !states.contains_key(&key) {
+                        barriers.push(transition(
+                            &copy.texture,
+                            host_state(COPY_DEST),
+                            host_state(real),
+                        ));
+                    }
+                } else {
+                    copying.insert(key, COPY_DEST);
                 }
-            } else {
-                copying.insert(key, COPY_DEST);
             }
         }
         barriers.extend(states.iter().filter_map(|(key, (first, last, copy))| {
             let real = copy.state.swap(*last, Ordering::Relaxed);
-            let real = copying.get(key).copied().unwrap_or(real);
+            let real = copying
+                .as_ref()
+                .and_then(|c| c.get(key).copied())
+                .unwrap_or(real);
             (real != *first)
                 .then(|| transition(&copy.texture, host_state(real), host_state(*first)))
         }));
@@ -6234,6 +6612,7 @@ impl HostList {
         };
         if !syncs.is_empty() {
             self.had_draws.store(true, Ordering::Relaxed);
+            self.had_rb_copies.store(true, Ordering::Relaxed);
         }
         if !syncs.is_empty() || !uploads.is_empty() || !arena.is_empty() {
             self.had_copies.store(true, Ordering::Relaxed);
@@ -6246,56 +6625,15 @@ impl HostList {
         {
             return None;
         }
-        // SAFETY: the prelude is not executing (every submission is waited
-        // for); the textures are live.
-        let record = |allocator: &ID3D12CommandAllocator, list: &ID3D12GraphicsCommandList| unsafe {
-            list.Reset(allocator, None).and_then(|()| {
-                if let Some(jb) = joint_before {
-                    record_joint(host, list, jb);
-                }
-                {
-                    #[cfg(feature = "diagnostics")]
-                    let _port = (!to_copy.is_empty())
-                        .then(|| rtstamps::port(|| list, "port: prelude barriers before"))
-                        .flatten();
-                    HOST_BARRIERS[2].fetch_add(to_copy.len() as u64, Ordering::Relaxed);
-                    if !to_copy.is_empty() {
-                        list.ResourceBarrier(&to_copy);
-                    }
-                }
-                for (depth, twin, colour) in &syncs {
-                    record_twin_copy(list, &depth.texture, twin, *colour);
-                }
-                crate::memory::card::record(self, list, &arena);
-                {
-                    #[cfg(feature = "diagnostics")]
-                    let _port = (!uploads.is_empty())
-                        .then(|| rtstamps::port(|| list, "port: texture uploads"))
-                        .flatten();
-                    for (upload, (_, levels)) in uploads {
-                        upload.record(list, *levels);
-                    }
-                }
-                if !barriers.is_empty() {
-                    #[cfg(feature = "diagnostics")]
-                    let _port = rtstamps::port(|| list, "port: prelude barriers after");
-                    HOST_BARRIERS[2].fetch_add(barriers.len() as u64, Ordering::Relaxed);
-                    list.ResourceBarrier(&barriers);
-                }
-                #[cfg(feature = "diagnostics")]
-                rtstamps::close(list);
-                list.Close()
-            })
-        };
-        let Some(taken) = take_prelude(host) else {
-            fail(format_args!("no host list for a state prelude"));
-        };
-        if let Err(e) = record(&taken.allocator.0, &taken.list) {
-            fail(format_args!("a host state prelude did not record ({e})"));
-        }
-        let out = taken.list.cast().ok();
-        pooled.push(taken);
-        out
+        Some(PreludePlan {
+            host_list: std::ptr::from_ref(self),
+            syncs,
+            to_copy,
+            barriers,
+            uploads,
+            joint_before,
+            arena,
+        })
     }
 
     /// Notes what the command about to be recorded does, as a marker
@@ -8424,6 +8762,7 @@ fn meter_lines(lines: impl FnOnce() + Send + 'static) {
         std::thread::Builder::new()
             .name("victory-meter".into())
             .spawn(move || {
+                crate::cores::set_background_priority(true);
                 for lines in from {
                     lines();
                 }

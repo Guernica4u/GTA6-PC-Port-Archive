@@ -144,7 +144,21 @@ unsafe impl Send for Staging {}
 // SAFETY: as above.
 unsafe impl Sync for Staging {}
 
-static STAGING: Mutex<Option<HashMap<usize, Arc<Staging>>>> = Mutex::new(None);
+const STAGING_SHARDS: usize = 16;
+
+type StagingMap = HashMap<usize, Arc<Staging>>;
+
+/// Sharded by resource pointer so concurrent `staging()` readers never
+/// serialize against each other or unrelated `unstage`/`forget`/`let_go_idle`
+/// removals.
+static STAGING: [std::sync::RwLock<Option<StagingMap>>; STAGING_SHARDS] =
+    [const { std::sync::RwLock::new(None) }; STAGING_SHARDS];
+
+#[inline]
+fn staging_shard(resource: usize) -> &'static std::sync::RwLock<Option<StagingMap>> {
+    let idx = ((resource >> 4).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 60) as usize;
+    &STAGING[idx]
+}
 
 /// The buffer a texture the host writes is copied through into the texture
 /// of a view the title placed in its memory in another format
@@ -841,11 +855,16 @@ impl Drop for Staging {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn memory() -> [u64; 3] {
     use std::sync::atomic::Ordering::Relaxed;
-    let kept = STAGING
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .map_or(0, |map| map.len() as u64);
+    let kept: u64 = STAGING
+        .iter()
+        .map(|shard| {
+            shard
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .map_or(0, |map| map.len() as u64)
+        })
+        .sum();
     [STAGED[0].load(Relaxed), STAGED[1].load(Relaxed), kept]
 }
 
@@ -870,28 +889,33 @@ pub(crate) fn let_go() -> [u64; 2] {
 pub(crate) fn let_go_idle() {
     use std::sync::atomic::Ordering::Relaxed;
     const IDLE_FRAMES: u64 = 4;
-    let mut guard = STAGING.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(map) = guard.as_mut() else {
-        return;
-    };
-    if map.is_empty() {
-        return;
-    }
     let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
     // A list that recorded an upload or a check holds the staging until it
     // is reset: one only the table holds is named by no list, recorded or
-    // running. Retire each dropped staging buffer after releasing the lock
-    // so the sweep never needs a GPU settle.
+    // running. Sweep one shard at a time and retire dropped buffers after
+    // releasing each shard's lock so the sweep never needs a GPU settle or
+    // stalls unrelated staging lookups.
     let mut gone = Vec::new();
-    map.retain(|_, s| {
-        let keep = Arc::strong_count(s) > 1
-            || !crate::host::long_ago(s.used.load(Relaxed), idle_ms, IDLE_FRAMES);
-        if !keep {
-            gone.push(Arc::clone(s));
+    for shard in &STAGING {
+        let mut guard = shard.write().unwrap_or_else(|e| e.into_inner());
+        let Some(map) = guard.as_mut() else {
+            continue;
+        };
+        if map.is_empty() {
+            continue;
         }
-        keep
-    });
-    drop(guard);
+        map.retain(|_, s| {
+            let keep = Arc::strong_count(s) > 1
+                || !crate::host::long_ago(s.used.load(Relaxed), idle_ms, IDLE_FRAMES);
+            if !keep {
+                gone.push(Arc::clone(s));
+            }
+            keep
+        });
+    }
+    if gone.is_empty() {
+        return;
+    }
     let (mut went, mut bytes) = (0u64, 0u64);
     for s in gone {
         LET_GO[0].fetch_add(1, Relaxed);
@@ -1029,9 +1053,14 @@ pub(crate) fn host_written_snapshot() -> std::collections::HashSet<usize> {
 
 /// The title released a resource.
 pub(crate) fn forget(resource: usize) {
-    let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(map) = map.as_mut() {
-        map.remove(&resource);
+    let removed = {
+        let mut map = staging_shard(resource)
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        map.as_mut().and_then(|m| m.remove(&resource))
+    };
+    if let Some(s) = removed {
+        crate::host::retire(s);
     }
     let mut set = HOST_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
     let written = set.as_mut().is_some_and(|set| set.remove(&resource));
@@ -2650,24 +2679,36 @@ pub(crate) fn view_sharp_clamped(view: &crate::descriptor::View) -> bool {
 /// upload from it hold it until they have run); the next upload makes one
 /// anew.
 pub(crate) fn unstage(resource: This) {
-    let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(map) = map.as_mut() {
-        map.remove(&(resource as usize));
+    let key = resource as usize;
+    let removed = {
+        let mut map = staging_shard(key)
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        map.as_mut().and_then(|m| m.remove(&key))
+    };
+    if let Some(s) = removed {
+        crate::host::retire(s);
     }
 }
 
 /// Where a staged title texture's memory is: address and bytes.
 pub(crate) fn track_resend(resource: This) {
-    let map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(s) = map.as_ref().and_then(|m| m.get(&(resource as usize))) {
+    let key = resource as usize;
+    let map = staging_shard(key)
+        .read()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(s) = map.as_ref().and_then(|m| m.get(&key)) {
         s.from_recheck
             .store(true, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
 pub(crate) fn staged_memory(resource: This) -> Option<(u64, u64)> {
-    let map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
-    let (at, len) = map.as_ref()?.get(&(resource as usize))?.memory();
+    let key = resource as usize;
+    let map = staging_shard(key)
+        .read()
+        .unwrap_or_else(|e| e.into_inner());
+    let (at, len) = map.as_ref()?.get(&key)?.memory();
     Some((at as u64, len as u64))
 }
 
@@ -2779,17 +2820,23 @@ pub(crate) fn blank_print(len: u64) -> u64 {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn staged_state(resource: This) -> Option<(bool, bool)> {
     use std::sync::atomic::Ordering::Relaxed;
-    let map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
-    let staging = map.as_ref()?.get(&(resource as usize))?;
+    let key = resource as usize;
+    let map = staging_shard(key)
+        .read()
+        .unwrap_or_else(|e| e.into_inner());
+    let staging = map.as_ref()?.get(&key)?;
     Some((staging.uploaded.load(Relaxed), staging.dirty.load(Relaxed)))
 }
 
 /// The first level a title texture's staging buffer holds; `u32::MAX`
 /// without one.
 fn staged_from(resource: This) -> u32 {
-    let map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
+    let key = resource as usize;
+    let map = staging_shard(key)
+        .read()
+        .unwrap_or_else(|e| e.into_inner());
     map.as_ref()
-        .and_then(|map| map.get(&(resource as usize)))
+        .and_then(|map| map.get(&key))
         .map_or(u32::MAX, |s| s.first)
 }
 
@@ -2887,18 +2934,23 @@ pub(crate) fn title_span(resource: This, first: u32) -> Option<(u64, u64)> {
 }
 
 pub(crate) fn is_staged(resource: This) -> bool {
-    let map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
-    map.as_ref()
-        .is_some_and(|map| map.contains_key(&(resource as usize)))
+    let key = resource as usize;
+    let map = staging_shard(key)
+        .read()
+        .unwrap_or_else(|e| e.into_inner());
+    map.as_ref().is_some_and(|map| map.contains_key(&key))
 }
 
 /// The bytes of a title texture's memory, and whether all of it is mapped,
 /// if the texture has been staged for upload.
 /// (Whether it is mapped is asked only if `ask`; else it counts as mapped.)
 pub(crate) fn staged(resource: This, ask: bool) -> Option<(u64, bool)> {
+    let key = resource as usize;
     let s = {
-        let map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
-        map.as_ref()?.get(&(resource as usize))?.clone()
+        let map = staging_shard(key)
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        map.as_ref()?.get(&key)?.clone()
     };
     Some((s.read as u64, !ask || gpu_mapped(s.memory, s.read)))
 }
@@ -3063,9 +3115,11 @@ fn staging(
     // footprints and allocating a host staging buffer / pool block (which can
     // take 15-27 ms in Wine/vkd3d/RADV and previously stalled `unstage` under
     // `TEXTURES.read()` in the sweep, cascading into `Drop for Resource`).
+    let key = resource as usize;
+    let shard = staging_shard(key);
     {
-        let map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(s) = map.as_ref().and_then(|m| m.get(&(resource as usize)))
+        let map = shard.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(s) = map.as_ref().and_then(|m| m.get(&key))
             && s.first <= first.max(copy.base)
             && s.serial == copy.serial
         {
@@ -3165,15 +3219,15 @@ fn staging(
         expected: std::sync::atomic::AtomicU64::new(0),
     });
     let (chosen, retired) = {
-        let mut guard = STAGING.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = shard.write().unwrap_or_else(|e| e.into_inner());
         let map = guard.get_or_insert_with(HashMap::new);
-        if let Some(existing) = map.get(&(resource as usize))
+        if let Some(existing) = map.get(&key)
             && existing.first <= first
             && existing.serial == copy.serial
         {
             (existing.clone(), Some(s))
         } else {
-            let prev = map.insert(resource as usize, s.clone());
+            let prev = map.insert(key, s.clone());
             (s, prev)
         }
     };

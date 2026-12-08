@@ -44,4 +44,46 @@
 //! descriptor, `box32` 2-node tail bounds check, `[+Inf, 0, 0, 0]` hardware
 //! triangle-miss normalization (`card_result`), pre-encoded biased BVH64 base
 //! (`bvh64_base_words`), pointer-unit `card_pointer`, and absolute `card_contains`.
-pub const FORK_TRANSLATOR_REVISION: u32 = 5;
+//! 6: (discarded local Stage 3 cache key; skipped to avoid colliding with
+//! on-disk Stage 3 pipelines).
+//! 7: Stage 4 zero-branch SALU/SMEM wave: enable `WIDE` (bit 64) by default (+ vector
+//! CBV `raw_dwords`), pre-decoded `[base, len, chunk | check, second ^ MARK]` buffer
+//! records written at view creation (11 SALU branch-free `record_carried`), and
+//! branch-free direct `word3 & RECORD_SLOTS` resolution in `record_slot` backed by
+//! L1-buffered `records::round` / `init_heap_copy` / `beside`.
+//! 8: (discarded local Stage 5 cache key; skipped to avoid colliding with
+//! on-disk Stage 5 pipelines).
+//! 9: Stage 6 zero-SALU descriptor resolution: CPU-remapped `RootType::Table` and
+//! `USER_RECORDS` locators (`records_copied` restricted to `from_memory` pointers),
+//! compile-time 32-byte alignment in `fixed_locator` for GFX11 SMEM immediate
+//! offset folding, and pre-validated card slots in `heap_copy`/`aside`/`uav_aside`
+//! (`record_slot` = 1× `s_buffer_load_dword` / 0 SALU; `record_carried` = 1×
+//! `s_buffer_load_dwordx4` / 0 SALU for SRVs and CBVs, 1 SALU for UAVs).
+//! 10: Stage 7 direct hardware `V#` buffer descriptors inside `HostHeap`:
+//! `records_vsharp` places `heap_copy`, `uav_aside`, and `aside` table slots
+//! directly inside `HostHeap` (`4M..6.25M`) with hardware 16-byte `V#`
+//! descriptors in `words[4..8]` and binds `RECORDS_SELF` (`records() + 130`)
+//! to `HostHeap`'s own redzone `V#`. Buffer handles (`record_handle(11)`) index
+//! `ResourceDescriptorHeap[locator >> 5]` directly with zero `record_carried`
+//! SMEM indirection, zero `base + off` addition, and zero software bounds
+//! checks (GFX11 hardware `V#` enforces exact per-dword OOB=0).
+//! 11: Stage 8 ALU & descriptor codegen wave: exact double-float FMA
+//! `format_load` (`tbuffer_load_format_*` Unorm/Snorm, 86->12 insts),
+//! constant-mask `v_cmp_class_f16/f32` range checks (30->2 insts),
+//! bounded-skip + compact RDNA `nan_guard` (`OEQ` + `v_maxmin_f32`),
+//! 2-bounded RDNA `med3`, and zero-SALU `fixed_locator` `V#` handles backed
+//! by a 4,096-slot `VSHARP_NULL` guard zone.
+//! 12: Stage 9 branchless LDS bounds, `v_mbcnt` constant-mask collapse,
+//! RDNA `trig_turns`, `legacy_mul` NIR `fmulz` + `legacy_fmad` hardware FTZ
+//! + `Bitcast`-aware `bounded`/`finite_nonzero`, and bitmask `emit_indices`.
+//! 13: Stage 15 direct hardware `T#` texture & typed-buffer descriptors inside
+//! `HostHeap` (`TSHARP_BASE..TSHARP_TOTAL_SLOTS`, `+TSHARP_DELTA`) with
+//! entry-hoisted `umin(base >> 5, VSHARP_NULL)`, eliminating the
+//! `RECORDS_SELF -> heap_copy.word3 -> HostHeap[slot]` SMEM pointer chase.
+//! 14: Stage 17 pure-GPU shader/ISA cleanup: unsigned range analysis (`FACTS`
+//! upper bounds + `threads` + affine `c1*x ± c2*x` / 24-bit shift elision)
+//! removing provably in-bounds `VICTORY_LDS_BOUNDS` clamps so RADV coalesces
+//! `ds_write_b64/b96/b128`, 3-inst RDNA `nan_guard` on `Color16`, `Sqrt`
+//! `bounded()` propagation, and exact NaN-safe `med3` paired with RADV
+//! `nir_op_fmed3`/`imed3`/`umed3` (`v_med3_*`).
+pub const FORK_TRANSLATOR_REVISION: u32 = 14;

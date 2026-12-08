@@ -1,5 +1,5 @@
 diff --git a/libs/vkd3d/command.c b/libs/vkd3d/command.c
-index 2fa163c..d0ddf48 100644
+index 2fa163c..f3ac3c7 100644
 --- a/libs/vkd3d/command.c
 +++ b/libs/vkd3d/command.c
 @@ -44,11 +44,14 @@ static HRESULT d3d12_fence_signal_cpu_timeline_semaphore(struct d3d12_fence *fen
@@ -149,7 +149,55 @@ index 2fa163c..d0ddf48 100644
  
      /* Gather virtual query results and store
       * them in the query heap's buffer */
-@@ -6315,7 +6366,8 @@ static void vk_access_and_stage_flags_from_d3d12_resource_state(const struct d3d
+@@ -6278,8 +6329,45 @@ static void vk_access_and_stage_flags_from_d3d12_resource_state(const struct d3d
+ 
+     if (state_mask == D3D12_RESOURCE_STATE_COMMON)
+     {
+-        *stages |= VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+-        *access |= VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
++        if (resource && d3d12_resource_is_texture(resource) &&
++                !(resource->flags & VKD3D_RESOURCE_LINEAR_STAGING_COPY))
++        {
++            *stages |= VK_PIPELINE_STAGE_2_COPY_BIT;
++            *access |= VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT;
++            if (!(resource->desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE))
++            {
++                *stages |= queue_shader_stages;
++                *access |= VK_ACCESS_2_SHADER_READ_BIT;
++            }
++            if (resource->desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
++            {
++                *stages |= queue_shader_stages | VK_PIPELINE_STAGE_2_CLEAR_BIT;
++                *access |= VK_ACCESS_2_SHADER_WRITE_BIT;
++            }
++            if ((resource->desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) &&
++                    (vk_queue_flags & VK_QUEUE_GRAPHICS_BIT))
++            {
++                *stages |= VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |
++                        VK_PIPELINE_STAGE_2_RESOLVE_BIT | VK_PIPELINE_STAGE_2_BLIT_BIT |
++                        VK_PIPELINE_STAGE_2_CLEAR_BIT;
++                *access |= VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT |
++                        VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
++            }
++            if ((resource->desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) &&
++                    (vk_queue_flags & VK_QUEUE_GRAPHICS_BIT))
++            {
++                *stages |= VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
++                        VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT |
++                        VK_PIPELINE_STAGE_2_CLEAR_BIT;
++                *access |= VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
++                        VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
++            }
++        }
++        else
++        {
++            *stages |= VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
++            *access |= VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
++        }
+     }
+ 
+     while (state_mask)
+@@ -6315,7 +6403,8 @@ static void vk_access_and_stage_flags_from_d3d12_resource_state(const struct d3d
              case D3D12_RESOURCE_STATE_UNORDERED_ACCESS:
                  *stages |= queue_shader_stages;
                  *access |= VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT;
@@ -159,7 +207,7 @@ index 2fa163c..d0ddf48 100644
                          d3d12_device_supports_ray_tracing_tier_1_0(device))
                  {
                      /* UNORDERED_ACCESS state is also used for scratch buffers.
-@@ -6355,7 +6407,8 @@ static void vk_access_and_stage_flags_from_d3d12_resource_state(const struct d3d
+@@ -6355,7 +6444,8 @@ static void vk_access_and_stage_flags_from_d3d12_resource_state(const struct d3d
              case D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE:
                  *stages |= queue_shader_stages & ~VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
                  *access |= VK_ACCESS_2_SHADER_READ_BIT;
@@ -169,7 +217,7 @@ index 2fa163c..d0ddf48 100644
                          d3d12_device_supports_ray_tracing_tier_1_0(device))
                  {
                      /* Vertex / index / transform buffer inputs are NON_PIXEL_SHADER_RESOURCES in DXR.
-@@ -13525,6 +13578,7 @@ static void vk_image_memory_barrier_for_transition(
+@@ -13525,6 +13615,7 @@ static void vk_image_memory_barrier_for_transition(
  static void d3d12_command_list_barrier_batch_init(struct d3d12_command_list_barrier_batch *batch)
  {
      batch->image_barrier_count = 0;
@@ -177,7 +225,7 @@ index 2fa163c..d0ddf48 100644
  
      memset(&batch->vk_memory_barrier, 0, sizeof(batch->vk_memory_barrier));
      batch->vk_memory_barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
-@@ -13540,6 +13594,8 @@ static void d3d12_command_list_barrier_batch_end(struct d3d12_command_list *list
+@@ -13540,6 +13631,8 @@ static void d3d12_command_list_barrier_batch_end(struct d3d12_command_list *list
      dep_info.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
      dep_info.imageMemoryBarrierCount = batch->image_barrier_count;
      dep_info.pImageMemoryBarriers = batch->vk_image_barriers;
@@ -186,7 +234,7 @@ index 2fa163c..d0ddf48 100644
  
      if (batch->vk_memory_barrier.srcStageMask || batch->vk_memory_barrier.dstStageMask)
      {
-@@ -13561,7 +13617,7 @@ static void d3d12_command_list_barrier_batch_end(struct d3d12_command_list *list
+@@ -13561,7 +13654,7 @@ static void d3d12_command_list_barrier_batch_end(struct d3d12_command_list *list
  #endif
      }
  
@@ -195,7 +243,7 @@ index 2fa163c..d0ddf48 100644
      {
          d3d12_command_list_check_end_of_command_list_cleanup(list);
  
-@@ -13573,6 +13629,7 @@ static void d3d12_command_list_barrier_batch_end(struct d3d12_command_list *list
+@@ -13573,6 +13666,7 @@ static void d3d12_command_list_barrier_batch_end(struct d3d12_command_list *list
          batch->vk_memory_barrier.dstAccessMask = 0;
  
          batch->image_barrier_count = 0;
@@ -203,7 +251,7 @@ index 2fa163c..d0ddf48 100644
      }
  }
  
-@@ -13694,6 +13751,54 @@ static void d3d12_command_list_barrier_batch_add_layout_transition(
+@@ -13694,6 +13788,54 @@ static void d3d12_command_list_barrier_batch_add_layout_transition(
      batch->vk_image_barriers[batch->image_barrier_count++] = *image_barrier;
  }
  
@@ -258,7 +306,7 @@ index 2fa163c..d0ddf48 100644
  static void d3d12_command_list_barrier_batch_add_global_transition(
          struct d3d12_command_list *list,
          struct d3d12_command_list_barrier_batch *batch,
-@@ -13712,27 +13817,61 @@ static void d3d12_command_list_merge_copy_tracking(struct d3d12_command_list *li
+@@ -13712,27 +13854,61 @@ static void d3d12_command_list_merge_copy_tracking(struct d3d12_command_list *li
      /* If we're going to do transfer barriers and we have
       * pending copies in flight which need to be synchronized,
       * we should just resolve that while we're at it. */
@@ -329,7 +377,7 @@ index 2fa163c..d0ddf48 100644
              list->transfer_batch.shader_resource_execution_stages_are_idle |= list->transfer_batch.write_after_read_hazard_stages;
              list->transfer_batch.write_after_read_hazard_stages = 0;
          }
-@@ -14016,6 +14155,13 @@ static bool d3d12_command_list_check_resource_barrier_trivial_copy_resource(
+@@ -14016,6 +14192,13 @@ static bool d3d12_command_list_check_resource_barrier_trivial_copy_resource(
              return false;
          if (barrier->Flags & D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY)
              return false;
@@ -343,7 +391,7 @@ index 2fa163c..d0ddf48 100644
  
          if (barrier->Transition.StateBefore == D3D12_RESOURCE_STATE_COPY_DEST &&
              (barrier->Transition.StateAfter & states) == barrier->Transition.StateAfter)
-@@ -14239,7 +14385,8 @@ static void STDMETHODCALLTYPE d3d12_command_list_ResourceBarrier(d3d12_command_l
+@@ -14239,7 +14422,8 @@ static void STDMETHODCALLTYPE d3d12_command_list_ResourceBarrier(d3d12_command_l
                      if (transition->StateBefore == D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
                          d3d12_command_list_consume_clear_uav_barrier_batch(list, &batch, preserve_resource, NULL);
  
@@ -353,7 +401,7 @@ index 2fa163c..d0ddf48 100644
                              transition_src_stage_mask, transition_src_access,
                              transition_dst_stage_mask, transition_dst_access);
                  }
-@@ -14283,15 +14430,32 @@ static void STDMETHODCALLTYPE d3d12_command_list_ResourceBarrier(d3d12_command_l
+@@ -14283,15 +14467,32 @@ static void STDMETHODCALLTYPE d3d12_command_list_ResourceBarrier(d3d12_command_l
  
                  assert(state_mask);
  
@@ -395,7 +443,7 @@ index 2fa163c..d0ddf48 100644
  
                  /* FIXME: Emit a normal image barrier if preserve resource is not NULL?
                   * Don't need to add more dstStages since it's already done by the commands above anyway. */
-@@ -22792,13 +22956,61 @@ static void d3d12_command_list_process_enhanced_barrier_global(struct d3d12_comm
+@@ -22792,13 +22993,61 @@ static void d3d12_command_list_process_enhanced_barrier_global(struct d3d12_comm
  static void d3d12_command_list_process_enhanced_barrier_buffer(struct d3d12_command_list *list,
          struct d3d12_command_list_barrier_batch *batch, const D3D12_BUFFER_BARRIER *barrier)
  {
@@ -465,7 +513,7 @@ index 2fa163c..d0ddf48 100644
      if (VKD3D_CONFIG_FLAG_IS_SET(DEBUG_UTILS))
      {
 diff --git a/libs/vkd3d/device.c b/libs/vkd3d/device.c
-index 08b9e26..e7a66f6 100644
+index 08b9e26..ca9fa44 100644
 --- a/libs/vkd3d/device.c
 +++ b/libs/vkd3d/device.c
 @@ -116,6 +116,7 @@ static const struct vkd3d_optional_extension_info optional_device_extensions[] =
@@ -582,7 +630,26 @@ index 08b9e26..e7a66f6 100644
  
      if (d3d12_device_use_descriptor_heap(device))
      {
-@@ -10413,6 +10437,9 @@ static void vkd3d_compute_shader_interface_key(struct d3d12_device *device)
+@@ -10350,14 +10374,10 @@ static void vkd3d_compute_shader_interface_key(struct d3d12_device *device)
+         key = hash_fnv1_iterate_u32(key, device->bindless_state.heap.uav_counter_embedded_offset);
+         key = hash_fnv1_iterate_u32(key, device->bindless_state.heap.min_ssbo_alignment);
+ 
+-        /* We only get to know this very late after we've checked quirk override files and workaround setup. */
+-        if (!d3d12_descriptor_heap_require_padding_descriptors(device) &&
+-                !device->bindless_state.heap.uav_counter_embedded_offset)
+-        {
+-            INFO("Disabling heap redzone.\n");
+-            device->bindless_state.heap.redzone_size = 0;
+-        }
+-
++        /* Keep the 64-byte descriptor-heap redzone populated even when
++         * `no_default_heap_robustness` disables per-handle clamping so
++         * victory-gpu's `records_vsharp` path can still read `HostHeap`'s
++         * self-referencing SSBO `V#` at `cpu - 64` for `RECORDS_SELF`. */
+         key = hash_fnv1_iterate_u32(key, device->bindless_state.heap.redzone_size);
+     }
+     else
+@@ -10413,6 +10433,9 @@ static void vkd3d_compute_shader_interface_key(struct d3d12_device *device)
          key = hash_fnv1_iterate_string(key, env);
      }
  
@@ -592,7 +659,7 @@ index 08b9e26..e7a66f6 100644
      device->shader_interface_key = key;
  }
  
-@@ -10729,6 +10756,9 @@ static HRESULT d3d12_device_init(struct d3d12_device *device,
+@@ -10729,6 +10752,9 @@ static HRESULT d3d12_device_init(struct d3d12_device *device,
      d3d12_device_caps_init(device);
  
      vkd3d_init_shader_extensions(device);

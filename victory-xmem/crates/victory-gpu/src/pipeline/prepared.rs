@@ -173,6 +173,7 @@ fn store() -> Option<&'static SyncSender<Job>> {
             std::thread::Builder::new()
                 .name("victory-pipeline-store".into())
                 .spawn(move || {
+                    crate::cores::set_background_priority(true);
                     for job in rx {
                         match job {
                             Job::Save(path, name, bytes) => {

@@ -761,6 +761,17 @@ struct Lower<'a> {
     interps: HashMap<Site, &'a Interp>,
     handles: HashMap<(usize, Site, u8, bool, (u32, u32)), V>,
     based: HashMap<V, (V, Option<V>)>,
+    /// Clamped `HostHeap` slot index for handles created via direct `V#`
+    /// (`records_vsharp()`), used only by `descriptor_data` (`GetDimensions`)
+    /// to read the exact un-truncated byte length at `(slot << 5) + 24`.
+    vsharp_slots: HashMap<V, V>,
+    /// Entry-hoisted `base >> 5` slot indices for fixed-table `V#` bases,
+    /// avoiding repeated per-buffer right-shifts.
+    vsharp_base_slots: HashMap<V, V>,
+    /// Entry-hoisted `(base >> 5) + TSHARP_DELTA` slot indices for fixed-table
+    /// direct `T#` bases, letting small table offsets fold into `s_addk_i32`
+    /// or `s_load_dwordx8` immediates.
+    tsharp_base_slots: HashMap<V, V>,
     records_view: Option<V>,
     records_table: Option<V>,
     records_places: Option<V>,
@@ -2203,13 +2214,26 @@ thread_local! {
 /// the ray-tracing node test (bit 0) and records may be read in a copy of
 /// the view heap (bit 1, [`super::shader::records_copy`]; off leaves the key
 /// as it was).
+/// Whether `props` refers to a texture or non-twin typed/structured buffer
+/// whose live 32-byte descriptor is mirrored directly at `+TSHARP_DELTA`
+/// inside `HostHeap` when [`super::shader::records_tsharp`] is active.
+fn is_direct_tsharp(props: (u32, u32)) -> bool {
+    let kind = props.0 & 0xFF;
+    (1..=9).contains(&kind)
+        || (kind == 10 && !(super::shader::record_twins() != 0 && props.1 == 0x405))
+        || kind == 12
+}
+
 pub fn host_settings() -> [u32; 5] {
     [
         host_max_wave(),
         super::shader::view_heap_limit(),
         super::shader::raw_views(),
         host_rdna(),
-        u32::from(host_bvh()) | u32::from(super::shader::records_copy()) << 1,
+        u32::from(host_bvh())
+            | u32::from(super::shader::records_copy()) << 1
+            | u32::from(super::shader::records_vsharp()) << 2
+            | u32::from(super::shader::records_tsharp()) << 3,
     ]
 }
 
@@ -2601,10 +2625,23 @@ impl<'a> Lower<'a> {
         let mut halves: Option<u32> = None;
         let all_lanes_map = all_lane_blocks(x.st);
         let mut maybe_partial_wave = false;
+        let has_dword_ds_write = insts().any(|i| {
+            let n = i.name();
+            n.starts_with("ds_write")
+                && !matches!(n, "ds_write_b8" | "ds_write_b16" | "ds_write_b16_d16_hi")
+        });
         if let StageIo::Cs(cs) = x.native.io {
             s.threads = Some(cs.threads);
             s.lds_dwords = cs.lds_bytes() / 4;
             s.title_lds_dwords = s.lds_dwords;
+            if lds_bounds_on()
+                && has_dword_ds_write
+                && s.title_lds_dwords > 0
+                && s.title_lds_dwords < 8160
+            {
+                s.lds_sink = Some(s.lds_dwords);
+                s.lds_dwords += 1;
+            }
             let is_mask = |v: Value| x.st.masks.contains_key(&v) || x.st.highs.contains_key(&v);
             let phi_reads_mask = p.blocks.iter().flat_map(|b| &b.phis).any(|phi| {
                 !is_mask(phi.value)
@@ -2774,6 +2811,14 @@ impl<'a> Lower<'a> {
             s.threads = Some([ms.threads, 1, 1]);
             s.lds_dwords = ms.lds_bytes.div_ceil(4);
             s.title_lds_dwords = s.lds_dwords;
+            if lds_bounds_on()
+                && has_dword_ds_write
+                && s.title_lds_dwords > 0
+                && s.title_lds_dwords < 7168
+            {
+                s.lds_sink = Some(s.lds_dwords);
+                s.lds_dwords += 1;
+            }
             s.mesh = Some(super::shader::Mesh {
                 max_vertices: ms.max_vertices,
                 max_primitives: ms.max_primitives,
@@ -2876,6 +2921,9 @@ impl<'a> Lower<'a> {
             },
             handles: HashMap::new(),
             based: HashMap::new(),
+            vsharp_slots: HashMap::new(),
+            vsharp_base_slots: HashMap::new(),
+            tsharp_base_slots: HashMap::new(),
             records_view: None,
             records_table: None,
             records_places: None,
@@ -6491,6 +6539,18 @@ impl<'a> Lower<'a> {
     /// different constant than 2π (a last-place difference).
     fn trig_turns(&mut self, x: V, cosine: bool) -> V {
         let c = self.cur;
+        // On RDNA, `dx.op.unary.f32(Sin/Cos)` lowers in RADV via
+        // `nir_normalize_sin_cos` (`x * (1/(2*pi))` -> `v_sin_f32`/`v_cos_f32`).
+        // With `fast` on `x * 2*pi`, RADV cancels `(x * 2*pi) * (1/(2*pi))`
+        // directly to hardware `v_sin_f32`/`v_cos_f32` (and even under
+        // `invariant` position, `2*pi * (1/(2*pi)) == 1.0` bit-exact for all
+        // half/quarter turns and -0.0).
+        if host_rdna() & super::rdna::TRIG != 0 {
+            let k = self.s.m.f32(TWO_PI.to_bits());
+            let angle = self.s.m.bin(c, Bin::Mul, x, k);
+            self.s.m.mark_fast(angle);
+            return self.unary(if cosine { 12 } else { 13 }, angle);
+        }
         let zero = self.s.m.f32(0);
         let whole = self.unary(26, x);
         let part = self.s.m.bin(c, Bin::Sub, x, whole);
@@ -6530,7 +6590,38 @@ impl<'a> Lower<'a> {
         if !*ON.get_or_init(|| crate::envs::var_os("VICTORY_NAN_GUARD").is_none_or(|v| v != "0")) {
             return f;
         }
+        let clamp_hdr = mode == NanGuard::Color32 && hdr_clamp_on();
+        // Provably finite values already strictly inside the guard bound need
+        // no runtime sanitization (`2^15 = 32768 < 65024 < 65504`).
+        if let Some(pow) = self.s.m.bounded(f, 12) {
+            if mode == NanGuard::RawStore || !clamp_hdr || pow <= 15.0 {
+                return f;
+            }
+        }
         let c = self.cur;
+        // On RDNA, `Color32` + HDR clamp (bound `±65024.0`) and `Color16`
+        // (FP16 max finite `±65504.0`, where anything larger overflows FP16 to
+        // ±Inf anyway) map NaN -> +0.0 and clamp everything else (including
+        // ±Inf) while keeping `-0.0` intact: 3 VALU (`v_cmp_eq_f32` +
+        // `v_cndmask_b32` + `v_maxmin_f32`) with zero extra temporary VGPRs.
+        let rdna_cap = if clamp_hdr {
+            Some(65024.0f32)
+        } else if mode == NanGuard::Color16 {
+            Some(65504.0f32)
+        } else {
+            None
+        };
+        if let Some(cap) = rdna_cap
+            && host_rdna() & super::rdna::MAX_MIN != 0
+        {
+            let ord = self.s.m.cmp(c, pred::OEQ, f, f);
+            let zero = self.s.m.f32(0);
+            let clean = self.s.m.select(c, ord, f, zero);
+            let lo = self.s.m.f32((-cap).to_bits());
+            let hi = self.s.m.f32(cap.to_bits());
+            let t = self.binary(35, clean, lo);
+            return self.binary(36, t, hi);
+        }
         let bits = self.as_int(f);
         let mag = self.s.m.i32(0x7FFF_FFFF);
         let abs = self.s.m.bin(c, Bin::And, bits, mag);
@@ -6546,7 +6637,6 @@ impl<'a> Lower<'a> {
                 self.s.m.bin(c, Bin::Or, is_quiet, is_pos_ones)
             }
         };
-        let clamp_hdr = mode == NanGuard::Color32 && hdr_clamp_on();
         let (cap_val, over) = if clamp_hdr {
             // Largest finite R11G11B10_FLOAT value (also finite in FP16): clamps
             // both finite HDR spikes (>65024) and ±Inf in one integer compare.
@@ -6571,7 +6661,6 @@ impl<'a> Lower<'a> {
     fn legacy_mul(&mut self, a: V, b: V) -> V {
         let c = self.cur;
         if host_rdna() & super::rdna::LEGACY != 0 {
-            let m = self.s.m.bin(c, Bin::Mul, a, b);
             let zero = self.s.m.f32(0);
             // A product is not 0 only where one factor is 0 and the other an
             // infinity or no number: never of a value with itself, nor of two
@@ -6580,17 +6669,32 @@ impl<'a> Lower<'a> {
                 self.s.m.bounded(a, 12).is_some(),
                 self.s.m.bounded(b, 12).is_some(),
             );
-            let not_zero =
-                |l: &Self, x: V| l.s.m.float_k(x).is_some_and(|k| k != 0.0 && k.is_finite());
-            if a == b || fa && fb || not_zero(self, a) || not_zero(self, b) {
+            if a == b
+                || fa && fb
+                || self.s.m.finite_nonzero(a, 12)
+                || self.s.m.finite_nonzero(b, 12)
+            {
+                return self.s.m.bin(c, Bin::Mul, a, b);
+            }
+            // In stages without `SV_Position` (`nir_propagate_invariant` never
+            // strips `nsz`), the `fmul(nsz)(bcsel(b==0, 0, a), bcsel(a==0, 0, b))`
+            // pattern matches Mesa NIR's `fmulz` unconditionally — even when
+            // operands are non-negative (where `fabs` removal breaks the `fmin`
+            // pattern) or wrapped in outer multiplies/selects.
+            if matches!(self.x.native.stage, HwStage::Cs | HwStage::Ps) {
+                let az = self.s.m.cmp(c, pred::OEQ, a, zero);
+                let bz = self.s.m.cmp(c, pred::OEQ, b, zero);
+                let sa = self.s.m.select(c, bz, zero, a);
+                let sb = self.s.m.select(c, az, zero, b);
+                let m = self.s.m.bin(c, Bin::Mul, sa, sb);
+                self.s.m.mark_fast(m);
                 return m;
             }
-            // Also where one factor is known finite (testing that one alone
-            // would do): the host compiler (Mesa's NIR) takes this form, and
-            // only this one, for its single `v_mul_dx9_zero_f32`; the test of
-            // the finite factor stayed a compare and a select after the
-            // multiply (some 330 of them in the title's ped skinning program,
-            // 2,126 legacy multiplies). Its zero is +0 as the console's.
+            // In position-emitting stages (VS/MS/GS), `nir_propagate_invariant`
+            // marks instructions feeding `SV_Position` exact (no `nsz`), so
+            // keep the `fmin(fabs(a), fabs(b)) == 0 ? 0 : a * b` form that
+            // Mesa's `fmulz` rule matches without `nsz`.
+            let m = self.s.m.bin(c, Bin::Mul, a, b);
             let asked = {
                 let (a, b) = (self.unary(6, a), self.unary(6, b));
                 self.binary(36, a, b)
@@ -6634,6 +6738,32 @@ impl<'a> Lower<'a> {
     /// the legacy rule that a zero factor makes the product +0 whatever the
     /// other factor is (an infinity or no number too).
     fn legacy_fmad(&mut self, a: V, b: V, acc: V) -> V {
+        if host_rdna() & super::rdna::LEGACY != 0 {
+            // On RDNA (`denorm32 == 0`), FP32 instructions flush denormal
+            // sources and results in hardware, so software `ftz` is redundant.
+            // When `0 * Inf` / `0 * NaN` cannot occur (same condition as
+            // `legacy_mul`), a single fused `v_fma_f32` suffices.
+            let (fa, fb) = (
+                self.s.m.bounded(a, 12).is_some(),
+                self.s.m.bounded(b, 12).is_some(),
+            );
+            if a == b
+                || (fa && fb)
+                || self.s.m.finite_nonzero(a, 12)
+                || self.s.m.finite_nonzero(b, 12)
+            {
+                return self.fmad(a, b, acc);
+            }
+            let c = self.cur;
+            let fused = self.fmad(a, b, acc);
+            let zero = self.s.m.f32(0);
+            let az = self.s.m.cmp(c, pred::OEQ, a, zero);
+            let bz = self.s.m.cmp(c, pred::OEQ, b, zero);
+            let z = self.s.m.bin(c, Bin::Or, az, bz);
+            let acc_zero = self.s.m.cmp(c, pred::OEQ, acc, zero);
+            let sum = self.s.m.select(c, acc_zero, zero, acc);
+            return self.s.m.select(c, z, sum, fused);
+        }
         let (a, b, acc) = (self.ftz(a), self.ftz(b), self.ftz(acc));
         let c = self.cur;
         let fused = self.fmad(a, b, acc);
@@ -8159,7 +8289,14 @@ impl<'a> Lower<'a> {
             let end = l.s.m.i32(limit);
             let inside = l.s.m.cmp(c, pred::IULT, index, end);
             let last = l.s.m.i32(limit - 1);
-            let index = l.s.m.select(c, inside, index, last);
+            let index = l.s.op(
+                c,
+                "binary.i32",
+                Attr::ReadNone,
+                l.s.t.i32,
+                40,
+                &[index, last],
+            );
             (l.s.m.element(c, lds, index), Some(inside))
         };
         let both = |l: &mut Self, guard: Option<V>, inside: Option<V>| -> Option<V> {
@@ -8306,6 +8443,28 @@ impl<'a> Lower<'a> {
                 for (k, x) in vals.into_iter().enumerate() {
                     stores.push((off + 4 * k as u32, x));
                 }
+            }
+            if let Some(sink) = self.s.lds_sink {
+                let lds = self.s.lds();
+                let sink_v = self.s.m.i32(sink);
+                let two = self.s.m.i32(2);
+                let i32t = self.s.t.i32;
+                for (off, x) in stores {
+                    let c = self.cur;
+                    let o = self.s.m.i32(off);
+                    let at = self.s.m.bin(c, Bin::Add, a, o);
+                    let index = self.s.m.bin(c, Bin::LShr, at, two);
+                    let clamped =
+                        self.s
+                            .op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[index, sink_v]);
+                    let idx = match guard {
+                        Some(g) => self.s.m.select(c, g, clamped, sink_v),
+                        None => clamped,
+                    };
+                    let p = self.s.m.element(c, lds, idx);
+                    self.s.m.store(c, p, x);
+                }
+                return Ok(());
             }
             let at = self.begin_guarded(guard);
             for (off, x) in stores {
@@ -11351,7 +11510,18 @@ impl<'a> Lower<'a> {
                 let n = match self.based.get(&h).copied() {
                     Some((_, Some(len))) => len,
                     Some((_, None)) => self.s.m.i32(u32::MAX),
-                    None => field(self, 0),
+                    None => {
+                        if let Some(&slot) = self.vsharp_slots.get(&h) {
+                            let rec = self.records_handle();
+                            let k5 = self.s.m.i32(5);
+                            let base = self.s.m.bin(c, Bin::Shl, slot, k5);
+                            let k24 = self.s.m.i32(24);
+                            let at = self.s.m.bin(c, Bin::Add, base, k24);
+                            self.raw_dword(rec, at)
+                        } else {
+                            field(self, 0)
+                        }
+                    }
                 };
                 let stride = used.map_or(0, |u| u.stride);
                 let counted = inst
@@ -12144,53 +12314,51 @@ impl<'a> Lower<'a> {
                 l.s.m.bin(c, Bin::AShr, t, k)
             };
             let f32t = self.s.t.f32;
-            // A normalized format's ends are exactly 1.0 and -1.0. The host
-            // may divide through a reciprocal and land just below 1.0: RDNA
-            // 4 loaded 16_16_UNORM's 65535 as the half 0x3BFF, not 0x3C00.
             let x = match numeric {
                 Numeric::Unorm => {
-                    let top = (1u64 << w) - 1;
-                    let q = if w <= 16 {
-                        let q = self.norm_quotient(field, w);
-                        self.as_float(q)
+                    if w <= 16 {
+                        let f = self.s.m.cast(c, Cast::UiToFp, field, f32t);
+                        let q = self.norm_scale(f, w);
+                        float(self, q)
                     } else {
+                        let top = (1u64 << w) - 1;
                         let f = self.s.m.cast(c, Cast::UiToFp, field, f32t);
                         let max = self.s.m.f32((top as f32).to_bits());
-                        self.s.m.bin(c, Bin::SDiv, f, max)
-                    };
-                    let (high, one) = (self.s.m.i32(top as u32), self.s.m.f32(1.0f32.to_bits()));
-                    let at_top = self.s.m.cmp(c, pred::EQ, field, high);
-                    let q = self.s.m.select(c, at_top, one, q);
-                    float(self, q)
+                        let q = self.s.m.bin(c, Bin::SDiv, f, max);
+                        let (high, one) =
+                            (self.s.m.i32(top as u32), self.s.m.f32(1.0f32.to_bits()));
+                        let at_top = self.s.m.cmp(c, pred::EQ, field, high);
+                        let q = self.s.m.select(c, at_top, one, q);
+                        float(self, q)
+                    }
                 }
                 Numeric::Snorm => {
                     let s = signed(self);
                     let top = (1u32 << (w - 1)) - 1;
-                    let q = if w <= 17 {
-                        // The magnitude's quotient, signed (codes at and
-                        // below -top are -1.0 below).
-                        let (zero, sign) = (self.s.m.i32(0), self.s.m.i32(0x8000_0000));
-                        let neg = self.s.m.cmp(c, pred::SLT, s, zero);
-                        let minus = self.s.m.bin(c, Bin::Sub, zero, s);
-                        let m = self.s.m.select(c, neg, minus, s);
-                        let q = self.norm_quotient(m, w - 1);
-                        let sign = self.s.m.select(c, neg, sign, zero);
-                        let q = self.s.m.bin(c, Bin::Or, q, sign);
-                        self.as_float(q)
+                    if w <= 17 {
+                        // Clamp the lowest negative code `-2^(w-1)` to `-top`
+                        // (`-1.0`), then scale with exact double-float FMA.
+                        let low = self.s.m.i32(top.wrapping_neg());
+                        let i32t = self.s.t.i32;
+                        let clamped = self
+                            .s
+                            .op(c, "binary.i32", Attr::ReadNone, i32t, 37, &[s, low]);
+                        let f = self.s.m.cast(c, Cast::SiToFp, clamped, f32t);
+                        let q = self.norm_scale(f, w - 1);
+                        float(self, q)
                     } else {
                         let f = self.s.m.cast(c, Cast::SiToFp, s, f32t);
                         let max = self.s.m.f32((top as f32).to_bits());
-                        self.s.m.bin(c, Bin::SDiv, f, max)
-                    };
-                    // The lowest value is -1.0 too, as is the one above it.
-                    let (high, one) = (self.s.m.i32(top), self.s.m.f32(1.0f32.to_bits()));
-                    let at_top = self.s.m.cmp(c, pred::SGE, s, high);
-                    let q = self.s.m.select(c, at_top, one, q);
-                    let low = self.s.m.i32(top.wrapping_neg());
-                    let minus_one = self.s.m.f32((-1.0f32).to_bits());
-                    let at_bottom = self.s.m.cmp(c, pred::SLE, s, low);
-                    let q = self.s.m.select(c, at_bottom, minus_one, q);
-                    float(self, q)
+                        let q = self.s.m.bin(c, Bin::SDiv, f, max);
+                        let (high, one) = (self.s.m.i32(top), self.s.m.f32(1.0f32.to_bits()));
+                        let at_top = self.s.m.cmp(c, pred::SGE, s, high);
+                        let q = self.s.m.select(c, at_top, one, q);
+                        let low = self.s.m.i32(top.wrapping_neg());
+                        let minus_one = self.s.m.f32((-1.0f32).to_bits());
+                        let at_bottom = self.s.m.cmp(c, pred::SLE, s, low);
+                        let q = self.s.m.select(c, at_bottom, minus_one, q);
+                        float(self, q)
+                    }
                 }
                 Numeric::Uscaled => {
                     let f = self.s.m.cast(c, Cast::UiToFp, field, f32t);
@@ -12231,142 +12399,33 @@ impl<'a> Lower<'a> {
         Ok(out)
     }
 
-    /// The bits of the float nearest to `a / d`, `d = 2^w - 1`, for codes
-    /// `0 <= a < d` and `w <= 16`: what the console's buffer unit gives for
-    /// a normalized code. The host's division is not exact (the RX 6700 XT
-    /// returns 8-bit codes one ulp high and some 16-bit codes one ulp low),
-    /// and titles truncate `x * d` back to the code (a material index in a
-    /// vertex colour's alpha), which a quotient one ulp low turns into the
-    /// code below.
+    /// Exact IEEE-754 nearest-even float for `f / d`, `d = 2^w - 1`, for every
+    /// integer `f` with `|f| <= d` and `1 <= w <= 16` (including the exact ends
+    /// `±d -> ±1.0`, zero -> `+0.0`, and every 8/10/11/12/16-bit code).
     ///
-    /// `Q = floor(a * 2^32 / d) = a * K + floor(a * r / d)` with `K =
-    /// floor(2^32 / d)` and `r = 2^32 mod d` (no division when `r` is 1:
-    /// widths dividing 32). `a / d` is never exact for `0 < a < d` (`d`
-    /// odd, `r` coprime to it), so `Q` rounds to 24 bits up exactly when
-    /// its highest dropped bit is set, and the result is that integer (at
-    /// most 2^24, so its conversion is exact on any host) scaled by a power
-    /// of two; `Q` itself when it fits, the quotient's further bits then
-    /// lying below half an ulp. That holds for every code of every width but
-    /// 11 and 12 (checked for all codes of widths 2 to 16), which take
-    /// [`Self::exact_norm`]. The host's conversion of a larger integer is
-    /// not relied on: WARP rounds those above 2^31 otherwise.
-    fn norm_quotient(&mut self, a: V, w: u32) -> V {
-        if matches!(w, 11 | 12) {
-            return self.exact_norm(a, w);
+    /// Splitting `1 / d` in `f64` into two `f32` halves `(hi, lo)` gives ~48
+    /// bits of reciprocal precision, and `fma(f, hi, f * lo)` rounds once to
+    /// `f32`. Because `a / d` for odd `d <= 65535` stays at least `1 / (d * 2^25)
+    /// >= 2^-41` away from any `f32` midpoint, `fma(f, hi, f * lo)` is
+    /// bit-exact for all 131,085 codes across `w = 2..=16` (and `f * hi` alone
+    /// is exact for `w = 2`, while `w = 1` has `d = 1` so `f` is already exact).
+    fn norm_scale(&mut self, f: V, w: u32) -> V {
+        if w <= 1 {
+            return f;
         }
+        let d = ((1u64 << w) - 1) as f64;
+        let inv = 1.0f64 / d;
+        let hi = inv as f32;
+        let hi_v = self.s.m.f32(hi.to_bits());
         let c = self.cur;
-        let d = (1u64 << w) - 1;
-        let (kk, r) = ((1u64 << 32) / d, (1u64 << 32) % d);
-        let k = |l: &mut Self, v: u64| l.s.m.i32(v as u32);
-        let (one, kv) = (k(self, 1), k(self, kk));
-        let mut q = self.s.m.bin(c, Bin::Mul, a, kv);
-        if r != 1 {
-            let (rv, dv) = (k(self, r), k(self, d));
-            let t = self.s.m.bin(c, Bin::Mul, a, rv);
-            let more = self.s.m.bin(c, Bin::UDiv, t, dv);
-            q = self.s.m.bin(c, Bin::Add, q, more);
+        if w == 2 {
+            return self.s.m.bin(c, Bin::Mul, f, hi_v);
         }
-        // The bits to drop (1 to 8) from the exponent of `q >> 8`, which
-        // converts exactly (fewer than 25 bits); none when `q` fits.
-        let k8 = k(self, 8);
-        let top = self.s.m.bin(c, Bin::LShr, q, k8);
-        let top = self.s.m.cast(c, Cast::UiToFp, top, self.s.t.f32);
-        let top = self.as_int(top);
-        let k23 = k(self, 23);
-        let e = self.s.m.bin(c, Bin::LShr, top, k23);
-        let bias = k(self, 127 + 15);
-        let shift = self.s.m.bin(c, Bin::Sub, e, bias);
-        let (zero, b24) = (k(self, 0), k(self, 1 << 24));
-        let fits = self.s.m.cmp(c, pred::IULT, q, b24);
-        let shift = self.s.m.select(c, fits, zero, shift);
-        // Rounded up when the highest dropped bit is set: `a / d` is never
-        // exact, so a dropped half is more than half, never a tie.
-        let up = self.s.m.bin(c, Bin::Shl, q, one);
-        let up = self.s.m.bin(c, Bin::LShr, up, shift);
-        let up = self.s.m.bin(c, Bin::And, up, one);
-        let m = self.s.m.bin(c, Bin::LShr, q, shift);
-        let m = self.s.m.bin(c, Bin::Add, m, up);
-        // At most 2^24: exact as a float, and so its scale by 2^(shift - 32).
-        let f = self.s.m.cast(c, Cast::UiToFp, m, self.s.t.f32);
-        let b95 = k(self, 127 - 32);
-        let scale = self.s.m.bin(c, Bin::Add, shift, b95);
-        let scale = self.s.m.bin(c, Bin::Shl, scale, k23);
-        let scale = self.as_float(scale);
-        let f = self.s.m.bin(c, Bin::Mul, f, scale);
-        self.as_int(f)
-    }
-
-    /// [`Self::norm_quotient`] in integers only, for any width up to 16: `Q`
-    /// as there, 8 more bits when that leaves fewer than 25 (codes of wide
-    /// formats near 0), then rounded to 24 bits to nearest even with the
-    /// remainder as sticky bit, and assembled as float bits.
-    fn exact_norm(&mut self, a: V, w: u32) -> V {
-        let c = self.cur;
-        let d = (1u64 << w) - 1;
-        let (kk, r) = ((1u64 << 32) / d, (1u64 << 32) % d);
-        let k = |l: &mut Self, v: u64| l.s.m.i32(v as u32);
-        let (one, zero, dv, k8) = (k(self, 1), k(self, 0), k(self, d), k(self, 8));
-        let kv = k(self, kk);
-        let mut q = self.s.m.bin(c, Bin::Mul, a, kv);
-        let mut rem = a;
-        if r != 1 {
-            let rv = k(self, r);
-            let t = self.s.m.bin(c, Bin::Mul, a, rv);
-            let more = self.s.m.bin(c, Bin::UDiv, t, dv);
-            q = self.s.m.bin(c, Bin::Add, q, more);
-            rem = self.s.m.bin(c, Bin::URem, t, dv);
-        }
-        // The exponent's bias less the 32 (or 40) fraction bits of `q`; the
-        // shift below is added.
-        let mut bias = k(self, 127 + 23 - 32);
-        if kk < 1 << 24 {
-            // Fewer than 25 bits for the smallest codes: 8 more.
-            let t = self.s.m.bin(c, Bin::Shl, rem, k8);
-            let more = self.s.m.bin(c, Bin::UDiv, t, dv);
-            let rest = self.s.m.bin(c, Bin::URem, t, dv);
-            let wide = self.s.m.bin(c, Bin::Shl, q, k8);
-            let wide = self.s.m.bin(c, Bin::Or, wide, more);
-            let limit = k(self, 1 << 24);
-            let small = self.s.m.cmp(c, pred::IULT, q, limit);
-            q = self.s.m.select(c, small, wide, q);
-            rem = self.s.m.select(c, small, rest, rem);
-            let b40 = k(self, 127 + 23 - 40);
-            bias = self.s.m.select(c, small, b40, bias);
-        }
-        // Bits to drop: the bit length less 24, 1 to 8.
-        let mut shift = one;
-        for bit in 25..32 {
-            let at = k(self, 1 << bit);
-            let ge = self.s.m.cmp(c, pred::IUGE, q, at);
-            let add = self.s.m.select(c, ge, one, zero);
-            shift = self.s.m.bin(c, Bin::Add, shift, add);
-        }
-        let mant = self.s.m.bin(c, Bin::LShr, q, shift);
-        let below = self.s.m.bin(c, Bin::Sub, shift, one);
-        let half = self.s.m.bin(c, Bin::LShr, q, below);
-        let half = self.s.m.bin(c, Bin::And, half, one);
-        let low = self.s.m.bin(c, Bin::Shl, one, below);
-        let low = self.s.m.bin(c, Bin::Sub, low, one);
-        let low = self.s.m.bin(c, Bin::And, q, low);
-        let rest = self.s.m.bin(c, Bin::Or, low, rem);
-        let sticky = self.s.m.cmp(c, pred::NE, rest, zero);
-        let odd = self.s.m.bin(c, Bin::And, mant, one);
-        let tie = self.s.m.select(c, sticky, one, odd);
-        let up = self.s.m.bin(c, Bin::And, half, tie);
-        let mant = self.s.m.bin(c, Bin::Add, mant, up);
-        // Rounding up to 2^24 moves to the next exponent.
-        let k24 = k(self, 24);
-        let carry = self.s.m.bin(c, Bin::LShr, mant, k24);
-        let mant = self.s.m.bin(c, Bin::LShr, mant, carry);
-        let e = self.s.m.bin(c, Bin::Add, bias, shift);
-        let e = self.s.m.bin(c, Bin::Add, e, carry);
-        let k23 = k(self, 23);
-        let e = self.s.m.bin(c, Bin::Shl, e, k23);
-        let fraction = k(self, 0x7F_FFFF);
-        let m = self.s.m.bin(c, Bin::And, mant, fraction);
-        let bits = self.s.m.bin(c, Bin::Or, e, m);
-        let is_zero = self.s.m.cmp(c, pred::EQ, a, zero);
-        self.s.m.select(c, is_zero, zero, bits)
+        let lo = (inv - f64::from(hi)) as f32;
+        let lo_v = self.s.m.f32(lo.to_bits());
+        let prod_lo = self.s.m.bin(c, Bin::Mul, f, lo_v);
+        self.s.m.mark_precise(prod_lo);
+        self.fmad(f, hi_v, prod_lo)
     }
 
     /// Channels of buffer format `format`, as [`Self::format_load`] gives
@@ -12547,9 +12606,21 @@ impl<'a> Lower<'a> {
                     if let Some(&h) = self.handles.get(&(target, *load, *first, sampler, props)) {
                         return Ok(h);
                     }
-                    if let Some(locator) = self.fixed_locator(*load, *first, sampler, target) {
+                    if let Some((base, k)) = self.fixed_locator_parts(*load, *first, sampler) {
                         let here = std::mem::replace(&mut self.cur, target);
-                        let h = self.view_handle(src, locator, sampler, false, props);
+                        let h = if super::shader::records_vsharp() && (props.0 & 0xFF) == 11 {
+                            self.fixed_vsharp_handle(base, k, props)
+                        } else if super::shader::records_tsharp() && is_direct_tsharp(props) {
+                            self.fixed_tsharp_handle(base, k, props)
+                        } else {
+                            let locator = if k == 0 {
+                                base
+                            } else {
+                                let kv = self.s.m.i32(k);
+                                self.s.m.bin(target, Bin::Add, base, kv)
+                            };
+                            self.view_handle(src, locator, sampler, false, props, true)
+                        };
                         self.cur = here;
                         let h = h?;
                         self.handles
@@ -12565,7 +12636,7 @@ impl<'a> Lower<'a> {
                 // A waterfall loop's load at the first lane's offset reads
                 // each lane's own entry (see `resource::Waterfall`).
                 let per_lane = self.x.res.waterfall.loads.contains(load);
-                let h = self.view_handle(src, index, sampler, per_lane, props)?;
+                let h = self.view_handle(src, index, sampler, per_lane, props, false)?;
                 self.handles.insert(key, h);
                 Ok(h)
             }
@@ -12635,7 +12706,7 @@ impl<'a> Lower<'a> {
             Source::Phi { block, args } => {
                 let _ = site;
                 let phi = self.descriptor_phi(*block, args, sampler, 8)?;
-                self.view_handle(src, phi, sampler, false, props)
+                self.view_handle(src, phi, sampler, false, props, false)
             }
             Source::Select { scc, args } => {
                 // The heap index of each choice, picked by SCC (uniform).
@@ -12653,14 +12724,14 @@ impl<'a> Lower<'a> {
                 let set = self.heap_index(a, fa, sampler)?;
                 let clear = self.heap_index(b, fb, sampler)?;
                 let index = self.s.m.select(self.cur, cond, set, clear);
-                self.view_handle(src, index, sampler, false, props)
+                self.view_handle(src, index, sampler, false, props, false)
             }
             Source::Fetched { .. } | Source::Lanes { .. } | Source::LanePhi { .. } => {
                 // A descriptor each lane has its own of (a waterfall loop
                 // reads it from the first active lane): each lane's heap
                 // index, non-uniform.
                 let index = self.lane_heap_index(src, sampler)?;
-                self.view_handle(src, index, sampler, true, props)
+                self.view_handle(src, index, sampler, true, props, false)
             }
         }
     }
@@ -12677,7 +12748,7 @@ impl<'a> Lower<'a> {
     /// a pixel program of the main pass (3711fdad456538a1, stopped at in the
     /// device losses of runs n03 and n04) reads a structured one of 8 byte
     /// elements at 8 as raw bytes per lane.
-    fn fixed_locator(&mut self, load: Site, first: u8, sampler: bool, target: usize) -> Option<V> {
+    fn fixed_locator_parts(&mut self, load: Site, first: u8, sampler: bool) -> Option<(V, u32)> {
         if super::shader::records() == 0 || sampler || self.x.res.waterfall.loads.contains(&load) {
             return None;
         }
@@ -12702,10 +12773,109 @@ impl<'a> Lower<'a> {
         let Val::I32(base) = self.user(a.param, 0) else {
             return None;
         };
-        let k = self.s.m.i32(a.offset.wrapping_add(4 * u32::from(first)));
-        let at = self.s.m.bin(target, Bin::Add, base, k);
-        let whole = self.s.m.i32(!31);
-        Some(self.s.m.bin(target, Bin::And, at, whole))
+        // `base` (a descriptor table locator from `draw.rs`) is always 32-byte
+        // aligned, so clearing the low 5 bits of the constant offset at compile
+        // time gives `(base + k) & !31` without runtime alignment SALU and lets
+        // GFX11 fold the constant offset straight into `s_buffer_load`.
+        let k = a.offset.wrapping_add(4 * u32::from(first)) & !31;
+        Some((base, k))
+    }
+
+    /// Entry-hoisted `umin(base >> 5, VSHARP_NULL)` slot index for a fixed
+    /// descriptor table base, proving to both GFX11 hardware and RADV's
+    /// descriptor speculation analysis that any `k_slot < VSHARP_NULL_GUARD`
+    /// offset stays inside `HostHeap`'s guard zone.
+    fn table_base_slot(&mut self, base: V) -> V {
+        if let Some(&s) = self.vsharp_base_slots.get(&base) {
+            return s;
+        }
+        let entry = self.s.entry;
+        let k5 = self.s.m.i32(5);
+        let shifted = self.s.m.bin(entry, Bin::LShr, base, k5);
+        let null = self.s.m.i32(super::shader::VSHARP_NULL);
+        let i32t = self.s.t.i32;
+        let clamped = self
+            .s
+            .op(entry, "binary.i32", Attr::ReadNone, i32t, 40, &[shifted, null]);
+        self.s.m.tag(clamped, Tag::Clamp);
+        self.vsharp_base_slots.insert(base, clamped);
+        clamped
+    }
+
+    /// Direct `HostHeap` `V#` handle for a fixed-table descriptor (`base + k`).
+    /// Hoists `umin(base >> 5, VSHARP_NULL)` once per table into the entry block;
+    /// when `k` fits in the `VSHARP_NULL_GUARD`-slot zeroed guard tail (`< 128 KiB`),
+    /// emits `base_slot + (k >> 5)` with zero per-buffer clamping so ACO folds
+    /// `0x50 + k` directly into `s_load_dwordx4`.
+    fn fixed_vsharp_handle(&mut self, base: V, k: u32, props: (u32, u32)) -> Result<V, Why> {
+        use super::shader::{VSHARP_NULL, VSHARP_NULL_GUARD};
+        let access = props.0 & 0xF000;
+        let c = self.cur;
+        let base_slot = self.table_base_slot(base);
+        let k_slot = k >> 5;
+        let raw_slot = if k_slot == 0 {
+            base_slot
+        } else {
+            let ks = self.s.m.i32(k_slot);
+            self.s.m.bin(c, Bin::Add, base_slot, ks)
+        };
+        let slot = if k_slot < VSHARP_NULL_GUARD {
+            raw_slot
+        } else {
+            let null = self.s.m.i32(VSHARP_NULL);
+            let i32t = self.s.t.i32;
+            let clamped = self
+                .s
+                .op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[raw_slot, null]);
+            self.s.m.tag(clamped, Tag::Clamp);
+            clamped
+        };
+        let h = self
+            .s
+            .heap_handle_at(c, slot, false, false, (11 | access, 0), true);
+        self.vsharp_slots.insert(h, slot);
+        Ok(h)
+    }
+
+    /// Direct `HostHeap` `T#` handle for a fixed-table texture or typed-buffer
+    /// descriptor (`base + k`). Hoists `umin(base >> 5, VSHARP_NULL) + TSHARP_DELTA`
+    /// once per table into the entry block; when `k < VSHARP_NULL_GUARD * 32`
+    /// (`128 KiB`), emits `tsharp_base + (k >> 5)` with zero per-handle clamping
+    /// and zero `RECORDS_SELF` / `heap_copy.word3` SMEM indirection.
+    fn fixed_tsharp_handle(&mut self, base: V, k: u32, props: (u32, u32)) -> Result<V, Why> {
+        use super::shader::{TSHARP_DELTA, VSHARP_NULL, VSHARP_NULL_GUARD};
+        let c = self.cur;
+        let base_slot = self.table_base_slot(base);
+        let k_slot = k >> 5;
+        let slot = if k_slot < VSHARP_NULL_GUARD {
+            let tbase = if let Some(&s) = self.tsharp_base_slots.get(&base) {
+                s
+            } else {
+                let entry = self.s.entry;
+                let delta = self.s.m.i32(TSHARP_DELTA);
+                let s = self.s.m.bin(entry, Bin::Add, base_slot, delta);
+                self.tsharp_base_slots.insert(base, s);
+                s
+            };
+            if k_slot == 0 {
+                tbase
+            } else {
+                let ks = self.s.m.i32(k_slot);
+                self.s.m.bin(c, Bin::Add, tbase, ks)
+            }
+        } else {
+            let ks = self.s.m.i32(k_slot);
+            let raw_slot = self.s.m.bin(c, Bin::Add, base_slot, ks);
+            let null = self.s.m.i32(VSHARP_NULL);
+            let i32t = self.s.t.i32;
+            let clamped = self
+                .s
+                .op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[raw_slot, null]);
+            self.s.m.tag(clamped, Tag::Clamp);
+            let delta = self.s.m.i32(TSHARP_DELTA);
+            self.s.m.bin(c, Bin::Add, clamped, delta)
+        };
+        Ok(self.s.heap_handle_at(c, slot, false, false, props, true))
     }
 
     fn view_handle(
@@ -12715,9 +12885,10 @@ impl<'a> Lower<'a> {
         sampler: bool,
         nonuniform: bool,
         props: (u32, u32),
+        fixed: bool,
     ) -> Result<V, Why> {
         if super::shader::records() != 0 && !sampler {
-            return self.record_handle(index, nonuniform, props);
+            return self.record_handle(index, nonuniform, props, fixed);
         }
         let (index, bounded) = self.raw_twin(src, index, sampler, props);
         Ok(self
@@ -12730,7 +12901,12 @@ impl<'a> Lower<'a> {
             return h;
         }
         let entry = self.s.entry;
-        let slot = self.s.m.i32(super::shader::records());
+        let idx = if super::shader::records_vsharp() {
+            super::shader::records() + 2 * super::shader::RECORDS_CHUNKS + 2
+        } else {
+            super::shader::records()
+        };
+        let slot = self.s.m.i32(idx);
         let h = self
             .s
             .heap_handle_at(entry, slot, false, false, (11, 0), true);
@@ -12764,6 +12940,48 @@ impl<'a> Lower<'a> {
         })
     }
 
+    fn raw_dword(&mut self, h: V, at: V) -> V {
+        let c = self.cur;
+        let (u, al, mask) = (
+            self.s.m.undef(self.s.t.i32),
+            self.s.m.i32(4),
+            self.s.m.i8(1),
+        );
+        let r = self.s.op(
+            c,
+            "rawBufferLoad.f32",
+            Attr::ReadOnly,
+            self.s.t.res_ret,
+            139,
+            &[h, at, u, mask, al],
+        );
+        self.s.m.mark_pure(r);
+        let x = self.s.m.extract(c, r, 0);
+        self.as_int(x)
+    }
+
+    fn raw_words3(&mut self, h: V, at: V) -> [V; 3] {
+        let c = self.cur;
+        let (u, al, mask) = (
+            self.s.m.undef(self.s.t.i32),
+            self.s.m.i32(16),
+            self.s.m.i8(7),
+        );
+        let r = self.s.op(
+            c,
+            "rawBufferLoad.f32",
+            Attr::ReadOnly,
+            self.s.t.res_ret,
+            139,
+            &[h, at, u, mask, al],
+        );
+        self.s.m.mark_pure(r);
+        [0, 1, 2].map(|n| {
+            let x = self.s.m.extract(c, r, n);
+            self.as_int(x)
+        })
+    }
+
     fn record_load(&mut self, locator: V) -> [V; 4] {
         let key = (self.cur, locator);
         if let Some(&words) = self.record_loads.get(&key) {
@@ -12777,24 +12995,19 @@ impl<'a> Lower<'a> {
     }
 
     /// Where the record at `locator` is read, every word of its 32-byte
-    /// slot: the words that name the view and the places or the range it
-    /// carries after them. The host's copy holds whole slots
-    /// (`records::round`), so what a record carries is read where its own
-    /// words are, and title memory's table pages need not be shown for it.
+    /// slot. Table (`RootType::Table`) and heap (`USER_RECORDS`) locators are
+    /// remapped into `heap_copy` once on the CPU in `draw.rs`, and `from_memory`
+    /// locators are remapped at load time via [`Self::records_copied`].
     fn record_at(&mut self, locator: V) -> V {
-        if super::shader::records_copy() {
-            self.records_copied(locator)
-        } else {
-            locator
-        }
+        locator
     }
 
-    /// Where the record at `locator` is read: in the host's copy of the
-    /// title's view heap on the card if it holds one of that heap
+    /// Where a `from_memory` record at `locator` is read: in the host's copy of
+    /// the title's view heap on the card if it holds one of that heap
     /// ([`super::shader::RECORDS_COPY_ROW`]: the heap's first locator, its
     /// bytes, the copy's first locator), else in title memory.
     fn records_copied(&mut self, locator: V) -> V {
-        let [from, bytes, to, _] = match self.records_copy {
+        let [from, bytes, to, fallback] = match self.records_copy {
             Some(words) => words,
             None => {
                 // Once, in the entry block: the same row for every lane.
@@ -12811,11 +13024,12 @@ impl<'a> Lower<'a> {
         let within = self.s.m.bin(c, Bin::Sub, locator, from);
         let held = self.s.m.cmp(c, pred::IULT, within, bytes);
         let copied = self.s.m.bin(c, Bin::Add, within, to);
-        let at = self.s.m.select(c, held, copied, locator);
-        // `locator`, `from` and `to` are 32-byte-aligned slot addresses; keep
-        // that alignment visible to NIR/ACO across the runtime `select`.
-        let whole = self.s.m.i32(!31);
-        self.s.m.bin(c, Bin::And, at, whole)
+        let miss = if super::shader::records_vsharp() {
+            fallback
+        } else {
+            locator
+        };
+        self.s.m.select(c, held, copied, miss)
     }
 
     fn records_table_handle(&mut self) -> V {
@@ -12909,8 +13123,18 @@ impl<'a> Lower<'a> {
     /// record that names no view or carries no range of its own (words 4 to
     /// 7 of another record) gives no bytes. Branch-free, and no load waits
     /// for another but the record's.
+    /// Pre-decoded `[base, len, chunk_or_slot]` of the buffer view of the record
+    /// at `locator` (`records_carry_ranges()`):
+    /// - When `records_copy()` is on, `records::encode_card_slot` pre-validates
+    ///   every GPU-visible slot (`heap_copy`, `aside`, `uav_aside`) so words 4..6
+    ///   directly hold `[base, len, records() + chunk]` (or `[0, 0, records()]`
+    ///   if invalid): ONE 3-dword load (`s_buffer_load_dwordx4`), zero validation
+    ///   SALU, and half the SMEM bandwidth and SGPR footprint.
+    /// - When `records_copy()` is off (`VICTORY_RECORDS_COPY=0` or unit tests),
+    ///   reads words 0..7 and validates `RECORD_TAG` and words 6..7 ownership
+    ///   bits in the shader, returning `[base, len, chunk]`.
     fn record_carried(&mut self, locator: V) -> [V; 3] {
-        use super::shader::{RECORD_RANGE_AT, RECORD_RANGE_HIGH, RECORD_RANGE_MARK, RECORD_TAG};
+        use super::shader::{RECORD_RANGE_AT, RECORD_RANGE_MARK, RECORD_TAG, RECORDS_CHUNKS};
         let key = (self.cur, locator);
         if let Some(&range) = self.record_carried.get(&key) {
             return range;
@@ -12919,54 +13143,41 @@ impl<'a> Lower<'a> {
         {
             self.record_ranges_carried += 1;
         }
-        let [tag, first, second, word] = self.record_load(locator);
+        if super::shader::records_copy() {
+            let h = self.records_handle();
+            let c = self.cur;
+            let at = self.s.m.i32(RECORD_RANGE_AT);
+            let at = self.s.m.bin(c, Bin::Add, locator, at);
+            let range = self.raw_words3(h, at);
+            self.record_carried.insert(key, range);
+            return range;
+        }
+        let [tag, first, second, _] = self.record_load(locator);
         let h = self.records_handle();
         let c = self.cur;
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
         let at = k(self, RECORD_RANGE_AT);
         let from = self.record_at(locator);
         let at = self.s.m.bin(c, Bin::Add, from, at);
-        let [start, carried_len, held_first, held_second] = self.raw_words(h, at);
-        // A constant buffer view (kind 1): the address and the size code
-        // its record names (`constant_words` on the host).
-        let (k30, k15, k8, low15, low14, small, zero) = (
-            k(self, 30),
-            k(self, 15),
-            k(self, 8),
-            k(self, 0x7FFF),
-            k(self, 0x3FFF),
-            k(self, 0x4000),
+        let [base, carried_len, chunk_word, held_second] = self.raw_words(h, at);
+        let (expected, mark, chunk_mask, check_mask, zero) = (
+            k(self, RECORD_TAG),
+            k(self, RECORD_RANGE_MARK),
+            k(self, RECORDS_CHUNKS - 1),
+            k(self, !(RECORDS_CHUNKS - 1)),
             k(self, 0),
         );
-        let kind = self.s.m.bin(c, Bin::LShr, second, k30);
-        let one = k(self, 1);
-        let constant = self.s.m.cmp(c, pred::EQ, kind, one);
-        let code = self.s.m.bin(c, Bin::LShr, second, k15);
-        let code = self.s.m.bin(c, Bin::And, code, low15);
-        let plain = self.s.m.cmp(c, pred::IULT, code, small);
-        let units = self.s.m.bin(c, Bin::And, code, low14);
-        let wide = self.s.m.bin(c, Bin::Shl, units, k8);
-        let constant_len = self.s.m.select(c, plain, code, wide);
-        // Any other: the range carried in words 4 to 7, if they are this
-        // record's (its key, the second half marked).
-        let mark = k(self, RECORD_RANGE_MARK);
-        let a = self.s.m.bin(c, Bin::Xor, held_first, first);
-        let b = self.s.m.bin(c, Bin::Xor, held_second, second);
-        let b = self.s.m.bin(c, Bin::Xor, b, mark);
-        let ab = self.s.m.bin(c, Bin::Or, a, b);
-        let own = self.s.m.cmp(c, pred::EQ, ab, zero);
-        let high = k(self, RECORD_RANGE_HIGH);
-        let carried_hi = self.s.m.bin(c, Bin::LShr, word, high);
-        // (`address_view` takes bits 32 to 39 of `hi`.)
-        let lo = self.s.m.select(c, constant, first, start);
-        let hi = self.s.m.select(c, constant, second, carried_hi);
-        let len = self.s.m.select(c, constant, constant_len, carried_len);
-        let named = self.s.m.bin(c, Bin::Or, constant, own);
-        let expected = k(self, RECORD_TAG);
-        let tagged = self.s.m.cmp(c, pred::EQ, tag, expected);
-        let valid = self.s.m.bin(c, Bin::And, tagged, named);
-        let len = self.s.m.select(c, valid, len, zero);
-        let range = [lo, hi, len];
+        let tag_diff = self.s.m.bin(c, Bin::Xor, tag, expected);
+        let w6_xor = self.s.m.bin(c, Bin::Xor, chunk_word, first);
+        let w6_diff = self.s.m.bin(c, Bin::And, w6_xor, check_mask);
+        let w7_xor = self.s.m.bin(c, Bin::Xor, held_second, second);
+        let w7_diff = self.s.m.bin(c, Bin::Xor, w7_xor, mark);
+        let bad = self.s.m.bin(c, Bin::Or, tag_diff, w6_diff);
+        let bad = self.s.m.bin(c, Bin::Or, bad, w7_diff);
+        let valid = self.s.m.cmp(c, pred::EQ, bad, zero);
+        let len = self.s.m.select(c, valid, carried_len, zero);
+        let chunk = self.s.m.bin(c, Bin::And, chunk_word, chunk_mask);
+        let range = [base, len, chunk];
         self.record_carried.insert(key, range);
         range
     }
@@ -12989,21 +13200,37 @@ impl<'a> Lower<'a> {
         }
     }
 
-    /// The heap slot the host gave the view of the record at `locator`: the
-    /// one the table of the views' slots holds for its key at one of the
-    /// key's two places. With `carried`, the places are read from the record
-    /// ([`super::shader::records_carry_places`]), else hashed from the key.
+    /// The heap slot the host gave the view of the record at `locator`: when
+    /// `records_copy()` is on, `records::encode_card_slot` stores the
+    /// pre-validated, pre-clamped live canonical slot directly in word 3
+    /// (`at + 12`, `0` if invalid/not-viewed), so texture and typed-buffer
+    /// lookups take ONE `s_buffer_load_dword` with zero validation SALU and
+    /// zero heap-limit clamp. When `records_copy()` is off
+    /// (`VICTORY_RECORDS_COPY=0` or unit tests), falls back to the two `PLACES`
+    /// slots.
     fn record_slot(&mut self, locator: V, carried: bool) -> V {
         use super::shader::{RECORD_PLACE_MIX, RECORD_PLACE_SHIFT, RECORD_SLOTS, RECORD_TAG};
         let key = (self.cur, locator);
         if let Some(&slot) = self.record_slots.get(&key) {
             return slot;
         }
+        if super::shader::records_copy() {
+            let h = self.records_handle();
+            let c = self.cur;
+            let k12 = self.s.m.i32(12);
+            let at = self.s.m.bin(c, Bin::Add, locator, k12);
+            let slot = self.raw_dword(h, at);
+            self.record_slots.insert(key, slot);
+            return slot;
+        }
         let [tag, first, second, _] = self.record_load(locator);
-        let places = self.records_places_handle();
         let c = self.cur;
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
         let zero = k(self, 0);
+        let slots = k(self, RECORD_SLOTS);
+        let expected = k(self, RECORD_TAG);
+        let valid = self.s.m.cmp(c, pred::EQ, tag, expected);
+        let places = self.records_places_handle();
         let ats = if carried {
             #[cfg(test)]
             {
@@ -13050,10 +13277,7 @@ impl<'a> Lower<'a> {
             let found = self.s.m.select(c, same, found, zero);
             slot = self.s.m.bin(c, Bin::Or, slot, found);
         }
-        let slots = k(self, RECORD_SLOTS);
         let slot = self.s.m.bin(c, Bin::And, slot, slots);
-        let expected = k(self, RECORD_TAG);
-        let valid = self.s.m.cmp(c, pred::EQ, tag, expected);
         let slot = self.s.m.select(c, valid, slot, zero);
         self.record_slots.insert(key, slot);
         slot
@@ -13095,17 +13319,98 @@ impl<'a> Lower<'a> {
         })
     }
 
-    fn record_handle(&mut self, locator: V, nonuniform: bool, props: (u32, u32)) -> Result<V, Why> {
+    fn record_handle(
+        &mut self,
+        locator: V,
+        nonuniform: bool,
+        props: (u32, u32),
+        fixed: bool,
+    ) -> Result<V, Why> {
         match props.0 & 0xFF {
+            11 if super::shader::records_vsharp() => {
+                use super::shader::{VSHARP_BASE, VSHARP_NULL};
+                let access = props.0 & 0xF000;
+                let c = self.cur;
+                let k5 = self.s.m.i32(5);
+                let raw_slot = self.s.m.bin(c, Bin::LShr, locator, k5);
+                let null = self.s.m.i32(VSHARP_NULL);
+                let slot = if fixed {
+                    let i32t = self.s.t.i32;
+                    let clamped =
+                        self.s
+                            .op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[raw_slot, null]);
+                    self.s.m.tag(clamped, Tag::Clamp);
+                    clamped
+                } else {
+                    let base = self.s.m.i32(VSHARP_BASE);
+                    let span = self.s.m.i32(VSHARP_NULL - VSHARP_BASE);
+                    let within = self.s.m.bin(c, Bin::Sub, raw_slot, base);
+                    let ok = self.s.m.cmp(c, pred::IULT, within, span);
+                    self.s.m.select(c, ok, raw_slot, null)
+                };
+                let h =
+                    self.s
+                        .heap_handle_at(c, slot, false, nonuniform, (11 | access, 0), true);
+                self.vsharp_slots.insert(h, slot);
+                Ok(h)
+            }
             11 if super::shader::records_carry_ranges() => {
-                let [lo, hi, len] = self.record_carried(locator);
-                Ok(self.address_handle(lo, hi, Some(len), nonuniform, props.0 & 0xF000))
+                use super::shader::RECORDS_CHUNKS;
+                let [base, len, chunk] = self.record_carried(locator);
+                let access = props.0 & 0xF000;
+                let written = access & 0x1000 != 0;
+                let c = self.cur;
+                let slot = if super::shader::records_copy() {
+                    if written {
+                        let uav_off = self.s.m.i32(RECORDS_CHUNKS);
+                        self.s.m.bin(c, Bin::Add, chunk, uav_off)
+                    } else {
+                        chunk
+                    }
+                } else {
+                    let first = self
+                        .s
+                        .m
+                        .i32(super::shader::records() + if written { RECORDS_CHUNKS } else { 0 });
+                    self.s.m.bin(c, Bin::Add, chunk, first)
+                };
+                let h =
+                    self.s
+                        .heap_handle_at(c, slot, false, nonuniform, (11 | access, 0), true);
+                self.based.insert(h, (base, Some(len)));
+                Ok(h)
             }
             11 => {
                 let [lo, hi, len, _] = self.record_range(locator);
                 Ok(self.address_handle(lo, hi, Some(len), nonuniform, props.0 & 0xF000))
             }
             13 => Err("a constant buffer view read as one"),
+            _ if super::shader::records_tsharp() && is_direct_tsharp(props) => {
+                use super::shader::{TSHARP_DELTA, VSHARP_BASE, VSHARP_NULL};
+                let c = self.cur;
+                let k5 = self.s.m.i32(5);
+                let raw_slot = self.s.m.bin(c, Bin::LShr, locator, k5);
+                let null = self.s.m.i32(VSHARP_NULL);
+                let vslot = if fixed {
+                    let i32t = self.s.t.i32;
+                    let clamped =
+                        self.s
+                            .op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[raw_slot, null]);
+                    self.s.m.tag(clamped, Tag::Clamp);
+                    clamped
+                } else {
+                    let base = self.s.m.i32(VSHARP_BASE);
+                    let span = self.s.m.i32(VSHARP_NULL - VSHARP_BASE);
+                    let within = self.s.m.bin(c, Bin::Sub, raw_slot, base);
+                    let ok = self.s.m.cmp(c, pred::IULT, within, span);
+                    self.s.m.select(c, ok, raw_slot, null)
+                };
+                let delta = self.s.m.i32(TSHARP_DELTA);
+                let slot = self.s.m.bin(c, Bin::Add, vslot, delta);
+                Ok(self
+                    .s
+                    .heap_handle_at(c, slot, false, nonuniform, props, true))
+            }
             kind => {
                 let c = self.cur;
                 // Textures (DXIL resource kinds 1 to 9): descriptors of eight
@@ -13127,9 +13432,10 @@ impl<'a> Lower<'a> {
                         .s
                         .heap_handle_at(c, twin, false, nonuniform, props, true));
                 }
+                let bounded = super::shader::records_copy();
                 Ok(self
                     .s
-                    .heap_handle_at(c, slot, false, nonuniform, props, false))
+                    .heap_handle_at(c, slot, false, nonuniform, props, bounded))
             }
         }
     }
@@ -13594,6 +13900,9 @@ impl<'a> Lower<'a> {
             if from_memory {
                 let space = self.s.m.i32(super::shader::RECORDS_SPACE);
                 at = self.s.m.bin(c, Bin::Sub, at, space);
+                if super::shader::records_copy() {
+                    at = self.records_copied(at);
+                }
             }
             let whole = self.s.m.i32(!31);
             return Ok(self.s.m.bin(c, Bin::And, at, whole));
@@ -13667,6 +13976,9 @@ impl<'a> Lower<'a> {
             if from_memory {
                 let space = self.s.m.i32(super::shader::RECORDS_SPACE);
                 addr = self.s.m.bin(c, Bin::Sub, addr, space);
+                if super::shader::records_copy() {
+                    addr = self.records_copied(addr);
+                }
             }
             let whole = self.s.m.i32(!31);
             return Ok(self.s.m.bin(c, Bin::And, addr, whole));
@@ -16444,6 +16756,49 @@ impl<'a> Lower<'a> {
                     // glass showed bands of the same cell.
                     lane = m31(self, lane);
                 }
+                if ballot.is_none() {
+                    if self.s.m.int_k(a) == Some((32, 0)) {
+                        return Ok(b);
+                    }
+                    if self.s.m.int_k(a) == Some((32, u32::MAX as u64)) {
+                        let k32 = k(self, 32);
+                        let i32t = self.s.t.i32;
+                        if name == "v_mbcnt_lo_u32_b32" {
+                            let n = if !wave64 {
+                                lane
+                            } else {
+                                self.s
+                                    .op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[lane, k32])
+                            };
+                            return Ok(if self.s.m.int_k(b) == Some((32, 0)) {
+                                n
+                            } else {
+                                self.s.m.bin(c, Bin::Add, n, b)
+                            });
+                        } else {
+                            // `v_mbcnt_hi(-1, b)` for wave64 (`lane < 64`):
+                            // adds `lane - min(lane, 32)`. When `b` already
+                            // holds `min(lane, 32)` from `v_mbcnt_lo(-1, 0)`
+                            // (or `min(lane, 32) + base`), the pair collapses
+                            // directly to `lane` (or `lane + base`).
+                            if self.s.m.is_umin_k(b, lane, 32) {
+                                return Ok(lane);
+                            }
+                            if let Some(other) = self.s.m.add_with_umin_k(b, lane, 32) {
+                                return Ok(self.s.m.bin(c, Bin::Add, lane, other));
+                            }
+                            let lo =
+                                self.s
+                                    .op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[lane, k32]);
+                            let n = self.s.m.bin(c, Bin::Sub, lane, lo);
+                            return Ok(if self.s.m.int_k(b) == Some((32, 0)) {
+                                n
+                            } else {
+                                self.s.m.bin(c, Bin::Add, n, b)
+                            });
+                        }
+                    }
+                }
                 // The set bits of `word` below bit `below`, all from 32 on.
                 let count = |l: &mut Self, word: V, below: V| {
                     let (one, k32, ones) = (k(l, 1), k(l, 32), k(l, u32::MAX));
@@ -16481,6 +16836,152 @@ impl<'a> Lower<'a> {
         })
     }
 
+    /// Fast unsigned-range lowering of `v_cmp_class_{f16,f32}` for a compile-time
+    /// constant 10-bit class `mask` when sNaN (bit 0) and qNaN (bit 1) are
+    /// tested identically (`mask & 3` is `0` or `3`). Returns `None` to fall back
+    /// to the general class-index dispatch.
+    fn const_float_class(
+        &mut self,
+        x: V,
+        exp_sh: u32,
+        sign_sh: u32,
+        exp_mask: u32,
+        mask: u32,
+    ) -> Option<V> {
+        let c = self.cur;
+        if mask == 0 {
+            return Some(self.s.m.bool(false));
+        }
+        if mask == 0x3FF {
+            return Some(self.s.m.bool(true));
+        }
+        let nan_bits = mask & 3;
+        if nan_bits != 0 && nan_bits != 3 {
+            return None;
+        }
+        let sign_bit = 1u32 << sign_sh;
+        let abs_max = sign_bit - 1;
+        let min_norm = 1u32 << exp_sh;
+        let inf = exp_mask << exp_sh;
+        let all_ones = if sign_sh == 31 {
+            u32::MAX
+        } else {
+            (sign_bit << 1) - 1
+        };
+
+        let coalesce = |raw: &[(bool, u32, u32)]| -> Vec<(u32, u32)> {
+            let mut out: Vec<(u32, u32)> = Vec::new();
+            for &(on, lo, hi) in raw {
+                if !on {
+                    continue;
+                }
+                if let Some(last) = out.last_mut()
+                    && last.1 < u32::MAX
+                    && last.1 + 1 == lo
+                {
+                    last.1 = hi;
+                } else {
+                    out.push((lo, hi));
+                }
+            }
+            out
+        };
+
+        let emit_range = |l: &mut Self, v: V, lo: u32, hi: u32, max_u: u32, negate: bool| -> V {
+            if lo == hi {
+                let kv = l.s.m.i32(lo);
+                l.s.m.cmp(c, if negate { pred::NE } else { pred::EQ }, v, kv)
+            } else if lo == 0 {
+                let kv = l.s.m.i32(hi);
+                l.s.m.cmp(c, if negate { pred::IUGT } else { pred::IULE }, v, kv)
+            } else if hi == max_u {
+                let kv = l.s.m.i32(lo);
+                l.s.m.cmp(c, if negate { pred::IULT } else { pred::IUGE }, v, kv)
+            } else {
+                let lo_v = l.s.m.i32(lo);
+                let span = l.s.m.i32(hi - lo);
+                let d = l.s.m.bin(c, Bin::Sub, v, lo_v);
+                l.s.m.cmp(c, if negate { pred::IUGT } else { pred::IULE }, d, span)
+            }
+        };
+
+        // Symmetric magnitude masks: bits 2..=5 mirror bits 9..=6.
+        let symmetric = ((mask >> 2) & 1) == ((mask >> 9) & 1)
+            && ((mask >> 3) & 1) == ((mask >> 8) & 1)
+            && ((mask >> 4) & 1) == ((mask >> 7) & 1)
+            && ((mask >> 5) & 1) == ((mask >> 6) & 1);
+        if symmetric {
+            let classes = |m: u32| -> [(bool, u32, u32); 5] {
+                [
+                    (m & 0x040 != 0, 0, 0),
+                    (m & 0x080 != 0, 1, min_norm - 1),
+                    (m & 0x100 != 0, min_norm, inf - 1),
+                    (m & 0x200 != 0, inf, inf),
+                    (m & 0x003 != 0, inf + 1, abs_max),
+                ]
+            };
+            let pos = coalesce(&classes(mask));
+            let neg = coalesce(&classes(mask ^ 0x3FF));
+            let mag = self.s.m.i32(abs_max);
+            let abs = self.s.m.bin(c, Bin::And, x, mag);
+            if pos.len() == 1 {
+                return Some(emit_range(self, abs, pos[0].0, pos[0].1, abs_max, false));
+            }
+            if neg.len() == 1 {
+                return Some(emit_range(self, abs, neg[0].0, neg[0].1, abs_max, true));
+            }
+            if pos.len() == 2 {
+                let a = emit_range(self, abs, pos[0].0, pos[0].1, abs_max, false);
+                let b = emit_range(self, abs, pos[1].0, pos[1].1, abs_max, false);
+                return Some(self.s.m.bin(c, Bin::Or, a, b));
+            }
+            let a = emit_range(self, abs, neg[0].0, neg[0].1, abs_max, true);
+            let b = emit_range(self, abs, neg[1].0, neg[1].1, abs_max, true);
+            return Some(self.s.m.bin(c, Bin::And, a, b));
+        }
+
+        // Asymmetric mask: signed bit ranges in `[0, all_ones]`.
+        let classes = |m: u32| -> [(bool, u32, u32); 10] {
+            [
+                (m & 0x040 != 0, 0, 0),
+                (m & 0x080 != 0, 1, min_norm - 1),
+                (m & 0x100 != 0, min_norm, inf - 1),
+                (m & 0x200 != 0, inf, inf),
+                (m & 0x003 != 0, inf + 1, abs_max),
+                (m & 0x020 != 0, sign_bit, sign_bit),
+                (m & 0x010 != 0, sign_bit + 1, sign_bit + min_norm - 1),
+                (m & 0x008 != 0, sign_bit + min_norm, sign_bit + inf - 1),
+                (m & 0x004 != 0, sign_bit + inf, sign_bit + inf),
+                (m & 0x003 != 0, sign_bit + inf + 1, all_ones),
+            ]
+        };
+        let pos = coalesce(&classes(mask));
+        let neg = coalesce(&classes(mask ^ 0x3FF));
+        let val = if sign_sh == 31 {
+            x
+        } else {
+            let m = self.s.m.i32(all_ones);
+            self.s.m.bin(c, Bin::And, x, m)
+        };
+        if pos.len() == 1 {
+            return Some(emit_range(self, val, pos[0].0, pos[0].1, all_ones, false));
+        }
+        if neg.len() == 1 {
+            return Some(emit_range(self, val, neg[0].0, neg[0].1, all_ones, true));
+        }
+        if pos.len() == 2 {
+            let a = emit_range(self, val, pos[0].0, pos[0].1, all_ones, false);
+            let b = emit_range(self, val, pos[1].0, pos[1].1, all_ones, false);
+            return Some(self.s.m.bin(c, Bin::Or, a, b));
+        }
+        if neg.len() == 2 {
+            let a = emit_range(self, val, neg[0].0, neg[0].1, all_ones, true);
+            let b = emit_range(self, val, neg[1].0, neg[1].1, all_ones, true);
+            return Some(self.s.m.bin(c, Bin::And, a, b));
+        }
+        None
+    }
+
     fn compare(&mut self, inst: &Inst, rest: &str) -> Result<(), Why> {
         let (op, ty) = rest.rsplit_once('_').ok_or("a compare")?;
         let c = self.cur;
@@ -16514,49 +17015,57 @@ impl<'a> Lower<'a> {
                     }
                 };
                 let mask = self.src(inst, 1)?;
-                let k = |l: &mut Self, v: u32| l.s.m.i32(v);
-                let (k_exp, k_sign, k_emax, mant, quiet) = (
-                    k(self, exp_sh),
-                    k(self, sign_sh),
-                    k(self, exp_mask),
-                    k(self, (1 << exp_sh) - 1),
-                    k(self, 1 << (exp_sh - 1)),
-                );
-                let e = self.s.m.bin(c, Bin::LShr, x, k_exp);
-                let e = self.s.m.bin(c, Bin::And, e, k_emax);
-                let mut m = self.s.m.bin(c, Bin::And, x, mant);
-                if let Some(lo) = lo {
-                    // Test the full binary64 fraction for zero using two i32 words.
-                    m = self.s.m.bin(c, Bin::Or, m, lo);
+                if lo.is_none()
+                    && let Some((_, raw)) = self.s.m.int_k(mask)
+                    && let Some(fast) =
+                        self.const_float_class(x, exp_sh, sign_sh, exp_mask, (raw as u32) & 0x3FF)
+                {
+                    fast
+                } else {
+                    let k = |l: &mut Self, v: u32| l.s.m.i32(v);
+                    let (k_exp, k_sign, k_emax, mant, quiet) = (
+                        k(self, exp_sh),
+                        k(self, sign_sh),
+                        k(self, exp_mask),
+                        k(self, (1 << exp_sh) - 1),
+                        k(self, 1 << (exp_sh - 1)),
+                    );
+                    let e = self.s.m.bin(c, Bin::LShr, x, k_exp);
+                    let e = self.s.m.bin(c, Bin::And, e, k_emax);
+                    let mut m = self.s.m.bin(c, Bin::And, x, mant);
+                    if let Some(lo) = lo {
+                        // Test the full binary64 fraction for zero using two i32 words.
+                        m = self.s.m.bin(c, Bin::Or, m, lo);
+                    }
+                    let neg = self.s.m.bin(c, Bin::LShr, x, k_sign);
+                    let zero = k(self, 0);
+                    let (e0, emax) = (
+                        self.s.m.cmp(c, pred::EQ, e, zero),
+                        self.s.m.cmp(c, pred::EQ, e, k_emax),
+                    );
+                    let m0 = self.s.m.cmp(c, pred::EQ, m, zero);
+                    let q = self.s.m.bin(c, Bin::And, x, quiet);
+                    let q = self.s.m.cmp(c, pred::NE, q, zero);
+                    // Positive classes 6-9; negative ones are 11 minus those.
+                    let (normal, inf, zero_c, denorm) =
+                        (k(self, 8), k(self, 9), k(self, 6), k(self, 7));
+                    let t = self.s.m.select(c, m0, zero_c, denorm);
+                    let t = self.s.m.select(c, e0, t, normal);
+                    let t = self.s.m.select(c, emax, inf, t);
+                    let eleven = k(self, 11);
+                    let mirrored = self.s.m.bin(c, Bin::Sub, eleven, t);
+                    let is_neg = self.s.m.cmp(c, pred::NE, neg, zero);
+                    let t = self.s.m.select(c, is_neg, mirrored, t);
+                    let (one, snan) = (k(self, 1), k(self, 0));
+                    let nan_class = self.s.m.select(c, q, one, snan);
+                    let yes = self.s.m.bool(true);
+                    let nan = self.s.m.bin(c, Bin::Xor, m0, yes);
+                    let nan = self.s.m.bin(c, Bin::And, nan, emax);
+                    let t = self.s.m.select(c, nan, nan_class, t);
+                    let bit = self.s.m.bin(c, Bin::LShr, mask, t);
+                    let bit = self.s.m.bin(c, Bin::And, bit, one);
+                    self.s.m.cmp(c, pred::NE, bit, zero)
                 }
-                let neg = self.s.m.bin(c, Bin::LShr, x, k_sign);
-                let zero = k(self, 0);
-                let (e0, emax) = (
-                    self.s.m.cmp(c, pred::EQ, e, zero),
-                    self.s.m.cmp(c, pred::EQ, e, k_emax),
-                );
-                let m0 = self.s.m.cmp(c, pred::EQ, m, zero);
-                let q = self.s.m.bin(c, Bin::And, x, quiet);
-                let q = self.s.m.cmp(c, pred::NE, q, zero);
-                // Positive classes 6-9; negative ones are 11 minus those.
-                let (normal, inf, zero_c, denorm) =
-                    (k(self, 8), k(self, 9), k(self, 6), k(self, 7));
-                let t = self.s.m.select(c, m0, zero_c, denorm);
-                let t = self.s.m.select(c, e0, t, normal);
-                let t = self.s.m.select(c, emax, inf, t);
-                let eleven = k(self, 11);
-                let mirrored = self.s.m.bin(c, Bin::Sub, eleven, t);
-                let is_neg = self.s.m.cmp(c, pred::NE, neg, zero);
-                let t = self.s.m.select(c, is_neg, mirrored, t);
-                let (one, snan) = (k(self, 1), k(self, 0));
-                let nan_class = self.s.m.select(c, q, one, snan);
-                let yes = self.s.m.bool(true);
-                let nan = self.s.m.bin(c, Bin::Xor, m0, yes);
-                let nan = self.s.m.bin(c, Bin::And, nan, emax);
-                let t = self.s.m.select(c, nan, nan_class, t);
-                let bit = self.s.m.bin(c, Bin::LShr, mask, t);
-                let bit = self.s.m.bin(c, Bin::And, bit, one);
-                self.s.m.cmp(c, pred::NE, bit, zero)
             }
             "f32" | "f16" => {
                 let (a, b) = if ty == "f16" {
@@ -18306,6 +18815,12 @@ impl<'a> Lower<'a> {
             let Some(Operand::Vector { reg, .. }) = *data else {
                 return Err("a buffer result");
             };
+            if raw.is_some() && count > 1 && Self::wide_loads() {
+                for (k, x) in self.raw_dwords(h, byte, count).into_iter().enumerate() {
+                    self.write(inst, Reg::V(reg + k as u8), x, guard);
+                }
+                return Ok(());
+            }
             for k in 0..count {
                 let four = self.s.m.i32(4 * k);
                 let a = self.s.m.bin(c, Bin::Add, byte, four);
@@ -19190,7 +19705,6 @@ impl<'a> Lower<'a> {
         let at = self.begin_guarded(guard);
         let c = self.cur;
         let z = self.s.m.i32(0);
-        let mut culled = self.s.m.cmp(c, pred::SLT, x, z);
         // A primitive that names a vertex past the declared count, or one
         // no lane writes (lane n writes vertex n alone), is culled too: the
         // host would read a vertex nothing set, at any position.
@@ -19198,18 +19712,50 @@ impl<'a> Lower<'a> {
             m.max_vertices
                 .min(self.s.threads.map_or(u32::MAX, |t| t[0]))
         });
-        let mut indices = [z; 3];
-        for (k, slot) in indices.iter_mut().enumerate() {
-            let (shift, mask) = (self.s.m.i32(10 * k as u32), self.s.m.i32(0x1FF));
-            let i = self.s.m.bin(c, Bin::LShr, x, shift);
-            let i = self.s.m.bin(c, Bin::And, i, mask);
+        let (culled, indices) = if let Some(n) = written.filter(|&n| n.is_power_of_two() && n <= 512) {
+            let hi_bits = 0x1FF & !(n - 1);
+            let bad_mask = self.s.m.i32(0x8000_0000 | hi_bits | (hi_bits << 10) | (hi_bits << 20));
+            let bad = self.s.m.bin(c, Bin::And, x, bad_mask);
+            let culled = self.s.m.cmp(c, pred::NE, bad, z);
+            let mask = self.s.m.i32(n - 1);
+            let mut indices = [z; 3];
+            for (k, slot) in indices.iter_mut().enumerate() {
+                let i = if k == 0 {
+                    x
+                } else {
+                    let shift = self.s.m.i32(10 * k as u32);
+                    self.s.m.bin(c, Bin::LShr, x, shift)
+                };
+                *slot = self.s.m.bin(c, Bin::And, i, mask);
+            }
+            (culled, indices)
+        } else {
+            let mut culled = self.s.m.cmp(c, pred::SLT, x, z);
+            let mask = self.s.m.i32(0x1FF);
+            let mut indices = [z; 3];
+            for (k, slot) in indices.iter_mut().enumerate() {
+                let i = if k == 0 {
+                    x
+                } else {
+                    let shift = self.s.m.i32(10 * k as u32);
+                    self.s.m.bin(c, Bin::LShr, x, shift)
+                };
+                *slot = self.s.m.bin(c, Bin::And, i, mask);
+            }
             if let Some(n) = written {
+                let i32t = self.s.t.i32;
+                let m01 =
+                    self.s
+                        .op(c, "binary.i32", Attr::ReadNone, i32t, 39, &[indices[0], indices[1]]);
+                let max_i = self
+                    .s
+                    .op(c, "binary.i32", Attr::ReadNone, i32t, 39, &[m01, indices[2]]);
                 let n = self.s.m.i32(n);
-                let past = self.s.m.cmp(c, pred::IUGE, i, n);
+                let past = self.s.m.cmp(c, pred::IUGE, max_i, n);
                 culled = self.s.m.bin(c, Bin::Or, culled, past);
             }
-            *slot = i;
-        }
+            (culled, indices)
+        };
         let mut args = vec![flat];
         for i in indices {
             args.push(self.s.m.select(c, culled, z, i));
@@ -21443,6 +21989,148 @@ mod tests {
         }
     }
 
+    /// With `records_copy()` enabled, table locators are remapped on the CPU
+    /// and card slots are pre-validated (`word3` = live slot, `words 4..6` =
+    /// `[base, len, chunk_slot]`): neither `PLACES` hashing nor per-descriptor
+    /// remap/validation is emitted, shrinking the lowered DXIL significantly.
+    #[test]
+    fn records_copy_uses_prevalidated_slots_and_cpu_remapped_tables() {
+        use super::super::shader::{
+            CARRY_PLACES_HERE, CARRY_RANGES_HERE, RECORDS_CHUNKS, RECORDS_COPY_HERE, RECORDS_HERE,
+        };
+        const WORDS: &[u32] = &[
+            0xBE820300, // s_mov_b32 s2, s0
+            0xBE830380, // s_mov_b32 s3, 0
+            0xF40C0201, 0xFA000000, // s_load_dwordx8 s[8:15], s[2:3], null
+            0xF4080401, 0xFA000040, // s_load_dwordx4 s[16:19], s[2:3], 0x40
+            0xBF8CC07F, // s_waitcnt lgkmcnt(0)
+            0xF0000108, 0x00020200, // image_load v2, v[0:1], s[8:15] dmask:0x1 dim:2D
+            0xE0701000, 0x80040200, // buffer_store_dword v2, v0, s[16:19], 0 offen
+            0xBF810000, // s_endpgm
+        ];
+        let run = |copy: bool| {
+            RECORDS_HERE.set(Some((1 << 21) - 1 - (2 * RECORDS_CHUNKS + 2)));
+            CARRY_PLACES_HERE.set(Some(1));
+            CARRY_RANGES_HERE.set(Some(true));
+            RECORDS_COPY_HERE.set(Some(copy));
+            let (layout, used) = texture_and_uav_tables();
+            let l = lower_wave(WORDS, layout, used, false);
+            RECORDS_COPY_HERE.set(None);
+            CARRY_RANGES_HERE.set(None);
+            CARRY_PLACES_HERE.set(None);
+            RECORDS_HERE.set(None);
+            l.expect("translates")
+        };
+        let raw = run(false);
+        let pre = run(true);
+        assert_eq!(pre.record_places, (0, 0), "prevalidated slot skips PLACES");
+        assert_eq!(pre.record_ranges, (0, 1), "buffer uses record_carried");
+        assert!(
+            pre.dxil.len() < raw.dxil.len(),
+            "prevalidated records_copy DXIL ({}) must be smaller than raw ({})",
+            pre.dxil.len(),
+            raw.dxil.len()
+        );
+    }
+
+    /// With `records_vsharp()` enabled, raw/CBV/UAV buffer records index
+    /// `ResourceDescriptorHeap[locator >> 5]` directly without `record_carried`
+    /// SMEM indirection or software `self.based` bounds checks.
+    #[test]
+    fn records_vsharp_skips_record_carried_and_software_bounds() {
+        use super::super::shader::{
+            CARRY_PLACES_HERE, CARRY_RANGES_HERE, RECORDS_COPY_HERE, RECORDS_HERE,
+            RECORDS_RESERVED, RECORDS_VSHARP_HERE,
+        };
+        const WORDS: &[u32] = &[
+            0xBE820300, // s_mov_b32 s2, s0
+            0xBE830380, // s_mov_b32 s3, 0
+            0xF40C0201, 0xFA000000, // s_load_dwordx8 s[8:15], s[2:3], null
+            0xF4080401, 0xFA000040, // s_load_dwordx4 s[16:19], s[2:3], 0x40
+            0xBF8CC07F, // s_waitcnt lgkmcnt(0)
+            0xF0000108, 0x00020200, // image_load v2, v[0:1], s[8:15] dmask:0x1 dim:2D
+            0xE0701000, 0x80040200, // buffer_store_dword v2, v0, s[16:19], 0 offen
+            0xE0701004, 0x80040200, // buffer_store_dword v2, v0, s[16:19], 0 offen offset:4
+            0xBF810000, // s_endpgm
+        ];
+        let run = |vsharp: bool| {
+            RECORDS_HERE.set(Some((1 << 21) - 1 - RECORDS_RESERVED));
+            CARRY_PLACES_HERE.set(Some(1));
+            CARRY_RANGES_HERE.set(Some(true));
+            RECORDS_COPY_HERE.set(Some(true));
+            RECORDS_VSHARP_HERE.set(Some(vsharp));
+            let (layout, used) = texture_and_uav_tables();
+            let l = lower_wave(WORDS, layout, used, false);
+            RECORDS_VSHARP_HERE.set(None);
+            RECORDS_COPY_HERE.set(None);
+            CARRY_RANGES_HERE.set(None);
+            CARRY_PLACES_HERE.set(None);
+            RECORDS_HERE.set(None);
+            l.expect("translates")
+        };
+        let stage6 = run(false);
+        let stage7 = run(true);
+        assert_eq!(stage6.record_ranges, (0, 1), "stage6 uses record_carried");
+        assert_eq!(stage7.record_places, (0, 0), "prevalidated slot skips PLACES");
+        assert_eq!(
+            stage7.record_ranges,
+            (0, 0),
+            "vsharp buffer skips both record_range and record_carried"
+        );
+        assert!(
+            stage7.dxil.len() < stage6.dxil.len(),
+            "records_vsharp DXIL ({}) must be smaller than stage6 ({})",
+            stage7.dxil.len(),
+            stage6.dxil.len()
+        );
+    }
+
+    /// With `records_tsharp()` enabled on top of `records_vsharp()`, texture
+    /// descriptors index `ResourceDescriptorHeap[(locator >> 5) + TSHARP_DELTA]`
+    /// directly without loading `RECORDS_SELF` or `heap_copy.word3`.
+    #[test]
+    fn records_tsharp_skips_record_slot_and_records_self() {
+        use super::super::shader::{
+            CARRY_PLACES_HERE, CARRY_RANGES_HERE, RECORDS_COPY_HERE, RECORDS_HERE,
+            RECORDS_RESERVED, RECORDS_TSHARP_HERE, RECORDS_VSHARP_HERE,
+        };
+        const WORDS: &[u32] = &[
+            0xBE820300, // s_mov_b32 s2, s0
+            0xBE830380, // s_mov_b32 s3, 0
+            0xF40C0201, 0xFA000000, // s_load_dwordx8 s[8:15], s[2:3], null
+            0xF4080401, 0xFA000040, // s_load_dwordx4 s[16:19], s[2:3], 0x40
+            0xBF8CC07F, // s_waitcnt lgkmcnt(0)
+            0xF0000108, 0x00020200, // image_load v2, v[0:1], s[8:15] dmask:0x1 dim:2D
+            0xE0701000, 0x80040200, // buffer_store_dword v2, v0, s[16:19], 0 offen
+            0xBF810000, // s_endpgm
+        ];
+        let run = |tsharp: bool| {
+            RECORDS_HERE.set(Some((1 << 21) - 1 - RECORDS_RESERVED));
+            CARRY_PLACES_HERE.set(Some(1));
+            CARRY_RANGES_HERE.set(Some(true));
+            RECORDS_COPY_HERE.set(Some(true));
+            RECORDS_VSHARP_HERE.set(Some(true));
+            RECORDS_TSHARP_HERE.set(Some(tsharp));
+            let (layout, used) = texture_and_uav_tables();
+            let l = lower_wave(WORDS, layout, used, false);
+            RECORDS_TSHARP_HERE.set(None);
+            RECORDS_VSHARP_HERE.set(None);
+            RECORDS_COPY_HERE.set(None);
+            CARRY_RANGES_HERE.set(None);
+            CARRY_PLACES_HERE.set(None);
+            RECORDS_HERE.set(None);
+            l.expect("translates")
+        };
+        let vsharp_only = run(false);
+        let tsharp = run(true);
+        assert!(
+            tsharp.dxil.len() < vsharp_only.dxil.len(),
+            "records_tsharp DXIL ({}) must be smaller than records_vsharp-only ({})",
+            tsharp.dxil.len(),
+            vsharp_only.dxil.len()
+        );
+    }
+
     /// A typed buffer read through its record keeps hashing its key's places at
     /// `VICTORY_RECORD_PLACES=1` (textures only) and reads the places its record carries
     /// at `2` (when `VICTORY_RECORD_RANGES=0`, so the record is not carrying a range there).
@@ -21597,7 +22285,8 @@ mod tests {
     #[test]
     fn record_range_words_hold_the_range_and_the_key() {
         use super::super::shader::{
-            RECORD_RANGE_AT, RECORD_RANGE_HIGH, RECORD_RANGE_MARK, RECORD_SLOTS, record_range_words,
+            RECORD_RANGE_AT, RECORD_RANGE_HIGH, RECORD_RANGE_MARK, RECORD_SLOTS, RECORDS_CHUNKS,
+            RECORDS_SPACE, record_range_words,
         };
         assert_eq!(RECORD_RANGE_AT, 16);
         for (first, second, start, len) in [
@@ -21607,7 +22296,15 @@ mod tests {
             (u32::MAX, u32::MAX, u64::MAX, 1),
         ] {
             let (tail, high) = record_range_words(first, second, start, len);
-            assert_eq!(tail, [start as u32, len, first, second ^ RECORD_RANGE_MARK]);
+            let lo = start as u32;
+            let hi = (start >> 32) as u32;
+            let t = lo.wrapping_sub(RECORDS_SPACE);
+            let borrow = u32::from(lo < RECORDS_SPACE);
+            let hi_adj = (hi & 0xFF).wrapping_sub(borrow);
+            let chunk = ((hi_adj << 1) | (t >> 31)).min(RECORDS_CHUNKS - 1);
+            let base = t & 0x7FFF_FFFF;
+            let check = first & !(RECORDS_CHUNKS - 1);
+            assert_eq!(tail, [base, len, chunk | check, second ^ RECORD_RANGE_MARK]);
             assert_eq!(high >> RECORD_RANGE_HIGH, (start >> 32) as u32 & 0xFF);
             assert_eq!(high & RECORD_SLOTS, 0, "clear of the slot hint");
             assert_eq!(high >> 30, 0, "clear of the flags");

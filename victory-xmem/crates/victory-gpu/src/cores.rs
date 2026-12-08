@@ -215,6 +215,31 @@ pub(crate) fn keep_on_fast_cores(what: &str) {
     );
 }
 
+/// Lowers the calling thread's scheduling priority for background work so it
+/// yields to title frame threads and `victory-submit` under CPU contention
+/// (under Wine/Linux, `THREAD_PRIORITY_LOWEST` maps to `nice +6` and
+/// `THREAD_PRIORITY_IDLE` maps to `nice +19`, while positive priorities stay
+/// at `nice 0` without `CAP_SYS_NICE`).
+pub(crate) fn set_background_priority(idle: bool) {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_IDLE, THREAD_PRIORITY_LOWEST,
+        };
+        let prio = if idle {
+            THREAD_PRIORITY_IDLE
+        } else {
+            THREAD_PRIORITY_LOWEST
+        };
+        // SAFETY: adjusts only the calling thread's scheduling priority.
+        unsafe {
+            let _ = SetThreadPriority(GetCurrentThread(), prio);
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = idle;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

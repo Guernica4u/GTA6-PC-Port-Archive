@@ -864,6 +864,10 @@ fn hand_out(
         !builder && shaders.len() == 1 && shaders[0].stage == "compute",
     );
     #[cfg(windows)]
+    if host.graphics.is_some() && library::wanted_early(&make::quad_key(host.key())) {
+        make::early(&make::shared_quad(&host), false);
+    }
+    #[cfg(windows)]
     if builder {
         // Another stage: the group is looked at again at its next dispatch.
         let mut b = BUILDER.lock().unwrap_or_else(|e| e.into_inner());

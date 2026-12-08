@@ -337,19 +337,27 @@ fn wide(jobs: Vec<Job>) {
         }
         return;
     }
+    struct Done {
+        left: std::sync::atomic::AtomicUsize,
+        lock: Mutex<()>,
+        cv: std::sync::Condvar,
+    }
     let workers = workers();
     let _wide = crate::timeline::span("work spread over threads");
-    let left = Arc::new((Mutex::new(jobs.len()), std::sync::Condvar::new()));
+    let done = Arc::new(Done {
+        left: std::sync::atomic::AtomicUsize::new(jobs.len()),
+        lock: Mutex::new(()),
+        cv: std::sync::Condvar::new(),
+    });
     {
         let mut queue = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
         for job in jobs {
-            let left = left.clone();
+            let done = done.clone();
             queue.push_back(Box::new(move || {
                 job();
-                let mut n = left.0.lock().unwrap_or_else(|e| e.into_inner());
-                *n -= 1;
-                if *n == 0 {
-                    left.1.notify_all();
+                if done.left.fetch_sub(1, Ordering::AcqRel) == 1 {
+                    let _g = done.lock.lock().unwrap_or_else(|e| e.into_inner());
+                    done.cv.notify_all();
                 }
             }));
         }
@@ -366,9 +374,22 @@ fn wide(jobs: Vec<Job>) {
             None => break,
         }
     }
-    let mut n = left.0.lock().unwrap_or_else(|e| e.into_inner());
-    while *n > 0 {
-        n = left.1.wait(n).unwrap_or_else(|e| e.into_inner());
+    if done.left.load(Ordering::Acquire) > 0 {
+        // Short bounded spin avoids yielding `victory-submit`'s CPU core and
+        // paying a multi-millisecond OS runqueue wake penalty for sub-100 us
+        // parallel refreshes.
+        let spin = crate::clock::Instant::now();
+        while done.left.load(Ordering::Acquire) > 0
+            && spin.elapsed() < std::time::Duration::from_micros(100)
+        {
+            std::hint::spin_loop();
+        }
+        if done.left.load(Ordering::Acquire) > 0 {
+            let mut g = done.lock.lock().unwrap_or_else(|e| e.into_inner());
+            while done.left.load(Ordering::Acquire) > 0 {
+                g = done.cv.wait(g).unwrap_or_else(|e| e.into_inner());
+            }
+        }
     }
 }
 

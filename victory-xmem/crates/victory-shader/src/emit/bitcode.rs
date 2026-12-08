@@ -242,10 +242,16 @@ pub(crate) struct Module {
     /// Loads from immutable runtime tables (e.g. `records` metadata) that are
     /// pure for the whole run of the shader.
     pure_loads: std::collections::HashSet<u32>,
+    /// Thread-group dimensions `[x, y, z]` when known (CS/MS/AS), used by the
+    /// module optimiser to bound `threadIdInGroup` / `flattenedThreadIdInGroup`.
+    pub(crate) threads: Option<[u32; 3]>,
     /// Calls that carry `dx.precise` ([`Module::mark_precise`]), and the
     /// node they carry (`!{i32 1}`), made with the first.
     precise: std::collections::HashSet<u32>,
     precise_md: Option<Md>,
+    /// Binary float ops emitted with LLVM `fast` math flags ([`Module::mark_fast`])
+    /// so `dxil-spirv` omits `NoContraction` (enabling NIR `fmulz` and trig folds).
+    fast: std::collections::HashSet<u32>,
 }
 
 impl Module {
@@ -435,6 +441,15 @@ impl Module {
             self.precise_md = Some(self.md_node(vec![Some(one)]));
         }
         self.precise.insert(i);
+    }
+
+    /// Marks binary float instruction `v` with LLVM `fast` math flags so
+    /// `dxil-spirv` does not attach `NoContraction` (preserving NIR `nsz` and
+    /// constant-factor cancellation).
+    pub(crate) fn mark_fast(&mut self, v: V) {
+        if let V::Inst(i) = v {
+            self.fast.insert(i);
+        }
     }
 
     pub fn new_block(&mut self) -> usize {
@@ -1099,7 +1114,13 @@ impl Module {
                     u64::from(inst_id - a)
                 };
                 match &inst.op {
-                    Op::Bin(op, a, b) => w.record(2, &[rel(*a), rel(*b), *op as u64]),
+                    Op::Bin(op, a, b) => {
+                        if self.fast.contains(&i) {
+                            w.record(2, &[rel(*a), rel(*b), *op as u64, 1]);
+                        } else {
+                            w.record(2, &[rel(*a), rel(*b), *op as u64]);
+                        }
+                    }
                     Op::Cast(op, v) => w.record(3, &[rel(*v), u64::from(inst.ty.0), *op as u64]),
                     Op::Cmp(p, a, b) => w.record(28, &[rel(*a), rel(*b), u64::from(*p)]),
                     Op::Select(c, t, f) => w.record(29, &[rel(*t), rel(*f), rel(*c)]),
@@ -1522,6 +1543,35 @@ impl Module {
                         } else if name == "dx.op.tertiary.f32" {
                             let (a, b, c) = (f(arg(1)?), f(arg(2)?), f(arg(3)?));
                             u64::from((a * b + c).to_bits())
+                        } else if name == "dx.op.binary.f32" {
+                            let op = arg(0)? as u32;
+                            let (a, b) = (f(arg(1)?), f(arg(2)?));
+                            let r = match op {
+                                35 => {
+                                    if a.is_nan() {
+                                        b
+                                    } else if b.is_nan() {
+                                        a
+                                    } else if a == 0.0 && b == 0.0 {
+                                        f32::from_bits(a.to_bits() & b.to_bits())
+                                    } else {
+                                        a.max(b)
+                                    }
+                                }
+                                36 => {
+                                    if a.is_nan() {
+                                        b
+                                    } else if b.is_nan() {
+                                        a
+                                    } else if a == 0.0 && b == 0.0 {
+                                        f32::from_bits(a.to_bits() | b.to_bits())
+                                    } else {
+                                        a.min(b)
+                                    }
+                                }
+                                _ => return Err(format!("{name} op {op}")),
+                            };
+                            u64::from(r.to_bits())
                         } else if name.starts_with("dx.op.loadInput.")
                             || name.starts_with("dx.op.attributeAtVertex.")
                         {

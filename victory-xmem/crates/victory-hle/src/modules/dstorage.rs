@@ -43,14 +43,14 @@ const FACTORY: Guid = Guid::new(
     [0xa0, 0xa3, 0xf7, 0x86, 0x2e, 0xa2, 0x43, 0xae],
 );
 /// The most reading threads unless `VICTORY_DSTORAGE_WORKERS` says another
-/// number ([`workers`]).
-const WORKERS: usize = 8;
+/// number ([`workers`]). Capped at 4 by default so streaming bursts do not
+/// saturate all physical cores against title frame threads and `victory-submit`
+/// (peak downtown demand is ~2.2 workers).
+const WORKERS: usize = 4;
 
-/// The reading threads: `VICTORY_DSTORAGE_WORKERS=<n>` (1 to 64), else one
-/// per logical processor, [`WORKERS`] at most. Each read is synchronous on
-/// its thread, so the threads are the queue depth the drive sees: more of
-/// them can shorten late textures while streaming, at no gain in frame
-/// rate.
+/// The reading threads: `VICTORY_DSTORAGE_WORKERS=<n>` (1 to 64), else
+/// `logical / 4` clamped to `[2, WORKERS]`. Each read is synchronous on its
+/// thread, so the threads are the queue depth the drive sees.
 fn workers() -> usize {
     static N: OnceLock<usize> = OnceLock::new();
     *N.get_or_init(|| {
@@ -59,8 +59,19 @@ fn workers() -> usize {
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
             .filter(|n| (1..=64).contains(n))
-            .unwrap_or(logical.min(WORKERS))
+            .unwrap_or((logical / 4).clamp(2, WORKERS))
     })
+}
+
+/// Worker thread priority (`VICTORY_DSTORAGE_PRIORITY`, default
+/// `THREAD_PRIORITY_LOWEST = -2`, which Wine maps to Linux `nice +6` — ~4x
+/// lower CFS weight than title/submit threads so decompression bursts yield
+/// under contention without starving world loading).
+fn worker_priority() -> i32 {
+    std::env::var("VICTORY_DSTORAGE_PRIORITY")
+        .ok()
+        .and_then(|v| v.trim().parse::<i32>().ok())
+        .unwrap_or(-2)
 }
 const E_NOINTERFACE: HRESULT = 0x8000_4002_u32 as i32;
 const E_OUTOFMEMORY: HRESULT = 0x8007_000E_u32 as i32;
@@ -536,7 +547,7 @@ fn scheduler() -> Option<&'static Scheduler> {
         .as_ref()?;
     STARTED.call_once(|| {
         let workers = workers();
-        let priority = -1;
+        let priority = worker_priority();
         let started = (0..workers)
             .filter(|i| {
                 std::thread::Builder::new()

@@ -166,7 +166,10 @@ fn tell(event: Event) {
         let (teller, heard) = mpsc::channel();
         std::thread::Builder::new()
             .name("texture ledger".into())
-            .spawn(move || work(heard))
+            .spawn(move || {
+                crate::cores::set_background_priority(true);
+                work(heard);
+            })
             .ok()
             .map(|_| teller)
     });

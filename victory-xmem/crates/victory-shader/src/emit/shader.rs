@@ -222,16 +222,23 @@ pub const RECORD_RANGE_HIGH: u32 = 20;
 /// What the host writes into the record of key `(first, second)` of a view
 /// of `len` bytes from title address `start` on, when
 /// [`records_carry_ranges`] is on: words 4 to 7 (at [`RECORD_RANGE_AT`]) and
-/// the bits it ors into word 3. The words are the range the program would
-/// find in the host's table for the record: the start's low 32 bits and the
-/// length, then the key itself, by which a program tells them from what a
-/// record left there before holds (a title that copied only words 0 to 3, a
-/// console buffer descriptor's four dwords). A function of the key and its
-/// view alone, so every whole copy of the record stays right.
+/// the bits it ors into word 3. Words 4 to 7 carry the pre-decoded mirror
+/// chunk (`0..RECORDS_CHUNKS`), 31-bit byte offset within that chunk, byte
+/// length, and ownership check bits (`first & !63` in word 6 upper bits,
+/// `second ^ RECORD_RANGE_MARK` in word 7), so shaders resolve every buffer
+/// view (including constant buffers) branch-free without 64-bit address math.
 pub fn record_range_words(first: u32, second: u32, start: u64, len: u32) -> ([u32; 4], u32) {
+    let lo = start as u32;
+    let hi = (start >> 32) as u32;
+    let t = lo.wrapping_sub(RECORDS_SPACE);
+    let borrow = u32::from(lo < RECORDS_SPACE);
+    let hi_adj = (hi & 0xFF).wrapping_sub(borrow);
+    let chunk = ((hi_adj << 1) | (t >> 31)).min(RECORDS_CHUNKS - 1);
+    let base = t & 0x7FFF_FFFF;
+    let check = first & !(RECORDS_CHUNKS - 1);
     (
-        [start as u32, len, first, second ^ RECORD_RANGE_MARK],
-        ((start >> 32) as u32 & 0xFF) << RECORD_RANGE_HIGH,
+        [base, len, chunk | check, second ^ RECORD_RANGE_MARK],
+        (hi & 0xFF) << RECORD_RANGE_HIGH,
     )
 }
 
@@ -265,12 +272,49 @@ pub fn records_carry_ranges() -> bool {
 
 #[cfg(test)]
 thread_local! {
-    /// For a test's thread alone: [`records`], [`records_carry_places`] and
-    /// [`records_carry_ranges`].
+    /// For a test's thread alone: [`records`], [`records_carry_places`],
+    /// [`records_carry_ranges`], [`records_copy`], [`records_vsharp`] and
+    /// [`records_tsharp`].
     pub(crate) static RECORDS_HERE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
     pub(crate) static CARRY_PLACES_HERE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
     pub(crate) static CARRY_RANGES_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    pub(crate) static RECORDS_COPY_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    pub(crate) static RECORDS_VSHARP_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    pub(crate) static RECORDS_TSHARP_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
+
+/// Number of reserved record slots at the end of the primary view heap:
+/// 64 SRV memory mirrors + 64 UAV memory mirrors + 1 range table + 1 places
+/// table + 1 self-referencing `HostHeap` `V#` (`RECORDS_SELF`).
+pub const RECORDS_RESERVED: u32 = 2 * RECORDS_CHUNKS + 3;
+
+/// Direct hardware `V#` slot layout appended above `2 * RECORD_TWINS` (`4M`)
+/// inside `HostHeap` when [`records_vsharp`] is enabled (total 6,553,600 slots
+/// = 200 MiB). `heap_copy` sits below a `VSHARP_NULL_GUARD`-slot zeroed tail at
+/// `VSHARP_NULL..VSHARP_TOTAL_SLOTS` so fixed-table `V#` handles with constant
+/// byte offsets `< VSHARP_NULL_GUARD * 32` (`128 KiB`) never need per-handle
+/// runtime `s_min_u32` clamping.
+pub const VSHARP_BASE: u32 = 2 * RECORD_TWINS;
+pub const VSHARP_UAV_SLOTS: u32 = 1 << 19;
+pub const VSHARP_ASIDE_SLOTS: u32 = 1 << 18;
+pub const VSHARP_NULL_GUARD: u32 = 4096;
+pub const VSHARP_HEAP_SLOTS: u32 = (3 << 19) - VSHARP_NULL_GUARD;
+pub const VSHARP_UAV_BASE: u32 = VSHARP_BASE;
+pub const VSHARP_ASIDE_BASE: u32 = VSHARP_UAV_BASE + VSHARP_UAV_SLOTS;
+pub const VSHARP_HEAP_BASE: u32 = VSHARP_ASIDE_BASE + VSHARP_ASIDE_SLOTS;
+pub const VSHARP_NULL: u32 = VSHARP_HEAP_BASE + VSHARP_HEAP_SLOTS;
+pub const VSHARP_TOTAL_SLOTS: u32 = VSHARP_NULL + VSHARP_NULL_GUARD;
+
+/// Parallel direct hardware `T#` (32-byte texture & typed-buffer descriptor)
+/// mirror appended directly above `VSHARP_TOTAL_SLOTS` inside `HostHeap` when
+/// [`records_tsharp`] is enabled (2,359,296 slots = 72 MiB; total `HostHeap`
+/// = 8,912,896 slots = 272 MiB). Every slot `s` in `VSHARP_BASE..VSHARP_TOTAL_SLOTS`
+/// has its live 32-byte `T#` at `s + TSHARP_DELTA`, sharing the same
+/// `VSHARP_NULL_GUARD`-slot null tail at `TSHARP_NULL..TSHARP_TOTAL_SLOTS`.
+pub const TSHARP_DELTA: u32 = VSHARP_TOTAL_SLOTS - VSHARP_BASE;
+pub const TSHARP_BASE: u32 = VSHARP_TOTAL_SLOTS;
+pub const TSHARP_NULL: u32 = VSHARP_NULL + TSHARP_DELTA;
+pub const TSHARP_TOTAL_SLOTS: u32 = TSHARP_NULL + VSHARP_NULL_GUARD;
 
 static RECORDS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static TWINS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -305,7 +349,51 @@ pub fn set_records_copy(on: bool) {
 
 /// Whether records are read through the copy row ([`set_records_copy`]).
 pub fn records_copy() -> bool {
+    #[cfg(test)]
+    if let Some(on) = RECORDS_COPY_HERE.get() {
+        return on;
+    }
     RECORDS_COPY.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+static RECORDS_VSHARP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Tells the translator that GPU-visible record slots live inside `HostHeap`
+/// (`VSHARP_BASE..VSHARP_TOTAL_SLOTS`) with direct hardware 16-byte raw buffer
+/// `V#` descriptors in `words[4..8]` and `HostHeap`'s own redzone `V#` bound at
+/// `records() + 2 * RECORDS_CHUNKS + 2`.
+pub fn set_records_vsharp(on: bool) {
+    RECORDS_VSHARP.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether raw/CBV buffer records resolve directly through `HostHeap` hardware
+/// `V#` descriptors ([`set_records_vsharp`]).
+pub fn records_vsharp() -> bool {
+    #[cfg(test)]
+    if let Some(on) = RECORDS_VSHARP_HERE.get() {
+        return on;
+    }
+    RECORDS_VSHARP.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+static RECORDS_TSHARP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Tells the translator that texture & typed-buffer records mirror their live
+/// 32-byte hardware `T#` descriptors at `+TSHARP_DELTA` inside `HostHeap`
+/// (`TSHARP_BASE..TSHARP_TOTAL_SLOTS`), eliminating the `RECORDS_SELF ->
+/// heap_copy.word3 -> HostHeap[slot]` SMEM pointer chase.
+pub fn set_records_tsharp(on: bool) {
+    RECORDS_TSHARP.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether texture & typed-buffer records resolve directly through `HostHeap`
+/// hardware `T#` descriptors ([`set_records_tsharp`]).
+pub fn records_tsharp() -> bool {
+    #[cfg(test)]
+    if let Some(on) = RECORDS_TSHARP_HERE.get() {
+        return on;
+    }
+    RECORDS_TSHARP.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// [`RootType::Other`] user words the host fills with the console address
@@ -455,6 +543,9 @@ pub(crate) struct Shader {
     /// Shared memory declared by the title's header, in dwords, before lowering
     /// appends internal exchange/counter dwords (`VICTORY_LDS_BOUNDS`).
     pub title_lds_dwords: u32,
+    /// Dedicated unread scratch dword right after `title_lds_dwords` used as a
+    /// branch-free sink for out-of-bounds `ds_write_*` stores (`VICTORY_LDS_BOUNDS`).
+    pub lds_sink: Option<u32>,
     lds: Option<V>,
     main: V,
     pub entry: usize,
@@ -511,6 +602,7 @@ impl Shader {
             wave_size: None,
             lds_dwords: 0,
             title_lds_dwords: 0,
+            lds_sink: None,
             lds: None,
             main,
             entry,
@@ -873,6 +965,7 @@ impl Shader {
         // validator compares the flags with what the code uses).
         let passes = super::shader_opt() & super::bitcode::opt::MODULE;
         if passes != 0 {
+            self.m.threads = self.threads;
             self.m.optimise(passes);
             let used = self.m.usage();
             for (flag, used) in [

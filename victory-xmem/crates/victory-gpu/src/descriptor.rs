@@ -190,6 +190,11 @@ const SYNC_EARLY: std::time::Duration = std::time::Duration::from_millis(4);
 static SYNC_ROUNDS: (std::sync::Mutex<(u64, u64)>, std::sync::Condvar) =
     (std::sync::Mutex::new((0, 0)), std::sync::Condvar::new());
 
+/// Lock-free mirror of `SYNC_ROUNDS.0.1` (`rounds done`) for the short
+/// bounded spin in [`SyncedHeaps::drop`].
+#[cfg(windows)]
+static SYNC_DONE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// A round of the heaps' records ([`crate::records::round`]), asked for; done
 /// when it is dropped.
 #[cfg(windows)]
@@ -208,12 +213,16 @@ pub(crate) fn begin_sync_heaps() -> SyncedHeaps {
                 struct Over;
                 impl Drop for Over {
                     fn drop(&mut self) {
-                        SYNC_ROUNDS.0.lock().unwrap_or_else(|e| e.into_inner()).1 += 1;
+                        let mut r = SYNC_ROUNDS.0.lock().unwrap_or_else(|e| e.into_inner());
+                        r.1 += 1;
+                        SYNC_DONE.store(r.1, std::sync::atomic::Ordering::Release);
+                        drop(r);
                         SYNC_ROUNDS.1.notify_all();
                     }
                 }
                 // Between the rounds asked for, while submissions come.
                 let mut last = crate::clock::Instant::now();
+                let mut last_audit_frame = 0u64;
                 loop {
                     let mut r = rounds();
                     let mut asked = r.0 != r.1;
@@ -235,16 +244,37 @@ pub(crate) fn begin_sync_heaps() -> SyncedHeaps {
                         }
                     }
                     drop(r);
-                    let _over = asked.then(|| {
-                        last = crate::clock::Instant::now();
-                        Over
-                    });
-                    let _round = crate::timeline::span(if asked {
-                        "the heaps' records, for a submission"
-                    } else {
-                        "the heaps' records, early"
-                    });
-                    let _ = std::panic::catch_unwind(|| crate::records::round(asked));
+                    {
+                        let _over = asked.then(|| {
+                            last = crate::clock::Instant::now();
+                            Over
+                        });
+                        let _round = crate::timeline::span(if asked {
+                            "the heaps' records, for a submission"
+                        } else {
+                            "the heaps' records, early"
+                        });
+                        let _ = std::panic::catch_unwind(crate::records::round_dirty);
+                    }
+                    // `_over` has already woken the submitting lane; run the
+                    // periodic audit + canonical slot reclaim off the critical
+                    // path at most once every 4 frames (or every frame if the
+                    // canonical table is nearing capacity) so `victory-heap-sync`
+                    // stays immediately ready for incoming submissions.
+                    if asked {
+                        let cur_frame = crate::frame::current();
+                        let idle = {
+                            let r = rounds();
+                            r.0 == r.1
+                        };
+                        let delta = cur_frame.saturating_sub(last_audit_frame);
+                        if (delta >= 1 && crate::records::crowded()) || (delta >= 4 && idle) || delta >= 8 {
+                            last_audit_frame = cur_frame;
+                            let _audit =
+                                crate::timeline::span("the heaps' records, audit & reclaim");
+                            let _ = std::panic::catch_unwind(crate::records::audit_and_reclaim);
+                        }
+                    }
                 }
             });
         if let Err(e) = made {
@@ -339,6 +369,18 @@ pub(crate) fn in_shader_heap(at: usize, len: usize) -> bool {
 impl Drop for SyncedHeaps {
     fn drop(&mut self) {
         let mine = self.0;
+        if SYNC_DONE.load(std::sync::atomic::Ordering::Acquire) >= mine {
+            return;
+        }
+        let spin = crate::clock::Instant::now();
+        while SYNC_DONE.load(std::sync::atomic::Ordering::Acquire) < mine
+            && spin.elapsed() < std::time::Duration::from_micros(100)
+        {
+            std::hint::spin_loop();
+        }
+        if SYNC_DONE.load(std::sync::atomic::Ordering::Acquire) >= mine {
+            return;
+        }
         let mut rounds = SYNC_ROUNDS.0.lock().unwrap_or_else(|e| e.into_inner());
         while rounds.1 < mine {
             rounds = SYNC_ROUNDS
@@ -1881,14 +1923,16 @@ mod tests {
             const { std::cell::Cell::new(None) };
     }
 
-    /// With `VICTORY_RECORD_RANGES` a buffer view's record carries the range a
-    /// program finds for it in the host's table, and its key, where the places
-    /// of the key were; a whole copy keeps them. Constant buffer views (named
-    /// whole) and records made with it off carry the places as before.
+    /// With `VICTORY_RECORD_RANGES` every buffer view's record (including
+    /// constant buffer views) carries its pre-decoded mirror chunk/base/len and
+    /// key check in words 4..7; a whole copy keeps them. Records made with it
+    /// off carry the places as before.
     #[cfg(windows)]
     #[test]
     fn buffer_records_carry_their_range_when_asked() {
-        use victory_shader::emit::{RECORD_RANGE_HIGH, RECORD_RANGE_MARK, record_place_offsets};
+        use victory_shader::emit::{
+            RECORD_RANGE_HIGH, record_place_offsets, record_range_words,
+        };
         let null = std::ptr::null();
         let slots = [0u64; 3 * 4];
         let at = |k: u64| slots.as_ptr() as u64 + 32 * k;
@@ -1915,18 +1959,13 @@ mod tests {
         CARRY_RANGES_HERE.set(None);
         let w = words(at(0));
         assert_eq!(view(at(0)), Some(View::Placed(false, resource, desc)));
-        assert_eq!(
-            w[4..],
-            [start as u32, 0x100, w[1], w[2] ^ RECORD_RANGE_MARK],
-            "{w:x?}"
-        );
-        assert_eq!(w[3] >> RECORD_RANGE_HIGH & 0xFF, (start >> 32) as u32);
+        let (expected_tail, expected_high) = record_range_words(w[1], w[2], start, 0x100);
+        assert_eq!(w[4..], expected_tail, "{w:x?}");
+        assert_eq!(w[3] >> RECORD_RANGE_HIGH & 0xFF, expected_high >> RECORD_RANGE_HIGH);
         let c = words(at(1));
-        assert_eq!(
-            c[4..6],
-            record_place_offsets(c[1], c[2]),
-            "a constant buffer view"
-        );
+        let (cbv_tail, cbv_high) = record_range_words(c[1], c[2], (1u64 << 32) | 0x1000, 256);
+        assert_eq!(c[4..], cbv_tail, "a constant buffer view carries its pre-decoded range");
+        assert_eq!(c[3] >> RECORD_RANGE_HIGH & 0xFF, cbv_high >> RECORD_RANGE_HIGH);
         let o = words(at(2));
         assert_eq!(o[..3], w[..3]);
         assert_eq!(

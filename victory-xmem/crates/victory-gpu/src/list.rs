@@ -1094,7 +1094,10 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
         }
         if use_precise_buf && let Some(precise) = list.list.precise() {
             use windows::Win32::Graphics::Direct3D12::*;
-            let need_indirect = buf_needs_pfp || (buf_after_states & 0x200) != 0;
+            // Indirect arguments are clamped by our compute shader (covered by
+            // `ALL_SHADING` / `SHADER_RESOURCE`, followed by `waits::CLAMPED`
+            // `PFP_SYNC_ME`), so only `INDEX_BUFFER` (`0x2`) or `COMMON` (`0`)
+            // needs front-end `INDEX_INPUT` synchronization here.
             let need_index = buf_needs_pfp || (buf_after_states & 0x2) != 0;
             let mut sync_after =
                 D3D12_BARRIER_SYNC_ALL_SHADING.0 | D3D12_BARRIER_SYNC_COPY.0;
@@ -1104,10 +1107,6 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
                 | D3D12_BARRIER_ACCESS_COPY_DEST.0
                 | D3D12_BARRIER_ACCESS_VERTEX_BUFFER.0
                 | D3D12_BARRIER_ACCESS_CONSTANT_BUFFER.0;
-            if need_indirect {
-                sync_after |= D3D12_BARRIER_SYNC_EXECUTE_INDIRECT.0;
-                access_after |= D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT.0;
-            }
             if need_index {
                 sync_after |= D3D12_BARRIER_SYNC_INDEX_INPUT.0;
                 access_after |= D3D12_BARRIER_ACCESS_INDEX_BUFFER.0;
@@ -1286,7 +1285,11 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
             list.note_op(|| format!("copy resource {src:?} to {dst:?}"));
             // SAFETY: an open list and live textures.
             unsafe { list.list.CopyResource(to, from) };
-            list.ran(crate::waits::COPIES);
+            if crate::resource::texture_may_be_renderable(dst) {
+                list.ran(crate::waits::COPIES);
+            } else {
+                list.ran_buf_copy();
+            }
             // As for a region copy: every level.
             twin_copies(list, dst, None);
             #[cfg(feature = "diagnostics")]
@@ -1515,7 +1518,11 @@ extern "system" fn copy_texture_region(
                 host_box,
             )
         };
-        list.ran(crate::waits::COPIES);
+        if crate::resource::texture_may_be_renderable(dst.resource) {
+            list.ran(crate::waits::COPIES);
+        } else {
+            list.ran_buf_copy();
+        }
         // The views placed over the destination have textures of their own:
         // they take the level too (`VICTORY_PLACED_COPIED`; else nothing).
         twin_copies(list, dst.resource, Some(dst.footprint.offset as u32));
@@ -1622,7 +1629,7 @@ fn read_back(
             host_box,
         )
     };
-    list.ran(crate::waits::COPIES);
+    list.ran_buf_copy();
     list.defer_read_back(buffer, data, [row as usize, rows as usize, pitch as usize]);
     Ok(())
 }
@@ -2750,7 +2757,11 @@ pub(crate) fn groups_asked(this: This, count: u32, asked: crate::waits::Asked) {
                 asked.finals(),
             );
         }
-        if precise.is_some() && asked.stages() == 0 {
+        if precise.is_some()
+            && asked.stages() == 0
+            && !asked.copy_before()
+            && !asked.clear_uav_before()
+        {
             return;
         }
         #[cfg(feature = "diagnostics")]
@@ -2758,12 +2769,19 @@ pub(crate) fn groups_asked(this: This, count: u32, asked: crate::waits::Asked) {
         match precise {
             Some(precise) => {
                 let after = asked.after_stages();
-                let (ran, dirty) = list.since_wait_for(after);
+                let has_non_shader_after =
+                    asked.copy_after() || asked.rb_after() || asked.index_after();
+                let track_after = if has_non_shader_after || after == 0 {
+                    crate::waits::SHADERS
+                } else {
+                    after
+                };
+                let (ran, dirty) = list.since_wait_for(track_after);
                 let buf_only = !asked.has_non_buffer();
                 let eff_dirty = if buf_only {
                     dirty
                 } else {
-                    dirty | list.since_tex_wait_for(after)
+                    dirty | list.since_tex_wait_for(track_after)
                 };
                 let ask_all = asked.stages();
                 let ask_war = asked.war();
@@ -2771,13 +2789,22 @@ pub(crate) fn groups_asked(this: This, count: u32, asked: crate::waits::Asked) {
                 let need_mem = ask_writes & eff_dirty;
                 let need_war = ask_war & ran;
                 let flush_rb = asked.rb_before() && list.rb_dirty();
+                let need_copy_mem = asked.copy_before_write();
+                let need_copy_war = asked.copy_before() && !need_copy_mem;
+                let need_clear_uav = asked.clear_uav_before();
                 with_state(this, |_, state| {
                     state.group_synced(ask_all, need_mem, asked.finals())
                 });
-                if need_mem == 0 && !flush_rb && need_war == 0 {
+                if need_mem == 0
+                    && !flush_rb
+                    && !need_copy_mem
+                    && !need_clear_uav
+                    && need_war == 0
+                    && !need_copy_war
+                {
                     // Nothing in the requested stages ran (for WAR) or left dirty UAV/RB caches (for RAW).
                     crate::waits::count_opt(crate::waits::OPT_SKIPPED);
-                } else if need_mem == 0 && !flush_rb {
+                } else if need_mem == 0 && !flush_rb && !need_copy_mem && !need_clear_uav {
                     // Pure WAR (or no prior UAV/RB writes in the requested stages):
                     // execution-only barrier without L0/L1/L2 flush or invalidation.
                     // Keep `dirty` intact for any subsequent RAW barrier.
@@ -2791,7 +2818,9 @@ pub(crate) fn groups_asked(this: This, count: u32, asked: crate::waits::Asked) {
                             &crate::waits::after_war_barrier(need_war, after, asked),
                         )
                     };
-                    list.waited_exec_for(need_war, after);
+                    if after != 0 {
+                        list.waited_exec_for(need_war, after);
+                    }
                 } else {
                     let stages = need_mem | need_war;
                     crate::waits::count_opt(if stages != ask_all {
@@ -2812,11 +2841,15 @@ pub(crate) fn groups_asked(this: This, count: u32, asked: crate::waits::Asked) {
                     if buf_only && !flush_rb && !asked.rb_after() {
                         crate::waits::count_opt(crate::waits::OPT_BUF_RAW);
                         unsafe { crate::waits::record_buffer_or_global(precise, &barrier) };
-                        list.waited_buf_mem_for(stages, after);
+                        if after != 0 {
+                            list.waited_buf_mem_for(stages, after);
+                        }
                     } else {
                         unsafe { crate::waits::record(precise, &barrier) };
-                        list.waited_mem_for(stages, after);
-                        if flush_rb {
+                        if after != 0 {
+                            list.waited_mem_for(stages, after);
+                        }
+                        if flush_rb && asked.rt_before() && asked.ds_before() {
                             list.waited_rb();
                         }
                     }

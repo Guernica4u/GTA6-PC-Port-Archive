@@ -1,5 +1,5 @@
 {
- "updated": "2026-12-08T17:28:17.090Z",
+ "updated": "2026-12-08T19:28:45.116Z",
  "pick": {
   "id": "vise",
   "day": "2026-12-08",
@@ -7,7 +7,7 @@
    "vise"
   ]
  },
- "testers": 25,
+ "testers": 31,
  "mods": [
   {
    "id": "protagonist-swap-mod",
@@ -31,7 +31,7 @@
     "fullName": "Sweet-Victory/protagonist-swap-mod",
     "description": "Play as a side character in place of Lucia or Jason. One drop-in file for the official Darner and CNF, with an F5 menu.",
     "lead": "Play the game with any story character in place of Lucia or Jason: their own face, body, hair and outfits, with the protagonist's moves, phone, missions and cutscenes unchanged.",
-    "stars": 55,
+    "stars": 57,
     "forks": 1,
     "pushedAt": "2026-12-07T20:21:46Z",
     "createdAt": "2026-12-06T00:49:18Z",
@@ -140,7 +140,7 @@
     "fullName": "sov87/hdr-larp",
     "description": "fixes hdr for larp and associated forks",
     "lead": "A ReShade 6.8+ add-on (larp-hdr.addon64) that unlocks and fixes native HDR10 / scRGB rendering for larp and larp-based forks (including larp-dilih and other D3D12 forks).",
-    "stars": 7,
+    "stars": 8,
     "forks": 0,
     "pushedAt": "2026-12-08T00:23:04Z",
     "createdAt": "2026-12-07T02:28:04Z",
@@ -173,8 +173,8 @@
     "fullName": "zro-zro-zro-zro/Ignition",
     "description": "Unofficial Windows launcher for larp (the VIctory fork). Fan project, not affiliated with Rockstar Games.",
     "lead": "A launcher for [larp][larp] and [Darner][darner], which run the Xbox Series build of GTA VI on Windows.",
-    "stars": 24,
-    "forks": 1,
+    "stars": 26,
+    "forks": 2,
     "pushedAt": "2026-12-08T14:59:36Z",
     "createdAt": "2026-12-06T03:01:55Z",
     "licence": "MIT",
@@ -216,8 +216,8 @@
     {
      "build": "minixs",
      "name": "MiniXS",
-     "yes": 3,
-     "n": 3
+     "yes": 4,
+     "n": 4
     }
    ],
    "endorsePoints": 5,
@@ -225,9 +225,9 @@
     "fullName": "Androtim/MiniXS-Launcher",
     "description": "MiniXS Launcher (formerly MiniVI-Launcher): desktop GUI launcher for MiniXS — one-click updates, GPU/VRAM-aware presets, Agility SDK & upscaler setup, Lab Runs, and sanitized log exports.",
     "lead": "A lightweight, beginner-friendly Windows desktop launcher for Androtim/MiniXS built with Tauri v2, Rust, and React/TypeScript.",
-    "stars": 8,
+    "stars": 9,
     "forks": 3,
-    "pushedAt": "2026-12-08T16:06:23Z",
+    "pushedAt": "2026-12-08T19:27:26Z",
     "createdAt": "2026-12-01T11:38:02Z",
     "licence": "GPL-3.0",
     "language": "Rust",
@@ -256,8 +256,8 @@
     {
      "build": "cnf",
      "name": "LarpCity",
-     "yes": 5,
-     "n": 6,
+     "yes": 6,
+     "n": 7,
      "dev": true
     },
     {
@@ -300,8 +300,8 @@
     "fullName": "ACDevkit/Kerosene",
     "description": "GTA VI Mod Menu / Trainer for VIctory, foxhound & darner",
     "lead": "A story-mode menu for GTA VI (Xbox Series build 1.0.2.1) running under VIctory, foxhound, darner, larp (listed as CNF, including forks of it such as GIMZZY's build and larp-amd) or Ocean Drive, built on the ViceHook SDK. Offline only.",
-    "stars": 177,
-    "forks": 18,
+    "stars": 183,
+    "forks": 19,
     "pushedAt": "2026-12-07T23:18:10Z",
     "createdAt": "2026-12-03T21:40:03Z",
     "licence": "MIT",
@@ -333,19 +333,19 @@
    "also": [],
    "listedAt": "2026-12-08T12:39:36.382Z",
    "createdAt": "2026-12-08T12:34:29.779Z",
-   "likes": 11,
+   "likes": 14,
    "works": [
     {
      "build": "cnf",
      "name": "LarpCity",
-     "yes": 5,
-     "n": 5
+     "yes": 6,
+     "n": 6
     },
     {
      "build": "darner",
      "name": "Darner",
-     "yes": 3,
-     "n": 3
+     "yes": 4,
+     "n": 4
     },
     {
      "build": "fatality",
@@ -383,9 +383,9 @@
     "fullName": "isaac-btw/AmericasLauncher",
     "description": "A modern Windows launcher that automatically sets up, updates, builds, and launches Xbox Series X|S (GDK) compatibility layers on Windows — with live port progress tracking built in.",
     "lead": "☕ BUY ME A COFFEE You can buy me a coffee to support and develop Americas Launcher. Remember, the Launcher is free and will always remain free!",
-    "stars": 2563,
-    "forks": 203,
-    "pushedAt": "2026-12-08T17:16:17Z",
+    "stars": 2594,
+    "forks": 205,
+    "pushedAt": "2026-12-08T19:24:29Z",
     "createdAt": "2026-11-25T11:02:41Z",
     "licence": "GPL-3.0",
     "language": "C#",
@@ -436,7 +436,7 @@
     "lead": "An in-game character editor for GTA VI. Press F5 and reshape the character you play: body sliders with the game's own names, size, bounce, clothes fit, or the whole look of another adult of the game.",
     "stars": 2,
     "forks": 0,
-    "pushedAt": "2026-12-08T16:57:28Z",
+    "pushedAt": "2026-12-08T18:18:21Z",
     "createdAt": "2026-12-08T05:02:25Z",
     "licence": "GPL-3.0",
     "language": "C++",
@@ -451,8 +451,8 @@
     "homepage": null,
     "archived": false,
     "release": {
-     "tag": "v0.22.1",
-     "at": "2026-12-08T16:57:29Z"
+     "tag": "v0.22.2",
+     "at": "2026-12-08T18:18:21Z"
     }
    },
    "trending": 0,
@@ -469,11 +469,17 @@
    ],
    "listedAt": "2026-12-08T12:30:05.604Z",
    "createdAt": "2026-12-08T12:23:42.041Z",
-   "likes": 6,
+   "likes": 7,
    "works": [
     {
      "build": "cnf",
      "name": "LarpCity",
+     "yes": 4,
+     "n": 4
+    },
+    {
+     "build": "darner",
+     "name": "Darner",
      "yes": 1,
      "n": 1
     },
@@ -507,7 +513,7 @@
     "fullName": "joeplenty/menyoo-dx12",
     "description": "DirectX 12 overlay, trainer, and co-op mod menu for Windows — 4K UI, vehicle mods, 6-DOF spooner, Plugin SDK, and P2P multiplayer.",
     "lead": "A DirectX 12 trainer, overlay, and co-op mod menu for Windows.",
-    "stars": 151,
+    "stars": 158,
     "forks": 21,
     "pushedAt": "2026-12-08T16:55:12Z",
     "createdAt": "2026-11-28T00:22:47Z",
@@ -540,7 +546,7 @@
    "also": [],
    "listedAt": "2026-12-08T12:18:16.915Z",
    "createdAt": "2026-12-08T12:18:16.915Z",
-   "likes": 14,
+   "likes": 15,
    "works": [
     {
      "build": "cnf",
@@ -578,9 +584,9 @@
     "fullName": "letilav0/VISE",
     "description": "VI Script Extender: open C/C++ (.asi) and Luau modding framework for GTA VI",
     "lead": "VISE (VI Script Extender) is an open-source mod loader, scripting framework (hot-reloadable Luau + C++ .asi/.so), and built-in trainer menu (vise-menu.asi) for offline single-player GTA VI (1.0.2.1).",
-    "stars": 85,
-    "forks": 9,
-    "pushedAt": "2026-12-08T16:55:44Z",
+    "stars": 90,
+    "forks": 10,
+    "pushedAt": "2026-12-08T18:24:10Z",
     "createdAt": "2026-12-03T22:36:32Z",
     "licence": "MIT",
     "language": "C++",
@@ -604,10 +610,48 @@
    "stale": false
   }
  ],
- "waiting": [],
+ "waiting": [
+  {
+   "id": "vicemon",
+   "name": "ViceMon",
+   "repo": "PEVsufferer/ViceMon",
+   "category": "other",
+   "also": [],
+   "listedAt": null,
+   "createdAt": "2026-12-08T18:38:37.946Z",
+   "likes": 0,
+   "works": [],
+   "endorsePoints": 0,
+   "gh": {
+    "fullName": "PEVsufferer/ViceMon",
+    "description": "Lightweight DirectX 12 frame-pacing overlay and launcher with FrameView CSV export",
+    "lead": "A lightweight DirectX 12 frame-pacing overlay (ViceMon.asi) and desktop launcher (ViceMonLauncher.exe) for benchmarking PC games and exporting FrameView-compatible telemetry.",
+    "stars": 3,
+    "forks": 0,
+    "pushedAt": "2026-12-08T18:23:24Z",
+    "createdAt": "2026-12-08T17:42:59Z",
+    "licence": "GPL-3.0",
+    "language": "C++",
+    "topics": [
+     "benchmark",
+     "cpp",
+     "directx12",
+     "frametime",
+     "frameview",
+     "overlay"
+    ],
+    "homepage": null,
+    "archived": false,
+    "release": {
+     "tag": "v1.0.0",
+     "at": "2026-12-08T18:09:12Z"
+    }
+   }
+  }
+ ],
  "history": {
   "protagonist-swap-mod": {
-   "2026-12-08": 55
+   "2026-12-08": 57
   },
   "manual-6": {
    "2026-12-08": 12
@@ -616,28 +660,28 @@
    "2026-12-08": 7
   },
   "hdr-larp": {
-   "2026-12-08": 7
-  },
-  "ignition": {
-   "2026-12-08": 24
-  },
-  "minixs-launcher": {
    "2026-12-08": 8
   },
+  "ignition": {
+   "2026-12-08": 26
+  },
+  "minixs-launcher": {
+   "2026-12-08": 9
+  },
   "kerosene": {
-   "2026-12-08": 177
+   "2026-12-08": 183
   },
   "americaslauncher": {
-   "2026-12-08": 2563
+   "2026-12-08": 2594
   },
   "modmee-character-editor": {
    "2026-12-08": 2
   },
   "menyoo-dx12": {
-   "2026-12-08": 151
+   "2026-12-08": 158
   },
   "vise": {
-   "2026-12-08": 85
+   "2026-12-08": 90
   }
  }
 }
