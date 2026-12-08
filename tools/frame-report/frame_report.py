@@ -51,6 +51,14 @@ def timestamp(text):
         raise ValueError(f"invalid timestamp {text!r}") from exc
 
 
+def log_encoding(path):
+    """UTF-16 for a log that starts with its byte order mark, as Windows PowerShell writes it; else UTF-8."""
+    with path.open("rb") as src:
+        mark = src.read(2)
+    # Both codecs drop the mark, which would otherwise precede the first timestamp.
+    return "utf-16" if mark in (b"\xff\xfe", b"\xfe\xff") else "utf-8-sig"
+
+
 def windows(lines, start=None, end=None):
     row = None
     for lineno, raw in enumerate(lines, 1):
@@ -146,20 +154,22 @@ if __name__ == "__main__":
         start, end = timestamp(args.start), timestamp(args.end)
         if start >= end:
             parser.error("start must be earlier than end")
-        with args.log.open(encoding="utf-8", errors="replace") as src:
+        with args.log.open(encoding=log_encoding(args.log), errors="replace") as src:
             rows = list(windows(src, start, end))
     except (ValueError, OSError) as exc:
         parser.error(str(exc))
     if not rows:
         parser.error("No complete windows in this UTC range")
     result = summarize(rows)
-    if any(args.output.with_suffix(ext).exists() for ext in (".csv", ".json")):
+    csv_path = args.output.parent / (args.output.name + ".csv")
+    json_path = args.output.parent / (args.output.name + ".json")
+    if csv_path.exists() or json_path.exists():
         parser.error("Choose a new output name")
-    with args.output.with_suffix(".csv").open("x", newline="", encoding="utf-8") as dest:
+    with csv_path.open("x", newline="", encoding="utf-8") as dest:
         writer = csv.DictWriter(dest, fieldnames=list(dict.fromkeys(k for r in rows for k in r)))
         writer.writeheader()
         writer.writerows(rows)
     out = json.dumps(result, indent=2)
-    with args.output.with_suffix(".json").open("x", encoding="utf-8") as dest:
+    with json_path.open("x", encoding="utf-8") as dest:
         dest.write(out + "\n")
     print(out)
