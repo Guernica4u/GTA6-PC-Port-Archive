@@ -6665,15 +6665,20 @@ impl Host {
                     }
                 }
                 let mut hand_back = relay_hand_back(&back);
-                stage.next("landing: copies in the card's memory");
-                self.relay_card_back(&plans, fetch, &mut || {
-                    if crate::land::on() {
-                        let _looking = crate::timeline::span("landing: looking through copies, beside the fetch");
-                        hand_back.look(crate::land::stat::SCAN_BESIDE);
-                    }
-                });
-                stage.next("landing: copies in the PC's memory");
-                hand_back.merge();
+                {
+                    // The submit probe's `copy back` span (`VICTORY_SUBMIT_PROBE`):
+                    // what the card's flights wrote brought back into title memory.
+                    let _copy_back = crate::diag::probe(crate::diag::Op::CopyBack);
+                    stage.next("landing: copies in the card's memory");
+                    self.relay_card_back(&plans, fetch, &mut || {
+                        if crate::land::on() {
+                            let _looking = crate::timeline::span("landing: looking through copies, beside the fetch");
+                            hand_back.look(crate::land::stat::SCAN_BESIDE);
+                        }
+                    });
+                    stage.next("landing: copies in the PC's memory");
+                    hand_back.merge();
+                }
                 stage.next("landing: ranges done with");
                 let finishing = std::time::Instant::now();
                 // Only now, and flight by flight: a range another flight
@@ -7207,6 +7212,10 @@ impl Host {
         if !late() {
             return;
         }
+        // The submit probe's `wait for the card` span (`VICTORY_SUBMIT_PROBE`):
+        // settling the flights in the air, the GPU wait of a hitch. A switch
+        // check otherwise.
+        let _probe = crate::diag::probe(crate::diag::Op::Wait);
         // With the send stage: what was handed to it goes to the queue
         // first. Whoever settles goes on to the queue itself, or observes
         // what everything before it did (that thread takes neither the
@@ -7292,6 +7301,9 @@ impl Host {
                     ));
                 }
                 submitting(3, flights);
+                // The submit probe's `copy back` span (`VICTORY_SUBMIT_PROBE`):
+                // what the flights wrote brought back into title memory.
+                let _copy_back = crate::diag::probe(crate::diag::Op::CopyBack);
                 let copying = std::time::Instant::now();
                 let mut seen = std::collections::HashSet::new();
                 let mut back: Vec<Declared> = Vec::new();
@@ -7509,6 +7521,10 @@ impl Host {
     /// ([`joins`]): those go to the queue in calls of their own, one after the
     /// other, as they would have.
     fn submit<'a>(&'a self, runs: &[&HostList], parts: &[(usize, bool)], late: bool) -> Option<(std::sync::MutexGuard<'a, u64>, Sent)> {
+        // The submit probe's span (`VICTORY_SUBMIT_PROBE`): preparation, waits
+        // and the sending of the lists, from here to the return. A switch check
+        // otherwise.
+        let _probe = crate::diag::probe(if late { crate::diag::Op::SubmitAhead } else { crate::diag::Op::Submit });
         // Any submission carrying a one-shot linear RT capture (e.g. phone photo
         // or selfie) lands synchronously so CPU encoders reading 2 frames later
         // never race ahead of GPU completion.

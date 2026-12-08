@@ -903,6 +903,15 @@ pub(crate) fn drawn() -> u64 {
     DRAWN.load(Ordering::Relaxed)
 }
 
+/// Mesh dispatch commands the title recorded, since the start (for the route
+/// gate CSV: whether a frame met any).
+static MESH_DISPATCHES: AtomicU64 = AtomicU64::new(0);
+
+/// The title's mesh dispatch commands so far.
+pub(crate) fn mesh_dispatches() -> u64 {
+    MESH_DISPATCHES.load(Ordering::Relaxed)
+}
+
 /// The draws traced since the last present (diagnostics builds, with
 /// debug logging for this module): logged when the frame comes out black.
 #[cfg(feature = "diagnostics")]
@@ -5633,6 +5642,11 @@ impl State {
     /// Runs a mesh dispatch of `x` groups on the host (the title's mesh
     /// programs are one-dimensional).
     pub(crate) fn dispatch_mesh(&mut self, list: &HostList, x: u32) {
+        // Counted only for the route gate CSV (`VICTORY_ROUTE_GATE_FILE`): a
+        // switch check, no atomic, when that is off.
+        if crate::diag::counting_mesh() {
+            MESH_DISPATCHES.fetch_add(1, Ordering::Relaxed);
+        }
         self.window = None;
         #[cfg(feature = "diagnostics")]
         let skipped = crate::pipeline::is_skipped(self.pipeline as This);
