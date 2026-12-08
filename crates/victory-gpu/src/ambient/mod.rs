@@ -628,8 +628,72 @@ fn shade() -> [f32; 2] {
     [live::strength(), crate::live::AMBIENT_RADIUS.get().max(0.01)]
 }
 
+/// `VICTORY_AMBIENT_NIGHT=1[,<floor>]` (unset/0: off, shaders compiled unchanged).
+/// The gate lives in its own `cells` float4 ([`NIGHT_AT`]) and is a slew-limited
+/// night detector over the slow mean's luma: `1` at or under `gate_hi - width`,
+/// `0` at or over `gate_hi` (default `0.04,0.028`). It only drives opt-in
+/// consumers (the display composer's night-gated shadow toe), so enabling it
+/// never changes the stand-in's own light.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Night {
+    floor: f32,
+    gate_hi: f32,
+    gate_width: f32,
+}
+
+fn night_from(set: &str, gate: Option<&str>) -> Option<Night> {
+    let mut parts = set.split(',').map(str::trim);
+    if !matches!(parts.next(), Some("1" | "on")) {
+        return None;
+    }
+    let num = |v: Option<&str>| v.and_then(|v| v.parse::<f32>().ok()).filter(|v| v.is_finite());
+    let floor = num(parts.next()).unwrap_or(0.02).clamp(0.0, 0.025);
+    let mut g = gate.unwrap_or("").split(',').map(str::trim);
+    let gate_hi = num(g.next()).filter(|v| *v > 0.0).unwrap_or(0.04);
+    let gate_width = num(g.next()).filter(|v| *v > 0.0).unwrap_or(0.028).min(gate_hi);
+    Some(Night { floor, gate_hi, gate_width })
+}
+
+fn night() -> Option<Night> {
+    static SET: OnceLock<Option<Night>> = OnceLock::new();
+    *SET.get_or_init(|| {
+        let n = night_from(
+            &std::env::var("VICTORY_AMBIENT_NIGHT").unwrap_or_default(),
+            std::env::var("VICTORY_AMBIENT_NIGHT_GATE").ok().as_deref(),
+        );
+        if let Some(n) = n {
+            tracing::info!(?n, "ambient stand-in night gate enabled (VICTORY_AMBIENT_NIGHT=1)");
+        }
+        n
+    })
+}
+
+/// Preprocessor defines for the night gate (`AMBIENT_NIGHT 0`: compiled out).
+fn night_defines(night: Option<Night>) -> String {
+    match night {
+        None => "#define AMBIENT_NIGHT 0\n".to_owned(),
+        Some(n) => format!(
+            "#define AMBIENT_NIGHT 1\n\
+             #define NIGHT_FLOOR {:.6}\n\
+             #define NIGHT_GATE_HI {:.6}\n\
+             #define NIGHT_GATE_WIDTH {:.6}\n\
+             #define NIGHT_SLEW_S 1.75\n",
+            n.floor, n.gate_hi, n.gate_width
+        ),
+    }
+}
+
+/// Slow-mean luma (`cells[CELLS]`) below which the night gate reads as 1, and
+/// the width of the transition above it (for documentation and tests).
+#[cfg_attr(not(test), allow(dead_code))]
+fn night_gate_bounds(night: Night) -> (f32, f32) {
+    (night.gate_hi, night.gate_width)
+}
+
 const CELLS: u64 = 64 * 36;
-const CELL_BYTES: u64 = (2 * CELLS + 1) * 16;
+/// The night gate's float4, after the cells' places (`VICTORY_AMBIENT_NIGHT`).
+pub(crate) const NIGHT_AT: u64 = 2 * CELLS + 1;
+const CELL_BYTES: u64 = (NIGHT_AT + 1) * 16;
 const POINT_BYTES: u64 = 160 * 90 * 48;
 pub const POINTS_GROUPS: [u32; 3] = [160u32.div_ceil(8), 90u32.div_ceil(8), 1];
 pub const SKY_BYTES: u64 = (160 * 90 * 3 + 8) * 16;
@@ -713,6 +777,7 @@ fn ambient_filter() -> u32 {
 fn pipelines_from<const N: usize>(
     device: &ID3D12Device,
     source: &str,
+    defines: &str,
     parts: [(&str, windows::core::PCSTR); N],
 ) -> windows::core::Result<(ID3D12RootSignature, [ID3D12PipelineState; N])> {
     let filter = ambient_filter();
@@ -720,7 +785,7 @@ fn pipelines_from<const N: usize>(
     let mut made = Vec::with_capacity(N);
     for (part, entry) in parts {
         let code = crate::host::compile(
-            &format!("#define {part}\n#define AMBIENT_FILTER {filter}\n{source}"),
+            &format!("#define {part}\n#define AMBIENT_FILTER {filter}\n{defines}{source}"),
             entry,
             s!("cs_5_1"),
         )?;
@@ -746,7 +811,8 @@ fn pipelines<const N: usize>(
     device: &ID3D12Device,
     parts: [(&str, windows::core::PCSTR); N],
 ) -> windows::core::Result<(ID3D12RootSignature, [ID3D12PipelineState; N])> {
-    pipelines_from(device, SOURCE, parts)
+    let night = night_defines(night());
+    pipelines_from(device, SOURCE, &night, parts)
 }
 
 /// Offline frame replayer reflection pipelines (`RS`).
@@ -851,7 +917,7 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
             laser,
             particle,
         ],
-    ) = pipelines_from(device, SOURCE_EXT, [
+    ) = pipelines_from(device, SOURCE_EXT, "", [
         ("PLACE_EXT", s!("place_ext")),
         ("GATHER_EXT", s!("gather_ext")),
         ("RAISE_EXT", s!("raise_ext")),
@@ -909,8 +975,9 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
     })
 }
 
+static PASS: OnceLock<Option<Pass>> = OnceLock::new();
+
 fn pass() -> Option<&'static Pass> {
-    static PASS: OnceLock<Option<Pass>> = OnceLock::new();
     PASS.get_or_init(|| {
         let host = host()?;
         make(&host.device, |bytes| host.uav_buffer(bytes))
@@ -918,6 +985,18 @@ fn pass() -> Option<&'static Pass> {
             .ok()
     })
     .as_ref()
+}
+
+/// GPU address of the night gate's float4 (`x`: the gate in `0..=1`) for the
+/// display composer, or `None` while the stand-in is off or has no passes yet
+/// (the composer then binds a zeroed buffer, so the gate reads as `0`).
+pub(crate) fn night_gate_va() -> Option<u64> {
+    if night().is_none() || !on() {
+        return None;
+    }
+    let pass = PASS.get()?.as_ref()?;
+    // SAFETY: a live buffer of ours (the passes are never dropped).
+    Some(unsafe { pass.cells.GetGPUVirtualAddress() } + NIGHT_AT * 16)
 }
 
 pub(crate) fn probe_buffers() -> Option<(ID3D12Resource, ID3D12Resource)> {
@@ -1814,6 +1893,46 @@ mod tests {
         assert_eq!((f32::from_bits(old[4]), f32::from_bits(old[5])), (0.15, 0.1846));
         assert_eq!(old[11], 0);
         assert_eq!(f32::from_bits(old[13]), 0.0);
+    }
+
+    #[test]
+    fn night_setting_parses_defaults_and_clamps() {
+        assert_eq!(night_from("", None), None);
+        assert_eq!(night_from("0", None), None);
+        let d = night_from("1", None).unwrap();
+        assert_eq!((d.floor, d.gate_hi, d.gate_width), (0.02, 0.04, 0.028));
+        assert_eq!(night_gate_bounds(d), (0.04, 0.028));
+        let n = night_from("1,0.5", Some("0.20,0.16")).unwrap();
+        assert_eq!((n.floor, n.gate_hi, n.gate_width), (0.025, 0.20, 0.16));
+        // A narrower gate than its own threshold, and non-numeric parts, fall back.
+        let clamped = night_from("1,nan", Some("bad")).unwrap();
+        assert_eq!((clamped.floor, clamped.gate_hi, clamped.gate_width), (0.02, 0.04, 0.028));
+    }
+
+    #[test]
+    fn the_night_slot_is_inside_the_cells_and_past_every_writer() {
+        assert_eq!(CELL_BYTES, (NIGHT_AT + 1) * 16);
+        assert_eq!(NIGHT_AT, 2 * CELLS + 1);
+    }
+
+    #[test]
+    fn night_off_compiles_byte_for_byte_identical_and_night_on_compiles() {
+        for fb in [0u32, 1] {
+            for (part, entry) in [("KEEP", s!("mean")), ("PLACE", s!("place")), ("RAISE", s!("raise"))] {
+                let head = format!("#define {part}\n#define AMBIENT_FILTER {fb}\n");
+                let a = crate::host::compile(&format!("{head}{SOURCE}"), entry, s!("cs_5_1")).unwrap();
+                let b = crate::host::compile(
+                    &format!("{head}{}{SOURCE}", night_defines(None)),
+                    entry,
+                    s!("cs_5_1"),
+                )
+                .unwrap();
+                assert_eq!(a, b, "{part} fb={fb}");
+                let on = night_defines(night_from("1", None));
+                crate::host::compile(&format!("{head}{on}{SOURCE}"), entry, s!("cs_5_1"))
+                    .unwrap_or_else(|e| panic!("{part} night on fb={fb}: {e}"));
+            }
+        }
     }
 
     #[test]

@@ -10,6 +10,13 @@
 //! and converts the title's SDR interface plane to PQ when
 //! [`crate::hdr::hdr_active`] presents HDR10. Ported from
 //! gamingwithhomie/larp `dfb445b` (`crates/larp-gpu/src/planes.rs`) (GPL-3.0-or-later).
+//!
+//! Optional scene tone, applied to the 3D picture before the interface goes
+//! over (so the UI stays untouched): `VICTORY_SHARPEN`
+//! (`0.0..=1.0`, dark-attenuated 5-tap CAS) and `VICTORY_SHADOW_LIFT`
+//! (`0.0..=1.0`, night-gated shadow toe reading the ambient stand-in's gate,
+//! which [`crate::ambient::night_gate_va`] exposes under
+//! `VICTORY_AMBIENT_NIGHT=1`). Ported from lobomfz/VIctory-xmem #679.
 
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
@@ -29,14 +36,21 @@ pub(crate) enum Mode {
 }
 
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=3, b0), DescriptorTable(SRV(t0, numDescriptors=2), visibility=SHADER_VISIBILITY_PIXEL), StaticSampler(s0, filter=FILTER_MIN_MAG_MIP_LINEAR, addressU=TEXTURE_ADDRESS_CLAMP, addressV=TEXTURE_ADDRESS_CLAMP)"
+#define RS "RootConstants(num32BitConstants=6, b0), DescriptorTable(SRV(t0, numDescriptors=2), visibility=SHADER_VISIBILITY_PIXEL), SRV(t2, visibility=SHADER_VISIBILITY_PIXEL), StaticSampler(s0, filter=FILTER_MIN_MAG_MIP_LINEAR, addressU=TEXTURE_ADDRESS_CLAMP, addressV=TEXTURE_ADDRESS_CLAMP)"
 Texture2D<float4> scene : register(t0);
 Texture2D<float4> over : register(t1);
+// The ambient stand-in's night gate (ambient.rs NIGHT_AT, x), or a zeroed buffer.
+StructuredBuffer<float4> night : register(t2);
 SamplerState smooth_ : register(s0);
 cbuffer Params : register(b0) {
     float exposure_mul;
     float paper_white_nits;
     uint flags;
+    // Scene-only tone (never the interface plane): 5-tap CAS strength and the
+    // night-gated shadow toe; both 0 unless the matching VICTORY_ variable is set.
+    float sharpen;
+    float shadow_lift;
+    uint tone;
 }
 struct V { float4 at : SV_Position; float2 uv : TEXCOORD0; };
 [RootSignature(RS)]
@@ -63,15 +77,45 @@ float3 linear_to_pq(float3 nits) {
     float3 p = pow(y, 0.1593017578125);
     return pow((0.8359375 + 18.8515625 * p) / (1.0 + 18.6875 * p), 78.84375);
 }
+/// The live exposure offset, applied to a scene colour as the pass presents it
+/// (flags & 1: the scene is PQ (HDR10), so the exposure acts in linear light).
+float3 applied(float3 rgb) {
+    if ((flags & 1u) != 0u) {
+        if (exposure_mul != 1.0) return linear_to_pq(pq_to_linear(rgb) * exposure_mul);
+    } else if (exposure_mul != 1.0) {
+        return pow(saturate(pow(max(rgb, 0.0), 2.2) * exposure_mul), 1.0 / 2.2);
+    }
+    return rgb;
+}
 [RootSignature(RS)]
 float4 ps(V v) : SV_Target {
     float4 s = scene.SampleLevel(smooth_, v.uv, 0);
-    float3 c = s.rgb;
-    // flags & 1: the scene is PQ (HDR10); the exposure is applied in linear light.
-    if ((flags & 1u) != 0u) {
-        if (exposure_mul != 1.0) c = linear_to_pq(pq_to_linear(c) * exposure_mul);
-    } else if (exposure_mul != 1.0) {
-        c = pow(saturate(pow(max(c, 0.0), 2.2) * exposure_mul), 1.0 / 2.2);
+    float3 c = applied(s.rgb);
+    // Scene tone, before the interface goes over: UI-safe, as `scene` holds no
+    // interface pixels (the interface is `over`). Both are opt-in and 0 by default.
+    if (tone != 0u && sharpen > 0.0) {
+        uint sw, sh;
+        scene.GetDimensions(sw, sh);
+        if (sw > 1 && sh > 1) {
+            float2 px = float2(1.0 / sw, 1.0 / sh);
+            float3 n = applied(scene.SampleLevel(smooth_, v.uv + float2(0.0, -px.y), 0).rgb);
+            float3 so = applied(scene.SampleLevel(smooth_, v.uv + float2(0.0, px.y), 0).rgb);
+            float3 e = applied(scene.SampleLevel(smooth_, v.uv + float2(px.x, 0.0), 0).rgb);
+            float3 w = applied(scene.SampleLevel(smooth_, v.uv + float2(-px.x, 0.0), 0).rgb);
+            float3 mn = min(c, min(min(n, so), min(e, w)));
+            float3 mx = max(c, max(max(n, so), max(e, w)));
+            float3 amp = sqrt(saturate(min(mn, 1.0 - mx) / max(mx, 1e-4)));
+            float3 weight = amp * (-sharpen * 0.2);
+            // Attenuate in deep shadows to avoid sharpening grain in dark areas.
+            weight *= smoothstep(0.03, 0.12, dot(c, float3(0.2126, 0.7152, 0.0722)));
+            c = saturate((c + (n + so + e + w) * weight) / (1.0 + 4.0 * weight));
+        }
+    }
+    if (tone != 0u && shadow_lift > 0.0) {
+        // After CAS, before the interface: pure black stays 0, highlights stay intact.
+        float lift = shadow_lift * saturate(night[0].x);
+        float l = dot(c, float3(0.2126, 0.7152, 0.0722));
+        if (lift > 0.0 && l > 1e-5) c = saturate(c * (1.0 + lift * exp(-l / 0.14)));
     }
     // flags & 4: no interface plane (exposure adjustment of the picture alone).
     if ((flags & 4u) != 0u) return float4(c, 1);
@@ -95,6 +139,58 @@ pub(crate) fn exposure_active() -> bool {
     crate::live::EXPOSURE.get().abs() > 1e-4
 }
 
+/// Parses a `0.0..=1.0` display tone strength (default `0.0` when unset,
+/// non-positive, or invalid).
+fn parse_strength(val: &str) -> f32 {
+    val.trim()
+        .parse::<f32>()
+        .ok()
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .map_or(0.0, |v| v.clamp(0.0, 1.0))
+}
+
+/// Optional 5-tap dark-attenuated Contrast Adaptive Sharpening on the 3D scene
+/// plane only (`VICTORY_SHARPEN=0.0..=1.0`, default `0.0`). Never touches the
+/// native UI overlay plane.
+fn sharpen() -> f32 {
+    static SHARP: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *SHARP.get_or_init(|| {
+        let s = parse_strength(&std::env::var("VICTORY_SHARPEN").unwrap_or_default());
+        if s > 0.0 {
+            tracing::info!(sharpen = s, "scene CAS sharpening active in display composer (VICTORY_SHARPEN)");
+        }
+        s
+    })
+}
+
+/// Night-gated shadow toe on the scene plane (`VICTORY_SHADOW_LIFT=0.0..=1.0`,
+/// default `0.0`): `gain = 1 + lift * night_gate * exp(-l / 0.14)`, after CAS.
+/// The gate comes from the ambient stand-in (`VICTORY_AMBIENT_NIGHT=1`); with
+/// it off the toe is a no-op, so a missing gate never brightens by itself.
+fn shadow_lift() -> f32 {
+    static LIFT: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *LIFT.get_or_init(|| {
+        let v = parse_strength(&std::env::var("VICTORY_SHADOW_LIFT").unwrap_or_default());
+        if v > 0.0 {
+            tracing::info!(lift = v, "night-gated shadow toe active in display composer (VICTORY_SHADOW_LIFT)");
+        }
+        v
+    })
+}
+
+/// A zeroed buffer the night gate's root view points at when the stand-in is
+/// inactive (or its passes are not made yet), so the composer never binds a
+/// null root descriptor and the gate reads as `0`.
+fn zero_va(host: &Host) -> windows::core::Result<u64> {
+    static ZERO: std::sync::OnceLock<Option<ID3D12Resource>> = std::sync::OnceLock::new();
+    let buffer = ZERO
+        .get_or_init(|| host.uav_buffer(256))
+        .as_ref()
+        .ok_or_else(windows::core::Error::empty)?;
+    // SAFETY: a live buffer of ours.
+    Ok(unsafe { buffer.GetGPUVirtualAddress() })
+}
+
 
 /// Whether a second presented plane is composed over the first
 /// (`VICTORY_PLANES`; on by default, `0` turns it off). It acts only when
@@ -110,6 +206,8 @@ pub(crate) struct Composer {
     pso: ID3D12PipelineState,
     views: Vec<ID3D12DescriptorHeap>,
     step: u32,
+    /// Zeroed night gate for when the ambient stand-in has none.
+    zero: u64,
 }
 // SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for Composer {}
@@ -184,6 +282,7 @@ impl Composer {
                 views: Vec::new(),
                 step: device
                     .GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV),
+                zero: zero_va(host)?,
             })
         }
     }
@@ -225,10 +324,16 @@ impl Composer {
         } else if hdr {
             flags |= 2;
         }
+        // Scene tone (CAS, night-gated shadow toe) runs only when a separate
+        // interface plane is composed over the scene: UI-safe by construction.
+        let tone = u32::from(mode == Mode::Compose);
         let constants = [
             crate::live::EXPOSURE.get().exp2().to_bits(),
             crate::hdr::paper_white().to_bits(),
             flags,
+            sharpen().to_bits(),
+            shadow_lift().to_bits(),
+            tone,
         ];
         // SAFETY: an open list; the views are made in slots no frame in flight
         // reads; live textures.
@@ -262,6 +367,7 @@ impl Composer {
             list.SetPipelineState(&self.pso);
             list.SetGraphicsRoot32BitConstants(0, constants.len() as u32, constants.as_ptr().cast(), 0);
             list.SetGraphicsRootDescriptorTable(1, gpu);
+            list.SetGraphicsRootShaderResourceView(2, crate::ambient::night_gate_va().unwrap_or(self.zero));
             list.IASetPrimitiveTopology(
                 windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
             );
@@ -418,5 +524,28 @@ mod tests {
             }
             eprintln!("D3D12 display-plane readback RGBA: {pixels:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tone_tests {
+    use super::*;
+
+    #[test]
+    fn strength_setting_parses_defaults_and_clamps() {
+        assert_eq!(parse_strength(""), 0.0);
+        assert_eq!(parse_strength("0"), 0.0);
+        assert_eq!(parse_strength("-0.5"), 0.0);
+        assert_eq!(parse_strength("NaN"), 0.0);
+        assert_eq!(parse_strength("inf"), 0.0);
+        assert_eq!(parse_strength("0.35"), 0.35);
+        assert_eq!(parse_strength(" 0.6 "), 0.6);
+        assert_eq!(parse_strength("2.5"), 1.0);
+    }
+
+    #[test]
+    fn composer_shaders_compile_with_the_scene_tone() {
+        compile(s!("vs"), s!("vs_5_1")).unwrap();
+        compile(s!("ps"), s!("ps_5_1")).unwrap();
     }
 }

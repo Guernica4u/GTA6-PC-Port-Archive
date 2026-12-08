@@ -21,6 +21,12 @@ pub(super) const SOURCE: &str = r#"
 // and where its median is.
 #define TALLY 64
 #define BINS 32
+// The night gate's float4, after the cells' places (`VICTORY_AMBIENT_NIGHT`):
+// x the gate in 0..=1, y its raw target, z the slow mean's luma, w 1 once written.
+#define NIGHT_AT (2 * CELLS + 1)
+#ifndef AMBIENT_NIGHT
+#define AMBIENT_NIGHT 0
+#endif
 #define TITLE_AT 192
 // Where in `stats` the scale of the cells as they are now to the slow mean
 // is (`mean`, `gather`), plus the interior-only scale (`INT_SCALE_AT`).
@@ -91,6 +97,23 @@ float sky_lit_of(float t) {
 float sky_lit() {
     return sky_lit_of(title_light());
 }
+
+#if AMBIENT_NIGHT
+// Night gate (0 by day so every consumer's output stays as it was).
+float night_gate() {
+    return saturate(cells[NIGHT_AT].x);
+}
+// Slew-limited follow (full swing in NIGHT_SLEW_S) of how dark the slow mean is.
+// `NIGHT_AT` is zeroed at creation and no other pass writes it.
+void night_update() {
+    float l_env = dot(cells[CELLS].rgb, LUMA);
+    float raw = saturate((NIGHT_GATE_HI - l_env) / NIGHT_GATE_WIDTH);
+    float g = saturate(cells[NIGHT_AT].x);
+    float step_s = saturate(dt / NIGHT_SLEW_S);
+    g = saturate(g + clamp(raw - g, -step_s, step_s));
+    cells[NIGHT_AT] = float4(g, raw, l_env, 1.0);
+}
+#endif
 
 #ifndef AMBIENT_FILTER
 #define AMBIENT_FILTER 2
@@ -354,6 +377,9 @@ void mean(uint3 gtid : SV_GroupThreadID) {
     float age = was.a > 0.0 && !jumped ? was.a + dt : 0.001;
     float3 slow = was.a > 0.0 ? lerp(was.rgb, now, jumped ? 1.0 : share) : now;
     cells[CELLS] = float4(slow, age);
+#if AMBIENT_NIGHT
+    night_update();
+#endif
     float gscale = robust ? min(1.0, max(dot(slow, LUMA), 1e-9) / a) : 1.0;
     if (in_room) gscale = max(gscale, 0.35);
     stats.Store(SCALE_AT, asuint(gscale));
