@@ -4181,6 +4181,64 @@ mod facts_tests {
         assert!(stored(&m, no).iter().all(|v| *v != Stored::K(1)));
     }
 
+    /// A pair learned again in a block below the one that learned it lasts
+    /// until the walk leaves the first: not when it leaves the second, and
+    /// not into the blocks beside the first.
+    #[test]
+    fn a_pair_learned_again_below_lasts_as_long_as_the_first() {
+        let (m, (blocks, t)) = same(|k| {
+            let entry = k.m.new_block();
+            let (p, s) = (k.m.new_block(), k.m.new_block());
+            let (yes, no) = (k.m.new_block(), k.m.new_block());
+            let (again, not_again, after) = (k.m.new_block(), k.m.new_block(), k.m.new_block());
+            let join = k.m.new_block();
+            let (a, b, x, t) = (
+                k.bit(entry, 0),
+                k.bit(entry, 1),
+                k.bit(entry, 2),
+                k.bit(entry, 3),
+            );
+            // a ? t : (t & b): t, where a or b holds, and only the pair says
+            // so (a | b itself is just a bit known to hold).
+            let a_or_b_then_t = |k: &mut Kit, blk: usize| {
+                let tb = k.m.bin(blk, Bin::And, b, t);
+                let s = k.m.select(blk, a, t, tb);
+                k.store(blk, s);
+            };
+            let ab = k.m.bin(entry, Bin::Or, a, b);
+            // Beside `p`: nothing is known of a or b.
+            k.m.terminate(entry, Term::CondBr(x, p, s));
+            // a | b: the pair, learned below `yes`.
+            k.m.terminate(p, Term::CondBr(ab, yes, no));
+            // a ? true : b is that pair again; no fold takes it, so the
+            // branch on it learns the pair a second time.
+            let one = k.m.bool(true);
+            let again_ab = k.m.select(yes, a, one, b);
+            a_or_b_then_t(k, yes);
+            k.m.terminate(yes, Term::CondBr(again_ab, again, not_again));
+            a_or_b_then_t(k, again);
+            k.m.terminate(again, Term::Br(after));
+            k.m.terminate(not_again, Term::Br(after));
+            // Below `yes` but not below `again`: the walk has left `again`.
+            a_or_b_then_t(k, after);
+            k.m.terminate(after, Term::Br(join));
+            k.m.terminate(no, Term::Br(join));
+            // Below `p` and beside `yes`: also reached where neither holds.
+            a_or_b_then_t(k, join);
+            k.m.terminate(join, Term::Ret);
+            a_or_b_then_t(k, s);
+            k.m.terminate(s, Term::Ret);
+            ([yes, again, after, join, s], t)
+        });
+        let [yes, again, after, join, s] = blocks;
+        for blk in [yes, again, after] {
+            assert_eq!(stored(&m, blk), vec![Stored::V(t)], "block {blk}");
+        }
+        for blk in [join, s] {
+            assert_ne!(stored(&m, blk), vec![Stored::V(t)], "block {blk}");
+        }
+    }
+
     /// A select of bits with a constant side is an and or an or of its
     /// condition (or its opposite) and its other side.
     #[test]
