@@ -727,7 +727,16 @@ impl Module {
         // (A power that overflows, or might with rounding, is no bound.)
         let held = |b: f32| (b < 126.0).then_some(b);
         match &self.insts[i as usize].op {
-            Op::Cast(Cast::UiToFp | Cast::SiToFp, _) => Some(32.0),
+            Op::Cast(Cast::UiToFp, x) => {
+                let ub = self.u32_upper_bound(*x, 4);
+                let exp = if ub == 0 {
+                    0.0
+                } else {
+                    (32 - ub.leading_zeros()) as f32
+                };
+                Some(exp)
+            }
+            Op::Cast(Cast::SiToFp, _) => Some(31.0),
             Op::Cast(Cast::Bitcast, x) => match *x {
                 V::Inst(j) => match self.insts[j as usize].op {
                     Op::Cast(Cast::Bitcast, y) if self.type_of(y) == self.type_of(v) => of(y),
@@ -809,8 +818,7 @@ impl Module {
                     (21, [x]) => self.bounded_in(*x, depth, joins).is_some_and(|e| e <= 6.0),
                     (24, [x]) => self.bounded_in(*x, depth, joins).is_some() && self.exact_nonneg(*x, depth, joins),
                     (35, [a, b]) => {
-                        (self.exact_nonneg(*a, depth, joins) && self.bounded_in(*b, depth, joins).is_some())
-                            || (self.exact_nonneg(*b, depth, joins) && self.bounded_in(*a, depth, joins).is_some())
+                        self.exact_nonneg(*a, depth, joins) || self.exact_nonneg(*b, depth, joins)
                     }
                     (36, [a, b]) => self.exact_nonneg(*a, depth, joins) && self.exact_nonneg(*b, depth, joins),
                     (46, [a, b, c]) => {
@@ -2186,24 +2194,78 @@ impl Module {
             Op::Cmp(p, a, b) if p <= pred::TRUE => {
                 // Two float constants compare one way (`v_mul_legacy` asks
                 // whether its constant factor is zero).
-                let (V::Const(x), V::Const(y)) = (a, b) else {
-                    return None;
+                if let (V::Const(x), V::Const(y)) = (a, b)
+                    && let (Const::Float(x), Const::Float(y)) =
+                        (&self.consts[x as usize].1, &self.consts[y as usize].1)
+                {
+                    let (x, y) = (f32::from_bits(*x), f32::from_bits(*y));
+                    let unordered = x.is_nan() || y.is_nan();
+                    // Bits 0-2 of a predicate: equal, greater, less; bit 3:
+                    // or unordered.
+                    let holds = if unordered {
+                        p & 8 != 0
+                    } else {
+                        (p & 1 != 0 && x == y) || (p & 2 != 0 && x > y) || (p & 4 != 0 && x < y)
+                    };
+                    return Some(self.bool(holds));
+                }
+                // One operand is a finite constant and the other is provably
+                // finite with a strict magnitude bound (e.g. `fptoui`/`fptosi`
+                // overflow checks `x > 4294967040.0` / `x > 2147483520.0`).
+                let swap_fp = |pred_v: u8| -> u8 {
+                    let eq = pred_v & 1;
+                    let gt = (pred_v & 2) << 1;
+                    let lt = (pred_v & 4) >> 1;
+                    (pred_v & 8) | eq | gt | lt
                 };
-                let (Const::Float(x), Const::Float(y)) =
-                    (&self.consts[x as usize].1, &self.consts[y as usize].1)
-                else {
-                    return None;
-                };
-                let (x, y) = (f32::from_bits(*x), f32::from_bits(*y));
-                let unordered = x.is_nan() || y.is_nan();
-                // Bits 0-2 of a predicate: equal, greater, less; bit 3:
-                // or unordered.
-                let holds = if unordered {
-                    p & 8 != 0
+                let (x, k, np) = if let Some(kb) = self.float_k(b).filter(|k| k.is_finite()) {
+                    (a, kb, p)
                 } else {
-                    (p & 1 != 0 && x == y) || (p & 2 != 0 && x > y) || (p & 4 != 0 && x < y)
+                    let ka = self.float_k(a).filter(|k| k.is_finite())?;
+                    (b, ka, swap_fp(p))
                 };
-                Some(self.bool(holds))
+                let exp = self.bounded_in(x, 12, true)?;
+                let bound = 2.0f32.powf(exp);
+                if k > 0.0 && bound < k {
+                    // Strictly `x < k` and `x` is finite (not NaN).
+                    let holds = match np {
+                        pred::OGT | pred::UGT | pred::OGE | pred::UGE | pred::OEQ | pred::UEQ => {
+                            Some(false)
+                        }
+                        pred::OLT | pred::ULT | pred::OLE | pred::ULE | pred::ONE | pred::UNE => {
+                            Some(true)
+                        }
+                        _ => None,
+                    };
+                    if let Some(h) = holds {
+                        return Some(self.bool(h));
+                    }
+                } else if k < 0.0 && bound < -k {
+                    // Strictly `x > k` and `x` is finite (not NaN).
+                    let holds = match np {
+                        pred::OLT | pred::ULT | pred::OLE | pred::ULE | pred::OEQ | pred::UEQ => {
+                            Some(false)
+                        }
+                        pred::OGT | pred::UGT | pred::OGE | pred::UGE | pred::ONE | pred::UNE => {
+                            Some(true)
+                        }
+                        _ => None,
+                    };
+                    if let Some(h) = holds {
+                        return Some(self.bool(h));
+                    }
+                } else if k == 0.0 && self.exact_nonneg(x, 12, true) {
+                    // `x >= 0.0` and `x` is finite (not NaN).
+                    let holds = match np {
+                        pred::OLT | pred::ULT => Some(false),
+                        pred::OGE | pred::UGE => Some(true),
+                        _ => None,
+                    };
+                    if let Some(h) = holds {
+                        return Some(self.bool(h));
+                    }
+                }
+                None
             }
             Op::Cmp(p, a, b) => {
                 if !(pred::EQ..=pred::SLE).contains(&p) {
@@ -2451,6 +2513,32 @@ impl Module {
                         }
                         None
                     }
+                    Cast::FpToUi => {
+                        // `fptoui(FMax(y, 0.0))` -> `fptoui(y)` when `y` is
+                        // provably finite and `>= 0.0` (`fptoui(-0.0) == 0`).
+                        if let V::Inst(xi) = x
+                            && let Op::Call(f, ref args) = self.insts[xi as usize].op
+                            && self.funcs[f as usize].name == "dx.op.binary.f32"
+                            && let [op_code, a, b] = args.as_slice()
+                            && self.int_k(*op_code) == Some((32, 35))
+                        {
+                            let inner = if self.float_k(*b) == Some(0.0) {
+                                Some(*a)
+                            } else if self.float_k(*a) == Some(0.0) {
+                                Some(*b)
+                            } else {
+                                None
+                            };
+                            if let Some(y) = inner
+                                && self.bounded_in(y, 12, true).is_some()
+                                && self.exact_nonneg(y, 12, true)
+                            {
+                                self.insts[i as usize].op = Op::Cast(Cast::FpToUi, y);
+                                *changed = true;
+                            }
+                        }
+                        None
+                    }
                     _ => None,
                 }
             }
@@ -2479,6 +2567,24 @@ impl Module {
                     }
                     if a == b && self.bounded(a, 4).is_some() {
                         return Some(a);
+                    }
+                    // Redundant clamp elimination: when `x` is provably finite
+                    // and strictly inside the clamp bound (`|x| < |k|`), the
+                    // clamp cannot change either the value or sign of `-0.0`.
+                    let one_const = if let Some(kb) = self.float_k(b).filter(|k| k.is_finite()) {
+                        Some((a, kb))
+                    } else {
+                        self.float_k(a).filter(|k| k.is_finite()).map(|ka| (b, ka))
+                    };
+                    if let Some((x, k)) = one_const
+                        && let Some(exp) = self.bounded_in(x, 12, true)
+                    {
+                        let bound = 2.0f32.powf(exp);
+                        if (code == 36 && k > 0.0 && bound < k)
+                            || (code == 35 && k < 0.0 && bound < -k)
+                        {
+                            return Some(x);
+                        }
                     }
                     let same_op = |v: V| -> Option<(V, V)> {
                         let V::Inst(vi) = v else { return None };
@@ -4014,6 +4120,24 @@ impl Module {
         if work.is_empty() {
             return false;
         }
+        // Count total `createHandleFromHeap` instructions in the function so
+        // SGPR-heavy pixel shaders (e.g. `PS_TiledLighting`, `PS_CompositeNMB`
+        // with 25-56 handles, running Wave64 on RDNA with half the VGPR pool)
+        // do not pin dozens of 4-8 SGPR descriptors in Block 0 across hundreds
+        // of blocks, which overflows RDNA's 106-SGPR budget into
+        // `v_writelane`/`v_readlane` VGPR spills.
+        let total_heap_handles = work.len();
+        let cap_handle_hoist = self.cap_heap_handle_hoist && total_heap_handles > 10;
+        let is_handle_call = |inst: &Inst, funcs: &[Func]| -> bool {
+            matches!(
+                &inst.op,
+                Op::Call(f, _)
+                    if matches!(
+                        funcs[*f as usize].name.as_str(),
+                        "dx.op.createHandleFromHeap" | "dx.op.annotateHandle"
+                    )
+            )
+        };
         while let Some(id) = work.pop() {
             for_each_operand(&self.insts[id as usize].op, |v| {
                 if let V::Inst(u) = v
@@ -4091,6 +4215,22 @@ impl Module {
                 }
             }
 
+            let mut handles_in_blk = vec![0usize; n];
+            if cap_handle_hoist {
+                for &b in &tree.order {
+                    handles_in_blk[b] = self.blocks[b]
+                        .body
+                        .iter()
+                        .filter(|&&id| {
+                            matches!(
+                                &self.insts[id as usize].op,
+                                Op::Call(f, _) if self.funcs[*f as usize].name == "dx.op.createHandleFromHeap"
+                            )
+                        })
+                        .count();
+                }
+            }
+
             let mut move_out = vec![false; self.insts.len()];
             let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
             let mut hoist_to: Vec<Vec<u32>> = vec![Vec::new(); n];
@@ -4109,6 +4249,19 @@ impl Module {
                     continue;
                 }
                 let rep = occs[0].1;
+                if cap_handle_hoist && is_handle_call(&self.insts[rep as usize], &self.funcs) {
+                    // Only hoist across immediate sibling branches (depth delta
+                    // <= 2) and never flood Block 0 / a single dominator past 6
+                    // long-lived heap handles.
+                    let max_delta = occs
+                        .iter()
+                        .map(|&(b, _)| depth[b].saturating_sub(depth[lca]))
+                        .max()
+                        .unwrap_or(0);
+                    if lca == 0 || max_delta > 2 || handles_in_blk[lca] >= 6 {
+                        continue;
+                    }
+                }
                 let mut ready = true;
                 for_each_operand(&self.insts[rep as usize].op, |v| {
                     if let V::Inst(op) = v {
@@ -4120,6 +4273,14 @@ impl Module {
                 });
                 if !ready {
                     continue;
+                }
+                if cap_handle_hoist
+                    && matches!(
+                        &self.insts[rep as usize].op,
+                        Op::Call(f, _) if self.funcs[*f as usize].name == "dx.op.createHandleFromHeap"
+                    )
+                {
+                    handles_in_blk[lca] += 1;
                 }
                 move_out[rep as usize] = true;
                 hoist_to[lca].push(rep);

@@ -2158,3 +2158,137 @@ fn waterfall_with_divergent_uniform_heap_handle_does_not_collapse() {
         "waterfall loop whose payload creates a non-uniform-indexed uniform heap handle must NOT collapse"
     );
 }
+
+#[test]
+fn bounded_fptoui_and_fptosi_wrappers_strip_clamps_while_unbounded_stays_guarded() {
+    let Kit { mut m, b, writes, .. } = kit();
+    let f32t = m.float();
+    let i32t = m.int(32);
+    let unary_ty = m.func_ty(f32t, vec![i32t, f32t]);
+    let unary = m.function("dx.op.unary.f32", unary_ty, Some(Attr::ReadNone), false);
+    let binary_ty = m.func_ty(f32t, vec![i32t, f32t, f32t]);
+    let binary = m.function("dx.op.binary.f32", binary_ty, Some(Attr::ReadNone), false);
+    let load_ty = m.func_ty(f32t, vec![i32t, i32t, i32t]);
+    let load_in = m.function("dx.op.loadInput.f32", load_ty, Some(Attr::ReadNone), false);
+
+    let (k4, k0, k7, k23, k35, k36) = (
+        m.i32(4),
+        m.i32(0),
+        m.i32(7),
+        m.i32(23),
+        m.i32(35),
+        m.i32(36),
+    );
+    let raw = m.call(b, load_in, vec![k4, k0, k0]);
+
+    // 1. Provably bounded [0, 255]: Saturate(raw) * 255.0 -> fptoui wrapper collapses completely.
+    let sat = m.call(b, unary, vec![k7, raw]);
+    let c255 = m.f32(255.0f32.to_bits());
+    let scaled = m.bin(b, Bin::Mul, sat, c255);
+    let f0 = m.f32(0.0f32.to_bits());
+    let fmax_u = m.f32(4_294_967_040.0f32.to_bits());
+    let t1 = m.call(b, binary, vec![k35, scaled, f0]);
+    let t2 = m.call(b, binary, vec![k36, t1, fmax_u]);
+    let over = m.cmp(b, pred::OGT, scaled, fmax_u);
+    let cvt = m.cast(b, Cast::FpToUi, t2, i32t);
+    let top_u = m.i32(u32::MAX);
+    let bounded_u = m.select(b, over, top_u, cvt);
+
+    // 2. Unbounded log2(raw): fptosi clamp and overflow select MUST remain intact.
+    let lg = m.call(b, unary, vec![k23, raw]);
+    let fmin_s = m.f32((-2_147_483_648.0f32).to_bits());
+    let fmax_s = m.f32(2_147_483_520.0f32.to_bits());
+    let u1 = m.call(b, binary, vec![k35, lg, fmin_s]);
+    let u2 = m.call(b, binary, vec![k36, u1, fmax_s]);
+    let uover = m.cmp(b, pred::OGT, lg, fmax_s);
+    let ucvt = m.cast(b, Cast::FpToSi, u2, i32t);
+    let top_s = m.i32(i32::MAX as u32);
+    let unbounded_s = m.select(b, uover, top_s, ucvt);
+
+    m.call(b, writes, vec![bounded_u, unbounded_s]);
+    m.terminate(b, Term::Ret);
+
+    m.optimise(ALL);
+
+    // Only the unbounded `log2` conversion should still have `fcmp ogt` and `select`.
+    let fcmp_count = m.blocks[b]
+        .body
+        .iter()
+        .filter(|&&id| matches!(m.insts[id as usize].op, Op::Cmp(pred::OGT, _, _)))
+        .count();
+    let sel_count = m.blocks[b]
+        .body
+        .iter()
+        .filter(|&&id| matches!(m.insts[id as usize].op, Op::Select(..)))
+        .count();
+    assert_eq!(fcmp_count, 1, "bounded fptoui overflow compare must fold, unbounded log2 must stay");
+    assert_eq!(sel_count, 1, "bounded fptoui overflow select must fold, unbounded log2 must stay");
+    // And the `fptoui` cast must take `scaled` directly (no `FMax(scaled, 0.0)` wrapper).
+    let fptoui_inst = m.blocks[b]
+        .body
+        .iter()
+        .find_map(|&id| match m.insts[id as usize].op {
+            Op::Cast(Cast::FpToUi, src) => Some(src),
+            _ => None,
+        })
+        .expect("fptoui instruction must remain");
+    assert_eq!(fptoui_inst, scaled, "fptoui should read bounded nonneg value directly");
+}
+
+#[test]
+fn cap_heap_handle_hoist_prevents_block0_flood_on_pixel_shaders() {
+    let build_module = |cap: bool| {
+        let Kit { mut m, b: entry, writes, .. } = kit();
+        m.cap_heap_handle_hoist = cap;
+        let i1t = m.int(1);
+        let i32t = m.int(32);
+        let (k0, k4, k218) = (m.i32(0), m.i32(4), m.i32(218));
+        let bfalse = m.bool(false);
+        let load_ty = m.func_ty(i32t, vec![i32t, i32t, i32t]);
+        let load_in = m.function("dx.op.loadInput.i32", load_ty, Some(Attr::ReadNone), false);
+        let heap_ty = m.func_ty(i32t, vec![i32t, i32t, i1t, i1t]);
+        let heap_fn = m.function("dx.op.createHandleFromHeap", heap_ty, Some(Attr::ReadNone), false);
+
+        let cond_v = m.call(entry, load_in, vec![k4, k0, k0]);
+        let cond = m.cmp(entry, pred::NE, cond_v, k0);
+        let then_b = m.new_block();
+        let else_b = m.new_block();
+        let join_b = m.new_block();
+        m.terminate(entry, Term::CondBr(cond, then_b, else_b));
+
+        // 12 constant heap handles duplicated in both branches (24 total > 10 threshold).
+        for idx in 1..=12u32 {
+            let k = m.i32(idx);
+            let ht = m.call(then_b, heap_fn, vec![k218, k, bfalse, bfalse]);
+            let he = m.call(else_b, heap_fn, vec![k218, k, bfalse, bfalse]);
+            m.call(then_b, writes, vec![ht, k]);
+            m.call(else_b, writes, vec![he, k]);
+        }
+        m.terminate(then_b, Term::Br(join_b));
+        m.terminate(else_b, Term::Br(join_b));
+        m.terminate(join_b, Term::Ret);
+
+        m.optimise(ALL);
+        m.blocks[entry]
+            .body
+            .iter()
+            .filter(|&&id| {
+                matches!(
+                    &m.insts[id as usize].op,
+                    Op::Call(f, _) if m.funcs[*f as usize].name == "dx.op.createHandleFromHeap"
+                )
+            })
+            .count()
+    };
+
+    let uncapped_entry_handles = build_module(false);
+    let capped_entry_handles = build_module(true);
+    assert_eq!(
+        uncapped_entry_handles, 12,
+        "uncapped compute shaders should keep hoisting shared handles to entry"
+    );
+    assert_eq!(
+        capped_entry_handles, 0,
+        "capped pixel shaders must not flood Block 0 when total_heap_handles > 10"
+    );
+}
