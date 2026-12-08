@@ -1,4 +1,4 @@
-﻿<#
+<#
 .SYNOPSIS
     Automated multi-location benchmark runner, coordinate bookmarker, and log summary parser.
 
@@ -13,12 +13,15 @@
 
       2. Automated benchmark mode (default):
          Launches the game uncapped (VICTORY_FRAME_INTERVAL_MS=0) with
-         VICTORY_BENCH=<Config> (defaults to %LOCALAPPDATA%\ReVIctory\bench_bookmarks.toml
-         if present, otherwise builtin:cruise). Auto-presses through menus, waits
-         for the post-load world intro, frees the player from vehicles/leaning,
-         locks time/weather, and for each saved spot measures BOTH idle AND a
-         67 mph noclip streaming cruise in one run — then exits cleanly and prints
-         a per-spot performance summary table from the log.
+         VICTORY_BENCH=<Config>; with no -Config it runs the street route
+         (scripts\bench\downtown_city.toml): the player is put down at street
+         level at the spot bookmarked in-game (x -661.28, y 477.10), measured
+         idle, then glided
+         traffic and buildings, not open water. Auto-presses through menus, waits
+         for the post-load world intro, locks time/weather, then exits cleanly and
+         prints a per-leg performance summary table from the log. A custom TOML
+         (-Config) wins; %LOCALAPPDATA%\ReVIctory\bench_bookmarks.toml is only
+         used when passed explicitly with -Config.
 
       3. Log-only analysis (-ParseLog <path>):
          Parses an existing play-*.log containing BENCH_SPOT_START / BENCH_SPOT_END
@@ -64,13 +67,17 @@ param(
     [switch]$RayTracing,
     [switch]$Safe,
     [switch]$Report,
-    [switch]$Unmute,
     [hashtable]$More = @{}
 )
 
 $ErrorActionPreference = 'Stop'
 $logsDir = Join-Path $env:LOCALAPPDATA 'ReVIctory\logs'
 $defaultBookmarks = Join-Path $env:LOCALAPPDATA 'ReVIctory\bench_bookmarks.toml'
+# The deterministic route this fork benchmarks with: a city block at the spot
+# bookmarked in-game (x -661.28, y 477.10), measured at street level and glided
+# 8 m over the roads, so the frame holds traffic and buildings instead of open
+# water.
+$defaultRoute = Join-Path $PSScriptRoot 'bench\downtown_city.toml'
 
 function Parse-BenchLog {
     param([string]$Path)
@@ -87,12 +94,6 @@ function Parse-BenchLog {
             $cur = [PSCustomObject]@{
                 Spot        = $Matches[1].Trim('"')
                 AvgFpsEnd   = $null
-                P1Low       = $null
-                P95Ms       = $null
-                P99Ms       = $null
-                MaxMs       = $null
-                Gt50        = $null
-                Gt100       = $null
                 DurationS   = $null
                 Frames      = $null
                 Fps         = [System.Collections.Generic.List[double]]::new()
@@ -111,12 +112,6 @@ function Parse-BenchLog {
             if ($line -match 'elapsed_s=([0-9.]+)') { $cur.DurationS = [double]$Matches[1] }
             if ($line -match 'frames=([0-9]+)') { $cur.Frames = [int]$Matches[1] }
             if ($line -match 'avg_fps=([0-9.]+)') { $cur.AvgFpsEnd = [double]$Matches[1] }
-            if ($line -match 'p1_low=([0-9.]+)') { $cur.P1Low = [double]$Matches[1] }
-            if ($line -match 'p95_ms=([0-9.]+)') { $cur.P95Ms = [double]$Matches[1] }
-            if ($line -match 'p99_ms=([0-9.]+)') { $cur.P99Ms = [double]$Matches[1] }
-            if ($line -match 'max_ms=([0-9.]+)') { $cur.MaxMs = [double]$Matches[1] }
-            if ($line -match 'gt50=([0-9]+)') { $cur.Gt50 = [int]$Matches[1] }
-            if ($line -match 'gt100=([0-9]+)') { $cur.Gt100 = [int]$Matches[1] }
             $spots.Add($cur)
             $cur = $null
             continue
@@ -157,14 +152,11 @@ function Parse-BenchLog {
             Spot        = $s.Spot
             Sec         = if ($null -ne $s.DurationS) { '{0:N1}' -f $s.DurationS } else { '-' }
             AvgFPS      = if ($null -ne $s.AvgFpsEnd) { '{0:N1}' -f $s.AvgFpsEnd } else { & $avg $s.Fps }
-            P1Low       = if ($null -ne $s.P1Low) { '{0:N1}' -f $s.P1Low } else { '-' }
             FrameMs     = & $avg $s.FrameMs
-            P95Ms       = if ($null -ne $s.P95Ms) { '{0:N1}' -f $s.P95Ms } else { '-' }
-            P99Ms       = if ($null -ne $s.P99Ms) { '{0:N1}' -f $s.P99Ms } else { '-' }
-            MaxMs       = if ($null -ne $s.MaxMs) { '{0:N1}' -f $s.MaxMs } else { '-' }
-            Gt50        = if ($null -ne $s.Gt50) { $s.Gt50 } else { '-' }
             PrepMs      = & $avg $s.PrepMs
             ThinStallMs = & $avg $s.ThinStallMs
+            WatchMs     = & $avg $s.WatchMs
+            RefreshMs   = & $avg $s.RefreshMs
             Draws       = if ($s.Draws.Count -gt 0) { '{0:N0}' -f (($s.Draws | Measure-Object -Average).Average) } else { '-' }
         }
     }
@@ -265,9 +257,6 @@ foreach ($k in $More.Keys) { $envOverrides[$k] = $More[$k] }
 if ($Recomp -and -not $envOverrides.ContainsKey('VICTORY_RECOMP')) {
     $envOverrides['VICTORY_RECOMP'] = $Recomp
 }
-if (-not $Unmute -and -not $Bookmark -and -not $envOverrides.ContainsKey('VICTORY_MUTE')) {
-    $envOverrides['VICTORY_MUTE'] = '1'
-}
 
 $beforeLogs = @(Get-ChildItem -Path $logsDir -Filter 'play-*.log' -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName })
 
@@ -277,13 +266,11 @@ if ($Bookmark) {
     Write-Host "Bookmarks append to: $defaultBookmarks" -ForegroundColor Green
 } else {
     if (-not $Config) {
-        if (Test-Path $defaultBookmarks) {
-            $Config = $defaultBookmarks
-            Write-Host "Using saved bookmarks (idle + noclip cruise per spot): $Config" -ForegroundColor Green
-        } else {
-            $Config = 'builtin:cruise'
-            Write-Host "No saved bookmarks at $defaultBookmarks; running builtin:cruise (use -Bookmark + F9 to save heavy spots)." -ForegroundColor Yellow
+        if (-not (Test-Path $defaultRoute)) {
+            throw "Missing city route: $defaultRoute"
         }
+        $Config = $defaultRoute
+        Write-Host "Running the street route (street level, 8 m over the roads at the bookmarked spot -661.28, 477.10): $Config" -ForegroundColor Green
     }
     $envOverrides['VICTORY_BENCH'] = $Config
     if (-not $envOverrides.ContainsKey('VICTORY_FRAME_INTERVAL_MS')) {
@@ -354,3 +341,5 @@ if (-not $Bookmark) {
         Parse-BenchLog -Path $after.FullName
     }
 }
+
+

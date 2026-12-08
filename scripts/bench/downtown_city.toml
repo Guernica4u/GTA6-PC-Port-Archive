@@ -1,0 +1,106 @@
+# Street route: a city block measured from street level, at the spot
+# bookmarked in-game (F9) on 2026-12-08 (x -661.28, y 477.10, z 3.30,
+# heading 145.1, on foot; ground there is z ~3). The player is teleported to
+# z 3.30 (no fall, no damage), then the idle frame and four low glides measure
+# the streets: 8 m above the ground (z_offset 8), so traffic and road surfaces
+# are what the frame is made of, not open water.
+#
+# Why this spot: the route exists to measure a performance-heavy scene, not an
+# arbitrary street. The user drove to this area in-game and bookmarked it (F9)
+# because it is one of the heavy-hitting places that must stay smooth; the
+# earlier route spot was the wrong location (Casanova Island) and was not the
+# scene the fork is tuned against. Benchmarks here are the ones that matter.
+#
+# Fixed 12:00, sunny. Run it once or twice first so the title's pipelines are
+# in the library, then measure.
+auto_enter_world = true
+world_settle_s = 20.0
+hour = 12
+minute = 0
+weather = 0
+
+[[step]]
+type = "wait_world"
+press_a = true
+timeout_s = 240.0
+settle_s = 20.0
+
+[[step]]
+type = "env"
+hour = 12
+minute = 0
+weather = 0
+
+[[step]]
+type = "teleport"
+name = "city_start"
+x = -661.28
+y = 477.10
+z = 3.30
+
+[[step]]
+type = "measure"
+name = "city_idle"
+settle_s = 3.0
+seconds = 12.0
+
+# East along the block, then back.
+[[step]]
+type = "glide"
+name = "city_east"
+x = -661.28
+y = 477.10
+z = 3.30
+to_x = -261.28
+to_y = 477.10
+to_z = 3.30
+z_offset = 8.0
+speed = 20.0
+settle_s = 0.5
+measure = true
+
+[[step]]
+type = "glide"
+name = "city_west"
+x = -261.28
+y = 477.10
+z = 3.30
+to_x = -661.28
+to_y = 477.10
+to_z = 3.30
+z_offset = 8.0
+speed = 20.0
+settle_s = 0.0
+measure = true
+
+# North along the block, then back.
+[[step]]
+type = "glide"
+name = "city_north"
+x = -661.28
+y = 477.10
+z = 3.30
+to_x = -661.28
+to_y = 777.10
+to_z = 3.30
+z_offset = 8.0
+speed = 20.0
+settle_s = 0.0
+measure = true
+
+[[step]]
+type = "glide"
+name = "city_south"
+x = -661.28
+y = 777.10
+z = 3.30
+to_x = -661.28
+to_y = 477.10
+to_z = 3.30
+z_offset = 8.0
+speed = 20.0
+settle_s = 0.0
+measure = true
+
+
+
