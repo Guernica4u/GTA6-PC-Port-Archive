@@ -30,8 +30,14 @@ def fake_runner(cmd: HostCommand) -> tuple[int, str]:
         return 0, "abc1234 feat: something (2026-12-07T10:00:00+00:00)\n"
     if argv[0] == "git" and "rev-parse" in argv:
         return 0, "main\n"
-    if argv[0] == "sh" and "journalctl" in argv[-1]:
-        return 0, "2026-12-07T10:00:01 kernel: amdgpu 0000:03:00.0: amdgpu: GPU reset begin!\n"
+    if argv[0] == "sh" and "journalctl" in argv[2]:
+        if "--since" in argv[2]:
+            assert argv[-1] == "2026-12-07 10:00:00"
+            return 0, "2026-12-07T10:00:01 kernel: amdgpu 0000:03:00.0: amdgpu: GPU reset begin!\n"
+        return 0, (
+            "2026-12-07T01:00:00 kernel: amdgpu: old GPU reset\n"
+            "2026-12-07T10:00:01 kernel: amdgpu 0000:03:00.0: amdgpu: GPU reset begin!\n"
+        )
     if argv[0] == "vulkaninfo":
         return 127, "vulkaninfo: not found"
     return 0, ""
@@ -62,6 +68,11 @@ class DiagnosticsTests(unittest.TestCase):
         ]
         hl = find_highlights(lines)
         self.assertEqual(len(hl), 3)
+
+    def test_drm_registration_is_not_a_crash(self) -> None:
+        benign = "kernel: amdgpu: [drm] Registered 4 planes with drm panic"
+        actual = "kernel: Kernel panic - not syncing: fatal exception"
+        self.assertEqual(find_highlights([benign, actual]), [actual])
 
     def test_collect_report_end_to_end(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -95,6 +106,9 @@ class DiagnosticsTests(unittest.TestCase):
             self.assertIn("GAME=~/games/dump", text)
             self.assertIn("Unhandled exception", text)
             self.assertIn("GPU reset", text)
+            self.assertIn("old GPU reset", text)
+            self.assertFalse(any("old GPU reset" in line for line in report.highlights))
+            self.assertTrue(any("GPU reset begin" in line for line in report.highlights))
             self.assertIn("(exit 127)", text)
             self.assertIn("gamescope -f", text)
             self.assertEqual(report.summary["Distribution"], "Bazzite 45")
@@ -112,6 +126,15 @@ class DiagnosticsTests(unittest.TestCase):
             query = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)
             self.assertIn(name, query["body"][0])
             self.assertIn("AMD Radeon RX 7900 XT", query["body"][0])
+
+    def test_no_play_log_does_not_attribute_old_kernel_errors(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            report = collect_report(
+                Path(tmp), runner=fake_runner, launcher_version="test",
+                in_flatpak=False, os_release_paths=[], home="", user="",
+            )
+            self.assertIn("old GPU reset", report.text)
+            self.assertFalse(any("GPU reset" in line for line in report.highlights))
 
     def test_issue_url_shrinks_to_fit(self) -> None:
         from victory_launcher.core.diagnostics import DiagnosticReport

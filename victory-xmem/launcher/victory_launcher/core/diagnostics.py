@@ -43,6 +43,11 @@ _HIGHLIGHT_RE = re.compile(
 )
 
 
+_DRM_PANIC_REGISTRATION_RE = re.compile(
+    r"\[drm\]\s+Registered \d+ planes? with drm panic\s*$", re.IGNORECASE
+)
+
+
 @dataclass
 class DiagnosticReport:
     """The finished report text plus a short summary for the issue form."""
@@ -85,7 +90,7 @@ def find_highlights(lines: Iterable[str], limit: int = MAX_HIGHLIGHTS) -> list[s
     out: list[str] = []
     for line in lines:
         clean = line.rstrip()
-        if not clean or not _HIGHLIGHT_RE.search(clean):
+        if not clean or _DRM_PANIC_REGISTRATION_RE.search(clean) or not _HIGHLIGHT_RE.search(clean):
             continue
         key = re.sub(r"\d+", "#", clean)[:200]
         if key in seen:
@@ -199,6 +204,7 @@ def collect_report(
 
     # --- Highlights from the logs (gathered first, written at the top) ---
     log_texts: list[tuple[str, str]] = []
+    newest_play: Path | None = None
     if repo is not None:
         run_dir = repo / "local" / "run"
         last = run_dir / "last.log"
@@ -225,7 +231,22 @@ def collect_report(
     highlight_src: list[str] = []
     for _name, text in log_texts:
         highlight_src.extend(text.splitlines())
-    highlight_src.extend(kernel_log.splitlines())
+    # The play filename uses the host's local time, as does journalctl --since.
+    # Preserve the full boot journal below, but only highlight current-session errors.
+    if newest_play is not None:
+        try:
+            start = _dt.datetime.strptime(newest_play.name, "play-%Y%m%d-%H%M%S.log")
+        except ValueError:
+            pass
+        else:
+            session_kernel_log = _run(
+                runner,
+                HostCommand(argv=("sh", "-c",
+                    'journalctl -k -b --no-pager -o short-iso --since "$1" 2>&1 | '
+                    "grep -iE 'amdgpu|drm|gpu|ring|oom|segfault' | tail -n 150",
+                    "sh", start.strftime("%Y-%m-%d %H:%M:%S"))),
+            )
+            highlight_src.extend(session_kernel_log.splitlines())
     highlights = [redact(h, home=home, user=user) for h in find_highlights(highlight_src)]
 
     # --- Assemble ---

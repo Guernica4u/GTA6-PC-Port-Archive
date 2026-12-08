@@ -90,6 +90,7 @@ use crate::object::This;
 pub(crate) mod lean_real;
 mod decoded_cache;
 use decoded_cache::DecodedCache;
+mod quant24_cpu;
 
 /// `VICTORY_HW_RT=1` (off by default): hardware ray tracing. The title's
 /// `XboxBvhBuilder` calls are tapped (`victory-hle`'s `xboxbvh`) and become
@@ -444,6 +445,13 @@ fn read_title(addr: u64, len: u64) -> Option<Vec<u8>> {
     crate::host::read_into(addr as *const u8, &mut bytes).then_some(bytes)
 }
 
+#[inline]
+fn read_meshlet_stack<const N: usize>(addr: u64) -> Option<[u8;N]> {
+    if addr == 0 || N == 0 { return None; }
+    let mut bytes=[0u8;N];
+    crate::host::read_into(addr as *const u8,&mut bytes).then_some(bytes)
+}
+
 /// The little-endian `u32` at byte `at` of `bytes` (in range).
 fn word_at(bytes: &[u8], at: usize) -> u32 {
     u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
@@ -491,13 +499,207 @@ fn decode_title_meshlet_ib(
     flip_winding: bool,
     stage: &mut Vec<u8>,
 ) -> Result<MeshletIb, &'static str> {
+    if icount / 3 <= 16 {
+        return decode_title_meshlet_ib_small(ib_va,icount,flip_winding,stage);
+    }
+    decode_title_meshlet_ib_impl::<true,true>(ib_va, icount, flip_winding, stage)
+}
+
+fn decode_title_meshlet_ib_impl<const FAST: bool,const SKIP_ZERO:bool>(
+    ib_va: u64,
+    icount: u32,
+    flip_winding: bool,
+    stage: &mut Vec<u8>,
+) -> Result<MeshletIb, &'static str> {
     let ib = ib_va & !3;
     let tris = icount / 3;
     if ib == 0 || tris == 0 {
         return Err("meshlet indices: none");
     }
-    let head = read_title(ib, 8).ok_or("meshlet indices: header unreadable")?;
-    let (w0, w1) = (word_at(&head, 0), word_at(&head, 4));
+    let (w0,w1)=if FAST {
+        let head=read_meshlet_stack::<8>(ib).ok_or("meshlet indices: header unreadable")?;
+        (word_at(&head,0),word_at(&head,4))
+    } else {
+        let head=read_title(ib,8).ok_or("meshlet indices: header unreadable")?;
+        (word_at(&head,0),word_at(&head,4))
+    };
+    let (num_meshlets, num_packed_tris) = (w0 & 0x1_FFFF, w1);
+    let packed_off = ((w0 << 4) & 0x1F_FFF0) | 12;
+    let vi_off = packed_off.wrapping_add(w1 << 2);
+    if u64::from(packed_off) + u64::from(tris) * 4 > 1 << 32 {
+        return Err("meshlet indices: more triangles than 32-bit offsets reach");
+    }
+    // bounded medium inputs need no heap allocation for packed indices.
+    let mut packed_stack = [0u8; 1024];
+    let packed_heap;
+    let packed: &[u8] = if FAST && SKIP_ZERO && tris <= 256 {
+        let bytes = &mut packed_stack[..tris as usize * 4];
+        let addr = ib + u64::from(packed_off);
+        if addr == 0 || !crate::host::read_into(addr as *const u8, bytes) {
+            return Err("meshlet indices: packed triangles unreadable");
+        }
+        bytes
+    } else {
+        packed_heap = read_title(ib + u64::from(packed_off), u64::from(tris) * 4)
+            .ok_or("meshlet indices: packed triangles unreadable")?;
+        &packed_heap
+    };
+    let packed_at = |t: usize| word_at(packed, t * 4);
+    let id_of = |packed: u32| (packed >> 21) & 0x7FF;
+
+    // The meshlet headers the triangles name: in one read up to the last
+    // named, else (a page of that range not there) each on its own.
+    let max_id = (0..tris as usize).map(|t| id_of(packed_at(t))).max().unwrap_or(0);
+    let heads = read_title(ib + 12, u64::from(max_id) * 16 + 8);
+    let base_vi_of = |id: u32| -> Option<u32> {
+        let (m0, m1) = match &heads {
+            Some(h) => (word_at(h, id as usize * 16), word_at(h, id as usize * 16 + 4)),
+            None => {
+                let addr=ib+12+u64::from(id)*16;
+                if FAST {
+                    let h=read_meshlet_stack::<8>(addr)?;
+                    (word_at(&h,0),word_at(&h,4))
+                } else {
+                    let h=read_title(addr,8)?;
+                    (word_at(&h,0),word_at(&h,4))
+                }
+            }
+        };
+        Some(((m0 << 2) & 0x1_0000) | (m1 & 0xFFFF))
+    };
+    // The three vertex-index offsets of each triangle.
+    // each offset is initialized once; medium inputs use bounded stack storage.
+    let mut offsets_stack = [std::mem::MaybeUninit::<[u32; 3]>::uninit(); 256];
+    let mut offsets_heap = Vec::<[u32; 3]>::new();
+    let offsets = if FAST && SKIP_ZERO && tris <= 256 {
+        &mut offsets_stack[..tris as usize]
+    } else {
+        offsets_heap.reserve_exact(tris as usize);
+        &mut offsets_heap.spare_capacity_mut()[..tris as usize]
+    };
+    let (mut lo, mut hi) = (u32::MAX, 0u32);
+    for (t, slot) in offsets.iter_mut().enumerate() {
+        let p = packed_at(t);
+        let base = base_vi_of(id_of(p)).ok_or("meshlet indices: a meshlet header unreadable")?;
+        let at = |loc: u32| vi_off.wrapping_add(base << 1).wrapping_add(loc << 1);
+        let tri = [at(p & 0x7F), at((p >> 7) & 0x7F), at((p >> 14) & 0x7F)];
+        for o in tri {
+            lo = lo.min(o & 0x7FFF_FFFC);
+            hi = hi.max(o & 0x7FFF_FFFC);
+        }
+        slot.write(tri);
+    }
+    // SAFETY: every slot was written above; early read failures returned.
+    // The backing storage remains live, and [u32; 3] has no destructor.
+    let offs = unsafe { std::slice::from_raw_parts(offsets.as_ptr().cast::<[u32; 3]>(), offsets.len()) };
+    // The words they lie in: in one read while they are close (a buffer as
+    // the title makes it), else each on its own.
+    const ONE_READ: u32 = 1 << 20;
+    let words = if hi - lo < ONE_READ { read_title(ib + u64::from(lo), u64::from(hi - lo) + 4) } else { None };
+    let vi = |off: u32| -> Option<u16> {
+        let word_off = off & 0x7FFF_FFFC;
+        let w = match &words {
+            Some(ws) => word_at(ws, (word_off - lo) as usize),
+            None => {
+                let addr=ib+u64::from(word_off);
+                if FAST { word_at(&read_meshlet_stack::<4>(addr)?,0) }
+                else { word_at(&read_title(addr,4)?,0) }
+            },
+        };
+        Some(if off & 2 != 0 { (w >> 16) as u16 } else { w as u16 })
+    };
+
+    let at = align_stage(stage);
+    stage.reserve((tris as usize) * 6);
+    let mut out = MeshletIb { at, icount: tris * 3, max_index: 0, past_count: 0, past_meshlets: 0 };
+    // Every offset is covered by the successful contiguous read. The original
+    // count predicates are both false for all triangles in this domain.
+    // Small inputs already use the isolated stack decoder. Valid contiguous
+    // medium inputs can use the same proven dense output path as large ones.
+    if FAST && tris >= (if SKIP_ZERO {17} else {64}) && tris <= num_packed_tris && max_id < num_meshlets {
+        if let Some(ws) = &words {
+            let base = ws.as_ptr();
+            let read = |off: u32| {
+                let rel = if SKIP_ZERO { ((off & 0x7FFF_FFFE) - lo) as usize }
+                    else { ((off & 0x7FFF_FFFC) - lo + (off & 2)) as usize };
+                // SAFETY: lo/hi cover every masked word in offs, and ws has
+                // exactly hi-lo+4 bytes. rel+2 is within that same word.
+                u16::from_le(unsafe { base.add(rel).cast::<u16>().read_unaligned() })
+            };
+            let mut max_index = 0u16;
+            let dst = stage.as_mut_ptr();
+            let start = stage.len();
+            // reserve above ensures space for precisely three u16s per tri.
+            for (i, tri) in offs.iter().enumerate() {
+                let (v0,v1,v2) = (read(tri[0]),read(tri[1]),read(tri[2]));
+                max_index = max_index.max(v0.max(v1).max(v2));
+                let values = if flip_winding { [v2.to_le(),v1.to_le(),v0.to_le()] }
+                    else { [v0.to_le(),v1.to_le(),v2.to_le()] };
+                // SAFETY: each six-byte destination is disjoint and inside
+                // reserved spare capacity; all bytes are initialized here.
+                unsafe { std::ptr::copy_nonoverlapping(values.as_ptr().cast::<u8>(), dst.add(start+i*6), 6); }
+            }
+            // SAFETY: all added bytes were initialized, no fallible reads remain.
+            unsafe { stage.set_len(start + offs.len()*6); }
+            out.max_index = u32::from(max_index);
+            if !SKIP_ZERO {
+                SANITY[6].fetch_add(0, Ordering::Relaxed);
+                SANITY[8].fetch_add(0, Ordering::Relaxed);
+            }
+            return Ok(out);
+        }
+    }
+    for (t, tri) in offs.iter().enumerate() {
+        let read = |off: u32| vi(off).ok_or("meshlet indices: a vertex index unreadable");
+        let (mut v0, v1, mut v2) = (read(tri[0])?, read(tri[1])?, read(tri[2])?);
+        if flip_winding {
+            std::mem::swap(&mut v0, &mut v2);
+        }
+        out.max_index = out.max_index.max(u32::from(v0.max(v1).max(v2)));
+        out.past_count += u32::from(t as u64 >= u64::from(num_packed_tris));
+        out.past_meshlets += u32::from(id_of(packed_at(t)) >= num_meshlets);
+        stage.extend_from_slice(&v0.to_le_bytes());
+        stage.extend_from_slice(&v1.to_le_bytes());
+        stage.extend_from_slice(&v2.to_le_bytes());
+    }
+    if !SKIP_ZERO || out.past_count != 0 { SANITY[6].fetch_add(u64::from(out.past_count), Ordering::Relaxed); }
+    if !SKIP_ZERO || out.past_meshlets != 0 { SANITY[8].fetch_add(u64::from(out.past_meshlets), Ordering::Relaxed); }
+    if out.past_count > 0 || out.past_meshlets > 0 {
+        if MESHLET_PAST.fetch_add(1, Ordering::Relaxed) < 8 {
+            tracing::warn!(
+                ib = format_args!("{ib_va:#x}"),
+                tris,
+                past_count = out.past_count,
+                past_meshlets = out.past_meshlets,
+                num_meshlets,
+                num_packed_tris,
+                "hwrt: meshlet triangles past the buffer's own counts (decoded from the bytes the console reads)"
+            );
+        }
+    }
+    Ok(out)
+}
+
+// retain the pre-change decoder byte-for-byte for differential and timing controls.
+#[cfg(test)]
+fn decode_title_meshlet_ib_reference<const FAST: bool,const SKIP_ZERO:bool>(
+    ib_va: u64,
+    icount: u32,
+    flip_winding: bool,
+    stage: &mut Vec<u8>,
+) -> Result<MeshletIb, &'static str> {
+    let ib = ib_va & !3;
+    let tris = icount / 3;
+    if ib == 0 || tris == 0 {
+        return Err("meshlet indices: none");
+    }
+    let (w0,w1)=if FAST {
+        let head=read_meshlet_stack::<8>(ib).ok_or("meshlet indices: header unreadable")?;
+        (word_at(&head,0),word_at(&head,4))
+    } else {
+        let head=read_title(ib,8).ok_or("meshlet indices: header unreadable")?;
+        (word_at(&head,0),word_at(&head,4))
+    };
     let (num_meshlets, num_packed_tris) = (w0 & 0x1_FFFF, w1);
     let packed_off = ((w0 << 4) & 0x1F_FFF0) | 12;
     let vi_off = packed_off.wrapping_add(w1 << 2);
@@ -517,8 +719,14 @@ fn decode_title_meshlet_ib(
         let (m0, m1) = match &heads {
             Some(h) => (word_at(h, id as usize * 16), word_at(h, id as usize * 16 + 4)),
             None => {
-                let h = read_title(ib + 12 + u64::from(id) * 16, 8)?;
-                (word_at(&h, 0), word_at(&h, 4))
+                let addr=ib+12+u64::from(id)*16;
+                if FAST {
+                    let h=read_meshlet_stack::<8>(addr)?;
+                    (word_at(&h,0),word_at(&h,4))
+                } else {
+                    let h=read_title(addr,8)?;
+                    (word_at(&h,0),word_at(&h,4))
+                }
             }
         };
         Some(((m0 << 2) & 0x1_0000) | (m1 & 0xFFFF))
@@ -545,7 +753,159 @@ fn decode_title_meshlet_ib(
         let word_off = off & 0x7FFF_FFFC;
         let w = match &words {
             Some(ws) => word_at(ws, (word_off - lo) as usize),
-            None => word_at(&read_title(ib + u64::from(word_off), 4)?, 0),
+            None => {
+                let addr=ib+u64::from(word_off);
+                if FAST { word_at(&read_meshlet_stack::<4>(addr)?,0) }
+                else { word_at(&read_title(addr,4)?,0) }
+            },
+        };
+        Some(if off & 2 != 0 { (w >> 16) as u16 } else { w as u16 })
+    };
+
+    let at = align_stage(stage);
+    stage.reserve((tris as usize) * 6);
+    let mut out = MeshletIb { at, icount: tris * 3, max_index: 0, past_count: 0, past_meshlets: 0 };
+    // Every offset is covered by the successful contiguous read. The original
+    // count predicates are both false for all triangles in this domain.
+    // Small inputs already use the isolated stack decoder. Valid contiguous
+    // medium inputs can use the same proven dense output path as large ones.
+    if FAST && tris >= (if SKIP_ZERO {17} else {64}) && tris <= num_packed_tris && max_id < num_meshlets {
+        if let Some(ws) = &words {
+            let base = ws.as_ptr();
+            let read = |off: u32| {
+                let rel = ((off & 0x7FFF_FFFC) - lo + (off & 2)) as usize;
+                // SAFETY: lo/hi cover every masked word in offs, and ws has
+                // exactly hi-lo+4 bytes. rel+2 is within that same word.
+                u16::from_le(unsafe { base.add(rel).cast::<u16>().read_unaligned() })
+            };
+            let mut max_index = 0u16;
+            let dst = stage.as_mut_ptr();
+            let start = stage.len();
+            // reserve above ensures space for precisely three u16s per tri.
+            for (i, tri) in offs.iter().enumerate() {
+                let (v0,v1,v2) = (read(tri[0]),read(tri[1]),read(tri[2]));
+                max_index = max_index.max(v0.max(v1).max(v2));
+                let values = if flip_winding { [v2.to_le(),v1.to_le(),v0.to_le()] }
+                    else { [v0.to_le(),v1.to_le(),v2.to_le()] };
+                // SAFETY: each six-byte destination is disjoint and inside
+                // reserved spare capacity; all bytes are initialized here.
+                unsafe { std::ptr::copy_nonoverlapping(values.as_ptr().cast::<u8>(), dst.add(start+i*6), 6); }
+            }
+            // SAFETY: all added bytes were initialized, no fallible reads remain.
+            unsafe { stage.set_len(start + offs.len()*6); }
+            out.max_index = u32::from(max_index);
+            if !SKIP_ZERO {
+                SANITY[6].fetch_add(0, Ordering::Relaxed);
+                SANITY[8].fetch_add(0, Ordering::Relaxed);
+            }
+            return Ok(out);
+        }
+    }
+    for (t, tri) in offs.iter().enumerate() {
+        let read = |off: u32| vi(off).ok_or("meshlet indices: a vertex index unreadable");
+        let (mut v0, v1, mut v2) = (read(tri[0])?, read(tri[1])?, read(tri[2])?);
+        if flip_winding {
+            std::mem::swap(&mut v0, &mut v2);
+        }
+        out.max_index = out.max_index.max(u32::from(v0.max(v1).max(v2)));
+        out.past_count += u32::from(t as u64 >= u64::from(num_packed_tris));
+        out.past_meshlets += u32::from(id_of(packed_at(t)) >= num_meshlets);
+        stage.extend_from_slice(&v0.to_le_bytes());
+        stage.extend_from_slice(&v1.to_le_bytes());
+        stage.extend_from_slice(&v2.to_le_bytes());
+    }
+    if !SKIP_ZERO || out.past_count != 0 { SANITY[6].fetch_add(u64::from(out.past_count), Ordering::Relaxed); }
+    if !SKIP_ZERO || out.past_meshlets != 0 { SANITY[8].fetch_add(u64::from(out.past_meshlets), Ordering::Relaxed); }
+    if out.past_count > 0 || out.past_meshlets > 0 {
+        if MESHLET_PAST.fetch_add(1, Ordering::Relaxed) < 8 {
+            tracing::warn!(
+                ib = format_args!("{ib_va:#x}"),
+                tris,
+                past_count = out.past_count,
+                past_meshlets = out.past_meshlets,
+                num_meshlets,
+                num_packed_tris,
+                "hwrt: meshlet triangles past the buffer's own counts (decoded from the bytes the console reads)"
+            );
+        }
+    }
+    Ok(out)
+}
+
+static MESHLET_PAST: AtomicU64 = AtomicU64::new(0);
+
+#[inline(never)]
+fn decode_title_meshlet_ib_small(
+    ib_va: u64,
+    icount: u32,
+    flip_winding: bool,
+    stage: &mut Vec<u8>,
+) -> Result<MeshletIb, &'static str> {
+    let ib = ib_va & !3;
+    let tris = icount / 3;
+    debug_assert!(tris<=16);
+    if ib == 0 || tris == 0 {
+        return Err("meshlet indices: none");
+    }
+    let head=read_meshlet_stack::<8>(ib).ok_or("meshlet indices: header unreadable")?;
+    let (w0,w1)=(word_at(&head,0),word_at(&head,4));
+    let (num_meshlets, num_packed_tris) = (w0 & 0x1_FFFF, w1);
+    let packed_off = ((w0 << 4) & 0x1F_FFF0) | 12;
+    let vi_off = packed_off.wrapping_add(w1 << 2);
+    if u64::from(packed_off) + u64::from(tris) * 4 > 1 << 32 {
+        return Err("meshlet indices: more triangles than 32-bit offsets reach");
+    }
+    let packed_addr=ib+u64::from(packed_off);
+    let mut packed_stack=[0u8;64];
+    let packed=&mut packed_stack[..tris as usize*4];
+    if packed_addr==0 || !crate::host::read_into(packed_addr as *const u8,packed) {
+        return Err("meshlet indices: packed triangles unreadable");
+    }
+    let packed_at = |t: usize| word_at(packed,t*4);
+    let id_of = |packed: u32| (packed >> 21) & 0x7FF;
+
+    // The meshlet headers the triangles name: in one read up to the last
+    // named, else (a page of that range not there) each on its own.
+    let max_id = (0..tris as usize).map(|t| id_of(packed_at(t))).max().unwrap_or(0);
+    let heads = read_title(ib + 12, u64::from(max_id) * 16 + 8);
+    let base_vi_of = |id: u32| -> Option<u32> {
+        let (m0, m1) = match &heads {
+            Some(h) => (word_at(h, id as usize * 16), word_at(h, id as usize * 16 + 4)),
+            None => {
+                let addr=ib+12+u64::from(id)*16;
+                let h=read_meshlet_stack::<8>(addr)?;
+                (word_at(&h,0),word_at(&h,4))
+            }
+        };
+        Some(((m0 << 2) & 0x1_0000) | (m1 & 0xFFFF))
+    };
+    // The three vertex-index offsets of each triangle.
+    let mut stack_offs=[[0u32;3];16];
+    let (mut lo, mut hi) = (u32::MAX, 0u32);
+    for t in 0..tris as usize {
+        let p = packed_at(t);
+        let base = base_vi_of(id_of(p)).ok_or("meshlet indices: a meshlet header unreadable")?;
+        let at = |loc: u32| vi_off.wrapping_add(base << 1).wrapping_add(loc << 1);
+        let tri = [at(p & 0x7F), at((p >> 7) & 0x7F), at((p >> 14) & 0x7F)];
+        for o in tri {
+            lo = lo.min(o & 0x7FFF_FFFC);
+            hi = hi.max(o & 0x7FFF_FFFC);
+        }
+        stack_offs[t]=tri;
+    }
+    let offs=&stack_offs[..tris as usize];
+    // The words they lie in: in one read while they are close (a buffer as
+    // the title makes it), else each on its own.
+    const ONE_READ: u32 = 1 << 20;
+    let words = if hi - lo < ONE_READ { read_title(ib + u64::from(lo), u64::from(hi - lo) + 4) } else { None };
+    let vi = |off: u32| -> Option<u16> {
+        let word_off = off & 0x7FFF_FFFC;
+        let w = match &words {
+            Some(ws) => word_at(ws, (word_off - lo) as usize),
+            None => {
+                let addr=ib+u64::from(word_off);
+                word_at(&read_meshlet_stack::<4>(addr)?,0)
+            },
         };
         Some(if off & 2 != 0 { (w >> 16) as u16 } else { w as u16 })
     };
@@ -566,11 +926,10 @@ fn decode_title_meshlet_ib(
         stage.extend_from_slice(&v1.to_le_bytes());
         stage.extend_from_slice(&v2.to_le_bytes());
     }
-    SANITY[6].fetch_add(u64::from(out.past_count), Ordering::Relaxed);
-    SANITY[8].fetch_add(u64::from(out.past_meshlets), Ordering::Relaxed);
+    if out.past_count != 0 { SANITY[6].fetch_add(u64::from(out.past_count), Ordering::Relaxed); }
+    if out.past_meshlets != 0 { SANITY[8].fetch_add(u64::from(out.past_meshlets), Ordering::Relaxed); }
     if out.past_count > 0 || out.past_meshlets > 0 {
-        static PAST: AtomicU64 = AtomicU64::new(0);
-        if PAST.fetch_add(1, Ordering::Relaxed) < 8 {
+        if MESHLET_PAST.fetch_add(1, Ordering::Relaxed) < 8 {
             tracing::warn!(
                 ib = format_args!("{ib_va:#x}"),
                 tris,
@@ -635,31 +994,9 @@ fn decode_title_quant24_vb(
 
     let stage_off = align_stage(stage);
     stage.reserve((vcount as usize) * 12);
-    let mut first_pos = [0.0f32; 3];
-    let mut classes = [0u64; 5];
-    for i in 0..vcount as usize {
-        let at = i * actual_stride as usize;
-        let (w0, w1) = (word_at(&vb, at), word_at(&vb, at + 4));
-        let q0 = w0 >> 8;
-        let q1 = ((w1 & 0xFFFF) << 8) | (w0 & 0xFF);
-        let q2 = w1 >> 16;
-        let a = scale[0].mul_add(q0 as f32, bias[0]);
-        let b = scale[1].mul_add(q1 as f32, bias[1]);
-        let c = scale[2].mul_add(q2 as f32, bias[2]);
-        let title_pos = match swizzle {
-            0 => [c, b, a],
-            1 => [b, c, a],
-            _ => [a, b, c],
-        };
-        classes[position_class(title_pos) as usize] += 1;
-        let pos = given_position(title_pos);
-        if i == 0 {
-            first_pos = pos;
-        }
-        stage.extend_from_slice(&pos[0].to_le_bytes());
-        stage.extend_from_slice(&pos[1].to_le_bytes());
-        stage.extend_from_slice(&pos[2].to_le_bytes());
-    }
+    let (first_pos,classes)=quant24_cpu::auto(
+        &vb,vcount as usize,actual_stride as usize,bias,scale,swizzle,stage
+    );
     for class in [PositionClass::XNan, PositionClass::YzNan, PositionClass::Infinite, PositionClass::Far] {
         SANITY[9 + class as usize].fetch_add(classes[class as usize], Ordering::Relaxed);
     }
@@ -3410,36 +3747,120 @@ fn geom_keys_from_descs(geoms: &[D3D12_RAYTRACING_GEOMETRY_DESC], topology: &[u6
 /// The layout of a title geometry as a refit must keep it (what DXR 1.1
 /// requires of an update, in the title's own terms): its addresses left out
 /// but for the index buffer (the topology) and whether it has a transform.
-fn title_layout(geometries: &[OwnedGeometry]) -> Vec<OwnedGeometry> {
-    geometries
-        .iter()
-        .map(|g| match *g {
-            OwnedGeometry::Triangles {
-                flags,
-                transform3x4,
-                index_format,
-                vertex_format,
-                index_count,
-                vertex_count,
-                index_buffer,
-                ..
-            } => OwnedGeometry::Triangles {
-                flags,
-                transform3x4: u64::from(transform3x4 != 0),
-                index_format,
-                vertex_format,
-                index_count,
-                vertex_count,
-                index_buffer,
-                vertex_buffer: 0,
-                vertex_stride: 0,
+#[cfg(test)]
+fn title_geometry(g: &OwnedGeometry) -> OwnedGeometry {
+    match *g {
+        OwnedGeometry::Triangles {
+            flags, transform3x4, index_format, vertex_format,
+            index_count, vertex_count, index_buffer, ..
+        } => OwnedGeometry::Triangles {
+            flags,
+            transform3x4: u64::from(transform3x4 != 0),
+            index_format,
+            vertex_format,
+            index_count,
+            vertex_count,
+            index_buffer,
+            vertex_buffer: 0,
+            vertex_stride: 0,
+        },
+        OwnedGeometry::Aabbs { flags, count, .. } => {
+            OwnedGeometry::Aabbs { flags, count, start_address: 0, stride: 0 }
+        }
+        OwnedGeometry::Null => OwnedGeometry::Null,
+    }
+}
+
+/// Exactly the fields of the normalized title geometry, with no mutable addresses.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct TitleGeometryKey {
+    address_or_count: u64,
+    flags: u32,
+    index_format: u32,
+    vertex_format: u32,
+    index_count: u32,
+    vertex_count: u32,
+    kind: u32,
+}
+
+impl TitleGeometryKey {
+    #[inline(always)]
+    fn new(g: &OwnedGeometry) -> Self {
+        match *g {
+            OwnedGeometry::Triangles { flags, transform3x4, index_format, vertex_format,
+                index_count, vertex_count, index_buffer, .. } => Self {
+                address_or_count: index_buffer, flags, index_format, vertex_format,
+                index_count, vertex_count, kind: 1 + u32::from(transform3x4 != 0),
             },
-            OwnedGeometry::Aabbs { flags, count, .. } => {
-                OwnedGeometry::Aabbs { flags, count, start_address: 0, stride: 0 }
+            OwnedGeometry::Aabbs { flags, count, .. } => Self {
+                address_or_count: count, flags, kind: 3, ..Self::default()
+            },
+            OwnedGeometry::Null => Self::default(),
+        }
+    }
+
+    #[inline(always)]
+    fn matches(&self, g: &OwnedGeometry) -> bool {
+        match *g {
+            OwnedGeometry::Triangles { flags, transform3x4, index_format, vertex_format,
+                index_count, vertex_count, index_buffer, .. } =>
+                self.kind == 1 + u32::from(transform3x4 != 0)
+                    && self.address_or_count == index_buffer
+                    && self.flags == flags && self.index_format == index_format
+                    && self.vertex_format == vertex_format && self.index_count == index_count
+                    && self.vertex_count == vertex_count,
+            OwnedGeometry::Aabbs { flags, count, .. } =>
+                self.kind == 3 && self.address_or_count == count && self.flags == flags,
+            OwnedGeometry::Null => self.kind == 0,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum TitleLayout {
+    Empty,
+    Single(TitleGeometryKey),
+    Many(Vec<TitleGeometryKey>),
+}
+
+impl TitleLayout {
+    #[inline(always)]
+    fn matches(&self, geometries: &[OwnedGeometry]) -> bool {
+        match geometries {
+            [] => matches!(self, Self::Empty),
+            [geometry] => matches!(self, Self::Single(key) if key.matches(geometry)),
+            _ => {
+                let Self::Many(keys) = self else { return false; };
+                if keys.len() != geometries.len() {
+                    return false;
+                }
+                // Reject the first incompatible key before setting up the scan.
+                let (Some((first, rest)), Some((geometry, remaining))) =
+                    (keys.split_first(), geometries.split_first()) else { return false; };
+                first.matches(geometry)
+                    && rest.iter().zip(remaining).all(|(key, geometry)| key.matches(geometry))
             }
-            OwnedGeometry::Null => OwnedGeometry::Null,
-        })
-        .collect()
+        }
+    }
+}
+
+/// Keep exact normalized keys; one geometry requires no separate allocation.
+fn title_layout(geometries: &[OwnedGeometry]) -> TitleLayout {
+    match geometries {
+        [] => TitleLayout::Empty,
+        [geometry] => TitleLayout::Single(TitleGeometryKey::new(geometry)),
+        many => {
+            // Initialize the exact-sized compact layout in place. Each key
+            // is written once; no intermediate normalized geometry is made.
+            let mut keys = Vec::<TitleGeometryKey>::with_capacity(many.len());
+            for (dst, geometry) in keys.spare_capacity_mut().iter_mut().zip(many) {
+                dst.write(TitleGeometryKey::new(geometry));
+            }
+            // SAFETY: every one of many.len() elements was initialized above.
+            unsafe { keys.set_len(many.len()); }
+            TitleLayout::Many(keys)
+        },
+    }
 }
 
 struct PreparedBlas {
@@ -4141,10 +4562,10 @@ fn tap_take(
 /// knows as `made`: that one updatable on the host, with the same flags
 /// (but compaction) and layout. One built again compact since
 /// ([`HwRtManager::demote`]) is not.
-fn refits(made: &TapMade, refit_flags: i32, layout: &[OwnedGeometry]) -> bool {
+fn refits(made: &TapMade, refit_flags: i32, geometries: &[OwnedGeometry]) -> bool {
     made.base_flags & FLAG_ALLOW_UPDATE != 0
         && (refit_flags & !FLAG_ALLOW_COMPACT) == (made.base_flags & !FLAG_ALLOW_COMPACT)
-        && made.layout == layout
+        && made.layout.matches(geometries)
 }
 
 /// The destination of a refit in place the tap plans at call `seq` from
@@ -4176,7 +4597,7 @@ struct TapEntry {
 #[derive(Clone, PartialEq)]
 struct TapMade {
     base_flags: i32,
-    layout: Vec<OwnedGeometry>,
+    layout: TitleLayout,
 }
 
 // ---------------------------------------------------------------------------
@@ -7050,7 +7471,7 @@ impl HwRtManager {
                         let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
                         // SAFETY: valid inputs and out pointer (addresses are not read).
                         unsafe { self.device5.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info) };
-                        let made = TapMade { base_flags, layout: Vec::new() };
+                        let made = TapMade { base_flags, layout: TitleLayout::Empty };
                         dest = self.take(
                             req.dest_va,
                             AsKind::Tlas,
@@ -7072,7 +7493,6 @@ impl HwRtManager {
                     let base_flags = blas_base_flags(flags, false);
                     return Planned { req, dest: None, refit: None, base_flags };
                 }
-                let layout = title_layout(&req.geometries);
                 let now = now_ms();
                 // The update's source, if it can be refit, and the history
                 // of updates of whatever BLAS stands there.
@@ -7098,14 +7518,19 @@ impl HwRtManager {
                     });
                     let source = e.filter(|_| refit_on).and_then(|e| {
                         let made = e.made.as_ref()?;
-                        refits(made, refit_flags, &layout).then(|| (e.host.clone(), made.clone()))
+                        refits(made, refit_flags, &req.geometries).then(|| {
+                            // In-place updates already retain the source's layout.
+                            // Only a new destination needs its own copy.
+                            let copy = (req.dest_va != req.source_va).then(|| made.clone());
+                            (e.host.clone(), made.base_flags, copy)
+                        })
                     });
                     (source, history)
                 } else {
                     (None, (0, 0, 0, false))
                 };
                 let (updates, src_updated, demotions, asleep) = history;
-                if let Some((src, made)) = source {
+                if let Some((src, source_flags, made)) = source {
                     // (Into another address: the source's content, the same
                     // layout and flags. In place: the source's own, which
                     // holds it.)
@@ -7119,7 +7544,7 @@ impl HwRtManager {
                         refit_in_place(registry.get_mut(&req.dest_va), &src, seq)
                     } else {
                         src.read.store(now, Ordering::Relaxed);
-                        self.take(req.dest_va, AsKind::Blas, src.content, Some(&src), Some(made.clone()), Some(seq))
+                        self.take(req.dest_va, AsKind::Blas, src.content, Some(&src), made, Some(seq))
                     };
                     if let Some(dest) = dest {
                         dest.set_origin(Origin::Updatable);
@@ -7129,7 +7554,7 @@ impl HwRtManager {
                         return Planned {
                             req,
                             dest: Some(dest),
-                            refit: Some((src, made.base_flags)),
+                            refit: Some((src, source_flags)),
                             base_flags: refit_flags,
                         };
                     }
@@ -7158,6 +7583,7 @@ impl HwRtManager {
                         COST[10].fetch_add(need, Ordering::Relaxed);
                     }
                 }
+                let layout = title_layout(&req.geometries);
                 let dest =
                     self.take(req.dest_va, AsKind::Blas, need, None, Some(TapMade { base_flags, layout }), Some(seq));
                 match &dest {
@@ -10277,6 +10703,10 @@ mod tests {
     fn meshlet_decoded(ib: &[u8], icount: u32, flip: bool) -> (Vec<u16>, MeshletIb) {
         let mut stage = vec![0xEEu8; 3];
         let d = decode_title_meshlet_ib(ib.as_ptr() as u64, icount, flip, &mut stage).expect("decoded");
+        let mut reference=vec![0xEEu8;3];
+        let old=decode_title_meshlet_ib_reference::<false,false>(ib.as_ptr() as u64,icount,flip,&mut reference).expect("reference decoded");
+        assert_eq!(d,old);
+        assert_eq!(stage,reference);
         assert_eq!(d.at, 16, "aligned in the stage, after what was there");
         (stage[d.at as usize..].chunks(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect(), d)
     }
@@ -10367,6 +10797,104 @@ mod tests {
         }
         let (got, d) = meshlet_decoded(&none, 3, false);
         assert_eq!((got, d.past_meshlets), (vec![52, 51, 50], 1));
+    }
+
+    fn meshlet_dense_fixture(tris: u32, distributed: bool) -> Vec<u8> {
+        let bases: Vec<u32> = (0..32).map(|i| if distributed { i*128 } else { i*4 }).collect();
+        let mut ib=meshlet_head(32,tris,&bases);
+        for t in 0..tris {
+            let local=(t*17)&127;
+            let id=if distributed { (t*13)&31 } else { (t/16)&31 };
+            ib.extend_from_slice(&packed_tri(local,(local+1)&127,(local+2)&127,id).to_le_bytes());
+        }
+        for i in 0..(bases[31]+128) { ib.extend_from_slice(&((i*71+13) as u16).to_le_bytes()); }
+        ib
+    }
+
+    #[test]
+    fn meshlet_dense_decode_differential() {
+        for tris in [1,2,7,15,16,17,18,31,32,63,64,65,255,256,257,4096] {
+            for distributed in [false,true] {
+                let ib=meshlet_dense_fixture(tris,distributed);
+                for flip in [false,true] {
+                    for prefix in [0,3,15,16,31] {
+                        let mut a=vec![0xEE;prefix];
+                        let mut b=a.clone();
+                        let mut c=a.clone();
+                        let addr=ib.as_ptr() as u64;
+                        let old=decode_title_meshlet_ib_reference::<false,false>(addr,tris*3,flip,&mut a);
+                        let prior=decode_title_meshlet_ib_reference::<true,false>(addr,tris*3,flip,&mut c);
+                        let new=decode_title_meshlet_ib(addr,tris*3,flip,&mut b);
+                        assert_eq!(old,new);
+                        assert_eq!(old,prior);
+                        assert_eq!(a,b);
+                        assert_eq!(a,c);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "paired release benchmark"]
+    fn meshlet_dense_decode_paired_bench() {
+        use std::{hint::black_box,time::Instant};
+        for tris in [1u32,16,64,256,4096] {
+            for distributed in [false,true] {
+                let ib=meshlet_dense_fixture(tris,distributed);
+                let addr=ib.as_ptr() as u64;
+                let reps=(65536/tris).clamp(16,2048);
+                let arm=|fast:bool| {
+                    let mut stage=Vec::with_capacity(tris as usize*6+16);
+                    let start=Instant::now();
+                    for i in 0..reps {
+                        stage.clear();
+                        let d=if fast { decode_title_meshlet_ib(black_box(addr),tris*3,i&1!=0,&mut stage) }
+                            else { decode_title_meshlet_ib_reference::<false,false>(black_box(addr),tris*3,i&1!=0,&mut stage) };
+                        black_box(d.unwrap());
+                        black_box(&stage);
+                    }
+                    start.elapsed().as_nanos()
+                };
+                arm(false); arm(true);
+                for block in 0..16 {
+                    for fast in if block%2==0 {[false,true,true,false]} else {[true,false,false,true]} {
+                        println!("meshlet_dense,{tris}_{distributed},{block},{fast},{}",arm(fast));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore="paired incremental small decoder benchmark"]
+    fn meshlet_small_stack_paired_bench() {
+        use std::{hint::black_box,time::Instant};
+        for tris in [1u32,2,7,16,17,64,256,4096] {
+            for distributed in [false,true] {
+                let ib=meshlet_dense_fixture(tris,distributed);
+                let addr=ib.as_ptr() as u64;
+                let reps=(65536/tris).clamp(16,2048);
+                let arm=|new:bool| {
+                    let mut stage=Vec::with_capacity(tris as usize*6+16);
+                    let start=Instant::now();
+                    for i in 0..reps {
+                        stage.clear();
+                        let d=if new {decode_title_meshlet_ib(black_box(addr),tris*3,i&1!=0,&mut stage)}
+                            else {decode_title_meshlet_ib_reference::<true,false>(black_box(addr),tris*3,i&1!=0,&mut stage)};
+                        black_box(d.unwrap());
+                        black_box(&stage);
+                    }
+                    start.elapsed().as_nanos()
+                };
+                arm(false);arm(true);
+                for block in 0..16 {
+                    for new in if block%2==0 {[false,true,true,false]} else {[true,false,false,true]} {
+                        println!("meshlet_small,{tris}_{distributed},{block},{new},{}",arm(new));
+                    }
+                }
+            }
+        }
     }
 
     /// The console's rule for positions (`LoadTriangles` tests the X of each
@@ -11248,8 +11776,267 @@ mod tests {
     /// One planned in place while the swap happened finds another structure
     /// there and is not a refit of the old one either.
     #[test]
+    fn refit_layout_reuses_immutable_keys_and_ignores_only_original_fields() {
+        let geometry = OwnedGeometry::Triangles {
+            flags: 1, transform3x4: 0x1000, index_format: 42, vertex_format: 6,
+            index_count: 12, vertex_count: 8, index_buffer: 0x2000,
+            vertex_buffer: 0x3000, vertex_stride: 16,
+        };
+        let aabb = OwnedGeometry::Aabbs {
+            flags: 0, count: 4, start_address: 0x4000, stride: 24,
+        };
+        let original = vec![geometry.clone(), aabb.clone(), OwnedGeometry::Null];
+        let made = TapMade { base_flags: UPDATABLE, layout: title_layout(&original) };
+        let flags = blas_base_flags(UPDATABLE | FLAG_PERFORM_UPDATE, true);
+        let mut moved = original.clone();
+        if let OwnedGeometry::Triangles { transform3x4, vertex_buffer, vertex_stride, .. } = &mut moved[0] {
+            *transform3x4 = 0x8000;
+            *vertex_buffer = 0x9000;
+            *vertex_stride = 32;
+        }
+        if let OwnedGeometry::Aabbs { start_address, stride, .. } = &mut moved[1] {
+            *start_address = 0x5000;
+            *stride = 32;
+        }
+        assert!(refits(&made, flags, &moved));
+        let copy = made.clone();
+        assert_eq!(copy.layout, made.layout);
+        assert_eq!(title_layout(&original), made.layout);
+        for change in 0..8 {
+            let mut changed = moved.clone();
+            if let OwnedGeometry::Triangles { flags, transform3x4, index_format, vertex_format, index_count, vertex_count, index_buffer, .. } = &mut changed[0] {
+                match change {
+                    0 => *flags ^= 1,
+                    1 => *transform3x4 = 0,
+                    2 => *index_format ^= 1,
+                    3 => *vertex_format ^= 1,
+                    4 => *index_count += 1,
+                    5 => *vertex_count += 1,
+                    6 => *index_buffer += 1,
+                    _ => {}
+                }
+            }
+            if change == 7 {
+                changed.swap(1, 2);
+            }
+            assert!(!refits(&made, flags, &changed));
+        }
+        assert!(!refits(&made, flags, &moved[..2]));
+    }
+
+    #[test]
+    #[ignore = "paired native CPU timing of title geometry layout comparisons"]
+    fn refit_layout_benchmark() {
+        use std::{hint::black_box, time::Instant};
+        for n in [1usize, 8, 64, 256] {
+            let original: Vec<_> = (0..n).map(|i| OwnedGeometry::Triangles {
+                flags: 1, transform3x4: 0x1000, index_format: 42, vertex_format: 6,
+                index_count: 12, vertex_count: 8, index_buffer: 0x2000 + i as u64 * 4096,
+                vertex_buffer: 0x3000, vertex_stride: 16,
+            }).collect();
+            let baseline_layout: Vec<_> = original.iter().map(title_geometry).collect();
+            let made = TapMade { base_flags: UPDATABLE, layout: title_layout(&original) };
+            let flags = blas_base_flags(UPDATABLE | FLAG_PERFORM_UPDATE, true);
+            for full_build in [false, true] {
+                for block in 0..8 {
+                    let order = if block % 2 == 0 { [0, 1, 1, 0] } else { [1, 0, 0, 1] };
+                    let times = order.map(|arm| {
+                        let start = Instant::now();
+                        for _ in 0..2048 {
+                            if arm == 0 {
+                                let layout: Vec<_> = black_box(&original).iter().map(title_geometry).collect();
+                                if !full_build {
+                                    assert_eq!(layout, baseline_layout);
+                                    black_box(baseline_layout.clone());
+                                } else {
+                                    black_box(layout);
+                                }
+                            } else if full_build {
+                                black_box(title_layout(black_box(&original)));
+                            } else {
+                                assert!(refits(black_box(&made), flags, black_box(&original)));
+                                black_box(made.base_flags);
+                            }
+                        }
+                        start.elapsed().as_nanos()
+                    });
+                    println!("REFIT_LAYOUT_BENCH n={n} full_build={full_build} block={block} order={order:?} ns={times:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "paired native CPU timing of mixed geometry workloads"]
+    fn refit_layout_mixed_benchmark() {
+        use std::{hint::black_box, time::Instant};
+        for n in [8usize, 64, 256] {
+            let original: Vec<_> = (0..n).map(|i| OwnedGeometry::Triangles {
+                flags: 1, transform3x4: 0x1000, index_format: 42, vertex_format: 6,
+                index_count: 12, vertex_count: 8, index_buffer: 0x2000 + i as u64 * 4096,
+                vertex_buffer: 0x3000, vertex_stride: 16,
+            }).collect();
+            let baseline_layout: Vec<_> = original.iter().map(title_geometry).collect();
+            let made = TapMade { base_flags: UPDATABLE, layout: title_layout(&original) };
+            let flags = blas_base_flags(UPDATABLE | FLAG_PERFORM_UPDATE, true);
+            for refit_pct in [0usize, 25, 75, 100] {
+                for block in 0..8 {
+                    let order = if block % 2 == 0 { [0, 1, 1, 0] } else { [1, 0, 0, 1] };
+                    let times = order.map(|arm| {
+                        let start = Instant::now();
+                        for i in 0..4096 {
+                            let refit = i % 100 < refit_pct;
+                            // One in four refits creates a new destination and retains its own layout.
+                            if arm == 0 {
+                                let layout: Vec<_> = black_box(&original).iter().map(title_geometry).collect();
+                                if refit {
+                                    assert_eq!(layout, baseline_layout);
+                                    black_box(baseline_layout.clone());
+                                } else {
+                                    black_box(layout);
+                                }
+                            } else if refit {
+                                assert!(refits(black_box(&made), flags, black_box(&original)));
+                                if i % 4 == 0 { black_box(made.clone()); } else { black_box(made.base_flags); }
+                            } else {
+                                black_box(title_layout(black_box(&original)));
+                            }
+                        }
+                        start.elapsed().as_nanos()
+                    });
+                    println!("REFIT_LAYOUT_MIXED n={n} refit_pct={refit_pct} block={block} order={order:?} ns={times:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn compact_title_layout_matches_normalized_geometry() {
+        assert_eq!(std::mem::size_of::<TitleGeometryKey>(), 32);
+        assert!(std::mem::size_of::<TitleGeometryKey>() < std::mem::size_of::<OwnedGeometry>());
+        let mut seed = 0x51984b2a_u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut make = || {
+            match next() % 3 {
+                0 => OwnedGeometry::Null,
+                1 => OwnedGeometry::Triangles {
+                    flags: next() as u32, transform3x4: next(), index_format: next() as u32,
+                    vertex_format: next() as u32, index_count: next() as u32, vertex_count: next() as u32,
+                    index_buffer: next(), vertex_buffer: next(), vertex_stride: next(),
+                },
+                _ => OwnedGeometry::Aabbs { flags: next() as u32, count: next(), start_address: next(), stride: next() },
+            }
+        };
+        for fixture in 0..20000usize {
+            let a = make();
+            let mut b = if fixture % 2 == 0 { a.clone() } else { make() };
+            match &mut b {
+                OwnedGeometry::Triangles { flags, transform3x4, index_format, vertex_format,
+                    index_count, vertex_count, index_buffer, vertex_buffer, vertex_stride } =>
+                    match fixture % 11 {
+                        0 => *flags ^= u32::MAX,
+                        1 => *transform3x4 = 0,
+                        2 => *transform3x4 = u64::MAX,
+                        3 => *index_format ^= u32::MAX,
+                        4 => *vertex_format ^= u32::MAX,
+                        5 => *index_count ^= u32::MAX,
+                        6 => *vertex_count ^= u32::MAX,
+                        7 => *index_buffer ^= u64::MAX,
+                        8 => *vertex_buffer ^= u64::MAX,
+                        9 => *vertex_stride ^= u64::MAX,
+                        _ => (),
+                    },
+                OwnedGeometry::Aabbs { flags, count, start_address, stride } =>
+                    match fixture % 5 {
+                        0 => *flags ^= u32::MAX,
+                        1 => *count ^= u64::MAX,
+                        2 => *start_address ^= u64::MAX,
+                        3 => *stride ^= u64::MAX,
+                        _ => (),
+                    },
+                OwnedGeometry::Null => (),
+            }
+            let expected = title_geometry(&a) == title_geometry(&b);
+            assert_eq!(TitleGeometryKey::new(&a) == TitleGeometryKey::new(&b), expected);
+            assert_eq!(TitleGeometryKey::new(&a).matches(&b), expected);
+            assert_eq!(title_layout(std::slice::from_ref(&a)).matches(std::slice::from_ref(&b)), expected);
+            let original = [a.clone(), OwnedGeometry::Null, a];
+            let changed = [b.clone(), OwnedGeometry::Null, b];
+            let layout = title_layout(&original);
+            assert_eq!(layout.matches(&changed), expected);
+            assert_eq!(layout == title_layout(&changed), expected);
+            assert!(!layout.matches(&changed[..2]));
+        }
+        assert!(title_layout(&[]).matches(&[]));
+        assert!(!title_layout(&[]).matches(&[OwnedGeometry::Null]));
+        assert!(matches!(title_layout(&[OwnedGeometry::Null]), TitleLayout::Single(_)));
+    }
+
+    #[test]
+    #[ignore = "paired compact layout build and refit benchmark"]
+    fn compact_title_layout_paired_bench() {
+        use std::{hint::black_box, time::Instant};
+        for n in [1usize, 8, 64, 256] {
+            for mixed in [false, true] {
+                let input: Vec<_> = (0..n).map(|i| {
+                    if mixed && i % 3 == 1 {
+                        OwnedGeometry::Aabbs { flags: 1, count: 8, start_address: 0x2000, stride: 24 }
+                    } else if mixed && i % 3 == 2 {
+                        OwnedGeometry::Null
+                    } else {
+                        OwnedGeometry::Triangles {
+                            flags: 1, transform3x4: 0x1000, index_format: 42, vertex_format: 6,
+                            index_count: 12, vertex_count: 8, index_buffer: 0x2000 + i as u64 * 4096,
+                            vertex_buffer: 0x3000, vertex_stride: 16,
+                        }
+                    }
+                }).collect();
+                let old: Vec<_> = input.iter().map(title_geometry).collect();
+                let new = title_layout(&input);
+                assert!(new.matches(&input));
+                for scenario in 0..4 {
+                    let mut changed = input.clone();
+                    if scenario == 2 { changed[0] = OwnedGeometry::Null; }
+                    if scenario == 3 { changed[n-1] = OwnedGeometry::Aabbs { flags: 0, count: 0, start_address: 0, stride: 0 }; }
+                    let expected = old.len() == changed.len()
+                        && old.iter().zip(&changed).all(|(key,g)| *key == title_geometry(g));
+                    assert_eq!(new.matches(&changed), expected);
+                    let run = |compact: bool| {
+                        let start = Instant::now();
+                        for _ in 0..8192 {
+                            if scenario == 0 {
+                                if compact { black_box(title_layout(black_box(&input))); }
+                                else { black_box(black_box(&input).iter().map(title_geometry).collect::<Vec<_>>()); }
+                            } else if compact {
+                                assert_eq!(black_box(&new).matches(black_box(&changed)), expected);
+                            } else {
+                                let gs = black_box(&changed);
+                                let layout = black_box(&old);
+                                assert_eq!(layout.len() == gs.len() && layout.iter().zip(gs)
+                                    .all(|(key,g)| *key == title_geometry(g)), expected);
+                            }
+                        }
+                        start.elapsed().as_nanos()
+                    };
+                    run(false); run(true);
+                    for block in 0..24 {
+                        for compact in if block % 2 == 0 { [false,true,true,false] } else { [true,false,false,true] } {
+                            println!("compact_title_layout,{n}_{mixed}_{scenario},{block},{compact},{}",run(compact));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn an_update_after_the_swap_is_not_a_refit() {
-        let made = TapMade { base_flags: UPDATABLE, layout: Vec::new() };
+        let made = TapMade { base_flags: UPDATABLE, layout: TitleLayout::Empty };
         let refit_flags = blas_base_flags(UPDATABLE | FLAG_PERFORM_UPDATE, true);
         assert!(refits(&made, refit_flags, &[]));
         let demoted = TapMade { base_flags: blas_base_flags(made.base_flags, false), ..made.clone() };

@@ -16,6 +16,11 @@ from victory_launcher.core.cache_status import PipelineCacheFolder, format_bytes
 from victory_launcher.core.recommendations import RecommendationPlan
 from victory_launcher.core.settings_catalog import DisplaySetting, lookup_setting
 from victory_launcher.core.updates import UpdateState, UpdateStatus
+from victory_launcher.core.version_control import (
+    BranchChannel,
+    VersionHistoryState,
+    format_step_list,
+)
 from victory_launcher.ui.markup import esc, make_action_row
 from victory_launcher.ui.responsive import ResponsivePage
 
@@ -205,16 +210,25 @@ def show_update_details_dialog(
     """Show commit comparison and offer a safe fast-forward pull (preserving run.conf)."""
     lines = [status.message]
     if status.local_short and status.remote_short:
+        branch_desc = status.local_branch or (
+            f"detached from {status.return_branch}" if status.return_branch else "detached"
+        )
         lines.append("")
-        lines.append(f"Local commit:  {status.local_short} ({status.local_branch or 'detached'})")
+        lines.append(f"Local commit:  {status.local_short} ({branch_desc})")
         lines.append(f"Remote commit: {status.remote_short} ({status.tracking_ref})")
     if status.checked_at_utc:
         lines.append(f"Last checked:  {status.checked_at_utc}")
     lines.append("")
-    lines.append(
-        "Pulling runs `git pull --ff-only` (only when your working tree is clean) and never alters "
-        "your existing run.conf. If code changed, rebuild VIctory afterwards."
-    )
+    if not status.local_branch and status.return_branch:
+        lines.append(
+            f"Pulling will first return to `{status.return_branch}`, then run `git pull --ff-only` "
+            "(only when your working tree is clean) without touching run.conf. Setup & build checks run automatically afterwards."
+        )
+    else:
+        lines.append(
+            "Pulling runs `git pull --ff-only` (only when your working tree is clean) and never alters "
+            "your existing run.conf. Setup, driver, and build checks run automatically afterwards."
+        )
 
     dialog = Adw.AlertDialog(
         heading="Repository Update Status",
@@ -222,7 +236,12 @@ def show_update_details_dialog(
     )
     dialog.add_response("close", "Close")
     if status.state is UpdateState.UPDATE_AVAILABLE:
-        dialog.add_response("pull", "Pull Safely (ff-only)")
+        btn_lbl = (
+            f"Return to {status.return_branch} & Pull"
+            if (not status.local_branch and status.return_branch)
+            else "Pull Safely (ff-only)"
+        )
+        dialog.add_response("pull", btn_lbl)
         dialog.set_response_appearance("pull", Adw.ResponseAppearance.SUGGESTED)
     dialog.set_default_response("close")
     dialog.set_close_response("close")
@@ -230,6 +249,157 @@ def show_update_details_dialog(
     def _on_resp(_dlg: Adw.AlertDialog, resp: str) -> None:
         if resp == "pull":
             on_pull_and_check()
+
+    dialog.connect("response", _on_resp)
+    dialog.present(parent)
+
+
+def show_revert_confirmation_dialog(
+    parent: Gtk.Window,
+    *,
+    history: VersionHistoryState,
+    predicted_steps: list[str],
+    on_confirm: Callable[[], None],
+) -> None:
+    """Confirm stepping back one commit (`git checkout --detach HEAD~1`) with setup-impact preview."""
+    if history.head is None or history.parent is None:
+        return
+
+    origin_branch = history.current_branch or history.return_branch
+    next_depth = (history.commits_behind_return + 1) if history.is_detached else 1
+    lines = [
+        f"Current commit:  {history.head.label}",
+        f"Previous commit: {history.parent.label}",
+    ]
+    if origin_branch:
+        noun = "commit" if next_depth == 1 else "commits"
+        lines.append(f"Rollback depth:  {next_depth} {noun} behind {origin_branch}")
+    lines.append("")
+    if predicted_steps:
+        lines.append("Setup / build steps touched by this commit:")
+        lines.append(f"• {format_step_list(predicted_steps)}")
+    else:
+        lines.append("This commit did not change setup, driver, or Rust source files.")
+    lines.append("")
+    lines.append(
+        "This checks out the previous commit in detached mode without changing your branch, "
+        "run.conf, saves, or caches. Setup & readiness checks run automatically afterwards, "
+        "and you can click Revert again to step back further."
+    )
+
+    dialog = Adw.AlertDialog(
+        heading="Revert to Previous Version?",
+        body="\n".join(lines),
+    )
+    dialog.add_response("cancel", "Cancel")
+    dialog.add_response("revert", f"Revert to {history.parent.short_sha}")
+    dialog.set_response_appearance("revert", Adw.ResponseAppearance.SUGGESTED)
+    dialog.set_default_response("cancel")
+    dialog.set_close_response("cancel")
+
+    def _on_resp(_dlg: Adw.AlertDialog, resp: str) -> None:
+        if resp == "revert":
+            on_confirm()
+
+    dialog.connect("response", _on_resp)
+    dialog.present(parent)
+
+
+def show_return_to_branch_dialog(
+    parent: Gtk.Window,
+    *,
+    history: VersionHistoryState,
+    predicted_steps: list[str],
+    on_confirm: Callable[[], None],
+) -> None:
+    """Confirm returning from detached rollback back to the user's branch."""
+    if not history.return_branch:
+        return
+
+    lines = []
+    if history.head is not None:
+        lines.append(f"Current commit: {history.head.label}")
+    if history.return_target is not None:
+        lines.append(f"Branch tip ({history.return_branch}): {history.return_target.label}")
+    lines.append("")
+    if predicted_steps:
+        lines.append("Setup / build steps touched when returning:")
+        lines.append(f"• {format_step_list(predicted_steps)}")
+    else:
+        lines.append("No setup, driver, or Rust source changes detected between here and the branch tip.")
+    lines.append("")
+    lines.append(
+        "Your run.conf, saves, and caches stay untouched. Setup & readiness checks will run automatically afterwards."
+    )
+
+    dialog = Adw.AlertDialog(
+        heading=f"Return to {history.return_branch}?",
+        body="\n".join(lines),
+    )
+    dialog.add_response("cancel", "Cancel")
+    dialog.add_response("return", f"Return to {history.return_branch}")
+    dialog.set_response_appearance("return", Adw.ResponseAppearance.SUGGESTED)
+    dialog.set_default_response("cancel")
+    dialog.set_close_response("cancel")
+
+    def _on_resp(_dlg: Adw.AlertDialog, resp: str) -> None:
+        if resp == "return":
+            on_confirm()
+
+    dialog.connect("response", _on_resp)
+    dialog.present(parent)
+
+
+def show_switch_branch_dialog(
+    parent: Gtk.Window,
+    *,
+    current_label: str,
+    target: BranchChannel,
+    predicted_steps: list[str],
+    will_fetch: bool,
+    on_confirm: Callable[[], None],
+) -> None:
+    """Confirm switching the repository checkout to another GitHub release branch/channel."""
+    remote_ref = f"{target.remote}/{target.branch}" if target.remote else target.branch
+    sha_note = f" ({target.remote_short})" if target.remote_short else ""
+    lines = [
+        f"Current: {current_label}",
+        f"Target:  {target.title} · {remote_ref}{sha_note}",
+        "",
+        target.description,
+    ]
+    if target.branch in ("test", "unstable"):
+        lines.append("")
+        lines.append(
+            "Testing branches may require rebuilding patched Mesa, VIctory, shaders, or pipelines. "
+            "You can switch back to Main (Stable) anytime from the home screen."
+        )
+    if predicted_steps:
+        lines.append("")
+        lines.append("Setup / build steps touched by this switch:")
+        lines.append(f"• {format_step_list(predicted_steps)}")
+    elif will_fetch:
+        lines.append("")
+        lines.append(
+            f"Xmemlauncher will fetch the latest commits from {remote_ref}, switch safely, and "
+            "automatically check whether any setup, driver, build, or cache steps need to run again."
+        )
+    lines.append("")
+    lines.append("Your run.conf, saves, and caches are never modified.")
+
+    dialog = Adw.AlertDialog(
+        heading=f"Switch to {target.title}?",
+        body="\n".join(lines),
+    )
+    dialog.add_response("cancel", "Cancel")
+    dialog.add_response("switch", f"Switch to {target.branch}")
+    dialog.set_response_appearance("switch", Adw.ResponseAppearance.SUGGESTED)
+    dialog.set_default_response("cancel")
+    dialog.set_close_response("cancel")
+
+    def _on_resp(_dlg: Adw.AlertDialog, resp: str) -> None:
+        if resp == "switch":
+            on_confirm()
 
     dialog.connect("response", _on_resp)
     dialog.present(parent)
