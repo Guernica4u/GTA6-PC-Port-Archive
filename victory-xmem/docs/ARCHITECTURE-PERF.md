@@ -5402,6 +5402,51 @@ Even after `ff0213a`, `b6bfb70`, `d50eae9`, and `cd7ed51`, driving still produce
 - **Verdict:** **KEPT** and committed on `feat/performance-optimizations-continued`.
 - **User live RT playtest sanity check (`local/run/play-20261208-205037.log`, ~4m 15s in-world `19:51:52..19:56:06`, 1440p FSR 4.1.2 Quality, Ray Tracing ON `xboxbvhbuilder.dll`, `99,863 / 99,863` warm on `041bbafa9512138c`, `image_vm_wait=true`, `direct hardware T#`):** Mean **`36.3 FPS` / median `35.2 FPS` (`26.8–46.1` across `7,313` mean / `11,684` peak draws/f)**, `preparing_ms = 3.83 ms`, `card_busy = 99.4%`, only 1 frame `>= 60 ms` (`95.89 ms`) and `0` `>= 100 ms` across 248 s of live RT play after initial world load, `picked_textures` `touch/settle/pm = 0.00/0.00/0.00 ms`, `0` errors / `0` GPUVM faults / `0` refused copies / `0` clock gaps `> 1.4 s` (max `1.04 s`), `4` new first-use RT PSOs cached cleanly. User approved ending the campaign and merging `feat/performance-optimizations-continued` onto `main` and pushing `origin main` + `fork main`.
 
+## PR #825 — HWRT Foundation (Issue #844 Layer 1, Merged onto `main`)
+
+- **What was taken:** Cherry-picked `-x` PR #825 (`305dfcb`, `feat(hwrt): consolidate native ray tracing foundation`, Tommie Hansen, crediting `@LOCKhart07` and `@dyshay`, 34 files, experimental & off by default unless `VICTORY_HW_RT=1`) onto `feat/hwrt-pr-825` off `main` (`12b7860`), resolved conflicts in `crates/victory-gpu/src/host.rs` (preserving Stage 19 parallel prelude recording alongside `hwrt_interlude` and changing `let mut pooled = Vec::with_capacity(...)` to `pooled.reserve(...)` so the interlude list is not dropped) and `crates/victory-shader/src/emit/mod.rs` (keeping both `RECORDS_RESERVED` and `SLOT_TLAS_BASE..=SLOT_TLAS_MAX`), kept PR #825's exact defaults (documenting `VICTORY_HW_RT_REUSE=1` tip in `docs/HWRT.md`), and fixed the 10-shader `bitcode.rs:1022` panic under `VICTORY_HW_RT=1` (`29d1ae7`, hoisting `Lower::fixed_target` out of `self.rq.skipped_blocks` ancestors so `5d9cdfa`'s LCA handle placement never emits into unlaid-out skipped loop blocks; zero-op when HWRT is off).
+- **Offline verification (`0` warnings):** `victory-shader` **444 passed / 0 failed** (+13 new tests on RX 7900 XT), `victory-gpu` **542 passed / exact 6 known failed** (+100 new HWRT/builder/pool tests), `victory-hle` **179 passed / exact 5 known failed** (+5 new `xboxbvh` tests); `./run.sh shaders VICTORY_HW_RT=1` translated all **25,694 / 25,694** shaders (`0` panics); `./run.sh warm VICTORY_HW_RT=1` built **99,867 / 99,867** pipelines in 115 s (`0` bad/hung/refused on key `1faf266967a736d3`, non-HWRT cache `041bbafa9512138c` unchanged).
+- **Measured Runs (BuildWatch 1440p FSR 4 Quality `downtown`, RX 7900 XT + 7800X3D):**
+  - **Non-HWRT `nort` 2m (`20261208-212941`, go `20:31:24 UTC`, `samples-20261208-212941.csv` vs Stage 19 `202200`):** `49.0` bench avg (`49.3` window mean) / `31.5` 1% low / `21.1` 0.1% low / `73.4` highest (`p50 20.6 / p99 31.8 / max 71.8 ms`, `gpu_wait 6.29`, `prep 2.91`, `15.1 GB` VRAM, `4.2 GB` RAM, `0` errors/faults/misses, clean screenshot) — **zero regression when off**.
+  - **Unbounded default `VICTORY_HW_RT=1` 6m (`play-bench-rt-buildwatch-pr825-hwrt-6m.log`):** Lifted 64/64 programs (`0` losses across `36M` BLAS hits) and ran `+4.7 avg / +6.0 median FPS` faster over the first 28 × 5 s windows (`40.5 / 38.9` vs sw-RT `35.8 / 32.9`, `gpu_wait 9.59 vs 14.98 ms`), but structure memory grew unbounded to `5,257 MB` (`83` 64-MiB blocks) on top of ~`15.8 GB` base VRAM and crashed Xwayland/GPU at `2m 29s` (`20:59:39`, `fps 3.4`, `prep 267 ms`, `longest 643.8 ms`, `structure buffers longest 526.8 ms`).
+  - **Bounded `VICTORY_HW_RT=1 VICTORY_HW_RT_REUSE=1 VICTORY_HW_RT_DEMOTE=1` 6m (`20261208-220729`, go `21:09:12 UTC`, `samples-20261208-220730.csv`) vs software-RT 6m (`20261208-213348`, go `20:35:28 UTC`, `samples-20261208-213350.csv`):**
+
+| Metric (330 s measured, 1440p FSR 4 Quality, RT ON) | sw-RT (`213348`, HWRT off) | **HWRT (`220729`, `REUSE=1 DEMOTE=1`)** | Delta |
+|---|---:|---:|---:|
+| Bench `Average / 1% Low / 0.1% Low` (FPS) | `36.7 / 22.6 / 16.1` | **`42.6 (+5.9, +16.1%) / 26.7 (+4.1, +18.1%)`** / `14.7` | **`+5.9 / +4.1`** |
+| Bench `Lowest / Highest` 1 s (FPS) | `26.2 / 59.6` | **`26.3 / 65.8 (+6.2)`** | **`+0.1 / +6.2`** |
+| Frame-time `p50 / p90 / p95 / p99 / max` (ms) | `27.0 / 33.7 / 36.5 / 44.2 / 74.6` | **`23.2 / 28.5 / 30.6 / 37.4 (-6.8)`** / `141.4` | **`-3.8..-6.8 ms`** |
+| Frames `> 50 ms` / `> 100 ms` & Worst-10% 5 s | `56 / 0` / `29.8 FPS` | **`42 (-25%)`** / `6` / **`35.2 FPS (+5.4)`** | **`+5.4` worst-10%** |
+| Draw buckets `2–4k / 4–6k / 6–8k / 8–10k` (FPS) | `49.9 / 41.5 / 36.4 / 31.6` | **`58.1 / 45.6 / 41.1 / 36.2`** | **`+8.2 / +4.1 / +4.7 / +4.6`** |
+| `gpu_wait_ms / preparing_ms / copy_ms` (ms) | `14.22 / 3.50 / 0.67` | **`9.47 (-4.75)`** / `3.95 (+0.45)` / `0.65` | **`-4.75 ms` GPU** |
+| `texture_late written / new / sharper` (`>50ms`) | `34.9 / 47.5 / 47.1 ms (10/18/17)` | **`24.6 / 35.2 / 35.4 ms (3/0/0)`** | faster streaming |
+| Peak `VRAM / RAM` (GB) & `sysfs power / sclk` | `15.8 / 4.7` / `194 W / 2743` | `18.0 /` **`4.5`** / `205 W / 2706` | `+2.2 GB` VRAM |
+
+- **Additional telemetry (`220729`):** 64/64 programs lifted (`17.0` dispatches/f), `hardware RT losses` = **all `0`** (`67.89M` BLAS hits, `636,848` TLAS lookups), `REUSE=1` reclaimed `16,313` overwritten BLASes (`4,598 MB`, `0` check failures), `DEMOTE=1` demoted `26` idle updatable structures (`40 → 27 MB`), `structure buffers made 136 in 21 ms (longest 0.705 ms)`, `BLAS prep 15.1 s` / `TLAS prep 13.4 s` / `3,438 MB` decoded (targeted by Layers 2–4 `#833`/`#834`/`#842`), `hardware RT structure memory` reached `5,056 MB` (`83` 64-MiB blocks, `0` returned with `PACK=0`; texture manager shrunk textures `8.38 → 3.56 GB` to stay within DXGI budget), `0` errors / `0` HWRT warnings / `0` GPUVM faults / `0` clock gaps `> 1.4 s` (max `1.04 s`), spotless `screenshot.png`.
+- **Verdict:** **MERGED** onto `main` and pushed to `origin main` + `fork main`; proceeding next to rebase Layer 2 (`#833` HWRT Memory).
+
+## PR #833 — HWRT Memory (Issue #844 Layer 2, Merged onto `main`)
+
+- **What was taken:** Cherry-picked `-x` all 4 PR #833 commits above `305dfcb` (`e659cab`, `a4477a8`, `fde29e4`, `9bd893a`, Tommie Hansen, `crates/victory-gpu/src/{builder_lean.rs, hwrt.rs, hwrt/decoded_cache.rs, hwrt/lean_real.rs}`) cleanly onto `feat/hwrt-pr-833` off `main` (`cad7816`) with `0` conflicts and `0` shader/pipeline rewarm (bounds `decoded_ibs` upload cache ownership to 512 MiB with 64 KiB placement-aligned charges, batched LRU eviction, 30 s idle expiry, and stale-admission epoch rejection; adds bounded disjoint-range `Ledger::catch_up` and partitioned `builder_lean` real-allocation tracking; gated behind `VICTORY_HW_RT=1`).
+- **Offline verification (`0` warnings):** `victory` release + `victory-gpu` test builds clean (`0` warnings); `victory-gpu` **558 passed / exact 6 known failed** (+16 new PR #833 tests, `0` regressions).
+- **Measured Run (6-min BuildWatch 1440p FSR 4 Quality `downtown`, `VICTORY_HW_RT=1 VICTORY_HW_RT_REUSE=1 VICTORY_HW_RT_DEMOTE=1`, `20261208-222726-rt-buildwatch`, go `21:29:08 UTC`, `samples-20261208-222728.csv`) vs PR #825 (`20261208-220729`) & sw-RT (`20261208-213348`):**
+
+| Metric (330 s measured, 1440p FSR 4 Quality, RT ON) | sw-RT (`213348`) | PR #825 (`220729`) | **PR #833 (`222726`)** | Delta vs. PR #825 |
+|---|---:|---:|---:|---:|
+| Bench `Average / 1% Low / 0.1% Low` (FPS) | `36.7 / 22.6 / 16.1` | `42.6 / 26.7 / 14.7` | **`44.3 / 27.0 / 16.5`** | **`+1.7 / +0.3 / +1.8`** (`+7.6 / +4.4` vs sw-RT) |
+| Bench `Lowest / Highest` 1 s (FPS) | `26.2 / 59.6` | `26.3 / 65.8` | `22.8` / **`75.5 (+9.7)`** | `+9.7` highest |
+| Frame-time `p50 / p90 / p95 / p99 / max` (ms) | `27.0 / 33.7 / 36.5 / 44.2 / 74.6` | `23.2 / 28.5 / 30.6 / 37.4 / 141.4` | **`22.2 / 28.5 / 30.6 / 37.0 / 108.3`** | **`-1.0` p50, `-0.4` p99, `-33.1` max** |
+| Frames `> 50 ms` / `> 100 ms` | `56 / 0` | `42 / 6` | **`32 (-24%) / 2 (-67%)`** | **`-10` >50ms, `-4` >100ms** |
+| OLS fit `@6.5k / @8.0k` draws (ms / FPS) | `27.53 (36.3) / 30.18 (33.1)` | `23.78 (42.0) / 26.10 (38.3)` | **`23.40 (42.7) / 25.73 (38.9)`** | **`-0.38 / -0.37 ms`** |
+| Draw buckets `2–4k / 4–6k / 6–8k / 8–10k` (FPS) | `49.9 / 41.5 / 36.4 / 31.6` | `58.1 / 45.6 / 41.1 / 36.2` | **`60.2 / 48.3 / 42.2 / 37.9`** | **`+2.1 / +2.7 / +1.1 / +1.7`** |
+| `gpu_wait / prep / copy` (ms) & `BLAS prep` | `14.22 / 3.50 / 0.67` / — | `9.47 / 3.95 / 0.65` / `15,101 ms` | **`9.14 / 3.97 / 0.61` / `11,805 ms (-21.8%)`** | **`-3.3 s` BLAS prep** |
+| `Shared GPU (GTT)` / `System RAM` / `Tex` (HUD) | `9.64 / 21.2 / 8.38 GB` | `13.58 / 23.7 / 3.56 GB` | **`9.64 / 21.0 / 4.75 GB`** | **`-3.94 GB` GTT / `-2.7 GB` RAM / `+1.19 GB` tex!** |
+| `texture_late written / new / sharper` (`>50ms`) | `34.9 / 47.5 / 47.1 ms (10/18/17)` | `24.6 / 35.2 / 35.4 ms (3/0/0)` | **`19.8 / 35.2 / 34.8 ms (4/1/0)`** | **`-19.4%` written_to_shown** |
+| Peak `VRAM / RAM` (GB) & `sysfs power / sclk` | `15.8 / 4.7` / `194 W / 2743` | `18.0 / 4.5` / `205 W / 2706` | `18.6 / 4.8` / `205 W / 2724` | `99.7%` card busy |
+
+- **Additional telemetry (`222726`):** `DecodedCache` capped cleanly at `peak_charged_bytes = 536,870,912` (**512.0 MiB** exact), `447.6 MiB` end (`6,946` entries), `597,926` hits / `78,260` misses (`88.4%` hit rate), `38,136` evicted + `33,178` expired (`0` oversized, `0` stale); `64/64` RT programs lifted, `hardware RT losses` = **all `0`** (`70.9M` BLAS hits, `653,471` TLAS lookups), `REUSE=1` reclaimed `16,177` overwritten BLASes (`3,573 MB`, `0` check failures), `0` errors / `0` HWRT warnings / `0` GPUVM faults / `0` pipeline misses / `0` clock gaps `> 1.4 s` (max `1.04 s`), spotless `screenshot.png`.
+- **Verdict:** **MERGED** onto `main` and pushed to `origin main` + `fork main`; proceeding next to rebase Layer 3 (`#834` HWRT Geometry).
+
 
 
 

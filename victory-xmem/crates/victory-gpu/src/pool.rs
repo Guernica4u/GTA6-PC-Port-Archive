@@ -335,6 +335,8 @@ struct Block<B> {
     out: u64,
     leaving: u64,
     draining: bool,
+    /// Bytes moved out since this structure block was marked draining.
+    moved: u64,
     /// When it was found empty (ms; 0: it holds pieces, or was not looked
     /// at since its last one came back).
     empty_since: u64,
@@ -366,6 +368,8 @@ struct Pool<B> {
     /// No new block is asked for before this time after one was refused
     /// ([`Pool::grow`]).
     retry_growth_at: u64,
+    /// Draining blocks reused for want of space elsewhere.
+    refilled: u64,
     /// Prefer fullest matching-size-class non-empty block first so sparse
     /// blocks naturally drain and return to the driver.
     fullest: bool,
@@ -410,6 +414,7 @@ impl<B: Clone> Pool<B> {
             piece_most: block,
             rest,
             retry_growth_at: 0,
+            refilled: 0,
             fullest: false,
         }
     }
@@ -486,8 +491,9 @@ impl<B: Clone> Pool<B> {
         block.used_to = block.used_to.max(start + len);
         block.out += len;
         block.empty_since = 0;
+        let memory = block.memory.clone();
         if std::mem::take(&mut block.draining) {
-            REFILLED.fetch_add(1, Ordering::Relaxed);
+            self.refilled += 1;
         }
         Some((
             Piece {
@@ -495,7 +501,7 @@ impl<B: Clone> Pool<B> {
                 start,
                 len,
             },
-            block.memory.clone(),
+            memory,
             again,
         ))
     }
@@ -607,6 +613,86 @@ impl<B: Clone> Pool<B> {
         Some(res)
     }
 
+    /// A piece of `len` bytes for what is moved out of a block being
+    /// emptied ([`Pool::mark_draining`]): in the fullest block not being
+    /// emptied that has a range for it. Never a new block, and never a
+    /// block being emptied: `None` when the others have no range for it.
+    fn take_packed(&mut self, len: u64, align: u64) -> Option<(Piece, B)> {
+        if len == 0 || len > self.piece_most {
+            return None;
+        }
+        let mut fullest: Vec<(std::cmp::Reverse<u64>, usize)> = self
+            .blocks
+            .iter()
+            .enumerate()
+            .filter_map(|(i, b)| Some((std::cmp::Reverse(b.as_ref().filter(|b| !b.draining)?.out), i)))
+            .collect();
+        fullest.sort_unstable();
+        let (i, start) = fullest
+            .into_iter()
+            .find_map(|(_, i)| Some((i, self.blocks[i].as_mut()?.free.take(len, align)?)))?;
+        let block = self.blocks[i].as_mut()?;
+        if block.out == 0 {
+            block.small = Some(len <= SMALL);
+        }
+        block.used_to = block.used_to.max(start + len);
+        block.out += len;
+        block.empty_since = 0;
+        Some((
+            Piece {
+                block: i,
+                start,
+                len,
+            },
+            block.memory.clone(),
+        ))
+    }
+
+    /// Marks the emptiest blocks to be emptied ([`drain_pick`], with
+    /// `reserve` bytes left free in the others): no piece is cut from them
+    /// while another block has room ([`Pool::take_piece`]), and what they
+    /// hold may be moved out ([`Pool::take_packed`]). A block stays marked
+    /// until it is empty or a piece is cut from it for want of room. How
+    /// many were marked now.
+    fn mark_draining(&mut self, reserve: u64) -> usize {
+        let blocks: Vec<(usize, u64, bool)> = self
+            .blocks
+            .iter()
+            .enumerate()
+            .filter_map(|(i, b)| b.as_ref().map(|b| (i, b.out, b.draining)))
+            .collect();
+        let picked = drain_pick(&blocks, reserve);
+        for &i in &picked {
+            if let Some(b) = self.blocks[i].as_mut() {
+                b.draining = true;
+                b.moved = 0;
+            }
+        }
+        picked.len()
+    }
+
+    /// The blocks being emptied: their place and the bytes pieces hold in
+    /// each.
+    fn draining(&self) -> Vec<(usize, u64)> {
+        self.blocks
+            .iter()
+            .enumerate()
+            .filter_map(|(i, b)| Some((i, b.as_ref().filter(|b| b.draining)?.out)))
+            .collect()
+    }
+
+    /// [`Pool::give_now`], and whether `piece` was the last of a block being
+    /// emptied: `Some(moved)` then, `moved` if any of its content was moved
+    /// out since it was marked ([`Block::moved`]) rather than all of it let
+    /// go by its owners.
+    fn give_marked(&mut self, piece: Piece, now: u64) -> (Vec<B>, Option<bool>) {
+        let marked = self.blocks[piece.block]
+            .as_ref()
+            .filter(|b| b.draining && b.out == piece.len)
+            .map(|b| b.moved > 0);
+        (self.give_now(piece, now), marked)
+    }
+
     /// A new block from `make`, unless one was refused less than 500 ms ago
     /// (codec-d/cool_fox 08e4574d: a refused 64 MiB block is not asked for
     /// again for each small texture; the blocks there are still used).
@@ -638,6 +724,7 @@ impl<B: Clone> Pool<B> {
             out: 0,
             leaving: 0,
             draining: false,
+            moved: 0,
             empty_since: 0,
             small: None,
         });
@@ -650,6 +737,40 @@ impl<B: Clone> Pool<B> {
         }
         self.resting_bytes += piece.len;
         self.resting.push_back((now + self.rest, piece));
+    }
+
+    /// `piece` given back by an owner that kept it until nothing the card
+    /// was told names it any more: free at once, with no [`REST`]. Returns
+    /// the empty blocks past the kept ones, as [`Pool::rested`] does, when
+    /// this emptied its block.
+    fn give_now(&mut self, piece: Piece, now: u64) -> Vec<B> {
+        let Some(block) = self.blocks[piece.block].as_mut() else {
+            return Vec::new();
+        };
+        block.out = block.out.saturating_sub(piece.len);
+        block.free.give(piece.start, piece.len);
+        if block.free.whole(self.block) {
+            self.reclaim(now, SPARES.load(Ordering::Relaxed), true)
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// For the report: the bytes free in its blocks' ranges (resting pieces
+    /// are not) and the largest of those ranges.
+    fn free(&self) -> (u64, u64) {
+        let ranges = || self.blocks.iter().flatten().flat_map(|b| b.free.0.values().copied());
+        (ranges().sum(), ranges().max().unwrap_or(0))
+    }
+
+    /// For the reports: its blocks by the tenth of them that pieces hold
+    /// (0 to 10 % first; a full block counts in the last).
+    fn deciles(&self) -> [u64; 10] {
+        let mut out = [0; 10];
+        for block in self.blocks.iter().flatten() {
+            out[(block.out.min(BLOCK) * 10 / BLOCK).min(9) as usize] += 1;
+        }
+        out
     }
 
     /// Makes the pieces that rested long enough free, and returns empty
@@ -800,7 +921,6 @@ pub(crate) fn in_holes() -> [u64; 2] {
 
 static GOING: AtomicU64 = AtomicU64::new(0);
 static GONE: AtomicU64 = AtomicU64::new(0);
-static REFILLED: AtomicU64 = AtomicU64::new(0);
 
 struct Going(#[allow(dead_code)] ID3D12Heap);
 
@@ -856,13 +976,298 @@ pub(crate) fn drain(only: &[usize]) {
 pub(crate) fn drains() -> [u64; 5] {
     let (each, _) = texture_blocks();
     let count = |of: fn(&Standing) -> bool| each.iter().flatten().filter(|b| of(b)).count() as u64;
+    // (Only textures' blocks were ever marked in this pool: its count is
+    // what the one counter of all pools was.)
+    let refilled = lock(&TEXTURES).refilled;
     [
         count(|_| true),
         count(|b| b.draining),
         count(|b| b.draining && b.out == b.leaving),
         GONE.load(Ordering::Relaxed),
-        REFILLED.load(Ordering::Relaxed),
+        refilled,
     ]
+}
+
+/// A block of host ray-tracing structures (`crate::hwrt`): a buffer of
+/// [`BLOCK`] bytes in the structures' state, and its GPU address.
+///
+/// Ours. Each bottom-level structure had a buffer of its own: 73,703 made
+/// in a three-minute drive (6.9 s of it, the longest 73 ms), 7,800 alive
+/// losing 364 MB to the 64 KiB their placement is rounded to
+/// (play-20261203-052917).
+#[derive(Clone)]
+pub(crate) struct Structures(pub(crate) ID3D12Resource, pub(crate) u64);
+// SAFETY: D3D12 resources are free-threaded.
+unsafe impl Send for Structures {}
+
+/// Empty blocks of structures kept.
+const STRUCTURES_KEPT: usize = 1;
+/// A structure's piece starts at a multiple of this and is as many bytes:
+/// the layer under us makes one object for each place in a block a structure
+/// was ever built at and keeps it while the block lives, and at 256 bytes
+/// (what a structure needs) a block has 262,144 places.
+pub(crate) const STRUCTURE_GRAIN: u64 = 4096;
+
+/// Which blocks a structure is cut from, by how long it is expected to
+/// live. A structure that soon goes (one built and then compacted into
+/// another, or freed) left, among those that stay, a hole no block was ever
+/// empty around: 26 blocks held 888 MB of structures at the end of a run,
+/// 431 MB of them free in holes, and none was given back.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Lived {
+    Short = 0,
+    Long = 1,
+    /// Updatable ones, when sparse blocks are emptied (`crate::hwrt`'s
+    /// `VICTORY_HW_RT_PACK`; with the long-lived otherwise): they are never
+    /// moved, and one of them in a block of the long-lived keeps it from
+    /// ever being empty.
+    Updatable = 2,
+}
+
+/// How many [`Lived`] there are.
+const LIVED: usize = 3;
+
+/// The blocks of structures, by [`Lived`]: no block holds pieces of two.
+static STRUCTURES: [Mutex<Pool<Structures>>; LIVED] =
+    [const { Mutex::new(Pool::new(STRUCTURES_KEPT)) }; LIVED];
+/// By [`Lived`]: bytes of the pieces structures hold now; blocks made and
+/// given back since the start.
+static STRUCTURES_HELD: [AtomicU64; LIVED] = [const { AtomicU64::new(0) }; LIVED];
+static STRUCTURE_BLOCKS: [[AtomicU64; 2]; LIVED] = [const { [const { AtomicU64::new(0) }; 2] }; LIVED];
+
+/// Blocks of the long-lived are marked to be emptied only while more than
+/// a quarter of their bytes is free, this many blocks' worth at least
+/// ([`drain_pick`]).
+const DRAIN_FREE_BLOCKS: u64 = 4;
+
+/// The blocks to mark for emptying now, of `blocks` (each one's place, the
+/// bytes pieces hold in it, and whether it is marked already): the emptiest
+/// first, while what all the marked ones hold fits the free bytes of the
+/// others with `reserve` to spare (the room new pieces take meanwhile, so
+/// that the emptying makes no new block). None while a quarter or less of
+/// the blocks' bytes is free, or less than [`DRAIN_FREE_BLOCKS`] blocks'
+/// worth; an empty block is not marked (it is the one kept, or goes).
+fn drain_pick(blocks: &[(usize, u64, bool)], reserve: u64) -> Vec<usize> {
+    let alive = blocks.len() as u64 * BLOCK;
+    let free = alive.saturating_sub(blocks.iter().map(|b| b.1).sum());
+    if free < DRAIN_FREE_BLOCKS * BLOCK || free * 4 <= alive {
+        return Vec::new();
+    }
+    let room = |out: u64| BLOCK.saturating_sub(out);
+    let mut leaving: u64 = blocks.iter().filter(|b| b.2).map(|b| b.1).sum();
+    let mut rest: u64 = blocks.iter().filter(|b| !b.2).map(|b| room(b.1)).sum();
+    let mut open: Vec<(u64, usize)> = blocks.iter().filter(|b| !b.2 && b.1 > 0).map(|b| (b.1, b.0)).collect();
+    open.sort_unstable();
+    let mut picked = Vec::new();
+    for (out, i) in open {
+        if leaving + out + reserve + room(out) > rest {
+            break;
+        }
+        leaving += out;
+        rest -= room(out);
+        picked.push(i);
+    }
+    picked
+}
+
+/// Emptying sparse blocks of the long-lived, since the start: 0 blocks
+/// marked, 1 marked blocks whose last piece its owner let go with none of
+/// their content moved out, 2 with some moved out, 3 and 4 the blocks given
+/// back to the card at those two moments.
+static DRAINED: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+/// Bytes of the pieces whose content was moved to another block and that
+/// are not free yet (the card may still read them), and the most that was.
+static MOVED_HELD: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// A piece of a block of structures: given back when dropped and free at
+/// once, with no [`REST`] (a texture's piece comes back the moment the
+/// title lets its texture go; this one does not). Whoever may still name its
+/// bytes on the card holds it (or an `Arc` of it) until the card is past
+/// them: the structure's owner retires it (`crate::host::retire`), a list
+/// that names it holds it until its reset (`HostList::hold`). The last of
+/// them to let go drops it, as it would the buffer of a structure that has
+/// one of its own.
+///
+/// The flag: its content was moved to another block ([`structure_moved`]).
+pub(crate) struct StructurePiece(Piece, Lived, AtomicBool);
+
+impl StructurePiece {
+    pub(crate) fn bytes(&self) -> u64 {
+        self.0.len
+    }
+
+    /// Its block's place among those of its [`Lived`].
+    pub(crate) fn block(&self) -> usize {
+        self.0.block
+    }
+
+    pub(crate) fn lived(&self) -> Lived {
+        self.1
+    }
+}
+
+impl Drop for StructurePiece {
+    fn drop(&mut self) {
+        let set = self.1 as usize;
+        STRUCTURES_HELD[set].fetch_sub(self.0.len, Ordering::Relaxed);
+        if self.2.load(Ordering::Relaxed) {
+            MOVED_HELD[0].fetch_sub(self.0.len, Ordering::Relaxed);
+        }
+        let (dropped, marked) = lock(&STRUCTURES[set]).give_marked(self.0, now());
+        if let Some(moved) = marked {
+            DRAINED[1 + usize::from(moved)].fetch_add(1, Ordering::Relaxed);
+            DRAINED[3 + usize::from(moved)].fetch_add(dropped.len() as u64, Ordering::Relaxed);
+        }
+        let_structures_go(set, dropped);
+    }
+}
+
+/// The structure in `piece` was copied to a piece of another block
+/// ([`structure_packed`]) that stands in its place from now on: `piece`
+/// goes when the card is past it, and its block is one whose content was
+/// moved out ([`Block::moved`]).
+pub(crate) fn structure_moved(piece: &StructurePiece) {
+    if piece.2.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let held = MOVED_HELD[0].fetch_add(piece.0.len, Ordering::Relaxed) + piece.0.len;
+    MOVED_HELD[1].fetch_max(held, Ordering::Relaxed);
+    if let Some(block) = lock(&STRUCTURES[piece.1 as usize]).blocks[piece.0.block].as_mut() {
+        block.moved += piece.0.len;
+    }
+}
+
+/// Marks sparse blocks of the long-lived to be emptied
+/// ([`Pool::mark_draining`], `reserve` bytes left free in the others), and
+/// tells the ones being emptied now: each one's place and the bytes
+/// structures hold in it.
+pub(crate) fn structures_mark(reserve: u64) -> Vec<(usize, u64)> {
+    let mut pool = lock(&STRUCTURES[Lived::Long as usize]);
+    let marked = pool.mark_draining(reserve);
+    DRAINED[0].fetch_add(marked as u64, Ordering::Relaxed);
+    pool.draining()
+}
+
+/// A piece for a long-lived structure of `bytes` moved out of a block being
+/// emptied ([`Pool::take_packed`]), the block's buffer and the piece's GPU
+/// address. `None`: no block that stays has room for it (never a new one).
+pub(crate) fn structure_packed(bytes: u64) -> Option<(StructurePiece, ID3D12Resource, u64)> {
+    let set = Lived::Long as usize;
+    let len = bytes.max(1).next_multiple_of(STRUCTURE_GRAIN);
+    let (piece, Structures(buffer, base)) = lock(&STRUCTURES[set]).take_packed(len, STRUCTURE_GRAIN)?;
+    STRUCTURES_HELD[set].fetch_add(piece.len, Ordering::Relaxed);
+    Some((StructurePiece(piece, Lived::Long, AtomicBool::new(false)), buffer, base + piece.start))
+}
+
+/// Blocks of the long-lived alive (made less given back; no lock).
+pub(crate) fn long_structure_blocks() -> u64 {
+    let [made, back] = &STRUCTURE_BLOCKS[Lived::Long as usize];
+    made.load(Ordering::Relaxed).saturating_sub(back.load(Ordering::Relaxed))
+}
+
+/// For the report: the emptying of sparse blocks of the long-lived.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct StructurePack {
+    /// Blocks marked since the start, and marked now.
+    pub(crate) marked: u64,
+    pub(crate) draining: u64,
+    /// Marked blocks that became empty, since the start: by their owners
+    /// letting every piece go, and with some of their content moved out;
+    /// and the blocks given back to the card at those moments.
+    pub(crate) emptied: [u64; 2],
+    pub(crate) back: [u64; 2],
+    /// Marked blocks a piece was cut from for want of room in the others.
+    pub(crate) refilled: u64,
+    /// Bytes of pieces moved out and not free yet, and the most that was.
+    pub(crate) moved_held: [u64; 2],
+    /// The blocks by the tenth of them that structures hold.
+    pub(crate) tenths: [u64; 10],
+}
+
+pub(crate) fn structure_pack() -> StructurePack {
+    let pool = lock(&STRUCTURES[Lived::Long as usize]);
+    let d = |i: usize| DRAINED[i].load(Ordering::Relaxed);
+    StructurePack {
+        marked: d(0),
+        draining: pool.draining().len() as u64,
+        emptied: [d(1), d(2)],
+        back: [d(3), d(4)],
+        refilled: pool.refilled,
+        moved_held: MOVED_HELD.each_ref().map(|n| n.load(Ordering::Relaxed)),
+        tenths: pool.deciles(),
+    }
+}
+
+/// Blocks of structures with nothing in them, past the kept ones: every
+/// piece of them was given back past the submissions that named it, and the
+/// buffer goes as any other.
+fn let_structures_go(set: usize, dropped: Vec<Structures>) {
+    STRUCTURE_BLOCKS[set][1].fetch_add(dropped.len() as u64, Ordering::Relaxed);
+    for Structures(buffer, _) in dropped {
+        crate::host::retire_resource(buffer);
+    }
+}
+
+/// A piece for a structure of `bytes` (rounded up to [`STRUCTURE_GRAIN`])
+/// in the blocks of those that live as long (`lived`), the block's buffer
+/// and the piece's GPU address; `make` makes a block when none has room.
+/// `None` for one of more than half a block, or when `make` made none: the
+/// structure then has a buffer of its own.
+pub(crate) fn structure(
+    bytes: u64,
+    lived: Lived,
+    make: impl FnMut() -> Option<Structures>,
+) -> Option<(StructurePiece, ID3D12Resource, u64)> {
+    let set = lived as usize;
+    let len = bytes.max(1).next_multiple_of(STRUCTURE_GRAIN);
+    let mut dropped = Vec::new();
+    let mut made = 0;
+    let mut make = make;
+    let taken = lock(&STRUCTURES[set]).take_piece(len, STRUCTURE_GRAIN, now(), Ripe::ALL, true, &mut dropped, || {
+        let block = make();
+        made += u64::from(block.is_some());
+        block
+    });
+    STRUCTURE_BLOCKS[set][0].fetch_add(made, Ordering::Relaxed);
+    let_structures_go(set, dropped);
+    let (piece, Structures(buffer, base), _) = taken?;
+    STRUCTURES_HELD[set].fetch_add(piece.len, Ordering::Relaxed);
+    Some((StructurePiece(piece, lived, AtomicBool::new(false)), buffer, base + piece.start))
+}
+
+/// The blocks of structures of one [`Lived`], for the report.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct StructureBlocks {
+    /// Blocks alive.
+    pub(crate) blocks: u64,
+    /// Bytes structures hold in them.
+    pub(crate) held: u64,
+    /// Bytes of pieces given back that rest: none, a structure's piece is
+    /// free at once ([`Pool::give_now`]). Read from the pool, to show it.
+    pub(crate) resting: u64,
+    /// Bytes free in them, and the largest free range of any.
+    pub(crate) free: u64,
+    pub(crate) largest: u64,
+    /// Blocks made and given back since the start.
+    pub(crate) made: u64,
+    pub(crate) back: u64,
+}
+
+/// For the report: the blocks of structures, by [`Lived`] (short first).
+pub(crate) fn structures() -> [StructureBlocks; LIVED] {
+    std::array::from_fn(|set| {
+        let pool = lock(&STRUCTURES[set]);
+        let (free, largest) = pool.free();
+        StructureBlocks {
+            blocks: pool.blocks() as u64,
+            held: STRUCTURES_HELD[set].load(Ordering::Relaxed),
+            resting: pool.resting_bytes,
+            free,
+            largest,
+            made: STRUCTURE_BLOCKS[set][0].load(Ordering::Relaxed),
+            back: STRUCTURE_BLOCKS[set][1].load(Ordering::Relaxed),
+        }
+    })
 }
 
 static STAGED: AtomicU64 = AtomicU64::new(0);

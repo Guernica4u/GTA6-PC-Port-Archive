@@ -3581,6 +3581,9 @@ pub fn title_memory_remapped(at: usize, len: usize) {
 /// its bits ([`PUBLISHED`]) with no view behind it.
 pub fn title_memory_unmapping(at: usize, len: usize) {
     crate::texback::remapped(at, len);
+    // (Host ray-tracing structures filed at that address go; hardware ray
+    // tracing only.)
+    crate::hwrt::title_memory_freed(at, len);
     forget_views(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     let mut g = title_memory_changed(at, len);
     if CHANGING.get().0 && len != 0 {
@@ -3748,6 +3751,13 @@ pub fn title_memory_mapped_batch(runs: &[(usize, usize, usize, u64, bool)]) {
 }
 
 pub fn title_memory_freed(at: usize, len: usize) {
+    // (Host ray-tracing structures filed at that address go, hardware ray
+    // tracing only; a whole allocation by its extent, as no budget evicts
+    // them.)
+    if crate::hwrt::requested() {
+        let len = if len != 0 { len } else { allocation_end(at, at) - at };
+        crate::hwrt::title_memory_freed(at, len);
+    }
     if len != 0 {
         crate::descriptor::host::remapped(at, len);
         forget_views(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));

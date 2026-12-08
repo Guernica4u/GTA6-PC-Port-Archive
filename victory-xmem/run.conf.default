@@ -323,6 +323,69 @@ VICTORY_BAKE_SOURCES_ONLY=1
 # label: Ray tracing look-ahead
 VICTORY_BVH_LOOKAHEAD=
 
+# Hardware ray tracing: the title's structure walks become DXR 1.1 ray queries
+# on structures the host builds. Experimental; needs DXR 1.1 and ray tracing
+# on, uses more card memory, and shaders are prepared again once after a
+# change. The switches below do nothing without it.
+# label: Hardware ray tracing
+VICTORY_HW_RT=
+
+# Hardware ray tracing: 0 builds an updated structure again each time instead
+# of refitting it. On by default with hardware ray tracing.
+# label: Hardware RT: refit updates
+VICTORY_HW_RT_REFIT=1
+
+# Hardware ray tracing: 0 gives every bottom-level structure a buffer of its
+# own instead of a piece of a shared block. On by default with hardware ray
+# tracing.
+# label: Hardware RT: shared blocks
+VICTORY_HW_RT_ARENA=1
+
+# Hardware ray tracing: updatable structures the title stopped updating are
+# built again compact (much smaller) until it updates them again.
+# Experimental.
+# label: Hardware RT: compact idle structures
+VICTORY_HW_RT_DEMOTE=
+
+# Hardware ray tracing: sparse blocks of long-lived structures are emptied
+# into fuller ones and given back to the card. Experimental.
+# label: Hardware RT: return sparse blocks
+VICTORY_HW_RT_PACK=
+
+# Hardware ray tracing: host structures of the structures the title has
+# written over are dropped; without it their memory grows all play long.
+# Experimental.
+# label: Hardware RT: drop overwritten structures
+VICTORY_HW_RT_REUSE=
+
+# Hardware ray tracing, diagnostic: counts which kept structures the title
+# has written over (log only).
+# label: Hardware RT: count overwritten structures
+VICTORY_HW_RT_NAMED=
+
+# Hardware ray tracing, diagnostic: with the count above on, the structures
+# kept are listed in the log once a minute. Long.
+# label: Hardware RT: list kept structures
+VICTORY_HW_RT_NAMED_DUMP=
+
+# Hardware ray tracing: the title's own structure builder runs only for the
+# builds whose size the title reads back. Experimental; a program left on the
+# software walk then shows a wrong picture (counted in the log).
+# label: Hardware RT: lean builder
+VICTORY_HW_RT_LEAN_BUILDER=
+
+# Hardware ray tracing, diagnostic: 0 finds and counts the structure walks but
+# lifts none (every program keeps its software walk). On by default with
+# hardware ray tracing; shaders are prepared again once after a change.
+# label: Hardware RT: lift the walks
+VICTORY_HW_RT_LIFT=1
+
+# Hardware ray tracing, diagnostic: print to stderr each structure walk lifted
+# or not and why (2, 3: more detail).
+# choices: 1|2|3
+# label: Hardware RT: say why
+VICTORY_HW_RT_WHY=
+
 # group: Misc
 
 # PC-style keyboard and mouse controls (see Controls in the README).
