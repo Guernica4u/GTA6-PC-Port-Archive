@@ -16,53 +16,26 @@ pub(super) struct Snapshot {
     pub(super) present_ms: f64,
     pub(super) low1_fps: f64,
     pub(super) draws: u64,
-    /// The mean of the draws over the whole time open (in play only).
-    #[allow(dead_code)] // (kept for the figures the large panel shows)
-    pub(super) draws_avg: u64,
     /// Draws a frame recorded but not run (no host pipeline for their shaders yet).
     pub(super) skipped: u64,
     pub(super) width: u32,
     pub(super) height: u32,
     pub(super) gpu_name: String,
-    // Byte counts. A failed query is distinct from a measured zero.
-    #[allow(dead_code)] // (kept for the figures the large panel shows)
-    pub(super) vram_local: Option<(u64, u64)>, // process usage, OS budget
     pub(super) vram_dedicated: Option<u64>,    // adapter capacity
-    /// Frame generation: frames shown for each rendered one (0: off), whether
-    /// it is AMD's, and the screen's frames a second.
-    pub(super) generation: (u32, bool),
+    /// Frames shown for each rendered frame (0: off).
+    pub(super) generation: u32,
     /// The frames a second the screen shows (generated ones included).
     pub(super) screen_fps: f64,
     pub(super) cpu_name: String,
     pub(super) cpu_pct: f32,
-    /// Each logical processor's share.
-    pub(super) cores_pct: Vec<f32>,
+    pub(super) threads: usize,
     pub(super) sys_ram_used_gb: f64,
     pub(super) sys_ram_total_gb: f64,
-    /// Over the last minute: fps (average, lowest, highest), frame-time percentiles and draws.
-    #[allow(dead_code)] // (kept for the figures the large panel shows)
-    pub(super) fps_avg: f64,
-    /// The frame time 0.01 % of the session's frames are over (the 0.01 % low's).
-    #[allow(dead_code)] // (kept for the figures the large panel shows)
-    pub(super) p9999_ms: f32,
-    /// Frames over 100 ms in the last minute.
-    #[allow(dead_code)] // (kept for the figures the large panel shows)
-    pub(super) stalls: usize,
-    /// The scene's size and the DLSS mode ("" without DLSS).
-    #[allow(dead_code)] // (kept for the figures the large panel shows)
-    pub(super) dlss: String,
     /// What upscales the picture, with its mode where known.
     pub(super) upscaler: String,
     /// The card's and the processor's sensors.
     pub(super) hw: sensors::Reading,
     pub(super) counted: bool,
-    #[allow(dead_code)] // (kept for the figures the large panel shows)
-    pub(super) on_target: f32,
-    /// The same for 60 fps (the 30 fps one is `on_target`).
-    #[allow(dead_code)] // (kept for the figures the large panel shows)
-    pub(super) on_target60: f32,
-    #[allow(dead_code)] // (kept for the figures the large panel shows)
-    pub(super) session_s: u64,
 }
 
 impl Snapshot {

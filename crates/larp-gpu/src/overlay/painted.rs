@@ -11,7 +11,7 @@ mod sensors;
 mod small;
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -21,7 +21,7 @@ use paint::Snapshot;
 use super::perf::Size;
 
 /// What the painting thread is given: the figures, larp's own ones, and the size to paint.
-type Ask = (Recorder, Rates, f64, f32, Size);
+type Ask = (Vec<f32>, Rates, f32, Size);
 
 /// The rates over the last painting's while: the draws a frame makes, the title's frames and the
 /// presents a second.
@@ -34,34 +34,8 @@ struct Rates {
 
 /// How often the bars are painted anew.
 const EVERY: Duration = Duration::from_millis(500);
-/// What the graphs cover.
-const GRAPH_MS: f64 = 30_000.0;
 /// What the percentiles cover.
 const MINUTE_MS: f64 = 60_000.0;
-/// The bins of the session's histogram ([`FINE_BINS`] and [`COARSE_BINS`]).
-const SESS_BINS: usize = FINE_BINS + COARSE_BINS;
-/// Up to 250 ms a bin each 0.1 ms, then a bin each 10 ms up to 5 s (a longer frame is in the
-/// last): a pause of a second is not read as one of 250 ms.
-const FINE_BINS: usize = 2500;
-const COARSE_BINS: usize = 475;
-
-/// The histogram's bin of a frame time.
-fn bin_of(ms: f32) -> usize {
-    if ms < 250.0 {
-        (ms.max(0.0) * 10.0) as usize
-    } else {
-        (FINE_BINS + ((ms - 250.0) / 10.0) as usize).min(SESS_BINS - 1)
-    }
-}
-
-/// The frame time in the middle of a bin.
-fn bin_ms(bin: usize) -> f32 {
-    if bin < FINE_BINS {
-        (bin as f32 + 0.5) / 10.0
-    } else {
-        250.0 + ((bin - FINE_BINS) as f32 + 0.5) * 10.0
-    }
-}
 /// After the panel opens, frames are not counted for this long (the first
 /// frames after a load or a switch are not the game's usual ones).
 const WARM_MS: f64 = 2000.0;
@@ -83,23 +57,6 @@ static SLEEP_MS: AtomicU32 = AtomicU32::new(u32::MAX);
 static PRESENT_MS: AtomicU32 = AtomicU32::new(u32::MAX);
 /// The draws and dispatches a frame dropped in the second just counted, as f32 bits.
 static DROPPED: AtomicU32 = AtomicU32::new(u32::MAX);
-
-/// A counted frame's time added to the session's (all, at 30 fps or better, at 60 or better): its
-/// real length, however long (the histogram keeps a long pause as one of its last bin).
-fn add_time(t: [f64; 3], ms: f32) -> [f64; 3] {
-    let ms = f64::from(ms);
-    [t[0] + ms, t[1] + if ms <= 33.4 { ms } else { 0.0 }, t[2] + if ms <= 16.7 { ms } else { 0.0 }]
-}
-
-/// `part` of `all`, in percent (0 before there is any).
-fn share_of(part: f64, all: f64) -> f32 {
-    if all > 0.0 { (part / all * 100.0) as f32 } else { 0.0 }
-}
-
-/// The draws and the frames of an interval added to the run's (the average is over frames).
-fn add_draws(sum: (u64, u64), draws: u64, frames: u32) -> (u64, u64) {
-    (sum.0 + draws, sum.1 + u64::from(frames))
-}
 
 /// The draws and dispatches the host dropped a frame, of the second just counted.
 pub(crate) fn dropped(per_frame: f64) {
@@ -132,57 +89,18 @@ fn figure(a: &AtomicU32) -> f32 {
 /// (0: not yet).
 static OUTPUT: AtomicU64 = AtomicU64::new(0);
 
-/// The frames frame generation shows for each of the title's (1: none), as the painting last saw it.
-static SHOWN: AtomicU32 = AtomicU32::new(1);
-
-/// Whether our own presents are the generated frames' too (not through Streamline, which presents
-/// them itself): the frames shown for a title's frame are then those our presents counted.
-static OWN_PRESENTS: AtomicBool = AtomicBool::new(false);
-
-/// The usual frame time (the median of the last 30 s), as f32 bits: figured by the painting thread
-/// at each painting, read by the presents to mark a stutter.
-static USUAL: AtomicU32 = AtomicU32::new(0);
-
-/// The frames frame generation showed for a title's frame: the `presented` since the last one
-/// where our presents are the generated ones too (never over the `configured` multiplier, nor
-/// under one), the multiplier otherwise.
-fn frames_shown(configured: u32, own_presents: bool, presented: u64) -> u32 {
-    let configured = configured.max(1);
-    if configured > 1 && own_presents {
-        (presented.min(u64::from(configured)) as u32).max(1)
-    } else {
-        configured
-    }
-}
-
 /// The frames recorded while the panel shows.
 struct Recorder {
     start: Instant,
-    /// The last 30 s of frames: when it ended (ms since `start`), its time,
-    /// whether it was a stutter, whether it counts, and the frames frame generation showed for it
-    /// (kept with it: a change of the multiplier is not applied to the frames before).
-    frames: VecDeque<(f64, f32, bool, bool, u8)>,
-    /// The last minute's counted frame times, and the session's histogram.
     minute: VecDeque<(f64, f32)>,
-    session: Vec<u32>,
-    worst: f32,
-    /// The session's stutters (the frames the graph marks).
-    stalls: usize,
-    /// The session's time in frames, ms: all of it, at 30 fps or better and at 60 or better.
-    time_ms: [f64; 3],
     /// The draws' and the presents' counts at the last paint, and when.
     counts: (u64, u64, f64, u32),
-    /// The presents' count at the last frame.
-    last_presents: u64,
-    draws_sum: (u64, u64),
     last_paint: f64,
     /// When the last frame was noted.
     last_frame: Option<Instant>,
-    /// Where the figures are sent to be painted (none in the copy the painting thread is given).
-    to_paint: Option<Sender<Ask>>,
 }
 
-static RECORDER: Mutex<Option<Recorder>> = Mutex::new(None);
+static RECORDER: Mutex<Option<(Recorder, Sender<Ask>)>> = Mutex::new(None);
 
 /// One of the title's frames, `ms` after the last, while the large panel shows.
 pub(super) fn frame(presents: u64, busy: f32, size: Size) {
@@ -192,62 +110,18 @@ pub(super) fn frame(presents: u64, busy: f32, size: Size) {
     if super::perf::size() != size {
         return;
     }
-    let r = held.get_or_insert_with(|| {
-        USUAL.store(0, Ordering::Relaxed);
-        SHOWN.store(1, Ordering::Relaxed);
-        OWN_PRESENTS.store(false, Ordering::Relaxed);
-        Recorder {
-            start: Instant::now(),
-            frames: VecDeque::new(),
-            minute: VecDeque::new(),
-            session: vec![0; SESS_BINS],
-            worst: 0.0,
-            stalls: 0,
-            time_ms: [0.0; 3],
-            counts: (crate::draw::drawn(), presents, 0.0, 0),
-            last_presents: presents,
-            draws_sum: (0, 0),
-            last_paint: -1e9,
-            last_frame: None,
-            to_paint: Some(painter()),
-        }
+    let (r, sender) = held.get_or_insert_with(|| {
+        (Recorder::new(crate::draw::drawn(), presents), painter())
     });
     let at = Instant::now();
     let now = at.duration_since(r.start).as_secs_f64() * 1000.0;
-    let since_presents = std::mem::replace(&mut r.last_presents, presents);
     // (The time since the last frame: none at the first.)
     let ms = r
         .last_frame
         .replace(at)
         .map_or(0.0, |last| at.duration_since(last).as_secs_f32() * 1000.0);
     r.counts.3 += 1;
-    if ms > 0.0 {
-        let counted = now >= WARM_MS;
-        let usual = f32::from_bits(USUAL.load(Ordering::Relaxed));
-        let red = counted && usual > 0.0 && ms > 2.0 * usual && ms > 25.0;
-        // The frames shown for this one: the presents counted since the last frame where ours are
-        // the generated ones too (a generated frame dropped late is not counted as shown); the
-        // multiplier otherwise.
-        let shown = frames_shown(
-            SHOWN.load(Ordering::Relaxed),
-            OWN_PRESENTS.load(Ordering::Relaxed),
-            presents.saturating_sub(since_presents),
-        );
-        r.frames.push_back((now, ms, red, counted, shown as u8));
-        while r.frames.front().is_some_and(|f| now - f.0 > GRAPH_MS) {
-            r.frames.pop_front();
-        }
-        if counted {
-            r.minute.push_back((now, ms));
-            while r.minute.front().is_some_and(|f| now - f.0 > MINUTE_MS) {
-                r.minute.pop_front();
-            }
-            r.session[bin_of(ms)] += 1;
-            r.worst = r.worst.max(ms);
-            r.stalls += usize::from(red);
-            r.time_ms = add_time(r.time_ms, ms);
-        }
-    }
+    r.record_time(now, ms);
     // (Not at the first frames: a rate over a few milliseconds is not one.)
     if now - r.last_paint < EVERY.as_secs_f64() * 1000.0 || now - r.counts.2 < MIN_RATE_MS {
         return;
@@ -256,10 +130,7 @@ pub(super) fn frame(presents: u64, busy: f32, size: Size) {
     // Only the counts and a copy of the record here; the percentiles, the sorts and the system's
     // queries are the painting thread's.
     let rates = r.rates(now, presents);
-    let frozen = r.frozen();
-    if let Some(to) = &r.to_paint {
-        let _ = to.send((frozen, rates, now, busy, size));
-    }
+    let _ = sender.send((r.frame_times(), rates, busy, size));
 }
 
 /// F9 or the menu changed the panel's size to `size`: the record goes when the panel is off.
@@ -274,22 +145,13 @@ pub(super) fn sized(size: Size) {
 }
 
 impl Recorder {
-    /// A copy of the record to figure from, without the way to the painting thread.
-    fn frozen(&self) -> Recorder {
-        Recorder {
-            start: self.start,
-            frames: self.frames.clone(),
-            minute: self.minute.clone(),
-            session: self.session.clone(),
-            worst: self.worst,
-            stalls: self.stalls,
-            time_ms: self.time_ms,
-            counts: self.counts,
-            last_presents: self.last_presents,
-            draws_sum: self.draws_sum,
-            last_paint: self.last_paint,
-            last_frame: self.last_frame,
-            to_paint: None,
+    fn new(draws: u64, presents: u64) -> Self {
+        Self {
+            start: Instant::now(),
+            minute: VecDeque::new(),
+            counts: (draws, presents, 0.0, 0),
+            last_paint: -1e9,
+            last_frame: None,
         }
     }
 
@@ -301,12 +163,6 @@ impl Recorder {
         let total = drawn.saturating_sub(draws0);
         let draws = if frames > 0 { total / u64::from(frames) } else { 0 };
         self.counts = (drawn, presents, now, 0);
-        // The average is over the frames, not over the intervals: the draws and the frames of
-        // every interval are added, and divided when shown (an interval with few frames counts
-        // for few).
-        if now >= WARM_MS && frames > 0 {
-            self.draws_sum = add_draws(self.draws_sum, total, frames);
-        }
         Rates {
             draws,
             title: f64::from(frames) / secs,
@@ -314,210 +170,136 @@ impl Recorder {
         }
     }
 
-    /// The usual frame time: the median of the last 30 s (0: none yet).
-    fn usual(&self) -> f32 {
-        let mut v: Vec<f32> = self.frames.iter().filter(|f| f.3).map(|f| f.1).collect();
-        if v.len() < 30 {
-            return 0.0;
-        }
-        let mid = v.len() / 2;
-        *v.select_nth_unstable_by(mid, f32::total_cmp).1
-    }
-
-    /// The frame time `share` of the session's frames are over.
-    fn session_over(&self, share: f64) -> f32 {
-        let all: u64 = self.session.iter().map(|&n| u64::from(n)).sum();
-        if all == 0 {
-            return 0.0;
-        }
-        let mut left = (all as f64 * share).ceil() as u64;
-        for (i, &n) in self.session.iter().enumerate().rev() {
-            if u64::from(n) >= left {
-                return bin_ms(i);
+    fn record_time(&mut self, now: f64, ms: f32) {
+        if ms > 0.0 && now >= WARM_MS {
+            self.minute.push_back((now, ms));
+            while self.minute.front().is_some_and(|f| now - f.0 > MINUTE_MS) {
+                self.minute.pop_front();
             }
-            left -= u64::from(n);
-        }
-        0.0
-    }
-
-    /// larp's own figures for the medium panel.
-    fn extra(&self, groups: Option<[[u64; 4]; 2]>) -> medium::Extra {
-        let mut slowest: Vec<f32> = self.minute.iter().map(|f| f.1).collect();
-        slowest.sort_by(|a, b| b.total_cmp(a));
-        let low = |share: f32| {
-            let k = ((slowest.len() as f32 * share).ceil() as usize)
-                .max(1)
-                .min(slowest.len());
-            if k == 0 {
-                0.0
-            } else {
-                1000.0 / f64::from(slowest[..k].iter().sum::<f32>() / k as f32)
-            }
-        };
-        let mut e = medium::Extra {
-            console: crate::console::current().name().to_owned(),
-            ram_model: cpu::memory_modules().to_owned(),
-            low01_fps: low(0.001),
-            longest_ms: slowest.first().copied().unwrap_or(0.0),
-            copied_mb: super::perf::copied(),
-            ram_process: crate::host::private_bytes(),
-            ..Default::default()
-        };
-        if let Some(g) = groups {
-            let target = crate::cardmem::figures().map_or(g[0][0], |f| f.target());
-            e.vram = Some((g[0][1], target, g[0][0]));
-            if g[1][1] >= 1 << 29 {
-                e.shared = Some((g[1][1], g[1][0]));
-            }
-            (e.pools, e.pool_scale) = super::perf::pools(g[0][0], g[0][1]);
-        }
-        if crate::dlss::on() {
-            let (w, h) = output();
-            let (sw, sh) = crate::dlss::render_size(w as i32, h as i32);
-            e.scene = Some((sw.max(0) as u32, sh.max(0) as u32));
-        }
-        e.generator = super::perf::generation().1.to_owned();
-        e.reflex = Some(crate::reflex::active());
-        e.hdr_nits = crate::hdr::hdr_active().then(crate::hdr::paper_white);
-        e.gpu_wait_ms = figure(&GPU_MS);
-        e.build = larp_core::build().to_owned();
-        e.rays = crate::rt::pool().is_some();
-        e.making = (crate::pipeline::making() as u64, 0);
-        e.submit = [
-            figure(&CPU_MS),
-            figure(&COPY_MS),
-            figure(&GPU_MS),
-            figure(&BACK_MS),
-            figure(&SLEEP_MS),
-            figure(&PRESENT_MS),
-        ];
-        let [made, loaded, making, waiting] = crate::pipeline::host_counts();
-        e.pipelines = (made + loaded) as u64;
-        if waiting > 0 {
-            e.compiling = Some((making as u64, waiting.saturating_sub(making) as u64));
-        }
-        e
-    }
-
-    /// What the small panel is drawn from: the rate, the frame time, the 1 % low and the rate
-    /// frame generation shows, with none of the queries (card, memory) the others need.
-    fn small_snapshot(&self, rates: &Rates) -> Snapshot {
-        // The 1 % low (a copy and a sort of the minute) only where the detail shows it.
-        let detail = super::panels::shows(super::panels::Part::SmallDetail);
-        // (The mean of the slowest hundredth, as the medium panel and main's text panel give it;
-        // from 100 frames on.)
-        let lows = if detail { super::perf::frame_lows(self.minute.iter().map(|f| f.1)) } else { None };
-        let counted = self.minute.len() >= LOWS_LEAST;
-        let (times, _, amd, streamline) = super::perf::generation();
-        SHOWN.store(if times > 1 { times } else { 1 }, Ordering::Relaxed);
-        OWN_PRESENTS.store(times > 1 && !streamline, Ordering::Relaxed);
-        let Rates { title, screen, .. } = *rates;
-        Snapshot {
-            fps: title,
-            frame_ms: if title > 0.0 { 1000.0 / title } else { 0.0 },
-            low1_fps: lows.map_or(0.0, |[ms, _, _]| 1000.0 / f64::from(ms)),
-            generation: (times, amd),
-            // (Through Streamline our presents are the title's: the generated ones are its own.)
-            screen_fps: if times > 1 && streamline {
-                title * f64::from(times)
-            } else if times > 1 {
-                screen
-            } else {
-                title
-            },
-            counted,
-            height: output().1,
-            ..Default::default()
         }
     }
 
-    fn snapshot(&self, now: f64, rates: &Rates, busy: f32, groups: Option<[[u64; 4]; 2]>) -> Snapshot {
-        let Rates { draws, title, screen } = *rates;
+    fn frame_times(&self) -> Vec<f32> {
+        self.minute.iter().map(|frame| frame.1).collect()
+    }
+}
 
-        let mut minute: Vec<f32> = self.minute.iter().map(|f| f.1).collect();
-        minute.sort_by(f32::total_cmp);
-        let over = |share: f32| {
-            minute
-                .get(
-                    ((minute.len() as f32 * (1.0 - share)) as usize)
-                        .min(minute.len().saturating_sub(1)),
-                )
-                .copied()
-                .unwrap_or(0.0)
-        };
-        let minute_ms: f32 = minute.iter().sum();
-        let (times, _, amd, streamline) = super::perf::generation();
-        let upscaler = match crate::dlss::upscaler() {
-            crate::dlss::DLSS => "DLSS".to_owned(),
-            crate::dlss::FSR => "FSR".to_owned(),
-            crate::dlss::DITTO => "DittoSR".to_owned(),
-            _ => larp_core::i18n::text("panel.native").to_owned(),
-        };
-        let usual = self.usual();
-        USUAL.store(usual.to_bits(), Ordering::Relaxed);
-        // (The stutters are marked as each frame is noted, against the usual time then: the graph
-        // and the counter show the same ones.)
-        // (Read by the frames from now on; each one keeps the number it was noted with.)
-        SHOWN.store(if times > 1 { times } else { 1 }, Ordering::Relaxed);
-        OWN_PRESENTS.store(times > 1 && !streamline, Ordering::Relaxed);
+fn extra(groups: Option<[[u64; 4]; 2]>, minute: &[f32]) -> medium::Extra {
+    let k = ((minute.len() as f32 * 0.001).ceil() as usize).max(1).min(minute.len());
+    // Accumulate in descending order, as before, to preserve float rounding.
+    let low01_fps = if k == 0 { 0.0 } else {
+        1000.0 / f64::from(minute.iter().rev().take(k).sum::<f32>() / k as f32)
+    };
+    let mut e = medium::Extra {
+        console: crate::console::current().name().to_owned(),
+        ram_model: cpu::memory_modules().to_owned(),
+        low01_fps,
+        longest_ms: minute.last().copied().unwrap_or(0.0),
+        copied_mb: super::perf::copied(),
+        ram_process: crate::host::private_bytes(),
+        ..Default::default()
+    };
+    if let Some(g) = groups {
+        let target = crate::cardmem::figures().map_or(g[0][0], |f| f.target());
+        e.vram = Some((g[0][1], target, g[0][0]));
+        if g[1][1] >= 1 << 29 {
+            e.shared = Some((g[1][1], g[1][0]));
+        }
+        (e.pools, e.pool_scale) = super::perf::pools(g[0][0], g[0][1]);
+    }
+    if crate::dlss::on() {
         let (w, h) = output();
-        let host = crate::host::host();
-        let vram = groups.map(|g| (g[0][1], g[0][0]));
-        let (gpu_name, dedicated) = host.and_then(|h| h.adapter_name()).unzip();
-        let p99 = over(0.01);
-        Snapshot {
-            fps: title,
-            frame_ms: if title > 0.0 { 1000.0 / title } else { 0.0 },
-            gpu_ms: f64::from(figure(&GPU_MS)),
-            gpu_pct: if busy.is_finite() { busy.clamp(0.0, 100.0) as u32 } else { 0 },
-            gpu_known: busy.is_finite(),
-            submit_ms: f64::from(figure(&CPU_MS)),
-            sleep_ms: f64::from(figure(&SLEEP_MS)),
-            present_ms: f64::from(figure(&PRESENT_MS)),
-            low1_fps: if p99 > 0.0 {
-                1000.0 / f64::from(p99)
-            } else {
-                0.0
-            },
-            draws,
-            draws_avg: self.draws_sum.0 / self.draws_sum.1.max(1),
-            skipped: figure(&DROPPED).round() as u64,
-            width: w,
-            height: h,
-            gpu_name: gpu_name.unwrap_or_default(),
-            vram_local: vram,
-            vram_dedicated: dedicated,
-            generation: (times, amd),
-            // (Through Streamline our presents are the title's: the generated ones are its own.)
-            screen_fps: if times > 1 && streamline {
-                title * f64::from(times)
-            } else if times > 1 {
-                screen
-            } else {
-                title
-            },
-            cpu_name: String::new(),
-            cpu_pct: 0.0,
-            cores_pct: Vec::new(),
-            sys_ram_used_gb: 0.0,
-            sys_ram_total_gb: 0.0,
-            fps_avg: if minute_ms > 0.0 {
-                minute.len() as f64 * 1000.0 / f64::from(minute_ms)
-            } else {
-                0.0
-            },
-            p9999_ms: self.session_over(0.0001),
-            // (The graph's own rule, the frames it marks: more than twice the usual time and over
-            // 25 ms, over the session, as the part's heading says.)
-            stalls: self.stalls,
-            dlss: String::new(),
-            upscaler,
-            hw: sensors::Reading::default(),
-            counted: minute.len() >= LOWS_LEAST,
-            on_target: share_of(self.time_ms[1], self.time_ms[0]),
-            on_target60: share_of(self.time_ms[2], self.time_ms[0]),
-            session_s: (now / 1000.0) as u64,
-        }
+        let (sw, sh) = crate::dlss::render_size(w as i32, h as i32);
+        e.scene = Some((sw.max(0) as u32, sh.max(0) as u32));
+    }
+    e.generator = super::perf::generation().1.to_owned();
+    e.reflex = Some(crate::reflex::active());
+    e.hdr_nits = crate::hdr::hdr_active().then(crate::hdr::paper_white);
+    e.gpu_wait_ms = figure(&GPU_MS);
+    e.build = larp_core::build().to_owned();
+    e.rays = crate::rt::pool().is_some();
+
+    e.submit = [
+        figure(&CPU_MS),
+        figure(&COPY_MS),
+        figure(&GPU_MS),
+        figure(&BACK_MS),
+        figure(&SLEEP_MS),
+        figure(&PRESENT_MS),
+    ];
+    let [made, loaded, making, waiting] = crate::pipeline::host_counts();
+    e.pipelines = (made + loaded) as u64;
+    if waiting > 0 {
+        e.compiling = Some((making as u64, waiting.saturating_sub(making) as u64));
+    }
+    e
+}
+
+/// What the small panel is drawn from: the rate, the frame time, the 1 % low and the rate
+/// frame generation shows, with none of the queries (card, memory) the others need.
+fn small_snapshot(minute: Vec<f32>, rates: &Rates) -> Snapshot {
+    // The 1 % low (a copy and a sort of the minute) only where the detail shows it.
+    let detail = super::panels::shows(super::panels::Part::SmallDetail);
+    // (The mean of the slowest hundredth, as the medium panel and main's text panel give it;
+    // from 100 frames on.)
+    let counted = minute.len() >= LOWS_LEAST;
+    let lows = if detail { super::perf::frame_lows(minute.into_iter()) } else { None };
+    let mut snapshot = rate_snapshot(rates, output().1);
+    snapshot.low1_fps = lows.map_or(0.0, |[ms, _, _]| 1000.0 / f64::from(ms));
+    snapshot.counted = counted;
+    snapshot
+}
+
+fn rate_snapshot(rates: &Rates, height: u32) -> Snapshot {
+    let (times, _, _, streamline) = super::perf::generation();
+    let Rates { title, screen, .. } = *rates;
+    Snapshot {
+        fps: title,
+        frame_ms: if title > 0.0 { 1000.0 / title } else { 0.0 },
+        generation: times,
+        // (Through Streamline our presents are the title's: the generated ones are its own.)
+        screen_fps: match (times > 1, streamline) {
+            (true, true) => title * f64::from(times),
+            (true, false) => screen,
+            (false, _) => title,
+        },
+        height,
+        ..Default::default()
+    }
+}
+
+fn snapshot(rates: &Rates, busy: f32, minute: &[f32]) -> Snapshot {
+    let upscaler = match crate::dlss::upscaler() {
+        crate::dlss::DLSS => "DLSS".to_owned(),
+        crate::dlss::FSR => "FSR".to_owned(),
+        crate::dlss::DITTO => "DittoSR".to_owned(),
+        _ => larp_core::i18n::text("panel.native").to_owned(),
+    };
+    let (w, h) = output();
+    let host = crate::host::host();
+    let (gpu_name, dedicated) = host.and_then(|h| h.adapter_name()).unzip();
+    let p99 = minute.get(((minute.len() as f32 * 0.99) as usize).min(minute.len().saturating_sub(1))).copied().unwrap_or(0.0);
+    Snapshot {
+        gpu_ms: f64::from(figure(&GPU_MS)),
+        gpu_pct: if busy.is_finite() { busy.clamp(0.0, 100.0) as u32 } else { 0 },
+        gpu_known: busy.is_finite(),
+        submit_ms: f64::from(figure(&CPU_MS)),
+        sleep_ms: f64::from(figure(&SLEEP_MS)),
+        present_ms: f64::from(figure(&PRESENT_MS)),
+        low1_fps: if p99 > 0.0 {
+            1000.0 / f64::from(p99)
+        } else {
+            0.0
+        },
+        draws: rates.draws,
+        skipped: figure(&DROPPED).round() as u64,
+        width: w,
+        height: h,
+        gpu_name: gpu_name.unwrap_or_default(),
+        vram_dedicated: dedicated,
+        upscaler,
+        counted: minute.len() >= LOWS_LEAST,
+        ..rate_snapshot(rates, h)
     }
 }
 
@@ -554,7 +336,7 @@ fn paint_loop(from: Receiver<Ask>) {
         while let Ok(newer) = from.try_recv() {
             ask = newer;
         }
-        let (frozen, rates, now, busy, size) = ask;
+        let (mut minute, rates, busy, size) = ask;
         let started = Instant::now();
         if RECORDER.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
             continue;
@@ -570,16 +352,12 @@ fn paint_loop(from: Receiver<Ask>) {
             .into_iter()
             .any(super::panels::shows);
         let groups = if wants_memory { crate::host::host().and_then(|h| h.video_memory_groups()) } else { None };
-        let mut s = if size == Size::Small {
-            frozen.small_snapshot(&rates)
+        let (mut s, mut extra) = if size == Size::Small {
+            (small_snapshot(minute, &rates), medium::Extra::default())
         } else {
-            frozen.snapshot(now, &rates, busy, groups)
+            minute.sort_unstable_by(f32::total_cmp);
+            (snapshot(&rates, busy, &minute), extra(groups, &minute))
         };
-        let mut extra = medium::Extra::default();
-        // (The small panel shows the rate alone: none of the sensors and queries of the others.)
-        if size != Size::Small {
-            extra = frozen.extra(groups);
-        }
         // The processor's and the memory's figures only where a part that shows them does (the
         // medium panel with those parts hidden asks for none); the others keep them.
         let system = size != Size::Small
@@ -595,7 +373,7 @@ fn paint_loop(from: Receiver<Ask>) {
             s.hw = sensors.read();
             meter.sample();
             s.cpu_pct = meter.total_pct;
-            s.cores_pct = meter.cores_pct.clone();
+            s.threads = meter.threads;
             s.cpu_name = cpu::cpu_name().to_owned();
             let (used, total, commit_used, commit_total) = cpu::system_memory();
             s.sys_ram_used_gb = used as f64 / (1u64 << 30) as f64;
@@ -607,7 +385,7 @@ fn paint_loop(from: Receiver<Ask>) {
                 .vram
                 .map_or(0.0, |(u, _, b)| u as f32 / b.max(1) as f32 * 100.0);
             let ram_pct = used as f32 / total.max(1) as f32 * 100.0;
-            let fps_pct = (if s.generation.0 > 1 {
+            let fps_pct = (if s.generation > 1 {
                 s.screen_fps
             } else {
                 s.fps
@@ -727,71 +505,36 @@ fn shows(strip: Strip) -> super::Painter {
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
-    #[test]
-    fn a_dropped_generated_frame_is_not_counted_as_shown() {
-        assert_eq!(super::frames_shown(3, true, 3), 3);
-        assert_eq!(super::frames_shown(3, true, 2), 2);
-        assert_eq!(super::frames_shown(3, true, 0), 1);
-        assert_eq!(super::frames_shown(3, true, 9), 3);
-        // (Through Streamline our presents are the title's: the multiplier stands.)
-        assert_eq!(super::frames_shown(3, false, 1), 3);
-        assert_eq!(super::frames_shown(1, true, 4), 1);
-    }
-
+mod tests {
     use super::*;
 
     /// A made-up snapshot, for pictures of the panel without the game.
-    pub(crate) fn sample(w: u32, h: u32) -> Snapshot {
-        let mut r = Recorder {
-            start: Instant::now(),
-            frames: VecDeque::new(),
-            minute: VecDeque::new(),
-            session: vec![0; SESS_BINS],
-            worst: 0.0,
-            stalls: 0,
-            time_ms: [0.0; 3],
-            counts: (0, 0, 0.0, 0),
-            last_presents: 0,
-            draws_sum: (0, 0),
-            last_paint: 0.0,
-            last_frame: None,
-            to_paint: None,
-        };
+    fn sample(w: u32, h: u32) -> Snapshot {
+        let mut r = Recorder::new(0, 0);
         let mut at = 0.0;
         let mut i = 0u32;
         while at < 40_000.0 {
             let ms =
                 16.0 + ((i % 37) as f32 * 0.17).sin() * 2.0 + if i % 400 == 0 { 40.0 } else { 0.0 };
             at += f64::from(ms);
-            let counted = at >= WARM_MS;
-            let red = counted && ms > 33.0;
-            r.frames.push_back((at, ms, red, counted, 1));
-            while r.frames.front().is_some_and(|f| at - f.0 > GRAPH_MS) {
-                r.frames.pop_front();
-            }
-            if counted {
-                r.minute.push_back((at, ms));
-                r.session[bin_of(ms)] += 1;
-                r.worst = r.worst.max(ms);
-            }
+            r.record_time(at, ms);
             i += 1;
         }
         r.counts = (0, 0, at - 500.0, 30);
         OUTPUT.store((u64::from(w) << 32) | u64::from(h), Ordering::Relaxed);
         let rates = r.rates(at, 60);
-        let mut s = r.snapshot(at, &rates, 87.0, None);
+        let mut times = r.frame_times();
+        times.sort_unstable_by(f32::total_cmp);
+        let mut s = snapshot(&rates, 87.0, &times);
         s.draws = 6400;
-        s.draws_avg = 6100;
         s.gpu_ms = 12.4;
         s.submit_ms = 6.1;
         s.gpu_name = "NVIDIA GeForce RTX 4070".into();
-        s.vram_local = Some((7 << 30, 11 << 30));
         s.vram_dedicated = Some(12 << 30);
         s.upscaler = "DLSS".into();
         s.cpu_name = "AMD Ryzen 7 5800X3D 8-Core Processor".into();
         s.cpu_pct = 42.0;
-        s.cores_pct = (0..16).map(|i| 20.0 + (i * 13 % 70) as f32).collect();
+        s.threads = 16;
         s.sys_ram_used_gb = 14.2;
         s.sys_ram_total_gb = 32.0;
         s.hw = sensors::Reading { cpu_ghz: Some(4.5) };
@@ -799,7 +542,7 @@ pub(crate) mod tests {
     }
 
     /// Figures for the panels' pictures (made up, not read from a run).
-    pub(crate) fn sample_extra() -> medium::Extra {
+    fn sample_extra() -> medium::Extra {
         medium::Extra {
             console: "Xbox Series X".into(),
             ram_model: "2 × 16 GB DDR4-3600 · Corsair CMK32GX4M2D3600C18".into(),
@@ -838,7 +581,6 @@ pub(crate) mod tests {
             paint_ms: 2.4,
             build: "2026.12.05 582bb7b".into(),
             rays: false,
-            making: (0, 0),
             submit: [6.1, 1.8, 3.2, 0.6, 4.0, 1.1],
             fps_history: (0..60)
                 .map(|i| {
@@ -856,42 +598,18 @@ pub(crate) mod tests {
     /// A recorder with `frames` counted frames in its last minute, as 10 ms ones.
     fn recorder_with(frames: usize) -> Recorder {
         Recorder {
-            start: Instant::now(),
-            frames: VecDeque::new(),
             minute: (0..frames).map(|i| (i as f64, 10.0)).collect(),
-            session: vec![0; SESS_BINS],
-            worst: 0.0,
-            stalls: 0,
-            time_ms: [0.0; 3],
-            counts: (0, 0, 0.0, 0),
-            last_presents: 0,
-            draws_sum: (0, 0),
-            last_paint: -1e9,
-            last_frame: None,
-            to_paint: None,
-        }
-    }
-
-    /// A long pause is told apart in the session's histogram (it was all "250 ms or more").
-    #[test]
-    fn long_frames_have_their_own_bins() {
-        assert_eq!(bin_of(0.0), 0);
-        assert_eq!(bin_of(16.7), 167);
-        assert_ne!(bin_of(250.0), bin_of(1000.0));
-        assert_ne!(bin_of(1000.0), bin_of(4000.0));
-        assert_eq!(bin_of(60_000.0), SESS_BINS - 1);
-        for ms in [3.0f32, 16.7, 249.0, 300.0, 1000.0, 4000.0] {
-            assert!((bin_ms(bin_of(ms)) - ms).abs() <= if ms < 250.0 { 0.1 } else { 10.0 }, "{ms}");
+            ..Recorder::new(0, 0)
         }
     }
 
     /// The 1 % low is shown from 100 frames and includes the whole slow tail.
     #[test]
     fn low_needs_enough_frames() {
-        assert!(!recorder_with(0).snapshot(1000.0, &Rates::default(), 0.0, None).counted);
-        assert!(!recorder_with(1).snapshot(1000.0, &Rates::default(), 0.0, None).counted);
-        assert!(!recorder_with(LOWS_LEAST - 1).snapshot(1000.0, &Rates::default(), 0.0, None).counted);
-        assert!(recorder_with(LOWS_LEAST).snapshot(1000.0, &Rates::default(), 0.0, None).counted);
+        for n in [0, 1, LOWS_LEAST - 1, LOWS_LEAST] {
+            let r = recorder_with(n);
+            assert_eq!(snapshot(&Rates::default(), 0.0, &r.frame_times()).counted, n >= LOWS_LEAST);
+        }
     }
 
     /// The medium panel's full height does not depend on the figures it is made from (they come
@@ -918,33 +636,17 @@ pub(crate) mod tests {
         assert_eq!(tall(&few), tall(&sample_extra()));
     }
 
-    /// The draws' average weighs each interval by its frames: 30 frames of 100 draws and 10 of
-    /// 300 average 150, not 200.
     #[test]
-    fn average_draws_is_over_the_frames() {
-        let sum = add_draws(add_draws((0, 0), 3000, 30), 3000, 10);
-        assert_eq!(sum.0 / sum.1.max(1), 150);
-    }
-
-    /// The time at 60 fps or better is a share of the time, not of the frames, and a long pause
-    /// counts for all its length: 100 frames of 10 ms and 100 of 40 ms spend 1 s of 5 s at 60 fps
-    /// or better; 1000 of 10 ms and one of 10 s, 10 s of 20 s.
-    #[test]
-    fn time_on_target_weighs_the_frames_by_their_length() {
-        let mut t = [0.0; 3];
-        for _ in 0..100 {
-            t = add_time(t, 10.0);
-            t = add_time(t, 40.0);
-        }
-        assert!((share_of(t[2], t[0]) - 20.0).abs() < 0.01);
-        assert!((share_of(t[1], t[0]) - 20.0).abs() < 0.01);
-        let mut t = [0.0; 3];
-        for _ in 0..1000 {
-            t = add_time(t, 10.0);
-        }
-        t = add_time(t, 10_000.0);
-        assert!((share_of(t[2], t[0]) - 50.0).abs() < 0.01);
-        assert_eq!(share_of(0.0, 0.0), 0.0);
+    fn counted_window_keeps_boundary_frames_and_expires_old_samples() {
+        let mut r = Recorder::new(0, 0);
+        r.record_time(WARM_MS - 1.0, 8.0);
+        r.record_time(WARM_MS, 0.0);
+        assert!(r.minute.is_empty());
+        r.record_time(WARM_MS, 16.0);
+        r.record_time(WARM_MS + MINUTE_MS, 12.0);
+        assert_eq!(r.frame_times(), [16.0, 12.0]);
+        r.record_time(WARM_MS + MINUTE_MS + 1.0, 50.0);
+        assert_eq!(r.frame_times(), [12.0, 50.0]);
     }
 
     /// The faster shade and straight give what the plain ones gave (within one step).
@@ -989,7 +691,7 @@ pub(crate) mod tests {
                 fps,
                 frame_ms: ms,
                 low1_fps: low,
-                generation: (2, false),
+                generation: 2,
                 screen_fps: fps * 2.0,
                 counted: true,
                 height: 1440,

@@ -37,7 +37,7 @@ pub(super) fn paint(s: &Snapshot, height: u32) -> Canvas {
         label_first: false,
         digits: 2,
     }];
-    if s.generation.0 > 1 {
+    if s.generation > 1 {
         sections.push(Section {
             figure: format!("{:.0}", s.screen_fps),
             colour: O_CYAN,

@@ -55,12 +55,9 @@ pub(super) fn system_memory() -> (u64, u64, u64, u64) {
 #[derive(Default)]
 pub(super) struct CpuMeter {
     prev: Vec<(i64, i64)>,
-    /// The read's buffers, kept from one sample to the next.
-    now: Vec<(i64, i64)>,
     buf: Vec<SysProcPerfInfo>,
     pub(super) total_pct: f32,
-    /// Each logical processor's share.
-    pub(super) cores_pct: Vec<f32>,
+    pub(super) threads: usize,
 }
 
 #[repr(C)]
@@ -114,19 +111,19 @@ impl CpuMeter {
         if count == 0 {
             return;
         }
-        self.now.clear();
-        self.now.extend(buf[..count].iter().map(|p| (p.idle, p.kernel + p.user)));
+        let counters = buf[..count].iter().map(|p| (p.idle, p.kernel + p.user));
         if self.prev.len() == count {
-            self.cores_pct.clear();
-            let mut sum = 0.0f32;
-            for (&(pi, pt), &(ni, nt)) in self.prev.iter().zip(&self.now) {
-                let busy = busy_pct((pi, pt), (ni, nt));
-                self.cores_pct.push(busy);
-                sum += busy;
+            let mut sum = 0.0;
+            for (prev, now) in self.prev.iter_mut().zip(counters) {
+                sum += busy_pct(*prev, now);
+                *prev = now;
             }
             self.total_pct = sum / count as f32;
+            self.threads = count;
+        } else {
+            self.prev.clear();
+            self.prev.extend(counters);
         }
-        std::mem::swap(&mut self.prev, &mut self.now);
     }
 }
 
@@ -337,11 +334,7 @@ mod tests {
     #[test]
     fn samples_reuse_their_buffers() {
         let mut meter = CpuMeter::default();
-        let at = |m: &CpuMeter| {
-            let mut reads = [m.prev.as_ptr(), m.now.as_ptr()];
-            reads.sort();
-            (reads, m.buf.as_ptr(), m.cores_pct.as_ptr())
-        };
+        let at = |m: &CpuMeter| (m.prev.as_ptr(), m.buf.as_ptr());
         meter.sample();
         meter.sample();
         let first = at(&meter);

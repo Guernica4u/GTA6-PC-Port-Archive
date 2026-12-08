@@ -58,8 +58,6 @@ pub(super) struct Extra {
     /// The layer's build (its commit's date and hash), and whether the title traces rays.
     pub build: String,
     pub rays: bool,
-    /// Shaders being made now (the second is unused).
-    pub making: (u64, u64),
     /// Of a frame, ms: preparing submissions, of that copying title memory, waiting for the card,
     /// copying back, sleeping for Reflex, and in the swap chain's `Present`.
     pub submit: [f32; 6],
@@ -173,16 +171,7 @@ pub(super) fn paint_at(s: &Snapshot, e: &Extra, k: f32) -> Canvas {
         // (Bahnschrift sits a little lower in its cell than the labels' face: the figures are
         // lifted to stand on the labels' line.)
         let lift = if weight >= 600 { px * 0.07 } else { 0.0 };
-        c.text(
-            x * k,
-            (mid - px * 0.62 - lift) * k,
-            px * k,
-            weight,
-            color,
-            1.0,
-            align,
-            t,
-        ) / k
+        c.text(x * k, (mid - px * 0.62 - lift) * k, px * k, weight, color, 1.0, align, t) / k
     };
     let pad = 14.0;
     let right = BOX_W - pad;
@@ -191,31 +180,28 @@ pub(super) fn paint_at(s: &Snapshot, e: &Extra, k: f32) -> Canvas {
     // they sit on the same line. The headings (a part's name and its model) are a fifth larger.
     let vs = fs;
     let hs = fs * 1.2;
-    let left_pair = |c: &mut Canvas, mid: f32, label: &str, value: &str, unit: &str| {
-        let a = text(c, pad, mid, fs, 400, O_LABEL, Align::Left, label);
-        let b = text(c, pad + a + 6.0, mid, vs, 600, O_WHITE, Align::Left, value);
-        if !unit.is_empty() {
-            text(
-                c,
-                pad + a + 6.0 + b + 6.0,
-                mid,
-                fs,
-                400,
-                O_LABEL,
-                Align::Left,
-                unit,
-            );
+    let pair = |c: &mut Canvas, mid, align: Align, label: &str, value: &str, unit: &str, tint| {
+        let label_run = (label, fs, 400, O_LABEL);
+        let value_run = (value, vs, 600, tint);
+        let unit_run = (unit, fs, 400, O_LABEL);
+        let (mut x, runs) = if align == Align::Left {
+            (pad, [label_run, value_run, unit_run])
+        } else {
+            (right, [unit_run, value_run, label_run])
+        };
+        for (i, (part, size, weight, color)) in runs.into_iter().enumerate() {
+            let is_unit = (align == Align::Left && i == 2) || (align == Align::Right && i == 0);
+            if is_unit && part.is_empty() { continue; }
+            let width = text(c, x, mid, size, weight, color, align, part);
+            if align == Align::Left { x = x + width + 6.0; } else { x -= width + 6.0; }
         }
     };
-    let right_pair =
-        |c: &mut Canvas, mid: f32, label: &str, value: &str, unit: &str, tint: [u8; 3]| {
-            let mut at = right;
-            if !unit.is_empty() {
-                at -= text(c, at, mid, fs, 400, O_LABEL, Align::Right, unit) + 6.0;
-            }
-            at -= text(c, at, mid, vs, 600, tint, Align::Right, value) + 6.0;
-            text(c, at, mid, fs, 400, O_LABEL, Align::Right, label);
-        };
+    let left_pair = |c: &mut Canvas, y, label: &str, value: &str, unit: &str| {
+        pair(c, y, Align::Left, label, value, unit, O_WHITE);
+    };
+    let right_pair = |c: &mut Canvas, y, label: &str, value: &str, unit: &str, tint| {
+        pair(c, y, Align::Right, label, value, unit, tint);
+    };
     // A part's name on the left and its model on the right, as large as fits.
     let model = |c: &mut Canvas, mid: f32, label: &str, name: &str| {
         let a = text(c, pad, mid, hs, 600, O_CYAN, Align::Left, label);
@@ -233,7 +219,6 @@ pub(super) fn paint_at(s: &Snapshot, e: &Extra, k: f32) -> Canvas {
     // A small graph of the last 30 s, 0 to 100 %, its colour by how high it is now.
     let spark = |c: &mut Canvas, top: f32, values: &[f32], name: &str, colour: [u8; 3]| {
         let (gw, gh) = (BOX_W - 2.0 * pad, 16.0);
-        let _ = colour;
         c.rect(pad * k, top * k, gw * k, gh * k, O_WHITE, 0.07);
         let cols = (gw * k) as usize;
         let n = values.len();
@@ -257,36 +242,13 @@ pub(super) fn paint_at(s: &Snapshot, e: &Extra, k: f32) -> Canvas {
                 O_CYAN
             };
             let hh = gh * v / 100.0;
-            c.rect(
-                pad * k + col as f32,
-                (top + gh - hh) * k,
-                1.0,
-                hh * k,
-                tint,
-                0.85,
-            );
+            c.rect(pad * k + col as f32, (top + gh - hh) * k, 1.0, hh * k, tint, 0.85);
         }
         // Its name over it, at the left, as in the old panel.
-        text(
-            c,
-            pad + 4.0,
-            top + gh / 2.0,
-            13.0,
-            600,
-            O_WHITE,
-            Align::Left,
-            name,
-        );
+        text(c, pad + 4.0, top + gh / 2.0, 13.0, 600, O_WHITE, Align::Left, name);
     };
     let rule = |c: &mut Canvas, y: f32| {
-        c.rect(
-            pad * k,
-            y * k,
-            (BOX_W - 2.0 * pad) * k,
-            k.max(1.0),
-            O_WHITE,
-            0.3,
-        )
+        c.rect(pad * k, y * k, (BOX_W - 2.0 * pad) * k, k.max(1.0), O_WHITE, 0.3)
     };
     let dash = |v: String| if s.counted { v } else { "--".to_owned() };
     let gib1 = |b: u64| format!("{:.1}", gib(b));
@@ -301,100 +263,35 @@ pub(super) fn paint_at(s: &Snapshot, e: &Extra, k: f32) -> Canvas {
     };
 
     // The frame rate: what the screen shows, with the frames generated, and the title's own under it.
-    let times = s.generation.0;
+    let times = s.generation;
     let (shown, tint) = if times == 0 {
         (s.fps, O_WHITE)
     } else {
         (s.screen_fps, O_CYAN)
     };
-    let big = text(
-        &mut c,
-        pad,
-        27.0,
-        31.0,
-        700,
-        tint,
-        Align::Left,
-        &format!("{shown:.1}"),
-    );
-    text(
-        &mut c,
-        pad + big + 6.0,
-        29.0,
-        20.0,
-        600,
-        tint,
-        Align::Left,
-        "FPS",
-    );
+    let big = text(&mut c, pad, 27.0, 31.0, 700, tint, Align::Left, &format!("{shown:.1}"));
+    text(&mut c, pad + big + 6.0, 29.0, 20.0, 600, tint, Align::Left, "FPS");
     let (badge, badge_tint) = if times == 0 {
         (tr("panel.fg_off").to_owned(), O_OFF)
     } else {
         (format!("FG \u{00d7}{times}"), O_CYAN)
     };
     let bw = c.measure(17.0 * k, 700, &badge) / k + 22.0;
-    c.round_outline(
-        (right - bw) * k,
-        13.0 * k,
-        bw * k,
-        28.0 * k,
-        5.0 * k,
-        k.max(1.0),
-        badge_tint,
-    );
-    text(
-        &mut c,
-        right - bw / 2.0,
-        27.0,
-        17.0,
-        700,
-        badge_tint,
-        Align::Center,
-        &badge,
-    );
-    left_pair(
-        &mut c,
-        66.0,
-        tr("panel.base"),
-        &dash(format!("{:.1}", s.fps)),
-        "FPS",
-    );
-    right_pair(
-        &mut c,
-        66.0,
-        tr("panel.low1"),
-        &dash(format!("{:.0}", s.low1_fps)),
-        "FPS",
-        O_WHITE,
-    );
-    left_pair(
-        &mut c,
-        89.0,
-        tr("panel.longest"),
-        &dash(format!("{:.1}", e.longest_ms)),
-        "ms",
-    );
-    right_pair(
-        &mut c,
-        89.0,
-        tr("panel.low01"),
-        &dash(format!("{:.0}", e.low01_fps)),
-        "FPS",
-        O_WHITE,
-    );
+    c.round_outline((right - bw) * k, 13.0 * k, bw * k, 28.0 * k, 5.0 * k, k.max(1.0), badge_tint);
+    text(&mut c, right - bw / 2.0, 27.0, 17.0, 700, badge_tint, Align::Center, &badge);
+    left_pair(&mut c, 66.0, tr("panel.base"), &dash(format!("{:.1}", s.fps)), "FPS");
+    right_pair(&mut c, 66.0, tr("panel.low1"), &dash(format!("{:.0}", s.low1_fps)), "FPS", O_WHITE);
+    left_pair(&mut c, 89.0, tr("panel.longest"), &dash(format!("{:.1}", e.longest_ms)), "ms");
+    right_pair(&mut c, 89.0, tr("panel.low01"), &dash(format!("{:.0}", e.low01_fps)), "FPS", O_WHITE);
     let row = 26.0;
     let mut y = 106.0;
     if panels::shows(Part::MiniGraphs) && e.fps_history.len() > 1 {
         // The frame rate against 60: full at 60 fps and over, red where it fell under half.
-        let tinted: Vec<f32> = e.fps_history.iter().map(|v| v.min(100.0)).collect();
         y += 4.0;
-        spark(&mut c, y, &tinted, "FPS/60", O_CYAN);
+        spark(&mut c, y, &e.fps_history, "FPS/60", O_CYAN);
         y += 20.0;
     }
-    // Where each group starts (its rule), for cutting the box in two columns.
-    let mut cuts: Vec<f32> = Vec::new();
-    let mut group = |c: &mut Canvas, y: &mut f32| {
-        cuts.push(*y);
+    let group = |c: &mut Canvas, y: &mut f32| {
         rule(c, *y);
         *y += 16.0;
     };
@@ -411,30 +308,13 @@ pub(super) fn paint_at(s: &Snapshot, e: &Extra, k: f32) -> Canvas {
             left_pair(&mut c, y, tr("panel.build"), &e.build, "");
             y += row;
         }
-        left_pair(
-            &mut c,
-            y,
-            tr("panel.output"),
-            &format!("{} \u{00d7} {}", s.width, s.height),
-            "",
-        );
+        left_pair(&mut c, y, tr("panel.output"), &format!("{} \u{00d7} {}", s.width, s.height), "");
         if let Some((sw, sh)) = e.scene {
-            right_pair(
-                &mut c,
-                y,
-                tr("panel.scene"),
-                &format!("{sw} \u{00d7} {sh}"),
-                "",
-                O_WHITE,
-            );
+            right_pair(&mut c, y, tr("panel.scene"), &format!("{sw} \u{00d7} {sh}"), "", O_WHITE);
         }
         y += row;
-        let upscaler = if s.upscaler.is_empty() {
-            tr("panel.off").to_owned()
-        } else {
-            s.upscaler.clone()
-        };
-        left_pair(&mut c, y, tr("panel.upscaler"), &upscaler, "");
+        let upscaler = if s.upscaler.is_empty() { tr("panel.off") } else { &s.upscaler };
+        left_pair(&mut c, y, tr("panel.upscaler"), upscaler, "");
         let fg = if e.generator.is_empty() {
             tr("panel.off").to_owned()
         } else {
@@ -513,21 +393,8 @@ pub(super) fn paint_at(s: &Snapshot, e: &Extra, k: f32) -> Canvas {
                 O_WHITE,
             );
             y += row;
-            left_pair(
-                &mut c,
-                y,
-                tr("panel.waited"),
-                &format!("{:.1}", e.gpu_wait_ms),
-                "ms",
-            );
-            right_pair(
-                &mut c,
-                y,
-                tr("panel.copied"),
-                &format!("{:.0}", e.copied_mb),
-                "MB/frame",
-                O_WHITE,
-            );
+            left_pair(&mut c, y, tr("panel.waited"), &format!("{:.1}", e.gpu_wait_ms), "ms");
+            right_pair(&mut c, y, tr("panel.copied"), &format!("{:.0}", e.copied_mb), "MB/frame", O_WHITE);
             y += row;
             if let Some((used, target, budget)) = e.vram {
                 left_pair(
@@ -584,14 +451,7 @@ pub(super) fn paint_at(s: &Snapshot, e: &Extra, k: f32) -> Canvas {
             }
             if let Some((_, _, budget)) = e.vram {
                 let mx = pad + share(budget);
-                c.rect(
-                    mx * k - 1.0,
-                    (top - 3.0) * k,
-                    2.0f32.max(k),
-                    15.0 * k,
-                    O_WHITE,
-                    0.9,
-                );
+                c.rect(mx * k - 1.0, (top - 3.0) * k, 2.0f32.max(k), 15.0 * k, O_WHITE, 0.9);
             }
             y += 16.0;
             let half = (BOX_W - 2.0 * pad) / 2.0;
@@ -632,60 +492,29 @@ pub(super) fn paint_at(s: &Snapshot, e: &Extra, k: f32) -> Canvas {
         }
     }
 
-    // The processor: its name, the title's share and the whole PC's.
+    let hardware_heading = |c: &mut Canvas, y: &mut f32, label: &str, name: &str| {
+        group(c, y);
+        if hardware && !name.is_empty() { model(c, *y, label, name); }
+        else { heading(c, *y, label); }
+        *y += row;
+    };
     if hardware || system {
-        group(&mut c, &mut y);
-        if hardware && !s.cpu_name.is_empty() {
-            model(&mut c, y, "CPU", &s.cpu_name);
-        } else {
-            heading(&mut c, y, "CPU");
-        }
-        y += row;
+        hardware_heading(&mut c, &mut y, "CPU", &s.cpu_name);
         if system {
             let ghz = s.hw.cpu_ghz.map_or("--".to_owned(), |g| format!("{g:.2}"));
             left_pair(&mut c, y, tr("panel.clock"), &ghz, "GHz");
-            right_pair(
-                &mut c,
-                y,
-                tr("panel.threads"),
-                &format!("{}", s.cores_pct.len()),
-                "",
-                O_WHITE,
-            );
+            right_pair(&mut c, y, tr("panel.threads"), &format!("{}", s.threads), "", O_WHITE);
             y += row;
-            left_pair(
-                &mut c,
-                y,
-                tr("panel.game"),
-                &format!("{:.0}%", e.cpu_game_pct),
-                "",
-            );
-            right_pair(
-                &mut c,
-                y,
-                "PC",
-                &format!("{:.0}%", s.cpu_pct),
-                "",
-                level(s.cpu_pct),
-            );
+            left_pair(&mut c, y, tr("panel.game"), &format!("{:.0}%", e.cpu_game_pct), "");
+            right_pair(&mut c, y, "PC", &format!("{:.0}%", s.cpu_pct), "", level(s.cpu_pct));
             y += row;
         }
         if minis && e.cpu_history.len() > 1 {
             spark(&mut c, y - 8.0, &e.cpu_history, "CPU", [0, 0, 0]);
             y += 18.0;
         }
-    }
 
-    // The PC's memory: its modules, what is in use and free, the title's own, and what can still
-    // be committed.
-    if hardware || system {
-        group(&mut c, &mut y);
-        if hardware && !e.ram_model.is_empty() {
-            model(&mut c, y, "RAM", &e.ram_model);
-        } else {
-            heading(&mut c, y, "RAM");
-        }
-        y += row;
+        hardware_heading(&mut c, &mut y, "RAM", &e.ram_model);
         if system {
             let pct = if s.sys_ram_total_gb > 0.0 {
                 (s.sys_ram_used_gb / s.sys_ram_total_gb * 100.0) as f32
@@ -713,14 +542,7 @@ pub(super) fn paint_at(s: &Snapshot, e: &Extra, k: f32) -> Canvas {
             );
             y += row;
             left_pair(&mut c, y, tr("panel.game"), &gib1(e.ram_process), "GB");
-            right_pair(
-                &mut c,
-                y,
-                tr("panel.commit_left"),
-                &gib1(e.commit_left),
-                "GB",
-                O_WHITE,
-            );
+            right_pair(&mut c, y, tr("panel.commit_left"), &gib1(e.commit_left), "GB", O_WHITE);
             y += row;
         }
         if minis && e.ram_history.len() > 1 {
@@ -792,16 +614,7 @@ pub(super) fn paint_at(s: &Snapshot, e: &Extra, k: f32) -> Canvas {
             let x1 = x0 + half - 6.0;
             c.rect(x0 * k, (y - 4.0) * k, 8.0 * k, 8.0 * k, *colour, 1.0);
             text(&mut c, x0 + 12.0, y, 15.0, 400, O_LABEL, Align::Left, name);
-            text(
-                &mut c,
-                x1,
-                y,
-                15.0,
-                600,
-                O_WHITE,
-                Align::Right,
-                &format!("{ms:.1} ms"),
-            );
+            text(&mut c, x1, y, 15.0, 600, O_WHITE, Align::Right, &format!("{ms:.1} ms"));
             if i % 2 == 1 || i + 1 == parts.len() {
                 y += 19.0;
             }
@@ -828,7 +641,6 @@ pub(super) fn paint_at(s: &Snapshot, e: &Extra, k: f32) -> Canvas {
     let h = ((y * k).round() as u32).min(c.h);
     c.px.truncate((w * h * 4) as usize);
     c.h = h;
-    c.cuts = cuts.into_iter().map(|v| (v * k).round() as u32).collect();
     c
 }
 
