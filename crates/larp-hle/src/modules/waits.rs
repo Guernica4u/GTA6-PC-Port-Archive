@@ -268,9 +268,7 @@ fn pacer() {
     let wall = (at.elapsed().as_nanos() / 100) as u64;
     let busy = busy_percent(thread_cpu().saturating_sub(cpu), wall);
     let class = busy < PACER_BUSY_BELOW
-        && take_place(&PACERS, super::audio::sound_class)
-            .map(super::audio::keep_sound_class)
-            .is_some();
+        && super::audio::join_sound_class_once(|| take_place(&PACERS, super::audio::sound_class));
     // SAFETY: the current thread's id.
     let thread = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
     tracing::info!(
@@ -376,6 +374,40 @@ mod tests {
         assert_eq!(PLACES.load(Relaxed), PACER_PLACES);
         drop(held);
         assert_eq!(PLACES.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn a_thread_already_in_the_sound_class_joins_once_and_takes_no_pacer_place() {
+        use super::super::audio::{SoundClass, join_sound_class_once};
+        use super::take_place;
+        use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
+        static PLACES: AtomicU32 = AtomicU32::new(0);
+        static JOINED: AtomicU32 = AtomicU32::new(0);
+        fn put() -> Option<SoundClass> {
+            JOINED.fetch_add(1, SeqCst);
+            Some(SoundClass::fake(|_| {}))
+        }
+        std::thread::spawn(|| {
+            // The mixer path classes the thread first ...
+            assert!(join_sound_class_once(put));
+            // ... then the pacer check on the same thread: no second
+            // registration and no place taken.
+            assert!(join_sound_class_once(|| take_place(&PLACES, put)));
+            assert_eq!(JOINED.load(SeqCst), 1);
+            assert_eq!(PLACES.load(SeqCst), 0);
+        })
+        .join()
+        .unwrap();
+        // A pacer classed first is not registered again by the mixer path.
+        std::thread::spawn(|| {
+            assert!(join_sound_class_once(|| take_place(&PLACES, put)));
+            assert!(join_sound_class_once(put));
+            assert_eq!(JOINED.load(SeqCst), 2);
+            assert_eq!(PLACES.load(SeqCst), 1);
+        })
+        .join()
+        .unwrap();
+        assert_eq!(PLACES.load(SeqCst), 0);
     }
 
     #[test]

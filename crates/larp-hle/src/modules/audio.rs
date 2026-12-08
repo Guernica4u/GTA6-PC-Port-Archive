@@ -1337,6 +1337,17 @@ pub(crate) fn keep_sound_class(class: SoundClass) {
     let _ = SOUND_CLASSES.try_with(|classes| classes.borrow_mut().push(class));
 }
 
+/// Puts the calling thread in the sound class with `put` and keeps it there,
+/// unless it is in already: a thread that both works on the sound and paces
+/// it ([`sound_thread_seen`] and the waits' pacer) registers once, and `put`
+/// (which may take a pacer place) is not run again. Whether it is in.
+pub(crate) fn join_sound_class_once(put: impl FnOnce() -> Option<SoundClass>) -> bool {
+    if SOUND_CLASSES.try_with(|classes| !classes.borrow().is_empty()).unwrap_or(false) {
+        return true;
+    }
+    put().map(keep_sound_class).is_some()
+}
+
 /// The calling thread of the title works on its sound: it takes decoded
 /// sound out of the rings (its mixer) or queues packets for the audio
 /// decoder. From now on it runs in Windows' class for sound threads.
@@ -1344,7 +1355,7 @@ pub(crate) fn sound_thread_seen() {
     if SOUND_THREAD.replace(true) || !sound_threads() {
         return;
     }
-    let class = sound_class().map(keep_sound_class).is_some();
+    let class = join_sound_class_once(sound_class);
     #[cfg(windows)]
     // SAFETY: the current thread's id.
     let thread = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
