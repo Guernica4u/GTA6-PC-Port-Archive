@@ -22,6 +22,8 @@
 use super::*;
 use crate::shadow::Shadow;
 
+pub(crate) mod cold;
+
 pub(super) const fn own() -> bool {
     true
 }

@@ -6505,6 +6505,9 @@ impl Shadow {
     fn take_all(&self, runs: Vec<(usize, usize, bool)>) -> usize {
         const LONG: usize = 128 << 10;
         let bytes: usize = runs.iter().map(|r| r.1 - r.0).sum();
+        // The title-memory read this is about: ask after the plan before it
+        // (`VICTORY_DIRECT_PREFETCH`; see `crate::host::cold`).
+        crate::host::cold::prepare(runs.iter().map(|r| (r.0, r.1)), bytes as u64);
         if bytes < LONG || !crate::watch::light() || IN_WIDE.with(std::cell::Cell::get) {
             for (from, to, known) in runs {
                 self.take(from, to, known);

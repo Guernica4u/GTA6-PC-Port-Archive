@@ -5075,7 +5075,7 @@ pub(crate) mod rec;
 mod send;
 mod send_stage;
 mod upq;
-pub(crate) use send::{goes_as_words, words_under};
+pub(crate) use send::{cold, goes_as_words, words_under};
 #[cfg(feature = "diagnostics")]
 pub(crate) mod spans;
 mod torn;
