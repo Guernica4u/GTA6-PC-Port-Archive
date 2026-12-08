@@ -2176,6 +2176,18 @@ mod state {
     pub(super) extern "system" fn depth_bounds(this: This, min: f32, max: f32) {
         with_state(this, |list, s| s.set_depth_bounds(list, min, max));
     }
+    pub(super) extern "system" fn shading_rate(
+        this: This,
+        base_rate: u32,
+        combiners: *const [u32; 2],
+    ) {
+        // SAFETY: the title passes two D3D12_SHADING_RATE_COMBINER dwords or null.
+        let comb = unsafe { combiners.as_ref() }.copied();
+        with_state(this, |list, s| s.set_shading_rate(list, base_rate, comb));
+    }
+    pub(super) extern "system" fn shading_rate_image(this: This, resource: This) {
+        with_state(this, |list, s| s.set_shading_rate_image(list, resource));
+    }
     pub(super) extern "system" fn heaps(this: This, count: u32, heaps: *const This) {
         with_state(this, |_, s| s.set_heaps(items(heaps, count)));
     }
@@ -2361,6 +2373,8 @@ mod state {
     pub(super) use super::ignored_state as scissors;
     pub(super) use super::ignored_state as stencil_ref;
     pub(super) use super::ignored_state as depth_bounds;
+    pub(super) use super::ignored_state as shading_rate;
+    pub(super) use super::ignored_state as shading_rate_image;
     pub(super) use super::ignored_state as targets;
     pub(super) use super::ignored_state as topology;
     pub(super) use super::ignored_state as vertex_buffers;
@@ -3094,7 +3108,7 @@ fn defer_write(this: This, address: u64, what: Written, bytes: usize) {
 /// layout): IUnknown 3, object 4, device child 1, list 1, graphics list 96
 /// (59 as on PC, then console ones), then versions 1-6 (6 + 1 + 1 + 11 + 3
 /// + 13): 140 slots.
-const METHODS: [(usize, *const ()); 52] = [
+const METHODS: [(usize, *const ()); 54] = [
     (0, list_query as *const ()),
     (2, list_release as *const ()),
     (7, object::parent_device as *const ()),      // 0x38
@@ -3145,7 +3159,9 @@ const METHODS: [(usize, *const ()); 52] = [
     (73, ignored_state as *const ()),             // 0x248 pixel shader depth order
     (83, copy_texture_region_x as *const ()),     // 0x298
     (84, copy_resource_x as *const ()),           // 0x2a0
-    (124, ignored_state as *const ()),            // 0x3e0 shading rate
+    (124, state::shading_rate as *const ()),      // 0x3e0 (0x3f0 newer) RSSetShadingRate
+    (125, state::shading_rate_image as *const ()), // 0x3e8 (0x3f8 newer) RSSetShadingRateImage
+    (126, ignored_state as *const ()),            // 0x3f0 (0x400 newer) SetShadingRateImageX
     (127, state::dispatch_mesh as *const ()),     // 0x3f8 mesh dispatch
 ];
 /// The rest of [`METHODS`], kept apart only to stay readable.
@@ -3367,6 +3383,31 @@ mod tests {
             assert!(sample_mask_switch(Some(std::ffi::OsStr::new(on))), "{on:?}");
         }
         assert!(!sample_mask_switch(Some(std::ffi::OsStr::new("0"))));
+    }
+
+    /// Newer lists map `RSSetShadingRate` at 0x3f0 (slot 126),
+    /// `RSSetShadingRateImage` at 0x3f8 (slot 127), and `SetShadingRateImageX`
+    /// at 0x400 (slot 128) via `newer_slot(124..=126)`.
+    #[test]
+    fn shading_rate_slots_are_wired_on_direct_and_thin_tables() {
+        let sr = state::shading_rate as *const ();
+        let sri = state::shading_rate_image as *const ();
+        assert_eq!(LIST_FUNCTIONS.0[124], sr);
+        assert_eq!(LIST_FUNCTIONS.0[125], sri);
+        assert_eq!(NEWER_LIST_FUNCTIONS.0[126], sr);
+        assert_eq!(0x3f0 / 8, 126);
+        assert_eq!(NEWER_LIST_FUNCTIONS.0[127], sri);
+        assert_eq!(0x3f8 / 8, 127);
+        assert_eq!(NEWER_LIST_FUNCTIONS.0[128], ignored_state as *const ());
+        assert_eq!(0x400 / 8, 128);
+        assert_eq!(NEWER_LIST_FUNCTIONS.0[129], state::dispatch_mesh as *const ());
+        #[cfg(windows)]
+        {
+            assert_eq!(NEWER_THIN_FUNCTIONS.0[126], thin::table(true)[126]);
+            assert_ne!(NEWER_THIN_FUNCTIONS.0[126], sr);
+            assert_eq!(NEWER_THIN_FUNCTIONS.0[127], thin::table(true)[127]);
+            assert_ne!(NEWER_THIN_FUNCTIONS.0[127], sri);
+        }
     }
 
 }

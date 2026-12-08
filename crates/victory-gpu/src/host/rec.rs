@@ -267,6 +267,7 @@ pub(crate) static STATS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync:
 pub(crate) struct Rec {
     list: ID3D12GraphicsCommandList,
     list1: Option<ID3D12GraphicsCommandList1>,
+    list5: Option<ID3D12GraphicsCommandList5>,
     list6: Option<ID3D12GraphicsCommandList6>,
     list7: Option<ID3D12GraphicsCommandList7>,
     any: AtomicBool,
@@ -315,6 +316,7 @@ fn enhanced_barriers_supported() -> bool {
 impl Rec {
     pub(crate) fn new(list: ID3D12GraphicsCommandList) -> Self {
         let list1 = windows::core::Interface::cast::<ID3D12GraphicsCommandList1>(&list).ok();
+        let list5 = windows::core::Interface::cast::<ID3D12GraphicsCommandList5>(&list).ok();
         let list6 = windows::core::Interface::cast::<ID3D12GraphicsCommandList6>(&list).ok();
         // The QI succeeds even where the device cannot do enhanced barriers, and the
         // first Barrier() call on it then fails (id 1343). Ask the device instead.
@@ -326,6 +328,7 @@ impl Rec {
         Self {
             list,
             list1,
+            list5,
             list6,
             list7,
             any: AtomicBool::new(false),
@@ -535,6 +538,15 @@ impl Rec {
             self.flush();
         }
         self.list1.as_ref()
+    }
+
+    /// Cached `ID3D12GraphicsCommandList5`, leaving held barriers held when
+    /// [`more`] is on (for `RSSetShadingRate` / `RSSetShadingRateImage`).
+    pub(crate) fn list5_quiet(&self) -> Option<&ID3D12GraphicsCommandList5> {
+        if !more() && self.any.load(Relaxed) {
+            self.flush();
+        }
+        self.list5.as_ref()
     }
 
     /// Cached `ID3D12GraphicsCommandList6`, with held barriers recorded first
@@ -932,6 +944,7 @@ pub(crate) fn line(frames: f64) {
     }
     crate::list::groups::line(frames);
     crate::list::syncs::line(frames);
+    crate::draw::vrs_line(frames);
 }
 
 #[cfg(test)]

@@ -636,6 +636,9 @@ pub fn run(
         let size = image.info().size_of_image as usize;
         // SAFETY: the image stays mapped and nothing of it has run yet.
         unsafe { victory_loader::title_quality::apply_asked(image.base(), size) };
+        // Opt-in native 8-pass Tier-1 VRS (VICTORY_VRS=1; off by default).
+        // SAFETY: the image stays mapped and nothing of it has run yet.
+        unsafe { victory_loader::vrs::apply_asked(image.base(), size) };
     }
     // The overlay's menu may change those levels the title's own way
     // (VICTORY_TITLE_SETTINGS_EDIT, on unless 0): its settings update

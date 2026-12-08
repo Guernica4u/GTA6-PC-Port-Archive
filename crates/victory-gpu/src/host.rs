@@ -5576,6 +5576,19 @@ mod segment_tight {
     }
 }
 
+/// Host Variable Rate Shading capabilities queried via `D3D12_OPTIONS6` / `OPTIONS10`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct VrsCaps {
+    /// 0 = unsupported or disabled (`VICTORY_VRS=0`), 1 = Tier 1, 2 = Tier 2.
+    pub(crate) tier: u8,
+    /// Tier-2 shading-rate image tile dimension in pixels (typically 8 or 16; 0 if Tier < 2).
+    pub(crate) tile_size: u32,
+    /// `D3D12_OPTIONS6::AdditionalShadingRatesSupported` (2x4, 4x2, 4x4).
+    pub(crate) additional_rates: bool,
+    /// `D3D12_OPTIONS10::VariableRateShadingSumCombinerSupported`.
+    pub(crate) sum_combiner: bool,
+}
+
 impl Host {
     /// Whether the host runs mesh shaders at shader model 6.6 (translated
     /// mesh shaders need both); logged once.
@@ -5630,6 +5643,67 @@ impl Host {
             let supported = ok && options.DepthBoundsTestSupported.as_bool();
             tracing::info!(supported, "host depth bounds support");
             supported
+        })
+    }
+
+    /// Host Variable Rate Shading capabilities (`D3D12_OPTIONS6` / `OPTIONS10`),
+    /// queried and logged once. Setting `VICTORY_VRS=0` forces tier 0 (disabled).
+    pub(crate) fn vrs_caps(&self) -> VrsCaps {
+        static CAPS: OnceLock<VrsCaps> = OnceLock::new();
+        *CAPS.get_or_init(|| {
+            let disabled = std::env::var("VICTORY_VRS")
+                .ok()
+                .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false"));
+            if disabled {
+                tracing::info!("host variable rate shading disabled (VICTORY_VRS=0)");
+                return VrsCaps::default();
+            }
+            let mut o6 = D3D12_FEATURE_DATA_D3D12_OPTIONS6::default();
+            // SAFETY: writes `o6` of the given size.
+            let ok6 = unsafe {
+                self.device
+                    .CheckFeatureSupport(
+                        D3D12_FEATURE_D3D12_OPTIONS6,
+                        (&raw mut o6).cast(),
+                        size_of_val(&o6) as u32,
+                    )
+                    .is_ok()
+            };
+            let tier = if ok6 {
+                match o6.VariableShadingRateTier {
+                    D3D12_VARIABLE_SHADING_RATE_TIER_1 => 1,
+                    D3D12_VARIABLE_SHADING_RATE_TIER_2 => 2,
+                    _ => 0,
+                }
+            } else {
+                0
+            };
+            let mut o10 = D3D12_FEATURE_DATA_D3D12_OPTIONS10::default();
+            // SAFETY: writes `o10` of the given size.
+            let ok10 = tier >= 2
+                && unsafe {
+                    self.device
+                        .CheckFeatureSupport(
+                            D3D12_FEATURE_D3D12_OPTIONS10,
+                            (&raw mut o10).cast(),
+                            size_of_val(&o10) as u32,
+                        )
+                        .is_ok()
+                };
+            let caps = VrsCaps {
+                tier,
+                tile_size: if tier >= 2 { o6.ShadingRateImageTileSize } else { 0 },
+                additional_rates: ok6 && o6.AdditionalShadingRatesSupported.as_bool(),
+                sum_combiner: ok10 && o10.VariableRateShadingSumCombinerSupported.as_bool(),
+            };
+            tracing::info!(
+                tier = caps.tier,
+                tile_size = caps.tile_size,
+                additional_rates = caps.additional_rates,
+                sum_combiner = caps.sum_combiner,
+                "host variable rate shading support (D3D12_OPTIONS6)"
+            );
+            caps
         })
     }
 

@@ -517,6 +517,8 @@ pub(crate) struct State {
     blend: Option<[f32; 4]>,
     stencil: Option<u32>,
     depth_bounds: Option<[f32; 2]>,
+    shading_rate: Option<(u32, [u32; 2])>,
+    shading_rate_image: Option<usize>,
     /// Fixed-function state last sent to the host list (`bind_cache`).
     host_topology: Option<u32>,
     host_viewports_set: bool,
@@ -524,6 +526,8 @@ pub(crate) struct State {
     host_blend_set: bool,
     host_stencil_set: bool,
     host_depth_bounds_set: bool,
+    host_shading_rate_set: bool,
+    host_shading_rate_image_set: bool,
     /// The indirect records clamped last, if later draws may still read
     /// them ([`windows`]).
     window: Option<Window>,
@@ -2332,6 +2336,42 @@ impl State {
         crate::draw::depth_bounds(list, min, max);
     }
 
+    pub(crate) fn set_shading_rate(&mut self, list: &HostList, base_rate: u32, combiners: Option<[u32; 2]>) {
+        let next = (base_rate, combiners.unwrap_or([0, 0]));
+        if bind_cache() {
+            if self.host_shading_rate_set && self.shading_rate == Some(next) {
+                return;
+            }
+            // D3D12 command lists default to 1x1 + [PASSTHROUGH, PASSTHROUGH] after Reset.
+            if !self.host_shading_rate_set && next == (0, [0, 0]) {
+                self.shading_rate = Some(next);
+                self.host_shading_rate_set = true;
+                return;
+            }
+        }
+        self.shading_rate = Some(next);
+        self.host_shading_rate_set = true;
+        crate::draw::shading_rate(list, next.0, next.1);
+    }
+
+    pub(crate) fn set_shading_rate_image(&mut self, list: &HostList, resource: This) {
+        let raw = resource as usize;
+        if bind_cache() {
+            if self.host_shading_rate_image_set && self.shading_rate_image == Some(raw) {
+                return;
+            }
+            // D3D12 command lists default to null shading-rate image after Reset.
+            if !self.host_shading_rate_image_set && raw == 0 {
+                self.shading_rate_image = Some(raw);
+                self.host_shading_rate_image_set = true;
+                return;
+            }
+        }
+        self.shading_rate_image = Some(raw);
+        self.host_shading_rate_image_set = true;
+        crate::draw::shading_rate_image(list, resource);
+    }
+
     /// `list` is a new host list that continues the title's list (it was
     /// cut at a wait for a memory value, `crate::list::cut`): a new host
     /// list has nothing set, so what the title set so far is set again.
@@ -2365,6 +2405,8 @@ impl State {
         self.host_blend_set = false;
         self.host_stencil_set = false;
         self.host_depth_bounds_set = false;
+        self.host_shading_rate_set = false;
+        self.host_shading_rate_image_set = false;
         if self.topology_set {
             self.set_topology(list, self.topology);
         }
@@ -2392,6 +2434,14 @@ impl State {
         if let Some([min, max]) = self.depth_bounds {
             self.host_depth_bounds_set = true;
             crate::draw::depth_bounds(list, min, max);
+        }
+        if let Some((base_rate, combiners)) = self.shading_rate {
+            self.host_shading_rate_set = true;
+            crate::draw::shading_rate(list, base_rate, combiners);
+        }
+        if let Some(raw) = self.shading_rate_image {
+            self.host_shading_rate_image_set = true;
+            crate::draw::shading_rate_image(list, raw as This);
         }
     }
 
@@ -8549,6 +8599,139 @@ pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
     }
 }
 
+/// `[RSSetShadingRate calls, coarse rate != 1x1 calls, RSSetShadingRateImage calls]`
+/// emitted since the last stats line.
+static VRS_CALLS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Sanitizes a title `D3D12_SHADING_RATE` + optional `[combiner0, combiner1]`
+/// against host `D3D12_OPTIONS6` / `OPTIONS10` capabilities. Returns `None`
+/// when the host does not support VRS (or `VICTORY_VRS=0` disabled it).
+pub(crate) fn sanitize_shading_rate(
+    base_rate: u32,
+    combiners: [u32; 2],
+    caps: crate::host::VrsCaps,
+) -> Option<(u32, Option<[u32; 2]>)> {
+    if caps.tier == 0 {
+        return None;
+    }
+    const RATE_1X1: u32 = 0x0;
+    const RATE_1X2: u32 = 0x1;
+    const RATE_2X1: u32 = 0x4;
+    const RATE_2X2: u32 = 0x5;
+    const RATE_2X4: u32 = 0x6;
+    const RATE_4X2: u32 = 0x9;
+    const RATE_4X4: u32 = 0xa;
+    let rate = match base_rate {
+        RATE_1X1 | RATE_1X2 | RATE_2X1 | RATE_2X2 => base_rate,
+        RATE_2X4 | RATE_4X2 | RATE_4X4 => {
+            if caps.additional_rates {
+                base_rate
+            } else {
+                RATE_2X2
+            }
+        }
+        _ => RATE_1X1,
+    };
+    let comb = if caps.tier < 2 {
+        None
+    } else {
+        let c = combiners.map(|v| match v {
+            0..=3 => v,
+            4 => if caps.sum_combiner { 4 } else { 3 },
+            _ => 0,
+        });
+        if c == [0, 0] { None } else { Some(c) }
+    };
+    Some((rate, comb))
+}
+
+pub(crate) fn shading_rate(list: &HostList, base_rate: u32, combiners: [u32; 2]) {
+    #[cfg(feature = "diagnostics")]
+    crate::capture::op(std::ptr::from_ref(list) as usize, || {
+        format!("SHADING RATE {base_rate:#x} {combiners:?}")
+    });
+    let Some(caps) = crate::host::host().map(|h| h.vrs_caps()) else {
+        return;
+    };
+    let Some((rate, comb)) = sanitize_shading_rate(base_rate, combiners, caps) else {
+        return;
+    };
+    let Some(l5) = list.list.list5_quiet() else {
+        return;
+    };
+    VRS_CALLS[0].fetch_add(1, Ordering::Relaxed);
+    if rate != 0 {
+        VRS_CALLS[1].fetch_add(1, Ordering::Relaxed);
+    }
+    let d3d_comb = comb.map(|[a, b]| [D3D12_SHADING_RATE_COMBINER(a as i32), D3D12_SHADING_RATE_COMBINER(b as i32)]);
+    let ptr = d3d_comb.as_ref().map(|c| c.as_ptr());
+    // SAFETY: an open direct command list on a device that reports VRS support;
+    // `ptr` points to two initialized `D3D12_SHADING_RATE_COMBINER` values or is `None`.
+    unsafe { l5.RSSetShadingRate(D3D12_SHADING_RATE(rate as i32), ptr) };
+}
+
+pub(crate) fn shading_rate_image(list: &HostList, resource: This) {
+    #[cfg(feature = "diagnostics")]
+    crate::capture::op(std::ptr::from_ref(list) as usize, || {
+        format!("SHADING RATE IMAGE {resource:?}")
+    });
+    let Some(caps) = crate::host::host().map(|h| h.vrs_caps()) else {
+        return;
+    };
+    if caps.tier < 2 {
+        return;
+    }
+    if resource.is_null() {
+        if let Some(l5) = list.list.list5_quiet() {
+            VRS_CALLS[2].fetch_add(1, Ordering::Relaxed);
+            // SAFETY: unbinding shading rate image on an open Tier-2 VRS list.
+            unsafe { l5.RSSetShadingRateImage(None) };
+        }
+        return;
+    }
+    let Some(host_res) = crate::resource::host_resource(resource) else {
+        return;
+    };
+    // SAFETY: plain `GetDesc` query on a live host resource.
+    let desc = unsafe { host_res.GetDesc() };
+    if desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        || desc.Format != windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8_UINT
+        || desc.SampleDesc.Count > 1
+    {
+        once!(
+            dim = desc.Dimension.0,
+            fmt = desc.Format.0,
+            samples = desc.SampleDesc.Count,
+            "ignoring non-R8_UINT 2D shading rate image"
+        );
+        return;
+    }
+    crate::list::ensure_state(
+        list,
+        resource,
+        D3D12_RESOURCE_STATE_SHADING_RATE_SOURCE.0 as u32,
+    );
+    if let Some(l5) = list.list.list5_quiet() {
+        VRS_CALLS[2].fetch_add(1, Ordering::Relaxed);
+        // SAFETY: resource transitioned to SHADING_RATE_SOURCE on an open Tier-2 VRS list.
+        unsafe { l5.RSSetShadingRateImage(host_res) };
+    }
+}
+
+/// Logs per-frame native VRS calls when any coarse rate or shading-rate image
+/// was emitted since the last stats line.
+pub(crate) fn vrs_line(frames: f64) {
+    let [calls, coarse, images] = [0, 1, 2].map(|i| VRS_CALLS[i].swap(0, Ordering::Relaxed));
+    if coarse > 0 || images > 0 {
+        tracing::info!(
+            "vrs per frame (VICTORY_VRS): {:.1} RSSetShadingRate ({:.1} coarse), {:.1} RSSetShadingRateImage",
+            calls as f64 / frames,
+            coarse as f64 / frames,
+            images as f64 / frames,
+        );
+    }
+}
+
 /// The longest wait, in milliseconds, between two looks at a texture slot
 /// whose memory is not there yet (`VICTORY_TEXTURE_LOOK_MS`; unset:
 /// [`LOOK_CAP_MS`], or with `VICTORY_TEXTURE_LOOK_CAP=0` about four seconds
@@ -8950,6 +9133,51 @@ mod sample_mask_tests {
         s.reset(std::ptr::null());
         assert_eq!((s.pixel_mask, word(&s)), (None, 0xf));
     }
+
+    #[test]
+    fn sanitize_shading_rate_respects_tier_and_caps() {
+        use crate::host::VrsCaps;
+
+        // Tier 0 (unsupported / VICTORY_VRS=0): always None.
+        assert_eq!(sanitize_shading_rate(0x5, [0, 0], VrsCaps::default()), None);
+
+        // Tier 1 without additional rates: 2x2 passes, 4x4 clamps to 2x2, combiners dropped to None.
+        let t1 = VrsCaps { tier: 1, tile_size: 0, additional_rates: false, sum_combiner: false };
+        assert_eq!(sanitize_shading_rate(0x0, [0, 0], t1), Some((0x0, None)));
+        assert_eq!(sanitize_shading_rate(0x4, [1, 2], t1), Some((0x4, None)));
+        assert_eq!(sanitize_shading_rate(0x5, [0, 0], t1), Some((0x5, None)));
+        assert_eq!(sanitize_shading_rate(0xa, [0, 0], t1), Some((0x5, None)));
+        assert_eq!(sanitize_shading_rate(0x7, [0, 0], t1), Some((0x0, None)));
+
+        // Tier 2 with additional rates & no SUM: passes 4x4, clamps SUM(4)->MAX(3), [0,0]->None.
+        let t2 = VrsCaps { tier: 2, tile_size: 8, additional_rates: true, sum_combiner: false };
+        assert_eq!(sanitize_shading_rate(0xa, [0, 0], t2), Some((0xa, None)));
+        assert_eq!(sanitize_shading_rate(0x5, [1, 4], t2), Some((0x5, Some([1, 3]))));
+
+        // Tier 2 with SUM combiner supported: passes SUM(4).
+        let t2_sum = VrsCaps { tier: 2, tile_size: 8, additional_rates: true, sum_combiner: true };
+        assert_eq!(sanitize_shading_rate(0x5, [4, 1], t2_sum), Some((0x5, Some([4, 1]))));
+    }
+
+    #[test]
+    fn host_list5_records_shading_rate_cleanly() {
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        let Ok(list) = host.new_list() else {
+            return;
+        };
+        let mut s = State::default();
+        s.set_shading_rate(&list, 0x5, Some([0, 0]));
+        s.set_shading_rate(&list, 0x4, None);
+        s.set_shading_rate(&list, 0x0, Some([0, 0]));
+        s.set_shading_rate_image(&list, std::ptr::null());
+        assert_eq!(s.shading_rate, Some((0x0, [0, 0])));
+        assert_eq!(s.shading_rate_image, Some(0));
+        // Close verifies D3D12 command list validity.
+        // SAFETY: open list with valid VRS state calls.
+        assert!(unsafe { list.list.Close() }.is_ok());
+    }
 }
 
 /// What the title set in a list, followed from its words without
@@ -8988,6 +9216,8 @@ pub(crate) mod checkpoint {
         blend: Option<[f32; 4]>,
         stencil: Option<u32>,
         depth_bounds: Option<[f32; 2]>,
+        shading_rate: Option<(u32, [u32; 2])>,
+        shading_rate_image: Option<usize>,
     }
 
     struct Fnv(u64);
@@ -9046,7 +9276,15 @@ pub(crate) mod checkpoint {
         targets_set: bool,
         viewports: &[D3D12_VIEWPORT],
         scissors: &[RECT],
-        rest: (Option<[f32; 4]>, Option<u32>, Option<[f32; 2]>, u32, bool),
+        rest: (
+            Option<[f32; 4]>,
+            Option<u32>,
+            Option<[f32; 2]>,
+            u32,
+            bool,
+            Option<(u32, [u32; 2])>,
+            Option<usize>,
+        ),
     ) -> [u64; PARTS] {
         let mut out = [0u64; PARTS];
         let mut h = Fnv::new();
@@ -9081,13 +9319,21 @@ pub(crate) mod checkpoint {
         h.pod(scissors);
         out[6] = h.0;
         let mut h = Fnv::new();
-        let (blend, stencil, bounds, topology, topology_set) = rest;
+        let (blend, stencil, bounds, topology, topology_set, shading_rate, shading_rate_image) = rest;
         h.pod(&[blend.unwrap_or([f32::NAN; 4])]);
         h.u64(u64::from(blend.is_some()));
         h.u64(stencil.map_or(u64::MAX, u64::from));
         h.pod(&[bounds.unwrap_or([f32::NAN; 2])]);
         h.u64(u64::from(bounds.is_some()));
         h.u64(if topology_set { u64::from(topology) } else { u64::MAX });
+        match shading_rate {
+            Some((rate, comb)) => {
+                h.u64(u64::from(rate));
+                h.pod(&comb);
+            }
+            None => h.u64(u64::MAX),
+        }
+        h.u64(shading_rate_image.map_or(u64::MAX, |r| r as u64));
         out[7] = h.0;
         out
     }
@@ -9180,6 +9426,12 @@ pub(crate) mod checkpoint {
             if let Some([min, max]) = self.depth_bounds {
                 state.set_depth_bounds(list, min, max);
             }
+            if let Some((base_rate, combiners)) = self.shading_rate {
+                state.set_shading_rate(list, base_rate, Some(combiners));
+            }
+            if let Some(image) = self.shading_rate_image {
+                state.set_shading_rate_image(list, image as This);
+            }
             state.title_digest() == self.digest()
         }
         pub(crate) fn set_heaps(&mut self, heaps: &[u64]) {
@@ -9259,6 +9511,12 @@ pub(crate) mod checkpoint {
         pub(crate) fn set_depth_bounds(&mut self, min: f32, max: f32) {
             self.depth_bounds = Some([min, max]);
         }
+        pub(crate) fn set_shading_rate(&mut self, base_rate: u32, combiners: Option<[u32; 2]>) {
+            self.shading_rate = Some((base_rate, combiners.unwrap_or([0, 0])));
+        }
+        pub(crate) fn set_shading_rate_image(&mut self, resource: usize) {
+            self.shading_rate_image = Some(resource);
+        }
 
         pub(crate) fn digest(&self) -> [u64; PARTS] {
             digest_of(
@@ -9273,7 +9531,15 @@ pub(crate) mod checkpoint {
                 self.targets_set,
                 &self.viewports,
                 &self.scissors,
-                (self.blend, self.stencil, self.depth_bounds, self.topology, self.topology_set),
+                (
+                    self.blend,
+                    self.stencil,
+                    self.depth_bounds,
+                    self.topology,
+                    self.topology_set,
+                    self.shading_rate,
+                    self.shading_rate_image,
+                ),
             )
         }
     }
@@ -9294,7 +9560,15 @@ pub(crate) mod checkpoint {
                 self.targets_set,
                 &self.viewports,
                 &self.scissors,
-                (self.blend, self.stencil, self.depth_bounds, self.topology, self.topology_set),
+                (
+                    self.blend,
+                    self.stencil,
+                    self.depth_bounds,
+                    self.topology,
+                    self.topology_set,
+                    self.shading_rate,
+                    self.shading_rate_image,
+                ),
             )
         }
     }
