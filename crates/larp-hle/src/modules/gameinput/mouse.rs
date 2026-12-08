@@ -171,15 +171,15 @@ pub fn right_stick_mouse_active() -> bool {
 /// Analog trigger keys, `F11` (off at each start), for minigames that want
 /// a trigger held part of the way, such as the safe drill, which wants both
 /// triggers held at different pressures. While on, each trigger is a level
-/// that stays where it is left: the move right / move left keys raise and
-/// lower the left trigger, the D-pad up / down keys the right one. Those keys
-/// then move no stick and press no D-pad, and the mouse buttons press no
-/// trigger. `F11` again: off, both levels back to zero.
+/// that stays where it is left: the move right / move left keys (every key or
+/// mouse button bound to them) raise and lower the left trigger, the D-pad
+/// up / down keys the right one. Those keys then move no stick and press no
+/// D-pad, and the mouse buttons press no trigger. `F11` again: off, both
+/// levels back to zero.
 static ANALOG_TRIGGERS: AtomicBool = AtomicBool::new(false);
-/// `analog_trigger_ms` / `LARP_ANALOG_TRIGGER_MS`: how long a held key takes
-/// to move a trigger all the way, from released to fully pressed or back.
-static ANALOG_TRIGGER_MS_BITS: AtomicU32 = AtomicU32::new(0);
-const DEFAULT_ANALOG_TRIGGER_MS: f32 = 800.0;
+/// How long a held key takes to move a trigger all the way, from released to
+/// fully pressed or back.
+const ANALOG_TRIGGER_SWING_MS: f32 = 800.0;
 
 /// The two levels of the analog trigger keys, and when they were last moved.
 struct TriggerLevels {
@@ -204,7 +204,10 @@ fn analog_trigger_dirs(cfg: &Bindings, keys: &[KeyState], mb: u32) -> (i32, i32)
         cfg.buttons.iter().any(|&(vk, b)| b == bit && bound_vk_held(keys, mb, vk))
     };
     let pair = |up: bool, down: bool| i32::from(up) - i32::from(down);
-    let left = pair(key_held(keys, cfg.move_right), key_held(keys, cfg.move_left));
+    let left = pair(
+        any_bound_vk_held(keys, mb, &cfg.move_right),
+        any_bound_vk_held(keys, mb, &cfg.move_left),
+    );
     (left, pair(dpad(UP), dpad(DOWN)))
 }
 
@@ -222,23 +225,8 @@ fn step_trigger_levels(s: &mut TriggerLevels, dirs: (i32, i32), now: Instant, sw
 /// This poll's (left, right) trigger levels of the analog trigger keys.
 fn analog_trigger_levels(cfg: &Bindings, keys: &[KeyState], mb: u32) -> (f32, f32) {
     let dirs = analog_trigger_dirs(cfg, keys, mb);
-    let swing_ms = match ANALOG_TRIGGER_MS_BITS.load(Ordering::Relaxed) {
-        0 => DEFAULT_ANALOG_TRIGGER_MS,
-        bits => f32::from_bits(bits),
-    };
     let mut s = TRIGGER_LEVELS.lock().unwrap_or_else(|e| e.into_inner());
-    step_trigger_levels(&mut s, dirs, Instant::now(), swing_ms)
-}
-
-/// `analog_trigger_ms` from `controls.ini` (`ini`), else
-/// `LARP_ANALOG_TRIGGER_MS` (`env`, a finite number), else 800; held to
-/// 50..=10000 ms.
-fn analog_trigger_swing_ms(ini: Option<&str>, env: Option<f32>) -> f32 {
-    ini.and_then(|v| v.parse::<f32>().ok())
-        .filter(|v| v.is_finite())
-        .or(env)
-        .unwrap_or(DEFAULT_ANALOG_TRIGGER_MS)
-        .clamp(50.0, 10_000.0)
+    step_trigger_levels(&mut s, dirs, Instant::now(), ANALOG_TRIGGER_SWING_MS)
 }
 
 /// `F11`: the analog trigger keys on or off; both levels start again from zero.
@@ -1277,14 +1265,9 @@ fn store() -> &'static Mutex<LiveStore> {
             .clamp(50.0, 5000.0);
         FLIGHT_MOUSE.store(flight_mouse, Ordering::Relaxed);
         DRAG_RANGE_BITS.store(drag_range.to_bits(), Ordering::Relaxed);
-        let analog_trigger_ms = analog_trigger_swing_ms(
-            custom.get("analog_trigger_ms").map(String::as_str),
-            env_f32("LARP_ANALOG_TRIGGER_MS"),
-        );
         LMB_MELEE.store(lmb_melee, Ordering::Relaxed);
         ADS_SENS_BITS.store(ads_sens.to_bits(), Ordering::Relaxed);
         WALK_SCALE_BITS.store(walk_scale.to_bits(), Ordering::Relaxed);
-        ANALOG_TRIGGER_MS_BITS.store(analog_trigger_ms.to_bits(), Ordering::Relaxed);
 
         let bindings = Arc::new(build_bindings(&custom));
         if lmb_melee || ads_sens != 1.0 || !bindings.walk_vks.is_empty() {
@@ -3896,6 +3879,18 @@ mod tests {
         let cfg = build_bindings(&parse_ini_text("dpad_up = Mouse4\n"));
         assert_eq!(analog_trigger_dirs(&cfg, &[], MB_X1), (0, 1));
         assert_eq!(analog_trigger_dirs(&cfg, &[], 0), (0, 0));
+        // A movement direction bound to a mouse button: that button moves the
+        // left level, as on the D-pad side.
+        let cfg = build_bindings(&parse_ini_text("move_right = Mouse4\n"));
+        assert_eq!(analog_trigger_dirs(&cfg, &[], MB_X1), (1, 0));
+        assert_eq!(analog_trigger_dirs(&cfg, &[], 0), (0, 0));
+        assert_eq!(dirs(&cfg, &[b'D']), (0, 0));
+        assert_eq!(analog_trigger_dirs(&cfg, &[ks(b'A')], MB_X1), (0, 0));
+        // Every key listed for a direction moves it; an unbound one, nothing.
+        let cfg = build_bindings(&parse_ini_text("move_left = A, NUM4\nmove_right = none\n"));
+        assert_eq!(dirs(&cfg, &[0x64]), (-1, 0)); // NUM4
+        assert_eq!(dirs(&cfg, &[b'A']), (-1, 0));
+        assert_eq!(dirs(&cfg, &[b'D']), (0, 0));
     }
 
     #[test]
@@ -3936,20 +3931,6 @@ mod tests {
             step_trigger_levels(&mut s, (1, -1), at(ms), 800.0);
         }
         assert_eq!((s.left, s.right), (1.0, 0.0));
-    }
-
-    #[test]
-    fn analog_trigger_ms_comes_from_controls_ini_then_the_environment() {
-        assert_eq!(analog_trigger_swing_ms(None, None), 800.0);
-        assert_eq!(analog_trigger_swing_ms(Some("400"), Some(1200.0)), 400.0);
-        assert_eq!(analog_trigger_swing_ms(None, Some(1200.0)), 1200.0);
-        // Not a finite number in controls.ini: the environment's, else 800.
-        assert_eq!(analog_trigger_swing_ms(Some("fast"), Some(1200.0)), 1200.0);
-        assert_eq!(analog_trigger_swing_ms(Some("inf"), None), 800.0);
-        // Held to 50..=10000 ms.
-        assert_eq!(analog_trigger_swing_ms(Some("5"), None), 50.0);
-        assert_eq!(analog_trigger_swing_ms(Some("-300"), None), 50.0);
-        assert_eq!(analog_trigger_swing_ms(None, Some(60_000.0)), 10_000.0);
     }
 
     #[test]

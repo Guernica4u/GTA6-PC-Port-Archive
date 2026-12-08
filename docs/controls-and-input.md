@@ -69,7 +69,7 @@ A key presses a trigger all the way, but some minigames want a trigger held part
 - a trigger stays where it is when no key is held;
 - those keys no longer move the left stick or press the D-pad, and the mouse buttons press no trigger.
 
-A held key takes `analog_trigger_ms` (in `controls.ini`, or `LARP_ANALOG_TRIGGER_MS`; `800` by default) to move a trigger all the way. **`F11`** again turns them off and lets both triggers go. They are off at every start.
+A held key moves a trigger all the way in 0.8 s. **`F11`** again turns them off and lets both triggers go. They are off at every start.
 
 ### Customizing Keybinds & Sensitivity (`controls.ini`)
 `controls.ini` is **optional** (defaults work automatically without creating it). To customize bindings or sensitivity:
