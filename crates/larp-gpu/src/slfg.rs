@@ -832,6 +832,10 @@ struct State {
     /// Native DXGI format last passed as `DlssgOptions::ui_buffer_format`
     /// (0 while no separate UI colour+alpha buffer has been seen).
     ui_format: u32,
+    /// True if `enable_user_interface_recomposition` is currently enabled in
+    /// `slDLSSGSetOptions` (tracks per-frame presence of both HUD-less and UI
+    /// buffers on tagged frames so single-plane transitions turn it off).
+    recomp: bool,
     /// True if `slDLSSGSetOptions` rejected `enable_user_interface_recomposition`.
     ui_recomp_rejected: bool,
     /// True once a `BUFFER_HUDLESS_COLOR` tag has been handed to Streamline, so
@@ -888,12 +892,12 @@ pub(crate) fn before_present(
         if wanted != 0 {
             once!(warn, "Streamline: a present without a Reflex frame number (Reflex refused?): frame generation needs Reflex");
         }
-        switch(functions, state, false, wanted, size, state.hudless_format, state.ui_format);
+        switch(functions, state, false, wanted, size, state.hudless_format, state.ui_format, state.recomp);
         return;
     }
     let Some(token) = frame_token(sl, index(frame)) else {
         once!(warn, frame, "Streamline: no frame token");
-        switch(functions, state, false, wanted, size, state.hudless_format, state.ui_format);
+        switch(functions, state, false, wanted, size, state.hudless_format, state.ui_format, state.recomp);
         return;
     };
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
@@ -1004,6 +1008,7 @@ pub(crate) fn before_present(
     if tagged { &TAGGED } else { &UNTAGGED }.fetch_add(1, Relaxed);
     let hudless_format = hudless.as_ref().map(|(_, format)| *format).unwrap_or(state.hudless_format);
     let ui_format = ui.as_ref().map(|(_, format)| *format).unwrap_or(state.ui_format);
+    let want_recomp = if tagged { hudless.is_some() && ui.is_some() } else { state.recomp };
     let hudless_tex = hudless.map(|(tex, _)| tex);
     let ui_tex = ui.map(|(tex, _)| tex);
     if let Some(f) = inputs {
@@ -1019,7 +1024,7 @@ pub(crate) fn before_present(
             state.kept.remove(0);
         }
     }
-    switch(functions, state, tagged, wanted, size, hudless_format, ui_format);
+    switch(functions, state, tagged, wanted, size, hudless_format, ui_format, want_recomp);
     if tagged && state.on {
         state.previous_sizes = sizes;
     }
@@ -1031,20 +1036,30 @@ struct OptionsKey {
     generated: u32,
     hudless_format: u32,
     ui_format: u32,
+    recomp: bool,
 }
 
 /// Decides whether `slDLSSGSetOptions` must be called and which
-/// `hud_less_buffer_format` / `ui_buffer_format` to advertise: keeps the last
-/// seen formats across frames that momentarily lack a capture (menus, loads)
-/// so options do not flap, while updating once a real format arrives or changes.
-fn options_need_update(current: OptionsKey, requested: OptionsKey) -> (bool, u32, u32) {
+/// `hud_less_buffer_format`, `ui_buffer_format` and `enable_user_interface_recomposition`
+/// to advertise: keeps the last seen formats across untagged frames (menus, loads)
+/// so options do not flap, while updating `recomp` whenever tagged frames gain or
+/// lose the separate UI buffer (e.g. multi-plane <-> single-plane transitions).
+fn options_need_update(current: OptionsKey, requested: OptionsKey) -> (bool, u32, u32, bool) {
     let desired_hudless =
         if requested.on && requested.hudless_format != 0 { requested.hudless_format } else { current.hudless_format };
     let desired_ui = if requested.on && requested.ui_format != 0 { requested.ui_format } else { current.ui_format };
+    let desired_recomp = if requested.on {
+        requested.recomp && desired_hudless != 0 && desired_ui != 0
+    } else {
+        current.recomp
+    };
     let changed = requested.on != current.on
         || requested.generated != current.generated
-        || (requested.on && (desired_hudless != current.hudless_format || desired_ui != current.ui_format));
-    (changed, desired_hudless, desired_ui)
+        || (requested.on
+            && (desired_hudless != current.hudless_format
+                || desired_ui != current.ui_format
+                || desired_recomp != current.recomp));
+    (changed, desired_hudless, desired_ui, desired_recomp)
 }
 
 /// Calls `try_set(on, generated, recomp)`. If `on && recomp` fails, retries
@@ -1083,11 +1098,12 @@ fn switch(
     size: [u32; 2],
     hudless_format: u32,
     ui_format: u32,
+    want_recomp: bool,
 ) {
     let Some(set_options) = functions.dlssg_set_options else { return };
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
     let on = on && wanted != 0;
-    let use_recomp = |h_fmt: u32, u_fmt: u32, rejected: bool| -> bool { h_fmt != 0 && u_fmt != 0 && !rejected };
+    let requested_recomp = on && want_recomp && !state.ui_recomp_rejected;
     if on && state.native_most == 0 {
         crate::mfg::try_unlock_loaded_providers();
         let mut options = abi::DlssgOptions::new(abi::DLSSG_ON);
@@ -1097,7 +1113,7 @@ fn switch(
         options.hud_less_buffer_format = hudless_format;
         options.ui_buffer_format = ui_format;
         options.enable_user_interface_recomposition =
-            abi::boolean(use_recomp(hudless_format, ui_format, state.ui_recomp_rejected));
+            abi::boolean(requested_recomp && hudless_format != 0 && ui_format != 0);
         let mut s = abi::DlssgState::default();
         // SAFETY: a structure to fill, options informing the estimate.
         let code = functions.dlssg_get_state.map_or(-1, |get| unsafe { get(&viewport, &mut s, &options) });
@@ -1113,14 +1129,15 @@ fn switch(
         }
     }
     let generated = if on { wanted.min(state.most.max(1)) } else { 0 };
-    let (changed, desired_hudless, desired_ui) = options_need_update(
+    let (changed, desired_hudless, desired_ui, desired_recomp) = options_need_update(
         OptionsKey {
             on: state.on,
             generated: state.generated,
             hudless_format: state.hudless_format,
             ui_format: state.ui_format,
+            recomp: state.recomp,
         },
-        OptionsKey { on, generated, hudless_format, ui_format },
+        OptionsKey { on, generated, hudless_format, ui_format, recomp: requested_recomp },
     );
     if !changed {
         return;
@@ -1143,8 +1160,8 @@ fn switch(
         unsafe { set_options(&viewport, &options) }
     };
     let was_on = state.on;
-    let want_recomp = on && use_recomp(desired_hudless, desired_ui, state.ui_recomp_rejected);
-    let (code, recomp) = try_set_with_recomp_fallback(on, generated, want_recomp, &mut state.ui_recomp_rejected, try_set);
+    let try_recomp = on && desired_recomp;
+    let (code, recomp) = try_set_with_recomp_fallback(on, generated, try_recomp, &mut state.ui_recomp_rejected, try_set);
     tracing::info!(
         on,
         times = if on { generated + 1 } else { 1 },
@@ -1163,6 +1180,7 @@ fn switch(
         state.generated = generated;
         state.hudless_format = desired_hudless;
         state.ui_format = desired_ui;
+        state.recomp = if on { recomp } else { desired_recomp };
         if on && !crate::mfg::gate_patched() {
             crate::mfg::try_unlock_loaded_providers();
             let unlocked = crate::mfg::effective_max_generated(state.native_most.max(1)).clamp(1, 5);
@@ -1187,9 +1205,9 @@ fn switch(
             fallbacks.push(1);
         }
         for fallback in fallbacks {
-            let want_recomp = use_recomp(desired_hudless, desired_ui, state.ui_recomp_rejected);
+            let fallback_recomp = desired_recomp && !state.ui_recomp_rejected;
             let (code, recomp) =
-                try_set_with_recomp_fallback(true, fallback, want_recomp, &mut state.ui_recomp_rejected, try_set);
+                try_set_with_recomp_fallback(true, fallback, fallback_recomp, &mut state.ui_recomp_rejected, try_set);
             tracing::warn!(
                 requested_times = generated + 1,
                 fallback_times = fallback + 1,
@@ -1203,6 +1221,7 @@ fn switch(
                 state.generated = fallback;
                 state.hudless_format = desired_hudless;
                 state.ui_format = desired_ui;
+                state.recomp = recomp;
                 state.most = state.most.min(fallback);
                 state.stepped_down = true;
                 return;
@@ -1263,6 +1282,7 @@ pub(crate) fn resizing() {
         s.previous_sizes = None;
         s.hudless_format = 0;
         s.ui_format = 0;
+        s.recomp = false;
         FG_PER.store(1, Relaxed);
     }
 }
@@ -1361,25 +1381,47 @@ mod tests {
 
     #[test]
     fn options_update_on_first_hudless_and_ui_formats_without_flapping_on_missing_frames() {
-        let k = |on, generated, hudless_format, ui_format| OptionsKey {
+        let k = |on, generated, hudless_format, ui_format, recomp| OptionsKey {
             on,
             generated,
             hudless_format,
             ui_format,
+            recomp,
         };
         // Frame 1: turn on before a HUD-less or UI copy exists.
-        assert_eq!(options_need_update(k(false, 0, 0, 0), k(true, 1, 0, 0)), (true, 0, 0));
-        // Frame 2: HUD-less + UI copies arrive (DXGI_FORMAT_R8G8B8A8_UNORM = 28).
-        assert_eq!(options_need_update(k(true, 1, 0, 0), k(true, 1, 28, 28)), (true, 28, 28));
-        // Steady state with same formats: no redundant slDLSSGSetOptions call.
-        assert_eq!(options_need_update(k(true, 1, 28, 28), k(true, 1, 28, 28)), (false, 28, 28));
-        // Single frame missing HUD-less/UI copies: keep 28 without flapping.
-        assert_eq!(options_need_update(k(true, 1, 28, 28), k(true, 1, 0, 0)), (false, 28, 28));
+        assert_eq!(options_need_update(k(false, 0, 0, 0, false), k(true, 1, 0, 0, false)), (true, 0, 0, false));
+        // Frame 2: MultiPlane HUD-less + UI copies arrive (DXGI_FORMAT_R8G8B8A8_UNORM = 28).
+        assert_eq!(options_need_update(k(true, 1, 0, 0, false), k(true, 1, 28, 28, true)), (true, 28, 28, true));
+        // Steady state with same formats & recomp: no redundant slDLSSGSetOptions call.
+        assert_eq!(options_need_update(k(true, 1, 28, 28, true), k(true, 1, 28, 28, true)), (false, 28, 28, true));
         // SDR -> HDR10 format change (R10G10B10A2 = 24 hudless, R8G8B8A8 = 28 ui): updates.
-        assert_eq!(options_need_update(k(true, 1, 28, 28), k(true, 1, 24, 28)), (true, 24, 28));
-        // Turning off keeps formats until resize/re-enable.
-        assert_eq!(options_need_update(k(true, 1, 28, 28), k(false, 0, 28, 28)), (true, 28, 28));
-        assert_eq!(options_need_update(k(false, 0, 28, 28), k(false, 0, 0, 0)), (false, 28, 28));
+        assert_eq!(options_need_update(k(true, 1, 28, 28, true), k(true, 1, 24, 28, true)), (true, 24, 28, true));
+        // Turning off (menu/load) preserves last formats & recomp without flapping while off.
+        assert_eq!(options_need_update(k(true, 1, 28, 28, true), k(false, 0, 28, 28, true)), (true, 28, 28, true));
+        assert_eq!(options_need_update(k(false, 0, 28, 28, true), k(false, 0, 0, 0, false)), (false, 28, 28, true));
+    }
+
+    #[test]
+    fn multi_plane_to_single_plane_transition_disables_ui_recomposition_and_restores_on_return() {
+        let k = |on, generated, hudless_format, ui_format, recomp| OptionsKey {
+            on,
+            generated,
+            hudless_format,
+            ui_format,
+            recomp,
+        };
+        // Active MultiPlane state: HUD-less=28, UI=28, recomp=true.
+        let multi = k(true, 1, 28, 28, true);
+        // Transition to single-plane (cutscene / HUD hidden): tagged frame has HUD-less only (recomp=false).
+        // Options must update to disable UI recomposition even though sticky ui_format stays 28.
+        assert_eq!(options_need_update(multi, k(true, 1, 28, 28, false)), (true, 28, 28, false));
+        // Subsequent single-plane frames do not flap.
+        let single = k(true, 1, 28, 28, false);
+        assert_eq!(options_need_update(single, k(true, 1, 28, 28, false)), (false, 28, 28, false));
+        // Returning to MultiPlane (both HUD-less and UI tagged) re-enables UI recomposition.
+        assert_eq!(options_need_update(single, k(true, 1, 28, 28, true)), (true, 28, 28, true));
+        // If UI recomposition was rejected, staying at recomp=false on MultiPlane does not flap.
+        assert_eq!(options_need_update(single, k(true, 1, 28, 28, false)), (false, 28, 28, false));
     }
 
     #[test]
