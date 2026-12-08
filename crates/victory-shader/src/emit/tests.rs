@@ -2794,3 +2794,136 @@ mod barycentric_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod glass_lane_tests {
+    use super::*;
+    use super::container::SigElement;
+    use crate::native::StageIo;
+
+    const S_ENDPGM: u32 = 0xBF81_0000;
+
+    /// `exp mrt0, v<r>, v<r>, v<r>, v<r> done vm`.
+    fn exp_mrt0(r: u32) -> [u32; 2] {
+        [0xF800_180F, r * 0x0101_0101]
+    }
+
+    /// `dxc.exe`: the switch, then PATH, then the newest Windows SDK.
+    fn dxc() -> Option<std::path::PathBuf> {
+        if let Some(p) = std::env::var_os("VICTORY_PC_DXC") {
+            return Some(std::path::PathBuf::from(p));
+        }
+        if let Some(path) = std::env::var_os("PATH") {
+            for dir in std::env::split_paths(&path) {
+                let cand = dir.join("dxc.exe");
+                if cand.is_file() {
+                    return Some(cand);
+                }
+            }
+        }
+        let kits = std::env::var_os("ProgramFiles(x86)").map(std::path::PathBuf::from)?;
+        let bin = kits.join("Windows Kits").join("10").join("bin");
+        let mut versions: Vec<_> = std::fs::read_dir(bin).ok()?.flatten().map(|e| e.path()).collect();
+        versions.sort();
+        for v in versions.into_iter().rev() {
+            let cand = v.join("x64").join("dxc.exe");
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+        None
+    }
+
+    /// The LLVM text `dxc -dumpbin` prints for a DXIL container.
+    fn dump_dxil(container: &[u8]) -> Option<String> {
+        let dxc = dxc()?;
+        if !dxc.exists() {
+            return None;
+        }
+        let file = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(std::path::Path::to_path_buf))
+            .unwrap_or_else(|| std::env::current_dir().expect("cwd"))
+            .join(format!("victory-lane-{}.dxil", std::process::id()));
+        if let Err(e) = std::fs::write(&file, container) {
+            eprintln!("write failed: {e}");
+            return None;
+        }
+        let out = match std::process::Command::new(dxc).arg("-dumpbin").arg(&file).output() {
+            Ok(o) => o,
+            Err(e) => {
+                eprintln!("spawn failed: {e}");
+                return None;
+            }
+        };
+        let _ = std::fs::remove_file(&file);
+        if !out.status.success() {
+            eprintln!("dxc failed: {}", String::from_utf8_lossy(&out.stderr));
+            return None;
+        }
+        Some(String::from_utf8_lossy(&out.stdout).into_owned())
+    }
+
+    /// A pixel program that writes its own lane number, as a console wave32 or wave64.
+    fn lane_number_ps(wave64: bool) -> HostShader {
+        let native = NativeProgram {
+            stage: HwStage::Ps,
+            wave64,
+            vgprs: 8,
+            layout: vec![],
+            used: vec![],
+            io: StageIo::Ps { inputs: vec![], input_addr: 0, db_shader_control: 0, patches: vec![] },
+            code: [
+                0xD765_0000u32,
+                0x0001_00C1, // v_mbcnt_lo_u32_b32 v0, -1, 0
+                0x7E02_0D00, // v_cvt_f32_u32 v1, v0
+                exp_mrt0(1)[0],
+                exp_mrt0(1)[1],
+                S_ENDPGM,
+            ]
+            .iter()
+            .flat_map(|w| w.to_le_bytes())
+            .collect(),
+        };
+        let target = SigElement {
+            name: "SV_Target".into(),
+            index: 0,
+            kind: 16,
+            comp: 9,
+            interp: 0,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 15,
+            half: false,
+        };
+        let isg1 = container::signature(&[], true);
+        let osg1 = container::signature(&[target], false);
+        let bytes = crate::dxbc::build(&[(FourCC::ISG1, &isg1), (FourCC::OSG1, &osg1)]);
+        let c = Container::parse(&bytes).unwrap();
+        let p = ir::build(&native.patched_code(), native.wave64, native.vgprs).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+        let io = io::raise(&p, &native).unwrap();
+        emit(&c, &native, &p, &st, &io, &res).unwrap()
+    }
+
+    #[test]
+    fn a_wave32_pixel_lane_number_stays_in_the_console_wave() {
+        let (Some(w32), Some(w64)) = (
+            dump_dxil(&lane_number_ps(false).dxil),
+            dump_dxil(&lane_number_ps(true).dxil),
+        ) else {
+            eprintln!("no dxc.exe; DXIL check skipped");
+            return;
+        };
+        let and = |t: &str| t.matches("and i32").count();
+        assert_eq!(
+            and(&w32),
+            and(&w64) + 1,
+            "a wave32 program masks its host lane to 0..31; a wave64 program does not"
+        );
+    }
+}
+
+

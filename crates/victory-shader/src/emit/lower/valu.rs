@@ -2783,11 +2783,18 @@ impl Lower<'_> {
                 };
                 // Mesh lanes are the console's by construction; pixel and
                 // vertex lanes are the host's, as their masks are.
+                let mut every_lane = false;
                 if self.mask_data == MaskData::Host {
                     // Host lanes: the mask must be one (a ballot) or all lanes.
                     let host = match v.src.first() {
-                        Some(&Operand::Const(193)) => true,
-                        Some(&Operand::Literal(u32::MAX)) => true,
+                        Some(&Operand::Const(193)) => {
+                            every_lane = true;
+                            true
+                        }
+                        Some(&Operand::Literal(u32::MAX)) => {
+                            every_lane = true;
+                            true
+                        }
                         Some(&Operand::Scalar { code, .. }) => {
                             inst.read(Reg::S(code)).is_some_and(|m| {
                                 self.x.st.masks.contains_key(&m) || self.x.st.highs.contains_key(&m)
@@ -2810,7 +2817,19 @@ impl Lower<'_> {
                 if mask_imm == Some(0) {
                     return Ok(b);
                 }
-                let lane = self.console_lane();
+                let lane = {
+                    let lane = self.console_lane();
+                    if every_lane && !self.x.native.wave64 {
+                        // A wave32 program's own lane number is 0..31 on the console;
+                        // a host that runs pixel waves of 64 lanes (AMD RDNA) puts two
+                        // console waves in one. Unmasked, every lane from 32 to 63 reads
+                        // 32, and glass that dithers its light grid by lane number shows
+                        // horizontal bands on 4 of every 8 rows (larp #2257).
+                        m31(self, lane)
+                    } else {
+                        lane
+                    }
+                };
                 let zero_addend = matches!(
                     v.src.get(1),
                     Some(&Operand::Const(128)) | Some(&Operand::Literal(0))
