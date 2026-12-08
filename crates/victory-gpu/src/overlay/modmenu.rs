@@ -96,6 +96,8 @@ pub enum Nav {
 // ============================================================================
 
 static ENABLED: AtomicBool = AtomicBool::new(true);
+/// What the feature started with, for the menu's "put this page back".
+static ENABLED_START: AtomicBool = AtomicBool::new(true);
 static OPEN: AtomicBool = AtomicBool::new(false);
 static BIND_MASK: AtomicU32 = AtomicU32::new(btn::DEFAULT_TOGGLE);
 static DIRTY_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -116,7 +118,9 @@ fn init_settings() {
     ONCE.call_once(|| {
         let env = std::env::var_os("VICTORY_MOD_MENU");
         let saved_en = super::saved("mod_menu_enabled");
-        ENABLED.store(enabled_initial_state(env.as_deref(), saved_en.as_deref()), Ordering::Relaxed);
+        let on = enabled_initial_state(env.as_deref(), saved_en.as_deref());
+        ENABLED.store(on, Ordering::Relaxed);
+        ENABLED_START.store(on, Ordering::Relaxed);
         if let Some(saved_bind) = super::saved("mod_menu_bind")
             && let Some(mask) = parse_bind(&saved_bind)
         {
@@ -161,6 +165,13 @@ pub(crate) fn dirty_seq() -> u64 {
 pub fn is_enabled() -> bool {
     init_settings();
     super::enabled() && ENABLED.load(Ordering::Relaxed)
+}
+
+/// Whether the feature was enabled when the run started (`VICTORY_MOD_MENU` or saved
+/// `mod_menu_enabled`), for the menu's "put this page back".
+pub(crate) fn enabled_start() -> bool {
+    init_settings();
+    ENABLED_START.load(Ordering::Relaxed)
 }
 
 /// Enables or disables the Controller Mod Menu and persists to `overlay.txt`.

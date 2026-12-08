@@ -560,6 +560,9 @@ impl HudCorner {
 const HUD_UNINIT: u8 = u8::MAX;
 static HUD_STYLE_STATE: AtomicU8 = AtomicU8::new(HUD_UNINIT);
 static HUD_CORNER_STATE: AtomicU8 = AtomicU8::new(HUD_UNINIT);
+/// What each started with, for the menu's "put this page back" (F1 > Reset page).
+static HUD_STYLE_START: AtomicU8 = AtomicU8::new(HUD_UNINIT);
+static HUD_CORNER_START: AtomicU8 = AtomicU8::new(HUD_UNINIT);
 
 pub(crate) fn hud_style() -> HudStyle {
     let cur = HUD_STYLE_STATE.load(Relaxed);
@@ -571,8 +574,15 @@ pub(crate) fn hud_style() -> HudStyle {
         .and_then(|v| HudStyle::from_key(&v))
         .or_else(|| crate::overlay::saved("hud_style").and_then(|v| HudStyle::from_key(&v)))
         .unwrap_or(HudStyle::Frameless);
+    let _ = HUD_STYLE_START.compare_exchange(HUD_UNINIT, init as u8, Relaxed, Relaxed);
     let _ = HUD_STYLE_STATE.compare_exchange(HUD_UNINIT, init as u8, Relaxed, Relaxed);
     HudStyle::from_u8(HUD_STYLE_STATE.load(Relaxed))
+}
+
+/// The F3 HUD layout the run started with (`VICTORY_HUD_STYLE` or saved `hud_style`).
+pub(crate) fn hud_style_start() -> HudStyle {
+    hud_style();
+    HudStyle::from_u8(HUD_STYLE_START.load(Relaxed))
 }
 
 pub(crate) fn set_hud_style(style: HudStyle) {
@@ -593,8 +603,15 @@ pub(crate) fn hud_corner() -> HudCorner {
         .and_then(|v| HudCorner::from_key(&v))
         .or_else(|| crate::overlay::saved("hud_corner").and_then(|v| HudCorner::from_key(&v)))
         .unwrap_or(HudCorner::TopLeft);
+    let _ = HUD_CORNER_START.compare_exchange(HUD_UNINIT, init as u8, Relaxed, Relaxed);
     let _ = HUD_CORNER_STATE.compare_exchange(HUD_UNINIT, init as u8, Relaxed, Relaxed);
     HudCorner::from_u8(HUD_CORNER_STATE.load(Relaxed))
+}
+
+/// The F3 HUD corner the run started with (`VICTORY_HUD_CORNER` or saved `hud_corner`).
+pub(crate) fn hud_corner_start() -> HudCorner {
+    hud_corner();
+    HudCorner::from_u8(HUD_CORNER_START.load(Relaxed))
 }
 
 pub(crate) fn set_hud_corner(corner: HudCorner) {
@@ -746,6 +763,8 @@ impl MenuLayout {
 }
 
 static MENU_LAYOUT_STATE: AtomicU8 = AtomicU8::new(HUD_UNINIT);
+/// What the layout started with, for the menu's "put this page back" (F1 > Reset page).
+static MENU_LAYOUT_START: AtomicU8 = AtomicU8::new(HUD_UNINIT);
 
 pub(crate) fn menu_layout() -> MenuLayout {
     let cur = MENU_LAYOUT_STATE.load(Relaxed);
@@ -757,8 +776,15 @@ pub(crate) fn menu_layout() -> MenuLayout {
         .and_then(|v| MenuLayout::from_key(&v))
         .or_else(|| crate::overlay::saved("menu_layout").and_then(|v| MenuLayout::from_key(&v)))
         .unwrap_or(MenuLayout::Left);
+    let _ = MENU_LAYOUT_START.compare_exchange(HUD_UNINIT, init as u8, Relaxed, Relaxed);
     let _ = MENU_LAYOUT_STATE.compare_exchange(HUD_UNINIT, init as u8, Relaxed, Relaxed);
     MenuLayout::from_u8(MENU_LAYOUT_STATE.load(Relaxed))
+}
+
+/// The F1 menu layout the run started with (`VICTORY_MENU_LAYOUT` or saved `menu_layout`).
+pub(crate) fn menu_layout_start() -> MenuLayout {
+    menu_layout();
+    MenuLayout::from_u8(MENU_LAYOUT_START.load(Relaxed))
 }
 
 pub(crate) fn set_menu_layout(layout: MenuLayout) {
