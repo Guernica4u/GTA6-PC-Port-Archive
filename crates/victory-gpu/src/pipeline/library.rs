@@ -587,8 +587,6 @@ thread_local! {
     /// Whether the pipeline this thread is making under `VICTORY_NVIDIA` has
     /// unprimed static samplers and must skip the pipeline library for this run.
     static SKIP_STATIC_SAMPLERS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// Primed static sampler table indices baked into the NVIDIA library key.
-    static SAMPLER_PLACES: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
     /// Whether the last [`pipeline`] call on this thread loaded from or stored
     /// into the disk-backed `ID3D12PipelineLibrary`, so the caller knows a
     /// pre-warmed PSO can be released and reloaded cheaply if not yet drawn.
@@ -604,17 +602,14 @@ pub(super) fn take_last_backed() -> bool {
 fn static_sampler_policy(
     nvidia_mode: bool,
     samplers: bool,
-    places: Option<&[u32]>,
+    places: &super::samplers::Places,
     kept_override: Option<bool>,
 ) -> (bool, String) {
     if !nvidia_mode || !samplers {
         return (false, String::new());
     }
-    let kept = kept_override.unwrap_or(places.is_some());
-    let text = match places.filter(|_| kept) {
-        Some(places) => format!("static samplers at {places:?}"),
-        None => String::new(),
-    };
+    let kept = kept_override.unwrap_or(!places.is_empty());
+    let text = if kept { places.bytes().to_owned() } else { String::new() };
     (!kept, text)
 }
 
@@ -628,22 +623,59 @@ fn static_samplers_kept() -> Option<bool> {
 /// Guards a pipeline creation on the current thread with its static sampler
 /// priming state under `VICTORY_NVIDIA`. When `VICTORY_NVIDIA` is off, this is
 /// a no-op so non-NVIDIA library names and caching stay untouched.
-pub(crate) fn with_static_samplers(samplers: bool, places: Option<&[u32]>) -> StaticSamplers {
+pub(crate) fn with_static_samplers(samplers: bool, places: &super::samplers::Places) -> StaticSamplers {
     let (skip, text) = static_sampler_policy(
         victory_shader::emit::nvidia_mode(),
         samplers,
         places,
         static_samplers_kept(),
     );
-    StaticSamplers(SKIP_STATIC_SAMPLERS.replace(skip), SAMPLER_PLACES.replace(text))
+    StaticSamplers { skip: SKIP_STATIC_SAMPLERS.replace(skip), text }
 }
 
-pub(crate) struct StaticSamplers(bool, String);
+/// Names the pipelines made while it lives, their static samplers' places
+/// included: the only way to a name, so no name is made without them.
+pub(crate) struct StaticSamplers {
+    skip: bool,
+    /// The places the names take (see [`super::samplers::places`]), empty
+    /// where the order does not apply or a sampler was first met mid-run.
+    text: String,
+}
+
+impl StaticSamplers {
+    /// A pipeline's name in the library: the hash of what its host
+    /// description holds, and its static samplers' places.
+    pub(crate) fn name(&self, kind: &str, root: &[u8], code: &[&[u8]], state: &str) -> String {
+        let mut h = blake3::Hasher::new();
+        for part in [kind.as_bytes(), root].into_iter().chain(code.iter().copied()).chain([state.as_bytes()]) {
+            h.update(&(part.len() as u64).to_le_bytes());
+            h.update(part);
+        }
+        if !self.text.is_empty() {
+            h.update(&(self.text.len() as u64).to_le_bytes());
+            h.update(self.text.as_bytes());
+        }
+        h.finalize().to_hex()[..32].to_owned()
+    }
+
+    /// The same name without the places, for the tests that pin the plain
+    /// path's bytes: holds the caller's skip state, so it changes nothing.
+    #[cfg(test)]
+    pub(crate) fn plain() -> Self {
+        Self { skip: SKIP_STATIC_SAMPLERS.get(), text: String::new() }
+    }
+
+    /// A guard with `places`' bytes as its name part, whatever the host
+    /// (for the name tests): holds the caller's skip state.
+    #[cfg(test)]
+    pub(crate) fn with_places(places: &super::samplers::Places) -> Self {
+        Self { skip: SKIP_STATIC_SAMPLERS.get(), text: places.bytes().to_owned() }
+    }
+}
 
 impl Drop for StaticSamplers {
     fn drop(&mut self) {
-        SKIP_STATIC_SAMPLERS.set(self.0);
-        SAMPLER_PLACES.replace(std::mem::take(&mut self.1));
+        SKIP_STATIC_SAMPLERS.set(self.skip);
     }
 }
 
@@ -1001,24 +1033,6 @@ fn open(device: &ID3D12Device1, base_blob: Blob, delta_blob: Blob) -> Option<Lib
         added: AtomicU64::new(0),
         saving: RwLock::new(()),
     })
-}
-
-/// A pipeline's name in the library: the hash of what its host
-/// description holds.
-pub(crate) fn name(kind: &str, root: &[u8], code: &[&[u8]], state: &str) -> String {
-    let mut h = blake3::Hasher::new();
-    for part in [kind.as_bytes(), root].into_iter().chain(code.iter().copied()).chain([state.as_bytes()]) {
-        h.update(&(part.len() as u64).to_le_bytes());
-        h.update(part);
-    }
-    SAMPLER_PLACES.with(|p| {
-        let p = p.borrow();
-        if !p.is_empty() {
-            h.update(&(p.len() as u64).to_le_bytes());
-            h.update(p.as_bytes());
-        }
-    });
-    h.finalize().to_hex()[..32].to_owned()
 }
 
 /// The pipeline named `name`: loaded from `base` or `delta` by `load` if it is
@@ -1392,6 +1406,8 @@ mod tests {
 
     #[test]
     fn names_change_with_what_goes_into_the_pipeline() {
+        let pipe = StaticSamplers::plain();
+        let name = |kind: &str, root: &[u8], code: &[&[u8]], state: &str| pipe.name(kind, root, code, state);
         let a = name("graphics", b"root", &[b"vs", b"ps"], "state");
         assert_eq!(a, name("graphics", b"root", &[b"vs", b"ps"], "state"));
         assert_ne!(a, name("graphics", b"root", &[b"vs", b"ps2"], "state"));
@@ -1400,6 +1416,51 @@ mod tests {
         assert_ne!(a, name("mesh", b"root", &[b"vs", b"ps"], "state"));
         // Parts do not run into each other.
         assert_ne!(a, name("graphics", b"root", &[b"vsp", b"s"], "state"));
+    }
+
+    /// The old name, from before the places were the one value a name takes
+    /// (see [`StaticSamplers::name`]): the hash of the kind, the root
+    /// signature, the code and the state, each length-prefixed, and then the
+    /// places' bytes the same way where there are places. Copied from the
+    /// code the places' type replaced, so a name that changes under the
+    /// refactor is caught.
+    fn legacy_name(kind: &str, root: &[u8], code: &[&[u8]], state: &str, places: &str) -> String {
+        let mut h = blake3::Hasher::new();
+        for part in [kind.as_bytes(), root]
+            .into_iter()
+            .chain(code.iter().copied())
+            .chain([state.as_bytes()])
+        {
+            h.update(&(part.len() as u64).to_le_bytes());
+            h.update(part);
+        }
+        if !places.is_empty() {
+            h.update(&(places.len() as u64).to_le_bytes());
+            h.update(places.as_bytes());
+        }
+        h.finalize().to_hex()[..32].to_owned()
+    }
+
+    #[test]
+    fn a_pipeline_name_is_the_old_hash_with_its_places() {
+        let h = |places: &str| {
+            legacy_name("graphics", b"root", &[b"vs", b"ps"], "state", places)
+        };
+        // No samplers, or the order not kept: the pre-fix bytes, unchanged.
+        assert_eq!(StaticSamplers::plain().name("graphics", b"root", &[b"vs", b"ps"], "state"), h(""));
+        // With places: the pre-fix bytes with the places' bytes appended.
+        let places = super::super::samplers::Places::of(&[0, 1]);
+        assert_eq!(
+            StaticSamplers::with_places(&places).name("graphics", b"root", &[b"vs", b"ps"], "state"),
+            h(places.bytes())
+        );
+        // A different order is a different name: a stored pipeline is
+        // compiled again once, then loads.
+        assert_ne!(
+            StaticSamplers::with_places(&places).name("graphics", b"root", &[b"vs", b"ps"], "state"),
+            StaticSamplers::with_places(&super::super::samplers::Places::of(&[1, 0]))
+                .name("graphics", b"root", &[b"vs", b"ps"], "state")
+        );
     }
 
     #[test]
@@ -1792,18 +1853,23 @@ mod tests {
 
     #[test]
     fn static_sampler_policy_keys_only_under_nvidia_mode() {
-        assert_eq!(static_sampler_policy(false, true, Some(&[0, 3]), None), (false, String::new()));
-        assert_eq!(static_sampler_policy(false, true, None, None), (false, String::new()));
-        assert_eq!(static_sampler_policy(true, false, None, None), (false, String::new()));
-        assert_eq!(static_sampler_policy(true, true, None, None), (true, String::new()));
+        let none = super::super::samplers::Places::none();
+        let primed = super::super::samplers::Places::of(&[0, 3]);
+        assert_eq!(static_sampler_policy(false, true, &primed, None), (false, String::new()));
+        assert_eq!(static_sampler_policy(false, true, &none, None), (false, String::new()));
+        assert_eq!(static_sampler_policy(true, false, &none, None), (false, String::new()));
+        assert_eq!(static_sampler_policy(true, true, &none, None), (true, String::new()));
         assert_eq!(
-            static_sampler_policy(true, true, Some(&[0, 3]), None),
+            static_sampler_policy(true, true, &primed, None),
             (false, "static samplers at [0, 3]".to_owned())
         );
-        assert_eq!(static_sampler_policy(true, true, Some(&[0, 3]), Some(false)), (true, String::new()));
+        assert_eq!(static_sampler_policy(true, true, &primed, Some(false)), (true, String::new()));
         assert_eq!(
-            static_sampler_policy(true, true, Some(&[0, 3]), Some(true)),
+            static_sampler_policy(true, true, &primed, Some(true)),
             (false, "static samplers at [0, 3]".to_owned())
         );
+        // A kept override without places names nothing: the old behavior for
+        // a run whose samplers were not all primed.
+        assert_eq!(static_sampler_policy(true, true, &none, Some(true)), (false, String::new()));
     }
 }

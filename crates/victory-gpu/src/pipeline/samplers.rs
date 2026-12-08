@@ -13,29 +13,27 @@
 //! 2. Unloaded pipelines miss the driver's disk cache and recompile every
 //!    launch.
 //!
-//! Every distinct static sampler is recorded in [`FILE`] beside the pipeline
-//! library and primed in that fixed order immediately after `CreateDevice`
-//! ([`prime`]), before FSR/Streamline or any pipeline creates a static sampler.
-//! Pipelines whose static samplers are all primed keep the same table indices
-//! across processes and can be safely stored in and loaded from the pipeline
-//! library keyed by those indices ([`primed_places`]). Samplers first seen
-//! mid-run are appended to [`FILE`] so the next launch primes them too.
+//! One order is every run's: the samplers listed in the list beside the
+//! pipeline library, then those met mid-run ([`know`]) in the order met, each
+//! once. All of them are made right after `CreateDevice` ([`prime`]), before
+//! FSR/Streamline or any pipeline creates a static sampler. A pipeline's name
+//! takes the places of its samplers through the one value the driver's order
+//! gives ([`places`]), so a pipeline whose samplers are all primed keeps the
+//! same table indices across processes and can be safely stored in and loaded
+//! from the pipeline library keyed by those indices.
 //!
 //! Active only when `VICTORY_NVIDIA` is enabled (`VICTORY_SAMPLER_ORDER=0`
 //! disables it). Non-NVIDIA adapters are untouched.
 
 use std::collections::{HashMap, HashSet};
-use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock, RwLock};
-use std::time::{Duration, Instant};
 
 use victory_shader::emit::StaticSampler;
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12::*;
 
-/// The list of primed static samplers, beside the pipeline library.
-const FILE: &str = "static-samplers.txt";
+mod list;
 
 /// A static sampler descriptor as passed to D3D12: filter, address U/V/W,
 /// mip LOD bias bits, max anisotropy, comparison func, border color,
@@ -97,8 +95,8 @@ pub(crate) fn use_folder(dir: PathBuf) {
     let _ = DIR.set(dir);
 }
 
-/// Primes every static sampler listed in [`FILE`] in fixed order right after
-/// `CreateDevice`, before any other component creates a static sampler.
+/// Primes the samplers in their order right after `CreateDevice`, before any
+/// other component creates a static sampler.
 pub(crate) fn prime(device: &ID3D12Device) {
     if !on() {
         return;
@@ -116,7 +114,7 @@ pub(crate) fn prime(device: &ID3D12Device) {
 /// Returns the primed table indices of `samplers` if every sampler in the
 /// slice was primed at startup, or `None` if ordering is off, unprimed, or
 /// any sampler was first seen mid-run.
-pub(crate) fn primed_places(samplers: &[StaticSampler]) -> Option<Vec<u32>> {
+fn primed_places(samplers: &[StaticSampler]) -> Option<Vec<u32>> {
     if !on() {
         return None;
     }
@@ -126,22 +124,56 @@ pub(crate) fn primed_places(samplers: &[StaticSampler]) -> Option<Vec<u32>> {
     samplers.iter().map(|s| primed.get(&words(s, supported)).copied()).collect()
 }
 
-/// Records `samplers` in [`FILE`] and creates them in deterministic order on
-/// the host device if not yet seen in this process.
+/// What a pipeline's name takes for its static samplers' places, beside its
+/// root signature: built only by [`places`], so no name of a pipeline with
+/// samplers is made without them.
+pub(crate) struct Places(String);
+
+impl Places {
+    /// The bytes for the pipeline's name: none where the places are not kept.
+    pub(crate) fn bytes(&self) -> &str {
+        &self.0
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// The places of a pipeline without static samplers.
+    pub(crate) fn none() -> Self {
+        Self(String::new())
+    }
+
+    /// The places `prime` made, in the order's indices: [`places`] (and the
+    /// tests) build the value; nothing else does.
+    pub(crate) fn of(places: &[u32]) -> Self {
+        Self(format!("static samplers at {places:?}"))
+    }
+}
+
+/// What the driver was given for `samplers`: the places of [`prime`]'s order
+/// where every one of them is in it, or none where a sampler was first met
+/// mid-run (its place is this run's own, and so is its pipelines' name).
+pub(crate) fn places(samplers: &[StaticSampler]) -> Places {
+    primed_places(samplers).map_or_else(Places::none, |places| Places::of(&places))
+}
+
+/// Records `samplers` in the list and creates them in their order on the
+/// host device if not yet seen in this process.
 pub(crate) fn know(samplers: &[StaticSampler]) {
     if samplers.is_empty() || !on() {
         return;
     }
     let Some(host) = crate::host::made_host() else { return };
     let supported = aniso_point_mip(&host.device);
-    let list: Vec<Words> = samplers.iter().map(|s| words(s, supported)).collect();
+    let mine: Vec<Words> = samplers.iter().map(|s| words(s, supported)).collect();
     {
         let seen = SEEN.read().unwrap_or_else(|e| e.into_inner());
-        if seen.as_ref().is_some_and(|seen| list.iter().all(|w| seen.contains(w))) {
+        if seen.as_ref().is_some_and(|seen| mine.iter().all(|w| seen.contains(w))) {
             return;
         }
     }
-    sync(&host.device, &list);
+    sync(&host.device, &mine);
 }
 
 /// Records any static samplers embedded in an internal root signature blob
@@ -208,65 +240,25 @@ fn words(s: &StaticSampler, aniso_point_mip_supported: bool) -> Words {
     ]
 }
 
-fn line(w: &Words) -> String {
-    w.iter().map(|v| format!("{v:x}")).collect::<Vec<_>>().join(" ")
-}
-
-fn parse(line: &str) -> Option<Words> {
-    let mut words = [0u32; 10];
-    let mut given = line.split_ascii_whitespace();
-    for w in &mut words {
-        *w = u32::from_str_radix(given.next()?, 16).ok()?;
-    }
-    given.next().is_none().then_some(words)
-}
-
-fn open_alone() -> Option<std::fs::File> {
-    use std::os::windows::fs::OpenOptionsExt;
-    let dir = DIR.get()?;
-    let _ = std::fs::create_dir_all(dir);
-    let began = Instant::now();
-    loop {
-        match std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .share_mode(0)
-            .open(dir.join(FILE))
-        {
-            Ok(file) => return Some(file),
-            Err(_) if began.elapsed() < Duration::from_secs(10) => {
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            Err(e) => {
-                tracing::warn!(error = %e, "static sampler list could not be opened");
-                return None;
-            }
-        }
-    }
-}
-
+/// The order's samplers made in this process, in their places: the list's,
+/// then `mine` not in it, each once. New ones go to the list for the next
+/// start (only ones the driver took are recorded; see [`root_with`]).
 fn sync(device: &ID3D12Device, mine: &[Words]) -> (usize, Vec<Words>) {
     let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
     let made = made.get_or_insert_with(|| Made { known: HashSet::new(), kept: Vec::new() });
-    let mut file = open_alone();
-    let mut listed = String::new();
-    if let Some(file) = &mut file {
-        let _ = file.read_to_string(&mut listed);
-    }
+    // One list is every run's order: the samplers it holds, then those met
+    // now, each once.
     let mut new = Vec::new();
-    for w in listed.lines().filter_map(parse) {
+    for w in list::read() {
         if made.known.insert(w) {
             new.push(w);
         }
     }
-    let mut added = String::new();
+    let mut added = Vec::new();
     for w in mine {
         if made.known.insert(*w) {
             new.push(*w);
-            added.push_str(&line(w));
-            added.push('\n');
+            added.push(*w);
         }
     }
     let mut taken = Vec::with_capacity(new.len());
@@ -276,20 +268,10 @@ fn sync(device: &ID3D12Device, mine: &[Words]) -> (usize, Vec<Words>) {
                 made.kept.push(root);
                 taken.push(*w);
             }
-            Err(e) => tracing::warn!(error = %e, sampler = line(w), "primed static sampler refused"),
+            Err(e) => tracing::warn!(error = %e, sampler = ?w, "primed static sampler refused"),
         }
     }
-    if let Some(file) = &mut file
-        && !added.is_empty()
-    {
-        if !listed.is_empty() && !listed.ends_with('\n') {
-            added.insert(0, '\n');
-        }
-        if let Err(e) = file.seek(SeekFrom::End(0)).and_then(|_| file.write_all(added.as_bytes())) {
-            tracing::warn!(error = %e, "static sampler list was not written");
-        }
-    }
-    drop(file);
+    list::append(&added);
     let mut seen = SEEN.write().unwrap_or_else(|e| e.into_inner());
     seen.get_or_insert_default().extend(new);
     (made.known.len(), taken)
@@ -337,20 +319,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sampler_line_round_trips() {
-        let w: Words = [0x15, 3, 3, 3, 0, 1, 1, 0, 0, 0x4140_0000];
-        assert_eq!(parse(&line(&w)), Some(w));
-        assert_eq!(parse("15 3 3"), None);
-        assert_eq!(parse("15 3 3 3 0 1 1 0 0 41400000 7"), None);
-        assert_eq!(parse(""), None);
-    }
-
-    #[test]
     fn sampler_ordering_is_gated_by_nvidia_mode() {
         assert!(!enabled_for(false, None));
         assert!(!enabled_for(false, Some("1")));
         assert!(enabled_for(true, None));
         assert!(enabled_for(true, Some("1")));
         assert!(!enabled_for(true, Some("0")));
+    }
+
+    /// `Places` is the one thing a pipeline's name takes for its samplers:
+    /// empty where none are kept, else the primed order's indices.
+    #[test]
+    fn places_are_the_primed_order_or_none() {
+        assert!(Places::none().is_empty());
+        assert_eq!(Places::none().bytes(), "");
+        let primed = Places::of(&[0, 1, 2]);
+        assert!(!primed.is_empty());
+        assert_eq!(primed.bytes(), "static samplers at [0, 1, 2]");
+        // The bytes a name takes are exactly the places, so another order
+        // is another name.
+        assert_ne!(primed.bytes(), Places::of(&[0, 2, 1]).bytes());
     }
 }

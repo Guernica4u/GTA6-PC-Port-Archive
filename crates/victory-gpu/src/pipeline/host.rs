@@ -675,10 +675,10 @@ impl HostPipeline {
         #[cfg(feature = "diagnostics")]
         let any_watched = bound.iter().any(|s| s.shader.watched);
         super::samplers::know(&raw_static_samplers);
-        let _static_samplers = super::library::with_static_samplers(
-            !raw_static_samplers.is_empty(),
-            super::samplers::primed_places(&raw_static_samplers).as_deref(),
-        );
+        // The one value a pipeline's name takes for its samplers: their
+        // places in the order primed for this run (`super::samplers`).
+        let places = super::samplers::places(&raw_static_samplers);
+        let static_samplers = super::library::with_static_samplers(!raw_static_samplers.is_empty(), &places);
         let (root, root_blob) = match root_signature(&host.device, &params, &samplers, compute.is_some()) {
             Ok(root) => root,
             Err(e) => {
@@ -702,7 +702,7 @@ impl HostPipeline {
                 CS: code(0),
                 ..Default::default()
             };
-            let name = super::library::name("compute", &root_blob, &[&code_bytes(&code(0))], "");
+            let name = static_samplers.name("compute", &root_blob, &[&code_bytes(&code(0))], "");
             let made = super::library::pipeline(
                 &name,
                 // SAFETY: the description points at live data.
@@ -765,7 +765,7 @@ impl HostPipeline {
             // load from the library without one (see `mesh_pipeline`); a
             // new name keeps such entries, stored before, from being
             // looked up again.
-            let name = super::library::name(
+            let name = static_samplers.name(
                 "mesh triangles",
                 &root_blob,
                 &[&code_bytes(&code(0)), &code_bytes(&code(1))],
@@ -871,19 +871,19 @@ impl HostPipeline {
         // library; the others keep theirs.
         let ps_code = code_bytes(&code_of(D3D12_SHADER_VISIBILITY_PIXEL));
         let name = |gs: Option<&Vec<u8>>| match (title_gs, gs) {
-            (Some(gs), _) => super::library::name(
+            (Some(gs), _) => static_samplers.name(
                 "graphics geometry",
                 &root_blob,
                 &[&code_bytes(&code(0)), &ps_code, gs],
                 &state,
             ),
-            (None, Some(gs)) => super::library::name(
+            (None, Some(gs)) => static_samplers.name(
                 "graphics rectangles",
                 &root_blob,
                 &[&code_bytes(&code(0)), &ps_code, &gs[..]],
                 &state,
             ),
-            (None, None) => super::library::name(
+            (None, None) => static_samplers.name(
                 "graphics",
                 &root_blob,
                 &[&code_bytes(&code(0)), &ps_code],
@@ -1402,7 +1402,12 @@ mod tests {
         g.depth.DepthEnable = false.into();
         g.targets.NumRenderTargets = 1;
         g.targets.RTFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
-        let name = super::super::library::name("mesh test", &root_blob, &[&ms, &ps], &g.describe());
+        let name = super::super::library::StaticSamplers::plain().name(
+            "mesh test",
+            &root_blob,
+            &[&ms, &ps],
+            &g.describe(),
+        );
         mesh_pipeline(&host.device, &root, code(&ms), code(&ps), &g, false, &name).expect("made");
         let loaded = super::super::library::LOADED.load(Ordering::Relaxed);
         mesh_pipeline(&host.device, &root, code(&ms), code(&ps), &g, false, &name).expect("made again");
@@ -1578,7 +1583,7 @@ mod tests {
             SampleDesc: g.samples,
             ..Default::default()
         };
-        let name = super::super::library::name(
+        let name = super::super::library::StaticSamplers::plain().name(
             "graphics depth-bounds test",
             &root_blob,
             &[&vs, &ps],
