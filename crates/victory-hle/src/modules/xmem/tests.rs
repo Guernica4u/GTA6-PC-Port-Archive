@@ -993,3 +993,125 @@ fn watched_default_blocks_alloc_below_40bit_and_free() {
     // Unaligned addresses bypass the lock and return false.
     assert!(!free_watched((at as usize + 16) as *mut c_void));
 }
+
+// The title's own memory (`VICTORY_TITLE_MEMORY=title`), for
+// `XMemGetWorkingSetStatistics`.
+
+/// A complete walk's total.
+fn title_walk(reservations: &mut BTreeMap<usize, usize>) -> usize {
+    committed_private(reservations).expect("a complete walk")
+}
+
+#[test]
+fn title_memory_walk_with_a_failed_query_gives_no_total() {
+    use windows_sys::Win32::System::Memory::MEM_PRIVATE;
+    const BASE: usize = 0x10_0000_0000;
+    let region = |at: usize, size: usize| MEMORY_BASIC_INFORMATION {
+        BaseAddress: at as *mut c_void,
+        AllocationBase: BASE as *mut c_void,
+        RegionSize: size,
+        State: MEM_COMMIT,
+        Type: MEM_PRIVATE,
+        ..Default::default()
+    };
+    let mut reservations = BTreeMap::from([(BASE, 4 * MIB)]);
+    let mut asked = 0;
+    let total = committed_private_with(&mut reservations, |at| {
+        asked += 1;
+        (at == BASE).then(|| region(at, MIB))
+    });
+    assert_eq!(total, None, "a partial total is not given");
+    assert_eq!(asked, 2);
+    assert!(reservations.contains_key(&BASE), "kept, to be walked again");
+    let total = committed_private_with(&mut reservations, |at| Some(region(at, if at == BASE { MIB } else { 0 })));
+    assert_eq!(total, None);
+    let total = committed_private_with(&mut reservations, |at| Some(region(at, MIB)));
+    assert_eq!(total, Some(4 * MIB));
+}
+
+#[test]
+fn title_memory_counts_committed_pages_of_its_reservations() {
+    const SIZE: usize = 4 * MIB;
+    // SAFETY: a fresh reservation of our own.
+    let base = unsafe { VirtualAlloc(std::ptr::null(), SIZE, MEM_RESERVE, PAGE_NOACCESS) } as usize;
+    assert_ne!(base, 0);
+    let mut reservations = BTreeMap::from([(base, SIZE)]);
+    assert_eq!(title_walk(&mut reservations), 0, "reserved only");
+    for (at, len) in [(base, 64 << 10), (base + 2 * MIB, MIB)] {
+        // SAFETY: inside the reservation.
+        assert!(!unsafe { VirtualAlloc(at as *const c_void, len, MEM_COMMIT, PAGE_READWRITE) }.is_null());
+    }
+    assert_eq!(title_walk(&mut reservations), (64 << 10) + MIB);
+    // SAFETY: our reservation, released whole.
+    assert_ne!(unsafe { VirtualFree(base as *mut c_void, 0, MEM_RELEASE) }, 0);
+}
+
+#[test]
+fn title_memory_forgets_a_reservation_whose_base_is_reused_smaller() {
+    use windows_sys::Win32::System::Memory::MEM_PRIVATE;
+    const BASE: usize = 0x11_0000_0000;
+    const SIZE: usize = 4 * MIB;
+    const SMALL: usize = 64 << 10;
+    let mut reservations = BTreeMap::from([(BASE, SIZE)]);
+    let total = committed_private_with(&mut reservations, |at| {
+        Some(MEMORY_BASIC_INFORMATION {
+            BaseAddress: at as *mut c_void,
+            AllocationBase: (if at < BASE + SMALL { BASE } else { BASE + SMALL }) as *mut c_void,
+            RegionSize: SMALL,
+            State: MEM_COMMIT,
+            Type: MEM_PRIVATE,
+            ..Default::default()
+        })
+    });
+    assert_eq!(total, Some(0), "nothing of another allocation is counted");
+    assert!(reservations.is_empty(), "the stale reservation is forgotten");
+}
+
+#[test]
+fn title_memory_forgets_a_reservation_at_its_release() {
+    const SIZE: usize = 4 * MIB;
+    // SAFETY: a fresh reservation of our own, committed in full.
+    let base = unsafe { VirtualAlloc(std::ptr::null(), SIZE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+    assert_ne!(base, 0);
+    record_reservation(base, SIZE);
+    assert_eq!(title_walk(&mut BTreeMap::from([(base, SIZE)])), SIZE);
+    // SAFETY: our own reservation, released through the title's VirtualFree.
+    assert_ne!(title_virtual_free(base as *mut c_void, 0, MEM_RELEASE), 0);
+    assert!(!reservations().contains_key(&base), "forgotten at the release");
+}
+
+#[test]
+fn a_release_forgets_only_the_reservation_it_released() {
+    const SIZE: usize = 4 * MIB;
+    let (raced, plain, failed) = (0x7d_0000_0000, 0x7d_1000_0000, 0x7d_2000_0000);
+    record_reservation(raced, SIZE);
+    let first = reservations()[&raced];
+    assert!(release_reservation(raced, || {
+        record_reservation(raced, SIZE);
+        true
+    }));
+    let after = reservations().get(&raced).copied();
+    assert!(after.is_some_and(|r| r != first), "the new reservation stays: {after:?}");
+    record_reservation(plain, SIZE);
+    assert!(release_reservation(plain, || true));
+    assert!(!reservations().contains_key(&plain));
+    record_reservation(failed, SIZE);
+    assert!(!release_reservation(failed, || false));
+    assert!(reservations().contains_key(&failed), "not released, not forgotten");
+    reservations().retain(|&at, _| at != raced && at != failed);
+}
+
+#[test]
+fn the_title_is_told_its_own_memory_only_when_asked_and_known() {
+    assert_eq!(title_mode(None), Some(false));
+    assert_eq!(title_mode(Some("process")), Some(false));
+    assert_eq!(title_mode(Some("title")), Some(true));
+    assert_eq!(title_mode(Some("TITLE")), Some(true));
+    assert_eq!(title_mode(Some("half")), None);
+    assert_eq!(told(Some(1), 2, true), 1);
+    assert_eq!(told(Some(1), 2, false), 2);
+    assert_eq!(told(None, 2, true), 2, "no figure yet: the process figure");
+    assert!(records(MEM_RESERVE) && records(MEM_RESERVE | MEM_COMMIT));
+    assert!(!records(MEM_COMMIT) && !records(MEM_RESERVE | MEM_RESERVE_PLACEHOLDER));
+}
+
