@@ -751,6 +751,10 @@ fn sweep() {
     }
     crate::vram::tick(memory);
     crate::pipeline::trim_library();
+    // A kind's heap that has stayed empty for `VICTORY_HEAP_SPARE_SECS` is
+    // released here, off the frame that emptied it (whether or not the card
+    // is under pressure).
+    crate::card_pool::second();
     // On `victory-later` (`VICTORY_SWEEP_ASIDE`, on; `0`: here): over the
     // policy's line every sweep went through every idle texture and its
     // pool block, a tenth of the submitting thread's time in a profile
@@ -1861,10 +1865,12 @@ fn take_batch_buffer(size: u64) -> Option<ID3D12Resource> {
         return Some(buf);
     }
     // 64 KiB: placed together (`crate::card_pool`), not a committed resource each.
+    // (A list's batch buffer lives a submission or two: its own heaps, so it
+    // cannot keep a long-lived piece's heap: `VICTORY_CARD_SPLIT`.)
     // (Named only by the list that takes it, recorded from now on: no wait
     // for its mapping. 7,289 waits of one run.)
     let host = host()?;
-    let made = crate::card_pool::buffer(&host.device, size).or_else(|| host.later_uav_buffer(size))?;
+    let made = crate::card_pool::brief_buffer(&host.device, size).or_else(|| host.later_uav_buffer(size))?;
     name(&made, || format!("indirect batches {size:#x}"));
     Some(made)
 }
@@ -10076,9 +10082,10 @@ impl HostList {
             return None;
         }
         self.list.cast::<ID3D12GraphicsCommandList2>().ok()?;
-        // 256 bytes per list: placed together (`crate::card_pool`).
+        // 256 bytes per list: placed together (`crate::card_pool`), in the
+        // heaps of the buffers that live a submission or two.
         let host = host()?;
-        let buffer = crate::card_pool::buffer(&host.device, 256).or_else(|| host.later_uav_buffer(256))?;
+        let buffer = crate::card_pool::brief_buffer(&host.device, 256).or_else(|| host.later_uav_buffer(256))?;
         name(&buffer, || "indirect budget".to_owned());
         Some(buffer)
     }
@@ -10162,7 +10169,7 @@ impl HostList {
             .max(needed)
             .next_multiple_of(64 << 10);
         let host = host()?;
-        let buffer = crate::card_pool::buffer(&host.device, alloc).or_else(|| host.uav_buffer(alloc))?;
+        let buffer = crate::card_pool::brief_buffer(&host.device, alloc).or_else(|| host.uav_buffer(alloc))?;
         name(&buffer, || format!("indirect arguments {alloc:#x}"));
         let old = slot.replace((buffer.clone(), alloc));
         drop(slot);
@@ -10958,6 +10965,17 @@ impl Host {
     fn uav_buffer_for(&self, size: u64, later: bool, caller: &'static std::panic::Location<'static>) -> Option<ID3D12Resource> {
         MADE[4].fetch_add(1, Ordering::Relaxed);
         MADE[5].fetch_add(size, Ordering::Relaxed);
+        // 64 to 512 KiB: placed in a zeroed GPU upload heap, where committed
+        // it would take 256 or 512 KiB of the card's memory (`crate::card_pool`,
+        // after iceboerg00/larp-amd PR #787's `Kind::Zeroed`,
+        // `VICTORY_ZEROED_HEAPS`). A committed resource starts zeroed; the
+        // piece is cleared as it is taken, so the promise holds.
+        if !later
+            && let Some(buffer) = crate::card_pool::zeroed_buffer(&self.device, size)
+        {
+            tracing::debug!(size, "an unordered access buffer placed in a zeroed GPU upload heap");
+            return Some(buffer);
+        }
         let heap = D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_DEFAULT,
             ..Default::default()

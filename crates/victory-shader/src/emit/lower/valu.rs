@@ -664,8 +664,12 @@ impl Lower<'_> {
                         }
                     }
                     _ => {
-                        let m = self.legacy_mul(a, bb);
-                        self.s.m.bin_flags(c, Bin::Add, m, acc, fm)
+                        if self.legacy_plain() {
+                            self.fmad(a, bb, acc)
+                        } else {
+                            let m = self.legacy_mul(a, bb);
+                            self.s.m.bin_flags(c, Bin::Add, m, acc, fm)
+                        }
                     }
                 };
                 float(self, r)
@@ -673,7 +677,9 @@ impl Lower<'_> {
             "v_mad_f32" | "v_madak_f32" | "v_madmk_f32" | "v_mad_legacy_f32" => {
                 let (a, bb, cc) = (f(self, 0)?, f(self, 1)?, f(self, 2)?);
                 let fm = crate::emit::fast_math();
-                let r = if name == "v_mad_legacy_f32" {
+                let r = if name == "v_mad_legacy_f32" && self.legacy_plain() {
+                    self.fmad(a, bb, cc)
+                } else if name == "v_mad_legacy_f32" {
                     let m = self.legacy_mul(a, bb);
                     self.s.m.bin_flags(c, Bin::Add, m, cc, fm)
                 } else if fm & 0x01 != 0 {

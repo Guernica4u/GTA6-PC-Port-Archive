@@ -764,6 +764,13 @@ impl<'a> Lower<'a> {
         self.s.m.cast(c, Cast::Trunc, hi, self.s.t.i32)
     }
 
+    /// Whether the legacy products are written plain ([`LegacyMul::Plain`],
+    /// `VICTORY_FAST_LEGACY_MUL` on an AMD host): a legacy mad's product then
+    /// fuses into one `fmad`, as the hardware's does.
+    pub(super) fn legacy_plain(&self) -> bool {
+        legacy_mul_form() == LegacyMul::Plain
+    }
+
     /// `0 × anything = 0`, as in D3D9.
     pub(super) fn legacy_mul(&mut self, a: V, b: V) -> V {
         let c = self.cur;

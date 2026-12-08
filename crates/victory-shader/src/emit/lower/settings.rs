@@ -83,7 +83,8 @@ thread_local! {
 /// experiment; part of the shader cache's key).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum LegacyMul {
-    /// Unset: 0 times anything is 0, as the console computes it.
+    /// Unset: 0 times anything is 0, as the console computes it (`plain` on
+    /// an AMD host, [`fast_legacy_mul`]).
     Exact,
     /// `plain`: the host's product (0 times an infinity or no number is no
     /// number). Not right; an upper bound of what the exact forms cost.
@@ -100,17 +101,48 @@ pub(crate) enum LegacyMul {
     Data,
 }
 
+/// Whether `v_mul_legacy_f32` / `v_mad_legacy_f32` / `v_mac_legacy_f32` are
+/// written as plain IEEE `fmul`/`fmad` instead of the guard that makes
+/// `0 × x = 0`: on by default on AMD GPUs (`host_amd`), off on non-AMD, and
+/// `VICTORY_FAST_LEGACY_MUL=0|1` overrides either way (part of the shader
+/// cache's key, through [`legacy_mul_key`]). Ported from iceboerg00/larp-amd
+/// PR #787 (`LARP_FAST_LEGACY_MUL`).
+///
+/// [`fast_legacy_mul_for`] for a setting and a host: `1` on, `0` off, unset
+/// or anything else the host's.
+fn fast_legacy_mul_for(asked: Option<&str>, host_amd: bool) -> bool {
+    match asked.map(str::trim) {
+        Some("1") => true,
+        Some("0") => false,
+        _ => host_amd,
+    }
+}
+
+/// [`legacy_mul_form`] for `VICTORY_LEGACY_MUL` and a host: an explicit form,
+/// else `plain` where [`fast_legacy_mul_for`] asks for it, else exact.
+fn legacy_mul_for(asked: Option<&str>, fast: Option<&str>, host_amd: bool) -> LegacyMul {
+    match asked.map(str::trim) {
+        Some("plain") => LegacyMul::Plain,
+        Some("or") => LegacyMul::Or,
+        Some("data") => LegacyMul::Data,
+        Some("exact") => LegacyMul::Exact,
+        _ if fast_legacy_mul_for(fast, host_amd) => LegacyMul::Plain,
+        _ => LegacyMul::Exact,
+    }
+}
+
 pub(super) fn legacy_mul_form() -> LegacyMul {
     #[cfg(test)]
     if let Some(form) = TEST_LEGACY_MUL.get() {
         return form;
     }
     pub(super) static FORM: std::sync::OnceLock<LegacyMul> = std::sync::OnceLock::new();
-    *FORM.get_or_init(|| match std::env::var("VICTORY_LEGACY_MUL").as_deref() {
-        Ok("plain") => LegacyMul::Plain,
-        Ok("or") => LegacyMul::Or,
-        Ok("data") => LegacyMul::Data,
-        _ => LegacyMul::Exact,
+    *FORM.get_or_init(|| {
+        legacy_mul_for(
+            std::env::var("VICTORY_LEGACY_MUL").ok().as_deref(),
+            std::env::var("VICTORY_FAST_LEGACY_MUL").ok().as_deref(),
+            host_amd(),
+        )
     })
 }
 
@@ -563,5 +595,37 @@ mod heap_first_lane_tests {
         assert!(asked(Some("auto"), true), "an unknown value follows the host");
         assert!(!asked(Some("auto"), false));
         assert!(asked(Some(" 1 "), false), "the value is trimmed");
+    }
+}
+#[cfg(test)]
+mod legacy_mul_tests {
+    use super::{LegacyMul, fast_legacy_mul_for, legacy_mul_for};
+
+    /// `VICTORY_FAST_LEGACY_MUL` overrides the host; unset follows it (on for
+    /// AMD, off elsewhere). Ported from iceboerg00/larp-amd PR #787.
+    #[test]
+    fn the_fast_legacy_multiply_switch_or_the_host_decides() {
+        assert!(fast_legacy_mul_for(None, true), "plain products on an AMD host");
+        assert!(!fast_legacy_mul_for(None, false), "the exact forms elsewhere");
+        assert!(fast_legacy_mul_for(Some("1"), false), "asked for on a non-AMD host");
+        assert!(!fast_legacy_mul_for(Some("0"), true), "asked off on an AMD host");
+        assert!(fast_legacy_mul_for(Some(" 1 "), false), "the value is trimmed");
+        assert!(fast_legacy_mul_for(Some("auto"), true), "an unknown value follows the host");
+        assert!(!fast_legacy_mul_for(Some("auto"), false));
+    }
+
+    /// An explicit `VICTORY_LEGACY_MUL` wins over the fast switch, whatever
+    /// the host: the experiment forms stay reachable on an AMD host.
+    #[test]
+    fn an_explicit_legacy_form_wins_over_the_fast_switch() {
+        let form = |asked, fast, amd| legacy_mul_for(asked, fast, amd);
+        assert_eq!(form(None, None, true), LegacyMul::Plain);
+        assert_eq!(form(None, None, false), LegacyMul::Exact);
+        assert_eq!(form(None, Some("1"), false), LegacyMul::Plain);
+        assert_eq!(form(Some("plain"), Some("0"), true), LegacyMul::Plain);
+        assert_eq!(form(Some("exact"), Some("1"), true), LegacyMul::Exact);
+        assert_eq!(form(Some("or"), Some("1"), true), LegacyMul::Or);
+        assert_eq!(form(Some("data"), None, false), LegacyMul::Data);
+        assert_eq!(form(Some("junk"), Some("0"), true), LegacyMul::Exact);
     }
 }
