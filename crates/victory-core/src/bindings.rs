@@ -116,33 +116,39 @@ impl Action {
 
     /// The action's name in the menu.
     #[must_use]
-    pub const fn label(self) -> &'static str {
+    pub const fn label_key(self) -> &'static str {
         match self {
-            Action::Forward => "Forward",
-            Action::Back => "Back",
-            Action::Left => "Left",
-            Action::Right => "Right",
-            Action::LookUp => "Look up",
-            Action::LookDown => "Look down",
-            Action::LookLeft => "Look left",
-            Action::LookRight => "Look right",
-            Action::Camera => "Camera",
-            Action::LookBehind => "Look behind",
-            Action::Sprint => "Sprint",
-            Action::Jump => "Jump",
-            Action::Crouch => "Crouch",
-            Action::EnterVehicle => "Enter / exit vehicle",
-            Action::Interact => "Interact",
-            Action::Reload => "Reload",
-            Action::Cover => "Take cover",
-            Action::WeaponWheel => "Weapon wheel",
-            Action::Phone => "Phone",
-            Action::CharacterWheel => "Character wheel",
-            Action::Throw => "Throw",
-            Action::Pause => "Pause / map",
-            Action::Aim => "Aim / brake",
-            Action::Shoot => "Shoot / gas",
+            Action::Forward => "controls.action.forward",
+            Action::Back => "controls.action.back",
+            Action::Left => "controls.action.left",
+            Action::Right => "controls.action.right",
+            Action::LookUp => "controls.action.look_up",
+            Action::LookDown => "controls.action.look_down",
+            Action::LookLeft => "controls.action.look_left",
+            Action::LookRight => "controls.action.look_right",
+            Action::Camera => "controls.action.camera",
+            Action::LookBehind => "controls.action.look_behind",
+            Action::Sprint => "controls.action.sprint",
+            Action::Jump => "controls.action.jump",
+            Action::Crouch => "controls.action.crouch",
+            Action::EnterVehicle => "controls.action.enter_vehicle",
+            Action::Interact => "controls.action.interact",
+            Action::Reload => "controls.action.reload",
+            Action::Cover => "controls.action.cover",
+            Action::WeaponWheel => "controls.action.weapon_wheel",
+            Action::Phone => "controls.action.phone",
+            Action::CharacterWheel => "controls.action.character_wheel",
+            Action::Throw => "controls.action.throw",
+            Action::Pause => "controls.action.pause",
+            Action::Aim => "controls.action.aim",
+            Action::Shoot => "controls.action.shoot",
         }
+    }
+
+    /// The action's name in the menu, in the menu's language.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        crate::i18n::text(self.label_key())
     }
 
     /// The action's meaning in the game, as the menu's hint says it.
@@ -178,15 +184,15 @@ impl Action {
 
     /// The heading the menu groups the action under.
     #[must_use]
-    pub const fn section(self) -> &'static str {
+    pub const fn section_key(self) -> &'static str {
         match self {
-            Action::Forward | Action::Back | Action::Left | Action::Right => "Movement",
+            Action::Forward | Action::Back | Action::Left | Action::Right => "controls.section.movement",
             Action::LookUp
             | Action::LookDown
             | Action::LookLeft
             | Action::LookRight
             | Action::Camera
-            | Action::LookBehind => "Camera",
+            | Action::LookBehind => "controls.section.camera",
             Action::Sprint
             | Action::Jump
             | Action::Crouch
@@ -194,11 +200,17 @@ impl Action {
             | Action::Interact
             | Action::Reload
             | Action::Cover
-            | Action::WeaponWheel => "On foot & vehicle",
-            Action::Phone | Action::CharacterWheel | Action::Throw => "D-pad",
-            Action::Pause => "Menus",
-            Action::Aim | Action::Shoot => "Mouse",
+            | Action::WeaponWheel => "controls.section.on_foot",
+            Action::Phone | Action::CharacterWheel | Action::Throw => "controls.section.dpad",
+            Action::Pause => "controls.section.menus",
+            Action::Aim | Action::Shoot => "controls.section.mouse",
         }
+    }
+
+    /// The heading the menu groups the action under, in the menu's language.
+    #[must_use]
+    pub fn section(self) -> &'static str {
+        crate::i18n::text(self.section_key())
     }
 
     /// The stand-in gamepad control the action drives.
@@ -840,15 +852,24 @@ mod tests {
     #[test]
     fn the_menu_lists_the_actions_in_their_sections() {
         assert_eq!(Action::ALL.len(), ACTIONS);
+        // The order of the headings is checked by their language keys (the
+        // texts are the i18n tables').
         let mut seen = Vec::new();
         for action in Action::ALL {
-            if seen.last() != Some(&action.section()) {
-                seen.push(action.section());
+            if seen.last() != Some(&action.section_key()) {
+                seen.push(action.section_key());
             }
         }
         assert_eq!(
             seen,
-            ["Movement", "Camera", "On foot & vehicle", "D-pad", "Menus", "Mouse"]
+            [
+                "controls.section.movement",
+                "controls.section.camera",
+                "controls.section.on_foot",
+                "controls.section.dpad",
+                "controls.section.menus",
+                "controls.section.mouse"
+            ]
         );
         assert_eq!(Action::from_name("Shoot"), Some(Action::Shoot));
         assert_eq!(Action::from_name("banana"), None);

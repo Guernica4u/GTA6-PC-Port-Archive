@@ -18,6 +18,7 @@ use egui::{Align, Align2, Color32, FontId, Key, Layout, Margin, Pos2, Rect, Rich
 use super::feed::TitleKnob;
 use crate::live::{Entry, HudCorner, HudStyle, Kind, MenuLayout};
 use victory_core::bindings::{self, Action as BindAction, Bindings};
+use victory_core::i18n;
 use victory_core::pad::VK_ESCAPE;
 
 /// egui has a text field's keyboard focus (Esc is then its, not the menu's).
@@ -3590,6 +3591,45 @@ fn overlay_tab(ui: &mut egui::Ui, state: &mut MenuState, inspector: &mut Inspect
         };
     }
 
+    section_label(ui, i18n::text("settings.language.section"));
+    let cur_language = i18n::language();
+    let mut picked_language = cur_language;
+    let language_active = glass_row(
+        ui,
+        state,
+        "overlay.language",
+        i18n::text("settings.language.label"),
+        Some((i18n::text("settings.language.hint"), DIM)),
+        Some(("LIVE", TEAL_SOFT, TEAL)),
+        cur_language != i18n::start_language(),
+        |ui| {
+            egui::ComboBox::from_id_salt("victory language")
+                .selected_text(RichText::new(cur_language.label()).size(11.5).strong().color(TEXT))
+                .width(154.0)
+                .show_ui(ui, |ui| {
+                    for language in i18n::Language::ALL {
+                        if ui.selectable_label(cur_language == language, language.label()).clicked() {
+                            picked_language = language;
+                        }
+                    }
+                });
+        },
+    );
+    if picked_language != cur_language {
+        // The menu is drawn again from the next frame on, in the new language
+        // (gamingwithhomie/larp#2119); remembered for later runs.
+        i18n::set_language(picked_language);
+        super::save("language", picked_language.code());
+        tracing::info!(language = picked_language.code(), "menu: the menu's language");
+    }
+    if language_active {
+        *inspector = InspectorInfo {
+            title: i18n::text("settings.language.label").to_owned(),
+            body: i18n::text("settings.language.hint").to_owned(),
+            reset_entry: None,
+        };
+    }
+
     section_label(ui, "Interface & Extra Tabs");
     entry_row_by_name(ui, state, "VICTORY_MENU_PASSTHROUGH", Some(("Keep controlling the game while F1 menu is open", DIM)), inspector);
     entry_row_by_name(ui, state, "VICTORY_HIDE_CURSOR", None, inspector);
@@ -3774,9 +3814,9 @@ fn binding_rows(bindings: &Bindings, pending: Option<BindAction>) -> Vec<Binding
         .map(|&action| {
             let keys: Vec<String> = bindings.keys_for(action).iter().map(|&key| binding_key_label(key)).collect();
             let (keys, state) = if pending == Some(action) {
-                ("Press a key…".to_owned(), BindingState::Waiting)
+                (i18n::text("controls.state.waiting").to_owned(), BindingState::Waiting)
             } else if keys.is_empty() {
-                ("Unbound".to_owned(), BindingState::Unbound)
+                (i18n::text("controls.state.unbound").to_owned(), BindingState::Unbound)
             } else {
                 (keys.join(" / "), BindingState::Keys)
             };
@@ -3795,17 +3835,17 @@ fn keys_tab(ui: &mut egui::Ui, state: &mut MenuState, inspector: &mut InspectorI
         && let Some(vk) = super::input::take_captured()
     {
         let said = if vk == u16::from(VK_ESCAPE) {
-            format!("{}: unchanged", action.label())
+            i18n::format("controls.unchanged", &[action.label()])
         } else if let Ok(key) = u8::try_from(vk) {
             match bindings::set(action, vec![key]) {
                 Ok(()) => match bindings::key_label(key) {
-                    Some(label) => format!("{}: {label}", action.label()),
-                    None => format!("{}: saved", action.label()),
+                    Some(label) => i18n::format("controls.bound", &[action.label(), label]),
+                    None => i18n::format("controls.saved", &[action.label()]),
                 },
-                Err(error) => format!("{}: {error}", action.label()),
+                Err(error) => i18n::format("controls.bound", &[action.label(), &error]),
             }
         } else {
-            format!("{}: that key cannot be bound", action.label())
+            i18n::format("controls.cannot_bind", &[action.label()])
         };
         state.note = Some((said, now));
         state.rebind = None;
@@ -3818,38 +3858,24 @@ fn keys_tab(ui: &mut egui::Ui, state: &mut MenuState, inspector: &mut InspectorI
     }
 
     if !bindings::enabled() {
-        note(
-            ui,
-            "Keyboard & mouse controls are off: turn on Keyboard & mouse controls in the launcher to use these keys.",
-            AMBER,
-        );
+        note(ui, i18n::text("controls.off"), AMBER);
         ui.add_space(2.0);
     }
     let file = bindings::path().map_or_else(
-        || "bindings.txt (no user folder to keep it in)".to_owned(),
+        || i18n::text("controls.no_file").to_owned(),
         |path| path.display().to_string(),
     );
-    ui.add(egui::Label::new(RichText::new(format!("File: {file}")).size(10.0).monospace().color(DIM)).truncate());
-    ui.add(
-        egui::Label::new(
-            RichText::new(
-                "Click an action, then press the key or mouse button to use; Esc cancels. \
-                 Saved and used at once; the title's key-cap prompts take the file from the next start.",
-            )
-            .size(10.0)
-            .color(DIM),
-        )
-        .wrap(),
-    );
+    ui.add(egui::Label::new(RichText::new(i18n::format("controls.file", &[&file])).size(10.0).monospace().color(DIM)).truncate());
+    ui.add(egui::Label::new(RichText::new(i18n::text("controls.help")).size(10.0).color(DIM)).wrap());
 
     let current = bindings::snapshot();
     let mut section = "";
     let mut arm = None;
     let mut clear = None;
     for row in binding_rows(&current, state.rebind) {
-        if row.action.section() != section {
-            section = row.action.section();
-            section_label(ui, section);
+        if row.action.section_key() != section {
+            section = row.action.section_key();
+            section_label(ui, i18n::text(section));
         }
         let pending = row.state == BindingState::Waiting;
         let mut clicked = false;
@@ -3860,17 +3886,17 @@ fn keys_tab(ui: &mut egui::Ui, state: &mut MenuState, inspector: &mut InspectorI
             &format!("bindings.{}", row.action.name()),
             row.label,
             Some((row.action.hint(), DIM)),
-            pending.then_some(("PRESS A KEY", TEAL_SOFT, TEAL)),
+            pending.then_some((i18n::text("controls.badge.press"), TEAL_SOFT, TEAL)),
             pending,
             |ui| {
                 if chip_button(ui, &row.keys, pending, true)
-                    .on_hover_text("Click, then press the key or mouse button to use")
+                    .on_hover_text(i18n::text("controls.click_hint"))
                     .clicked()
                 {
                     clicked = true;
                 }
                 if row.state == BindingState::Keys
-                    && chip_button(ui, "×", false, true).on_hover_text("Clear this binding").clicked()
+                    && chip_button(ui, "×", false, true).on_hover_text(i18n::text("controls.clear_hint")).clicked()
                 {
                     wiped = true;
                 }
@@ -3885,9 +3911,9 @@ fn keys_tab(ui: &mut egui::Ui, state: &mut MenuState, inspector: &mut InspectorI
         if active {
             *inspector = InspectorInfo {
                 title: row.label.to_owned(),
-                body: format!(
-                    "{} — click the key, then press the key or mouse button to use.",
-                    row.action.hint()
+                body: i18n::format(
+                    "controls.action_hint",
+                    &[row.action.hint()]
                 ),
                 reset_entry: None,
             };
@@ -3905,11 +3931,11 @@ fn keys_tab(ui: &mut egui::Ui, state: &mut MenuState, inspector: &mut InspectorI
 
     ui.add_space(6.0);
     ui.horizontal(|ui| {
-        if chip_button(ui, "Restore the built-in keys", false, true).clicked() {
+        if chip_button(ui, i18n::text("controls.restore"), false, true).clicked() {
             if let Err(error) = bindings::reset() {
                 state.note = Some((error, now));
             } else {
-                state.note = Some(("Keyboard & mouse: the built-in keys".to_owned(), now));
+                state.note = Some((i18n::text("controls.restored").to_owned(), now));
             }
         }
     });
@@ -7034,7 +7060,7 @@ impl SidebarPage {
             SidebarPage::Display => "Display & FPS",
             SidebarPage::Graphics => "Graphics Quality",
             SidebarPage::Overlay => "HUD & Overlay",
-            SidebarPage::Keys => "Keyboard & Mouse",
+            SidebarPage::Keys => i18n::text("controls.page.title"),
             SidebarPage::Achievements => "Achievements",
             SidebarPage::Player => "Player & Wanted",
             SidebarPage::Vehicles => "Vehicles",
@@ -7053,7 +7079,7 @@ impl SidebarPage {
             SidebarPage::Display => "Frame rate cap, upscaler, frame generation & ray tracing",
             SidebarPage::Graphics => "Live quality presets & engine graphics knobs",
             SidebarPage::Overlay => "Controller mod menu, F3 HUD, speedometer & menu layout",
-            SidebarPage::Keys => "Rebind the keyboard and mouse keys of each action",
+            SidebarPage::Keys => i18n::text("controls.page.subtitle"),
             SidebarPage::Achievements => "The achievements the title unlocked, kept on this PC",
             SidebarPage::Player => "Survivability, abilities, wanted level & teleport",
             SidebarPage::Vehicles => "Vehicle physics toys & clickable class spawner",
@@ -7943,7 +7969,7 @@ pub(crate) mod tests {
         // The action the page waits for says so, and only that one.
         let waiting = binding_rows(&bindings, Some(BindAction::Jump));
         let jump = waiting.iter().find(|row| row.action == BindAction::Jump).unwrap();
-        assert_eq!((jump.keys.as_str(), jump.state), ("Press a key\u{2026}", BindingState::Waiting));
+        assert_eq!(jump.state, BindingState::Waiting);
         assert_eq!(waiting.iter().filter(|row| row.state == BindingState::Waiting).count(), 1);
 
         // An action with no key says that instead.
@@ -7951,7 +7977,7 @@ pub(crate) mod tests {
         cleared.set(BindAction::Jump, Vec::new());
         let rows = binding_rows(&cleared, None);
         let jump = rows.iter().find(|row| row.action == BindAction::Jump).unwrap();
-        assert_eq!((jump.keys.as_str(), jump.state), ("Unbound", BindingState::Unbound));
+        assert_eq!(jump.state, BindingState::Unbound);
 
         // A key the prompts have no picture for is still named, by its code.
         let mut unnamed = Bindings::built_in();

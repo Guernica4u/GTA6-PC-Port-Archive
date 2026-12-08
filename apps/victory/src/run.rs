@@ -775,6 +775,16 @@ pub fn run(
     // Optional: tell the Discord app on this PC what is being played
     // (`VICTORY_DISCORD_APP_ID`; never fails the run).
     crate::discord::start();
+    // The menu's language (`VICTORY_LANGUAGE`, else the menu's saved `language`;
+    // English when neither): the F1 menu's Keyboard & Mouse page — our classic
+    // Controls tab — is translated (gamingwithhomie/larp#2119). Set before
+    // anything draws the menu.
+    victory_core::i18n::init(
+        std::env::var("VICTORY_LANGUAGE")
+            .ok()
+            .or_else(|| victory_gpu::overlay::saved_setting("language"))
+            .as_deref(),
+    );
     // The title is mapped and bound: mods that hook it through the VIctory host
     // ABI (`victory_on_title_mapped`) are told where it is now, before its code
     // runs (`mods\` loader and `VICTORY_LOAD_DLLS`).
