@@ -53,9 +53,9 @@ pub use scrub::nan_scrub_key;
 pub use settings::{
     PixelMask, bvh_va_cache_on, heap_first_lane, host_amd, host_hw_bvh_active, host_hw_bvh_opcode,
     host_max_wave, host_native_fp16, host_nvidia, host_settings, hw_bvh_switch, legacy_mul_key,
-    nvidia_mode, parse_nvidia_mode, resolve_heap_first_lane, set_host_amd, set_host_hw_bvh,
-    set_host_max_wave, set_host_native_fp16, set_host_nvidia, set_host_rdna, set_thread_max_wave,
-    with_pixel_mask,
+    nvidia_mode, parse_nvidia_mode, parse_ray_extent_max, ray_extent_max, ray_extent_max_key,
+    resolve_heap_first_lane, set_host_amd, set_host_hw_bvh, set_host_max_wave, set_host_native_fp16,
+    set_host_nvidia, set_host_rdna, set_thread_max_wave, with_pixel_mask,
 };
 pub(super) use settings::*;
 pub(super) use wave_plan::*;
@@ -135,6 +135,9 @@ pub(crate) struct Lowered {
     /// `rawBufferLoad`s the lowering marked pure (`Module::pure_reads`).
     #[cfg(test)]
     pub pure_reads: u32,
+    /// Ray extents clamped by `VICTORY_RAY_EXTENT_MAX` ([`intersect::Lower::bvh`]).
+    #[cfg(test)]
+    pub ray_extent_clamps: u32,
 }
 
 pub(crate) struct Parts<'a> {
@@ -2205,6 +2208,8 @@ impl<'a> Lower<'a> {
             early_depth: self.s.flags & flags::EARLY_DEPTH != 0,
             #[cfg(test)]
             pure_reads: self.s.m.pure_reads.len() as u32,
+            #[cfg(test)]
+            ray_extent_clamps: self.s.ray_extent_clamps,
             dxil: self.s.finish(),
             user_data,
             samplers: self.samplers,

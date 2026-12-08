@@ -132,6 +132,43 @@ thread_local! {
     pub(crate) static TEST_LEGACY_MUL: std::cell::Cell<Option<LegacyMul>> = const { std::cell::Cell::new(None) };
 }
 
+/// A ceiling on the extent of every ray the title's node tests take
+/// (`VICTORY_RAY_EXTENT_MAX`, a positive finite float in the title's own
+/// units; unset, 0 or anything else: no ceiling), as the bits of an f32, 0
+/// for none. Shorter rays visit fewer nodes; what lay farther is missed (sky
+/// light leaks where far geometry shaded it). The host translation cache keys
+/// on it when set. After VIctory-xmem PR #711.
+pub fn ray_extent_max() -> u32 {
+    #[cfg(test)]
+    if let Some(bits) = TEST_RAY_EXTENT_MAX.get() {
+        return bits;
+    }
+    static BITS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *BITS.get_or_init(|| parse_ray_extent_max(std::env::var("VICTORY_RAY_EXTENT_MAX").ok().as_deref()))
+}
+
+/// [`ray_extent_max`]'s value from text: a positive finite f32's bits, 0 for
+/// none (unset, unreadable, 0, negative, infinite or no number).
+pub fn parse_ray_extent_max(value: Option<&str>) -> u32 {
+    value
+        .and_then(|v| v.trim().parse::<f32>().ok())
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .map_or(0, f32::to_bits)
+}
+
+/// The ceiling for a translation cache's key ([`ray_extent_max`]): `None` when
+/// none, so that translations made without it keep their key.
+pub fn ray_extent_max_key() -> Option<u32> {
+    let bits = ray_extent_max();
+    (bits != 0).then_some(bits)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`ray_extent_max`], for its thread only.
+    pub(crate) static TEST_RAY_EXTENT_MAX: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
 /// `VICTORY_F16_MODE=0`: 16-bit float results round as before whatever the
 /// console's MODE register says ([`Lower::f16_result`], [`f16_round_modes`]).
 /// On by default. Part of the shader cache's key.
@@ -563,5 +600,35 @@ mod heap_first_lane_tests {
         assert!(asked(Some("auto"), true), "an unknown value follows the host");
         assert!(!asked(Some("auto"), false));
         assert!(asked(Some(" 1 "), false), "the value is trimmed");
+    }
+}
+
+#[cfg(test)]
+mod ray_extent_tests {
+    use super::{TEST_RAY_EXTENT_MAX, parse_ray_extent_max, ray_extent_max_key};
+
+    /// A positive finite value becomes the bits of the f32 the clamp takes;
+    /// anything else (unset, unreadable, 0, negative, infinite, no number) is
+    /// no ceiling.
+    #[test]
+    fn the_ceiling_is_a_positive_finite_number_or_none() {
+        assert_eq!(parse_ray_extent_max(Some("100")), 100.0f32.to_bits());
+        assert_eq!(parse_ray_extent_max(Some(" 0.5 ")), 0.5f32.to_bits());
+        assert_eq!(parse_ray_extent_max(Some("1e3")), 1000.0f32.to_bits());
+        for off in [None, Some(""), Some("0"), Some("-1"), Some("inf"), Some("nan"), Some("x")] {
+            assert_eq!(parse_ray_extent_max(off), 0, "{off:?}");
+        }
+    }
+
+    /// The translation key carries the ceiling only when there is one, so
+    /// translations cached without the switch keep their key.
+    #[test]
+    fn only_a_ceiling_keys_the_translation() {
+        TEST_RAY_EXTENT_MAX.set(Some(0));
+        assert_eq!(ray_extent_max_key(), None);
+        let bits = 100.0f32.to_bits();
+        TEST_RAY_EXTENT_MAX.set(Some(bits));
+        assert_eq!(ray_extent_max_key(), Some(bits));
+        TEST_RAY_EXTENT_MAX.set(None);
     }
 }

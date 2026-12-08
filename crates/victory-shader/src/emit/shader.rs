@@ -375,6 +375,10 @@ pub(crate) struct Shader {
     pub nonuniform_handles: u32,
     /// Legacy products (`v_mul_legacy_f32`...) that test a factor on zero.
     pub zero_tests: u32,
+    /// Ray extents clamped by `VICTORY_RAY_EXTENT_MAX` (a test-only count:
+    /// [`super::lower::Lowered::ray_extent_clamps`]).
+    #[cfg(test)]
+    pub ray_extent_clamps: u32,
     /// A compute shader with this thread-group size.
     pub threads: Option<[u32; 3]>,
     /// The wave size a compute shader requires (`WaveSize`).
@@ -452,6 +456,8 @@ impl Shader {
             flags: 0,
             nonuniform_handles: 0,
             zero_tests: 0,
+            #[cfg(test)]
+            ray_extent_clamps: 0,
             threads: None,
             wave_size: None,
             lds_dwords: 0,

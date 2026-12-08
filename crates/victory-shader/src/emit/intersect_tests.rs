@@ -1013,3 +1013,29 @@ fn amd_hw_bvh_lowers_with_va_table_magic_uav_and_cache_toggle() {
         drop(guard);
     }
 }
+
+/// `VICTORY_RAY_EXTENT_MAX` clamps the node test's extent (`dx.op.binary` FMin 36) only when it
+/// is set: the same program lowers to the same code without it, and to code with the clamp with
+/// it (VIctory-xmem PR #711).
+#[test]
+fn the_ray_extent_ceiling_is_emitted_only_when_asked() {
+    use super::lower::TEST_RAY_EXTENT_MAX;
+    let native_program = native(&program(true, Descriptor::Table));
+    let lower_with = |ceiling: Option<u32>| {
+        TEST_RAY_EXTENT_MAX.set(ceiling);
+        let lowered = lower_compute_shader(&native_program).expect("lower").0;
+        TEST_RAY_EXTENT_MAX.set(None);
+        lowered
+    };
+    let plain = lower_with(None);
+    assert_eq!(plain.ray_extent_clamps, 0, "no ceiling, no clamp");
+    let ceiling = 100.0f32.to_bits();
+    let clamped = lower_with(Some(ceiling));
+    assert_eq!(clamped.ray_extent_clamps, 1, "one node test, one clamp");
+    assert_ne!(clamped.dxil, plain.dxil, "the clamp changes the code");
+    assert_eq!(
+        lower_with(None).dxil,
+        plain.dxil,
+        "the thread's choice goes back"
+    );
+}

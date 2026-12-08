@@ -145,8 +145,23 @@ impl<'a> Lower<'a> {
             .iter()
             .map(|&v| self.as_float(v))
             .collect();
+        // `VICTORY_RAY_EXTENT_MAX` (VIctory-xmem PR #711): the extent no longer than the
+        // ceiling (`dx.op.binary` FMin 36), on both forms of the test. A shorter ray
+        // visits fewer nodes; what lay farther is missed (sky light leaks where far
+        // geometry shaded it).
+        let extent = match crate::emit::ray_extent_max() {
+            0 => f[0],
+            bits => {
+                #[cfg(test)]
+                {
+                    self.s.ray_extent_clamps += 1;
+                }
+                let ceiling = self.s.m.f32(bits);
+                self.binary(36, f[0], ceiling)
+            }
+        };
         let ray = Ray {
-            extent: f[0],
+            extent,
             origin: [f[1], f[2], f[3]],
             direction: [f[4], f[5], f[6]],
             inverse: [f[7], f[8], f[9]],

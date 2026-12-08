@@ -401,6 +401,16 @@ pub fn stale_counts() -> (u64, u64, u64) {
     (STALE.load(Ordering::Relaxed), REFRESHED.load(Ordering::Relaxed), CHANGED.load(Ordering::Relaxed))
 }
 
+/// Appends the ray extent ceiling (`VICTORY_RAY_EXTENT_MAX`) to a translation
+/// key's bytes: nothing when there is none, so translations made without the
+/// switch keep their key. After VIctory-xmem PR #711.
+fn ray_extent_key(bytes: &mut Vec<u8>, ceiling: Option<u32>) {
+    if let Some(bits) = ceiling {
+        bytes.extend_from_slice(b"VICTORY_RAY_EXTENT_MAX=");
+        bytes.extend_from_slice(&bits.to_le_bytes());
+    }
+}
+
 /// What identifies a translation beside its container: the translator's
 /// version (or with `VICTORY_SHADER_KEY=source` its sources), the form of
 /// entries, the settings it runs with, and what it was told of the host.
@@ -483,6 +493,9 @@ fn build() -> [u8; 32] {
             bytes.extend_from_slice(b"VICTORY_QUAD_GUARD=");
             bytes.extend_from_slice(mode.as_bytes());
         }
+        // A ceiling on ray extents (`VICTORY_RAY_EXTENT_MAX`), only when set,
+        // so translations made without it stay valid.
+        ray_extent_key(&mut bytes, victory_shader::emit::ray_extent_max_key());
         // Pixel colour output / image-store NaN scrubbing (`VICTORY_NAN_SCRUB`),
         // only when enabled so existing caches keep their key.
         if let Some(scrub) = victory_shader::emit::nan_scrub_key() {
@@ -1386,6 +1399,22 @@ mod tests {
         for (i, k) in seen.iter().enumerate() {
             assert!(seen[..i].iter().all(|other| other != k), "key {i} is another's");
         }
+    }
+
+    /// A ceiling on ray extents (`VICTORY_RAY_EXTENT_MAX`) is part of the translation key only
+    /// when set: its value's bits follow the switch's name, so each value gets translations of
+    /// its own while caches made without it keep their key.
+    #[test]
+    fn the_ray_extent_ceiling_is_part_of_the_translation_key() {
+        let mut none = Vec::new();
+        ray_extent_key(&mut none, None);
+        assert!(none.is_empty(), "no ceiling, no key bytes");
+        let bits = 100.0f32.to_bits();
+        let mut on = Vec::new();
+        ray_extent_key(&mut on, Some(bits));
+        let mut want = b"VICTORY_RAY_EXTENT_MAX=".to_vec();
+        want.extend_from_slice(&bits.to_le_bytes());
+        assert_eq!(on, want);
     }
 
 }

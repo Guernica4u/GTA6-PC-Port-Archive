@@ -152,9 +152,10 @@ pub use sampler::StaticSampler;
 pub use lower::{
     bvh_va_cache_on, hdr_clamp_on, heap_first_lane, host_amd, host_hw_bvh_active, host_hw_bvh_opcode,
     host_native_fp16, host_nvidia, host_settings, hw_bvh_switch, lds_bounds_on, legacy_mul_key,
-    mesh_split_on, nan_scrub_key, nvidia_mode, parse_nvidia_mode, quad_guard_key, quad_guard_on,
-    resolve_heap_first_lane, set_host_amd, set_host_hw_bvh, set_host_max_wave, set_host_native_fp16,
-    set_host_nvidia, set_host_rdna, set_thread_max_wave,
+    mesh_split_on, nan_scrub_key, nvidia_mode, parse_nvidia_mode, parse_ray_extent_max,
+    quad_guard_key, quad_guard_on, ray_extent_max, ray_extent_max_key, resolve_heap_first_lane,
+    set_host_amd, set_host_hw_bvh, set_host_max_wave, set_host_native_fp16, set_host_nvidia,
+    set_host_rdna, set_thread_max_wave,
 };
 pub use rect::rect_list_gs;
 pub use shader::{
