@@ -681,6 +681,16 @@ static PREPARE_V2: AtomicBool = AtomicBool::new(false);
 /// The generator is the driver's ML one (FSR 4.x): it wants the real camera.
 static ML_ACTIVE: AtomicBool = AtomicBool::new(false);
 
+/// Whether the last present got a generated frame before it.
+static GENERATING: AtomicBool = AtomicBool::new(false);
+
+/// Whether frames are being generated now (the last present's decision):
+/// Anti-Lag 2's menu line shows it, and with `VICTORY_ANTILAG2_FG=0`
+/// Anti-Lag 2 steps aside while they are (`crate::antilag`).
+pub(crate) fn generating() -> bool {
+    GENERATING.load(Relaxed)
+}
+
 /// Whether the ML generator (FSR FG 4.x) is the one this run's prepare passes
 /// are for: only then is the title's camera read and given to `PrepareV2`
 /// (FSR 3.1 needs none of it).
@@ -1449,6 +1459,7 @@ impl Swap {
             }
         }
         state.was_on = on;
+        GENERATING.store(on, Relaxed);
         let Some(g) = state.current.as_mut() else {
             return false;
         };

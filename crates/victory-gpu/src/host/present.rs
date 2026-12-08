@@ -1257,6 +1257,12 @@ impl Host {
             crate::capture::complete(frame, capture);
             #[cfg(feature = "diagnostics")]
             crate::replay::record::present(texture, state);
+            // AMD Anti-Lag 2 with FSR frame generation: the frame's rendering
+            // is sent; mark its end and give FFX's swap chain the SDK context,
+            // so it tells the driver which frames it presents are generated.
+            if p.framegen.is_some() {
+                crate::antilag::before_fg_present(&p.swap_chain);
+            }
             let mut showing = crate::timeline::span("the host's Present");
             let present_began = std::time::Instant::now();
             let present_flags = if p.allow_tearing {

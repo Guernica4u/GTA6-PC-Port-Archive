@@ -518,6 +518,9 @@ pub fn run(
         let size = image.info().size_of_image as usize;
         // SAFETY: the image stays mapped and no title thread has started yet.
         unsafe { crate::uma_hooks::install(image.base(), size) };
+        // AMD Anti-Lag 2's game-tick hook (inert until the option is on).
+        // SAFETY: as above.
+        unsafe { crate::antilag_hook::install(image.base(), size) };
     }
     // Renderer port #2 (VICTORY_PORT_DESCRIPTORS=1): the title's stores of
     // descriptor records tell the layer their slots. When surgical recomp

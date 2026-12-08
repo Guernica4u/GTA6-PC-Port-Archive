@@ -637,6 +637,21 @@ pub(crate) static FRAMEGEN: LiveBool = LiveBool::new("VICTORY_FSR_FRAMEGEN", cra
 pub(crate) static FRAMEGEN_ASYNC: LiveBool =
     LiveBool::new("VICTORY_FSR_FRAMEGEN_ASYNC", || std::env::var_os("VICTORY_FSR_FRAMEGEN_ASYNC").is_none_or(|v| v != "0"));
 
+/// AMD Radeon Anti-Lag 2 (`crate::antilag`): `VICTORY_ANTILAG2` if set
+/// (`1` on, `0` off); else what the menu saved last; off by default. Live:
+/// the driver hears a change at the next game tick. Saved when changed in
+/// the menu.
+pub(crate) static ANTILAG2: LiveBool = LiveBool::new("VICTORY_ANTILAG2", || {
+    match std::env::var("VICTORY_ANTILAG2") {
+        Ok(v) if !v.trim().is_empty() => v.trim() != "0",
+        _ => crate::overlay::saved("antilag2").is_some_and(|v| v.trim() == "1"),
+    }
+});
+
+fn antilag2_changed() {
+    crate::overlay::save("antilag2", if ANTILAG2.get() { "1" } else { "0" });
+}
+
 fn framegen_changed() {
     crate::overlay::save("fsr_framegen", if FRAMEGEN.get() { "1" } else { "0" });
 }
@@ -1266,6 +1281,13 @@ pub(crate) fn entries() -> &'static [Entry] {
             description: "Shows the Dev and Tunables tabs with full telemetry, Live Tunable Manager, translator & pipeline stats, diagnostic dumps, streaming switches, 21 lighting stand-in tunables, and VICTORY_* launch variables.",
             kind: Kind::Bool(&DEV_MODE),
             apply: Some(dev_mode_changed),
+        },
+        Entry {
+            group: "Latency",
+            label: "AMD Anti-Lag 2",
+            description: "AMD Radeon only: the driver starts each game tick as late as it can, so the input it reads is fresher when the frame is shown (lower input latency when the card is the limit). Live from the next game tick; works with FSR frame generation (VICTORY_ANTILAG2_FG=0 pauses it there instead). Remembered for the next runs.",
+            kind: Kind::Bool(&ANTILAG2),
+            apply: Some(antilag2_changed),
         },
         Entry {
             group: "Frame generation",
