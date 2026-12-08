@@ -47,6 +47,20 @@
 .EXAMPLE
     # Parse the latest log without running the game:
     scripts\bench.ps1 -ParseLog
+
+.EXAMPLE
+    # Same route, two lighting arms: noon/sunny vs 23:00/rain (weather index 1).
+    scripts\bench.ps1 -Exe C:\path\to\your\title.exe -Config .\scripts\bench\downtown_city.toml -Hour 12 -Weather 0
+    scripts\bench.ps1 -Exe C:\path\to\your\title.exe -Config .\scripts\bench\downtown_city.toml -Hour 23 -Weather 1
+
+.EXAMPLE
+    # Shorter iteration: 5 s after entering the world, and leave the first 10 s
+    # of every measured spot out of its summary.
+    scripts\bench.ps1 -Exe C:\path\to\your\title.exe -SettleS 5 -SkipS 10
+
+.EXAMPLE
+    # Check the route-control plumbing without launching the game:
+    scripts\bench.ps1 -SelfTest
 #>
 param(
     [string]$Exe,
@@ -65,10 +79,66 @@ param(
     [switch]$Safe,
     [switch]$Report,
     [switch]$Unmute,
+    # Opt-in route controls (VICTORY_BENCH_HOUR/_WEATHER/_SETTLE_S/_SKIP_S):
+    # overlay the script's own env/settle/measure windows for A/B lighting runs.
+    [ValidateRange(0, 23)][int]$Hour = -1,
+    [ValidateRange(0, 255)][int]$Weather = -1,
+    [ValidateRange(0.0, 120.0)][double]$SettleS = -1.0,
+    [ValidateRange(0.0, 120.0)][double]$SkipS = -1.0,
+    [switch]$SelfTest,
     [hashtable]$More = @{}
 )
 
 $ErrorActionPreference = 'Stop'
+
+# Maps the opt-in route-control switches (xmem #681) to the environment the
+# title's bench reads. Negative values are "unset", so the script's own values
+# apply. Pure: the -SelfTest check below exercises it without launching.
+function Get-RouteControlEnv {
+    param([int]$Hour, [int]$Weather, [double]$SettleS, [double]$SkipS)
+    $envs = [ordered]@{}
+    if ($Hour -ge 0) { $envs['VICTORY_BENCH_HOUR'] = [string]([int]$Hour) }
+    if ($Weather -ge 0) { $envs['VICTORY_BENCH_WEATHER'] = [string]([int]$Weather) }
+    if ($SettleS -ge 0) { $envs['VICTORY_BENCH_SETTLE_S'] = [string]([math]::Round([double]$SettleS, 3)) }
+    if ($SkipS -ge 0) { $envs['VICTORY_BENCH_SKIP_S'] = [string]([math]::Round([double]$SkipS, 3)) }
+    return $envs
+}
+
+function Invoke-BenchSelfTest {
+    $failures = [System.Collections.Generic.List[string]]::new()
+    $check = {
+        param([string]$Name, [scriptblock]$Test)
+        try { if (-not (& $Test)) { $failures.Add($Name) } }
+        catch { $failures.Add("$Name ($_)") }
+    }
+    & $check 'no switches leaves the environment alone' {
+        (Get-RouteControlEnv -Hour -1 -Weather -1 -SettleS -1 -SkipS -1).Count -eq 0
+    }
+    & $check 'every switch maps to its variable' {
+        $e = Get-RouteControlEnv -Hour 23 -Weather 4 -SettleS 5.5 -SkipS 30
+        $e['VICTORY_BENCH_HOUR'] -eq '23' -and $e['VICTORY_BENCH_WEATHER'] -eq '4' -and
+            $e['VICTORY_BENCH_SETTLE_S'] -eq '5.5' -and $e['VICTORY_BENCH_SKIP_S'] -eq '30'
+    }
+    & $check 'zero is a value, not unset' {
+        $e = Get-RouteControlEnv -Hour 0 -Weather 0 -SettleS 0 -SkipS 0
+        $e.Count -eq 4 -and $e['VICTORY_BENCH_HOUR'] -eq '0' -and $e['VICTORY_BENCH_SKIP_S'] -eq '0'
+    }
+    & $check 'fractional settle keeps its precision' {
+        (Get-RouteControlEnv -Hour -1 -Weather -1 -SettleS 12.25 -SkipS -1)['VICTORY_BENCH_SETTLE_S'] -eq '12.25'
+    }
+    if ($failures.Count -gt 0) {
+        $failures | ForEach-Object { Write-Host "FAIL: $_" -ForegroundColor Red }
+        Write-Host "bench self-test: $($failures.Count) failed" -ForegroundColor Red
+        return 1
+    }
+    Write-Host 'bench self-test: 4 passed' -ForegroundColor Green
+    return 0
+}
+
+if ($SelfTest) {
+    exit (Invoke-BenchSelfTest)
+}
+
 $logsDir = Join-Path $env:LOCALAPPDATA 'ReVIctory\logs'
 $defaultBookmarks = Join-Path $env:LOCALAPPDATA 'ReVIctory\bench_bookmarks.toml'
 
@@ -262,6 +332,17 @@ if (-not $Exe) {
 $playScript = Join-Path $PSScriptRoot 'play.ps1'
 $envOverrides = @{}
 foreach ($k in $More.Keys) { $envOverrides[$k] = $More[$k] }
+# Opt-in route controls (xmem #681): replace the route's own hour/weather/
+# settle/initial-skip so the same route can measure day/night/rain A/B arms.
+foreach ($entry in (Get-RouteControlEnv -Hour $Hour -Weather $Weather -SettleS $SettleS -SkipS $SkipS).GetEnumerator()) {
+    $envOverrides[$entry.Key] = $entry.Value
+}
+$routeControls = @('VICTORY_BENCH_HOUR', 'VICTORY_BENCH_WEATHER', 'VICTORY_BENCH_SETTLE_S', 'VICTORY_BENCH_SKIP_S') |
+    Where-Object { $envOverrides.ContainsKey($_) } |
+    ForEach-Object { "$_=$($envOverrides[$_])" }
+if ($routeControls) {
+    Write-Host "Route controls: $($routeControls -join ', ')" -ForegroundColor Cyan
+}
 if ($Recomp -and -not $envOverrides.ContainsKey('VICTORY_RECOMP')) {
     $envOverrides['VICTORY_RECOMP'] = $Recomp
 }

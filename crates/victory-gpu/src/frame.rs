@@ -398,9 +398,50 @@ pub(crate) fn bench_sample_end() -> Vec<f64> {
     std::mem::take(&mut guard.1)
 }
 
+/// Drops the samples that fall in the first `skip_s` seconds of the capture, so
+/// a benchmark summary can leave out a hot first-use window
+/// (`VICTORY_BENCH_SKIP_S`, route skip). Samples are frame times (ms), in
+/// capture order; the first sample whose start time is at or past `skip_s`
+/// opens the kept window.
+fn skip_initial(samples: &[f64], skip_s: f64) -> Vec<f64> {
+    if !skip_s.is_finite() || skip_s <= 0.0 {
+        return samples.to_vec();
+    }
+    let skip_ms = skip_s * 1000.0;
+    let mut at = 0.0;
+    let mut dropped = 0;
+    for sample in samples {
+        if at >= skip_ms {
+            break;
+        }
+        at += sample.max(0.0);
+        dropped += 1;
+    }
+    samples[dropped.min(samples.len())..].to_vec()
+}
+
+pub(crate) fn bench_sample_end_after(skip_s: f64) -> Vec<f64> {
+    skip_initial(&bench_sample_end(), skip_s)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn skip_initial_drops_the_first_seconds_of_a_capture() {
+        // 10 frames of 100 ms: the first 25 drop under a 0.25 s skip, none at 0.
+        let samples = vec![100.0; 10];
+        assert_eq!(skip_initial(&samples, 0.0), samples);
+        assert_eq!(skip_initial(&samples, -1.0), samples);
+        assert_eq!(skip_initial(&samples, f64::NAN), samples);
+        assert_eq!(skip_initial(&samples, 0.25), vec![100.0; 7]);
+        assert_eq!(skip_initial(&samples, 0.05), vec![100.0; 9]);
+        assert_eq!(skip_initial(&samples, 100.0), Vec::<f64>::new());
+        // Mixed frame times: dropped by elapsed time, not count.
+        let mixed = vec![50.0, 50.0, 500.0, 16.0, 16.0];
+        assert_eq!(skip_initial(&mixed, 0.1), vec![500.0, 16.0, 16.0]);
+    }
 
     #[test]
     fn the_switch_reads_milliseconds() {

@@ -211,6 +211,12 @@ pub fn bench_sample_begin() {
 pub fn bench_sample_end() -> Vec<f64> {
     frame::bench_sample_end()
 }
+
+/// [`bench_sample_end`], leaving out the samples in the first `skip_s` seconds
+/// of the capture (`VICTORY_BENCH_SKIP_S`, route skip).
+pub fn bench_sample_end_after(skip_s: f64) -> Vec<f64> {
+    frame::bench_sample_end_after(skip_s)
+}
 #[cfg(windows)]
 pub use memory::ready_ahead as title_memory_ready_ahead;
 #[cfg(windows)]

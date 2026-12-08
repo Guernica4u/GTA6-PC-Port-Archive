@@ -237,6 +237,9 @@ pub struct BenchConfig {
     /// first teleport (and on retry) to break out of spawn leaning/sitting scenarios.
     pub free_move_s: f64,
     pub auto_exit: bool,
+    /// Initial seconds left out of every measured spot's frame-time summary
+    /// (`VICTORY_BENCH_SKIP_S`, default `0`: no change).
+    pub skip_s: f64,
     pub steps: Vec<Step>,
 }
 
@@ -258,6 +261,7 @@ impl Default for BenchConfig {
             exit_vehicle: true,
             free_move_s: 1.0,
             auto_exit: true,
+            skip_s: 0.0,
             steps: Vec::new(),
         }
     }
@@ -811,6 +815,149 @@ pub fn parse_config(text: &str) -> Result<BenchConfig, String> {
     Ok(cfg)
 }
 
+// ---------------------------------------------------------------------------
+// Route control overrides (`VICTORY_BENCH_HOUR`, `_WEATHER`, `_SETTLE_S`, `_SKIP_S`)
+// ---------------------------------------------------------------------------
+
+/// Opt-in route controls read from the environment, layered on top of any
+/// `VICTORY_BENCH` config (script or builtin). Every field is `None` when its
+/// variable is unset or out of range, so a run without them is unchanged.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RouteOverrides {
+    /// Clock hour (`0..=23`): replaces every `env` step's hour.
+    pub hour: Option<u32>,
+    /// Weather index (`0..=255`): replaces every `env` step's weather.
+    pub weather: Option<u32>,
+    /// Seconds to wait after the player enters the world (`0..=120`):
+    /// replaces every `wait_world` step's settle time.
+    pub settle_s: Option<f64>,
+    /// Initial seconds left out of every measured spot (`0..=120`).
+    pub skip_s: Option<f64>,
+}
+
+fn parse_override_u32(raw: &str, max: u32) -> Option<u32> {
+    raw.trim().parse::<u32>().ok().filter(|v| *v <= max)
+}
+
+fn parse_override_f64(raw: &str, max: f64) -> Option<f64> {
+    raw.trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite() && (0.0..=max).contains(v))
+}
+
+impl RouteOverrides {
+    /// Reads the four opt-in variables. An unset or out-of-range value is
+    /// `None` (the config's own value applies), never an error: a bad override
+    /// must not abort a benchmark that would otherwise run.
+    pub fn from_values(hour: Option<&str>, weather: Option<&str>, settle_s: Option<&str>, skip_s: Option<&str>) -> Self {
+        Self {
+            hour: hour.and_then(|v| parse_override_u32(v, 23)),
+            weather: weather.and_then(|v| parse_override_u32(v, 255)),
+            settle_s: settle_s.and_then(|v| parse_override_f64(v, 120.0)),
+            skip_s: skip_s.and_then(|v| parse_override_f64(v, 120.0)),
+        }
+    }
+
+    fn from_env() -> Self {
+        let get = |name: &str| std::env::var(name).ok();
+        Self::from_values(
+            get("VICTORY_BENCH_HOUR").as_deref(),
+            get("VICTORY_BENCH_WEATHER").as_deref(),
+            get("VICTORY_BENCH_SETTLE_S").as_deref(),
+            get("VICTORY_BENCH_SKIP_S").as_deref(),
+        )
+    }
+
+    /// Whether any override is in effect.
+    pub fn is_set(&self) -> bool {
+        self.hour.is_some() || self.weather.is_some() || self.settle_s.is_some() || self.skip_s.is_some()
+    }
+
+    /// A one-line description of the overrides in effect, for the log.
+    pub fn describe(&self) -> String {
+        let mut parts = Vec::new();
+        if let Some(hour) = self.hour {
+            parts.push(format!("hour={hour:02}"));
+        }
+        if let Some(weather) = self.weather {
+            parts.push(format!("weather={weather}"));
+        }
+        if let Some(settle_s) = self.settle_s {
+            parts.push(format!("settle_s={settle_s:.1}"));
+        }
+        if let Some(skip_s) = self.skip_s {
+            parts.push(format!("skip_s={skip_s:.1}"));
+        }
+        parts.join(", ")
+    }
+}
+
+/// The overrides for this process (`VICTORY_BENCH_*`), read once.
+pub fn route_overrides() -> &'static RouteOverrides {
+    static OVERRIDES: OnceLock<RouteOverrides> = OnceLock::new();
+    OVERRIDES.get_or_init(RouteOverrides::from_env)
+}
+
+/// Layers `overrides` on top of a parsed config: hours and weather replace every
+/// `env` step (one is inserted after `wait_world` when the script has none, so a
+/// bare measure script still gets the requested light), settle replaces every
+/// `wait_world` step's wait, and skip becomes the measured spots' initial window.
+pub fn apply_route_overrides(cfg: &mut BenchConfig, overrides: &RouteOverrides) {
+    if let Some(hour) = overrides.hour {
+        cfg.hour = Some(hour);
+    }
+    if let Some(weather) = overrides.weather {
+        cfg.weather = Some(weather);
+    }
+    if let Some(settle_s) = overrides.settle_s {
+        cfg.world_settle_s = settle_s;
+    }
+    if let Some(skip_s) = overrides.skip_s {
+        cfg.skip_s = skip_s;
+    }
+    let mut env_steps = 0;
+    for step in &mut cfg.steps {
+        match step {
+            Step::Env { hour, weather, .. } => {
+                if let Some(h) = overrides.hour {
+                    *hour = Some(h);
+                }
+                if let Some(w) = overrides.weather {
+                    *weather = Some(w);
+                }
+                env_steps += 1;
+            }
+            Step::WaitWorld { settle_s, .. } => {
+                if let Some(s) = overrides.settle_s {
+                    *settle_s = s;
+                }
+            }
+            _ => {}
+        }
+    }
+    if (overrides.hour.is_some() || overrides.weather.is_some()) && env_steps == 0 {
+        let env = Step::Env {
+            hour: overrides.hour,
+            minute: cfg.minute.unwrap_or(0),
+            weather: overrides.weather,
+        };
+        let at = cfg
+            .steps
+            .iter()
+            .position(|s| matches!(s, Step::WaitWorld { .. }))
+            .map_or(0, |i| i + 1);
+        cfg.steps.insert(at, env);
+    }
+}
+
+/// Parses a `VICTORY_BENCH` config and applies the opt-in route controls.
+pub fn parse_config_with_overrides(text: &str, overrides: &RouteOverrides) -> Result<BenchConfig, String> {
+    let mut cfg = parse_config(text)?;
+    apply_route_overrides(&mut cfg, overrides);
+    Ok(cfg)
+}
+
 /// Formats a captured player pose as a `[[spot]]` TOML entry.
 pub fn format_bookmark_toml(name: &str, pos: WorldPos) -> String {
     let mut s = String::new();
@@ -1342,16 +1489,25 @@ mod title {
 
     fn load_bench_config(spec: &str) -> Result<BenchConfig, String> {
         let trimmed = spec.trim();
-        if trimmed.eq_ignore_ascii_case("builtin:smoke") || trimmed.eq_ignore_ascii_case("smoke") {
-            return Ok(builtin_smoke_config());
+        let mut cfg = if trimmed.eq_ignore_ascii_case("builtin:smoke") || trimmed.eq_ignore_ascii_case("smoke") {
+            builtin_smoke_config()
+        } else if trimmed.eq_ignore_ascii_case("builtin:cruise") || trimmed.eq_ignore_ascii_case("cruise") {
+            builtin_cruise_config()
+        } else {
+            let path = Path::new(trimmed);
+            let text = std::fs::read_to_string(path)
+                .map_err(|e| format!("reading benchmark config '{}': {e}", path.display()))?;
+            parse_config(&text)?
+        };
+        let overrides = route_overrides();
+        if overrides.is_set() {
+            apply_route_overrides(&mut cfg, overrides);
+            tracing::info!(
+                applied = %overrides.describe(),
+                "BENCH_OVERRIDES: route controls from VICTORY_BENCH_HOUR/_WEATHER/_SETTLE_S/_SKIP_S"
+            );
         }
-        if trimmed.eq_ignore_ascii_case("builtin:cruise") || trimmed.eq_ignore_ascii_case("cruise") {
-            return Ok(builtin_cruise_config());
-        }
-        let path = Path::new(trimmed);
-        let text = std::fs::read_to_string(path)
-            .map_err(|e| format!("reading benchmark config '{}': {e}", path.display()))?;
-        parse_config(&text)
+        Ok(cfg)
     }
 
     /// Breaks the player out of spawn vehicles (`Y`) and leaning/sitting
@@ -1410,9 +1566,11 @@ mod title {
         tracing::info!(
             spec = %spec,
             steps = cfg.steps.len(),
+            skip_s = format_args!("{:.1}", cfg.skip_s.max(0.0)),
             "BENCH_START: starting automated benchmark runner"
         );
         let run_start = Instant::now();
+        let skip_s = cfg.skip_s.max(0.0);
         let mut freed_once = false;
         for (idx, step) in cfg.steps.iter().enumerate() {
             match step {
@@ -1651,7 +1809,16 @@ mod title {
                     }
                     GLIDE_ACTIVE.store(false, Relaxed);
                     *ACTIVE_GLIDE.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                    let glide_samples = if *measure { victory_gpu::bench_sample_end() } else { Vec::new() };
+                    let glide_samples = if *measure {
+                        // `VICTORY_BENCH_SKIP_S`: leave the glide's initial seconds out of the summary.
+                        if skip_s > 0.0 {
+                            victory_gpu::bench_sample_end_after(skip_s)
+                        } else {
+                            victory_gpu::bench_sample_end()
+                        }
+                    } else {
+                        Vec::new()
+                    };
                     // Land cleanly at exact endpoint.
                     let _ = run_on_game_thread(
                         GameOp::Teleport {
@@ -1664,9 +1831,14 @@ mod title {
                         Duration::from_secs(5),
                     );
                     if *measure {
-                        let elapsed = started_at.elapsed().as_secs_f64();
-                        let frames_end = crate::frames_begun();
-                        let delta_frames = frames_end.saturating_sub(frames_start);
+                        // With a skip, the summary covers the glide frames past the skip only.
+                        let (elapsed, delta_frames) = if skip_s > 0.0 {
+                            let kept_ms: f64 = glide_samples.iter().sum();
+                            (kept_ms / 1000.0, glide_samples.len() as u64)
+                        } else {
+                            let frames_end = crate::frames_begun();
+                            (started_at.elapsed().as_secs_f64(), frames_end.saturating_sub(frames_start))
+                        };
                         let avg_fps = if elapsed > 0.0 { delta_frames as f64 / elapsed } else { 0.0 };
                         let (p1_low, p95_ms, p99_ms, max_ms, gt50, gt100) = summarize_frametimes(&glide_samples);
                         tracing::info!(
@@ -1688,6 +1860,16 @@ mod title {
                     if *settle_s > 0.0 {
                         tracing::info!(spot = %name, settle_s, "BENCH_SPOT_SETTLE: waiting for streaming/pipelines to settle");
                         std::thread::sleep(Duration::from_secs_f64(*settle_s));
+                    }
+                    // `VICTORY_BENCH_SKIP_S`: the counted window opens after the
+                    // initial seconds, so they stay out of the summary entirely.
+                    if skip_s > 0.0 {
+                        tracing::info!(
+                            spot = %name,
+                            skip_s,
+                            "BENCH_SPOT_SKIP: leaving the measured spot's initial window out of the summary"
+                        );
+                        std::thread::sleep(Duration::from_secs_f64(skip_s));
                     }
                     let frames_start = crate::frames_begun();
                     let pose_start = read_player_pose(base).map(|(p, _)| p);
@@ -2055,6 +2237,116 @@ mod tests {
         assert_eq!(pad_state(), Some(p));
         clear_pad_state();
         assert_eq!(pad_state(), None);
+    }
+
+    #[test]
+    fn route_controls_parse_defaults_and_bounds() {
+        let none = RouteOverrides::from_values(None, None, None, None);
+        assert_eq!(none, RouteOverrides::default());
+        assert!(!none.is_set());
+        assert_eq!(none.describe(), "");
+
+        let o = RouteOverrides::from_values(Some("0"), Some("3"), Some("0"), Some("0"));
+        assert_eq!(o.hour, Some(0));
+        assert_eq!(o.weather, Some(3));
+        assert_eq!(o.settle_s, Some(0.0));
+        assert_eq!(o.skip_s, Some(0.0));
+        assert!(o.is_set());
+
+        assert_eq!(RouteOverrides::from_values(Some("23"), None, None, None).hour, Some(23));
+        assert_eq!(RouteOverrides::from_values(Some("24"), None, None, None).hour, None);
+        assert_eq!(RouteOverrides::from_values(Some("-1"), None, None, None).hour, None);
+        assert_eq!(RouteOverrides::from_values(Some("noon"), None, None, None).hour, None);
+        assert_eq!(RouteOverrides::from_values(None, Some("255"), None, None).weather, Some(255));
+        assert_eq!(RouteOverrides::from_values(None, Some("256"), None, None).weather, None);
+        assert_eq!(RouteOverrides::from_values(None, None, Some("120"), None).settle_s, Some(120.0));
+        assert_eq!(RouteOverrides::from_values(None, None, Some("121"), None).settle_s, None);
+        assert_eq!(RouteOverrides::from_values(None, None, None, Some("10.5")).skip_s, Some(10.5));
+        assert_eq!(RouteOverrides::from_values(None, None, None, Some("120.1")).skip_s, None);
+        assert_eq!(RouteOverrides::from_values(None, None, None, Some("-1")).skip_s, None);
+        assert_eq!(RouteOverrides::from_values(None, None, None, Some("NaN")).skip_s, None);
+        assert_eq!(
+            RouteOverrides::from_values(Some("23"), Some("1"), Some("5"), Some("30")).describe(),
+            "hour=23, weather=1, settle_s=5.0, skip_s=30.0"
+        );
+    }
+
+    #[test]
+    fn overrides_layer_onto_env_settle_and_measured_windows() {
+        let toml = r#"
+            [[step]]
+            type = "wait_world"
+            settle_s = 20.0
+
+            [[step]]
+            type = "env"
+            hour = 12
+            minute = 0
+            weather = 0
+
+            [[step]]
+            type = "measure"
+            name = "idle"
+            settle_s = 3.0
+            seconds = 12.0
+        "#;
+        let mut cfg = parse_config(toml).expect("valid config");
+        assert_eq!(cfg.skip_s, 0.0);
+        assert_eq!(
+            cfg.steps[0],
+            Step::WaitWorld { press_a: true, timeout_s: 180.0, settle_s: 20.0 }
+        );
+        let overrides = RouteOverrides::from_values(Some("23"), Some("1"), Some("5"), Some("30"));
+        apply_route_overrides(&mut cfg, &overrides);
+        assert_eq!(cfg.hour, Some(23));
+        assert_eq!(cfg.weather, Some(1));
+        assert_eq!(cfg.world_settle_s, 5.0);
+        assert_eq!(cfg.skip_s, 30.0);
+        assert_eq!(
+            cfg.steps[0],
+            Step::WaitWorld { press_a: true, timeout_s: 180.0, settle_s: 5.0 }
+        );
+        assert_eq!(cfg.steps[1], Step::Env { hour: Some(23), minute: 0, weather: Some(1) });
+        assert_eq!(cfg.steps[2], Step::Measure { name: "idle".into(), settle_s: 3.0, seconds: 12.0 });
+    }
+
+    #[test]
+    fn overrides_insert_the_env_step_a_bare_script_lacks() {
+        let toml = r#"
+            [[step]]
+            type = "wait_world"
+
+            [[step]]
+            type = "measure"
+            name = "idle"
+            settle_s = 0.0
+            seconds = 5.0
+        "#;
+        let overrides = RouteOverrides::from_values(Some("2"), Some("0"), None, None);
+        let cfg = parse_config_with_overrides(toml, &overrides).expect("valid config");
+        // wait_world, the inserted env, the measure, and the automatic exit.
+        assert_eq!(cfg.steps.len(), 4);
+        assert_eq!(cfg.steps[1], Step::Env { hour: Some(2), minute: 0, weather: Some(0) });
+        assert_eq!(cfg.steps[2], Step::Measure { name: "idle".into(), settle_s: 0.0, seconds: 5.0 });
+        assert_eq!(cfg.steps[3], Step::Exit);
+    }
+
+    #[test]
+    fn without_overrides_a_config_is_left_alone() {
+        let toml = r#"
+            settle_s = 4.0
+            hour = 12
+            weather = 0
+
+            [[spot]]
+            name = "downtown"
+            x = 100.0
+            y = -200.0
+            z = 22.0
+        "#;
+        let plain = parse_config(toml).expect("valid config");
+        let layered = parse_config_with_overrides(toml, &RouteOverrides::default()).expect("valid config");
+        assert_eq!(plain, layered);
     }
 
     #[cfg(all(windows, target_arch = "x86_64"))]
