@@ -54,6 +54,7 @@ impl Drop for Counted {
 /// mapping.
 pub(super) struct Chunk {
     pub(super) buffer: ID3D12Resource,
+    pub(super) gpu: u64,
     pub(super) data: usize,
 }
 
@@ -147,8 +148,11 @@ pub(super) fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
     name(&buffer, || "list scratch".into());
     ALIVE[1].fetch_add(1, Ordering::Relaxed);
     ALIVE[2].fetch_add(size, Ordering::Relaxed);
+    // SAFETY: a live upload buffer.
+    let gpu = unsafe { buffer.GetGPUVirtualAddress() };
     Some(Chunk {
         buffer,
+        gpu,
         data: data as usize,
     })
 }
@@ -269,7 +273,7 @@ pub(crate) fn give_shared_buffer(buffer: ID3D12Resource, data: *mut u8, size: u6
         return;
     }
     let limit = shared_spare_limit(crate::residency::limited_host_ram());
-    let chunk = Chunk { buffer, data: data as usize };
+    let chunk = Chunk { buffer, gpu: 0, data: data as usize };
     let back = SHARED_RESIDENT_SPARE.lock().unwrap_or_else(|e| e.into_inner()).give(chunk, alloc, limit);
     drop(back);
 }
@@ -325,7 +329,7 @@ pub(super) fn give_list_uploads(uploads: &mut Vec<HeldUpload>) {
             && u.size <= LIST_UPLOAD_MAX_ONE
             && references(&u.buffer) == 1
         {
-            by_kind[usize::from(shared)].push((Chunk { buffer: u.buffer, data: u.data }, u.size));
+            by_kind[usize::from(shared)].push((Chunk { buffer: u.buffer, gpu: 0, data: u.data }, u.size));
         } else {
             freed.push(u.buffer);
         }

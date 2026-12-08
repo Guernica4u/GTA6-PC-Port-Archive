@@ -119,6 +119,25 @@ impl Heap {
         let index = at >> shift;
         (index < u64::from(self.desc.count)).then_some(index as u32)
     }
+
+    /// Log2 byte stride per descriptor in this heap (5 for views, 4 for samplers).
+    #[inline]
+    pub(crate) fn shift(&self) -> Option<u8> {
+        increment_shift(self.desc.kind).map(|s| s as u8)
+    }
+
+    /// Number of descriptors in this heap.
+    #[inline]
+    pub(crate) fn count(&self) -> u32 {
+        self.desc.count
+    }
+
+    /// Exclusive byte end address of this heap's descriptor range.
+    #[inline]
+    pub(crate) fn end_addr(&self) -> u64 {
+        self.shift()
+            .map_or(self.start, |s| self.start.saturating_add(u64::from(self.desc.count) << s))
+    }
 }
 
 const VIEWS_KIND: u32 = 0;

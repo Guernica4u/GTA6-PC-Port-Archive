@@ -199,6 +199,10 @@ pub(super) struct ListView {
     pub(super) size: u32,
     pub(super) kept: Kept,
     pub(super) listed: Listed,
+    /// Whether `kept` has already been inserted into this recording's [`Held`]
+    /// map (each `ListViews` is 1-to-1 with a recording and its `State::held`,
+    /// and `begin_anew` / `clear` drops entries before reuse).
+    pub(super) held_in_list: bool,
 }
 
 /// The descriptors a thread made for one recording of a list, by the record
@@ -211,7 +215,7 @@ pub(super) struct ListView {
 /// frame waits for last (timeline waits-2: 24 of 65 ms). Here a list makes a
 /// view once, as it makes a table once (`crate::draw::State::tables`), and
 /// copies its descriptor.
-pub(super) struct ListViews {
+pub(crate) struct ListViews {
     pub(super) recording: u64,
     pub(super) heap: ID3D12DescriptorHeap,
     pub(super) step: usize,
