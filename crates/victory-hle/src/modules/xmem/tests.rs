@@ -993,3 +993,61 @@ fn watched_default_blocks_alloc_below_40bit_and_free() {
     // Unaligned addresses bypass the lock and return false.
     assert!(!free_watched((at as usize + 16) as *mut c_void));
 }
+
+#[test]
+fn file_physical_mode_parsing() {
+    assert_eq!(backing_mode(None), FilePhysical::Off);
+    assert_eq!(backing_mode(Some("0")), FilePhysical::Off);
+    assert_eq!(backing_mode(Some("1")), FilePhysical::On);
+    assert_eq!(backing_mode(Some("auto")), FilePhysical::Auto);
+    assert_eq!(backing_mode(Some(" AUTO ")), FilePhysical::Auto);
+    // As the source: anything else is off.
+    for value in ["", "2", "true", "on", "auto2"] {
+        assert_eq!(backing_mode(Some(value)), FilePhysical::Off, "{value:?}");
+    }
+}
+
+#[test]
+fn file_physical_auto_needs_small_ram_and_an_nvme() {
+    let small = 16 << 30;
+    let large = 32 << 30;
+    assert!(auto_enabled(Some(small), true));
+    assert!(!auto_enabled(Some(small), false), "no NVMe, no file");
+    assert!(!auto_enabled(Some(large), true), "32 GiB is not tight");
+    assert!(!auto_enabled(Some(large), false));
+    assert!(!auto_enabled(None, true), "the host did not say");
+    // The gate is inclusive at 20 GiB.
+    assert!(tight_ram(Some(FILE_PHYSICAL_RAM_MAX)));
+    assert!(!tight_ram(Some(FILE_PHYSICAL_RAM_MAX + 1)));
+}
+
+#[test]
+fn file_backed_section_falls_back_to_the_pagefile() {
+    let file = std::ptr::without_provenance_mut::<c_void>(0x1000);
+    let page = std::ptr::without_provenance_mut::<c_void>(0x2000);
+    let backing = Backing {
+        file: tempfile::tempfile().unwrap(),
+        path: PathBuf::from("test-backing-not-removed"),
+    };
+    // A file is made: it is used and the pagefile is not asked for.
+    let made = create_section(
+        1 << 20,
+        true,
+        |_| Some((file, backing)),
+        |_| panic!("pagefile asked for"),
+    )
+    .unwrap();
+    assert_eq!(made.0, file);
+    assert!(made.1.is_some());
+    // The file is not made: the pagefile is used and no backing is left.
+    let made = create_section(1 << 20, true, |_| None, |_| Some(page)).unwrap();
+    assert_eq!(made.0, page);
+    assert!(made.1.is_none());
+    // Off: the file is never tried, and the pagefile is as before.
+    let made =
+        create_section(1 << 20, false, |_| panic!("file asked for"), |_| Some(page)).unwrap();
+    assert_eq!(made.0, page);
+    assert!(made.1.is_none());
+    // Neither: nothing is left (and the caller reports the host's error).
+    assert!(create_section(1 << 20, true, |_| None, |_| None).is_none());
+}

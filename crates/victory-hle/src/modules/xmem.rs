@@ -10,6 +10,7 @@
 use std::alloc::{Layout, alloc, dealloc};
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::c_void;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
@@ -800,6 +801,10 @@ struct Section {
     window: std::sync::OnceLock<usize>,
     /// A bit per page: committed, as far as [`Section::window`] asked.
     committed: Box<[std::sync::atomic::AtomicU64]>,
+    /// File backing for `VICTORY_FILE_PHYSICAL` (`on`/`auto`): keeps the
+    /// section over the file instead of the pagefile. Removed on drop (and by
+    /// the host on process exit, `FILE_FLAG_DELETE_ON_CLOSE`).
+    backing: Option<Backing>,
 }
 
 impl Section {
@@ -839,7 +844,7 @@ impl Section {
             if run == 0 {
                 continue; // another worker committed it meanwhile
             }
-            if !commit(base + page * PAGE, run * PAGE) {
+            if !commit(base + page * PAGE, run * PAGE, self.backing.is_some()) {
                 return None;
             }
             for p in page..page + run {
@@ -867,7 +872,7 @@ impl Section {
         if lean() && done() {
             return true;
         }
-        if !counted(Call::Commit, || commit(base, len)) {
+        if !counted(Call::Commit, || commit(base, len, self.backing.is_some())) {
             return false;
         }
         for p in pages {
@@ -899,6 +904,12 @@ impl Drop for Section {
         victory_gpu::title_memory_section_gone(self.handle as usize);
         // SAFETY: our handle; views keep the section alive on their own.
         unsafe { CloseHandle(self.handle) };
+        // The file went with the section: close it and take the name away
+        // (`FILE_FLAG_DELETE_ON_CLOSE` does it too, on close and on exit).
+        if let Some(backing) = self.backing.take() {
+            drop(backing.file);
+            let _ = std::fs::remove_file(backing.path);
+        }
     }
 }
 
@@ -1120,42 +1131,347 @@ fn section_lengths(n: usize, whole: bool, most: usize) -> Vec<usize> {
     lengths
 }
 
-/// The pagefile-backed sections of an allocation of `size` bytes, in order:
-/// handle and pages. Their pages are committed when first mapped or written
-/// (`commit`): the title asks for 6.1 GiB at once, which a busy host often
-/// cannot commit (error 1450). `None` (with the host's last error): not all of
-/// them could be made, and none is left.
-fn make_sections(size: usize) -> Option<Vec<(HANDLE, usize)>> {
+/// A file a section is over instead of the pagefile (`VICTORY_FILE_PHYSICAL`):
+/// kept open (the mapping needs it) and removed on drop.
+struct Backing {
+    file: std::fs::File,
+    path: PathBuf,
+}
+
+/// What `VICTORY_FILE_PHYSICAL` asks for: `0`/unset (the pagefile, as before),
+/// `1` (a file, where the host can make one), `auto` (a file on hosts whose
+/// RAM is small enough for the commit charge to matter, and whose backing
+/// volume is a verified NVMe SSD).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FilePhysical {
+    Off,
+    On,
+    Auto,
+}
+
+impl FilePhysical {
+    fn as_str(self) -> &'static str {
+        match self {
+            FilePhysical::Off => "0",
+            FilePhysical::On => "1",
+            FilePhysical::Auto => "auto",
+        }
+    }
+}
+
+/// `VICTORY_FILE_PHYSICAL`'s value gets the mode (ported from RAZDA4A-ENGINE,
+/// `xmem.rs` `file_physical_enabled`): `1`, `0` and `auto`; anything else is off
+/// as there, where `_ => false`.
+fn backing_mode(value: Option<&str>) -> FilePhysical {
+    match value.map(str::trim) {
+        Some("1") => FilePhysical::On,
+        Some("0") => FilePhysical::Off,
+        Some(v) if v.eq_ignore_ascii_case("auto") => FilePhysical::Auto,
+        _ => FilePhysical::Off,
+    }
+}
+
+/// RAM at which the pagefile commit charge of the title's physical pages is
+/// worth moving to a file (the source: `<= 20 GiB`).
+const FILE_PHYSICAL_RAM_MAX: u64 = 20 << 30;
+
+/// Whether the host has little enough RAM for the file-backed sections to
+/// matter; `None`: the host did not say.
+fn tight_ram(total_ram_bytes: Option<u64>) -> bool {
+    total_ram_bytes.is_some_and(|bytes| bytes <= FILE_PHYSICAL_RAM_MAX)
+}
+
+/// `auto` turns on only where the host has `<=` 20 GiB of RAM and the backing
+/// volume is a verified NVMe SSD (never a SATA SSD or an HDD).
+fn auto_enabled(total_ram_bytes: Option<u64>, nvme: bool) -> bool {
+    tight_ram(total_ram_bytes) && nvme
+}
+
+/// The host's RAM in bytes (`K32GetPerformanceInfo`); `None` if it refused.
+fn physical_ram_bytes() -> Option<u64> {
+    let mut perf = PERFORMANCE_INFORMATION {
+        cb: size_of::<PERFORMANCE_INFORMATION>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: the buffer and size describe a writable PERFORMANCE_INFORMATION.
+    (unsafe { K32GetPerformanceInfo(&mut perf, perf.cb) } != 0)
+        .then(|| (perf.PhysicalTotal as u64).saturating_mul(perf.PageSize as u64))
+}
+
+/// Resolves the target directory for `VICTORY_FILE_PHYSICAL`: prefers explicit
+/// `VICTORY_FILE_PHYSICAL_DIR`, then `LOCALAPPDATA` (typically the fast system
+/// NVMe `C:`) over `VICTORY_CACHE_DIR` (which may live on a slower SATA SSD).
+fn file_physical_dir() -> PathBuf {
+    std::env::var_os("VICTORY_FILE_PHYSICAL_DIR")
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("LOCALAPPDATA")
+                .map(|b| PathBuf::from(b).join("victory").join("physical"))
+        })
+        .or_else(|| std::env::var_os("TEMP").map(PathBuf::from))
+        .or_else(|| std::env::var_os("VICTORY_CACHE_DIR").map(PathBuf::from))
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_default())
+}
+
+/// Whether `dir`'s drive is backed by an NVMe storage bus
+/// (`STORAGE_ADAPTER_DESCRIPTOR.BusType == BusTypeNvme (17)`), queried without
+/// administrator privileges (`dwDesiredAccess = 0`). Never true for SATA SSDs
+/// or HDDs.
+fn is_nvme_volume(dir: &std::path::Path) -> bool {
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    };
+    use windows_sys::Win32::System::IO::DeviceIoControl;
+
+    let Some(drive) = dir.to_str().and_then(|s| {
+        let b = s.as_bytes();
+        (b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':').then_some(b[0] as char)
+    }) else {
+        return false;
+    };
+    let vol: Vec<u16> = format!("\\\\.\\{drive}:\0").encode_utf16().collect();
+    // SAFETY: read-only metadata query on a drive handle with `dwDesiredAccess = 0`.
+    let handle = unsafe {
+        CreateFileW(
+            vol.as_ptr(),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            0,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+        return false;
+    }
+    #[repr(C)]
+    struct StoragePropertyQuery {
+        property_id: u32,
+        query_type: u32,
+        additional: [u8; 4],
+    }
+    // `STORAGE_ADAPTER_DESCRIPTOR`: the four BOOLEANs from offset 20 on, then
+    // `BusType` (a 4-byte enum on the host; its first byte is `17` for NVMe)
+    // at 24, so the fields after it line up from 28 on.
+    #[repr(C)]
+    #[derive(Default)]
+    struct StorageAdapterDescriptor {
+        version: u32,
+        size: u32,
+        maximum_transfer_length: u32,
+        maximum_physical_pages: u32,
+        alignment_mask: u32,
+        adapter_uses_pio: u8,
+        adapter_scans_down: u8,
+        command_queueing: u8,
+        accelerated_transfer: u8,
+        bus_type: u8,
+        _pad: [u8; 3],
+        bus_major_version: u16,
+        bus_minor_version: u16,
+        srb_type: u8,
+        address_type: u8,
+        _tail: [u8; 16],
+    }
+    const IOCTL_STORAGE_QUERY_PROPERTY: u32 = 0x002D_1400;
+    const STORAGE_ADAPTER_PROPERTY: u32 = 1;
+    const PROPERTY_STANDARD_QUERY: u32 = 0;
+    const BUS_TYPE_NVME: u8 = 17;
+    let query = StoragePropertyQuery {
+        property_id: STORAGE_ADAPTER_PROPERTY,
+        query_type: PROPERTY_STANDARD_QUERY,
+        additional: [0; 4],
+    };
+    let mut desc = StorageAdapterDescriptor::default();
+    let mut returned = 0u32;
+    // SAFETY: valid input/output buffers and an open volume handle.
+    let ok = unsafe {
+        DeviceIoControl(
+            handle,
+            IOCTL_STORAGE_QUERY_PROPERTY,
+            (&raw const query).cast(),
+            size_of_val(&query) as u32,
+            (&raw mut desc).cast(),
+            size_of_val(&desc) as u32,
+            &mut returned,
+            std::ptr::null_mut(),
+        )
+    };
+    // SAFETY: closing the handle we just opened.
+    unsafe { CloseHandle(handle) };
+    ok != 0 && returned >= 25 && desc.bus_type == BUS_TYPE_NVME
+}
+
+/// Whether physical-page sections are backed by a temp file:
+/// `VICTORY_FILE_PHYSICAL=1`, or `auto` on a host with `<= 20 GiB` of RAM whose
+/// `VICTORY_FILE_PHYSICAL_DIR`/`LOCALAPPDATA` volume is an NVMe SSD. Read once,
+/// with what it decided said in the log.
+fn file_physical_enabled() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| {
+        let mode = backing_mode(std::env::var("VICTORY_FILE_PHYSICAL").ok().as_deref());
+        let dir = file_physical_dir();
+        let ram = physical_ram_bytes();
+        let on = match mode {
+            FilePhysical::Off => false,
+            FilePhysical::On => true,
+            FilePhysical::Auto => {
+                let tight = tight_ram(ram);
+                let nvme = tight && is_nvme_volume(&dir);
+                tracing::info!(
+                    tight_ram = tight,
+                    nvme,
+                    dir = %dir.display(),
+                    "VICTORY_FILE_PHYSICAL auto probe"
+                );
+                auto_enabled(ram, nvme)
+            }
+        };
+        tracing::info!(
+            mode = mode.as_str(),
+            file_backed = on,
+            dir = %dir.display(),
+            "VICTORY_FILE_PHYSICAL"
+        );
+        on
+    });
+    *ON
+}
+
+/// A section of `bytes` over a temporary file in [`file_physical_dir`], removed
+/// when the host closes it and on process exit (`FILE_FLAG_DELETE_ON_CLOSE`).
+/// Its pages are file pages: no commit charge, and no `VirtualAlloc(MEM_COMMIT)`
+/// of them ([`commit`]). `None`: the host would not make it.
+fn file_backed_section(bytes: u64) -> Option<(HANDLE, Backing)> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let dir = file_physical_dir();
+    std::fs::create_dir_all(&dir).ok()?;
+    let path = dir.join(format!(
+        "victory-physical-{}-{}.bin",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .custom_flags(0x0400_0000 /* FILE_FLAG_DELETE_ON_CLOSE */)
+        .share_mode(0x0000_0004 /* FILE_SHARE_DELETE */)
+        .open(&path)
+        .ok()?;
+    {
+        use windows_sys::Win32::System::IO::DeviceIoControl;
+        const FSCTL_SET_SPARSE: u32 = 0x0009_00C4;
+        let mut returned = 0u32;
+        // SAFETY: marks our newly created backing file sparse on NTFS, so that
+        // `set_len` of several GiB allocates no clusters until touched.
+        unsafe {
+            let _ = DeviceIoControl(
+                file.as_raw_handle() as HANDLE,
+                FSCTL_SET_SPARSE,
+                std::ptr::null(),
+                0,
+                std::ptr::null_mut(),
+                0,
+                &mut returned,
+                std::ptr::null_mut(),
+            );
+        }
+    }
+    if file.set_len(bytes).is_err() {
+        drop(file);
+        let _ = std::fs::remove_file(&path);
+        return None;
+    }
+    // SAFETY: a plain section over the file, which stays open in `backing`;
+    // its bytes are the file's, committed by the file system as written.
+    let handle = unsafe {
+        CreateFileMappingW(
+            file.as_raw_handle() as HANDLE,
+            std::ptr::null(),
+            PAGE_READWRITE,
+            (bytes >> 32) as u32,
+            bytes as u32,
+            std::ptr::null(),
+        )
+    };
+    if handle.is_null() {
+        drop(file);
+        let _ = std::fs::remove_file(&path);
+        return None;
+    }
+    Some((handle, Backing { file, path }))
+}
+
+/// The pagefile-backed section of `bytes`: its pages are committed when first
+/// mapped or written ([`commit`]): the title asks for 6.1 GiB at once, which a
+/// busy host often cannot commit (error 1450), so only what is touched is
+/// committed. `None` (with the host's last error): the host would not make one.
+fn pagefile_section(bytes: u64) -> Option<HANDLE> {
+    // SAFETY: plain section creation.
+    let handle = unsafe {
+        CreateFileMappingW(
+            INVALID_HANDLE_VALUE,
+            std::ptr::null(),
+            // Under Wine a committed section is a sparse file, free until
+            // touched, and committing a reserved one page by page costs a
+            // wineserver request each that scans every range committed so
+            // far: commit it whole there.
+            PAGE_READWRITE | if on_wine() { SEC_COMMIT } else { SEC_RESERVE },
+            (bytes >> 32) as u32,
+            bytes as u32,
+            std::ptr::null(),
+        )
+    };
+    (!handle.is_null()).then_some(handle)
+}
+
+/// A section of `bytes`: over a file if `file_backed` and the host makes one,
+/// else the pagefile-backed one ([`make_sections`]' error-1450 path, kept).
+/// The makers are arguments so the fallback can be tested.
+fn create_section(
+    bytes: u64,
+    file_backed: bool,
+    make_file: impl FnOnce(u64) -> Option<(HANDLE, Backing)>,
+    make_pagefile: impl FnOnce(u64) -> Option<HANDLE>,
+) -> Option<(HANDLE, Option<Backing>)> {
+    if file_backed {
+        if let Some((handle, backing)) = make_file(bytes) {
+            return Some((handle, Some(backing)));
+        }
+        tracing::warn!(
+            mb = bytes >> 20,
+            "VICTORY_FILE_PHYSICAL requested but a file-backed section failed; falling back to the pagefile"
+        );
+    }
+    make_pagefile(bytes).map(|handle| (handle, None))
+}
+
+/// The sections of an allocation of `size` bytes, in order: handle, pages and
+/// the file behind it (`VICTORY_FILE_PHYSICAL`; `None` for the pagefile). `None`
+/// (with the host's last error): not all of them could be made, and none is
+/// left.
+fn make_sections(size: usize) -> Option<Vec<(HANDLE, usize, Option<Backing>)>> {
     let n = size / PAGE;
-    let mut made: Vec<(HANDLE, usize)> = Vec::new();
+    let file_backed = file_physical_enabled();
+    let mut made: Vec<(HANDLE, usize, Option<Backing>)> = Vec::new();
     for pages in section_lengths(n, on_wine() || n <= ONE_SECTION, section_pages_most()) {
         let bytes = (pages * PAGE) as u64;
-        // SAFETY: plain section creation.
-        let handle = unsafe {
-            CreateFileMappingW(
-                INVALID_HANDLE_VALUE,
-                std::ptr::null(),
-                // Under Wine a committed section is a sparse file, free until
-                // touched, and committing a reserved one page by page costs a
-                // wineserver request each that scans every range committed so
-                // far: commit it whole there.
-                PAGE_READWRITE | if on_wine() { SEC_COMMIT } else { SEC_RESERVE },
-                (bytes >> 32) as u32,
-                bytes as u32,
-                std::ptr::null(),
-            )
-        };
-        if handle.is_null() {
+        let Some((handle, backing)) =
+            create_section(bytes, file_backed, file_backed_section, pagefile_section)
+        else {
             let error = std::io::Error::last_os_error();
-            for (handle, _) in made {
+            for (handle, _, _) in made {
                 // SAFETY: made above, nothing else has it.
                 unsafe { CloseHandle(handle) };
             }
             // SAFETY: a plain call; closing may have changed the last error.
             unsafe { windows_sys::Win32::Foundation::SetLastError(error.raw_os_error().unwrap_or(0) as u32) };
             return None;
-        }
-        made.push((handle, pages));
+        };
+        made.push((handle, pages, backing));
     }
     Some(made)
 }
@@ -1188,21 +1504,32 @@ pub extern "system" fn XMemAllocatePhysicalPages(
             "title pages in several sections, so that none has too many views (VICTORY_SECTION_MB)"
         );
     }
+    let file_backed = sections.iter().filter(|(_, _, backing)| backing.is_some()).count();
+    if file_backed > 0 {
+        tracing::info!(
+            mb = size / MIB,
+            sections = file_backed,
+            "title physical pages are over files, not the pagefile (VICTORY_FILE_PHYSICAL)"
+        );
+    }
     tracing::debug!(
         n,
         flags = format_args!("{flags:#x}"),
         sections = sections.len(),
+        file_backed,
         "XMemAllocatePhysicalPages"
     );
-    let sections = sections.into_iter().map(|(handle, pages)| {
-        // For the GPU side's in-place census: only a committed section can be
-        // opened as a host heap.
-        victory_gpu::title_memory_section(handle as usize, (pages * PAGE) as u64, on_wine());
+    let sections = sections.into_iter().map(|(handle, pages, backing)| {
+        // For the GPU side's in-place census: only a committed section (or one
+        // over a file, which has storage as written) can be opened as a host
+        // heap.
+        victory_gpu::title_memory_section(handle as usize, (pages * PAGE) as u64, on_wine() || backing.is_some());
         Arc::new(Section {
             handle,
             pages,
             window: std::sync::OnceLock::new(),
             committed: (0..pages.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
+            backing,
         })
     });
     let sections: Vec<Arc<Section>> = sections.collect();
@@ -1274,7 +1601,7 @@ impl View {
             return None;
         }
         let view = View { at, len };
-        if !commit(at.Value as usize, len) {
+        if !commit(at.Value as usize, len, slice.section.backing.is_some()) {
             tracing::warn!(error = %std::io::Error::last_os_error(), n, "physical pages not committed for a write");
             return None;
         }
@@ -3221,9 +3548,9 @@ fn show(base: usize, len: usize, slice: &Slice, own: bool) -> bool {
 }
 
 /// Commits the section pages a view shows (once per page, whichever view).
-fn commit(base: usize, len: usize) -> bool {
-    if on_wine() {
-        return true; // sections are committed whole there
+fn commit(base: usize, len: usize, file_backed: bool) -> bool {
+    if file_backed || on_wine() {
+        return true; // the file's pages, or sections committed whole there
     }
     // SAFETY: `[base, base + len)` is a view of a reserved section.
     if !unsafe { VirtualAlloc(base as *const c_void, len, MEM_COMMIT, PAGE_READWRITE) }.is_null() {
