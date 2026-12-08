@@ -22,6 +22,11 @@ pub mod antilag;
 mod ambient;
 #[cfg(windows)]
 mod lightprobe;
+/// Per-Present diagnostics CSVs (`VICTORY_ROUTE_GATE_FILE`,
+/// `VICTORY_FRAME_TIMES_FILE`) and the submit-path span probe
+/// (`VICTORY_SUBMIT_PROBE`), write-on-demand.
+#[cfg(windows)]
+mod diag;
 #[cfg(windows)]
 mod texlate;
 #[cfg(windows)]

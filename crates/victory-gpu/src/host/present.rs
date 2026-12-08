@@ -224,7 +224,14 @@ impl Meter {
             tracing::warn!(?status, "swap chain did not present the frame");
         }
         self.last_present = status;
-        if status != S_OK {
+        let ok = status == S_OK;
+        // Route gate CSV (`VICTORY_ROUTE_GATE_FILE`): a line a Present, taken or
+        // not, with what its frame met (write-on-demand: a switch check otherwise).
+        if crate::diag::route_gate_on() {
+            let dt_ms = std::time::Instant::now().saturating_duration_since(self.last_frame).as_secs_f32() * 1000.0;
+            crate::diag::present(crate::frame::current(), dt_ms, ok);
+        }
+        if !ok {
             return false;
         }
         self.frame_at(hwnd, now);
@@ -245,7 +252,10 @@ impl Meter {
         crate::copystat::presented();
         let dt_ms = now.saturating_duration_since(self.last_frame).as_secs_f32() * 1000.0;
         self.last_frame = now;
-        if victory_core::logging::stats_enabled() {
+        // The counters below are the frame line's; the pacing CSV
+        // (`VICTORY_FRAME_TIMES_FILE`) has them a frame at a time too, so they
+        // are taken when either asks (write-on-demand: a switch check otherwise).
+        if victory_core::logging::stats_enabled() || crate::diag::frame_times_on() {
             let cur_drawn = crate::draw::drawn();
             let cur_cpu = SUBMISSION_US[0].load(Ordering::Relaxed);
             let cur_gpu = SUBMISSION_US[1].load(Ordering::Relaxed);
@@ -258,6 +268,9 @@ impl Meter {
             self.last_sub_cpu_us = cur_cpu;
             self.last_sub_gpu_us = cur_gpu;
             self.last_pres_us = cur_pres;
+            if crate::diag::frame_times_on() {
+                crate::diag::frame_time(crate::frame::current(), dt_ms, prep_ms, gpu_wait_ms, pres_ms, d_draws);
+            }
             if self.frames > 0 && dt_ms >= 50.0 {
                 let making = crate::pipeline::making();
                 let token = crate::frame::current();
@@ -358,6 +371,9 @@ impl Meter {
                 );
             }
             super::gpu_timings::line(frames);
+            // The submit probe's spans of the last seconds, on the pacing
+            // line (`VICTORY_SUBMIT_PROBE`; nothing kept: no line).
+            crate::diag::probe_line(frames);
             if !stats {
                 let _ = (copy_ms, copy_mb, texture_ms, texture_mb, back_mb, &samples);
                 #[cfg(feature = "diagnostics")]
@@ -1380,7 +1396,12 @@ impl Host {
                 crate::antilag::before_fg_present(&p.swap_chain);
             }
             let mut showing = crate::timeline::span("the host's Present");
+            // The submit probe's `present` span (`VICTORY_SUBMIT_PROBE`; a
+            // switch check otherwise): the host's `Present`, wherever the
+            // present stage runs it.
+            let present_probe = crate::diag::probe(crate::diag::Op::Present);
             let (status, finished_at, _) = present_stage::present_now(&p.swap_chain, p.allow_tearing);
+            drop(present_probe);
             showing.next("the frame meter");
             let presented = finish_present(p, status, finished_at, generated, dlss_generated);
             showing.end();
