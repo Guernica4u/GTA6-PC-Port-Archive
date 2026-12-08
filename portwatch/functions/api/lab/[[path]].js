@@ -26,7 +26,7 @@ const ENDORSEMENTS_NEEDED = 5; // Trusted Testers count 1, Veterans and Lab Lead
 // replaces a report, such as an update to a newer version, doesn't add one, then or later). reportTry: every press of Send, a looser cap against hammering. Until 2026-11-30 the
 // 20 counted every attempt, and tester kc01 was stopped after 4 saved reports.
 const LIMITS = { report: [20, DAY], reportTry: [60, DAY], nominate: [3, DAY], endorse: [30, DAY], rig: [10, DAY], flag: [10, DAY],
-  modNominate: [3, DAY], modLike: [120, DAY], modWorks: [60, DAY] };
+  modNominate: [3, DAY], modLike: [120, DAY], modWorks: [60, DAY], modComment: [20, DAY] };
 
 // ---------- small helpers ----------
 
@@ -275,7 +275,7 @@ async function me(req, env) {
   const stats = await statsFor(env, user);
   // What they've endorsed and flagged, so the builds list shows "Take back" and "Flagged" on those.
   await Promise.all([ensureFlags(env), ensureMods(env)]);
-  const [endorsed, flagged, modEndorsed, modLiked, modWorks, modFlagged] = await env.LAB_DB.batch([
+  const [endorsed, flagged, modEndorsed, modLiked, modWorks, modFlagged, modDev] = await env.LAB_DB.batch([
     env.LAB_DB.prepare('SELECT build_id FROM endorsements WHERE user_id = ?').bind(user.id),
     env.LAB_DB.prepare('SELECT build_id FROM flags WHERE user_id = ?').bind(user.id),
     // The mods catalogue's own marks (mods/): endorsed, liked, "worked on this port" answers, flagged.
@@ -283,6 +283,7 @@ async function me(req, env) {
     env.LAB_DB.prepare('SELECT mod_id FROM mod_likes WHERE user_id = ?').bind(user.id),
     env.LAB_DB.prepare('SELECT mod_id, build_id, works FROM mod_works WHERE user_id = ?').bind(user.id),
     env.LAB_DB.prepare('SELECT mod_id FROM mod_flags WHERE user_id = ?').bind(user.id),
+    env.LAB_DB.prepare('SELECT mod_id, comment FROM mod_devs WHERE user_id = ?').bind(user.id),
   ]);
   const ids = (r) => (r.results || []).map((x) => x.mod_id);
   return json({
@@ -290,7 +291,8 @@ async function me(req, env) {
     banned: await banReason(env, user.id), // null, or the reason ('' if none): the page says they can't send
     endorsed: (endorsed.results || []).map((r) => r.build_id), flagged: (flagged.results || []).map((r) => r.build_id),
     mods: { endorsed: ids(modEndorsed), liked: ids(modLiked), flagged: ids(modFlagged),
-      works: (modWorks.results || []).map((w) => ({ mod: w.mod_id, build: w.build_id, works: Boolean(w.works) })) },
+      works: (modWorks.results || []).map((w) => ({ mod: w.mod_id, build: w.build_id, works: Boolean(w.works) })),
+      dev: (modDev.results || []).map((d) => ({ mod: d.mod_id, comment: d.comment || '' })) },
     user: { id: user.id, name: user.name, points: user.points, level: LEVELS[user.level], joinedAt: user.joined_at },
     next: nextLevelGap(stats, user.level), stats,
     rigs: rigs.results || [], reports: reports.results || [], rule: SETTINGS_RULE,
@@ -696,6 +698,10 @@ function ensureMods(env) {
     // so answering again never pays twice.
     env.LAB_DB.prepare(`CREATE TABLE IF NOT EXISTS mod_points (mod_id TEXT NOT NULL, user_id TEXT NOT NULL, build_id TEXT NOT NULL,
       points INTEGER NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (mod_id, user_id, build_id))`),
+    // A mod's own developers, linked by staff (!moddev) after a Mod Dev claim, with their Fluxer name and avatar as
+    // of the last link or comment, and one comment each that shows on the mod's open card (owner's ask, 2026-12-08).
+    env.LAB_DB.prepare(`CREATE TABLE IF NOT EXISTS mod_devs (mod_id TEXT NOT NULL, user_id TEXT NOT NULL, name TEXT, avatar TEXT,
+      color INTEGER, comment TEXT, comment_at INTEGER, at INTEGER NOT NULL, PRIMARY KEY (mod_id, user_id))`),
   ]).catch((e) => { modsReady = null; throw e; });
   return modsReady;
 }
@@ -706,7 +712,7 @@ const MOD_ENDORSE_POINTS = `SELECT COALESCE(SUM(CASE WHEN u.level >= 3 THEN 2 EL
 // answers on builds open for testing count, and untrusted testers count for nothing. Cached for a minute.
 async function modsList(req, env) {
   await ensureMods(env);
-  const [mods, works, testers, claims, also] = await env.LAB_DB.batch([
+  const [mods, works, testers, claims, also, devs] = await env.LAB_DB.batch([
     env.LAB_DB.prepare(`SELECT m.id, m.name, m.repo, m.category, m.licence, m.status, m.created_at, m.listed_at,
         (SELECT COUNT(*) FROM mod_likes l JOIN users u ON u.id = l.user_id WHERE l.mod_id = m.id AND u.untrusted = 0) AS likes,
         (SELECT COALESCE(SUM(CASE WHEN u.level >= 3 THEN 2 ELSE 1 END), 0) FROM mod_endorsements e JOIN users u ON u.id = e.user_id WHERE e.mod_id = m.id AND u.untrusted = 0) AS endorse_points
@@ -721,7 +727,10 @@ async function modsList(req, env) {
     env.LAB_DB.prepare(`SELECT c.mod_id, c.build_id, b.name AS build_name FROM mod_claims c JOIN builds b ON b.id = c.build_id
       WHERE b.status = 'testing'`),
     env.LAB_DB.prepare('SELECT mod_id, category FROM mod_also'),
+    env.LAB_DB.prepare('SELECT mod_id, name, avatar, color, comment, comment_at FROM mod_devs ORDER BY at'),
   ]);
+  const devsBy = {};
+  for (const d of devs.results || []) (devsBy[d.mod_id] ||= []).push({ name: d.name || 'Developer', avatar: d.avatar || null, color: d.color ?? null, comment: d.comment || null, commentAt: d.comment_at || null });
   const alsoBy = {};
   for (const a of also.results || []) (alsoBy[a.mod_id] ||= []).push(a.category);
   const byMod = {};
@@ -734,7 +743,7 @@ async function modsList(req, env) {
   return json({
     mods: (mods.results || []).map((m) => ({
       id: m.id, name: m.name, repo: m.repo, category: m.category, also: (alsoBy[m.id] || []).filter((k) => k !== m.category), licence: m.licence, status: m.status,
-      createdAt: m.created_at, listedAt: m.listed_at, likes: m.likes, endorsePoints: m.endorse_points, works: byMod[m.id] || [],
+      createdAt: m.created_at, listedAt: m.listed_at, likes: m.likes, endorsePoints: m.endorse_points, works: byMod[m.id] || [], devs: devsBy[m.id] || [],
     })),
     endorsementsNeeded: ENDORSEMENTS_NEEDED,
     testers: testers.results?.[0]?.n || 0,
@@ -877,6 +886,42 @@ async function modFlag(req, env, user, ctx) {
     + ` Nothing changed on the site: \`!mod ${mod.id} hold\` or \`!mod ${mod.id} reject\` if staff agree.`;
   ctx.waitUntil(fluxer(env, `/channels/${STAFF_CHANNEL(env)}/messages`, { method: 'POST', body: JSON.stringify({ content: text.slice(0, 1900), allowed_mentions: { parse: [] } }) }).catch(() => {}));
   return json({ ok: true });
+}
+
+// ---------- a mod developer's own comment (mods/, the open card) ----------
+// Owner's ask, 2026-12-08: a mod's developer can write a comment (what it does, what changed, what's next) that
+// shows with their Fluxer name and avatar when someone opens the mod's card. Only developers staff linked to the
+// mod (!moddev, after a Mod Dev claim) can write one. Plain text only: no links and no files, so the catalogue
+// never points at a download (owner: make it clear to every mod dev that links and files aren't allowed).
+const MOD_COMMENT_MAX = 600;
+// Anything that reads as a web address: a scheme, www., a word.tld, or a markdown link (a file name like ScriptHookVI.asi is fine).
+const LINKISH = /(?:[a-z][a-z0-9+.-]*:\/\/|\bwww\.|\b[a-z0-9-]{2,}(?:\.[a-z0-9-]{2,})*\.(?:com|net|org|io|gg|xyz|app|dev|me|co|cc|to|st|ru|su|link|ly|zip|site|online|shop|store|info|biz|tk|top|lol|pw|fun|cloud|host|download|file|files|mega|nz|uk|de|fr|cn|tv|be|fm|sh|so|ai)\b|\[[^\]]*\]\([^)]*\))/i;
+// The developer's Fluxer name and avatar, read again whenever they're linked or comment (best effort).
+async function fluxerProfile(env, uid) {
+  const r = await fluxer(env, `/users/${uid}`).catch(() => null);
+  if (!r?.ok || !r.body) return null;
+  const hash = r.body.avatar && /^[a-z0-9_]{1,64}$/i.test(r.body.avatar) ? r.body.avatar : null;
+  return {
+    name: String(r.body.global_name || r.body.username || '').slice(0, 40) || null,
+    avatar: hash ? `https://fluxerusercontent.com/avatars/${uid}/${hash}.webp?size=96` : null,
+    color: Number.isInteger(r.body.avatar_color) ? r.body.avatar_color : null,
+  };
+}
+async function modComment(req, env, user) {
+  await ensureMods(env);
+  const b = await req.json().catch(() => ({}));
+  const dev = await env.LAB_DB.prepare('SELECT d.mod_id FROM mod_devs d JOIN mods m ON m.id = d.mod_id WHERE d.mod_id = ? AND d.user_id = ?').bind(String(b.mod || ''), user.id).first();
+  if (!dev) return fail(403, 'Only the mod\'s own developers can write here. Claim the Mod Dev role on Fluxer (!claim mod-dev) and staff link you to your mod.');
+  const text = String(b.text ?? '').replace(/\r\n?/g, '\n').replace(/[\u0000-\u0009\u000b-\u001f\u007f​-‏‪-‮⁠-⁤﻿]/g, '').replace(/\n{3,}/g, '\n\n').trim();
+  if (text.length > MOD_COMMENT_MAX) return fail(400, `Keep it under ${MOD_COMMENT_MAX} characters.`);
+  if (LINKISH.test(text)) return fail(400, 'No links or files here, not even to your own repo: the Source button already links to it. Take the link out and send again.');
+  if (await limited(env, 'modComment', user.id)) return fail(429, 'That\'s a lot of edits for one day. Try again tomorrow.');
+  const p = await fluxerProfile(env, user.id);
+  const now = Date.now();
+  await env.LAB_DB.prepare(`UPDATE mod_devs SET comment = ?, comment_at = ?, name = COALESCE(?, name, ?),
+      avatar = CASE WHEN ? = 1 THEN ? ELSE avatar END, color = CASE WHEN ? = 1 THEN ? ELSE color END WHERE mod_id = ? AND user_id = ?`)
+    .bind(text || null, text ? now : null, p?.name || null, user.name, p ? 1 : 0, p?.avatar || null, p ? 1 : 0, p?.color ?? null, dev.mod_id, user.id).run();
+  return json({ ok: true, comment: text || null, commentAt: text ? now : null });
 }
 
 // Top testers by points, for the bot's leaderboard in #results (owner's ask, 2026-11-30). Admin only, so the
@@ -1204,6 +1249,8 @@ async function adminExport(req, env) {
 const PROXY_OK = [
   ['GET', /^\/gateway\/bot$/], ['GET', /^\/channels\/\d+\/messages\/\d+$/], ['POST', /^\/channels\/\d+\/messages$/],
   ['DELETE', /^\/channels\/\d+\/messages\/\d+$/], ['PUT', /^\/channels\/\d+\/messages\/\d+\/reactions\/[^/]+\/@me$/],
+  // Automod: wiping a spam bot's messages a channel at a time.
+  ['POST', /^\/channels\/\d+\/messages\/bulk-delete$/],
   ['POST', /^\/users\/@me\/channels$/], ['GET', /^\/guilds\/\d+\/members\/\d+$/], ['PATCH', /^\/guilds\/\d+\/members\/\d+$/],
   // The leaderboard in #results: find the channel and the bot's own last board, then edit or repost it. Roles: to find the helpers'.
   ['GET', /^\/users\/@me$/], ['GET', /^\/guilds\/\d+\/channels$/], ['GET', /^\/guilds\/\d+\/roles$/], ['GET', /^\/channels\/\d+\/messages\?limit=\d+$/], ['PATCH', /^\/channels\/\d+\/messages\/\d+$/],
@@ -1337,6 +1384,31 @@ async function adminAction(req, env) {
     ]);
     return json({ ok: true, id: mod.id, builds: known });
   }
+  // A mod's developer: { id, user, remove?: true, clear?: true }. Links them (their comment box appears on the
+  // mod's open card); remove unlinks them and drops their comment; clear only empties the comment.
+  if (b.action === 'mod-dev') {
+    await ensureMods(env);
+    const mod = await env.LAB_DB.prepare('SELECT id, name FROM mods WHERE id = ?').bind(String(b.id || '')).first();
+    if (!mod) return fail(404, 'No mod with that id.');
+    const uid = String(b.user || '').replace(/\D/g, '');
+    if (!/^\d{5,30}$/.test(uid)) return fail(400, 'user must be a Fluxer user id');
+    if (b.remove) {
+      const r = await env.LAB_DB.prepare('DELETE FROM mod_devs WHERE mod_id = ? AND user_id = ?').bind(mod.id, uid).run();
+      if (!r.meta?.changes) return fail(404, 'They aren\'t linked to that mod.');
+      return json({ ok: true, id: mod.id, removed: true });
+    }
+    if (b.clear) {
+      const r = await env.LAB_DB.prepare('UPDATE mod_devs SET comment = NULL, comment_at = NULL WHERE mod_id = ? AND user_id = ?').bind(mod.id, uid).run();
+      if (!r.meta?.changes) return fail(404, 'They aren\'t linked to that mod.');
+      return json({ ok: true, id: mod.id, cleared: true });
+    }
+    const p = await fluxerProfile(env, uid);
+    const known = await env.LAB_DB.prepare('SELECT name FROM users WHERE id = ?').bind(uid).first();
+    await env.LAB_DB.prepare(`INSERT INTO mod_devs (mod_id, user_id, name, avatar, color, at) VALUES (?, ?, ?, ?, ?, ?)
+      ON CONFLICT(mod_id, user_id) DO UPDATE SET name = COALESCE(excluded.name, mod_devs.name), avatar = excluded.avatar, color = excluded.color`)
+      .bind(mod.id, uid, p?.name || known?.name || null, p?.avatar || null, p?.color ?? null, now).run();
+    return json({ ok: true, id: mod.id, name: mod.name, dev: p?.name || known?.name || uid, signedIn: Boolean(known) });
+  }
   if (b.action === 'mod') {
     await ensureMods(env);
     const mod = await env.LAB_DB.prepare('SELECT * FROM mods WHERE id = ?').bind(String(b.id || '')).first();
@@ -1444,9 +1516,10 @@ async function adminAction(req, env) {
     ]);
     return json({ ok: true, report: r.id, from: r.build_id, to: to.id });
   }
-  // The bot's warnings: { action: warn, user, reason, by } → { count } in the last WARN_DAYS days;
-  // warnings → the list; clearwarns → removes them all.
-  if (b.action === 'warn' || b.action === 'warnings' || b.action === 'clearwarns') {
+  // The bot's warnings: { action: warn, user, reason, by } → { count } in the last WARN_DAYS days and the new warning's
+  // id; warnings → the list; clearwarns → removes them all; unwarn { id, user } → removes that one (an automod case
+  // undone by staff or overturned on appeal).
+  if (b.action === 'warn' || b.action === 'warnings' || b.action === 'clearwarns' || b.action === 'unwarn') {
     const uid = String(b.user || '').replace(/\D/g, '');
     if (!uid) return fail(400, 'Say who: a user id or mention.');
     await ensureWarnings(env);
@@ -1455,11 +1528,17 @@ async function adminAction(req, env) {
       const r = await env.LAB_DB.prepare('DELETE FROM warnings WHERE user_id = ?').bind(uid).run();
       return json({ ok: true, removed: r.meta?.changes || 0 });
     }
+    let id = null;
+    if (b.action === 'unwarn') {
+      const r = await env.LAB_DB.prepare('DELETE FROM warnings WHERE id = ? AND user_id = ?').bind(Number(b.id) || 0, uid).run();
+      if (!r.meta?.changes) return fail(404, 'No such warning.');
+    }
     if (b.action === 'warn') {
-      await env.LAB_DB.prepare('INSERT INTO warnings (user_id, reason, by, at) VALUES (?, ?, ?, ?)').bind(uid, String(b.reason || 'No reason given').slice(0, 300), String(b.by || 'automod').slice(0, 40), now).run();
+      const r = await env.LAB_DB.prepare('INSERT INTO warnings (user_id, reason, by, at) VALUES (?, ?, ?, ?)').bind(uid, String(b.reason || 'No reason given').slice(0, 300), String(b.by || 'automod').slice(0, 40), now).run();
+      id = r.meta?.last_row_id ?? null;
     }
     const list = await env.LAB_DB.prepare('SELECT reason, by, at FROM warnings WHERE user_id = ? AND at >= ? ORDER BY at DESC LIMIT 50').bind(uid, since).all();
-    return json({ ok: true, count: (list.results || []).length, days: WARN_DAYS, warnings: list.results || [] });
+    return json({ ok: true, id, count: (list.results || []).length, days: WARN_DAYS, warnings: list.results || [] });
   }
   // Banned words: { action: bannedwords } → the list; { action: banword, word, warn, by } adds or updates one;
   // { action: unbanword, word } removes it. Every answer carries the whole list, so the bot can use it at once.
@@ -1627,6 +1706,7 @@ export async function onRequest(context) {
       if (path === 'mod-like') return modLike(req, env, user);
       if (path === 'mod-works') return modWorks(req, env, user);
       if (path === 'mod-flag') return modFlag(req, env, user, context);
+      if (path === 'mod-comment') return modComment(req, env, user);
     }
     return fail(404, 'Not found');
   } catch (err) {

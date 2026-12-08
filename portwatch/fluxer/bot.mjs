@@ -1,5 +1,6 @@
-// PortWatch Lab bot for Fluxer. One file, no packages: needs Node 22 or later (built-in WebSocket and fetch).
-//   FLUXER_BOT_TOKEN=… FLUXER_GUILD_ID=… LAB_ADMIN_TOKEN=… node fluxer/bot.mjs
+// PortWatch Lab bot for Fluxer. Needs Node 22 or later (built-in WebSocket and fetch) and one package, Anthropic's SDK,
+// for the AI automod in automod.mjs (npm install in this folder; Railway does it on deploy).
+//   FLUXER_BOT_TOKEN=… FLUXER_GUILD_ID=… LAB_ADMIN_TOKEN=… ANTHROPIC_API_KEY=… node fluxer/bot.mjs
 // It must run all the time, so it lives on a small always-on machine (see LAB.md), not on the owner's PC.
 //
 // What it does:
@@ -14,12 +15,15 @@
 //    Trusted Testers and up: below that they're removed with an explanation but no warning.
 //    Helpers (any role with "helper" in its name) are never warned or muted by automod, and banned words and
 //    the request check don't apply to them; download links and files are still removed.
+//  - Then automod.mjs: spam and raid checks, and an AI (Claude Haiku 5.5) that reads every other message in context
+//    and enforces the server's rules in any language, including whatever staff post in #rules and #automod-notes.
+//    Every removal is a case in #mod-log that staff undo with a ↩️ reaction; members can !appeal a warning.
 //  - Every two minutes, asks the Lab API to send queued role changes (levels → roles).
 //  - Banned words staff add with !banword (removed + a warning) or !censor (removed only), !unbanword and
 //    !bannedwords: kept in the Lab database, read every 2 minutes.
 //  - Developer role claims: !claim lead-dev|mod-dev posts a ticket for staff, who !approve or !deny it.
 //  - Staff commands: !open, !hold, !reject, !retire, !mod, !modcat, !untrust, !trust, !grant, !verify, !warn, !warnings,
-//    !clearwarns, !mute, !unmute, !banword, !censor, !unbanword, !bannedwords, !claims, !approve, !deny, !revoke.
+//    !clearwarns, !mute, !unmute, !banword, !censor, !unbanword, !bannedwords, !claims, !approve, !deny, !revoke, !moddev.
 //
 // Optional settings: FLUXER_API (default https://fluxer.com/api/v1, the "api_public" address in
 // https://fluxer.com/.well-known/fluxer), LAB_API (default
@@ -28,11 +32,14 @@
 // TRUSTED_ROLE_ID, LAB_EVIDENCE_CHANNEL, LAB_MODLOG_CHANNEL, LAB_LEADERBOARD_CHANNEL
 // (default: the channel named "results"), LAB_CLAIMS_CHANNEL (default: "role-claims"), LEAD_DEV_ROLE_ID,
 // MOD_DEV_ROLE_ID (default: the roles named "Lead Dev" and "Mod Dev"), LAB_BOTCMD_CHANNEL
-// (commands are answered only there and in DMs, staff excepted, so busy chat channels stay readable).
+// (commands are answered only there and in DMs, staff excepted, so busy chat channels stay readable), and the
+// automod's (see automod.mjs): ANTHROPIC_API_KEY, AUTOMOD_DAILY_USD, LAB_RULES_CHANNEL, LAB_AUTOMOD_NOTES_CHANNEL.
 //
 // Fluxer's gateway is documented as Discord-like (docs.fluxer.com/gateway). The op codes below are
 // Discord's (0 dispatch, 1 heartbeat, 2 identify, 6 resume, 7 reconnect, 9 invalid session, 10 hello,
 // 11 ack); check them against the docs on first run, it logs every op it doesn't know.
+
+import { createAutomod } from './automod.mjs';
 
 const env = process.env;
 const API = (env.FLUXER_API || 'https://fluxer.com/api/v1').replace(/\/$/, '');
@@ -58,6 +65,7 @@ const HELP = [
   'Commands work in #bot-commands and in DMs with the bot.',
   'Never post or ask for download links, game files or executables: they\'re deleted and count as a warning (every third warning mutes you). Copies of builds are a common way to spread malware.',
   'Links unlock at Trusted Tester.',
+  'Got a warning you think was a mistake? DM the bot `!appeal <case> <what you meant>` within 48 hours.',
 ].join('\n');
 // Most testers have 1440p or 1080p screens (#evidence, 2026-11-30: ~90% of screenshots), which can't output
 // 4K without driver supersampling. The same steps are on the Lab's report form under "No 4K screen?".
@@ -233,29 +241,30 @@ async function loadHelpers() {
 
 // What's wrong with a message, or null. `warn` marks the ones that count as a warning: everything except
 // a plain link from someone below Trusted Tester, which is removed with an explanation but no warning,
-// since new testers can't know the rule yet.
+// since new testers can't know the rule yet. `label` names the rule in #mod-log; `appeal: false` marks the
+// rules a link or file plainly breaks, where an appeal has nothing to weigh.
 function verdict(msg, member) {
   const roles = new Set(member?.roles || []);
   if ([...roles].some((r) => STAFF.has(r))) return null;
   const trusted = env.TRUSTED_ROLE_ID ? roles.has(env.TRUSTED_ROLE_ID) : false;
   const helper = [...roles].some((r) => helperRoles.has(r));
   const text = msg.content || '';
-  const bad = (reason) => ({ reason, warn: !helper });
-  for (const a of msg.attachments || []) if (BAD_FILES.test(a.filename || '')) return bad('Executables, archives and torrent files can\'t be posted here.');
+  const bad = (label, reason) => ({ label, reason, warn: !helper, appeal: false });
+  for (const a of msg.attachments || []) if (BAD_FILES.test(a.filename || '')) return bad('executable or archive', 'Executables, archives and torrent files can\'t be posted here.');
   // Blocked hosts are looked for anywhere in the text, so "mega.nz/…" without https:// is caught too.
-  if (/magnet:\?/i.test(text)) return bad('Magnet links aren\'t allowed.');
-  if (TORRENTS.test(text)) return bad('Torrents and repack sites aren\'t allowed.');
-  if (FILE_HOSTS.test(text)) return bad('Download and file-host links aren\'t allowed: builds are never shared here.');
-  if (INVITES.test(text.replace(/fluxer\.(app|com)\/channels\/\S+/gi, ''))) return bad('Invites to other servers aren\'t allowed.');
-  if (SHORTENERS.test(text)) return bad('Link shorteners aren\'t allowed: post the real link.');
+  if (/magnet:\?/i.test(text)) return bad('magnet link', 'Magnet links aren\'t allowed.');
+  if (TORRENTS.test(text)) return bad('torrent site', 'Torrents and repack sites aren\'t allowed.');
+  if (FILE_HOSTS.test(text)) return bad('file host', 'Download and file-host links aren\'t allowed: builds are never shared here.');
+  if (INVITES.test(text.replace(/fluxer\.(app|com)\/channels\/\S+/gi, ''))) return bad('invite', 'Invites to other servers aren\'t allowed.');
+  if (SHORTENERS.test(text)) return bad('link shortener', 'Link shorteners aren\'t allowed: post the real link.');
   const censored = CENSORED.find((c) => c.re.test(text));
-  if (censored) return { reason: 'That name isn\'t allowed in this server.', warn: censored.warn && !helper };
+  if (censored) return { label: 'censored name', reason: 'That name isn\'t allowed in this server.', warn: censored.warn && !helper };
   const word = helper ? null : bannedHit(text);
-  if (word) return { reason: 'That word isn\'t allowed in this server.', warn: word.warn, detail: `banned word \`${word.word}\`` };
-  if (!helper && REQUESTS.some((re) => re.test(text))) return bad('Asking for builds, executables or game files isn\'t allowed. PortWatch never shares them, and copies are a common way to spread malware: build it yourself from the original GitHub repository.');
+  if (word) return { label: 'banned word', reason: 'That word isn\'t allowed in this server.', warn: word.warn, detail: `banned word \`${word.word}\`` };
+  if (!helper && REQUESTS.some((re) => re.test(text))) return { label: 'request for files', reason: 'Asking for builds, executables or game files isn\'t allowed. PortWatch never shares them, and copies are a common way to spread malware: build it yourself from the original GitHub repository.', warn: true };
   const claimHere = /^!claim\b/i.test(text.trim()) && (!env.LAB_BOTCMD_CHANNEL || msg.channel_id === env.LAB_BOTCMD_CHANNEL);
   if (!trusted && !claimHere && (text.match(URLS) || []).some((l) => !OWN_LINKS.test(l))) {
-    return { reason: 'Links unlock at Trusted Tester (test 3 builds and earn 50 points; screenshots and logs earn extra). Until then, links to PortWatch and to messages in this server are fine.', warn: false };
+    return { label: 'link below Trusted Tester', reason: 'Links unlock at Trusted Tester (test 3 builds and earn 50 points; screenshots and logs earn extra). Until then, links to PortWatch and to messages in this server are fine.', warn: false };
   }
   return null;
 }
@@ -268,36 +277,27 @@ async function mute(uid, ms, reason) {
     ? { communication_disabled_until: new Date(Date.now() + ms).toISOString(), timeout_reason: String(reason || 'Muted by staff').slice(0, 500) }
     : { communication_disabled_until: null }) });
 }
+// Returns { count, muted (label or null), mutedMs, id }: id is the warning's row in the Lab database, so the automod
+// can take back exactly this warning when a case is undone or an appeal is accepted.
 async function warn(uid, reason, by = 'automod') {
-  let count;
-  try { count = (await lab('/admin/action', { method: 'POST', body: JSON.stringify({ action: 'warn', user: uid, reason, by }) })).count; } catch (e) {
+  let count, id = null;
+  try { ({ count, id = null } = await lab('/admin/action', { method: 'POST', body: JSON.stringify({ action: 'warn', user: uid, reason, by }) })); } catch (e) {
     log('warning not saved', e.message);
     const recent = (strikes.get(uid) || []).filter((t) => Date.now() - t < 30 * 864e5).concat(Date.now());
     strikes.set(uid, recent);
     count = recent.length;
   }
-  let muted = null;
+  let muted = null, mutedMs = 0;
   if (count % 3 === 0) {
     const [, ms, label] = MUTES.find(([n]) => count >= n);
-    try { await mute(uid, ms, `Warning ${count}: ${reason}`); muted = label; } catch (e) { log('mute failed', e.message); }
+    try { await mute(uid, ms, `Warning ${count}: ${reason}`); muted = label; mutedMs = ms; } catch (e) { log('mute failed', e.message); }
   }
-  return { count, muted };
+  return { count, muted, mutedMs, id };
 }
+const unwarn = (id, uid) => lab('/admin/action', { method: 'POST', body: JSON.stringify({ action: 'unwarn', id, user: uid }) });
 const warnText = ({ count, muted }) => (muted
   ? ` That's warning ${count} in 30 days, so you're muted for ${muted}.`
   : ` That's warning ${count} in 30 days. Every third warning mutes you: an hour, then 24 hours, then a week.`);
-
-const removed = new Set(); // message ids already removed, so an edit event for one isn't punished twice
-async function enforce(msg, { reason, warn: counts, detail }) {
-  if (removed.has(msg.id)) return;
-  removed.add(msg.id);
-  if (removed.size > 2000) removed.clear();
-  await rest(`/channels/${msg.channel_id}/messages/${msg.id}`, { method: 'DELETE' }).catch((e) => log('delete failed', e.message));
-  const uid = msg.author.id;
-  const w = counts ? await warn(uid, reason) : null;
-  await dm(uid, `Your message in the PortWatch Lab was removed. ${reason}${w ? warnText(w) : ''}`);
-  if (env.LAB_MODLOG_CHANNEL) await send(env.LAB_MODLOG_CHANNEL, `🧹 Removed a message from <@${uid}> in <#${msg.channel_id}>: ${reason}${detail ? ` (${detail})` : ''}${w ? ` (warning ${w.count}${w.muted ? `, muted ${w.muted}` : ''})` : ' (no warning)'}`);
-}
 
 // ---------- developer role claims ----------
 // Owner's ask, 2026-12-08: people who make a build or mod can claim the Lead Dev or Mod Dev role with a ticket
@@ -426,7 +426,7 @@ async function decide(msg, args, reply, approve) {
     ? `Your **${R.label}** claim in the PortWatch Lab was approved: the role is yours.${note ? ` Note from staff: ${note}` : ''}`
     : `Your **${R.label}** claim in the PortWatch Lab wasn't approved${note ? `: ${note}` : '.'} You can send a new claim with more evidence: \`!claim ${key} …\``);
   if (env.LAB_MODLOG_CHANNEL && env.LAB_MODLOG_CHANNEL !== channel) await send(env.LAB_MODLOG_CHANNEL, `${approve ? '✅' : '❌'} <@${msg.author.id}> ${approve ? 'approved' : 'denied'} <@${uid}>'s ${R.label} claim${note ? `: ${note}` : ''}`);
-  return reply(`${approve ? 'Approved' : 'Denied'}: <@${uid}>, ${R.label}. They've been told by DM.`);
+  return reply(`${approve ? 'Approved' : 'Denied'}: <@${uid}>, ${R.label}. They've been told by DM.${approve && key === 'mod-dev' ? ` Link them to their mod so they can comment on its card: \`!moddev <mod id> <@${uid}>\`` : ''}`);
 }
 
 async function listClaims(reply) {
@@ -456,6 +456,8 @@ async function command(msg, member) {
   const [cmd, ...args] = msg.content.trim().split(/\s+/);
   const reply = (text) => send(msg.channel_id, text);
   const staff = (member?.roles || []).some((r) => STAFF.has(r));
+  // !appeal for everyone; !automod, !undo and !case for staff.
+  if (await automod.command(msg, member, cmd.toLowerCase(), args, reply, sendEmbed)) return;
   switch (cmd.toLowerCase()) {
     case '!help': return reply(HELP);
     case '!rule': case '!rules': return reply(RULE);
@@ -506,6 +508,20 @@ async function command(msg, member) {
       if (!args[0] || !args[1]) return reply('Usage: `!modcat <id> <main category> [extra categories…]` from launchers, menus, multiplayer, hooks, graphics, fixes, other');
       const [main, ...extra] = args.slice(1).map((a) => a.toLowerCase());
       return act({ action: 'mod', id: args[0], category: main, also: extra }, `Mod \`${args[0]}\` is in ${[main, ...extra].join(' + ')}.`);
+    }
+    // !moddev <mod id> <@user> [remove|clear]: links a Mod Dev to their mod, so a comment box shows for them on the
+    // mod's open card at /mods/ (plain text, no links); remove unlinks them, clear empties their comment.
+    case '!moddev': {
+      const uid = user(args[1]);
+      const how = (args[2] || '').toLowerCase();
+      if (!args[0] || !uid || (how && !['remove', 'clear'].includes(how))) return reply('Usage: `!moddev <mod id> <@user> [remove|clear]` (the mod id is the end of its link, portwatch-vi.xyz/mods/#id)');
+      if (how) return act({ action: 'mod-dev', id: args[0], user: uid, [how]: true }, how === 'remove' ? `<@${uid}> is no longer linked to \`${args[0]}\`; their comment is gone.` : `<@${uid}>'s comment on \`${args[0]}\` is cleared.`);
+      return lab('/admin/action', { method: 'POST', body: JSON.stringify({ action: 'mod-dev', id: args[0], user: uid }) })
+        .then(async (r) => {
+          await dm(uid, `You're now linked to **${r.name}** in the PortWatch mods catalogue. Open its card at ${SITE}/mods/#${r.id} (sign in with Fluxer) to write a comment players see with your name and avatar. Plain text only: links and files aren't allowed there, not even to your own repo.`).catch(() => {});
+          return reply(`<@${uid}> is linked to **${r.name}** and was told by DM.${r.signedIn ? '' : ' They have not signed in to the Lab yet: the comment box appears once they do.'}`);
+        })
+        .catch((e) => reply(`Failed: ${e.message}`));
     }
     case '!untrust': return act({ action: 'untrust', user: user(args[0]) }, 'Done. Their reports now count for nothing, and they keep at most the Tester role. They aren\'t told.');
     case '!trust': return act({ action: 'trust', user: user(args[0]) }, 'Done.');
@@ -581,8 +597,7 @@ async function command(msg, member) {
       try { await mute(uid, null); } catch (e) { return reply(`Failed: ${e.message}`); }
       return reply('Unmuted.');
     }
-    case '!staffhelp': return reply('`!open <id> <owner/repo or -> <name>` · `!hold <id>` · `!reject <id>` · `!retire <id>` · `!mod <id> <list|hold|reject|wait>` · `!modcat <id> <category> [more…]` · `!untrust <@user>` · `!trust <@user>` · `!grant <@user> <tester|trusted|veteran|lead|none>` · `!verify <reportId>` · `!delreport <reportId>`\nModeration: `!labban <@user> [reason]` · `!labunban <@user>` (the Lab site; a Fluxer ban also bans there) · `!warn <@user> <reason>` · `!warnings <@user>` · `!clearwarns <@user>` · `!mute <@user> [hours] [reason]` · `!unmute <@user>`\nBanned words: `!banword <word>` (removed + a warning) · `!censor <word>` (removed, no warning) · `!unbanword <word>` · `!bannedwords` (sent by DM). Whole words only; `word*` or `*word` also catches longer words. Every third warning in 30 days mutes automatically: 1 h, then 24 h, then a week.\nDeveloper roles: `!claims` (open tickets) · `!approve <@user> [lead-dev|mod-dev] [note]` · `!deny <@user> [lead-dev|mod-dev] <reason>` · `!revoke <@user> <lead-dev|mod-dev> [reason]`');
-
+    case '!staffhelp': return reply('`!open <id> <owner/repo or -> <name>` · `!hold <id>` · `!reject <id>` · `!retire <id>` · `!mod <id> <list|hold|reject|wait>` · `!moddev <mod id> <@user> [remove|clear]` · `!modcat <id> <category> [more…]` · `!untrust <@user>` · `!trust <@user>` · `!grant <@user> <tester|trusted|veteran|lead|none>` · `!verify <reportId>` · `!delreport <reportId>`\nModeration: `!labban <@user> [reason]` · `!labunban <@user>` (the Lab site; a Fluxer ban also bans there) · `!warn <@user> <reason>` · `!warnings <@user>` · `!clearwarns <@user>` · `!mute <@user> [hours] [reason]` · `!unmute <@user>`\nBanned words: `!banword <word>` (removed + a warning) · `!censor <word>` (removed, no warning) · `!unbanword <word>` · `!bannedwords` (sent by DM). Whole words only; `word*` or `*word` also catches longer words. Every third warning in 30 days mutes automatically: 1 h, then 24 h, then a week.\nDeveloper roles: `!claims` (open tickets) · `!approve <@user> [lead-dev|mod-dev] [note]` · `!deny <@user> [lead-dev|mod-dev] <reason>` · `!revoke <@user> <lead-dev|mod-dev> [reason]`\nAutomod: `!automod` (what it did today and what it costs) · `!automod test <message>` (what the AI would do with it) · `!automod reload` (re-read #rules and #automod-notes now; edits there apply by themselves within seconds) · `!automod pause` / `resume` (the AI only) · `!case <id>` · `!undo <id>`, or react ↩️ on the case in #mod-log. Write extra guidance for the AI in #automod-notes, e.g. "Asking when a build will be playable is fine."');
   }
 }
 
@@ -598,21 +613,37 @@ async function memberOf(msg) {
   return m;
 }
 
+const hasRole = (member, set) => (member?.roles || []).some((r) => set.has(r));
+const automod = createAutomod({
+  env, guildId: GUILD, rest, lab, log, dm, warn, unwarn, mute, warnText,
+  isStaff: (m) => hasRole(m, STAFF),
+  isHelper: (m) => hasRole(m, helperRoles),
+  isTrusted: (m) => Boolean(env.TRUSTED_ROLE_ID) && (m?.roles || []).includes(env.TRUSTED_ROLE_ID),
+  isTester: (m) => Boolean(env.TESTER_ROLE_ID) && (m?.roles || []).includes(env.TESTER_ROLE_ID),
+  member: (uid) => memberOf({ author: { id: uid } }),
+  staffRoles: [...STAFF],
+});
+
+// In the server, in order: spam behaviour (it sees every message, so copies are counted even when a hard rule takes
+// one), the hard rules, #evidence's screenshot check, commands, and last the AI, which reads whatever is left.
 async function onMessage(msg) {
   if (!msg.author || msg.author.bot || msg.webhook_id) return;
   const inGuild = msg.guild_id === GUILD;
   const member = inGuild ? await memberOf(msg) : null;
   if (inGuild && !member) return; // couldn't tell who this is: leave the message alone
   if (inGuild) {
+    automod.observe(msg, member);
     const why = verdict(msg, member);
-    if (why) return enforce(msg, why);
+    if (await automod.onBehaviour(msg, member, { ruleHit: Boolean(why) })) return;
+    if (why) return automod.enforceRule(msg, member, why);
     if (env.LAB_EVIDENCE_CHANNEL && msg.channel_id === env.LAB_EVIDENCE_CHANNEL && !(member?.roles || []).some((r) => STAFF.has(r))) {
       const img = (msg.attachments || []).find((a) => /^image\//.test(a.content_type || '') || /\.(png|jpe?g|webp)$/i.test(a.filename || ''));
-      if (!img) return enforce(msg, { reason: '#evidence is for screenshots only. Post one, then use "Copy message link" and paste it into your report.', warn: false });
+      if (!img) return automod.enforceRule(msg, member, { label: '#evidence text', reason: '#evidence is for screenshots only. Post one, then use "Copy message link" and paste it into your report.', warn: false });
       // 3840×2160 give or take 3% (windowed title bars, small crops): the same margin as evidenceSizeOk in lab-engine.js.
       const right = Math.abs(img.width - 3840) <= 115 && Math.abs(img.height - 2160) <= 64;
       await rest(`/channels/${msg.channel_id}/messages/${msg.id}/reactions/${encodeURIComponent(right ? '✅' : '❌')}/@me`, { method: 'PUT' }).catch(() => {});
       if (!right && img.width) await dm(msg.author.id, `Your screenshot is ${img.width}×${img.height}, so the game wasn't outputting 4K (that's usually your screen's size). Evidence has to show the 4K output, 3840×2160, with your fps overlay.\n\n${FOURK}`);
+      if (msg.content?.trim()) automod.screen(msg, member); // a caption is still chat
       return;
     }
   }
@@ -621,20 +652,24 @@ async function onMessage(msg) {
     if (inGuild && env.LAB_BOTCMD_CHANNEL && msg.channel_id !== env.LAB_BOTCMD_CHANNEL && !staff) return; // only in #bot-commands and DMs
     return command(msg, member);
   }
+  if (inGuild) automod.screen(msg, member);
 }
 
-// Edited messages get the same check, or a clean message could be edited into a download link afterwards.
+// Edited messages get the same checks, or a clean message could be edited into a download link afterwards.
 // Fluxer's MESSAGE_UPDATE carries the full message and, in a server, the member (docs.fluxer.com/gateway/events).
 async function onEdit(msg) {
   if (!msg?.author || msg.author.bot || msg.webhook_id || msg.guild_id !== GUILD || typeof msg.content !== 'string') return;
   const member = await memberOf(msg);
   if (!member) return;
+  automod.observe(msg, member);
   const why = verdict(msg, member);
-  if (why) await enforce(msg, why);
+  if (why) return automod.enforceRule(msg, member, why);
+  automod.screen(msg, member, { edited: true });
 }
 
 async function onMemberAdd(m) {
   if (m.guild_id !== GUILD || m.user?.bot) return;
+  await automod.onJoin(m);
   await dm(m.user.id, [
     'Welcome to the **PortWatch Lab**. Here\'s how to start testing:',
     `1. Log in with Fluxer at ${SITE}/lab/ and add your PC's specs. That gives you the **Tester** role.`,
@@ -661,7 +696,7 @@ async function connect() {
         clearInterval(beat); acked = true;
         beat = setInterval(() => { if (!acked) { log('no heartbeat ack, reconnecting'); ws.close(4000); return; } acked = false; ws.send(JSON.stringify({ op: 1, d: seq })); }, p.d.heartbeat_interval);
         if (sessionId) ws.send(JSON.stringify({ op: 6, d: { token: TOKEN, session_id: sessionId, seq } }));
-        else ws.send(JSON.stringify({ op: 2, d: { token: TOKEN, properties: { os: process.platform, browser: 'portwatch-lab', device: 'portwatch-lab' }, ignored_events: ['TYPING_START', 'PRESENCE_UPDATE', 'VOICE_STATE_UPDATE', 'MESSAGE_REACTION_ADD', 'MESSAGE_REACTION_REMOVE'] } }));
+        else ws.send(JSON.stringify({ op: 2, d: { token: TOKEN, properties: { os: process.platform, browser: 'portwatch-lab', device: 'portwatch-lab' }, ignored_events: ['TYPING_START', 'PRESENCE_UPDATE', 'VOICE_STATE_UPDATE', 'MESSAGE_REACTION_REMOVE'] } }));
         return;
       }
       case 11: acked = true; return;
@@ -674,8 +709,13 @@ async function connect() {
     try {
       if (p.t === 'READY') { sessionId = p.d.session_id; resumeUrl = p.d.resume_gateway_url || null; backoff = 1000; botId = p.d.user?.id || botId; log('ready as', p.d.user?.username); }
       else if (p.t === 'RESUMED') { backoff = 1000; log('resumed'); }
-      else if (p.t === 'MESSAGE_CREATE') await onMessage(p.d);
-      else if (p.t === 'MESSAGE_UPDATE') await onEdit(p.d);
+      else if (p.t === 'MESSAGE_CREATE') {
+        automod.touched(p.d?.channel_id); // a change in #rules or #automod-notes is re-read within seconds
+        if (p.d?.author?.bot || p.d?.webhook_id) automod.observe(p.d, p.d.member); // bots' messages are context too
+        await onMessage(p.d);
+      } else if (p.t === 'MESSAGE_UPDATE') { automod.touched(p.d?.channel_id); await onEdit(p.d); }
+      else if (p.t === 'MESSAGE_DELETE' || p.t === 'MESSAGE_DELETE_BULK') automod.touched(p.d?.channel_id);
+      else if (p.t === 'MESSAGE_REACTION_ADD') await automod.onReaction(p.d); // ↩️ on a case in #mod-log undoes it
       else if (p.t === 'GUILD_MEMBER_ADD') await onMemberAdd(p.d);
       // A ban on Fluxer goes on the Lab's ban list at once, so they can't send anything on the site either
       // (the site also re-checks membership itself every 10 minutes). Lifting the Fluxer ban lifts it here.

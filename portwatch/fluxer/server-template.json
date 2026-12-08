@@ -73,7 +73,8 @@
     {
       "name": "STAFF",
       "channels": [
-        { "name": "mod-log", "view": "staff", "send": "none", "topic": "What the bot removed, and why" },
+        { "name": "mod-log", "view": "staff", "send": "none", "topic": "What the bot removed, and why. React ↩️ on a case to undo it." },
+        { "name": "automod-notes", "view": "staff", "send": "staff", "topic": "Guidance the automod's AI reads along with #rules, e.g. \"Asking when a build will be playable is fine.\" Edits apply within seconds. The bot adds the cases staff undo." },
         { "name": "staff-chat", "view": "staff", "send": "staff" },
         { "name": "role-claims", "view": "staff", "send": "none", "topic": "Lead Dev and Mod Dev claims (!claim). !approve <@user> or !deny <@user> <reason>; !claims lists the open ones." },
         { "name": "owner-desk", "view": "staff", "send": "none", "webhook": "LAB_WEBHOOK_STAFF", "topic": "Flags from the scoring run: brigades, held builds, big score moves" },

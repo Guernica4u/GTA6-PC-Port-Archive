@@ -192,3 +192,61 @@
 /* "Did it work?" points hint: the points drawn as a small pill, the rule in its tooltip. */
 .works-pts { margin: 0; }
 .works-pts b { display: inline-block; margin-right: 6px; padding: 1px 8px; border-radius: 999px; background: color-mix(in srgb, var(--mod-pink) 14%, transparent); color: var(--mod-pink); font-weight: 800; }
+
+/* Cards open (mods-app.js detail()): the whole card is a button, the name is the keyboard way in. */
+.mod-card[data-open] { cursor: pointer; }
+.mod-open { all: unset; cursor: pointer; }
+.mod-open:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; border-radius: 4px; }
+.mod-card:hover .mod-open { text-decoration: underline; text-decoration-thickness: 1.5px; text-underline-offset: 3px; }
+
+/* A developer's Fluxer avatar: their initial on their avatar colour, the picture on top. */
+.dev-av { position: relative; display: inline-grid; place-items: center; flex: none; width: 36px; height: 36px; border-radius: 50%; overflow: hidden;
+  background: var(--av); color: #fff; font: 800 15px var(--body); box-shadow: 0 0 0 2px var(--bg); }
+.dev-av img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+.dev-av.sm { width: 24px; height: 24px; font-size: 11px; }
+.dev-av.lg { width: 44px; height: 44px; font-size: 18px; }
+.dev-stack { position: relative; display: inline-flex; align-items: center; flex: none; padding-top: 4px; }
+.dev-stack .dev-av + .dev-av { margin-left: -8px; }
+.dev-note { position: absolute; right: -6px; top: -2px; display: grid; place-items: center; width: 16px; height: 16px; border-radius: 50%; background: var(--mod-ok); color: #fff; box-shadow: 0 0 0 2px var(--bg); }
+.dev-note svg { width: 10px; height: 10px; fill: currentColor; stroke: none; }
+
+/* The open card. */
+.mod-detail { width: min(640px, calc(100% - 24px)); max-height: calc(100dvh - 48px); overflow: auto; padding: 24px; }
+#md-body { display: grid; gap: 16px; }
+.md-head { display: flex; gap: 14px; align-items: flex-start; }
+.md-head > div { flex: 1; min-width: 0; }
+.md-head h2 { margin: 0 0 2px; overflow-wrap: anywhere; }
+.md-x:hover { color: var(--ink); }
+.md-about { white-space: pre-line; color: var(--ink-2); font-size: 15px; line-height: 1.55; }
+.md-topics { display: flex; flex-wrap: wrap; gap: 6px; }
+.md-topics span { padding: 2px 9px; border-radius: 999px; background: var(--accent-tint); color: var(--accent); font-size: 12px; font-weight: 600; }
+.md-facts { display: flex; flex-wrap: wrap; gap: 8px 18px; }
+.md-facts .trend { margin-left: 3px; color: var(--mod-ok); font-weight: 700; }
+.mod-detail h3 { margin: 0 0 10px; font-size: 13px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); }
+.mod-detail .mod-actions { padding-top: 12px; border-top: 1px solid var(--line); }
+.dev-sec { display: grid; gap: 12px; }
+.dev-sec h3 { margin: 0; }
+.dev-msg { display: flex; gap: 12px; align-items: flex-start; }
+.dev-body { flex: 1; min-width: 0; }
+.dev-who { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; margin: 2px 0 6px !important; font-size: 14px; }
+.dev-who time { color: var(--faint); font-size: 12.5px; }
+.dev-badge { display: inline-flex; align-items: center; gap: 3px; padding: 1px 8px 1px 5px; border-radius: 999px; font-size: 11.5px; font-weight: 800;
+  color: var(--mod-ok); background: color-mix(in srgb, var(--mod-ok) 13%, transparent); }
+.dev-badge svg { width: 12px; height: 12px; fill: none; stroke: currentColor; stroke-width: 3; stroke-linecap: round; stroke-linejoin: round; }
+/* The comment as a speech bubble pointing at the avatar. */
+.dev-text { position: relative; padding: 11px 14px; border-radius: 4px 14px 14px 14px; background: var(--soft); border: 1px solid var(--line);
+  white-space: pre-line; overflow-wrap: anywhere; font-size: 14.5px; line-height: 1.5; color: var(--ink); }
+.dev-text.is-empty { color: var(--faint); font-style: italic; }
+.dev-edit { display: grid; gap: 8px; padding: 14px; border-radius: var(--radius); border: 1.5px dashed var(--line-2); }
+.dev-edit textarea { width: 100%; box-sizing: border-box; resize: vertical; min-height: 110px; padding: 10px 12px; border-radius: 10px; border: 1px solid var(--line-2); background: var(--bg); color: var(--ink); font: 14.5px/1.5 var(--body); }
+.dev-edit .dlg-foot { align-items: center; }
+.dev-count { margin-right: auto; font-variant-numeric: tabular-nums; }
+.dev-count + .btn.link { margin-right: 0; }
+.dev-rule { display: flex; gap: 8px; align-items: flex-start; padding: 9px 12px; border-radius: 10px; font-size: 13px; line-height: 1.45;
+  background: color-mix(in srgb, var(--mod-bad) 9%, var(--bg)); border: 1px solid color-mix(in srgb, var(--mod-bad) 30%, var(--line)); color: var(--ink-2); }
+.dev-rule svg { flex: none; width: 16px; height: 16px; margin-top: 1px; fill: none; stroke: var(--mod-bad); stroke-width: 2.2; stroke-linecap: round; }
+.dev-rule b { color: var(--mod-bad); }
+@media (max-width: 640px) { .mod-detail { padding: 18px; } .mod-detail .mod-actions { flex-wrap: wrap; } }
+.mod-detail:focus, .mod-detail:focus-visible { outline: none; }
+.dev-msg-line { padding: 7px 11px; border-radius: 8px; font-size: 13px; font-weight: 600; color: var(--mod-ok); background: color-mix(in srgb, var(--mod-ok) 11%, var(--bg)); }
+.dev-msg-line.is-bad { color: var(--mod-bad); background: color-mix(in srgb, var(--mod-bad) 10%, var(--bg)); }

@@ -2,6 +2,8 @@
 // 2 hours); what testers do (listing, likes, "worked on" answers, endorsements) comes live from the Lab API, which
 // wins where the two differ. Signed-in testers can like a mod, say whether it worked on a build open in the Lab,
 // and, as Trusted Testers, endorse or flag. Repo text is untrusted, so everything is escaped.
+// Clicking a card opens it: the full details, every port answer, and the comments of the mod's own developers
+// with their Fluxer avatar. A developer staff linked to the mod (!moddev) writes theirs there, plain text only.
 import { MOD_CATEGORIES, MOD_FLAG_REASONS, modCategory, modCats, modVerdict } from './mods-shared.js';
 import { MOD_ICON, catIcon, modShown, byTrending, compact, modBlurb, modVerdicts, boardRank } from './mods-shelf.js';
 
@@ -11,6 +13,7 @@ const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '
 const svg = (d, cls = 'ic') => `<svg class="${cls}" viewBox="0 0 24 24" aria-hidden="true">${d}</svg>`;
 const GH = '<svg class="ic gh" viewBox="0 0 16 16" aria-hidden="true"><path fill="currentColor" stroke="none" d="M8 0a8 8 0 0 0-2.5 15.6c.4 0 .5-.2.5-.4v-1.5c-2.2.5-2.7-1-2.7-1-.4-.9-.9-1.2-.9-1.2-.7-.5.1-.5.1-.5.8.1 1.2.8 1.2.8.7 1.3 1.9.9 2.4.7 0-.5.3-.9.5-1.1-1.8-.2-3.6-.9-3.6-4 0-.9.3-1.6.8-2.1-.1-.2-.4-1 .1-2.1 0 0 .7-.2 2.2.8a7.5 7.5 0 0 1 4 0c1.5-1 2.2-.8 2.2-.8.4 1.1.2 1.9.1 2.1.5.6.8 1.3.8 2.1 0 3.1-1.9 3.8-3.6 4 .3.3.6.8.6 1.5v2.2c0 .2.1.5.6.4A8 8 0 0 0 8 0Z"/></svg>';
 const FLAG = '<path d="M4 15s1-1 4-1 5 2 8 2 4-1 4-1V3s-1 1-4 1-5-2-8-2-4 1-4 1z"/><path d="M4 22v-7"/>';
+const SPEECH = '<path d="M21 12a8 8 0 0 1-11.6 7.1L4 20.5l1.4-4.6A8 8 0 1 1 21 12z"/>';
 const TAG = '<path d="M20.6 13.4 13.4 20.6a2 2 0 0 1-2.8 0L3 13V3h10l7.6 7.6a2 2 0 0 1 0 2.8z"/><circle cx="7.5" cy="7.5" r="1.5"/>';
 const VERDICT_MARK = { works: MOD_ICON.check, broken: MOD_ICON.cross, mixed: MOD_ICON.half };
 const VERDICT_WORD = { works: 'Works', broken: 'Broken', mixed: 'Mixed' };
@@ -51,14 +54,14 @@ function flash(text, bad = false) {
 
 // Who's signed in, as the Lab knows them: level 1 Tester (likes, "worked on"), 2 Trusted Tester (endorse, flag).
 const level = () => (state.me?.signedIn && state.me.banned == null ? state.me.user?.level?.level ?? 0 : -1);
-const mine = () => state.me?.mods || { liked: [], endorsed: [], flagged: [], works: [] };
+const mine = () => state.me?.mods || { liked: [], endorsed: [], flagged: [], works: [], dev: [] };
 
 // The file's repo details joined with the API's live state. Without the API the file stands alone.
 function catalogue() {
   const file = state.file || { mods: [], waiting: [] };
   const fromFile = Object.fromEntries([...(file.mods || []), ...(file.waiting || [])].map((m) => [m.id, m]));
   if (!state.liveOk) return { listed: (file.mods || []).filter(modShown), waiting: file.waiting || [], need: 5 };
-  const join = (l) => ({ ...(fromFile[l.id] || {}), id: l.id, name: l.name, repo: fromFile[l.id]?.repo || l.repo, category: l.category, also: l.also || [], likes: l.likes, works: l.works, endorsePoints: l.endorsePoints,
+  const join = (l) => ({ ...(fromFile[l.id] || {}), id: l.id, name: l.name, repo: fromFile[l.id]?.repo || l.repo, category: l.category, also: l.also || [], likes: l.likes, works: l.works, devs: l.devs || [], endorsePoints: l.endorsePoints,
     listedAt: l.listedAt ? new Date(l.listedAt).toISOString() : null, createdAt: new Date(l.createdAt).toISOString(), fresh: !fromFile[l.id]?.gh });
   const listed = state.live.mods.filter((m) => m.status === 'listed').map(join).filter(modShown);
   const waiting = state.live.mods.filter((m) => m.status === 'nominated').map(join);
@@ -73,11 +76,28 @@ const SORTS = {
   new: (a, b) => (Date.parse(b.listedAt) || 0) - (Date.parse(a.listedAt) || 0),
 };
 
-function worksRow(m) {
+function worksRow(m, all = false) {
   const list = modVerdicts(m, state.rank);
   if (!list.length) return '<p class="works-none">No port answers yet</p>';
-  const shown = list.slice(0, 4);
+  const shown = all ? list : list.slice(0, 4);
   return `<div class="works-row">${shown.map((w) => `<span class="works-chip v-${w.v.kind}${w.v.early ? ' is-early' : ''}" title="${esc(`${VERDICT_WORD[w.v.kind]} on ${w.name}: worked for ${w.yes} of ${w.n} tester${w.n === 1 ? '' : 's'}${w.dev ? " (one is the developer's own word)" : ''}${w.v.early ? ' (too few answers for a verdict yet)' : ''}`)}">${svg(VERDICT_MARK[w.v.kind])}<span>${esc(w.name)}</span><em>${w.yes}/${w.n}</em></span>`).join('')}${list.length > shown.length ? `<span class="works-more" title="${esc(list.slice(4).map((w) => `${w.name}: ${w.yes}/${w.n}`).join('\n'))}">+${list.length - shown.length}</span>` : ''}</div>`;
+}
+
+// A developer's Fluxer avatar in a round bubble: their initial on their avatar colour underneath, the picture on top
+// (it's dropped if it fails to load, leaving the initial).
+const hex = (c) => (Number.isInteger(c) ? `#${c.toString(16).padStart(6, '0')}` : 'var(--mod-ok)');
+function devAvatar(d, cls = '') {
+  const initial = (String(d.name || '?').trim()[0] || '?').toUpperCase();
+  return `<span class="dev-av ${cls}" style="--av:${hex(d.color)}" aria-hidden="true">${esc(initial)}${d.avatar ? `<img class="dev-img" src="${esc(d.avatar)}" alt="" loading="lazy" referrerpolicy="no-referrer">` : ''}</span>`;
+}
+document.addEventListener('error', (ev) => { if (ev.target?.classList?.contains('dev-img')) ev.target.remove(); }, true);
+// On a closed card: the developers' bubbles, with a speech mark when one has written something.
+function devStack(m) {
+  const devs = m.devs || [];
+  if (!devs.length) return '';
+  const said = devs.filter((d) => d.comment);
+  const title = said.length ? `${said.map((d) => d.name).join(', ')} wrote about this mod. Open it to read.` : `Made by ${devs.map((d) => d.name).join(', ')} (verified Mod Dev)`;
+  return `<span class="dev-stack${said.length ? ' has-note' : ''}" title="${esc(title)}">${devs.slice(0, 3).map((d) => devAvatar(d, 'sm')).join('')}${said.length ? `<i class="dev-note">${svg(SPEECH)}</i>` : ''}</span>`;
 }
 
 function card(m) {
@@ -85,9 +105,9 @@ function card(m) {
   const liked = mine().liked.includes(m.id);
   const g = m.gh || {};
   const chips = [g.licence, g.language].filter(Boolean).map((x) => `<span>${esc(x)}</span>`).join('');
-  return `<article class="mod-card tone-${c.tone}${m.stale ? ' is-stale' : ''}" id="${esc(m.id)}">
-    <header class="mod-card-head">${catIcon(m.category)}<div><h3 class="mod-name">${esc(m.name)}</h3><span class="mod-cat">${esc(modCats(m).map((k) => modCategory(k).label).join(' + '))}${chips ? ` <span class="mod-tags">${chips}</span>` : ''}</span></div>
-      ${level() >= 2 ? `<button class="icon-btn" type="button" data-flag="${esc(m.id)}" title="Flag for staff" aria-label="Flag ${esc(m.name)} for staff">${svg(FLAG)}</button>` : ''}</header>
+  return `<article class="mod-card tone-${c.tone}${m.stale ? ' is-stale' : ''}" id="${esc(m.id)}" data-open="${esc(m.id)}">
+    <header class="mod-card-head">${catIcon(m.category)}<div><h3 class="mod-name"><button type="button" class="mod-open" data-open="${esc(m.id)}">${esc(m.name)}</button></h3><span class="mod-cat">${esc(modCats(m).map((k) => modCategory(k).label).join(' + '))}${chips ? ` <span class="mod-tags">${chips}</span>` : ''}</span></div>
+      ${devStack(m)}${level() >= 2 ? `<button class="icon-btn" type="button" data-flag="${esc(m.id)}" title="Flag for staff" aria-label="Flag ${esc(m.name)} for staff">${svg(FLAG)}</button>` : ''}</header>
     <p class="mod-blurb">${esc(m.fresh ? 'Just listed. Its details from GitHub arrive within 2 hours.' : (g.lead || modBlurb(m) || 'No description on GitHub.'))}</p>
     <div class="mod-meta">
       <span title="${esc(`${g.stars ?? 0} stars on GitHub${m.trending ? `, +${m.trending} this week` : ''}`)}">${svg(MOD_ICON.star)}${compact(g.stars)}${m.trending ? `<b class="trend">+${compact(m.trending)}</b>` : ''}</span>
@@ -102,6 +122,95 @@ function card(m) {
     </footer>
   </article>`;
 }
+
+// ---------- the open card ----------
+let openId = null;
+function detail(m) {
+  const c = modCategory(m.category);
+  const g = m.gh || {};
+  const liked = mine().liked.includes(m.id);
+  const meDev = mine().dev.find((d) => d.mod === m.id);
+  const about = g.description && g.lead && g.lead !== g.description ? `${g.lead}\n\n${g.description}` : (g.lead || g.description || modBlurb(m) || '');
+  const facts = [
+    [MOD_ICON.star, `${compact(g.stars)}${m.trending ? ` <b class="trend">+${compact(m.trending)}</b>` : ''}`, `${g.stars ?? 0} stars on GitHub${m.trending ? `, +${m.trending} this week` : ''}`],
+    g.pushedAt && [MOD_ICON.commit, esc(ago(g.pushedAt)), `Last commit ${new Date(g.pushedAt).toLocaleString()}`],
+    g.release && [TAG, esc(g.release.tag), `Latest release${g.release.at ? `, ${new Date(g.release.at).toLocaleDateString()}` : ''}`],
+    [MOD_ICON.heart, String(m.likes || 0), `${m.likes || 0} like${m.likes === 1 ? '' : 's'} from testers`],
+  ].filter(Boolean);
+  const devs = m.devs || [];
+  const devBlock = devs.length ? `<section class="dev-sec"><h3>From the developer${devs.length > 1 ? 's' : ''}</h3>${devs.map((d) => `<div class="dev-msg">
+      ${devAvatar(d, 'lg')}
+      <div class="dev-body"><p class="dev-who"><b>${esc(d.name)}</b><span class="dev-badge" title="Staff checked that they make this mod">${svg(MOD_ICON.check)}Mod Dev</span>${d.commentAt ? `<time title="${esc(new Date(d.commentAt).toLocaleString())}">${esc(ago(new Date(d.commentAt).toISOString()))}</time>` : ''}</p>
+      ${d.comment ? `<p class="dev-text">${esc(d.comment)}</p>` : '<p class="dev-text is-empty">Nothing written yet.</p>'}</div></div>`).join('')}</section>` : '';
+  const editor = meDev ? `<form class="dev-edit" id="dev-edit" data-mod="${esc(m.id)}">
+      <label for="dev-text"><b>Your comment</b> <span class="muted small">shows here with your Fluxer name and avatar</span></label>
+      <p class="dev-rule" role="note">${svg('<circle cx="12" cy="12" r="9"/><path d="M5.6 5.6l12.8 12.8"/>')}<span><b>No links or files.</b> Plain text only, not even a link to your own repo (the Source button already goes there). A comment with a link is refused, and posting download links breaks the server rules.</span></p>
+      <textarea id="dev-text" name="text" rows="5" maxlength="600" placeholder="What it does, what changed in the latest version, known issues, what's next…">${esc(meDev.comment || '')}</textarea>
+      <p class="dev-msg-line" id="dev-say" role="status" hidden></p>
+      <div class="dlg-foot"><span class="dev-count muted small" id="dev-count"></span>${meDev.comment ? '<button class="btn link" type="button" data-devclear="1">Delete my comment</button>' : ''}<button class="btn primary" type="submit">Save</button></div>
+    </form>` : '';
+  return `<header class="md-head">${catIcon(m.category, 'mod-ic big')}<div><h2 id="md-title">${esc(m.name)}</h2><span class="mod-cat">${esc(modCats(m).map((k) => modCategory(k).label).join(' + '))}${[g.licence, g.language].filter(Boolean).map((x) => ` <span class="mod-tags"><span>${esc(x)}</span></span>`).join('')}</span></div>
+      <button class="icon-btn md-x" type="button" data-mdclose="1" aria-label="Close">${svg('<path d="M6 6l12 12M18 6 6 18"/>')}</button></header>
+    ${about ? `<p class="md-about">${esc(m.fresh ? 'Just listed. Its details from GitHub arrive within 2 hours.' : about)}</p>` : ''}
+    ${g.topics?.length ? `<div class="md-topics">${g.topics.slice(0, 8).map((t) => `<span>${esc(t)}</span>`).join('')}</div>` : ''}
+    <div class="mod-meta md-facts">${facts.map(([ic, v, t]) => `<span title="${esc(t)}">${svg(ic)}${v}</span>`).join('')}</div>
+    ${devBlock}${editor}
+    <section class="md-works"><h3>Ports</h3>${worksRow(m, true)}</section>
+    <footer class="mod-actions">
+      <button class="like-btn${liked ? ' is-on' : ''}" type="button" data-like="${esc(m.id)}" aria-pressed="${liked}" title="${liked ? 'Take your like back' : 'Like this mod'}">${svg(MOD_ICON.heart)}<span>${m.likes || 0}</span></button>
+      <button class="btn" type="button" data-works="${esc(m.id)}">Did it work?</button>
+      <a class="btn src" href="https://github.com/${esc(m.repo)}" target="_blank" rel="noopener nofollow" title="github.com/${esc(m.repo)}">${GH}Source</a>
+    </footer>`;
+}
+function renderDetail() {
+  const dlg = $('#mod-detail');
+  if (!openId || !dlg.open) return;
+  const m = catalogue().listed.find((x) => x.id === openId);
+  if (!m) { dlg.close(); return; }
+  // Keep what a developer is typing through a re-render (a like, a fresh API answer).
+  const typing = $('#dev-text')?.value;
+  $('#md-body').innerHTML = detail(m);
+  if (typing != null && $('#dev-text')) $('#dev-text').value = typing;
+  devCount();
+}
+function devCount() {
+  const t = $('#dev-text');
+  if (t) $('#dev-count').textContent = `${t.value.length}/600`;
+}
+function openMod(id) {
+  openId = id;
+  const dlg = $('#mod-detail');
+  if (!dlg.open) dlg.showModal();
+  renderDetail();
+  if (location.hash.slice(1) !== id) history.replaceState(null, '', `#${encodeURIComponent(id)}`);
+}
+$('#mod-detail').addEventListener('close', () => { openId = null; saveHash(); });
+// A click on the backdrop closes it.
+$('#mod-detail').addEventListener('click', (ev) => { if (ev.target === ev.currentTarget) ev.currentTarget.close(); });
+$('#mod-detail').addEventListener('input', (ev) => { if (ev.target.id === 'dev-text') devCount(); });
+// The page's notice sits behind the open card, so the editor says how it went itself.
+function devSay(text, bad = false) {
+  const el = $('#dev-say');
+  if (!el) { flash(text, bad); return; }
+  el.textContent = text;
+  el.classList.toggle('is-bad', bad);
+  el.hidden = false;
+}
+async function saveDevComment(mod, text) {
+  try {
+    const r = await post('mod-comment', { mod, text });
+    const d = mine().dev.find((x) => x.mod === mod);
+    if (d) d.comment = r.comment || '';
+    if ($('#dev-text')) $('#dev-text').value = r.comment || '';
+    await loadLive();
+    devSay(r.comment ? 'Saved: players see it when they open the mod.' : 'Your comment is deleted.');
+  } catch (e) { devSay(e.message, true); }
+}
+$('#mod-detail').addEventListener('submit', (ev) => {
+  if (ev.target.id !== 'dev-edit') return;
+  ev.preventDefault();
+  saveDevComment(ev.target.dataset.mod, ev.target.text.value);
+});
 
 function renderPick(listed) {
   const pick = listed.find((m) => m.id === state.file?.pick?.id);
@@ -167,10 +276,11 @@ function render() {
 
   // A link to one mod (#id) scrolls to it and lights it up once.
   const id = decodeURIComponent(location.hash.slice(1));
-  if (id && !id.includes('=') && !state.jumped) {
+  if (id && !id.includes('=') && !state.jumped && state.liveOk) {
     const el = document.getElementById(id);
-    if (el) { state.jumped = true; el.scrollIntoView({ block: 'center' }); el.classList.add('is-target'); }
+    if (el) { state.jumped = true; el.scrollIntoView({ block: 'center' }); el.classList.add('is-target'); if (state.liveOk) openMod(id); }
   }
+  renderDetail();
 }
 
 function renderWho() {
@@ -286,7 +396,15 @@ async function endorse(id, take) {
 
 document.addEventListener('click', (ev) => {
   const b = ev.target.closest('button');
-  if (!b) return;
+  // A click anywhere on a card that isn't a button or a link opens it.
+  if (!b) {
+    const c = !ev.target.closest('a') && ev.target.closest('.mod-card[data-open]');
+    if (c && !String(getSelection?.() || '')) openMod(c.dataset.open);
+    return;
+  }
+  if (b.dataset.open) { openMod(b.dataset.open); return; }
+  if (b.dataset.mdclose) { $('#mod-detail').close(); return; }
+  if (b.dataset.devclear) { if (confirm('Delete your comment on this mod?')) saveDevComment(openId, ''); return; }
   if (b.dataset.like) toggleLike(b.dataset.like);
   else if (b.dataset.works) openWorks(b.dataset.works);
   else if (b.dataset.flag) openFlag(b.dataset.flag);
@@ -318,7 +436,8 @@ async function loadLive() {
     state.live = live;
     state.liveOk = Array.isArray(live?.mods);
     state.me = me;
-    if (me?.signedIn && !me.mods) me.mods = { liked: [], endorsed: [], flagged: [], works: [] };
+    if (me?.signedIn && !me.mods) me.mods = { liked: [], endorsed: [], flagged: [], works: [], dev: [] };
+    if (me?.mods && !me.mods.dev) me.mods.dev = [];
     if (builds) state.builds = (builds.builds || []).filter((b) => b.status === 'testing').map((b) => ({ id: b.id, name: b.name }));
   } catch { state.liveOk = false; }
   const on = $('#on');

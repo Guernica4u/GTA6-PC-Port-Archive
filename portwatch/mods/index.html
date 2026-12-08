@@ -76,10 +76,17 @@
       <li><b>Nominated like builds.</b> Trusted Testers nominate a mod in the Lab; five endorsement points list it. Staff can move or remove one.</li>
       <li><b>Likes and "worked on" answers</b> come from Lab testers (anyone who has saved a PC). Three answers on a port make a verdict: it works when three in four say it worked. One or two answers show as an outline. A first answer on a build you’ve sent a Lab report on earns 2 points, up to 5 answers a day. A developer’s own list of ports counts as one answer.</li>
       <li><b>Repo details</b> (description, stars, last commit, licence) are read from GitHub every 2 hours. Trending is the stars gained in the last 7 days; mods with no commit for 60 days drop down.</li>
+      <li><b>From the developer.</b> A mod's own developer, checked by staff (the Mod Dev role on Fluxer), can write a comment that shows when you open the mod. Plain text only: no links or files.</li>
       <li><b>Mod menus are for single-player and your own servers.</b> Anything that cheats in other people's sessions, or ships or links game files, is removed. PortWatch links source code only.</li>
     </ul>
   </details>
 </div>
+
+<!-- An open card (mods-app.js): full details, every port answer, and the developers' own comments with their
+     Fluxer avatar. A developer staff linked to the mod writes theirs here (plain text, no links or files). -->
+<dialog class="mod-dlg mod-detail" id="mod-detail" aria-labelledby="md-title">
+  <div id="md-body"></div>
+</dialog>
 
 <!-- "Did it work?": the tester picks a build open in the Lab and says yes or no. -->
 <dialog class="mod-dlg" id="works-dlg" aria-labelledby="works-title">

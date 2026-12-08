@@ -2,7 +2,14 @@
   "name": "portwatch-lab-bot",
   "private": true,
   "type": "module",
-  "description": "PortWatch Lab's Fluxer bot (bot.mjs). No packages: Node 22+ has fetch and WebSocket built in. Hosted on Railway with this folder as the service's root directory; settings are Railway variables (see the comments at the top of bot.mjs).",
-  "scripts": { "start": "node bot.mjs" },
-  "engines": { "node": ">=22" }
+  "description": "PortWatch Lab's Fluxer bot (bot.mjs, automod.mjs). Node 22+ has fetch and WebSocket built in; the one package is Anthropic's SDK, for the AI automod. Hosted on Railway with this folder as the service's root directory; settings are Railway variables (see the comments at the top of bot.mjs and automod.mjs).",
+  "scripts": {
+    "start": "node bot.mjs"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "dependencies": {
+    "@anthropic-ai/sdk": "1.17.0"
+  }
 }
