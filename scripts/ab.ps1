@@ -42,19 +42,32 @@ function Invoke-Bench([hashtable]$more, [string]$name) {
     $all = @{}
     foreach ($k in $common.Keys) { $all[$k] = $common[$k] }
     foreach ($k in $more.Keys) { $all[$k] = $more[$k] }
+    $logFile = if ($LogDir) { Join-Path $LogDir "play-ab-$name.log" } else { $null }
+    if ($logFile) { $all['VICTORY_LOG_FILE'] = $logFile }
     $out = Join-Path $outDir "$name.txt"
     $params = @{ Exe = $Exe; Build = $Build; Report = $true; More = $all }
     if ($Config) { $params['Config'] = $Config }
     if ($Gpu) { $params['Gpu'] = $Gpu }
     & $bench @params *>&1 | Tee-Object -FilePath $out
     $text = Get-Content -Raw -LiteralPath $out
-    $score = if ($text -match 'Scorecard:\s*(.+\.json)') { $Matches[1].Trim() } else { $null }
-    $log = if ($text -match 'Benchmark summary:\s*(.+\.log)') { $Matches[1].Trim() } else { $null }
-    $fresh = if ($log -and (Test-Path $log)) {
+    $log = $null
+    $score = $null
+    if ($logFile -and (Test-Path -LiteralPath $logFile)) {
+        # The bench's own post-run parse looks in LOCALAPPDATA; with -LogDir the
+        # log is elsewhere, so parse the log we named here and take its scorecard.
+        $log = $logFile
+        $parse = & $bench -LogPath $log -Report *>&1 | Tee-Object -FilePath (Join-Path $outDir "$name-parse.txt")
+        $parseText = ($parse | Out-String)
+        if ($parseText -match 'Scorecard:\s*(.+\.json)') { $score = $Matches[1].Trim() }
+    } elseif ($text -match 'Scorecard:\s*(.+\.json)') {
+        $score = $Matches[1].Trim()
+        if ($text -match 'Benchmark summary:\s*(.+\.log)') { $log = $Matches[1].Trim() }
+    }
+    $fresh = if ($log -and (Test-Path -LiteralPath $log)) {
         $m = Select-String -Path $log -Pattern '(\d+) compiled fresh' | Select-Object -Last 1
         if ($m) { [int]$m.Matches[0].Groups[1].Value } else { -1 }
     } else { -1 }
-    $json = if ($score -and (Test-Path $score)) { Get-Content -Raw -LiteralPath $score | ConvertFrom-Json } else { $null }
+    $json = if ($score -and (Test-Path -LiteralPath $score)) { Get-Content -Raw -LiteralPath $score | ConvertFrom-Json } else { $null }
     if ($json) { $json | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $outDir "$name.scorecard.json") }
     [PSCustomObject]@{ Name = $name; Fresh = $fresh; Scorecard = $json }
 }
@@ -121,3 +134,4 @@ $rows | Format-Table -AutoSize
 $failed = $results['A'] | Where-Object { -not $_.Scorecard } 
 if ($failed) { Write-Host "Some runs produced no scorecard; see $outDir" -ForegroundColor Yellow }
 Write-Host "Scorecards and logs: $outDir"
+
