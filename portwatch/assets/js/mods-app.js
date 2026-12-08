@@ -109,10 +109,10 @@ function renderPick(listed) {
   const c = modCategory(pick.category);
   const g = pick.gh || {};
   $('#pick').innerHTML = `<a class="cat-pick tone-${c.tone}" href="#${esc(pick.id)}">
-    <span class="pick-badge">${svg(MOD_ICON.trend)}Pick of the week</span>
+    <span class="pick-badge">${svg(MOD_ICON.trend)}Pick of the day</span>
     <span class="cat-pick-body">${catIcon(pick.category, 'mod-ic big')}<span><b class="mod-name">${esc(pick.name)}</b><span class="mod-cat">${esc(c.label)}${g.licence ? ` | ${esc(g.licence)}` : ''}${g.language ? ` | ${esc(g.language)}` : ''}</span>
     <span class="mod-blurb">${esc(g.lead || modBlurb(pick))}</span></span></span>
-    <span class="cat-pick-nums"><span><b>${compact(g.stars)}</b>stars</span><span><b>${pick.trending ? `+${compact(pick.trending)}` : '0'}</b>this week</span><span><b>${pick.likes || 0}</b>likes</span></span></a>`;
+    <span class="cat-pick-nums"><span><b>${compact(g.stars)}</b>stars</span><span><b>${pick.today ? `+${compact(pick.today)}` : '0'}</b>today</span><span><b>${pick.likes || 0}</b>likes</span></span></a>`;
 }
 
 function render() {

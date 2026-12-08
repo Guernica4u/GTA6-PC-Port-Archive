@@ -1243,33 +1243,39 @@ async function adminEvidence(env) {
 // points back: the row's own, or, for a zeroed one, the plain-report points of that time (POINTS.report) plus
 // its evidence bonus. Inside the subquery the bare column names are the report's (SQLite looks inward first).
 const RESTORE = 'CASE WHEN points > 0 THEN points ELSE ? + CASE WHEN evidence >= 2 THEN ? WHEN evidence >= 1 THEN ? ELSE 0 END END';
+// Returns how many reports it lifted and whose they were (their points changed, so they're relevelled).
 async function liftAllFlags(env) {
   const n = (await env.LAB_DB.prepare('SELECT COUNT(*) AS n FROM reports WHERE flagged = 1').first())?.n || 0;
-  if (!n) return 0;
+  if (!n) return { n: 0, users: [] };
+  const owners = (await env.LAB_DB.prepare('SELECT DISTINCT user_id FROM reports WHERE flagged = 1').all()).results || [];
   const binds = [POINTS.report, POINTS.log, POINTS.screenshot];
   await env.LAB_DB.batch([
     env.LAB_DB.prepare(`UPDATE users SET points = points + COALESCE((SELECT SUM((${RESTORE}) + bonus) FROM reports WHERE reports.user_id = users.id AND flagged = 1), 0), updated_at = ?
       WHERE id IN (SELECT user_id FROM reports WHERE flagged = 1)`).bind(...binds, Date.now()),
     env.LAB_DB.prepare(`UPDATE reports SET flagged = 0, points = ${RESTORE}, data = json_remove(data, '$.flagWhy') WHERE flagged = 1`).bind(...binds),
   ]);
-  return n;
+  return { n, users: owners.map((o) => o.user_id) };
 }
 
 // Takes one chunk of the aggregation run's results (at most 40 testers, to stay inside D1's per-request query limit):
-// reliability, then each tester's level. liftAll (the run's first call) lifts any flag still standing (liftAllFlags).
+// each tester's reliability. liftAll (the run's first call) lifts any flag still standing (liftAllFlags).
+// Until 2026-12-08 it also relevelled every tester in the chunk, one by one, which took the hourly levels job
+// past its 40-minute limit at ~4,000 testers. Levels don't use reliability (since 2026-12-01) and every route
+// that changes what they do use (reports, evidence, points, specs, grants, staff) relevels the tester itself,
+// so only testers whose flags were just lifted are relevelled here.
 // The accuracy bonus (+POINTS.accurate for a report close to everyone else's) is no longer paid since 2026-12-01,
 // even if a run from an older copy of the engine still sends `accurate`; bonuses already paid stay.
 async function adminApply(req, env) {
   const b = await req.json().catch(() => ({}));
   const entries = Object.entries(b.users || {}).slice(0, 40);
-  const lifted = b.liftAll ? await liftAllFlags(env) : 0;
+  const lifted = b.liftAll ? await liftAllFlags(env) : { n: 0, users: [] };
   const stmts = [];
   for (const [id, u] of entries) {
     stmts.push(env.LAB_DB.prepare('UPDATE users SET reliability = ?, updated_at = ? WHERE id = ?').bind(Math.max(0.05, Math.min(1.5, Number(u.reliability) || 1)), Date.now(), id));
   }
   for (let i = 0; i < stmts.length; i += 90) await env.LAB_DB.batch(stmts.slice(i, i + 90));
-  for (const [id] of entries) await relevel(env, id);
-  return json({ ok: true, users: entries.length, lifted });
+  for (const id of lifted.users) await relevel(env, id);
+  return json({ ok: true, users: entries.length, lifted: lifted.n });
 }
 
 // The owner's switches: open, hold, reject or retire a build, add one by hand, mark a tester untrusted

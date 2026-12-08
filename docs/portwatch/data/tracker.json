@@ -1,5 +1,5 @@
 {
-  "updated": "2026-12-08T10:22:48.315Z",
+  "updated": "2026-12-08T13:33:41.755Z",
   "site": {
     "title": "PortWatch VI",
     "heroImage": "assets/img/hero-miami.jpg"
@@ -1928,9 +1928,9 @@
         "drycheetah84/TomBox"
       ],
       "stats": {
-        "stars": 1830,
+        "stars": 1829,
         "forks": 115,
-        "openIssues": 58,
+        "openIssues": 57,
         "createdAt": "2026-11-21T08:08:39Z",
         "pushedAt": "2026-11-25T13:47:56Z",
         "commits7d": 0,
@@ -2708,8 +2708,8 @@
         "forks": 3,
         "openIssues": 1,
         "createdAt": "2026-11-20T22:59:15Z",
-        "pushedAt": "2026-12-07T08:53:56Z",
-        "commits7d": 25,
+        "pushedAt": "2026-12-08T11:14:40Z",
+        "commits7d": 26,
         "archived": false,
         "missing": false,
         "missingStatus": 404
@@ -3631,8 +3631,8 @@
       "kind": "Asset extractor",
       "desc": "CLI and desktop app: models to glTF, textures and map data from your own install.",
       "stats": {
-        "stars": 179,
-        "pushedAt": "2026-12-08T01:54:34Z"
+        "stars": 181,
+        "pushedAt": "2026-12-08T13:27:18Z"
       }
     },
     {
@@ -3909,9 +3909,9 @@
       "name": "MiniVI",
       "description": "MiniXS (formerly MiniVI): minimal-footprint (lowest VRAM & RAM) NVIDIA & AMD Xbox Series / GDK Direct3D 12 compatibility runtime for Windows. Clean-room source-only repository (GPL-3.0-or-later).",
       "language": "Rust",
-      "stars": 86,
+      "stars": 91,
       "createdAt": "2026-11-26T15:13:55Z",
-      "pushedAt": "2026-12-08T08:09:49Z",
+      "pushedAt": "2026-12-08T13:25:59Z",
       "defaultBranch": "main",
       "sources": [
         "GitHub search"
@@ -11395,14 +11395,76 @@
       "pushedAt": "2026-12-07T08:28:47Z"
     },
     {
+      "repo": "InsideExploit/UhmMenu",
+      "reason": "thin (substance 2)",
+      "auto": true,
+      "seenAt": "2026-12-08",
+      "pushedAt": "2026-12-08T13:26:59Z"
+    },
+    {
+      "repo": "wisky3107/awesome-gta-vi-localize",
+      "reason": "thin (substance 29)",
+      "auto": true,
+      "seenAt": "2026-12-08",
+      "pushedAt": "2026-12-08T12:30:33Z"
+    },
+    {
+      "repo": "DekompileDisDih/larp-xmem",
+      "reason": "off-topic (not about GTA VI or Xbox Series)",
+      "auto": true,
+      "seenAt": "2026-12-08",
+      "pushedAt": "2026-12-08T05:43:49Z"
+    },
+    {
       "repo": "DinosaurPlanetRecomp/dino-recomp",
       "reason": "off-topic (not about GTA VI or Xbox Series)",
       "auto": true,
       "seenAt": "2026-12-08",
       "pushedAt": "2026-12-06T23:10:27Z"
+    },
+    {
+      "repo": "gitlab.com/ducthinh2014123-group/android_patches_samsung_gta2slte",
+      "reason": "no real README",
+      "auto": true,
+      "seenAt": "2026-12-08",
+      "pushedAt": "2026-12-08T13:35:56.406Z"
+    },
+    {
+      "repo": "gitlab.com/ducthinh2014123-group/android_device_samsung_gta2slte",
+      "reason": "no real README",
+      "auto": true,
+      "seenAt": "2026-12-08",
+      "pushedAt": "2026-12-08T13:31:49.811Z"
+    },
+    {
+      "repo": "gitlab.com/rajkumarsaini/samsung/gta9p",
+      "reason": "off-topic (not about GTA VI or Xbox Series)",
+      "auto": true,
+      "seenAt": "2026-12-08",
+      "pushedAt": "2026-12-08T11:32:57.926Z"
     }
   ],
   "changes": [
+    {
+      "date": "2026-12-08",
+      "kind": "new",
+      "text": "Scout spotted Vaximous/Victory-Blueyes (possible effort, substance 53)."
+    },
+    {
+      "date": "2026-12-08",
+      "kind": "new",
+      "text": "Scout spotted mavis140/mavis-9070xt (possible effort, substance 56)."
+    },
+    {
+      "date": "2026-12-08",
+      "kind": "new",
+      "text": "Scout spotted alonesch/ViceTrack (tool, substance 42)."
+    },
+    {
+      "date": "2026-12-08",
+      "kind": "new",
+      "text": "Scout spotted ajeuphoria/gta6-review-sentiment (possible effort, substance 37)."
+    },
     {
       "date": "2026-12-08",
       "kind": "new",
@@ -11411,7 +11473,7 @@
     {
       "date": "2026-12-08",
       "kind": "new",
-      "text": "Scout spotted dankxylese/LeoTux (possible effort, substance 73)."
+      "text": "Scout spotted dankxylese/LeoTux (possible effort, substance 74)."
     },
     {
       "date": "2026-12-08",
@@ -11476,12 +11538,7 @@
     {
       "date": "2026-12-08",
       "kind": "new",
-      "text": "Scout spotted So-AFK-So/AFK-VI (possible effort, substance 67)."
-    },
-    {
-      "date": "2026-12-08",
-      "kind": "new",
-      "text": "Scout spotted AntiDajjal/m0-mod-menu (possible effort, substance 77)."
+      "text": "Scout spotted AntiDajjal/m0-mod-menu (possible effort, substance 80)."
     },
     {
       "date": "2026-12-08",
@@ -11526,7 +11583,7 @@
     {
       "date": "2026-12-08",
       "kind": "new",
-      "text": "Scout spotted caiocpl/victory-low-end (possible effort, substance 71)."
+      "text": "Scout spotted caiocpl/victory-low-end (possible effort, substance 70)."
     },
     {
       "date": "2026-12-08",
@@ -11546,12 +11603,12 @@
     {
       "date": "2026-12-08",
       "kind": "new",
-      "text": "Scout spotted PlayGreg6Web/playGreg6web (possible effort, substance 77)."
+      "text": "Scout spotted elgatosr330/gta6-scarlett-research (possible effort, substance 91)."
     },
     {
       "date": "2026-12-08",
       "kind": "new",
-      "text": "Scout spotted elgatosr330/gta6-scarlett-research (possible effort, substance 91)."
+      "text": "Scout spotted PlayGreg6Web/playGreg6web (possible effort, substance 77)."
     },
     {
       "date": "2026-12-08",
@@ -11666,11 +11723,6 @@
     {
       "date": "2026-12-08",
       "kind": "new",
-      "text": "Scout spotted Sc4rosAlt/HalyardPublic (possible effort, substance 80)."
-    },
-    {
-      "date": "2026-12-08",
-      "kind": "new",
       "text": "Scout spotted niansi12580/kestrel-next (possible effort, substance 90)."
     },
     {
@@ -11752,16 +11804,6 @@
       "date": "2026-12-08",
       "kind": "new",
       "text": "Scout spotted b1tninja/gta6 (tool, substance 37)."
-    },
-    {
-      "date": "2026-12-08",
-      "kind": "new",
-      "text": "Scout spotted letilav0/VISE (possible effort, substance 77)."
-    },
-    {
-      "date": "2026-12-08",
-      "kind": "new",
-      "text": "Scout spotted lobomfz/VIctory-xmem (possible effort, substance 83)."
     },
     {
       "date": "2026-12-08",
@@ -11989,12 +12031,26 @@
       "xbox series emulator"
     ],
     "x": "(\"gta 6\" OR \"gta vi\" OR gta6) (recomp OR emulator OR \"pc port\" OR scarlett) github.com -is:retweet",
-    "lastRun": "2026-12-08T10:22:48.315Z",
-    "lastSummary": "17 refreshed, 0 READMEs changed, 159 new candidates, 0 flagged.",
-    "lastDmcaCheck": "2026-12-08T10:22:48.315Z",
+    "lastRun": "2026-12-08T13:33:41.755Z",
+    "lastSummary": "17 refreshed, 0 READMEs changed, 155 new candidates, 0 flagged.",
+    "lastDmcaCheck": "2026-12-08T13:33:41.755Z",
     "lastEditorRun": "2026-11-26T09:13:40.493Z"
   },
   "headlines": [
+    {
+      "title": "Official GTA 6 PC port: Leaker thinks Rockstar might release game earlier but wanted to wait for next-gen CPUs",
+      "outlet": "Notebookcheck",
+      "link": "https://news.google.com/rss/articles/CBMi6gFBVV95cUxOSWVyWm1aNmpfaWhlZXFNSnB4Ty1BTGRGMlROb09WVmwzUmp3WkJURWp6aEdOTWNRaTVvYlZXTDQ1ekg1SEdGazQ2dXpJZjJtZkhHdllURUY3dTNUcEoyZWlPU1RCRjFkZVJ5Wjc3a2RXQ3M5WUxuNVc4NWMtY29BVWxIdzJ5dHdJTFd3aENRT0Vtd0h2Q2FHSGFMMTlIT3VHQWhRbnhodTFHdzR3MU8wNGRGMFBWR3NSYi1fY0dkcURqaUM3WmFzMWdSVFVwZ1MxUnk5WkdKc0NnNkJ0R0xBWjNwckM5YlRRSWc?oc=5",
+      "date": "2026-12-08T12:46:00.000Z",
+      "via": "Google News"
+    },
+    {
+      "title": "'GTA 6' illegal PC port now reportedly runs on handheld systems",
+      "outlet": "Mashable",
+      "link": "https://news.google.com/rss/articles/CBMimwFBVV95cUxPMjVwS3ZVcEVIRTUzcFVFYXdUQlNFcGJHVVFkdUYxUlV1emxPendIVjZ4WWNLR1JDQVVVcDJQYmM0YnlLWml5VTJXTGgxdksyRXF4MjhTLXVtVHFJRWxONTFKcmdXQVA4VnBIVGxSNmhJTWh1SUJxc05DYmFoSlpQNjhjekE0YWVVWURic1luTGl6TlgycGc1ZlFhTQ?oc=5",
+      "date": "2026-12-08T11:03:45.000Z",
+      "via": "Google News"
+    },
     {
       "title": "Someone already got an unofficial GTA 6 PC port running on their Lenovo Legion Go S handheld",
       "outlet": "PC Guide",
@@ -12021,6 +12077,20 @@
       "outlet": "Notebookcheck",
       "link": "https://news.google.com/rss/articles/CBMixwFBVV95cUxQWGhXQ1NQaUdIdWhqcXAwZXZJMjd1Y0dwendOUllEQXlGcVJhUm5MMHdoRTV0NXdzMXlabTBxS2tRdnFUbGlsZmVCMXgtc1lGek12ZjBweEs0cGs2S2NqckxMMHl4ZDJCc1JaWUQ5a2F4MkdjNXdqRkhFRkZJWFNzRU1OSkVuQ2N6ZE1CbGpzSndwNmpvaGJpdFA2X1ExREQ0bjc5QVZyNGRVb3ZEMFZTclJ3ckdwMk1EbUprdnNmZjNqZVRiQ3Nj?oc=5",
       "date": "2026-12-08T04:23:00.000Z",
+      "via": "Google News"
+    },
+    {
+      "title": "Unofficial GTA 6 PC build reaches 50 FPS on an RTX 5080 in new footage",
+      "outlet": "eGamers.io",
+      "link": "https://news.google.com/rss/articles/CBMilAFBVV95cUxNNGRRdVp2X0tidFJFUU5qczJldGNjRjZESnp4S053TTdlNllTZU5XMFF2TnNRVWc5cEdlLUdBOEpSRzhlcXhTQkhPZHhqZ3BXQ29ZR3NudC1YS0hxc1R6NEl6YzlQY3o3eU12ZDZTUVItbnNtLW4tWWVvc3AzY3VmZ3pxZ0VybWtZdzVVaWs0SDN0dWZ4?oc=5",
+      "date": "2026-12-07T23:30:27.000Z",
+      "via": "Google News"
+    },
+    {
+      "title": "GTA 6 PC Port – When Will Rockstar Bring the Game to Steam and Other Platforms?",
+      "outlet": "ComicBook.com",
+      "link": "https://news.google.com/rss/articles/CBMilAFBVV95cUxOZXc3R1N2OGJYWllBSkN2RjBDRlNBdE9tYXlrdkkxcllBVlBqS19hUGRyV0pYSUphRGlNRDlyR010QW1CRE9OVDE1MVhnLXBqM1I4T2FGZ2hya0dYSmtFN0ZkbFVFSjBwRG1RTm40LVNLYkN6SGtxemoxNXZkRVVXaDhlZE9HNHZGZ0JGN0VOZjk5Wkxi?oc=5",
+      "date": "2026-12-07T19:30:00.000Z",
       "via": "Google News"
     },
     {
@@ -12056,13 +12126,6 @@
       "outlet": "Rock Paper Shotgun",
       "link": "https://news.google.com/rss/articles/CBMiaEFVX3lxTE5ocE5qR3BIQ0hKS24tTEhTWWtLX243Y2FUZDVIQUtMSVdnUkdQUDRSRDdiaXFjTEhJU2RYaDQxMHRlVEY2MF9wZzU3S0c1ZndHNm11anJ6UmVPQWdUTzJHb0EwTnJXTVFq?oc=5",
       "date": "2026-12-07T16:40:30.000Z",
-      "via": "Google News"
-    },
-    {
-      "title": "'GTA 6' illegal PC port now reportedly runs on handheld systems",
-      "outlet": "Yahoo Tech",
-      "link": "https://news.google.com/rss/articles/CBMigAFBVV95cUxOLVBEbm94NlpTMW9nd3JjLWxPTURWVVIxaVpMRVRiekVfeVlQNndhTnRVNFBzSVZmRlV0NlhOUEJhZzNYUlJ1TFlQOU01cGUwS2JUX2VWT1N2ajJqWkE0cHNNLVBqLTQ4Qnd4Qmc3QlFiNkctV3A5OW1jak54TW12Rg?oc=5",
-      "date": "2026-12-07T16:39:05.000Z",
       "via": "Google News"
     },
     {
@@ -12129,6 +12192,13 @@
       "via": "Bing News"
     },
     {
+      "title": "GTA 6 PC port FPS estimator predicts how each unofficial build runs on your PC",
+      "outlet": "TweakTown",
+      "link": "https://news.google.com/rss/articles/CBMixgFBVV95cUxOaGx3ZVpEY3lWTVRWR0dkdThXcjZsaVFkVVJXSHNUQWV5TV8xVTB6R0Yxd3BwOGdGT3FMLU5NV0dUX2RaeUdoeUplUlJCVXZPc2VwaHBodjJMQlRhRVVWVy1leDVNN1RSdWhqWWVscHFuRHZnTFhGWlcyOFhYS0Z2RUd4M09tN192clFiTW05NlMyVEg0aUczUnBtT0I5ZGdvMkJQMVpBclVkTDFjLVVYU2JxenpUQmZNWW8xSEhlLUpxaVZUd0E?oc=5",
+      "date": "2026-12-07T10:46:02.000Z",
+      "via": "Google News"
+    },
+    {
       "title": "Finally playable? GTA 6 PC port makes unexpected progress, hits nearly 30 FPS",
       "outlet": "Notebookcheck",
       "link": "https://news.google.com/rss/articles/CBMivAFBVV95cUxQRno3Mk4tS19zWWxueV9zeGJ2SDM5VzlSQVMwbDNfUVYwRElwZ01lZkNyT2x1NHZtOUJ1aWNPQVNHRENqd0pOQkMzSWJuQjl1ZFA1SU9vTG5pR2kwSk00Ykt6OE9pYjFZelB6V0sxV2ZOalIzcGRYcEdtajZtVkFaVzhuU0lHUGxaS1R4WWZLSV9UX2JaTTlXRVBjR3NzZ0xBWkQ4Y2t5ZGZONkJsMUVxR2NiT3RkeHR0NFIyWA?oc=5",
@@ -12164,45 +12234,17 @@
       "via": "Google News"
     },
     {
+      "title": "GTA 6’s Unofficial PC Port Is Making Progress, with RTX 5080 Players Hitting 50 FPS",
+      "outlet": "Beebom",
+      "link": "https://news.google.com/rss/articles/CBMiZ0FVX3lxTE42NHk4V3BOMjkwMG9Pb0pPdmJhMk9pZ24tejVhOEdFWWotVXc0am1MVWhlWTJRWVJrQ3dZTmZSZmdZcDhNSW1tQy05UlhjU3h6MFZzeF9GM1l0c2tBSjV3R1hpUF9WclXSAWxBVV95cUxPeVlscTBWbENGZ2RzcWo5MjVBV2RVdnBPMXVmbmt6TDhGMG4wSFlfSHBzUlRPSy0yOUNCTWRxSkRxaHZXbG9LNUUzN0lDd1RhNDYtMHAzSDVwU2RrMTBxcDVDNU5uMWhURzNYcHE?oc=5",
+      "date": "2026-12-07T07:23:33.000Z",
+      "via": "Google News"
+    },
+    {
       "title": "Take-Two seeks Discord account data over GTA 6 leak, could affect 80,000 users",
       "outlet": "SomeOrdinaryGamers on MSN",
       "link": "https://www.msn.com/en-us/news/other/take-two-seeks-discord-account-data-over-gta-6-leak-could-affect-80000-users/vi-AA2aOggi",
       "date": "2026-12-07T06:47:58.000Z",
-      "via": "Bing News"
-    },
-    {
-      "title": "GTA 6 PC Port – When Will Rockstar Bring the Game to Steam and Other Platforms?",
-      "outlet": "ComicBook.com",
-      "link": "https://comicbook.com/gaming/feature/gta-6-pc-release-steam-grand-theft-auto-vi-explained/",
-      "date": "2026-12-07T06:30:00.000Z",
-      "via": "Bing News"
-    },
-    {
-      "title": "Unofficial GTA 6 PC port runs on Lenovo’s Legion Go S handheld",
-      "outlet": "Notebookcheck",
-      "link": "https://news.google.com/rss/articles/CBMiqwFBVV95cUxQNGtkZGhaSzVsVjR5SWl3TGQ2V0VZUkt3Ri0yY294a2RrZkhFYUM3dVFmZnJLcDdEQVVneUZCVkhVd2RqcG52M2pWOEhjRml4N0F5OHNLbHlWeVJpUEoxZ0FrSHJvLUVxNHA3SU1vcTIxdWtIeFZFcWUwM2ttOXlxUkVkVU9YdmNJeUN6d0llcFgySnBSbktYcFRIUC1DcXlCVDhqYzE0aDF0dzg?oc=5",
-      "date": "2026-12-07T05:55:00.000Z",
-      "via": "Google News"
-    },
-    {
-      "title": "GTA 6 PC port FPS estimator predicts how each unofficial build runs on your PC",
-      "outlet": "TweakTown",
-      "link": "https://www.tweaktown.com/news/115143/gta-6-pc-port-fps-estimator-predicts-how-each-unofficial-build-runs-on-your-pc/index.html",
-      "date": "2026-12-07T03:01:00.000Z",
-      "via": "Bing News"
-    },
-    {
-      "title": "Mudahar: PS5 emulation could let GTA 6 run on PC before a native release",
-      "outlet": "SomeOrdinaryGamers on MSN",
-      "link": "https://www.msn.com/en-us/gaming/pc-games/mudahar-ps5-emulation-could-let-gta-6-run-on-pc-before-a-native-release/vi-AA2fJT6u",
-      "date": "2026-12-07T02:50:42.000Z",
-      "via": "Bing News"
-    },
-    {
-      "title": "GTA 6 live: Take-Two Interactive quietly reveals key PC port detail",
-      "outlet": "MSN",
-      "link": "https://www.msn.com/en-za/gaming/rockstar-games/gta-6-live-take-two-interactive-quietly-reveals-key-pc-port-detail/ar-AA2j1PgI",
-      "date": "2026-12-07T02:24:00.000Z",
       "via": "Bing News"
     }
   ],

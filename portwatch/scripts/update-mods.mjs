@@ -7,7 +7,7 @@
 //
 // Any public repository, licensed or not (owner, 2026-12-08): cards show the licence, "Custom licence" when GitHub
 // can't name it, or "No licence". A deleted repository is hidden and an archived one marked. Stars are kept per day for 35 days, for "Trending" (stars gained
-// in the last 7 days) and the Pick of the week. Repo text is untrusted: the pages escape everything.
+// in the last 7 days) and the Pick of the day. Repo text is untrusted: the pages escape everything.
 import { readFile, writeFile } from 'node:fs/promises';
 import { MOD_STALE_DAYS } from '../assets/js/mods-shared.js';
 
@@ -22,15 +22,8 @@ const headers = {
 };
 
 const today = new Date().toISOString().slice(0, 10);
-// The ISO week, e.g. 2026-W50: the Pick of the week stays put until the next one.
-function isoWeek(d = new Date()) {
-  const t = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate()));
-  const day = t.getUTCDay() || 7;
-  t.setUTCDate(t.getUTCDate() + 4 - day);
-  const y = t.getUTCFullYear();
-  const w = Math.ceil(((t - Date.UTC(y, 0, 1)) / DAY + 1) / 7);
-  return `${y}-W${String(w).padStart(2, '0')}`;
-}
+// A mod that was Pick of the day rests this many days before it can be picked again (fewer while the shelves are small).
+const PICK_REST_DAYS = 5;
 
 async function gh(path, accept) {
   const res = await fetch(`https://api.github.com${path}`, { headers: accept ? { ...headers, Accept: accept } : headers, signal: AbortSignal.timeout(15000) });
@@ -132,18 +125,24 @@ for (const m of api.mods || []) {
   const weekAgo = new Date(Date.now() - 7 * DAY).toISOString().slice(0, 10);
   const base = Object.keys(h).sort().find((d) => d >= weekAgo);
   entry.trending = entry.gh && base ? Math.max(0, entry.gh.stars - h[base]) : 0;
+  // Stars since yesterday's last count, for the Pick of the day.
+  const yesterday = new Date(Date.now() - DAY).toISOString().slice(0, 10);
+  entry.today = entry.gh && h[yesterday] != null ? Math.max(0, entry.gh.stars - h[yesterday]) : 0;
   entry.stale = Boolean(entry.gh?.pushedAt && Date.now() - Date.parse(entry.gh.pushedAt) > MOD_STALE_DAYS * DAY);
   mods.push(entry);
 }
 
-// Pick of the week: the shown mod that gained the most stars this week (then the most liked, then the most
-// starred), chosen once per ISO week and kept while it stays on the shelves.
+// Pick of the day (owner, 2026-12-08; was Pick of the week): chosen once per UTC day and kept while it stays on
+// the shelves. The shown mod that gained the most stars since yesterday, then the most this week, the most liked
+// and the most starred, leaving out the last few days' picks so the card moves round the shelves instead of
+// showing the same top mod every day.
 const shown = mods.filter((m) => !m.hidden && !m.gh?.archived && !m.stale);
-const week = isoWeek();
-let pick = old.pick?.week === week && shown.some((m) => m.id === old.pick.id) ? old.pick : null;
+let pick = old.pick?.day === today && shown.some((m) => m.id === old.pick.id) ? old.pick : null;
 if (!pick && shown.length) {
-  const best = [...shown].sort((a, b) => b.trending - a.trending || b.likes - a.likes || (b.gh?.stars || 0) - (a.gh?.stars || 0))[0];
-  pick = { id: best.id, week };
+  const recent = (old.pick?.recent || []).slice(0, Math.min(PICK_REST_DAYS, shown.length - 1));
+  const pool = shown.filter((m) => !recent.includes(m.id));
+  const best = [...pool].sort((a, b) => b.today - a.today || b.trending - a.trending || b.likes - a.likes || (b.gh?.stars || 0) - (a.gh?.stars || 0))[0];
+  pick = { id: best.id, day: today, recent: [best.id, ...recent].slice(0, PICK_REST_DAYS) };
 }
 
 const out = { updated: new Date().toISOString(), pick, testers: api.testers || 0, mods, waiting, history };

@@ -56,7 +56,8 @@ jobs:
         run: echo "levels=${{ steps.marker.outputs.cache-hit != 'true' }}" >> "$GITHUB_OUTPUT"
 
       - name: Score the reports
-        run: node scripts/lab-aggregate.mjs --publish ${{ steps.hour.outputs.levels == 'true' && '--hourly' || '' }}
+        # A manual run sends every tester's levels; a scheduled one only those whose reliability changed.
+        run: node scripts/lab-aggregate.mjs --publish ${{ steps.hour.outputs.levels == 'true' && '--hourly' || '' }} ${{ github.event_name == 'workflow_dispatch' && '--all-levels' || '' }}
         env:
           LAB_ADMIN_TOKEN: ${{ secrets.LAB_ADMIN_TOKEN }}
           LAB_WEBHOOK_RESULTS: ${{ secrets.LAB_WEBHOOK_RESULTS }}
@@ -106,7 +107,8 @@ jobs:
     uses: ./.github/workflows/pages.yml
     secrets: inherit
 
-  # About 15 minutes at ~1,300 testers (the API relevels every one); 15 was nearly hit on 2026-11-30.
+  # Sending every tester took ~15 minutes at ~1,300 testers and passed 40 by 2026-12-07; since 12-08 only testers
+  # whose reliability changed are sent (a manual run still sends all).
   levels:
     needs: score
     if: needs.score.outputs.levels == 'true'

@@ -1,4 +1,4 @@
-// The homepage's Mods strip (#mods, between the race and the deals banner): the Pick of the week, four more mods,
+// The homepage's Mods strip (#mods, between the race and the deals banner): the Pick of the day, four more mods,
 // and the categories as links into the full catalogue (mods/). Small on purpose: the catalogue is its own page.
 // Everything comes from data/mods.json (scripts/update-mods.mjs), whose repo text is untrusted, so it's escaped.
 import { MOD_CATEGORIES, modCategory, modCats, modVerdict } from './mods-shared.js';

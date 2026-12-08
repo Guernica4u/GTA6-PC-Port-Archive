@@ -7,12 +7,14 @@
 //     Reports are no longer flagged (owner, 2026-12-01); the first call asks the API to lift any flag still
 //     standing, with its points.
 //  5. Posts score changes to #results and anything odd (a burst of new accounts, a big jump) to #owner-desk.
-// Steps 1-3 take seconds; step 4 takes about 15 minutes (it relevels every tester, ~1,300 on 2026-12-01). Run
+// Steps 1-3 take seconds; step 4 took about 15 minutes when it relevelled every tester (~1,300 on 2026-12-01)
+// and over 40 by 2026-12-07, so since 12-08 it sends only testers whose reliability changed. Run
 // in one go, the scores waited for it before they could be committed, so the workflow runs two parts
 // (2026-12-01, after the owner saw cards up to 2.5 hours old):
 //   --publish            steps 1-3 and 5, and saves step 4's input to lab-users.json; the workflow then
 //                        commits and deploys the scores. --hourly also posts the "burst of new accounts"
-//                        warnings, which would otherwise repeat every 15 minutes.
+//                        warnings, which would otherwise repeat every 15 minutes. --all-levels puts every
+//                        tester in lab-users.json, not just those whose reliability changed.
 //   --levels             step 4 from lab-users.json (a separate job, once an hour).
 //   (no flag)            everything in one go, as before.
 // Usage: LAB_ADMIN_TOKEN=… node scripts/lab-aggregate.mjs [--publish [--hourly] | --levels] [--dry-run]
@@ -117,8 +119,18 @@ const same = JSON.stringify({ ...out, updated: null }) === JSON.stringify({ ...p
 if (same) console.log('Scores unchanged: community.json left as it is.');
 else await writeFile(OUT, `${JSON.stringify(out, null, 2)}\n`);
 
-if (PUBLISH) await writeFile(USERS, JSON.stringify(result.users));
-else await sendLevels(result.users);
+// Only testers whose reliability moved are sent (2026-12-08). Sending all ~2,000+ every hour had outgrown the
+// levels job's 40-minute limit (cut off 4 times on 12-07/08). Nothing else in the send matters: levels come
+// from reports, builds, evidence and points alone, and every route that changes those relevels the tester
+// itself; no level needs account age. --all-levels (a manual run) still sends everyone.
+const ALL_LEVELS = !PUBLISH || args.includes('--all-levels');
+const toSend = ALL_LEVELS ? result.users : Object.fromEntries(Object.entries(result.users).filter(([id, u]) => {
+  const stored = Number(users[id]?.reliability);
+  return !Number.isFinite(stored) || Math.abs(stored - u.reliability) >= 0.0005;
+}));
+console.log(`Levels: ${Object.keys(toSend).length} of ${Object.keys(result.users).length} testers to send.`);
+if (PUBLISH) await writeFile(USERS, JSON.stringify(toSend));
+else await sendLevels(toSend);
 
 // 5. Tell the server.
 if (lines.length) await post(process.env.LAB_WEBHOOK_RESULTS, ['**Lab scoring run**', ...lines].join('\n'));
