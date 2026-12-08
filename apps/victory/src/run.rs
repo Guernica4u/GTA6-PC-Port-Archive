@@ -450,6 +450,12 @@ pub fn run(
             victory_loader::watchdog::apply_asked(image.base(), size, &hash);
             // Series X with Series S's streaming heap (`VICTORY_TILE_HEAP_MB`).
             victory_loader::memory_budget::apply_asked(image.base(), size);
+            // Expand RtBvhHeap + backing Heap 2 WC slab when HWRT is requested
+            // (`VICTORY_HWRT_BVH_HEAP_MB`, opt-in; auto-1000 MiB when
+            // `VICTORY_HWRT_NO_COMPACT=1`).
+            if victory_gpu::hwrt::requested() {
+                victory_loader::rt_bvh_heap::apply_asked(image.base(), size);
+            }
             // The title's 16-bit range allocator: hold its lock across the
             // slot check and refuse the -1 sentinel (`VICTORY_RANGE_ALLOCATOR_FIX`).
             victory_loader::range_allocator::apply_asked(image.base(), size, &hash);

@@ -50,6 +50,8 @@ pub(crate) mod publish;
 pub mod range_allocator;
 pub mod resolution;
 pub mod resolve;
+#[cfg(windows)]
+pub mod rt_bvh_heap;
 pub mod rt_preset;
 pub mod stream_limits;
 pub mod queue_hook;
