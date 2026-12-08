@@ -555,23 +555,36 @@ pub fn run(
     // The frame rate (VICTORY_FRAME_INTERVAL_MS, off without it): our frame
     // clock ticks at that interval (victory-gpu), and the title is given
     // the matching rate in place of its setting's 30 (VICTORY_TITLE_FPS
-    // overrides it; `off` leaves the title alone).
+    // overrides it; `off` leaves the title alone). Without an interval at
+    // launch, with the overlay's menu (its Framerate cap) on, the title's
+    // reads are still patched at its own 30 so a cap picked while playing
+    // reaches it at once (gamingwithhomie/larp#3576, #3556: frames in flight
+    // used to carry the old interval, so a change needed a second one).
     #[cfg(windows)]
-    if execute && let Some(ms) = victory_loader::frame_rate::asked_interval_ms() {
-        use victory_loader::frame_rate::{Patched, SITES, apply, title_interval_us, title_rate};
+    if execute {
+        use victory_loader::frame_rate::{Patched, SITES, apply, initial_rate, title_interval_us, title_rate};
         let asked = std::env::var("VICTORY_TITLE_FPS").ok();
-        match title_rate(ms, asked.as_deref()) {
+        let ms = victory_loader::frame_rate::asked_interval_ms();
+        let overlay = victory_gpu::overlay::is_enabled();
+        match initial_rate(ms, asked.as_deref(), overlay) {
             Some(rate) => {
                 let size = image.info().size_of_image as usize;
                 // SAFETY: the image stays mapped and nothing of it has run yet.
                 let done = unsafe { apply(image.base(), size, rate, &SITES) };
                 let patched = done.iter().filter(|d| **d == Patched::Done).count();
-                println!(
-                    "frame rate: our clock {ms} ms; the title's rate {rate} ({patched} of {} reads of its setting patched; it asks for {} us at 60 Hz)",
-                    SITES.len(),
-                    title_interval_us(rate, false)
-                );
-                // The menu's cap while playing.
+                match ms {
+                    Some(ms) => println!(
+                        "frame rate: our clock {ms} ms; the title's rate {rate} ({patched} of {} reads of its setting patched; it asks for {} us at 60 Hz)",
+                        SITES.len(),
+                        title_interval_us(rate, false)
+                    ),
+                    None => println!(
+                        "frame rate: the overlay's Framerate cap; the title's rate {rate} ({patched} of {} reads of its setting patched; it follows the menu at once)",
+                        SITES.len()
+                    ),
+                }
+                // The menu's cap while playing: the title's reads and what it
+                // already made of them, rewritten at once.
                 if asked.is_none() {
                     let base = image.base();
                     victory_hle::modules::fidelityfx::on_frame_interval(move |ms| {
@@ -582,7 +595,11 @@ pub fn run(
                     });
                 }
             }
-            None => println!("frame rate: our clock {ms} ms; the title's own rate (30) left as it is"),
+            None => {
+                if let Some(ms) = ms {
+                    println!("frame rate: our clock {ms} ms; the title's own rate (30) left as it is");
+                }
+            }
         }
     }
     // The title's per-frame constant ring (VICTORY_TITLE_CBV_ALIGN,
