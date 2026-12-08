@@ -779,6 +779,34 @@ impl Module {
         }
     }
 
+    /// Whether `v` is a DXIL `FMax(k, x)` with finite `k > 0.0` or `FMin(k, x)`
+    /// with finite `k < 0.0`. Because DXIL `FMax`/`FMin` suppress `NaN` (returning
+    /// the non-NaN operand `k`), the result is guaranteed never `NaN` and strictly
+    /// bounded away from `0.0` (possibly `+-inf`, for which `finite / +-inf = 0.0`
+    /// is still finite).
+    fn nonzero_fminmax_clamp(&self, v: V) -> bool {
+        let V::Inst(i) = self.strip(v) else {
+            return false;
+        };
+        let Op::Call(_, args) = &self.insts[i as usize].op else {
+            return false;
+        };
+        let [op, a, b] = args.as_slice() else {
+            return false;
+        };
+        match self.int_k(*op) {
+            Some((_, 35)) => {
+                self.float_k(*a).is_some_and(|k| k.is_finite() && k > 0.0)
+                    || self.float_k(*b).is_some_and(|k| k.is_finite() && k > 0.0)
+            }
+            Some((_, 36)) => {
+                self.float_k(*a).is_some_and(|k| k.is_finite() && k < 0.0)
+                    || self.float_k(*b).is_some_and(|k| k.is_finite() && k < 0.0)
+            }
+            _ => false,
+        }
+    }
+
     /// Whether `v` (already known finite by [`Module::bounded_in`]) is
     /// guaranteed `>= 0.0` (exact, no approximations).
     fn exact_nonneg(&self, v: V, depth: u32, joins: bool) -> bool {
@@ -808,11 +836,32 @@ impl Module {
                     (6 | 22, [x]) => self.bounded_in(*x, depth, joins).is_some(),
                     (21, [x]) => self.bounded_in(*x, depth, joins).is_some_and(|e| e <= 6.0),
                     (24, [x]) => self.bounded_in(*x, depth, joins).is_some() && self.exact_nonneg(*x, depth, joins),
+                    (26..=29, [x]) => self.exact_nonneg(*x, depth, joins),
                     (35, [a, b]) => {
                         (self.exact_nonneg(*a, depth, joins) && self.bounded_in(*b, depth, joins).is_some())
                             || (self.exact_nonneg(*b, depth, joins) && self.bounded_in(*a, depth, joins).is_some())
                     }
-                    (36, [a, b]) => self.exact_nonneg(*a, depth, joins) && self.exact_nonneg(*b, depth, joins),
+                    (36, [a, b]) => {
+                        if self.exact_nonneg(*a, depth, joins) && self.exact_nonneg(*b, depth, joins) {
+                            return true;
+                        }
+                        // `FMin(FMax(u, k_lo >= 0.0), k_hi >= 0.0)` is in `[0.0, k_hi]`
+                        // even when `u` is unbounded/NaN (`FMax` suppresses NaN and clamps
+                        // `< k_lo`, and `FMin` clamps `+inf` to `k_hi`).
+                        for (inner, hi_v) in [(*a, *b), (*b, *a)] {
+                            if self.float_k(hi_v).is_some_and(|k| k.is_finite() && k >= 0.0)
+                                && let V::Inst(ji) = self.strip(inner)
+                                && let Op::Call(_, iargs) = &self.insts[ji as usize].op
+                                && let [iop, ia, ib] = iargs.as_slice()
+                                && self.int_k(*iop) == Some((32, 35))
+                                && (self.float_k(*ia).is_some_and(|k| k.is_finite() && k >= 0.0)
+                                    || self.float_k(*ib).is_some_and(|k| k.is_finite() && k >= 0.0))
+                            {
+                                return true;
+                            }
+                        }
+                        false
+                    }
                     (46, [a, b, c]) => {
                         self.exact_nonneg(*c, depth, joins)
                             && ((self.strip(*a) == self.strip(*b) && self.bounded_in(*a, depth, joins).is_some())
@@ -973,10 +1022,13 @@ impl Module {
             Op::Bin(_, _, _) if half => true,
             Op::Bin(Bin::SDiv | Bin::UDiv, a, b) if float => {
                 // (A quotient by a constant that is not zero, or by a value
-                // kept strictly above or below 0, of a finite number.)
+                // kept strictly above or below 0, of a finite number; also
+                // `FMax(k > 0, x)` / `FMin(k < 0, x)` which suppress NaN in DXIL
+                // and stay `>= k` / `<= k`, with `finite / +-inf = 0.0` finite.)
                 let by = self.float_k(*b).is_some_and(|k| k != 0.0 && k.is_finite())
                     || self.floor(*b, nf).is_some_and(|f| f > 0.0)
-                    || self.ceiling(*b, nf).is_some_and(|c| c < 0.0);
+                    || self.ceiling(*b, nf).is_some_and(|c| c < 0.0)
+                    || self.nonzero_fminmax_clamp(*b);
                 !by || bad(*a)
             }
             Op::Bin(Bin::Add | Bin::Sub | Bin::Mul, a, b) if float => bad(*a) || bad(*b),
@@ -2186,24 +2238,40 @@ impl Module {
             Op::Cmp(p, a, b) if p <= pred::TRUE => {
                 // Two float constants compare one way (`v_mul_legacy` asks
                 // whether its constant factor is zero).
-                let (V::Const(x), V::Const(y)) = (a, b) else {
-                    return None;
-                };
-                let (Const::Float(x), Const::Float(y)) =
-                    (&self.consts[x as usize].1, &self.consts[y as usize].1)
-                else {
-                    return None;
-                };
-                let (x, y) = (f32::from_bits(*x), f32::from_bits(*y));
-                let unordered = x.is_nan() || y.is_nan();
-                // Bits 0-2 of a predicate: equal, greater, less; bit 3:
-                // or unordered.
-                let holds = if unordered {
-                    p & 8 != 0
+                if let (Some(x), Some(y)) = (self.float_k(a), self.float_k(b)) {
+                    let unordered = x.is_nan() || y.is_nan();
+                    // Bits 0-2 of a predicate: equal, greater, less; bit 3:
+                    // or unordered.
+                    let holds = if unordered {
+                        p & 8 != 0
+                    } else {
+                        (p & 1 != 0 && x == y) || (p & 2 != 0 && x > y) || (p & 4 != 0 && x < y)
+                    };
+                    return Some(self.bool(holds));
+                }
+                // Exact magnitude bound: if `x` is finite with `|x| <= 2^e < |k|`
+                // (`k != 0`), then `x < k` (for `k > 0`) or `x > k` (for `k < 0`)
+                // strictly, folding `v_cvt_i32_f32`/`v_cvt_u32_f32` overflow checks.
+                let (x, k, eff_p) = if let Some(k) = self.float_k(b) {
+                    (a, k, p)
                 } else {
-                    (p & 1 != 0 && x == y) || (p & 2 != 0 && x > y) || (p & 4 != 0 && x < y)
+                    let k = self.float_k(a)?;
+                    let sw = (p & 9) | ((p & 2) << 1) | ((p & 4) >> 1);
+                    (b, k, sw)
                 };
-                Some(self.bool(holds))
+                if k.is_finite()
+                    && k != 0.0
+                    && let Some(e) = self.bounded_in(x, 8, true)
+                    && 2.0f32.powf(e) < k.abs()
+                {
+                    let holds = if k > 0.0 {
+                        (eff_p & 4) != 0
+                    } else {
+                        (eff_p & 2) != 0
+                    };
+                    return Some(self.bool(holds));
+                }
+                None
             }
             Op::Cmp(p, a, b) => {
                 if !(pred::EQ..=pred::SLE).contains(&p) {
@@ -2451,6 +2519,30 @@ impl Module {
                         }
                         None
                     }
+                    Cast::FpToUi => {
+                        if let V::Inst(xi) = x
+                            && let Op::Call(f, ref args) = self.insts[xi as usize].op
+                            && self.funcs[f as usize].name == "dx.op.binary.f32"
+                            && let [op_v, a, b] = args.as_slice()
+                            && self.int_k(*op_v) == Some((32, 35))
+                        {
+                            let inner = if self.float_k(*b) == Some(0.0) {
+                                Some(*a)
+                            } else if self.float_k(*a) == Some(0.0) {
+                                Some(*b)
+                            } else {
+                                None
+                            };
+                            if let Some(src) = inner
+                                && self.bounded_in(src, 8, true).is_some()
+                                && self.exact_nonneg(src, 8, true)
+                            {
+                                self.insts[i as usize].op = Op::Cast(Cast::FpToUi, src);
+                                *changed = true;
+                            }
+                        }
+                        None
+                    }
                     _ => None,
                 }
             }
@@ -2479,6 +2571,20 @@ impl Module {
                     }
                     if a == b && self.bounded(a, 4).is_some() {
                         return Some(a);
+                    }
+                    // Exact range-redundant FMax/FMin elimination:
+                    // - `FMax(x, k)` with finite `k < 0` and `|x| <= 2^e < |k|` -> `x`
+                    // - `FMin(x, k)` with finite `k > 0` and `|x| <= 2^e < k` -> `x`
+                    for (var, kv) in [(a, b), (b, a)] {
+                        if let Some(k) = self.float_k(kv)
+                            && k.is_finite()
+                            && k != 0.0
+                            && ((code == 35 && k < 0.0) || (code == 36 && k > 0.0))
+                            && let Some(e) = self.bounded_in(var, 8, true)
+                            && 2.0f32.powf(e) < k.abs()
+                        {
+                            return Some(var);
+                        }
                     }
                     let same_op = |v: V| -> Option<(V, V)> {
                         let V::Inst(vi) = v else { return None };
@@ -2633,13 +2739,28 @@ impl Module {
                     }
                 }
                 match (code, &args[1..]) {
-                    // `Saturate(Saturate(x)) -> Saturate(x)` (op 7).
+                    // `Saturate(Saturate(x)) -> Saturate(x)` and
+                    // `Saturate(FMax(x, x)) / Saturate(FMin(x, x)) -> Saturate(x)` (op 7).
                     (7, &[x]) => {
                         if let V::Inst(xi) = x
                             && let Op::Call(_, ref inner) = self.insts[xi as usize].op
-                            && inner.first().and_then(|v| self.int_k(*v)).is_some_and(|k| k.1 == 7)
                         {
-                            return Some(x);
+                            if inner.first().and_then(|v| self.int_k(*v)).is_some_and(|k| k.1 == 7) {
+                                return Some(x);
+                            }
+                            if inner.len() == 3
+                                && inner
+                                    .first()
+                                    .and_then(|v| self.int_k(*v))
+                                    .is_some_and(|k| matches!(k.1, 35 | 36))
+                                && inner[1] == inner[2]
+                            {
+                                let src = inner[1];
+                                if let Op::Call(_, ref mut cur_args) = self.insts[i as usize].op {
+                                    cur_args[1] = src;
+                                    *changed = true;
+                                }
+                            }
                         }
                         None
                     }
@@ -2783,6 +2904,80 @@ impl Module {
             Op::Load(p) => Key::Load(*p),
             _ => return None,
         })
+    }
+
+    /// Whether instruction `i` can modify or synchronize global texture memory
+    /// (potentially aliasing a read-only Texture SRV): texture UAV stores,
+    /// texture UAV atomics, unknown write calls, and global/TG UAV barriers.
+    /// LDS / private `Op::Store`/`Op::AtomicRmw`/`Op::CmpXchg`, `storeOutput*`,
+    /// `rawBufferStore*`/`bufferStore*`, `rayQuery_*`, and LDS-only barriers
+    /// cannot modify a Texture SRV.
+    fn is_global_texture_write(&self, effects: &[Effect], i: u32) -> bool {
+        if self.class(effects, i) != Effect::Writes {
+            return false;
+        }
+        match &self.insts[i as usize].op {
+            Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => false,
+            Op::Call(f, args) => {
+                let name = self.funcs[*f as usize].name.as_str();
+                let short = name.strip_prefix("dx.op.").unwrap_or(name);
+                if short.starts_with("storeOutput")
+                    || short.starts_with("storePatchConstant")
+                    || short.starts_with("storeVertexOutput")
+                    || short.starts_with("storePrimitiveOutput")
+                    || short.starts_with("setMeshOutputCounts")
+                    || short.starts_with("emitStream")
+                    || short.starts_with("cutStream")
+                    || short.starts_with("discard")
+                    || short.starts_with("rawBufferStore")
+                    || short.starts_with("bufferStore")
+                    || short.starts_with("rayQuery_")
+                    || short == "allocateRayQuery"
+                {
+                    return false;
+                }
+                if short == "barrier" {
+                    return args.get(1).and_then(|v| self.int_k(*v)).is_none_or(|(_, m)| m & 6 != 0);
+                }
+                true
+            }
+            _ => true,
+        }
+    }
+
+    /// For a read-only Texture SRV `dx.op.textureLoad.*` or `dx.op.sampleLevel.*`
+    /// or `dx.op.sampleCmpLevelZero.*` (`ResourceProperties` kind `1..=9`, with
+    /// UAV/ROV/coherent bits clear), returns `(func, args)`.
+    fn srv_texture_read(&self, i: u32) -> Option<(u32, &[V])> {
+        let Op::Call(f, args) = &self.insts[i as usize].op else {
+            return None;
+        };
+        let fname = self.funcs[*f as usize].name.as_str();
+        if !(fname.starts_with("dx.op.textureLoad.")
+            || fname.starts_with("dx.op.sampleLevel.")
+            || fname.starts_with("dx.op.sampleCmpLevelZero."))
+        {
+            return None;
+        }
+        let V::Inst(handle) = *args.get(1)? else {
+            return None;
+        };
+        let Op::Call(annotate, a) = &self.insts[handle as usize].op else {
+            return None;
+        };
+        if self.funcs[*annotate as usize].name != "dx.op.annotateHandle" {
+            return None;
+        }
+        let V::Const(props) = *a.get(2)? else {
+            return None;
+        };
+        let Const::Aggregate(words) = &self.consts[props as usize].1 else {
+            return None;
+        };
+        let Some((32, kind)) = self.int_k(V::Const(*words.first()?)) else {
+            return None;
+        };
+        (1..=9).contains(&kind).then_some((*f, args.as_slice()))
     }
 
     /// Whether instruction `i` can modify or synchronize global buffer memory
@@ -3702,6 +3897,29 @@ impl Module {
         ok
     }
 
+    /// True if `idx` is a constant-coordinate `dx.op.textureLoad.*` on a
+    /// wave-uniform read-only Texture SRV (`ResourceProperties` kind `1..=9`).
+    /// Hardware bounds checks return 0 out-of-bounds with no faults, and
+    /// constant coordinates ensure only scalar/uniform LUT reads hoist out of
+    /// loops (never speculative divergent per-lane texture fetches).
+    fn is_hoistable_const_srv_texture_load(&self, idx: u32, global_uni: &[bool]) -> bool {
+        let Some((f, args)) = self.srv_texture_read(idx) else {
+            return false;
+        };
+        if !self.funcs[f as usize].name.starts_with("dx.op.textureLoad.") {
+            return false;
+        }
+        let is_u = |v: V| match v {
+            V::Const(_) | V::Global(_) | V::Func(_) => true,
+            V::Inst(u) => global_uni[u as usize],
+        };
+        args.get(1).is_some_and(|&h| is_u(h))
+            && args.iter().skip(2).all(|&a| {
+                matches!(a, V::Const(c) if matches!(self.consts[c as usize].1, Const::Undef))
+                    || self.int_k(a).is_some()
+            })
+    }
+
     /// True if `idx` is a constant-offset `dx.op.rawBufferLoad.*` on a read-only
     /// `ByteAddressBuffer` SRV (`ResourceProperties` kind 11). Hardware bounds
     /// checks guarantee out-of-bounds returns 0 with no faults, so hoisting it
@@ -3788,17 +4006,17 @@ impl Module {
                     .collect();
                 let loop_no_buf_write = hoist_raw_srv
                     && loop_blocks.iter().all(|&b| {
-                        self.blocks[b].body.iter().all(|&id| {
-                            self.class(&effects, id) != Effect::Writes
-                                || matches!(
-                                    &self.insts[id as usize].op,
-                                    Op::Call(f, _)
-                                        if self.funcs[*f as usize]
-                                            .name
-                                            .starts_with("dx.op.textureStore.")
-                                )
-                        })
+                        self.blocks[b]
+                            .body
+                            .iter()
+                            .all(|&id| !self.is_global_buffer_write(&effects, id))
                     });
+                let loop_no_tex_write = loop_blocks.iter().all(|&b| {
+                    self.blocks[b]
+                        .body
+                        .iter()
+                        .all(|&id| !self.is_global_texture_write(&effects, id))
+                });
                 let mut hoisted = Vec::new();
                 for &b in &loop_blocks {
                     let in_header = b == h;
@@ -3806,7 +4024,9 @@ impl Module {
                     let mut keep = Vec::with_capacity(body.len());
                     for id in body {
                         let hoistable = self.is_hoistable_pure(&effects, &global_uni, id, in_header)
-                            || (loop_no_buf_write && self.is_hoistable_const_raw_srv_load(id));
+                            || (loop_no_buf_write && self.is_hoistable_const_raw_srv_load(id))
+                            || (loop_no_tex_write
+                                && self.is_hoistable_const_srv_texture_load(id, &global_uni));
                         if hoistable
                             && self.operands_outside_loop(
                                 &def_block,
@@ -4187,7 +4407,11 @@ impl Module {
             match &self.insts[id as usize].op {
                 Op::Bin(_, a, b) | Op::Cmp(_, a, b) => is_u(*a) && is_u(*b),
                 Op::Cast(_, v) | Op::Extract(v, _) => is_u(*v),
-                Op::Select(c, t, f) => is_u(*c) && is_u(*t) && is_u(*f),
+                Op::Select(c, t, f) => {
+                    (is_u(*c) && is_u(*t) && is_u(*f))
+                        || (is_u(*t) && self.wave_rlf_arg(*f) == Some(*t))
+                        || (is_u(*f) && self.wave_rlf_arg(*t) == Some(*f))
+                }
                 Op::Phi(incoming) => {
                     let Some(ref tree) = tree else {
                         return false;

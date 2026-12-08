@@ -2158,3 +2158,155 @@ fn waterfall_with_divergent_uniform_heap_handle_does_not_collapse() {
         "waterfall loop whose payload creates a non-uniform-indexed uniform heap handle must NOT collapse"
     );
 }
+
+#[test]
+fn srv_texture_load_and_fdiv_hoist_past_lds_atomics_but_not_texture_stores() {
+    use super::super::Rmw;
+    let mut m = Module::default();
+    let (i1t, i8t, i32t, f32t, void) = (m.int(1), m.int(8), m.int(32), m.float(), m.void());
+    let p_i8 = m.ptr(i8t);
+    let hty = m.named_struct("dx.types.Handle", vec![p_i8]);
+    let props_ty = m.named_struct("dx.types.ResourceProperties", vec![i32t, i32t]);
+    let res_ty = m.named_struct("dx.types.ResRet.f32", vec![f32t, f32t, f32t, f32t, i32t]);
+
+    let lds_arr = m.array(64, i32t);
+    let lds = m.global("lds", lds_arr, 3);
+
+    let heap_ty = m.func_ty(hty, vec![i32t, i32t, i1t, i1t]);
+    let heap_fn = m.function("dx.op.createHandleFromHeap", heap_ty, Some(Attr::ReadNone), false);
+    let ann_ty = m.func_ty(hty, vec![i32t, hty, props_ty]);
+    let ann_fn = m.function("dx.op.annotateHandle", ann_ty, Some(Attr::ReadNone), false);
+    let tex_load_ty = m.func_ty(res_ty, vec![i32t, hty, i32t, i32t, i32t, i32t, i32t, i32t, i32t]);
+    let tex_load_fn = m.function("dx.op.textureLoad.f32", tex_load_ty, Some(Attr::ReadOnly), false);
+    let tex_store_ty = m.func_ty(void, vec![i32t, hty, i32t, i32t, i32t, f32t, f32t, f32t, f32t, i8t]);
+    let tex_store_fn = m.function("dx.op.textureStore.f32", tex_store_ty, Some(Attr::NoUnwind), false);
+    let fmad_ty = m.func_ty(f32t, vec![i32t, f32t, f32t, f32t]);
+    let fmad_fn = m.function("dx.op.tertiary.f32", fmad_ty, Some(Attr::ReadNone), false);
+    let main_ty = m.func_ty(void, vec![]);
+    m.ptr(main_ty);
+    m.function("main", main_ty, None, true);
+
+    let (k0, k1, k2, k8, k46, k66, k67, k216, k218) = (
+        m.i32(0), m.i32(1), m.i32(2), m.i32(8), m.i32(46), m.i32(66), m.i32(67), m.i32(216), m.i32(218),
+    );
+    let (bfalse, m1, iu) = (m.bool(false), m.i8(1), m.undef(i32t));
+    let (f1, f2) = (m.f32(1.0f32.to_bits()), m.f32(2.0f32.to_bits()));
+    let k1033 = m.i32(1033);
+    let kuav_tex = m.i32(0x1002);
+    let srv_props = m.aggregate(props_ty, &[k2, k1033]);
+    let uav_props = m.aggregate(props_ty, &[kuav_tex, k1033]);
+
+    // Loop 1: LDS atomicrmw only -> SRV textureLoad + dependent FMad + conditional fdiv hoist to preheader.
+    let pre1 = m.new_block();
+    let hdr1 = m.new_block();
+    let body1 = m.new_block();
+    let latch1 = m.new_block();
+    let pre2 = m.new_block();
+    let hdr2 = m.new_block();
+    let exit = m.new_block();
+
+    let h_srv = m.call(pre1, heap_fn, vec![k218, k0, bfalse, bfalse]);
+    let a_srv = m.call(pre1, ann_fn, vec![k216, h_srv, srv_props]);
+    let h_uav = m.call(pre1, heap_fn, vec![k218, k1, bfalse, bfalse]);
+    let a_uav = m.call(pre1, ann_fn, vec![k216, h_uav, uav_props]);
+    m.terminate(pre1, Term::Br(hdr1));
+
+    let i1 = m.phi(hdr1, i32t);
+    let cond1 = m.cmp(hdr1, pred::IULT, i1, k8);
+    m.terminate(hdr1, Term::CondBr(cond1, body1, latch1));
+
+    let tl1 = m.call(body1, tex_load_fn, vec![k66, a_srv, k0, k2, k0, iu, iu, iu, iu]);
+    let ex1 = m.extract(body1, tl1, 0);
+    let mad1 = m.call(body1, fmad_fn, vec![k46, ex1, f2, f1]);
+    let div1 = m.bin(body1, Bin::SDiv, f1, mad1); // conditional fdiv stays in conditional block
+    let idiv1 = m.bin(body1, Bin::SDiv, k8, k2); // integer sdiv stays in conditional block
+    let bits1 = m.cast(body1, Cast::Bitcast, div1, i32t);
+    let sum1 = m.bin(body1, Bin::Add, bits1, idiv1);
+    let ptr1 = m.element(body1, lds, i1);
+    m.atomic(body1, Rmw::Add, ptr1, sum1);
+    m.terminate(body1, Term::Br(latch1));
+
+    let i1_next = m.bin(latch1, Bin::Add, i1, k1);
+    let done1 = m.cmp(latch1, pred::IUGE, i1_next, k8);
+    m.set_phi(i1, vec![(k0, pre1), (i1_next, latch1)]);
+    m.terminate(latch1, Term::CondBr(done1, pre2, hdr1));
+
+    // Loop 2: has textureStore -> SRV textureLoad must NOT hoist out.
+    m.terminate(pre2, Term::Br(hdr2));
+    let i2 = m.phi(hdr2, i32t);
+    let tl2 = m.call(hdr2, tex_load_fn, vec![k66, a_srv, k0, k2, k0, iu, iu, iu, iu]);
+    let ex2 = m.extract(hdr2, tl2, 0);
+    m.call(hdr2, tex_store_fn, vec![k67, a_uav, i2, k0, iu, ex2, ex2, ex2, ex2, m1]);
+    let i2_next = m.bin(hdr2, Bin::Add, i2, k1);
+    let done2 = m.cmp(hdr2, pred::IUGE, i2_next, k8);
+    m.set_phi(i2, vec![(k0, pre2), (i2_next, hdr2)]);
+    m.terminate(hdr2, Term::CondBr(done2, exit, hdr2));
+
+    m.terminate(exit, Term::Ret);
+
+    m.optimise(DEFAULT);
+
+    let V::Inst(tl1_id) = tl1 else { unreachable!() };
+    let V::Inst(mad1_id) = mad1 else { unreachable!() };
+    let V::Inst(div1_id) = div1 else { unreachable!() };
+    let V::Inst(tl2_id) = tl2 else { unreachable!() };
+    assert!(m.blocks[pre1].body.contains(&tl1_id), "const-coord SRV textureLoad must hoist past LDS atomicrmw");
+    assert!(m.blocks[pre1].body.contains(&mad1_id), "dependent FMad must hoist into preheader");
+    assert!(!m.blocks[pre1].body.contains(&div1_id), "conditional fdiv must NOT speculatively hoist");
+    assert!(!m.blocks[pre2].body.contains(&tl2_id), "SRV textureLoad must NOT hoist past textureStore");
+    m.write();
+}
+
+#[test]
+fn bounded_fptoui_clamp_and_saturate_fmax_and_nonzero_fmax_divisor_fold() {
+    let mut k = kit();
+    k.m.finite_reads = true;
+    let (i32t, f32t) = (k.m.int(32), k.m.float());
+    let unary_ty = k.m.func_ty(f32t, vec![i32t, f32t]);
+    let unary = k.m.function("dx.op.unary.f32", unary_ty, Some(Attr::ReadNone), false);
+    let bin_ty = k.m.func_ty(f32t, vec![i32t, f32t, f32t]);
+    let bin = k.m.function("dx.op.binary.f32", bin_ty, Some(Attr::ReadNone), false);
+
+    let (k7, k23, k35, k36) = (k.m.i32(7), k.m.i32(23), k.m.i32(35), k.m.i32(36));
+    let f0 = k.m.f32(0.0f32.to_bits());
+    let f1 = k.m.f32(1.0f32.to_bits());
+    let feps = k.m.f32(1e-5f32.to_bits());
+    let f31 = k.m.f32(31.0f32.to_bits());
+    let fhi = k.m.f32(4_294_967_040.0f32.to_bits());
+    let umax = k.m.i32(u32::MAX);
+
+    let k0 = k.m.i32(0);
+    let raw = k.m.call(k.b, k.reads, vec![k0]);
+    let rf = k.m.cast(k.b, Cast::Bitcast, raw, f32t);
+    // 1) `1.0 / FMax(1e-5, log2(rf))` is finite even though `log2(rf)` is nonfinite.
+    let lg = k.m.call(k.b, unary, vec![k23, rf]);
+    let denom = k.m.call(k.b, bin, vec![k35, feps, lg]);
+    let inv = k.m.bin(k.b, Bin::SDiv, f1, denom);
+    let nf = k.m.nonfinite();
+    assert!(k.m.finite_data(inv, &nf), "1.0 / FMax(1e-5, x) must be proven finite");
+
+    // 2) `Saturate(FMax(rf, rf)) * 31.0` clamped for `v_cvt_u32_f32` folds away all clamps.
+    let dup = k.m.call(k.b, bin, vec![k35, rf, rf]);
+    let sat = k.m.call(k.b, unary, vec![k7, dup]);
+    let scaled = k.m.bin(k.b, Bin::Mul, f31, sat);
+    let lo = k.m.call(k.b, bin, vec![k35, scaled, f0]);
+    let hi = k.m.call(k.b, bin, vec![k36, lo, fhi]);
+    let over = k.m.cmp(k.b, pred::OGT, scaled, fhi);
+    let cvt = k.m.cast(k.b, Cast::FpToUi, hi, i32t);
+    let out = k.m.select(k.b, over, umax, cvt);
+
+    k.m.call(k.b, k.writes, vec![out, k0]);
+    k.m.terminate(k.b, Term::Ret);
+    k.m.optimise(DEFAULT);
+
+    let body = &k.m.blocks[k.b].body;
+    assert!(
+        !body.iter().any(|&i| matches!(k.m.insts[i as usize].op, Op::Select(..))),
+        "bounded 31.0 * Saturate(x) fptoui overflow select must fold away"
+    );
+    assert!(
+        !body.iter().any(|&i| matches!(k.m.insts[i as usize].op, Op::Call(f, _) if k.m.funcs[f as usize].name == "dx.op.binary.f32")),
+        "redundant FMax(x, x), FMax(x, 0.0), and FMin(x, 2^32-256) must fold away"
+    );
+    k.m.write();
+}
