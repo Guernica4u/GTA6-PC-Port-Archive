@@ -18,8 +18,6 @@ pub(crate) struct Canvas {
     pub face: Face,
     /// The layout's scale (pixels a reference unit): figures up to 21 units are drawn larger.
     pub k: f32,
-    /// Rows where a group of the picture starts (for cutting it in two columns).
-    pub cuts: Vec<u32>,
 }
 
 /// A text's face: Segoe UI, or Windows' own Bahnschrift, semibold and a little narrow (Segoe UI
@@ -57,7 +55,6 @@ impl Canvas {
             px: vec![0; (w * h * 4) as usize],
             face: Face::Plain,
             k: 1.0,
-            cuts: Vec::new(),
         }
     }
 
@@ -83,9 +80,21 @@ impl Canvas {
             (x + w).round().max(x0 as f32 + 1.0) as i32,
             (y + h).round().max(y0 as f32 + 1.0) as i32,
         );
-        for yy in y0..y1 {
-            for xx in x0..x1 {
-                self.put(xx, yy, color, alpha);
+        let left = x0.clamp(0, self.w as i32) as usize;
+        let right = x1.clamp(0, self.w as i32) as usize;
+        if left >= right || alpha <= 0.0 { return; }
+        let a = alpha.min(1.0);
+        let source = [color[0], color[1], color[2], 255].map(|v| f32::from(v) * a);
+        let clear = source.map(|v| v.round() as u8);
+        for yy in y0.max(0)..y1.min(self.h as i32) {
+            let at = yy as usize * self.w as usize;
+            let (row, _) = self.px[(at + left) * 4..(at + right) * 4].as_chunks_mut::<4>();
+            for p in row {
+                if *p == [0; 4] || a == 1.0 {
+                    *p = clear;
+                } else {
+                    *p = std::array::from_fn(|i| (source[i] + f32::from(p[i]) * (1.0 - a)).round() as u8);
+                }
             }
         }
     }
@@ -172,14 +181,18 @@ impl Canvas {
         // A dark halo first (below and to the right, and a lighter one on the other sides), so that
         // small text reads over a bright picture and over a grey one (no backdrop).
         let off = (size / 14.0).round().max(1.0) as i32;
-        for (dx, dy, c, a) in [
-            (off, off, [0u8, 0, 0], 0.80 * alpha),
-            (off, 0, [0u8, 0, 0], 0.55 * alpha),
-            (0, off, [0u8, 0, 0], 0.55 * alpha),
-            (-off, 0, [0u8, 0, 0], 0.30 * alpha),
-            (0, -off, [0u8, 0, 0], 0.30 * alpha),
-            (0, 0, color, alpha),
+        for (dx, dy, c, a, table) in [
+            (off, off, [0u8, 0, 0], 0.80 * alpha, 0),
+            (off, 0, [0u8, 0, 0], 0.55 * alpha, 1),
+            (0, off, [0u8, 0, 0], 0.55 * alpha, 1),
+            (-off, 0, [0u8, 0, 0], 0.30 * alpha, 2),
+            (0, -off, [0u8, 0, 0], 0.30 * alpha, 2),
+            (0, 0, color, alpha, 3),
         ] {
+            if alpha == 1.0 && table < 3 {
+                self.black_halo(x0 + dx, y0 + dy, w, h, mask, table);
+                continue;
+            }
             for yy in 0..h {
                 for xx in 0..w {
                     let m = mask[(yy * w + xx) as usize];
@@ -195,6 +208,36 @@ impl Canvas {
             }
         }
         w as f32
+    }
+
+    /// Blend one black halo pass. Each byte lookup uses the same rounded
+    /// source-over expression as put(), indexed by coverage and destination.
+    fn black_halo(&mut self, x: i32, y: i32, w: u32, h: u32, mask: &[u8], pass: usize) {
+        type Tables = Vec<([u8; 256], [u8; 256])>;
+        static TABLES: std::sync::OnceLock<[Tables; 3]> = std::sync::OnceLock::new();
+        let tables = &TABLES.get_or_init(|| [0.80_f32, 0.55, 0.30].map(|opacity| {
+            (0..256).map(|coverage| {
+                let a = opacity * f32::from(coverage as u8) / 255.0;
+                let dst = |d: usize| d as f32 * (1.0 - a);
+                (std::array::from_fn(|d| dst(d).round() as u8),
+                 std::array::from_fn(|d| (255.0 * a + dst(d)).round() as u8))
+            }).collect()
+        }))[pass];
+        let left = (-x).clamp(0, w as i32) as usize;
+        let right = (self.w as i32 - x).clamp(0, w as i32) as usize;
+        if left >= right { return; }
+        for yy in (-y).clamp(0, h as i32)..(self.h as i32 - y).clamp(0, h as i32) {
+            let at = yy as usize * w as usize;
+            let start = ((y + yy) as usize * self.w as usize + (x + left as i32) as usize) * 4;
+            let row = &mut self.px[start..start + (right - left) * 4];
+            for (p, &m) in row.chunks_exact_mut(4).zip(&mask[at + left..at + right]) {
+                if m != 0 {
+                    let (rgb, alpha) = &tables[m as usize];
+                    for c in &mut p[..3] { *c = rgb[*c as usize]; }
+                    p[3] = alpha[p[3] as usize];
+                }
+            }
+        }
     }
 
     /// The width `text` would take.
@@ -490,5 +533,43 @@ impl Gdi {
                 .collect();
             Some((w, h, mask))
         }
+    }
+}
+
+#[test]
+fn black_halo_matches_source_over_for_every_byte() {
+    // Each row has one coverage and every destination byte, including alpha.
+    let mut before = Canvas::new(256, 256);
+    let mut mask = Vec::with_capacity(256 * 256);
+    for (i, p) in before.px.chunks_exact_mut(4).enumerate() {
+        p.fill((i % 256) as u8);
+        mask.push((i / 256) as u8);
+    }
+    for (pass, opacity) in [0.80, 0.55, 0.30].into_iter().enumerate() {
+        let mut fast = Canvas::new(256, 256);
+        fast.px.copy_from_slice(&before.px);
+        let mut plain = Canvas::new(256, 256);
+        plain.px.copy_from_slice(&before.px);
+        fast.black_halo(0, 0, 256, 256, &mask, pass);
+        for (i, &coverage) in mask.iter().enumerate() {
+            plain.put((i % 256) as i32, (i / 256) as i32, [0; 3], opacity * f32::from(coverage) / 255.0);
+        }
+        assert_eq!(fast.px, plain.px);
+    }
+}
+
+#[test]
+fn clipped_rect_matches_pixel_blending() {
+    let mut actual = Canvas::new(8, 8);
+    let mut expected = Canvas::new(8, 8);
+    for (x, y, w, h, opacity) in [(-2, 1, 8, 5, 0.3), (3, -1, 8, 7, 0.85), (1, 5, 3, 5, 1.0)] {
+        let color = [32, 174, 255];
+        actual.rect(x as f32, y as f32, w as f32, h as f32, color, opacity);
+        for yy in y..y+h {
+            for xx in x..x+w {
+                expected.put(xx, yy, color, opacity);
+            }
+        }
+        assert_eq!(actual.px, expected.px);
     }
 }
