@@ -37,6 +37,7 @@ pub mod detail;
 pub mod dualsense;
 pub mod frame_rate;
 #[cfg(windows)]
+pub mod max_step;
 pub mod memory_budget;
 pub mod glass_ssr;
 pub mod graphics_menu;
@@ -121,4 +122,5 @@ pub use windows::{
 pub const DLL_PROCESS_ATTACH: u32 = 1;
 /// `DLL_PROCESS_DETACH`.
 pub const DLL_PROCESS_DETACH: u32 = 0;
+
 
