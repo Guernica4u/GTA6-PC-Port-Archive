@@ -8610,6 +8610,19 @@ impl Host {
             {
                 self.sends_at[queue_idx].store(this_fence, Ordering::Release);
             }
+            // The pacing CSV's `gpu_ms` (`VICTORY_FRAME_TIMES_FILE`): a list
+            // of one timestamp in front of the frame's first submission, the
+            // frame's end resolved in its Present's copy list
+            // (`crate::diag::gpu_frame_end`, `host::present`). A switch check
+            // otherwise, and only on the drawing queue: a timestamp on any
+            // other queue would not bound the frame's work.
+            if queue_idx == crate::queues::GRAPHICS
+                && let Some(front) = crate::diag::gpu_frame_begin(&self.device, &self.queue)
+            {
+                lists.insert(0, Some(front));
+                firsts.iter_mut().for_each(|first| *first += 1);
+                prelude_plans.iter_mut().for_each(|(i, _)| *i += 1);
+            }
             #[cfg(feature = "diagnostics")]
             if let Some([front, behind]) = self.span_lists() {
                 lists.insert(0, Some(front));
@@ -8761,6 +8774,13 @@ impl Host {
                         working(false);
                         #[cfg(feature = "diagnostics")]
                         let _card = crate::timeline::card_wait(Some(*submitted));
+                        // The submit probe's `wait for the card` span
+                        // (`VICTORY_SUBMIT_PROBE`): a submission that is not
+                        // sent ahead waits here for the card, which is where
+                        // the GPU wait of a default run is (the settle of the
+                        // flights sent ahead has its own, above). A switch
+                        // check otherwise.
+                        let _wait = crate::diag::probe(crate::diag::Op::Wait);
                         wait_card(self.event);
                         stood(started);
                         working(true);
