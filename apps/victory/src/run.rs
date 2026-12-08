@@ -716,6 +716,13 @@ pub fn run(
         // SAFETY: the image stays mapped and nothing of it has run yet.
         // Launch-build CWeather progression bugfixes (VICTORY_WEATHER_FIX, on by default).
         unsafe { victory_loader::weather_fix::apply_asked(image.base(), size) };
+        // The weather season following the story chapters
+        // (VICTORY_WEATHER=chapters, opt-in; off without it).
+        victory_loader::weather_chapters::apply_asked(&hash, image.base(), size);
+        // Dynamic weather progression & seasonal schedule fixes
+        // (VICTORY_WEATHER_PROGRESSION, on by default on the retail build; `=0` disables).
+        // SAFETY: as above.
+        unsafe { victory_loader::weather_schedule::apply_asked(image.base(), size, &hash) };
         unsafe { victory_loader::glass_ssr::apply_asked(image.base(), size) };
         // Opt-in PC ray-tracing GI preset tuning (VICTORY_RT_PRESET=balanced|performance).
         unsafe { victory_loader::rt_preset::apply_asked(image.base(), size) };

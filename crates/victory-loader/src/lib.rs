@@ -60,7 +60,9 @@ pub mod telemetry;
 #[cfg(windows)]
 pub mod tint_lookup;
 pub mod title_quality;
+pub mod weather_chapters;
 pub mod weather_fix;
+pub mod weather_schedule;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod profile;
 #[cfg(all(windows, feature = "diagnostics"))]
