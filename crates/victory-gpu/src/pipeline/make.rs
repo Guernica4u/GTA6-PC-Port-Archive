@@ -749,8 +749,10 @@ fn leave_out() -> &'static [String] {
     HASHES.get_or_init(|| parse_leave_out(&std::env::var("VICTORY_LEAVE_OUT").unwrap_or_default()))
 }
 
-/// The breakable-glass prepass AMD's shader compiler crashes on (RX 9060/9070,
-/// amdxc64): skipped on AMD cards unless `VICTORY_AMD_GLASS_PREPASS=1`.
+/// The breakable-glass prepass AMD's shader compiler can crash on (RX
+/// 9060/9070, amdxc64): **built by default** — without it the glass never
+/// breaks — and left out only with `VICTORY_AMD_GLASS_PREPASS=0` on a card
+/// whose compiler crashes on it.
 const AMD_GLASS_PREPASS: &str = "cad3ecfdcdcf2a7d";
 
 /// The mesh program at whose dispatch AMD's RX 9000 driver loses the device
@@ -808,11 +810,24 @@ fn amd_leave_out() -> &'static [String] {
     })
 }
 
-/// The prepass is skipped on every AMD card; `VICTORY_AMD_GLASS_PREPASS=1`
-/// keeps it (the glass then needs the card's compiler not to crash).
+/// `VICTORY_AMD_GLASS_PREPASS=0` (or `off`) leaves the breakable-glass prepass
+/// out on AMD cards, for a card whose driver compiler crashes on it — but then
+/// the glass never breaks; unset or `1` builds it, which is the default.
+fn glass_prepass_skip(value: Option<&str>) -> bool {
+    value.is_some_and(|v| {
+        let v = v.trim();
+        v == "0"
+            || v.eq_ignore_ascii_case("false")
+            || v.eq_ignore_ascii_case("off")
+            || v.eq_ignore_ascii_case("no")
+    })
+}
+
+/// The prepass is left out only when `VICTORY_AMD_GLASS_PREPASS=0` says so on
+/// an AMD card; built by default, because without it the glass never breaks.
 fn amd_glass_left_out(shaders: &[Arc<Shader>]) -> bool {
-    static KEEP: OnceLock<bool> = OnceLock::new();
-    if *KEEP.get_or_init(|| std::env::var_os("VICTORY_AMD_GLASS_PREPASS").is_some_and(|v| v == "1")) {
+    static SKIP: OnceLock<bool> = OnceLock::new();
+    if !*SKIP.get_or_init(|| glass_prepass_skip(std::env::var("VICTORY_AMD_GLASS_PREPASS").ok().as_deref())) {
         return false;
     }
     static IS_AMD: OnceLock<bool> = OnceLock::new();
@@ -879,7 +894,7 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
         return Some("named in VICTORY_LEAVE_OUT");
     }
     if amd_glass_left_out(shaders) {
-        return Some("AMD breakable-glass prepass (amdxc64 crash; VICTORY_AMD_GLASS_PREPASS=1 keeps it)");
+        return Some("AMD breakable-glass prepass left out (VICTORY_AMD_GLASS_PREPASS=0; without it the glass never breaks)");
     }
     if let Some(h) = amd_leave_out().iter().find(|h| shaders.iter().any(|s| s.hash == **h)) {
         return Some(if h == AMD_MESH_RX9000 {
@@ -1951,6 +1966,18 @@ mod tests {
         let p_compute = Pending::new(Vec::new(), None);
         assert!(!p_compute.is_async_geometry());
         assert_eq!(p_compute.stall_kind(), "compute");
+    }
+
+    /// The breakable-glass prepass is built by default (without it car and
+    /// shop glass never breaks) and skipped only when the switch says so.
+    #[test]
+    fn the_glass_prepass_is_built_unless_the_switch_leaves_it_out() {
+        for built in [None, Some(""), Some("1"), Some("true"), Some("on"), Some("yes"), Some("nonsense")] {
+            assert!(!glass_prepass_skip(built), "{built:?} must build the breakable-glass prepass");
+        }
+        for skipped in [Some("0"), Some("false"), Some("off"), Some("no"), Some(" OFF ")] {
+            assert!(glass_prepass_skip(skipped), "{skipped:?} must leave it out");
+        }
     }
 }
 
