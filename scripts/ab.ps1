@@ -23,6 +23,7 @@ param(
     [int]$Runs = 2,
     [int]$WarmTries = 4,
     [int]$FreshPipelines = 5,
+    [switch]$ParseOnly,
     [string]$CacheDir,
     [string]$DataDir,
     [string]$LogDir,
@@ -72,66 +73,85 @@ function Invoke-Bench([hashtable]$more, [string]$name) {
     [PSCustomObject]@{ Name = $name; Fresh = $fresh; Scorecard = $json }
 }
 
-# Warm up: the first runs of a route make its pipelines; measure only once the
-# pipeline library is filling instead of compiling from scratch.
-$warm = $null
-for ($i = 1; $i -le $WarmTries; $i++) {
-    Write-Host "Warm-up run $i/$WarmTries (fresh pipelines before it: $(if ($warm) { $warm.Fresh } else { '?' }))" -ForegroundColor Cyan
-    $warm = Invoke-Bench @{} "warm$i"
-    Write-Host "  compiled fresh: $($warm.Fresh)"
-    if ($warm.Fresh -ge 0 -and $warm.Fresh -le $FreshPipelines) { break }
-}
-
 $results = @{}
 foreach ($arm in @('A', 'B')) {
     $results[$arm] = [System.Collections.Generic.List[object]]::new()
 }
-for ($i = 0; $i -lt $Runs; $i++) {
-    $order = if ($i % 2 -eq 0) { @('A', 'B') } else { @('B', 'A') }
-    foreach ($arm in $order) {
-        $more = if ($arm -eq 'A') { $A } else { $B }
-        Write-Host "Measured run $($i + 1)/$Runs, arm $arm" -ForegroundColor Cyan
-        $r = Invoke-Bench $more "run$($i + 1)-$arm"
-        Write-Host "  fresh: $($r.Fresh)"
-        $results[$arm].Add($r)
+
+if (-not $ParseOnly) {
+    # Warm up: the first runs of a route make its pipelines; measure only once
+    # the pipeline library is filling instead of compiling from scratch.
+    $warm = $null
+    for ($i = 1; $i -le $WarmTries; $i++) {
+        Write-Host "Warm-up run $i/$WarmTries (fresh pipelines before it: $(if ($warm) { $warm.Fresh } else { '?' }))" -ForegroundColor Cyan
+        $warm = Invoke-Bench @{} "warm$i"
+        Write-Host "  compiled fresh: $($warm.Fresh)"
+        if ($warm.Fresh -ge 0 -and $warm.Fresh -le $FreshPipelines) { break }
+    }
+
+    for ($i = 0; $i -lt $Runs; $i++) {
+        $order = if ($i % 2 -eq 0) { @('A', 'B') } else { @('B', 'A') }
+        foreach ($arm in $order) {
+            $more = if ($arm -eq 'A') { $A } else { $B }
+            Write-Host "Measured run $($i + 1)/$Runs, arm $arm" -ForegroundColor Cyan
+            $r = Invoke-Bench $more "run$($i + 1)-$arm"
+            Write-Host "  fresh: $($r.Fresh)"
+            $results[$arm].Add($r)
+        }
+    }
+} else {
+    # Re-run only the table from the scorecards a previous run left here.
+    foreach ($arm in @('A', 'B')) {
+        foreach ($file in Get-ChildItem $outDir -Filter "run*-$arm.scorecard.json" | Sort-Object Name) {
+            $results[$arm].Add([PSCustomObject]@{
+                Name = $file.BaseName
+                Fresh = -1
+                Scorecard = (Get-Content -Raw -LiteralPath $file.FullName | ConvertFrom-Json)
+            })
+        }
     }
 }
 
-function Spot-Means($runs, [string]$field) {
-    $bySpot = @{}
-    foreach ($r in $runs) {
+# Per spot: mean fps and frame-time p95 across the measured runs of each arm.
+$agg = @{ A = @{}; B = @{} }
+foreach ($arm in @('A', 'B')) {
+    foreach ($r in $results[$arm]) {
         if (-not $r.Scorecard) { continue }
         foreach ($spot in $r.Scorecard.spots) {
-            $value = $null
-            $parts = $field.Split('.')
-            $node = $spot
-            foreach ($p in $parts) { if ($null -eq $node) { break }; $node = $node.$p }
-            if ($null -eq $node) { continue }
-            if (-not $bySpot.ContainsKey($spot.spot)) { $bySpot[$spot.spot] = [System.Collections.Generic.List[double]]::new() }
-            $bySpot[$spot.spot].Add([double]$node)
+            $key = [string]$spot.spot
+            if (-not $agg[$arm].ContainsKey($key)) {
+                $agg[$arm][$key] = [PSCustomObject]@{
+                    Fps = [System.Collections.Generic.List[double]]::new()
+                    P95 = [System.Collections.Generic.List[double]]::new()
+                }
+            }
+            $agg[$arm][$key].Fps.Add([double]$spot.fps.avg)
+            $agg[$arm][$key].P95.Add([double]$spot.frame_ms.p95)
         }
     }
-    $means = @{}
-    foreach ($k in $bySpot.Keys) { $means[$k] = ($bySpot[$k] | Measure-Object -Average).Average }
-    $means
 }
 
 $rows = @()
-$spotsA = Spot-Means $results['A'] 'fps.avg'
-$spotsB = Spot-Means $results['B'] 'fps.avg'
-foreach ($spot in ($spotsA.Keys | Sort-Object)) {
-    $a = $spotsA[$spot]; $b = if ($spotsB.ContainsKey($spot)) { $spotsB[$spot] } else { $null }
-    $d = if ($b) { (($b - $a) / $a) * 100 } else { $null }
+foreach ($spot in ($agg['A'].Keys | Sort-Object)) {
+    $aFps = ($agg['A'][$spot].Fps | Measure-Object -Average).Average
+    $aP95 = ($agg['A'][$spot].P95 | Measure-Object -Average).Average
+    $hasB = $agg['B'].ContainsKey($spot)
+    $bFps = if ($hasB) { ($agg['B'][$spot].Fps | Measure-Object -Average).Average } else { $null }
+    $bP95 = if ($hasB) { ($agg['B'][$spot].P95 | Measure-Object -Average).Average } else { $null }
+    $d = if ($hasB) { (($bFps - $aFps) / $aFps) * 100 } else { $null }
     $rows += [PSCustomObject]@{
-        Spot   = $spot
-        'A fps' = [math]::Round($a, 2)
-        'B fps' = if ($b) { [math]::Round($b, 2) } else { '-' }
-        'B-A %' = if ($null -ne $d) { '{0:+0.0;-0.0;0.0}' -f $d } else { '-' }
+        Spot     = $spot
+        'A fps'  = [math]::Round($aFps, 2)
+        'B fps'  = if ($hasB) { [math]::Round($bFps, 2) } else { '-' }
+        'B-A %'  = if ($null -ne $d) { '{0:+0.0;-0.0;0.0}' -f $d } else { '-' }
+        'A p95'  = [math]::Round($aP95, 1)
+        'B p95'  = if ($hasB) { [math]::Round($bP95, 1) } else { '-' }
+        'runs A' = $results['A'].Count
+        'runs B' = $results['B'].Count
     }
 }
 $rows | Format-Table -AutoSize
 
-$failed = $results['A'] | Where-Object { -not $_.Scorecard } 
-if ($failed) { Write-Host "Some runs produced no scorecard; see $outDir" -ForegroundColor Yellow }
+$failed = @(@($results['A']) + @($results['B']) | Where-Object { -not $_.Scorecard })
+if ($failed.Count -gt 0) { Write-Host "Some runs produced no scorecard; see $outDir" -ForegroundColor Yellow }
 Write-Host "Scorecards and logs: $outDir"
-
