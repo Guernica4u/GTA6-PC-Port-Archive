@@ -528,6 +528,19 @@ pub fn clear(action: Action) -> Result<(), String> {
     set(action, Vec::new())
 }
 
+/// The keys the built-in table binds to `action`.
+#[must_use]
+pub fn built_in_keys_for(action: Action) -> Vec<u8> {
+    built_in_keys(action).to_vec()
+}
+
+/// Puts `action` back to its built-in key(s) and writes the file, leaving the
+/// other actions as they are — the per-control reset of
+/// gamingwithhomie/larp#3637's keys tab.
+pub fn reset_action(action: Action) -> Result<(), String> {
+    set(action, built_in_keys_for(action))
+}
+
 /// Puts every action back to the built-in key and writes the file.
 pub fn reset() -> Result<(), String> {
     let bindings = Bindings::built_in();
@@ -807,6 +820,25 @@ mod tests {
         // Every action has a key, and every control keeps its prompt.
         assert!(Action::ALL.iter().all(|action| !bindings.keys_for(*action).is_empty()));
         assert_eq!(bindings.prompt_keys().len(), ACTIONS);
+    }
+
+    #[test]
+    fn one_action_goes_back_to_its_built_in_keys_alone() {
+        // What the keyboard page's per-action reset writes (it goes through
+        // `set`, which the file test covers): only that action changes.
+        let built_in = Bindings::built_in();
+        let mut bindings = built_in.clone();
+        bindings.set(Action::Sprint, vec![b'X']);
+        bindings.set(Action::Jump, vec![b'Z']);
+        assert_ne!(bindings.keys_for(Action::Sprint), built_in.keys_for(Action::Sprint));
+        bindings.set(Action::Sprint, built_in_keys_for(Action::Sprint));
+        assert_eq!(bindings.keys_for(Action::Sprint), built_in.keys_for(Action::Sprint));
+        assert_eq!(bindings.keys_for(Action::Jump), [b'Z']);
+        // Every action has a built-in key for the reset to put back.
+        for action in Action::ALL {
+            assert_eq!(built_in_keys_for(action), built_in.keys_for(action).to_vec(), "{action:?}");
+            assert!(!built_in_keys_for(action).is_empty(), "{action:?}");
+        }
     }
 
     #[test]
