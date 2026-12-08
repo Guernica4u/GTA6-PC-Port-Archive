@@ -749,6 +749,16 @@ fn finish_present(
     p.meter.record_present_at(p.hwnd, status, finished_at)
 }
 
+/// Whether `IDXGISwapChain3::Present` can be decoupled onto `victory-send`
+/// (`present_stage`): requires presenting ahead and a direct DXGI swap chain.
+/// Both AMD FidelityFX Frame Generation proxy swap chains (`p.framegen`) and
+/// NVIDIA Streamline DLSS-G (`p.dlss_fg`) expect same-thread `Present` around
+/// their `before_present`/`after_present` hooks (calling FFX proxy `Present`
+/// from `victory-send` stalls ~37 ms/frame).
+const fn can_defer_present(presenting_ahead: bool, has_framegen: bool, has_dlss_fg: bool) -> bool {
+    presenting_ahead && !has_framegen && !has_dlss_fg
+}
+
 /// Completes the previous frame's asynchronous `Present` (if any) before this
 /// frame touches `ResizeBuffers`, `GetCurrentBackBufferIndex`, `before_present`,
 /// or `p.panel.draw`.
@@ -1288,13 +1298,15 @@ impl Host {
             copy.close();
             // Decouple `IDXGISwapChain3::Present` onto `victory-send` when
             // presenting ahead (`slot.is_some()`, no synchronous capture/probe,
-            // and not on NVIDIA Streamline DLSS-G whose PCL markers assume
-            // same-thread Present). `victory-send` executes `Present` inline
-            // strictly after `copy` + `Signal` and strictly before popping any
-            // next-frame submissions, avoiding `send_stage::drain()` and
-            // blocking `Present` on `victory-submit` without allowing next-frame
-            // lists to cut ahead of `Present` on `host.queue`.
-            let deferred_ticket = if slot.is_some() && p.dlss_fg.is_none() {
+            // and neither AMD FidelityFX Frame Generation proxy nor NVIDIA
+            // Streamline DLSS-G swap chain, both of which expect same-thread
+            // `Present` around their pre/post-present hooks). `victory-send`
+            // executes `Present` inline strictly after `copy` + `Signal` and
+            // strictly before popping any next-frame submissions, avoiding
+            // `send_stage::drain()` and blocking `Present` on `victory-submit`
+            // without allowing next-frame lists to cut ahead of `Present` on
+            // `host.queue`.
+            let deferred_ticket = if can_defer_present(slot.is_some(), p.framegen.is_some(), p.dlss_fg.is_some()) {
                 present_stage::reserve(present_stage::Pending {
                     swap_chain: p.swap_chain.clone(),
                     allow_tearing: p.allow_tearing,
@@ -1572,5 +1584,15 @@ mod present_status_tests {
         assert!(meter.record_present_at(hwnd, S_OK, finished_after));
         assert_eq!(meter.frames, 0, "frame at/after 1 s boundary must roll over");
         assert_eq!(meter.since, finished_after);
+    }
+
+    #[test]
+    fn deferred_present_skips_framegen_proxy_swap_chains() {
+        use super::can_defer_present;
+        assert!(can_defer_present(true, false, false));
+        assert!(!can_defer_present(false, false, false));
+        assert!(!can_defer_present(true, true, false));
+        assert!(!can_defer_present(true, false, true));
+        assert!(!can_defer_present(true, true, true));
     }
 }
