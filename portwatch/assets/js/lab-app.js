@@ -344,7 +344,7 @@ flagDlg.addEventListener('click', (ev) => { if (ev.target === flagDlg) flagDlg.c
 function openFlag(id, name) {
   flagDlg.innerHTML = `<form method="dialog">
     <h2 id="lab-flag-title">Flag ${esc(name)}</h2>
-    <p class="small muted">Goes to staff with your name. Two flags put a build on hold (builds already on PortWatch stay open). Flagging builds you just don't like costs you your level.</p>
+    <p class="small muted">Goes to staff with your name, and they decide. Flagging builds you just don't like costs you your level.</p>
     <div class="choices">${Object.entries(FLAG_CHOICES).map(([k, l]) => `<label><input type="radio" name="reason" value="${k}" required> ${esc(l)}</label>`).join('')}</div>
     <label>What did you see? (optional) <textarea name="note" rows="2" maxlength="300"></textarea></label>
     <div class="done-actions"><button class="btn primary" type="submit" value="send">Send to staff</button><button class="btn" type="submit" value="cancel" formnovalidate>Cancel</button></div>
@@ -355,9 +355,9 @@ function openFlag(id, name) {
     ev.preventDefault();
     if (!form.reason.value) { form.querySelector('input[name="reason"]').focus(); return; }
     try {
-      const r = await post('flag', { build: id, reason: form.reason.value, note: form.note.value });
+      await post('flag', { build: id, reason: form.reason.value, note: form.note.value });
       flagDlg.close();
-      done('Flag sent', r.held ? '<p>That was the second flag: the build is on hold until staff look at it.</p>' : '<p>Staff will look at it. Thanks for keeping the Lab clean.</p>');
+      done('Flag sent', '<p>Staff will look at it. Thanks for keeping the Lab clean.</p>');
       load();
     } catch (e) { flagDlg.close(); flash(esc(e.message), true); }
   });

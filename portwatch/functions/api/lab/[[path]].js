@@ -569,16 +569,16 @@ async function unendorse(req, env, user) {
   return json({ ok: true });
 }
 
-// ---------- flags: Trusted Testers holding a bad build back for staff ----------
+// ---------- flags: Trusted Testers pointing staff at a bad build ----------
 // Added 2026-11-30 after a tester asked for a way to "dislike" builds. Flags never cancel endorsements
-// (a group of fans could then keep a rival build shut for good). They carry a reason, go to staff in
-// #mod-log, and FLAGS_TO_HOLD points put a build on hold until staff !open or !reject it. Builds already
-// on PortWatch were checked by hand, so flags on them only reach staff.
+// (a group of fans could then keep a rival build shut for good). They carry a reason and go to staff in
+// #mod-log. A flag never changes a build's status: until 2026-12-08 two flag points put a build on hold, and
+// testers used that to take down ten builds at once. Only staff hold builds (!hold). Nominations only, like
+// the button on the page.
 const FLAG_REASONS = {
   fake: 'Fake or a joke', copy: 'A copy of another build', lure: 'Malware or a download lure',
   'not-gta': 'Not a GTA VI build', dead: 'Abandoned or broken repository',
 };
-const FLAGS_TO_HOLD = 2; // Trusted Testers count 1, Veterans and Lab Leads 2, as with endorsements
 const STAFF_CHANNEL = (env) => env.LAB_STAFF_CHANNEL || '1576685598259810306'; // #mod-log
 
 // Levels granted by staff: user_id → the lowest level they keep, whatever their stats say. Made on first
@@ -628,20 +628,18 @@ async function flagBuild(req, env, user, ctx) {
   const reason = String(b.reason || '');
   if (!Object.hasOwn(FLAG_REASONS, reason)) return fail(400, 'Pick why you\'re flagging it.');
   const note = String(b.note || '').trim().slice(0, 300);
-  const build = await env.LAB_DB.prepare("SELECT * FROM builds WHERE id = ? AND status IN ('nominated', 'testing')").bind(String(b.build || '')).first();
-  if (!build) return fail(400, 'That build isn\'t open or waiting.');
+  const build = await env.LAB_DB.prepare("SELECT * FROM builds WHERE id = ? AND status = 'nominated'").bind(String(b.build || '')).first();
+  if (!build) return fail(400, 'Only nominations can be flagged.');
   if (build.nominated_by === user.id) return fail(400, 'That\'s your own nomination.');
   if (await limited(env, 'flag', user.id)) return fail(429, 'That\'s enough flags for today.');
   await ensureFlags(env);
   await env.LAB_DB.prepare('INSERT OR REPLACE INTO flags (build_id, user_id, reason, note, at) VALUES (?, ?, ?, ?, ?)').bind(build.id, user.id, reason, note || null, Date.now()).run();
   const sum = await env.LAB_DB.prepare('SELECT COALESCE(SUM(CASE WHEN u.level >= 3 THEN 2 ELSE 1 END), 0) AS pts FROM flags f JOIN users u ON u.id = f.user_id WHERE f.build_id = ? AND u.untrusted = 0').bind(build.id).first();
   const pts = sum?.pts || 0;
-  const held = pts >= FLAGS_TO_HOLD && !build.effort_id;
-  if (held) await env.LAB_DB.prepare("UPDATE builds SET status = 'held' WHERE id = ?").bind(build.id).run();
-  const text = `🚩 **${user.name}** flagged **${build.name}** (${String(build.repo || "").split("/").length === 3 ? build.repo : `github.com/${build.repo}`}): ${FLAG_REASONS[reason]}.${note ? ` "${note}"` : ''} ${pts} flag point${pts === 1 ? '' : 's'}.`
-    + (held ? ` It's now **on hold**: \`!open ${build.id}\` or \`!reject ${build.id}\`.` : build.effort_id ? ' It\'s on PortWatch, so it stays open.' : '');
+  const text = `🚩 **${user.name}** (id ${user.id}) flagged **${build.name}** (${String(build.repo || "").split("/").length === 3 ? build.repo : `github.com/${build.repo}`}): ${FLAG_REASONS[reason]}.${note ? ` "${note}"` : ''} ${pts} flag point${pts === 1 ? '' : 's'}.`
+    + ` Nothing changed on the site: \`!hold ${build.id}\` or \`!reject ${build.id}\` if staff agree.`;
   ctx.waitUntil(fluxer(env, `/channels/${STAFF_CHANNEL(env)}/messages`, { method: 'POST', body: JSON.stringify({ content: text.slice(0, 1900), allowed_mentions: { parse: [] } }) }).catch(() => {}));
-  return json({ ok: true, points: pts, held });
+  return json({ ok: true, points: pts, held: false });
 }
 
 // Top testers by points, for the bot's leaderboard in #results (owner's ask, 2026-11-30). Admin only, so the
@@ -1078,6 +1076,13 @@ async function adminAction(req, env) {
     if (lv > 0) await env.LAB_DB.prepare('INSERT OR REPLACE INTO grants (user_id, level, reason, at) VALUES (?, ?, ?, ?)').bind(u.id, lv, String(b.reason || '').slice(0, 200) || null, now).run();
     else await env.LAB_DB.prepare('DELETE FROM grants WHERE user_id = ?').bind(u.id).run();
     return json({ ok: true, granted: LEVELS[lv].name, level: (await relevel(env, u.id))?.level });
+  }
+  // Who flagged what: { action: flags, since } (ms; the last day if left out). Names aren't unique, so a ban needs
+  // the id (2026-12-08, after two testers flagged ten builds offline).
+  if (b.action === 'flags') {
+    await ensureFlags(env);
+    const rows = await env.LAB_DB.prepare('SELECT f.build_id AS build, f.user_id AS user, u.name, u.level, u.staff, u.untrusted, f.reason, f.note, f.at FROM flags f LEFT JOIN users u ON u.id = f.user_id WHERE f.at >= ? ORDER BY f.at DESC LIMIT 200').bind(Number(b.since) || now - DAY).all();
+    return json({ ok: true, flags: rows.results || [] });
   }
   // The Lab's ban list: { action: ban | unban, user, reason, by }. A ban also marks them untrusted, so their
   // existing reports stop counting and they keep at most the Tester role; unban leaves that (use !trust).

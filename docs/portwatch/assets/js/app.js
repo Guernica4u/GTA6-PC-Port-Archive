@@ -463,7 +463,7 @@ const LAB_STEPS = ['loads', 'boots', 'menu', 'world', 'playable'];
 // for players, so the "needs more reports" list, points, known-issue notes and review flags stay on the Lab page).
 const LAB_MODES = ['on', 'off'];
 
-// Open builds only (a build on hold after two flags drops out). `effort` is the tracker entry for the same
+// Open builds only (a build staff put on hold drops out). `effort` is the tracker entry for the same
 // project, when there is one, for its avatar.
 function labBuilds(c) {
   // Builds taken off GitHub (tracker.json `nukedBuilds`) leave the race and the bar at once, before the Lab's

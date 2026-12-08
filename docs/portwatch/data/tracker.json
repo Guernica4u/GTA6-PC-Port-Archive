@@ -1,5 +1,5 @@
 {
-  "updated": "2026-12-08T07:36:54.372Z",
+  "updated": "2026-12-08T10:22:48.315Z",
   "site": {
     "title": "PortWatch VI",
     "heroImage": "assets/img/hero-miami.jpg"
@@ -3674,7 +3674,7 @@
       "kind": "Curated list",
       "desc": "Running list of open-source GTA VI reverse-engineering tools and layers.",
       "stats": {
-        "stars": 1100,
+        "stars": 1101,
         "pushedAt": "2026-12-07T13:08:31Z"
       }
     },
@@ -3882,7 +3882,7 @@
       "language": "Rust",
       "stars": 86,
       "createdAt": "2026-11-26T15:13:55Z",
-      "pushedAt": "2026-12-08T07:11:57Z",
+      "pushedAt": "2026-12-08T08:09:49Z",
       "defaultBranch": "main",
       "sources": [
         "GitHub search"
@@ -4005,7 +4005,7 @@
       "name": "openrage",
       "description": "OpenRage Cross platform App & Cli for GTA VI, GTA V, GTA V Enhanced, RDR 2",
       "language": "Rust",
-      "stars": 43,
+      "stars": 42,
       "createdAt": "2026-11-23T00:25:30Z",
       "pushedAt": "2026-12-08T05:12:13Z",
       "defaultBranch": "main",
@@ -9145,13 +9145,6 @@
       "seenAt": "2026-11-30"
     },
     {
-      "repo": "lobomfz/VIctory-xmem",
-      "reason": "off-topic (not about GTA VI or Xbox Series)",
-      "auto": true,
-      "seenAt": "2026-11-30",
-      "pushedAt": "2026-11-30T00:51:10Z"
-    },
-    {
       "repo": "massgravel/Microsoft-Activation-Scripts",
       "reason": "off-topic (not about GTA VI or Xbox Series)",
       "auto": true,
@@ -11345,26 +11338,42 @@
       "pushedAt": "2026-12-08T07:00:57Z"
     },
     {
-      "repo": "DinosaurPlanetRecomp/dino-recomp",
-      "reason": "off-topic (not about GTA VI or Xbox Series)",
-      "auto": true,
-      "seenAt": "2026-12-08",
-      "pushedAt": "2026-12-06T23:10:27Z"
-    },
-    {
       "repo": "gitlab.com/Lostdays/fivem-mod-menu",
       "reason": "off-topic (not about GTA VI or Xbox Series)",
       "auto": true,
       "seenAt": "2026-12-08",
       "pushedAt": "2026-12-08T06:21:15.402Z"
+    },
+    {
+      "repo": "AutumnRM/GTA6-RADIO",
+      "reason": "thin (substance 11)",
+      "auto": true,
+      "seenAt": "2026-12-08",
+      "pushedAt": "2026-12-08T09:38:30Z"
+    },
+    {
+      "repo": "sdli1995/dlssg_for_sm86",
+      "reason": "off-topic (not about GTA VI or Xbox Series)",
+      "auto": true,
+      "seenAt": "2026-12-08",
+      "pushedAt": "2026-12-06T23:53:52Z"
+    },
+    {
+      "repo": "sov87/larp-weather-fix",
+      "reason": "off-topic (not about GTA VI or Xbox Series)",
+      "auto": true,
+      "seenAt": "2026-12-08",
+      "pushedAt": "2026-12-07T08:28:47Z"
+    },
+    {
+      "repo": "DinosaurPlanetRecomp/dino-recomp",
+      "reason": "off-topic (not about GTA VI or Xbox Series)",
+      "auto": true,
+      "seenAt": "2026-12-08",
+      "pushedAt": "2026-12-06T23:10:27Z"
     }
   ],
   "changes": [
-    {
-      "date": "2026-12-08",
-      "kind": "new",
-      "text": "Scout spotted ajeuphoria/gta6-review-sentiment (possible effort, substance 37)."
-    },
     {
       "date": "2026-12-08",
       "kind": "new",
@@ -11443,17 +11452,17 @@
     {
       "date": "2026-12-08",
       "kind": "new",
+      "text": "Scout spotted AntiDajjal/m0-mod-menu (possible effort, substance 77)."
+    },
+    {
+      "date": "2026-12-08",
+      "kind": "new",
       "text": "Scout spotted lukinhasnojento/gta6-port-knowledge (possible effort, substance 61)."
     },
     {
       "date": "2026-12-08",
       "kind": "new",
       "text": "Scout spotted Caionickpi/KaynVI-Fork-GTA6 (possible effort, substance 50)."
-    },
-    {
-      "date": "2026-12-08",
-      "kind": "new",
-      "text": "Scout spotted AntiDajjal/m0-mod-menu (possible effort, substance 77)."
     },
     {
       "date": "2026-12-08",
@@ -11513,12 +11522,12 @@
     {
       "date": "2026-12-08",
       "kind": "new",
-      "text": "Scout spotted MehrsamMod/MaureBox (possible effort, substance 40)."
+      "text": "Scout spotted elgatosr330/gta6-scarlett-research (possible effort, substance 91)."
     },
     {
       "date": "2026-12-08",
       "kind": "new",
-      "text": "Scout spotted elgatosr330/gta6-scarlett-research (possible effort, substance 85)."
+      "text": "Scout spotted MehrsamMod/MaureBox (possible effort, substance 40)."
     },
     {
       "date": "2026-12-08",
@@ -11719,6 +11728,11 @@
       "date": "2026-12-08",
       "kind": "new",
       "text": "Scout spotted letilav0/VISE (possible effort, substance 77)."
+    },
+    {
+      "date": "2026-12-08",
+      "kind": "new",
+      "text": "Scout spotted lobomfz/VIctory-xmem (possible effort, substance 83)."
     },
     {
       "date": "2026-12-08",
@@ -11946,12 +11960,19 @@
       "xbox series emulator"
     ],
     "x": "(\"gta 6\" OR \"gta vi\" OR gta6) (recomp OR emulator OR \"pc port\" OR scarlett) github.com -is:retweet",
-    "lastRun": "2026-12-08T07:36:54.372Z",
-    "lastSummary": "17 refreshed, 0 READMEs changed, 157 new candidates, 0 flagged.",
-    "lastDmcaCheck": "2026-12-08T07:36:54.372Z",
+    "lastRun": "2026-12-08T10:22:48.315Z",
+    "lastSummary": "17 refreshed, 0 READMEs changed, 159 new candidates, 0 flagged.",
+    "lastDmcaCheck": "2026-12-08T10:22:48.315Z",
     "lastEditorRun": "2026-11-26T09:13:40.493Z"
   },
   "headlines": [
+    {
+      "title": "Someone already got an unofficial GTA 6 PC port running on their Lenovo Legion Go S handheld",
+      "outlet": "PC Guide",
+      "link": "https://news.google.com/rss/articles/CBMivwFBVV95cUxPd2gxUnRXN2F3a3luMmo3N3g4TjU0SlBzd25sR1VVZDFES25nR05lOXVseHVwdEs1dWl0dTN6cEI3S2NmcG5Pa04tWXVSODlucVNmQTNwNGpjQnZkWElZYkdZb0JUOGc5Y3pKZENiM213U2ZtYVNmOWE5RVhnNjZTcnJmdUl2RmdNT3Nfd1VUUEZ1QjMtMzBUTm1uM1daM2Q2QlBob1BhMGF2UHU3N25EdVgwekJuRHYtdHNPQy1iWQ?oc=5",
+      "date": "2026-12-08T10:03:32.000Z",
+      "via": "Google News"
+    },
     {
       "title": "Leaks point to a USD 40 standalone GTA 6 Online launching May 1, 2027",
       "outlet": "eGamers.io",
@@ -12010,8 +12031,8 @@
     },
     {
       "title": "'GTA 6' illegal PC port now reportedly runs on handheld systems",
-      "outlet": "Mashable SEA",
-      "link": "https://news.google.com/rss/articles/CBMinwFBVV95cUxPNy1TTVpWT2JzNFlkZEFqZXlMUVBRZUQ3bnRDWkFsV0liUHVkbkxpQnFTYkNZenhUMnBPbXJVX1cwX0FuWXN5YzNhWnR1WWtlaGZCWHdOdnNqSUZBYktDdllCdndaTXFEdWdHSUFYSE54R0V6LUVqQnAtMVNGMVNKY0pGUUROWExqTlJILUhWMlRabFQ2RG00Ty1ub2dVdGc?oc=5",
+      "outlet": "Yahoo Tech",
+      "link": "https://news.google.com/rss/articles/CBMigAFBVV95cUxOLVBEbm94NlpTMW9nd3JjLWxPTURWVVIxaVpMRVRiekVfeVlQNndhTnRVNFBzSVZmRlV0NlhOUEJhZzNYUlJ1TFlQOU01cGUwS2JUX2VWT1N2ajJqWkE0cHNNLVBqLTQ4Qnd4Qmc3QlFiNkctV3A5OW1jak54TW12Rg?oc=5",
       "date": "2026-12-07T16:39:05.000Z",
       "via": "Google News"
     },
@@ -12153,13 +12174,6 @@
       "outlet": "MSN",
       "link": "https://www.msn.com/en-za/gaming/rockstar-games/gta-6-live-take-two-interactive-quietly-reveals-key-pc-port-detail/ar-AA2j1PgI",
       "date": "2026-12-07T02:24:00.000Z",
-      "via": "Bing News"
-    },
-    {
-      "title": "'GTA 6' physical map now available through Rockstar's official store: How much is it?",
-      "outlet": "Player.One on MSN",
-      "link": "https://www.msn.com/en-us/news/other/gta-6-physical-map-now-available-through-rockstars-official-store-how-much-is-it/ar-AA2j1C8w",
-      "date": "2026-12-07T01:01:02.000Z",
       "via": "Bing News"
     }
   ],
