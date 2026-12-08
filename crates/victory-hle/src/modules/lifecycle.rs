@@ -597,6 +597,13 @@ extern "system" fn window_proc(
     if message == wm::WM_INPUT {
         super::gameinput::raw_mouse_input(lparam);
     }
+    // The mouse wheel: one notch is one press of the `WheelUp` / `WheelDown`
+    // key a binding can name (`gameinput::wheel_moved`, #689). The title still
+    // gets the message.
+    #[cfg(windows)]
+    if message == wm::WM_MOUSEWHEEL {
+        super::gameinput::wheel_moved(((wparam >> 16) as u16) as i16);
+    }
     // A CJK input method may re-attach itself whenever the window is focused;
     // detach it again (a no-op unless `VICTORY_IME_DETACH=0`).
     if message == wm::WM_SETFOCUS {

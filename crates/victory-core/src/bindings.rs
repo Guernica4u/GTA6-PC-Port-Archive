@@ -550,6 +550,9 @@ fn file_name(key: u8) -> String {
         0x04 => "Mouse3",
         0x05 => "Mouse4",
         0x06 => "Mouse5",
+        // The mouse wheel: one notch is one press of this key (`gameinput`).
+        0x0E => "WheelUp",
+        0x0F => "WheelDown",
         VK_BACK => "Backspace",
         VK_TAB => "Tab",
         VK_RETURN => "Enter",
@@ -599,6 +602,8 @@ fn key_name(name: &str) -> Option<u8> {
         "MOUSE3" => 0x04,
         "MOUSE4" => 0x05,
         "MOUSE5" => 0x06,
+        "WHEELUP" => 0x0E,
+        "WHEELDOWN" => 0x0F,
         "BACKSPACE" => VK_BACK,
         "TAB" => VK_TAB,
         "ENTER" => VK_RETURN,
@@ -653,6 +658,8 @@ pub fn key_label(virtual_key: u8) -> Option<&'static str> {
         0x04 => "MMB",
         0x05 => "M4",
         0x06 => "M5",
+        0x0E => "Wheel\u{2191}",
+        0x0F => "Wheel\u{2193}",
         VK_BACK => "\u{232B}",
         VK_TAB => "Tab",
         VK_RETURN => "\u{21B5}",
@@ -687,10 +694,11 @@ const HEADER: &str = "\
 # comment. Delete a line, or this file, for the built-in GTA V keys; a line
 # that does not read is logged once and skipped, never stopping the run.
 #
-# Keys: A-Z, 0-9, Mouse1-Mouse5 (the mouse buttons), Backspace, Tab, Enter,
-# Shift, Ctrl, Alt (either side; LShift, RShift, LCtrl, RCtrl, LAlt, RAlt
-# name one side), Esc, Space, Left, Up, Right, Down, or a Windows virtual-key
-# code such as 0xNN (hex).
+# Keys: A-Z, 0-9, Mouse1-Mouse5 (the mouse buttons), WheelUp / WheelDown (one
+# notch of the wheel presses the key once), Backspace, Tab, Enter, Shift, Ctrl,
+# Alt (either side; LShift, RShift, LCtrl, RCtrl, LAlt, RAlt name one side),
+# Esc, Space, Left, Up, Right, Down, CapsLock, or a Windows virtual-key code
+# such as 0xNN (hex).
 #
 # The F1 menu's Keyboard & Mouse page edits this file and applies it live;
 # the title's key-cap prompts use it from the next start.
@@ -826,15 +834,43 @@ mod tests {
     #[test]
     fn every_name_a_file_can_hold_reads_back() {
         for key in [
-            0x01, 0x02, 0x04, 0x05, 0x06, VK_BACK, VK_TAB, VK_RETURN, 0x10, 0x11, 0x12, 0xA0, 0xA1,
-            0xA2, 0xA3, 0xA4, 0xA5, VK_ESCAPE, 0x20, VK_LEFT, VK_UP, VK_RIGHT, VK_DOWN, b'A', b'Z',
-            b'0', b'9', 0x70, 0xFF,
+            0x01, 0x02, 0x04, 0x05, 0x06, 0x0E, 0x0F, VK_BACK, VK_TAB, VK_RETURN, 0x10, 0x11, 0x12,
+            0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, VK_ESCAPE, 0x20, VK_LEFT, VK_UP, VK_RIGHT, VK_DOWN,
+            b'A', b'Z', b'0', b'9', 0x70, 0xFF,
         ] {
             let text = file_name(key);
             assert_eq!(key_name(&text), Some(key), "{text}");
         }
         assert_eq!(key_name("Banana"), None);
         assert_eq!(key_name("0x00"), None);
+    }
+
+    #[test]
+    fn the_mouse_side_buttons_and_the_wheel_are_bindable_and_labelled() {
+        // #689: Mouse4 / Mouse5 were read but never pressed on the old scan,
+        // and the wheel could not be bound at all. Both are keys of the file
+        // here; the wheel's virtual keys are the ones the input layer presses
+        // one notch each.
+        for (name, key) in [
+            ("Mouse4", 0x05),
+            ("Mouse5", 0x06),
+            ("WheelUp", 0x0E),
+            ("WheelDown", 0x0F),
+            ("MOUSE4", 0x05),
+            ("WHEELUP", 0x0E),
+            ("wheeldown", 0x0F),
+        ] {
+            assert_eq!(key_name(name), Some(key), "{name}");
+        }
+        // A rebind through the file reaches a prompt a key cap can draw.
+        let (bindings, issues) = parse_file("forward = WheelUp\nshoot = Mouse4\n");
+        assert!(issues.is_empty());
+        assert_eq!(bindings.keys_for(Action::Forward), [0x0E]);
+        assert_eq!(bindings.keys_for(Action::Shoot), [0x05]);
+        assert_eq!(key_label(0x0E), Some("Wheel\u{2191}"));
+        assert_eq!(key_label(0x0F), Some("Wheel\u{2193}"));
+        assert_eq!(key_label(0x05), Some("M4"));
+        assert_eq!(key_label(0x06), Some("M5"));
     }
 
     #[test]

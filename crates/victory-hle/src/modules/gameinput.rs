@@ -478,6 +478,107 @@ impl MouseLook {
 /// middle, and the two side buttons.
 const MOUSE_KEYS: [u8; 5] = [0x01, 0x02, 0x04, 0x05, 0x06];
 
+/// The mouse wheel as keys a binding can name (`WheelUp` / `WheelDown`,
+/// virtual keys 0x0E / 0x0F). One notch is one press of the key, held for
+/// [`WheelPresses::HOLD`] and let go for [`WheelPresses::GAP`], so a title that
+/// reads its input once a frame sees every press and every release (#689).
+const KEY_WHEEL_UP: u8 = 0x0E;
+const KEY_WHEEL_DOWN: u8 = 0x0F;
+/// Wheel units (one notch is 120) the window was sent since the last poll.
+#[cfg(any(windows, test))]
+static WHEEL_MOVED: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+/// `VICTORY_WHEEL_KEYS=0`: the wheel is not a key (the old behaviour).
+#[cfg(windows)]
+fn wheel_keys_enabled() -> bool {
+    static ON: LazyLock<bool> =
+        LazyLock::new(|| std::env::var("VICTORY_WHEEL_KEYS").map_or(true, |v| v.trim() != "0"));
+    *ON
+}
+
+/// The title's window was sent a turn of the mouse wheel (`WM_MOUSEWHEEL`).
+#[cfg(windows)]
+pub(crate) fn wheel_moved(delta: i16) {
+    WHEEL_MOVED.fetch_add(i32::from(delta), Ordering::Relaxed);
+}
+
+/// The wheel keys' press state: each notch is a press held [`Self::HOLD`],
+/// then let go for [`Self::GAP`] before the next, so both a press and a release
+/// land in some frame's input.
+#[cfg(any(windows, test))]
+#[derive(Default)]
+struct WheelPresses {
+    /// Movement not yet a whole notch.
+    rest: i32,
+    /// Notches waiting for their press: up positive.
+    waiting: i32,
+    /// The key held and since when.
+    held: Option<(u8, Instant)>,
+    /// When the last press was let go.
+    released: Option<Instant>,
+}
+
+#[cfg(any(windows, test))]
+impl WheelPresses {
+    const NOTCH: i32 = 120;
+    const HOLD: Duration = Duration::from_millis(100);
+    const GAP: Duration = Duration::from_millis(70);
+    /// Presses kept waiting at most: a fast spin does not run on for seconds.
+    const MOST_WAITING: i32 = 3;
+
+    /// Adds `moved` (wheel units) and gives the wheel key held now, if any.
+    fn step(&mut self, moved: i32, now: Instant) -> Option<u8> {
+        if moved != 0 {
+            // A turn the other way drops what was left of the last one.
+            if self.rest.signum() * moved.signum() < 0 || self.waiting.signum() * moved.signum() < 0 {
+                self.rest = 0;
+                self.waiting = 0;
+            }
+            self.rest += moved;
+            let notches = self.rest / Self::NOTCH;
+            self.rest -= notches * Self::NOTCH;
+            self.waiting = (self.waiting + notches).clamp(-Self::MOST_WAITING, Self::MOST_WAITING);
+        }
+        if let Some((key, since)) = self.held {
+            if now.duration_since(since) < Self::HOLD {
+                return Some(key);
+            }
+            self.held = None;
+            self.released = Some(now);
+            return None;
+        }
+        if self.released.is_some_and(|at| now.duration_since(at) < Self::GAP) || self.waiting == 0 {
+            return None;
+        }
+        let key = if self.waiting > 0 {
+            KEY_WHEEL_UP
+        } else {
+            KEY_WHEEL_DOWN
+        };
+        self.waiting -= self.waiting.signum();
+        self.held = Some((key, now));
+        Some(key)
+    }
+}
+
+/// The wheel key held now, with the KB+M layer on and the wheel keys enabled;
+/// `focused`: the title's window has the keyboard (turns are dropped
+/// otherwise).
+#[cfg(windows)]
+fn wheel_key(focused: bool) -> Option<u8> {
+    static PRESSES: LazyLock<Mutex<WheelPresses>> = LazyLock::new(|| Mutex::new(WheelPresses::default()));
+    let moved = WHEEL_MOVED.swap(0, Ordering::Relaxed);
+    if !gta_kbm() || !wheel_keys_enabled() {
+        return None;
+    }
+    let mut presses = PRESSES.lock().unwrap_or_else(|e| e.into_inner());
+    if !focused {
+        *presses = WheelPresses::default();
+        return None;
+    }
+    presses.step(moved, Instant::now())
+}
+
 /// Edge-captured state for the mouse buttons in [`MOUSE_KEYS`] so holding one
 /// on window chrome or in another app and dragging into the client area never
 /// fires what it is bound to.
@@ -1933,6 +2034,13 @@ mod host {
                 }
                 down.extend(held);
             }
+            // The mouse wheel's notches are `WheelUp` / `WheelDown` presses
+            // (#689), so a binding can name them. Polled every time: an
+            // unfocused window drops a queued turn.
+            #[cfg(windows)]
+            if let Some(wheel) = wheel_key(focused()) {
+                down.push(wheel);
+            }
             down.into_iter()
                 .map(|vk| KeyState {
                     // SAFETY: plain query.
@@ -2881,5 +2989,38 @@ mod tests {
             assert!(!note_mouse_activity());
             assert!(!GAMEPAD_CURSOR_HIDDEN.load(Ordering::Acquire));
         }
+    }
+
+    // The wheel keys of upstream #689: a notch is a press, held and released.
+    #[cfg(windows)]
+    #[test]
+    fn one_wheel_notch_is_one_press_of_its_key() {
+        let t = Instant::now();
+        let mut w = WheelPresses::default();
+        assert_eq!(w.step(120, t), Some(KEY_WHEEL_UP));
+        assert_eq!(
+            w.step(0, t + Duration::from_millis(50)),
+            Some(KEY_WHEEL_UP),
+            "the press is held a moment"
+        );
+        assert_eq!(w.step(0, t + Duration::from_millis(120)), None, "then let go");
+        assert_eq!(
+            w.step(-240, t + Duration::from_millis(200)),
+            Some(KEY_WHEEL_DOWN),
+            "two notches down are one press down"
+        );
+        // A partial notch waits for the rest of it.
+        let mut partial = WheelPresses::default();
+        assert_eq!(partial.step(60, t), None);
+        assert_eq!(partial.step(60, t + Duration::from_millis(10)), Some(KEY_WHEEL_UP));
+        // A turn the other way drops what was left of the last one.
+        let mut flip = WheelPresses::default();
+        assert_eq!(flip.step(240, t), Some(KEY_WHEEL_UP));
+        assert_eq!(flip.step(0, t + Duration::from_millis(120)), None);
+        assert_eq!(flip.step(-120, t + Duration::from_millis(200)), Some(KEY_WHEEL_DOWN));
+        // A fast spin does not run on for seconds: three presses wait at most.
+        let mut spin = WheelPresses::default();
+        assert_eq!(spin.step(120 * 20, t), Some(KEY_WHEEL_UP));
+        assert_eq!(spin.waiting, WheelPresses::MOST_WAITING - 1);
     }
 }
