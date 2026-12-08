@@ -539,6 +539,13 @@ fn main() -> Result<()> {
     if std::env::args_os().len() <= 1 {
         return launcher::run();
     }
+    // Before anything in this process makes a D3D12 device: GPU upload heaps
+    // (the card's memory mapped by the CPU) on Windows before 11 24H2 need the
+    // runtime's experimental feature asked for first (Darner forge #859); the
+    // title's device and the host's both come after this. Best effort, and
+    // switched off with `VICTORY_EXPERIMENTAL_UPLOAD_HEAPS=0`.
+    #[cfg(windows)]
+    victory_gpu::device::enable_upload_heaps_before_first_device();
     let cli = Cli::parse();
     match cli.command {
         Command::Inspect {
