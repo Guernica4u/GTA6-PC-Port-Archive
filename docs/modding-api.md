@@ -281,6 +281,14 @@ uint32_t __cdecl larp_mod_v1(const larp_host_v1 *host, larp_mod_v1 *entry);
   does not call `FreeLibrary` during the run; unloading a DLL that may have
   started threads is more dangerous than leaving it resident.
 
+For fast development iteration without ever unloading, the pattern that works
+in practice is a thin permanent shim DLL plus versioned core DLLs: the shim
+loads the next core, forwards the entry points, and carries a small opaque
+persistent state block (allocations and trampolines stay alive) across reloads.
+A mod that wants live reload should build that structure itself in phase 1.
+Phase 2 may add an optional host-side opaque scratch slot for the same purpose;
+it does not change the no-`FreeLibrary` rule.
+
 Why a caller-provided struct instead of a returned pointer?
 
 - The host controls the lifetime and size of the storage.
@@ -367,6 +375,13 @@ The names are part of the v1 contract; the exact function signatures are in
 - A mod must not call `FreeLibrary` on itself or `TerminateProcess`.
 - A mod must not assume `on_frame` is the game's update tick. It is a present
   boundary. A future `on_tick` (phase 2) can cover game-logic timing.
+- `on_frame` is not simulation-thread-safe. A mod that mutates live simulation
+  or streaming state should hook the title's own main tick from
+  `on_title_mapped` (installing its hooks there), not do the work in `on_frame`.
+- On Linux/Proton, blocking Win32/GDI calls or synchronous file I/O inside
+  `on_frame` stalls DXVK/Vulkan present pacing more noticeably than on native
+  Windows. Hand a lock-free snapshot to a mod-owned worker thread instead of
+  doing the work on the present thread.
 
 ### 5.6 Fault containment (not a sandbox)
 
