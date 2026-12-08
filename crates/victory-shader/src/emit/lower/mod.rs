@@ -51,11 +51,11 @@ pub use hdr::hdr_clamp_on;
 pub use lds_gs::lds_bounds_on;
 pub use scrub::nan_scrub_key;
 pub use settings::{
-    PixelMask, bvh_va_cache_on, heap_first_lane, host_amd, host_hw_bvh_active, host_hw_bvh_opcode,
-    host_max_wave, host_native_fp16, host_nvidia, host_settings, hw_bvh_switch, legacy_mul_key,
-    nvidia_mode, parse_nvidia_mode, resolve_heap_first_lane, set_host_amd, set_host_hw_bvh,
-    set_host_max_wave, set_host_native_fp16, set_host_nvidia, set_host_rdna, set_thread_max_wave,
-    with_pixel_mask,
+    PixelMask, bvh_va_cache_on, coherent_views, heap_first_lane, host_amd, host_hw_bvh_active,
+    host_hw_bvh_opcode, host_max_wave, host_native_fp16, host_nvidia, host_settings, hw_bvh_switch,
+    legacy_mul_key, nvidia_mode, parse_nvidia_mode, resolve_coherent_views, resolve_heap_first_lane,
+    set_host_amd, set_host_hw_bvh, set_host_max_wave, set_host_native_fp16, set_host_nvidia,
+    set_host_rdna, set_thread_max_wave, with_pixel_mask,
 };
 pub(super) use settings::*;
 pub(super) use wave_plan::*;
@@ -135,6 +135,10 @@ pub(crate) struct Lowered {
     /// `rawBufferLoad`s the lowering marked pure (`Module::pure_reads`).
     #[cfg(test)]
     pub pure_reads: u32,
+    /// The program's views are marked globally coherent
+    /// (`VICTORY_COHERENT_VIEWS`).
+    #[cfg(test)]
+    pub coherent_views: bool,
 }
 
 pub(crate) struct Parts<'a> {
@@ -964,6 +968,27 @@ impl<'a> Lower<'a> {
             matches!(i.fields, Fields::Image { .. } | Fields::Buffer { .. })
                 && (i.name().contains("store") || i.name().contains("atomic"))
         });
+        // A compute program whose threads hand each other data through memory
+        // across its group barriers (views written and read, `s_barrier`): mark
+        // its UAVs globally coherent (`VICTORY_COHERENT_VIEWS`). The console
+        // runs a group on one CU (one vector cache); an AMD RDNA host runs it on
+        // a WGP of two CUs, whose separate caches let a read after the barrier
+        // see stale bytes the other CU wrote (open or tearing character mouths
+        // and face geometry, larpcity/larp #1119). Default on on AMD hosts, off
+        // on NVIDIA/Intel, `VICTORY_COHERENT_VIEWS=0|1` overrides. (Ported from
+        // blueoutpost/CNF-Larp-linux-amd via larpcity/larp #1119 and
+        // Androtim/MiniXS #497, GPL-3.0-or-later.)
+        if matches!(x.native.stage, HwStage::Cs)
+            && coherent_views()
+            && writes_uavs
+            && insts().any(|i| i.name() == "s_barrier")
+            && insts().any(|i| {
+                matches!(i.fields, Fields::Image { .. } | Fields::Buffer { .. })
+                    && i.name().contains("load")
+            })
+        {
+            s.coherent_views = true;
+        }
         let mut console_lanes = false;
         // LDS accesses get a group barrier each (a console wave split in two host waves)
         let mut split_lds = false;
@@ -2205,6 +2230,8 @@ impl<'a> Lower<'a> {
             early_depth: self.s.flags & flags::EARLY_DEPTH != 0,
             #[cfg(test)]
             pure_reads: self.s.m.pure_reads.len() as u32,
+            #[cfg(test)]
+            coherent_views: self.s.coherent_views,
             dxil: self.s.finish(),
             user_data,
             samplers: self.samplers,

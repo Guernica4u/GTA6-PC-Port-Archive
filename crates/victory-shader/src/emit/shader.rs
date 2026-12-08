@@ -371,6 +371,10 @@ pub(crate) struct Shader {
     /// Root `RaytracingAccelerationStructure` SRVs ([`SLOT_TLAS_BASE`]), likewise.
     pub root_tlas: Vec<(u8, V)>,
     pub flags: u64,
+    /// Every UAV globally coherent: a compute program that hands data between
+    /// its threads through views across its group barriers
+    /// (`VICTORY_COHERENT_VIEWS`, [`super::lower::coherent_views`]).
+    pub coherent_views: bool,
     /// Heap handles made with a non-uniform index.
     pub nonuniform_handles: u32,
     /// Legacy products (`v_mul_legacy_f32`...) that test a factor on zero.
@@ -450,6 +454,7 @@ impl Shader {
             root_uavs: Vec::new(),
             root_tlas: Vec::new(),
             flags: 0,
+            coherent_views: false,
             nonuniform_handles: 0,
             zero_tests: 0,
             threads: None,
@@ -843,6 +848,18 @@ impl Shader {
     }
 
     pub fn annotate(&mut self, block: usize, h: V, props0: u32, props1: u32) -> V {
+        // Bit 14: globally coherent (`VICTORY_COHERENT_VIEWS`). A compute
+        // program's views that its threads hand data through across their
+        // group barriers must be: the console's group runs on one CU's vector
+        // cache, an AMD RDNA host's on a WGP of two, so a load after the
+        // barrier can read the other CU's stale copy. Only unordered views
+        // (bit 12) are marked; a sampler's and a constant buffer's handles are
+        // not.
+        let props0 = if self.coherent_views && props0 & 0x1000 != 0 {
+            props0 | 0x4000
+        } else {
+            props0
+        };
         let p = [self.m.i32(props0), self.m.i32(props1)];
         let p = self.m.aggregate(self.t.props, &p);
         self.op(

@@ -219,6 +219,153 @@ mod tests {
         super::lower::TEST_RDNA.set(None);
         assert_eq!(rdna[3], super::rdna::ALL, "an RDNA host keys as before");
     }
+
+    /// `VICTORY_COHERENT_VIEWS`: `1`/`on`/`true` on, `0`/`off`/`false` off,
+    /// unset or anything else follows the host (on for an AMD adapter only).
+    #[test]
+    fn the_coherent_views_switch_follows_amd_unless_forced() {
+        let asked = |env, amd| super::lower::resolve_coherent_views(env, amd);
+        for env in [None, Some(""), Some("  "), Some("auto"), Some("2")] {
+            assert_eq!(asked(env, true), true, "{env:?} on AMD");
+            assert_eq!(asked(env, false), false, "{env:?} elsewhere");
+        }
+        for on in ["1", "on", "true", " on "] {
+            assert!(asked(Some(on), false), "{on:?}");
+        }
+        for off in ["0", "off", "false", " off "] {
+            assert!(!asked(Some(off), true), "{off:?}");
+        }
+    }
+
+    /// The globally coherent views' switch is in the cache's key
+    /// (`host_settings`): with it on and off the keys differ, and nothing else
+    /// does.
+    #[test]
+    fn coherent_views_are_in_the_key() {
+        let key = |on: Option<bool>| {
+            super::lower::TEST_COHERENT_VIEWS.set(on);
+            let settings = super::host_settings();
+            super::lower::TEST_COHERENT_VIEWS.set(None);
+            settings
+        };
+        let (off, on) = (key(Some(false)), key(Some(true)));
+        assert_ne!(off, on, "the key says which translation it is");
+        assert_eq!(off[5], 0);
+        assert_eq!(on[5], 1);
+        assert_eq!(off[..5], on[..5], "only the switch differs");
+    }
+
+    /// A compute program that writes a typed UAV, crosses an `s_barrier` and
+    /// reads it: on an AMD host (`VICTORY_COHERENT_VIEWS`) its views are
+    /// marked globally coherent and the typed reads are made writes too, so
+    /// the driver does not cache them across the barrier; elsewhere, or with
+    /// the switch off, the translation is as before.
+    #[test]
+    fn typed_uavs_handed_between_threads_are_globally_coherent_on_amd() {
+        // v_mov_b32 vdst, src (src 128 is 0, 129 is 1.0f...).
+        let v_mov = |vdst: u8, src: u16| 0x7E00_0000 | (vdst as u32) << 17 | 0x001 << 9 | (src as u32 & 0x1FF);
+        // buffer_store_format_xyzw (7) / buffer_load_format_x (0): data v1,
+        // address v5, descriptor s[8:11], index enabled.
+        let mubuf = |op: u8, vdata: u8, vaddr: u8, srsrc: u8, idxen: bool| -> [u32; 2] {
+            [
+                0x38 << 26 | (op as u32) << 18 | (idxen as u32) << 13,
+                0x80 << 24 | ((srsrc as u32 >> 2) & 0x1F) << 16 | (vdata as u32) << 8 | vaddr as u32,
+            ]
+        };
+        let program = |barrier: bool| -> crate::native::NativeProgram {
+            let mut words = vec![
+                0xBE85_0380, // s_mov_b32 s5, 0
+                0xF408_0202,
+                0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0x0 (the UAV)
+            ];
+            for i in 0..4u8 {
+                words.push(v_mov(i + 1, 128 + u16::from(i))); // v1..v4 = 0, 1.0f, ...
+            }
+            words.push(v_mov(5, 128)); // v5 = 0, the index
+            words.extend(mubuf(0x07, 1, 5, 8, true)); // buffer_store_format_xyzw
+            if barrier {
+                words.push(0xBF8A_0000); // s_barrier
+            }
+            words.extend(mubuf(0x00, 1, 5, 8, true)); // buffer_load_format_x v1
+            words.extend(mubuf(0x07, 1, 5, 8, true)); // store the loaded v1 again
+            words.push(0xBF81_0000); // s_endpgm
+            crate::native::NativeProgram {
+                stage: super::HwStage::Cs,
+                wave64: false,
+                vgprs: 8,
+                layout: vec![
+                    crate::RootParam {
+                        root: crate::RootType::Constants,
+                        table_offset_dwords: 0,
+                        sgprs: 4,
+                        base_register: 0,
+                        user_data: 0,
+                        slot: 0,
+                    },
+                    crate::RootParam {
+                        root: crate::RootType::Table,
+                        table_offset_dwords: 0,
+                        sgprs: 1,
+                        base_register: 0,
+                        user_data: 4,
+                        slot: 1,
+                    },
+                ],
+                used: vec![crate::UsedResource {
+                    kind: crate::ResourceType::Uav,
+                    root: crate::RootType::Table,
+                    table_offset_dwords: 0,
+                    lower_bound: 0,
+                    stride: 0,
+                    dwords: 4,
+                    user_data: 4,
+                    slot: 1,
+                }],
+                io: crate::native::StageIo::Cs(crate::native::ComputeIo {
+                    rsrc2: 5 << 1,
+                    threads: [64, 1, 1],
+                }),
+                code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+            }
+        };
+        let translate = |barrier: bool, on: bool| {
+            let native = program(barrier);
+            let p = crate::ir::build(&native.code, native.wave64, native.vgprs).unwrap();
+            let res = crate::resource::track(&p, &native.layout, native.stage, None).unwrap();
+            let io = crate::io::raise(&p, &native).unwrap();
+            let st = crate::structure::structure(&p).unwrap();
+            super::lower::TEST_COHERENT_VIEWS.set(Some(on));
+            let l = super::lower::lower(&super::lower::Parts {
+                native: &native,
+                p: &p,
+                st: &st,
+                io: &io,
+                res: &res,
+                inputs: Vec::new(),
+                outputs: Vec::new(),
+                prims: Vec::new(),
+                mesh_stride: 0,
+            })
+            .unwrap();
+            super::lower::TEST_COHERENT_VIEWS.set(None);
+            l
+        };
+        let off = translate(true, false);
+        let on = translate(true, true);
+        assert!(!off.coherent_views, "off on a host that is not AMD");
+        assert!(on.coherent_views, "on: a compute program's views across its barrier");
+        assert_ne!(off.dxil, on.dxil, "the marked module differs");
+        // A program without a group barrier hands nothing between its CUs.
+        assert!(!translate(false, true).coherent_views);
+        for (label, l) in [("off", off), ("on", on)] {
+            let mut dxil = l.dxil;
+            if let Ok(mut v) = super::validator::Validator::load(
+                super::validator::Validator::default_path().as_deref(),
+            ) {
+                v.validate(&mut dxil).unwrap_or_else(|e| panic!("{label}: {e:?}"));
+            }
+        }
+    }
     use super::container::SigElement;
     use super::shader::Shader;
     use super::*;

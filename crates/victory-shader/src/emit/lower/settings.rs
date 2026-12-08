@@ -180,15 +180,17 @@ pub(super) fn own_bits_on() -> bool {
 
 /// What the translator was told of the host, for a cache's key: the widest
 /// wave, the view heap's limit, where the raw twins of its views start, what it
-/// writes for the console's own hardware, and whether heap indices are read as
-/// one value for the wave ([`heap_first_lane`]).
-pub fn host_settings() -> [u32; 5] {
+/// writes for the console's own hardware, whether heap indices are read as
+/// one value for the wave ([`heap_first_lane`]), and whether UAVs are marked
+/// globally coherent ([`coherent_views`]).
+pub fn host_settings() -> [u32; 6] {
     [
         host_max_wave(),
         super::super::shader::view_heap_limit(),
         super::super::shader::raw_views(),
         host_key(),
         u32::from(heap_first_lane()),
+        u32::from(coherent_views()),
     ]
 }
 
@@ -321,6 +323,56 @@ pub fn resolve_heap_first_lane(env: Option<&str>, host_amd: bool) -> bool {
         Some("0") | Some("off") | Some("false") => false,
         _ => host_amd,
     }
+}
+
+/// Whether a compute program whose threads hand each other data through views
+/// across its group barriers marks those UAVs globally coherent
+/// (`VICTORY_COHERENT_VIEWS`): on by default on AMD hosts, else off;
+/// `VICTORY_COHERENT_VIEWS` `1`/`on`/`true` forces it on and `0`/`off`/`false`
+/// off.
+///
+/// Why: the console runs a thread group on one CU with one vector cache; an
+/// AMD RDNA host runs it on a WGP (two CUs with separate caches), and a read
+/// after the group's barrier can see bytes the other CU wrote stale (open or
+/// tearing character mouths and face geometry, larpcity/larp #1119). A view
+/// marked globally coherent (bit 14 of `annotateHandle`'s properties) has its
+/// loads and stores go through memory the whole WGP sees. AMD-gated: NVIDIA's
+/// WGP-less SMs need nothing and are left as they were. Ported from
+/// blueoutpost/CNF-Larp-linux-amd / larpcity/larp #1119 via Androtim/MiniXS
+/// (`LARP_COHERENT_VIEWS`, GPL-3.0-or-later).
+///
+/// Part of the translation: the shader cache keys on it ([`host_settings`]).
+pub fn coherent_views() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_COHERENT_VIEWS.get() {
+        return on;
+    }
+    static OVERRIDE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let forced = *OVERRIDE.get_or_init(|| {
+        match std::env::var("VICTORY_COHERENT_VIEWS").ok().as_deref().map(str::trim) {
+            Some("1") | Some("on") | Some("true") => Some(true),
+            Some("0") | Some("off") | Some("false") => Some(false),
+            _ => None,
+        }
+    });
+    forced.unwrap_or_else(host_amd)
+}
+
+/// [`coherent_views`] without the process environment: `1`/`on`/`true` forces
+/// it on, `0`/`off`/`false` off, anything else (or unset) follows `host_amd`.
+/// Pure helper for testing.
+pub fn resolve_coherent_views(env: Option<&str>, host_amd: bool) -> bool {
+    match env.map(str::trim) {
+        Some("1") | Some("on") | Some("true") => true,
+        Some("0") | Some("off") | Some("false") => false,
+        _ => host_amd,
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`coherent_views`], for its thread only.
+    pub(crate) static TEST_COHERENT_VIEWS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// Resolves `VICTORY_NVIDIA` (`"1"` = force on, `"0"` = force off, unset /

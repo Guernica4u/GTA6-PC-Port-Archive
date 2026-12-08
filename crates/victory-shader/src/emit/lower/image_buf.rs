@@ -1477,6 +1477,25 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
+    /// A store through the typed UAV handle `h` that writes nothing: its index
+    /// is past every view (`u32::MAX`), so the host drops it. It makes the
+    /// handle one that is written as well as read, so the driver does not
+    /// declare the view read-only and leave its loads cached on the CU that
+    /// ran them: with a group barrier the group's other waves may have written
+    /// the bytes through handles that store, and a cached read would miss
+    /// them (`Shader::coherent_views`, `VICTORY_COHERENT_VIEWS`).
+    fn written_too(&mut self, c: usize, h: V, float: bool) {
+        let iu = self.s.m.undef(self.s.t.i32);
+        let past = self.s.m.i32(u32::MAX);
+        let zero = self.s.m.i32(0);
+        let zero = if float { self.as_float(zero) } else { zero };
+        let mask = self.s.m.i8(0xF);
+        let void = self.s.t.void;
+        let name = if float { "bufferStore.f32" } else { "bufferStore.i32" };
+        self.s
+            .op(c, name, Attr::NoUnwind, void, 69, &[h, past, iu, zero, zero, zero, zero, mask]);
+    }
+
     pub(super) fn buffer(&mut self, inst: &Inst, b: usize, i: usize) -> Result<(), Why> {
         self.root_copy = None;
         let Fields::Buffer {
@@ -1959,14 +1978,20 @@ impl<'a> Lower<'a> {
             }
             let h = self.handle(site, src, false, (10 | u, 0x409))?;
             let index = index.unwrap_or(self.s.m.i32(0));
-            self.s.op(
+            let r = self.s.op(
                 c,
                 "bufferLoad.f32",
                 Attr::ReadOnly,
                 self.s.t.res_ret,
                 68,
                 &[h, index, iu],
-            )
+            );
+            if uav && self.s.coherent_views {
+                // The view is written too, so its loads are not reordered or
+                // cached across the group's barrier (`Shader::coherent_views`).
+                self.written_too(c, h, true);
+            }
+            r
         } else {
             let mask = self.s.m.i8((1u8 << count) - 1);
             let align = self.s.m.i32(4);
