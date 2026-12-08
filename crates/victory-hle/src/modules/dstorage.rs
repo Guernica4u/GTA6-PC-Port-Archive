@@ -25,7 +25,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ffi::{CStr, c_char, c_void};
 use std::os::windows::fs::FileExt;
-use std::os::windows::io::FromRawHandle;
+use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 
@@ -292,7 +292,7 @@ enum Io {
     /// `one`: all workers through the one handle, as before. The host does
     /// the reads of a handle one after the other.
     One,
-    /// `handles`: a handle for each worker.
+    /// `handles`: a handle of its own for each read in flight.
     Handles,
     /// `overlapped`: one handle, whose reads the host does side by side.
     Overlapped,
@@ -319,23 +319,61 @@ impl Io {
     const DEFAULT: Io = Io::Handles;
 }
 
-/// A file as the workers read it: the handle the title opened, and those
-/// made from it when a worker first reads.
+/// A file as the workers read it: the handle the title opened, those made
+/// from it (one per read in flight, or one per worker for the overlapped
+/// ways), and whether making more is worth it.
 struct Files {
     first: std::fs::File,
+    /// Handles of their own for reads in flight (`Io::Handles`), borrowed for
+    /// a read and given back after. Windows runs one synchronous read at a
+    /// time through a handle, so workers sharing one would wait for each
+    /// other's reads (larpcity/larp#3951).
+    readers: Mutex<Vec<std::fs::File>>,
+    /// No more handles are opened: the drive pays for seeks (reads side by
+    /// side would seek back and forth), or the host refused to open one (or
+    /// this way of reading needs none). Reads then go through `first`, one at
+    /// a time as before.
+    no_readers: AtomicBool,
+    /// One handle per thread, for the ways of reading that want overlapped
+    /// handles (`Io::Direct`) or a single one (`Io::Overlapped`).
     others: Box<[OnceLock<Option<std::fs::File>>]>,
     io: Io,
 }
 
 impl Files {
     fn new(first: std::fs::File, io: Io) -> Files {
-        let workers = std::thread::available_parallelism().map_or(4, |n| n.get());
-        let others = match io {
-            Io::One => 0,
-            Io::Overlapped => 1,
-            Io::Handles | Io::Direct => workers,
+        // Only this way of reading asks whether the drive seeks; the others
+        // read through handles opened the way they need them.
+        let seeks = match io {
+            Io::Handles => seek_penalty(&first),
+            _ => None,
         };
-        Files { first, others: (0..others).map(|_| OnceLock::new()).collect(), io }
+        Files::with_seek_penalty(first, io, seeks)
+    }
+
+    /// As [`Files::new`], with what the host said of the drive (`None`: it
+    /// could not tell) given, for tests of the ways of reading.
+    fn with_seek_penalty(first: std::fs::File, io: Io, seeks: Option<bool>) -> Files {
+        // The workers are the threads that read: a handle each, not one per
+        // logical processor (`VICTORY_DSTORAGE_WORKERS` may ask for more).
+        let others = match io {
+            Io::One | Io::Handles => 0,
+            Io::Overlapped => 1,
+            Io::Direct => workers(),
+        };
+        // Larp reads side by side only on a drive known not to seek. Here a
+        // drive the host cannot tell about keeps the parallel readers this
+        // tree had: only a drive known to seek falls back to its one handle
+        // (a deviation from larp#3951, for hosts whose drives cannot be
+        // queried to keep what they do now).
+        let no_readers = io == Io::Handles && seeks == Some(true);
+        Files {
+            first,
+            readers: Mutex::new(Vec::new()),
+            no_readers: AtomicBool::new(no_readers),
+            others: (0..others).map(|_| OnceLock::new()).collect(),
+            io,
+        }
     }
 
     #[cfg(test)]
@@ -343,22 +381,58 @@ impl Files {
         Files::new(std::fs::File::open(path).unwrap(), io)
     }
 
+    /// A handle of its own for one read: a returned one, else `first` opened
+    /// again (`None` if the host refuses it, or must not be asked: the read
+    /// then goes through `first`).
+    fn reader(&self) -> Option<std::fs::File> {
+        if let Some(reader) = self.readers.lock().unwrap_or_else(|e| e.into_inner()).pop() {
+            return Some(reader);
+        }
+        if self.no_readers.load(Ordering::Relaxed) {
+            return None;
+        }
+        let reader = reopen(&self.first, 0);
+        if reader.is_none() {
+            self.no_readers.store(true, Ordering::Relaxed);
+        }
+        reader
+    }
+
+    /// Gives a read's handle back for the next read.
+    fn give_back(&self, reader: std::fs::File) {
+        self.readers.lock().unwrap_or_else(|e| e.into_inner()).push(reader);
+    }
+
     /// Reads at `offset`; as [`FileExt::seek_read`].
     fn read_at(&self, out: &mut [u8], offset: u64) -> std::io::Result<usize> {
         use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_NO_BUFFERING, FILE_FLAG_OVERLAPPED};
-        let flags = match self.io {
-            Io::One | Io::Handles => 0,
-            Io::Overlapped => FILE_FLAG_OVERLAPPED,
-            Io::Direct => FILE_FLAG_OVERLAPPED | FILE_FLAG_NO_BUFFERING,
-        };
-        let other = match self.others.len() {
-            0 => None,
-            n => self.others[this_thread() % n].get_or_init(|| reopen(&self.first, flags)).as_ref(),
-        };
-        match (other, self.io) {
-            (Some(file), Io::Overlapped) => read_overlapped(file, out, offset),
-            (Some(file), Io::Direct) => read_direct(file, out, offset),
-            (file, _) => file.unwrap_or(&self.first).seek_read(out, offset),
+        match self.io {
+            Io::One => self.first.seek_read(out, offset),
+            Io::Handles => match self.reader() {
+                Some(reader) => {
+                    let result = reader.seek_read(out, offset);
+                    self.give_back(reader);
+                    result
+                }
+                // The drive seeks, or the host refused another handle: read
+                // through the one handle, as before larp#3951.
+                None => self.first.seek_read(out, offset),
+            },
+            Io::Overlapped | Io::Direct => {
+                let flags = match self.io {
+                    Io::Direct => FILE_FLAG_OVERLAPPED | FILE_FLAG_NO_BUFFERING,
+                    _ => FILE_FLAG_OVERLAPPED,
+                };
+                let other = match self.others.len() {
+                    0 => None,
+                    n => self.others[this_thread() % n].get_or_init(|| reopen(&self.first, flags)).as_ref(),
+                };
+                match (other, self.io) {
+                    (Some(file), Io::Overlapped) => read_overlapped(file, out, offset),
+                    (Some(file), Io::Direct) => read_direct(file, out, offset),
+                    (file, _) => file.unwrap_or(&self.first).seek_read(out, offset),
+                }
+            }
         }
     }
 }
@@ -372,10 +446,79 @@ fn this_thread() -> usize {
     NUMBER.with(|n| *n)
 }
 
+/// Whether the drive under `file` pays for seeks (a spinning disk), where
+/// reads side by side could cost more seeks than they save. `None` if the
+/// host can't tell (a virtual path, or one that is no file): reads side by
+/// side then, as this tree did before the drive question was asked.
+fn seek_penalty(file: &std::fs::File) -> Option<bool> {
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, GetFinalPathNameByHandleW, OPEN_EXISTING, VOLUME_NAME_GUID,
+    };
+    use windows_sys::Win32::System::IO::DeviceIoControl;
+    use windows_sys::Win32::System::Ioctl::{
+        DEVICE_SEEK_PENALTY_DESCRIPTOR, IOCTL_STORAGE_QUERY_PROPERTY, PropertyStandardQuery, STORAGE_PROPERTY_QUERY,
+        StorageDeviceSeekPenaltyProperty,
+    };
+    // `\\?\Volume{...}\the\path`: the volume is the part before the 4th `\`.
+    let mut path = vec![0u16; 512];
+    loop {
+        // SAFETY: `path` holds `path.len()` characters.
+        let n = unsafe {
+            GetFinalPathNameByHandleW(file.as_raw_handle(), path.as_mut_ptr(), path.len() as u32, VOLUME_NAME_GUID)
+        } as usize;
+        match n {
+            0 => return None,
+            n if n >= path.len() => path.resize(n + 1, 0),
+            n => break path.truncate(n),
+        }
+    }
+    let end = path.iter().enumerate().filter(|&(_, &c)| c == u16::from(b'\\')).nth(3)?.0;
+    path.truncate(end);
+    path.push(0);
+    // SAFETY: a NUL-terminated path; no access is asked, only queries.
+    let handle = unsafe {
+        CreateFileW(
+            path.as_ptr(),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            0,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    // SAFETY: a handle we just opened and nobody else owns; closed on drop.
+    let volume = unsafe { std::fs::File::from_raw_handle(handle) };
+    let query = STORAGE_PROPERTY_QUERY {
+        PropertyId: StorageDeviceSeekPenaltyProperty,
+        QueryType: PropertyStandardQuery,
+        AdditionalParameters: [0],
+    };
+    let mut answer = DEVICE_SEEK_PENALTY_DESCRIPTOR::default();
+    let mut size = 0u32;
+    // SAFETY: both buffers are the sizes passed; the call is synchronous.
+    let ok = unsafe {
+        DeviceIoControl(
+            volume.as_raw_handle(),
+            IOCTL_STORAGE_QUERY_PROPERTY,
+            (&raw const query).cast(),
+            std::mem::size_of_val(&query) as u32,
+            (&raw mut answer).cast(),
+            std::mem::size_of_val(&answer) as u32,
+            &mut size,
+            std::ptr::null_mut(),
+        )
+    };
+    (ok != 0 && size as usize >= std::mem::size_of_val(&answer)).then_some(answer.IncursSeekPenalty)
+}
+
 /// Another handle to `file`, for reading; `None` if the host gives none
 /// (then the first one is used).
 fn reopen(file: &std::fs::File, flags: u32) -> Option<std::fs::File> {
-    use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Foundation::{GENERIC_READ, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, ReOpenFile};
     // SAFETY: a file we hold open.
@@ -390,7 +533,6 @@ fn reopen(file: &std::fs::File, flags: u32) -> Option<std::fs::File> {
 
 /// A read through a handle opened for overlapped reads, waited for.
 fn read_overlapped(file: &std::fs::File, out: &mut [u8], offset: u64) -> std::io::Result<usize> {
-    use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Foundation::{CloseHandle, ERROR_HANDLE_EOF, ERROR_IO_PENDING, HANDLE};
     use windows_sys::Win32::Storage::FileSystem::ReadFile;
     use windows_sys::Win32::System::IO::{GetOverlappedResult, OVERLAPPED};
@@ -1275,7 +1417,11 @@ impl Lanes {
                 reads.as_mut_slices().0[from..].sort_by_key(|(_, r)| std::cmp::Reverse(cost(&r.request)));
             }
         };
-        for command in std::mem::take(&mut lane.unsubmitted) {
+        // Drained, not taken: the batch vec keeps its room for the next
+        // batch (larpcity/larp#1984; a frame submits many small batches, and
+        // a fresh allocation per submit was allocator churn on the title's
+        // thread).
+        for command in lane.unsubmitted.drain(..) {
             let seq = self.next_seq;
             self.next_seq += 1;
             match command {

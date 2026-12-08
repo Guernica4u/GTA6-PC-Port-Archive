@@ -434,6 +434,101 @@ fn every_way_of_reading_gives_the_same_bytes() {
     }
 }
 
+/// Reads on the way side by side each take a handle of their own: Windows
+/// runs one synchronous read at a time through a handle, so workers sharing
+/// one wait for each other's reads (larpcity/larp#3951).
+#[test]
+fn a_read_in_flight_has_a_handle_of_its_own() {
+    use std::io::Seek;
+    use std::os::windows::io::AsRawHandle;
+    let plain = pattern(64);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("data.bin");
+    std::fs::write(&path, &plain).unwrap();
+    // A drive known not to seek reads side by side.
+    let files = Files::with_seek_penalty(std::fs::File::open(&path).unwrap(), Io::Handles, Some(false));
+    let (mut a, mut b) = (files.reader().expect("first read's handle"), files.reader().expect("second read's handle"));
+    let handles = [files.first.as_raw_handle(), a.as_raw_handle(), b.as_raw_handle()];
+    assert!(handles[0] != handles[1] && handles[0] != handles[2] && handles[1] != handles[2]);
+    // Each its own file object (a duplicated handle would share one, and its
+    // reads would still wait for each other): positions are apart.
+    a.seek(std::io::SeekFrom::Start(9)).unwrap();
+    assert_eq!(b.stream_position().unwrap(), 0);
+    files.give_back(a);
+    files.give_back(b);
+    // Handles given back are reused for the next reads.
+    let mut opened: Vec<isize> = handles[1..].iter().map(|&h| h as isize).collect();
+    opened.sort_unstable();
+    let reused = [files.reader().expect("reused handle"), files.reader().expect("reused handle")];
+    let mut reused: Vec<isize> = reused.iter().map(|file| file.as_raw_handle() as isize).collect();
+    reused.sort_unstable();
+    assert_eq!(reused, opened);
+    // And a read goes through one of them, keeping it for the next read.
+    let mut out = [0u8; 8];
+    assert_eq!(files.read_at(&mut out, 40).unwrap(), 8);
+    assert_eq!(out[..], plain[40..48]);
+    assert_eq!(files.readers.lock().unwrap().len(), 1);
+}
+
+/// Only a drive known to seek reads through its one handle (reads side by
+/// side would seek back and forth on a spinning disk). A drive the host
+/// cannot tell about keeps the parallel readers this tree had.
+#[test]
+fn only_a_drive_known_to_seek_reads_through_its_one_handle() {
+    let plain = pattern(64);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("data.bin");
+    std::fs::write(&path, &plain).unwrap();
+    for (seeks, reads_side_by_side) in [(Some(false), true), (Some(true), false), (None, true)] {
+        let files = Files::with_seek_penalty(std::fs::File::open(&path).unwrap(), Io::Handles, seeks);
+        assert_eq!(files.reader().is_some(), reads_side_by_side, "{seeks:?}");
+        let mut out = [0u8; 16];
+        assert_eq!(files.read_at(&mut out, 8).unwrap(), 16, "{seeks:?}");
+        assert_eq!(out[..], plain[8..24], "{seeks:?}");
+        let kept = files.readers.lock().unwrap().len();
+        assert_eq!(kept, usize::from(reads_side_by_side), "{seeks:?}");
+    }
+}
+
+/// A file the host refuses to open again (here: held without sharing) stops
+/// trying and reads through its one handle, to the end and past.
+#[test]
+fn a_file_that_cannot_be_opened_again_reads_through_its_own_handle() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let plain = pattern(64);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("unshared.bin");
+    std::fs::write(&path, &plain).unwrap();
+    let first = std::fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap();
+    let files = Files::with_seek_penalty(first, Io::Handles, None);
+    assert!(files.reader().is_none());
+    assert!(files.no_readers.load(Ordering::Relaxed));
+    let mut out = [0u8; 16];
+    assert_eq!(files.read_at(&mut out, 48).unwrap(), 16);
+    assert_eq!(out[..], plain[48..64]);
+    assert_eq!(files.read_at(&mut out, 64).unwrap(), 0);
+    assert!(files.readers.lock().unwrap().is_empty());
+}
+
+/// The real query, through `open_file`: a file starts the way the drive it
+/// is on answers (only a known seeker keeps its one handle).
+#[test]
+fn the_real_query_sets_how_a_file_is_read() {
+    let plain = pattern(64);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("data.bin");
+    std::fs::write(&path, &plain).unwrap();
+    let file = open(&path);
+    // SAFETY: a file object we created.
+    let files = &unsafe { &*file.cast::<Instance<File>>() }.state.files;
+    assert_eq!(files.io, Io::DEFAULT);
+    assert_eq!(files.no_readers.load(Ordering::Relaxed), seek_penalty(&files.first) == Some(true));
+    let mut out = [0u8; 8];
+    assert_eq!(files.read_at(&mut out, 8).unwrap(), 8);
+    assert_eq!(out[..], plain[8..16]);
+}
+
+
 /// Lanes without workers: what `start` picks, and when statuses land.
 fn lanes(staging: u64) -> Lanes {
     Lanes {
@@ -465,6 +560,57 @@ fn read(lanes: &mut Lanes, id: u64, options: u64, size: u32) {
     let lane = lanes.lanes.get_mut(&id).unwrap();
     let note = Note::default();
     lane.unsubmitted.push(Command::Read(Read { request: r, note }));
+}
+
+/// A submit drains the batch it moves rather than taking the vec, so the
+/// queue keeps its room for the next batch (larpcity/larp#1984); the reads
+/// keep the order they were enqueued in across batches.
+#[test]
+fn submit_keeps_the_batch_room_and_the_read_order_across_batches() {
+    let push = |l: &mut Lanes, id: u64, tag: u64| {
+        let mut r = request(0, std::ptr::null_mut(), 0, std::ptr::null(), 0, 0);
+        (r.destination_size, r.source_size, r.tag) = (16, 16, tag);
+        let lane = l.lanes.get_mut(&id).unwrap();
+        lane.unsubmitted.push(Command::Read(Read { request: r, note: Note::default() }));
+    };
+    let mut l = lanes(32 << 20);
+    l.lanes.insert(1, Lane::new(0, 8));
+    l.lanes.insert(2, Lane::new(0, 8));
+    let mut room: std::collections::HashMap<u64, usize> = std::collections::HashMap::new();
+    let mut address: std::collections::HashMap<u64, usize> = std::collections::HashMap::new();
+    for (batch, id) in [1u64, 2, 1].into_iter().enumerate() {
+        for item in 0..4 {
+            push(&mut l, id, (batch * 4 + item) as u64);
+        }
+        let (kept, at) = {
+            let lane = &l.lanes[&id];
+            let kept = *room.entry(id).or_insert(lane.unsubmitted.capacity());
+            let at = *address.entry(id).or_insert(lane.unsubmitted.as_ptr() as usize);
+            assert_eq!(lane.unsubmitted.capacity(), kept);
+            assert_eq!(lane.unsubmitted.as_ptr() as usize, at);
+            (kept, at)
+        };
+        l.submit(id, false);
+        assert!(l.lanes[&id].unsubmitted.is_empty());
+        assert_eq!(l.lanes[&id].unsubmitted.capacity(), kept, "the batch vec keeps its room");
+        assert_eq!(l.lanes[&id].unsubmitted.as_ptr() as usize, at);
+    }
+    // An empty submit keeps it too.
+    l.submit(1, false);
+    assert_eq!(l.lanes[&1].unsubmitted.capacity(), room[&1]);
+    assert_eq!(l.next_seq, 12);
+    let tags = |id: u64| -> Vec<u64> {
+        l.lanes[&id].reads.iter().map(|(_, read)| read.request.tag).collect()
+    };
+    assert_eq!(tags(1), [0, 1, 2, 3, 8, 9, 10, 11]);
+    assert_eq!(tags(2), [4, 5, 6, 7]);
+    let mut order: Vec<(u64, u64)> = l
+        .lanes
+        .values()
+        .flat_map(|lane| lane.reads.iter().map(|(seq, read)| (*seq, read.request.tag)))
+        .collect();
+    order.sort_unstable();
+    assert_eq!(order, (0..12).map(|n| (n, n)).collect::<Vec<_>>());
 }
 
 #[test]
