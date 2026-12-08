@@ -2087,6 +2087,190 @@ struct TwinUse {
     late: bool,
 }
 
+/// Whether a depth clear covers the whole of its view: depth only (not the
+/// stencil plane), no rectangle, and a depth value the clear writes (NaN is
+/// no depth value).
+fn depth_clear_is_full(flags: u32, depth: f32, count: u32) -> bool {
+    flags == 1 && count == 0 && (0.0..=1.0).contains(&depth)
+}
+
+/// Whether a depth view covers the whole of its texture: one plane (no
+/// stencil), one mip, one slice, one sample, the first mip, of a 16- or
+/// 32-bit depth format. Only then does a clear of the view overwrite every
+/// texel of the texture. (The host copy is typeless and the view typed, for
+/// the depth formats a twin is made for: R16 and R32; or both are typed.)
+fn full_depth_view(d: &D3D12_RESOURCE_DESC, v: &D3D12_DEPTH_STENCIL_VIEW_DESC) -> bool {
+    let one_plane = matches!(
+        (d.Format, v.Format),
+        (DXGI_FORMAT_R16_TYPELESS, DXGI_FORMAT_D16_UNORM)
+            | (DXGI_FORMAT_D16_UNORM, DXGI_FORMAT_D16_UNORM)
+            | (DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_D32_FLOAT)
+            | (DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_D32_FLOAT)
+    );
+    d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && d.Width != 0
+        && d.Height != 0
+        && d.DepthOrArraySize == 1
+        && d.MipLevels == 1
+        && d.SampleDesc.Count == 1
+        && one_plane
+        && v.ViewDimension == D3D12_DSV_DIMENSION_TEXTURE2D
+        && v.Flags == D3D12_DSV_FLAG_NONE
+        // SAFETY: the view dimension was checked to be a 2D texture.
+        && unsafe { v.Anonymous.Texture2D.MipSlice } == 0
+}
+
+/// Whether the clear a list records makes the copy of the old depth contents
+/// dead: a full depth clear through the live texture's exact full-view DSV,
+/// with no stencil plane that the depth clear leaves alone.
+fn clear_overwrites_depth(
+    flags: u32,
+    depth: f32,
+    count: u32,
+    live_texture: bool,
+    full_view: bool,
+    stencil_plane: bool,
+) -> bool {
+    live_texture && full_view && !stencil_plane && depth_clear_is_full(flags, depth, count)
+}
+
+#[cfg(test)]
+mod twin_clear_tests {
+    use super::{clear_overwrites_depth, depth_clear_is_full, full_depth_view};
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_DEPTH_STENCIL_VIEW_DESC, D3D12_DEPTH_STENCIL_VIEW_DESC_0, D3D12_DSV_DIMENSION_TEXTURE2D,
+        D3D12_DSV_DIMENSION_TEXTURE2DARRAY, D3D12_DSV_FLAG_NONE, D3D12_DSV_FLAG_READ_ONLY_DEPTH,
+        D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        D3D12_TEX2D_DSV,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::{
+        DXGI_FORMAT, DXGI_FORMAT_D16_UNORM, DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_D32_FLOAT_S8X24_UINT,
+        DXGI_FORMAT_R16_TYPELESS, DXGI_FORMAT_R32_TYPELESS, DXGI_SAMPLE_DESC,
+    };
+
+    fn texture(format: DXGI_FORMAT) -> D3D12_RESOURCE_DESC {
+        D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 1024,
+            Height: 1024,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: format,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        }
+    }
+
+    fn view(format: DXGI_FORMAT) -> D3D12_DEPTH_STENCIL_VIEW_DESC {
+        D3D12_DEPTH_STENCIL_VIEW_DESC {
+            Format: format,
+            ViewDimension: D3D12_DSV_DIMENSION_TEXTURE2D,
+            Flags: D3D12_DSV_FLAG_NONE,
+            Anonymous: D3D12_DEPTH_STENCIL_VIEW_DESC_0 {
+                Texture2D: D3D12_TEX2D_DSV { MipSlice: 0 },
+            },
+        }
+    }
+
+    /// Only a full depth clear, of this live texture, through its exact full
+    /// view, leaves no texel of the old contents for the twin copy.
+    #[test]
+    fn only_a_whole_depth_clear_overwrites_every_texel() {
+        assert!(depth_clear_is_full(1, 0.0, 0));
+        assert!(depth_clear_is_full(1, 0.5, 0));
+        assert!(depth_clear_is_full(1, 1.0, 0));
+        assert!(!depth_clear_is_full(3, 0.5, 0), "the stencil plane too");
+        assert!(!depth_clear_is_full(2, 0.5, 0), "stencil alone");
+        assert!(!depth_clear_is_full(1, 0.5, 1), "one rectangle");
+        assert!(!depth_clear_is_full(1, -0.5, 0), "outside the depth range");
+        assert!(!depth_clear_is_full(1, 1.5, 0), "outside the depth range");
+        assert!(!depth_clear_is_full(1, f32::NAN, 0), "NaN is no depth value");
+        let overwrites = clear_overwrites_depth;
+        assert!(overwrites(1, 0.5, 0, true, true, false));
+        assert!(!overwrites(1, 0.5, 0, false, true, false), "another texture");
+        assert!(!overwrites(1, 0.5, 0, true, false, false), "a partial view");
+        assert!(!overwrites(1, 0.5, 0, true, true, true), "a stencil plane's twin");
+        assert!(!overwrites(3, 0.5, 0, true, true, false), "not a whole depth clear");
+        assert!(!overwrites(1, 0.5, 1, true, true, false), "some rectangles");
+    }
+
+    /// The depth formats a twin is made for, and only a one-plane, one-mip,
+    /// one-slice, one-sample view of them, at the first mip.
+    #[test]
+    fn a_full_depth_view_is_one_plane_mip_slice_and_sample() {
+        for (texture_format, view_format) in [
+            (DXGI_FORMAT_R16_TYPELESS, DXGI_FORMAT_D16_UNORM),
+            (DXGI_FORMAT_D16_UNORM, DXGI_FORMAT_D16_UNORM),
+            (DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_D32_FLOAT),
+            (DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_D32_FLOAT),
+        ] {
+            assert!(
+                full_depth_view(&texture(texture_format), &view(view_format)),
+                "{texture_format:?} cleared through {view_format:?}"
+            );
+        }
+        // A depth format with a stencil plane is not one plane.
+        assert!(!full_depth_view(
+            &texture(DXGI_FORMAT_R32_TYPELESS),
+            &view(DXGI_FORMAT_D32_FLOAT_S8X24_UINT),
+        ));
+        // Another format family than the texture's.
+        assert!(!full_depth_view(
+            &texture(DXGI_FORMAT_R32_TYPELESS),
+            &view(DXGI_FORMAT_D16_UNORM),
+        ));
+        // More than one of something: the clear leaves some of it.
+        let full = view(DXGI_FORMAT_D32_FLOAT);
+        let more = [
+            (
+                "mips",
+                D3D12_RESOURCE_DESC { MipLevels: 2, ..texture(DXGI_FORMAT_R32_TYPELESS) },
+            ),
+            (
+                "slices",
+                D3D12_RESOURCE_DESC { DepthOrArraySize: 2, ..texture(DXGI_FORMAT_R32_TYPELESS) },
+            ),
+            (
+                "samples",
+                D3D12_RESOURCE_DESC {
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 4, Quality: 0 },
+                    ..texture(DXGI_FORMAT_R32_TYPELESS)
+                },
+            ),
+            ("no width", D3D12_RESOURCE_DESC { Width: 0, ..texture(DXGI_FORMAT_R32_TYPELESS) }),
+            ("no height", D3D12_RESOURCE_DESC { Height: 0, ..texture(DXGI_FORMAT_R32_TYPELESS) }),
+            (
+                "not a texture",
+                D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                    ..texture(DXGI_FORMAT_R32_TYPELESS)
+                },
+            ),
+        ];
+        for (what, desc) in more {
+            assert!(!full_depth_view(&desc, &full), "{what}");
+        }
+        let mut array_view = view(DXGI_FORMAT_D32_FLOAT);
+        array_view.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2DARRAY;
+        assert!(
+            !full_depth_view(&texture(DXGI_FORMAT_R32_TYPELESS), &array_view),
+            "an array view"
+        );
+        let mut read_only = view(DXGI_FORMAT_D32_FLOAT);
+        read_only.Flags = D3D12_DSV_FLAG_READ_ONLY_DEPTH;
+        assert!(
+            !full_depth_view(&texture(DXGI_FORMAT_R32_TYPELESS), &read_only),
+            "a read-only view"
+        );
+        let mut second_mip = view(DXGI_FORMAT_D32_FLOAT);
+        second_mip.Anonymous.Texture2D.MipSlice = 1;
+        assert!(
+            !full_depth_view(&texture(DXGI_FORMAT_R32_TYPELESS), &second_mip),
+            "not the first mip"
+        );
+    }
+}
+
 /// The pass that draws the twin of a depth plane into the plane: one
 /// triangle over each mip of each slice, its pixel shader writing the
 /// twin's texel as the depth, with the depth test "always" and no stencil
@@ -9136,6 +9320,50 @@ impl HostList {
         colour: bool,
         write: bool,
     ) -> bool {
+        self.twin_use_inner::<false>(resource, colour, write, None)
+    }
+
+    /// A use of title texture `resource` about to be recorded as a depth
+    /// clear ([`crate::list::clear_dsv`]): as [`HostList::twin_use`], with
+    /// the texture, view, flags, depth value and rectangle count of the
+    /// clear that follows it. A clear that overwrites every texel of the
+    /// live depth texture needs no copy of the old contents: they are dead
+    /// before anything reads them. Only an exact full clear of that texture
+    /// through that view does ([`full_depth_view`]); earlier readers keep
+    /// their copy ([`TwinUse::needs`]), and same-list producers and later
+    /// consumers keep their ordering ([`TwinUse::behind`]).
+    pub(crate) fn twin_clear(
+        &self,
+        resource: crate::object::This,
+        texture: &ID3D12Resource,
+        view: Option<&D3D12_DEPTH_STENCIL_VIEW_DESC>,
+        flags: u32,
+        depth: f32,
+        count: u32,
+    ) -> bool {
+        self.twin_use_inner::<true>(
+            resource,
+            false,
+            true,
+            Some((texture, view, flags, depth, count)),
+        )
+    }
+
+    /// `CLEAR`: the caller records a full clear right after this use
+    /// ([`HostList::twin_clear`]); `overwrite` is that clear as given.
+    fn twin_use_inner<const CLEAR: bool>(
+        &self,
+        resource: crate::object::This,
+        colour: bool,
+        write: bool,
+        overwrite: Option<(
+            &ID3D12Resource,
+            Option<&D3D12_DEPTH_STENCIL_VIEW_DESC>,
+            u32,
+            f32,
+            u32,
+        )>,
+    ) -> bool {
         const UNORDERED_ACCESS: u32 = 0x8;
         // Asked for every texture a draw reads: most have no twin.
         let Some(twin) = crate::resource::twin(resource) else {
@@ -9156,11 +9384,47 @@ impl HostList {
                 writing: false,
                 late: false,
             });
+        // A clear of an already-current depth side needs neither admission
+        // nor another copy: the side is overwritten anyway. Earlier readers
+        // keep their copy, and pending writes their ordering.
+        if CLEAR && u.behind[0] == Some(false) {
+            if u.behind[1] != Some(true) {
+                u.behind[1] = Some(true);
+                self.changed_something();
+            }
+            return true;
+        }
         let was = (u.needs, u.behind, u.writing);
+        // The old contents are only dead when the whole live depth texture
+        // is cleared, through the exact view it is cleared by. Any
+        // rectangle, another slice or mip, the stencil plane, MSAA or an
+        // uncertain view keeps them for the copy (`twin.plane` and
+        // `twin.through`: a depth format with a stencil plane has a twin of
+        // that plane too, which this clear does not overwrite).
+        let overwrites = || {
+            CLEAR
+                && overwrite.is_some_and(|(texture, view, flags, depth_value, count)| {
+                    let full_view = view.is_some_and(|view| {
+                        // SAFETY: the caller passes a live texture.
+                        full_depth_view(&unsafe { texture.GetDesc() }, view)
+                    });
+                    clear_overwrites_depth(
+                        flags,
+                        depth_value,
+                        count,
+                        texture.as_raw() == depth.texture.as_raw(),
+                        full_view,
+                        twin.plane.is_some() || twin.through.is_some(),
+                    )
+                })
+        };
         let copy = match u.behind[side] {
-            Some(behind) => behind,
+            Some(false) => false,
+            Some(true) => !overwrites(),
             None => {
-                u.needs[side] = true;
+                if !overwrites() {
+                    u.needs[side] = true;
+                }
                 false
             }
         };
