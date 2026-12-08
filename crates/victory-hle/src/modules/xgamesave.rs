@@ -307,6 +307,62 @@ fn commit(
     Ok(())
 }
 
+/// Saves that find their files held are tried again: this many times after
+/// the first ([`SAVE_RETRY_MS`] between).
+const SAVE_RETRIES: u32 = 8;
+/// How long between the tries: an anti-virus or the search indexer holds a
+/// file it is looking at for a moment, not for a second.
+const SAVE_RETRY_MS: u64 = 290;
+
+/// Whether `error` is one a save's files can be tried again after: Windows
+/// holds a file it is scanning with `ERROR_ACCESS_DENIED` (5),
+/// `ERROR_SHARING_VIOLATION` (32) or `ERROR_LOCK_VIOLATION` (33), the
+/// "COULDN'T SAVE" of MiniXS #501's 6-core reports. Every other error is the
+/// save's own and is not tried again.
+fn transient(error: &std::io::Error) -> bool {
+    matches!(error.raw_os_error(), Some(5 | 32 | 33))
+}
+
+/// How long to wait before trying a save again, `attempt` tries made (0
+/// before the first): `None` after the first and the [`SAVE_RETRIES`]
+/// repeats of it (the save has failed).
+fn retry_wait(attempt: u32) -> Option<std::time::Duration> {
+    (attempt < SAVE_RETRIES).then(|| std::time::Duration::from_millis(SAVE_RETRY_MS))
+}
+
+/// [`commit`], with the tries [`transient`] and [`retry_wait`] ask for: a
+/// file of the version that is being written was held by another process.
+/// The staged folder is removed at the start of every try, so a try after a
+/// failed one writes the whole version again.
+fn commit_retried(
+    dir: &Path,
+    number: u64,
+    name: &str,
+    display: &str,
+    blobs: &[(&str, Source<'_>)],
+) -> std::io::Result<()> {
+    let mut attempt = 0;
+    loop {
+        match commit(dir, number, name, display, blobs) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                let Some(wait) = retry_wait(attempt).filter(|_| transient(&e)) else {
+                    return Err(e);
+                };
+                attempt += 1;
+                tracing::warn!(
+                    dir = %dir.display(),
+                    error = %e,
+                    attempt,
+                    retries = SAVE_RETRIES,
+                    "game save: a file is held; trying again"
+                );
+                std::thread::sleep(wait);
+            }
+        }
+    }
+}
+
 /// The containers under a provider's root, by exact name; containers in
 /// the old one-file-per-blob layout are converted first.
 fn containers(root: &Path) -> Vec<(String, PathBuf)> {
@@ -353,7 +409,7 @@ fn migrate(root: &Path, name: &str, old: &Path) -> Option<PathBuf> {
             .iter()
             .map(|(n, d)| (n.as_str(), Source::Data(d)))
             .collect();
-        commit(&dir, 1, name, &display, &sources).ok()?;
+        commit_retried(&dir, 1, name, &display, &sources).ok()?;
     }
     std::fs::remove_dir_all(old).ok()?;
     tracing::info!(container = name, "game save moved to the versioned layout");
@@ -509,7 +565,7 @@ impl Update {
         let display = self.display.as_deref();
         let display = display.or(current.as_ref().map(|v| v.display.as_str()));
         let number = current.as_ref().map_or(1, |v| v.highest + 1);
-        if let Err(e) = commit(&self.dir, number, &self.name, display.unwrap_or(""), &blobs) {
+        if let Err(e) = commit_retried(&self.dir, number, &self.name, display.unwrap_or(""), &blobs) {
             return io_error(&self.dir, &e);
         }
         // The old version is garbage now; a crash here leaves it for later.
@@ -1042,6 +1098,35 @@ mod tests {
 
     fn old_state() -> Option<(String, Vec<(String, String)>)> {
         Some(("one".into(), vec![("a".into(), "old a".into()), ("b".into(), "old b".into())]))
+    }
+
+    /// MiniXS #501: a save whose files an anti-virus or the indexer holds is
+    /// tried again on Windows' three lock errors, and on nothing else.
+    #[test]
+    fn only_a_file_that_is_held_is_tried_again() {
+        for code in [5, 32, 33] {
+            assert!(transient(&std::io::Error::from_raw_os_error(code)), "error {code}");
+        }
+        // ERROR_FILE_NOT_FOUND, ERROR_INVALID_PARAMETER, ERROR_DISK_FULL: the
+        // save's own, as `io_error` reads them.
+        for code in [2, 87, 39, 112] {
+            assert!(!transient(&std::io::Error::from_raw_os_error(code)), "error {code}");
+        }
+        assert!(!transient(&std::io::Error::from(std::io::ErrorKind::TimedOut)));
+        assert!(!transient(&std::io::Error::from(std::io::ErrorKind::PermissionDenied)));
+    }
+
+    /// Eight tries after the first, ~290 ms apart: the loop and backoff the
+    /// save path uses, and none after them.
+    #[test]
+    fn a_held_save_is_tried_eight_times_about_290_ms_apart() {
+        assert_eq!(SAVE_RETRIES, 8);
+        assert_eq!(SAVE_RETRY_MS, 290);
+        for attempt in 0..SAVE_RETRIES {
+            assert_eq!(retry_wait(attempt), Some(std::time::Duration::from_millis(290)), "try {attempt}");
+        }
+        assert_eq!(retry_wait(SAVE_RETRIES), None);
+        assert_eq!(retry_wait(SAVE_RETRIES + 1), None);
     }
 
     /// Run by the crash test in a child process; does nothing otherwise.
