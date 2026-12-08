@@ -34,10 +34,16 @@
 //! - render targets and depth, which the card writes every frame and cannot
 //!   lose, are the last the system moves out ([`keep_first`]).
 //!
-//! One line every five seconds says how it stands ([`tick`]).
+//! One line every five seconds says how it stands ([`tick`]); while the
+//! card's use is over its budget the policy's long line — which pool holds
+//! the memory, and which grows — goes to info in every build, at once when
+//! the use passes the budget and then every [`ACCOUNT_EVERY`]: a report from
+//! a small card needs it, and release builds log at info at most
+//! (gamingwithhomie/larp #2676).
 
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::OnceLock;
+use std::time::Duration;
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::IDXGIAdapter3;
@@ -883,8 +889,42 @@ fn rest_split(rest: u64, used: u64, noted: Option<u64>) -> String {
     )
 }
 
+/// How often the account's line is written while the card's use is over its
+/// budget: the first at once, then every this (gamingwithhomie/larp #2676).
+const ACCOUNT_EVERY: Duration = Duration::from_secs(30);
+
+/// When the account's line was last written, in milliseconds from the
+/// process's clock ([`crate::host::now_ms`]; 0: never, and a line is stored
+/// as 1 ms at the least); whether the card's use was over its budget at the
+/// last look; whether it passed the budget since the last line.
+static WRITTEN: AtomicU64 = AtomicU64::new(0);
+static OVER: AtomicBool = AtomicBool::new(false);
+static PASS_UNSAID: AtomicBool = AtomicBool::new(false);
+
+/// Whether [`tick`] writes the account's line (`now` and `written`, the last
+/// line's time, in milliseconds; `written` 0 for none yet): every
+/// [`ACCOUNT_EVERY`] while the card's use is over its budget or the verbose
+/// line is on, the first at once. A use going back and forth over the
+/// budget, or staying over it, gives a line every [`ACCOUNT_EVERY`].
+fn wanted(over: bool, verbose: bool, now: u64, written: u64) -> bool {
+    let due = written == 0 || now >= written + ACCOUNT_EVERY.as_millis() as u64;
+    (over || verbose) && due
+}
+
+/// Whether the line written now says the use passed the budget: a pass not
+/// said yet (`unsaid`), while the use is still over it. Any line clears the
+/// pass: one that use went back under before a line was due is not said on a
+/// line under the budget, and a new pass sets it again.
+fn take_pass(over: bool, unsaid: &AtomicBool) -> bool {
+    let pending = unsaid.swap(false, Relaxed);
+    over && pending
+}
+
 /// Once a second (the sweep): counts the looks over the budget and over the
-/// line, and every five seconds says where the card's memory goes.
+/// line, and every five seconds says where the card's memory goes. While the
+/// card's use is over its budget the policy's long line goes to info in every
+/// build too, every [`ACCOUNT_EVERY`] and at once on the pass
+/// (gamingwithhomie/larp #2676).
 pub(crate) fn tick(memory: Option<[u64; 4]>) {
     if !on() {
         return;
@@ -899,6 +939,22 @@ pub(crate) fn tick(memory: Option<[u64; 4]>) {
     LOOKS[0].fetch_add(1, Relaxed);
     LOOKS[1].fetch_add(u64::from(used > budget), Relaxed);
     LOOKS[2].fetch_add(u64::from(used > line), Relaxed);
+    // The card's use against its budget and the pass, at every look and not
+    // only at the five-second line: a pass is said at once
+    // (gamingwithhomie/larp #2676).
+    let over = used > budget;
+    if over && !OVER.swap(over, Relaxed) {
+        PASS_UNSAID.store(true, Relaxed);
+    } else {
+        OVER.store(over, Relaxed);
+        if !over {
+            // (A pass the use went back under from is not said later.)
+            PASS_UNSAID.store(false, Relaxed);
+        }
+    }
+    let verbose = victory_core::logging::stats_enabled();
+    let account_now = crate::host::now_ms().max(1);
+    let account = wanted(over, verbose, account_now, WRITTEN.load(Relaxed));
     let now = crate::host::now_ms();
     let last = BEFORE[0].load(Relaxed);
     if now < last + 5_000 || BEFORE[0].compare_exchange(last, now, Relaxed, Relaxed).is_err() {
@@ -955,12 +1011,16 @@ pub(crate) fn tick(memory: Option<[u64; 4]>) {
         mb(buffers + bvh),
         mb(rest + measured),
     );
-    if !victory_core::logging::stats_enabled() {
-        return;
+    // The account's line is written now when this five-second line is the
+    // first at once on the pass, or one every [`ACCOUNT_EVERY`] later
+    // (gamingwithhomie/larp #2676).
+    if account {
+        WRITTEN.store(account_now, Relaxed);
     }
+    let write_over = !verbose && account && over;
+    let passed = if verbose || write_over { take_pass(over, &PASS_UNSAID) } else { false };
     let rest_parts = rest_split(rest, used, crate::ledger::on().then(|| crate::ledger::totals()[0]));
-    tracing::info!(
-        target: victory_core::logging::STATS_TARGET,
+    let text = format!(
         "video memory policy (VICTORY_VRAM_POLICY): budget {} MB, aiming under {} MB ({}%; new textures made up to {}%, VICTORY_VRAM_GAP={}), in use {} MB ({}% of the budget), {} MB of the PC's shared with the card; ours: render targets, depth and textures the card writes {} MB; blocks of textures {} MB ({} of textures, {} given back and resting, {} empty blocks kept of {} {} MB, holes {} MB = {}% of the blocks in use, {} MB of them in blocks under half full); textures the title fills outside blocks {} MB; buffers' copies in the card's memory {} MB, ray tracing arenas {} MB, swap chain and upscaler contexts as measured {} MB; the rest (driver, pipelines, descriptor heaps, the layer's other buffers...) {} MB ({}); in the last {} looks: {} over the budget, {} over the line; {} textures let go {} MB, {} of them {} MB over the line, {} blocks given back to the system, {} budget changes said; textures kept first by residency priority (VICTORY_VRAM_PRIORITY): {} ({} refused)",
         mb(budget),
         mb(line),
@@ -998,6 +1058,19 @@ pub(crate) fn tick(memory: Option<[u64; 4]>) {
         KEPT_FIRST[0].load(Relaxed),
         KEPT_FIRST[1].load(Relaxed),
     );
+    if verbose {
+        tracing::info!(target: victory_core::logging::STATS_TARGET, "{text}");
+    } else if write_over {
+        // The first line over the budget says the use passed it; the ones
+        // every [`ACCOUNT_EVERY`] after say it is over.
+        tracing::info!(
+            "{} {text}",
+            if passed { "the card's use passed its budget:" } else { "the card's use is over its budget:" }
+        );
+    }
+    if !verbose {
+        return;
+    }
     let asked = ASKED.each_ref().map(|a| a.load(Relaxed));
     let let_go_as = LET_GO_AS.each_ref().map(|s| s.each_ref().map(|v| v.load(Relaxed)));
     tracing::info!(
@@ -1697,5 +1770,66 @@ mod tests {
             );
             assert!(own[3] > 0, "CurrentReservation should be non-zero after Host init");
         }
+    }
+
+    /// How the account line's timing works (gamingwithhomie/larp #2676).
+    const E: u64 = ACCOUNT_EVERY.as_millis() as u64;
+
+    #[test]
+    fn a_use_over_the_budget_is_written_without_verbose_logging() {
+        assert!(wanted(true, false, 5_000, 0));
+        assert!(wanted(true, false, 100_000, 100_000 - E));
+        assert!(!wanted(true, false, 100_000, 100_000 - E + 1), "not before the interval");
+    }
+
+    #[test]
+    fn without_verbose_logging_or_a_use_over_the_budget_nothing_is_written() {
+        assert!(!wanted(false, false, 100_000, 0));
+        assert!(!wanted(false, false, 100_000, 1));
+    }
+
+    #[test]
+    fn verbose_logging_writes_every_interval_under_the_budget() {
+        assert!(wanted(false, true, 1_000, 0));
+        assert!(!wanted(false, true, 1_000 + E - 1, 1_000));
+        assert!(wanted(false, true, 1_000 + E, 1_000));
+    }
+
+    #[test]
+    fn a_use_going_back_and_forth_over_the_budget_is_written_once_an_interval() {
+        assert!(wanted(true, false, 10_000, 0));
+        assert!(!wanted(true, false, 12_000, 10_000));
+        assert!(wanted(true, false, 10_000 + E, 10_000));
+    }
+
+    #[test]
+    fn a_use_that_stays_over_the_budget_is_written_every_interval() {
+        // Over from 10 s, under at 11 s, over again at 12 s and from then on.
+        let mut written = 0;
+        let mut lines = Vec::new();
+        for (now, over) in [(10_000, true), (11_000, false)].into_iter().chain((12..=100).map(|s| (s * 1_000, true))) {
+            if wanted(over, false, now, written) {
+                written = now;
+                lines.push(now);
+            }
+        }
+        assert_eq!(lines, [10_000, 10_000 + E, 10_000 + 2 * E, 10_000 + 3 * E]);
+    }
+
+    #[test]
+    fn a_pass_the_use_went_back_under_from_is_not_said_under_the_budget() {
+        // Over at 10 s inside the window (no line due), under again by the
+        // next line: that line is under the budget and says no pass.
+        let unsaid = AtomicBool::new(true);
+        assert!(!take_pass(false, &unsaid));
+        // Nor does a later line over the budget without a new pass.
+        assert!(!take_pass(true, &unsaid));
+    }
+
+    #[test]
+    fn the_first_line_over_the_budget_after_a_pass_says_it_once() {
+        let unsaid = AtomicBool::new(true);
+        assert!(take_pass(true, &unsaid));
+        assert!(!take_pass(true, &unsaid));
     }
 }
