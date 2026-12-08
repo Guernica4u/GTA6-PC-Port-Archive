@@ -2856,6 +2856,48 @@ fn display_tab(ui: &mut egui::Ui, stats: &Stats, state: &mut MenuState, inspecto
         state.fsr_next = Some(picked);
     }
 
+    // Button prompts: the title's icon movie can carry all three styles (Xbox
+    // pictures, PlayStation symbols, keyboard key caps) and the launcher asks
+    // for that (VICTORY_PROMPTS=auto, the default); the picker here pins one
+    // live instead of following the last input device
+    // (gamingwithhomie/larp#3548, "picked in F10").
+    section_label(ui, "Button Prompts");
+    let cur_prompt = victory_core::pad::prompt_style();
+    let mut picked_prompt = cur_prompt;
+    let prompt_active = glass_row(
+        ui,
+        state,
+        "display.prompt_style",
+        "Prompt icons",
+        Some(("Xbox, PlayStation or keyboard key caps; Auto follows the last device", DIM)),
+        Some(("LIVE", TEAL_SOFT, TEAL)),
+        cur_prompt != victory_core::pad::prompt_style_start(),
+        |ui| {
+            egui::ComboBox::from_id_salt("victory prompt style")
+                .selected_text(RichText::new(cur_prompt.label()).size(11.5).strong().color(TEXT))
+                .width(154.0)
+                .show_ui(ui, |ui| {
+                    for style in victory_core::pad::PromptStyle::ALL {
+                        if ui.selectable_label(cur_prompt == style, style.label()).clicked() {
+                            picked_prompt = style;
+                        }
+                    }
+                });
+        },
+    );
+    if picked_prompt != cur_prompt {
+        victory_core::pad::set_prompt_style(picked_prompt);
+        super::save("prompt_style", picked_prompt.code());
+        tracing::info!(style = picked_prompt.code(), "menu: the prompt icons' style");
+    }
+    if prompt_active {
+        *inspector = InspectorInfo {
+            title: "Button Prompt Icons".to_owned(),
+            body: "The icons the title shows for controls: Xbox pictures, PlayStation symbols or keyboard key caps. Auto follows the device you last used. Applies live when the launcher's Button prompts is Auto (the default) and is remembered for future runs.".to_owned(),
+            reset_entry: None,
+        };
+    }
+
     ray_tracing_section(ui, state, inspector);
 
     section_label(ui, "Post-Processing");

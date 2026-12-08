@@ -388,6 +388,20 @@ pub fn run(
         // before the title runs: the emulated gamepad and the key-cap prompts
         // both show and use these.
         victory_core::bindings::install(victory_core::bindings::load());
+        // The prompt style the menu pinned last (the F1 menu's Button prompts
+        // picker, gamingwithhomie/larp#3548). `VICTORY_PROMPTS` still decides
+        // which movie is built; only the Auto movie packs all three styles the
+        // picker can pin.
+        victory_core::pad::init_prompt_style(
+            std::env::var("VICTORY_PROMPT_STYLE")
+                .ok()
+                .and_then(|style| victory_core::pad::PromptStyle::parse(&style))
+                .or_else(|| {
+                    victory_gpu::overlay::saved_setting("prompt_style")
+                        .and_then(|style| victory_core::pad::PromptStyle::parse(&style))
+                })
+                .unwrap_or_default(),
+        );
         let style = match std::env::var("VICTORY_PROMPTS") {
             Ok(style) if style.eq_ignore_ascii_case("auto") => Some(Style::Auto),
             Ok(style) if style.eq_ignore_ascii_case("playstation") => Some(Style::PlayStation),
