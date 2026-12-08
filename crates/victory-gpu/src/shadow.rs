@@ -225,8 +225,14 @@ impl Drop for FlightGuard {
 struct Card {
     /// The CPU's side, in the PC's memory: what `data` maps. Title memory
     /// is copied into it as into any copy, and what changed in it goes to
-    /// the card's side before the next submission.
-    staging: ID3D12Resource,
+    /// the card's side before the next submission. `None` for a zero-staging
+    /// direct window ([`Shadow::card_direct`]): no CPU-side duplicate, and
+    /// the send reads its dirty ranges out of title memory itself.
+    staging: Option<ID3D12Resource>,
+    /// Zero-staging direct window: `staging` is `None`, `Shadow::data` is
+    /// null, and `host::send::take` reads the dirty ranges from title memory
+    /// through the same read path a refresh uses (`host::copy_mapped`).
+    direct: bool,
     /// The card side's bytes as they were when the submission's shaders
     /// started, in the card's memory too: made once when shader writes are
     /// first declared for the copy, and compared with the card's side, on
@@ -1093,6 +1099,174 @@ fn window_room_for(size: u64) -> Option<(ID3D12Resource, bool)> {
         WINDOW_CARD_BYTES.fetch_sub(size, Ordering::Relaxed);
     }
     buffer.map(|b| (b, false))
+}
+
+/// Whether windows outside buffers may be zero-staging direct card windows
+/// (`VICTORY_CARD_DIRECT=1`; off by default, so every window is staged).
+///
+/// A direct window is one buffer in the card's own memory and **no CPU-side
+/// duplicate**: [`Shadow::data`] is null and `Card::staging` is `None`. Its
+/// bytes are the title's own, written by the title's CPU (and its list
+/// copies) and read by shaders; the CPU never reads a window back. A window
+/// is never declared written by shaders (the same audit that holds
+/// [`window_card_most`]: run 91, "0.0 MB compared in 0 ranges of windows"),
+/// so no copy-back, compare or snapshot reads its bytes either: the send
+/// that brings a submission up to date reads the dirty ranges out of title
+/// memory itself, through the title-memory read path the refreshes use
+/// (`host::copy_mapped`), while the submission is prepared
+/// (`host::send::take`). What has to stay true for it to be correct is
+/// [`direct_window_decision`]'s list.
+fn window_direct() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_CARD_DIRECT").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!(
+                most_mb = window_direct_most() >> 20,
+                "zero-staging direct card windows on (VICTORY_CARD_DIRECT=1): no CPU-side duplicate, dirty ranges read from title memory at send"
+            );
+        }
+        on
+    })
+}
+
+/// The most bytes of zero-staging direct windows: `VICTORY_CARD_DIRECT_MB`
+/// (default 1024 MiB while `VICTORY_CARD_DIRECT=1`; `0`: none). Their own
+/// budget, beside the staged card windows' ([`window_card_most`]), so that
+/// turning the switch on does not need a window budget set too.
+fn window_direct_most() -> u64 {
+    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MOST.get_or_init(|| {
+        std::env::var("VICTORY_CARD_DIRECT_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(1024)
+            .saturating_mul(1 << 20)
+    })
+}
+
+/// Bytes alive of zero-staging direct windows ([`window_direct_most`]); a
+/// subset of [`WINDOW_CARD_BYTES`], kept apart for the budget and the tests
+/// of the no-CPU-side invariant.
+static WINDOW_DIRECT_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// Whether a loose window may be made a zero-staging direct card window, and
+/// if not, why (the staged path from `loose` is used then).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DirectWindow {
+    /// Direct: one buffer in the card's memory, no CPU side.
+    Ok,
+    /// `VICTORY_CARD_DIRECT` not `1` (the default).
+    Off,
+    /// `VICTORY_WINDOWS_OWN=1`: windows keep two sides, and the send reads the
+    /// CPU's side.
+    WindowsOwn,
+    /// `VICTORY_UPCHECK` compares a copy's CPU side with title memory.
+    Upcheck,
+    /// `VICTORY_SEND_CHANGED=1` compares title memory with the CPU's side.
+    SendChanged,
+    /// Memory only the GPU uses: no refresh puts the title's bytes there first.
+    GpuOnly,
+    /// In the low 32-bit dynamic rings, written every frame.
+    LowRing,
+    /// No bytes.
+    Empty,
+}
+
+/// [`DirectWindow`] for a loose window `[start, start + len)`: the decision,
+/// with every switch read already passed in. `Ok` still needs the card's room
+/// ([`window_direct_for`]); without it the staged path is used too.
+fn direct_window_decision(
+    opt_in: bool,
+    windows_own: bool,
+    upcheck: bool,
+    send_changed: bool,
+    gpu_only: bool,
+    start: u64,
+    len: u64,
+) -> DirectWindow {
+    if !opt_in {
+        return DirectWindow::Off;
+    }
+    if windows_own {
+        return DirectWindow::WindowsOwn;
+    }
+    if upcheck {
+        return DirectWindow::Upcheck;
+    }
+    if send_changed {
+        return DirectWindow::SendChanged;
+    }
+    if gpu_only {
+        return DirectWindow::GpuOnly;
+    }
+    if len == 0 {
+        return DirectWindow::Empty;
+    }
+    if start < (1u64 << 32) {
+        return DirectWindow::LowRing;
+    }
+    DirectWindow::Ok
+}
+
+/// Whether a loose window `[start, start + len)` is made direct now: the
+/// decision, read from the process's switches and the memory's watching.
+fn window_direct_ok(start: u64, len: u64) -> bool {
+    direct_window_decision(
+        window_direct(),
+        windows_own(),
+        crate::host::upcheck::on(),
+        send_changed(),
+        crate::watch::gpu_only(start as usize, (start + len) as usize),
+        start,
+        len,
+    ) == DirectWindow::Ok
+}
+
+/// A buffer in the card's memory for a zero-staging direct window of `size`
+/// bytes, if one is to be made ([`window_direct_most`]): counted in
+/// [`WINDOW_DIRECT_BYTES`] and, as any window on the card, in
+/// [`WINDOW_CARD_BYTES`]. The VRAM-room rule and the allocation are
+/// [`window_room_for`]'s.
+fn window_direct_for(size: u64) -> Option<(ID3D12Resource, bool)> {
+    if !window_direct() {
+        return None;
+    }
+    let most = window_direct_most();
+    if most == 0 || !cards() {
+        return None;
+    }
+    let host = host()?;
+    if !host.card_ready() {
+        return None;
+    }
+    if WINDOW_DIRECT_BYTES.fetch_add(size, Ordering::Relaxed) + size > most {
+        WINDOW_DIRECT_BYTES.fetch_sub(size, Ordering::Relaxed);
+        return None;
+    }
+    WINDOW_CARD_BYTES.fetch_add(size, Ordering::Relaxed);
+    let made = (|| {
+        if let Some(buffer) = take_card_uav_buffer(size) {
+            return Some((buffer, true));
+        }
+        let share = if crate::vram::small_card::on() { crate::vram::room_percent() } else { 80 };
+        if let Some([budget, used, ..]) = host.video_memory()
+            && used + size > budget / 100 * share
+        {
+            return None;
+        }
+        let buffer = if size <= crate::card_pool::MOST {
+            crate::card_pool::buffer(&host.device, size).or_else(|| host.uav_buffer(size))
+        } else {
+            host.uav_buffer(size)
+        };
+        buffer.map(|b| (b, false))
+    })();
+    if made.is_none() {
+        WINDOW_DIRECT_BYTES.fetch_sub(size, Ordering::Relaxed);
+        WINDOW_CARD_BYTES.fetch_sub(size, Ordering::Relaxed);
+    }
+    made
 }
 
 /// What went up, by send: its number, and the offsets, in order and joined
@@ -3883,20 +4057,24 @@ impl Drop for Shadow {
         if let Some(card) = &mut self.card {
             if window {
                 WINDOW_CARD_BYTES.fetch_sub(card.size, Ordering::Relaxed);
+                if card.direct {
+                    WINDOW_DIRECT_BYTES.fetch_sub(card.size, Ordering::Relaxed);
+                }
             } else {
                 CARD_BYTES[0].fetch_sub(card.size, Ordering::Relaxed);
             }
             if card.before.get().is_some() {
                 CARD_BYTES[1].fetch_sub(card_hash_bytes(card.size), Ordering::Relaxed);
             }
-            if self.shared_cap > 0
+            if let Some(staging) = &card.staging
+                && self.shared_cap > 0
                 && self.gpu != 0
-                && crate::host::references(&card.staging) == 1
+                && crate::host::references(staging) == 1
             {
                 if self.from_exact {
-                    give_exact_buffer(card.staging.clone(), self.data, self.shared_cap);
+                    give_exact_buffer(staging.clone(), self.data, self.shared_cap);
                 } else {
-                    crate::host::give_shared_buffer(card.staging.clone(), self.data, self.shared_cap);
+                    crate::host::give_shared_buffer(staging.clone(), self.data, self.shared_cap);
                 }
             }
             if card.reusable_vram
@@ -5173,6 +5351,9 @@ impl Shadow {
         if self.gpu_only || (self.place.is_some() && !self.place_tells) {
             return;
         }
+        if self.direct_write_declared(address, len) {
+            return;
+        }
         if wc_no_back_applies(wc_no_back(), self.card.is_some(), self.len, wc_no_back_min())
             && self.write_combined()
         {
@@ -5193,6 +5374,9 @@ impl Shadow {
     /// writable sub-range.
     pub(crate) fn shader_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
         if self.gpu_only || (self.place.is_some() && !self.place_tells) {
+            return;
+        }
+        if self.direct_write_declared(address, len) {
             return;
         }
         let wc_eligible = wc_no_back_applies(wc_no_back(), self.card.is_some(), self.len, wc_no_back_min());
@@ -5399,7 +5583,7 @@ impl Shadow {
     /// [`Shadow::copy_back`]; `found`, if given, is the pieces of the range
     /// that differ from the snapshot, found beforehand ([`find_all`]).
     pub(crate) fn copy_back_with(&self, address: usize, len: usize, found: Option<Vec<(usize, usize)>>) -> usize {
-        if self.place.is_some() || self.gpu_only {
+        if self.place.is_some() || self.gpu_only || self.card_direct() {
             return 0;
         }
         let snapshot = self.before.lock().unwrap_or_else(|e| e.into_inner());
@@ -5547,6 +5731,9 @@ impl Shadow {
     /// `from` on), as (offset, bytes) in order; compared on several threads
     /// when the range is big.
     fn differing(&self, from: usize, to: usize, before: &[u8]) -> Vec<(usize, usize)> {
+        if self.card_direct() {
+            return Vec::new();
+        }
         let (start, data) = (self.start as usize, self.data as usize);
         let scan = |a: usize, b: usize| -> Vec<(usize, usize)> {
             let mut found = Vec::new();
@@ -5756,7 +5943,7 @@ impl Shadow {
     /// cannot say what was written, a snapshot is missing, or `runs_left`
     /// ran out. Pages done before that stay done.
     pub(crate) fn merge_under_writes(&self, address: usize, len: usize, runs_left: &mut usize) -> bool {
-        if !self.pending_any.load(Ordering::Acquire) {
+        if self.card_direct() || !self.pending_any.load(Ordering::Acquire) {
             return false;
         }
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
@@ -6315,6 +6502,12 @@ impl Shadow {
     /// the copy and the address. One that differs once is a write of the
     /// title's that arrived between the refresh and the look.
     fn refresh_check(&self, from: usize, to: usize, now: u64, written: &[(usize, u64)]) {
+        // A direct window has no CPU side to compare title memory with; its
+        // reads are the send's ([`direct_window_decision`] keeps this switch
+        // off when direct windows are on).
+        if self.card_direct() {
+            return;
+        }
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if !*ON.get_or_init(|| std::env::var_os("VICTORY_REFRESH_CHECK").is_some_and(|v| v == "1")) {
             return;
@@ -6557,6 +6750,11 @@ impl Shadow {
     /// 4 KiB that title memory and the CPU's side have alike are left as they
     /// are, and nothing of them is sent ([`land_echo`]).
     fn take_landed(&self, from: usize, to: usize) -> usize {
+        if self.card_direct() {
+            // A direct window has no CPU side to echo what a landing wrote:
+            // its ranges go up as the title reads them ([`Shadow::copy`]).
+            return self.copy(from, to);
+        }
         thread_local! {
             static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
         }
@@ -6629,6 +6827,12 @@ impl Shadow {
     /// Copies title memory `[from, to)` (inside the buffer) into the copy;
     /// `known`: the copy held it before ([`send_changed`]).
     fn take(&self, from: usize, to: usize, known: bool) -> usize {
+        if self.card_direct() {
+            // No CPU side to put the bytes into, and nothing to compare them
+            // with: whatever the title wrote there goes up when the send reads
+            // title memory ([`Shadow::copy`]).
+            return self.copy(from, to);
+        }
         thread_local! {
             /// A page of title memory, as read.
             static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -6704,8 +6908,18 @@ impl Shadow {
     fn copy(&self, from: usize, to: usize) -> usize {
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (from.max(start), to.min(end));
-        if from < to
-            && self.card.is_none()
+        if from >= to {
+            return 0;
+        }
+        if self.card_direct() {
+            // No CPU side to copy into: the ranges the title wrote go to the
+            // card when the send takes them, read out of title memory then
+            // (`host::send::take`). The whole range is marked, as the send
+            // reads it whole: nothing here compares what changed.
+            self.card_changed(from - start, to - start);
+            return to - from;
+        }
+        if self.card.is_none()
             && self.place.is_none()
             && !self.gpu_only
             && !self.written()
@@ -6987,15 +7201,43 @@ impl Shadow {
         self.written.load(Ordering::Acquire)
     }
 
+    /// A shader write was declared over a zero-staging direct window. A
+    /// direct window is by contract never declared written
+    /// ([`direct_window_decision`]), and it has no CPU side to take a
+    /// snapshot of, compare with, or merge the card's write into: the write
+    /// stays on the card, as with `VICTORY_WC_NO_BACK`, and is said once. The
+    /// copy is noted written so that it is not let go while it still holds
+    /// what the card made of it. `true` when it was a direct window.
+    fn direct_write_declared(&self, address: u64, len: u64) -> bool {
+        if !self.card_direct() {
+            return false;
+        }
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Ordering::Relaxed) {
+            tracing::warn!(
+                start = format_args!("{:#x}", self.start),
+                len = self.len,
+                declared = format_args!("{address:#x}+{len:#x}"),
+                "shader declared a write to a zero-staging direct window (VICTORY_CARD_DIRECT=1): the write stays on the card, not merged into title memory"
+            );
+        }
+        self.written.store(true, Ordering::Release);
+        true
+    }
+
     /// `bytes` were put into title memory at `address`, and the submission
     /// being prepared copies the same to the copy at that copy's place in its
     /// list: the reference (the CPU's side of a copy in the card's memory, the
     /// snapshot) takes them and nothing is sent. What the card makes of them
     /// is then what differs from them when the submission has run. The range
     /// is declared written by it, and its sends are taken.
+    ///
+    /// A zero-staging direct window has no reference to take them: its bytes
+    /// are in title memory (the copy wrote them there) and the list's copy
+    /// writes the card's side itself, so nothing is done here.
     pub(crate) fn placed_copy(&self, address: usize, bytes: &[u8], sent_as: u64) {
         let (from, to) = self.inside(address, bytes.len());
-        if from >= to || self.place.is_some() || self.gpu_only {
+        if from >= to || self.place.is_some() || self.gpu_only || self.card_direct() {
             return;
         }
         let bytes = &bytes[self.start as usize + from - address..][..to - from];
@@ -7016,9 +7258,28 @@ impl Shadow {
         self.changed(from, to);
     }
 
-    /// Of a copy in the card's memory: where its CPU side is.
-    pub(crate) fn card_data(&self) -> *const u8 {
-        self.data
+    /// Whether this copy is a zero-staging direct window: one buffer in the
+    /// card's memory, no CPU-side duplicate (`Card::staging` is `None`, its
+    /// `data` null), and its sends read the dirty ranges out of title memory
+    /// ([`window_direct`]).
+    pub(crate) fn card_direct(&self) -> bool {
+        self.card.as_ref().is_some_and(|c| c.direct)
+    }
+
+    /// Where `host::send::take` reads a dirty range of this copy from, and
+    /// whether it is title memory (a direct window, read through
+    /// `host::copy_mapped`) rather than the CPU's side of a copy in the
+    /// card's memory (a plain `memcpy`).
+    pub(crate) fn send_source(&self) -> (usize, bool) {
+        if self.card_direct() { (self.start as usize, true) } else { (self.data as usize, false) }
+    }
+
+    /// A send could not take `ranges` of this copy (no memory to take them
+    /// to): they are dirty again, for the next submission, rather than lost.
+    /// A direct window cannot fall back to a CPU side the way a staged copy
+    /// does (`Host::card_before`), so a later send reads title memory again.
+    pub(crate) fn redirty(&self, ranges: &[(usize, usize)]) {
+        self.card_changed_runs(ranges.iter().copied());
     }
 
     /// Diagnostics (`crate::watchdraw`): the CPU side of a copy the title's
@@ -7083,10 +7344,11 @@ impl Shadow {
     }
 
     /// Diagnostics: of a copy in the card's memory, what its CPU side holds
-    /// at offsets `[at, at + len)` (cut to the copy).
+    /// at offsets `[at, at + len)` (cut to the copy). Empty for a
+    /// zero-staging direct window: it has no CPU side.
     pub(crate) fn card_held(&self, at: usize, len: usize) -> Vec<u8> {
         let to = (at + len).min(self.len as usize);
-        if self.card.is_none() || at >= to {
+        if self.card.is_none() || self.card_direct() || at >= to {
             return Vec::new();
         }
         // SAFETY: inside the mapping; the caller holds the submission lock,
@@ -7106,12 +7368,14 @@ impl Shadow {
         self.card.as_ref().map_or(0, |c| c.offset)
     }
 
-    /// Of a copy in the card's memory: the CPU's side (PC memory), the
-    /// card side's bytes from before if made yet, and their size.
+    /// Of a copy in the card's memory: the CPU's side (PC memory) if it has
+    /// one, the card side's bytes from before if made yet, and their size.
+    /// `None` for a zero-staging direct window, which has no CPU side.
     pub(crate) fn card_sides(&self) -> Option<(&ID3D12Resource, Option<ID3D12Resource>, u64)> {
         let card = self.card.as_ref()?;
+        let staging = card.staging.as_ref()?;
         let before = card.before.get().cloned();
-        Some((&card.staging, before, card.size))
+        Some((staging, before, card.size))
     }
 
     /// Shader writes are declared for a copy in the card's memory: makes
@@ -7123,6 +7387,12 @@ impl Shadow {
         let Some(card) = &self.card else {
             return false;
         };
+        if card.direct {
+            // No CPU side to compare a declared write with; a direct window is
+            // never declared written (`direct_window_decision`), and if one
+            // were, every piece of its range is fetched rather than compared.
+            return false;
+        }
         if card.before.get().is_some() {
             return false;
         }
@@ -7230,7 +7500,7 @@ impl Shadow {
     /// Returns the bytes written to title memory.
     pub(crate) fn card_merge(&self, at: usize, gpu: &[u8], title: &mut Vec<u8>) -> usize {
         let start = self.start as usize;
-        if self.card.is_none() || at + gpu.len() > self.len as usize {
+        if self.card.is_none() || self.card_direct() || at + gpu.len() > self.len as usize {
             return 0;
         }
         // SAFETY: inside the mapping (checked above); only the submitting
@@ -7295,7 +7565,7 @@ impl Shadow {
         let Some(card) = &self.card else {
             return 0;
         };
-        if at + gpu.len() > self.len as usize {
+        if self.card_direct() || at + gpu.len() > self.len as usize {
             return 0;
         }
         let _side = self.before.lock().unwrap_or_else(|e| e.into_inner());
@@ -7346,7 +7616,8 @@ impl Shadow {
         let mut shadow = Shadow::new(none(), data, 0, start, len);
         if card {
             shadow.card = Some(Card {
-                staging: none(),
+                staging: Some(none()),
+                direct: false,
                 before: std::sync::OnceLock::new(),
                 dirty: Mutex::default(),
                 sent: Mutex::default(),
@@ -7359,6 +7630,81 @@ impl Shadow {
         let shadow = Arc::new(shadow);
         std::mem::forget(shadow.clone());
         shadow
+    }
+
+    /// An `ID3D12Resource` whose `Release` does nothing: a copy built on it in
+    /// the tests can be dropped (its counters checked) with no driver behind
+    /// it, where an interface pointer that was never a COM object would fault
+    /// when released. Nothing of the buffer is called: `shared_cap` is 0 and
+    /// `reusable_vram` false, so [`Drop`] releases nothing of it.
+    fn fake_resource() -> ID3D12Resource {
+        use std::ffi::c_void;
+        static ONE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        unsafe extern "system" fn query_interface(
+            _: *mut c_void,
+            _: *const windows::core::GUID,
+            _: *mut *mut c_void,
+        ) -> windows::core::HRESULT {
+            // Never asked (nothing here goes through QueryInterface).
+            windows::core::HRESULT(0x8000_4005u32 as i32) // E_NOINTERFACE
+        }
+        unsafe extern "system" fn add_ref(_: *mut c_void) -> u32 {
+            1
+        }
+        unsafe extern "system" fn release(_: *mut c_void) -> u32 {
+            1
+        }
+        let obj = *ONE.get_or_init(|| {
+            // A COM object's first word is the address of its vtable, whose
+            // IUnknown slot 2 is `Release`: the three functions above.
+            type Query = unsafe extern "system" fn(*mut c_void, *const windows::core::GUID, *mut *mut c_void) -> windows::core::HRESULT;
+            type Count = unsafe extern "system" fn(*mut c_void) -> u32;
+            let table: Box<[usize; 3]> = Box::new([
+                query_interface as Query as usize,
+                add_ref as Count as usize,
+                release as Count as usize,
+            ]);
+            let table = Box::leak(table);
+            Box::leak(Box::new(table.as_ptr() as usize)) as *const usize as usize
+        });
+        // SAFETY: an interface pointer to an object that answers `Release` (and
+        // nothing else, which is never asked) without touching anything.
+        unsafe { std::mem::transmute::<usize, ID3D12Resource>(obj) }
+    }
+
+    /// A zero-staging direct window of title memory `[start, start + len)`
+    /// with no driver behind it: `data` null, no CPU side, `window` set,
+    /// [`WINDOW_DIRECT_BYTES`] and [`WINDOW_CARD_BYTES`] taken as
+    /// [`window_direct_for`] takes them. Dropping it gives the counters back,
+    /// which is what the tests of the no-CPU-side invariant check.
+    pub(crate) fn unbacked_direct(start: u64, len: u64) -> Arc<Shadow> {
+        WINDOW_DIRECT_BYTES.fetch_add(len, Ordering::Relaxed);
+        WINDOW_CARD_BYTES.fetch_add(len, Ordering::Relaxed);
+        let mut shadow = Shadow::new(Shadow::fake_resource(), std::ptr::null_mut(), 0, start, len);
+        shadow.window = true;
+        shadow.card = Some(Card {
+            staging: None,
+            direct: true,
+            before: std::sync::OnceLock::new(),
+            dirty: Mutex::new(vec![(0, len as usize)]),
+            sent: Mutex::default(),
+            touched: std::sync::atomic::AtomicBool::new(true),
+            size: len,
+            offset: 0,
+            reusable_vram: false,
+        });
+        Arc::new(shadow)
+    }
+
+    /// Bytes alive of zero-staging direct windows, for the accounting tests.
+    pub(crate) fn direct_live_bytes() -> u64 {
+        WINDOW_DIRECT_BYTES.load(Ordering::Relaxed)
+    }
+
+    /// Bytes alive of windows on the card (staged and direct), for the
+    /// accounting tests.
+    pub(crate) fn window_card_live_bytes() -> u64 {
+        WINDOW_CARD_BYTES.load(Ordering::Relaxed)
     }
 
     /// What shaders wrote goes into title memory ([`put_changed`]).
@@ -7403,6 +7749,11 @@ impl Shadow {
         let Some(card) = &self.card else {
             return 0;
         };
+        if card.direct {
+            // A direct window has no CPU side for the card's writes to land
+            // into, and no shader write is ever declared over one.
+            return 0;
+        }
         let waiting = std::time::Instant::now();
         let _merging = self.merging.read().unwrap_or_else(|e| e.into_inner());
         crate::land::spent(crate::land::stat::LOCK, waiting);
@@ -7504,7 +7855,8 @@ mod land_tests {
         unsafe { std::ptr::write_bytes(data, 0, len) };
         let mut shadow = Shadow::new(buffer.clone(), data, 0, title as u64, len as u64);
         shadow.card = Some(Card {
-            staging: buffer,
+            staging: Some(buffer),
+            direct: false,
             before: std::sync::OnceLock::new(),
             dirty: Mutex::default(),
             sent: Mutex::default(),
@@ -8537,7 +8889,8 @@ fn lookup_slow(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
                 );
                 let dirty = if recycled { vec![(0, size as usize)] } else { Vec::new() };
                 let card = Card {
-                    staging: buffer,
+                    staging: Some(buffer),
+                    direct: false,
                     before: std::sync::OnceLock::new(),
                     dirty: Mutex::new(dirty),
                     sent: Mutex::default(),
@@ -8804,7 +9157,8 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
     shadow.window = true;
     shadow.changes_only.store(true, Ordering::Relaxed);
     shadow.card = Some(Card {
-        staging,
+        staging: Some(staging),
+        direct: false,
         before: std::sync::OnceLock::new(),
         dirty: Mutex::default(),
         sent: Mutex::default(),
@@ -8850,7 +9204,8 @@ pub(crate) fn by_address_in(
     shadow.window = true;
     shadow.changes_only.store(true, Ordering::Relaxed);
     shadow.card = Some(Card {
-        staging,
+        staging: Some(staging),
+        direct: false,
         before: std::sync::OnceLock::new(),
         dirty: Mutex::default(),
         sent: Mutex::default(),
@@ -9124,6 +9479,34 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool, reach: u64) -> Op
                 shadow.mapped = true;
                 shadow.shared_cap = len;
                 Arc::new(shadow)
+            } else if window_direct_ok(start, len)
+                && let Some((on_card, reusable_vram)) = window_direct_for(len)
+            {
+                // Zero-staging direct VRAM window (`VICTORY_CARD_DIRECT=1`):
+                // the card side holds the window's bytes, and there is no
+                // CPU-side duplicate. What the title writes goes up from title
+                // memory itself when the submission's send takes the dirty
+                // ranges (`host::send::take`); `Shadow::copy` only notes them.
+                crate::host::name(&on_card, || format!("title memory {start:#x}+{len:#x} direct on the card"));
+                // SAFETY: a live buffer.
+                let gpu = unsafe { on_card.GetGPUVirtualAddress() };
+                let mut shadow = Shadow::new(on_card, std::ptr::null_mut(), gpu, start, len);
+                shadow.window = true;
+                // Nothing has gone up yet: the card side is whatever the
+                // buffer held (a recycled one) or zeros, so the first send
+                // takes the window whole, out of title memory.
+                shadow.card = Some(Card {
+                    staging: None,
+                    direct: true,
+                    before: std::sync::OnceLock::new(),
+                    dirty: Mutex::new(vec![(0, len as usize)]),
+                    sent: Mutex::default(),
+                    touched: std::sync::atomic::AtomicBool::new(true),
+                    size: len,
+                    offset: 0,
+                    reusable_vram,
+                });
+                Arc::new(shadow)
             } else {
                 let (buffer, data) = crate::host::take_shared_buffer(host()?, len, true)?;
                 crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}"));
@@ -9134,7 +9517,8 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool, reach: u64) -> Op
                         crate::host::name(&on_card, || format!("title memory {start:#x}+{len:#x} on the card"));
                         let dirty = if recycled { vec![(0, len as usize)] } else { Vec::new() };
                         let card = Card {
-                            staging: buffer,
+                            staging: Some(buffer),
+                            direct: false,
                             before: std::sync::OnceLock::new(),
                             dirty: Mutex::new(dirty),
                             sent: Mutex::default(),
@@ -9772,6 +10156,103 @@ fn remember_recent(start: u64, reach: u64, entry_end: u64, shadow: &Arc<Shadow>)
         r.0[next] = Some((start, reach, entry_end, at, Arc::downgrade(shadow)));
         r.1 = (next + 1) % 8;
     });
+}
+
+#[cfg(test)]
+mod direct_tests {
+    use super::{DirectWindow, Shadow, direct_window_decision};
+
+    /// Title addresses from 4 GiB on: below that are the title's low 32-bit
+    /// dynamic rings.
+    const START: u64 = 1 << 32;
+
+    /// One test at a time: the live-byte counters are process-wide.
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn one_at_a_time() -> std::sync::MutexGuard<'static, ()> {
+        ONE.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The decision: direct only for a loose window of title memory from 4 GiB
+    /// on, with every switch at its staged-path default; every other condition
+    /// falls back to the staged path, with the reason.
+    #[test]
+    fn direct_is_only_for_what_the_staged_path_can_be_skipped_for() {
+        let _one = one_at_a_time();
+        let go = |opt_in, windows_own, upcheck, send_changed, gpu_only, start, len| {
+            direct_window_decision(opt_in, windows_own, upcheck, send_changed, gpu_only, start, len)
+        };
+        assert_eq!(go(true, false, false, false, false, START, 0x1000), DirectWindow::Ok);
+        assert_eq!(go(true, false, false, false, false, START + 0x1000, 0x1000), DirectWindow::Ok);
+        // Off by default (the staged path), and for each switch that needs a
+        // CPU side, a comparison with title memory, or no refresh first.
+        assert_eq!(go(false, false, false, false, false, START, 0x1000), DirectWindow::Off);
+        assert_eq!(go(true, true, false, false, false, START, 0x1000), DirectWindow::WindowsOwn);
+        assert_eq!(go(true, false, true, false, false, START, 0x1000), DirectWindow::Upcheck);
+        assert_eq!(go(true, false, false, true, false, START, 0x1000), DirectWindow::SendChanged);
+        assert_eq!(go(true, false, false, false, true, START, 0x1000), DirectWindow::GpuOnly);
+        // The low 32-bit dynamic rings are written every frame: staged.
+        assert_eq!(go(true, false, false, false, false, START - 1, 0x1000), DirectWindow::LowRing);
+        assert_eq!(go(true, false, false, false, false, (1 << 32) - 0x1000, 0x2000), DirectWindow::LowRing);
+        assert_eq!(go(true, false, false, false, false, START, 0), DirectWindow::Empty);
+    }
+
+    /// The no-CPU-side invariant: a direct window has no CPU's side, no
+    /// staging resource, and its sends name title memory itself — the staged
+    /// path would read a `data` pointer that is not there.
+    #[test]
+    fn a_direct_window_has_no_cpu_side_and_reads_title_memory() {
+        let _one = one_at_a_time();
+        let shadow = Shadow::unbacked_direct(START, 0x4000);
+        assert!(shadow.card_direct());
+        assert!(shadow.carded(), "shaders read it in the card's memory");
+        assert!(shadow.data.is_null(), "no CPU-side duplicate");
+        assert!(shadow.card_sides().is_none(), "no staging resource");
+        assert!(shadow.card_held(0, 0x10).is_empty(), "no CPU side for the diagnostics either");
+        assert_eq!(shadow.send_source(), (START as usize, true), "the send reads title memory");
+        // The first send takes the window whole: nothing has put the title's
+        // bytes into the card side yet.
+        assert_eq!(shadow.card_dirty_now(), [(0, 0x4000)]);
+    }
+
+    /// `Shadow::copy` of a direct window only notes what the title wrote; a
+    /// dereference of its (null) CPU's side would fault.
+    #[test]
+    fn a_copy_of_a_direct_window_notes_the_range_and_touches_no_cpu_side() {
+        let _one = one_at_a_time();
+        let shadow = Shadow::unbacked_direct(START, 0x4000);
+        shadow.card.as_ref().unwrap().dirty.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        assert_eq!(shadow.copy(START as usize + 0x100, START as usize + 0x200), 0x100);
+        assert_eq!(shadow.card_dirty_now(), [(0x100, 0x200)]);
+        // Clamped to the window, and nothing outside it.
+        assert_eq!(shadow.copy(START as usize + 0x3f00, START as usize + 0x5000), 0x100);
+    }
+
+    /// A send that could not take its ranges puts them back for the next one,
+    /// as the staged path copies from its CPU side instead.
+    #[test]
+    fn a_send_that_cannot_take_a_direct_range_keeps_it_dirty() {
+        let _one = one_at_a_time();
+        let shadow = Shadow::unbacked_direct(START, 0x4000);
+        shadow.card.as_ref().unwrap().dirty.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        shadow.redirty(&[(0x100, 0x200), (0x300, 0x800)]);
+        assert_eq!(shadow.card_dirty_now(), [(0x100, 0x200), (0x300, 0x800)]);
+    }
+
+    /// The no-CPU-side invariant's accounting: a direct window counts as a
+    /// window on the card and as direct bytes while alive, and gives both back
+    /// exactly once when it goes.
+    #[test]
+    fn direct_window_accounting_comes_back_to_baseline_when_it_goes() {
+        let _one = one_at_a_time();
+        let (direct, windows) = (Shadow::direct_live_bytes(), Shadow::window_card_live_bytes());
+        let shadow = Shadow::unbacked_direct(START, 0x3000);
+        assert_eq!(Shadow::direct_live_bytes(), direct + 0x3000, "counted as live direct bytes");
+        assert_eq!(Shadow::window_card_live_bytes(), windows + 0x3000, "and as a window on the card");
+        drop(shadow);
+        assert_eq!(Shadow::direct_live_bytes(), direct, "given back exactly once");
+        assert_eq!(Shadow::window_card_live_bytes(), windows);
+    }
 }
 
 #[cfg(test)]

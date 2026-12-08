@@ -4996,6 +4996,17 @@ fn late_line(frames: f64) {
                 t[2],
                 t[3] / 1000.0,
             );
+            let d: Vec<f64> = send::DIRECT_STATS.iter().map(|r| r.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+            if d[0] > 0.0 || d[2] > 0.0 || d[3] > 0.0 {
+                tracing::info!(
+                    "zero-staging direct windows sent up per frame (VICTORY_CARD_DIRECT=1): {:.1} MB in {:.0} runs and word scatters read out of \
+                     title memory; {:.1} MB of pages title memory did not have (read as zeros); {:.1} MB kept dirty for the next send",
+                    d[0] / (1 << 20) as f64,
+                    d[1],
+                    d[2] / (1 << 20) as f64,
+                    d[3] / (1 << 20) as f64,
+                );
+            }
         }
         let t: Vec<f64> = torn::STATS.iter().map(|r| r.swap(0, Ordering::Relaxed) as f64 / frames).collect();
         if t[0] > 0.0 {
@@ -5949,6 +5960,28 @@ impl Host {
         let taking = crate::timeline::span("copies in the card's memory: taken");
         let own = if send::own() { send::take(self, &dirty) } else { None };
         taking.end();
+        // A zero-staging direct window's sends are read out of title memory
+        // (`send::take`); they cannot fall back to a copy of the CPU's side
+        // the way a staged copy does below. If there was no memory to take
+        // them to, they stay dirty for the next submission rather than being
+        // lost: a single submission reads the card side as it was.
+        if own.is_none() && dirty.iter().any(|(shadow, _)| shadow.card_direct()) {
+            let mut kept = 0u64;
+            for (shadow, ranges) in &dirty {
+                if shadow.card_direct() {
+                    shadow.redirty(ranges);
+                    kept += ranges.iter().map(|&(a, b)| (b - a) as u64).sum::<u64>();
+                }
+            }
+            static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !SAID.swap(true, Ordering::Relaxed) {
+                tracing::warn!(
+                    bytes = kept,
+                    "no memory for this submission's sends: zero-staging direct windows kept dirty, taken by the next send"
+                );
+            }
+            send::DIRECT_STATS[3].fetch_add(kept, Ordering::Relaxed);
+        }
         if !dirty.is_empty() {
             if !defer_sync {
                 // With the send stage off for this path: drain earlier jobs so

@@ -18,6 +18,15 @@
 //! card copies them from there. Runs of a few words, which a refresh that
 //! sends only what changed makes many of, go as pairs of offset and value,
 //! stored by one dispatch per copy; the others as a copy each.
+//!
+//! A zero-staging direct window (`VICTORY_CARD_DIRECT=1`;
+//! `crate::shadow::DirectWindow`) has no CPU side at all: its dirty ranges
+//! are read out of title memory here, through the same title-memory read path
+//! a refresh uses (`host::copy_mapped`), so a page the title has let go of
+//! reads as zero rather than being used after it is freed. The card side is
+//! brought up the same way — the submission's memory takes the bytes, and the
+//! card copies them from it (`Own::record`) — so everything downstream of the
+//! taking does not know the difference.
 
 use super::*;
 use crate::shadow::Shadow;
@@ -179,6 +188,16 @@ pub(super) fn trim() {
 /// microseconds of taking them out of the CPU sides.
 pub(super) static STATS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
+/// Since the last frame-rate line, for the zero-staging direct windows
+/// (`VICTORY_CARD_DIRECT=1`, no CPU side): bytes read out of title memory,
+/// runs and word scatters they went in as, bytes of pages title memory did
+/// not have (they read as zeros, as any copy's source does), and bytes a send
+/// could not take and put back for the next one
+/// (`Host::card_before`). The reads go through the same title-memory path a
+/// refresh uses (`host::copy_mapped`), which the prefetch work (`#329`) reads
+/// through too.
+pub(super) static DIRECT_STATS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
 /// One copy's sends: ranges copied (offset in the copy, in the memory,
 /// bytes), and its pairs (where in the memory, how many).
 struct Copy {
@@ -197,7 +216,11 @@ pub(super) struct Own {
 /// Runs whose pairs are one piece of work.
 const RUNS_AT_A_TIME: usize = 4096;
 
-/// Takes what `dirty` sends up out of the CPU sides.
+/// Takes what `dirty` sends up: out of the CPU sides of the copies in the
+/// card's memory, or — for a zero-staging direct window, which has no CPU
+/// side — out of title memory itself, through the read path the refreshes use
+/// (`host::copy_mapped`; what a page does not have reads as zero, as any
+/// copy's source does).
 pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)]) -> Option<Own> {
     let began = std::time::Instant::now();
     pass(host)?;
@@ -221,44 +244,119 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
     }
     let memory = memory(host, at)?;
     let mut moves: Vec<(usize, usize, usize)> = Vec::new();
-    let mut work: Vec<(usize, &[(usize, usize)], usize)> = Vec::new();
+    let mut direct_moves: Vec<(usize, usize, usize)> = Vec::new();
+    let mut work: Vec<(usize, bool, &[(usize, usize)], usize)> = Vec::new();
     for ((shadow, ranges), copy) in dirty.iter().zip(&copies) {
-        let from = shadow.card_data() as usize;
-        moves.extend(copy.runs.iter().map(|&(a, to, n)| (from + a, memory.data + to as usize, n)));
+        let (from, direct) = shadow.send_source();
+        if direct {
+            direct_moves.extend(copy.runs.iter().map(|&(a, to, n)| (from + a, memory.data + to as usize, n)));
+        } else {
+            moves.extend(copy.runs.iter().map(|&(a, to, n)| (from + a, memory.data + to as usize, n)));
+        }
         // (80,000 runs of some words a frame: in pieces of work.)
         let mut to = memory.data + copy.pairs.0 as usize;
         for ranges in ranges.chunks(RUNS_AT_A_TIME) {
             let words: usize = ranges.iter().filter(|r| short(r)).map(|r| (r.1 - r.0) / 4).sum();
             if words > 0 {
-                work.push((from, ranges, to));
+                work.push((from, direct, ranges, to));
                 to += words * 8;
             }
         }
     }
     let one = |i: usize| {
-        let (from, ranges, to) = work[i];
+        let (from, direct, ranges, to) = work[i];
         let mut to = to as *mut [u32; 2];
-        for &(a, b) in ranges.iter().filter(|r| short(r)) {
-            for offset in (a..b).step_by(4) {
-                // SAFETY: inside the copy's mapping (its CPU side, which
-                // the thread that asked, and waits, alone writes in these
-                // ranges) and inside the memory, which has room for every
-                // pair, a piece of work's behind the last one's.
-                unsafe {
-                    let word = ((from + offset) as *const u32).read_unaligned();
-                    to.write([offset as u32, word]);
-                    to = to.add(1);
+        if direct {
+            // Title memory read a little at a time, into a buffer of this
+            // thread's, then the words: the same bytes the refresh would have
+            // copied into a CPU side, read only for the ones that changed.
+            let mut scratch = [0u8; SHORT];
+            for &(a, b) in ranges.iter().filter(|r| short(r)) {
+                let len = b - a;
+                crate::host::copy_mapped(scratch.as_mut_ptr(), (from + a) as *const u8, len, false);
+                for (k, chunk) in scratch[..len].chunks_exact(4).enumerate() {
+                    let word = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                    // SAFETY: inside `memory`, room reserved for every pair
+                    // (`Copy::pairs`), a piece of work's behind the last one's.
+                    unsafe {
+                        to.write([(a + k * 4) as u32, word]);
+                        to = to.add(1);
+                    }
+                }
+            }
+        } else {
+            for &(a, b) in ranges.iter().filter(|r| short(r)) {
+                for offset in (a..b).step_by(4) {
+                    // SAFETY: inside the copy's mapping (its CPU side, which
+                    // the thread that asked, and waits, alone writes in these
+                    // ranges) and inside the memory, which has room for every
+                    // pair, a piece of work's behind the last one's.
+                    unsafe {
+                        let word = ((from + offset) as *const u32).read_unaligned();
+                        to.write([offset as u32, word]);
+                        to = to.add(1);
+                    }
                 }
             }
         }
     };
     crate::land::each_under(work.len(), &one);
-    STATS[0].fetch_add(moves.iter().map(|m| m.2 as u64).sum(), Ordering::Relaxed);
-    STATS[1].fetch_add(moves.len() as u64, Ordering::Relaxed);
+    let direct_words: u64 = work
+        .iter()
+        .filter(|w| w.1)
+        .map(|(_, _, ranges, _)| ranges.iter().filter(|r| short(r)).map(|r| (r.1 - r.0) as u64).sum::<u64>())
+        .sum();
+    let direct_bytes: u64 = direct_moves.iter().map(|m| m.2 as u64).sum();
+    let direct_runs = direct_moves.len() as u64 + u64::from(direct_words > 0);
+    let (moved, read_back) = (direct_bytes + direct_words, read_direct(direct_moves));
+    STATS[0].fetch_add(moves.iter().map(|m| m.2 as u64).sum::<u64>() + moved, Ordering::Relaxed);
+    STATS[1].fetch_add(moves.len() as u64 + direct_runs, Ordering::Relaxed);
     STATS[2].fetch_add(copies.iter().map(|c| u64::from(c.pairs.1)).sum(), Ordering::Relaxed);
-    crate::shadow::copy_all(moves);
     STATS[3].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+    if moved > 0 {
+        DIRECT_STATS[0].fetch_add(moved, Ordering::Relaxed);
+        DIRECT_STATS[1].fetch_add(direct_runs, Ordering::Relaxed);
+        DIRECT_STATS[2].fetch_add(read_back, Ordering::Relaxed);
+    }
+    crate::shadow::copy_all(moves);
     Some(Own { memory, copies, used: at })
+}
+
+/// Reads what a submission's sends take out of title memory itself, for its
+/// zero-staging direct windows: `(title address, memory, bytes)`. Long runs
+/// are read in pieces on several threads, as the refreshes read title memory
+/// (`land::each_under`). Returns the bytes of pages title memory did not have
+/// (they read as zeros, as any copy's source does). The read is the same
+/// `host::copy_mapped` path a refresh of title memory takes (and that the
+/// prefetch work, `#329`, reads through): nothing holds a title pointer
+/// between a refresh and the send, so a window the title has since let go of
+/// reads as zeros rather than being used after it is freed.
+fn read_direct(moves: Vec<(usize, usize, usize)>) -> u64 {
+    const CHUNK: usize = 64 << 10;
+    if moves.is_empty() {
+        return 0;
+    }
+    let mut parts: Vec<(usize, usize, usize)> = Vec::with_capacity(moves.len() + 1);
+    for (src, dst, len) in moves {
+        let mut off = 0;
+        while off < len {
+            let n = (len - off).min(CHUNK);
+            parts.push((src + off, dst + off, n));
+            off += n;
+        }
+    }
+    if parts.len() == 1 {
+        let (src, dst, n) = parts[0];
+        return u64::from(!crate::host::copy_mapped(dst as *mut u8, src as *const u8, n, false)) * n as u64;
+    }
+    let missing = std::sync::atomic::AtomicU64::new(0);
+    crate::land::each_under(parts.len(), &|i| {
+        let (src, dst, n) = parts[i];
+        if !crate::host::copy_mapped(dst as *mut u8, src as *const u8, n, false) {
+            missing.fetch_add(n as u64, Ordering::Relaxed);
+        }
+    });
+    missing.load(Ordering::Relaxed)
 }
 
 impl Own {
