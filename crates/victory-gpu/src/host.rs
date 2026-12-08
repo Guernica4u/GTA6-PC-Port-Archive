@@ -8,7 +8,7 @@
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, RECT, WAIT_OBJECT_0, WAIT_TIMEOUT, WPARAM};
 use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -1229,7 +1229,7 @@ fn card_clock_watch(clock: &'static CardClock) {
         // SAFETY: the clock's fence and this thread's event.
         unsafe {
             if clock.fence.SetEventOnCompletion(target, event).is_ok() {
-                WaitForSingleObject(event, INFINITE);
+                wait_card(event);
             }
         }
         seen = target;
@@ -1365,6 +1365,34 @@ pub(crate) fn release_presenter_for_shutdown(settle: bool) -> bool {
 
 /// The host GPU, created on first use; `None` without one (a run then
 /// behaves as before: nothing executes).
+/// Waits for `event` while checking once a second that the card is still
+/// there: a removed device ends the run with the reason, and a wait of 60 s
+/// is treated as a hang instead of sitting there until the title's own
+/// watchdog ends it with no reason.
+#[cfg(windows)]
+pub(crate) fn wait_card(event: HANDLE) {
+    let mut seconds = 0u32;
+    loop {
+        let r = unsafe { WaitForSingleObject(event, 1000) };
+        if r == WAIT_OBJECT_0 {
+            return;
+        }
+        if r != WAIT_TIMEOUT {
+            fail(format_args!("waiting for the card failed ({r:?})"));
+        }
+        seconds += 1;
+        if let Some(host) = host() {
+            // SAFETY: a plain query on this process's device.
+            if let Err(e) = unsafe { host.device.GetDeviceRemovedReason() } {
+                fail(format_args!("the card was removed while waiting for it ({e})"));
+            }
+        }
+        if seconds >= 60 {
+            fail(format_args!("the card did not finish in {seconds} s"));
+        }
+    }
+}
+
 pub(crate) fn host() -> Option<&'static Host> {
     HOST.get_or_init(|| match create() {
         Ok(host) => Some(host),
@@ -4639,7 +4667,7 @@ fn late_helper() {
                 {
                     #[cfg(feature = "diagnostics")]
                     let _card = crate::timeline::card_wait(Some(target[q]));
-                    WaitForSingleObject(event, INFINITE);
+                    wait_card(event);
                 }
             }
         }
@@ -4807,7 +4835,7 @@ fn relay_worker() {
                 // SAFETY: the host queue's fence and this thread's event.
                 let waited = unsafe {
                     host.fence_of(queue).SetEventOnCompletion(target, event).map(|()| {
-                        WaitForSingleObject(event, INFINITE);
+                        wait_card(event);
                     })
                 };
                 if waited.is_err() {
@@ -6509,7 +6537,7 @@ impl Host {
                     fence.SetEventOnCompletion(sent, event)?;
                     #[cfg(feature = "diagnostics")]
                     let _card = crate::timeline::card_wait(None);
-                    WaitForSingleObject(event, INFINITE);
+                    wait_card(event);
                     return Ok(behind);
                 }
                 // In the order of the queue: the sends of title bytes so
@@ -6524,7 +6552,7 @@ impl Host {
                 fence.SetEventOnCompletion(sent, event)?;
                 #[cfg(feature = "diagnostics")]
                 let _card = crate::timeline::card_wait(None);
-                WaitForSingleObject(event, INFINITE);
+                wait_card(event);
                 Ok(after)
             })()
         };
@@ -6878,7 +6906,7 @@ impl Host {
                     self.queue.Signal(&self.fence, *submitted)?;
                     self.fence.SetEventOnCompletion(*submitted, self.event)?;
                     let was_working = working(false);
-                    WaitForSingleObject(self.event, INFINITE);
+                    wait_card(self.event);
                     stood(waiting);
                     working(was_working);
                     Ok(())
@@ -7257,7 +7285,7 @@ impl Host {
                                     working(false);
                                     #[cfg(feature = "diagnostics")]
                                     let _card = crate::timeline::card_wait(Some(t));
-                                    WaitForSingleObject(self.event, INFINITE);
+                                    wait_card(self.event);
                                     stood(waiting);
                                     working(true);
                                 }
@@ -8273,7 +8301,7 @@ impl Host {
                         working(false);
                         #[cfg(feature = "diagnostics")]
                         let _card = crate::timeline::card_wait(Some(*submitted));
-                        WaitForSingleObject(self.event, INFINITE);
+                        wait_card(self.event);
                         stood(started);
                         working(true);
                     }
