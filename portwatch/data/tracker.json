@@ -1,5 +1,5 @@
 {
-  "updated": "2026-12-07T22:17:41.963Z",
+  "updated": "2026-12-08T01:32:10.336Z",
   "site": {
     "title": "PortWatch VI",
     "heroImage": "assets/img/hero-miami.jpg"
@@ -1899,7 +1899,7 @@
         "drycheetah84/TomBox"
       ],
       "stats": {
-        "stars": 1831,
+        "stars": 1830,
         "forks": 115,
         "openIssues": 58,
         "createdAt": "2026-11-21T08:08:39Z",
@@ -2017,7 +2017,7 @@
       },
       "verification": "self-reported",
       "stats": {
-        "stars": 272,
+        "stars": 273,
         "forks": 23,
         "openIssues": 27,
         "createdAt": "2026-11-20T06:54:47Z",
@@ -3602,8 +3602,8 @@
       "kind": "Asset extractor",
       "desc": "CLI and desktop app: models to glTF, textures and map data from your own install.",
       "stats": {
-        "stars": 176,
-        "pushedAt": "2026-12-07T22:11:39Z"
+        "stars": 178,
+        "pushedAt": "2026-12-08T01:28:49Z"
       }
     },
     {
@@ -3674,7 +3674,7 @@
       "kind": "Curated list",
       "desc": "Running list of open-source GTA VI reverse-engineering tools and layers.",
       "stats": {
-        "stars": 1089,
+        "stars": 1093,
         "pushedAt": "2026-12-07T13:08:31Z"
       }
     },
@@ -3744,7 +3744,7 @@
       "kind": "Asset explorer",
       "desc": "Desktop explorer for the map, models, animations, movies and sound in your own copy.",
       "stats": {
-        "stars": 21,
+        "stars": 22,
         "pushedAt": "2026-11-22T20:35:26Z"
       }
     },
@@ -3882,7 +3882,7 @@
       "language": "Rust",
       "stars": 85,
       "createdAt": "2026-11-26T15:13:55Z",
-      "pushedAt": "2026-12-07T22:10:26Z",
+      "pushedAt": "2026-12-08T01:24:48Z",
       "defaultBranch": "main",
       "sources": [
         "GitHub search"
@@ -3955,7 +3955,7 @@
       "name": "vesper",
       "description": "AMD Radeon (RDNA 2+) Windows x64 DirectX 12 compatibility and renderer-porting runtime for Xbox Series titles. Native 1440p + FSR 4.1.",
       "language": "Rust",
-      "stars": 177,
+      "stars": 178,
       "createdAt": "2026-11-27T22:14:32Z",
       "pushedAt": "2026-12-05T07:54:26Z",
       "defaultBranch": "main",
@@ -4007,7 +4007,7 @@
       "language": "Rust",
       "stars": 43,
       "createdAt": "2026-11-23T00:25:30Z",
-      "pushedAt": "2026-12-07T20:55:55Z",
+      "pushedAt": "2026-12-08T00:31:22Z",
       "defaultBranch": "main",
       "sources": [
         "GitHub search"
@@ -4431,6 +4431,31 @@
       "status": "new"
     },
     {
+      "repo": "lennix1337/butucas-build",
+      "name": "butucas-build",
+      "description": "Butuca's Build: a Rust compatibility layer that runs Xbox Series X|S (GDK, d3d12_xs) titles on Windows D3D12 with NVIDIA RTX, and an RDNA2 wave64 to DXIL shader recompiler. Bring your own lawfully obtained copy: no game files here. Not affiliated with any developer, publisher or console maker.",
+      "language": "Rust",
+      "stars": 16,
+      "createdAt": "2026-12-01T19:47:38Z",
+      "pushedAt": "2026-12-08T00:47:40Z",
+      "defaultBranch": "main",
+      "sources": [
+        "GitHub search"
+      ],
+      "links": [],
+      "foundAt": "2026-12-08T01:32:10.336Z",
+      "substance": 98,
+      "signals": [
+        "Rust",
+        "12 technical terms",
+        "status table",
+        "tests",
+        "46 commits/7d"
+      ],
+      "kind": "effort",
+      "status": "new"
+    },
+    {
       "repo": "RedLightDOWN/VIvidia",
       "name": "VIvidia",
       "description": "",
@@ -4526,31 +4551,6 @@
         "status table",
         "tests",
         "12 commits/7d"
-      ],
-      "kind": "effort",
-      "status": "new"
-    },
-    {
-      "repo": "MatyEjsr/xcl-ultimate",
-      "name": "xcl-ultimate",
-      "description": "Tuned XCL (Xbox Series X|S -> Windows compatibility layer) fork with ported D3D12.X/recompiler optimizations and release-lto (GPL-3.0-or-later)",
-      "language": "Rust",
-      "stars": 2,
-      "createdAt": "2026-12-04T15:38:13Z",
-      "pushedAt": "2026-12-04T20:30:22Z",
-      "defaultBranch": "main",
-      "sources": [
-        "GitHub search"
-      ],
-      "links": [],
-      "foundAt": "2026-12-06T22:00:01.244Z",
-      "substance": 93,
-      "signals": [
-        "Rust",
-        "28 technical terms",
-        "status table",
-        "tests",
-        "10 commits/7d"
       ],
       "kind": "effort",
       "status": "new"
@@ -9320,25 +9320,11 @@
       "pushedAt": "2026-12-01T01:58:42Z"
     },
     {
-      "repo": "vsajjadx/VI",
-      "reason": "thin (substance 25)",
-      "auto": true,
-      "seenAt": "2026-12-01",
-      "pushedAt": "2026-12-01T02:02:26Z"
-    },
-    {
       "repo": "KirPoz/bitvyr",
       "reason": "off-topic (not about GTA VI or Xbox Series)",
       "auto": true,
       "seenAt": "2026-12-01",
       "pushedAt": "2026-11-28T16:23:45Z"
-    },
-    {
-      "repo": "hubby121/portwatch-vi",
-      "reason": "thin (substance 34)",
-      "auto": true,
-      "seenAt": "2026-12-01",
-      "pushedAt": "2026-11-30T22:32:22Z"
     },
     {
       "repo": "gitlab.com/fbigal/gta",
@@ -9358,13 +9344,6 @@
       "auto": true,
       "seenAt": "2026-12-01",
       "pushedAt": "2026-12-01T03:20:35Z"
-    },
-    {
-      "repo": "wsapple/gta6-pc-port-tracker",
-      "reason": "thin (substance 15)",
-      "auto": true,
-      "seenAt": "2026-12-01",
-      "pushedAt": "2026-12-01T06:45:32Z"
     },
     {
       "repo": "ob7/gta6-pc-launcher",
@@ -9914,13 +9893,6 @@
       "pushedAt": "2026-12-01T13:13:55Z"
     },
     {
-      "repo": "lennix1337/butucas-build",
-      "reason": "off-topic (not about GTA VI or Xbox Series)",
-      "auto": true,
-      "seenAt": "2026-12-01",
-      "pushedAt": "2026-12-01T20:10:24Z"
-    },
-    {
       "repo": "IHLAMUR123/gta-vi-niko",
       "reason": "thin (substance 31)",
       "auto": true,
@@ -9950,13 +9922,6 @@
       "auto": true,
       "seenAt": "2026-12-01",
       "pushedAt": "2026-11-26T21:53:00Z"
-    },
-    {
-      "repo": "jdhka-dev/gta6-mandy-port",
-      "reason": "thin (substance 22)",
-      "auto": true,
-      "seenAt": "2026-12-01",
-      "pushedAt": "2026-12-01T22:11:00Z"
     },
     {
       "repo": "eikkapine/jaxe",
@@ -11288,411 +11253,488 @@
       "pushedAt": "2026-12-07T18:29:12.416Z"
     },
     {
+      "repo": "vsajjadx/VI",
+      "reason": "off-topic (not about GTA VI or Xbox Series)",
+      "auto": true,
+      "seenAt": "2026-12-08",
+      "pushedAt": "2026-12-07T23:24:47Z"
+    },
+    {
+      "repo": "JrCGO/ConvertSaveXboxSeriesS",
+      "reason": "thin (substance 19)",
+      "auto": true,
+      "seenAt": "2026-12-08",
+      "pushedAt": "2026-12-08T01:31:37Z"
+    },
+    {
+      "repo": "FlamingoGamesLTD/FlamingoEngine",
+      "reason": "no real README",
+      "auto": true,
+      "seenAt": "2026-12-08",
+      "pushedAt": "2026-12-08T00:25:27Z"
+    },
+    {
+      "repo": "FlamingoGamesLTD/FlamingoGamesLauncher",
+      "reason": "no real README",
+      "auto": true,
+      "seenAt": "2026-12-08",
+      "pushedAt": "2026-12-08T00:23:34Z"
+    },
+    {
+      "repo": "MiguelPhonker20121243/new-iPhone-gta6-port-shoeshop",
+      "reason": "no real README",
+      "auto": true,
+      "seenAt": "2026-12-08",
+      "pushedAt": "2026-12-07T23:35:43Z"
+    },
+    {
+      "repo": "hubby121/portwatch-vi",
+      "reason": "thin (substance 32)",
+      "auto": true,
+      "seenAt": "2026-12-08",
+      "pushedAt": "2026-12-07T13:14:25Z"
+    },
+    {
+      "repo": "wsapple/gta6-pc-port-tracker",
+      "reason": "thin (substance 16)",
+      "auto": true,
+      "seenAt": "2026-12-08",
+      "pushedAt": "2026-12-03T00:55:10Z"
+    },
+    {
+      "repo": "jdhka-dev/gta6-mandy-port",
+      "reason": "thin (substance 28)",
+      "auto": true,
+      "seenAt": "2026-12-08",
+      "pushedAt": "2026-12-02T20:49:37Z"
+    },
+    {
+      "repo": "funkyraptorzz/funk-larp",
+      "reason": "off-topic (not about GTA VI or Xbox Series)",
+      "auto": true,
+      "seenAt": "2026-12-08",
+      "pushedAt": "2026-12-07T21:43:38Z"
+    },
+    {
+      "repo": "Rosalie241/RMG",
+      "reason": "off-topic (not about GTA VI or Xbox Series)",
+      "auto": true,
+      "seenAt": "2026-12-08",
+      "pushedAt": "2026-12-03T12:45:17Z"
+    },
+    {
+      "repo": "hackerslash/isoplay",
+      "reason": "off-topic (not about GTA VI or Xbox Series)",
+      "auto": true,
+      "seenAt": "2026-12-08",
+      "pushedAt": "2026-12-07T18:39:43Z"
+    },
+    {
       "repo": "DinosaurPlanetRecomp/dino-recomp",
       "reason": "off-topic (not about GTA VI or Xbox Series)",
       "auto": true,
-      "seenAt": "2026-12-07",
+      "seenAt": "2026-12-08",
       "pushedAt": "2026-12-06T23:10:27Z"
     }
   ],
   "changes": [
     {
-      "date": "2026-12-07",
+      "date": "2026-12-08",
+      "kind": "new",
+      "text": "Scout spotted ge9x0/gta6-linux (possible effort, substance 45)."
+    },
+    {
+      "date": "2026-12-08",
+      "kind": "new",
+      "text": "Scout spotted Vaximous/Victory-Blueyes (possible effort, substance 53)."
+    },
+    {
+      "date": "2026-12-08",
       "kind": "new",
       "text": "Scout spotted mavis140/mavis-9070xt (possible effort, substance 56)."
     },
     {
-      "date": "2026-12-07",
+      "date": "2026-12-08",
       "kind": "new",
       "text": "Scout spotted NotHGM/save-garage (possible effort, substance 39)."
     },
     {
-      "date": "2026-12-07",
+      "date": "2026-12-08",
       "kind": "new",
       "text": "Scout spotted alexec0de/GTA6OptimizationPort (possible effort, substance 38)."
     },
     {
-      "date": "2026-12-07",
+      "date": "2026-12-08",
       "kind": "new",
       "text": "Scout spotted modpapi/scripthook-vi (possible effort, substance 84)."
     },
     {
-      "date": "2026-12-07",
+      "date": "2026-12-08",
       "kind": "new",
       "text": "Scout spotted aashiqkhan9568-ctrl/project-leonida-gta-vi-port (possible effort, substance 67)."
     },
     {
-      "date": "2026-12-07",
+      "date": "2026-12-08",
       "kind": "new",
       "text": "Scout spotted mthblnnn/KovaGTA6 (possible effort, substance 75)."
     },
     {
-      "date": "2026-12-07",
+      "date": "2026-12-08",
       "kind": "new",
       "text": "Scout spotted cbw2580147369-commits/victory-arc-b580 (possible effort, substance 56)."
     },
     {
-      "date": "2026-12-07",
+      "date": "2026-12-08",
       "kind": "new",
       "text": "Scout spotted dankxylese/LeoTux (possible effort, substance 70)."
     },
     {
-      "date": "2026-12-07",
+      "date": "2026-12-08",
       "kind": "new",
       "text": "Scout spotted Rohitghosh14/gta6-review-sentiment (tool, substance 47)."
     },
     {
-      "date": "2026-12-07",
+      "date": "2026-12-08",
       "kind": "new",
       "text": "Scout spotted khangFG/victory-vega (possible effort, substance 77)."
     },
     {
-      "date": "2026-12-07",
+      "date": "2026-12-08",
       "kind": "new",
       "text": "Scout spotted Lesloo/longroad (tool, substance 62)."
     },
     {
-      "date": "2026-12-07",
+      "date": "2026-12-08",
       "kind": "new",
       "text": "Scout spotted MiguelSilva34/fatality (possible effort, substance 73)."
     },
     {
-      "date": "2026-12-07",
+      "date": "2026-12-08",
       "kind": "new",
       "text": "Scout spotted TeoAra/ArcLab (possible effort, substance 72)."
     },
     {
-      "date": "2026-12-07",
+      "date": "2026-12-08",
       "kind": "new",
       "text": "Scout spotted ExCorvus/whibwhi-own (possible effort, substance 63)."
     },
     {
-      "date": "2026-12-07",
+      "date": "2026-12-08",
       "kind": "new",
       "text": "Scout spotted kaazyxx/projet-yasmani (possible effort, substance 71)."
     },
     {
-      "date": "2026-12-07",
+      "date": "2026-12-08",
       "kind": "new",
       "text": "Scout spotted So-AFK-So/AFK-VI (possible effort, substance 67)."
     },
     {
-      "date": "2026-12-07",
+      "date": "2026-12-08",
       "kind": "new",
       "text": "Scout spotted Aseoriy/Grand-Theft-Ase-VI (possible effort, substance 68)."
     },
     {
-      "date": "2026-12-07",
-      "kind": "new",
-      "text": "Scout spotted vagaiscoding/Leonida-Continued (possible effort, substance 83)."
-    },
-    {
-      "date": "2026-12-07",
-      "kind": "new",
-      "text": "Scout spotted redoex/ZeroTay (possible effort, substance 73)."
-    },
-    {
-      "date": "2026-12-07",
-      "kind": "new",
-      "text": "Scout spotted lukinhasnojento/gta6-port-knowledge (possible effort, substance 61)."
-    },
-    {
-      "date": "2026-12-07",
+      "date": "2026-12-08",
       "kind": "new",
       "text": "Scout spotted AntiDajjal/m0-mod-menu (possible effort, substance 77)."
     },
     {
-      "date": "2026-12-07",
+      "date": "2026-12-08",
+      "kind": "new",
+      "text": "Scout spotted lukinhasnojento/gta6-port-knowledge (possible effort, substance 61)."
+    },
+    {
+      "date": "2026-12-08",
       "kind": "new",
       "text": "Scout spotted imyatesy-cmd/gta6-pc-tracker (possible effort, substance 36)."
     },
     {
-      "date": "2026-12-07",
+      "date": "2026-12-08",
       "kind": "new",
       "text": "Scout spotted anonymousm3/HappyNvidia (possible effort, substance 43)."
     },
     {
-      "date": "2026-12-07",
+      "date": "2026-12-08",
       "kind": "new",
       "text": "Scout spotted ReZOnGithub/VIctory-lap (possible effort, substance 91)."
     },
     {
-      "date": "2026-12-07",
+      "date": "2026-12-08",
       "kind": "new",
       "text": "Scout spotted thementorswtor/PROJECT_ALPHA (possible effort, substance 77)."
     },
     {
-      "date": "2026-12-07",
+      "date": "2026-12-08",
       "kind": "new",
       "text": "Scout spotted 0xjohnnydev/macbox-gdk (possible effort, substance 90)."
     },
     {
-      "date": "2026-12-07",
+      "date": "2026-12-08",
       "kind": "new",
       "text": "Scout spotted JaumeMarRib/foxhound-Kestrel (possible effort, substance 65)."
     },
     {
-      "date": "2026-12-07",
+      "date": "2026-12-08",
       "kind": "new",
       "text": "Scout spotted mehrsamhorizon/IranianLauncher (possible effort, substance 46)."
     },
     {
-      "date": "2026-12-07",
+      "date": "2026-12-08",
       "kind": "new",
-      "text": "Scout spotted caiocpl/victory-low-end (possible effort, substance 79)."
+      "text": "Scout spotted caiocpl/victory-low-end (possible effort, substance 78)."
     },
     {
-      "date": "2026-12-07",
+      "date": "2026-12-08",
       "kind": "new",
       "text": "Scout spotted qevyx16/GTA-6-Port-Xbox-Series-S-to-PC (possible effort, substance 37)."
     },
     {
-      "date": "2026-12-07",
+      "date": "2026-12-08",
       "kind": "new",
       "text": "Scout spotted HXCK3D-off/xbox-gdk-android (possible effort, substance 75)."
     },
     {
-      "date": "2026-12-07",
+      "date": "2026-12-08",
       "kind": "new",
       "text": "Scout spotted all3n1k/VIctory-RTX3090 (possible effort, substance 68)."
     },
     {
-      "date": "2026-12-07",
+      "date": "2026-12-08",
       "kind": "new",
       "text": "Scout spotted SebSilent/vilkan (possible effort, substance 83)."
     },
     {
-      "date": "2026-12-07",
+      "date": "2026-12-08",
       "kind": "new",
       "text": "Scout spotted PlayGreg6Web/playGreg6web (possible effort, substance 77)."
     },
     {
-      "date": "2026-12-07",
-      "kind": "new",
-      "text": "Scout spotted Minelliam-dev/Ybox (possible effort, substance 54)."
-    },
-    {
-      "date": "2026-12-07",
-      "kind": "new",
-      "text": "Scout spotted jowascoolngl/Scarlett_master_exe-MandyPort-PR- (possible effort, substance 72)."
-    },
-    {
-      "date": "2026-12-07",
+      "date": "2026-12-08",
       "kind": "new",
       "text": "Scout spotted ajcorrea/Project-Radhan (possible effort, substance 80)."
     },
     {
-      "date": "2026-12-07",
+      "date": "2026-12-08",
+      "kind": "new",
+      "text": "Scout spotted Minelliam-dev/Ybox (possible effort, substance 54)."
+    },
+    {
+      "date": "2026-12-08",
+      "kind": "new",
+      "text": "Scout spotted jowascoolngl/Scarlett_master_exe-MandyPort-PR- (possible effort, substance 72)."
+    },
+    {
+      "date": "2026-12-08",
       "kind": "new",
       "text": "Scout spotted Danxney/mandy-android-port (possible effort, substance 83)."
     },
     {
-      "date": "2026-12-07",
+      "date": "2026-12-08",
       "kind": "new",
       "text": "Scout spotted viper-community/viper (possible effort, substance 64)."
     },
     {
-      "date": "2026-12-07",
+      "date": "2026-12-08",
       "kind": "new",
       "text": "Scout spotted ivnls/IntegratedArc (possible effort, substance 87)."
     },
     {
-      "date": "2026-12-07",
+      "date": "2026-12-08",
       "kind": "new",
       "text": "Scout spotted bibaabooo/gulfstream (possible effort, substance 70)."
     },
     {
-      "date": "2026-12-07",
+      "date": "2026-12-08",
       "kind": "new",
-      "text": "Scout spotted parkzinc/chemikl-project-launcher (possible effort, substance 39)."
+      "text": "Scout spotted parkzinc/chemikl-project-launcher (possible effort, substance 37)."
     },
     {
-      "date": "2026-12-07",
+      "date": "2026-12-08",
       "kind": "new",
       "text": "Scout spotted MRSEEO/VIctory-Intel-Arc (possible effort, substance 85)."
     },
     {
-      "date": "2026-12-07",
+      "date": "2026-12-08",
       "kind": "new",
       "text": "Scout spotted elaboratecl/VIctory-AMD-4K (possible effort, substance 83)."
     },
     {
-      "date": "2026-12-07",
+      "date": "2026-12-08",
       "kind": "new",
       "text": "Scout spotted hanpa111/leonida-meshcompute (possible effort, substance 72)."
     },
     {
-      "date": "2026-12-07",
+      "date": "2026-12-08",
       "kind": "new",
       "text": "Scout spotted ProjectAmbrosia/AmbrosiaVI (possible effort, substance 83)."
     },
     {
-      "date": "2026-12-07",
+      "date": "2026-12-08",
       "kind": "new",
       "text": "Scout spotted Archivist-Atlas/gta-vi-astral (possible effort, substance 91)."
     },
     {
-      "date": "2026-12-07",
+      "date": "2026-12-08",
       "kind": "new",
       "text": "Scout spotted DamiMV3/Project-Nyxaris (possible effort, substance 73)."
     },
     {
-      "date": "2026-12-07",
+      "date": "2026-12-08",
       "kind": "new",
       "text": "Scout spotted whyujjwal/macbox-gdk (possible effort, substance 90)."
     },
     {
-      "date": "2026-12-07",
+      "date": "2026-12-08",
       "kind": "new",
       "text": "Scout spotted ajufeng/mandy-copy (possible effort, substance 83)."
     },
     {
-      "date": "2026-12-07",
+      "date": "2026-12-08",
       "kind": "new",
       "text": "Scout spotted Utkar5hM/iron-biscuit (possible effort, substance 90)."
     },
     {
-      "date": "2026-12-07",
+      "date": "2026-12-08",
       "kind": "new",
       "text": "Scout spotted MacAttack1/Lockhart-Nvidia (possible effort, substance 79)."
     },
     {
-      "date": "2026-12-07",
+      "date": "2026-12-08",
       "kind": "new",
       "text": "Scout spotted Guizimda12/test1 (possible effort, substance 84)."
     },
     {
-      "date": "2026-12-07",
+      "date": "2026-12-08",
       "kind": "new",
       "text": "Scout spotted Sc4rosAlt/HalyardPublic (possible effort, substance 81)."
     },
     {
-      "date": "2026-12-07",
+      "date": "2026-12-08",
+      "kind": "new",
+      "text": "Scout spotted vagaiscoding/Leonida-Continued (possible effort, substance 83)."
+    },
+    {
+      "date": "2026-12-08",
       "kind": "new",
       "text": "Scout spotted niansi12580/kestrel-next (possible effort, substance 90)."
     },
     {
-      "date": "2026-12-07",
+      "date": "2026-12-08",
       "kind": "new",
       "text": "Scout spotted maxritter/palmera (possible effort, substance 84)."
     },
     {
-      "date": "2026-12-07",
+      "date": "2026-12-08",
       "kind": "new",
       "text": "Scout spotted isaac-btw/AmericasLauncher-linux (possible effort, substance 82)."
     },
     {
-      "date": "2026-12-07",
+      "date": "2026-12-08",
       "kind": "new",
       "text": "Scout spotted VictoryX-dev/ProjectZero (possible effort, substance 90)."
     },
     {
-      "date": "2026-12-07",
+      "date": "2026-12-08",
       "kind": "new",
       "text": "Scout spotted blockgameentity/Bloody (possible effort, substance 83)."
     },
     {
-      "date": "2026-12-07",
+      "date": "2026-12-08",
       "kind": "new",
       "text": "Scout spotted Take-Tw0/T2 (possible effort, substance 48)."
     },
     {
-      "date": "2026-12-07",
+      "date": "2026-12-08",
       "kind": "new",
       "text": "Scout spotted VIctory-MA-build/VIctory-MA (possible effort, substance 66)."
     },
     {
-      "date": "2026-12-07",
+      "date": "2026-12-08",
       "kind": "new",
       "text": "Scout spotted dhannyell/chomp (tool, substance 72)."
     },
     {
-      "date": "2026-12-07",
+      "date": "2026-12-08",
       "kind": "new",
       "text": "Scout spotted Tommy0412/forge9_gui (tool, substance 43)."
     },
     {
-      "date": "2026-12-07",
+      "date": "2026-12-08",
       "kind": "new",
       "text": "Scout spotted cyberpulse2077/OpenSix (tool, substance 64)."
     },
     {
-      "date": "2026-12-07",
+      "date": "2026-12-08",
       "kind": "new",
       "text": "Scout spotted 0x000NULL/vicerpf (possible effort, substance 78)."
     },
     {
-      "date": "2026-12-07",
+      "date": "2026-12-08",
       "kind": "new",
       "text": "Scout spotted ToufikBenJaa/ViceKit (possible effort, substance 40)."
     },
     {
-      "date": "2026-12-07",
+      "date": "2026-12-08",
       "kind": "new",
       "text": "Scout spotted Mashrien/game-archive-stream (possible effort, substance 50)."
     },
     {
-      "date": "2026-12-07",
+      "date": "2026-12-08",
       "kind": "new",
       "text": "Scout spotted Wjesuah28/rpf9-forge (possible effort, substance 37)."
     },
     {
-      "date": "2026-12-07",
+      "date": "2026-12-08",
       "kind": "new",
       "text": "Scout spotted SentinelInteractive/SentinelVI (tool, substance 35)."
     },
     {
-      "date": "2026-12-07",
+      "date": "2026-12-08",
       "kind": "new",
       "text": "Scout spotted rpfexplorer/ViceViewerVI (possible effort, substance 41)."
     },
     {
-      "date": "2026-12-07",
+      "date": "2026-12-08",
       "kind": "new",
       "text": "Scout spotted b1tninja/gta6 (tool, substance 37)."
     },
     {
-      "date": "2026-12-07",
-      "kind": "new",
-      "text": "Scout spotted letilav0/VISE (possible effort, substance 77)."
-    },
-    {
-      "date": "2026-12-07",
+      "date": "2026-12-08",
       "kind": "new",
       "text": "Scout spotted Slaktarn700/SlaktarnVI (possible effort, substance 65)."
     },
     {
-      "date": "2026-12-07",
+      "date": "2026-12-08",
       "kind": "new",
       "text": "Scout spotted gitlab.com/Ahmet-Dedeler/GTA6-Asset-Info (substance 44)."
     },
     {
-      "date": "2026-12-07",
+      "date": "2026-12-08",
       "kind": "new",
       "text": "Scout spotted gitlab.com/Ahmet-Dedeler/awesome-gta6-reverse-engineering (substance 52)."
     },
     {
-      "date": "2026-12-07",
+      "date": "2026-12-08",
       "kind": "new",
       "text": "Scout spotted gitlab.com/Xbygone/victory-bygone (substance 53)."
     },
     {
-      "date": "2026-12-07",
+      "date": "2026-12-08",
       "kind": "new",
       "text": "Scout spotted gitlab.com/Xbygone/victory-bygone-deletion_scheduled-89606450 (substance 44)."
     },
     {
-      "date": "2026-12-07",
+      "date": "2026-12-08",
       "kind": "new",
       "text": "Scout spotted gitlab.com/Ahmet-Dedeler/OpenScarlett (substance 39)."
     },
     {
-      "date": "2026-12-07",
+      "date": "2026-12-08",
       "kind": "new",
       "text": "Scout spotted gitlab.com/Ahmet-Dedeler/SixNG (substance 52)."
     },
     {
-      "date": "2026-12-07",
+      "date": "2026-12-08",
       "kind": "new",
       "text": "Scout spotted gitlab.com/Ahmet-Dedeler/Percy6Stars (substance 44)."
     }
@@ -11833,6 +11875,14 @@
       "top3": 89.3,
       "furthest": "playable",
       "tracked": 45
+    },
+    {
+      "date": "2026-12-08",
+      "leader": 91.3,
+      "leaderId": "belobug",
+      "top3": 89.3,
+      "furthest": "playable",
+      "tracked": 45
     }
   ],
   "scout": {
@@ -11874,9 +11924,9 @@
       "xbox series emulator"
     ],
     "x": "(\"gta 6\" OR \"gta vi\" OR gta6) (recomp OR emulator OR \"pc port\" OR scarlett) github.com -is:retweet",
-    "lastRun": "2026-12-07T22:17:41.963Z",
-    "lastSummary": "17 refreshed, 0 READMEs changed, 154 new candidates, 0 flagged.",
-    "lastDmcaCheck": "2026-12-07T22:17:41.963Z",
+    "lastRun": "2026-12-08T01:32:10.336Z",
+    "lastSummary": "17 refreshed, 0 READMEs changed, 155 new candidates, 0 flagged.",
+    "lastDmcaCheck": "2026-12-08T01:32:10.336Z",
     "lastEditorRun": "2026-11-26T09:13:40.493Z"
   },
   "headlines": [
@@ -11899,6 +11949,13 @@
       "outlet": "Demokratis.co.id",
       "link": "https://news.google.com/rss/articles/CBMiYkFVX3lxTFBiY0U2aUF6YVVaeUZzNzFQaHBMdXdDaG51elRKVnREQThOM25zdGNtOFBJQTlhcktXd0MwSXZyUkpaWUtWQ2dPcTFWVWUwRFdkSFN2SHhyQnN0eVBkbGM1OWh3?oc=5",
       "date": "2026-12-07T16:56:49.000Z",
+      "via": "Google News"
+    },
+    {
+      "title": "GTA 6 PC Port runs at 17 FPS on Lenovo Legion Go S",
+      "outlet": "El-Balad.com",
+      "link": "https://news.google.com/rss/articles/CBMiSEFVX3lxTE1lMXVGQWlsMGZFT2FVb21NQU1lNU1iVjJvaENzbjZKc0xHQkItMjVuNHV0T080UU1wQklkblBXOWlDSEJrNlNNQg?oc=5",
+      "date": "2026-12-07T16:43:54.000Z",
       "via": "Google News"
     },
     {
@@ -12081,13 +12138,6 @@
       "outlet": "LevelUp",
       "link": "https://news.google.com/rss/articles/CBMitgFBVV95cUxOZ1dGUGZ4M24wdzFHWldWUzI5WFhCNXdydTJyTlFxbTBfWnU0LUltdmRaUTU3ZG1aT24taXBITjlpRTJXM2N4QUVLMHMzVVBITEJMV2dsa0ZtZ1ZHc1dDQUhhWGlZZHFDUURRNFNKa0Rkd2c2ajk0MzB0T3JWZV9PZk5lX0cteF8tUWZMQ0FsZ1hjb2dZVlJzWi16WklxcUhUeUZCZDRLRERJbmZ2a0UzWjBUTkpsQQ?oc=5",
       "date": "2026-12-06T17:05:00.000Z",
-      "via": "Google News"
-    },
-    {
-      "title": "New GTA 6 Build Finally Makes Recomp Playable For Mid-Range PCs",
-      "outlet": "Tech4Gamers",
-      "link": "https://news.google.com/rss/articles/CBMif0FVX3lxTE9kaktCVkIwN3NaY254Yy0xNlZRemZTakZ5Z1hsUXQyMG43cmZZQWh0UEtaNXVwcUhQemV4R1RMYVo5Skh4bWhnVEpITW11VEtFMzQ2Qmh2U1ZUc0tBd21aa0ZGcWlQWFp0NFB2dnhDdGktcVpxbU9DZElnYWtfM0U?oc=5",
-      "date": "2026-12-06T16:27:17.000Z",
       "via": "Google News"
     }
   ],
