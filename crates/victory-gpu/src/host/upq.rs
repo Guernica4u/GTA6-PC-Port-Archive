@@ -165,6 +165,19 @@ pub(super) static STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 /// Our buffers' bytes alive now (for the line).
 static HELD: AtomicU64 = AtomicU64::new(0);
 
+/// The copy queue's fence value signalled behind every copy sent to it so far
+/// (0: none): what a tile mapping goes behind ([`behind_copies`]). Read without
+/// the queue's lock: a mapping asks on every call.
+static SENT: AtomicU64 = AtomicU64::new(0);
+
+/// The value of the copy queue's fence each host queue was last told to wait
+/// for ([`behind_copies`]), by host queue ([`crate::queues`]).
+static BEHIND: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Tile mappings of the graphics queue that went behind the copy queue's
+/// copies, since the start.
+static WAITS: AtomicU64 = AtomicU64::new(0);
+
 fn make_queue(device: &ID3D12Device) -> Option<Queue> {
     // SAFETY: plain object creation.
     let made = unsafe {
@@ -308,6 +321,9 @@ pub(super) unsafe fn send_with_wait(
             q.queue.ExecuteCommandLists(&[Some(windows::core::Interface::cast(&slot.list)?)]);
             q.sent += 1;
             q.queue.Signal(&q.fence, q.sent)?;
+            // (Before the lock goes: a tile mapping that reads past the
+            // previous value finds the signal on its way.)
+            SENT.store(q.sent, std::sync::atomic::Ordering::Release);
             Ok(())
         })()
     };
@@ -349,6 +365,70 @@ pub(super) fn give_back(mut slot: Slot) {
     if let Some(Some(q)) = guard.as_mut() {
         q.free.push(slot);
     }
+}
+
+/// Whether the copy queue's fence at `sent` is past what host queue `queue`
+/// was last told to wait for (`waited`): copies were sent that a tile mapping
+/// has not gone behind yet (`behind_copies`).
+fn pending(sent: u64, waited: u64) -> Option<u64> {
+    (sent > waited).then_some(sent)
+}
+
+/// Host queue `queue` runs nothing sent to it from here on before the copy
+/// queue has run every copy sent to it so far: a GPU-side
+/// `ID3D12CommandQueue::Wait` on the copy queue's fence, at a value whose
+/// signal is on that queue ([`send_with_wait`] signals after every list it
+/// sends).
+///
+/// Called before the graphics queue changes the tile mappings of a resource
+/// the copy queue's submissions wrote (`crate::tiles`, `give_locked`): D3D12's
+/// debug layer calls a mapping of a resource while another queue has writes to
+/// it in the air a race (message 1047), and larp-amd `amd-4.6.1` `be97eb58`
+/// (issue 698) saw 41 of those reports before a page-fault device loss on an
+/// RX 9070 XT. larp's sparse mapping makes the graphics queue go behind the
+/// copies sent so far before it maps a piece's buffer; this is the same wait,
+/// kept by the only copy queue of this tree whose copies the CPU does not wait
+/// for itself. False when there is nothing to wait for: no copy queue, nothing
+/// sent past the queue's last wait (an untouched resource), or the fence is
+/// already there.
+pub(super) fn behind_copies(host: &super::Host, queue: usize) -> bool {
+    let Some(value) = pending(SENT.load(std::sync::atomic::Ordering::Acquire), BEHIND[queue].load(Relaxed)) else {
+        return false;
+    };
+    // The fence of the queue the value's signal is on (the lock is the sender's:
+    // the value read above is signalled on it).
+    let Some(fence) = (|| {
+        let guard = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        guard.as_ref()?.as_ref().map(|q| q.fence.clone())
+    })() else {
+        return false;
+    };
+    // One wait for a value, however many mappings ask: the second finds it
+    // taken (and a mapping with nothing sent since waits for nothing).
+    let Some(value) = pending(value, BEHIND[queue].swap(value, Relaxed)) else {
+        return false;
+    };
+    // SAFETY: a plain query of a live fence.
+    if unsafe { fence.GetCompletedValue() } >= value {
+        return false;
+    }
+    // SAFETY: our queue and the copy queue's fence, at a value whose signal is
+    // on that queue (or reached).
+    if let Err(e) = unsafe { host.queue_of(queue).Wait(&fence, value) } {
+        tracing::warn!(
+            error = %e,
+            queue,
+            "a host queue could not be told to wait for the copy queue: the tile mapping goes ahead"
+        );
+        return false;
+    }
+    if WAITS.fetch_add(1, Relaxed) == 0 {
+        tracing::info!(
+            value,
+            "tile mappings go behind the copy queue's writes (larp-amd amd-4.6.1 be97eb58; VICTORY_TILES_AFTER_COPIES=0 leaves it out)"
+        );
+    }
+    true
 }
 
 /// Lets go of idle slots' buffers nothing sent through for a while, past 32
@@ -393,6 +473,25 @@ mod tests {
     use super::*;
 
     const MB: u64 = 1 << 20;
+
+    /// larp-amd `amd-4.6.1` `be97eb58` (issue 698): a tile mapping of the
+    /// graphics queue goes behind the copies sent to the copy queue before it.
+    /// A resource no copy-queue submission wrote has nothing to wait for; the
+    /// mapping takes the wait, so a second mapping with nothing sent since
+    /// waits for nothing.
+    #[test]
+    fn a_tile_mapping_waits_for_the_copies_sent_before_it() {
+        // Untouched: no copy queue, or nothing sent since the queue last waited.
+        assert_eq!(pending(0, 0), None);
+        assert_eq!(pending(3, 3), None);
+        // Copy-written: copies sent past what the queue went behind.
+        assert_eq!(pending(4, 0), Some(4));
+        assert_eq!(pending(4, 3), Some(4));
+        // The wait is taken by the mapping: the next one does not wait again.
+        assert_eq!(pending(4, 4), None);
+        // New copies since: the next mapping goes behind those.
+        assert_eq!(pending(7, 4), Some(7));
+    }
 
     #[test]
     fn sizes_are_powers_of_two_then_steps() {

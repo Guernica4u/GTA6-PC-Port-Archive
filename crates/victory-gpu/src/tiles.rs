@@ -114,6 +114,28 @@ pub(crate) fn all() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_LEVELS_ALL").is_some_and(|v| v == "1"))
 }
 
+/// Whether the graphics queue goes behind the copy queue's writes before it
+/// maps tiles (`VICTORY_TILES_AFTER_COPIES=0` leaves it out; on by default),
+/// as larp-amd `amd-4.6.1` `be97eb58` has it: larp's sparse mapping maps
+/// chunks of streamed geometry buffers that its copy queue writes, and a
+/// mapping of a resource while another queue has writes to it in the air is
+/// the race D3D12's debug layer reports (message 1047) — 41 of those came
+/// before a page-fault device loss on an RX 9070 XT in issue 698. Here the
+/// resources whose tiles are mapped are the host copies made level by level,
+/// and the copy queue is the up queue (`crate::host::upq`; the other copy
+/// queues of the tree wait on the CPU for their copies).
+fn tiles_after_copies() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_TILES_AFTER_COPIES").is_none_or(|v| v != "0");
+        tracing::info!(
+            on,
+            "tile mappings go behind the copy queue's writes before them (larp-amd amd-4.6.1 be97eb58; VICTORY_TILES_AFTER_COPIES=0 leaves it out)"
+        );
+        on
+    })
+}
+
 /// The floor for an explicit `VICTORY_LEVELS_MIN_KB` (at least 64 KiB), or
 /// else: 256 KiB on a card of 9 GiB or less, a megabyte above that.
 fn parse_floor_for(value: Option<&str>, vram_budget: Option<u64>) -> u64 {
@@ -559,6 +581,20 @@ impl Tiled {
         }
         if self.packed > 0 && !given.packed && (first_packed..self.levels).any(now) {
             wanted.push((first_packed, self.packed, None));
+        }
+        // A copy queue of ours may write memory whose tiles the graphics queue
+        // then changes: larp-amd `amd-4.6.1` `be97eb58` (issue 698) has the
+        // debug layer report a mapping while another queue has writes to the
+        // resource in the air (message 1047), 41 of them before a page-fault
+        // device loss on an RX 9070 XT. Before the first mapping of this call
+        // the graphics queue goes behind every copy sent to the copy queue so
+        // far, so none of them is in the air while the tiles change
+        // (`VICTORY_TILES_AFTER_COPIES=0` leaves it out).
+        if !wanted.is_empty()
+            && tiles_after_copies()
+            && let Some(host) = host()
+        {
+            host.tiles_behind_copies();
         }
         for (subresource, tiles, level) in wanted {
             let Some((heap, index, runs)) = take(device, tiles) else {

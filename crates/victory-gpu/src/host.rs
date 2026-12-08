@@ -7432,6 +7432,21 @@ impl Host {
         true
     }
 
+    /// Before a submission of ours changes the tile mappings of a resource the
+    /// copy queue's submissions wrote: the graphics queue goes behind every
+    /// copy sent to the copy queue so far ([`upq::behind_copies`]), so no
+    /// tiles change while a copy's write to the same memory is in the air.
+    /// Ported from larp-amd `amd-4.6.1` `be97eb58` (issue 698: D3D12's debug
+    /// layer calls that a race, message 1047, and 41 of them came before a
+    /// page-fault device loss on an RX 9070 XT); larp's sparse mapping has the
+    /// graphics queue go behind the copies before it maps a streamed piece's
+    /// buffer, and `LARP_TILES_AFTER_COPIES=0` leaves it out. Whether the
+    /// queue was ordered (false when there is no copy queue or nothing was
+    /// sent past the queue's last wait; one atomic read then).
+    pub(crate) fn tiles_behind_copies(&self) -> bool {
+        upq::behind_copies(self, crate::queues::GRAPHICS)
+    }
+
     /// Notes a submission about to execute on host queue `queue`, counting
     /// whether the other queue has unwaited in-flight work (true GPU overlap).
     pub(super) fn note_queue_sent(&self, queue: usize) {
