@@ -42,8 +42,10 @@
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use crate::modules::gameinput::{A, KeyState, LEFT_SHOULDER, LEFT_STICK, PadState, RIGHT_SHOULDER};
-use victory_core::bindings::Action;
+use crate::modules::gameinput::{
+    A, B, KeyState, LEFT_SHOULDER, LEFT_STICK, PadState, RIGHT_SHOULDER,
+};
+use victory_core::bindings::{Action, Bindings};
 
 /// BLAKE3 of build 1.0.2.1's original executable: the same value the adjacent
 /// hooks and `run.rs`'s `SUPPORTED` accept.
@@ -63,6 +65,31 @@ const LOCAL_PLAYER: usize = 0x0ab5_6e38;
 const AUTO_CENTER_CALL_SITE: usize = 0x007c_5ee1;
 #[cfg(any(windows, test))]
 const AUTO_CENTER_UPDATE: usize = 0x00b6_9900;
+
+/// `camInterface` camera director globals (`0x145715680`, `0x144e747b0`,
+/// `0x1450ea1c0`):
+/// - `CAM_GAMEPLAY_DIRECTOR` (`0x099f_ece8`): `camGameplayDirector`
+///   (`0x3e9ed27f`)
+/// - `CAM_CINEMATIC_DIRECTOR` (`0x098c_1470`): `camCinematicDirector`
+///   (`0xd9b9a56e`)
+/// - `CAM_CINEMATIC_ALT_DIRECTOR` (`0x098c_1478`): secondary cinematic director
+///   (`0xfe7349f3`)
+/// - `CAM_DOMINANT_DIRECTOR` (`0x098c_14e8`):
+///   `camInterface::ms_DominantRenderedDirector`
+#[cfg(any(windows, test))]
+const CAM_GAMEPLAY_DIRECTOR: usize = 0x099f_ece8;
+#[cfg(any(windows, test))]
+const CAM_CINEMATIC_DIRECTOR: usize = 0x098c_1470;
+#[cfg(any(windows, test))]
+const CAM_CINEMATIC_ALT_DIRECTOR: usize = 0x098c_1478;
+#[cfg(any(windows, test))]
+const CAM_DOMINANT_DIRECTOR: usize = 0x098c_14e8;
+/// `camBaseDirector::m_RenderState` (`0=rendering, 1=in, 2=out, 3=not
+/// rendering`; `upstream 0x1401a1f1c`, `0x1420096c3`), and `m_Paused`.
+#[cfg(any(windows, test))]
+const CAM_DIR_RENDER_STATE_OFF: u64 = 0x258;
+#[cfg(any(windows, test))]
+const CAM_DIR_PAUSED_OFF: u64 = 0x25e;
 
 const ENTITY_TYPE_VEHICLE: u8 = 2;
 const ENTITY_TYPE_PED: u8 = 3;
@@ -469,6 +496,80 @@ pub fn seat() -> Seat {
 }
 
 // ---------------------------------------------------------------------------
+// The follow camera's cinematic / non-gameplay director.
+// ---------------------------------------------------------------------------
+
+/// Whether camera director `dir` is rendering, `dominant` being the title's
+/// dominant rendered director.
+///
+/// # Safety
+/// `dir` may be any value; the offsets are read only after the pointer check.
+#[cfg(any(windows, test))]
+unsafe fn director_rendering(dir: u64, dominant: u64) -> bool {
+    if !ptr_ok(dir) {
+        return false;
+    }
+    if dir == dominant {
+        return true;
+    }
+    // SAFETY: `dir` is a pointer-checked `camBaseDirector*` from `.data`;
+    // `+0x258` is `m_RenderState` (`< 3` = rendering / blending) and `+0x25e`
+    // is `m_Paused` (`0x1420096c3`).
+    unsafe {
+        let render_state = ((dir + CAM_DIR_RENDER_STATE_OFF) as *const u32).read_unaligned();
+        let paused = ((dir + CAM_DIR_PAUSED_OFF) as *const u8).read();
+        paused == 0 && render_state < 3
+    }
+}
+
+/// From the director globals: `(is a cinematic / non-gameplay camera
+/// rendering, which one)`.
+///
+/// # Safety
+/// `base` is the validated v1.0.2.1 image (or a test arena covering every
+/// director pointer slot).
+#[cfg(any(windows, test))]
+unsafe fn cinematic_camera_active_in(base: usize) -> (bool, &'static str) {
+    // SAFETY: caller guarantees the image (or arena) covers the `.data` slots.
+    unsafe {
+        let dominant = ((base + CAM_DOMINANT_DIRECTOR) as *const u64).read_unaligned();
+        let gameplay = ((base + CAM_GAMEPLAY_DIRECTOR) as *const u64).read_unaligned();
+        let cin_a = ((base + CAM_CINEMATIC_DIRECTOR) as *const u64).read_unaligned();
+        let cin_b = ((base + CAM_CINEMATIC_ALT_DIRECTOR) as *const u64).read_unaligned();
+        if director_rendering(cin_a, dominant) {
+            (true, "cinematic_1470")
+        } else if director_rendering(cin_b, dominant) {
+            (true, "cinematic_1478")
+        } else if ptr_ok(dominant) && ptr_ok(gameplay) && dominant != gameplay {
+            (true, "non_gameplay")
+        } else {
+            (false, "gameplay")
+        }
+    }
+}
+
+/// Whether the title's Cinematic Camera (or another non-gameplay camera
+/// director) is rendering: in a vehicle that is the Auto Drive / bodyshop
+/// camera, where the keyboard-driving overrides yield back to their ordinary
+/// bindings (#3247). Off in normal gameplay, on foot, or when nothing is
+/// readable.
+pub fn is_cinematic_camera_active() -> bool {
+    static LAST: AtomicBool = AtomicBool::new(false);
+    let base = BASE.load(Ordering::Acquire);
+    let (active, director) = if base == 0 || !in_play(base) {
+        (false, "inactive")
+    } else {
+        // SAFETY: `BASE` is set only for build 1.0.2.1; all director globals
+        // lie in `.data`.
+        unsafe { cinematic_camera_active_in(base) }
+    };
+    if LAST.swap(active, Ordering::Relaxed) != active {
+        tracing::debug!(cinematic = active, director, "vehicle controls: cinematic camera changed");
+    }
+    active
+}
+
+// ---------------------------------------------------------------------------
 // Keyboard driving: the stand-in pad at the wheel.
 // ---------------------------------------------------------------------------
 
@@ -482,10 +583,23 @@ pub fn seat() -> Seat {
 /// bindings (Sprint sprints, Crouch crouches) yield while they lean. With
 /// `VICTORY_KEYBOARD_DRIVING` unset this is one atomic load, and no title
 /// memory is read.
+///
+/// In a Cinematic / non-gameplay vehicle camera (Auto Drive, bodyshop upgrade
+/// menus) the lean and handbrake overrides yield back to their ordinary
+/// bindings, where they navigate the menu (#3247). Classic PC's Ctrl is also
+/// Back / Exit (Xbox `B`); while it leans at the wheel it keeps pressing `B`,
+/// so it still closes the phone and backs out of vehicle menus.
 pub(crate) fn seated(pad: PadState, keys: &[KeyState], mouse: PadState) -> PadState {
     if !keyboard_driving() || seat() != Seat::Driver {
         return pad;
     }
+    let cinematic = is_cinematic_camera_active();
+    seated_overrides(pad, keys, mouse, cinematic)
+}
+
+/// The overrides themselves (`seated`'s body, pure, so the precedence is
+/// tested without the title).
+fn seated_overrides(pad: PadState, keys: &[KeyState], mouse: PadState, cinematic: bool) -> PadState {
     let held = |vk: u8| keys.iter().any(|k| k.virtual_key == vk);
     let bindings = victory_core::bindings::current();
     let bound = |action| bindings.held(action, held);
@@ -496,28 +610,44 @@ pub(crate) fn seated(pad: PadState, keys: &[KeyState], mouse: PadState) -> PadSt
     let shift = bindings.held(Action::Sprint, |vk| vk != 0x0D && held(vk));
     let ctrl = bound(Action::Crouch);
     let mut pad = pad;
-    if shift {
-        pad.buttons &= !A; // sprint yields to lean
+    if !cinematic {
+        if shift {
+            pad.buttons &= !A; // sprint yields to lean
+        }
+        if ctrl {
+            pad.buttons &= !LEFT_STICK; // crouch / horn yields to lean
+            // Classic PC: Ctrl is also Back / Exit (Xbox B). Keep it pressing B
+            // while it leans, so it still closes the phone and backs out of
+            // vehicle menus at the wheel (#3247).
+            if crouch_is_ctrl(&bindings) {
+                pad.buttons |= B;
+            }
+        }
+        pad.left_y = f32::from(u8::from(shift)) - f32::from(u8::from(ctrl));
     }
-    if ctrl {
-        pad.buttons &= !LEFT_STICK; // crouch / horn yields to lean
+    // A Cinematic / non-gameplay vehicle camera: Shift / Ctrl gave their
+    // ordinary bindings back above, and W / S stay on the left stick as well
+    // as being added to the triggers.
+    let gas = f32::from(u8::from(bound(Action::Forward)));
+    let brake = f32::from(u8::from(bound(Action::Back)));
+    if cinematic {
+        pad.right_trigger = pad.right_trigger.max(gas);
+        pad.left_trigger = pad.left_trigger.max(brake);
+        return pad;
     }
-    pad.left_y = f32::from(u8::from(shift)) - f32::from(u8::from(ctrl));
-    let gas = bound(Action::Forward);
-    let brake = bound(Action::Back);
     // At the wheel the mouse buttons that shoot and aim are the shoulders, so
     // they do not stay on the triggers.
     let shoot = mouse.right_trigger > 0.5;
     let aim = mouse.left_trigger > 0.5;
     pad.right_trigger = if shoot {
-        f32::from(u8::from(gas))
+        gas
     } else {
-        pad.right_trigger.max(f32::from(u8::from(gas)))
+        pad.right_trigger.max(gas)
     };
     pad.left_trigger = if aim {
-        f32::from(u8::from(brake))
+        brake
     } else {
-        pad.left_trigger.max(f32::from(u8::from(brake)))
+        pad.left_trigger.max(brake)
     };
     if shoot {
         pad.buttons |= RIGHT_SHOULDER;
@@ -526,6 +656,15 @@ pub(crate) fn seated(pad: PadState, keys: &[KeyState], mouse: PadState) -> PadSt
         pad.buttons |= LEFT_SHOULDER;
     }
     pad
+}
+
+/// Whether the Crouch binding (the driving lean key) names Ctrl: under
+/// Classic PC that key is also Back / Exit (Xbox `B`).
+fn crouch_is_ctrl(bindings: &Bindings) -> bool {
+    bindings
+        .keys_for(Action::Crouch)
+        .iter()
+        .any(|&vk| matches!(vk, 0x11 | 0xA2 | 0xA3))
 }
 
 // ---------------------------------------------------------------------------
@@ -1149,5 +1288,143 @@ mod tests {
         assert_eq!(*AFTER.lock().unwrap(), [42]);
         // SAFETY: our allocation.
         unsafe { VirtualFree(page as *mut _, 0, MEM_RELEASE) };
+    }
+
+    fn key(vk: u8) -> KeyState {
+        KeyState {
+            virtual_key: vk,
+            ..KeyState::default()
+        }
+    }
+
+    #[test]
+    fn classic_ctrl_sends_b_while_driving_and_in_cinematic_vehicle_menus() {
+        // The built-in (Classic PC) bindings: Ctrl drives Crouch -> lean, and
+        // while it leans it keeps pressing Xbox B, so it still closes the
+        // phone and backs out of vehicle menus (#3247).
+        let pad = PadState {
+            buttons: LEFT_STICK | A,
+            left_y: 1.0,
+            ..PadState::default()
+        };
+        for vk in [0x11u8, 0xA2, 0xA3] {
+            let driving = seated_overrides(pad, &[key(vk)], PadState::default(), false);
+            assert_ne!(
+                driving.buttons & B,
+                0,
+                "Classic PC Ctrl (0x{vk:02X}) must still emit Xbox B while driving"
+            );
+            assert_eq!(driving.buttons & LEFT_STICK, 0, "crouch / horn yields to lean");
+            assert_eq!(driving.left_y, -1.0, "and Ctrl still leans back");
+        }
+        // Shift leans too, and is not Back / Exit: it never presses B.
+        let shift = seated_overrides(pad, &[key(0xA0)], PadState::default(), false);
+        assert_eq!(shift.buttons & B, 0, "Shift is not an Xbox B binding");
+        assert_eq!(shift.buttons & A, 0, "sprint yields to lean");
+        assert_eq!(shift.left_y, 1.0);
+    }
+
+    #[test]
+    fn a_cinematic_vehicle_camera_yields_the_lean_back_to_its_binding() {
+        // Auto Drive / bodyshop menu: Shift / Ctrl give their ordinary
+        // bindings back (Crouch -> LS here), W / S stay on the left stick and
+        // are added to the triggers, and the mouse stays on LT / RT.
+        let pad = PadState {
+            buttons: LEFT_STICK | A,
+            left_y: 0.25,
+            left_trigger: 0.5,
+            right_trigger: 0.5,
+            ..PadState::default()
+        };
+        let keys = [key(0xA2), key(0xA0), key(b'W'), key(b'S')];
+        let mouse = PadState {
+            left_trigger: 1.0,
+            right_trigger: 1.0,
+            ..PadState::default()
+        };
+        let cinematic = seated_overrides(pad, &keys, mouse, true);
+        assert_eq!(cinematic.buttons & B, 0, "no Back / Exit in a non-gameplay camera");
+        assert_eq!(
+            cinematic.buttons & (LEFT_STICK | A),
+            LEFT_STICK | A,
+            "the on-foot bindings return in the menu camera"
+        );
+        assert_eq!(cinematic.left_y, 0.25, "W / S keep the pad's own left_y for menu navigation");
+        assert_eq!(
+            cinematic.buttons & (LEFT_SHOULDER | RIGHT_SHOULDER),
+            0,
+            "the mouse stays on the triggers in the menu camera"
+        );
+        assert_eq!((cinematic.left_trigger, cinematic.right_trigger), (1.0, 1.0));
+    }
+
+    #[test]
+    fn the_cinematic_camera_is_the_dominant_director_or_a_non_gameplay_one() {
+        // A small arena covering every director global: `base` is offset so
+        // each fixed `.data` offset lands in the arena.
+        let span = CAM_GAMEPLAY_DIRECTOR - CAM_CINEMATIC_DIRECTOR;
+        let mut arena = vec![0u8; span + 16];
+        let base = arena.as_ptr() as usize - CAM_CINEMATIC_DIRECTOR;
+        let at = |off: usize| off - CAM_CINEMATIC_DIRECTOR;
+        let write_u64 = |arena: &mut Vec<u8>, off: usize, value: u64| {
+            let bytes = value.to_le_bytes();
+            // SAFETY: the arena covers `span`, so every director global is in
+            // it; the write is unaligned by construction.
+            unsafe {
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), arena.as_mut_ptr().add(at(off)), bytes.len());
+            }
+        };
+        let mut cin_a = vec![0u64; 0x60];
+        let mut cin_b = vec![0u64; 0x60];
+        let gameplay = vec![0u64; 0x60];
+        let other = vec![0u64; 0x60];
+        let dir_ptr = |dir: &Vec<u64>| dir.as_ptr() as u64;
+        let set_render_state = |dir: &mut Vec<u64>, value: u32| {
+            // SAFETY: `dir` holds 0x300 bytes, covering `+0x258`.
+            unsafe {
+                (dir.as_mut_ptr().cast::<u8>().add(CAM_DIR_RENDER_STATE_OFF as usize) as *mut u32)
+                    .write_unaligned(value);
+            }
+        };
+        let set_paused = |dir: &mut Vec<u64>, value: u8| {
+            // SAFETY: as above, `+0x25e` is inside the allocation.
+            unsafe { *dir.as_mut_ptr().cast::<u8>().add(CAM_DIR_PAUSED_OFF as usize) = value };
+        };
+        set_render_state(&mut cin_a, 3);
+        set_render_state(&mut cin_b, 3);
+        // SAFETY: the arena covers every director global read below.
+        unsafe {
+            assert_eq!(cinematic_camera_active_in(base), (false, "gameplay"));
+            write_u64(&mut arena, CAM_GAMEPLAY_DIRECTOR, dir_ptr(&gameplay));
+            write_u64(&mut arena, CAM_CINEMATIC_DIRECTOR, dir_ptr(&cin_a));
+            write_u64(&mut arena, CAM_CINEMATIC_ALT_DIRECTOR, dir_ptr(&cin_b));
+            write_u64(&mut arena, CAM_DOMINANT_DIRECTOR, dir_ptr(&gameplay));
+            assert_eq!(cinematic_camera_active_in(base), (false, "gameplay"));
+            // A cinematic director is the dominant rendered one.
+            write_u64(&mut arena, CAM_DOMINANT_DIRECTOR, dir_ptr(&cin_a));
+            assert_eq!(cinematic_camera_active_in(base), (true, "cinematic_1470"));
+            write_u64(&mut arena, CAM_DOMINANT_DIRECTOR, dir_ptr(&cin_b));
+            assert_eq!(cinematic_camera_active_in(base), (true, "cinematic_1478"));
+            // Not dominant, but rendering (and not paused).
+            write_u64(&mut arena, CAM_DOMINANT_DIRECTOR, dir_ptr(&gameplay));
+            set_render_state(&mut cin_b, 1);
+            assert_eq!(cinematic_camera_active_in(base), (true, "cinematic_1478"));
+            // Paused: not rendering.
+            set_paused(&mut cin_b, 1);
+            assert_eq!(cinematic_camera_active_in(base), (false, "gameplay"));
+            set_paused(&mut cin_b, 0);
+            // Neither cinematic director rendering, and the dominant one is
+            // not the gameplay one: a non-gameplay camera.
+            set_render_state(&mut cin_a, 3);
+            set_render_state(&mut cin_b, 3);
+            write_u64(&mut arena, CAM_DOMINANT_DIRECTOR, dir_ptr(&other));
+            assert_eq!(cinematic_camera_active_in(base), (true, "non_gameplay"));
+            // Unreadable pointers: the gameplay camera.
+            write_u64(&mut arena, CAM_GAMEPLAY_DIRECTOR, 0);
+            write_u64(&mut arena, CAM_CINEMATIC_DIRECTOR, 0x100);
+            write_u64(&mut arena, CAM_CINEMATIC_ALT_DIRECTOR, 0x100);
+            write_u64(&mut arena, CAM_DOMINANT_DIRECTOR, 0x100);
+            assert_eq!(cinematic_camera_active_in(base), (false, "gameplay"));
+        }
     }
 }
