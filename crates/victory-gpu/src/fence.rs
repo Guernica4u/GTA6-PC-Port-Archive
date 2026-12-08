@@ -103,6 +103,12 @@ impl FenceRef {
     }
 }
 
+impl Clone for FenceRef {
+    fn clone(&self) -> Self {
+        Self::retain(self.as_this())
+    }
+}
+
 impl Drop for FenceRef {
     fn drop(&mut self) {
         let _ = release(self.as_this());
@@ -268,5 +274,24 @@ mod tests {
         assert_eq!(slot::<Flags>(queried, 0x58)(queried), 0x2);
         assert_eq!(slot::<Release>(queried, 0x10)(queried), 1);
         assert_eq!(slot::<Release>(f, 0x10)(f), 0);
+    }
+}
+
+#[cfg(test)]
+mod retention_tests {
+    use super::*;
+
+    #[test]
+    fn a_cloned_reference_is_released_once_per_clone() {
+        let mut f = std::ptr::null();
+        assert_eq!(create(std::ptr::null(), 0, 0, &FENCE_IIDS[0], &mut f), S_OK);
+        let a = FenceRef::retain(f);
+        let b = a.clone();
+        // SAFETY: a live fence of ours.
+        assert_eq!(unsafe { &*f }.owners(), 3, "the title's, a's and b's");
+        drop(a);
+        assert_eq!(unsafe { &*f }.owners(), 2);
+        drop(b);
+        assert_eq!(object::slot::<extern "system" fn(This) -> u32>(f, 0x10)(f), 0);
     }
 }

@@ -416,7 +416,7 @@ pub(crate) fn release_held(all: bool) {
                     // Behind what was sent to the card and not waited
                     // for, if anything was.
                     Held::Signal(fence, value) => {
-                        if !crate::host::late_signal(fence.addr(), value) {
+                        if let Err(fence) = crate::host::late_signal(fence, value) {
                             crate::fence::set(fence.as_this(), value);
                         }
                     }
@@ -817,7 +817,7 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
     // Behind the submissions sent to the card and not waited for: the
     // fence is set when they are settled.
     #[cfg(windows)]
-    if crate::host::late_signal(fence as usize, value) {
+    if crate::host::late_signal_borrowed(fence, value) {
         return S_OK;
     }
     let _ = this;
