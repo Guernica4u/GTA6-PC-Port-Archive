@@ -37,11 +37,11 @@
 
 use std::collections::BTreeMap;
 use std::ffi::c_void;
+use std::sync::atomic::Ordering;
 use std::sync::atomic::{
     AtomicBool, AtomicU64, AtomicUsize,
     Ordering::{Acquire, Relaxed, Release},
 };
-use std::sync::atomic::Ordering;
 
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
@@ -2593,7 +2593,7 @@ pub(crate) mod tests {
             if next() % 2 == 0 {
                 let len = [1, 2, 3, 4, 7, 8, 16][(next() as usize) % 7] * K64;
                 let section = ((next() as usize) % 4) + 1;
-                let offset = (next() % 24) * K64 as u64 + if next() % 8 == 0 { ((next() % 16) * 4096) as u64 } else { 0 };
+                let offset = (next() % 24) * K64 as u64 + if next() % 8 == 0 { (next() % 16) * 4096 } else { 0 };
                 let _ = views.remove_views(at, len);
                 model.remove_views(at, len);
                 let (changed, aliased) = views.insert_view(at, len, section, offset);
@@ -2877,15 +2877,35 @@ pub(crate) mod tests {
                 }
             }
         });
+        // The map and lift alone, without the refresh's alias asks: what the
+        // view-level index and the coalesced spans cost to keep.
+        let mut reference = ReferenceViews::default();
+        let old_keep = run_map(&mut |base, offset, pages| {
+            if pages > 1 {
+                reference.remove_views(base, (pages - 1) * K64);
+            }
+            reference.insert_view(base, pages * K64, 1, offset);
+        });
+        let mut kept = Views::fresh();
+        let new_keep = run_map(&mut |base, offset, pages| {
+            if pages > 1 {
+                let _ = kept.remove_views(base, (pages - 1) * K64);
+            }
+            let _ = kept.insert_view(base, pages * K64, 1, offset);
+        });
         eprintln!(
             "shown() 8T x 500k (1,500 adjacent 4 MiB views / 6 GiB): old={:.2} ms -> new={:.2} ms ({:.2}x)\n\
-             map_joined 50x64 growth (3,200 map/lift steps): old={:.2} ms -> new={:.2} ms ({:.2}x)",
+             map_joined 50x64 growth (3,200 map/lift steps): old={:.2} ms -> new={:.2} ms ({:.2}x)\n\
+             the map and lift alone (no refresh asks): old={:.2} ms -> new={:.2} ms ({:.2}x)",
             old_shown.as_secs_f64() * 1e3,
             new_shown.as_secs_f64() * 1e3,
             old_shown.as_secs_f64() / new_shown.as_secs_f64(),
             old_map.as_secs_f64() * 1e3,
             new_map.as_secs_f64() * 1e3,
             old_map.as_secs_f64() / new_map.as_secs_f64(),
+            old_keep.as_secs_f64() * 1e3,
+            new_keep.as_secs_f64() * 1e3,
+            old_keep.as_secs_f64() / new_keep.as_secs_f64(),
         );
     }
 }
