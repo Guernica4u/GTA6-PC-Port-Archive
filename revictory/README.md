@@ -148,15 +148,15 @@ running.
 ## The launcher
 
 <p align="center">
-  <img src=".github/assets/launcher-overview.svg" alt="ReVIctory Tactical Slate Launcher v0.5.0 Layout" width="880" />
+  <img src=".github/assets/launcher-overview.svg" alt="ReVIctory Tactical Slate Launcher v0.9.0 Layout" width="880" />
 </p>
 
 Running `victory.exe` with no arguments opens the frameless **Tactical Slate** launcher
-(`v0.5.0`), designed to match the in-game `F1`/`F3` overlay and kept strictly in sync
+(`v0.9.0`), designed to match the in-game `F1`/`F3` overlay and kept strictly in sync
 with `scripts\play.ps1` (enforced by unit tests). Navigate with `Q`/`E` (tabs), `Enter`
 (launch), and `Esc` (return to Play or close).
 
-- **Top command bar:** Displays `v0.5.0`, the 3 primary tabs (**Play**, **Settings**,
+- **Top command bar:** Displays `v0.9.0`, the 3 primary tabs (**Play**, **Settings**,
   **Profiles**), and a clickable **GPU selector pill** that auto-detects AMD vs NVIDIA,
   hides NVIDIA-only DLSS options on AMD, defaults **≤ 8 GB VRAM GPUs to Series S**, and
   switches `VICTORY_D3D12_ADAPTER` on multi-GPU systems.
@@ -171,16 +171,18 @@ with `scripts\play.ps1` (enforced by unit tests). Navigate with `Q`/`E` (tabs), 
     Output Summary** (`Output`, `Hor+ Patch`, `Render Target`, `Shader Cache`).
   - **Upscaling & Quality:** Upscaler tier (`Off`, `Native AA`, `Quality`, `Balanced`,
     `Performance`, `Ultra Performance`), engine (`FSR 4`, `FSR 3.1`, and `NVIDIA DLSS` on
-    NVIDIA), frame generation (`FSR 4`, `FSR 3.1`, `DLSS FG 2x–6x` on NVIDIA), ray
-    tracing, and PC High quality preset — synced live with the in-game `F1` drawer.
+    NVIDIA), frame generation (`FSR 4`, `FSR 3.1`, `DLSS FG 2x–6x` on NVIDIA), hardware
+    DXR 1.1 ray tracing (auto-armed in standby on DXR 1.1 GPUs for live `F5` toggling),
+    and Performance / PC High quality presets — synced live with the in-game `F1` drawer.
   - **Engine & Memory:** Fast / Safe / Defaults presets, worker thread scaling, expandable
     advanced toggles (fast renderer, streaming limits, software page table, extra GPU
-    optimizations, in-place memory `ID3D12Device13`, logging), live **Windows Pagefile**
-    health card + UAC-assisted 32 GB+ configurator, and semicolon-separated `VICTORY_*`
-    **Launch Overrides**.
+    optimizations, in-place memory `ID3D12Device13`, extra diagnostic logging), live
+    **Windows Pagefile** health card + UAC-assisted 32 GB+ configurator, and
+    semicolon-separated `VICTORY_*` **Launch Overrides**.
   - **Game & Cache:** Executable picker with `BINARY VERIFIED` badge, Skip Intro and
     auto-prepare toggles, live **Translated Shaders** & **Used Pipelines** cards,
-    **Translate Shaders**, **Warm Used**, **Warm All**, and **Open Logs Folder**.
+    **Shader Pack** downloader with automatic GitHub Releases update checks, **Translate
+    Shaders**, **Warm Used**, **Warm All**, and **Open Logs Folder**.
 - **Profiles:** Create, switch, rename, and delete isolated local save profiles (also
   switchable in-game via the Account Picker).
 - **Standalone & zero-setup helpers:** Embeds zlib-compressed AMD FidelityFX 2.4.0 and
@@ -231,7 +233,7 @@ Useful `-More` overrides:
 | `VICTORY_FRAME_INTERVAL_MS = '0'` | Uncapped fps (`'16.667'` = 60 fps, `'25.000'` = 40 fps, `'33.333'` = 30 fps) |
 | `VICTORY_OUTPUT = '2560x1440'` | Custom output resolution (or `'native'`; Series S caps at `1920x1080`) |
 | `VICTORY_ULTRAWIDE = '1'` | Force the Hor+ ultrawide aspect-ratio patch (auto-enabled for non-16:9 outputs) |
-| `VICTORY_THIN_SPLIT = '1'` | Opt-in parallel splitting of large command lists across translating threads (~40–50% faster thin translation) |
+| `VICTORY_THIN_SPLIT = '0'` | Disable parallel splitting of large command lists across translating threads (on by default; ~40–50% faster thin translation) |
 | `VICTORY_PIPELINE_WORKERS = 'high'` | Host pipeline compile workers: `low`, `medium`, `high`, `max`/`full`, or 1–64 (default: two thirds of the logical processors, 2–16, capped by installed RAM) |
 | `VICTORY_BCPACK_FAST_BC7 = '1'` | Opt-in BMI2/SSE2 packed BC7 texture decoder (fast on Zen 3+ / Intel Haswell+) |
 | `VICTORY_COPY_FILTER = '1'` | Opt-in: skip writing whole 256-byte blocks of a title-to-PC copy whose contents match what was last copied there; `'check'` also reads every skipped block back and verifies it (diagnostic) |
@@ -362,21 +364,22 @@ Hooks byte-check the title before patching and stay off if a build does not matc
 | Tab | What is in it |
 |---|---|
 | **Performance** | Live FPS history, per-stage frame breakdown, command translators, CPU, GPU VRAM & process RAM, texture queue, pipelines, and caches |
-| **Game Settings** | Upscaling (**Native AA** → **Ultra Performance**) & frame generation, **Vignette** and **Depth of Field** toggles, and the title's own quality knobs (Apply / Force apply / Revert / Restore all) |
+| **Game Settings** | Upscaling (**Native AA** → **Ultra Performance**) & frame generation, live **Hardware Ray Tracing** toggle (`F5`), **Performance mode**, **Vignette** and **Depth of Field** toggles, and the title's own quality knobs (Apply / Force apply / Revert / Restore all) |
 | **Lighting** | No-RT indirect light stand-in, crease shading, and indoor reflections (`F6`/`F7` adjust light, `F8` toggles crease shading, `F9` resets) |
-| **Runtime** | Live frame cap (30 / 40 / 60 / Uncapped), texture, pipeline, and overlay switches, plus active `VICTORY_*` variables |
+| **Runtime** | Live frame cap (30 / 40 / 60 / Uncapped), achievement toast style (Xbox / PS5 / Steam), texture, pipeline, and overlay switches, plus active `VICTORY_*` variables |
 | **Keyboard & Mouse** | Every action of the PC keyboard and mouse layer with its keys; click an action, press a key or mouse button, and it is saved and used at once |
 | **Tools** | In-game **Save Account Picker**, log counters / VRAM breakdown dump, pipeline library save, and `VICTORY_RECORD` frame capture trigger |
-| **Cheats** | Opt-in story-mode tools (enable under *Runtime → Overlay & Interface* or `VICTORY_CHEATS=1`), byte-checked before calling |
+| **Cheats** | Opt-in story-mode tools and **Controller Mod Menu** (enable under *Runtime → Overlay & Interface* or `VICTORY_CHEATS=1`), byte-checked before calling |
 
 Settings persist in `%LOCALAPPDATA%\revictory\overlay.txt`.
 
 **Achievements are kept on this PC.** When the title reports one reached — its
 `achievements.xboxlive.com` update, whose token this layer answers offline — ReVIctory stores
-it in `%LOCALAPPDATA%\revictory\achievements.txt`, shows a card with a chime at that moment,
-and lists it under the F1 menu's **Achievements** tab. Nothing goes to any service and no
-achievement list ships with ReVIctory: the names, points and descriptions come from your own
-`achievements-list.txt` beside that file when you put one there (`<id>\t<points>\t<flags>\t<name>\t<about>` per line;
+it in `%LOCALAPPDATA%\revictory\achievements.txt`, shows an animated toast (Xbox, PS5, or
+Steam style with console chimes) at that moment, and lists it under the F1 menu's
+**Achievements** tab. Nothing goes to any service and no achievement list ships with
+ReVIctory: the names, points and descriptions come from your own `achievements-list.txt`
+beside that file when you put one there (`<id>\t<points>\t<flags>\t<name>\t<about>` per line;
 the `sixmoon` layer's seven-field file is read too). `VICTORY_ACHIEVEMENTS=0` turns it off,
 and `VICTORY_ACHIEVEMENT_SOUND=0` keeps it silent.
 
@@ -407,8 +410,8 @@ logged once and skipped without stopping the run.
 
 The **F1 → Keyboard & Mouse** page lists every action; click it, press the key or mouse
 button, and the file is written and the new key used at once (also for keyboard driving).
-The title's key-cap prompts (`VICTORY_PROMPTS=keyboard`) show the file's first key for each
-action from the next start.
+Button prompts (`VICTORY_PROMPTS=auto`, default) automatically swap live mid-game between
+Xbox, PlayStation, and keyboard/mouse icons as you switch input devices.
 
 ---
 
@@ -509,20 +512,23 @@ Both **AMD FidelityFX SDK 2.4.0** (FSR 4 / FSR 3.1) and **NVIDIA Streamline SDK 
 
 ## Ray tracing
 
-- **`-RayTracing`** enables the title's own ray-traced lighting, reflections, and global
-  illumination by rebuilding and traversing console acceleration structures in D3D12
-  (currently ~15 fps on RX 9070 XT; ongoing optimization).
-- **Hardware ray tracing (`-RayTracing -More @{ VICTORY_HW_RT = '1' }`, off by default):**
-  the title's BVH traversal loops are lifted into DXR 1.1 ray queries and its acceleration
-  structures are rebuilt as D3D12 ones, so the card's ray tracing units walk them instead
-  of the software walk. Needs a DXR 1.1 GPU; a loop the lifter does not recognise keeps
-  the software walk. Ported from MJ26gaming/victory-rdna4-linux-rt-MJ26 (itself from
-  VIctory-NVIDIA), with fixes from VIctory-SandBar.
-- **No-RT stand-in (default, `VICTORY_AMBIENT` / `VICTORY_REFLECT_STANDIN`):** Overhauled
-  with stencil-based interior masking (`place_ext` / `gather_ext` / `bound_alpha_ext`),
-  GBuffer normal-aware shading, fixed `ProbeRayMiss` lookup, and night light pop-in fixes
-  so outdoor lighting stays untouched while dark interiors and glass reflections remain
-  cleanly lit without ray tracing.
+- **Hardware DXR 1.1 ray tracing (`-RayTracing` / `VICTORY_HW_RT=1`, or `VICTORY_HW_RT=standby`):**
+  Lifts the title's `bvh64` traversal loops directly into native DXR 1.1 `TraceRayInline`
+  ray queries and builds/refits native D3D12 BLAS/TLAS acceleration structures on the GPU's
+  RT cores (`~45 fps` median base / `~90 fps` with HUD-less FSR 4.0.2 Frame Gen at
+  `5120×2160` Performance, and `60+ fps` base at `1080p` on RX 9070 XT). Features
+  `O(1)` `RtBvhHeapFree` BLAS eviction, per-frame dynamic BLAS `PERFORM_UPDATE` refits,
+  enhanced RT WAR/WAW barriers, zero-LDS `remap_fast` instance remapping, and a **live
+  in-game toggle** (`F5` or *F1 → Game Settings*; auto-armed in `standby` by the launcher
+  on DXR 1.1 GPUs).
+- **Software BVH fallback (`-RayTracing` without `VICTORY_HW_RT`):** Traverses console
+  acceleration structures in compute (~15 fps on RX 9070 XT); any loop not lifted by DXR
+  1.1 falls back cleanly.
+- **No-RT stand-in (`VICTORY_AMBIENT` / `VICTORY_REFLECT_STANDIN`):** Stencil-based
+  interior masking (`place_ext` / `gather_ext` / `bound_alpha_ext`), GBuffer normal-aware
+  shading, fixed `ProbeRayMiss` lookup, and night light pop-in fixes so outdoor lighting
+  stays untouched while dark interiors and glass reflections remain cleanly lit without
+  ray tracing.
 
 ---
 
@@ -554,9 +560,14 @@ name, since a resumed download can leave a right-sized file with zeroed blocks),
 dump's own `dump-manifest.log` for information. It prints one line per check and fails
 when the game cannot boot.
 
-**Diagnostics (`diag` build):**
-- **Glitch markers:** `-Log -More @{ VICTORY_PANEL_LOG = '1'; VICTORY_LOG = 'warn,victory_gpu::perf=info' }`
-  and press `F4` for a `PLAYER_MARK` (`SLOW_PRESENT` logs gaps ≥ 150 ms).
+**Diagnostics (`--features diagnostics` / `diag` build):**
+- **Lightweight GPU crash tracing (DRED):** `VICTORY_D3D12_DRED=light` (low-overhead
+  auto-breadcrumbs + faulting VA + bound pipelines, no per-command marker strings),
+  `VICTORY_D3D12_DRED=faults` (near-zero overhead, page-fault VA + resource book only),
+  or `VICTORY_D3D12_DRED=1` (full per-command DRED markers).
+- **Glitch & stutter markers:** `-Log -More @{ VICTORY_PANEL_LOG = '1'; VICTORY_LOG = 'warn,victory_gpu::perf=info' }`
+  and press `F4` for a `PLAYER_MARK` (`SLOW_PRESENT` logs gaps ≥ 150 ms; launcher
+  *Extra diagnostic logging* enables >50 ms stutter logging).
 - **Frame captures:** Launch with `-More @{ VICTORY_RECORD = 'D:\victory-captures'; VICTORY_RECORD_FRAMES = '1' }`,
   trigger via `F1 → Tools` (or `New-Item D:\victory-captures\go`), then trace any pixel
   offline with `victory replay <folder> --pixel x,y`.
@@ -580,12 +591,14 @@ ReVIctory loads the title's executable directly into a Windows x64 process, answ
 console OS/runtime calls, and translates its graphics and shaders to native PC Direct3D 12:
 
 - **`crates/victory-gpu`** — Console D3D12.X → PC D3D12 backend: multi-threaded thin
-  command-list translation (with opt-in `VICTORY_THIN_SPLIT`), barrier coalescing,
-  small-buffer `card_pool`, VRAM tier residency manager, FidelityFX/Streamline bridges,
-  and the Tactical Slate `F1`/`F3` overlay.
+  command-list translation (with `VICTORY_THIN_SPLIT` on by default), DXR 1.1 hardware
+  ray tracing (`hwrt`), enhanced barrier synchronization, synced direct `ExecuteIndirect`,
+  64 KiB chunk dirty tracking, small-buffer `card_pool`, VRAM tier residency manager,
+  FidelityFX/Streamline bridges, and the Tactical Slate `F1`/`F3` overlay.
 - **`crates/victory-shader` + `crates/victory-dxil`** — Ahead-of-time RDNA 2 → DXIL
-  compiler supporting native Wave64 (AMD) and Wave32 lowering (NVIDIA), native FP16
-  chains, pure CBV CSE, packed shader caching, and a two-tier PSO library.
+  compiler (translator v25) supporting native Wave64 (AMD) and Wave32 lowering (NVIDIA),
+  DXR 1.1 `bvh64` ray-query lifting, native FP16 chains, pure CBV CSE, packed shader
+  caching, and a two-tier PSO library.
 - **`crates/victory-recomp`** — Surgical x86-64 recompilation of 30+ hot title functions
   (descriptor table binding, vertex stream binding, constant ring allocation, and
   AVX2/AVX-512 spatial culling).
