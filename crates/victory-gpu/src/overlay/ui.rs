@@ -2890,6 +2890,12 @@ fn display_tab(ui: &mut egui::Ui, stats: &Stats, state: &mut MenuState, inspecto
             if !stats.gpu_name.is_empty() {
                 kv(ui, "Adapter", stats.gpu_name.clone(), DIM);
             }
+            // Elapsed time with the title running, and the total across runs
+            // (gamingwithhomie/larp#3649).
+            if let Some((session, total)) = super::playtime::summary() {
+                kv(ui, "Session", session, TEXT);
+                kv(ui, "Total played", total, DIM);
+            }
         });
 }
 
@@ -7495,7 +7501,7 @@ pub(crate) fn menu(ctx: &egui::Context, stats: &Stats, state: &mut MenuState, am
             );
             let mut foot_ui = ui.new_child(egui::UiBuilder::new().max_rect(side_foot_rect).layout(Layout::top_down(Align::Min)));
             foot_ui.set_clip_rect(sidebar_rect.intersect(ui.clip_rect()));
-            foot_ui.spacing_mut().item_spacing = vec2(4.0, 5.0);
+            foot_ui.spacing_mut().item_spacing = vec2(4.0, 3.0);
             foot_ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
                 if chip_button(ui, "Restart", false, true).clicked() {
@@ -7510,6 +7516,11 @@ pub(crate) fn menu(ctx: &egui::Context, stats: &Stats, state: &mut MenuState, am
                 egui::Label::new(RichText::new(format!("{cap_badge} · Q/E · F1")).size(9.5).monospace().color(FAINT))
                     .truncate(),
             );
+            // How long the title has been running this session and in total
+            // (gamingwithhomie/larp#3649).
+            if let Some(line) = super::playtime::footer_line() {
+                foot_ui.add(egui::Label::new(RichText::new(line).size(9.5).monospace().color(FAINT)).truncate());
+            }
 
             // 3. Right Spacious Workspace (Page Header + Full-Height Scrollable Body).
             let work_inner = work_rect.shrink2(vec2(14.0, 10.0));

@@ -23,6 +23,7 @@ pub mod input;
 pub mod modmenu;
 pub(crate) mod paint;
 pub mod picker;
+pub mod playtime;
 #[cfg(all(test, feature = "diagnostics"))]
 mod shots;
 pub mod taa;

@@ -1198,6 +1198,9 @@ pub fn wait_for_previous() {
 }
 
 fn end() {
+    // The session's playtime before the process ends without the title's own
+    // exit path (gamingwithhomie/larp#3649).
+    victory_gpu::overlay::playtime::checkpoint();
     // Compiled host pipelines kept for the next run.
     #[cfg(windows)]
     victory_gpu::pipeline::save_pipeline_cache();

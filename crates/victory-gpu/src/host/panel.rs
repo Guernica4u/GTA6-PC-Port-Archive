@@ -1004,8 +1004,12 @@ impl Panel {
     /// Does what the menu asked for.
     fn act(&self, host: &Host, action: Action) {
         match action {
-            Action::Quit => close_title_window(),
+            Action::Quit => {
+                crate::overlay::playtime::checkpoint();
+                close_title_window();
+            }
             Action::Restart => {
+                crate::overlay::playtime::checkpoint();
                 victory_core::restart::request();
                 close_title_window();
             }

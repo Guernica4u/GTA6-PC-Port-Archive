@@ -242,6 +242,7 @@ pub extern "system" fn OutputDebugStringW(text: *const u16) {
 pub extern "C" fn exit(code: i32) -> ! {
     let code = victory_core::restart::exit_code(code);
     tracing::warn!(code, from = %host::callers(), "title exits");
+    victory_gpu::overlay::playtime::checkpoint();
     host::exit(code)
 }
 
@@ -290,6 +291,7 @@ extern "system" fn report_unhandled(info: *const c_void) -> i32 {
 pub extern "system" fn TerminateProcess(process: *mut c_void, code: u32) -> i32 {
     if process as isize == -1 {
         tracing::warn!(code, from = %host::callers(), "title terminates the process");
+        victory_gpu::overlay::playtime::checkpoint();
     }
     host::terminate_process(process, code)
 }

@@ -781,9 +781,13 @@ pub fn run(
     crate::mods::title_mapped(image.base(), image.info().size_of_image as u64, exe);
     // SAFETY: imports are bound; from here on we run title code.
     let main = unsafe { Arc::new(image).spawn_main(dlls)? };
+    // Session playtime counts from the title's start (gamingwithhomie/larp#3649);
+    // the exit paths and its saver thread checkpoint the total.
+    victory_gpu::overlay::playtime::start();
     let code = main
         .join()
         .map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
+    victory_gpu::overlay::playtime::checkpoint();
     victory_hle::known_pipelines::flush();
     #[cfg(windows)]
     victory_recomp::log_summary();
