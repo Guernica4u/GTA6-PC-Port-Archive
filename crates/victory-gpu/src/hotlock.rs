@@ -11,11 +11,17 @@
 //! working set's worth of pages, so [`raise_quota`] raises the working-set
 //! minimum (and the maximum, when it is below it) past the byte cap before
 //! the first `VirtualLock`, keeping whatever hard/soft flags the process had.
-//! Windows refuses some flags words a process reports for itself (a run here
-//! reported `0xA` and got `ERROR_INVALID_PARAMETER`, while zero was taken), so
-//! a refused raise is tried once more with `flags = 0` (both limits soft); an
-//! error still leaves the run as it was and says so once, and the switch then
-//! locks nothing.
+//! The raise follows the documented contract of `SetProcessWorkingSetSizeEx`
+//! (Microsoft Learn): the minimum must be positive and no larger than the
+//! maximum, and the maximum must be *less than the system-wide maximum* —
+//! "the number of available pages minus 512 pages". A game reports its own
+//! maximum as an enormous value, and passing that back is refused with
+//! `ERROR_INVALID_PARAMETER` (87), so the maximum is clamped to the documented
+//! bound. Raising either bound above its current value also needs
+//! `SeIncreaseWorkingSetPrivilege`, so the token is asked to enable it first.
+//! A refused flags word is tried once more with `flags = 0` (both limits
+//! soft); a failure still leaves the run as it was, reports the exact error
+//! code, and the switch then locks nothing.
 //!
 //! The bounds: at most 512 MiB (`VICTORY_LOCK_HOT_MAX_MB`, 0-4096; 0 turns
 //! the whole thing off), only blocks of at least 4 MiB
@@ -61,7 +67,10 @@ pub(crate) struct Plan {
 }
 
 impl Plan {
-    const OFF: Plan = Plan { max_bytes: 0, min_block: 0 };
+    const OFF: Plan = Plan {
+        max_bytes: 0,
+        min_block: 0,
+    };
 }
 
 /// The plan the switches give, read once (no allocation: this runs inside the
@@ -72,9 +81,16 @@ fn plan() -> &'static Plan {
         if !env_is_on("VICTORY_LOCK_HOT") {
             return Plan::OFF;
         }
-        let max_mib = env_number("VICTORY_LOCK_HOT_MAX_MB").unwrap_or(DEFAULT_MAX_MIB).min(4096);
-        let min_kib = env_number("VICTORY_LOCK_HOT_MIN_KB").unwrap_or(DEFAULT_MIN_KIB).clamp(1024, 262144);
-        Plan { max_bytes: max_mib << 20, min_block: (min_kib << 10) as usize }
+        let max_mib = env_number("VICTORY_LOCK_HOT_MAX_MB")
+            .unwrap_or(DEFAULT_MAX_MIB)
+            .min(4096);
+        let min_kib = env_number("VICTORY_LOCK_HOT_MIN_KB")
+            .unwrap_or(DEFAULT_MIN_KIB)
+            .clamp(1024, 262144);
+        Plan {
+            max_bytes: max_mib << 20,
+            min_block: (min_kib << 10) as usize,
+        }
     })
 }
 
@@ -127,7 +143,10 @@ fn env_value(name: &str) -> Option<EnvValue> {
     if n == 0 || n as usize > text.len() {
         return None;
     }
-    Some(EnvValue { text, len: n as usize - 1 })
+    Some(EnvValue {
+        text,
+        len: n as usize - 1,
+    })
 }
 
 /// Whether `name` is set and is not `0`: the meaning every `VICTORY_*` switch
@@ -186,8 +205,13 @@ fn current_quota() -> (u64, u64, u32) {
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     let (mut min, mut max, mut flags) = (0usize, 0usize, 0u32);
     // SAFETY: our own process and out pointers of the right types.
-    let ok = unsafe { GetProcessWorkingSetSizeEx(GetCurrentProcess(), &mut min, &mut max, &mut flags) };
-    if ok == 0 { (0, 0, 0) } else { (min as u64, max as u64, flags) }
+    let ok =
+        unsafe { GetProcessWorkingSetSizeEx(GetCurrentProcess(), &mut min, &mut max, &mut flags) };
+    if ok == 0 {
+        (0, 0, 0)
+    } else {
+        (min as u64, max as u64, flags)
+    }
 }
 
 /// What a raise left: the bounds asked for, the flags word it took with, and
@@ -214,15 +238,112 @@ pub(crate) enum QuotaError {
 /// when the PC's free memory and page file leave no room above the floor.
 ///
 /// Pure: the tests below pin down the bounds.
-fn quota_target(current_min: u64, current_max: u64, cap: u64, avail_phys: u64, avail_pagefile: u64) -> Option<(u64, u64)> {
-    if cap == 0 || avail_phys < cap.saturating_add(FREE_FLOOR) {
+fn quota_target(
+    current_min: u64,
+    current_max: u64,
+    cap: u64,
+    avail_phys: u64,
+    avail_pagefile: u64,
+    page: u64,
+) -> Option<(u64, u64)> {
+    if cap == 0
+        || page == 0
+        || avail_phys < cap.saturating_add(FREE_FLOOR)
+        || avail_pagefile < FREE_FLOOR
+    {
         return None;
     }
-    if avail_pagefile < FREE_FLOOR {
+    let pages = avail_phys / page;
+    if pages <= 513 {
         return None;
     }
-    let min = current_min.max(cap.saturating_add(QUOTA_SLACK)).min(QUOTA_MOST);
-    Some((min, current_max.max(min)))
+    // Documented contract of `SetProcessWorkingSetSizeEx`: the maximum must be
+    // less than the system-wide maximum, "the number of available pages minus
+    // 512 pages". A game reports its own maximum as an enormous value (often
+    // beyond physical RAM) and handing that value straight back is refused with
+    // `ERROR_INVALID_PARAMETER` (87) even when the flags are accepted.
+    let system_max = pages.saturating_sub(513).saturating_mul(page);
+    // The minimum must be positive and no larger than the maximum.
+    let min = current_min
+        .max(cap.saturating_add(QUOTA_SLACK))
+        .min(QUOTA_MOST)
+        .min(system_max);
+    if min == 0 {
+        return None;
+    }
+    let max = current_max.max(min).min(system_max).max(min);
+    Some((min, max))
+}
+
+/// Enables `SeIncreaseWorkingSetPrivilege` in this process's token: the
+/// documented requirement when either working-set bound is raised above its
+/// current value. All users generally hold it, but a token may carry it
+/// disabled. A refusal is not fatal: a small raise can still be accepted.
+fn enable_working_set_privilege() -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, LUID};
+    use windows_sys::Win32::Security::LUID_AND_ATTRIBUTES;
+    use windows_sys::Win32::Security::{
+        AdjustTokenPrivileges, LookupPrivilegeValueW, SE_INC_WORKING_SET_NAME,
+        SE_PRIVILEGE_ENABLED, TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    let mut token = std::ptr::null_mut();
+    // SAFETY: our own process; `token` is a valid out-handle on success.
+    if unsafe {
+        OpenProcessToken(
+            GetCurrentProcess(),
+            TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
+            &mut token,
+        )
+    } == 0
+    {
+        return false;
+    }
+    let mut luid = LUID {
+        LowPart: 0,
+        HighPart: 0,
+    };
+    // SAFETY: a wide privilege name constant and an out LUID.
+    if unsafe { LookupPrivilegeValueW(std::ptr::null(), SE_INC_WORKING_SET_NAME, &mut luid) } == 0 {
+        // SAFETY: the token opened above.
+        unsafe { CloseHandle(token) };
+        return false;
+    }
+    let privileges = TOKEN_PRIVILEGES {
+        PrivilegeCount: 1,
+        Privileges: [LUID_AND_ATTRIBUTES {
+            Luid: luid,
+            Attributes: SE_PRIVILEGE_ENABLED,
+        }],
+    };
+    // SAFETY: the token above and a one-entry privilege list.
+    let adjusted = unsafe {
+        AdjustTokenPrivileges(
+            token,
+            0,
+            &privileges,
+            0,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    // A partial success is reported through the last error: not all assigned.
+    let error = last_error();
+    // SAFETY: the token opened above.
+    unsafe { CloseHandle(token) };
+    adjusted != 0 && error == ERROR_SUCCESS
+}
+
+/// A short hint for a refused `SetProcessWorkingSetSizeEx` error code.
+fn api_hint(code: u32) -> &'static str {
+    match code {
+        5 => "ERROR_ACCESS_DENIED: no PROCESS_SET_QUOTA right on this handle",
+        87 => {
+            "ERROR_INVALID_PARAMETER: a bound is outside the documented range (min <= max, and max              below the available pages minus 512 pages)"
+        }
+        1314 => "ERROR_PRIVILEGE_NOT_HELD: SeIncreaseWorkingSetPrivilege could not be enabled",
+        _ => "unexpected error",
+    }
 }
 
 /// The flags a refused raise is tried again with: zero, both working-set
@@ -250,10 +371,20 @@ fn raise_flags_with(
     flags: u32,
 ) -> Result<Quota, u32> {
     match set(min as usize, max as usize, flags) {
-        Ok(()) => Ok(Quota { min, max, flags, refused: None }),
+        Ok(()) => Ok(Quota {
+            min,
+            max,
+            flags,
+            refused: None,
+        }),
         Err(first) => match retry_flags(flags) {
             Some(soft) => match set(min as usize, max as usize, soft) {
-                Ok(()) => Ok(Quota { min, max, flags: soft, refused: Some(flags) }),
+                Ok(()) => Ok(Quota {
+                    min,
+                    max,
+                    flags: soft,
+                    refused: Some(flags),
+                }),
                 Err(_) => Err(first),
             },
             None => Err(first),
@@ -266,17 +397,41 @@ fn raise_flags_with(
 fn raise_quota(cap: u64) -> Result<Quota, QuotaError> {
     use windows_sys::Win32::System::Memory::SetProcessWorkingSetSizeEx;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    // Documented requirement when a bound rises above its current value; not
+    // fatal when refused (a small raise can still be inside the quota).
+    let privileged = enable_working_set_privilege();
     let (current_min, current_max, flags) = current_quota();
     let (avail_phys, avail_pagefile) = free_memory();
-    let Some((min, max)) = quota_target(current_min, current_max, cap, avail_phys, avail_pagefile) else {
+    let page = page_size() as u64;
+    let Some((min, max)) = quota_target(
+        current_min,
+        current_max,
+        cap,
+        avail_phys,
+        avail_pagefile,
+        page,
+    ) else {
         return Err(QuotaError::Tight);
     };
+    tracing::debug!(
+        privileged,
+        current_min_mb = current_min >> 20,
+        current_max_mb = current_max >> 20,
+        min_mb = min >> 20,
+        max_mb = max >> 20,
+        "hot-page locking: raising the working set"
+    );
     raise_flags_with(
         |min, max, flags| {
             // SAFETY: our own process, sizes in bytes, `flags` a working-set
             // flags word.
-            let raised = unsafe { SetProcessWorkingSetSizeEx(GetCurrentProcess(), min, max, flags) };
-            if raised != 0 { Ok(()) } else { Err(last_error()) }
+            let raised =
+                unsafe { SetProcessWorkingSetSizeEx(GetCurrentProcess(), min, max, flags) };
+            if raised != 0 {
+                Ok(())
+            } else {
+                Err(last_error())
+            }
         },
         min,
         max,
@@ -299,7 +454,14 @@ enum Decision {
 
 /// Whether a block of `len` bytes (page rounded) may be locked now: the whole
 /// policy, pure, so the bounds are tested without touching the OS.
-fn decide(plan: Plan, len: usize, locked: u64, ranges: usize, avail_phys: u64, avail_pagefile: u64) -> Decision {
+fn decide(
+    plan: Plan,
+    len: usize,
+    locked: u64,
+    ranges: usize,
+    avail_phys: u64,
+    avail_pagefile: u64,
+) -> Decision {
     if plan.max_bytes == 0 {
         return Decision::Off;
     }
@@ -331,7 +493,10 @@ struct Locked {
 
 impl Locked {
     const fn new() -> Locked {
-        Locked { ranges: [(0, 0); PLACES], count: 0 }
+        Locked {
+            ranges: [(0, 0); PLACES],
+            count: 0,
+        }
     }
 
     fn find(&self, at: usize) -> Option<usize> {
@@ -383,11 +548,16 @@ struct Init {
     usable: bool,
     plan: Plan,
     quota: Option<Quota>,
-    why: &'static str,
+    why: String,
 }
 
 impl Init {
-    const OFF: Init = Init { usable: false, plan: Plan::OFF, quota: None, why: "off" };
+    const OFF: Init = Init {
+        usable: false,
+        plan: Plan::OFF,
+        quota: None,
+        why: String::new(),
+    };
 }
 
 fn build_init() -> Init {
@@ -396,21 +566,26 @@ fn build_init() -> Init {
         return Init::OFF;
     }
     match raise_quota(plan.max_bytes) {
-        Ok(quota) => Init { usable: true, plan, quota: Some(quota), why: "" },
+        Ok(quota) => Init {
+            usable: true,
+            plan,
+            quota: Some(quota),
+            why: String::new(),
+        },
         Err(QuotaError::Tight) => Init {
             usable: false,
             plan,
             quota: None,
-            why: "the PC's free physical memory or page file is inside the floor",
+            why: "the PC's free physical memory or page file is inside the floor".to_owned(),
         },
         Err(QuotaError::Api(code)) => Init {
             usable: false,
             plan,
             quota: None,
-            why: match code {
-                0 => "the working-set quota raise failed",
-                _ => "the working-set quota raise failed (privilege or memory)",
-            },
+            why: format!(
+                "the working-set quota raise failed: error {code} ({})",
+                api_hint(code)
+            ),
         },
     }
 }
@@ -465,7 +640,7 @@ fn say_once(done: &'static Init) {
             ),
             None => tracing::info!(
                 "hot-page locking asked for but not available, nothing is locked (VICTORY_LOCK_HOT): {}",
-                done.why,
+                done.why.as_str(),
             ),
         }
         LOGGING.store(false, Relaxed);
@@ -476,7 +651,11 @@ fn say_once(done: &'static Init) {
 /// locked.
 fn refuse(at: *mut u8, len: usize, why: Decision) {
     let refused = REFUSED.fetch_add(1, Relaxed) + 1;
-    if refused != 1 || LOGGING.compare_exchange(false, true, Relaxed, Relaxed).is_err() {
+    if refused != 1
+        || LOGGING
+            .compare_exchange(false, true, Relaxed, Relaxed)
+            .is_err()
+    {
         return;
     }
     let reason = match why {
@@ -518,7 +697,14 @@ pub(crate) fn allocated(at: *mut u8, size: usize) {
             return;
         }
         let (avail_phys, avail_pagefile) = free_memory();
-        match decide(done.plan, len, LOCKED_BYTES.load(Relaxed), locked.count, avail_phys, avail_pagefile) {
+        match decide(
+            done.plan,
+            len,
+            LOCKED_BYTES.load(Relaxed),
+            locked.count,
+            avail_phys,
+            avail_pagefile,
+        ) {
             Decision::Lock => {
                 // SAFETY: a block the allocator just made with `VirtualAlloc`,
                 // page aligned, wholly ours, its first `len` bytes committed.
@@ -531,7 +717,9 @@ pub(crate) fn allocated(at: *mut u8, size: usize) {
                         // No place to remember it: unlock again rather than
                         // leave pages nobody can unlock before the free.
                         // SAFETY: the range locked a moment ago.
-                        unsafe { windows_sys::Win32::System::Memory::VirtualUnlock(at.cast(), len) };
+                        unsafe {
+                            windows_sys::Win32::System::Memory::VirtualUnlock(at.cast(), len)
+                        };
                         Err(Decision::Full)
                     }
                 } else {
@@ -593,7 +781,10 @@ mod tests {
     const MIB: u64 = 1 << 20;
 
     fn plan_of(max_mib: u64, min_kib: u64) -> Plan {
-        Plan { max_bytes: max_mib << 20, min_block: (min_kib << 10) as usize }
+        Plan {
+            max_bytes: max_mib << 20,
+            min_block: (min_kib << 10) as usize,
+        }
     }
 
     /// A value's number parses the way the switches do: spaces trimmed,
@@ -605,7 +796,10 @@ mod tests {
             for (to, from) in wide.iter_mut().zip(text.encode_utf16()) {
                 *to = from;
             }
-            EnvValue { text: wide, len: text.encode_utf16().count() }
+            EnvValue {
+                text: wide,
+                len: text.encode_utf16().count(),
+            }
         };
         assert_eq!(value("512").as_u64(), Some(512));
         assert_eq!(value(" 512 ").as_u64(), Some(512));
@@ -620,9 +814,25 @@ mod tests {
     #[test]
     fn blocks_are_chosen_by_size() {
         let plan = plan_of(512, 4096);
-        assert_eq!(decide(plan, (4 * MIB) as usize, 0, 0, 64 << 30, 64 << 30), Decision::Lock);
-        assert_eq!(decide(plan, (4 * MIB - 1) as usize, 0, 0, 64 << 30, 64 << 30), Decision::TooSmall);
-        assert_eq!(decide(plan_of(512, 16 * 1024), (8 * MIB) as usize, 0, 0, 64 << 30, 64 << 30), Decision::TooSmall);
+        assert_eq!(
+            decide(plan, (4 * MIB) as usize, 0, 0, 64 << 30, 64 << 30),
+            Decision::Lock
+        );
+        assert_eq!(
+            decide(plan, (4 * MIB - 1) as usize, 0, 0, 64 << 30, 64 << 30),
+            Decision::TooSmall
+        );
+        assert_eq!(
+            decide(
+                plan_of(512, 16 * 1024),
+                (8 * MIB) as usize,
+                0,
+                0,
+                64 << 30,
+                64 << 30
+            ),
+            Decision::TooSmall
+        );
     }
 
     /// The byte cap is a hard bound: a block that would pass it is refused.
@@ -630,9 +840,25 @@ mod tests {
     fn the_cap_refuses_what_would_go_over_it() {
         let plan = plan_of(512, 4096);
         let room = (512 * MIB - 496 * MIB) as usize; // 16 MiB left
-        assert_eq!(decide(plan, room, 496 * MIB, 0, 64 << 30, 64 << 30), Decision::Lock);
-        assert_eq!(decide(plan, room + 1, 496 * MIB, 0, 64 << 30, 64 << 30), Decision::OverCap);
-        assert_eq!(decide(plan_of(0, 4096), (64 * MIB) as usize, 0, 0, 64 << 30, 64 << 30), Decision::Off);
+        assert_eq!(
+            decide(plan, room, 496 * MIB, 0, 64 << 30, 64 << 30),
+            Decision::Lock
+        );
+        assert_eq!(
+            decide(plan, room + 1, 496 * MIB, 0, 64 << 30, 64 << 30),
+            Decision::OverCap
+        );
+        assert_eq!(
+            decide(
+                plan_of(0, 4096),
+                (64 * MIB) as usize,
+                0,
+                0,
+                64 << 30,
+                64 << 30
+            ),
+            Decision::Off
+        );
     }
 
     /// A lock that would take free physical memory or page file inside the
@@ -642,29 +868,73 @@ mod tests {
         let plan = plan_of(512, 4096);
         let size = (64 * MIB) as usize;
         let tight = FREE_FLOOR + 63 * MIB;
-        assert_eq!(decide(plan, size, 0, 0, tight, 64 << 30), Decision::LowMemory);
-        assert_eq!(decide(plan, size, 0, 0, 64 << 30, FREE_FLOOR - 1), Decision::LowMemory);
-        assert_eq!(decide(plan, size, 0, 0, FREE_FLOOR + 64 * MIB, 64 << 30), Decision::Lock);
+        assert_eq!(
+            decide(plan, size, 0, 0, tight, 64 << 30),
+            Decision::LowMemory
+        );
+        assert_eq!(
+            decide(plan, size, 0, 0, 64 << 30, FREE_FLOOR - 1),
+            Decision::LowMemory
+        );
+        assert_eq!(
+            decide(plan, size, 0, 0, FREE_FLOOR + 64 * MIB, 64 << 30),
+            Decision::Lock
+        );
     }
 
     /// The fixed table of ranges limits how many blocks can be held.
     #[test]
     fn the_places_bound_the_tracked_ranges() {
         let plan = plan_of(4096, 1024);
-        assert_eq!(decide(plan, MIB as usize, 0, PLACES, 64 << 30, 64 << 30), Decision::Full);
-        assert_eq!(decide(plan, MIB as usize, 0, PLACES - 1, 64 << 30, 64 << 30), Decision::Lock);
+        assert_eq!(
+            decide(plan, MIB as usize, 0, PLACES, 64 << 30, 64 << 30),
+            Decision::Full
+        );
+        assert_eq!(
+            decide(plan, MIB as usize, 0, PLACES - 1, 64 << 30, 64 << 30),
+            Decision::Lock
+        );
     }
 
     /// The quota is raised past the cap with a slack, keeping a larger
     /// minimum the process already had; no raise when memory is tight.
     #[test]
     fn the_quota_target_covers_the_cap() {
-        assert_eq!(quota_target(0, 0, 512 * MIB, 64 << 30, 64 << 30), Some((512 * MIB + QUOTA_SLACK, 512 * MIB + QUOTA_SLACK)));
-        assert_eq!(quota_target(3 << 30, 4 << 30, 512 * MIB, 64 << 30, 64 << 30), Some((3 << 30, 4 << 30)));
-        assert_eq!(quota_target(0, 0, 0, 64 << 30, 64 << 30), None);
-        assert_eq!(quota_target(0, 0, 512 * MIB, 512 * MIB + FREE_FLOOR - 1, 64 << 30), None);
-        assert_eq!(quota_target(0, 0, 512 * MIB, 64 << 30, FREE_FLOOR - 1), None);
-        assert_eq!(quota_target(16 << 30, 16 << 30, 4096 * MIB, 64 << 30, 64 << 30), Some((QUOTA_MOST, 16 << 30)));
+        assert_eq!(
+            quota_target(0, 0, 512 * MIB, 64 << 30, 64 << 30, 4096),
+            Some((512 * MIB + QUOTA_SLACK, 512 * MIB + QUOTA_SLACK))
+        );
+        assert_eq!(
+            quota_target(3 << 30, 4 << 30, 512 * MIB, 64 << 30, 64 << 30, 4096),
+            Some((3 << 30, 4 << 30))
+        );
+        assert_eq!(quota_target(0, 0, 0, 64 << 30, 64 << 30, 4096), None);
+        assert_eq!(
+            quota_target(0, 0, 512 * MIB, 512 * MIB + FREE_FLOOR - 1, 64 << 30, 4096),
+            None
+        );
+        assert_eq!(
+            quota_target(0, 0, 512 * MIB, 64 << 30, FREE_FLOOR - 1, 4096),
+            None
+        );
+        assert_eq!(
+            quota_target(16 << 30, 16 << 30, 4096 * MIB, 64 << 30, 64 << 30, 4096),
+            Some((QUOTA_MOST, 16 << 30))
+        );
+        // A game's own maximum can be enormous; the documented system-wide bound
+        // (available pages - 512 pages) must clamp it, else the API refuses it.
+        let system_max = ((8u64 << 30) / 4096 - 513) * 4096;
+        assert_eq!(
+            quota_target(0, u64::MAX, 512 * MIB, 8 << 30, 64 << 30, 4096),
+            Some((512 * MIB + QUOTA_SLACK, system_max))
+        );
+        // The minimum is clamped by the same documented bound: a process whose
+        // own minimum is enormous gets the documented system-wide maximum.
+        let system_max8 = ((8u64 << 30) / 4096 - 513) * 4096;
+        assert_eq!(
+            quota_target(100 << 30, 0, 4096 * MIB, 8 << 30, 64 << 30, 4096),
+            Some((system_max8, system_max8))
+        );
     }
 
     /// Regression for the flags word a live run reported: `0xA` (both limits
@@ -758,7 +1028,10 @@ mod tests {
         assert!(locked.insert(0x1000_0000, 4 * MIB as usize));
         assert!(locked.insert(0x2000_0000, 8 * MIB as usize));
         assert_eq!(locked.count, 2);
-        assert!(!locked.insert(0x1000_0000, 4 * MIB as usize), "already counted");
+        assert!(
+            !locked.insert(0x1000_0000, 4 * MIB as usize),
+            "already counted"
+        );
         assert_eq!(locked.count, 2);
         assert_eq!(locked.remove(0x1000_0000), Some(4 * MIB as usize));
         assert_eq!(locked.remove(0x1000_0000), None, "removed once");
@@ -787,7 +1060,10 @@ mod tests {
         assert_eq!(round_up_page(page + 1), 2 * page);
         for size in [1usize, 4096, 4097, 1 << 20, (1 << 20) + 3] {
             let rounded = round_up_page(size);
-            assert!(rounded >= size && rounded.is_multiple_of(page), "{size} -> {rounded}");
+            assert!(
+                rounded >= size && rounded.is_multiple_of(page),
+                "{size} -> {rounded}"
+            );
         }
     }
 
@@ -797,7 +1073,9 @@ mod tests {
     #[test]
     fn nothing_is_locked_when_the_switch_is_unset() {
         if asked() {
-            eprintln!("skip: VICTORY_LOCK_HOT is set in this environment; the default off path is not tested");
+            eprintln!(
+                "skip: VICTORY_LOCK_HOT is set in this environment; the default off path is not tested"
+            );
             return;
         }
         let before = totals();
@@ -815,11 +1093,20 @@ mod tests {
     #[test]
     fn a_range_can_be_locked_raised_written_and_unlocked() {
         use windows_sys::Win32::System::Memory::{
-            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree, VirtualLock, VirtualUnlock,
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+            VirtualLock, VirtualUnlock,
         };
         let len = 64 << 10;
         // SAFETY: a fresh reservation and commit of our own.
-        let at = unsafe { VirtualAlloc(std::ptr::null(), len, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) }.cast::<u8>();
+        let at = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                len,
+                MEM_COMMIT | MEM_RESERVE,
+                PAGE_READWRITE,
+            )
+        }
+        .cast::<u8>();
         if at.is_null() {
             eprintln!("skip: VirtualAlloc failed");
             return;
@@ -827,7 +1114,9 @@ mod tests {
         let quota = match raise_quota(len as u64) {
             Ok(quota) => quota,
             Err(why) => {
-                eprintln!("skip: the working-set quota could not be raised ({why:?}); VirtualLock would be refused");
+                eprintln!(
+                    "skip: the working-set quota could not be raised ({why:?}); VirtualLock would be refused"
+                );
                 // SAFETY: the block above, released whole.
                 unsafe { VirtualFree(at.cast(), 0, MEM_RELEASE) };
                 return;
@@ -846,9 +1135,21 @@ mod tests {
         // SAFETY: our range of `len` bytes, locked above.
         unsafe {
             std::ptr::write_bytes(at, 0x5a, len);
-            assert_eq!(at.read(), 0x5a, "a locked page of ours is readable and writable");
-            assert_ne!(VirtualUnlock(at.cast(), len), 0, "VirtualUnlock of the range");
-            assert_ne!(VirtualFree(at.cast(), 0, MEM_RELEASE), 0, "VirtualFree after unlocking");
+            assert_eq!(
+                at.read(),
+                0x5a,
+                "a locked page of ours is readable and writable"
+            );
+            assert_ne!(
+                VirtualUnlock(at.cast(), len),
+                0,
+                "VirtualUnlock of the range"
+            );
+            assert_ne!(
+                VirtualFree(at.cast(), 0, MEM_RELEASE),
+                0,
+                "VirtualFree after unlocking"
+            );
         }
         eprintln!(
             "locked and unlocked {} KiB with a working set of {}..{} MiB (flags {:#x}, refused {:?})",
@@ -874,13 +1175,22 @@ mod tests {
         let (avail_phys, avail_pagefile) = free_memory();
         // A small cap: the test only needs the quota path, not a big raise.
         let cap = 64 * MIB;
-        let Some((min, max)) = quota_target(current_min, current_max, cap, avail_phys, avail_pagefile) else {
+        let Some((min, max)) = quota_target(
+            current_min,
+            current_max,
+            cap,
+            avail_phys,
+            avail_pagefile,
+            page_size() as u64,
+        ) else {
             eprintln!("skip: free physical memory or page file is inside the floor");
             return;
         };
         // The exact word the live run reported, as the first attempt.
         // SAFETY: our own process, sizes in bytes, a working-set flags word.
-        let first = unsafe { SetProcessWorkingSetSizeEx(GetCurrentProcess(), min as usize, max as usize, 0xa) };
+        let first = unsafe {
+            SetProcessWorkingSetSizeEx(GetCurrentProcess(), min as usize, max as usize, 0xa)
+        };
         if first != 0 {
             eprintln!(
                 "this host takes the 0xA flags word directly (working set {}..{} MiB); the retry is not exercised",
@@ -893,7 +1203,8 @@ mod tests {
         let raised = raise_flags_with(
             |min, max, flags| {
                 // SAFETY: our own process, sizes in bytes, a working-set flags word.
-                let ok = unsafe { SetProcessWorkingSetSizeEx(GetCurrentProcess(), min, max, flags) };
+                let ok =
+                    unsafe { SetProcessWorkingSetSizeEx(GetCurrentProcess(), min, max, flags) };
                 if ok != 0 { Ok(()) } else { Err(last_error()) }
             },
             min,
@@ -902,7 +1213,11 @@ mod tests {
         );
         match raised {
             Ok(quota) => {
-                assert_eq!(quota.refused, Some(0xa), "the 0xA word was refused, so the raise was retried");
+                assert_eq!(
+                    quota.refused,
+                    Some(0xa),
+                    "the 0xA word was refused, so the raise was retried"
+                );
                 assert_eq!(quota.flags, 0, "the retry is the soft-limits word");
                 eprintln!(
                     "0xA refused with error {first_error}; the soft-limits retry took: working set {}..{} MiB",
