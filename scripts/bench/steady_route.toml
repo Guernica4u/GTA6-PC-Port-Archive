@@ -1,12 +1,12 @@
-# Steady gate route: the DEFAULT bench's second (back) direction at human speed.
+# Steady gate route: teleport, then the DEFAULT bench's second (back) direction
+# at human speed, one way.
 #
-# The default streaming bench (`builtin:cruise`) measures idle at spawn, glides
-# forward at 30 m/s (leg 1), then glides BACK at 30 m/s with heading_offset 180
-# and z_offset 0 (leg 2, the one at the end of the run that follows the street).
-# This route does exactly that second leg, slowly: no teleport (the spawn heading
-# is the reference, same as the default bench), no first leg, no return leg.
-# 1.5 m/s for 40 s, ground level, no vehicles/falls/collision changes/damage.
-# One measured pass, no warm-up lap.
+# The default streaming bench measures idle at spawn, glides forward (leg 1),
+# then glides BACK with heading_offset 180, z_offset 0 (leg 2, the direction at
+# the end of the run that follows the street). This route teleports to the known
+# bookmark spot facing the fast route's direction-1 heading (90 deg), then does
+# that same second leg at 1.5 m/s for 40 s (ground level). No first leg, no
+# return leg. No vehicles/falls/collision changes/damage. One pass, no warm-up.
 auto_enter_world = true
 world_settle_s = 6.0
 hour = 12
@@ -25,23 +25,35 @@ hour = 12
 minute = 0
 weather = 0
 
-# On foot, out of any vehicle (the default bench does this first too).
 [[step]]
 type = "free_player"
 exit_vehicle = true
 free_move_s = 1.0
 
-# Stationary at spawn, fixed view (the default bench's spawn_idle).
+# Teleport to the known-safe bookmark spot, facing the fast route's direction 1
+# (90 deg). The default bench's second leg is then heading_offset 180 from here.
+[[step]]
+type = "teleport"
+name = "steady_start"
+x = -661.28
+y = 477.1
+z = 3.3
+heading = 90.0
+
+[[step]]
+type = "hold"
+name = "camera_level"
+seconds = 0.25
+ry = 1.0
+
 [[step]]
 type = "measure"
 name = "steady_idle"
 settle_s = 2.0
 seconds = 8.0
 
-# The default bench's second direction, slowly: heading_offset 180 (the back leg
-# of builtin:cruise), z_offset 0 (ground level, follows the street), 1.5 m/s for
-# 40 s. No explicit coordinates: the spawn heading is the reference, exactly as
-# in the default bench.
+# The default bench's second direction at human speed: heading_offset 180
+# (~270 deg, back down the street), z_offset 0 ground level, 1.5 m/s for 40 s.
 [[step]]
 type = "glide"
 name = "steady_second_direction"
