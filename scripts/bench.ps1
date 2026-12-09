@@ -1,4 +1,4 @@
-﻿<#
+<#
 .SYNOPSIS
     Automated multi-location benchmark runner, coordinate bookmarker, and log summary parser.
 
@@ -14,7 +14,8 @@
       2. Automated benchmark mode (default):
          Launches the game uncapped (VICTORY_FRAME_INTERVAL_MS=0) with
          VICTORY_BENCH=<Config> (defaults to %LOCALAPPDATA%\ReVIctory\bench_bookmarks.toml
-         if present, otherwise builtin:cruise). Auto-presses through menus, waits
+         if present, otherwise builtin:cruise; `-Street` picks the checked-in
+         heavy street route instead). Auto-presses through menus, waits
          for the post-load world intro, frees the player from vehicles/leaning,
          locks time/weather, and for each saved spot measures BOTH idle AND a
          67 mph noclip streaming cruise in one run — then exits cleanly and prints
@@ -31,6 +32,11 @@
 .EXAMPLE
     # Run the full automated idle + noclip cruise benchmark across all saved spots:
     scripts\bench.ps1 -Exe C:\path\to\your\title.exe
+
+.EXAMPLE
+    # Run the checked-in heavy street route at the bookmarked spot (opt-in; the
+    # default saved-bookmarks/builtin cruise is unchanged):
+    scripts\bench.ps1 -Exe C:\path\to\your\title.exe -Street
 
 .EXAMPLE
     # Run a custom TOML benchmark script with diag build and surgical recomp level 2:
@@ -52,6 +58,7 @@ param(
     [string]$Exe,
     [string]$Config,
     [switch]$Bookmark,
+    [Alias('Heavy')][switch]$Street,
     [switch]$ParseLog,
     [string]$LogPath,
     [ValidateSet('diag', 'release')][string]$Build = 'diag',
@@ -71,6 +78,10 @@ param(
 $ErrorActionPreference = 'Stop'
 $logsDir = Join-Path $env:LOCALAPPDATA 'ReVIctory\logs'
 $defaultBookmarks = Join-Path $env:LOCALAPPDATA 'ReVIctory\bench_bookmarks.toml'
+# The opt-in heavy street route at the spot bookmarked in-game (F9) on
+# 2026-12-08: x -661.28, y 477.10, street level, four 8 m glides. `-Street`
+# selects it; the default saved bookmarks/builtin cruise is unchanged.
+$streetRoute = Join-Path $PSScriptRoot 'bench\street_route.toml'
 
 function Parse-BenchLog {
     param([string]$Path)
@@ -277,7 +288,13 @@ if ($Bookmark) {
     Write-Host "Bookmarks append to: $defaultBookmarks" -ForegroundColor Green
 } else {
     if (-not $Config) {
-        if (Test-Path $defaultBookmarks) {
+        if ($Street) {
+            if (-not (Test-Path $streetRoute)) {
+                throw "Missing street route: $streetRoute"
+            }
+            $Config = $streetRoute
+            Write-Host "Running the heavy street route (bookmarked spot -661.28, 477.10): $Config" -ForegroundColor Green
+        } elseif (Test-Path $defaultBookmarks) {
             $Config = $defaultBookmarks
             Write-Host "Using saved bookmarks (idle + noclip cruise per spot): $Config" -ForegroundColor Green
         } else {
