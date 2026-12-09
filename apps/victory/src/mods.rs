@@ -34,14 +34,39 @@
 //! (the VIctory host ABI, version 1, [`title_mapped`]). ScriptHook VI's
 //! `shvi_core.dll` uses that to install its hooks; a plain trainer can ignore
 //! it.
+//!
+//! ## `modlist.toml`: enable/disable, order and dependencies
+//!
+//! A `modlist.toml` in either mods folder (see [`manifest`] for the format and
+//! the rules) chooses what the next start loads: entries load in `order` then
+//! file-name order, `enabled = false` keeps a mod out, `requires` puts a mod
+//! after the mods it needs, and a mod whose requirements are missing,
+//! disabled or themselves skipped is skipped with the reason. Files the
+//! manifest does not name load afterwards, alphabetically. A dependency cycle
+//! makes the manifest unusable, and a missing or invalid manifest means the
+//! old behavior — every scanned file loads, in scan order — with one warning.
+//!
+//! ## Per-mod logs
+//!
+//! Every mod the loader attempts gets
+//! `%LOCALAPPDATA%\revictory\mods-logs\<mod-name>.log`: a header with the
+//! ReVIctory and VIctory host ABI versions, the manifest's `version` (if any)
+//! and the local time, then the load result or the Windows error. Each log is
+//! held to [`MOD_LOG_MAX`] bytes; past that its earlier lines are dropped and
+//! one truncation note is left. The main log (and the console) gets one
+//! summary line per mod — `mod <name>: loaded`, `...: disabled` or
+//! `...: skipped <reason>` — and the per-mod detail stays in the per-mod log.
 
 use std::collections::HashSet;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use windows_sys::Win32::System::LibraryLoader::{
     LOAD_LIBRARY_SEARCH_DEFAULT_DIRS, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR,
 };
+
+mod manifest;
 
 /// The mods that loaded, as their paths and module handles, so that
 /// [`title_mapped`] can find `victory_on_title_mapped` in them.
@@ -144,10 +169,39 @@ fn mod_dirs_in(game_dir: &Path, local: Option<PathBuf>) -> Vec<PathBuf> {
     dirs
 }
 
+/// The folder the per-mod logs are written in:
+/// `%LOCALAPPDATA%\revictory\mods-logs`. `None` (no `%LOCALAPPDATA%`) means no
+/// per-mod logs; the main log still gets its summary lines.
+fn mod_logs_dir_in(local: Option<PathBuf>) -> Option<PathBuf> {
+    local.map(|local| local.join("revictory").join(MOD_LOG_DIR))
+}
+
 /// Whether `path` ends in `.dll` or `.asi`, in any case.
 fn is_mod(path: &Path) -> bool {
     path.extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("dll") || ext.eq_ignore_ascii_case("asi"))
+}
+
+/// Whether `name` is one normal file-name component: no folder separators, no
+/// `.`/`..`, no drive prefix, not empty.
+fn plain_file_name(name: &str) -> bool {
+    use std::path::Component;
+    let mut components = Path::new(name).components();
+    matches!(components.next(), Some(Component::Normal(_))) && components.next().is_none()
+}
+
+/// Whether `name` is a bare mod file name: one normal component with a `.dll`
+/// or `.asi` extension.
+fn plain_mod_file_name(name: &str) -> bool {
+    plain_file_name(name) && is_mod(Path::new(name))
+}
+
+/// The name a summary line and a per-mod log use for a mod: the file stem.
+fn mod_name(file: &str) -> String {
+    Path::new(file)
+        .file_stem()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default()
 }
 
 /// The `.dll` and `.asi` files under `dirs`, in load order: folder by folder,
@@ -188,12 +242,30 @@ fn scan(dirs: &[PathBuf]) -> Vec<PathBuf> {
 
 /// The loader's flow with its impure ends passed in: `mods` (the session's
 /// switches, read in [`load_mods`]) and `load` (`LoadLibraryExW`). Scans
-/// `dirs` and, only when the folder scan is on, loads each path with `load`,
-/// one by one. A mod that fails does not stop the rest. Returns the paths that
+/// `dirs`, applies a `modlist.toml` found there (see [`manifest`]), and, only
+/// when the folder scan is on, loads each mod it says to load with `load`, one
+/// by one. A mod that fails does not stop the rest. Returns the paths that
 /// loaded.
+///
+/// The tests' entry point: the real loader is [`load_paths_logged`] with the
+/// `%LOCALAPPDATA%` log folder, which a unit test cannot use without touching
+/// the environment.
+#[cfg(test)]
 fn load_paths(
     mods: Mods,
     dirs: &[PathBuf],
+    load: impl FnMut(&Path) -> Result<usize, u32>,
+) -> Vec<(PathBuf, usize)> {
+    load_paths_logged(mods, dirs, None, load)
+}
+
+/// [`load_paths`] writing each attempted mod's per-mod log under `logs_dir`
+/// (`None` in unit tests that only need the decisions, and on a system without
+/// `%LOCALAPPDATA%`).
+fn load_paths_logged(
+    mods: Mods,
+    dirs: &[PathBuf],
+    logs_dir: Option<&Path>,
     mut load: impl FnMut(&Path) -> Result<usize, u32>,
 ) -> Vec<(PathBuf, usize)> {
     match mods {
@@ -207,36 +279,104 @@ fn load_paths(
             return Vec::new();
         }
     }
+    let scanned = scan(dirs);
+    if scanned.is_empty() {
+        tracing::debug!("mods: no .dll/.asi files in the mods folders");
+        return Vec::new();
+    }
+    let timestamp = local_timestamp();
     let mut loaded = Vec::new();
-    for dll in scan(dirs) {
-        let name = dll
-            .file_stem()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        match load(&dll) {
-            Ok(module) => {
-                tracing::info!(mod_name = %name, path = %dll.display(), "mod loaded");
-                eprintln!("Mod {name} loaded ({}).", dll.display());
-                loaded.push((dll, module));
+    for planned in plan(dirs, &scanned) {
+        let name = mod_name(&planned.file_name);
+        let action = match planned.action.clone() {
+            manifest::Action::Load => match load(&planned.path) {
+                Ok(module) => {
+                    eprintln!("Mod {name} loaded ({}).", planned.path.display());
+                    write_mod_log(
+                        logs_dir,
+                        &planned,
+                        &timestamp,
+                        &format!("loaded: {}", planned.path.display()),
+                    );
+                    loaded.push((planned.path.clone(), module));
+                    manifest::Action::Load
+                }
+                Err(code) => {
+                    eprintln!(
+                        "Mod {name} did not load (Windows error {code}): running without it."
+                    );
+                    let action =
+                        manifest::Action::Skipped(format!("load failed (Windows error {code})"));
+                    write_mod_log(
+                        logs_dir,
+                        &planned,
+                        &timestamp,
+                        &format!("did not load: Windows error {code}"),
+                    );
+                    action
+                }
+            },
+            manifest::Action::Disabled => {
+                eprintln!("Mod {name} disabled by modlist.toml.");
+                manifest::Action::Disabled
             }
-            Err(code) => {
-                tracing::warn!(
-                    mod_name = %name,
-                    path = %dll.display(),
-                    error = code,
-                    "mod failed to load"
-                );
-                eprintln!("Mod {name} did not load (Windows error {code}): running without it.");
+            manifest::Action::Skipped(reason) => {
+                eprintln!("Mod {name} skipped: {reason}.");
+                manifest::Action::Skipped(reason)
             }
-        }
+        };
+        summary(&name, &action);
     }
     loaded
 }
 
+/// The loader's decisions: a usable manifest's [`manifest::plan`], or
+/// [`manifest::all_load`] with the one warning the fallback logs when the
+/// manifest is missing, invalid or has a dependency cycle.
+fn plan(dirs: &[PathBuf], scanned: &[PathBuf]) -> Vec<manifest::Planned> {
+    match manifest::read(dirs) {
+        manifest::Found::Absent => {
+            tracing::warn!(
+                "mods: no modlist.toml in the mods folders; loading every mod in scan order"
+            );
+            manifest::all_load(scanned)
+        }
+        manifest::Found::Invalid(reason) => {
+            tracing::warn!("mods: {reason}; loading every mod in scan order");
+            manifest::all_load(scanned)
+        }
+        manifest::Found::Valid {
+            path,
+            manifest: found,
+        } => match manifest::plan(&found, scanned) {
+            Ok(planned) => planned,
+            Err(error) => {
+                tracing::warn!(
+                    manifest = %path.display(),
+                    %error,
+                    "mods: unusable modlist.toml; loading every mod in scan order"
+                );
+                manifest::all_load(scanned)
+            }
+        },
+    }
+}
+
+/// Writes a mod's one main-log summary line: `mod <name>: loaded`, `...:
+/// disabled` or `...: skipped <reason>` (a failed load is a skip).
+fn summary(name: &str, action: &manifest::Action) {
+    let line = action.summary(name);
+    match action {
+        manifest::Action::Load | manifest::Action::Disabled => tracing::info!("{line}"),
+        manifest::Action::Skipped(_) => tracing::warn!("{line}"),
+    }
+}
+
 /// Loads the mods of the game folder that holds `title_exe`, before the title
 /// is mapped: `.dll` and `.asi` files in its `mods\` folder, then in
-/// `%LOCALAPPDATA%\revictory\mods` (see the module documentation). Nothing is
-/// loaded unless the session set `VICTORY_MODS=1`.
+/// `%LOCALAPPDATA%\revictory\mods` (see the module documentation), in the order
+/// a `modlist.toml` asks for. Nothing is loaded unless the session set
+/// `VICTORY_MODS=1`.
 ///
 /// This is `LoadLibraryExW`, so a mod's `DllMain` and the threads it starts run
 /// in the game's process.
@@ -245,13 +385,228 @@ pub fn load_mods(title_exe: &Path) {
         .parent()
         .filter(|dir| !dir.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    let loaded = load_paths(env_policy(), &mod_dirs(game_dir), load_library);
+    let dirs = mod_dirs(game_dir);
+    let logs = mod_logs_dir_in(std::env::var_os("LOCALAPPDATA").map(PathBuf::from));
+    let loaded = load_paths_logged(env_policy(), &dirs, logs.as_deref(), load_library);
     // Kept for `title_mapped`: a mod is only told where the title went if its
     // module (and so its exports) can still be asked.
     LOADED_MODS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .extend(loaded);
+}
+
+/// The cap on one per-mod log: a start appends a few lines, so this is many
+/// thousands of starts; past it the earlier lines are dropped.
+const MOD_LOG_MAX: u64 = 1 << 20;
+
+/// The one line a per-mod log that outgrew [`MOD_LOG_MAX`] starts with.
+const MOD_LOG_TRUNCATED: &str =
+    "[mods-logs] this file is held to 1 MiB; the earlier lines were dropped\n";
+
+/// The folder's name under `%LOCALAPPDATA%\revictory`.
+const MOD_LOG_DIR: &str = "mods-logs";
+
+/// The `<mod-name>.log` file name for the mod file `mod_file`, or `None` when
+/// no safe name can be made.
+///
+/// Only the file's stem is used, reduced to one plain Windows file name:
+/// separators and the other characters Windows refuses become `_`, trailing
+/// dots and spaces go, and a reserved device name (`CON`, `COM1`, ...) is
+/// prefixed with `_`. The result can only name a file directly in the log
+/// folder, never a path through it.
+fn mod_log_file_name(mod_file: &str) -> Option<String> {
+    if !plain_file_name(mod_file) {
+        return None;
+    }
+    let stem: String = Path::new(mod_file)
+        .file_stem()?
+        .to_string_lossy()
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let stem = stem.trim_end_matches(&['.', ' '][..]);
+    if stem.is_empty() {
+        return None;
+    }
+    let stem = if is_reserved_file_stem(stem) {
+        format!("_{stem}")
+    } else {
+        stem.to_owned()
+    };
+    Some(format!("{stem}.log"))
+}
+
+/// Whether `stem` is a Windows device name, which cannot be a file name even
+/// with an extension: `CON`, `NUL`, `AUX`, `PRN`, `COM1`-`COM9`, `LPT1`-`LPT9`.
+fn is_reserved_file_stem(stem: &str) -> bool {
+    let upper = stem.to_ascii_uppercase();
+    if matches!(upper.as_str(), "CON" | "NUL" | "AUX" | "PRN") {
+        return true;
+    }
+    ["COM", "LPT"].iter().any(|prefix| {
+        upper.strip_prefix(prefix).is_some_and(|rest| {
+            let bytes = rest.as_bytes();
+            bytes.len() == 1 && matches!(bytes[0], b'1'..=b'9')
+        })
+    })
+}
+
+/// The local time, `YYYY-MM-DD HH:MM:SS`, for a per-mod log header.
+fn local_timestamp() -> String {
+    use windows_sys::Win32::Foundation::SYSTEMTIME;
+    use windows_sys::Win32::System::SystemInformation::GetLocalTime;
+
+    let mut time = SYSTEMTIME {
+        wYear: 0,
+        wMonth: 0,
+        wDayOfWeek: 0,
+        wDay: 0,
+        wHour: 0,
+        wMinute: 0,
+        wSecond: 0,
+        wMilliseconds: 0,
+    };
+    // SAFETY: `time` is a valid writable `SYSTEMTIME`.
+    unsafe { GetLocalTime(&mut time) };
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+        time.wYear, time.wMonth, time.wDay, time.wHour, time.wMinute, time.wSecond
+    )
+}
+
+/// The text one attempt appends to a mod's log: a header with the host and ABI
+/// versions, the manifest's mod version (if any) and `timestamp`, then
+/// `outcome` and a blank line. Pure, so the header is tested without a file.
+fn mod_log_text(file_name: &str, version: Option<&str>, timestamp: &str, outcome: &str) -> String {
+    format!(
+        "=== ReVIctory mod log: {file_name} ===\n\
+         host: ReVIctory {} (VIctory host ABI {})\n\
+         mod version: {}\n\
+         started: {timestamp}\n\
+         {outcome}\n\n",
+        env!("CARGO_PKG_VERSION"),
+        TITLE_INFO_V1_VERSION,
+        version.unwrap_or("unknown")
+    )
+}
+
+/// What appending `block_len` bytes to a per-mod log that holds `existing`
+/// bytes does under `cap`: whether the old lines are dropped first (and the
+/// one [`MOD_LOG_TRUNCATED`] note written), and how much of the block fits.
+/// The file never grows past `cap`; a first write larger than the cap is cut
+/// instead of growing one unbounded file.
+fn log_fit(existing: u64, block_len: usize, cap: u64) -> (bool, usize) {
+    let note = MOD_LOG_TRUNCATED.len() as u64;
+    if existing == 0 {
+        return (false, (block_len as u64).min(cap) as usize);
+    }
+    if existing.saturating_add(block_len as u64) <= cap {
+        return (false, block_len);
+    }
+    if cap <= note {
+        // No room for the note itself: keep the file bounded and write only
+        // what fits, without the note.
+        return (false, (block_len as u64).min(cap) as usize);
+    }
+    let room = cap.saturating_sub(note) as usize;
+    (true, block_len.min(room))
+}
+
+/// Writes `planned`'s per-mod log under `logs_dir` when there is one: where it
+/// cannot be named or written, one warning, and the loader goes on.
+fn write_mod_log(
+    logs_dir: Option<&Path>,
+    planned: &manifest::Planned,
+    timestamp: &str,
+    outcome: &str,
+) {
+    let Some(dir) = logs_dir else {
+        return;
+    };
+    let Some(log_file) = mod_log_file_name(&planned.file_name) else {
+        tracing::warn!(
+            mod_file = %planned.file_name,
+            "mods: a per-mod log needs a plain file name; none written for this mod"
+        );
+        return;
+    };
+    if let Err(error) = victory_core::ensure_outside_repo(dir) {
+        tracing::warn!(
+            path = %dir.display(),
+            %error,
+            "mods: refusing to write the per-mod logs there"
+        );
+        return;
+    }
+    let text = mod_log_text(
+        &planned.file_name,
+        planned.version.as_deref(),
+        timestamp,
+        outcome,
+    );
+    if let Err(error) = write_mod_log_file(dir, &log_file, &text) {
+        tracing::warn!(
+            path = %dir.join(&log_file).display(),
+            %error,
+            "mods: cannot write the per-mod log"
+        );
+    }
+}
+
+/// Appends `text` to `<logs_dir>/<log_file>` under [`MOD_LOG_MAX`], dropping
+/// the earlier lines with one [`MOD_LOG_TRUNCATED`] note when it would not
+/// fit. `log_file` comes from [`mod_log_file_name`], so it is one plain file
+/// name.
+fn write_mod_log_file(logs_dir: &Path, log_file: &str, text: &str) -> std::io::Result<()> {
+    write_mod_log_file_capped(logs_dir, log_file, text, MOD_LOG_MAX)
+}
+
+/// [`write_mod_log_file`] with the cap passed in, for a small test cap.
+fn write_mod_log_file_capped(
+    logs_dir: &Path,
+    log_file: &str,
+    text: &str,
+    cap: u64,
+) -> std::io::Result<()> {
+    debug_assert!(
+        plain_file_name(log_file),
+        "{log_file:?} must be one file name"
+    );
+    std::fs::create_dir_all(logs_dir)?;
+    let path = logs_dir.join(log_file);
+    let existing = std::fs::metadata(&path).map_or(0, |meta| meta.len());
+    let (truncate, keep) = log_fit(existing, text.len(), cap);
+    let mut open = std::fs::OpenOptions::new();
+    open.create(true).write(true);
+    if truncate {
+        open.truncate(true);
+    } else {
+        open.append(true);
+    }
+    let mut file = open.open(&path)?;
+    if truncate {
+        file.write_all(MOD_LOG_TRUNCATED.as_bytes())?;
+    }
+    let end = floor_char_boundary(text, keep);
+    file.write_all(&text.as_bytes()[..end])?;
+    Ok(())
+}
+
+/// The largest character boundary at or below `index`: a cap can fall inside
+/// a multi-byte character of a lossy path.
+fn floor_char_boundary(text: &str, index: usize) -> usize {
+    let mut index = index.min(text.len());
+    while index > 0 && !text.is_char_boundary(index) {
+        index -= 1;
+    }
+    index
 }
 
 /// The size the VIctory host ABI gives `TitleInfo` version 1.
@@ -686,5 +1041,308 @@ mod tests {
             ]
         );
         assert_eq!(mod_dirs_in(&game, None), [game.join("mods")]);
+    }
+
+    /// A game folder with `files` in its `mods\` folder and, when given, a
+    /// `modlist.toml`, and the mods loading it tried, in order.
+    fn load_folder(manifest: Option<&str>, files: &[&str]) -> (tempfile::TempDir, Vec<String>) {
+        let tmp = tempfile::tempdir().unwrap();
+        let mods = tmp.path().join("game").join("mods");
+        for file in files {
+            touch(&mods.join(file), b"");
+        }
+        if let Some(text) = manifest {
+            fs::write(mods.join("modlist.toml"), text).unwrap();
+        }
+        let mut tried = Vec::new();
+        let loaded = load_paths(Mods::On, &[mods], |path| {
+            tried.push(path.file_name().unwrap().to_string_lossy().into_owned());
+            Ok(1)
+        });
+        assert_eq!(loaded.len(), tried.len());
+        (tmp, tried)
+    }
+
+    #[test]
+    fn a_manifest_orders_and_disables_mods() {
+        let (_tmp, tried) = load_folder(
+            Some(
+                r#"
+                [[mods]]
+                path = "c.dll"
+                order = 2
+
+                [[mods]]
+                path = "b.dll"
+                order = 1
+                enabled = false
+
+                [[mods]]
+                path = "a.dll"
+                order = 1
+                "#,
+            ),
+            &["a.dll", "b.dll", "c.dll"],
+        );
+        assert_eq!(
+            tried,
+            ["a.dll", "c.dll"],
+            "order then name, the disabled mod left out"
+        );
+    }
+
+    #[test]
+    fn a_manifest_skips_a_dependent_of_a_disabled_mod() {
+        let (_tmp, tried) = load_folder(
+            Some(
+                r#"
+                [[mods]]
+                path = "base.dll"
+                order = 1
+                enabled = false
+
+                [[mods]]
+                path = "top.asi"
+                order = 2
+                requires = ["base.dll"]
+                "#,
+            ),
+            &["base.dll", "top.asi"],
+        );
+        assert!(tried.is_empty(), "top needs a mod that is disabled");
+    }
+
+    #[test]
+    fn a_missing_manifest_loads_every_mod_in_scan_order() {
+        let (_tmp, tried) = load_folder(None, &["b.dll", "a.dll"]);
+        assert_eq!(tried, ["a.dll", "b.dll"]);
+    }
+
+    #[test]
+    fn an_invalid_manifest_loads_every_mod_in_scan_order() {
+        let (_tmp, tried) = load_folder(Some("[[mods]]\npath = 7\n"), &["b.dll", "a.dll"]);
+        assert_eq!(
+            tried,
+            ["a.dll", "b.dll"],
+            "the old behavior, with a warning"
+        );
+    }
+
+    #[test]
+    fn a_dependency_cycle_loads_every_mod_in_scan_order() {
+        let (_tmp, tried) = load_folder(
+            Some(
+                r#"
+                [[mods]]
+                path = "a.dll"
+                requires = ["b.dll"]
+
+                [[mods]]
+                path = "b.dll"
+                requires = ["a.dll"]
+                "#,
+            ),
+            &["b.dll", "a.dll"],
+        );
+        assert_eq!(tried, ["a.dll", "b.dll"]);
+    }
+
+    /// A game folder with `a.dll` and `b.dll` (and optionally a manifest) and
+    /// a `%LOCALAPPDATA%` stand-in.
+    fn load_folder_with_logs(
+        manifest: Option<&str>,
+        files: &[&str],
+        load: impl FnMut(&Path) -> Result<usize, u32>,
+    ) -> (tempfile::TempDir, PathBuf) {
+        let tmp = tempfile::tempdir().unwrap();
+        let mods = tmp.path().join("game").join("mods");
+        for file in files {
+            touch(&mods.join(file), b"");
+        }
+        if let Some(text) = manifest {
+            fs::write(mods.join("modlist.toml"), text).unwrap();
+        }
+        let logs = tmp.path().join("local").join("revictory").join("mods-logs");
+        load_paths_logged(Mods::On, &[mods], Some(&logs), load);
+        (tmp, logs)
+    }
+
+    #[test]
+    fn a_loaded_mod_gets_a_log_with_its_version_and_time() {
+        let (_tmp, logs) = load_folder_with_logs(
+            Some(
+                r#"
+                [[mods]]
+                path = "a.dll"
+                version = "3.1.4"
+                "#,
+            ),
+            &["a.dll"],
+            |_| Ok(1),
+        );
+        let text = fs::read_to_string(logs.join("a.log")).unwrap();
+        assert!(text.contains("=== ReVIctory mod log: a.dll ==="), "{text}");
+        assert!(text.contains("mod version: 3.1.4"), "{text}");
+        assert!(
+            text.contains(&format!("host: ReVIctory {}", env!("CARGO_PKG_VERSION"))),
+            "{text}"
+        );
+        assert!(text.contains("VIctory host ABI 1"), "{text}");
+        assert!(text.contains("started: "), "{text}");
+        assert!(text.contains("loaded: "), "{text}");
+        assert!(
+            text.ends_with("\n\n"),
+            "the entry ends with the blank line: {text:?}"
+        );
+    }
+
+    #[test]
+    fn a_mod_that_fails_to_load_gets_its_windows_error_in_its_log() {
+        let (_tmp, logs) = load_folder_with_logs(None, &["a.dll"], |_| Err(5));
+        let text = fs::read_to_string(logs.join("a.log")).unwrap();
+        assert!(text.contains("did not load: Windows error 5"), "{text}");
+        assert!(text.contains("mod version: unknown"), "{text}");
+    }
+
+    #[test]
+    fn disabled_and_skipped_mods_get_no_per_mod_log() {
+        let (_tmp, logs) = load_folder_with_logs(
+            Some(
+                r#"
+                [[mods]]
+                path = "a.dll"
+                enabled = false
+
+                [[mods]]
+                path = "b.dll"
+                requires = ["gone.dll"]
+                "#,
+            ),
+            &["a.dll", "b.dll"],
+            |_| Ok(1),
+        );
+        assert!(!logs.join("a.log").exists(), "a is disabled, not attempted");
+        assert!(!logs.join("b.log").exists(), "b is skipped, not attempted");
+    }
+
+    #[test]
+    fn a_per_mod_log_stays_bounded_with_one_truncation_note() {
+        let tmp = tempfile::tempdir().unwrap();
+        const CAP: u64 = 512;
+        write_mod_log_file_capped(tmp.path(), "a.log", &"a".repeat(100), CAP).unwrap();
+        write_mod_log_file_capped(tmp.path(), "a.log", &"b".repeat(100), CAP).unwrap();
+        let first = fs::read(tmp.path().join("a.log")).unwrap();
+        assert_eq!(first.len(), 200, "both entries fit");
+        assert!(!String::from_utf8_lossy(&first).contains(MOD_LOG_TRUNCATED));
+        assert_eq!(
+            first.iter().filter(|byte| **byte == b'\n').count(),
+            0,
+            "the blocks have no newlines of their own"
+        );
+
+        write_mod_log_file_capped(tmp.path(), "a.log", &"c".repeat(500), CAP).unwrap();
+        let text = fs::read_to_string(tmp.path().join("a.log")).unwrap();
+        assert_eq!(text.matches(MOD_LOG_TRUNCATED.trim_end()).count(), 1);
+        assert!(text.starts_with(MOD_LOG_TRUNCATED), "{text:?}");
+        assert_eq!(
+            fs::metadata(tmp.path().join("a.log")).unwrap().len(),
+            CAP,
+            "the file is kept at the cap"
+        );
+        assert!(text.ends_with(&"c".repeat(512 - MOD_LOG_TRUNCATED.len())));
+    }
+
+    #[test]
+    fn the_cap_boundary_is_inclusive() {
+        // Room for the whole block: appended.
+        assert_eq!(log_fit(100, 300, 400), (false, 300));
+        // One byte over: the old lines go and the note takes their place.
+        assert_eq!(log_fit(100, 301, 400), (true, 301));
+        // A block larger than the room after the note is cut to what fits.
+        assert_eq!(
+            log_fit(399, 1000, 400),
+            (true, 400 - MOD_LOG_TRUNCATED.len())
+        );
+        // A first write is cut to the cap instead of growing an unbounded file.
+        assert_eq!(log_fit(0, 5000, 400), (false, 400));
+    }
+
+    #[test]
+    fn per_mod_log_names_are_plain_file_names() {
+        assert_eq!(mod_log_file_name("a.dll").as_deref(), Some("a.log"));
+        assert_eq!(mod_log_file_name("Mod.ASI").as_deref(), Some("Mod.log"));
+        assert_eq!(
+            mod_log_file_name("a:b.dll").as_deref(),
+            None,
+            "a drive/stream colon is not one plain name"
+        );
+        for path in [
+            r"..\evil.dll",
+            "../evil.dll",
+            r"sub\a.dll",
+            "sub/a.dll",
+            "..",
+            ".",
+            "",
+        ] {
+            assert_eq!(mod_log_file_name(path), None, "{path:?}");
+        }
+        // Reserved device names are made usable, never opened as devices.
+        assert_eq!(mod_log_file_name("con.dll").as_deref(), Some("_con.log"));
+        assert_eq!(mod_log_file_name("Lpt9.asi").as_deref(), Some("_Lpt9.log"));
+        assert_eq!(mod_log_file_name("nul.dll").as_deref(), Some("_nul.log"));
+        assert_eq!(mod_log_file_name("com0.dll").as_deref(), Some("com0.log"));
+    }
+
+    #[test]
+    fn the_logs_folder_is_under_the_user_folder() {
+        let local = PathBuf::from(r"C:\Users\me\AppData\Local");
+        assert_eq!(
+            mod_logs_dir_in(Some(local)),
+            Some(PathBuf::from(
+                r"C:\Users\me\AppData\Local\revictory\mods-logs"
+            ))
+        );
+        assert_eq!(mod_logs_dir_in(None), None);
+    }
+
+    #[test]
+    fn the_log_header_names_the_host_versions_the_mod_and_the_time() {
+        let text = mod_log_text(
+            "a.dll",
+            Some("1.2.3"),
+            "2026-12-09 15:12:03",
+            "loaded: C:\\m\\a.dll",
+        );
+        assert!(
+            text.starts_with("=== ReVIctory mod log: a.dll ==="),
+            "{text}"
+        );
+        assert!(text.contains("VIctory host ABI 1"), "{text}");
+        assert!(text.contains("mod version: 1.2.3"), "{text}");
+        assert!(text.contains("started: 2026-12-09 15:12:03"), "{text}");
+        assert!(text.contains("loaded: C:\\m\\a.dll"), "{text}");
+        let without = mod_log_text("b.asi", None, "2026-12-09 15:12:03", "loaded: b.asi");
+        assert!(without.contains("mod version: unknown"), "{without}");
+    }
+
+    #[test]
+    fn the_local_timestamp_looks_like_a_date_and_a_time() {
+        let stamp = local_timestamp();
+        assert_eq!(stamp.len(), "YYYY-MM-DD HH:MM:SS".len(), "{stamp}");
+        assert_eq!(stamp.as_bytes()[4], b'-');
+        assert_eq!(stamp.as_bytes()[10], b' ');
+        assert_eq!(stamp.as_bytes()[13], b':');
+    }
+
+    #[test]
+    fn a_cap_inside_a_multi_byte_character_still_writes_whole_text() {
+        let text = format!("prefix {}", "é".repeat(500));
+        // An index in the middle of the first `é` (two bytes).
+        let inside = "prefix ".len() + 1;
+        assert!(!text.is_char_boundary(inside));
+        assert_eq!(floor_char_boundary(&text, inside), "prefix ".len());
+        assert_eq!(floor_char_boundary(&text, 0), 0);
+        assert_eq!(floor_char_boundary(&text, text.len()), text.len());
     }
 }

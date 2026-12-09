@@ -293,6 +293,57 @@ dependencies resolve beside it (and in the default system folders), and nowhere 
 Each loaded mod is named in the log and on the console; a mod that fails to load is
 named with its Windows error, and the game starts without it.
 
+### Mod list: enable/disable, order and dependencies
+
+A `modlist.toml` in either mods folder decides what the next start loads. The game
+folder's `mods\modlist.toml` is read first, then
+`%LOCALAPPDATA%\revictory\mods\modlist.toml`; the first one found is the one used. The
+format is a list of `[[mods]]` tables:
+
+```toml
+# mods\modlist.toml
+[[mods]]
+path = "shvi_core.dll"   # a file name in either mods folder, never a path
+enabled = true           # default true
+order = 10               # ascending; ties broken by file name; default 0
+requires = ["base.asi"]  # other entries that must load first
+version = "1.2.0"        # optional; shown in the mod's log header
+
+[[mods]]
+path = "trainer.asi"
+enabled = false
+```
+
+- Listed mods load first, in `order` then file-name order; the files the manifest does
+  not name load afterwards, alphabetically. The list controls the scan, it is not an
+  allowlist: a mod left out still loads.
+- `enabled = false` keeps a mod out (`mod <name>: disabled` in the log).
+- `requires` names other entries in the same manifest that must load first. A mod
+  whose requirement is missing, disabled, or itself skipped is skipped with the reason
+  (`mod <name>: skipped requires base.asi (disabled)`), and a dependency loads before
+  the mod that needs it. A file the manifest does not list is not an entry and cannot
+  satisfy a requirement.
+- Mods that require each other - a dependency cycle - make the manifest unusable: it is
+  ignored and every mod loads, with one warning.
+- A missing or invalid manifest also means the old behavior, every mod loads in scan
+  order, with one warning. A `path` that is not a bare `.dll`/`.asi` file name
+  (folders, `..`, another extension), a duplicate entry and an unknown field are all
+  invalid.
+
+### Per-mod logs
+
+Each mod the loader attempts gets its own log at
+`%LOCALAPPDATA%\revictory\mods-logs\<mod-name>.log`, created when the loader tries it: a
+header with the ReVIctory version, the VIctory host ABI version, the manifest's
+`version` (if any) and the local time, then the load result or the Windows error, and a
+blank line. Each file is held to 1 MiB: past that its earlier lines are dropped and one
+truncation note is left, so the folder cannot grow without bound.
+
+The main log and the console still get one summary line per mod: `mod <name>: loaded`,
+`mod <name>: disabled`, or `mod <name>: skipped <reason>` (a failed `LoadLibraryExW` is
+a skip with its Windows error). A mod's own version and the detail of a load live in
+its per-mod log.
+
 `VICTORY_NO_MODS=1` turns every loader path off, and it wins over all of them: the
 `mods\` scan, `VICTORY_LOAD_DLLS`, and the `victory_on_title_mapped` call below. Set
 both when a session must run without mods even though the folders and the environment
