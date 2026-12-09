@@ -1379,18 +1379,21 @@ fn wake_decoder() {
         decoder_thread(std::thread::Builder::new()
             .name("larp XMA decoder".into())
             .spawn(move || {
-                // In the sound class the decoder keeps its priority (+1 by
-                // default) and MMCSS schedules it; no override on top.
+                // The priority (+1 by default) is set before the thread joins
+                // the sound class. Keep that order: `SetThreadPriority` after
+                // joining sets a base priority that MMCSS does not raise again,
+                // so the decoder would drop out of Pro Audio's range. If the
+                // class is refused, the thread still keeps its +1.
                 #[cfg(windows)]
                 {
                     use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
-                    if classed {
-                        let class = sound_class().map(keep_sound_class).is_some();
-                        tracing::info!(class, priority, "XMA decoder: sound class, keeps its priority");
-                    }
                     if priority != 0 {
                         // SAFETY: this thread's own priority.
                         unsafe { SetThreadPriority(GetCurrentThread(), priority) };
+                    }
+                    if classed {
+                        let class = sound_class().map(keep_sound_class).is_some();
+                        tracing::info!(class, priority, "XMA decoder: sound class, keeps its priority");
                     }
                 }
                 let mut busy = Vec::new();
