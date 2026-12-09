@@ -35,6 +35,10 @@ use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentThreadS
 const EXCEPTION_CONTINUE_SEARCH: i32 = 0;
 /// Frames listed per report.
 pub(crate) const MAX_FRAMES: usize = 40;
+/// Words of the title's per-thread TLS block kept beside an assertion's
+/// report: the first 64 (512 bytes, the block's head — the part most code
+/// keeps its own state in).
+pub(crate) const MAX_TLS_WORDS: usize = 64;
 
 /// Memory saved to files when a crash is reported: (address, length, file).
 #[cfg(feature = "diagnostics")]
@@ -112,6 +116,61 @@ fn title_output() -> String {
         return String::new();
     };
     said.iter().map(|l| format!("  title said: {l}\n")).collect()
+}
+
+/// The title's TLS block words as report lines, eight per line with their
+/// byte offsets in the block; at most [`MAX_TLS_WORDS`] words. Pure: the
+/// report test passes the words a live block would have.
+pub(crate) fn tls_words_lines(words: &[u64]) -> Vec<String> {
+    let kept: Vec<(usize, u64)> = words.iter().copied().take(MAX_TLS_WORDS).enumerate().collect();
+    kept.chunks(8)
+        .map(|chunk| {
+            let mut line = String::from("  title tls:");
+            for &(i, word) in chunk {
+                line.push_str(&format!(" +{:#05x}={word:016x}", i * 8));
+            }
+            line
+        })
+        .collect()
+}
+
+/// The words of the current thread's block of the title's static TLS (the
+/// array entry `tls::image_tls_index()` names), up to [`MAX_TLS_WORDS`].
+/// Every read is `ReadProcessMemory`, so a bad index or block pointer ends
+/// the dump instead of faulting the reporter; `None` when nothing could be
+/// read (before the title's block exists, say).
+#[cfg(target_arch = "x86_64")]
+fn current_title_tls_words() -> Option<Vec<u64>> {
+    let index = crate::tls::image_tls_index() as usize;
+    let array: usize;
+    // SAFETY: reads TEB.ThreadLocalStoragePointer, an address, on this thread.
+    unsafe { std::arch::asm!("mov {}, gs:[0x58]", out(reg) array) };
+    let slot_at = array.checked_add(index.checked_mul(size_of::<usize>())?)?;
+    let mut slot = [0u8; 8];
+    if !read_memory(slot_at, &mut slot) {
+        return None;
+    }
+    let block = usize::from_ne_bytes(slot);
+    if block == 0 {
+        return None;
+    }
+    let mut words = Vec::with_capacity(MAX_TLS_WORDS);
+    for i in 0..MAX_TLS_WORDS {
+        let Some(at) = block.checked_add(i * 8) else {
+            break;
+        };
+        let mut word = [0u8; 8];
+        if !read_memory(at, &mut word) {
+            break;
+        }
+        words.push(u64::from_ne_bytes(word));
+    }
+    (!words.is_empty()).then_some(words)
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn current_title_tls_words() -> Option<Vec<u64>> {
+    None
 }
 
 /// Installs the handlers; call once before running title code.
@@ -627,6 +686,20 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
     for (i, pc) in unwind(*context).into_iter().enumerate() {
         line(format!("  #{i:<2} {}", locate(pc as usize)));
     }
+    if code == EXCEPTION_BREAKPOINT {
+        // A title assertion is an `int3`: its thread's block of the title's
+        // static TLS is the per-thread state the failing code kept (engine
+        // pointer tables, task queues). Bounded, and read with
+        // `ReadProcessMemory` only: the reporter must not fault itself.
+        match current_title_tls_words() {
+            Some(words) => {
+                for l in tls_words_lines(&words) {
+                    line(l);
+                }
+            }
+            None => line("  title tls: not readable".to_owned()),
+        }
+    }
     if to_file {
         let said = title_output();
         eprint!("{said}");
@@ -1127,6 +1200,30 @@ mod tests {
     /// A frame we expect [`unwind`] to report: the helper it is in, and the
     /// helper's name for the message.
     type Expected = (&'static str, fn() -> Captured);
+
+    #[test]
+    fn tls_words_are_dumped_eight_to_a_line_with_their_offsets() {
+        // Nothing to say for an empty block.
+        assert!(tls_words_lines(&[]).is_empty());
+        // Eight words a line, hex with the word's byte offset in the block.
+        let lines = tls_words_lines(&[1, 2, 0xdead_beef]);
+        assert_eq!(
+            lines,
+            ["  title tls: +0x000=0000000000000001 +0x008=0000000000000002 +0x010=00000000deadbeef"]
+        );
+        // A full block is eight lines; anything past the first 64 words is
+        // left out (the dump is bounded).
+        let many: Vec<u64> = (0..MAX_TLS_WORDS as u64 + 9).collect();
+        let lines = tls_words_lines(&many);
+        assert_eq!(lines.len(), MAX_TLS_WORDS / 8);
+        assert_eq!(
+            lines.last().unwrap(),
+            "  title tls: +0x1c0=0000000000000038 +0x1c8=0000000000000039 +0x1d0=000000000000003a \
+             +0x1d8=000000000000003b +0x1e0=000000000000003c +0x1e8=000000000000003d \
+             +0x1f0=000000000000003e +0x1f8=000000000000003f"
+        );
+        assert!(!lines.iter().any(|line| line.contains("+0x200=")), "the 65th word is not kept");
+    }
 
     #[test]
     fn bounds_unwind_allocations_and_saves() {
