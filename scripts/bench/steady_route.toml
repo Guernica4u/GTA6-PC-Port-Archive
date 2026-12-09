@@ -59,16 +59,21 @@ name = "steady_idle"
 settle_s = 2.0
 seconds = 8.0
 
-# Slow pass back down the street (heading offset 180, ground level z_offset 0),
-# human walking speed 1.5 m/s for 6 s = 9 m. Same direction as the built-in
-# cruise's final leg: it follows the street instead of flying through buildings.
+# Slow pass back down the street: explicit street coordinates along the road axis
+# (west from the spot, the reverse of the street route's east leg), ground level
+# z_offset 0, human walking speed 1.5 m/s for 15 m = 10 s.
 [[step]]
 type = "glide"
 name = "steady_back"
-heading_offset = 180.0
+x = -661.28
+y = 477.1
+z = 3.3
+to_x = -676.28
+to_y = 477.1
+to_z = 3.3
 z_offset = 0.0
 speed = 1.5
-seconds = 6.0
+distance = 15.0
 settle_s = 0.0
 measure = true
 exit_vehicle = false
