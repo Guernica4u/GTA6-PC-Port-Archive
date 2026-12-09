@@ -2,7 +2,7 @@
 # with the left stick held so the controller is continuously touched and the
 # title's idle/demo camera cannot take over.
 #
-# The ped must be on foot: free_player runs twice (Y + a 2 s left-stick nudge,
+# The ped must be on foot, then turned away from the spawn wall: free_player runs twice (Y + a 2 s left-stick nudge,
 # then again) with waits between, so a car/spawn-scenario does not leave him
 # driving while the walk step holds the stick. No teleport (it dropped the ped),
 # no camera look, no vehicles, no falls, no collision changes, no damage, no
@@ -44,6 +44,18 @@ free_move_s = 1.5
 [[step]]
 type = "wait"
 seconds = 1.5
+
+# Turn the camera (and so the walking direction) about 90 degrees right first, so
+# the measured walk goes along the street instead of into the spawn wall.
+[[step]]
+type = "hold"
+name = "turn_away_from_wall"
+seconds = 1.5
+rx = 1.0
+
+[[step]]
+type = "wait"
+seconds = 0.5
 
 [[step]]
 type = "measure"
