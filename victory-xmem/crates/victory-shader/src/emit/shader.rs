@@ -129,6 +129,8 @@ pub const USER_MEMORY_CARD: u32 = 0x10A;
 /// sample mask variant: bit `(x & 1) | (y & 1) << 1` enables the pixel at that
 /// position in its 2x2 quad; clear bits are killed at entry (`kill_by_quad_mask`).
 pub const USER_QUAD_MASK: u32 = 0x10B;
+/// Original four 16-bit pixel sample masks, packed into two dwords.
+pub const USER_PIXEL_SAMPLES: u32 = 0x10F;
 /// The DXIL operation of ours the node test is written as on such a host:
 /// a descriptor (four dwords), a 64-bit node pointer (two), the ray's
 /// extent, origin, direction and inverse direction (ten floats); four
@@ -1115,6 +1117,28 @@ impl Shader {
     /// read from input element `position` (`SV_Position`, the pixel's centre).
     /// A killed pixel goes on as a helper of its quad: it writes no target,
     /// no depth or stencil and stores nothing.
+    pub(crate) fn quad_sample_field(&mut self, block: usize, position: usize, low: V, high: V) -> V {
+        use super::bitcode::{Bin, Cast, pred};
+        self.inputs[position].usage |= 0b11;
+        let one = self.m.i32(1);
+        let parity = |s: &mut Self, col: u8| {
+            let args = [s.m.i32(position as u32), s.m.i32(0), s.m.i8(col), s.m.undef(s.t.i32)];
+            let f = s.op(block, "loadInput.f32", Attr::ReadNone, s.t.f32, 4, &args);
+            let i = s.m.cast(block, Cast::FpToUi, f, s.t.i32);
+            s.m.bin(block, Bin::And, i, one)
+        };
+        let x = parity(self, 0);
+        let y = parity(self, 1);
+        let zero = self.m.i32(0);
+        let upper = self.m.cmp(block, pred::NE, y, zero);
+        let word = self.m.select(block, upper, high, low);
+        let four = self.m.i32(4);
+        let shift = self.m.bin(block, Bin::Shl, x, four);
+        let bits = self.m.bin(block, Bin::LShr, word, shift);
+        let mask = self.m.i32(0xffff);
+        self.m.bin(block, Bin::And, bits, mask)
+    }
+
     pub(crate) fn kill_by_quad_mask(&mut self, block: usize, position: usize, mask: V) {
         use super::bitcode::{Bin, Cast, pred};
         self.inputs[position].usage |= 0b11;

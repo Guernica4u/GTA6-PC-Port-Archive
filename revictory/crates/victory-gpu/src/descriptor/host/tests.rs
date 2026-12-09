@@ -2313,3 +2313,86 @@ fn unpin_forgotten_title_slots_writes_type_matched_null_descriptors() {
     // SAFETY: plain device query.
     assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
 }
+
+#[test]
+fn make_listed_reuses_mirror_cache_and_constant_raw_uses_held() {
+    use std::sync::atomic::Ordering;
+    let Some(host) = host() else { return };
+    let Some(heap) = HostHeap::new(false, 64) else { return };
+    let Some((buf, _)) = host.shared_buffer(4096) else { return };
+    // SAFETY: live D3D12 buffer.
+    let gpu = unsafe { buf.GetGPUVirtualAddress() };
+
+    let base = heap.dynamic(4).expect("allocate 4 dynamic slots");
+    let mut held = Held::default();
+
+    // 1) `constant_raw_at` writes directly using `(offset, width)` and holds via `held`,
+    //    leaving `heap.kept` untouched (zero per-slot atomic swap / retirement).
+    assert!(heap.constant_raw_at(base, &buf, gpu + 16, 16, 4096, 64, Some(&mut held)));
+    assert!(heap.kept[base as usize].load(Ordering::Acquire).is_null());
+    assert!(heap.twins[base as usize].load(Ordering::Relaxed));
+    assert_eq!(held.len(), 1);
+    // Unaligned offset or out-of-range offset must fail cleanly.
+    assert!(!heap.constant_raw_at(base + 1, &buf, gpu + 4, 4, 4096, 64, Some(&mut held)));
+    assert!(!heap.constant_raw_at(base + 1, &buf, gpu + 4096, 4096, 4096, 64, Some(&mut held)));
+
+    // 2) `constant_at_offset` uses known offset directly and holds via `held`.
+    heap.constant_at_offset(base + 1, &buf, gpu + 256, 256, 256, Some(&mut held));
+    assert!(heap.kept[(base + 1) as usize].load(Ordering::Acquire).is_null());
+    assert!(heap.twins[(base + 1) as usize].load(Ordering::Relaxed));
+    assert_eq!(held.len(), 1);
+
+    // 3) `make_listed` populates `MirrorCache` on recording 1 and reuses it on recording 2.
+    let backing = vec![0u64; 1 << 11];
+    let addr = (backing.as_ptr() as u64).next_multiple_of(4096);
+    let shadow_key = addr as usize;
+    crate::shadow::register(shadow_key, addr, 4096);
+    let resource: [u32; 14] = [1, 0, 0, 0, 4096, 0, 1, 1 | (1 << 16), 0, 1, 0, 1, 0, 0];
+    let mut desc = [0u32; 16];
+    desc[..10].copy_from_slice(&[39, 1, 5768, 0, 0, 0, 1024, 0, 1, 0]);
+    desc[10] = addr as u32;
+    desc[11] = (addr >> 32) as u32;
+    let [i, generation] = super::super::words_for(View::Placed(false, resource, desc));
+    let words = [super::super::VIEW_TAG, i, generation];
+    let key = u64::from(generation) << 32 | u64::from(i);
+
+    let rec1 = 0x5A17_0001u64;
+    let rec2 = 0x5A17_0002u64;
+    let mut pending = PendingCopies::new();
+    let l1 = heap
+        .make_listed(rec1, words, base + 2, Some(&mut held), &mut pending)
+        .expect("make_listed on rec1");
+    pending.flush();
+    let ListedSlot::Mirror(kind1) = l1 else {
+        panic!("expected buffer view to be served directly from MirrorCache");
+    };
+    assert_eq!(
+        mirror_cache_view_with(key, |v| matches!(v, View::Placed(false, r, _) if r[0] == 1)),
+        Some(true)
+    );
+    // Verify `MirrorCache` was populated with `key` during `rec1` and `LIST_VIEWS` was bypassed.
+    let cached_after_rec1 = MIRROR_CACHE.with(|c| c.borrow().as_ref().is_some_and(|m| m.made.contains_key(&key)));
+    assert!(cached_after_rec1, "make_listed should populate MirrorCache for buffer views");
+
+    // Second distinct recording must reuse `MirrorCache` directly without touching `ListViews`.
+    let l2 = heap
+        .make_listed(rec2, words, base + 3, Some(&mut held), &mut pending)
+        .expect("make_listed on rec2");
+    pending.flush();
+    let ListedSlot::Mirror(kind2) = l2 else {
+        panic!("expected buffer view on rec2 to hit MirrorCache directly");
+    };
+    assert_eq!(kind1, kind2);
+
+    list_views_done(rec1);
+    list_views_done(rec2);
+    heap.null_range(base, 4);
+    heap.release(base, 4);
+    drop(held);
+    crate::shadow::unregister(shadow_key, addr);
+    drop(backing);
+    crate::host::drain_retired_for_test();
+    assert_eq!(crate::host::references(&buf), 1);
+    // SAFETY: plain device query.
+    assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
+}

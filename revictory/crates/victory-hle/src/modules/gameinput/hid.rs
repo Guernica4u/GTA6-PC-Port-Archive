@@ -175,6 +175,16 @@ fn gain() -> f32 {
     *GAIN
 }
 
+/// `VICTORY_DS_RUMBLE_V1=1`: use the legacy (`valid_flag0` bit 0) rumble
+/// emulation instead of Sony's firmware >= 2.24 improved one (`valid_flag2`
+/// bit 2), for a controller whose firmware cannot do the latter.
+fn rumble_v1() -> bool {
+    static V1: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        std::env::var_os("VICTORY_DS_RUMBLE_V1").is_some_and(|v| v == "1")
+    });
+    *V1
+}
+
 /// `VICTORY_DUALSENSE_RUMBLE=0`: leave the motors alone.
 fn rumble_on() -> bool {
     static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
@@ -204,6 +214,13 @@ fn generic_hid_on() -> bool {
 /// The output report that sets the motors (`low` the left, low-frequency
 /// one; `high` the right), `length` bytes as the device declares its
 /// output reports. Lights are left as they are.
+///
+/// On a DualSense the rumble emulation mode is selected whenever
+/// `audio_haptics_active` is false (including zero motor levels so
+/// `SetRumbleState(0, 0)` cleanly stops active HID rumble on Bluetooth or
+/// non-streaming USB). While `audio_haptics_active` is true the mode-select
+/// bits (`valid_flag0` 0x01/0x02 and `valid_flag2` 0x04) stay clear so USB
+/// channels 3 and 4 remain unmuted for audio haptics.
 pub(super) fn sony_rumble(
     pad: Sony,
     bluetooth: bool,
@@ -211,9 +228,13 @@ pub(super) fn sony_rumble(
     low: u16,
     high: u16,
     seq: u8,
+    audio_haptics_active: bool,
 ) -> Vec<u8> {
     let (low, high) = ((low >> 8) as u8, (high >> 8) as u8);
-    let mut r = vec![0u8; length.max(if bluetooth { 78 } else { 32 })];
+    // A DualSense USB report is 48 bytes so `valid_flag2` (byte 39) and the
+    // light-bar fields (bytes 45..47) fit; Windows declares 48 anyway.
+    let min_usb = if pad == Sony::DualSense { 48 } else { 32 };
+    let mut r = vec![0u8; length.max(if bluetooth { 78 } else { min_usb })];
     // Where the common part (flags, then the right and left motors) starts.
     let common = match (pad, bluetooth) {
         (Sony::DualSense, false) => {
@@ -236,18 +257,31 @@ pub(super) fn sony_rumble(
             3
         }
     };
-    // DualSense: compatible vibration and haptics select. DualShock 4: the
-    // motors only (not the light bar).
-    r[common] = match pad {
-        Sony::DualSense => 0x03,
-        Sony::DualShock4 => 0x01,
-    };
-    let motors = match pad {
-        Sony::DualSense => common + 2,
-        Sony::DualShock4 => common + 3,
-    };
-    r[motors] = high;
-    r[motors + 1] = low;
+    match pad {
+        // DualShock 4: the motors only (not the light bar, which
+        // `dualsense.rs` writes on its own reports).
+        Sony::DualShock4 => {
+            r[common] = 0x01;
+            r[common + 3] = high;
+            r[common + 4] = low;
+        }
+        // DualSense: HID rumble emulation whenever the actuators are not
+        // owned by the USB audio-haptics stream (including `(0, 0)` so active
+        // rumble is explicitly stopped on Bluetooth and non-streaming USB).
+        Sony::DualSense => {
+            if !audio_haptics_active {
+                r[common] |= 0x02; // DS_OUTPUT_VALID_FLAG0_HAPTICS_SELECT
+                if rumble_v1() {
+                    r[common] |= 0x01; // DS_OUTPUT_VALID_FLAG0_COMPATIBLE_VIBRATION
+                } else if common + 38 < r.len() {
+                    // DS_OUTPUT_VALID_FLAG2_COMPATIBLE_VIBRATION2 (firmware >= 2.24)
+                    r[common + 38] |= 0x04;
+                }
+                r[common + 2] = high;
+                r[common + 3] = low;
+            }
+        }
+    }
     // A Bluetooth report is 78 bytes with its CRC in the last four, where the
     // pad reads it, whatever the length the device declares: Windows declares
     // 547 for a DualSense (its longest report), and a CRC at the end of that
@@ -583,6 +617,40 @@ mod host {
             let Some((sony, handle, bluetooth, length)) = &pad.output else {
                 return;
             };
+            // While USB audio haptics streams to a wired DualSense its voice-coil
+            // motors must stay out of HID rumble emulation (selecting it mutes USB
+            // channels 3-4): fuse the title's scalar levels into the actuator
+            // stream, and send one report with the mode bits cleared if HID
+            // rumble was active before the stream started.
+            if *sony == Sony::DualSense && !*bluetooth && super::super::usb_haptics_streaming() {
+                if let Some(sink) = super::super::rumble_sink() {
+                    sink(
+                        f32::from(low) / f32::from(u16::MAX),
+                        f32::from(high) / f32::from(u16::MAX),
+                    );
+                }
+                let mut last = super::super::lock(&pad.rumble);
+                if (last.0, last.1) != (0, 0) {
+                    let seq = last.2;
+                    last.0 = 0;
+                    last.1 = 0;
+                    last.2 = seq.wrapping_add(1);
+                    let report = sony_rumble(*sony, *bluetooth, *length, 0, 0, seq, true);
+                    let mut written = 0;
+                    // SAFETY: the report outlives the call; a failed write (the
+                    // pad went away) is noticed by its reader.
+                    unsafe {
+                        WriteFile(
+                            handle.0,
+                            report.as_ptr(),
+                            report.len() as u32,
+                            &mut written,
+                            std::ptr::null_mut(),
+                        )
+                    };
+                }
+                return;
+            }
             // The report keeps the high byte: scale the level before it.
             let level = |v: u16| (((f32::from(v) / 255.0) * gain()).clamp(0.0, 255.0) as u16) << 8;
             let (low, high) = (level(low), level(high));
@@ -594,7 +662,7 @@ mod host {
             last.0 = low;
             last.1 = high;
             last.2 = seq.wrapping_add(1);
-            let report = sony_rumble(*sony, *bluetooth, *length, low, high, seq);
+            let report = sony_rumble(*sony, *bluetooth, *length, low, high, seq, false);
             let mut written = 0;
             // SAFETY: the report outlives the call; a failed write (the pad
             // went away) is noticed by its reader.
@@ -976,32 +1044,62 @@ mod tests {
 
     #[test]
     fn rumble_reports_put_the_motors_where_sony_reads_them() {
-        let r = sony_rumble(Sony::DualSense, false, 48, 0xFF00, 0x8000, 0);
+        let r = sony_rumble(Sony::DualSense, false, 48, 0xFF00, 0x8000, 0, false);
         assert_eq!(r.len(), 48);
-        assert_eq!(&r[..5], &[0x02, 0x03, 0x00, 0x80, 0xFF]);
-        let r = sony_rumble(Sony::DualShock4, false, 32, 0x1000, 0x2000, 0);
+        assert_eq!(&r[..5], &[0x02, 0x02, 0x00, 0x80, 0xFF]);
+        let r = sony_rumble(Sony::DualShock4, false, 32, 0x1000, 0x2000, 0, false);
         assert_eq!(r.len(), 32);
         assert_eq!(&r[..6], &[0x05, 0x01, 0x00, 0x00, 0x20, 0x10]);
         for pad in [Sony::DualSense, Sony::DualShock4] {
-            let r = sony_rumble(pad, true, 78, 0xFFFF, 0, 0);
+            let r = sony_rumble(pad, true, 78, 0xFFFF, 0, 0, false);
             assert_eq!(r.len(), 78);
             let crc = crc32(&[&[0xA2], &r[..74]]);
             assert_eq!(&r[74..], &crc.to_le_bytes());
         }
-        let r = sony_rumble(Sony::DualSense, true, 78, 0xFFFF, 0, 3);
-        assert_eq!(&r[..7], &[0x31, 0x30, 0x10, 0x03, 0x00, 0x00, 0xFF]);
-        let r = sony_rumble(Sony::DualShock4, true, 78, 0xFFFF, 0, 0);
+        let r = sony_rumble(Sony::DualSense, true, 78, 0xFFFF, 0, 3, false);
+        assert_eq!(&r[..7], &[0x31, 0x30, 0x10, 0x02, 0x00, 0x00, 0xFF]);
+        let r = sony_rumble(Sony::DualShock4, true, 78, 0xFFFF, 0, 0, false);
         assert_eq!(&r[..8], &[0x11, 0xC0, 0x00, 0x01, 0x00, 0x00, 0x00, 0xFF]);
         // A Bluetooth DualSense on Windows declares 547 bytes: the CRC stays
         // at 74, the rest is padding.
         // The same for a DualShock 4 wherever its declared length is longer.
         for pad in [Sony::DualSense, Sony::DualShock4] {
-            let r = sony_rumble(pad, true, 547, 0xFFFF, 0, 0);
+            let r = sony_rumble(pad, true, 547, 0xFFFF, 0, 0, false);
             assert_eq!(r.len(), 547);
             let crc = crc32(&[&[0xA2], &r[..74]]);
             assert_eq!(&r[74..78], &crc.to_le_bytes());
             assert!(r[78..].iter().all(|&b| b == 0));
         }
+    }
+
+    #[test]
+    fn dualsense_rumble_mux_bits_follow_audio_haptics() {
+        // A rumble that uses HID emulation selects it: HAPTICS_SELECT in
+        // valid_flag0, and Sony's firmware >= 2.24 COMPATIBLE_VIBRATION2 bit in
+        // valid_flag2 (byte 39 of the report).
+        let r = sony_rumble(Sony::DualSense, false, 48, 0xFF00, 0x8000, 0, false);
+        assert_eq!(r[1] & 0x03, 0x02);
+        assert_eq!(r[39] & 0x04, 0x04);
+        assert_eq!(&r[2..5], &[0x00, 0x80, 0xFF]);
+        // While USB audio haptics owns the actuators both mode bits stay clear
+        // (setting them mutes USB channels 3 and 4).
+        let r = sony_rumble(Sony::DualSense, false, 48, 0xFF00, 0x8000, 0, true);
+        assert_eq!(r[1] & 0x03, 0);
+        assert_eq!(r[39] & 0x04, 0);
+        // Zero motor levels when audio haptics is NOT active still select HID
+        // rumble with zeroed motors so SetRumbleState(0, 0) stops active motors.
+        let r = sony_rumble(Sony::DualSense, false, 48, 0, 0, 0, false);
+        assert_eq!(r[1] & 0x03, 0x02);
+        assert_eq!(r[39] & 0x04, 0x04);
+        assert_eq!(&r[2..5], &[0x00, 0x00, 0x00]);
+        // Triggers/light bar flags do not depend on the rumble selection.
+        // A declared length shorter than 48 still keeps valid_flag2 in the report.
+        let r = sony_rumble(Sony::DualSense, false, 32, 0xFFFF, 0xFFFF, 0, false);
+        assert_eq!(r.len(), 48);
+        assert_eq!(r[39] & 0x04, 0x04);
+        // DualShock 4 has no VCM mux: the motors are always selected.
+        let r = sony_rumble(Sony::DualShock4, false, 32, 0xFF00, 0x8000, 0, true);
+        assert_eq!(r[1], 0x01);
     }
 
     #[test]

@@ -2158,3 +2158,526 @@ fn waterfall_with_divergent_uniform_heap_handle_does_not_collapse() {
         "waterfall loop whose payload creates a non-uniform-indexed uniform heap handle must NOT collapse"
     );
 }
+
+#[test]
+fn bounded_int_to_fp_respects_source_width_and_float_dest() {
+    let mut k = kit();
+    let (i32t, i64t, f32t, f16t) = (k.m.int(32), k.m.int(64), k.m.float(), k.m.half());
+    let (k0, k1, kabs, kinf) = (k.m.i32(0), k.m.i32(1), k.m.i32(0x7FFF_FFFF), k.m.i32(0x7F80_0000));
+    let k2_80 = k.m.f32(2.0_f32.powi(80).to_bits());
+    let k32 = k.m.int_const(i64t, 32);
+
+    // Dynamic 64-bit unsigned values built from two 32-bit reads can reach ~2^64.
+    // Multiplying by 2^80 can overflow f32 to +Inf, and subtracting two +Infs yields NaN,
+    // so bounded_late must NOT fold the is_nan_f32 check for i64 -> f32.
+    let lo1 = k.m.call(k.b, k.reads, vec![k0, k1]);
+    let hi1 = k.m.call(k.b, k.reads, vec![k1, k0]);
+    let lo2 = k.m.call(k.b, k.reads, vec![k1, k1]);
+    let hi2 = k.m.call(k.b, k.reads, vec![k0, k0]);
+    let lo1_64 = k.m.cast(k.b, Cast::ZExt, lo1, i64t);
+    let hi1_64 = k.m.cast(k.b, Cast::ZExt, hi1, i64t);
+    let hi1_sh = k.m.bin(k.b, Bin::Shl, hi1_64, k32);
+    let u64_a = k.m.bin(k.b, Bin::Or, hi1_sh, lo1_64);
+    let lo2_64 = k.m.cast(k.b, Cast::ZExt, lo2, i64t);
+    let hi2_64 = k.m.cast(k.b, Cast::ZExt, hi2, i64t);
+    let hi2_sh = k.m.bin(k.b, Bin::Shl, hi2_64, k32);
+    let u64_b = k.m.bin(k.b, Bin::Or, hi2_sh, lo2_64);
+
+    let f64_a = k.m.cast(k.b, Cast::UiToFp, u64_a, f32t);
+    let f64_b = k.m.cast(k.b, Cast::UiToFp, u64_b, f32t);
+    let big_a = k.m.bin(k.b, Bin::Mul, f64_a, k2_80);
+    let big_b = k.m.bin(k.b, Bin::Mul, f64_b, k2_80);
+    let diff = k.m.bin(k.b, Bin::Sub, big_a, big_b);
+    let diff_bits = k.m.cast(k.b, Cast::Bitcast, diff, i32t);
+    let diff_abs = k.m.bin(k.b, Bin::And, diff_bits, kabs);
+    let diff_nan = k.m.cmp(k.b, pred::IUGT, diff_abs, kinf);
+
+    // By contrast, i32 -> f32 * 2^80 stays <= 2^112 < 2^126 (always finite) and still folds.
+    let f32_ok = k.m.cast(k.b, Cast::UiToFp, lo1, f32t);
+    let ok_scaled = k.m.bin(k.b, Bin::Mul, f32_ok, k2_80);
+    let ok_bits = k.m.cast(k.b, Cast::Bitcast, ok_scaled, i32t);
+    let ok_abs = k.m.bin(k.b, Bin::And, ok_bits, kabs);
+    let ok_nan = k.m.cmp(k.b, pred::IUGT, ok_abs, kinf);
+
+    // And i32 -> f16 can overflow half's 65504 max finite, so bounded_late must be false.
+    let h_ovf = k.m.cast(k.b, Cast::UiToFp, lo1, f16t);
+    assert!(!k.m.bounded_late(h_ovf), "i32 -> f16 can overflow half and must not be bounded");
+    assert!(!k.m.bounded_late(diff), "(i64 -> f32) * 2^80 diff may be NaN and must not be bounded");
+    assert!(k.m.bounded_late(ok_scaled), "(i32 -> f32) * 2^80 stays finite and remains bounded");
+
+    let diff_z = k.m.cast(k.b, Cast::ZExt, diff_nan, i32t);
+    let ok_z = k.m.cast(k.b, Cast::ZExt, ok_nan, i32t);
+    k.m.call(k.b, k.writes, vec![diff_z, ok_z]);
+    k.m.terminate(k.b, Term::Ret);
+
+    k.m.optimise(ALL);
+    let cmps = k.m.blocks[k.b]
+        .body
+        .iter()
+        .filter(|&&i| matches!(k.m.insts[i as usize].op, Op::Cmp(pred::IUGT, _, _)))
+        .count();
+    assert_eq!(cmps, 1, "i64->f32 overflow NaN check must stay while i32->f32 finite check folds");
+    k.m.write();
+}
+
+#[test]
+fn oct_decode_rsqrt_and_frisvad_onb_div_are_proven_finite() {
+    let mut k = kit();
+    k.m.finite_reads = true;
+    let (i32t, f32t) = (k.m.int(32), k.m.float());
+    let unary_ty = k.m.func_ty(f32t, vec![i32t, f32t]);
+    let unary = k.m.function("dx.op.unary.f32", unary_ty, Some(Attr::ReadNone), false);
+    let binary_ty = k.m.func_ty(f32t, vec![i32t, f32t, f32t]);
+    let binary = k.m.function("dx.op.binary.f32", binary_ty, Some(Attr::ReadNone), false);
+    let tert_ty = k.m.func_ty(f32t, vec![i32t, f32t, f32t, f32t]);
+    let tert = k.m.function("dx.op.tertiary.f32", tert_ty, Some(Attr::ReadNone), false);
+
+    let (k0, k1, k2) = (k.m.i32(0), k.m.i32(1), k.m.i32(2));
+    let (op_abs, op_sat, op_rsqrt, op_fmax, op_fmad) =
+        (k.m.i32(6), k.m.i32(7), k.m.i32(25), k.m.i32(35), k.m.i32(46));
+    let (f0, fn0, f1, fm1) = (
+        k.m.f32(0.0f32.to_bits()),
+        k.m.f32((-0.0f32).to_bits()),
+        k.m.f32(1.0f32.to_bits()),
+        k.m.f32((-1.0f32).to_bits()),
+    );
+
+    let rx = k.m.call(k.b, k.reads, vec![k0, k1]);
+    let ry = k.m.call(k.b, k.reads, vec![k1, k0]);
+    let rw = k.m.call(k.b, k.reads, vec![k2, k0]);
+    let x = k.m.cast(k.b, Cast::Bitcast, rx, f32t);
+    let y = k.m.cast(k.b, Cast::Bitcast, ry, f32t);
+    let w = k.m.cast(k.b, Cast::Bitcast, rw, f32t);
+
+    // Octahedral decode: z = 1 - |x| - |y|, t = sat(max(-z, -z)), x' = x + (x>=0?-t:t), y' = y + (y>=0?-t:t)
+    let ax = k.m.call(k.b, unary, vec![op_abs, x]);
+    let ay = k.m.call(k.b, unary, vec![op_abs, y]);
+    let z0 = k.m.bin(k.b, Bin::Sub, f1, ax);
+    let z = k.m.bin(k.b, Bin::Sub, z0, ay);
+    let nz = k.m.bin(k.b, Bin::Sub, fn0, z);
+    let nz_m = k.m.call(k.b, binary, vec![op_fmax, nz, nz]);
+    let t = k.m.call(k.b, unary, vec![op_sat, nz_m]);
+    let nt = k.m.bin(k.b, Bin::Sub, fn0, t);
+    let cx = k.m.cmp(k.b, pred::OLE, f0, x);
+    let cy = k.m.cmp(k.b, pred::OLE, f0, y);
+    let dx = k.m.select(k.b, cx, nt, t);
+    let dy = k.m.select(k.b, cy, nt, t);
+    let xp = k.m.bin(k.b, Bin::Add, dx, x);
+    let yp = k.m.bin(k.b, Bin::Add, dy, y);
+    let y2 = k.m.bin(k.b, Bin::Mul, yp, yp);
+    let xy2 = k.m.call(k.b, tert, vec![op_fmad, xp, xp, y2]);
+    let len2 = k.m.call(k.b, tert, vec![op_fmad, z, z, xy2]);
+    let rlen = k.m.call(k.b, unary, vec![op_rsqrt, len2]);
+
+    // Legacy product `rlen * z` should drop its zero guard because `rlen` is finite.
+    let m_nz = k.m.bin(k.b, Bin::Mul, rlen, z);
+    let cz = k.m.cmp(k.b, pred::OEQ, z, f0);
+    let leg_nz = k.m.select(k.b, cz, f0, m_nz);
+    if let V::Inst(id) = leg_nz {
+        k.m.legacy.insert(id);
+    }
+
+    // Frisvad ONB safe denominator: `FMad(rlen, z, select(0 <= leg_nz, 1.0, -1.0))` -> strictly nonzero!
+    let c_sgn = k.m.cmp(k.b, pred::OLE, f0, leg_nz);
+    let sgn = k.m.select(k.b, c_sgn, f1, fm1);
+    let onb_den = k.m.call(k.b, tert, vec![op_fmad, rlen, z, sgn]);
+    let onb_rcp = k.m.bin(k.b, Bin::SDiv, f1, onb_den);
+    let m_onb = k.m.bin(k.b, Bin::Mul, w, onb_rcp);
+    let cw = k.m.cmp(k.b, pred::OEQ, w, f0);
+    let leg_onb = k.m.select(k.b, cw, f0, m_onb);
+    if let V::Inst(id) = leg_onb {
+        k.m.legacy.insert(id);
+    }
+
+    // Unsafe opposite-sign denominator: `w + select(0 <= w, -1.0, 1.0)` CAN be zero at `w = +-1`!
+    let cw_ge = k.m.cmp(k.b, pred::OLE, f0, w);
+    let bad_sgn = k.m.select(k.b, cw_ge, fm1, f1);
+    let bad_den = k.m.bin(k.b, Bin::Add, w, bad_sgn);
+    let bad_rcp = k.m.bin(k.b, Bin::SDiv, f1, bad_den);
+    let m_bad = k.m.bin(k.b, Bin::Mul, x, bad_rcp);
+    let cx0 = k.m.cmp(k.b, pred::OEQ, x, f0);
+    let leg_bad = k.m.select(k.b, cx0, f0, m_bad);
+    if let V::Inst(id) = leg_bad {
+        k.m.legacy.insert(id);
+    }
+
+    let b1 = k.m.cast(k.b, Cast::Bitcast, leg_onb, i32t);
+    let b2 = k.m.cast(k.b, Cast::Bitcast, leg_bad, i32t);
+    k.m.call(k.b, k.writes, vec![b1, b2]);
+    k.m.terminate(k.b, Term::Ret);
+
+    k.m.optimise(ALL);
+
+    let legacy_selects_left = k.m.blocks[k.b]
+        .body
+        .iter()
+        .filter(|&&id| k.m.legacy.contains(&id) && matches!(k.m.insts[id as usize].op, Op::Select(..)))
+        .count();
+    assert_eq!(
+        legacy_selects_left, 1,
+        "OctDecode rsqrt and Frisvad ONB legacy_muls must drop, while opposite-sign unsafe denom stays guarded"
+    );
+    k.m.write();
+}
+
+#[test]
+fn bool_select_and_nested_select_lowering_preserves_semantics() {
+    let mut k = kit();
+    let i32t = k.m.int(32);
+    let (k0, k1, k2, k3) = (k.m.i32(0), k.m.i32(1), k.m.i32(2), k.m.i32(3));
+    let (bt, bf) = (k.m.bool(true), k.m.bool(false));
+
+    let a = k.m.call(k.b, k.reads, vec![k0, k1]);
+    let b = k.m.call(k.b, k.reads, vec![k1, k0]);
+    let c = k.m.call(k.b, k.reads, vec![k2, k0]);
+    let d = k.m.call(k.b, k.reads, vec![k3, k0]);
+    let c1 = k.m.cmp(k.b, pred::NE, a, k0);
+    let c2 = k.m.cmp(k.b, pred::NE, b, k0);
+    let c3 = k.m.cmp(k.b, pred::NE, c, k0);
+
+    // 1. `select c1, false, !c2` -> `!(c1 | c2)` (no i1 select left)
+    let nc2 = k.m.bin(k.b, Bin::Xor, c2, bt);
+    let s_false_not = k.m.select(k.b, c1, bf, nc2);
+    // 2. `select c1, c2, (c2 & c3)` -> `c2 & (c1 | c3)` (no i1 select left)
+    let c23 = k.m.bin(k.b, Bin::And, c2, c3);
+    let s_absorb = k.m.select(k.b, c1, c2, c23);
+    // 3. `select !c1, a, b` -> `select c1, b, a`
+    let nc1 = k.m.bin(k.b, Bin::Xor, c1, bt);
+    let s_neg = k.m.select(k.b, nc1, a, b);
+    // 4. Single-use nested i32 select: `select(c1, select(c2, c, d), d)` -> `select(c1 & c2, c, d)`
+    let inner = k.m.select(k.b, c2, c, d);
+    let outer = k.m.select(k.b, c1, inner, d);
+
+    let z1 = k.m.cast(k.b, Cast::ZExt, s_false_not, i32t);
+    let z2 = k.m.cast(k.b, Cast::ZExt, s_absorb, i32t);
+    let sum1 = k.m.bin(k.b, Bin::Add, z1, z2);
+    let sum2 = k.m.bin(k.b, Bin::Add, s_neg, outer);
+
+    // 5. Negated branch `CondBr(!c3, t_blk, f_blk)` -> `CondBr(c3, f_blk, t_blk)`
+    let nc3 = k.m.bin(k.b, Bin::Xor, c3, bt);
+    let t_blk = k.m.new_block();
+    let f_blk = k.m.new_block();
+    k.m.terminate(k.b, Term::CondBr(nc3, t_blk, f_blk));
+    k.m.call(t_blk, k.writes, vec![sum1, sum2]);
+    k.m.terminate(t_blk, Term::Ret);
+    k.m.call(f_blk, k.writes, vec![sum2, sum1]);
+    k.m.terminate(f_blk, Term::Ret);
+
+    k.m.optimise(ALL);
+
+    let i1_selects = k.m.blocks[k.b]
+        .body
+        .iter()
+        .filter(|&&id| {
+            k.m.int_bits(k.m.insts[id as usize].ty) == Some(1)
+                && matches!(k.m.insts[id as usize].op, Op::Select(..))
+        })
+        .count();
+    assert_eq!(i1_selects, 0, "constant-arm and absorption i1 selects must lower to SALU boolean ops");
+
+    let i32_selects = k.m.blocks[k.b]
+        .body
+        .iter()
+        .filter(|&&id| {
+            k.m.int_bits(k.m.insts[id as usize].ty) == Some(32)
+                && matches!(k.m.insts[id as usize].op, Op::Select(..))
+        })
+        .count();
+    assert_eq!(i32_selects, 2, "single-use nested i32 select must collapse from 2 selects to 1");
+
+    assert!(
+        matches!(
+            k.m.blocks[k.b].term,
+            Some(Term::CondBr(c, tb, fb)) if c == c3 && tb == f_blk && fb == t_blk
+        ),
+        "CondBr(!c3, t, f) must invert to CondBr(c3, f, t), got {:?}",
+        k.m.blocks[k.b].term
+    );
+    k.m.write();
+}
+
+#[test]
+fn srv_texture_load_and_fdiv_hoist_past_lds_atomics_but_not_texture_stores() {
+    use super::super::Rmw;
+    let mut m = Module::default();
+    let (i1t, i8t, i32t, f32t, void) = (m.int(1), m.int(8), m.int(32), m.float(), m.void());
+    let p_i8 = m.ptr(i8t);
+    let hty = m.named_struct("dx.types.Handle", vec![p_i8]);
+    let props_ty = m.named_struct("dx.types.ResourceProperties", vec![i32t, i32t]);
+    let res_ty = m.named_struct("dx.types.ResRet.f32", vec![f32t, f32t, f32t, f32t, i32t]);
+
+    let lds_arr = m.array(64, i32t);
+    let lds = m.global("lds", lds_arr, 3);
+
+    let heap_ty = m.func_ty(hty, vec![i32t, i32t, i1t, i1t]);
+    let heap_fn = m.function("dx.op.createHandleFromHeap", heap_ty, Some(Attr::ReadNone), false);
+    let ann_ty = m.func_ty(hty, vec![i32t, hty, props_ty]);
+    let ann_fn = m.function("dx.op.annotateHandle", ann_ty, Some(Attr::ReadNone), false);
+    let tex_load_ty = m.func_ty(res_ty, vec![i32t, hty, i32t, i32t, i32t, i32t, i32t, i32t, i32t]);
+    let tex_load_fn = m.function("dx.op.textureLoad.f32", tex_load_ty, Some(Attr::ReadOnly), false);
+    let tex_store_ty = m.func_ty(void, vec![i32t, hty, i32t, i32t, i32t, f32t, f32t, f32t, f32t, i8t]);
+    let tex_store_fn = m.function("dx.op.textureStore.f32", tex_store_ty, Some(Attr::NoUnwind), false);
+    let fmad_ty = m.func_ty(f32t, vec![i32t, f32t, f32t, f32t]);
+    let fmad_fn = m.function("dx.op.tertiary.f32", fmad_ty, Some(Attr::ReadNone), false);
+    let main_ty = m.func_ty(void, vec![]);
+    m.ptr(main_ty);
+    m.function("main", main_ty, None, true);
+
+    let (k0, k1, k2, k8, k46, k66, k67, k216, k218) = (
+        m.i32(0), m.i32(1), m.i32(2), m.i32(8), m.i32(46), m.i32(66), m.i32(67), m.i32(216), m.i32(218),
+    );
+    let (bfalse, m1, iu) = (m.bool(false), m.i8(1), m.undef(i32t));
+    let (f1, f2) = (m.f32(1.0f32.to_bits()), m.f32(2.0f32.to_bits()));
+    let k1033 = m.i32(1033);
+    let kuav_tex = m.i32(0x1002);
+    let srv_props = m.aggregate(props_ty, &[k2, k1033]);
+    let uav_props = m.aggregate(props_ty, &[kuav_tex, k1033]);
+
+    // Loop 1: LDS atomicrmw only -> SRV textureLoad + dependent FMad + conditional fdiv hoist to preheader.
+    let pre1 = m.new_block();
+    let hdr1 = m.new_block();
+    let body1 = m.new_block();
+    let latch1 = m.new_block();
+    let pre2 = m.new_block();
+    let hdr2 = m.new_block();
+    let exit = m.new_block();
+
+    let h_srv = m.call(pre1, heap_fn, vec![k218, k0, bfalse, bfalse]);
+    let a_srv = m.call(pre1, ann_fn, vec![k216, h_srv, srv_props]);
+    let h_uav = m.call(pre1, heap_fn, vec![k218, k1, bfalse, bfalse]);
+    let a_uav = m.call(pre1, ann_fn, vec![k216, h_uav, uav_props]);
+    m.terminate(pre1, Term::Br(hdr1));
+
+    let i1 = m.phi(hdr1, i32t);
+    let cond1 = m.cmp(hdr1, pred::IULT, i1, k8);
+    m.terminate(hdr1, Term::CondBr(cond1, body1, latch1));
+
+    let tl1 = m.call(body1, tex_load_fn, vec![k66, a_srv, k0, k2, k0, iu, iu, iu, iu]);
+    let ex1 = m.extract(body1, tl1, 0);
+    let mad1 = m.call(body1, fmad_fn, vec![k46, ex1, f2, f1]);
+    let div1 = m.bin(body1, Bin::SDiv, f1, mad1); // conditional fdiv stays in conditional block
+    let idiv1 = m.bin(body1, Bin::SDiv, k8, k2); // integer sdiv stays in conditional block
+    let bits1 = m.cast(body1, Cast::Bitcast, div1, i32t);
+    let sum1 = m.bin(body1, Bin::Add, bits1, idiv1);
+    let ptr1 = m.element(body1, lds, i1);
+    m.atomic(body1, Rmw::Add, ptr1, sum1);
+    m.terminate(body1, Term::Br(latch1));
+
+    let i1_next = m.bin(latch1, Bin::Add, i1, k1);
+    let done1 = m.cmp(latch1, pred::IUGE, i1_next, k8);
+    m.set_phi(i1, vec![(k0, pre1), (i1_next, latch1)]);
+    m.terminate(latch1, Term::CondBr(done1, pre2, hdr1));
+
+    // Loop 2: has textureStore -> SRV textureLoad must NOT hoist out.
+    m.terminate(pre2, Term::Br(hdr2));
+    let i2 = m.phi(hdr2, i32t);
+    let tl2 = m.call(hdr2, tex_load_fn, vec![k66, a_srv, k0, k2, k0, iu, iu, iu, iu]);
+    let ex2 = m.extract(hdr2, tl2, 0);
+    m.call(hdr2, tex_store_fn, vec![k67, a_uav, i2, k0, iu, ex2, ex2, ex2, ex2, m1]);
+    let i2_next = m.bin(hdr2, Bin::Add, i2, k1);
+    let done2 = m.cmp(hdr2, pred::IUGE, i2_next, k8);
+    m.set_phi(i2, vec![(k0, pre2), (i2_next, hdr2)]);
+    m.terminate(hdr2, Term::CondBr(done2, exit, hdr2));
+
+    m.terminate(exit, Term::Ret);
+
+    m.optimise(DEFAULT);
+
+    let V::Inst(tl1_id) = tl1 else { unreachable!() };
+    let V::Inst(mad1_id) = mad1 else { unreachable!() };
+    let V::Inst(div1_id) = div1 else { unreachable!() };
+    let V::Inst(tl2_id) = tl2 else { unreachable!() };
+    assert!(m.blocks[pre1].body.contains(&tl1_id), "const-coord SRV textureLoad must hoist past LDS atomicrmw");
+    assert!(m.blocks[pre1].body.contains(&mad1_id), "dependent FMad must hoist into preheader");
+    assert!(!m.blocks[pre1].body.contains(&div1_id), "conditional fdiv must NOT speculatively hoist");
+    assert!(!m.blocks[pre2].body.contains(&tl2_id), "SRV textureLoad must NOT hoist past textureStore");
+    m.write();
+}
+
+#[test]
+fn bounded_fptoui_clamp_and_saturate_fmax_and_nonzero_fmax_divisor_fold() {
+    let mut k = kit();
+    k.m.finite_reads = true;
+    let (i32t, f32t) = (k.m.int(32), k.m.float());
+    let unary_ty = k.m.func_ty(f32t, vec![i32t, f32t]);
+    let unary = k.m.function("dx.op.unary.f32", unary_ty, Some(Attr::ReadNone), false);
+    let bin_ty = k.m.func_ty(f32t, vec![i32t, f32t, f32t]);
+    let bin = k.m.function("dx.op.binary.f32", bin_ty, Some(Attr::ReadNone), false);
+
+    let (k7, k23, k35, k36) = (k.m.i32(7), k.m.i32(23), k.m.i32(35), k.m.i32(36));
+    let f0 = k.m.f32(0.0f32.to_bits());
+    let f1 = k.m.f32(1.0f32.to_bits());
+    let feps = k.m.f32(1e-5f32.to_bits());
+    let f31 = k.m.f32(31.0f32.to_bits());
+    let fhi = k.m.f32(4_294_967_040.0f32.to_bits());
+    let umax = k.m.i32(u32::MAX);
+
+    let k0 = k.m.i32(0);
+    let raw = k.m.call(k.b, k.reads, vec![k0]);
+    let rf = k.m.cast(k.b, Cast::Bitcast, raw, f32t);
+    // 1) `1.0 / FMax(1e-5, log2(rf))` is finite even though `log2(rf)` is nonfinite.
+    let lg = k.m.call(k.b, unary, vec![k23, rf]);
+    let denom = k.m.call(k.b, bin, vec![k35, feps, lg]);
+    let inv = k.m.bin(k.b, Bin::SDiv, f1, denom);
+    let nf = k.m.nonfinite();
+    assert!(k.m.finite_data(inv, &nf), "1.0 / FMax(1e-5, x) must be proven finite");
+
+    // 2) `Saturate(FMax(rf, rf)) * 31.0` clamped for `v_cvt_u32_f32` folds away all clamps.
+    let dup = k.m.call(k.b, bin, vec![k35, rf, rf]);
+    let sat = k.m.call(k.b, unary, vec![k7, dup]);
+    let scaled = k.m.bin(k.b, Bin::Mul, f31, sat);
+    let lo = k.m.call(k.b, bin, vec![k35, scaled, f0]);
+    let hi = k.m.call(k.b, bin, vec![k36, lo, fhi]);
+    let over = k.m.cmp(k.b, pred::OGT, scaled, fhi);
+    let cvt = k.m.cast(k.b, Cast::FpToUi, hi, i32t);
+    let out = k.m.select(k.b, over, umax, cvt);
+
+    k.m.call(k.b, k.writes, vec![out, k0]);
+    k.m.terminate(k.b, Term::Ret);
+    k.m.optimise(DEFAULT);
+
+    let body = &k.m.blocks[k.b].body;
+    assert!(
+        !body.iter().any(|&i| matches!(k.m.insts[i as usize].op, Op::Select(..))),
+        "bounded 31.0 * Saturate(x) fptoui overflow select must fold away"
+    );
+    assert!(
+        !body.iter().any(|&i| matches!(k.m.insts[i as usize].op, Op::Call(f, _) if k.m.funcs[f as usize].name == "dx.op.binary.f32")),
+        "redundant FMax(x, x), FMax(x, 0.0), and FMin(x, 2^32-256) must fold away"
+    );
+    k.m.write();
+}
+
+#[test]
+fn bounded_fptoui_and_fptosi_wrappers_strip_clamps_while_unbounded_stays_guarded() {
+    let Kit { mut m, b, writes, .. } = kit();
+    let f32t = m.float();
+    let i32t = m.int(32);
+    let unary_ty = m.func_ty(f32t, vec![i32t, f32t]);
+    let unary = m.function("dx.op.unary.f32", unary_ty, Some(Attr::ReadNone), false);
+    let binary_ty = m.func_ty(f32t, vec![i32t, f32t, f32t]);
+    let binary = m.function("dx.op.binary.f32", binary_ty, Some(Attr::ReadNone), false);
+    let load_ty = m.func_ty(f32t, vec![i32t, i32t, i32t]);
+    let load_in = m.function("dx.op.loadInput.f32", load_ty, Some(Attr::ReadNone), false);
+
+    let (k4, k0, k7, k23, k35, k36) = (
+        m.i32(4),
+        m.i32(0),
+        m.i32(7),
+        m.i32(23),
+        m.i32(35),
+        m.i32(36),
+    );
+    let raw = m.call(b, load_in, vec![k4, k0, k0]);
+
+    // 1. Provably bounded [0, 255]: Saturate(raw) * 255.0 -> fptoui wrapper collapses completely.
+    let sat = m.call(b, unary, vec![k7, raw]);
+    let c255 = m.f32(255.0f32.to_bits());
+    let scaled = m.bin(b, Bin::Mul, sat, c255);
+    let f0 = m.f32(0.0f32.to_bits());
+    let fmax_u = m.f32(4_294_967_040.0f32.to_bits());
+    let t1 = m.call(b, binary, vec![k35, scaled, f0]);
+    let t2 = m.call(b, binary, vec![k36, t1, fmax_u]);
+    let over = m.cmp(b, pred::OGT, scaled, fmax_u);
+    let cvt = m.cast(b, Cast::FpToUi, t2, i32t);
+    let top_u = m.i32(u32::MAX);
+    let bounded_u = m.select(b, over, top_u, cvt);
+
+    // 2. Unbounded log2(raw): fptosi clamp and overflow select MUST remain intact.
+    let lg = m.call(b, unary, vec![k23, raw]);
+    let fmin_s = m.f32((-2_147_483_648.0f32).to_bits());
+    let fmax_s = m.f32(2_147_483_520.0f32.to_bits());
+    let u1 = m.call(b, binary, vec![k35, lg, fmin_s]);
+    let u2 = m.call(b, binary, vec![k36, u1, fmax_s]);
+    let uover = m.cmp(b, pred::OGT, lg, fmax_s);
+    let ucvt = m.cast(b, Cast::FpToSi, u2, i32t);
+    let top_s = m.i32(i32::MAX as u32);
+    let unbounded_s = m.select(b, uover, top_s, ucvt);
+
+    m.call(b, writes, vec![bounded_u, unbounded_s]);
+    m.terminate(b, Term::Ret);
+
+    m.optimise(ALL);
+
+    // Only the unbounded `log2` conversion should still have `fcmp ogt` and `select`.
+    let fcmp_count = m.blocks[b]
+        .body
+        .iter()
+        .filter(|&&id| matches!(m.insts[id as usize].op, Op::Cmp(pred::OGT, _, _)))
+        .count();
+    let sel_count = m.blocks[b]
+        .body
+        .iter()
+        .filter(|&&id| matches!(m.insts[id as usize].op, Op::Select(..)))
+        .count();
+    assert_eq!(fcmp_count, 1, "bounded fptoui overflow compare must fold, unbounded log2 must stay");
+    assert_eq!(sel_count, 1, "bounded fptoui overflow select must fold, unbounded log2 must stay");
+    // And the `fptoui` cast must take `scaled` directly (no `FMax(scaled, 0.0)` wrapper).
+    let fptoui_inst = m.blocks[b]
+        .body
+        .iter()
+        .find_map(|&id| match m.insts[id as usize].op {
+            Op::Cast(Cast::FpToUi, src) => Some(src),
+            _ => None,
+        })
+        .expect("fptoui instruction must remain");
+    assert_eq!(fptoui_inst, scaled, "fptoui should read bounded nonneg value directly");
+}
+
+#[test]
+fn cap_heap_handle_hoist_prevents_block0_flood_on_pixel_shaders() {
+    let build_module = |cap: bool| {
+        let Kit { mut m, b: entry, writes, .. } = kit();
+        m.cap_heap_handle_hoist = cap;
+        let i1t = m.int(1);
+        let i32t = m.int(32);
+        let (k0, k4, k218) = (m.i32(0), m.i32(4), m.i32(218));
+        let bfalse = m.bool(false);
+        let load_ty = m.func_ty(i32t, vec![i32t, i32t, i32t]);
+        let load_in = m.function("dx.op.loadInput.i32", load_ty, Some(Attr::ReadNone), false);
+        let heap_ty = m.func_ty(i32t, vec![i32t, i32t, i1t, i1t]);
+        let heap_fn = m.function("dx.op.createHandleFromHeap", heap_ty, Some(Attr::ReadNone), false);
+
+        let cond_v = m.call(entry, load_in, vec![k4, k0, k0]);
+        let cond = m.cmp(entry, pred::NE, cond_v, k0);
+        let then_b = m.new_block();
+        let else_b = m.new_block();
+        let join_b = m.new_block();
+        m.terminate(entry, Term::CondBr(cond, then_b, else_b));
+
+        // 12 constant heap handles duplicated in both branches (24 total > 10 threshold).
+        for idx in 1..=12u32 {
+            let k = m.i32(idx);
+            let ht = m.call(then_b, heap_fn, vec![k218, k, bfalse, bfalse]);
+            let he = m.call(else_b, heap_fn, vec![k218, k, bfalse, bfalse]);
+            m.call(then_b, writes, vec![ht, k]);
+            m.call(else_b, writes, vec![he, k]);
+        }
+        m.terminate(then_b, Term::Br(join_b));
+        m.terminate(else_b, Term::Br(join_b));
+        m.terminate(join_b, Term::Ret);
+
+        m.optimise(ALL);
+        m.blocks[entry]
+            .body
+            .iter()
+            .filter(|&&id| {
+                matches!(
+                    &m.insts[id as usize].op,
+                    Op::Call(f, _) if m.funcs[*f as usize].name == "dx.op.createHandleFromHeap"
+                )
+            })
+            .count()
+    };
+
+    let uncapped_entry_handles = build_module(false);
+    let capped_entry_handles = build_module(true);
+    assert_eq!(
+        uncapped_entry_handles, 12,
+        "uncapped compute shaders should keep hoisting shared handles to entry"
+    );
+    assert_eq!(
+        capped_entry_handles, 0,
+        "capped pixel shaders must not flood Block 0 when total_heap_handles > 10"
+    );
+}

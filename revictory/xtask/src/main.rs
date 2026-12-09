@@ -2,6 +2,8 @@
 
 mod policy;
 #[cfg(test)]
+mod scripts;
+#[cfg(test)]
 mod switches;
 
 use std::path::{Path, PathBuf};

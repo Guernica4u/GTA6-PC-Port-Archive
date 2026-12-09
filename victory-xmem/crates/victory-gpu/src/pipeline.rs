@@ -81,6 +81,8 @@ pub(crate) struct Shader {
     /// Quad sample mask variant of a pixel shader, made lazily on first use.
     #[cfg(windows)]
     quad: OnceLock<Option<Translated>>,
+    #[cfg(windows)]
+    coverage: OnceLock<Option<Arc<Shader>>>,
 }
 
 impl std::fmt::Debug for Shader {
@@ -149,6 +151,8 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 translated: OnceLock::new(),
                 #[cfg(windows)]
                 quad: OnceLock::new(),
+                #[cfg(windows)]
+                coverage: OnceLock::new(),
             })
         })
         .clone()
@@ -184,7 +188,7 @@ impl Shader {
             .get_or_init(|| {
                 let done = {
                     let _translation = crate::timeline::span("pipeline: translate a shader");
-                    translate(&self.container, false)
+                    translate(&self.container, false, false)
                 };
                 // `VICTORY_SHADER_SAVE=<dir>`: each shader as the title gave it (`.cdxil`) and as
                 // translated (`.dxil`), by the hash crash reports name it with
@@ -235,7 +239,7 @@ impl Shader {
                 let done = {
                     let _translation =
                         crate::timeline::span("pipeline: translate a quad-mask shader");
-                    translate(&self.container, true)
+                    translate(&self.container, true, false)
                 };
                 match &done {
                     Ok(t) => tracing::debug!(
@@ -253,6 +257,26 @@ impl Shader {
             })
             .as_ref()
     }
+}
+
+#[cfg(windows)]
+fn coverage_shader(source: &Arc<Shader>) -> Option<Arc<Shader>> {
+    source.coverage.get_or_init(|| {
+        if source.stage != "pixel" || source.material_fields.is_some() || source.ambient.is_some()
+            || source.probe.is_some() || source.bake {
+            return None;
+        }
+        let translated = translate(&source.container, false, true).ok()?;
+        if translated.stores || translated.writes_uav || translated.stores_by_address {
+            return None;
+        }
+        Some(Arc::new(Shader {
+            stage: "pixel", hash: format!("{}-sample-coverage-v1", source.hash),
+            material_fields: None, container: Vec::new(), ambient: None, probe: None, bake: false,
+            translated: OnceLock::from(Some(translated)), quad: OnceLock::new(),
+            coverage: OnceLock::new(),
+        }))
+    }).clone()
 }
 
 /// Synthesised pixel stage for the quad mask variant of a depth/stencil-only
@@ -287,11 +311,12 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         bake: false,
         translated,
         quad: OnceLock::new(),
+        coverage: OnceLock::new(),
     }))
 }
 
 #[cfg(windows)]
-fn translate(container: &[u8], quad_masked: bool) -> Result<Translated, String> {
+fn translate(container: &[u8], quad_masked: bool, coverage: bool) -> Result<Translated, String> {
     use victory_shader::{Container, FourCC, HwStage};
     // The translation depends on it (a view index past a capped heap).
     crate::descriptor::host::probe_view_limit();
@@ -300,7 +325,16 @@ fn translate(container: &[u8], quad_masked: bool) -> Result<Translated, String> 
         Some(part) => victory_shader::native_programs(part.data).map_err(|e| e.to_string())?,
         None => Vec::new(),
     };
-    let (host, ray_queries) = if quad_masked {
+    let (host, ray_queries) = if coverage {
+        let translated = victory_shader::emit::translate_sample_coverage(container)
+            .map_err(|e| e.to_string());
+        let ray_queries = victory_shader::emit::take_ray_queries();
+        let host = translated?;
+        if ray_queries.found() != 0 {
+            return Err("sample coverage with ray-query behavior".into());
+        }
+        (host, ray_queries)
+    } else if quad_masked {
         crate::shader_cache::host_shader_quad_masked(container)?
     } else {
         crate::shader_cache::host_shader(container)?
@@ -560,6 +594,10 @@ struct Pipeline {
     /// Quad sample mask variant of its host pipeline, queued lazily on first use.
     #[cfg(windows)]
     quad: OnceLock<Arc<make::Pending>>,
+    #[cfg(windows)]
+    sample_masks: OnceLock<Box<[OnceLock<Arc<make::Pending>>; 256]>>,
+    #[cfg(windows)]
+    coverage_pipeline: OnceLock<Option<Arc<make::Pending>>>,
     /// One of the ray-tracing structure builder's ([`Builder`]).
     #[cfg(windows)]
     builder: bool,
@@ -631,6 +669,39 @@ pub(crate) fn quad_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
     make::ready_nonblocking(p.quad.get_or_init(|| make::shared_quad(base)))
 }
 
+/// A single pixel-frequency coverage variant per ordinary graphics pipeline.
+#[cfg(windows)]
+pub(crate) fn sample_coverage_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
+    if this.is_null() { return None; }
+    let p = pipeline(this);
+    let base = if let Some(n) = &p.native {
+        n.made.get()?.1.as_ref().ok()?
+    } else { &p.host };
+    make::ready_nonblocking(p.coverage_pipeline.get_or_init(|| {
+        make::Pending::coverage_of(base).map(Arc::new)
+    }).as_ref()?)
+}
+
+/// Static per-sample PSO variants for uniform effective MSAA masks.
+#[cfg(windows)]
+pub(crate) fn static_sample_pipeline<'a>(this: This, mask: u32) -> Option<&'a host::HostPipeline> {
+    if this.is_null() || mask > 255 {
+        return None;
+    }
+    let p = pipeline(this);
+    let base = if let Some(n) = &p.native {
+        n.made.get()?.1.as_ref().ok()?
+    } else {
+        &p.host
+    };
+    let slot = &p.sample_masks.get_or_init(|| Box::new(std::array::from_fn(|_| OnceLock::new())))[mask as usize];
+    if slot.get().is_none() {
+        let candidate = Arc::new(make::Pending::static_mask_of(base, mask)?);
+        let _ = slot.set(candidate);
+    }
+    make::ready_nonblocking(slot.get()?)
+}
+
 #[cfg(windows)]
 pub(crate) fn host_pipeline_for_dispatch<'a>(this: This) -> Option<&'a host::HostPipeline> {
     if this.is_null() {
@@ -661,6 +732,8 @@ pub(crate) fn create_native_graphics(
         packet: [0; 8],
         host: Arc::new(make::Pending::without_host()),
         quad: OnceLock::new(),
+        sample_masks: OnceLock::new(),
+        coverage_pipeline: OnceLock::new(),
         builder: false,
         native: Some(Box::new(NativeGraphics {
             key,
@@ -888,6 +961,9 @@ fn hand_out(
         #[cfg(windows)]
         quad: OnceLock::new(),
         #[cfg(windows)]
+        sample_masks: OnceLock::new(),
+        #[cfg(windows)]
+        coverage_pipeline: OnceLock::new(),
         builder,
         #[cfg(windows)]
         native: None,
@@ -956,6 +1032,8 @@ pub(crate) fn create_probe(key: u64, iid: *const Iid, out: *mut This) -> HRESULT
         packet: [0; 8],
         host: Arc::new(make::Pending::without_host()),
         quad: OnceLock::new(),
+        sample_masks: OnceLock::new(),
+        coverage_pipeline: OnceLock::new(),
         builder: false,
         native: None,
         shaders: Vec::new(),
@@ -1293,4 +1371,45 @@ mod tests {
             );
         }
     }
+}
+
+#[cfg(all(test, windows))]
+pub(crate) fn b9_with_sample_pipeline(
+    shaders: Vec<Arc<Shader>>,
+    graphics: &host::GraphicsState,
+    f: impl FnOnce(This, &host::HostPipeline),
+) {
+    // Fixture owns no vertex input semantics; retain all ordinary raster state.
+    assert!(graphics.inputs.is_empty() && graphics.names.is_empty());
+    let g = host::GraphicsState {
+        blend: graphics.blend, sample_mask: graphics.sample_mask,
+        rasterizer: graphics.rasterizer, depth: graphics.depth,
+        depth_bounds: graphics.depth_bounds, inputs: Vec::new(), names: Vec::new(),
+        strip_cut: graphics.strip_cut, topology: graphics.topology,
+        targets: graphics.targets, depth_format: graphics.depth_format, samples: graphics.samples,
+    };
+    let p = Box::new(Pipeline {
+        object: Object::new(&FUNCTIONS), packet: [0; 8],
+        host: Arc::new(make::Pending::new(shaders.clone(), Some(Box::new(g)))),
+        quad: OnceLock::new(), sample_masks: OnceLock::new(), coverage_pipeline: OnceLock::new(), builder: false,
+        native: None, shaders, bound: std::sync::atomic::AtomicBool::new(false),
+    });
+    let this = std::ptr::from_ref(p.as_ref()).cast_mut().cast();
+    assert!(make::now(&p.host));
+    let ordinary = host_pipeline(this).expect("base pipeline");
+    f(this, ordinary);
+}
+
+#[cfg(all(test, windows))]
+pub(crate) fn b9_prewarm_static_sample(this: This, mask: u32) {
+    let _ = static_sample_pipeline(this, mask);
+    let p = pipeline(this);
+    assert!(make::now(p.sample_masks.get().unwrap()[mask as usize].get().unwrap()));
+}
+
+#[cfg(all(test, windows))]
+pub(crate) fn b9_prewarm_sample_coverage(this: This) {
+    let _ = sample_coverage_pipeline(this);
+    let p = pipeline(this);
+    assert!(make::now(p.coverage_pipeline.get().unwrap().as_ref().unwrap()));
 }

@@ -358,6 +358,18 @@ pub fn builtin_smoke_config() -> BenchConfig {
 /// measures idle at spawn, then noclip-glides forward at 30 m/s (~67 mph)
 /// for 15 s and glides back for 15 s to stress world streaming and `VICTORY_THIN`.
 pub fn builtin_cruise_config() -> BenchConfig {
+    builtin_cruise_config_heading(None)
+}
+
+/// [`builtin_cruise_config`] with the glides on a fixed compass heading.
+///
+/// `None` keeps gliding the way the player faces once freed. That facing comes
+/// from the stick nudge out of the spawn scenario and differs from run to run
+/// (one save gave 283.7°, 118.2° and 69.5° over eight runs), so the route, and
+/// with it the fps, changes between runs of one build. `Some(deg)` glides out
+/// on that heading (0 = north, as `BENCH_COORDS` prints it) and back on the
+/// opposite one, the same route every run from the same spawn.
+pub fn builtin_cruise_config_heading(heading: Option<f32>) -> BenchConfig {
     BenchConfig {
         steps: vec![
             Step::WaitWorld { press_a: true, timeout_s: 180.0, settle_s: 16.0 },
@@ -368,7 +380,7 @@ pub fn builtin_cruise_config() -> BenchConfig {
                 name: "cruise_out".to_owned(),
                 start: None,
                 end: None,
-                heading: None,
+                heading,
                 heading_offset: 0.0,
                 z_offset: 8.0,
                 speed: 30.0,
@@ -382,7 +394,7 @@ pub fn builtin_cruise_config() -> BenchConfig {
                 name: "cruise_back".to_owned(),
                 start: None,
                 end: None,
-                heading: None,
+                heading,
                 heading_offset: 180.0,
                 z_offset: 0.0,
                 speed: 30.0,
@@ -396,6 +408,19 @@ pub fn builtin_cruise_config() -> BenchConfig {
         ],
         ..BenchConfig::default()
     }
+}
+
+/// `VICTORY_BENCH_HEADING`: the compass heading in degrees `builtin:cruise`
+/// glides on (see [`builtin_cruise_config_heading`]); unset or unreadable
+/// keeps the player's own facing.
+pub fn bench_heading() -> Option<f32> {
+    std::env::var("VICTORY_BENCH_HEADING").ok().as_deref().and_then(parse_heading)
+}
+
+/// A heading in degrees, wrapped to `0..360`; `None` for anything else.
+fn parse_heading(raw: &str) -> Option<f32> {
+    let deg: f32 = raw.trim().trim_end_matches('°').parse().ok()?;
+    deg.is_finite().then(|| deg.rem_euclid(360.0))
 }
 
 #[derive(Default)]
@@ -1346,7 +1371,17 @@ mod title {
             return Ok(builtin_smoke_config());
         }
         if trimmed.eq_ignore_ascii_case("builtin:cruise") || trimmed.eq_ignore_ascii_case("cruise") {
-            return Ok(builtin_cruise_config());
+            let heading = bench_heading();
+            match heading {
+                Some(deg) => tracing::info!(
+                    heading = deg,
+                    "BENCH_HEADING: gliding on a fixed compass heading (VICTORY_BENCH_HEADING)"
+                ),
+                None => tracing::info!(
+                    "BENCH_HEADING: gliding the way the player faces, which can differ between runs; VICTORY_BENCH_HEADING=<degrees> fixes the route"
+                ),
+            }
+            return Ok(builtin_cruise_config_heading(heading));
         }
         let path = Path::new(trimmed);
         let text = std::fs::read_to_string(path)
@@ -1822,6 +1857,33 @@ fn summarize_frametimes(samples: &[f64]) -> (f64, f64, f64, f64, usize, usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn heading_parses_and_wraps() {
+        assert_eq!(parse_heading("283.7"), Some(283.7));
+        assert_eq!(parse_heading(" 90° "), Some(90.0));
+        assert_eq!(parse_heading("-90"), Some(270.0));
+        assert_eq!(parse_heading("360"), Some(0.0));
+        assert_eq!(parse_heading("north"), None);
+        assert_eq!(parse_heading("NaN"), None);
+        assert_eq!(parse_heading(""), None);
+    }
+
+    #[test]
+    fn cruise_glides_on_a_fixed_heading_when_given_one() {
+        let fixed = builtin_cruise_config_heading(Some(283.7));
+        let headings: Vec<_> = fixed
+            .steps
+            .iter()
+            .filter_map(|s| match s {
+                Step::Glide { heading, heading_offset, .. } => Some((*heading, *heading_offset)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(headings, vec![(Some(283.7), 0.0), (Some(283.7), 180.0)]);
+        let facing = builtin_cruise_config();
+        assert!(facing.steps.iter().all(|s| !matches!(s, Step::Glide { heading: Some(_), .. })));
+    }
 
     #[test]
     fn sector_pack_unpack_round_trips_across_quadrants() {

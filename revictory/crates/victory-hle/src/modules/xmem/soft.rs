@@ -649,6 +649,8 @@ fn apply_aside(physical: &mut Physical, wanted: Vec<(usize, Option<Slice>)>) -> 
         leaves(*at, slice);
     }
     let mut changed: Vec<(usize, Option<Slice>, Option<Slice>)> = Vec::with_capacity(last.len());
+    let mut soft_removed: Vec<usize> = Vec::new();
+    let mut soft_added: Vec<usize> = Vec::new();
     {
         let mut table = free_of(last.keys().copied());
         CHANGING.set(true);
@@ -666,7 +668,8 @@ fn apply_aside(physical: &mut Physical, wanted: Vec<(usize, Option<Slice>)>) -> 
             if let Some(e) = before {
                 own |= e.own;
                 if e.mapped {
-                    victory_gpu::title_memory_soft(at, PAGE, false);
+                    victory_gpu::title_memory_soft_clear_bit(at);
+                    soft_removed.push(at);
                     leaves(at, &e.slice);
                     count(6, 1);
                     own = false;
@@ -674,7 +677,11 @@ fn apply_aside(physical: &mut Physical, wanted: Vec<(usize, Option<Slice>)>) -> 
             }
             let old = match want {
                 Some(slice) => {
-                    table.insert(at, Entry { slice: slice.clone(), mapped: false, own, busy: false }).map(|e| e.slice)
+                    // Keep newly inserted entries `busy: true` until
+                    // `title_memory_soft_batch` finishes publishing `SOFT = true`
+                    // so a concurrent `map_now()` cannot fault, map, and clear
+                    // `SOFT` before the batch runs.
+                    table.insert(at, Entry { slice: slice.clone(), mapped: false, own, busy: true }).map(|e| e.slice)
                 }
                 None => {
                     if own {
@@ -687,13 +694,26 @@ fn apply_aside(physical: &mut Physical, wanted: Vec<(usize, Option<Slice>)>) -> 
             if old.is_none() && want.is_none() {
                 continue;
             }
-            victory_gpu::title_memory_soft(at, PAGE, want.is_some());
+            if want.is_some() {
+                soft_added.push(at);
+            } else {
+                victory_gpu::title_memory_soft_clear_bit(at);
+                soft_removed.push(at);
+            }
             changed.push((at, old, want.clone()));
         }
         if !table.is_empty() {
             ANY.store(true, Ordering::Release);
         }
         CHANGING.set(false);
+    }
+    // Notify GPU soft-table state OUTSIDE `TABLE.write()` in one batched call so
+    // refresh/texture readers are never stalled behind GPU `STAMPS` / `FINALS` /
+    // descriptor locks. Newly-added entries stay `busy = true` across this call
+    // so `map_now()` cannot race ahead and flip `SOFT` before the batch completes.
+    {
+        let _clear_busy = ClearAddedBusy(&soft_added);
+        victory_gpu::title_memory_soft_batch(&soft_removed, &soft_added);
     }
     // A page that shows another now and whose old view is still to be unmapped
     // (by this call or an earlier one): the view first (no table lock held, and nobody maps the page meanwhile but
@@ -1035,6 +1055,8 @@ fn apply(physical: &mut Physical, wanted: Vec<(usize, Option<Slice>)>) {
     };
     // What changes, with what was shown before (for the notes).
     let mut changed: Vec<(usize, Option<Slice>, Option<Slice>)> = Vec::with_capacity(order.len());
+    let mut soft_removed: Vec<usize> = Vec::new();
+    let mut soft_added: Vec<usize> = Vec::new();
     {
         let mut table = free_of(order.iter().copied());
         CHANGING.set(true);
@@ -1057,7 +1079,8 @@ fn apply(physical: &mut Physical, wanted: Vec<(usize, Option<Slice>)>) {
             if let Some(e) = before {
                 own |= e.own;
                 if e.mapped {
-                    victory_gpu::title_memory_soft(at, PAGE, false);
+                    victory_gpu::title_memory_soft_clear_bit(at);
+                    soft_removed.push(at);
                     own = unmap_or_leave(at, &e.slice);
                     count(6, 1);
                 }
@@ -1070,7 +1093,7 @@ fn apply(physical: &mut Physical, wanted: Vec<(usize, Option<Slice>)>) {
                             slice: slice.clone(),
                             mapped: false,
                             own,
-                            busy: false,
+                            busy: true,
                         },
                     )
                     .map(|e| e.slice),
@@ -1081,14 +1104,22 @@ fn apply(physical: &mut Physical, wanted: Vec<(usize, Option<Slice>)>) {
                     table.remove(&at).map(|e| e.slice)
                 }
             };
-            // (Only atomic bits on the GPU side: nothing it locks.)
-            victory_gpu::title_memory_soft(at, PAGE, want.is_some());
+            if want.is_some() {
+                soft_added.push(at);
+            } else {
+                victory_gpu::title_memory_soft_clear_bit(at);
+                soft_removed.push(at);
+            }
             changed.push((at, old, want));
         }
         if !table.is_empty() {
             ANY.store(true, Ordering::Release);
         }
         CHANGING.set(false);
+    }
+    {
+        let _clear_busy = ClearAddedBusy(&soft_added);
+        victory_gpu::title_memory_soft_batch(&soft_removed, &soft_added);
     }
     count(0, changed.len() as u64);
     // The notes, as for a mapping (`super::prepare`, `super::tell`); runs of
@@ -1254,12 +1285,11 @@ pub(super) fn take(physical: &mut Physical, base: usize, len: usize) {
             .into_iter()
             .filter_map(|at| {
                 table.remove(&at).map(|mut e| {
+                    victory_gpu::title_memory_soft_clear_bit(at);
                     if e.mapped {
-                        victory_gpu::title_memory_soft(at, PAGE, false);
                         e.own = unmap_or_leave(at, &e.slice);
                         count(6, 1);
                     }
-                    victory_gpu::title_memory_soft(at, PAGE, false);
                     (at, e)
                 })
             })
@@ -1267,6 +1297,8 @@ pub(super) fn take(physical: &mut Physical, base: usize, len: usize) {
         CHANGING.set(false);
         taken
     };
+    let taken_addrs: Vec<usize> = taken.iter().map(|&(at, _)| at).collect();
+    victory_gpu::title_memory_soft_batch(&taken_addrs, &[]);
     count(8, taken.len() as u64);
     for (at, e) in taken {
         if e.own {
@@ -1446,8 +1478,20 @@ impl Behind {
 /// detiling half-written BC7/BC4/BC5 blocks.
 static COMING_SLICES_ACTIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static COMING_SLICES_SEQ: AtomicU64 = AtomicU64::new(0);
+/// Lock-free counting filter in front of [`COMING_SLICES`] so refresh workers
+/// avoid locking `COMING_SLICES` (especially while holding `TABLE.read()`) on
+/// the ~99% of slices not currently being decompressed by DirectStorage.
+const COMING_BLOOM_LEN: usize = 256;
+const COMING_BLOOM_MASK: usize = COMING_BLOOM_LEN - 1;
+static COMING_SLICE_BLOOM: [std::sync::atomic::AtomicU32; COMING_BLOOM_LEN] =
+    [const { std::sync::atomic::AtomicU32::new(0) }; COMING_BLOOM_LEN];
 static COMING_SLICES: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<(usize, usize), u32>>> =
     std::sync::LazyLock::new(Default::default);
+
+#[inline]
+fn coming_bloom_idx(section_handle: usize, index: usize) -> usize {
+    ((section_handle >> 4) ^ index.wrapping_mul(0x9e37)) & COMING_BLOOM_MASK
+}
 
 pub(crate) struct ComingGuard {
     _gpu: Option<victory_gpu::Coming>,
@@ -1465,6 +1509,7 @@ impl Drop for ComingGuard {
                 *n -= 1;
                 if *n == 0 {
                     active.remove(key);
+                    COMING_SLICE_BLOOM[coming_bloom_idx(key.0, key.1)].fetch_sub(1, Ordering::Release);
                     COMING_SLICES_ACTIVE.fetch_sub(1, Ordering::Release);
                 }
             }
@@ -1483,6 +1528,7 @@ fn guard_slices(slices: &[Option<Slice>]) -> Vec<(usize, usize)> {
         for &key in &keys {
             let entry = active.entry(key).or_insert(0);
             if *entry == 0 {
+                COMING_SLICE_BLOOM[coming_bloom_idx(key.0, key.1)].fetch_add(1, Ordering::AcqRel);
                 COMING_SLICES_ACTIVE.fetch_add(1, Ordering::Release);
             }
             *entry += 1;
@@ -1495,6 +1541,9 @@ fn guard_slices(slices: &[Option<Slice>]) -> Vec<(usize, usize)> {
 #[inline]
 fn slice_coming(section_handle: usize, index: usize) -> bool {
     if COMING_SLICES_ACTIVE.load(Ordering::Acquire) == 0 {
+        return false;
+    }
+    if COMING_SLICE_BLOOM[coming_bloom_idx(section_handle, index)].load(Ordering::Acquire) == 0 {
         return false;
     }
     COMING_SLICES
@@ -1662,6 +1711,25 @@ fn map_now(page: usize) -> bool {
     mapping.done = done;
     drop(mapping);
     done
+}
+
+/// RAII guard clearing `Entry::busy` on pages newly inserted into [`TABLE`]
+/// once `victory_gpu::title_memory_soft_batch` finishes (even on panic),
+/// preventing `map_now()` from racing ahead of the out-of-lock GPU batch.
+struct ClearAddedBusy<'a>(&'a [usize]);
+
+impl Drop for ClearAddedBusy<'_> {
+    fn drop(&mut self) {
+        if self.0.is_empty() {
+            return;
+        }
+        let mut table = table_mut();
+        for &at in self.0 {
+            if let Some(e) = table.get_mut(&at) {
+                e.busy = false;
+            }
+        }
+    }
 }
 
 /// This thread maps the page at `page` ([`map_now`]): the entry's mark, and the
@@ -1905,7 +1973,9 @@ fn read_write(title: usize, host: *mut u8, len: usize, write: bool) -> bool {
             }
         }
         if !write
-            && (TABLE_EPOCH.load(Ordering::Acquire) != epoch || slice_coming(section.handle as usize, *index))
+            && (slice_coming(section.handle as usize, *index)
+                || (TABLE_EPOCH.load(Ordering::Acquire) != epoch
+                    && !page_still_maps(page, section.handle as usize, *index)))
         {
             victory_gpu::title_memory_coming_raced(title, len);
             return false;
@@ -1945,6 +2015,7 @@ fn read_write(title: usize, host: *mut u8, len: usize, write: bool) -> bool {
         unsafe { host.write_bytes(0, len) };
         if let Some(e) = cache_epoch
             && TABLE_EPOCH.load(Ordering::Acquire) != e
+            && !page_still_maps(page, slice.section.handle as usize, slice.index)
         {
             victory_gpu::title_memory_coming_raced(title, len);
             return false;
@@ -1975,13 +2046,24 @@ fn read_write(title: usize, host: *mut u8, len: usize, write: bool) -> bool {
         },
     }
     if !write
-        && (cache_epoch.is_some_and(|e| TABLE_EPOCH.load(Ordering::Acquire) != e)
-            || slice_coming(slice.section.handle as usize, slice.index))
+        && (slice_coming(slice.section.handle as usize, slice.index)
+            || (cache_epoch.is_some_and(|e| TABLE_EPOCH.load(Ordering::Acquire) != e)
+                && !page_still_maps(page, slice.section.handle as usize, slice.index)))
     {
         victory_gpu::title_memory_coming_raced(title, len);
         return false;
     }
     true
+}
+
+/// Checks under `TABLE.read()` whether `page` still maps to `(section_handle, index)`
+/// after a global `TABLE_EPOCH` advance (avoiding false aborts from unrelated
+/// streaming remaps elsewhere in the address space).
+#[inline]
+fn page_still_maps(page: usize, section_handle: usize, index: usize) -> bool {
+    table()
+        .get(&page)
+        .is_some_and(|e| e.slice.section.handle as usize == section_handle && e.slice.index == index)
 }
 
 /// Batched version of [`read_write`] over a contiguous run of soft pages
@@ -2028,7 +2110,7 @@ fn read_write_run_with(
         read_keys.clear();
         let mut zero_pages = 0u64;
         let mut handled = 0usize;
-        let mut coming_hit = false;
+        let mut suspect_coming: Vec<(usize, usize)> = Vec::new();
         let coming_seq = COMING_SLICES_SEQ.load(Ordering::Acquire);
         let epoch;
 
@@ -2036,7 +2118,6 @@ fn read_write_run_with(
             let table = table();
             epoch = TABLE_EPOCH.load(Ordering::Acquire);
             let check_coming = !write && COMING_SLICES_ACTIVE.load(Ordering::Acquire) > 0;
-            let coming_guard = check_coming.then(|| COMING_SLICES.lock().unwrap_or_else(|e| e.into_inner()));
             let mut expected_page = first_page;
             for (&page, entry) in table.range(first_page..=last_page) {
                 if page != expected_page {
@@ -2047,11 +2128,10 @@ fn read_write_run_with(
                 let bytes = (page + PAGE).min(end) - cur_addr;
                 let slice = &entry.slice;
                 let slice_key = (slice.section.handle as usize, slice.index);
-                if let Some(active) = &coming_guard
-                    && active.contains_key(&slice_key)
+                if check_coming
+                    && COMING_SLICE_BLOOM[coming_bloom_idx(slice_key.0, slice_key.1)].load(Ordering::Acquire) > 0
                 {
-                    coming_hit = true;
-                    break;
+                    suspect_coming.push(slice_key);
                 }
                 if !write {
                     read_keys.push(slice_key);
@@ -2101,7 +2181,10 @@ fn read_write_run_with(
             }
         }
 
-        if coming_hit {
+        if !suspect_coming.is_empty() && {
+            let active = COMING_SLICES.lock().unwrap_or_else(|e| e.into_inner());
+            suspect_coming.iter().any(|k| active.contains_key(k))
+        } {
             ops.clear();
             sections.clear();
             victory_gpu::title_memory_coming_raced(title, len);
@@ -2147,25 +2230,57 @@ fn read_write_run_with(
             }
         }
         ops.clear();
-        sections.clear();
         if write || result == 0 {
+            sections.clear();
             return result;
         }
-        // Re-validate TABLE_EPOCH and COMING_SLICES after copying: if
-        // CopyPageMappingsBatchX, scatter_aside, or a DirectStorage write
-        // raced mid-copy, retry/abort so we never stitch 64 KiB macro-tiles
-        // from two different textures or half-written BC blocks.
+        // Re-validate COMING_SLICES (via lock-free bloom first) and TABLE_EPOCH
+        // after copying so we never stitch 64 KiB macro-tiles from two different
+        // textures or half-written BC blocks.
         let raced_coming = COMING_SLICES_SEQ.load(Ordering::Acquire) != coming_seq
             && COMING_SLICES_ACTIVE.load(Ordering::Acquire) > 0
+            && read_keys
+                .iter()
+                .any(|&(h, idx)| COMING_SLICE_BLOOM[coming_bloom_idx(h, idx)].load(Ordering::Acquire) > 0)
             && {
                 let active = COMING_SLICES.lock().unwrap_or_else(|e| e.into_inner());
                 read_keys.iter().any(|k| active.contains_key(k))
             };
         if raced_coming {
+            sections.clear();
             victory_gpu::title_memory_coming_raced(title, len);
             return 0;
         }
         if TABLE_EPOCH.load(Ordering::Acquire) == epoch {
+            sections.clear();
+            return result;
+        }
+        // Global `TABLE_EPOCH` advanced (usually from an unrelated streaming
+        // remap elsewhere in the 24 GiB VA space): verify in ~1 us whether our
+        // exact `[first_page..=last_page]` run still maps to `read_keys` before
+        // discarding a multi-megabyte copy or falling back to sparse reads.
+        // Keep `sections` alive across this check to prevent handle-reuse ABA.
+        let same_mappings = {
+            let table = table();
+            let mut expected_page = first_page;
+            let mut matched = 0usize;
+            for (&page, entry) in table.range(first_page..=last_page) {
+                if page != expected_page || matched >= read_keys.len() {
+                    break;
+                }
+                if (entry.slice.section.handle as usize, entry.slice.index) != read_keys[matched] {
+                    break;
+                }
+                matched += 1;
+                match expected_page.checked_add(PAGE) {
+                    Some(p) => expected_page = p,
+                    None => break,
+                }
+            }
+            matched == read_keys.len()
+        };
+        sections.clear();
+        if same_mappings {
             return result;
         }
     }

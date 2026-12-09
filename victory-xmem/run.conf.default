@@ -72,9 +72,9 @@ VICTORY_FIDELITYFX_FRAMEGEN=
 # label: Direct frame generation
 VICTORY_FIDELITYFX_FRAMEGEN_DIRECT=
 
-# Separate 4K HUD plane, including with host FSR. Set it whenever frame
-# generation is on: without it the interface glitches.
-# choices: 3840x2160
+# Separate 4K HUD plane, including with host FSR. Automatic for ordinary
+# Series X 1440p play; 0 opts out. Set 3840x2160 explicitly for frame generation.
+# choices: 3840x2160|0
 # label: Separate 4K HUD
 VICTORY_UI_PLANE=
 
@@ -425,9 +425,10 @@ VICTORY_HAPTICS_GAIN_DB=8
 # label: Mute sound
 MUTE=
 
-# Skip the title's one-time movies; all: the looping menu backgrounds too.
-# choices: 1|all
-# label: Skip movies
+# Legacy intro-only skip. Broad skipping crashes some in-game videos (#358).
+# Prefer VICTORY_SKIP_INTRO below.
+# choices: 1
+# label: Skip intro (legacy)
 VICTORY_SKIP_BINK=
 
 # Skip only the intro movie, straight to the menu (the other movies play).

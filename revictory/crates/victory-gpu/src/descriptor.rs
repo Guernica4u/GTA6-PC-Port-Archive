@@ -119,6 +119,25 @@ impl Heap {
         let index = at >> shift;
         (index < u64::from(self.desc.count)).then_some(index as u32)
     }
+
+    /// Log2 byte stride per descriptor in this heap (5 for views, 4 for samplers).
+    #[inline]
+    pub(crate) fn shift(&self) -> Option<u8> {
+        increment_shift(self.desc.kind).map(|s| s as u8)
+    }
+
+    /// Number of descriptors in this heap.
+    #[inline]
+    pub(crate) fn count(&self) -> u32 {
+        self.desc.count
+    }
+
+    /// Exclusive byte end address of this heap's descriptor range.
+    #[inline]
+    pub(crate) fn end_addr(&self) -> u64 {
+        self.shift()
+            .map_or(self.start, |s| self.start.saturating_add(u64::from(self.desc.count) << s))
+    }
 }
 
 const VIEWS_KIND: u32 = 0;
@@ -971,6 +990,7 @@ pub(crate) fn refresh_tlas_views(
     console_va: u64,
     host_va: u64,
     kept: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    pin: &crate::hwrt::TlasPin,
 ) {
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
     for &(_, _, at) in heaps.iter() {
@@ -979,7 +999,7 @@ pub(crate) fn refresh_tlas_views(
         if !heap.samplers()
             && let Some(Some(host)) = heap.host.get()
         {
-            host.refresh_tlas(console_va, host_va, kept);
+            host.refresh_tlas(console_va, host_va, kept, pin);
         }
     }
 }

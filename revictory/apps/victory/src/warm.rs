@@ -89,6 +89,107 @@ fn folder() -> Result<PathBuf> {
     Ok(cfg.cache_subdir("shaders")?.with_file_name("pipelines"))
 }
 
+fn is_entry_early(entry: &known::KnownEntry, early: &HashSet<&str>) -> bool {
+    early.contains(entry.title_key.as_str()) || early.contains(entry.stored_key.as_str())
+}
+
+fn early_warm_key_set<'a>(entries: &'a [known::KnownEntry], early: &HashSet<&str>) -> HashSet<&'a str> {
+    entries
+        .iter()
+        .filter(|e| is_entry_early(e, early))
+        .map(|e| e.warm_key.as_str())
+        .collect()
+}
+
+/// Deduplicated pipeline selection preserving physical row indices for
+/// [`WarmWorker`](victory_hle::known_pipelines::WarmWorker).
+///
+/// `early-pipelines.txt` is matched by canonical `title_key` (or backward-compat
+/// `stored_key`), while `warm-done.txt` and `warm-bad.txt` are matched strictly
+/// by `warm_key` so an un-replaced `title_key` never satisfies an overridden
+/// pipeline.
+#[allow(clippy::too_many_arguments)]
+fn select_entries(
+    entries: &[known::KnownEntry],
+    done: &HashSet<&str>,
+    bad: &HashSet<String>,
+    early: &HashSet<&str>,
+    again: bool,
+    used: bool,
+    grouped: bool,
+    limit: Option<usize>,
+) -> Vec<usize> {
+    let early_warm = early_warm_key_set(entries, early);
+    let mut seen: HashSet<&str> = HashSet::new();
+    let mut all: Vec<usize> = (0..entries.len())
+        .filter(|&n| {
+            let wk = entries[n].warm_key.as_str();
+            if !seen.insert(wk) {
+                return false;
+            }
+            (again || !done.contains(wk))
+                && (again || !bad.contains(wk))
+                && (!used || early_warm.contains(wk))
+        })
+        .collect();
+    if grouped {
+        all.sort_by_key(|&n| {
+            (
+                !early_warm.contains(entries[n].warm_key.as_str()),
+                entries[n].group,
+                entries[n].warm_key.as_str(),
+            )
+        });
+    } else {
+        all.sort_by_key(|&n| {
+            (
+                !early_warm.contains(entries[n].warm_key.as_str()),
+                entries[n].warm_key.as_str(),
+            )
+        });
+    }
+    all.truncate(limit.unwrap_or(usize::MAX));
+    all
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct StatusCounts {
+    used_total: usize,
+    used_missing: usize,
+    known_total: usize,
+    known_missing: usize,
+}
+
+fn compute_status_counts(
+    entries: &[known::KnownEntry],
+    done: &HashSet<&str>,
+    bad: &HashSet<String>,
+    early: &HashSet<&str>,
+) -> StatusCounts {
+    let early_warm = early_warm_key_set(entries, early);
+    let mut seen: HashSet<&str> = HashSet::new();
+    let (mut used_total, mut known_total) = (0usize, 0usize);
+    for entry in entries {
+        let wk = entry.warm_key.as_str();
+        if !seen.insert(wk) || bad.contains(wk) {
+            continue;
+        }
+        known_total += 1;
+        if early_warm.contains(wk) {
+            used_total += 1;
+        }
+    }
+    let used_missing = select_entries(entries, done, bad, early, false, true, false, None).len();
+    let known_missing = select_entries(entries, done, bad, early, false, false, false, None).len();
+    StatusCounts {
+        used_total,
+        used_missing,
+        known_total,
+        known_missing,
+    }
+}
+
+#[cfg(test)]
 fn select_pipelines(
     keys: &[String],
     done: &HashSet<&str>,
@@ -98,24 +199,19 @@ fn select_pipelines(
     used: bool,
     limit: Option<usize>,
 ) -> Vec<usize> {
-    // Those earlier runs drew with first, the others in no order (by key).
-    let mut all: Vec<usize> = (0..keys.len())
-        .filter(|&n| {
-            let key = keys[n].as_str();
-            (again || !done.contains(key))
-                && (again || !bad.contains(key))
-                && (!used || early.contains(key))
+    let entries: Vec<known::KnownEntry> = keys
+        .iter()
+        .map(|k| known::KnownEntry {
+            warm_key: k.clone(),
+            title_key: k.clone(),
+            stored_key: k.clone(),
+            group: [0u8; 32],
         })
         .collect();
-    all.sort_by_key(|&n| (!early.contains(keys[n].as_str()), &keys[n]));
-    all.truncate(limit.unwrap_or(usize::MAX));
-    all
+    select_entries(&entries, done, bad, early, again, used, false, limit)
 }
 
-/// Like [`select_pipelines`], but groups pipelines by their primary shader hash
-/// (`PS` > `CS` > `MS` > `GS` > `VS`) so state variants sharing the same heavy
-/// shader compile back-to-back in the same worker (1st warms the driver's ISA
-/// cache, the remaining variants hit in ~1 ms instead of compiling in parallel).
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn select_pipelines_grouped(
     keys: &[String],
@@ -127,17 +223,17 @@ fn select_pipelines_grouped(
     used: bool,
     limit: Option<usize>,
 ) -> Vec<usize> {
-    let mut all: Vec<usize> = (0..keys.len())
-        .filter(|&n| {
-            let key = keys[n].as_str();
-            (again || !done.contains(key))
-                && (again || !bad.contains(key))
-                && (!used || early.contains(key))
+    let entries: Vec<known::KnownEntry> = keys
+        .iter()
+        .zip(groups)
+        .map(|(k, &g)| known::KnownEntry {
+            warm_key: k.clone(),
+            title_key: k.clone(),
+            stored_key: k.clone(),
+            group: g,
         })
         .collect();
-    all.sort_by_key(|&n| (!early.contains(keys[n].as_str()), groups[n], &keys[n]));
-    all.truncate(limit.unwrap_or(usize::MAX));
-    all
+    select_entries(&entries, done, bad, early, again, used, true, limit)
 }
 
 /// Reports shader translation & pipeline warm freshness for the current build
@@ -163,7 +259,7 @@ pub fn check_status() -> Result<()> {
             .ok()
             .is_some_and(|mut it| it.any(|e| e.ok().is_some_and(|e| e.file_name() != "last-build.txt")));
 
-    let keys = known::keys(&dir);
+    let entries = known::entries(&dir);
     let listed = std::fs::read_to_string(dir.join("warm-done.txt")).unwrap_or_default();
     let mut done: HashSet<&str> = HashSet::new();
     for line in listed.lines() {
@@ -182,20 +278,17 @@ pub fn check_status() -> Result<()> {
     let early = std::fs::read_to_string(dir.join("early-pipelines.txt")).unwrap_or_default();
     let early: HashSet<&str> = early.lines().collect();
 
-    let used_total = keys.iter().filter(|k| early.contains(k.as_str()) && !bad.contains(k.as_str())).count();
-    let used_missing = select_pipelines(&keys, &done, &bad, &early, false, true, None).len();
-    let known_total = keys.iter().filter(|k| !bad.contains(k.as_str())).count();
-    let known_missing = select_pipelines(&keys, &done, &bad, &early, false, false, None).len();
+    let counts = compute_status_counts(&entries, &done, &bad, &early);
 
     println!(
         "CACHE_STATUS shaders_fresh={} shaders_any={} shaders_count={} used_total={} used_missing={} known_total={} known_missing={} fp={}",
         u8::from(shaders_fresh),
         u8::from(shaders_any),
         shaders_count,
-        used_total,
-        used_missing,
-        known_total,
-        known_missing,
+        counts.used_total,
+        counts.used_missing,
+        counts.known_total,
+        counts.known_missing,
         fingerprint
     );
     Ok(())
@@ -251,9 +344,7 @@ pub fn run(
     let trust_old = std::env::var_os("VICTORY_WARM_TRUST_OLD").is_some_and(|v| v == "1");
     let done_file = dir.join("warm-done.txt");
     let bad_file = dir.join(known::WARM_BAD_FILE);
-    let keyed = known::keys_with_groups(&dir);
-    let keys: Vec<String> = keyed.iter().map(|(k, _)| k.clone()).collect();
-    let groups: Vec<[u8; 32]> = keyed.iter().map(|(_, g)| *g).collect();
+    let entries = known::entries(&dir);
     let listed = std::fs::read_to_string(&done_file).unwrap_or_default();
     let mut done: HashSet<&str> = HashSet::new();
     let mut old: HashSet<&str> = HashSet::new();
@@ -275,7 +366,7 @@ pub fn run(
     };
     let early = std::fs::read_to_string(dir.join("early-pipelines.txt")).unwrap_or_default();
     let early: HashSet<&str> = early.lines().collect();
-    let all = select_pipelines_grouped(&keys, &groups, &done, &bad, &early, again, used, limit);
+    let all = select_entries(&entries, &done, &bad, &early, again, used, true, limit);
     let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
     let default_jobs = if cores > 4 { cores - 1 } else { cores };
     let jobs = jobs.unwrap_or(default_jobs).max(1);
@@ -310,15 +401,23 @@ pub fn run(
             known::DRIVER_CACHE_PARTS
         );
     }
+    let library_pass =
+        library_pass_after(is_nvidia, used, want_library, std::env::var("VICTORY_WARM_LIBRARY").ok().as_deref());
     if is_nvidia && all.len() > 2_000 && !want_library {
+        // (Not "set the Shader Cache Size to Unlimited": on driver 617.42 an
+        // Unlimited cache was written but never read back.)
         println!(
-            "note: NVIDIA GPU detected — set NVIDIA Control Panel -> Shader Cache Size to Unlimited (or >= 10 GB) \
-             so warmed pipelines are not evicted from DXCache"
+            "note: NVIDIA GPU detected: the driver's shader cache may not keep every pipeline this warm makes{}",
+            if library_pass {
+                "; the runs' early pipelines are made into the run's pipeline library at the end"
+            } else {
+                ""
+            }
         );
     }
     println!(
         "{} pipelines known, {} made before ({kept}), {} bad; {} to make, {processes} persistent worker(s) of {threads} threads{}{}",
-        keys.len(),
+        entries.len(),
         done.len(),
         bad.len(),
         all.len(),
@@ -359,8 +458,9 @@ pub fn run(
         threads,
         want_library,
         |n, ms, there| {
+            let warm_key = &entries[n].warm_key;
             if ms >= SLOW_MS {
-                let _ = writeln!(lock(&slow_out), "\n{} {ms:.0}", keys[n]);
+                let _ = writeln!(lock(&slow_out), "\n{warm_key} {ms:.0}");
             }
             let mut state = lock(&state);
             state.0.push(ms);
@@ -391,11 +491,12 @@ pub fn run(
                     let _ = std::io::stdout().flush();
                 }
             }
-            let _ = writeln!(lock(&done_out), "{kept} {}", keys[n]);
+            let _ = writeln!(lock(&done_out), "{kept} {warm_key}");
         },
         |n, why| {
-            println!("pipeline {n} {}: {why}", keys[n]);
-            let _ = writeln!(lock(&bad_out), "{}", known::format_bad_entry(&keys[n], &fingerprint, &why));
+            let warm_key = &entries[n].warm_key;
+            println!("pipeline {n} {warm_key}: {why}");
+            let _ = writeln!(lock(&bad_out), "{}", known::format_bad_entry(warm_key, &fingerprint, &why));
             lock(&state).2 += 1;
         },
     )?;
@@ -425,7 +526,62 @@ pub fn run(
         times.last().copied().unwrap_or(0.0),
         times.iter().sum::<f64>() / 1e3
     );
+    if library_pass {
+        // A full warm on NVIDIA makes its pipelines in the driver's cache only,
+        // and at the driver's default cache size the ~84,000 made after the
+        // runs' own (those come first) push those out of it again: the runs
+        // then compiled 1,100-2,300 of them live (draws left out, a black
+        // screen for minutes), while `warm-done.txt` said all were made, so
+        // neither `-Warm` nor the auto-warm before a play made them again. So
+        // the pipelines the runs start early are made once more, last, into
+        // the run's own pipeline library (as `--used` does on NVIDIA),
+        // whatever the ledger says: one already there loads in ms.
+        let none = HashSet::new();
+        let early_all = select_entries(&entries, &none, &bad, &early, false, true, true, None);
+        let pass_began = Instant::now();
+        println!(
+            "then the {} pipelines the runs start early, into the run's pipeline library (VICTORY_WARM_LIBRARY=0: not)",
+            early_all.len()
+        );
+        let pass = Mutex::new((0usize, 0usize));
+        run_persistent_batches(
+            &early_all,
+            1,
+            jobs,
+            true,
+            |n, ms, _there| {
+                let warm_key = &entries[n].warm_key;
+                if ms >= SLOW_MS {
+                    let _ = writeln!(lock(&slow_out), "\n{warm_key} {ms:.0}");
+                }
+                let mut pass = lock(&pass);
+                pass.0 += 1;
+                pass.1 += usize::from(ms >= CACHED_MS);
+                if pass.0.is_multiple_of(1000) {
+                    println!("{} of {}, {:.0} s", pass.0, early_all.len(), pass_began.elapsed().as_secs_f64());
+                }
+            },
+            |n, why| {
+                let warm_key = &entries[n].warm_key;
+                println!("pipeline {n} {warm_key}: {why}");
+                let _ = writeln!(lock(&bad_out), "{}", known::format_bad_entry(warm_key, &fingerprint, &why));
+            },
+        )?;
+        let (made, compiled) = pass.into_inner().unwrap_or_else(|e| e.into_inner());
+        println!(
+            "{made} in the run's pipeline library in {:.0} s ({compiled} were compiled: the driver's cache had lost them)",
+            pass_began.elapsed().as_secs_f64()
+        );
+    }
     Ok(())
+}
+
+/// Whether a warm ends with the runs' early pipelines made into the run's
+/// pipeline library: after a full warm (not `--used`) on NVIDIA that made its
+/// pipelines in the driver's cache only. `VICTORY_WARM_LIBRARY=0` leaves it
+/// out (`=1` makes the whole warm save into the library already).
+fn library_pass_after(is_nvidia: bool, used: bool, want_library: bool, env: Option<&str>) -> bool {
+    is_nvidia && !used && !want_library && env.is_none_or(|v| v.trim() != "0")
 }
 
 /// How a worker process ended that did not end well.
@@ -975,6 +1131,22 @@ mod tests {
     }
 
     #[test]
+    fn full_nvidia_warm_ends_with_the_early_pipelines_in_the_library() {
+        // A full warm on NVIDIA (driver's cache only) gets the closing pass.
+        assert!(library_pass_after(true, false, false, None));
+        assert!(library_pass_after(true, false, false, Some("")));
+        // Unless asked not to.
+        assert!(!library_pass_after(true, false, false, Some("0")));
+        assert!(!library_pass_after(true, false, false, Some(" 0 ")));
+        // `--used` and a warm saving the library already put them there.
+        assert!(!library_pass_after(true, true, true, None));
+        assert!(!library_pass_after(true, true, false, None));
+        assert!(!library_pass_after(true, false, true, Some("1")));
+        // Not on AMD, whose library holds no compiled code.
+        assert!(!library_pass_after(false, false, false, None));
+    }
+
+    #[test]
     fn missing_executable_leaves_the_batch_pending() {
         let missing = std::env::temp_dir().join(format!("victory-missing-worker-{}.exe", std::process::id()));
         assert!(!missing.try_exists().unwrap());
@@ -1224,6 +1396,110 @@ mod tests {
         assert_eq!(
             select_pipelines_grouped(&keys, &groups, &done, &bad, &early, false, false, None),
             vec![1, 2, 0, 3]
+        );
+    }
+
+    #[test]
+    fn warm_used_and_check_match_base_early_keys_for_overridden_pipelines() {
+        let base_a = "a".repeat(32);
+        let warm_a = "1".repeat(32);
+        let base_b = "b".repeat(32);
+        let legacy_stored = "c".repeat(32);
+        let warm_c = "3".repeat(32);
+        let base_c = "d".repeat(32);
+
+        let entries = vec![
+            // Overridden pipeline A: base key is in early and warm-done, but new warm_key is NOT in warm-done.
+            known::KnownEntry {
+                warm_key: warm_a.clone(),
+                title_key: base_a.clone(),
+                stored_key: base_a.clone(),
+                group: [0x11; 32],
+            },
+            // Unaffected pipeline B: already warmed under its base key.
+            known::KnownEntry {
+                warm_key: base_b.clone(),
+                title_key: base_b.clone(),
+                stored_key: base_b.clone(),
+                group: [0x22; 32],
+            },
+            // Legacy pack-recorded pipeline C: early-pipelines.txt only has stored_key.
+            known::KnownEntry {
+                warm_key: warm_c.clone(),
+                title_key: base_c.clone(),
+                stored_key: legacy_stored.clone(),
+                group: [0x33; 32],
+            },
+        ];
+        // Un-replaced base_a in warm-done must NEVER satisfy overridden warm_a!
+        let done = HashSet::from([base_a.as_str(), base_b.as_str()]);
+        let bad = HashSet::new();
+        let early = HashSet::from([base_a.as_str(), base_b.as_str(), legacy_stored.as_str()]);
+
+        let selected = select_entries(&entries, &done, &bad, &early, false, true, true, None);
+        assert_eq!(selected, vec![0, 2]);
+
+        let counts = compute_status_counts(&entries, &done, &bad, &early);
+        assert_eq!(
+            counts,
+            StatusCounts {
+                used_total: 3,
+                used_missing: 2,
+                known_total: 3,
+                known_missing: 2,
+            }
+        );
+
+        // Once warm_a is warmed, only index 2 remains.
+        let done_after = HashSet::from([base_a.as_str(), base_b.as_str(), warm_a.as_str()]);
+        assert_eq!(select_entries(&entries, &done_after, &bad, &early, false, true, true, None), vec![2]);
+        assert_eq!(compute_status_counts(&entries, &done_after, &bad, &early).used_missing, 1);
+    }
+
+    #[test]
+    fn duplicate_physical_rows_deduplicate_without_shifting_indices() {
+        let base_a = "a".repeat(32);
+        let legacy_a = "e".repeat(32);
+        let warm_a = "1".repeat(32);
+        let base_b = "b".repeat(32);
+
+        // Row 0 and Row 1 refer to the exact same pipeline (legacy + canonical row);
+        // Row 2 is a distinct pipeline whose physical index MUST stay 2.
+        let entries = vec![
+            known::KnownEntry {
+                warm_key: warm_a.clone(),
+                title_key: base_a.clone(),
+                stored_key: legacy_a.clone(),
+                group: [0x22; 32],
+            },
+            known::KnownEntry {
+                warm_key: warm_a.clone(),
+                title_key: base_a.clone(),
+                stored_key: base_a.clone(),
+                group: [0x22; 32],
+            },
+            known::KnownEntry {
+                warm_key: base_b.clone(),
+                title_key: base_b.clone(),
+                stored_key: base_b.clone(),
+                group: [0x11; 32],
+            },
+        ];
+        let done = HashSet::new();
+        let bad = HashSet::new();
+        // Match via row 1's canonical title_key; row 0 is selected first and row 2 keeps index 2.
+        let early = HashSet::from([base_a.as_str()]);
+
+        assert_eq!(select_entries(&entries, &done, &bad, &early, false, true, true, None), vec![0]);
+        assert_eq!(select_entries(&entries, &done, &bad, &early, false, false, true, None), vec![0, 2]);
+        assert_eq!(
+            compute_status_counts(&entries, &done, &bad, &early),
+            StatusCounts {
+                used_total: 1,
+                used_missing: 1,
+                known_total: 2,
+                known_missing: 2,
+            }
         );
     }
 

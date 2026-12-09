@@ -43,6 +43,7 @@ pub mod graphics_menu;
 pub mod haptics;
 #[cfg(windows)]
 mod minidump;
+pub mod nort_prune;
 pub mod pad_effects;
 pub mod prepare;
 pub mod postfx;
@@ -50,6 +51,8 @@ pub(crate) mod publish;
 pub mod range_allocator;
 pub mod resolution;
 pub mod resolve;
+#[cfg(windows)]
+pub mod rt_bvh_heap;
 pub mod rt_preset;
 pub mod stream_limits;
 pub mod queue_hook;
@@ -60,6 +63,7 @@ pub mod telemetry;
 #[cfg(windows)]
 pub mod tint_lookup;
 pub mod title_quality;
+pub mod vrs;
 pub mod weather_fix;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod profile;

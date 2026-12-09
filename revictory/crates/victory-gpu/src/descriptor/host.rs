@@ -161,7 +161,7 @@ impl Made {
 /// `table_reads`, `made_from`, and `tabled_in` in `draw::State::table_entry`
 /// share one L1 cache line instead of touching three separate 6–12 MiB arrays.
 #[repr(align(16))]
-struct SlotMeta {
+pub(crate) struct SlotMeta {
     /// The record (view index and generation) for a slot whose descriptor is
     /// made and stays (else 0): what [`HostHeap::mirror`] asks first, without
     /// the lock. Changed under `made`'s lock.
@@ -315,6 +315,12 @@ pub(crate) struct HostHeap {
     /// `tlas_slots` in O(1) lock-free.
     tlas_marked: Slots,
     tlas_slots: Mutex<std::collections::HashMap<u32, u64>>,
+    /// Per-slot `TlasPin` (`Arc<HostAs>`) for every title or dynamic slot
+    /// currently holding a host TLAS SRV, so the TLAS's `BlasRefs` can never be
+    /// dropped while any descriptor slot still points to its buffer.
+    has_tlas_pins: std::sync::atomic::AtomicBool,
+    tlas_pin_marked: Slots,
+    tlas_pins: Mutex<std::collections::HashMap<u32, crate::hwrt::TlasPin>>,
 }
 
 /// Whether a slot's write of no placed texture view leaves `placed` alone
@@ -3644,6 +3650,9 @@ impl HostHeap {
             has_tlas_slots: std::sync::atomic::AtomicBool::new(false),
             tlas_marked: Slots::new(if sampler { 0 } else { count as usize }),
             tlas_slots: Mutex::default(),
+            has_tlas_pins: std::sync::atomic::AtomicBool::new(false),
+            tlas_pin_marked: Slots::new(if sampler { 0 } else { (count + extra) as usize }),
+            tlas_pins: Mutex::default(),
         };
         // A slot never written is undefined: shaders reading one (a slot
         // the title wrote in a way we do not know, or a table entry no
@@ -4963,9 +4972,11 @@ impl HostHeap {
     /// a moment ago is shown after the draw's list ([`show_after`]; the draw
     /// reads the table's dynamic slots).
     pub(crate) fn mirror_after(&self, list: &crate::host::HostList, index: u32, handle: u64) {
+        if index < self.count && self.texture_slot_made_from(index, handle) {
+            return;
+        }
         if show_after()
             && index < self.count
-            && !self.texture_slot_made_from(index, handle)
             && let Some(view) = super::view(handle)
             && let Some(View::Shader(resource, _)) = placed_texture(&view).or(Some(view))
             && crate::resource::buffer_bytes(resource as crate::object::This).is_none()
@@ -5404,36 +5415,58 @@ impl HostHeap {
         self.tabled_in(index, read, crate::frame::current());
     }
 
-    /// [`HostHeap::texture_slot_tabled`] in frame `frame`.
+    /// Hoisted hot-path feature flags for [`crate::draw::State::tables`]:
+    /// `(mark_table_read, tabled_out, queue_marks)`.
     #[inline]
-    pub(crate) fn tabled_in(&self, index: u32, read: bool, frame: u64) {
+    pub(crate) fn table_slot_fast_flags() -> (bool, bool, bool) {
+        (crate::tablewrite::on(), tabled_out(), queue_marks())
+    }
+
+    /// Precomputed `table_read` stamp for `frame`.
+    #[inline]
+    pub(crate) const fn table_read_stamp_now(frame: u64) -> u32 {
+        let now = (frame as u32).wrapping_add(1);
+        if now == 0 { 1 } else { now }
+    }
+
+    /// Precomputed `tabled` stamp for `frame`.
+    #[inline]
+    pub(crate) const fn tabled_stamp_now(frame: u64) -> u32 {
+        (frame as u32).wrapping_add(1) & !TABLED_READ
+    }
+
+    /// [`HostHeap::tabled_in`] reusing the [`SlotMeta`] already fetched by
+    /// [`HostHeap::read_table_slot_meta`] and hoisted frame/feature flags.
+    #[inline]
+    pub(crate) fn tabled_meta(
+        &self,
+        index: u32,
+        meta: Option<&SlotMeta>,
+        read: bool,
+        tabled_now: u32,
+        tabled_out_on: bool,
+        queue_marks_on: bool,
+    ) {
         use std::sync::atomic::Ordering::Relaxed;
         if self.sampler {
             return;
         }
-        let Some(meta) = self.slot_meta.get(index as usize) else {
+        let Some(meta) = meta else {
             return;
         };
         let stamp = &meta.tabled;
-        let now = (frame as u32).wrapping_add(1) & !TABLED_READ;
         let old = stamp.load(Relaxed);
         if !read {
-            if old & !TABLED_READ != now {
-                stamp.store(now, Relaxed);
+            if old & !TABLED_READ != tabled_now {
+                stamp.store(tabled_now, Relaxed);
             }
             return;
         }
-        // Once per slot and frame: tables are read by every draw.
-        if old != now | TABLED_READ {
-            stamp.store(now | TABLED_READ, Relaxed);
+        if old != tabled_now | TABLED_READ {
+            stamp.store(tabled_now | TABLED_READ, Relaxed);
         }
-        // Check the marks outside `old != now | TABLED_READ` (a single
-        // Acquire load, 0 once removed; `None` with the marks off) so no slot
-        // can stay orphaned in `TextureQueue` across duplicate calls in the
-        // same frame; and take no lock at all when they say the queue does not
-        // hold it (`VICTORY_QUEUE_MARKS`).
-        if tabled_out() {
-            if self.texture_slot_write(index) == Some(0) {
+        if tabled_out_on {
+            if queue_marks_on && self.marks.get(index) == Some(0) {
                 not_taken(crate::list::thin::queue_site::TABLE);
                 return;
             }
@@ -5441,6 +5474,37 @@ impl HostHeap {
             if textures.take_out(index) {
                 TABLED_WRITES[1].fetch_add(1, Relaxed);
             }
+        }
+    }
+
+    /// [`HostHeap::texture_slot_tabled`] in frame `frame`.
+    #[inline]
+    pub(crate) fn tabled_in(&self, index: u32, read: bool, frame: u64) {
+        if self.sampler {
+            return;
+        }
+        let meta = self.slot_meta.get(index as usize);
+        let tabled_now = Self::tabled_stamp_now(frame);
+        if !read {
+            self.tabled_meta(index, meta, false, tabled_now, false, false);
+            return;
+        }
+        self.tabled_meta(index, meta, true, tabled_now, tabled_out(), queue_marks());
+    }
+
+    /// Fast non-read `tabled` stamp update using a precomputed `tabled_now`.
+    #[inline]
+    pub(crate) fn tabled_non_read_stamped(&self, index: u32, tabled_now: u32) {
+        use std::sync::atomic::Ordering::Relaxed;
+        if self.sampler {
+            return;
+        }
+        let Some(meta) = self.slot_meta.get(index as usize) else {
+            return;
+        };
+        let old = meta.tabled.load(Relaxed);
+        if old & !TABLED_READ != tabled_now {
+            meta.tabled.store(tabled_now, Relaxed);
         }
     }
 
@@ -5926,6 +5990,7 @@ impl HostHeap {
                     }
                 }
                 for slot_idx in slot_start..slot_end {
+                    self.pin_tlas(slot_idx as u32, None);
                     let old = self.kept[slot_idx].swap(std::ptr::null_mut(), Ordering::AcqRel);
                     if !old.is_null() {
                         cleared_slots += 1;
@@ -6013,6 +6078,7 @@ impl HostHeap {
             self.quick_is(slot, 0);
             self.made.set(slot, 0);
             self.note_tlas_slot(slot, None);
+            self.pin_tlas(slot, None);
             let _ = self.note_buffer_with(slot, None, false, false, false);
             write_null_desc(null_desc, self.at(slot));
             self.put(slot);
@@ -6081,6 +6147,25 @@ impl HostHeap {
     /// Makes slot `index` (a dynamic one) from `view`; a null view if the
     /// host cannot.
     pub(crate) fn make_at(&self, index: u32, view: &View) {
+        if !self.sampler
+            && crate::hwrt::requested()
+            && let Some(console_va) = tlas_view_va(view)
+            && crate::hwrt::ready()
+            && let Some((host_va, kept, pin)) = crate::hwrt::tlas_for_descriptor(console_va)
+            && let Some(host) = host()
+        {
+            let desc = tlas_srv(host_va);
+            // SAFETY: a slot of this heap and a live host structure.
+            unsafe {
+                host.device
+                    .CreateShaderResourceView(None::<&ID3D12Resource>, Some(&desc), self.at(index));
+            }
+            self.put(index);
+            self.size_is(index, 0);
+            self.clear_twin(index);
+            self.keep_tlas(index, kept, pin);
+            return;
+        }
         // (A sampler's record in a heap of views: a null view,
         // [`sampler_in_views`].)
         let kept = if !self.sampler && sampler_in_views(view, "a slot made for a draw") {
@@ -6102,23 +6187,173 @@ impl HostHeap {
         self.keep(index, kept.flatten().or(stand));
     }
 
-    /// Makes slot `index` (a dynamic one) the view the record `words` names,
-    /// from this thread's descriptor of it if the recording `recording` has
-    /// made one, else as [`HostHeap::make_at`] does, and keeps that
-    /// ([`ListViews`]). Descriptor copies are appended to `pending` so a whole
-    /// fresh table flushes in one `CopyDescriptors` call. What is known of the
-    /// record in this recording; `None` (the slot is not made): not a view kept so.
+    /// Makes slot `index` (a dynamic one) the view the record `words` names.
+    /// Cacheable buffer views are copied straight from this thread's persistent
+    /// [`MirrorCache`] into `pending` (zero `ListViews` copy, zero `View` clone,
+    /// zero `PARKED` lock); other views (e.g. textures) use this recording's
+    /// [`ListViews`]. Descriptor copies are appended to `pending` so a whole
+    /// fresh table flushes in one `CopyDescriptors` call.
     pub(crate) fn make_listed(
         &self,
         recording: u64,
         words: [u32; 3],
         index: u32,
-        held: Option<&mut Held>,
+        mut held: Option<&mut Held>,
         pending: &mut PendingCopies,
-    ) -> Option<Listed> {
+    ) -> Option<ListedSlot> {
         if self.sampler {
             return None;
         }
+        let twins = self.twins.get(index as usize).is_some();
+        let key = u64::from(words[2]) << 32 | u64::from(words[1]);
+        let emit_raw = |src: D3D12_CPU_DESCRIPTOR_HANDLE,
+                        src_twin: D3D12_CPU_DESCRIPTOR_HANDLE,
+                        twin: bool,
+                        size: u32,
+                        kept: Option<&ID3D12Resource>,
+                        held: Option<&mut Held>,
+                        pending: &mut PendingCopies| {
+            self.note_written(index);
+            pending.push(self.cpu(index), src);
+            self.size_is(index, size);
+            if twin && twins {
+                self.note_written(self.raw + index);
+                pending.push(self.cpu(self.raw + index), src_twin);
+                self.twins[index as usize].store(true, std::sync::atomic::Ordering::Relaxed);
+            } else {
+                self.clear_twin(index);
+            }
+            match held {
+                // The list holds what its slots show ([`Held`]).
+                Some(held) => hold(held, kept),
+                None => self.keep_ref(index, kept),
+            }
+        };
+
+        // 1) Fast path: buffer view already live in this thread's persistent
+        // `MirrorCache` -> push straight into `pending` without borrowing
+        // `LIST_VIEWS`, locking `PARKED`, cloning `View`, or cloning `Kept`.
+        if mirror_cache_on() {
+            let round = MIRROR_ROUND.load(std::sync::atomic::Ordering::Relaxed);
+            let hit = MIRROR_CACHE.with(|cache| {
+                {
+                    let c = cache.borrow();
+                    if let Some(c) = c.as_ref()
+                        && c.round == round
+                    {
+                        if let Some((place, twin, made_at, verified_epoch, kept, meta, view)) = c.made.get(&key)
+                            && super::record_live(words[1], words[2])
+                            && !(crate::hwrt::requested() && tlas_view_va(view).is_some())
+                        {
+                            let epoch = crate::shadow::copies_changed();
+                            let valid = if verified_epoch.get() == epoch {
+                                true
+                            } else if crate::shadow::copies_stamp(meta.stamp_range.0, meta.stamp_range.1.max(1)) == Some(*made_at) {
+                                verified_epoch.set(epoch);
+                                true
+                            } else {
+                                false
+                            };
+                            if valid {
+                                debug_assert!(!is_texture_view(view));
+                                let size = if kept.is_some() { meta.size } else { 0 };
+                                emit_raw(c.slot(*place), c.slot(*place + 1), *twin, size, kept.as_ref(), held.as_deref_mut(), pending);
+                                return Some(ListedSlot::Mirror(crate::draw::view_kind(view)));
+                            }
+                        }
+                        return None;
+                    }
+                }
+                let mut c = cache.borrow_mut();
+                if let Some(c) = c.as_mut()
+                    && c.round != round
+                {
+                    pending.flush();
+                    c.round = round;
+                    c.begun = crate::frame::current();
+                    c.begin_anew();
+                }
+                None
+            });
+            if hit.is_some() {
+                return hit;
+            }
+        }
+
+        // 2) Fast path for non-mirror views (textures) already made for this
+        // recording in the currently active `LIST_VIEWS`.
+        let list_hit = LIST_VIEWS.with(|views| {
+            let views = views.borrow();
+            let views = views.as_ref().filter(|v| v.recording == recording)?;
+            let made = views.made.get(&words)?;
+            emit_raw(
+                views.slot(made.at),
+                views.slot(made.at + 1),
+                made.twin,
+                made.size,
+                made.kept.as_ref(),
+                held.as_deref_mut(),
+                pending,
+            );
+            Some(ListedSlot::List(made.listed))
+        });
+        if list_hit.is_some() {
+            return list_hit;
+        }
+
+        // 3) Cold miss: resolve the view once. Cacheable buffer views fill
+        // `MirrorCache` and push straight into `pending` without touching
+        // `LIST_VIEWS`/`PARKED`; textures and other views populate `ListViews`.
+        let view = super::view_at(words[1], words[2])?;
+        if sampler_in_views(&view, "a list's views") {
+            return None;
+        }
+        if matches!(view, View::Constant(..)) || (crate::hwrt::requested() && tlas_view_va(&view).is_some()) {
+            return None;
+        }
+        let twin = twinned(&view);
+        let epoch = crate::shadow::copies_changed();
+        let cache_fill = mirror_cache_on()
+            .then(|| mirror_cache_range(&view))
+            .flatten()
+            .and_then(|(address, len)| {
+                crate::shadow::copies_stamp(address, len.max(1)).map(|stamp| (address, len, stamp))
+            });
+        if let Some((address, len, stamp)) = cache_fill {
+            return MIRROR_CACHE.with(|cache| {
+                let mut cache = cache.borrow_mut();
+                if cache.is_none() {
+                    *cache = MirrorCache::new();
+                }
+                let cache = cache.as_mut()?;
+                let round = MIRROR_ROUND.load(std::sync::atomic::Ordering::Relaxed);
+                if cache.round != round {
+                    pending.flush();
+                    cache.round = round;
+                    cache.begun = crate::frame::current();
+                    cache.begin_anew();
+                }
+                let frame = crate::frame::current();
+                if 2 * cache.made.len() as u32 + 2 > MirrorCache::SLOTS || frame >= cache.begun + MirrorCache::FRAMES {
+                    pending.flush();
+                    cache.begun = frame;
+                    cache.begin_anew();
+                }
+                let place = cache.made.get(&key).map_or(2 * cache.made.len() as u32, |e| e.0);
+                let kept = with_own_twin(cache.slot(place + 1), || {
+                    make_twinned(&view, cache.slot(place), Some(cache.slot(place + 1)))
+                })?;
+                let meta = BufferMeta::from_view(&view, (address, len));
+                let size = if kept.is_some() { meta.size } else { 0 };
+                let kind = crate::draw::view_kind(&view);
+                emit_raw(cache.slot(place), cache.slot(place + 1), twin, size, kept.as_ref(), held.as_deref_mut(), pending);
+                cache
+                    .made
+                    .insert(key, (place, twin, stamp, std::cell::Cell::new(epoch), kept, meta, view));
+                Some(ListedSlot::Mirror(kind))
+            });
+        }
+
         LIST_VIEWS.with(|views| {
             let mut views = views.borrow_mut();
             if views.as_ref().is_none_or(|v| v.recording != recording) {
@@ -6126,66 +6361,39 @@ impl HostHeap {
                 *views = Some(switch_list_views(views.take(), recording)?);
             }
             let views = views.as_mut()?;
-            let twins = self.twins.get(index as usize).is_some();
-            if !views.made.contains_key(&words) {
-                let view = super::view_at(words[1], words[2])?;
-                // (Not kept so: `make_at` gives its slot a null view,
-                // [`sampler_in_views`].)
-                if sampler_in_views(&view, "a list's views") {
+            if let Some(made) = views.made.get(&words) {
+                emit_raw(
+                    views.slot(made.at),
+                    views.slot(made.at + 1),
+                    made.twin,
+                    made.size,
+                    made.kept.as_ref(),
+                    held.as_deref_mut(),
+                    pending,
+                );
+                return Some(ListedSlot::List(made.listed));
+            }
+            let mut at = 2 * views.made.len() as u32;
+            if at >= ListViews::SLOTS {
+                VIEWS_FULL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if held.is_none() || !crate::toggled!("VICTORY_VIEWS_RESTART") {
                     return None;
                 }
-                let mut at = 2 * views.made.len() as u32;
-                // (A constant buffer's bytes are copied for each draw; the host
-                // structure of a ray-tracing structure's view may change with a
-                // build in the same list.)
-                if matches!(view, View::Constant(..)) || (crate::hwrt::requested() && tlas_view_va(&view).is_some()) {
-                    return None;
-                }
-                if at >= ListViews::SLOTS {
-                    VIEWS_FULL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    // Full: begun anew, with the list holding what the old
-                    // ones showed (`VICTORY_VIEWS_RESTART`, on; `0`: every
-                    // later view of the recording made slot by slot, and
-                    // its tables without templates). Kept per recording,
-                    // the busiest recordings ran out a few thousand views
-                    // a second.
-                    if held.is_none() || !crate::toggled!("VICTORY_VIEWS_RESTART") {
-                        return None;
-                    }
-                    // Flush any buffered copies referencing old slots before
-                    // overwriting `views.heap` from slot 0.
-                    pending.flush();
-                    views.begin_anew();
-                    at = 0;
-                }
-                let twin = twinned(&view);
-                let kept = with_own_twin(views.slot(at + 1), || make_twinned(&view, views.slot(at), Some(views.slot(at + 1))))?;
-                let listed = Listed {
-                    kind: crate::draw::view_kind(&view),
-                    texture: is_texture_view(&view),
-                    ready: (0, 0, false),
-                    tabled: None,
-                };
-                let size = shown_size(&view, kept.is_some());
-                views.made.insert(words, ListView { view, at, twin, size, kept, listed });
+                pending.flush();
+                views.begin_anew();
+                at = 0;
             }
-            let made = &views.made[&words];
-            self.note_written(index);
-            pending.push(self.cpu(index), views.slot(made.at));
-            self.size_is(index, made.size);
-            if made.twin && twins {
-                self.note_written(self.raw + index);
-                pending.push(self.cpu(self.raw + index), views.slot(made.at + 1));
-                self.twins[index as usize].store(true, std::sync::atomic::Ordering::Relaxed);
-            } else {
-                self.clear_twin(index);
-            }
-            match held {
-                // The list holds what its slots show ([`Held`]).
-                Some(held) => hold(held, made.kept.as_ref()),
-                None => self.keep_ref(index, made.kept.as_ref()),
-            }
-            Some(made.listed)
+            let kept = with_own_twin(views.slot(at + 1), || make_twinned(&view, views.slot(at), Some(views.slot(at + 1))))?;
+            let listed = Listed {
+                kind: crate::draw::view_kind(&view),
+                texture: is_texture_view(&view),
+                ready: (0, 0, false),
+                tabled: None,
+            };
+            let size = shown_size(&view, kept.is_some());
+            emit_raw(views.slot(at), views.slot(at + 1), twin, size, kept.as_ref(), held, pending);
+            views.made.insert(words, ListView { view, at, twin, size, kept, listed });
+            Some(ListedSlot::List(listed))
         })
     }
 
@@ -6314,8 +6522,55 @@ impl HostHeap {
         }
     }
 
+    /// Pins (or clears) a host TLAS lifetime pin (`Arc<HostAs>` + `BlasRefs`)
+    /// for slot `index`, retiring any replaced/removed pin behind active GPU
+    /// submissions. Lock-free no-op on non-TLAS slots.
+    fn pin_tlas(&self, index: u32, pin: Option<crate::hwrt::TlasPin>) {
+        use std::sync::atomic::Ordering::{Acquire, Release};
+        if let Some(pin) = pin {
+            let old = {
+                let mut pins = self.tlas_pins.lock().unwrap_or_else(|e| e.into_inner());
+                let old = if pins.get(&index).is_some_and(|cur| cur.ptr_eq(&pin)) {
+                    None
+                } else {
+                    pins.insert(index, pin)
+                };
+                self.tlas_pin_marked.put(index);
+                self.has_tlas_pins.store(true, Release);
+                old
+            };
+            if let Some(old) = old {
+                crate::host::retire(old);
+            }
+        } else if self.has_tlas_pins.load(Acquire) && self.tlas_pin_marked.contains(index) {
+            let old = {
+                let mut pins = self.tlas_pins.lock().unwrap_or_else(|e| e.into_inner());
+                let old = pins.remove(&index);
+                self.tlas_pin_marked.remove(index);
+                if pins.is_empty() {
+                    self.has_tlas_pins.store(false, Release);
+                }
+                old
+            };
+            if let Some(old) = old {
+                crate::host::retire(old);
+            }
+        }
+    }
+
+    /// Slot `index` now views a host TLAS resource and pins its `HostAs`/`BlasRefs`.
+    fn keep_tlas(&self, index: u32, resource: ID3D12Resource, pin: crate::hwrt::TlasPin) {
+        self.pin_tlas(index, Some(pin));
+        self.keep_resource_only(index, Some(resource));
+    }
+
     /// Slot `index` now views `resource` (or nothing of the host's).
     fn keep(&self, index: u32, resource: Option<ID3D12Resource>) {
+        self.pin_tlas(index, None);
+        self.keep_resource_only(index, resource);
+    }
+
+    fn keep_resource_only(&self, index: u32, resource: Option<ID3D12Resource>) {
         use std::sync::atomic::Ordering::{AcqRel, Acquire};
         use windows::core::Interface;
         let Some(slot) = self.kept.get(index as usize) else {
@@ -6341,13 +6596,14 @@ impl HostHeap {
     /// thread at once.)
     fn keep_ref(&self, index: u32, resource: Option<&ID3D12Resource>) {
         use windows::core::Interface;
+        self.pin_tlas(index, None);
         let Some(slot) = self.kept.get(index as usize) else {
             return;
         };
         if slot.load(std::sync::atomic::Ordering::Acquire) == resource.map_or(std::ptr::null_mut(), Interface::as_raw) {
             return;
         }
-        self.keep(index, resource.cloned());
+        self.keep_resource_only(index, resource.cloned());
     }
 
     /// What slot `index` views.
@@ -6486,7 +6742,24 @@ impl HostHeap {
     /// chunks go back to the pool and are freed past its limit: session n02
     /// lost the device to a page fault in the memory of three freed ones.
     /// `VICTORY_SLOT_HOLDS=0`: only the list holds it, as before.
+    #[allow(dead_code)]
     pub(crate) fn constant_at(&self, index: u32, buffer: &ID3D12Resource, gpu: u64, size: u32, held: Option<&mut Held>) {
+        // SAFETY: a live buffer that holds the range.
+        let offset = gpu.saturating_sub(unsafe { buffer.GetGPUVirtualAddress() });
+        self.constant_at_offset(index, buffer, gpu, offset, size, held);
+    }
+
+    /// [`HostHeap::constant_at`] when the byte `offset` within `buffer` is
+    /// already known, avoiding a redundant `GetGPUVirtualAddress` COM call.
+    pub(crate) fn constant_at_offset(
+        &self,
+        index: u32,
+        buffer: &ID3D12Resource,
+        gpu: u64,
+        offset: u64,
+        size: u32,
+        held: Option<&mut Held>,
+    ) {
         static HOLDS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let holds = *HOLDS.get_or_init(|| std::env::var_os("VICTORY_SLOT_HOLDS").is_none_or(|v| v != "0"));
         let Some(host) = host() else { return };
@@ -6506,8 +6779,7 @@ impl HostHeap {
         let has_twin = desc.SizeInBytes > 0 && index < self.twins.len() as u32;
         if has_twin {
             let dst_twin = self.cpu(self.raw + index);
-            // SAFETY: a live buffer that holds the range.
-            let first = (gpu - unsafe { buffer.GetGPUVirtualAddress() }) / 4;
+            let first = offset / 4;
             let raw = D3D12_SHADER_RESOURCE_VIEW_DESC {
                 Format: DXGI_FORMAT_R32_TYPELESS,
                 ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
@@ -6528,11 +6800,6 @@ impl HostHeap {
         } else {
             self.clear_twin(index);
         }
-        // After the descriptor: what it showed is let go when nothing shows
-        // it any more.
-        // (A list that holds what its tables show holds its scratch buffer
-        // once, instead of a reference and a retirement per slot: the
-        // slot is made null before it is given back.)
         match held {
             Some(held) if null_released() => hold(held, Some(buffer)),
             _ => self.keep(index, holds.then(|| buffer.clone())),
@@ -6540,21 +6807,31 @@ impl HostHeap {
     }
 
     /// Renderer port 5 (`crate::port_cbv`): makes slot `index` (a dynamic
-    /// one) show the constant buffer of `size` bytes at `gpu` of `buffer`
-    /// (title memory in place) with nothing copied: its raw twin a raw view
-    /// of those bytes, which translated shaders read; the slot itself a
-    /// constant buffer view of them where that can be (on 256 bytes), else a
-    /// null one. Whether the twin was made (`false`: the caller copies the
-    /// bytes as before).
-    pub(crate) fn constant_raw_at(&self, index: u32, buffer: &ID3D12Resource, gpu: u64, size: u32) -> bool {
+    /// one) show the constant buffer of `size` bytes at `gpu` (`offset` within
+    /// `buffer` of `width` bytes, title memory in place) with nothing copied:
+    /// writes directly to the shader-visible heap (skipping staging copies and
+    /// `GetGPUVirtualAddress`/`GetDesc` COM queries) and keeps the buffer in
+    /// `held` when `VICTORY_LIST_HOLDS` + `VICTORY_NULL_RELEASED` are active.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn constant_raw_at(
+        &self,
+        index: u32,
+        buffer: &ID3D12Resource,
+        gpu: u64,
+        offset: u64,
+        width: u64,
+        size: u32,
+        held: Option<&mut Held>,
+    ) -> bool {
         let Some(host) = host() else { return false };
-        let Some(twin) = self.twin(index) else { return false };
-        // SAFETY: a live buffer.
-        let (base, width) = unsafe { (buffer.GetGPUVirtualAddress(), buffer.GetDesc().Width) };
-        let Some(offset) = gpu.checked_sub(base).filter(|&o| o < width && crate::port_cbv::raw_ok(o)) else {
+        if index >= self.twins.len() as u32 {
             return false;
-        };
-        let bytes = u64::from(constant_bytes(size)).min(width - offset) & !3;
+        }
+        if offset >= width || !crate::port_cbv::raw_ok(offset) {
+            return false;
+        }
+        let room = width - offset;
+        let bytes = u64::from(constant_bytes(size)).min(room) & !3;
         if bytes == 0 {
             return false;
         }
@@ -6573,19 +6850,25 @@ impl HostHeap {
         };
         let cbv = D3D12_CONSTANT_BUFFER_VIEW_DESC {
             BufferLocation: if gpu.is_multiple_of(256) { gpu } else { 0 },
-            SizeInBytes: if gpu.is_multiple_of(256) { constant_bytes(size).min(((width - offset) & !255) as u32) } else { 0 },
+            SizeInBytes: if gpu.is_multiple_of(256) { constant_bytes(size).min((room & !255) as u32) } else { 0 },
         };
         let cbv = if cbv.SizeInBytes == 0 { D3D12_CONSTANT_BUFFER_VIEW_DESC::default() } else { cbv };
-        // SAFETY: slots of our heaps; the ranges lie in the live buffer (a
-        // zero location makes a null constant buffer view).
+        let dst = self.cpu(index);
+        let dst_twin = self.cpu(self.raw + index);
+        // SAFETY: valid CPU descriptor handles of our shader-visible heap; the
+        // ranges lie in the live buffer (a zero location makes a null CBV).
         unsafe {
-            host.device.CreateConstantBufferView(Some(&cbv), self.at(index));
-            self.put(index);
-            host.device.CreateShaderResourceView(buffer, Some(&raw), twin);
+            host.device.CreateConstantBufferView(Some(&cbv), dst);
+            host.device.CreateShaderResourceView(buffer, Some(&raw), dst_twin);
         }
-        self.twin_made(index, true);
+        self.note_written(index);
+        self.note_written(self.raw + index);
+        self.twins[index as usize].store(true, std::sync::atomic::Ordering::Relaxed);
         self.size_is(index, bytes as u32);
-        self.keep(index, Some(buffer.clone()));
+        match held {
+            Some(held) if null_released() => hold(held, Some(buffer)),
+            _ => self.keep(index, Some(buffer.clone())),
+        }
         true
     }
 
@@ -7343,6 +7626,7 @@ impl HostHeap {
                     self.unshown(index, shown, Unshown::NewLater);
                     self.quick_is(index, 0);
                     self.made.set(index, 0);
+                    self.note_tlas_slot(index, None);
                     let kept = neutral_for(&view, self.at(index));
                     self.put(index);
                     self.clear_twin(index);
@@ -7372,7 +7656,29 @@ impl HostHeap {
             }
             self.quick_is(index, 0);
             self.made.set(index, if later { 0 } else { key });
-            self.note_tlas_slot(index, if later { None } else { tlas_view_va(&view) });
+            let tlas_va = if later { None } else { tlas_view_va(&view) };
+            self.note_tlas_slot(index, tlas_va);
+            if !self.sampler
+                && crate::hwrt::requested()
+                && let Some(console_va) = tlas_va
+                && crate::hwrt::ready()
+                && let Some((host_va, kept, pin)) = crate::hwrt::tlas_for_descriptor(console_va)
+                && let Some(host) = host()
+            {
+                let desc = tlas_srv(host_va);
+                // SAFETY: a slot of this heap and a live host structure.
+                unsafe {
+                    host.device
+                        .CreateShaderResourceView(None::<&ID3D12Resource>, Some(&desc), self.at(index));
+                }
+                self.put(index);
+                self.clear_twin(index);
+                self.keep_tlas(index, kept, pin);
+                self.quick_is(index, key);
+                drop(held);
+                self.unmake_stale(index, stale);
+                return Some(view);
+            }
             // (What the slot keeps, kept as soon as it is made: lent by this
             // thread's cache of made views where it can be, `keep_lent`.)
             let dst_twin = (index < self.twins.len() as u32).then(|| self.cpu(self.raw + index));
@@ -7520,9 +7826,42 @@ impl HostHeap {
 
     /// Combined hot-path check for [`crate::draw::State::table_entry`]:
     /// records `table_read` (`SeqCst`, strictly BEFORE reading the title
-    /// descriptor record at `handle`), reads `words`, and checks whether the
-    /// host slot was already mirrored from `words` using a single `slot_meta`
-    /// lookup.
+    /// descriptor record at `handle`), reads `words`, checks whether the host
+    /// slot was already mirrored from `words`, and returns the fetched
+    /// [`SlotMeta`] reference so [`HostHeap::tabled_meta`] reuses it without a
+    /// second bounds-checked lookup.
+    #[inline]
+    pub(crate) fn read_table_slot_meta(
+        &self,
+        index: u32,
+        handle: u64,
+        table_read_now: u32,
+        mark_read: bool,
+        entry_quick: bool,
+    ) -> ([u32; 3], bool, Option<&SlotMeta>) {
+        use std::sync::atomic::Ordering::{Acquire, Relaxed, SeqCst};
+        let meta = self.slot_meta.get(index as usize);
+        if mark_read
+            && !self.sampler
+            && let Some(m) = meta
+        {
+            let old = m.table_read.load(Relaxed);
+            if old != table_read_now {
+                let _ = m.table_read.compare_exchange(old, table_read_now, SeqCst, Relaxed);
+            }
+        }
+        // SAFETY: a descriptor slot in title memory, as `mirror` reads it.
+        let words = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+        let [tag, i, generation] = words;
+        if !entry_quick || tag != VIEW_TAG || index >= self.count || !quick_mirror() {
+            return (words, false, meta);
+        }
+        let key = u64::from(generation) << 32 | u64::from(i);
+        let already = meta.is_some_and(|m| m.quick.load(Acquire) == key) && super::record_live(i, generation);
+        (words, already, meta)
+    }
+
+    #[allow(dead_code)]
     #[inline]
     pub(crate) fn read_table_slot_and_check(
         &self,
@@ -7532,26 +7871,13 @@ impl HostHeap {
         mark_read: bool,
         entry_quick: bool,
     ) -> ([u32; 3], bool) {
-        use std::sync::atomic::Ordering::{Acquire, Relaxed, SeqCst};
-        let meta = self.slot_meta.get(index as usize);
-        if mark_read
-            && !self.sampler
-            && let Some(m) = meta
-        {
-            let now = (frame as u32).wrapping_add(1).max(1);
-            let old = m.table_read.load(Relaxed);
-            if old != now {
-                let _ = m.table_read.compare_exchange(old, now, SeqCst, Relaxed);
-            }
-        }
-        // SAFETY: a descriptor slot in title memory, as `mirror` reads it.
-        let words = unsafe { (handle as *const [u32; 3]).read_unaligned() };
-        let [tag, i, generation] = words;
-        if !entry_quick || tag != VIEW_TAG || index >= self.count || !quick_mirror() {
-            return (words, false);
-        }
-        let key = u64::from(generation) << 32 | u64::from(i);
-        let already = meta.is_some_and(|m| m.quick.load(Acquire) == key) && super::record_live(i, generation);
+        let (words, already, _) = self.read_table_slot_meta(
+            index,
+            handle,
+            Self::table_read_stamp_now(frame),
+            mark_read,
+            entry_quick,
+        );
         (words, already)
     }
 
@@ -7577,8 +7903,14 @@ impl HostHeap {
 
     /// Makes every slot whose view names the console structure at
     /// `console_va` a view of the host structure at `host_va` (just built,
-    /// or made again in a larger buffer), holding `kept`.
-    pub(crate) fn refresh_tlas(&self, console_va: u64, host_va: u64, kept: &ID3D12Resource) {
+    /// or made again in a larger buffer), holding `kept` and `pin`.
+    pub(crate) fn refresh_tlas(
+        &self,
+        console_va: u64,
+        host_va: u64,
+        kept: &ID3D12Resource,
+        pin: &crate::hwrt::TlasPin,
+    ) {
         if self.sampler || !self.has_tlas_slots.load(std::sync::atomic::Ordering::Acquire) {
             return;
         }
@@ -7603,7 +7935,7 @@ impl HostHeap {
             // SAFETY: a slot of this heap and a live host structure.
             unsafe { host.device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&desc), self.at(index)) };
             self.put(index);
-            self.keep(index, Some(kept.clone()));
+            self.keep_tlas(index, kept.clone(), pin.clone());
         }
     }
 
@@ -7623,7 +7955,7 @@ impl HostHeap {
         }
         let Some(host) = host() else { return };
         for (index, console_va) in entries {
-            let Some((host_va, kept)) = crate::hwrt::tlas_for_descriptor(console_va) else {
+            let Some((host_va, kept, pin)) = crate::hwrt::tlas_for_descriptor(console_va) else {
                 continue;
             };
             let _held = self.made.lock(index);
@@ -7638,7 +7970,7 @@ impl HostHeap {
             // SAFETY: a slot of this heap and a live host structure.
             unsafe { host.device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&desc), self.at(index)) };
             self.put(index);
-            self.keep(index, Some(kept));
+            self.keep_tlas(index, kept, pin);
         }
     }
 
@@ -9268,7 +9600,7 @@ fn make_twinned(
                 && let Some(console_va) = tlas_view_va(view)
                 && crate::hwrt::ready()
             {
-                let (host_va, kept) = crate::hwrt::tlas_for_descriptor(console_va)?;
+                let (host_va, kept, _pin) = crate::hwrt::tlas_for_descriptor(console_va)?;
                 // SAFETY: a slot of our heap and a live host structure.
                 unsafe { device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&tlas_srv(host_va)), at) };
                 return Some(Some(kept));

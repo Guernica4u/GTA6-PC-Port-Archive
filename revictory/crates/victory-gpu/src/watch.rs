@@ -216,6 +216,26 @@ pub(crate) fn nothing_new_quick(start: usize, end: usize, ranged: u64) -> Option
     }
 }
 
+/// Lock-free check whether `[start, end)` is known by its guard or soft-table
+/// bits and high-water stamps to be unchanged since `asking` (captured via
+/// [`next_asking`] before reading the title bytes). Returns `false`
+/// conservatively when the range is empty, GPU-only, not published/settled, or
+/// has a write/remap stamp newer than `asking`. Never acquires the journal lock
+/// or mutates diagnostic counters.
+pub(crate) fn unchanged_by_bits(start: usize, end: usize, asking: u64) -> bool {
+    if start >= end || asking == 0 || !quick_clean() || gpu_only(start, end) {
+        return false;
+    }
+    let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+    if crate::soft::involved(start, end) {
+        return soft_known()
+            && soft_blocks_settled(first, last)
+            && newest_in(first, last).is_some_and(|newest| newest <= asking)
+            && crate::soft::newest_in(first, last).is_some_and(|newest| newest <= asking);
+    }
+    published(start, end) && newest_in(first, last).is_some_and(|newest| newest <= asking)
+}
+
 /// Whether a range that the runtime's table shows in part or whole is said
 /// to have nothing new from its bits (`VICTORY_SOFT_KNOWN=0`: asked, as
 /// before; A/B-able by that name).
@@ -2406,11 +2426,13 @@ fn writes_of_views(start: usize, end: usize, guarded: bool) -> Option<(u64, Vec<
         }
         (now, j.notes.range(first, last))
     };
-    // Noted: what the guards made clean of it is known by its bits from
-    // now on. (The range is still held: no other asking of any of it came
-    // between.)
-    if guards_asked && light() {
-        publish(&pages.iter().map(|p| p.0).collect::<Vec<_>>());
+    // Noted: what the guards made clean (or already knew clean/held) in
+    // `[first, last)` is known by its bits from now on, so mixed ranges with
+    // one dirty/resting block still publish all clean/held sibling blocks and
+    // avoid repeated `nothing_new_soft` `matter = 3` misses. (The range is
+    // still held: no other asking of any of it came between.)
+    if guards_asked && light() && !published(first * PAGE, last * PAGE) {
+        publish_range(first, last);
     }
     Some(answer)
 }
@@ -3350,64 +3372,42 @@ fn guards_settled(g: &Guards, first: usize, last: usize) {
     }
 }
 
-/// An asking made blocks of `pages` clean and noted them in the journal.
-fn publish(pages: &[usize]) {
-    if port_guard() {
-        // A block's claim while its bit is set: a fault opening it meanwhile
-        // clears the bit after this sets it, never before.
-        let g = guards_shared();
-        for &page in pages {
-            let _claim = Claims::wait_for(&[page]);
-            if g.clean.contains(page) || g.held.contains(page) {
-                PUBLISHED.set(page);
-                if BESIDE.any(page, page + 1) {
-                    PUBLISHED.clear(page);
-                }
-            }
-        }
-        return;
-    }
-    let g = guards();
-    for &page in pages {
-        if g.clean.contains(page) || g.held.contains(page) {
-            PUBLISHED.set(page);
-            // (Put there since: whoever did clears the bit after this is
-            // set, or its own bit is found here.)
-            if BESIDE.any(page, page + 1) {
-                PUBLISHED.clear(page);
-            }
-        }
-    }
-}
-
 /// Publishes all clean or known-placeholder (`held`) blocks in `[first, last)`
-/// that do not yet have `PUBLISHED` set.
+/// that do not yet have `PUBLISHED` set, scanning 64 blocks per word.
 fn publish_range(first: usize, last: usize) {
     if first >= last {
         return;
     }
     if port_guard() {
         let g = guards_shared();
-        for page in first..last {
-            if PUBLISHED.any(page, page + 1)
-                || BESIDE.any(page, page + 1)
-                || (!g.clean.contains(page) && !g.held.contains(page))
-            {
-                continue;
-            }
-            let _claim = Claims::wait_for(&[page]);
-            if g.clean.contains(page) || g.held.contains(page) {
-                PUBLISHED.set(page);
-                if BESIDE.any(page, page + 1) {
-                    PUBLISHED.clear(page);
+        for word in first / 64..last.div_ceil(64) {
+            let mask = in_word(word * 64, first, last);
+            let candidates = mask
+                & !PUBLISHED.word(word)
+                & !BESIDE.word(word)
+                & (g.clean.word(word) | g.held.word(word));
+            for bit in BitsOf(candidates) {
+                let page = word * 64 + bit;
+                let _claim = Claims::wait_for(&[page]);
+                if g.clean.contains(page) || g.held.contains(page) {
+                    PUBLISHED.set(page);
+                    if BESIDE.any(page, page + 1) {
+                        PUBLISHED.clear(page);
+                    }
                 }
             }
         }
         return;
     }
     let g = guards();
-    for page in first..last {
-        if (g.clean.contains(page) || g.held.contains(page)) && !BESIDE.any(page, page + 1) {
+    for word in first / 64..last.div_ceil(64) {
+        let mask = in_word(word * 64, first, last);
+        let candidates = mask
+            & !PUBLISHED.word(word)
+            & !BESIDE.word(word)
+            & (g.clean.word(word) | g.held.word(word));
+        for bit in BitsOf(candidates) {
+            let page = word * 64 + bit;
             PUBLISHED.set(page);
             if BESIDE.any(page, page + 1) {
                 PUBLISHED.clear(page);
@@ -6745,6 +6745,8 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
     // (Host ray-tracing structures there go, `VICTORY_HW_RT=1` only.)
     #[cfg(windows)]
     crate::hwrt::title_memory_freed(at, len);
+    #[cfg(windows)]
+    crate::resource::note_title_memory_unmapped(at, len);
     let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     forget_views(first, last);
     if len != 0 {
@@ -6787,6 +6789,8 @@ pub fn title_memory_freed(at: usize, len: usize) {
     // to the BLAS budget.)
     #[cfg(windows)]
     crate::hwrt::title_memory_freed(at, len);
+    #[cfg(windows)]
+    crate::resource::note_title_memory_unmapped(at, len);
     if len != 0 {
         note_our_write(at, len);
         crate::recomp_mem::invalidate_synced(at as u64, len as u64);
@@ -7296,6 +7300,38 @@ mod watch_reservation_tests {
         // Zero-length forget removes B by containing address.
         forget_watch_reservations(base_b + PAGE, 0);
         assert_eq!(registered_watch_reservation(base_b), None);
+    }
+
+    #[test]
+    fn unchanged_by_bits_tracks_published_newest_and_beside() {
+        let _one = one_test_at_a_time();
+        let page = 0x5_4000_0000usize / PAGE;
+        let start = page * PAGE;
+        let end = start + PAGE;
+
+        PUBLISHED.clear(page);
+        BESIDE.clear(page);
+
+        let before = next_asking();
+        assert!(!unchanged_by_bits(start, start, before), "empty range is never clean");
+        assert!(!unchanged_by_bits(start, end, 0), "asking == 0 is never clean");
+        assert!(!unchanged_by_bits(start, end, before), "unpublished block is not clean");
+
+        PUBLISHED.set(page);
+        assert!(unchanged_by_bits(start, end, before), "published block with no newer write is clean");
+
+        // A newer note in this bucket invalidates the earlier asking.
+        let newer = next_asking();
+        newest_raise(page, newer);
+        assert!(!unchanged_by_bits(start, end, before), "write after asking invalidates");
+        assert!(unchanged_by_bits(start, end, newer), "asking at or after write is clean again");
+
+        // A write placed beside the guard clears cleanliness even while PUBLISHED is set.
+        BESIDE.set(page);
+        assert!(!unchanged_by_bits(start, end, newer), "BESIDE invalidates");
+
+        BESIDE.clear(page);
+        PUBLISHED.clear(page);
     }
 }
 

@@ -23,6 +23,7 @@ use crate::{HleExport, HleModule};
 
 mod hid;
 mod hotplug;
+mod timing;
 
 #[cfg(windows)]
 pub(super) mod mouse;
@@ -831,6 +832,12 @@ fn now() -> u64 {
     START.elapsed().as_micros() as u64
 }
 
+fn report_timing(at: u64, update: impl FnOnce(&mut timing::Probe)) {
+    if let Some(window) = timing::record(at, update) {
+        tracing::info!(?window, "gameinput timing (1s; times in us)");
+    }
+}
+
 impl Hub {
     fn new(source: Box<dyn Source>, one_pad: bool) -> &'static Hub {
         let rumbler = source.rumbler().map(Mutex::new);
@@ -923,6 +930,7 @@ impl Hub {
 
     /// Reads the host once; device callbacks run on the calling thread.
     fn poll(&self) {
+        let started = timing::enabled().then(now);
         let (pads, keys, mouse) = {
             let mut source = lock(&self.source);
             let pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
@@ -931,13 +939,23 @@ impl Hub {
             let mouse = source.mouse_pad(stand_in_active);
             (pads, keys, mouse)
         };
+        let sampled = started.map(|_| now());
         for (slot, pad) in pads.iter().enumerate() {
             self.connected_pads[slot].store(pad.is_some(), Ordering::Relaxed);
         }
         let events = self
             .state()
             .poll(&self.devices, self.one_pad, pads, keys, mouse);
+        let published = started.zip(sampled).map(|(start, sampled)| {
+            let at = now();
+            report_timing(at, |p| p.publish(start, sampled, at));
+            at
+        });
         self.deliver(events);
+        if let Some(published) = published {
+            let at = now();
+            report_timing(at, |p| p.callback(at.saturating_sub(published)));
+        }
     }
 
     /// Runs callbacks, never under our lock: they call back into us. One
@@ -1244,7 +1262,9 @@ extern "system" fn current_reading(
     out: Out,
 ) -> HRESULT {
     let hub = hub(this);
+    let started = timing::enabled().then(now);
     let mut state = hub.state();
+    let acquired = started.map(|_| now());
     #[cfg(windows)]
     if kind & GAMEPAD_KIND != 0 && mouse::enabled() && state.slots[FALLBACK].connected {
         let base = state.slots[FALLBACK]
@@ -1292,7 +1312,12 @@ extern "system" fn current_reading(
         sequence = found.map(|r| r.sequence),
         "current reading"
     );
-    hand(out, found)
+    let result = hand(out, found);
+    drop(state);
+    if let Some((started, acquired)) = started.zip(acquired) {
+        report_timing(now(), |p| p.current(started, acquired));
+    }
+    result
 }
 
 /// The reading after (`forward`) or before `reference` on its device.
@@ -1321,10 +1346,17 @@ fn relative(
     }
     let state = hub.state();
     let history = &state.slots[index].history;
+    let backlog = (forward && timing::enabled()).then(|| {
+        history.back().map_or(0, |r| r.sequence.saturating_sub(reference.sequence))
+    });
     if history
         .front()
         .is_none_or(|oldest| reference.sequence < oldest.sequence)
     {
+        drop(state);
+        if let Some(backlog) = backlog {
+            report_timing(now(), |p| p.next(backlog));
+        }
         return fail(out, REFERENCE_TOO_OLD);
     }
     let wanted = |r: &&Ref| r.kind() & kind != 0;
@@ -1340,7 +1372,12 @@ fn relative(
             .filter(|r| r.sequence < reference.sequence)
             .find(wanted)
     };
-    hand(out, found)
+    let result = hand(out, found);
+    drop(state);
+    if let Some(backlog) = backlog {
+        report_timing(now(), |p| p.next(backlog));
+    }
+    result
 }
 extern "system" fn next_reading(
     this: This,

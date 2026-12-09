@@ -37,8 +37,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use super::agility::{self, PromptChoice};
 use super::choices::{
-    CAPS, Choices, INPLACE_MODES, OUTPUT_RESOLUTIONS, PROFILES, PROMPT_STYLES, THREAD_PROFILES, extra, logical_cpus,
-    thread_counts, threads_for,
+    CAPS, Choices, HDR_PEAKS, INPLACE_MODES, OUTPUT_RESOLUTIONS, PROFILES, PROMPT_STYLES, THREAD_PROFILES, extra,
+    logical_cpus, thread_counts, threads_for,
 };
 use super::overrides::{self, OverrideSpec};
 use super::pagefile::{self, PagefileHealth, PagefileInfo};
@@ -253,6 +253,8 @@ enum What {
     Cap,
     Borderless,
     Console,
+    Hdr,
+    HdrPeak,
     // Settings -> Upscaling & Quality
     Fsr,
     FsrVersion,
@@ -329,7 +331,7 @@ struct Widget {
 }
 
 const fn disp_row(what: What, kind: Kind, label: &'static str, y: i32, help: &'static str) -> Widget {
-    Widget { what, scope: Scope::Settings(SettingsSub::Display), kind, label, help, at: [260, y, 856, 56] }
+    Widget { what, scope: Scope::Settings(SettingsSub::Display), kind, label, help, at: [260, y, 856, 46] }
 }
 
 const fn upsc_row(what: What, kind: Kind, label: &'static str, y: i32, help: &'static str) -> Widget {
@@ -352,7 +354,7 @@ const fn button(what: What, scope: Scope, label: &'static str, at: [i32; 4], hel
     Widget { what, scope, kind: Kind::Button, label, help, at }
 }
 
-const WIDGETS: [Widget; 63] = [
+const WIDGETS: [Widget; 65] = [
     // --- Global top bar (46px high, sharp hairline-separated cells) ---
     Widget { what: What::TabPlay, scope: Scope::Global, kind: Kind::Tab, label: "PLAY", help: "Hero launch hub with quick profile switch, display summary, and launch controls.", at: [192, 0, 114, 46] },
     Widget { what: What::TabSettings, scope: Scope::Global, kind: Kind::Tab, label: "SETTINGS", help: "Display, upscaling, gameplay, engine cache, and custom launch overrides.", at: [306, 0, 124, 46] },
@@ -371,17 +373,19 @@ const WIDGETS: [Widget; 63] = [
     Widget { what: What::DockStatusArea, scope: Scope::Dock, kind: Kind::BottomLink, label: "System status", help: "Click to open Engine & Cache or locate the game executable.", at: [24, 578, 850, 64] },
     button(What::DockPlay, Scope::Dock, "LAUNCH", [896, 587, 228, 46], "Starts the game once warm; when showing WARM FIRST, click to translate shaders and warm every known pipeline."),
     // --- Settings left navigation rail (5 clean single-column categories, no numbers) ---
-    Widget { what: What::SubDisplay, scope: Scope::Tab(Tab::Settings), kind: Kind::SubTab, label: "Display & Output", help: "Output resolution, Hor+ ultrawide patch, frame cap, fullscreen, and console target.", at: [0, 86, 226, 40] },
+    Widget { what: What::SubDisplay, scope: Scope::Tab(Tab::Settings), kind: Kind::SubTab, label: "Display & Output", help: "Output resolution, Hor+ ultrawide patch, frame cap, fullscreen, console target, and HDR10.", at: [0, 86, 226, 40] },
     Widget { what: What::SubUpscaling, scope: Scope::Tab(Tab::Settings), kind: Kind::SubTab, label: "Upscaling & Quality", help: "NVIDIA DLSS / AMD FSR tier, upscaler engine, frame generation, ray tracing, PC High, and Performance mode.", at: [0, 126, 226, 40] },
     Widget { what: What::SubGame, scope: Scope::Tab(Tab::Settings), kind: Kind::SubTab, label: "Gameplay & Startup", help: "Game executable, intro skip, button prompts, phone web apps, auto-warm, logs, and updates.", at: [0, 166, 226, 40] },
     Widget { what: What::SubEngine, scope: Scope::Tab(Tab::Settings), kind: Kind::SubTab, label: "Engine & Cache", help: "Renderer presets, worker threads, in-place memory, pagefile health, and shader/pipeline caches.", at: [0, 206, 226, 40] },
     Widget { what: What::SubOverrides, scope: Scope::Tab(Tab::Settings), kind: Kind::SubTab, label: "Launch Overrides", help: "Search, add, edit, and remove custom VICTORY_* environment overrides.", at: [0, 246, 226, 40] },
     // --- Settings -> Display & Output (Single-column AAA video-menu rows) ---
-    disp_row(What::Resolution, Kind::Dropdown, "Output resolution", 106, "Game presentation resolution (default 4K, native monitor, 16:9, 16:10, 21:9, or 32:9). Non-16:9 modes automatically enable the Hor+ ultrawide patch."),
-    disp_row(What::Ultrawide, Kind::Switch, "Ultrawide Hor+ patch", 164, "Removes the console 16:9 aspect-ratio snap so the camera renders true Hor+ perspective for 16:10, 21:9, and 32:9 displays without stretching."),
-    disp_row(What::Cap, Kind::Dropdown, "Frame cap", 222, "The game's frame rate limit. Synced live with the in-game F1 overlay."),
-    disp_row(What::Borderless, Kind::Switch, "Borderless fullscreen", 280, "Fills the monitor without a window frame."),
-    disp_row(What::Console, Kind::Dropdown, "Console target", 338, "The console the game believes it runs on (picks internal resolution and memory profile)."),
+    disp_row(What::Resolution, Kind::Dropdown, "Output resolution", 102, "Game presentation resolution (default 4K, native monitor, 16:9, 16:10, 21:9, or 32:9). Non-16:9 modes automatically enable the Hor+ ultrawide patch."),
+    disp_row(What::Ultrawide, Kind::Switch, "Ultrawide Hor+ patch", 150, "Removes the console 16:9 aspect-ratio snap so the camera renders true Hor+ perspective for 16:10, 21:9, and 32:9 displays without stretching."),
+    disp_row(What::Cap, Kind::Dropdown, "Frame cap", 198, "The game's frame rate limit. Synced live with the in-game F1 overlay."),
+    disp_row(What::Borderless, Kind::Switch, "Borderless fullscreen", 246, "Fills the monitor without a window frame."),
+    disp_row(What::Console, Kind::Dropdown, "Console target", 294, "The console the game believes it runs on (picks internal resolution and memory profile)."),
+    disp_row(What::Hdr, Kind::Switch, "HDR10 output", 342, "When Windows HDR is on for your monitor, the game renders HDR10 with your monitor's brightness (VICTORY_HDR10=auto). With Windows HDR off the game is SDR, as before. Turn Windows HDR on (Win+Alt+B) before launching; turning it off while playing tone-maps the picture to SDR. Brightness of the F1 overlay: F1 > Game Settings > HDR Output."),
+    disp_row(What::HdrPeak, Kind::Dropdown, "HDR peak brightness", 390, "The brightest the game tone-maps to (VICTORY_HDR_MAX_NITS). \"Monitor's own\" uses what Windows reads from the monitor; pick a value when it is wrong, e.g. an OLED in a True Black 400 mode reporting 1000 nits."),
     // --- Settings -> Upscaling & Quality (Single-column AAA rows) ---
     upsc_row(What::Fsr, Kind::Dropdown, "Upscaler tier", 102, "PC upscaler in place of the game's own (NVIDIA DLSS or AMD FSR). Lower tiers reduce GPU load."),
     upsc_row(What::FsrVersion, Kind::Dropdown, "Upscaler engine", 152, "NVIDIA DLSS (RTX GPUs via Streamline), AMD FSR 4 where supported, or AMD FSR 3.1. FSR versions can also switch in game (F1)."),
@@ -780,6 +784,17 @@ fn values_for(what: What, c: &Choices, save_profiles: &[ProfileInfo]) -> (Vec<St
             (names, at)
         }
         What::Console => fixed(&["Xbox Series X", "Xbox Series S"], usize::from(c.series_s)),
+        What::HdrPeak => {
+            let names = HDR_PEAKS
+                .iter()
+                .enumerate()
+                .map(|(i, (_, label))| match (i, display_hdr()) {
+                    (0, Some((_, lum))) => format!("{label} ({:.0} nits)", lum[1]),
+                    _ => (*label).to_owned(),
+                })
+                .collect();
+            (names, c.hdr_peak.min(HDR_PEAKS.len() - 1))
+        }
         What::Inplace => fixed(&INPLACE_MODES, usize::from(c.inplace.min(2))),
         What::Threads => {
             let cpus = logical_cpus();
@@ -889,6 +904,7 @@ fn choose_for(what: What, at: usize, c: &mut Choices, save_profiles: &[ProfileIn
             }
         }
         What::Console => c.series_s = at == 1,
+        What::HdrPeak => c.hdr_peak = at.min(HDR_PEAKS.len() - 1),
         What::Inplace => c.inplace = at.min(2) as u8,
         What::Threads => c.threads = at.min(THREAD_PROFILES.len() - 1),
         What::Prompts => c.prompts = at.min(PROMPT_STYLES.len() - 1),
@@ -919,6 +935,7 @@ fn switch_of(what: What, c: &mut Choices) -> Option<&mut bool> {
         What::Framegen => &mut c.framegen,
         What::Ultrawide => &mut c.ultrawide,
         What::Borderless => &mut c.borderless,
+        What::Hdr => &mut c.hdr,
         What::RayTracing => &mut c.ray_tracing,
         What::PcQuality => &mut c.pc_quality,
         What::PerformanceMode => &mut c.performance_mode,
@@ -944,6 +961,7 @@ fn usable(what: What, c: &Choices, cache: CacheHealth, has_progress: bool) -> bo
     match what {
         What::FsrVersion | What::Framegen => c.fsr != 0,
         What::FramegenVersion => c.fsr != 0 && c.framegen,
+        What::HdrPeak => c.hdr,
         What::Threads => c.fast,
         What::GpuSelect => !BUSY.load(Ordering::Acquire),
         What::HomeProfile | What::ProfileNew | What::ProfileDuplicate => !BUSY.load(Ordering::Acquire),
@@ -1570,10 +1588,11 @@ fn draw_play_hub(c: &Canvas, s: &State, a: &Assets) {
         let (out_w, out_h) = s.choices.effective_output();
         let (caps, cap_i) = values(What::Cap, &s.choices);
         let cap_lbl = caps.get(cap_i).map_or("30 fps", String::as_str);
+        let hdr_tag = if s.choices.hdr && display_hdr().is_some_and(|(on, _)| on) { "  \u{00b7}  HDR10" } else { "" };
         let res_line = if s.choices.ultrawide || victory_loader::resolution::is_non_16_9(out_w, out_h) {
-            format!("{out_w}\u{00d7}{out_h} UW  \u{00b7}  {cap_lbl}")
+            format!("{out_w}\u{00d7}{out_h} UW  \u{00b7}  {cap_lbl}{hdr_tag}")
         } else {
-            format!("{out_w}\u{00d7}{out_h}  \u{00b7}  {cap_lbl}")
+            format!("{out_w}\u{00d7}{out_h}  \u{00b7}  {cap_lbl}{hdr_tag}")
         };
         c.text(&res_line, [w.at[0] + 22, w.at[1] + 36, w.at[2] - 44, 22], 14, 700, INK, LINE);
 
@@ -1672,6 +1691,39 @@ fn draw_play_hub(c: &Canvas, s: &State, a: &Assets) {
     }
 }
 
+/// What the primary monitor can show in HDR (`victory_gpu::hdr::probe_primary`:
+/// Windows HDR on, its luminance), asked at most every 3 s so that painting
+/// stays quick and a Win+Alt+B while the launcher is open is seen.
+fn display_hdr() -> Option<(bool, [f32; 3])> {
+    type Probe = Option<(bool, [f32; 3])>;
+    static CACHE: std::sync::Mutex<Option<(std::time::Instant, Probe)>> = std::sync::Mutex::new(None);
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, probe)) = *cache
+        && at.elapsed() < std::time::Duration::from_secs(3)
+    {
+        return probe;
+    }
+    let probe = victory_gpu::hdr::probe_primary();
+    *cache = Some((std::time::Instant::now(), probe));
+    probe
+}
+
+/// The HDR state a launch would get: a headline, a detail and its colour.
+fn hdr_status(c: &Choices) -> (&'static str, String, u32) {
+    if !c.hdr {
+        return ("Off", "SDR output".into(), DIM);
+    }
+    let peak = HDR_PEAKS.get(c.hdr_peak).and_then(|(k, _)| k.parse::<f32>().ok());
+    match display_hdr() {
+        Some((true, lum)) => {
+            let nits = peak.unwrap_or(lum[1]);
+            ("HDR10", format!("Windows HDR on \u{00b7} {nits:.0} nits"), GOOD)
+        }
+        Some((false, _)) => ("Standby", "Windows HDR is off (Win+Alt+B)".into(), AMBER),
+        None => ("Auto", "Follows Windows HDR".into(), SUBTEXT),
+    }
+}
+
 /// Crisp single-line subtitle shown directly beneath wide single-column setting rows.
 fn short_row_desc(what: What) -> Option<&'static str> {
     Some(match what {
@@ -1680,6 +1732,8 @@ fn short_row_desc(what: What) -> Option<&'static str> {
         What::Cap => "Target framerate cap; synced live with the in-game F1 overlay.",
         What::Borderless => "Borderless fullscreen window matching your desktop display.",
         What::Console => "Emulated console profile (internal resolution targets and memory tier).",
+        What::Hdr => "HDR10 whenever Windows HDR is on for your monitor; SDR otherwise.",
+        What::HdrPeak => "Peak the game tone-maps to; change it only if your monitor misreports it.",
         What::Fsr => "PC upscaling render tier (NVIDIA DLSS or AMD FSR) in place of the game's.",
         What::FsrVersion => "Active upscaling backend (NVIDIA DLSS via Streamline, AMD FSR 4, or FSR 3.1).",
         What::Framegen => "Interpolates generated frames between real frames (requires a PC upscaler).",
@@ -1857,7 +1911,7 @@ fn draw_settings_help(c: &Canvas, s: &State, active_idx: Option<usize>) {
 
     // On the Launch Overrides tab, hovering or editing an override row shows its details in the rail.
     if s.settings_sub == SettingsSub::Overrides {
-        let focus_row = s.override_editing.or_else(|| match s.override_hot {
+        let focus_row = s.override_editing.or(match s.override_hot {
             Some(
                 OverrideHit::Row(i)
                 | OverrideHit::Value(i)
@@ -1900,6 +1954,10 @@ fn draw_settings_help(c: &Canvas, s: &State, active_idx: Option<usize>) {
             } else {
                 ("SYNC", "Shared with F1 menu".into(), ACCENT)
             }
+        }
+        What::Hdr | What::HdrPeak => {
+            let (v, sub, col) = hdr_status(&s.choices);
+            ("HDR", format!("{v} \u{00b7} {sub}"), col)
         }
         What::Threads => {
             let (thin, wide) = thread_counts(s.choices.threads);
@@ -2082,7 +2140,7 @@ fn draw_overrides_tab(c: &Canvas, s: &State) {
             let desc_w = (desc_right - OV_COL_DESC_X).max(60);
             let desc = spec.map_or("Custom VICTORY_* environment override.", |sp| sp.desc);
             c.text(desc, [OV_COL_DESC_X, r[1], desc_w, r[3]], 11, 400, SUBTEXT, LINE);
-            for (hi, (hint, pr)) in hints.iter().zip(prects.into_iter()).enumerate() {
+            for (hi, (hint, pr)) in hints.iter().zip(prects).enumerate() {
                 let active_h = val == hint;
                 let hot_h = s.override_hot == Some(OverrideHit::Preset(row_i, hi));
                 let (bg, bd, fg) = if active_h {
@@ -2388,11 +2446,11 @@ fn draw_settings(c: &Canvas, s: &State) {
     match s.settings_sub {
         SettingsSub::Display => {
             c.text("DISPLAY & OUTPUT", [260, 62, 360, 22], 12, 700, ACCENT, LINE);
-            c.text("Presentation resolution, Hor+ ultrawide patch & frame pacing", [560, 62, 556, 22], 11, 400, DIM, LINE | DT_RIGHT);
+            c.text("Presentation resolution, Hor+ ultrawide patch, frame pacing & HDR10", [520, 62, 596, 22], 11, 400, DIM, LINE | DT_RIGHT);
             c.line_argb(260, 94, 1116, 94, 1.0, HAIRLINE_ARGB);
 
             // Clean 4-column live output summary strip at bottom of Display pane.
-            let info_box = [260, 424, 856, 118];
+            let info_box = [260, 448, 856, 112];
             c.slate_panel(info_box, PANEL_BG_ARGB, HAIRLINE_ARGB);
             c.fill_rect_argb([info_box[0], info_box[1], 2, info_box[3]], 0xff00_0000 | ACCENT);
             c.text("ACTIVE OUTPUT SUMMARY", [info_box[0] + 16, info_box[1] + 12, 300, 16], 10, 700, DIM, LINE);
@@ -2406,6 +2464,7 @@ fn draw_settings(c: &Canvas, s: &State) {
             } else {
                 "Native / Dynamic".into()
             };
+            let (hdr_v, hdr_sub, hdr_col) = hdr_status(&s.choices);
             let cols = [
                 ("OUTPUT", format!("{out_w}\u{00d7}{out_h}"), aspect_label(out_w, out_h), INK),
                 (
@@ -2415,7 +2474,7 @@ fn draw_settings(c: &Canvas, s: &State) {
                     if uw_on { GOOD } else { DIM },
                 ),
                 ("RENDER TARGET", render_str, if s.choices.fsr != 0 { "Upscaler input" } else { "Title controlled" }, GOOD),
-                ("SHADER CACHE", "No rebuild".into(), "Resolution safe", SUBTEXT),
+                ("HDR", hdr_v.into(), hdr_sub.as_str(), hdr_col),
             ];
             let col_w = info_box[2] / 4;
             for (i, (k, v, sub, col)) in cols.into_iter().enumerate() {
@@ -2589,7 +2648,7 @@ fn draw_settings(c: &Canvas, s: &State) {
             // Top half: 2 side-by-side status columns.
             c.text("TRANSLATED SHADERS", [cache_box[0] + 18, cache_box[1] + 14, 380, 15], 10, 700, FAINT, LINE);
             c.text(&sh_val, [cache_box[0] + 18, cache_box[1] + 33, 390, 22], 14, 700, sh_col, LINE);
-            c.text(&sh_sub, [cache_box[0] + 18, cache_box[1] + 55, 390, 16], 11, 400, DIM, LINE);
+            c.text(sh_sub, [cache_box[0] + 18, cache_box[1] + 55, 390, 16], 11, 400, DIM, LINE);
 
             let mid_x = cache_box[0] + 428;
             c.line_argb(mid_x, cache_box[1] + 16, mid_x, cache_box[1] + 74, 1.0, HAIRLINE_SOFT_ARGB);
@@ -3028,7 +3087,7 @@ fn begin_override_edit(window: HWND, row_i: usize) {
         let edit = GetDlgItem(window, OVERRIDE_VAL_EDIT);
         if !edit.is_null() {
             SetFocus(edit);
-            SendMessageW(edit, EM_SETSEL as u32, 0, -1);
+            SendMessageW(edit, EM_SETSEL, 0, -1);
         }
     }
     again(window);
@@ -5393,6 +5452,7 @@ mod tests {
             What::Resolution,
             What::Cap,
             What::Console,
+            What::HdrPeak,
             What::Inplace,
             What::Threads,
             What::Prompts,
@@ -6000,3 +6060,7 @@ mod tests {
         assert_eq!(json_string_field(sample, "missing"), None);
     }
 }
+
+
+
+

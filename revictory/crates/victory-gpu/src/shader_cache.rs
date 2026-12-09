@@ -499,10 +499,12 @@ fn build() -> [u8; 32] {
         if !victory_shader::emit::dark_edges_on() {
             bytes.extend_from_slice(b"VICTORY_DARK_EDGES=0");
         }
-        // LDS bounds checking (`VICTORY_LDS_BOUNDS=0`), only when disabled so
-        // default cache keys stay unchanged while `=0` never collides.
+        // LDS bounds checking (`VICTORY_LDS_BOUNDS=0` or explicitly forced `=1`
+        // over RDNA native hardware OOB), leaving default unset cache keys unchanged.
         if !victory_shader::emit::lds_bounds_on() {
             bytes.extend_from_slice(b"VICTORY_LDS_BOUNDS=0");
+        } else if victory_shader::emit::lds_bounds_forced() {
+            bytes.extend_from_slice(b"VICTORY_LDS_BOUNDS=1");
         }
         // Hardware ray tracing (`VICTORY_HW_RT=1`, `VICTORY_HW_RT_LIFT=0`),
         // only when enabled so existing default caches keep their key.
@@ -1034,10 +1036,10 @@ fn encode(s: &HostShader, source: &str) -> Vec<u8> {
 }
 
 /// Surgical cache revision tag appended only to lifted RT shaders
-/// (`ray_queries.lifted() > 0`) so RayQuery handle-reuse and DXIL RayQuery
-/// CSE/DOM_LOADS improvements refresh only those ~16 RT compute shaders
-/// without invalidating the 450k-entry packed cache.
-const RQ_OPT_REV: u32 = 0x5251_0002;
+/// (`ray_queries.lifted() > 0`) so RayQuery handle-reuse, DXIL RayQuery
+/// CSE/DOM_LOADS, and `Proceed()` cap improvements refresh only those ~16 RT
+/// compute shaders without invalidating the 450k-entry packed cache.
+const RQ_OPT_REV: u32 = 0x5251_0003;
 
 /// The shader and the build of the translator that made it.
 fn decode(bytes: &[u8]) -> Option<(HostShader, Vec<u8>)> {

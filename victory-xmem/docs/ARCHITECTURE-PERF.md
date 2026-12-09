@@ -5512,5 +5512,48 @@ Even after `ff0213a`, `b6bfb70`, `d50eae9`, and `cd7ed51`, driving still produce
   - Verified offline on RX 7900 XT (`RADV NAVI31`): `0` warnings in `panel.rs`, `victory-gpu` `566 passed; exact 6 known failed` (including all 4 `host::panel::tests::*`), and visually verified glass-composited previews across `1440p` (`smooth` / `stress`, `full` / `compact` / `fps`) and `1080p -2` with zero overlap or truncation.
 - **Verdict:** **MERGED** onto `main` after live in-game verification on RX 7900 XT and user approval; pushed to `origin main` and `fork main`.
 
+## PR #913 — HWRT Build Postbuild Query & Readback Batching (Issue #844 Layer 4, `feat/hwrt-pr-913`)
+
+- **What was taken:**
+  - Cherry-picked `-x a5e83781` (Tommie Hansen, superseding #842 / #900) onto `feat/hwrt-pr-913` off `main` (`69f0fa8`) with `0` conflicts and `0` shader/Mesa/vkd3d changes (no pipeline rewarm).
+  - Opt-in behind `VICTORY_HW_RT_WAVE_SIZES=1` (default path unchanged): batches adjacent aligned BLAS compacted-size postbuild queries into multi-AS `EmitRaytracingAccelerationStructurePostbuildInfo` calls (zero-alloc fast paths for 1, 2, and `2..=32` monotonic single-page waves) and defers/coalesces readback `CopyBufferRegion` calls and `UAV <-> COPY_SOURCE` transitions across waves up to 32 pending slots (flushing early on any `dest_gpu_va` overwrite conflict with a `uav_barrier()` and always before `flush_blas_waves` returns).
+  - Cleaned up duplicate `#[inline]` + `#[inline(always)]` attribute warning on `record_wave_postbuild_sizes` for `rustc 1.98.1` and documented `VICTORY_HW_RT_WAVE_SIZES` in `docs/HWRT.md` (docs-only per user decision).
+- **Pre-run expectation (6-min BuildWatch 1440p FSR 4 Quality `downtown`, `VICTORY_HW_RT=1 VICTORY_HW_RT_REUSE=1 VICTORY_HW_RT_DEMOTE=1 VICTORY_HW_RT_WAVE_SIZES=1`, vs. PR #834 `20261208-224532`):**
+  - PR #834 baseline (`20261208-224532`, pre-RDNA4-SQC-fix): `43.3` avg (`6,749` dr/f) / `26.7` 1% low (`p99 37.5 ms`) / `17.4` 0.1% low / `27.8` lowest 1 s / `24` `>50ms` / `2` `>100ms` / `BLAS prep 9,120 ms` / `Shared GPU GTT 9.65 GB` / `0` hardware RT losses.
+  - Note: `main` (`69f0fa8`) also carries the RDNA 4 SQC fix (`d7aa251`, which removed RADV speculative descriptor hoisting — estimated `~0.3–0.6 ms` frame time overhead vs. pre-fix PR #834 `[inference]`).
+  - Expected for PR #913 with `VICTORY_HW_RT_WAVE_SIZES=1`: `0` errors / `0` hardware RT losses / `0` GPUVM faults / spotless screenshot, substantial `avoided` postbuild query & readback copy counts logged on `hardware RT wave sizes:`, unchanged VRAM / Shared GPU GTT (`~9.6 GB`), and `~42–44` avg / `~26–27` 1% low (modest CPU recording savings, GPU-bound FPS roughly flat within run-to-run variance `[inference]`).
+- **Offline verification (`0` new warnings, `0` shader/pipeline rewarm):**
+  - Built `victory` release binary (`victory.source = 32e4dd3e5488a512`) and `victory-gpu` tests cleanly inside `development`.
+  - `victory-gpu` under Wine on RX 7900 XT (`RADV NAVI31`): **570 passed / exact 6 known failed** (+4 new `wave_*` unit tests: `wave_monotonic_order_matches_original`, `wave_partial_order_matches_hash_oracle`, `wave_size_runs_do_not_overwrite_gaps_or_cross_pages`, `wave_unique_fast_path_matches_hash_oracle`).
+  - Native DXR RX 7900 XT test `hwrt::tests::wave_postbuild_singleton_native_paired --ignored`: **passed** (`3.77 s`, `oracle=exact` across all 9 slot counts and gap layouts, `0` D3D12 errors).
+- **Measured Run (6-min BuildWatch 1440p FSR 4 Quality `downtown`, `VICTORY_HW_RT=1 VICTORY_HW_RT_REUSE=1 VICTORY_HW_RT_DEMOTE=1 VICTORY_HW_RT_WAVE_SIZES=1`, `20261209-020144-rt-buildwatch`, go `01:02:51 UTC`, measured `330 s` / `13,808` frames, `samples-20261209-020146.csv`) vs. PR #834 (`20261208-224532`, pre-`d7aa251`):**
+  - `Average / 1% Low / 0.1% Low`: `41.8` (`42.3` window mean, `6,686` dr/f) / `25.1` (`p99 39.8 ms`) / `14.6` (`22.5` lowest 1 s, `63.5` highest 1 s, **`35.2` worst-10% 5 s** vs. `#834` `35.1`); `>50ms = 35`, `>100ms = 6`, `longest = 212.8 ms` (driven by a single `193.5 ms` 64 MiB VRAM arena allocation in `structure buffers made 124 in 601 ms` near `18.0 GB` VRAM).
+  - **Draw-normalized OLS (`route+30s`, `n=65` windows, `99.7%` card busy, `sclk 2727 MHz`, `mclk 1249 MHz`):** `@6.5k = 23.88 ms (41.9 fps)` / `@8.0k = 26.04 ms (38.4 fps)` (`+0.28 ms / +0.14 ms` vs. pre-`d7aa251` PR #834 `23.60 / 25.90 ms`, matching the expected `~0.3 ms` RADV speculative descriptor hoisting removal from `d7aa251`).
+  - **PR #913 wave-size batching & HWRT parity:**
+    - **`hardware RT wave sizes: avoided 1314 postbuild queries and 1314 readback copies`** across `58,737` compaction tickets made (`54,337` compacted `29,115 MB -> 19,681 MB`).
+    - **`BLAS prep` CPU total:** `9,289 ms` across `57,200` builds + `58,723` refits + `4,397` update-rebuilds + `21,288` rehydrates (`3,385 MB` decoded) vs. `#834`'s `9,120 ms` (flat within run variance).
+    - **`64/64` programs lifted**, **`hardware RT losses` = all `0`** across `67,904,666` BLAS hits (`0` compactions left clones), **`REUSE=1` dropped `16,351` (`4,767 MB`, `0` CHECK failures)**, `DecodedCache` peak `512.0 MiB` (`84.9%` hit rate, `0` stale).
+    - Memory & stability: Peak VRAM `18.0 GB` (`14.21 -> 17.97 GB`), Shared GPU `9.7 GB` (`#834` `9.65 GB`), peak RAM `4.3 GB`, HWRT structure memory `4,745 MB`, build spare `130 MB`; `picked_textures` `longest_touch_wait_ms=0.0`, `longest_settle_ms=0.0`, `longest_page_move_ms=0.0`; `texture_late` (`written_to_shown 28.31 ms`, `9/71` >50 ms; `new_texture 36.41 ms`, `0/71`; `sharper_level 35.12 ms`, `0/71`); **`0` ERRORs, `0` GPUVM faults, `0` refused copies, `0` "second and more" copies, `0` pipeline misses, `0` clock gaps `> 1.4 s`, spotless `screenshot.png`**.
+  - **What the expectation got right / wrong:** Parity (`0` losses/errors), wave-size batching activity (`1,314` avoided queries + `1,314` avoided copies), unchanged VRAM/scratch (`18.0 GB` / `9.7 GB` Shared), and `~+0.28 ms` post-`d7aa251` OLS matched expectations; `1% / 0.1%` lows (`25.1 / 14.6`) came in slightly below the `26–27` estimate due to `6` `>100 ms` frames including one `193.5 ms` VRAM arena block allocation near `18 GB` (`0` clock gaps `> 1.4 s`, `worst-10% 5 s = 35.2` matched `#834`'s `35.1`).
+- **Verdict:** **MERGED** onto `main` after RX 7900 XT native DXR test + 6-min BuildWatch HWRT `downtown` verification and user approval; pushed to `origin main` and `fork main` (completing issue `#844`).
+
+## Community PR Batch — #897, #908, #912, #914, #916 (Merged onto `main`)
+
+- **Taken onto `main` (`68be7e3..0905b86`, all by `@tommiehansen`, with RX 7800 XT replay verification by `@delacor` on `#914`):**
+  - **PR #897 (`c8efb75`, `perf(shader)`):** Instruction-backed linear-probing `ExprTable` with Knuth backward-shift deletion and `Vec<u8>` instruction-indexed boolean `Facts` in `crates/victory-shader/src/emit/bitcode/opt.rs` (restoring #847 allocation/hashing wins while keeping current range analysis and RayQuery tracking; byte-identical output, faster CPU shader translation).
+  - **PR #908 (`aa30d8f`, `fix(bink)`):** Maps legacy `VICTORY_SKIP_BINK=1|all` to safe intro-only skipping (`Mode::Intro`) so broad skipping does not crash in-game videos (`#358` / `#346`), retaining `unsafe-nonlooping`/`unsafe-all` for diagnostics. Follow-up synced `VICTORY_SKIP_BINK` wording in `launcher/victory_launcher/core/settings_catalog.py`.
+  - **PR #912 (`4205ab9`, `fix(ui)`):** Automatically sets `VICTORY_UI_PLANE=3840x2160` via `tools/ui-plane-default.sh` during regular Series X 1440p play (`#887` map cursor alignment) while leaving explicit overrides (`VICTORY_UI_PLANE=0`), Series S, other resolutions, and fixed benchmark profiles unchanged; updated launcher recommendations, catalog, and tests.
+  - **PR #914 (`5f4faf2`, `fix(gpu)`):** Restores exact MSAA sample-mask coverage for eligible draws (fast-path bit-broadcast `Quad::Whole` check, static sample-mask PSO variants for uniform partial MSAA masks, and lazily translated `SV_Coverage` pixel shader variant via `USER_PIXEL_SAMPLES` for non-uniform partial masks, preserving SQC clamps and RayQuery/UAV/depth refusals).
+  - **PR #916 (`0905b86`, `feat(input)`):** Opt-in `VICTORY_INPUT_TIMING=1` 1 s bounded timing aggregates for GameInput polling, callbacks, lock waits, and history backlog (`#894`, no input values logged, zero lock nesting). Follow-up documented `VICTORY_INPUT_TIMING=1` in `README.md`.
+- **Offline verification on RX 7900 XT (`RADV NAVI31`, `0` release warnings):**
+  - `bash -n` clean; `tools/test-ui-plane-default.sh` **15/15 passed**; `launcher/tests` **69/69 passed**.
+  - `victory-shader` under Wine: **448 passed, 0 failed** (including `#897`'s `expr_table_*`/`expression_table_*` and `#914`'s `b9_sample_coverage_translated_exact` across 1x/2x/4x/8x MSAA on RX 7900 XT silicon).
+  - `victory-hle` under Wine: **182 passed, exact 5 known failed** (including `#908`'s `bink::tests::*` and `#916`'s 3 `gameinput::timing::tests::*`).
+  - `victory-gpu` under Wine: **570 passed, exact 6 known failed**; `victory.exe` built cleanly (`victory.source = ea2dc2bf2e18ba90`).
+  - Note: `#897` + `#914` touch `crates/victory-shader/src/`, updating `VICTORY_SHADER_SOURCE_HASH` (triggers shader re-translation + hard-linked PSO namespace refresh on `./run.sh shaders` + `./run.sh warm`).
+
+
+
+
 
 

@@ -91,6 +91,12 @@ const VEH_SEAT_COMP_SLOT_OFF: usize = 0x77;
 /// The image, once it is known to be build 1.0.2.1 and a feature is on
 /// (0: nothing installed, and nothing of the title is read).
 static BASE: AtomicUsize = AtomicUsize::new(0);
+
+/// Returns the verified build-1.0.2.1 title image base (or `0` if not attached).
+#[cfg(windows)]
+pub(crate) fn image_base() -> usize {
+    BASE.load(Ordering::Acquire)
+}
 /// `VICTORY_KEYBOARD_DRIVING=1` and the build is the one the offsets are for.
 static KEYBOARD_DRIVING: AtomicBool = AtomicBool::new(false);
 /// What `VICTORY_VEHICLE_AUTO_CENTER` asks of the title's auto-center:
@@ -472,6 +478,30 @@ pub fn seat() -> Seat {
 // Keyboard driving: the stand-in pad at the wheel.
 // ---------------------------------------------------------------------------
 
+/// Whether the keyboard-driving overrides apply: keyboard driving is on, the
+/// player is the driver, and no pause / shop menu has the controls. A radial
+/// wheel or a cinematic vehicle camera leaves them on but special-cases what
+/// they do.
+fn driving_active(keyboard_driving: bool, seat: Seat, menu_or_shop_open: bool) -> bool {
+    keyboard_driving && !menu_or_shop_open && seat == Seat::Driver
+}
+
+/// What the title shows that the keyboard-driving overrides must yield to:
+/// `(the weapon / equipment / radio wheel, a pause or shop menu)`, read and
+/// cached by the 8 ms input poll (`mousehook::refresh_hud_state_cache`, which
+/// the direct-camera hook already walks). Without that hook (or off Windows)
+/// nothing is read and the overrides keep their old behaviour.
+fn hud_state() -> (bool, bool) {
+    #[cfg(windows)]
+    {
+        crate::modules::gameinput::mousehook::hud_state_for_poll()
+    }
+    #[cfg(not(windows))]
+    {
+        (false, false)
+    }
+}
+
 /// The stand-in pad while the player drives, else `pad` unchanged.
 ///
 /// In the driver's seat of a car, boat or bike: the keys bound to Forward /
@@ -482,10 +512,34 @@ pub fn seat() -> Seat {
 /// bindings (Sprint sprints, Crouch crouches) yield while they lean. With
 /// `VICTORY_KEYBOARD_DRIVING` unset this is one atomic load, and no title
 /// memory is read.
+///
+/// The overrides yield while a pause / shop menu is up (the menu's own
+/// keyboard controls then work) and, at a radial wheel, the mouse's buttons
+/// stay the triggers so the wheel's slot items cycle (`Tab + Q` sends `RB`,
+/// `LMB` / `RMB` cycle `1/2`<->`2/2`), exactly as upstream #3173.
 pub(crate) fn seated(pad: PadState, keys: &[KeyState], mouse: PadState) -> PadState {
-    if !keyboard_driving() || seat() != Seat::Driver {
+    if !keyboard_driving() {
         return pad;
     }
+    let seat = seat();
+    let (wheel_open, menu_or_shop) = if seat == Seat::Driver {
+        hud_state()
+    } else {
+        (false, false)
+    };
+    if !driving_active(true, seat, menu_or_shop) {
+        return pad;
+    }
+    seated_overrides(pad, keys, mouse, wheel_open)
+}
+
+/// The overrides themselves (`seated`'s body, pure, so the precedence is
+/// tested without the title). `wheel_open`: the radial wheel is up, which
+/// keeps the mouse's buttons on the triggers and lets `W` / `S` add gas /
+/// brake beside them; leaning still applies, as upstream #3173 has it.
+fn seated_overrides(pad: PadState, keys: &[KeyState], mouse: PadState, wheel_open: bool) -> PadState {
+    // The overrides are on (the driver's seat): gas / brake, lean, and the
+    // mouse's shoulders. Nothing here runs in a pause / shop menu.
     let held = |vk: u8| keys.iter().any(|k| k.virtual_key == vk);
     let bindings = victory_core::bindings::current();
     let bound = |action| bindings.held(action, held);
@@ -503,21 +557,30 @@ pub(crate) fn seated(pad: PadState, keys: &[KeyState], mouse: PadState) -> PadSt
         pad.buttons &= !LEFT_STICK; // crouch / horn yields to lean
     }
     pad.left_y = f32::from(u8::from(shift)) - f32::from(u8::from(ctrl));
-    let gas = bound(Action::Forward);
-    let brake = bound(Action::Back);
+    let gas = f32::from(u8::from(bound(Action::Forward)));
+    let brake = f32::from(u8::from(bound(Action::Back)));
+    // While the radial wheel is up the mouse's left / right buttons stay
+    // `RT` / `LT` (the wheel's slot item cycling) and `W` / `S` add gas /
+    // brake beside them: the on-foot bindings navigate the wheel, not the
+    // car (`Tab + Q` sends `RB`, `LMB` / `RMB` cycle `1/2`<->`2/2`).
+    if wheel_open {
+        pad.right_trigger = pad.right_trigger.max(gas);
+        pad.left_trigger = pad.left_trigger.max(brake);
+        return pad;
+    }
     // At the wheel the mouse buttons that shoot and aim are the shoulders, so
     // they do not stay on the triggers.
     let shoot = mouse.right_trigger > 0.5;
     let aim = mouse.left_trigger > 0.5;
     pad.right_trigger = if shoot {
-        f32::from(u8::from(gas))
+        gas
     } else {
-        pad.right_trigger.max(f32::from(u8::from(gas)))
+        pad.right_trigger.max(gas)
     };
     pad.left_trigger = if aim {
-        f32::from(u8::from(brake))
+        brake
     } else {
-        pad.left_trigger.max(f32::from(u8::from(brake)))
+        pad.left_trigger.max(brake)
     };
     if shoot {
         pad.buttons |= RIGHT_SHOULDER;
@@ -1063,7 +1126,7 @@ mod tests {
         // with the after stub in its return slot.
         let before = 0x1122_3344_5566_7788usize;
         let after = 0x8877_6655_4433_2211usize;
-        let target = 0x1_400b_69900usize;
+        let target = 0x14_00b6_9900usize;
         let code = redirect_stub(before, after, target);
         assert_eq!(
             &code[..8],
@@ -1076,13 +1139,13 @@ mod tests {
         // `mov rax, before ; call rax`.
         let at = code
             .windows(10)
-            .position(|w| w[0] == 0x48 && w[1] == 0xb8 && &w[2..] == &before.to_le_bytes()[..])
+            .position(|w| w[0] == 0x48 && w[1] == 0xb8 && w[2..] == before.to_le_bytes()[..])
             .expect("before's address");
         assert_eq!(&code[at + 10..at + 12], &[0xff, 0xd0][..]);
         // `mov rax, after ; mov [rsp], rax ; jmp [rip] ; target`.
         let at = code
             .windows(10)
-            .position(|w| w[0] == 0x48 && w[1] == 0xb8 && &w[2..] == &after.to_le_bytes()[..])
+            .position(|w| w[0] == 0x48 && w[1] == 0xb8 && w[2..] == after.to_le_bytes()[..])
             .expect("the after stub's address");
         assert_eq!(
             &code[at + 10..at + 20],
@@ -1150,4 +1213,60 @@ mod tests {
         // SAFETY: our allocation.
         unsafe { VirtualFree(page as *mut _, 0, MEM_RELEASE) };
     }
+
+    fn key(vk: u8) -> KeyState {
+        KeyState {
+            virtual_key: vk,
+            ..KeyState::default()
+        }
+    }
+
+    #[test]
+    fn the_driving_overrides_yield_to_a_pause_or_shop_menu() {
+        // Upstream #3173: sitting in a vehicle in the mechanic's shop (or the
+        // pause menu) keeps the seat, but the keyboard drives the menu.
+        assert!(driving_active(true, Seat::Driver, false));
+        assert!(!driving_active(true, Seat::Driver, true), "a shop / pause menu has the controls");
+        assert!(!driving_active(false, Seat::Driver, false), "keyboard driving off");
+        assert!(!driving_active(true, Seat::None, false), "on foot");
+        assert!(!driving_active(true, Seat::Passenger, false), "not the driver");
+        assert!(!driving_active(false, Seat::None, true));
+    }
+
+    #[test]
+    fn a_radial_wheel_keeps_the_mouse_on_its_triggers_and_the_lean_on_the_stick() {
+        // Both mouse buttons held: without the wheel they become the
+        // shoulders; with it they stay LT / RT for the wheel's slot items.
+        // `seated` is handed the merged stand-in pad and the mouse pad, so
+        // the mouse's triggers are already in `pad`.
+        let buttons = RIGHT_SHOULDER | LEFT_SHOULDER;
+        let pad = PadState {
+            left_trigger: 1.0,
+            right_trigger: 1.0,
+            ..PadState::default()
+        };
+        let mouse = PadState {
+            left_trigger: 1.0,
+            right_trigger: 1.0,
+            ..PadState::default()
+        };
+        let closed = seated_overrides(pad, &[], mouse, false);
+        assert_ne!(closed.buttons & buttons, 0, "at the wheel the mouse is the shoulders");
+        assert_eq!(closed.right_trigger, 0.0, "and no longer the trigger");
+        assert_eq!(closed.left_trigger, 0.0);
+        let open = seated_overrides(pad, &[], mouse, true);
+        assert_eq!(open.buttons & buttons, 0, "the wheel keeps LMB / RMB on RT / LT");
+        assert_eq!((open.left_trigger, open.right_trigger), (1.0, 1.0), "the wheel's cycling triggers stay");
+
+        // W / S still add gas / brake beside the wheel's LT / RT, and Shift /
+        // Ctrl still lean: the wheel only hands the buttons back.
+        let keys = [key(b'W'), key(0xA0)];
+        let open = seated_overrides(pad, &keys, mouse, true);
+        assert_eq!(open.right_trigger, 1.0, "W adds gas on top of the held RT");
+        assert_eq!(open.left_y, 1.0, "Shift still leans with the wheel open");
+        assert_eq!(open.buttons & A, 0, "sprint yields to lean as before");
+    }
 }
+
+
+

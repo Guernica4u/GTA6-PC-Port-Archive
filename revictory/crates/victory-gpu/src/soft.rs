@@ -253,19 +253,109 @@ const BITS_MOST: usize = 1 << 20;
 // ([`note_stamped`], `crate::watch::guard_soft_aliases`): from then on another
 // asking finds the view guarded and answers from the stamps alone.
 
-/// The last change of each page the table shows, by the guards' askings
-/// (`crate::watch`'s numbers): what [`writes`] answers with. A page has one
-/// while the table shows it (unmapped or mapped by a fault, the guards and
-/// the runtime's notes of a mapping answer for it). A leaf lock: nothing
-/// else is taken with it held.
-static STAMPS: RwLock<std::collections::BTreeMap<usize, u64>> =
-    RwLock::new(std::collections::BTreeMap::new());
+/// Number of contiguous-region shards for [`STAMPS`]: each shard covers
+/// `1 << STAMP_SHARD_SHIFT` (256) 64 KiB pages (16 MiB), eliminating global
+/// `STAMPS.write()` lock convoys across refresh workers, submit, textures, and
+/// DirectStorage while keeping typical single-buffer range queries within one
+/// shard lock and strictly in ascending page order.
+const STAMP_SHARDS: usize = 64;
+const STAMP_SHARD_SHIFT: usize = 8;
+/// Pages spanning one full rotation across all [`STAMP_SHARDS`] (`16_384`
+/// 64 KiB pages = 1 GiB): ranges wider than this scan each shard at most once
+/// instead of wrapping around and re-locking the same shards repeatedly.
+const STAMP_FULL_CYCLE: usize = STAMP_SHARDS << STAMP_SHARD_SHIFT;
 
-/// The frame of each table page's last stamp (diagnostics: the texture
-/// pass's warning of a texture found changed since its upload says it,
-/// `crate::draw`).
-static STAMP_FRAMES: RwLock<std::collections::BTreeMap<usize, u64>> =
-    RwLock::new(std::collections::BTreeMap::new());
+#[repr(align(64))]
+struct StampShard(RwLock<std::collections::BTreeMap<usize, (u64, u64)>>);
+
+impl StampShard {
+    const fn new() -> Self {
+        Self(RwLock::new(std::collections::BTreeMap::new()))
+    }
+}
+
+/// The last change of each page the table shows, by the guards' askings
+/// (`crate::watch`'s numbers) along with the diagnostic frame number of that
+/// stamp: what [`writes`] and [`texture_pages`] answer with. A page has one
+/// while the table shows it (unmapped or mapped by a fault, the guards and
+/// the runtime's notes of a mapping answer for it). Leaf locks: nothing else
+/// is taken while a shard lock is held, and at most one shard lock is held at
+/// a time.
+static STAMPS: [StampShard; STAMP_SHARDS] = [const { StampShard::new() }; STAMP_SHARDS];
+
+#[inline]
+fn stamp_shard_index(page: usize) -> usize {
+    (page >> STAMP_SHARD_SHIFT) & (STAMP_SHARDS - 1)
+}
+
+/// How [`for_stamps_in`] decides whether a 256-page chunk can be skipped
+/// without acquiring its shard read lock.
+#[derive(Clone, Copy)]
+enum StampScan {
+    /// Never skip a chunk: always acquire the shard read lock (used by
+    /// `writes`, `merge`, and `unchanged_since`, where the caller already knows
+    /// the range involves the table or is testing `merge` directly).
+    Locked,
+    /// Skip chunks with no `STAMPED` bits set (fast path for `stamps_each` /
+    /// `texture_pages`).
+    StampedOnly,
+}
+
+/// Visits every stamped page `(page, stamp, frame)` in `[first, last)` in
+/// strictly ascending page order, stopping early if `f` returns `false`.
+fn for_stamps_in(
+    first: usize,
+    last: usize,
+    scan: StampScan,
+    mut f: impl FnMut(usize, u64, u64) -> bool,
+) -> bool {
+    if first >= last {
+        return true;
+    }
+    let use_bits = bits_first();
+    if matches!(scan, StampScan::StampedOnly) {
+        if !ANY.load(Ordering::Acquire) {
+            return true;
+        }
+        if use_bits && last - first <= BITS_MOST && !STAMPED.any_in(first, last) {
+            return true;
+        }
+    }
+    if last - first > STAMP_FULL_CYCLE {
+        let mut all = Vec::new();
+        for shard in &STAMPS {
+            let stamps = shard.0.read().unwrap_or_else(|e| e.into_inner());
+            all.extend(stamps.range(first..last).map(|(&page, &(stamp, frame))| (page, stamp, frame)));
+        }
+        all.sort_unstable_by_key(|&(page, _, _)| page);
+        for (page, stamp, frame) in all {
+            if !f(page, stamp, frame) {
+                return false;
+            }
+        }
+        return true;
+    }
+    let mut at = first;
+    while at < last {
+        let chunk_end = ((at >> STAMP_SHARD_SHIFT) + 1)
+            .checked_shl(STAMP_SHARD_SHIFT as u32)
+            .map_or(last, |next| next.min(last));
+        let inspect = match scan {
+            StampScan::Locked => true,
+            StampScan::StampedOnly => !use_bits || STAMPED.any_in(at, chunk_end),
+        };
+        if inspect {
+            let stamps = STAMPS[stamp_shard_index(at)].0.read().unwrap_or_else(|e| e.into_inner());
+            for (&page, &(stamp, frame)) in stamps.range(at..chunk_end) {
+                if !f(page, stamp, frame) {
+                    return false;
+                }
+            }
+        }
+        at = chunk_end;
+    }
+    true
+}
 
 /// Table pages (page numbers) another view of which was opened, or could not
 /// be made read-only: looked at again once a frame ([`each_frame`]), whether
@@ -446,23 +536,51 @@ fn note_as(pages: &[usize], seen: Seen, stamped: bool) {
 /// lower than that of an asker who had read the stamps already: the change
 /// would never be newer than that asking.
 fn stamp(pages: &[usize]) {
-    {
-        let mut stamps = STAMPS.write().unwrap_or_else(|e| e.into_inner());
+    if pages.is_empty() {
+        return;
+    }
+    let frame = crate::frame::current();
+    let first_shard = stamp_shard_index(pages[0]);
+    if pages.iter().all(|&p| stamp_shard_index(p) == first_shard) {
+        let mut stamps = STAMPS[first_shard].0.write().unwrap_or_else(|e| e.into_inner());
+        for &page in pages {
+            STAMPED.set(page, true);
+        }
         let now = crate::watch::next_asking();
         // The bound before the stamps it bounds ([`newest_in`]).
         for &page in pages {
             STAMP_NEWEST[(page >> STAMP_NEWEST_SHIFT) % STAMP_NEWEST.len()].fetch_max(now, Ordering::AcqRel);
         }
         for &page in pages {
-            let at = stamps.entry(page).or_insert(now);
-            *at = (*at).max(now);
+            let at = stamps.entry(page).or_insert((now, frame));
+            at.0 = at.0.max(now);
+            at.1 = at.1.max(frame);
+        }
+        return;
+    }
+    let mut by_shard: Vec<(usize, usize)> = pages.iter().map(|&p| (stamp_shard_index(p), p)).collect();
+    by_shard.sort_unstable();
+    let mut i = 0;
+    while i < by_shard.len() {
+        let shard = by_shard[i].0;
+        let mut end = i + 1;
+        while end < by_shard.len() && by_shard[end].0 == shard {
+            end += 1;
+        }
+        let mut stamps = STAMPS[shard].0.write().unwrap_or_else(|e| e.into_inner());
+        for &(_, page) in &by_shard[i..end] {
             STAMPED.set(page, true);
         }
-    }
-    let frame = crate::frame::current();
-    let mut frames = STAMP_FRAMES.write().unwrap_or_else(|e| e.into_inner());
-    for &page in pages {
-        frames.insert(page, frame);
+        let now = crate::watch::next_asking();
+        for &(_, page) in &by_shard[i..end] {
+            STAMP_NEWEST[(page >> STAMP_NEWEST_SHIFT) % STAMP_NEWEST.len()].fetch_max(now, Ordering::AcqRel);
+        }
+        for &(_, page) in &by_shard[i..end] {
+            let at = stamps.entry(page).or_insert((now, frame));
+            at.0 = at.0.max(now);
+            at.1 = at.1.max(frame);
+        }
+        i = end;
     }
 }
 
@@ -554,25 +672,131 @@ fn settle(waiting: &[(usize, u64)], keep: impl Fn(usize) -> bool) {
     }
 }
 
+/// The pages of `pages` (sorted, deduplicated page numbers) are not the table's
+/// any more: their stamps go in one batched lock acquisition.
+fn unstamp_pages(pages: &[usize]) {
+    if pages.is_empty() || !ANY.load(Ordering::Acquire) {
+        return;
+    }
+    let mut i = 0;
+    while i < pages.len() {
+        let shard = stamp_shard_index(pages[i]);
+        let mut j = i + 1;
+        while j < pages.len() && stamp_shard_index(pages[j]) == shard {
+            j += 1;
+        }
+        let mut stamps = STAMPS[shard].0.write().unwrap_or_else(|e| e.into_inner());
+        for &page in &pages[i..j] {
+            if stamps.remove(&page).is_some() {
+                STAMPED.set(page, false);
+            }
+        }
+        i = j;
+    }
+}
+
+/// Coalesces sorted page numbers into contiguous `(byte_start, byte_len)` runs.
+fn page_runs(pages: &[usize]) -> Vec<(usize, usize)> {
+    let mut out: Vec<(usize, usize)> = Vec::new();
+    for &page in pages {
+        match out.last_mut() {
+            Some((start, count)) if *start + *count == page => *count += 1,
+            _ => out.push((page, 1)),
+        }
+    }
+    out.into_iter().map(|(first, count)| (first * PAGE, count * PAGE)).collect()
+}
+
+/// Lock-free clear of `at`'s soft-table bit for use while the runtime holds its
+/// table write lock, paired with [`title_memory_soft_batch`] immediately after
+/// releasing the table lock so GPU-side locks (`STAMPS`, `FINALS`, descriptors)
+/// are never acquired under the table write lock.
+pub fn title_memory_soft_clear_bit(at: usize) {
+    SOFT.set(at / PAGE, false);
+}
+
+/// Batched version of [`title_memory_soft`] for 64 KiB page-aligned addresses
+/// `removed` (transitions to non-soft) and `added` (transitions to soft).
+/// Processes `removed` before `added` so an address present in both preserves
+/// exact `(at, false)` then `(at, true)` semantics while taking each GPU-side
+/// lock (`STAMPS`, `STAMP_FRAMES`, `FINALS`, descriptor remap) once per batch.
+pub fn title_memory_soft_batch(removed: &[usize], added: &[usize]) {
+    if !removed.is_empty() {
+        let mut rem_pages: Vec<usize> = removed.iter().map(|&at| at / PAGE).collect();
+        rem_pages.sort_unstable();
+        rem_pages.dedup();
+        for &page in &rem_pages {
+            SOFT.set(page, false);
+        }
+        quiet_lost(&rem_pages);
+        let rem_runs = page_runs(&rem_pages);
+        for &(at, bytes) in &rem_runs {
+            quiet_lost(&shown_with(at, bytes));
+            crate::watch::note_other_pages(at, bytes);
+        }
+        unstamp_pages(&rem_pages);
+    }
+    if !added.is_empty() {
+        ANY.store(true, Ordering::Release);
+        let mut add_pages: Vec<usize> = added.iter().map(|&at| at / PAGE).collect();
+        add_pages.sort_unstable();
+        add_pages.dedup();
+        quiet_lost(&add_pages);
+        for &page in &add_pages {
+            SOFT.set(page, true);
+        }
+        let add_runs = page_runs(&add_pages);
+        for &(at, bytes) in &add_runs {
+            crate::watch::note_other_pages(at, bytes);
+            if crate::watch::gpu_only(at, at.saturating_add(bytes)) {
+                COUNTS[5].fetch_add((bytes / PAGE) as u64, Ordering::Relaxed);
+            }
+            #[cfg(feature = "diagnostics")]
+            crate::late::mapped(at, bytes);
+        }
+        note(&add_pages, Seen::Done);
+    }
+}
+
 /// The pages of `[at, at + len)` are not the table's any more: their stamps
 /// go (the guards and the runtime's notes of the mapping answer for them).
 fn unstamp(at: usize, len: usize) {
-    if !ANY.load(Ordering::Acquire) {
+    if !ANY.load(Ordering::Acquire) || len == 0 {
         return;
     }
-    let mut stamps = STAMPS.write().unwrap_or_else(|e| e.into_inner());
-    let pages: Vec<usize> = stamps
-        .range(at / PAGE..at.saturating_add(len).div_ceil(PAGE))
-        .map(|(&page, _)| page)
-        .collect();
-    for &page in &pages {
-        stamps.remove(&page);
-        STAMPED.set(page, false);
+    let (first, last) = (at / PAGE, at.saturating_add(len).div_ceil(PAGE));
+    if first >= last {
+        return;
     }
-    drop(stamps);
-    let mut frames = STAMP_FRAMES.write().unwrap_or_else(|e| e.into_inner());
-    for page in pages {
-        frames.remove(&page);
+    let use_bits = bits_first();
+    if use_bits && last - first <= BITS_MOST && !STAMPED.any_in(first, last) {
+        return;
+    }
+    if last - first > STAMP_FULL_CYCLE {
+        for shard in &STAMPS {
+            let mut stamps = shard.0.write().unwrap_or_else(|e| e.into_inner());
+            let pages: Vec<usize> = stamps.range(first..last).map(|(&page, _)| page).collect();
+            for page in pages {
+                stamps.remove(&page);
+                STAMPED.set(page, false);
+            }
+        }
+        return;
+    }
+    let mut cur = first;
+    while cur < last {
+        let chunk_end = ((cur >> STAMP_SHARD_SHIFT) + 1)
+            .checked_shl(STAMP_SHARD_SHIFT as u32)
+            .map_or(last, |next| next.min(last));
+        if !use_bits || STAMPED.any_in(cur, chunk_end) {
+            let mut stamps = STAMPS[stamp_shard_index(cur)].0.write().unwrap_or_else(|e| e.into_inner());
+            let pages: Vec<usize> = stamps.range(cur..chunk_end).map(|(&page, _)| page).collect();
+            for page in pages {
+                stamps.remove(&page);
+                STAMPED.set(page, false);
+            }
+        }
+        cur = chunk_end;
     }
 }
 
@@ -901,12 +1125,11 @@ pub(crate) fn texture_pages(at: usize, len: usize) -> (usize, Option<u64>) {
     }
     let (first, last) = (at / PAGE, at.saturating_add(len).div_ceil(PAGE));
     let shown = (first..last).filter(|&page| SOFT.get(page)).count();
-    let newest = STAMP_FRAMES
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .range(first..last)
-        .map(|(_, &frame)| frame)
-        .max();
+    let mut newest: Option<u64> = None;
+    for_stamps_in(first, last, StampScan::StampedOnly, |_, _, frame| {
+        newest = Some(newest.map_or(frame, |cur| cur.max(frame)));
+        true
+    });
     (shown, newest)
 }
 
@@ -923,12 +1146,12 @@ pub(crate) fn unchanged_since(at: usize, len: usize, asked: u64) -> bool {
     if newest_in(first, last).is_some_and(|newest| newest <= asked) {
         return true;
     }
-    let stamps = STAMPS.read().unwrap_or_else(|e| e.into_inner());
-    let mut pages = 0;
-    stamps.range(first..last).all(|(_, &stamp)| {
+    let mut pages = 0usize;
+    let ok = for_stamps_in(first, last, StampScan::Locked, |_, stamp, _| {
         pages += 1;
         stamp <= asked
-    }) && pages == last - first
+    });
+    ok && pages == last - first
 }
 
 /// Whether a page of `[start, end)` is shown by the table.
@@ -964,12 +1187,21 @@ pub(crate) fn involved(start: usize, end: usize) -> bool {
         && if bits_first() && last - first <= BITS_MOST {
             STAMPED.any_in(first, last)
         } else {
-            STAMPS
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .range(first..last)
-                .next()
-                .is_some()
+            let mut found = false;
+            for shard in &STAMPS {
+                if shard
+                    .0
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .range(first..last)
+                    .next()
+                    .is_some()
+                {
+                    found = true;
+                    break;
+                }
+            }
+            found
         }
 }
 
@@ -1020,42 +1252,19 @@ pub(crate) fn stamp_of(page: usize) -> Option<u64> {
     if bits_first() && (STAMPED.word(page / 64) & (1u64 << (page % 64))) == 0 {
         return None;
     }
-    STAMPS
+    STAMPS[stamp_shard_index(page)]
+        .0
         .read()
         .unwrap_or_else(|e| e.into_inner())
         .get(&page)
-        .copied()
+        .map(|&(stamp, _)| stamp)
 }
 
 /// Checks whether every stamped soft-table page in `[first, last)` satisfies
 /// `f(page, stamp)`. Uses the lock-free `STAMPED` bitmap to skip untouched
-/// words without acquiring `STAMPS.read()`.
+/// words without acquiring any shard read lock.
 pub(crate) fn stamps_each(first: usize, last: usize, mut f: impl FnMut(usize, u64) -> bool) -> bool {
-    if first >= last || !ANY.load(Ordering::Acquire) {
-        return true;
-    }
-    if bits_first() {
-        let mut any_stamped = false;
-        for word in first / 64..last.div_ceil(64) {
-            let low = first.saturating_sub(word * 64).min(64);
-            let high = last.saturating_sub(word * 64).min(64);
-            let mask = if low >= high { 0 } else { (u64::MAX >> (64 - (high - low))) << low };
-            if STAMPED.word(word) & mask != 0 {
-                any_stamped = true;
-                break;
-            }
-        }
-        if !any_stamped {
-            return true;
-        }
-    }
-    let stamps = STAMPS.read().unwrap_or_else(|e| e.into_inner());
-    for (&page, &stamp) in stamps.range(first..last) {
-        if !f(page, stamp) {
-            return false;
-        }
-    }
-    true
+    for_stamps_in(first, last, StampScan::StampedOnly, |page, stamp, _| f(page, stamp))
 }
 
 /// The other views of the table's pages in `[start, end)` are made read-only
@@ -1340,12 +1549,12 @@ pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>
     }
     guard_elsewhere(start, end);
     let now = crate::watch::next_asking();
-    let stamps = STAMPS.read().unwrap_or_else(|e| e.into_inner());
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     let mut written = Vec::new();
-    for (&page, &w) in stamps.range(first..last) {
+    for_stamps_in(first, last, StampScan::Locked, |page, w, _| {
         crate::watch::put_note(&mut written, (page, w), first, last);
-    }
+        true
+    });
     Some((now, written))
 }
 
@@ -1369,32 +1578,33 @@ pub(crate) fn merge(
     answer: (u64, Vec<(usize, u64)>),
 ) -> (u64, Vec<(usize, u64)>) {
     let (now, pages) = answer;
-    let stamps = STAMPS.read().unwrap_or_else(|e| e.into_inner());
-    let mut stamped = stamps.range(start / PAGE..end.div_ceil(PAGE)).peekable();
-    if stamped.peek().is_none() {
+    let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+    if first >= last {
         return (now, pages);
     }
     if !bits_first() {
         let mut all: std::collections::BTreeMap<usize, u64> = pages.into_iter().collect();
-        for (&page, &w) in stamped {
+        for_stamps_in(first, last, StampScan::Locked, |page, w, _| {
             let at = all.entry(page).or_insert(0);
             *at = (*at).max(w);
-        }
+            true
+        });
         return (now, all.into_iter().collect());
     }
-    // Both are in page order: gone through once, side by side.
+    // Both are in strictly ascending page order: gone through once, side by side.
     let mut all = Vec::with_capacity(pages.len() + 64);
-    let mut pages = pages.into_iter().peekable();
-    for (&page, &w) in stamped {
-        while let Some(before) = pages.next_if(|p| p.0 < page) {
+    let mut pages_iter = pages.into_iter().peekable();
+    for_stamps_in(first, last, StampScan::Locked, |page, w, _| {
+        while let Some(before) = pages_iter.next_if(|p| p.0 < page) {
             all.push(before);
         }
-        match pages.next_if(|p| p.0 == page) {
+        match pages_iter.next_if(|p| p.0 == page) {
             Some((_, at)) => all.push((page, at.max(w))),
             None => all.push((page, w)),
         }
-    }
-    all.extend(pages);
+        true
+    });
+    all.extend(pages_iter);
     (now, all)
 }
 
@@ -1524,6 +1734,37 @@ mod preguarded_tests {
         assert!(!is_preguarded(base + 4 * PAGE, base + 8 * PAGE));
         drop(guard);
         assert!(!is_preguarded(base, base + PAGE));
+    }
+
+    #[test]
+    fn soft_batch_add_and_remove_updates_bits_and_stamps() {
+        let base = 0x24_0000_0000usize;
+        let a = base;
+        let b = base + PAGE;
+        let c = base + 3 * PAGE;
+        title_memory_soft_batch(&[], &[c, a, b, a]);
+        assert!(any(a, a + PAGE));
+        assert!(any(b, b + PAGE));
+        assert!(any(c, c + PAGE));
+        assert!(stamp_of(a / PAGE).is_some());
+        assert!(stamp_of(b / PAGE).is_some());
+        assert!(stamp_of(c / PAGE).is_some());
+
+        // Simultaneous remove + re-add of `b` preserves exact false-then-true order.
+        title_memory_soft_clear_bit(a);
+        title_memory_soft_clear_bit(b);
+        title_memory_soft_batch(&[a, b], &[b]);
+        assert!(!any(a, a + PAGE));
+        assert!(stamp_of(a / PAGE).is_none());
+        assert!(any(b, b + PAGE));
+        assert!(stamp_of(b / PAGE).is_some());
+
+        // Cleanup.
+        title_memory_soft_batch(&[b, c], &[]);
+        assert!(!any(b, b + PAGE));
+        assert!(!any(c, c + PAGE));
+        assert!(stamp_of(b / PAGE).is_none());
+        assert!(stamp_of(c / PAGE).is_none());
     }
 
     #[test]

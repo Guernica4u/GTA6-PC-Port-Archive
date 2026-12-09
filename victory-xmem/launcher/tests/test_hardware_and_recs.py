@@ -207,8 +207,10 @@ class HardwareAndRecommendationTests(unittest.TestCase):
         self.assertNotIn("VICTORY_UI_PLANE", rec_map_4k)
 
         # Below 4K without explicit 3840x2160 needs the separate HUD plane.
-        self.assertTrue(needs_ui_plane_for_scaling(output="2560x1440", console="series-x", fsr="", ui_plane=None))
-        self.assertTrue(needs_ui_plane_for_scaling(output="2560x1440", console="series-x", fsr="quality", ui_plane=None))
+        self.assertFalse(needs_ui_plane_for_scaling(output="2560x1440", console="series-x", fsr="", ui_plane=None))
+        self.assertFalse(needs_ui_plane_for_scaling(output="2560x1440", console="series-x", fsr="quality", ui_plane=None))
+        self.assertTrue(needs_ui_plane_for_scaling(output="2560x1440", console="series-x", fsr="quality", ui_plane="0"))
+        self.assertTrue(needs_ui_plane_for_scaling(output="2560x1440", console="series-x", fsr="quality", ui_plane="2560x1440"))
         self.assertTrue(needs_ui_plane_for_scaling(output="1920x1080", console="series-x", fsr="quality", ui_plane=None))
         self.assertTrue(needs_ui_plane_for_scaling(output="1280x720", console="series-x", fsr="", ui_plane=None))
         self.assertTrue(needs_ui_plane_for_scaling(output="1920x1080", console="series-x", fsr="", ui_plane="0"))

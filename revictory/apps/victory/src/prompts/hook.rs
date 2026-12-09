@@ -865,7 +865,9 @@ unsafe fn sweep_movie_icons(movie_impl: usize, want: u32, title: &Title) {
 /// `AS3Support::CreateCharacterInstance` vtable hook (`+0x20`, `0x663_4c40`):
 /// the single construction path for every AS3 `GFx::Sprite` / `MovieClip` in
 /// the title. Registers every newly instantiated 3-frame button icon sprite so
-/// [`sprite_advance_frame`] keeps it synced to [`victory_core::pad::active_device`].
+/// [`sprite_advance_frame`] keeps it synced to
+/// [`victory_core::pad::prompt_device`] (the F1 menu's picker, else the active
+/// device).
 extern "system" fn create_character_instance_hook(
     this: *mut c_void,
     movie_impl: *mut c_void,
@@ -894,7 +896,7 @@ extern "system" fn create_character_instance_hook(
                     let depth = unsafe { *(addr.wrapping_add(0x2c) as *const i32) };
                     let cur =
                         unsafe { *(addr.wrapping_add(SPRITE_CURRENT_FRAME_OFFSET) as *const u32) };
-                    let want = victory_core::pad::active_device() as u32;
+                    let want = victory_core::pad::prompt_device() as u32;
                     tracing::info!(
                         kind,
                         flags = format_args!("{flags:#06x}"),
@@ -943,7 +945,7 @@ extern "system" fn sprite_execute_frame0(sprite: *mut c_void) {
     if !unsafe { is_our_icon_sprite(sprite, title) } {
         return;
     }
-    let want = victory_core::pad::active_device() as u32;
+    let want = victory_core::pad::prompt_device() as u32;
     // SAFETY: `sprite` is live on its owning `MovieImpl`'s thread.
     let movie_impl = unsafe { sprite_movie_impl(sprite) };
     let synced = unsafe { sync_icon_sprite(sprite, want, title) };
@@ -1004,10 +1006,11 @@ extern "system" fn sprite_dtor_hook(sprite: *mut c_void, flags: i32) -> *mut c_v
 
 /// `GFx::Sprite::AdvanceFrame` vtable hook for `Style::Auto`: keeps every live
 /// 3-frame button icon sprite locked to the frame matching
-/// [`victory_core::pad::active_device`] (`0 = Xbox`, `1 = PlayStation`,
+/// [`victory_core::pad::prompt_device`] (`0 = Xbox`, `1 = PlayStation`,
 /// `2 = KeyboardMouse`), switching instantaneously mid-game whenever the user
 /// touches a different device — including sprites stopped by ActionScript or
-/// embedded inside `<IMG SRC>` text fields.
+/// embedded inside `<IMG SRC>` text fields. The F1 menu's Button Prompts picker
+/// pins one frame instead (gamingwithhomie/larp#3548).
 extern "system" fn sprite_advance_frame(sprite: *mut c_void, next_frame: u8, frame_pos: f32) {
     let Some(title) = TITLE.get() else {
         return;
@@ -1016,7 +1019,7 @@ extern "system" fn sprite_advance_frame(sprite: *mut c_void, next_frame: u8, fra
         return;
     };
     if !sprite.is_null() {
-        let dev = victory_core::pad::active_device() as u8;
+        let dev = victory_core::pad::prompt_device() as u8;
         let want = u32::from(dev);
         if LAST_SEEN_DEVICE.load(Ordering::Relaxed) != dev {
             LAST_SEEN_DEVICE.store(dev, Ordering::Relaxed);

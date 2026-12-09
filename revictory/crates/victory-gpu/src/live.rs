@@ -560,6 +560,9 @@ impl HudCorner {
 const HUD_UNINIT: u8 = u8::MAX;
 static HUD_STYLE_STATE: AtomicU8 = AtomicU8::new(HUD_UNINIT);
 static HUD_CORNER_STATE: AtomicU8 = AtomicU8::new(HUD_UNINIT);
+/// What each started with, for the menu's "put this page back" (F1 > Reset page).
+static HUD_STYLE_START: AtomicU8 = AtomicU8::new(HUD_UNINIT);
+static HUD_CORNER_START: AtomicU8 = AtomicU8::new(HUD_UNINIT);
 
 pub(crate) fn hud_style() -> HudStyle {
     let cur = HUD_STYLE_STATE.load(Relaxed);
@@ -571,8 +574,15 @@ pub(crate) fn hud_style() -> HudStyle {
         .and_then(|v| HudStyle::from_key(&v))
         .or_else(|| crate::overlay::saved("hud_style").and_then(|v| HudStyle::from_key(&v)))
         .unwrap_or(HudStyle::Frameless);
+    let _ = HUD_STYLE_START.compare_exchange(HUD_UNINIT, init as u8, Relaxed, Relaxed);
     let _ = HUD_STYLE_STATE.compare_exchange(HUD_UNINIT, init as u8, Relaxed, Relaxed);
     HudStyle::from_u8(HUD_STYLE_STATE.load(Relaxed))
+}
+
+/// The F3 HUD layout the run started with (`VICTORY_HUD_STYLE` or saved `hud_style`).
+pub(crate) fn hud_style_start() -> HudStyle {
+    hud_style();
+    HudStyle::from_u8(HUD_STYLE_START.load(Relaxed))
 }
 
 pub(crate) fn set_hud_style(style: HudStyle) {
@@ -593,8 +603,15 @@ pub(crate) fn hud_corner() -> HudCorner {
         .and_then(|v| HudCorner::from_key(&v))
         .or_else(|| crate::overlay::saved("hud_corner").and_then(|v| HudCorner::from_key(&v)))
         .unwrap_or(HudCorner::TopLeft);
+    let _ = HUD_CORNER_START.compare_exchange(HUD_UNINIT, init as u8, Relaxed, Relaxed);
     let _ = HUD_CORNER_STATE.compare_exchange(HUD_UNINIT, init as u8, Relaxed, Relaxed);
     HudCorner::from_u8(HUD_CORNER_STATE.load(Relaxed))
+}
+
+/// The F3 HUD corner the run started with (`VICTORY_HUD_CORNER` or saved `hud_corner`).
+pub(crate) fn hud_corner_start() -> HudCorner {
+    hud_corner();
+    HudCorner::from_u8(HUD_CORNER_START.load(Relaxed))
 }
 
 pub(crate) fn set_hud_corner(corner: HudCorner) {
@@ -636,6 +653,21 @@ pub(crate) static FRAMEGEN: LiveBool = LiveBool::new("VICTORY_FSR_FRAMEGEN", cra
 /// the configuration is given at every present. Not saved.
 pub(crate) static FRAMEGEN_ASYNC: LiveBool =
     LiveBool::new("VICTORY_FSR_FRAMEGEN_ASYNC", || std::env::var_os("VICTORY_FSR_FRAMEGEN_ASYNC").is_none_or(|v| v != "0"));
+
+/// AMD Radeon Anti-Lag 2 (`crate::antilag`): `VICTORY_ANTILAG2` if set
+/// (`1` on, `0` off); else what the menu saved last; off by default. Live:
+/// the driver hears a change at the next game tick. Saved when changed in
+/// the menu.
+pub(crate) static ANTILAG2: LiveBool = LiveBool::new("VICTORY_ANTILAG2", || {
+    match std::env::var("VICTORY_ANTILAG2") {
+        Ok(v) if !v.trim().is_empty() => v.trim() != "0",
+        _ => crate::overlay::saved("antilag2").is_some_and(|v| v.trim() == "1"),
+    }
+});
+
+fn antilag2_changed() {
+    crate::overlay::save("antilag2", if ANTILAG2.get() { "1" } else { "0" });
+}
 
 fn framegen_changed() {
     crate::overlay::save("fsr_framegen", if FRAMEGEN.get() { "1" } else { "0" });
@@ -746,6 +778,8 @@ impl MenuLayout {
 }
 
 static MENU_LAYOUT_STATE: AtomicU8 = AtomicU8::new(HUD_UNINIT);
+/// What the layout started with, for the menu's "put this page back" (F1 > Reset page).
+static MENU_LAYOUT_START: AtomicU8 = AtomicU8::new(HUD_UNINIT);
 
 pub(crate) fn menu_layout() -> MenuLayout {
     let cur = MENU_LAYOUT_STATE.load(Relaxed);
@@ -757,8 +791,15 @@ pub(crate) fn menu_layout() -> MenuLayout {
         .and_then(|v| MenuLayout::from_key(&v))
         .or_else(|| crate::overlay::saved("menu_layout").and_then(|v| MenuLayout::from_key(&v)))
         .unwrap_or(MenuLayout::Left);
+    let _ = MENU_LAYOUT_START.compare_exchange(HUD_UNINIT, init as u8, Relaxed, Relaxed);
     let _ = MENU_LAYOUT_STATE.compare_exchange(HUD_UNINIT, init as u8, Relaxed, Relaxed);
     MenuLayout::from_u8(MENU_LAYOUT_STATE.load(Relaxed))
+}
+
+/// The F1 menu layout the run started with (`VICTORY_MENU_LAYOUT` or saved `menu_layout`).
+pub(crate) fn menu_layout_start() -> MenuLayout {
+    menu_layout();
+    MenuLayout::from_u8(MENU_LAYOUT_START.load(Relaxed))
 }
 
 pub(crate) fn set_menu_layout(layout: MenuLayout) {
@@ -898,6 +939,30 @@ fn exposure_at_start() -> f32 {
 
 fn exposure_changed() {
     crate::overlay::save("exposure", &format!("{:.2}", EXPOSURE.get()));
+}
+
+/// HDR10 paper white in nits (`VICTORY_HDR_PAPER_WHITE` if set; else what the
+/// menu saved last; else [`crate::hdr::DEFAULT_PAPER_WHITE`]): where SDR
+/// white goes on an HDR10 output, read each frame by the overlay, the
+/// Series S interface plane and the SDR tone mapping of an HDR picture.
+pub(crate) static HDR_PAPER_WHITE: LiveF32 = LiveF32::new("VICTORY_HDR_PAPER_WHITE", hdr_paper_white_at_start);
+
+#[cfg(windows)]
+fn hdr_paper_white_at_start() -> f32 {
+    std::env::var("VICTORY_HDR_PAPER_WHITE")
+        .ok()
+        .and_then(|v| crate::hdr::parse_paper_white(&v))
+        .or_else(|| crate::overlay::saved("hdr_paper_white").and_then(|v| crate::hdr::parse_paper_white(&v)))
+        .unwrap_or(crate::hdr::DEFAULT_PAPER_WHITE)
+}
+
+#[cfg(not(windows))]
+fn hdr_paper_white_at_start() -> f32 {
+    203.0
+}
+
+fn hdr_paper_white_changed() {
+    crate::overlay::save("hdr_paper_white", &format!("{:.0}", HDR_PAPER_WHITE.get()));
 }
 
 /// What kind of value an entry has.
@@ -1268,6 +1333,13 @@ pub(crate) fn entries() -> &'static [Entry] {
             apply: Some(dev_mode_changed),
         },
         Entry {
+            group: "Latency",
+            label: "AMD Anti-Lag 2",
+            description: "AMD Radeon only: the driver starts each game tick as late as it can, so the input it reads is fresher when the frame is shown (lower input latency when the card is the limit). Live from the next game tick; works with FSR frame generation (VICTORY_ANTILAG2_FG=0 pauses it there instead). Remembered for the next runs.",
+            kind: Kind::Bool(&ANTILAG2),
+            apply: Some(antilag2_changed),
+        },
+        Entry {
             group: "Frame generation",
             label: "Frame generation",
             description: "AMD FSR or NVIDIA DLSS frame generation: generated frames between each two of the game's, from the PC upscaler's depth and motion vectors. Live once the run started with it (FFX or Streamline swap chain); otherwise from the next start. The game's HUD is kept out of interpolation (VICTORY_FRAMEGEN_HUDLESS). Remembered for the next runs.",
@@ -1308,6 +1380,13 @@ pub(crate) fn entries() -> &'static [Entry] {
             description: "Live brightness offset of the finished picture, -2.0 to +2.0 EV (0 = off). Applied on the next frame, to SDR and to HDR10 output alike, and remembered for future runs.",
             kind: number(&EXPOSURE, -2.0, 2.0, 2, "EV"),
             apply: Some(exposure_changed),
+        },
+        Entry {
+            group: "HDR",
+            label: "HDR UI brightness",
+            description: "Paper white in nits: how bright white is for this overlay, the Series S interface plane, and an HDR picture tone-mapped for an SDR monitor (80 to 500; 203 is BT.2408's reference). The game's own HUD brightness is in its HDR settings. Applied on the next frame and remembered.",
+            kind: number(&HDR_PAPER_WHITE, 80.0, 500.0, 0, "nits"),
+            apply: Some(hdr_paper_white_changed),
         },
     ];
     ENTRIES

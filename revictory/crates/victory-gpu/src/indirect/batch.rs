@@ -731,7 +731,7 @@ pub(super) fn record_rec(
         s.SetComputeRootShaderResourceView(n, jobs);
         s.SetComputeRootUnorderedAccessView(n + 1, dst.GetGPUVirtualAddress());
         s.SetComputeRootUnorderedAccessView(n + 2, budget);
-        rec.Dispatch(shape.groups(), 1, 1);
+        rec.list_for_compute().Dispatch(shape.groups(), 1, 1);
         // Nothing else the pass writes is read before the next full wait
         // (the budget, by the next pass): only the records have to be there.
         if use_enhanced {

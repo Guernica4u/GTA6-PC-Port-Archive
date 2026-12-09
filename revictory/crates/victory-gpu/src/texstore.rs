@@ -22,6 +22,15 @@
 //! What it assumes: two textures of one shape whose smaller levels hold the
 //! same bytes (at least `MIN_PREFIX` of them) have the same larger levels.
 //! A texture shown wrong would be one of two such. Files are never trimmed.
+//!
+//! **The cap** (`VICTORY_KEPT_MIPS_MB`, [`KEPT_CAP_MB`] by default): the most
+//! bytes of kept levels the store holds in memory. Over it, the least recently
+//! used go first ([`Kept::trim`]); one still handed out (a host copy being
+//! made whole from it, [`find`]) is never let go, so a burst of recordings can
+//! leave the store over the cap until the next insertion. `0` or `off`: no
+//! cap, and [`KEPT`] bounds the memory as before. The folder and its index are
+//! not trimmed: an evicted blob is read from the folder when it is next asked
+//! for.
 
 use std::collections::HashMap;
 use std::io::Write as _;
@@ -31,9 +40,15 @@ use std::sync::{Arc, Mutex, OnceLock, mpsc};
 
 /// Least bytes of the smaller levels a key is made of.
 pub(crate) const MIN_PREFIX: u64 = 32 << 10;
-/// Bytes of levels kept in memory at most (the rest is read from the folder
-/// when asked).
+/// Bytes of levels kept in memory at most when the cap is off (`0`/`off`), as
+/// before the cap (the rest is read from the folder when asked).
 const KEPT: u64 = 4 << 30;
+/// The most bytes of kept levels the store holds in memory by default
+/// ([`kept_cap`]). Uncapped, the store filled up to [`KEPT`] (4 GiB) and
+/// nothing that entered memory left it for the run; a cap keeps the long
+/// session's memory flat at the price of reading larger levels again when an
+/// area is revisited.
+const KEPT_CAP_MB: u64 = 256;
 
 /// A texture's shape: width, height, format, levels.
 pub(crate) type Shape = [u32; 4];
@@ -56,12 +71,145 @@ struct Entry {
 struct Store {
     folder: PathBuf,
     index: Mutex<HashMap<Key, Entry>>,
-    kept: Mutex<HashMap<u128, Arc<Vec<u8>>>>,
-    kept_bytes: AtomicU64,
+    kept: Mutex<Kept>,
     jobs: Mutex<mpsc::Sender<Job>>,
     /// Contents given to it this run (digests of whole textures).
     seen: Mutex<std::collections::HashSet<u128>>,
 }
+
+/// Levels kept in memory, by the digest of the whole texture they came from,
+/// and how they are ordered for the cap ([`Kept::trim`]).
+#[derive(Default)]
+struct Kept {
+    entries: HashMap<u128, KeptMip>,
+    bytes: u64,
+    /// Counts uses: the least recently used go first when over the cap.
+    tick: u64,
+}
+
+struct KeptMip {
+    data: Arc<Vec<u8>>,
+    /// The [`Kept::tick`] of its last use (or insertion).
+    last: u64,
+}
+
+impl Kept {
+    /// The levels of `blob`, its use noted (it is then the last to go when
+    /// the store is over its cap).
+    fn get(&mut self, blob: u128) -> Option<Arc<Vec<u8>>> {
+        self.tick += 1;
+        let last = self.tick;
+        let mip = self.entries.get_mut(&blob)?;
+        mip.last = last;
+        Some(mip.data.clone())
+    }
+
+    /// Keeps `data` for `blob`: never one bigger than `cap` (it is read from
+    /// the folder instead), and the least recently used let go after it.
+    fn insert(&mut self, blob: u128, data: Arc<Vec<u8>>, cap: Option<u64>) {
+        let len = data.len() as u64;
+        match cap {
+            // As before the cap: nothing that entered memory left it, and
+            // once at [`KEPT`] the folder is read instead.
+            None => {
+                if self.bytes.saturating_add(len) > KEPT {
+                    return;
+                }
+            }
+            Some(cap) if len > cap => return,
+            Some(_) => {}
+        }
+        self.tick += 1;
+        let mip = KeptMip { data, last: self.tick };
+        if let Some(old) = self.entries.insert(blob, mip) {
+            self.bytes = self.bytes.saturating_sub(old.data.len() as u64);
+        }
+        self.bytes += len;
+        self.trim(cap);
+    }
+
+    /// Lets the least recently used go until the bytes come to `cap` or less
+    /// (`None`: no cap, nothing goes): never one another thread still holds
+    /// (a host copy being made whole from it), which may leave the store over
+    /// the cap until the next insertion.
+    fn trim(&mut self, cap: Option<u64>) {
+        let Some(cap) = cap else { return };
+        if self.bytes <= cap {
+            return;
+        }
+        let entries: Vec<(u128, u64, u64, bool)> = self
+            .entries
+            .iter()
+            .map(|(&blob, mip)| (blob, mip.data.len() as u64, mip.last, Arc::strong_count(&mip.data) > 1))
+            .collect();
+        for blob in under_cap(&entries, cap) {
+            let Some(mip) = self.entries.remove(&blob) else {
+                continue;
+            };
+            self.bytes = self.bytes.saturating_sub(mip.data.len() as u64);
+            EVICTED[0].fetch_add(1, Relaxed);
+            EVICTED[1].fetch_add(mip.data.len() as u64, Relaxed);
+        }
+    }
+}
+
+/// Of `entries` (blob, bytes, last use, whether still handed out), those to
+/// let go of for the kept bytes to come to `cap` or less: the least recently
+/// used first, none still handed out ([`Kept::trim`]).
+fn under_cap(entries: &[(u128, u64, u64, bool)], cap: u64) -> Vec<u128> {
+    let total: u64 = entries.iter().map(|e| e.1).sum();
+    if total <= cap {
+        return Vec::new();
+    }
+    let mut order: Vec<usize> = (0..entries.len()).filter(|&i| !entries[i].3).collect();
+    order.sort_unstable_by_key(|&i| (entries[i].2, entries[i].0));
+    let mut left = total;
+    let mut go = Vec::new();
+    for i in order {
+        if left <= cap {
+            break;
+        }
+        left -= entries[i].1;
+        go.push(entries[i].0);
+    }
+    go
+}
+
+/// `VICTORY_KEPT_MIPS_MB`: the most bytes of kept levels the store holds in
+/// memory, in MiB; unset (or not a number), [`KEPT_CAP_MB`]; `0` or `off`, no
+/// cap ([`KEPT`] bounds it).
+fn kept_cap() -> Option<u64> {
+    static CAP: OnceLock<Option<u64>> = OnceLock::new();
+    *CAP.get_or_init(|| {
+        let cap = parse_kept_cap(std::env::var("VICTORY_KEPT_MIPS_MB").ok().as_deref());
+        match cap {
+            Some(bytes) => tracing::info!(
+                mb = bytes >> 20,
+                "kept mip levels: no more than this held in memory (VICTORY_KEPT_MIPS_MB)"
+            ),
+            None => tracing::info!("kept mip levels: no cap on what is held in memory (VICTORY_KEPT_MIPS_MB=0)"),
+        }
+        cap
+    })
+}
+
+fn parse_kept_cap(value: Option<&str>) -> Option<u64> {
+    let value = value.map(str::trim).unwrap_or("");
+    if value.is_empty() {
+        return Some(KEPT_CAP_MB << 20);
+    }
+    if value == "0" || value.eq_ignore_ascii_case("off") {
+        return None;
+    }
+    match value.parse::<u64>() {
+        Ok(mb) => Some(mb.min(1 << 20) << 20),
+        Err(_) => Some(KEPT_CAP_MB << 20),
+    }
+}
+
+/// Since the start: kept mips let go of for the cap, and their bytes.
+static EVICTED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
 
 /// Since the start: entries found at startup, textures kept, keys asked,
 /// found, blobs read from the folder, bytes written.
@@ -139,8 +287,7 @@ fn store() -> Option<&'static Store> {
             Some(Store {
                 folder,
                 index: Mutex::new(index),
-                kept: Mutex::new(HashMap::new()),
-                kept_bytes: AtomicU64::new(0),
+                kept: Mutex::new(Kept::default()),
                 jobs: Mutex::new(send),
                 seen: Mutex::new(std::collections::HashSet::new()),
             })
@@ -225,10 +372,7 @@ fn kept(store: &Store, job: Job) -> Option<(u128, Arc<Vec<u8>>, Vec<(Key, Entry)
             index.insert(*k, *e);
         }
     }
-    if store.kept_bytes.load(Relaxed) + bytes.len() as u64 <= KEPT {
-        store.kept_bytes.fetch_add(bytes.len() as u64, Relaxed);
-        store.kept.lock().unwrap_or_else(|e| e.into_inner()).insert(blob, bytes.clone());
-    }
+    store.kept.lock().unwrap_or_else(|e| e.into_inner()).insert(blob, bytes.clone(), kept_cap());
     STATS[1].fetch_add(1, Relaxed);
     Some((blob, bytes, entries))
 }
@@ -244,16 +388,13 @@ pub(crate) fn find(shape: Shape, level: u32, smaller: &[u8]) -> Option<Arc<Vec<u
     if entry.levels != level {
         return None;
     }
-    let kept = store.kept.lock().unwrap_or_else(|e| e.into_inner()).get(&entry.blob).cloned();
+    let kept = store.kept.lock().unwrap_or_else(|e| e.into_inner()).get(entry.blob);
     let bytes = match kept {
         Some(bytes) => bytes,
         None => {
             let bytes = Arc::new(std::fs::read(store.folder.join(format!("{:032x}.lv", entry.blob))).ok()?);
             STATS[4].fetch_add(1, Relaxed);
-            if store.kept_bytes.load(Relaxed) + bytes.len() as u64 <= KEPT {
-                store.kept_bytes.fetch_add(bytes.len() as u64, Relaxed);
-                store.kept.lock().unwrap_or_else(|e| e.into_inner()).insert(entry.blob, bytes.clone());
-            }
+            store.kept.lock().unwrap_or_else(|e| e.into_inner()).insert(entry.blob, bytes.clone(), kept_cap());
             bytes
         }
     };
@@ -265,12 +406,23 @@ pub(crate) fn find(shape: Shape, level: u32, smaller: &[u8]) -> Option<Arc<Vec<u
 pub(crate) fn line() -> Option<String> {
     let store = store()?;
     let [at_start, kept, asked, found, read, written] = [0, 1, 2, 3, 4, 5].map(|i| STATS[i].load(Relaxed));
+    let (held, held_count) = {
+        let kept = store.kept.lock().unwrap_or_else(|e| e.into_inner());
+        (kept.bytes, kept.entries.len())
+    };
+    let cap = match kept_cap() {
+        Some(bytes) => format!("{} MB", bytes >> 20),
+        None => "off".to_owned(),
+    };
+    let [evicted, evicted_bytes] = [0, 1].map(|i| EVICTED[i].load(Relaxed));
     Some(format!(
         "texture store (VICTORY_TEXTURE_STORE), since the start: {at_start} keys from earlier runs, {kept} textures kept \
-         ({} MB written, {} MB held in memory), {asked} first views from a smaller level asked, {found} found ({read} read \
-         from the folder), {} host copies made whole from it",
+         ({} MB written, {} MB of them held in memory of {held_count}, VICTORY_KEPT_MIPS_MB={cap}: {evicted} mips let go \
+         for the cap {} MB), {asked} first views from a smaller level asked, {found} found ({read} read from the folder), \
+         {} host copies made whole from it",
         written >> 20,
-        store.kept_bytes.load(Relaxed) >> 20,
+        held >> 20,
+        evicted_bytes >> 20,
         PREFILLED.load(Relaxed)
     ))
 }
@@ -290,5 +442,136 @@ mod tests {
         assert_eq!(k, key);
         assert_eq!((e.blob, e.levels), (entry.blob, entry.levels));
         assert!(parse_line("1 2 3").is_none());
+    }
+
+    /// The cap's numbers: unset or unreadable is the default, `0` or `off` is
+    /// no cap, a number is MiB.
+    #[test]
+    fn the_cap_defaults_to_256_mb_and_0_or_off_are_none() {
+        let default = Some(KEPT_CAP_MB << 20);
+        assert_eq!(parse_kept_cap(None), default);
+        assert_eq!(parse_kept_cap(Some("")), default);
+        assert_eq!(parse_kept_cap(Some("  ")), default);
+        assert_eq!(parse_kept_cap(Some("lots")), default);
+        assert_eq!(parse_kept_cap(Some("-1")), default);
+        assert_eq!(parse_kept_cap(Some("0")), None);
+        assert_eq!(parse_kept_cap(Some("off")), None);
+        assert_eq!(parse_kept_cap(Some(" OFF ")), None);
+        assert_eq!(parse_kept_cap(Some(" 512 ")), Some(512 << 20));
+        // Never overflows.
+        assert_eq!(parse_kept_cap(Some("18446744073709551615")), Some(1 << 40));
+    }
+
+    /// Over the cap the least recently used go first, and none still handed
+    /// out (`under_cap`'s fourth field): the store may stay over the cap.
+    #[test]
+    fn the_least_recently_used_go_first_until_under_the_cap() {
+        let entries = [(1, 100, 1, false), (2, 100, 2, false), (3, 100, 3, false)];
+        assert!(under_cap(&entries, 300).is_empty());
+        assert_eq!(under_cap(&entries, 250), vec![1]);
+        assert_eq!(under_cap(&entries, 150), vec![1, 2]);
+        assert_eq!(under_cap(&entries, 0), vec![1, 2, 3]);
+        // (Order comes from the last use, not from the list's order.)
+        let entries = [(3, 100, 1, false), (2, 100, 2, false), (1, 100, 3, false)];
+        assert_eq!(under_cap(&entries, 250), vec![3]);
+    }
+
+    #[test]
+    fn a_blob_still_handed_out_is_never_evicted() {
+        // The oldest is in use: the next ones go first.
+        let entries = [(1, 100, 1, true), (2, 100, 2, false), (3, 100, 3, false)];
+        assert_eq!(under_cap(&entries, 250), vec![2]);
+        assert_eq!(under_cap(&entries, 100), vec![2, 3]);
+        // All in use: nothing goes, whatever the cap.
+        let entries = [(1, 100, 1, true), (2, 100, 2, true)];
+        assert!(under_cap(&entries, 0).is_empty());
+    }
+
+    fn blob(bytes: usize) -> Arc<Vec<u8>> {
+        Arc::new(vec![0u8; bytes])
+    }
+
+    /// An insertion over the cap lets the least recently used go, and a use
+    /// makes a blob the last to go.
+    #[test]
+    fn an_insertion_over_the_cap_lets_the_least_recently_used_go() {
+        let mut kept = Kept::default();
+        let cap = Some(2_500);
+        kept.insert(1, blob(1_000), cap);
+        kept.insert(2, blob(1_000), cap);
+        kept.insert(3, blob(1_000), cap);
+        // 3,000 bytes over the 2,500 cap: 1 was the least recently used.
+        assert_eq!(kept.entries.len(), 2);
+        assert!(!kept.entries.contains_key(&1));
+        assert_eq!(kept.bytes, 2_000);
+        // Used, 2 is now the last to go: 3 goes for the next insertion.
+        assert_eq!(kept.get(2).map(|b| b.len()), Some(1_000));
+        kept.insert(4, blob(1_000), cap);
+        assert!(!kept.entries.contains_key(&3));
+        assert!(kept.entries.contains_key(&2));
+        assert!(kept.entries.contains_key(&4));
+        assert_eq!(kept.bytes, 2_000);
+    }
+
+    /// A blob bigger than the cap is not held in memory at all (the folder
+    /// still has it).
+    #[test]
+    fn a_blob_bigger_than_the_cap_is_not_kept_in_memory() {
+        let mut kept = Kept::default();
+        kept.insert(1, blob(1_000), Some(500));
+        assert!(kept.entries.is_empty());
+        assert_eq!(kept.bytes, 0);
+    }
+
+    /// A blob another thread holds (a host copy being made whole from it, as
+    /// `find` hands it out) is not evicted, though it is the oldest.
+    #[test]
+    fn a_blob_another_thread_holds_is_not_evicted() {
+        let mut kept = Kept::default();
+        let cap = Some(2_000);
+        kept.insert(1, blob(1_000), cap);
+        let held = kept.entries.get(&1).map(|m| m.data.clone()).expect("kept");
+        kept.insert(2, blob(1_000), cap);
+        kept.insert(3, blob(1_000), cap);
+        // Over the cap and 1 is in use: 2, the next oldest, went instead.
+        assert!(kept.entries.contains_key(&1));
+        assert!(!kept.entries.contains_key(&2));
+        assert_eq!(kept.bytes, 2_000);
+        drop(held);
+        // Held copies sorted from oldest to newest: the unheld one goes, the
+        // held ones stay though the store is left over the cap.
+        let mut kept = Kept::default();
+        kept.insert(1, blob(1_000), None);
+        kept.insert(2, blob(1_000), None);
+        let held: Vec<Arc<Vec<u8>>> = [1u128, 2]
+            .iter()
+            .map(|&blob| kept.entries.get(&blob).map(|m| m.data.clone()).expect("kept"))
+            .collect();
+        kept.insert(3, blob(1_000), None);
+        kept.trim(Some(1_000));
+        assert_eq!(kept.entries.len(), 2);
+        assert!(kept.entries.contains_key(&1) && kept.entries.contains_key(&2));
+        assert!(!kept.entries.contains_key(&3));
+        assert_eq!(kept.bytes, 2_000, "over the cap, as the rest is in use");
+        assert_eq!(held.iter().map(|b| b.len()).sum::<usize>(), 2_000);
+    }
+
+    /// `0`/`off` (`None` from the parser) keeps everything in memory, as
+    /// before the cap.
+    #[test]
+    fn without_a_cap_nothing_is_evicted() {
+        for off in ["0", "off"] {
+            let cap = parse_kept_cap(Some(off));
+            assert_eq!(cap, None);
+            let mut kept = Kept::default();
+            kept.insert(1, blob(1_000), cap);
+            kept.insert(2, blob(1_000), cap);
+            kept.insert(3, blob(1_000), cap);
+            kept.trim(cap);
+            assert_eq!((kept.entries.len(), kept.bytes), (3, 3_000));
+            // Encoding the same blob again counts once.
+            kept.insert(1, blob(1_000), cap);
+            assert_eq!((kept.entries.len(), kept.bytes), (3, 3_000));
+        }
     }
 }

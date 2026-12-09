@@ -252,7 +252,7 @@ fn json_object_string(obj: &str, name: &str) -> Option<String> {
                 let start = i;
                 let (val, adv) = read_json_string(&obj[i + 1..])?;
                 i += 1 + adv;
-                if depth == 1 && &obj[start..start + 1 + adv] == key {
+                if depth == 1 && obj[start..start + 1 + adv] == key {
                     let rest = obj[i..].trim_start();
                     if let Some(after_colon) = rest.strip_prefix(':') {
                         let vstart = after_colon.trim_start();
@@ -289,7 +289,7 @@ fn json_object_u64(obj: &str, name: &str) -> Option<u64> {
                 let start = i;
                 let (_, adv) = read_json_string(&obj[i + 1..])?;
                 i += 1 + adv;
-                if depth == 1 && &obj[start..start + 1 + adv] == key {
+                if depth == 1 && obj[start..start + 1 + adv] == key {
                     let rest = obj[i..].trim_start();
                     if let Some(after_colon) = rest.strip_prefix(':') {
                         let digits: String = after_colon
@@ -1021,3 +1021,4 @@ mod tests {
         assert!(is_update_available(&inst_v2, &rel_v10));
     }
 }
+

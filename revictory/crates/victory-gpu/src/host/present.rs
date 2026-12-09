@@ -1,4 +1,4 @@
-﻿//! Swap-chain presentation, frame pacing meter, and display status.
+//! Swap-chain presentation, frame pacing meter, and display status.
 
 use super::*;
 
@@ -17,6 +17,10 @@ pub(super) const BUFFERS: u32 = 3;
 /// Microseconds spent inside `IDXGISwapChain::Present` since the last meter
 /// tick (for diagnosing DWM / FFX / driver present stalls in release logs).
 static PRESENT_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(super) fn record_present_us(us: u64) {
+    PRESENT_US.fetch_add(us, Ordering::Relaxed);
+}
 
 /// Appends a compact per-reason breakdown ` (reason=N, ...)` for non-zero
 /// buckets so the 5-second status line stays parse-compatible with the leading
@@ -82,6 +86,9 @@ pub(super) struct Presenter {
     /// The swap chain is NVIDIA Streamline's DLSS-G proxy swap chain
     /// (`VICTORY_DLSS_FRAMEGEN`, [`crate::dlss`]).
     pub(super) dlss_fg: Option<crate::dlss::DlssSwap>,
+    /// HDR10 (`VICTORY_HDR10`): the swap chain's colour space and the
+    /// monitor it is on ([`crate::hdr::Output`]).
+    pub(super) hdr: crate::hdr::Output,
 }
 
 /// Where the picture (`image`, its size) goes in a window whose client area
@@ -191,13 +198,27 @@ impl Meter {
         }
     }
 
-    /// Whether the next frame counted makes the frame-rate line.
-    pub(super) fn line_due(&self) -> bool {
-        self.since.elapsed() >= std::time::Duration::from_secs(1)
+    /// Whether a frame completed at `now` makes the frame-rate line (must use
+    /// the same `now` passed to [`Meter::record_present_at`] so `panel.frame`
+    /// and `Meter::frame_at` roll over on the exact same frame).
+    pub(super) fn line_due_at(&self, now: std::time::Instant) -> bool {
+        now.saturating_duration_since(self.since) >= std::time::Duration::from_secs(1)
     }
 
     /// Record a frame once the swap chain has accepted it.
+    #[cfg(test)]
     pub(super) fn record_present(&mut self, hwnd: HWND, status: windows::core::HRESULT) -> bool {
+        self.record_present_at(hwnd, status, std::time::Instant::now())
+    }
+
+    /// Record a frame accepted at `now` (used by [`present_stage`] so pacing
+    /// timestamps reflect actual `Present` completion on `victory-send`).
+    pub(super) fn record_present_at(
+        &mut self,
+        hwnd: HWND,
+        status: windows::core::HRESULT,
+        now: std::time::Instant,
+    ) -> bool {
         use windows::Win32::Foundation::S_OK;
         if status != S_OK && status != self.last_present {
             tracing::warn!(?status, "swap chain did not present the frame");
@@ -206,17 +227,22 @@ impl Meter {
         if status != S_OK {
             return false;
         }
-        self.frame(hwnd);
+        self.frame_at(hwnd, now);
         true
     }
 
     /// Counts a presented frame.
+    #[allow(dead_code)]
     pub(super) fn frame(&mut self, hwnd: HWND) {
+        self.frame_at(hwnd, std::time::Instant::now());
+    }
+
+    /// Counts a presented frame completed at `now`.
+    pub(super) fn frame_at(&mut self, hwnd: HWND, now: std::time::Instant) {
         #[cfg(feature = "diagnostics")]
         tracing::debug!(target: "victory_gpu::frame", token = crate::frame::current(), "present");
         #[cfg(feature = "diagnostics")]
         crate::copystat::presented();
-        let now = std::time::Instant::now();
         let dt_ms = now.saturating_duration_since(self.last_frame).as_secs_f32() * 1000.0;
         self.last_frame = now;
         if victory_core::logging::stats_enabled() {
@@ -371,6 +397,7 @@ impl Meter {
             card_clock_line(frames, ms);
             upq::line(frames);
             rec::line(frames);
+            skip_empty_line(frames);
             joints::line(frames);
             crate::queues::line(frames);
             crate::finals::line(frames);
@@ -706,6 +733,46 @@ fn apply_window_icon(hwnd: HWND) {
     }
 }
 
+fn finish_present(
+    p: &mut Presenter,
+    status: windows::core::HRESULT,
+    finished_at: std::time::Instant,
+    generated: bool,
+    dlss_generated: bool,
+) -> bool {
+    if status == windows::Win32::Foundation::S_OK {
+        if let Some(fg) = p.framegen.as_mut() {
+            fg.after_present(&p.swap_chain, generated);
+            p.panel.set_generation(fg.rate());
+        } else if let Some(fg) = p.dlss_fg.as_mut() {
+            fg.after_present(dlss_generated);
+            p.panel.set_generation(fg.rate());
+        }
+        p.panel.frame(p.meter.line_due_at(finished_at), finished_at);
+    }
+    p.meter.record_present_at(p.hwnd, status, finished_at)
+}
+
+/// Whether `IDXGISwapChain3::Present` can be decoupled onto `victory-send`
+/// (`present_stage`): requires presenting ahead and a direct DXGI swap chain.
+/// Both AMD FidelityFX Frame Generation proxy swap chains (`p.framegen`) and
+/// NVIDIA Streamline DLSS-G (`p.dlss_fg`) expect same-thread `Present` around
+/// their `before_present`/`after_present` hooks (calling FFX proxy `Present`
+/// from `victory-send` stalls ~37 ms/frame).
+const fn can_defer_present(presenting_ahead: bool, has_framegen: bool, has_dlss_fg: bool) -> bool {
+    presenting_ahead && !has_framegen && !has_dlss_fg
+}
+
+/// Completes the previous frame's asynchronous `Present` (if any) before this
+/// frame touches `ResizeBuffers`, `GetCurrentBackBufferIndex`, `before_present`,
+/// or `p.panel.draw`.
+fn finish_previous(p: &mut Presenter) {
+    if let Some(done) = present_stage::take_previous() {
+        let _meter = crate::timeline::span("the frame meter");
+        let _ = finish_present(p, done.status, done.finished_at, done.generated, done.dlss_generated);
+    }
+}
+
 impl Host {
     /// Shows `texture`, optionally alpha-compositing a second `overlay` plane
     /// over it (Series S two-plane presentation), and returns them to their states.
@@ -740,15 +807,14 @@ impl Host {
                 crate::compose::view(&over_desc)?,
             ))
         });
-        // HDR10 (`VICTORY_HDR10`): the two-plane composite targets a 10-bit
-        // PQ back buffer, but only when the title's picture is 10-bit too
-        // (one that kept presenting 8-bit stays SDR). Without HDR10 the
-        // format is the 8-bit SDR one as before.
-        let hdr10_wanted = crate::hdr::hdr_requested() && crate::hdr::display_info().is_some();
-        let hdr10_target = hdr10_wanted
-            && matches!(swap_format(desc.Format), Some(f) if f == DXGI_FORMAT_R10G10B10A2_UNORM);
+        // HDR10 (`VICTORY_HDR10`): whether the title's picture is PQ, as it
+        // declared it (or, without that, as it was told HDR mode and is
+        // 10-bit). The two-plane composite targets a 10-bit back buffer for
+        // a PQ picture; without HDR10 the format is the 8-bit SDR one as
+        // before.
+        let picture = swap_format(desc.Format).map_or(crate::hdr::Encoding::Sdr, crate::hdr::picture_encoding);
         let format = if planes.is_some() {
-            if hdr10_target {
+            if picture == crate::hdr::Encoding::Pq {
                 DXGI_FORMAT_R10G10B10A2_UNORM
             } else {
                 DXGI_FORMAT_R8G8B8A8_UNORM
@@ -781,6 +847,7 @@ impl Host {
         }
         let state_u32 = state;
         let p = presenter.as_mut()?;
+        finish_previous(p);
         if want_composer && p.composer.is_none() {
             match crate::compose::Composer::new(self, format) {
                 Ok(c) => p.composer = Some(c),
@@ -860,7 +927,7 @@ impl Host {
                     }
                     // Resizing makes the buffers again: an HDR10 color space
                     // set before must be set again for the new ones.
-                    crate::hdr::apply_swap_chain(&p.swap_chain, format);
+                    p.hdr.buffers_remade();
                     tracing::info!(
                         width = buffer_width,
                         height = buffer_height,
@@ -877,6 +944,14 @@ impl Host {
                     return None;
                 }
             }
+        }
+        // HDR10: the swap chain's colour space for this picture on the
+        // monitor the window is on now. A PQ picture on a monitor that is not
+        // in HDR mode is drawn through the composer, tone-mapped to SDR.
+        let plan = p.hdr.update(&p.swap_chain, p.hwnd, format, picture);
+        if plan.tonemap && allow_adjust && planes.is_none() && adjust.is_none() {
+            adjust = crate::compose::view(&desc);
+            want_composer |= adjust.is_some();
         }
         if want_composer && p.composer.is_none() {
             match crate::compose::Composer::new(self, format) {
@@ -949,6 +1024,7 @@ impl Host {
                         (width, height),
                         (0, 0),
                         crate::compose::Mode::Compose,
+                        plan,
                     ) {
                         copy.close();
                         drop(back);
@@ -1010,6 +1086,7 @@ impl Host {
                         (width, height),
                         at,
                         crate::compose::Mode::Adjust,
+                        plan,
                     ) {
                         copy.close();
                         drop(back);
@@ -1159,14 +1236,24 @@ impl Host {
             let generated = p.framegen.as_mut().is_some_and(|fg| {
                 crate::framegen::presented_picture((width, height), desc.Format);
                 let at = boxed.map(|(_, at)| at);
-                let (x, y) = at.unwrap_or((0, 0));
-                let (w, h) = if boxed.is_some() { (width, height) } else { buffer_size };
                 // Two planes composed (Series S: the title's UI is on a display
                 // plane of its own): the base plane is the picture without the
-                // UI, back in `state` after the composite.
-                let base = (two_plane && composed).then_some((texture, state));
+                // UI, back in `state` after the composite. (Not while an HDR
+                // picture is tone-mapped: the base is still PQ, the buffer SDR.)
+                let base = (two_plane && composed && !plan.tonemap).then_some((texture, state));
                 let hudless = fg.hudless(self, copy, (width, height), at, buffer_size, format, base);
-                fg.before_present(frame, (x, y, w, h), hudless, || settle_now(WHY_SYNC))
+                // The scene's viewport in the composited buffer, the one the
+                // picture is drawn into it at: the generation rectangle is the
+                // same one (`crate::framegen::frame_geometry`).
+                let viewport = at.map(|(x, y)| D3D12_VIEWPORT {
+                    TopLeftX: x as f32,
+                    TopLeftY: y as f32,
+                    Width: width as f32,
+                    Height: height as f32,
+                    MinDepth: 0.0,
+                    MaxDepth: 1.0,
+                });
+                fg.before_present(frame, (width, height), viewport, hudless, || settle_now(WHY_SYNC))
             });
             let dlss_generated = if let Some(dlss_fg) = p.dlss_fg.as_mut() {
                 crate::framegen::presented_picture((width, height), desc.Format);
@@ -1174,7 +1261,7 @@ impl Host {
                 let (x, y) = at.unwrap_or((0, 0));
                 let (w, h) = if boxed.is_some() { (width, height) } else { buffer_size };
                 // (The base plane as the HUD-less picture, as for FidelityFX above.)
-                let base = (two_plane && composed).then_some((texture, state));
+                let base = (two_plane && composed && !plan.tonemap).then_some((texture, state));
                 let hudless = dlss_fg.hudless_buffer(self, copy, (width, height), at, buffer_size, format, base);
                 let ui_tex = if hudless.is_none() && p.panel.showing() {
                     dlss_fg.overlay_texture(&self.device, buffer_size, format)
@@ -1232,13 +1319,39 @@ impl Host {
                 list.ResourceBarrier(&post);
             }
             copy.close();
-            let flown = match slot {
-                Some(i) => {
+            // Decouple `IDXGISwapChain3::Present` onto `victory-send` when
+            // presenting ahead (`slot.is_some()`, no synchronous capture/probe,
+            // and neither AMD FidelityFX Frame Generation proxy nor NVIDIA
+            // Streamline DLSS-G swap chain, both of which expect same-thread
+            // `Present` around their pre/post-present hooks). `victory-send`
+            // executes `Present` inline strictly after `copy` + `Signal` and
+            // strictly before popping any next-frame submissions, avoiding
+            // `send_stage::drain()` and blocking `Present` on `victory-submit`
+            // without allowing next-frame lists to cut ahead of `Present` on
+            // `host.queue`.
+            let deferred_ticket = if can_defer_present(slot.is_some(), p.framegen.is_some(), p.dlss_fg.is_some()) {
+                present_stage::reserve(present_stage::Pending {
+                    swap_chain: p.swap_chain.clone(),
+                    allow_tearing: p.allow_tearing,
+                    generated,
+                    dlss_generated,
+                })
+            } else {
+                None
+            };
+            let async_present = deferred_ticket.is_some();
+            let flown = match (slot, deferred_ticket) {
+                (Some(i), Some(ticket)) => {
+                    let flown = self.execute_own_present(copy, ticket);
+                    p.ahead[i].1 = flown;
+                    flown
+                }
+                (Some(i), None) => {
                     let flown = self.execute_own(copy);
                     p.ahead[i].1 = flown;
                     flown
                 }
-                None => {
+                (None, _) => {
                     self.execute(&[copy]);
                     0
                 }
@@ -1257,30 +1370,19 @@ impl Host {
             crate::capture::complete(frame, capture);
             #[cfg(feature = "diagnostics")]
             crate::replay::record::present(texture, state);
+            if async_present {
+                return Some(false);
+            }
+            // AMD Anti-Lag 2 with FSR frame generation: the frame's rendering
+            // is sent; mark its end and give FFX's swap chain the SDK context,
+            // so it tells the driver which frames it presents are generated.
+            if p.framegen.is_some() {
+                crate::antilag::before_fg_present(&p.swap_chain);
+            }
             let mut showing = crate::timeline::span("the host's Present");
-            let present_began = std::time::Instant::now();
-            let present_flags = if p.allow_tearing {
-                DXGI_PRESENT_ALLOW_TEARING
-            } else {
-                DXGI_PRESENT(0)
-            };
-            let mut status = p.swap_chain.Present(0, present_flags);
-            if p.allow_tearing && status == DXGI_ERROR_INVALID_CALL {
-                status = p.swap_chain.Present(0, DXGI_PRESENT(0));
-            }
-            PRESENT_US.fetch_add(present_began.elapsed().as_micros() as u64, Ordering::Relaxed);
+            let (status, finished_at, _) = present_stage::present_now(&p.swap_chain, p.allow_tearing);
             showing.next("the frame meter");
-            if status == windows::Win32::Foundation::S_OK {
-                if let Some(fg) = p.framegen.as_mut() {
-                    fg.after_present(&p.swap_chain, generated);
-                    p.panel.set_generation(fg.rate());
-                } else if let Some(fg) = p.dlss_fg.as_mut() {
-                    fg.after_present(dlss_generated);
-                    p.panel.set_generation(fg.rate());
-                }
-                p.panel.frame(p.meter.line_due());
-            }
-            let presented = p.meter.record_present(p.hwnd, status);
+            let presented = finish_present(p, status, finished_at, generated, dlss_generated);
             showing.end();
             if !presented { return None; }
             #[cfg(feature = "diagnostics")]
@@ -1308,6 +1410,7 @@ impl Host {
         let Some(p) = presenter.as_mut() else {
             return true;
         };
+        finish_previous(p);
         if let Some(fg) = p.dlss_fg.as_mut() {
             fg.resizing();
         }
@@ -1394,9 +1497,9 @@ impl Host {
                 })
             });
             let (framegen, dlss_fg, swap_chain) = made?;
-            // HDR10 (`VICTORY_HDR10`): the swap chain's color space, SDR left
-            // exactly as Windows made it.
-            crate::hdr::apply_swap_chain(&swap_chain, format);
+            // (HDR10, `VICTORY_HDR10`: the swap chain's color space is set
+            // at each present by `Presenter::hdr`; SDR is left exactly as
+            // Windows made it.)
             let _ = factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
             let copy = self.new_list()?;
             copy.close();
@@ -1417,6 +1520,7 @@ impl Host {
                 clear_view: None,
                 framegen,
                 dlss_fg,
+                hdr: crate::hdr::Output::new(),
             })
         }
     }
@@ -1485,5 +1589,40 @@ mod present_status_tests {
         assert!(meter.record_present(hwnd, S_OK));
         assert_eq!(meter.frames, 2);
         assert_eq!(meter.last_present, S_OK);
+    }
+
+    #[test]
+    fn line_due_at_matches_frame_at_rollover_for_deferred_timestamps() {
+        use std::time::{Duration, Instant};
+        let mut meter = Meter::new();
+        let hwnd = HWND::default();
+        // Simulate `Present` completing 5 ms before the 1 s boundary while
+        // `finish_previous` runs 10 ms after the 1 s boundary.
+        let t0 = Instant::now() - Duration::from_millis(1010);
+        meter.since = t0;
+        meter.last_frame = t0;
+        let finished_before = t0 + Duration::from_millis(995);
+        assert!(
+            !meter.line_due_at(finished_before),
+            "line_due_at must use finished_at, not wall clock now"
+        );
+        assert!(meter.record_present_at(hwnd, S_OK, finished_before));
+        assert_eq!(meter.frames, 1, "frame before 1 s boundary must not roll over");
+
+        let finished_after = t0 + Duration::from_millis(1010);
+        assert!(meter.line_due_at(finished_after));
+        assert!(meter.record_present_at(hwnd, S_OK, finished_after));
+        assert_eq!(meter.frames, 0, "frame at/after 1 s boundary must roll over");
+        assert_eq!(meter.since, finished_after);
+    }
+
+    #[test]
+    fn deferred_present_skips_framegen_proxy_swap_chains() {
+        use super::can_defer_present;
+        assert!(can_defer_present(true, false, false));
+        assert!(!can_defer_present(false, false, false));
+        assert!(!can_defer_present(true, true, false));
+        assert!(!can_defer_present(true, false, true));
+        assert!(!can_defer_present(true, true, true));
     }
 }

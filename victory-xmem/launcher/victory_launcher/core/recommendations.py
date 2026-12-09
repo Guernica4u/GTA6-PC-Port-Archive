@@ -80,8 +80,8 @@ def needs_ui_plane_for_scaling(
     """Return True when the configured output is below 4K and needs `VICTORY_UI_PLANE=3840x2160`.
 
     The engine's built-in split UI plane only auto-activates at 1920x1080 without host FSR
-    on Series X; with FSR enabled, or at 1440p / 936p / 720p, leaving `VICTORY_UI_PLANE`
-    unset leaves menus and HUD oversized unless `3840x2160` is explicitly configured.
+    on Series X. Regular 1440p Series X play also defaults to a 4K plane via run.sh.
+    Other smaller outputs may still require an explicit plane.
     """
     if (ui_plane or "").strip().lower() == "3840x2160":
         return False
@@ -95,6 +95,8 @@ def needs_ui_plane_for_scaling(
         return cons == "series-s" and fsr_on
 
     if out == "3840x2160":
+        return False
+    if out == "2560x1440" and cons in ("", "series-x") and not (ui_plane or "").strip():
         return False
     if "x" not in out:
         return False
@@ -308,7 +310,7 @@ def generate_recommendations(
             "3840x2160",
             (
                 f"Keeps menus and HUD scaled properly below 4K ({target_res}); "
-                "leaving Separate 4K HUD Plane unset does not activate with FSR or at 1440p."
+                "explicitly setting it keeps scaling consistent across launch and benchmark profiles."
             ),
         )
 
