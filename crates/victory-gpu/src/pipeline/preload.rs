@@ -11,25 +11,28 @@
 //!
 //! Once the pipeline queue first runs dry after a scene's worth of pipelines
 //! has been made ([`may_begin`]), one bounded batch ([`batch`]) takes the
-//! pipelines of the early list this run has not created yet, the ones known
-//! slow to make first ([`candidates`]: `slow-pipelines.txt` orders them by how
-//! long their first use took — with a shader replacement pack active its keys
-//! are the replaced ones and the early list's are not, so the key order ranks
-//! them then), finds their shaders and graphics state in the
+//! pipelines of the early list this run has not created yet — the early list
+//! only: the tens of thousands a run creates are its own to make — the ones
+//! known slow to make first ([`candidates`]: `slow-pipelines.txt` orders them
+//! by how long their first use took — with a shader replacement pack active
+//! its keys are the replaced ones and the early list's are not, so the key
+//! order ranks them then), finds their shaders and graphics state in the
 //! `known-pipelines.bin` book (`known::wanted_pipelines`), and starts them on
 //! the pipeline workers at the early priority — never on the title's threads,
-//! and below any draw's ask. A made one is kept for the title's own creation
-//! of the same pipeline to take ([`take`]), so the next scene's first draw
-//! finds it made; on a host that lets an unasked pipeline go once it is
-//! stored in the library (`make::keeps_unasked`), it is let go here too, and
-//! the library makes the next creation quick instead.
+//! and below any draw's ask. A started one is kept for the title's own
+//! creation of the same pipeline to take ([`take`]): made, it is resident;
+//! still being made, that creation's first ask waits for the one make instead
+//! of compiling the same name a second time. The next scene's first draw then
+//! finds it made; on a host that lets an unasked pipeline go once it is stored
+//! in the library, a settled one is dropped and the library makes the next
+//! creation quick instead.
 //!
 //! Bounds: one batch a run, [`DEFAULT_CANDIDATES`] pipelines
 //! (`VICTORY_PRELOAD_N` sets it, up to [`MAX_CANDIDATES`]), one batch in
 //! flight, and [`BATCH_WAIT`] waited for it before the summary — pipelines
-//! still being made then finish on the workers in their own time. The kept
-//! ones (at most a batch) stay resident until the title creates them or the
-//! run ends. Nothing is started for a pipeline the run has already created,
+//! still being made then finish on the workers in their own time and stay
+//! registered for the title's creation. At most a batch's worth are ever
+//! registered. Nothing is started for a pipeline the run has already created,
 //! one whose shaders a switch leaves out, one the driver's compiler crashed on
 //! before, or one whose book row is not this run's key (a shader replacement
 //! pack, an older book).
@@ -98,12 +101,50 @@ const DONE: u8 = 2;
 static STATE: AtomicU8 = AtomicU8::new(IDLE);
 
 /// What the run and the batch know of each other: the title pipelines the run
-/// has created, and the made preloads the title's creation of the same
-/// pipeline may take.
+/// has created, and the preloads made or being made for keys it has not.
 #[derive(Default)]
 struct Seen {
     created: HashSet<Key>,
-    ready: HashMap<Key, Arc<Pending>>,
+    /// One for each pipeline the batch started (or is about to): a creation of
+    /// that pipeline takes it instead of starting a second make of the same
+    /// name, which is the hitch this is for.
+    preloads: HashMap<Key, Arc<Pending>>,
+}
+
+impl Seen {
+    /// The title this run created the pipeline `prefix` names.
+    fn created(&mut self, prefix: Key) {
+        self.created.insert(prefix);
+    }
+
+    /// Keeps `p` for the title's creation of the pipeline `prefix` names and
+    /// says whether the batch is to start it: not when the run has created that
+    /// pipeline already (its own creation makes it).
+    fn start_preload(&mut self, prefix: Key, p: &Arc<Pending>) -> bool {
+        if self.created.contains(&prefix) {
+            return false;
+        }
+        self.preloads.insert(prefix, p.clone());
+        true
+    }
+
+    /// The preload of the pipeline a creation names: taken once, and only while
+    /// it is of use ([`make::preload_adoptable`]): made and resident, or still
+    /// to be made.
+    fn take(&mut self, prefix: Key) -> Option<Arc<Pending>> {
+        let p = self.preloads.remove(&prefix)?;
+        make::preload_adoptable(&p).then_some(p)
+    }
+
+    /// A preload the batch started has settled: drop it unless a creation of the
+    /// same pipeline still has a use for it (a resident one; one still to be
+    /// made stays too, and its creation's first ask waits for that one make).
+    fn settle(&mut self, prefix: Key) {
+        let adoptable = self.preloads.get(&prefix).is_some_and(|p| make::preload_adoptable(p));
+        if !adoptable {
+            self.preloads.remove(&prefix);
+        }
+    }
 }
 
 /// One lock for both, so a creation cannot slip between the batch looking at
@@ -123,32 +164,19 @@ pub(super) fn note_created(title_key: &str) {
         return;
     }
     let Some(prefix) = super::known::hex_to_16(title_key) else { return };
-    with_seen(|seen| seen.created.insert(prefix));
+    with_seen(|seen| seen.created(prefix));
 }
 
-/// The preload's made pipeline of the title pipeline `fresh` names, if one is
-/// kept for it: the title's creation takes it instead of one to be made.
+/// The preload's pipeline of the title pipeline `fresh` names, if one was
+/// kept for it: the title's creation takes it instead of starting another make
+/// — a made one, or one being made, whose first ask then waits for that one
+/// make rather than compiling the same name again.
 pub(super) fn take(fresh: &Arc<Pending>) -> Option<Arc<Pending>> {
     if !on() {
         return None;
     }
     let prefix = super::known::hex_to_16(fresh.title_key())?;
-    let kept = with_seen(|seen| seen.ready.remove(&prefix))?;
-    // Only made ones are kept; one let go since is made from the library again
-    // rather than taken.
-    make::made_and_kept(&kept).then_some(kept)
-}
-
-/// Keeps a made preload for the title's creation of the same pipeline to take
-/// ([`take`]), unless the run has created that pipeline meanwhile.
-fn keep(p: Arc<Pending>) {
-    let Some(prefix) = super::known::hex_to_16(p.title_key()) else { return };
-    with_seen(|seen| {
-        if seen.created.contains(&prefix) {
-            return;
-        }
-        seen.ready.insert(prefix, p);
-    });
+    with_seen(|seen| seen.take(prefix))
 }
 
 fn created_snapshot() -> HashSet<Key> {
@@ -261,7 +289,7 @@ fn batch(limit: usize) -> Summary {
     );
     let candidates = picked.len();
     let wanted: HashSet<Key> = picked.iter().map(|candidate| candidate.key).collect();
-    let mut slots: Vec<Option<Arc<Pending>>> = Vec::new();
+    let mut slots: Vec<(Key, Option<Arc<Pending>>)> = Vec::new();
     for (prefix, shaders, graphics) in super::known::wanted_pipelines(&dir, &wanted, limit) {
         let p = Arc::new(Pending::new(shaders, graphics));
         // A row is named by the key its run wrote. One whose key this run names
@@ -270,13 +298,24 @@ fn batch(limit: usize) -> Summary {
         if super::known::hex_to_16(p.title_key()) != Some(prefix) {
             continue;
         }
+        // A pipeline the driver's compiler crashed on before is not started
+        // here (the title's own creation skips it the same way).
+        if make::known_bad(&p) {
+            continue;
+        }
+        // Registered before it is started: a title creation of the same
+        // pipeline from here on takes this one instead of making it again, and
+        // a pipeline the run has created meanwhile is not started at all.
+        if !with_seen(|seen| seen.start_preload(prefix, &p)) {
+            continue;
+        }
         make::preload_start(&p);
-        slots.push(Some(p));
+        slots.push((prefix, Some(p)));
     }
     let mut results: Vec<Option<bool>> = vec![None; slots.len()];
     loop {
         let mut left = 0;
-        for (at, slot) in slots.iter_mut().enumerate() {
+        for (at, (prefix, slot)) in slots.iter_mut().enumerate() {
             if results[at].is_some() {
                 continue;
             }
@@ -286,12 +325,11 @@ fn batch(limit: usize) -> Summary {
             };
             results[at] = result;
             if result.is_some() {
-                if let Some(p) = slot.take()
-                    && result == Some(true)
-                    && make::keeps_unasked()
-                {
-                    keep(p);
-                }
+                slot.take();
+                // Made and resident stays for a creation; refused or let go is
+                // of no use now and is dropped (a fresh creation loads the
+                // library's copy then).
+                with_seen(|seen| seen.settle(*prefix));
             } else {
                 left += 1;
             }
@@ -401,5 +439,77 @@ mod tests {
         assert!(!may_begin(IDLE, MIN_QUEUED - 1, 0, AFTER_MS)); // too few: a menu
         assert!(!may_begin(IDLE, MIN_QUEUED, 1, AFTER_MS)); // still making
         assert!(!may_begin(IDLE, MIN_QUEUED, 0, AFTER_MS - 1)); // still starting
+    }
+
+    /// The handoff: a creation takes the preload registered for it (made or
+    /// still to be made) instead of starting a second make of the same name,
+    /// and one the run created first is never started.
+    #[test]
+    fn a_creation_takes_the_preload_registered_for_it() {
+        let mut seen = Seen::default();
+        let k = key(1);
+        // Kept before the creation, and the creation takes it once.
+        let in_flight = make::preload_test_pending(None, true, make::PRELOAD_TEST_MAKING);
+        assert!(seen.start_preload(k, &in_flight));
+        seen.created(k);
+        let taken = seen.take(k).expect("the creation takes the pipeline being made");
+        assert!(Arc::ptr_eq(&taken, &in_flight));
+        assert!(seen.take(k).is_none());
+    }
+
+    /// A creation that came first: its own make is the only one (creation
+    /// before keep).
+    #[test]
+    fn a_pipeline_the_run_created_first_is_not_started() {
+        let mut seen = Seen::default();
+        let k = key(1);
+        seen.created(k);
+        let p = make::preload_test_pending(None, false, make::PRELOAD_TEST_IDLE);
+        assert!(!seen.start_preload(k, &p));
+        assert!(seen.take(k).is_none());
+    }
+
+    /// A settled preload is dropped unless a creation can still use it: one
+    /// still to be made stays (its creation waits for that one make), refused
+    /// and let-go ones do not.
+    #[test]
+    fn a_settled_preload_stays_only_while_a_creation_can_use_it() {
+        let mut seen = Seen::default();
+        let (making, refused, let_go) = (key(1), key(2), key(3));
+        let p_making = make::preload_test_pending(None, true, make::PRELOAD_TEST_MAKING);
+        let p_refused = make::preload_test_pending(Some(false), true, make::PRELOAD_TEST_MAKING);
+        let p_let_go = make::preload_test_pending(None, true, make::PRELOAD_TEST_IDLE);
+        for (prefix, p) in [(making, &p_making), (refused, &p_refused), (let_go, &p_let_go)] {
+            assert!(seen.start_preload(prefix, p));
+        }
+        seen.settle(making);
+        seen.settle(refused);
+        seen.settle(let_go);
+        assert!(seen.take(making).is_some(), "still being made");
+        assert!(seen.take(refused).is_none(), "refused");
+        assert!(seen.take(let_go).is_none(), "let go after being stored");
+    }
+
+    /// What a batch's pipeline reads as, through the real [`Pending`]: nothing
+    /// made and an idle queue is a made pipeline (let go after the library
+    /// stored it) only once it has been started — the `made=None && idle`
+    /// contract the preload counts on.
+    #[test]
+    fn the_preload_reads_a_pipelines_state_through_pending() {
+        let idle = make::PRELOAD_TEST_IDLE;
+        let queued = make::PRELOAD_TEST_QUEUED;
+        let making = make::PRELOAD_TEST_MAKING;
+        let cases = [
+            (None, false, idle, None, true), // not started: nothing made
+            (None, true, queued, None, true), // queued
+            (None, true, idle, Some(true), false), // let go after being stored
+            (None, true, making, None, true), // being made
+            (Some(false), true, idle, Some(false), false), // refused
+        ];
+        for (made, started, queue_state, result, adoptable) in cases {
+            let p = make::preload_test_pending(made, started, queue_state);
+            assert_eq!(make::preload_result(&p), result, "made={made:?} started={started}");
+            assert_eq!(make::preload_adoptable(&p), adoptable, "made={made:?} started={started}");
+        }
     }
 }

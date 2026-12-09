@@ -47,6 +47,11 @@ pub(crate) struct Pending {
     shaders: Vec<Arc<Shader>>,
     pub(crate) graphics: Option<Box<GraphicsState>>,
     queue_state: AtomicU8,
+    /// Whether a worker or a title thread has begun to make it ([`Pending::make`]):
+    /// with the queue idle and nothing made yet this tells a pipeline let go
+    /// after being stored in the library (the preload's `preload_result`) from
+    /// one nothing has started.
+    started: AtomicBool,
     /// Taken by a worker from [`Queue::slow`].
     was_slow: AtomicBool,
     made: OnceLock<Option<HostPipeline>>,
@@ -124,6 +129,7 @@ impl Pending {
             shaders,
             graphics,
             queue_state: AtomicU8::new(NOT_QUEUED),
+            started: AtomicBool::new(false),
             was_slow: AtomicBool::new(false),
             made,
             title_key,
@@ -225,6 +231,7 @@ impl Pending {
         // Not through `OnceLock::get_or_init`: a worker the driver's compiler
         // crashed under stays inside the call for good (see [`guard_start`]),
         // and anyone else asking would wait for it forever.
+        self.started.store(true, Ordering::Relaxed);
         if self.made.get().is_none() {
             let _ = super::library::take_last_backed();
             let made = if is_bad_key(&self.key) {
@@ -317,13 +324,6 @@ fn release_unasked_on() -> bool {
 
 fn should_release_unasked(computes: bool, screen: bool, release_on: bool, backed_on_disk: bool) -> bool {
     release_on && backed_on_disk && !computes && !screen
-}
-
-/// Whether a pipeline no draw has asked for is kept once made ([`release_unasked_on`],
-/// negated): the preload keeps the pipelines it makes then, for the title's
-/// creation of the same pipeline to take ([`super::preload::take`]).
-pub(super) fn keeps_unasked() -> bool {
-    !release_unasked_on()
 }
 
 /// Under `QUEUE.lock()`, decides whether `p` is still unasked and, if so,
@@ -793,21 +793,53 @@ pub(crate) fn now(p: &Arc<Pending>) -> bool {
 }
 
 /// What came of a pipeline the preload started and no draw has asked for:
-/// `None` while it is not made, else whether it has a host pipeline. One the
-/// workers let go after storing it in the library counts as made — that is
-/// what the preload asked for ([`should_release_unasked`]).
+/// `None` while it is not made (queued, being made, or not started), else
+/// whether it has a host pipeline. One the workers let go after storing it in
+/// the library counts as made — that is what the preload asked for
+/// ([`should_release_unasked`]) — which is why [`preload_state`] needs
+/// [`Pending::started`]: an idle queue with nothing made is only a let-go one
+/// then.
 pub(super) fn preload_result(p: &Pending) -> Option<bool> {
-    match p.made.get() {
-        Some(made) => Some(made.is_some()),
-        None if p.queue_state.load(Ordering::Relaxed) == NOT_QUEUED => Some(true),
+    preload_state(
+        p.made.get().map(|made| made.is_some()),
+        p.started.load(Ordering::Relaxed),
+        p.queue_state.load(Ordering::Relaxed),
+    )
+}
+
+/// [`preload_result`] as a truth table.
+fn preload_state(made: Option<bool>, started: bool, queue_state: u8) -> Option<bool> {
+    match made {
+        Some(has) => Some(has),
+        None if started && queue_state == NOT_QUEUED => Some(true),
         None => None,
     }
 }
 
-/// Whether the preload's made pipeline is resident for the title's creation
-/// of the same pipeline to take ([`super::preload::take`]).
-pub(super) fn made_and_kept(p: &Pending) -> bool {
-    p.made.get().is_some_and(|made| made.is_some())
+/// Whether the preload's pipeline is of use to the title's creation of the same
+/// one: resident (it takes the made one), or still to be made (it takes it and
+/// its first ask waits for that one make, never a second). A pipeline refused
+/// or let go after being stored is not: a fresh creation loads it from the
+/// library instead.
+pub(super) fn preload_adoptable(p: &Pending) -> bool {
+    preload_adoptable_state(
+        p.made.get().map(|made| made.is_some()),
+        p.started.load(Ordering::Relaxed),
+        p.queue_state.load(Ordering::Relaxed),
+    )
+}
+
+/// [`preload_adoptable`] as a truth table: made and resident, or not made yet;
+/// never refused or let go.
+fn preload_adoptable_state(made: Option<bool>, started: bool, queue_state: u8) -> bool {
+    made == Some(true) || preload_state(made, started, queue_state).is_none()
+}
+
+/// Whether the driver's compiler crashed or hung on the pipeline `p` names
+/// before ([`is_bad_key`]): the preload does not start it, and leaves it to
+/// the title's own creation (which skips it the same way).
+pub(super) fn known_bad(p: &Pending) -> bool {
+    is_bad_key(&p.key)
 }
 
 /// Starts a pipeline an earlier run drew with that this run has not created,
@@ -825,6 +857,34 @@ pub(super) fn preload_start(p: &Arc<Pending>) {
     }
     start(p, EARLY);
 }
+
+/// Puts `p` in a state the preload's tests can name without a GPU: `made`
+/// `Some(false)` refuses it (a host pipeline cannot be made here), the
+/// starting and queuing flags as given.
+#[cfg(test)]
+pub(super) fn preload_test_state(p: &Pending, made: Option<bool>, started: bool, queue_state: u8) {
+    if made == Some(false) {
+        let _ = p.made.set(None);
+    }
+    p.started.store(started, Ordering::Relaxed);
+    p.queue_state.store(queue_state, Ordering::Relaxed);
+}
+
+/// Wraps a test's `Pending` as the queue and the preload hold them.
+#[cfg(test)]
+pub(super) fn preload_test_pending(made: Option<bool>, started: bool, queue_state: u8) -> Arc<Pending> {
+    let p = Arc::new(Pending::new(Vec::new(), None));
+    preload_test_state(&p, made, started, queue_state);
+    p
+}
+
+/// The queue states [`preload_test_pending`] takes, for the preload's tests.
+#[cfg(test)]
+pub(super) const PRELOAD_TEST_IDLE: u8 = NOT_QUEUED;
+#[cfg(test)]
+pub(super) const PRELOAD_TEST_QUEUED: u8 = EARLY;
+#[cfg(test)]
+pub(super) const PRELOAD_TEST_MAKING: u8 = MAKING;
 
 /// At the title's creation of a pipeline: starts it at once if an earlier
 /// run drew with it (during loading, so the world's first frames find it).
@@ -2059,5 +2119,37 @@ mod tests {
         let p_compute = Pending::new(Vec::new(), None);
         assert!(!p_compute.is_async_geometry());
         assert_eq!(p_compute.stall_kind(), "compute");
+    }
+
+    /// What the preload reads off a pipeline, as a truth table: an idle queue
+    /// with nothing made is a pipeline let go after the library stored it only
+    /// when it was started at all (the `made=None && idle` contract); a refused
+    /// one is not made; and a creation may take one that is made or still to be
+    /// made, never one refused or let go.
+    #[test]
+    fn the_preload_reads_a_pipelines_state_and_whether_it_is_adoptable() {
+        // (made, started, queue state, preload_result, adoptable)
+        let cases = [
+            (None, false, NOT_QUEUED, None, true), // registered, not started yet
+            (None, true, EARLY, None, true),       // queued
+            (None, true, MAKING, None, true),      // being made
+            (None, true, NOT_QUEUED, Some(true), false), // let go after being stored
+            (Some(false), false, NOT_QUEUED, Some(false), false), // left out before any make
+            (Some(false), true, MAKING, Some(false), false), // refused by the host
+            (Some(true), true, MAKING, Some(true), true), // made and resident
+            (Some(true), true, NOT_QUEUED, Some(true), true),
+        ];
+        for (made, started, queue_state, result, adoptable) in cases {
+            assert_eq!(
+                preload_state(made, started, queue_state),
+                result,
+                "made={made:?} started={started} queue={queue_state}"
+            );
+            assert_eq!(
+                preload_adoptable_state(made, started, queue_state),
+                adoptable,
+                "made={made:?} started={started} queue={queue_state}"
+            );
+        }
     }
 }
