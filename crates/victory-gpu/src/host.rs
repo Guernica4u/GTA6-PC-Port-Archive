@@ -1405,6 +1405,11 @@ pub(crate) fn host() -> Option<&'static Host> {
 }
 
 fn create() -> windows::core::Result<Host> {
+    // Before anything is made: GPU upload heaps on a Windows version that does
+    // not offer them need the runtime's experimental feature asked for first
+    // (`crate::device::enable_upload_heaps_before_first_device`, Darner forge
+    // #859). Idempotent, and already done by `victory run`'s main.
+    crate::device::enable_upload_heaps_before_first_device();
     // SAFETY: plain D3D12 object creation with valid descriptions.
     unsafe {
         // The debug layer only in builds with diagnostics.
@@ -10744,9 +10749,10 @@ fn upload_heap_line(supported: bool, on: bool) -> Option<(&'static str, bool)> {
         )),
         (false, true) => Some((
             "the card's memory is not mapped by the CPU: GPU upload heaps are unavailable (they \
-             need Resizable BAR on in the BIOS/UEFI, Windows 11 24H2 (build 26100) or newer, and \
-             a driver that offers them), so ReBAR mapped windows (VICTORY_WINDOWS_BAR_MB, part of \
-             the launcher's Extra GPU optimizations) fall back to card-backed windows \
+             need Resizable BAR on in the BIOS/UEFI, Windows 11 24H2 (build 26100) or newer (or \
+             Windows 10 with developer mode on, which the runtime lets us ask for), and a driver \
+             that offers them), so ReBAR mapped windows (VICTORY_WINDOWS_BAR_MB, part of the \
+             launcher's Extra GPU optimizations) fall back to card-backed windows \
              (VICTORY_CARD_WINDOWS_MB, unless set explicitly) and submission uploads through card \
              memory (VICTORY_SEND_BAR=1) stay on the upload heap",
             true,
@@ -10929,7 +10935,9 @@ impl Host {
 
     /// Whether buffers can lie in the card's memory and be mapped by the CPU
     /// (`D3D12_HEAP_TYPE_GPU_UPLOAD`: a resizable BAR, a Windows 11 24H2 or
-    /// newer runtime, and a driver that offers them); asked at startup, and
+    /// newer runtime — or, before 24H2, the experimental feature and Windows
+    /// developer mode, `crate::device::enable_upload_heaps_before_first_device`
+    /// — and a driver that offers them); asked at startup, and
     /// logged once ([`upload_heap_line`]). `VICTORY_REBAR_WARN=0`: no line.
     pub(crate) fn mapped_card_memory(&self) -> bool {
         static THERE: OnceLock<bool> = OnceLock::new();
