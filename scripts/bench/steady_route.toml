@@ -40,13 +40,11 @@ free_move_s = 0.5
 [[step]]
 type = "teleport"
 name = "steady_start"
-x = -661.28
-y = 477.10
-z = 3.30
-heading = 145.1
+x = -261.28
+y = 477.1
+z = 3.3
+heading = 270.0
 
-# The title's camera can start pitched at the floor after a teleport; a short
-# right-stick look-up puts it near the horizon.
 [[step]]
 type = "hold"
 name = "camera_level"
@@ -68,13 +66,17 @@ seconds = 8.0
 # way (30 m at human walking speed 1.5 m/s = 20 s), ground level z_offset 0,
 # explicit street coordinates on the road axis (east out, west back). No
 # vehicles, no falls, no collision changes, no damage.
+# Slow out-and-back along the fast bench's SECOND direction (spot_west: west
+# from x = -261.28 to x = -661.28 at 20 m/s). Each slow leg is 30 m at human
+# walking speed 1.5 m/s = 20 s: out west, then back east. Ground level
+# z_offset 0, explicit street coordinates, no vehicles/falls/collision changes.
 [[step]]
 type = "glide"
-name = "steady_out"
-x = -661.28
+name = "steady_west"
+x = -261.28
 y = 477.1
 z = 3.3
-to_x = -631.28
+to_x = -291.28
 to_y = 477.1
 to_z = 3.3
 z_offset = 0.0
@@ -87,11 +89,11 @@ free_move_s = 0.0
 
 [[step]]
 type = "glide"
-name = "steady_back"
-x = -631.28
+name = "steady_east"
+x = -291.28
 y = 477.1
 z = 3.3
-to_x = -661.28
+to_x = -261.28
 to_y = 477.1
 to_z = 3.3
 z_offset = 0.0
