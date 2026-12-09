@@ -3,7 +3,14 @@
 //! SHA) or on any Intel CPU (CLZERO, RDPRU, MONITORX / MWAITX and SSE4a's EXTRQ / INSERTQ,
 //! which are AMD's). The exception handler (`eh`) emulates the ones decoded here and steps over
 //! them.
-
+//!
+//! The instruction encodings come from AMD's and Intel's instruction-set references.
+//! XCL (github.com/ivall/xcl, GPL-2.0-only) was consulted as a reference for *which*
+//! console-only instructions this title uses and for the shape of the exception
+//! handler; no XCL source is copied here. XCL itself was removed by a DMCA takedown
+//! on 2026-12-03, so the tree keeps this decoder self-contained: rewriting it from the
+//! public encodings is what lets the repository stay GPL-3.0-or-later. See
+//! `THIRD_PARTY.md`.
 /// A console-only instruction at the faulting address.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConsoleOnly {
@@ -61,104 +68,173 @@ pub fn insertq(dst: u64, src: u64, len: u8, idx: u8) -> u64 {
     (dst & !mask) | ((src & ones).checked_shl(idx).unwrap_or(0) & mask)
 }
 
-/// The length of a ModRM-encoded operand (ModRM, SIB and displacement) at `b[0]`, None when the
-/// bytes run out.
-fn modrm_len(b: &[u8]) -> Option<usize> {
-    let modrm = *b.first()?;
-    let (md, rm) = (modrm >> 6, modrm & 7);
-    if md == 3 {
+/// The legacy prefixes this decoder cares about. `rep` is the last of `F2`/`F3` (they
+/// disagree on SSE4a: `F2` is INSERTQ, `F3` is #UD there), and a REX byte counts only
+/// when it is the last prefix before the opcode.
+#[derive(Default)]
+struct Prefixes {
+    operand_size: bool,
+    rep: Option<u8>,
+    rex: u8,
+}
+
+impl Prefixes {
+    /// Reads the prefixes before the `0F` escape. `None` when the first byte is not
+    /// one of them (only console-only opcodes go through this path).
+    fn read(code: &[u8]) -> Option<(Self, usize)> {
+        let mut prefixes = Prefixes::default();
+        let mut at = 0;
+        loop {
+            let byte = *code.get(at)?;
+            match byte {
+                0x66 => prefixes.operand_size = true,
+                0xF2 | 0xF3 => prefixes.rep = Some(byte),
+                0x2E | 0x3E | 0x26 | 0x36 | 0x64 | 0x65 | 0x67 => {}
+                0x40..=0x4F => {
+                    prefixes.rex = byte;
+                    at += 1;
+                    continue;
+                }
+                _ => return Some((prefixes, at)),
+            }
+            // A legacy prefix between a REX and the opcode voids the REX.
+            prefixes.rex = 0;
+            at += 1;
+        }
+    }
+
+    fn rex_r(&self) -> u8 {
+        (self.rex & 0x04) << 1
+    }
+
+    fn rex_b(&self) -> u8 {
+        (self.rex & 0x01) << 3
+    }
+}
+
+/// The length of a ModRM-encoded memory operand (ModRM, SIB, displacement) at
+/// `bytes[0]`: `None` when the bytes end first.
+fn memory_operand_len(bytes: &[u8]) -> Option<usize> {
+    let modrm = *bytes.first()?;
+    let (mode, rm) = (modrm >> 6, modrm & 7);
+    if mode == 3 {
         return Some(1);
     }
     let mut len = 1;
     let mut base = rm;
     if rm == 4 {
-        base = *b.get(1)? & 7;
+        base = *bytes.get(1)? & 7;
         len += 1;
     }
-    len += match md {
-        0 if base == 5 => 4, // disp32 (rip-relative, or a SIB without a base)
+    let displacement = match mode {
+        0 if base == 5 => 4, // disp32: RIP-relative, or a SIB with no base
         0 => 0,
         1 => 1,
         _ => 4,
     };
-    (b.len() >= len).then_some(len)
+    len += displacement;
+    (bytes.len() >= len).then_some(len)
 }
 
-/// The console-only instruction at the start of `code` and its length.
-pub fn decode(code: &[u8]) -> Option<(ConsoleOnly, usize)> {
-    let mut i = 0;
-    // `rep`: the last of F2 / F3, which decides between them (and over 66) for SSE4a
-    let (mut p66, mut pf3, mut rep, mut rex) = (false, false, 0u8, 0u8);
-    while let Some(&b) = code.get(i) {
-        match b {
-            0x66 => p66 = true,
-            0xF2 => rep = 0xF2,
-            0xF3 => {
-                pf3 = true;
-                rep = 0xF3;
-            }
-            0x2E | 0x3E | 0x26 | 0x36 | 0x64 | 0x65 | 0x67 => {}
-            // REX counts only right before the opcode: one before a legacy prefix is ignored
-            0x40..=0x4F => {
-                rex = b;
-                i += 1;
-                continue;
-            }
-            _ => break,
-        }
-        rex = 0;
-        i += 1;
-    }
-    if *code.get(i)? != 0x0F {
-        return None;
-    }
-    match (*code.get(i + 1)?, code.get(i + 2).copied()) {
-        (0x01, Some(0xFC)) => {
-            // clzero (0F 01 FC); add rax, 0x40 (48 83 C0 40); cmp rax, <reg> ([48|4C] 39 modrm); jb -12 (72 F4)
-            // (not after an 0x67: that CLZERO is at EAX, and the jb goes back to the 0F, past the
-            // prefix – it is stepped alone, the loop is taken from the next one)
-            if code.len() >= i + 12
-                && !code[..i].contains(&0x67)
-                && code[i + 3..i + 7] == [0x48, 0x83, 0xC0, 0x40]
-                && (code[i + 7] == 0x48 || code[i + 7] == 0x4C)
-                && code[i + 8] == 0x39
-                && code[i + 10..i + 12] == [0x72, 0xF4]
-            {
-                let rex_r = code[i + 7] == 0x4C;
-                let modrm = code[i + 9];
-                let reg_idx = ((modrm >> 3) & 7) | if rex_r { 8 } else { 0 };
-                Some((ConsoleOnly::ClzeroLoop { end_reg: reg_idx }, i + 12))
+/// `0F 01 /<n>`: the console-only system instructions, and the title's `clzero` loop.
+fn decode_0f01(code: &[u8], at: usize, selector: u8) -> Option<(ConsoleOnly, usize)> {
+    match selector {
+        // `clzero` (0F 01 FC), then the title's zero loop:
+        // add rax, 0x40 (48 83 C0 40); cmp rax, <reg> ([48|4C] 39 modrm); jb -12 (72 F4).
+        // An `0x67` before it addresses EAX and the `jb` goes back past the prefix,
+        // so only the single `clzero` is stepped there.
+        0xFC => {
+            let loop_form = code.get(at + 3..at + 12).is_some_and(|rest| {
+                rest[0..4] == [0x48, 0x83, 0xC0, 0x40]
+                    && (rest[4] == 0x48 || rest[4] == 0x4C)
+                    && rest[5] == 0x39
+                    && rest[7..9] == [0x72, 0xF4]
+            }) && !code[..at].contains(&0x67);
+            if loop_form {
+                let rex_r = (code[at + 7] & 0x04) << 1;
+                let end_reg = ((code[at + 9] >> 3) & 7) | rex_r;
+                Some((ConsoleOnly::ClzeroLoop { end_reg }, at + 12))
             } else {
-                Some((ConsoleOnly::Clzero, i + 3))
+                Some((ConsoleOnly::Clzero, at + 3))
             }
         }
-        (0x01, Some(0xFD)) => Some((ConsoleOnly::Rdpru, i + 3)),
-        (0x01, Some(0xFA)) => Some((ConsoleOnly::Monitorx, i + 3)),
-        (0x01, Some(0xFB)) => Some((ConsoleOnly::Mwaitx, i + 3)),
-        (0x0B, _) => Some((ConsoleOnly::Ud2, i + 2)),
-        // SSE4a: register operands only (ModRM mod 3); REX.R extends reg, REX.B rm
-        // (the last of F2 / F3 decides: F2 INSERTQ, F3 #UD; neither with 66: EXTRQ)
-        (0x78 | 0x79, Some(m)) if (rep == 0xF2 || (rep == 0 && p66)) && m >> 6 == 3 => {
-            let reg = ((m >> 3) & 7) | (rex & 4) << 1;
-            let rm = (m & 7) | (rex & 1) << 3;
-            let imm = |k: usize| code.get(i + 3 + k).copied();
-            match (code[i + 1], rep == 0xF2) {
-                // extrq xmm(rm), imm8, imm8 – the ModRM reg field is /0
-                (0x78, false) if (m >> 3) & 7 == 0 => Some((ConsoleOnly::Extrq { dst: rm, src: None, len: imm(0)?, idx: imm(1)? }, i + 5)),
-                (0x79, false) => Some((ConsoleOnly::Extrq { dst: reg, src: Some(rm), len: 0, idx: 0 }, i + 3)),
-                (0x78, true) => Some((ConsoleOnly::Insertq { dst: reg, src: rm, reg: false, len: imm(0)?, idx: imm(1)? }, i + 5)),
-                (0x79, true) => Some((ConsoleOnly::Insertq { dst: reg, src: rm, reg: true, len: 0, idx: 0 }, i + 3)),
-                _ => None,
-            }
-        }
-        // 66 0F AE /6 with a memory operand (without 66 it is xsaveopt)
-        (0xAE, Some(m)) if p66 && (m >> 3) & 7 == 6 && m >> 6 != 3 => Some((ConsoleOnly::Clwb, i + 2 + modrm_len(&code[i + 2..])?)),
-        // F3 0F C7 /7 with a register operand
-        (0xC7, Some(m)) if pf3 && (m >> 3) & 7 == 7 && m >> 6 == 3 => Some((ConsoleOnly::Rdpid((m & 7) | (rex & 1) << 3), i + 3)),
+        0xFD => Some((ConsoleOnly::Rdpru, at + 3)),
+        0xFA => Some((ConsoleOnly::Monitorx, at + 3)),
+        0xFB => Some((ConsoleOnly::Mwaitx, at + 3)),
         _ => None,
     }
 }
 
+/// `0F 78` / `0F 79` with register operands: SSE4a's EXTRQ / INSERTQ. `rep == F2` is
+/// INSERTQ; with no REP, `66` makes it EXTRQ (an `F3` form is #UD on the CPU).
+fn decode_sse4a(code: &[u8], at: usize, opcode: u8, modrm: u8, prefixes: &Prefixes) -> Option<(ConsoleOnly, usize)> {
+    if modrm >> 6 != 3 {
+        return None;
+    }
+    let insertq_form = prefixes.rep == Some(0xF2);
+    if !insertq_form && !(prefixes.rep.is_none() && prefixes.operand_size) {
+        return None;
+    }
+    let reg = ((modrm >> 3) & 7) | prefixes.rex_r();
+    let rm = (modrm & 7) | prefixes.rex_b();
+    let immediate = |index: usize| code.get(at + 3 + index).copied();
+    match (opcode, insertq_form) {
+        // extrq xmm(rm), imm8, imm8: the ModRM reg field is /0
+        (0x78, false) if (modrm >> 3) & 7 == 0 => {
+            let len = immediate(0)?;
+            let idx = immediate(1)?;
+            Some((ConsoleOnly::Extrq { dst: rm, src: None, len, idx }, at + 5))
+        }
+        // extrq xmm(dst), xmm(src): length and index are in xmm(src)
+        (0x79, false) => Some((ConsoleOnly::Extrq { dst: reg, src: Some(rm), len: 0, idx: 0 }, at + 3)),
+        // insertq xmm(dst), xmm(src), imm8, imm8
+        (0x78, true) => {
+            let len = immediate(0)?;
+            let idx = immediate(1)?;
+            Some((ConsoleOnly::Insertq { dst: reg, src: rm, reg: false, len, idx }, at + 5))
+        }
+        // insertq xmm(dst), xmm(src): length and index are in xmm(src)
+        (0x79, true) => Some((ConsoleOnly::Insertq { dst: reg, src: rm, reg: true, len: 0, idx: 0 }, at + 3)),
+        _ => None,
+    }
+}
+
+/// The console-only instruction at the start of `code` and its length.
+pub fn decode(code: &[u8]) -> Option<(ConsoleOnly, usize)> {
+    let (prefixes, at) = Prefixes::read(code)?;
+    // The two console-only instruction groups all sit behind the 0F escape.
+    if *code.get(at)? != 0x0F {
+        return None;
+    }
+    let opcode = *code.get(at + 1)?;
+    let third = code.get(at + 2).copied();
+    match opcode {
+        // 0F 01 /<selector>: the console-only system instructions.
+        0x01 => return decode_0f01(code, at, third?),
+        // `ud2`: the title's own trap, not an emulated instruction.
+        0x0B => return Some((ConsoleOnly::Ud2, at + 2)),
+        // SSE4a
+        0x78 | 0x79 => return decode_sse4a(code, at, opcode, third?, &prefixes),
+        // `66`-prefixed 0F AE /6 with a memory operand: CLWB (without the 66 it is
+        // xsaveopt, which the host has).
+        0xAE => {
+            let modrm = third?;
+            if prefixes.operand_size && (modrm >> 3) & 7 == 6 && modrm >> 6 != 3 {
+                let len = memory_operand_len(&code[at + 2..])?;
+                return Some((ConsoleOnly::Clwb, at + 2 + len));
+            }
+        }
+        // `F3`-prefixed 0F C7 /7 with a register operand: RDPID.
+        0xC7 => {
+            let modrm = third?;
+            if prefixes.rep == Some(0xF3) && (modrm >> 3) & 7 == 7 && modrm >> 6 == 3 {
+                return Some((ConsoleOnly::Rdpid((modrm & 7) | prefixes.rex_b()), at + 3));
+            }
+        }
+        _ => {}
+    }
+    None
+}
 
 #[cfg(test)]
 mod tests {

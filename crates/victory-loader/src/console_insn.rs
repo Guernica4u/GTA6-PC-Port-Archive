@@ -2,8 +2,11 @@
 //! code raises STATUS_ILLEGAL_INSTRUCTION on them (the title zeroes memory with a `clzero` loop at
 //! its first frames), and the vectored handler steps over them here.
 //!
-//! Ported from XCL (github.com/ivall/xcl, GPL-2.0-only): `insn.rs` (decoder, as
-//! `console_insn_decode.rs`, unchanged) and `eh.rs` `emulate_console_only`.
+//! The instruction set comes from the console CPU's (Zen 2) and the PC's own ISA
+//! references; XCL (github.com/ivall/xcl, GPL-2.0-only) was consulted as a reference for
+//! which console-only instructions this title uses and for the shape of an
+//! exception handler, not copied. XCL was removed by a DMCA takedown on 2026-12-03;
+//! see `THIRD_PARTY.md`.
 
 #[path = "console_insn_decode.rs"]
 mod decode;
