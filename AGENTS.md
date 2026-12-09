@@ -42,12 +42,14 @@ the process we lost the most time to in practice; follow them literally.
    fix the code or the path first. Never spend (or report) a run on a
    treatment that was not applied. "Inconclusive" is only for a genuine
    measurement limit, never for "the switch never did anything".
-2. **Gate = one run per arm, on warm pipelines.** Defaults for a go/no-go
-   A/B: `-Runs 1 -WarmTries 0 -WarmMinRuns 0` with a short route (one idle
-   spot plus a ≤5 s cruise), but **only after** the shader/pipeline warm step
-   from rule 9 has run or a warmed cache is reused. One run A, one run B. No
-   warm-up marathon, no multi-pair runs unless the user explicitly asks for
-   final numbers — but never a cold-process run as a measurement.
+2. **Gate = one run per arm. No warm-up runs — ever.** Defaults for a
+   go/no-go A/B: `-Runs 1 -WarmRuns 0 -WarmTries 0 -WarmMinRuns 0` with a
+   short route (one idle spot plus a ≤5 s cruise). Exactly one run A and one
+   run B: no warm-up runs, no warm-up loops, no extra "settle" launches.
+   Reuse whatever cache/data already exists; do **not** launch runs to warm
+   pipelines. If the logs show pipeline building (`pipe_making>0`), report
+   the gate as cold/invalid — that is a caveat, never a reason to run a
+   warm-up.
 3. **Check every input before launching.** The route/config path must exist
    (pass an absolute path; never a guessed one), the built `victory.exe` must
    be the one you intend (print its SHA256), and no leftover `victory` /
@@ -70,22 +72,14 @@ the process we lost the most time to in practice; follow them literally.
    under `runs/` (gitignored), never in tracked directories.
 8. **Draw-matched / deterministic comparisons** for any perf claim; say
    plainly when the scene is not deterministic.
-9. **Never test on cold shaders/pipelines.** This title builds host pipelines
-   and compiles shaders per process; a fresh process run compiles thousands of
-   them (`pipe_making>0`, `first bind pipeline` lines, a black screen while it
-   warms). Such a run is **not a measurement**: compile waits distort avg fps,
-   p95/p99/max and the spikes we chase, and a gate can sit on a black screen.
-   Before any in-game A/B:
-   - reuse the **warmed shared cache/data** (the `runs\bench-data\revictory\
-     {cache,data}` pair the bench wrapper uses) via `-CacheDir`/`-DataDir`, or
-     run the warm step (`victory.exe warm`, or a warm-up run);
-   - verify in **both** arms' logs that pipelines are warm before using the
-     numbers (`fresh=0`, `pipe_making=0`; runs with pipeline building are
-     excluded, not averaged);
-   - if a gate cannot get warm pipelines, record it as an engagement check
-     only, never as a perf verdict.
-   A cold-cache run is only acceptable for a pure "does the switch engage"
-   smoke test, and must say so.
+9. **No warm-up runs. Period.** This is a hard rule from the user: a test is
+   one run per arm and nothing else. Warm-up runs are banned (`-WarmRuns 0`,
+   `-WarmTries 0`, no "first launch to settle"/"warm the cache" loops, no
+   extra title launches around a gate). The title builds host pipelines per
+   process; if a run carries compile waits (`pipe_making>0`, `first bind
+   pipeline`) say the run was cold and give the numbers with that caveat —
+   never launch another run to fix it. Reusing an already-warmed cache/data
+   directory is fine and preferred; creating warm runs is not.
 
 The quick-gate helpers live under `runs/ab/` (gitignored):
 `runs\ab\auto-wrapper.ps1` (hide marker + scorer) and a short route like
