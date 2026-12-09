@@ -11379,6 +11379,20 @@ impl Host {
     ) -> Option<(ID3D12Resource, *mut u8)> {
         MADE[2].fetch_add(1, Ordering::Relaxed);
         MADE[3].fetch_add(size, Ordering::Relaxed);
+        // Host-side copies of 1 MiB and less that the GPU writes and uses
+        // (what a submission's shaders wrote put back, a list's budgets,
+        // lookups, small copies by address) share resident heap slabs instead
+        // of taking a committed buffer each at world entry and at frame
+        // resets (`crate::shared_pool`). The slab was made resident and its
+        // mapping waited for when the pool made it, and the placed resource is
+        // zeroed when its slots held another buffer, so this is the buffer
+        // asked for but for its allocation.
+        // `VICTORY_SHARED_HEAPS=0`: committed buffers again.
+        if size <= crate::shared_pool::SMALL_MOST
+            && let Some(placed) = crate::shared_pool::small_host_copy(self, size, true)
+        {
+            return Some(placed);
+        }
         let heap = D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_CUSTOM,
             CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,

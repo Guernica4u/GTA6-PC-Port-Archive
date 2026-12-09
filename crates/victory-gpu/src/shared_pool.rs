@@ -8,10 +8,20 @@
 //! (via COM `SetPrivateDataInterface` reclamation, matching [`crate::pool`])
 //! so `Shadow::drop` continues returning buffers to `EXACT_SPARE` /
 //! `SHARED_RESIDENT_SPARE` cleanly.
+//!
+//! [`small_host_copy`] does the same for the GPU-owned host copies of
+//! [`crate::host::Host::shared_buffer`] that are 1 MiB or less (compare
+//! results, per-list budgets, lookups, readbacks of what shaders wrote):
+//! they used to take a committed buffer each at world entry and at frame
+//! resets. Each is placed as a resource of exactly the size asked for in the
+//! 64 KiB-aligned run of slots it reserves, so nothing that reads a
+//! resource's `Width` sees another size. `VICTORY_SHARED_HEAPS=0` gives them
+//! committed buffers again (slabs stay on for shadow buffers, governed by
+//! `VICTORY_SHARED_POOL`).
 
 use std::ffi::c_void;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
@@ -27,11 +37,34 @@ const BLOCK_LIMITED: u64 = 16 << 20;
 const MAX_ONE_NORMAL: u64 = 8 << 20;
 /// Largest power-of-two buffer placed in a limited-RAM slab (4 MiB = 64 slots).
 const MAX_ONE_LIMITED: u64 = 4 << 20;
+/// Largest GPU-owned host copy [`small_host_copy`] places (1 MiB); its
+/// resource is exactly this many bytes at most, in 16 slots at most.
+pub(crate) const SMALL_MOST: u64 = 1 << 20;
+/// Bytes of slabs the small-copy path may add in all: one 64 MiB slab on
+/// systems with more than 32 GiB RAM, four 16 MiB ones below. Past this the
+/// pool is full for small copies and one falls back to a committed buffer
+/// (with a warning). Shadow buffers stay governed by `VICTORY_SHARED_POOL`
+/// and add slabs as before.
+const SMALL_SLABS_BYTES: u64 = 64 << 20;
 
 /// Whether shared buffers are suballocated from shared heaps (`VICTORY_SHARED_POOL=0`: off).
 pub(crate) fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_SHARED_POOL").is_none_or(|v| v != "0"))
+}
+
+/// Whether GPU-owned host copies of 1 MiB and less are placed in the shared
+/// heap pool (`VICTORY_SHARED_HEAPS=0`: a committed buffer each, as before).
+/// (Nothing is placed at all with `VICTORY_SHARED_POOL=0`.)
+pub(crate) fn small_heaps() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| switch_on(std::env::var("VICTORY_SHARED_HEAPS").ok().as_deref()))
+}
+
+/// [`small_heaps`] for a setting: on unless it says `0` (as the tree's other
+/// on-by-default switches).
+fn switch_on(value: Option<&str>) -> bool {
+    value.is_none_or(|value| value.trim() != "0")
 }
 
 fn slab_config(limited: bool) -> (u64, u64) {
@@ -41,6 +74,36 @@ fn slab_config(limited: bool) -> (u64, u64) {
         (BLOCK_NORMAL, MAX_ONE_NORMAL)
     }
 }
+
+/// Slots [`small_host_copy`] reserves for `size` bytes: 64 KiB units rounded
+/// up to a power of two, the run [`SlabBits::take`] can place aligned. `None`
+/// for sizes this path does not take (none, or past [`SMALL_MOST`]).
+fn small_slots(size: u64) -> Option<usize> {
+    if size == 0 || size > SMALL_MOST {
+        return None;
+    }
+    let slots = size.div_ceil(SLOT) as usize;
+    (slots <= 128).then_some(slots.next_power_of_two())
+}
+
+/// Most slabs the small-copy path may add before it falls back to committed
+/// buffers: as many as [`SMALL_SLABS_BYTES`] holds of `block_bytes`.
+fn small_slab_most(block_bytes: u64) -> usize {
+    (SMALL_SLABS_BYTES / block_bytes.max(1)).max(1) as usize
+}
+
+/// Whether the pool may add another slab on the small-copy path, `for_small`
+/// of them made for it and alive now (pool exhaustion past this: a committed
+/// buffer, [`small_host_copy`]).
+fn small_growth_allowed(for_small: usize, block_bytes: u64) -> bool {
+    for_small < small_slab_most(block_bytes)
+}
+
+/// Small copies placed, and their bytes.
+static SMALL_PLACED: AtomicU64 = AtomicU64::new(0);
+static SMALL_BYTES: AtomicU64 = AtomicU64::new(0);
+/// Times the pool had no room for a small copy (it fell back to committed).
+static SMALL_FULL: AtomicU64 = AtomicU64::new(0);
 
 struct SlabBits {
     used: Vec<u64>,
@@ -129,6 +192,11 @@ struct Slab {
     id: u64,
     heap: ID3D12Heap,
     bits: SlabBits,
+    /// Bytes of its heap (for the first-use summary).
+    bytes: u64,
+    /// Made for a small GPU-owned host copy (counted against
+    /// [`SMALL_SLABS_BYTES`]).
+    small: bool,
 }
 
 #[derive(Default)]
@@ -278,7 +346,82 @@ pub(crate) fn buffer(host: &crate::host::Host, size: u64, zero: bool) -> Option<
         return None;
     }
     let caller = std::panic::Location::caller();
+    place(host, size, n, zero, false, block_bytes, caller)
+}
 
+/// Places a GPU-owned host copy of `size` bytes (1 MiB and less) inside a
+/// resident shared `ID3D12Heap`: the write-back, mapped, UAV-capable buffer
+/// [`crate::host::Host::shared_buffer`] makes, without a committed resource
+/// of its own. Returns `None` for a size this path does not take, with the
+/// switch off, or when the pool is full or refuses a slab (the caller makes
+/// a committed buffer, as before); the slabs this path adds are bounded by
+/// [`SMALL_SLABS_BYTES`].
+///
+/// The resource is exactly `size` bytes; the slots reserve the 64 KiB-aligned
+/// run around it, so two placed buffers never overlap. Its bytes are a fresh
+/// committed buffer's: zeroed when its slots held an earlier buffer.
+#[track_caller]
+pub(crate) fn small_host_copy(host: &crate::host::Host, size: u64, zero: bool) -> Option<(ID3D12Resource, *mut u8)> {
+    if !on() || !small_heaps() {
+        return None;
+    }
+    let n = small_slots(size)?;
+    let (block_bytes, _) = slab_config(crate::residency::limited_host_ram());
+    let caller = std::panic::Location::caller();
+    match place(host, size, n, zero, true, block_bytes, caller) {
+        Some((buffer, data)) => {
+            SMALL_PLACED.fetch_add(1, Ordering::Relaxed);
+            SMALL_BYTES.fetch_add(size, Ordering::Relaxed);
+            note_first_small_use();
+            Some((buffer, data))
+        }
+        None => {
+            let times = SMALL_FULL.fetch_add(1, Ordering::Relaxed) + 1;
+            if times <= 4 || times.is_power_of_two() {
+                tracing::warn!(
+                    size,
+                    times,
+                    slab_mb = block_bytes >> 20,
+                    "no room in the shared-heap pool for a small GPU-owned host copy; falling back to a committed buffer"
+                );
+            }
+            None
+        }
+    }
+}
+
+/// Says once, on the first small copy placed, what the pool holds for them.
+fn note_first_small_use() {
+    static SAID: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    if SAID.set(()).is_err() {
+        return;
+    }
+    let (slabs, slab_bytes) = {
+        let pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+        (pool.slabs.len() as u64, pool.slabs.iter().map(|slab| slab.bytes).sum::<u64>())
+    };
+    tracing::info!(
+        placed = SMALL_PLACED.load(Ordering::Relaxed),
+        bytes = SMALL_BYTES.load(Ordering::Relaxed),
+        slabs,
+        slab_bytes,
+        most = SMALL_MOST,
+        "small GPU-owned host copies (1 MiB and less) are placed in shared heaps; VICTORY_SHARED_HEAPS=0: a committed buffer each, as before"
+    );
+}
+
+/// Reserves `n` slots in a slab (a new slab while `small` stays within
+/// [`SMALL_SLABS_BYTES`]), places a buffer of `width` bytes at the run's
+/// 64 KiB-aligned start and maps it. Nothing is reserved on failure.
+fn place(
+    host: &crate::host::Host,
+    width: u64,
+    n: usize,
+    zero: bool,
+    small: bool,
+    block_bytes: u64,
+    caller: &'static std::panic::Location<'static>,
+) -> Option<(ID3D12Resource, *mut u8)> {
     // 1. Try reserving slots in an existing slab.
     let mut reserved: Option<(u64, ID3D12Heap, usize, bool)> = {
         let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
@@ -287,24 +430,42 @@ pub(crate) fn buffer(host: &crate::host::Host, size: u64, zero: bool) -> Option<
         })
     };
 
-    // 2. If no slab had room, allocate a new resident heap OUTSIDE the lock.
+    // 2. If no slab had room, allocate a new resident heap OUTSIDE the lock
+    // (small copies only while theirs stay within their slab budget).
     if reserved.is_none() {
+        if small {
+            let for_small = small_slabs_in_pool();
+            if !small_growth_allowed(for_small, block_bytes) {
+                return None;
+            }
+        }
         let heap = create_slab_heap(&host.device, block_bytes, caller)?;
         let total_slots = (block_bytes / SLOT) as usize;
         let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+        if small {
+            let for_small = pool.slabs.iter().filter(|slab| slab.small).count();
+            if !small_growth_allowed(for_small, block_bytes) {
+                // Another thread took the last of its budget while this heap
+                // was made: it is dropped and the caller falls back to a
+                // committed buffer.
+                drop(pool);
+                drop(heap);
+                return None;
+            }
+        }
         let id = pool.next_id;
         pool.next_id = id.wrapping_add(1).max(1);
         let mut bits = SlabBits::new(total_slots);
         let (first, fresh) = bits.take(n)?;
         let heap_clone = heap.clone();
-        pool.slabs.push(Slab { id, heap, bits });
+        pool.slabs.push(Slab { id, heap, bits, bytes: block_bytes, small });
         reserved = Some((id, heap_clone, first, fresh));
     }
 
     let (slab_id, heap, first, fresh) = reserved?;
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-        Width: size,
+        Width: width,
         Height: 1,
         DepthOrArraySize: 1,
         MipLevels: 1,
@@ -338,13 +499,19 @@ pub(crate) fn buffer(host: &crate::host::Host, size: u64, zero: bool) -> Option<
     let buffer = buffer?;
     let ptr = data.cast::<u8>();
     if zero && !fresh {
-        // SAFETY: exclusive ownership of `size` persistently mapped bytes.
-        unsafe { std::ptr::write_bytes(ptr, 0, size as usize) };
+        // SAFETY: exclusive ownership of `width` persistently mapped bytes.
+        unsafe { std::ptr::write_bytes(ptr, 0, width as usize) };
     }
     let _ = attach_reclaim(&buffer, slab_id, first, n);
     #[cfg(feature = "diagnostics")]
     crate::book::made(&buffer, || "a pooled shared buffer".into());
     Some((buffer, ptr))
+}
+
+/// Slabs in the pool that the small-copy path made.
+fn small_slabs_in_pool() -> usize {
+    let pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+    pool.slabs.iter().filter(|slab| slab.small).count()
 }
 
 /// Drops any completely empty shared slabs immediately (called on memory trim).
@@ -404,5 +571,80 @@ mod tests {
         assert!(!bits.give(208, 16));
         assert!(bits.give(224, 32));
         assert_eq!(bits.free, 256);
+    }
+
+    #[test]
+    fn small_copy_slots_are_64_kib_runs_rounded_to_powers_of_two() {
+        assert_eq!(small_slots(64), Some(1));
+        assert_eq!(small_slots(SLOT), Some(1)); // 64 KiB
+        assert_eq!(small_slots(SLOT + 1), Some(2));
+        assert_eq!(small_slots(96 << 10), Some(2));
+        assert_eq!(small_slots(128 << 10), Some(2));
+        assert_eq!(small_slots((128 << 10) + 1), Some(4));
+        assert_eq!(small_slots(640 << 10), Some(16));
+        assert_eq!(small_slots(1 << 20), Some(16)); // 1 MiB
+        assert_eq!(small_slots((1 << 20) + 1), None);
+        assert_eq!(small_slots(0), None);
+        // Every run holds the bytes asked for and ends on a 64 KiB line.
+        for size in [64, 4096, SLOT, (96 << 10) + 7, 640 << 10, 1 << 20] {
+            let n = small_slots(size).expect("a small copy's size");
+            assert!(n >= 1 && n.is_power_of_two() && n <= 128);
+            assert!(size.div_ceil(SLOT) as usize <= n);
+            assert_eq!((n as u64 * SLOT) % SLOT, 0);
+        }
+    }
+
+    #[test]
+    fn slab_places_small_runs_apart_and_gives_every_slot_back() {
+        let mut bits = SlabBits::new(256); // 16 MiB slab (4 words)
+        // The mix of slots a run of 64 KiB..1 MiB host copies takes.
+        let runs = [1usize, 1, 2, 2, 4, 8, 1, 16];
+        let mut taken = Vec::new();
+        for &n in &runs {
+            let (first, fresh) = bits.take(n).expect("room in a 16 MiB slab");
+            assert!(fresh, "nothing was here before");
+            assert_eq!((first as u64 * SLOT) % SLOT, 0, "a placed offset is a 64 KiB line");
+            let range = (first, first + n);
+            assert!(
+                taken.iter().all(|&(a, b)| range.1 <= a || range.0 >= b),
+                "two placed runs overlap: {range:?}"
+            );
+            taken.push(range);
+        }
+        assert_eq!(bits.free, 256 - runs.iter().sum::<usize>());
+        // Given back in order, the last release finds the slab empty.
+        let mut empty = false;
+        for (&(first, _), &n) in taken.iter().zip(&runs) {
+            empty = bits.give(first, n);
+        }
+        assert!(empty);
+        assert_eq!(bits.free, 256);
+        // The first small run starts again at the slab's first line, reused.
+        assert_eq!(bits.take(1), Some((0, false)));
+    }
+
+    #[test]
+    fn slabs_are_16_or_64_mib_by_ram_and_small_growth_is_bounded() {
+        assert_eq!(slab_config(true), (BLOCK_LIMITED, MAX_ONE_LIMITED));
+        assert_eq!(slab_config(false), (BLOCK_NORMAL, MAX_ONE_NORMAL));
+        assert_eq!(slab_config(true).0, 16 << 20);
+        assert_eq!(slab_config(false).0, 64 << 20);
+        // 64 MiB of small-copy slabs: four 16 MiB ones, or one 64 MiB one.
+        assert_eq!(small_slab_most(BLOCK_LIMITED), 4);
+        assert_eq!(small_slab_most(BLOCK_NORMAL), 1);
+        assert!(small_growth_allowed(0, BLOCK_LIMITED));
+        assert!(small_growth_allowed(3, BLOCK_LIMITED));
+        assert!(!small_growth_allowed(4, BLOCK_LIMITED), "exhausted: a committed buffer");
+        assert!(!small_growth_allowed(1, BLOCK_NORMAL), "exhausted: a committed buffer");
+    }
+
+    #[test]
+    fn shared_heaps_switch_is_on_unless_it_says_zero() {
+        assert!(switch_on(None));
+        assert!(switch_on(Some("1")));
+        assert!(switch_on(Some("")));
+        assert!(switch_on(Some("true")));
+        assert!(!switch_on(Some("0")));
+        assert!(!switch_on(Some(" 0 ")));
     }
 }
