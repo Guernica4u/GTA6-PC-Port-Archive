@@ -175,6 +175,11 @@ pub struct Options {
     /// (the buffers the capture recorded, as before the memory was taken):
     /// `VICTORY_REPLAY_MEMORY`.
     pub memory: Memory,
+    /// One copy of each descriptor heap, patched in place with what a
+    /// submission's recorded writes change before that submission runs (the
+    /// card waited for between submissions), instead of a whole heap copy per
+    /// version of it: `VICTORY_REPLAY_HEAP_PATCH` (`0`: the versions).
+    pub heap_patch: bool,
 }
 
 /// Where the memory a capture took from behind root views comes from.
@@ -300,8 +305,18 @@ impl Default for Options {
                 .ok()
                 .and_then(|v| v.trim().parse().ok()),
             memory: Memory::from_env(),
+            heap_patch: heap_patch_from(std::env::var("VICTORY_REPLAY_HEAP_PATCH").ok().as_deref()),
         }
     }
+}
+
+/// One copy of each descriptor heap, patched in place (`VICTORY_REPLAY_HEAP_PATCH`
+/// `0`/`off`/`no`: a copy per version, as before).
+fn heap_patch_from(value: Option<&str>) -> bool {
+    !matches!(
+        value.map(str::trim),
+        Some("0") | Some("off") | Some("no") | Some("false")
+    )
 }
 
 impl Options {
@@ -1295,6 +1310,16 @@ pub struct Player {
     /// Descriptor heaps by id, in their versions; each submission's version.
     descriptors: HashMap<u32, (Vec<Version>, u64)>,
     version_of: Vec<usize>,
+    /// Whether the heaps are patched in place, one copy, before each
+    /// submission (VICTORY_REPLAY_HEAP_PATCH; off: a copy per version).
+    heap_patch: bool,
+    /// What each submission writes into the heaps that changes them.
+    heap_patches: Vec<Vec<(u32, u32, Slot)>>,
+    /// The value each patched slot had at the frame's start, to put back
+    /// before the next loop.
+    heap_initial: HashMap<(u32, u32), Slot>,
+    /// How many slot writes were patched into the heaps in this run.
+    patched: u64,
     /// Render target and depth views by what they are of.
     targets: HashMap<Slot, D3D12_CPU_DESCRIPTOR_HANDLE>,
     _target_heaps: Vec<ID3D12DescriptorHeap>,
@@ -1419,6 +1444,10 @@ impl Player {
             queries: HashMap::new(),
             descriptors: HashMap::new(),
             version_of: Vec::new(),
+            heap_patch: options.heap_patch,
+            heap_patches: Vec::new(),
+            heap_initial: HashMap::new(),
+            patched: 0,
             targets: HashMap::new(),
             _target_heaps: Vec::new(),
             masters: Vec::new(),
@@ -2689,52 +2718,70 @@ impl Player {
     }
 
     fn make_descriptors(&mut self) -> Result<()> {
-        // A submission whose views replace ones that were in use gets a
-        // version of the heaps of its own: lists are sent without waiting,
-        // so a heap cannot be written between them.
-        let mut now: HashMap<(u32, u32), Slot> = HashMap::new();
-        let replaced: HashSet<(u32, u32)> = self
-            .frame
-            .submits
-            .iter()
-            .flat_map(|s| s.views.iter().map(|v| (v.0, v.1)))
-            .collect();
-        for h in &self.frame.descriptor_heaps {
-            for (id, i) in replaced.iter().filter(|k| k.0 == h.id) {
-                let k = h.runs.partition_point(|run| run.0 <= *i);
-                if let Some((first, n, s)) = k.checked_sub(1).and_then(|k| h.runs.get(k))
-                    && i - first < *n
-                {
-                    now.insert((*id, *i), *s);
-                }
-            }
-        }
-        // What each version changes against the one before.
+        // What each version changes against the one before (off: a copy per
+        // version), or the writes each submission patches in before it runs
+        // (on: one copy of each heap, written between the submissions).
         let mut versions: Vec<Vec<(u32, u32, Slot)>> = vec![Vec::new()];
-        let mut touched: HashSet<(u32, u32)> = HashSet::new();
-        for s in &self.frame.submits {
-            let live =
-                |old: Option<&Slot>| old.is_some_and(|o| o.kind == slot::SAMPLER || o.res != NONE);
-            let news: Vec<&(u32, u32, Slot)> = s
-                .views
+        if self.heap_patch {
+            let runs: HashMap<u32, Vec<(u32, u32, Slot)>> = self
+                .frame
+                .descriptor_heaps
                 .iter()
-                .filter(|(h, i, v)| now.get(&(*h, *i)) != Some(v))
+                .map(|h| (h.id, h.runs.clone()))
                 .collect();
-            if news
+            let submits: Vec<Vec<(u32, u32, Slot)>> =
+                self.frame.submits.iter().map(|s| s.views.clone()).collect();
+            let (initial, patches) = heap_writes(&runs, &submits);
+            self.version_of = vec![0; self.frame.submits.len()];
+            self.heap_initial = initial;
+            self.heap_patches = patches;
+        } else {
+            // A submission whose views replace ones that were in use gets a
+            // version of the heaps of its own: lists are sent without waiting,
+            // so a heap cannot be written between them.
+            let mut now: HashMap<(u32, u32), Slot> = HashMap::new();
+            let replaced: HashSet<(u32, u32)> = self
+                .frame
+                .submits
                 .iter()
-                .any(|(h, i, _)| live(now.get(&(*h, *i))) || touched.contains(&(*h, *i)))
-            {
-                versions.push(Vec::new());
-                touched.clear();
-            }
-            for (h, i, v) in news {
-                now.insert((*h, *i), *v);
-                touched.insert((*h, *i));
-                if let Some(last) = versions.last_mut() {
-                    last.push((*h, *i, *v));
+                .flat_map(|s| s.views.iter().map(|v| (v.0, v.1)))
+                .collect();
+            for h in &self.frame.descriptor_heaps {
+                for (id, i) in replaced.iter().filter(|k| k.0 == h.id) {
+                    let k = h.runs.partition_point(|run| run.0 <= *i);
+                    if let Some((first, n, s)) = k.checked_sub(1).and_then(|k| h.runs.get(k))
+                        && i - first < *n
+                    {
+                        now.insert((*id, *i), *s);
+                    }
                 }
             }
-            self.version_of.push(versions.len() - 1);
+            let mut touched: HashSet<(u32, u32)> = HashSet::new();
+            for s in &self.frame.submits {
+                let live = |old: Option<&Slot>| {
+                    old.is_some_and(|o| o.kind == slot::SAMPLER || o.res != NONE)
+                };
+                let news: Vec<&(u32, u32, Slot)> = s
+                    .views
+                    .iter()
+                    .filter(|(h, i, v)| now.get(&(*h, *i)) != Some(v))
+                    .collect();
+                if news
+                    .iter()
+                    .any(|(h, i, _)| live(now.get(&(*h, *i))) || touched.contains(&(*h, *i)))
+                {
+                    versions.push(Vec::new());
+                    touched.clear();
+                }
+                for (h, i, v) in news {
+                    now.insert((*h, *i), *v);
+                    touched.insert((*h, *i));
+                    if let Some(last) = versions.last_mut() {
+                        last.push((*h, *i, *v));
+                    }
+                }
+                self.version_of.push(versions.len() - 1);
+            }
         }
         let mut made = HashMap::new();
         let mut full = 0;
@@ -2775,6 +2822,56 @@ impl Player {
                 // SAFETY: plain creation.
                 unsafe { self.device.CreateDescriptorHeap(&d) }
             };
+            if self.heap_patch {
+                // One copy of the heap, written between the submissions:
+                // what a submission's recorded writes change is patched in
+                // before it runs (`Player::patch_views`), with the card
+                // waited for, so no list sees a later submission's views.
+                let heap = make(D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE).with_context(|| {
+                    format!(
+                        "making the patched descriptor heap {} ({} slots, kind {})",
+                        h.id, h.count, h.kind
+                    )
+                })?;
+                // SAFETY: slots of the heap just made; threads write other
+                // ones.
+                let step = unsafe {
+                    self.device.GetDescriptorHandleIncrementSize(kind) as usize
+                };
+                unsafe {
+                    let start = heap.GetCPUDescriptorHandleForHeapStart();
+                    let at = |i: u32| D3D12_CPU_DESCRIPTOR_HANDLE {
+                        ptr: start.ptr + i as usize * step,
+                    };
+                    self.view(h.id, 0, &Slot::EMPTY, start, sampler)?;
+                    if h.count > 1 {
+                        // SAFETY: the heap's slots; sources and destinations
+                        // do not overlap.
+                        copy_views(&self.device, h.count - 1, step, at(1), start, kind);
+                    }
+                    for (first, n, s) in &h.runs {
+                        refused += u64::from(!self.view(h.id, *first, s, at(*first), sampler)?);
+                        for i in 1..*n {
+                            self.device
+                                .CopyDescriptorsSimple(1, at(first + i), at(*first), kind);
+                        }
+                    }
+                    if self.removed().is_some() {
+                        bail!(
+                            "the card was lost making the patched descriptor heap {} ({} slots, kind {}, sampler {}){}",
+                            h.id,
+                            h.count,
+                            h.kind,
+                            sampler,
+                            self.lost()
+                        );
+                    }
+                }
+                // SAFETY: a heap this play made.
+                let gpu = unsafe { heap.GetGPUDescriptorHandleForHeapStart() }.ptr;
+                made.insert(h.id, (vec![Version { heap, gpu }], step as u64));
+                continue;
+            }
             let cpu = make(D3D12_DESCRIPTOR_HEAP_FLAG_NONE).with_context(|| {
                 format!(
                     "making the CPU-side view heap {} ({} slots, kind {})",
@@ -2990,16 +3087,24 @@ impl Player {
             }
         }
         self.descriptors = made;
-        if versions.len() > 1 {
-            self.notes.push(format!(
-                "{} versions of the descriptor heaps (views replaced during the frame)",
-                versions.len()
-            ));
-        }
-        if full > 0 {
+        if self.heap_patch {
+            let slots: usize = self.heap_patches.iter().map(Vec::len).sum();
+            let at: usize = self.heap_patches.iter().filter(|p| !p.is_empty()).count();
             self.note(format!(
-                "{full} versions of descriptor heaps had no room: earlier lists see later views"
+                "descriptor heaps are patched in place, one copy of each, before the submissions that change them: {slots} slot writes over {at} submissions (VICTORY_REPLAY_HEAP_PATCH=0: a copy per version)"
             ));
+        } else {
+            if versions.len() > 1 {
+                self.notes.push(format!(
+                    "{} versions of the descriptor heaps (views replaced during the frame)",
+                    versions.len()
+                ));
+            }
+            if full > 0 {
+                self.note(format!(
+                    "{full} versions of descriptor heaps had no room: earlier lists see later views"
+                ));
+            }
         }
         // Render target and depth views.
         let mut views: [HashSet<Slot>; 2] = Default::default();
@@ -3131,6 +3236,78 @@ impl Player {
                 "{refused} recorded views were a format or dimension their resource was not made with: their slots are null views, so what the capture held there is missing"
             ));
         }
+        Ok(())
+    }
+
+    /// The CPU handle of a slot of a heap this play made.
+    fn heap_slot(&self, heap: u32, i: u32) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
+        let (versions, step) = self.descriptors.get(&heap)?;
+        let v = versions.first()?;
+        // SAFETY: a heap this play made.
+        let start = unsafe { v.heap.GetCPUDescriptorHandleForHeapStart() };
+        Some(D3D12_CPU_DESCRIPTOR_HANDLE {
+            ptr: start.ptr + i as usize * *step as usize,
+        })
+    }
+
+    /// Whether a recorded heap is one of samplers (its views are made as
+    /// sampler views).
+    fn heap_is_sampler(&self, heap: u32) -> bool {
+        self.frame.descriptor_heaps.iter().any(|h| {
+            h.id == heap && h.kind == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER.0
+        })
+    }
+
+    /// Writes a submission's recorded descriptor slot writes into the one copy
+    /// of each heap they name (`VICTORY_REPLAY_HEAP_PATCH`): called after the
+    /// card is done with every list that came before (they may have seen the
+    /// old views, and a shader-visible heap is not written while in use) and
+    /// before this submission's lists run.
+    fn patch_views(&mut self, submit: usize, patches: &[(u32, u32, Slot)]) -> Result<()> {
+        let mut done = 0u64;
+        let mut heaps: HashSet<u32> = HashSet::new();
+        for (heap, i, s) in patches {
+            let Some(at) = self.heap_slot(*heap, *i) else {
+                continue;
+            };
+            let sampler = self.heap_is_sampler(*heap);
+            // SAFETY: a slot of a heap this play made, of the view's type.
+            let _ = unsafe { self.view(*heap, *i, s, at, sampler) }?;
+            done += 1;
+            heaps.insert(*heap);
+        }
+        self.patched += done;
+        if done > 0 {
+            tracing::info!(
+                "replay: {done} descriptor slots patched in before submission {submit} (heaps {heaps:?})"
+            );
+        }
+        Ok(())
+    }
+
+    /// Puts back what the slots the frame patched held at its start, so the
+    /// next loop starts from the frame's own heaps.
+    fn restore_views(&mut self) -> Result<()> {
+        if self.heap_initial.is_empty() {
+            return Ok(());
+        }
+        let initial: Vec<((u32, u32), Slot)> = self
+            .heap_initial
+            .iter()
+            .map(|(key, slot)| (*key, *slot))
+            .collect();
+        for ((heap, i), s) in initial {
+            let Some(at) = self.heap_slot(heap, i) else {
+                continue;
+            };
+            let sampler = self.heap_is_sampler(heap);
+            // SAFETY: a slot of a heap this play made, of the view's type.
+            let _ = unsafe { self.view(heap, i, &s, at, sampler) }?;
+        }
+        tracing::info!(
+            "replay: {} descriptor slots put back to the frame's start for the next loop",
+            self.heap_initial.len()
+        );
         Ok(())
     }
 
@@ -3778,6 +3955,9 @@ impl Player {
         if self.fresh {
             return Ok(());
         }
+        // The heaps were patched during the last loop: back to the frame's
+        // own views before it runs again.
+        self.restore_views()?;
         let restored: HashMap<u32, &ID3D12Resource> = if contents {
             self.masters.iter().map(|(id, m)| (*id, m)).collect()
         } else {
@@ -5229,6 +5409,9 @@ impl Player {
         let mut submissions: Vec<Vec<Option<ID3D12CommandList>>> = Vec::new();
         // What each list sent is, for `--wait-lists`.
         let mut names: Vec<String> = Vec::new();
+        // What each submission patches into the heaps before it runs (one
+        // copy of each heap, VICTORY_REPLAY_HEAP_PATCH).
+        let mut patches_at: Vec<Vec<(u32, u32, Slot)>> = Vec::new();
         let mut place = 0;
         // With `join_quiet`: whether the last submission may take the next
         // one's lists (it is the title's, not copies of ours), and the joints
@@ -5237,13 +5420,18 @@ impl Player {
         for (i, (delta, lists)) in s.steps.iter().enumerate() {
             if let Some(d) = delta {
                 submissions.push(vec![cast(&d.list)?]);
+                patches_at.push(Vec::new());
                 names.push(format!("the copies before submission {i}"));
                 open = false;
             }
             if lists.is_empty() {
                 continue;
             }
-            let joins = o.join_quiet && open && !submissions.is_empty() && joint < s.joints.len();
+            let joins = o.join_quiet
+                && !self.heap_patch
+                && open
+                && !submissions.is_empty()
+                && joint < s.joints.len();
             let mut all = Vec::new();
             if joins {
                 all.push(cast(&s.joints[joint].1)?);
@@ -5255,13 +5443,31 @@ impl Player {
                 names.push(format!("list {place} (submission {i})"));
                 place += 1;
             }
+            let step_patches = if self.heap_patch {
+                self.heap_patches.get(i).cloned().unwrap_or_default()
+            } else {
+                Vec::new()
+            };
             match submissions.last_mut() {
-                Some(last) if joins => last.extend(all),
-                _ => submissions.push(all),
+                Some(last) if joins => {
+                    last.extend(all);
+                    if let Some(p) = patches_at.last_mut() {
+                        p.extend(step_patches);
+                    }
+                }
+                _ => {
+                    submissions.push(all);
+                    patches_at.push(step_patches);
+                }
             }
             open = true;
         }
-        if o.join_parts > 0 {
+        if self.heap_patch && (o.join_parts > 0 || o.one_submit) {
+            tracing::warn!(
+                "the submissions are kept separate: patched descriptor heaps need the card waited for between them (--one-submit/--join-parts are not used)"
+            );
+        }
+        if o.join_parts > 0 && !self.heap_patch {
             // Rebuilt from the steps: per group, each submission's copies and
             // lists, a full wait before all but the first. (The host puts
             // the copies of parts prepared together in front of the first;
@@ -5291,7 +5497,7 @@ impl Player {
                 }
             }
         }
-        if o.one_submit {
+        if o.one_submit && !self.heap_patch {
             let mut all = Vec::new();
             for (i, lists) in submissions.into_iter().enumerate() {
                 if i > 0
@@ -5342,7 +5548,20 @@ impl Player {
         let wait_lists = o.wait_lists || o.trace;
         // SAFETY: closed lists whose last run has finished.
         unsafe {
-            for all in &submissions {
+            for (sub, all) in submissions.iter().enumerate() {
+                let patches = patches_at.get(sub).map_or(&[][..], Vec::as_slice);
+                if !patches.is_empty() {
+                    // Every list sent before may have seen the old views: the
+                    // card is done with them before the new ones are written
+                    // (a shader-visible heap is not written while in use).
+                    if let Err(e) = self.worker.idle() {
+                        return Err(anyhow!(e).context(format!(
+                            "the card was lost before patching the views in for submission {sub}{}",
+                            self.lost()
+                        )));
+                    }
+                    self.patch_views(sub, patches)?;
+                }
                 if !wait_lists {
                     if o.trace {
                         tracing::info!(
@@ -5483,6 +5702,12 @@ impl Player {
 
     /// The report after the last run.
     fn finish(&mut self, o: &Options, (built, mut report): (Sends, Report), stamps: &[Vec<u64>]) -> Result<Report> {
+        if self.patched > 0 {
+            report.notes.push(format!(
+                "{} descriptor slot writes were patched into the heaps before their submissions (VICTORY_REPLAY_HEAP_PATCH=0: a copy per version)",
+                self.patched
+            ));
+        }
         if o.detailed {
             self.detail(&built, stamps, o, &mut report);
         }
@@ -6054,6 +6279,51 @@ fn args_put_ahead(
     out
 }
 
+/// The slot a heap held at `i` at the frame's start, from the recorded runs
+/// (a run is `(first, count, slot)`: every slot of it holds `slot`).
+fn slot_at(runs: &HashMap<u32, Vec<(u32, u32, wire::Slot)>>, heap: u32, i: u32) -> wire::Slot {
+    let Some(runs) = runs.get(&heap) else {
+        return wire::Slot::EMPTY;
+    };
+    let k = runs.partition_point(|run| run.0 <= i);
+    match k.checked_sub(1).and_then(|k| runs.get(k)) {
+        Some((first, n, s)) if i - first < *n => *s,
+        _ => wire::Slot::EMPTY,
+    }
+}
+
+/// What each submission writes into the heaps, against what the frame's heaps
+/// held before it: the writes that change a slot (in order), and the value
+/// each changed slot had at the frame's start. A replay applies a submission's
+/// writes before it runs, with the card waited for in between, so one copy of
+/// each heap is enough: no version of a heap is a whole heap copy again.
+fn heap_writes(
+    runs: &HashMap<u32, Vec<(u32, u32, wire::Slot)>>,
+    submits: &[Vec<(u32, u32, wire::Slot)>],
+) -> (
+    HashMap<(u32, u32), wire::Slot>,
+    Vec<Vec<(u32, u32, wire::Slot)>>,
+) {
+    let mut now: HashMap<(u32, u32), wire::Slot> = HashMap::new();
+    let mut initial: HashMap<(u32, u32), wire::Slot> = HashMap::new();
+    let mut patches = Vec::with_capacity(submits.len());
+    for views in submits {
+        let mut list = Vec::new();
+        for (heap, i, s) in views {
+            if now.get(&(*heap, *i)) == Some(s) {
+                continue;
+            }
+            initial
+                .entry((*heap, *i))
+                .or_insert_with(|| slot_at(runs, *heap, *i));
+            now.insert((*heap, *i), *s);
+            list.push((*heap, *i, *s));
+        }
+        patches.push(list);
+    }
+    (initial, patches)
+}
+
 /// Whether a root view of the buffer `key` (resource and offset) is an
 /// unordered-access one: its memory has to be in the card's, which shaders
 /// may write (upload memory they may not). Otherwise the PC's memory does,
@@ -6580,6 +6850,87 @@ mod tests {
         assert!(args_put_ahead(&args, &next, &before).is_empty());
         // Another buffer is nothing to it.
         assert!(args_put_ahead(&args, &[(d(241, 0, 0x1000), 0u64)], &[]).is_empty());
+    }
+
+    #[test]
+    fn the_heap_patch_setting_is_named() {
+        assert!(heap_patch_from(None), "patched unless told otherwise");
+        assert!(!heap_patch_from(Some("0")));
+        assert!(!heap_patch_from(Some(" off ")));
+        assert!(!heap_patch_from(Some("no")));
+        assert!(heap_patch_from(Some("1")));
+        assert!(heap_patch_from(Some("on")));
+    }
+
+    #[test]
+    fn the_writes_of_a_submission_are_patched_in_before_it() {
+        let a = view(slot::SRV, 11, &[]);
+        let b = view(slot::SRV, 12, &[]);
+        let c = view(slot::SRV, 13, &[]);
+        let d = view(slot::UAV, 14, &[]);
+        let mut runs: HashMap<u32, Vec<(u32, u32, Slot)>> = HashMap::new();
+        runs.insert(7, vec![(0, 4, Slot::EMPTY)]);
+        let submits = vec![
+            vec![(7, 1, a), (7, 2, b)],
+            Vec::new(),
+            vec![(7, 1, c), (7, 5, d)],
+        ];
+        let (initial, patches) = heap_writes(&runs, &submits);
+        // The slots started as their runs say (a slot of no run: empty).
+        assert_eq!(initial.get(&(7, 1)), Some(&Slot::EMPTY));
+        assert_eq!(initial.get(&(7, 5)), Some(&Slot::EMPTY));
+        // A submission's writes come before it, and nowhere else.
+        assert_eq!(patches[0], vec![(7, 1, a), (7, 2, b)]);
+        assert!(patches[1].is_empty());
+        assert_eq!(patches[2], vec![(7, 1, c), (7, 5, d)]);
+        // Applying them in order: each submission sees the ones before it,
+        // and no later submission's writes.
+        let mut now = initial.clone();
+        let apply = |now: &mut HashMap<(u32, u32), Slot>, list: &[(u32, u32, Slot)]| {
+            for (h, i, s) in list {
+                now.insert((*h, *i), *s);
+            }
+        };
+        apply(&mut now, &patches[0]);
+        assert_eq!(now[&(7, 1)], a);
+        apply(&mut now, &patches[1]);
+        assert_eq!(now[&(7, 1)], a, "nothing changed between the two");
+        apply(&mut now, &patches[2]);
+        assert_eq!(now[&(7, 1)], c, "a later write replaces it");
+        assert_eq!(now[&(7, 5)], d);
+        // Patch-vs-version equivalence: what a copy of the heap per version
+        // would hold after each submission is what the patches in order give.
+        let mut state = initial.clone();
+        let mut after_each: Vec<HashMap<(u32, u32), Slot>> = Vec::new();
+        for list in &patches {
+            for (h, i, s) in list {
+                state.insert((*h, *i), *s);
+            }
+            after_each.push(state.clone());
+        }
+        let mut patched = initial.clone();
+        for (sub, list) in patches.iter().enumerate() {
+            for (h, i, s) in list {
+                patched.insert((*h, *i), *s);
+            }
+            assert_eq!(patched, after_each[sub], "after submission {sub}");
+        }
+        // A write that does not change the slot is not a patch.
+        let same = vec![(7, 1, c), (7, 2, b)];
+        let (initial2, patches2) = heap_writes(
+            &runs,
+            &submits[..1]
+                .iter()
+                .cloned()
+                .chain([same])
+                .collect::<Vec<_>>(),
+        );
+        assert_eq!(
+            patches2[1],
+            vec![(7, 1, c)],
+            "the same value again is no write"
+        );
+        assert_eq!(initial2.len(), 2);
     }
 
     #[test]

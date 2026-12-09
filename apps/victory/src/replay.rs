@@ -466,6 +466,7 @@ pub(crate) fn run(r: Replay) -> Result<()> {
         trace_list: r.trace_list.or(Options::default().trace_list),
         // `VICTORY_REPLAY_MEMORY` (`--memory` is not a flag: an experiment).
         memory: Options::default().memory,
+        heap_patch: Options::default().heap_patch,
     };
     if r.load_only {
         let player = play::Player::load(&r.folder, &options)?;
