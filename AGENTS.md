@@ -31,6 +31,15 @@ the process we lost the most time to in practice; follow them literally.
    down (proposal.md or research/*.md) with the evidence and the next test that
    would decide it. Quitting on "inconclusive" without that research is not
    allowed.
+5. **Announce every single title launch.** Before **each** launch of
+   `victory.exe` / `game_scarlett_master.exe` — including every run inside a
+   multi-run script, bench, A/B, gate, or warm step — say in one line: (a) why
+   it is launched, (b) which arm/switch/route/cache it uses, (c) what it is
+   expected to produce, and (d) that it will be stopped afterwards. If a tool
+   would launch N times, state all N launches up front, one line each. Never
+   launch the title silently, never trust a script's internal launches, and
+   never give a single blanket statement for a batch of launches. If the user
+   doesn't know a launch was coming, that is a rule violation.
 
 ## 1. Performance / A/B testing gate
 
