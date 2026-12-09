@@ -3429,6 +3429,33 @@ fn dualsense_section(ui: &mut egui::Ui, state: &mut MenuState, inspector: &mut I
             reset_entry: None,
         };
     }
+
+    let rumble = victory_core::pad::trigger_rumble();
+    let mut rumble_picked = rumble;
+    let rumble_active = glass_row(
+        ui,
+        state,
+        "dualsense.trigger_rumble",
+        "Trigger rumble",
+        Some(("The game's trigger motors as vibration in a free trigger", DIM)),
+        Some(("LIVE", TEAL_SOFT, TEAL)),
+        rumble != victory_core::pad::trigger_rumble_start(),
+        |ui| {
+            vice_toggle(ui, &mut rumble_picked);
+        },
+    );
+    if rumble_picked != rumble {
+        victory_core::pad::set_trigger_rumble(rumble_picked);
+        super::save("ds_trigger_rumble", if rumble_picked { "1" } else { "0" });
+        tracing::info!(on = rumble_picked, "menu: the DualSense's trigger rumble");
+    }
+    if rumble_active {
+        *inspector = InspectorInfo {
+            title: "DualSense Trigger Rumble".to_owned(),
+            body: "The game drives an Xbox pad's trigger motors too. With this on, a trigger without an adaptive effect of its own vibrates with them, at the trigger strength above; an adaptive effect always comes first. Applies at once and is remembered for future runs; VICTORY_DS_TRIGGER_RUMBLE=0 turns it off at start.".to_owned(),
+            reset_entry: None,
+        };
+    }
 }
 
 fn ray_tracing_section(ui: &mut egui::Ui, state: &mut MenuState, inspector: &mut InspectorInfo) {

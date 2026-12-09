@@ -77,6 +77,25 @@ pub(crate) fn rumble_sink() -> Option<RumbleSink> {
     (at != 0).then(|| unsafe { std::mem::transmute::<usize, RumbleSink>(at) })
 }
 
+/// A sink for `SetRumbleState`'s trigger-motor levels (left, right; each
+/// `0.0..=1.0`): the loader's DualSense writer plays them on the adaptive
+/// triggers (XInput and the HID rumble report have no trigger motors).
+pub type TriggerRumbleSink = fn(left: f32, right: f32);
+
+static TRIGGER_RUMBLE_SINK: AtomicUsize = AtomicUsize::new(0);
+
+/// Registers (or with `None`, clears) the trigger rumble sink.
+pub fn set_trigger_rumble_sink(sink: Option<TriggerRumbleSink>) {
+    TRIGGER_RUMBLE_SINK.store(sink.map_or(0, |f| f as usize), Ordering::Release);
+}
+
+fn trigger_rumble_sink() -> Option<TriggerRumbleSink> {
+    let at = TRIGGER_RUMBLE_SINK.load(Ordering::Acquire);
+    // SAFETY: only `set_trigger_rumble_sink` stores, and only a real
+    // `fn(f32, f32)` address it was given; a cleared sink is zero.
+    (at != 0).then(|| unsafe { std::mem::transmute::<usize, TriggerRumbleSink>(at) })
+}
+
 /// Feeds one `WM_INPUT` message to the KB+M raw sink. No-op unless the layer
 /// registered it (`VICTORY_KBM_GTA=1` and `VICTORY_MOUSE_RAW` not zero).
 #[cfg(windows)]
@@ -1779,10 +1798,11 @@ fn log_rumble(device: usize, levels: [f32; 4]) {
     }
 }
 
-// shortcut: trigger motors are dropped (XInput has none). The host API that
-// drives them without a redistributable is Windows.Gaming.Input (WinRT
-// `Gamepad.Vibration`), which needs WinRT bindings this crate lacks outside
-// diagnostics builds; the title sends trigger levels in slot 0x50.
+// shortcut: trigger motors go only to the trigger rumble sink (a DualSense's
+// adaptive triggers); an Xbox pad's are dropped (XInput has none). The host
+// API that drives them without a redistributable is Windows.Gaming.Input
+// (WinRT `Gamepad.Vibration`), which needs WinRT bindings this crate lacks
+// outside diagnostics builds; the title sends trigger levels in slot 0x50.
 extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
     // SAFETY: one of our devices.
     let device = unsafe { &*this };
@@ -1797,7 +1817,10 @@ extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
         unsafe { *params }
     };
     log_rumble(device.index, levels);
-    let [low, high, ..] = levels;
+    let [low, high, left_trigger, right_trigger] = levels;
+    if let Some(sink) = trigger_rumble_sink() {
+        sink(left_trigger, right_trigger);
+    }
     let speed = |level: f32| (level.clamp(0.0, 1.0) * f32::from(u16::MAX)) as u16;
     let mut source = lock(&device.hub().source);
     if one_pad {

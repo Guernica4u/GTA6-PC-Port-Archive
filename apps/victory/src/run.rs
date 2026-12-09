@@ -412,7 +412,17 @@ pub fn run(
                     .and_then(|s| victory_core::pad::TriggerStrength::parse(&s))
             })
             .unwrap_or_default();
-        victory_core::pad::init_trigger_settings(strength, true);
+        let switch = |v: &str| match v.trim() {
+            "1" => Some(true),
+            "0" => Some(false),
+            _ => None,
+        };
+        let trigger_rumble = std::env::var("VICTORY_DS_TRIGGER_RUMBLE")
+            .ok()
+            .and_then(|v| switch(&v))
+            .or_else(|| victory_gpu::overlay::saved_setting("ds_trigger_rumble").and_then(|v| switch(&v)))
+            .unwrap_or(true);
+        victory_core::pad::init_trigger_settings(strength, trigger_rumble);
         let style = match std::env::var("VICTORY_PROMPTS") {
             Ok(style) if style.eq_ignore_ascii_case("auto") => Some(Style::Auto),
             Ok(style) if style.eq_ignore_ascii_case("playstation") => Some(Style::PlayStation),
@@ -811,6 +821,13 @@ pub fn run(
         victory_hle::modules::gameinput::set_rumble_sink(Some(
             victory_loader::haptics::rumble_sink,
         ));
+        // The title's trigger-motor levels, played on a DualSense's free
+        // triggers (VICTORY_DUALSENSE, which the pad effects above read).
+        if victory_core::pad::trigger_settings_shown() {
+            victory_hle::modules::gameinput::set_trigger_rumble_sink(Some(
+                victory_loader::dualsense::set_trigger_rumble,
+            ));
+        }
         victory_loader::haptics::set_streaming_reporter(Some(|on| {
             victory_hle::modules::gameinput::set_usb_haptics_streaming(on)
         }));

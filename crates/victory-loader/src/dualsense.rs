@@ -220,11 +220,70 @@ pub fn scaled(effect: Trigger, strength: TriggerStrength) -> Trigger {
     }
 }
 
-/// The triggers the pad is sent for the title's effects `title`: those
-/// effects at the player's trigger strength.
+/// A trigger motor's rumble level (`0.0..=1.0`) as a step, 0 (still) to 7.
 #[must_use]
-pub fn triggers_to_send(title: [Option<Trigger>; 2], strength: TriggerStrength) -> [Option<Trigger>; 2] {
-    title.map(|t| t.map(|t| scaled(t, strength)))
+pub fn rumble_step(level: f32) -> u8 {
+    if level.is_finite() && level > 0.0 {
+        (level.min(1.0) * 7.0).round() as u8
+    } else {
+        0
+    }
+}
+
+/// A trigger rumble step (1 to 7) as the trigger's own vibration: along the
+/// whole pull, stronger and faster with the step, amplitude 2-8 at 35-80 Hz
+/// (after gamingwithhomie/larp 658645a). Amplitude 1 is never used: a
+/// vibration on every zone at the lowest force latches as resistance.
+#[must_use]
+pub fn rumble_effect(step: u8) -> Trigger {
+    let step = step.clamp(1, 7);
+    Trigger::Vibration {
+        position: 0,
+        amplitude: step + 1,
+        frequency: 28 + ((u16::from(step) * 52 + 3) / 7) as u8,
+    }
+}
+
+/// The triggers the pad is sent, per trigger: the title's own effect at the
+/// player's strength when it has one; else, with trigger rumble on, the
+/// title's trigger-motor rumble (`rumble`, steps) as a vibration at that
+/// strength; else free. A trigger the title never set and that has no
+/// rumble to stop stays as it is (`None`).
+#[must_use]
+pub fn triggers_to_send(
+    title: [Option<Trigger>; 2],
+    rumble: [u8; 2],
+    strength: TriggerStrength,
+    rumble_on: bool,
+) -> [Option<Trigger>; 2] {
+    std::array::from_fn(|i| match title[i] {
+        Some(effect) if effect != Trigger::Off => Some(scaled(effect, strength)),
+        _ if rumble_on && rumble[i] > 0 => Some(match scaled(rumble_effect(rumble[i]), strength) {
+            Trigger::Vibration { amplitude, .. } if amplitude < 2 => Trigger::Off,
+            effect => effect,
+        }),
+        // Free: and a rumble that just stopped (or was switched off) stops.
+        own => own.or((rumble_on || rumble[i] > 0).then_some(Trigger::Off)),
+    })
+}
+
+/// The title's trigger-motor rumble now, as steps (left, right).
+static TRIGGER_RUMBLE: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
+
+/// The title's trigger-motor rumble steps now (left, right).
+fn trigger_rumble_steps() -> [u8; 2] {
+    TRIGGER_RUMBLE.load(std::sync::atomic::Ordering::Relaxed).to_le_bytes()
+}
+
+/// `SetRumbleState`'s trigger-motor levels (gameinput's trigger rumble sink):
+/// shown on the triggers when their step changes.
+pub fn set_trigger_rumble(left: f32, right: f32) {
+    let steps = u16::from_le_bytes([rumble_step(left), rumble_step(right)]);
+    if TRIGGER_RUMBLE.swap(steps, std::sync::atomic::Ordering::Relaxed) != steps
+        && victory_core::pad::trigger_rumble()
+    {
+        refresh();
+    }
 }
 
 /// What the controller should show; `None` where the title has not said.
@@ -693,9 +752,8 @@ pub fn show(out: Output) {
     }
 }
 
-/// Writes the latest output again, as the trigger settings now make it (a
-/// trigger setting changed in the menu).
-#[cfg(windows)]
+/// Writes the latest output again, as the trigger settings and trigger
+/// rumble now make it.
 fn refresh() {
     WANTED.lock().unwrap_or_else(|e| e.into_inner()).1 = false;
     CHANGED.notify_one();
@@ -923,7 +981,12 @@ pub fn start() {
                     // per connection, before the first colour.
                     let mut written = Ok(());
                     let mut out = out;
-                    out.triggers = triggers_to_send(out.triggers, victory_core::pad::trigger_strength());
+                    out.triggers = triggers_to_send(
+                        out.triggers,
+                        trigger_rumble_steps(),
+                        victory_core::pad::trigger_strength(),
+                        victory_core::pad::trigger_rumble(),
+                    );
                     if d.kind == Kind::DualSense {
                         if !released {
                             written = handle.write(&light_bar_release_report(d, next_seq()));
@@ -1016,7 +1079,41 @@ mod tests {
         let weak = encode(scaled(Trigger::MultiFeedback([0, 0, 0, 0, 0, 0, 2, 3, 2, 8]), Weak));
         assert_eq!((full[0], full[1..3].to_vec()), (weak[0], weak[1..3].to_vec()));
         // Triggers the title has not set stay unset.
-        assert_eq!(triggers_to_send([None, Some(weapon)], Off), [None, Some(Trigger::Off)]);
+        assert_eq!(triggers_to_send([None, Some(weapon)], [0, 0], Off, false), [None, Some(Trigger::Off)]);
+    }
+
+    /// Trigger rumble plays on a trigger with no effect of its own, at the
+    /// player's strength, and stops (the trigger freed) when it ends.
+    #[test]
+    fn trigger_rumble_fills_a_trigger_without_an_effect() {
+        use victory_core::pad::TriggerStrength::{Medium, Off, Strong, Weak};
+        let weapon = Trigger::Weapon { start: 2, end: 6, strength: 8 };
+        assert_eq!(rumble_step(0.0), 0);
+        assert_eq!(rumble_step(0.05), 0);
+        assert_eq!(rumble_step(0.5), 4);
+        assert_eq!(rumble_step(1.5), 7);
+        assert_eq!(rumble_step(f32::NAN), 0);
+        assert_eq!(rumble_effect(1), Trigger::Vibration { position: 0, amplitude: 2, frequency: 35 });
+        assert_eq!(rumble_effect(7), Trigger::Vibration { position: 0, amplitude: 8, frequency: 80 });
+        // The title's effect wins on its trigger; the other trigger rumbles.
+        assert_eq!(
+            triggers_to_send([None, Some(weapon)], [4, 4], Strong, true),
+            [Some(rumble_effect(4)), Some(weapon)]
+        );
+        // A trigger the title freed (Off) rumbles too.
+        assert_eq!(triggers_to_send([Some(Trigger::Off), None], [7, 0], Strong, true)[0], Some(rumble_effect(7)));
+        // At a weaker strength the vibration is weaker; too weak to feel, free.
+        assert_eq!(
+            triggers_to_send([None, None], [7, 0], Medium, true)[0],
+            Some(Trigger::Vibration { position: 0, amplitude: 6, frequency: 80 })
+        );
+        assert_eq!(triggers_to_send([None, None], [2, 0], Weak, true)[0], Some(Trigger::Off));
+        assert_eq!(triggers_to_send([None, None], [7, 7], Off, true), [Some(Trigger::Off); 2]);
+        // Rumble over, or switched off while it played: the trigger is freed.
+        assert_eq!(triggers_to_send([None, None], [0, 0], Strong, true), [Some(Trigger::Off); 2]);
+        assert_eq!(triggers_to_send([None, None], [5, 0], Strong, false), [Some(Trigger::Off), None]);
+        // Switched off and still: untouched.
+        assert_eq!(triggers_to_send([None, None], [0, 0], Strong, false), [None, None]);
     }
 
     #[test]
