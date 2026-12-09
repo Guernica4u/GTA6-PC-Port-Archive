@@ -820,6 +820,12 @@ extern "system" fn close_container(_: This, container: *mut Container) {
     take(container);
 }
 
+/// The size `enumerate_blobs` may report: the API's field is a `u32`, so a
+/// larger blob has no honest size and is left out rather than wrapped.
+fn reportable_size(size: u64) -> Option<u32> {
+    u32::try_from(size).ok()
+}
+
 extern "system" fn enumerate_blobs(
     _: This,
     container: *const Container,
@@ -837,10 +843,19 @@ extern "system" fn enumerate_blobs(
         version.map(|v| v.sizes()).unwrap_or_default()
     };
     for (name, size) in blobs.into_iter().filter(|(n, _)| n.starts_with(&prefix)) {
+        let Some(size) = reportable_size(size) else {
+            tracing::warn!(
+                container = &c.name,
+                blob = &name,
+                size,
+                "game save: blob too large to report, skipped"
+            );
+            continue;
+        };
         let name = cstring(&name);
         let info = BlobInfo {
             name: name.as_ptr(),
-            size: size as u32,
+            size,
         };
         if !callback(&info, context) {
             break;
@@ -1072,6 +1087,52 @@ mod tests {
         // Replacing a blob of the same size fits a full quota.
         assert_eq!(no_room(mb, mb, QUOTA, 100 * mb), None);
         assert_eq!(no_room(mb, 0, 0, mb), None);
+    }
+
+    /// A blob past `u32::MAX` has no honest size for the API's `u32` field:
+    /// it must be refused, not reported as a wrapped value.
+    #[test]
+    fn oversized_blob_is_refused_not_wrapped() {
+        assert_eq!(reportable_size(4_294_967_297), None);
+        // The pre-fix `size as u32` reported this wrapped value.
+        assert_eq!(4_294_967_297_u64 as u32, 1);
+        assert_eq!(reportable_size(u32::MAX as u64), Some(u32::MAX));
+        assert_eq!(reportable_size(16 * 1024 * 1024), Some(16 * 1024 * 1024));
+    }
+
+    /// `enumerate_blobs` reports each kept blob's size as the API's `u32`,
+    /// in the manifest's order, and filters by the title's prefix.
+    #[test]
+    fn enumerate_blobs_reports_each_blob_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        assert_eq!(
+            update(root, "one", &[("a", Some("old a")), ("b", Some("old b"))]),
+            S_OK
+        );
+        let container = give(Provider { root: root.into() }.container("Slot"));
+        extern "system" fn seen(info: *const BlobInfo, context: *mut c_void) -> bool {
+            // SAFETY: valid during the callback; the context is the test's vector.
+            let (info, out) = unsafe { (&*info, &mut *context.cast::<Vec<(String, u32)>>()) };
+            out.push((text(info.name).unwrap(), info.size));
+            true
+        }
+        let mut found: Vec<(String, u32)> = Vec::new();
+        let context = (&raw mut found).cast();
+        assert_eq!(
+            enumerate_blobs(std::ptr::null(), container, std::ptr::null(), context, Some(seen)),
+            S_OK
+        );
+        assert_eq!(found, [("a".into(), 5), ("b".into(), 5)]);
+        // A prefix reports only the blobs whose name starts with it.
+        found.clear();
+        let context = (&raw mut found).cast();
+        assert_eq!(
+            enumerate_blobs(std::ptr::null(), container, c"a".as_ptr(), context, Some(seen)),
+            S_OK
+        );
+        assert_eq!(found, [("a".into(), 5)]);
+        take(container);
     }
 
     fn update(root: &Path, display: &str, changes: &[(&str, Option<&str>)]) -> HRESULT {
