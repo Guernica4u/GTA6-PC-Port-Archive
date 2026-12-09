@@ -136,8 +136,8 @@ pub(crate) fn final_only() -> bool {
 
 /// Since the last frame line, by the places of [`BATCHES`] named below:
 /// batches opened (a pass each), and why open batches ended or were kept.
-pub(crate) static BATCHES: [std::sync::atomic::AtomicU64; 8] =
-    [const { std::sync::atomic::AtomicU64::new(0) }; 8];
+pub(crate) static BATCHES: [std::sync::atomic::AtomicU64; 9] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 9];
 /// A batch opened.
 pub(crate) const OPENED: usize = 0;
 /// A barrier group of the title ended one.
@@ -155,6 +155,8 @@ pub(crate) const BY_SOURCE: usize = 5;
 pub(crate) const BY_COPY: usize = 6;
 /// A sync of the title outside its barrier groups ended one.
 pub(crate) const BY_SYNC: usize = 7;
+/// A draw read arguments after a compute write.
+pub(crate) const BY_COMPUTE_WRITE: usize = 8;
 
 /// Counts one at `what` of [`BATCHES`].
 pub(crate) fn count(what: usize) {
@@ -163,14 +165,15 @@ pub(crate) fn count(what: usize) {
 
 /// The frame line of the batches: per frame of the last `frames`.
 pub(crate) fn kept_line(frames: f64) {
-    let [opened, group, kept, list, full, source, copy, sync] = BATCHES
+    let counts = BATCHES
         .each_ref()
         .map(|c| c.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames);
+    let [opened, group, kept, list, full, source, copy, sync, compute_write] = counts;
     if opened > 0.0 {
         tracing::info!(
             "clamp batches per frame: {opened:.0} opened (a pass each); ended by a barrier group of the title \
              {group:.1}, a new list {list:.1}, a full table {full:.1}, a source not in the table {source:.1}, \
-             a copy {copy:.1}, a sync {sync:.1}; {kept:.0} kept across a group that named no arguments final \
+             a copy {copy:.1}, a sync {sync:.1}, a compute write before a draw {compute_write:.1}; {kept:.0} kept across a group that named no arguments final \
              (VICTORY_BATCH_FINAL: {}); the pass: {}",
             if final_only() { "on" } else { "off" },
             super::batch_shape()

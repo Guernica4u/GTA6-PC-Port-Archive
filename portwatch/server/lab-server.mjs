@@ -87,7 +87,7 @@ async function send(res, response, head) {
 
 const server = http.createServer(async (req, res) => {
   try {
-    const url = new URL(req.url, `https://${req.headers.host || 'portwatch-vi.xyz'}`);
+    const url = new URL(req.url, 'https://portwatch-vi.xyz');
     const headers = new Headers();
     for (const [k, v] of Object.entries(req.headers)) {
       if (Array.isArray(v)) v.forEach((x) => headers.append(k, x));
@@ -135,7 +135,9 @@ const server = http.createServer(async (req, res) => {
 });
 
 server.keepAliveTimeout = 65_000; // longer than nginx's upstream keepalive
-server.listen(PORT, '127.0.0.1', () => console.log(`PortWatch Lab API on 127.0.0.1:${PORT}, database ${process.env.LAB_DB_PATH || '/srv/lab/data/lab.db'}`));
+server.headersTimeout = 10_000;
+server.requestTimeout = 30_000;
+server.listen(PORT, '127.0.0.1', 4096, () => console.log(`PortWatch Lab API on 127.0.0.1:${PORT}, database ${process.env.LAB_DB_PATH || '/srv/lab/data/lab.db'}`));
 
 function stop() {
   server.close();

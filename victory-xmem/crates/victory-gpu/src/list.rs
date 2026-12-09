@@ -324,11 +324,11 @@ unsafe impl Send for Idle {}
 #[cfg(windows)]
 static IDLE: std::sync::Mutex<(Vec<Idle>, u64)> = std::sync::Mutex::new((Vec::new(), 0));
 
-/// The most host lists kept idle (sized for 512 lists in flight landing in
-/// bursts without dropping and recreating hundreds of allocators/sec), and the
-/// most upload memory they may keep between them.
+/// The most host lists kept idle (sized for steady-state flight bursts without
+/// hoarding ~2,000 command allocators and ~200 MB of `card_pool` buffers in
+/// VRAM/GTT), and the most upload memory they may keep between them.
 #[cfg(windows)]
-const IDLE_MOST: (usize, u64) = (1536, 512 << 20);
+const IDLE_MOST: (usize, u64) = (512, 256 << 20);
 
 /// Cleared draw states of recycled lists, keeping their internal vector and
 /// hash-map capacities so detached lists do not re-grow them every recording.

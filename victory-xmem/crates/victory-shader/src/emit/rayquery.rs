@@ -1,3 +1,14 @@
+//! SPDX-License-Identifier: GPL-3.0-or-later
+//! Part of VIctory-xmem (`https://github.com/lobomfz/VIctory-xmem`) — Hardware Ray Tracing (DXR 1.1).
+//!
+//! # Provenance & Credits
+//! - Project: VIctory-xmem (created by lobomfz; maintained by Tim van Oudheusden and goldfishdev).
+//! - Original `RayQuery` lifting: dakisback2 (`VIctory-Nvidia-Linux` 85b0b11b / 5485daf7),
+//!   ported via Leslie-d-a (`VIctory-NVIDIA-HWRT` 570a7f7c / hwrt 7fdb87fa), dyshay
+//!   (VIctory-NVIDIA PR #3706), and LOCKhart07.
+//! - Consolidation & natural-loop / dominator-chain acceleration into VIctory-xmem:
+//!   Tommie Hansen (@tommiehansen) (PR #825, commit 6e67617).
+//!
 //! Hardware DXR 1.1 `RayQuery` lifting for GFX10 BVH traversal loops
 //! (`VICTORY_HW_RT=1`).
 //!
@@ -336,6 +347,8 @@ pub(super) fn lowering_refused(e: &crate::ShaderError) -> String {
 }
 
 impl Plan {
+    /// Returns `true` when at least one traversal loop in the shader was lifted to DXR `RayQuery`
+    /// (VIctory-xmem HWRT — dakisback2, Leslie-d-a, dyshay, LOCKhart07, Tommie Hansen, PR #825).
     pub(super) fn is_active(&self) -> bool {
         !self.query_list.is_empty()
     }
@@ -374,7 +387,8 @@ impl Plan {
 }
 
 // ---------------------------------------------------------------------------
-// SSA & IR Analysis Helpers
+// VIctory-xmem HWRT — SSA & IR Analysis Helpers
+// (dakisback2, Leslie-d-a, dyshay, LOCKhart07; loop/dominator speedup by Tommie Hansen #825)
 // ---------------------------------------------------------------------------
 
 struct IrIndex<'a> {
@@ -394,6 +408,8 @@ struct IrIndex<'a> {
 }
 
 impl<'a> IrIndex<'a> {
+    /// Builds def/use maps, reverse post-order ranks, and immediate dominators for `p`
+    /// (VIctory-xmem HWRT — dakisback2, Leslie-d-a, Tommie Hansen, PR #825).
     fn build(p: &'a Program) -> Self {
         let mut def_inst = HashMap::new();
         let mut def_phi = HashMap::new();
@@ -436,6 +452,8 @@ impl<'a> IrIndex<'a> {
         }
     }
 
+    /// Returns `true` if block `a` dominates block `b` via the immediate-dominator chain
+    /// (VIctory-xmem HWRT — accelerated by Tommie Hansen, PR #825).
     fn dominates(&self, a: usize, mut b: usize) -> bool {
         if self.rpo.get(a).copied().unwrap_or(usize::MAX) == usize::MAX
             || self.rpo.get(b).copied().unwrap_or(usize::MAX) == usize::MAX
@@ -457,7 +475,7 @@ impl<'a> IrIndex<'a> {
     }
 
     /// Computes the natural loop for header `h` (union of all back-edges `u -> h`
-    /// where `h` dominates `u`).
+    /// where `h` dominates `u`) (VIctory-xmem HWRT — accelerated by Tommie Hansen, PR #825).
     fn natural_loop(&self,h:usize)->Option<HashSet<usize>> {
         let rank=self.rpo[h];
         if rank==usize::MAX {return None;}
@@ -510,7 +528,8 @@ impl<'a> IrIndex<'a> {
         Some(body)
     }
 
-    /// Finds the innermost natural loop containing `target_block`.
+    /// Finds the innermost natural loop containing `target_block`
+    /// (VIctory-xmem HWRT — accelerated by Tommie Hansen, PR #825).
     fn innermost_loop_containing(&self, target_block: usize) -> Option<(usize, HashSet<usize>)> {
         if self.rpo.get(target_block).copied().unwrap_or(usize::MAX)==usize::MAX {
             return None;
@@ -746,11 +765,13 @@ fn primary_write(inst: &Inst) -> Option<Value> {
 }
 
 // ---------------------------------------------------------------------------
-// Main Analysis Entry Point
+// VIctory-xmem HWRT — Main Analysis Entry Point
+// (dakisback2, Leslie-d-a, dyshay, LOCKhart07, Tommie Hansen #825)
 // ---------------------------------------------------------------------------
 
 /// Analyzes `parts` and builds a [`Plan`] lifting every fully-verified BVH
-/// traversal loop into DXIL `RayQuery`.
+/// traversal loop into DXIL `RayQuery`
+/// (VIctory-xmem HWRT — dakisback2, Leslie-d-a, dyshay, LOCKhart07, Tommie Hansen, PR #825).
 pub(super) fn analyze(parts: &Parts<'_>) -> Plan {
     let mut plan = Plan::default();
     if !super::super::hw_rt()
@@ -1785,7 +1806,8 @@ fn finalize_candidate(
 }
 
 // ---------------------------------------------------------------------------
-// Step 4: TLAS Source Tracing
+// VIctory-xmem HWRT — Step 4: TLAS Source Tracing
+// (dakisback2, Leslie-d-a, dyshay, LOCKhart07, Tommie Hansen #825)
 // ---------------------------------------------------------------------------
 
 enum TlasKind {
@@ -1803,6 +1825,8 @@ struct TlasInfo {
     tlas_shr8_lo_vals: HashSet<Value>,
 }
 
+/// Traces a Template A (`image_bvh64_intersect_ray`) TLAS descriptor source back to its
+/// root SRV / table slot and pre-loop root pointer load (VIctory-xmem HWRT — PR #825).
 fn trace_tlas_source(
     parts: &Parts<'_>,
     ir: &IrIndex<'_>,
@@ -2185,7 +2209,8 @@ fn find_bvh32_active_mask_and_preloop(
 }
 
 // ---------------------------------------------------------------------------
-// Step 5: Leaf / Instance Fetch Block
+// VIctory-xmem HWRT — Step 5: Leaf / Instance Fetch Block
+// (dakisback2, Leslie-d-a, dyshay, LOCKhart07, Tommie Hansen #825)
 // ---------------------------------------------------------------------------
 
 struct LeafFetchInfo {
@@ -2247,6 +2272,8 @@ fn expand_forward_in_loop(
     set
 }
 
+/// Recognizes the Template B (`bvh32`) leaf/instance fetch block and triangle DWORD loads
+/// (VIctory-xmem HWRT — PR #825).
 fn find_leaf_fetch_info_bvh32(
     ir: &IrIndex<'_>,
     inner_bvh: Site,
@@ -2333,6 +2360,8 @@ fn find_leaf_fetch_info_bvh32(
     })
 }
 
+/// Recognizes the Template A (`bvh64`) leaf/instance fetch block feeding instance and
+/// triangle handling (VIctory-xmem HWRT — PR #825).
 fn find_leaf_fetch_info(
     ir: &IrIndex<'_>,
     bvh_site: Site,
@@ -2425,7 +2454,8 @@ fn find_leaf_fetch_info(
 }
 
 // ---------------------------------------------------------------------------
-// Step 6: Instance Block (`kind == 6`): Mask & Cull/Opacity Flags
+// VIctory-xmem HWRT — Step 6: Instance Block (`kind == 6`): Mask & Cull/Opacity Flags
+// (dakisback2, Leslie-d-a, dyshay, LOCKhart07, Tommie Hansen #825)
 // ---------------------------------------------------------------------------
 
 struct InstanceBlockInfo {
@@ -2440,6 +2470,8 @@ struct InstanceBlockInfo {
     flags_bfi_val: Value,
 }
 
+/// Extracts Template A (`bvh64`) instance mask, cull flags, and opacity flags from the
+/// instance-node block (`kind == 6`) (VIctory-xmem HWRT — PR #825).
 fn find_instance_block_info(
     ir: &IrIndex<'_>,
     leaf: &LeafFetchInfo,
@@ -2896,7 +2928,8 @@ fn extract_cull_opacity_from_bfi60(
 }
 
 // ---------------------------------------------------------------------------
-// Step 7: Triangle Hit Block & Optional Non-Opaque Candidate Callback
+// VIctory-xmem HWRT — Step 7: Triangle Hit Block & Optional Non-Opaque Candidate Callback
+// (dakisback2, Leslie-d-a, dyshay, LOCKhart07, Tommie Hansen #825)
 // ---------------------------------------------------------------------------
 
 struct TriHitInfo {
@@ -2920,6 +2953,8 @@ struct TriHitInfo {
     hit_and_cb_blocks: HashSet<usize>,
 }
 
+/// Recognizes triangle-hit commit logic, ray flags (`ACCEPT_FIRST_HIT_AND_END_SEARCH`),
+/// and any inlined non-opaque candidate callback subgraph (VIctory-xmem HWRT — PR #825).
 #[allow(clippy::too_many_arguments)]
 fn find_triangle_hit_info(
     parts: &Parts<'_>,
@@ -4066,7 +4101,8 @@ fn callback_sites(p: &Program, cb: &Callback) -> Vec<Site> {
 }
 
 // ---------------------------------------------------------------------------
-// Step 8: Live-Out & User Accumulator Classification
+// VIctory-xmem HWRT — Step 8: Live-Out & User Accumulator Classification
+// (dakisback2, Leslie-d-a, dyshay, LOCKhart07, Tommie Hansen #825)
 // ---------------------------------------------------------------------------
 
 /// Returns true if `inst` explicitly reads `reg` as a source operand (not merely
@@ -4465,6 +4501,8 @@ fn compute_live_outside(
     obs.into_keys().collect()
 }
 
+/// Classifies every value live outside the traversal loop into DXR `RayQuery` committed
+/// state, callback accumulators, or proven-disjoint scratch (VIctory-xmem HWRT — PR #825).
 #[allow(clippy::too_many_arguments)]
 fn classify_live_outs(
     ir: &IrIndex<'_>,
@@ -5616,9 +5654,12 @@ fn reads_only_off_loop_lanes(
 }
 
 // ---------------------------------------------------------------------------
-// Step 9: Attribute Load Recognition (Candidate & Committed)
+// VIctory-xmem HWRT — Step 9: Attribute Load Recognition (Candidate & Committed)
+// (dakisback2, Leslie-d-a, dyshay, LOCKhart07, Tommie Hansen #825)
 // ---------------------------------------------------------------------------
 
+/// Recognizes candidate and committed BVH/instance/triangle memory loads that map onto
+/// native DXR `RayQuery` state getters (VIctory-xmem HWRT — PR #825).
 #[allow(clippy::too_many_arguments)]
 fn find_attr_loads(
     ir: &IrIndex<'_>,
@@ -7145,7 +7186,8 @@ fn blas_base_has_unhandled_load(
 }
 
 // ---------------------------------------------------------------------------
-// Step 10: Dead Pre-Loop Setup Elimination
+// VIctory-xmem HWRT — Step 10: Dead Pre-Loop Setup Elimination
+// (dakisback2, Leslie-d-a, dyshay, LOCKhart07, Tommie Hansen #825)
 // ---------------------------------------------------------------------------
 
 /// Marks pre-loop TLAS+48 root load and LDS stack-init `ds_write_b32` /
@@ -7399,11 +7441,13 @@ fn only_feeds_loop(ir: &IrIndex<'_>, start: Value, loop_blocks: &HashSet<usize>)
 }
 
 // ---------------------------------------------------------------------------
-// DXIL `RayQuery` Emission inside `Lower`
+// VIctory-xmem HWRT — DXIL `RayQuery` Emission inside `Lower`
+// (dakisback2, Leslie-d-a, dyshay, LOCKhart07, Tommie Hansen #825)
 // ---------------------------------------------------------------------------
 
 impl<'a> Lower<'a> {
-    /// Emits DXIL `RayQuery` code for the lifted query whose header is `header_block`.
+    /// Emits DXIL `RayQuery` code for the lifted query whose header is `header_block`
+    /// (VIctory-xmem HWRT — dakisback2, Leslie-d-a, dyshay, LOCKhart07, Tommie Hansen, PR #825).
     pub(super) fn emit_ray_query(&mut self, header_block: usize) -> Result<(), Stop> {
         let qidx = self.rq.by_header[&header_block];
         let q = self.rq.query_list[qidx].clone();
@@ -8123,7 +8167,8 @@ impl<'a> Lower<'a> {
     }
 
     /// Emits a DXIL `RayQuery` attribute state getter in place of a
-    /// `global_load_dword*` reading an instance or BLAS triangle node.
+    /// `global_load_dword*` reading an instance or BLAS triangle node
+    /// (VIctory-xmem HWRT — dakisback2, Leslie-d-a, dyshay, LOCKhart07, Tommie Hansen, PR #825).
     pub(super) fn emit_rq_attr_load(&mut self, b: usize, i: usize) -> Result<(), Why> {
         let al = self.rq.attr_loads[&(b, i)];
         let inst = &self.x.p.blocks[b].insts[i];

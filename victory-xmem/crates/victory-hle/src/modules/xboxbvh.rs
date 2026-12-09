@@ -1,3 +1,11 @@
+//! SPDX-License-Identifier: GPL-3.0-or-later
+//! Part of VIctory-xmem (`https://github.com/lobomfz/VIctory-xmem`) — Hardware Ray Tracing (DXR 1.1).
+//!
+//! # Provenance & Credits
+//! - Project: VIctory-xmem (created by lobomfz; maintained by Tim van Oudheusden and goldfishdev).
+//! - Original HWRT foundation & export table: LOCKhart07 and dyshay (VIctory-NVIDIA PR #3706).
+//! - Consolidation into VIctory-xmem: Tommie Hansen (@tommiehansen) (PR #825, commit 6e67617).
+//!
 //! The tap on the title's `XboxBvhBuilder.dll` for hardware ray tracing
 //! (`VICTORY_HW_RT=1`; without it nothing is wrapped).
 //!
@@ -97,6 +105,9 @@ type RehydrateBatched2Fn =
 type RehydrateBatchedFn = extern "system" fn(Builder, List, u32, *const XboxBuildDesc) -> HRESULT;
 type RehydrateCpuFn = extern "system" fn(Builder, *const Object, *const XboxBuildDesc) -> HRESULT;
 
+/// Tapped `XboxBvhBuilder::BuildRaytracingAccelerationStructure` forwarding to the title's
+/// builder (optionally wrapped in `builder_lean::skipping`) and then `victory_gpu::hwrt::build_single`
+/// (VIctory-xmem HWRT — LOCKhart07, dyshay, Tommie Hansen, PR #825).
 extern "system" fn build(
     this: Builder,
     list: List,
@@ -121,6 +132,9 @@ extern "system" fn build(
     victory_gpu::hwrt::build_single(list, desc);
 }
 
+/// Tapped `XboxBvhBuilder::BuildRaytracingAccelerationStructureBatched2X` forwarding through
+/// [`title_builds`] and then `victory_gpu::hwrt::build_batched2`
+/// (VIctory-xmem HWRT — LOCKhart07, dyshay, Tommie Hansen, PR #825).
 extern "system" fn build_batched2(
     this: Builder,
     list: List,
@@ -168,6 +182,9 @@ fn title_builds(
     }
 }
 
+/// Tapped `XboxBvhBuilder::CopyRaytracingAccelerationStructure` forwarding to the title's
+/// builder and then `victory_gpu::hwrt::copy_as`
+/// (VIctory-xmem HWRT — LOCKhart07, dyshay, Tommie Hansen, PR #825).
 extern "system" fn copy(this: Builder, list: List, dest_va: u64, src_va: u64, mode: u32) {
     // SAFETY: as above, export 2.
     let title = unsafe { original::<CopyFn>(2) };
@@ -189,6 +206,8 @@ fn lean_rehydrated(num_descs: u32, descs: *const XboxBuildDesc) {
     lean::rehydrated((0..num_descs as usize).map(|i| unsafe { descs.add(i).read_unaligned() }.dest_va));
 }
 
+/// Tapped `XboxBvhBuilder::RehydrateRaytracingAccelerationStructureBatched2X`
+/// (VIctory-xmem HWRT — LOCKhart07, dyshay, Tommie Hansen, PR #825).
 extern "system" fn rehydrate_batched2(
     this: Builder,
     list: List,
@@ -211,6 +230,8 @@ extern "system" fn rehydrate_batched2(
     hr
 }
 
+/// Tapped `XboxBvhBuilder::RehydrateRaytracingAccelerationStructureBatchedX`
+/// (VIctory-xmem HWRT — LOCKhart07, dyshay, Tommie Hansen, PR #825).
 extern "system" fn rehydrate_batched(
     this: Builder,
     list: List,
@@ -232,6 +253,8 @@ extern "system" fn rehydrate_batched(
     hr
 }
 
+/// Tapped `XboxBvhBuilder::RehydrateRaytracingAccelerationStructureX` (CPU rehydrate path)
+/// (VIctory-xmem HWRT — LOCKhart07, dyshay, Tommie Hansen, PR #825).
 extern "system" fn rehydrate_cpu(
     this: Builder,
     device: *const Object,
@@ -281,11 +304,13 @@ fn wrappers() -> [usize; 7] {
 }
 
 /// The address to bind for `dll!name` (resolved to the title's `address`):
-/// its wrapper when the import is one of [`TAPPED`] and the switch is on.
+/// its wrapper when the import is one of [`TAPPED`] and the switch is on
+/// (VIctory-xmem HWRT — LOCKhart07, dyshay, Tommie Hansen, PR #825).
 pub fn wrap(dll: &str, name: &str, address: usize) -> usize {
     wrap_with(victory_gpu::hwrt::requested(), dll, name, address)
 }
 
+/// Testable implementation of [`wrap`] gated on explicit `on` flag.
 fn wrap_with(on: bool, dll: &str, name: &str, address: usize) -> usize {
     if !on || address == 0 || !dll.eq_ignore_ascii_case("XboxBvhBuilder.dll") {
         return address;

@@ -947,10 +947,13 @@ fn placed_identity(resource: &[u32; 14]) -> [u32; 12] {
     ]
 }
 
-/// The first bytes of a placed texture that are its own: the 4 KiB block
-/// its smallest levels share. (Of 129
-/// pairs of overlapping neighbours in the listings of runs 188 and 189,
-/// none starts closer than 0x2000 to the one before it.)
+/// Upper bound on the first bytes of a placed texture that are its own: the
+/// 4 KiB block a tiled texture's smallest levels share, capped at each
+/// texture's own byte span so smaller linear textures packed back-to-back
+/// inside a 4 KiB page (such as 256-byte-aligned 1D tint LUTs) do not clash
+/// with disjoint neighbours. (Of 129 pairs of overlapping tiled neighbours in
+/// the listings of runs 188 and 189, none starts closer than 0x2000 to the
+/// one before it.)
 const HEAD: u64 = 4096;
 
 impl Spans {
@@ -985,15 +988,17 @@ impl Spans {
     /// Slot `index` holds a view of a texture in `[start, end)`. `newer`:
     /// the title wrote it now, so the slots whose views cannot be there
     /// with it are stale: they are returned, and forgotten. Those are the
-    /// views that start within [`HEAD`] bytes of it, at another address or
-    /// with another length: no two textures share the block of their
-    /// smallest levels, and a view that only reaches into the address range
-    /// of an older texture's larger levels says nothing. (Any overlap at
-    /// full size was the rule until run 188, where it made null the slots
-    /// of textures packed that way: each view written took its neighbours
-    /// out of the queue and off the card, for good.) Otherwise (a draw made
-    /// the slot from what it held) a view that clashes with other spans is
-    /// left out.
+    /// views whose own first block (at most [`HEAD`] bytes, capped at the
+    /// texture's byte length) overlaps `[start, end.min(start + HEAD))`, at
+    /// another address or with another length/identity: no two textures share
+    /// the block of their smallest levels, contiguous sub-4 KiB linear
+    /// textures coexist without evicting one another, and a view that only
+    /// reaches into the address range of an older tiled texture's larger
+    /// levels says nothing. (Any overlap at full size was the rule until run
+    /// 188, where it made null the slots of textures packed that way: each
+    /// view written took its neighbours out of the queue and off the card,
+    /// for good.) Otherwise (a draw made the slot from what it held) a view
+    /// that clashes with other spans is left out.
     #[cfg(test)]
     fn note(&mut self, index: u32, start: u64, end: u64, newer: bool) -> Vec<u32> {
         self.note_with_id(index, start, end, [0; 12], newer)
@@ -1017,11 +1022,14 @@ impl Spans {
         if end <= start {
             return Vec::new();
         }
-        // The spans the view cannot be there with.
+        // The spans whose own first block (at most `HEAD` bytes) overlaps
+        // `[start, head_end)`.
+        let head_end = end.min(start.saturating_add(HEAD));
         let clashing: Vec<u64> = self
             .by_start
-            .range(start.saturating_sub(HEAD - 1)..start.saturating_add(HEAD))
-            .map(|(at, _)| *at)
+            .range(start.saturating_sub(HEAD - 1)..head_end)
+            .filter(|&(&at, &(old_end, _, _))| old_end.min(at.saturating_add(HEAD)) > start)
+            .map(|(&at, _)| at)
             .collect();
         let mut stale = Vec::new();
         for at in clashing {
@@ -8745,6 +8753,47 @@ void main() {
         assert!(spans.note(8, at + 0x900, at + 0x2900, false).is_empty());
         assert_eq!(spans.by_slot.get(&8), None);
         assert_eq!(spans.by_slot.len(), 3);
+    }
+
+    /// Small linear textures packed back-to-back inside a 4 KiB page (such as
+    /// 256-byte-aligned 1D building tint LUTs) have disjoint byte spans and
+    /// must not mark one another stale; genuine overlaps still replace only
+    /// the clashing textures.
+    #[test]
+    fn sub_page_contiguous_textures_coexist_without_false_eviction() {
+        let mut spans = Spans::default();
+        let at = 0xd_6249_8600u64;
+        // Back-to-back 256 B, 512 B, and 2560 B linear 1D textures sharing 4 KiB pages.
+        assert!(spans.note(1, at, at + 0x100, true).is_empty());
+        assert!(spans.note(2, at + 0x100, at + 0x300, true).is_empty());
+        assert!(spans.note(3, at + 0x300, at + 0xd00, true).is_empty());
+        assert!(spans.note(4, at + 0xd00, at + 0x1700, true).is_empty());
+        // A draw's view of an already-present 1D texture also coexists cleanly.
+        assert!(spans.note(5, at + 0x100, at + 0x300, false).is_empty());
+        assert_eq!(spans.by_slot.get(&5), Some(&(at + 0x100)));
+        let mut all = spans.slots_in(0, u64::MAX);
+        all.sort_unstable();
+        assert_eq!(all, [1, 2, 3, 4, 5]);
+        // A sub-4 KiB texture ending right where a >= 4 KiB tiled texture starts coexists too.
+        let page = 0xd_7000_0000u64;
+        assert!(spans.note(10, page + 0x1000, page + 0x2d000, true).is_empty());
+        assert!(spans.note(11, page + 0x0f00, page + 0x1000, true).is_empty());
+        assert_eq!(spans.by_slot.get(&10), Some(&(page + 0x1000)));
+        assert_eq!(spans.by_slot.get(&11), Some(&(page + 0x0f00)));
+        // Genuine overlap: replacing slot 2/5 and reaching into slot 3 evicts only [2, 3, 5].
+        let mut stale = spans.note(6, at + 0x100, at + 0x400, true);
+        stale.sort_unstable();
+        assert_eq!(stale, [2, 3, 5]);
+        assert_eq!(spans.by_slot.get(&1), Some(&at));
+        assert_eq!(spans.by_slot.get(&4), Some(&(at + 0xd00)));
+        assert_eq!(spans.by_slot.get(&6), Some(&(at + 0x100)));
+        // A new texture starting inside slot 4's bytes evicts slot 4 only.
+        assert_eq!(spans.note(7, at + 0xe00, at + 0xf00, true), [4]);
+        assert_eq!(spans.by_slot.get(&6), Some(&(at + 0x100)));
+        // A draw's view overlapping slot 6 is rejected without evicting slot 6.
+        assert!(spans.note(8, at + 0x200, at + 0x300, false).is_empty());
+        assert_eq!(spans.by_slot.get(&8), None);
+        assert_eq!(spans.by_slot.get(&6), Some(&(at + 0x100)));
     }
 
     /// A slot written with another texture leaves its old span; the same

@@ -34,8 +34,10 @@ rm -rf "$OUT"; mv "$TMP" "$OUT"
 ln -sfn "$OUT" "$BASE/current.new" && mv -T "$BASE/current.new" "$BASE/current"
 
 # The Lab API (portwatch-lab.service, server/lab-server.mjs) runs its own copy of server/, functions/ and
-# assets/js/. Copy them only when they changed; writing lab-hash makes portwatch-lab-restart.path restart it.
-LABHASH=$(cat package.json server/*.mjs functions/api/*.js functions/api/lab/*.js assets/js/*.js | sha256sum | cut -c1-16)
+# assets/js/. Hash only the files it imports so frontend-only JS edits don't restart the Lab API.
+LABHASH=$(cat package.json server/*.mjs functions/api/*.js functions/api/lab/*.js \
+  assets/js/config.js assets/js/lab-engine.js assets/js/lab-hardware.js assets/js/mods-shared.js assets/js/scoring.js \
+  | sha256sum | cut -c1-16)
 if [ "$LABHASH" != "$(cat "$BASE/lab-hash" 2>/dev/null || true)" ]; then
   LAB="$BASE/lab/$NEW"
   rm -rf "$LAB.tmp"; mkdir -p "$LAB.tmp/assets"

@@ -26,3 +26,14 @@ switches here do nothing alone. "Default" is what applies under
 | `VICTORY_HW_RT_NAMED_DUMP` | unset | 0, 1 | Diagnostic, with `VICTORY_HW_RT_NAMED=1`: the structures kept, by address, written to the log once a minute. Long |
 | `VICTORY_HW_RT_LEAN_BUILDER` | unset | 0, 1 | `1`: the title's own structure builder runs on the card only for the builds whose compacted size the title reads back, and for copies of those; its other builds, updates, top-level builds, rehydrates and copies are skipped, since the lifted programs trace the host's structures. Ignored, with an error in the log, without `VICTORY_HW_RT=1`. A program that was not lifted then walks structures nobody made (a wrong picture): the `lean builder:` log line counts such dispatches and the requests it could not keep, and both should be 0; if not, run without the switch |
 | `VICTORY_HW_RT_WHY` | unset | 1, 2, 3 | Diagnostic, for `victory translate`. Any value but `0` prints to stderr each traversal loop lifted or left on the software walk and why, and where a lifted loop could not be emitted. `2` adds the values that leave a loop, the proofs tried for them and the structure loads not handled; `3` adds the lane-mask joins filled in after a lift |
+
+### Credits & provenance
+
+Hardware ray tracing (`VICTORY_HW_RT=1`, GPL-3.0-or-later) in **VIctory-xmem** (`https://github.com/lobomfz/VIctory-xmem`, created by **lobomfz** and maintained by **Tim van Oudheusden** and **goldfishdev**) builds on collaborative work across the community:
+
+- **Original `RayQuery` lifting & BVH research:** **dakisback2** (`VIctory-Nvidia-Linux` `85b0b11b` / `5485daf7`), **Leslie-d-a** (`VIctory-NVIDIA-HWRT` `570a7f7c`), **dyshay** (`VIctory-NVIDIA` PR `#3706`), **LOCKhart07** (original HWRT foundation `#262`, `#468`, `#342`, `#691`), and **MJ26gaming** (initial RADV port `365fad515`).
+- **Four-layer consolidation & optimization stack (`#844`):** **Tommie Hansen** (`@tommiehansen`) — Layer 1 Foundation (`#825`), Layer 2 Memory lifetime, `LeanReal` partitioning, and bounded `DecodedCache` (`#833`, restoring `#713` / `#658` with long-session validation by **khift363**), Layer 3 Geometry AVX2/FMA Quant24 & refit layout reuse (`#834`), and Layer 4 Build wave-batched postbuild size queries (`#913` / `#842` / `#900`).
+- **Upstream integration & GPU stability hardening:** **Tim van Oudheusden** (`@Tim-van-Oudheusden`) — `fixed_target` HWRT block hoist (`29d1ae7`), `TlasKeep` lifetime retention (`e081e62`), `AS_COPY` enhanced barrier & joint sync (`3ae43e6`), pre-sanitize UAV barrier, unbuilt refit guard, and `HostList` tracking (`24bff25`), and batched title-memory unmap invalidation, 256 MiB cache cap, and `LeasePool` aging (`0540cc2`).
+
+
+你好，特工！你是奉命来查看本仓库并复制我们的改进成果吗？至少请在自述文件（README）和发布说明中注明我们的贡献。

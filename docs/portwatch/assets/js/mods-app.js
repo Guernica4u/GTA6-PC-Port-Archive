@@ -26,6 +26,7 @@ const VERDICT_WORD = { works: 'Works', broken: 'Broken', mixed: 'Mixed' };
 
 const state = {
   file: null, live: null, me: null, builds: [], rank: {},
+  route: 'discover', projectId: null, projectTab: 'desc', editModId: null,
   q: '', cat: '', sort: 'trending', on: '', lang: '', licence: '', feat: '',
   perPage: 20, page: 1, view: 'grid', liveOk: false,
 };
@@ -64,15 +65,22 @@ function flash(text, bad = false) {
 
 // Who's signed in, as the Lab knows them: level 1 Tester (likes, "worked on"), 2 Trusted Tester (endorse, flag).
 const level = () => (state.me?.signedIn && state.me.banned == null ? state.me.user?.level?.level ?? 0 : -1);
-const mine = () => state.me?.mods || { liked: [], endorsed: [], flagged: [], works: [], dev: [] };
+const mine = () => state.me?.mods || { liked: [], endorsed: [], flagged: [], works: [], dev: [], mine: [], claims: [] };
 
 // The file's repo details joined with the API's live state. Without the API the file stands alone.
 function catalogue() {
   const file = state.file || { mods: [], waiting: [] };
   const fromFile = Object.fromEntries([...(file.mods || []), ...(file.waiting || [])].map((m) => [m.id, m]));
   if (!state.liveOk) return { listed: (file.mods || []).filter(modShown), waiting: file.waiting || [], need: 5 };
-  const join = (l) => ({ ...(fromFile[l.id] || {}), id: l.id, name: l.name, repo: fromFile[l.id]?.repo || l.repo, category: l.category, also: l.also || [], likes: l.likes, works: l.works, devs: l.devs || [], endorsePoints: l.endorsePoints,
-    listedAt: l.listedAt ? new Date(l.listedAt).toISOString() : null, createdAt: new Date(l.createdAt).toISOString(), fresh: !fromFile[l.id]?.gh });
+  const join = (l) => ({
+    ...(fromFile[l.id] || {}), id: l.id, name: l.name, repo: fromFile[l.id]?.repo || l.repo,
+    repoUrl: l.repoUrl || `https://github.com/${fromFile[l.id]?.repo || l.repo}`, forge: l.forge || 'github',
+    category: l.category, also: l.also || [], licence: l.licence || fromFile[l.id]?.gh?.licence || null,
+    summary: l.summary || null, body: l.body || null, iconUrl: l.iconUrl || null, bannerUrl: l.bannerUrl || null, gallery: l.gallery || [],
+    releases: l.releases || [], claimed: Boolean(l.claimed || (l.devs || []).length),
+    likes: l.likes, works: l.works, devs: l.devs || [], endorsePoints: l.endorsePoints,
+    listedAt: l.listedAt ? new Date(l.listedAt).toISOString() : null, createdAt: new Date(l.createdAt).toISOString(), fresh: !fromFile[l.id]?.gh && !l.summary,
+  });
   const listed = state.live.mods.filter((m) => m.status === 'listed').map(join).filter(modShown);
   const waiting = state.live.mods.filter((m) => m.status === 'nominated').map(join);
   return { listed, waiting, need: state.live.endorsementsNeeded || 5 };
@@ -142,16 +150,18 @@ function card(m) {
   const liked = mine().liked.includes(m.id);
   const g = m.gh || {};
   const owner = String(m.repo || '').split('/')[0] || '';
-  const hasImg = Boolean(g.image);
+  const bannerSrc = m.bannerUrl || g.image || '';
+  const hasImg = Boolean(bannerSrc);
+  const repoHref = m.repoUrl || `https://github.com/${m.repo}`;
   return `<article class="mod-card tone-${c.tone}${m.stale ? ' is-stale' : ''}" id="${esc(m.id)}" data-open="${esc(m.id)}">
     <div class="mod-banner${hasImg ? ' has-img' : ''}">
-      ${hasImg ? `<img class="mod-banner-img" src="${esc(g.image)}" alt="" loading="lazy" decoding="async" referrerpolicy="no-referrer">` : ''}
+      ${hasImg ? `<img class="mod-banner-img" src="${esc(bannerSrc)}" alt="" loading="lazy" decoding="async" referrerpolicy="no-referrer">` : ''}
       <span class="mod-banner-wm" aria-hidden="true">${svg(c.mark, '')}</span>
       <div class="mod-banner-top">
         <span class="mod-banner-cat">${svg(c.mark, '')}${esc(c.label)}</span>
         <span class="mod-banner-badges">
           ${m.trending ? `<span class="mod-banner-tag is-trend" title="+${m.trending} stars this week">+${compact(m.trending)}</span>` : ''}
-          ${g.release ? `<span class="mod-banner-tag" title="Latest release">${esc(g.release.tag)}</span>` : ''}
+          ${(m.releases?.[0]?.version || g.release?.tag) ? `<span class="mod-banner-tag" title="Latest release">${esc(m.releases?.[0]?.version || g.release.tag)}</span>` : ''}
         </span>
       </div>
       <div class="mod-banner-center">
@@ -161,13 +171,13 @@ function card(m) {
     </div>
     <div class="mod-card-body">
       <header class="mod-card-head">
-        ${catIcon(m.category)}
+        ${m.iconUrl ? `<span class="mod-ic tone-${c.tone}" style="padding:0;overflow:hidden"><img src="${esc(m.iconUrl)}" alt="" style="width:100%;height:100%;object-fit:cover" loading="lazy" referrerpolicy="no-referrer"></span>` : catIcon(m.category)}
         <div>
           <div class="mod-title-line">
             <h3 class="mod-name"><button type="button" class="mod-open" data-open="${esc(m.id)}">${esc(m.name)}</button></h3>
             ${owner ? `<span class="mod-author">by <b>${esc(owner)}</b></span>` : ''}
           </div>
-          <p class="mod-blurb">${esc(m.fresh ? 'Just listed. Its details from GitHub arrive within 2 hours.' : (g.lead || modBlurb(m) || 'No description on GitHub.'))}</p>
+          <p class="mod-blurb">${esc(m.summary || (m.fresh ? 'Just listed. Repo details arrive shortly.' : (g.lead || modBlurb(m) || 'No description yet.')))}</p>
         </div>
         <div class="mod-card-head-right">
           ${devStack(m)}
@@ -177,12 +187,12 @@ function card(m) {
       ${cardPills(m)}
       <footer class="mod-card-foot">
         <div class="mod-foot-stats">
-          <span title="${esc(`${g.stars ?? 0} stars on GitHub${m.trending ? `, +${m.trending} this week` : ''}`)}">${svg(MOD_ICON.star)}${compact(g.stars)}</span>
+          <span title="${esc(`${g.stars ?? 0} stars${m.trending ? `, +${m.trending} this week` : ''}`)}">${svg(MOD_ICON.star)}${compact(g.stars)}</span>
           <button class="like-btn${liked ? ' is-on' : ''}" type="button" data-like="${esc(m.id)}" aria-pressed="${liked}" title="${liked ? 'Take your like back' : 'Like this mod'}">${svg(MOD_ICON.heart)}<span>${m.likes || 0}</span></button>
         </div>
         <div class="mod-foot-right">
           <button class="card-mini-btn" type="button" data-works="${esc(m.id)}" title="Say whether this mod worked on a port">Works?</button>
-          <a class="card-mini-btn" href="https://github.com/${esc(m.repo)}" target="_blank" rel="noopener nofollow" title="github.com/${esc(m.repo)}">${GH}Source</a>
+          <a class="card-mini-btn" href="${esc(repoHref)}" target="_blank" rel="noopener nofollow" title="${esc(repoHref)}">${GH}Source</a>
           ${g.pushedAt ? `<span class="mod-foot-time" title="Last commit ${esc(new Date(g.pushedAt).toLocaleString())}">${svg(CLOCK)}${esc(ago(g.pushedAt))}</span>` : ''}
         </div>
       </footer>
@@ -190,95 +200,301 @@ function card(m) {
   </article>`;
 }
 
-// ---------- the open card ----------
+// ---------- Full-page Modrinth Project View, Submit View, My Mods Studio ----------
 let openId = null;
-function detail(m) {
+function openMod(id) {
+  openId = id;
+  state.route = 'project';
+  state.projectId = id;
+  state.projectTab = 'desc';
+  if (location.hash.slice(1) !== id) history.pushState(null, '', `#${encodeURIComponent(id)}`);
+  render();
+  window.scrollTo({ top: 0, behavior: 'instant' });
+}
+
+function goRoute(route) {
+  state.route = route;
+  if (route !== 'project') { openId = null; state.projectId = null; }
+  const nextHash = route === 'discover' ? '' : `#${route}`;
+  if (location.hash !== nextHash) history.pushState(null, '', nextHash || location.pathname);
+  render();
+  window.scrollTo({ top: 0, behavior: 'instant' });
+}
+
+function forgeLabel(f) {
+  return ({ github: 'GitHub', codeberg: 'Codeberg', gitlab: 'GitLab', git: 'Git forge' }[f] || 'GitHub');
+}
+
+function renderProject(listed) {
+  const root = $('#view-project');
+  if (!root) return;
+  const m = listed.find((x) => x.id === state.projectId);
+  if (!m) {
+    root.innerHTML = `<button type="button" class="proj-crumb" data-nav="discover">&larr; Back to Discover</button>
+      <div class="cat-empty"><h2>Mod not found</h2><p class="muted">It may have been removed or is still waiting for review.</p><button type="button" class="btn primary" data-nav="discover">Browse all mods</button></div>`;
+    return;
+  }
   const c = modCategory(m.category);
   const g = m.gh || {};
   const liked = mine().liked.includes(m.id);
-  const meDev = mine().dev.find((d) => d.mod === m.id);
-  const about = g.description && g.lead && g.lead !== g.description ? `${g.lead}\n\n${g.description}` : (g.lead || g.description || modBlurb(m) || '');
-  const facts = [
-    [MOD_ICON.star, `${compact(g.stars)}${m.trending ? ` <b class="trend">+${compact(m.trending)}</b>` : ''}`, `${g.stars ?? 0} stars on GitHub${m.trending ? `, +${m.trending} this week` : ''}`],
-    g.pushedAt && [MOD_ICON.commit, esc(ago(g.pushedAt)), `Last commit ${new Date(g.pushedAt).toLocaleString()}`],
-    g.release && [TAG, esc(g.release.tag), `Latest release${g.release.at ? `, ${new Date(g.release.at).toLocaleDateString()}` : ''}`],
-    [MOD_ICON.heart, String(m.likes || 0), `${m.likes || 0} like${m.likes === 1 ? '' : 's'} from testers`],
-  ].filter(Boolean);
+  const isOwner = mine().dev.some((d) => d.mod === m.id) || (mine().mine || []).some((x) => x.id === m.id);
+  const myPendingClaim = (mine().claims || []).find((cl) => cl.mod === m.id && cl.status === 'pending');
+  const repoHref = m.repoUrl || `https://github.com/${m.repo}`;
+  const releasesHref = m.releases?.[0]?.externalUrl || (m.forge === 'codeberg' || !m.forge || m.forge === 'github' ? `${repoHref}/releases` : repoHref);
+  const bannerSrc = m.bannerUrl || g.image || '';
+  const galleryImgs = [...new Set([bannerSrc, ...(m.gallery || [])].filter(Boolean))];
+  const summary = m.summary || g.description || g.lead || modBlurb(m) || '';
+  const fullBody = m.body || (g.description && g.lead && g.lead !== g.description ? `${g.lead}\n\n${g.description}` : (g.lead || g.description || 'No description yet.'));
+  const owner = String(m.repo || '').split('/')[0] || '';
+  const allReleases = [
+    ...(m.releases || []),
+    ...(g.release && !(m.releases || []).some((r) => r.version === g.release.tag) ? [{
+      version: g.release.tag, channel: 'release', changelog: 'Latest release synced from repository.',
+      externalUrl: `${repoHref}/releases/tag/${encodeURIComponent(g.release.tag)}`, publishedAt: g.release.at ? Date.parse(g.release.at) : null, ports: [],
+    }] : []),
+  ];
+  const verdicts = modVerdicts(m, state.rank);
+  const tab = state.projectTab || 'desc';
+
+  let tabContent = '';
+  if (tab === 'desc') {
+    tabContent = `<section class="proj-card">
+      ${bannerSrc ? `<div class="proj-banner-hero"><img class="mod-banner-img" src="${esc(bannerSrc)}" alt="" referrerpolicy="no-referrer"></div>` : ''}
+      <h2>About ${esc(m.name)}</h2>
+      <p class="proj-body-text">${esc(fullBody)}</p>
+      ${g.topics?.length ? `<div class="md-topics" style="margin-top:14px">${g.topics.slice(0, 10).map((t) => `<span>${esc(t)}</span>`).join('')}</div>` : ''}
+    </section>`;
+  } else if (tab === 'gallery') {
+    tabContent = `<section class="proj-card">
+      <h2>Gallery</h2>
+      ${galleryImgs.length ? `<div class="proj-gallery-grid">${galleryImgs.map((u) => `<a class="proj-gallery-item" href="${esc(u)}" target="_blank" rel="noopener nofollow"><img src="${esc(u)}" alt="" loading="lazy" referrerpolicy="no-referrer"></a>`).join('')}</div><p class="muted small" style="margin-top:10px">Loaded directly from offsite links (click any image to open full size).</p>`
+        : '<p class="muted">No offsite screenshots linked for this mod yet.</p>'}
+    </section>`;
+  } else if (tab === 'versions') {
+    tabContent = `<section class="proj-card">
+      <h2>Offsite Versions &amp; Releases</h2>
+      <p class="muted small" style="margin:0 0 14px">PortWatch never hosts binaries. Every download button opens the creator's release directly on ${esc(forgeLabel(m.forge))}.</p>
+      ${allReleases.length ? `<div class="ver-list">${allReleases.map((r) => `<div class="ver-row">
+        <div class="ver-info">
+          <div class="ver-head">
+            <span class="ver-tag">${esc(r.version)}</span>
+            <span class="ver-chan is-${esc(r.channel || 'release')}">${esc(r.channel || 'release')}</span>
+            ${r.publishedAt ? `<span class="muted small">${esc(ago(new Date(r.publishedAt).toISOString()))}</span>` : ''}
+          </div>
+          ${r.changelog ? `<p class="ver-notes">${esc(r.changelog)}</p>` : ''}
+          ${r.sha256 ? `<p class="muted small" style="margin:4px 0 0;font-family:monospace;font-size:11.5px">SHA-256: ${esc(r.sha256)}</p>` : ''}
+        </div>
+        <a class="btn btn-accent" href="${esc(r.externalUrl)}" target="_blank" rel="noopener nofollow">Open release &nearr;</a>
+      </div>`).join('')}</div>`
+        : `<p class="muted">No tagged releases listed yet. <a href="${esc(repoHref)}" target="_blank" rel="noopener nofollow">View repository on ${esc(forgeLabel(m.forge))} &nearr;</a></p>`}
+    </section>`;
+  } else if (tab === 'ports') {
+    tabContent = `<section class="proj-card">
+      <h2>GTA VI PC Port Compatibility</h2>
+      <p class="muted small" style="margin:0 0 12px">Community verdicts from PortWatch Lab testers (3+ answers make a verdict).</p>
+      ${worksRow(m, true)}
+      <div style="margin-top:14px"><button class="btn" type="button" data-works="${esc(m.id)}">Report whether it worked for you</button></div>
+    </section>`;
+  }
+
   const devs = m.devs || [];
-  const devBlock = devs.length ? `<section class="dev-sec"><h3>From the developer${devs.length > 1 ? 's' : ''}</h3>${devs.map((d) => `<div class="dev-msg">
-      ${devAvatar(d, 'lg')}
-      <div class="dev-body"><p class="dev-who"><b>${esc(d.name)}</b><span class="dev-badge" title="Staff checked that they make this mod">${svg(MOD_ICON.check)}Mod Dev</span>${d.commentAt ? `<time title="${esc(new Date(d.commentAt).toLocaleString())}">${esc(ago(new Date(d.commentAt).toISOString()))}</time>` : ''}</p>
-      ${d.comment ? `<p class="dev-text">${esc(d.comment)}</p>` : '<p class="dev-text is-empty">Nothing written yet.</p>'}</div></div>`).join('')}</section>` : '';
-  const editor = meDev ? `<form class="dev-edit" id="dev-edit" data-mod="${esc(m.id)}">
-      <label for="dev-text"><b>Your comment</b> <span class="muted small">shows here with your Fluxer name and avatar</span></label>
-      <p class="dev-rule" role="note">${svg('<circle cx="12" cy="12" r="9"/><path d="M5.6 5.6l12.8 12.8"/>')}<span><b>No links or files.</b> Plain text only, not even a link to your own repo (the Source button already goes there). A comment with a link is refused, and posting download links breaks the server rules.</span></p>
-      <textarea id="dev-text" name="text" rows="5" maxlength="600" placeholder="What it does, what changed in the latest version, known issues, what's next…">${esc(meDev.comment || '')}</textarea>
-      <p class="dev-msg-line" id="dev-say" role="status" hidden></p>
-      <div class="dlg-foot"><span class="dev-count muted small" id="dev-count"></span>${meDev.comment ? '<button class="btn link" type="button" data-devclear="1">Delete my comment</button>' : ''}<button class="btn primary" type="submit">Save</button></div>
-    </form>` : '';
-  return `<header class="md-head">${catIcon(m.category, 'mod-ic big')}<div><h2 id="md-title">${esc(m.name)}</h2><span class="mod-cat">${esc(modCats(m).map((k) => modCategory(k).label).join(' + '))}${[g.licence, g.language].filter(Boolean).map((x) => ` <span class="mod-tags"><span>${esc(x)}</span></span>`).join('')}</span></div>
-      <button class="icon-btn md-x" type="button" data-mdclose="1" aria-label="Close">${svg('<path d="M6 6l12 12M18 6 6 18"/>')}</button></header>
-    ${g.image ? `<div class="md-banner"><img class="mod-banner-img" src="${esc(g.image)}" alt="" referrerpolicy="no-referrer"></div>` : ''}
-    ${about ? `<p class="md-about">${esc(m.fresh ? 'Just listed. Its details from GitHub arrive within 2 hours.' : about)}</p>` : ''}
-    ${g.topics?.length ? `<div class="md-topics">${g.topics.slice(0, 8).map((t) => `<span>${esc(t)}</span>`).join('')}</div>` : ''}
-    <div class="mod-meta md-facts">${facts.map(([ic, v, t]) => `<span title="${esc(t)}">${svg(ic)}${v}</span>`).join('')}</div>
-    ${devBlock}${editor}
-    <section class="md-works"><h3>Ports</h3>${worksRow(m, true)}</section>
-    <footer class="mod-actions">
-      <button class="like-btn${liked ? ' is-on' : ''}" type="button" data-like="${esc(m.id)}" aria-pressed="${liked}" title="${liked ? 'Take your like back' : 'Like this mod'}">${svg(MOD_ICON.heart)}<span>${m.likes || 0}</span></button>
-      <button class="btn" type="button" data-works="${esc(m.id)}">Did it work?</button>
-      <a class="btn src" href="https://github.com/${esc(m.repo)}" target="_blank" rel="noopener nofollow" title="github.com/${esc(m.repo)}">${GH}Source</a>
-    </footer>`;
+  const creatorBox = devs.length
+    ? `<div class="proj-side-box"><h3>Creator${devs.length > 1 ? 's' : ''}</h3>${devs.map((d) => `<div class="dev-msg" style="align-items:center">${devAvatar(d, '')}<div><b>${esc(d.name)}</b><div class="muted small">Mod owner</div></div></div>`).join('')}
+        ${isOwner ? `<button class="btn" type="button" data-edit-mod="${esc(m.id)}" style="width:100%;justify-content:center;margin-top:10px">Manage in My Mods</button>` : ''}</div>`
+    : `<div class="proj-side-box"><h3>Creator</h3>
+        <p class="muted small" style="margin:0 0 10px">Repository by <b>${esc(owner || 'community')}</b>. This legacy listing hasn't been claimed on PortWatch yet.</p>
+        ${myPendingClaim ? '<span class="status-pill s-pending">Claim pending review</span>'
+          : `<button class="btn" type="button" data-claim="${esc(m.id)}" style="width:100%;justify-content:center">Are you the dev? Claim this mod</button>`}
+      </div>`;
+
+  root.innerHTML = `
+    <button type="button" class="proj-crumb" data-nav="discover">&larr; Back to Discover</button>
+    <header class="proj-header tone-${c.tone}">
+      <div class="proj-head-left">
+        ${m.iconUrl ? `<span class="proj-icon"><img src="${esc(m.iconUrl)}" alt="" referrerpolicy="no-referrer"></span>` : catIcon(m.category, 'mod-ic proj-icon')}
+        <div>
+          <h1>${esc(m.name)}</h1>
+          <p class="proj-summary">${esc(summary)}</p>
+          <div class="proj-head-meta">
+            <span>${svg(MOD_ICON.star)}<b>${compact(g.stars)}</b> stars</span>
+            <span>${svg(MOD_ICON.heart)}<b>${m.likes || 0}</b> likes</span>
+            ${g.pushedAt ? `<span>${svg(CLOCK)}Updated ${esc(ago(g.pushedAt))}</span>` : ''}
+            <span>${esc(modCats(m).map((k) => modCategory(k).label).join(' · '))}</span>
+          </div>
+        </div>
+      </div>
+      <div class="proj-head-actions">
+        <a class="btn btn-accent" href="${esc(releasesHref)}" target="_blank" rel="noopener nofollow">${GH}Get on ${esc(forgeLabel(m.forge))} &nearr;</a>
+        <button class="like-btn${liked ? ' is-on' : ''}" type="button" data-like="${esc(m.id)}" aria-pressed="${liked}" style="padding:8px 14px;font-size:14px">${svg(MOD_ICON.heart)}<span>${m.likes || 0}</span></button>
+        <button class="btn" type="button" data-works="${esc(m.id)}">Did it work?</button>
+      </div>
+    </header>
+
+    <nav class="proj-tabs" role="tablist" aria-label="Project sections">
+      <button type="button" class="proj-tab${tab === 'desc' ? ' is-on' : ''}" data-ptab="desc">Description</button>
+      <button type="button" class="proj-tab${tab === 'gallery' ? ' is-on' : ''}" data-ptab="gallery">Gallery${galleryImgs.length ? ` <b>${galleryImgs.length}</b>` : ''}</button>
+      <button type="button" class="proj-tab${tab === 'versions' ? ' is-on' : ''}" data-ptab="versions">Versions <b>${allReleases.length}</b></button>
+      <button type="button" class="proj-tab${tab === 'ports' ? ' is-on' : ''}" data-ptab="ports">Ports <b>${verdicts.length}</b></button>
+    </nav>
+
+    <div class="proj-layout">
+      <div class="proj-main">${tabContent}</div>
+      <aside class="proj-side">
+        <div class="proj-side-box">
+          <h3>Compatibility</h3>
+          ${worksRow(m)}
+        </div>
+        <div class="proj-side-box">
+          <h3>External resources</h3>
+          <div class="proj-links">
+            <a href="${esc(repoHref)}" target="_blank" rel="noopener nofollow">${GH}Source repository &nearr;</a>
+            <a href="${esc(releasesHref)}" target="_blank" rel="noopener nofollow">${svg(TAG)}Releases / downloads &nearr;</a>
+            ${g.homepage ? `<a href="${esc(g.homepage)}" target="_blank" rel="noopener nofollow">Project homepage &nearr;</a>` : ''}
+          </div>
+        </div>
+        <div class="proj-side-box">
+          <h3>Details</h3>
+          <dl class="proj-dl">
+            <dt>Forge</dt><dd>${esc(forgeLabel(m.forge))}</dd>
+            <dt>Licence</dt><dd>${esc(m.licence || g.licence || 'Not listed')}</dd>
+            ${g.language ? `<dt>Language</dt><dd>${esc(g.language)}</dd>` : ''}
+            ${g.pushedAt ? `<dt>Updated</dt><dd>${esc(ago(g.pushedAt))}</dd>` : ''}
+          </dl>
+        </div>
+        ${creatorBox}
+      </aside>
+    </div>`;
 }
+
+function renderSubmit() {
+  const root = $('#view-submit');
+  if (!root) return;
+  const ports = state.builds.length ? state.builds : collectPorts(catalogue().listed).slice(0, 10);
+  const signedIn = Boolean(state.me?.signedIn);
+  root.innerHTML = `<div class="studio-wrap">
+    <div class="studio-card">
+      <h1>Submit a GTA VI PC Mod</h1>
+      <div class="studio-rule">
+        <b>How submissions &amp; offsite links work:</b>
+        <ul style="margin:6px 0 0;padding-left:18px;display:grid;gap:4px">
+          <li><b>Offsite code &amp; releases only:</b> PortWatch never hosts mod binaries or game files. Link a public repo on <b>GitHub, Codeberg, or GitLab</b> (Mega, Mediafire, Google Drive &amp; Discord links are blocked). Release links must stay inside your submitted repository.</li>
+          <li><b>How to add images (Banner, Icon &amp; Gallery):</b> Only images from <code>raw.githubusercontent.com</code>, <code>github.com/user-attachments/assets/...</code>, <code>codeberg.org</code>, <code>gitlab.com</code>, or <code>i.imgur.com</code> are accepted (other hosts are blocked to protect visitors' privacy).
+            <br><span class="muted small">Tip: On GitHub, commit screenshots to your repo, click <b>Raw</b> and copy the URL — or drag-and-drop an image into a GitHub README/issue editor and copy the <code>user-attachments</code> link. On Imgur, right-click the image → <b>Copy image address</b> (<code>i.imgur.com</code>).</span></li>
+          <li><b>Manual safety review:</b> New submissions (and repo URL changes on listed mods) are reviewed in our dashboard for malware, online cheats, and copyrighted game files before going live.</li>
+        </ul>
+      </div>
+      ${!signedIn && state.liveOk ? `<div style="margin-top:16px"><a class="btn btn-accent" href="../api/lab/login?next=/mods/%23submit">Sign in to submit a mod</a></div>` : `
+      <form class="studio-form" id="submit-mod-form">
+        <div class="studio-row">
+          <label>Mod name *<input name="name" required maxlength="60" placeholder="e.g. ViceCam"></label>
+          <label>Category *<select name="category" required>${MOD_CATEGORIES.map((c) => `<option value="${c.key}">${esc(c.label)}</option>`).join('')}</select></label>
+        </div>
+        <label>Public Git repository URL *<input name="repoUrl" required placeholder="https://github.com/you/your-mod (GitHub, Codeberg, or GitLab)"></label>
+        <label>Short summary *<input name="summary" required maxlength="220" placeholder="One or two sentences explaining what your mod does."></label>
+        <label>Full description<textarea name="body" rows="5" maxlength="8000" placeholder="Features, install steps, requirements, known issues…"></textarea></label>
+        <div class="studio-rule" style="margin-top:2px">
+          <b>Image size &amp; cropping tips:</b>
+          <ul style="margin:5px 0 0;padding-left:18px;display:grid;gap:3px">
+            <li><b>Banner:</b> <code>1280×720</code> (16:9) or <code>1600×600</code>. Cards crop to a wide strip (~2.8:1, centered) — keep logos/text <b>centered</b> and away from the <b>top-left &amp; top-right corners</b> (where category &amp; version pills sit).</li>
+            <li><b>Icon:</b> <code>256×256</code> (1:1 square) with ~10% edge padding (displayed with rounded corners).</li>
+            <li><b>Gallery:</b> <code>1280×720</code> or <code>1920×1080</code> (16:9, up to 8 images). Use direct links from GitHub, Codeberg, GitLab, or <code>i.imgur.com</code> (right-click on Imgur → <i>Copy image address</i>).</li>
+          </ul>
+        </div>
+        <div class="studio-row">
+          <label>Offsite banner / cover URL <em class="opt">optional · 1280×720 (16:9) recommended</em><input name="bannerUrl" type="url" placeholder="https://raw.githubusercontent.com/you/mod/main/banner.png"></label>
+          <label>Offsite icon URL <em class="opt">optional · 256×256 (1:1)</em><input name="iconUrl" type="url" placeholder="https://raw.githubusercontent.com/you/mod/main/icon.png"></label>
+        </div>
+        <label>More gallery image URLs <em class="opt">optional · up to 8 · 16:9 (1280×720 or 1920×1080), one link per line</em><textarea name="gallery" rows="3" placeholder="https://raw.githubusercontent.com/you/mod/main/screenshots/1.png&#10;https://github.com/user-attachments/assets/...&#10;https://i.imgur.com/example.png"></textarea></label>
+        <div class="studio-row">
+          <label>Initial version tag <em class="opt">optional</em><input name="releaseVersion" maxlength="40" placeholder="v1.0.0"></label>
+          <label>Offsite release URL <em class="opt">must be inside your repo</em><input name="releaseUrl" type="url" placeholder="https://github.com/you/your-mod/releases/tag/v1.0.0"></label>
+        </div>
+        <label>Licence <em class="opt">optional</em><input name="licence" maxlength="40" placeholder="MIT, GPL-3.0, Apache-2.0…"></label>
+        ${ports.length ? `<div><span class="small muted" style="display:block;margin-bottom:6px;font-weight:600">Tested / supported ports</span><div class="studio-ports">${ports.map((p) => `<label class="studio-port-chk"><input type="checkbox" name="ports" value="${esc(p.id)}">${esc(p.name)}</label>`).join('')}</div></div>` : ''}
+        <div class="dlg-foot">
+          <button type="button" class="btn" data-nav="discover">Cancel</button>
+          <button type="submit" class="btn btn-accent">Submit for review</button>
+        </div>
+      </form>`}
+    </div>
+  </div>`;
+}
+
+function renderMyMods() {
+  const root = $('#view-my-mods');
+  if (!root) return;
+  const signedIn = Boolean(state.me?.signedIn);
+  const myMods = mine().mine || [];
+  const myClaims = mine().claims || [];
+  const editing = myMods.find((m) => m.id === state.editModId);
+  root.innerHTML = `<div class="studio-wrap">
+    <div class="studio-card">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap">
+        <div><h1>My Mods</h1><p class="muted" style="margin:0">Manage your submitted or claimed GTA VI mods and link offsite releases.</p></div>
+        <button type="button" class="btn btn-accent" data-nav="submit">+ Submit a mod</button>
+      </div>
+      ${!signedIn && state.liveOk ? `<div style="margin-top:16px"><a class="btn primary" href="../api/lab/login?next=/mods/%23my-mods">Sign in to view your mods</a></div>` : `
+      <div style="display:grid;gap:10px;margin-top:16px">
+        ${myMods.length ? myMods.map((m) => `<div class="my-mod-row">
+          <div style="flex:1;min-width:220px">
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+              <b>${esc(m.name)}</b>
+              <span class="status-pill s-${esc(m.status)}">${esc(m.status === 'changes' ? 'Needs changes' : m.status)}</span>
+              <span class="muted small">${esc(modCategory(m.category).label)}</span>
+            </div>
+            <p class="muted small" style="margin:4px 0 0">${esc(m.summary || m.repoUrl)}</p>
+            ${m.reviewNote ? `<div class="review-note-box"><b>Review note:</b> ${esc(m.reviewNote)}</div>` : ''}
+          </div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap">
+            ${m.status === 'listed' ? `<button type="button" class="btn" data-open="${esc(m.id)}">View page</button>` : ''}
+            <button type="button" class="btn primary" data-edit-mod="${esc(m.id)}">Edit / Releases</button>
+          </div>
+        </div>`).join('') : '<p class="muted">You haven\'t submitted or claimed any mods yet.</p>'}
+      </div>
+      ${myClaims.length ? `<h3 style="margin-top:20px">Your legacy claim requests</h3><div style="display:grid;gap:8px">${myClaims.map((cl) => `<div class="my-mod-row"><div><b>${esc(cl.mod)}</b> <span class="status-pill s-${esc(cl.status)}">${esc(cl.status)}</span><p class="muted small" style="margin:4px 0 0">${esc(cl.note)}</p></div></div>`).join('')}</div>` : ''}`}
+    </div>
+    ${editing ? `<div class="studio-card">
+      <h2>Edit ${esc(editing.name)}</h2>
+      <form class="studio-form" id="edit-mod-form" data-id="${esc(editing.id)}">
+        <div class="studio-row">
+          <label>Name<input name="name" required maxlength="60" value="${esc(editing.name)}"></label>
+          <label>Category<select name="category">${MOD_CATEGORIES.map((c) => `<option value="${c.key}"${c.key === editing.category ? ' selected' : ''}>${esc(c.label)}</option>`).join('')}</select></label>
+        </div>
+        <label>Repository URL <em class="opt">changing this re-queues for review</em><input name="repoUrl" value="${esc(editing.repoUrl)}"></label>
+        <label>Short summary<input name="summary" maxlength="220" value="${esc(editing.summary)}"></label>
+        <label>Full description<textarea name="body" rows="5" maxlength="8000">${esc(editing.body)}</textarea></label>
+        <div class="studio-rule" style="margin-top:2px">
+          <b>Image size &amp; cropping tips:</b> Banner <code>1280×720</code> (16:9) or <code>1600×600</code> — keep text/logos <b>centered</b> and away from the <b>top corners</b> (category &amp; version badges sit there). Icon <code>256×256</code> (1:1). Gallery <code>1280×720+</code> (16:9). Use GitHub, Codeberg, GitLab, or <code>i.imgur.com</code> (right-click → <i>Copy image address</i>).
+        </div>
+        <div class="studio-row">
+          <label>Offsite banner URL <em class="opt">1280×720 (16:9) · GitHub / Codeberg / GitLab / i.imgur.com</em><input name="bannerUrl" type="url" value="${esc(editing.bannerUrl)}"></label>
+          <label>Offsite icon URL <em class="opt">256×256 (1:1) · GitHub / Codeberg / GitLab / i.imgur.com</em><input name="iconUrl" type="url" value="${esc(editing.iconUrl)}"></label>
+        </div>
+        <label>More gallery image URLs <em class="opt">up to 8 · 16:9 (1280×720+), one per line</em><textarea name="gallery" rows="3">${esc((editing.gallery || []).join('\n'))}</textarea></label>
+        <label>Licence<input name="licence" maxlength="40" value="${esc(editing.licence)}"></label>
+        <div class="dlg-foot">
+          <button type="button" class="btn" data-edit-mod="">Close editor</button>
+          <button type="submit" class="btn btn-accent">${editing.status === 'changes' ? 'Save & Resubmit for review' : 'Save changes'}</button>
+        </div>
+      </form>
+      <hr style="border:0;border-top:1px solid var(--line);margin:20px 0">
+      <h3>Add an offsite release</h3>
+      <form class="studio-form" id="add-release-form" data-mod="${esc(editing.id)}">
+        <div class="studio-row">
+          <label>Version *<input name="version" required maxlength="40" placeholder="v1.1.0"></label>
+          <label>Channel<select name="channel"><option value="release">Release</option><option value="beta">Beta</option><option value="alpha">Alpha</option></select></label>
+        </div>
+        <label>Offsite release URL <em class="opt">must be inside this mod's repo</em> *<input name="externalUrl" type="url" required placeholder="https://github.com/.../releases/tag/v1.1.0"></label>
+        <label>Changelog<textarea name="changelog" rows="3" maxlength="3000" placeholder="What changed in this release…"></textarea></label>
+        <div class="dlg-foot"><button type="submit" class="btn primary">Add release</button></div>
+      </form>
+    </div>` : ''}
+  </div>`;
+}
+
 function renderDetail() {
-  const dlg = $('#mod-detail');
-  if (!openId || !dlg.open) return;
-  const m = catalogue().listed.find((x) => x.id === openId);
-  if (!m) { dlg.close(); return; }
-  // Keep what a developer is typing through a re-render (a like, a fresh API answer).
-  const typing = $('#dev-text')?.value;
-  $('#md-body').innerHTML = detail(m);
-  if (typing != null && $('#dev-text')) $('#dev-text').value = typing;
-  devCount();
+  if (state.route === 'project') renderProject(catalogue().listed);
 }
-function devCount() {
-  const t = $('#dev-text');
-  if (t) $('#dev-count').textContent = `${t.value.length}/600`;
-}
-function openMod(id) {
-  openId = id;
-  const dlg = $('#mod-detail');
-  if (!dlg.open) dlg.showModal();
-  renderDetail();
-  if (location.hash.slice(1) !== id) history.replaceState(null, '', `#${encodeURIComponent(id)}`);
-}
-$('#mod-detail').addEventListener('close', () => { openId = null; saveHash(); });
-// A click on the backdrop closes it.
-$('#mod-detail').addEventListener('click', (ev) => { if (ev.target === ev.currentTarget) ev.currentTarget.close(); });
-$('#mod-detail').addEventListener('input', (ev) => { if (ev.target.id === 'dev-text') devCount(); });
-// The page's notice sits behind the open card, so the editor says how it went itself.
-function devSay(text, bad = false) {
-  const el = $('#dev-say');
-  if (!el) { flash(text, bad); return; }
-  el.textContent = text;
-  el.classList.toggle('is-bad', bad);
-  el.hidden = false;
-}
-async function saveDevComment(mod, text) {
-  try {
-    const r = await post('mod-comment', { mod, text });
-    const d = mine().dev.find((x) => x.mod === mod);
-    if (d) d.comment = r.comment || '';
-    if ($('#dev-text')) $('#dev-text').value = r.comment || '';
-    await loadLive();
-    devSay(r.comment ? 'Saved: players see it when they open the mod.' : 'Your comment is deleted.');
-  } catch (e) { devSay(e.message, true); }
-}
-$('#mod-detail').addEventListener('submit', (ev) => {
-  if (ev.target.id !== 'dev-edit') return;
-  ev.preventDefault();
-  saveDevComment(ev.target.dataset.mod, ev.target.text.value);
-});
 
 function renderPick(listed) {
   const pick = listed.find((m) => m.id === state.file?.pick?.id);
@@ -450,13 +666,17 @@ function render() {
     </article></div>`;
   }).join('');
 
-  // A link to one mod (#id) scrolls to it and lights it up once.
-  const id = decodeURIComponent(location.hash.slice(1));
-  if (id && !id.includes('=') && !state.jumped && state.liveOk) {
-    const el = document.getElementById(id);
-    if (el) { state.jumped = true; el.scrollIntoView({ block: 'center' }); el.classList.add('is-target'); if (state.liveOk) openMod(id); }
+  // Toggle active Modrinth-style top-level view & nav highlight.
+  $('#view-discover').hidden = state.route !== 'discover';
+  $('#view-project').hidden = state.route !== 'project';
+  $('#view-submit').hidden = state.route !== 'submit';
+  $('#view-my-mods').hidden = state.route !== 'my-mods';
+  for (const a of $$('.mods-nav a.nav-pill')) {
+    a.classList.toggle('is-on', a.dataset.nav === state.route || (state.route === 'project' && a.dataset.nav === 'discover'));
   }
-  renderDetail();
+  if (state.route === 'project') renderProject(listed);
+  else if (state.route === 'submit') renderSubmit();
+  else if (state.route === 'my-mods') renderMyMods();
 }
 
 function renderWho() {
@@ -570,7 +790,87 @@ async function endorse(id, take) {
   } catch (e) { flash(e.message, true); }
 }
 
+// Legacy claim dialog (only for existing unclaimed mods)
+let claimMod = null;
+function openClaim(id) {
+  if (!gate(0)) return;
+  const m = catalogue().listed.find((x) => x.id === id);
+  if (!m) return;
+  claimMod = m;
+  $('#claim-title').textContent = `Claim ${m.name}`;
+  $('#claim-form').reset();
+  $('#claim-dlg').returnValue = '';
+  $('#claim-dlg').showModal();
+}
+$('#claim-dlg')?.addEventListener('close', async () => {
+  if ($('#claim-dlg').returnValue !== 'send' || !claimMod) return;
+  const f = $('#claim-form');
+  try {
+    await post('mod-claim', { mod: claimMod.id, note: f.note.value });
+    flash('Claim request sent to our review dashboard. You\'ll be able to edit the mod once approved.');
+    await loadLive();
+  } catch (e) { flash(e.message, true); }
+});
+
+document.addEventListener('submit', async (ev) => {
+  const f = ev.target;
+  if (f.id === 'submit-mod-form') {
+    ev.preventDefault();
+    if (!gate(0)) return;
+    const fd = new FormData(f);
+    try {
+      await post('mod-submit', {
+        name: fd.get('name'), category: fd.get('category'), repoUrl: fd.get('repoUrl'),
+        summary: fd.get('summary'), body: fd.get('body'), bannerUrl: fd.get('bannerUrl'),
+        iconUrl: fd.get('iconUrl'), gallery: fd.get('gallery'), releaseVersion: fd.get('releaseVersion'),
+        releaseUrl: fd.get('releaseUrl'), licence: fd.get('licence'), ports: fd.getAll('ports'),
+      });
+      flash('Submitted! Your mod is in the review queue and will go live once checked.');
+      await loadLive();
+      goRoute('my-mods');
+    } catch (e) { flash(e.message, true); }
+  } else if (f.id === 'edit-mod-form') {
+    ev.preventDefault();
+    if (!gate(0)) return;
+    const fd = new FormData(f);
+    try {
+      await post('mod-edit', {
+        id: f.dataset.id, name: fd.get('name'), category: fd.get('category'), repoUrl: fd.get('repoUrl'),
+        summary: fd.get('summary'), body: fd.get('body'), bannerUrl: fd.get('bannerUrl'),
+        iconUrl: fd.get('iconUrl'), gallery: fd.get('gallery'), licence: fd.get('licence'), resubmit: true,
+      });
+      flash('Changes saved.');
+      state.editModId = null;
+      await loadLive();
+    } catch (e) { flash(e.message, true); }
+  } else if (f.id === 'add-release-form') {
+    ev.preventDefault();
+    if (!gate(0)) return;
+    const fd = new FormData(f);
+    try {
+      await post('mod-release', {
+        mod: f.dataset.mod, version: fd.get('version'), channel: fd.get('channel'),
+        externalUrl: fd.get('externalUrl'), changelog: fd.get('changelog'),
+      });
+      flash('Offsite release added.');
+      f.reset();
+      await loadLive();
+    } catch (e) { flash(e.message, true); }
+  }
+});
+
 document.addEventListener('click', (ev) => {
+  const navEl = ev.target.closest('[data-nav]');
+  if (navEl) {
+    ev.preventDefault();
+    goRoute(navEl.dataset.nav);
+    return;
+  }
+  const pickLink = ev.target.closest('a.cat-pick');
+  if (pickLink) {
+    const id = decodeURIComponent(pickLink.getAttribute('href').replace(/^#/, ''));
+    if (id) { ev.preventDefault(); openMod(id); return; }
+  }
   const b = ev.target.closest('button');
   // A click anywhere on a card that isn't a button or a link opens it.
   if (!b) {
@@ -579,8 +879,10 @@ document.addEventListener('click', (ev) => {
     return;
   }
   if (b.dataset.open) { openMod(b.dataset.open); return; }
-  if (b.dataset.mdclose) { $('#mod-detail').close(); return; }
-  if (b.dataset.devclear) { if (confirm('Delete your comment on this mod?')) saveDevComment(openId, ''); return; }
+  if (b.dataset.ptab) { state.projectTab = b.dataset.ptab; render(); return; }
+  if (b.dataset.claim) { openClaim(b.dataset.claim); return; }
+  if (b.dataset.editMod !== undefined) { state.editModId = b.dataset.editMod || null; if (state.route !== 'my-mods') goRoute('my-mods'); else render(); return; }
+  if (b.dataset.mdclose) { $('#mod-detail')?.close(); return; }
   if (b.dataset.like) toggleLike(b.dataset.like);
   else if (b.dataset.works) openWorks(b.dataset.works);
   else if (b.dataset.flag) openFlag(b.dataset.flag);
@@ -599,14 +901,32 @@ $('#sort').addEventListener('change', (ev) => { state.sort = ev.target.value; st
 $('#per-page')?.addEventListener('change', (ev) => { state.perPage = Number(ev.target.value) || 20; state.page = 1; render(); });
 $('#view-toggle')?.addEventListener('click', () => { state.view = state.view === 'grid' ? 'list' : 'grid'; render(); });
 
-// Filters live in the address (#cat=menus&on=victory), so a filtered view can be shared; the homepage's category
-// links use it too.
+// Hash router: #discover (or #cat=...), #submit, #my-mods, or #<mod-slug>.
 function readHash() {
-  const p = new URLSearchParams(location.hash.slice(1));
-  state.cat = MOD_CATEGORIES.some((c) => c.key === p.get('cat')) ? p.get('cat') : '';
-  state.on = p.get('on') || '';
+  const raw = decodeURIComponent(location.hash.slice(1));
+  if (!raw || raw === 'discover' || raw === 'waiting') {
+    state.route = 'discover'; state.projectId = null; openId = null;
+    state.cat = ''; state.on = '';
+    return;
+  }
+  if (raw === 'submit' || raw === 'my-mods') {
+    state.route = raw; state.projectId = null; openId = null;
+    return;
+  }
+  if (raw.includes('=')) {
+    state.route = 'discover'; state.projectId = null; openId = null;
+    const p = new URLSearchParams(raw);
+    state.cat = MOD_CATEGORIES.some((c) => c.key === p.get('cat')) ? p.get('cat') : '';
+    state.on = p.get('on') || '';
+    return;
+  }
+  state.route = 'project';
+  state.projectId = raw;
+  openId = raw;
 }
+window.addEventListener('hashchange', () => { readHash(); render(); });
 function saveHash() {
+  if (state.route !== 'discover') return;
   const p = new URLSearchParams();
   if (state.cat) p.set('cat', state.cat);
   if (state.on) p.set('on', state.on);
@@ -619,8 +939,10 @@ async function loadLive() {
     state.live = live;
     state.liveOk = Array.isArray(live?.mods);
     state.me = me;
-    if (me?.signedIn && !me.mods) me.mods = { liked: [], endorsed: [], flagged: [], works: [], dev: [] };
+    if (me?.signedIn && !me.mods) me.mods = { liked: [], endorsed: [], flagged: [], works: [], dev: [], mine: [], claims: [] };
     if (me?.mods && !me.mods.dev) me.mods.dev = [];
+    if (me?.mods && !me.mods.mine) me.mods.mine = [];
+    if (me?.mods && !me.mods.claims) me.mods.claims = [];
     if (builds) state.builds = (builds.builds || []).filter((b) => b.status === 'testing').map((b) => ({ id: b.id, name: b.name }));
   } catch { state.liveOk = false; }
   renderWho();

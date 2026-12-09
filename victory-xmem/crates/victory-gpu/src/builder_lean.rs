@@ -1,3 +1,13 @@
+//! SPDX-License-Identifier: GPL-3.0-or-later
+//! Part of VIctory-xmem (`https://github.com/lobomfz/VIctory-xmem`) — Hardware Ray Tracing (DXR 1.1).
+//!
+//! # Provenance & Credits
+//! - Project: VIctory-xmem (created by lobomfz; maintained by Tim van Oudheusden and goldfishdev).
+//! - Original HWRT foundation: LOCKhart07 and dyshay.
+//! - Consolidation & address-partitioned real-allocation tracking: Tommie Hansen (@tommiehansen)
+//!   (PR #825 commit 6e67617; PR #833 commit 19a8b39).
+//! - Batched title-memory unmap invalidation: Tim van Oudheusden (@Tim-van-Oudheusden) (commit 0540cc2).
+//!
 //! `VICTORY_HW_RT_LEAN_BUILDER=1` (off by default; only with
 //! `VICTORY_HW_RT=1`): the title's structure builder runs on the card only
 //! for the requests whose result the title reads.
@@ -40,7 +50,8 @@ use std::sync::{Mutex, OnceLock};
 use crate::hwrt::XboxBuildDesc;
 use crate::object::This;
 
-/// Whether the switch is on (and hardware ray tracing with it).
+/// Whether the switch is on (and hardware ray tracing with it)
+/// (VIctory-xmem HWRT — LOCKhart07, dyshay, Tommie Hansen, PR #825).
 pub fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
@@ -114,6 +125,8 @@ struct Lean {
 }
 
 impl Lean {
+    /// Classifies one build request against currently tracked real console structures
+    /// (VIctory-xmem HWRT — PR #825).
     fn verdict(&self, r: Request) -> Verdict {
         if !r.asks {
             Verdict::Skip
@@ -176,6 +189,7 @@ impl Lean {
 
 static LEAN: Mutex<Option<Lean>> = Mutex::new(None);
 
+/// Locks the global [`Lean`] tracker, lazily initializing it on first use.
 fn with<R>(f: impl FnOnce(&mut Lean) -> R) -> R {
     f(LEAN.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_default())
 }
@@ -189,7 +203,9 @@ fn with<R>(f: impl FnOnce(&mut Lean) -> R) -> R {
 static COUNTS: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
 static FREED_REAL: AtomicU64 = AtomicU64::new(0);
 
-/// The title frees memory before any subsequent builder decision can use it.
+/// The title frees memory before any subsequent builder decision can use it
+/// (VIctory-xmem HWRT — Tommie Hansen, PR #833).
+#[allow(dead_code)]
 pub(crate) fn title_memory_freed(lo: u64, hi: u64) {
     if !on() || lo >= hi { return; }
     let mut lean = LEAN.lock().unwrap_or_else(|e| e.into_inner());
@@ -198,12 +214,30 @@ pub(crate) fn title_memory_freed(lo: u64, hi: u64) {
     }
 }
 
+/// Batched [`title_memory_freed`] acquiring `LEAN` once for all intervals
+/// (VIctory-xmem HWRT — Tim van Oudheusden, 0540cc2).
+pub(crate) fn title_memory_freed_batch(intervals: &[(u64, u64)]) {
+    if !on() || intervals.is_empty() { return; }
+    let mut lean = LEAN.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(lean) = lean.as_mut() else { return };
+    let mut total = 0u64;
+    for &(lo, hi) in intervals {
+        if lo < hi {
+            total += lean.forget(lo, hi) as u64;
+        }
+    }
+    if total != 0 {
+        FREED_REAL.fetch_add(total, Ordering::Relaxed);
+    }
+}
+
+/// Adds `n` to diagnostic counter slot `i`.
 fn count(i: usize, n: u64) {
     COUNTS[i].fetch_add(n, Ordering::Relaxed);
 }
 
-// Runs partition requests in order. Count each skipped request once,
-// rather than searching every run and issuing an atomic per request.
+/// Tallies kept/skipped request counts across planned [`Run`]s in one pass
+/// (VIctory-xmem HWRT — Tommie Hansen, PR #833).
 fn plan_counts(requests: &[Request], runs: &[Run]) -> [u64; 4] {
     let mut counts = [0; 4];
     for run in runs {

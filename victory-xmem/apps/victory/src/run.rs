@@ -57,8 +57,11 @@ fn series_s_output(asked: Option<&str>) -> std::result::Result<Option<String>, S
         .and_then(|(w, h)| Some((w.trim().parse::<u32>().ok()?, h.trim().parse::<u32>().ok()?)));
     match size {
         Some((w, h)) if w > largest_w || h > largest_h => Err(format!(
-            "VICTORY_OUTPUT={asked} is larger than the Series S profile takes \
-             ({largest_w}x{largest_h}): the title stops at its own check while it starts"
+            "VICTORY_OUTPUT={asked} is larger than the Series S profile takes ({largest_w}x{largest_h}).\n\
+             The title's display buffers come from a block it sizes for 1080p, so at {asked} it\n\
+             stops at its own check while it starts (usually as an exception, or a black window).\n\
+             Use VICTORY_OUTPUT={largest_w}x{largest_h} (or 1280x720) with the Series S profile,\n\
+             or CONSOLE=series-x for {asked}."
         )),
         _ => Ok(None),
     }
@@ -125,7 +128,9 @@ pub fn run(
                     unsafe { std::env::set_var("VICTORY_OUTPUT", &size) };
                 }
                 Ok(None) => {}
-                Err(why) => eprintln!("VIctory: {why}"),
+                // Refused rather than carried on: the title would stop at its
+                // own check while it starts, which reads as a crash.
+                Err(why) => anyhow::bail!("{why}"),
             }
         }
     }
@@ -182,6 +187,7 @@ pub fn run(
     if execute && std::env::var("VICTORY_WARM").map_or(true, |v| v != "0") {
         victory_hle::known_pipelines::prepare_start()?;
     }
+    let mut host_fsr_serving = false;
     let image = if let Some(preset) = fsr {
         let output = fsr_output.map_or([3840, 2160], |(w, h)| [w, h]);
         fsr::prepare_fsr(&mut prepared, preset, output)?;
@@ -221,6 +227,15 @@ pub fn run(
             victory_hle::modules::fidelityfx::use_host_dir(dir)
                 .map_err(anyhow::Error::msg)
                 .with_context(|| format!("loading FSR 4.1 from {}", dir.display()))?;
+            host_fsr_serving = true;
+            if std::env::var_os("VICTORY_FIDELITYFX_FRAMEGEN")
+                .is_some_and(|v| v == "1" || v == "4")
+            {
+                match victory_hle::modules::fidelityfx::use_frame_generation(dir) {
+                    Ok(dll) => println!("frame gen      {dll}"),
+                    Err(why) => eprintln!("VIctory: no frame generation: {why}"),
+                }
+            }
         }
         victory_loader::load(&prepared, &images)?
     };
@@ -274,6 +289,7 @@ pub fn run(
     // `VICTORY_FSR_HOST=1` serves FidelityFX on the host instead;
     // `VICTORY_UPSCALER` always wins over this default.
     if matches!(console, Console::SeriesS)
+        && !host_fsr_serving
         && std::env::var("VICTORY_UPSCALER").map_or(true, |v| v.trim().is_empty())
     {
         // SAFETY: no title code has run yet.
@@ -989,5 +1005,15 @@ mod series_s_output_tests {
         for asked in ["2560x1440", "3840x2160"] {
             assert!(series_s_output(Some(asked)).is_err(), "{asked}");
         }
+    }
+
+    /// The refusal says what to do about it: the size to use on this profile,
+    /// and the profile to use for the size that was asked for.
+    #[test]
+    fn a_refusal_names_the_way_out() {
+        let why = series_s_output(Some("2560x1440")).unwrap_err();
+        assert!(why.contains("VICTORY_OUTPUT=1920x1080"), "{why}");
+        assert!(why.contains("CONSOLE=series-x"), "{why}");
+        assert!(why.contains("stops at its own check"), "{why}");
     }
 }

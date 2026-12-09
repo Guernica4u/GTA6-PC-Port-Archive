@@ -169,9 +169,9 @@ pub(crate) fn mark(handle: u64) -> bool {
     unsafe {
         let chunk = &*MARKS.chunks.load(Relaxed).add(slot / CHUNK);
         (*MARKS.slots.load(Relaxed).add(slot)).store(1, Release);
-        if chunk.load(Relaxed) == 0 {
-            chunk.store(1, Release);
-        }
+        // The collector can clear an older chunk flag before this slot
+        // store becomes visible. Publish the chunk again after every slot.
+        chunk.store(1, Release);
     }
     thread_local! {
         static OURS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
@@ -404,10 +404,9 @@ pub(crate) fn mark_range(to: u64, n: u64) -> u64 {
                     for i in lo..hi {
                         (*slots_ptr.add(i)).store(1, Release);
                     }
-                    let c = &*chunks_ptr.add(chunk);
-                    if c.load(Relaxed) == 0 {
-                        c.store(1, Release);
-                    }
+                    // Publish the chunk unconditionally after the slot stores so a
+                    // concurrent `take()` swap(0) cannot orphan them.
+                    (*chunks_ptr.add(chunk)).store(1, Release);
                 }
             }
             return (end - first) as u64;

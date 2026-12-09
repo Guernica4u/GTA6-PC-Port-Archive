@@ -1121,7 +1121,12 @@ impl Module {
                     }
                 }
                 Some((32, 111)) if args.len() == 1 => (0, 63), // `dx.op.waveGetLaneIndex`
-                Some((32, 118)) if args.len() == 2 => self.u32_range(args[1], facts, d, visiting),
+                // Cross-lane read: global SSA bounds on `args[1]` (e.g. `threadIdInGroup`
+                // or bitmasks) hold for every lane, but per-lane dominating branch facts
+                // in `facts.upper` need not hold on the lane `WaveReadLaneFirst` read.
+                Some((32, 118)) if args.len() == 2 => {
+                    self.u32_range(args[1], &Facts::default(), d, visiting)
+                }
                 Some((32, 40)) if args.len() == 3 => {
                     let ra = self.u32_range(args[1], facts, d, visiting);
                     let rb = self.u32_range(args[2], facts, d, visiting);
@@ -3491,6 +3496,71 @@ mod tests {
         assert_eq!(umin_in, 1, "in-bounds 2592 clamp must elide; 1600 clamp must stay");
         assert_eq!(umin_out, 1, "b_out without v2 < 3 fact must keep 2592 clamp");
     }
+
+    /// Per-lane dominating-branch `facts.upper` must not leak through a cross-lane
+    /// `WaveReadLaneFirst` computed before the branch, while global bounds on its
+    /// operand (such as `threadIdInGroup < 128`) still hold across every lane.
+    #[test]
+    fn u32_range_does_not_propagate_branch_facts_through_wave_read_lane_first() {
+        let mut m = Module::default();
+        m.threads = Some([128, 1, 1]);
+        let i32t = m.int(32);
+        let void = m.void();
+        let tid_ty = m.func_ty(i32t, vec![i32t, i32t]);
+        let tid_fn = m.function("dx.op.threadIdInGroup.i32", tid_ty, Some(Attr::ReadNone), false);
+        let rfl_ty = m.func_ty(i32t, vec![i32t, i32t]);
+        let rfl_fn = m.function("dx.op.waveReadLaneFirst.i32", rfl_ty, None, false);
+        let bin_ty = m.func_ty(i32t, vec![i32t, i32t, i32t]);
+        let bin_fn = m.function("dx.op.binary.i32", bin_ty, Some(Attr::ReadNone), false);
+        let sink_ty = m.func_ty(void, vec![i32t, i32t]);
+        let sink_fn = m.function("dx.op.sink", sink_ty, None, false);
+
+        let b0 = m.new_block();
+        let b_in = m.new_block();
+        let b_out = m.new_block();
+
+        let k95 = m.i32(95);
+        let k0 = m.i32(0);
+        let k118 = m.i32(118);
+        let k4 = m.i32(4);
+        let k40 = m.i32(40);
+        let k10 = m.i32(10);
+        let k127 = m.i32(127);
+
+        let tid = m.call(b0, tid_fn, vec![k95, k0]); // [0, 127] globally
+        let first = m.call(b0, rfl_fn, vec![k118, tid]); // may be >= 4 even when this lane has tid < 4
+        let guard = m.cmp(b0, pred::IULT, tid, k4);
+        m.terminate(b0, Term::CondBr(guard, b_in, b_out));
+
+        // Inside `b_in`, `facts.upper[tid] == 3`, NOT valid for `first`!
+        let clamp_branch = m.call(b_in, bin_fn, vec![k40, first, k10]); // MUST stay
+        let clamp_global = m.call(b_in, bin_fn, vec![k40, first, k127]); // MUST elide (<= 127 globally)
+        m.call(b_in, sink_fn, vec![clamp_branch, clamp_global]);
+        m.terminate(b_in, Term::Ret);
+        m.terminate(b_out, Term::Ret);
+
+        m.optimise(FOLD | FACTS | DEAD);
+
+        let umins: Vec<u64> = m.blocks[b_in]
+            .body
+            .iter()
+            .filter_map(|&i| match &m.insts[i as usize].op {
+                Op::Call(f, a)
+                    if m.funcs[*f as usize].name == "dx.op.binary.i32"
+                        && m.int_k(a[0]) == Some((32, 40)) =>
+                {
+                    m.int_k(a[2]).map(|(_, k)| k)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            umins,
+            vec![10],
+            "branch-local tid < 4 must not elide umin(WaveReadLaneFirst(tid), 10), while global <= 127 elides"
+        );
+    }
+
     #[test]
     #[cfg(debug_assertions)]
     #[should_panic(expected = "removing an expression from an empty table")]
@@ -3605,5 +3675,4 @@ mod tests {
         assert_eq!(table.lookup_or_insert(&m, 1, a, false, 0), None);
         assert_eq!(table.lookup_or_insert(&m, 1, c, false, 0), None);
     }
-
 }

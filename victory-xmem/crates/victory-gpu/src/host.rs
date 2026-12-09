@@ -60,6 +60,10 @@ pub(crate) struct Host {
     /// The adapter the device is on, for its memory budget
     /// ([`Host::video_memory`]); `None` if the system does not name it.
     adapter: Option<IDXGIAdapter3>,
+    /// Physical dedicated VRAM reported by the adapter (`DedicatedVideoMemory`),
+    /// used to cap live budget inflation so compositor surfaces cannot be
+    /// squeezed to 99-100% of physical VRAM.
+    physical_vram: u64,
 }
 
 // SAFETY: D3D12 devices, queues, fences and descriptor heaps are
@@ -339,10 +343,16 @@ pub(crate) fn resident(object: &impl Interface) -> windows::core::Result<()> {
 
 /// Effective idle timeout (in milliseconds) for system-RAM caches (staging
 /// buffers, loose shadows, and the mapped pipeline library), scaled down
-/// when free physical RAM is low. Never returns less than 2,000 ms.
-/// With plenty of it five minutes.
+/// when free physical RAM is low or shared (NonLocal / GTT) memory is
+/// pressed (>= 80% of budget). Never returns less than 2,000 ms.
+/// With plenty of both, five minutes.
 pub(crate) fn ram_idle_ms(avail_phys: Option<u64>) -> u64 {
-    ram_idle_for(avail_phys)
+    ram_idle_for_pressure(avail_phys, shared_memory_pressed())
+}
+
+fn ram_idle_for_pressure(avail_phys: Option<u64>, gtt_pressed: bool) -> u64 {
+    let ms = ram_idle_for(avail_phys);
+    if gtt_pressed { ms.min(5_000) } else { ms }
 }
 
 fn ram_idle_for(avail_phys: Option<u64>) -> u64 {
@@ -525,9 +535,12 @@ const BURY_LAG_MIN: u64 = 16;
 const BURY_LAG_FRAMES: u64 = 3;
 
 /// Whether a retired entry from `(at, retired_frame)` is past the bury lag.
-fn bury_ready(at: u64, retired_frame: u64, finished: u64, current_frame: u64) -> bool {
-    at <= finished.saturating_sub(BURY_LAG)
-        || (at <= finished.saturating_sub(BURY_LAG_MIN)
+pub(crate) fn bury_ready(at: u64, retired_frame: u64, finished: u64, current_frame: u64) -> bool {
+    let Some(submissions) = finished.checked_sub(at) else {
+        return false;
+    };
+    submissions >= BURY_LAG
+        || (submissions >= BURY_LAG_MIN
             && current_frame.saturating_sub(retired_frame) >= BURY_LAG_FRAMES)
 }
 
@@ -1123,7 +1136,9 @@ fn create() -> windows::core::Result<Host> {
         let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
             .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
             .ok();
+        let mut physical_vram = 0u64;
         if let Some(desc) = adapter.as_ref().and_then(|a| a.GetDesc1().ok()) {
+            physical_vram = desc.DedicatedVideoMemory as u64;
             let name = String::from_utf16_lossy(&desc.Description);
             tracing::info!(
                 adapter = name.trim_end_matches('\0'),
@@ -1149,6 +1164,7 @@ fn create() -> windows::core::Result<Host> {
             next_rtv: AtomicU32::new(0),
             presenter: Mutex::new(None),
             adapter,
+            physical_vram,
         })
     }
 }
@@ -1709,6 +1725,55 @@ pub(crate) fn card_over_budget_lately() -> bool {
     over
 }
 
+/// Whether shared (NonLocal / GTT) memory usage is at or above 80% of its
+/// reported budget.
+pub(crate) fn shared_memory_pressed_at(memory: Option<[u64; 4]>) -> bool {
+    memory.is_some_and(|[_, _, shared_budget, shared_used]| {
+        shared_budget != 0 && u128::from(shared_used) * 100 >= u128::from(shared_budget) * 80
+    })
+}
+
+/// Cached check (100 ms window, matching [`card_over_budget_lately`]) for
+/// whether shared (NonLocal / GTT) memory is pressed (>= 80% of budget).
+pub(crate) fn shared_memory_pressed() -> bool {
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let tenth = now_ms() / 100 + 1;
+    let last = LAST.load(Ordering::Relaxed);
+    if last >> 1 == tenth {
+        return last & 1 != 0;
+    }
+    let pressed = shared_memory_pressed_at(host().and_then(|h| h.video_memory()));
+    LAST.store((tenth << 1) | u64::from(pressed), Ordering::Relaxed);
+    pressed
+}
+
+/// Lock-free 100 ms sliding-window token bucket capping command-allocator
+/// remakes to `max_per_window` (20 remakes/sec at `max_per_window = 2`).
+/// Prevents the 885-remake / 5 s driver-unmap storm observed when VRAM crosses
+/// 92% and hundreds of aged allocators trigger [`allocator_refresh`] together.
+fn allocator_remake_allowed(
+    state: &std::sync::atomic::AtomicU64,
+    now_ms: u64,
+    max_per_window: u64,
+) -> bool {
+    let window = now_ms / 100 + 1;
+    loop {
+        let cur = state.load(Ordering::Relaxed);
+        let cur_window = cur >> 16;
+        let count = if cur_window == window { cur & 0xffff } else { 0 };
+        if count >= max_per_window {
+            return false;
+        }
+        let next = (window << 16) | (count + 1);
+        if state
+            .compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+        {
+            return true;
+        }
+    }
+}
+
 fn allocator_refresh(slot: &mut Aged, count: &std::sync::atomic::AtomicU64) -> bool {
     let now = now_ms();
     let age = now.saturating_sub(slot.1);
@@ -1721,6 +1786,10 @@ fn allocator_refresh(slot: &mut Aged, count: &std::sync::atomic::AtomicU64) -> b
         slot.1 = now;
         let preludes = std::ptr::eq(count, &ALLOCATOR_TRIMS[1]);
         ALLOCATOR_KEPT[usize::from(preludes)].fetch_add(1, Ordering::Relaxed);
+        return false;
+    }
+    static REMAKE_WINDOW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if !allocator_remake_allowed(&REMAKE_WINDOW, now, 2) {
         return false;
     }
     let Some(host) = host() else {
@@ -4038,6 +4107,19 @@ pub(crate) fn late_signal(
     LINE_MOVED.notify_one();
     RELAY_MOVED.notify_one();
     Ok(())
+}
+
+pub(crate) fn late_signal_borrowed(fence: crate::object::This, value: u64) -> bool {
+    let mut line = line();
+    if line.line.is_empty() && !line.settling {
+        return false;
+    }
+    line.line.push(Late::Signal(crate::fence::FenceRef::new(fence), value));
+    LATE_SENT[2].fetch_add(1, Ordering::Relaxed);
+    drop(line);
+    LINE_MOVED.notify_one();
+    RELAY_MOVED.notify_one();
+    true
 }
 
 /// A queue stands at `wait`, which memory does not meet now ([`Flight`]):
@@ -10632,6 +10714,22 @@ fn vram_budget() -> Option<u64> {
     })
 }
 
+/// Effective local VRAM budget: honours `VICTORY_VRAM_BUDGET_MB` when set,
+/// otherwise caps the driver's live budget at 92% of physical dedicated VRAM
+/// (`DedicatedVideoMemory`) so RADV's `VK_EXT_memory_budget` inflation when
+/// compositor surfaces spill to GTT cannot pull admission/eviction lines to
+/// 99-100% of physical VRAM.
+fn capped_local_budget(env_override: Option<u64>, live_budget: u64, physical_vram: u64) -> u64 {
+    if let Some(budget) = env_override {
+        return budget;
+    }
+    if physical_vram == 0 {
+        return live_budget;
+    }
+    let cap = (u128::from(physical_vram) * 92 / 100) as u64;
+    live_budget.min(cap)
+}
+
 impl Host {
     /// The card's memory as the system accounts it to this process, in
     /// bytes: the budget and the use of the card's own memory, then of the
@@ -10672,7 +10770,7 @@ impl Host {
             self.log_video_memory("right after that change");
         }
         Some([
-            vram_budget().unwrap_or(own.Budget),
+            capped_local_budget(vram_budget(), own.Budget, self.physical_vram),
             own.CurrentUsage,
             shared.Budget,
             shared.CurrentUsage,
@@ -11608,6 +11706,12 @@ mod batch {
     #[test]
     fn frame_paced_bury_lag_bounds_retired_and_landed_flights() {
         use super::{BURY_LAG, BURY_LAG_FRAMES, BURY_LAG_MIN, bury_ready, land_should_drain};
+        // An object retired before the first submission waits for the same lag.
+        assert!(!bury_ready(0, 0, 0, 0));
+        assert!(!bury_ready(0, 0, BURY_LAG_MIN - 1, BURY_LAG_FRAMES));
+        assert!(bury_ready(0, 0, BURY_LAG_MIN, BURY_LAG_FRAMES));
+        assert!(!bury_ready(0, 0, BURY_LAG - 1, 0));
+        assert!(bury_ready(0, 0, BURY_LAG, 0));
         // Below minimum submission floor: never ready even if many frames elapsed.
         assert!(!bury_ready(100, 1, 100 + BURY_LAG_MIN - 1, 1000));
         // At minimum submission floor, needs BURY_LAG_FRAMES frames elapsed.
@@ -11622,5 +11726,48 @@ mod batch {
         assert!(!land_should_drain(BURY_LAG_MIN as usize + 1, 10, 10 + BURY_LAG_FRAMES - 1));
         assert!(land_should_drain(BURY_LAG_MIN as usize + 1, 10, 10 + BURY_LAG_FRAMES));
         assert!(land_should_drain(BURY_LAG as usize + 1, 10, 10));
+    }
+
+    #[test]
+    fn capped_local_budget_stops_driver_budget_inflation() {
+        use super::capped_local_budget;
+        let phys = 20_464u64 << 20;
+        let cap = (u128::from(phys) * 92 / 100) as u64;
+        // Normal budget below 92% physical passes through unchanged.
+        assert_eq!(capped_local_budget(None, 18_814 << 20, phys), 18_814 << 20);
+        // Inflated driver budget (99.8% physical after compositor spill) is capped.
+        assert_eq!(capped_local_budget(None, 20_431 << 20, phys), cap);
+        // Explicit env override always wins.
+        assert_eq!(capped_local_budget(Some(16_000 << 20), 20_431 << 20, phys), 16_000 << 20);
+        // Unknown physical VRAM falls back to live budget.
+        assert_eq!(capped_local_budget(None, 20_431 << 20, 0), 20_431 << 20);
+    }
+
+    #[test]
+    fn shared_memory_pressure_tightens_ram_idle_and_flags_gtt() {
+        use super::{ram_idle_for_pressure, shared_memory_pressed_at};
+        let gib = 1u64 << 30;
+        assert!(!shared_memory_pressed_at(None));
+        assert!(!shared_memory_pressed_at(Some([20 * gib, 10 * gib, 0, 15 * gib])));
+        assert!(!shared_memory_pressed_at(Some([20 * gib, 10 * gib, 15 * gib, 11 * gib])));
+        assert!(shared_memory_pressed_at(Some([20 * gib, 10 * gib, 15 * gib, 12 * gib])));
+        // Plenty of free physical RAM still tightens from 300s -> 5s under GTT pressure.
+        assert_eq!(ram_idle_for_pressure(Some(16 * gib), false), 300_000);
+        assert_eq!(ram_idle_for_pressure(Some(16 * gib), true), 5_000);
+        // Very low physical RAM (< 2 GiB) keeps its tighter 2s limit.
+        assert_eq!(ram_idle_for_pressure(Some(gib), true), 2_000);
+    }
+
+    #[test]
+    fn allocator_remake_rate_limiter_caps_bursts_per_100ms() {
+        use super::allocator_remake_allowed;
+        let state = std::sync::atomic::AtomicU64::new(0);
+        assert!(allocator_remake_allowed(&state, 1000, 2));
+        assert!(allocator_remake_allowed(&state, 1020, 2));
+        assert!(!allocator_remake_allowed(&state, 1099, 2));
+        // Next 100 ms window resets the bucket.
+        assert!(allocator_remake_allowed(&state, 1100, 2));
+        assert!(allocator_remake_allowed(&state, 1150, 2));
+        assert!(!allocator_remake_allowed(&state, 1199, 2));
     }
 }

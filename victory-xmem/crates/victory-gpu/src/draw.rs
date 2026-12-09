@@ -249,6 +249,14 @@ const BAKE_READ_FAILED: u8 = 1;
 const BAKE_TRUNCATED: u8 = 2;
 const BAKE_SOURCE_OVERFLOW: u8 = 4;
 const BAKE_UNSUPPORTED_LAYOUT: u8 = 8;
+const BAKE_UNRESOLVED_SLOT: u8 = 16;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BakeCandidate {
+    Ignore,
+    Slot(u32),
+    Unresolved,
+}
 
 struct BakeDiscovery {
     slots: Vec<u32>,
@@ -318,7 +326,13 @@ fn bake_sources_only_requires_every_candidate_to_be_prepared() {
     let prepared = Some([1, 4, 1, 1, 0, 1, 0, 1, 0]);
     assert!(skip_bake_pass(0, prepared));
     assert!(!skip_bake_pass(0, None));
-    for issue in [BAKE_TRUNCATED, BAKE_READ_FAILED, BAKE_SOURCE_OVERFLOW, BAKE_UNSUPPORTED_LAYOUT] {
+    for issue in [
+        BAKE_TRUNCATED,
+        BAKE_READ_FAILED,
+        BAKE_SOURCE_OVERFLOW,
+        BAKE_UNSUPPORTED_LAYOUT,
+        BAKE_UNRESOLVED_SLOT,
+    ] {
         assert!(!skip_bake_pass(issue, prepared));
     }
 }
@@ -332,10 +346,112 @@ fn bake_discovery_reports_short_reads_and_candidate_overflow() {
     assert_eq!(bake_read_words(8, 65_540, &mut words, |_, b| b.len() == 65_536), BAKE_TRUNCATED);
     assert_eq!(words.len(), 16_384);
     assert_eq!(bake_read_words(8, 7, &mut words, |_, b| b.len() == 4), BAKE_TRUNCATED);
-    let (slots, overflow) = bake_candidates((1..=1025).collect(), |_| true);
+    let (slots, overflow, unresolved) =
+        bake_candidates((1..=1025).collect(), |w| BakeCandidate::Slot(w + 10_000));
     assert!(overflow);
+    assert!(!unresolved);
     assert_eq!(slots.len(), 1024);
-    assert!(!bake_candidates((1..=1024).chain([1, 0]).collect(), |_| true).1);
+    assert_eq!(slots[0], 10_001);
+    assert_eq!(slots[1023], 11_024);
+    let (slots, overflow, unresolved) = bake_candidates((1..=1024).chain([1, 0]).collect(), |w| {
+        BakeCandidate::Slot(w + 10_000)
+    });
+    assert!(!overflow);
+    assert!(!unresolved);
+    assert_eq!(slots.len(), 1024);
+}
+
+#[cfg(test)]
+#[test]
+fn bake_candidates_maps_title_indices_to_unique_canon_slots() {
+    // Title heap indices 7 and 42 both point to canonical slot 500; title index 9
+    // points to canonical slot 812; title index 15 is not a texture view; title
+    // index 0 is ignored padding. Canonical slot numbers (not raw title indices)
+    // must be returned in order of first appearance, deduplicated by canon slot.
+    let (slots, overflow, unresolved) =
+        bake_candidates(vec![0, 7, 15, 42, 9, 7], |title_index| match title_index {
+            7 | 42 => BakeCandidate::Slot(500),
+            9 => BakeCandidate::Slot(812),
+            _ => BakeCandidate::Ignore,
+        });
+    assert_eq!(slots, vec![500, 812]);
+    assert!(!overflow);
+    assert!(!unresolved);
+
+    // An unresolved texture view (or canonical slot 0) flags `unresolved` so
+    // discovery keeps the broad pre-bake fallback pass.
+    let (slots, overflow, unresolved) =
+        bake_candidates(vec![7, 11, 9], |title_index| match title_index {
+            7 => BakeCandidate::Slot(500),
+            11 => BakeCandidate::Unresolved,
+            9 => BakeCandidate::Slot(812),
+            _ => BakeCandidate::Ignore,
+        });
+    assert_eq!(slots, vec![500, 812]);
+    assert!(!overflow);
+    assert!(unresolved);
+
+    let (slots, overflow, unresolved) = bake_candidates(vec![7], |_| BakeCandidate::Slot(0));
+    assert!(slots.is_empty());
+    assert!(!overflow);
+    assert!(unresolved);
+}
+
+#[cfg(test)]
+#[test]
+fn bake_title_slot_to_canon_resolves_title_heap_not_canon_heap() {
+    if crate::host::host().is_none() {
+        return;
+    }
+    let h = crate::descriptor::test_title_view_heap(64);
+    let title_heap = crate::descriptor::heap(h);
+    let canon_heap = crate::records::canon().heap();
+
+    // Populate a texture SRV at title slot 37 (leaving slot 1 empty in `title_heap`).
+    let handle_37 = title_heap.handle(37).expect("title slot 37");
+    crate::descriptor::create_srv(std::ptr::null(), std::ptr::null(), std::ptr::null(), handle_37);
+    let expected_view = crate::descriptor::view(handle_37).expect("texture view at slot 37");
+
+    let got = bake_title_slot_to_canon(title_heap, 37);
+    let BakeCandidate::Slot(canon_slot) = got else {
+        panic!("expected canonical slot for title slot 37, got {got:?}");
+    };
+    assert_ne!(canon_slot, 0);
+    let canon_handle = canon_heap.handle(canon_slot).expect("canon handle");
+    assert_eq!(crate::descriptor::view(canon_handle), Some(expected_view));
+
+    // Empty title slot 1 must be ignored even when canonical slot 1 is occupied.
+    assert_eq!(bake_title_slot_to_canon(title_heap, 1), BakeCandidate::Ignore);
+    // Out-of-bounds title index must be ignored even though `canon_heap` has 1M slots.
+    assert_eq!(bake_title_slot_to_canon(title_heap, 64), BakeCandidate::Ignore);
+    // Non-texture CBV at title slot 12 must be ignored.
+    let handle_12 = title_heap.handle(12).expect("title slot 12");
+    let cbv_desc = [0x1000u32, 0, 256, 0];
+    crate::descriptor::create_cbv(std::ptr::null(), &cbv_desc, handle_12);
+    assert_eq!(bake_title_slot_to_canon(title_heap, 12), BakeCandidate::Ignore);
+
+    // Release the test heap cleanly so it is removed from `SHADER_HEAPS`.
+    let release = crate::object::slot::<extern "system" fn(This) -> u32>(h, 0x10);
+    assert_eq!(release(h), 0);
+}
+
+fn bake_title_slot_to_canon(title_heap: &crate::descriptor::Heap, index: u32) -> BakeCandidate {
+    let Some(handle) = title_heap.handle(index) else {
+        return BakeCandidate::Ignore;
+    };
+    let Some(view) = crate::descriptor::view(handle) else {
+        return BakeCandidate::Ignore;
+    };
+    if !crate::descriptor::host::is_texture_view(&view) {
+        return BakeCandidate::Ignore;
+    }
+    match crate::records::slot_at(handle) {
+        Some(slot) => {
+            crate::records::canon().touch(slot);
+            BakeCandidate::Slot(slot)
+        }
+        None => BakeCandidate::Unresolved,
+    }
 }
 
 /// The records of its decorations a bake reads ([`State::bake_sources`]),
@@ -350,20 +466,40 @@ fn bake_record_range(constants: &[u32]) -> Option<(u32, u32)> {
     }
 }
 
-/// The slot numbers among `words` (each once, in the order they come: the
-/// constants' first, at most 1,024): those not 0 that `names_texture` says
-/// hold a texture view.
-fn bake_candidates(words: Vec<u32>, names_texture: impl Fn(u32) -> bool) -> (Vec<u32>, bool) {
+/// Resolves title view-heap slot numbers among `words` into unique canonical
+/// view-heap slots (each once, in order of first appearance: the constants'
+/// first, at most 1,024). Returns `(slots, overflow, unresolved)`.
+fn bake_candidates(
+    words: Vec<u32>,
+    mut resolve: impl FnMut(u32) -> BakeCandidate,
+) -> (Vec<u32>, bool, bool) {
     const MOST_SOURCES: usize = 1024;
-    let mut seen = std::collections::HashSet::new();
-    let mut slots: Vec<_> = words
-        .into_iter()
-        .filter(|&w| w != 0 && seen.insert(w) && names_texture(w))
-        .take(MOST_SOURCES + 1)
-        .collect();
-    let overflow = slots.len() > MOST_SOURCES;
-    slots.truncate(MOST_SOURCES);
-    (slots, overflow)
+    let mut seen_words = std::collections::HashSet::new();
+    let mut seen_slots = std::collections::HashSet::new();
+    let mut slots = Vec::new();
+    let mut overflow = false;
+    let mut unresolved = false;
+    for w in words {
+        if w == 0 || !seen_words.insert(w) {
+            continue;
+        }
+        match resolve(w) {
+            BakeCandidate::Ignore => {}
+            BakeCandidate::Unresolved => unresolved = true,
+            BakeCandidate::Slot(slot) if slot == 0 => unresolved = true,
+            BakeCandidate::Slot(slot) => {
+                if !seen_slots.insert(slot) {
+                    continue;
+                }
+                if slots.len() == MOST_SOURCES {
+                    overflow = true;
+                    break;
+                }
+                slots.push(slot);
+            }
+        }
+    }
+    (slots, overflow, unresolved)
 }
 
 /// Adds one bake's counts to [`BAKE_SOURCES`] and says them: every bake
@@ -506,6 +642,12 @@ struct Batch {
     table: crate::indirect::batch::Table,
     scratch: ID3D12Resource,
     wrote: u8,
+}
+
+/// Draw and mesh records require a fresh clamp after a compute write.
+/// Indirect compute dispatches keep their existing batching.
+fn splits_after_compute_write(kind: u32, wrote: u8) -> bool {
+    matches!(kind, 0 | 1 | 10) && wrote & crate::waits::COMPUTE != 0
 }
 
 /// The host copies arguments were read from last: what a batch opens with,
@@ -2798,6 +2940,12 @@ impl State {
         (c.heap(), c.host)
     }
 
+    /// The title's currently bound shader-visible view heap (`self.heaps[0]`),
+    /// whose descriptor indices shaders read via `ResourceDescriptorHeap[w]`.
+    fn title_view_heap(&self) -> Option<&'static crate::descriptor::Heap> {
+        (self.heaps[0] != 0).then(|| crate::descriptor::heap(self.heaps[0] as This))
+    }
+
     fn entry_index(&self, compute: bool, slot: u8, offset: u32) -> Option<u32> {
         let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
             return None;
@@ -3821,7 +3969,17 @@ impl State {
     /// first 64 KiB. A word that is a slot number by chance costs one look
     /// at that texture's memory (and its upload if the card's copy is not
     /// what that memory holds).
-    fn bake_sources(&self, p: &HostPipeline, heap: &crate::descriptor::Heap) -> BakeDiscovery {
+    fn bake_sources(
+        &self,
+        p: &HostPipeline,
+        title_heap: Option<&crate::descriptor::Heap>,
+    ) -> BakeDiscovery {
+        let Some(title_heap) = title_heap else {
+            return BakeDiscovery {
+                slots: Vec::new(),
+                issues: BAKE_UNSUPPORTED_LAYOUT,
+            };
+        };
         let read = |address, len, words: &mut Vec<u32>| {
             bake_read_words(address, len, words, |at, bytes| {
                 crate::host::read_into(at as *const u8, bytes)
@@ -3917,14 +4075,17 @@ impl State {
                 issues |= BAKE_UNSUPPORTED_LAYOUT;
             }
         }
-        let (slots, overflow) = bake_candidates(words, |w| {
-            heap.handle(w)
-                .and_then(crate::descriptor::view)
-                .as_ref()
-                .is_some_and(crate::descriptor::host::is_texture_view)
-        });
+        // Candidate words from the title's CB and decoration structured buffer
+        // are indices into the title's bound view heap (`self.heaps[0]`), NOT
+        // canonical slot numbers. Look each index up in `title_heap` and map
+        // valid texture views to their canonical slot for `bring_bake_sources`.
+        let (slots, overflow, unresolved) =
+            bake_candidates(words, |w| bake_title_slot_to_canon(title_heap, w));
         if overflow {
             issues |= BAKE_SOURCE_OVERFLOW;
+        }
+        if unresolved {
+            issues |= BAKE_UNRESOLVED_SLOT;
         }
         BakeDiscovery { slots, issues }
     }
@@ -4081,6 +4242,7 @@ impl State {
             return;
         }
         let (heap, host) = self.view_heap();
+        let title_heap = self.title_view_heap();
         // Nothing new since the pass before a bake last served all there
         // was: no pass for this one.
         let budget = budget.filter(|_| {
@@ -4094,7 +4256,7 @@ impl State {
         // keeps the broad pass first. A failed early preparation also
         // keeps the broad pass, but its source work isn't repeated.
         let discovery = (budget.is_some() && is_bake && bake_sources_only())
-            .then(|| self.bake_sources(p, heap));
+            .then(|| self.bake_sources(p, title_heap));
         let sources = if let Some(found) = &discovery && found.issues == 0 && !found.slots.is_empty() {
             crate::texture::BAKING.set(true);
             Some(self.bring_bake_sources(list, &found.slots, heap, host))
@@ -4132,7 +4294,7 @@ impl State {
         if is_bake {
             let n = sources.unwrap_or_else(|| {
                 let found = discovery.filter(|found| found.issues == 0)
-                    .unwrap_or_else(|| self.bake_sources(p, heap));
+                    .unwrap_or_else(|| self.bake_sources(p, title_heap));
                 self.bring_bake_sources(list, &found.slots, heap, host)
             });
             note_bake_sources(frame, n);
@@ -4812,9 +4974,11 @@ impl State {
             // under the line.
             let mut _pin = None;
             if !room {
-                let mut has_its_texture = heap
-                    .handle(index)
-                    .is_some_and(|handle| host.texture_slot_made_from(index, handle));
+                let mut has_its_texture = heap.handle(index).is_some_and(|handle| {
+                    host.texture_slot_made_from(index, handle)
+                        && crate::descriptor::view(handle)
+                            .is_some_and(crate::resource::view_has_host_copy)
+                });
                 if !has_its_texture && crate::residency::admit_texture_pass() {
                     _pin = heap
                         .handle(index)
@@ -6705,6 +6869,19 @@ impl State {
             batch::count(batch::BY_LIST);
         }
         let (id, offset) = (args.source(), args.offset(arguments));
+        // A later cull can rewrite the draw counts of an argument buffer
+        // that the open batch already clamped (#523).
+        static SPLIT_AFTER_WRITE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if self.batch.as_ref().is_some_and(|b| {
+            splits_after_compute_write(kind, b.wrote)
+                && *SPLIT_AFTER_WRITE.get_or_init(|| {
+                    std::env::var_os("VICTORY_INDIRECT_SPLIT_AFTER_WRITE").is_none_or(|v| v != "0")
+                })
+        }) {
+            self.batch = None;
+            batch::count(batch::BY_COMPUTE_WRITE);
+            emit_compute_uav_barrier(list, false);
+        }
         if let Some(b) = &mut self.batch {
             match b.table.place(id, offset, kind) {
                 Ok(at) => return Some((b.scratch.clone(), at, batch::SLOT, false)),
@@ -7728,6 +7905,20 @@ fn staging_budget_per_frame(vram_budget: Option<u64>) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::staging_budget_per_frame;
+
+    #[test]
+    fn draw_records_split_after_compute_writes() {
+        use super::splits_after_compute_write;
+        use crate::waits::{COMPUTE, DRAWS};
+
+        for kind in [0, 1, 10] {
+            assert!(splits_after_compute_write(kind, COMPUTE));
+            assert!(splits_after_compute_write(kind, COMPUTE | DRAWS));
+            assert!(!splits_after_compute_write(kind, DRAWS));
+            assert!(!splits_after_compute_write(kind, 0));
+        }
+        assert!(!splits_after_compute_write(2, COMPUTE));
+    }
 
     #[test]
     fn staging_budget_scales_with_vram_budget() {

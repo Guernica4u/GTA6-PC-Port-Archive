@@ -1871,6 +1871,28 @@ static FUNCTIONS: Table<24> = {
 };
 
 #[cfg(test)]
+pub(crate) fn test_title_view_heap(count: u32) -> This {
+    #[repr(C)]
+    struct Extended(HeapDesc, Placement);
+    let extended = Extended(
+        HeapDesc {
+            kind: VIEWS_KIND,
+            count,
+            flags: SHADER_VISIBLE,
+            nodes: 0,
+        },
+        Placement {
+            address: 0,
+            size: 0,
+        },
+    );
+    let mut out = std::ptr::null();
+    let hr = create_heap(std::ptr::null(), &extended.0, &HEAP_IIDS[0], &mut out);
+    assert_eq!(hr, crate::object::S_OK);
+    out
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::object::{S_OK, slot};
@@ -2138,16 +2160,20 @@ mod tests {
         let null = std::ptr::null();
         let slots = [0u64; 2 * 4];
         let (a, b) = (slots.as_ptr() as u64, slots.as_ptr() as u64 + 32);
-        let resource = 0x7777_0000usize as This;
+        // A real resource: on Windows a record reads its description (a
+        // made-up address faults there).
+        let resource = crate::resource::test_buffer(64);
+        let at = resource as usize;
         create_srv(null, resource, std::ptr::null(), a);
-        assert_eq!(view(a), Some(View::Shader(0x7777_0000, None)));
-        forget(0x7777_0000);
+        assert_eq!(view(a), Some(View::Shader(at, None)));
+        forget(at);
         assert_eq!(view(a), None, "stale after release");
         create_srv(null, resource, std::ptr::null(), b);
-        assert_eq!(view(b), Some(View::Shader(0x7777_0000, None)));
+        assert_eq!(view(b), Some(View::Shader(at, None)));
         // SAFETY: both slots are in `slots`.
         let (old, new) = unsafe { (*(a as *const [u32; 3]), *(b as *const [u32; 3])) };
         assert_ne!(old, new, "a new generation");
+        assert_eq!(slot::<extern "system" fn(This) -> u32>(resource, 0x10)(resource), 0);
     }
 
     /// The title places its shader-visible heap in its own memory

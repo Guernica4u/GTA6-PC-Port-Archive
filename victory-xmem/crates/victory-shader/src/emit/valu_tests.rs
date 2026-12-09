@@ -3095,3 +3095,160 @@ fn stage9_rdna_trig_legacy_fmad_legacy_mul_and_lds_sink_match_hardware() {
         );
     });
 }
+
+/// Hardware silicon check for RDNA 3 `nan_guard` (`OEQ` + `select` +
+/// `v_maxmin_f32`) against the integer bit-twiddling path on both
+/// `NanGuard::Color16` (`exp mrt0 compr`) and `NanGuard::Color32` (`exp mrt0`)
+/// with dynamic runtime inputs.
+#[test]
+fn rdna_nan_guard_color16_and_color32_match_integer_path() {
+    use super::container::SigElement;
+    use super::host::{Draw, stub_vs};
+    if !rdna_card() {
+        eprintln!("no RDNA card; skipped");
+        return;
+    }
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(host) = Host::new(false) else {
+        return;
+    };
+    let build_ps = |compr: bool, rdna_bits: u32| -> HostShader {
+        let mut words = vec![
+            vop1(0x001, 0, sgpr(0)),
+            vop1(0x001, 1, sgpr(1)),
+            vop1(0x001, 2, sgpr(2)),
+            vop1(0x001, 3, sgpr(3)),
+            0xF800_180F | (u32::from(compr) << 10),
+            if compr { 0x0100_0100 } else { 0x0302_0100 },
+            S_ENDPGM,
+        ];
+        let native = NativeProgram {
+            stage: HwStage::Ps,
+            wave64: false,
+            vgprs: 4,
+            layout: vec![RootParam {
+                root: RootType::Constants,
+                slot: 0,
+                user_data: 0,
+                sgprs: 4,
+                table_offset_dwords: 0,
+                base_register: 0,
+            }],
+            used: Vec::new(),
+            io: StageIo::Ps {
+                inputs: Vec::new(),
+                input_addr: 0,
+                db_shader_control: 0,
+                patches: Vec::new(),
+                formats: compr.then_some(crate::native::ExportFormats {
+                    col: 4,
+                    z: 0,
+                    slots: std::array::from_fn(|k| Some(k as u8)),
+                }),
+            },
+            code: words.drain(..).flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let outputs = vec![SigElement {
+            name: "SV_Target".into(),
+            index: 0,
+            kind: 16,
+            comp: 9,
+            interp: 0,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 0,
+            half: false,
+        }];
+        let p = ir::build(&native.code, false, 4).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+        let io = io::raise(&p, &native).unwrap();
+        lower::TEST_RDNA.set(Some(rdna_bits));
+        let lowered = lower::lower(&lower::Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs,
+            prims: Vec::new(),
+            mesh_stride: 0,
+        })
+        .unwrap();
+        lower::TEST_RDNA.set(None);
+        HostShader {
+            stage: HwStage::Ps,
+            dxil: lowered.dxil,
+            user_data: lowered.user_data,
+            samplers: lowered.samplers,
+            static_samplers: Vec::new(),
+            root_cbvs: lowered.root_cbvs,
+            root_srvs: lowered.root_srvs,
+            root_uavs: lowered.root_uavs,
+            root_indexed_views: Vec::new(),
+            half_views: lowered.half_views,
+        }
+    };
+    let draw_pixel = |ps: &HostShader, c: [u32; 4]| -> [u32; 4] {
+        let vs = stub_vs(ps).unwrap();
+        let (root, pso) = host.pipeline(&vs, ps).unwrap();
+        let mut ud = vec![0u32; ps.user_data_dwords().max(1) as usize];
+        for u in &ps.user_data {
+            ud[u.index as usize] = c[u.dword as usize];
+        }
+        let verts: [f32; 12] = [
+            -1.0, 3.0, 0.5, 1.0,
+            -1.0, -1.0, 0.5, 1.0,
+            3.0, -1.0, 0.5, 1.0,
+        ];
+        let texels = host
+            .draw(
+                &root,
+                &pso,
+                &Draw {
+                    roots: vec![(0, Root::Constants(ud))],
+                    textures: &[],
+                    samplers: &[],
+                    vertices: &verts,
+                    stride: 16,
+                    size: (4, 4),
+                    mesh_groups: 0,
+                },
+            )
+            .unwrap();
+        texels[0].map(f32::to_bits)
+    };
+
+    // 1. Color16 (`exp mrt0 compr`) across all 16 FP16 edge encodings.
+    let ps16_int = build_ps(true, 0);
+    let ps16_rdna = build_ps(true, super::rdna::ALL);
+    assert_ne!(ps16_int.dxil, ps16_rdna.dxil, "Color16 RDNA path must differ");
+    let edges16: [u32; 16] = [
+        0x0000, 0x8000, 0x0001, 0x8001, 0x03FF, 0x0400, 0x3C00, 0x3555,
+        0xC000, 0x7BFF, 0xFBFF, 0x7C00, 0xFC00, 0x7E00, 0x7C01, 0xFFFF,
+    ];
+    for chunk in edges16.chunks_exact(4) {
+        let c = [chunk[0] | (chunk[1] << 16), chunk[2] | (chunk[3] << 16), 0, 0];
+        let a = draw_pixel(&ps16_int, c);
+        let b = draw_pixel(&ps16_rdna, c);
+        assert_eq!(a, b, "Color16 mismatch for {chunk:#06x?}: int={a:#010x?}, rdna={b:#010x?}");
+    }
+
+    // 2. Color32 (`exp mrt0`) across finite, HDR > 65024, denormal, ±Inf, and NaN.
+    let ps32_int = build_ps(false, 0);
+    let ps32_rdna = build_ps(false, super::rdna::ALL);
+    assert_ne!(ps32_int.dxil, ps32_rdna.dxil, "Color32 RDNA path must differ");
+    let edges32: [[u32; 4]; 4] = [
+        [0x0000_0000, 0x8000_0000, 0x3F00_0000, 0x3F80_0000],
+        [65024.0f32.to_bits(), (-65024.0f32).to_bits(), 65504.0f32.to_bits(), 100_000.0f32.to_bits()],
+        [(-1e10f32).to_bits(), f32::INFINITY.to_bits(), f32::NEG_INFINITY.to_bits(), 0x7FC0_0000],
+        [0x7F80_0001, 0xFFFF_FFFF, 0x0000_0001, 0x8040_0000],
+    ];
+    for c in edges32 {
+        let a = draw_pixel(&ps32_int, c);
+        let b = draw_pixel(&ps32_rdna, c);
+        assert_eq!(a, b, "Color32 mismatch for {c:#010x?}: int={a:#010x?}, rdna={b:#010x?}");
+    }
+}

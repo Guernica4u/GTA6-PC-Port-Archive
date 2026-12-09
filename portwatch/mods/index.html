@@ -18,27 +18,33 @@
 </head>
 <body class="mods-page">
 <div class="wrap">
-  <header class="lab-top nav-inner">
-    <a class="brand" href="../">PortWatch <b>Mods</b></a>
-    <nav>
+  <header class="lab-top nav-inner mods-nav">
+    <a class="brand" href="#discover" data-nav="discover">PortWatch <b>Mods</b></a>
+    <nav class="mods-nav-center" aria-label="Mods navigation">
+      <a href="#discover" class="nav-pill is-on" data-nav="discover">Discover</a>
+      <a href="#submit" class="nav-pill" data-nav="submit">Submit a mod</a>
+      <a href="#my-mods" class="nav-pill" data-nav="my-mods">My mods</a>
+      <span class="nav-sep" aria-hidden="true"></span>
       <a href="../">Tracker</a>
       <a href="../lab/">Lab</a>
-      <a href="../fps/">FPS estimator</a>
-      <a href="../lab/#nominate/mod">Nominate a mod</a>
+      <a href="../fps/">FPS</a>
       <span id="who"></span>
     </nav>
   </header>
 
+  <div id="flash" class="notice hidden" role="status"></div>
+
+  <!-- VIEW 1: Discover (Modrinth browse gallery) -->
+  <div id="view-discover">
   <section class="cat-hero">
     <div>
-      <h1>Mods for the GTA VI PC builds</h1>
-      <p class="lede small muted">Open-source launchers, menus, multiplayer, hooks, graphics and fixes tested by the PortWatch Lab.</p>
+      <h1>GTA VI PC Mods</h1>
+      <p class="lede small muted">Open-source launchers, menus, multiplayer, hooks, graphics and fixes — linked directly from creators' Git repositories.</p>
     </div>
     <!-- Three numbers, drawn by mods-app.js. -->
     <div class="cat-stats" id="cat-stats"></div>
   </section>
 
-  <div id="flash" class="notice hidden" role="status"></div>
   <div id="pick"></div>
 
   <!-- Top category pill bar (Modrinth-style). -->
@@ -98,17 +104,41 @@
   </section>
 
   <details class="card how">
-    <summary><b>How the catalogue works</b></summary>
+    <summary><b>How PortWatch Mods works</b></summary>
     <ul class="how-list">
-      <li><b>Code on GitHub.</b> Every mod is a public GitHub repository, and its card shows its licence (MIT, GPL and so on, or none). A mod whose repository disappears leaves the shelves.</li>
-      <li><b>Nominated like builds.</b> Trusted Testers nominate a mod in the Lab; five endorsement points list it. Staff can move or remove one.</li>
-      <li><b>Likes and "worked on" answers:</b> anyone signed in with Fluxer can like a mod; "worked on" answers come from Lab testers (anyone who has saved a PC). Three answers on a port make a verdict: it works when three in four say it worked. One or two answers show as an outline. A first answer on a build you’ve sent a Lab report on earns 2 points, up to 5 answers a day. A developer’s own list of ports counts as one answer.</li>
-      <li><b>Repo details</b> (description, stars, last commit, licence) are read from GitHub every 2 hours. Trending is the stars gained in the last 7 days; mods with no commit for 60 days drop down.</li>
-      <li><b>From the developer.</b> A mod's own developer, checked by staff (the Mod Dev role on Fluxer), can write a comment that shows when you open the mod. Plain text only: no links or files.</li>
-      <li><b>Mod menus are for single-player and your own servers.</b> Anything that cheats in other people's sessions, or ships or links game files, is removed. PortWatch links source code only.</li>
+      <li><b>Offsite code &amp; releases only.</b> PortWatch never hosts mod binaries or game files. Every mod links directly to its creator's public Git repository (GitHub, Codeberg, GitLab, or Forgejo).</li>
+      <li><b>Open submissions, manual review.</b> Anyone signed in can submit their GTA VI mod directly from the <b>Submit a mod</b> page — no roles or endorsement points needed. Every new submission is reviewed manually in our dashboard for malware and safety before going live.</li>
+      <li><b>Claiming existing mods.</b> Developers of mods that were added before the creator portal can click <b>Claim this mod</b> on their mod's page to take over management.</li>
+      <li><b>Likes and "worked on" answers:</b> anyone signed in can like a mod; "worked on" answers come from Lab testers (anyone who has saved a PC). Three answers on a port make a verdict: it works when three in four say it worked.</li>
+      <li><b>Mod menus are for single-player and your own servers.</b> Anything that cheats in other people's sessions, or ships or links game files, is removed.</li>
     </ul>
   </details>
+  </div><!-- /#view-discover -->
+
+  <!-- VIEW 2: Full Modrinth-style Project Page -->
+  <div id="view-project" hidden></div>
+
+  <!-- VIEW 3: Submit a Mod (open to any signed-in user) -->
+  <div id="view-submit" hidden></div>
+
+  <!-- VIEW 4: My Mods Studio (manage owned/submitted mods & offsite releases) -->
+  <div id="view-my-mods" hidden></div>
 </div>
+
+<!-- Claim legacy mod ownership dialog (only for existing unclaimed mods) -->
+<dialog class="mod-dlg" id="claim-dlg" aria-labelledby="claim-title">
+  <form method="dialog" id="claim-form">
+    <h2 id="claim-title">Claim this mod</h2>
+    <p class="muted small" id="claim-sub">Are you the developer of this mod? Send a claim request to our review dashboard so you can edit the page and link releases directly.</p>
+    <label>How can we verify you're the developer?
+      <textarea name="note" rows="3" maxlength="400" required placeholder="e.g. My GitHub username is ..., or I added a verification note to the repo README."></textarea>
+    </label>
+    <div class="dlg-foot">
+      <button class="btn" type="submit" value="cancel" formnovalidate>Cancel</button>
+      <button class="btn primary" type="submit" value="send">Send claim to review</button>
+    </div>
+  </form>
+</dialog>
 
 <!-- An open card (mods-app.js): full details, every port answer, and the developers' own comments with their
      Fluxer avatar. A developer staff linked to the mod writes theirs here (plain text, no links or files). -->

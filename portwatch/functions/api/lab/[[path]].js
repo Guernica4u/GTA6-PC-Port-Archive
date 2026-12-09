@@ -26,7 +26,8 @@ const ENDORSEMENTS_NEEDED = 5; // Trusted Testers count 1, Veterans and Lab Lead
 // replaces a report, such as an update to a newer version, doesn't add one, then or later). reportTry: every press of Send, a looser cap against hammering. Until 2026-11-30 the
 // 20 counted every attempt, and tester kc01 was stopped after 4 saved reports.
 const LIMITS = { report: [20, DAY], reportTry: [60, DAY], nominate: [3, DAY], endorse: [30, DAY], rig: [10, DAY], flag: [10, DAY],
-  modNominate: [3, DAY], modLike: [120, DAY], modWorks: [60, DAY], modComment: [20, DAY] };
+  modNominate: [3, DAY], modLike: [120, DAY], modWorks: [60, DAY], modComment: [20, DAY],
+  modSubmit: [3, DAY], modEdit: [20, DAY], modRelease: [10, DAY], modClaim: [5, DAY] };
 
 // ---------- small helpers ----------
 
@@ -275,7 +276,7 @@ async function me(req, env) {
   const stats = await statsFor(env, user);
   // What they've endorsed and flagged, so the builds list shows "Take back" and "Flagged" on those.
   await Promise.all([ensureFlags(env), ensureMods(env)]);
-  const [endorsed, flagged, modEndorsed, modLiked, modWorks, modFlagged, modDev, tested] = await env.LAB_DB.batch([
+  const [endorsed, flagged, modEndorsed, modLiked, modWorks, modFlagged, modDev, tested, myMods, myClaims] = await env.LAB_DB.batch([
     env.LAB_DB.prepare('SELECT build_id FROM endorsements WHERE user_id = ?').bind(user.id),
     env.LAB_DB.prepare('SELECT build_id FROM flags WHERE user_id = ?').bind(user.id),
     // The mods catalogue's own marks (mods/): endorsed, liked, "worked on this port" answers, flagged.
@@ -286,6 +287,13 @@ async function me(req, env) {
     env.LAB_DB.prepare('SELECT mod_id, comment FROM mod_devs WHERE user_id = ?').bind(user.id),
     // Every build they've reported on (reports above stops at 50), so the builds list can grey those out.
     env.LAB_DB.prepare('SELECT DISTINCT build_id FROM reports WHERE user_id = ?').bind(user.id),
+    // Mods owned or submitted by this user (including pending / needs changes), for the Creator Studio.
+    env.LAB_DB.prepare(`SELECT m.id, m.name, m.repo, m.category, m.licence, m.status, m.created_at, m.listed_at,
+        mt.summary, mt.body, mt.repo_url, mt.forge, mt.icon_url, mt.banner_url, mt.gallery_json, mt.review_note, mt.updated_at
+      FROM mods m LEFT JOIN mod_meta mt ON mt.mod_id = m.id
+      WHERE m.nominated_by = ? OR EXISTS (SELECT 1 FROM mod_devs d WHERE d.mod_id = m.id AND d.user_id = ?)
+      ORDER BY m.created_at DESC LIMIT 100`).bind(user.id, user.id),
+    env.LAB_DB.prepare('SELECT id, mod_id, status, token, note, created_at FROM mod_owner_claims WHERE user_id = ? ORDER BY created_at DESC LIMIT 50').bind(user.id),
   ]);
   const ids = (r) => (r.results || []).map((x) => x.mod_id);
   return json({
@@ -295,7 +303,14 @@ async function me(req, env) {
     tested: (tested.results || []).map((r) => r.build_id),
     mods: { endorsed: ids(modEndorsed), liked: ids(modLiked), flagged: ids(modFlagged),
       works: (modWorks.results || []).map((w) => ({ mod: w.mod_id, build: w.build_id, works: Boolean(w.works) })),
-      dev: (modDev.results || []).map((d) => ({ mod: d.mod_id, comment: d.comment || '' })) },
+      dev: (modDev.results || []).map((d) => ({ mod: d.mod_id, comment: d.comment || '' })),
+      mine: (myMods.results || []).map((m) => ({
+        id: m.id, name: m.name, repo: m.repo, repoUrl: m.repo_url || `https://github.com/${m.repo}`, forge: m.forge || 'github',
+        category: m.category, licence: m.licence || '', status: m.status, summary: m.summary || '', body: m.body || '',
+        iconUrl: m.icon_url || '', bannerUrl: m.banner_url || '', gallery: (() => { try { return JSON.parse(m.gallery_json || '[]'); } catch { return []; } })(), reviewNote: m.review_note || '',
+        createdAt: m.created_at, listedAt: m.listed_at, updatedAt: m.updated_at || m.created_at,
+      })),
+      claims: (myClaims.results || []).map((c) => ({ id: c.id, mod: c.mod_id, status: c.status, token: c.token || '', note: c.note || '', createdAt: c.created_at })) },
     user: { id: user.id, name: user.name, points: user.points, level: LEVELS[user.level], joinedAt: user.joined_at },
     next: nextLevelGap(stats, user.level), stats,
     rigs: rigs.results || [], reports: reports.results || [], rule: SETTINGS_RULE,
@@ -734,8 +749,91 @@ function ensureMods(env) {
     // of the last link or comment, and one comment each that shows on the mod's open card (owner's ask, 2026-12-08).
     env.LAB_DB.prepare(`CREATE TABLE IF NOT EXISTS mod_devs (mod_id TEXT NOT NULL, user_id TEXT NOT NULL, name TEXT, avatar TEXT,
       color INTEGER, comment TEXT, comment_at INTEGER, at INTEGER NOT NULL, PRIMARY KEY (mod_id, user_id))`),
+    // Rich Modrinth-style metadata (offsite images, gallery, full markdown description, multi-forge repo URL, review feedback).
+    env.LAB_DB.prepare(`CREATE TABLE IF NOT EXISTS mod_meta (mod_id TEXT PRIMARY KEY, summary TEXT, body TEXT,
+      repo_url TEXT, forge TEXT, icon_url TEXT, banner_url TEXT, gallery_json TEXT, review_note TEXT, updated_at INTEGER)`),
+    // Offsite releases linked by mod owners (zero binary hosting on PortWatch).
+    env.LAB_DB.prepare(`CREATE TABLE IF NOT EXISTS mod_releases (id TEXT PRIMARY KEY, mod_id TEXT NOT NULL,
+      version TEXT NOT NULL, channel TEXT NOT NULL DEFAULT 'release', changelog TEXT, external_url TEXT NOT NULL,
+      sha256 TEXT, ports_json TEXT, published_at INTEGER NOT NULL)`),
+    // Ownership claim requests for legacy unclaimed mods, reviewed in /dashboard/.
+    env.LAB_DB.prepare(`CREATE TABLE IF NOT EXISTS mod_owner_claims (id TEXT PRIMARY KEY, mod_id TEXT NOT NULL,
+      user_id TEXT NOT NULL, user_name TEXT, note TEXT, token TEXT, status TEXT NOT NULL DEFAULT 'pending',
+      created_at INTEGER NOT NULL, reviewed_at INTEGER)`),
   ]).catch((e) => { modsReady = null; throw e; });
   return modsReady;
+}
+
+const FORGE_HOSTS = [
+  ['github', /^https?:\/\/(?:www\.)?github\.com\/([A-Za-z0-9_.-]{1,39}\/[A-Za-z0-9_.-]{1,100})(?:\/.*)?$/i],
+  ['codeberg', /^https?:\/\/(?:www\.)?codeberg\.org\/([A-Za-z0-9_.-]{1,39}\/[A-Za-z0-9_.-]{1,100})(?:\/.*)?$/i],
+  ['gitlab', /^https?:\/\/(?:www\.)?gitlab\.com\/([A-Za-z0-9_.-]{1,39}\/[A-Za-z0-9_.-]{1,100})(?:\/.*)?$/i],
+];
+// Strict allowlist for offsite images: stops IP-loggers & attacker-controlled tracking servers.
+const ALLOWED_IMAGE_HOSTS = new Set([
+  'raw.githubusercontent.com', 'user-images.githubusercontent.com', 'avatars.githubusercontent.com',
+  'codeberg.org', 'gitlab.com', 'i.imgur.com',
+]);
+function parseForgeRepo(raw) {
+  const s = String(raw || '').trim().replace(/\.git$|\/+$/g, '');
+  if (!s) return null;
+  if (/^[A-Za-z0-9_.-]{1,39}\/[A-Za-z0-9_.-]{1,100}$/.test(s)) {
+    return { forge: 'github', repo: s, repoUrl: `https://github.com/${s}` };
+  }
+  for (const [forge, re] of FORGE_HOSTS) {
+    const m = s.match(re);
+    if (m) {
+      const clean = m[1].replace(/\.git$/, '');
+      const base = forge === 'github' ? 'https://github.com' : forge === 'codeberg' ? 'https://codeberg.org' : 'https://gitlab.com';
+      return { forge, repo: clean, repoUrl: `${base}/${clean}` };
+    }
+  }
+  return null;
+}
+function safeImageUrl(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return null;
+  try {
+    const u = new URL(s);
+    if (u.protocol !== 'https:') return null;
+    const host = u.hostname.toLowerCase();
+    // Auto-convert standard GitHub/Codeberg/GitLab file links to direct raw image URLs.
+    if (host === 'github.com' || host === 'www.github.com') {
+      if (u.pathname.startsWith('/user-attachments/assets/')) return u.toString().slice(0, 500);
+      const m = u.pathname.match(/^\/([^/]+\/[^/]+)\/(?:blob|raw)\/(.+)$/);
+      if (m) return `https://raw.githubusercontent.com/${m[1]}/${m[2]}`.slice(0, 500);
+      return null;
+    }
+    if (host === 'codeberg.org' || host === 'www.codeberg.org') {
+      const p = u.pathname.replace(/^(\/[^/]+\/[^/]+)\/src\//, '$1/raw/');
+      return `https://codeberg.org${p}`.slice(0, 500);
+    }
+    if (host === 'gitlab.com' || host === 'www.gitlab.com') {
+      const p = u.pathname.replace('/-/blob/', '/-/raw/');
+      return `https://gitlab.com${p}`.slice(0, 500);
+    }
+    if (!ALLOWED_IMAGE_HOSTS.has(host)) return null;
+    return u.toString().slice(0, 500);
+  } catch { return null; }
+}
+function imageUrlError(raw, label) {
+  if (/^https?:\/\/(?:www\.|m\.)?imgur\.com\//i.test(String(raw || '').trim())) {
+    return `${label} looks like an Imgur page link (imgur.com/a/...). Right-click the image on Imgur → "Copy image address" so it starts with https://i.imgur.com/...`;
+  }
+  return `${label} must be a direct image link on GitHub, Codeberg, GitLab, or i.imgur.com.`;
+}
+function safeReleaseUrl(raw, repoUrl) {
+  const s = String(raw || '').trim();
+  if (!s || !repoUrl) return null;
+  try {
+    const u = new URL(s);
+    const base = new URL(repoUrl);
+    if (u.protocol !== 'https:' || u.hostname.toLowerCase() !== base.hostname.toLowerCase()) return null;
+    const basePath = base.pathname.replace(/\/+$/, '').toLowerCase();
+    const targetPath = u.pathname.toLowerCase();
+    if (targetPath !== basePath && !targetPath.startsWith(`${basePath}/`)) return null;
+    return u.toString().slice(0, 500);
+  } catch { return null; }
 }
 const MOD_ENDORSE_POINTS = `SELECT COALESCE(SUM(CASE WHEN u.level >= 3 THEN 2 ELSE 1 END), 0) AS pts FROM mod_endorsements e
   JOIN users u ON u.id = e.user_id WHERE e.mod_id = ? AND u.untrusted = 0`;
@@ -744,7 +842,7 @@ const MOD_ENDORSE_POINTS = `SELECT COALESCE(SUM(CASE WHEN u.level >= 3 THEN 2 EL
 // answers on builds open for testing count, and untrusted testers count for nothing. Cached for a minute.
 async function modsList(req, env) {
   await ensureMods(env);
-  const [mods, works, testers, claims, also, devs] = await env.LAB_DB.batch([
+  const [mods, works, testers, claims, also, devs, metas, releases] = await env.LAB_DB.batch([
     env.LAB_DB.prepare(`SELECT m.id, m.name, m.repo, m.category, m.licence, m.status, m.created_at, m.listed_at,
         (SELECT COUNT(*) FROM mod_likes l JOIN users u ON u.id = l.user_id WHERE l.mod_id = m.id AND u.untrusted = 0) AS likes,
         (SELECT COALESCE(SUM(CASE WHEN u.level >= 3 THEN 2 ELSE 1 END), 0) FROM mod_endorsements e JOIN users u ON u.id = e.user_id WHERE e.mod_id = m.id AND u.untrusted = 0) AS endorse_points
@@ -760,9 +858,18 @@ async function modsList(req, env) {
       WHERE b.status = 'testing'`),
     env.LAB_DB.prepare('SELECT mod_id, category FROM mod_also'),
     env.LAB_DB.prepare('SELECT mod_id, name, avatar, color, comment, comment_at FROM mod_devs ORDER BY at'),
+    env.LAB_DB.prepare('SELECT mod_id, summary, body, repo_url, forge, icon_url, banner_url, gallery_json, updated_at FROM mod_meta'),
+    env.LAB_DB.prepare('SELECT id, mod_id, version, channel, changelog, external_url, sha256, ports_json, published_at FROM mod_releases ORDER BY published_at DESC'),
   ]);
   const devsBy = {};
   for (const d of devs.results || []) (devsBy[d.mod_id] ||= []).push({ name: d.name || 'Developer', avatar: d.avatar || null, color: d.color ?? null, comment: d.comment || null, commentAt: d.comment_at || null });
+  const metaBy = Object.fromEntries((metas.results || []).map((x) => [x.mod_id, x]));
+  const relBy = {};
+  for (const r of releases.results || []) {
+    let ports = [];
+    try { ports = JSON.parse(r.ports_json || '[]'); } catch { ports = []; }
+    (relBy[r.mod_id] ||= []).push({ id: r.id, version: r.version, channel: r.channel, changelog: r.changelog || '', externalUrl: r.external_url, sha256: r.sha256 || null, ports, publishedAt: r.published_at });
+  }
   const alsoBy = {};
   for (const a of also.results || []) (alsoBy[a.mod_id] ||= []).push(a.category);
   const byMod = {};
@@ -773,10 +880,20 @@ async function modsList(req, env) {
     if (w) { w.yes += 1; w.n += 1; w.dev = true; } else list.push({ build: c.build_id, name: c.build_name, yes: 1, n: 1, dev: true });
   }
   return json({
-    mods: (mods.results || []).map((m) => ({
-      id: m.id, name: m.name, repo: m.repo, category: m.category, also: (alsoBy[m.id] || []).filter((k) => k !== m.category), licence: m.licence, status: m.status,
-      createdAt: m.created_at, listedAt: m.listed_at, likes: m.likes, endorsePoints: m.endorse_points, works: byMod[m.id] || [], devs: devsBy[m.id] || [],
-    })),
+    mods: (mods.results || []).map((m) => {
+      const mt = metaBy[m.id] || {};
+      const mDevs = devsBy[m.id] || [];
+      let gallery = [];
+      try { gallery = JSON.parse(mt.gallery_json || '[]'); } catch { gallery = []; }
+      return {
+        id: m.id, name: m.name, repo: m.repo, repoUrl: mt.repo_url || `https://github.com/${m.repo}`, forge: mt.forge || 'github',
+        category: m.category, also: (alsoBy[m.id] || []).filter((k) => k !== m.category), licence: m.licence, status: m.status,
+        summary: mt.summary || null, body: mt.body || null, iconUrl: mt.icon_url || null, bannerUrl: mt.banner_url || null, gallery,
+        createdAt: m.created_at, listedAt: m.listed_at, updatedAt: mt.updated_at || m.listed_at || m.created_at,
+        likes: m.likes, endorsePoints: m.endorse_points, works: byMod[m.id] || [], devs: mDevs, claimed: mDevs.length > 0,
+        releases: relBy[m.id] || [],
+      };
+    }),
     endorsementsNeeded: ENDORSEMENTS_NEEDED,
     testers: testers.results?.[0]?.n || 0,
   }, 200, { 'Cache-Control': 'public, max-age=60' });
@@ -917,6 +1034,249 @@ async function modFlag(req, env, user, ctx) {
     + ` Nothing changed on the site: \`!mod ${mod.id} hold\` or \`!mod ${mod.id} reject\` if staff agree.`;
   ctx.waitUntil(fluxer(env, `/channels/${STAFF_CHANNEL(env)}/messages`, { method: 'POST', body: JSON.stringify({ content: text.slice(0, 1900), allowed_mentions: { parse: [] } }) }).catch(() => {}));
   return json({ ok: true });
+}
+
+// ---------- Self-serve Modrinth-style Creator Studio & /dashboard/ review queue ----------
+// Detached from Fluxer roles: any signed-in non-banned user can submit a mod. New submissions enter
+// status = 'pending' and are reviewed manually (malware / AI check) in /dashboard/.
+async function modSubmit(req, env, user) {
+  if (user.untrusted) return fail(403, 'Your account is restricted from submitting mods.');
+  await ensureMods(env);
+  if (await limited(env, 'modSubmit', user.id)) return fail(429, 'You can submit up to 3 mods per day.');
+  const b = await req.json().catch(() => ({}));
+  const name = String(b.name || '').trim().slice(0, 60);
+  if (name.length < 2) return fail(400, 'Give your mod a name (at least 2 characters).');
+  const parsed = parseForgeRepo(b.repo || b.repoUrl);
+  if (!parsed) return fail(400, 'Enter a valid public GitHub, Codeberg, or GitLab repository URL. Direct file hosts are not allowed.');
+  const category = String(b.category || '');
+  if (!MOD_CATEGORY_KEYS.includes(category)) return fail(400, 'Pick a valid category.');
+  const summary = String(b.summary || '').trim().slice(0, 220);
+  if (summary.length < 10) return fail(400, 'Write a short summary (at least 10 characters).');
+  const body = String(b.body || '').trim().slice(0, 8000);
+  const licence = String(b.licence || '').trim().slice(0, 40) || null;
+  const iconUrl = b.iconUrl ? safeImageUrl(b.iconUrl) : null;
+  if (b.iconUrl && !iconUrl) return fail(400, imageUrlError(b.iconUrl, 'Icon URL'));
+  const bannerUrl = b.bannerUrl ? safeImageUrl(b.bannerUrl) : null;
+  if (b.bannerUrl && !bannerUrl) return fail(400, imageUrlError(b.bannerUrl, 'Banner URL'));
+  const rawGal = Array.isArray(b.gallery) ? b.gallery : String(b.gallery || '').split(/\r?\n/);
+  const gallery = [...new Set(rawGal.map((u) => safeImageUrl(u)).filter(Boolean))].slice(0, 8);
+  const relUrl = b.releaseUrl ? safeReleaseUrl(b.releaseUrl, parsed.repoUrl) : null;
+  if (b.releaseUrl && !relUrl) return fail(400, 'Release URL must be inside your submitted repository (e.g. .../releases/tag/v1.0.0).');
+  const relVer = String(b.releaseVersion || '').trim().slice(0, 40);
+
+  const dupe = await env.LAB_DB.prepare('SELECT id, status FROM mods WHERE lower(repo) = lower(?)').bind(parsed.repo).first();
+  if (dupe) return fail(400, `That repository is already on PortWatch as "${dupe.id}" (${dupe.status}).`);
+
+  let id = slug(name) || slug(parsed.repo);
+  if (!id || await env.LAB_DB.prepare('SELECT 1 FROM mods WHERE id = ?').bind(id).first()) id = slug(`${name}-${parsed.repo.split('/').pop()}`) || `mod-${Date.now().toString(36)}`;
+  if (await env.LAB_DB.prepare('SELECT 1 FROM mods WHERE id = ?').bind(id).first()) id = `${id}-${Date.now().toString(36).slice(-4)}`;
+  const now = Date.now();
+  const stmts = [
+    env.LAB_DB.prepare('INSERT INTO mods (id, name, repo, category, licence, status, nominated_by, reason, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
+      .bind(id, name, parsed.repo, category, licence, 'pending', user.id, summary, now),
+    env.LAB_DB.prepare('INSERT INTO mod_meta (mod_id, summary, body, repo_url, forge, icon_url, banner_url, gallery_json, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
+      .bind(id, summary, body || summary, parsed.repoUrl, parsed.forge, iconUrl, bannerUrl, JSON.stringify(gallery), now),
+    env.LAB_DB.prepare('INSERT OR IGNORE INTO mod_devs (mod_id, user_id, name, at) VALUES (?, ?, ?, ?)')
+      .bind(id, user.id, user.name || 'Developer', now),
+  ];
+  const reqPorts = Array.isArray(b.ports) ? [...new Set(b.ports.map(String))].slice(0, 20) : [];
+  const validBuilds = reqPorts.length ? new Set(((await env.LAB_DB.prepare("SELECT id FROM builds WHERE status = 'testing'").all()).results || []).map((r) => r.id)) : new Set();
+  const ports = reqPorts.filter((bid) => validBuilds.has(bid));
+  for (const bid of ports) {
+    stmts.push(env.LAB_DB.prepare('INSERT OR IGNORE INTO mod_claims (mod_id, build_id, at) VALUES (?, ?, ?)').bind(id, bid, now));
+  }
+  if (relVer && relUrl) {
+    stmts.push(env.LAB_DB.prepare('INSERT INTO mod_releases (id, mod_id, version, channel, changelog, external_url, sha256, ports_json, published_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
+      .bind(`rel-${now.toString(36)}-${Math.random().toString(36).slice(2, 6)}`, id, relVer, 'release', String(b.releaseNotes || '').trim().slice(0, 2000), relUrl, null, JSON.stringify(ports), now));
+  }
+  await env.LAB_DB.batch(stmts);
+  return json({ ok: true, id, status: 'pending' });
+}
+
+async function modEdit(req, env, user) {
+  await ensureMods(env);
+  if (await limited(env, 'modEdit', user.id)) return fail(429, 'Too many edits today. Try again tomorrow.');
+  const b = await req.json().catch(() => ({}));
+  const modId = String(b.id || '').trim();
+  const mod = await env.LAB_DB.prepare('SELECT * FROM mods WHERE id = ?').bind(modId).first();
+  if (!mod) return fail(404, 'Mod not found.');
+  if (['rejected', 'held'].includes(mod.status)) return fail(403, 'This mod cannot be edited.');
+  const owner = await env.LAB_DB.prepare('SELECT 1 FROM mod_devs WHERE mod_id = ? AND user_id = ?').bind(mod.id, user.id).first();
+  if (!owner) return fail(403, 'You are not listed as an owner of this mod.');
+
+  const name = b.name != null ? String(b.name).trim().slice(0, 60) : mod.name;
+  if (name.length < 2) return fail(400, 'Name must be at least 2 characters.');
+  const category = b.category != null ? String(b.category) : mod.category;
+  if (!MOD_CATEGORY_KEYS.includes(category)) return fail(400, 'Pick a valid category.');
+  const licence = b.licence != null ? (String(b.licence).trim().slice(0, 40) || null) : mod.licence;
+  const parsed = b.repoUrl ? parseForgeRepo(b.repoUrl) : null;
+  if (b.repoUrl && !parsed) return fail(400, 'Repository URL must be a valid GitHub, Codeberg, or GitLab link.');
+  const repoChanged = Boolean(parsed && parsed.repo.toLowerCase() !== String(mod.repo || '').toLowerCase());
+  if (repoChanged) {
+    const dupe = await env.LAB_DB.prepare('SELECT id FROM mods WHERE lower(repo) = lower(?) AND id != ?').bind(parsed.repo, mod.id).first();
+    if (dupe) return fail(400, `That repository is already listed as "${dupe.id}".`);
+  }
+  const iconUrl = b.iconUrl !== undefined ? (b.iconUrl ? safeImageUrl(b.iconUrl) : null) : undefined;
+  if (b.iconUrl && !iconUrl) return fail(400, imageUrlError(b.iconUrl, 'Icon URL'));
+  const bannerUrl = b.bannerUrl !== undefined ? (b.bannerUrl ? safeImageUrl(b.bannerUrl) : null) : undefined;
+  if (b.bannerUrl && !bannerUrl) return fail(400, imageUrlError(b.bannerUrl, 'Banner URL'));
+  let galleryJson;
+  if (b.gallery !== undefined) {
+    const rawGal = Array.isArray(b.gallery) ? b.gallery : String(b.gallery || '').split(/\r?\n/);
+    galleryJson = JSON.stringify([...new Set(rawGal.map((u) => safeImageUrl(u)).filter(Boolean))].slice(0, 8));
+  }
+
+  const existingMeta = await env.LAB_DB.prepare('SELECT * FROM mod_meta WHERE mod_id = ?').bind(mod.id).first() || {};
+  const summary = b.summary !== undefined ? String(b.summary).trim().slice(0, 220) : (existingMeta.summary || '');
+  const body = b.body !== undefined ? String(b.body).trim().slice(0, 8000) : (existingMeta.body || '');
+  // Changing the repo URL on a listed mod sends it back to the review queue to prevent bait-and-switch.
+  const nextStatus = repoChanged || (mod.status === 'changes' && b.resubmit) ? 'pending' : mod.status;
+  const now = Date.now();
+  await env.LAB_DB.batch([
+    env.LAB_DB.prepare('UPDATE mods SET name = ?, category = ?, licence = ?, repo = ?, status = ? WHERE id = ?')
+      .bind(name, category, licence, parsed ? parsed.repo : mod.repo, nextStatus, mod.id),
+    env.LAB_DB.prepare(`INSERT INTO mod_meta (mod_id, summary, body, repo_url, forge, icon_url, banner_url, gallery_json, review_note, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(mod_id) DO UPDATE SET summary = excluded.summary, body = excluded.body, repo_url = excluded.repo_url,
+        forge = excluded.forge, icon_url = excluded.icon_url, banner_url = excluded.banner_url, gallery_json = excluded.gallery_json, updated_at = excluded.updated_at`)
+      .bind(mod.id, summary, body, parsed ? parsed.repoUrl : (existingMeta.repo_url || `https://github.com/${mod.repo}`),
+        parsed ? parsed.forge : (existingMeta.forge || 'github'),
+        iconUrl !== undefined ? iconUrl : (existingMeta.icon_url || null),
+        bannerUrl !== undefined ? bannerUrl : (existingMeta.banner_url || null),
+        galleryJson !== undefined ? galleryJson : (existingMeta.gallery_json || '[]'),
+        existingMeta.review_note || null, now),
+  ]);
+  return json({ ok: true, id: mod.id, status: nextStatus });
+}
+
+async function modRelease(req, env, user) {
+  await ensureMods(env);
+  if (await limited(env, 'modRelease', user.id)) return fail(429, 'Too many release updates today.');
+  const b = await req.json().catch(() => ({}));
+  const modId = String(b.mod || '').trim();
+  const mod = await env.LAB_DB.prepare('SELECT id, repo, status FROM mods WHERE id = ?').bind(modId).first();
+  if (!mod || ['rejected', 'held'].includes(mod.status)) return fail(404, 'Mod not found.');
+  const owner = await env.LAB_DB.prepare('SELECT 1 FROM mod_devs WHERE mod_id = ? AND user_id = ?').bind(mod.id, user.id).first();
+  if (!owner) return fail(403, 'Only the mod owner can manage releases.');
+  if (b.delete) {
+    await env.LAB_DB.prepare('DELETE FROM mod_releases WHERE id = ? AND mod_id = ?').bind(String(b.delete), mod.id).run();
+    return json({ ok: true, deleted: true });
+  }
+  const relCount = await env.LAB_DB.prepare('SELECT COUNT(*) AS n FROM mod_releases WHERE mod_id = ?').bind(mod.id).first();
+  if ((relCount?.n || 0) >= 30) return fail(400, 'Maximum of 30 releases per mod reached. Delete an older one first.');
+  const version = String(b.version || '').trim().slice(0, 40);
+  if (!version) return fail(400, 'Enter a version number (e.g. v1.2.0).');
+  const meta = await env.LAB_DB.prepare('SELECT repo_url FROM mod_meta WHERE mod_id = ?').bind(mod.id).first();
+  const repoUrl = meta?.repo_url || `https://github.com/${mod.repo}`;
+  const externalUrl = safeReleaseUrl(b.externalUrl, repoUrl);
+  if (!externalUrl) return fail(400, `Release URL must be inside this mod's repository (${repoUrl}/...).`);
+  const channel = ['release', 'beta', 'alpha'].includes(String(b.channel || '')) ? String(b.channel) : 'release';
+  const changelog = String(b.changelog || '').trim().slice(0, 3000);
+  const sha256 = /^[a-f0-9]{64}$/i.test(String(b.sha256 || '').trim()) ? String(b.sha256).trim().toLowerCase() : null;
+  const ports = Array.isArray(b.ports) ? [...new Set(b.ports.map(String))].slice(0, 20) : [];
+  const now = Date.now();
+  const id = `rel-${now.toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+  await env.LAB_DB.prepare('INSERT INTO mod_releases (id, mod_id, version, channel, changelog, external_url, sha256, ports_json, published_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
+    .bind(id, mod.id, version, channel, changelog, externalUrl, sha256, JSON.stringify(ports), now).run();
+  return json({ ok: true, id });
+}
+
+// Legacy ownership claim: only for existing mods that currently have no owner in mod_devs.
+async function modClaim(req, env, user) {
+  if (user.untrusted) return fail(403, 'Your account is restricted from submitting claims.');
+  await ensureMods(env);
+  if (await limited(env, 'modClaim', user.id)) return fail(429, 'Too many claim requests today.');
+  const b = await req.json().catch(() => ({}));
+  const modId = String(b.mod || '').trim();
+  const mod = await env.LAB_DB.prepare("SELECT id, name, repo FROM mods WHERE id = ? AND status = 'listed'").bind(modId).first();
+  if (!mod) return fail(404, 'Mod not found.');
+  const hasOwner = await env.LAB_DB.prepare('SELECT 1 FROM mod_devs WHERE mod_id = ? LIMIT 1').bind(mod.id).first();
+  if (hasOwner) return fail(400, 'This mod already has a verified owner.');
+  const existing = await env.LAB_DB.prepare("SELECT id FROM mod_owner_claims WHERE mod_id = ? AND user_id = ? AND status = 'pending'").bind(mod.id, user.id).first();
+  if (existing) return fail(400, 'You already have a pending claim for this mod.');
+  const note = String(b.note || '').trim().slice(0, 400);
+  if (note.length < 5) return fail(400, 'Add a short note proving you are the developer (e.g. your GitHub username or link).');
+  const now = Date.now();
+  const token = `portwatch-claim-${Math.random().toString(36).slice(2, 8)}`;
+  const id = `clm-${now.toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+  await env.LAB_DB.prepare('INSERT INTO mod_owner_claims (id, mod_id, user_id, user_name, note, token, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+    .bind(id, mod.id, user.id, user.name || user.id, note, token, 'pending', now).run();
+  return json({ ok: true, id, token, status: 'pending' });
+}
+
+// /dashboard/ admin queue: pending submissions, needs-changes mods, and legacy ownership claims.
+async function adminModsQueue(env) {
+  await ensureMods(env);
+  const [pending, claims, counts] = await env.LAB_DB.batch([
+    env.LAB_DB.prepare(`SELECT m.id, m.name, m.repo, m.category, m.licence, m.status, m.nominated_by, m.reason, m.created_at,
+        u.name AS submitter_name, mt.summary, mt.body, mt.repo_url, mt.forge, mt.icon_url, mt.banner_url, mt.gallery_json, mt.review_note
+      FROM mods m LEFT JOIN users u ON u.id = m.nominated_by LEFT JOIN mod_meta mt ON mt.mod_id = m.id
+      WHERE m.status IN ('pending', 'changes', 'nominated') ORDER BY m.created_at DESC LIMIT 100`),
+    env.LAB_DB.prepare(`SELECT c.id, c.mod_id, c.user_id, c.user_name, c.note, c.token, c.status, c.created_at,
+        m.name AS mod_name, m.repo AS mod_repo
+      FROM mod_owner_claims c JOIN mods m ON m.id = c.mod_id
+      WHERE c.status = 'pending' ORDER BY c.created_at DESC LIMIT 100`),
+    env.LAB_DB.prepare(`SELECT status, COUNT(*) AS n FROM mods GROUP BY status`),
+  ]);
+  return json({
+    at: Date.now(),
+    counts: Object.fromEntries((counts.results || []).map((r) => [r.status, r.n])),
+    submissions: (pending.results || []).map((m) => ({
+      id: m.id, name: m.name, repo: m.repo, repoUrl: m.repo_url || `https://github.com/${m.repo}`, forge: m.forge || 'github',
+      category: m.category, licence: m.licence || '', status: m.status, submitterId: m.nominated_by, submitterName: m.submitter_name || m.nominated_by || 'Unknown',
+      summary: m.summary || m.reason || '', body: m.body || '', iconUrl: m.icon_url || '', bannerUrl: m.banner_url || '',
+      gallery: (() => { try { return JSON.parse(m.gallery_json || '[]'); } catch { return []; } })(),
+      reviewNote: m.review_note || '', createdAt: m.created_at,
+    })),
+    claims: (claims.results || []).map((c) => ({
+      id: c.id, modId: c.mod_id, modName: c.mod_name, modRepo: c.mod_repo,
+      userId: c.user_id, userName: c.user_name || c.user_id, note: c.note || '', token: c.token || '', createdAt: c.created_at,
+    })),
+  });
+}
+
+async function adminModReview(req, env) {
+  await ensureMods(env);
+  const b = await req.json().catch(() => ({}));
+  const mod = await env.LAB_DB.prepare('SELECT * FROM mods WHERE id = ?').bind(String(b.id || '')).first();
+  if (!mod) return fail(404, 'Mod not found.');
+  const map = { approve: 'listed', changes: 'changes', reject: 'rejected', unlist: 'held' };
+  const next = map[String(b.decision || '')];
+  if (!next) return fail(400, 'decision must be approve, changes, reject or unlist');
+  const note = String(b.note || '').trim().slice(0, 500) || null;
+  const now = Date.now();
+  await env.LAB_DB.batch([
+    env.LAB_DB.prepare("UPDATE mods SET status = ?, listed_at = CASE WHEN ? = 'listed' THEN COALESCE(listed_at, ?) ELSE listed_at END WHERE id = ?")
+      .bind(next, next, now, mod.id),
+    env.LAB_DB.prepare(`INSERT INTO mod_meta (mod_id, review_note, updated_at) VALUES (?, ?, ?)
+      ON CONFLICT(mod_id) DO UPDATE SET review_note = excluded.review_note, updated_at = excluded.updated_at`)
+      .bind(mod.id, note, now),
+  ]);
+  return json({ ok: true, id: mod.id, status: next });
+}
+
+async function adminClaimReview(req, env) {
+  await ensureMods(env);
+  const b = await req.json().catch(() => ({}));
+  const claim = await env.LAB_DB.prepare("SELECT * FROM mod_owner_claims WHERE id = ? AND status = 'pending'").bind(String(b.id || '')).first();
+  if (!claim) return fail(404, 'Pending claim not found.');
+  const decision = String(b.decision || '');
+  if (!['approve', 'reject'].includes(decision)) return fail(400, 'decision must be approve or reject');
+  const now = Date.now();
+  const stmts = [
+    env.LAB_DB.prepare('UPDATE mod_owner_claims SET status = ?, reviewed_at = ? WHERE id = ?')
+      .bind(decision === 'approve' ? 'approved' : 'rejected', now, claim.id),
+  ];
+  if (decision === 'approve') {
+    stmts.push(
+      env.LAB_DB.prepare('INSERT OR IGNORE INTO mod_devs (mod_id, user_id, name, at) VALUES (?, ?, ?, ?)')
+        .bind(claim.mod_id, claim.user_id, claim.user_name || 'Developer', now),
+      env.LAB_DB.prepare("UPDATE mod_owner_claims SET status = 'rejected', reviewed_at = ? WHERE mod_id = ? AND id != ? AND status = 'pending'")
+        .bind(now, claim.mod_id, claim.id),
+    );
+  }
+  await env.LAB_DB.batch(stmts);
+  return json({ ok: true, id: claim.id, status: decision === 'approve' ? 'approved' : 'rejected' });
 }
 
 // ---------- a mod developer's own comment (mods/, the open card) ----------
@@ -1610,7 +1970,7 @@ const DASHBOARD_ORIGINS = ['http://localhost:8080', 'http://localhost:8081'];
 function dashboardCors(req) {
   const origin = req.headers.get('Origin');
   if (!DASHBOARD_ORIGINS.includes(origin)) return { Vary: 'Origin' };
-  return { 'Access-Control-Allow-Origin': origin, 'Access-Control-Allow-Methods': 'GET, OPTIONS', 'Access-Control-Allow-Headers': 'Authorization', 'Access-Control-Max-Age': '86400', Vary: 'Origin' };
+  return { 'Access-Control-Allow-Origin': origin, 'Access-Control-Allow-Methods': 'GET, POST, OPTIONS', 'Access-Control-Allow-Headers': 'Authorization, Content-Type', 'Access-Control-Max-Age': '86400', Vary: 'Origin' };
 }
 
 async function adminStats(req, env) {
@@ -1699,13 +2059,24 @@ export async function onRequest(context) {
     if (path.startsWith('user/') && method === 'GET') return publicUser(env, path.slice(5).replace(/\D/g, ''));
     if (path.startsWith('stats/') && method === 'GET') return buildStats(req, env, context, path.slice(6));
     if (path === 'samples' && method === 'GET') return samples(req, env, context);
-    if (path === 'admin/stats') {
-      // Cross-origin from the local dashboard, so every answer (errors too) carries its CORS headers.
+    if (['admin/stats', 'admin/mods-queue', 'admin/mod-review', 'admin/claim-review'].includes(path)) {
+      // Cross-origin from the local dashboard (localhost:8080/8081), so every answer carries its CORS headers.
       const cors = dashboardCors(req);
       if (method === 'OPTIONS') return new Response(null, { status: 204, headers: cors });
       if (!isAdmin(req, env)) return json({ error: 'Not allowed' }, 401, cors);
-      if (method !== 'GET') return json({ error: 'Not found' }, 404, cors);
-      try { return json(await adminStats(req, env), 200, cors); } catch (err) { return json({ error: 'Something went wrong on our side.', detail: String(err?.message || err).slice(0, 200) }, 500, cors); }
+      try {
+        let res;
+        if (path === 'admin/stats' && method === 'GET') res = json(await adminStats(req, env), 200, cors);
+        else if (path === 'admin/mods-queue' && method === 'GET') res = await adminModsQueue(env);
+        else if (path === 'admin/mod-review' && method === 'POST') res = await dropLists(req, await adminModReview(req, env));
+        else if (path === 'admin/claim-review' && method === 'POST') res = await dropLists(req, await adminClaimReview(req, env));
+        else return json({ error: 'Not found' }, 404, cors);
+        const out = new Response(res.body, res);
+        for (const [k, v] of Object.entries(cors)) out.headers.set(k, v);
+        return out;
+      } catch (err) {
+        return json({ error: 'Something went wrong on our side.', detail: String(err?.message || err).slice(0, 200) }, 500, cors);
+      }
     }
     if (path.startsWith('admin/')) {
       if (!isAdmin(req, env)) return fail(401, 'Not allowed');
@@ -1721,9 +2092,15 @@ export async function onRequest(context) {
     if (method === 'POST') {
       if (badOrigin(req, env)) return fail(403, 'Forms must be sent from the Lab page.');
       const user = await currentUser(req, env);
-      if (!user) return fail(401, 'Sign in with Fluxer first.');
+      if (!user) return fail(401, 'Sign in first.');
       const banned = await banReason(env, user.id);
       if (banned !== null) return fail(403, `You're banned from the PortWatch Lab${banned ? ` (${banned})` : ''}, so you can't send anything.`);
+      // Modrinth-style open mod creator actions (detached from Fluxer roles & server membership).
+      if (path === 'mod-submit') return await dropLists(req, await modSubmit(req, env, user));
+      if (path === 'mod-edit') return await dropLists(req, await modEdit(req, env, user));
+      if (path === 'mod-release') return await dropLists(req, await modRelease(req, env, user));
+      if (path === 'mod-claim') return await dropLists(req, await modClaim(req, env, user));
+      if (path === 'mod-like') return await dropLists(req, await modLike(req, env, user));
       if (!(await stillMember(env, user.id))) return fail(403, `Only members of the PortWatch Lab server on Fluxer can send anything${env.LAB_INVITE_URL ? `. Join here: ${env.LAB_INVITE_URL}` : '.'}`);
       if (path === 'rig') return saveRig(req, env, user, context);
       if (path === 'report') return await dropLists(req, await submitReport(req, env, user, context));
@@ -1734,7 +2111,6 @@ export async function onRequest(context) {
       if (path === 'mod-nominate') return await dropLists(req, await modNominate(req, env, user, context));
       if (path === 'mod-endorse') return await dropLists(req, await modEndorse(req, env, user, context, false));
       if (path === 'mod-unendorse') return await dropLists(req, await modEndorse(req, env, user, context, true));
-      if (path === 'mod-like') return await dropLists(req, await modLike(req, env, user));
       if (path === 'mod-works') return await dropLists(req, await modWorks(req, env, user));
       if (path === 'mod-flag') return modFlag(req, env, user, context);
       if (path === 'mod-comment') return await dropLists(req, await modComment(req, env, user));

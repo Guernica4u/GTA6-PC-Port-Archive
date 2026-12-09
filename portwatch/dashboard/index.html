@@ -17,6 +17,7 @@
   <script type="module" src="dashboard.js"></script>
   <script type="module" src="pinned-editor.js"></script>
   <script type="module" src="lab-tab.js"></script>
+  <script type="module" src="mods-tab.js"></script>
 </head>
 <body>
   <header class="nav is-scrolled">
@@ -32,6 +33,7 @@
     <nav class="db-tabs" role="tablist" aria-label="Dashboard">
       <button type="button" role="tab" id="tab-site" aria-controls="panel-site" aria-selected="true" data-tab="site">Site</button>
       <button type="button" role="tab" id="tab-lab" aria-controls="panel-lab" aria-selected="false" data-tab="lab" tabindex="-1">Lab</button>
+      <button type="button" role="tab" id="tab-mods" aria-controls="panel-mods" aria-selected="false" data-tab="mods" tabindex="-1">Mods Queue</button>
     </nav>
 
     <div id="panel-site" role="tabpanel" aria-labelledby="tab-site">
@@ -170,6 +172,27 @@
           <div id="lab-recent"></div>
         </div>
       </section>
+    </div>
+
+    <!-- Mods Queue (mods-tab.js): manual + AI malware review for submissions & legacy mod claims. Uses LAB_ADMIN_TOKEN. -->
+    <div id="panel-mods" class="db-lab" role="tabpanel" aria-labelledby="tab-mods" hidden>
+      <div class="db-lab-bar">
+        <span class="fine" id="mods-q-status" aria-live="polite">Open this tab after saving LAB_ADMIN_TOKEN in the Lab tab.</span>
+        <button type="button" class="toggle" id="mods-q-refresh">Refresh</button>
+      </div>
+      <div class="db-tiles" id="mods-q-tiles"></div>
+
+      <div class="card db-panel db-wide">
+        <h3>Pending mod submissions <span id="mods-sub-count" class="db-pill">0</span></h3>
+        <p class="fine">Manual + AI malware review queue. Approve puts the mod live on /mods/; Request changes sends your note back to the dev in My Mods.</p>
+        <div id="mods-sub-list"></div>
+      </div>
+
+      <div class="card db-panel db-wide">
+        <h3>Legacy mod ownership claims <span id="mods-claim-count" class="db-pill">0</span></h3>
+        <p class="fine">For existing unclaimed mods only. Approving grants the user edit &amp; release permissions in My Mods.</p>
+        <div id="mods-claim-list"></div>
+      </div>
     </div>
   </main>
 </body>

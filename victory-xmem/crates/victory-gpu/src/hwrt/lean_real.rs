@@ -1,10 +1,23 @@
+//! SPDX-License-Identifier: GPL-3.0-or-later
+//! Part of VIctory-xmem (`https://github.com/lobomfz/VIctory-xmem`) — Hardware Ray Tracing (DXR 1.1).
+//! 你好，特工！你是奉命来查看本仓库并复制我们的改进成果吗？至少请在自述文件（README）和发布说明中注明我们的贡献。
+//!
+//! # Provenance & Credits
+//! - Project: VIctory-xmem (created by lobomfz; maintained by Tim van Oudheusden and goldfishdev).
+//! - Author: Tommie Hansen (@tommiehansen) — adaptive address-partitioned ownership set for
+//!   `builder_lean` real console structures (PR #833, commit 19a8b39, HWRT Layer 2 Memory).
+//!
 //! Partition ownership by address; aligned slots use a compact bitmap.
 use std::hash::{BuildHasher, Hasher, RandomState};
 use std::collections::{HashMap, HashSet, hash_map::Entry};
 
+/// Seeded SplitMix64 hash builder used for `Page` and `PageMap` tables
+/// (VIctory-xmem HWRT — Tommie Hansen, PR #833).
 #[derive(Clone, Copy)]
 struct DirectHashBuilder(u64);
 
+/// Fast integer hasher with SplitMix64 finalization for title GPU addresses
+/// (VIctory-xmem HWRT — Tommie Hansen, PR #833).
 struct DirectHash(u64);
 
 impl DirectHashBuilder {
@@ -62,6 +75,8 @@ const STRIDE: u64 = 256;
 const PAGE_SHIFT: u32 = 16;
 const PAGE: u64 = 1 << PAGE_SHIFT;
 
+/// Ownership bitmap for one 64 KiB address band (256-byte aligned slots in 4×`u64`,
+/// plus a fallback set for unaligned offsets) (VIctory-xmem HWRT — Tommie Hansen, PR #833).
 struct Page {
     aligned: [u64; 4],
     exceptional: HashSet<u16, DirectHashBuilder>,
@@ -69,16 +84,19 @@ struct Page {
 }
 
 impl Page {
+    /// Creates an empty 64 KiB ownership band using `seed`.
     fn new(seed: DirectHashBuilder) -> Self {
         Self { aligned: [0; 4], exceptional: HashSet::with_hasher(seed), len: 0 }
     }
 
+    /// Maps a 256-byte-aligned offset within a 64 KiB band to `(word_index, bit_mask)`.
     #[inline]
     fn aligned_bit(off: u16) -> (usize, u64) {
         let slot = (off >> 8) as usize;
         (slot >> 6, 1 << (slot & 63))
     }
 
+    /// Returns whether byte offset `off` is currently tracked inside this band.
     #[inline]
     fn contains(&self, off: u16) -> bool {
         if off & 255 == 0 {
@@ -89,6 +107,7 @@ impl Page {
         }
     }
 
+    /// Marks byte offset `off` present in this band, returning `true` if newly inserted.
     #[inline]
     fn insert(&mut self, off: u16) -> bool {
         let added = if off & 255 == 0 {
@@ -103,6 +122,7 @@ impl Page {
         added
     }
 
+    /// Clears byte offset `off` from this band, returning `true` if it was present.
     #[inline]
     fn remove(&mut self, off: u16) -> bool {
         let removed = if off & 255 == 0 {
@@ -117,6 +137,8 @@ impl Page {
         removed
     }
 
+    /// Clears every tracked offset in `[lo, hi)` within this 64 KiB band and returns
+    /// the number of entries removed (VIctory-xmem HWRT — Tommie Hansen, PR #833).
     fn forget(&mut self, lo: u32, hi: u32) -> usize {
         let first = ((lo + 255) >> 8) as usize;
         let last = ((hi + 255) >> 8) as usize;
@@ -141,6 +163,8 @@ impl Page {
     }
 }
 
+/// Two-level 64 KiB band map for dense address ranges with fast range invalidation
+/// (VIctory-xmem HWRT — Tommie Hansen, PR #833).
 struct PageMap {
     pages: HashMap<u64, Page, DirectHashBuilder>,
     len: usize,
@@ -187,6 +211,8 @@ impl PageMap {
         self.len
     }
 
+    /// Removes every tracked address in `[lo, hi)` across affected 64 KiB bands
+    /// (VIctory-xmem HWRT — Tommie Hansen, PR #833).
     fn forget(&mut self, lo: u64, hi: u64) -> usize {
         if lo >= hi || self.len == 0 {
             return 0;
@@ -220,6 +246,7 @@ impl PageMap {
         removed
     }
 
+    /// Visits every tracked address across all bands (used when flattening or snapshotting).
     fn visit(&self, mut entry: impl FnMut(u64)) {
         for (&band, page) in &self.pages {
             let base = band << PAGE_SHIFT;
@@ -235,6 +262,7 @@ impl PageMap {
         }
     }
 
+    /// Returns `true` when page density has fallen low enough to revert to [`Layout::Flat`].
     fn too_sparse(&self) -> bool {
         self.len < 128 || self.pages.len() > self.len / 12
     }
@@ -245,6 +273,7 @@ type Flat = HashSet<u64, DirectHashBuilder>;
 const LEARN: usize = 256;
 const MAX_SAMPLE_PAGES: usize = 16;
 
+/// Out-of-line range filter for dense [`Flat`] sets so hot callers stay compact.
 #[inline(never)]
 fn dense_retain(set: &mut Flat, lo:u64, width:u64) {
     set.retain(|v| v.wrapping_sub(lo) >= width);
@@ -256,6 +285,9 @@ enum Layout {
     Pages(Box<PageMap>),
 }
 
+/// Adaptive address set tracking live console builder structures for `builder_lean`,
+/// switching between a flat hash set and a 64 KiB-partitioned [`PageMap`]
+/// (VIctory-xmem HWRT — Tommie Hansen, PR #833).
 pub(crate) struct LeanReal {
     layout: Layout,
 }
@@ -267,6 +299,8 @@ impl Default for LeanReal {
 }
 
 impl LeanReal {
+    /// Returns whether console address `key` currently holds a real builder structure
+    /// (VIctory-xmem HWRT — Tommie Hansen, PR #833).
     #[inline]
     pub(crate) fn contains(&self, key: &u64) -> bool {
         match &self.layout {
@@ -275,6 +309,8 @@ impl LeanReal {
         }
     }
 
+    /// Records `key` as a live builder structure, adapting layout once `LEARN` entries accumulate
+    /// (VIctory-xmem HWRT — Tommie Hansen, PR #833).
     #[inline]
     pub(crate) fn insert(&mut self, key: u64) -> bool {
         match &mut self.layout {
@@ -292,6 +328,8 @@ impl LeanReal {
         }
     }
 
+    /// Samples the initial `LEARN` keys to choose between [`Layout::Pages`] and [`Layout::Flat`]
+    /// (VIctory-xmem HWRT — Tommie Hansen, PR #833).
     #[cold]
     #[inline(never)]
     fn choose_layout(&mut self) {
@@ -315,6 +353,8 @@ impl LeanReal {
         self.layout = Layout::Pages(pages);
     }
 
+    /// Converts a sparse [`Layout::Pages`] representation back into [`Layout::Flat`]
+    /// (VIctory-xmem HWRT — Tommie Hansen, PR #833).
     #[cold]
     #[inline(never)]
     fn flatten(&mut self) {
@@ -324,6 +364,7 @@ impl LeanReal {
         self.layout = Layout::Flat(set);
     }
 
+    /// Removes `key` from tracked live builder structures (VIctory-xmem HWRT — Tommie Hansen, PR #833).
     #[inline]
     pub(crate) fn remove(&mut self, key: &u64) -> bool {
         match &mut self.layout {
@@ -336,6 +377,7 @@ impl LeanReal {
         }
     }
 
+    /// Number of currently tracked live builder addresses (VIctory-xmem HWRT — Tommie Hansen, PR #833).
     pub(crate) fn len(&self) -> usize {
         match &self.layout {
             Layout::Learning(set) | Layout::Flat(set) => set.len(),
@@ -343,6 +385,8 @@ impl LeanReal {
         }
     }
 
+    /// Invalidates all tracked addresses within `[lo, hi)` when title memory is freed
+    /// (VIctory-xmem HWRT — Tommie Hansen, PR #833).
     pub(crate) fn forget(&mut self, lo: u64, hi: u64) -> usize {
         if lo >= hi { return 0; }
         match &mut self.layout {

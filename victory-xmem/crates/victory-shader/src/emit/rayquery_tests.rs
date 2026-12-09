@@ -1,3 +1,12 @@
+//! SPDX-License-Identifier: GPL-3.0-or-later
+//! Part of VIctory-xmem (`https://github.com/lobomfz/VIctory-xmem`) — Hardware Ray Tracing (DXR 1.1).
+//!
+//! # Provenance & Credits
+//! - Project: VIctory-xmem (created by lobomfz; maintained by Tim van Oudheusden and goldfishdev).
+//! - Original `RayQuery` lifting & tests: dakisback2 (`VIctory-Nvidia-Linux` 85b0b11b),
+//!   Leslie-d-a (`VIctory-NVIDIA-HWRT` 570a7f7c), dyshay (VIctory-NVIDIA PR #3706), and LOCKhart07.
+//! - Consolidation & synthetic keep-the-walk qualification: Tommie Hansen (@tommiehansen) (PR #825, 6e67617).
+//!
 //! Hardware ray tracing (`VICTORY_HW_RT=1`, `lower/rayquery.rs`): the
 //! lifting of the console's traversal loops to DXR 1.1 `RayQuery`.
 //!
@@ -48,6 +57,8 @@ impl Drop for HwRt {
     }
 }
 
+/// Translates raw GFX10 shader words through `ir`, `structure`, `resource`, `io`, and `lower`
+/// for synthetic `RayQuery` lifting tests (VIctory-xmem HWRT — PR #825).
 fn lowered(words: &[u32]) -> (Vec<u8>, super::RayQueries) {
     let native = native(words);
     let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
@@ -70,6 +81,9 @@ fn lowered(words: &[u32]) -> (Vec<u8>, super::RayQueries) {
     (l.dxil, l.ray_queries)
 }
 
+/// Verifies that an isolated `image_bvh64_intersect_ray` outside a natural traversal loop
+/// is counted, rejected with an explicit reason, and left on the software walk
+/// (VIctory-xmem HWRT — dyshay, LOCKhart07, Tommie Hansen, PR #825).
 #[test]
 fn a_node_test_outside_a_traversal_loop_keeps_the_software_walk_and_says_why() {
     let words = program(true, WHOLE);
@@ -113,6 +127,8 @@ fn with_hw_rt_lift_0_the_program_keeps_the_software_walk() {
     }
 }
 
+/// Verifies that an isolated 32-bit `image_bvh_intersect_ray` outside a traversal loop
+/// also stays on the software walk (VIctory-xmem HWRT — PR #825).
 #[test]
 fn a_node_test_of_the_32_bit_form_alone_is_not_lifted_either() {
     let words = program(false, WHOLE);
@@ -184,6 +200,8 @@ fn ray_query_program() -> HostShader {
     }
 }
 
+/// Verifies the emitted DXBC `SFI0` feature flags declare `Raytracing_Tier_1_1`
+/// (VIctory-xmem HWRT — PR #825).
 #[test]
 fn a_ray_query_program_declares_inline_ray_tracing() {
     let cs = ray_query_program();
@@ -193,6 +211,8 @@ fn a_ray_query_program_declares_inline_ray_tracing() {
     assert_ne!(features & 0x10_0000, 0, "SFI0 declares Raytracing_Tier_1_1");
 }
 
+/// Validates the synthetic DXR 1.1 `RayQuery` compute shader with `dxil.dll` and creates
+/// a D3D12 compute pipeline on WARP when DXR 1.1 is supported (VIctory-xmem HWRT — PR #825).
 #[test]
 fn a_ray_query_program_validates_and_makes_a_pipeline_on_warp() {
     use windows::Win32::Graphics::Direct3D12::{
