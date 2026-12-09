@@ -13,9 +13,17 @@
 //! The input layer and the prompts both read the bindings, so the keys that
 //! work are the keys shown: [`key_label`] is what a prompt or the menu draws
 //! for a key.
+//!
+//! The same key can drive more than one action; [`Bindings::conflicts`] finds
+//! those and the F1 menu's Keyboard & Mouse page says which ones they are. A
+//! table can also be carried to another PC as a profile file:
+//! [`export_profile`] writes one (a header and the same `action = key` text),
+//! [`parse_profile`] checks one strictly, and [`import_profile`] writes it
+//! over `bindings.txt`, keeping the old file as `bindings.txt.bak`.
 
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::pad::{
     PadControl, VK_BACK, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT, VK_TAB, VK_UP,
@@ -355,6 +363,91 @@ impl Bindings {
         }
         text
     }
+
+    /// The keys that drive more than one action: sorted by key, each action
+    /// list in the menu's order. One action binding the same key twice is not
+    /// a conflict, and neither is a generic modifier beside one of its sides
+    /// (`Shift` beside `LShift` is the same physical key as far as the input
+    /// layer is concerned, so it is one); `LShift` and `RShift` are two keys,
+    /// so binding them to two actions does not conflict. Where a generic
+    /// modifier meets one of its sides, the side is the key named.
+    #[must_use]
+    pub fn conflicts(&self) -> Vec<(u8, Vec<Action>)> {
+        let mut found: Vec<(u8, Vec<Action>)> = Vec::new();
+        for (index, &action) in Action::ALL.iter().enumerate() {
+            for &other in &Action::ALL[index + 1..] {
+                let Some(key) = shared_key(self.keys_for(action), self.keys_for(other)) else {
+                    continue;
+                };
+                match found.iter_mut().find(|(found, _)| *found == key) {
+                    Some((_, actions)) => {
+                        actions.push(action);
+                        actions.push(other);
+                    }
+                    None => found.push((key, vec![action, other])),
+                }
+            }
+        }
+        for (_, actions) in &mut found {
+            actions.sort_by_key(|action| *action as usize);
+            actions.dedup();
+        }
+        found.sort_by_key(|(key, _)| *key);
+        found
+    }
+
+    /// A readable line per conflict from [`Bindings::conflicts`]: the key's
+    /// cap name then the actions' menu names (`P → Pause / map, Phone`), each
+    /// on its own line; `None` when every key drives one action.
+    #[must_use]
+    pub fn conflict_summary(&self) -> Option<String> {
+        let conflicts = self.conflicts();
+        if conflicts.is_empty() {
+            return None;
+        }
+        Some(
+            conflicts
+                .iter()
+                .map(|(key, actions)| {
+                    let label = key_label(*key).map_or_else(|| format!("0x{key:02X}"), str::to_owned);
+                    let names: Vec<&str> = actions.iter().map(|action| action.label()).collect();
+                    format!("{label} \u{2192} {}", names.join(", "))
+                })
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+    }
+}
+
+/// The key two actions share: the same key, or a generic modifier and one of
+/// its sides (which the input layer reports as held for the generic key). The
+/// side is named when that is the one that makes the two keys one.
+fn shared_key(keys: &[u8], other: &[u8]) -> Option<u8> {
+    for &key in keys {
+        for &side in other {
+            if key == side {
+                return Some(key);
+            }
+            if modifier_sides(key).is_some_and(|sides| sides.contains(&side)) {
+                return Some(side);
+            }
+            if modifier_sides(side).is_some_and(|sides| sides.contains(&key)) {
+                return Some(key);
+            }
+        }
+    }
+    None
+}
+
+/// The two keys a generic modifier stands for: `Shift` is `LShift` and
+/// `RShift`, and so on for `Ctrl` and `Alt`.
+fn modifier_sides(generic: u8) -> Option<[u8; 2]> {
+    Some(match generic {
+        0x10 => [0xA0, 0xA1],
+        0x11 => [0xA2, 0xA3],
+        0x12 => [0xA4, 0xA5],
+        _ => return None,
+    })
 }
 
 impl Default for Bindings {
@@ -414,6 +507,172 @@ pub fn parse_file(text: &str) -> (Bindings, Vec<Issue>) {
         }
     }
     (bindings, issues)
+}
+
+/// The profile format's first line: [`parse_profile`] takes a file with this
+/// line and nothing else as its header.
+pub const PROFILE_HEADER: &str = "# ReVIctory keyboard and mouse bindings profile, format 1";
+
+/// The largest profile [`parse_profile`] reads, so a profile from anywhere
+/// cannot make the game hold an unbounded file.
+pub const MAX_PROFILE_BYTES: usize = 64 * 1024;
+
+/// The most keys one action may have in a profile.
+pub const MAX_KEYS_PER_ACTION: usize = 8;
+
+/// The profile written for `bindings`: [`PROFILE_HEADER`], the build and the
+/// time, then the same `action = key` text as `bindings.txt`.
+#[must_use]
+pub fn export_profile(bindings: &Bindings) -> String {
+    export_profile_at(bindings, env!("CARGO_PKG_VERSION"), SystemTime::now())
+}
+
+/// [`export_profile`] with the build and the time passed in (the command line
+/// names `victory`'s own version; a test fixes the time).
+#[must_use]
+pub fn export_profile_at(bindings: &Bindings, version: &str, exported: SystemTime) -> String {
+    let mut text = format!(
+        "{PROFILE_HEADER}\n\
+         # Written by ReVIctory {version} on {}.\n\
+         # Import with `victory bindings-import <this file>`; the current bindings.txt is \
+         kept as bindings.txt.bak.\n\
+         \n",
+        utc_stamp(exported)
+    );
+    text.push_str(&bindings.to_file());
+    text
+}
+
+/// The time as `YYYY-MM-DD HH:MM:SS UTC`.
+fn utc_stamp(time: SystemTime) -> String {
+    let seconds = time.duration_since(UNIX_EPOCH).map_or(0, |elapsed| elapsed.as_secs());
+    let days = i64::try_from(seconds / 86_400).unwrap_or(i64::MAX);
+    let day = seconds % 86_400;
+    let (year, month, date) = civil_from_days(days);
+    format!(
+        "{year:04}-{month:02}-{date:02} {:02}:{:02}:{:02} UTC",
+        day / 3_600,
+        (day / 60) % 60,
+        day % 60
+    )
+}
+
+/// The civil date `days` days after 1970-01-01 (Howard Hinnant's algorithm).
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let shifted = days + 719_468;
+    let era = shifted.div_euclid(146_097);
+    let day_of_era = shifted - era * 146_097;
+    let year_of_era = (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let year = year_of_era + era * 400;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_index = (5 * day_of_year + 2) / 153;
+    let date = day_of_year - (153 * month_index + 2) / 5 + 1;
+    let month = if month_index < 10 { month_index + 3 } else { month_index - 9 };
+    let year = if month <= 2 { year + 1 } else { year };
+    (year, u32::try_from(month).unwrap_or(1), u32::try_from(date).unwrap_or(1))
+}
+
+/// The bindings a profile holds, checked strictly: it must start with
+/// [`PROFILE_HEADER`], be at most [`MAX_PROFILE_BYTES`] long, name only the
+/// game's actions (each once, all of them), and bind each action at most
+/// [`MAX_KEYS_PER_ACTION`] keys that each name a key, no key twice.
+pub fn parse_profile(text: &str) -> Result<Bindings, String> {
+    if text.len() > MAX_PROFILE_BYTES {
+        return Err(format!(
+            "the profile is {} bytes; the limit is {MAX_PROFILE_BYTES}",
+            text.len()
+        ));
+    }
+    // A file saved by Notepad may start with a byte-order mark.
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let mut lines = text.lines();
+    let Some(header) = lines.next() else {
+        return Err("the profile is empty".to_owned());
+    };
+    if header.trim() != PROFILE_HEADER {
+        return Err(format!(
+            "this is not a ReVIctory bindings profile: its first line must be `{PROFILE_HEADER}`"
+        ));
+    }
+    let mut bindings = Bindings::built_in();
+    let mut seen = [false; ACTIONS];
+    for (index, raw) in lines.enumerate() {
+        let number = index + 2;
+        let line = raw.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Some((name, value)) = line.split_once('=') else {
+            return Err(format!("line {number}: expected `action = key, key`"));
+        };
+        let Some(action) = Action::from_name(name) else {
+            return Err(format!("line {number}: `{}` is not an action this game has", name.trim()));
+        };
+        if seen[action as usize] {
+            return Err(format!("line {number}: `{}` is listed twice", action.name()));
+        }
+        seen[action as usize] = true;
+        let mut keys = Vec::new();
+        let value = value.trim();
+        if !value.is_empty() {
+            for key in value.split(',') {
+                let key = key.trim();
+                if key.is_empty() {
+                    return Err(format!("line {number}: a key name is missing"));
+                }
+                let Some(vk) = key_name(key) else {
+                    return Err(format!("line {number}: `{key}` is not a key"));
+                };
+                if keys.contains(&vk) {
+                    return Err(format!("line {number}: `{key}` is listed twice for `{}`", action.name()));
+                }
+                keys.push(vk);
+            }
+        }
+        if keys.len() > MAX_KEYS_PER_ACTION {
+            return Err(format!(
+                "line {number}: `{}` has {} keys; the profile limit is {MAX_KEYS_PER_ACTION}",
+                action.name(),
+                keys.len()
+            ));
+        }
+        bindings.set(action, keys);
+    }
+    let missing: Vec<&str> =
+        Action::ALL.iter().filter(|action| !seen[**action as usize]).map(|action| action.name()).collect();
+    if !missing.is_empty() {
+        return Err(format!("the profile does not list every action (missing {})", missing.join(", ")));
+    }
+    Ok(bindings)
+}
+
+/// What [`import_profile`] wrote.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Imported {
+    /// The bindings the profile held, now in `bindings.txt`.
+    pub bindings: Bindings,
+    /// The file that was there before, kept as `<name>.bak`; `None` when there
+    /// was no `bindings.txt` to keep.
+    pub backup: Option<PathBuf>,
+}
+
+/// Checks `text` as a profile and writes its bindings to `target`, keeping the
+/// file that was there as `<name>.bak` first (so a profile one does not like
+/// can be undone by copying the backup back).
+pub fn import_profile(target: &Path, text: &str) -> Result<Imported, String> {
+    let bindings = parse_profile(text)?;
+    let backup = if target.exists() {
+        let backup = target.with_extension("txt.bak");
+        std::fs::copy(target, &backup).map_err(|error| {
+            format!("could not back up {} to {}: {error}", target.display(), backup.display())
+        })?;
+        Some(backup)
+    } else {
+        None
+    };
+    save_to(target, &bindings)
+        .map_err(|error| format!("could not write {}: {error}", target.display()))?;
+    Ok(Imported { bindings, backup })
 }
 
 /// The bindings file's path: `%LOCALAPPDATA%\revictory\bindings.txt` (else the
@@ -938,5 +1197,150 @@ mod tests {
         assert!(!flag("0"));
         assert!(!flag("false"));
         assert!(!flag(""));
+    }
+
+    #[test]
+    fn a_key_bound_to_two_actions_is_a_conflict() {
+        // The built-in table drives every action from its own keys.
+        let built_in = Bindings::built_in();
+        assert!(built_in.conflicts().is_empty());
+        assert_eq!(built_in.conflict_summary(), None);
+
+        // A key two actions share is named once, with both actions, and the
+        // summary names the key cap as a prompt would.
+        let mut bindings = built_in.clone();
+        bindings.set(Action::Jump, vec![b'W']);
+        assert_eq!(bindings.conflicts(), vec![(b'W', vec![Action::Forward, Action::Jump])]);
+        assert_eq!(bindings.conflict_summary().unwrap(), "W \u{2192} Forward, Jump");
+
+        // Two shared keys are two entries, sorted by key; each action list is
+        // in the menu's order, not the order the keys were set.
+        bindings.set(Action::Phone, vec![b'P']);
+        assert_eq!(
+            bindings.conflicts(),
+            vec![
+                (b'P', vec![Action::Phone, Action::Pause]),
+                (b'W', vec![Action::Forward, Action::Jump]),
+            ]
+        );
+        assert_eq!(
+            bindings.conflict_summary().unwrap(),
+            "P \u{2192} Phone, Pause / map\nW \u{2192} Forward, Jump"
+        );
+
+        // An action's own duplicate key is not a conflict; an empty table has
+        // none either.
+        bindings.set(Action::Jump, vec![b'W', b'W']);
+        assert_eq!(bindings.conflicts().len(), 2);
+        let mut empty = Bindings::built_in();
+        for action in Action::ALL {
+            empty.set(action, Vec::new());
+        }
+        assert!(empty.conflicts().is_empty());
+        assert_eq!(empty.conflict_summary(), None);
+    }
+
+    #[test]
+    fn a_modifier_conflicts_with_its_sides_but_the_two_sides_do_not_conflict() {
+        let mut bindings = Bindings::built_in();
+        // The input layer reports a side as held for the generic key, so
+        // `Shift` and `LShift` are one physical key (named by its side).
+        bindings.set(Action::Sprint, vec![0x10]);
+        bindings.set(Action::Crouch, vec![0xA0]);
+        assert_eq!(bindings.conflicts(), vec![(0xA0, vec![Action::Sprint, Action::Crouch])]);
+        assert_eq!(bindings.conflict_summary().unwrap(), "Shift \u{2192} Sprint, Crouch");
+
+        // But the left and right sides are two keys.
+        bindings.set(Action::Sprint, vec![0xA0]);
+        bindings.set(Action::Crouch, vec![0xA1]);
+        assert!(bindings.conflicts().is_empty(), "{:?}", bindings.conflicts());
+
+        // The generic key beside itself is one key too.
+        bindings.set(Action::Sprint, vec![0x10]);
+        bindings.set(Action::Crouch, vec![0x10]);
+        assert_eq!(bindings.conflicts(), vec![(0x10, vec![Action::Sprint, Action::Crouch])]);
+    }
+
+    #[test]
+    fn a_profile_round_trips_to_the_same_bindings() {
+        let mut bindings = Bindings::built_in();
+        bindings.set(Action::Jump, vec![0x05, 0x20, 0xFF]);
+        bindings.set(Action::Forward, Vec::new());
+        bindings.set(Action::Pause, vec![VK_ESCAPE, b'P']);
+        let text = export_profile(&bindings);
+        assert!(text.starts_with(PROFILE_HEADER), "{text}");
+        assert_eq!(parse_profile(&text).unwrap(), bindings);
+
+        // The header names the build and the time; the time is fixed here so
+        // the text does not change with the clock.
+        let text = export_profile_at(&bindings, "9.9.9", UNIX_EPOCH);
+        assert!(
+            text.contains("# Written by ReVIctory 9.9.9 on 1970-01-01 00:00:00 UTC."),
+            "{text}"
+        );
+        assert_eq!(parse_profile(&text).unwrap(), bindings);
+        assert_eq!(utc_stamp(UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000)), "2023-11-14 22:13:20 UTC");
+    }
+
+    #[test]
+    fn a_profile_that_does_not_read_is_refused_whole() {
+        let header = format!("{PROFILE_HEADER}\n");
+        let all_actions = Bindings::built_in().to_file();
+        let error = |text: &str| parse_profile(text).expect_err("the profile should not read");
+
+        assert!(error("").contains("empty"));
+        assert!(error("# some other file\n").contains("not a ReVIctory bindings profile"));
+
+        // Only the game's actions.
+        assert!(error(&format!("{header}banana = Q\n")).contains("not an action"));
+
+        // Only key names the file already reads.
+        assert!(error(&format!("{header}forward = Banana\n")).contains("is not a key"));
+        assert!(error(&format!("{header}forward = W,, Q\n")).contains("key name is missing"));
+
+        // Each action once, each key once per action, at most the limit.
+        assert!(error(&format!("{header}jump = X\njump = Z\n")).contains("listed twice"));
+        assert!(error(&format!("{header}jump = Space, Space\n")).contains("listed twice for `jump`"));
+        assert!(error(&format!("{header}jump = A, B, C, D, E, F, G, H, I\n")).contains("limit is 8"));
+
+        // A profile of a whole table names every action.
+        assert!(error(&header).contains("does not list every action"));
+        let missing = all_actions.replace("jump = Space, X\n", "");
+        assert!(error(&format!("{header}{missing}")).contains("missing jump"));
+
+        // More than a profile can hold is refused before anything parses.
+        let oversized = format!("{header}{}", "#".repeat(MAX_PROFILE_BYTES));
+        assert!(error(&oversized).contains("limit is"));
+    }
+
+    #[test]
+    fn importing_keeps_the_old_bindings_as_a_backup() {
+        let folder = tempfile::tempdir().unwrap();
+        let target = folder.path().join("bindings.txt");
+        let old = Bindings::built_in().to_file();
+        std::fs::write(&target, &old).unwrap();
+
+        let mut wanted = Bindings::built_in();
+        wanted.set(Action::Jump, vec![b'Z']);
+        let profile = export_profile(&wanted);
+        let imported = import_profile(&target, &profile).unwrap();
+        assert_eq!(imported.bindings, wanted);
+        assert_eq!(load_from(&target), wanted);
+        let backup = imported.backup.unwrap();
+        assert_eq!(backup, target.with_extension("txt.bak"));
+        assert_eq!(std::fs::read_to_string(&backup).unwrap(), old);
+
+        // A profile that does not read writes nothing and keeps the backup as
+        // it was.
+        let before = std::fs::read_to_string(&target).unwrap();
+        assert!(import_profile(&target, "not a profile").is_err());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), before);
+
+        // Nothing to keep when there is no file yet.
+        let fresh = folder.path().join("fresh").join("bindings.txt");
+        let imported = import_profile(&fresh, &profile).unwrap();
+        assert!(imported.backup.is_none());
+        assert_eq!(load_from(&fresh), wanted);
+        assert!(!fresh.with_extension("txt.bak").exists());
     }
 }

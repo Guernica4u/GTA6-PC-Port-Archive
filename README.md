@@ -430,6 +430,24 @@ button, and the file is written and the new key used at once (also for keyboard 
 Button prompts (`VICTORY_PROMPTS=auto`, default) automatically swap live mid-game between
 Xbox, PlayStation, and keyboard/mouse icons as you switch input devices.
 
+The page also names the keys that drive more than one action — **Conflicts**, e.g.
+`P → Pause / map, Phone`, with a line saying to rebind one of them; it says **none** when
+every key drives one action, and changes as the bindings do. A generic `Shift` / `Ctrl` /
+`Alt` and its `L` / `R` side count as the same key for the checker (the input layer reports
+the side as held for the generic key); `LShift` and `RShift` are two keys.
+
+To carry the keys to another PC, or keep them before an experiment, the command line makes
+a portable **profile**: the same `action = key` text under a header naming the format, the
+build and the export time.
+
+| Command | What it does |
+|---|---|
+| `victory bindings-export <file>` | Writes the keys `bindings.txt` holds (the built-in table when there is no file) to `<file>`. |
+| `victory bindings-import <file>` | Checks the profile strictly (format header, the game's action names, key names, at most 8 keys per action, no duplicate key or action, 64 KiB at most), writes it to `bindings.txt`, and keeps the file that was there as `bindings.txt.bak` — copy it back to undo. Start the game (or restart it) to use the imported keys. |
+
+The F1 overlay cannot open file dialogs, so the two commands are the way to make and import
+a profile; the page's dim line says so.
+
 ---
 
 ## Upscaling and frame generation (AMD FSR & NVIDIA DLSS)

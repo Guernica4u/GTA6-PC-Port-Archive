@@ -4109,6 +4109,20 @@ fn binding_key_label(key: u8) -> String {
     bindings::key_label(key).map_or_else(|| format!("0x{key:02X}"), str::to_owned)
 }
 
+/// The Keyboard & Mouse page's conflicts notice: whether any key drives more
+/// than one action, and the text the page shows (the shared key and its
+/// actions, or that every key drives one action). The page rebuilds it from
+/// the live bindings each frame, so a rebind or a changed file shows at once.
+fn binding_conflict_notice(bindings: &Bindings) -> (String, bool) {
+    match bindings.conflict_summary() {
+        None => ("Conflicts: none (every key drives one action).".to_owned(), false),
+        Some(summary) => (
+            format!("Conflicts:\n{summary}\nRebind one of them to remove the conflict."),
+            true,
+        ),
+    }
+}
+
 /// The rows of the Keyboard & Mouse page, one per action in the game's order:
 /// each bound key named as its key cap, "Press a key…" for the action the page
 /// waits for, and "Unbound" for an action with no key.
@@ -4185,8 +4199,22 @@ fn keys_tab(ui: &mut egui::Ui, state: &mut MenuState, inspector: &mut InspectorI
         )
         .wrap(),
     );
+    ui.add(
+        egui::Label::new(
+            RichText::new(
+                "Profiles: `victory bindings-export <file>` and `victory bindings-import <file>` \
+                 (the overlay cannot open file dialogs).",
+            )
+            .size(10.0)
+            .color(DIM),
+        )
+        .wrap(),
+    );
 
     let current = bindings::snapshot();
+    let (conflict_text, has_conflicts) = binding_conflict_notice(&current);
+    note(ui, &conflict_text, if has_conflicts { AMBER } else { TEAL });
+    ui.add_space(2.0);
     // What a row's ↺ puts back (gamingwithhomie/larp#3637's per-control reset).
     let built_in = Bindings::built_in();
     let mut section = "";
@@ -8447,6 +8475,20 @@ pub(crate) mod tests {
         let rows = binding_rows(&unnamed, None);
         let jump = rows.iter().find(|row| row.action == BindAction::Jump).unwrap();
         assert_eq!(jump.keys, "0x70");
+    }
+
+    #[test]
+    fn the_keyboard_page_names_a_key_that_drives_two_actions() {
+        let (text, has_conflicts) = binding_conflict_notice(&Bindings::built_in());
+        assert!(!has_conflicts);
+        assert!(text.contains("none"), "{text}");
+
+        let mut bindings = Bindings::built_in();
+        bindings.set(BindAction::Jump, vec![b'W']);
+        let (text, has_conflicts) = binding_conflict_notice(&bindings);
+        assert!(has_conflicts);
+        assert!(text.contains("W \u{2192} Forward, Jump"), "{text}");
+        assert!(text.contains("Rebind one of them"), "{text}");
     }
 
     /// Every HUD style and every drawer tab builds cleanly without panicking.

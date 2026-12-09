@@ -453,6 +453,18 @@ enum Command {
         #[arg(long, requires = "slot")]
         replace: bool,
     },
+    /// Write the keyboard & mouse bindings the game reads to a portable
+    /// profile file, for another PC or a backup.
+    BindingsExport {
+        /// The profile to write (outside the game folder).
+        file: PathBuf,
+    },
+    /// Import a bindings profile: checks it strictly, writes it to
+    /// `bindings.txt`, and keeps the file that was there as `bindings.txt.bak`.
+    BindingsImport {
+        /// The profile file `bindings-export` wrote.
+        file: PathBuf,
+    },
     /// Audit the game dump without changing anything: the top-level archives,
     /// a complete `pack\` folder, links that resolve, truncated (0-byte)
     /// archives, every `.rpf`'s RPF9 header (the startup archive named), and
@@ -666,6 +678,8 @@ fn main() -> Result<()> {
             labels,
         } => rpf_scan::run(&archive, &out, &find, all, labels),
         Command::ImportPs5Save { file, slot, replace } => import_ps5_save(&file, slot, replace),
+        Command::BindingsExport { file } => bindings_export(&file),
+        Command::BindingsImport { file } => bindings_import(&file),
         Command::Config => show_config(),
         Command::ZipLogs { out } => ziplogs::run(out),
         Command::Verify { dir, verbose } => verify::run(dir, verbose),
@@ -716,6 +730,53 @@ fn import_ps5_save(file: &Path, slot: Option<u32>, replace: bool) -> Result<()> 
         "Start the game and load slot {} (Pause > Load Game).",
         imported.slot + 1
     );
+    Ok(())
+}
+
+/// `bindings-export`: write the keyboard & mouse bindings `bindings.txt` holds
+/// (or the built-in table when there is no file) to a portable profile.
+fn bindings_export(file: &Path) -> Result<()> {
+    let source = victory_core::bindings::path();
+    let bindings = source
+        .as_deref()
+        .map_or_else(victory_core::bindings::Bindings::built_in, victory_core::bindings::load_from);
+    let text = victory_core::bindings::export_profile_at(
+        &bindings,
+        env!("CARGO_PKG_VERSION"),
+        std::time::SystemTime::now(),
+    );
+    if let Some(folder) = file.parent().filter(|folder| !folder.as_os_str().is_empty()) {
+        std::fs::create_dir_all(folder)?;
+    }
+    std::fs::write(file, &text).map_err(|error| anyhow!("could not write {}: {error}", file.display()))?;
+    println!(
+        "source         {}",
+        source.as_deref().map_or_else(|| "(the built-in keys: no user folder)".to_owned(), |path| path.display().to_string())
+    );
+    println!("wrote          {}", file.display());
+    println!(
+        "profile        format 1, victory {}, {} actions",
+        env!("CARGO_PKG_VERSION"),
+        victory_core::bindings::ACTIONS
+    );
+    Ok(())
+}
+
+/// `bindings-import`: check a profile (strictly) and put its keys in
+/// `bindings.txt`, keeping the old file as `bindings.txt.bak`.
+fn bindings_import(file: &Path) -> Result<()> {
+    let text = std::fs::read_to_string(file)
+        .map_err(|error| anyhow!("could not read {}: {error}", file.display()))?;
+    let target = victory_core::bindings::path()
+        .ok_or_else(|| anyhow!("there is no user folder for bindings.txt"))?;
+    let imported = victory_core::bindings::import_profile(&target, &text).map_err(anyhow::Error::msg)?;
+    println!("profile        {}", file.display());
+    println!("wrote          {}", target.display());
+    match &imported.backup {
+        Some(backup) => println!("backup         {}", backup.display()),
+        None => println!("backup         (none: there was no bindings.txt)"),
+    }
+    println!("The game reads the file at start: start it, or restart it, to use the imported keys.");
     Ok(())
 }
 
@@ -823,6 +884,19 @@ mod tests {
         assert!(check_policy([&outside]).is_ok());
         let err = check_policy([&outside, &inside, &inside]).unwrap_err();
         assert_eq!(err.to_string(), "2 policy violation(s)");
+    }
+
+    #[test]
+    fn the_bindings_commands_take_the_profile_path() {
+        let cli = Cli::try_parse_from(["victory", "bindings-export", "profile.txt"]).unwrap();
+        assert!(matches!(cli.command, Command::BindingsExport { file } if file == Path::new("profile.txt")));
+        let cli = Cli::try_parse_from(["victory", "bindings-import", "D:\\keys.revb"]).unwrap();
+        assert!(
+            matches!(cli.command, Command::BindingsImport { file } if file == Path::new("D:\\keys.revb"))
+        );
+        // Both need the file: the command line is not a profile picker.
+        assert!(Cli::try_parse_from(["victory", "bindings-export"]).is_err());
+        assert!(Cli::try_parse_from(["victory", "bindings-import"]).is_err());
     }
 }
 
