@@ -1,5 +1,5 @@
 {
- "updated": "2026-12-09T16:02:39.423Z",
+ "updated": "2026-12-09T17:53:13.463Z",
  "pick": {
   "id": "americaslauncher",
   "day": "2026-12-09",
@@ -8,8 +8,41 @@
    "vise"
   ]
  },
- "testers": 55,
+ "testers": 62,
  "mods": [
+  {
+   "id": "vicecam",
+   "name": "ViceCam",
+   "repo": "PEVsufferer/ViceCam",
+   "category": "other",
+   "also": [],
+   "listedAt": "2026-12-09T16:48:17.988Z",
+   "createdAt": "2026-12-09T15:25:00.299Z",
+   "likes": 2,
+   "works": [],
+   "endorsePoints": 5,
+   "gh": {
+    "fullName": "PEVsufferer/ViceCam",
+    "description": "Standalone DX12 freecam, teleport, and benchmark overlay with controller + KBM support and waypoint tours.",
+    "lead": "FreeCam, Teleport & Benchmarker — a lightweight, standalone DirectX 12 camera utility with a Vice-Neon trainer overlay, simultaneous Controller + Keyboard/Mouse navigation, and persisted waypoint tours.",
+    "stars": 2,
+    "forks": 0,
+    "pushedAt": "2026-12-09T16:40:17Z",
+    "createdAt": "2026-12-09T00:20:05Z",
+    "licence": "GPL-3.0",
+    "language": "C++",
+    "topics": [],
+    "homepage": null,
+    "archived": false,
+    "release": {
+     "tag": "v1.0.1",
+     "at": "2026-12-09T16:40:29Z"
+    }
+   },
+   "trending": 0,
+   "today": 0,
+   "stale": false
+  },
   {
    "id": "meritline",
    "name": "Meritline",
@@ -18,14 +51,21 @@
    "also": [],
    "listedAt": "2026-12-09T15:25:32.489Z",
    "createdAt": "2026-12-09T10:11:55.999Z",
-   "likes": 1,
-   "works": [],
+   "likes": 2,
+   "works": [
+    {
+     "build": "cnf",
+     "name": "LarpCity",
+     "yes": 1,
+     "n": 1
+    }
+   ],
    "endorsePoints": 5,
    "gh": {
     "fullName": "iamdopamine/Meritline",
     "description": "A lightweight, native achievement overlay with real-time tracking, automatic localization, minimalist UI, and seamless Xbox controller integration.",
     "lead": "A native, lightweight achievement overlay designed to restore the console achievement experience on PC.",
-    "stars": 11,
+    "stars": 13,
     "forks": 0,
     "pushedAt": "2026-12-09T01:53:00Z",
     "createdAt": "2026-12-08T14:28:04Z",
@@ -48,7 +88,7 @@
    "also": [],
    "listedAt": "2026-12-09T09:35:05.887Z",
    "createdAt": "2026-12-08T22:31:50.349Z",
-   "likes": 2,
+   "likes": 3,
    "works": [
     {
      "build": "cnf",
@@ -68,9 +108,9 @@
     "fullName": "Satanas1275/Kerosene-multiplayer",
     "description": "A multiplayer mod for Victory Kerosene mod menu !",
     "lead": "Co-op for America on ViceHook: the players of a lobby see each other in free roam. Built as Multi.asi, installed beside ViceHook.dll.",
-    "stars": 4,
+    "stars": 5,
     "forks": 0,
-    "pushedAt": "2026-12-09T11:26:18Z",
+    "pushedAt": "2026-12-09T16:47:46Z",
     "createdAt": "2026-12-07T09:54:37Z",
     "licence": "Custom licence",
     "language": "Rust",
@@ -78,8 +118,8 @@
     "homepage": null,
     "archived": false,
     "release": {
-     "tag": "1.0.0",
-     "at": "2026-12-09T08:08:31Z"
+     "tag": "1.0.1",
+     "at": "2026-12-09T16:47:46Z"
     }
    },
    "trending": 0,
@@ -213,7 +253,7 @@
     "fullName": "jackonick/Manual-6",
     "description": "Semi-realistic controller manual gearbox for GTA VI on VIctory-family PC layers (drives the game's own gearbox)",
     "lead": "Manual 6 is a semi-realistic manual gearbox for GTA VI (Xbox Series build 1.0.2.1) on VIctory-family PC layers (VIctory forks, Darner, cherrypick and other Rust forks of VIctory), played with a controller.",
-    "stars": 14,
+    "stars": 15,
     "forks": 0,
     "pushedAt": "2026-12-07T04:17:15Z",
     "createdAt": "2026-12-04T22:22:12Z",
@@ -224,8 +264,8 @@
     "archived": false,
     "release": null
    },
-   "trending": 2,
-   "today": 2,
+   "trending": 3,
+   "today": 3,
    "stale": false
   },
   {
@@ -243,9 +283,9 @@
     "fullName": "figa-0/vicemods6-app",
     "description": "",
     "lead": "A mod manager and launcher for GTA VI on PC. Browse, install and update mods, manage profiles and publish from Creator Studio.",
-    "stars": 14,
+    "stars": 16,
     "forks": 1,
-    "pushedAt": "2026-12-09T15:37:21Z",
+    "pushedAt": "2026-12-09T17:13:45Z",
     "createdAt": "2026-12-05T23:58:52Z",
     "licence": "No licence",
     "language": "Rust",
@@ -253,12 +293,12 @@
     "homepage": null,
     "archived": false,
     "release": {
-     "tag": "app-v0.2.13",
-     "at": "2026-12-08T15:35:38Z"
+     "tag": "app-v0.2.14",
+     "at": "2026-12-09T17:16:39Z"
     }
    },
-   "trending": 4,
-   "today": 4,
+   "trending": 6,
+   "today": 6,
    "stale": false
   },
   {
@@ -329,9 +369,9 @@
     "fullName": "zro-zro-zro-zro/Ignition",
     "description": "Unofficial Windows launcher for larp (the VIctory fork). Fan project, not affiliated with Rockstar Games.",
     "lead": "A launcher for [larp][larp] and [Darner][darner], which run the Xbox Series build of GTA VI on Windows.",
-    "stars": 42,
+    "stars": 43,
     "forks": 5,
-    "pushedAt": "2026-12-09T15:57:01Z",
+    "pushedAt": "2026-12-09T17:50:12Z",
     "createdAt": "2026-12-06T03:01:55Z",
     "licence": "MIT",
     "language": "C#",
@@ -339,12 +379,12 @@
     "homepage": null,
     "archived": false,
     "release": {
-     "tag": "v1.12.1",
-     "at": "2026-12-09T15:57:01Z"
+     "tag": "v1.13.2",
+     "at": "2026-12-09T17:35:33Z"
     }
    },
-   "trending": 13,
-   "today": 13,
+   "trending": 14,
+   "today": 14,
    "stale": false
   },
   {
@@ -387,7 +427,7 @@
     "fullName": "Androtim/MiniXS-Launcher",
     "description": "MiniXS Launcher (formerly MiniVI-Launcher): desktop GUI launcher for MiniXS — one-click updates, GPU/VRAM-aware presets, Agility SDK & upscaler setup, Lab Runs, and sanitized log exports.",
     "lead": "A lightweight, beginner-friendly Windows desktop launcher for Androtim/MiniXS built with Tauri v2, Rust, and React/TypeScript.",
-    "stars": 17,
+    "stars": 16,
     "forks": 4,
     "pushedAt": "2026-12-09T12:01:17Z",
     "createdAt": "2026-12-01T11:38:02Z",
@@ -401,8 +441,8 @@
      "at": "2026-12-09T12:08:06Z"
     }
    },
-   "trending": 5,
-   "today": 5,
+   "trending": 4,
+   "today": 4,
    "stale": false
   },
   {
@@ -424,8 +464,8 @@
     {
      "build": "cnf",
      "name": "LarpCity",
-     "yes": 8,
-     "n": 9,
+     "yes": 9,
+     "n": 10,
      "dev": true
     },
     {
@@ -468,7 +508,7 @@
     "fullName": "ACDevkit/Kerosene",
     "description": "GTA VI Mod Menu / Trainer for VIctory, foxhound & darner",
     "lead": "A story-mode menu for GTA VI (Xbox Series build 1.0.2.1) running under VIctory, foxhound, darner, larp (listed as CNF, including forks of it such as GIMZZY's build and larp-amd) or Ocean Drive, built on the ViceHook SDK. Offline only.",
-    "stars": 251,
+    "stars": 259,
     "forks": 28,
     "pushedAt": "2026-12-08T23:15:45Z",
     "createdAt": "2026-12-03T21:40:03Z",
@@ -489,8 +529,8 @@
      "at": "2026-12-08T23:15:48Z"
     }
    },
-   "trending": 61,
-   "today": 61,
+   "trending": 69,
+   "today": 69,
    "stale": false
   },
   {
@@ -501,19 +541,19 @@
    "also": [],
    "listedAt": "2026-12-08T12:39:36.382Z",
    "createdAt": "2026-12-08T12:34:29.779Z",
-   "likes": 31,
+   "likes": 34,
    "works": [
     {
      "build": "cnf",
      "name": "LarpCity",
-     "yes": 11,
-     "n": 11
+     "yes": 15,
+     "n": 15
     },
     {
      "build": "darner",
      "name": "Darner",
-     "yes": 5,
-     "n": 5
+     "yes": 7,
+     "n": 7
     },
     {
      "build": "fatality",
@@ -524,8 +564,8 @@
     {
      "build": "larp-amd",
      "name": "larp-amd",
-     "yes": 3,
-     "n": 3
+     "yes": 4,
+     "n": 4
     },
     {
      "build": "larp-xmem",
@@ -546,6 +586,18 @@
      "n": 1
     },
     {
+     "build": "minixs",
+     "name": "MiniXS",
+     "yes": 1,
+     "n": 1
+    },
+    {
+     "build": "revictory",
+     "name": "ReVIctory",
+     "yes": 1,
+     "n": 1
+    },
+    {
      "build": "revictory-rdna3",
      "name": "ReVictory-RDNA3",
      "yes": 1,
@@ -557,8 +609,8 @@
     "fullName": "isaac-btw/AmericasLauncher",
     "description": "A modern Windows launcher that automatically sets up, updates, builds, and launches Xbox Series X|S (GDK) compatibility layers on Windows — with live port progress tracking built in.",
     "lead": "☕ BUY ME A COFFEE You can buy me a coffee to support and develop Americas Launcher. Remember, the Launcher is free and will always remain free!",
-    "stars": 2741,
-    "forks": 224,
+    "stars": 2757,
+    "forks": 225,
     "pushedAt": "2026-12-09T14:41:16Z",
     "createdAt": "2026-11-25T11:02:41Z",
     "licence": "GPL-3.0",
@@ -576,8 +628,8 @@
      "at": "2026-12-09T14:41:16Z"
     }
    },
-   "trending": 114,
-   "today": 114,
+   "trending": 130,
+   "today": 130,
    "stale": false
   },
   {
@@ -588,7 +640,7 @@
    "also": [],
    "listedAt": "2026-12-08T12:39:36.885Z",
    "createdAt": "2026-12-08T12:27:31.872Z",
-   "likes": 1,
+   "likes": 2,
    "works": [
     {
      "build": "cnf",
@@ -614,7 +666,7 @@
     "fullName": "Modmee/modmee-character-editor",
     "description": "In-game character editor for GTA VI: body sliders with the game's own names, size, bounce, clothes fit and whole looks. Press F5. A VISE plugin.",
     "lead": "An in-game character editor for GTA VI. Press F5 and reshape the character you play: body sliders with the game's own names, size, bounce, clothes fit, skin tone, the game's own hair, makeup, tattoos, clothes and jewellery, or the whole look of another adult…",
-    "stars": 15,
+    "stars": 16,
     "forks": 1,
     "pushedAt": "2026-12-09T14:23:56Z",
     "createdAt": "2026-12-08T05:02:25Z",
@@ -635,8 +687,8 @@
      "at": "2026-12-09T14:23:57Z"
     }
    },
-   "trending": 11,
-   "today": 11,
+   "trending": 12,
+   "today": 12,
    "stale": false
   },
   {
@@ -649,7 +701,7 @@
    ],
    "listedAt": "2026-12-08T12:30:05.604Z",
    "createdAt": "2026-12-08T12:23:42.041Z",
-   "likes": 15,
+   "likes": 17,
    "works": [
     {
      "build": "cnf",
@@ -693,7 +745,7 @@
     "fullName": "joeplenty/menyoo-dx12",
     "description": "DirectX 12 overlay, trainer, and co-op mod menu for Windows — 4K UI, vehicle mods, 6-DOF spooner, Plugin SDK, and P2P multiplayer.",
     "lead": "A DirectX 12 trainer, overlay, and co-op mod menu for Windows.",
-    "stars": 213,
+    "stars": 217,
     "forks": 23,
     "pushedAt": "2026-12-09T06:40:59Z",
     "createdAt": "2026-11-28T00:22:47Z",
@@ -714,8 +766,8 @@
      "at": "2026-12-09T06:41:00Z"
     }
    },
-   "trending": 42,
-   "today": 42,
+   "trending": 46,
+   "today": 46,
    "stale": false
   },
   {
@@ -731,8 +783,8 @@
     {
      "build": "cnf",
      "name": "LarpCity",
-     "yes": 7,
-     "n": 7
+     "yes": 8,
+     "n": 8
     },
     {
      "build": "gimmzy",
@@ -749,8 +801,8 @@
     {
      "build": "larp-amd",
      "name": "larp-amd",
-     "yes": 2,
-     "n": 2
+     "yes": 3,
+     "n": 3
     },
     {
      "build": "revictory",
@@ -770,8 +822,8 @@
     "fullName": "letilav0/VISE",
     "description": "VI Script Extender: open C/C++ (.asi) and Luau modding framework for GTA VI",
     "lead": "VISE (VI Script Extender) is an open-source mod loader, scripting framework (hot-reloadable Luau + C++ .asi/.so), and built-in trainer menu (vise-menu.asi) for offline single-player GTA VI (1.0.2.1).",
-    "stars": 127,
-    "forks": 14,
+    "stars": 130,
+    "forks": 16,
     "pushedAt": "2026-12-09T13:38:20Z",
     "createdAt": "2026-12-03T22:36:32Z",
     "licence": "MIT",
@@ -791,42 +843,12 @@
      "at": "2026-12-09T00:57:17Z"
     }
    },
-   "trending": 19,
-   "today": 19,
+   "trending": 22,
+   "today": 22,
    "stale": false
   }
  ],
  "waiting": [
-  {
-   "id": "vicecam",
-   "name": "ViceCam",
-   "repo": "PEVsufferer/ViceCam",
-   "category": "other",
-   "also": [],
-   "listedAt": null,
-   "createdAt": "2026-12-09T15:25:00.299Z",
-   "likes": 0,
-   "works": [],
-   "endorsePoints": 4,
-   "gh": {
-    "fullName": "PEVsufferer/ViceCam",
-    "description": "Standalone DX12 freecam, teleport, and benchmark overlay with controller + KBM support and waypoint tours.",
-    "lead": "FreeCam, Teleport & Benchmarker — a lightweight, standalone DirectX 12 camera utility with a Vice-Neon trainer overlay, simultaneous Controller + Keyboard/Mouse navigation, and persisted waypoint tours.",
-    "stars": 1,
-    "forks": 0,
-    "pushedAt": "2026-12-09T14:48:58Z",
-    "createdAt": "2026-12-09T00:20:05Z",
-    "licence": "GPL-3.0",
-    "language": "C++",
-    "topics": [],
-    "homepage": null,
-    "archived": false,
-    "release": {
-     "tag": "v1.0.0",
-     "at": "2026-12-09T14:11:22Z"
-    }
-   }
-  },
   {
    "id": "larp-trainer",
    "name": "larp-trainer",
@@ -946,11 +968,14 @@
   }
  ],
  "history": {
+  "vicecam": {
+   "2026-12-09": 2
+  },
   "meritline": {
-   "2026-12-09": 11
+   "2026-12-09": 13
   },
   "kerosene-multiplayer": {
-   "2026-12-09": 4
+   "2026-12-09": 5
   },
   "vicemon": {
    "2026-12-08": 5,
@@ -962,11 +987,11 @@
   },
   "manual-6": {
    "2026-12-08": 12,
-   "2026-12-09": 14
+   "2026-12-09": 15
   },
   "vicemods6-app": {
    "2026-12-08": 10,
-   "2026-12-09": 14
+   "2026-12-09": 16
   },
   "hdr-larp": {
    "2026-12-08": 11,
@@ -974,31 +999,31 @@
   },
   "ignition": {
    "2026-12-08": 29,
-   "2026-12-09": 42
+   "2026-12-09": 43
   },
   "minixs-launcher": {
    "2026-12-08": 12,
-   "2026-12-09": 17
+   "2026-12-09": 16
   },
   "kerosene": {
    "2026-12-08": 190,
-   "2026-12-09": 251
+   "2026-12-09": 259
   },
   "americaslauncher": {
    "2026-12-08": 2627,
-   "2026-12-09": 2741
+   "2026-12-09": 2757
   },
   "modmee-character-editor": {
    "2026-12-08": 4,
-   "2026-12-09": 15
+   "2026-12-09": 16
   },
   "menyoo-dx12": {
    "2026-12-08": 171,
-   "2026-12-09": 213
+   "2026-12-09": 217
   },
   "vise": {
    "2026-12-08": 108,
-   "2026-12-09": 127
+   "2026-12-09": 130
   }
  }
 }
