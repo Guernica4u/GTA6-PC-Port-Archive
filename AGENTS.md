@@ -22,6 +22,7 @@ Keep work focused, verified, and lightweight. All AI agents (Claude Code, Codex,
 - **Stay strictly on-topic:** No speculative threads, off-topic chat, or logless one-liners.
 
 ## 3. Opening Pull Requests ("Should This Land?" Gate)
+- **Check the PR catalog first:** Find your area and its overlap groups in the PR catalog, **[#4765](https://github.com/larpcity/larp/issues/4765)** (*Backlog: open PRs grouped by area*) and part 2, **[#4766](https://github.com/larpcity/larp/issues/4766)**. If a similar PR exists, review or build on it, or explain in your PR description why yours is needed.
 - **Check `#2704` and existing PRs first:** Check **[#2704](https://github.com/larpcity/larp/issues/2704)** (*Backlog: review the rebased PRs, then rebase the stale ones*) and search open PRs (`gh pr list -R larpcity/larp --search "<keywords>"`) before opening a competing PR; list any overlapping PRs in the description and explain why yours is needed or how it stacks.
 - **Map to one Project Goal (`goal:*` label):** Every PR should clearly serve one of the 8 active goals:
   1. `goal:shader-compile-speed` — Faster cold shader translation & pipeline compilation (bit-exact DXIL, zero visual regression)
@@ -48,6 +49,7 @@ Keep work focused, verified, and lightweight. All AI agents (Claude Code, Codex,
 - **Stacked PRs:** say "builds on #N" in the description and merge in that order.
 - **Keep pushed history:** bring a PR up to date by merging `main` in, never by force-pushing a rebase; check against the PR's base commit, not a moving `main`.
 - **After a push dismisses a review, re-request it** so the reviewer is notified.
+- **Rust formatting:** Do not run `cargo fmt --all` blindly as a routine check in this workspace. A blanket formatting pass can rewrite many unrelated files. Use the repository toolchain, inspect `git diff --stat` and `git status --short` immediately after formatting, and restore unrelated churn. Keep workspace-wide formatting out of focused functional PRs unless it is explicitly requested.
 
 ## 4. Reviewing Pull Requests (Humans & Review Agents)
 - **Step 1 — "Should This Land?" Gate (BEFORE line-by-line code review):**
