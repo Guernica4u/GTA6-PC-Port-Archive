@@ -68,10 +68,16 @@ pub fn log_crashes_to(file: std::path::PathBuf) {
 }
 
 /// Appends a failure that is not an exception (the host GPU's) to the crash
-/// log, with the title's last debug output, and prints it.
+/// log, with the title's last debug output, and prints it. The import
+/// ledger's JSON is flushed beside the crash log too: a fatal failure that
+/// never raises an exception must still say which imports were unimplemented.
 pub fn log_crash(text: &str) {
-    let text = format!("{text}
+    let mut text = format!("{text}
 {}", title_output());
+    #[cfg(windows)]
+    if let Some(imports) = crate::import_ledger::flush_on_crash() {
+        text.push_str(&imports);
+    }
     eprint!("{text}");
     append_to_log(&text);
 }
@@ -640,6 +646,13 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
             eprint!("{l}");
             text.push_str(&l);
         }
+        // One JSON next to the crash log answers "which imports were
+        // unimplemented, and who called them": the ring of import outcomes
+        // plus every auto-stub's hit count and first caller
+        // (`VICTORY_IMPORT_LEDGER`'s path too, when that names another file).
+        if let Some(imports) = crate::import_ledger::flush_on_crash() {
+            text.push_str(&imports);
+        }
         append_to_log(&text);
     }
     #[cfg(feature = "diagnostics")]
@@ -1051,7 +1064,14 @@ pub fn locate(address: usize) -> String {
     module_of(address).unwrap_or_else(|| format!("{address:#x}"))
 }
 
-fn module_of(address: usize) -> Option<String> {
+/// The file that crash reports are appended to, if [`log_crashes_to`] named
+/// one (the import ledger writes its artifact beside it).
+pub(crate) fn crash_log_file() -> Option<&'static std::path::Path> {
+    LOG.get().map(std::path::PathBuf::as_path)
+}
+
+/// The image `address` lies in: its file name and base address.
+pub(crate) fn module_name_and_base(address: usize) -> Option<(String, usize)> {
     let mut module: HMODULE = std::ptr::null_mut();
     // SAFETY: looks up the module containing `address`; no reference taken.
     let found = unsafe {
@@ -1069,7 +1089,12 @@ fn module_of(address: usize) -> Option<String> {
     let len = unsafe { GetModuleFileNameW(module, path.as_mut_ptr(), path.len() as u32) };
     let path = String::from_utf16_lossy(&path[..len as usize]);
     let name = path.rsplit('\\').next().unwrap_or(&path);
-    Some(format!("{name}+{:#x}", address - module as usize))
+    Some((name.to_owned(), module as usize))
+}
+
+fn module_of(address: usize) -> Option<String> {
+    let (name, base) = module_name_and_base(address)?;
+    Some(format!("{name}+{:#x}", address - base))
 }
 
 /// What is at `address`, for an access violation there: nothing, memory

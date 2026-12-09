@@ -11,6 +11,8 @@ use std::ffi::{CStr, c_char, c_void};
 
 use windows_sys::Win32::System::SystemInformation::GROUP_AFFINITY;
 
+use victory_loader::import_ledger::{self, Origin, Outcome};
+
 use crate::{HleModule, HostPolicy, hle_export, registry, runtime};
 
 /// `GetModuleHandleW(NULL)` must return the title's image, not our exe;
@@ -105,6 +107,29 @@ fn copy_truncated<T: Copy + Default>(text: &[T], out: &mut [T]) -> u32 {
 
 const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
 
+/// Records a runtime DLL load for the import ledger: who asked for what, and
+/// whether a module (ours or the host's) answered.
+fn record_load(dll: &str, resolved: bool) {
+    let outcome = if resolved {
+        Outcome::Resolved
+    } else {
+        Outcome::Unresolved
+    };
+    import_ledger::record(Origin::LoadLibrary, outcome, dll, None, None);
+}
+
+/// Records a runtime export lookup for the import ledger, with the module
+/// that was asked (its file name, or our pseudo module's name), the symbol or
+/// ordinal, and whether it was found.
+fn record_proc(module: &str, symbol: Option<&str>, ordinal: Option<u32>, found: bool) {
+    let outcome = if found {
+        Outcome::Resolved
+    } else {
+        Outcome::Unresolved
+    };
+    import_ledger::record(Origin::GetProcAddress, outcome, module, symbol, ordinal);
+}
+
 /// Console-only DLLs we implement load as a pseudo handle (titles load
 /// `xgameruntime.dll` this way), the title's DLLs as the images we map
 /// (on first use if nothing imports them); anything else loads on the host.
@@ -113,12 +138,22 @@ pub extern "system" fn LoadLibraryExA(
     file: *mut c_void,
     flags: u32,
 ) -> *mut c_void {
-    if !name.is_null()
-        && let Some(handle) = find_module(&narrow(name), runs_code(flags))
+    let dll = if name.is_null() {
+        None
+    } else {
+        Some(narrow(name))
+    };
+    if let Some(dll) = &dll
+        && let Some(handle) = find_module(dll, runs_code(flags))
     {
+        record_load(dll, !handle.is_null());
         return handle;
     }
-    host::load_library_ex_a(name, file, flags)
+    let handle = host::load_library_ex_a(name, file, flags);
+    if let Some(dll) = &dll {
+        record_load(dll, !handle.is_null());
+    }
+    handle
 }
 
 /// See [`LoadLibraryExA`].
@@ -127,12 +162,22 @@ pub extern "system" fn LoadLibraryExW(
     file: *mut c_void,
     flags: u32,
 ) -> *mut c_void {
-    if !name.is_null()
-        && let Some(handle) = find_module(&wide(name), runs_code(flags))
+    let dll = if name.is_null() {
+        None
+    } else {
+        Some(wide(name))
+    };
+    if let Some(dll) = &dll
+        && let Some(handle) = find_module(dll, runs_code(flags))
     {
+        record_load(dll, !handle.is_null());
         return handle;
     }
-    host::load_library_ex_w(name, file, flags)
+    let handle = host::load_library_ex_w(name, file, flags);
+    if let Some(dll) = &dll {
+        record_load(dll, !handle.is_null());
+    }
+    handle
 }
 
 /// False for loads as data or resources (`DONT_RESOLVE_DLL_REFERENCES`,
@@ -151,7 +196,7 @@ pub extern "system" fn LoadLibraryW(name: *const u16) -> *mut c_void {
 }
 
 /// Looks up our implementations behind a pseudo handle; real modules go to
-/// the host.
+/// the host. Every outcome is recorded in the import ledger.
 pub extern "system" fn GetProcAddress(module: *mut c_void, name: *const u8) -> *mut c_void {
     // `NULL` is the process's exe, which for the title is its own image.
     let module = if module.is_null() {
@@ -159,24 +204,40 @@ pub extern "system" fn GetProcAddress(module: *mut c_void, name: *const u8) -> *
     } else {
         module
     };
-    let Some(m) = registry().iter().find(|m| handle(m) == module) else {
-        return host_override(module, name).unwrap_or_else(|| host::get_proc_address(module, name));
-    };
     // Values below 0x10000 are ordinals; we export by name only.
-    if (name as usize) < 0x1_0000 {
-        tracing::warn!(
-            module = m.name,
-            ordinal = name as usize,
-            "GetProcAddress by ordinal"
-        );
+    let ordinal = (name as usize) < 0x1_0000;
+    let symbol: Option<String> = if ordinal || name.is_null() {
+        None
+    } else {
+        // SAFETY: not an ordinal, so the title passes a NUL-terminated name.
+        Some(
+            unsafe { CStr::from_ptr(name.cast()) }
+                .to_string_lossy()
+                .into_owned(),
+        )
+    };
+    let ordinal = ordinal.then_some(name as u32);
+    let Some(m) = registry().iter().find(|m| handle(m) == module) else {
+        let module_name = host::module_file_name(module);
+        let found =
+            host_override(module, name).unwrap_or_else(|| host::get_proc_address(module, name));
+        record_proc(&module_name, symbol.as_deref(), ordinal, !found.is_null());
+        return found;
+    };
+    if let Some(ordinal) = ordinal {
+        tracing::warn!(module = m.name, ordinal, "GetProcAddress by ordinal");
+        record_proc(m.name, None, Some(ordinal), false);
         return std::ptr::null_mut();
     }
-    // SAFETY: not an ordinal, so the title passes a NUL-terminated name.
-    let name = unsafe { CStr::from_ptr(name.cast()) }.to_string_lossy();
+    let name = symbol.as_deref().unwrap_or("");
     match m.exports.iter().find(|e| e.name == name) {
-        Some(e) => e.address as *mut c_void,
+        Some(e) => {
+            record_proc(m.name, Some(name), None, true);
+            e.address as *mut c_void
+        }
         None => {
             tracing::warn!(module = m.name, %name, "GetProcAddress: not implemented");
+            record_proc(m.name, Some(name), None, false);
             std::ptr::null_mut()
         }
     }
@@ -243,12 +304,15 @@ pub extern "C" fn exit(code: i32) -> ! {
     let code = victory_core::restart::exit_code(code);
     tracing::warn!(code, from = %host::callers(), "title exits");
     victory_gpu::overlay::playtime::checkpoint();
+    // `VICTORY_IMPORT_LEDGER` asks for the artifact at exit.
+    import_ledger::flush_on_exit();
     host::exit(code)
 }
 
 /// The CRT's `abort` (also reached from `terminate`): logged like [`exit`].
 pub extern "C" fn abort() -> ! {
     tracing::error!(from = %host::callers(), "title aborts");
+    import_ledger::flush_on_exit();
     host::abort()
 }
 
@@ -256,12 +320,14 @@ pub extern "C" fn abort() -> ! {
 /// the host's `abort`.
 pub extern "C" fn terminate() -> ! {
     tracing::error!(from = %host::callers(), "title calls terminate");
+    import_ledger::flush_on_exit();
     host::abort()
 }
 
 /// See [`terminate`].
 pub extern "C" fn _invalid_parameter_noinfo_noreturn() -> ! {
     tracing::error!(from = %host::callers(), "title passed an invalid parameter");
+    import_ledger::flush_on_exit();
     host::abort()
 }
 
@@ -292,6 +358,7 @@ pub extern "system" fn TerminateProcess(process: *mut c_void, code: u32) -> i32 
     if process as isize == -1 {
         tracing::warn!(code, from = %host::callers(), "title terminates the process");
         victory_gpu::overlay::playtime::checkpoint();
+        import_ledger::flush_on_exit();
     }
     host::terminate_process(process, code)
 }
@@ -548,6 +615,17 @@ mod host {
         unsafe { GetModuleFileNameA(module, out, size) }
     }
 
+    /// The file name of a loaded module (host or title), for the import
+    /// ledger's `GetProcAddress` outcomes.
+    pub(super) fn module_file_name(module: *mut c_void) -> String {
+        let mut path = [0u16; 260];
+        // SAFETY: as above; a valid module handle the title passed, and a
+        // buffer of `path.len()` UTF-16 units.
+        let len = unsafe { GetModuleFileNameW(module, path.as_mut_ptr(), path.len() as u32) };
+        let path = String::from_utf16_lossy(&path[..len as usize]);
+        path.rsplit('\\').next().unwrap_or(&path).to_owned()
+    }
+
     pub(super) fn set_last_error(code: u32) {
         // SAFETY: see above.
         unsafe { SetLastError(code) }
@@ -663,6 +741,10 @@ mod host {
 
     pub(super) fn get_module_file_name_a(_: *mut c_void, _: *mut u8, _: u32) -> u32 {
         0
+    }
+
+    pub(super) fn module_file_name(_: *mut c_void) -> String {
+        String::new()
     }
 
     pub(super) fn set_last_error(_: u32) {}

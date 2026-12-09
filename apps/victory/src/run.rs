@@ -855,6 +855,9 @@ pub fn run(
         .map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
     victory_gpu::overlay::playtime::checkpoint();
     victory_hle::known_pipelines::flush();
+    // `VICTORY_IMPORT_LEDGER` also flushes here when the entry point returns
+    // rather than exiting through the CRT (which flushes on its own).
+    victory_loader::import_ledger::flush_on_exit();
     #[cfg(windows)]
     victory_recomp::log_summary();
     println!("title exited with {code}");

@@ -5,7 +5,6 @@ use std::ffi::{CString, c_void};
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::AtomicU64;
 
 use anyhow::{Context, Result, bail};
 use victory_pe::{ImageInfo, ImportSymbol};
@@ -13,6 +12,7 @@ use windows_sys::Win32::Foundation::{FreeLibrary, HMODULE};
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW};
 use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
 
+use crate::import_ledger::{self, Origin, Outcome, StubStats};
 use crate::thunks::{ImportSite, ThunkBlock, UnimplementedPolicy};
 use crate::{
     DLL_PROCESS_ATTACH, DLL_PROCESS_DETACH, ImportResolver, PreparedImage, Provenance, Resolution,
@@ -272,12 +272,16 @@ impl LoadedImage {
     ) -> Result<BindReport> {
         let mut report = BindReport::default();
         let mut slots: Vec<(u32, usize)> = Vec::with_capacity(self.info.import_count());
-        let mut unresolved: Vec<(u32, &str, &ImportSymbol)> = Vec::new();
+        let mut unresolved: Vec<(u32, &str, &ImportSymbol, Option<u32>)> = Vec::new();
 
         // Delay-load slots are bound eagerly too, so the title's own
         // delay-load helper (which would ask the host) never runs.
         for module in self.info.imports.iter().chain(&self.info.delay_imports) {
             for entry in &module.entries {
+                let (name, ordinal) = match &entry.symbol {
+                    ImportSymbol::Name { name, .. } => (Some(name.as_str()), None),
+                    ImportSymbol::Ordinal(ordinal) => (None, Some(u32::from(*ordinal))),
+                };
                 match resolver.resolve(&module.dll, &entry.symbol) {
                     Resolution::Found {
                         address,
@@ -288,10 +292,24 @@ impl LoadedImage {
                             Provenance::Host => report.host += 1,
                             Provenance::Title => report.title += 1,
                         }
+                        import_ledger::record(
+                            Origin::Bind,
+                            Outcome::Resolved,
+                            &module.dll,
+                            name,
+                            ordinal,
+                        );
                         slots.push((entry.iat_slot_rva, address));
                     }
                     Resolution::Missing => {
-                        unresolved.push((entry.iat_slot_rva, &module.dll, &entry.symbol));
+                        import_ledger::record(
+                            Origin::Bind,
+                            Outcome::AutoStubbed,
+                            &module.dll,
+                            name,
+                            ordinal,
+                        );
+                        unresolved.push((entry.iat_slot_rva, &module.dll, &entry.symbol, ordinal));
                     }
                 }
             }
@@ -299,13 +317,15 @@ impl LoadedImage {
 
         if !unresolved.is_empty() {
             let mut block = ThunkBlock::new(unresolved.len())?;
-            for (slot, dll, symbol) in unresolved {
+            for (slot, dll, symbol, ordinal) in unresolved {
                 let site: &'static ImportSite = Box::leak(Box::new(ImportSite {
                     dll: dll.to_owned(),
                     symbol: symbol.to_string(),
                     policy,
-                    calls: AtomicU64::new(0),
+                    stats: StubStats::new(),
                 }));
+                // The stub's counters, for the ledger's "who called it".
+                import_ledger::register_stub(&site.dll, &site.symbol, ordinal, &site.stats);
                 slots.push((slot, block.emit(site)?));
                 report.missing.push(MissingImport {
                     dll: site.dll.clone(),

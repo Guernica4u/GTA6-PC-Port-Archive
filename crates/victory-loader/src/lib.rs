@@ -41,6 +41,10 @@ pub mod memory_budget;
 pub mod glass_ssr;
 pub mod graphics_menu;
 pub mod haptics;
+/// Which imports resolved, which became reporting stubs, and who called
+/// them: the JSON artifact `VICTORY_IMPORT_LEDGER` names (and the one a
+/// crash flushes next to the crash log).
+pub mod import_ledger;
 #[cfg(windows)]
 mod minidump;
 pub mod nort_prune;

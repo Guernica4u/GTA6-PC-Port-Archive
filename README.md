@@ -271,6 +271,7 @@ Useful `-More` overrides:
 | `VICTORY_EXPOSURE = '0.5'` | Live brightness offset of the finished picture in EV (-2.0 to +2.0; `'0'`/`'off'` = no change). Also the Post-Processing **Exposure (EV)** slider in the F1 menu, remembered across runs. Works on SDR and HDR10 output |
 | `VICTORY_HOST_FLOAT = '1'` | NVIDIA only, off by default: write the console's float max/min, legacy product and med3 as the card's own forms (as AMD hosts already get), with `16` making the legacy product's zero sign exact. `1` = every form; any other number (decimal or `0x` hex) selects bits: `1` max/min, `2` legacy product, `4` med3, `16` exact legacy zero sign (with `2`); never the host's Frc. Changes every translation, so the shader cache is rebuilt. From longroad's `LONGROAD_HOST_FLOAT` |
 | `VICTORY_ACHIEVEMENTS = '0'` / `VICTORY_ACHIEVEMENT_SOUND = '0'` | Turn off the achievements kept on this PC (card, chime, tab) / keep them but silent (`VICTORY_ACHIEVEMENTS_DIR` moves the file) |
+| `VICTORY_IMPORT_LEDGER = '<path>'` | Write the import / stub coverage ledger as JSON to `<path>` at exit, and log a summary line: how many imports resolved, became auto-stubs or stayed unresolved, and the most-called stubs with their first caller's `module+rva`. A crash always writes `imports.json` next to the crash log instead; `'1'`/`'true'` pick that location for the exit dump too |
 
 ---
 
@@ -608,7 +609,7 @@ frame generation (FSR / DLSS) works on the HDR10 swap chain.
 |---|---|
 | Run logs (`-Log`) | `%LOCALAPPDATA%\revictory\logs\play-*.log` |
 | Bug-report bundle (`victory zip-logs`) | `%LOCALAPPDATA%\revictory\logs\victory-logs-<stamp>.zip`: the three newest play logs and the launcher log, overlay/launcher settings, `victory.toml`, the title's crash log and a system summary, with the Windows user name and user paths replaced by `<user>` (crash dumps are listed, not bundled; `--out <folder>` picks the folder; nothing is uploaded) |
-| Crash records & minidumps (`VICTORY_HANG_DUMP`, `VICTORY_DUMP=0\|full`) | `%LOCALAPPDATA%\revictory\data\<title id>\` |
+| Crash records & minidumps (`VICTORY_HANG_DUMP`, `VICTORY_DUMP=0\|full`) | `%LOCALAPPDATA%\revictory\data\<title id>\` (a crash also writes `imports.json` there: which imports were unimplemented and who called them) |
 | Overlay & launcher settings | `%LOCALAPPDATA%\revictory\overlay.txt` / `launcher.txt` |
 | Shader & pipeline caches | `cache_dir` in `victory.toml` (default `%LOCALAPPDATA%\revictory\cache`) |
 
