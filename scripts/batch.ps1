@@ -42,7 +42,7 @@
         a table can be recomputed without the title;
       * -Quick: the go/no-go gate from AGENTS.md ("Performance / A/B testing
         gate"): exactly one measured run per arm, no warm-up runs, and the
-        checked-in short route scripts\bench\quick_gate.toml unless -Config is
+        checked-in full street route scripts\bench\street_route.toml unless -Config is
         given. One run A against one run B only decides "worth measuring
         properly" or "not a win"; it is a filter, not a published number.
 
@@ -183,7 +183,7 @@ param(
     [string]$CacheDir,
     [string]$DataDir,
     [string]$LogDir,
-    # The go/no-go gate: one run per arm, no warm-ups, the short route.
+    # The go/no-go gate: one run per arm, no warm-ups, the full street route.
     [switch]$Quick,
     [switch]$SelfTest,
     [switch]$DryRun,
@@ -192,12 +192,12 @@ param(
 $ErrorActionPreference = 'Stop'
 
 # The go/no-go gate (AGENTS.md): one run per arm, no warm-up, and the checked-in
-# short route unless -Config picks another. Resolved after the params so the
+# full street route unless -Config picks another. Resolved after the params so the
 # settings written into the scorecard show exactly what ran.
 if ($Quick) {
     $Runs = 1
     $WarmRuns = 0
-    if (-not $Config) { $Config = Join-Path $PSScriptRoot 'bench\quick_gate.toml' }
+    if (-not $Config) { $Config = Join-Path $PSScriptRoot 'bench\street_route.toml' }
     Write-Host "Quick gate: one measured run per arm, no warm-up (route $Config). See AGENTS.md." -ForegroundColor Yellow
 }
 

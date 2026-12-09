@@ -53,8 +53,10 @@ the process we lost the most time to in practice; follow them literally.
    measurement limit, never for "the switch never did anything".
 2. **Gate = one run per arm. No warm-up runs — ever.** Defaults for a
    go/no-go A/B: `-Runs 1 -WarmRuns 0 -WarmTries 0 -WarmMinRuns 0` with a
-   short route (one idle spot plus a ≤5 s cruise). Exactly one run A and one
-   run B: no warm-up runs, no warm-up loops, no extra "settle" launches.
+   checked-in full street route (`scripts\bench\street_route.toml`, the same
+   five-spot route `-Street` plays; its unmeasured warm lap is part of the route
+   file, not an extra launch). Exactly one run A and one run B: no warm-up
+   runs, no warm-up loops, no extra "settle" launches.
    Reuse whatever cache/data already exists; do **not** launch runs to warm
    pipelines. If the logs show pipeline building (`pipe_making>0`), report
    the gate as cold/invalid — that is a caveat, never a reason to run a
@@ -91,8 +93,8 @@ the process we lost the most time to in practice; follow them literally.
    directory is fine and preferred; creating warm runs is not.
 
 The quick-gate helpers live under `runs/ab/` (gitignored):
-`runs\ab\auto-wrapper.ps1` (hide marker + scorer) and a short route like
-`runs\ab\quick_gate.toml`. `scripts\bench.ps1` must be run through the wrapper
+`runs\ab\auto-wrapper.ps1` (hide marker + scorer) and the checked-in full
+street route `scripts\bench\street_route.toml`. `scripts\bench.ps1` must be run through the wrapper
 (or with `VICTORY_LOG_FILE` under `runs/`) or its log write is denied.
 
 ## 2. Change / PR rules

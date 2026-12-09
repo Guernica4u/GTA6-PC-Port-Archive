@@ -332,9 +332,11 @@ sets alone can be measured on one build.
 
 Before spending a full composition, a change goes through the repository's
 go/no-go gate from [AGENTS.md](AGENTS.md): **one measured run per arm, no
-warm-up runs**, on the checked-in short route (`scripts\bench\quick_gate.toml`,
-one idle spot plus a five-second cruise). It answers "worth measuring properly"
-or "not a win"; a single run A against a single run B cannot resolve small
+warm-up runs**, on the checked-in **full street route**
+(`scripts\bench\street_route.toml`, the same five-spot route `-Street` plays,
+with its full-length cruise legs; the route's own unmeasured warm lap is part of
+the route file, not an extra launch). It answers "worth measuring properly" or
+"not a win"; a single run A against a single run B cannot resolve small
 effects and is never published as a number.
 
 ```powershell
@@ -345,7 +347,7 @@ scripts\batch.ps1 -Exe D:\Games\GTAVI\Game\game_scarlett_master.exe `
 ```
 
 `-Quick` fixes that protocol (`-Runs 1 -WarmRuns 0`) and defaults `-Config` to
-the short route; the scorecard `settings.quick` field and its markdown note say
+the full street route; the scorecard `settings.quick` field and its markdown note say
 the artifact came from the gate. Pass `-RequireCandidateLine '<the switch on
 line>'` for the gate to refuse candidate runs whose log does not show the
 treatment actually applied (a run without it is marked unusable, so a gate can
