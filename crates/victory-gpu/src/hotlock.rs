@@ -1,11 +1,12 @@
-//! Opt-in hot-page locking (`VICTORY_LOCK_HOT=1`): pins a bounded budget of
-//! the big blocks we allocate ourselves (`crate::bigalloc`: `VirtualAlloc`
-//! blocks of 1 MiB and more) into physical memory, so the pages a run keeps
-//! reading and writing are not faulted in again after a trim or a working-set
-//! sweep. Off unless asked for: the switch is read once, at the first big
-//! block (no allocation), and from then on [`allocated`] and [`freeing`] see
-//! the cached plan and make no system call, so the allocator then behaves
-//! exactly as before.
+//! Hot-page locking (**on by default**, opt out with `VICTORY_LOCK_HOT=0`):
+//! pins a bounded budget of the big blocks we allocate ourselves
+//! (`crate::bigalloc`: `VirtualAlloc` blocks of 1 MiB and more) into physical
+//! memory, so the pages a run keeps reading and writing are not faulted in
+//! again after a trim or a working-set sweep. The switch is read once, at the
+//! first big block (no allocation), and from then on [`allocated`] and
+//! [`freeing`] see the cached plan and make no system call. `VICTORY_LOCK_HOT=0`
+//! (or `off`/`false`/`no`) leaves the allocator exactly as before; unit tests
+//! default to off so the suite stays hermetic.
 //!
 //! The quota comes first: Windows lets a process lock only about its minimum
 //! working set's worth of pages, so [`raise_quota`] raises the working-set
@@ -78,7 +79,12 @@ impl Plan {
 fn plan() -> &'static Plan {
     static PLAN: OnceLock<Plan> = OnceLock::new();
     PLAN.get_or_init(|| {
-        if !env_is_on("VICTORY_LOCK_HOT") {
+        // The unit-test suite never touches the OS working-set quota unless the
+        // switch is set explicitly, so it stays hermetic; production defaults on.
+        if cfg!(test) && env_text("VICTORY_LOCK_HOT").is_none() {
+            return Plan::OFF;
+        }
+        if env_is_off("VICTORY_LOCK_HOT") {
             return Plan::OFF;
         }
         let max_mib = env_number("VICTORY_LOCK_HOT_MAX_MB")
@@ -174,16 +180,17 @@ fn env_text(name: &str) -> Option<String> {
 
 /// Whether `name` is set and is not `0`: the meaning every `VICTORY_*` switch
 /// has (`crate::switch`).
-fn env_is_on(name: &str) -> bool {
+/// Whether the switch is explicitly turned **off** (`0`, `off`, `false`, `no`).
+/// Unset means "on": hot-page locking is on by default and opt-out.
+fn env_is_off(name: &str) -> bool {
     let Some(text) = env_text(name) else {
         return false;
     };
     let text = text.trim();
-    !(text.is_empty()
-        || text == "0"
+    text == "0"
         || text.eq_ignore_ascii_case("off")
         || text.eq_ignore_ascii_case("false")
-        || text.eq_ignore_ascii_case("no"))
+        || text.eq_ignore_ascii_case("no")
 }
 
 /// A decimal number in `name`, if set and readable.

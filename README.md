@@ -242,7 +242,7 @@ Useful `-More` overrides:
 | `VICTORY_PIPELINE_WORKERS = 'high'` | Host pipeline compile workers: `low`, `medium`, `high`, `max`/`full`, or 1–64 (default: two thirds of the logical processors, 2–16, capped by installed RAM) |
 | `VICTORY_BCPACK_FAST_BC7 = '1'` | Opt-in BMI2/SSE2 packed BC7 texture decoder (fast on Zen 3+ / Intel Haswell+) |
 | `VICTORY_COPY_FILTER = '1'` | Opt-in: skip writing whole 256-byte blocks of a title-to-PC copy whose contents match what was last copied there; `'check'` also reads every skipped block back and verifies it (diagnostic) |
-| `VICTORY_LOCK_HOT = '1'` | Opt-in hot-page locking: pin a bounded budget of our own big blocks (4 MiB and more) with `VirtualLock`, raising the working-set quota first; off by default and A/B owed (see [hot-page locking](#hot-page-locking-opt-in)). `VICTORY_LOCK_HOT_MAX_MB` (default `512`, `0` turns it off) and `VICTORY_LOCK_HOT_MIN_KB` (default `4096`) set the bounds |
+| `VICTORY_LOCK_HOT = '0'` | Turn off hot-page locking (it is **on by default**): pins a bounded budget of our own big blocks (4 MiB and more) with `VirtualLock`, raising the working-set quota first; A/B and independent confirmation still owed (see [hot-page locking](#hot-page-locking)). `VICTORY_LOCK_HOT_MAX_MB` (default `512`, `0` turns it off) and `VICTORY_LOCK_HOT_MIN_KB` (default `4096`) set the bounds |
 | `VICTORY_APU_ASYNC = '0'` / `VICTORY_DSP_ASYNC = '0'` | Disable multi-threaded Opus decoding (`VICTORY_APU_THREADS`, default 4) or reverb convolution (`VICTORY_DSP_THREADS`, default 2) |
 | `VICTORY_AUDIO_MMCSS = '0'` | Leave the XMA decoder, Opus decoder and DSP threads out of Windows' "Pro Audio" multimedia class (`avrt.dll`); on by default, so a CPU whose cores are all busy does not delay them into a stutter |
 | `VICTORY_LOW_WINDOW_MB = '0'` | Disable the `< 4 GiB` reserved placeholder stretch for the 32-bit graphics heap |
@@ -579,9 +579,9 @@ frame generation (FSR / DLSS) works on the HDR10 swap chain.
   ~7.5 GiB via tighter backing pools, write-watched big-block allocation, and optional
   read-only page eviction.
 
-### Hot-page locking (opt-in)
+### Hot-page locking
 
-`VICTORY_LOCK_HOT=1` pins a bounded budget of memory **we allocate ourselves** into
+Hot-page locking is **on by default** (`VICTORY_LOCK_HOT=0` turns it off) and pins a bounded budget of memory **we allocate ourselves** into
 physical memory: big blocks of 4 MiB and more from our own `VirtualAlloc` allocator (the
 large maps, tables and destination buffers our code makes). Before the first
 `VirtualLock` it raises the process's working-set quota to cover the cap; a block's pages
