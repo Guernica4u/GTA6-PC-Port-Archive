@@ -735,9 +735,23 @@ impl Module {
         // (A power that overflows, or might with rounding, is no bound.)
         let held = |b: f32| (b < 126.0).then_some(b);
         match &self.insts[i as usize].op {
-            Op::Cast(Cast::UiToFp | Cast::SiToFp, x) => {
+            Op::Cast(Cast::UiToFp, x) => {
                 let bits = self.int_bits(self.type_of(*x))?;
-                held(bits as f32)
+                if bits <= 32 {
+                    let ub = self.u32_upper_bound(*x, 4);
+                    let exp = if ub == 0 {
+                        0.0
+                    } else {
+                        (32 - ub.leading_zeros()) as f32
+                    };
+                    held(exp.min(bits as f32))
+                } else {
+                    held(bits as f32)
+                }
+            }
+            Op::Cast(Cast::SiToFp, x) => {
+                let bits = self.int_bits(self.type_of(*x))?;
+                held(bits.saturating_sub(1) as f32)
             }
             Op::Cast(Cast::Bitcast, x) => match *x {
                 V::Inst(j) => match self.insts[j as usize].op {
@@ -849,8 +863,7 @@ impl Module {
                     (24, [x]) => self.bounded_in(*x, depth, joins).is_some() && self.exact_nonneg(*x, depth, joins),
                     (26..=29, [x]) => self.exact_nonneg(*x, depth, joins),
                     (35, [a, b]) => {
-                        (self.exact_nonneg(*a, depth, joins) && self.bounded_in(*b, depth, joins).is_some())
-                            || (self.exact_nonneg(*b, depth, joins) && self.bounded_in(*a, depth, joins).is_some())
+                        self.exact_nonneg(*a, depth, joins) || self.exact_nonneg(*b, depth, joins)
                     }
                     (36, [a, b]) => {
                         if self.exact_nonneg(*a, depth, joins) && self.exact_nonneg(*b, depth, joins) {
@@ -2563,9 +2576,9 @@ impl Module {
                     };
                     return Some(self.bool(holds));
                 }
-                // Exact magnitude bound: if `x` is finite with `|x| <= 2^e < |k|`
-                // (`k != 0`), then `x < k` (for `k > 0`) or `x > k` (for `k < 0`)
-                // strictly, folding `v_cvt_i32_f32`/`v_cvt_u32_f32` overflow checks.
+                // Exact magnitude / nonnegativity bound: if `x` is finite with
+                // `|x| <= 2^e < |k|` (`k != 0`), or `x >= 0.0` against `k == 0.0`,
+                // fold `v_cvt_i32_f32`/`v_cvt_u32_f32` overflow/sign checks.
                 let (x, k, eff_p) = if let Some(k) = self.float_k(b) {
                     (a, k, p)
                 } else {
@@ -2574,16 +2587,25 @@ impl Module {
                     (b, k, sw)
                 };
                 if k.is_finite()
-                    && k != 0.0
-                    && let Some(e) = self.bounded_in(x, 8, true)
-                    && 2.0f32.powf(e) < k.abs()
+                    && let Some(e) = self.bounded_in(x, 12, true)
                 {
-                    let holds = if k > 0.0 {
-                        (eff_p & 4) != 0
-                    } else {
-                        (eff_p & 2) != 0
-                    };
-                    return Some(self.bool(holds));
+                    if k != 0.0 && 2.0f32.powf(e) < k.abs() {
+                        let holds = if k > 0.0 {
+                            (eff_p & 4) != 0
+                        } else {
+                            (eff_p & 2) != 0
+                        };
+                        return Some(self.bool(holds));
+                    } else if k == 0.0 && self.exact_nonneg(x, 12, true) {
+                        let holds = match eff_p {
+                            pred::OLT | pred::ULT => Some(false),
+                            pred::OGE | pred::UGE => Some(true),
+                            _ => None,
+                        };
+                        if let Some(h) = holds {
+                            return Some(self.bool(h));
+                        }
+                    }
                 }
                 None
             }
@@ -2859,6 +2881,8 @@ impl Module {
                         None
                     }
                     Cast::FpToUi => {
+                        // `fptoui(FMax(y, 0.0))` -> `fptoui(y)` when `y` is
+                        // provably finite and `>= 0.0` (`fptoui(-0.0) == 0`).
                         if let V::Inst(xi) = x
                             && let Op::Call(f, ref args) = self.insts[xi as usize].op
                             && self.funcs[f as usize].name == "dx.op.binary.f32"
@@ -2873,8 +2897,8 @@ impl Module {
                                 None
                             };
                             if let Some(src) = inner
-                                && self.bounded_in(src, 8, true).is_some()
-                                && self.exact_nonneg(src, 8, true)
+                                && self.bounded_in(src, 12, true).is_some()
+                                && self.exact_nonneg(src, 12, true)
                             {
                                 self.insts[i as usize].op = Op::Cast(Cast::FpToUi, src);
                                 *changed = true;
@@ -2919,7 +2943,7 @@ impl Module {
                             && k.is_finite()
                             && k != 0.0
                             && ((code == 35 && k < 0.0) || (code == 36 && k > 0.0))
-                            && let Some(e) = self.bounded_in(var, 8, true)
+                            && let Some(e) = self.bounded_in(var, 12, true)
                             && 2.0f32.powf(e) < k.abs()
                         {
                             return Some(var);
@@ -4810,6 +4834,24 @@ impl Module {
         if work.is_empty() {
             return false;
         }
+        // Count total `createHandleFromHeap` instructions in the function so
+        // SGPR-heavy pixel shaders (e.g. `PS_TiledLighting`, `PS_CompositeNMB`
+        // with 25-56 handles, running Wave64 on RDNA with half the VGPR pool)
+        // do not pin dozens of 4-8 SGPR descriptors in Block 0 across hundreds
+        // of blocks, which overflows RDNA's 106-SGPR budget into
+        // `v_writelane`/`v_readlane` VGPR spills.
+        let total_heap_handles = work.len();
+        let cap_handle_hoist = self.cap_heap_handle_hoist && total_heap_handles > 10;
+        let is_handle_call = |inst: &Inst, funcs: &[Func]| -> bool {
+            matches!(
+                &inst.op,
+                Op::Call(f, _)
+                    if matches!(
+                        funcs[*f as usize].name.as_str(),
+                        "dx.op.createHandleFromHeap" | "dx.op.annotateHandle"
+                    )
+            )
+        };
         while let Some(id) = work.pop() {
             for_each_operand(&self.insts[id as usize].op, |v| {
                 if let V::Inst(u) = v
@@ -4887,6 +4929,22 @@ impl Module {
                 }
             }
 
+            let mut handles_in_blk = vec![0usize; n];
+            if cap_handle_hoist {
+                for &b in &tree.order {
+                    handles_in_blk[b] = self.blocks[b]
+                        .body
+                        .iter()
+                        .filter(|&&id| {
+                            matches!(
+                                &self.insts[id as usize].op,
+                                Op::Call(f, _) if self.funcs[*f as usize].name == "dx.op.createHandleFromHeap"
+                            )
+                        })
+                        .count();
+                }
+            }
+
             let mut move_out = vec![false; self.insts.len()];
             let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
             let mut hoist_to: Vec<Vec<u32>> = vec![Vec::new(); n];
@@ -4905,6 +4963,19 @@ impl Module {
                     continue;
                 }
                 let rep = occs[0].1;
+                if cap_handle_hoist && is_handle_call(&self.insts[rep as usize], &self.funcs) {
+                    // Only hoist across immediate sibling branches (depth delta
+                    // <= 2) and never flood Block 0 / a single dominator past 6
+                    // long-lived heap handles.
+                    let max_delta = occs
+                        .iter()
+                        .map(|&(b, _)| depth[b].saturating_sub(depth[lca]))
+                        .max()
+                        .unwrap_or(0);
+                    if lca == 0 || max_delta > 2 || handles_in_blk[lca] >= 6 {
+                        continue;
+                    }
+                }
                 let mut ready = true;
                 for_each_operand(&self.insts[rep as usize].op, |v| {
                     if let V::Inst(op) = v {
@@ -4916,6 +4987,14 @@ impl Module {
                 });
                 if !ready {
                     continue;
+                }
+                if cap_handle_hoist
+                    && matches!(
+                        &self.insts[rep as usize].op,
+                        Op::Call(f, _) if self.funcs[*f as usize].name == "dx.op.createHandleFromHeap"
+                    )
+                {
+                    handles_in_blk[lca] += 1;
                 }
                 move_out[rep as usize] = true;
                 hoist_to[lca].push(rep);

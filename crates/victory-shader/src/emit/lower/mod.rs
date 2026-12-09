@@ -48,7 +48,7 @@ mod settings;
 mod wave_plan;
 
 pub use hdr::hdr_clamp_on;
-pub use lds_gs::lds_bounds_on;
+pub use lds_gs::{lds_bounds_forced, lds_bounds_on};
 pub use scrub::nan_scrub_key;
 pub use settings::{
     PixelMask, bvh_va_cache_on, heap_first_lane, host_amd, host_hw_bvh_active, host_hw_bvh_opcode,
@@ -1140,6 +1140,15 @@ impl<'a> Lower<'a> {
             }
             if console_lanes || one_wave && s.lds_dwords > 0 {
                 s.wave_size = Some(wave);
+            } else if host_rdna() != 0 && (s.lds_dwords == 0 || !x.native.wave64) {
+                // On RDNA (2/3/4), omitting `WaveSize` lets `amdxc64` default
+                // wave-size-independent compute shaders to Wave64 (`VOPD=0`, half
+                // the VGPR occupancy pool). Requesting `WaveSize(32)` unlocks
+                // dual-issue `v_dual_*` and doubles VGPR occupancy when the shader
+                // uses no LDS or was already compiled as Wave32 on console; native
+                // Wave64 LDS+barrier workgroup shaders keep Wave64 so workgroup
+                // concurrency per SIMD is not halved.
+                s.wave_size = Some(32);
             }
         }
         // The title's barriers a thread of the group may never reach, which

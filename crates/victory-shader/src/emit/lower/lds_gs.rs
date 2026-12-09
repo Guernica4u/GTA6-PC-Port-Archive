@@ -14,6 +14,18 @@ pub fn lds_bounds_on() -> bool {
     *ON.get_or_init(|| lds_bounds_value(std::env::var("VICTORY_LDS_BOUNDS").ok().as_deref()))
 }
 
+/// True only when the user explicitly set `VICTORY_LDS_BOUNDS` to a non-`"0"`
+/// value, forcing software LDS bounds checks even on RDNA hardware whose
+/// out-of-range LDS hardware semantics match the console's.
+pub fn lds_bounds_forced() -> bool {
+    static FORCED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FORCED.get_or_init(|| {
+        std::env::var("VICTORY_LDS_BOUNDS")
+            .ok()
+            .is_some_and(|v| !v.trim().is_empty() && v.trim() != "0")
+    })
+}
+
 /// `VICTORY_LDS_INIT=0` turns the thread-0 constant-LDS setup fix off (for bisecting a
 /// water-rendering difference); on by default as the console's tile programs need it.
 fn first_thread_init_on() -> bool {
@@ -453,7 +465,21 @@ impl<'a> Lower<'a> {
         // whether it is inside (`None`: not asked; taken as inside, as before
         // `VICTORY_LDS_BOUNDS`). A place outside is given as the last dword
         // inside: reads of it are replaced by 0, writes left out.
-        let limit = if lds_bounds_on() { self.s.title_lds_dwords } else { 0 };
+        // On AMD RDNA hardware (ISA §3.3.5.1), out-of-range LDS reads return 0
+        // and out-of-range LDS writes/atomics drop — matching Xbox Series X
+        // (RDNA 2) when no translator-private LDS dwords sit behind the title's
+        // allocation and the size is an exact 512-byte (128-dword) hardware
+        // allocation multiple.
+        let rdna_native_oob = host_rdna() != 0
+            && !lds_bounds_forced()
+            && self.s.lds_dwords == self.s.title_lds_dwords
+            && self.s.title_lds_dwords > 0
+            && self.s.title_lds_dwords.is_multiple_of(128);
+        let limit = if lds_bounds_on() && !rdna_native_oob {
+            self.s.title_lds_dwords
+        } else {
+            0
+        };
         let dword_index = |l: &mut Self, bytes: u32| -> (V, Option<V>) {
             let cur = l.cur;
             let o = l.s.m.i32(bytes);
