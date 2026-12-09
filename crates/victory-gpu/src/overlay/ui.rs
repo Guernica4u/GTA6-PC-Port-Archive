@@ -3885,17 +3885,22 @@ fn keys_tab(ui: &mut egui::Ui, state: &mut MenuState, inspector: &mut InspectorI
     );
 
     let current = bindings::snapshot();
+    // What a row's ↺ puts back (gamingwithhomie/larp#3637's per-control reset).
+    let built_in = Bindings::built_in();
     let mut section = "";
     let mut arm = None;
     let mut clear = None;
+    let mut restore = None;
     for row in binding_rows(&current, state.rebind) {
         if row.action.section() != section {
             section = row.action.section();
             section_label(ui, section);
         }
         let pending = row.state == BindingState::Waiting;
+        let customized = current.keys_for(row.action) != built_in.keys_for(row.action);
         let mut clicked = false;
         let mut wiped = false;
+        let mut restored = false;
         let active = glass_row(
             ui,
             state,
@@ -3911,6 +3916,13 @@ fn keys_tab(ui: &mut egui::Ui, state: &mut MenuState, inspector: &mut InspectorI
                 {
                     clicked = true;
                 }
+                if customized
+                    && chip_button(ui, "↺", false, true)
+                        .on_hover_text("Reset this action to its built-in keys")
+                        .clicked()
+                {
+                    restored = true;
+                }
                 if row.state == BindingState::Keys
                     && chip_button(ui, "×", false, true).on_hover_text("Clear this binding").clicked()
                 {
@@ -3923,6 +3935,9 @@ fn keys_tab(ui: &mut egui::Ui, state: &mut MenuState, inspector: &mut InspectorI
         }
         if wiped {
             clear = Some(row.action);
+        }
+        if restored {
+            restore = Some(row.action);
         }
         if active {
             *inspector = InspectorInfo {
@@ -3943,6 +3958,15 @@ fn keys_tab(ui: &mut egui::Ui, state: &mut MenuState, inspector: &mut InspectorI
         && let Err(error) = bindings::clear(action)
     {
         state.note = Some((error, now));
+    }
+    if let Some(action) = restore {
+        // Only this action goes back to the file's built-in table; the other
+        // rebinds stay (larp's reset_control).
+        if let Err(error) = bindings::reset_action(action) {
+            state.note = Some((error, now));
+        } else {
+            state.note = Some((format!("{}: the built-in keys", action.label()), now));
+        }
     }
 
     ui.add_space(6.0);
