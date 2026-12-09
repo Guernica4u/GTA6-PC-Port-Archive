@@ -1177,19 +1177,23 @@ const SANITIZE_MOST: u32 = 65_535 * 64;
 const LEASE_MIN: u64 = 64 << 10;
 /// The most bytes of pieces given back kept for the next builds; past it a
 /// piece given back is let go.
-const LEASE_SPARE: u64 = 256 << 20;
+const LEASE_SPARE: u64 = 96 << 20;
 /// The most bytes of idle recycled BLAS `DEFAULT` buffers kept in `blas_pool`.
-const BLAS_POOL_SPARE: u64 = 192 << 20;
+const BLAS_POOL_SPARE: u64 = 64 << 20;
 /// Size of each persistently-mapped `UPLOAD` slab used for cached decoded
 /// meshlet index buffers (`cached_meshlet_ib`), replacing per-IB committed
 /// resources.
-const UPLOAD_SLAB_BYTES: u64 = 4 << 20;
+const UPLOAD_SLAB_BYTES: u64 = 512 << 10;
+/// Hard ceiling on total `UPLOAD` slab bytes pinned by `decoded_ibs`. Whole
+/// oldest slabs are evicted past this cap so a single surviving static meshlet
+/// cannot pin a slab forever in shared GPU memory / process commit.
+const UPLOAD_SLAB_MAX_BYTES: u64 = 64 << 20;
+/// Tighter `UPLOAD` slab ceiling used by [`trim_pools`] under VRAM pressure.
+const UPLOAD_SLAB_TRIM_BYTES: u64 = 32 << 20;
 /// Maximum entries kept in the exact DXR `PrebuildInfo` cache.
 const PREBUILD_CACHE_MAX: usize = 8192;
 /// Maximum cached decoded meshlet index buffers kept in `decoded_ibs`.
-/// Bounding this prevents stale `DecodedIb` entries from pinning 4 MiB `UPLOAD`
-/// slabs forever in shared GPU memory and keeps range invalidation fast.
-const DECODED_IB_MAX: usize = 8192;
+const DECODED_IB_MAX: usize = 4096;
 /// Frames of disuse after which a cached `DecodedIb` is eligible for sweep when
 /// `decoded_ibs` reaches [`DECODED_IB_MAX`].
 const DECODED_IB_STALE_FRAMES: u64 = 300;
@@ -1409,11 +1413,18 @@ impl<T> LeasePool<T> {
         self.free.push((bucket, piece));
         None
     }
+
+    /// Drains all idle pooled pieces (for VRAM-pressure trimming).
+    fn drain_all(&mut self) -> Vec<T> {
+        self.free_bytes = 0;
+        self.free.drain(..).map(|(_, p)| p).collect()
+    }
 }
 
 /// Persistently mapped `UPLOAD` slab for sub-allocating cached decoded meshlet
 /// index buffers without a 64 KiB+ `CreateCommittedResource` per geometry.
 struct UploadSlab {
+    id: u64,
     buffer: ID3D12Resource,
     gpu_va: u64,
     ptr: *mut u8,
@@ -1436,10 +1447,11 @@ impl Drop for UploadSlab {
 struct UploadSlabPool {
     cur: Option<Arc<UploadSlab>>,
     used: u64,
+    next_id: u64,
 }
 
 impl UploadSlabPool {
-    fn new_slab(device: &ID3D12Device, size: u64) -> Option<Arc<UploadSlab>> {
+    fn new_slab(device: &ID3D12Device, id: u64, size: u64) -> Option<Arc<UploadSlab>> {
         let width = size.max(256).next_multiple_of(256);
         let mut res: Option<ID3D12Resource> = None;
         // SAFETY: plain committed UPLOAD buffer + persistent Map.
@@ -1472,6 +1484,7 @@ impl UploadSlabPool {
             buffer.Map(0, None, Some(&mut ptr)).ok()?;
             let gpu_va = buffer.GetGPUVirtualAddress();
             Some(Arc::new(UploadSlab {
+                id,
                 buffer,
                 gpu_va,
                 ptr: ptr.cast::<u8>(),
@@ -1480,21 +1493,25 @@ impl UploadSlabPool {
         }
     }
 
-    fn alloc(&mut self, device: &ID3D12Device, bytes: &[u8]) -> Option<(Arc<UploadSlab>, u64)> {
+    fn alloc(&mut self, device: &ID3D12Device, bytes: &[u8]) -> Option<(Arc<UploadSlab>, u64, bool)> {
         let need = (bytes.len() as u64).max(16).next_multiple_of(16);
         if need > UPLOAD_SLAB_BYTES {
-            let slab = Self::new_slab(device, need)?;
+            self.next_id = self.next_id.wrapping_add(1);
+            let slab = Self::new_slab(device, self.next_id, need)?;
             // SAFETY: freshly mapped slab of at least `bytes.len()` bytes.
             unsafe {
                 std::ptr::copy_nonoverlapping(bytes.as_ptr(), slab.ptr, bytes.len());
             }
             let va = slab.gpu_va;
-            return Some((slab, va));
+            return Some((slab, va, true));
         }
         let fits = self.cur.as_ref().is_some_and(|s| self.used + need <= s.size);
+        let mut allocated_new = false;
         if !fits {
-            self.cur = Some(Self::new_slab(device, UPLOAD_SLAB_BYTES)?);
+            self.next_id = self.next_id.wrapping_add(1);
+            self.cur = Some(Self::new_slab(device, self.next_id, UPLOAD_SLAB_BYTES)?);
             self.used = 0;
+            allocated_new = true;
         }
         let slab = self.cur.as_ref()?.clone();
         let off = self.used;
@@ -1504,8 +1521,63 @@ impl UploadSlabPool {
             std::ptr::copy_nonoverlapping(bytes.as_ptr(), slab.ptr.add(off as usize), bytes.len());
         }
         let va = slab.gpu_va + off;
-        Some((slab, va))
+        Some((slab, va, allocated_new))
     }
+
+    fn drop_current_if_unreferenced(&mut self) -> Option<Arc<UploadSlab>> {
+        if self.cur.as_ref().is_some_and(|s| Arc::strong_count(s) == 1) {
+            self.used = 0;
+            self.cur.take()
+        } else {
+            None
+        }
+    }
+}
+
+/// Selects whole oldest `UploadSlab` IDs to evict when the distinct slabs
+/// pinned by `decoded_ibs` exceed `max_bytes` or `total_entries > max_entries`.
+/// Evicting whole slabs guarantees zero single-survivor slab fragmentation.
+fn choose_victim_slabs(
+    slabs: &[(u64, u64, usize)],
+    max_bytes: u64,
+    target_bytes: u64,
+    total_entries: usize,
+    max_entries: usize,
+) -> std::collections::HashSet<u64> {
+    let mut rem_bytes: u64 = slabs.iter().map(|&(_, b, _)| b).sum();
+    let mut rem_entries = total_entries;
+    if rem_bytes <= max_bytes && rem_entries <= max_entries {
+        return std::collections::HashSet::new();
+    }
+    let mut ordered: Vec<(u64, u64, usize)> = slabs.to_vec();
+    ordered.sort_unstable_by_key(|&(id, _, _)| id);
+    let target_entries = (max_entries * 3) / 4;
+    let mut victims = std::collections::HashSet::new();
+    for (id, bytes, count) in ordered {
+        if rem_bytes <= target_bytes && rem_entries <= target_entries {
+            break;
+        }
+        victims.insert(id);
+        rem_bytes = rem_bytes.saturating_sub(bytes);
+        rem_entries = rem_entries.saturating_sub(count);
+    }
+    victims
+}
+
+/// Computes the buffer bucket size for a BLAS:
+/// - Powers of two from `4 KiB..=256 KiB` (preserving the title's `live_as`
+///   budget capacity across ~5,000 small city BLASes without starving the scene).
+/// - Half-step buckets above `256 KiB` (`384K, 512K, 768K, 1M, 1.5M, 2M...`)
+///   to cut internal fragmentation on large BLASes while keeping `blas_pool`
+///   reuse high.
+fn blas_bucket_size(need: u64) -> u64 {
+    let need = need.max(4096);
+    let p = need.next_power_of_two();
+    if p <= (256 << 10) {
+        return p;
+    }
+    let mid = (p >> 1) + (p >> 2);
+    if need <= mid { mid } else { p }
 }
 
 /// Shared ownership of a BLAS's GPU buffer and budget ledger entry across
@@ -1730,15 +1802,16 @@ const BLAS_BUDGET_LEAST: u64 = 256 << 20;
 /// Past the budget, BLASes go until live is this share (percent) of it.
 const BLAS_EVICT_DOWN_TO: u64 = 90;
 /// A BLAS named by an instance (or asked for by the title) in the last this
-/// many frames whose TLASes all came back stays.
-const BLAS_KEEP_FRAMES: u64 = 120;
+/// many frames whose TLASes all came back stays. (240 frames = ~8 s at 30 fps
+/// and ~2 s at 115 fps in pause menus, avoiding spurious eviction on pause.)
+const BLAS_KEEP_FRAMES: u64 = 240;
 /// BLASes evicted per frame, at most.
 const BLAS_EVICT_PER_FRAME: usize = 512;
 /// A TLAS whose marks have not come back after this many frames (a list
 /// never reset) no longer holds the judgement back.
 const FEEDBACK_LOST_FRAMES: u64 = 600;
 /// Frames between two looks at the card's budget.
-const BUDGET_LOOK_FRAMES: u64 = 300;
+const BUDGET_LOOK_FRAMES: u64 = 60;
 
 /// The BLAS budget for a card's local budget of `local` bytes (0: unknown).
 fn blas_budget(local: u64) -> u64 {
@@ -2781,6 +2854,11 @@ struct HostAs {
     buffer: ID3D12Resource,
     gpu_va: u64,
     size: u64,
+    /// Prebuild size reported back to the title for postbuild queries
+    /// (`COMPACTED_SIZE` / `CURRENT_SIZE`); never exceeds what prebuild told
+    /// the title even when the underlying D3D12 buffer is rounded up to a
+    /// 64 KiB+ WDDM bucket.
+    reported_size: u64,
     allow_update: bool,
     base_flags: i32,
     update_scratch: u64,
@@ -2947,7 +3025,8 @@ impl HostAs {
     }
 
     /// True only when no live `Shown` or TLAS `BlasRefs` holds this BLAS's
-    /// underlying buffer (`slot` strong count == 1).
+    /// underlying buffer (`slot` strong count == 1), guaranteeing an in-place
+    /// overwrite can never race with an in-flight TLAS tracing this BLAS.
     #[inline]
     fn is_unreferenced_blas(&self) -> bool {
         self.slot.as_ref().is_some_and(|s| Arc::strong_count(s) == 1)
@@ -3536,6 +3615,7 @@ impl HwRtManager {
             buffer,
             gpu_va,
             size,
+            reported_size: told_size(size),
             allow_update: false,
             base_flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE.0,
             update_scratch: 0,
@@ -3643,8 +3723,14 @@ impl HwRtManager {
     fn blas_budget_now(&self, frame: u64) -> u64 {
         let mut b = self.blas_budget.lock().unwrap_or_else(|e| e.into_inner());
         if b.1 == u64::MAX || frame.saturating_sub(b.1) >= BUDGET_LOOK_FRAMES {
-            if let Some([local, ..]) = host().and_then(|h| h.video_memory()) {
-                b.0 = blas_budget(local);
+            if let Some([local, used, ..]) = host().and_then(|h| h.video_memory()) {
+                let mut cap = blas_budget(local);
+                // Under severe adapter VRAM pressure (>93%, past texture room),
+                // gently trim the BLAS budget without starving active city BLASes.
+                if local > 0 && used > local / 100 * 93 {
+                    cap = (cap / 10 * 8).max(BLAS_BUDGET_LEAST);
+                }
+                b.0 = cap;
             }
             b.1 = frame;
             LRU[4].store(b.0, Ordering::Relaxed);
@@ -3663,7 +3749,8 @@ impl HwRtManager {
         // BLAS buffers (>= sum of live `as_map` BLAS bytes), so when it is at
         // or under budget no eviction can trigger and we skip locking `as_map`
         // and allocating ~3,000 `LiveBlas` entries every frame.
-        if LEDGER.alive.load(Ordering::Relaxed) <= budget {
+        let alive = LEDGER.alive.load(Ordering::Relaxed);
+        if alive <= budget {
             return;
         }
         let live: Vec<LiveBlas> = {
@@ -3878,6 +3965,7 @@ impl HwRtManager {
                         && existing.geom_keys == geom_keys
                         && !existing.aliased.load(Ordering::Acquire)
                         && !existing.is_revoked()
+                        && existing.is_built()
                         && Arc::strong_count(existing) == 1
                         && existing.is_unreferenced_blas()
                 }
@@ -3885,15 +3973,16 @@ impl HwRtManager {
                 return Some(existing.clone());
             }
         }
-        // Round TLAS and BLAS capacities to powers of two so TLASes reuse in
-        // place and retired BLAS buffers recycle cleanly through `blas_pool`.
+        // Round TLAS capacities to powers of two and BLAS capacities to WDDM
+        // 64 KiB-floored half-step buckets so retired BLAS buffers recycle
+        // cleanly through `blas_pool` without 16x undercounting or 2x waste.
         let alloc_size = if kind == AsKind::Tlas {
             // (4 MB, some 20,000 instances: one that grows takes a new
             // buffer, and lists in flight may read the slot that names it by
             // then, before it is built; VIctory-SandBar 4b2d4503.)
             need.next_power_of_two().max(4 << 20)
         } else {
-            need.next_power_of_two().max(4096)
+            blas_bucket_size(need)
         };
         let recycled = if kind == AsKind::Blas {
             self.blas_pool.lock().unwrap_or_else(|e| e.into_inner()).take(alloc_size)
@@ -3934,6 +4023,7 @@ impl HwRtManager {
             buffer,
             gpu_va,
             size: alloc_size,
+            reported_size: told_size(need),
             allow_update,
             base_flags,
             update_scratch,
@@ -4275,7 +4365,7 @@ impl HwRtManager {
         let (_, decoded_icount, source, stamp) =
             decode_title_meshlet_ib(ib_va, icount, vertex_count, flip_winding, true, &mut bytes)?;
         STATS[15].fetch_add(bytes.len() as u64, Ordering::Relaxed);
-        let (slab, gpu_va) = self
+        let (slab, gpu_va, new_slab) = self
             .upload_slabs
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -4296,7 +4386,7 @@ impl HwRtManager {
         let mut evicted: Vec<Arc<DecodedIb>> = Vec::new();
         {
             let mut cache = self.decoded_ibs.write().unwrap_or_else(|e| e.into_inner());
-            if cache.len() >= DECODED_IB_MAX {
+            if new_slab || cache.len() >= DECODED_IB_MAX {
                 let stale_before = frame.saturating_sub(DECODED_IB_STALE_FRAMES);
                 cache.retain(|_, v| {
                     if v.checked_at.load(Ordering::Relaxed) < stale_before {
@@ -4306,21 +4396,12 @@ impl HwRtManager {
                         true
                     }
                 });
-                if cache.len() >= DECODED_IB_MAX {
-                    let mut stamps: Vec<u64> =
-                        cache.values().map(|v| v.checked_at.load(Ordering::Relaxed)).collect();
-                    let mid = stamps.len() / 2;
-                    let (_, cutoff, _) = stamps.select_nth_unstable(mid);
-                    let cutoff = *cutoff;
-                    cache.retain(|_, v| {
-                        if v.checked_at.load(Ordering::Relaxed) <= cutoff {
-                            evicted.push(v.clone());
-                            false
-                        } else {
-                            true
-                        }
-                    });
-                }
+                evicted.extend(Self::sweep_decoded_ib_slabs(
+                    &mut cache,
+                    UPLOAD_SLAB_MAX_BYTES,
+                    (UPLOAD_SLAB_MAX_BYTES * 3) / 4,
+                    DECODED_IB_MAX,
+                ));
             }
             // (In place of a decode of bytes title memory no longer holds.)
             if let Some(old) = cache.insert(key, entry) {
@@ -4330,6 +4411,37 @@ impl HwRtManager {
         drop(evicted);
         STATS[9].fetch_add(1, Ordering::Relaxed);
         Some(ret)
+    }
+
+    fn sweep_decoded_ib_slabs(
+        cache: &mut TrackedBTree<(u64, u32, u32, bool), Arc<DecodedIb>>,
+        max_bytes: u64,
+        target_bytes: u64,
+        max_entries: usize,
+    ) -> Vec<Arc<DecodedIb>> {
+        let mut by_slab: HashMap<u64, (u64, usize)> = HashMap::new();
+        for v in cache.values() {
+            let e = by_slab.entry(v.slab.id).or_insert((v.slab.size, 0));
+            e.1 += 1;
+        }
+        let slabs: Vec<(u64, u64, usize)> = by_slab
+            .into_iter()
+            .map(|(id, (bytes, count))| (id, bytes, count))
+            .collect();
+        let victims = choose_victim_slabs(&slabs, max_bytes, target_bytes, cache.len(), max_entries);
+        if victims.is_empty() {
+            return Vec::new();
+        }
+        let mut evicted = Vec::new();
+        cache.retain(|_, v| {
+            if victims.contains(&v.slab.id) {
+                evicted.push(v.clone());
+                false
+            } else {
+                true
+            }
+        });
+        evicted
     }
 
     fn prebuild_info(
@@ -4457,7 +4569,7 @@ impl HwRtManager {
         let mut fallbacks = 0u64;
         for r in wave.drain(..) {
             if !r.postbuild.is_empty() {
-                self.emit_postbuild(list, list4, r.dest_as.gpu_va, r.dest_as.size, r.postbuild);
+                self.emit_postbuild(list, list4, r.dest_as.gpu_va, r.dest_as.reported_size, r.postbuild);
             }
             if r.is_refit {
                 refits += 1;
@@ -4675,6 +4787,7 @@ impl HwRtManager {
                             && dst_entry.geom_keys == src_entry.geom_keys
                             && !dst_entry.aliased.load(Ordering::Acquire)
                             && !dst_entry.is_revoked()
+                            && dst_entry.is_built()
                             && Arc::strong_count(dst_entry) == 1
                             && dst_entry.is_unreferenced_blas()
                         {
@@ -6651,6 +6764,51 @@ impl HwRtManager {
     }
 }
 
+/// Releases idle pooled HWRT scratch, BLAS-recycle, and readback buffers under
+/// VRAM pressure (called from `host::trim` when adapter local usage passes 80%).
+pub(crate) fn trim_pools() {
+    if !requested() {
+        return;
+    }
+    let Some(mgr) = manager() else { return };
+    let mut dropped = mgr
+        .leases
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .drain_all();
+    dropped.extend(
+        mgr.blas_pool
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain_all(),
+    );
+    dropped.extend(
+        mgr.readbacks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain_all(),
+    );
+    if !dropped.is_empty() {
+        crate::host::retire_resources(dropped);
+    }
+    let evicted = {
+        let mut cache = mgr.decoded_ibs.write().unwrap_or_else(|e| e.into_inner());
+        HwRtManager::sweep_decoded_ib_slabs(
+            &mut cache,
+            UPLOAD_SLAB_TRIM_BYTES,
+            (UPLOAD_SLAB_TRIM_BYTES * 3) / 4,
+            DECODED_IB_MAX,
+        )
+    };
+    drop(evicted);
+    let dropped_slab = mgr
+        .upload_slabs
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .drop_current_if_unreferenced();
+    drop(dropped_slab);
+}
+
 /// Returns the host DXR TLAS GPU VA for `console_tlas_va` (keeping both its
 /// buffer and its `HostAs`/`BlasRefs` alive on `list`), or the valid empty
 /// dummy TLAS if not built yet or paused.
@@ -7676,6 +7834,40 @@ mod tests {
         assert!(!can_reuse_tlas_table(spec(7, 3, false, 8192), false, spec(7, 4, false, 8192)));
         assert!(!can_reuse_tlas_table(spec(7, 3, false, 8192), true, spec(7, 3, false, 8192)));
         assert!(!can_reuse_tlas_table(spec(7, 3, false, 8192), false, spec(7, 3, false, 16384)));
+    }
+
+    #[test]
+    fn blas_bucket_size_matches_small_pow2_and_half_step_buckets() {
+        use super::blas_bucket_size;
+        assert_eq!(blas_bucket_size(256), 4096);
+        assert_eq!(blas_bucket_size(4096), 4096);
+        assert_eq!(blas_bucket_size(4097), 8192);
+        assert_eq!(blas_bucket_size(64 << 10), 64 << 10);
+        assert_eq!(blas_bucket_size((64 << 10) + 1), 128 << 10);
+        assert_eq!(blas_bucket_size(256 << 10), 256 << 10);
+        assert_eq!(blas_bucket_size((256 << 10) + 1), 384 << 10);
+        assert_eq!(blas_bucket_size(384 << 10), 384 << 10);
+        assert_eq!(blas_bucket_size((384 << 10) + 1), 512 << 10);
+        assert_eq!(blas_bucket_size(1100 << 10), 1536 << 10);
+        assert_eq!(blas_bucket_size(1600 << 10), 2048 << 10);
+    }
+
+    #[test]
+    fn whole_slab_eviction_prevents_single_survivor_slab_pinning() {
+        use super::choose_victim_slabs;
+        let slab = 512 << 10;
+        // 200 slabs of 512 KiB = 100 MiB, each pinned by just 1 surviving entry.
+        let slabs: Vec<(u64, u64, usize)> = (1..=200).map(|id| (id, slab, 1)).collect();
+        let victims = choose_victim_slabs(&slabs, 64 << 20, 48 << 20, 200, 4096);
+        // Must evict the oldest 104 slabs (1..=104) to drop from 100 MiB to 48 MiB.
+        assert_eq!(victims.len(), 104);
+        assert!(victims.contains(&1));
+        assert!(victims.contains(&104));
+        assert!(!victims.contains(&105));
+        assert!(!victims.contains(&200));
+
+        // Under both limits: evicts nothing.
+        assert!(choose_victim_slabs(&slabs[..100], 64 << 20, 48 << 20, 100, 4096).is_empty());
     }
 }
 
