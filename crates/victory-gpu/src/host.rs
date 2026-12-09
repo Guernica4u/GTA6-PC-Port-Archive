@@ -5406,6 +5406,7 @@ mod joints;
 pub(crate) mod indirects;
 pub(crate) mod panel;
 mod place;
+pub(crate) mod prefetch;
 pub(crate) mod prep;
 pub(crate) mod preludes;
 pub(crate) mod rec;
@@ -7902,15 +7903,18 @@ impl Host {
     /// # Safety
     /// As [`Host::send_parts_on`].
     unsafe fn send_parts_as(&self, queue: usize, lists: &[Option<ID3D12CommandList>], cuts: Vec<usize>, value: u64, join: bool) {
-        // (The textures on their way to the card first, for a moment at most.)
-        crate::texture::ahead::land();
+        let target_queue = self.queue_of(queue);
+        // (The textures on their way to the card first: with
+        // `VICTORY_COPY_PREFETCH` the copies still running are ordered on
+        // this queue, ahead of the lists that may first read them, without
+        // the title's thread waiting for them; without it, waited for here.)
+        crate::texture::ahead::land_on(target_queue);
         if lists.is_empty() {
             // Every list of the submission was empty and left out
             // (`VICTORY_SKIP_EMPTY_LISTS`): nothing to execute. The caller
             // still signals the fence behind it.
             return;
         }
-        let target_queue = self.queue_of(queue);
         let cuts: Vec<usize> = normalize_cuts(cuts, lists.len());
         if join
             && !cuts.is_empty()

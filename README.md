@@ -249,6 +249,7 @@ Useful `-More` overrides:
 | `VICTORY_HID_PADS = '0'` / `VICTORY_HID_GENERIC = '1'` | Disable raw HID pad polling / opt in to non-Sony generic HID gamepads |
 | `VICTORY_OCCLUSION_FAR = '0'` / `VICTORY_SNAPSHOT_UAV_TABLES = '0'` | A/B toggles for the CPU occlusion far-depth stand-in and record-time UAV table snapshots |
 | `VICTORY_COMING_WAITS = '0'` | Disable deferring texture uploads whose pages are actively written by DirectStorage |
+| `VICTORY_COPY_PREFETCH = '0'` | Leave the copy-queue prefetch pipeline out (on by default): the first upload of a newly made texture is copied ahead of the lists on a copy queue, at most 24 MiB and 48 textures a frame (96 MiB / 192 on their way), the rest go into the submission's list; the lists wait for the copies on the GPU before they run. `'0'` waits for them on the title's thread before sending, as before |
 | `VICTORY_QUEUE_MARKS = '0'` / `VICTORY_QUEUE_BATCH = '0'` | Take the texture queue's lock every time, as before (on: its marks say which slots it holds without the lock), or tell it what the upload pass found slot by slot rather than in a batch (`VICTORY_QUEUE_BATCH_MAX`, 64, sets a batch) |
 | `VICTORY_AMBIENT = '0'` / `VICTORY_REFLECT_STANDIN = '0'` | Disable the no-RT indirect light or reflection stand-ins |
 | `VICTORY_AIM_VIGNETTE = '0'` / `VICTORY_DARK_EDGES = '0'` | Leave out the title's darker vignette when aiming or moving fast, and the dark screen-edge gradient (restart the game after changing either) |
@@ -574,6 +575,16 @@ frame generation (FSR / DLSS) works on the HDR10 swap chain.
   earlier. This is still a candidate, not a verified win: it has not been soaked on
   a card that spills to `NON_LOCAL`, and real frame-time data on such a card is
   still the gate before it ships on by default.
+- **Copy-queue texture prefetch (`VICTORY_COPY_PREFETCH`, on by default):** the first
+  upload of a texture the title has just made is detiled and copied on a copy queue of its
+  own, ahead of the lists that first read it, within a budget a frame (24 MiB / 48
+  textures, 96 MiB / 192 on their way); a texture over the budget, or one the pipeline
+  turns down, goes into the submission's list as before. The submission's queue waits for
+  the copies on the GPU (`ID3D12CommandQueue::Wait` on the copy queue's fence value)
+  before its lists run, so the title's thread no longer blocks for them; `=0` restores the
+  CPU wait. Only a first upload of a fresh, unused host copy is taken — re-uploads of
+  changed bytes still go through the submission's prelude, where the bytes are taken at
+  submit time.
 - **Recent RAM cuts:** Reduced process working set by ~10 GiB and private commit by
   ~7.5 GiB via tighter backing pools, write-watched big-block allocation, and optional
   read-only page eviction.

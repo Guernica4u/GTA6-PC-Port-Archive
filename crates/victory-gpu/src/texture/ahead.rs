@@ -11,6 +11,17 @@
 //! ([`crate::resource::HostTexture::ahead`]). It stays in the common state
 //! (a copy queue's copies leave it there), from which the card's shaders read
 //! it as any texture.
+//!
+//! `crate::host::prefetch` schedules what is taken: a candidate must pass its
+//! rules and its per-frame and in-flight budgets, and the ones it turns down
+//! (or that the pass finds with no copy queue) go into the pass's list as
+//! before. The copies that have not run when a submission is sent are no
+//! longer waited for on the title's thread: the batch's fence value is
+//! published before the worker waits for it ([`Worker::copy`]), and
+//! [`land_on`] makes the target host queue wait for the values of the batches
+//! published since the last submission, so its lists run only after the
+//! copies they may first read. `VICTORY_COPY_PREFETCH=0` waits on the CPU in
+//! [`land`], as before.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
@@ -20,6 +31,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::Interface;
 
 use super::Staging;
+use crate::host::prefetch;
 use crate::object::This;
 use crate::resource::HostTexture;
 
@@ -87,8 +99,10 @@ static ON_THEIR_WAY: Mutex<Vec<(u64, Arc<Job>)>> = Mutex::new(Vec::new());
 static LANDED: Condvar = Condvar::new();
 static BYTES: AtomicU64 = AtomicU64::new(0);
 /// Since the start: uploads, bytes, microseconds from the asking until the
-/// copy had run, the longest; askings turned down; waits of lists.
-static STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+/// copy had run, the longest; askings turned down; waits of lists. Since the
+/// last report: batches ordered on the host queue before its lists, already
+/// there, waited on the CPU.
+static STATS: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
 
 /// Takes the first upload of `resource`'s levels from `first` on, `there` of
 /// whose bytes are mapped (`u64::MAX`: not known). `None`: the list's.
@@ -97,7 +111,17 @@ pub(crate) fn take(resource: This, first: u32, there: u64) -> Option<Taken> {
 }
 
 fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
-    workers()?;
+    let pipeline = prefetch::on();
+    let copy_available = workers().is_some();
+    if pipeline && prefetch::queue(copy_available) != prefetch::Queue::Copy {
+        // (No copy queue could be made: the submission's list uploads it.)
+        prefetch::no_queue();
+        STATS[4].fetch_add(1, Relaxed);
+        return None;
+    }
+    if !copy_available {
+        return None;
+    }
     let turned_down = || {
         STATS[4].fetch_add(1, Relaxed);
         None
@@ -107,19 +131,38 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
         let way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
         return way.iter().find(|(serial, _)| *serial == copy.serial).map(|(_, job)| Taken::Known(job.clone()));
     }
-    // (`VICTORY_RESIDENCY=1`: less on its way with 32 GiB of RAM or less,
-    // none while commit is short.)
-    if !crate::residency::allow_staging_growth(false)
-        || busy()
-        || copy.flags() & 0x7 != 0
-        || copy.state.load(Relaxed) != 0
-        || copy.grown.load(Relaxed)
-        || copy.tiled.is_some()
-        || copy.holds.lock().unwrap_or_else(|e| e.into_inner()).is_some()
-        || !crate::pool::fresh(&copy.texture)
-        || super::host_wrote(resource as usize)
-        || crate::resource::alias_of(resource).is_some()
-    {
+    // The bytes of title memory the upload would read, and the rules the
+    // copy queue's scheduler asks of a texture it may take ahead of the lists
+    // (`crate::host::prefetch`): a copy is only made on a first upload of a
+    // fresh host copy nothing has used, which nothing on the card can read.
+    // (The bytes are the layout's, as the staging buffer sizes itself: what it
+    // reads may differ a little where the view starts at another level, and
+    // the bound is a budget, not a promise. With the pipeline off, the rules
+    // are the ones it had and no layout is worked out here.)
+    let bytes = if pipeline { super::title_span(resource, first).map_or(0, |(_, bytes)| bytes) } else { 1 };
+    let candidate = prefetch::Candidate {
+        // (`VICTORY_RESIDENCY=1`: less on its way with 32 GiB of RAM or less,
+        // none while commit is short.)
+        staging_allowed: crate::residency::allow_staging_growth(false),
+        queue_room: !busy(),
+        flags_clear: copy.flags() & 0x7 == 0,
+        common_state: copy.state.load(Relaxed) == 0,
+        not_grown: !copy.grown.load(Relaxed),
+        not_tiled: copy.tiled.is_none(),
+        nothing_held: copy.holds.lock().unwrap_or_else(|e| e.into_inner()).is_none(),
+        fresh: crate::pool::fresh(&copy.texture),
+        host_wrote: super::host_wrote(resource as usize),
+        alias: crate::resource::alias_of(resource).is_some(),
+        bytes,
+    };
+    if !prefetch::eligible(&candidate) {
+        return turned_down();
+    }
+    // The pipeline's budget a frame, and what is on its way: past either, the
+    // candidate goes into the pass's list as before. (A refusal here spends
+    // nothing, and a job whose staging buffer cannot be made spends what it
+    // was given: a little, and only that frame's.)
+    if pipeline && prefetch::admit(bytes, BYTES.load(Relaxed), on_their_way()) != prefetch::Verdict::Prefetch {
         return turned_down();
     }
     if copy.ahead.compare_exchange(NONE, PENDING, Relaxed, Relaxed).is_err() {
@@ -181,6 +224,29 @@ pub(crate) fn wait_room(until: std::time::Instant) -> bool {
     true
 }
 
+/// The uploads on their way: by host copy (`ON_THEIR_WAY`) and in all (the
+/// scheduler's in-flight bound counts these).
+fn on_their_way() -> u64 {
+    ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner()).len() as u64
+}
+
+/// The batches whose copies were sent on the copy queue and not waited for by
+/// a submission yet: each with the value its worker signals on its fence
+/// behind them. A batch is pushed before its worker waits for its copies, so
+/// a submission may wait for its value while they run ([`land_on`]).
+static BATCHES: Mutex<Vec<(ID3D12Fence, u64)>> = Mutex::new(Vec::new());
+
+/// A batch was sent on the copy queue, which was given the signal `value` on
+/// `fence` behind it: a submission may now wait for it.
+fn publish(fence: ID3D12Fence, value: u64) {
+    BATCHES.lock().unwrap_or_else(|e| e.into_inner()).push((fence, value));
+}
+
+/// The batches not waited for by a submission yet.
+fn take_batches() -> Vec<(ID3D12Fence, u64)> {
+    std::mem::take(&mut *BATCHES.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
 /// How long the submissions of a frame wait in all for uploads on their way,
 /// in microseconds (`VICTORY_TEXTURES_LAND_US`, 6,000; 0: not at all): [`land`].
 /// Only blocks while copy-queue uploads are actively in flight; 2 ms timed out
@@ -200,15 +266,15 @@ fn land_left(most: u64, frame: u64, of: u64, spent: u64) -> u64 {
     if frame == of { most.saturating_sub(spent) } else { most }
 }
 
-/// Called before a submission is handed to the card: the uploads on their
-/// way land first, for as long as the frame's share lasts ([`land_us`]), so
-/// the slots that wait for them show their texture when the submission's
-/// draws read them. An upload takes 0.3 ms from its asking in the mean, and
-/// the passes ask for them while the lists are recorded, so most are there
-/// by now; those still on their way are the slots that show the stand-in for
-/// a frame. (401,523 of the 415,000 slots shown after their upload in
-/// play-20261128-164643-fast-softpages showed it meanwhile, 0.48 frames in
-/// the mean.)
+/// Called before a submission is handed to the card with `VICTORY_COPY_PREFETCH`
+/// off ([`land_on`] otherwise): the uploads on their way land first, for as long
+/// as the frame's share lasts ([`land_us`]), so the slots that wait for them show
+/// their texture when the submission's draws read them. An upload takes 0.3 ms
+/// from its asking in the mean, and the passes ask for them while the lists are
+/// recorded, so most are there by now; those still on their way are the slots
+/// that show the stand-in for a frame. (401,523 of the 415,000 slots shown after
+/// their upload in play-20261128-164643-fast-softpages showed it meanwhile, 0.48
+/// frames in the mean.)
 pub(crate) fn land() {
     let most = land_us();
     if most == 0 || *OUT.0.lock().unwrap_or_else(|e| e.into_inner()) == 0 {
@@ -232,6 +298,68 @@ pub(crate) fn land() {
     LANDED_FOR[0].fetch_add(1, Relaxed);
     LANDED_FOR[1].fetch_add(took, Relaxed);
     LANDED_FOR[2].fetch_add(u64::from(there), Relaxed);
+}
+
+/// The longest the submitting thread waits on the CPU for the copies on their
+/// way before the rest are ordered on the GPU (`VICTORY_COPY_PREFETCH`):
+/// those nearly there flip their slots before the lists, as they did
+/// ([`land`]); the rest cost nothing here.
+const CPU_GRACE: std::time::Duration = std::time::Duration::from_millis(1);
+
+/// [`land`] with `VICTORY_COPY_PREFETCH` on: the copies still running when
+/// submission `queue`'s lists are to be sent are not waited for on the
+/// title's thread. A moment on the CPU lets the copies nearly there flip
+/// their slots before the lists, as before; the batches sent on the copy
+/// queue and not landed by then are waited for on the GPU: `queue` waits, for
+/// each of them, on the value its worker signals on the copy fence behind its
+/// copies, before the lists it executes next. A batch that is still being
+/// prepared costs no wait (its own submission will order it); its textures
+/// are not read meanwhile, since a slot shows one only after its copy has run
+/// ([`finish`]), and a batch whose copies landed costs nothing either.
+pub(crate) fn land_on(queue: &ID3D12CommandQueue) {
+    if !prefetch::on() {
+        // (The lists are sent after `land` waited: the batches are not waited
+        // for on a queue at all.)
+        let _ = take_batches();
+        return land();
+    }
+    let began = std::time::Instant::now();
+    {
+        let _grace = crate::timeline::span("a submission waits for textures on their way");
+        let _ = wait_idle(began + CPU_GRACE);
+    }
+    order(queue, take_batches());
+}
+
+/// Puts the waits for `batches` on `queue`, before the lists sent behind
+/// them: for each batch not yet on the copy queue's fence, a GPU-side
+/// `ID3D12CommandQueue::Wait`; the ones reached meanwhile cost nothing.
+fn order(queue: &ID3D12CommandQueue, batches: Vec<(ID3D12Fence, u64)>) {
+    let (mut waited, mut ready, mut cpu) = (0u64, 0u64, 0u64);
+    for (fence, value) in batches {
+        let plan = prefetch::FencePlan::new(None, value);
+        // SAFETY: a plain query of a fence of ours.
+        if !plan.graphics_wait(unsafe { fence.GetCompletedValue() }) {
+            ready += 1;
+            continue;
+        }
+        // SAFETY: the copy queue was given the signal `value` on `fence`
+        // behind the batch's copies (it is published after `Signal`), and
+        // `queue` is one of the host's.
+        if unsafe { queue.Wait(&fence, value) }.is_err() {
+            // (The queue cannot be made to wait: wait here, so the lists
+            // still find the copies done.)
+            cpu += 1;
+            tracing::warn!("a host queue could not wait for the copies on their way: waited on the CPU");
+            // SAFETY: as above; a null event waits until the value is reached.
+            let _ = unsafe { fence.SetEventOnCompletion(value, windows::Win32::Foundation::HANDLE::default()) };
+        } else {
+            waited += 1;
+        }
+    }
+    STATS[6].fetch_add(waited, Relaxed);
+    STATS[7].fetch_add(ready, Relaxed);
+    STATS[8].fetch_add(cpu, Relaxed);
 }
 
 /// Waits until every job sent has run and called what waited for it, or
@@ -423,6 +551,13 @@ impl Worker {
         }
     }
 
+    /// Executes `jobs`' copies on the copy queue, signals `value` behind them,
+    /// and waits for this worker's own batch to run. The batch is published
+    /// ([`publish`]) between the signal and that wait, so [`land_on`] can put
+    /// the lists that first read its textures behind `value` without the
+    /// title's thread waiting here. A batch that failed after its signal
+    /// reached the queue is still published: the wait is reached all the
+    /// same, and the batch's slots are reset by [`abort_jobs`].
     fn copy(&mut self, jobs: &[Arc<Job>], value: u64) -> windows::core::Result<()> {
         let list = self.record_batch(jobs).or_else(|error| {
             // Nothing was submitted yet; a list that failed Close cannot be reset.
@@ -435,14 +570,21 @@ impl Worker {
         })?;
         // SAFETY: the jobs hold the copy resources until this worker confirms
         // its fence.
-        unsafe {
+        let signalled = unsafe {
             self.queue.ExecuteCommandLists(&[Some(list)]);
-            self.queue.Signal(&self.fence, value)?;
-            // (Without an event: this waits.)
-            self.fence.SetEventOnCompletion(value, windows::Win32::Foundation::HANDLE::default())?;
-            verify_copy_fence(value, self.fence.GetCompletedValue())?;
+            self.queue.Signal(&self.fence, value)
+        };
+        // (Published only with the signal on the queue: a submission waiting
+        // for a value that no queue was given would wait for good.)
+        if signalled.is_ok() {
+            publish(self.fence.clone(), value);
         }
-        Ok(())
+        signalled?;
+        // SAFETY: as above.
+        unsafe {
+            self.fence.SetEventOnCompletion(value, windows::Win32::Foundation::HANDLE::default())?;
+            verify_copy_fence(value, self.fence.GetCompletedValue())
+        }
     }
 }
 
@@ -462,6 +604,7 @@ fn verify_copy_fence(expected: u64, completed: u64) -> windows::core::Result<()>
 /// Drops failed or unstaged background upload jobs without publishing
 /// unuploaded/recycled staging memory, and re-queues their slots.
 fn abort_jobs(jobs: Vec<Arc<Job>>) {
+    let count = jobs.len() as u64;
     for job in &jobs {
         job.copy.ahead.store(NONE, Relaxed);
         BYTES.fetch_sub(job.staging.read as u64, Relaxed);
@@ -472,7 +615,6 @@ fn abort_jobs(jobs: Vec<Arc<Job>>) {
         way.retain(|(serial, _)| !jobs.iter().any(|job| job.copy.serial == *serial));
         LANDED.notify_all();
     }
-    let count = jobs.len() as u64;
     for job in jobs {
         let _ = job.then.lock().unwrap_or_else(|e| e.into_inner()).take();
     }
@@ -529,13 +671,29 @@ fn finish(jobs: Vec<Arc<Job>>) {
         let all = STATS[2].fetch_add(us, Relaxed) + us;
         let most = STATS[3].fetch_max(us, Relaxed).max(us);
         if n == 1 || n.is_multiple_of(5000) {
+            let p = prefetch::take_stats();
             tracing::info!(
-                "textures uploaded ahead of the lists (VICTORY_UPLOAD_AHEAD=1), since the start: {n}, {} MB, {:.1} ms from the asking until they were there, the longest {:.0}; {} turned down, {} waited for by lists",
+                "textures uploaded ahead of the lists (VICTORY_UPLOAD_AHEAD=1), since the start: {n}, {} MB, {:.1} ms from the asking until \
+                 they were there, the longest {:.0}; {} turned down, {} waited for by lists; the copy-queue prefetch pipeline \
+                 (VICTORY_COPY_PREFETCH): {} taken ({} MB), {} kept for the lists ({} a frame's bytes, {} a frame's textures, {} over the \
+                 bytes on their way, {} over the resources on their way, {} with no copy queue); since the last report: {} batches ordered on the queue before the \
+                 lists, {} already there, {} waited on the CPU",
                 bytes >> 20,
                 all as f64 / n as f64 / 1e3,
                 most as f64 / 1e3,
                 STATS[4].load(Relaxed),
-                STATS[5].load(Relaxed)
+                STATS[5].load(Relaxed),
+                p[0],
+                p[1] >> 20,
+                p[2] + p[3] + p[4] + p[5] + p[6],
+                p[2],
+                p[3],
+                p[4],
+                p[5],
+                p[6],
+                STATS[6].swap(0, Relaxed),
+                STATS[7].swap(0, Relaxed),
+                STATS[8].swap(0, Relaxed),
             );
         }
         let then = job.then.lock().unwrap_or_else(|e| e.into_inner()).take();
