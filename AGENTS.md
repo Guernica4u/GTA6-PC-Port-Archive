@@ -40,6 +40,20 @@ the process we lost the most time to in practice; follow them literally.
    launch the title silently, never trust a script's internal launches, and
    never give a single blanket statement for a batch of launches. If the user
    doesn't know a launch was coming, that is a rule violation.
+6. **Don't give up right away — debug extensively first.** When something does
+   not work (a switch never engages, a value is wrong, a gate is invalid, an
+   API refuses, a build breaks), do **not** abandon it, close it, or label it
+   "inconclusive" right away. First instrument the exact failure: log the raw
+   input/output, the stage, the error code and the value the code actually
+   saw; read the whole code path end to end; compare against a known-good
+   process; bisect what changed; then check docs and Google. The biggest time
+   sink here was exactly this: P3-3's feature "never engaged" looked like an OS
+   refusal for hours, and was ultimately a one-character bug in our own code
+   (`GetEnvironmentVariableW` returns the length **excluding** the NUL; we
+   stored `n - 1`, so every switch value read as empty and `VICTORY_LOCK_HOT=0`
+   was treated as ON). It was only found by adding value/stage diagnostics and
+   reading the Win32 docs. Exhaust debugging first, then docs/web research,
+   then decide. A cheap debug line beats hours of speculation.
 
 ## 1. Performance / A/B testing gate
 
