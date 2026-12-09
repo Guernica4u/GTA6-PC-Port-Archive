@@ -1,14 +1,13 @@
-# Steady gate route: at the spawn (no teleport -> no falling), idle, then the
-# DEFAULT bench's second direction at human walking speed.
+# Steady gate route: stand still, then teleport, then walk the default bench's
+# second direction.
 #
-# Teleporting from the spawn state drops the ped from ground z and it falls a
-# different way each run, so this route does NOT teleport: the player stays where
-# the save spawned it (already standing on solid ground). The default bench's
-# second leg (cruise_back: heading_offset 180 from the current heading, z_offset
-# 0 following the street) is then walked at 1.5 m/s for 40 s. Real stick-free
-# glide keeps the character moving, so the title's idle/demo camera does not take
-# over. No camera look, no return leg, no vehicles, no falls, no collision
-# changes, no damage. One measured pass, no warm-up lap.
+# The teleport used to happen while the free_player nudge was still moving the
+# ped, which dropped him and changed the heading every run. Now: free_player ->
+# wait 3 s (movement has stopped) -> teleport (ground z = 3.3) -> wait 2 s (the
+# engine settles the ped) -> idle 8 s -> glide the default bench's second
+# direction (heading_offset 180, z_offset 0, ground, 1.5 m/s, 40 s). No camera
+# look, no return leg, no vehicles, no falls, no collision changes, no damage.
+# One measured pass, no warm-up lap.
 auto_enter_world = true
 world_settle_s = 6.0
 hour = 12
@@ -31,6 +30,24 @@ weather = 0
 type = "free_player"
 exit_vehicle = true
 free_move_s = 1.0
+
+# Let the nudge finish so the ped is standing still before the teleport.
+[[step]]
+type = "wait"
+seconds = 3.0
+
+[[step]]
+type = "teleport"
+name = "steady_start"
+x = -661.28
+y = 477.1
+z = 3.3
+heading = 0.0
+
+# Give the engine a moment to settle the ped on the ground.
+[[step]]
+type = "wait"
+seconds = 2.0
 
 [[step]]
 type = "measure"
