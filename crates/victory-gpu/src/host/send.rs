@@ -26,12 +26,27 @@ pub(super) const fn own() -> bool {
     true
 }
 
-/// Runs up to this many bytes go as pairs.
+/// Runs up to this many bytes go as pairs when a copy has at least
+/// [`SCATTER_MIN_RUNS`] of them.
 const SHORT: usize = 256;
+
+/// Minimum number of short word-aligned runs in one copy before routing them
+/// through the compute `SCATTER` pass instead of plain `CopyBufferRegion`.
+/// Below this threshold, copying the handful of tiny ranges directly avoids a
+/// `COPY_DEST -> UAV -> SCATTER -> NON_PIXEL_SHADER_RESOURCE` barrier and
+/// compute pipeline switch on the graphics queue (for windows with no piece
+/// hashes, `COPY_DEST` decays cleanly to `COMMON` with zero barriers).
+const SCATTER_MIN_RUNS: usize = 32;
 
 /// Whether a run of `len` bytes at offset `at` of a copy goes as pairs.
 fn short(at: usize, len: usize) -> bool {
     len <= SHORT && at.is_multiple_of(4) && len.is_multiple_of(4)
+}
+
+/// Whether `ranges` of one copy contain enough short word-aligned runs to
+/// justify switching to the compute `SCATTER` pass.
+fn should_scatter(ranges: &[(usize, usize)]) -> bool {
+    ranges.iter().filter(|&&(a, b)| short(a, b - a)).count() >= SCATTER_MIN_RUNS
 }
 
 /// Whether a run of `len` bytes at offset `at` of a copy in the card's memory
@@ -200,24 +215,32 @@ const RUNS_AT_A_TIME: usize = 4096;
 /// Takes what `dirty` sends up out of the CPU sides.
 pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)]) -> Option<Own> {
     let began = std::time::Instant::now();
-    pass(host)?;
-    // Runs of whole words of the copy: only those are pairs. (A byte beside
+    // Runs of whole words of the copy: only those are pairs, and only when a
+    // copy has enough of them to beat plain `CopyBufferRegion`. (A byte beside
     // them in a word may be the card's.)
-    let short = |&(a, b): &(usize, usize)| short(a, b - a);
+    let is_short = |&(a, b): &(usize, usize)| short(a, b - a);
     let mut at = 0u64;
     let mut copies = Vec::with_capacity(dirty.len());
     for (_, ranges) in dirty {
+        let use_pairs = should_scatter(ranges);
         let mut runs = Vec::new();
-        for &(a, b) in ranges.iter().filter(|r| !short(r)) {
+        for &(a, b) in ranges.iter().filter(|r| !use_pairs || !is_short(r)) {
             runs.push((a, at, b - a));
             at += ((b - a) as u64).next_multiple_of(16);
         }
-        let words: usize = ranges.iter().filter(|r| short(r)).map(|r| (r.1 - r.0) / 4).sum();
+        let words: usize = if use_pairs {
+            ranges.iter().filter(|r| is_short(r)).map(|r| (r.1 - r.0) / 4).sum()
+        } else {
+            0
+        };
         copies.push(Copy { runs, pairs: (at, words as u32) });
         at += (words as u64 * 8).next_multiple_of(16);
     }
     if at == 0 {
         return None;
+    }
+    if copies.iter().any(|c| c.pairs.1 > 0) {
+        pass(host)?;
     }
     let memory = memory(host, at)?;
     let mut moves: Vec<(usize, usize, usize)> = Vec::new();
@@ -225,20 +248,22 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
     for ((shadow, ranges), copy) in dirty.iter().zip(&copies) {
         let from = shadow.card_data() as usize;
         moves.extend(copy.runs.iter().map(|&(a, to, n)| (from + a, memory.data + to as usize, n)));
-        // (80,000 runs of some words a frame: in pieces of work.)
-        let mut to = memory.data + copy.pairs.0 as usize;
-        for ranges in ranges.chunks(RUNS_AT_A_TIME) {
-            let words: usize = ranges.iter().filter(|r| short(r)).map(|r| (r.1 - r.0) / 4).sum();
-            if words > 0 {
-                work.push((from, ranges, to));
-                to += words * 8;
+        if copy.pairs.1 > 0 {
+            // (80,000 runs of some words a frame: in pieces of work.)
+            let mut to = memory.data + copy.pairs.0 as usize;
+            for ranges in ranges.chunks(RUNS_AT_A_TIME) {
+                let words: usize = ranges.iter().filter(|r| is_short(r)).map(|r| (r.1 - r.0) / 4).sum();
+                if words > 0 {
+                    work.push((from, ranges, to));
+                    to += words * 8;
+                }
             }
         }
     }
     let one = |i: usize| {
         let (from, ranges, to) = work[i];
         let mut to = to as *mut [u32; 2];
-        for &(a, b) in ranges.iter().filter(|r| short(r)) {
+        for &(a, b) in ranges.iter().filter(|r| is_short(r)) {
             for offset in (a..b).step_by(4) {
                 // SAFETY: inside the copy's mapping (its CPU side, which
                 // the thread that asked, and waits, alone writes in these
@@ -357,5 +382,23 @@ impl Own {
     /// The memory, to be kept until the submission has run.
     pub(super) fn memory(self) -> Memory {
         self.memory
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scatter_waits_for_enough_short_runs() {
+        let few: Vec<(usize, usize)> = (0..SCATTER_MIN_RUNS - 1).map(|i| (i * 16, i * 16 + 4)).collect();
+        assert!(!should_scatter(&few));
+        let many: Vec<(usize, usize)> = (0..SCATTER_MIN_RUNS).map(|i| (i * 16, i * 16 + 4)).collect();
+        assert!(should_scatter(&many));
+        // Long runs do not count toward the scatter threshold.
+        let mixed: Vec<(usize, usize)> = (0..SCATTER_MIN_RUNS)
+            .map(|i| if i == 0 { (0, SHORT + 4) } else { (i * 512, i * 512 + 4) })
+            .collect();
+        assert!(!should_scatter(&mixed));
     }
 }

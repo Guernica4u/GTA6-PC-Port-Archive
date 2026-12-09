@@ -721,14 +721,62 @@ fn card_room_for(size: u64) -> Option<(ID3D12Resource, bool)> {
 /// card later windows stay where they are. The CPU's side stays in the PC's
 /// memory, so the memory shared with the card does not shrink by this
 /// alone; what moves is what shaders read.
+/// Caps the automatic fallback from `VICTORY_WINDOWS_BAR_MB` to two-sided
+/// card-backed windows (`VICTORY_CARD_WINDOWS_MB`) when GPU upload heaps
+/// (ReBAR / Windows 11 24H2+) are unavailable, so dedicated VRAM retains
+/// headroom for textures below the residency sweep line.
+fn capped_card_window_fallback(mapped_most_bytes: u64, vram_mb: u64) -> u64 {
+    if mapped_most_bytes == 0 {
+        return 0;
+    }
+    if vram_mb == 0 {
+        return mapped_most_bytes.min(1024 << 20);
+    }
+    if vram_mb <= 8 * 1024 {
+        0
+    } else if vram_mb <= 12 * 1024 {
+        mapped_most_bytes.min(512 << 20)
+    } else if vram_mb <= 16 * 1024 {
+        mapped_most_bytes.min(1024 << 20)
+    } else {
+        mapped_most_bytes
+    }
+}
+
+fn window_card_most_for(
+    explicit_mb: Option<u64>,
+    small_card_bytes: u64,
+    mapped_card_memory: Option<bool>,
+    mapped_most_bytes: u64,
+    vram_mb: u64,
+) -> u64 {
+    if let Some(mb) = explicit_mb {
+        return mb << 20;
+    }
+    if small_card_bytes > 0 {
+        return small_card_bytes;
+    }
+    if mapped_card_memory == Some(false) {
+        return capped_card_window_fallback(mapped_most_bytes, vram_mb);
+    }
+    0
+}
+
 fn window_card_most() -> u64 {
-    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *MOST.get_or_init(|| {
-        if let Ok(mb) = std::env::var("VICTORY_CARD_WINDOWS_MB") {
-            return mb.trim().parse::<u64>().ok().unwrap_or(0) << 20;
-        }
-        crate::vram::small_card::window_bytes()
-    })
+    static EXPLICIT: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    let explicit_mb = *EXPLICIT.get_or_init(|| {
+        std::env::var("VICTORY_CARD_WINDOWS_MB")
+            .ok()
+            .map(|mb| mb.trim().parse::<u64>().ok().unwrap_or(0))
+    });
+    let mapped_card_memory = host().map(|h| h.mapped_card_memory());
+    window_card_most_for(
+        explicit_mb,
+        crate::vram::small_card::window_bytes(),
+        mapped_card_memory,
+        window_mapped_most(),
+        crate::host::dedicated_vram_mb(),
+    )
 }
 
 /// Bytes alive of windows' card sides ([`window_card_most`]).
@@ -944,11 +992,12 @@ fn give_exact_buffer(buffer: ID3D12Resource, data: *mut u8, alloc: u64) {
     }
 }
 
-/// Recycled small device-local UAV buffers (`<= 1 MiB`) returned by dropped
-/// card-backed title buffers so short-lived 64 KiB–1 MiB buffers do not
-/// trigger thousands of `CreateCommittedResource`/`MakeResident` stalls.
-/// Kept tiny (`16 MiB` max) and drained immediately under host memory/commit
-/// pressure or when local VRAM exceeds 80% of budget.
+/// Recycled device-local UAV buffers (`<= 8 MiB`) returned by dropped
+/// card-backed title buffers and windows so short-lived 64 KiB–4 MiB buffers
+/// do not trigger `CreateCommittedResource`/`MakeResident` stalls.
+/// Kept bounded (`64 MiB` max, `32 MiB` on limited host RAM) and drained
+/// immediately under host memory/commit pressure or when local VRAM exceeds
+/// the window share of budget.
 struct UavSpare {
     kept: Vec<(ID3D12Resource, u64)>,
     bytes: u64,
@@ -958,8 +1007,13 @@ struct UavSpare {
 unsafe impl Send for UavSpare {}
 
 static CARD_UAV_SPARE: Mutex<UavSpare> = Mutex::new(UavSpare { kept: Vec::new(), bytes: 0 });
-const CARD_UAV_SPARE_MAX_ONE: u64 = 1 << 20;
-const CARD_UAV_SPARE_MOST: u64 = 16 << 20;
+const CARD_UAV_SPARE_MAX_ONE: u64 = 8 << 20;
+const CARD_UAV_SPARE_MOST: u64 = 64 << 20;
+const CARD_UAV_SPARE_MOST_LIMITED: u64 = 32 << 20;
+
+fn card_uav_spare_most() -> u64 {
+    if crate::residency::limited_host_ram() { CARD_UAV_SPARE_MOST_LIMITED } else { CARD_UAV_SPARE_MOST }
+}
 
 fn take_card_uav_buffer(size: u64) -> Option<ID3D12Resource> {
     if size == 0 || size > CARD_UAV_SPARE_MAX_ONE {
@@ -981,12 +1035,12 @@ fn give_card_uav_buffer(buffer: ID3D12Resource, size: u64) {
         return;
     }
     if let Some([budget, used, ..]) = host().and_then(|h| h.video_memory())
-        && used > budget / 10 * 8
+        && used > budget / 100 * window_mapped_share()
     {
         return;
     }
     let mut spare = CARD_UAV_SPARE.lock().unwrap_or_else(|e| e.into_inner());
-    if spare.bytes + size <= CARD_UAV_SPARE_MOST {
+    if spare.bytes + size <= card_uav_spare_most() {
         spare.bytes += size;
         spare.kept.push((buffer, size));
     }
@@ -1060,7 +1114,7 @@ fn windows_own() -> bool {
 /// [`window_card_for`] in the card's own memory.
 fn window_room_for(size: u64) -> Option<(ID3D12Resource, bool)> {
     let most = window_card_most();
-    if most == 0 || !cards() {
+    if most == 0 || !cards() || crate::frame::current() <= 60 {
         return None;
     }
     let host = host()?;
@@ -1076,8 +1130,9 @@ fn window_room_for(size: u64) -> Option<(ID3D12Resource, bool)> {
     }
     // A small card run as one gives its windows room up to the line new
     // textures stop at (they are held to a third of the budget there), rather
-    // than four fifths of it, as the preserved runs did.
-    let share = if crate::vram::small_card::on() { crate::vram::room_percent() } else { 80 };
+    // than under the residency line (`window_mapped_share`), as the preserved
+    // runs did.
+    let share = if crate::vram::small_card::on() { crate::vram::room_percent() } else { window_mapped_share() };
     if let Some([budget, used, ..]) = host.video_memory()
         && used + size > budget / 100 * share
     {
@@ -6704,8 +6759,9 @@ impl Shadow {
     fn copy(&self, from: usize, to: usize) -> usize {
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (from.max(start), to.min(end));
+        let card_window_filter = self.card.is_some() && self.window && !crate::host::upcheck::on();
         if from < to
-            && self.card.is_none()
+            && (self.card.is_none() || card_window_filter)
             && self.place.is_none()
             && !self.gpu_only
             && !self.written()
@@ -6897,7 +6953,10 @@ impl Shadow {
             }
         }
         // Only the blocks written change the copy: a range whose blocks all
-        // skipped leaves a kept snapshot current.
+        // skipped leaves a kept snapshot current and needs no card upload.
+        if self.card.is_some() {
+            self.card_changed_runs(written.iter().copied());
+        }
         self.mark_changed(written.into_iter());
         Some(to - from)
     }
@@ -9840,6 +9899,28 @@ mod held_tests {
     }
 
     #[test]
+    fn card_window_fallback_honors_explicit_and_caps_by_vram() {
+        const MIB: u64 = 1 << 20;
+        // Explicit VICTORY_CARD_WINDOWS_MB=0 (e.g. -Nvidia) always wins.
+        assert_eq!(super::window_card_most_for(Some(0), 0, Some(false), 1024 * MIB, 16 * 1024), 0);
+        assert_eq!(super::window_card_most_for(Some(2048), 0, Some(true), 1024 * MIB, 16 * 1024), 2048 * MIB);
+        // Small-card policy wins when VICTORY_CARD_WINDOWS_MB is unset.
+        assert_eq!(super::window_card_most_for(None, 1024 * MIB, Some(false), 0, 8 * 1024), 1024 * MIB);
+        // When ReBAR GPU upload heaps are available, windows stay on the ReBAR path.
+        assert_eq!(super::window_card_most_for(None, 0, Some(true), 1024 * MIB, 16 * 1024), 0);
+        // Before host init, fallback stays dormant (does not disable later fallback).
+        assert_eq!(super::window_card_most_for(None, 0, None, 1024 * MIB, 16 * 1024), 0);
+        // Without ReBAR (e.g. Windows 10), falls back to VRAM-capped BAR budget.
+        assert_eq!(super::window_card_most_for(None, 0, Some(false), 1024 * MIB, 8 * 1024), 0);
+        assert_eq!(super::window_card_most_for(None, 0, Some(false), 1024 * MIB, 12 * 1024), 512 * MIB);
+        assert_eq!(super::window_card_most_for(None, 0, Some(false), 256 * MIB, 12 * 1024), 256 * MIB);
+        assert_eq!(super::window_card_most_for(None, 0, Some(false), 1024 * MIB, 16 * 1024), 1024 * MIB);
+        assert_eq!(super::window_card_most_for(None, 0, Some(false), 3072 * MIB, 16 * 1024), 1024 * MIB);
+        assert_eq!(super::window_card_most_for(None, 0, Some(false), 2048 * MIB, 24 * 1024), 2048 * MIB);
+        assert_eq!(super::window_card_most_for(None, 0, Some(false), 0, 16 * 1024), 0);
+    }
+
+    #[test]
     fn nvidia_mode_raises_12gb_card_buffer_cap_only_under_nvidia_mode() {
         const GIB: u64 = 1 << 30;
         assert_eq!(super::default_card_limits_mb_for(Some(11 * GIB), false), (16, 512));
@@ -10174,6 +10255,38 @@ mod copy_filter_tests {
         let kept = shadow.kept.lock().unwrap_or_else(|e| e.into_inner());
         assert!(!kept.0[0], "the piece holding the written block is not current");
         assert!(kept.0[1], "the piece whose blocks all skipped is still current");
+    }
+
+    #[test]
+    fn a_filtered_copy_marks_only_written_blocks_dirty_for_card_windows() {
+        let len = 4 * BLOCK;
+        let mut title = vec![0x11u8; len];
+        let mut data = vec![0u8; len];
+        let start = title.as_ptr() as u64;
+        let shadow = Shadow::unbacked(start, data.as_mut_ptr(), len as u64, true);
+        let (from, to) = (start as usize, start as usize + len);
+        let card = shadow.card.as_ref().expect("unbacked with card");
+
+        // First filtered pass writes every block and marks the full span dirty for upload.
+        shadow.copy_filtered(from, to, false).unwrap();
+        assert_eq!(data, title);
+        assert!(card.touched.swap(false, Ordering::AcqRel));
+        assert_eq!(super::joined(std::mem::take(&mut *card.dirty.lock().unwrap())), vec![(0, len)]);
+
+        // Unchanged second pass skips every block and queues nothing for card upload.
+        shadow.copy_filtered(from, to, false).unwrap();
+        assert!(!card.touched.load(Ordering::Acquire));
+        assert!(card.dirty.lock().unwrap().is_empty());
+
+        // Changing a single 256-byte block dirties only that block on the card side.
+        title[2 * BLOCK..3 * BLOCK].fill(0x55);
+        shadow.copy_filtered(from, to, false).unwrap();
+        assert_eq!(data, title);
+        assert!(card.touched.swap(false, Ordering::AcqRel));
+        assert_eq!(
+            super::joined(std::mem::take(&mut *card.dirty.lock().unwrap())),
+            vec![(2 * BLOCK, 3 * BLOCK)]
+        );
     }
 
     #[test]

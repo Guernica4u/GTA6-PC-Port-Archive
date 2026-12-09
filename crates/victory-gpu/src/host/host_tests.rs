@@ -931,6 +931,7 @@ mod rebar {
         assert!(off.contains("not mapped by the CPU"), "{off}");
         assert!(off.contains("Resizable BAR"), "{off}");
         assert!(off.contains("VICTORY_WINDOWS_BAR_MB"), "{off}");
+        assert!(off.contains("VICTORY_CARD_WINDOWS_MB"), "{off}");
         assert!(off.contains("VICTORY_SEND_BAR=1"), "{off}");
 
         // `VICTORY_REBAR_WARN=0`: no line either way.
