@@ -1,0 +1,66 @@
+# Steady gate route: one fixed street spot, stationary idle + a human-walking
+# pass, no noclip flying, no streaming-heavy traversal.
+#
+# Purpose: gates for features that are NOT about streaming/geometry throughput
+# (stand-ins, frame pipelining, page locking, cache behaviour). The street route
+# flies at 20 m/s and draw counts at the same spot can swing 1.3k-10k+ between
+# runs, which swamps a few-percent effect; here the spot, camera and motion are
+# almost constant, so A-vs-B differences are meaningful.
+#
+# One measured pass only: no warm-up lap, no repeated directions.
+auto_enter_world = true
+world_settle_s = 6.0
+hour = 12
+minute = 0
+weather = 0
+
+[[step]]
+type = "wait_world"
+press_a = true
+timeout_s = 240.0
+settle_s = 8.0
+
+[[step]]
+type = "env"
+hour = 12
+minute = 0
+weather = 0
+
+[[step]]
+type = "teleport"
+name = "steady_start"
+x = -661.28
+y = 477.10
+z = 3.30
+heading = 145.1
+
+# The title's camera can start pitched at the floor after a teleport; a short
+# right-stick look-up puts it near the horizon.
+[[step]]
+type = "hold"
+name = "camera_level"
+seconds = 0.25
+ry = 1.0
+
+# Stationary: the stand-ins/updates run on a fixed view.
+[[step]]
+type = "measure"
+name = "steady_idle"
+settle_s = 2.0
+seconds = 8.0
+
+# Human walking speed (1.5 m/s) for 4 s = 6 m forward on the pavement, no noclip
+# altitude and no vehicle: the streamed working set barely changes.
+[[step]]
+type = "glide"
+name = "steady_walk"
+x = -661.28
+y = 477.10
+z = 3.30
+to_x = -667.28
+to_y = 477.10
+to_z = 3.30
+z_offset = 0.0
+speed = 1.5
+settle_s = 0.0
+measure = true

@@ -328,6 +328,19 @@ scripts\batch.ps1 -Exe ...\game_scarlett_master.exe `
 `-Baseline` / `-Candidate` default to `target\<Build>\victory.exe`, so switch
 sets alone can be measured on one build.
 
+### Steady route (walking-speed, deterministic gates)
+
+The street route flies through streaming content; the same spot can see 1.3k to
+10k+ draws between runs, which swamps a few-percent effect. For gates of
+features that are **not** about streaming throughput (stand-in quality, frame
+pipelining, page locking, cache behaviour) use the checked-in steady route
+`scripts\bench\steady_route.toml`: one fixed street spot, 8 s stationary plus
+a 4 s human-walking (1.5 m/s) pass, no noclip flying and no repeated directions.
+It is one measured pass, no warm-up lap. With `-Config` pointing at it,
+`scripts\batch.ps1 -Quick -Config scripts\bench\steady_route.toml` gives a
+short, low-variance A-vs-B pair; the street route stays for streaming/perf
+realism.
+
 ### Quick gate (one run per arm)
 
 Before spending a full composition, a change goes through the repository's

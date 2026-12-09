@@ -107,8 +107,9 @@ the process we lost the most time to in practice; follow them literally.
    directory is fine and preferred; creating warm runs is not.
 
 The quick-gate helpers live under `runs/ab/` (gitignored):
-`runs\ab\auto-wrapper.ps1` (hide marker + scorer) and the checked-in full
-street route `scripts\bench\street_route.toml`. `scripts\bench.ps1` must be run through the wrapper
+`runs\ab\auto-wrapper.ps1` (hide marker + scorer) the checked-in full street route
+`scripts\bench\street_route.toml` (streaming/perf realism) and the walking-speed
+`scripts\bench\steady_route.toml` (low-variance gates for non-streaming features). `scripts\bench.ps1` must be run through the wrapper
 (or with `VICTORY_LOG_FILE` under `runs/`) or its log write is denied.
 
 ## 2. Change / PR rules
