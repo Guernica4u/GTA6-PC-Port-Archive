@@ -1386,6 +1386,27 @@ pub(crate) fn note_used(key: &str) {
     }
 }
 
+/// The title pipelines earlier runs drew with (the early list), as the first
+/// 16 bytes of their keys — what a `known-pipelines.bin` row keeps first, and
+/// what the run's preload chooses from ([`super::preload`]).
+pub(super) fn early_prefixes() -> HashSet<[u8; 16]> {
+    used().as_ref().map_or_else(HashSet::new, |keys| {
+        keys.iter().filter_map(|key| super::known::hex_to_16(key)).collect()
+    })
+}
+
+/// The pipelines known to take long to make (`slow-pipelines.txt`), by the
+/// same 16-byte key prefix, in milliseconds: how the preload ranks them (the
+/// longest first, those being the first-use hitches).
+pub(super) fn slow_prefixes() -> std::collections::HashMap<[u8; 16], u64> {
+    slow_ones().as_ref().map_or_else(std::collections::HashMap::new, |slows| {
+        slows
+            .iter()
+            .filter_map(|(key, ms)| Some((super::known::hex_to_16(key)?, *ms)))
+            .collect()
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

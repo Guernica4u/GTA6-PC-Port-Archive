@@ -243,6 +243,39 @@ pub fn count(dir: &Path) -> usize {
     n
 }
 
+/// Calls `f` with each whole row of `known-pipelines.bin` as it is read (the
+/// book is only ever appended to, so a row torn by a writer is the last one),
+/// with its number, until `f` says to stop or a row is torn or not a whole
+/// one.
+///
+/// [`walk_pipelines`] reads the whole book first: this one is for a reader
+/// that wants a few rows out of a book of tens of thousands
+/// ([`wanted_pipelines`]).
+fn walk_pipelines_as_written(dir: &Path, mut f: impl FnMut(usize, &[u8]) -> bool) {
+    // A row is some hundreds of bytes (16 key bytes, the shaders, the graphics
+    // state); a length far past that is a torn or corrupt file, and no buffer
+    // of it is made.
+    const MAX_ROW: usize = 1 << 20;
+    let Ok(file) = std::fs::File::open(dir.join(PIPELINES)) else { return };
+    let mut file = std::io::BufReader::new(file);
+    let mut n = 0;
+    let mut head = [0u8; 4];
+    while file.read_exact(&mut head).is_ok() {
+        let size = u32::from_le_bytes(head) as usize;
+        if size > MAX_ROW {
+            break;
+        }
+        let mut row = vec![0u8; size];
+        if file.read_exact(&mut row).is_err() {
+            break;
+        }
+        if !f(n, &row) {
+            break;
+        }
+        n += 1;
+    }
+}
+
 /// Metadata for one physical row in `known-pipelines.bin`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KnownEntry {
@@ -261,7 +294,10 @@ pub struct KnownEntry {
     pub group: [u8; 32],
 }
 
-fn hex_to_16(key: &str) -> Option<[u8; 16]> {
+/// The first 16 bytes of a 32-hex-digit pipeline key: what a
+/// `known-pipelines.bin` row keeps first and how the run's preload names a
+/// pipeline.
+pub(super) fn hex_to_16(key: &str) -> Option<[u8; 16]> {
     if key.len() != 32 {
         return None;
     }
@@ -650,56 +686,76 @@ pub fn others_of_this_executable() -> usize {
     count
 }
 
-/// Long-lived in-process warm session: indexes `known-shaders.bin` and
-/// `known-pipelines.bin` ONCE and keeps translated DXIL shaders + root
-/// signatures warm in RAM across all batches, eliminating per-batch process
-/// respawns, full-file rescans, and 400 ms driver cache open stalls.
-pub struct WarmWorker {
+/// The containers `known-shaders.bin` holds, by hash, made into [`Shader`]s
+/// when a book row names them: the warm's workers and the run's preload both
+/// take their shaders from here (the translation happens on the first use).
+struct ShaderContainers {
     places: HashMap<[u8; 32], (u8, u64, u32)>,
-    shader_file: std::fs::File,
-    pipelines: Vec<Vec<u8>>,
-    shaders: Mutex<HashMap<[u8; 32], Arc<Shader>>>,
-    warmed: std::sync::atomic::AtomicBool,
+    file: std::fs::File,
+    loaded: Mutex<HashMap<[u8; 32], Arc<Shader>>>,
 }
 
-impl WarmWorker {
-    pub fn open(dir: &Path) -> Option<Self> {
-        fault_log::start();
+impl ShaderContainers {
+    fn open(dir: &Path) -> Option<Self> {
         let mut places = HashMap::new();
         walk_shaders(dir, |stage, hash, at, len| {
             let _ = places.insert(hash, (stage, at, len));
         });
-        let shader_file = std::fs::File::open(dir.join(SHADERS)).ok()?;
-        let mut pipelines = Vec::new();
-        walk_pipelines(dir, |_, bytes| {
-            pipelines.push(bytes.to_vec());
-        });
+        let file = std::fs::File::open(dir.join(SHADERS)).ok()?;
         Some(Self {
             places,
-            shader_file,
-            pipelines,
-            shaders: Mutex::new(HashMap::new()),
-            warmed: std::sync::atomic::AtomicBool::new(false),
+            file,
+            loaded: Mutex::new(HashMap::new()),
         })
     }
 
-    fn load_shader(&self, stage: &'static str, hash: &[u8; 32]) -> Option<Arc<Shader>> {
+    fn load(&self, stage: &'static str, hash: &[u8; 32]) -> Option<Arc<Shader>> {
         use std::os::windows::fs::FileExt;
-        if let Some(s) = self.shaders.lock().unwrap_or_else(|e| e.into_inner()).get(hash) {
+        if let Some(s) = self.loaded.lock().unwrap_or_else(|e| e.into_inner()).get(hash) {
             return Some(s.clone());
         }
         let &(_, at, len) = self.places.get(hash)?;
         let mut bytes = vec![0; len as usize];
         let mut done = 0;
         while done < bytes.len() {
-            match self.shader_file.seek_read(&mut bytes[done..], at + done as u64) {
+            match self.file.seek_read(&mut bytes[done..], at + done as u64) {
                 Ok(0) | Err(_) => return None,
                 Ok(n) => done += n,
             }
         }
         let s = super::shader(stage, &bytes);
-        self.shaders.lock().unwrap_or_else(|e| e.into_inner()).insert(*hash, s.clone());
+        self.loaded.lock().unwrap_or_else(|e| e.into_inner()).insert(*hash, s.clone());
         Some(s)
+    }
+}
+
+/// Long-lived in-process warm session: indexes `known-shaders.bin` and
+/// `known-pipelines.bin` ONCE and keeps translated DXIL shaders + root
+/// signatures warm in RAM across all batches, eliminating per-batch process
+/// respawns, full-file rescans, and 400 ms driver cache open stalls.
+pub struct WarmWorker {
+    shaders: ShaderContainers,
+    pipelines: Vec<Vec<u8>>,
+    warmed: std::sync::atomic::AtomicBool,
+}
+
+impl WarmWorker {
+    pub fn open(dir: &Path) -> Option<Self> {
+        fault_log::start();
+        let shaders = ShaderContainers::open(dir)?;
+        let mut pipelines = Vec::new();
+        walk_pipelines(dir, |_, bytes| {
+            pipelines.push(bytes.to_vec());
+        });
+        Some(Self {
+            shaders,
+            pipelines,
+            warmed: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
+
+    fn load_shader(&self, stage: &'static str, hash: &[u8; 32]) -> Option<Arc<Shader>> {
+        self.shaders.load(stage, hash)
     }
 
     /// Compiles `which` on `threads` threads using the shared in-memory shader
@@ -817,6 +873,40 @@ fn parse(
         _ => Some(Box::new(GraphicsState::get(rest)?)),
     };
     Some((shaders, g))
+}
+
+/// The book's pipelines whose row starts with one of `wanted` (the first 16
+/// bytes of a title pipeline key), with their shaders and graphics state, read
+/// as the book is (a run may be appending to it); at most `limit`, stopping
+/// once it has them all. The shader containers come from `known-shaders.bin`:
+/// a row whose shaders are not there is left out.
+///
+/// This is what the run's preload makes ([`super::preload`]): the pipelines
+/// earlier runs drew with, by the key this run names them with, without the
+/// title having created them.
+#[allow(clippy::type_complexity)]
+pub(super) fn wanted_pipelines(
+    dir: &Path,
+    wanted: &HashSet<[u8; 16]>,
+    limit: usize,
+) -> Vec<([u8; 16], Vec<Arc<Shader>>, Option<Box<GraphicsState>>)> {
+    let want = limit.min(wanted.len());
+    if want == 0 {
+        return Vec::new();
+    }
+    let Some(shaders) = ShaderContainers::open(dir) else { return Vec::new() };
+    let mut found = Vec::new();
+    walk_pipelines_as_written(dir, |_, row| {
+        let Some(prefix) = row.first_chunk::<16>() else { return true };
+        if !wanted.contains(prefix) {
+            return true;
+        }
+        if let Some((shaders, graphics)) = parse(row, &|stage, hash| shaders.load(stage, hash)) {
+            found.push((*prefix, shaders, graphics));
+        }
+        found.len() < want
+    });
+    found
 }
 
 /// Calls `$f` with each number of a graphics state but its input elements',
@@ -1260,6 +1350,73 @@ mod tests {
                 k_bad_tag,
             ])
         );
+    }
+
+    /// The preload's reader: a book row of a wanted key comes back with its
+    /// shader containers and graphics state, rows of other keys and a torn
+    /// last row are left out, and no more than asked for are read.
+    #[test]
+    fn the_wanted_book_rows_come_back_with_their_shaders_and_state() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let vs = b"synthetic-vertex-container";
+        let ps = b"synthetic-pixel-container";
+        let vs_full = *blake3::hash(vs).as_bytes();
+        let ps_full = *blake3::hash(ps).as_bytes();
+        let mut shaders = Vec::new();
+        for (stage, hash, bytes) in [(0u8, vs_full, &vs[..]), (1u8, ps_full, &ps[..])] {
+            shaders.push(stage);
+            shaders.extend_from_slice(&hash);
+            shaders.extend((bytes.len() as u32).to_le_bytes());
+            shaders.extend_from_slice(bytes);
+        }
+        std::fs::write(dir.join(SHADERS), &shaders).unwrap();
+
+        let mut g = GraphicsState::default();
+        g.targets.NumRenderTargets = 1;
+        g.targets.RTFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+        let row = |prefix: [u8; 16]| {
+            let mut row = prefix.to_vec();
+            row.push(2); // vertex, pixel
+            row.push(0);
+            row.extend_from_slice(&vs_full);
+            row.push(1);
+            row.extend_from_slice(&ps_full);
+            row.push(1); // a graphics state
+            g.put(&mut row);
+            row
+        };
+        let wanted_prefix = [0x11u8; 16];
+        let other_prefix = [0x22u8; 16];
+        let mut book = Vec::new();
+        for prefix in [wanted_prefix, other_prefix] {
+            let row = row(prefix);
+            book.extend((row.len() as u32).to_le_bytes());
+            book.extend(row);
+        }
+        // A torn row at the end (its length cut short) is not read.
+        book.extend(16u32.to_le_bytes());
+        book.extend([0u8; 4]);
+        std::fs::write(dir.join(PIPELINES), &book).unwrap();
+
+        let wanted: HashSet<[u8; 16]> = [wanted_prefix].into_iter().collect();
+        let found = wanted_pipelines(dir, &wanted, 8);
+        assert_eq!(found.len(), 1);
+        let (prefix, shaders, graphics) = &found[0];
+        assert_eq!(*prefix, wanted_prefix);
+        assert_eq!(shaders.len(), 2);
+        assert_eq!(shaders[0].stage, "vertex");
+        assert_eq!(shaders[1].stage, "pixel");
+        assert_eq!(*blake3::hash(&shaders[0].container).as_bytes(), vs_full);
+        let graphics = graphics.as_deref().expect("a graphics row");
+        assert_eq!(graphics.describe(), g.describe());
+
+        // At most what was asked for, and nothing for a key the book lacks.
+        let both: HashSet<[u8; 16]> = [wanted_prefix, other_prefix].into_iter().collect();
+        assert_eq!(wanted_pipelines(dir, &both, 1).len(), 1);
+        assert!(wanted_pipelines(dir, &HashSet::new(), 8).is_empty());
+        let missing: HashSet<[u8; 16]> = [[0x33u8; 16]].into_iter().collect();
+        assert!(wanted_pipelines(dir, &missing, 8).is_empty());
     }
 
     #[test]

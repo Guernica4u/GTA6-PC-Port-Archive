@@ -782,7 +782,14 @@ fn hand_out(
 ) -> HRESULT {
     tracing::trace!(?shaders, "pipeline state");
     #[cfg(windows)]
-    let host = Arc::new(make::Pending::new(shaders.clone(), graphics));
+    let host = {
+        let host = Arc::new(make::Pending::new(shaders.clone(), graphics));
+        // What the run has created, so the preload (`VICTORY_PRELOAD`) skips
+        // it; and the pipeline it preloaded for this one, if it kept it: the
+        // first draw then finds it made.
+        preload::note_created(host.title_key());
+        preload::take(&host).unwrap_or(host)
+    };
     #[cfg(windows)]
     known::note(host.title_key(), &shaders, host.graphics.as_deref());
     #[cfg(windows)]
@@ -991,6 +998,8 @@ pub mod known;
 mod library;
 #[cfg(windows)]
 mod make;
+#[cfg(windows)]
+mod preload;
 #[cfg(windows)]
 pub(crate) mod samplers;
 

@@ -319,6 +319,13 @@ fn should_release_unasked(computes: bool, screen: bool, release_on: bool, backed
     release_on && backed_on_disk && !computes && !screen
 }
 
+/// Whether a pipeline no draw has asked for is kept once made ([`release_unasked_on`],
+/// negated): the preload keeps the pipelines it makes then, for the title's
+/// creation of the same pipeline to take ([`super::preload::take`]).
+pub(super) fn keeps_unasked() -> bool {
+    !release_unasked_on()
+}
+
 /// Under `QUEUE.lock()`, decides whether `p` is still unasked and, if so,
 /// resets its queue state so a future draw re-queues it from the disk library.
 /// Returns `(released, freed_slow_slot)`.
@@ -783,6 +790,40 @@ pub(crate) fn now(p: &Arc<Pending>) -> bool {
     p.used.store(true, Ordering::Release);
     p.make();
     p.made.get().is_some_and(|made| made.is_some())
+}
+
+/// What came of a pipeline the preload started and no draw has asked for:
+/// `None` while it is not made, else whether it has a host pipeline. One the
+/// workers let go after storing it in the library counts as made — that is
+/// what the preload asked for ([`should_release_unasked`]).
+pub(super) fn preload_result(p: &Pending) -> Option<bool> {
+    match p.made.get() {
+        Some(made) => Some(made.is_some()),
+        None if p.queue_state.load(Ordering::Relaxed) == NOT_QUEUED => Some(true),
+        None => None,
+    }
+}
+
+/// Whether the preload's made pipeline is resident for the title's creation
+/// of the same pipeline to take ([`super::preload::take`]).
+pub(super) fn made_and_kept(p: &Pending) -> bool {
+    p.made.get().is_some_and(|made| made.is_some())
+}
+
+/// Starts a pipeline an earlier run drew with that this run has not created,
+/// for the preload ([`super::preload`]): the early priority, below any draw's
+/// ask, on the workers that make pipelines.
+pub(super) fn preload_start(p: &Arc<Pending>) {
+    if p.made.get().is_some() {
+        return;
+    }
+    if p.shaders.is_empty() {
+        // Nothing to make (a book row with no shaders is not written, but be
+        // safe): settled, with no host pipeline.
+        let _ = p.made.set(None);
+        return;
+    }
+    start(p, EARLY);
 }
 
 /// At the title's creation of a pipeline: starts it at once if an earlier
@@ -1493,6 +1534,10 @@ static PEAK: AtomicU64 = AtomicU64::new(0);
 /// the cache saved (at most every 20 s).
 fn drained() {
     use super::library::{EARLY, LOADED, MADE};
+    // The workers are idle, so a scene's pipelines are all made: the moment
+    // the preload of the next scene's pipelines may start its one batch
+    // (`VICTORY_PRELOAD`).
+    super::preload::tick();
     if PEAK.swap(0, Ordering::Relaxed) >= 10 {
         tracing::info!(
             made = MADE.load(Ordering::Relaxed),
