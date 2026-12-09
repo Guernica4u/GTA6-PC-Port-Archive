@@ -301,11 +301,26 @@ Why a caller-provided struct instead of a returned pointer?
 
 - Windows x64 only in v1. The header has a `sizeof(void *) == 8` compile-time
   check.
+- **Fixed packing and alignment.** Every public struct in this header is
+  emitted inside `#pragma pack(push, 8)` … `#pragma pack(pop)`, so the layout
+  does not inherit an includer's ambient `#pragma pack(1)` or compiler flag.
+  The header also carries compile-time `sizeof`/`offsetof` assertions for every
+  struct and the fields the version negotiation depends on; a compiler that
+  ignores the packing fails to build instead of silently changing the ABI.
+  `struct_size` negotiation covers additive tail fields, not a different
+  ambient packing.
 - C types only: `uint32_t`, `uint64_t`, `wchar_t`, `char`, function pointers.
   No `bool`, enum-by-value, `size_t` field, Rust `String`, C++ vtable,
-  `std::string`, or exception object crosses the boundary.
-- `LARP_MOD_CALL` is `__cdecl` for clarity; on x64 Windows it is the same call
-  convention as everything else, but the header states it explicitly.
+  `std::string`, or exception object crosses the boundary. No bitfields and no
+  over-aligned fields; pointers and `uint64_t` are 8-byte aligned, `uint32_t`
+  4-byte, `wchar_t` 2-byte.
+- `LARP_MOD_CALL` is `__cdecl`. On the only supported target (Windows x64)
+  that is the Microsoft x64 calling convention: integer/pointer arguments in
+  RCX, RDX, R8, R9 then the stack, caller-cleaned, with the ABI's non-volatile
+  registers preserved. It is written on the exported entry and on every
+  callback typedef. There is no `__stdcall` variant in v1; a mod whose
+  compiler default is another convention must still spell `LARP_MOD_CALL` on
+  the entry and callbacks, as this header does.
 - Strings are UTF-8 (`char`) or NUL-terminated UTF-16 (`wchar_t`), owned by the
   mod or host as documented, and valid for the process lifetime unless a copy
   function says otherwise.
@@ -519,6 +534,7 @@ buffers) should not.
 
 #include <stddef.h>
 #include <stdint.h>
+#include <stddef.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -568,6 +584,9 @@ typedef uint32_t larp_console;
 #define LARP_TITLE_MAPPED        (1u << 0)
 #define LARP_TITLE_KNOWN_BUILD   (1u << 1)
 #define LARP_TITLE_DIAGNOSTICS   (1u << 2)
+
+/* Fixed layout: do not inherit the includer's ambient packing. */
+#pragma pack(push, 8)
 
 typedef struct larp_title_v1 {
     uint32_t struct_size;
@@ -650,6 +669,8 @@ typedef struct larp_mod_v1 {
     void (LARP_MOD_CALL *on_shutdown)(void *user, uint32_t reason);
 } larp_mod_v1;
 
+#pragma pack(pop)
+
 #define LARP_SHUTDOWN_USER       1u
 #define LARP_SHUTDOWN_TITLE_EXIT 2u
 #define LARP_SHUTDOWN_ERROR      3u
@@ -667,6 +688,22 @@ typedef larp_status (LARP_MOD_CALL *larp_mod_v1_fn)(
 /* The host functions v1 requires; later fields are additive. */
 #define LARP_HOST_V1_MIN \
     (offsetof(larp_host_v1, report_error) + sizeof(void *))
+
+/* Layout is fixed by this header, not by the includer's ambient packing.
+ * These are the Windows x64 numbers (the only v1 target); a compiler that
+ * changes the layout fails to build rather than producing an incompatible
+ * mod. Add a new assertion for every field an additive change appends. */
+typedef char larp_static_assert_title_v1_size[(sizeof(larp_title_v1) == 136) ? 1 : -1];
+typedef char larp_static_assert_title_v1_build_id[(offsetof(larp_title_v1, build_id) == 8) ? 1 : -1];
+typedef char larp_static_assert_title_v1_store_id[(offsetof(larp_title_v1, store_id) == 128) ? 1 : -1];
+typedef char larp_static_assert_host_v1_size[(sizeof(larp_host_v1) == 80) ? 1 : -1];
+typedef char larp_static_assert_host_v1_log[(offsetof(larp_host_v1, log) == 24) ? 1 : -1];
+typedef char larp_static_assert_host_v1_capabilities[(offsetof(larp_host_v1, capabilities) == 72) ? 1 : -1];
+typedef char larp_static_assert_frame_v1_size[(sizeof(larp_frame_v1) == 40) ? 1 : -1];
+typedef char larp_static_assert_mod_v1_size[(sizeof(larp_mod_v1) == 96) ? 1 : -1];
+typedef char larp_static_assert_mod_v1_id[(offsetof(larp_mod_v1, id) == 16) ? 1 : -1];
+typedef char larp_static_assert_mod_v1_on_host_ready[(offsetof(larp_mod_v1, on_host_ready) == 64) ? 1 : -1];
+typedef char larp_static_assert_mod_v1_on_shutdown[(offsetof(larp_mod_v1, on_shutdown) == 88) ? 1 : -1];
 
 #ifdef __cplusplus
 }
