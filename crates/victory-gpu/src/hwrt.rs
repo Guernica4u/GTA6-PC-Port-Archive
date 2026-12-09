@@ -132,6 +132,14 @@ fn stream_immutable_enabled() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_HWRT_STREAM_IMMUTABLE").is_none_or(|v| v != "0"))
 }
 
+/// Whether idempotent `RehydrateRaytracingAccelerationStructureBatched2X`
+/// calls targeting an already-built, shown, unchanged BLAS are skipped in O(1)
+/// (`VICTORY_HWRT_REHYDRATE_DEDUP`, default ON; `=0` forces full rebuild).
+fn rehydrate_dedup_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HWRT_REHYDRATE_DEDUP").is_none_or(|v| v != "0"))
+}
+
 // Retail title image RVAs verified in `game_scarlett_master.exe` v1.0.2.1:
 // - `byte_14840D8B0` / `byte_14840D8B1`: static / dynamic BLAS compaction enables
 // - `g_root_cbv0_remap_size` / `g_root_cbv0_remap_dst`: 24 GiB GPU-RO streaming alias
@@ -452,6 +460,155 @@ pub(crate) struct OwnedBuild {
 pub(crate) enum HwRtOp {
     Build(Vec<OwnedBuild>),
     Copy { dest: u64, src: u64, mode: u32 },
+}
+
+/// Whether two geometry lists produce an identical host DXR BLAS build
+/// when their backing VB/IB bytes are unchanged. Compares the snapshotted
+/// 48-byte `transform` matrix rather than the transient `transform3x4`
+/// scratch address when both snapshots are present.
+fn geometries_equivalent(a: &[OwnedGeometry], b: &[OwnedGeometry]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter().zip(b.iter()).all(|(ga, gb)| match (ga, gb) {
+        (
+            OwnedGeometry::Triangles {
+                flags: fa,
+                transform3x4: ta_va,
+                transform: ta,
+                index_format: ifa,
+                vertex_format: vfa,
+                index_count: ica,
+                vertex_count: vca,
+                index_buffer: iba,
+                vertex_buffer: vba,
+                vertex_stride: vsa,
+            },
+            OwnedGeometry::Triangles {
+                flags: fb,
+                transform3x4: tb_va,
+                transform: tb,
+                index_format: ifb,
+                vertex_format: vfb,
+                index_count: icb,
+                vertex_count: vcb,
+                index_buffer: ibb,
+                vertex_buffer: vbb,
+                vertex_stride: vsb,
+            },
+        ) => {
+            let tx_same = match (ta, tb) {
+                (Some(ba), Some(bb)) => ba == bb,
+                (None, None) => *ta_va == 0 && *tb_va == 0,
+                _ => false,
+            };
+            fa == fb
+                && tx_same
+                && ifa == ifb
+                && vfa == vfb
+                && ica == icb
+                && vca == vcb
+                && iba == ibb
+                && vba == vbb
+                && vsa == vsb
+        }
+        (
+            OwnedGeometry::Aabbs { flags: fa, count: ca, start_address: sa, stride: sta },
+            OwnedGeometry::Aabbs { flags: fb, count: cb, start_address: sb, stride: stb },
+        ) => fa == fb && ca == cb && sa == sb && sta == stb,
+        _ => false,
+    })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum RehydrateSkip {
+    Skip,
+    NotLive,
+    RecipeChanged,
+    InputsChanged,
+}
+
+/// Lock-free check whether `[lo, hi)` is provably unchanged since `asking`
+/// (`watch::next_asking` captured before reading the geometry bytes).
+fn range_unchanged_since(lo: u64, hi: u64, asking: u64) -> bool {
+    if lo >= hi || asking == 0 {
+        return false;
+    }
+    let start = lo as usize;
+    let end = hi as usize;
+    if is_stream_readonly_va(lo) && is_stream_readonly_va(hi - 1) {
+        if !crate::soft::involved(start, end) {
+            return true;
+        }
+        let (first, last) = (start / 4096, end.div_ceil(4096));
+        return crate::soft::newest_in(first, last).is_some_and(|newest| newest <= asking);
+    }
+    crate::watch::unchanged_by_bits(start, end, asking)
+}
+
+fn decide_rehydrate_skip(
+    incoming: &OwnedBuild,
+    existing_live_and_shown: bool,
+    existing_had_inactive: bool,
+    existing_built_asking: u64,
+    existing_source_ranges: &[(u64, u64)],
+    prev_recipe: Option<&OwnedBuild>,
+    range_unchanged: impl Fn(u64, u64, u64) -> bool,
+) -> RehydrateSkip {
+    if !existing_live_and_shown {
+        return RehydrateSkip::NotLive;
+    }
+    let recipe_flags = incoming.flags
+        & !(D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE.0 as u32);
+    let Some(prev) = prev_recipe else {
+        return RehydrateSkip::RecipeChanged;
+    };
+    if !prev.is_rehydrate
+        || prev.is_tlas
+        || prev.flags != recipe_flags
+        || prev.num_descs != incoming.num_descs
+        || !geometries_equivalent(&prev.geometries, &incoming.geometries)
+    {
+        return RehydrateSkip::RecipeChanged;
+    }
+    if existing_had_inactive {
+        return RehydrateSkip::InputsChanged;
+    }
+    if existing_source_ranges.is_empty() && !incoming.geometries.is_empty() {
+        return RehydrateSkip::InputsChanged;
+    }
+    if existing_source_ranges
+        .iter()
+        .all(|&(lo, hi)| range_unchanged(lo, hi, existing_built_asking))
+    {
+        RehydrateSkip::Skip
+    } else {
+        RehydrateSkip::InputsChanged
+    }
+}
+
+fn classify_rehydrate_skip(
+    incoming: &OwnedBuild,
+    existing: Option<&HostAs>,
+    shown_gpu_va: Option<u64>,
+    prev_recipe: Option<&OwnedBuild>,
+) -> RehydrateSkip {
+    let Some(existing) = existing else {
+        return RehydrateSkip::NotLive;
+    };
+    let live_and_shown = existing.kind == AsKind::Blas
+        && existing.is_built()
+        && !existing.is_revoked()
+        && shown_gpu_va == Some(existing.gpu_va);
+    decide_rehydrate_skip(
+        incoming,
+        live_and_shown,
+        existing.had_inactive,
+        existing.built_asking,
+        &existing.source_ranges,
+        prev_recipe,
+        range_unchanged_since,
+    )
 }
 
 /// Converts a slice of `XboxGeometryDesc` (array or array-of-pointers) into
@@ -1664,7 +1821,11 @@ impl Drop for BlasRecycle {
                 .unwrap_or_else(|e| e.into_inner())
                 .give_capped(self.bucket, buffer, BLAS_POOL_SPARE);
             if let Some(over) = over {
-                retire_resource(over);
+                // `BlasRecycle::drop` runs only after all GPU fences referencing
+                // this buffer have completed and `references == 1`, and any
+                // evicted pooled buffer was already fence-clear: drop directly
+                // instead of holding dead VRAM behind a second retirement fence.
+                drop(over);
             }
         }
     }
@@ -1916,7 +2077,7 @@ impl BlasLru {
             && existing.flags == recipe_flags
             && existing.num_descs == b.num_descs
             && existing.instance_descs_va == b.instance_descs_va
-            && existing.geometries == b.geometries
+            && geometries_equivalent(&existing.geometries, &b.geometries)
         {
             return;
         }
@@ -2829,6 +2990,12 @@ struct PreparedBlas<'a> {
     topology: Vec<u64>,
     patches: Vec<(usize, u8)>,
     postbuild: &'a [(u64, u32)],
+    /// For static rehydrates: `watch::next_asking()` captured right before
+    /// reading title geometry bytes, the exact `[lo, hi)` title ranges read,
+    /// and whether any geometry fell back to `inactive_geometry`.
+    built_asking: u64,
+    source_ranges: Vec<(u64, u64)>,
+    had_inactive: bool,
 }
 
 struct ReadyBlas<'a> {
@@ -2873,6 +3040,12 @@ struct HostAs {
     /// A BLAS: shared buffer/ledger lifetime ([`BlasSlot`]), declared after
     /// `buffer` so `buffer` drops first.
     slot: Option<Arc<BlasSlot>>,
+    /// For rehydrated BLASes: `watch::next_asking()` before geometry decode,
+    /// the backing title byte ranges `[lo, hi)` read, and whether any geometry
+    /// fell back to inactive (never skipped if `true`). Empty for dynamic BLAS / TLAS.
+    built_asking: u64,
+    source_ranges: Vec<(u64, u64)>,
+    had_inactive: bool,
 }
 
 // SAFETY: D3D12 resources are free-threaded.
@@ -3137,6 +3310,13 @@ struct HwRtManager {
 unsafe impl Send for HwRtManager {}
 // SAFETY: as above.
 unsafe impl Sync for HwRtManager {}
+
+/// Since the start, rehydrate deduplication outcomes:
+/// 0 skipped (already built, shown, identical recipe & unchanged bytes),
+/// 1 not live (new / not yet built / not shown),
+/// 2 recipe changed (different geometries/flags/transforms at same dest_va),
+/// 3 inputs changed or had inactive geometry (retried).
+static REHYDRATE_DEDUP: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 static STATS: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
 // 0: blas_builds, 1: blas_refits, 2: tlas_builds, 3: rehydrates, 4: copies,
@@ -3624,6 +3804,9 @@ impl HwRtManager {
             aliased: AtomicBool::new(false),
             refs: Mutex::new(None),
             slot: None,
+            built_asking: 0,
+            source_ranges: Vec::new(),
+            had_inactive: false,
         }))
     }
 
@@ -3944,9 +4127,12 @@ impl HwRtManager {
         geom_keys: Vec<GeomKey>,
         num_descs: u32,
         force_new: bool,
+        built_asking: u64,
+        source_ranges: Vec<(u64, u64)>,
+        had_inactive: bool,
     ) -> Option<Arc<HostAs>> {
         let need = size.max(256).next_multiple_of(256);
-        if !force_new {
+        if !force_new && built_asking == 0 {
             let map = self.as_map.read().unwrap_or_else(|e| e.into_inner());
             if let Some(existing) = map.get(&console_va)
                 && existing.kind == kind
@@ -4032,6 +4218,9 @@ impl HwRtManager {
             aliased: AtomicBool::new(false),
             refs: Mutex::new(None),
             slot,
+            built_asking,
+            source_ranges,
+            had_inactive,
         });
         let old_as: Option<Arc<HostAs>>;
         let mut old_tlas: Option<Arc<HostAs>> = None;
@@ -4472,19 +4661,32 @@ impl HwRtManager {
         list4: &ID3D12GraphicsCommandList4,
         wave: &mut Vec<ReadyBlas<'_>>,
         wave_scratch: u64,
+        wave_scratch_buf: &mut Option<(ID3D12Resource, u64, u64)>,
     ) {
         if wave.is_empty() {
             return;
         }
-        // The wave's own scratch: no other list, nor another execution of
-        // this one in flight, builds in it.
-        let Some((_, scratch_base)) = self.lease(list, wave_scratch) else {
-            wave.clear();
-            return;
+        // Reuse one scratch lease across serialized waves on this `HostList`:
+        // every wave ends with a full `BUILD_AS -> BUILD_AS` barrier so
+        // consecutive waves never overlap on the GPU, avoiding 16x 32 MiB
+        // scratch buffer pile-ups during BLAS bursts.
+        let (scratch_res, scratch_base) = match wave_scratch_buf {
+            Some((res, va, cap)) if *cap >= wave_scratch => (res.clone(), *va),
+            _ => {
+                let bucket = LeasePool::<ID3D12Resource>::bucket(wave_scratch);
+                let Some((res, va)) = self.lease(list, wave_scratch) else {
+                    wave.clear();
+                    return;
+                };
+                *wave_scratch_buf = Some((res.clone(), va, bucket));
+                (res, va)
+            }
         };
         let list7 = list.list.list7();
         let mut uav_barriers: Vec<D3D12_RESOURCE_BARRIER> = if list7.is_none() {
-            Vec::with_capacity(wave.len())
+            let mut v = Vec::with_capacity(wave.len() + 1);
+            v.push(uav_barrier_for(&scratch_res));
+            v
         } else {
             Vec::new()
         };
@@ -4597,6 +4799,7 @@ impl HwRtManager {
         stage: &mut Vec<u8>,
         prepared: &mut Vec<PreparedBlas<'_>>,
         work: &mut Work,
+        wave_scratch_buf: &mut Option<(ID3D12Resource, u64, u64)>,
     ) {
         if prepared.is_empty() {
             stage.clear();
@@ -4620,7 +4823,7 @@ impl HwRtManager {
             // SAFETY: open list, pieces the list holds.
             unsafe { list4.ResourceBarrier(&to_read) };
         }
-        self.flush_blas_waves(list, list4, stage, prepared);
+        self.flush_blas_waves(list, list4, stage, prepared, wave_scratch_buf);
         let to_uav: Vec<D3D12_RESOURCE_BARRIER> = touched
             .iter()
             .map(|b| {
@@ -4644,6 +4847,7 @@ impl HwRtManager {
         list4: &ID3D12GraphicsCommandList4,
         stage: &mut Vec<u8>,
         prepared: &mut Vec<PreparedBlas<'_>>,
+        wave_scratch_buf: &mut Option<(ID3D12Resource, u64, u64)>,
     ) {
         let stage_base = if !stage.is_empty() {
             let bytes = std::mem::take(stage);
@@ -4818,6 +5022,9 @@ impl HwRtManager {
                             src.geom_keys.clone(),
                             src.num_descs,
                             true,
+                            0,
+                            Vec::new(),
+                            false,
                         )
                         .map(|dst| {
                             let flags = src.base_flags | PERFORM_UPDATE;
@@ -4877,6 +5084,9 @@ impl HwRtManager {
                         geom_keys,
                         host_geoms.len() as u32,
                         pb.fresh,
+                        pb.built_asking,
+                        pb.source_ranges,
+                        pb.had_inactive,
                     ) else {
                         continue;
                     };
@@ -4899,7 +5109,7 @@ impl HwRtManager {
                     || (w.source_gpu_va != 0 && w.source_gpu_va == dest_gpu)
             });
             if !wave.is_empty() && (hazard || wave_scratch + need_aligned > MAX_WAVE_SCRATCH) {
-                self.emit_blas_wave(list, list4, &mut wave, wave_scratch);
+                self.emit_blas_wave(list, list4, &mut wave, wave_scratch, wave_scratch_buf);
                 wave_scratch = 0;
             }
             let scratch_off = wave_scratch;
@@ -4918,7 +5128,7 @@ impl HwRtManager {
                 postbuild: pb.postbuild,
             });
         }
-        self.emit_blas_wave(list, list4, &mut wave, wave_scratch);
+        self.emit_blas_wave(list, list4, &mut wave, wave_scratch, wave_scratch_buf);
     }
 
     /// What a BLAS request costs ([`Budget`]): a refit only when its source
@@ -4975,16 +5185,62 @@ impl HwRtManager {
                 let bytes = input_bytes(&b);
                 go.push((b, job, bytes));
             }
+            let mut pending: Vec<OwnedBuild> = Vec::with_capacity(new.len());
             {
+                // Lock order: `queue` (held) -> `lru` -> `as_map` -> `shown`.
                 let mut lru = self.lru.lock().unwrap_or_else(|e| e.into_inner());
-                for b in new.iter().filter(|b| b.dest_va != 0 && !b.is_tlas) {
-                    lru.asked(b, frame);
+                let dedup_on = rehydrate_dedup_enabled()
+                    && new
+                        .iter()
+                        .any(|b| b.is_rehydrate && !b.is_tlas && b.dest_va != 0 && b.postbuild.is_empty());
+                let map = dedup_on.then(|| self.as_map.read().unwrap_or_else(|e| e.into_inner()));
+                let shown = dedup_on.then(|| self.shown.read().unwrap_or_else(|e| e.into_inner()));
+                let mut touched: std::collections::HashSet<u64> = std::collections::HashSet::new();
+                for b in new {
+                    if b.dest_va == 0 || b.is_tlas {
+                        continue;
+                    }
+                    let key = b.dest_va;
+                    if dedup_on
+                        && b.is_rehydrate
+                        && b.postbuild.is_empty()
+                        && !taken.contains_key(&key)
+                        && !waiting.contains(key)
+                        && !touched.contains(&key)
+                        && !lru.evicted.contains_key(&key)
+                    {
+                        let map = map.as_ref().unwrap();
+                        let shown = shown.as_ref().unwrap();
+                        match classify_rehydrate_skip(
+                            &b,
+                            map.get(&key).map(Arc::as_ref),
+                            shown.get(&key).map(|s| s.gpu_va),
+                            lru.recipes.get(&key),
+                        ) {
+                            RehydrateSkip::Skip => {
+                                REHYDRATE_DEDUP[0].fetch_add(1, Ordering::Relaxed);
+                                lru.last.insert(key, frame);
+                                continue;
+                            }
+                            RehydrateSkip::NotLive => {
+                                REHYDRATE_DEDUP[1].fetch_add(1, Ordering::Relaxed);
+                            }
+                            RehydrateSkip::RecipeChanged => {
+                                REHYDRATE_DEDUP[2].fetch_add(1, Ordering::Relaxed);
+                            }
+                            RehydrateSkip::InputsChanged => {
+                                REHYDRATE_DEDUP[3].fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                    }
+                    if dedup_on {
+                        touched.insert(key);
+                    }
+                    lru.asked(&b, frame);
+                    pending.push(b);
                 }
             }
-            for b in new {
-                if b.dest_va == 0 || b.is_tlas {
-                    continue;
-                }
+            for b in pending {
                 let (job, bytes) = (self.job_of(&b), input_bytes(&b));
                 let key = b.dest_va;
                 if let Some(&at) = taken.get(&key) {
@@ -5042,6 +5298,7 @@ impl HwRtManager {
         let parts = chunks(&bytes, CHUNK_BUILDS, CHUNK_BYTES);
         let count = parts.len();
         let mut go = go.into_iter();
+        let mut wave_scratch_buf: Option<(ID3D12Resource, u64, u64)> = None;
         for (k, r) in parts.into_iter().enumerate() {
             let chunk: Vec<(OwnedBuild, BlasJob, u64)> = go.by_ref().take(r.len()).collect();
             BUDGET[4].fetch_add(1, Ordering::Relaxed);
@@ -5064,7 +5321,7 @@ impl HwRtManager {
             #[cfg(not(feature = "diagnostics"))]
             let _ = (k, count);
             let builds: Vec<OwnedBuild> = chunk.into_iter().map(|c| c.0).collect();
-            self.execute_blas_batch(list, bound, &builds);
+            self.execute_blas_batch(list, bound, &builds, &mut wave_scratch_buf);
         }
     }
 
@@ -5088,13 +5345,20 @@ impl HwRtManager {
             BUDGET[4].fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
             list.note_op(|| format!("hardware RT: BLAS chunk for a copy: 1 waiting build {src:#x} (to {dest:#x})"));
-            self.execute_blas_batch(list, bound, std::slice::from_ref(&b));
+            let mut wave_scratch_buf = None;
+            self.execute_blas_batch(list, bound, std::slice::from_ref(&b), &mut wave_scratch_buf);
         }
     }
 
     /// `bound`: set when it bound a pipeline of its own (the sanitising
     /// copies; the title's is set again before its next dispatch).
-    fn execute_blas_batch(&self, list: &HostList, bound: &mut bool, builds: &[OwnedBuild]) {
+    fn execute_blas_batch(
+        &self,
+        list: &HostList,
+        bound: &mut bool,
+        builds: &[OwnedBuild],
+        wave_scratch_buf: &mut Option<(ID3D12Resource, u64, u64)>,
+    ) {
         let _span = crate::timeline::span("hwrt: BLAS batch");
         let Ok(list4) = list.list.cast::<ID3D12GraphicsCommandList4>() else {
             return;
@@ -5121,6 +5385,14 @@ impl HwRtManager {
                 && (was_update_req
                     || (flags.0 & D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE.0) != 0);
 
+            let built_asking = if b.is_rehydrate {
+                crate::watch::next_asking()
+            } else {
+                0
+            };
+            let mut source_ranges: Vec<(u64, u64)> = Vec::new();
+            let mut had_inactive = false;
+
             let mut host_geoms: Vec<D3D12_RAYTRACING_GEOMETRY_DESC> =
                 Vec::with_capacity(b.geometries.len());
             let mut topology: Vec<u64> = Vec::with_capacity(b.geometries.len());
@@ -5142,6 +5414,7 @@ impl HwRtManager {
                             &mut work,
                             was_update_req,
                             cache_meshlet_ib,
+                            if b.is_rehydrate { Some(&mut source_ranges) } else { None },
                         ) {
                             Some((desc, staged, content)) => {
                                 for (bit, kind) in [(1u8, 1u8), (2, 2), (4, 3)] {
@@ -5158,15 +5431,27 @@ impl HwRtManager {
                                 topology.push(if indexed { index_buffer ^ content } else { 0 });
                             }
                             None => {
+                                had_inactive = true;
                                 host_geoms.push(self.inactive_geometry(true, gflags));
                                 topology.push(0);
                             }
                         }
                     }
                     OwnedGeometry::Aabbs { flags: gflags, count, start_address, stride } => {
-                        let desc = self
-                            .prepare_aabbs(list, gflags, count, start_address, stride)
-                            .unwrap_or_else(|| self.inactive_geometry(false, gflags));
+                        let desc = match self.prepare_aabbs(
+                            list,
+                            gflags,
+                            count,
+                            start_address,
+                            stride,
+                            if b.is_rehydrate { Some(&mut source_ranges) } else { None },
+                        ) {
+                            Some(d) => d,
+                            None => {
+                                had_inactive = true;
+                                self.inactive_geometry(false, gflags)
+                            }
+                        };
                         host_geoms.push(desc);
                         topology.push(0);
                     }
@@ -5184,15 +5469,18 @@ impl HwRtManager {
                     topology,
                     patches,
                     postbuild: &b.postbuild,
+                    built_asking,
+                    source_ranges,
+                    had_inactive,
                 });
                 // Cap per-chunk staging buffer at 16 MiB so large initial rehydrate
                 // batches stay friendly to upload-chunk pooling.
                 if stage.len() >= (16 << 20) {
-                    self.flush_blas_batch(list, &list4, &mut stage, &mut prepared, &mut work);
+                    self.flush_blas_batch(list, &list4, &mut stage, &mut prepared, &mut work, wave_scratch_buf);
                 }
             }
         }
-        self.flush_blas_batch(list, &list4, &mut stage, &mut prepared, &mut work);
+        self.flush_blas_batch(list, &list4, &mut stage, &mut prepared, &mut work, wave_scratch_buf);
         STATS[12].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
     }
 
@@ -5204,6 +5492,7 @@ impl HwRtManager {
         count: u64,
         start_address: u64,
         stride: u64,
+        source_ranges: Option<&mut Vec<(u64, u64)>>,
     ) -> Option<D3D12_RAYTRACING_GEOMETRY_DESC> {
         if start_address == 0 || count == 0 || stride < 24 {
             return None;
@@ -5215,6 +5504,9 @@ impl HwRtManager {
         let host_aabb = sh.gpu(start_address);
         if host_aabb == 0 || !host_aabb.is_multiple_of(8) {
             return None;
+        }
+        if let Some(ranges) = source_ranges {
+            ranges.push((start_address, start_address.saturating_add(bytes)));
         }
         Some(D3D12_RAYTRACING_GEOMETRY_DESC {
             Type: D3D12_RAYTRACING_GEOMETRY_TYPE_PROCEDURAL_PRIMITIVE_AABBS,
@@ -5250,6 +5542,7 @@ impl HwRtManager {
         work: &mut Work,
         was_update_req: bool,
         cache_meshlet_ib: bool,
+        mut source_ranges: Option<&mut Vec<(u64, u64)>>,
     ) -> Option<(D3D12_RAYTRACING_GEOMETRY_DESC, u8, u64)> {
         let OwnedGeometry::Triangles {
             flags: gflags,
@@ -5281,7 +5574,7 @@ impl HwRtManager {
 
         // Where the vertices come from: decoded into `stage` (sane already),
         // or the title's buffer on the card.
-        let (mut vfmt, mut host_vb, mut vstride, vb_staged) = if vertex_format == TITLE_QUANT24_VFMT {
+        let (mut vfmt, mut host_vb, mut vstride, vb_staged, mut vb_range) = if vertex_format == TITLE_QUANT24_VFMT {
             let (vb_off, bias, scale, swizzle, first_pos) =
                 match decode_title_quant24_vb(vertex_buffer, vertex_count, actual_stride, stage) {
                     Ok(decoded) => decoded,
@@ -5317,7 +5610,17 @@ impl HwRtManager {
                 );
             }
             staged |= 1;
-            (DXGI_FORMAT_R32G32B32_FLOAT, vb_off, 12u64, true)
+            let q24_step = actual_stride.max(8);
+            let q24_bytes = u64::from(vertex_count.saturating_sub(1))
+                .saturating_mul(q24_step)
+                .saturating_add(8);
+            (
+                DXGI_FORMAT_R32G32B32_FLOAT,
+                vb_off,
+                12u64,
+                true,
+                (vertex_buffer.saturating_sub(0x20), vertex_buffer.saturating_add(q24_bytes)),
+            )
         } else {
             let vfmt = pc_vertex_format(vertex_format);
             let Some(valign) = dxr_vertex_align(vfmt) else {
@@ -5345,9 +5648,10 @@ impl HwRtManager {
             if host_vb == 0 || !host_vb.is_multiple_of(valign) || !vstride.is_multiple_of(valign) {
                 return None;
             }
-            (vfmt, host_vb, vstride, false)
+            (vfmt, host_vb, vstride, false, (vertex_buffer, vertex_buffer.saturating_add(vbytes)))
         };
 
+        let mut ib_range: Option<(u64, u64)> = None;
         let (host_ib, icount, ifmt_eff, vcount_eff) = if index_format == TITLE_MESHLET_IFMT {
             if index_buffer == 0 || index_count < 3 {
                 return None;
@@ -5370,8 +5674,10 @@ impl HwRtManager {
                 let need_stamp = was_update_req
                     || (b.flags & D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE.0 as u32) != 0;
                 decode_title_meshlet_ib(index_buffer, index_count, vertex_count, flip_winding, need_stamp, stage).map(
-                    |(off, n, _, stamp)| {
+                    |(off, n, source, stamp)| {
                         content = stamp;
+                        let ib_lo = index_buffer & !3;
+                        ib_range = Some((ib_lo, ib_lo.saturating_add(source)));
                         STATS[9].fetch_add(1, Ordering::Relaxed);
                         STATS[15].fetch_add(u64::from(n) * 2, Ordering::Relaxed);
                         staged |= 2;
@@ -5413,6 +5719,7 @@ impl HwRtManager {
                 if host_ib == 0 || !host_ib.is_multiple_of(isize) {
                     return None;
                 }
+                ib_range = Some((index_buffer, index_buffer.saturating_add(ibytes)));
                 let mut eff_vc = vertex_count;
                 // Shared terrain/patch pools sometimes pass a sub-patch
                 // `vertex_count` smaller than `max_idx + 1`: widen the vertex
@@ -5474,6 +5781,7 @@ impl HwRtManager {
                         sh_exp.refresh(list, vertex_buffer, exp_bytes);
                         list.keep(&sh_exp.buffer);
                         eff_vc = exp_vc;
+                        vb_range.1 = vb_range.1.max(vertex_buffer.saturating_add(exp_bytes));
                     } else {
                         // Before, the whole geometry was left out (and those
                         // after it took its `GeometryIndex`): now only its
@@ -5564,6 +5872,13 @@ impl HwRtManager {
             0
         };
 
+        if let Some(ranges) = source_ranges.as_deref_mut() {
+            ranges.push(vb_range);
+            if let Some(ir) = ib_range {
+                ranges.push(ir);
+            }
+        }
+
         Some((
             D3D12_RAYTRACING_GEOMETRY_DESC {
                 Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
@@ -5592,7 +5907,8 @@ impl HwRtManager {
     /// again before its next dispatch, `crate::list::external`).
     fn execute_build(&self, list: &HostList, bound: &mut bool, b: &OwnedBuild) {
         if !b.is_tlas {
-            self.execute_blas_batch(list, bound, std::slice::from_ref(b));
+            let mut wave_scratch_buf = None;
+            self.execute_blas_batch(list, bound, std::slice::from_ref(b), &mut wave_scratch_buf);
             return;
         }
         let _span = crate::timeline::span("hwrt: TLAS build");
@@ -5659,6 +5975,9 @@ impl HwRtManager {
                 0,
                 Vec::new(),
                 eff_n,
+                false,
+                0,
+                Vec::new(),
                 false,
             ) else {
                 return;
@@ -6075,6 +6394,13 @@ impl HwRtManager {
                     blas_prep_ms = STATS[12].load(Ordering::Relaxed) / 1000,
                     tlas_prep_ms = STATS[13].load(Ordering::Relaxed) / 1000,
                     rehydrates = STATS[3].load(Ordering::Relaxed),
+                    rehydrate_skip_new_diff_retry = format_args!(
+                        "{}/{}/{}/{}",
+                        REHYDRATE_DEDUP[0].load(Ordering::Relaxed),
+                        REHYDRATE_DEDUP[1].load(Ordering::Relaxed),
+                        REHYDRATE_DEDUP[2].load(Ordering::Relaxed),
+                        REHYDRATE_DEDUP[3].load(Ordering::Relaxed),
+                    ),
                     copies = STATS[4].load(Ordering::Relaxed),
                     evictions = STATS[5].load(Ordering::Relaxed),
                     tlas_hits = STATS[6].load(Ordering::Relaxed),
@@ -7868,6 +8194,132 @@ mod tests {
 
         // Under both limits: evicts nothing.
         assert!(choose_victim_slabs(&slabs[..100], 64 << 20, 48 << 20, 100, 4096).is_empty());
+    }
+
+    #[test]
+    fn geometries_equivalent_ignores_transient_transform_va_when_matrix_matches() {
+        use super::{OwnedGeometry, geometries_equivalent};
+        let tx = [7u8; 48];
+        let a = vec![OwnedGeometry::Triangles {
+            flags: 1,
+            transform3x4: 0x1000,
+            transform: Some(tx),
+            index_format: 53,
+            vertex_format: 16,
+            index_count: 300,
+            vertex_count: 100,
+            index_buffer: 0x7_0000_2000,
+            vertex_buffer: 0x7_0000_4000,
+            vertex_stride: 8,
+        }];
+        // Same 48-byte transform snapshotted from a different ring-buffer address: equivalent.
+        let mut b = a.clone();
+        if let OwnedGeometry::Triangles { transform3x4, .. } = &mut b[0] {
+            *transform3x4 = 0x9000;
+        }
+        assert!(geometries_equivalent(&a, &b));
+
+        // Different 48-byte transform matrix: NOT equivalent.
+        let mut diff_tx = a.clone();
+        if let OwnedGeometry::Triangles { transform, .. } = &mut diff_tx[0] {
+            *transform = Some([8u8; 48]);
+        }
+        assert!(!geometries_equivalent(&a, &diff_tx));
+
+        // Unread non-zero transform pointer (`transform: None` with `transform3x4 != 0`): conservative false.
+        let mut unread = a.clone();
+        if let OwnedGeometry::Triangles { transform, .. } = &mut unread[0] {
+            *transform = None;
+        }
+        assert!(!geometries_equivalent(&unread, &unread));
+
+        // Both having no transform (`transform: None, transform3x4: 0`): equivalent.
+        let mut no_tx = a.clone();
+        if let OwnedGeometry::Triangles { transform, transform3x4, .. } = &mut no_tx[0] {
+            *transform = None;
+            *transform3x4 = 0;
+        }
+        assert!(geometries_equivalent(&no_tx, &no_tx));
+
+        // Different vertex buffer address: NOT equivalent.
+        let mut diff_vb = a.clone();
+        if let OwnedGeometry::Triangles { vertex_buffer, .. } = &mut diff_vb[0] {
+            *vertex_buffer += 0x100;
+        }
+        assert!(!geometries_equivalent(&a, &diff_vb));
+    }
+
+    #[test]
+    fn decide_rehydrate_skip_covers_all_safety_conditions() {
+        use super::{OwnedBuild, OwnedGeometry, RehydrateSkip, decide_rehydrate_skip};
+        let make_rehydrate = |vb: u64| OwnedBuild {
+            dest_va: 0xD_0001_0000,
+            source_va: 0,
+            is_tlas: false,
+            is_rehydrate: true,
+            flags: 4,
+            num_descs: 1,
+            instance_descs_va: 0,
+            geometries: vec![OwnedGeometry::Triangles {
+                flags: 1,
+                transform3x4: 0,
+                transform: None,
+                index_format: 53,
+                vertex_format: 16,
+                index_count: 90,
+                vertex_count: 40,
+                index_buffer: 0x7_0000_2000,
+                vertex_buffer: vb,
+                vertex_stride: 8,
+            }],
+            postbuild: Vec::new(),
+            deferred: false,
+        };
+        let req = make_rehydrate(0x7_0000_4000);
+        let ranges = [(0x7_0000_3FE0, 0x7_0000_4140), (0x7_0000_2000, 0x7_0000_2200)];
+
+        // Built, shown, identical rehydrate recipe, no inactive geoms, unchanged ranges -> Skip.
+        assert_eq!(
+            decide_rehydrate_skip(&req, true, false, 42, &ranges, Some(&req), |_, _, a| a == 42),
+            RehydrateSkip::Skip
+        );
+        // Not live/built/shown -> NotLive.
+        assert_eq!(
+            decide_rehydrate_skip(&req, false, false, 42, &ranges, Some(&req), |_, _, _| true),
+            RehydrateSkip::NotLive
+        );
+        // No previous recipe or previous was non-rehydrate -> RecipeChanged.
+        assert_eq!(
+            decide_rehydrate_skip(&req, true, false, 42, &ranges, None, |_, _, _| true),
+            RehydrateSkip::RecipeChanged
+        );
+        let mut prev_build = req.clone();
+        prev_build.is_rehydrate = false;
+        assert_eq!(
+            decide_rehydrate_skip(&req, true, false, 42, &ranges, Some(&prev_build), |_, _, _| true),
+            RehydrateSkip::RecipeChanged
+        );
+        // Different geometry VA -> RecipeChanged.
+        let other = make_rehydrate(0x7_0000_8000);
+        assert_eq!(
+            decide_rehydrate_skip(&req, true, false, 42, &ranges, Some(&other), |_, _, _| true),
+            RehydrateSkip::RecipeChanged
+        );
+        // Previous build had an inactive fallback geometry -> InputsChanged (must retry).
+        assert_eq!(
+            decide_rehydrate_skip(&req, true, true, 42, &ranges, Some(&req), |_, _, _| true),
+            RehydrateSkip::InputsChanged
+        );
+        // Empty source ranges for non-empty geometries -> InputsChanged (must retry).
+        assert_eq!(
+            decide_rehydrate_skip(&req, true, false, 42, &[], Some(&req), |_, _, _| true),
+            RehydrateSkip::InputsChanged
+        );
+        // Backing range modified since `built_asking` -> InputsChanged (must rebuild).
+        assert_eq!(
+            decide_rehydrate_skip(&req, true, false, 42, &ranges, Some(&req), |lo, _, _| lo != 0x7_0000_2000),
+            RehydrateSkip::InputsChanged
+        );
     }
 }
 
