@@ -3,8 +3,8 @@
 #
 # Fast run, from its own log:
 #   step=14 spot=spot_west from=(-261.3, 477.1, 11.3) to=(-661.3, 477.1, 11.3)
-#   speed=20.0 seconds=20.0 glide_heading=Some(90.0), z position 11.3 = ground 3.3
-#   + z_offset 8.0
+#   speed=20.0 seconds=20.0 glide_heading=Some(90.0), and its path runs at z=11.3
+#   (ground 3.3 + z_offset 8).
 # This route is the same thing only slower: same start/end/z_offset/heading, the
 # speed is 1.5 m/s (human walking) instead of 20 m/s, so the same 400 m takes
 # ~267 s instead of 20 s. No other leg, no return, no camera look, no vehicles,
@@ -38,12 +38,12 @@ type = "glide"
 name = "spot_west_slow"
 x = -261.28
 y = 477.1
-z = 3.3
+z = 11.3
 to_x = -661.28
 to_y = 477.1
-to_z = 3.3
+to_z = 11.3
 heading = 90.0
-z_offset = 8.0
+z_offset = 0.0
 speed = 1.5
 distance = 400.0
 settle_s = 0.0
