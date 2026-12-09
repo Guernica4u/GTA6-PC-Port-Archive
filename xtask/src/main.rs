@@ -1,6 +1,7 @@
 //! Repository maintenance. Run with `cargo xtask <command>`.
 
 mod policy;
+mod release;
 #[cfg(test)]
 mod scripts;
 #[cfg(test)]
@@ -30,12 +31,24 @@ enum Cmd {
     },
     /// Point git at .githooks/ so every commit runs the policy check.
     InstallHooks,
+    /// Scan a release directory or zip for anything a release must never
+    /// carry: the title's executable, game texture/shader data, or a file type
+    /// outside the release allowlist.
+    ReleaseScan {
+        /// Directories or zip files to scan (`--self-test` runs its own
+        /// fixtures instead).
+        paths: Vec<std::path::PathBuf>,
+        /// Run the scanner's own no-network fixtures.
+        #[arg(long)]
+        self_test: bool,
+    },
 }
 
 fn main() -> Result<()> {
     let root = workspace_root();
     match Cli::parse().command {
         Cmd::Policy { staged } => policy::run(&root, staged),
+        Cmd::ReleaseScan { paths, self_test } => release::run(&paths, self_test),
         Cmd::InstallHooks => {
             let status = Command::new("git")
                 .args(["config", "core.hooksPath", ".githooks"])
