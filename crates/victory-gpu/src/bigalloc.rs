@@ -4,7 +4,9 @@
 //!   on; `0`: the Windows process heap via `std::alloc::System`), avoiding
 //!   cross-thread contention on `RtlAllocateHeap`'s heap lock.
 //! - Big blocks (`>= 1 MiB`) go straight to `VirtualAlloc` with a size-class
-//!   reuse cache (`VICTORY_BIG_DIRECT`, on; `VICTORY_BIG_KEEP`, on).
+//!   reuse cache (`VICTORY_BIG_DIRECT`, on; `VICTORY_BIG_KEEP`, on); with
+//!   `VICTORY_LOCK_HOT=1` a bounded subset of them is pinned with
+//!   `VirtualLock` while it lives ([`crate::hotlock`]).
 //!
 //! Whether a block takes the big-block path follows from its layout alone (size
 //! and alignment), and the backing allocator (`mimalloc` vs `System`) is decided
@@ -151,20 +153,29 @@ fn keep(at: *mut u8, size: usize) -> bool {
 /// Asks the system for a block of `size` bytes, or takes a kept one.
 fn make(size: usize, zeroed: bool) -> *mut u8 {
     use std::sync::atomic::Ordering::Relaxed;
-    if !keeping() {
-        return system_alloc(size);
-    }
-    let size = class(size);
-    if let Some(at) = take_kept(size) {
-        KEPT_COUNTS[0].fetch_add(1, Relaxed);
-        if zeroed {
-            // SAFETY: a block of ours of `size` bytes, nobody else's now.
-            unsafe { std::ptr::write_bytes(at, 0, size) };
+    let (at, size) = if !keeping() {
+        (system_alloc(size), size)
+    } else {
+        let size = class(size);
+        match take_kept(size) {
+            Some(at) => {
+                KEPT_COUNTS[0].fetch_add(1, Relaxed);
+                if zeroed {
+                    // SAFETY: a block of ours of `size` bytes, nobody else's now.
+                    unsafe { std::ptr::write_bytes(at, 0, size) };
+                }
+                (at, size)
+            }
+            None => {
+                KEPT_COUNTS[1].fetch_add(1, Relaxed);
+                (system_alloc(size), size)
+            }
         }
-        return at;
-    }
-    KEPT_COUNTS[1].fetch_add(1, Relaxed);
-    system_alloc(size)
+    };
+    // Locked (with `VICTORY_LOCK_HOT=1`) while it lives; a kept block that was
+    // locked before is neither counted nor locked twice.
+    crate::hotlock::allocated(at, size);
+    at
 }
 
 /// Lets go of a block [`make`] made for `size` bytes.
@@ -175,6 +186,9 @@ fn let_go(at: *mut u8, size: usize) {
         return;
     }
     KEPT_COUNTS[3].fetch_add(1, Relaxed);
+    // Unlocked just before the block is really given back; a kept one keeps
+    // its pages for its next user.
+    crate::hotlock::freeing(at);
     system_free(at);
 }
 

@@ -242,6 +242,7 @@ Useful `-More` overrides:
 | `VICTORY_PIPELINE_WORKERS = 'high'` | Host pipeline compile workers: `low`, `medium`, `high`, `max`/`full`, or 1–64 (default: two thirds of the logical processors, 2–16, capped by installed RAM) |
 | `VICTORY_BCPACK_FAST_BC7 = '1'` | Opt-in BMI2/SSE2 packed BC7 texture decoder (fast on Zen 3+ / Intel Haswell+) |
 | `VICTORY_COPY_FILTER = '1'` | Opt-in: skip writing whole 256-byte blocks of a title-to-PC copy whose contents match what was last copied there; `'check'` also reads every skipped block back and verifies it (diagnostic) |
+| `VICTORY_LOCK_HOT = '1'` | Opt-in hot-page locking: pin a bounded budget of our own big blocks (4 MiB and more) with `VirtualLock`, raising the working-set quota first; off by default and A/B owed (see [hot-page locking](#hot-page-locking-opt-in)). `VICTORY_LOCK_HOT_MAX_MB` (default `512`, `0` turns it off) and `VICTORY_LOCK_HOT_MIN_KB` (default `4096`) set the bounds |
 | `VICTORY_APU_ASYNC = '0'` / `VICTORY_DSP_ASYNC = '0'` | Disable multi-threaded Opus decoding (`VICTORY_APU_THREADS`, default 4) or reverb convolution (`VICTORY_DSP_THREADS`, default 2) |
 | `VICTORY_AUDIO_MMCSS = '0'` | Leave the XMA decoder, Opus decoder and DSP threads out of Windows' "Pro Audio" multimedia class (`avrt.dll`); on by default, so a CPU whose cores are all busy does not delay them into a stutter |
 | `VICTORY_LOW_WINDOW_MB = '0'` | Disable the `< 4 GiB` reserved placeholder stretch for the 32-bit graphics heap |
@@ -577,6 +578,44 @@ frame generation (FSR / DLSS) works on the HDR10 swap chain.
 - **Recent RAM cuts:** Reduced process working set by ~10 GiB and private commit by
   ~7.5 GiB via tighter backing pools, write-watched big-block allocation, and optional
   read-only page eviction.
+
+### Hot-page locking (opt-in)
+
+`VICTORY_LOCK_HOT=1` pins a bounded budget of memory **we allocate ourselves** into
+physical memory: big blocks of 4 MiB and more from our own `VirtualAlloc` allocator (the
+large maps, tables and destination buffers our code makes). Before the first
+`VirtualLock` it raises the process's working-set quota to cover the cap; a block's pages
+are unlocked just before the block is given back to the system, and a block kept for
+reuse keeps its pages. When the switch is unset the run is unchanged (the switch is
+read once, at the first big block; after that the allocator sees a cached "off").
+
+What it does *not* do, by design in this first slice:
+
+- **The quota is the limit:** Windows lets a process lock only about its minimum
+  working-set's worth of pages, so the quota is raised first (keeping the process's own
+  hard/soft flags). Where that raise is refused (privilege, or a PC already at its commit
+  limit) the run logs one line and locks nothing; nothing else changes.
+- **Byte cap and floor:** at most `VICTORY_LOCK_HOT_MAX_MB` (default `512`, `0` turns the
+  switch off, up to `4096`) and only blocks of `VICTORY_LOCK_HOT_MIN_KB` (default
+  `4096`) and more. A lock that would take free physical memory or page file inside the
+  1 GiB kept for the rest of the process is refused and counted, never attempted. At
+  most 256 ranges are tracked.
+- **Only private blocks of ours:** the title's own memory, D3D12 resources (host copies,
+  windows of title memory, staging buffers) and every allocation under 1 MiB are not
+  locked in this slice.
+- **No huge pages yet:** these are 4 KiB pages pinned with `VirtualLock`. Large pages
+  (`VirtualAlloc2` with `MEM_LARGE_PAGES`) are a later slice.
+
+**Measurement (A/B owed).** No improvement is claimed yet, and none of this is on by
+default. Measure it on the same build, the same route (`VICTORY_BENCH_HEADING` fixed;
+`VICTORY_BENCH=builtin:cruise` or a saved `[[spot]]` file), once with
+`VICTORY_LOCK_HOT=0` and once with `=1`: page faults a second are logged while each spot
+runs (`BENCH_FAULTS`), and each spot's `BENCH_SPOT_END` and final `BENCH_SCORECARD` line
+carry `page_faults`, `faults_per_s`, `faults_per_frame`, the resident MiB change and the
+frame-time tail (`gt50`, `gt100`, `max_ms`, `p95`/`p99`). The claim to earn is **the same
+average fps with fewer faults per second and no worse tail at the same draw-matched
+spot**; `copystat`'s periodic line carries the same fault rate plus the locked/refused
+counters (`hot pages locked`).
 
 ---
 

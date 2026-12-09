@@ -98,6 +98,225 @@ fn clear_pad_state() {
     set_pad_state(BenchPad::default());
 }
 
+// ---------------------------------------------------------------------------
+// Page-fault metric (per bench spot)
+// ---------------------------------------------------------------------------
+
+/// The process's page-fault count and resident bytes at one moment of a run.
+///
+/// The fault count only grows, so the difference between two samples is what a
+/// spot ran through: the number an A/B of a memory policy (hot-page locking,
+/// `VICTORY_LOCK_HOT`) has to move. "Same fps, fewer faults" is the claim such
+/// a change has to earn at the same spot and route ([`ScoreRow`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FaultSample {
+    /// `PageFaultCount`: soft and hard faults together, since the start.
+    pub page_faults: u64,
+    /// The process's working set (resident bytes) at the sample.
+    pub resident_bytes: u64,
+}
+
+impl FaultSample {
+    /// The process's counters now (zeros where the platform does not say).
+    pub fn now() -> FaultSample {
+        #[cfg(windows)]
+        {
+            FaultSample { page_faults: victory_gpu::page_faults(), resident_bytes: victory_gpu::resident_bytes() }
+        }
+        #[cfg(not(windows))]
+        {
+            FaultSample::default()
+        }
+    }
+
+    /// What came between `start` and this sample.
+    pub fn delta(self, start: FaultSample) -> FaultDelta {
+        let resident = |bytes: u64| i64::try_from(bytes).unwrap_or(i64::MAX);
+        FaultDelta {
+            faults: self.page_faults.saturating_sub(start.page_faults),
+            resident_bytes: resident(self.resident_bytes).saturating_sub(resident(start.resident_bytes)),
+        }
+    }
+}
+
+/// What a stretch of a run did: page faults taken and resident bytes gained
+/// (negative: lost).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FaultDelta {
+    pub faults: u64,
+    pub resident_bytes: i64,
+}
+
+impl FaultDelta {
+    /// Faults a second over `seconds` (0 for a stretch of no time).
+    pub fn per_second(self, seconds: f64) -> f64 {
+        if seconds > 0.0 { self.faults as f64 / seconds } else { 0.0 }
+    }
+
+    /// Faults a frame over `frames` (0 when none were presented).
+    pub fn per_frame(self, frames: u64) -> f64 {
+        if frames > 0 { self.faults as f64 / frames as f64 } else { 0.0 }
+    }
+
+    /// The resident change in KiB (`resident_bytes / 1024`, rounded down).
+    pub fn resident_kib(self) -> i64 {
+        self.resident_bytes / 1024
+    }
+}
+
+/// Hot-page locking now (bytes, blocks, refused, too small): from
+/// `VICTORY_LOCK_HOT`, all zeros when it is off.
+fn hot_lock_totals() -> [u64; 4] {
+    #[cfg(windows)]
+    {
+        victory_gpu::hot_lock_stats()
+    }
+    #[cfg(not(windows))]
+    {
+        [0; 4]
+    }
+}
+
+/// One measured spot of a benchmark run: its frame times (the numbers
+/// `BENCH_SPOT_END` gives) and the page faults it took. Written as one
+/// `BENCH_SCORECARD` line, and read back by [`ScoreRow::parse`] so an A/B can
+/// compare runs by spot.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ScoreRow {
+    pub spot: String,
+    pub seconds: f64,
+    pub frames: u64,
+    pub avg_fps: f64,
+    pub p1_low: f64,
+    pub p95_ms: f64,
+    pub p99_ms: f64,
+    pub max_ms: f64,
+    pub gt50: u64,
+    pub gt100: u64,
+    /// Page faults taken during the spot.
+    pub faults: u64,
+    pub faults_per_s: f64,
+    /// Working set change over the spot, in KiB.
+    pub resident_delta_kib: i64,
+    /// Bytes pinned by `VICTORY_LOCK_HOT` at the spot's end, and blocks
+    /// refused so far.
+    pub hot_locked_kib: u64,
+    pub hot_refused: u64,
+}
+
+impl ScoreRow {
+    /// The spot's `BENCH_SCORECARD` line. The spot's name is last: it may
+    /// have spaces (a `[[spot]]` name read from a bookmarks file).
+    pub fn line(&self) -> String {
+        format!(
+            "BENCH_SCORECARD seconds={:.2} frames={} avg_fps={:.2} p1_low={:.2} p95_ms={:.1} p99_ms={:.1} \
+             max_ms={:.1} gt50={} gt100={} faults={} faults_per_s={:.2} resident_delta_kib={} \
+             hot_locked_kib={} hot_refused={} spot={}",
+            self.seconds,
+            self.frames,
+            self.avg_fps,
+            self.p1_low,
+            self.p95_ms,
+            self.p99_ms,
+            self.max_ms,
+            self.gt50,
+            self.gt100,
+            self.faults,
+            self.faults_per_s,
+            self.resident_delta_kib,
+            self.hot_locked_kib,
+            self.hot_refused,
+            self.spot,
+        )
+    }
+
+    /// The row a `BENCH_SCORECARD` line holds, `None` for any other line or a
+    /// malformed one.
+    pub fn parse(line: &str) -> Option<ScoreRow> {
+        let rest = line.trim().strip_prefix("BENCH_SCORECARD")?.trim_start();
+        let at = rest.find("spot=")?;
+        let mut row = ScoreRow { spot: rest[at + "spot=".len()..].to_owned(), ..ScoreRow::default() };
+        for field in rest[..at].split_whitespace() {
+            let (key, value) = field.split_once('=')?;
+            match key {
+                "seconds" => row.seconds = value.parse().ok()?,
+                "frames" => row.frames = value.parse().ok()?,
+                "avg_fps" => row.avg_fps = value.parse().ok()?,
+                "p1_low" => row.p1_low = value.parse().ok()?,
+                "p95_ms" => row.p95_ms = value.parse().ok()?,
+                "p99_ms" => row.p99_ms = value.parse().ok()?,
+                "max_ms" => row.max_ms = value.parse().ok()?,
+                "gt50" => row.gt50 = value.parse().ok()?,
+                "gt100" => row.gt100 = value.parse().ok()?,
+                "faults" => row.faults = value.parse().ok()?,
+                "faults_per_s" => row.faults_per_s = value.parse().ok()?,
+                "resident_delta_kib" => row.resident_delta_kib = value.parse().ok()?,
+                "hot_locked_kib" => row.hot_locked_kib = value.parse().ok()?,
+                "hot_refused" => row.hot_refused = value.parse().ok()?,
+                _ => return None,
+            }
+        }
+        Some(row)
+    }
+}
+
+/// The row of a spot that just finished: its frame samples and the faults
+/// between the two samples taken around it.
+fn score_row(spot: &str, elapsed: f64, frames: u64, samples: &[f64], start: FaultSample, end: FaultSample) -> ScoreRow {
+    let (p1_low, p95_ms, p99_ms, max_ms, gt50, gt100) = summarize_frametimes(samples);
+    let faults = end.delta(start);
+    let hot = hot_lock_totals();
+    ScoreRow {
+        spot: spot.to_owned(),
+        seconds: elapsed,
+        frames,
+        avg_fps: if elapsed > 0.0 { frames as f64 / elapsed } else { 0.0 },
+        p1_low,
+        p95_ms,
+        p99_ms,
+        max_ms,
+        gt50: gt50 as u64,
+        gt100: gt100 as u64,
+        faults: faults.faults,
+        faults_per_s: faults.per_second(elapsed),
+        resident_delta_kib: faults.resident_kib(),
+        hot_locked_kib: hot[0] >> 10,
+        hot_refused: hot[2],
+    }
+}
+
+/// The soft-fault rate during a spot, every second while it runs: the number
+/// to watch move between two runs of the same route.
+fn log_faults(spot: &str, start: FaultSample, elapsed: f64, frames: u64) {
+    let now = FaultSample::now();
+    let delta = now.delta(start);
+    tracing::info!(
+        spot = %spot,
+        elapsed_s = format_args!("{elapsed:.1}"),
+        page_faults = delta.faults,
+        faults_per_s = format_args!("{:.1}", delta.per_second(elapsed)),
+        faults_per_frame = format_args!("{:.1}", delta.per_frame(frames)),
+        resident_mb = (delta.resident_bytes >> 20),
+        "BENCH_FAULTS: page faults since the spot began"
+    );
+}
+
+/// Logs the measured spots' rows at the end of a run: one `BENCH_SCORECARD`
+/// line each, for A/B by spot.
+fn log_scorecard(rows: &[ScoreRow]) {
+    if rows.is_empty() {
+        return;
+    }
+    tracing::info!(
+        spots = rows.len(),
+        "BENCH_SCORECARD: measured spots; A/B the same route and draw-matched spot, and compare \
+         faults_per_s and gt50/gt100/max_ms (VICTORY_LOCK_HOT=1 against 0)"
+    );
+    for row in rows {
+        tracing::info!("{}", row.line());
+    }
+}
+
 /// Maps a human button name (case-insensitive) to its GameInput bit.
 pub fn parse_button(name: &str) -> Option<u32> {
     match name.trim().to_ascii_uppercase().as_str() {
@@ -1449,6 +1668,8 @@ mod title {
         );
         let run_start = Instant::now();
         let mut freed_once = false;
+        // The measured spots' rows, logged as the scorecard when the run ends.
+        let mut scorecard: Vec<ScoreRow> = Vec::new();
         for (idx, step) in cfg.steps.iter().enumerate() {
             match step {
                 Step::WaitWorld { press_a, timeout_s, settle_s } => {
@@ -1655,12 +1876,15 @@ mod title {
                     }
                     GLIDE_ACTIVE.store(true, Relaxed);
                     let frames_start = crate::frames_begun();
+                    let faults_start = FaultSample::now();
                     if *measure {
                         victory_gpu::bench_sample_begin();
                         tracing::info!(
                             spot = %name,
                             seconds = format_args!("{dur_s:.2}"),
                             frames_start,
+                            page_faults = faults_start.page_faults,
+                            resident_mb = (faults_start.resident_bytes >> 20),
                             x = glide_start.0,
                             y = glide_start.1,
                             z = glide_start.2,
@@ -1669,8 +1893,14 @@ mod title {
                     }
                     // Keep gliding until duration elapses; fall back to task-queue stepping
                     // if `update_point` is disabled or stalled for >100 ms.
+                    let mut next_faults_log = 1.0f64;
                     while started_at.elapsed() < duration {
                         std::thread::sleep(Duration::from_millis(33));
+                        let elapsed = started_at.elapsed().as_secs_f64();
+                        if *measure && elapsed >= next_faults_log {
+                            next_faults_log += 1.0;
+                            log_faults(name, faults_start, elapsed, crate::frames_begun().saturating_sub(frames_start));
+                        }
                         let stale = {
                             let guard = ACTIVE_GLIDE.lock().unwrap_or_else(|e| e.into_inner());
                             guard.as_ref().is_some_and(|g| g.last_step_at.elapsed() > Duration::from_millis(100))
@@ -1704,6 +1934,8 @@ mod title {
                         let delta_frames = frames_end.saturating_sub(frames_start);
                         let avg_fps = if elapsed > 0.0 { delta_frames as f64 / elapsed } else { 0.0 };
                         let (p1_low, p95_ms, p99_ms, max_ms, gt50, gt100) = summarize_frametimes(&glide_samples);
+                        let faults_end = FaultSample::now();
+                        let faults = faults_end.delta(faults_start);
                         tracing::info!(
                             spot = %name,
                             elapsed_s = format_args!("{elapsed:.2}"),
@@ -1715,8 +1947,14 @@ mod title {
                             max_ms = format_args!("{max_ms:.1}"),
                             gt50,
                             gt100,
+                            page_faults = faults.faults,
+                            faults_per_s = format_args!("{:.1}", faults.per_second(elapsed)),
+                            faults_per_frame = format_args!("{:.1}", faults.per_frame(delta_frames)),
+                            resident_start_mb = (faults_start.resident_bytes >> 20),
+                            resident_end_mb = (faults_end.resident_bytes >> 20),
                             "BENCH_SPOT_END"
                         );
+                        scorecard.push(score_row(name, elapsed, delta_frames, &glide_samples, faults_start, faults_end));
                     }
                 }
                 Step::Measure { name, settle_s, seconds } => {
@@ -1725,25 +1963,46 @@ mod title {
                         std::thread::sleep(Duration::from_secs_f64(*settle_s));
                     }
                     let frames_start = crate::frames_begun();
+                    let faults_start = FaultSample::now();
                     let pose_start = read_player_pose(base).map(|(p, _)| p);
                     victory_gpu::bench_sample_begin();
                     tracing::info!(
                         spot = %name,
                         seconds,
                         frames_start,
+                        page_faults = faults_start.page_faults,
+                        resident_mb = (faults_start.resident_bytes >> 20),
                         x = pose_start.map(|p| p.x).unwrap_or(f32::NAN),
                         y = pose_start.map(|p| p.y).unwrap_or(f32::NAN),
                         z = pose_start.map(|p| p.z).unwrap_or(f32::NAN),
                         "BENCH_SPOT_START"
                     );
                     let measure_start = Instant::now();
-                    std::thread::sleep(Duration::from_secs_f64((*seconds).max(0.1)));
+                    let total = Duration::from_secs_f64((*seconds).max(0.1));
+                    // Sleep in whole-second steps so the fault rate can be
+                    // logged while the spot runs, not only at its end.
+                    let mut logged = 0u32;
+                    loop {
+                        let left = total.saturating_sub(measure_start.elapsed());
+                        if left.is_zero() {
+                            break;
+                        }
+                        std::thread::sleep(left.min(Duration::from_secs(1)));
+                        let elapsed = measure_start.elapsed().as_secs_f64();
+                        if elapsed >= f64::from(logged + 1) && elapsed + 0.05 < total.as_secs_f64() {
+                            logged += 1;
+                            let frames = crate::frames_begun().saturating_sub(frames_start);
+                            log_faults(name, faults_start, elapsed, frames);
+                        }
+                    }
                     let samples = victory_gpu::bench_sample_end();
                     let elapsed = measure_start.elapsed().as_secs_f64();
                     let frames_end = crate::frames_begun();
                     let delta_frames = frames_end.saturating_sub(frames_start);
                     let avg_fps = if elapsed > 0.0 { delta_frames as f64 / elapsed } else { 0.0 };
                     let (p1_low, p95_ms, p99_ms, max_ms, gt50, gt100) = summarize_frametimes(&samples);
+                    let faults_end = FaultSample::now();
+                    let faults = faults_end.delta(faults_start);
                     tracing::info!(
                         spot = %name,
                         elapsed_s = format_args!("{elapsed:.2}"),
@@ -1755,8 +2014,14 @@ mod title {
                         max_ms = format_args!("{max_ms:.1}"),
                         gt50,
                         gt100,
+                        page_faults = faults.faults,
+                        faults_per_s = format_args!("{:.1}", faults.per_second(elapsed)),
+                        faults_per_frame = format_args!("{:.1}", faults.per_frame(delta_frames)),
+                        resident_start_mb = (faults_start.resident_bytes >> 20),
+                        resident_end_mb = (faults_end.resident_bytes >> 20),
                         "BENCH_SPOT_END"
                     );
+                    scorecard.push(score_row(name, elapsed, delta_frames, &samples, faults_start, faults_end));
                 }
                 Step::Exit => {
                     tracing::info!(
@@ -1764,6 +2029,7 @@ mod title {
                         "BENCH_COMPLETE: flushing caches and exiting cleanly"
                     );
                     clear_pad_state();
+                    log_scorecard(&scorecard);
                     crate::known_pipelines::flush();
                     victory_recomp::log_summary();
                     std::thread::sleep(Duration::from_millis(500));
@@ -1773,6 +2039,7 @@ mod title {
             }
         }
         clear_pad_state();
+        log_scorecard(&scorecard);
         tracing::info!(
             total_s = format_args!("{:.1}", run_start.elapsed().as_secs_f64()),
             "BENCH_COMPLETE: all steps finished"
@@ -2117,6 +2384,66 @@ mod tests {
         assert_eq!(pad_state(), Some(p));
         clear_pad_state();
         assert_eq!(pad_state(), None);
+    }
+
+    /// Fault deltas are the growth between two samples: the measure a memory
+    /// policy has to move, with no wrap when a counter reads the same or back.
+    #[test]
+    fn fault_deltas_are_the_faults_between_the_samples() {
+        let start = FaultSample { page_faults: 1_000, resident_bytes: 512 << 20 };
+        let end = FaultSample { page_faults: 1_060, resident_bytes: 520 << 20 };
+        let delta = end.delta(start);
+        assert_eq!(delta.faults, 60);
+        assert_eq!(delta.resident_kib(), 8 << 10);
+        assert!((delta.per_second(2.0) - 30.0).abs() < 1e-9);
+        assert!((delta.per_frame(60) - 1.0).abs() < 1e-9);
+        assert_eq!(delta.per_second(0.0), 0.0);
+        assert_eq!(delta.per_frame(0), 0.0);
+        assert_eq!(start.delta(end).faults, 0, "a count that stepped back counts nothing");
+        assert_eq!(FaultSample::default().delta(FaultSample::default()), FaultDelta::default());
+    }
+
+    /// The scorecard line and its parser agree: an A/B of two runs' log lines
+    /// can compare spots field by field, spaces in a spot's name included.
+    #[test]
+    fn scorecard_lines_round_trip_by_spot() {
+        let row = ScoreRow {
+            spot: "downtown, west bridge".to_owned(),
+            seconds: 12.0,
+            frames: 725,
+            avg_fps: 60.42,
+            p1_low: 55.15,
+            p95_ms: 17.2,
+            p99_ms: 18.3,
+            max_ms: 41.0,
+            gt50: 2,
+            gt100: 0,
+            faults: 12_345,
+            faults_per_s: 1028.75,
+            resident_delta_kib: -2048,
+            hot_locked_kib: 262_144,
+            hot_refused: 3,
+        };
+        let line = row.line();
+        assert!(line.starts_with("BENCH_SCORECARD "), "{line}");
+        assert!(line.ends_with("spot=downtown, west bridge"), "{line}");
+        let parsed = ScoreRow::parse(&line).expect("the line the row wrote parses back");
+        assert_eq!(parsed, row);
+    }
+
+    /// Only a `BENCH_SCORECARD` line parses, and a malformed one is refused
+    /// rather than half read.
+    #[test]
+    fn the_scorecard_parser_refuses_other_lines() {
+        assert!(ScoreRow::parse("BENCH_SPOT_END spot=x faults=10").is_none());
+        assert!(ScoreRow::parse("BENCH_SCORECARD").is_none());
+        assert!(ScoreRow::parse("BENCH_SCORECARD seconds=not-a-number spot=x").is_none());
+        assert!(ScoreRow::parse("BENCH_SCORECARD unknown=1 spot=x").is_none());
+        let line = "BENCH_SCORECARD seconds=1.00 frames=60 avg_fps=60.00 p1_low=55.00 p95_ms=17.0 \
+                    p99_ms=18.0 max_ms=20.0 gt50=0 gt100=0 faults=5 faults_per_s=5.0 \
+                    resident_delta_kib=0 hot_locked_kib=0 hot_refused=0 spot=spawn";
+        let row = ScoreRow::parse(line).expect("a whole row");
+        assert_eq!((row.spot.as_str(), row.faults, row.frames), ("spawn", 5, 60));
     }
 
     #[cfg(all(windows, target_arch = "x86_64"))]

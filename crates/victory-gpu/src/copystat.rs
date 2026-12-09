@@ -1213,8 +1213,10 @@ fn log_memory() {
     );
     // Round 2: what the view table still holds and what goes around it,
     // what host lists cost, the card's share that is the layer's own or
-    // the title's no more, and which big blocks are ours.
+    // the title's no more, which big blocks are ours, and what hot-page
+    // locking (`VICTORY_LOCK_HOT`) pins of them.
     let lists: Vec<u64> = crate::host::LISTS.iter().map(|l| l.load(Relaxed)).collect();
+    let hot = crate::hotlock::totals();
     crate::descriptor::say_shapes();
     tracing::info!(
         "memory, more: views named whole in their records since the start: {} constant buffer \
@@ -1224,7 +1226,9 @@ fn log_memory() {
          lists were made; twins of depth textures: {:.0} MB; host copies of \
          placed textures whose title memory is not mapped any more (estimate): {:.0} MB, of \
          them still shown by a descriptor slot {:.0} MB; the pipeline library's mapped file \
-         let go from memory so far: {:.0} MB; our own blocks of 32 MB and more, in MB: {}",
+         let go from memory so far: {:.0} MB; our own blocks of 32 MB and more, in MB: {}; hot \
+         pages locked (VICTORY_LOCK_HOT): {:.0} MB in {} blocks, {} refused, {} smaller than the \
+         minimum",
         views[6],
         views[7],
         views[3],
@@ -1238,6 +1242,10 @@ fn log_memory() {
         mb(census[9]),
         mb(kept[6]),
         big_blocks(),
+        mb(hot[0]),
+        hot[1],
+        hot[2],
+        hot[3],
     );
     // Round 3: whether windows hold the same memory more than once (they
     // can, once they are cut finer than 4 MiB), and how many host lists
@@ -1481,17 +1489,7 @@ pub(crate) fn presented() {
 }
 
 fn page_faults() -> u64 {
-    use windows_sys::Win32::System::ProcessStatus::{
-        K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
-    };
-    use windows_sys::Win32::System::Threading::GetCurrentProcess;
-    let mut c = PROCESS_MEMORY_COUNTERS {
-        cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
-        ..Default::default()
-    };
-    // SAFETY: our own process and a sized structure.
-    unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) };
-    u64::from(c.PageFaultCount)
+    crate::pgfault::page_faults()
 }
 
 /// Logs the counters per frame, and the ranges that took most bytes. The
@@ -1503,17 +1501,24 @@ pub(crate) fn log(frames: f64) {
     let counted = taken(C::Frames as usize);
     let frames = if counted > 0 { counted as f64 } else { frames };
     static FAULTS: AtomicU64 = AtomicU64::new(0);
+    // When the last line took its fault count: the line also says a second's.
+    static FAULT_AT: AtomicU64 = AtomicU64::new(0);
     let faults = page_faults();
     let faults = faults - FAULTS.swap(faults, Relaxed).min(faults);
+    let now = now_us();
+    let fault_seconds = now.saturating_sub(FAULT_AT.swap(now, Relaxed));
+    let faults_a_second =
+        if fault_seconds >= 200_000 { faults as f64 * 1e6 / fault_seconds as f64 } else { 0.0 };
     let c: Vec<f64> = (0..COUNTERS).map(|i| taken(i) as f64 / frames).collect();
     let mb = |v: f64| v / 1e6;
     let ms = |v: f64| v / 1e3;
     tracing::info!(
         "copies per frame: {:.1} submissions; {:.0} title copies {:.1} MB; {:.0} refreshes {:.1} MB, \
          {:.0} skipped {:.1} MB; {:.0} runs {:.1} ms; {:.0} queries {:.2} ms, moves {:.2} ms, \
-         {:.2} MB unmapped; {:.0} page faults; {:.0} watches {:.2} ms, {:.1} MB checked, {:.1} MB \
-         unchanged; {:.1} fallbacks; {:.0} guard faults; textures {:.1} MB watched and \
-         changed, {:.1} MB hashed, {:.1} MB of them changed, {:.1} changes the guard did not see",
+         {:.2} MB unmapped; {:.0} page faults ({:.0} a second, {:.0} MB resident); {:.0} watches \
+         {:.2} ms, {:.1} MB checked, {:.1} MB unchanged; {:.1} fallbacks; {:.0} guard faults; \
+         textures {:.1} MB watched and changed, {:.1} MB hashed, {:.1} MB of them changed, {:.1} \
+         changes the guard did not see",
         c[C::Submissions as usize],
         c[C::Copies as usize],
         mb(c[C::CopyBytes as usize]),
@@ -1528,6 +1533,8 @@ pub(crate) fn log(frames: f64) {
         ms(c[C::MoveUs as usize]),
         mb(c[C::Unmapped as usize]),
         faults as f64 / frames,
+        faults_a_second,
+        crate::pgfault::resident_bytes() >> 20,
         c[C::Watches as usize],
         ms(c[C::WatchUs as usize]),
         mb(c[C::Checked as usize]),

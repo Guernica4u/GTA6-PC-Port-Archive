@@ -35,6 +35,10 @@ mod compose;
 pub mod console;
 #[cfg(windows)]
 mod bigalloc;
+#[cfg(windows)]
+mod hotlock;
+#[cfg(windows)]
+mod pgfault;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod copystat;
 #[cfg(all(windows, feature = "diagnostics"))]
@@ -202,6 +206,28 @@ fn borderless_cell() -> &'static std::sync::atomic::AtomicBool {
 /// Frames the title has begun (its frame waits that ended), for logs.
 pub fn frames_begun() -> u64 {
     frame::current()
+}
+
+/// The process's page fault count since it started (soft and hard faults
+/// together), the acceptance measure for hot-page locking and the bench's
+/// per-spot metric; 0 when Windows will not say.
+#[cfg(windows)]
+pub fn page_faults() -> u64 {
+    pgfault::page_faults()
+}
+
+/// The process's working set (resident bytes) now; 0 when Windows will not
+/// say.
+#[cfg(windows)]
+pub fn resident_bytes() -> u64 {
+    pgfault::resident_bytes()
+}
+
+/// Hot-page locking now (`VICTORY_LOCK_HOT`): locked bytes and blocks, blocks
+/// refused, blocks too small to lock; all zero when the switch is off.
+#[cfg(windows)]
+pub fn hot_lock_stats() -> [u64; 4] {
+    hotlock::totals()
 }
 
 /// Begins collecting per-frame deltas (in ms) for automated benchmarks.
