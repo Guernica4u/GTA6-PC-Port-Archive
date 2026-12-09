@@ -677,7 +677,11 @@ fn apply_aside(physical: &mut Physical, wanted: Vec<(usize, Option<Slice>)>) -> 
             }
             let old = match want {
                 Some(slice) => {
-                    table.insert(at, Entry { slice: slice.clone(), mapped: false, own, busy: false }).map(|e| e.slice)
+                    // Keep newly inserted entries `busy: true` until
+                    // `title_memory_soft_batch` finishes publishing `SOFT = true`
+                    // so a concurrent `map_now()` cannot fault, map, and clear
+                    // `SOFT` before the batch runs.
+                    table.insert(at, Entry { slice: slice.clone(), mapped: false, own, busy: true }).map(|e| e.slice)
                 }
                 None => {
                     if own {
@@ -705,8 +709,12 @@ fn apply_aside(physical: &mut Physical, wanted: Vec<(usize, Option<Slice>)>) -> 
     }
     // Notify GPU soft-table state OUTSIDE `TABLE.write()` in one batched call so
     // refresh/texture readers are never stalled behind GPU `STAMPS` / `FINALS` /
-    // descriptor locks.
-    victory_gpu::title_memory_soft_batch(&soft_removed, &soft_added);
+    // descriptor locks. Newly-added entries stay `busy = true` across this call
+    // so `map_now()` cannot race ahead and flip `SOFT` before the batch completes.
+    {
+        let _clear_busy = ClearAddedBusy(&soft_added);
+        victory_gpu::title_memory_soft_batch(&soft_removed, &soft_added);
+    }
     // A page that shows another now and whose old view is still to be unmapped
     // (by this call or an earlier one): the view first (no table lock held, and nobody maps the page meanwhile but
     // who finds it settled: the entry is not told of yet, and a fault there
@@ -1085,7 +1093,7 @@ fn apply(physical: &mut Physical, wanted: Vec<(usize, Option<Slice>)>) {
                             slice: slice.clone(),
                             mapped: false,
                             own,
-                            busy: false,
+                            busy: true,
                         },
                     )
                     .map(|e| e.slice),
@@ -1109,7 +1117,10 @@ fn apply(physical: &mut Physical, wanted: Vec<(usize, Option<Slice>)>) {
         }
         CHANGING.set(false);
     }
-    victory_gpu::title_memory_soft_batch(&soft_removed, &soft_added);
+    {
+        let _clear_busy = ClearAddedBusy(&soft_added);
+        victory_gpu::title_memory_soft_batch(&soft_removed, &soft_added);
+    }
     count(0, changed.len() as u64);
     // The notes, as for a mapping (`super::prepare`, `super::tell`); runs of
     // addresses told at once, as their guards' lock is waited for each time.
@@ -1702,6 +1713,25 @@ fn map_now(page: usize) -> bool {
     done
 }
 
+/// RAII guard clearing `Entry::busy` on pages newly inserted into [`TABLE`]
+/// once `victory_gpu::title_memory_soft_batch` finishes (even on panic),
+/// preventing `map_now()` from racing ahead of the out-of-lock GPU batch.
+struct ClearAddedBusy<'a>(&'a [usize]);
+
+impl Drop for ClearAddedBusy<'_> {
+    fn drop(&mut self) {
+        if self.0.is_empty() {
+            return;
+        }
+        let mut table = table_mut();
+        for &at in self.0 {
+            if let Some(e) = table.get_mut(&at) {
+                e.busy = false;
+            }
+        }
+    }
+}
+
 /// This thread maps the page at `page` ([`map_now`]): the entry's mark, and the
 /// count of those that map, until it is done or (a panic) gives up. A mark that
 /// stays would have every call of the title's there wait for ever.
@@ -2200,8 +2230,8 @@ fn read_write_run_with(
             }
         }
         ops.clear();
-        sections.clear();
         if write || result == 0 {
+            sections.clear();
             return result;
         }
         // Re-validate COMING_SLICES (via lock-free bloom first) and TABLE_EPOCH
@@ -2217,16 +2247,19 @@ fn read_write_run_with(
                 read_keys.iter().any(|k| active.contains_key(k))
             };
         if raced_coming {
+            sections.clear();
             victory_gpu::title_memory_coming_raced(title, len);
             return 0;
         }
         if TABLE_EPOCH.load(Ordering::Acquire) == epoch {
+            sections.clear();
             return result;
         }
         // Global `TABLE_EPOCH` advanced (usually from an unrelated streaming
         // remap elsewhere in the 24 GiB VA space): verify in ~1 us whether our
         // exact `[first_page..=last_page]` run still maps to `read_keys` before
         // discarding a multi-megabyte copy or falling back to sparse reads.
+        // Keep `sections` alive across this check to prevent handle-reuse ABA.
         let same_mappings = {
             let table = table();
             let mut expected_page = first_page;
@@ -2246,6 +2279,7 @@ fn read_write_run_with(
             }
             matched == read_keys.len()
         };
+        sections.clear();
         if same_mappings {
             return result;
         }
