@@ -228,6 +228,117 @@ fn new_key_press(held: &[u8]) -> bool {
     pressed
 }
 
+/// How long a tap the title has not read yet stays reported as held. The
+/// title reads the held keys once a frame, so a press and release that both
+/// land between two reads must wait for the next one; the bound keeps a tap no
+/// one reads (a paused or busy title) from sticking.
+const TAP_HOLD: Duration = Duration::from_millis(100);
+
+/// The most unread taps the latch keeps at once: a tap is one key going down
+/// and up between two reads, so this many at once is a stuck keyboard, not
+/// play.
+const MOST_TAPS: usize = 8;
+
+/// A press and a release that both landed between two reads of the title's.
+/// The title samples the held keys once a frame (its current reading), so all
+/// it would see is the release. The latch reports the key held once more,
+/// until the title reads a reading or [`TAP_HOLD`] passes after the release,
+/// whichever comes first: a short tap is never lost, and one no one reads does
+/// not stick. Allocation-free and bounded (`MOST_TAPS` keys, 256 virtual keys).
+struct TapLatch {
+    /// Keys held at the last sample.
+    down: [bool; 256],
+    /// Keys pressed since the title last read a reading.
+    unread: [bool; 256],
+    /// The state of the press of a key in `unread` (scan code and character).
+    pressed: [KeyState; 256],
+    /// The unread presses already released: reported held until read.
+    taps: [KeyState; MOST_TAPS],
+    taps_len: usize,
+    /// When the oldest of `taps` was released (the [`TAP_HOLD`] clock).
+    released_at: Option<Instant>,
+    /// The title's reads seen at the last sample.
+    reads: u64,
+}
+
+impl Default for TapLatch {
+    fn default() -> Self {
+        TapLatch {
+            down: [false; 256],
+            unread: [false; 256],
+            pressed: std::array::from_fn(|_| KeyState::default()),
+            taps: [KeyState::default(); MOST_TAPS],
+            taps_len: 0,
+            released_at: None,
+            reads: 0,
+        }
+    }
+}
+
+impl TapLatch {
+    /// Samples the host's held `keys`, the number of readings the title has
+    /// read so far, and the time. `keys` becomes what to publish: the held
+    /// keys plus the unread taps still within [`TAP_HOLD`].
+    fn sample(&mut self, keys: &mut Vec<KeyState>, reads: u64, now: Instant) {
+        // The title read a reading since the last sample: it saw every key
+        // held then, and every tap was held for it.
+        if reads != self.reads {
+            self.reads = reads;
+            self.unread = [false; 256];
+            self.let_go();
+        }
+        // A tap the title did not come back for in time is dropped: the next
+        // sample publishes the release, and nothing sticks.
+        if self
+            .released_at
+            .is_some_and(|at| now.saturating_duration_since(at) >= TAP_HOLD)
+        {
+            self.let_go();
+        }
+        let mut held = [false; 256];
+        for key in keys.iter() {
+            let at = usize::from(key.virtual_key);
+            held[at] = true;
+            if !self.down[at] {
+                self.unread[at] = true;
+                self.pressed[at] = *key;
+            }
+        }
+        // A press released before the title read it is a tap: the release has
+        // to keep reporting the press for it.
+        for vk in 0..256 {
+            if !self.down[vk] || held[vk] || !self.unread[vk] {
+                continue;
+            }
+            self.unread[vk] = false;
+            let key = self.pressed[vk];
+            if self.taps_len < MOST_TAPS
+                && !self.taps[..self.taps_len]
+                    .iter()
+                    .any(|tap| tap.virtual_key == key.virtual_key)
+            {
+                self.taps[self.taps_len] = key;
+                self.taps_len += 1;
+                self.released_at.get_or_insert(now);
+            }
+        }
+        self.down = held;
+        for i in 0..self.taps_len {
+            let tap = self.taps[i];
+            // A key pressed again is reported by the press itself.
+            if !held[usize::from(tap.virtual_key)] {
+                keys.push(tap);
+            }
+        }
+    }
+
+    /// Forgets the unread taps: the title read them, or they waited too long.
+    fn let_go(&mut self) {
+        self.taps_len = 0;
+        self.released_at = None;
+    }
+}
+
 #[cfg(windows)]
 fn note_device(device: victory_core::pad::ActiveDevice) {
     if victory_core::pad::note_input_device(device) {
@@ -1077,6 +1188,9 @@ struct State {
     pending: Vec<Event>,
     /// Device callbacks running now: token and thread.
     running: Vec<(u64, ThreadId)>,
+    /// Taps (a press and release between two of the title's reads) kept for
+    /// the title's next read, so it never sees only the release.
+    taps: TapLatch,
 }
 
 pub struct Hub {
@@ -1088,6 +1202,9 @@ pub struct Hub {
     /// The title sees one pad ([`one_pad`]).
     one_pad: bool,
     state: Mutex<State>,
+    /// How many readings the title has read, so [`TapLatch`] knows its presses
+    /// were seen (any read is one frame of input sampled).
+    reads: AtomicU64,
     /// A device callback returned.
     returned: Condvar,
 }
@@ -1124,7 +1241,9 @@ impl Hub {
                 callbacks: Vec::new(),
                 pending: Vec::new(),
                 running: Vec::new(),
+                taps: TapLatch::default(),
             }),
+            reads: AtomicU64::new(0),
             returned: Condvar::new(),
         }));
         // SAFETY: just allocated and never freed; nothing else sees it yet.
@@ -1210,9 +1329,15 @@ impl Hub {
                     *pad = merged(*pad, synth);
                 }
         }
-        let events = self
-            .state()
-            .poll(&self.devices, self.one_pad, pads, keys, mouse);
+        let events = self.state().poll(
+            &self.devices,
+            self.one_pad,
+            pads,
+            keys,
+            mouse,
+            captured,
+            self.reads.load(Ordering::Relaxed),
+        );
         self.deliver(events);
     }
 
@@ -1252,16 +1377,27 @@ impl Hub {
 }
 
 impl State {
+    #[allow(clippy::too_many_arguments)]
     fn poll(
         &mut self,
         devices: &[Device; DEVICES],
         one_pad: bool,
         pads: [Option<PadState>; PADS],
-        keys: Vec<KeyState>,
+        mut keys: Vec<KeyState>,
         mouse: PadState,
+        captured: bool,
+        reads: u64,
     ) -> Vec<Event> {
         let now = now();
         let mut events = std::mem::take(&mut self.pending);
+        // The overlay's menu or the phone has the input: no tap of the title's
+        // waits there.
+        if captured {
+            self.taps = TapLatch::default();
+        }
+        // A press and release between two of the title's reads stays held for
+        // its next read, so it does not see only the release.
+        self.taps.sample(&mut keys, reads, Instant::now());
         // At the wheel (`VICTORY_KEYBOARD_DRIVING=1`): W / S gas / brake,
         // Shift / Ctrl lean, and the mouse buttons the shoulders. One call;
         // with the switch off it is one atomic load and the pad is unchanged.
@@ -1440,6 +1576,10 @@ extern "system" fn current_reading(
         sequence = found.map(|r| r.sequence),
         "current reading"
     );
+    if found.is_some() {
+        // The title sampled this frame's input: a tap the latch held was read.
+        hub.reads.fetch_add(1, Ordering::Relaxed);
+    }
     hand(out, found)
 }
 
@@ -1488,6 +1628,10 @@ fn relative(
             .filter(|r| r.sequence < reference.sequence)
             .find(wanted)
     };
+    if found.is_some() {
+        // The title walked to a reading: it has sampled the input.
+        hub.reads.fetch_add(1, Ordering::Relaxed);
+    }
     hand(out, found)
 }
 extern "system" fn next_reading(
@@ -2873,6 +3017,116 @@ mod tests {
         assert_eq!(current(hub, GAMEPAD_KIND, KEYBOARD), Err(READING_NOT_FOUND));
     }
 
+    /// A press and release that both land between two of the title's reads:
+    /// the title is handed the press once more instead of only the release.
+    #[test]
+    fn a_tap_between_two_reads_is_held_once() {
+        let t = Instant::now();
+        let mut latch = TapLatch::default();
+        let x = key(b'X');
+        // Press sampled; the title reads nothing between the two samples.
+        let mut keys = vec![x];
+        latch.sample(&mut keys, 0, t);
+        assert_eq!(keys, [x], "a press is a hold as before");
+        // Released between the title's reads: the press waits for one.
+        let mut keys = Vec::new();
+        latch.sample(&mut keys, 0, t + POLL);
+        assert_eq!(keys, [x], "the tap is still reported held");
+        // The title read it: the next sample publishes the release.
+        let mut keys = Vec::new();
+        latch.sample(&mut keys, 1, t + POLL * 2);
+        assert!(keys.is_empty(), "read once, then released");
+    }
+
+    /// A tap the title does not read within [`TAP_HOLD`] is dropped, so a tap
+    /// no one reads cannot stick.
+    #[test]
+    fn a_tap_no_one_reads_is_dropped_after_the_bound() {
+        let t = Instant::now();
+        let mut latch = TapLatch::default();
+        let x = key(b'X');
+        let mut keys = vec![x];
+        latch.sample(&mut keys, 0, t);
+        assert_eq!(keys, [x]);
+        let mut keys = Vec::new();
+        latch.sample(&mut keys, 0, t + POLL);
+        assert_eq!(keys, [x]);
+        // Still unread, just inside the bound: held.
+        let mut keys = Vec::new();
+        latch.sample(&mut keys, 0, t + POLL + TAP_HOLD - Duration::from_millis(1));
+        assert_eq!(keys, [x]);
+        // Past it: released, so nothing sticks.
+        let mut keys = Vec::new();
+        latch.sample(&mut keys, 0, t + POLL + TAP_HOLD);
+        assert!(keys.is_empty(), "the release comes after the bound");
+    }
+
+    /// A press held across a read, and its release after it, are unchanged: no
+    /// tap is invented for a key the title already saw held.
+    #[test]
+    fn a_normal_press_and_release_are_unchanged() {
+        let t = Instant::now();
+        let mut latch = TapLatch::default();
+        let x = key(b'X');
+        let mut keys = vec![x];
+        latch.sample(&mut keys, 0, t);
+        assert_eq!(keys, [x]);
+        // Held while the title reads it.
+        let mut keys = vec![x];
+        latch.sample(&mut keys, 1, t + POLL);
+        assert_eq!(keys, [x]);
+        // Released after the read: just the release.
+        let mut keys = Vec::new();
+        latch.sample(&mut keys, 1, t + POLL * 2);
+        assert!(keys.is_empty());
+    }
+
+    /// Two keys tapped between reads are both held for the next read.
+    #[test]
+    fn two_taps_are_each_reported_once() {
+        let t = Instant::now();
+        let mut latch = TapLatch::default();
+        let (a, b) = (key(b'A'), key(b'B'));
+        let mut keys = vec![a, b];
+        latch.sample(&mut keys, 0, t);
+        let mut keys = Vec::new();
+        latch.sample(&mut keys, 0, t + POLL);
+        assert_eq!(keys, [a, b]);
+        let mut keys = Vec::new();
+        latch.sample(&mut keys, 1, t + POLL * 2);
+        assert!(keys.is_empty());
+    }
+
+    /// From the title's side: its current reading shows the tap's press once,
+    /// then the release, so a short tap is not lost between two frames.
+    #[test]
+    fn a_tap_is_in_the_titles_next_current_reading() {
+        let (hub, host) = fake();
+        let reading_keys = |hub: &Hub| {
+            let r = current(hub, KEYBOARD_KIND, KEYBOARD).unwrap();
+            let count = slot::<extern "system" fn(*const Reading) -> u32, _>(r, 0x70);
+            let state =
+                slot::<extern "system" fn(*const Reading, u32, *mut KeyState) -> u32, _>(r, 0x78);
+            let mut keys = [KeyState::default(); 8];
+            let n = state(r, 8, keys.as_mut_ptr()) as usize;
+            assert!(n as u32 <= count(r));
+            release(r);
+            keys[..n].to_vec()
+        };
+        assert!(reading_keys(hub).is_empty());
+        host.lock().unwrap().keys = vec![key(b'X')];
+        hub.poll();
+        host.lock().unwrap().keys.clear();
+        hub.poll();
+        assert_eq!(
+            reading_keys(hub),
+            vec![key(b'X')],
+            "the tap's press is read once"
+        );
+        hub.poll();
+        assert!(reading_keys(hub).is_empty(), "then its release");
+    }
+
     #[test]
     fn a_host_pad_feeds_the_one_pad_which_never_goes() {
         let (hub, host) = fake_with(true);
@@ -2886,6 +3140,9 @@ mod tests {
         host.lock().unwrap().keys = vec![key(b'D')];
         hub.poll();
         assert_eq!(pad(hub).left_x, 1.0);
+        // The title reads the held key, as it does every frame: the tap latch
+        // then has nothing to keep when the key is released below.
+        release(current(hub, GAMEPAD_KIND, FALLBACK).unwrap());
         // A pad is switched on, in any slot: its input arrives, beside the
         // keyboard's, and no device comes or goes.
         host.lock().unwrap().pads[2] = Some(PadState { buttons: A, left_y: -0.5, ..Default::default() });
