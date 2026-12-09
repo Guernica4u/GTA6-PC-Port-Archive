@@ -303,12 +303,16 @@ static QUEUED: AtomicBool = AtomicBool::new(false);
 /// then ranges refused (in the card's own memory) and their bytes; ranges
 /// dropped before the card buffer was made and their bytes; reads of title
 /// memory that faulted and went through the kernel; microseconds the
-/// feed's lock was held by announcements.
-static COUNTS: [AtomicU64; 2 * EVENTS + 6] = [const { AtomicU64::new(0) }; 2 * EVENTS + 6];
+/// feed's lock was held by announcements; with the direct feed, the
+/// nanoseconds announcements spent writing on the announcing threads, and
+/// of them those spent waiting for the stripes.
+static COUNTS: [AtomicU64; 2 * EVENTS + 8] = [const { AtomicU64::new(0) }; 2 * EVENTS + 8];
 const REFUSED: usize = 2 * EVENTS;
 const DROPPED: usize = 2 * EVENTS + 2;
 const FAULTED: usize = 2 * EVENTS + 4;
 const HELD_US: usize = 2 * EVENTS + 5;
+const DIRECT_NS: usize = 2 * EVENTS + 6;
+const STRIPES_NS: usize = 2 * EVENTS + 7;
 
 fn count(at: usize, n: u64) {
     COUNTS[at].fetch_add(n, Ordering::Relaxed);
@@ -438,10 +442,16 @@ fn no_upload_memory() {
 ///
 /// `mapped`: the card buffer mapped for the direct feed ([`Mapped`]); the
 /// whole range is then written straight into it ([`fill_direct`]).
+/// The mapping, if it holds all `len` bytes of the heap; a partial one is
+/// dropped here (and so unmapped), and the heap goes through copies.
+fn whole(mapped: Option<Mapped>, len: usize) -> Option<Mapped> {
+    mapped.filter(|m| m.len >= len)
+}
+
 pub(crate) fn fill(shadow: &Arc<Shadow>, mapped: Option<Mapped>) -> bool {
     let (start, len) = shadow.span();
     let (start, end) = (start as usize, (start + len) as usize);
-    if let Some(mapped) = mapped.filter(|m| m.len >= end - start) {
+    if let Some(mapped) = whole(mapped, end - start) {
         return fill_direct(shadow, start, end, mapped);
     }
     let mut made: Option<Made> = None;
@@ -1662,11 +1672,25 @@ pub(crate) fn report(frames: f64) {
 /// queue was sent, and the submissions put behind it: `crate::host`
 /// `copy_line`.)
 pub(crate) fn line(frames: f64) {
-    let c: [u64; 2 * EVENTS + 6] = std::array::from_fn(|i| COUNTS[i].swap(0, Ordering::Relaxed));
+    let c: [u64; 2 * EVENTS + 8] = std::array::from_fn(|i| COUNTS[i].swap(0, Ordering::Relaxed));
     if !made() {
         return;
     }
     let n = |v: u64| v as f64 / frames;
+    if direct().is_some() {
+        // What the direct writes cost the threads that announce (the title's
+        // job threads): the cost the copy path has on the submitting thread.
+        let pieces: u64 = (0..EVENTS).map(|e| c[2 * e]).sum();
+        let bytes: u64 = (0..EVENTS).map(|e| c[2 * e + 1]).sum();
+        tracing::info!(
+            "the fed graphics heap written straight (LARP_FEED_DIRECT), per frame: {:.1} pieces ({:.2} MB) in {:.0} \
+             microseconds on the announcing threads, of them {:.0} waiting for the stripes",
+            n(pieces),
+            n(bytes) / 1e6,
+            n(c[DIRECT_NS]) / 1e3,
+            n(c[STRIPES_NS]) / 1e3,
+        );
+    }
     let mb = |v: u64| v as f64 / 1e6 / frames;
     let e = |event: Event| (n(c[2 * event as usize]), mb(c[2 * event as usize + 1]));
     let [w, f, r, k, t, m, p, i, l] = [
@@ -1948,6 +1972,7 @@ fn direct_write(base: usize, a: usize, b: usize, write: impl FnOnce(*mut u8)) {
     // and only a piece over more than four allocates.
     let mut few: [Option<std::sync::MutexGuard<'static, ()>>; 4] = [const { None }; 4];
     let mut many = Vec::new();
+    let waited = std::time::Instant::now();
     for (n, i) in stripe_order(stripes(a, b)).enumerate() {
         let guard = STRIPES[i].lock().unwrap_or_else(|e| e.into_inner());
         match few.get_mut(n) {
@@ -1955,6 +1980,7 @@ fn direct_write(base: usize, a: usize, b: usize, write: impl FnOnce(*mut u8)) {
             None => many.push(guard),
         }
     }
+    count(STRIPES_NS, waited.elapsed().as_nanos() as u64);
     write((base + a) as *mut u8);
     store_fence();
     drop(many);
@@ -2014,8 +2040,10 @@ fn fill_direct(shadow: &Arc<Shadow>, start: usize, end: usize, mapped: Mapped) -
 /// of the feed's but with the diagnostics check (`LARP_HEAP_CHECK`), whose
 /// model and follow-ups it keeps.
 fn written_direct(address: usize, end: usize, event: Event, base: usize) {
+    let started = std::time::Instant::now();
     let heap = (RANGE[0].load(Ordering::Acquire) as usize, RANGE[1].load(Ordering::Acquire) as usize);
     written_direct_in(address, end, event, base, heap, &CARDS_OWN);
+    count(DIRECT_NS, started.elapsed().as_nanos() as u64);
 }
 
 /// [`written_direct`] over the heap `(hs, he)` with the card's own ranges
@@ -2576,6 +2604,32 @@ mod tests {
 
     /// A direct write leaves the ranges the card owns as they are, and
     /// writes everything else of the announcement.
+    /// The fallbacks: no mapping (no GPU upload heap, or `Map` failed) and
+    /// a mapping smaller than the heap both leave the heap to the copies,
+    /// and the partial mapping is unmapped; a whole one is taken.
+    #[test]
+    fn a_missing_or_partial_mapping_falls_back_to_the_copies() {
+        let unmapped = Arc::new(AtomicU64::new(0));
+        let heap = 4096;
+        let mut memory = vec![0u8; heap + 64];
+        let at = memory.as_mut_ptr();
+        let map = |len: usize| {
+            let unmapped = unmapped.clone();
+            let unmap: Box<dyn FnOnce() + Send> = Box::new(move || {
+                unmapped.fetch_add(1, Ordering::Relaxed);
+            });
+            Mapped::new(at, len, unmap)
+        };
+        assert!(whole(None, heap).is_none(), "no mapping: copies");
+        assert!(whole(map(heap - 1), heap).is_none(), "a partial mapping: copies");
+        assert_eq!(unmapped.load(Ordering::Relaxed), 1, "the partial mapping is unmapped");
+        let taken = whole(map(heap), heap).expect("a whole mapping is taken");
+        assert_eq!(unmapped.load(Ordering::Relaxed), 1, "the whole mapping stays mapped while held");
+        drop(taken);
+        assert!(whole(map(heap + 64), heap).is_some(), "a larger mapping is taken");
+        assert!(!direct_chosen(true, None), "no card memory the CPU maps: no direct feed");
+    }
+
     #[test]
     fn direct_writes_skip_the_cards_own_ranges() {
         let (title, mut card) = heap_pair(4 * STRIPE_BYTES);
