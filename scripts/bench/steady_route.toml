@@ -1,14 +1,14 @@
-# Steady gate route = the DEFAULT streaming bench (builtin:cruise), copied
-# step-for-step from crates/victory-hle/src/bench.rs builtin_cruise_config:
-#   WaitWorld, Env, FreePlayer, Measure spawn_idle,
-#   Glide cruise_out  (heading_offset 0,   z_offset 8, 30 m/s, 15 s),
-#   Glide cruise_back (heading_offset 180, z_offset 0, 30 m/s, 15 s)
-# with ONE change: the SECOND direction (cruise_back, the leg at the end of the
-# run that follows the street at ground level) runs at human speed 1.5 m/s
-# instead of 30 m/s, so its 450 m takes ~300 s. Everything else, including the
-# first leg and the camera behaviour, is the default bench verbatim.
+# Steady gate route: the DEFAULT bench's second direction, on the ground, walking.
+#
+# Default bench (builtin:cruise) = idle at spawn, then two glides; the second
+# one (cruise_back, the leg at the end of the run) is heading_offset 180 from the
+# character's heading, z_offset 0 (ground level, follows the street). This route
+# keeps the required teleport to the known-safe bookmark spot and then does ONLY
+# that second direction, at human speed: 1.5 m/s for 40 s = 60 m, z_offset 0
+# (walking, not flying). No first leg, no camera look, no return leg, no
+# vehicles/falls/collision changes/damage. One measured pass, no warm-up lap.
 auto_enter_world = true
-world_settle_s = 16.0
+world_settle_s = 6.0
 hour = 12
 minute = 0
 weather = 0
@@ -16,8 +16,8 @@ weather = 0
 [[step]]
 type = "wait_world"
 press_a = true
-timeout_s = 180.0
-settle_s = 16.0
+timeout_s = 240.0
+settle_s = 8.0
 
 [[step]]
 type = "env"
@@ -30,8 +30,6 @@ type = "free_player"
 exit_vehicle = true
 free_move_s = 1.0
 
-# Teleport to the known-safe bookmark spot (the user-required teleport), heading 0;
-# the default bench's second direction is then heading_offset 180 from here.
 [[step]]
 type = "teleport"
 name = "steady_start"
@@ -42,33 +40,20 @@ heading = 0.0
 
 [[step]]
 type = "measure"
-name = "spawn_idle"
-settle_s = 4.0
-seconds = 10.0
+name = "steady_idle"
+settle_s = 2.0
+seconds = 8.0
 
-# Leg 1, exactly the default bench: forward flight at 30 m/s for 15 s.
-[[step]]
-type = "glide"
-name = "cruise_out"
-heading_offset = 0.0
-z_offset = 8.0
-speed = 30.0
-seconds = 15.0
-settle_s = 0.5
-measure = true
-exit_vehicle = true
-free_move_s = 1.0
-
-# Leg 2 (the default bench's second direction, the one at the end of the run,
-# ground level z_offset 0 following the street): same 450 m, human speed.
+# The default bench's second direction (heading_offset 180 from the teleported
+# heading), ground level, walking at 1.5 m/s for 40 s.
 [[step]]
 type = "glide"
 name = "cruise_back_slow"
 heading_offset = 180.0
 z_offset = 0.0
 speed = 1.5
-seconds = 300.0
-settle_s = 0.5
+seconds = 40.0
+settle_s = 0.0
 measure = true
 exit_vehicle = false
 free_move_s = 0.0
