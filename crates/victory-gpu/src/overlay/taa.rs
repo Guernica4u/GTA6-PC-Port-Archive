@@ -1,15 +1,22 @@
-//! The title's own temporal anti-aliasing, kept on by default (`VICTORY_KEEP_GAME_TAA=0`
-//! disables it while an external upscaler answers in its place).
+//! The title's own temporal anti-aliasing is **bypassed by default** while an
+//! external upscaler answers (`VICTORY_KEEP_GAME_TAA=1` keeps it).
 //!
 //! With NVIDIA DLSS or AMD FSR active, the upscaler already does the
 //! temporal filtering from the same jittered frames; the title's own TAA
 //! pass on top of it filters them a second time (and adds its own jitter on
-//! the upscaler's), which softens the picture and can ghost. When
-//! `VICTORY_KEEP_GAME_TAA=0` opts in to the bypass while one of our upscalers
-//! answers the title's FidelityFX imports ([`external_active`]), the layer
-//! holds the title's `taa` level at 0 -- no console TAA pass -- unless the
-//! user set that level themselves (the overlay's Graphics tab, or
-//! `VICTORY_TITLE_QUALITY=taa=N`).
+//! the upscaler's), which softens the picture and can ghost. While one of our
+//! upscalers answers the title's FidelityFX imports ([`external_active`]),
+//! the layer holds the title's `taa` level at 0 -- no console TAA pass --
+//! unless the user set that level themselves (the overlay's Graphics tab, or
+//! `VICTORY_TITLE_QUALITY=taa=N`), or `VICTORY_KEEP_GAME_TAA=1` asks for the
+//! title's pass back.
+//!
+//! The default was parked on "keep" pending a visual A/B of the console
+//! TAA pass: run with the pass on, it leaves its dither/stipple pattern on
+//! transparent surfaces (visible as a hatch on car glass and on window panes
+//! seen against other windows); with `VICTORY_TITLE_QUALITY=taa=0` those
+//! stripes are gone or near-gone, and the upscaler's temporal filter takes
+//! its place. That verification is why the bypass is the default now.
 //!
 //! The precedence is the one of the upstream patch: an explicit level wins
 //! over the bypass, the bypass wins over the title's own, and no other knob
@@ -24,24 +31,24 @@ use std::sync::atomic::{AtomicI32, Ordering::Relaxed};
 /// `victory_loader::title_quality::KNOBS`.
 pub const TAA: &str = "taa";
 
-/// `VICTORY_KEEP_GAME_TAA`: defaults to **on** (`true`) pending live FSR 4
-/// A/B visual/dither verification (`+0xab46648` feeds both console TAA at
-/// `+0x29037c5` and dither/stipple helpers, while FSR 4 projection jitter stays
-/// active); `title_settings` now waits for the boot init DAG (`+0x0984_4898`)
+/// `VICTORY_KEEP_GAME_TAA`: defaults to **off** (the bypass) while an external
+/// upscaler answers, as upstream larp #518 documents; the earlier "keep"
+/// default was a guard pending the visual A/B of the console TAA pass now
+/// recorded in this module's doc. `VICTORY_KEEP_GAME_TAA=1` (`1`/`true`/`on`/
+/// `yes`) keeps the title's own pass; `0`/`false`/`off`/`no` and unset take
+/// the bypass. `title_settings` waits for the boot init DAG (`+0x0984_4898`)
 /// and listener singletons (`+0x07b9_7610`, `+0x0861_5fe8`, `+0x07bc_7e78`)
 /// before requesting `taa = 0` so `+0x577d480` / `+0x2a615de` do not fault.
-/// Set `VICTORY_KEEP_GAME_TAA=0` (`0`/`false`/`off`/`no`) to opt in to the
-/// automatic bypass.
 pub fn keep_game_taa() -> bool {
     static KEEP: OnceLock<bool> = OnceLock::new();
-    *KEEP.get_or_init(|| !switch_off(std::env::var("VICTORY_KEEP_GAME_TAA").ok().as_deref()))
+    *KEEP.get_or_init(|| switch_on(std::env::var("VICTORY_KEEP_GAME_TAA").ok().as_deref()))
 }
 
-/// Whether the switch's text (`VICTORY_KEEP_GAME_TAA`) explicitly disables keeping game TAA.
-fn switch_off(value: Option<&str>) -> bool {
+/// Whether the switch's text (`VICTORY_KEEP_GAME_TAA`) asks for the title's TAA back.
+fn switch_on(value: Option<&str>) -> bool {
     value.is_some_and(|v| {
         let v = v.trim();
-        v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("no")
+        v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("yes")
     })
 }
 
@@ -113,14 +120,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_switch_defaults_to_keep_and_0_false_off_or_no_opts_in_to_bypass() {
-        assert!(!switch_off(None), "unset keeps game TAA (pending live FSR 4 A/B; +0x577d480 guarded)");
-        for off in ["0", " 0 ", "false", "FALSE", " off ", "off", "No"] {
-            assert!(switch_off(Some(off)), "{off:?} opts in to bypass");
+    fn the_switch_defaults_to_bypass_and_1_true_on_or_yes_keeps() {
+        assert!(!switch_on(None), "unset takes the bypass (upstream default; the visual A/B is in the module doc)");
+        for on in ["1", " 1 ", "true", "TRUE", " on ", "on", "Yes"] {
+            assert!(switch_on(Some(on)), "{on:?} keeps the title's TAA");
         }
-        for keep in ["", "1", "true", "on", "yes", "2", "offx", "falsex"] {
-            assert!(!switch_off(Some(keep)), "{keep:?} keeps game TAA");
+        for bypass in ["", "0", "false", "off", "no", "2", "1x", "truex"] {
+            assert!(!switch_on(Some(bypass)), "{bypass:?} takes the bypass");
         }
+    }
+
+    #[test]
+    fn the_default_keeps_the_title_taa_out_while_the_upscaler_answers() {
+        // Unset switch (the default) + external upscaler: the title's taa is 0.
+        assert!(!switch_on(None), "the default is the bypass");
+        assert!(bypasses(false, true, switch_on(None)));
+        assert_eq!(forced_value(TAA, None, true, switch_on(None)), Some(0.0));
     }
 
     #[test]
