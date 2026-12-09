@@ -457,6 +457,14 @@ Both **AMD FidelityFX SDK 2.4.0** (FSR 4 / FSR 3.1) and **NVIDIA Streamline SDK 
   Streamline's `slShutdown` runs — so its NGX plugins release their feature handles while
   their instance managers are still alive, instead of failing at the process's very end.
   A removed D3D12 device skips the teardown; `=0` switches it off.
+- **AMD Anti-Lag 2 (`VICTORY_ANTILAG2=1`, or `F1` → Performance & Frame Pacing; AMD
+  Radeon only, off by default):** the driver starts each game tick as late as it can so
+  the input it reads is fresher when the frame is shown. Live and remembered across runs.
+  With FSR frame generation it marks each frame's end of rendering and gives FFX's
+  swap chain its context (`IID_IFfxAntiLag2Data`), so only real frames are paced
+  (`VICTORY_ANTILAG2_FG=0` pauses it while frames are generated instead). It hooks
+  the title's in-game tick (`VICTORY_ANTILAG2_HOOK=0` skips the hook); menus and
+  loading screens are not paced.
 - **Pacing tip:** For smooth frame-gen pacing, cap the base frame rate at half your
   monitor's refresh rate (e.g. `VICTORY_FRAME_INTERVAL_MS = '16.667'` on 120 Hz).
 

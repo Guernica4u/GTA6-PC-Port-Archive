@@ -2752,6 +2752,15 @@ fn display_tab(ui: &mut egui::Ui, stats: &Stats, state: &mut MenuState, inspecto
         };
     }
 
+    // 1b. AMD Anti-Lag 2 (AMD cards only).
+    if crate::antilag::amd_card()
+        && let Some(e) = crate::live::entries().iter().find(|e| e.name() == "VICTORY_ANTILAG2")
+    {
+        let (al_line, al_live) = crate::antilag::status_line();
+        let sub = if al_live { (al_line.as_str(), TEAL) } else { (al_line.as_str(), DIM) };
+        entry_row(ui, state, e, Some(sub), inspector);
+    }
+
     // 2. Frame Generation toggle.
     let mut fg_entries = crate::live::entries().iter().filter(|e| e.group == "Frame generation");
     if let Some(e) = fg_entries.next() {

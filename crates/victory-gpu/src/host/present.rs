@@ -1350,6 +1350,12 @@ impl Host {
             if async_present {
                 return Some(false);
             }
+            // AMD Anti-Lag 2 with FSR frame generation: the frame's rendering
+            // is sent; mark its end and give FFX's swap chain the SDK context,
+            // so it tells the driver which frames it presents are generated.
+            if p.framegen.is_some() {
+                crate::antilag::before_fg_present(&p.swap_chain);
+            }
             let mut showing = crate::timeline::span("the host's Present");
             let (status, finished_at, _) = present_stage::present_now(&p.swap_chain, p.allow_tearing);
             showing.next("the frame meter");

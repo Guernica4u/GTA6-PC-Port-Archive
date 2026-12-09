@@ -17,6 +17,8 @@
 #[cfg(windows)]
 pub mod achieve;
 #[cfg(windows)]
+pub mod antilag;
+#[cfg(windows)]
 mod ambient;
 #[cfg(windows)]
 mod lightprobe;
