@@ -170,14 +170,18 @@ pub fn encode(effect: Trigger) -> [u8; 11] {
 
 /// `effect` at the player's trigger strength (the F1 menu's Trigger strength,
 /// `VICTORY_DS_TRIGGER_STRENGTH`; after gamingwithhomie/larp 018661f): each
-/// resistance or vibration level scaled, zones and positions kept, an effect
-/// that was on kept on; at Off, the trigger free.
+/// resistance or vibration level scaled ([`TriggerStrength::scale`]), zones
+/// and positions kept, an effect that was on kept on; at Off, the trigger
+/// free. A vibration of amplitude 2 or more stays at 2 or more: one at the
+/// lowest force on every zone latches as resistance (larp #875), and a weak
+/// level must not turn the title's vibration into a stiff trigger.
 #[must_use]
 pub fn scaled(effect: Trigger, strength: TriggerStrength) -> Trigger {
-    if strength == TriggerStrength::Off {
+    if strength == TriggerStrength::OFF {
         return Trigger::Off;
     }
     let s = |level: u8| strength.scale(level);
+    let v = |amplitude: u8| if amplitude >= 2 { strength.scale(amplitude).max(2) } else { strength.scale(amplitude) };
     match effect {
         Trigger::Off => Trigger::Off,
         Trigger::Feedback { position, strength } => Trigger::Feedback {
@@ -195,7 +199,7 @@ pub fn scaled(effect: Trigger, strength: TriggerStrength) -> Trigger {
             frequency,
         } => Trigger::Vibration {
             position,
-            amplitude: s(amplitude),
+            amplitude: v(amplitude),
             frequency,
         },
         Trigger::MultiFeedback(zones) => Trigger::MultiFeedback(zones.map(s)),
@@ -204,7 +208,7 @@ pub fn scaled(effect: Trigger, strength: TriggerStrength) -> Trigger {
             amplitudes,
         } => Trigger::MultiVibration {
             frequency,
-            amplitudes: amplitudes.map(s),
+            amplitudes: amplitudes.map(v),
         },
         Trigger::Slope {
             start,
@@ -1043,50 +1047,73 @@ mod tests {
         assert_eq!(ds4.triggers, [None, None]);
     }
 
-    /// A weaker strength scales every kind of effect's levels and keeps its
-    /// zones; Off frees the trigger.
+    /// A strength level scales every kind of effect's levels and keeps its
+    /// zones; the title's own level (3) leaves it; Off frees the trigger.
     #[test]
     fn the_trigger_strength_scales_every_effect() {
-        use victory_core::pad::TriggerStrength::{Medium, Off, Strong, Weak};
-        let weapon = Trigger::Weapon { start: 2, end: 6, strength: 8 };
-        assert_eq!(scaled(weapon, Strong), weapon);
-        assert_eq!(scaled(weapon, Medium), Trigger::Weapon { start: 2, end: 6, strength: 6 });
-        assert_eq!(scaled(weapon, Weak), Trigger::Weapon { start: 2, end: 6, strength: 3 });
-        assert_eq!(scaled(weapon, Off), Trigger::Off);
+        let level = TriggerStrength::at;
+        let (game, off) = (TriggerStrength::GAME, TriggerStrength::OFF);
+        // A pistol's R2 as the title sets it: one pad step per level.
+        let pistol = Trigger::Weapon { start: 2, end: 6, strength: 3 };
+        assert_eq!(scaled(pistol, game), pistol);
+        for (n, strength) in [(1, 1), (2, 2), (4, 4), (6, 6), (8, 8)] {
+            assert_eq!(scaled(pistol, level(n)), Trigger::Weapon { start: 2, end: 6, strength });
+        }
+        assert_eq!(scaled(pistol, off), Trigger::Off);
         assert_eq!(
-            scaled(Trigger::Feedback { position: 3, strength: 1 }, Weak),
+            scaled(Trigger::Feedback { position: 3, strength: 1 }, level(1)),
             Trigger::Feedback { position: 3, strength: 1 },
             "an effect that is on stays on"
         );
         assert_eq!(
-            scaled(Trigger::Vibration { position: 0, amplitude: 6, frequency: 40 }, Weak),
+            scaled(Trigger::Feedback { position: 3, strength: 6 }, level(8)),
+            Trigger::Feedback { position: 3, strength: 8 },
+            "never past the pad's strongest"
+        );
+        // A vibration stays a vibration: never down to the force that latches.
+        assert_eq!(
+            scaled(Trigger::Vibration { position: 0, amplitude: 6, frequency: 40 }, level(1)),
             Trigger::Vibration { position: 0, amplitude: 2, frequency: 40 }
         );
         assert_eq!(
-            scaled(Trigger::MultiFeedback([0, 0, 0, 0, 0, 0, 2, 3, 2, 8]), Medium),
-            Trigger::MultiFeedback([0, 0, 0, 0, 0, 0, 2, 2, 2, 6])
+            scaled(Trigger::Vibration { position: 0, amplitude: 3, frequency: 40 }, level(1)),
+            Trigger::Vibration { position: 0, amplitude: 2, frequency: 40 }
         );
         assert_eq!(
-            scaled(Trigger::MultiVibration { frequency: 42, amplitudes: [0, 0, 0, 0, 0, 0, 0, 2, 8, 0] }, Weak),
+            scaled(Trigger::Vibration { position: 0, amplitude: 3, frequency: 40 }, level(6)),
+            Trigger::Vibration { position: 0, amplitude: 6, frequency: 40 }
+        );
+        // The L2 aim zones (2 and 3).
+        assert_eq!(
+            scaled(Trigger::MultiFeedback([0, 0, 0, 0, 0, 0, 2, 3, 2, 2]), level(1)),
+            Trigger::MultiFeedback([0, 0, 0, 0, 0, 0, 1, 1, 1, 1])
+        );
+        assert_eq!(
+            scaled(Trigger::MultiFeedback([0, 0, 0, 0, 0, 0, 2, 3, 2, 2]), level(6)),
+            Trigger::MultiFeedback([0, 0, 0, 0, 0, 0, 4, 6, 4, 4])
+        );
+        assert_eq!(
+            scaled(Trigger::MultiVibration { frequency: 42, amplitudes: [0, 0, 0, 0, 0, 0, 0, 1, 8, 0] }, level(1)),
             Trigger::MultiVibration { frequency: 42, amplitudes: [0, 0, 0, 0, 0, 0, 0, 1, 3, 0] }
         );
         assert_eq!(
-            scaled(Trigger::Slope { start: 1, end: 7, start_strength: 0, end_strength: 8 }, Medium),
-            Trigger::Slope { start: 1, end: 7, start_strength: 0, end_strength: 6 }
+            scaled(Trigger::Slope { start: 1, end: 7, start_strength: 0, end_strength: 3 }, level(5)),
+            Trigger::Slope { start: 1, end: 7, start_strength: 0, end_strength: 5 }
         );
         // The encodings keep their zones: only the forces change.
-        let full = encode(Trigger::MultiFeedback([0, 0, 0, 0, 0, 0, 2, 3, 2, 8]));
-        let weak = encode(scaled(Trigger::MultiFeedback([0, 0, 0, 0, 0, 0, 2, 3, 2, 8]), Weak));
+        let zones = Trigger::MultiFeedback([0, 0, 0, 0, 0, 0, 2, 3, 2, 8]);
+        let (full, weak) = (encode(zones), encode(scaled(zones, level(1))));
         assert_eq!((full[0], full[1..3].to_vec()), (weak[0], weak[1..3].to_vec()));
         // Triggers the title has not set stay unset.
-        assert_eq!(triggers_to_send([None, Some(weapon)], [0, 0], Off, false), [None, Some(Trigger::Off)]);
+        assert_eq!(triggers_to_send([None, Some(pistol)], [0, 0], off, false), [None, Some(Trigger::Off)]);
     }
 
     /// Trigger rumble plays on a trigger with no effect of its own, at the
     /// player's strength, and stops (the trigger freed) when it ends.
     #[test]
     fn trigger_rumble_fills_a_trigger_without_an_effect() {
-        use victory_core::pad::TriggerStrength::{Medium, Off, Strong, Weak};
+        let level = TriggerStrength::at;
+        let (game, off) = (TriggerStrength::GAME, TriggerStrength::OFF);
         let weapon = Trigger::Weapon { start: 2, end: 6, strength: 8 };
         assert_eq!(rumble_step(0.0), 0);
         assert_eq!(rumble_step(0.05), 0);
@@ -1097,23 +1124,30 @@ mod tests {
         assert_eq!(rumble_effect(7), Trigger::Vibration { position: 0, amplitude: 8, frequency: 80 });
         // The title's effect wins on its trigger; the other trigger rumbles.
         assert_eq!(
-            triggers_to_send([None, Some(weapon)], [4, 4], Strong, true),
+            triggers_to_send([None, Some(weapon)], [4, 4], game, true),
             [Some(rumble_effect(4)), Some(weapon)]
         );
         // A trigger the title freed (Off) rumbles too.
-        assert_eq!(triggers_to_send([Some(Trigger::Off), None], [7, 0], Strong, true)[0], Some(rumble_effect(7)));
-        // At a weaker strength the vibration is weaker; too weak to feel, free.
+        assert_eq!(triggers_to_send([Some(Trigger::Off), None], [7, 0], game, true)[0], Some(rumble_effect(7)));
+        // At a lower level the vibration is weaker, but still a vibration.
         assert_eq!(
-            triggers_to_send([None, None], [7, 0], Medium, true)[0],
+            triggers_to_send([None, None], [7, 0], level(2), true)[0],
             Some(Trigger::Vibration { position: 0, amplitude: 6, frequency: 80 })
         );
-        assert_eq!(triggers_to_send([None, None], [2, 0], Weak, true)[0], Some(Trigger::Off));
-        assert_eq!(triggers_to_send([None, None], [7, 7], Off, true), [Some(Trigger::Off); 2]);
+        assert_eq!(
+            triggers_to_send([None, None], [2, 0], level(1), true)[0],
+            Some(Trigger::Vibration { position: 0, amplitude: 2, frequency: 43 })
+        );
+        assert_eq!(
+            triggers_to_send([None, None], [2, 0], level(8), true)[0],
+            Some(Trigger::Vibration { position: 0, amplitude: 8, frequency: 43 })
+        );
+        assert_eq!(triggers_to_send([None, None], [7, 7], off, true), [Some(Trigger::Off); 2]);
         // Rumble over, or switched off while it played: the trigger is freed.
-        assert_eq!(triggers_to_send([None, None], [0, 0], Strong, true), [Some(Trigger::Off); 2]);
-        assert_eq!(triggers_to_send([None, None], [5, 0], Strong, false), [Some(Trigger::Off), None]);
+        assert_eq!(triggers_to_send([None, None], [0, 0], game, true), [Some(Trigger::Off); 2]);
+        assert_eq!(triggers_to_send([None, None], [5, 0], game, false), [Some(Trigger::Off), None]);
         // Switched off and still: untouched.
-        assert_eq!(triggers_to_send([None, None], [0, 0], Strong, false), [None, None]);
+        assert_eq!(triggers_to_send([None, None], [0, 0], game, false), [None, None]);
     }
 
     #[test]

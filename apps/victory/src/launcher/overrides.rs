@@ -311,10 +311,10 @@ pub(super) const CATALOG: &[OverrideSpec] = &[
     },
     OverrideSpec {
         key: "VICTORY_DS_TRIGGER_STRENGTH",
-        default: "strong",
+        default: "3",
         category: "Gameplay & UI",
-        desc: "DualSense adaptive trigger strength at start (also in F1; needs PlayStation controller features).",
-        hints: &["strong", "medium", "weak", "off"],
+        desc: "DualSense adaptive trigger strength at start: 0 off, 1 lightest to 8 strongest, 3 the game's own (also in F1; needs PlayStation controller features).",
+        hints: &["3", "1", "2", "4", "5", "6", "7", "8", "0"],
     },
     OverrideSpec {
         key: "VICTORY_DS_TRIGGER_RUMBLE",

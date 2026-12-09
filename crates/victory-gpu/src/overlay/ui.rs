@@ -746,6 +746,26 @@ fn vice_slider(ui: &mut egui::Ui, value: &mut f32, min: f32, max: f32) -> egui::
     response
 }
 
+/// Marks under a [`vice_slider`] of whole levels `0..=max` (its `rect`): one
+/// at each level, and a taller green one, above the rail too, at `default`.
+fn level_ticks(ui: &egui::Ui, rect: Rect, max: u8, default: u8) {
+    if !ui.is_rect_visible(rect) || max == 0 {
+        return;
+    }
+    let p = ui.painter();
+    let (left, right, mid) = (rect.left() + 5.0, rect.right() - 5.0, rect.center().y);
+    for level in 0..=max {
+        let x = left + (right - left) * f32::from(level) / f32::from(max);
+        if level == default {
+            let stroke = Stroke::new(1.5f32, TEAL);
+            p.line_segment([pos2(x, mid + 7.0), pos2(x, rect.bottom())], stroke);
+            p.line_segment([pos2(x, rect.top()), pos2(x, mid - 7.0)], stroke);
+        } else {
+            p.line_segment([pos2(x, mid + 8.0), pos2(x, rect.bottom())], Stroke::new(1.0f32, FAINT));
+        }
+    }
+}
+
 /// Compact inline stepper (`‹ Value ›`), returning `-1`, `0`, or `+1`.
 fn vice_stepper(ui: &mut egui::Ui, value_text: &str, accent_value: bool, enabled: bool) -> i32 {
     let mut delta = 0;
@@ -3401,20 +3421,30 @@ fn dualsense_section(ui: &mut egui::Ui, state: &mut MenuState, inspector: &mut I
         state,
         "dualsense.trigger_strength",
         "Trigger strength",
-        Some(("How hard the adaptive triggers push back", DIM)),
+        Some(("Game default: 3 (the green mark) · how hard the adaptive triggers push back", DIM)),
         Some(("LIVE", TEAL_SOFT, TEAL)),
         cur != trigger_strength_start(),
         |ui| {
-            egui::ComboBox::from_id_salt("victory ds trigger strength")
-                .selected_text(RichText::new(cur.label()).size(11.5).strong().color(TEXT))
-                .width(154.0)
-                .show_ui(ui, |ui| {
-                    for strength in TriggerStrength::ALL {
-                        if ui.selectable_label(cur == strength, strength.label()).clicked() {
-                            picked = strength;
-                        }
-                    }
-                });
+            let game = TriggerStrength::GAME.level();
+            let max = TriggerStrength::MAX.level();
+            // The value in a box of a fixed width, painted: the row lays its
+            // controls out from the right, so a wider text would move the
+            // slider under the pointer and a drag would flip between levels.
+            let shown = match cur.level() {
+                0 => "Off".to_owned(),
+                n => n.to_string(),
+            };
+            let (value_rect, _) = ui.allocate_exact_size(vec2(26.0, 20.0), Sense::hover());
+            let value_color = if cur.level() == game { TEAL } else { TEXT };
+            ui.painter().text(value_rect.right_center(), Align2::RIGHT_CENTER, shown, FontId::proportional(11.5), value_color);
+            let mut v = f32::from(cur.level());
+            let slider = vice_slider(ui, &mut v, 0.0, f32::from(max));
+            level_ticks(ui, slider.rect, max, game);
+            if slider.changed() {
+                // Whole levels only: the setting changes (and is saved) once
+                // per step, not once per frame of a drag.
+                picked = TriggerStrength::at(v.round() as u8);
+            }
         },
     );
     if picked != cur {
@@ -3425,7 +3455,7 @@ fn dualsense_section(ui: &mut egui::Ui, state: &mut MenuState, inspector: &mut I
     if active {
         *inspector = InspectorInfo {
             title: "DualSense Trigger Strength".to_owned(),
-            body: "Scales the game's adaptive trigger effects (weapon resistance, the throttle notch, trigger vibration): Strong is the game's own, Medium about two thirds, Weak about a third, Off leaves the triggers free. Applies at once and is remembered for future runs; VICTORY_DS_TRIGGER_STRENGTH sets it at start.".to_owned(),
+            body: "Scales the game's adaptive trigger effects (weapon resistance, the throttle notch, trigger vibration). 3 is the game's own; each level is the game's strength times level / 3, so a pistol's trigger goes up or down one step of the pad's resistance per level, 1 lightest to 8 strongest. The game's effects are light (about 3 of the pad's 8 steps), so the levels above 3 are where most of the range is. Off leaves the triggers free. Applies at once and is remembered for future runs; VICTORY_DS_TRIGGER_STRENGTH (0 to 8) sets it at start.".to_owned(),
             reset_entry: None,
         };
     }

@@ -338,89 +338,90 @@ pub fn letter_in_layout(letter: u8, scan_to_vk: impl Fn(u32) -> u32) -> u8 {
 
 /// How hard a DualSense's adaptive triggers push back (the F1 menu's Trigger
 /// strength, `VICTORY_DS_TRIGGER_STRENGTH`; after gamingwithhomie/larp
-/// 018661f): the title's effects as they are, about two thirds, about a
-/// third, or none at all. The overlay sets it, the pad's writer reads it.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[repr(u8)]
-pub enum TriggerStrength {
-    /// The title's own effects (the default).
-    #[default]
-    Strong = 0,
-    Medium = 1,
-    Weak = 2,
-    /// No adaptive trigger effects: the triggers stay free.
-    Off = 3,
+/// 018661f): a level from 0 (no effects, the triggers free) to 8, where 3 is
+/// the title's own effects and each level is the title's strength times
+/// level / 3. The pad has eight resistance steps and the title's effects sit
+/// at two or three of them (a pistol's R2 at 3), so the title's most common
+/// strength goes one pad step per level, 1 to 8. The overlay sets it, the
+/// pad's writer reads it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TriggerStrength(u8);
+
+impl Default for TriggerStrength {
+    fn default() -> Self {
+        Self::GAME
+    }
 }
 
 impl TriggerStrength {
-    pub const ALL: [TriggerStrength; 4] =
-        [TriggerStrength::Strong, TriggerStrength::Medium, TriggerStrength::Weak, TriggerStrength::Off];
+    /// No adaptive trigger effects: the triggers stay free.
+    pub const OFF: Self = Self(0);
+    /// The title's own effects (the default).
+    pub const GAME: Self = Self(3);
+    /// The strongest level.
+    pub const MAX: Self = Self(8);
+    /// Every level, Off first.
+    pub const ALL: [Self; 9] = [Self(0), Self(1), Self(2), Self(3), Self(4), Self(5), Self(6), Self(7), Self(8)];
 
-    /// The strength's code, as `overlay.txt` and `VICTORY_DS_TRIGGER_STRENGTH` spell it.
+    /// The strength at `level`, at most [`Self::MAX`].
+    #[must_use]
+    pub const fn at(level: u8) -> Self {
+        Self(if level > Self::MAX.0 { Self::MAX.0 } else { level })
+    }
+
+    /// Its level, 0 (off) to 8; 3 is the title's own.
+    #[must_use]
+    pub const fn level(self) -> u8 {
+        self.0
+    }
+
+    /// The strength's code, as `overlay.txt` and `VICTORY_DS_TRIGGER_STRENGTH`
+    /// spell it: its level.
     #[must_use]
     pub fn code(self) -> &'static str {
-        match self {
-            TriggerStrength::Strong => "strong",
-            TriggerStrength::Medium => "medium",
-            TriggerStrength::Weak => "weak",
-            TriggerStrength::Off => "off",
-        }
+        ["0", "1", "2", "3", "4", "5", "6", "7", "8"][usize::from(self.0.min(8))]
     }
 
     /// The strength's name in the menu.
     #[must_use]
     pub fn label(self) -> &'static str {
-        match self {
-            TriggerStrength::Strong => "Strong (the game's)",
-            TriggerStrength::Medium => "Medium",
-            TriggerStrength::Weak => "Weak",
-            TriggerStrength::Off => "Off",
-        }
+        ["Off", "1", "2", "3 (the game's)", "4", "5", "6", "7", "8"][usize::from(self.0.min(8))]
     }
 
-    /// The strength `code` names (`strong`/`full`/`high`, `medium`/`med`,
-    /// `weak`/`low`, `off`/`0`/`none`), case and spaces ignored.
+    /// The strength `code` names: a level `0` to `8`, or a name (`off`,
+    /// `weak` 1, `medium` 2, `strong`/`game`/`default` 3, `max` 8), case and
+    /// spaces ignored.
     #[must_use]
     pub fn parse(code: &str) -> Option<Self> {
-        match code.trim().to_ascii_lowercase().as_str() {
-            "strong" | "full" | "high" | "1" | "on" => Some(TriggerStrength::Strong),
-            "medium" | "med" => Some(TriggerStrength::Medium),
-            "weak" | "low" => Some(TriggerStrength::Weak),
-            "off" | "0" | "none" => Some(TriggerStrength::Off),
+        let code = code.trim().to_ascii_lowercase();
+        if let Ok(level) = code.parse::<u8>() {
+            return (level <= Self::MAX.0).then_some(Self(level));
+        }
+        match code.as_str() {
+            "off" | "none" => Some(Self::OFF),
+            "weak" | "low" => Some(Self(1)),
+            "medium" | "med" => Some(Self(2)),
+            "strong" | "game" | "default" | "normal" => Some(Self::GAME),
+            "max" | "full" => Some(Self::MAX),
             _ => None,
         }
     }
 
-    const fn from_u8(v: u8) -> Self {
-        match v {
-            1 => TriggerStrength::Medium,
-            2 => TriggerStrength::Weak,
-            3 => TriggerStrength::Off,
-            _ => TriggerStrength::Strong,
-        }
-    }
-
     /// A trigger effect's strength or amplitude `level` (1 to 8; 0 is none)
-    /// at this strength: Medium about two thirds and Weak about a third,
-    /// rounded up so an effect that is on stays on (at least 1); Off is 0.
+    /// at this strength: times the strength's level / 3, rounded up so an
+    /// effect that is on stays on (at least 1), and at most 8; Off is 0.
     #[must_use]
     pub fn scale(self, level: u8) -> u8 {
-        if level == 0 {
-            return 0;
+        match (self.0, level) {
+            (0, _) | (_, 0) => 0,
+            (3, level) => level,
+            (n, level) => (u16::from(level) * u16::from(n)).div_ceil(3).min(8) as u8,
         }
-        let level = u16::from(level);
-        let scaled = match self {
-            TriggerStrength::Strong => level,
-            TriggerStrength::Medium => (level * 2).div_ceil(3),
-            TriggerStrength::Weak => level.div_ceil(3),
-            TriggerStrength::Off => 0,
-        };
-        scaled.min(255) as u8
     }
 }
 
-static TRIGGER_STRENGTH: AtomicU8 = AtomicU8::new(TriggerStrength::Strong as u8);
-static TRIGGER_STRENGTH_START: AtomicU8 = AtomicU8::new(TriggerStrength::Strong as u8);
+static TRIGGER_STRENGTH: AtomicU8 = AtomicU8::new(TriggerStrength::GAME.level());
+static TRIGGER_STRENGTH_START: AtomicU8 = AtomicU8::new(TriggerStrength::GAME.level());
 /// Whether the title's trigger-motor rumble plays on a trigger that has no
 /// adaptive effect (on unless switched off).
 static TRIGGER_RUMBLE: AtomicU8 = AtomicU8::new(1);
@@ -447,18 +448,18 @@ pub fn show_trigger_settings() {
 /// The trigger strength now.
 #[must_use]
 pub fn trigger_strength() -> TriggerStrength {
-    TriggerStrength::from_u8(TRIGGER_STRENGTH.load(Ordering::Relaxed))
+    TriggerStrength::at(TRIGGER_STRENGTH.load(Ordering::Relaxed))
 }
 
 /// The trigger strength the run started with (the menu marks changes against it).
 #[must_use]
 pub fn trigger_strength_start() -> TriggerStrength {
-    TriggerStrength::from_u8(TRIGGER_STRENGTH_START.load(Ordering::Relaxed))
+    TriggerStrength::at(TRIGGER_STRENGTH_START.load(Ordering::Relaxed))
 }
 
 /// Sets the trigger strength, live.
 pub fn set_trigger_strength(strength: TriggerStrength) {
-    if TRIGGER_STRENGTH.swap(strength as u8, Ordering::Relaxed) != strength as u8 {
+    if TRIGGER_STRENGTH.swap(strength.level(), Ordering::Relaxed) != strength.level() {
         trigger_settings_changed();
     }
 }
@@ -485,8 +486,8 @@ pub fn set_trigger_rumble(on: bool) {
 /// The start of a run: the trigger settings (from their switches or the
 /// menu's saved ones) and the run's start marks.
 pub fn init_trigger_settings(strength: TriggerStrength, rumble: bool) {
-    TRIGGER_STRENGTH_START.store(strength as u8, Ordering::Relaxed);
-    TRIGGER_STRENGTH.store(strength as u8, Ordering::Relaxed);
+    TRIGGER_STRENGTH_START.store(strength.level(), Ordering::Relaxed);
+    TRIGGER_STRENGTH.store(strength.level(), Ordering::Relaxed);
     TRIGGER_RUMBLE_START.store(u8::from(rumble), Ordering::Relaxed);
     TRIGGER_RUMBLE.store(u8::from(rumble), Ordering::Relaxed);
 }
@@ -611,20 +612,30 @@ mod tests {
     }
 
     #[test]
-    fn a_weaker_trigger_strength_scales_an_effect_down_but_keeps_it_on() {
+    fn each_trigger_strength_level_is_a_pad_step_for_the_titles_effects() {
         use super::TriggerStrength;
-        let levels: Vec<u8> = (0..=8).collect();
-        let at = |s: TriggerStrength| levels.iter().map(|&l| s.scale(l)).collect::<Vec<_>>();
-        assert_eq!(at(TriggerStrength::Strong), levels);
-        assert_eq!(at(TriggerStrength::Medium), [0, 1, 2, 2, 3, 4, 4, 5, 6]);
-        assert_eq!(at(TriggerStrength::Weak), [0, 1, 1, 1, 2, 2, 2, 3, 3]);
-        assert_eq!(at(TriggerStrength::Off), [0; 9]);
-        // Every code names its strength again.
+        let at = |effect: u8| TriggerStrength::ALL.map(|s| s.scale(effect));
+        // A pistol's R2 (3): one pad step per level, the title's own at 3.
+        assert_eq!(at(3), [0, 1, 2, 3, 4, 5, 6, 7, 8]);
+        // An aim zone (2): on at every level but Off, never past 8.
+        assert_eq!(at(2), [0, 1, 2, 2, 3, 4, 4, 5, 6]);
+        assert_eq!(at(8), [0, 3, 6, 8, 8, 8, 8, 8, 8]);
+        assert_eq!(at(0), [0; 9]);
+        // The title's own level leaves every effect as it is.
+        assert!((0..=u8::MAX).all(|l| TriggerStrength::GAME.scale(l) == l));
+        // Every code names its level again; the old names still read.
         for s in TriggerStrength::ALL {
             assert_eq!(TriggerStrength::parse(s.code()), Some(s));
         }
-        assert_eq!(TriggerStrength::parse(" Weak "), Some(TriggerStrength::Weak));
+        assert_eq!(TriggerStrength::parse(" Weak "), Some(TriggerStrength::at(1)));
+        assert_eq!(TriggerStrength::parse("medium"), Some(TriggerStrength::at(2)));
+        assert_eq!(TriggerStrength::parse("strong"), Some(TriggerStrength::GAME));
+        assert_eq!(TriggerStrength::parse("off"), Some(TriggerStrength::OFF));
+        assert_eq!(TriggerStrength::parse("max"), Some(TriggerStrength::MAX));
+        assert_eq!(TriggerStrength::parse("9"), None);
         assert_eq!(TriggerStrength::parse("loud"), None);
+        assert_eq!(TriggerStrength::at(200), TriggerStrength::MAX);
+        assert_eq!(TriggerStrength::default(), TriggerStrength::GAME);
     }
 
     #[test]
@@ -640,16 +651,16 @@ mod tests {
         }
         let _turn = STATE_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         on_trigger_settings_changed(told);
-        init_trigger_settings(TriggerStrength::Medium, true);
+        init_trigger_settings(TriggerStrength::at(2), true);
         let before = TOLD.load(Ordering::Relaxed);
-        set_trigger_strength(TriggerStrength::Medium);
+        set_trigger_strength(TriggerStrength::at(2));
         set_trigger_rumble(true);
         assert_eq!(TOLD.load(Ordering::Relaxed), before, "nothing changed");
-        set_trigger_strength(TriggerStrength::Weak);
+        set_trigger_strength(TriggerStrength::at(1));
         set_trigger_rumble(false);
         assert_eq!(TOLD.load(Ordering::Relaxed), before + 2);
-        assert_eq!((trigger_strength(), trigger_strength_start()), (TriggerStrength::Weak, TriggerStrength::Medium));
+        assert_eq!((trigger_strength(), trigger_strength_start()), (TriggerStrength::at(1), TriggerStrength::at(2)));
         assert!(!trigger_rumble());
-        init_trigger_settings(TriggerStrength::Strong, true);
+        init_trigger_settings(TriggerStrength::GAME, true);
     }
 }

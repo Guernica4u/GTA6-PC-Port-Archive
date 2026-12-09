@@ -342,7 +342,9 @@ features** switch (Settings → Gameplay & Startup), adds the PS5 controller fea
 
 - **Adaptive triggers:** Weapon resistance, feedback, vibration, and the R2 throttle notch
   in vehicles (USB and Bluetooth). The F1 menu's **DualSense Triggers** section sets their
-  **strength** live (Strong, the game's own; Medium; Weak; Off) and switches **trigger
+  **strength** live, from 1 (lightest) to 8 (strongest) or Off. 3 is the game's own: its
+  effects are light (a pistol's R2 is 3 of the pad's 8 resistance steps), so each level
+  moves it about one step and most of the range is above 3. It also switches **trigger
   rumble**: the game's trigger-motor rumble (an Xbox pad's impulse triggers) played as a
   vibration on a trigger that has no adaptive effect of its own. Both are remembered. The
   triggers are freed when the pad connects and when the game ends or crashes, so they
@@ -366,7 +368,7 @@ features** switch (Settings → Gameplay & Startup), adds the PS5 controller fea
 | `VICTORY_DUALSENSE_SPEAKER = '1'` | The title's controller-speaker effects play on the pad's speaker (off by default) |
 | `VICTORY_DUALSENSE_SPEAKER_SCANNER = '1'` | The cop scanner also plays on the pad's speaker (the TV keeps it) |
 | `VICTORY_DUALSENSE_SPEAKER_GAIN_DB = '10'` | Speaker gain in dB (default `10`) |
-| `VICTORY_DS_TRIGGER_STRENGTH = 'medium'` | Adaptive trigger strength at start: `strong` (default), `medium`, `weak` or `off` (also in F1) |
+| `VICTORY_DS_TRIGGER_STRENGTH = '5'` | Adaptive trigger strength at start: `0` (off) to `8`, `3` the game's own and the default (also in F1) |
 | `VICTORY_DS_TRIGGER_RUMBLE = '0'` | No trigger rumble on free triggers (on by default; also in F1) |
 | `VICTORY_RUMBLE_GAIN = '2'` | Motor level multiplier for Sony HID pads (`0.5`–`8`, default `2`: full strength from half the game's level). If rumble feels constant while driving, try `1` |
 | `VICTORY_DUALSENSE_RUMBLE = '0'` | Disable rumble output on Sony HID pads |
