@@ -8471,9 +8471,11 @@ fn raw_window(offset: u64, first: u64, count: u32, stride: u32) -> Option<(u64, 
 /// returns nothing), and the console is laxer: the title's heap holds
 /// views past their memory's end, of no elements, of typeless formats
 /// without the raw flag, with strides the host has no structured buffers
-/// for. Since every buffer view of the heap is made for shaders that pick
-/// them by index, one such view ended the run (2026-11-24, run 10).
-fn buffer_view_ok(format: DXGI_FORMAT, first: u64, count: u32, stride: u32, raw: bool, width: u64) -> bool {
+/// for, of typed formats the card has no buffer views of. Since every buffer
+/// view of the heap is made for shaders that pick them by index, one such
+/// view ended the run (2026-11-24, run 10). `uav`: an unordered access view,
+/// whose typed format the card must also take for typed unordered access.
+fn buffer_view_ok(format: DXGI_FORMAT, first: u64, count: u32, stride: u32, raw: bool, width: u64, uav: bool) -> bool {
     use crate::resource::family;
     let f = format.0 as u32;
     let element = if raw {
@@ -8501,6 +8503,53 @@ fn buffer_view_ok(format: DXGI_FORMAT, first: u64, count: u32, stride: u32, raw:
             .checked_add(u64::from(count))
             .and_then(|end| end.checked_mul(element))
             .is_some_and(|end| end <= width)
+        && (raw || stride > 0 || typed_buffer_format_ok(format, uav))
+}
+
+/// Whether the card takes typed buffer views of `format`: an element size
+/// alone does not say so (sRGB and depth formats have one, and no buffer
+/// views). A shader resource view needs `D3D12_FORMAT_SUPPORT1_BUFFER`; an
+/// unordered access view also `..._TYPED_UNORDERED_ACCESS_VIEW` (a format a
+/// card reads from buffers it need not write, `R32G32B32_FLOAT` on many).
+/// Under Wine only the buffer bit: VKD3D-Proton derives the typed unordered
+/// access bit from storage images, while buffer views use storage texel
+/// buffers. After larpcity/larp 0c5a9eb (#4179), from victory-7900xtx
+/// 08706c7 (mattiolocoding).
+fn typed_buffer_format_ok(format: DXGI_FORMAT, uav: bool) -> bool {
+    let required = if uav && !crate::device::on_wine() {
+        D3D12_FORMAT_SUPPORT1_BUFFER.0 | D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW.0
+    } else {
+        D3D12_FORMAT_SUPPORT1_BUFFER.0
+    };
+    buffer_format_support(format).0 & required == required
+}
+
+/// The card's support for `format` (`CheckFeatureSupport`), asked once per
+/// format for the process's device and kept; none without a device.
+fn buffer_format_support(format: DXGI_FORMAT) -> D3D12_FORMAT_SUPPORT1 {
+    // Every DXGI format is below 256 (the ones `resource::element` sizes are).
+    static FORMATS: [std::sync::OnceLock<D3D12_FORMAT_SUPPORT1>; 256] = [const { std::sync::OnceLock::new() }; 256];
+    let Some(slot) = usize::try_from(format.0).ok().and_then(|i| FORMATS.get(i)) else {
+        return D3D12_FORMAT_SUPPORT1_NONE;
+    };
+    if let Some(&known) = slot.get() {
+        return known;
+    }
+    let Some(host) = host() else {
+        return D3D12_FORMAT_SUPPORT1_NONE;
+    };
+    *slot.get_or_init(|| {
+        let mut support = D3D12_FEATURE_DATA_FORMAT_SUPPORT { Format: format, ..Default::default() };
+        // SAFETY: a plain query into our own structure.
+        let asked = unsafe {
+            host.device.CheckFeatureSupport(
+                D3D12_FEATURE_FORMAT_SUPPORT,
+                (&raw mut support).cast(),
+                size_of_val(&support) as u32,
+            )
+        };
+        if asked.is_ok() { support.Support1 } else { D3D12_FORMAT_SUPPORT1_NONE }
+    })
 }
 
 /// Raw twins ([`raw_twins`]) made since the last frame line, and those of them that
@@ -9048,7 +9097,7 @@ fn buffer_srv_on(
     let (first, count, stride) = (buffer.FirstElement, buffer.NumElements, buffer.StructureByteStride);
     let raw = buffer.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0;
     let width = shadow.width();
-    if !buffer_view_ok(desc.Format, first, count, stride, raw, width) {
+    if !buffer_view_ok(desc.Format, first, count, stride, raw, width, false) {
         REFUSED_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         once!(
             format = desc.Format.0,
@@ -9190,7 +9239,7 @@ fn buffer_uav_on(
     }
     // SAFETY: a live buffer.
     let width = unsafe { shadow.buffer.GetDesc() }.Width;
-    if !buffer_view_ok(desc.Format, first, count, stride, raw, width) {
+    if !buffer_view_ok(desc.Format, first, count, stride, raw, width, true) {
         REFUSED_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         once!(
             format = desc.Format.0,

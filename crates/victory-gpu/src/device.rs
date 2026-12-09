@@ -565,7 +565,7 @@ pub fn enable_upload_heaps_before_first_device() {
 
 /// Whether we run under Wine (its ntdll exports `wine_get_version`).
 #[cfg(windows)]
-fn on_wine() -> bool {
+pub(crate) fn on_wine() -> bool {
     use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
     static WINE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *WINE.get_or_init(|| {

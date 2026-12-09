@@ -1025,15 +1025,15 @@ fn a_structured_view_made_raw_passes_the_host_check() {
     // bytes before the view's memory: bytes 192..2192.
     let (first, count) = raw_window(32, 8, 100, 20).unwrap();
     assert_eq!((first, count), (48, 500));
-    assert!(buffer_view_ok(DXGI_FORMAT_R32_TYPELESS, first, count, 0, true, 4096));
+    assert!(buffer_view_ok(DXGI_FORMAT_R32_TYPELESS, first, count, 0, true, 4096, false));
     // the format a raw view must name; the structured one's is refused
-    assert!(!buffer_view_ok(DXGI_FORMAT_UNKNOWN, first, count, 0, true, 4096));
+    assert!(!buffer_view_ok(DXGI_FORMAT_UNKNOWN, first, count, 0, true, 4096, false));
     // past the buffer, not on 16 bytes, no elements
-    assert!(!buffer_view_ok(DXGI_FORMAT_R32_TYPELESS, first, count, 0, true, 2000));
+    assert!(!buffer_view_ok(DXGI_FORMAT_R32_TYPELESS, first, count, 0, true, 2000, false));
     assert!(raw_window(4, 0, 100, 20).is_none());
-    assert!(!buffer_view_ok(DXGI_FORMAT_R32_TYPELESS, 0, 0, 0, true, 4096));
+    assert!(!buffer_view_ok(DXGI_FORMAT_R32_TYPELESS, 0, 0, 0, true, 4096, false));
     // a structured view the host takes as it is
-    assert!(buffer_view_ok(DXGI_FORMAT_UNKNOWN, 1, 10, 12, false, 4096));
+    assert!(buffer_view_ok(DXGI_FORMAT_UNKNOWN, 1, 10, 12, false, 4096, false));
 }
 
 /// The raw twin of a view shows the same bytes: typed and structured ones
@@ -2395,4 +2395,74 @@ fn make_listed_reuses_mirror_cache_and_constant_raw_uses_held() {
     assert_eq!(crate::host::references(&buf), 1);
     // SAFETY: plain device query.
     assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
+}
+
+/// Whether the card has buffer views of a format, and typed unordered access
+/// views of it.
+fn format_support(host: &crate::host::Host, format: DXGI_FORMAT) -> (bool, bool) {
+    let mut support = D3D12_FEATURE_DATA_FORMAT_SUPPORT { Format: format, ..Default::default() };
+    // SAFETY: a plain query into our own structure.
+    unsafe {
+        host.device.CheckFeatureSupport(
+            D3D12_FEATURE_FORMAT_SUPPORT,
+            (&raw mut support).cast(),
+            size_of_val(&support) as u32,
+        )
+    }
+    .unwrap();
+    let bits = support.Support1.0;
+    (bits & D3D12_FORMAT_SUPPORT1_BUFFER.0 != 0, bits & D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW.0 != 0)
+}
+
+/// A typed format with an element size but no buffer views on the card
+/// (sRGB, depth) is refused, as the card would remove the device for it.
+#[test]
+fn a_typed_buffer_view_needs_the_cards_buffer_support() {
+    let Some(host) = host() else {
+        eprintln!("no host GPU; skipped");
+        return;
+    };
+    for format in [DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, DXGI_FORMAT_D32_FLOAT] {
+        let (buffer, _) = format_support(host, format);
+        if format == DXGI_FORMAT_D32_FLOAT || !crate::device::on_wine() {
+            assert!(!buffer, "format {} has buffer views on this card", format.0);
+        }
+        assert_eq!(buffer_view_ok(format, 0, 16, 0, false, 4096, false), buffer, "format {}", format.0);
+    }
+}
+
+/// A format the card reads from buffers is not always one it writes them in:
+/// an unordered access view also needs typed unordered access.
+#[test]
+fn a_typed_unordered_buffer_view_needs_typed_unordered_access() {
+    let Some(host) = host() else {
+        eprintln!("no host GPU; skipped");
+        return;
+    };
+    let format = DXGI_FORMAT_R32G32B32_FLOAT;
+    let (buffer, typed_uav) = format_support(host, format);
+    assert!(buffer);
+    assert!(buffer_view_ok(format, 0, 16, 0, false, 4096, false));
+    assert_eq!(buffer_view_ok(format, 0, 16, 0, false, 4096, true), typed_uav || crate::device::on_wine());
+}
+
+/// The typed formats every card has buffer views of stay available, within
+/// their buffer; raw and structured views are not asked about.
+#[test]
+fn common_typed_buffer_views_stay_available() {
+    let Some(_) = host() else {
+        eprintln!("no host GPU; skipped");
+        return;
+    };
+    for format in [DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_UINT] {
+        for uav in [false, true] {
+            assert!(buffer_view_ok(format, 2, 16, 0, false, 4096, uav));
+            assert!(!buffer_view_ok(format, 1020, 16, 0, false, 4096, uav));
+            assert!(!buffer_view_ok(format, 0, 0, 0, false, 4096, uav));
+        }
+    }
+    for uav in [false, true] {
+        assert!(buffer_view_ok(DXGI_FORMAT_R32_TYPELESS, 0, 16, 0, true, 4096, uav));
+        assert!(buffer_view_ok(DXGI_FORMAT_UNKNOWN, 0, 16, 16, false, 4096, uav));
+    }
 }
