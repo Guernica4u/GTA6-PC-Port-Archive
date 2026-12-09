@@ -3005,12 +3005,12 @@ mod tests {
     fn prompts_switch_on_a_new_key_press_not_while_a_key_is_held() {
         // The latch is process-wide, so this test drives it through one
         // sequence (no other test in the crate uses it).
-        assert!(new_key_press(&[b'W']), "a fresh key press switches the prompts");
-        assert!(!new_key_press(&[b'W']), "holding it does not");
-        assert!(new_key_press(&[b'W', b'A']), "a second key does");
-        assert!(!new_key_press(&[b'W', b'A']));
+        assert!(new_key_press(b"W"), "a fresh key press switches the prompts");
+        assert!(!new_key_press(b"W"), "holding it does not");
+        assert!(new_key_press(b"WA"), "a second key does");
+        assert!(!new_key_press(b"WA"));
         assert!(!new_key_press(&[]), "a release is not a press");
-        assert!(new_key_press(&[b'W']), "pressed again after a release");
+        assert!(new_key_press(b"W"), "pressed again after a release");
         // Hotkeys and lock keys never switch the prompts (F1, CapsLock).
         assert!(!new_key_press(&[b'W', 0x70, 0x14]));
         assert!(!new_key_press(&[0x70, 0x14]));

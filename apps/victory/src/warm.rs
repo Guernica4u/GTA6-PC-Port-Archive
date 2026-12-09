@@ -537,7 +537,7 @@ pub fn run(
         // the run's own pipeline library (as `--used` does on NVIDIA),
         // whatever the ledger says: one already there loads in ms.
         let none = HashSet::new();
-        let early_all = select_pipelines_grouped(&keys, &groups, &none, &bad, &early, false, true, None);
+        let early_all = select_entries(&entries, &none, &bad, &early, false, true, true, None);
         let pass_began = Instant::now();
         println!(
             "then the {} pipelines the runs start early, into the run's pipeline library (VICTORY_WARM_LIBRARY=0: not)",
@@ -550,8 +550,9 @@ pub fn run(
             jobs,
             true,
             |n, ms, _there| {
+                let warm_key = &entries[n].warm_key;
                 if ms >= SLOW_MS {
-                    let _ = writeln!(lock(&slow_out), "\n{} {ms:.0}", keys[n]);
+                    let _ = writeln!(lock(&slow_out), "\n{warm_key} {ms:.0}");
                 }
                 let mut pass = lock(&pass);
                 pass.0 += 1;
@@ -561,8 +562,9 @@ pub fn run(
                 }
             },
             |n, why| {
-                println!("pipeline {n} {}: {why}", keys[n]);
-                let _ = writeln!(lock(&bad_out), "{}", known::format_bad_entry(&keys[n], &fingerprint, &why));
+                let warm_key = &entries[n].warm_key;
+                println!("pipeline {n} {warm_key}: {why}");
+                let _ = writeln!(lock(&bad_out), "{}", known::format_bad_entry(warm_key, &fingerprint, &why));
             },
         )?;
         let (made, compiled) = pass.into_inner().unwrap_or_else(|e| e.into_inner());

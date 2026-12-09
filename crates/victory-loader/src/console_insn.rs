@@ -208,7 +208,7 @@ unsafe fn code_snapshot(rip: usize, n: usize) -> [u8; 16] {
             }
             if PATCH_EPOCH.load(Acquire) == before {
                 // SAFETY: __m128i and 16 bytes are both 16 bytes.
-                return unsafe { std::mem::transmute(bits) };
+                return unsafe { std::mem::transmute::<std::arch::x86_64::__m128i, [u8; 16]>(bits) };
             }
         }
     }
