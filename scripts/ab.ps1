@@ -51,7 +51,9 @@ param(
     [int]$WarmMinRuns = 1,
     [int]$FreshPipelines = 5,
     [double]$NoisePct = 0.5,
-    [switch]$SelfTest,
+    # The go/no-go gate: one measured run per arm, no warm-ups.
+[switch]$Quick,
+[switch]$SelfTest,
     [switch]$ParseOnly,
     [string]$CacheDir,
     [string]$DataDir,
@@ -59,6 +61,14 @@ param(
     [string]$Tag = 'ab'
 )
 $ErrorActionPreference = 'Stop'
+
+# The go/no-go gate (AGENTS.md): one run per arm and no warm-up runs.
+if ($Quick) {
+    $Runs = 1
+    $WarmTries = 0
+    $WarmMinRuns = 0
+    Write-Host 'Quick gate: one measured run per arm, no warm-up (see AGENTS.md).' -ForegroundColor Yellow
+}
 
 # ------------------------------------------------------------ scorer rules --
 # These are pure functions over logs and rows: the run does the I/O, -SelfTest

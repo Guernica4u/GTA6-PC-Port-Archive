@@ -326,7 +326,34 @@ scripts\batch.ps1 -Exe ...\game_scarlett_master.exe `
 ```
 
 `-Baseline` / `-Candidate` default to `target\<Build>\victory.exe`, so switch
-sets alone can be measured on one build. `-Config` picks the route (default:
+sets alone can be measured on one build.
+
+### Quick gate (one run per arm)
+
+Before spending a full composition, a change goes through the repository's
+go/no-go gate from [AGENTS.md](AGENTS.md): **one measured run per arm, no
+warm-up runs**, on the checked-in short route (`scripts\bench\quick_gate.toml`,
+one idle spot plus a five-second cruise). It answers "worth measuring properly"
+or "not a win"; a single run A against a single run B cannot resolve small
+effects and is never published as a number.
+
+```powershell
+# the feature's switch off against on, one run each, no warm-up
+scripts\batch.ps1 -Exe D:\Games\GTAVI\Game\game_scarlett_master.exe `
+    -BaselineMore @{ VICTORY_LOCK_HOT = '0' } `
+    -CandidateMore @{ VICTORY_LOCK_HOT = '1' } -Quick -Tag p3-lock-gate
+```
+
+`-Quick` fixes that protocol (`-Runs 1 -WarmRuns 0`) and defaults `-Config` to
+the short route; the scorecard `settings.quick` field and its markdown note say
+the artifact came from the gate. Pass `-RequireCandidateLine '<the switch on
+line>'` for the gate to refuse candidate runs whose log does not show the
+treatment actually applied (a run without it is marked unusable, so a gate can
+never silently compare A against A). `scripts\ab.ps1 -Quick` is the same protocol
+for one build with two switch sets. Both check that the treatment is actually
+applied (the scorecard/log must show the switch's own "on" line or counter)
+before the run counts; if it is inert, fix the code or the route path first —
+see the gate rules in [AGENTS.md](AGENTS.md). `-Config` picks the route (default:
 saved bookmarks or `builtin:cruise`), `-CacheDir` / `-DataDir` place the game's
 cache/data dirs, and `-Gpu` picks an adapter as in `bench.ps1`. The script does
 not check anything out: build each ref first (`cargo build ...` above) and pass

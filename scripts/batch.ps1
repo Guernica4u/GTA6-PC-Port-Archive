@@ -39,7 +39,12 @@
         failed check;
       * -ParseOnly: re-aggregate and re-publish an earlier runs\batch-<tag> from
         its own `scorecard.json` (the published `runs[]` rows are the input), so
-        a table can be recomputed without the title.
+        a table can be recomputed without the title;
+      * -Quick: the go/no-go gate from AGENTS.md ("Performance / A/B testing
+        gate"): exactly one measured run per arm, no warm-up runs, and the
+        checked-in short route scripts\bench\quick_gate.toml unless -Config is
+        given. One run A against one run B only decides "worth measuring
+        properly" or "not a win"; it is a filter, not a published number.
 
     Inputs:
       * two `victory.exe` builds: -Baseline <path> and -Candidate <path>
@@ -54,7 +59,10 @@
         `VICTORY_*` hashtables (e.g. the batch's switches on versus off), like
         `scripts\ab.ps1 -A/-B`, and are forwarded through bench.ps1 -More;
       * -Exe is the title executable, as in bench.ps1; -Config picks the route
-        (default: the saved bookmarks or builtin:cruise).
+        (default: the saved bookmarks or builtin:cruise);
+      * -RequireCandidateLine <regex> makes a gate honest: a candidate run whose
+        log does not contain the pattern (the switch's own "on" line or counter)
+        is unusable, because the treatment was not applied. -DryRun prints it.
 
     Metric vocabulary (also written into `scorecard.metric_vocabulary` and
     documented in README.md, "Release batch composition"). Each is computed over
@@ -165,16 +173,33 @@ param(
     [int]$MaxFreshPipelines = 5,
     # |delta| under this percent is reported as within noise.
     [double]$NoisePct = 0.5,
+    # A regex the candidate arm's play log must contain, e.g. the switch's own
+    # "on" line (`hot-page locking on`, `merged_draws=`, `frame pipeline (`).
+    # A candidate run without it is unusable: the treatment was not applied, so
+    # the comparison would be A against A (AGENTS.md, gate rule 1).
+    [string]$RequireCandidateLine = '',
     # Artifact directory: runs\batch-<Tag>. Empty: a timestamp tag.
     [ValidatePattern('^[A-Za-z0-9._-]*$')][string]$Tag = '',
     [string]$CacheDir,
     [string]$DataDir,
     [string]$LogDir,
+    # The go/no-go gate: one run per arm, no warm-ups, the short route.
+    [switch]$Quick,
     [switch]$SelfTest,
     [switch]$DryRun,
     [switch]$ParseOnly
 )
 $ErrorActionPreference = 'Stop'
+
+# The go/no-go gate (AGENTS.md): one run per arm, no warm-up, and the checked-in
+# short route unless -Config picks another. Resolved after the params so the
+# settings written into the scorecard show exactly what ran.
+if ($Quick) {
+    $Runs = 1
+    $WarmRuns = 0
+    if (-not $Config) { $Config = Join-Path $PSScriptRoot 'bench\quick_gate.toml' }
+    Write-Host "Quick gate: one measured run per arm, no warm-up (route $Config). See AGENTS.md." -ForegroundColor Yellow
+}
 
 # ------------------------------------------------------------ shared helpers --
 # Pure functions over strings, logs, scorecards and numbers: the run does the
@@ -202,6 +227,15 @@ function ConvertTo-InvariantInt {
     $value = ConvertTo-InvariantDouble $Raw
     if ($null -eq $value) { return $null }
     return [int][Math]::Round($value)
+}
+
+# Why a run does not count as the treatment, or '' when the required line is
+# present (or none was required). Pure, so -SelfTest checks it without a run.
+function Test-TreatmentApplied {
+    param([string]$Text, [string]$Pattern)
+    if (-not $Pattern) { return '' }
+    if ($Text -match $Pattern) { return '' }
+    return "log lacks the -RequireCandidateLine pattern '$Pattern' (the treatment may not be applied)"
 }
 
 # A value quoted for a -DryRun command line.
@@ -858,6 +892,7 @@ function Format-ScorecardMarkdown {
     $lines.Add("- Build profile: ``$(Get-SummaryValue $settings 'build')``")
     $lines.Add("- Route config: $configText")
     $lines.Add("- Runs: $(Get-SummaryValue $settings 'runs') measured per arm (+ $(Get-SummaryValue $settings 'warm_runs') warm-up per arm), noise floor +/-$(Get-SummaryValue $settings 'noise_pct')%")
+    if (Get-SummaryValue $settings 'quick') { $lines.Add("- Quick gate: one run per arm, no warm-up - a go/no-go filter, not a published number (AGENTS.md)") }
     foreach ($armName in @('baseline', 'candidate')) {
         $arm = Get-SummaryValue $Scorecard.arms $armName
         $armRuns = @($Scorecard.runs | Where-Object { $_.arm -eq $armName })
@@ -1105,6 +1140,10 @@ function Invoke-BatchRun {
     $whyParts = @()
     if (-not $measurable.Ok) { $whyParts += $measurable.Reason }
     if ($usableSpots -eq 0) { $whyParts += 'no spot summary in the log or scorecard' }
+    if ($Arm -eq 'candidate') {
+        $treatmentWhy = Test-TreatmentApplied $logText $Context.RequireCandidateLine
+        if ($treatmentWhy) { $whyParts += $treatmentWhy }
+    }
     $usable = $Measured -and ($whyParts.Count -eq 0)
     $why = $null
     if ($whyParts.Count -gt 0) { $why = $whyParts -join '; ' }
@@ -1345,6 +1384,12 @@ function Invoke-SelfTest {
         ($text -match 'VICTORY_KEEP_WORLD_PIPELINES') -and
         ($text -match 'VICTORY_LOG_FILE')
     }
+    Add-SelfCheck $checks 'a candidate log without the treatment line is unusable' {
+        (Test-TreatmentApplied 'INFO BENCH_SPOT_END spot=a avg_fps=1' 'hot-page locking on') -ne ''
+    }
+    Add-SelfCheck $checks 'a candidate log with the treatment line passes' {
+        (Test-TreatmentApplied 'INFO hot-page locking on (VICTORY_LOCK_HOT)' 'hot-page locking on') -eq ''
+    }
     Add-SelfCheck $checks 'a non-invariant locale still reads log decimals' {
         $old = [System.Threading.Thread]::CurrentThread.CurrentCulture
         try {
@@ -1428,6 +1473,8 @@ $settings = [PSCustomObject]@{
     build = $Build
     config = $Config
     gpu = $Gpu
+    quick = [bool]$Quick
+    require_candidate_line = $RequireCandidateLine
     runs = $Runs
     warm_runs = $WarmRuns
     max_fresh_pipelines = $MaxFreshPipelines
@@ -1517,6 +1564,7 @@ $context = [PSCustomObject]@{
     Build = $Build
     Config = $Config
     Gpu = $Gpu
+    RequireCandidateLine = $RequireCandidateLine
     Bench = $benchPath
     OutDir = $outDir
     LogDir = $logDir
