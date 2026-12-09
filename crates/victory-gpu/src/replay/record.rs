@@ -360,6 +360,11 @@ pub(super) struct Recorder {
     /// Reserved resources by id: the tile regions mapped into them so far,
     /// as [`Place::Reserved`] holds them.
     pub(super) tiles: Mutex<HashMap<u32, Vec<[u32; 10]>>>,
+    /// The address each recorded buffer root view was set to, by the buffer
+    /// and the offset into it it named (the recorder's own buffers of a
+    /// replay are elsewhere): what a pass of ours has to read for a replay to
+    /// see the memory the host's shaders saw.
+    views: Mutex<HashMap<(u32, u64), u64>>,
     /// The buffers that have died, by their address: `(va, bytes, id, name)`,
     /// the last [`DEAD_MOST`] of them. A root view can name a buffer whose
     /// address entry is gone by the time the frame is written (the resource
@@ -458,6 +463,7 @@ impl Recorder {
             held: Mutex::default(),
             problems: Mutex::default(),
             tiles: Mutex::default(),
+            views: Mutex::default(),
             dead: Mutex::default(),
             submits: Mutex::new(snap::Phase::default()),
         })
@@ -551,6 +557,18 @@ impl Recorder {
     /// The buffer's size in bytes, from what the recorder knows of it.
     pub(super) fn buffer_size(&self, id: u32) -> Option<u64> {
         read(&self.resources).get(&id).map(|res| res.desc.width)
+    }
+
+    /// A recorded resource, if it lives.
+    pub(super) fn resource_info(&self, id: u32) -> Option<Arc<Res>> {
+        read(&self.resources).get(&id).cloned()
+    }
+
+    /// The address a root view of buffer `res` at `offset` was set to, if one
+    /// was recorded: a replay's buffer for `res` is elsewhere, so a pass of
+    /// ours reads the memory the host's shaders read at this address.
+    pub(super) fn view_address(&self, res: u32, offset: u64) -> Option<u64> {
+        lock(&self.views).get(&(res, offset)).copied()
     }
 
     /// The recorded buffer an address lies in: its id, the offset in it and
@@ -2759,11 +2777,18 @@ unsafe extern "system" fn constants_graphics(
     }
 }
 
-/// A root view's address, reported if it lies in no buffer.
+/// A root view's address, reported if it lies in no buffer. A view of a
+/// recorded buffer also has its address kept, by the buffer and the offset
+/// into it it names: the replay's own buffer will be elsewhere, and a pass of
+/// the capture reads the memory the host's shaders read there.
 fn address(r: &Recorder, at: u64) -> Va {
     let va = r.va(at);
-    if matches!(va, Va::Unknown { .. }) {
-        r.problem("a GPU address in no buffer seen made");
+    match &va {
+        Va::Unknown { .. } => r.problem("a GPU address in no buffer seen made"),
+        Va::At { res, offset } => {
+            lock(&r.views).insert((*res, *offset), at);
+        }
+        Va::Null {} => {}
     }
     va
 }

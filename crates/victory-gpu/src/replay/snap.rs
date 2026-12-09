@@ -328,7 +328,7 @@ struct Capture {
     /// the card has to read for a replay to see the arguments the host's
     /// clamps saw. Taken when each submission is recorded (the job tables are
     /// current then).
-    card_windows: BTreeMap<u64, Vec<(u64, u64)>>,
+    card_windows: BTreeMap<ClampSource, Vec<(u64, u64)>>,
     /// Clamp passes of such a root view whose job table could not be read.
     clamp_missing: u32,
     began: Instant,
@@ -1095,7 +1095,13 @@ impl Capture {
             ));
         }
         let windows = std::mem::take(&mut self.card_windows);
-        let memory_views = root_view_memory(&self.lists, r, &mut self.worker, windows, &mut notes);
+        let (memory_views, root_memories) =
+            root_view_memory(&self.lists, r, &mut self.worker, windows, &self.idle, &mut notes);
+        if !root_memories.is_empty() {
+            wire::Views { roots: root_memories }
+                .write(&r.folder.join("views.bin"))
+                .map_err(|e| -> Fault { Box::new(e) })?;
+        }
         *self
             .took
             .entry("memory behind unknown root views")
@@ -1583,18 +1589,41 @@ fn table_jobs(table: &[u8], jobs: u64) -> Vec<(usize, u32, u64)> {
     out
 }
 
-/// The byte ranges a clamp pass reads out of a root view whose buffer the
-/// capture has no object of: the offsets and lengths of its records, taken
-/// from the pass's own arguments. The batched clamp names them in a job table
-/// (`<index, kind, times>`, `<offset>`, ...) in memory the CPU sees; the single
-/// clamp has them in its root constants. Called when a submission is recorded:
-/// the tables are the ones its lists were recorded with then.
+/// A root view a clamp pass reads its records from, by what a replay knows of
+/// it: a recorded buffer and the offset into it the view names (a replay's own
+/// buffer of that resource is elsewhere, so the capture has to say where it
+/// read), or memory no buffer was known for (its bare address).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum ClampSource {
+    Root { res: u32, offset: u64 },
+    Va(u64),
+}
+
+/// The clamp source a root view names.
+fn clamp_source(va: &Va) -> Option<ClampSource> {
+    match va {
+        Va::At { res, offset } => Some(ClampSource::Root {
+            res: *res,
+            offset: *offset,
+        }),
+        Va::Unknown { address } => Some(ClampSource::Va(*address)),
+        Va::Null {} => None,
+    }
+}
+
+/// The byte ranges a clamp pass reads out of each of its source root views:
+/// the offsets and lengths of its records, taken from the pass's own
+/// arguments. The batched clamp names them in a job table (`<index, kind,
+/// times>`, `<offset>`, ...) in memory the CPU sees; the single clamp has them
+/// in its root constants. Called when a submission is recorded: the tables are
+/// the ones its lists were recorded with then. Source views no job names read
+/// nothing, so they have no ranges (and the replay may bind them freely).
 fn clamp_ranges(
     lists: &[Arc<Vec<u8>>],
     r: &Recorder,
     worker: &mut Worker,
-) -> (BTreeMap<u64, Vec<(u64, u64)>>, u32) {
-    let mut out: BTreeMap<u64, Vec<(u64, u64)>> = BTreeMap::new();
+) -> (BTreeMap<ClampSource, Vec<(u64, u64)>>, u32) {
+    let mut out: BTreeMap<ClampSource, Vec<(u64, u64)>> = BTreeMap::new();
     let mut missing = 0u32;
     for l in lists {
         let Ok(cmds) = Cmd::all(l) else { continue };
@@ -1680,10 +1709,11 @@ fn clamp_ranges(
                 }
                 for (source, kind, offset) in table_jobs(&table, jobs) {
                     let Some(bytes) = record_bytes(kind) else { continue };
-                    let Some((_, _, Va::Unknown { address })) = sources.get(source) else {
+                    let Some((_, _, va)) = sources.get(source) else {
                         continue;
                     };
-                    out.entry(*address).or_default().push((offset, bytes));
+                    let Some(target) = clamp_source(va) else { continue };
+                    out.entry(target).or_default().push((offset, bytes));
                 }
             } else if srv.len() == 2 && uav {
                 // The single clamp: its source, count and destination in the
@@ -1691,13 +1721,13 @@ fn clamp_ranges(
                 let Some(values) = constants else { continue };
                 let args_offset = u64::from(values[3]);
                 let bytes = u64::from(values[1]) * u64::from(values[2]);
-                if let (_, _, Va::Unknown { address }) = srv[0] {
-                    out.entry(*address).or_default().push((args_offset, bytes));
+                if let Some(target) = clamp_source(srv[0].2) {
+                    out.entry(target).or_default().push((args_offset, bytes));
                 }
                 if values[4] & 1 == 1
-                    && let (_, _, Va::Unknown { address }) = srv[1]
+                    && let Some(target) = clamp_source(srv[1].2)
                 {
-                    out.entry(*address)
+                    out.entry(target)
                         .or_default()
                         .push((u64::from(values[5]), 4));
                 }
@@ -1724,32 +1754,37 @@ fn merge_ranges(mut ranges: Vec<(u64, u64)>, gap: u64) -> Vec<(u64, u64)> {
     out
 }
 
-/// The bytes behind the root views whose address names no buffer the capture
-/// knows ([`Va::Unknown`]), which a replay reads instead of a buffer of zeros
-/// (the saved capture's `victory: argument clamp` pass read its arguments
-/// from such an address). The CPU's readable pages come first; memory that is
-/// the card's is read by the card itself — at the ranges the frame's own clamp
-/// passes read (`clamp_ranges`), not just at its start, because a clamp reads
-/// its records tens of megabytes in — through [`read_with_the_card`]. An
-/// address with no readable byte and no card read is left out (the replay's
-/// zeros do as well), and the note says exactly why, with what the capture
-/// knows of the address (recorded buffers, heaps, dead buffers).
+/// The bytes behind the root views a replay cannot take from the buffers the
+/// capture recorded for them, in two kinds:
+///
+/// - for a root view of memory no buffer was known for ([`Va::Unknown`]), the
+///   CPU's readable pages or the card's bytes at its address, at the ranges
+///   its clamp passes read (`frame.bin`'s `MemoryView`s);
+/// - for a root view of a recorded buffer, the card's bytes at the address
+///   that view was set to, at the ranges its clamp passes read, keyed by the
+///   buffer and offset (`views.bin`'s [`wire::RootMemory`]s, so a replay finds
+///   them where it puts that buffer); or, when they cannot be read, a zeros
+///   marker so the replay does not bind the buffer's contents, which the
+///   capture may not have.
+///
+/// `idle` buffers are placed over one another and the capture does not take
+/// their contents: a root view of one gets a zeros marker too. The notes say,
+/// per root view, where its memory comes from.
 fn root_view_memory(
     lists: &[Arc<Vec<u8>>],
     r: &Recorder,
     worker: &mut Worker,
-    ranges: BTreeMap<u64, Vec<(u64, u64)>>,
+    ranges: BTreeMap<ClampSource, Vec<(u64, u64)>>,
+    idle: &HashSet<u32>,
     notes: &mut Vec<String>,
-) -> Vec<wire::MemoryView> {
+) -> (Vec<wire::MemoryView>, Vec<wire::RootMemory>) {
     let addresses = unknown_root_views(lists);
-    if addresses.is_empty() {
-        return Vec::new();
-    }
-    let views = addresses.values().sum::<u64>();
     let mut out: Vec<wire::MemoryView> = Vec::new();
+    let mut roots: Vec<wire::RootMemory> = Vec::new();
     let (mut taken, mut pc_bytes, mut card_bytes, mut left, mut pc, mut card, mut failed) =
         (0u64, 0u64, 0u64, 0u64, 0usize, 0usize, 0usize);
     let mut addresses_done = 0usize;
+    let mut va_ready: HashSet<u64> = HashSet::new();
     for (&address, &named) in &addresses {
         if addresses_done >= MEMORY_ADDRESSES || taken >= MEMORY_ALL {
             left += named;
@@ -1766,6 +1801,7 @@ fn root_view_memory(
         if readable > 0 {
             pc_bytes += readable;
             pc += 1;
+            va_ready.insert(address);
             out.push(wire::MemoryView {
                 va: address,
                 readable,
@@ -1778,12 +1814,12 @@ fn root_view_memory(
         // The CPU cannot read it: the card can, from the same address its own
         // clamps read (a root view is read as a shader resource either way).
         // The ranges are the frame's own, merged into windows.
-        let mut windows = ranges.get(&address).cloned().unwrap_or_default();
+        let mut windows = ranges.get(&ClampSource::Va(address)).cloned().unwrap_or_default();
         let from_clamp = !windows.is_empty();
         if windows.is_empty() {
             windows.push((0, len));
         }
-        windows = merge_ranges(windows, 4 << 10);
+        windows = merge_ranges(windows, 64 << 10);
         let (mut read_here, mut bytes_here, mut skipped, mut furthest) = (0u64, 0u64, 0u64, 0u64);
         let mut done_windows = 0usize;
         for (at, want) in windows {
@@ -1803,6 +1839,7 @@ fn root_view_memory(
                     read_here += want;
                     bytes_here += want;
                     furthest = furthest.max(at + want);
+                    va_ready.insert(address);
                     out.push(wire::MemoryView {
                         va: address,
                         readable: want,
@@ -1838,12 +1875,143 @@ fn root_view_memory(
             ));
         }
     }
+    // Root views of recorded buffers: the card's bytes at the addresses they
+    // were set to, at the ranges their clamp passes read.
+    let mut root_ready: HashSet<(u32, u64)> = HashSet::new();
+    for (target, ranges) in &ranges {
+        let ClampSource::Root { res, offset } = *target else { continue };
+        let Some(address) = r.view_address(res, offset) else {
+            roots.push(wire::RootMemory {
+                res,
+                offset,
+                readable: 0,
+                source: wire::source::ZEROS,
+                at: 0,
+                bytes: wire::Blob(Vec::new()),
+            });
+            notes.push(format!(
+                "root view of buffer {res} at {offset:#x} a clamp reads: its address was not recorded; a replay reads zeros"
+            ));
+            continue;
+        };
+        let (mut read_here, mut skipped, mut furthest) = (0u64, 0u64, 0u64);
+        for (at, want) in merge_ranges(ranges.clone(), 64 << 10) {
+            if taken >= MEMORY_ALL {
+                skipped += want;
+                continue;
+            }
+            let at = at & !3;
+            let want = want.min(MEMORY_MOST).min(MEMORY_ALL - taken) & !3;
+            if want == 0 || at + want > MEMORY_SPAN {
+                skipped += want;
+                continue;
+            }
+            match read_with_the_card(worker, address + at, want) {
+                Some(bytes) => {
+                    read_here += want;
+                    taken += want;
+                    card_bytes += want;
+                    furthest = furthest.max(at + want);
+                    roots.push(wire::RootMemory {
+                        res,
+                        offset,
+                        readable: want,
+                        source: wire::source::CARD,
+                        at,
+                        bytes: wire::Blob(bytes),
+                    });
+                }
+                None => skipped += want,
+            }
+        }
+        if read_here > 0 {
+            root_ready.insert((res, offset));
+            let name = r.buffer_name(res);
+            notes.push(format!(
+                "root view of buffer {res} '{}' at {offset:#x} (its clamp's source, at {address:#x}): read with the card, {} bytes at the ranges its clamp pass reads, furthest {furthest:#x} in{}",
+                short(&name),
+                read_here,
+                if skipped > 0 { format!(", {skipped:#x} bytes left out") } else { String::new() }
+            ));
+        } else {
+            roots.push(wire::RootMemory {
+                res,
+                offset,
+                readable: 0,
+                source: wire::source::ZEROS,
+                at: 0,
+                bytes: wire::Blob(Vec::new()),
+            });
+            notes.push(format!(
+                "root view of buffer {res} at {offset:#x} (a clamp's source): could not be read with the card; a replay reads zeros rather than the buffer's contents"
+            ));
+        }
+    }
+    // Root views of buffers whose contents the capture cannot know: idle
+    // placed resources (their contents are not taken at all).
+    for l in lists {
+        let Ok(cmds) = Cmd::all(l) else { continue };
+        for c in &cmds {
+            let Cmd::RootView { va, .. } = c else { continue };
+            let Va::At { res, offset } = va else { continue };
+            if idle.contains(res) && !root_ready.contains(&(*res, *offset)) {
+                if root_ready.insert((*res, *offset)) {
+                    roots.push(wire::RootMemory {
+                        res: *res,
+                        offset: *offset,
+                        readable: 0,
+                        source: wire::source::ZEROS,
+                        at: 0,
+                        bytes: wire::Blob(Vec::new()),
+                    });
+                }
+            }
+        }
+    }
+    // Where every root view's memory comes from, for the report.
+    let windowed: HashSet<(u32, u64)> = root_ready.clone();
+    let (mut by_window, mut by_buffer, mut by_zeros, mut by_null, mut by_idle, mut by_late) =
+        (0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
+    for l in lists {
+        let Ok(cmds) = Cmd::all(l) else { continue };
+        for c in &cmds {
+            let Cmd::RootView { va, .. } = c else { continue };
+            match va {
+                Va::Null {} => by_null += 1,
+                Va::Unknown { address } => {
+                    if va_ready.contains(address) {
+                        by_window += 1;
+                    } else {
+                        by_zeros += 1;
+                    }
+                }
+                Va::At { res, offset } => {
+                    if windowed.contains(&(*res, *offset)) {
+                        by_window += 1;
+                    } else if idle.contains(res) {
+                        by_idle += 1;
+                    } else {
+                        by_buffer += 1;
+                        if r.resource_info(*res).is_some_and(|res| res.late) {
+                            by_late += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
     notes.push(format!(
-        "{views} root views name memory in no known buffer: {} addresses, {taken} bytes taken from behind them: {pc} ({pc_bytes} bytes) from the PC's memory, {card} ({card_bytes} bytes) read with the card, {failed} could not be read; {} views left out",
-        addresses.len(),
-        left
+        "root views by where their memory comes from in a replay: {by_window} card-read windows, {by_buffer} recorded buffers, {by_zeros} zeros (no captured bytes), {by_null} null; {by_idle} idle buffers forced to zeros, {by_late} of them late (made during the frame)"
     ));
-    out
+    if !addresses.is_empty() {
+        notes.push(format!(
+            "{} root views name memory in no known buffer: {} addresses, {taken} bytes taken from behind them: {pc} ({pc_bytes} bytes) from the PC's memory, {card} ({card_bytes} bytes) read with the card, {failed} could not be read; {} views left out",
+            addresses.values().sum::<u64>(),
+            addresses.len(),
+            left
+        ));
+    }
+    (out, roots)
 }
 
 /// Compares `len` bytes at `live` with those at `kept`, page by page, brings
@@ -1987,6 +2155,32 @@ mod tests {
         // The count bounds it, and an empty table has no jobs.
         assert_eq!(table_jobs(&table, 1).len(), 1);
         assert!(table_jobs(&[], 16).is_empty());
+    }
+
+    #[test]
+    fn a_clamp_source_is_its_buffer_or_its_address() {
+        // A root view of a recorded buffer is keyed by the buffer and offset a
+        // replay binds there; one of memory no buffer was known for by its
+        // address; a null view names nothing.
+        assert_eq!(
+            clamp_source(&Va::At {
+                res: 241,
+                offset: 0x30
+            }),
+            Some(ClampSource::Root {
+                res: 241,
+                offset: 0x30
+            })
+        );
+        assert_eq!(
+            clamp_source(&Va::Unknown {
+                address: 0x243_740000
+            }),
+            Some(ClampSource::Va(0x243_740000))
+        );
+        assert_eq!(clamp_source(&Va::Null {}), None);
+        // The keys sort by buffer first, which the ranges map uses.
+        assert!(ClampSource::Root { res: 1, offset: 0 } < ClampSource::Va(0));
     }
 
     #[test]

@@ -612,13 +612,68 @@ wire_struct! {
     MemoryView { va: u64, readable: u64, source: u8, at: u64, bytes: Blob }
 }
 
-/// Who read a [`MemoryView`]'s bytes.
+/// Who read a [`MemoryView`]'s or a [`RootMemory`]'s bytes.
 pub mod source {
     /// This process's memory: the capture read them with the CPU.
     pub const PC: u8 = 0;
     /// The card's memory, which the CPU cannot read: the capture had the card
     /// copy them into a read-back buffer.
     pub const CARD: u8 = 1;
+    /// Nothing was read: the memory is not in the capture, and a replay reads
+    /// zeros there rather than a buffer whose contents it cannot know.
+    pub const ZEROS: u8 = 2;
+}
+
+/// `views.bin`: the memory behind root views a replay must not read from the
+/// buffer the capture recorded for them, keyed by that buffer and the offset a
+/// replay binds at the root view — a replay's own buffers lie at other
+/// addresses, so an address does not identify the memory there, but the
+/// `(resource, offset)` pair does. [`Frame::memory_views`] stays for root views
+/// keyed by their bare address (memory no buffer was known for).
+pub const VIEWS_MAGIC: [u8; 8] = *b"VICVIEWS";
+/// Changes with the layout of `views.bin`.
+pub const VIEWS_VERSION: u32 = 1;
+
+wire_struct! {
+    /// The bytes a capture took from the memory of a root view that named a
+    /// recorded buffer: `res` and `offset` are the buffer and the offset the
+    /// replay binds there (the root view's address there); the bytes are at
+    /// `at` from that address, in a buffer that reaches `at + len` (the
+    /// furthest window of the same root view). `readable == 0` with no bytes:
+    /// nothing was read; the replay binds a buffer of zeros, never the recorded
+    /// buffer (`source` is [`source::ZEROS`]).
+    RootMemory { res: u32, offset: u64, readable: u64, source: u8, at: u64, bytes: Blob }
+}
+
+wire_struct! {
+    /// `views.bin`.
+    Views { roots: Vec<RootMemory> }
+}
+
+impl Views {
+    pub fn write(&self, path: &std::path::Path) -> std::io::Result<()> {
+        let mut out = VIEWS_MAGIC.to_vec();
+        VIEWS_VERSION.put(&mut out);
+        self.put(&mut out);
+        std::fs::write(path, out)
+    }
+
+    pub fn read(path: &std::path::Path) -> anyhow::Result<Views> {
+        let bytes = std::fs::read(path)?;
+        let mut from = Dec::new(&bytes);
+        if from.take(8)? != VIEWS_MAGIC {
+            return Err(Bad("it is not a views file").into());
+        }
+        let version = u32::get(&mut from)?;
+        if version == 0 || version > VIEWS_VERSION {
+            return Err(Bad("it was made by another version of the recorder").into());
+        }
+        let views = Views::get(&mut from)?;
+        if !from.bytes.is_empty() {
+            return Err(Bad("bytes after its end").into());
+        }
+        Ok(views)
+    }
 }
 
 /// The [`MemoryView`]s of a [`Frame`], which a capture of [`VERSION`] 1 does
@@ -1285,5 +1340,53 @@ pub mod tests {
         let mut out = Vec::new();
         MemoryViews(Vec::new()).put(&mut out);
         assert!(!out.is_empty(), "a capture writes the empty list too");
+    }
+
+    /// A views file comes back whole, with the memory of root views keyed by
+    /// their buffer and offset and the zeros marker of one the capture could
+    /// not take.
+    #[test]
+    fn a_views_file_comes_back() {
+        let views = Views {
+            roots: vec![
+                RootMemory {
+                    res: 241,
+                    offset: 0,
+                    readable: 16,
+                    source: source::CARD,
+                    at: 0x6dd_ba0,
+                    bytes: Blob(vec![4, 0, 0, 0, 1, 0, 0, 0]),
+                },
+                RootMemory {
+                    res: 54840,
+                    offset: 0x20,
+                    readable: 0,
+                    source: source::ZEROS,
+                    at: 0,
+                    bytes: Blob(Vec::new()),
+                },
+            ],
+        };
+        there_and_back(&RootMemory {
+            res: 7,
+            offset: 8,
+            readable: 2,
+            source: source::CARD,
+            at: 16,
+            bytes: Blob(vec![1, 2]),
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("views.bin");
+        views.write(&path).unwrap();
+        assert_eq!(Views::read(&path).unwrap(), views);
+        std::fs::write(&path, b"VICVIEWSnothing at all").unwrap();
+        assert!(Views::read(&path).is_err());
+        // A version the reader does not know is refused.
+        let mut newer = VIEWS_MAGIC.to_vec();
+        (VIEWS_VERSION + 1).put(&mut newer);
+        views.put(&mut newer);
+        std::fs::write(&path, &newer).unwrap();
+        assert!(Views::read(&path).is_err());
+        assert_eq!(source::ZEROS, 2, "the marker a capture of this build writes");
     }
 }
