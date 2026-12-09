@@ -170,6 +170,45 @@ class CacheStatusTests(unittest.TestCase):
             self.assertEqual(res.removed, ())
             self.assertTrue((victim / "save.txt").is_file())
 
+    def test_protected_companion_hwrt_cache_is_never_pruned(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            pipes = repo / "local" / "cache" / "pipelines"
+            pipes.mkdir(parents=True)
+            std = self._make_native_folder(pipes, "native-rev-1111111111111111", pso_count=4, mtime=1_700_300_000)
+            hwrt = self._make_native_folder(pipes, "native-rev-2222222222222222", pso_count=4, mtime=1_700_200_000)
+            old = self._make_native_folder(pipes, "native-rev-3333333333333333", pso_count=2, mtime=1_700_100_000)
+
+            protected = {
+                std.name: "Standard cache for this checkout",
+                hwrt.name: "HWRT cache for this checkout",
+            }
+            report = inspect_cache(repo, protected_folders=protected, preferred_active_folder=std.name)
+            self.assertEqual({f.name for f in report.prunable_folders}, {old.name})
+            self.assertEqual({f.name for f in report.protected_folders}, {std.name, hwrt.name})
+
+            # Explicit attempt to delete protected HWRT cache must be refused.
+            refused = prune_old_pipeline_caches(
+                repo,
+                folder_names=[hwrt.name],
+                protected_folders=protected,
+                preferred_active_folder=std.name,
+            )
+            self.assertEqual(refused.removed, ())
+            self.assertTrue(hwrt.is_dir())
+            self.assertIn("Protected", refused.skipped[0][1])
+
+            # Normal prune deletes only the genuinely old cache.
+            res = prune_old_pipeline_caches(
+                repo,
+                protected_folders=protected,
+                preferred_active_folder=std.name,
+            )
+            self.assertEqual(res.removed, (old.name,))
+            self.assertFalse(old.exists())
+            self.assertTrue(std.is_dir())
+            self.assertTrue(hwrt.is_dir())
+
 
 if __name__ == "__main__":
     unittest.main()

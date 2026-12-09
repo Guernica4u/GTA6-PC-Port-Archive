@@ -29,13 +29,16 @@ from victory_launcher.core.commands import (
 )
 from victory_launcher.core.readiness import (
     LauncherCacheStamps,
+    StepStatus,
     compute_patch_stamp,
     compute_shader_source_hash,
     compute_source_id_from_rev_parse,
     inspect_readiness,
     inspect_shader_cache_source_hash,
+    protected_pipeline_folders_for_checkout,
     record_completed_step_stamp,
     save_cache_stamps,
+    snapshot_mode_stamps,
     snapshot_stamps_before_checkout,
 )
 from victory_launcher.core.run_conf import RunConfDocument
@@ -503,6 +506,139 @@ class ReadinessAndCommandsTests(unittest.TestCase):
             self.assertFalse(rep_warmed.shaders_stale)
             self.assertFalse(rep_warmed.warm_stale)
             self.assertEqual(rep_warmed.missing_prepare_steps, [])
+
+    def test_hwrt_mode_readiness_roundtrip_and_dual_cache_protection(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            game = root / "game"
+            repo.mkdir()
+            game.mkdir()
+            (game / "game_scarlett_master.exe").write_bytes(b"game")
+
+            (repo / "run.conf.default").write_text(
+                "VICTORY_HW_RT=\nVICTORY_HW_RT_LIFT=1\nVICTORY_HDR=\n",
+                encoding="utf-8",
+            )
+            (repo / "run.conf").write_text(f"GAME={game}\n", encoding="utf-8")
+            (repo / "deps" / "msvc" / "VC").mkdir(parents=True)
+            (repo / "deps" / "dxc").mkdir(parents=True)
+            (repo / "deps" / "dxc" / "dxil.dll").write_bytes(b"dxil")
+            (repo / "deps" / "mesa-inst" / "share" / "vulkan" / "icd.d").mkdir(parents=True)
+            (repo / "deps" / "mesa-inst" / "share" / "vulkan" / "icd.d" / "radeon_icd.x86_64.json").write_text(
+                "{}", encoding="utf-8"
+            )
+            (repo / "local" / "prefix" / "drive_c" / "windows" / "system32").mkdir(parents=True)
+            (repo / "local" / "prefix" / "drive_c" / "windows" / "system32" / "d3d12.dll").write_bytes(b"d3d12")
+            rel = repo / "target" / "x86_64-pc-windows-msvc" / "release"
+            rel.mkdir(parents=True)
+            (rel / "victory.exe").write_bytes(b"exe")
+            (rel / "victory.source").write_text("0123456789abcdef\n", encoding="utf-8")
+
+            src = repo / "crates" / "victory-shader" / "src"
+            (src / "emit").mkdir(parents=True)
+            (src / "lib.rs").write_text("pub const TRANSLATOR_VERSION: u32 = 20;\n", encoding="utf-8")
+            (src / "fork.rs").write_text("pub const FORK_TRANSLATOR_REVISION: u32 = 15;\n", encoding="utf-8")
+            (src / "emit" / "shader.rs").write_text("pub const RECORDS_REVISION: u32 = 10;\n", encoding="utf-8")
+            (repo / "crates" / "victory-gpu" / "src" / "pipeline").mkdir(parents=True)
+            (repo / "crates" / "victory-gpu" / "src" / "pipeline" / "known.rs").write_text(
+                'pub const SHADOW_REVISION: &str = "shadow-bounds-1";\nconst DESCRIPTOR_ABI: u32 = 1;\n',
+                encoding="utf-8",
+            )
+
+            h = compute_shader_source_hash(repo)
+            shard = repo / "local" / "cache" / "shaders" / "aa"
+            shard.mkdir(parents=True)
+            (shard / "deadbeef").write_bytes(b"VSH2" + struct.pack("<I", 32) + h.encode("ascii") + b"\x00" * 16)
+            std_pso = repo / "local" / "cache" / "pipelines" / "native-shadow-bounds-1-1111111111111111" / "00"
+            std_pso.mkdir(parents=True)
+            (std_pso / "std.pso").write_bytes(b"s" * 64)
+
+            # 1. Standard mode is ready with no stamps file yet.
+            std_doc = RunConfDocument.load(repo)
+            std_rep = inspect_readiness(repo, std_doc, expected_source_id="0123456789abcdef")
+            self.assertFalse(std_rep.hwrt_enabled)
+            self.assertFalse(std_rep.shaders_stale)
+            self.assertFalse(std_rep.warm_stale)
+            self.assertEqual(std_rep.missing_prepare_steps, [])
+
+            # 2. User enables VICTORY_HW_RT=1 (launcher snapshots standard stamps before writing).
+            snapshot_mode_stamps(repo, std_rep, doc=std_doc)
+            std_doc.save_changes({"VICTORY_HW_RT": "1"})
+            hwrt_doc = RunConfDocument.load(repo)
+            hwrt_rep = inspect_readiness(repo, hwrt_doc, expected_source_id="0123456789abcdef")
+            self.assertTrue(hwrt_rep.hwrt_enabled)
+            self.assertTrue(hwrt_rep.shaders_stale)
+            self.assertTrue(hwrt_rep.warm_stale)
+            self.assertEqual(hwrt_rep.missing_prepare_steps, ["shaders", "warm"])
+            self.assertIn("VICTORY_HW_RT=1", hwrt_rep.shaders_reason)
+
+            # 3. Running shaders with VICTORY_HW_RT=1 clears shaders_stale, keeps warm_stale pending.
+            record_completed_step_stamp(repo, "shaders", doc=hwrt_doc)
+            after_shaders = inspect_readiness(repo, hwrt_doc, expected_source_id="0123456789abcdef")
+            self.assertFalse(after_shaders.shaders_stale)
+            self.assertTrue(after_shaders.warm_stale)
+            self.assertEqual(after_shaders.missing_prepare_steps, ["warm"])
+
+            # 4. Running warm with VICTORY_HW_RT=1 creates HWRT folder and clears warm_stale.
+            hwrt_pso = repo / "local" / "cache" / "pipelines" / "native-shadow-bounds-1-2222222222222222" / "00"
+            hwrt_pso.mkdir(parents=True)
+            (hwrt_pso / "hwrt.pso").write_bytes(b"h" * 64)
+            run_dir = repo / "local" / "run"
+            run_dir.mkdir(parents=True, exist_ok=True)
+            (run_dir / "warm-hwrt.log").write_text(
+                "99867 pipelines known, 0 made before (2222222222222222), 0 bad\n",
+                encoding="utf-8",
+            )
+            record_completed_step_stamp(repo, "warm", doc=hwrt_doc)
+            hwrt_ready = inspect_readiness(repo, hwrt_doc, expected_source_id="0123456789abcdef")
+            self.assertFalse(hwrt_ready.shaders_stale)
+            self.assertFalse(hwrt_ready.warm_stale)
+            self.assertEqual(hwrt_ready.missing_prepare_steps, [])
+
+            # Both standard and HWRT pipeline folders are protected for this checkout!
+            protected = protected_pipeline_folders_for_checkout(repo)
+            self.assertIn("native-shadow-bounds-1-1111111111111111", protected)
+            self.assertIn("native-shadow-bounds-1-2222222222222222", protected)
+            self.assertEqual(hwrt_ready.cache.prunable_folders, [])
+
+            # 5. Toggling back to standard mode is immediately ready with zero re-work.
+            hwrt_doc.save_changes({"VICTORY_HW_RT": None})
+            back_std_doc = RunConfDocument.load(repo)
+            back_std = inspect_readiness(repo, back_std_doc, expected_source_id="0123456789abcdef")
+            self.assertFalse(back_std.hwrt_enabled)
+            self.assertFalse(back_std.shaders_stale)
+            self.assertFalse(back_std.warm_stale)
+            self.assertEqual(back_std.missing_prepare_steps, [])
+            assert back_std.cache.active_folder is not None
+            self.assertEqual(back_std.cache.active_folder.key_hash, "1111111111111111")
+
+    def test_hdr_enabled_adds_broken_warning_without_adding_prepare_step(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            game = root / "game"
+            repo.mkdir()
+            game.mkdir()
+            (game / "game_scarlett_master.exe").write_bytes(b"game")
+            (repo / "run.conf.default").write_text("VICTORY_HDR=\n", encoding="utf-8")
+            (repo / "run.conf").write_text(f"GAME={game}\nVICTORY_HDR=1\n", encoding="utf-8")
+
+            doc = RunConfDocument.load(repo)
+            rep = inspect_readiness(repo, doc)
+            self.assertTrue(rep.hdr_enabled)
+            hdr_items = [item for item in rep.items if item.step_id == "disable_hdr"]
+            self.assertEqual(len(hdr_items), 1)
+            self.assertEqual(hdr_items[0].status, StepStatus.WARNING)
+            self.assertIn("broken", hdr_items[0].summary.lower())
+            self.assertNotIn("disable_hdr", rep.missing_prepare_steps)
+
+            # Gamescope HDR alone also surfaces the broken HDR warning.
+            (repo / "run.conf").write_text(f"GAME={game}\n", encoding="utf-8")
+            doc_off = RunConfDocument.load(repo)
+            rep_gs = inspect_readiness(repo, doc_off, gamescope_hdr=True)
+            self.assertTrue(rep_gs.hdr_enabled)
+            self.assertTrue(any(item.step_id == "disable_hdr" for item in rep_gs.items))
 
 
 if __name__ == "__main__":

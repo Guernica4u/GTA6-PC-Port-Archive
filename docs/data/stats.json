@@ -90,28 +90,28 @@
   "updated": 1795715930
  },
  "victory-xmem": {
-  "issues": 289,
+  "issues": 291,
   "prs": 163,
-  "comments": 1775,
-  "updated": 1796820768
+  "comments": 1784,
+  "updated": 1796824594
  },
  "revictory": {
   "issues": 0,
   "prs": 19,
-  "comments": 632,
+  "comments": 633,
   "updated": 1796797422
  },
  "foxhound": {
-  "issues": 368,
+  "issues": 369,
   "prs": 198,
   "comments": 957,
   "updated": 1796307767
  },
  "larp": {
-  "issues": 2386,
+  "issues": 2422,
   "prs": 220,
-  "comments": 18442,
-  "updated": 1796818478
+  "comments": 18641,
+  "updated": 1796816076
  },
  "revictory-rdna3": {
   "issues": 61,

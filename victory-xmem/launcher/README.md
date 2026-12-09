@@ -56,7 +56,7 @@ flatpak run --user io.github.tim_van_oudheusden.Xmemlauncher
    - Preserves all comments, blank lines, ordering, custom values, and unknown variables verbatim; never touches `run.conf` until you explicitly click **Save to run.conf**.
 4. **Shader & Pipeline Cache Status + Safe Pruning (`Shader & Pipeline Cache`)**
    - Shows binary build freshness, translated shader counts, `known-shaders.bin` / `known-pipelines.bin` / `native-id.bin` status, and every `native-*` pipeline cache directory with `.pso` count and disk usage.
-   - Always marks and protects the active pipeline cache folder from deletion, refuses pruning while the game or warming is active, and shows an explicit confirmation listing exact folders and GiB to be freed.
+   - Always marks and protects the active pipeline cache folder (as well as the companion standard/HWRT cache for your current checkout) from deletion, refuses pruning while the game or warming is active, and shows an explicit confirmation listing exact folders and GiB to be freed.
 5. **Hardware Detection & Strictly Opt-In Tuning (`Hardware & Tuning`)**
    - Detects GPU model/architecture (AMD RDNA 2 / RDNA 3 / RDNA 4, NVIDIA, Intel), VRAM size, Resizable BAR status, CPU model/cores (including Ryzen X3D and 5800X3D detection), total system RAM, and display resolution.
    - Offers side-by-side hardware-tailored recommendations with plain-English explanations and explicit **Apply Selected** or **Decline & Keep Current** buttons (declining persists per hardware profile so it never nags or overrides your settings).

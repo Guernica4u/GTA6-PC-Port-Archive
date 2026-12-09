@@ -52,6 +52,11 @@
   <releases>
     <release version="@VERSION@" date="2026-12-09">
       <description>
+        <p>Track Hardware Ray Tracing shader and pipeline caches separately so enabling Hardware RT automatically flags HWRT shader translation and pipeline warming on Play &amp; Status and protects both standard and HWRT pipeline caches during cache pruning. Add clear broken-feature warnings and one-click Disable HDR actions wherever HDR is configured (Game Settings, Gamescope, and Play &amp; Status).</p>
+      </description>
+    </release>
+    <release version="0.2.4" date="2026-12-09">
+      <description>
         <p>Remove periodic background repository update polling so Xmemlauncher never runs timed git checks while playing; updates are checked at startup, after play or build sessions exit, before diagnostic reports, and on demand via Check Now.</p>
       </description>
     </release>

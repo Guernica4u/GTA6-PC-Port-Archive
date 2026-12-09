@@ -164,6 +164,25 @@ class SettingsPage(Gtk.Box):
         self._ui_plane_banner.connect("button-clicked", self._on_enable_ui_plane)
         self.append(self._ui_plane_banner)
 
+        self._hdr_banner = Adw.Banner(
+            title="Warning: HDR10 Output is currently broken — it prevents the game from booting and does not work.",
+            button_label="Turn Off HDR",
+            revealed=False,
+        )
+        self._hdr_banner.connect("button-clicked", self._on_disable_hdr)
+        self.append(self._hdr_banner)
+
+        self._hwrt_banner = Adw.Banner(
+            title=(
+                "Hardware RT needs HWRT shader translation and pipeline warming after saving; "
+                "enable Drop Overwritten Structures to keep VRAM bounded."
+            ),
+            button_label="Enable VRAM Reuse",
+            revealed=False,
+        )
+        self._hwrt_banner.connect("button-clicked", self._on_enable_hwrt_reuse)
+        self.append(self._hwrt_banner)
+
         # --- Proportional Scrollable Preferences Content ---
         self._scroll_container = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, vexpand=True, hexpand=True)
         self._prefs_page: ResponsivePage | None = None
@@ -257,11 +276,25 @@ class SettingsPage(Gtk.Box):
         self._refresh_banners()
         self._refresh_unsaved_bar()
 
+    def _on_disable_hdr(self, _banner: Adw.Banner) -> None:
+        self._record_edit("VICTORY_HDR", None)
+        self._rebuild_ui()
+        self._refresh_banners()
+        self._refresh_unsaved_bar()
+
+    def _on_enable_hwrt_reuse(self, _banner: Adw.Banner) -> None:
+        self._record_edit("VICTORY_HW_RT_REUSE", "1")
+        self._rebuild_ui()
+        self._refresh_banners()
+        self._refresh_unsaved_bar()
+
     def _refresh_banners(self) -> None:
         if self._doc is None:
             self._attention_banner.set_revealed(False)
             self._fg_banner.set_revealed(False)
             self._ui_plane_banner.set_revealed(False)
+            self._hdr_banner.set_revealed(False)
+            self._hwrt_banner.set_revealed(False)
             return
 
         if self._doc.attention:
@@ -278,6 +311,10 @@ class SettingsPage(Gtk.Box):
         output_val, _ = self._doc.effective_value("VICTORY_OUTPUT", pending=self._pending)
         console_val, _ = self._doc.effective_value("CONSOLE", pending=self._pending)
         fsr_val, _ = self._doc.effective_value("VICTORY_FSR", pending=self._pending)
+        hdr_val, _ = self._doc.effective_value("VICTORY_HDR", pending=self._pending)
+        hwrt_val, _ = self._doc.effective_value("VICTORY_HW_RT", pending=self._pending)
+        hwrt_reuse_val, _ = self._doc.effective_value("VICTORY_HW_RT_REUSE", pending=self._pending)
+
         need_fg_hint = fg_val == "1" and (fg_dir != "1" or ui_plane != "3840x2160")
         self._fg_banner.set_revealed(need_fg_hint)
         need_ui_hint = not need_fg_hint and needs_ui_plane_for_scaling(
@@ -287,6 +324,26 @@ class SettingsPage(Gtk.Box):
             ui_plane=ui_plane,
         )
         self._ui_plane_banner.set_revealed(need_ui_hint)
+        self._hdr_banner.set_revealed(hdr_val == "1")
+
+        if hwrt_val == "1":
+            if hwrt_reuse_val != "1":
+                self._hwrt_banner.set_title(
+                    "Hardware RT needs HWRT shaders + pipeline warming after saving, and Drop Overwritten "
+                    "Structures (VICTORY_HW_RT_REUSE=1) to keep VRAM bounded."
+                )
+                self._hwrt_banner.set_button_label("Enable VRAM Reuse")
+                self._hwrt_banner.set_revealed(True)
+            elif self._pending.get("VICTORY_HW_RT") == "1":
+                self._hwrt_banner.set_title(
+                    "After saving, run Translate Shaders and Warm Pipelines on Play & Status (Run Needed Steps) for HWRT."
+                )
+                self._hwrt_banner.set_button_label("")
+                self._hwrt_banner.set_revealed(True)
+            else:
+                self._hwrt_banner.set_revealed(False)
+        else:
+            self._hwrt_banner.set_revealed(False)
 
     def _refresh_unsaved_bar(self) -> None:
         count = len(self._pending)
@@ -374,6 +431,8 @@ class SettingsPage(Gtk.Box):
             tooltip += f"  (default: {item.default_value})"
         if item.impacts:
             tooltip += f"\nImpact: {', '.join(item.impacts)}"
+        if item.warning:
+            tooltip += f"\nWarning: {item.warning}"
 
         if item.kind == "text" or not item.choices:
             entry_row = make_entry_row(item.title)
@@ -420,6 +479,13 @@ class SettingsPage(Gtk.Box):
         combo.set_list_factory(self._popover_factory)
         combo.set_selected(selected_idx)
         combo.set_tooltip_text(tooltip)
+
+        if item.warning:
+            warn_chip = Gtk.Label(label="Broken", valign=Gtk.Align.CENTER)
+            warn_chip.add_css_class("impact-chip")
+            warn_chip.add_css_class("impact-chip-error")
+            warn_chip.set_tooltip_text(item.warning)
+            combo.add_suffix(warn_chip)
 
         if item.rewarms_pipelines:
             chip = Gtk.Label(label="Re-warms", valign=Gtk.Align.CENTER)

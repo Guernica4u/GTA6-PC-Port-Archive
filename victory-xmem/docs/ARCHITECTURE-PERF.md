@@ -5716,3 +5716,25 @@ Even after `ff0213a`, `b6bfb70`, `d50eae9`, and `cd7ed51`, driving still produce
 
 
 
+## Size null descriptor staging to the fill
+
+The host now allocates at most the number of descriptors being filled, with
+a ceiling of 65,536. A 2,048-slot sampler heap requests 2,048 CPU staging
+descriptors instead of 65,536. The host still initializes every shader-visible
+slot with the same point sampler and reserves index 2,047 as the sentinel.
+This adapts the staging change from ZerefDragnee1l's
+[larp #4133](https://github.com/larpcity/larp/pull/4133).
+
+| Driver on RX 7800 XT, Fedora Wine 11.22 | 65,536 descriptors | 2,048 descriptors |
+| --- | ---: | ---: |
+| xmem patched RADV 26.3.1 | 574.975 µs | 87.200 µs |
+| Fedora RADV 26.2.8 | 579.075 µs | 87.275 µs |
+
+A D3D12 fixture timed heap creation, point sampler duplication, copying to the
+2,048-slot shader-visible heap, and CPU staging heap release. After three
+warm-up groups, it ran 16 groups in 65,536 / 2,048 / 2,048 / 65,536 order.
+The table reports the median of the per-group medians for each size. Both
+drivers reported a 16-byte sampler descriptor increment. The production
+`sampler_heaps_back_2048_slots_and_reserve_null_sentinel` test passed on both
+drivers. The kernel GPU logs were clear. The measurements cover descriptor
+initialization.

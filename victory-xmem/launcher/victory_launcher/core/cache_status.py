@@ -84,6 +84,46 @@ def _dir_stats(root: Path, *, suffix_filter: str | None = None) -> tuple[int, in
     return total_bytes, file_count, latest_mtime
 
 
+def detect_log_fingerprint_for_file(log_path: Path) -> str | None:
+    """Return the last 16-hex pipeline fingerprint found near the top of `log_path`."""
+    try:
+        resolved = log_path.resolve()
+        # Read first 64 KiB (startup warm summary lives near the top of play/warm logs).
+        with resolved.open("r", encoding="utf-8", errors="replace") as fh:
+            chunk = fh.read(65536)
+    except OSError:
+        return None
+    # Exclude the prune-advisory line listing *older* pipeline folders so its
+    # `native-*-<16hex>` entries are never mistaken for the active folder.
+    filtered = "\n".join(
+        line for line in chunk.splitlines() if "folders of pipelines of older keys" not in line
+    )
+    for pat in _LOG_FP_PATTERNS:
+        matches = pat.findall(filtered)
+        if matches:
+            return matches[-1]
+    return None
+
+
+def detect_hwrt_shader_log_mtime(repo: Path) -> float:
+    """Return newest `shaders-*.log` mtime that logged HWRT traversal lifting, or 0.0."""
+    run_dir = repo / "local" / "run"
+    if not run_dir.is_dir():
+        return 0.0
+    try:
+        matched = sorted(run_dir.glob("shaders-*.log"), key=lambda p: p.stat().st_mtime, reverse=True)
+    except OSError:
+        return 0.0
+    for log_path in matched[:5]:
+        try:
+            text = log_path.read_text(encoding="utf-8", errors="replace")
+            if "compute programs with traversal loops:" in text:
+                return log_path.stat().st_mtime
+        except OSError:
+            continue
+    return 0.0
+
+
 def detect_log_active_fingerprint(repo: Path) -> str | None:
     """Scan the newest play/warm log (tail/head) for the most recent 16-hex pipeline key."""
     run_dir = repo / "local" / "run"
@@ -109,21 +149,9 @@ def detect_log_active_fingerprint(repo: Path) -> str | None:
         if resolved in seen:
             continue
         seen.add(resolved)
-        try:
-            # Read first 64 KiB (startup warm summary lives near the top of play/warm logs).
-            with resolved.open("r", encoding="utf-8", errors="replace") as fh:
-                chunk = fh.read(65536)
-        except OSError:
-            continue
-        # Exclude the prune-advisory line listing *older* pipeline folders so its
-        # `native-*-<16hex>` entries are never mistaken for the active folder.
-        filtered = "\n".join(
-            line for line in chunk.splitlines() if "folders of pipelines of older keys" not in line
-        )
-        for pat in _LOG_FP_PATTERNS:
-            matches = pat.findall(filtered)
-            if matches:
-                return matches[-1]
+        fp = detect_log_fingerprint_for_file(resolved)
+        if fp:
+            return fp
     return None
 
 
@@ -139,6 +167,8 @@ class PipelineCacheFolder:
     last_modified: float
     is_active: bool
     active_reason: str = ""
+    is_protected: bool = False
+    protected_reason: str = ""
 
     @property
     def last_modified_iso(self) -> str:
@@ -175,8 +205,16 @@ class CacheReport:
         return None
 
     @property
+    def protected_folders(self) -> list[PipelineCacheFolder]:
+        return [folder for folder in self.pipeline_folders if folder.is_active or folder.is_protected]
+
+    @property
     def prunable_folders(self) -> list[PipelineCacheFolder]:
-        return [folder for folder in self.pipeline_folders if not folder.is_active]
+        return [
+            folder
+            for folder in self.pipeline_folders
+            if not folder.is_active and not folder.is_protected
+        ]
 
     @property
     def prunable_bytes(self) -> int:
@@ -196,7 +234,12 @@ class CacheReport:
         return bool(active and active.pso_count > 0)
 
 
-def inspect_cache(repo: Path) -> CacheReport:
+def inspect_cache(
+    repo: Path,
+    *,
+    protected_folders: dict[str, str] | None = None,
+    preferred_active_folder: str = "",
+) -> CacheReport:
     """Inspect `<repo>/local/cache/` cleanly without modifying anything."""
     cache_dir = repo / "local" / "cache"
     shaders_dir = cache_dir / "shaders"
@@ -236,13 +279,22 @@ def inspect_cache(repo: Path) -> CacheReport:
     raw_folders.sort(key=lambda item: item[5], reverse=True)
 
     # Determine the active protected folder:
-    # 1. Prefer a folder whose 16-hex fingerprint matches the newest play/warm log.
-    # 2. Otherwise protect the newest `native-*` folder by modification time (matching
+    # 1. If the caller already knows the exact folder for the active mode (e.g. standard vs HWRT),
+    #    prefer it when present and populated.
+    # 2. Otherwise prefer a folder whose 16-hex fingerprint matches the newest play/warm log.
+    # 3. Otherwise protect the newest `native-*` folder by modification time (matching
     #    native-id.bin activity / latest build).
     log_fp = detect_log_active_fingerprint(repo)
     active_name: str | None = None
     active_reason = ""
-    if log_fp:
+    extra_protected = protected_folders or {}
+    if preferred_active_folder:
+        for name, _path, key_hash, _size, pso_count, _mtime in raw_folders:
+            if name == preferred_active_folder and pso_count > 0:
+                active_name = name
+                active_reason = extra_protected.get(name) or f"Active cache for current settings ({key_hash})"
+                break
+    if active_name is None and log_fp:
         for name, _path, key_hash, _size, _pso, _mtime in raw_folders:
             if key_hash == log_fp:
                 active_name = name
@@ -266,6 +318,8 @@ def inspect_cache(repo: Path) -> CacheReport:
             last_modified=mtime,
             is_active=(name == active_name),
             active_reason=active_reason if name == active_name else "",
+            is_protected=(name != active_name and name in extra_protected),
+            protected_reason=extra_protected.get(name, "") if name != active_name else "",
         )
         for name, path, key_hash, size_b, pso_count, mtime in raw_folders
     )
@@ -303,13 +357,15 @@ def prune_old_pipeline_caches(
     *,
     folder_names: list[str] | None = None,
     game_running: bool = False,
+    protected_folders: dict[str, str] | None = None,
+    preferred_active_folder: str = "",
 ) -> PruneResult:
     """Safely delete non-active `native-*` pipeline cache folders.
 
     Safety invariants:
     - Refuses all deletions while the game or a warm process is running.
-    - Re-inspects the repository fresh to identify the currently active folder.
-    - NEVER deletes the active folder, even if explicitly passed in `folder_names`.
+    - Re-inspects the repository fresh to identify the currently active and protected folders.
+    - NEVER deletes the active or protected folders (e.g. standard + HWRT), even if explicitly passed in `folder_names`.
     - ONLY deletes real direct child directories of `<repo>/local/cache/pipelines/`
       whose name starts with `native-` and is not a symlink.
     """
@@ -320,7 +376,11 @@ def prune_old_pipeline_caches(
             freed_bytes=0,
         )
 
-    report = inspect_cache(repo)
+    report = inspect_cache(
+        repo,
+        protected_folders=protected_folders,
+        preferred_active_folder=preferred_active_folder,
+    )
     pipelines_root = (repo / "local" / "cache" / "pipelines").resolve()
     by_name = {folder.name: folder for folder in report.pipeline_folders}
 
@@ -344,6 +404,10 @@ def prune_old_pipeline_caches(
             continue
         if folder.is_active:
             skipped.append((name, "Protected: this is the active pipeline cache folder."))
+            continue
+        if folder.is_protected:
+            reason = folder.protected_reason or "this pipeline cache folder is protected."
+            skipped.append((name, f"Protected: {reason}"))
             continue
         candidate = folder.path
         if candidate.is_symlink() or not candidate.is_dir():

@@ -52,6 +52,14 @@ class SettingsCatalogTests(unittest.TestCase):
         self.assertIn("Auto", ui_plane.label_for(None))
         self.assertEqual(ui_plane.short_label_for("3840x2160"), "On (3840×2160)")
 
+        hdr = next(item for item in display if item.key == "VICTORY_HDR")
+        self.assertIn("broken", hdr.warning.lower())
+        self.assertIn("broken", hdr.summary.lower())
+        self.assertEqual(hdr.short_label_for("1"), "On (Broken)")
+
+        hwrt = next(item for item in display if item.key == "VICTORY_HW_RT")
+        self.assertTrue(hwrt.rewarms_pipelines)
+
     def test_unknown_future_setting_falls_back_gracefully(self) -> None:
         future = SettingDef(
             name="VICTORY_BRAND_NEW_SWITCH",

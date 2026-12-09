@@ -37,6 +37,12 @@ fn check_cpu_features_with(has_avx2: bool, skip_env: Option<&str>) -> Result<()>
 #[cfg(any(windows, test))]
 const SERIES_S_LARGEST_OUTPUT: (u32, u32) = (1920, 1080);
 
+/// Series S has no verified custom FidelityFX render scale.
+#[cfg(any(windows, test))]
+fn ignore_ffx_scale(console: Console, asked: Option<&str>) -> bool {
+    matches!(console, Console::SeriesS) && asked.is_some_and(|s| !s.trim().is_empty())
+}
+
 /// For the Series S profile: the output size to set when none was asked
 /// for (`Ok(Some)`), nothing to change (`Ok(None)`), or why an asked size
 /// will not start (`Err`).
@@ -146,6 +152,18 @@ pub fn run(
         // SAFETY: as above.
         unsafe { std::env::set_var("VICTORY_FSR", "0") };
         fsr = None;
+    }
+    // Keep Lockhart's stock FidelityFX scale until custom sizes are verified.
+    if ignore_ffx_scale(
+        console,
+        std::env::var("VICTORY_FFX_SCALE").ok().as_deref(),
+    ) {
+        victory_core::menu::needs_attention(
+            "VICTORY_FFX_SCALE",
+            "custom FidelityFX render scale is not supported on Series S",
+        );
+        // SAFETY: the title has not started.
+        unsafe { std::env::remove_var("VICTORY_FFX_SCALE") };
     }
     // With FSR the output size is the only resolution switch kept
     // (VICTORY_OUTPUT; `native` leaves the title's own 3840x2160).
@@ -938,7 +956,20 @@ pub fn run(_: &Path, _: Unimplemented, _: bool, _: bool, _: Console) -> Result<(
 
 #[cfg(test)]
 mod series_s_output_tests {
-    use super::series_s_output;
+    use super::{ignore_ffx_scale, series_s_output, Console};
+
+    #[test]
+    fn series_s_keeps_stock_ffx_scale() {
+        for scale in ["0.5", "0.6666667", "0.75", "0.83", "1.0", " 0.75 ", "invalid"] {
+            assert!(ignore_ffx_scale(Console::SeriesS, Some(scale)));
+            assert!(!ignore_ffx_scale(Console::SeriesX, Some(scale)));
+        }
+        for console in [Console::SeriesS, Console::SeriesX] {
+            for scale in [None, Some(""), Some(" ")] {
+                assert!(!ignore_ffx_scale(console, scale));
+            }
+        }
+    }
 
     #[test]
     fn unset_gets_1080p() {

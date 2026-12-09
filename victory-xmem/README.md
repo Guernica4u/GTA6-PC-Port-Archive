@@ -611,7 +611,7 @@ VICTORY_FRAME_INTERVAL_MS=10
 | `VICTORY_DIRECT_ALIAS=0` | Disable zero-copy `R32_UINT` / `R32_TYPELESS` to `R9G9B9E5_SHAREDEXP` relaxed format casting (`CreateCommittedResource3`) and fall back to duplicate host alias textures + copies. On by default when the driver supports it |
 | `VICTORY_DEMAND_VRAM=0` | Disable demand-promoted VRAM for large write-combined unified-memory pools (`1w` at 2 MiB huge-page chunks, `5w` at 64 KiB physical pages, starting in system RAM and promoting only GPU-read pages to VRAM) and fall back to monolithic static VRAM (`VICTORY_STATIC_VRAM`). On by default |
 | `NOSAM=1` | RADV keeps its command buffers and uploads in system memory (`RADV_PERFTEST=nosam`). Off by default: the picture flickers less without it |
-| `KEEP_FREE=<MiB>` | RAM left to the system when the game's memory cap is set (8192) |
+| `KEEP_FREE=<MiB>` | RAM left to the system when setting the game's memory cap (2048 on hosts with up to 18 GiB of RAM, 8192 above that) |
 | `MUTE=1` | No sound |
 | `LSFGVK_PROFILE=<profile>` | [lsfg-vk](https://lsfg-vk.dev) 2.x frame generation with that profile of its `conf.toml` (`LSFG_PROCESS=<entry>` for lsfg-vk 1.0; `run.sh` then sets `VICTORY_LSFG_V1_BRIDGE=1`, which gives the game's Vulkan device the surface and swap chain extensions that version looks for). Off by default |
 | `VICTORY_MENU=0` | No settings menu on `F1`. Its rows, descriptions and defaults come from `run.conf.default`; it edits `run.conf`. In it, `F10` saves and restarts the game |

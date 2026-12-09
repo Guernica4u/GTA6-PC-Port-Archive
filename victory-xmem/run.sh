@@ -254,10 +254,12 @@ fi
 if [ "${VICTORY_NATIVE_COMPUTE:-}" = 1 ] && [ -z "${VICTORY_NATIVE_COMPUTE_ONLY:-}" ]; then
   export VICTORY_NATIVE_COMPUTE_ONLY=$(win "$root/config/native-compute.txt")
 fi
-avail=$(awk '/MemAvailable/{print int($2/1024)}' /proc/meminfo)
+total=$(awk '/^MemTotal:/{print int($2/1024)}' /proc/meminfo)
+avail=$(awk '/^MemAvailable:/{print int($2/1024)}' /proc/meminfo)
 kept=$(sudo -n cat /sys/kernel/debug/ttm/page_pool 2>/dev/null | awk '/^total/{for(i=1;i<NF;i++) if($(i+1)=="of"){print int($i/256); exit}}')
 avail=$((avail+${kept:-0}))
-cap=$((avail-${KEEP_FREE:-8192}))
+keep_free=${KEEP_FREE:-$(( total <= 18432 ? 2048 : 8192 ))}
+cap=$((avail-keep_free))
 if (( cap < 2048 )); then
   if [ "$mode" != play ]; then echo "not enough free memory: $avail MiB available"; exit 1; fi
   cap=2048
@@ -274,7 +276,7 @@ if [ "$mode" = play ]; then source "$root/tools/audio-preflight.sh"; audio_prefl
 # and frames take seconds (both sessions play-1201: an 8.2 GiB cap, reached,
 # and all 2 GiB of swap used).
 if [ "$mode" = play ] && (( cap < ${WANT_RAM:-12288} )); then
-  echo "warning: the game may use $cap MiB of RAM ($avail MiB available, ${KEEP_FREE:-8192} kept free); below ${WANT_RAM:-12288} it swaps and stutters."
+  echo "warning: the game may use $cap MiB of RAM ($avail MiB available, $keep_free kept free); below ${WANT_RAM:-12288} it swaps and stutters."
   echo "         Close what holds memory (largest now below), or set KEEP_FREE lower in run.conf."
   ps -eo rss=,comm= --sort=-rss | head -5 | awk '{printf "         %6d MiB  %s\n", $1/1024, $2}'
 fi

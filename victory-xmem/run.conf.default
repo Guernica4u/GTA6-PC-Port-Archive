@@ -228,9 +228,10 @@ VICTORY_TILE_HEAP_MB=
 VICTORY_STAGING_LINGER_MB=
 
 # MiB of RAM left to the rest of the system; the game stutters under 12 GiB.
+# Unset uses 2048 MiB on hosts with up to 18 GiB of RAM and 8192 MiB above that.
 # choices: 2048|4096|8192|12288
 # label: RAM left for the system
-KEEP_FREE=8192
+KEEP_FREE=
 
 # Dynamic 64 KiB page residency migration (1: on; off by default — static/demand
 # 2 MiB VRAM pools stay active without 64 KiB page-move stalls).

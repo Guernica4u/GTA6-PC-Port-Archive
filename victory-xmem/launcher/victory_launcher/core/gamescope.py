@@ -186,8 +186,8 @@ PRESETS: tuple[Preset, ...] = (
     ),
     Preset(
         "hdr",
-        "HDR Fullscreen",
-        "Full screen with HDR output and variable refresh rate. Also turn on HDR in Game Settings.",
+        "HDR Fullscreen (Broken)",
+        "Warning: HDR is currently broken — it does not work and prevents the game from booting.",
         {"window_mode": "fullscreen", "output_resolution": "auto", "game_resolution": "match",
          "refresh_rate": "auto", "hdr": True, "adaptive_sync": True},
     ),

@@ -54,7 +54,10 @@ from victory_launcher.core.launcher_config import (
 from victory_launcher.core.readiness import (
     ReadinessReport,
     inspect_readiness,
+    preferred_pipeline_folder_for_doc,
+    protected_pipeline_folders_for_checkout,
     record_completed_step_stamp,
+    snapshot_mode_stamps,
     snapshot_stamps_before_checkout,
 )
 from victory_launcher.core.recommendations import RecommendationPlan, generate_recommendations
@@ -412,13 +415,28 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
         self._cache.set_scanning()
         saved_branch = self._cfg.revert_origin_branches.get(str(repo), "")
         cached_heads = dict(self._remote_branch_heads.get(str(repo), {}))
+        doc = self._doc
+        gamescope_hdr = bool(self._gamescope.options.enabled and self._gamescope.options.hdr)
 
         def _worker() -> None:
             expected_id = host.query_expected_source_id(repo)
-            cache = inspect_cache(repo)
             if completed_step:
-                record_completed_step_stamp(repo, completed_step, cache=cache)
-            readiness = inspect_readiness(repo, self._doc, expected_source_id=expected_id, cache=cache)
+                raw_cache = inspect_cache(repo) if completed_step == "warm" else None
+                record_completed_step_stamp(repo, completed_step, cache=raw_cache, doc=doc)
+            protected = protected_pipeline_folders_for_checkout(repo)
+            preferred = preferred_pipeline_folder_for_doc(repo, doc)
+            cache = inspect_cache(
+                repo,
+                protected_folders=protected,
+                preferred_active_folder=preferred,
+            )
+            readiness = inspect_readiness(
+                repo,
+                doc,
+                expected_source_id=expected_id,
+                cache=cache,
+                gamescope_hdr=gamescope_hdr,
+            )
             history = host.query_version_history(repo, saved_return_branch=saved_branch)
             catalog = host.query_branch_catalog(
                 repo,
@@ -488,6 +506,8 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
     def _save_run_conf_edits(self, edits: dict[str, str | None]) -> None:
         if self._repo is None or self._doc is None:
             return
+        if "VICTORY_HW_RT" in edits or "VICTORY_HW_RT_LIFT" in edits:
+            snapshot_mode_stamps(self._repo, self._readiness, doc=self._doc)
         try:
             wrote = self._doc.save_changes(edits)
         except OSError as exc:
@@ -495,7 +515,12 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
             return
         self._settings.load_document(self._doc)
         if wrote:
-            self.toast("Saved changes to run.conf.")
+            if edits.get("VICTORY_HDR") == "1":
+                self.toast("Saved run.conf — warning: HDR is currently broken and prevents the game from booting.")
+            elif edits.get("VICTORY_HW_RT") == "1":
+                self.toast("Saved Hardware RT — run Translate Shaders & Warm Pipelines on Play & Status.")
+            else:
+                self.toast("Saved changes to run.conf.")
         else:
             self.toast("run.conf already matched — no changes written.")
         self.refresh_all()
@@ -655,9 +680,11 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
                 if completed_step and self._repo is not None:
                     # Non-warm steps (sdk/dlls/mesa/vkd3d/prefix/shaders) are cheap to stamp off-thread.
                     repo = self._repo
+                    doc = self._doc
                     threading.Thread(
                         target=record_completed_step_stamp,
                         args=(repo, completed_step),
+                        kwargs={"doc": doc},
                         daemon=True,
                     ).start()
                 next_step = self._queued_steps.pop(0)
@@ -713,8 +740,12 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
         return GLib.SOURCE_REMOVE
 
     def _on_gamescope_changed(self, opts: GamescopeOptions) -> None:
+        prev_hdr = bool(self._cfg.gamescope.get("enabled") and self._cfg.gamescope.get("hdr"))
+        curr_hdr = bool(opts.enabled and opts.hdr)
         self._cfg.gamescope = opts.to_mapping()
         self._cfg.save()
+        if prev_hdr != curr_hdr and self._repo is not None:
+            self.refresh_all()
 
     def stop_active(self) -> None:
         """Stop active game/warm via `systemctl --user stop um-*.scope` + child terminate fallback."""
@@ -749,7 +780,33 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
         if step_id == "game":
             self.prompt_choose_game_dir()
             return
+        if step_id == "disable_hdr":
+            self._disable_all_hdr()
+            return
         self._run_prepare_step(step_id)
+
+    def _disable_all_hdr(self) -> None:
+        changed = False
+        if self._doc is not None:
+            hdr_val, _ = self._doc.effective_value("VICTORY_HDR")
+            if hdr_val == "1":
+                try:
+                    self._doc.save_changes({"VICTORY_HDR": None})
+                    self._settings.load_document(self._doc)
+                    changed = True
+                except OSError as exc:
+                    self.toast(f"Could not write run.conf: {exc}")
+                    return
+        opts = self._gamescope.options
+        if opts.hdr:
+            updated = GamescopeOptions.from_mapping({**opts.to_mapping(), "hdr": False})
+            self._gamescope.load_options(updated)
+            self._cfg.gamescope = updated.to_mapping()
+            self._cfg.save()
+            changed = True
+        if changed:
+            self.toast("Disabled HDR (broken) in settings.")
+        self.refresh_all()
 
     def _run_all_missing_steps(self) -> None:
         if self._readiness is None:
@@ -827,10 +884,18 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
         if self._repo is None:
             return
         repo = self._repo
+        doc = self._doc
         running = self._is_anything_running()
 
         def _worker() -> None:
-            res = prune_old_pipeline_caches(repo, game_running=running)
+            protected = protected_pipeline_folders_for_checkout(repo)
+            preferred = preferred_pipeline_folder_for_doc(repo, doc)
+            res = prune_old_pipeline_caches(
+                repo,
+                game_running=running,
+                protected_folders=protected,
+                preferred_active_folder=preferred,
+            )
             GLib.idle_add(self._after_prune_done, res)
 
         threading.Thread(target=_worker, name="prune-caches", daemon=True).start()
@@ -1092,7 +1157,7 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
                 has_remote = bool(target.remote and host.remote_tracking_ref_exists(repo, target.remote, target.branch))
                 ref = f"refs/remotes/{target.remote}/{target.branch}" if has_remote else f"refs/heads/{target.branch}"
                 predicted = host.preview_checkout_impact(repo, ref)
-                snapshot_stamps_before_checkout(repo, self._readiness, predicted_steps=predicted)
+                snapshot_stamps_before_checkout(repo, self._readiness, predicted_steps=predicted, doc=self._doc)
                 GLib.idle_add(_start_checkout, has_local, has_remote)
 
             def _start_checkout(has_local: bool, has_remote: bool) -> bool:
@@ -1211,7 +1276,7 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
         if history.current_branch:
             self._cfg.revert_origin_branches[str(repo)] = history.current_branch
             self._cfg.save()
-        snapshot_stamps_before_checkout(repo, self._readiness, predicted_steps=predicted)
+        snapshot_stamps_before_checkout(repo, self._readiness, predicted_steps=predicted, doc=self._doc)
         target_short = history.parent.short_sha
 
         def _after_revert(code: int) -> None:
@@ -1281,7 +1346,7 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
         except ValueError as exc:
             self.toast(str(exc))
             return
-        snapshot_stamps_before_checkout(repo, self._readiness, predicted_steps=predicted)
+        snapshot_stamps_before_checkout(repo, self._readiness, predicted_steps=predicted, doc=self._doc)
 
         def _after_return(code: int) -> None:
             if code == 0:
@@ -1324,7 +1389,7 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
             self.toast(reason)
             return GLib.SOURCE_REMOVE
 
-        snapshot_stamps_before_checkout(repo, self._readiness)
+        snapshot_stamps_before_checkout(repo, self._readiness, doc=self._doc)
 
         def _run_pull() -> None:
             def _after_pull(code: int) -> None:

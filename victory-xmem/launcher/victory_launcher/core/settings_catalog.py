@@ -51,6 +51,7 @@ class SettingMeta:
     default_label: str = "Default"
     impacts: tuple[str, ...] = ()
     rewarms_pipelines: bool = False
+    warning: str = ""
     kind: str = "choice"  # "choice", "path", "text"
 
     def __post_init__(self) -> None:
@@ -74,6 +75,7 @@ class DisplaySetting:
     impacts: tuple[str, ...]
     rewarms_pipelines: bool
     kind: str
+    warning: str = ""
 
     def label_for(self, value: str | None) -> str:
         """Return the full descriptive human-friendly label (used in dropdown popovers)."""
@@ -355,17 +357,25 @@ _CURATED: dict[str, SettingMeta] = {
         title="HDR10 Output",
         group="Upscaling & Display",
         summary=(
-            "Outputs HDR10 (PQ/BT.2020) when running on an HDR-capable display and HDR compositor surface "
-            "(such as gamescope --hdr-enabled). Falls back to SDR if the display does not accept HDR."
+            "Warning: HDR is currently broken — it does not work and prevents the game from booting. "
+            "Leave this Off (SDR)."
         ),
         default_label="Default (Off — SDR)",
-        choice_labels={"0": "Off — Standard SDR", "1": "On — HDR10 output"},
+        choice_labels={
+            "0": "Off — Standard SDR",
+            "1": "On (Broken) — HDR10 (game will not boot)",
+        },
+        impacts=("Currently broken",),
+        warning="Broken: does not work and prevents the game from booting.",
     ),
     "VICTORY_HDR_NITS": SettingMeta(
         key="VICTORY_HDR_NITS",
         title="HDR Peak Brightness",
         group="Upscaling & Display",
-        summary="Peak brightness (in nits) reported to the game's HDR tone mapper when HDR10 Output is enabled.",
+        summary=(
+            "Peak brightness (in nits) reported to the game's HDR tone mapper. "
+            "Note: HDR output is currently broken and prevents the game from booting."
+        ),
         default_label="Default (1000 nits)",
         choice_labels={
             "400": "400 nits (DisplayHDR 400)",
@@ -1103,6 +1113,113 @@ _CURATED: dict[str, SettingMeta] = {
         default_label="Default (Off)",
         choice_labels={"0": "Off", "1": "On — Experimental look-ahead"},
     ),
+    "VICTORY_HW_RT": SettingMeta(
+        key="VICTORY_HW_RT",
+        title="Hardware Ray Tracing (DXR 1.1)",
+        group="Advanced & Experimental",
+        summary=(
+            "Experimental: lifts ray-tracing traversal loops to DXR 1.1 ray queries on host acceleration structures. "
+            "Requires DXR 1.1 and Ray Tracing = On; pair with Drop Overwritten Structures = On on 16–20 GB GPUs. "
+            "Needs HWRT shader translation and pipeline warming."
+        ),
+        default_label="Default (Off — Software RT)",
+        choice_labels={
+            "0": "Off — Standard software RT",
+            "1": "On — DXR 1.1 hardware RT (needs HWRT shaders + warm)",
+        },
+        impacts=("FPS: Higher with RT", "VRAM: Higher", "Re-warms pipelines"),
+        rewarms_pipelines=True,
+    ),
+    "VICTORY_HW_RT_REFIT": SettingMeta(
+        key="VICTORY_HW_RT_REFIT",
+        title="Hardware RT: Refit Updates",
+        group="Advanced & Experimental",
+        summary="With Hardware Ray Tracing enabled, updates matching BLAS geometry in place via DXR refit (0 forces full rebuilds).",
+        default_label="Default (On — Refit)",
+        choice_labels={"0": "Off — Full rebuild each update", "1": "On — DXR refit (default)"},
+    ),
+    "VICTORY_HW_RT_ARENA": SettingMeta(
+        key="VICTORY_HW_RT_ARENA",
+        title="Hardware RT: Shared BLAS Blocks",
+        group="Advanced & Experimental",
+        summary="With Hardware Ray Tracing enabled, sub-allocates BLAS buffers from shared 64 MiB blocks instead of per-BLAS buffers.",
+        default_label="Default (On — Shared blocks)",
+        choice_labels={"0": "Off — Separate buffer per BLAS", "1": "On — Shared 64 MiB blocks"},
+    ),
+    "VICTORY_HW_RT_DEMOTE": SettingMeta(
+        key="VICTORY_HW_RT_DEMOTE",
+        title="Hardware RT: Compact Idle Structures",
+        group="Advanced & Experimental",
+        summary="With Hardware Ray Tracing enabled, rebuilds idle updatable BLAS compactly to save VRAM until updated again.",
+        default_label="Default (Off)",
+        choice_labels={"0": "Off", "1": "On — Compact idle BLAS (saves VRAM)"},
+        impacts=("VRAM: Lower with HWRT",),
+    ),
+    "VICTORY_HW_RT_PACK": SettingMeta(
+        key="VICTORY_HW_RT_PACK",
+        title="Hardware RT: Return Sparse Blocks",
+        group="Advanced & Experimental",
+        summary="Experimental: packs sparse long-lived HWRT BLAS blocks into fuller ones and returns freed 64 MiB blocks to the GPU.",
+        default_label="Default (Off)",
+        choice_labels={"0": "Off", "1": "On — Experimental defragment"},
+    ),
+    "VICTORY_HW_RT_REUSE": SettingMeta(
+        key="VICTORY_HW_RT_REUSE",
+        title="Hardware RT: Drop Overwritten Structures",
+        group="Advanced & Experimental",
+        summary=(
+            "Recommended with Hardware Ray Tracing: frees host BLAS structures whose title memory has been overwritten "
+            "so HWRT VRAM stays bounded instead of growing until OOM."
+        ),
+        default_label="Default (Off)",
+        choice_labels={"0": "Off — Keep structures (VRAM grows)", "1": "On — Reclaim overwritten BLAS (recommended)"},
+        impacts=("VRAM: Essential for HWRT",),
+    ),
+    "VICTORY_HW_RT_NAMED": SettingMeta(
+        key="VICTORY_HW_RT_NAMED",
+        title="Hardware RT: Count Overwritten Structures",
+        group="Advanced & Experimental",
+        summary="Diagnostic: logs counts of kept HWRT structures that the title overwrote or named in a TLAS.",
+        default_label="Default (Off)",
+        choice_labels={"0": "Off", "1": "On — Diagnostic counts"},
+    ),
+    "VICTORY_HW_RT_NAMED_DUMP": SettingMeta(
+        key="VICTORY_HW_RT_NAMED_DUMP",
+        title="Hardware RT: Dump Kept Structures",
+        group="Advanced & Experimental",
+        summary="Diagnostic (with Count Overwritten Structures = On): dumps every kept HWRT structure address once per minute.",
+        default_label="Default (Off)",
+        choice_labels={"0": "Off", "1": "On — Verbose minute dump"},
+    ),
+    "VICTORY_HW_RT_LEAN_BUILDER": SettingMeta(
+        key="VICTORY_HW_RT_LEAN_BUILDER",
+        title="Hardware RT: Lean Title Builder",
+        group="Advanced & Experimental",
+        summary="Experimental: skips title-side GPU BVH builds when lifted HWRT shaders trace host structures instead.",
+        default_label="Default (Off)",
+        choice_labels={"0": "Off — Keep title builder", "1": "On — Experimental lean builder"},
+    ),
+    "VICTORY_HW_RT_LIFT": SettingMeta(
+        key="VICTORY_HW_RT_LIFT",
+        title="Hardware RT: Lift Traversal Loops",
+        group="Advanced & Experimental",
+        summary="Diagnostic: 0 finds and counts RT traversal loops without lifting them to DXR RayQuery (alters HWRT shader cache).",
+        default_label="Default (On — Lift loops)",
+        choice_labels={"0": "Off — Count only (no lift)", "1": "On — Lift to DXR RayQuery"},
+        rewarms_pipelines=True,
+    ),
+    "VICTORY_HW_RT_WHY": SettingMeta(
+        key="VICTORY_HW_RT_WHY",
+        title="Hardware RT: Lift Diagnostic Detail",
+        group="Advanced & Experimental",
+        summary="Diagnostic for shader translation: prints to stderr why each RT traversal loop was lifted or kept in software.",
+        default_label="Default (Off)",
+        choice_labels={
+            "1": "Level 1 — Summary reasons",
+            "2": "Level 2 — Loop proofs & loads",
+            "3": "Level 3 — Full lane-mask detail",
+        },
+    ),
     "VICTORY_WARM_SYNC": SettingMeta(
         key="VICTORY_WARM_SYNC",
         title="Fsync Every Warmed Pipeline File",
@@ -1184,6 +1301,7 @@ def build_display_settings(defs: list[SettingDef]) -> list[DisplaySetting]:
                     impacts=meta.impacts,
                     rewarms_pipelines=meta.rewarms_pipelines,
                     kind=meta.kind,
+                    warning=meta.warning,
                 )
             )
         else:

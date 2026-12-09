@@ -1,5 +1,5 @@
 {
-  "updated": "2026-12-09T10:58:40.828Z",
+  "updated": "2026-12-09T13:56:28.815Z",
   "site": {
     "title": "PortWatch VI",
     "heroImage": "assets/img/hero-miami.jpg"
@@ -1929,7 +1929,7 @@
       ],
       "stats": {
         "stars": 1824,
-        "forks": 115,
+        "forks": 116,
         "openIssues": 57,
         "createdAt": "2026-11-21T08:08:39Z",
         "pushedAt": "2026-11-25T13:47:56Z",
@@ -2708,15 +2708,15 @@
         "forks": 3,
         "openIssues": 1,
         "createdAt": "2026-11-20T22:59:15Z",
-        "pushedAt": "2026-12-08T23:45:41Z",
-        "commits7d": 27,
+        "pushedAt": "2026-12-09T11:57:27Z",
+        "commits7d": 28,
         "archived": false,
         "missing": false,
         "missingStatus": 404
       },
       "assessedAt": "2026-11-22",
       "assessedBy": "claude",
-      "readmeSha": "562e517006ddd715d21adb215fb31b79c02a1ac69ec702482dcd1b4ce8e05e66",
+      "readmeSha": "6fe4363ee066d712799ca74d9afb009e198182250a27d89a03995cbae3d4bd29",
       "claims": [
         {
           "milestone": "playable",
@@ -3632,7 +3632,7 @@
       "desc": "CLI and desktop app: models to glTF, textures and map data from your own install.",
       "stats": {
         "stars": 186,
-        "pushedAt": "2026-12-09T10:52:47Z"
+        "pushedAt": "2026-12-09T12:11:56Z"
       }
     },
     {
@@ -3703,8 +3703,8 @@
       "kind": "Curated list",
       "desc": "Running list of open-source GTA VI reverse-engineering tools and layers.",
       "stats": {
-        "stars": 1123,
-        "pushedAt": "2026-12-07T13:08:31Z"
+        "stars": 1125,
+        "pushedAt": "2026-12-09T13:35:58Z"
       }
     },
     {
@@ -3909,9 +3909,9 @@
       "name": "MiniVI",
       "description": "MiniXS (formerly MiniVI): minimal-footprint (lowest VRAM & RAM) NVIDIA & AMD Xbox Series / GDK Direct3D 12 compatibility runtime for Windows. Clean-room source-only repository (GPL-3.0-or-later).",
       "language": "Rust",
-      "stars": 150,
+      "stars": 156,
       "createdAt": "2026-11-26T15:13:55Z",
-      "pushedAt": "2026-12-09T09:20:09Z",
+      "pushedAt": "2026-12-09T12:54:13Z",
       "defaultBranch": "main",
       "sources": [
         "GitHub search"
@@ -4622,7 +4622,7 @@
       "id": "auto-clone-networks",
       "pattern": "Networks of cloned repos",
       "label": "",
-      "count": 97,
+      "count": 98,
       "reason": "Installer lures and re-uploads sharing a name or description across several repos. Flagged automatically by the scout.",
       "members": [
         "FREE-GTA6-LOADING/.github",
@@ -4721,7 +4721,8 @@
         "55-x/Parrot-Launcher",
         "dsmdcb/larp-custon",
         "YXHXianYu/larp",
-        "Deathedit/larp"
+        "Deathedit/larp",
+        "vividd034-beep/larp-amd"
       ]
     },
     {
@@ -5718,13 +5719,6 @@
       "auto": true,
       "seenAt": "2026-11-21",
       "pushedAt": "2025-08-04T13:56:30Z"
-    },
-    {
-      "repo": "PCSX2/pcsx2",
-      "reason": "off-topic (not about GTA VI or Xbox Series)",
-      "auto": true,
-      "seenAt": "2026-11-21",
-      "pushedAt": "2026-11-21T21:09:17Z"
     },
     {
       "repo": "xemu-project/xemu",
@@ -11704,6 +11698,55 @@
       "pushedAt": "2026-12-09T01:53:00Z"
     },
     {
+      "repo": "LadrilloEnBici/Allan",
+      "reason": "no real README",
+      "auto": true,
+      "seenAt": "2026-12-09",
+      "pushedAt": "2026-12-09T13:47:16Z"
+    },
+    {
+      "repo": "intelarc/MEOWPC-X-VIctory-Intel-Arc-A750-A580",
+      "reason": "thin (substance 20)",
+      "auto": true,
+      "seenAt": "2026-12-09",
+      "pushedAt": "2026-12-09T13:21:52Z"
+    },
+    {
+      "repo": "Yoctochuvolt/GTA6-PC-PORT",
+      "reason": "thin (substance 0)",
+      "auto": true,
+      "seenAt": "2026-12-09",
+      "pushedAt": "2026-12-09T13:08:01Z"
+    },
+    {
+      "repo": "larpcity/larpcity-neo",
+      "reason": "off-topic (not about GTA VI or Xbox Series)",
+      "auto": true,
+      "seenAt": "2026-12-09",
+      "pushedAt": "2026-12-09T12:52:21Z"
+    },
+    {
+      "repo": "faisalkindi/DLSS5oneclick",
+      "reason": "off-topic (not about GTA VI or Xbox Series)",
+      "auto": true,
+      "seenAt": "2026-12-09",
+      "pushedAt": "2026-12-05T19:26:08Z"
+    },
+    {
+      "repo": "PCSX2/pcsx2",
+      "reason": "off-topic (not about GTA VI or Xbox Series)",
+      "auto": true,
+      "seenAt": "2026-12-09",
+      "pushedAt": "2026-12-09T00:09:47Z"
+    },
+    {
+      "repo": "trailofbits/binaryninja-finder",
+      "reason": "off-topic (not about GTA VI or Xbox Series)",
+      "auto": true,
+      "seenAt": "2026-12-09",
+      "pushedAt": "2026-12-04T02:03:27Z"
+    },
+    {
       "repo": "DinosaurPlanetRecomp/dino-recomp",
       "reason": "off-topic (not about GTA VI or Xbox Series)",
       "auto": true,
@@ -11712,6 +11755,16 @@
     }
   ],
   "changes": [
+    {
+      "date": "2026-12-09",
+      "kind": "new",
+      "text": "Scout spotted NotHGM/save-garage (possible effort, substance 39)."
+    },
+    {
+      "date": "2026-12-09",
+      "kind": "new",
+      "text": "Scout spotted zwyntarzigomir-sys/ZwynLarp-AMD (tool, substance 42)."
+    },
     {
       "date": "2026-12-09",
       "kind": "new",
@@ -11751,11 +11804,6 @@
       "date": "2026-12-09",
       "kind": "new",
       "text": "Scout spotted khangFG/victory-vega (possible effort, substance 77)."
-    },
-    {
-      "date": "2026-12-09",
-      "kind": "new",
-      "text": "Scout spotted Lesloo/longroad (tool, substance 62)."
     },
     {
       "date": "2026-12-09",
@@ -11975,12 +12023,7 @@
     {
       "date": "2026-12-09",
       "kind": "new",
-      "text": "Scout spotted Sc4rosAlt/HalyardPublic (possible effort, substance 80)."
-    },
-    {
-      "date": "2026-12-09",
-      "kind": "new",
-      "text": "Scout spotted vagaiscoding/Leonida-Continued (possible effort, substance 83)."
+      "text": "Scout spotted Sc4rosAlt/HalyardPublic (possible effort, substance 79)."
     },
     {
       "date": "2026-12-09",
@@ -12306,12 +12349,40 @@
       "xbox series emulator"
     ],
     "x": "(\"gta 6\" OR \"gta vi\" OR gta6) (recomp OR emulator OR \"pc port\" OR scarlett) github.com -is:retweet",
-    "lastRun": "2026-12-09T10:58:40.828Z",
-    "lastSummary": "17 refreshed, 0 READMEs changed, 159 new candidates, 0 flagged, 2 errors.",
-    "lastDmcaCheck": "2026-12-09T10:58:40.828Z",
+    "lastRun": "2026-12-09T13:56:28.815Z",
+    "lastSummary": "17 refreshed, 1 READMEs changed, 157 new candidates, 1 flagged, 1 errors.",
+    "lastDmcaCheck": "2026-12-09T13:56:28.815Z",
     "lastEditorRun": "2026-11-26T09:13:40.493Z"
   },
   "headlines": [
+    {
+      "title": "GTA 6 comes to TV before PC: Requirements and how to play Rockstar's title from your Smart TV",
+      "outlet": "MARCA",
+      "link": "https://news.google.com/rss/articles/CBMi5gFBVV95cUxOMXF3ZFIwNU02aHhRajhDMEZMQWoyWEl5QjlyMlVlVHR0QXNISVhCbFpWaURSSm5TcGZBUTZQeWhyUVM4TU5wbW5pcTlrUFBROG4zNHZTRTh3QlZIc2wxUEg5RmFVR21wbHVrVnNscjREZ0lnS2dBYzcwa252dWV3U2pfUFNicnd0dXNjeWxTS0dlZGJuM2JPWVdBdnRnaEhVUGR2Qjktam4taVZZWV91NjJCQVpENlFqNDZpVmhWazA2TkdHZnZMRUhPRHBwZzNCalFpR2R3RmVpbHZwbVRBNWpWZE9MUdIB5gFBVV95cUxQZWtGRm5jdTlHRFdheXh4WUx5dWNaVWlZWVk3MHQwUFpTM0xQZmZVVFBhYU9ibFVGeWVRT1NiYWNxRTZjT09FU0otWjBCZ0EtQTVDd2NtMjZ1aDlQMHBnRUVHbjhQN2RJcnJaUFQ5cWN3ZVlEQ1hnZUkyc3ZLZC1tLTMwWHlELWZpWkZCd2kxTy1NaEVRQXRYQnY5aWdhc2JJLXFsNDN1SmNzNUZfVThGT2VNclpONVJQRGo5RlB6WlVrUnpaUC1zcHZaMzU1bWg4YTFIQlVHNWd0U2Y2SERQQzRraUNodw?oc=5",
+      "date": "2026-12-09T13:32:57.000Z",
+      "via": "Google News"
+    },
+    {
+      "title": "GTA 6 PC Reveal Believed Imminent After Rockstar Steam Updates",
+      "outlet": "Insider Gaming",
+      "link": "https://news.google.com/rss/articles/CBMiekFVX3lxTE5aUGQ4dG9FLUVKUXA5Tko5MkJ6MllHQXVEQy1TMldidXNuWnNMN0UxeDFLMFp3Tk1qbXBuYlVPdGhaeUg0aGRyOEJkZkFfWEQ3VWZMckZCUnJwanVwSEhqWjR6aE9reEoxMWVnYkFYZnI1akYtaVJMTVVn?oc=5",
+      "date": "2026-12-09T12:31:08.000Z",
+      "via": "Google News"
+    },
+    {
+      "title": "Rockstar Adds Test Apps to Steam, Sparking Speculation About GTA 6 PC Announcement",
+      "outlet": "Power Up Gaming",
+      "link": "https://news.google.com/rss/articles/CBMijgFBVV95cUxNWHFoemdiTDlFYTd0blRjaGhKWkRsRTE4WmNzTFRBcF9Xb2VRVlFpd04yelEza0dVdThMRlJ0bkR6eVZEejdHZlRNeFpzUW9XemRmQUE0NFcza2EwRzRzcUYtNG5PRV9ESGxoYzFnUGhkVFNyRjItSVFnWXdYRXMycTMyQXhob1daVmdSYzF3?oc=5",
+      "date": "2026-12-09T12:07:30.000Z",
+      "via": "Google News"
+    },
+    {
+      "title": "How Accurate is the Viral GTA 6 “Naked Lucia” Leak?",
+      "outlet": "TechJuice",
+      "link": "https://news.google.com/rss/articles/CBMif0FVX3lxTE9RSmkxUWNRNjFhaGxLaDZoTmM2UTFtNEVteWktZ1NPaUFRTkRxU3QzM2JudldaTldqZ2c4QWJ3OHYwSHFRNFNWNENtVmhsSDJiYjJvTmx1eE5pMEs1ZTRGSFowSTNZbEVKVFFoa0xoMVRhd0plek9BZ3lhTTJ5b28?oc=5",
+      "date": "2026-12-09T10:22:51.000Z",
+      "via": "Google News"
+    },
     {
       "title": "GTA 6 PC release: Unofficial port brings the game to handheld gaming consoles",
       "outlet": "Moneycontrol.com",
@@ -12348,6 +12419,13 @@
       "via": "Google News"
     },
     {
+      "title": "GTA 6 PC release: Did Rockstar confirm 2027 launch? What Take-Two revealed, expected price, preorder, Steam availability",
+      "outlet": "Mint on MSN",
+      "link": "https://www.msn.com/en-in/news/other/gta-6-pc-release-did-rockstar-confirm-2027-launch-what-take-two-revealed-expected-price-preorder-steam-availability/ar-AA2jcBzC",
+      "date": "2026-12-09T05:14:18.000Z",
+      "via": "Bing News"
+    },
+    {
       "title": "Official GTA 6 PC release possible after unusual Steam activity from Rockstar",
       "outlet": "Notebookcheck",
       "link": "https://news.google.com/rss/articles/CBMivwFBVV95cUxOVnhtdzd3QU9HX182Z2V4N1p0azEyQjNWZnF1WC1rUUh5akpjNllyN1EzdGJQenNRcXptMmZGM01Qa2c5Ul9PTDl1SVdRWXBybk9BZzBfMVBidkhKX2ZkS3AwOUZoNTVGYVBMbWpkRVRINWpBVDlVczhvZEJjTjZfQktFQ25Ka1RFcGg3UTBLMER1MG5SNXZHOVhzTFdQLXNRMllpSW0zeC1fMmIzdmVkemtHOUVQUU1vYkRaTXBPWQ?oc=5",
@@ -12360,6 +12438,13 @@
       "link": "https://beebom.com/gta-6-pc-hopes-rise-rockstar-north-steam-backend-update/",
       "date": "2026-12-09T01:03:00.000Z",
       "via": "Bing News"
+    },
+    {
+      "title": "GTA 6 ship hints at Rockstar GTA 4 remake, remaster, or Liberty City map DLC",
+      "outlet": "Notebookcheck",
+      "link": "https://news.google.com/rss/articles/CBMiuwFBVV95cUxPb1U4VVBtTnhUNnpLemdPTWdjMENMNjFyaDZZWThMRjZMRjgtUnlkaVZLc2J0aHdsLTZ6ZzlLakVQa2pvZENybjlwaXc4MHRZUUJhYzNvN29PbFBhTTlRNEtHdloyQ2YyemNyQmNQbnpGWk1wSE5BczJmRmNsT0dSYlA0dUk2c2F6YlUwMDVieDdUNmhMWWY3OVF2d25uYVBvSjFsS1lxRkxGSW5mWUN4U2ttWWpCT25QeTRn?oc=5",
+      "date": "2026-12-08T23:39:00.000Z",
+      "via": "Google News"
     },
     {
       "title": "Every Time I See Pissbaby PC Gamers Salivating Over An AI-Generated 'Port' Of GTA VI I Am Driven A Little More Mad",
@@ -12408,6 +12493,13 @@
       "outlet": "TechJuice",
       "link": "https://news.google.com/rss/articles/CBMihgFBVV95cUxPYU91VnJldnVFcV9OZ1p6NHNoM3FJZFFJbGpWWnVoUmEtM3h3ellYa0xnZ2Y0UDA2R2JkU0N6YW9LVXpiNGxRMWNrMFNUUGcyaDFyWWo0MkdxTEtaOTc3bTBUWUNOTjVILUxZSmZIdEd0eVZ3cWJXVnlHYTA5aTRicDNkNmVlUQ?oc=5",
       "date": "2026-12-08T17:44:50.000Z",
+      "via": "Google News"
+    },
+    {
+      "title": "GTA 6's Unofficial PC Port Hits 50fps on an RTX 5090. That Number Is Smaller Than It Looks",
+      "outlet": "Memeburn",
+      "link": "https://news.google.com/rss/articles/CBMiV0FVX3lxTFBVU0c5M2xQUWp4MG52QnRya05ES2o1T0p2Y0RDa3diZUNDVHUwVmIyNll3cUZXX1ZObmQ0d0ZuUnZNeVZwM0NQOGdlRUJRbmY5S0htYldOcw?oc=5",
+      "date": "2026-12-08T16:10:00.000Z",
       "via": "Google News"
     },
     {
@@ -12471,55 +12563,6 @@
       "outlet": "eGamers.io",
       "link": "https://news.google.com/rss/articles/CBMikgFBVV95cUxOWE85UmRDcUh3dVhuVUg1YVJ0REYyZkNvamZQUmtHczFkUWdrdlVTRGhGQjdBVVhPdWk0T0pwd0kwdnh0VHMwWEk3WElpTlJ3eHVKRFRiVGJQNVhaYnctdXRqYVR3Q18tR3FrUnIyWjJLRWVsMGpnT3pNVG8tQTFYOEpsa0JIdUxBQi1rblhueVFvdw?oc=5",
       "date": "2026-12-08T07:30:30.000Z",
-      "via": "Google News"
-    },
-    {
-      "title": "'GTA 6' on PC update: What we know about when it releases",
-      "outlet": "Mashable",
-      "link": "https://news.google.com/rss/articles/CBMid0FVX3lxTE9TdXBVeWdzSDFQU1VJdDRtWk81ck9yOVV6U0dEMEMycDFjQ084V244QmNBcDRMcDBCcWRRMGd0UlBqUTc4TjNackQwS0EzVC0xVDNlN1hISlRRMldhcEZYZ0ZZT2c2X1pxVFA0bVZKY0l1TXZqWFVJ?oc=5",
-      "date": "2026-12-08T06:01:15.000Z",
-      "via": "Google News"
-    },
-    {
-      "title": "Player transfers GTA 6 PS5 save to PC port for improved performance, sparking debate",
-      "outlet": "Notebookcheck",
-      "link": "https://news.google.com/rss/articles/CBMixwFBVV95cUxQWGhXQ1NQaUdIdWhqcXAwZXZJMjd1Y0dwendOUllEQXlGcVJhUm5MMHdoRTV0NXdzMXlabTBxS2tRdnFUbGlsZmVCMXgtc1lGek12ZjBweEs0cGs2S2NqckxMMHl4ZDJCc1JaWUQ5a2F4MkdjNXdqRkhFRkZJWFNzRU1OSkVuQ2N6ZE1CbGpzSndwNmpvaGJpdFA2X1ExREQ0bjc5QVZyNGRVb3ZEMFZTclJ3ckdwMk1EbUprdnNmZjNqZVRiQ3Nj?oc=5",
-      "date": "2026-12-08T04:23:00.000Z",
-      "via": "Google News"
-    },
-    {
-      "title": "Unofficial GTA 6 PC build reaches 50 FPS on an RTX 5080 in new footage",
-      "outlet": "eGamers.io",
-      "link": "https://news.google.com/rss/articles/CBMilAFBVV95cUxNNGRRdVp2X0tidFJFUU5qczJldGNjRjZESnp4S053TTdlNllTZU5XMFF2TnNRVWc5cEdlLUdBOEpSRzhlcXhTQkhPZHhqZ3BXQ29ZR3NudC1YS0hxc1R6NEl6YzlQY3o3eU12ZDZTUVItbnNtLW4tWWVvc3AzY3VmZ3pxZ0VybWtZdzVVaWs0SDN0dWZ4?oc=5",
-      "date": "2026-12-07T23:30:27.000Z",
-      "via": "Google News"
-    },
-    {
-      "title": "GTA 6 PC Port – When Will Rockstar Bring the Game to Steam and Other Platforms?",
-      "outlet": "ComicBook.com",
-      "link": "https://news.google.com/rss/articles/CBMilAFBVV95cUxOZXc3R1N2OGJYWllBSkN2RjBDRlNBdE9tYXlrdkkxcllBVlBqS19hUGRyV0pYSUphRGlNRDlyR010QW1CRE9OVDE1MVhnLXBqM1I4T2FGZ2hya0dYSmtFN0ZkbFVFSjBwRG1RTm40LVNLYkN6SGtxemoxNXZkRVVXaDhlZE9HNHZGZ0JGN0VOZjk5Wkxi?oc=5",
-      "date": "2026-12-07T19:30:00.000Z",
-      "via": "Google News"
-    },
-    {
-      "title": "GTA 6 PC PORT – NEW OPEN WORLD GAMEPLAY on RTX 3080 16GB RAM",
-      "outlet": "YouTube",
-      "link": "https://news.google.com/rss/articles/CBMiQkFVX3lxTE8tUjdET0ItWl96dXlQM3NxTmctdTVmRDViVFYwYW5ad0dkV1VjcWZjdk5Bdkp0ZllvcmhLTThCQmFTUQ?oc=5",
-      "date": "2026-12-07T19:13:18.000Z",
-      "via": "Google News"
-    },
-    {
-      "title": "GTA 6 PC port is coming: When can gamers get it, and will you have to buy Rockstar's blockbuster all over",
-      "outlet": "The Economic Times",
-      "link": "https://news.google.com/rss/articles/CBMinAJBVV95cUxOeVVvUWFZVTZ4dTBORGFnLVFVVE1VSlpmc1IwUU9lSVo3bWR3ckE4RnczcnJDWWxmekdpQkxtV2U1T0o0RER1Qk5hMHZMS0cyV2VJSUYxTXlBUUJRV1ZaVENLVms4NVI5LVV6YW5ELXBaVjFKTGV2YVplUmNnZkF5UXFmQzBEb2RvZVVHcE95ZFNvLTBJclB3YWNVbVFuQnY1QlNUbThkeDhKNVFKOUUzeXU3VGRwMHktU3BsVktpYzdqQmduRklNQlE5QUVMVDJkX0ZQZThubENLNHdsakFLeFlZcDFheS1Wd080TmhOYmFZS01qN1hzZTBiNFBUMHJXbk11c1VxMy13ckQ4aXRMOXB6NkVpMWs5VTVRZNIBogJBVV95cUxQMm9rQ2pWNnVKcFBON2k2X0h3dlpGYlhINUw4d21LQy1pLWhseUw2WHU0V2lnMDQzTThEYzgzMGJTd0lOLTVTTEJTbzlXZmtQb2Q0NXBxbUo0cm93N0hCWnhSTlFxRlh1YXFXV09HNmVjUVIxa1F1TlR1WkFsbmtOSUtod19hLXZFZlhsZldib1E3OFNVTTJHS0ZHd0p0NC0wWmEyYXVlWmFxT2N2c2p6cEdwV3R1V00wQTU2bWlXMDFCMTNtWm1yMWpTT3ViQU1OOG1OSmFqNnBnQzZOUHIxMFV3b3BNTVEzTzlEZVdBUm9qazViWDRkRHpBT01TN2pTQm90WVpxMFJBTFhncml5UVU3NzdXUVpldjdPbnNQUnFVUQ?oc=5",
-      "date": "2026-12-07T18:46:18.000Z",
-      "via": "Google News"
-    },
-    {
-      "title": "GTA 6 Unofficial Port Reaches Handhelds and 50 FPS on RTX 5080",
-      "outlet": "cwibc.co.id",
-      "link": "https://news.google.com/rss/articles/CBMic0FVX3lxTE82UG5PX1U0c3ozcUFaR1IzcUdOc1JuNS1IQ2hpTjh5QTVFZWE4bWlQbjhkbkI5Vko3d0htdkxFQ2hVQ2FvZXBFaDdxWnMzRU5odWYycnJSdnRkbmQyb2g0R2pIVDhreEQtNndMcmN3VWdfVjA?oc=5",
-      "date": "2026-12-07T17:47:00.000Z",
       "via": "Google News"
     }
   ],
