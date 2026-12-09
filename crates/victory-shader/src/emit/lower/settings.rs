@@ -6,10 +6,39 @@ use super::*;
 /// [`set_host_max_wave`].
 pub(super) static HOST_MAX_WAVE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
+/// The narrowest wave the host GPU runs (0: not known); see [`set_host_min_wave`].
+pub(super) static HOST_MIN_WAVE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
 /// The host GPU's `WaveLaneCountMax`: 32 lets console wave64 compute programs whose cross-lane
 /// code stays inside 32-lane halves run in waves of 32 instead of being refused.
 pub fn set_host_max_wave(lanes: u32) {
     HOST_MAX_WAVE.store(lanes, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The host GPU's `WaveLaneCountMin`: with a `WaveLaneCountMax` of 64 it says the card runs both
+/// 32- and 64-lane waves, which is what lets the per-program wave policy
+/// ([`super::super::wave_policy`]) declare a 32-lane wave for a small compute group.
+pub fn set_host_min_wave(lanes: u32) {
+    HOST_MIN_WAVE.store(lanes, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The narrowest wave the host runs (`0` when no device was probed).
+pub(crate) fn host_min_wave() -> u32 {
+    THREAD_MIN_WAVE
+        .get()
+        .unwrap_or_else(|| HOST_MIN_WAVE.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+thread_local! {
+    /// A translation worker's own view of the host's narrowest wave
+    /// ([`set_thread_min_wave`]); `None` follows the host.
+    pub(super) static THREAD_MIN_WAVE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+/// Overrides the host's narrowest wave for the current translation worker
+/// (`None` follows the host), as [`set_thread_max_wave`] does the widest.
+pub fn set_thread_min_wave(lanes: Option<u32>) {
+    THREAD_MIN_WAVE.set(lanes);
 }
 
 thread_local! {
@@ -179,16 +208,17 @@ pub(super) fn own_bits_on() -> bool {
 }
 
 /// What the translator was told of the host, for a cache's key: the widest
-/// wave, the view heap's limit, where the raw twins of its views start, what it
-/// writes for the console's own hardware, and whether heap indices are read as
-/// one value for the wave ([`heap_first_lane`]).
-pub fn host_settings() -> [u32; 5] {
+/// and narrowest wave, the view heap's limit, where the raw twins of its views
+/// start, what it writes for the console's own hardware, and whether heap
+/// indices are read as one value for the wave ([`heap_first_lane`]).
+pub fn host_settings() -> [u32; 6] {
     [
         host_max_wave(),
         super::super::shader::view_heap_limit(),
         super::super::shader::raw_views(),
         host_key(),
         u32::from(heap_first_lane()),
+        host_min_wave(),
     ]
 }
 

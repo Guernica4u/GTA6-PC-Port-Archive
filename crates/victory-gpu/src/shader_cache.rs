@@ -532,8 +532,20 @@ fn build() -> [u8; 32] {
     // Device-dependent effective switches hashed dynamically after host probe
     // so `VICTORY_NVIDIA` and `Native16BitShaderOpsSupported` never cause
     // cache collisions between AMD and NVIDIA adapters.
+    // Native SM 6.2 half codegen is the device probe's decision
+    // (`victory-shader`'s `half_probe`), so key the effective form: a host
+    // whose driver answered the probe's conversions and arithmetic keeps a
+    // set of translations of its own.
     if victory_shader::emit::native_fp16() {
         hash.update(b"VICTORY_NATIVE_FP16=1");
+    } else {
+        hash.update(b"VICTORY_NATIVE_FP16=0");
+    }
+    // The per-program wave policy's declaration (`VICTORY_WAVE_POLICY=0`),
+    // only when asked off: the default is part of the translation (its
+    // capability, the host's wave lanes, is in `host_settings`).
+    if !victory_shader::emit::wave_policy_on() {
+        hash.update(b"VICTORY_WAVE_POLICY=0");
     }
     if !victory_shader::emit::mesh_split_on() {
         hash.update(b"VICTORY_MESH_SPLIT=0");

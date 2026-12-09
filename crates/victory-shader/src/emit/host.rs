@@ -1655,7 +1655,139 @@ impl Host {
     }
 }
 
-#[cfg(test)]
+/// Runs the native-half probe ([`super::half_probe`]) on `device`: builds
+/// the probe kernel's compute pipeline, dispatches one thread and reads its
+/// answers back, then compares them with the console's.
+///
+/// `Err` says why native `half` codegen may not be the default here: the
+/// device does not report SM 6.2 native 16-bit shader operations, the probe
+/// pipeline or dispatch failed, or a case came out differently (a driver
+/// whose conversions round to nearest, or whose 16-bit arithmetic rounds
+/// toward zero, would make the translator's native half path wrong).
+pub fn probe_half_ops(device: &ID3D12Device) -> Result<(), String> {
+    if !native_fp16_supported(device) {
+        return Err("the device reports no SM 6.2 native 16-bit shader operations".to_owned());
+    }
+    let container = super::half_probe::probe_container();
+    let shader = HostShader {
+        stage: crate::HwStage::Cs,
+        dxil: container,
+        user_data: Vec::new(),
+        samplers: Vec::new(),
+        static_samplers: Vec::new(),
+        root_cbvs: Vec::new(),
+        root_srvs: Vec::new(),
+        root_uavs: vec![0],
+        root_indexed_views: Vec::new(),
+        ray_queries: Default::default(),
+    };
+    let host = Host { device: device.clone() };
+    let (root, pso) = host.compute_pipeline(&shader)?;
+    let answers = run_probe(&host, &root, &pso)?;
+    super::half_probe::check(&answers).map_err(|m| m.to_string())
+}
+
+/// One dispatch of the probe kernel, and its answers.
+fn run_probe(
+    host: &Host,
+    root: &ID3D12RootSignature,
+    pso: &ID3D12PipelineState,
+) -> Result<Vec<u32>, String> {
+    let dev = &host.device;
+    let n = super::half_probe::CASES.len();
+    let bytes = (n * 4) as u64;
+    // SAFETY: D3D12 calls with descriptions that outlive them; the resources
+    // stay alive until the fence says the GPU is done.
+    unsafe {
+        let queue: ID3D12CommandQueue = dev
+            .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                ..Default::default()
+            })
+            .map_err(err)?;
+        let alloc: ID3D12CommandAllocator = dev
+            .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
+            .map_err(err)?;
+        let list: ID3D12GraphicsCommandList = dev
+            .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, pso)
+            .map_err(err)?;
+        let buffer = |flags| D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: bytes,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: flags,
+            ..Default::default()
+        };
+        let make = |heap: D3D12_HEAP_TYPE,
+                    desc: &D3D12_RESOURCE_DESC,
+                    state: D3D12_RESOURCE_STATES|
+         -> Result<ID3D12Resource, String> {
+            let mut r: Option<ID3D12Resource> = None;
+            dev.CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES {
+                    Type: heap,
+                    ..Default::default()
+                },
+                D3D12_HEAP_FLAG_NONE,
+                desc,
+                state,
+                None,
+                &mut r,
+            )
+            .map_err(err)?;
+            r.ok_or_else(|| "no probe resource".to_string())
+        };
+        let uav = make(
+            D3D12_HEAP_TYPE_DEFAULT,
+            &buffer(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS),
+            D3D12_RESOURCE_STATE_COMMON,
+        )?;
+        let readback = make(
+            D3D12_HEAP_TYPE_READBACK,
+            &buffer(D3D12_RESOURCE_FLAG_NONE),
+            D3D12_RESOURCE_STATE_COPY_DEST,
+        )?;
+        list.SetComputeRootSignature(root);
+        list.SetPipelineState(pso);
+        // (the root signature for a stage is its user data at parameter 0,
+        // then its root views: the kernel's only one is `u0` here.)
+        list.SetComputeRootUnorderedAccessView(1, uav.GetGPUVirtualAddress());
+        list.ResourceBarrier(&[transition(
+            &uav,
+            D3D12_RESOURCE_STATE_COMMON,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        )]);
+        list.Dispatch(1, 1, 1);
+        list.ResourceBarrier(&[transition(
+            &uav,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_COPY_SOURCE,
+        )]);
+        list.CopyBufferRegion(&readback, 0, &uav, 0, bytes);
+        list.Close().map_err(err)?;
+        queue.ExecuteCommandLists(&[Some(list.cast().map_err(err)?)]);
+        let fence: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).map_err(err)?;
+        queue.Signal(&fence, 1).map_err(err)?;
+        while fence.GetCompletedValue() < 1 {
+            if dev.GetDeviceRemovedReason().is_err() {
+                return Err("the device was removed during the half probe".to_owned());
+            }
+            std::hint::spin_loop();
+        }
+        let mut at = std::ptr::null_mut();
+        readback.Map(0, None, Some(&mut at)).map_err(err)?;
+        let mut answers = vec![0u32; n];
+        std::ptr::copy_nonoverlapping(at.cast::<u32>(), answers.as_mut_ptr(), n);
+        readback.Unmap(0, None);
+        Ok(answers)
+    }
+}
+
+/// A transition barrier on `r` from `before` to `after`.
 fn transition(
     r: &ID3D12Resource,
     before: D3D12_RESOURCE_STATES,

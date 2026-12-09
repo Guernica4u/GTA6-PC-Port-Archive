@@ -25,7 +25,11 @@
 //!   gives that one's result while no store, atomic, barrier or other call
 //!   with an effect stands between them (another thread's unsynchronised
 //!   store may fall between any two reads or before both: the title's code
-//!   cannot tell which).
+//!   cannot tell which). Thread-group shared memory (LDS) is a region of its
+//!   own: an LDS read survives stores to buffers, textures, outputs and
+//!   private variables (which cannot change it), and a buffer read survives
+//!   an LDS store, which is where the title's shadow and lighting programs
+//!   repeat their LDS reads around unrelated writes.
 //! - [`DOM_LOADS`]: extends this to raw SRV loads across dominated blocks
 //!   when every path from the first load is free of writes and barriers.
 //!
@@ -312,6 +316,19 @@ pub(super) enum Effect {
     Lanes,
     /// Stores, atomics, barriers, outputs, discards: always kept.
     Writes,
+}
+
+/// What a write can change, for reusing reads within a block: thread-group
+/// shared memory (LDS, address space 3), everything else, or either.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum WriteTarget {
+    /// A buffer, texture, output, private variable or ray-query state: no
+    /// LDS value can change (and an LDS read stays usable).
+    Other,
+    /// Thread-group shared memory: no buffer or private read can change.
+    Lds,
+    /// A barrier or a write this pass does not know: both regions.
+    All,
 }
 
 pub(super) fn effect(f: &Func) -> Effect {
@@ -3269,6 +3286,61 @@ impl Module {
         })
     }
 
+    /// The address space of the global `p` points into, through any number of
+    /// `getelementptr`s and bitcasts: 3 is thread-group shared memory (LDS).
+    fn pointer_space(&self, mut p: V) -> Option<u32> {
+        for _ in 0..32 {
+            match p {
+                V::Global(g) => return Some(self.globals[g as usize].space),
+                V::Inst(i) => match &self.insts[i as usize].op {
+                    Op::Gep(_, base, _) | Op::Cast(Cast::Bitcast, base) => p = *base,
+                    _ => return None,
+                },
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    /// Whether instruction `i` reads thread-group shared memory (an LDS
+    /// load): only those are kept apart from all other reads, which some
+    /// writes cannot touch.
+    fn reads_lds(&self, i: u32) -> bool {
+        match &self.insts[i as usize].op {
+            Op::Load(p) => self.pointer_space(*p) == Some(3),
+            _ => false,
+        }
+    }
+
+    /// What the write `i` can change ([`WriteTarget`]).
+    fn write_target(&self, i: u32) -> WriteTarget {
+        match &self.insts[i as usize].op {
+            Op::Store(p, _) | Op::AtomicRmw(_, p, _) | Op::CmpXchg(p, _, _) => {
+                if self.pointer_space(*p) == Some(3) {
+                    WriteTarget::Lds
+                } else {
+                    WriteTarget::Other
+                }
+            }
+            // A call's name says whether it can touch thread-group memory:
+            // buffer/texture/output stores, atomics, ray-query state and
+            // discards cannot; every barrier can (another thread's LDS
+            // writes become visible through it), and so may a call this
+            // pass does not know.
+            Op::Call(f, _) => {
+                let name = self.funcs[*f as usize].name.as_str();
+                let short = name.strip_prefix("dx.op.").unwrap_or(name);
+                let elsewhere = short.contains("Store")
+                    || short.starts_with("storeOutput")
+                    || short.starts_with("atomic")
+                    || short.starts_with("rayQuery_")
+                    || short == "discard";
+                if elsewhere { WriteTarget::Other } else { WriteTarget::All }
+            }
+            _ => WriteTarget::All,
+        }
+    }
+
     /// Whether instruction `i` can modify or synchronize global texture memory
     /// (potentially aliasing a read-only Texture SRV): texture UAV stores,
     /// texture UAV atomics, unknown write calls, and global/TG UAV barriers.
@@ -3632,8 +3704,11 @@ impl Module {
         // The values every path to the block being walked has computed
         // (those of the blocks above it in the tree, and its own so far).
         let mut known: HashMap<Key, V> = HashMap::new();
-        // The reads of the block being walked since its last store.
+        // The reads of the block being walked since its last write of the
+        // region: thread-group shared memory apart from everything else,
+        // since neither region's writes can change the other's reads.
         let mut read: HashMap<Key, V> = HashMap::new();
+        let mut read_lds: HashMap<Key, V> = HashMap::new();
         let mut facts = Facts::default();
         let (yes, no) = (self.bool(true), self.bool(false));
         enum Step {
@@ -3689,6 +3764,7 @@ impl Module {
             let mut region = regions.as_ref().map_or(0, |r| r[b]);
             let mut rq_region = rq_regions.as_ref().map_or(0, |r| r[b]);
             read.clear();
+            read_lds.clear();
             // Two joins of the same values from the same blocks are one.
             if passes & REUSE != 0 && self.blocks[b].phis.len() > 1 {
                 let mut joins: HashMap<Vec<(usize, V)>, V> = HashMap::new();
@@ -3775,17 +3851,20 @@ impl Module {
                     added.push(key);
                 }
                 // Reads of memory, and wave operations (the same lanes run
-                // the whole block): the block's own earlier one.
+                // the whole block): the block's own earlier one. LDS reads
+                // and all other reads are kept apart: only a write to LDS
+                // can change the first, and only a write elsewhere the rest.
                 if passes & LOADS != 0
                     && matches!(class, Effect::Reads | Effect::Lanes)
                     && let Some(key) = self.key(i)
                 {
-                    if let Some(&first) = read.get(&key) {
+                    let earlier = if self.reads_lds(i) { &mut read_lds } else { &mut read };
+                    if let Some(&first) = earlier.get(&key) {
                         repl[i as usize] = Some(first);
                         changed = true;
                         continue;
                     }
-                    read.insert(key, V::Inst(i));
+                    earlier.insert(key, V::Inst(i));
                 }
                 if class == Effect::Writes {
                     if self.is_global_buffer_write(&effects, i) {
@@ -3794,7 +3873,14 @@ impl Module {
                     if rq_regions.is_some() && self.is_rayquery_mutator(i) {
                         rq_region = self.blocks.len() + i as usize;
                     }
-                    read.clear();
+                    match self.write_target(i) {
+                        WriteTarget::Other => read.clear(),
+                        WriteTarget::Lds => read_lds.clear(),
+                        WriteTarget::All => {
+                            read.clear();
+                            read_lds.clear();
+                        }
+                    }
                 }
                 kept.push(i);
             }

@@ -1577,6 +1577,7 @@ fn create() -> windows::core::Result<Host> {
         {
             tracing::info!(min = o1.WaveLaneCountMin, max = o1.WaveLaneCountMax, "host wave lanes");
             victory_shader::emit::set_host_max_wave(o1.WaveLaneCountMax);
+            victory_shader::emit::set_host_min_wave(o1.WaveLaneCountMin);
             // (RDNA has waves of 32 and 64, the vendor's older cards of 64 alone.)
             victory_shader::emit::set_host_rdna(amd && o1.WaveLaneCountMin == 32 && o1.WaveLaneCountMax == 64);
         }
@@ -1604,6 +1605,42 @@ fn create() -> windows::core::Result<Host> {
         }
         let fp16_ok = victory_shader::emit::host::native_fp16_supported(&device);
         victory_shader::emit::set_host_native_fp16(fp16_ok);
+        // The native-half probe (upstream larp-amd #833): the driver itself
+        // answers the console's f32<->f16 conversions and 16-bit arithmetic
+        // on the card. Only then is native SM 6.2 `half` codegen the default
+        // (`VICTORY_NATIVE_FP16=1` forces it, `=0` turns it off).
+        let half_asked = std::env::var("VICTORY_NATIVE_FP16")
+            .ok()
+            .is_none_or(|v| !matches!(v.trim(), "0" | "off" | "false"));
+        let half_probe = if fp16_ok && half_asked {
+            Some(victory_shader::emit::host::probe_half_ops(&device))
+        } else {
+            None
+        };
+        match &half_probe {
+            Some(Ok(())) => {
+                victory_shader::emit::set_half_probe(true);
+                tracing::info!(
+                    native_fp16 = victory_shader::emit::native_fp16(),
+                    "native SM 6.2 half ops: the driver passed the half probe"
+                );
+            }
+            Some(Err(why)) => {
+                victory_shader::emit::set_half_probe(false);
+                tracing::warn!(
+                    why = %why,
+                    "native SM 6.2 half ops: the half probe failed; the spelled-out 16-bit form stays"
+                );
+            }
+            None if !fp16_ok => {
+                victory_shader::emit::set_half_probe(false);
+                tracing::info!(
+                    native_fp16 = false,
+                    "host GPU lacks SM 6.2 native 16-bit shader ops; native half ops are off"
+                );
+            }
+            None => {}
+        }
         let warp = cfg!(feature = "diagnostics") && crate::switch::on("VICTORY_D3D12_WARP");
         let amd_ext = if !warp && victory_shader::emit::hw_bvh_switch() {
             victory_shader::emit::host::enable_amd_bvh(&device)
@@ -1628,8 +1665,6 @@ fn create() -> windows::core::Result<Host> {
                 mesh_split = victory_shader::emit::mesh_split_on(),
                 "NVIDIA compatibility mode (VICTORY_NVIDIA)"
             );
-        } else if !fp16_ok {
-            tracing::info!(native_fp16 = false, "host GPU lacks SM 6.2 native 16-bit shader ops; disabling VICTORY_NATIVE_FP16");
         }
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())

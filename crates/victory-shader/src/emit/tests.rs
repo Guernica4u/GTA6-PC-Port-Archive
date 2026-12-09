@@ -221,6 +221,18 @@ mod tests {
     }
     use super::container::SigElement;
     use super::shader::Shader;
+
+    /// The narrowest wave the host reports is in the cache's key too
+    /// (`host_settings`): it is what the per-program wave policy asks to
+    /// declare a 32-lane wave for a small compute group.
+    #[test]
+    fn the_hosts_min_wave_is_in_the_key() {
+        super::set_thread_min_wave(Some(16));
+        let settings = super::host_settings();
+        super::set_thread_min_wave(None);
+        assert_eq!(settings[5], 16);
+        assert_eq!(settings.len(), 6);
+    }
     use super::*;
     use crate::native::{ComputeIo, StageIo};
 

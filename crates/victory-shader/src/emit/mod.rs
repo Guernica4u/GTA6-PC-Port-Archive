@@ -106,6 +106,7 @@ mod intersect_tests;
 mod isa_tests;
 #[cfg(test)]
 mod gs_tests;
+mod half_probe;
 #[cfg(all(windows, any(test, feature = "host")))]
 pub mod host;
 mod lower;
@@ -132,6 +133,7 @@ mod water_tile_append;
 #[cfg(all(test, windows))]
 mod wave64_tests;
 mod wave;
+mod wave_policy;
 pub mod postfx;
 
 use crate::dxbc::{Container, FourCC};
@@ -153,8 +155,8 @@ pub use lower::{
     bvh_va_cache_on, hdr_clamp_on, heap_first_lane, host_amd, host_hw_bvh_active, host_hw_bvh_opcode,
     host_native_fp16, host_nvidia, host_settings, hw_bvh_switch, lds_bounds_forced, lds_bounds_on, legacy_mul_key,
     mesh_split_on, nan_scrub_key, nvidia_mode, parse_nvidia_mode, quad_guard_key, quad_guard_on,
-    resolve_heap_first_lane, set_host_amd, set_host_hw_bvh, set_host_max_wave, set_host_native_fp16,
-    set_host_nvidia, set_host_rdna, set_thread_max_wave,
+    resolve_heap_first_lane, set_host_amd, set_host_hw_bvh, set_host_max_wave, set_host_min_wave,
+    set_host_native_fp16, set_host_nvidia, set_host_rdna, set_thread_max_wave, set_thread_min_wave,
 };
 pub use rect::rect_list_gs;
 pub use shader::{
@@ -601,17 +603,69 @@ pub fn fast_math() -> u8 {
 }
 
 /// Whether to emit SM 6.2 native 16-bit `half` DXIL operations for FP16 scalar
-/// and packed (`v_pk_*_f16`) instructions (`VICTORY_NATIVE_FP16=1`), enabling
-/// 2x FP16 throughput (`v_pk_fma_f16`) and halving FP16 VGPR pressure on GPUs
-/// that report `Native16BitShaderOpsSupported`.
+/// and packed (`v_pk_*_f16`) instructions, enabling 2x FP16 throughput
+/// (`v_pk_fma_f16`) and halving FP16 VGPR pressure on host GPUs that report
+/// `Native16BitShaderOpsSupported` and whose driver passed the native-half
+/// probe ([`half_probe`], upstream larp-amd #833).
+///
+/// `VICTORY_NATIVE_FP16`:
+/// - unset: the probe's decision — native `half` is the default on a host
+///   that has SM 6.2 native 16-bit ops and whose driver answered the probe's
+///   conversions toward zero and its 16-bit arithmetic as IEEE binary16.
+///   A device that did not answer (an older driver, no probe) keeps the old
+///   spelled-out form.
+/// - `1` / `on` / `true`: forced on, whatever the probe says (still only
+///   where the device reports native 16-bit ops: the shaders would not
+///   compile otherwise).
+/// - `0` / `off` / `false`: off, as before; the revertible switch.
+///
+/// Part of the translation: the shader cache keys on the effective value
+/// ([`victory-gpu`'s `shader_cache`]).
 pub fn native_fp16() -> bool {
     #[cfg(test)]
     if let Some(on) = lower::TEST_NATIVE_FP16.get() {
         return on;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_NATIVE_FP16").is_some_and(|v| v == "1"))
-        && lower::host_native_fp16()
+    *ON.get_or_init(|| {
+        half_probe::enabled(
+            std::env::var("VICTORY_NATIVE_FP16").ok().as_deref(),
+            lower::host_native_fp16(),
+            half_probe_passed(),
+        )
+    })
+}
+
+/// The device probe's answer, once a device has given one.
+static HALF_PROBE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Records the native-half probe's result (`true`: the driver answered the
+/// console's conversions and arithmetic). Called once by the host startup
+/// that ran it (`victory-gpu`'s `host`); the translator itself never opens a
+/// device.
+pub fn set_half_probe(passed: bool) {
+    HALF_PROBE.store(if passed { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether the host device passed the native-half probe: `None` until a
+/// device ran it (then [`native_fp16`] keeps its old, opt-in form).
+pub fn half_probe_passed() -> Option<bool> {
+    match HALF_PROBE.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => None,
+        1 => Some(false),
+        _ => Some(true),
+    }
+}
+
+/// Whether the per-program wave policy may declare a smaller wave than the
+/// console's ([`wave_policy`]): on by default where the host device reports
+/// both 32- and 64-lane waves, which is what makes the declaration a
+/// choice; `VICTORY_WAVE_POLICY=0` (or `off`/`false`) keeps the old rules.
+///
+/// Part of the translation: the shader cache keys on it.
+pub fn wave_policy_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| wave_policy::switch_on(std::env::var("VICTORY_WAVE_POLICY").ok().as_deref()))
 }
 
 /// Whether to allow Wave32 relaxation on wave64 compute shaders that never

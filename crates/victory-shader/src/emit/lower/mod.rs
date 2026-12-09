@@ -54,8 +54,8 @@ pub use settings::{
     PixelMask, bvh_va_cache_on, heap_first_lane, host_amd, host_hw_bvh_active, host_hw_bvh_opcode,
     host_max_wave, host_native_fp16, host_nvidia, host_settings, hw_bvh_switch, legacy_mul_key,
     nvidia_mode, parse_nvidia_mode, resolve_heap_first_lane, set_host_amd, set_host_hw_bvh,
-    set_host_max_wave, set_host_native_fp16, set_host_nvidia, set_host_rdna, set_thread_max_wave,
-    with_pixel_mask,
+    set_host_max_wave, set_host_min_wave, set_host_native_fp16, set_host_nvidia, set_host_rdna,
+    set_thread_max_wave, set_thread_min_wave, with_pixel_mask,
 };
 pub(super) use settings::*;
 pub(super) use wave_plan::*;
@@ -1149,6 +1149,25 @@ impl<'a> Lower<'a> {
                 // Wave64 LDS+barrier workgroup shaders keep Wave64 so workgroup
                 // concurrency per SIMD is not halved.
                 s.wave_size = Some(32);
+            }
+            // The per-program wave policy (`super::wave_policy`): a console
+            // wave64 compute program that reads no other lane and whose
+            // thread group fits in one 32-lane wave runs exactly that way,
+            // and declaring `WaveSize(32)` lets two such groups share a
+            // 64-lane wave. Capability-gated (the host must report both
+            // sizes) and revertible (`VICTORY_WAVE_POLICY=0`).
+            if super::wave_policy_on()
+                && let Some(wave32) = super::wave_policy::declared(
+                    super::wave_policy::HostWaves::of_host(),
+                    super::wave_policy::Program {
+                        stage: x.native.stage,
+                        console_wave64: x.native.wave64,
+                        group,
+                        console_lanes,
+                    },
+                )
+            {
+                s.wave_size = Some(wave32);
             }
         }
         // The title's barriers a thread of the group may never reach, which

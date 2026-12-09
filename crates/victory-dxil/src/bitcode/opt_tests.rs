@@ -2681,3 +2681,197 @@ fn cap_heap_handle_hoist_prevents_block0_flood_on_pixel_shaders() {
         "capped pixel shaders must not flood Block 0 when total_heap_handles > 10"
     );
 }
+
+/// A module with thread-group shared memory (`space 3`) in it, for the
+/// [`LOADS`] region tests: a raw-buffer store call, an LDS store, and a
+/// barrier.
+struct LdsKit {
+    m: Module,
+    b: usize,
+    /// The LDS global's pointer.
+    lds: V,
+    /// An element of the LDS global.
+    element: V,
+    /// `dx.op.rawBufferStore.i32`, a write outside LDS.
+    buffer_write: V,
+    /// `dx.op.barrier`.
+    barrier: V,
+}
+
+fn lds_kit() -> LdsKit {
+    let mut m = Module::default();
+    let b = m.new_block();
+    let i32t = m.int(32);
+    let arr = m.array(256, i32t);
+    let lds = m.global("lds", arr, 3);
+    let one = m.i32(1);
+    let element = m.element(b, lds, one);
+    let void = m.void();
+    let fty = m.func_ty(void, vec![i32t, i32t, i32t]);
+    m.ptr(fty);
+    let buffer_write = m.function("dx.op.rawBufferStore.i32", fty, Some(Attr::NoUnwind), false);
+    let barrier = m.function("dx.op.barrier", fty, Some(Attr::NoDuplicate), false);
+    let main_ty = m.func_ty(void, vec![]);
+    m.ptr(main_ty);
+    m.function("main", main_ty, None, true);
+    LdsKit {
+        m,
+        b,
+        lds,
+        element,
+        buffer_write,
+        barrier,
+    }
+}
+
+/// The loads of block `b`.
+fn loads(m: &Module, b: usize) -> usize {
+    m.blocks[b]
+        .body
+        .iter()
+        .filter(|&&i| matches!(m.insts[i as usize].op, Op::Load(_)))
+        .count()
+}
+
+/// The raw-buffer read calls of block `b`.
+fn buffer_reads(m: &Module, b: usize) -> usize {
+    m.blocks[b]
+        .body
+        .iter()
+        .filter(|&&i| {
+            matches!(
+                &m.insts[i as usize].op,
+                Op::Call(f, _) if m.funcs[*f as usize].name.starts_with("dx.op.rawBufferLoad")
+            )
+        })
+        .count()
+}
+
+/// LDS loads of the same place within a block are already one load while no
+/// write stands between them (the pass's original rule, and the shape the
+/// title's shadow and lighting programs use).
+#[test]
+fn repeated_lds_loads_with_nothing_between_are_one_read() {
+    let LdsKit { mut m, b, element, .. } = lds_kit();
+    let first = m.load(b, element);
+    let second = m.load(b, element);
+    m.bin(b, Bin::Add, first, second);
+    m.terminate(b, Term::Ret);
+    assert_eq!(loads(&m, b), 2, "the two loads");
+    m.optimise(LOADS);
+    assert_eq!(loads(&m, b), 1, "one load");
+    let add = *m.blocks[b]
+        .body
+        .iter()
+        .find(|&&i| matches!(m.insts[i as usize].op, Op::Bin(Bin::Add, ..)))
+        .expect("the add");
+    assert!(
+        matches!(m.insts[add as usize].op, Op::Bin(Bin::Add, a, c) if a == first && c == first),
+        "both addends are the first load"
+    );
+    m.write();
+}
+
+/// A write outside LDS (a raw-buffer store) cannot change an LDS value: the
+/// second load of the same LDS place is the first one's result. This is the
+/// LDS half of the reduction: the title's programs read an LDS table, store
+/// a result to a buffer, and read the same table place again.
+#[test]
+fn an_lds_load_survives_a_write_outside_lds() {
+    let LdsKit {
+        mut m,
+        b,
+        element,
+        buffer_write,
+        ..
+    } = lds_kit();
+    let one = m.i32(1);
+    let first = m.load(b, element);
+    m.call(b, buffer_write, vec![one, one, first]);
+    let second = m.load(b, element);
+    let sum = m.bin(b, Bin::Add, first, second);
+    m.call(b, buffer_write, vec![one, one, sum]);
+    m.terminate(b, Term::Ret);
+    m.optimise(LOADS);
+    assert_eq!(loads(&m, b), 1, "one LDS load serves both reads");
+    assert_eq!(buffer_reads(&m, b), 0);
+    m.write();
+}
+
+/// ... but an LDS store to the same (or any) place does invalidate it: LDS
+/// stores are not compared by address, so every earlier LDS read goes.
+#[test]
+fn an_lds_store_between_lds_loads_keeps_both() {
+    let LdsKit { mut m, b, lds, element, .. } = lds_kit();
+    let first = m.load(b, element);
+    m.store(b, lds, first);
+    let second = m.load(b, element);
+    let sum = m.bin(b, Bin::Add, first, second);
+    m.store(b, lds, sum);
+    m.terminate(b, Term::Ret);
+    m.optimise(LOADS);
+    assert_eq!(loads(&m, b), 2, "the store may have changed the place");
+    m.write();
+}
+
+/// A barrier may let another thread's LDS store become visible, so it ends
+/// the reuse of both regions.
+#[test]
+fn a_barrier_between_lds_loads_keeps_both() {
+    let LdsKit {
+        mut m,
+        b,
+        lds,
+        element,
+        barrier,
+        ..
+    } = lds_kit();
+    let one = m.i32(1);
+    let first = m.load(b, element);
+    m.call(b, barrier, vec![one, one]);
+    let second = m.load(b, element);
+    let sum = m.bin(b, Bin::Add, first, second);
+    m.store(b, lds, sum);
+    m.terminate(b, Term::Ret);
+    m.optimise(LOADS);
+    assert_eq!(loads(&m, b), 2);
+    m.write();
+}
+
+/// The other direction: an LDS store cannot change a buffer read, so a
+/// buffer read repeated around one is reused. A buffer store between them
+/// still ends it (the old rule, unchanged).
+#[test]
+fn a_buffer_read_survives_an_lds_store_but_not_another_write() {
+    for (write_lds, reused) in [(true, true), (false, false)] {
+        let LdsKit {
+            mut m,
+            b,
+            lds,
+            buffer_write,
+            ..
+        } = lds_kit();
+        let i32t = m.int(32);
+        let fty = m.func_ty(i32t, vec![i32t, i32t]);
+        m.ptr(fty);
+        let read = m.function("dx.op.rawBufferLoad.i32", fty, Some(Attr::ReadOnly), false);
+        let one = m.i32(1);
+        let first = m.call(b, read, vec![one, one]);
+        if write_lds {
+            m.store(b, lds, first);
+        } else {
+            m.call(b, buffer_write, vec![one, one, first]);
+        }
+        let second = m.call(b, read, vec![one, one]);
+        let sum = m.bin(b, Bin::Add, first, second);
+        m.store(b, lds, sum);
+        m.terminate(b, Term::Ret);
+        m.optimise(LOADS);
+        assert_eq!(
+            buffer_reads(&m, b),
+            if reused { 1 } else { 2 },
+            "write_lds {write_lds}"
+        );
+        m.write();
+    }
+}
