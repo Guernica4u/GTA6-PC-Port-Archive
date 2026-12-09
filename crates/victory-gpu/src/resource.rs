@@ -2770,14 +2770,28 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
     use std::sync::atomic::Ordering::Relaxed;
     const WITHOUT_BUDGET: u64 = 4 << 30;
     static ENV_LIMIT: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
-    let limit = (*ENV_LIMIT.get_or_init(|| {
+    let explicit = *ENV_LIMIT.get_or_init(|| {
         std::env::var("VICTORY_TEXTURE_BUDGET_MB")
             .ok()
             .and_then(|mb| mb.trim().parse::<u64>().ok())
             .map(|mb| mb << 20)
-    }))
-    .or_else(|| {
-        let limit = crate::vram::small_card::texture_bytes(memory)?;
+    });
+    // Q0-3: an explicit budget above the card's own preset silently wins, and a
+    // run still over budget gets no hint. Warn once, with both numbers.
+    let preset = crate::vram::small_card::texture_bytes(memory);
+    if let Some((explicit_mb, preset_mb)) = budget_over_preset(explicit, preset) {
+        static WARNED: std::sync::Once = std::sync::Once::new();
+        WARNED.call_once(|| {
+            tracing::warn!(
+                explicit_mb,
+                preset_mb,
+                "VICTORY_TEXTURE_BUDGET_MB is above the card's own preset for the host copies of the \
+                 title's textures; the explicit number wins, so the card may overcommit"
+            );
+        });
+    }
+    let limit = explicit.or_else(|| {
+        let limit = preset?;
         static LOGGED: std::sync::Once = std::sync::Once::new();
         LOGGED.call_once(|| {
             tracing::info!(
@@ -2811,6 +2825,15 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
         Some([budget, used, ..]) => used < room_to(budget, used, true),
         None => filled < WITHOUT_BUDGET,
     }
+}
+
+/// Whether an explicit texture budget sits above the card's own preset: the
+/// two numbers in MiB when it does, `None` otherwise (or when either is
+/// unset). Pure so the warning decision has a test without a device.
+#[cfg(any(windows, test))]
+fn budget_over_preset(explicit: Option<u64>, preset: Option<u64>) -> Option<(u64, u64)> {
+    let (explicit, preset) = (explicit?, preset?);
+    (explicit > preset).then(|| (explicit >> 20, preset >> 20))
 }
 
 /// [`room`]'s measure with the card's `budget` and the `used` the system

@@ -1945,3 +1945,15 @@ fn what_the_host_copied_in_is_kept_from_an_upload_asked_for_earlier() {
     submit(reads(streamed));
     assert_eq!((held(streamed, 0), held(streamed, 1)), (0x33, COPIED));
 }
+
+/// Q0-3: an explicit texture budget above the card's preset is warned about,
+/// naming both numbers; at or below it, nothing.
+#[test]
+fn an_explicit_texture_budget_above_the_preset_is_reported() {
+    use super::budget_over_preset;
+    assert_eq!(budget_over_preset(Some(4 << 20), Some(2 << 20)), Some((4, 2)));
+    assert_eq!(budget_over_preset(Some(2 << 20), Some(2 << 20)), None);
+    assert_eq!(budget_over_preset(Some(1 << 20), Some(2 << 20)), None);
+    assert_eq!(budget_over_preset(None, Some(2 << 20)), None);
+    assert_eq!(budget_over_preset(Some(4 << 20), None), None);
+}
