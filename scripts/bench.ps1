@@ -33,6 +33,10 @@
     scripts\bench.ps1 -Exe C:\path\to\your\title.exe
 
 .EXAMPLE
+    # Measure the same route on another victory.exe (an older/candidate build):
+    scripts\bench.ps1 -Exe C:\path\to\your\title.exe -Victory C:\builds\victory-candidate.exe
+
+.EXAMPLE
     # Run a custom TOML benchmark script with diag build and surgical recomp level 2:
     scripts\bench.ps1 -Exe C:\path\to\your\title.exe -Config C:\path\to\spots.toml -Build diag -Recomp 2
 
@@ -50,6 +54,9 @@
 #>
 param(
     [string]$Exe,
+    # Another victory.exe to run with the same settings (an older/candidate build):
+    # forwarded to play.ps1's -Victory so one route can be measured on two builds.
+    [string]$Victory,
     [string]$Config,
     [switch]$Bookmark,
     [switch]$ParseLog,
@@ -311,6 +318,7 @@ $playArgs = @{
     Log       = $true
     More      = $envOverrides
 }
+if ($Victory) { $playArgs['Victory'] = $Victory }
 if ($RayTracing) { $playArgs['RayTracing'] = $true }
 if ($Safe) { $playArgs['Safe'] = $true }
 if ($Nvidia) { $playArgs['Nvidia'] = $true }

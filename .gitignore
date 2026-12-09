@@ -17,6 +17,11 @@
 # Local developer notes (kept locally only, not tracked in the repository)
 /docs/
 
+# Benchmark artifacts (scripts\bench.ps1, ab.ps1, batch.ps1): published
+# scorecards, per-run console/log/scorecard files. They carry machine paths,
+# GPU names and play logs, so they stay local and are attached to a PR by hand.
+/runs/
+
 # Places people tend to drop data into. Keep data outside the repo instead.
 /game/
 /games/

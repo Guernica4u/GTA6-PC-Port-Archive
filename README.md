@@ -274,6 +274,114 @@ Useful `-More` overrides:
 
 ---
 
+## Release batch composition
+
+A port batch is measured as one composition, not as a pile of per-PR numbers:
+upstream's +12% median / −41% longest-spike batch was a single measured
+composition. `scripts\batch.ps1` is this tree's tool for that. It runs the
+repository's own benchmark route on a baseline and a candidate build, aggregates
+the runs, and publishes the batch's scorecard in the same vocabulary — **median
+fps, avg fps, p95, p99, longest spike** — as `runs\batch-<tag>\scorecard.json`
+plus a markdown table. The P1 batch (keep-world-pipelines, drawn residency,
+shared heaps, descriptor sweep, detiled coalescing, prewarm ranking, preload,
+copy-prefetch, warm manifest, FP16 probe/wave policy, TAA scaffold) is expected
+to land through it, and so are later port batches.
+
+It adds no new game data. It reads the per-run scorecard that
+`scripts\bench.ps1 -Report` already writes beside the play log (`generated` /
+`log` / `gpu` / `driver` / `spots[]` with `avg_fps`, `fps{}`, `frame_ms{}`, ...)
+and the log's own `BENCH_SPOT_END` lines (`avg_fps`, `p95_ms`, `p99_ms`,
+`max_ms`) with `BENCH_COMPLETE`. The 99th percentile and the exact longest spike
+exist only in the log, so the batch takes them from there.
+
+### Usage
+
+Build the two arms first (each ref in its own build, or one build with two
+switch sets), then measure them as one composition:
+
+```powershell
+# baseline = latest merged main, candidate = the port batch
+cargo build --locked --profile diag -p victory --features diagnostics
+scripts\batch.ps1 -Exe D:\Games\GTAVI\Game\game_scarlett_master.exe `
+    -Baseline D:\builds\main\target\diag\victory.exe `
+    -Candidate D:\builds\p1\target\diag\victory.exe `
+    -BaselineRef dd307da3 -CandidateRef p1-batch `
+    -Runs 4 -Tag p1-batch
+```
+
+`-Runs` measured runs per arm alternate baseline-first / candidate-first, and
+`-WarmRuns` warm-up runs per arm (default 1) run first so host pipelines are not
+part of the measurement. A run whose log still shows pipeline building is left
+out of the scorecard, with its reason in `warnings` (the same rule
+`scripts\ab.ps1` uses). `-NoisePct` (default `0.5`) marks smaller deltas as
+within noise.
+
+The same build can be measured with two switch sets instead of two binaries,
+e.g. the batch's switches off versus on:
+
+```powershell
+scripts\batch.ps1 -Exe ...\game_scarlett_master.exe `
+    -BaselineMore @{ VICTORY_KEEP_WORLD_PIPELINES = '0' } `
+    -CandidateMore @{ VICTORY_KEEP_WORLD_PIPELINES = '1' } -Runs 4 -Tag p1-switches
+```
+
+`-Baseline` / `-Candidate` default to `target\<Build>\victory.exe`, so switch
+sets alone can be measured on one build. `-Config` picks the route (default:
+saved bookmarks or `builtin:cruise`), `-CacheDir` / `-DataDir` place the game's
+cache/data dirs, and `-Gpu` picks an adapter as in `bench.ps1`. The script does
+not check anything out: build each ref first (`cargo build ...` above) and pass
+its `victory.exe`; `-BaselineRef` / `-CandidateRef` record which ref each binary
+came from in the artifact. For a one-off comparison of two builds,
+`scripts\bench.ps1 -Victory <other victory.exe>` measures a single route on the
+other binary.
+
+### Metric vocabulary and artifact
+
+Each metric is aggregated over the arm's usable runs, per route spot and for the
+composition row (which pools every spot-run of every usable run; a spot is the
+route step's name):
+
+| metric | what it is |
+|---|---|
+| `median_fps` | median of the per-run average fps |
+| `avg_fps` | mean of the per-run average fps |
+| `p95_ms` | median of the per-run 95th-percentile frame times |
+| `p99_ms` | median of the per-run 99th-percentile frame times |
+| `longest_spike_ms` | longest single frame time of any usable run (max of `max_ms`) |
+| `delta` | `(candidate - baseline) / baseline * 100`; positive fps is more fps, negative ms is shorter frames, and an absolute delta under `noise_pct` is "within noise" |
+
+The artifact is published (and git-ignored) under `runs\`:
+
+```
+runs\batch-<tag>\
+  scorecard.json   # schema revictory.batch.scorecard/1: settings, arms,
+                   # machine, composition, spots[], runs[], warnings
+  scorecard.md     # the same numbers as markdown tables
+  run<N>-<arm>.txt / -parse.txt / .scorecard.json   # per-run audit trail
+  logs\play-batch-<run>.log                         # the play logs
+```
+
+`scorecard.json` carries `composition.baseline`, `composition.candidate` and
+`composition.delta` (each metric as `{ pct, verdict }`), one `spots[]` row per
+route spot with its own baseline/candidate/delta, and the raw `runs[]` rows it
+was aggregated from; the GPU and driver are read from the run scorecards. The
+full schema is documented in the `scripts\batch.ps1` header. To recompute the
+tables from an earlier publication without the title,
+`scripts\batch.ps1 -ParseOnly -Tag <tag>` re-reads that `scorecard.json`.
+
+### No game here
+
+CI and this tree cannot run the title, so the script carries its own checks
+instead of a benchmark run: `-SelfTest` validates the log/scorecard parsing and
+the median/p95/p99/longest-spike aggregation against synthetic scorecards and
+logs (including the upstream batch shape: +12% median, −41% longest spike), and
+`-DryRun` prints every `bench.ps1` command a run would execute without launching
+anything. A real composition still needs the game, two built `victory.exe`
+binaries and a GPU; then its headline is the published scorecard's
+`composition.delta` — for the P1 batch, its median fps and longest spike.
+
+---
+
 ## Native `mods\` loader
 
 The loader is **off unless a session opts in with `VICTORY_MODS=1`**. Then ReVIctory
