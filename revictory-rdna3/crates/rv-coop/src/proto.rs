@@ -5,8 +5,9 @@
 //! forwards a member's [`Payload`] to the others in its room as
 //! [`ToMember::Relayed`].
 
-/// Start of every datagram: "RVC" and the protocol version.
-pub const MAGIC: [u8; 4] = *b"RVC1";
+/// Start of every datagram: "RVC" and the protocol version. Version 2 added
+/// the address check ([`ToMember::Challenge`]); version 1 peers are ignored.
+pub const MAGIC: [u8; 4] = *b"RVC2";
 /// The largest datagram either side sends or accepts.
 pub const MAX_DATAGRAM: usize = 1200;
 /// The longest player or lobby name, in bytes.
@@ -33,6 +34,12 @@ pub const CREATE_LEN: usize = 128;
 pub const JOIN_LEN: usize = 512;
 /// See [`CREATE_LEN`]: a full list of 24 rooms fits.
 pub const LIST_LEN: usize = 900;
+/// The LAN question is padded to this, longer than any [`LanHost`] answer.
+pub const DISCOVER_LEN: usize = 64;
+
+/// Proof that a [`ToHub::Create`] or [`ToHub::Join`] really comes from its
+/// source address: the hub's [`ToMember::Challenge`], sent back. Zeros: none.
+pub type Cookie = [u8; 8];
 
 /// One player's place in the world, as the game reads it.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -52,7 +59,10 @@ pub struct Pose {
 pub enum Payload {
     Pose(Pose),
     /// A chat line, sent a few times: `seq` lets the others show it once.
-    Chat { seq: u16, text: String },
+    Chat {
+        seq: u16,
+        text: String,
+    },
 }
 
 /// A room as the relay lists it.
@@ -77,33 +87,70 @@ pub struct Member {
 pub enum ToHub {
     /// Make a room and join it as its host. `build` is the first 8 bytes of
     /// the game executable's BLAKE3: only the same build may join.
-    Create { name: String, lobby: String, public: bool, max: u8, build: [u8; 8] },
-    /// Join the room with `code` (empty: a host's only room).
-    Join { code: String, name: String, build: [u8; 8] },
+    ///
+    /// The hub acts on it only with a `cookie` it gave this address
+    /// ([`ToMember::Challenge`]), so a forged source address gets nothing
+    /// but that small challenge.
+    Create {
+        name: String,
+        lobby: String,
+        public: bool,
+        max: u8,
+        build: [u8; 8],
+        cookie: Cookie,
+    },
+    /// Join the room with `code` (empty: a host's only room). Needs a
+    /// `cookie` as [`ToHub::Create`] does.
+    Join {
+        code: String,
+        name: String,
+        build: [u8; 8],
+        cookie: Cookie,
+    },
     /// Ask for the public rooms.
     List,
     /// For the others in the room.
     Data(Payload),
     /// Keep-alive and round-trip time: `t` comes back in [`ToMember::Pong`].
-    Ping { t: u32 },
+    Ping {
+        t: u32,
+    },
     Leave,
     /// Host only: remove a member.
-    Kick { id: u8 },
+    Kick {
+        id: u8,
+    },
 }
 
 /// Hub to member.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ToMember {
     /// You are in room `code` as `you`.
-    Welcome { code: String, you: u8, lobby: String, public: bool, max: u8 },
+    Welcome {
+        code: String,
+        you: u8,
+        lobby: String,
+        public: bool,
+        max: u8,
+    },
     /// Who is in the room now (sent on every change).
     Members(Vec<Member>),
     Refused(String),
     Lobbies(Vec<Lobby>),
-    Relayed { from: u8, payload: Payload },
-    Pong { t: u32 },
+    Relayed {
+        from: u8,
+        payload: Payload,
+    },
+    Pong {
+        t: u32,
+    },
     /// The room is gone or you were removed.
     Closed(String),
+    /// Send the Create or Join again with this cookie: it proves the request
+    /// came from the address it says.
+    Challenge {
+        cookie: Cookie,
+    },
 }
 
 /// A LAN discovery answer: a host's hub on the local network.
@@ -115,8 +162,18 @@ pub struct LanHost {
     pub port: u16,
 }
 
-/// The discovery question, broadcast to [`DISCOVERY_PORT`].
-pub const DISCOVER: [u8; 8] = *b"RVC1?LAN";
+/// The discovery question, broadcast to [`DISCOVERY_PORT`]: "RVC2?LAN" and
+/// zeros to [`DISCOVER_LEN`], so the answer is never bigger than it.
+pub const DISCOVER: [u8; DISCOVER_LEN] = {
+    let mut q = [0u8; DISCOVER_LEN];
+    let head = *b"RVC2?LAN";
+    let mut i = 0;
+    while i < head.len() {
+        q[i] = head[i];
+        i += 1;
+    }
+    q
+};
 
 struct W(Vec<u8>);
 impl W {
@@ -263,22 +320,54 @@ fn get_payload(r: &mut R) -> Option<Payload> {
                 t_ms: r.u32()?,
             })
         }
-        PAYLOAD_CHAT => Payload::Chat { seq: r.u16()?, text: r.str(MAX_CHAT)? },
+        PAYLOAD_CHAT => Payload::Chat {
+            seq: r.u16()?,
+            text: r.str(MAX_CHAT)?,
+        },
         _ => return None,
     })
 }
 
 impl ToHub {
+    /// A Create or Join with `cookie` (see [`ToMember::Challenge`]); other
+    /// messages unchanged.
+    pub fn with_cookie(mut self, cookie: Cookie) -> Self {
+        if let ToHub::Create { cookie: c, .. } | ToHub::Join { cookie: c, .. } = &mut self {
+            *c = cookie;
+        }
+        self
+    }
+
     pub fn encode(&self) -> Vec<u8> {
         match self {
-            ToHub::Create { name, lobby, public, max, build } => {
+            ToHub::Create {
+                name,
+                lobby,
+                public,
+                max,
+                build,
+                cookie,
+            } => {
                 let mut w = W::new(1);
-                w.str(name, MAX_NAME).str(lobby, MAX_NAME).u8(*public as u8).u8(*max).bytes(build);
+                w.str(name, MAX_NAME)
+                    .str(lobby, MAX_NAME)
+                    .u8(*public as u8)
+                    .u8(*max)
+                    .bytes(build)
+                    .bytes(cookie);
                 w.padded(CREATE_LEN)
             }
-            ToHub::Join { code, name, build } => {
+            ToHub::Join {
+                code,
+                name,
+                build,
+                cookie,
+            } => {
                 let mut w = W::new(2);
-                w.str(code, 8).str(name, MAX_NAME).bytes(build);
+                w.str(code, 8)
+                    .str(name, MAX_NAME)
+                    .bytes(build)
+                    .bytes(cookie);
                 w.padded(JOIN_LEN)
             }
             ToHub::List => W::new(3).padded(LIST_LEN),
@@ -310,8 +399,14 @@ impl ToHub {
                 public: r.bool()?,
                 max: r.u8()?.clamp(2, MAX_PLAYERS),
                 build: r.take(8)?.try_into().ok()?,
+                cookie: r.take(8)?.try_into().ok()?,
             },
-            2 => ToHub::Join { code: r.str(8)?, name: r.str(MAX_NAME)?, build: r.take(8)?.try_into().ok()? },
+            2 => ToHub::Join {
+                code: r.str(8)?,
+                name: r.str(MAX_NAME)?,
+                build: r.take(8)?.try_into().ok()?,
+                cookie: r.take(8)?.try_into().ok()?,
+            },
             3 => ToHub::List,
             4 => ToHub::Data(get_payload(&mut r)?),
             5 => ToHub::Ping { t: r.u32()? },
@@ -339,9 +434,19 @@ impl ToHub {
 impl ToMember {
     pub fn encode(&self) -> Vec<u8> {
         match self {
-            ToMember::Welcome { code, you, lobby, public, max } => {
+            ToMember::Welcome {
+                code,
+                you,
+                lobby,
+                public,
+                max,
+            } => {
                 let mut w = W::new(101);
-                w.str(code, 8).u8(*you).str(lobby, MAX_NAME).u8(*public as u8).u8(*max);
+                w.str(code, 8)
+                    .u8(*you)
+                    .str(lobby, MAX_NAME)
+                    .u8(*public as u8)
+                    .u8(*max);
                 w.done()
             }
             ToMember::Members(list) => {
@@ -363,7 +468,10 @@ impl ToMember {
                 let list = &list[..list.len().min(24)];
                 w.u8(list.len() as u8);
                 for l in list {
-                    w.str(&l.code, 8).str(&l.name, MAX_NAME).u8(l.players).u8(l.max);
+                    w.str(&l.code, 8)
+                        .str(&l.name, MAX_NAME)
+                        .u8(l.players)
+                        .u8(l.max);
                 }
                 w.done()
             }
@@ -383,6 +491,11 @@ impl ToMember {
                 w.str(why, 120);
                 w.done()
             }
+            ToMember::Challenge { cookie } => {
+                let mut w = W::new(108);
+                w.bytes(cookie);
+                w.done()
+            }
         }
     }
 
@@ -400,7 +513,11 @@ impl ToMember {
                 let n = r.u8()?.min(MAX_PLAYERS);
                 let mut list = Vec::with_capacity(n as usize);
                 for _ in 0..n {
-                    list.push(Member { id: r.u8()?, name: r.str(MAX_NAME)?, host: r.bool()? });
+                    list.push(Member {
+                        id: r.u8()?,
+                        name: r.str(MAX_NAME)?,
+                        host: r.bool()?,
+                    });
                 }
                 ToMember::Members(list)
             }
@@ -409,13 +526,24 @@ impl ToMember {
                 let n = r.u8()?;
                 let mut list = Vec::with_capacity(n as usize);
                 for _ in 0..n {
-                    list.push(Lobby { code: r.str(8)?, name: r.str(MAX_NAME)?, players: r.u8()?, max: r.u8()? });
+                    list.push(Lobby {
+                        code: r.str(8)?,
+                        name: r.str(MAX_NAME)?,
+                        players: r.u8()?,
+                        max: r.u8()?,
+                    });
                 }
                 ToMember::Lobbies(list)
             }
-            105 => ToMember::Relayed { from: r.u8()?, payload: get_payload(&mut r)? },
+            105 => ToMember::Relayed {
+                from: r.u8()?,
+                payload: get_payload(&mut r)?,
+            },
             106 => ToMember::Pong { t: r.u32()? },
             107 => ToMember::Closed(r.str(120)?),
+            108 => ToMember::Challenge {
+                cookie: r.take(8)?.try_into().ok()?,
+            },
             _ => return None,
         };
         r.end()?;
@@ -426,7 +554,10 @@ impl ToMember {
 impl LanHost {
     pub fn encode(&self) -> Vec<u8> {
         let mut w = W::new(201);
-        w.str(&self.lobby, MAX_NAME).u8(self.players).u8(self.max).u16(self.port);
+        w.str(&self.lobby, MAX_NAME)
+            .u8(self.players)
+            .u8(self.max)
+            .u16(self.port);
         w.done()
     }
 
@@ -435,7 +566,12 @@ impl LanHost {
         if kind != 201 {
             return None;
         }
-        let h = LanHost { lobby: r.str(MAX_NAME)?, players: r.u8()?, max: r.u8()?, port: r.u16()? };
+        let h = LanHost {
+            lobby: r.str(MAX_NAME)?,
+            players: r.u8()?,
+            max: r.u8()?,
+            port: r.u16()?,
+        };
         r.end()?;
         Some(h)
     }
@@ -443,12 +579,20 @@ impl LanHost {
 
 /// A room code as people type it: `K7M-9P2` or `k7m9p2` both give `K7M9P2`.
 pub fn normalise_code(s: &str) -> String {
-    s.chars().filter(|c| c.is_ascii_alphanumeric()).map(|c| c.to_ascii_uppercase()).take(6).collect()
+    s.chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_uppercase())
+        .take(6)
+        .collect()
 }
 
 /// A room code as shown: `K7M9P2` gives `K7M-9P2`.
 pub fn show_code(code: &str) -> String {
-    if code.len() == 6 { format!("{}-{}", &code[..3], &code[3..]) } else { code.to_owned() }
+    if code.len() == 6 {
+        format!("{}-{}", &code[..3], &code[3..])
+    } else {
+        code.to_owned()
+    }
 }
 
 #[cfg(test)]
@@ -456,17 +600,37 @@ mod tests {
     use super::*;
 
     fn pose() -> Pose {
-        Pose { pos: [1.0, -2.5, 30.25], fwd: [0.0, 1.0, 0.0], vehicle: 0xdead_beef, t_ms: 1234 }
+        Pose {
+            pos: [1.0, -2.5, 30.25],
+            fwd: [0.0, 1.0, 0.0],
+            vehicle: 0xdead_beef,
+            t_ms: 1234,
+        }
     }
 
     #[test]
     fn every_message_round_trips() {
         let hub = [
-            ToHub::Create { name: "Ana".into(), lobby: "Cruise".into(), public: true, max: 8, build: [1; 8] },
-            ToHub::Join { code: "K7M9P2".into(), name: "Bo".into(), build: [2; 8] },
+            ToHub::Create {
+                name: "Ana".into(),
+                lobby: "Cruise".into(),
+                public: true,
+                max: 8,
+                build: [1; 8],
+                cookie: [3; 8],
+            },
+            ToHub::Join {
+                code: "K7M9P2".into(),
+                name: "Bo".into(),
+                build: [2; 8],
+                cookie: [0; 8],
+            },
             ToHub::List,
             ToHub::Data(Payload::Pose(pose())),
-            ToHub::Data(Payload::Chat { seq: 3, text: "hi 你好".into() }),
+            ToHub::Data(Payload::Chat {
+                seq: 3,
+                text: "hi 你好".into(),
+            }),
             ToHub::Ping { t: 7 },
             ToHub::Leave,
             ToHub::Kick { id: 3 },
@@ -475,18 +639,42 @@ mod tests {
             assert_eq!(ToHub::decode(&m.encode()), Some(m.clone()), "{m:?}");
         }
         let member = [
-            ToMember::Welcome { code: "K7M9P2".into(), you: 2, lobby: "Cruise".into(), public: false, max: 4 },
-            ToMember::Members(vec![Member { id: 0, name: "Ana".into(), host: true }]),
+            ToMember::Welcome {
+                code: "K7M9P2".into(),
+                you: 2,
+                lobby: "Cruise".into(),
+                public: false,
+                max: 4,
+            },
+            ToMember::Members(vec![Member {
+                id: 0,
+                name: "Ana".into(),
+                host: true,
+            }]),
             ToMember::Refused("full".into()),
-            ToMember::Lobbies(vec![Lobby { code: "ABCDEF".into(), name: "x".into(), players: 1, max: 8 }]),
-            ToMember::Relayed { from: 1, payload: Payload::Pose(pose()) },
+            ToMember::Lobbies(vec![Lobby {
+                code: "ABCDEF".into(),
+                name: "x".into(),
+                players: 1,
+                max: 8,
+            }]),
+            ToMember::Relayed {
+                from: 1,
+                payload: Payload::Pose(pose()),
+            },
             ToMember::Pong { t: 9 },
             ToMember::Closed("bye".into()),
+            ToMember::Challenge { cookie: [9; 8] },
         ];
         for m in member {
             assert_eq!(ToMember::decode(&m.encode()), Some(m.clone()), "{m:?}");
         }
-        let lan = LanHost { lobby: "LAN".into(), players: 2, max: 8, port: HOST_PORT };
+        let lan = LanHost {
+            lobby: "LAN".into(),
+            players: 2,
+            max: 8,
+            port: HOST_PORT,
+        };
         assert_eq!(LanHost::decode(&lan.encode()), Some(lan));
     }
 
@@ -500,7 +688,10 @@ mod tests {
         let mut magic = good.clone();
         magic[3] = b'9';
         assert!(ToHub::decode(&magic).is_none(), "other version");
-        assert!(ToHub::decode(&vec![0; MAX_DATAGRAM + 1]).is_none(), "too big");
+        assert!(
+            ToHub::decode(&vec![0; MAX_DATAGRAM + 1]).is_none(),
+            "too big"
+        );
         let mut nan = ToHub::Data(Payload::Pose(pose())).encode();
         nan[6..10].copy_from_slice(&f32::NAN.to_bits().to_le_bytes());
         assert!(ToHub::decode(&nan).is_none(), "non-finite position");
@@ -513,32 +704,87 @@ mod tests {
         let list = ToHub::List.encode();
         assert_eq!(list.len(), LIST_LEN);
         assert!(ToHub::decode(&list[..5]).is_none(), "an unpadded list");
-        assert!(ToHub::decode(&list[..LIST_LEN - 1]).is_none(), "a short list");
+        assert!(
+            ToHub::decode(&list[..LIST_LEN - 1]).is_none(),
+            "a short list"
+        );
         let mut dirty = list.clone();
         dirty[LIST_LEN - 1] = 1;
         assert!(ToHub::decode(&dirty).is_none(), "padding that is not zeros");
-        let join = ToHub::Join { code: "K7M9P2".into(), name: "Bo".into(), build: [2; 8] }.encode();
+        let join = ToHub::Join {
+            code: "K7M9P2".into(),
+            name: "Bo".into(),
+            build: [2; 8],
+            cookie: [0; 8],
+        }
+        .encode();
         assert_eq!(join.len(), JOIN_LEN);
-        assert!(ToHub::decode(&join[..JOIN_LEN - 1]).is_none(), "a short join");
-        let create = ToHub::Create { name: "A".into(), lobby: "B".into(), public: true, max: 4, build: [1; 8] }.encode();
+        assert!(
+            ToHub::decode(&join[..JOIN_LEN - 1]).is_none(),
+            "a short join"
+        );
+        let create = ToHub::Create {
+            name: "A".into(),
+            lobby: "B".into(),
+            public: true,
+            max: 4,
+            build: [1; 8],
+            cookie: [0; 8],
+        }
+        .encode();
         assert_eq!(create.len(), CREATE_LEN);
-        assert!(ToHub::decode(&create[..CREATE_LEN - 1]).is_none(), "a short create");
+        assert!(
+            ToHub::decode(&create[..CREATE_LEN - 1]).is_none(),
+            "a short create"
+        );
         // The longest answers fit inside the padding.
         let full = ToMember::Lobbies(
-            (0..30).map(|_| Lobby { code: "ABCDEF".into(), name: "n".repeat(MAX_NAME), players: 16, max: 16 }).collect(),
+            (0..30)
+                .map(|_| Lobby {
+                    code: "ABCDEF".into(),
+                    name: "n".repeat(MAX_NAME),
+                    players: 16,
+                    max: 16,
+                })
+                .collect(),
         );
         assert!(full.encode().len() <= LIST_LEN);
         assert!(ToMember::Refused("x".repeat(200)).encode().len() <= CREATE_LEN);
+        assert!(ToMember::Challenge { cookie: [1; 8] }.encode().len() <= CREATE_LEN.min(JOIN_LEN));
+    }
+
+    /// The LAN answer, at its longest, is no bigger than the question.
+    #[test]
+    fn the_lan_answer_is_no_bigger_than_the_question() {
+        assert_eq!(&DISCOVER[..4], &MAGIC);
+        let longest = LanHost {
+            lobby: "n".repeat(MAX_NAME),
+            players: 16,
+            max: 16,
+            port: HOST_PORT,
+        };
+        assert!(longest.encode().len() <= DISCOVER.len());
     }
 
     #[test]
     fn text_is_clipped_and_cleaned() {
         let long = "é".repeat(200);
         let m = ToHub::Data(Payload::Chat { seq: 0, text: long });
-        let Some(ToHub::Data(Payload::Chat { text: s, .. })) = ToHub::decode(&m.encode()) else { panic!() };
+        let Some(ToHub::Data(Payload::Chat { text: s, .. })) = ToHub::decode(&m.encode()) else {
+            panic!()
+        };
         assert!(s.len() <= MAX_CHAT && s.chars().all(|c| c == 'é'));
-        let m = ToHub::Data(Payload::Chat { seq: 1, text: "a\u{1b}[31mb\n".into() });
-        assert_eq!(ToHub::decode(&m.encode()), Some(ToHub::Data(Payload::Chat { seq: 1, text: "a[31mb".into() })));
+        let m = ToHub::Data(Payload::Chat {
+            seq: 1,
+            text: "a\u{1b}[31mb\n".into(),
+        });
+        assert_eq!(
+            ToHub::decode(&m.encode()),
+            Some(ToHub::Data(Payload::Chat {
+                seq: 1,
+                text: "a[31mb".into()
+            }))
+        );
     }
 
     #[test]

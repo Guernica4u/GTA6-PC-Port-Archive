@@ -194,6 +194,9 @@ function renderBuilds() {
   const open = state.builds.filter((b) => b.status === 'testing');
   const needs = open.filter(isShort).sort(promising);
   const popular = open.filter((b) => !isShort(b)).sort(promising);
+  // Retired by staff (owner, 2026-12-09): far behind and no longer tested. Shown greyed out, with their stats,
+  // and closed to reports; their reports still count in testers' points and the site's totals.
+  const retired = state.builds.filter((b) => b.status === 'retired').sort(promising);
   // Endorsement points, as the API counts them to open a build (an older cached answer has only the head count).
   const pointsOf = (b) => b.endorse_points ?? b.endorsements ?? 0;
   const waiting = state.builds.filter((b) => b.status === 'nominated')
@@ -286,15 +289,17 @@ function renderBuilds() {
     // reports to go, a known issue) and the report button. A click anywhere else on the card opens the rest.
     const toGo = short && next ? modeToGo(entry, next) : 0;
     const done = tested.has(b.id);
+    const gone = b.status === 'retired';
     const note = labNotice(b.id);
     const sum = [
       done ? `<span class="chip done-chip" title="You've reported on this build">${ICON.check}Tested</span>` : '',
       g.fps != null ? `<span class="chip" title="${esc(`${g.fps} fps on ${ref}`)}">${ICON.gauge}<b>${g.fps}</b>&nbsp;fps</span>` : '',
       `<span class="chip" title="${esc(`${r?.testers ?? b.testers ?? 0} testers`)}">${ICON.users}${r?.testers ?? b.testers ?? 0}</span>`,
-      toGo ? `<span class="chip need-chip" title="${esc(`${toGo} more ${toGo === 1 ? 'report' : 'reports'} with RT ${next} and it goes on the site's bar`)}">${toGo} to go</span>` : '',
+      gone ? '<span class="chip retired-chip" title="Retired: far behind the others and no longer open for reports. Its reports still count.">Retired</span>' : '',
+      toGo && !gone ? `<span class="chip need-chip" title="${esc(`${toGo} more ${toGo === 1 ? 'report' : 'reports'} with RT ${next} and it goes on the site's bar`)}">${toGo} to go</span>` : '',
       note ? `<span class="chip warn" title="${esc(note.text)}">${ICON.crash}Issue</span>` : '',
     ].join('');
-    return `<article class="card bcard${short ? ' need' : ''}${done ? ' is-tested' : ''}" data-card="${esc(b.id)}">
+    return `<article class="card bcard${short && !gone ? ' need' : ''}${done ? ' is-tested' : ''}${gone ? ' is-retired' : ''}" data-card="${esc(b.id)}">
       <div class="b-top">
         <div class="b-id">
           <h3>${esc(b.name)}${b.repo ? ((l) => ` <a class="b-repo" href="${esc(l.url)}" target="_blank" rel="noopener nofollow" title="${esc(l.label)}" aria-label="${esc(b.name)} on ${esc(l.name)}">${l.icon}</a>`)(repoLink(b.repo)) : ''}</h3>
@@ -305,13 +310,13 @@ function renderBuilds() {
       </div>
       <div class="b-sum">
         <div class="chips">${sum}</div>
-        <a class="btn primary" href="#report/${esc(b.id)}">Report <span class="earn${short ? ' hot' : ''}" title="${esc(ptsTip)}">+${shown}</span></a>
+        ${gone ? '' : `<a class="btn primary" href="#report/${esc(b.id)}">Report <span class="earn${short ? ' hot' : ''}" title="${esc(ptsTip)}">+${shown}</span></a>`}
         <button class="btn icon b-toggle" type="button" aria-expanded="false" aria-controls="more-${esc(b.id)}" title="More about ${esc(b.name)}" aria-label="More about ${esc(b.name)}">${ICON.chevron}</button>
       </div>
       <div class="b-more" id="more-${esc(b.id)}" hidden>
         ${b.source ? `<p class="b-source">${ICON.file}<span>${esc(b.source)}</span></p>` : ''}
         ${note ? `<p class="lab-notice" role="note">${esc(note.text)}</p>` : ''}
-        ${needMeter}
+        ${gone ? '' : needMeter}
         ${r?.lab?.playable ? `<div class="tracks">${LAB_TRACKS.map(track).join('')}</div>` : ''}
         <div class="b-foot">
           <div class="chips">${chips}</div>
@@ -354,6 +359,7 @@ function renderBuilds() {
     { key: 'needs', label: 'Needs testers', list: needs, tip: `Not on the site's bar yet: under ${LAB_MIN_TESTERS} testers in both RT modes, or a part of the score still unmeasured. Reports here earn the most points.`, empty: 'Every open build has its testers.' },
     { key: 'popular', label: 'Popular', list: popular, tip: `On the site's bar: ${LAB_MIN_TESTERS}+ testers and every part of the score measured.`, empty: 'No build is on the bar yet.' },
     { key: 'nominated', label: 'Nominated', list: waiting, tip: 'Waiting for endorsements from Trusted Testers before they open for testing.', empty: 'No nominations waiting.' },
+    { key: 'retired', label: 'Retired', list: retired, tip: 'Far behind the others and no longer open for reports. Their reports still count in points and totals.', empty: 'No retired builds.' },
   ];
   let tab = (() => { try { return localStorage.getItem('lab-builds-tab'); } catch { return null; } })();
   if (!tabs.some((t) => t.key === tab)) tab = 'needs';

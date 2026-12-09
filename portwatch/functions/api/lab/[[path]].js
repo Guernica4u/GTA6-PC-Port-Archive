@@ -379,7 +379,7 @@ async function builds(req, env) {
       (SELECT COUNT(*) FROM endorsements e WHERE e.build_id = b.id) AS endorsements,
       (SELECT COALESCE(SUM(CASE WHEN u.level >= 3 THEN 2 ELSE 1 END), 0) FROM endorsements e JOIN users u ON u.id = e.user_id WHERE e.build_id = b.id AND u.untrusted = 0) AS endorse_points,
       (SELECT COUNT(DISTINCT r.user_id) FROM reports r WHERE r.build_id = b.id) AS testers
-    FROM builds b WHERE b.status IN ('nominated', 'testing', 'held') ORDER BY b.status = 'testing' DESC, b.created_at DESC LIMIT 200`).all();
+    FROM builds b WHERE b.status IN ('nominated', 'testing', 'held', 'retired') ORDER BY b.status = 'testing' DESC, b.created_at DESC LIMIT 200`).all();
   return json({ builds: rows.results || [], endorsementsNeeded: ENDORSEMENTS_NEEDED }, 200, { 'Cache-Control': 'public, max-age=60' });
 }
 
@@ -845,9 +845,8 @@ async function modEndorse(req, env, user, ctx, take) {
   return json({ ok: true, points: pts, needed: ENDORSEMENTS_NEEDED, status });
 }
 
-// Likes: any Tester (a saved PC), on listed mods. { mod, like: true | false }.
+// Likes: any signed-in Fluxer user (no saved PC required), on listed mods. { mod, like: true | false }.
 async function modLike(req, env, user) {
-  if (user.level < 1) return fail(403, 'Save your PC in the Lab first: likes come from testers.');
   const b = await req.json().catch(() => ({}));
   await ensureMods(env);
   const mod = await env.LAB_DB.prepare("SELECT id FROM mods WHERE id = ? AND status = 'listed'").bind(String(b.mod || '')).first();

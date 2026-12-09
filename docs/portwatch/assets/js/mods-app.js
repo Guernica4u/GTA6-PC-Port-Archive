@@ -15,10 +15,20 @@ const GH = '<svg class="ic gh" viewBox="0 0 16 16" aria-hidden="true"><path fill
 const FLAG = '<path d="M4 15s1-1 4-1 5 2 8 2 4-1 4-1V3s-1 1-4 1-5-2-8-2-4 1-4 1z"/><path d="M4 22v-7"/>';
 const SPEECH = '<path d="M21 12a8 8 0 0 1-11.6 7.1L4 20.5l1.4-4.6A8 8 0 1 1 21 12z"/>';
 const TAG = '<path d="M20.6 13.4 13.4 20.6a2 2 0 0 1-2.8 0L3 13V3h10l7.6 7.6a2 2 0 0 1 0 2.8z"/><circle cx="7.5" cy="7.5" r="1.5"/>';
+const CLOCK = '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>';
+const CHEV = '<path d="m6 9 6 6 6-6"/>';
+const CODE = '<path d="m8 8-4 4 4 4M16 8l4 4-4 4"/>';
+const SCALE = '<path d="M12 3v18M5 7h14M5 7l-2 7h4l-2-7Zm14 0-2 7h4l-2-7Z"/>';
+const SPARK = '<path d="m12 3 1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9z"/>';
+const PORT_IC = '<rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/>';
 const VERDICT_MARK = { works: MOD_ICON.check, broken: MOD_ICON.cross, mixed: MOD_ICON.half };
 const VERDICT_WORD = { works: 'Works', broken: 'Broken', mixed: 'Mixed' };
 
-const state = { file: null, live: null, me: null, builds: [], rank: {}, q: '', cat: '', sort: 'trending', on: '', liveOk: false };
+const state = {
+  file: null, live: null, me: null, builds: [], rank: {},
+  q: '', cat: '', sort: 'trending', on: '', lang: '', licence: '', feat: '',
+  perPage: 20, page: 1, view: 'grid', liveOk: false,
+};
 
 function ago(iso) {
   const ms = Date.parse(iso);
@@ -90,7 +100,16 @@ function devAvatar(d, cls = '') {
   const initial = (String(d.name || '?').trim()[0] || '?').toUpperCase();
   return `<span class="dev-av ${cls}" style="--av:${hex(d.color)}" aria-hidden="true">${esc(initial)}${d.avatar ? `<img class="dev-img" src="${esc(d.avatar)}" alt="" loading="lazy" referrerpolicy="no-referrer">` : ''}</span>`;
 }
-document.addEventListener('error', (ev) => { if (ev.target?.classList?.contains('dev-img')) ev.target.remove(); }, true);
+document.addEventListener('error', (ev) => {
+  if (ev.target?.classList?.contains('dev-img')) ev.target.remove();
+  if (ev.target?.classList?.contains('mod-banner-img')) {
+    ev.target.closest('.mod-banner')?.classList.remove('has-img');
+    ev.target.closest('.cat-pick')?.classList.remove('has-img');
+    ev.target.closest('.cat-pick-bg')?.remove();
+    ev.target.closest('.md-banner')?.remove();
+    ev.target.remove();
+  }
+}, true);
 // On a closed card: the developers' bubbles, with a speech mark when one has written something.
 function devStack(m) {
   const devs = m.devs || [];
@@ -100,26 +119,74 @@ function devStack(m) {
   return `<span class="dev-stack${said.length ? ' has-note' : ''}" title="${esc(title)}">${devs.slice(0, 3).map((d) => devAvatar(d, 'sm')).join('')}${said.length ? `<i class="dev-note">${svg(SPEECH)}</i>` : ''}</span>`;
 }
 
+function cardPills(m) {
+  const g = m.gh || {};
+  const verdicts = modVerdicts(m, state.rank);
+  const shownVerdicts = verdicts.slice(0, 2);
+  const extraTags = [
+    ...modCats(m).slice(1).map((k) => modCategory(k).label),
+    g.language,
+    g.licence && g.licence !== 'No licence' ? g.licence : null,
+    ...(g.topics || []).slice(0, 2),
+  ].filter(Boolean);
+  const uniqueTags = [...new Set(extraTags)];
+  const maxTags = Math.max(1, 3 - shownVerdicts.length);
+  const shownTags = uniqueTags.slice(0, maxTags);
+  const overflow = (verdicts.length - shownVerdicts.length) + (uniqueTags.length - shownTags.length);
+  if (!shownVerdicts.length && !shownTags.length) return '<div class="mod-pills-row"><span class="works-none">No port answers yet</span></div>';
+  return `<div class="mod-pills-row">${shownVerdicts.map((w) => `<span class="works-chip v-${w.v.kind}${w.v.early ? ' is-early' : ''}" title="${esc(`${VERDICT_WORD[w.v.kind]} on ${w.name}: worked for ${w.yes} of ${w.n} tester${w.n === 1 ? '' : 's'}${w.dev ? " (one is the developer's own word)" : ''}${w.v.early ? ' (too few answers for a verdict yet)' : ''}`)}">${svg(VERDICT_MARK[w.v.kind])}<span>${esc(w.name)}</span><em>${w.yes}/${w.n}</em></span>`).join('')}${shownTags.map((t) => `<span class="mod-tag-pill">${esc(t)}</span>`).join('')}${overflow > 0 ? `<span class="works-more" title="${esc(`${overflow} more tags & ports`)}">+${overflow}</span>` : ''}</div>`;
+}
+
 function card(m) {
   const c = modCategory(m.category);
   const liked = mine().liked.includes(m.id);
   const g = m.gh || {};
-  const chips = [g.licence, g.language].filter(Boolean).map((x) => `<span>${esc(x)}</span>`).join('');
+  const owner = String(m.repo || '').split('/')[0] || '';
+  const hasImg = Boolean(g.image);
   return `<article class="mod-card tone-${c.tone}${m.stale ? ' is-stale' : ''}" id="${esc(m.id)}" data-open="${esc(m.id)}">
-    <header class="mod-card-head">${catIcon(m.category)}<div><h3 class="mod-name"><button type="button" class="mod-open" data-open="${esc(m.id)}">${esc(m.name)}</button></h3><span class="mod-cat">${esc(modCats(m).map((k) => modCategory(k).label).join(' + '))}${chips ? ` <span class="mod-tags">${chips}</span>` : ''}</span></div>
-      ${devStack(m)}${level() >= 2 ? `<button class="icon-btn" type="button" data-flag="${esc(m.id)}" title="Flag for staff" aria-label="Flag ${esc(m.name)} for staff">${svg(FLAG)}</button>` : ''}</header>
-    <p class="mod-blurb">${esc(m.fresh ? 'Just listed. Its details from GitHub arrive within 2 hours.' : (g.lead || modBlurb(m) || 'No description on GitHub.'))}</p>
-    <div class="mod-meta">
-      <span title="${esc(`${g.stars ?? 0} stars on GitHub${m.trending ? `, +${m.trending} this week` : ''}`)}">${svg(MOD_ICON.star)}${compact(g.stars)}${m.trending ? `<b class="trend">+${compact(m.trending)}</b>` : ''}</span>
-      ${g.pushedAt ? `<span title="Last commit ${esc(new Date(g.pushedAt).toLocaleString())}">${svg(MOD_ICON.commit)}${esc(ago(g.pushedAt))}</span>` : ''}
-      ${g.release ? `<span title="Latest release${g.release.at ? `, ${esc(new Date(g.release.at).toLocaleDateString())}` : ''}">${svg(TAG)}${esc(g.release.tag)}</span>` : ''}
+    <div class="mod-banner${hasImg ? ' has-img' : ''}">
+      ${hasImg ? `<img class="mod-banner-img" src="${esc(g.image)}" alt="" loading="lazy" decoding="async" referrerpolicy="no-referrer">` : ''}
+      <span class="mod-banner-wm" aria-hidden="true">${svg(c.mark, '')}</span>
+      <div class="mod-banner-top">
+        <span class="mod-banner-cat">${svg(c.mark, '')}${esc(c.label)}</span>
+        <span class="mod-banner-badges">
+          ${m.trending ? `<span class="mod-banner-tag is-trend" title="+${m.trending} stars this week">+${compact(m.trending)}</span>` : ''}
+          ${g.release ? `<span class="mod-banner-tag" title="Latest release">${esc(g.release.tag)}</span>` : ''}
+        </span>
+      </div>
+      <div class="mod-banner-center">
+        <span class="mod-banner-title">${esc(m.name)}</span>
+        ${g.language ? `<span class="mod-banner-lang">${esc(g.language)}</span>` : ''}
+      </div>
     </div>
-    ${worksRow(m)}
-    <footer class="mod-actions">
-      <button class="like-btn${liked ? ' is-on' : ''}" type="button" data-like="${esc(m.id)}" aria-pressed="${liked}" title="${liked ? 'Take your like back' : 'Like this mod'}">${svg(MOD_ICON.heart)}<span>${m.likes || 0}</span></button>
-      <button class="btn" type="button" data-works="${esc(m.id)}">Did it work?</button>
-      <a class="btn src" href="https://github.com/${esc(m.repo)}" target="_blank" rel="noopener nofollow" title="github.com/${esc(m.repo)}">${GH}Source</a>
-    </footer>
+    <div class="mod-card-body">
+      <header class="mod-card-head">
+        ${catIcon(m.category)}
+        <div>
+          <div class="mod-title-line">
+            <h3 class="mod-name"><button type="button" class="mod-open" data-open="${esc(m.id)}">${esc(m.name)}</button></h3>
+            ${owner ? `<span class="mod-author">by <b>${esc(owner)}</b></span>` : ''}
+          </div>
+          <p class="mod-blurb">${esc(m.fresh ? 'Just listed. Its details from GitHub arrive within 2 hours.' : (g.lead || modBlurb(m) || 'No description on GitHub.'))}</p>
+        </div>
+        <div class="mod-card-head-right">
+          ${devStack(m)}
+          ${level() >= 2 ? `<button class="icon-btn" type="button" data-flag="${esc(m.id)}" title="Flag for staff" aria-label="Flag ${esc(m.name)} for staff">${svg(FLAG)}</button>` : ''}
+        </div>
+      </header>
+      ${cardPills(m)}
+      <footer class="mod-card-foot">
+        <div class="mod-foot-stats">
+          <span title="${esc(`${g.stars ?? 0} stars on GitHub${m.trending ? `, +${m.trending} this week` : ''}`)}">${svg(MOD_ICON.star)}${compact(g.stars)}</span>
+          <button class="like-btn${liked ? ' is-on' : ''}" type="button" data-like="${esc(m.id)}" aria-pressed="${liked}" title="${liked ? 'Take your like back' : 'Like this mod'}">${svg(MOD_ICON.heart)}<span>${m.likes || 0}</span></button>
+        </div>
+        <div class="mod-foot-right">
+          <button class="card-mini-btn" type="button" data-works="${esc(m.id)}" title="Say whether this mod worked on a port">Works?</button>
+          <a class="card-mini-btn" href="https://github.com/${esc(m.repo)}" target="_blank" rel="noopener nofollow" title="github.com/${esc(m.repo)}">${GH}Source</a>
+          ${g.pushedAt ? `<span class="mod-foot-time" title="Last commit ${esc(new Date(g.pushedAt).toLocaleString())}">${svg(CLOCK)}${esc(ago(g.pushedAt))}</span>` : ''}
+        </div>
+      </footer>
+    </div>
   </article>`;
 }
 
@@ -151,6 +218,7 @@ function detail(m) {
     </form>` : '';
   return `<header class="md-head">${catIcon(m.category, 'mod-ic big')}<div><h2 id="md-title">${esc(m.name)}</h2><span class="mod-cat">${esc(modCats(m).map((k) => modCategory(k).label).join(' + '))}${[g.licence, g.language].filter(Boolean).map((x) => ` <span class="mod-tags"><span>${esc(x)}</span></span>`).join('')}</span></div>
       <button class="icon-btn md-x" type="button" data-mdclose="1" aria-label="Close">${svg('<path d="M6 6l12 12M18 6 6 18"/>')}</button></header>
+    ${g.image ? `<div class="md-banner"><img class="mod-banner-img" src="${esc(g.image)}" alt="" referrerpolicy="no-referrer"></div>` : ''}
     ${about ? `<p class="md-about">${esc(m.fresh ? 'Just listed. Its details from GitHub arrive within 2 hours.' : about)}</p>` : ''}
     ${g.topics?.length ? `<div class="md-topics">${g.topics.slice(0, 8).map((t) => `<span>${esc(t)}</span>`).join('')}</div>` : ''}
     <div class="mod-meta md-facts">${facts.map(([ic, v, t]) => `<span title="${esc(t)}">${svg(ic)}${v}</span>`).join('')}</div>
@@ -217,11 +285,102 @@ function renderPick(listed) {
   if (!pick) { $('#pick').innerHTML = ''; return; }
   const c = modCategory(pick.category);
   const g = pick.gh || {};
-  $('#pick').innerHTML = `<a class="cat-pick tone-${c.tone}" href="#${esc(pick.id)}">
+  const hasImg = Boolean(g.image);
+  $('#pick').innerHTML = `<a class="cat-pick tone-${c.tone}${hasImg ? ' has-img' : ''}" href="#${esc(pick.id)}">
+    ${hasImg ? `<span class="cat-pick-bg" aria-hidden="true"><img class="mod-banner-img" src="${esc(g.image)}" alt="" loading="lazy" decoding="async" referrerpolicy="no-referrer"></span>` : ''}
     <span class="pick-badge">${svg(MOD_ICON.trend)}Pick of the day</span>
     <span class="cat-pick-body">${catIcon(pick.category, 'mod-ic big')}<span><b class="mod-name">${esc(pick.name)}</b><span class="mod-cat">${esc(c.label)}${g.licence ? ` | ${esc(g.licence)}` : ''}${g.language ? ` | ${esc(g.language)}` : ''}</span>
     <span class="mod-blurb">${esc(g.lead || modBlurb(pick))}</span></span></span>
     <span class="cat-pick-nums"><span><b>${compact(g.stars)}</b>stars</span><span><b>${pick.today ? `+${compact(pick.today)}` : '0'}</b>today</span><span><b>${pick.likes || 0}</b>likes</span></span></a>`;
+}
+
+const FEAT_FILTERS = [
+  { key: 'release', label: 'Has release', test: (m) => Boolean(m.gh?.release) },
+  { key: 'active', label: 'Active (60d)', test: (m) => !m.stale },
+  { key: 'image', label: 'Has screenshot', test: (m) => Boolean(m.gh?.image) },
+  { key: 'dev', label: 'Verified Mod Dev', test: (m) => (m.devs || []).length > 0 },
+];
+
+function collectPorts(listed) {
+  const map = new Map();
+  for (const b of state.builds) map.set(b.id, { id: b.id, name: b.name, count: 0 });
+  for (const m of listed) {
+    for (const w of m.works || []) {
+      const v = modVerdict(w.yes, w.n);
+      if (!map.has(w.build)) map.set(w.build, { id: w.build, name: w.name, count: 0 });
+      if (v?.kind === 'works') map.get(w.build).count += 1;
+    }
+  }
+  return [...map.values()]
+    .filter((p) => p.count > 0 || state.on === p.id)
+    .sort((a, b) => (state.rank[a.id] ?? Infinity) - (state.rank[b.id] ?? Infinity) || b.count - a.count || a.name.localeCompare(b.name));
+}
+
+function renderSidebar(listed) {
+  const side = $('#sidebar');
+  if (!side) return;
+  const openState = Object.fromEntries($$('.filter-box[data-box]', side).map((el) => [el.dataset.box, el.open]));
+  const isOpen = (k, def = true) => (k in openState ? openState[k] : def);
+
+  const ports = collectPorts(listed);
+  const langs = [...new Map(listed.map((m) => m.gh?.language).filter(Boolean).map((l) => [l, listed.filter((m) => m.gh?.language === l).length]))]
+    .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+  const licences = [...new Map(listed.map((m) => m.gh?.licence).filter(Boolean).map((l) => [l, listed.filter((m) => m.gh?.licence === l).length]))]
+    .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+
+  const box = (key, title, items, defOpen = true) => items.length ? `<details class="filter-box" data-box="${key}"${isOpen(key, defOpen) ? ' open' : ''}>
+    <summary><span>${title}</span>${svg(CHEV, 'filter-chev')}</summary>
+    <div class="filter-list">${items.join('')}</div>
+  </details>` : '';
+
+  const portItems = ports.map((p) => `<button type="button" class="filter-item${state.on === p.id ? ' is-on' : ''}" data-on="${esc(p.id)}" aria-pressed="${state.on === p.id}">
+    <span class="fi-ic">${svg(PORT_IC, '')}</span><span class="fi-label">${esc(p.name)}</span><span class="fi-count">${p.count}</span></button>`);
+  const featItems = FEAT_FILTERS.map((f) => {
+    const n = listed.filter(f.test).length;
+    return `<button type="button" class="filter-item${state.feat === f.key ? ' is-on' : ''}" data-feat="${esc(f.key)}" aria-pressed="${state.feat === f.key}">
+      <span class="fi-ic">${svg(SPARK, '')}</span><span class="fi-label">${esc(f.label)}</span><span class="fi-count">${n}</span></button>`;
+  });
+  const langItems = langs.map(([l, n]) => `<button type="button" class="filter-item${state.lang === l ? ' is-on' : ''}" data-lang="${esc(l)}" aria-pressed="${state.lang === l}">
+    <span class="fi-ic">${svg(CODE, '')}</span><span class="fi-label">${esc(l)}</span><span class="fi-count">${n}</span></button>`);
+  const licItems = licences.map(([l, n]) => `<button type="button" class="filter-item${state.licence === l ? ' is-on' : ''}" data-licence="${esc(l)}" aria-pressed="${state.licence === l}">
+    <span class="fi-ic">${svg(SCALE, '')}</span><span class="fi-label">${esc(l)}</span><span class="fi-count">${n}</span></button>`);
+
+  const hasAny = Boolean(state.cat || state.on || state.lang || state.licence || state.feat || state.q.trim());
+  side.innerHTML = [
+    box('ports', 'Works on port', portItems, true),
+    box('features', 'Feature', featItems, true),
+    box('lang', 'Language', langItems, true),
+    box('licence', 'Licence', licItems, false),
+    hasAny ? '<button type="button" class="btn filter-clear-side" data-clear-filters="1">Clear all filters</button>' : '',
+  ].join('');
+}
+
+function renderPagination(total, pages) {
+  const html = pages <= 1 ? '' : [
+    `<button type="button" class="page-btn" data-page="${state.page - 1}" ${state.page <= 1 ? 'disabled' : ''} aria-label="Previous page">&lsaquo;</button>`,
+    ...Array.from({ length: pages }, (_, i) => i + 1).map((p) => `<button type="button" class="page-btn${p === state.page ? ' is-on' : ''}" data-page="${p}" aria-current="${p === state.page ? 'page' : 'false'}">${p}</button>`),
+    `<button type="button" class="page-btn" data-page="${state.page + 1}" ${state.page >= pages ? 'disabled' : ''} aria-label="Next page">&rsaquo;</button>`,
+  ].join('');
+  $('#pagination').innerHTML = html;
+  $('#pagination-bottom').innerHTML = html;
+}
+
+function renderActiveFilters(listed) {
+  const bar = $('#active-filters');
+  if (!bar) return;
+  const pills = [];
+  if (state.on) {
+    const portName = collectPorts(listed).find((p) => p.id === state.on)?.name || state.on;
+    pills.push(`<button type="button" class="af-pill" data-on="${esc(state.on)}">Port: ${esc(portName)} &times;</button>`);
+  }
+  if (state.lang) pills.push(`<button type="button" class="af-pill" data-lang="${esc(state.lang)}">${esc(state.lang)} &times;</button>`);
+  if (state.licence) pills.push(`<button type="button" class="af-pill" data-licence="${esc(state.licence)}">${esc(state.licence)} &times;</button>`);
+  if (state.feat) {
+    const fLabel = FEAT_FILTERS.find((f) => f.key === state.feat)?.label || state.feat;
+    pills.push(`<button type="button" class="af-pill" data-feat="${esc(state.feat)}">${esc(fLabel)} &times;</button>`);
+  }
+  bar.hidden = !pills.length;
+  bar.innerHTML = pills.length ? `${pills.join('')}<button type="button" class="af-clear" data-clear-filters="1">Clear all</button>` : '';
 }
 
 function render() {
@@ -236,22 +395,39 @@ function render() {
   renderPick(listed);
 
   const counts = Object.fromEntries(MOD_CATEGORIES.map((c) => [c.key, listed.filter((m) => modCats(m).includes(c.key)).length]));
-  $('#cats').innerHTML = `<button type="button" class="cat-chip${state.cat ? '' : ' is-on'}" data-cat="" aria-pressed="${!state.cat}">All <b>${listed.length}</b></button>`
-    + MOD_CATEGORIES.map((c) => `<button type="button" class="cat-chip tone-${c.tone}${state.cat === c.key ? ' is-on' : ''}" data-cat="${c.key}" aria-pressed="${state.cat === c.key}" title="${esc(c.blurb)}">${catIcon(c.key, 'mod-ic sm')}${esc(c.label)} <b>${counts[c.key]}</b></button>`).join('');
+  $('#cats').innerHTML = `<button type="button" class="cat-tab${state.cat ? '' : ' is-on'}" role="tab" data-cat="" aria-selected="${!state.cat}">All Mods <b>${listed.length}</b></button>`
+    + MOD_CATEGORIES.map((c) => `<button type="button" class="cat-tab${state.cat === c.key ? ' is-on' : ''}" role="tab" data-cat="${c.key}" aria-selected="${state.cat === c.key}" title="${esc(c.blurb)}">${esc(c.label)} <b>${counts[c.key]}</b></button>`).join('');
+
+  renderSidebar(listed);
+  renderActiveFilters(listed);
 
   const q = state.q.trim().toLowerCase();
+  const featObj = FEAT_FILTERS.find((f) => f.key === state.feat);
   const list = listed
     .filter((m) => !state.cat || modCats(m).includes(state.cat))
     .filter((m) => !q || [m.name, m.repo, m.gh?.description, m.gh?.lead, ...(m.gh?.topics || [])].some((s) => String(s || '').toLowerCase().includes(q)))
     .filter((m) => !state.on || (m.works || []).some((w) => w.build === state.on && modVerdict(w.yes, w.n)?.kind === 'works'))
+    .filter((m) => !state.lang || m.gh?.language === state.lang)
+    .filter((m) => !state.licence || m.gh?.licence === state.licence)
+    .filter((m) => !featObj || featObj.test(m))
     .sort(SORTS[state.sort] || byTrending);
+
+  const pages = Math.max(1, Math.ceil(list.length / state.perPage));
+  if (state.page > pages) state.page = pages;
+  const slice = list.slice((state.page - 1) * state.perPage, state.page * state.perPage);
+  renderPagination(list.length, pages);
+
+  const grid = $('#grid');
+  grid.classList.toggle('is-list', state.view === 'list');
+  $('#view-toggle')?.classList.toggle('is-list', state.view === 'list');
+
   let empty = '';
   if (!list.length) {
     empty = !listed.length
       ? `<div class="cat-empty"><div class="mods-empty-icons" aria-hidden="true">${MOD_CATEGORIES.map((c) => catIcon(c.key)).join('')}</div><h2>The shelves are empty, for now</h2><p class="muted">Trusted Testers can nominate mods in the Lab. Five endorsement points put one here.</p><a class="btn primary" href="../lab/#nominate/mod">Nominate a mod</a></div>`
-      : `<div class="cat-empty"><h2>No mods match</h2><p class="muted">${state.on ? 'No mod has a "works" verdict on that port yet. Tried one? Say so on its card.' : 'Try another search or category.'}</p></div>`;
+      : `<div class="cat-empty"><h2>No mods match</h2><p class="muted">${state.on ? 'No mod has a "works" verdict on that port yet. Tried one? Say so on its card.' : 'Try adjusting your search or sidebar filters.'}</p><button type="button" class="btn" data-clear-filters="1">Clear filters</button></div>`;
   }
-  $('#grid').innerHTML = empty || list.map(card).join('');
+  grid.innerHTML = empty || slice.map(card).join('');
 
   // Nominations waiting for endorsements, with the Lab's bar of squares.
   $('#waiting').hidden = !waiting.length;
@@ -297,7 +473,7 @@ function gate(need) {
   if (!state.me?.signedIn) { location.href = '../api/lab/login?next=/mods/'; return false; }
   if (state.me.banned != null) { flash('You\'re banned from the PortWatch Lab.', true); return false; }
   if (level() < need) {
-    flash(need >= 2 ? 'That needs the Trusted Tester level: test 3 builds in the Lab and earn 50 points.' : 'Save your PC in the Lab first (Lab → My PC): likes and answers come from testers.', true);
+    flash(need >= 2 ? 'That needs the Trusted Tester level: test 3 builds in the Lab and earn 50 points.' : 'Save your PC in the Lab first (Lab → My PC): port answers come from testers.', true);
     return false;
   }
   return true;
@@ -305,7 +481,7 @@ function gate(need) {
 
 // Like: changes at once on the page, then on the server; put back if the server says no.
 async function toggleLike(id) {
-  if (!gate(1)) return;
+  if (!gate(0)) return;
   const m = state.live.mods.find((x) => x.id === id);
   const liked = mine().liked.includes(id);
   state.me.mods.liked = liked ? mine().liked.filter((x) => x !== id) : [...mine().liked, id];
@@ -410,11 +586,18 @@ document.addEventListener('click', (ev) => {
   else if (b.dataset.flag) openFlag(b.dataset.flag);
   else if (b.dataset.endorse) endorse(b.dataset.endorse, false);
   else if (b.dataset.unendorse) endorse(b.dataset.unendorse, true);
-  else if (b.dataset.cat !== undefined && b.classList.contains('cat-chip')) { state.cat = b.dataset.cat; saveHash(); render(); }
+  else if (b.dataset.cat !== undefined && (b.classList.contains('cat-tab') || b.classList.contains('cat-chip'))) { state.cat = b.dataset.cat; state.page = 1; saveHash(); render(); }
+  else if (b.dataset.on !== undefined) { state.on = state.on === b.dataset.on ? '' : b.dataset.on; state.page = 1; saveHash(); render(); }
+  else if (b.dataset.lang !== undefined) { state.lang = state.lang === b.dataset.lang ? '' : b.dataset.lang; state.page = 1; render(); }
+  else if (b.dataset.licence !== undefined) { state.licence = state.licence === b.dataset.licence ? '' : b.dataset.licence; state.page = 1; render(); }
+  else if (b.dataset.feat !== undefined) { state.feat = state.feat === b.dataset.feat ? '' : b.dataset.feat; state.page = 1; render(); }
+  else if (b.dataset.clearFilters) { state.cat = ''; state.on = ''; state.lang = ''; state.licence = ''; state.feat = ''; state.q = ''; state.page = 1; $('#q').value = ''; saveHash(); render(); }
+  else if (b.dataset.page) { state.page = Math.max(1, Number(b.dataset.page) || 1); render(); $('#grid')?.scrollIntoView({ behavior: 'smooth', block: 'start' }); }
 });
-$('#q').addEventListener('input', (ev) => { state.q = ev.target.value; render(); });
-$('#sort').addEventListener('change', (ev) => { state.sort = ev.target.value; render(); });
-$('#on').addEventListener('change', (ev) => { state.on = ev.target.value; saveHash(); render(); });
+$('#q').addEventListener('input', (ev) => { state.q = ev.target.value; state.page = 1; render(); });
+$('#sort').addEventListener('change', (ev) => { state.sort = ev.target.value; state.page = 1; render(); });
+$('#per-page')?.addEventListener('change', (ev) => { state.perPage = Number(ev.target.value) || 20; state.page = 1; render(); });
+$('#view-toggle')?.addEventListener('click', () => { state.view = state.view === 'grid' ? 'list' : 'grid'; render(); });
 
 // Filters live in the address (#cat=menus&on=victory), so a filtered view can be shared; the homepage's category
 // links use it too.
@@ -440,10 +623,6 @@ async function loadLive() {
     if (me?.mods && !me.mods.dev) me.mods.dev = [];
     if (builds) state.builds = (builds.builds || []).filter((b) => b.status === 'testing').map((b) => ({ id: b.id, name: b.name }));
   } catch { state.liveOk = false; }
-  const on = $('#on');
-  on.innerHTML = '<option value="">Any port</option>' + state.builds.map((b) => `<option value="${esc(b.id)}">${esc(b.name)}</option>`).join('');
-  if (state.on && !state.builds.some((b) => b.id === state.on)) state.on = '';
-  on.value = state.on;
   renderWho();
   render();
 }

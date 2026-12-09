@@ -17,8 +17,10 @@ pub mod session;
 
 pub use proto::Pose;
 pub use session::{
-    ChatLine, Config, Friend, Mode, Phase, Status, chat, clock_ms, connected, friends, kick, lan_hosts, lobbies,
-    local_pose, publish_local, request_teleport_to, take_teleport, relay_running, request_lobbies, say, scan_lan, start, start_relay, status, stop, stop_relay,
+    ChatLine, Config, Friend, Mode, Phase, Status, chat, clock_ms, connected, friends, kick,
+    lan_hosts, lobbies, local_pose, publish_local, relay_running, request_lobbies,
+    request_teleport_to, say, scan_lan, start, start_relay, status, stop, stop_relay,
+    take_teleport,
 };
 
 /// Runs a relay on `bind` (`0.0.0.0:27019`, `[::]:27019`) until the process
@@ -27,7 +29,12 @@ pub use session::{
 pub fn run_relay(bind: &str) -> std::io::Result<()> {
     let socket = std::net::UdpSocket::bind(bind)?;
     tracing::info!(target: "coop", "relay listening on {}", socket.local_addr()?);
-    hub::serve(socket, hub::Hub::relay(), None, std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)))
+    hub::serve(
+        socket,
+        hub::Hub::relay(),
+        None,
+        std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    )
 }
 
 #[cfg(test)]
@@ -56,10 +63,16 @@ mod tests {
         let relay_addr = relay.local_addr().unwrap();
         let stop_relay = Arc::new(AtomicBool::new(false));
         let s2 = stop_relay.clone();
-        let relay_thread = std::thread::spawn(move || hub::serve(relay, hub::Hub::relay(), None, s2).unwrap());
+        let relay_thread =
+            std::thread::spawn(move || hub::serve(relay, hub::Hub::relay(), None, s2).unwrap());
 
         start(Config {
-            mode: Mode::RelayHost { relay: relay_addr.to_string(), lobby: "Test".into(), public: true, max: 4 },
+            mode: Mode::RelayHost {
+                relay: relay_addr.to_string(),
+                lobby: "Test".into(),
+                public: true,
+                max: 4,
+            },
             name: "Host".into(),
             build: [5; 8],
         })
@@ -70,27 +83,87 @@ mod tests {
 
         let other = UdpSocket::bind("127.0.0.1:0").unwrap();
         other.connect(relay_addr).unwrap();
-        other.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
-        other.send(&ToHub::Join { code: proto::show_code(&code), name: "Guest".into(), build: [5; 8] }.encode()).unwrap();
+        other
+            .set_read_timeout(Some(Duration::from_millis(200)))
+            .unwrap();
+        // The relay first checks the guest gets its datagrams (a cookie).
+        let join = ToHub::Join {
+            code: proto::show_code(&code),
+            name: "Guest".into(),
+            build: [5; 8],
+            cookie: [0; 8],
+        };
+        other.send(&join.encode()).unwrap();
         let mut buf = [0u8; 1500];
         let n = other.recv(&mut buf).unwrap();
-        assert!(matches!(ToMember::decode(&buf[..n]), Some(ToMember::Welcome { .. })));
+        let Some(ToMember::Challenge { cookie }) = ToMember::decode(&buf[..n]) else {
+            panic!("a challenge first")
+        };
+        other.send(&join.with_cookie(cookie).encode()).unwrap();
+        let n = other.recv(&mut buf).unwrap();
+        assert!(matches!(
+            ToMember::decode(&buf[..n]),
+            Some(ToMember::Welcome { .. })
+        ));
 
-        let pose = Pose { pos: [10.0, 20.0, 5.0], fwd: [0.0, 1.0, 0.0], vehicle: 42, t_ms: 1 };
-        other.send(&ToHub::Data(Payload::Pose(pose)).encode()).unwrap();
-        other.send(&ToHub::Data(Payload::Chat { seq: 1, text: "hello".into() }).encode()).unwrap();
-        other.send(&ToHub::Data(Payload::Chat { seq: 1, text: "hello".into() }).encode()).unwrap();
-        wait("the guest's pose", || friends().iter().any(|f| f.name == "Guest" && f.pose.is_some_and(|p| p.vehicle == 42)));
-        wait("the chat line", || chat(10).iter().any(|c| c.from == "Guest" && c.text == "hello"));
-        assert_eq!(chat(10).iter().filter(|c| c.text == "hello").count(), 1, "a repeated line shows once");
+        let pose = Pose {
+            pos: [10.0, 20.0, 5.0],
+            fwd: [0.0, 1.0, 0.0],
+            vehicle: 42,
+            t_ms: 1,
+        };
+        other
+            .send(&ToHub::Data(Payload::Pose(pose)).encode())
+            .unwrap();
+        other
+            .send(
+                &ToHub::Data(Payload::Chat {
+                    seq: 1,
+                    text: "hello".into(),
+                })
+                .encode(),
+            )
+            .unwrap();
+        other
+            .send(
+                &ToHub::Data(Payload::Chat {
+                    seq: 1,
+                    text: "hello".into(),
+                })
+                .encode(),
+            )
+            .unwrap();
+        wait("the guest's pose", || {
+            friends()
+                .iter()
+                .any(|f| f.name == "Guest" && f.pose.is_some_and(|p| p.vehicle == 42))
+        });
+        wait("the chat line", || {
+            chat(10)
+                .iter()
+                .any(|c| c.from == "Guest" && c.text == "hello")
+        });
+        assert_eq!(
+            chat(10).iter().filter(|c| c.text == "hello").count(),
+            1,
+            "a repeated line shows once"
+        );
 
         // Our own pose reaches the guest.
-        publish_local(Pose { pos: [1.0, 2.0, 3.0], fwd: [1.0, 0.0, 0.0], vehicle: 0, t_ms: 0 });
+        publish_local(Pose {
+            pos: [1.0, 2.0, 3.0],
+            fwd: [1.0, 0.0, 0.0],
+            vehicle: 0,
+            t_ms: 0,
+        });
         let mut got_pose = false;
         let until = Instant::now() + Duration::from_secs(3);
         while !got_pose && Instant::now() < until {
             if let Ok(n) = other.recv(&mut buf)
-                && let Some(ToMember::Relayed { from: 0, payload: Payload::Pose(p) }) = ToMember::decode(&buf[..n])
+                && let Some(ToMember::Relayed {
+                    from: 0,
+                    payload: Payload::Pose(p),
+                }) = ToMember::decode(&buf[..n])
             {
                 got_pose = p.pos == [1.0, 2.0, 3.0];
             }

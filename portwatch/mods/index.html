@@ -32,6 +32,7 @@
   <section class="cat-hero">
     <div>
       <h1>Mods for the GTA VI PC builds</h1>
+      <p class="lede small muted">Open-source launchers, menus, multiplayer, hooks, graphics and fixes tested by the PortWatch Lab.</p>
     </div>
     <!-- Three numbers, drawn by mods-app.js. -->
     <div class="cat-stats" id="cat-stats"></div>
@@ -40,28 +41,55 @@
   <div id="flash" class="notice hidden" role="status"></div>
   <div id="pick"></div>
 
-  <!-- Filters: search, category, sort and "works on". Remembered in the address (#cat=…, #on=…). -->
-  <div class="cat-tools" role="search">
-    <label class="cat-search"><span class="sr-only">Search mods</span>
-      <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
-      <input id="q" type="search" placeholder="Search mods" autocomplete="off">
-    </label>
-    <label class="cat-select"><span>Sort</span>
-      <select id="sort">
-        <option value="trending">Trending</option>
-        <option value="likes">Most liked</option>
-        <option value="stars">Most stars</option>
-        <option value="updated">Recently updated</option>
-        <option value="new">Newest</option>
-      </select>
-    </label>
-    <label class="cat-select"><span>Works on</span>
-      <select id="on"><option value="">Any port</option></select>
-    </label>
-  </div>
-  <div class="cat-chips" id="cats" role="group" aria-label="Categories"></div>
+  <!-- Top category pill bar (Modrinth-style). -->
+  <nav class="cat-tabs-wrap" aria-label="Mod categories">
+    <div class="cat-tabs" id="cats" role="tablist"></div>
+  </nav>
 
-  <div id="grid" class="cat-grid" aria-live="polite"><p class="muted">Loading the catalogue…</p></div>
+  <!-- Two-column browse workspace: collapsible filter sidebar + main search/toolbar/grid. -->
+  <div class="mods-layout">
+    <aside class="mods-sidebar" id="sidebar" aria-label="Filter mods"></aside>
+
+    <main class="mods-main">
+      <div class="mods-search-bar" role="search">
+        <label class="cat-search"><span class="sr-only">Search mods</span>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+          <input id="q" type="search" placeholder="Search mods, repos, topics…" autocomplete="off">
+        </label>
+      </div>
+
+      <div class="mods-toolbar">
+        <div class="mods-toolbar-left">
+          <label class="cat-select"><span>Sort by:</span>
+            <select id="sort">
+              <option value="trending">Trending</option>
+              <option value="likes">Most liked</option>
+              <option value="stars">Most stars</option>
+              <option value="updated">Recently updated</option>
+              <option value="new">Newest</option>
+            </select>
+          </label>
+          <label class="cat-select"><span>View:</span>
+            <select id="per-page">
+              <option value="12">12</option>
+              <option value="20" selected>20</option>
+              <option value="100">All</option>
+            </select>
+          </label>
+          <button type="button" class="view-toggle" id="view-toggle" title="Switch between gallery and list view" aria-label="Switch between gallery and list view">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>
+          </button>
+        </div>
+        <nav class="mods-pagination" id="pagination" aria-label="Pages"></nav>
+      </div>
+
+      <div class="mods-active-filters" id="active-filters" hidden></div>
+
+      <div id="grid" class="cat-grid" aria-live="polite"><p class="muted">Loading the catalogue…</p></div>
+
+      <nav class="mods-pagination mods-pagination-bottom" id="pagination-bottom" aria-label="Pages"></nav>
+    </main>
+  </div>
 
   <section id="waiting" class="cat-waiting" hidden>
     <h2>Waiting for endorsements</h2>
@@ -74,7 +102,7 @@
     <ul class="how-list">
       <li><b>Code on GitHub.</b> Every mod is a public GitHub repository, and its card shows its licence (MIT, GPL and so on, or none). A mod whose repository disappears leaves the shelves.</li>
       <li><b>Nominated like builds.</b> Trusted Testers nominate a mod in the Lab; five endorsement points list it. Staff can move or remove one.</li>
-      <li><b>Likes and "worked on" answers</b> come from Lab testers (anyone who has saved a PC). Three answers on a port make a verdict: it works when three in four say it worked. One or two answers show as an outline. A first answer on a build you’ve sent a Lab report on earns 2 points, up to 5 answers a day. A developer’s own list of ports counts as one answer.</li>
+      <li><b>Likes and "worked on" answers:</b> anyone signed in with Fluxer can like a mod; "worked on" answers come from Lab testers (anyone who has saved a PC). Three answers on a port make a verdict: it works when three in four say it worked. One or two answers show as an outline. A first answer on a build you’ve sent a Lab report on earns 2 points, up to 5 answers a day. A developer’s own list of ports counts as one answer.</li>
       <li><b>Repo details</b> (description, stars, last commit, licence) are read from GitHub every 2 hours. Trending is the stars gained in the last 7 days; mods with no commit for 60 days drop down.</li>
       <li><b>From the developer.</b> A mod's own developer, checked by staff (the Mod Dev role on Fluxer), can write a comment that shows when you open the mod. Plain text only: no links or files.</li>
       <li><b>Mod menus are for single-player and your own servers.</b> Anything that cheats in other people's sessions, or ships or links game files, is removed. PortWatch links source code only.</li>

@@ -4,6 +4,8 @@ on:
   pull_request:
   push:
     branches: [main]
+  # Also started by claude-resolve.yml on the merge commits it pushes.
+  workflow_dispatch:
 
 permissions:
   contents: read

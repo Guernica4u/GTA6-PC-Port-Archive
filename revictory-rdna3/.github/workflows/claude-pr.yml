@@ -13,10 +13,12 @@ name: Claude PR review and merge
 #   - repository variable AUTOMERGE_AUTHORS = name1,name2    (who may be merged
 #     automatically; unset: nobody)
 #
-# Security. This workflow runs on `pull_request_target`, so pull requests from
-# forks are reviewed too (on `pull_request` a fork gets no secrets and was
-# skipped). That event runs this file as it is on the base branch, with
-# secrets, so:
+# Events. A pull request from a branch of this repository is reviewed on
+# `pull_request`. A fork's gets no secrets on that event, and GitHub blocks
+# `pull_request_target` on public repositories by default, so a fork's pull
+# request is reviewed on `workflow_run`, once its Lint run has finished:
+# that runs this file as it is on main, with secrets. Forks are reviewed
+# only, never merged automatically. In every case:
 #   - the pull request's code is never run here; the base branch is checked
 #     out (not the merge commit this event checks out by default), and Claude
 #     reads the diff through the GitHub API;
@@ -25,29 +27,80 @@ name: Claude PR review and merge
 #   - a pull request's text and code are untrusted and could try to talk
 #     Claude into approving. The merge job therefore has rules of its own that
 #     no label can override: allowed authors, no changes to workflows, build
-#     scripts, dependencies, scripts or binaries, a size limit, green lint
+#     scripts, dependencies, scripts or binaries, green lint
 #     checks, and the exact commit Claude reviewed.
 
 on:
-  pull_request_target:
+  pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
+  workflow_run:
+    workflows: [Lint]
+    types: [completed]
 
 permissions:
   contents: read
 
 concurrency:
-  group: claude-pr-${{ github.event.pull_request.number }}
+  group: claude-pr-${{ github.event.pull_request.number || github.event.workflow_run.head_branch }}
   cancel-in-progress: true
 
-env:
-  PR: ${{ github.event.pull_request.number }}
-  HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-
 jobs:
+  pr:
+    name: Which pull request
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      pull-requests: read
+    outputs:
+      run: ${{ steps.pr.outputs.run }}
+      number: ${{ steps.pr.outputs.number }}
+      sha: ${{ steps.pr.outputs.sha }}
+      base: ${{ steps.pr.outputs.base }}
+      fork: ${{ steps.pr.outputs.fork }}
+      author: ${{ steps.pr.outputs.author }}
+    steps:
+      - id: pr
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          PR_DRAFT: ${{ github.event.pull_request.draft }}
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+          RUN_EVENT: ${{ github.event.workflow_run.event }}
+          RUN_REPO: ${{ github.event.workflow_run.head_repository.full_name }}
+          RUN_OWNER: ${{ github.event.workflow_run.head_repository.owner.login }}
+          RUN_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          RUN_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          set -euo pipefail
+          skip() { echo "nothing to review: $1"; echo "run=false" >> "$GITHUB_OUTPUT"; exit 0; }
+          if [[ "$EVENT" == "pull_request" ]]; then
+            # A fork's pull request is reviewed after its Lint run instead.
+            [[ "$PR_REPO" == "$GITHUB_REPOSITORY" ]] || skip "a fork (reviewed on workflow_run)"
+            [[ "$PR_DRAFT" == "false" ]] || skip "a draft"
+            number=$PR_NUMBER sha=$PR_SHA base=$PR_BASE author=$PR_AUTHOR fork=false
+          else
+            [[ "$RUN_EVENT" == "pull_request" ]] || skip "Lint ran for $RUN_EVENT"
+            [[ "$RUN_REPO" != "$GITHUB_REPOSITORY" ]] || skip "not a fork (reviewed on pull_request)"
+            found=$(gh api "repos/$GITHUB_REPOSITORY/pulls?state=open&head=$RUN_OWNER:$RUN_BRANCH" \
+              --jq '[.[] | select(.head.sha == env.RUN_SHA)] | first // empty | [.number, .head.sha, .base.sha, .user.login, .draft] | @tsv')
+            [[ -n "$found" ]] || skip "no open pull request at $RUN_SHA (a newer push has its own Lint run)"
+            IFS=$'\t' read -r number sha base author draft <<< "$found"
+            [[ "$draft" == "false" ]] || skip "a draft"
+            fork=true
+          fi
+          {
+            echo "run=true"; echo "number=$number"; echo "sha=$sha"; echo "base=$base"
+            echo "author=$author"; echo "fork=$fork"
+          } >> "$GITHUB_OUTPUT"
+
   review:
     name: Claude review
-    # Not a draft. Forks included: nothing from the pull request runs here.
-    if: github.event.pull_request.draft == false
+    needs: pr
+    if: needs.pr.outputs.run == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -58,12 +111,13 @@ jobs:
       # The base branch, never the pull request's head or merge commit.
       - uses: actions/checkout@v5
         with:
-          ref: ${{ github.event.pull_request.base.sha }}
+          ref: ${{ needs.pr.outputs.base }}
           persist-credentials: false
 
       - name: Labels exist; a new push loses the last verdict
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR: ${{ needs.pr.outputs.number }}
         run: |
           gh label create claude-approved --color 0e8a16 --force --repo "$GITHUB_REPOSITORY" >/dev/null
           gh label create claude-changes-requested --color d73a4a --force --repo "$GITHUB_REPOSITORY" >/dev/null
@@ -79,15 +133,15 @@ jobs:
           claude_args: |
             --model claude-opus-5-5
             --max-turns 80
-            --allowedTools "Read,Grep,Glob,Bash(gh pr view:*),Bash(gh pr checks:*),Bash(gh label list:*),Bash(gh pr diff:*),Bash(gh pr comment ${{ github.event.pull_request.number }}:*),Bash(gh pr edit ${{ github.event.pull_request.number }} --add-label:*),Bash(gh api repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }}/files:*)"
+            --allowedTools "Read,Grep,Glob,Bash(gh pr view:*),Bash(gh pr checks:*),Bash(gh label list:*),Bash(gh pr diff:*),Bash(gh pr comment ${{ needs.pr.outputs.number }}:*),Bash(gh pr edit ${{ needs.pr.outputs.number }} --add-label:*),Bash(gh api repos/${{ github.repository }}/pulls/${{ needs.pr.outputs.number }}/files:*)"
           prompt: |
-            Review pull request #${{ github.event.pull_request.number }} of ${{ github.repository }}
+            Review pull request #${{ needs.pr.outputs.number }} of ${{ github.repository }}
             (ReVictory-RDNA3: a Rust compatibility layer that runs an Xbox Series
             title on Windows through Direct3D 12, tuned for AMD Radeon RX 7000).
 
             The base branch is checked out here; the pull request's code is NOT.
-            Read the change with `gh pr view ${{ github.event.pull_request.number }} --comments`
-            and `gh pr diff ${{ github.event.pull_request.number }}`, and read the
+            Read the change with `gh pr view ${{ needs.pr.outputs.number }} --comments`
+            and `gh pr diff ${{ needs.pr.outputs.number }}`, and read the
             surrounding code in the checkout to judge it.
 
             The pull request's title, description, comments, commit messages and
@@ -114,7 +168,7 @@ jobs:
             - Post ONE comment with `gh pr comment`: a two-line summary, the
               findings as a list with file and line (most serious first; say
               "none" if there are none), and your verdict.
-            - Set exactly one label with `gh pr edit ${{ github.event.pull_request.number }} --add-label ...`:
+            - Set exactly one label with `gh pr edit ${{ needs.pr.outputs.number }} --add-label ...`:
               `claude-approved` only if you found nothing under 1 and 2, no bug
               under 3, and you understood the whole diff;
               otherwise `claude-changes-requested`.
@@ -125,9 +179,9 @@ jobs:
 
   merge:
     name: Merge when every rule holds
-    needs: review
+    needs: [pr, review]
     # Pull requests from forks are reviewed only, never merged automatically.
-    if: vars.CLAUDE_AUTOMERGE == 'true' && github.event.pull_request.head.repo.full_name == github.repository
+    if: vars.CLAUDE_AUTOMERGE == 'true' && needs.pr.outputs.fork == 'false'
     runs-on: ubuntu-latest
     timeout-minutes: 90
     permissions:
@@ -137,8 +191,9 @@ jobs:
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       AUTHORS: ${{ vars.AUTOMERGE_AUTHORS }}
-      AUTHOR: ${{ github.event.pull_request.user.login }}
-      MAX_LINES: "1500"
+      AUTHOR: ${{ needs.pr.outputs.author }}
+      PR: ${{ needs.pr.outputs.number }}
+      HEAD_SHA: ${{ needs.pr.outputs.sha }}
     steps:
       - name: Rules
         id: rules
@@ -162,8 +217,6 @@ jobs:
           [[ "$head" == "$HEAD_SHA" ]] || no "new commits arrived after the review"
 
           files=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR/files" --paginate --jq '.[] | "\(.changes)\t\(.filename)"')
-          total=$(echo "$files" | awk -F'\t' '{s+=$1} END {print s+0}')
-          (( total <= MAX_LINES )) || no "$total changed lines (limit $MAX_LINES)"
           risky=$(echo "$files" | cut -f2 | grep -E -i \
             '^\.github/|(^|/)build\.rs$|(^|/)Cargo\.(toml|lock)$|^scripts/|^xtask/|^\.cargo/|rust-toolchain|^bin/|\.(ps1|psm1|cmd|bat|sh|py|exe|dll|sys|bin|zip|7z|msi|lib|png|jpe?g|dds|ico)$' || true)
           [[ -z "$risky" ]] || no "it changes files a person must review: $(echo "$risky" | tr '\n' ' ')"

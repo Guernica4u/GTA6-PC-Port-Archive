@@ -403,6 +403,15 @@ mod tests {
 
     #[test]
     fn a_broken_painter_shuts_the_chat_line() {
+        // The flag is for the whole process: put it back however this ends,
+        // so later tests can still open the drawer.
+        struct Mend;
+        impl Drop for Mend {
+            fn drop(&mut self) {
+                crate::rv::BROKEN.store(false, Relaxed);
+            }
+        }
+        let _mend = Mend;
         CHAT.store(true, Relaxed);
         crate::rv::drawer_broken();
         assert!(!CHAT.load(Relaxed));

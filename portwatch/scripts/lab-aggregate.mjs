@@ -88,7 +88,9 @@ const out = {
 };
 for (const b of builds) {
   if (b.status === 'held' && previous.builds?.[b.id]) { out.builds[b.id] = { ...previous.builds[b.id], status: 'held' }; continue; }
-  if (!['testing', 'held'].includes(b.status)) continue;
+  // Retired builds stay in the file (owner, 2026-12-09), scored from the reports they had, for the Lab's Retired
+  // tab; the homepage race and the mods shelf only take builds in testing. Totals above count every report.
+  if (!['testing', 'held', 'retired'].includes(b.status)) continue;
   const r = result.builds[b.id];
   const effort = b.effort_id && efforts[b.effort_id];
   out.builds[b.id] = {

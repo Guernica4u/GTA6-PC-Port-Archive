@@ -61,6 +61,30 @@ export function readmeLead(md, max = 260) {
   return '';
 }
 
+// First real screenshot/banner image from the README (skipping badges, icons, and non-image links).
+const BADGE_URL = /shields\.io|badgen\.net|badge|actions\/workflows|coveralls|codecov|travis-ci|circleci|komarev|visitor-badge|star-history|buymeacoffee|ko-fi|patreon|discord\.com\/api\/guilds|opencollective|github-readme-stats/i;
+const NON_IMAGE_URL = /youtube\.com|youtu\.be|vimeo\.com|twitch\.tv|\.(mp4|webm|mov|avi|zip|exe|dll|asi)(\?|$)/i;
+export function readmeImage(md, repo, branch = 'main') {
+  if (typeof md !== 'string' || !md) return null;
+  const clean = md.replace(/<!--[\s\S]*?-->/g, '').replace(/```[\s\S]*?```/g, '');
+  const urls = [];
+  for (const m of clean.matchAll(/!\[[^\]]*\]\(\s*<?([^)\s>]+)>?(?:\s+["'][^"']*["'])?\s*\)/g)) urls.push(m[1]);
+  for (const m of clean.matchAll(/<img\b[^>]*\bsrc\s*=\s*["']([^"']+)["'][^>]*>/gi)) urls.push(m[1]);
+  for (let u of urls) {
+    u = String(u || '').trim();
+    if (!u || u.startsWith('data:') || BADGE_URL.test(u) || NON_IMAGE_URL.test(u)) continue;
+    if (/\.svg(\?|$)/i.test(u) && !/banner|preview|screen/i.test(u)) continue;
+    if (!/^https?:\/\//i.test(u)) {
+      const rel = u.replace(/^\.?\//, '');
+      u = `https://raw.githubusercontent.com/${repo}/${encodeURIComponent(branch)}/${rel}`;
+    } else if (/^https?:\/\/github\.com\/[^/]+\/[^/]+\/blob\//i.test(u)) {
+      u = u.replace(/^https?:\/\/github\.com\//i, 'https://raw.githubusercontent.com/').replace('/blob/', '/');
+    }
+    if (/^https:\/\//i.test(u)) return u;
+  }
+  return null;
+}
+
 async function repoInfo(repo) {
   const r = await gh(`/repos/${repo}`);
   if (r.gone) return { gone: true };
@@ -68,10 +92,13 @@ async function repoInfo(repo) {
     gh(`/repos/${repo}/readme`, 'application/vnd.github.raw').catch(() => ''),
     gh(`/repos/${repo}/releases/latest`).catch(() => null),
   ]);
+  const branch = r.default_branch || 'main';
   return {
     fullName: r.full_name,
     description: String(r.description || '').slice(0, 300),
     lead: typeof readme === 'string' ? readmeLead(readme) : '',
+    image: typeof readme === 'string' ? readmeImage(readme, r.full_name || repo, branch) : null,
+    avatar: /^https:\/\//.test(r.owner?.avatar_url || '') ? r.owner.avatar_url : null,
     stars: r.stargazers_count || 0,
     forks: r.forks_count || 0,
     pushedAt: r.pushed_at || null,

@@ -518,3 +518,11 @@ fieldset:disabled .step { opacity: .55; }
 .build-grid .bcard.is-tested:hover > *, .build-grid .bcard.is-tested.is-open > * { filter: none; opacity: 1; }
 .b-sum .done-chip { color: var(--ink); }
 .b-sum .done-chip .ic { color: var(--ink); }
+
+/* Retired builds (owner, 2026-12-09): heavily greyed, no report button; a little clearer on hover or when open. */
+.build-grid .bcard.is-retired { background: var(--soft); border-color: var(--line); border-style: dashed; box-shadow: none; }
+.build-grid .bcard.is-retired > :not(.b-more) { filter: grayscale(1); opacity: .45; transition: filter .15s, opacity .15s; }
+.build-grid .bcard.is-retired:hover > *, .build-grid .bcard.is-retired.is-open > * { filter: grayscale(1); opacity: .8; }
+.build-grid .bcard.is-retired .b-sum .chips { flex-basis: auto; }
+.build-grid .bcard.is-retired .b-toggle { margin-left: auto; }
+.b-sum .retired-chip { color: var(--ink); border-style: dashed; }
