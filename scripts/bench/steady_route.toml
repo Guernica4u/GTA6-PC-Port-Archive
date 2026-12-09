@@ -1,15 +1,13 @@
-# Copy of scripts\bench\street_route.toml with ONE change: the measured spot_west leg
-# flies at 1.5 m/s instead of 20 m/s. Location, heading, z_offset, camera steps,
-# warm lap and every other leg are exactly the fast route.
-# Street route at the spot bookmarked in-game (F9) on 2026-12-08:
-# x -661.28, y 477.10, z 3.30, heading 145.1 (on foot).
+# Steady gate route: the fast second direction (spot_west), WALKING.
 #
-# Two laps in one process: the first lap is a warm-up (no measured spots) so the
-# pipelines this route draws are compiled before measurement; the second lap is
-# measured. This keeps pipeline building out of the reported spots, which a
-# fresh process cannot do even with a warm shader cache.
+# Same leg as the fast run's second measured direction (spot_west: from
+# (-261.3, 477.1) to (-661.3, 477.1), glide_heading 90 = -x), but on the ground:
+# the character walks it at 1.5 m/s for 40 s = 60 m instead of flying 8 m up at
+# 20 m/s. Start is the known-safe bookmark spot (ground z = 3.3), so z_offset 0
+# keeps the feet on the street. No camera look, no return leg, no vehicles, no
+# falls, no collision changes, no damage. One measured pass, no warm-up lap.
 auto_enter_world = true
-world_settle_s = 20.0
+world_settle_s = 6.0
 hour = 12
 minute = 0
 weather = 0
@@ -18,7 +16,7 @@ weather = 0
 type = "wait_world"
 press_a = true
 timeout_s = 240.0
-settle_s = 20.0
+settle_s = 8.0
 
 [[step]]
 type = "env"
@@ -26,157 +24,40 @@ hour = 12
 minute = 0
 weather = 0
 
-# Warm-up lap: same path, no measurements.
+[[step]]
+type = "free_player"
+exit_vehicle = true
+free_move_s = 1.0
+
+# Known-safe bookmark spot, character heading 90 = the fast spot_west heading.
 [[step]]
 type = "teleport"
-name = "warm_start"
+name = "steady_start"
 x = -661.28
-y = 477.10
-z = 3.30
-heading = 145.1
-
-# The title's camera can start pitched at the floor after a teleport. A short
-# right-stick look-up puts it near the horizon; tune `seconds`/`ry` here.
-[[step]]
-type = "hold"
-name = "camera_level"
-seconds = 0.25
-ry = 1.0
-
-[[step]]
-type = "wait"
-seconds = 5.0
-
-[[step]]
-type = "glide"
-name = "warm_east"
-x = -661.28
-y = 477.10
-z = 3.30
-to_x = -261.28
-to_y = 477.10
-to_z = 3.30
-z_offset = 8.0
-speed = 20.0
-settle_s = 0.0
-measure = false
-
-[[step]]
-type = "glide"
-name = "warm_west"
-x = -261.28
-y = 477.10
-z = 3.30
-to_x = -661.28
-to_y = 477.10
-to_z = 3.30
-z_offset = 8.0
-speed = 20.0
-settle_s = 0.0
-measure = false
-
-[[step]]
-type = "glide"
-name = "warm_north"
-x = -661.28
-y = 477.10
-z = 3.30
-to_x = -661.28
-to_y = 777.10
-to_z = 3.30
-z_offset = 8.0
-speed = 20.0
-settle_s = 0.0
-measure = false
-
-[[step]]
-type = "glide"
-name = "warm_south"
-x = -661.28
-y = 777.10
-z = 3.30
-to_x = -661.28
-to_y = 477.10
-to_z = 3.30
-z_offset = 8.0
-speed = 20.0
-settle_s = 0.0
-measure = false
-
-# Measured lap: the same route, now with the pipelines already compiled.
-[[step]]
-type = "teleport"
-name = "spot_start"
-x = -661.28
-y = 477.10
-z = 3.30
-heading = 145.1
-
-# Same camera-level nudge before the measured lap.
-[[step]]
-type = "hold"
-name = "camera_level"
-seconds = 0.25
-ry = 1.0
+y = 477.1
+z = 3.3
+heading = 90.0
 
 [[step]]
 type = "measure"
-name = "spot_idle"
-settle_s = 3.0
-seconds = 12.0
+name = "steady_idle"
+settle_s = 2.0
+seconds = 8.0
 
+# spot_west's direction at walking speed, on the ground: -x 60 m in 40 s.
 [[step]]
 type = "glide"
-name = "spot_east"
+name = "steady_second_direction"
 x = -661.28
-y = 477.10
-z = 3.30
-to_x = -261.28
-to_y = 477.10
-to_z = 3.30
-z_offset = 8.0
-speed = 20.0
-settle_s = 0.0
-measure = true
-
-[[step]]
-type = "glide"
-name = "spot_west"
-x = -261.28
-y = 477.10
-z = 3.30
-to_x = -661.28
-to_y = 477.10
-to_z = 3.30
-z_offset = 8.0
+y = 477.1
+z = 3.3
+to_x = -721.28
+to_y = 477.1
+to_z = 3.3
+z_offset = 0.0
 speed = 1.5
+distance = 60.0
 settle_s = 0.0
 measure = true
-
-[[step]]
-type = "glide"
-name = "spot_north"
-x = -661.28
-y = 477.10
-z = 3.30
-to_x = -661.28
-to_y = 777.10
-to_z = 3.30
-z_offset = 8.0
-speed = 20.0
-settle_s = 0.0
-measure = true
-
-[[step]]
-type = "glide"
-name = "spot_south"
-x = -661.28
-y = 777.10
-z = 3.30
-to_x = -661.28
-to_y = 477.10
-to_z = 3.30
-z_offset = 8.0
-speed = 20.0
-settle_s = 0.0
-measure = true
+exit_vehicle = false
+free_move_s = 0.0
