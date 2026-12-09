@@ -1,4 +1,4 @@
-Copy of scripts\bench\street_route.toml with ONE change: the measured spot_west leg
+# Copy of scripts\bench\street_route.toml with ONE change: the measured spot_west leg
 # flies at 1.5 m/s instead of 20 m/s. Location, heading, z_offset, camera steps,
 # warm lap and every other leg are exactly the fast route.
 # Street route at the spot bookmarked in-game (F9) on 2026-12-08:
