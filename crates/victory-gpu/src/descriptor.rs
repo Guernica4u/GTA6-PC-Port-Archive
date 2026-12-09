@@ -1934,9 +1934,12 @@ pub(crate) fn kept_line() {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum NullDesc {
     BufferSrv,
-    BufferUav,
+    /// The title view's format, when it names one: the null typed view's
+    /// channel class must match the shader's handle.
+    BufferUav(Option<u32>),
     TextureSrv(Option<[u32; 10]>),
-    TextureUav(Option<u32>),
+    /// The title view's dimension and format (either may be unnamed).
+    TextureUav(Option<u32>, Option<u32>),
     Cbv,
     Default2D,
 }
@@ -1947,9 +1950,9 @@ impl NullDesc {
         match view {
             View::Unordered(_, _, desc) => {
                 if is_buffer || desc.is_some_and(|d| d[1] == 1) {
-                    Self::BufferUav
+                    Self::BufferUav(Self::view_format(view))
                 } else {
-                    Self::TextureUav(desc.map(|d| d[1]))
+                    Self::TextureUav(desc.map(|d| d[1]), Self::view_format(view))
                 }
             }
             View::Shader(_, desc) => {
@@ -1961,6 +1964,19 @@ impl NullDesc {
             }
             View::Constant(..) => Self::Cbv,
             _ => Self::Default2D,
+        }
+    }
+
+    /// The PC format an unordered view names: the view's own, else the
+    /// resource's; `None` where it names none (raw and structured buffers).
+    fn view_format(view: &View) -> Option<u32> {
+        let View::Unordered(r, _, desc) = view else {
+            return None;
+        };
+        match desc {
+            Some(d) if d[0] != 0 => Some(crate::resource::pc_format(d[0])),
+            _ => crate::resource::default_view_kind(*r as crate::object::This)
+                .map(|(f, _)| crate::resource::pc_format(f)),
         }
     }
 }

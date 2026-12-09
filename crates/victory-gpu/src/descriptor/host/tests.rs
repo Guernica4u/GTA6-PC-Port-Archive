@@ -619,20 +619,69 @@ fn a_short_filling_is_looked_at_again_a_few_times() {
 /// wind field), and is 2D when the title names none.
 #[test]
 fn null_uavs_keep_the_titles_dimension() {
-    let d = null_uav_desc(Some(8));
+    let d = null_uav_desc(Some(8), DXGI_FORMAT_R32_UINT);
     assert_eq!(d.ViewDimension, D3D12_UAV_DIMENSION_TEXTURE3D);
     // SAFETY: the member the dimension names.
     assert_eq!(unsafe { d.Anonymous.Texture3D.WSize }, u32::MAX);
-    let d = null_uav_desc(Some(5));
+    let d = null_uav_desc(Some(5), DXGI_FORMAT_R32_UINT);
     assert_eq!(d.ViewDimension, D3D12_UAV_DIMENSION_TEXTURE2DARRAY);
     // SAFETY: the member the dimension names.
     assert_eq!(unsafe { d.Anonymous.Texture2DArray.ArraySize }, 1);
-    let dimension = |d| null_uav_desc(d).ViewDimension;
+    let dimension = |d| null_uav_desc(d, DXGI_FORMAT_R32_UINT).ViewDimension;
     assert_eq!(dimension(Some(2)), D3D12_UAV_DIMENSION_TEXTURE1D);
     assert_eq!(dimension(Some(4)), D3D12_UAV_DIMENSION_TEXTURE2D);
     assert_eq!(dimension(None), D3D12_UAV_DIMENSION_TEXTURE2D);
     // Multisampled UAVs need a cap; they stay 2D.
     assert_eq!(dimension(Some(6)), D3D12_UAV_DIMENSION_TEXTURE2D);
+}
+
+/// A null typed UAV's channel class is the shader handle's: float where the
+/// title's view format is float or normalized (typeless and depth too),
+/// unsigned integer where it is integer or names none. Four formats the old
+/// integer list got wrong are pinned explicitly (the maintainer's review).
+#[test]
+fn null_uavs_use_the_views_channel_class() {
+    use windows::Win32::Graphics::Dxgi::Common::*;
+    for f in [
+        DXGI_FORMAT_R32_FLOAT,
+        DXGI_FORMAT_R16_FLOAT,
+        DXGI_FORMAT_R16G16_FLOAT,
+        DXGI_FORMAT_R8_UNORM,
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+        DXGI_FORMAT_R16G16B16A16_SNORM,
+        DXGI_FORMAT_R32_TYPELESS,
+        DXGI_FORMAT_D32_FLOAT,
+        DXGI_FORMAT_R9G9B9E5_SHAREDEXP,
+    ] {
+        assert_eq!(null_uav_format(Some(f.0 as u32)), DXGI_FORMAT_R32_FLOAT, "{f:?}");
+    }
+    // 50 R8G8_UINT and 47 X24_TYPELESS_G8_UINT are integer; 54 R16_FLOAT and
+    // 61 R8_UNORM are float. The old list had all four backwards.
+    assert_eq!(null_uav_format(Some(50)), DXGI_FORMAT_R32_UINT);
+    assert_eq!(null_uav_format(Some(47)), DXGI_FORMAT_R32_UINT);
+    assert_eq!(null_uav_format(Some(54)), DXGI_FORMAT_R32_FLOAT);
+    assert_eq!(null_uav_format(Some(61)), DXGI_FORMAT_R32_FLOAT);
+    for f in [
+        DXGI_FORMAT_R32_UINT,
+        DXGI_FORMAT_R8G8_UINT,
+        DXGI_FORMAT_R32G32_SINT,
+        DXGI_FORMAT_R10G10B10A2_UINT,
+    ] {
+        assert_eq!(null_uav_format(Some(f.0 as u32)), DXGI_FORMAT_R32_UINT, "{f:?}");
+    }
+    // Names no format (raw/structured) or one no unordered view has.
+    for none in [None, Some(0), Some(94), Some(200)] {
+        assert_eq!(null_uav_format(none), DXGI_FORMAT_R32_UINT, "{none:?}");
+    }
+    // The dimension is the title's whichever class.
+    assert_eq!(
+        null_uav_desc(Some(2), null_uav_format(Some(57))).ViewDimension,
+        D3D12_UAV_DIMENSION_TEXTURE1D
+    );
+    assert_eq!(
+        null_uav_desc(None, null_uav_format(Some(28))).ViewDimension,
+        D3D12_UAV_DIMENSION_TEXTURE2D
+    );
 }
 
 /// What the texture code asks of the spans (levels on demand): where
@@ -2290,8 +2339,8 @@ fn unpin_forgotten_title_slots_writes_type_matched_null_descriptors() {
     // and verify the real D3D12 device stays healthy and releases COM refs cleanly.
     let cases = [
         (5u32, 0x1_0000_0005u64, super::super::NullDesc::BufferSrv),
-        (6u32, 0x1_0000_0006u64, super::super::NullDesc::BufferUav),
-        (7u32, 0x1_0000_0007u64, super::super::NullDesc::TextureUav(Some(8))), // 3D UAV
+        (6u32, 0x1_0000_0006u64, super::super::NullDesc::BufferUav(Some(28))),
+        (7u32, 0x1_0000_0007u64, super::super::NullDesc::TextureUav(Some(8), Some(10))), // 3D UAV
         (8u32, 0x1_0000_0008u64, super::super::NullDesc::TextureSrv(Some([28, 9, 0, 0, 0, 0, 0, 0, 0, 0]))), // Cube SRV
         (9u32, 0x1_0000_0009u64, super::super::NullDesc::Cbv),
     ];
