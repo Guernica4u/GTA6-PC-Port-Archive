@@ -33,8 +33,15 @@
 //!   `VICTORY_PIPELINE_KEEP_ONCE_MS`), so a one-time draw the lasting list
 //!   does not know can only be lost once. Off by default: a driver's compile
 //!   can take many seconds and the wait holds the title's thread.
+//!
+//! How long each pipeline's first use was waited for is kept too
+//! ([`super::library::note_wait`], `waited-pipelines.txt`): the pipelines that
+//! waited longest are started ahead of the ordinary early queue next run
+//! ([`RankedPrewarm`]), so a draw or dispatch that waited for one last run
+//! finds its host pipeline made (from the pipeline library's blob where it
+//! holds it) instead of waiting again.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -698,6 +705,9 @@ static WAITING: AtomicU64 = AtomicU64::new(0);
 static TOTAL_QUEUED: AtomicU64 = AtomicU64::new(0);
 /// Monotonic count of background pipeline compiles completed (succeeded, skipped, or lost).
 static TOTAL_DONE: AtomicU64 = AtomicU64::new(0);
+/// Pipelines started ahead of the ordinary early queue out of the first-use
+/// wait ranking ([`RankedPrewarm`]).
+static RANKED_STARTED: AtomicU64 = AtomicU64::new(0);
 
 /// Pipelines queued and not made yet (for the frame line).
 pub(crate) fn waiting() -> u64 {
@@ -747,6 +757,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         && p.asked
             .compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed)
             .is_ok();
+    let began = Instant::now();
     start(p, REQUESTED);
     if p.is_async_geometry() && async_geometry_on() {
         return p.made.get()?.as_ref();
@@ -774,6 +785,12 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         }
         FirstUseWait::KeepOnce => wait_keep_once(p, frame),
     }
+    // What the draw or dispatch's first use of this pipeline waited: the
+    // longest ones are prewarmed ahead of the early queue next run
+    // ([`RankedPrewarm`]; `VICTORY_PREWARM_RANKED=0`: not recorded).
+    if first_ask && p.record_used {
+        super::library::note_wait(&p.key, began.elapsed());
+    }
     p.made.get()?.as_ref()
 }
 
@@ -785,13 +802,109 @@ pub(crate) fn now(p: &Arc<Pending>) -> bool {
     p.made.get().is_some_and(|made| made.is_some())
 }
 
-/// At the title's creation of a pipeline: starts it at once if an earlier
-/// run drew with it (during loading, so the world's first frames find it).
-pub(crate) fn early(p: &Arc<Pending>) {
-    if p.made.get().is_none() && !p.shaders.is_empty() && p.wanted_early_with(super::library::wanted_early) {
-        super::library::EARLY.fetch_add(1, Ordering::Relaxed);
-        start(p, EARLY);
+/// The pipelines whose first use waited longest in an earlier run
+/// (`library::waited_plan`): as the title creates them, they are started ahead
+/// of the ordinary early queue, on the background workers (from the pipeline
+/// library's blob when it holds them, compiled otherwise). A batch of at most
+/// `VICTORY_PREWARM_RANKED_MAX` keys, each taken once, so the prewarm is
+/// bounded: the title thread only marks a pipeline's place in the queue, it
+/// never waits for the batch. Empty when `VICTORY_PREWARM_RANKED=0`.
+struct RankedPrewarm {
+    /// The batch's keys not taken yet.
+    plan: HashMap<String, ()>,
+    /// The batch's size (its cap at load).
+    size: usize,
+    /// The batch's pipelines started so far (`size`: spent).
+    started: usize,
+}
+
+impl RankedPrewarm {
+    /// A batch of `keys` (longest-waited first), the first `cap` of them.
+    fn new(keys: impl IntoIterator<Item = String>, cap: usize) -> RankedPrewarm {
+        let plan: HashMap<String, ()> = keys.into_iter().take(cap).map(|key| (key, ())).collect();
+        RankedPrewarm { size: plan.len(), plan, started: 0 }
     }
+
+    /// Whether `p` is one of the batch's and not taken yet: each key is taken
+    /// at most once, and once `size` are taken the batch is spent (false).
+    fn take(&mut self, p: &Pending) -> bool {
+        if self.started >= self.size || self.plan.is_empty() {
+            return false;
+        }
+        // The manifests name the warm key, as `slow-pipelines.txt` and
+        // `warm-bad.txt` do; the canonical title key and the pre-replacement
+        // key of earlier lists are taken for it too.
+        let key = if self.plan.contains_key(p.title_key()) {
+            p.title_key().to_owned()
+        } else if self.plan.contains_key(&p.key) {
+            p.key.clone()
+        } else {
+            match p.legacy_replaced_key().filter(|key| self.plan.contains_key(key)) {
+                Some(key) => key,
+                None => return false,
+            }
+        };
+        self.plan.remove(&key);
+        self.started += 1;
+        true
+    }
+}
+
+/// This run's ranked batch, loaded from `waited-pipelines.txt` on the first
+/// title pipeline created: one info line says how many keys it holds. Keys the
+/// driver's compiler crashed on are left out: a batch place is not spent on a
+/// pipeline that cannot be made (`warm-bad.txt`).
+fn ranked_prewarm() -> &'static Mutex<RankedPrewarm> {
+    static PREWARM: OnceLock<Mutex<RankedPrewarm>> = OnceLock::new();
+    PREWARM.get_or_init(|| {
+        let plan = ranked_candidates(super::library::waited_plan(), is_bad_key);
+        if !plan.is_empty() {
+            tracing::info!(
+                keys = plan.len(),
+                longest_wait_ms = plan.first().map_or(0, |(_, us)| us / 1000),
+                "background prewarm: the pipelines whose first use waited longest are started ahead of the early queue \
+                 (VICTORY_PREWARM_RANKED=0: not, VICTORY_PREWARM_RANKED_MAX)"
+            );
+        }
+        Mutex::new(RankedPrewarm::new(plan.into_iter().map(|(key, _)| key), super::library::ranked_max()))
+    })
+}
+
+/// The waits to prewarm, without the pipelines `bad` names (the driver's
+/// compiler crashed on them, so a run cannot make them).
+fn ranked_candidates(plan: Vec<(String, u64)>, bad: impl Fn(&str) -> bool) -> Vec<(String, u64)> {
+    plan.into_iter().filter(|(key, _)| !bad(key)).collect()
+}
+
+/// At the title's creation of a pipeline: starts it at once if an earlier
+/// run drew with it (during loading, so the world's first frames find it), and
+/// before the other early ones if its first use waited longest last run
+/// ([`RankedPrewarm`]).
+pub(crate) fn early(p: &Arc<Pending>) {
+    if !early_startable(p.made.get().is_some(), p.shaders.is_empty()) {
+        return;
+    }
+    let wanted = p.wanted_early_with(super::library::wanted_early);
+    let ranked = ranked_prewarm().lock().unwrap_or_else(|e| e.into_inner()).take(p);
+    if !wanted && !ranked {
+        return;
+    }
+    if wanted {
+        super::library::EARLY.fetch_add(1, Ordering::Relaxed);
+    }
+    if ranked {
+        RANKED_STARTED.fetch_add(1, Ordering::Relaxed);
+    }
+    start_ranked(p, EARLY, ranked);
+}
+
+/// Whether [`early`] may start a pipeline the title just created: not made
+/// yet and not left out or refused (`made.get()` holds `None` then and
+/// `Some(_)` after either; a pipeline left out never gets one), and with the
+/// shaders to make it from. A pipeline a frame's wait already dropped once is
+/// still one to start: the wait it caused is what [`RankedPrewarm`] ranks.
+fn early_startable(made: bool, shaders_empty: bool) -> bool {
+    !made && !shaders_empty
 }
 
 impl Pending {
@@ -1189,6 +1302,10 @@ struct Queue {
     /// [`SCREEN_WORKERS`] take.
     screen: VecDeque<Arc<Pending>>,
     early: VecDeque<Arc<Pending>>,
+    /// The ranked batch's early ones ([`RankedPrewarm`]): before the other
+    /// early ones, after what a draw asked for. Those known to take long keep
+    /// the slow limit's place and go first among the slow ones.
+    ranked: VecDeque<Arc<Pending>>,
     /// Those of the early ones known to take long, and how many of them are
     /// being made ([`slow_limit`]).
     slow: VecDeque<Arc<Pending>>,
@@ -1201,6 +1318,7 @@ impl Queue {
         Self {
             screen: VecDeque::new(),
             early: VecDeque::new(),
+            ranked: VecDeque::new(),
             slow: VecDeque::new(),
             slow_now: 0,
             requested: VecDeque::new(),
@@ -1209,11 +1327,12 @@ impl Queue {
 
     /// Queues an unrequested pipeline or promotes one queued at creation.
     /// Returns whether it is new to the queue, or `None` if nothing changed.
+    #[cfg(test)]
     fn push(&mut self, p: &Arc<Pending>, priority: u8) -> Option<bool> {
-        self.push_as(p, priority, slow_limit() != usize::MAX && super::library::slow(&p.key))
+        self.push_as(p, priority, slow_limit() != usize::MAX && super::library::slow(&p.key), false)
     }
 
-    fn push_as(&mut self, p: &Arc<Pending>, priority: u8, slow: bool) -> Option<bool> {
+    fn push_as(&mut self, p: &Arc<Pending>, priority: u8, slow: bool, ranked: bool) -> Option<bool> {
         let prev = p.queue_state.load(Ordering::Relaxed);
         if prev >= priority {
             return None;
@@ -1223,6 +1342,13 @@ impl Queue {
             self.screen.push_back(p.clone());
         } else if priority == REQUESTED {
             self.requested.push_back(p.clone());
+        } else if ranked && !slow {
+            self.ranked.push_back(p.clone());
+        } else if ranked {
+            // The slow limit is what keeps the early queue from being all
+            // multi-second compiles: a ranked one known to take long goes
+            // first among the slow ones, not past that limit.
+            self.slow.push_front(p.clone());
         } else if slow {
             self.slow.push_back(p.clone());
         } else {
@@ -1256,7 +1382,11 @@ impl Queue {
         };
         let mut p = self.screen.pop_front();
         if p.is_none() && !screens_only {
-            p = self.requested.pop_front().or_else(|| unclaimed(&mut self.early));
+            p = self
+                .requested
+                .pop_front()
+                .or_else(|| unclaimed(&mut self.ranked))
+                .or_else(|| unclaimed(&mut self.early));
             if p.is_none() && self.slow_now < slow_limit {
                 p = unclaimed(&mut self.slow);
                 if let Some(p) = &p {
@@ -1285,6 +1415,12 @@ fn bump(p: &Arc<Pending>) {
 /// list. Queue changes, `used` promotion for `REQUESTED`, and worker claims
 /// happen under the same lock.
 fn start(p: &Arc<Pending>, priority: u8) {
+    start_ranked(p, priority, false);
+}
+
+/// [`start`], with `ranked`: an early start out of the first-use-wait batch,
+/// which goes before the ordinary early ones ([`RankedPrewarm`]).
+fn start_ranked(p: &Arc<Pending>, priority: u8, ranked: bool) {
     if priority == EARLY && p.queue_state.load(Ordering::Relaxed) >= priority {
         return;
     }
@@ -1300,8 +1436,9 @@ fn start(p: &Arc<Pending>, priority: u8) {
     let first_use = {
         let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
         let first_use = priority == REQUESTED && !p.used.swap(true, Ordering::AcqRel);
+        let slow = slow_limit() != usize::MAX && super::library::slow(&p.key);
         if p.made.get().is_none()
-            && let Some(new) = queue.push(p, priority)
+            && let Some(new) = queue.push_as(p, priority, slow, ranked)
         {
             if new {
                 TOTAL_QUEUED.fetch_add(1, Ordering::Relaxed);
@@ -1504,6 +1641,7 @@ fn drained() {
             lasting_waits_kept = LASTING_WAITS[0].load(Ordering::Relaxed),
             lasting_waits_lost = LASTING_WAITS[1].load(Ordering::Relaxed),
             lasting_wait_ms = LASTING_WAITS[2].load(Ordering::Relaxed),
+            ranked_started = RANKED_STARTED.load(Ordering::Relaxed),
             "host pipelines all made"
         );
         tracing::info!("{}", super::library::paths_line());
@@ -1718,21 +1856,95 @@ mod tests {
         let (long, longer, asked, quick) = (new(), new(), new(), new());
         let mut queue = Queue::new();
         for p in [&long, &longer, &asked] {
-            assert_eq!(queue.push_as(p, EARLY, true), Some(true));
+            assert_eq!(queue.push_as(p, EARLY, true, false), Some(true));
         }
-        assert_eq!(queue.push_as(&quick, EARLY, false), Some(true));
+        assert_eq!(queue.push_as(&quick, EARLY, false, false), Some(true));
         // The quick one first, then one long one at a time; one a draw asks
         // for waits for nobody.
         assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &quick));
         assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &long));
         assert!(queue.pop(false, 1).is_none());
-        assert_eq!(queue.push_as(&asked, REQUESTED, true), Some(false));
+        assert_eq!(queue.push_as(&asked, REQUESTED, true, false), Some(false));
         assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &asked));
         assert!(!asked.was_slow.load(Ordering::Relaxed));
         assert!(queue.pop(false, 1).is_none());
         queue.slow_now -= 1;
         assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &longer));
         assert!(queue.pop(false, 1).is_none());
+    }
+
+    /// A ranked batch starts at most its size, each key at most once, and is
+    /// spent after that; a pipeline a frame's wait already dropped is still
+    /// one of them (the wait is what ranked it), one matched by its
+    /// replacement-aware key alone is taken too, and the title's pipelines
+    /// that are made, left out or without shaders are not started at all.
+    #[test]
+    fn the_ranked_batch_is_bounded_takes_each_key_once_and_skips_made_pipelines() {
+        let key = |c: char| c.to_string().repeat(32);
+        let of = |title: &str, warm: &str| {
+            let mut p = Pending::new(Vec::new(), None);
+            p.title_key = title.to_owned();
+            p.key = warm.to_owned();
+            p
+        };
+        let (a, b, c) = (of(&key('a'), &key('a')), of(&key('b'), &key('b')), of(&key('c'), &key('c')));
+        let mut batch = RankedPrewarm::new(vec![key('a'), key('b')], 2);
+        assert_eq!(batch.size, 2);
+        assert!(batch.take(&a), "the first of the batch");
+        assert!(!batch.take(&a), "a key is taken once");
+        // A pipeline that already lost a draw or dispatch to the frame's
+        // budget is still started: the wait it caused is the ranking.
+        b.dropped_once.store(true, Ordering::Relaxed);
+        assert!(batch.take(&b));
+        assert_eq!((batch.started, batch.plan.len()), (2, 0), "the batch is spent");
+        assert!(!batch.take(&c), "not one of the batch");
+        assert!(!batch.take(&b), "spent");
+        // A batch of 0 (`VICTORY_PREWARM_RANKED_MAX=0`) starts nothing.
+        let mut off = RankedPrewarm::new(vec![key('a')], 0);
+        assert!(!off.take(&a));
+        assert_eq!((off.size, off.started), (0, 0));
+        // The manifests name the warm key: a pipeline whose warm key is in
+        // the batch is taken even when its title key is not.
+        let via_warm = of(&key('f'), &key('a'));
+        assert!(RankedPrewarm::new(vec![key('a')], 1).take(&via_warm));
+        // Nothing made, left out or refused (`made` holds `Some(_)` then) and
+        // nothing without shaders is started by the early path, ranked or not.
+        assert!(early_startable(false, false));
+        assert!(!early_startable(true, false), "made, left out or refused");
+        assert!(!early_startable(false, true), "no shaders");
+        assert!(!early_startable(true, true));
+        // Candidate selection: a pipeline the driver's compiler crashed on
+        // (`warm-bad.txt`) is not in the batch, so no place is spent on a
+        // pipeline a run cannot make.
+        let plan = vec![(key('a'), 30), (key('b'), 20), (key('c'), 10)];
+        let bad = [key('b')];
+        let kept = ranked_candidates(plan, |key| bad.iter().any(|bad| bad.as_str() == key));
+        assert_eq!(kept, vec![(key('a'), 30), (key('c'), 10)]);
+    }
+
+    /// The ranked batch goes before the ordinary early ones but after what a
+    /// draw asked for; a ranked one known to take long keeps the slow limit's
+    /// place and goes first among the slow ones.
+    #[test]
+    fn the_ranked_batch_goes_before_the_early_queue_but_after_requested() {
+        let new = || Arc::new(Pending::new(Vec::new(), None));
+        let (ranked, early, asked) = (new(), new(), new());
+        let mut queue = Queue::new();
+        assert_eq!(queue.push(&early, EARLY), Some(true));
+        assert_eq!(queue.push_as(&ranked, EARLY, false, true), Some(true));
+        assert_eq!(queue.push(&asked, REQUESTED), Some(true));
+        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &asked));
+        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &ranked));
+        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &early));
+
+        let (slow_ranked, slow_plain, quick) = (new(), new(), new());
+        let mut queue = Queue::new();
+        assert_eq!(queue.push_as(&slow_plain, EARLY, true, false), Some(true));
+        assert_eq!(queue.push_as(&slow_ranked, EARLY, true, true), Some(true));
+        assert_eq!(queue.push_as(&quick, EARLY, false, false), Some(true));
+        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &quick));
+        assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &slow_ranked));
+        assert!(queue.pop(false, 1).is_none(), "the slow limit holds the second");
     }
 
     /// Passes over the screen go before all others, and workers of their own
@@ -1837,7 +2049,7 @@ mod tests {
     fn releasing_unasked_resets_queue_and_slow_slot_for_later_draw() {
         let p = Arc::new(Pending::new(Vec::new(), None));
         let mut queue = Queue::new();
-        assert_eq!(queue.push_as(&p, EARLY, true), Some(true));
+        assert_eq!(queue.push_as(&p, EARLY, true, false), Some(true));
         let popped = queue.pop(false, 1).unwrap();
         assert!(Arc::ptr_eq(&popped, &p));
         assert_eq!(queue.slow_now, 1);

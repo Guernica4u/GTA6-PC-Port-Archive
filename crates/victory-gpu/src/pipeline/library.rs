@@ -69,7 +69,7 @@
 //! 16,352 of 16,384 pages read zeros with the handle closed, none with it
 //! open (the test below). `VICTORY_LIBRARY_HANDLE=0`: closed, as before.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock, RwLock};
@@ -1144,7 +1144,8 @@ pub(crate) fn save(now: bool) {
         // No store between asking the size and writing; loads go on.
         let _alone = library.saving.write().unwrap_or_else(|e| e.into_inner());
         let added = library.added.load(Ordering::Relaxed);
-        if !USED_CHANGED.swap(false, Ordering::Relaxed) && added == 0 {
+        let waits_changed = WAITED_CHANGED.swap(false, Ordering::Relaxed);
+        if !USED_CHANGED.swap(false, Ordering::Relaxed) && !waits_changed && added == 0 {
             return;
         }
         if added == 0 {
@@ -1192,13 +1193,19 @@ pub(crate) fn save(now: bool) {
         });
     }
     let slow: Vec<String> = slow_ones().iter().flatten().map(|(key, ms)| format!("{key} {ms}")).collect();
+    let waited = waited_file_text();
     let written = library_written
         .and_then(|()| write_atomically(&dir.join(SLOW_FILE), slow.join("\n").as_bytes()))
-        .and_then(|()| write_atomically(&dir.join(EARLY_FILE), used.join("\n").as_bytes()));
+        .and_then(|()| write_atomically(&dir.join(EARLY_FILE), used.join("\n").as_bytes()))
+        .and_then(|()| match &waited {
+            Some(text) => write_atomically(&dir.join(WAITED_FILE), text.as_bytes()),
+            None => Ok(()),
+        });
     match written {
         Ok(()) => tracing::info!(
             bytes,
             early = used.len(),
+            waited = waited_recorded(),
             made = MADE.load(Ordering::Relaxed),
             loaded = LOADED.load(Ordering::Relaxed),
             started_early = EARLY.load(Ordering::Relaxed),
@@ -1343,6 +1350,219 @@ pub(crate) fn note_time(key: &str, ms: u64) {
         // With the next save of the early list.
         USED_CHANGED.store(true, Ordering::Relaxed);
     }
+}
+
+/// How long a draw or dispatch first waited for each title pipeline's host
+/// PSO, in microseconds: the longest wait of that key, kept for the
+/// [`WAITED_MAX`] that waited longest (`waited-pipelines.txt` beside the early
+/// list). The title thread records one per pipeline it first draws or
+/// dispatches with ([`note_wait`]); the keys that waited longest are started
+/// ahead of the ordinary early queue next run, on the background workers
+/// (`make::RankedPrewarm`), from the pipeline library's blob when it holds one
+/// and compiled otherwise. `VICTORY_PREWARM_RANKED=0` records none of it and
+/// starts none.
+///
+/// The key is the replacement-aware warm key (`Pending::key`, as
+/// `slow-pipelines.txt` and `warm-bad.txt` use): a pipeline first waited for
+/// under one shader replacement is not taken for one under another.
+const WAITED_FILE: &str = "waited-pipelines.txt";
+/// Title pipelines whose first-use waits are kept: the longest waits win (a
+/// small key wins a tie, so the file is the same for the same waits in any
+/// order). Some 2,000 pipelines are first used in a run, so 4,096 keeps every
+/// wait that matters and bounds the file.
+const WAITED_MAX: usize = 4096;
+/// Pipelines started ahead of the early queue from that ranking, at most
+/// (`VICTORY_PREWARM_RANKED_MAX`; 0: none).
+const RANKED_MAX_DEFAULT: usize = 128;
+static WAITED: Mutex<Option<WaitedRanking>> = Mutex::new(None);
+static WAITED_CHANGED: AtomicBool = AtomicBool::new(false);
+
+/// Whether first-use waits are recorded and used to prewarm
+/// (`VICTORY_PREWARM_RANKED=0`: not).
+fn ranked_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| ranked_on_from(std::env::var("VICTORY_PREWARM_RANKED").ok().as_deref()))
+}
+
+/// [`ranked_on`]'s rule: on unless the switch says `0`.
+fn ranked_on_from(value: Option<&str>) -> bool {
+    value.is_none_or(|v| v.trim() != "0")
+}
+
+/// Pipelines started ahead of the ordinary early queue, at most
+/// (`VICTORY_PREWARM_RANKED_MAX`, [`RANKED_MAX_DEFAULT`]; 0: none). Capped by
+/// [`WAITED_MAX`]: no more waits are kept than that to rank.
+pub(crate) fn ranked_max() -> usize {
+    static MAX: OnceLock<usize> = OnceLock::new();
+    *MAX.get_or_init(|| ranked_max_from(std::env::var("VICTORY_PREWARM_RANKED_MAX").ok().as_deref()))
+}
+
+/// [`ranked_max`]'s rule: a count, else the default; never above the waits
+/// kept.
+fn ranked_max_from(value: Option<&str>) -> usize {
+    value
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(RANKED_MAX_DEFAULT)
+        .min(WAITED_MAX)
+}
+
+/// Whether `key` has the shape of a title pipeline key (32 hex digits): a
+/// torn or hand-edited line of the waits file is left out.
+fn is_pipeline_key(key: &str) -> bool {
+    key.len() == 32 && key.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// First-use waits, ranked: the pipelines that waited longest first. Kept to
+/// `cap` keys by that order ([`WaitedRanking::record`]), so recording cannot
+/// grow without bound.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct WaitedRanking {
+    cap: usize,
+    waits: HashMap<String, u64>,
+}
+
+impl WaitedRanking {
+    fn new(cap: usize) -> WaitedRanking {
+        WaitedRanking { cap, waits: HashMap::new() }
+    }
+
+    /// [`WAITED_FILE`]'s lines: `#` header and comment lines, then
+    /// `<32-hex key> <microseconds>`; anything else (a torn end, a key of
+    /// another shape, a wait of zero) is left out.
+    fn parse(text: &str, cap: usize) -> WaitedRanking {
+        let mut ranking = WaitedRanking::new(cap);
+        for line in text.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let Some((key, us)) = line.split_once(' ') else { continue };
+            let Ok(us) = us.trim().parse::<u64>() else { continue };
+            ranking.record(key, us);
+        }
+        ranking
+    }
+
+    /// The first use of `key` waited `us` microseconds: longer than the one
+    /// known, or, with the cap reached, longer than the shortest wait kept (a
+    /// tie takes the smaller key, as [`WaitedRanking::order`] puts it first).
+    /// Whether this changed the ranking.
+    fn record(&mut self, key: &str, us: u64) -> bool {
+        if us == 0 || !is_pipeline_key(key) || self.cap == 0 {
+            return false;
+        }
+        if let Some(known) = self.waits.get_mut(key) {
+            if us > *known {
+                *known = us;
+                return true;
+            }
+            return false;
+        }
+        if self.waits.len() >= self.cap {
+            // The last in `order`: the shortest wait, and the largest key
+            // among equals.
+            let Some(worst) = self.waits.iter().min_by(|a, b| a.1.cmp(b.1).then_with(|| b.0.cmp(a.0))) else {
+                return false;
+            };
+            let (worst_key, worst_us) = (worst.0.clone(), *worst.1);
+            if us < worst_us || (us == worst_us && key > worst_key.as_str()) {
+                return false;
+            }
+            self.waits.remove(&worst_key);
+        }
+        self.waits.insert(key.to_owned(), us);
+        true
+    }
+
+    fn len(&self) -> usize {
+        self.waits.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.waits.is_empty()
+    }
+
+    /// The waits, longest first, a small key first among equals, at most
+    /// `limit` of them.
+    fn order(&self, limit: usize) -> Vec<(String, u64)> {
+        let mut all: Vec<(&String, u64)> = self.waits.iter().map(|(k, us)| (k, *us)).collect();
+        all.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+        all.truncate(limit);
+        all.into_iter().map(|(key, us)| (key.clone(), us)).collect()
+    }
+
+    /// The file's text: a documented header, then the waits longest first
+    /// (`lib.rs`-style comments are skipped by [`WaitedRanking::parse`]).
+    fn to_file(&self) -> String {
+        let mut out = format!(
+            "# First-use waits kept by ReVIctory, in microseconds: the longest a draw or dispatch waited for this title\n\
+             # pipeline's host PSO the first time it asked (only waits of 1 us or more, at most {WAITED_MAX} keys).\n\
+             # The keys that waited longest start ahead of the ordinary early queue next run, from the pipeline library\n\
+             # when it holds them (VICTORY_PREWARM_RANKED=0: not recorded or used).\n"
+        );
+        for (key, us) in self.order(self.cap) {
+            out.push_str(&format!("{key} {us}\n"));
+        }
+        out
+    }
+}
+
+fn waited_ranking() -> std::sync::MutexGuard<'static, Option<WaitedRanking>> {
+    let mut waited = WAITED.lock().unwrap_or_else(|e| e.into_inner());
+    if waited.is_none() {
+        let listed = if ranked_on() {
+            DIR.get().and_then(|d| std::fs::read_to_string(d.join(WAITED_FILE)).ok()).unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let ranking = WaitedRanking::parse(&listed, WAITED_MAX);
+        tracing::debug!(keys = ranking.len(), "first-use pipeline waits read");
+        *waited = Some(ranking);
+    }
+    waited
+}
+
+/// A draw or dispatch first waited `waited` for the host pipeline of the
+/// title pipeline with warm `key`: kept if it is among the longest of
+/// [`WAITED_MAX`], for the ranked prewarm of the next run ([`waited_plan`]).
+pub(crate) fn note_wait(key: &str, waited: std::time::Duration) {
+    if !ranked_on() {
+        return;
+    }
+    let us = waited.as_micros().min(u128::from(u64::MAX)) as u64;
+    let mut waits = waited_ranking();
+    if waits.get_or_insert_with(|| WaitedRanking::new(WAITED_MAX)).record(key, us) {
+        // With the next save of the early list (60 s, or the run's end).
+        WAITED_CHANGED.store(true, Ordering::Relaxed);
+    }
+}
+
+/// The first-use waits to start ahead of the early queue, longest first, at
+/// most [`ranked_max`] key (empty when `VICTORY_PREWARM_RANKED=0`).
+pub(crate) fn waited_plan() -> Vec<(String, u64)> {
+    let max = ranked_max();
+    if !ranked_on() || max == 0 {
+        return Vec::new();
+    }
+    waited_ranking().as_ref().map_or_else(Vec::new, |waits| waits.order(max))
+}
+
+/// How many first-use waits are kept (for the save's log line).
+fn waited_recorded() -> usize {
+    if !ranked_on() {
+        return 0;
+    }
+    waited_ranking().as_ref().map_or(0, WaitedRanking::len)
+}
+
+/// [`WAITED_FILE`]'s text for a save, or `None` when the ranking is off or
+/// nothing was recorded (an earlier run's file is left as it is).
+fn waited_file_text() -> Option<String> {
+    if !ranked_on() {
+        return None;
+    }
+    let waits = waited_ranking();
+    waits.as_ref().filter(|waits| !waits.is_empty()).map(WaitedRanking::to_file)
 }
 
 /// Title pipeline keys requested by draws or dispatches (this run and the last).
@@ -1805,5 +2025,87 @@ mod tests {
             static_sampler_policy(true, true, Some(&[0, 3]), Some(true)),
             (false, "static samplers at [0, 3]".to_owned())
         );
+    }
+
+    /// The first-use waits kept: the longest per key, the longest waits first
+    /// (a smaller key first among equals), a cap that keeps the biggest waits,
+    /// and a wait that only grows the entry it belongs to.
+    #[test]
+    fn first_use_waits_are_ranked_longest_first_with_ties_by_key() {
+        let key = |c: char| c.to_string().repeat(32);
+        let mut waits = WaitedRanking::new(4);
+        assert!(waits.record(&key('b'), 30));
+        assert!(waits.record(&key('a'), 10));
+        assert!(waits.record(&key('c'), 20));
+        // A shorter wait for a key already known changes nothing; a longer one
+        // does (the longest wait of the run is the one kept).
+        assert!(!waits.record(&key('b'), 5));
+        assert!(waits.record(&key('b'), 40));
+        assert_eq!(waits.order(usize::MAX), vec![(key('b'), 40), (key('c'), 20), (key('a'), 10)]);
+        // Ties: the smaller key first, and a record that ties for the cap takes
+        // the largest key's place only when its own key is smaller.
+        let mut waits = WaitedRanking::new(2);
+        assert!(waits.record(&key('b'), 10));
+        assert!(waits.record(&key('a'), 10));
+        assert!(!waits.record(&key('c'), 10), "the same wait, a larger key: not among the longest");
+        assert!(waits.record(&key('0'), 10), "the same wait, a smaller key: kept");
+        assert_eq!(waits.order(usize::MAX), vec![(key('0'), 10), (key('a'), 10)]);
+        assert!(!waits.record(&key('d'), 9), "a cap filled by bigger waits ignores smaller ones");
+        // `order`'s limit takes the longest waits.
+        assert_eq!(waits.order(1), vec![(key('0'), 10)]);
+    }
+
+    /// The waits file: a documented header, then `key us` lines, longest first;
+    /// a torn line, a key of another shape, a zero or missing wait and comment
+    /// lines are left out, and what was written parses back.
+    #[test]
+    fn the_waits_manifest_round_trips_and_leaves_bad_lines_out() {
+        let key = |c: char| c.to_string().repeat(32);
+        let mut waits = WaitedRanking::new(WAITED_MAX);
+        assert!(waits.record(&key('a'), 700));
+        assert!(waits.record(&key('b'), 2_000));
+        let text = waits.to_file();
+        assert!(text.starts_with("# "), "a documented header: {:?}", text.lines().next());
+        assert!(text.contains("VICTORY_PREWARM_RANKED=0"), "the header names the switch: {text}");
+        let parsed = WaitedRanking::parse(&text, WAITED_MAX);
+        assert_eq!(parsed, waits, "the manifest round trips");
+        assert_eq!(parsed.order(1), vec![(key('b'), 2_000)], "longest first");
+        // A torn end, another shape of key, a zero wait, no wait at all, a
+        // header line.
+        let listed = format!("# older line\n\n{} 5\n{} 0\nshort 10\n{} nope\n{} 9 99\n", key('c'), key('c'), key('c'), key('c'));
+        let parsed = WaitedRanking::parse(&listed, WAITED_MAX);
+        assert_eq!(parsed.order(usize::MAX), vec![(key('c'), 5)]);
+        // More lines than the cap: the longest waits win.
+        let many: String = ('0'..='9')
+            .enumerate()
+            .map(|(n, c)| format!("{} {}\n", c.to_string().repeat(32), n + 1))
+            .collect();
+        let parsed = WaitedRanking::parse(&many, 3);
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(parsed.order(1), vec![('9'.to_string().repeat(32), 10)]);
+        // Nothing recorded: an empty ranking writes only its header.
+        let empty = WaitedRanking::new(WAITED_MAX);
+        assert_eq!(WaitedRanking::parse(&empty.to_file(), WAITED_MAX), empty);
+        assert!(empty.is_empty());
+    }
+
+    /// `VICTORY_PREWARM_RANKED` is on unless `0`, and
+    /// `VICTORY_PREWARM_RANKED_MAX` takes a count (default 128) capped by the
+    /// waits kept (0: no prewarm).
+    #[test]
+    fn the_prewarm_switch_and_its_batch_cap_have_defaults() {
+        assert!(ranked_on_from(None));
+        assert!(ranked_on_from(Some("1")));
+        assert!(ranked_on_from(Some(" 2 ")));
+        assert!(!ranked_on_from(Some("0")));
+        assert!(!ranked_on_from(Some(" 0 ")));
+        assert_eq!(RANKED_MAX_DEFAULT, 128);
+        assert_eq!(ranked_max_from(None), RANKED_MAX_DEFAULT);
+        assert_eq!(ranked_max_from(Some("64")), 64);
+        assert_eq!(ranked_max_from(Some(" 1 ")), 1);
+        assert_eq!(ranked_max_from(Some("0")), 0);
+        assert_eq!(ranked_max_from(Some("nonsense")), RANKED_MAX_DEFAULT);
+        assert_eq!(ranked_max_from(Some("-3")), RANKED_MAX_DEFAULT);
+        assert_eq!(ranked_max_from(Some("1000000")), WAITED_MAX);
     }
 }
