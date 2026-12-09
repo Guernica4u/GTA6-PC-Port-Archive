@@ -20,6 +20,10 @@ pub mod achieve;
 pub mod antilag;
 #[cfg(windows)]
 mod ambient;
+/// Our stand-in compute work on the async compute queue
+/// (`VICTORY_ASYNC_COMPUTE=1`), beside the drawing queue.
+#[cfg(windows)]
+mod async_compute;
 #[cfg(windows)]
 mod lightprobe;
 #[cfg(windows)]

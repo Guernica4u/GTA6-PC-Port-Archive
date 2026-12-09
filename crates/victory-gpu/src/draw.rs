@@ -5163,8 +5163,20 @@ impl State {
     }
 
     /// The stand-in for the indirect light after a dispatch of `p`
-    /// (`crate::ambient`). Whether it recorded anything.
+    /// (`crate::ambient`). Whether it recorded anything. A recorded stand-in
+    /// is noted on the list, for the routing layer (`crate::async_compute`:
+    /// the title submission carrying stand-ins may go to the async compute
+    /// queue).
     fn ambient(&self, list: &HostList, p: &HostPipeline, role: crate::ambient::Role, groups: [u32; 3]) -> bool {
+        let recorded = self.record_ambient(list, p, role, groups);
+        if recorded {
+            list.note_standin();
+        }
+        recorded
+    }
+
+    /// [`State::ambient`]'s recording.
+    fn record_ambient(&self, list: &HostList, p: &HostPipeline, role: crate::ambient::Role, groups: [u32; 3]) -> bool {
         use crate::ambient::{
             AIR, ALPHA, DEPTH, GBUF_NORMAL, LASER_LIST, LASER_MASK, LASER_OUT, LIGHT, LIGHT_CB, LIGHT_COLORS,
             LIGHT_LIST, PARTICLE_COUNTS, PARTICLE_EMITTERS, PARTICLE_STATE, PROBE_HEADERS, PROBE_RAY_DIST,

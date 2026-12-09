@@ -400,6 +400,7 @@ impl Meter {
             skip_empty_line(frames);
             joints::line(frames);
             crate::queues::line(frames);
+            crate::async_compute::line(frames);
             crate::finals::line(frames);
             #[cfg(feature = "diagnostics")]
             spans::line(frames);

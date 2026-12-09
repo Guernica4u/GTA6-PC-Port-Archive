@@ -2127,6 +2127,11 @@ pub(crate) struct HostList {
     hudless: std::sync::atomic::AtomicBool,
     /// Frame generation's prepare pass on it (0: none).
     prepared: std::sync::atomic::AtomicU64,
+    /// Our compute stand-in dispatches recorded on it since its last reset
+    /// (`crate::ambient`): the routing layer routes a title submission that
+    /// carries them onto the async compute queue (`crate::async_compute`).
+    /// Only counted with `VICTORY_ASYNC_COMPUTE=1`.
+    standins: std::sync::atomic::AtomicU32,
     /// R2 submission-time preparation attached when this list is submitted
     /// (`prep`): carries pre-folded `ListFront`, early ask, early textures/fills,
     /// and M4 timing through `Detached`, `split`, and `Joined`.
@@ -6138,6 +6143,7 @@ impl Host {
                 title_state_lost: std::sync::atomic::AtomicBool::new(false),
                 hudless: std::sync::atomic::AtomicBool::new(false),
                 prepared: std::sync::atomic::AtomicU64::new(0),
+                standins: std::sync::atomic::AtomicU32::new(0),
                 prep: Mutex::new(None),
                 timings: OnceLock::new(),
                 allocator,
@@ -6895,7 +6901,7 @@ impl Host {
         // fetch goes, is what the fetch is known to run behind.)
         let ahead = match copy_queue {
             Some(_) => 0,
-            None if crate::queues::enabled()
+            None if (crate::queues::enabled() || crate::async_compute::armed())
                 && line().target[crate::queues::COMPUTE] > unsafe { self.compute_fence.GetCompletedValue() } =>
             {
                 0
@@ -8269,12 +8275,37 @@ impl Host {
         PREP_PHASE_US[1].fetch_add(t_front_end.saturating_duration_since(t_ask_end).as_micros() as u64, Ordering::Relaxed);
         stage.next("submit: the lists' steps");
         let valid_fills = turn_prep.as_ref().map(|tp| &tp.valid_fills);
+        // Our stand-in compute work (`crate::async_compute`): a title compute
+        // submission that carries it may go to the async compute queue on its
+        // own, beside the drawing queue; every other submission keeps the
+        // queue it had. Decided before the `touch` summary, which only the
+        // two-queues case needs.
+        let routing = crate::async_compute::armed();
         let mut queue_idx = if late && !OWN_LIST.get() {
             crate::queues::for_kind(current_title_queue_kind())
         } else {
             crate::queues::GRAPHICS
         };
-        let dual_queues = late && crate::queues::enabled();
+        let mut routed_selective = false;
+        if routing && late && !OWN_LIST.get() {
+            let standins: u32 = runs.iter().map(|list| list.standins()).sum();
+            let routed = crate::async_compute::decide(
+                current_title_queue_kind(),
+                crate::async_compute::Unit::Submission { standins },
+                crate::async_compute::budget_left(),
+                &crate::async_compute::Switches::current(late),
+            );
+            crate::async_compute::record(&routed, standins);
+            // The existing queue switch already put every compute submission
+            // on the async queue; only a decision of our own moves one.
+            if let crate::async_compute::Queue::AsyncCompute = routed.queue
+                && routed.selective()
+            {
+                queue_idx = crate::queues::COMPUTE;
+                routed_selective = true;
+            }
+        }
+        let dual_queues = late && (crate::queues::enabled() || routing);
         let mut touch = (dual_queues && !OWN_LIST.get()).then(|| {
             let mut textures = Vec::new();
             let mut reads = Vec::new();
@@ -8538,6 +8569,12 @@ impl Host {
             if dual_queues && queue_idx == crate::queues::COMPUTE && pre_sync.is_some() {
                 queue_idx = crate::queues::GRAPHICS;
             }
+            if queue_idx == crate::queues::GRAPHICS {
+                // A submission our switch had routed had to run on the
+                // drawing queue after all: the fence plan of `crate::async_compute`
+                // is not for it.
+                routed_selective = false;
+            }
             let (mut pre_wait_compute, pre_sync_signal, mut wait_other, mut wait_why) =
                 (0u64, 0u64, 0u64, crate::queues::WHY_SHARED);
             if dual_queues {
@@ -8593,6 +8630,37 @@ impl Host {
                     .is_some_and(|t| t.has_uploads || t.textures.iter().any(|&(_, mutated)| mutated))
             {
                 self.sends_at[queue_idx].store(this_fence, Ordering::Release);
+            }
+            // A stand-in submission routed by our switch (`crate::async_compute`):
+            // the wait for what it reads is the host's proven cross-queue
+            // wait (`FlightTouch` conflicts, `sends_at` uploads, setup syncs:
+            // `wait_other` above), or the whole drawing queue's target with
+            // `VICTORY_ASYNC_COMPUTE_STRICT=1` for bisecting a hazard; and the
+            // drawing queue waits for this submission before its next one
+            // reads the results (`sends_at`). Both values are from the one
+            // counter under this lock, so the wait edges stay acyclic
+            // (`FencePlan::ordered`).
+            if routed_selective && queue_idx == crate::queues::COMPUTE {
+                let wait = if crate::async_compute::strict() {
+                    line().target[crate::queues::GRAPHICS]
+                } else {
+                    wait_other
+                };
+                let plan = crate::async_compute::FencePlan::for_standins(wait, this_fence);
+                if plan.ordered() {
+                    if plan.wait_graphics > wait_other {
+                        wait_other = plan.wait_graphics;
+                        wait_why = crate::queues::WHY_SHARED;
+                    }
+                    self.sends_at[crate::queues::COMPUTE].store(plan.signal_compute, Ordering::Release);
+                    crate::async_compute::record_plan(plan);
+                } else if plan.signal_compute > 0 {
+                    // (Should not happen: one counter under this lock.) Keep
+                    // the signal the drawing queue reads by, drop the wait
+                    // rather than risk a cycle.
+                    self.sends_at[crate::queues::COMPUTE].store(plan.signal_compute, Ordering::Release);
+                    crate::async_compute::record_invalid_plan();
+                }
             }
             #[cfg(feature = "diagnostics")]
             if let Some([front, behind]) = self.span_lists() {
@@ -9163,6 +9231,21 @@ impl Host {
 }
 
 impl HostList {
+    /// Counts one of our compute stand-in dispatches recorded into this list
+    /// (`crate::ambient`; the routing layer routes a title submission that
+    /// carries them, `crate::async_compute`). Only counted with
+    /// `VICTORY_ASYNC_COMPUTE=1`: with it off nothing reads the count.
+    pub(crate) fn note_standin(&self) {
+        if crate::async_compute::armed() {
+            self.standins.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Our compute stand-in dispatches recorded into it since its last reset.
+    pub(crate) fn standins(&self) -> u32 {
+        self.standins.load(Ordering::Relaxed)
+    }
+
     /// The timestamp heap and its read-back buffer (diagnostics, timing on).
     #[cfg(feature = "diagnostics")]
     fn stamps(&self) -> Option<&(ID3D12QueryHeap, ID3D12Resource)> {
@@ -9427,6 +9510,7 @@ impl HostList {
         self._alive.used();
         self.hudless.store(false, Ordering::Release);
         self.prepared.store(0, Ordering::Release);
+        self.standins.store(0, Ordering::Release);
         if let Some((prep, _)) = self.prep.lock().unwrap_or_else(|e| e.into_inner()).take() {
             prep.finish_for_turn();
         }

@@ -251,6 +251,8 @@ Useful `-More` overrides:
 | `VICTORY_COMING_WAITS = '0'` | Disable deferring texture uploads whose pages are actively written by DirectStorage |
 | `VICTORY_QUEUE_MARKS = '0'` / `VICTORY_QUEUE_BATCH = '0'` | Take the texture queue's lock every time, as before (on: its marks say which slots it holds without the lock), or tell it what the upload pass found slot by slot rather than in a batch (`VICTORY_QUEUE_BATCH_MAX`, 64, sets a batch) |
 | `VICTORY_AMBIENT = '0'` / `VICTORY_REFLECT_STANDIN = '0'` | Disable the no-RT indirect light or reflection stand-ins |
+| `VICTORY_ASYNC_COMPUTE = '1'` | Route the title's compute submissions that carry our own no-RT stand-in work (ambient/GI/reflection) onto the host's second (async compute) queue beside the drawing queue, leaving the rest of the title's compute work where it was. Off by default: the stand-ins stay in the title's submissions, as before. Needs submissions sent ahead (`VICTORY_LATE_WAIT = '1'` or `VICTORY_RELAY = '1'`); with `VICTORY_ASYNC_COMPUTE_QUEUE = '1'` every compute submission is routed anyway and this only accounts the stand-in ones and their fence plan. Bounded by `VICTORY_ASYNC_COMPUTE_MAX` (default 4 a frame, `'0'` routes none); `VICTORY_ASYNC_COMPUTE_STRICT = '1'` waits for the whole drawing queue before each routed submission instead of the conflicts the host proves (for bisecting a hazard, no overlap left); `VICTORY_ONE_QUEUE = '1'` wins. The in-game A/B is owed (see [Ray tracing](#ray-tracing)) |
+| `VICTORY_ASYNC_COMPUTE_QUEUE = '1'` | The existing switch: the title's compute-queue submissions run on a second `D3D12_COMMAND_LIST_TYPE_DIRECT` queue, ordered against the drawing queue by GPU fence waits (`Host::order`), so compute lists overlap the drawing queue. Off by default (`'0'`); `VICTORY_ONE_QUEUE = '1'` sends everything to the drawing queue |
 | `VICTORY_AIM_VIGNETTE = '0'` / `VICTORY_DARK_EDGES = '0'` | Leave out the title's darker vignette when aiming or moving fast, and the dark screen-edge gradient (restart the game after changing either) |
 | `VICTORY_TINT_LOOP_FIX = '0'` | Disable the tint-lookup fix for the house-repairs freeze (on by default for the retail title build) |
 | `VICTORY_KEEP_GAME_TAA = '1'` | Keep the title's own TAA when DLSS/FSR is active. Off by default: while an upscaler answers, the title's TAA is forced to 0 (no TAA, no jitter; the upscaler filters temporally), unless a `taa` level is set in the Graphics tab or by `VICTORY_TITLE_QUALITY` |
@@ -599,6 +601,26 @@ frame generation (FSR / DLSS) works on the HDR10 swap chain.
   shading, fixed `ProbeRayMiss` lookup, and night light pop-in fixes so outdoor lighting
   stays untouched while dark interiors and glass reflections remain cleanly lit without
   ray tracing.
+- **Stand-in compute on the async compute queue (`VICTORY_ASYNC_COMPUTE=1`, off by default):**
+  the stand-ins are recorded into the title's own command lists, at the point of the
+  dispatch they stand in for, so there is no clean point to lift a single pass out (the
+  list's later commands may read what it wrote). What can move is the whole title compute
+  submission that carries the stand-ins: with the switch on and submissions sent ahead
+  (`VICTORY_LATE_WAIT=1` or `VICTORY_RELAY=1`), those submissions run on the second queue
+  while the rest of the title's compute work keeps the drawing queue. The compute
+  submission waits for the drawing queue before it runs (the conflicts and uploads the host
+  proves it reads; `VICTORY_ASYNC_COMPUTE_STRICT=1` waits for everything instead, for
+  bisecting) and the drawing queue waits for it before its next submission reads the
+  results, all by GPU fence (`Host::order` / `sends_at`). Bounded to 4 a frame
+  (`VICTORY_ASYNC_COMPUTE_MAX`), and it falls back to the drawing queue whenever a
+  dependency cannot be proven. This is the slice of revive PR #280 (async compute for
+  SSAO/SSR/volumetrics/post) that can be done without re-recording the title's lists;
+  #280 was closed on HOLD for needing a rebase and an in-game A/B, and that A/B is
+  still owed here: nothing in this switch has been measured in the title. The
+  host's existing `VICTORY_ASYNC_COMPUTE_QUEUE` documents the second *direct* queue as
+  ~0.0 overlap on WDDM while adding cross-queue waits, so this slice is what makes the
+  selected stand-in work and its fence plan possible and measurable; it is not a win
+  claimed before the A/B.
 
 ---
 

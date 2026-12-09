@@ -20,6 +20,16 @@
 //!
 //! Kill-switch: `VICTORY_ASYNC_COMPUTE_QUEUE=0` (or `VICTORY_ONE_QUEUE=1`)
 //! sends every submission to the graphics queue.
+//!
+//! `VICTORY_ASYNC_COMPUTE=1` (`crate::async_compute`) is a narrower opt-in on
+//! top of this: it routes only the title's compute submissions that carry our
+//! own stand-in work (`crate::ambient`) to [`COMPUTE`], even when this switch
+//! is off, and leaves every other submission where it would have gone. With
+//! both on, every compute submission is routed by this switch and the narrow
+//! one only accounts the stand-in submissions and their fence plan.
+//! `VICTORY_ONE_QUEUE=1` wins over both. Neither does anything without
+//! submissions sent ahead (`VICTORY_LATE_WAIT=1`/`VICTORY_RELAY=1`): a
+//! synchronous submission is waited for where it is made.
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
