@@ -7,6 +7,7 @@
 mod achievements;
 mod agility;
 mod choices;
+mod json;
 mod last_run;
 mod overrides;
 mod pagefile;
@@ -14,6 +15,7 @@ mod profile_dialog;
 mod ram;
 mod shader_pack;
 mod support;
+mod updater;
 mod window;
 
 use std::collections::BTreeMap;
@@ -1038,6 +1040,9 @@ pub(crate) fn run() -> Result<()> {
         focus_existing_launcher();
         return Ok(());
     };
+    // An in-app update renamed the previous executable aside; this start is the
+    // restart that makes it deletable.
+    updater::cleanup_previous();
     // Read the DIMMs' rated and configured speeds once, before the window
     // opens (the window's banner uses the same cached answer).
     if let Some(advice) = ram::diagnostic() {

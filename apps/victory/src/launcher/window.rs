@@ -45,6 +45,7 @@ use super::pagefile::{self, PagefileHealth, PagefileInfo};
 use super::profile_dialog;
 use super::ram;
 use super::shader_pack::{self, InstallStats as ShaderPackStats, ReleaseInfo as ShaderPackRelease};
+use super::updater;
 use super::{
     BUSY, CANCELLED, CANCELLED_CODE, CacheHealth, Job, Progress, TITLE, cancel, detected_gpus, fmt_num, home, keep,
     kept, load_save_profiles, probe_cache, selected_gpu, start, wide,
@@ -64,8 +65,12 @@ const CACHE_CLEAR_DONE: u32 = WM_APP + 4;
 static CACHE_CLEAR_RESULT: Mutex<Option<CacheClearReport>> = Mutex::new(None);
 /// Background GitHub release update check finished.
 const UPDATE_DONE: u32 = WM_APP + 5;
+/// Background in-app update download and swap finished.
+const UPDATE_INSTALLED: u32 = WM_APP + 9;
 static UPDATE_CHECKING: AtomicBool = AtomicBool::new(false);
-static UPDATE_RESULT: Mutex<Option<Result<(String, String), String>>> = Mutex::new(None);
+static UPDATE_INSTALLING: AtomicBool = AtomicBool::new(false);
+static UPDATE_RESULT: Mutex<Option<Result<updater::Release, String>>> = Mutex::new(None);
+static UPDATE_INSTALL_RESULT: Mutex<Option<Result<updater::Installed, String>>> = Mutex::new(None);
 /// Startup check for first-launch optimized shader pack offer / update check.
 const SHADER_PACK_CHECK: u32 = WM_APP + 6;
 /// Background optimized shader pack download & extraction finished.
@@ -78,7 +83,6 @@ static SHADER_PACK_UPDATE_RESULT: Mutex<Option<ShaderPackRelease>> = Mutex::new(
 
 const RELEASES_PREFIX: &str = "https://github.com/ReTerryDavis/ReVIctory/releases/";
 const RELEASES_FALLBACK: &str = "https://github.com/ReTerryDavis/ReVIctory/releases/latest";
-const MAX_RELEASE_BODY_BYTES: usize = 256 * 1024;
 
 struct CacheClearReport {
     freed_bytes: u64,
@@ -970,11 +974,22 @@ fn usable(what: What, c: &Choices, cache: CacheHealth, has_progress: bool) -> bo
             !BUSY.load(Ordering::Acquire) && !profiles::is_default_name(&c.save_profile)
         }
         What::HomePlay | What::DockPlay => {
-            (!BUSY.load(Ordering::Acquire) && !matches!(cache, CacheHealth::Checking)) || has_progress
+            (!BUSY.load(Ordering::Acquire)
+                && !UPDATE_INSTALLING.load(Ordering::Acquire)
+                && !matches!(cache, CacheHealth::Checking))
+                || has_progress
         }
-        What::Shaders | What::WarmAll | What::ShaderPack => !BUSY.load(Ordering::Acquire),
-        What::ClearCaches => !BUSY.load(Ordering::Acquire) && !matches!(cache, CacheHealth::Checking),
-        What::CheckUpdates => !UPDATE_CHECKING.load(Ordering::Acquire),
+        What::Shaders | What::WarmAll | What::ShaderPack => {
+            !BUSY.load(Ordering::Acquire) && !UPDATE_INSTALLING.load(Ordering::Acquire)
+        }
+        What::ClearCaches => {
+            !BUSY.load(Ordering::Acquire)
+                && !UPDATE_INSTALLING.load(Ordering::Acquire)
+                && !matches!(cache, CacheHealth::Checking)
+        }
+        What::CheckUpdates => {
+            !UPDATE_CHECKING.load(Ordering::Acquire) && !UPDATE_INSTALLING.load(Ordering::Acquire)
+        }
         What::OverrideClearAll => !overrides::parse_extra(&c.extra).is_empty(),
         _ => true,
     }
@@ -4051,24 +4066,6 @@ fn tree_bytes(dir: &Path) -> u64 {
     total
 }
 
-/// Extracts a plain JSON string property (`"name":"value"` or `"name": "value"`).
-fn json_string_field(text: &str, name: &str) -> Option<String> {
-    let key = format!("\"{name}\"");
-    let mut rest = text;
-    while let Some(pos) = rest.find(&key) {
-        let after_key = &rest[pos + key.len()..];
-        let trimmed = after_key.trim_start();
-        if let Some(after_colon) = trimmed.strip_prefix(':') {
-            let value_start = after_colon.trim_start();
-            if let Some(inner) = value_start.strip_prefix('"') {
-                return inner.split('"').next().map(str::to_owned);
-            }
-        }
-        rest = after_key;
-    }
-    None
-}
-
 /// Ensures any release URL passed to `ShellExecuteW` stays on this repo's
 /// HTTPS GitHub releases path without whitespace or control characters.
 fn safe_release_url(url: &str) -> String {
@@ -4078,136 +4075,6 @@ fn safe_release_url(url: &str) -> String {
         url.to_owned()
     } else {
         RELEASES_FALLBACK.to_owned()
-    }
-}
-
-/// `GET` the newest release: `(tag, release page)`.
-fn latest_release() -> Result<(String, String), String> {
-    use windows_sys::Win32::Networking::WinHttp::*;
-    // SAFETY: handles are checked before use, buffers are sized accurately, and every string is NUL-terminated.
-    unsafe {
-        let agent = wide("ReVIctory");
-        let session = WinHttpOpen(agent.as_ptr(), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, null(), null(), 0);
-        if session.is_null() {
-            return Result::Err(std::io::Error::last_os_error().to_string());
-        }
-        WinHttpSetTimeouts(session, 5_000, 5_000, 10_000, 10_000);
-        let host = wide("api.github.com");
-        let connect = WinHttpConnect(session, host.as_ptr(), 443, 0);
-        if connect.is_null() {
-            let err = std::io::Error::last_os_error().to_string();
-            WinHttpCloseHandle(session);
-            return Result::Err(err);
-        }
-        let verb = wide("GET");
-        let path = wide("/repos/ReTerryDavis/ReVIctory/releases/latest");
-        let request = WinHttpOpenRequest(connect, verb.as_ptr(), path.as_ptr(), null(), null(), null(), WINHTTP_FLAG_SECURE);
-        if request.is_null() {
-            let err = std::io::Error::last_os_error().to_string();
-            WinHttpCloseHandle(connect);
-            WinHttpCloseHandle(session);
-            return Result::Err(err);
-        }
-        let answer = (|| {
-            if WinHttpSendRequest(request, null(), 0, null(), 0, 0, 0) == 0 {
-                return Result::Err(std::io::Error::last_os_error().to_string());
-            }
-            if WinHttpReceiveResponse(request, null_mut()) == 0 {
-                return Result::Err(std::io::Error::last_os_error().to_string());
-            }
-            let mut status_code = 0u32;
-            let mut status_len = size_of::<u32>() as u32;
-            if WinHttpQueryHeaders(
-                request,
-                WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-                null(),
-                (&mut status_code as *mut u32).cast(),
-                &mut status_len,
-                null_mut(),
-            ) == 0
-            {
-                return Result::Err(std::io::Error::last_os_error().to_string());
-            }
-            if status_code != 200 {
-                return Result::Err(format!("GitHub returned HTTP {status_code}"));
-            }
-            let mut body: Vec<u8> = Vec::new();
-            loop {
-                let mut available = 0u32;
-                if WinHttpQueryDataAvailable(request, &mut available) == 0 {
-                    return Result::Err(std::io::Error::last_os_error().to_string());
-                }
-                if available == 0 {
-                    break;
-                }
-                let remaining = MAX_RELEASE_BODY_BYTES.saturating_sub(body.len());
-                if remaining == 0 {
-                    break;
-                }
-                let to_read = (available as usize).min(remaining);
-                let mut chunk = vec![0u8; to_read];
-                let mut read = 0u32;
-                if WinHttpReadData(request, chunk.as_mut_ptr().cast(), to_read as u32, &mut read) == 0 {
-                    return Result::Err(std::io::Error::last_os_error().to_string());
-                }
-                if read == 0 {
-                    break;
-                }
-                chunk.truncate(read as usize);
-                body.extend_from_slice(&chunk);
-            }
-            let text = String::from_utf8_lossy(&body);
-            match (json_string_field(&text, "tag_name"), json_string_field(&text, "html_url")) {
-                (Some(tag), Some(url)) if !tag.is_empty() => Result::Ok((tag, safe_release_url(&url))),
-                _ => Result::Err("the release page's answer had no tag or link".to_owned()),
-            }
-        })();
-        WinHttpCloseHandle(request);
-        WinHttpCloseHandle(connect);
-        WinHttpCloseHandle(session);
-        answer
-    }
-}
-
-/// Parses a semver-like version string into `(normalized_core_parts, prerelease)`.
-fn parse_version(version: &str) -> Option<(Vec<u32>, Option<&str>)> {
-    let trimmed = version.trim().trim_start_matches(['v', 'V']);
-    let without_build = trimmed.split('+').next()?;
-    let (core, prerelease) = match without_build.split_once('-') {
-        Some((c, pre)) if !pre.is_empty() => (c, Some(pre)),
-        Some((c, _)) => (c, None),
-        None => (without_build, None),
-    };
-    let mut parts = Vec::new();
-    for seg in core.split('.') {
-        if seg.is_empty() {
-            return None;
-        }
-        parts.push(seg.parse::<u32>().ok()?);
-    }
-    if parts.is_empty() {
-        return None;
-    }
-    while parts.len() > 1 && parts.last() == Some(&0) {
-        parts.pop();
-    }
-    Some((parts, prerelease))
-}
-
-/// Whether `tag` ("v0.5.1") is a newer version than `current` ("0.5.0").
-fn newer_release(tag: &str, current: &str) -> bool {
-    let (Some((tag_core, tag_pre)), Some((cur_core, cur_pre))) =
-        (parse_version(tag), parse_version(current))
-    else {
-        return false;
-    };
-    if tag_core != cur_core {
-        return tag_core > cur_core;
-    }
-    match (tag_pre, cur_pre) {
-        (None, Some(_)) => true,
-        (Some(_), None) | (None, None) => false,
-        (Some(a), Some(b)) => a > b,
     }
 }
 
@@ -4221,10 +4088,56 @@ fn check_updates(window: HWND) {
     again(window);
     let hwnd = window as usize;
     std::thread::spawn(move || {
-        let result = latest_release();
+        let result = updater::fetch_latest();
         *UPDATE_RESULT.lock().unwrap_or_else(|e| e.into_inner()) = Some(result);
         // SAFETY: posting our completion message back to our own launcher window.
         unsafe { PostMessageW(hwnd as HWND, UPDATE_DONE, 0, 0) };
+    });
+}
+
+/// Opens a release page in the default browser.
+fn open_release_page(window: HWND, url: &str) {
+    let url = safe_release_url(url);
+    let operation = wide("open");
+    // SAFETY: STA COM init + a validated HTTPS GitHub releases URL on the UI thread.
+    unsafe {
+        let _ = CoInitializeEx(null(), (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32);
+        ShellExecuteW(
+            window,
+            operation.as_ptr(),
+            wide(&url).as_ptr(),
+            null(),
+            null(),
+            SW_SHOWNORMAL,
+        );
+    }
+}
+
+/// Downloads, verifies and swaps in `release` on a worker thread; the result is
+/// marshalled back to the UI thread (`UPDATE_INSTALLED`) to display safely.
+fn install_update(window: HWND, release: updater::Release) {
+    if UPDATE_INSTALLING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    status(
+        window,
+        &format!(
+            "Downloading and verifying update {} ({} bytes)...",
+            release.tag,
+            release
+                .assets
+                .iter()
+                .find(|asset| asset.name.eq_ignore_ascii_case(updater::EXE_ASSET))
+                .map_or(0, |asset| asset.size)
+        ),
+    );
+    again(window);
+    let hwnd = window as usize;
+    std::thread::spawn(move || {
+        let result = updater::install(&release, |_, _| {});
+        *UPDATE_INSTALL_RESULT.lock().unwrap_or_else(|e| e.into_inner()) = Some(result);
+        // SAFETY: posting our completion message back to our own launcher window.
+        unsafe { PostMessageW(hwnd as HWND, UPDATE_INSTALLED, 0, 0) };
     });
 }
 fn act(window: HWND, what: What) {
@@ -5081,6 +4994,7 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
             // SAFETY: standard Win32 window state queries on the UI thread.
             let visible = unsafe { IsWindow(window) != 0 && IsWindowVisible(window) != 0 };
             let title = wide("ReVIctory - Updates");
+            let version = env!("CARGO_PKG_VERSION");
             match result {
                 Result::Err(error) => {
                     status(window, "Could not check for updates.");
@@ -5090,41 +5004,93 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
                         unsafe { MessageBoxW(window, text.as_ptr(), title.as_ptr(), MB_OK | MB_ICONWARNING) };
                     }
                 }
-                Result::Ok((tag, url)) if newer_release(&tag, env!("CARGO_PKG_VERSION")) => {
-                    status(window, &format!("Update available: {tag}."));
-                    if visible {
-                        let text = wide(&format!(
-                            "A newer release is available: {tag} (this build is v{}).\n\nOpen its release page?",
-                            env!("CARGO_PKG_VERSION")
-                        ));
-                        // SAFETY: our window and NUL-terminated strings on the UI thread.
-                        let answer = unsafe {
-                            MessageBoxW(window, text.as_ptr(), title.as_ptr(), MB_YESNO | MB_ICONINFORMATION)
-                        };
-                        if answer == IDYES {
-                            let url = safe_release_url(&url);
-                            let operation = wide("open");
-                            // SAFETY: STA COM init + validated HTTPS GitHub releases URL on the UI thread.
-                            unsafe {
-                                let _ = CoInitializeEx(null(), (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32);
-                                ShellExecuteW(
-                                    window,
-                                    operation.as_ptr(),
-                                    wide(&url).as_ptr(),
-                                    null(),
-                                    null(),
-                                    SW_SHOWNORMAL,
-                                );
+                Result::Ok(release) => match updater::check(version, release) {
+                    updater::Check::UpToDate => {
+                        status(window, &format!("Up to date (v{version})."));
+                        if visible {
+                            let text = wide(&format!("This build is up to date (v{version})."));
+                            // SAFETY: our window and NUL-terminated strings on the UI thread.
+                            unsafe { MessageBoxW(window, text.as_ptr(), title.as_ptr(), MB_OK | MB_ICONINFORMATION) };
+                        }
+                    }
+                    updater::Check::Available(release) => {
+                        let tag = release.tag.clone();
+                        status(window, &format!("Update available: {tag}."));
+                        if !visible {
+                            return 0;
+                        }
+                        match updater::select(&release) {
+                            Result::Ok(_) => {
+                                let text = wide(&format!(
+                                    "A newer release is available: {tag} (this build is v{version}).\n\n\
+                                     Download it, verify its SHA-256 and install it now? The running \
+                                     version is kept until the next start.\n\n\
+                                     Choose No to open the release page instead."
+                                ));
+                                // SAFETY: our window and NUL-terminated strings on the UI thread.
+                                let answer = unsafe {
+                                    MessageBoxW(window, text.as_ptr(), title.as_ptr(), MB_YESNO | MB_ICONINFORMATION)
+                                };
+                                if answer == IDYES {
+                                    install_update(window, release);
+                                } else {
+                                    open_release_page(window, &release.html_url);
+                                }
+                            }
+                            Result::Err(error) => {
+                                let text = wide(&format!(
+                                    "A newer release is available: {tag} (this build is v{version}).\n\n\
+                                     The launcher installs only a release whose download it can verify, \
+                                     and this one cannot be verified: {error}\n\nOpen its release page?"
+                                ));
+                                // SAFETY: our window and NUL-terminated strings on the UI thread.
+                                let answer = unsafe {
+                                    MessageBoxW(window, text.as_ptr(), title.as_ptr(), MB_YESNO | MB_ICONINFORMATION)
+                                };
+                                if answer == IDYES {
+                                    open_release_page(window, &release.html_url);
+                                }
                             }
                         }
                     }
-                }
-                Result::Ok(_) => {
-                    status(window, &format!("Up to date (v{}).", env!("CARGO_PKG_VERSION")));
+                },
+            }
+            0
+        }
+        UPDATE_INSTALLED => {
+            UPDATE_INSTALLING.store(false, Ordering::Release);
+            again(window);
+            let Some(result) = UPDATE_INSTALL_RESULT.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+                return 0;
+            };
+            // SAFETY: standard Win32 window state queries on the UI thread.
+            let visible = unsafe { IsWindow(window) != 0 && IsWindowVisible(window) != 0 };
+            let title = wide("ReVIctory - Updates");
+            match result {
+                Result::Ok(installed) => {
+                    status(
+                        window,
+                        &format!("Update {} installed; restart ReVIctory to use it.", installed.tag),
+                    );
                     if visible {
-                        let text = wide(&format!("This build is up to date (v{}).", env!("CARGO_PKG_VERSION")));
+                        let text = wide(&format!(
+                            "ReVIctory {} was downloaded, verified and put in place.\n\n\
+                             Close and open ReVIctory again to run it. The version you were running \
+                             is deleted on the next start.",
+                            installed.tag
+                        ));
                         // SAFETY: our window and NUL-terminated strings on the UI thread.
                         unsafe { MessageBoxW(window, text.as_ptr(), title.as_ptr(), MB_OK | MB_ICONINFORMATION) };
+                    }
+                }
+                Result::Err(error) => {
+                    status(window, "The update could not be installed.");
+                    if visible {
+                        let text = wide(&format!(
+                            "The update could not be installed:\n{error}\n\nThe running version was left as it was."
+                        ));
+                        // SAFETY: our window and NUL-terminated strings on the UI thread.
+                        unsafe { MessageBoxW(window, text.as_ptr(), title.as_ptr(), MB_OK | MB_ICONWARNING) };
                     }
                 }
             }
@@ -5150,6 +5116,12 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
             0
         }
         WM_CLOSE => {
+            // The executable is being replaced; closing now would kill the
+            // process between the two renames.
+            if UPDATE_INSTALLING.load(Ordering::Acquire) {
+                say(window, "An update is being downloaded and verified. Wait for it to finish.");
+                return 0;
+            }
             if BUSY.load(Ordering::Acquire) {
                 let msg = if with(|s| s.progress.is_some()).unwrap_or(false) {
                     "A shader or pipeline build is running. Click CANCEL first, or wait for it to finish."
@@ -6048,20 +6020,6 @@ mod tests {
     }
 
     #[test]
-    fn newer_release_handles_semver_trailing_zeros_and_prereleases() {
-        assert!(newer_release("v0.5.1", "0.5.0"));
-        assert!(newer_release("v0.10.0", "0.5.9"));
-        assert!(!newer_release("v0.5.0", "0.5.0"));
-        assert!(!newer_release("v0.5.0.0", "0.5.0"));
-        assert!(!newer_release("v0.5", "0.5.0"));
-        assert!(!newer_release("v0.5.0-rc1", "0.5.0"));
-        assert!(newer_release("v0.5.0", "0.5.0-rc1"));
-        assert!(newer_release("v0.5.1-rc1", "0.5.0"));
-        assert!(newer_release("v0.5.0-rc2", "0.5.0-rc1"));
-        assert!(!newer_release("not-a-version", "0.5.0"));
-    }
-
-    #[test]
     fn safe_release_url_restricts_to_repo_releases() {
         let valid = "https://github.com/ReTerryDavis/ReVIctory/releases/tag/v0.5.1";
         assert_eq!(safe_release_url(valid), valid);
@@ -6072,17 +6030,6 @@ mod tests {
             safe_release_url("https://github.com/ReTerryDavis/ReVIctory/releases/tag/v1.0.0 foo"),
             RELEASES_FALLBACK
         );
-    }
-
-    #[test]
-    fn json_string_field_extracts_tag_and_url() {
-        let sample = r#"{"tag_name": "v0.6.0", "html_url":"https://github.com/ReTerryDavis/ReVIctory/releases/tag/v0.6.0"}"#;
-        assert_eq!(json_string_field(sample, "tag_name").as_deref(), Some("v0.6.0"));
-        assert_eq!(
-            json_string_field(sample, "html_url").as_deref(),
-            Some("https://github.com/ReTerryDavis/ReVIctory/releases/tag/v0.6.0")
-        );
-        assert_eq!(json_string_field(sample, "missing"), None);
     }
 }
 
