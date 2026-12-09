@@ -2225,4 +2225,129 @@ mod tests {
             );
         }
     }
+
+    /// Every format the decoder serves refuses malformed input without
+    /// panicking: a truncated or lying stream, a destination that is not a
+    /// whole number of blocks, more blocks asked for than coded, an unsupported
+    /// format, and random bytes. The formats' block sizes are 8 bytes for
+    /// BC1/BC4 and 16 for BC3/BC5/BC6/BC7.
+    #[test]
+    fn malformed_input_never_panics_for_every_format() {
+        let t = Tables::parse(&tables()).unwrap();
+        let block_bytes = |bc: u8| match bc {
+            1 | 4 => 8,
+            3 | 5 | 6 | 7 => 16,
+            _ => 0,
+        };
+        let records: Vec<Vec<u8>> = (0..64u8)
+            .map(|i| vec![0, 0, i, i, 1, 2, 3, 4, 5, 6, 7, 8])
+            .collect();
+        let src = stream(&BC4_LANES, 1, &records);
+        for bc in [1u8, 3, 4, 5, 6, 7] {
+            let block = block_bytes(bc);
+            let mut dst = vec![0u8; 64 * block];
+            assert!(decode(bc, &[], &mut dst, &t).is_err(), "BC{bc}: empty stream");
+            assert!(decode(bc, &src, &mut dst[..block / 2], &t).is_err(), "BC{bc}: partial block");
+            assert!(decode(bc, &src, &mut [], &t).is_err(), "BC{bc}: empty destination");
+            assert!(
+                decode(bc, &src, &mut vec![0u8; 65 * block], &t).is_err(),
+                "BC{bc}: more blocks than coded"
+            );
+            assert!(decode(2, &src, &mut dst, &t).is_err(), "BC2 is not served");
+            // Truncation is an error *or* (for the formats without a length
+            // header) garbage, but it must not panic; the loop's real assertion
+            // is that nothing unwinds.
+            for cut in [1, 3, 8, src.len() / 2, src.len() - 1] {
+                let mut out = vec![0u8; 64 * block];
+                let _ = decode(bc, &src[..cut.min(src.len())], &mut out, &t);
+            }
+        }
+        // Random bytes, every format, every other length.
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        for round in 0..200usize {
+            let len = round * 7 % 700;
+            let src: Vec<u8> = (0..len)
+                .map(|_| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    seed as u8
+                })
+                .collect();
+            for bc in [1u8, 3, 4, 5, 6, 7] {
+                let mut dst = vec![0u8; block_bytes(bc) * (1 + round % 40)];
+                let _ = decode(bc, &src, &mut dst, &t);
+            }
+        }
+    }
+
+    /// Decoding the same stream twice gives the same bytes: no state leaks
+    /// between calls, so a cached decode is the decode.
+    #[test]
+    fn decoding_is_deterministic() {
+        let t = Tables::parse(&tables()).unwrap();
+        let records: Vec<Vec<u8>> = (0..64u8)
+            .map(|i| vec![0, 0, i, i, 1, 2, 3, 4, 5, 6, 7, 8])
+            .collect();
+        let src = stream(&BC4_LANES, 1, &records);
+        let mut first = vec![0u8; 64 * 8];
+        let mut second = vec![0u8; 64 * 8];
+        decode(4, &src, &mut first, &t).unwrap();
+        decode(4, &src, &mut second, &t).unwrap();
+        assert_eq!(first, second);
+    }
+
+    /// The table file is a fixed ABI with the decoder: every length but the
+    /// exact one is refused (a truncated table must not decode with silent
+    /// defaults).
+    #[test]
+    fn tables_parse_accepts_only_the_exact_size() {
+        let good = tables();
+        assert_eq!(good.len(), TABLES_SIZE);
+        assert!(Tables::parse(&good).is_ok());
+        assert!(Tables::parse(&[]).is_err());
+        assert!(Tables::parse(&good[..TABLES_SIZE - 1]).is_err());
+        let mut longer = good.clone();
+        longer.push(0);
+        assert!(Tables::parse(&longer).is_err());
+    }
+
+    /// Oracle gate for streams decoded by Microsoft's GDK BCPack decoder: the
+    /// vectors cannot be committed (they come from a licensed SDK and the
+    /// title's data), so this is opt-in and ignored by default. Files:
+    /// `<name>_bc<n>.packed` and `<name>_bc<n>.out` beside it. Run with
+    /// `set VICTORY_BCPACK_VECTORS=<dir>` and
+    /// `cargo test -p victory-formats --lib -- --ignored gdk_verified_vectors`.
+    #[test]
+    #[ignore = "needs GDK-verified vectors in VICTORY_BCPACK_VECTORS"]
+    fn gdk_verified_vectors_decode_exactly() {
+        let dir = std::env::var_os("VICTORY_BCPACK_VECTORS").expect("VICTORY_BCPACK_VECTORS=<dir>");
+        let t = Tables::parse(&tables()).unwrap();
+        let mut checked = 0usize;
+        let entries = std::fs::read_dir(&dir).expect("the vector directory is readable");
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let Some(stem) = name.strip_suffix(".packed") else {
+                continue;
+            };
+            let Some((_, format)) = stem.rsplit_once("_bc") else {
+                continue;
+            };
+            let bc: u8 = format.parse().expect("the vector names its BC format");
+            let block = if matches!(bc, 1 | 4) { 8 } else { 16 };
+            let src = std::fs::read(&path).expect("a vector is readable");
+            let want = std::fs::read(path.with_extension("out")).expect("the vector's output");
+            assert_eq!(want.len() % block, 0, "{name}: output not whole blocks");
+            let mut got = vec![0u8; want.len()];
+            decode(bc, &src, &mut got, &t).expect("the vector decodes");
+            assert_eq!(got, want, "{name}: bytes differ from the GDK decoder's output");
+            checked += 1;
+        }
+        assert!(checked > 0, "VICTORY_BCPACK_VECTORS holds no *_bc<n>.packed vector");
+        println!("BCPack oracle: {checked} GDK-verified vectors decode byte for byte");
+    }
+
 }
