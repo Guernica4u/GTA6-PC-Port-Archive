@@ -30,7 +30,9 @@ type = "free_player"
 exit_vehicle = true
 free_move_s = 1.0
 
-# Known-safe bookmark spot, facing south (heading 180 = the fast run's last leg).
+# Known-safe bookmark spot, character heading 180 = exactly the fast run's last
+# leg (log: spot_south from y=777.1 to y=477.1, glide_heading=Some(180.0)). The
+# camera is left alone; only the character's facing/movement matters here.
 [[step]]
 type = "teleport"
 name = "steady_start"
@@ -38,12 +40,6 @@ x = -661.28
 y = 477.1
 z = 3.3
 heading = 180.0
-
-[[step]]
-type = "hold"
-name = "camera_level"
-seconds = 0.25
-ry = 1.0
 
 [[step]]
 type = "measure"
