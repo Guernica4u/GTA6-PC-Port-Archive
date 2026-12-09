@@ -10,9 +10,10 @@ use std::process::Command;
 
 use anyhow::{Context, Result, bail};
 
-// (larp's largest source files, `larp-gpu` `host.rs` and `larp-shader`
-// `emit/lower.rs`, are about 670 KiB each.)
-const MAX_FILE_SIZE: usize = 768 * 1024;
+// (larp's largest source files: `larp-gpu` `host.rs`, about 870 KiB from larp
+// v1.3.0 on, and `larp-shader` `emit/lower.rs`, about 730 KiB. Owner's decision,
+// 2026-12-09.)
+const MAX_FILE_SIZE: usize = 1024 * 1024;
 const MAX_ENCODED_RUN: usize = 512;
 
 const ALLOWED_EXTENSIONS: &[&str] = &[
@@ -273,7 +274,7 @@ mod tests {
             "extension not allowed"
         );
         assert!(
-            !check("a.rs", &vec![b'a'; 600 * 1024]).is_empty(),
+            !check("a.rs", &vec![b'a'; 1100 * 1024]).is_empty(),
             "too big"
         );
     }
@@ -296,7 +297,7 @@ mod tests {
         let page = format!("<img src=\"data:image/png;base64,{run}\">
 ");
         assert!(!check(guide, page.as_bytes()).is_empty(), "embedded base64 passed");
-        assert!(!check(guide, &vec![b'a'; 800 * 1024]).is_empty(), "too big");
+        assert!(!check(guide, &vec![b'a'; 1100 * 1024]).is_empty(), "too big");
     }
 
     #[test]

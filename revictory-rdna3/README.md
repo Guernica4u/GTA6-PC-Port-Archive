@@ -6,18 +6,18 @@
 
 **English** · [简体中文](README.zh-CN.md)
 
-Runs the Xbox Series version of the game on a Windows PC from **your own copy** of it, tuned
-for AMD Radeon RX 7000 cards (RDNA 3). It is built on
-[larp](https://github.com/gamingwithhomie/larp) v1.1.6: larp's engine (its graphics layer,
-shader translator, streaming memory, ray tracing and replacement shaders) with ReVictory's
-launcher, overlay, cheats and tools on top, in **one program, `ReVictory-RDNA3.exe`**.
-Releases from v3 on are built on larp; ReVictory's own engine is the v1 and v2 releases.
+Runs the Xbox Series version of the game on a Windows PC from **your own copy** of it, **tuned for
+AMD Radeon RX 7000 cards (RDNA 3)**. It is built on [larp](https://github.com/gamingwithhomie/larp)
+v1.3.0: larp's engine with ReVictory's launcher, overlay, cheats, tools and AMD performance work on
+top, in **one program, `ReVictory-RDNA3.exe`**. Releases from v3 on are built on larp; ReVictory's own
+engine is the v1 and v2 releases.
 
 > **This repository contains no game files, code or assets.** You need your own copy of the
 > game. The project is not affiliated with or endorsed by the game's developer or publisher.
 
+- [Performance](#performance)
 - [What you get](#what-you-get)
-- [What we changed in larp, and how it is faster](#what-we-changed-in-larp-and-how-it-is-faster)
+- [What we changed in larp](#what-we-changed-in-larp)
 - [Requirements](#requirements)
 - [Playing](#playing)
 - [In the game](#in-the-game)
@@ -28,6 +28,48 @@ Releases from v3 on are built on larp; ReVictory's own engine is the v1 and v2 r
 - [Repository layout](#repository-layout)
 - [Status](#status)
 - [Community](#community) · [Credits](#credits) · [License](#license)
+
+## Performance
+
+Measured on an RX 7900 XTX with a Ryzen 7 9800X3D and 32 GB, Series X, 60 fps cap, frame generation
+off, with the same warm shader cache for every build. Each build ran the same scripted route.
+
+**Smooth where stock larp stutters.** On a route sprinting into the story while the camera turns
+(FSR 4 Performance, 4K output, ray tracing on):
+
+| Build | Avg fps | 1% low | 0.1% low | Longest frame | Frames over 100 ms |
+|---|---:|---:|---:|---:|---:|
+| larp v1.1.6-amd (2 runs) | 38.2 / 40.1 | 6.1 / 3.7 | 1.4 / 0.7 | 1524 / 2860 ms | 22 / 21 |
+| **ReVictory-RDNA3 v3 (2 runs)** | **41.4 / 40.7** | **32.0 / 32.0** | **20.6 / 22.9** | **51 / 48 ms** | **0 / 0** |
+
+The 1% lows are 5 to 8 times higher and no frame takes longer than about 50 ms. Stock larp waits up
+to 3 s whenever a draw needs a pipeline it released; we keep the pipelines you have drawn with
+before. Full tables: [docs/bench-2026-12-06.md](docs/bench-2026-12-06.md).
+
+**Faster than other larp-based builds** (FSR 3.1, 1440p rendered for a 4K output, standing in the
+world, one round each on 2026-12-07):
+
+| Build | Avg fps |
+|---|---:|
+| **ReVictory-RDNA3 v3.7** | **39.7** |
+| larp v1.2.4 | 36.9 |
+
+Against [larp-amd](https://github.com/iceboerg00/larp-amd) 4.2 on the run route, v3 was faster in
+both alternating runs (+3% and +17% average, +12% and +179% on the 1% lows) with no hitch over
+112 ms, where larp-amd's first run had a 2.2 s one. See [Results](#results).
+
+**More than twice our own old engine.** Standing in the same spot, ReVictory v2 averaged 18.1 fps
+and v3 43.8 fps.
+
+**v3.8: cheaper shaders.** The console's "legacy" multiply (0 × anything = 0) costs two tests and a
+select in every shader that uses it. v3.8 drops the tests wherever the translator can prove a factor
+is never an infinity or NaN (`LARP_LEGACY_MUL`, on by default; `exact` turns it off). Same spot, three
+rounds each: **+3.5% average fps** (42.1 to 42.7 against 40.7 to 41.3), 0.5 ms less GPU time a frame,
+and every round faster than every round without it.
+
+Where the time goes now: the GPU, not the CPU. A frame is about 18 to 21 ms of fixed GPU work plus
+0.5 to 0.9 ms per 1000 draws, so settings that cut draws (lower LOD, crowd and traffic density) and
+the upscaler's render size matter most.
 
 ## What you get
 
@@ -44,28 +86,41 @@ Releases from v3 on are built on larp; ReVictory's own engine is the v1 and v2 r
     immunity).
   - **F3** (or larp's F9): the performance panel.
   - larp's F10 menu and panels are drawn in the same look.
-- Everything larp v1.1.6 has: FSR 4 / 3.1 and DLSS upscaling and frame generation, hardware
+- Everything larp v1.3.0 has: FSR 4 / 3.1 and DLSS upscaling and frame generation, hardware
   ray tracing, streaming memory, mouse and keyboard, DualSense / DualShock, button prompts,
   HDR10, the phone-call audio fix, reverb, 7 languages and more ([larp's README](docs/larp-README.md)).
 
-## What we changed in larp, and how it is faster
+## What we changed in larp
 
-The engine is larp v1.1.6-amd. Our changes to larp's own files are small and kept apart, so larp's
-updates still merge in. What they do:
+The engine is larp v1.3.0 (AMD). Our changes to larp's own files are small and kept apart, so larp's
+updates still merge in.
 
-### Fewer hitches while playing (the main gain)
+### Speed
+
+- **Legacy multiplies without needless tests** (`larp-shader` `emit/bitcode/opt.rs`): see
+  [Performance](#performance). Ported from our v2 engine.
+- **Empty command lists are left out** (`host.rs`): a list the game opened but recorded no work,
+  barrier or query into is not sent. Each costs the card about 6 µs to start and end, a few hundred
+  times a frame. `LARP_SKIP_EMPTY_LISTS=0` turns it off.
+- **The FSR version is passed on AMD too.** The launcher's FSR 4 / FSR 3.1 choice reaches the game
+  (`LARP_FSR_VERSION`); FSR 3.1 is the faster one on RX 7000 cards.
+- **The cheats cost nothing when unused.** Their hook in the game's task queue returns at once
+  unless a cheat that needs it is on or the F1 drawer is open.
+- **A 60 fps cap by default**, so cards that run above 30 are not held back.
+
+### Fewer hitches (the biggest difference you feel)
 
 - **Pipelines drawn with before stay made** (`pipeline/used.rs`, `make.rs`). Stock larp makes every
   pipeline from its disk blob at the start, then releases the ones no draw has asked for yet, to
   save memory. The first draw that needs one again waits while it is rebuilt on the drawing
   thread: 70 to 300 ms each on AMD's driver, up to several seconds when many come at once (entering
-  the world asks for thousands). larp notes each pipeline a draw asks for in `drawn-pipelines.txt` (since v3.7; before, our own `used-pipelines.txt`, carried over once),
+  the world asks for thousands). larp notes each pipeline a draw asks for in `drawn-pipelines.txt`,
   and from the next start those are made and **kept**. Only pipelines never drawn in an earlier
   session can still cause a hitch, once.
 - **A quicker warm start** (`pipeline/host.rs`, `blobs.rs`). A root signature is made once per
-  distinct one and shared (larp asked the driver for one per pipeline). Shader code is hashed where
-  it lies instead of copied first. The list of pipelines is saved after the menu's and the world's
-  batches, not only at a clean exit, so a crash no longer means compiling again at the next start.
+  distinct one and shared. Shader code is hashed where it lies instead of copied first. The list of
+  pipelines is saved after the menu's and the world's batches, so a crash no longer means compiling
+  again at the next start.
 - **Build pipelines** in the launcher (Settings → Game): makes every listed pipeline once and
   exits, for after a driver or program update.
 
@@ -77,19 +132,10 @@ updates still merge in. What they do:
   by the lesser of free memory and the commit left, counting how far the page files can still
   grow.
 
-### Less overhead
-
-- **The cheats cost nothing when unused.** Their hook in the game's task queue returns at once
-  unless a cheat that needs it (god mode, never wanted, infinite ammo, vehicle god mode) is on or
-  the F1 drawer is open.
-- **One file.** The C/C++ runtimes are linked in, and D3D12, FidelityFX, DLSS and all replacement
-  shaders (with the 86 wide-heap ones a 24 GB card uses) are packed into the exe.
-- **The FSR version is passed on AMD too.** The launcher's FSR 4 / FSR 3.1 choice reaches the game
-  (`LARP_FSR_VERSION`); before, AMD cards had no such choice.
-
 ### Measuring tools
 
 - `LARP_FRAMETIMES=<file>`: every time between presents, for exact 1% and 0.1% lows.
+- `LARP_CARD_TIMES=1`: the GPU time of every kind of work, per frame.
 - A wait log by kind (pipeline made here or elsewhere, card fence, locks) beside the frame times,
   and the line `pipeline: made on the drawing thread (a hitch)` for each pipeline a frame had to
   wait for.
@@ -97,22 +143,9 @@ updates still merge in. What they do:
 
 ### Results
 
-RX 7900 XTX, Ryzen 7 9800X3D. Series X, 60 fps cap, ray tracing on, frame generation off, same warm
-cache, a scripted route sprinting into the story while the camera turns. Lows are the average of the
-slowest 1% and 0.1% of frames. Full tables: [docs/bench-2026-12-06.md](docs/bench-2026-12-06.md).
-
-Upscaler: **FSR 4.1.2 at Performance**, rendering 1920x1088 for a 3840x2160 output. That's larp's
-default when no upscaler is set, in every build compared here. The launcher's own default (the game's
-upscaler) and FSR 3.1 weren't used in these runs.
-
-| Build | Avg fps | 1% low | 0.1% low | Longest frame | Frames > 100 ms |
-|---|---:|---:|---:|---:|---:|
-| larp v1.1.6-amd (2 runs) | 38.2 / 40.1 | 6.1 / 3.7 | 1.4 / 0.7 | 1524 / 2860 ms | 22 / 21 |
-| **ReVictory-RDNA3 v3 (2 runs)** | **41.4 / 40.7** | **32.0 / 32.0** | **20.6 / 22.9** | **51 / 48 ms** | **0 / 0** |
-
-Against [larp-amd](https://github.com/iceboerg00/larp-amd) 4.2 (its latest stable release, built
-from its source with only the frame-time log added). The runs alternated, and the character starts
-running at 120 s:
+Run route against [larp-amd](https://github.com/iceboerg00/larp-amd) 4.2 (its latest stable release
+then, built from its source with only the frame-time log added). The runs alternated, and the
+character starts running at 120 s:
 
 | Build | Avg fps | 1% low | 0.1% low | p99 | Longest frame | Frames > 100 ms |
 |---|---:|---:|---:|---:|---:|---:|
@@ -121,13 +154,8 @@ running at 120 s:
 | **ReVictory-RDNA3 v3, run 1** | **39.6** | **28.2** | **20.9** | **32.3 ms** | **51 ms** | **0** |
 | **ReVictory-RDNA3 v3, run 2** | **42.1** | **26.4** | **15.8** | **32.2 ms** | **112 ms** | **1** |
 
-- **Speed:** v3 is faster on average (+3% and +17%) and on the 1% lows (+12% and +179%) in both
-  runs.
-- **Hitches:** larp-amd's first run had a 2.2 s hitch. On this card larp-amd also turns on its
-  RX 6000 workaround (its log calls the card "RDNA 2"), which costs it some speed.
-- **First attempt:** larp-amd's first attempt closed by itself while loading into the story.
-
-On a standing spot ReVictory v2 (our old engine) averaged 18.1 fps, and v3 43.8 fps.
+On this card larp-amd also turns on its RX 6000 workaround (its log calls the card "RDNA 2"), which
+costs it some speed, and its first attempt closed by itself while loading into the story.
 
 ### Tried and dropped
 
@@ -136,6 +164,8 @@ All measured on the same route; none helped on this card:
 - **Shader rewrites.**
   - Replacements compiled without `precise`: no change in fps.
   - A hand-written version of the heaviest draw (2.8 ms a frame): 2.82 against 2.84 ms. Its cost isn't in its arithmetic.
+- **Async compute** (more recording threads, so compute runs on its own queue): 1 to 4% slower,
+  because the queues wait on each other.
 - **Skipping a draw once instead of waiting for its pipeline:** worse spikes, because the skipped draws come back with long waits.
 - **Making every pipeline in the background:** fewer than 10,000 of ~80,000 made in three minutes, and the average fell from 45 to 39 fps. AMD's driver makes them one at a time. It was left off, and the switch was removed in v3.7.
 
