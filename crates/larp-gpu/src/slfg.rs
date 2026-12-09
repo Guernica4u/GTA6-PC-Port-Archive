@@ -815,6 +815,56 @@ pub(crate) fn pcl_marker(frame: u64, kind: u32) -> i32 {
 
 // Frame generation at the present.
 
+/// At most four Streamline tags for one `slSetTagForFrame`, on the stack (no heap allocation per present).
+struct TagList {
+    tags: [abi::ResourceTag; 4],
+    len: usize,
+}
+
+impl TagList {
+    /// Four empty tags, ready to be pushed into.
+    fn new() -> Self {
+        let empty = abi::ResourceTag::new(std::ptr::null_mut(), 0, abi::VALID_UNTIL_PRESENT, abi::Extent::sized([0, 0]));
+        TagList { tags: [empty; 4], len: 0 }
+    }
+
+    /// Adds `tag`, unless the list already holds the four one call takes (then ignored in release builds).
+    fn push(&mut self, tag: abi::ResourceTag) {
+        debug_assert!(self.len < 4);
+        if self.len < 4 {
+            self.tags[self.len] = tag;
+            self.len += 1;
+        }
+    }
+
+    /// The tags pushed so far, in order.
+    fn as_slice(&self) -> &[abi::ResourceTag] {
+        &self.tags[..self.len]
+    }
+}
+
+/// The null tags that clear the previous frame's tags: depth and motion vectors always, HUD-less and UI once they were ever tagged.
+fn null_tags(size: [u32; 2], hudless_seen: bool, ui_seen: bool) -> TagList {
+    let mut tags = TagList::new();
+    for kind in [abi::BUFFER_DEPTH, abi::BUFFER_MOTION_VECTORS] {
+        tags.push(abi::ResourceTag::new(std::ptr::null_mut(), kind, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(size)));
+    }
+    if hudless_seen {
+        tags.push(abi::ResourceTag::new(std::ptr::null_mut(), abi::BUFFER_HUDLESS_COLOR, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(size)));
+    }
+    if ui_seen {
+        tags.push(abi::ResourceTag::new(std::ptr::null_mut(), abi::BUFFER_UI_COLOR_AND_ALPHA, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(size)));
+    }
+    tags
+}
+
+/// What a tagged present must keep alive until Streamline is done with it: the input copies and the HUD-less / UI textures tagged with them.
+struct Kept {
+    _inputs: Box<dyn std::any::Any + Send>,
+    _hudless: Option<ID3D12Resource>,
+    _ui: Option<ID3D12Resource>,
+}
+
 #[derive(Default)]
 struct State {
     /// Frame generation on, and the frames generated to each it was asked.
@@ -843,8 +893,9 @@ struct State {
     hudless_seen: bool,
     /// True once a `BUFFER_UI_COLOR_AND_ALPHA` tag has been handed to Streamline.
     ui_seen: bool,
-    /// The input copies tagged last: kept until a later present.
-    kept: Vec<Box<dyn std::any::Any + Send>>,
+    /// What tagged presents keep alive until Streamline is done with them: the
+    /// input copies and the HUD-less / UI textures tagged with them, oldest first.
+    kept: std::collections::VecDeque<Kept>,
     /// Render, motion-vector and output sizes of the last usable present.
     previous_sizes: Option<[[u32; 2]; 3]>,
 }
@@ -914,7 +965,7 @@ pub(crate) fn before_present(
         let mut vectors = abi::Resource::texture(f.vectors.as_raw(), INPUT_STATE);
         let mut hudless_res = hudless.as_ref().map(|(tex, _)| abi::Resource::texture(tex.as_raw(), INPUT_STATE));
         let mut ui_res = ui.as_ref().map(|(tex, _)| abi::Resource::texture(tex.as_raw(), INPUT_STATE));
-        let mut tags = Vec::with_capacity(4);
+        let mut tags = TagList::new();
         tags.push(abi::ResourceTag::new(&mut depth, abi::BUFFER_DEPTH, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(f.render)));
         tags.push(abi::ResourceTag::new(&mut vectors, abi::BUFFER_MOTION_VECTORS, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(f.vectors_size)));
         if let Some(res) = hudless_res.as_mut() {
@@ -939,7 +990,7 @@ pub(crate) fn before_present(
         }
         // SAFETY: tags of live textures of ours in their state of rest;
         // the lists that wrote them were submitted before this present.
-        let code = unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) };
+        let code = unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_slice().as_ptr(), tags.as_slice().len() as u32, std::ptr::null_mut()) };
         if code != 0 {
             once!(warn, "Streamline: slSetTagForFrame: {} ({code})", abi::result_name(code));
             return false;
@@ -982,28 +1033,9 @@ pub(crate) fn before_present(
     });
     if !tagged && state.on {
         // A menu, load or rejected input invalidates the previous tags.
-        let mut tags = Vec::with_capacity(4);
-        for kind in [abi::BUFFER_DEPTH, abi::BUFFER_MOTION_VECTORS] {
-            tags.push(abi::ResourceTag::new(std::ptr::null_mut(), kind, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(size)));
-        }
-        if state.hudless_seen {
-            tags.push(abi::ResourceTag::new(
-                std::ptr::null_mut(),
-                abi::BUFFER_HUDLESS_COLOR,
-                abi::VALID_UNTIL_PRESENT,
-                abi::Extent::sized(size),
-            ));
-        }
-        if state.ui_seen {
-            tags.push(abi::ResourceTag::new(
-                std::ptr::null_mut(),
-                abi::BUFFER_UI_COLOR_AND_ALPHA,
-                abi::VALID_UNTIL_PRESENT,
-                abi::Extent::sized(size),
-            ));
-        }
+        let tags = null_tags(size, state.hudless_seen, state.ui_seen);
         // SAFETY: null tags.
-        unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) };
+        unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_slice().as_ptr(), tags.as_slice().len() as u32, std::ptr::null_mut()) };
     }
     if tagged { &TAGGED } else { &UNTAGGED }.fetch_add(1, Relaxed);
     let hudless_format = hudless.as_ref().map(|(_, format)| *format).unwrap_or(state.hudless_format);
@@ -1012,16 +1044,10 @@ pub(crate) fn before_present(
     let hudless_tex = hudless.map(|(tex, _)| tex);
     let ui_tex = ui.map(|(tex, _)| tex);
     if let Some(f) = inputs {
-        let kept: Box<dyn std::any::Any + Send> = match (hudless_tex, ui_tex) {
-            (Some(h), Some(u)) => Box::new((f.keep, h, u)),
-            (Some(h), None) => Box::new((f.keep, h)),
-            (None, Some(u)) => Box::new((f.keep, u)),
-            (None, None) => f.keep,
-        };
-        state.kept.push(kept);
+        state.kept.push_back(Kept { _inputs: f.keep, _hudless: hudless_tex, _ui: ui_tex });
         let keep_limit = (buffers() as usize).max(4) + 1;
         while state.kept.len() > keep_limit {
-            state.kept.remove(0);
+            state.kept.pop_front();
         }
     }
     switch(functions, state, tagged, wanted, size, hudless_format, ui_format, want_recomp);
@@ -1451,5 +1477,52 @@ mod tests {
         assert_eq!(code, abi::RESULT_OK);
         assert!(!recomp);
         assert!(rejected);
+    }
+
+    #[test]
+    fn null_tags_clear_depth_and_vectors_and_only_seen_extras() {
+        let size = [1920, 1080];
+        let cases: [(bool, bool, &[u32]); 4] = [
+            (false, false, &[abi::BUFFER_DEPTH, abi::BUFFER_MOTION_VECTORS]),
+            (true, false, &[abi::BUFFER_DEPTH, abi::BUFFER_MOTION_VECTORS, abi::BUFFER_HUDLESS_COLOR]),
+            (false, true, &[abi::BUFFER_DEPTH, abi::BUFFER_MOTION_VECTORS, abi::BUFFER_UI_COLOR_AND_ALPHA]),
+            (true, true, &[
+                abi::BUFFER_DEPTH,
+                abi::BUFFER_MOTION_VECTORS,
+                abi::BUFFER_HUDLESS_COLOR,
+                abi::BUFFER_UI_COLOR_AND_ALPHA,
+            ]),
+        ];
+        for (hudless_seen, ui_seen, expected) in cases {
+            let tags = null_tags(size, hudless_seen, ui_seen);
+            assert_eq!(tags.len, expected.len(), "hudless_seen={hudless_seen}, ui_seen={ui_seen}");
+            for (tag, kind) in tags.as_slice().iter().zip(expected.iter().copied()) {
+                assert_eq!(tag.kind, kind, "hudless_seen={hudless_seen}, ui_seen={ui_seen}");
+                assert!(tag.resource.is_null());
+                assert_eq!(tag.extent.width, size[0]);
+                assert_eq!(tag.extent.height, size[1]);
+                assert_eq!(tag.lifecycle, abi::VALID_UNTIL_PRESENT);
+            }
+        }
+    }
+
+    #[test]
+    fn tag_list_keeps_push_order_and_caps_at_four() {
+        let mut tags = TagList::new();
+        let kinds = [abi::BUFFER_DEPTH, abi::BUFFER_MOTION_VECTORS, abi::BUFFER_HUDLESS_COLOR, abi::BUFFER_UI_COLOR_AND_ALPHA];
+        for kind in kinds {
+            tags.push(abi::ResourceTag::new(std::ptr::null_mut(), kind, abi::VALID_UNTIL_PRESENT, abi::Extent::sized([64, 32])));
+        }
+        assert_eq!(tags.len, 4);
+        let got: Vec<u32> = tags.as_slice().iter().map(|tag| tag.kind).collect();
+        assert_eq!(got, kinds);
+    }
+
+    #[test]
+    fn tag_list_is_stack_only() {
+        assert_eq!(
+            std::mem::size_of::<TagList>(),
+            4 * std::mem::size_of::<abi::ResourceTag>() + std::mem::size_of::<usize>()
+        );
     }
 }
