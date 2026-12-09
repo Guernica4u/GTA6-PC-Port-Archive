@@ -277,7 +277,16 @@ pub fn message(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> Option<is
             }
         }
         WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
-            let notches = f32::from((wparam >> 16) as u16 as i16) / 120.0;
+            let raw = (wparam >> 16) as u16 as i16;
+            // The mouse wheel is bindable (`WheelUp` 0x0E / `WheelDown` 0x0F)
+            // while the F1 Keyboard & Mouse rebind page waits for a key.
+            if msg == WM_MOUSEWHEEL && raw != 0 {
+                let key: u16 = if raw > 0 { 0x0E } else { 0x0F };
+                if capture(key) {
+                    return Some(0);
+                }
+            }
+            let notches = f32::from(raw) / 120.0;
             let delta = if msg == WM_MOUSEWHEEL { [0.0, notches] } else { [-notches, 0.0] };
             push(Raw::Wheel(delta), mods());
             Some(0)
