@@ -3,6 +3,19 @@
 These are hard rules for any agent (or human) changing this repo. They encode
 the process we lost the most time to in practice; follow them literally.
 
+## 0. Say it, then do it. Stop it, then report.
+
+1. **State first, act second.** Before starting any command batch, bench,
+   A/B, worker, or long build, say in one short line what you are about to
+   run and why. Only then run it. Never launch work silently and explain it
+   afterwards.
+2. **Halt every test when it finishes.** As soon as a bench, A/B, build, or
+   worker is done (or abandoned), kill everything it started — the title,
+   `victory.exe`, wrapper/scorer shells, and background jobs — before
+   reporting. No test process or background job may outlive the step that
+   started it, and none may keep running while you write the result. Report
+   only after the machine is idle.
+
 ## 1. Performance / A/B testing gate
 
 1. **Prove the treatment is applied BEFORE measuring.** Before starting any
