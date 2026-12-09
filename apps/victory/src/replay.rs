@@ -326,7 +326,12 @@ fn reflect_set(text: &str) -> Result<[f32; 5]> {
 /// regions), by commas.
 fn ambient_set(text: &str) -> Result<play::AmbientEdit> {
     let bad = || anyhow::anyhow!("--ambient {text}");
-    let number = |t: &str| t.trim().parse::<f32>().ok().filter(|v| v.is_finite() && *v >= 0.0);
+    let number = |t: &str| {
+        t.trim()
+            .parse::<f32>()
+            .ok()
+            .filter(|v| v.is_finite() && *v >= 0.0)
+    };
     let mut parts = text.split(',').map(str::trim);
     let mut edit = play::AmbientEdit::default();
     match parts.next() {
@@ -338,7 +343,12 @@ fn ambient_set(text: &str) -> Result<play::AmbientEdit> {
         match part {
             "old" => edit.old = true,
             "before" => edit.before = true,
-            _ => edit.light = part.strip_prefix("light=").and_then(number).ok_or_else(bad)?,
+            _ => {
+                edit.light = part
+                    .strip_prefix("light=")
+                    .and_then(number)
+                    .ok_or_else(bad)?
+            }
         }
     }
     Ok(edit)
@@ -369,7 +379,11 @@ fn poke(text: &str) -> Option<play::Poke> {
         .step_by(2)
         .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).ok())
         .collect::<Option<_>>()?;
-    Some(play::Poke { res, at, bytes: one.repeat(times) })
+    Some(play::Poke {
+        res,
+        at,
+        bytes: one.repeat(times),
+    })
 }
 
 pub(crate) fn run(r: Replay) -> Result<()> {
@@ -385,7 +399,14 @@ pub(crate) fn run(r: Replay) -> Result<()> {
     }
     if let Some(text) = &r.flow {
         let lists = range(text).with_context(|| format!("--flow {text}"))?;
-        return play::look::flow(&r.folder, lists, r.flow_draws, r.flow_slots, &r.flow_at, &mut |line| println!("{line}"));
+        return play::look::flow(
+            &r.folder,
+            lists,
+            r.flow_draws,
+            r.flow_slots,
+            &r.flow_at,
+            &mut |line| println!("{line}"),
+        );
     }
     if let Some(known) = &r.names {
         return names(&r.folder, known);
@@ -451,7 +472,11 @@ pub(crate) fn run(r: Replay) -> Result<()> {
         pokes: r
             .poke
             .iter()
-            .map(|text| poke(text).with_context(|| format!("--poke {text}: not <resource>:<offset>:<bytes>[*<n>]")))
+            .map(|text| {
+                poke(text).with_context(|| {
+                    format!("--poke {text}: not <resource>:<offset>:<bytes>[*<n>]")
+                })
+            })
             .collect::<Result<_>>()?,
     };
     if r.load_only {
@@ -474,7 +499,10 @@ pub(crate) fn run(r: Replay) -> Result<()> {
         for text in &r.texture {
             let (id, sub) = text.split_once('.').unwrap_or((text, "0"));
             let bad = || format!("--texture {text}");
-            which.push((id.parse().with_context(bad)?, sub.parse().with_context(bad)?));
+            which.push((
+                id.parse().with_context(bad)?,
+                sub.parse().with_context(bad)?,
+            ));
         }
         let images = play::look::Images {
             which,
@@ -601,40 +629,68 @@ pub(crate) fn run(r: Replay) -> Result<()> {
 /// `known-shaders.bin` (entries of a stage byte, a 32-byte hash, a length
 /// and the container).
 fn names(folder: &std::path::Path, known: &std::path::Path) -> Result<()> {
-    let wanted: std::collections::HashMap<String, String> =
-        play::title_shaders(folder)?.into_iter().map(|(stage, hash)| (hash, stage)).collect();
+    let wanted: std::collections::HashMap<String, String> = play::title_shaders(folder)?
+        .into_iter()
+        .map(|(stage, hash)| (hash, stage))
+        .collect();
     let bytes = std::fs::read(known).with_context(|| format!("{}", known.display()))?;
     let mut lines = std::collections::BTreeMap::new();
     let mut at = 0usize;
     while let Some(head) = bytes.get(at..at + 37) {
         let size = u32::from_le_bytes([head[33], head[34], head[35], head[36]]) as usize;
-        let Some(container) = bytes.get(at + 37..at + 37 + size) else { break };
+        let Some(container) = bytes.get(at + 37..at + 37 + size) else {
+            break;
+        };
         at += 37 + size;
         let hash = blake3::hash(container).to_hex()[..16].to_owned();
         if let Some(stage) = wanted.get(&hash) {
-            let traces = if traces_rays(container) { " traces" } else { "" };
-            lines.insert(hash.clone(), format!("{hash} {stage} {}{traces}", program_name(container)));
+            let traces = if traces_rays(container) {
+                " traces"
+            } else {
+                ""
+            };
+            lines.insert(
+                hash.clone(),
+                format!("{hash} {stage} {}{traces}", program_name(container)),
+            );
         }
     }
     // The others (the title's mesh programs are not in that file) from the
     // title's files, as `--retranslate` finds them.
     if lines.len() < wanted.len() {
-        println!("{} of {} shaders are looked for in the title's files", wanted.len() - lines.len(), wanted.len());
+        println!(
+            "{} of {} shaders are looked for in the title's files",
+            wanted.len() - lines.len(),
+            wanted.len()
+        );
         for root in crate::default_paths(Vec::new()).unwrap_or_default() {
-            for entry in walkdir::WalkDir::new(root).into_iter().filter_map(std::result::Result::ok) {
+            for entry in walkdir::WalkDir::new(root)
+                .into_iter()
+                .filter_map(std::result::Result::ok)
+            {
                 let size = entry.metadata().map_or(0, |m| m.len());
-                if lines.len() == wanted.len() || !entry.file_type().is_file() || size > crate::shader::MAX_FILE {
+                if lines.len() == wanted.len()
+                    || !entry.file_type().is_file()
+                    || size > crate::shader::MAX_FILE
+                {
                     continue;
                 }
-                let Ok(data) = std::fs::read(entry.path()) else { continue };
+                let Ok(data) = std::fs::read(entry.path()) else {
+                    continue;
+                };
                 for source in crate::shader::sources(&data) {
-                    let Some(bytes) = source.bytes() else { continue };
+                    let Some(bytes) = source.bytes() else {
+                        continue;
+                    };
                     let hash = blake3::hash(&bytes).to_hex()[..16].to_owned();
                     if let Some(stage) = wanted.get(&hash)
                         && !lines.contains_key(&hash)
                     {
                         let traces = if traces_rays(&bytes) { " traces" } else { "" };
-                        lines.insert(hash.clone(), format!("{hash} {stage} {}{traces}", program_name(&bytes)));
+                        lines.insert(
+                            hash.clone(),
+                            format!("{hash} {stage} {}{traces}", program_name(&bytes)),
+                        );
                     }
                 }
             }
@@ -642,7 +698,10 @@ fn names(folder: &std::path::Path, known: &std::path::Path) -> Result<()> {
     }
     let path = play::find(folder)?.join("names.txt");
     let text: Vec<&String> = lines.values().collect();
-    std::fs::write(&path, text.iter().map(|l| format!("{l}\n")).collect::<String>())?;
+    std::fs::write(
+        &path,
+        text.iter().map(|l| format!("{l}\n")).collect::<String>(),
+    )?;
     println!(
         "{} of {} shaders named, {} trace rays: {}",
         lines.len(),
@@ -661,7 +720,11 @@ fn program_name(container: &[u8]) -> String {
             let text = String::from_utf8_lossy(&run[..run.len() - 8]).into_owned();
             // (The 8 hexadecimal digits before the end are a hash.)
             return match text.rsplit_once('_') {
-                Some((name, hash)) if hash.len() == 8 && hash.bytes().all(|b| b.is_ascii_hexdigit()) => name.to_owned(),
+                Some((name, hash))
+                    if hash.len() == 8 && hash.bytes().all(|b| b.is_ascii_hexdigit()) =>
+                {
+                    name.to_owned()
+                }
                 _ => text,
             };
         }
@@ -671,17 +734,30 @@ fn program_name(container: &[u8]) -> String {
 
 /// Whether a program of the container runs the ray-tracing node test.
 fn traces_rays(container: &[u8]) -> bool {
-    let Ok(c) = victory_shader::Container::parse(container) else { return false };
-    let Some(part) = c.part(victory_shader::FourCC::DXIL) else { return false };
-    let Ok(programs) = victory_shader::native_programs(part.data) else { return false };
+    let Ok(c) = victory_shader::Container::parse(container) else {
+        return false;
+    };
+    let Some(part) = c.part(victory_shader::FourCC::DXIL) else {
+        return false;
+    };
+    let Ok(programs) = victory_shader::native_programs(part.data) else {
+        return false;
+    };
     programs.iter().any(|p| {
-        victory_shader::gfx10::decode(&p.code)
-            .is_ok_and(|all| all.iter().any(|i| i.name().is_some_and(|n| n.starts_with("image_bvh"))))
+        victory_shader::gfx10::decode(&p.code).is_ok_and(|all| {
+            all.iter()
+                .any(|i| i.name().is_some_and(|n| n.starts_with("image_bvh")))
+        })
     })
 }
 
 /// Translates the capture's shaders into `into`.
-fn retranslate(folder: &std::path::Path, into: &std::path::Path, view_limit: u32, raw_views: u32) -> Result<()> {
+fn retranslate(
+    folder: &std::path::Path,
+    into: &std::path::Path,
+    view_limit: u32,
+    raw_views: u32,
+) -> Result<()> {
     use std::sync::atomic::{AtomicUsize, Ordering};
     let wanted = play::title_shaders(folder)?;
     let kept = play::find(folder)?.with_file_name("containers");
@@ -697,16 +773,30 @@ fn retranslate(folder: &std::path::Path, into: &std::path::Path, view_limit: u32
     // are not read again for the few that are in none of them).
     let kept_only = std::env::var_os("VICTORY_RETRANSLATE_KEPT").is_some_and(|v| v == "1");
     if !missing.is_empty() && !kept_only {
-        println!("{} of {} containers are looked for in the title's files", missing.len(), wanted.len());
+        println!(
+            "{} of {} containers are looked for in the title's files",
+            missing.len(),
+            wanted.len()
+        );
         for root in crate::default_paths(Vec::new())? {
-            for entry in walkdir::WalkDir::new(root).into_iter().filter_map(std::result::Result::ok) {
+            for entry in walkdir::WalkDir::new(root)
+                .into_iter()
+                .filter_map(std::result::Result::ok)
+            {
                 let size = entry.metadata().map_or(0, |m| m.len());
-                if missing.is_empty() || !entry.file_type().is_file() || size > crate::shader::MAX_FILE {
+                if missing.is_empty()
+                    || !entry.file_type().is_file()
+                    || size > crate::shader::MAX_FILE
+                {
                     continue;
                 }
-                let Ok(data) = std::fs::read(entry.path()) else { continue };
+                let Ok(data) = std::fs::read(entry.path()) else {
+                    continue;
+                };
                 for source in crate::shader::sources(&data) {
-                    let Some(bytes) = source.bytes() else { continue };
+                    let Some(bytes) = source.bytes() else {
+                        continue;
+                    };
                     let hash = blake3::hash(&bytes).to_hex()[..16].to_owned();
                     if missing.remove(hash.as_str()) {
                         std::fs::write(kept.join(format!("{hash}.cdxil")), &bytes[..])?;
@@ -743,7 +833,9 @@ fn retranslate(folder: &std::path::Path, into: &std::path::Path, view_limit: u32
         for _ in 0..std::thread::available_parallelism().map_or(4, |n| n.get()) {
             s.spawn(|| {
                 while let Some((stage, hash)) = all.get(next.fetch_add(1, Ordering::Relaxed)) {
-                    let Ok(bytes) = std::fs::read(kept.join(format!("{hash}.cdxil"))) else { continue };
+                    let Ok(bytes) = std::fs::read(kept.join(format!("{hash}.cdxil"))) else {
+                        continue;
+                    };
                     match victory_shader::emit::translate(&bytes) {
                         Ok(t) => {
                             if std::fs::write(into.join(format!("{hash}.dxil")), &t.dxil).is_ok() {
@@ -756,7 +848,12 @@ fn retranslate(folder: &std::path::Path, into: &std::path::Path, view_limit: u32
             });
         }
     });
-    println!("{} of {} shaders translated, {:.1} s", done.into_inner(), all.len(), started.elapsed().as_secs_f64());
+    println!(
+        "{} of {} shaders translated, {:.1} s",
+        done.into_inner(),
+        all.len(),
+        started.elapsed().as_secs_f64()
+    );
     Ok(())
 }
 
@@ -774,7 +871,10 @@ mod tests {
 
     #[test]
     fn program_names() {
-        assert_eq!(super::program_name(b"\0\x01CS_TraceRays_Mixed_a911b49c_Wrapped\0"), "CS_TraceRays_Mixed");
+        assert_eq!(
+            super::program_name(b"\0\x01CS_TraceRays_Mixed_a911b49c_Wrapped\0"),
+            "CS_TraceRays_Mixed"
+        );
         assert_eq!(super::program_name(b"x PS_Clear_Wrapped y"), "PS_Clear");
         assert_eq!(super::program_name(b"nothing here"), "unnamed");
         assert!(!super::traces_rays(b"not a container"));
@@ -784,8 +884,22 @@ mod tests {
     fn pokes() {
         use super::play::Poke;
         let p = super::poke("56405:1a:003c*3").unwrap();
-        assert_eq!(p, Poke { res: 56405, at: 0x1a, bytes: vec![0, 0x3c, 0, 0x3c, 0, 0x3c] });
-        assert_eq!(super::poke("#7:0x10:ff").unwrap(), Poke { res: 7, at: 0x10, bytes: vec![0xff] });
+        assert_eq!(
+            p,
+            Poke {
+                res: 56405,
+                at: 0x1a,
+                bytes: vec![0, 0x3c, 0, 0x3c, 0, 0x3c]
+            }
+        );
+        assert_eq!(
+            super::poke("#7:0x10:ff").unwrap(),
+            Poke {
+                res: 7,
+                at: 0x10,
+                bytes: vec![0xff]
+            }
+        );
         assert_eq!(super::poke("7:10:f"), None, "half a byte");
         assert_eq!(super::poke("7:10"), None, "no bytes");
         assert_eq!(super::poke("x:10:ff"), None);

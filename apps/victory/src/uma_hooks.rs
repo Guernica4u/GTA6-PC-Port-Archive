@@ -111,8 +111,14 @@ static ORIG_WC_RELEASE_BUFFER: AtomicUsize = AtomicUsize::new(0);
 #[inline]
 fn pager_windows() -> StreamWindows {
     // SAFETY: addresses in the mapped title image stored before any detour ran.
-    let read = |i: usize| unsafe { (WINDOW_GLOBALS[i].load(Ordering::Relaxed) as *const usize).read_volatile() };
-    StreamWindows { cpu: read(0), size: read(1), gpu: read(2) }
+    let read = |i: usize| unsafe {
+        (WINDOW_GLOBALS[i].load(Ordering::Relaxed) as *const usize).read_volatile()
+    };
+    StreamWindows {
+        cpu: read(0),
+        size: read(1),
+        gpu: read(2),
+    }
 }
 
 /// Reads the physical chunks `(destination_in_window_a, size)` from a title
@@ -128,7 +134,10 @@ unsafe fn physical_chunks(map: *const u8) -> Vec<(usize, usize)> {
         (virtuals..virtuals + physicals)
             .map(|i| {
                 let chunk = map.add(16 + 24 * i).cast::<u64>();
-                (chunk.add(1).read_unaligned() as usize, chunk.add(2).read_unaligned() as usize)
+                (
+                    chunk.add(1).read_unaligned() as usize,
+                    chunk.add(2).read_unaligned() as usize,
+                )
             })
             .collect()
     }
@@ -217,8 +226,15 @@ fn vertex_copy_filled<const N: usize>(owner: u64, b: u64, c: u64, d: u64) -> u64
         // SAFETY: `owner` is live for this call; `owner + 32` is its current
         // copy (0 if none), `copy + 32` is its vertex buffer object (0 if none).
         let (memory, len) = unsafe {
-            let copy = (owner as *const u8).add(32).cast::<usize>().read_unaligned();
-            let buffer = if copy == 0 { 0 } else { (copy as *const u8).add(32).cast::<usize>().read_unaligned() };
+            let copy = (owner as *const u8)
+                .add(32)
+                .cast::<usize>()
+                .read_unaligned();
+            let buffer = if copy == 0 {
+                0
+            } else {
+                (copy as *const u8).add(32).cast::<usize>().read_unaligned()
+            };
             if buffer == 0 {
                 (0, 0)
             } else {
@@ -285,7 +301,11 @@ extern "system" fn hook_wc_unlock(lock: *mut u8) -> u64 {
             let (mem_flags, memory, len) = unsafe { read_buffer_header(resource) };
             let is_texture = (mem_flags & 0x1F80) == 0x980;
             let owned_wc = (mem_flags & 4) != 0 && (mem_flags & 3) <= 1;
-            if !is_texture && owned_wc { (memory, len) } else { (0, 0) }
+            if !is_texture && owned_wc {
+                (memory, len)
+            } else {
+                (0, 0)
+            }
         } else {
             (0, 0)
         };
@@ -330,7 +350,11 @@ unsafe fn install_site(
     hook: usize,
     original: &AtomicUsize,
 ) -> bool {
-    if site.rva.checked_add(site.entry.len()).is_none_or(|end| end > size_of_image) {
+    if site
+        .rva
+        .checked_add(site.entry.len())
+        .is_none_or(|end| end > size_of_image)
+    {
         tracing::warn!(
             site = site.name,
             rva = format_args!("{:#x}", site.rva),
@@ -339,9 +363,21 @@ unsafe fn install_site(
         return false;
     }
     // SAFETY: caller guarantees the image is mapped at `base` and no title thread is running.
-    match unsafe { detour::detour(base + site.rva, site.entry, site.rip_relative, hook, original) } {
+    match unsafe {
+        detour::detour(
+            base + site.rva,
+            site.entry,
+            site.rip_relative,
+            hook,
+            original,
+        )
+    } {
         Ok(()) => {
-            tracing::debug!(site = site.name, rva = format_args!("{:#x}", site.rva), "uma_hooks: detour placed");
+            tracing::debug!(
+                site = site.name,
+                rva = format_args!("{:#x}", site.rva),
+                "uma_hooks: detour placed"
+            );
             true
         }
         Err(e) => {
@@ -374,7 +410,10 @@ pub unsafe fn install(base: usize, size_of_image: usize) {
         .iter()
         .all(|&rva| rva.checked_add(8).is_some_and(|end| end <= size_of_image));
     if globals_fit {
-        for (slot, rva) in WINDOW_GLOBALS.iter().zip([WINDOW_A_RVA, WINDOW_SIZE_RVA, WINDOW_B_RVA]) {
+        for (slot, rva) in WINDOW_GLOBALS
+            .iter()
+            .zip([WINDOW_A_RVA, WINDOW_SIZE_RVA, WINDOW_B_RVA])
+        {
             slot.store(base + rva, Ordering::Relaxed);
         }
         // SAFETY: forwarded from caller.
@@ -403,7 +442,11 @@ pub unsafe fn install(base: usize, size_of_image: usize) {
             hook_vertex_fill_2 as *const () as usize,
         ];
         let mut fills_ok = 0usize;
-        for ((site, hook), orig) in VERTEX_COPY_FILLS.iter().zip(fill_hooks).zip(&ORIG_VERTEX_FILLS) {
+        for ((site, hook), orig) in VERTEX_COPY_FILLS
+            .iter()
+            .zip(fill_hooks)
+            .zip(&ORIG_VERTEX_FILLS)
+        {
             // SAFETY: forwarded from caller.
             if unsafe { install_site(base, size_of_image, site, hook, orig) } {
                 fills_ok += 1;
@@ -476,11 +519,15 @@ pub unsafe fn install(base: usize, size_of_image: usize) {
                 )
             }
         } else {
-            tracing::warn!("uma_hooks: wc-heap release/lock detour(s) failed; skipping unlock hook");
+            tracing::warn!(
+                "uma_hooks: wc-heap release/lock detour(s) failed; skipping unlock hook"
+            );
             false
         };
         if ok {
-            tracing::info!("uma_hooks: write-combined heap final ranges active (VICTORY_FINALS_WCHEAP=1)");
+            tracing::info!(
+                "uma_hooks: write-combined heap final ranges active (VICTORY_FINALS_WCHEAP=1)"
+            );
         }
         ok
     } else {

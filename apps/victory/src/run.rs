@@ -71,7 +71,11 @@ fn series_s_output_refused(asked: Option<(u32, u32)>) -> Option<String> {
 /// the one size from here on: the display mode said to the title and the
 /// size [`victory_loader::resolution::apply_asked`] writes.
 #[cfg(any(windows, test))]
-fn series_s_output(asked: Option<(u32, u32)>, native: bool, pc_upscaler: bool) -> Result<Option<(u32, u32)>, String> {
+fn series_s_output(
+    asked: Option<(u32, u32)>,
+    native: bool,
+    pc_upscaler: bool,
+) -> Result<Option<(u32, u32)>, String> {
     match series_s_output_refused(asked) {
         Some(_) if native => Ok(Some(SERIES_S_OUTPUT)),
         Some(why) => Err(why),
@@ -112,7 +116,10 @@ fn use_fsr(
         "PC upscaler: the sizes this profile gives (VICTORY_OUTPUT if set; else the stock 4K frontend on Series X and 1920x1080, written, on Series S)"
     );
     if victory_hle::modules::fidelityfx::dlss_requested() {
-        match victory_hle::modules::fidelityfx::use_dlss(cfg.streamline_dir.as_deref(), preset.mode()) {
+        match victory_hle::modules::fidelityfx::use_dlss(
+            cfg.streamline_dir.as_deref(),
+            preset.mode(),
+        ) {
             Ok(()) => {
                 // SAFETY: Windows supports setting the environment across threads.
                 // No title code has run or queried DXGI yet.
@@ -204,7 +211,11 @@ pub fn run(
     if matches!(console, Console::SeriesS) {
         let native = std::env::var("VICTORY_OUTPUT")
             .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "native" | "auto"));
-        match series_s_output(victory_loader::resolution::asked_output(), native, fsr.is_some()) {
+        match series_s_output(
+            victory_loader::resolution::asked_output(),
+            native,
+            fsr.is_some(),
+        ) {
             Ok(Some((w, h))) => {
                 tracing::info!(output = ?(w, h), native, "Series S mode: the output size asked for is the console's own");
                 // SAFETY: no title code has run yet and nothing else reads
@@ -293,18 +304,16 @@ pub fn run(
         storage.display(),
         title.storage_bytes >> 20
     );
-    println!(
-        "save profile   {} ({})",
-        save_profile,
-        saves_dir.display()
-    );
+    println!("save profile   {} ({})", save_profile, saves_dir.display());
     // Last run's saves kept before this one touches them: a launch is the
     // only moment the layer knows a session is about to start.
     if execute && std::env::var("VICTORY_SAVE_BACKUPS").ok().as_deref() != Some("0") {
         match victory_hle::profiles::backup_saves(&title_data_dir, &raw_profile) {
             Ok(Some(backup)) => println!("saves backup   {}", backup.display()),
             Ok(None) => {}
-            Err(error) => tracing::warn!(%error, profile = %save_profile, "could not back up saves before launch"),
+            Err(error) => {
+                tracing::warn!(%error, profile = %save_profile, "could not back up saves before launch")
+            }
         }
     }
     // The console's fixed drives: the package as `G:`, temporary files `T:`.
@@ -414,8 +423,7 @@ pub fn run(
             victory_core::pad::set_active_device(victory_core::pad::ActiveDevice::KeyboardMouse);
         }
         // The hook reads addresses that are fixed in this title build only.
-        const SUPPORTED: &str =
-            "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
+        const SUPPORTED: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
         if let Some(style) = style {
             if matches!(style, Style::KeyCaps | Style::Auto) && victory_core::bindings::enabled() {
                 // The keys the player bound each control to, so the prompts
@@ -550,15 +558,33 @@ pub fn run(
     if execute && victory_hle::port_descriptors::on() {
         let size = image.info().size_of_image as usize;
         if recomp_applied.tables_active {
-            victory_hle::port_descriptors::hooked(image.base(), size, victory_loader::descriptor_sites::SITES.len());
+            victory_hle::port_descriptors::hooked(
+                image.base(),
+                size,
+                victory_loader::descriptor_sites::SITES.len(),
+            );
         } else {
             use victory_loader::descriptor_sites::{Hooked, SITES, apply};
             // SAFETY: the image stays mapped, nothing of it has run yet, and the
             // marks are a static.
-            let done = unsafe { apply(image.base(), size, victory_hle::port_descriptors::marks_address(), &SITES) };
+            let done = unsafe {
+                apply(
+                    image.base(),
+                    size,
+                    victory_hle::port_descriptors::marks_address(),
+                    &SITES,
+                )
+            };
             let patched = done.iter().filter(|d| **d == Hooked::Done).count();
-            println!("renderer port 2: {patched} of {} descriptor record stores of the title patched", SITES.len());
-            tracing::info!(patched, of = SITES.len(), "renderer port 2: descriptor record stores of the title patched");
+            println!(
+                "renderer port 2: {patched} of {} descriptor record stores of the title patched",
+                SITES.len()
+            );
+            tracing::info!(
+                patched,
+                of = SITES.len(),
+                "renderer port 2: descriptor record stores of the title patched"
+            );
             // All or nothing: a store left alone (another build) writes records
             // no mark tells of, and only the slow check would find them. With
             // fewer than all the port stays off (the patched stores mark nothing
@@ -567,8 +593,14 @@ pub fn run(
                 patched
             } else {
                 if patched > 0 {
-                    println!("renderer port 2: off, as not every store was patched (another build of the title?)");
-                    tracing::warn!(patched, of = SITES.len(), "renderer port 2: off, as not every store was patched");
+                    println!(
+                        "renderer port 2: off, as not every store was patched (another build of the title?)"
+                    );
+                    tracing::warn!(
+                        patched,
+                        of = SITES.len(),
+                        "renderer port 2: off, as not every store was patched"
+                    );
                 }
                 0
             };
@@ -585,7 +617,9 @@ pub fn run(
     // used to carry the old interval, so a change needed a second one).
     #[cfg(windows)]
     if execute {
-        use victory_loader::frame_rate::{Patched, SITES, apply, initial_rate, title_interval_us, title_rate};
+        use victory_loader::frame_rate::{
+            Patched, SITES, apply, initial_rate, title_interval_us, title_rate,
+        };
         let asked = std::env::var("VICTORY_TITLE_FPS").ok();
         let ms = victory_loader::frame_rate::asked_interval_ms();
         let overlay = victory_gpu::overlay::is_enabled();
@@ -611,16 +645,27 @@ pub fn run(
                 if asked.is_none() {
                     let base = image.base();
                     victory_hle::modules::fidelityfx::on_frame_interval(move |ms| {
-                        let Some(rate) = title_rate(ms, None) else { return };
+                        let Some(rate) = title_rate(ms, None) else {
+                            return;
+                        };
                         // SAFETY: the image stays mapped for the run.
-                        let done = unsafe { victory_loader::frame_rate::set_rate(base, size, rate, &SITES) };
-                        tracing::info!(ms, rate, done, "the title's frame rate follows the menu's cap");
+                        let done = unsafe {
+                            victory_loader::frame_rate::set_rate(base, size, rate, &SITES)
+                        };
+                        tracing::info!(
+                            ms,
+                            rate,
+                            done,
+                            "the title's frame rate follows the menu's cap"
+                        );
                     });
                 }
             }
             None => {
                 if let Some(ms) = ms {
-                    println!("frame rate: our clock {ms} ms; the title's own rate (30) left as it is");
+                    println!(
+                        "frame rate: our clock {ms} ms; the title's own rate (30) left as it is"
+                    );
                 }
             }
         }
@@ -755,7 +800,14 @@ pub fn run(
         // SAFETY: the image stays mapped and nothing of it has run yet.
         // (Series S: the title fits its interface to the output itself.)
         let own_interface = matches!(console, Console::SeriesS);
-        unsafe { victory_loader::resolution::apply_asked(image.base(), size, fsr.is_none(), own_interface) };
+        unsafe {
+            victory_loader::resolution::apply_asked(
+                image.base(),
+                size,
+                fsr.is_none(),
+                own_interface,
+            )
+        };
     }
     // Experimental glass screen-space reflections (VICTORY_GLASS_SSR=1):
     // widens the reflection pre-pass SSR mask from opaque+water (0x05) to
@@ -928,7 +980,11 @@ fn timers(base: usize, size: usize) {
     if std::env::var("VICTORY_TIMER_LOG").ok().as_deref() != Some("1") {
         return;
     }
-    if TIMERS.iter().chain([&FRAME_US, &LIMITER_ON]).any(|&rva| rva + 0x14 > size) {
+    if TIMERS
+        .iter()
+        .chain([&FRAME_US, &LIMITER_ON])
+        .any(|&rva| rva + 0x14 > size)
+    {
         return;
     }
     std::thread::spawn(move || {
@@ -943,7 +999,12 @@ fn timers(base: usize, size: usize) {
                 .iter()
                 .map(|&t| {
                     let step = f32::from_bits(u32_at(t + 0xc));
-                    format!("{} {} {step:.4} {}", u32_at(t), u32_at(t + 4), u32_at(t + 0x10))
+                    format!(
+                        "{} {} {step:.4} {}",
+                        u32_at(t),
+                        u32_at(t + 4),
+                        u32_at(t + 0x10)
+                    )
                 })
                 .collect();
             eprintln!(
@@ -1184,7 +1245,10 @@ mod tests {
         }
         for larger in [(2560, 1440), (2560, 1080), (3840, 2160)] {
             let why = super::series_s_output_refused(Some(larger)).unwrap();
-            assert!(why.contains("Series S") && why.contains("1920x1080"), "{why}");
+            assert!(
+                why.contains("Series S") && why.contains("1920x1080"),
+                "{why}"
+            );
         }
     }
 
@@ -1202,8 +1266,14 @@ mod tests {
         }
         // A larger monitor's own size becomes the console's; a larger size
         // by name is refused.
-        assert_eq!(series_s_output(Some((3840, 2160)), true, true), Ok(Some((1920, 1080))));
-        assert_eq!(series_s_output(Some((2560, 1440)), true, false), Ok(Some((1920, 1080))));
+        assert_eq!(
+            series_s_output(Some((3840, 2160)), true, true),
+            Ok(Some((1920, 1080)))
+        );
+        assert_eq!(
+            series_s_output(Some((2560, 1440)), true, false),
+            Ok(Some((1920, 1080)))
+        );
         assert!(series_s_output(Some((2560, 1440)), false, true).is_err());
     }
 

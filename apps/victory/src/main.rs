@@ -35,7 +35,7 @@ mod ziplogs;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 
-use anyhow::{anyhow, Result};
+use anyhow::{Result, anyhow};
 use clap::{Parser, Subcommand, ValueEnum};
 
 /// D3D12 Agility SDK opt-in. Windows 10's in-box D3D12 runtime stops at
@@ -470,7 +470,9 @@ enum Command {
 
 /// `--slot`: a manual slot number as the game's Load menu shows it, 1 to 15 (`SARC0000` is 1).
 fn parse_slot(value: &str) -> Result<u32, &'static str> {
-    let slot: u32 = value.parse().map_err(|_| "expected a slot number from 1 to 15")?;
+    let slot: u32 = value
+        .parse()
+        .map_err(|_| "expected a slot number from 1 to 15")?;
     (1..=victory_hle::ps5save::MANUAL_SLOTS)
         .contains(&slot)
         .then_some(slot)
@@ -497,6 +499,13 @@ fn parse_jobs(value: &str) -> Result<usize, &'static str> {
 }
 
 fn main() -> Result<()> {
+    // Hot-page locking helper mode (`VICTORY_HOTLOCK_RAISE`): an external
+    // process asks this build to raise its working set, because a process's
+    // own raise is refused with ERROR_PRIVILEGE_NOT_HELD (1314) on this host
+    // even with SeIncreaseWorkingSetPrivilege enabled. Exit before any setup.
+    if let Some(code) = victory_gpu::hotlock::run_helper_from_env() {
+        std::process::exit(code);
+    }
     #[cfg(windows)]
     let agility_local = agility::init();
     victory_core::logging::init("info");
@@ -552,7 +561,10 @@ fn main() -> Result<()> {
     #[cfg(windows)]
     {
         #[cfg(feature = "diagnostics")]
-        let uses_gpu = matches!(cli.command, Command::Run { .. } | Command::Warm { .. } | Command::Replay(_));
+        let uses_gpu = matches!(
+            cli.command,
+            Command::Run { .. } | Command::Warm { .. } | Command::Replay(_)
+        );
         #[cfg(not(feature = "diagnostics"))]
         let uses_gpu = matches!(cli.command, Command::Run { .. } | Command::Warm { .. });
         if uses_gpu {
@@ -665,7 +677,11 @@ fn main() -> Result<()> {
             all,
             labels,
         } => rpf_scan::run(&archive, &out, &find, all, labels),
-        Command::ImportPs5Save { file, slot, replace } => import_ps5_save(&file, slot, replace),
+        Command::ImportPs5Save {
+            file,
+            slot,
+            replace,
+        } => import_ps5_save(&file, slot, replace),
         Command::Config => show_config(),
         Command::ZipLogs { out } => ziplogs::run(out),
         Command::Verify { dir, verbose } => verify::run(dir, verbose),
@@ -682,8 +698,7 @@ fn import_ps5_save(file: &Path, slot: Option<u32>, replace: bool) -> Result<()> 
     let profile = victory_hle::profiles::display_name(&raw_profile);
     let saves = victory_hle::profiles::saves_dir_for(&title_dir, &raw_profile);
     victory_core::ensure_outside_repo(&saves)?;
-    if replace
-        && let Some(backup) = victory_hle::profiles::backup_saves(&title_dir, &raw_profile)?
+    if replace && let Some(backup) = victory_hle::profiles::backup_saves(&title_dir, &raw_profile)?
     {
         println!("backup         {}", backup.display());
     }
@@ -733,7 +748,10 @@ fn title_data_dir(cfg: &victory_core::Config) -> Result<PathBuf> {
         if let Ok(manifest) = std::fs::read_to_string(dir.join("MicrosoftGame.config")) {
             let title = victory_hle::runtime::Title::from_manifest(&manifest);
             if title.id != 0 {
-                return Ok(victory_hle::profiles::title_data_dir(&cfg.data_dir, title.id));
+                return Ok(victory_hle::profiles::title_data_dir(
+                    &cfg.data_dir,
+                    title.id,
+                ));
             }
         }
     }
@@ -825,5 +843,3 @@ mod tests {
         assert_eq!(err.to_string(), "2 policy violation(s)");
     }
 }
-
-

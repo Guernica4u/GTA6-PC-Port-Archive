@@ -53,7 +53,9 @@ pub unsafe fn install_if_enabled(image_base: usize, build_hash: &str) {
         Ok(()) => {
             phone_screen::set_feature_enabled(true);
             webview::start_background_thread();
-            phone_screen::diag_log("hooks installed & background thread started (feature_enabled=true)");
+            phone_screen::diag_log(
+                "hooks installed & background thread started (feature_enabled=true)",
+            );
             tracing::info!(
                 "phone-yt: enabled! Open the in-game phone to launch YouTube (or press F7 while holding phone)"
             );

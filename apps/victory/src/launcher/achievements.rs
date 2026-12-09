@@ -164,7 +164,11 @@ fn log_line(log_path: &Path, line: &str) {
     if let Some(dir) = log_path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(log_path) {
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log_path)
+    {
         let _ = writeln!(f, "{line}");
     }
 }
@@ -196,7 +200,13 @@ where
     let agent = wide("ReVIctory-Launcher/0.6");
     // SAFETY: valid NUL-terminated UTF-16 user agent string.
     let session = WinHttpHandle(unsafe {
-        WinHttpOpen(agent.as_ptr(), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, null(), null(), 0)
+        WinHttpOpen(
+            agent.as_ptr(),
+            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+            null(),
+            null(),
+            0,
+        )
     });
     if session.0.is_null() {
         bail!("WinHttpOpen failed: {}", std::io::Error::last_os_error());
@@ -214,7 +224,10 @@ where
         WinHttpConnect(session.0, host_w.as_ptr(), INTERNET_DEFAULT_HTTPS_PORT, 0)
     });
     if connect.0.is_null() {
-        bail!("WinHttpConnect({host}) failed: {}", std::io::Error::last_os_error());
+        bail!(
+            "WinHttpConnect({host}) failed: {}",
+            std::io::Error::last_os_error()
+        );
     }
 
     let verb_w = wide("GET");
@@ -232,18 +245,27 @@ where
         )
     });
     if request.0.is_null() {
-        bail!("WinHttpOpenRequest({path}) failed: {}", std::io::Error::last_os_error());
+        bail!(
+            "WinHttpOpenRequest({path}) failed: {}",
+            std::io::Error::last_os_error()
+        );
     }
 
     // SAFETY: valid request handle; no extra headers or body.
     let sent = unsafe { WinHttpSendRequest(request.0, null(), 0, null(), 0, 0, 0) };
     if sent == 0 {
-        bail!("WinHttpSendRequest failed: {}", std::io::Error::last_os_error());
+        bail!(
+            "WinHttpSendRequest failed: {}",
+            std::io::Error::last_os_error()
+        );
     }
 
     // SAFETY: valid request handle after successful WinHttpSendRequest.
     if unsafe { WinHttpReceiveResponse(request.0, null_mut()) } == 0 {
-        bail!("WinHttpReceiveResponse failed: {}", std::io::Error::last_os_error());
+        bail!(
+            "WinHttpReceiveResponse failed: {}",
+            std::io::Error::last_os_error()
+        );
     }
 
     let mut status_code: u32 = 0;
@@ -294,7 +316,10 @@ where
         let mut avail: u32 = 0;
         // SAFETY: valid request handle and valid output pointer.
         if unsafe { WinHttpQueryDataAvailable(request.0, &raw mut avail) } == 0 {
-            bail!("WinHttpQueryDataAvailable failed: {}", std::io::Error::last_os_error());
+            bail!(
+                "WinHttpQueryDataAvailable failed: {}",
+                std::io::Error::last_os_error()
+            );
         }
         if avail == 0 {
             break;
@@ -308,10 +333,18 @@ where
         let mut read: u32 = 0;
         // SAFETY: slice has `chunk_len` writable bytes.
         let ok = unsafe {
-            WinHttpReadData(request.0, body[start..].as_mut_ptr().cast(), chunk_len as u32, &raw mut read)
+            WinHttpReadData(
+                request.0,
+                body[start..].as_mut_ptr().cast(),
+                chunk_len as u32,
+                &raw mut read,
+            )
         };
         if ok == 0 {
-            bail!("WinHttpReadData failed: {}", std::io::Error::last_os_error());
+            bail!(
+                "WinHttpReadData failed: {}",
+                std::io::Error::last_os_error()
+            );
         }
         body.truncate(start + read as usize);
         if read == 0 {
@@ -443,7 +476,11 @@ pub(super) fn extract_entry_bytes_with_limit(
     max_entry_bytes: usize,
 ) -> Result<Vec<u8>> {
     if entry.uncomp_size > max_entry_bytes {
-        bail!("entry {} exceeds size limit ({} bytes)", entry.name, entry.uncomp_size);
+        bail!(
+            "entry {} exceeds size limit ({} bytes)",
+            entry.name,
+            entry.uncomp_size
+        );
     }
     let lh = entry.local_header_offset;
     if lh + 30 > data.len() || data.get(lh..lh + 4) != Some(b"PK\x03\x04") {
@@ -456,13 +493,20 @@ pub(super) fn extract_entry_bytes_with_limit(
         .and_then(|p| p.checked_add(name_len))
         .and_then(|p| p.checked_add(extra_len))
         .context("local payload overflow")?;
-    let payload_end = payload_start.checked_add(entry.comp_size).context("payload end overflow")?;
-    let compressed = data.get(payload_start..payload_end).context("entry payload truncated")?;
+    let payload_end = payload_start
+        .checked_add(entry.comp_size)
+        .context("payload end overflow")?;
+    let compressed = data
+        .get(payload_start..payload_end)
+        .context("entry payload truncated")?;
 
     match entry.method {
         0 => Ok(compressed.to_vec()),
         8 => inflate_raw(compressed, entry.uncomp_size, max_entry_bytes, entry.name),
-        other => bail!("unsupported ZIP compression method {other} for {}", entry.name),
+        other => bail!(
+            "unsupported ZIP compression method {other} for {}",
+            entry.name
+        ),
     }
 }
 
@@ -470,7 +514,12 @@ fn extract_entry_bytes(data: &[u8], entry: &ZipEntry<'_>) -> Result<Vec<u8>> {
     extract_entry_bytes_with_limit(data, entry, MAX_ENTRY_BYTES)
 }
 
-fn inflate_raw(compressed: &[u8], expected_len: usize, max_entry_bytes: usize, name: &str) -> Result<Vec<u8>> {
+fn inflate_raw(
+    compressed: &[u8],
+    expected_len: usize,
+    max_entry_bytes: usize,
+    name: &str,
+) -> Result<Vec<u8>> {
     // Raw RFC 1951 deflate stream (no zlib wrapper header).
     let mut state = zlib_rs::Inflate::new(false, 15);
     let mut out = vec![0u8; expected_len.max(1)];
@@ -485,7 +534,11 @@ fn inflate_raw(compressed: &[u8], expected_len: usize, max_entry_bytes: usize, n
             out.resize(next, 0);
         }
         let status = state
-            .decompress(&compressed[in_pos..], &mut out[out_pos..], zlib_rs::InflateFlush::NoFlush)
+            .decompress(
+                &compressed[in_pos..],
+                &mut out[out_pos..],
+                zlib_rs::InflateFlush::NoFlush,
+            )
             .map_err(|rc| anyhow::anyhow!("deflate error {rc:?} extracting {name}"))?;
         let next_in = state.total_in() as usize;
         let next_out = state.total_out() as usize;
@@ -494,7 +547,9 @@ fn inflate_raw(compressed: &[u8], expected_len: usize, max_entry_bytes: usize, n
                 out.truncate(next_out);
                 return Ok(out);
             }
-            zlib_rs::Status::Ok | zlib_rs::Status::BufError if next_in != in_pos || next_out != out_pos => {
+            zlib_rs::Status::Ok | zlib_rs::Status::BufError
+                if next_in != in_pos || next_out != out_pos =>
+            {
                 in_pos = next_in;
                 out_pos = next_out;
             }
@@ -515,7 +570,11 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
 
 /// Extracts `achievements-list.txt` and `icons/<id>.png` from `zip_bytes` into
 /// `home` atomically.
-pub(super) fn extract_stuff_zip<F>(zip_bytes: &[u8], home: &Path, mut on_progress: F) -> Result<SyncStats>
+pub(super) fn extract_stuff_zip<F>(
+    zip_bytes: &[u8],
+    home: &Path,
+    mut on_progress: F,
+) -> Result<SyncStats>
 where
     F: FnMut(usize, usize),
 {
@@ -542,7 +601,8 @@ where
         let bytes = extract_entry_bytes(zip_bytes, entry)?;
         match target {
             Target::List => {
-                let text = std::str::from_utf8(&bytes).context("achievements-list.txt is not UTF-8")?;
+                let text =
+                    std::str::from_utf8(&bytes).context("achievements-list.txt is not UTF-8")?;
                 let count = text
                     .lines()
                     .filter(|l| !l.trim().is_empty() && !l.trim_start().starts_with('#'))
@@ -639,8 +699,14 @@ mod tests {
 
     #[test]
     fn classifies_only_expected_archive_paths() {
-        assert!(matches!(classify_entry("stuff-main/achievements-list.txt"), Some(Target::List)));
-        assert!(matches!(classify_entry("achievements-list.txt"), Some(Target::List)));
+        assert!(matches!(
+            classify_entry("stuff-main/achievements-list.txt"),
+            Some(Target::List)
+        ));
+        assert!(matches!(
+            classify_entry("achievements-list.txt"),
+            Some(Target::List)
+        ));
         assert!(matches!(
             classify_entry("stuff-main/icons/42.png"),
             Some(Target::Icon(ref f)) if f == "42.png"
@@ -660,7 +726,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         assert!(needs_sync(dir.path()));
 
-        let list_txt = b"# header\n1\t5\t\tFirst\tComplete intro.\n1000\t0\tp\tLegend\tUnlock all.\n";
+        let list_txt =
+            b"# header\n1\t5\t\tFirst\tComplete intro.\n1000\t0\tp\tLegend\tUnlock all.\n";
         let fake_png = b"\x89PNG\r\n\x1a\nfake-png-body";
         let zip = make_test_zip(&[
             ("stuff-main/README.md", b"ignored", true),
@@ -671,10 +738,22 @@ mod tests {
         ]);
 
         let stats = extract_stuff_zip(&zip, dir.path(), |_, _| {}).unwrap();
-        assert_eq!(stats, SyncStats { list_entries: 2, icons_written: 2 });
+        assert_eq!(
+            stats,
+            SyncStats {
+                list_entries: 2,
+                icons_written: 2
+            }
+        );
         assert_eq!(std::fs::read(dir.path().join(LIST_FILE)).unwrap(), list_txt);
-        assert_eq!(std::fs::read(dir.path().join(ICONS_DIR).join("1.png")).unwrap(), fake_png);
-        assert_eq!(std::fs::read(dir.path().join(ICONS_DIR).join("1000.png")).unwrap(), fake_png);
+        assert_eq!(
+            std::fs::read(dir.path().join(ICONS_DIR).join("1.png")).unwrap(),
+            fake_png
+        );
+        assert_eq!(
+            std::fs::read(dir.path().join(ICONS_DIR).join("1000.png")).unwrap(),
+            fake_png
+        );
         assert!(!dir.path().join(ICONS_DIR).join("bad.png").exists());
         assert!(!needs_sync(dir.path()));
     }
@@ -684,10 +763,22 @@ mod tests {
     fn live_download_and_extract_from_github() {
         let dir = tempfile::tempdir().unwrap();
         let zip = download_https(ARCHIVE_HOST, ARCHIVE_PATH, |_, _| {}).expect("WinHTTP download");
-        assert!(zip.len() > 1_000_000, "unexpected small zip: {} bytes", zip.len());
+        assert!(
+            zip.len() > 1_000_000,
+            "unexpected small zip: {} bytes",
+            zip.len()
+        );
         let stats = extract_stuff_zip(&zip, dir.path(), |_, _| {}).expect("extract real zip");
-        assert!(stats.list_entries >= 50, "expected >= 50 entries, got {}", stats.list_entries);
-        assert!(stats.icons_written >= 50, "expected >= 50 icons, got {}", stats.icons_written);
+        assert!(
+            stats.list_entries >= 50,
+            "expected >= 50 entries, got {}",
+            stats.list_entries
+        );
+        assert!(
+            stats.icons_written >= 50,
+            "expected >= 50 icons, got {}",
+            stats.icons_written
+        );
         assert!(!needs_sync(dir.path()));
     }
 }

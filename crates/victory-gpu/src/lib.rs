@@ -36,7 +36,7 @@ pub mod console;
 #[cfg(windows)]
 mod bigalloc;
 #[cfg(windows)]
-mod hotlock;
+pub mod hotlock;
 #[cfg(windows)]
 mod pgfault;
 #[cfg(all(windows, feature = "diagnostics"))]

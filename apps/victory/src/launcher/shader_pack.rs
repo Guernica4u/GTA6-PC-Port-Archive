@@ -480,20 +480,17 @@ pub(super) fn fetch_latest_release() -> Result<ReleaseInfo> {
         }
         let headers = wide("Accept: application/vnd.github+json\r\n");
         let result = (|| -> Result<ReleaseInfo> {
-            if WinHttpSendRequest(
-                request,
-                headers.as_ptr(),
-                u32::MAX,
-                null(),
-                0,
-                0,
-                0,
-            ) == 0
-            {
-                bail!("WinHttpSendRequest failed: {}", std::io::Error::last_os_error());
+            if WinHttpSendRequest(request, headers.as_ptr(), u32::MAX, null(), 0, 0, 0) == 0 {
+                bail!(
+                    "WinHttpSendRequest failed: {}",
+                    std::io::Error::last_os_error()
+                );
             }
             if WinHttpReceiveResponse(request, null_mut()) == 0 {
-                bail!("WinHttpReceiveResponse failed: {}", std::io::Error::last_os_error());
+                bail!(
+                    "WinHttpReceiveResponse failed: {}",
+                    std::io::Error::last_os_error()
+                );
             }
             let mut status_code = 0u32;
             let mut status_len = size_of::<u32>() as u32;
@@ -506,7 +503,10 @@ pub(super) fn fetch_latest_release() -> Result<ReleaseInfo> {
                 null_mut(),
             ) == 0
             {
-                bail!("WinHttpQueryHeaders failed: {}", std::io::Error::last_os_error());
+                bail!(
+                    "WinHttpQueryHeaders failed: {}",
+                    std::io::Error::last_os_error()
+                );
             }
             if status_code != 200 {
                 bail!("GitHub Releases API returned HTTP {status_code}");
@@ -515,7 +515,10 @@ pub(super) fn fetch_latest_release() -> Result<ReleaseInfo> {
             loop {
                 let mut available = 0u32;
                 if WinHttpQueryDataAvailable(request, &mut available) == 0 {
-                    bail!("WinHttpQueryDataAvailable failed: {}", std::io::Error::last_os_error());
+                    bail!(
+                        "WinHttpQueryDataAvailable failed: {}",
+                        std::io::Error::last_os_error()
+                    );
                 }
                 if available == 0 {
                     break;
@@ -534,7 +537,10 @@ pub(super) fn fetch_latest_release() -> Result<ReleaseInfo> {
                     &mut read,
                 ) == 0
                 {
-                    bail!("WinHttpReadData failed: {}", std::io::Error::last_os_error());
+                    bail!(
+                        "WinHttpReadData failed: {}",
+                        std::io::Error::last_os_error()
+                    );
                 }
                 if read == 0 {
                     break;
@@ -591,9 +597,7 @@ pub(super) fn count_in_dir(dir: &Path) -> usize {
     entries
         .flatten()
         .filter(|e| {
-            e.file_name()
-                .to_str()
-                .is_some_and(is_valid_shader_filename)
+            e.file_name().to_str().is_some_and(is_valid_shader_filename)
                 && e.metadata().is_ok_and(|m| m.is_file() && m.len() >= 32)
         })
         .count()
@@ -666,8 +670,7 @@ where
         }
         let target = dest.join(file);
         let tmp = dest.join(format!("{file}.tmp"));
-        std::fs::write(&tmp, &bytes)
-            .with_context(|| format!("writing {}", tmp.display()))?;
+        std::fs::write(&tmp, &bytes).with_context(|| format!("writing {}", tmp.display()))?;
         if let Err(err) = std::fs::rename(&tmp, &target) {
             let _ = std::fs::remove_file(&tmp);
             return Err(err).with_context(|| format!("installing {}", target.display()));
@@ -892,10 +895,8 @@ mod tests {
             ("../0123456789abcdef.vertex.dxil", &dxil),
             ("shader-replace/1111111111111111.mesh.dxil", b"not-a-dxbc"),
         ]);
-        let dir = std::env::temp_dir().join(format!(
-            "revictory-shader-pack-test-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("revictory-shader-pack-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let stats = extract_shader_zip(&zip, &dir, |_, _| {}).expect("extract");
         assert_eq!(stats.written, 2);
@@ -1015,10 +1016,10 @@ mod tests {
         let rel_v10 = ReleaseInfo {
             tag: "v10".to_owned(),
             updated_at: String::new(),
-            download_path: "/ReTerryDavis/stuff/releases/download/v10/shader-replace.zip".to_owned(),
+            download_path: "/ReTerryDavis/stuff/releases/download/v10/shader-replace.zip"
+                .to_owned(),
             size_bytes: 0,
         };
         assert!(is_update_available(&inst_v2, &rel_v10));
     }
 }
-

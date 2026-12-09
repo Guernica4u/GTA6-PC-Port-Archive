@@ -15,10 +15,18 @@ pub(super) enum UnsupportedGpu {
     NoDevice,
     /// A software renderer (the Microsoft Basic Render Driver), not a
     /// hardware GPU: every draw would run on the processor.
-    Software { name: String, vendor_id: u32, device_id: u32 },
+    Software {
+        name: String,
+        vendor_id: u32,
+        device_id: u32,
+    },
     /// A vendor this build has no path for: only AMD, NVIDIA and Intel are
     /// driven.
-    UnknownVendor { name: String, vendor_id: u32, device_id: u32 },
+    UnknownVendor {
+        name: String,
+        vendor_id: u32,
+        device_id: u32,
+    },
 }
 
 impl UnsupportedGpu {
@@ -56,20 +64,31 @@ pub(super) fn unsupported(gpu: Option<&AdapterInfo>) -> Option<UnsupportedGpu> {
         return Some(UnsupportedGpu::NoDevice);
     };
     let detected = gpu.name.trim();
-    let name = if detected.is_empty() { format!("{} adapter", gpu.vendor.label()) } else { detected.to_owned() };
+    let name = if detected.is_empty() {
+        format!("{} adapter", gpu.vendor.label())
+    } else {
+        detected.to_owned()
+    };
     // The Basic Render Driver is DXGI's software adapter; its vendor is
     // Microsoft's (0x1414), and some drivers spell the name out instead.
     let lower = name.to_ascii_lowercase();
-    let software =
-        gpu.vendor_id == VENDOR_MICROSOFT || lower.contains("basic render") || lower.contains("software adapter");
+    let software = gpu.vendor_id == VENDOR_MICROSOFT
+        || lower.contains("basic render")
+        || lower.contains("software adapter");
     if software {
-        return Some(UnsupportedGpu::Software { name, vendor_id: gpu.vendor_id, device_id: gpu.device_id });
+        return Some(UnsupportedGpu::Software {
+            name,
+            vendor_id: gpu.vendor_id,
+            device_id: gpu.device_id,
+        });
     }
     match gpu.vendor {
         GpuVendor::Nvidia | GpuVendor::Amd | GpuVendor::Intel => None,
-        GpuVendor::Other(_) => {
-            Some(UnsupportedGpu::UnknownVendor { name, vendor_id: gpu.vendor_id, device_id: gpu.device_id })
-        }
+        GpuVendor::Other(_) => Some(UnsupportedGpu::UnknownVendor {
+            name,
+            vendor_id: gpu.vendor_id,
+            device_id: gpu.device_id,
+        }),
     }
 }
 
@@ -96,7 +115,11 @@ mod tests {
             (VENDOR_AMD, "AMD Radeon RX 9070 XT"),
             (VENDOR_INTEL, "Intel(R) Arc(TM) A770 Graphics"),
         ] {
-            assert_eq!(unsupported(Some(&adapter(vendor_id, 0x1234, name))), None, "{name}");
+            assert_eq!(
+                unsupported(Some(&adapter(vendor_id, 0x1234, name))),
+                None,
+                "{name}"
+            );
         }
     }
 
@@ -108,7 +131,10 @@ mod tests {
         let why = unsupported(Some(&gpu)).expect("a software adapter is not driven");
         assert!(matches!(why, UnsupportedGpu::Software { .. }), "{why:?}");
         let message = why.message();
-        assert!(message.contains("Microsoft Basic Render Driver"), "{message}");
+        assert!(
+            message.contains("Microsoft Basic Render Driver"),
+            "{message}"
+        );
         assert!(message.contains("vendor 0x1414"), "{message}");
         assert!(message.contains("device 0x008c"), "{message}");
         assert!(message.contains("software"), "{message}");
@@ -119,12 +145,18 @@ mod tests {
     fn an_unknown_vendor_is_refused_and_named() {
         let gpu = adapter(0x1234, 0x5678, "Acme VGA");
         let why = unsupported(Some(&gpu)).expect("an unknown vendor is not driven");
-        assert!(matches!(why, UnsupportedGpu::UnknownVendor { .. }), "{why:?}");
+        assert!(
+            matches!(why, UnsupportedGpu::UnknownVendor { .. }),
+            "{why:?}"
+        );
         let message = why.message();
         assert!(message.contains("Acme VGA"), "{message}");
         assert!(message.contains("vendor 0x1234"), "{message}");
         assert!(message.contains("device 0x5678"), "{message}");
-        assert!(message.contains("not an adapter this build can drive"), "{message}");
+        assert!(
+            message.contains("not an adapter this build can drive"),
+            "{message}"
+        );
     }
 
     /// With no adapter at all there is no D3D12 device to make, and the
@@ -134,7 +166,10 @@ mod tests {
         let why = unsupported(None).expect("no adapter is not driven");
         assert!(matches!(why, UnsupportedGpu::NoDevice), "{why:?}");
         let message = why.message();
-        assert!(message.contains("no adapter with a D3D12 device"), "{message}");
+        assert!(
+            message.contains("no adapter with a D3D12 device"),
+            "{message}"
+        );
         assert!(message.contains("first pipeline"), "{message}");
     }
 }

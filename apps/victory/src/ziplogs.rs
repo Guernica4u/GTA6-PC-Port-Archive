@@ -47,7 +47,10 @@ const LOG_TAIL: usize = 12 << 20;
 /// (gamingwithhomie/larp #3613).
 fn deflated(data: &[u8]) -> Option<Vec<u8>> {
     let mut out = vec![0u8; zlib_rs::compress_bound(data.len())];
-    let config = zlib_rs::DeflateConfig { window_bits: -15, ..zlib_rs::DeflateConfig::new(6) };
+    let config = zlib_rs::DeflateConfig {
+        window_bits: -15,
+        ..zlib_rs::DeflateConfig::new(6)
+    };
     let (packed, code) = zlib_rs::compress_slice(&mut out, data, config);
     (code == zlib_rs::ReturnCode::Ok && packed.len() < data.len()).then(|| packed.to_vec())
 }
@@ -181,7 +184,9 @@ fn capped(text: String) -> String {
     } else {
         let keep = MAX_TEXT as usize;
         let start = text.len() - keep;
-        let start = (start..text.len()).find(|&i| text.is_char_boundary(i)).unwrap_or(text.len());
+        let start = (start..text.len())
+            .find(|&i| text.is_char_boundary(i))
+            .unwrap_or(text.len());
         format!("[... first {} bytes left out]\n{}", start, &text[start..])
     }
 }
@@ -195,7 +200,10 @@ fn read_text(path: &Path) -> Option<String> {
         let mut tail = Vec::with_capacity(MAX_TEXT as usize);
         file.read_to_end(&mut tail).ok()?;
         let text = String::from_utf8_lossy(&tail).into_owned();
-        return Some(format!("[... first {} bytes left out]\n{text}", len - MAX_TEXT));
+        return Some(format!(
+            "[... first {} bytes left out]\n{text}",
+            len - MAX_TEXT
+        ));
     }
     let mut text = String::new();
     file.read_to_string(&mut text).ok()?;
@@ -235,7 +243,11 @@ fn head_and_tail(text: String, max: usize, head: usize, tail: usize) -> String {
         text[start..].find('\n').map_or(start, |i| start + i + 1)
     };
     let cut = start - end;
-    let gap = if text[..end].ends_with('\n') || end == 0 { "" } else { "\n" };
+    let gap = if text[..end].ends_with('\n') || end == 0 {
+        ""
+    } else {
+        "\n"
+    };
     format!(
         "{}{gap}[zip-logs: {:.1} MB cut from the middle of this log]\n{}",
         &text[..end],
@@ -272,10 +284,16 @@ struct FoundLog {
 /// Pure: no file is read.
 fn pick_logs(mut found: Vec<FoundLog>, keep: usize) -> (Vec<FoundLog>, Vec<FoundLog>) {
     let is_current = |l: &FoundLog| {
-        l.path.file_name().is_some_and(|n| n.eq_ignore_ascii_case("launcher-output.txt"))
+        l.path
+            .file_name()
+            .is_some_and(|n| n.eq_ignore_ascii_case("launcher-output.txt"))
     };
     let (mut taken, mut others): (Vec<_>, Vec<_>) = found.drain(..).partition(is_current);
-    others.sort_by(|a, b| b.modified.cmp(&a.modified).then_with(|| a.zip_name.cmp(&b.zip_name)));
+    others.sort_by(|a, b| {
+        b.modified
+            .cmp(&a.modified)
+            .then_with(|| a.zip_name.cmp(&b.zip_name))
+    });
     let left_out = others.split_off(keep.min(others.len()));
     taken.extend(others);
     (taken, left_out)
@@ -290,12 +308,20 @@ fn found_logs(home: &Path) -> Vec<FoundLog> {
         for entry in read.flatten() {
             let path = entry.path();
             let name = entry.file_name().to_string_lossy().into_owned();
-            let wanted = name == "launcher-output.txt" || (name.starts_with("play-") && name.ends_with(".log"));
+            let wanted = name == "launcher-output.txt"
+                || (name.starts_with("play-") && name.ends_with(".log"));
             if !wanted || !path.is_file() {
                 continue;
             }
-            let modified = entry.metadata().and_then(|m| m.modified()).unwrap_or(UNIX_EPOCH);
-            found.push(FoundLog { zip_name: format!("logs/{name}"), path, modified });
+            let modified = entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .unwrap_or(UNIX_EPOCH);
+            found.push(FoundLog {
+                zip_name: format!("logs/{name}"),
+                path,
+                modified,
+            });
         }
     }
     found
@@ -309,10 +335,13 @@ fn found_logs(home: &Path) -> Vec<FoundLog> {
 /// (`controls.ini` upstream), and `dev_settings.ini`
 /// (gamingwithhomie/larp #3593, adapted names).
 fn settings_file(home: &Path, config: Option<&Path>, name: &str) -> Option<PathBuf> {
-    [Some(home.join(name)), config.and_then(Path::parent).map(|dir| dir.join(name))]
-        .into_iter()
-        .flatten()
-        .find(|path| path.is_file())
+    [
+        Some(home.join(name)),
+        config.and_then(Path::parent).map(|dir| dir.join(name)),
+    ]
+    .into_iter()
+    .flatten()
+    .find(|path| path.is_file())
 }
 
 /// The title data folders (`data/<title id>/temp`) with a crash log in them,
@@ -432,7 +461,10 @@ pub fn run(out: Option<PathBuf>) -> Result<()> {
             .map(|id| id.to_string_lossy().into_owned())
             .unwrap_or_else(|| "title".to_owned());
         if let Some(text) = read_text(&temp.join("crashes.log")) {
-            entries.push((format!("data/{title}/crashes.log"), clean(&text).into_bytes()));
+            entries.push((
+                format!("data/{title}/crashes.log"),
+                clean(&text).into_bytes(),
+            ));
         }
         dumps.extend(dump_names(&temp));
     }
@@ -456,7 +488,10 @@ pub fn run(out: Option<PathBuf>) -> Result<()> {
     }
     if !left_out.is_empty() {
         let names: Vec<&str> = left_out.iter().map(|log| log.zip_name.as_str()).collect();
-        println!("left out, older than the {OTHER_LOGS} newest logs: {}", names.join(", "));
+        println!(
+            "left out, older than the {OTHER_LOGS} newest logs: {}",
+            names.join(", ")
+        );
     }
     if entries.len() <= 1 {
         println!("No log files found yet.");
@@ -504,8 +539,11 @@ mod tests {
                 0 => body.to_vec(),
                 8 => {
                     let mut unpacked = vec![0u8; len];
-                    let (inflated, code) =
-                        zlib_rs::decompress_slice(&mut unpacked, body, zlib_rs::InflateConfig { window_bits: -15 });
+                    let (inflated, code) = zlib_rs::decompress_slice(
+                        &mut unpacked,
+                        body,
+                        zlib_rs::InflateConfig { window_bits: -15 },
+                    );
                     assert_eq!(code, zlib_rs::ReturnCode::Ok, "{name}");
                     inflated.to_vec()
                 }
@@ -522,8 +560,9 @@ mod tests {
 
     #[test]
     fn a_log_is_deflated_and_reads_back_whole() {
-        let log: Vec<u8> =
-            (0..5000).flat_map(|i| format!("INFO victory_loader: frame {i}\n").into_bytes()).collect();
+        let log: Vec<u8> = (0..5000)
+            .flat_map(|i| format!("INFO victory_loader: frame {i}\n").into_bytes())
+            .collect();
         let entries = vec![
             ("logs/launcher-output.txt".to_owned(), log.clone()),
             ("a".to_owned(), b"ab".to_vec()),
@@ -559,12 +598,20 @@ mod tests {
     fn the_username_and_computer_are_stripped_from_paths_and_text() {
         let user = Some("menski");
         assert_eq!(
-            sanitize(r"loading C:\Users\menski\AppData\Local\revictory\overlay.txt", user, None),
+            sanitize(
+                r"loading C:\Users\menski\AppData\Local\revictory\overlay.txt",
+                user,
+                None
+            ),
             r"loading C:\Users\<user>\AppData\Local\revictory\overlay.txt"
         );
         // (the same path in any case or with forward slashes)
         assert_eq!(
-            sanitize("open c:/users/MENSKI/save and C:\\Users\\Menski\\x", user, None),
+            sanitize(
+                "open c:/users/MENSKI/save and C:\\Users\\Menski\\x",
+                user,
+                None
+            ),
             "open c:/users/<user>/save and C:\\Users\\<user>\\x"
         );
         // (elsewhere in free text too)
@@ -598,10 +645,16 @@ mod tests {
     fn the_summary_says_what_is_inside_and_never_who() {
         let env = |name: &str| match name {
             "NUMBER_OF_PROCESSORS" => Some("24".to_owned()),
-            "PROCESSOR_IDENTIFIER" => Some("AMD64 Family 26 Model 0 Stepping 0, AuthenticAMD".to_owned()),
+            "PROCESSOR_IDENTIFIER" => {
+                Some("AMD64 Family 26 Model 0 Stepping 0, AuthenticAMD".to_owned())
+            }
             _ => None,
         };
-        let summary = system_summary(env, &["system.txt".to_owned(), "logs/play-1.log".to_owned()], &["victory-1-2-crash.dmp".to_owned()]);
+        let summary = system_summary(
+            env,
+            &["system.txt".to_owned(), "logs/play-1.log".to_owned()],
+            &["victory-1-2-crash.dmp".to_owned()],
+        );
         assert!(summary.contains(&format!("victory        : {}", env!("CARGO_PKG_VERSION"))));
         assert!(summary.contains("processors     : 24"));
         assert!(summary.contains("  logs/play-1.log"));
@@ -641,7 +694,10 @@ mod tests {
         );
         assert_eq!(
             names(&left_out),
-            ["logs/play-20261203-100000.log", "logs/play-20261201-100000.log"]
+            [
+                "logs/play-20261203-100000.log",
+                "logs/play-20261201-100000.log"
+            ]
         );
         // Fewer than the limit: all of them, none left out.
         let (taken, left_out) = pick_logs(vec![found("logs/play-1.log", 1)], 5);
@@ -696,16 +752,28 @@ mod tests {
         std::fs::create_dir_all(&home).unwrap();
         std::fs::create_dir_all(&config_dir).unwrap();
         // (nothing yet)
-        assert_eq!(settings_file(&home, Some(&configured), "bindings.txt"), None);
+        assert_eq!(
+            settings_file(&home, Some(&configured), "bindings.txt"),
+            None
+        );
         // The folder of the read victory.toml is searched too...
         std::fs::write(config_dir.join("bindings.txt"), "b").unwrap();
-        assert_eq!(settings_file(&home, Some(&configured), "bindings.txt"), Some(config_dir.join("bindings.txt")));
+        assert_eq!(
+            settings_file(&home, Some(&configured), "bindings.txt"),
+            Some(config_dir.join("bindings.txt"))
+        );
         // ...after the launcher's own settings folder.
         std::fs::write(home.join("bindings.txt"), "a").unwrap();
-        assert_eq!(settings_file(&home, Some(&configured), "bindings.txt"), Some(home.join("bindings.txt")));
+        assert_eq!(
+            settings_file(&home, Some(&configured), "bindings.txt"),
+            Some(home.join("bindings.txt"))
+        );
         // The Dev menu's settings.ini from the settings folder, no config at all.
         std::fs::write(home.join("dev_settings.ini"), "s").unwrap();
-        assert_eq!(settings_file(&home, None, "dev_settings.ini"), Some(home.join("dev_settings.ini")));
+        assert_eq!(
+            settings_file(&home, None, "dev_settings.ini"),
+            Some(home.join("dev_settings.ini"))
+        );
         assert_eq!(settings_file(&home, None, "missing.txt"), None);
     }
 }

@@ -19,34 +19,37 @@ use windows_sys::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, REC
 use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::Graphics::GdiPlus::*;
-use windows_sys::Win32::System::Com::{COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx};
+use windows_sys::Win32::System::Com::{
+    COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx,
+};
 use windows_sys::Win32::System::Console::{FreeConsole, GetConsoleProcessList};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::UI::Controls::EM_SETCUEBANNER;
 use windows_sys::Win32::UI::Controls::Dialogs::{
     GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_HIDEREADONLY, OFN_NOCHANGEDIR, OPENFILENAMEW,
 };
+use windows_sys::Win32::UI::Controls::EM_SETCUEBANNER;
 use windows_sys::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_SYSTEM_AWARE, GetDpiForSystem, SetProcessDpiAwarenessContext,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    EnableWindow, ReleaseCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_ESCAPE, VK_RETURN,
+    EnableWindow, ReleaseCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_ESCAPE,
+    VK_RETURN,
 };
 use windows_sys::Win32::UI::Shell::{SHCreateMemStream, ShellExecuteW};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use super::agility::{self, PromptChoice};
 use super::choices::{
-    CAPS, Choices, HDR_PEAKS, INPLACE_MODES, OUTPUT_RESOLUTIONS, PROFILES, PROMPT_STYLES, THREAD_PROFILES, extra,
-    logical_cpus, thread_counts, threads_for,
+    CAPS, Choices, HDR_PEAKS, INPLACE_MODES, OUTPUT_RESOLUTIONS, PROFILES, PROMPT_STYLES,
+    THREAD_PROFILES, extra, logical_cpus, thread_counts, threads_for,
 };
 use super::overrides::{self, OverrideSpec};
 use super::pagefile::{self, PagefileHealth, PagefileInfo};
 use super::profile_dialog;
 use super::shader_pack::{self, InstallStats as ShaderPackStats, ReleaseInfo as ShaderPackRelease};
 use super::{
-    BUSY, CANCELLED, CANCELLED_CODE, CacheHealth, Job, Progress, TITLE, cancel, detected_gpus, fmt_num, home, keep,
-    kept, load_save_profiles, probe_cache, selected_gpu, start, wide,
+    BUSY, CANCELLED, CANCELLED_CODE, CacheHealth, Job, Progress, TITLE, cancel, detected_gpus,
+    fmt_num, home, keep, kept, load_save_profiles, probe_cache, selected_gpu, start, wide,
 };
 use victory_hle::profiles::{self, ProfileInfo};
 use victory_shader::emit::host::{AdapterInfo, GpuVendor};
@@ -122,8 +125,18 @@ const SP_MODAL_H: i32 = 264;
 const SP_MODAL_X: i32 = (WIDTH - SP_MODAL_W) / 2;
 const SP_MODAL_Y: i32 = 176;
 const SP_CLOSE_RECT: [i32; 4] = [SP_MODAL_X + SP_MODAL_W - 40, SP_MODAL_Y + 8, 30, 26];
-const SP_CONFIRM_RECT: [i32; 4] = [SP_MODAL_X + SP_MODAL_W - 208, SP_MODAL_Y + SP_MODAL_H - 52, 188, 36];
-const SP_CANCEL_RECT: [i32; 4] = [SP_MODAL_X + SP_MODAL_W - 332, SP_MODAL_Y + SP_MODAL_H - 52, 114, 36];
+const SP_CONFIRM_RECT: [i32; 4] = [
+    SP_MODAL_X + SP_MODAL_W - 208,
+    SP_MODAL_Y + SP_MODAL_H - 52,
+    188,
+    36,
+];
+const SP_CANCEL_RECT: [i32; 4] = [
+    SP_MODAL_X + SP_MODAL_W - 332,
+    SP_MODAL_Y + SP_MODAL_H - 52,
+    114,
+    36,
+];
 
 const WIDTH: i32 = 1152;
 const HEIGHT: i32 = 648;
@@ -330,106 +343,585 @@ struct Widget {
     at: [i32; 4],
 }
 
-const fn disp_row(what: What, kind: Kind, label: &'static str, y: i32, help: &'static str) -> Widget {
-    Widget { what, scope: Scope::Settings(SettingsSub::Display), kind, label, help, at: [260, y, 856, 46] }
+const fn disp_row(
+    what: What,
+    kind: Kind,
+    label: &'static str,
+    y: i32,
+    help: &'static str,
+) -> Widget {
+    Widget {
+        what,
+        scope: Scope::Settings(SettingsSub::Display),
+        kind,
+        label,
+        help,
+        at: [260, y, 856, 46],
+    }
 }
 
-const fn upsc_row(what: What, kind: Kind, label: &'static str, y: i32, help: &'static str) -> Widget {
-    Widget { what, scope: Scope::Settings(SettingsSub::Upscaling), kind, label, help, at: [260, y, 856, 48] }
+const fn upsc_row(
+    what: What,
+    kind: Kind,
+    label: &'static str,
+    y: i32,
+    help: &'static str,
+) -> Widget {
+    Widget {
+        what,
+        scope: Scope::Settings(SettingsSub::Upscaling),
+        kind,
+        label,
+        help,
+        at: [260, y, 856, 48],
+    }
 }
 
-const fn game_row(what: What, kind: Kind, label: &'static str, y: i32, help: &'static str) -> Widget {
-    Widget { what, scope: Scope::Settings(SettingsSub::Game), kind, label, help, at: [260, y, 856, 46] }
+const fn game_row(
+    what: What,
+    kind: Kind,
+    label: &'static str,
+    y: i32,
+    help: &'static str,
+) -> Widget {
+    Widget {
+        what,
+        scope: Scope::Settings(SettingsSub::Game),
+        kind,
+        label,
+        help,
+        at: [260, y, 856, 46],
+    }
 }
 
-const fn eng_row(what: What, kind: Kind, label: &'static str, y: i32, help: &'static str) -> Widget {
-    Widget { what, scope: Scope::Settings(SettingsSub::Engine), kind, label, help, at: [260, y, 856, 54] }
+const fn eng_row(
+    what: What,
+    kind: Kind,
+    label: &'static str,
+    y: i32,
+    help: &'static str,
+) -> Widget {
+    Widget {
+        what,
+        scope: Scope::Settings(SettingsSub::Engine),
+        kind,
+        label,
+        help,
+        at: [260, y, 856, 54],
+    }
 }
 
 const fn eng_flag(what: What, label: &'static str, x: i32, y: i32, help: &'static str) -> Widget {
-    Widget { what, scope: Scope::Settings(SettingsSub::Engine), kind: Kind::Switch, label, help, at: [x, y, 404, 36] }
+    Widget {
+        what,
+        scope: Scope::Settings(SettingsSub::Engine),
+        kind: Kind::Switch,
+        label,
+        help,
+        at: [x, y, 404, 36],
+    }
 }
 
-const fn button(what: What, scope: Scope, label: &'static str, at: [i32; 4], help: &'static str) -> Widget {
-    Widget { what, scope, kind: Kind::Button, label, help, at }
+const fn button(
+    what: What,
+    scope: Scope,
+    label: &'static str,
+    at: [i32; 4],
+    help: &'static str,
+) -> Widget {
+    Widget {
+        what,
+        scope,
+        kind: Kind::Button,
+        label,
+        help,
+        at,
+    }
 }
 
 const WIDGETS: [Widget; 65] = [
     // --- Global top bar (46px high, sharp hairline-separated cells) ---
-    Widget { what: What::TabPlay, scope: Scope::Global, kind: Kind::Tab, label: "PLAY", help: "Hero launch hub with quick profile switch, display summary, and launch controls.", at: [192, 0, 114, 46] },
-    Widget { what: What::TabSettings, scope: Scope::Global, kind: Kind::Tab, label: "SETTINGS", help: "Display, upscaling, gameplay, engine cache, and custom launch overrides.", at: [306, 0, 124, 46] },
-    Widget { what: What::TabProfiles, scope: Scope::Global, kind: Kind::Tab, label: "PROFILES", help: "Manage isolated save-game profiles for separate playthroughs or testing.", at: [430, 0, 124, 46] },
-    Widget { what: What::GpuSelect, scope: Scope::Global, kind: Kind::GpuPill, label: "GPU", help: "Detected GPU (NVIDIA mode is set automatically; click to switch on multi-GPU PCs). NVIDIA support is work in progress and may have bugs.", at: [794, 0, 270, 46] },
-    Widget { what: What::Minimize, scope: Scope::Global, kind: Kind::WinBtn, label: "\u{2014}", help: "Minimize launcher.", at: [1064, 0, 44, 46] },
-    Widget { what: What::Close, scope: Scope::Global, kind: Kind::WinBtn, label: "\u{2715}", help: "Save settings and close launcher.", at: [1108, 0, 44, 46] },
+    Widget {
+        what: What::TabPlay,
+        scope: Scope::Global,
+        kind: Kind::Tab,
+        label: "PLAY",
+        help: "Hero launch hub with quick profile switch, display summary, and launch controls.",
+        at: [192, 0, 114, 46],
+    },
+    Widget {
+        what: What::TabSettings,
+        scope: Scope::Global,
+        kind: Kind::Tab,
+        label: "SETTINGS",
+        help: "Display, upscaling, gameplay, engine cache, and custom launch overrides.",
+        at: [306, 0, 124, 46],
+    },
+    Widget {
+        what: What::TabProfiles,
+        scope: Scope::Global,
+        kind: Kind::Tab,
+        label: "PROFILES",
+        help: "Manage isolated save-game profiles for separate playthroughs or testing.",
+        at: [430, 0, 124, 46],
+    },
+    Widget {
+        what: What::GpuSelect,
+        scope: Scope::Global,
+        kind: Kind::GpuPill,
+        label: "GPU",
+        help: "Detected GPU (NVIDIA mode is set automatically; click to switch on multi-GPU PCs). NVIDIA support is work in progress and may have bugs.",
+        at: [794, 0, 270, 46],
+    },
+    Widget {
+        what: What::Minimize,
+        scope: Scope::Global,
+        kind: Kind::WinBtn,
+        label: "\u{2014}",
+        help: "Minimize launcher.",
+        at: [1064, 0, 44, 46],
+    },
+    Widget {
+        what: What::Close,
+        scope: Scope::Global,
+        kind: Kind::WinBtn,
+        label: "\u{2715}",
+        help: "Save settings and close launcher.",
+        at: [1108, 0, 44, 46],
+    },
     // --- Play tab (Full-width hairline telemetry strip + bottom command bar) ---
-    Widget { what: What::HomeProfileManage, scope: Scope::Tab(Tab::Play), kind: Kind::HomeCardLink, label: "Save profile", help: "Click to open the Save Profiles manager.", at: [0, 478, 336, 36] },
-    Widget { what: What::HomeProfile, scope: Scope::Tab(Tab::Play), kind: Kind::CompactDropdown, label: "Save profile", help: "Switch active save profile right from Play (also switchable in-game via Account Picker Y).", at: [22, 518, 292, 34] },
-    Widget { what: What::HomeDisplayCard, scope: Scope::Tab(Tab::Play), kind: Kind::HomeCard, label: "Display & Upscaling", help: "Click to configure resolution, ultrawide, upscaling, frame generation, and frame cap.", at: [336, 478, 346, 94] },
-    Widget { what: What::HomeHealthCard, scope: Scope::Tab(Tab::Play), kind: Kind::HomeCard, label: "Shader & Pipeline Cache", help: "Click to inspect shader cache, game executable, or pagefile setup.", at: [682, 478, 280, 94] },
-    Widget { what: What::HomeStatusArea, scope: Scope::Tab(Tab::Play), kind: Kind::BottomLink, label: "System status", help: "Click to inspect Engine & Cache or fix any pending setup alerts.", at: [24, 578, 850, 64] },
-    button(What::HomePlay, Scope::Tab(Tab::Play), "LAUNCH", [896, 587, 228, 46], "Starts the game once warm; when showing WARM FIRST, click to translate shaders and warm every known pipeline."),
+    Widget {
+        what: What::HomeProfileManage,
+        scope: Scope::Tab(Tab::Play),
+        kind: Kind::HomeCardLink,
+        label: "Save profile",
+        help: "Click to open the Save Profiles manager.",
+        at: [0, 478, 336, 36],
+    },
+    Widget {
+        what: What::HomeProfile,
+        scope: Scope::Tab(Tab::Play),
+        kind: Kind::CompactDropdown,
+        label: "Save profile",
+        help: "Switch active save profile right from Play (also switchable in-game via Account Picker Y).",
+        at: [22, 518, 292, 34],
+    },
+    Widget {
+        what: What::HomeDisplayCard,
+        scope: Scope::Tab(Tab::Play),
+        kind: Kind::HomeCard,
+        label: "Display & Upscaling",
+        help: "Click to configure resolution, ultrawide, upscaling, frame generation, and frame cap.",
+        at: [336, 478, 346, 94],
+    },
+    Widget {
+        what: What::HomeHealthCard,
+        scope: Scope::Tab(Tab::Play),
+        kind: Kind::HomeCard,
+        label: "Shader & Pipeline Cache",
+        help: "Click to inspect shader cache, game executable, or pagefile setup.",
+        at: [682, 478, 280, 94],
+    },
+    Widget {
+        what: What::HomeStatusArea,
+        scope: Scope::Tab(Tab::Play),
+        kind: Kind::BottomLink,
+        label: "System status",
+        help: "Click to inspect Engine & Cache or fix any pending setup alerts.",
+        at: [24, 578, 850, 64],
+    },
+    button(
+        What::HomePlay,
+        Scope::Tab(Tab::Play),
+        "LAUNCH",
+        [896, 587, 228, 46],
+        "Starts the game once warm; when showing WARM FIRST, click to translate shaders and warm every known pipeline.",
+    ),
     // --- Shared bottom command bar (Settings & Profiles) ---
-    Widget { what: What::DockStatusArea, scope: Scope::Dock, kind: Kind::BottomLink, label: "System status", help: "Click to open Engine & Cache or locate the game executable.", at: [24, 578, 850, 64] },
-    button(What::DockPlay, Scope::Dock, "LAUNCH", [896, 587, 228, 46], "Starts the game once warm; when showing WARM FIRST, click to translate shaders and warm every known pipeline."),
+    Widget {
+        what: What::DockStatusArea,
+        scope: Scope::Dock,
+        kind: Kind::BottomLink,
+        label: "System status",
+        help: "Click to open Engine & Cache or locate the game executable.",
+        at: [24, 578, 850, 64],
+    },
+    button(
+        What::DockPlay,
+        Scope::Dock,
+        "LAUNCH",
+        [896, 587, 228, 46],
+        "Starts the game once warm; when showing WARM FIRST, click to translate shaders and warm every known pipeline.",
+    ),
     // --- Settings left navigation rail (5 clean single-column categories, no numbers) ---
-    Widget { what: What::SubDisplay, scope: Scope::Tab(Tab::Settings), kind: Kind::SubTab, label: "Display & Output", help: "Output resolution, Hor+ ultrawide patch, frame cap, fullscreen, console target, and HDR10.", at: [0, 86, 226, 40] },
-    Widget { what: What::SubUpscaling, scope: Scope::Tab(Tab::Settings), kind: Kind::SubTab, label: "Upscaling & Quality", help: "NVIDIA DLSS / AMD FSR tier, upscaler engine, frame generation, ray tracing, PC High, and Performance mode.", at: [0, 126, 226, 40] },
-    Widget { what: What::SubGame, scope: Scope::Tab(Tab::Settings), kind: Kind::SubTab, label: "Gameplay & Startup", help: "Game executable, intro skip, button prompts, phone web apps, auto-warm, logs, and updates.", at: [0, 166, 226, 40] },
-    Widget { what: What::SubEngine, scope: Scope::Tab(Tab::Settings), kind: Kind::SubTab, label: "Engine & Cache", help: "Renderer presets, worker threads, in-place memory, pagefile health, and shader/pipeline caches.", at: [0, 206, 226, 40] },
-    Widget { what: What::SubOverrides, scope: Scope::Tab(Tab::Settings), kind: Kind::SubTab, label: "Launch Overrides", help: "Search, add, edit, and remove custom VICTORY_* environment overrides.", at: [0, 246, 226, 40] },
+    Widget {
+        what: What::SubDisplay,
+        scope: Scope::Tab(Tab::Settings),
+        kind: Kind::SubTab,
+        label: "Display & Output",
+        help: "Output resolution, Hor+ ultrawide patch, frame cap, fullscreen, console target, and HDR10.",
+        at: [0, 86, 226, 40],
+    },
+    Widget {
+        what: What::SubUpscaling,
+        scope: Scope::Tab(Tab::Settings),
+        kind: Kind::SubTab,
+        label: "Upscaling & Quality",
+        help: "NVIDIA DLSS / AMD FSR tier, upscaler engine, frame generation, ray tracing, PC High, and Performance mode.",
+        at: [0, 126, 226, 40],
+    },
+    Widget {
+        what: What::SubGame,
+        scope: Scope::Tab(Tab::Settings),
+        kind: Kind::SubTab,
+        label: "Gameplay & Startup",
+        help: "Game executable, intro skip, button prompts, phone web apps, auto-warm, logs, and updates.",
+        at: [0, 166, 226, 40],
+    },
+    Widget {
+        what: What::SubEngine,
+        scope: Scope::Tab(Tab::Settings),
+        kind: Kind::SubTab,
+        label: "Engine & Cache",
+        help: "Renderer presets, worker threads, in-place memory, pagefile health, and shader/pipeline caches.",
+        at: [0, 206, 226, 40],
+    },
+    Widget {
+        what: What::SubOverrides,
+        scope: Scope::Tab(Tab::Settings),
+        kind: Kind::SubTab,
+        label: "Launch Overrides",
+        help: "Search, add, edit, and remove custom VICTORY_* environment overrides.",
+        at: [0, 246, 226, 40],
+    },
     // --- Settings -> Display & Output (Single-column AAA video-menu rows) ---
-    disp_row(What::Resolution, Kind::Dropdown, "Output resolution", 102, "Game presentation resolution (default 4K, native monitor, 16:9, 16:10, 21:9, or 32:9). Non-16:9 modes automatically enable the Hor+ ultrawide patch."),
-    disp_row(What::Ultrawide, Kind::Switch, "Ultrawide Hor+ patch", 150, "Removes the console 16:9 aspect-ratio snap so the camera renders true Hor+ perspective for 16:10, 21:9, and 32:9 displays without stretching."),
-    disp_row(What::Cap, Kind::Dropdown, "Frame cap", 198, "The game's frame rate limit. Synced live with the in-game F1 overlay."),
-    disp_row(What::Borderless, Kind::Switch, "Borderless fullscreen", 246, "Fills the monitor without a window frame."),
-    disp_row(What::Console, Kind::Dropdown, "Console target", 294, "The console the game believes it runs on (picks internal resolution and memory profile)."),
-    disp_row(What::Hdr, Kind::Switch, "HDR10 output", 342, "When Windows HDR is on for your monitor, the game renders HDR10 with your monitor's brightness (VICTORY_HDR10=auto). With Windows HDR off the game is SDR, as before. Turn Windows HDR on (Win+Alt+B) before launching; turning it off while playing tone-maps the picture to SDR. Brightness of the F1 overlay: F1 > Game Settings > HDR Output."),
-    disp_row(What::HdrPeak, Kind::Dropdown, "HDR peak brightness", 390, "The brightest the game tone-maps to (VICTORY_HDR_MAX_NITS). \"Monitor's own\" uses what Windows reads from the monitor; pick a value when it is wrong, e.g. an OLED in a True Black 400 mode reporting 1000 nits."),
+    disp_row(
+        What::Resolution,
+        Kind::Dropdown,
+        "Output resolution",
+        102,
+        "Game presentation resolution (default 4K, native monitor, 16:9, 16:10, 21:9, or 32:9). Non-16:9 modes automatically enable the Hor+ ultrawide patch.",
+    ),
+    disp_row(
+        What::Ultrawide,
+        Kind::Switch,
+        "Ultrawide Hor+ patch",
+        150,
+        "Removes the console 16:9 aspect-ratio snap so the camera renders true Hor+ perspective for 16:10, 21:9, and 32:9 displays without stretching.",
+    ),
+    disp_row(
+        What::Cap,
+        Kind::Dropdown,
+        "Frame cap",
+        198,
+        "The game's frame rate limit. Synced live with the in-game F1 overlay.",
+    ),
+    disp_row(
+        What::Borderless,
+        Kind::Switch,
+        "Borderless fullscreen",
+        246,
+        "Fills the monitor without a window frame.",
+    ),
+    disp_row(
+        What::Console,
+        Kind::Dropdown,
+        "Console target",
+        294,
+        "The console the game believes it runs on (picks internal resolution and memory profile).",
+    ),
+    disp_row(
+        What::Hdr,
+        Kind::Switch,
+        "HDR10 output",
+        342,
+        "When Windows HDR is on for your monitor, the game renders HDR10 with your monitor's brightness (VICTORY_HDR10=auto). With Windows HDR off the game is SDR, as before. Turn Windows HDR on (Win+Alt+B) before launching; turning it off while playing tone-maps the picture to SDR. Brightness of the F1 overlay: F1 > Game Settings > HDR Output.",
+    ),
+    disp_row(
+        What::HdrPeak,
+        Kind::Dropdown,
+        "HDR peak brightness",
+        390,
+        "The brightest the game tone-maps to (VICTORY_HDR_MAX_NITS). \"Monitor's own\" uses what Windows reads from the monitor; pick a value when it is wrong, e.g. an OLED in a True Black 400 mode reporting 1000 nits.",
+    ),
     // --- Settings -> Upscaling & Quality (Single-column AAA rows) ---
-    upsc_row(What::Fsr, Kind::Dropdown, "Upscaler tier", 102, "PC upscaler in place of the game's own (NVIDIA DLSS or AMD FSR). Lower tiers reduce GPU load."),
-    upsc_row(What::FsrVersion, Kind::Dropdown, "Upscaler engine", 152, "NVIDIA DLSS (RTX GPUs via Streamline), AMD FSR 4 where supported, or AMD FSR 3.1. FSR versions can also switch in game (F1)."),
-    upsc_row(What::Framegen, Kind::Switch, "Frame generation", 202, "Generated frames between real frames (NVIDIA DLSS FG + Reflex, or AMD FSR FG). Requires a PC upscaler."),
-    upsc_row(What::FramegenVersion, Kind::Dropdown, "Generated by", 252, "NVIDIA DLSS Frame Generation (2x on RTX 40+, 3x-6x Multi Frame Gen on RTX 50+ with Reflex), or AMD FSR 4 / FSR 3.1."),
-    upsc_row(What::RayTracing, Kind::Switch, "Ray-traced lighting", 302, "The game's own ray-traced indirect light: better lit interiors, about a third slower."),
-    upsc_row(What::PcQuality, Kind::Switch, "PC High quality preset", 352, "Applies tuned PC High quality levels (shadows, volumetrics, water, decals), small-object cull 1.35, and LOD scale 0.85 for higher native FPS."),
-    upsc_row(What::PerformanceMode, Kind::Switch, "Performance mode", 402, "Tweaked graphics settings for better FPS with minimal quality loss (auto-applies the Low preset on startup; individual settings stay editable in the F1 menu)."),
+    upsc_row(
+        What::Fsr,
+        Kind::Dropdown,
+        "Upscaler tier",
+        102,
+        "PC upscaler in place of the game's own (NVIDIA DLSS or AMD FSR). Lower tiers reduce GPU load.",
+    ),
+    upsc_row(
+        What::FsrVersion,
+        Kind::Dropdown,
+        "Upscaler engine",
+        152,
+        "NVIDIA DLSS (RTX GPUs via Streamline), AMD FSR 4 where supported, or AMD FSR 3.1. FSR versions can also switch in game (F1).",
+    ),
+    upsc_row(
+        What::Framegen,
+        Kind::Switch,
+        "Frame generation",
+        202,
+        "Generated frames between real frames (NVIDIA DLSS FG + Reflex, or AMD FSR FG). Requires a PC upscaler.",
+    ),
+    upsc_row(
+        What::FramegenVersion,
+        Kind::Dropdown,
+        "Generated by",
+        252,
+        "NVIDIA DLSS Frame Generation (2x on RTX 40+, 3x-6x Multi Frame Gen on RTX 50+ with Reflex), or AMD FSR 4 / FSR 3.1.",
+    ),
+    upsc_row(
+        What::RayTracing,
+        Kind::Switch,
+        "Ray-traced lighting",
+        302,
+        "The game's own ray-traced indirect light: better lit interiors, about a third slower.",
+    ),
+    upsc_row(
+        What::PcQuality,
+        Kind::Switch,
+        "PC High quality preset",
+        352,
+        "Applies tuned PC High quality levels (shadows, volumetrics, water, decals), small-object cull 1.35, and LOD scale 0.85 for higher native FPS.",
+    ),
+    upsc_row(
+        What::PerformanceMode,
+        Kind::Switch,
+        "Performance mode",
+        402,
+        "Tweaked graphics settings for better FPS with minimal quality loss (auto-applies the Low preset on startup; individual settings stay editable in the F1 menu).",
+    ),
     // --- Settings -> Gameplay & Startup (Unified single-column rows) ---
-    button(What::Browse, Scope::Settings(SettingsSub::Game), "BROWSE", [998, 130, 118, 32], "Locate game_scarlett_master.exe. Detected automatically when victory.exe is placed in the game's folder."),
-    game_row(What::Kbm, Kind::Switch, "Keyboard & mouse controls", 174, "Enables full PC keyboard & mouse support: GTA V PC bindings (F2 or ` locks mouse look), unaccelerated Raw Input, direct 1:1 mouse camera, W/S keyboard driving, and free vehicle camera (auto hold)."),
-    game_row(What::Prompts, Kind::Dropdown, "Button prompts", 220, "Auto swaps prompts live mid-game (Xbox, PlayStation, Keyboard) based on your active input device, or locks one style (VICTORY_PROMPTS)."),
-    game_row(What::SkipIntro, Kind::Switch, "Skip starting intro", 266, "Skips only the game's 4K startup intro movie. In-game cutscenes, TVs, phone calls, and menu backgrounds still play normally."),
-    game_row(What::PhoneYoutube, Kind::Switch, "Phone web apps", 312, "Adds live YouTube & DuckDuckGo apps (via Edge WebView2) to the in-game 3D phone home screen (VICTORY_PHONE_YOUTUBE=1). Off by default."),
-    game_row(What::Prepare, Kind::Switch, "Auto-warm before playing", 358, "Automatically translates shaders and warms every known pipeline before each launch. Quick when already up to date."),
-    button(What::ToolsLogs, Scope::Settings(SettingsSub::Game), "OPEN FOLDER", [894, 413, 114, 28], "Opens the folder where run logs and launcher output are kept."),
-    game_row(What::Log, Kind::Switch, "Write run logs", 404, "Saves a log of each run in %LOCALAPPDATA%\\revictory\\logs."),
-    game_row(What::LogStats, Kind::Switch, "Extra diagnostic logging", 450, "Enables VICTORY_STATS_LOG=1 and VICTORY_MEM_BREAKDOWN=1: logs per-second frame pacing (p50/p95/p99/1% low), >50ms stutter spikes, GPU timings, queue stalls, VRAM and memory breakdown."),
-    button(What::CheckUpdates, Scope::Settings(SettingsSub::Game), "CHECK FOR UPDATES", [944, 516, 156, 30], "Asks GitHub for the newest release and opens its page when there is one newer than this build."),
+    button(
+        What::Browse,
+        Scope::Settings(SettingsSub::Game),
+        "BROWSE",
+        [998, 130, 118, 32],
+        "Locate game_scarlett_master.exe. Detected automatically when victory.exe is placed in the game's folder.",
+    ),
+    game_row(
+        What::Kbm,
+        Kind::Switch,
+        "Keyboard & mouse controls",
+        174,
+        "Enables full PC keyboard & mouse support: GTA V PC bindings (F2 or ` locks mouse look), unaccelerated Raw Input, direct 1:1 mouse camera, W/S keyboard driving, and free vehicle camera (auto hold).",
+    ),
+    game_row(
+        What::Prompts,
+        Kind::Dropdown,
+        "Button prompts",
+        220,
+        "Auto swaps prompts live mid-game (Xbox, PlayStation, Keyboard) based on your active input device, or locks one style (VICTORY_PROMPTS).",
+    ),
+    game_row(
+        What::SkipIntro,
+        Kind::Switch,
+        "Skip starting intro",
+        266,
+        "Skips only the game's 4K startup intro movie. In-game cutscenes, TVs, phone calls, and menu backgrounds still play normally.",
+    ),
+    game_row(
+        What::PhoneYoutube,
+        Kind::Switch,
+        "Phone web apps",
+        312,
+        "Adds live YouTube & DuckDuckGo apps (via Edge WebView2) to the in-game 3D phone home screen (VICTORY_PHONE_YOUTUBE=1). Off by default.",
+    ),
+    game_row(
+        What::Prepare,
+        Kind::Switch,
+        "Auto-warm before playing",
+        358,
+        "Automatically translates shaders and warms every known pipeline before each launch. Quick when already up to date.",
+    ),
+    button(
+        What::ToolsLogs,
+        Scope::Settings(SettingsSub::Game),
+        "OPEN FOLDER",
+        [894, 413, 114, 28],
+        "Opens the folder where run logs and launcher output are kept.",
+    ),
+    game_row(
+        What::Log,
+        Kind::Switch,
+        "Write run logs",
+        404,
+        "Saves a log of each run in %LOCALAPPDATA%\\revictory\\logs.",
+    ),
+    game_row(
+        What::LogStats,
+        Kind::Switch,
+        "Extra diagnostic logging",
+        450,
+        "Enables VICTORY_STATS_LOG=1 and VICTORY_MEM_BREAKDOWN=1: logs per-second frame pacing (p50/p95/p99/1% low), >50ms stutter spikes, GPU timings, queue stalls, VRAM and memory breakdown.",
+    ),
+    button(
+        What::CheckUpdates,
+        Scope::Settings(SettingsSub::Game),
+        "CHECK FOR UPDATES",
+        [944, 516, 156, 30],
+        "Asks GitHub for the newest release and opens its page when there is one newer than this build.",
+    ),
     // --- Settings -> Engine & Cache (Single-column engine rows + unified bottom Cache strip) ---
-    button(What::PresetFast, Scope::Settings(SettingsSub::Engine), "FAST (REC.)", [728, 117, 104, 28], "Enables the recommended fast renderer, expanded streaming limits, software page table, and GPU optimizations."),
-    button(What::Safe, Scope::Settings(SettingsSub::Engine), "SAFE MODE", [836, 117, 94, 28], "Turns newer optimizations off: the first preset to try if something goes wrong."),
-    button(What::Defaults, Scope::Settings(SettingsSub::Engine), "DEFAULTS", [934, 117, 84, 28], "Restores all settings recommended for your detected GPU while keeping your game path and save profile."),
-    button(What::AdvancedToggle, Scope::Settings(SettingsSub::Engine), "FLAGS", [1022, 117, 94, 28], "Show or hide individual renderer switches (Fast renderer, Streaming limits, Soft page table, Extra GPU optimizations)."),
-    eng_flag(What::Fast, "Fast renderer", 274, 167, "The renderer settings measured to save time. Recommended."),
-    eng_flag(What::Stream, "Larger streaming limits", 696, 167, "The game's streaming limits raised from the console's. Recommended."),
-    eng_flag(What::Soft, "Software page table", 274, 205, "Streams through a page table of ours: no freezes while driving. Recommended."),
-    eng_flag(What::GpuOpt, "Extra GPU optimizations", 696, 205, "Enables full GPU optimizations: port 5 CBVs, ReBAR mapped windows, safe fast-math + native FP16, surgical recomp, no-RT GI preset when RT is off, and barrier joining."),
-    eng_row(What::Threads, Kind::Dropdown, "Worker threads", 160, "Command-list translator (thin) and host-copy refresh (wide) threads. Auto scales to your CPU core count."),
-    eng_row(What::Inplace, Kind::Dropdown, "In-place memory", 216, "Exposes title RAM directly to the GPU (ID3D12Device13) instead of shadow-copying it. Pins up to 4 GiB of RAM up front; no shader rebuild needed."),
-    button(What::ToolsPagefile, Scope::Settings(SettingsSub::Engine), "PAGEFILE SETUP", [976, 285, 140, 28], "Checks your Windows pagefile (32 GB+ recommended to prevent streaming stutter and OOM crashes) and helps configure it automatically or manually."),
-    button(What::Shaders, Scope::Settings(SettingsSub::Engine), "TRANSLATE SHADERS", [276, 498, 164, 32], "Translates the game's shaders ahead of time. Run once after updates or renderer changes."),
-    button(What::WarmAll, Scope::Settings(SettingsSub::Engine), "WARM ALL", [448, 498, 134, 32], "Compiles every known pipeline so gameplay does not stutter. Long the first time; resumes where it stopped."),
-    button(What::ShaderPack, Scope::Settings(SettingsSub::Engine), "SHADER PACK", [590, 498, 148, 32], "Downloads the optimized DXIL shader pack (~77 MB) into shader-replace\\ beside victory.exe for higher GPU performance."),
-    button(What::ClearCaches, Scope::Settings(SettingsSub::Engine), "CLEAR CACHES", [960, 498, 140, 32], "Deletes translated shaders, compiled pipelines and cached images. Saves, settings and profiles stay; the next launch rebuilds them."),
+    button(
+        What::PresetFast,
+        Scope::Settings(SettingsSub::Engine),
+        "FAST (REC.)",
+        [728, 117, 104, 28],
+        "Enables the recommended fast renderer, expanded streaming limits, software page table, and GPU optimizations.",
+    ),
+    button(
+        What::Safe,
+        Scope::Settings(SettingsSub::Engine),
+        "SAFE MODE",
+        [836, 117, 94, 28],
+        "Turns newer optimizations off: the first preset to try if something goes wrong.",
+    ),
+    button(
+        What::Defaults,
+        Scope::Settings(SettingsSub::Engine),
+        "DEFAULTS",
+        [934, 117, 84, 28],
+        "Restores all settings recommended for your detected GPU while keeping your game path and save profile.",
+    ),
+    button(
+        What::AdvancedToggle,
+        Scope::Settings(SettingsSub::Engine),
+        "FLAGS",
+        [1022, 117, 94, 28],
+        "Show or hide individual renderer switches (Fast renderer, Streaming limits, Soft page table, Extra GPU optimizations).",
+    ),
+    eng_flag(
+        What::Fast,
+        "Fast renderer",
+        274,
+        167,
+        "The renderer settings measured to save time. Recommended.",
+    ),
+    eng_flag(
+        What::Stream,
+        "Larger streaming limits",
+        696,
+        167,
+        "The game's streaming limits raised from the console's. Recommended.",
+    ),
+    eng_flag(
+        What::Soft,
+        "Software page table",
+        274,
+        205,
+        "Streams through a page table of ours: no freezes while driving. Recommended.",
+    ),
+    eng_flag(
+        What::GpuOpt,
+        "Extra GPU optimizations",
+        696,
+        205,
+        "Enables full GPU optimizations: port 5 CBVs, ReBAR mapped windows, safe fast-math + native FP16, surgical recomp, no-RT GI preset when RT is off, and barrier joining.",
+    ),
+    eng_row(
+        What::Threads,
+        Kind::Dropdown,
+        "Worker threads",
+        160,
+        "Command-list translator (thin) and host-copy refresh (wide) threads. Auto scales to your CPU core count.",
+    ),
+    eng_row(
+        What::Inplace,
+        Kind::Dropdown,
+        "In-place memory",
+        216,
+        "Exposes title RAM directly to the GPU (ID3D12Device13) instead of shadow-copying it. Pins up to 4 GiB of RAM up front; no shader rebuild needed.",
+    ),
+    button(
+        What::ToolsPagefile,
+        Scope::Settings(SettingsSub::Engine),
+        "PAGEFILE SETUP",
+        [976, 285, 140, 28],
+        "Checks your Windows pagefile (32 GB+ recommended to prevent streaming stutter and OOM crashes) and helps configure it automatically or manually.",
+    ),
+    button(
+        What::Shaders,
+        Scope::Settings(SettingsSub::Engine),
+        "TRANSLATE SHADERS",
+        [276, 498, 164, 32],
+        "Translates the game's shaders ahead of time. Run once after updates or renderer changes.",
+    ),
+    button(
+        What::WarmAll,
+        Scope::Settings(SettingsSub::Engine),
+        "WARM ALL",
+        [448, 498, 134, 32],
+        "Compiles every known pipeline so gameplay does not stutter. Long the first time; resumes where it stopped.",
+    ),
+    button(
+        What::ShaderPack,
+        Scope::Settings(SettingsSub::Engine),
+        "SHADER PACK",
+        [590, 498, 148, 32],
+        "Downloads the optimized DXIL shader pack (~77 MB) into shader-replace\\ beside victory.exe for higher GPU performance.",
+    ),
+    button(
+        What::ClearCaches,
+        Scope::Settings(SettingsSub::Engine),
+        "CLEAR CACHES",
+        [960, 498, 140, 32],
+        "Deletes translated shaders, compiled pipelines and cached images. Saves, settings and profiles stay; the next launch rebuilds them.",
+    ),
     // --- Settings -> Launch Overrides ---
-    button(What::OverrideClearAll, Scope::Settings(SettingsSub::Overrides), "CLEAR ALL", [866, 58, 102, 28], "Removes all custom launch overrides from the list."),
-    button(What::OverrideAdd, Scope::Settings(SettingsSub::Overrides), "+ ADD OVERRIDE", [976, 58, 140, 28], "Search known VICTORY_* flags or add a custom launch override."),
+    button(
+        What::OverrideClearAll,
+        Scope::Settings(SettingsSub::Overrides),
+        "CLEAR ALL",
+        [866, 58, 102, 28],
+        "Removes all custom launch overrides from the list.",
+    ),
+    button(
+        What::OverrideAdd,
+        Scope::Settings(SettingsSub::Overrides),
+        "+ ADD OVERRIDE",
+        [976, 58, 140, 28],
+        "Search known VICTORY_* flags or add a custom launch override.",
+    ),
     // --- Profiles tab ---
-    button(What::ProfileNew, Scope::Tab(Tab::Profiles), "+ NEW PROFILE", [936, 68, 140, 34], "Creates a new isolated save profile (empty for a fresh game, or copied from the active profile)."),
-    button(What::ProfileDuplicate, Scope::Tab(Tab::Profiles), "DUPLICATE", [564, 493, 116, 36], "Copies the active profile's saves into a new profile so you can test or branch safely."),
-    button(What::ProfileRename, Scope::Tab(Tab::Profiles), "RENAME", [688, 493, 110, 36], "Renames the selected custom save profile without losing its saves. The Default profile is protected."),
-    button(What::ProfileFolder, Scope::Tab(Tab::Profiles), "OPEN FOLDER", [806, 493, 134, 36], "Opens the active save profile's folder in Explorer."),
-    button(What::ProfileDelete, Scope::Tab(Tab::Profiles), "DELETE", [948, 493, 112, 36], "Permanently deletes the selected custom save profile. The Default profile is protected."),
+    button(
+        What::ProfileNew,
+        Scope::Tab(Tab::Profiles),
+        "+ NEW PROFILE",
+        [936, 68, 140, 34],
+        "Creates a new isolated save profile (empty for a fresh game, or copied from the active profile).",
+    ),
+    button(
+        What::ProfileDuplicate,
+        Scope::Tab(Tab::Profiles),
+        "DUPLICATE",
+        [564, 493, 116, 36],
+        "Copies the active profile's saves into a new profile so you can test or branch safely.",
+    ),
+    button(
+        What::ProfileRename,
+        Scope::Tab(Tab::Profiles),
+        "RENAME",
+        [688, 493, 110, 36],
+        "Renames the selected custom save profile without losing its saves. The Default profile is protected.",
+    ),
+    button(
+        What::ProfileFolder,
+        Scope::Tab(Tab::Profiles),
+        "OPEN FOLDER",
+        [806, 493, 134, 36],
+        "Opens the active save profile's folder in Explorer.",
+    ),
+    button(
+        What::ProfileDelete,
+        Scope::Tab(Tab::Profiles),
+        "DELETE",
+        [948, 493, 112, 36],
+        "Permanently deletes the selected custom save profile. The Default profile is protected.",
+    ),
 ];
 
 /// Decoded GDI+ bitmaps kept for the process's life.
@@ -453,7 +945,8 @@ fn decode_bitmap(bytes: &[u8]) -> (usize, u32, u32) {
         let mut bmp: *mut GpBitmap = null_mut();
         let ok = GdipCreateBitmapFromStream(stream, &mut bmp) == Ok && !bmp.is_null();
         let vtbl = *(stream as *const *const *const c_void);
-        let release: unsafe extern "system" fn(*mut c_void) -> u32 = std::mem::transmute(*vtbl.add(2));
+        let release: unsafe extern "system" fn(*mut c_void) -> u32 =
+            std::mem::transmute(*vtbl.add(2));
         release(stream);
         if !ok {
             return (0, 0, 0);
@@ -469,7 +962,12 @@ fn assets() -> &'static Assets {
     ASSETS.get_or_init(|| {
         let (background, _, _) = decode_bitmap(BACKGROUND_BYTES);
         let (logo, logo_w, logo_h) = decode_bitmap(LOGO_BYTES);
-        Assets { background, logo, logo_w, logo_h }
+        Assets {
+            background,
+            logo,
+            logo_w,
+            logo_h,
+        }
     })
 }
 
@@ -585,7 +1083,8 @@ struct ShaderPackModal {
 
 impl ShaderPackModal {
     fn contains(x: i32, y: i32) -> bool {
-        (SP_MODAL_X..SP_MODAL_X + SP_MODAL_W).contains(&x) && (SP_MODAL_Y..SP_MODAL_Y + SP_MODAL_H).contains(&y)
+        (SP_MODAL_X..SP_MODAL_X + SP_MODAL_W).contains(&x)
+            && (SP_MODAL_Y..SP_MODAL_Y + SP_MODAL_H).contains(&y)
     }
 }
 
@@ -620,7 +1119,11 @@ static STATE: Mutex<Option<State>> = Mutex::new(None);
 static DPI: AtomicU32 = AtomicU32::new(96);
 
 fn with<R>(f: impl FnOnce(&mut State) -> R) -> Option<R> {
-    STATE.lock().unwrap_or_else(|e| e.into_inner()).as_mut().map(f)
+    STATE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_mut()
+        .map(f)
 }
 
 fn px(v: i32) -> i32 {
@@ -666,7 +1169,8 @@ fn widget_rect(w: &Widget, s: &State) -> [i32; 4] {
 
 fn first_inspectable(sub: SettingsSub) -> Option<usize> {
     WIDGETS.iter().position(|w| {
-        w.scope == Scope::Settings(sub) && matches!(w.kind, Kind::Dropdown | Kind::Switch | Kind::Button)
+        w.scope == Scope::Settings(sub)
+            && matches!(w.kind, Kind::Dropdown | Kind::Switch | Kind::Button)
     })
 }
 
@@ -715,21 +1219,26 @@ fn values_for(what: What, c: &Choices, save_profiles: &[ProfileInfo]) -> (Vec<St
                 let names = PROFILES
                     .iter()
                     .enumerate()
-                    .map(|(i, (_, fallback))| match (i, upscaler_render_size(i, out)) {
-                        (1, Some((rw, rh))) => format!("Quality ({rw}\u{00d7}{rh})"),
-                        (2, Some((rw, rh))) => format!("Balanced ({rw}\u{00d7}{rh})"),
-                        (3, Some((rw, rh))) => format!("Performance ({rw}\u{00d7}{rh})"),
-                        (4, Some((rw, rh))) => format!("Ultra Performance ({rw}\u{00d7}{rh})"),
-                        (5, Some((rw, rh))) => format!("Native ({rw}\u{00d7}{rh})"),
-                        _ => (*fallback).to_owned(),
-                    })
+                    .map(
+                        |(i, (_, fallback))| match (i, upscaler_render_size(i, out)) {
+                            (1, Some((rw, rh))) => format!("Quality ({rw}\u{00d7}{rh})"),
+                            (2, Some((rw, rh))) => format!("Balanced ({rw}\u{00d7}{rh})"),
+                            (3, Some((rw, rh))) => format!("Performance ({rw}\u{00d7}{rh})"),
+                            (4, Some((rw, rh))) => format!("Ultra Performance ({rw}\u{00d7}{rh})"),
+                            (5, Some((rw, rh))) => format!("Native ({rw}\u{00d7}{rh})"),
+                            _ => (*fallback).to_owned(),
+                        },
+                    )
                     .collect();
                 (names, c.fsr.min(PROFILES.len() - 1))
             }
         }
         What::FsrVersion => {
             if c.nvidia {
-                fixed(&["FSR 4", "FSR 3.1", "NVIDIA DLSS"], if c.dlss { 2 } else { usize::from(!c.fsr4) })
+                fixed(
+                    &["FSR 4", "FSR 3.1", "NVIDIA DLSS"],
+                    if c.dlss { 2 } else { usize::from(!c.fsr4) },
+                )
             } else {
                 fixed(&["FSR 4", "FSR 3.1"], usize::from(!c.fsr4))
             }
@@ -737,7 +1246,15 @@ fn values_for(what: What, c: &Choices, save_profiles: &[ProfileInfo]) -> (Vec<St
         What::FramegenVersion => {
             if c.nvidia {
                 fixed(
-                    &["FSR 4", "FSR 3.1", "DLSS FG (2x)", "DLSS FG (3x)", "DLSS FG (4x)", "DLSS FG (5x)", "DLSS FG (6x)"],
+                    &[
+                        "FSR 4",
+                        "FSR 3.1",
+                        "DLSS FG (2x)",
+                        "DLSS FG (3x)",
+                        "DLSS FG (4x)",
+                        "DLSS FG (5x)",
+                        "DLSS FG (6x)",
+                    ],
                     match c.dlss_fg {
                         2 => 2,
                         3 => 3,
@@ -809,7 +1326,10 @@ fn values_for(what: What, c: &Choices, save_profiles: &[ProfileInfo]) -> (Vec<St
             (names, c.threads.min(THREAD_PROFILES.len() - 1))
         }
         What::Prompts => {
-            let names: Vec<String> = PROMPT_STYLES.iter().map(|(_, label)| (*label).to_owned()).collect();
+            let names: Vec<String> = PROMPT_STYLES
+                .iter()
+                .map(|(_, label)| (*label).to_owned())
+                .collect();
             (names, c.prompts.min(PROMPT_STYLES.len() - 1))
         }
         What::HomeProfile => {
@@ -834,9 +1354,7 @@ fn values_for(what: What, c: &Choices, save_profiles: &[ProfileInfo]) -> (Vec<St
             (names, at)
         }
         What::Cap => {
-            let near = |v: &str| {
-                matches!((v.parse::<f64>(), c.cap.parse::<f64>()), (Result::Ok(a), Result::Ok(b)) if (a - b).abs() < 0.05)
-            };
+            let near = |v: &str| matches!((v.parse::<f64>(), c.cap.parse::<f64>()), (Result::Ok(a), Result::Ok(b)) if (a - b).abs() < 0.05);
             match CAPS.iter().position(|(v, _)| near(v)) {
                 Some(at) => fixed(&CAPS.map(|(_, name)| name), at),
                 None => {
@@ -910,7 +1428,11 @@ fn choose_for(what: What, at: usize, c: &mut Choices, save_profiles: &[ProfileIn
         What::Prompts => c.prompts = at.min(PROMPT_STYLES.len() - 1),
         What::HomeProfile => {
             if let Some(p) = save_profiles.get(at) {
-                c.save_profile = if p.is_default { String::new() } else { p.name.clone() };
+                c.save_profile = if p.is_default {
+                    String::new()
+                } else {
+                    p.name.clone()
+                };
             }
         }
         What::Cap => {
@@ -964,15 +1486,20 @@ fn usable(what: What, c: &Choices, cache: CacheHealth, has_progress: bool) -> bo
         What::HdrPeak => c.hdr,
         What::Threads => c.fast,
         What::GpuSelect => !BUSY.load(Ordering::Acquire),
-        What::HomeProfile | What::ProfileNew | What::ProfileDuplicate => !BUSY.load(Ordering::Acquire),
+        What::HomeProfile | What::ProfileNew | What::ProfileDuplicate => {
+            !BUSY.load(Ordering::Acquire)
+        }
         What::ProfileRename | What::ProfileDelete => {
             !BUSY.load(Ordering::Acquire) && !profiles::is_default_name(&c.save_profile)
         }
         What::HomePlay | What::DockPlay => {
-            (!BUSY.load(Ordering::Acquire) && !matches!(cache, CacheHealth::Checking)) || has_progress
+            (!BUSY.load(Ordering::Acquire) && !matches!(cache, CacheHealth::Checking))
+                || has_progress
         }
         What::Shaders | What::WarmAll | What::ShaderPack => !BUSY.load(Ordering::Acquire),
-        What::ClearCaches => !BUSY.load(Ordering::Acquire) && !matches!(cache, CacheHealth::Checking),
+        What::ClearCaches => {
+            !BUSY.load(Ordering::Acquire) && !matches!(cache, CacheHealth::Checking)
+        }
         What::CheckUpdates => !UPDATE_CHECKING.load(Ordering::Acquire),
         What::OverrideClearAll => !overrides::parse_extra(&c.extra).is_empty(),
         _ => true,
@@ -1002,21 +1529,34 @@ fn cache_summary(health: CacheHealth) -> (String, u32) {
         CacheHealth::Cold => ("Cache empty \u{2014} Translate & Warm needed".into(), AMBER),
         CacheHealth::NeedsWork(c) => match (!c.shaders_fresh, c.known_missing > 0) {
             (true, true) => (
-                format!("Shaders stale \u{00b7} {} pipelines to warm", fmt_num(c.known_missing)),
+                format!(
+                    "Shaders stale \u{00b7} {} pipelines to warm",
+                    fmt_num(c.known_missing)
+                ),
                 AMBER,
             ),
             (true, false) => ("Shaders out of date for current settings".into(), AMBER),
             (false, true) => (
-                format!("{} of {} pipelines to warm", fmt_num(c.known_missing), fmt_num(c.known_total)),
+                format!(
+                    "{} of {} pipelines to warm",
+                    fmt_num(c.known_missing),
+                    fmt_num(c.known_total)
+                ),
                 AMBER,
             ),
             (false, false) => ("Up to date".into(), GOOD),
         },
         CacheHealth::Warm(c) => {
             if c.known_total > 0 {
-                (format!("Warm \u{00b7} {} pipelines", fmt_num(c.known_total)), GOOD)
+                (
+                    format!("Warm \u{00b7} {} pipelines", fmt_num(c.known_total)),
+                    GOOD,
+                )
             } else {
-                (format!("Shaders ready ({})", fmt_num(c.shaders_count)), GOOD)
+                (
+                    format!("Shaders ready ({})", fmt_num(c.shaders_count)),
+                    GOOD,
+                )
             }
         }
     }
@@ -1063,12 +1603,20 @@ fn build_dropdown(w: &Widget, s: &State) -> Option<OpenDropdown> {
 }
 
 fn build_modal_cat_dropdown(selected: usize) -> OpenDropdown {
-    let items: Vec<String> = overrides::CATEGORIES.iter().map(|c| (*c).to_owned()).collect();
+    let items: Vec<String> = overrides::CATEGORIES
+        .iter()
+        .map(|c| (*c).to_owned())
+        .collect();
     let vis = items.len().min(DROP_MAX_VISIBLE);
     let pop_h = vis as i32 * DROP_ITEM_H + DROP_PAD * 2;
     OpenDropdown {
         what: What::OverrideCategory,
-        popup_rect: [MODAL_CAT_BOX[0], MODAL_CAT_BOX[1] + MODAL_CAT_BOX[3] + 2, MODAL_CAT_BOX[2], pop_h],
+        popup_rect: [
+            MODAL_CAT_BOX[0],
+            MODAL_CAT_BOX[1] + MODAL_CAT_BOX[3] + 2,
+            MODAL_CAT_BOX[2],
+            pop_h,
+        ],
         items,
         selected: selected.min(overrides::CATEGORIES.len() - 1),
         hot_item: Some(selected.min(overrides::CATEGORIES.len() - 1)),
@@ -1091,7 +1639,12 @@ impl Canvas {
         unsafe {
             GdipCreatePath(FillModeAlternate, &mut path);
             if r <= 0.5 {
-                let rect = RectF { X: x, Y: y, Width: w, Height: h };
+                let rect = RectF {
+                    X: x,
+                    Y: y,
+                    Width: w,
+                    Height: h,
+                };
                 GdipAddPathRectangle(path, rect.X, rect.Y, rect.Width, rect.Height);
             } else {
                 let d = r * 2.0;
@@ -1134,7 +1687,12 @@ impl Canvas {
             let mut pen = null_mut();
             // SAFETY: a pen of ours on a live canvas.
             unsafe {
-                GdipCreatePen1(argb, width * DPI.load(Ordering::Relaxed) as f32 / 96.0, UnitPixel, &mut pen);
+                GdipCreatePen1(
+                    argb,
+                    width * DPI.load(Ordering::Relaxed) as f32 / 96.0,
+                    UnitPixel,
+                    &mut pen,
+                );
                 GdipDrawPath(self.graphics, pen, path);
                 GdipDeletePen(pen);
             }
@@ -1145,15 +1703,33 @@ impl Canvas {
         let mut pen = null_mut();
         // SAFETY: a pen of ours on a live canvas.
         unsafe {
-            GdipCreatePen1(argb, width * DPI.load(Ordering::Relaxed) as f32 / 96.0, UnitPixel, &mut pen);
-            GdipDrawLine(self.graphics, pen, px(x1) as f32, px(y1) as f32, px(x2) as f32, px(y2) as f32);
+            GdipCreatePen1(
+                argb,
+                width * DPI.load(Ordering::Relaxed) as f32 / 96.0,
+                UnitPixel,
+                &mut pen,
+            );
+            GdipDrawLine(
+                self.graphics,
+                pen,
+                px(x1) as f32,
+                px(y1) as f32,
+                px(x2) as f32,
+                px(y2) as f32,
+            );
             GdipDeletePen(pen);
         }
     }
 
     fn gradient_v_argb(&self, at: [i32; 4], top: u32, bottom: u32) {
         let [x, y, w, h] = at.map(|v| px(v) as f32);
-        let (from, to) = (PointF { X: x, Y: y - 0.5 }, PointF { X: x, Y: y + h + 0.5 });
+        let (from, to) = (
+            PointF { X: x, Y: y - 0.5 },
+            PointF {
+                X: x,
+                Y: y + h + 0.5,
+            },
+        );
         let mut brush = null_mut();
         // SAFETY: a brush of ours on a live canvas.
         unsafe {
@@ -1165,12 +1741,21 @@ impl Canvas {
 
     fn triangle_argb(&self, pts: [(f32, f32); 3], argb: u32) {
         let scale = DPI.load(Ordering::Relaxed) as f32 / 96.0;
-        let poly = pts.map(|(x, y)| PointF { X: x * scale, Y: y * scale });
+        let poly = pts.map(|(x, y)| PointF {
+            X: x * scale,
+            Y: y * scale,
+        });
         let mut brush = null_mut();
         // SAFETY: 3-point polygon on a live canvas.
         unsafe {
             GdipCreateSolidFill(argb, &mut brush);
-            GdipFillPolygon(self.graphics, brush.cast(), poly.as_ptr(), 3, FillModeAlternate);
+            GdipFillPolygon(
+                self.graphics,
+                brush.cast(),
+                poly.as_ptr(),
+                3,
+                FillModeAlternate,
+            );
             GdipDeleteBrush(brush.cast());
         }
     }
@@ -1192,17 +1777,51 @@ impl Canvas {
         }
     }
 
-    fn text(&self, text: &str, at: [i32; 4], size: i32, weight: i32, rgb: u32, format: DRAW_TEXT_FORMAT) {
+    fn text(
+        &self,
+        text: &str,
+        at: [i32; 4],
+        size: i32,
+        weight: i32,
+        rgb: u32,
+        format: DRAW_TEXT_FORMAT,
+    ) {
         let [x, y, w, h] = at.map(px);
-        let mut rect = RECT { left: x, top: y, right: x + w, bottom: y + h };
+        let mut rect = RECT {
+            left: x,
+            top: y,
+            right: x + w,
+            bottom: y + h,
+        };
         let mut line = wide(text);
         line.pop();
         // SAFETY: a font of ours, restored and deleted; `line` has `line.len()` UTF-16 units.
         unsafe {
-            let font = CreateFontW(-px(size), 0, 0, 0, weight, 0, 0, 0, 1, 0, 0, 5, 0, wide("Segoe UI").as_ptr());
+            let font = CreateFontW(
+                -px(size),
+                0,
+                0,
+                0,
+                weight,
+                0,
+                0,
+                0,
+                1,
+                0,
+                0,
+                5,
+                0,
+                wide("Segoe UI").as_ptr(),
+            );
             let old = SelectObject(self.dc, font);
             SetTextColor(self.dc, colour(rgb));
-            DrawTextW(self.dc, line.as_mut_ptr(), line.len() as i32, &mut rect, format | DT_NOPREFIX);
+            DrawTextW(
+                self.dc,
+                line.as_mut_ptr(),
+                line.len() as i32,
+                &mut rect,
+                format | DT_NOPREFIX,
+            );
             SelectObject(self.dc, old);
             DeleteObject(font);
         }
@@ -1247,7 +1866,14 @@ fn draw_top_bar(c: &Canvas, s: &State) {
     // Top-left 3px amber brand mark + crisp wide-tracked wordmark + version.
     c.fill_rect_argb([18, 15, 3, 16], 0xff00_0000 | ACCENT);
     c.text("REVICTORY", [30, 0, 102, TOP_H], 13, 700, INK, LINE);
-    c.text(concat!("v", env!("CARGO_PKG_VERSION")), [130, 1, 52, TOP_H], 10, 600, FAINT, LINE);
+    c.text(
+        concat!("v", env!("CARGO_PKG_VERSION")),
+        [130, 1, 52, TOP_H],
+        10,
+        600,
+        FAINT,
+        LINE,
+    );
     c.line_argb(192, 0, 192, TOP_H, 1.0, HAIRLINE_SOFT_ARGB);
 
     // Top-right flat hairline-bounded GPU status readout (clickable on multi-GPU PCs).
@@ -1269,9 +1895,23 @@ fn draw_top_bar(c: &Canvas, s: &State) {
             format!("{vendor_lbl} \u{00b7} {short}")
         };
         let right_pad = if multi { 28 } else { 12 };
-        c.text(&text, [cell[0] + 28, 0, cell[2] - 28 - right_pad, TOP_H], 11, 600, if hot && multi { INK } else { SUBTEXT }, LINE);
+        c.text(
+            &text,
+            [cell[0] + 28, 0, cell[2] - 28 - right_pad, TOP_H],
+            11,
+            600,
+            if hot && multi { INK } else { SUBTEXT },
+            LINE,
+        );
         if multi {
-            c.text("\u{21c4}", [cell[0] + cell[2] - 26, 0, 20, TOP_H], 12, 700, if hot { ACCENT } else { DIM }, LINE | DT_CENTER);
+            c.text(
+                "\u{21c4}",
+                [cell[0] + cell[2] - 26, 0, 20, TOP_H],
+                12,
+                700,
+                if hot { ACCENT } else { DIM },
+                LINE | DT_CENTER,
+            );
         }
     }
 
@@ -1286,15 +1926,32 @@ fn draw_top_bar(c: &Canvas, s: &State) {
                 let selected = tab_of(w.what) == Some(s.tab);
                 if selected {
                     c.fill_rect_argb(w.at, 0xff14171e);
-                    c.fill_rect_argb([w.at[0], w.at[1] + w.at[3] - 2, w.at[2], 2], 0xff00_0000 | ACCENT);
+                    c.fill_rect_argb(
+                        [w.at[0], w.at[1] + w.at[3] - 2, w.at[2], 2],
+                        0xff00_0000 | ACCENT,
+                    );
                     c.text(w.label, w.at, 12, 700, INK, LINE | DT_CENTER);
                 } else {
                     if hot {
                         c.fill_rect_argb(w.at, 0xff12151c);
                     }
-                    c.text(w.label, w.at, 12, 600, if hot { INK } else { DIM }, LINE | DT_CENTER);
+                    c.text(
+                        w.label,
+                        w.at,
+                        12,
+                        600,
+                        if hot { INK } else { DIM },
+                        LINE | DT_CENTER,
+                    );
                 }
-                c.line_argb(w.at[0] + w.at[2], 0, w.at[0] + w.at[2], TOP_H, 1.0, HAIRLINE_SOFT_ARGB);
+                c.line_argb(
+                    w.at[0] + w.at[2],
+                    0,
+                    w.at[0] + w.at[2],
+                    TOP_H,
+                    1.0,
+                    HAIRLINE_SOFT_ARGB,
+                );
             }
             Kind::WinBtn => {
                 c.line_argb(w.at[0], 0, w.at[0], TOP_H, 1.0, HAIRLINE_SOFT_ARGB);
@@ -1306,7 +1963,14 @@ fn draw_top_bar(c: &Canvas, s: &State) {
                     };
                     c.fill_rect_argb(w.at, bg);
                 }
-                c.text(w.label, w.at, 13, 600, if hot { 0xffffff } else { DIM }, LINE | DT_CENTER);
+                c.text(
+                    w.label,
+                    w.at,
+                    13,
+                    600,
+                    if hot { 0xffffff } else { DIM },
+                    LINE | DT_CENTER,
+                );
             }
             _ => {}
         }
@@ -1341,8 +2005,18 @@ fn draw_play_button(c: &Canvas, s: &State, idx: usize, w: &Widget) {
         c.round_argb(w.at, 2, 0xff00_0000 | fill);
         let tx = w.at[0] as f32 + 64.0;
         let ty = w.at[1] as f32 + (w.at[3] as f32) * 0.5;
-        c.triangle_argb([(tx, ty - 6.0), (tx, ty + 6.0), (tx + 10.0, ty)], 0xff00_0000 | INK_DARK);
-        c.text("LAUNCH", [w.at[0] + 16, w.at[1], w.at[2] - 16, w.at[3]], 15, 800, INK_DARK, LINE | DT_CENTER);
+        c.triangle_argb(
+            [(tx, ty - 6.0), (tx, ty + 6.0), (tx + 10.0, ty)],
+            0xff00_0000 | INK_DARK,
+        );
+        c.text(
+            "LAUNCH",
+            [w.at[0] + 16, w.at[1], w.at[2] - 16, w.at[3]],
+            15,
+            800,
+            INK_DARK,
+            LINE | DT_CENTER,
+        );
     } else if on {
         let (fill, border, fg) = if hot {
             (0xff00_0000 | ACCENT_HOT, 0xff00_0000 | ACCENT_HOT, INK_DARK)
@@ -1367,7 +2041,12 @@ fn draw_status_strip(c: &Canvas, s: &State, idx: usize, area: [i32; 4]) {
         let row1_y = area[1] + 5;
         c.fill_rect_argb([x, row1_y + 4, 3, 12], 0xff00_0000 | ACCENT);
         let heading = if p.steps > 1 {
-            format!("STEP {}/{} \u{00b7} {}", p.step, p.steps, p.title.to_ascii_uppercase())
+            format!(
+                "STEP {}/{} \u{00b7} {}",
+                p.step,
+                p.steps,
+                p.title.to_ascii_uppercase()
+            )
         } else {
             p.title.to_ascii_uppercase()
         };
@@ -1375,8 +2054,19 @@ fn draw_status_strip(c: &Canvas, s: &State, idx: usize, area: [i32; 4]) {
         let pct_text = (p.done.min(p.total) * 100)
             .checked_div(p.total)
             .map_or_else(|| "WORKING".to_owned(), |pct| format!("{pct}%"));
-        let pct_col = if p.total > 0 && p.done >= p.total { GOOD } else { ACCENT };
-        c.text(&pct_text, [x + w - 92, row1_y, 92, 20], 12, 700, pct_col, LINE | DT_RIGHT);
+        let pct_col = if p.total > 0 && p.done >= p.total {
+            GOOD
+        } else {
+            ACCENT
+        };
+        c.text(
+            &pct_text,
+            [x + w - 92, row1_y, 92, 20],
+            12,
+            700,
+            pct_col,
+            LINE | DT_RIGHT,
+        );
 
         let bar = [x, area[1] + 30, w, 6];
         c.fill_rect_argb(bar, 0xff1b1f29);
@@ -1387,7 +2077,11 @@ fn draw_status_strip(c: &Canvas, s: &State, idx: usize, area: [i32; 4]) {
         };
         if fill_w > 0 {
             let fill = [bar[0], bar[1], fill_w.clamp(8, w), bar[3]];
-            let col = if p.total > 0 && p.done >= p.total { GOOD } else { ACCENT };
+            let col = if p.total > 0 && p.done >= p.total {
+                GOOD
+            } else {
+                ACCENT
+            };
             c.fill_rect_argb(fill, 0xff00_0000 | col);
         }
         c.text(&p.detail, [x, area[1] + 41, w, 20], 11, 400, DIM, LINE);
@@ -1420,7 +2114,14 @@ fn draw_status_strip(c: &Canvas, s: &State, idx: usize, area: [i32; 4]) {
 
     // Signature 3px vertical status bar.
     c.fill_rect_argb([area[0] + 4, area[1] + 14, 3, 36], 0xff00_0000 | bar_col);
-    c.text(state_label, [area[0] + 18, area[1] + 11, 220, 20], 12, 700, state_col, LINE);
+    c.text(
+        state_label,
+        [area[0] + 18, area[1] + 11, 220, 20],
+        12,
+        700,
+        state_col,
+        LINE,
+    );
 
     if s.tab != Tab::Play {
         let prof_name = profiles::display_name(&s.choices.save_profile);
@@ -1440,11 +2141,15 @@ fn draw_status_strip(c: &Canvas, s: &State, idx: usize, area: [i32; 4]) {
     }
 
     // Row 2: concise hover help, live message, or clean telemetry line.
-    let has_live_msg = !s.status.is_empty() && s.status != "Ready." && !s.status.starts_with("Choose the game");
+    let has_live_msg =
+        !s.status.is_empty() && s.status != "Ready." && !s.status.starts_with("Choose the game");
     let hovered_help = s
         .hot
         .map(|i| &WIDGETS[i])
-        .filter(|w| !matches!(w.what, What::HomeStatusArea | What::DockStatusArea) && (w.scope == Scope::Global || s.tab == Tab::Play || s.tab == Tab::Profiles))
+        .filter(|w| {
+            !matches!(w.what, What::HomeStatusArea | What::DockStatusArea)
+                && (w.scope == Scope::Global || s.tab == Tab::Play || s.tab == Tab::Profiles)
+        })
         .map(|w| w.help);
 
     let (detail, detail_col): (String, u32) = if let Some(help) = hovered_help {
@@ -1459,27 +2164,52 @@ fn draw_status_strip(c: &Canvas, s: &State, idx: usize, area: [i32; 4]) {
         (format!("Select {TITLE} to enable launching."), AMBER)
     } else if matches!(s.cache, CacheHealth::Cold | CacheHealth::NeedsWork(_)) {
         let (msg, col) = cache_summary(s.cache);
-        (format!("{msg} \u{00b7} Click WARM FIRST or open Settings"), col)
+        (
+            format!("{msg} \u{00b7} Click WARM FIRST or open Settings"),
+            col,
+        )
     } else if s.pagefile.health() == PagefileHealth::Low {
         (
-            format!("Windows pagefile is {} (32 GB+ recommended) \u{00b7} Click for setup helper", s.pagefile.live_gb_text()),
+            format!(
+                "Windows pagefile is {} (32 GB+ recommended) \u{00b7} Click for setup helper",
+                s.pagefile.live_gb_text()
+            ),
             AMBER,
         )
     } else if s.pagefile.health() == PagefileHealth::PendingReboot {
         (
-            format!("Pagefile set to {} \u{00b7} Restart Windows before playing so it takes effect", s.pagefile.configured_text()),
+            format!(
+                "Pagefile set to {} \u{00b7} Restart Windows before playing so it takes effect",
+                s.pagefile.configured_text()
+            ),
             AMBER,
         )
     } else {
         let (cache_lbl, _) = cache_summary(s.cache);
         let overrides = extra(&s.choices.extra).len();
         if overrides > 0 {
-            (format!("{cache_lbl} \u{00b7} F1 menu synced \u{00b7} {overrides} override{}", if overrides == 1 { "" } else { "s" }), DIM)
+            (
+                format!(
+                    "{cache_lbl} \u{00b7} F1 menu synced \u{00b7} {overrides} override{}",
+                    if overrides == 1 { "" } else { "s" }
+                ),
+                DIM,
+            )
         } else {
-            (format!("{cache_lbl} \u{00b7} F1 overlay & F3 telemetry synced"), DIM)
+            (
+                format!("{cache_lbl} \u{00b7} F1 overlay & F3 telemetry synced"),
+                DIM,
+            )
         }
     };
-    c.text(&detail, [area[0] + 18, area[1] + 34, area[2] - 26, 20], 11, 400, detail_col, LINE);
+    c.text(
+        &detail,
+        [area[0] + 18, area[1] + 34, area[2] - 26, 20],
+        11,
+        400,
+        detail_col,
+        LINE,
+    );
 }
 
 fn draw_play_hub(c: &Canvas, s: &State, a: &Assets) {
@@ -1520,8 +2250,14 @@ fn draw_play_hub(c: &Canvas, s: &State, a: &Assets) {
     let ly = hero_top + ((hero_bot - hero_top) - draw_h) / 2;
     c.image(a.logo, [lx, ly, draw_w, draw_h]);
 
-    let target_name = if s.choices.series_s { "XBOX SERIES S" } else { "XBOX SERIES X" };
-    let subtitle = format!("{target_name}  \u{00b7}  DIRECT3D 12 RUNTIME  \u{00b7}  F1 OVERLAY & F3 TELEMETRY");
+    let target_name = if s.choices.series_s {
+        "XBOX SERIES S"
+    } else {
+        "XBOX SERIES X"
+    };
+    let subtitle = format!(
+        "{target_name}  \u{00b7}  DIRECT3D 12 RUNTIME  \u{00b7}  F1 OVERLAY & F3 TELEMETRY"
+    );
     c.text(
         &subtitle,
         [80, ly + draw_h + 14, WIDTH - 160, 20],
@@ -1537,34 +2273,74 @@ fn draw_play_hub(c: &Canvas, s: &State, a: &Assets) {
     c.line_argb(0, strip_y, WIDTH, strip_y, 1.0, 0xff272b34);
 
     // --- Column 1 (x = 0..336): SAVE PROFILE ---
-    let manage_idx = WIDGETS.iter().position(|w| w.what == What::HomeProfileManage);
+    let manage_idx = WIDGETS
+        .iter()
+        .position(|w| w.what == What::HomeProfileManage);
     let drop_idx = WIDGETS.iter().position(|w| w.what == What::HomeProfile);
-    c.text("SAVE PROFILE", [22, strip_y + 12, 130, 16], 10, 700, DIM, LINE);
+    c.text(
+        "SAVE PROFILE",
+        [22, strip_y + 12, 130, 16],
+        10,
+        700,
+        DIM,
+        LINE,
+    );
     let prof_meta = match active_profile(&s.choices, &s.profiles) {
-        Some(p) if p.files > 0 => format!("{} \u{00b7} {} files", profiles::format_size(p.bytes), p.files),
+        Some(p) if p.files > 0 => format!(
+            "{} \u{00b7} {} files",
+            profiles::format_size(p.bytes),
+            p.files
+        ),
         _ => "Empty save".to_owned(),
     };
-    c.text(&prof_meta, [118, strip_y + 12, 128, 16], 10, 600, FAINT, LINE);
+    c.text(
+        &prof_meta,
+        [118, strip_y + 12, 128, 16],
+        10,
+        600,
+        FAINT,
+        LINE,
+    );
     c.text(
         "Manage \u{203a}",
         [244, strip_y + 12, 70, 16],
         11,
         600,
-        if s.hot == manage_idx { ACCENT_HOT } else { ACCENT },
+        if s.hot == manage_idx {
+            ACCENT_HOT
+        } else {
+            ACCENT
+        },
         LINE | DT_RIGHT,
     );
     if let Some(di) = drop_idx {
         let dw = &WIDGETS[di];
-        let open = s.open_dropdown.as_ref().is_some_and(|d| d.what == What::HomeProfile);
+        let open = s
+            .open_dropdown
+            .as_ref()
+            .is_some_and(|d| d.what == What::HomeProfile);
         let hot = s.hot == Some(di) || open;
         c.slate_panel(
             dw.at,
             if hot { PANEL_HOVER_ARGB } else { INPUT_BG_ARGB },
-            if open { 0xff00_0000 | ACCENT } else if hot { BORDER_HOT_ARGB } else { BORDER_CRISP_ARGB },
+            if open {
+                0xff00_0000 | ACCENT
+            } else if hot {
+                BORDER_HOT_ARGB
+            } else {
+                BORDER_CRISP_ARGB
+            },
         );
         let (all, at) = values_for(What::HomeProfile, &s.choices, &s.profiles);
         let label = all.get(at).map_or("Default", String::as_str);
-        c.text(label, [dw.at[0] + 10, dw.at[1], dw.at[2] - 32, dw.at[3]], 12, 600, INK, LINE);
+        c.text(
+            label,
+            [dw.at[0] + 10, dw.at[1], dw.at[2] - 32, dw.at[3]],
+            12,
+            600,
+            INK,
+            LINE,
+        );
         c.text(
             if open { "\u{25b4}" } else { "\u{25be}" },
             [dw.at[0] + dw.at[2] - 24, dw.at[1], 18, dw.at[3]],
@@ -1577,30 +2353,70 @@ fn draw_play_hub(c: &Canvas, s: &State, a: &Assets) {
     c.line_argb(336, strip_y, 336, DOCK_Y, 1.0, HAIRLINE_ARGB);
 
     // --- Column 2 (x = 336..682): DISPLAY & UPSCALING ---
-    if let Some((n, w)) = WIDGETS.iter().enumerate().find(|(_, w)| w.what == What::HomeDisplayCard) {
+    if let Some((n, w)) = WIDGETS
+        .iter()
+        .enumerate()
+        .find(|(_, w)| w.what == What::HomeDisplayCard)
+    {
         let hot = s.hot == Some(n);
         if hot {
-            c.fill_rect_argb([w.at[0] + 1, w.at[1] + 1, w.at[2] - 2, w.at[3] - 2], 0xff14171f);
+            c.fill_rect_argb(
+                [w.at[0] + 1, w.at[1] + 1, w.at[2] - 2, w.at[3] - 2],
+                0xff14171f,
+            );
         }
-        c.text("DISPLAY & UPSCALING", [w.at[0] + 22, w.at[1] + 14, 190, 16], 10, 700, DIM, LINE);
-        c.text("Configure \u{203a}", [w.at[0] + w.at[2] - 94, w.at[1] + 14, 72, 16], 11, 600, if hot { ACCENT } else { FAINT }, LINE | DT_RIGHT);
+        c.text(
+            "DISPLAY & UPSCALING",
+            [w.at[0] + 22, w.at[1] + 14, 190, 16],
+            10,
+            700,
+            DIM,
+            LINE,
+        );
+        c.text(
+            "Configure \u{203a}",
+            [w.at[0] + w.at[2] - 94, w.at[1] + 14, 72, 16],
+            11,
+            600,
+            if hot { ACCENT } else { FAINT },
+            LINE | DT_RIGHT,
+        );
 
         let (out_w, out_h) = s.choices.effective_output();
         let (caps, cap_i) = values(What::Cap, &s.choices);
         let cap_lbl = caps.get(cap_i).map_or("30 fps", String::as_str);
-        let hdr_tag = if s.choices.hdr && display_hdr().is_some_and(|(on, _)| on) { "  \u{00b7}  HDR10" } else { "" };
-        let res_line = if s.choices.ultrawide || victory_loader::resolution::is_non_16_9(out_w, out_h) {
-            format!("{out_w}\u{00d7}{out_h} UW  \u{00b7}  {cap_lbl}{hdr_tag}")
+        let hdr_tag = if s.choices.hdr && display_hdr().is_some_and(|(on, _)| on) {
+            "  \u{00b7}  HDR10"
         } else {
-            format!("{out_w}\u{00d7}{out_h}  \u{00b7}  {cap_lbl}{hdr_tag}")
+            ""
         };
-        c.text(&res_line, [w.at[0] + 22, w.at[1] + 36, w.at[2] - 44, 22], 14, 700, INK, LINE);
+        let res_line =
+            if s.choices.ultrawide || victory_loader::resolution::is_non_16_9(out_w, out_h) {
+                format!("{out_w}\u{00d7}{out_h} UW  \u{00b7}  {cap_lbl}{hdr_tag}")
+            } else {
+                format!("{out_w}\u{00d7}{out_h}  \u{00b7}  {cap_lbl}{hdr_tag}")
+            };
+        c.text(
+            &res_line,
+            [w.at[0] + 22, w.at[1] + 36, w.at[2] - 44, 22],
+            14,
+            700,
+            INK,
+            LINE,
+        );
 
         let fsr_on = s.choices.fsr != 0;
         let up_line = if s.choices.series_s && !fsr_on {
             "Xbox Series S mode".to_owned()
         } else if !fsr_on {
-            format!("Native / Game Upscaler{}", if s.choices.ray_tracing { " \u{00b7} Ray Tracing" } else { "" })
+            format!(
+                "Native / Game Upscaler{}",
+                if s.choices.ray_tracing {
+                    " \u{00b7} Ray Tracing"
+                } else {
+                    ""
+                }
+            )
         } else {
             let eng = if s.choices.nvidia && s.choices.dlss {
                 "DLSS"
@@ -1626,21 +2442,51 @@ fn draw_play_hub(c: &Canvas, s: &State, a: &Assets) {
             } else {
                 String::new()
             };
-            format!("{eng} {tier}{fg}{}", if s.choices.ray_tracing { " \u{00b7} RT" } else { "" })
+            format!(
+                "{eng} {tier}{fg}{}",
+                if s.choices.ray_tracing {
+                    " \u{00b7} RT"
+                } else {
+                    ""
+                }
+            )
         };
-        c.text(&up_line, [w.at[0] + 22, w.at[1] + 61, w.at[2] - 44, 18], 11, 400, DIM, LINE);
+        c.text(
+            &up_line,
+            [w.at[0] + 22, w.at[1] + 61, w.at[2] - 44, 18],
+            11,
+            400,
+            DIM,
+            LINE,
+        );
     }
     c.line_argb(682, strip_y, 682, DOCK_Y, 1.0, HAIRLINE_ARGB);
 
     // --- Column 3 (x = 682..962): SHADER & PIPELINE CACHE ---
-    if let Some((n, w)) = WIDGETS.iter().enumerate().find(|(_, w)| w.what == What::HomeHealthCard) {
+    if let Some((n, w)) = WIDGETS
+        .iter()
+        .enumerate()
+        .find(|(_, w)| w.what == What::HomeHealthCard)
+    {
         let hot = s.hot == Some(n);
         if hot {
-            c.fill_rect_argb([w.at[0] + 1, w.at[1] + 1, w.at[2] - 2, w.at[3] - 2], 0xff14171f);
+            c.fill_rect_argb(
+                [w.at[0] + 1, w.at[1] + 1, w.at[2] - 2, w.at[3] - 2],
+                0xff14171f,
+            );
         }
         let exe_ok = Path::new(&s.choices.exe).is_file();
-        let has_warn = !exe_ok || !matches!(s.cache, CacheHealth::Warm(_) | CacheHealth::Checking) || s.pagefile.needs_attention();
-        c.text("SHADER & CACHE", [w.at[0] + 22, w.at[1] + 14, 150, 16], 10, 700, DIM, LINE);
+        let has_warn = !exe_ok
+            || !matches!(s.cache, CacheHealth::Warm(_) | CacheHealth::Checking)
+            || s.pagefile.needs_attention();
+        c.text(
+            "SHADER & CACHE",
+            [w.at[0] + 22, w.at[1] + 14, 150, 16],
+            10,
+            700,
+            DIM,
+            LINE,
+        );
         let action_hint = if !exe_ok {
             "Browse \u{203a}"
         } else if s.pagefile.needs_attention() && matches!(s.cache, CacheHealth::Warm(_)) {
@@ -1648,45 +2494,110 @@ fn draw_play_hub(c: &Canvas, s: &State, a: &Assets) {
         } else {
             "Inspect \u{203a}"
         };
-        c.text(action_hint, [w.at[0] + w.at[2] - 86, w.at[1] + 14, 64, 16], 11, 600, if has_warn { AMBER } else if hot { GOOD } else { FAINT }, LINE | DT_RIGHT);
+        c.text(
+            action_hint,
+            [w.at[0] + w.at[2] - 86, w.at[1] + 14, 64, 16],
+            11,
+            600,
+            if has_warn {
+                AMBER
+            } else if hot {
+                GOOD
+            } else {
+                FAINT
+            },
+            LINE | DT_RIGHT,
+        );
 
         let (headline, hcol) = if !exe_ok {
             ("Game executable missing".to_owned(), AMBER)
         } else if !matches!(s.cache, CacheHealth::Warm(_) | CacheHealth::Checking) {
             cache_summary(s.cache)
         } else if s.pagefile.health() == PagefileHealth::Low {
-            (format!("Low pagefile ({})", s.pagefile.live_gb_text()), AMBER)
+            (
+                format!("Low pagefile ({})", s.pagefile.live_gb_text()),
+                AMBER,
+            )
         } else if s.pagefile.health() == PagefileHealth::PendingReboot {
             ("Restart Windows for pagefile".to_owned(), AMBER)
         } else {
             cache_summary(s.cache)
         };
-        c.text(&headline, [w.at[0] + 22, w.at[1] + 36, w.at[2] - 40, 22], 14, 700, hcol, LINE);
+        c.text(
+            &headline,
+            [w.at[0] + 22, w.at[1] + 36, w.at[2] - 40, 22],
+            14,
+            700,
+            hcol,
+            LINE,
+        );
 
-        let mode_lbl = if s.choices.safe() { "Safe Mode" } else { "Fast Renderer" };
+        let mode_lbl = if s.choices.safe() {
+            "Safe Mode"
+        } else {
+            "Fast Renderer"
+        };
         let sub_line = format!(
             "{mode_lbl}{}{}",
-            if s.choices.skip_intro { " \u{00b7} Skip Intro" } else { "" },
-            if s.choices.prepare { " \u{00b7} Auto-Warm" } else { "" }
+            if s.choices.skip_intro {
+                " \u{00b7} Skip Intro"
+            } else {
+                ""
+            },
+            if s.choices.prepare {
+                " \u{00b7} Auto-Warm"
+            } else {
+                ""
+            }
         );
-        c.text(&sub_line, [w.at[0] + 22, w.at[1] + 61, w.at[2] - 40, 18], 11, 400, DIM, LINE);
+        c.text(
+            &sub_line,
+            [w.at[0] + 22, w.at[1] + 61, w.at[2] - 40, 18],
+            11,
+            400,
+            DIM,
+            LINE,
+        );
     }
     c.line_argb(962, strip_y, 962, DOCK_Y, 1.0, HAIRLINE_ARGB);
 
     // --- Column 4 (x = 962..1152): BUILD TARGET ---
     c.text("TARGET", [984, strip_y + 14, 146, 16], 10, 700, DIM, LINE);
-    let console_lbl = if s.choices.series_s { "Xbox Series S" } else { "Xbox Series X" };
-    c.text(console_lbl, [984, strip_y + 36, 146, 22], 14, 700, INK, LINE);
-    let extra_tag = if s.choices.borderless { "Borderless \u{00b7} F1" } else { "Windowed \u{00b7} F1" };
+    let console_lbl = if s.choices.series_s {
+        "Xbox Series S"
+    } else {
+        "Xbox Series X"
+    };
+    c.text(
+        console_lbl,
+        [984, strip_y + 36, 146, 22],
+        14,
+        700,
+        INK,
+        LINE,
+    );
+    let extra_tag = if s.choices.borderless {
+        "Borderless \u{00b7} F1"
+    } else {
+        "Windowed \u{00b7} F1"
+    };
     c.text(extra_tag, [984, strip_y + 61, 146, 18], 11, 400, DIM, LINE);
 
     // Solid bottom command bar (`y = DOCK_Y..HEIGHT`).
     c.fill_rect_argb([0, DOCK_Y, WIDTH, DOCK_H], DOCK_BAR_ARGB);
     c.line_argb(0, DOCK_Y, WIDTH, DOCK_Y, 1.0, HAIRLINE_ARGB);
-    if let Some((n, w)) = WIDGETS.iter().enumerate().find(|(_, w)| w.what == What::HomeStatusArea) {
+    if let Some((n, w)) = WIDGETS
+        .iter()
+        .enumerate()
+        .find(|(_, w)| w.what == What::HomeStatusArea)
+    {
         draw_status_strip(c, s, n, w.at);
     }
-    if let Some((n, w)) = WIDGETS.iter().enumerate().find(|(_, w)| w.what == What::HomePlay) {
+    if let Some((n, w)) = WIDGETS
+        .iter()
+        .enumerate()
+        .find(|(_, w)| w.what == What::HomePlay)
+    {
         draw_play_button(c, s, n, w);
     }
 }
@@ -1696,7 +2607,8 @@ fn draw_play_hub(c: &Canvas, s: &State, a: &Assets) {
 /// stays quick and a Win+Alt+B while the launcher is open is seen.
 fn display_hdr() -> Option<(bool, [f32; 3])> {
     type Probe = Option<(bool, [f32; 3])>;
-    static CACHE: std::sync::Mutex<Option<(std::time::Instant, Probe)>> = std::sync::Mutex::new(None);
+    static CACHE: std::sync::Mutex<Option<(std::time::Instant, Probe)>> =
+        std::sync::Mutex::new(None);
     let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((at, probe)) = *cache
         && at.elapsed() < std::time::Duration::from_secs(3)
@@ -1713,11 +2625,17 @@ fn hdr_status(c: &Choices) -> (&'static str, String, u32) {
     if !c.hdr {
         return ("Off", "SDR output".into(), DIM);
     }
-    let peak = HDR_PEAKS.get(c.hdr_peak).and_then(|(k, _)| k.parse::<f32>().ok());
+    let peak = HDR_PEAKS
+        .get(c.hdr_peak)
+        .and_then(|(k, _)| k.parse::<f32>().ok());
     match display_hdr() {
         Some((true, lum)) => {
             let nits = peak.unwrap_or(lum[1]);
-            ("HDR10", format!("Windows HDR on \u{00b7} {nits:.0} nits"), GOOD)
+            (
+                "HDR10",
+                format!("Windows HDR on \u{00b7} {nits:.0} nits"),
+                GOOD,
+            )
         }
         Some((false, _)) => ("Standby", "Windows HDR is off (Win+Alt+B)".into(), AMBER),
         None => ("Auto", "Follows Windows HDR".into(), SUBTEXT),
@@ -1727,27 +2645,57 @@ fn hdr_status(c: &Choices) -> (&'static str, String, u32) {
 /// Crisp single-line subtitle shown directly beneath wide single-column setting rows.
 fn short_row_desc(what: What) -> Option<&'static str> {
     Some(match what {
-        What::Resolution => "Presentation resolution — non-16:9 automatically enables Hor+ ultrawide.",
-        What::Ultrawide => "True Hor+ camera perspective for 16:10, 21:9, and 32:9 monitors without stretch.",
+        What::Resolution => {
+            "Presentation resolution — non-16:9 automatically enables Hor+ ultrawide."
+        }
+        What::Ultrawide => {
+            "True Hor+ camera perspective for 16:10, 21:9, and 32:9 monitors without stretch."
+        }
         What::Cap => "Target framerate cap; synced live with the in-game F1 overlay.",
         What::Borderless => "Borderless fullscreen window matching your desktop display.",
         What::Console => "Emulated console profile (internal resolution targets and memory tier).",
         What::Hdr => "HDR10 whenever Windows HDR is on for your monitor; SDR otherwise.",
-        What::HdrPeak => "Peak the game tone-maps to; change it only if your monitor misreports it.",
+        What::HdrPeak => {
+            "Peak the game tone-maps to; change it only if your monitor misreports it."
+        }
         What::Fsr => "PC upscaling render tier (NVIDIA DLSS or AMD FSR) in place of the game's.",
-        What::FsrVersion => "Active upscaling backend (NVIDIA DLSS via Streamline, AMD FSR 4, or FSR 3.1).",
-        What::Framegen => "Interpolates generated frames between real frames (requires a PC upscaler).",
-        What::FramegenVersion => "Selects DLSS Frame Generation (2x-6x + Reflex) or AMD FSR Frame Gen.",
-        What::RayTracing => "Enables the title's ray-traced indirect illumination (~30% heavier GPU load).",
-        What::PcQuality => "Tuned PC High quality tiers, small-object cull 1.35, and 0.85 LOD scale.",
-        What::PerformanceMode => "Tweaked graphics settings for better FPS with minimal quality loss.",
-        What::SkipIntro => "Skips the 4K startup splash movie while leaving all in-game cutscenes untouched.",
-        What::Kbm => "Full PC KB+M: direct 1:1 raw mouse camera, W/S driving & free vehicle camera (F2/` locks mouse).",
-        What::Prompts => "In-game HUD button glyphs (Auto dynamic mid-game swap, Xbox, PlayStation, or Keyboard).",
-        What::PhoneYoutube => "Adds live WebView2 YouTube & DuckDuckGo apps to the in-game 3D phone.",
-        What::Prepare => "Automatically translates stale shaders and warms every known pipeline on launch.",
+        What::FsrVersion => {
+            "Active upscaling backend (NVIDIA DLSS via Streamline, AMD FSR 4, or FSR 3.1)."
+        }
+        What::Framegen => {
+            "Interpolates generated frames between real frames (requires a PC upscaler)."
+        }
+        What::FramegenVersion => {
+            "Selects DLSS Frame Generation (2x-6x + Reflex) or AMD FSR Frame Gen."
+        }
+        What::RayTracing => {
+            "Enables the title's ray-traced indirect illumination (~30% heavier GPU load)."
+        }
+        What::PcQuality => {
+            "Tuned PC High quality tiers, small-object cull 1.35, and 0.85 LOD scale."
+        }
+        What::PerformanceMode => {
+            "Tweaked graphics settings for better FPS with minimal quality loss."
+        }
+        What::SkipIntro => {
+            "Skips the 4K startup splash movie while leaving all in-game cutscenes untouched."
+        }
+        What::Kbm => {
+            "Full PC KB+M: direct 1:1 raw mouse camera, W/S driving & free vehicle camera (F2/` locks mouse)."
+        }
+        What::Prompts => {
+            "In-game HUD button glyphs (Auto dynamic mid-game swap, Xbox, PlayStation, or Keyboard)."
+        }
+        What::PhoneYoutube => {
+            "Adds live WebView2 YouTube & DuckDuckGo apps to the in-game 3D phone."
+        }
+        What::Prepare => {
+            "Automatically translates stale shaders and warms every known pipeline on launch."
+        }
         What::Log => "Saves a per-run diagnostic log in %LOCALAPPDATA%\\revictory\\logs.",
-        What::LogStats => "Logs frame pacing (p99/1% low), >50ms stutter spikes, GPU timings, VRAM & memory breakdown.",
+        What::LogStats => {
+            "Logs frame pacing (p99/1% low), >50ms stutter spikes, GPU timings, VRAM & memory breakdown."
+        }
         What::Threads => "Parallel command-list translation thread budget scaled to your CPU.",
         What::Inplace => "Direct virtual memory window mapping for reduced CPU copy overhead.",
         _ => return None,
@@ -1761,14 +2709,41 @@ fn draw_row_switch(c: &Canvas, w: &Widget, rect: [i32; 4], set: bool, on: bool, 
     }
     c.line_argb(x, y + h, x + wide, y + h, 1.0, HAIRLINE_SOFT_ARGB);
 
-    let fg = if !on { FAINT } else if hot { 0xffffff } else { INK };
+    let fg = if !on {
+        FAINT
+    } else if hot {
+        0xffffff
+    } else {
+        INK
+    };
     let desc = (h >= 46).then(|| short_row_desc(w.what)).flatten();
     let right_reserve = if w.what == What::Log { 236 } else { 120 };
     if let Some(sub) = desc {
-        c.text(w.label, [x + 2, y + 6, wide - right_reserve, 20], 13, 600, fg, LINE);
-        c.text(sub, [x + 2, y + 26, wide - right_reserve, 18], 11, 400, if on { DIM } else { FAINT }, LINE);
+        c.text(
+            w.label,
+            [x + 2, y + 6, wide - right_reserve, 20],
+            13,
+            600,
+            fg,
+            LINE,
+        );
+        c.text(
+            sub,
+            [x + 2, y + 26, wide - right_reserve, 18],
+            11,
+            400,
+            if on { DIM } else { FAINT },
+            LINE,
+        );
     } else {
-        c.text(w.label, [x + 2, y, wide - 112, h], 13, if hot && on { 600 } else { 400 }, fg, LINE);
+        c.text(
+            w.label,
+            [x + 2, y, wide - 112, h],
+            13,
+            if hot && on { 600 } else { 400 },
+            fg,
+            LINE,
+        );
     }
 
     // Sharp rectangular `OFF | ON` segmented toggle (`96 × 26`, 2px corner radius).
@@ -1776,7 +2751,13 @@ fn draw_row_switch(c: &Canvas, w: &Widget, rect: [i32; 4], set: bool, on: bool, 
     let seg_h = 26;
     let seg = [x + wide - seg_w, y + (h - seg_h) / 2, seg_w, seg_h];
     let half = seg_w / 2;
-    let border = if !on { HAIRLINE_SOFT_ARGB } else if hot { BORDER_HOT_ARGB } else { BORDER_CRISP_ARGB };
+    let border = if !on {
+        HAIRLINE_SOFT_ARGB
+    } else if hot {
+        BORDER_HOT_ARGB
+    } else {
+        BORDER_CRISP_ARGB
+    };
     c.slate_panel(seg, INPUT_BG_ARGB, border);
     if set {
         let on_fill = if on { 0xff00_0000 | ACCENT } else { 0xff3b3526 };
@@ -1785,13 +2766,26 @@ fn draw_row_switch(c: &Canvas, w: &Widget, rect: [i32; 4], set: bool, on: bool, 
         let off_fill = if on { 0xff222733 } else { 0xff161922 };
         c.fill_rect_argb([seg[0] + 1, seg[1] + 1, half - 1, seg_h - 2], off_fill);
     }
-    c.line_argb(seg[0] + half, seg[1] + 1, seg[0] + half, seg[1] + seg_h - 1, 1.0, HAIRLINE_ARGB);
+    c.line_argb(
+        seg[0] + half,
+        seg[1] + 1,
+        seg[0] + half,
+        seg[1] + seg_h - 1,
+        1.0,
+        HAIRLINE_ARGB,
+    );
     c.text(
         "OFF",
         [seg[0], seg[1], half, seg_h],
         10,
         700,
-        if !on { FAINT } else if !set { INK } else { FAINT },
+        if !on {
+            FAINT
+        } else if !set {
+            INK
+        } else {
+            FAINT
+        },
         LINE | DT_CENTER,
     );
     c.text(
@@ -1799,12 +2793,26 @@ fn draw_row_switch(c: &Canvas, w: &Widget, rect: [i32; 4], set: bool, on: bool, 
         [seg[0] + half, seg[1], half, seg_h],
         10,
         700,
-        if !on { FAINT } else if set { INK_DARK } else { FAINT },
+        if !on {
+            FAINT
+        } else if set {
+            INK_DARK
+        } else {
+            FAINT
+        },
         LINE | DT_CENTER,
     );
 }
 
-fn draw_row_dropdown(c: &Canvas, w: &Widget, rect: [i32; 4], value: &str, on: bool, hot: bool, open: bool) {
+fn draw_row_dropdown(
+    c: &Canvas,
+    w: &Widget,
+    rect: [i32; 4],
+    value: &str,
+    on: bool,
+    hot: bool,
+    open: bool,
+) {
     let [x, y, wide, h] = rect;
     if (hot || open) && on {
         c.fill_rect_argb([x - 8, y, wide + 16, h], PANEL_BG_ARGB);
@@ -1813,13 +2821,40 @@ fn draw_row_dropdown(c: &Canvas, w: &Widget, rect: [i32; 4], value: &str, on: bo
 
     let box_w = if wide >= 600 { 248 } else { 224 };
     let box_h = 30;
-    let fg = if !on { FAINT } else if hot || open { 0xffffff } else { INK };
+    let fg = if !on {
+        FAINT
+    } else if hot || open {
+        0xffffff
+    } else {
+        INK
+    };
     let desc = (h >= 46).then(|| short_row_desc(w.what)).flatten();
     if let Some(sub) = desc {
-        c.text(w.label, [x + 2, y + 6, wide - box_w - 20, 20], 13, 600, fg, LINE);
-        c.text(sub, [x + 2, y + 26, wide - box_w - 20, 18], 11, 400, if on { DIM } else { FAINT }, LINE);
+        c.text(
+            w.label,
+            [x + 2, y + 6, wide - box_w - 20, 20],
+            13,
+            600,
+            fg,
+            LINE,
+        );
+        c.text(
+            sub,
+            [x + 2, y + 26, wide - box_w - 20, 18],
+            11,
+            400,
+            if on { DIM } else { FAINT },
+            LINE,
+        );
     } else {
-        c.text(w.label, [x + 2, y, wide - box_w - 16, h], 13, if (hot || open) && on { 600 } else { 400 }, fg, LINE);
+        c.text(
+            w.label,
+            [x + 2, y, wide - box_w - 16, h],
+            13,
+            if (hot || open) && on { 600 } else { 400 },
+            fg,
+            LINE,
+        );
     }
 
     // Flat rectangular dropdown trigger on the right.
@@ -1841,32 +2876,78 @@ fn draw_row_dropdown(c: &Canvas, w: &Widget, rect: [i32; 4], value: &str, on: bo
         BORDER_CRISP_ARGB
     };
     c.slate_panel(bx, bg, border);
-    c.text(value, [bx[0] + 10, bx[1], bx[2] - 32, bx[3]], 12, 600, if on { INK } else { FAINT }, LINE);
+    c.text(
+        value,
+        [bx[0] + 10, bx[1], bx[2] - 32, bx[3]],
+        12,
+        600,
+        if on { INK } else { FAINT },
+        LINE,
+    );
     c.text(
         if open { "\u{25b4}" } else { "\u{25be}" },
         [bx[0] + bx[2] - 24, bx[1], 18, bx[3]],
         12,
         700,
-        if !on { FAINT } else if open || hot { ACCENT } else { DIM },
+        if !on {
+            FAINT
+        } else if open || hot {
+            ACCENT
+        } else {
+            DIM
+        },
         LINE | DT_CENTER,
     );
 }
 
 fn draw_button(c: &Canvas, w: &Widget, rect: [i32; 4], s: &State, on: bool, hot: bool) {
     let is_primary = matches!(w.what, What::ProfileNew | What::OverrideAdd);
-    let is_danger = matches!(w.what, What::ProfileDelete | What::ClearCaches | What::OverrideClearAll);
-    let is_active_preset = (w.what == What::PresetFast && !s.choices.safe()) || (w.what == What::Safe && s.choices.safe());
+    let is_danger = matches!(
+        w.what,
+        What::ProfileDelete | What::ClearCaches | What::OverrideClearAll
+    );
+    let is_active_preset = (w.what == What::PresetFast && !s.choices.safe())
+        || (w.what == What::Safe && s.choices.safe());
     let needs_action = on
         && ((w.what == What::Shaders && s.cache.needs_shaders())
             || (w.what == What::WarmAll && s.cache.needs_warm())
             || (w.what == What::ToolsPagefile && s.pagefile.needs_attention()));
 
     if w.what == What::AdvancedToggle {
-        let bg = if hot { PANEL_HOVER_ARGB } else if s.advanced_engine { 0xff191e2a } else { PANEL_BG_ARGB };
-        let border = if s.advanced_engine { 0xff00_0000 | ACCENT } else if hot { BORDER_HOT_ARGB } else { BORDER_CRISP_ARGB };
+        let bg = if hot {
+            PANEL_HOVER_ARGB
+        } else if s.advanced_engine {
+            0xff191e2a
+        } else {
+            PANEL_BG_ARGB
+        };
+        let border = if s.advanced_engine {
+            0xff00_0000 | ACCENT
+        } else if hot {
+            BORDER_HOT_ARGB
+        } else {
+            BORDER_CRISP_ARGB
+        };
         c.slate_panel(rect, bg, border);
-        let label = if s.advanced_engine { "FLAGS \u{25b4}" } else { "FLAGS \u{25be}" };
-        c.text(label, rect, 10, 700, if s.advanced_engine { ACCENT } else if hot { INK } else { SUBTEXT }, LINE | DT_CENTER);
+        let label = if s.advanced_engine {
+            "FLAGS \u{25b4}"
+        } else {
+            "FLAGS \u{25be}"
+        };
+        c.text(
+            label,
+            rect,
+            10,
+            700,
+            if s.advanced_engine {
+                ACCENT
+            } else if hot {
+                INK
+            } else {
+                SUBTEXT
+            },
+            LINE | DT_CENTER,
+        );
         return;
     }
 
@@ -1887,7 +2968,15 @@ fn draw_button(c: &Canvas, w: &Widget, rect: [i32; 4], s: &State, on: bool, hot:
         }
     } else if is_active_preset {
         let col = if w.what == What::Safe { AMBER } else { GOOD };
-        (if hot { 0x3000_0000 | col } else { 0x1c00_0000 | col }, 0xff00_0000 | col, col)
+        (
+            if hot {
+                0x3000_0000 | col
+            } else {
+                0x1c00_0000 | col
+            },
+            0xff00_0000 | col,
+            col,
+        )
     } else if needs_action {
         if hot {
             (0xff00_0000 | ACCENT_HOT, 0xff00_0000 | ACCENT_HOT, INK_DARK)
@@ -1924,7 +3013,10 @@ fn draw_settings_help(c: &Canvas, s: &State, active_idx: Option<usize>) {
             && let Some((k, v)) = s.override_entries.get(row_i)
         {
             let spec = overrides::lookup(k);
-            let body = spec.map_or("Custom VICTORY_* environment override applied over all launcher settings.", |sp| sp.desc);
+            let body = spec.map_or(
+                "Custom VICTORY_* environment override applied over all launcher settings.",
+                |sp| sp.desc,
+            );
             c.fill_rect_argb([x, y + 3, 2, 12], 0xff00_0000 | ACCENT);
             c.text(k, [x + 8, y, w - 8, 18], 10, 700, ACCENT, LINE);
             c.text(body, [x, y + 26, w, 160], 11, 400, SUBTEXT, DT_WORDBREAK);
@@ -1939,17 +3031,41 @@ fn draw_settings_help(c: &Canvas, s: &State, active_idx: Option<usize>) {
         return;
     };
     c.fill_rect_argb([x, y + 3, 2, 12], 0xff00_0000 | ACCENT);
-    c.text(&wgt.label.to_ascii_uppercase(), [x + 8, y, w - 8, 18], 10, 700, ACCENT, LINE);
-    c.text(wgt.help, [x, y + 26, w, 168], 11, 400, SUBTEXT, DT_WORDBREAK);
+    c.text(
+        &wgt.label.to_ascii_uppercase(),
+        [x + 8, y, w - 8, 18],
+        10,
+        700,
+        ACCENT,
+        LINE,
+    );
+    c.text(
+        wgt.help,
+        [x, y + 26, w, 168],
+        11,
+        400,
+        SUBTEXT,
+        DT_WORDBREAK,
+    );
 
     // Compact live metadata readout at the bottom of the left rail.
     let (k, v, col) = match wgt.what {
         What::Resolution | What::Ultrawide => {
             let (ow, oh) = s.choices.effective_output();
-            ("ASPECT", format!("{} ({:.2}:1)", aspect_label(ow, oh), ow as f64 / oh.max(1) as f64), GOOD)
+            (
+                "ASPECT",
+                format!(
+                    "{} ({:.2}:1)",
+                    aspect_label(ow, oh),
+                    ow as f64 / oh.max(1) as f64
+                ),
+                GOOD,
+            )
         }
         What::Fsr | What::FsrVersion | What::Framegen | What::FramegenVersion => {
-            if let Some((rw, rh)) = upscaler_render_size(s.choices.fsr, s.choices.effective_output()) {
+            if let Some((rw, rh)) =
+                upscaler_render_size(s.choices.fsr, s.choices.effective_output())
+            {
                 ("RENDER", format!("{rw}\u{00d7}{rh}"), GOOD)
             } else {
                 ("SYNC", "Shared with F1 menu".into(), ACCENT)
@@ -1961,7 +3077,11 @@ fn draw_settings_help(c: &Canvas, s: &State, active_idx: Option<usize>) {
         }
         What::Threads => {
             let (thin, wide) = thread_counts(s.choices.threads);
-            ("POOL", format!("{thin} thin \u{00b7} {wide} wide ({} CPU)", logical_cpus()), GOOD)
+            (
+                "POOL",
+                format!("{thin} thin \u{00b7} {wide} wide ({} CPU)", logical_cpus()),
+                GOOD,
+            )
         }
         What::Prompts => {
             let (val, col) = match s.choices.prompts {
@@ -1975,11 +3095,19 @@ fn draw_settings_help(c: &Canvas, s: &State, active_idx: Option<usize>) {
         What::ToolsPagefile => (
             "ACTIVE",
             format!("{} / 32 GB+ rec.", s.pagefile.live_gb_text()),
-            if s.pagefile.needs_attention() { AMBER } else { GOOD },
+            if s.pagefile.needs_attention() {
+                AMBER
+            } else {
+                GOOD
+            },
         ),
         What::OverrideAdd | What::OverrideClearAll => {
             let n = s.override_entries.len();
-            ("OVERRIDES", format!("{n} active"), if n > 0 { ACCENT } else { DIM })
+            (
+                "OVERRIDES",
+                format!("{n} active"),
+                if n > 0 { ACCENT } else { DIM },
+            )
         }
         _ => ("SHORTCUT", "Q/E tabs \u{00b7} Esc Home".into(), DIM),
     };
@@ -1989,7 +3117,12 @@ fn draw_settings_help(c: &Canvas, s: &State, active_idx: Option<usize>) {
 }
 
 fn override_row_rect(vis_idx: usize) -> [i32; 4] {
-    [OV_TABLE_X + 1, OV_TABLE_Y + OV_HEADER_H + vis_idx as i32 * OV_ROW_H, OV_TABLE_W - 2, OV_ROW_H]
+    [
+        OV_TABLE_X + 1,
+        OV_TABLE_Y + OV_HEADER_H + vis_idx as i32 * OV_ROW_H,
+        OV_TABLE_W - 2,
+        OV_ROW_H,
+    ]
 }
 
 fn override_val_rect(vis_idx: usize) -> [i32; 4] {
@@ -2008,7 +3141,10 @@ fn override_preset_rects(vis_idx: usize, hints: &[&str]) -> Vec<[i32; 4]> {
         return Vec::new();
     }
     let r = override_row_rect(vis_idx);
-    let mut widths: Vec<i32> = hints.iter().map(|h| (h.len() as i32 * 7 + 14).clamp(26, 76)).collect();
+    let mut widths: Vec<i32> = hints
+        .iter()
+        .map(|h| (h.len() as i32 * 7 + 14).clamp(26, 76))
+        .collect();
     let total_w: i32 = widths.iter().sum::<i32>() + (widths.len().saturating_sub(1) as i32) * 4;
     let mut x = OV_COL_DEL_X - 10 - total_w;
     let mut out = Vec::with_capacity(hints.len());
@@ -2020,10 +3156,17 @@ fn override_preset_rects(vis_idx: usize, hints: &[&str]) -> Vec<[i32; 4]> {
 }
 
 fn override_hit_at(s: &State, x: i32, y: i32) -> Option<OverrideHit> {
-    if s.tab != Tab::Settings || s.settings_sub != SettingsSub::Overrides || s.override_modal.is_some() {
+    if s.tab != Tab::Settings
+        || s.settings_sub != SettingsSub::Overrides
+        || s.override_modal.is_some()
+    {
         return None;
     }
-    let vis = s.override_entries.len().saturating_sub(s.override_scroll).min(OV_VISIBLE_ROWS);
+    let vis = s
+        .override_entries
+        .len()
+        .saturating_sub(s.override_scroll)
+        .min(OV_VISIBLE_ROWS);
     for vis_i in 0..vis {
         let row_i = s.override_scroll + vis_i;
         let r = override_row_rect(vis_i);
@@ -2039,7 +3182,10 @@ fn override_hit_at(s: &State, x: i32, y: i32) -> Option<OverrideHit> {
             return Some(OverrideHit::Remove(row_i));
         }
         if let Some(spec) = overrides::lookup(&s.override_entries[row_i].0) {
-            for (hi, pr) in override_preset_rects(vis_i, spec.hints).into_iter().enumerate() {
+            for (hi, pr) in override_preset_rects(vis_i, spec.hints)
+                .into_iter()
+                .enumerate()
+            {
                 if (pr[0]..pr[0] + pr[2]).contains(&x) && (pr[1]..pr[1] + pr[3]).contains(&y) {
                     return Some(OverrideHit::Preset(row_i, hi));
                 }
@@ -2051,7 +3197,14 @@ fn override_hit_at(s: &State, x: i32, y: i32) -> Option<OverrideHit> {
 }
 
 fn draw_overrides_tab(c: &Canvas, s: &State) {
-    c.text("LAUNCH OVERRIDES", [260, 58, 300, 20], 12, 700, ACCENT, LINE);
+    c.text(
+        "LAUNCH OVERRIDES",
+        [260, 58, 300, 20],
+        12,
+        700,
+        ACCENT,
+        LINE,
+    );
     c.text(
         "Custom VICTORY_* environment variables applied over all launcher settings.",
         [260, 78, 590, 16],
@@ -2065,11 +3218,47 @@ fn draw_overrides_tab(c: &Canvas, s: &State) {
     // Table container & header strip.
     let table = [OV_TABLE_X, OV_TABLE_Y, OV_TABLE_W, OV_TABLE_H];
     c.slate_panel(table, PANEL_BG_ARGB, HAIRLINE_ARGB);
-    c.fill_rect_argb([OV_TABLE_X + 1, OV_TABLE_Y + 1, OV_TABLE_W - 2, OV_HEADER_H - 1], SIDEBAR_BG_ARGB);
-    c.line_argb(OV_TABLE_X, OV_TABLE_Y + OV_HEADER_H, OV_TABLE_X + OV_TABLE_W, OV_TABLE_Y + OV_HEADER_H, 1.0, HAIRLINE_ARGB);
-    c.text("VARIABLE", [OV_COL_VAR_X, OV_TABLE_Y, 240, OV_HEADER_H], 10, 700, FAINT, LINE);
-    c.text("VALUE", [OV_COL_VAL_X, OV_TABLE_Y, OV_COL_VAL_W, OV_HEADER_H], 10, 700, FAINT, LINE);
-    c.text("DESCRIPTION & QUICK VALUES", [OV_COL_DESC_X, OV_TABLE_Y, 340, OV_HEADER_H], 10, 700, FAINT, LINE);
+    c.fill_rect_argb(
+        [
+            OV_TABLE_X + 1,
+            OV_TABLE_Y + 1,
+            OV_TABLE_W - 2,
+            OV_HEADER_H - 1,
+        ],
+        SIDEBAR_BG_ARGB,
+    );
+    c.line_argb(
+        OV_TABLE_X,
+        OV_TABLE_Y + OV_HEADER_H,
+        OV_TABLE_X + OV_TABLE_W,
+        OV_TABLE_Y + OV_HEADER_H,
+        1.0,
+        HAIRLINE_ARGB,
+    );
+    c.text(
+        "VARIABLE",
+        [OV_COL_VAR_X, OV_TABLE_Y, 240, OV_HEADER_H],
+        10,
+        700,
+        FAINT,
+        LINE,
+    );
+    c.text(
+        "VALUE",
+        [OV_COL_VAL_X, OV_TABLE_Y, OV_COL_VAL_W, OV_HEADER_H],
+        10,
+        700,
+        FAINT,
+        LINE,
+    );
+    c.text(
+        "DESCRIPTION & QUICK VALUES",
+        [OV_COL_DESC_X, OV_TABLE_Y, 340, OV_HEADER_H],
+        10,
+        700,
+        FAINT,
+        LINE,
+    );
 
     if s.override_entries.is_empty() {
         c.text(
@@ -2089,7 +3278,11 @@ fn draw_overrides_tab(c: &Canvas, s: &State) {
             LINE | DT_CENTER,
         );
     } else {
-        let vis = s.override_entries.len().saturating_sub(s.override_scroll).min(OV_VISIBLE_ROWS);
+        let vis = s
+            .override_entries
+            .len()
+            .saturating_sub(s.override_scroll)
+            .min(OV_VISIBLE_ROWS);
         for vis_i in 0..vis {
             let row_i = s.override_scroll + vis_i;
             let (ref key, ref val) = s.override_entries[row_i];
@@ -2102,13 +3295,27 @@ fn draw_overrides_tab(c: &Canvas, s: &State) {
             if row_hovered || is_editing {
                 c.fill_rect_argb(r, 0xff161b26);
             }
-            c.line_argb(r[0], r[1] + r[3], r[0] + r[2], r[1] + r[3], 1.0, HAIRLINE_SOFT_ARGB);
+            c.line_argb(
+                r[0],
+                r[1] + r[3],
+                r[0] + r[2],
+                r[1] + r[3],
+                1.0,
+                HAIRLINE_SOFT_ARGB,
+            );
 
             let spec = overrides::lookup(key);
             // Variable name + category tag
             c.text(key, [OV_COL_VAR_X, r[1] + 7, 250, 18], 12, 700, INK, LINE);
             let cat_lbl = spec.map_or("Custom Variable", |sp| sp.category);
-            c.text(cat_lbl, [OV_COL_VAR_X, r[1] + 25, 250, 15], 10, 400, FAINT, LINE);
+            c.text(
+                cat_lbl,
+                [OV_COL_VAR_X, r[1] + 25, 250, 15],
+                10,
+                400,
+                FAINT,
+                LINE,
+            );
 
             // Clickable Value box (inline Win32 EDIT overlays this cell while `is_editing`)
             let vr = override_val_rect(vis_i);
@@ -2122,7 +3329,11 @@ fn draw_overrides_tab(c: &Canvas, s: &State) {
             };
             c.slate_panel(vr, INPUT_BG_ARGB, v_border);
             if !is_editing {
-                let shown_val = if val.is_empty() { "(empty)" } else { val.as_str() };
+                let shown_val = if val.is_empty() {
+                    "(empty)"
+                } else {
+                    val.as_str()
+                };
                 c.text(
                     shown_val,
                     [vr[0] + 10, vr[1], vr[2] - 18, vr[3]],
@@ -2139,7 +3350,14 @@ fn draw_overrides_tab(c: &Canvas, s: &State) {
             let desc_right = prects.first().map_or(OV_COL_DEL_X - 10, |p| p[0] - 8);
             let desc_w = (desc_right - OV_COL_DESC_X).max(60);
             let desc = spec.map_or("Custom VICTORY_* environment override.", |sp| sp.desc);
-            c.text(desc, [OV_COL_DESC_X, r[1], desc_w, r[3]], 11, 400, SUBTEXT, LINE);
+            c.text(
+                desc,
+                [OV_COL_DESC_X, r[1], desc_w, r[3]],
+                11,
+                400,
+                SUBTEXT,
+                LINE,
+            );
             for (hi, (hint, pr)) in hints.iter().zip(prects).enumerate() {
                 let active_h = val == hint;
                 let hot_h = s.override_hot == Some(OverrideHit::Preset(row_i, hi));
@@ -2160,7 +3378,14 @@ fn draw_overrides_tab(c: &Canvas, s: &State) {
             if del_hot {
                 c.slate_panel(dr, 0x3000_0000 | CLOSE_HOT, 0xff00_0000 | DANGER_FG);
             }
-            c.text("\u{2715}", dr, 11, 700, if del_hot { DANGER_FG } else { DIM }, LINE | DT_CENTER);
+            c.text(
+                "\u{2715}",
+                dr,
+                11,
+                700,
+                if del_hot { DANGER_FG } else { DIM },
+                LINE | DT_CENTER,
+            );
         }
 
         // Scrollbar thumb when list exceeds visible rows.
@@ -2168,11 +3393,18 @@ fn draw_overrides_tab(c: &Canvas, s: &State) {
             let track_x = OV_TABLE_X + OV_TABLE_W - 5;
             let track_y = OV_TABLE_Y + OV_HEADER_H + 4;
             let track_h = OV_ROW_H * OV_VISIBLE_ROWS as i32 - 8;
-            let thumb_h = ((track_h as f64 * OV_VISIBLE_ROWS as f64) / s.override_entries.len() as f64)
+            let thumb_h = ((track_h as f64 * OV_VISIBLE_ROWS as f64)
+                / s.override_entries.len() as f64)
                 .round()
                 .max(24.0) as i32;
-            let max_s = s.override_entries.len().saturating_sub(OV_VISIBLE_ROWS).max(1);
-            let thumb_y = track_y + ((track_h - thumb_h) as f64 * s.override_scroll as f64 / max_s as f64).round() as i32;
+            let max_s = s
+                .override_entries
+                .len()
+                .saturating_sub(OV_VISIBLE_ROWS)
+                .max(1);
+            let thumb_y = track_y
+                + ((track_h - thumb_h) as f64 * s.override_scroll as f64 / max_s as f64).round()
+                    as i32;
             c.fill_rect_argb([track_x, thumb_y, 3, thumb_h], 0xff5a6375);
         }
     }
@@ -2188,24 +3420,69 @@ fn draw_overrides_tab(c: &Canvas, s: &State) {
     );
     let n = s.override_entries.len();
     let count_lbl = format!("{n} active override{}", if n == 1 { "" } else { "s" });
-    c.text(&count_lbl, [OV_TABLE_X + OV_TABLE_W - 180, OV_TABLE_Y + OV_TABLE_H + 10, 180, 18], 11, 600, DIM, LINE | DT_RIGHT);
+    c.text(
+        &count_lbl,
+        [
+            OV_TABLE_X + OV_TABLE_W - 180,
+            OV_TABLE_Y + OV_TABLE_H + 10,
+            180,
+            18,
+        ],
+        11,
+        600,
+        DIM,
+        LINE | DT_RIGHT,
+    );
 }
 
 fn draw_shader_pack_modal(c: &Canvas, modal: &ShaderPackModal) {
     c.fill_rect_argb([0, TOP_H, WIDTH, HEIGHT - TOP_H], 0xc807080b);
 
     let box_rect = [SP_MODAL_X, SP_MODAL_Y, SP_MODAL_W, SP_MODAL_H];
-    c.round_argb([SP_MODAL_X - 2, SP_MODAL_Y + 6, SP_MODAL_W + 4, SP_MODAL_H + 4], 3, 0x90030406);
+    c.round_argb(
+        [
+            SP_MODAL_X - 2,
+            SP_MODAL_Y + 6,
+            SP_MODAL_W + 4,
+            SP_MODAL_H + 4,
+        ],
+        3,
+        0x90030406,
+    );
     c.slate_panel(box_rect, 0xff101319, 0xff00_0000 | ACCENT);
 
     // Header
-    c.fill_rect_argb([SP_MODAL_X + 16, SP_MODAL_Y + 15, 2, 13], 0xff00_0000 | ACCENT);
-    c.text("OPTIMIZED SHADER PACK", [SP_MODAL_X + 26, SP_MODAL_Y + 10, 360, 22], 12, 700, INK, LINE);
+    c.fill_rect_argb(
+        [SP_MODAL_X + 16, SP_MODAL_Y + 15, 2, 13],
+        0xff00_0000 | ACCENT,
+    );
+    c.text(
+        "OPTIMIZED SHADER PACK",
+        [SP_MODAL_X + 26, SP_MODAL_Y + 10, 360, 22],
+        12,
+        700,
+        INK,
+        LINE,
+    );
     if modal.hot_close {
         c.slate_panel(SP_CLOSE_RECT, PANEL_HOVER_ARGB, BORDER_HOT_ARGB);
     }
-    c.text("\u{2715}", SP_CLOSE_RECT, 12, 700, if modal.hot_close { INK } else { DIM }, LINE | DT_CENTER);
-    c.line_argb(SP_MODAL_X, SP_MODAL_Y + 42, SP_MODAL_X + SP_MODAL_W, SP_MODAL_Y + 42, 1.0, HAIRLINE_ARGB);
+    c.text(
+        "\u{2715}",
+        SP_CLOSE_RECT,
+        12,
+        700,
+        if modal.hot_close { INK } else { DIM },
+        LINE | DT_CENTER,
+    );
+    c.line_argb(
+        SP_MODAL_X,
+        SP_MODAL_Y + 42,
+        SP_MODAL_X + SP_MODAL_W,
+        SP_MODAL_Y + 42,
+        1.0,
+        HAIRLINE_ARGB,
+    );
 
     // Body copy
     let pad_x = SP_MODAL_X + 22;
@@ -2217,7 +3494,10 @@ fn draw_shader_pack_modal(c: &Canvas, modal: &ShaderPackModal) {
             String::new()
         };
         let cur_note = match &modal.installed_tag {
-            Some(cur) => format!("installed: {cur}, {} shaders", fmt_num(modal.installed_count)),
+            Some(cur) => format!(
+                "installed: {cur}, {} shaders",
+                fmt_num(modal.installed_count)
+            ),
             None => format!("{} shaders installed", fmt_num(modal.installed_count)),
         };
         (
@@ -2252,9 +3532,30 @@ fn draw_shader_pack_modal(c: &Canvas, modal: &ShaderPackModal) {
             format!("Install folder: {}", shader_pack::target_dir().display()),
         )
     };
-    c.text(&headline, [pad_x, SP_MODAL_Y + 58, text_w, 24], 14, 700, INK, LINE);
-    c.text(&detail, [pad_x, SP_MODAL_Y + 90, text_w, 60], 12, 400, SUBTEXT, DT_WORDBREAK | DT_NOPREFIX);
-    c.text(&footnote, [pad_x, SP_MODAL_Y + 156, text_w, 34], 11, 400, DIM, DT_WORDBREAK | DT_NOPREFIX);
+    c.text(
+        &headline,
+        [pad_x, SP_MODAL_Y + 58, text_w, 24],
+        14,
+        700,
+        INK,
+        LINE,
+    );
+    c.text(
+        &detail,
+        [pad_x, SP_MODAL_Y + 90, text_w, 60],
+        12,
+        400,
+        SUBTEXT,
+        DT_WORDBREAK | DT_NOPREFIX,
+    );
+    c.text(
+        &footnote,
+        [pad_x, SP_MODAL_Y + 156, text_w, 34],
+        11,
+        400,
+        DIM,
+        DT_WORDBREAK | DT_NOPREFIX,
+    );
 
     c.line_argb(
         SP_MODAL_X,
@@ -2266,25 +3567,51 @@ fn draw_shader_pack_modal(c: &Canvas, modal: &ShaderPackModal) {
     );
 
     // Secondary button ("NOT NOW" / "CANCEL")
-    let cancel_bg = if modal.hot_cancel { PANEL_HOVER_ARGB } else { SIDEBAR_BG_ARGB };
-    let cancel_border = if modal.hot_cancel { BORDER_HOT_ARGB } else { BORDER_CRISP_ARGB };
+    let cancel_bg = if modal.hot_cancel {
+        PANEL_HOVER_ARGB
+    } else {
+        SIDEBAR_BG_ARGB
+    };
+    let cancel_border = if modal.hot_cancel {
+        BORDER_HOT_ARGB
+    } else {
+        BORDER_CRISP_ARGB
+    };
     c.slate_panel(SP_CANCEL_RECT, cancel_bg, cancel_border);
     let cancel_label = if modal.first_launch || modal.available_update.is_some() {
         "NOT NOW"
     } else {
         "CANCEL"
     };
-    c.text(cancel_label, SP_CANCEL_RECT, 11, 700, if modal.hot_cancel { INK } else { SUBTEXT }, LINE | DT_CENTER);
+    c.text(
+        cancel_label,
+        SP_CANCEL_RECT,
+        11,
+        700,
+        if modal.hot_cancel { INK } else { SUBTEXT },
+        LINE | DT_CENTER,
+    );
 
     // Primary button ("DOWNLOAD & INSTALL" / "UPDATE PACK")
-    let confirm_bg = if modal.hot_confirm { 0xff00_0000 | ACCENT_HOT } else { 0xff00_0000 | ACCENT };
+    let confirm_bg = if modal.hot_confirm {
+        0xff00_0000 | ACCENT_HOT
+    } else {
+        0xff00_0000 | ACCENT
+    };
     c.slate_panel(SP_CONFIRM_RECT, confirm_bg, 0xff00_0000 | ACCENT_HOT);
     let confirm_label = if modal.installed_count == 0 {
         "DOWNLOAD & INSTALL"
     } else {
         "UPDATE SHADER PACK"
     };
-    c.text(confirm_label, SP_CONFIRM_RECT, 11, 700, 0x0b0d11, LINE | DT_CENTER);
+    c.text(
+        confirm_label,
+        SP_CONFIRM_RECT,
+        11,
+        700,
+        0x0b0d11,
+        LINE | DT_CENTER,
+    );
 }
 
 fn draw_override_modal(c: &Canvas, s: &State, modal: &OverrideModal) {
@@ -2292,23 +3619,54 @@ fn draw_override_modal(c: &Canvas, s: &State, modal: &OverrideModal) {
     c.fill_rect_argb([0, TOP_H, WIDTH, HEIGHT - TOP_H], 0xc807080b);
 
     let box_rect = [MODAL_X, MODAL_Y, MODAL_W, MODAL_H];
-    c.round_argb([MODAL_X - 2, MODAL_Y + 6, MODAL_W + 4, MODAL_H + 4], 3, 0x90030406);
+    c.round_argb(
+        [MODAL_X - 2, MODAL_Y + 6, MODAL_W + 4, MODAL_H + 4],
+        3,
+        0x90030406,
+    );
     c.slate_panel(box_rect, 0xff101319, 0xff00_0000 | ACCENT);
 
     // Header
     c.fill_rect_argb([MODAL_X + 16, MODAL_Y + 15, 2, 13], 0xff00_0000 | ACCENT);
-    c.text("ADD LAUNCH OVERRIDE", [MODAL_X + 26, MODAL_Y + 10, 320, 22], 12, 700, INK, LINE);
+    c.text(
+        "ADD LAUNCH OVERRIDE",
+        [MODAL_X + 26, MODAL_Y + 10, 320, 22],
+        12,
+        700,
+        INK,
+        LINE,
+    );
     if modal.hot_close {
         c.slate_panel(MODAL_CLOSE_RECT, PANEL_HOVER_ARGB, BORDER_HOT_ARGB);
     }
-    c.text("\u{2715}", MODAL_CLOSE_RECT, 12, 700, if modal.hot_close { INK } else { DIM }, LINE | DT_CENTER);
-    c.line_argb(MODAL_X, MODAL_Y + 42, MODAL_X + MODAL_W, MODAL_Y + 42, 1.0, HAIRLINE_ARGB);
+    c.text(
+        "\u{2715}",
+        MODAL_CLOSE_RECT,
+        12,
+        700,
+        if modal.hot_close { INK } else { DIM },
+        LINE | DT_CENTER,
+    );
+    c.line_argb(
+        MODAL_X,
+        MODAL_Y + 42,
+        MODAL_X + MODAL_W,
+        MODAL_Y + 42,
+        1.0,
+        HAIRLINE_ARGB,
+    );
 
     // Search + Category strip
-    c.fill_rect_argb([MODAL_X + 1, MODAL_Y + 43, MODAL_W - 2, 48], SIDEBAR_BG_ARGB);
+    c.fill_rect_argb(
+        [MODAL_X + 1, MODAL_Y + 43, MODAL_W - 2, 48],
+        SIDEBAR_BG_ARGB,
+    );
     c.slate_panel(MODAL_SEARCH_BOX, INPUT_BG_ARGB, BORDER_CRISP_ARGB);
 
-    let cat_open = s.open_dropdown.as_ref().is_some_and(|d| d.what == What::OverrideCategory);
+    let cat_open = s
+        .open_dropdown
+        .as_ref()
+        .is_some_and(|d| d.what == What::OverrideCategory);
     let cat_border = if cat_open {
         0xff00_0000 | ACCENT
     } else if modal.hot_cat {
@@ -2316,22 +3674,64 @@ fn draw_override_modal(c: &Canvas, s: &State, modal: &OverrideModal) {
     } else {
         BORDER_CRISP_ARGB
     };
-    c.slate_panel(MODAL_CAT_BOX, if cat_open || modal.hot_cat { PANEL_HOVER_ARGB } else { INPUT_BG_ARGB }, cat_border);
-    let cat_lbl = overrides::CATEGORIES.get(modal.category).copied().unwrap_or("All Categories");
-    c.text(cat_lbl, [MODAL_CAT_BOX[0] + 10, MODAL_CAT_BOX[1], MODAL_CAT_BOX[2] - 28, MODAL_CAT_BOX[3]], 12, 600, INK, LINE);
+    c.slate_panel(
+        MODAL_CAT_BOX,
+        if cat_open || modal.hot_cat {
+            PANEL_HOVER_ARGB
+        } else {
+            INPUT_BG_ARGB
+        },
+        cat_border,
+    );
+    let cat_lbl = overrides::CATEGORIES
+        .get(modal.category)
+        .copied()
+        .unwrap_or("All Categories");
+    c.text(
+        cat_lbl,
+        [
+            MODAL_CAT_BOX[0] + 10,
+            MODAL_CAT_BOX[1],
+            MODAL_CAT_BOX[2] - 28,
+            MODAL_CAT_BOX[3],
+        ],
+        12,
+        600,
+        INK,
+        LINE,
+    );
     c.text(
         if cat_open { "\u{25b4}" } else { "\u{25be}" },
-        [MODAL_CAT_BOX[0] + MODAL_CAT_BOX[2] - 22, MODAL_CAT_BOX[1], 16, MODAL_CAT_BOX[3]],
+        [
+            MODAL_CAT_BOX[0] + MODAL_CAT_BOX[2] - 22,
+            MODAL_CAT_BOX[1],
+            16,
+            MODAL_CAT_BOX[3],
+        ],
         12,
         700,
-        if cat_open || modal.hot_cat { ACCENT } else { DIM },
+        if cat_open || modal.hot_cat {
+            ACCENT
+        } else {
+            DIM
+        },
         LINE | DT_CENTER,
     );
-    c.line_argb(MODAL_X, MODAL_Y + 91, MODAL_X + MODAL_W, MODAL_Y + 91, 1.0, HAIRLINE_ARGB);
+    c.line_argb(
+        MODAL_X,
+        MODAL_Y + 91,
+        MODAL_X + MODAL_W,
+        MODAL_Y + 91,
+        1.0,
+        HAIRLINE_ARGB,
+    );
 
     // Catalog list rows
     let rows = modal.rows();
-    let vis = rows.len().saturating_sub(modal.scroll).min(MODAL_VISIBLE_ROWS);
+    let vis = rows
+        .len()
+        .saturating_sub(modal.scroll)
+        .min(MODAL_VISIBLE_ROWS);
     if rows.is_empty() {
         c.text(
             "No matching flags found. Type any VICTORY_* name to add a custom override.",
@@ -2350,7 +3750,14 @@ fn draw_override_modal(c: &Canvas, s: &State, modal: &OverrideModal) {
             if hot {
                 c.fill_rect_argb(row_rect, 0xff181e2b);
             }
-            c.line_argb(MODAL_X + 2, ry + MODAL_ROW_H, MODAL_X + MODAL_W - 2, ry + MODAL_ROW_H, 1.0, HAIRLINE_SOFT_ARGB);
+            c.line_argb(
+                MODAL_X + 2,
+                ry + MODAL_ROW_H,
+                MODAL_X + MODAL_W - 2,
+                ry + MODAL_ROW_H,
+                1.0,
+                HAIRLINE_SOFT_ARGB,
+            );
 
             match &rows[idx] {
                 ModalRow::Custom(name) => {
@@ -2371,8 +3778,18 @@ fn draw_override_modal(c: &Canvas, s: &State, modal: &OverrideModal) {
                     c.text("+ ADD", pill, 10, 700, INK_DARK, LINE | DT_CENTER);
                 }
                 ModalRow::Catalog(spec) => {
-                    let added = s.override_entries.iter().any(|(k, _)| k.eq_ignore_ascii_case(spec.key));
-                    c.text(spec.key, [MODAL_X + 16, ry + 5, 250, 18], 12, 700, if added { GOOD } else { INK }, LINE);
+                    let added = s
+                        .override_entries
+                        .iter()
+                        .any(|(k, _)| k.eq_ignore_ascii_case(spec.key));
+                    c.text(
+                        spec.key,
+                        [MODAL_X + 16, ry + 5, 250, 18],
+                        12,
+                        700,
+                        if added { GOOD } else { INK },
+                        LINE,
+                    );
                     let cat_w = (spec.category.len() as i32 * 6 + 14).clamp(76, 134);
                     let cat_badge = [MODAL_X + 272, ry + 6, cat_w, 17];
                     c.slate_panel(cat_badge, PANEL_BG_ARGB, HAIRLINE_ARGB);
@@ -2387,14 +3804,40 @@ fn draw_override_modal(c: &Canvas, s: &State, modal: &OverrideModal) {
                             LINE,
                         );
                     }
-                    c.text(spec.desc, [MODAL_X + 16, ry + 24, MODAL_W - 112, 16], 11, 400, SUBTEXT, LINE);
+                    c.text(
+                        spec.desc,
+                        [MODAL_X + 16, ry + 24, MODAL_W - 112, 16],
+                        11,
+                        400,
+                        SUBTEXT,
+                        LINE,
+                    );
                     let pill = [MODAL_X + MODAL_W - 88, ry + 11, 70, 22];
                     if added {
                         c.slate_panel(pill, 0x2000_0000 | GOOD, 0xff2c6b46);
                         c.text("ADDED", pill, 9, 700, GOOD, LINE | DT_CENTER);
                     } else {
-                        c.slate_panel(pill, if hot { 0xff00_0000 | ACCENT } else { PANEL_BG_ARGB }, if hot { 0xff00_0000 | ACCENT } else { BORDER_CRISP_ARGB });
-                        c.text("+ ADD", pill, 10, 700, if hot { INK_DARK } else { SUBTEXT }, LINE | DT_CENTER);
+                        c.slate_panel(
+                            pill,
+                            if hot {
+                                0xff00_0000 | ACCENT
+                            } else {
+                                PANEL_BG_ARGB
+                            },
+                            if hot {
+                                0xff00_0000 | ACCENT
+                            } else {
+                                BORDER_CRISP_ARGB
+                            },
+                        );
+                        c.text(
+                            "+ ADD",
+                            pill,
+                            10,
+                            700,
+                            if hot { INK_DARK } else { SUBTEXT },
+                            LINE | DT_CENTER,
+                        );
                     }
                 }
             }
@@ -2404,9 +3847,12 @@ fn draw_override_modal(c: &Canvas, s: &State, modal: &OverrideModal) {
             let track_x = MODAL_X + MODAL_W - 6;
             let track_y = MODAL_LIST_Y + 4;
             let track_h = MODAL_ROW_H * MODAL_VISIBLE_ROWS as i32 - 8;
-            let thumb_h = ((track_h as f64 * MODAL_VISIBLE_ROWS as f64) / rows.len() as f64).round().max(22.0) as i32;
+            let thumb_h = ((track_h as f64 * MODAL_VISIBLE_ROWS as f64) / rows.len() as f64)
+                .round()
+                .max(22.0) as i32;
             let max_s = modal.max_scroll(rows.len()).max(1);
-            let thumb_y = track_y + ((track_h - thumb_h) as f64 * modal.scroll as f64 / max_s as f64).round() as i32;
+            let thumb_y = track_y
+                + ((track_h - thumb_h) as f64 * modal.scroll as f64 / max_s as f64).round() as i32;
             c.fill_rect_argb([track_x, thumb_y, 3, thumb_h], 0xff5a6375);
         }
     }
@@ -2414,10 +3860,20 @@ fn draw_override_modal(c: &Canvas, s: &State, modal: &OverrideModal) {
     // Footer strip
     let foot_y = MODAL_Y + MODAL_H - 36;
     c.fill_rect_argb([MODAL_X + 1, foot_y, MODAL_W - 2, 35], SIDEBAR_BG_ARGB);
-    c.line_argb(MODAL_X, foot_y, MODAL_X + MODAL_W, foot_y, 1.0, HAIRLINE_ARGB);
+    c.line_argb(
+        MODAL_X,
+        foot_y,
+        MODAL_X + MODAL_W,
+        foot_y,
+        1.0,
+        HAIRLINE_ARGB,
+    );
     let catalog_matches = overrides::filter_catalog(&modal.query, modal.category).len();
     c.text(
-        &format!("Showing {catalog_matches} of {} known flags", overrides::CATALOG.len()),
+        &format!(
+            "Showing {catalog_matches} of {} known flags",
+            overrides::CATALOG.len()
+        ),
         [MODAL_X + 16, foot_y, 280, 35],
         11,
         400,
@@ -2445,73 +3901,202 @@ fn draw_settings(c: &Canvas, s: &State) {
     // Right-hand structured AAA video-menu content per sub-tab.
     match s.settings_sub {
         SettingsSub::Display => {
-            c.text("DISPLAY & OUTPUT", [260, 62, 360, 22], 12, 700, ACCENT, LINE);
-            c.text("Presentation resolution, Hor+ ultrawide patch, frame pacing & HDR10", [520, 62, 596, 22], 11, 400, DIM, LINE | DT_RIGHT);
+            c.text(
+                "DISPLAY & OUTPUT",
+                [260, 62, 360, 22],
+                12,
+                700,
+                ACCENT,
+                LINE,
+            );
+            c.text(
+                "Presentation resolution, Hor+ ultrawide patch, frame pacing & HDR10",
+                [520, 62, 596, 22],
+                11,
+                400,
+                DIM,
+                LINE | DT_RIGHT,
+            );
             c.line_argb(260, 94, 1116, 94, 1.0, HAIRLINE_ARGB);
 
             // Clean 4-column live output summary strip at bottom of Display pane.
             let info_box = [260, 448, 856, 112];
             c.slate_panel(info_box, PANEL_BG_ARGB, HAIRLINE_ARGB);
-            c.fill_rect_argb([info_box[0], info_box[1], 2, info_box[3]], 0xff00_0000 | ACCENT);
-            c.text("ACTIVE OUTPUT SUMMARY", [info_box[0] + 16, info_box[1] + 12, 300, 16], 10, 700, DIM, LINE);
-            c.line_argb(info_box[0] + 16, info_box[1] + 34, info_box[0] + info_box[2] - 16, info_box[1] + 34, 1.0, HAIRLINE_SOFT_ARGB);
+            c.fill_rect_argb(
+                [info_box[0], info_box[1], 2, info_box[3]],
+                0xff00_0000 | ACCENT,
+            );
+            c.text(
+                "ACTIVE OUTPUT SUMMARY",
+                [info_box[0] + 16, info_box[1] + 12, 300, 16],
+                10,
+                700,
+                DIM,
+                LINE,
+            );
+            c.line_argb(
+                info_box[0] + 16,
+                info_box[1] + 34,
+                info_box[0] + info_box[2] - 16,
+                info_box[1] + 34,
+                1.0,
+                HAIRLINE_SOFT_ARGB,
+            );
 
             let (out_w, out_h) = s.choices.effective_output();
             let non_16_9 = victory_loader::resolution::is_non_16_9(out_w, out_h);
             let uw_on = s.choices.ultrawide || non_16_9;
-            let render_str = if let Some((rw, rh)) = upscaler_render_size(s.choices.fsr, (out_w, out_h)) {
-                format!("{rw}\u{00d7}{rh}")
-            } else {
-                "Native / Dynamic".into()
-            };
+            let render_str =
+                if let Some((rw, rh)) = upscaler_render_size(s.choices.fsr, (out_w, out_h)) {
+                    format!("{rw}\u{00d7}{rh}")
+                } else {
+                    "Native / Dynamic".into()
+                };
             let (hdr_v, hdr_sub, hdr_col) = hdr_status(&s.choices);
             let cols = [
-                ("OUTPUT", format!("{out_w}\u{00d7}{out_h}"), aspect_label(out_w, out_h), INK),
+                (
+                    "OUTPUT",
+                    format!("{out_w}\u{00d7}{out_h}"),
+                    aspect_label(out_w, out_h),
+                    INK,
+                ),
                 (
                     "HOR+ PATCH",
                     if uw_on { "Active".into() } else { "Off".into() },
-                    if non_16_9 { "Auto-enabled" } else if uw_on { "Manual override" } else { "16:9 stock" },
+                    if non_16_9 {
+                        "Auto-enabled"
+                    } else if uw_on {
+                        "Manual override"
+                    } else {
+                        "16:9 stock"
+                    },
                     if uw_on { GOOD } else { DIM },
                 ),
-                ("RENDER TARGET", render_str, if s.choices.fsr != 0 { "Upscaler input" } else { "Title controlled" }, GOOD),
+                (
+                    "RENDER TARGET",
+                    render_str,
+                    if s.choices.fsr != 0 {
+                        "Upscaler input"
+                    } else {
+                        "Title controlled"
+                    },
+                    GOOD,
+                ),
                 ("HDR", hdr_v.into(), hdr_sub.as_str(), hdr_col),
             ];
             let col_w = info_box[2] / 4;
             for (i, (k, v, sub, col)) in cols.into_iter().enumerate() {
                 let cx = info_box[0] + i as i32 * col_w;
                 if i > 0 {
-                    c.line_argb(cx, info_box[1] + 44, cx, info_box[1] + info_box[3] - 14, 1.0, HAIRLINE_SOFT_ARGB);
+                    c.line_argb(
+                        cx,
+                        info_box[1] + 44,
+                        cx,
+                        info_box[1] + info_box[3] - 14,
+                        1.0,
+                        HAIRLINE_SOFT_ARGB,
+                    );
                 }
-                c.text(k, [cx + 16, info_box[1] + 44, col_w - 24, 16], 10, 700, FAINT, LINE);
-                c.text(&v, [cx + 16, info_box[1] + 64, col_w - 24, 22], 14, 700, col, LINE);
-                c.text(sub, [cx + 16, info_box[1] + 88, col_w - 24, 16], 11, 400, DIM, LINE);
+                c.text(
+                    k,
+                    [cx + 16, info_box[1] + 44, col_w - 24, 16],
+                    10,
+                    700,
+                    FAINT,
+                    LINE,
+                );
+                c.text(
+                    &v,
+                    [cx + 16, info_box[1] + 64, col_w - 24, 22],
+                    14,
+                    700,
+                    col,
+                    LINE,
+                );
+                c.text(
+                    sub,
+                    [cx + 16, info_box[1] + 88, col_w - 24, 16],
+                    11,
+                    400,
+                    DIM,
+                    LINE,
+                );
             }
         }
         SettingsSub::Upscaling => {
-            c.text("UPSCALING & QUALITY", [260, 62, 360, 22], 12, 700, ACCENT, LINE);
-            c.text("NVIDIA DLSS / AMD FSR, frame generation, ray tracing & quality presets", [520, 62, 596, 22], 11, 400, DIM, LINE | DT_RIGHT);
+            c.text(
+                "UPSCALING & QUALITY",
+                [260, 62, 360, 22],
+                12,
+                700,
+                ACCENT,
+                LINE,
+            );
+            c.text(
+                "NVIDIA DLSS / AMD FSR, frame generation, ray tracing & quality presets",
+                [520, 62, 596, 22],
+                11,
+                400,
+                DIM,
+                LINE | DT_RIGHT,
+            );
             c.line_argb(260, 94, 1116, 94, 1.0, HAIRLINE_ARGB);
 
             let sync_box = [260, 466, 856, 84];
             c.slate_panel(sync_box, PANEL_BG_ARGB, HAIRLINE_ARGB);
-            c.fill_rect_argb([sync_box[0], sync_box[1], 2, sync_box[3]], 0xff00_0000 | ACCENT);
-            c.text("IN-GAME F1 OVERLAY SYNC", [sync_box[0] + 16, sync_box[1] + 14, 300, 16], 10, 700, ACCENT, LINE);
+            c.fill_rect_argb(
+                [sync_box[0], sync_box[1], 2, sync_box[3]],
+                0xff00_0000 | ACCENT,
+            );
+            c.text(
+                "IN-GAME F1 OVERLAY SYNC",
+                [sync_box[0] + 16, sync_box[1] + 14, 300, 16],
+                10,
+                700,
+                ACCENT,
+                LINE,
+            );
             let sync_note = if s.choices.dlss {
                 "NVIDIA DLSS via Streamline 2.14 active. Frame cap, upscaler profile, and frame generation stay synced with the in-game F1 drawer."
             } else {
                 "Upscaler tier, FSR 3.1 / FSR 4 version, frame generation, and frame cap stay synced live with the in-game F1 drawer."
             };
-            c.text(sync_note, [sync_box[0] + 16, sync_box[1] + 36, sync_box[2] - 32, 38], 12, 400, SUBTEXT, DT_WORDBREAK);
+            c.text(
+                sync_note,
+                [sync_box[0] + 16, sync_box[1] + 36, sync_box[2] - 32, 38],
+                12,
+                400,
+                SUBTEXT,
+                DT_WORDBREAK,
+            );
         }
         SettingsSub::Game => {
-            c.text("GAMEPLAY & STARTUP", [260, 62, 340, 22], 12, 700, ACCENT, LINE);
-            c.text("Game executable, boot behavior, controller prompts & run logging", [520, 62, 596, 22], 11, 400, DIM, LINE | DT_RIGHT);
+            c.text(
+                "GAMEPLAY & STARTUP",
+                [260, 62, 340, 22],
+                12,
+                700,
+                ACCENT,
+                LINE,
+            );
+            c.text(
+                "Game executable, boot behavior, controller prompts & run logging",
+                [520, 62, 596, 22],
+                11,
+                400,
+                DIM,
+                LINE | DT_RIGHT,
+            );
             c.line_argb(260, 94, 1116, 94, 1.0, HAIRLINE_ARGB);
 
             // Clean single-column Game Executable row (label + inline Verified badge + EDIT + Browse).
             c.text("Game executable", [262, 106, 130, 18], 13, 600, INK, LINE);
             let found = Path::new(&s.choices.exe).is_file();
-            let (st_lbl, st_col) = if found { ("VERIFIED", GOOD) } else { ("NOT SELECTED", AMBER) };
+            let (st_lbl, st_col) = if found {
+                ("VERIFIED", GOOD)
+            } else {
+                ("NOT SELECTED", AMBER)
+            };
             let badge = [392, 106, if found { 68 } else { 92 }, 18];
             c.slate_panel(badge, 0x1e00_0000 | st_col, 0xff00_0000 | st_col);
             c.text(st_lbl, badge, 9, 700, st_col, LINE | DT_CENTER);
@@ -2541,7 +4126,14 @@ fn draw_settings(c: &Canvas, s: &State) {
         }
         SettingsSub::Engine => {
             c.text("ENGINE & CACHE", [260, 62, 340, 22], 12, 700, ACCENT, LINE);
-            c.text("Renderer profile, worker threads, pagefile health & shader caches", [500, 62, 616, 22], 11, 400, DIM, LINE | DT_RIGHT);
+            c.text(
+                "Renderer profile, worker threads, pagefile health & shader caches",
+                [500, 62, 616, 22],
+                11,
+                400,
+                DIM,
+                LINE | DT_RIGHT,
+            );
             c.line_argb(260, 94, 1116, 94, 1.0, HAIRLINE_ARGB);
 
             // Row 1: Renderer profile header (buttons sit on the right: Fast / Safe / Defaults / Flags).
@@ -2572,7 +4164,14 @@ fn draw_settings(c: &Canvas, s: &State) {
                 PagefileHealth::PendingReboot => ("REBOOT NEEDED", AMBER),
                 PagefileHealth::Low => ("BELOW 32 GB", AMBER),
             };
-            c.text("Windows pagefile", [262, pf_y + 7, 134, 20], 13, 600, INK, LINE);
+            c.text(
+                "Windows pagefile",
+                [262, pf_y + 7, 134, 20],
+                13,
+                600,
+                INK,
+                LINE,
+            );
             let pbadge = [398, pf_y + 8, 92, 18];
             c.slate_panel(pbadge, 0x1e00_0000 | pf_col, 0xff00_0000 | pf_col);
             c.text(pf_tag, pbadge, 9, 700, pf_col, LINE | DT_CENTER);
@@ -2583,15 +4182,31 @@ fn draw_settings(c: &Canvas, s: &State) {
                 pagefile::fmt_gb(s.pagefile.free_mb),
                 s.pagefile.drive
             );
-            c.text(&pf_detail, [262, pf_y + 27, 680, 18], 11, 400, if pf_warn { AMBER } else { DIM }, LINE);
+            c.text(
+                &pf_detail,
+                [262, pf_y + 27, 680, 18],
+                11,
+                400,
+                if pf_warn { AMBER } else { DIM },
+                LINE,
+            );
             c.line_argb(260, pf_y + pf_h, 1116, pf_y + pf_h, 1.0, HAIRLINE_SOFT_ARGB);
 
             // Optional compact NVIDIA notice line when flags drawer is collapsed.
-            if !s.advanced_engine && (s.choices.nvidia || s.gpu.as_ref().is_some_and(|g| g.vendor.is_nvidia())) {
+            if !s.advanced_engine
+                && (s.choices.nvidia || s.gpu.as_ref().is_some_and(|g| g.vendor.is_nvidia()))
+            {
                 let nv = [260, 342, 856, 52];
                 c.slate_panel(nv, PANEL_BG_ARGB, 0xff664b19);
                 c.fill_rect_argb([nv[0], nv[1], 2, nv[3]], 0xff00_0000 | AMBER);
-                c.text("NVIDIA COMPATIBILITY MODE", [nv[0] + 14, nv[1] + 8, 260, 16], 10, 700, AMBER, LINE);
+                c.text(
+                    "NVIDIA COMPATIBILITY MODE",
+                    [nv[0] + 14, nv[1] + 8, 260, 16],
+                    10,
+                    700,
+                    AMBER,
+                    LINE,
+                );
                 c.text(
                     "Auto-enabled on NVIDIA GPUs. Support is work in progress and may have visual or stability bugs.",
                     [nv[0] + 14, nv[1] + 26, nv[2] - 28, 18],
@@ -2604,7 +4219,15 @@ fn draw_settings(c: &Canvas, s: &State) {
 
             // Unified bottom Shaders & Pipeline Cache strip.
             let cache_box = [260, 412, 856, 132];
-            let (sh_val, sh_sub, sh_col, pl_val, pl_sub, pl_col, strip_col): (String, &str, u32, String, String, u32, u32) = match s.cache {
+            let (sh_val, sh_sub, sh_col, pl_val, pl_sub, pl_col, strip_col): (
+                String,
+                &str,
+                u32,
+                String,
+                String,
+                u32,
+                u32,
+            ) = match s.cache {
                 CacheHealth::Checking => (
                     "Checking...".into(),
                     "Inspecting cache fingerprint",
@@ -2625,39 +4248,126 @@ fn draw_settings(c: &Canvas, s: &State) {
                 ),
                 CacheHealth::NeedsWork(cnt) | CacheHealth::Warm(cnt) => {
                     let (sv, ss, sc) = if cnt.shaders_fresh {
-                        (format!("{} shaders up to date", fmt_num(cnt.shaders_count)), "Matches renderer flags", GOOD)
+                        (
+                            format!("{} shaders up to date", fmt_num(cnt.shaders_count)),
+                            "Matches renderer flags",
+                            GOOD,
+                        )
                     } else if cnt.shaders_any {
                         ("Rebuild needed".into(), "Renderer settings changed", AMBER)
                     } else {
-                        ("Not translated".into(), "Run Translate Shaders first", AMBER)
+                        (
+                            "Not translated".into(),
+                            "Run Translate Shaders first",
+                            AMBER,
+                        )
                     };
                     let (pv, ps, pc) = if cnt.known_total == 0 {
-                        ("None recorded yet".into(), "Populates on first run".into(), DIM)
+                        (
+                            "None recorded yet".into(),
+                            "Populates on first run".into(),
+                            DIM,
+                        )
                     } else if cnt.known_missing > 0 {
-                        (format!("{} to warm", fmt_num(cnt.known_missing)), format!("{} total known pipelines", fmt_num(cnt.known_total)), AMBER)
+                        (
+                            format!("{} to warm", fmt_num(cnt.known_missing)),
+                            format!("{} total known pipelines", fmt_num(cnt.known_total)),
+                            AMBER,
+                        )
                     } else {
-                        (format!("{} / {} warm", fmt_num(cnt.known_total), fmt_num(cnt.known_total)), "Ready for launch".into(), GOOD)
+                        (
+                            format!(
+                                "{} / {} warm",
+                                fmt_num(cnt.known_total),
+                                fmt_num(cnt.known_total)
+                            ),
+                            "Ready for launch".into(),
+                            GOOD,
+                        )
                     };
-                    let sc_bar = if matches!(s.cache, CacheHealth::Warm(_)) { GOOD } else { AMBER };
+                    let sc_bar = if matches!(s.cache, CacheHealth::Warm(_)) {
+                        GOOD
+                    } else {
+                        AMBER
+                    };
                     (sv, ss, sc, pv, ps, pc, sc_bar)
                 }
             };
             c.slate_panel(cache_box, PANEL_BG_ARGB, HAIRLINE_ARGB);
-            c.fill_rect_argb([cache_box[0], cache_box[1], 2, cache_box[3]], 0xff00_0000 | strip_col);
+            c.fill_rect_argb(
+                [cache_box[0], cache_box[1], 2, cache_box[3]],
+                0xff00_0000 | strip_col,
+            );
 
             // Top half: 2 side-by-side status columns.
-            c.text("TRANSLATED SHADERS", [cache_box[0] + 18, cache_box[1] + 14, 380, 15], 10, 700, FAINT, LINE);
-            c.text(&sh_val, [cache_box[0] + 18, cache_box[1] + 33, 390, 22], 14, 700, sh_col, LINE);
-            c.text(sh_sub, [cache_box[0] + 18, cache_box[1] + 55, 390, 16], 11, 400, DIM, LINE);
+            c.text(
+                "TRANSLATED SHADERS",
+                [cache_box[0] + 18, cache_box[1] + 14, 380, 15],
+                10,
+                700,
+                FAINT,
+                LINE,
+            );
+            c.text(
+                &sh_val,
+                [cache_box[0] + 18, cache_box[1] + 33, 390, 22],
+                14,
+                700,
+                sh_col,
+                LINE,
+            );
+            c.text(
+                sh_sub,
+                [cache_box[0] + 18, cache_box[1] + 55, 390, 16],
+                11,
+                400,
+                DIM,
+                LINE,
+            );
 
             let mid_x = cache_box[0] + 428;
-            c.line_argb(mid_x, cache_box[1] + 16, mid_x, cache_box[1] + 74, 1.0, HAIRLINE_SOFT_ARGB);
+            c.line_argb(
+                mid_x,
+                cache_box[1] + 16,
+                mid_x,
+                cache_box[1] + 74,
+                1.0,
+                HAIRLINE_SOFT_ARGB,
+            );
 
-            c.text("KNOWN PIPELINES", [mid_x + 20, cache_box[1] + 14, 380, 15], 10, 700, FAINT, LINE);
-            c.text(&pl_val, [mid_x + 20, cache_box[1] + 33, 390, 22], 14, 700, pl_col, LINE);
-            c.text(&pl_sub, [mid_x + 20, cache_box[1] + 55, 390, 16], 11, 400, DIM, LINE);
+            c.text(
+                "KNOWN PIPELINES",
+                [mid_x + 20, cache_box[1] + 14, 380, 15],
+                10,
+                700,
+                FAINT,
+                LINE,
+            );
+            c.text(
+                &pl_val,
+                [mid_x + 20, cache_box[1] + 33, 390, 22],
+                14,
+                700,
+                pl_col,
+                LINE,
+            );
+            c.text(
+                &pl_sub,
+                [mid_x + 20, cache_box[1] + 55, 390, 16],
+                11,
+                400,
+                DIM,
+                LINE,
+            );
 
-            c.line_argb(cache_box[0] + 16, cache_box[1] + 78, cache_box[0] + cache_box[2] - 16, cache_box[1] + 78, 1.0, HAIRLINE_SOFT_ARGB);
+            c.line_argb(
+                cache_box[0] + 16,
+                cache_box[1] + 78,
+                cache_box[0] + cache_box[2] - 16,
+                cache_box[1] + 78,
+                1.0,
+                HAIRLINE_SOFT_ARGB,
+            );
         }
         SettingsSub::Overrides => {
             draw_overrides_tab(c, s);
@@ -2668,7 +4378,10 @@ fn draw_settings(c: &Canvas, s: &State) {
     let active_idx = s
         .hot
         .filter(|&i| WIDGETS[i].scope == Scope::Settings(s.settings_sub))
-        .or_else(|| s.selected.filter(|&i| WIDGETS[i].scope == Scope::Settings(s.settings_sub)))
+        .or_else(|| {
+            s.selected
+                .filter(|&i| WIDGETS[i].scope == Scope::Settings(s.settings_sub))
+        })
         .or_else(|| first_inspectable(s.settings_sub));
 
     // Draw sub-nav items & visible controls on the active settings sub-tab (buttons last so
@@ -2695,15 +4408,32 @@ fn draw_settings(c: &Canvas, s: &State) {
                     if selected {
                         c.fill_rect_argb(rect, 0xff151922);
                         c.fill_rect_argb([rect[0], rect[1], 2, rect[3]], 0xff00_0000 | ACCENT);
-                        c.text(w.label, [rect[0] + 20, rect[1], rect[2] - 36, rect[3]], 13, 600, INK, LINE);
+                        c.text(
+                            w.label,
+                            [rect[0] + 20, rect[1], rect[2] - 36, rect[3]],
+                            13,
+                            600,
+                            INK,
+                            LINE,
+                        );
                     } else {
                         if hot {
                             c.fill_rect_argb(rect, 0xff12151c);
                         }
-                        c.text(w.label, [rect[0] + 20, rect[1], rect[2] - 36, rect[3]], 13, 400, if hot { INK } else { SUBTEXT }, LINE);
+                        c.text(
+                            w.label,
+                            [rect[0] + 20, rect[1], rect[2] - 36, rect[3]],
+                            13,
+                            400,
+                            if hot { INK } else { SUBTEXT },
+                            LINE,
+                        );
                     }
                     if w.what == What::SubOverrides && !s.override_entries.is_empty() {
-                        c.fill_rect_argb([rect[0] + rect[2] - 20, rect[1] + rect[3] / 2 - 3, 6, 6], 0xff00_0000 | ACCENT);
+                        c.fill_rect_argb(
+                            [rect[0] + rect[2] - 20, rect[1] + rect[3] / 2 - 3, 6, 6],
+                            0xff00_0000 | ACCENT,
+                        );
                     }
                 }
                 Kind::Switch => {
@@ -2726,14 +4456,23 @@ fn draw_settings(c: &Canvas, s: &State) {
 }
 
 fn profile_row_rect(visible_idx: usize) -> [i32; 4] {
-    [PROF_LIST_X, PROF_LIST_Y + visible_idx as i32 * (PROF_ROW_H + PROF_ROW_GAP), PROF_LIST_W, PROF_ROW_H]
+    [
+        PROF_LIST_X,
+        PROF_LIST_Y + visible_idx as i32 * (PROF_ROW_H + PROF_ROW_GAP),
+        PROF_LIST_W,
+        PROF_ROW_H,
+    ]
 }
 
 fn profile_row_at(s: &State, x: i32, y: i32) -> Option<usize> {
     if s.tab != Tab::Profiles || s.profiles.is_empty() {
         return None;
     }
-    let count = s.profiles.len().saturating_sub(s.profile_scroll).min(PROF_VISIBLE_ROWS);
+    let count = s
+        .profiles
+        .len()
+        .saturating_sub(s.profile_scroll)
+        .min(PROF_VISIBLE_ROWS);
     for vis in 0..count {
         let [rx, ry, rw, rh] = profile_row_rect(vis);
         if (rx..rx + rw).contains(&x) && (ry..ry + rh).contains(&y) {
@@ -2759,7 +4498,11 @@ fn draw_profiles(c: &Canvas, s: &State) {
 
     // Scrollable sharp profile rows.
     let active_name = profiles::display_name(&s.choices.save_profile);
-    let visible = s.profiles.len().saturating_sub(s.profile_scroll).min(PROF_VISIBLE_ROWS);
+    let visible = s
+        .profiles
+        .len()
+        .saturating_sub(s.profile_scroll)
+        .min(PROF_VISIBLE_ROWS);
     for vis in 0..visible {
         let idx = s.profile_scroll + vis;
         let p = &s.profiles[idx];
@@ -2787,9 +4530,34 @@ fn draw_profiles(c: &Canvas, s: &State) {
 
         // Sharp rectangular initial badge.
         let av = [r[0] + 14, r[1] + 10, 36, 36];
-        c.slate_panel(av, if is_active { 0xff00_0000 | ACCENT } else { INPUT_BG_ARGB }, if is_active { 0xff00_0000 | ACCENT } else { BORDER_CRISP_ARGB });
-        let initial = p.name.chars().next().unwrap_or('P').to_ascii_uppercase().to_string();
-        c.text(&initial, av, 14, 700, if is_active { INK_DARK } else { INK }, LINE | DT_CENTER);
+        c.slate_panel(
+            av,
+            if is_active {
+                0xff00_0000 | ACCENT
+            } else {
+                INPUT_BG_ARGB
+            },
+            if is_active {
+                0xff00_0000 | ACCENT
+            } else {
+                BORDER_CRISP_ARGB
+            },
+        );
+        let initial = p
+            .name
+            .chars()
+            .next()
+            .unwrap_or('P')
+            .to_ascii_uppercase()
+            .to_string();
+        c.text(
+            &initial,
+            av,
+            14,
+            700,
+            if is_active { INK_DARK } else { INK },
+            LINE | DT_CENTER,
+        );
 
         // Name + sharp status tags.
         c.text(&p.name, [r[0] + 64, r[1] + 9, 320, 20], 14, 700, INK, LINE);
@@ -2810,18 +4578,40 @@ fn draw_profiles(c: &Canvas, s: &State) {
         let save_desc = if p.files == 0 {
             "Empty (new game)".to_owned()
         } else {
-            format!("{} \u{00b7} {} file{}", profiles::format_size(p.bytes), p.files, if p.files == 1 { "" } else { "s" })
+            format!(
+                "{} \u{00b7} {} file{}",
+                profiles::format_size(p.bytes),
+                p.files,
+                if p.files == 1 { "" } else { "s" }
+            )
         };
         let sub = format!("In-game: {} \u{00b7} {save_desc}", p.gamertag);
-        c.text(&sub, [r[0] + 64, r[1] + 31, 600, 18], 11, 400, SUBTEXT, LINE);
+        c.text(
+            &sub,
+            [r[0] + 64, r[1] + 31, 600, 18],
+            11,
+            400,
+            SUBTEXT,
+            LINE,
+        );
 
         // Right-side indicator.
         c.text(
-            if is_active { "SELECTED" } else { "CLICK TO SWITCH" },
+            if is_active {
+                "SELECTED"
+            } else {
+                "CLICK TO SWITCH"
+            },
             [r[0] + r[2] - 150, r[1], 134, r[3]],
             10,
             700,
-            if is_active { ACCENT } else if hot { INK } else { FAINT },
+            if is_active {
+                ACCENT
+            } else if hot {
+                INK
+            } else {
+                FAINT
+            },
             LINE | DT_RIGHT,
         );
     }
@@ -2840,13 +4630,27 @@ fn draw_profiles(c: &Canvas, s: &State) {
     let bar = [76, 480, 1000, 62];
     c.slate_panel(bar, SIDEBAR_BG_ARGB, HAIRLINE_ARGB);
     if let Some(p) = active_profile(&s.choices, &s.profiles) {
-        c.text(&format!("Selected: {}", p.name), [bar[0] + 18, bar[1] + 11, 420, 18], 13, 700, INK, LINE);
+        c.text(
+            &format!("Selected: {}", p.name),
+            [bar[0] + 18, bar[1] + 11, 420, 18],
+            13,
+            700,
+            INK,
+            LINE,
+        );
         let storage = if p.is_default {
             "Legacy saves/ folder (protected)"
         } else {
             "Isolated save-profiles/ folder"
         };
-        c.text(storage, [bar[0] + 18, bar[1] + 33, 420, 16], 11, 400, DIM, LINE);
+        c.text(
+            storage,
+            [bar[0] + 18, bar[1] + 33, 420, 16],
+            11,
+            400,
+            DIM,
+            LINE,
+        );
     }
 
     // Draw Profile action buttons.
@@ -2864,17 +4668,30 @@ fn draw_bottom_dock(c: &Canvas, s: &State) {
     c.fill_rect_argb([0, DOCK_Y, WIDTH, DOCK_H], DOCK_BAR_ARGB);
     c.line_argb(0, DOCK_Y, WIDTH, DOCK_Y, 1.0, HAIRLINE_ARGB);
 
-    if let Some((n, w)) = WIDGETS.iter().enumerate().find(|(_, w)| w.what == What::DockStatusArea) {
+    if let Some((n, w)) = WIDGETS
+        .iter()
+        .enumerate()
+        .find(|(_, w)| w.what == What::DockStatusArea)
+    {
         draw_status_strip(c, s, n, w.at);
     }
-    if let Some((n, w)) = WIDGETS.iter().enumerate().find(|(_, w)| w.what == What::DockPlay) {
+    if let Some((n, w)) = WIDGETS
+        .iter()
+        .enumerate()
+        .find(|(_, w)| w.what == What::DockPlay)
+    {
         draw_play_button(c, s, n, w);
     }
 }
 
 fn draw_dropdown_popup(c: &Canvas, d: &OpenDropdown) {
     // Crisp Tactical Slate dropdown menu with subtle drop shadow & 1px amber border.
-    let shadow = [d.popup_rect[0] - 1, d.popup_rect[1] + 3, d.popup_rect[2] + 2, d.popup_rect[3] + 3];
+    let shadow = [
+        d.popup_rect[0] - 1,
+        d.popup_rect[1] + 3,
+        d.popup_rect[2] + 2,
+        d.popup_rect[3] + 3,
+    ];
     c.round_argb(shadow, 2, 0x80050608);
     c.slate_panel(d.popup_rect, DROPDOWN_BG_ARGB, 0xff00_0000 | ACCENT);
 
@@ -2896,10 +4713,25 @@ fn draw_dropdown_popup(c: &Canvas, d: &OpenDropdown) {
             c.fill_rect_argb(item_rect, 0xff171b24);
         }
         if is_sel {
-            c.fill_rect_argb([item_rect[0], item_rect[1] + 3, 2, item_rect[3] - 6], 0xff00_0000 | ACCENT);
+            c.fill_rect_argb(
+                [item_rect[0], item_rect[1] + 3, 2, item_rect[3] - 6],
+                0xff00_0000 | ACCENT,
+            );
         }
         let fg = if is_hot || is_sel { INK } else { SUBTEXT };
-        c.text(label, [item_rect[0] + 12, item_rect[1], item_rect[2] - 20, item_rect[3]], 12, if is_sel { 700 } else { 400 }, fg, LINE);
+        c.text(
+            label,
+            [
+                item_rect[0] + 12,
+                item_rect[1],
+                item_rect[2] - 20,
+                item_rect[3],
+            ],
+            12,
+            if is_sel { 700 } else { 400 },
+            fg,
+            LINE,
+        );
     }
 
     // Minimal rectangular scrollbar thumb when list exceeds visible height.
@@ -2907,9 +4739,12 @@ fn draw_dropdown_popup(c: &Canvas, d: &OpenDropdown) {
         let track_x = d.popup_rect[0] + d.popup_rect[2] - 4;
         let track_y = d.popup_rect[1] + DROP_PAD;
         let track_h = d.popup_rect[3] - DROP_PAD * 2;
-        let thumb_h = ((track_h as f64 * vis as f64) / d.items.len() as f64).round().max(18.0) as i32;
+        let thumb_h = ((track_h as f64 * vis as f64) / d.items.len() as f64)
+            .round()
+            .max(18.0) as i32;
         let max_s = d.max_scroll().max(1);
-        let thumb_y = track_y + ((track_h - thumb_h) as f64 * d.scroll as f64 / max_s as f64).round() as i32;
+        let thumb_y =
+            track_y + ((track_h - thumb_h) as f64 * d.scroll as f64 / max_s as f64).round() as i32;
         c.fill_rect_argb([track_x, thumb_y, 2, thumb_h], 0xff5a6375);
     }
 }
@@ -2962,14 +4797,26 @@ fn paint(window: HWND) {
         let bitmap = CreateCompatibleBitmap(dc, w, h);
         let old = SelectObject(memory, bitmap);
         let night = CreateSolidBrush(colour(NIGHT_RGB));
-        FillRect(memory, &RECT { left: 0, top: 0, right: w, bottom: h }, night);
+        FillRect(
+            memory,
+            &RECT {
+                left: 0,
+                top: 0,
+                right: w,
+                bottom: h,
+            },
+            night,
+        );
         DeleteObject(night);
         SetBkMode(memory, TRANSPARENT as i32);
         let mut graphics = null_mut();
         if GdipCreateFromHDC(memory, &mut graphics) == Ok {
             GdipSetSmoothingMode(graphics, SmoothingModeAntiAlias);
             GdipSetInterpolationMode(graphics, InterpolationModeHighQualityBicubic);
-            let canvas = Canvas { graphics, dc: memory };
+            let canvas = Canvas {
+                graphics,
+                dc: memory,
+            };
             with(|s| draw(&canvas, s));
             GdipDeleteGraphics(graphics);
         }
@@ -3005,12 +4852,26 @@ fn sync_edits(window: HWND, tab: Tab, sub: SettingsSub) {
     unsafe {
         let exe = GetDlgItem(window, EXE);
         if !exe.is_null() {
-            ShowWindow(exe, if !modal_open && tab == Tab::Settings && sub == SettingsSub::Game { SW_SHOW } else { SW_HIDE });
+            ShowWindow(
+                exe,
+                if !modal_open && tab == Tab::Settings && sub == SettingsSub::Game {
+                    SW_SHOW
+                } else {
+                    SW_HIDE
+                },
+            );
         }
         let val_edit = GetDlgItem(window, OVERRIDE_VAL_EDIT);
         if !val_edit.is_null() {
             if let Some(vr) = editing_rect {
-                MoveWindow(val_edit, px(vr[0] + 8), px(vr[1] + 6), px(vr[2] - 16), px(18), 1);
+                MoveWindow(
+                    val_edit,
+                    px(vr[0] + 8),
+                    px(vr[1] + 6),
+                    px(vr[2] - 16),
+                    px(18),
+                    1,
+                );
                 ShowWindow(val_edit, SW_SHOW);
             } else {
                 ShowWindow(val_edit, SW_HIDE);
@@ -3040,7 +4901,9 @@ fn commit_override_edit(window: HWND) {
     let Some(row_i) = was_editing else {
         return;
     };
-    let typed = text(window, OVERRIDE_VAL_EDIT).trim().replace([';', '\r', '\n'], " ");
+    let typed = text(window, OVERRIDE_VAL_EDIT)
+        .trim()
+        .replace([';', '\r', '\n'], " ");
     let changed = with(|s| {
         s.override_editing = None;
         if let Some((_, val)) = s.override_entries.get_mut(row_i) {
@@ -3173,8 +5036,8 @@ fn start_shader_pack_install(window: HWND) {
     again(window);
     let hwnd = window as usize;
     std::thread::spawn(move || {
-        let res = shader_pack::download_and_install(hwnd as HWND, release)
-            .map_err(|e| format!("{e:#}"));
+        let res =
+            shader_pack::download_and_install(hwnd as HWND, release).map_err(|e| format!("{e:#}"));
         progress(hwnd as HWND, None);
         *SHADER_PACK_RESULT.lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
         // SAFETY: posts completion back to our launcher window.
@@ -3243,7 +5106,10 @@ fn open_override_modal(window: HWND) {
 fn close_override_modal(window: HWND) {
     let closed = with(|s| {
         let was = s.override_modal.take().is_some();
-        if s.open_dropdown.as_ref().is_some_and(|d| d.what == What::OverrideCategory) {
+        if s.open_dropdown
+            .as_ref()
+            .is_some_and(|d| d.what == What::OverrideCategory)
+        {
             s.open_dropdown = None;
         }
         was
@@ -3262,7 +5128,11 @@ fn close_override_modal(window: HWND) {
 fn add_override_entry(window: HWND, key: String, default_val: String) {
     close_override_modal(window);
     let idx = with(|s| {
-        if let Some(pos) = s.override_entries.iter().position(|(k, _)| k.eq_ignore_ascii_case(&key)) {
+        if let Some(pos) = s
+            .override_entries
+            .iter()
+            .position(|(k, _)| k.eq_ignore_ascii_case(&key))
+        {
             pos
         } else {
             s.override_entries.push((key.clone(), default_val));
@@ -3353,7 +5223,13 @@ fn switch_settings_sub(window: HWND, sub: SettingsSub) {
 fn text(window: HWND, id: i32) -> String {
     let mut buffer = vec![0u16; 4096];
     // SAFETY: a control of our window, and the buffer's length.
-    let n = unsafe { GetWindowTextW(GetDlgItem(window, id), buffer.as_mut_ptr(), buffer.len() as i32) };
+    let n = unsafe {
+        GetWindowTextW(
+            GetDlgItem(window, id),
+            buffer.as_mut_ptr(),
+            buffer.len() as i32,
+        )
+    };
     String::from_utf16_lossy(&buffer[..n.max(0) as usize])
 }
 
@@ -3387,7 +5263,14 @@ fn refresh_cache(window: HWND) {
 
 pub(super) fn say(window: HWND, text: &str) {
     // SAFETY: NUL-terminated texts.
-    unsafe { MessageBoxW(window, wide(text).as_ptr(), wide("ReVIctory").as_ptr(), MB_OK | MB_ICONWARNING) };
+    unsafe {
+        MessageBoxW(
+            window,
+            wide(text).as_ptr(),
+            wide("ReVIctory").as_ptr(),
+            MB_OK | MB_ICONWARNING,
+        )
+    };
 }
 
 pub(super) fn hide(window: HWND) {
@@ -3402,7 +5285,9 @@ pub(super) fn done(window: HWND, code: u32, job: Job) {
 
 fn chosen(window: HWND) -> Choices {
     let exe = text(window, EXE);
-    let editing_val = with(|s| s.override_editing).flatten().map(|i| (i, text(window, OVERRIDE_VAL_EDIT)));
+    let editing_val = with(|s| s.override_editing)
+        .flatten()
+        .map(|i| (i, text(window, OVERRIDE_VAL_EDIT)));
     with(|s| {
         s.choices.exe = exe.trim().trim_matches('"').to_owned();
         if let Some((row_i, v)) = editing_val
@@ -3496,7 +5381,10 @@ fn start_agility_install(window: HWND) {
     }
     status(
         window,
-        &format!("Downloading D3D12 Agility SDK {} (~34 MB)...", agility::SDK_VERSION),
+        &format!(
+            "Downloading D3D12 Agility SDK {} (~34 MB)...",
+            agility::SDK_VERSION
+        ),
     );
     let hwnd = window as usize;
     std::thread::spawn(move || {
@@ -3566,22 +5454,34 @@ fn pressed(window: HWND, n: usize, back: bool) {
                     .gpu
                     .as_ref()
                     .and_then(|g| {
-                        s.gpus
-                            .iter()
-                            .position(|a| a.name == g.name && a.vendor_id == g.vendor_id && a.device_id == g.device_id)
+                        s.gpus.iter().position(|a| {
+                            a.name == g.name
+                                && a.vendor_id == g.vendor_id
+                                && a.device_id == g.device_id
+                        })
                     })
                     .unwrap_or(0);
                 let len = s.gpus.len();
-                let next_i = if back { (cur + len - 1) % len } else { (cur + 1) % len };
+                let next_i = if back {
+                    (cur + len - 1) % len
+                } else {
+                    (cur + 1) % len
+                };
                 let next = s.gpus[next_i].clone();
                 s.gpu = Some(next.clone());
                 s.choices.adapter = next.name.clone();
                 s.choices.apply_vendor_defaults(next.vendor);
                 let vram_gb = (next.vram_mb + 512) / 1024;
                 s.status = if vram_gb > 0 {
-                    format!("Selected GPU: {} ({vram_gb} GB) \u{2014} vendor defaults applied.", next.name)
+                    format!(
+                        "Selected GPU: {} ({vram_gb} GB) \u{2014} vendor defaults applied.",
+                        next.name
+                    )
                 } else {
-                    format!("Selected GPU: {} \u{2014} vendor defaults applied.", next.name)
+                    format!(
+                        "Selected GPU: {} \u{2014} vendor defaults applied.",
+                        next.name
+                    )
                 };
                 Some(s.choices.clone())
             })
@@ -3619,7 +5519,11 @@ fn pressed(window: HWND, n: usize, back: bool) {
                     let missing = with(|s| !Path::new(&s.choices.exe).is_file()).unwrap_or(false);
                     if missing {
                         browse(window);
-                    } else if with(|s| matches!(s.cache, CacheHealth::Warm(_)) && s.pagefile.needs_attention()).unwrap_or(false) {
+                    } else if with(|s| {
+                        matches!(s.cache, CacheHealth::Warm(_)) && s.pagefile.needs_attention()
+                    })
+                    .unwrap_or(false)
+                    {
                         open_pagefile_helper(window);
                     } else {
                         switch_settings_sub(window, SettingsSub::Engine);
@@ -3636,7 +5540,11 @@ fn pressed(window: HWND, n: usize, back: bool) {
             let missing = with(|s| !Path::new(&s.choices.exe).is_file()).unwrap_or(false);
             if missing {
                 browse(window);
-            } else if with(|s| matches!(s.cache, CacheHealth::Warm(_)) && s.pagefile.needs_attention()).unwrap_or(false) {
+            } else if with(|s| {
+                matches!(s.cache, CacheHealth::Warm(_)) && s.pagefile.needs_attention()
+            })
+            .unwrap_or(false)
+            {
                 open_pagefile_helper(window);
             } else {
                 switch_settings_sub(window, SettingsSub::Engine);
@@ -3691,7 +5599,10 @@ fn pressed(window: HWND, n: usize, back: bool) {
 
 fn open_folder_in_explorer(window: HWND, dir: &Path, label: &str) {
     if let Err(e) = std::fs::create_dir_all(dir) {
-        say(window, &format!("Could not create {label} folder {}: {e:#}", dir.display()));
+        say(
+            window,
+            &format!("Could not create {label} folder {}: {e:#}", dir.display()),
+        );
         return;
     }
     let path = dir.to_string_lossy().replace('/', "\\");
@@ -3700,8 +5611,18 @@ fn open_folder_in_explorer(window: HWND, dir: &Path, label: &str) {
     let target = wide(path);
     // SAFETY: STA COM init + standard Win32 ShellExecuteW on an existing directory.
     let rc = unsafe {
-        let _ = CoInitializeEx(null(), (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32);
-        ShellExecuteW(window, verb.as_ptr(), target.as_ptr(), null(), null(), SW_SHOWNORMAL) as isize
+        let _ = CoInitializeEx(
+            null(),
+            (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32,
+        );
+        ShellExecuteW(
+            window,
+            verb.as_ptr(),
+            target.as_ptr(),
+            null(),
+            null(),
+            SW_SHOWNORMAL,
+        ) as isize
     };
     if rc > 32 {
         status(window, &format!("Opened {label} folder: {path}"));
@@ -3709,7 +5630,10 @@ fn open_folder_in_explorer(window: HWND, dir: &Path, label: &str) {
     }
     match std::process::Command::new("explorer.exe").arg(path).spawn() {
         Result::Ok(_) => status(window, &format!("Opened {label} folder: {path}")),
-        Err(e) => say(window, &format!("Could not open {label} folder ({path}): ShellExecuteW={rc}, explorer={e}")),
+        Err(e) => say(
+            window,
+            &format!("Could not open {label} folder ({path}): ShellExecuteW={rc}, explorer={e}"),
+        ),
     }
 }
 
@@ -3745,7 +5669,9 @@ fn refresh_profiles(window: HWND) {
     with(|s| {
         s.title_data_dir = title_dir;
         if !profiles::is_default_name(&s.choices.save_profile)
-            && !list.iter().any(|p| p.name.eq_ignore_ascii_case(&s.choices.save_profile))
+            && !list
+                .iter()
+                .any(|p| p.name.eq_ignore_ascii_case(&s.choices.save_profile))
         {
             s.choices.save_profile.clear();
         }
@@ -3762,16 +5688,24 @@ fn require_title_data_dir(window: HWND) -> Option<PathBuf> {
     if dir.is_none() {
         say(
             window,
-            &format!("Locate {TITLE} first so ReVIctory knows which title's save folder to manage."),
+            &format!(
+                "Locate {TITLE} first so ReVIctory knows which title's save folder to manage."
+            ),
         );
     }
     dir
 }
 
 fn create_save_profile(window: HWND, duplicate: bool) {
-    let Some(title_dir) = require_title_data_dir(window) else { return };
+    let Some(title_dir) = require_title_data_dir(window) else {
+        return;
+    };
     let (existing, active_name) = with(|s| {
-        let names = s.profiles.iter().map(|p| p.name.clone()).collect::<Vec<_>>();
+        let names = s
+            .profiles
+            .iter()
+            .map(|p| p.name.clone())
+            .collect::<Vec<_>>();
         let active = profiles::display_name(&s.choices.save_profile);
         (names, active)
     })
@@ -3826,7 +5760,10 @@ fn create_save_profile(window: HWND, duplicate: bool) {
             let saved = with(|s| {
                 s.choices.save_profile = created.name.clone();
                 s.status = if copy_from.is_some() {
-                    format!("Created \"{}\" (copied from \"{active_name}\").", created.name)
+                    format!(
+                        "Created \"{}\" (copied from \"{active_name}\").",
+                        created.name
+                    )
                 } else {
                     format!("Created empty save profile \"{}\".", created.name)
                 };
@@ -3842,7 +5779,9 @@ fn create_save_profile(window: HWND, duplicate: bool) {
 }
 
 fn rename_save_profile(window: HWND) {
-    let Some(title_dir) = require_title_data_dir(window) else { return };
+    let Some(title_dir) = require_title_data_dir(window) else {
+        return;
+    };
     let (active_name, existing) = with(|s| {
         let active = profiles::display_name(&s.choices.save_profile);
         let others: Vec<String> = s
@@ -3856,7 +5795,10 @@ fn rename_save_profile(window: HWND) {
     .unwrap_or_else(|| (profiles::DEFAULT_NAME.to_owned(), Vec::new()));
 
     if profiles::is_default_name(&active_name) {
-        say(window, "The Default profile is protected and cannot be renamed.");
+        say(
+            window,
+            "The Default profile is protected and cannot be renamed.",
+        );
         return;
     }
 
@@ -3882,7 +5824,10 @@ fn rename_save_profile(window: HWND) {
         Result::Ok(renamed) => {
             let saved = with(|s| {
                 s.choices.save_profile = renamed.name.clone();
-                s.status = format!("Renamed save profile \"{active_name}\" to \"{}\".", renamed.name);
+                s.status = format!(
+                    "Renamed save profile \"{active_name}\" to \"{}\".",
+                    renamed.name
+                );
                 s.choices.clone()
             });
             refresh_profiles(window);
@@ -3895,7 +5840,9 @@ fn rename_save_profile(window: HWND) {
 }
 
 fn delete_save_profile(window: HWND) {
-    let Some(title_dir) = require_title_data_dir(window) else { return };
+    let Some(title_dir) = require_title_data_dir(window) else {
+        return;
+    };
     let (active_name, detail) = with(|s| {
         let name = profiles::display_name(&s.choices.save_profile);
         let detail = active_profile(&s.choices, &s.profiles).map(|p| {
@@ -3910,7 +5857,10 @@ fn delete_save_profile(window: HWND) {
     .unwrap_or_else(|| (profiles::DEFAULT_NAME.to_owned(), String::new()));
 
     if profiles::is_default_name(&active_name) {
-        say(window, "The Default profile is protected and cannot be deleted.");
+        say(
+            window,
+            "The Default profile is protected and cannot be deleted.",
+        );
         return;
     }
 
@@ -3948,7 +5898,9 @@ fn delete_save_profile(window: HWND) {
 }
 
 fn open_profile_folder(window: HWND) {
-    let Some(title_dir) = require_title_data_dir(window) else { return };
+    let Some(title_dir) = require_title_data_dir(window) else {
+        return;
+    };
     let active = with(|s| s.choices.save_profile.clone()).unwrap_or_default();
     let dir = profiles::saves_dir_for(&title_dir, &active);
     let label = format!("{} save profile", profiles::display_name(&active));
@@ -4006,7 +5958,11 @@ fn clear_caches_worker() -> CacheClearReport {
             }
         }
     }
-    CacheClearReport { freed_bytes, failed, config_error: None }
+    CacheClearReport {
+        freed_bytes,
+        failed,
+        config_error: None,
+    }
 }
 
 /// Bytes of every file under `dir`.
@@ -4019,7 +5975,9 @@ fn tree_bytes(dir: &Path) -> u64 {
         let path = entry.path();
         match entry.file_type() {
             Result::Ok(kind) if kind.is_dir() => total += tree_bytes(&path),
-            Result::Ok(kind) if kind.is_file() => total += entry.metadata().map(|meta| meta.len()).unwrap_or(0),
+            Result::Ok(kind) if kind.is_file() => {
+                total += entry.metadata().map(|meta| meta.len()).unwrap_or(0)
+            }
             _ => {}
         }
     }
@@ -4047,8 +6005,7 @@ fn json_string_field(text: &str, name: &str) -> Option<String> {
 /// Ensures any release URL passed to `ShellExecuteW` stays on this repo's
 /// HTTPS GitHub releases path without whitespace or control characters.
 fn safe_release_url(url: &str) -> String {
-    if url.starts_with(RELEASES_PREFIX)
-        && !url.chars().any(|c| c.is_control() || c.is_whitespace())
+    if url.starts_with(RELEASES_PREFIX) && !url.chars().any(|c| c.is_control() || c.is_whitespace())
     {
         url.to_owned()
     } else {
@@ -4062,7 +6019,13 @@ fn latest_release() -> Result<(String, String), String> {
     // SAFETY: handles are checked before use, buffers are sized accurately, and every string is NUL-terminated.
     unsafe {
         let agent = wide("ReVIctory");
-        let session = WinHttpOpen(agent.as_ptr(), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, null(), null(), 0);
+        let session = WinHttpOpen(
+            agent.as_ptr(),
+            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+            null(),
+            null(),
+            0,
+        );
         if session.is_null() {
             return Result::Err(std::io::Error::last_os_error().to_string());
         }
@@ -4076,7 +6039,15 @@ fn latest_release() -> Result<(String, String), String> {
         }
         let verb = wide("GET");
         let path = wide("/repos/ReTerryDavis/ReVIctory/releases/latest");
-        let request = WinHttpOpenRequest(connect, verb.as_ptr(), path.as_ptr(), null(), null(), null(), WINHTTP_FLAG_SECURE);
+        let request = WinHttpOpenRequest(
+            connect,
+            verb.as_ptr(),
+            path.as_ptr(),
+            null(),
+            null(),
+            null(),
+            WINHTTP_FLAG_SECURE,
+        );
         if request.is_null() {
             let err = std::io::Error::last_os_error().to_string();
             WinHttpCloseHandle(connect);
@@ -4122,7 +6093,13 @@ fn latest_release() -> Result<(String, String), String> {
                 let to_read = (available as usize).min(remaining);
                 let mut chunk = vec![0u8; to_read];
                 let mut read = 0u32;
-                if WinHttpReadData(request, chunk.as_mut_ptr().cast(), to_read as u32, &mut read) == 0 {
+                if WinHttpReadData(
+                    request,
+                    chunk.as_mut_ptr().cast(),
+                    to_read as u32,
+                    &mut read,
+                ) == 0
+                {
                     return Result::Err(std::io::Error::last_os_error().to_string());
                 }
                 if read == 0 {
@@ -4132,8 +6109,13 @@ fn latest_release() -> Result<(String, String), String> {
                 body.extend_from_slice(&chunk);
             }
             let text = String::from_utf8_lossy(&body);
-            match (json_string_field(&text, "tag_name"), json_string_field(&text, "html_url")) {
-                (Some(tag), Some(url)) if !tag.is_empty() => Result::Ok((tag, safe_release_url(&url))),
+            match (
+                json_string_field(&text, "tag_name"),
+                json_string_field(&text, "html_url"),
+            ) {
+                (Some(tag), Some(url)) if !tag.is_empty() => {
+                    Result::Ok((tag, safe_release_url(&url)))
+                }
                 _ => Result::Err("the release page's answer had no tag or link".to_owned()),
             }
         })();
@@ -4260,8 +6242,15 @@ fn act(window: HWND, what: What) {
         What::Safe => {
             with(|s| {
                 let c = &mut s.choices;
-                (c.fast, c.stream, c.soft, c.gpu_opt, c.pc_quality, c.performance_mode, c.inplace) =
-                    (false, false, false, false, false, false, 0);
+                (
+                    c.fast,
+                    c.stream,
+                    c.soft,
+                    c.gpu_opt,
+                    c.pc_quality,
+                    c.performance_mode,
+                    c.inplace,
+                ) = (false, false, false, false, false, false, 0);
                 s.status = "Applied Safe Mode preset.".to_owned();
             });
             refresh_cache(window);
@@ -4342,7 +6331,8 @@ fn act(window: HWND, what: What) {
                 browse(window);
                 return;
             }
-            let (cache, prepare) = with(|s| (s.cache, s.choices.prepare)).unwrap_or((CacheHealth::Checking, false));
+            let (cache, prepare) =
+                with(|s| (s.cache, s.choices.prepare)).unwrap_or((CacheHealth::Checking, false));
             match cache {
                 CacheHealth::Checking => return,
                 CacheHealth::Cold | CacheHealth::NeedsWork(_) => warm_jobs_for(cache),
@@ -4354,7 +6344,10 @@ fn act(window: HWND, what: What) {
     };
     let c = chosen(window);
     if !Path::new(&c.exe).is_file() {
-        return say(window, &format!("Choose the game's {TITLE} first (or put this program into its folder)."));
+        return say(
+            window,
+            &format!("Choose the game's {TITLE} first (or put this program into its folder)."),
+        );
     }
     if let Err(e) = keep(&c) {
         say(window, &format!("The settings could not be saved: {e:#}"));
@@ -4394,7 +6387,9 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
                     return diff;
                 }
                 if let Some(modal) = &mut s.shader_pack_modal {
-                    let hit = |r: [i32; 4]| (r[0]..r[0] + r[2]).contains(&x) && (r[1]..r[1] + r[3]).contains(&y);
+                    let hit = |r: [i32; 4]| {
+                        (r[0]..r[0] + r[2]).contains(&x) && (r[1]..r[1] + r[3]).contains(&y)
+                    };
                     let next_close = hit(SP_CLOSE_RECT);
                     let next_confirm = hit(SP_CONFIRM_RECT);
                     let next_cancel = hit(SP_CANCEL_RECT);
@@ -4409,11 +6404,17 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
                 if let Some(modal) = &mut s.override_modal {
                     let total = modal.rows().len();
                     let next_row = modal.row_at(x, y, total);
-                    let next_close = (MODAL_CLOSE_RECT[0]..MODAL_CLOSE_RECT[0] + MODAL_CLOSE_RECT[2]).contains(&x)
-                        && (MODAL_CLOSE_RECT[1]..MODAL_CLOSE_RECT[1] + MODAL_CLOSE_RECT[3]).contains(&y);
-                    let next_cat = (MODAL_CAT_BOX[0]..MODAL_CAT_BOX[0] + MODAL_CAT_BOX[2]).contains(&x)
+                    let next_close = (MODAL_CLOSE_RECT[0]
+                        ..MODAL_CLOSE_RECT[0] + MODAL_CLOSE_RECT[2])
+                        .contains(&x)
+                        && (MODAL_CLOSE_RECT[1]..MODAL_CLOSE_RECT[1] + MODAL_CLOSE_RECT[3])
+                            .contains(&y);
+                    let next_cat = (MODAL_CAT_BOX[0]..MODAL_CAT_BOX[0] + MODAL_CAT_BOX[2])
+                        .contains(&x)
                         && (MODAL_CAT_BOX[1]..MODAL_CAT_BOX[1] + MODAL_CAT_BOX[3]).contains(&y);
-                    let diff = modal.hot_row != next_row || modal.hot_close != next_close || modal.hot_cat != next_cat;
+                    let diff = modal.hot_row != next_row
+                        || modal.hot_close != next_close
+                        || modal.hot_cat != next_cat;
                     modal.hot_row = next_row;
                     modal.hot_close = next_close;
                     modal.hot_cat = next_cat;
@@ -4423,7 +6424,10 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
                 let prev = std::mem::replace(&mut s.hot, now);
                 if let Some(i) = now
                     && WIDGETS[i].scope == Scope::Settings(s.settings_sub)
-                    && matches!(WIDGETS[i].kind, Kind::Dropdown | Kind::Switch | Kind::Button)
+                    && matches!(
+                        WIDGETS[i].kind,
+                        Kind::Dropdown | Kind::Switch | Kind::Button
+                    )
                 {
                     s.selected = Some(i);
                 }
@@ -4568,10 +6572,15 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
             }
             let sp_click = with(|s| {
                 s.shader_pack_modal.as_ref()?;
-                let hit = |r: [i32; 4]| (r[0]..r[0] + r[2]).contains(&x) && (r[1]..r[1] + r[3]).contains(&y);
+                let hit = |r: [i32; 4]| {
+                    (r[0]..r[0] + r[2]).contains(&x) && (r[1]..r[1] + r[3]).contains(&y)
+                };
                 if hit(SP_CONFIRM_RECT) {
                     Some(SpClick::Confirm)
-                } else if hit(SP_CLOSE_RECT) || hit(SP_CANCEL_RECT) || !ShaderPackModal::contains(x, y) {
+                } else if hit(SP_CLOSE_RECT)
+                    || hit(SP_CANCEL_RECT)
+                    || !ShaderPackModal::contains(x, y)
+                {
                     Some(SpClick::Dismiss)
                 } else {
                     Some(SpClick::Inside)
@@ -4616,7 +6625,10 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
                 if let Some(idx) = modal.row_at(x, y, rows.len()) {
                     return match &rows[idx] {
                         ModalRow::Custom(k) => Some(ModalClick::Pick(k.clone(), "1".to_owned())),
-                        ModalRow::Catalog(spec) => Some(ModalClick::Pick(spec.key.to_owned(), spec.default.to_owned())),
+                        ModalRow::Catalog(spec) => Some(ModalClick::Pick(
+                            spec.key.to_owned(),
+                            spec.default.to_owned(),
+                        )),
                     };
                 }
                 Some(ModalClick::Inside)
@@ -4639,9 +6651,7 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
             }
 
             // Check Launch Overrides table hits BEFORE committing/clearing focus.
-            if !back
-                && let Some(ov_hit) = with(|s| override_hit_at(s, x, y)).flatten()
-            {
+            if !back && let Some(ov_hit) = with(|s| override_hit_at(s, x, y)).flatten() {
                 match ov_hit {
                     OverrideHit::Value(row_i) => {
                         begin_override_edit(window, row_i);
@@ -4692,7 +6702,11 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
             {
                 let saved = with(|s| {
                     if let Some(p) = s.profiles.get(row_idx) {
-                        s.choices.save_profile = if p.is_default { String::new() } else { p.name.clone() };
+                        s.choices.save_profile = if p.is_default {
+                            String::new()
+                        } else {
+                            p.name.clone()
+                        };
                         s.status = format!("Active save profile: {}", p.name);
                         return Some(s.choices.clone());
                     }
@@ -4708,7 +6722,12 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
 
             let hit = with(|s| under(s, x, y)).flatten();
             if let Some(n) = hit {
-                if !back || matches!(WIDGETS[n].kind, Kind::Dropdown | Kind::CompactDropdown | Kind::GpuPill) {
+                if !back
+                    || matches!(
+                        WIDGETS[n].kind,
+                        Kind::Dropdown | Kind::CompactDropdown | Kind::GpuPill
+                    )
+                {
                     pressed(window, n, back);
                 }
             } else if message == WM_LBUTTONDOWN && y < TOP_H {
@@ -4738,18 +6757,26 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
                         return if drop.item_at(cx, cy).is_some() { 1 } else { 0 };
                     }
                     if s.shader_pack_modal.is_some() {
-                        let hit = |r: [i32; 4]| (r[0]..r[0] + r[2]).contains(&cx) && (r[1]..r[1] + r[3]).contains(&cy);
-                        return if hit(SP_CLOSE_RECT) || hit(SP_CONFIRM_RECT) || hit(SP_CANCEL_RECT) {
+                        let hit = |r: [i32; 4]| {
+                            (r[0]..r[0] + r[2]).contains(&cx) && (r[1]..r[1] + r[3]).contains(&cy)
+                        };
+                        return if hit(SP_CLOSE_RECT) || hit(SP_CONFIRM_RECT) || hit(SP_CANCEL_RECT)
+                        {
                             1
                         } else {
                             0
                         };
                     }
                     if let Some(modal) = &s.override_modal {
-                        let on_close = (MODAL_CLOSE_RECT[0]..MODAL_CLOSE_RECT[0] + MODAL_CLOSE_RECT[2]).contains(&cx)
-                            && (MODAL_CLOSE_RECT[1]..MODAL_CLOSE_RECT[1] + MODAL_CLOSE_RECT[3]).contains(&cy);
-                        let on_cat = (MODAL_CAT_BOX[0]..MODAL_CAT_BOX[0] + MODAL_CAT_BOX[2]).contains(&cx)
-                            && (MODAL_CAT_BOX[1]..MODAL_CAT_BOX[1] + MODAL_CAT_BOX[3]).contains(&cy);
+                        let on_close = (MODAL_CLOSE_RECT[0]
+                            ..MODAL_CLOSE_RECT[0] + MODAL_CLOSE_RECT[2])
+                            .contains(&cx)
+                            && (MODAL_CLOSE_RECT[1]..MODAL_CLOSE_RECT[1] + MODAL_CLOSE_RECT[3])
+                                .contains(&cy);
+                        let on_cat = (MODAL_CAT_BOX[0]..MODAL_CAT_BOX[0] + MODAL_CAT_BOX[2])
+                            .contains(&cx)
+                            && (MODAL_CAT_BOX[1]..MODAL_CAT_BOX[1] + MODAL_CAT_BOX[3])
+                                .contains(&cy);
                         let on_row = modal.row_at(cx, cy, modal.rows().len()).is_some();
                         return if on_close || on_cat || on_row { 1 } else { 0 };
                     }
@@ -4765,7 +6792,9 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
                     }
                     let on_w = under(s, cx, cy).is_some_and(|n| {
                         let w = &WIDGETS[n];
-                        if matches!(w.what, What::HomeStatusArea | What::DockStatusArea) && s.progress.is_some() {
+                        if matches!(w.what, What::HomeStatusArea | What::DockStatusArea)
+                            && s.progress.is_some()
+                        {
                             return false;
                         }
                         if w.what == What::GpuSelect && s.gpus.len() < 2 {
@@ -4888,7 +6917,14 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
         }
         WM_KEYDOWN if w == usize::from(b'Q') || w == usize::from(b'E') => {
             if let Some(cur) = with(|s| s.tab) {
-                switch_tab(window, if w == usize::from(b'Q') { cur.prev() } else { cur.next() });
+                switch_tab(
+                    window,
+                    if w == usize::from(b'Q') {
+                        cur.prev()
+                    } else {
+                        cur.next()
+                    },
+                );
             }
             0
         }
@@ -4907,12 +6943,19 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
         AGILITY_DONE => {
             BUSY.store(false, Ordering::Release);
             let mut ok = false;
-            if let Some(result) = AGILITY_RESULT.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            if let Some(result) = AGILITY_RESULT
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+            {
                 if result.is_ok() {
                     ok = true;
                     status(
                         window,
-                        &format!("D3D12 Agility SDK {} installed. Ready.", agility::SDK_VERSION),
+                        &format!(
+                            "D3D12 Agility SDK {} installed. Ready.",
+                            agility::SDK_VERSION
+                        ),
                     );
                 } else {
                     status(window, "D3D12 Agility SDK install failed.");
@@ -4931,10 +6974,9 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
                 if shader_pack::is_installed() {
                     start_shader_pack_update_check(window);
                 } else {
-                    let should_offer = with(|s| {
-                        !s.choices.shader_pack_prompted && s.shader_pack_modal.is_none()
-                    })
-                    .unwrap_or(false);
+                    let should_offer =
+                        with(|s| !s.choices.shader_pack_prompted && s.shader_pack_modal.is_none())
+                            .unwrap_or(false);
                     if should_offer {
                         open_shader_pack_modal(window, true, None);
                     }
@@ -4960,7 +7002,11 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
         }
         SHADER_PACK_DONE => {
             BUSY.store(false, Ordering::Release);
-            if let Some(result) = SHADER_PACK_RESULT.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            if let Some(result) = SHADER_PACK_RESULT
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+            {
                 match result {
                     Result::Ok(stats) => {
                         let cleared = with(|s| {
@@ -5013,10 +7059,17 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
         }
         CACHE_CLEAR_DONE => {
             BUSY.store(false, Ordering::Release);
-            if let Some(report) = CACHE_CLEAR_RESULT.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            if let Some(report) = CACHE_CLEAR_RESULT
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+            {
                 if let Some(error) = report.config_error {
                     status(window, "Could not clear caches.");
-                    say(window, &format!("Could not load cache configuration: {error}"));
+                    say(
+                        window,
+                        &format!("Could not load cache configuration: {error}"),
+                    );
                 } else if !report.failed.is_empty() {
                     let names = report.failed.join(", ");
                     status(
@@ -5050,7 +7103,11 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
         UPDATE_DONE => {
             UPDATE_CHECKING.store(false, Ordering::Release);
             again(window);
-            let Some(result) = UPDATE_RESULT.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+            let Some(result) = UPDATE_RESULT
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+            else {
                 return 0;
             };
             // SAFETY: standard Win32 window state queries on the UI thread.
@@ -5062,7 +7119,14 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
                     if visible {
                         let text = wide(&format!("Could not check for updates:\n{error}"));
                         // SAFETY: our window and NUL-terminated strings on the UI thread.
-                        unsafe { MessageBoxW(window, text.as_ptr(), title.as_ptr(), MB_OK | MB_ICONWARNING) };
+                        unsafe {
+                            MessageBoxW(
+                                window,
+                                text.as_ptr(),
+                                title.as_ptr(),
+                                MB_OK | MB_ICONWARNING,
+                            )
+                        };
                     }
                 }
                 Result::Ok((tag, url)) if newer_release(&tag, env!("CARGO_PKG_VERSION")) => {
@@ -5074,14 +7138,22 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
                         ));
                         // SAFETY: our window and NUL-terminated strings on the UI thread.
                         let answer = unsafe {
-                            MessageBoxW(window, text.as_ptr(), title.as_ptr(), MB_YESNO | MB_ICONINFORMATION)
+                            MessageBoxW(
+                                window,
+                                text.as_ptr(),
+                                title.as_ptr(),
+                                MB_YESNO | MB_ICONINFORMATION,
+                            )
                         };
                         if answer == IDYES {
                             let url = safe_release_url(&url);
                             let operation = wide("open");
                             // SAFETY: STA COM init + validated HTTPS GitHub releases URL on the UI thread.
                             unsafe {
-                                let _ = CoInitializeEx(null(), (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32);
+                                let _ = CoInitializeEx(
+                                    null(),
+                                    (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32,
+                                );
                                 ShellExecuteW(
                                     window,
                                     operation.as_ptr(),
@@ -5095,11 +7167,24 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
                     }
                 }
                 Result::Ok(_) => {
-                    status(window, &format!("Up to date (v{}).", env!("CARGO_PKG_VERSION")));
+                    status(
+                        window,
+                        &format!("Up to date (v{}).", env!("CARGO_PKG_VERSION")),
+                    );
                     if visible {
-                        let text = wide(&format!("This build is up to date (v{}).", env!("CARGO_PKG_VERSION")));
+                        let text = wide(&format!(
+                            "This build is up to date (v{}).",
+                            env!("CARGO_PKG_VERSION")
+                        ));
                         // SAFETY: our window and NUL-terminated strings on the UI thread.
-                        unsafe { MessageBoxW(window, text.as_ptr(), title.as_ptr(), MB_OK | MB_ICONINFORMATION) };
+                        unsafe {
+                            MessageBoxW(
+                                window,
+                                text.as_ptr(),
+                                title.as_ptr(),
+                                MB_OK | MB_ICONINFORMATION,
+                            )
+                        };
                     }
                 }
             }
@@ -5120,7 +7205,12 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
                 0 => status(window, "Done."),
                 CANCELLED_CODE => status(window, "Cancelled."),
                 u32::MAX => status(window, "Not started."),
-                _ => status(window, &format!("Ended with {code:#010X}. Check logs: launcher-output.txt and the newest play log.")),
+                _ => status(
+                    window,
+                    &format!(
+                        "Ended with {code:#010X}. Check logs: launcher-output.txt and the newest play log."
+                    ),
+                ),
             }
             0
         }
@@ -5152,11 +7242,22 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
 /// The editable child controls (shown only on the settings sub-tab/cell/modal that owns them).
 fn edits(window: HWND) {
     for (id, [x, y, w, h], size, face, hint) in [
-        (EXE, [270, 137, 708, 18], 13, "Segoe UI", "game_scarlett_master.exe"),
+        (
+            EXE,
+            [270, 137, 708, 18],
+            13,
+            "Segoe UI",
+            "game_scarlett_master.exe",
+        ),
         (OVERRIDE_VAL_EDIT, [0, 0, 150, 18], 12, "Consolas", "value"),
         (
             OVERRIDE_SEARCH_EDIT,
-            [MODAL_SEARCH_BOX[0] + 10, MODAL_SEARCH_BOX[1] + 8, MODAL_SEARCH_BOX[2] - 20, 18],
+            [
+                MODAL_SEARCH_BOX[0] + 10,
+                MODAL_SEARCH_BOX[1] + 8,
+                MODAL_SEARCH_BOX[2] - 20,
+                18,
+            ],
             12,
             "Segoe UI",
             "Search VICTORY_* name, description, or type a custom variable...",
@@ -5178,7 +7279,22 @@ fn edits(window: HWND) {
                 GetModuleHandleW(null()),
                 null(),
             );
-            let font = CreateFontW(-px(size), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, wide(face).as_ptr());
+            let font = CreateFontW(
+                -px(size),
+                0,
+                0,
+                0,
+                400,
+                0,
+                0,
+                0,
+                1,
+                0,
+                0,
+                5,
+                0,
+                wide(face).as_ptr(),
+            );
             SendMessageW(edit, WM_SETFONT, font as usize, 1);
             SendMessageW(edit, EM_SETCUEBANNER, 1, wide(hint).as_ptr() as isize);
             EnableWindow(edit, 1);
@@ -5190,7 +7306,10 @@ fn edits(window: HWND) {
 pub(super) fn run() -> Result<()> {
     let mut processes = [0u32; 4];
     let mut token = 0;
-    let startup = GdiplusStartupInput { GdiplusVersion: 1, ..Default::default() };
+    let startup = GdiplusStartupInput {
+        GdiplusVersion: 1,
+        ..Default::default()
+    };
     // SAFETY: a buffer of that length. Started from Explorer the console is
     // ours alone, and not needed. GDI+ for the life of the process.
     unsafe {
@@ -5199,19 +7318,28 @@ pub(super) fn run() -> Result<()> {
         }
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_SYSTEM_AWARE);
         DPI.store(GetDpiForSystem().max(96), Ordering::Relaxed);
-        anyhow::ensure!(GdiplusStartup(&mut token, &startup, null_mut()) == Ok, "GDI+ could not be started");
+        anyhow::ensure!(
+            GdiplusStartup(&mut token, &startup, null_mut()) == Ok,
+            "GDI+ could not be started"
+        );
     }
     let mut first = kept();
     let (title_data_dir, profiles) = load_save_profiles(&first.exe);
     if !profiles::is_default_name(&first.save_profile)
-        && !profiles.iter().any(|p| p.name.eq_ignore_ascii_case(&first.save_profile))
+        && !profiles
+            .iter()
+            .any(|p| p.name.eq_ignore_ascii_case(&first.save_profile))
     {
         first.save_profile.clear();
     }
     let gpus = detected_gpus().to_vec();
     let gpu = selected_gpu(&first.adapter);
     let pf = pagefile::probe();
-    let ready = if first.exe.is_empty() { "Choose the game's executable to begin." } else { "Ready." };
+    let ready = if first.exe.is_empty() {
+        "Choose the game's executable to begin."
+    } else {
+        "Ready."
+    };
     let initial_overrides = overrides::parse_extra(&first.extra);
     *STATE.lock().unwrap_or_else(|e| e.into_inner()) = Some(State {
         choices: first.clone(),
@@ -5266,19 +7394,40 @@ pub(super) fn run() -> Result<()> {
             lpszClassName: class.as_ptr(),
             ..Default::default()
         };
-        anyhow::ensure!(RegisterClassW(&description) != 0, "the launcher's window class was refused");
+        anyhow::ensure!(
+            RegisterClassW(&description) != 0,
+            "the launcher's window class was refused"
+        );
         let style = WS_POPUP | WS_MINIMIZEBOX | WS_SYSMENU | WS_CLIPCHILDREN;
         let (w, h) = (px(WIDTH), px(HEIGHT));
         let x = (GetSystemMetrics(SM_CXSCREEN) - w) / 2;
         let y = (GetSystemMetrics(SM_CYSCREEN) - h) / 2;
         let name = wide("ReVIctory");
-        let window = CreateWindowExW(0, class.as_ptr(), name.as_ptr(), style, x, y, w, h, null_mut(), null_mut(), instance, null());
+        let window = CreateWindowExW(
+            0,
+            class.as_ptr(),
+            name.as_ptr(),
+            style,
+            x,
+            y,
+            w,
+            h,
+            null_mut(),
+            null_mut(),
+            instance,
+            null(),
+        );
         anyhow::ensure!(!window.is_null(), "the launcher's window could not be made");
         if !icon_big.is_null() {
             SendMessageW(window, WM_SETICON, ICON_BIG as WPARAM, icon_big as LPARAM);
         }
         if !icon_small.is_null() {
-            SendMessageW(window, WM_SETICON, ICON_SMALL as WPARAM, icon_small as LPARAM);
+            SendMessageW(
+                window,
+                WM_SETICON,
+                ICON_SMALL as WPARAM,
+                icon_small as LPARAM,
+            );
         }
         let corner_round = 3i32; // DWMWCP_ROUNDSMALL (crisp sharp corners)
         let border = colour(0x292d36);
@@ -5294,7 +7443,8 @@ pub(super) fn run() -> Result<()> {
         while GetMessageW(&mut message, null_mut(), 0, 0) > 0 {
             if message.message == WM_KEYDOWN
                 && message.hwnd != window
-                && (message.wParam == usize::from(VK_RETURN) || message.wParam == usize::from(VK_ESCAPE))
+                && (message.wParam == usize::from(VK_RETURN)
+                    || message.wParam == usize::from(VK_ESCAPE))
             {
                 SendMessageW(window, WM_KEYDOWN, message.wParam, message.lParam);
                 continue;
@@ -5342,7 +7492,10 @@ mod tests {
     use super::*;
 
     fn test_state(tab: Tab, sub: SettingsSub, advanced_engine: bool) -> State {
-        let exe = std::env::current_exe().unwrap().to_string_lossy().into_owned();
+        let exe = std::env::current_exe()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
         let low_pf = PagefileInfo {
             live_mb: 8_192,
             phys_mb: 32_768,
@@ -5353,7 +7506,10 @@ mod tests {
             free_mb: 120_000,
         };
         State {
-            choices: Choices { exe, ..Choices::default() },
+            choices: Choices {
+                exe,
+                ..Choices::default()
+            },
             tab,
             settings_sub: sub,
             advanced_engine,
@@ -5399,20 +7555,36 @@ mod tests {
         ];
         for (tab, sub, adv) in views {
             let state = test_state(tab, sub, adv);
-            let visible: Vec<(usize, &Widget)> = WIDGETS.iter().enumerate().filter(|(_, w)| widget_visible(w, &state)).collect();
+            let visible: Vec<(usize, &Widget)> = WIDGETS
+                .iter()
+                .enumerate()
+                .filter(|(_, w)| widget_visible(w, &state))
+                .collect();
             for (pos, &(n, a)) in visible.iter().enumerate() {
                 let [x, y, w, h] = widget_rect(a, &state);
-                assert!(x >= 0 && y >= 0 && x + w <= WIDTH && y + h <= HEIGHT, "{tab:?}/{sub:?} {:?}", a.what);
+                assert!(
+                    x >= 0 && y >= 0 && x + w <= WIDTH && y + h <= HEIGHT,
+                    "{tab:?}/{sub:?} {:?}",
+                    a.what
+                );
                 for &(_, b) in &visible[pos + 1..] {
                     // `ToolsLogs` ("OPEN FOLDER") is intentionally nested inside the `Log` row.
-                    if matches!((a.what, b.what), (What::ToolsLogs, What::Log) | (What::Log, What::ToolsLogs)) {
+                    if matches!(
+                        (a.what, b.what),
+                        (What::ToolsLogs, What::Log) | (What::Log, What::ToolsLogs)
+                    ) {
                         continue;
                     }
                     let [bx, by, bw, bh] = widget_rect(b, &state);
                     let apart = x + w <= bx || bx + bw <= x || y + h <= by || by + bh <= y;
                     assert!(apart, "{tab:?}/{sub:?}: {:?} and {:?}", a.what, b.what);
                 }
-                assert_eq!(under(&state, x + w / 2, y + h / 2), Some(n), "{tab:?}/{sub:?} {:?}", a.what);
+                assert_eq!(
+                    under(&state, x + w / 2, y + h / 2),
+                    Some(n),
+                    "{tab:?}/{sub:?} {:?}",
+                    a.what
+                );
             }
         }
     }
@@ -5425,19 +7597,36 @@ mod tests {
             ("VICTORY_LOD_SCALE".into(), "0.75".into()),
         ];
         let row0_y = OV_TABLE_Y + OV_HEADER_H + OV_ROW_H / 2;
-        assert_eq!(override_hit_at(&st, OV_TABLE_X + 30, row0_y), Some(OverrideHit::Row(0)));
-        assert_eq!(override_hit_at(&st, OV_COL_VAL_X + 40, row0_y), Some(OverrideHit::Value(0)));
-        assert_eq!(override_hit_at(&st, OV_COL_DEL_X + 12, row0_y), Some(OverrideHit::Remove(0)));
+        assert_eq!(
+            override_hit_at(&st, OV_TABLE_X + 30, row0_y),
+            Some(OverrideHit::Row(0))
+        );
+        assert_eq!(
+            override_hit_at(&st, OV_COL_VAL_X + 40, row0_y),
+            Some(OverrideHit::Value(0))
+        );
+        assert_eq!(
+            override_hit_at(&st, OV_COL_DEL_X + 12, row0_y),
+            Some(OverrideHit::Remove(0))
+        );
         // Preset chips sit on the right side of the Description & Quick Values column.
         let hints = overrides::lookup("VICTORY_VIGNETTE").unwrap().hints;
         let prects = override_preset_rects(0, hints);
         assert_eq!(prects.len(), 2);
         assert_eq!(
-            override_hit_at(&st, prects[0][0] + prects[0][2] / 2, prects[0][1] + prects[0][3] / 2),
+            override_hit_at(
+                &st,
+                prects[0][0] + prects[0][2] / 2,
+                prects[0][1] + prects[0][3] / 2
+            ),
             Some(OverrideHit::Preset(0, 0))
         );
         assert_eq!(
-            override_hit_at(&st, prects[1][0] + prects[1][2] / 2, prects[1][1] + prects[1][3] / 2),
+            override_hit_at(
+                &st,
+                prects[1][0] + prects[1][2] / 2,
+                prects[1][1] + prects[1][3] / 2
+            ),
             Some(OverrideHit::Preset(0, 1))
         );
     }
@@ -5466,21 +7655,33 @@ mod tests {
         // Reset console back to Series X before testing 3440x1440 ultrawide
         // (the loop above ends on Series S, which caps output at 1920x1080).
         choose(What::Console, 0, &mut c);
-        let uw_idx = OUTPUT_RESOLUTIONS.iter().position(|(k, _)| *k == "3440x1440").unwrap();
+        let uw_idx = OUTPUT_RESOLUTIONS
+            .iter()
+            .position(|(k, _)| *k == "3440x1440")
+            .unwrap();
         choose(What::Resolution, uw_idx, &mut c);
         assert!(c.ultrawide);
         choose(What::Resolution, 0, &mut c);
         assert!(!c.ultrawide);
         c.output = "3000x2000".into();
-        assert_eq!(values(What::Resolution, &c).0.last().unwrap(), "3000x2000 (Custom)");
+        assert_eq!(
+            values(What::Resolution, &c).0.last().unwrap(),
+            "3000x2000 (Custom)"
+        );
         c.cap = "20.000".into();
         assert_eq!(values(What::Cap, &c).0.last().unwrap(), "50 fps");
         // AMD / non-NVIDIA hides NVIDIA DLSS and DLSS FG options; NVIDIA exposes both.
         let amd = Choices::default_for(Some(GpuVendor::Amd));
         assert_eq!(values(What::FsrVersion, &amd).0, vec!["FSR 4", "FSR 3.1"]);
-        assert_eq!(values(What::FramegenVersion, &amd).0, vec!["FSR 4", "FSR 3.1"]);
+        assert_eq!(
+            values(What::FramegenVersion, &amd).0,
+            vec!["FSR 4", "FSR 3.1"]
+        );
         let nv = Choices::default_for(Some(GpuVendor::Nvidia));
-        assert_eq!(values(What::FsrVersion, &nv).0, vec!["FSR 4", "FSR 3.1", "NVIDIA DLSS"]);
+        assert_eq!(
+            values(What::FsrVersion, &nv).0,
+            vec!["FSR 4", "FSR 3.1", "NVIDIA DLSS"]
+        );
         assert_eq!(
             values(What::FramegenVersion, &nv).0,
             vec![
@@ -5557,7 +7758,10 @@ mod tests {
         assert!(usable(What::HomePlay, &c, warm_only, false));
         assert!(usable(What::HomePlay, &c, warm, false));
         assert!(usable(What::DockPlay, &c, CacheHealth::Checking, true));
-        assert_eq!(warm_jobs_for(CacheHealth::Cold), vec![Job::Shaders, Job::WarmAll]);
+        assert_eq!(
+            warm_jobs_for(CacheHealth::Cold),
+            vec![Job::Shaders, Job::WarmAll]
+        );
         assert_eq!(warm_jobs_for(stale_both), vec![Job::Shaders, Job::WarmAll]);
         assert_eq!(warm_jobs_for(warm_only), vec![Job::WarmAll]);
         assert!(warm_jobs_for(warm).is_empty());
@@ -5566,7 +7770,10 @@ mod tests {
     #[test]
     fn embedded_assets_decode_and_tabs_render() {
         let mut token = 0;
-        let startup = GdiplusStartupInput { GdiplusVersion: 1, ..Default::default() };
+        let startup = GdiplusStartupInput {
+            GdiplusVersion: 1,
+            ..Default::default()
+        };
         // SAFETY: initialize GDI+ for headless bitmap verification.
         unsafe {
             assert_eq!(GdiplusStartup(&mut token, &startup, null_mut()), Ok);
@@ -5960,7 +8167,8 @@ mod tests {
                         title: "Warming the pipelines you have used".into(),
                         done: 1_280,
                         total: 2_000,
-                        detail: "1,280 / 2,000 \u{00b7} 420 cached, 860 compiled \u{00b7} 14s".into(),
+                        detail: "1,280 / 2,000 \u{00b7} 420 cached, 860 compiled \u{00b7} 14s"
+                            .into(),
                     }),
                     gpu: nv_gpu,
                     gpus: Vec::new(),
@@ -6041,8 +8249,14 @@ mod tests {
         let valid = "https://github.com/ReTerryDavis/ReVIctory/releases/tag/v0.5.1";
         assert_eq!(safe_release_url(valid), valid);
         assert_eq!(safe_release_url("cmd.exe"), RELEASES_FALLBACK);
-        assert_eq!(safe_release_url("file:///C:/Windows/System32/calc.exe"), RELEASES_FALLBACK);
-        assert_eq!(safe_release_url("https://evil.example/releases/tag/v1.0.0"), RELEASES_FALLBACK);
+        assert_eq!(
+            safe_release_url("file:///C:/Windows/System32/calc.exe"),
+            RELEASES_FALLBACK
+        );
+        assert_eq!(
+            safe_release_url("https://evil.example/releases/tag/v1.0.0"),
+            RELEASES_FALLBACK
+        );
         assert_eq!(
             safe_release_url("https://github.com/ReTerryDavis/ReVIctory/releases/tag/v1.0.0 foo"),
             RELEASES_FALLBACK
@@ -6052,7 +8266,10 @@ mod tests {
     #[test]
     fn json_string_field_extracts_tag_and_url() {
         let sample = r#"{"tag_name": "v0.6.0", "html_url":"https://github.com/ReTerryDavis/ReVIctory/releases/tag/v0.6.0"}"#;
-        assert_eq!(json_string_field(sample, "tag_name").as_deref(), Some("v0.6.0"));
+        assert_eq!(
+            json_string_field(sample, "tag_name").as_deref(),
+            Some("v0.6.0")
+        );
         assert_eq!(
             json_string_field(sample, "html_url").as_deref(),
             Some("https://github.com/ReTerryDavis/ReVIctory/releases/tag/v0.6.0")
@@ -6060,7 +8277,3 @@ mod tests {
         assert_eq!(json_string_field(sample, "missing"), None);
     }
 }
-
-
-
-

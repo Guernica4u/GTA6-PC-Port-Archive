@@ -13,14 +13,15 @@ use std::ptr::{null, null_mut};
 use windows_sys::Win32::Foundation::{CloseHandle, ERROR_CANCELLED, GetLastError, HWND};
 use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
 use windows_sys::Win32::System::Registry::{
-    HKEY, HKEY_LOCAL_MACHINE, KEY_READ, REG_EXPAND_SZ, REG_MULTI_SZ, REG_SZ, RegCloseKey, RegOpenKeyExW,
-    RegQueryValueExW,
+    HKEY, HKEY_LOCAL_MACHINE, KEY_READ, REG_EXPAND_SZ, REG_MULTI_SZ, REG_SZ, RegCloseKey,
+    RegOpenKeyExW, RegQueryValueExW,
 };
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows_sys::Win32::System::Threading::{GetExitCodeProcess, INFINITE, WaitForSingleObject};
 use windows_sys::Win32::UI::Shell::{SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    IDNO, IDYES, MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MB_YESNO, MB_YESNOCANCEL, MessageBoxW, SW_HIDE,
+    IDNO, IDYES, MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MB_YESNO, MB_YESNOCANCEL, MessageBoxW,
+    SW_HIDE,
 };
 
 use super::wide;
@@ -85,7 +86,11 @@ impl PagefileInfo {
     pub(super) fn configured_text(&self) -> String {
         if self.configured_initial_mb > 0 {
             if self.configured_max_mb > self.configured_initial_mb {
-                format!("{} \u{2013} {}", fmt_gb(self.configured_initial_mb), fmt_gb(self.configured_max_mb))
+                format!(
+                    "{} \u{2013} {}",
+                    fmt_gb(self.configured_initial_mb),
+                    fmt_gb(self.configured_max_mb)
+                )
             } else {
                 fmt_gb(self.configured_initial_mb)
             }
@@ -116,7 +121,11 @@ pub(super) fn fmt_gb(mb: u64) -> String {
 /// Computes a safe `(initial_mb, max_mb)` target given free space on the target
 /// drive and the current live pagefile size.
 fn recommended_target(free_mb: u64, live_mb: u64) -> Option<(u64, u64)> {
-    let needed_for = |max_mb: u64| max_mb.saturating_sub(live_mb).saturating_add(DISK_HEADROOM_MB);
+    let needed_for = |max_mb: u64| {
+        max_mb
+            .saturating_sub(live_mb)
+            .saturating_add(DISK_HEADROOM_MB)
+    };
     if free_mb >= needed_for(TARGET_MAX_MB) {
         Some((TARGET_INITIAL_MB, TARGET_MAX_MB))
     } else if free_mb >= needed_for(TARGET_INITIAL_MB) {
@@ -180,7 +189,10 @@ pub(super) fn probe() -> PagefileInfo {
 fn system_drive() -> String {
     let raw = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".to_owned());
     let trimmed = raw.trim().trim_end_matches('\\');
-    if trimmed.len() == 2 && trimmed.as_bytes()[0].is_ascii_alphabetic() && trimmed.as_bytes()[1] == b':' {
+    if trimmed.len() == 2
+        && trimmed.as_bytes()[0].is_ascii_alphabetic()
+        && trimmed.as_bytes()[1] == b':'
+    {
         trimmed.to_ascii_uppercase()
     } else {
         "C:".to_owned()
@@ -218,7 +230,12 @@ fn decode_paging_files_value(kind: u32, raw: &[u8]) -> Vec<String> {
     if raw.len() < 2 {
         return Vec::new();
     }
-    let units: Vec<u16> = raw.as_chunks::<2>().0.iter().map(|&c| u16::from_le_bytes(c)).collect();
+    let units: Vec<u16> = raw
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&c| u16::from_le_bytes(c))
+        .collect();
     match kind {
         REG_MULTI_SZ => units
             .split(|&c| c == 0)
@@ -249,13 +266,31 @@ fn read_paging_files_registry() -> Vec<String> {
     let mut kind = 0u32;
     let mut bytes = 0u32;
     // SAFETY: querying required byte length for `PagingFiles`.
-    let probe = unsafe { RegQueryValueExW(key, value.as_ptr(), null(), &mut kind, null_mut(), &mut bytes) };
+    let probe = unsafe {
+        RegQueryValueExW(
+            key,
+            value.as_ptr(),
+            null(),
+            &mut kind,
+            null_mut(),
+            &mut bytes,
+        )
+    };
     let mut out = Vec::new();
     if probe == 0 && matches!(kind, REG_MULTI_SZ | REG_SZ | REG_EXPAND_SZ) && bytes >= 2 {
         let mut buf = vec![0u8; bytes as usize];
         let mut actual = bytes;
         // SAFETY: `buf` is sized to hold `actual` bytes.
-        let read = unsafe { RegQueryValueExW(key, value.as_ptr(), null(), &mut kind, buf.as_mut_ptr(), &mut actual) };
+        let read = unsafe {
+            RegQueryValueExW(
+                key,
+                value.as_ptr(),
+                null(),
+                &mut kind,
+                buf.as_mut_ptr(),
+                &mut actual,
+            )
+        };
         if read == 0 {
             let len = (actual as usize).min(buf.len());
             out = decode_paging_files_value(kind, &buf[..len]);
@@ -312,14 +347,19 @@ fn apply_elevated(hwnd: HWND, drive: &str, init_mb: u64, max_mb: u64) -> ApplyOu
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
-    let script_path: PathBuf = std::env::temp_dir().join(format!("revictory-pagefile-{}-{stamp}.ps1", std::process::id()));
+    let script_path: PathBuf = std::env::temp_dir().join(format!(
+        "revictory-pagefile-{}-{stamp}.ps1",
+        std::process::id()
+    ));
     if let Err(e) = std::fs::write(&script_path, script) {
         return ApplyOutcome::Failed(format!("Could not write temporary setup script: {e}"));
     }
 
     let ps_exe = std::env::var("SystemRoot")
         .map(|r| format!(r"{r}\System32\WindowsPowerShell\v1.0\powershell.exe"))
-        .unwrap_or_else(|_| r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe".to_owned());
+        .unwrap_or_else(|_| {
+            r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe".to_owned()
+        });
     let params = format!(
         "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"{}\"",
         script_path.display()
@@ -347,7 +387,9 @@ fn apply_elevated(hwnd: HWND, drive: &str, init_mb: u64, max_mb: u64) -> ApplyOu
         if err == ERROR_CANCELLED {
             ApplyOutcome::Cancelled
         } else {
-            ApplyOutcome::Failed(format!("Windows could not start elevated setup (error {err})."))
+            ApplyOutcome::Failed(format!(
+                "Windows could not start elevated setup (error {err})."
+            ))
         }
     } else if sei.hProcess.is_null() {
         ApplyOutcome::Applied
@@ -402,7 +444,13 @@ pub(super) fn assist(hwnd: HWND, info: &PagefileInfo) -> Option<String> {
                 info.live_gb_text(),
                 info.configured_text(),
             );
-            if msg_box(hwnd, &msg, "ReVIctory — Pagefile Check", MB_YESNO | MB_ICONINFORMATION) == IDYES {
+            if msg_box(
+                hwnd,
+                &msg,
+                "ReVIctory — Pagefile Check",
+                MB_YESNO | MB_ICONINFORMATION,
+            ) == IDYES
+            {
                 open_windows_virtual_memory();
                 return Some("Opened Windows Virtual Memory settings.".to_owned());
             }
@@ -416,7 +464,13 @@ pub(super) fn assist(hwnd: HWND, info: &PagefileInfo) -> Option<String> {
                 info.configured_text(),
                 info.live_gb_text(),
             );
-            if msg_box(hwnd, &msg, "ReVIctory — Restart Required", MB_YESNO | MB_ICONINFORMATION) == IDYES {
+            if msg_box(
+                hwnd,
+                &msg,
+                "ReVIctory — Restart Required",
+                MB_YESNO | MB_ICONINFORMATION,
+            ) == IDYES
+            {
                 open_windows_virtual_memory();
                 return Some("Opened Windows Virtual Memory settings.".to_owned());
             }
@@ -425,7 +479,11 @@ pub(super) fn assist(hwnd: HWND, info: &PagefileInfo) -> Option<String> {
         PagefileHealth::Low => {
             if let Some((init_mb, max_mb)) = info.recommended_target() {
                 let target_desc = if max_mb > init_mb {
-                    format!("{} initial / {} max ({init_mb}–{max_mb} MB)", fmt_gb(init_mb), fmt_gb(max_mb))
+                    format!(
+                        "{} initial / {} max ({init_mb}–{max_mb} MB)",
+                        fmt_gb(init_mb),
+                        fmt_gb(max_mb)
+                    )
                 } else {
                     format!("{} fixed ({init_mb} MB)", fmt_gb(init_mb))
                 };
@@ -445,7 +503,12 @@ pub(super) fn assist(hwnd: HWND, info: &PagefileInfo) -> Option<String> {
                     fmt_gb(info.free_mb),
                     info.drive,
                 );
-                match msg_box(hwnd, &msg, "ReVIctory — Low Pagefile Warning", MB_YESNOCANCEL | MB_ICONWARNING) {
+                match msg_box(
+                    hwnd,
+                    &msg,
+                    "ReVIctory — Low Pagefile Warning",
+                    MB_YESNOCANCEL | MB_ICONWARNING,
+                ) {
                     IDYES => match apply_elevated(hwnd, &info.drive, init_mb, max_mb) {
                         ApplyOutcome::Applied => {
                             let done = format!(
@@ -453,24 +516,47 @@ pub(super) fn assist(hwnd: HWND, info: &PagefileInfo) -> Option<String> {
                                  Please restart Windows before playing so the new commit limit takes effect.",
                                 info.drive
                             );
-                            msg_box(hwnd, &done, "ReVIctory — Pagefile Configured", MB_OK | MB_ICONINFORMATION);
+                            msg_box(
+                                hwnd,
+                                &done,
+                                "ReVIctory — Pagefile Configured",
+                                MB_OK | MB_ICONINFORMATION,
+                            );
                             Some("Pagefile set to 32 GB+ — restart Windows to apply.".to_owned())
                         }
-                        ApplyOutcome::Cancelled => Some("Pagefile setup cancelled (Admin prompt declined).".to_owned()),
+                        ApplyOutcome::Cancelled => {
+                            Some("Pagefile setup cancelled (Admin prompt declined).".to_owned())
+                        }
                         ApplyOutcome::Failed(err) => {
                             let fail = format!(
                                 "{err}\r\n\r\nWould you like to open Windows Virtual Memory settings to set it manually?"
                             );
-                            if msg_box(hwnd, &fail, "ReVIctory — Pagefile Setup Failed", MB_YESNO | MB_ICONWARNING) == IDYES {
+                            if msg_box(
+                                hwnd,
+                                &fail,
+                                "ReVIctory — Pagefile Setup Failed",
+                                MB_YESNO | MB_ICONWARNING,
+                            ) == IDYES
+                            {
                                 open_windows_virtual_memory();
-                                msg_box(hwnd, MANUAL_STEPS, "ReVIctory — Manual Pagefile Steps", MB_OK | MB_ICONINFORMATION);
+                                msg_box(
+                                    hwnd,
+                                    MANUAL_STEPS,
+                                    "ReVIctory — Manual Pagefile Steps",
+                                    MB_OK | MB_ICONINFORMATION,
+                                );
                             }
                             Some("Automatic pagefile setup failed.".to_owned())
                         }
                     },
                     IDNO => {
                         open_windows_virtual_memory();
-                        msg_box(hwnd, MANUAL_STEPS, "ReVIctory — Manual Pagefile Steps", MB_OK | MB_ICONINFORMATION);
+                        msg_box(
+                            hwnd,
+                            MANUAL_STEPS,
+                            "ReVIctory — Manual Pagefile Steps",
+                            MB_OK | MB_ICONINFORMATION,
+                        );
                         Some("Opened Windows Virtual Memory settings.".to_owned())
                     }
                     _ => None,
@@ -484,9 +570,20 @@ pub(super) fn assist(hwnd: HWND, info: &PagefileInfo) -> Option<String> {
                     info.drive,
                     fmt_gb(info.free_mb),
                 );
-                if msg_box(hwnd, &msg, "ReVIctory — Low Pagefile & Disk Space", MB_YESNO | MB_ICONWARNING) == IDYES {
+                if msg_box(
+                    hwnd,
+                    &msg,
+                    "ReVIctory — Low Pagefile & Disk Space",
+                    MB_YESNO | MB_ICONWARNING,
+                ) == IDYES
+                {
                     open_windows_virtual_memory();
-                    msg_box(hwnd, MANUAL_STEPS, "ReVIctory — Manual Pagefile Steps", MB_OK | MB_ICONINFORMATION);
+                    msg_box(
+                        hwnd,
+                        MANUAL_STEPS,
+                        "ReVIctory — Manual Pagefile Steps",
+                        MB_OK | MB_ICONINFORMATION,
+                    );
                     return Some("Opened Windows Virtual Memory settings.".to_owned());
                 }
                 None
@@ -501,12 +598,27 @@ mod tests {
 
     #[test]
     fn parses_windows_paging_files_formats() {
-        assert_eq!(parse_paging_files(&[r"?:\pagefile.sys".into()]), (0, 0, true));
-        assert_eq!(parse_paging_files(&[r"C:\pagefile.sys 0 0".into()]), (0, 0, true));
-        assert_eq!(parse_paging_files(&[r"c:\pagefile.sys 32768 32768".into()]), (32_768, 32_768, false));
-        assert_eq!(parse_paging_files(&[r"C:\pagefile.sys 32768 49152".into()]), (32_768, 49_152, false));
         assert_eq!(
-            parse_paging_files(&[r"C:\pagefile.sys 16384 16384".into(), r"D:\pagefile.sys 32768 49152".into()]),
+            parse_paging_files(&[r"?:\pagefile.sys".into()]),
+            (0, 0, true)
+        );
+        assert_eq!(
+            parse_paging_files(&[r"C:\pagefile.sys 0 0".into()]),
+            (0, 0, true)
+        );
+        assert_eq!(
+            parse_paging_files(&[r"c:\pagefile.sys 32768 32768".into()]),
+            (32_768, 32_768, false)
+        );
+        assert_eq!(
+            parse_paging_files(&[r"C:\pagefile.sys 32768 49152".into()]),
+            (32_768, 49_152, false)
+        );
+        assert_eq!(
+            parse_paging_files(&[
+                r"C:\pagefile.sys 16384 16384".into(),
+                r"D:\pagefile.sys 32768 49152".into()
+            ]),
             (49_152, 65_536, false)
         );
         assert_eq!(parse_paging_files(&[]), (0, 0, false));
@@ -526,24 +638,41 @@ mod tests {
         assert_eq!(base.health(), PagefileHealth::Low);
         assert!(base.needs_attention());
 
-        let pending = PagefileInfo { configured_initial_mb: 32_768, configured_max_mb: 49_152, system_managed: false, ..base.clone() };
+        let pending = PagefileInfo {
+            configured_initial_mb: 32_768,
+            configured_max_mb: 49_152,
+            system_managed: false,
+            ..base.clone()
+        };
         assert_eq!(pending.health(), PagefileHealth::PendingReboot);
         assert!(pending.needs_attention());
 
-        let ok_exact = PagefileInfo { live_mb: 32_768, ..pending };
+        let ok_exact = PagefileInfo {
+            live_mb: 32_768,
+            ..pending
+        };
         assert_eq!(ok_exact.health(), PagefileHealth::Ok);
         assert!(!ok_exact.needs_attention());
 
-        let ok_decimal = PagefileInfo { live_mb: 32_000, ..base };
+        let ok_decimal = PagefileInfo {
+            live_mb: 32_000,
+            ..base
+        };
         assert_eq!(ok_decimal.health(), PagefileHealth::Ok);
     }
 
     #[test]
     fn recommends_target_respecting_free_disk_headroom() {
         // Plenty of free space -> 32–48 GB
-        assert_eq!(recommended_target(100_000, 8_192), Some((TARGET_INITIAL_MB, TARGET_MAX_MB)));
+        assert_eq!(
+            recommended_target(100_000, 8_192),
+            Some((TARGET_INITIAL_MB, TARGET_MAX_MB))
+        );
         // Enough for 32 GB fixed (+ 8 GB headroom), not 48 GB max
-        assert_eq!(recommended_target(36_000, 8_192), Some((TARGET_INITIAL_MB, TARGET_INITIAL_MB)));
+        assert_eq!(
+            recommended_target(36_000, 8_192),
+            Some((TARGET_INITIAL_MB, TARGET_INITIAL_MB))
+        );
         // Too tight for even 32 GB fixed (+ 8 GB headroom)
         assert_eq!(recommended_target(20_000, 8_192), None);
     }
@@ -572,10 +701,14 @@ mod tests {
     fn decodes_multi_sz_and_single_string_paging_files_values() {
         use windows_sys::Win32::System::Registry::REG_DWORD;
 
-        let multi = utf16_le_bytes("C:\\pagefile.sys 16384 16384\0D:\\pagefile.sys 32768 49152\0\0");
+        let multi =
+            utf16_le_bytes("C:\\pagefile.sys 16384 16384\0D:\\pagefile.sys 32768 49152\0\0");
         assert_eq!(
             decode_paging_files_value(REG_MULTI_SZ, &multi),
-            vec![r"C:\pagefile.sys 16384 16384", r"D:\pagefile.sys 32768 49152"]
+            vec![
+                r"C:\pagefile.sys 16384 16384",
+                r"D:\pagefile.sys 32768 49152"
+            ]
         );
 
         let sys_managed = utf16_le_bytes("?:\\pagefile.sys\0");
@@ -589,14 +722,23 @@ mod tests {
         assert_eq!(parse_paging_files(&decoded_no_nul), (32_768, 49_152, false));
 
         let trailing = utf16_le_bytes("C:\\pagefile.sys 32768 49152\0D:\\ignored.sys 1024 1024\0");
-        assert_eq!(decode_paging_files_value(REG_SZ, &trailing), vec![r"C:\pagefile.sys 32768 49152"]);
+        assert_eq!(
+            decode_paging_files_value(REG_SZ, &trailing),
+            vec![r"C:\pagefile.sys 32768 49152"]
+        );
 
         let expanded = utf16_le_bytes("C:\\pagefile.sys 0 0\0");
-        assert_eq!(decode_paging_files_value(REG_EXPAND_SZ, &expanded), vec![r"C:\pagefile.sys 0 0"]);
+        assert_eq!(
+            decode_paging_files_value(REG_EXPAND_SZ, &expanded),
+            vec![r"C:\pagefile.sys 0 0"]
+        );
 
         let mut odd = utf16_le_bytes("?:\\pagefile.sys\0");
         odd.push(0x41);
-        assert_eq!(decode_paging_files_value(REG_SZ, &odd), vec![r"?:\pagefile.sys"]);
+        assert_eq!(
+            decode_paging_files_value(REG_SZ, &odd),
+            vec![r"?:\pagefile.sys"]
+        );
         assert!(decode_paging_files_value(REG_SZ, &[0x41]).is_empty());
         assert!(decode_paging_files_value(REG_DWORD, &sys_managed).is_empty());
     }

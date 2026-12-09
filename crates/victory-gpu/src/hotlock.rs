@@ -149,6 +149,14 @@ fn env_value(name: &str) -> Option<EnvValue> {
     })
 }
 
+/// Whether the process's minimum working set is already at least what
+/// `VirtualLock` needs: a launcher (external caller) can raise it before the
+/// title starts, and then the title itself must not try to raise it again
+/// (its self-raise is refused with 1314 on this host).
+fn already_raised(current_min: u64, cap: u64) -> bool {
+    cap > 0 && current_min >= cap.saturating_add(QUOTA_SLACK)
+}
+
 /// Whether `name` is set and is not `0`: the meaning every `VICTORY_*` switch
 /// has (`crate::switch`).
 fn env_is_on(name: &str) -> bool {
@@ -289,25 +297,31 @@ fn enable_working_set_privilege() -> Option<u32> {
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
     let mut token = std::ptr::null_mut();
     // SAFETY: our own process; `token` is a valid out-handle on success.
-    if unsafe {
+    let opened = unsafe {
         OpenProcessToken(
             GetCurrentProcess(),
             TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
             &mut token,
         )
-    } == 0
-    {
-        return Some(last_error());
+    };
+    if opened == 0 {
+        let error = last_error();
+        tracing::info!(error, "hot-page locking: OpenProcessToken failed");
+        return Some(error);
     }
     let mut luid = LUID {
         LowPart: 0,
         HighPart: 0,
     };
     // SAFETY: a wide privilege name constant and an out LUID.
-    if unsafe { LookupPrivilegeValueW(std::ptr::null(), SE_INC_WORKING_SET_NAME, &mut luid) } == 0 {
+    let looked =
+        unsafe { LookupPrivilegeValueW(std::ptr::null(), SE_INC_WORKING_SET_NAME, &mut luid) };
+    if looked == 0 {
+        let error = last_error();
+        tracing::info!(error, "hot-page locking: LookupPrivilegeValueW failed");
         // SAFETY: the token opened above.
         unsafe { CloseHandle(token) };
-        return Some(last_error());
+        return Some(error);
     }
     let privileges = TOKEN_PRIVILEGES {
         PrivilegeCount: 1,
@@ -334,10 +348,12 @@ fn enable_working_set_privilege() -> Option<u32> {
     };
     // A partial success is reported through the last error: not all assigned.
     let error = last_error();
-    tracing::debug!(
+    tracing::info!(
         adjusted,
         error,
-        "hot-page locking: asked to enable SeIncreaseWorkingSetPrivilege"
+        luid_low = luid.LowPart,
+        luid_high = luid.HighPart,
+        "hot-page locking: AdjustTokenPrivileges result (diagnostic)"
     );
     // SAFETY: the token opened above.
     unsafe { CloseHandle(token) };
@@ -422,22 +438,386 @@ fn raise_flags_with(
     }
 }
 
+/// The helper-mode spec: `pid:min_mb:max_mb` (decimal MiB bounds the parent
+/// already clamped). Pure, so the parsing is tested without spawning anything.
+fn parse_helper_spec(text: &str) -> Option<(u32, u64, u64)> {
+    let mut parts = text.trim().split(':');
+    let pid: u32 = parts.next()?.trim().parse().ok()?;
+    let min_mb: u64 = parts.next()?.trim().parse().ok()?;
+    let max_mb: u64 = parts.next()?.trim().parse().ok()?;
+    if parts.next().is_some() || pid == 0 || min_mb == 0 || max_mb < min_mb {
+        return None;
+    }
+    if (max_mb << 20) > QUOTA_MOST {
+        return None;
+    }
+    Some((pid, min_mb, max_mb))
+}
+
+/// Helper mode for `victory.exe`: when `VICTORY_HOTLOCK_RAISE` is set, raise
+/// the parent process's working set from *this separate process*. The title
+/// process itself is refused with `ERROR_PRIVILEGE_NOT_HELD` (1314) even with
+/// the privilege enabled, while an external caller holding
+/// `PROCESS_SET_QUOTA` succeeds, so the raise moves to a helper. `Some(exit
+/// code)` means the helper mode ran and the process must exit.
+pub fn run_helper_from_env() -> Option<i32> {
+    let text = std::env::var("VICTORY_HOTLOCK_RAISE").ok()?;
+    let Some((pid, min_mb, max_mb)) = parse_helper_spec(&text) else {
+        eprintln!("hotlock helper: bad VICTORY_HOTLOCK_RAISE spec");
+        return Some(2);
+    };
+    match raise_for_process(pid, min_mb << 20, max_mb << 20) {
+        Ok(()) => Some(0),
+        Err(code) => {
+            eprintln!("hotlock helper: raising pid {pid} failed, error {code}");
+            Some(1)
+        }
+    }
+}
+
+/// Raises `pid`'s working set from this (external) process: what the title
+/// process cannot do for itself. Bounds are clamped to the documented contract
+/// (min <= max, max below available-pages-512); the plain API is the fallback.
+fn raise_for_process(pid: u32, min: u64, max: u64) -> Result<(), u32> {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_QUERY_INFORMATION, PROCESS_SET_QUOTA,
+    };
+    let _ = enable_working_set_privilege();
+    // SAFETY: a plain process open by PID; the handle is closed below.
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_SET_QUOTA, 0, pid) };
+    if handle.is_null() {
+        return Err(last_error());
+    }
+    let result = raise_on(handle, min, max);
+    // SAFETY: the handle opened above.
+    unsafe { CloseHandle(handle) };
+    result
+}
+
+/// The documented bounds the API accepts, applied to a target handle.
+fn raise_on(handle: windows_sys::Win32::Foundation::HANDLE, min: u64, max: u64) -> Result<(), u32> {
+    use windows_sys::Win32::System::Memory::SetProcessWorkingSetSizeEx;
+    use windows_sys::Win32::System::Threading::SetProcessWorkingSetSize;
+    let (avail_phys, avail_pagefile) = free_memory();
+    let page = page_size() as u64;
+    if page == 0 || avail_phys < FREE_FLOOR || avail_pagefile < FREE_FLOOR {
+        return Err(0);
+    }
+    let pages = avail_phys / page;
+    if pages <= 513 {
+        return Err(0);
+    }
+    let system_max = pages.saturating_sub(513).saturating_mul(page);
+    let min = min.min(system_max);
+    let max = max.max(min).min(system_max).max(min);
+    if min == 0 {
+        return Err(0);
+    }
+    // Keep the minimum enforced (that is what VirtualLock counts against); a
+    // refused flags word falls back to soft limits, then to the plain API.
+    let mut last = 0;
+    for flags in [1u32, 0] {
+        // SAFETY: an opened process handle and documented sizes.
+        let raised =
+            unsafe { SetProcessWorkingSetSizeEx(handle, min as usize, max as usize, flags) };
+        if raised != 0 {
+            last = 0;
+            break;
+        }
+        last = last_error();
+    }
+    if last != 0 {
+        // SAFETY: an opened process handle and documented sizes.
+        let plain = unsafe { SetProcessWorkingSetSize(handle, min as usize, max as usize) };
+        if plain == 0 {
+            return Err(last_error());
+        }
+    }
+    // Verify through the same handle: the raise must be readable back.
+    let (read_min, _read_max, _flags) = quota_of(handle);
+    if read_min >= min { Ok(()) } else { Err(1314) }
+}
+
+/// The working-set bounds of an arbitrary process handle (0s when the query
+/// fails).
+fn quota_of(handle: windows_sys::Win32::Foundation::HANDLE) -> (u64, u64, u32) {
+    use windows_sys::Win32::System::Memory::GetProcessWorkingSetSizeEx;
+    let (mut min, mut max, mut flags) = (0usize, 0usize, 0u32);
+    // SAFETY: an opened process handle and out pointers of the right types.
+    let ok = unsafe { GetProcessWorkingSetSizeEx(handle, &mut min, &mut max, &mut flags) };
+    if ok == 0 {
+        (0, 0, 0)
+    } else {
+        (min as u64, max as u64, flags)
+    }
+}
+
+/// Raises `pid`'s working-set quota for the launcher, from the launcher's own
+/// process (an external caller): the child cannot raise itself on this host
+/// (`ERROR_PRIVILEGE_NOT_HELD` 1314 even with the privilege enabled), while an
+/// external caller holding `PROCESS_SET_QUOTA` succeeds.
+pub fn raise_launched(pid: u32) -> bool {
+    let plan = *plan();
+    if plan.max_bytes == 0 || pid == 0 {
+        return false;
+    }
+    let (avail_phys, avail_pagefile) = free_memory();
+    let page = page_size() as u64;
+    if page == 0
+        || avail_phys < plan.max_bytes.saturating_add(FREE_FLOOR)
+        || avail_pagefile < FREE_FLOOR
+    {
+        return false;
+    }
+    let pages = avail_phys / page;
+    if pages <= 513 {
+        return false;
+    }
+    let system_max = pages.saturating_sub(513).saturating_mul(page);
+    let want = plan
+        .max_bytes
+        .saturating_add(QUOTA_SLACK)
+        .min(QUOTA_MOST)
+        .min(system_max);
+    if want == 0 {
+        return false;
+    }
+    let raised = raise_for_process(pid, want, want).is_ok();
+    tracing::info!(
+        pid,
+        want_mb = want >> 20,
+        raised,
+        "hot-page locking: launcher pre-raise"
+    );
+    raised
+}
+
+/// Spawns `current_exe` in helper mode to raise this process's quota; true
+/// when the helper exited successfully.
+fn spawn_helper(min: u64, max: u64) -> bool {
+    use std::process::{Command, Stdio};
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    let spec = format!("{}:{}:{}", std::process::id(), min >> 20, max >> 20);
+    let mut command = Command::new(exe);
+    command
+        .env("VICTORY_HOTLOCK_RAISE", spec)
+        .env_remove("VICTORY_LOCK_HOT")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    let Ok(mut child) = command.spawn() else {
+        tracing::info!("hot-page locking: could not spawn the quota-raise helper");
+        return false;
+    };
+    let start = std::time::Instant::now();
+    while start.elapsed() < std::time::Duration::from_secs(3) {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let mut text = String::new();
+                if let Some(mut pipe) = child.stderr.take() {
+                    use std::io::Read;
+                    let _ = pipe.read_to_string(&mut text);
+                }
+                tracing::info!(
+                    success = status.success(),
+                    code = status.code(),
+                    helper_output = %text.trim(),
+                    "hot-page locking: quota-raise helper finished"
+                );
+                return status.success();
+            }
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(10)),
+            Err(_) => return false,
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    tracing::info!("hot-page locking: quota-raise helper timed out");
+    false
+}
+
+/// Whether `SeIncreaseWorkingSetPrivilege` is enabled on this process's token
+/// now: the enable call can report success while the bit is not effective.
+fn working_set_privilege_enabled() -> bool {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::Security::{
+        GetTokenInformation, LookupPrivilegeValueW, SE_INC_WORKING_SET_NAME, TOKEN_QUERY,
+        TokenPrivileges,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    let mut token = std::ptr::null_mut();
+    // SAFETY: our own process; `token` is a valid out-handle on success.
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+        return false;
+    }
+    let mut wanted = 0u64;
+    // SAFETY: a wide privilege name and an out LUID.
+    let looked = unsafe {
+        LookupPrivilegeValueW(
+            std::ptr::null(),
+            SE_INC_WORKING_SET_NAME,
+            (&raw mut wanted).cast(),
+        )
+    };
+    if looked == 0 {
+        // SAFETY: the token opened above.
+        unsafe { CloseHandle(token) };
+        return false;
+    }
+    let mut buffer = [0u8; 4096];
+    let mut needed = 0u32;
+    // SAFETY: a sized buffer for TokenPrivileges.
+    let ok = unsafe {
+        GetTokenInformation(
+            token,
+            TokenPrivileges,
+            buffer.as_mut_ptr().cast(),
+            buffer.len() as u32,
+            &mut needed,
+        )
+    };
+    // SAFETY: the token opened above.
+    unsafe { CloseHandle(token) };
+    if ok == 0 || needed as usize > buffer.len() {
+        return false;
+    }
+    let count = u32::from_ne_bytes(buffer[0..4].try_into().unwrap_or([0; 4])) as usize;
+    let wanted_low = wanted as u32;
+    let wanted_high = (wanted >> 32) as i32;
+    for index in 0..count.min(64) {
+        let at = 4 + index * 12;
+        let Some(entry) = buffer.get(at..at + 12) else {
+            break;
+        };
+        let low = u32::from_ne_bytes(entry[0..4].try_into().unwrap_or([0; 4]));
+        let high = i32::from_ne_bytes(entry[4..8].try_into().unwrap_or([0; 4]));
+        let attributes = u32::from_ne_bytes(entry[8..12].try_into().unwrap_or([0; 4]));
+        if low == wanted_low && high == wanted_high {
+            return attributes & 2 != 0;
+        }
+    }
+    false
+}
+
+/// Whether the process runs inside a job and, if so, its working-set limits
+/// (`(limit_flags, min_bytes, max_bytes)`): a job with
+/// `JOB_OBJECT_LIMIT_WORKINGSET` documents that its processes can empty their
+/// working sets but not change their min/max, which is a candidate explanation
+/// for the self-raise refusal.
+fn job_working_set() -> Option<(u32, u64, u64)> {
+    use windows_sys::Win32::System::JobObjects::{
+        IsProcessInJob, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+        QueryInformationJobObject,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut in_job = 0i32;
+    // SAFETY: the pseudo-handle of this process and an out BOOL.
+    let asked = unsafe { IsProcessInJob(GetCurrentProcess(), std::ptr::null_mut(), &mut in_job) };
+    if asked == 0 || in_job == 0 {
+        return None;
+    }
+    let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: a null job handle asks about this process's job; a sized structure.
+    let ok = unsafe {
+        QueryInformationJobObject(
+            std::ptr::null_mut(),
+            JobObjectExtendedLimitInformation,
+            (&raw mut info).cast(),
+            std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 {
+        return Some((0, 0, 0));
+    }
+    Some((
+        info.BasicLimitInformation.LimitFlags,
+        info.BasicLimitInformation.MinimumWorkingSetSize as u64,
+        info.BasicLimitInformation.MaximumWorkingSetSize as u64,
+    ))
+}
+
+/// One line with the facts that decide why a self-raise is refused: whether the
+/// privilege bit is effective, whether a job limits the working set, and
+/// whether an explicit self-handle (instead of the pseudo-handle) is accepted.
+fn log_self_raise_diagnostics(min: u64, max: u64) {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Memory::SetProcessWorkingSetSizeEx;
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcessId, OpenProcess, PROCESS_QUERY_INFORMATION, PROCESS_SET_QUOTA,
+    };
+    let privileged = working_set_privilege_enabled();
+    let job = job_working_set();
+    // SAFETY: a plain self open by PID; the handle is closed below.
+    let handle = unsafe {
+        OpenProcess(
+            PROCESS_QUERY_INFORMATION | PROCESS_SET_QUOTA,
+            0,
+            GetCurrentProcessId(),
+        )
+    };
+    let mut explicit = Err(0u32);
+    if !handle.is_null() {
+        // SAFETY: our own process through an explicit handle and documented sizes.
+        let raised = unsafe { SetProcessWorkingSetSizeEx(handle, min as usize, max as usize, 0) };
+        explicit = if raised != 0 {
+            Ok(())
+        } else {
+            Err(last_error())
+        };
+        // SAFETY: the handle opened above.
+        unsafe { CloseHandle(handle) };
+    } else {
+        explicit = Err(last_error());
+    }
+    tracing::info!(
+        privilege_enabled = privileged,
+        job = ?job,
+        explicit_self_handle = ?explicit,
+        min_mb = min >> 20,
+        max_mb = max >> 20,
+        "hot-page locking: self-raise diagnostics"
+    );
+}
+
 /// Raises the working-set minimum (and maximum, when it is below it) past
 /// `cap`: what `VirtualLock` counts its locked pages against.
 fn raise_quota(cap: u64) -> Result<Quota, QuotaError> {
     use windows_sys::Win32::System::Memory::SetProcessWorkingSetSizeEx;
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
+    // A title-side thread can carry an impersonation token; the working-set
+    // privilege is checked against the effective token, so return to the
+    // process token first (a no-op when nothing is impersonated).
+    // SAFETY: no arguments, returns to the process token of this thread.
+    unsafe { windows_sys::Win32::Security::RevertToSelf() };
     // Documented requirement when a bound rises above its current value; not
     // fatal when refused (a small raise can still be inside the quota).
-    let privilege_error = enable_working_set_privilege();
-    let privileged = privilege_error.is_none();
-    if let Some(error) = privilege_error {
+    if let Some(error) = enable_working_set_privilege() {
         tracing::info!(
             error,
             "hot-page locking: enabling SeIncreaseWorkingSetPrivilege failed"
         );
     }
     let (current_min, current_max, flags) = current_quota();
+    if already_raised(current_min, cap) {
+        // The launcher (an external caller) already raised this process's
+        // quota: the title's own raise is refused on this host, so go straight
+        // to the locks the caller made possible.
+        tracing::info!(
+            current_min_mb = current_min >> 20,
+            cap_mb = cap >> 20,
+            "hot-page locking: quota already raised for us, locking without a self-raise"
+        );
+        return Ok(Quota {
+            min: current_min,
+            max: current_max,
+            flags,
+            refused: None,
+        });
+    }
     let (avail_phys, avail_pagefile) = free_memory();
     let page = page_size() as u64;
     let Some((min, max)) = quota_target(
@@ -450,7 +830,8 @@ fn raise_quota(cap: u64) -> Result<Quota, QuotaError> {
     ) else {
         return Err(QuotaError::Tight);
     };
-    raise_flags_with(
+    log_self_raise_diagnostics(min, max);
+    let raised = raise_flags_with(
         |min, max, flags| {
             // SAFETY: our own process, sizes in bytes, `flags` a working-set
             // flags word.
@@ -479,8 +860,47 @@ fn raise_quota(cap: u64) -> Result<Quota, QuotaError> {
         min,
         max,
         flags,
-    )
-    .map_err(QuotaError::Api)
+    );
+    match raised {
+        Ok(quota) => Ok(quota),
+        Err(code) => {
+            // The self-raise is refused on this host even with the privilege
+            // enabled (1314), while an external process holding
+            // PROCESS_SET_QUOTA can raise it. The launcher raises it right
+            // after spawning us (and the bench watcher does the same), so wait
+            // briefly for that external raise before trying a helper.
+            for _ in 0..60 {
+                let (read_min, read_max, read_flags) = current_quota();
+                if already_raised(read_min, cap) {
+                    tracing::info!(
+                        read_min_mb = read_min >> 20,
+                        "hot-page locking: external caller raised the quota, locking without a self-raise"
+                    );
+                    return Ok(Quota {
+                        min: read_min,
+                        max: read_max,
+                        flags: read_flags,
+                        refused: Some(code),
+                    });
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            // Spawn the same binary in helper mode, then verify our own quota
+            // before locking anything.
+            if spawn_helper(min, max) {
+                let (read_min, read_max, _) = current_quota();
+                if read_min >= min {
+                    return Ok(Quota {
+                        min: read_min,
+                        max: read_max,
+                        flags: 0,
+                        refused: Some(code),
+                    });
+                }
+            }
+            Err(QuotaError::Api(code))
+        }
+    }
 }
 
 /// What happened to one block: the answer of [`decide`].
@@ -995,6 +1415,51 @@ mod tests {
         .expect("the plain function is the documented fallback");
         assert_eq!((raised.min, raised.max), (528 * MIB, 528 * MIB));
         assert_eq!((raised.flags, raised.refused), (0, Some(0xa)));
+    }
+
+    /// The enable call must really turn the token bit on: an earlier game run
+    /// reported `AdjustTokenPrivileges` success while the re-read said the bit
+    /// was off, so this pins the two calls down in a plain process.
+    #[test]
+    fn the_enable_call_really_turns_the_token_bit_on() {
+        let error = enable_working_set_privilege();
+        assert!(error.is_none(), "enable failed: {error:?}");
+        assert!(
+            working_set_privilege_enabled(),
+            "the token bit must be on after a successful enable"
+        );
+    }
+
+    /// A launcher-raised quota is detected as already raised; a default one is
+    /// not. This is the branch that avoids the refused self-raise.
+    #[test]
+    fn an_already_raised_quota_is_detected() {
+        assert!(!already_raised(0, 512 * MIB));
+        assert!(!already_raised(512 * MIB, 512 * MIB));
+        assert!(already_raised(512 * MIB + QUOTA_SLACK, 512 * MIB));
+        assert!(already_raised(1 << 30, 512 * MIB));
+        assert!(!already_raised(1 << 30, 0));
+    }
+
+    /// The helper's spec parsing is bounded and refuses junk.
+    #[test]
+    fn helper_specs_parse_and_refuse_junk() {
+        assert_eq!(parse_helper_spec("1234:528:528"), Some((1234, 528, 528)));
+        assert_eq!(
+            parse_helper_spec(" 1234 : 528 : 529 "),
+            Some((1234, 528, 529))
+        );
+        assert_eq!(parse_helper_spec("0:528:528"), None);
+        assert_eq!(parse_helper_spec("1234:0:528"), None);
+        assert_eq!(parse_helper_spec("1234:529:528"), None);
+        assert_eq!(parse_helper_spec("1234:528"), None);
+        assert_eq!(parse_helper_spec("1234:528:528:1"), None);
+        assert_eq!(parse_helper_spec("x:528:528"), None);
+        assert_eq!(
+            parse_helper_spec("1234:4096:4097"),
+            Some((1234, 4096, 4097))
+        );
+        assert_eq!(parse_helper_spec("1234:8193:8194"), None);
     }
 
     /// Regression for the flags word a live run reported: `0xA` (both limits
