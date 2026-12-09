@@ -797,6 +797,12 @@ impl Host {
         aside::shown();
         // SAFETY: a live resource.
         let desc = unsafe { texture.GetDesc() };
+        // The TAA reprojection resolve (`VICTORY_TAA_REPROJECT`, off by
+        // default): the title's TAA is bypassed while an upscaler answers, and
+        // this pass would put temporal AA back. It needs the scene's depth
+        // buffer, which this path is not handed (see `crate::taa_reproject`),
+        // so asked for it says once why the picture is left as it is.
+        crate::taa_reproject::present_gate([desc.Width as u32, desc.Height]);
         let planes = overlay.and_then(|(over, over_state)| {
             // SAFETY: a live overlay resource.
             let over_desc = unsafe { over.GetDesc() };

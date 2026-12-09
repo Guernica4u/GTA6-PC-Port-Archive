@@ -135,6 +135,10 @@ mod soft;
 mod tiles;
 pub mod signature;
 mod switch;
+/// The temporal reprojection resolve that would stand in for the title's
+/// bypassed console TAA (`VICTORY_TAA_REPROJECT`, off by default; the pass is
+/// built and compiled here, not dispatched by this slice).
+pub mod taa_reproject;
 #[cfg(windows)]
 mod tablewrite;
 #[cfg(all(windows, feature = "diagnostics"))]
