@@ -138,11 +138,17 @@ impl Preset {
                 // aligned. Keep 50% ScreenProbe screen-space traces (+0x04=2
                 // layers/tile, +0x08=0.5 rays, +0x40=10 budget) so screen-space
                 // GI bounce in dark interiors with small ceiling lamps stays clean
-                // without single-ray fireflies, while disabling RT shadow subpasses
-                // (+0xbf/+0xc0 = 0), zeroing far BVH trace distances, and shrinking
-                // the GI cache tier (5 -> 3).
+                // without single-ray fireflies, while disabling auxiliary
+                // TemporalResolve format-0x31 history (+0x10 = 0, stock P0 value),
+                // ReflectiveCaustics (+0x11 = 0, switches TemporalResolve from
+                // _ReflectiveCaustics to plain TemporalResolve and FinalGather
+                // 0_1_1_0 -> 0_1_0_0 while leaving ambient/mod.rs LIGHT+ROUGH_SPEC
+                // untouched), RT shadow subpasses (+0xbf/+0xc0 = 0), zeroing far
+                // BVH trace distances, and shrinking the GI cache tier (5 -> 3).
                 put_u32(&mut out, 0x04, 2);
                 put_f32(&mut out, 0x08, 0.5);
+                out[0x10] = 0;
+                out[0x11] = 0;
                 put_u32(&mut out, 0x40, 10);
                 out[0xbf] = 0;
                 out[0xc0] = 0;
@@ -261,6 +267,8 @@ mod tests {
         assert_eq!(parse(Some("performance")), Some(Preset::Performance));
         assert_eq!(parse(Some("perf")), Some(Preset::Performance));
         assert_eq!(parse(Some("2")), Some(Preset::Performance));
+        assert_eq!(parse(Some("nort")), Some(Preset::NoRt));
+        assert_eq!(parse(Some("3")), Some(Preset::NoRt));
     }
 
     #[test]
@@ -309,6 +317,8 @@ mod tests {
         let nort = Preset::NoRt.bytes();
         assert_eq!(u32_at(&nort, 0x04), 2);
         assert_eq!(f32_at(&nort, 0x08), 0.5);
+        assert_eq!(nort[0x10], 0);
+        assert_eq!(nort[0x11], 0);
         assert_eq!(u32_at(&nort, 0x20), 1);
         assert_eq!(u32_at(&nort, 0x24), 1);
         assert_eq!(u32_at(&nort, 0x28), 1);
