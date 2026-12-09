@@ -477,6 +477,144 @@ static FUNCTIONS: Table<160> = {
     Table(f)
 };
 
+// ---------------------------------------------------------------------------
+// Host: GPU upload heaps on Windows versions that do not offer them.
+
+/// The experimental feature that lets the Agility SDK offer
+/// `D3D12_HEAP_TYPE_GPU_UPLOAD` on a Windows version that does not support it
+/// (`{45dc51f3-767f-4588-b206-0baa2b16fbae}` in `d3d12.h`; no configuration
+/// struct). The windows crate has `D3D12ExperimentalShaderModels` but not
+/// this one.
+#[cfg(windows)]
+const GPU_UPLOAD_HEAPS_ON_UNSUPPORTED_OS: windows::core::GUID =
+    windows::core::GUID::from_u128(0x45dc51f3_767f_4588_b206_0baa2b16fbae);
+
+/// The build from which Windows offers GPU upload heaps itself (Windows 11
+/// 24H2); before it, the heaps come through the fallback in the Agility SDK's
+/// `D3D12Core.dll` ([`enable_upload_heaps_before_first_device`]).
+#[cfg(windows)]
+const SHARE_FROM_BUILD: u32 = 26100;
+
+/// Whether [`enable_upload_heaps_before_first_device`] asks: a Windows older
+/// than build 26100 (24H2), not Wine (whose D3D12 is another implementation),
+/// and not switched off with `VICTORY_EXPERIMENTAL_UPLOAD_HEAPS=0` (or
+/// `off`).
+#[cfg(windows)]
+fn asks_for_upload_heaps(wine: bool, build: Option<u32>, switch: Option<&str>) -> bool {
+    let off = switch.is_some_and(|value| {
+        matches!(value.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+    });
+    !wine && !off && build.is_some_and(|build| build < SHARE_FROM_BUILD)
+}
+
+/// Asks Direct3D 12 for GPU upload heaps on a Windows version that does not
+/// offer them (Darner forge #859), before the first device of the process.
+///
+/// Mapped card memory (`D3D12_HEAP_TYPE_GPU_UPLOAD`, ReBAR mapped windows and
+/// submission uploads through card memory) needs an OS and a driver that
+/// offer it. Windows 11 24H2 (build 26100) and later do it themselves. Before
+/// 24H2 the runtime's own fallback differs by Agility SDK: 1.614.1 offers the
+/// heaps whenever Windows developer mode is on; 1.615 and later only once the
+/// program has enabled this experimental feature, which the runtime refuses
+/// (`E_NOINTERFACE`) with developer mode off. Without the call a 1.615+
+/// `D3D12\D3D12Core.dll` (we ship 1.621) reports
+/// `GPUUploadHeapSupported = false` on Windows 10 even with developer mode and
+/// Resizable BAR on: no mapped card memory. The call must come before the
+/// first device; one made earlier makes the runtime remove it.
+///
+/// Best effort: a refusal is logged (developer mode off, or a runtime older
+/// than 1.615) and the run goes on as before. `VICTORY_EXPERIMENTAL_UPLOAD_HEAPS=0`
+/// (or `off`) never asks.
+#[cfg(windows)]
+pub fn enable_upload_heaps_before_first_device() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let switch = std::env::var("VICTORY_EXPERIMENTAL_UPLOAD_HEAPS").ok();
+        let wine = on_wine();
+        let build = windows_build();
+        if !asks_for_upload_heaps(wine, build, switch.as_deref()) {
+            tracing::debug!(
+                wine,
+                build = build.unwrap_or(0),
+                "GPU upload heaps: not asking for the experimental feature on this system \
+                 (VICTORY_EXPERIMENTAL_UPLOAD_HEAPS)"
+            );
+            return;
+        }
+        let ids = [GPU_UPLOAD_HEAPS_ON_UNSUPPORTED_OS];
+        // SAFETY: one feature id, and no configuration structs: this feature
+        // takes none.
+        match unsafe {
+            windows::Win32::Graphics::Direct3D12::D3D12EnableExperimentalFeatures(1, ids.as_ptr(), None, None)
+        } {
+            Ok(()) => tracing::info!(
+                build = build.unwrap_or(0),
+                "GPU upload heaps: the experimental feature for Windows versions that do not offer them is on \
+                 (D3D12GPUUploadHeapsOnUnsupportedOS): mapped card memory is available if the driver offers the \
+                 heaps and Resizable BAR is on"
+            ),
+            Err(e) => tracing::warn!(
+                build = build.unwrap_or(0),
+                code = format_args!("{:#010x}", e.code().0),
+                "GPU upload heaps: the D3D12 runtime refused the experimental feature (Windows developer mode is \
+                 off, or the runtime is older than Agility SDK 1.615): mapped card memory stays off"
+            ),
+        }
+    });
+}
+
+/// Whether we run under Wine (its ntdll exports `wine_get_version`).
+#[cfg(windows)]
+fn on_wine() -> bool {
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+    static WINE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *WINE.get_or_init(|| {
+        // SAFETY: plain lookups in ntdll, always loaded.
+        unsafe {
+            let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
+            !ntdll.is_null() && GetProcAddress(ntdll, c"wine_get_version".as_ptr().cast()).is_some()
+        }
+    })
+}
+
+/// `RTL_OSVERSIONINFOW`, as `ntdll!RtlGetVersion` writes it.
+#[cfg(windows)]
+#[repr(C)]
+struct OsVersionInfoW {
+    size: u32,
+    major: u32,
+    minor: u32,
+    build: u32,
+    platform: u32,
+    csd: [u16; 128],
+}
+
+#[cfg(windows)]
+#[link(name = "ntdll")]
+unsafe extern "system" {
+    fn RtlGetVersion(info: *mut OsVersionInfoW) -> i32;
+}
+
+/// The real Windows build number (10.0.**26100**): `RtlGetVersion`, not
+/// `GetVersionEx`, which lies without a compatibility manifest.
+#[cfg(windows)]
+fn windows_build() -> Option<u32> {
+    static BUILD: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *BUILD.get_or_init(|| {
+        let mut info = OsVersionInfoW {
+            size: size_of::<OsVersionInfoW>() as u32,
+            major: 0,
+            minor: 0,
+            build: 0,
+            platform: 0,
+            csd: [0; 128],
+        };
+        // SAFETY: a version structure of the size given.
+        let status = unsafe { RtlGetVersion(&mut info) };
+        (status >= 0).then_some(info.build)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -601,5 +739,36 @@ mod tests {
         assert_eq!(query(&levels, 0x18), (S_OK, 0xc100));
         assert_eq!(query(&levels, 0x10).0, E_INVALIDARG);
         assert_eq!(query(&levels[4..], 0x18).0, UNSUPPORTED);
+    }
+
+    /// The upload-heaps ask's gate: a Windows older than 11 24H2 (build
+    /// 26100), not under Wine, and not switched off.
+    #[cfg(windows)]
+    #[test]
+    fn upload_heaps_are_asked_for_only_before_24h2_and_not_under_wine() {
+        // Windows 10 22H2 and Windows 11 23H2: the runtime's fallback needs
+        // the experimental feature.
+        assert!(asks_for_upload_heaps(false, Some(19045), None));
+        assert!(asks_for_upload_heaps(false, Some(22631), None));
+        // 24H2 and later offer the heaps through the system's runtime.
+        assert!(!asks_for_upload_heaps(false, Some(26100), None));
+        assert!(!asks_for_upload_heaps(false, Some(26200), None));
+        // Wine's D3D12 is its own implementation: the call is skipped.
+        assert!(!asks_for_upload_heaps(true, Some(19045), None));
+        // A build that cannot be read is not asked about.
+        assert!(!asks_for_upload_heaps(false, None, None));
+    }
+
+    /// `VICTORY_EXPERIMENTAL_UPLOAD_HEAPS=0` (or `off`) never asks; an unset
+    /// switch, `1` or any other value does.
+    #[cfg(windows)]
+    #[test]
+    fn the_upload_heaps_switch_can_turn_the_ask_off() {
+        for off in ["0", "off", " OFF ", "false", "no"] {
+            assert!(!asks_for_upload_heaps(false, Some(19045), Some(off)), "{off:?}");
+        }
+        for on in ["", "1", "on", "yes"] {
+            assert!(asks_for_upload_heaps(false, Some(19045), Some(on)), "{on:?}");
+        }
     }
 }

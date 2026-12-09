@@ -388,6 +388,20 @@ pub fn run(
         // before the title runs: the emulated gamepad and the key-cap prompts
         // both show and use these.
         victory_core::bindings::install(victory_core::bindings::load());
+        // The prompt style the menu pinned last (the F1 menu's Button prompts
+        // picker, gamingwithhomie/larp#3548). `VICTORY_PROMPTS` still decides
+        // which movie is built; only the Auto movie packs all three styles the
+        // picker can pin.
+        victory_core::pad::init_prompt_style(
+            std::env::var("VICTORY_PROMPT_STYLE")
+                .ok()
+                .and_then(|style| victory_core::pad::PromptStyle::parse(&style))
+                .or_else(|| {
+                    victory_gpu::overlay::saved_setting("prompt_style")
+                        .and_then(|style| victory_core::pad::PromptStyle::parse(&style))
+                })
+                .unwrap_or_default(),
+        );
         let style = match std::env::var("VICTORY_PROMPTS") {
             Ok(style) if style.eq_ignore_ascii_case("auto") => Some(Style::Auto),
             Ok(style) if style.eq_ignore_ascii_case("playstation") => Some(Style::PlayStation),
@@ -450,6 +464,12 @@ pub fn run(
             victory_loader::watchdog::apply_asked(image.base(), size, &hash);
             // Series X with Series S's streaming heap (`VICTORY_TILE_HEAP_MB`).
             victory_loader::memory_budget::apply_asked(image.base(), size);
+            // Expand RtBvhHeap + backing Heap 2 WC slab when HWRT is requested
+            // (`VICTORY_HWRT_BVH_HEAP_MB`, opt-in; auto-1000 MiB when
+            // `VICTORY_HWRT_NO_COMPACT=1`).
+            if victory_gpu::hwrt::requested() {
+                victory_loader::rt_bvh_heap::apply_asked(image.base(), size);
+            }
             // The title's 16-bit range allocator: hold its lock across the
             // slot check and refuse the -1 sentinel (`VICTORY_RANGE_ALLOCATOR_FIX`).
             victory_loader::range_allocator::apply_asked(image.base(), size, &hash);
@@ -518,6 +538,9 @@ pub fn run(
         let size = image.info().size_of_image as usize;
         // SAFETY: the image stays mapped and no title thread has started yet.
         unsafe { crate::uma_hooks::install(image.base(), size) };
+        // AMD Anti-Lag 2's game-tick hook (inert until the option is on).
+        // SAFETY: as above.
+        unsafe { crate::antilag_hook::install(image.base(), size) };
     }
     // Renderer port #2 (VICTORY_PORT_DESCRIPTORS=1): the title's stores of
     // descriptor records tell the layer their slots. When surgical recomp
@@ -555,23 +578,36 @@ pub fn run(
     // The frame rate (VICTORY_FRAME_INTERVAL_MS, off without it): our frame
     // clock ticks at that interval (victory-gpu), and the title is given
     // the matching rate in place of its setting's 30 (VICTORY_TITLE_FPS
-    // overrides it; `off` leaves the title alone).
+    // overrides it; `off` leaves the title alone). Without an interval at
+    // launch, with the overlay's menu (its Framerate cap) on, the title's
+    // reads are still patched at its own 30 so a cap picked while playing
+    // reaches it at once (gamingwithhomie/larp#3576, #3556: frames in flight
+    // used to carry the old interval, so a change needed a second one).
     #[cfg(windows)]
-    if execute && let Some(ms) = victory_loader::frame_rate::asked_interval_ms() {
-        use victory_loader::frame_rate::{Patched, SITES, apply, title_interval_us, title_rate};
+    if execute {
+        use victory_loader::frame_rate::{Patched, SITES, apply, initial_rate, title_interval_us, title_rate};
         let asked = std::env::var("VICTORY_TITLE_FPS").ok();
-        match title_rate(ms, asked.as_deref()) {
+        let ms = victory_loader::frame_rate::asked_interval_ms();
+        let overlay = victory_gpu::overlay::is_enabled();
+        match initial_rate(ms, asked.as_deref(), overlay) {
             Some(rate) => {
                 let size = image.info().size_of_image as usize;
                 // SAFETY: the image stays mapped and nothing of it has run yet.
                 let done = unsafe { apply(image.base(), size, rate, &SITES) };
                 let patched = done.iter().filter(|d| **d == Patched::Done).count();
-                println!(
-                    "frame rate: our clock {ms} ms; the title's rate {rate} ({patched} of {} reads of its setting patched; it asks for {} us at 60 Hz)",
-                    SITES.len(),
-                    title_interval_us(rate, false)
-                );
-                // The menu's cap while playing.
+                match ms {
+                    Some(ms) => println!(
+                        "frame rate: our clock {ms} ms; the title's rate {rate} ({patched} of {} reads of its setting patched; it asks for {} us at 60 Hz)",
+                        SITES.len(),
+                        title_interval_us(rate, false)
+                    ),
+                    None => println!(
+                        "frame rate: the overlay's Framerate cap; the title's rate {rate} ({patched} of {} reads of its setting patched; it follows the menu at once)",
+                        SITES.len()
+                    ),
+                }
+                // The menu's cap while playing: the title's reads and what it
+                // already made of them, rewritten at once.
                 if asked.is_none() {
                     let base = image.base();
                     victory_hle::modules::fidelityfx::on_frame_interval(move |ms| {
@@ -582,7 +618,11 @@ pub fn run(
                     });
                 }
             }
-            None => println!("frame rate: our clock {ms} ms; the title's own rate (30) left as it is"),
+            None => {
+                if let Some(ms) = ms {
+                    println!("frame rate: our clock {ms} ms; the title's own rate (30) left as it is");
+                }
+            }
         }
     }
     // The title's per-frame constant ring (VICTORY_TITLE_CBV_ALIGN,
@@ -636,6 +676,9 @@ pub fn run(
         let size = image.info().size_of_image as usize;
         // SAFETY: the image stays mapped and nothing of it has run yet.
         unsafe { victory_loader::title_quality::apply_asked(image.base(), size) };
+        // Opt-in native 8-pass Tier-1 VRS (VICTORY_VRS=1; off by default).
+        // SAFETY: the image stays mapped and nothing of it has run yet.
+        unsafe { victory_loader::vrs::apply_asked(image.base(), size) };
     }
     // The overlay's menu may change those levels the title's own way
     // (VICTORY_TITLE_SETTINGS_EDIT, on unless 0): its settings update
@@ -688,6 +731,13 @@ pub fn run(
         // checked; a different build is left on the right stick.
         // SAFETY: the image stays mapped and nothing of it has run yet.
         unsafe { victory_hle::mousehook::install_if_asked(image.base(), size, &hash) };
+        // The mouse on the world map (VICTORY_MAP_MOUSE=1; off by default):
+        // the map's cursor follows the Windows pointer, a click drops or picks
+        // a waypoint, drag pans, the wheel zooms around the cursor, and the
+        // other buttons press the pad's X, B, LB and RB. Build hash and hook
+        // bytes are checked; a different build keeps the title's map.
+        // SAFETY: the image stays mapped and nothing of it has run yet.
+        unsafe { victory_hle::mapmouse::install_if_asked(image.base(), size, &hash) };
         // Keyboard driving (VICTORY_KEYBOARD_DRIVING=1) and the free vehicle
         // camera (VICTORY_VEHICLE_AUTO_CENTER=0); off by default. The seat is
         // read from the title's entity state, and the auto-center call site's
@@ -717,8 +767,14 @@ pub fn run(
         // Launch-build CWeather progression bugfixes (VICTORY_WEATHER_FIX, on by default).
         unsafe { victory_loader::weather_fix::apply_asked(image.base(), size) };
         unsafe { victory_loader::glass_ssr::apply_asked(image.base(), size) };
-        // Opt-in PC ray-tracing GI preset tuning (VICTORY_RT_PRESET=balanced|performance).
+        // Opt-in PC ray-tracing GI preset tuning (VICTORY_RT_PRESET=balanced|performance|nort).
         unsafe { victory_loader::rt_preset::apply_asked(image.base(), size) };
+        // Zero-hit RT shader-binning & RT gather pruning when no BVH builder or
+        // hardware RT is running (`VICTORY_NORT_PRUNE`, default Tier 2; `=0` off).
+        let rt_active = std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1")
+            || victory_gpu::hwrt::requested();
+        // SAFETY: the image stays mapped and nothing of it has run yet.
+        unsafe { victory_loader::nort_prune::apply_asked(image.base(), size, &hash, rt_active) };
         // Opt-in persistent LOD, culling and RAGE 9 overrides
         // (VICTORY_LOD_SCALE, VICTORY_SMALL_CULL, VICTORY_VEHICLE_LOD_BIAS,
         // VICTORY_LOW_SHADOWS, VICTORY_SHADOW_CASCADES, VICTORY_SHADOW_DIST,
@@ -737,6 +793,16 @@ pub fn run(
         // The PadHaptics submix on the DualSense's actuators (VICTORY_DUALSENSE).
         // SAFETY: as above.
         unsafe { victory_loader::haptics::apply_asked(image.base(), size) };
+        // The HID rumble writer hands its scalar `SetRumbleState` levels to the
+        // fused actuator waveform and keeps the controller's rumble mode bits
+        // clear while USB audio haptics streams (gamingwithhomie/larp#1909);
+        // without the stream the writer sends ordinary HID rumble reports.
+        victory_hle::modules::gameinput::set_rumble_sink(Some(
+            victory_loader::haptics::rumble_sink,
+        ));
+        victory_loader::haptics::set_streaming_reporter(Some(|on| {
+            victory_hle::modules::gameinput::set_usb_haptics_streaming(on)
+        }));
     }
     if !execute {
         println!("not executing (pass --execute to start the title)");
@@ -781,9 +847,13 @@ pub fn run(
     crate::mods::title_mapped(image.base(), image.info().size_of_image as u64, exe);
     // SAFETY: imports are bound; from here on we run title code.
     let main = unsafe { Arc::new(image).spawn_main(dlls)? };
+    // Session playtime counts from the title's start (gamingwithhomie/larp#3649);
+    // the exit paths and its saver thread checkpoint the total.
+    victory_gpu::overlay::playtime::start();
     let code = main
         .join()
         .map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
+    victory_gpu::overlay::playtime::checkpoint();
     victory_hle::known_pipelines::flush();
     #[cfg(windows)]
     victory_recomp::log_summary();

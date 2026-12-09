@@ -57,6 +57,12 @@ impl Object {
             refs: AtomicU32::new(0),
         }
     }
+
+    /// The object's reference count ([`release`]).
+    #[cfg(test)]
+    pub(crate) fn owners(&self) -> u32 {
+        self.refs.load(Ordering::Relaxed)
+    }
 }
 
 pub(crate) type This = *const Object;

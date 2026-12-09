@@ -48,7 +48,7 @@ mod settings;
 mod wave_plan;
 
 pub use hdr::hdr_clamp_on;
-pub use lds_gs::lds_bounds_on;
+pub use lds_gs::{lds_bounds_forced, lds_bounds_on};
 pub use scrub::nan_scrub_key;
 pub use settings::{
     PixelMask, bvh_va_cache_on, heap_first_lane, host_amd, host_hw_bvh_active, host_hw_bvh_opcode,
@@ -135,6 +135,10 @@ pub(crate) struct Lowered {
     /// `rawBufferLoad`s the lowering marked pure (`Module::pure_reads`).
     #[cfg(test)]
     pub pure_reads: u32,
+    /// Reciprocals corrected to the rounded quotient
+    /// ([`valu::Lower::rcp_rounded`]).
+    #[cfg(test)]
+    pub rcp_corrections: u32,
 }
 
 pub(crate) struct Parts<'a> {
@@ -682,6 +686,9 @@ struct Lower<'a> {
     rq_merge_phis: HashMap<usize, V>,
     /// `(tlas_root_slot, table_root_slot, table_dword)` of the lifted queries.
     tlas_srvs: Vec<(u8, u8, u32)>,
+    /// Who reads each value, built on the first reciprocal correction question
+    /// ([`valu::Lower::rcp_quantized`]).
+    rcp_readers: Option<valu::RcpReaders>,
 }
 
 /// Iterations after which a loop is left (per entry into it), unless
@@ -1070,7 +1077,7 @@ impl<'a> Lower<'a> {
                                 // (two 2-dword banks when LDS fits, halving group barriers)
                                 exchange = Some((s.lds_dwords, group <= 32, all));
                                 exchange_banks = group > 32
-                                    && s.lds_dwords + 4 * group.div_ceil(64) + 1 <= 8192;
+                                    && s.lds_dwords + 4 * group.div_ceil(64) < 8192;
                                 s.lds_dwords +=
                                     if exchange_banks { 4 } else { 2 } * group.div_ceil(64);
                             }
@@ -1133,6 +1140,15 @@ impl<'a> Lower<'a> {
             }
             if console_lanes || one_wave && s.lds_dwords > 0 {
                 s.wave_size = Some(wave);
+            } else if host_rdna() != 0 && (s.lds_dwords == 0 || !x.native.wave64) {
+                // On RDNA (2/3/4), omitting `WaveSize` lets `amdxc64` default
+                // wave-size-independent compute shaders to Wave64 (`VOPD=0`, half
+                // the VGPR occupancy pool). Requesting `WaveSize(32)` unlocks
+                // dual-issue `v_dual_*` and doubles VGPR occupancy when the shader
+                // uses no LDS or was already compiled as Wave32 on console; native
+                // Wave64 LDS+barrier workgroup shaders keep Wave64 so workgroup
+                // concurrency per SIMD is not halved.
+                s.wave_size = Some(32);
             }
         }
         // The title's barriers a thread of the group may never reach, which
@@ -1241,6 +1257,7 @@ impl<'a> Lower<'a> {
             x,
             gs,
             bad,
+            rcp_readers: None,
             lane_fail: HashMap::new(),
             vals: HashMap::new(),
             floats: HashMap::new(),
@@ -2205,6 +2222,8 @@ impl<'a> Lower<'a> {
             early_depth: self.s.flags & flags::EARLY_DEPTH != 0,
             #[cfg(test)]
             pure_reads: self.s.m.pure_reads.len() as u32,
+            #[cfg(test)]
+            rcp_corrections: self.s.rcp_corrections,
             dxil: self.s.finish(),
             user_data,
             samplers: self.samplers,
@@ -2904,3 +2923,4 @@ fn interp_mode(kind: Barycentric) -> Option<u8> {
 
 #[cfg(test)]
 mod tests;
+

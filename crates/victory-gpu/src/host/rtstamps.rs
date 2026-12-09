@@ -131,7 +131,7 @@ impl HostList {
             return None;
         }
         // SAFETY: an open list and our query heap.
-        unsafe { self.list.EndQuery(&made.heap, D3D12_QUERY_TYPE_TIMESTAMP, 2 * at) };
+        unsafe { self.list.quiet().EndQuery(&made.heap, D3D12_QUERY_TYPE_TIMESTAMP, 2 * at) };
         marks.push((kind, name));
         Some(at)
     }
@@ -142,7 +142,7 @@ impl HostList {
             return;
         };
         // SAFETY: an open list and our query heap.
-        unsafe { self.list.EndQuery(&made.heap, D3D12_QUERY_TYPE_TIMESTAMP, 2 * at + 1) };
+        unsafe { self.list.quiet().EndQuery(&made.heap, D3D12_QUERY_TYPE_TIMESTAMP, 2 * at + 1) };
     }
 
     /// At the list's close: the stamps go to the read-back buffer.

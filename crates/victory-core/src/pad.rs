@@ -46,6 +46,122 @@ fn monotonic_ms() -> u64 {
     u64::try_from(elapsed).unwrap_or(u64::MAX - 1).saturating_add(1)
 }
 
+/// What the title's button prompts show, over the automatic device swap.
+///
+/// The launcher's `VICTORY_PROMPTS=auto` redraws the title's icon movie with
+/// all three styles packed as frames (0 = Xbox, 1 = PlayStation, 2 = keyboard
+/// key caps), and the title's sprite hooks pick the frame from
+/// [`active_device`]. The F1 menu's picker (`gamingwithhomie/larp#3548`);
+/// choosing a style there pins it, and [`Auto`](PromptStyle::Auto) follows the
+/// active device again.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum PromptStyle {
+    /// Follow the device the player last used (the default).
+    #[default]
+    Auto = 0,
+    /// Xbox / XInput button pictures.
+    Xbox = 1,
+    /// PlayStation symbols.
+    PlayStation = 2,
+    /// Keyboard key caps.
+    Keyboard = 3,
+}
+
+impl PromptStyle {
+    pub const ALL: [PromptStyle; 4] = [
+        PromptStyle::Auto,
+        PromptStyle::Xbox,
+        PromptStyle::PlayStation,
+        PromptStyle::Keyboard,
+    ];
+
+    /// The style's code, as `overlay.txt` and `VICTORY_PROMPT_STYLE` spell it.
+    #[must_use]
+    pub fn code(self) -> &'static str {
+        match self {
+            PromptStyle::Auto => "auto",
+            PromptStyle::Xbox => "xbox",
+            PromptStyle::PlayStation => "playstation",
+            PromptStyle::Keyboard => "keyboard",
+        }
+    }
+
+    /// The style's name in the menu.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            PromptStyle::Auto => "Auto (last device)",
+            PromptStyle::Xbox => "Xbox",
+            PromptStyle::PlayStation => "PlayStation",
+            PromptStyle::Keyboard => "Keyboard",
+        }
+    }
+
+    /// The style `code` names (`xbox`, `ps`, `playstation`, `keyboard`/`kbm`/`keycaps`, `auto`).
+    #[must_use]
+    pub fn parse(code: &str) -> Option<Self> {
+        match code.trim().to_ascii_lowercase().as_str() {
+            "auto" | "device" | "" => Some(PromptStyle::Auto),
+            "xbox" | "xinput" | "series" => Some(PromptStyle::Xbox),
+            "playstation" | "ps" | "ps5" | "ps4" | "dualsense" => Some(PromptStyle::PlayStation),
+            "keyboard" | "keycaps" | "kbm" | "keys" => Some(PromptStyle::Keyboard),
+            _ => None,
+        }
+    }
+
+    const fn from_u8(v: u8) -> Self {
+        match v {
+            1 => PromptStyle::Xbox,
+            2 => PromptStyle::PlayStation,
+            3 => PromptStyle::Keyboard,
+            _ => PromptStyle::Auto,
+        }
+    }
+}
+
+/// The style the menu pinned, over [`active_device`].
+static PROMPT_STYLE: AtomicU8 = AtomicU8::new(PromptStyle::Auto as u8);
+/// The style the run started with (the menu marks changes against it).
+static PROMPT_STYLE_START: AtomicU8 = AtomicU8::new(PromptStyle::Auto as u8);
+
+/// The style the menu pinned (`Auto` until changed).
+#[must_use]
+pub fn prompt_style() -> PromptStyle {
+    PromptStyle::from_u8(PROMPT_STYLE.load(Ordering::Relaxed))
+}
+
+/// The style the run started with (English `Auto` when nothing set it).
+#[must_use]
+pub fn prompt_style_start() -> PromptStyle {
+    PromptStyle::from_u8(PROMPT_STYLE_START.load(Ordering::Relaxed))
+}
+
+/// Pins the prompts to `style` (`Auto` follows the active device again).
+pub fn set_prompt_style(style: PromptStyle) {
+    PROMPT_STYLE.store(style as u8, Ordering::Relaxed);
+}
+
+/// The start of a run: `style` (from `VICTORY_PROMPT_STYLE` or the menu's saved
+/// setting) and the run's start mark.
+pub fn init_prompt_style(style: PromptStyle) {
+    PROMPT_STYLE_START.store(style as u8, Ordering::Relaxed);
+    PROMPT_STYLE.store(style as u8, Ordering::Relaxed);
+}
+
+/// The device the title's icon movie should show: the menu's pinned style,
+/// else the device the player last used. Only the `Auto` movie (three frames
+/// per icon) has a frame for each of these.
+#[must_use]
+pub fn prompt_device() -> ActiveDevice {
+    match prompt_style() {
+        PromptStyle::Auto => active_device(),
+        PromptStyle::Xbox => ActiveDevice::Xbox,
+        PromptStyle::PlayStation => ActiveDevice::PlayStation,
+        PromptStyle::Keyboard => ActiveDevice::KeyboardMouse,
+    }
+}
+
 /// Returns the most recently used physical input device.
 #[must_use]
 pub fn active_device() -> ActiveDevice {
@@ -224,6 +340,10 @@ pub fn letter_in_layout(letter: u8, scan_to_vk: impl Fn(u32) -> u32) -> u8 {
 mod tests {
     use super::{PadControl, fallback_key, letter_in_layout};
 
+    /// The active device and the pinned prompt style are process-wide: the
+    /// tests that change them take this in turn.
+    static STATE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     /// An AZERTY layout's letters at the US letters' places (A and Q, W and Z swapped;
     /// the US M place holds a comma).
     fn azerty(scan: u32) -> u32 {
@@ -266,6 +386,7 @@ mod tests {
     fn active_device_switches_with_debounce() {
         use super::{ActiveDevice, SWITCH_DEBOUNCE_MS, active_device, note_input_device_at, set_active_device};
 
+        let _guard = STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         set_active_device(ActiveDevice::Xbox);
         assert_eq!(active_device(), ActiveDevice::Xbox);
 
@@ -283,5 +404,43 @@ mod tests {
 
         // Re-noting the same device is a no-op.
         assert!(!note_input_device_at(ActiveDevice::PlayStation, 2000));
+    }
+
+    #[test]
+    fn the_menu_can_pin_the_prompt_style_over_the_active_device() {
+        use super::{
+            ActiveDevice, PromptStyle, init_prompt_style, prompt_device, prompt_style, prompt_style_start,
+            set_active_device, set_prompt_style,
+        };
+
+        // The strings are the launcher's / overlay.txt's, and the menu's.
+        let _guard = STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(PromptStyle::parse("auto"), Some(PromptStyle::Auto));
+        assert_eq!(PromptStyle::parse(" PLAYSTATION "), Some(PromptStyle::PlayStation));
+        assert_eq!(PromptStyle::parse("ps5"), Some(PromptStyle::PlayStation));
+        assert_eq!(PromptStyle::parse("kbm"), Some(PromptStyle::Keyboard));
+        assert_eq!(PromptStyle::parse("keycaps"), Some(PromptStyle::Keyboard));
+        assert_eq!(PromptStyle::parse("banana"), None);
+        assert!(PromptStyle::ALL.iter().all(|s| !s.label().is_empty() && PromptStyle::parse(s.code()) == Some(*s)));
+
+        // Auto follows the player's device...
+        init_prompt_style(PromptStyle::Auto);
+        set_active_device(ActiveDevice::Xbox);
+        assert_eq!(prompt_device(), ActiveDevice::Xbox);
+        set_active_device(ActiveDevice::KeyboardMouse);
+        assert_eq!(prompt_device(), ActiveDevice::KeyboardMouse);
+        // ...a pinned style stays whatever the device is.
+        set_prompt_style(PromptStyle::PlayStation);
+        assert_eq!(prompt_device(), ActiveDevice::PlayStation);
+        set_prompt_style(PromptStyle::Xbox);
+        assert_eq!(prompt_device(), ActiveDevice::Xbox);
+        set_prompt_style(PromptStyle::Keyboard);
+        assert_eq!(prompt_device(), ActiveDevice::KeyboardMouse);
+        // The run's start is what the menu marks changes against.
+        set_prompt_style(PromptStyle::Auto);
+        assert_eq!(prompt_style_start(), PromptStyle::Auto);
+        init_prompt_style(PromptStyle::Keyboard);
+        assert_eq!((prompt_style(), prompt_style_start()), (PromptStyle::Keyboard, PromptStyle::Keyboard));
+        init_prompt_style(PromptStyle::Auto);
     }
 }

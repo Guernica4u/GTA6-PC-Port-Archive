@@ -792,6 +792,41 @@ pub(crate) fn strip_uav_write(mut s: Scopes) -> Scopes {
     s
 }
 
+/// Strips `RENDER_TARGET` from a texture barrier's `before` scopes after
+/// `ensure_state_from` has emitted a legacy transition out of
+/// `RENDER_TARGET` on the plain host texture. Uses `(sync::NONE,
+/// access::NO_ACCESS)` when nothing remains so `side()` does not treat
+/// `COMMON` (`0`) as an all-access global barrier.
+pub(crate) fn strip_rt_write(mut s: Scopes) -> Scopes {
+    let rest = s.access_before & !access::RENDER_TARGET;
+    if rest == 0 {
+        s.sync_before = sync::NONE;
+        s.access_before = access::NO_ACCESS;
+    } else {
+        s.access_before = rest;
+        if s.sync_before & !sync::RENDER_TARGET != 0 {
+            s.sync_before &= !sync::RENDER_TARGET;
+        }
+    }
+    s
+}
+
+/// Strips `UNORDERED_ACCESS` from a texture barrier's `after` scopes after
+/// `ensure_state_from` has emitted a legacy read-to-`UNORDERED_ACCESS`
+/// transition on the plain host texture. Uses `(sync::NONE, access::NO_ACCESS)`
+/// when nothing remains so `side()` does not treat `COMMON` (`0`) as an
+/// all-access global barrier.
+pub(crate) fn strip_uav_after(mut s: Scopes) -> Scopes {
+    let rest = s.access_after & !access::UNORDERED_ACCESS;
+    if rest == 0 {
+        s.sync_after = sync::NONE;
+        s.access_after = access::NO_ACCESS;
+    } else {
+        s.access_after = rest;
+    }
+    s
+}
+
 /// One side of a barrier: no access, every access, or these accesses of a
 /// buffer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -874,7 +909,10 @@ impl Joined {
     fn add(&mut self, title_sync: u32, side: Side, is_before: bool) {
         let widen_side = if is_before { widen_before } else { widen_after };
         match side {
-            Side::Every => self.every = true,
+            Side::Every => {
+                self.every = true;
+                self.sync |= widen_side(title_sync);
+            }
             Side::Some(a) => {
                 self.sync |= widen_side(title_sync);
                 self.access |= widen_access(a);
@@ -894,7 +932,11 @@ impl Joined {
 
     /// Sync and access.
     fn get(&self) -> (u32, u32) {
-        if self.every { (sync::ALL, access::COMMON) } else { (self.sync, self.access) }
+        if self.every {
+            (if self.sync == 0 { sync::ALL } else { self.sync }, access::COMMON)
+        } else {
+            (self.sync, self.access)
+        }
     }
 }
 
@@ -1377,6 +1419,78 @@ mod tests {
         assert_eq!(plan(&swapped, true, |_| Texture::Plain), plan(&items, true, |_| Texture::Plain));
     }
 
+    #[test]
+    fn common_access_preserves_narrow_sync_scopes() {
+        // `access::COMMON` with a specific stage sync must keep the widened
+        // stage sync rather than escalating to `sync::ALL`.
+        let narrow = [Item::Global(scopes(
+            sync::COMPUTE_SHADING,
+            access::COMMON,
+            sync::PIXEL_SHADING,
+            SRV,
+        ))];
+        assert_eq!(
+            plan(&narrow, true, |_| Texture::Plain),
+            Plan::Global(Scopes {
+                sync_before: sync::COMPUTE_SHADING,
+                sync_after: sync::PIXEL_SHADING,
+                access_before: access::COMMON,
+                access_after: access::COMMON,
+            })
+        );
+        // Joining a narrow `COMMON` barrier with a specific buffer barrier
+        // preserves the union of both stage sync masks.
+        let joined = [
+            Item::Buffer(buffer(scopes(sync::COMPUTE_SHADING, access::COMMON, sync::PIXEL_SHADING, access::COMMON), 1)),
+            Item::Buffer(buffer(scopes(sync::COPY, access::COPY_DEST, sync::COMPUTE_SHADING, SRV), 2)),
+        ];
+        assert_eq!(
+            plan(&joined, true, |_| Texture::Plain),
+            Plan::Global(Scopes {
+                sync_before: sync::COMPUTE_SHADING | sync::COPY | sync::ALL_SHADING,
+                sync_after: sync::PIXEL_SHADING | sync::COMPUTE_SHADING,
+                access_before: access::COMMON,
+                access_after: access::COMMON,
+            })
+        );
+    }
+
+    #[test]
+    fn strip_rt_write_clears_single_or_combined_access() {
+        let rt_item = Item::Texture(texture(
+            scopes(sync::RENDER_TARGET, access::RENDER_TARGET, sync::PIXEL_SHADING, SRV),
+            (2, 6),
+            1,
+        ));
+        let Item::Texture(mut stripped_tb) = rt_item else { unreachable!() };
+        stripped_tb.scopes = strip_rt_write(stripped_tb.scopes);
+        assert_eq!(stripped_tb.scopes.sync_before, sync::NONE);
+        assert_eq!(stripped_tb.scopes.access_before, access::NO_ACCESS);
+        assert_eq!(
+            plan_with_info(&[Item::Texture(stripped_tb)], true, true, |_| Texture::Plain),
+            (Plan::Nothing, false)
+        );
+
+        let companion = Item::Buffer(buffer(scopes(sync::COMPUTE_SHADING, UAV, sync::PIXEL_SHADING, SRV), 2));
+        let (with_companion, used_targets) =
+            plan_with_info(&[Item::Texture(stripped_tb), companion], true, true, |_| Texture::Plain);
+        assert!(!used_targets);
+        assert_eq!(
+            with_companion,
+            Plan::Global(scopes(sync::COMPUTE_SHADING, UAV, sync::PIXEL_SHADING, SRV))
+        );
+
+        let mixed = strip_rt_write(scopes(
+            sync::RENDER_TARGET | sync::COMPUTE_SHADING,
+            access::RENDER_TARGET | UAV,
+            sync::PIXEL_SHADING,
+            SRV,
+        ));
+        assert_eq!(mixed.sync_before, sync::COMPUTE_SHADING);
+        assert_eq!(mixed.access_before, UAV);
+        assert!(valid(mixed).is_some());
+    }
+
     /// What the runtime (Windows 11, RX 9070 XT) took of one side, the
     /// other side `(ALL_SHADING, UNORDERED_ACCESS)`: per access bit, the
     /// sync bits it closed with, of those tried.
@@ -1830,10 +1944,20 @@ mod gpu {
             subresources: [0; 6],
             flags: 0,
         });
+        // With enhanced barriers and target folding a depth-write barrier is
+        // one global barrier (its sync only; the target write folded in), not
+        // a full drain.
+        let (plan, targets) = plan_with_info(&[depth_item], true, true, |_| Texture::Plain);
         assert_eq!(
-            plan_with_info(&[depth_item], true, true, |_| Texture::Plain),
-            (Plan::Drain(Why::Target), false)
+            plan,
+            Plan::Global(Scopes {
+                sync_before: sync::DEPTH_STENCIL,
+                sync_after: sync::COMPUTE_SHADING,
+                access_before: access::COMMON,
+                access_after: access::COMMON,
+            })
         );
+        assert!(targets, "the depth write was folded into the global barrier");
 
         let Item::Texture(mut stripped_tb) = depth_item else { unreachable!() };
         stripped_tb.scopes = strip_depth_write(stripped_tb.scopes);
@@ -1922,6 +2046,47 @@ mod gpu {
         });
         assert_eq!(mixed.sync_before, sync::COMPUTE_SHADING | sync::RENDER_TARGET);
         assert_eq!(mixed.access_before, access::RENDER_TARGET);
+        assert!(valid(mixed).is_some());
+    }
+
+    #[test]
+    fn strip_uav_after_clears_single_or_combined_access() {
+        let srv_to_uav = TextureBarrier {
+            scopes: Scopes {
+                sync_before: sync::ALL_SHADING,
+                sync_after: sync::COMPUTE_SHADING,
+                access_before: access::SHADER_RESOURCE,
+                access_after: access::UNORDERED_ACCESS,
+            },
+            layout_before: 0,
+            layout_after: 0,
+            resource: 1 as This,
+            subresources: [0; 6],
+            flags: 0,
+        };
+        // Unstripped SRV -> UAV texture barrier produces a global barrier.
+        assert!(matches!(
+            plan_with_info(&[Item::Texture(srv_to_uav)], true, true, |_| Texture::Plain),
+            (Plan::Global(_), false)
+        ));
+        // After stripping UAV on the after side, it becomes Plan::Nothing.
+        let mut stripped_tb = srv_to_uav;
+        stripped_tb.scopes = strip_uav_after(stripped_tb.scopes);
+        assert_eq!(stripped_tb.scopes.sync_after, sync::NONE);
+        assert_eq!(stripped_tb.scopes.access_after, access::NO_ACCESS);
+        assert_eq!(
+            plan_with_info(&[Item::Texture(stripped_tb)], true, true, |_| Texture::Plain),
+            (Plan::Nothing, false)
+        );
+        // Combined after-access preserves non-UAV bits.
+        let mixed = strip_uav_after(Scopes {
+            sync_before: sync::ALL_SHADING,
+            sync_after: sync::ALL_SHADING,
+            access_before: access::SHADER_RESOURCE,
+            access_after: access::UNORDERED_ACCESS | access::SHADER_RESOURCE,
+        });
+        assert_eq!(mixed.sync_after, sync::ALL_SHADING);
+        assert_eq!(mixed.access_after, access::SHADER_RESOURCE);
         assert!(valid(mixed).is_some());
     }
 }
@@ -2088,3 +2253,4 @@ mod title {
         made
     }
 }
+

@@ -25,16 +25,27 @@
 //!   chain's size and format and the upscaler's flags and largest render
 //!   size.
 //! - Per present ([`Swap::before_present`]): the configuration (on or off,
-//!   the frame number, the picture's rectangle in the buffer); generation
-//!   runs for a present only when a prepare was recorded for it (the title's
-//!   menus and loading screens skip the upscaler: they are shown as they are).
-//!   The menu's switch ([`crate::live::FRAMEGEN`]) turns it on and off from
-//!   one frame to the next; the swap chain stays FFX's.
+//!   the frame number, the scene's rectangle in the composited buffer).
+//!   Generation runs for a present only when a prepare was recorded for it
+//!   (the title's menus and loading screens skip the upscaler: they are shown
+//!   as they are), and is suspended on AMD's swap chain for a present it
+//!   cannot be prepared for, with the presents it gave it waited for, so no
+//!   stale generated frame is shown over the title's. A context is made for
+//!   the composited back buffer, which AMD's swap chain gives the runtime as
+//!   the colour input, and the generation rectangle is the scene's viewport
+//!   in it ([`frame_geometry`]); a context made for another input size, or a
+//!   changed rectangle, starts the interpolation anew (iceboerg00/larp-amd
+//!   PR #622: a context made for the picture's size had black generated
+//!   frames in a larger back buffer). The menu's switch
+//!   ([`crate::live::FRAMEGEN`]) turns it on and off from one frame to the
+//!   next; the swap chain stays FFX's.
 //! - Our overlay is drawn into a texture of its own that FFX lays over each
 //!   presented frame, real and generated ([`Swap::overlay`]), so it is not
-//!   interpolated. The title's HUD is kept out of interpolation by the
-//!   picture as it was before the title's UI composite, given to FFX as the
-//!   HUD-less picture ([`hudless_on`], [`capture_hudless`], [`Swap::hudless`]).
+//!   interpolated; the presents that may still be copying it are waited for
+//!   before it is drawn again. The title's HUD is kept out of interpolation by
+//!   the picture as it was before the title's UI composite, given to FFX as
+//!   the HUD-less picture ([`hudless_on`], [`capture_hudless`],
+//!   [`Swap::hudless`]) only where it matches the proxy's input geometry.
 //!
 //! The FFI below is written by hand after the public API headers of AMD's
 //! FidelityFX SDK v2.4.0 (`ffx_api.h`, `ffx_api_types.h`,
@@ -371,23 +382,38 @@ fn parse_asked(variable: Option<&str>, saved: Option<&str>) -> bool {
     }
 }
 
+/// Whether this run asks specifically for AMD FSR Frame Generation
+/// (`VICTORY_FSR_FRAMEGEN=1`, or saved `fsr_framegen=1` when unset).
+fn fsr_asked() -> bool {
+    static ASKED: OnceLock<bool> = OnceLock::new();
+    *ASKED.get_or_init(|| {
+        parse_asked(
+            std::env::var("VICTORY_FSR_FRAMEGEN").ok().as_deref(),
+            crate::overlay::saved("fsr_framegen").as_deref(),
+        )
+    })
+}
+
+/// Whether the FFX frame-interpolation proxy swap chain should be loaded for
+/// this run: only when FSR frame generation is asked for (or explicitly forced
+/// via `VICTORY_FSR_FRAMEGEN_PROXY=1`). Bypassing the FFX proxy when
+/// `VICTORY_FSR_FRAMEGEN=0` avoids its internal present-thread pacing bubbles
+/// and extra swap-chain VRAM, using a direct DXGI swap chain instead (matching
+/// NVIDIA DLSS-G's restart-to-arm behavior in `live.rs` / `Status::Off`).
+fn should_load_proxy(fsr_asked: bool, proxy_env: Option<&str>) -> bool {
+    fsr_asked || proxy_env.is_some_and(|v| v.trim() == "1")
+}
+
 /// Whether this run asks for frame generation (read once): either NVIDIA DLSS
 /// Frame Generation (`VICTORY_DLSS_FRAMEGEN=1`) or AMD FSR Frame Generation
 /// (`VICTORY_FSR_FRAMEGEN=1` or saved `fsr_framegen`).
 pub fn asked() -> bool {
-    static ASKED: OnceLock<bool> = OnceLock::new();
-    *ASKED.get_or_init(|| {
-        crate::dlss::fg_requested()
-            || parse_asked(
-                std::env::var("VICTORY_FSR_FRAMEGEN").ok().as_deref(),
-                crate::overlay::saved("fsr_framegen").as_deref(),
-            )
-    })
+    crate::dlss::fg_requested() || fsr_asked()
 }
 
 /// Frame generation was asked for but the run has no PC upscaler.
 pub fn no_upscaler() {
-    if asked() {
+    if fsr_asked() {
         tracing::warn!(
             "FidelityFX frame generation was asked for (VICTORY_FSR_FRAMEGEN) but the run has no PC FSR upscaler (-Fsr3 or -Fsr4K, VICTORY_FSR_4K), whose depth and motion vectors it needs: not used"
         );
@@ -396,18 +422,31 @@ pub fn no_upscaler() {
 }
 
 /// Loads the frame generation DLL from `dir` (the upscaler's folder) if
-/// frame generation is asked for. Without it, says what to copy there.
+/// AMD FSR frame generation is asked for (or `VICTORY_FSR_FRAMEGEN_PROXY=1`).
+/// Without it, uses a direct DXGI swap chain; when asked for and missing, says
+/// what to copy there.
 pub fn use_dir(dir: &Path) {
-    // (Asked for or not: the swap chain is FFX's from the start of a run with
-    // the upscaler, so the menu turns generation on while playing.)
     if API.get().is_some() {
         return;
     }
-    let path = dir.join(DLL);
-    if !path.is_file() && !asked() {
+    let fsr_on = fsr_asked();
+    if !should_load_proxy(
+        fsr_on,
+        std::env::var("VICTORY_FSR_FRAMEGEN_PROXY").ok().as_deref(),
+    ) {
+        static LOGGED: std::sync::Once = std::sync::Once::new();
+        LOGGED.call_once(|| {
+            tracing::info!(
+                "FidelityFX: frame generation is off; using a direct DXGI swap chain (set VICTORY_FSR_FRAMEGEN=1 or VICTORY_FSR_FRAMEGEN_PROXY=1 for FFX frame generation)"
+            );
+        });
         return;
     }
+    let path = dir.join(DLL);
     if !path.is_file() {
+        if !fsr_on {
+            return;
+        }
         tracing::warn!(
             folder = %dir.display(),
             file = DLL,
@@ -647,6 +686,10 @@ struct State {
     refused: Option<Key>,
     /// Generation ran for the last present.
     was_on: bool,
+    /// The generation rectangle of the last present (the scene's viewport in
+    /// the composited buffer): the interpolation starts anew when it changes,
+    /// as its history is of another geometry.
+    rect: Option<[i32; 4]>,
 }
 
 // SAFETY: FFX context handles and a swap chain address, used under the lock.
@@ -680,6 +723,16 @@ pub(crate) fn submitted_prepare(id: u64) {
 static PREPARE_V2: AtomicBool = AtomicBool::new(false);
 /// The generator is the driver's ML one (FSR 4.x): it wants the real camera.
 static ML_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// Whether the last present got a generated frame before it.
+static GENERATING: AtomicBool = AtomicBool::new(false);
+
+/// Whether frames are being generated now (the last present's decision):
+/// Anti-Lag 2's menu line shows it, and with `VICTORY_ANTILAG2_FG=0`
+/// Anti-Lag 2 steps aside while they are (`crate::antilag`).
+pub(crate) fn generating() -> bool {
+    GENERATING.load(Relaxed)
+}
 
 /// Whether the ML generator (FSR FG 4.x) is the one this run's prepare passes
 /// are for: only then is the title's camera read and given to `PrepareV2`
@@ -1051,6 +1104,11 @@ fn debug_flags() -> u32 {
 /// written while that frame is in flight.
 const HUDLESS_SLOTS: usize = 3;
 
+/// Overlay textures kept in turn: rotating across three buffers prevents
+/// overwriting a UI texture that AMD's swap chain is still copying onto
+/// real/generated presents without stalling the pipeline every frame.
+const UI_SLOTS: usize = 3;
+
 fn configuration(
     swap_chain: usize,
     context: *mut c_void,
@@ -1098,9 +1156,59 @@ fn presented_rate(before: u32, after: u32, real: u32, seconds: f64) -> Option<f6
         .then(|| f64::from(shown) / seconds)
 }
 
+/// The size frame generation's context is made for and the scene's rectangle
+/// in it (`generationRect`), in the FidelityFX input colour's pixels.
+///
+/// Our context is configured onto AMD's frame generation swap chain: the
+/// colour the runtime gives it is the composited back buffer of ours, which
+/// may be larger than the title's picture (the picture drawn at its own size
+/// in the middle of the window's buffers: [`crate::host::present::pillarbox`]).
+/// The SDK wants the input colour to match the context's display size and the
+/// rectangle to describe the scene in that input, so the context is made for
+/// the back buffer, and the bars are left out of the rectangle. Bars left in
+/// it, or a context made for the picture's size, made every generated frame
+/// black (iceboerg00/larp-amd PR #622, from its commit `a4d98c24`; the AMD
+/// FSR input colour requirements). The rectangle is also the one the
+/// interpolation runs in, and its change starts the interpolation anew.
+fn frame_geometry(
+    picture: (u32, u32),
+    proxy_display: Option<(u32, u32)>,
+    viewport: Option<D3D12_VIEWPORT>,
+) -> ((u32, u32), [i32; 4]) {
+    let display = proxy_display.unwrap_or(picture);
+    let [width, height] = [display.0 as i32, display.1 as i32];
+    let (Some(_), Some(vp)) = (proxy_display, viewport) else {
+        return (display, [0, 0, width, height]);
+    };
+    let x = (vp.TopLeftX.round() as i32).clamp(0, width);
+    let y = (vp.TopLeftY.round() as i32).clamp(0, height);
+    let right = ((vp.TopLeftX + vp.Width).round() as i32).clamp(x, width);
+    let bottom = ((vp.TopLeftY + vp.Height).round() as i32).clamp(y, height);
+    (display, [x, y, right - x, bottom - y])
+}
+
+/// Whether the HUD-less texture's dimensions match the context's input colour
+/// (`display`). [`Swap::hudless`] already places pillarboxed pictures into a
+/// buffer-sized texture with black bars around them, so only an actual size
+/// mismatch with the proxy display is discarded.
+fn hudless_matches_input(display: (u32, u32), hudless_size: (u32, u32)) -> bool {
+    hudless_size == display
+}
+
+/// Whether the frame generation context `made_for` the input colour `display`
+/// is the one this present's input needs: AMD's swap chain gives the runtime
+/// the composited back buffer, and a context made for another size makes the
+/// generated frames black (the first present after a resize sees a context
+/// made before it). A present that does not is shown as it is, and the next
+/// prepare makes a context for the size.
+fn inputs_match(made_for: (u32, u32), display: (u32, u32)) -> bool {
+    made_for == display
+}
+
 /// The presenter's part: the overlay's texture and the rate meter.
 pub(crate) struct Swap {
-    ui: Option<(ID3D12Resource, (u32, u32), DXGI_FORMAT)>,
+    ui: [Option<(ID3D12Resource, (u32, u32), DXGI_FORMAT)>; UI_SLOTS],
+    ui_turn: usize,
     /// The swap chain has a texture of ours to lay over the frames.
     registered: bool,
     since: Instant,
@@ -1203,7 +1311,8 @@ impl Swap {
         let now = Instant::now();
         Some((
             Swap {
-                ui: None,
+                ui: [None, None, None],
+                ui_turn: 0,
                 registered: false,
                 since: now,
                 real: 0,
@@ -1235,7 +1344,9 @@ impl Swap {
             }
             wait_for_presents(api, state);
         }
-        self.ui = None;
+        GENERATING.store(false, Relaxed);
+        self.ui = [None, None, None];
+        self.ui_turn = 0;
     }
 
     /// The buffers were made again.
@@ -1265,6 +1376,13 @@ impl Swap {
     /// Has the overlay drawn (`draw`, if `showing`) into a texture of its
     /// own, cleared, in [`Self::OVERLAY_STATE`], and gives it to the swap
     /// chain to lay over every presented frame; nothing drawn, none.
+    ///
+    /// Rotates across [`UI_SLOTS`] textures so a texture given to a previous
+    /// present is not rewritten while AMD's swap chain may still be copying
+    /// it onto real/generated frames, avoiding both flicker and per-frame
+    /// present stalls. Presents are only drained if the overlay's size or
+    /// format changes while registered so replaced textures are never dropped
+    /// in flight.
     pub(crate) fn overlay(
         &mut self,
         device: &ID3D12Device,
@@ -1298,6 +1416,16 @@ impl Swap {
         };
         if !ui.resource.is_null() || self.registered {
             self.register(ui);
+        }
+    }
+
+    /// Waits for the presents AMD's swap chain was given: what it draws
+    /// our textures over ([`Self::overlay`], retired contexts) has been made
+    /// before they are written again or let go.
+    fn drain_presents(&self) {
+        let Some(api) = API.get() else { return };
+        if let Some(state) = state().as_mut() {
+            wait_for_presents(api, state);
         }
     }
 
@@ -1339,13 +1467,27 @@ impl Swap {
         size: (u32, u32),
         format: DXGI_FORMAT,
     ) -> Option<ID3D12Resource> {
-        if let Some((t, s, f)) = &self.ui
+        let stale = self
+            .ui
+            .iter()
+            .flatten()
+            .any(|(_, s, f)| (*s, *f) != (size, format));
+        if stale {
+            if self.registered {
+                self.drain_presents();
+                self.registered = false;
+            }
+            self.ui = [None, None, None];
+            self.ui_turn = 0;
+        }
+        self.ui_turn = (self.ui_turn + 1) % UI_SLOTS;
+        if let Some((t, s, f)) = &self.ui[self.ui_turn]
             && *s == size
             && *f == format
         {
             return Some(t.clone());
         }
-        self.ui = None;
+        self.ui[self.ui_turn] = None;
         let heap = D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_DEFAULT,
             ..Default::default()
@@ -1381,19 +1523,29 @@ impl Swap {
             return None;
         }
         let texture = texture?;
-        self.ui = Some((texture.clone(), size, format));
+        self.ui[self.ui_turn] = Some((texture.clone(), size, format));
         Some(texture)
     }
 
     /// Configures the present of title frame `frame`, whose picture is
-    /// `rect` of the buffer, with the HUD-less picture `hudless` (or
+    /// `picture` of the window's buffers (`viewport` its place there when it
+    /// is not the whole buffer), with the HUD-less picture `hudless` (or
     /// none: [`Self::hudless`]); retired contexts whose lists have run go
     /// first (`settle`: waits for the card). Whether a frame is generated
     /// before it.
+    ///
+    /// The context's input colour is the composited back buffer and the
+    /// generation rectangle is the scene's viewport in it ([`frame_geometry`]).
+    /// A present that cannot be generated for (generation off, no prepare
+    /// recorded for it, a context made for another input size) suspends AMD's
+    /// swap chain's generation, waiting for the presents it gave it before
+    /// this one, so it shows the title's own picture from now on instead of a
+    /// stale generated frame (iceboerg00/larp-amd PR #622).
     pub(crate) fn before_present(
         &mut self,
         frame: u64,
-        rect: (u32, u32, u32, u32),
+        picture: (u32, u32),
+        viewport: Option<D3D12_VIEWPORT>,
         hudless: Resource,
         settle: impl FnOnce(),
     ) -> bool {
@@ -1429,18 +1581,69 @@ impl Swap {
                 );
             }
         }
+        // The composited buffer FFX is given now, and the scene in it: AMD's
+        // swap chain gives the runtime the back buffer, which the presenter
+        // made the window's size and put the picture in.
+        let (context_size, rect) = frame_geometry(picture, Some(display.size), viewport);
+        let rect_changed = state.rect.is_some_and(|last| last != rect);
         let prepares = PREPARES.swap(0, Relaxed);
         let switched_on = crate::live::FRAMEGEN.get();
-        let on = generates(
+        let mut on = generates(
             switched_on,
             state.current.is_some(),
             if prepares > 0 { frame } else { u64::MAX },
             prepares,
             frame,
         );
+        // A context made for another input colour size (a resize the first
+        // present after it sees before the next prepare made one) cannot
+        // generate for this input: it goes, and this present is shown as it
+        // is rather than with black generated frames, until the next prepare
+        // makes one for the size ([`inputs_match`]).
+        if on
+            && state
+                .current
+                .as_ref()
+                .is_some_and(|g| !inputs_match(g.key.display, context_size))
+        {
+            if let Some(mut g) = state.current.take() {
+                if state.was_on {
+                    quiet(api, display.swap_chain, &mut g);
+                    wait_for_presents(api, state);
+                }
+                state.retired.push((g, frame));
+            }
+            once!(
+                info,
+                context = ?context_size,
+                "FidelityFX frame generation: the context was made for another input size; this frame is shown as it is, and the next prepare makes a context for the size"
+            );
+            on = false;
+        }
+        if !on {
+            if state.was_on {
+                // Generation stops on AMD's swap chain before a frame it
+                // cannot be prepared for is presented: configure the context
+                // off its callbacks and wait for the presents it gave it, so
+                // no generated frame of ours is shown over the title's own.
+                if let Some(mut g) = state.current.take() {
+                    quiet(api, display.swap_chain, &mut g);
+                    state.current = Some(g);
+                }
+                wait_for_presents(api, state);
+                once!(
+                    info,
+                    "FidelityFX frame generation: generation suspended where a frame cannot be prepared for it; the title's picture is presented as it is"
+                );
+            }
+            state.was_on = false;
+            state.rect = None;
+            GENERATING.store(false, Relaxed);
+            return false;
+        }
         // The number of the pass that was submitted for this present.
         let id = PREPARED_FOR.load(Relaxed);
-        if on && !state.was_on {
+        if !state.was_on {
             // History from before the pause is stale.
             RESET.store(true, Relaxed);
             if ml_active() {
@@ -1448,22 +1651,51 @@ impl Swap {
                 camera::clear();
             }
         }
-        state.was_on = on;
+        if rect_changed {
+            // The interpolation's history is of another geometry: the bars
+            // around the scene moved (another window or picture size).
+            RESET.store(true, Relaxed);
+            once!(
+                info,
+                ?rect,
+                "FidelityFX frame generation: the generation rectangle changed; the interpolation starts anew"
+            );
+        }
+        // `Swap::hudless` already pads pillarboxed pictures into a buffer-sized
+        // texture with black bars around them; only drop it if the texture
+        // dimensions do not match the proxy's input display size.
+        let hudless_size = (hudless.description[2], hudless.description[3]);
+        let hudless = if hudless.resource.is_null()
+            || hudless_matches_input(context_size, hudless_size)
+        {
+            hudless
+        } else {
+            once!(
+                info,
+                display = ?context_size,
+                hudless = ?hudless_size,
+                "FidelityFX frame generation: HUD-less texture size does not match proxy input; skipping HUD-less input"
+            );
+            Resource::EMPTY
+        };
+        self.with_hudless += u32::from(!hudless.resource.is_null());
+        state.was_on = true;
+        state.rect = Some(rect);
         let Some(g) = state.current.as_mut() else {
+            state.was_on = false;
+            state.rect = None;
+            GENERATING.store(false, Relaxed);
             return false;
         };
         let context = (&mut *g.handle as *mut *mut c_void).cast::<c_void>();
         let rect = ffi::Rect {
-            left: rect.0 as i32,
-            top: rect.1 as i32,
-            width: rect.2 as i32,
-            height: rect.3 as i32,
+            left: rect[0],
+            top: rect[1],
+            width: rect[2],
+            height: rect[3],
         };
-        let mut c = configuration(display.swap_chain, context, on, id, rect);
-        if on {
-            c.hudless = hudless;
-            self.with_hudless += u32::from(!hudless.resource.is_null());
-        }
+        let mut c = configuration(display.swap_chain, context, true, id, rect);
+        c.hudless = hudless;
         // SAFETY: a configuration of a live context; the callback's context
         // is its handle slot, which lives as long as it.
         let code = serialized(|| unsafe { (api.configure)(g.slot(), &mut c.header) });
@@ -1473,9 +1705,13 @@ impl Swap {
                 code,
                 "FidelityFX refused the frame generation configuration; frames are not generated"
             );
+            state.was_on = false;
+            state.rect = None;
+            GENERATING.store(false, Relaxed);
             return false;
         }
-        on
+        GENERATING.store(true, Relaxed);
+        true
     }
 
     /// After the present: counts it (and, generating, the frame before it)
@@ -1966,6 +2202,17 @@ mod tests {
     }
 
     #[test]
+    fn proxy_swap_chain_is_bypassed_when_framegen_is_off_unless_forced() {
+        assert!(!should_load_proxy(false, None));
+        assert!(!should_load_proxy(false, Some("0")));
+        assert!(!should_load_proxy(false, Some("")));
+        assert!(should_load_proxy(false, Some("1")));
+        assert!(should_load_proxy(false, Some(" 1 ")));
+        assert!(should_load_proxy(true, None));
+        assert!(should_load_proxy(true, Some("0")));
+    }
+
+    #[test]
     fn the_newest_fsr_3_1_frame_generation_is_asked_for() {
         let offered = |names: &[&str]| -> Vec<(u64, String)> {
             names
@@ -2086,6 +2333,96 @@ mod tests {
         assert!(!generates(true, true, 40, 0, 41)); // menus: no upscaling
         assert!(!generates(false, true, 41, 1, 41));
         assert!(!generates(true, false, 41, 1, 41));
+    }
+
+    /// The context is made for the composited back buffer, not the picture's
+    /// size, and the rectangle is the scene in it: the colour input AMD's
+    /// swap chain gives the runtime (iceboerg00/larp-amd PR #622).
+    #[test]
+    fn the_proxy_geometry_is_the_composited_buffer_and_the_scene_in_it() {
+        // A 1440p picture in the window's 4K buffers: the old context made
+        // for the picture's size had black generated frames there.
+        assert_eq!(
+            frame_geometry((2560, 1440), Some((3840, 2160)), None),
+            ((3840, 2160), [0, 0, 3840, 2160])
+        );
+        // Without a proxy the picture is the input colour, whole.
+        assert_eq!(
+            frame_geometry((2560, 1440), None, None),
+            ((2560, 1440), [0, 0, 2560, 1440])
+        );
+        assert_eq!(
+            frame_geometry((2560, 1440), None, Some(D3D12_VIEWPORT::default())),
+            ((2560, 1440), [0, 0, 2560, 1440])
+        );
+    }
+
+    /// The generation rectangle leaves the bars around a boxed scene out of
+    /// the composited buffer, and is clamped into it.
+    #[test]
+    fn the_proxy_rect_leaves_the_bars_out_of_the_buffer() {
+        let viewport = D3D12_VIEWPORT {
+            TopLeftX: 491.5,
+            TopLeftY: 0.0,
+            Width: 2857.0,
+            Height: 2160.0,
+            MinDepth: 0.0,
+            MaxDepth: 1.0,
+        };
+        assert_eq!(
+            frame_geometry((2560, 1440), Some((3840, 2160)), Some(viewport)),
+            ((3840, 2160), [492, 0, 2857, 2160])
+        );
+        // A viewport past an edge: the rectangle stays in the buffer.
+        let over = D3D12_VIEWPORT {
+            TopLeftX: 3800.0,
+            TopLeftY: -0.4,
+            Width: 100.0,
+            Height: 10.0,
+            ..viewport
+        };
+        assert_eq!(
+            frame_geometry((2560, 1440), Some((3840, 2160)), Some(over)),
+            ((3840, 2160), [3800, 0, 40, 10])
+        );
+    }
+
+    /// A HUD-less texture matches the proxy input when its dimensions equal
+    /// the context's display size (including when [`Swap::hudless`] has padded
+    /// a pillarboxed scene into a buffer-sized texture); an unpadded texture of
+    /// another size does not match.
+    #[test]
+    fn the_hudless_picture_matches_the_proxy_display_size() {
+        let (display, _) = frame_geometry((3840, 2160), Some((3840, 2160)), None);
+        assert!(hudless_matches_input(display, (3840, 2160)));
+        // Pillarboxed scene padded by `Swap::hudless` to buffer size still matches.
+        let (display, _) = frame_geometry(
+            (2560, 1440),
+            Some((3840, 2160)),
+            Some(D3D12_VIEWPORT {
+                TopLeftX: 491.0,
+                TopLeftY: 0.0,
+                Width: 2560.0,
+                Height: 1440.0,
+                MinDepth: 0.0,
+                MaxDepth: 1.0,
+            }),
+        );
+        assert!(hudless_matches_input(display, (3840, 2160)));
+        assert!(!hudless_matches_input(display, (2560, 1440)));
+    }
+
+    /// A context is configured onto the swap chain only for the input colour
+    /// size it was made for: the first present after a resize sees one made
+    /// for the size before it, and that present is shown as it is (the black
+    /// generated frames of the reported geometry mismatch).
+    #[test]
+    fn a_context_is_only_configured_for_the_input_size_it_was_made_for() {
+        let (made_for, _) = frame_geometry((2560, 1440), Some((2560, 1440)), None);
+        let (resized, _) = frame_geometry((2560, 1440), Some((3840, 2160)), None);
+        assert!(inputs_match(made_for, made_for));
+        assert!(!inputs_match(made_for, resized));
+        assert!(!inputs_match(resized, made_for));
     }
 
     #[test]

@@ -31,9 +31,18 @@
 //! things again (a texture remade is an upload; a window, a copy of up to 4
 //! MiB), and the valve only acts when the alternative is a failed
 //! allocation.
+//!
+//! The commit left counts the page files' growth (`VICTORY_COMMIT_GROWTH`,
+//! on; `0`: today's limit only): a system-managed file up to three times the
+//! memory but no more than an eighth of its drive (Windows' own rule; three
+//! times alone counted a 64 GB PC's growth on a 256 GB drive as 192 GB), a
+//! fixed one up to its maximum, either no further than the drive's free
+//! space less 1 GiB.
 
+use std::sync::Mutex;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::time::Instant;
 
 const MIB: u64 = 1 << 20;
 
@@ -78,14 +87,163 @@ static HEADROOM: AtomicU64 = AtomicU64::new(u64::MAX);
 static PRESSED: AtomicBool = AtomicBool::new(false);
 static LOW_NOW: AtomicBool = AtomicBool::new(false);
 
-/// The commit left, in bytes, from Windows.
+/// The commit left, in bytes: what Windows reports against today's commit
+/// limit, plus what the page files can still grow by ([`page_file_growth`]).
 fn commit_left() -> Option<u64> {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     // SAFETY: plain data the call fills in.
     let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
     m.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
     // SAFETY: a sized structure.
-    (unsafe { GlobalMemoryStatusEx(&mut m) } != 0).then_some(m.ullAvailPageFile)
+    if unsafe { GlobalMemoryStatusEx(&mut m) } == 0 {
+        return None;
+    }
+    let grow = if growth_on() {
+        page_file_growth(m.ullTotalPhys, m.ullTotalPageFile)
+    } else {
+        0
+    };
+    Some(m.ullAvailPageFile.saturating_add(grow))
+}
+
+/// Whether the page files' growth counts as commit left (`VICTORY_COMMIT_GROWTH`;
+/// `0`: not).
+fn growth_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_COMMIT_GROWTH").is_none_or(|v| v != "0"))
+}
+
+/// One page file as the registry names it: its drive letter (`None`: `?:`,
+/// on whichever drive Windows picks) and its maximum in MiB (`None`:
+/// system-managed).
+#[derive(Debug, PartialEq, Eq)]
+struct PageFile {
+    drive: Option<char>,
+    max_mib: Option<u64>,
+}
+
+/// Parses `PagingFiles` entries (`c:\pagefile.sys 32768 49152`,
+/// `?:\pagefile.sys`, `c:\pagefile.sys 0 0`: the last two system-managed).
+fn parse_page_files<'a>(entries: impl IntoIterator<Item = &'a str>) -> Vec<PageFile> {
+    entries
+        .into_iter()
+        .filter_map(|e| {
+            let mut parts = e.split_whitespace();
+            let path = parts.next()?;
+            let drive = path
+                .chars()
+                .next()
+                .filter(|c| c.is_ascii_alphabetic())
+                .map(|c| c.to_ascii_uppercase());
+            let min = parts.next().and_then(|v| v.parse::<u64>().ok());
+            let max = parts.next().and_then(|v| v.parse::<u64>().ok());
+            let max_mib = match (min, max) {
+                (Some(0), Some(0)) | (None, _) => None,
+                (Some(min), None) => Some(min),
+                (_, Some(max)) => Some(max),
+            };
+            Some(PageFile { drive, max_mib })
+        })
+        .collect()
+}
+
+/// How far the page files can still grow, in bytes, given the PC's memory and
+/// today's commit limit (`total_commit`, memory plus page files). Looked at
+/// once every ten seconds.
+fn page_file_growth(phys: u64, total_commit: u64) -> u64 {
+    static CACHE: Mutex<Option<(Instant, u64)>> = Mutex::new(None);
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, grow)) = *cache
+        && at.elapsed().as_secs() < 10
+    {
+        return grow;
+    }
+    let files = parse_page_files(read_paging_files().iter().map(String::as_str));
+    let grow = growth(&files, phys, total_commit, |letter| {
+        drive_space(letter).unwrap_or((0, 0))
+    });
+    *cache = Some((Instant::now(), grow));
+    grow
+}
+
+/// [`page_file_growth`] for `files`, with `space` a drive's free bytes and size.
+fn growth(files: &[PageFile], phys: u64, total_commit: u64, space: impl Fn(char) -> (u64, u64)) -> u64 {
+    let current = total_commit.saturating_sub(phys);
+    let system = || {
+        std::env::var("SystemDrive")
+            .ok()
+            .and_then(|d| d.chars().next())
+            .unwrap_or('C')
+    };
+    let mut per_drive: Vec<(char, u64, u64)> = Vec::new();
+    for f in files {
+        let letter = f.drive.unwrap_or_else(system);
+        let (free, size) = space(letter);
+        let max_bytes = f
+            .max_mib
+            .map_or_else(|| phys.saturating_mul(3).min(size / 8), |mb| mb * MIB);
+        if let Some(entry) = per_drive.iter_mut().find(|(d, _, _)| *d == letter) {
+            entry.1 = entry.1.saturating_add(max_bytes);
+        } else {
+            per_drive.push((letter, max_bytes, free.saturating_sub(1 << 30)));
+        }
+    }
+    let most: u64 = per_drive.iter().map(|(_, m, _)| *m).sum();
+    let room: u64 = per_drive.iter().map(|(_, m, r)| (*m).min(*r)).sum();
+    most.saturating_sub(current).min(room)
+}
+
+/// The `PagingFiles` value of the memory manager's key.
+fn read_paging_files() -> Vec<String> {
+    use windows_sys::Win32::System::Registry::{
+        HKEY_LOCAL_MACHINE, RRF_RT_REG_MULTI_SZ, RegGetValueW,
+    };
+    let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
+    let key = wide(r"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management");
+    let name = wide("PagingFiles");
+    let mut buf = vec![0u16; 2048];
+    let mut bytes = (buf.len() * 2) as u32;
+    // SAFETY: NUL-terminated names and a buffer of `bytes` bytes.
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            key.as_ptr(),
+            name.as_ptr(),
+            RRF_RT_REG_MULTI_SZ,
+            std::ptr::null_mut(),
+            buf.as_mut_ptr().cast(),
+            &mut bytes,
+        )
+    };
+    if status != 0 {
+        return Vec::new();
+    }
+    buf.truncate(bytes as usize / 2);
+    String::from_utf16_lossy(&buf)
+        .split('\0')
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Free bytes and size of drive `letter`.
+fn drive_space(letter: char) -> Option<(u64, u64)> {
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    let root: Vec<u16> = format!("{letter}:\\")
+        .encode_utf16()
+        .chain(Some(0))
+        .collect();
+    let (mut free, mut size) = (0u64, 0u64);
+    // SAFETY: a NUL-terminated root and a live output.
+    let ok = unsafe {
+        GetDiskFreeSpaceExW(
+            root.as_ptr(),
+            &mut free,
+            &mut size,
+            std::ptr::null_mut(),
+        )
+    };
+    (ok != 0).then_some((free, size))
 }
 
 /// Whether the valve is engaged after a sample of `left` bytes, it having
@@ -261,5 +419,55 @@ mod tests {
         assert!(next_pressed(true, 5 * GIB, floor));
         assert!(next_pressed(true, 6 * GIB - 1, floor));
         assert!(!next_pressed(true, 6 * GIB, floor));
+    }
+
+    #[test]
+    fn page_file_entries_name_their_drive_and_maximum() {
+        let files = parse_page_files([
+            "c:\\pagefile.sys 32768 49152",
+            "?:\\pagefile.sys",
+            "d:\\pagefile.sys 0 0",
+            "e:\\pagefile.sys 4096",
+        ]);
+        assert_eq!(
+            files,
+            [
+                PageFile { drive: Some('C'), max_mib: Some(49152) },
+                PageFile { drive: None, max_mib: None },
+                PageFile { drive: Some('D'), max_mib: None },
+                PageFile { drive: Some('E'), max_mib: Some(4096) },
+            ]
+        );
+    }
+
+    #[test]
+    fn growth_is_up_to_the_maximum_within_the_free_space() {
+        // 32 GiB of memory, a 16 GiB page file that may grow to 48 GiB.
+        let files = [PageFile { drive: Some('C'), max_mib: Some(48 * 1024) }];
+        let total = 48 * GIB;
+        assert_eq!(growth(&files, 32 * GIB, total, |_| (500 * GIB, 2000 * GIB)), 32 * GIB);
+        // Less room on the drive (1 GiB is left free).
+        assert_eq!(growth(&files, 32 * GIB, total, |_| (11 * GIB, 2000 * GIB)), 10 * GIB);
+        // System-managed: up to three times the memory.
+        let managed = [PageFile { drive: Some('C'), max_mib: None }];
+        assert_eq!(growth(&managed, 32 * GIB, total, |_| (500 * GIB, 2000 * GIB)), 80 * GIB);
+        // ... but no more than an eighth of its drive: 32 GiB of a 256 GiB one.
+        assert_eq!(growth(&managed, 32 * GIB, total, |_| (200 * GIB, 256 * GIB)), 16 * GIB);
+        // At its maximum, or no page file: nothing.
+        let full = [PageFile { drive: Some('C'), max_mib: Some(16 * 1024) }];
+        assert_eq!(growth(&full, 32 * GIB, total, |_| (500 * GIB, 2000 * GIB)), 0);
+        assert_eq!(growth(&[], 32 * GIB, total, |_| (500 * GIB, 2000 * GIB)), 0);
+        // Multi-drive: each drive's pagefile growth is capped by its own drive's free space.
+        let multi = [
+            PageFile { drive: Some('C'), max_mib: Some(64 * 1024) },
+            PageFile { drive: Some('D'), max_mib: Some(4 * 1024) },
+        ];
+        assert_eq!(
+            growth(&multi, 32 * GIB, total, |d| match d {
+                'C' => (GIB, 500 * GIB),
+                _ => (500 * GIB, 2000 * GIB),
+            }),
+            4 * GIB
+        );
     }
 }

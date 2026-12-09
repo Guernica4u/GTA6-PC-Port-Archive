@@ -48,14 +48,14 @@ const _: () = assert!(std::mem::offset_of!(Queue, kind) == 0x10);
 #[cfg(windows)]
 enum Held {
     /// The queue waits for the fence (its address) to reach the value.
-    Wait(usize, u64),
+    Wait(crate::fence::FenceRef, u64),
     /// A list of the next submission waits for a memory value.
     Value(crate::list::ValueWait),
     /// A submission: the lists' host sides, taken from the title's lists
     /// (which it may reset meanwhile), and the order they run in.
     Run(Vec<crate::list::Detached>, Vec<usize>),
     /// A signal of the queue's, due after what it holds before it.
-    Signal(usize, u64),
+    Signal(crate::fence::FenceRef, u64),
 }
 
 /// The queues that hold something (their addresses).
@@ -330,8 +330,8 @@ pub(crate) fn release_held(all: bool) {
             loop {
                 match held.first() {
                     None => break,
-                    Some(&Held::Wait(fence, value))
-                        if !all && crate::fence::completed(fence as This) < value =>
+                    Some(Held::Wait(fence, value))
+                        if !all && crate::fence::completed(fence.as_this()) < *value =>
                     {
                         break;
                     }
@@ -416,8 +416,8 @@ pub(crate) fn release_held(all: bool) {
                     // Behind what was sent to the card and not waited
                     // for, if anything was.
                     Held::Signal(fence, value) => {
-                        if !crate::host::late_signal(fence, value) {
-                            crate::fence::set(fence as This, value);
+                        if let Err(fence) = crate::host::late_signal(fence, value) {
+                            crate::fence::set(fence.as_this(), value);
                         }
                     }
                 }
@@ -697,6 +697,21 @@ fn planes_seen(planes: u32, parameters: *const Plane) -> bool {
     on
 }
 
+/// The `DXGI_COLOR_SPACE_TYPE` the title gave plane `index` of a retail
+/// `PresentX` (`None` where its parameters cannot be read). An older caller
+/// passes only the prefix: what is read past it is not a colour space
+/// `crate::hdr` knows, or so it is hoped, and is then left out there.
+#[cfg(windows)]
+fn plane_color_space(parameters: *const Plane, index: usize) -> Option<u32> {
+    let at = parameters
+        .cast::<RetailPlane>()
+        .wrapping_add(index)
+        .cast::<u8>()
+        .wrapping_add(std::mem::offset_of!(RetailPlane, color_space));
+    let mut bytes = [0; 4];
+    crate::host::read_into(at, &mut bytes).then(|| u32::from_ne_bytes(bytes))
+}
+
 #[cfg(windows)]
 fn overlay_resource(parameters: *const Plane) -> Option<This> {
     // Read only the second prefix at the 72-byte retail PresentX stride. A
@@ -811,13 +826,13 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
     }
     // A queue that waits signals after what it holds.
     #[cfg(windows)]
-    if hold(this, || Held::Signal(fence as usize, value)) {
+    if hold(this, || Held::Signal(crate::fence::FenceRef::retain(fence), value)) {
         return S_OK;
     }
     // Behind the submissions sent to the card and not waited for: the
     // fence is set when they are settled.
     #[cfg(windows)]
-    if crate::host::late_signal(fence as usize, value) {
+    if crate::host::late_signal_borrowed(fence, value) {
         return S_OK;
     }
     let _ = this;
@@ -855,7 +870,7 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
             let mut held = lock(&queue(this).held);
             let behind = !held.is_empty() || now < value;
             if behind && waits() {
-                held.push(Held::Wait(fence as usize, value));
+                held.push(Held::Wait(crate::fence::FenceRef::retain(fence), value));
             }
             behind
         };
@@ -1024,6 +1039,15 @@ extern "system" fn present(
         release_held(forces());
     }
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
+    // HDR10 (`VICTORY_HDR10`): the colour space each plane is presented in,
+    // so the swap chain follows what the title shows (`crate::hdr`).
+    #[cfg(windows)]
+    if planes > 0 && !plane_parameters.is_null() && crate::hdr::hdr_requested() {
+        crate::hdr::note_planes([
+            plane_color_space(plane_parameters, 0),
+            (planes > 1).then(|| plane_color_space(plane_parameters, 1)).flatten(),
+        ]);
+    }
     if frame.is_power_of_two() {
         let (draws, dispatches) = crate::list::take_counts();
         #[cfg(windows)]

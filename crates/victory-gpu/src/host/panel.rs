@@ -542,15 +542,15 @@ impl Panel {
     }
 
     fn seconds(&self, at: Instant) -> f32 {
-        (at - self.began).as_secs_f32()
+        at.saturating_duration_since(self.began).as_secs_f32()
     }
 
-    /// A frame was presented; `line`: the counters go back to 0 right behind
-    /// this call.
-    pub(super) fn frame(&mut self, line: bool) {
+    /// A frame was presented at `now`; `line`: the counters go back to 0 right
+    /// behind this call.
+    pub(super) fn frame(&mut self, line: bool, now: Instant) {
         input::poll();
         if self.log_hitches {
-            self.log_present();
+            self.log_present(now);
         }
         self.line_frames += 1;
         let line_frames = self.line_frames;
@@ -561,7 +561,6 @@ impl Panel {
             self.frames = 0;
             return;
         }
-        let now = Instant::now();
         let t = self.seconds(now);
         if line && let Some((stats, late)) = crate::list::thin::peek() {
             let frames = f64::from(line_frames.max(1));
@@ -576,11 +575,12 @@ impl Panel {
                 latest_ms: late[2] as f64 / 1e3,
             });
         }
-        if self.frames == 0 && now - self.last > 2 * EVERY {
+        let since_last = now.saturating_duration_since(self.last);
+        if self.frames == 0 && since_last > 2 * EVERY {
             (self.since, self.last, self.worst, self.before) = (now, now, 0.0, Counters::now());
             self.cpu.sample();
         } else {
-            let ms = (now - self.last).as_secs_f64() * 1e3;
+            let ms = since_last.as_secs_f64() * 1e3;
             self.history.push_back((t, ms as f32));
             while self.history.front().is_some_and(|h| t - h.0 > ui::GRAPH_SECONDS + 1.0) {
                 self.history.pop_front();
@@ -589,7 +589,7 @@ impl Panel {
             self.last = now;
         }
         self.frames += 1;
-        let elapsed = now - self.since;
+        let elapsed = now.saturating_duration_since(self.since);
         if elapsed < EVERY && !(line && elapsed * 2 >= EVERY) {
             return;
         }
@@ -597,21 +597,20 @@ impl Panel {
         self.sample(host, now, elapsed);
     }
 
-    fn log_present(&mut self) {
-        let now = Instant::now();
+    fn log_present(&mut self, now: Instant) {
         let frame = crate::frame::current();
         if input::performance_mark() {
             tracing::info!(target: "victory_gpu::perf", frame, "PLAYER_MARK");
         }
         let counters = Counters::now();
         if let Some((before, previous)) = self.previous_present.replace((now, counters))
-            && now.duration_since(before) >= Duration::from_millis(150)
+            && now.saturating_duration_since(before) >= Duration::from_millis(150)
         {
             let delta = counters.since(previous, 1.0);
             tracing::info!(
                 target: "victory_gpu::perf",
                 frame,
-                interval_ms = now.duration_since(before).as_secs_f64() * 1e3,
+                interval_ms = now.saturating_duration_since(before).as_secs_f64() * 1e3,
                 submit_work_ms = delta[0] / 1e3,
                 gpu_idle_ms = delta[1] / 1e3,
                 dropped_draws = delta[4] as u64,
@@ -1004,8 +1003,12 @@ impl Panel {
     /// Does what the menu asked for.
     fn act(&self, host: &Host, action: Action) {
         match action {
-            Action::Quit => close_title_window(),
+            Action::Quit => {
+                crate::overlay::playtime::checkpoint();
+                close_title_window();
+            }
             Action::Restart => {
+                crate::overlay::playtime::checkpoint();
                 victory_core::restart::request();
                 close_title_window();
             }

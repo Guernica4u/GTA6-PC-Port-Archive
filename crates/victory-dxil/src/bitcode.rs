@@ -267,6 +267,11 @@ pub struct Module {
     /// Declared wave size (32 or 64) when known, used by `opt` to bound
     /// `waveGetLaneIndex` and wave bit counts.
     pub wave_size: Option<u32>,
+    /// Cap non-loop `hoist_heap_handles` hoisting across distant blocks into
+    /// high-handle dominators (enabled on pixel shaders, which run in Wave64
+    /// on RDNA and suffer severe SGPR-to-VGPR spills when dozens of handles
+    /// stay live from Block 0).
+    pub cap_heap_handle_hoist: bool,
     /// [`Module::nonfinite`], made once the joins are complete.
     nonfinite_cache: Option<Vec<bool>>,
 }

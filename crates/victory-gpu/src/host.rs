@@ -8,7 +8,7 @@
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, RECT, WAIT_OBJECT_0, WAIT_TIMEOUT, WPARAM};
 use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -1229,7 +1229,7 @@ fn card_clock_watch(clock: &'static CardClock) {
         // SAFETY: the clock's fence and this thread's event.
         unsafe {
             if clock.fence.SetEventOnCompletion(target, event).is_ok() {
-                WaitForSingleObject(event, INFINITE);
+                wait_card(event);
             }
         }
         seen = target;
@@ -1288,6 +1288,78 @@ pub(crate) static ALIVE: [std::sync::atomic::AtomicU64; 8] = [const { std::sync:
 /// cost 0.68 MB of private memory in run 69: 431 MB for the 632 the title
 /// makes at its start).
 pub(crate) static LISTS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// Parses `VICTORY_SKIP_EMPTY_LISTS`: enabled by default; `0`, `false`,
+/// `off`, or `no` (case-insensitive, trimmed) opts out.
+pub(crate) fn parse_skip_empty_lists(val: Option<&str>) -> bool {
+    match val {
+        None => true,
+        Some(v) => !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"),
+    }
+}
+
+/// Whether untouched host command lists are left out of
+/// `ExecuteCommandLists` (`VICTORY_SKIP_EMPTY_LISTS`; on by default,
+/// `0`/`false`/`off`/`no` disables). A/B-testable in diagnostics builds.
+pub(crate) fn skip_empty_lists() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_SKIP_EMPTY_LISTS") {
+        return on;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_skip_empty_lists(std::env::var("VICTORY_SKIP_EMPTY_LISTS").ok().as_deref()))
+}
+
+/// Whether a host list recording this evidence is left out of its
+/// submission's `ExecuteCommandLists`.
+///
+/// Only a title-owned list is ever left out: the internal lists of ours
+/// (present, card steps, joins, precorded passes) record commands directly
+/// onto the host list without going through the title's deferred work and
+/// must always be submitted. A list with any GPU command or held barrier
+/// ([`crate::host::rec::Rec::has_gpu_work`]), any submission-time step, or
+/// any touched texture state is submitted as before. Skipping is disabled
+/// under per-list GPU timing, which needs every list's commands.
+#[inline]
+pub(crate) const fn should_skip_host_list(
+    enabled: bool,
+    timing_active: bool,
+    layer_owned: bool,
+    has_gpu_work: bool,
+    has_deferred_work: bool,
+    touched: bool,
+) -> bool {
+    enabled && !timing_active && !layer_owned && !has_gpu_work && !has_deferred_work && !touched
+}
+
+/// Since the last frame-rate line: `[skipped, submitted]` host lists
+/// evaluated by [`Host::submit`].
+pub(crate) static SKIP_EMPTY_STATS: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// For the frame-rate line: reports empty host command lists left out of
+/// `ExecuteCommandLists` per frame.
+pub(super) fn skip_empty_line(frames: f64) {
+    let skipped = SKIP_EMPTY_STATS[0].swap(0, Ordering::Relaxed) as f64 / frames;
+    let submitted = SKIP_EMPTY_STATS[1].swap(0, Ordering::Relaxed) as f64 / frames;
+    if skipped > 0.0 {
+        tracing::info!(
+            target: victory_core::logging::STATS_TARGET,
+            "empty host lists skipped per frame (VICTORY_SKIP_EMPTY_LISTS): {skipped:.1} skipped, {submitted:.1} submitted"
+        );
+    }
+}
+
+/// Cuts a submission's pieces at the places in `cuts`, checked against the
+/// `list_len` lists actually submitted: places outside the lists (a part
+/// that starts after everything submitted) are dropped, and places that
+/// collapse together once empty lists were left out are one cut.
+pub(super) fn normalize_cuts(mut cuts: Vec<usize>, list_len: usize) -> Vec<usize> {
+    cuts.retain(|&c| c > 0 && c < list_len);
+    cuts.sort_unstable();
+    cuts.dedup();
+    cuts
+}
 
 /// The process's private bytes (diagnostics: around the making of lists).
 #[cfg(feature = "diagnostics")]
@@ -1365,6 +1437,34 @@ pub(crate) fn release_presenter_for_shutdown(settle: bool) -> bool {
 
 /// The host GPU, created on first use; `None` without one (a run then
 /// behaves as before: nothing executes).
+/// Waits for `event` while checking once a second that the card is still
+/// there: a removed device ends the run with the reason, and a wait of 60 s
+/// is treated as a hang instead of sitting there until the title's own
+/// watchdog ends it with no reason.
+#[cfg(windows)]
+pub(crate) fn wait_card(event: HANDLE) {
+    let mut seconds = 0u32;
+    loop {
+        let r = unsafe { WaitForSingleObject(event, 1000) };
+        if r == WAIT_OBJECT_0 {
+            return;
+        }
+        if r != WAIT_TIMEOUT {
+            fail(format_args!("waiting for the card failed ({r:?})"));
+        }
+        seconds += 1;
+        if let Some(host) = host() {
+            // SAFETY: a plain query on this process's device.
+            if let Err(e) = unsafe { host.device.GetDeviceRemovedReason() } {
+                fail(format_args!("the card was removed while waiting for it ({e})"));
+            }
+        }
+        if seconds >= 60 {
+            fail(format_args!("the card did not finish in {seconds} s"));
+        }
+    }
+}
+
 pub(crate) fn host() -> Option<&'static Host> {
     HOST.get_or_init(|| match create() {
         Ok(host) => Some(host),
@@ -1377,6 +1477,11 @@ pub(crate) fn host() -> Option<&'static Host> {
 }
 
 fn create() -> windows::core::Result<Host> {
+    // Before anything is made: GPU upload heaps on a Windows version that does
+    // not offer them need the runtime's experimental feature asked for first
+    // (`crate::device::enable_upload_heaps_before_first_device`, Darner forge
+    // #859). Idempotent, and already done by `victory run`'s main.
+    crate::device::enable_upload_heaps_before_first_device();
     // SAFETY: plain D3D12 object creation with valid descriptions.
     unsafe {
         // The debug layer only in builds with diagnostics.
@@ -2085,6 +2190,190 @@ struct TwinUse {
     /// The depth plane's twin holds what the plane lacks although the list
     /// copied the twins since: the plane's pass waits for the list's close.
     late: bool,
+}
+
+/// Whether a depth clear covers the whole of its view: depth only (not the
+/// stencil plane), no rectangle, and a depth value the clear writes (NaN is
+/// no depth value).
+fn depth_clear_is_full(flags: u32, depth: f32, count: u32) -> bool {
+    flags == 1 && count == 0 && (0.0..=1.0).contains(&depth)
+}
+
+/// Whether a depth view covers the whole of its texture: one plane (no
+/// stencil), one mip, one slice, one sample, the first mip, of a 16- or
+/// 32-bit depth format. Only then does a clear of the view overwrite every
+/// texel of the texture. (The host copy is typeless and the view typed, for
+/// the depth formats a twin is made for: R16 and R32; or both are typed.)
+fn full_depth_view(d: &D3D12_RESOURCE_DESC, v: &D3D12_DEPTH_STENCIL_VIEW_DESC) -> bool {
+    let one_plane = matches!(
+        (d.Format, v.Format),
+        (DXGI_FORMAT_R16_TYPELESS, DXGI_FORMAT_D16_UNORM)
+            | (DXGI_FORMAT_D16_UNORM, DXGI_FORMAT_D16_UNORM)
+            | (DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_D32_FLOAT)
+            | (DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_D32_FLOAT)
+    );
+    d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && d.Width != 0
+        && d.Height != 0
+        && d.DepthOrArraySize == 1
+        && d.MipLevels == 1
+        && d.SampleDesc.Count == 1
+        && one_plane
+        && v.ViewDimension == D3D12_DSV_DIMENSION_TEXTURE2D
+        && v.Flags == D3D12_DSV_FLAG_NONE
+        // SAFETY: the view dimension was checked to be a 2D texture.
+        && unsafe { v.Anonymous.Texture2D.MipSlice } == 0
+}
+
+/// Whether the clear a list records makes the copy of the old depth contents
+/// dead: a full depth clear through the live texture's exact full-view DSV,
+/// with no stencil plane that the depth clear leaves alone.
+fn clear_overwrites_depth(
+    flags: u32,
+    depth: f32,
+    count: u32,
+    live_texture: bool,
+    full_view: bool,
+    stencil_plane: bool,
+) -> bool {
+    live_texture && full_view && !stencil_plane && depth_clear_is_full(flags, depth, count)
+}
+
+#[cfg(test)]
+mod twin_clear_tests {
+    use super::{clear_overwrites_depth, depth_clear_is_full, full_depth_view};
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_DEPTH_STENCIL_VIEW_DESC, D3D12_DEPTH_STENCIL_VIEW_DESC_0, D3D12_DSV_DIMENSION_TEXTURE2D,
+        D3D12_DSV_DIMENSION_TEXTURE2DARRAY, D3D12_DSV_FLAG_NONE, D3D12_DSV_FLAG_READ_ONLY_DEPTH,
+        D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        D3D12_TEX2D_DSV,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::{
+        DXGI_FORMAT, DXGI_FORMAT_D16_UNORM, DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_D32_FLOAT_S8X24_UINT,
+        DXGI_FORMAT_R16_TYPELESS, DXGI_FORMAT_R32_TYPELESS, DXGI_SAMPLE_DESC,
+    };
+
+    fn texture(format: DXGI_FORMAT) -> D3D12_RESOURCE_DESC {
+        D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 1024,
+            Height: 1024,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: format,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        }
+    }
+
+    fn view(format: DXGI_FORMAT) -> D3D12_DEPTH_STENCIL_VIEW_DESC {
+        D3D12_DEPTH_STENCIL_VIEW_DESC {
+            Format: format,
+            ViewDimension: D3D12_DSV_DIMENSION_TEXTURE2D,
+            Flags: D3D12_DSV_FLAG_NONE,
+            Anonymous: D3D12_DEPTH_STENCIL_VIEW_DESC_0 {
+                Texture2D: D3D12_TEX2D_DSV { MipSlice: 0 },
+            },
+        }
+    }
+
+    /// Only a full depth clear, of this live texture, through its exact full
+    /// view, leaves no texel of the old contents for the twin copy.
+    #[test]
+    fn only_a_whole_depth_clear_overwrites_every_texel() {
+        assert!(depth_clear_is_full(1, 0.0, 0));
+        assert!(depth_clear_is_full(1, 0.5, 0));
+        assert!(depth_clear_is_full(1, 1.0, 0));
+        assert!(!depth_clear_is_full(3, 0.5, 0), "the stencil plane too");
+        assert!(!depth_clear_is_full(2, 0.5, 0), "stencil alone");
+        assert!(!depth_clear_is_full(1, 0.5, 1), "one rectangle");
+        assert!(!depth_clear_is_full(1, -0.5, 0), "outside the depth range");
+        assert!(!depth_clear_is_full(1, 1.5, 0), "outside the depth range");
+        assert!(!depth_clear_is_full(1, f32::NAN, 0), "NaN is no depth value");
+        let overwrites = clear_overwrites_depth;
+        assert!(overwrites(1, 0.5, 0, true, true, false));
+        assert!(!overwrites(1, 0.5, 0, false, true, false), "another texture");
+        assert!(!overwrites(1, 0.5, 0, true, false, false), "a partial view");
+        assert!(!overwrites(1, 0.5, 0, true, true, true), "a stencil plane's twin");
+        assert!(!overwrites(3, 0.5, 0, true, true, false), "not a whole depth clear");
+        assert!(!overwrites(1, 0.5, 1, true, true, false), "some rectangles");
+    }
+
+    /// The depth formats a twin is made for, and only a one-plane, one-mip,
+    /// one-slice, one-sample view of them, at the first mip.
+    #[test]
+    fn a_full_depth_view_is_one_plane_mip_slice_and_sample() {
+        for (texture_format, view_format) in [
+            (DXGI_FORMAT_R16_TYPELESS, DXGI_FORMAT_D16_UNORM),
+            (DXGI_FORMAT_D16_UNORM, DXGI_FORMAT_D16_UNORM),
+            (DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_D32_FLOAT),
+            (DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_D32_FLOAT),
+        ] {
+            assert!(
+                full_depth_view(&texture(texture_format), &view(view_format)),
+                "{texture_format:?} cleared through {view_format:?}"
+            );
+        }
+        // A depth format with a stencil plane is not one plane.
+        assert!(!full_depth_view(
+            &texture(DXGI_FORMAT_R32_TYPELESS),
+            &view(DXGI_FORMAT_D32_FLOAT_S8X24_UINT),
+        ));
+        // Another format family than the texture's.
+        assert!(!full_depth_view(
+            &texture(DXGI_FORMAT_R32_TYPELESS),
+            &view(DXGI_FORMAT_D16_UNORM),
+        ));
+        // More than one of something: the clear leaves some of it.
+        let full = view(DXGI_FORMAT_D32_FLOAT);
+        let more = [
+            (
+                "mips",
+                D3D12_RESOURCE_DESC { MipLevels: 2, ..texture(DXGI_FORMAT_R32_TYPELESS) },
+            ),
+            (
+                "slices",
+                D3D12_RESOURCE_DESC { DepthOrArraySize: 2, ..texture(DXGI_FORMAT_R32_TYPELESS) },
+            ),
+            (
+                "samples",
+                D3D12_RESOURCE_DESC {
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 4, Quality: 0 },
+                    ..texture(DXGI_FORMAT_R32_TYPELESS)
+                },
+            ),
+            ("no width", D3D12_RESOURCE_DESC { Width: 0, ..texture(DXGI_FORMAT_R32_TYPELESS) }),
+            ("no height", D3D12_RESOURCE_DESC { Height: 0, ..texture(DXGI_FORMAT_R32_TYPELESS) }),
+            (
+                "not a texture",
+                D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                    ..texture(DXGI_FORMAT_R32_TYPELESS)
+                },
+            ),
+        ];
+        for (what, desc) in more {
+            assert!(!full_depth_view(&desc, &full), "{what}");
+        }
+        let mut array_view = view(DXGI_FORMAT_D32_FLOAT);
+        array_view.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2DARRAY;
+        assert!(
+            !full_depth_view(&texture(DXGI_FORMAT_R32_TYPELESS), &array_view),
+            "an array view"
+        );
+        let mut read_only = view(DXGI_FORMAT_D32_FLOAT);
+        read_only.Flags = D3D12_DSV_FLAG_READ_ONLY_DEPTH;
+        assert!(
+            !full_depth_view(&texture(DXGI_FORMAT_R32_TYPELESS), &read_only),
+            "a read-only view"
+        );
+        let mut second_mip = view(DXGI_FORMAT_D32_FLOAT);
+        second_mip.Anonymous.Texture2D.MipSlice = 1;
+        assert!(
+            !full_depth_view(&texture(DXGI_FORMAT_R32_TYPELESS), &second_mip),
+            "not the first mip"
+        );
+    }
 }
 
 /// The pass that draws the twin of a depth plane into the plane: one
@@ -3083,6 +3372,28 @@ struct Deferred {
 }
 
 impl Deferred {
+    /// Whether anything recorded since the list was opened leaves the
+    /// submission work to do: steps to run on this side, uploads to hold,
+    /// bottom-of-pipe writes, read-backs, or host objects to keep alive.
+    /// A list without any of it works only through its GPU commands
+    /// ([`crate::host::rec::Rec::has_gpu_work`]), or not at all.
+    fn has_submission_work(&self) -> bool {
+        !(self.copies.is_empty()
+            && self.uploads.is_empty()
+            && self.kept.is_empty()
+            && self.held.is_empty()
+            && self.textures.is_empty()
+            && self.writes.is_empty()
+            && self.backs.is_empty()
+            && self.texture_backs.is_empty()
+            && self.copied_into.is_empty()
+            && self.filled.is_empty()
+            && self.back_wanted.is_empty()
+            && self.indirect_readable == 0
+            && !self.has_placed
+            && !self.budget_zeroed)
+    }
+
     /// Holds `buffer` (`size` bytes of upload memory) until the list is
     /// reset.
     fn hold_upload(&mut self, buffer: ID3D12Resource, size: u64) {
@@ -3733,7 +4044,7 @@ enum Late {
     /// A bottom-of-pipe write of the flight before it: address, what, bytes.
     Write(usize, crate::queue::Written, usize),
     /// A fence (its address) signalled behind the flights before it.
-    Signal(usize, u64),
+    Signal(crate::fence::FenceRef, u64),
 }
 
 struct Line {
@@ -4426,9 +4737,34 @@ fn split<T>(lists: Vec<T>, order: Vec<usize>, cut: usize) -> Result<[Run<T>; 2],
 }
 
 /// A fence signal on a queue ([`late`]): goes behind the flights in the
-/// air, if there are any, and is set when they are settled. Whether it
-/// did; if not the caller sets the fence now.
-pub(crate) fn late_signal(fence: usize, value: u64) -> bool {
+/// air, if there are any, and is set when they are settled. The signal
+/// takes the ownership of `fence` (a reference the caller already has):
+/// queued, the line keeps it; not queued, it comes back for the caller to
+/// set the fence now, so the common immediate path retains nothing extra.
+pub(crate) fn late_signal(
+    fence: crate::fence::FenceRef,
+    value: u64,
+) -> Result<(), crate::fence::FenceRef> {
+    if !late() {
+        return Err(fence);
+    }
+    let mut line = line();
+    if line.line.is_empty() && !line.settling {
+        return Err(fence);
+    }
+    line.line.push(Late::Signal(fence, value));
+    LATE_STATS[14].fetch_add(1, Ordering::Relaxed);
+    drop(line);
+    // A signal alone (behind a settle under way) has no flight to wake
+    // the helper thread for it.
+    LINE_MOVED.notify_one();
+    RELAY_MOVED.notify_one();
+    Ok(())
+}
+
+/// [`late_signal`] for a caller that does not own a reference (the title's
+/// queue still does): a reference is retained only if the signal is queued.
+pub(crate) fn late_signal_borrowed(fence: crate::object::This, value: u64) -> bool {
     if !late() {
         return false;
     }
@@ -4436,7 +4772,7 @@ pub(crate) fn late_signal(fence: usize, value: u64) -> bool {
     if line.line.is_empty() && !line.settling {
         return false;
     }
-    line.line.push(Late::Signal(fence, value));
+    line.line.push(Late::Signal(crate::fence::FenceRef::retain(fence), value));
     LATE_STATS[14].fetch_add(1, Ordering::Relaxed);
     drop(line);
     // A signal alone (behind a settle under way) has no flight to wake
@@ -4639,7 +4975,7 @@ fn late_helper() {
                 {
                     #[cfg(feature = "diagnostics")]
                     let _card = crate::timeline::card_wait(Some(target[q]));
-                    WaitForSingleObject(event, INFINITE);
+                    wait_card(event);
                 }
             }
         }
@@ -4807,7 +5143,7 @@ fn relay_worker() {
                 // SAFETY: the host queue's fence and this thread's event.
                 let waited = unsafe {
                     host.fence_of(queue).SetEventOnCompletion(target, event).map(|()| {
-                        WaitForSingleObject(event, INFINITE);
+                        wait_card(event);
                     })
                 };
                 if waited.is_err() {
@@ -5072,6 +5408,7 @@ mod place;
 pub(crate) mod prep;
 pub(crate) mod preludes;
 pub(crate) mod rec;
+mod present_stage;
 mod send;
 mod send_stage;
 mod upq;
@@ -5576,6 +5913,19 @@ mod segment_tight {
     }
 }
 
+/// Host Variable Rate Shading capabilities queried via `D3D12_OPTIONS6` / `OPTIONS10`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct VrsCaps {
+    /// 0 = unsupported or disabled (`VICTORY_VRS=0`), 1 = Tier 1, 2 = Tier 2.
+    pub(crate) tier: u8,
+    /// Tier-2 shading-rate image tile dimension in pixels (typically 8 or 16; 0 if Tier < 2).
+    pub(crate) tile_size: u32,
+    /// `D3D12_OPTIONS6::AdditionalShadingRatesSupported` (2x4, 4x2, 4x4).
+    pub(crate) additional_rates: bool,
+    /// `D3D12_OPTIONS10::VariableRateShadingSumCombinerSupported`.
+    pub(crate) sum_combiner: bool,
+}
+
 impl Host {
     /// Whether the host runs mesh shaders at shader model 6.6 (translated
     /// mesh shaders need both); logged once.
@@ -5630,6 +5980,67 @@ impl Host {
             let supported = ok && options.DepthBoundsTestSupported.as_bool();
             tracing::info!(supported, "host depth bounds support");
             supported
+        })
+    }
+
+    /// Host Variable Rate Shading capabilities (`D3D12_OPTIONS6` / `OPTIONS10`),
+    /// queried and logged once. Setting `VICTORY_VRS=0` forces tier 0 (disabled).
+    pub(crate) fn vrs_caps(&self) -> VrsCaps {
+        static CAPS: OnceLock<VrsCaps> = OnceLock::new();
+        *CAPS.get_or_init(|| {
+            let disabled = std::env::var("VICTORY_VRS")
+                .ok()
+                .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false"));
+            if disabled {
+                tracing::info!("host variable rate shading disabled (VICTORY_VRS=0)");
+                return VrsCaps::default();
+            }
+            let mut o6 = D3D12_FEATURE_DATA_D3D12_OPTIONS6::default();
+            // SAFETY: writes `o6` of the given size.
+            let ok6 = unsafe {
+                self.device
+                    .CheckFeatureSupport(
+                        D3D12_FEATURE_D3D12_OPTIONS6,
+                        (&raw mut o6).cast(),
+                        size_of_val(&o6) as u32,
+                    )
+                    .is_ok()
+            };
+            let tier = if ok6 {
+                match o6.VariableShadingRateTier {
+                    D3D12_VARIABLE_SHADING_RATE_TIER_1 => 1,
+                    D3D12_VARIABLE_SHADING_RATE_TIER_2 => 2,
+                    _ => 0,
+                }
+            } else {
+                0
+            };
+            let mut o10 = D3D12_FEATURE_DATA_D3D12_OPTIONS10::default();
+            // SAFETY: writes `o10` of the given size.
+            let ok10 = tier >= 2
+                && unsafe {
+                    self.device
+                        .CheckFeatureSupport(
+                            D3D12_FEATURE_D3D12_OPTIONS10,
+                            (&raw mut o10).cast(),
+                            size_of_val(&o10) as u32,
+                        )
+                        .is_ok()
+                };
+            let caps = VrsCaps {
+                tier,
+                tile_size: if tier >= 2 { o6.ShadingRateImageTileSize } else { 0 },
+                additional_rates: ok6 && o6.AdditionalShadingRatesSupported.as_bool(),
+                sum_combiner: ok10 && o10.VariableRateShadingSumCombinerSupported.as_bool(),
+            };
+            tracing::info!(
+                tier = caps.tier,
+                tile_size = caps.tile_size,
+                additional_rates = caps.additional_rates,
+                sum_combiner = caps.sum_combiner,
+                "host variable rate shading support (D3D12_OPTIONS6)"
+            );
+            caps
         })
     }
 
@@ -6047,42 +6458,44 @@ impl Host {
                     if !sent.is_empty() {
                         list.ResourceBarrier(&sent);
                     }
-                    list.SetComputeRootSignature(&work.root);
-                    list.SetPipelineState(&work.pso);
-                    list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
-                    for (shadow, ranges) in &dirty {
-                        let (Some((_, Some(before), _)), size) = (shadow.card_sides(), shadow.card_hash_size()) else {
-                            continue;
-                        };
-                        // No twin (it cost the card the copy's size again,
-                        // 399 MB in run 75): `before` holds a 128-bit hash
-                        // of each 64 KiB piece. The pieces just sent up are
-                        // hashed again, all of them the first time; the
-                        // compare after the lists hashes the declared
-                        // pieces and flags those whose hash is another.
-                        list.SetComputeRootShaderResourceView(1, shadow.buffer.GetGPUVirtualAddress() + shadow.card_offset());
-                        list.SetComputeRootUnorderedAccessView(2, before.GetGPUVirtualAddress());
-                        let joins = rehash_runs() || own.is_some();
-                        let runs: Vec<crate::shadow::CardSpan> = if whole.iter().any(|s| Arc::ptr_eq(s, shadow)) {
-                            vec![shadow.card_run(0, usize::MAX)]
-                        } else {
-                            // (In order: the next of the same piece, of the
-                            // tens of thousands there are, says nothing.)
-                            let mut runs: Vec<crate::shadow::CardSpan> = Vec::new();
-                            for run in ranges.iter().map(|&(a, b)| shadow.card_run(a, b)) {
-                                match runs.last_mut() {
-                                    Some(last) if joins && (last.first, last.pieces) == (run.first, run.pieces) => last.to = last.to.max(run.to),
-                                    _ => runs.push(run),
+                    if dirty.iter().any(|(s, _)| s.card_sides().is_some_and(|(_, b, _)| b.is_some())) {
+                        list.SetComputeRootSignature(&work.root);
+                        list.SetPipelineState(&work.pso);
+                        list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
+                        for (shadow, ranges) in &dirty {
+                            let (Some((_, Some(before), _)), size) = (shadow.card_sides(), shadow.card_hash_size()) else {
+                                continue;
+                            };
+                            // No twin (it cost the card the copy's size again,
+                            // 399 MB in run 75): `before` holds a 128-bit hash
+                            // of each 64 KiB piece. The pieces just sent up are
+                            // hashed again, all of them the first time; the
+                            // compare after the lists hashes the declared
+                            // pieces and flags those whose hash is another.
+                            list.SetComputeRootShaderResourceView(1, shadow.buffer.GetGPUVirtualAddress() + shadow.card_offset());
+                            list.SetComputeRootUnorderedAccessView(2, before.GetGPUVirtualAddress());
+                            let joins = rehash_runs() || own.is_some();
+                            let runs: Vec<crate::shadow::CardSpan> = if whole.iter().any(|s| Arc::ptr_eq(s, shadow)) {
+                                vec![shadow.card_run(0, usize::MAX)]
+                            } else {
+                                // (In order: the next of the same piece, of the
+                                // tens of thousands there are, says nothing.)
+                                let mut runs: Vec<crate::shadow::CardSpan> = Vec::new();
+                                for run in ranges.iter().map(|&(a, b)| shadow.card_run(a, b)) {
+                                    match runs.last_mut() {
+                                        Some(last) if joins && (last.first, last.pieces) == (run.first, run.pieces) => last.to = last.to.max(run.to),
+                                        _ => runs.push(run),
+                                    }
                                 }
+                                runs
+                            };
+                            // The same pieces in fewer passes (`rehash_runs`).
+                            let runs = if joins { crate::shadow::joined_piece_runs(runs) } else { runs };
+                            CARD_PASSES[0].fetch_add(runs.len() as u64, Ordering::Relaxed);
+                            CARD_PASSES[1].fetch_add(runs.iter().map(|r| u64::from(r.pieces)).sum::<u64>(), Ordering::Relaxed);
+                            for run in runs {
+                                card_pass(list, &run, size as u32, 0, 0);
                             }
-                            runs
-                        };
-                        // The same pieces in fewer passes (`rehash_runs`).
-                        let runs = if joins { crate::shadow::joined_piece_runs(runs) } else { runs };
-                        CARD_PASSES[0].fetch_add(runs.len() as u64, Ordering::Relaxed);
-                        CARD_PASSES[1].fetch_add(runs.iter().map(|r| u64::from(r.pieces)).sum::<u64>(), Ordering::Relaxed);
-                        for run in runs {
-                            card_pass(list, &run, size as u32, 0, 0);
                         }
                     }
                     list.Close()?;
@@ -6509,7 +6922,7 @@ impl Host {
                     fence.SetEventOnCompletion(sent, event)?;
                     #[cfg(feature = "diagnostics")]
                     let _card = crate::timeline::card_wait(None);
-                    WaitForSingleObject(event, INFINITE);
+                    wait_card(event);
                     return Ok(behind);
                 }
                 // In the order of the queue: the sends of title bytes so
@@ -6524,7 +6937,7 @@ impl Host {
                 fence.SetEventOnCompletion(sent, event)?;
                 #[cfg(feature = "diagnostics")]
                 let _card = crate::timeline::card_wait(None);
-                WaitForSingleObject(event, INFINITE);
+                wait_card(event);
                 Ok(after)
             })()
         };
@@ -6723,7 +7136,7 @@ impl Host {
                     crate::land::spent(crate::land::stat::TOLD, telling)
                 }
                 Late::Signal(fence, value) => {
-                    crate::fence::set(fence as crate::object::This, value);
+                    crate::fence::set(fence.as_this(), value);
                     crate::land::spent(crate::land::stat::TOLD, telling)
                 }
             };
@@ -6878,7 +7291,7 @@ impl Host {
                     self.queue.Signal(&self.fence, *submitted)?;
                     self.fence.SetEventOnCompletion(*submitted, self.event)?;
                     let was_working = working(false);
-                    WaitForSingleObject(self.event, INFINITE);
+                    wait_card(self.event);
                     stood(waiting);
                     working(was_working);
                     Ok(())
@@ -6951,7 +7364,7 @@ impl Host {
     pub(crate) fn execute(&self, runs: &[&HostList]) {
         // Behind what the title's queues were given before it.
         crate::queue::before_sync();
-        let _ = self.submit(runs, &[], false);
+        let _ = self.submit(runs, &[], false, None);
     }
 
     /// A queue's submission with [`late`]: the host lists `lists`, taken
@@ -7059,7 +7472,7 @@ impl Host {
         }
         let sent = {
             let runs: Vec<&HostList> = order.iter().map(|&i| lists[i].host()).collect();
-            self.submit(&runs, parts, true)
+            self.submit(&runs, parts, true, None)
         };
         let Some((mut submitted, sent)) = sent else {
             // (Not reached: a submission sent ahead always comes back.)
@@ -7140,11 +7553,24 @@ impl Host {
         self.execute_owns(&[list])
     }
 
+    /// [`Host::execute_own`] paired with a deferred present reservation
+    /// ([`present_stage`]): skips `send_stage::drain()` on `victory-submit`
+    /// and runs `present` inline on `victory-send` immediately after
+    /// `victory-send` executes `list` and signals `host.fence`.
+    fn execute_own_present(&self, list: &HostList, present: present_stage::Ticket) -> u64 {
+        self.execute_owns_inner(&[list], Some(present))
+    }
+
     /// [`Host::execute_own`] of several lists, in order.
     fn execute_owns(&self, lists: &[&HostList]) -> u64 {
+        self.execute_owns_inner(lists, None)
+    }
+
+    fn execute_owns_inner(&self, lists: &[&HostList], post_present: Option<present_stage::Ticket>) -> u64 {
+        let has_post_present = post_present.is_some();
         late_threads();
         OWN_LIST.set(own_needs_no_records());
-        let submitted = self.submit(lists, &[], true);
+        let submitted = self.submit(lists, &[], true, post_present);
         OWN_LIST.set(false);
         let Some((submitted, sent)) = submitted else {
             return 0;
@@ -7184,9 +7610,13 @@ impl Host {
         RELAY_MOVED.notify_one();
         // With the send stage: release `submitted` before draining so nothing
         // waits on the submission lock while the copy finishes queuing ahead
-        // of DXGI's Present.
+        // of DXGI's Present. When `post_present` is attached, `victory-send`
+        // runs `Present` inline right after executing the copy, so
+        // `victory-submit` does not stall in `send_stage::drain()`.
         drop(submitted);
-        send_stage::drain();
+        if !has_post_present {
+            send_stage::drain();
+        }
         number
     }
 
@@ -7257,7 +7687,7 @@ impl Host {
                                     working(false);
                                     #[cfg(feature = "diagnostics")]
                                     let _card = crate::timeline::card_wait(Some(t));
-                                    WaitForSingleObject(self.event, INFINITE);
+                                    wait_card(self.event);
                                     stood(waiting);
                                     working(true);
                                 }
@@ -7340,7 +7770,7 @@ impl Host {
                         let _write_guard = crate::watch::our_write_guard(at, bytes);
                         what.write(at as *mut u8, bytes);
                     }
-                    Late::Signal(fence, value) => crate::fence::set(fence as crate::object::This, value),
+                    Late::Signal(fence, value) => crate::fence::set(fence.as_this(), value),
                 }
             }
             if last > 0 {
@@ -7473,8 +7903,14 @@ impl Host {
     unsafe fn send_parts_as(&self, queue: usize, lists: &[Option<ID3D12CommandList>], cuts: Vec<usize>, value: u64, join: bool) {
         // (The textures on their way to the card first, for a moment at most.)
         crate::texture::ahead::land();
+        if lists.is_empty() {
+            // Every list of the submission was empty and left out
+            // (`VICTORY_SKIP_EMPTY_LISTS`): nothing to execute. The caller
+            // still signals the fence behind it.
+            return;
+        }
         let target_queue = self.queue_of(queue);
-        let cuts: Vec<usize> = cuts.into_iter().filter(|&c| c > 0 && c < lists.len()).collect();
+        let cuts: Vec<usize> = normalize_cuts(cuts, lists.len());
         if join
             && !cuts.is_empty()
             && let Some(joints) = joints::take(self, queue, cuts.len(), value)
@@ -7508,7 +7944,13 @@ impl Host {
     /// `parts`: the lists of `runs` at which another part begins
     /// ([`joins`]): those go to the queue in calls of their own, one after the
     /// other, as they would have.
-    fn submit<'a>(&'a self, runs: &[&HostList], parts: &[(usize, bool)], late: bool) -> Option<(std::sync::MutexGuard<'a, u64>, Sent)> {
+    fn submit<'a>(
+        &'a self,
+        runs: &[&HostList],
+        parts: &[(usize, bool)],
+        late: bool,
+        post_present: Option<present_stage::Ticket>,
+    ) -> Option<(std::sync::MutexGuard<'a, u64>, Sent)> {
         // Any submission carrying a one-shot linear RT capture (e.g. phone photo
         // or selfie) lands synchronously so CPU encoders reading 2 frames later
         // never race ahead of GPU completion.
@@ -7880,12 +8322,23 @@ impl Host {
         let mut prelude_plans: Vec<(usize, PreludePlan)> = Vec::new();
         #[cfg_attr(not(feature = "diagnostics"), allow(clippy::unused_enumerate_index))]
         for (_run, list) in runs.iter().enumerate() {
-            let uploads = list.run_deferred(&mut batch, &air, valid_fills, |i| own.as_ref().is_some_and(|own| own.takes(list, i)));
+            let (uploads, had_deferred) = list.run_deferred(&mut batch, &air, valid_fills, |i| {
+                own.as_ref().is_some_and(|own| own.takes(list, i))
+            });
             if let Some(t) = touch.as_mut()
                 && !uploads.is_empty()
             {
                 t.has_uploads = true;
             }
+            // An internal list of ours is always submitted: the card's steps,
+            // and the present's/upscaler's/frame generation's own lists
+            // (`OWN_LIST`, whose records the title's heaps do not need).
+            let layer_owned =
+                OWN_LIST.get() || own.as_ref().is_some_and(|own| std::ptr::eq(own.list(), *list));
+            // Decided after the steps have run: its close may have queued work
+            // (texture read-backs, the card's budget, late refreshes), and the
+            // prelude carrying its texture transitions is made below.
+            let skippable = list.skippable(layer_owned, had_deferred);
             firsts.push(lists.len());
             #[cfg(feature = "diagnostics")]
             let preluding = std::time::Instant::now();
@@ -7903,6 +8356,15 @@ impl Host {
             }
             #[cfg(feature = "diagnostics")]
             SPLIT[17].fetch_add(preluding.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            if skippable {
+                // Left out of `ExecuteCommandLists`: it recorded no GPU command
+                // and every submission-time step ran above. Its place stays in
+                // `firsts` so the submission's parts still cut at the right
+                // lists, and it stays in `runs` for allocator recycling.
+                SKIP_EMPTY_STATS[0].fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+            SKIP_EMPTY_STATS[1].fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
             marks.push((
                 lists.len(),
@@ -7911,7 +8373,7 @@ impl Host {
                     _ => crate::copystat::Timed::Title(_run),
                 },
             ));
-            lists.push(list.list.cast().ok());
+            lists.push(list.list.as_command_list().ok());
         }
         batch.fill();
         stage.next("submit: the last refreshes");
@@ -7926,7 +8388,7 @@ impl Host {
             let kind = spans::title_kind();
             crate::flashrec::goes(|| format!("run {this_submission} kind {kind} of {} lists, parts at {parts:?}", runs.len()));
             for list in runs {
-                crate::flashrec::list_goes(list.list.as_raw() as usize, || list.said_briefly());
+                crate::flashrec::list_goes(list.list.raw(), || list.said_briefly());
             }
         }
         #[cfg(feature = "diagnostics")]
@@ -8138,19 +8600,22 @@ impl Host {
                 firsts.iter_mut().for_each(|first| *first += 1);
                 prelude_plans.iter_mut().for_each(|(i, _)| *i += 1);
             }
-            let mut cuts: Vec<usize> = waited_parts.iter().filter_map(|&n| firsts.get(n).copied()).collect();
-            // The compare list goes in its own ExecuteCommandLists call: promoted to
-            // COPY_DEST by an earlier list of the same call, a buffer it reads as a
-            // root SRV is in an invalid state (debug layer id 538), which removes the
-            // device on RDNA 2 (RX 6800 XT) about 15 s into play.
-            if let Some(check) = card.as_ref().and_then(|c| c.check.as_ref())
-                && let Some(at) = lists.iter().position(|l| l.as_ref() == Some(check))
-                && at > 0
-                && !cuts.contains(&at)
-            {
-                cuts.push(at);
-                cuts.sort_unstable();
-            }
+            // The places the submission's parts cut at, checked against the
+            // lists actually submitted: empty lists left out above may collapse
+            // two parts onto one place, or leave a part with no list of its own.
+            let cuts: Vec<usize> = {
+                let mut cuts: Vec<usize> = waited_parts.iter().filter_map(|&n| firsts.get(n).copied()).collect();
+                // The compare list goes in its own ExecuteCommandLists call: promoted to
+                // COPY_DEST by an earlier list of the same call, a buffer it reads as a
+                // root SRV is in an invalid state (debug layer id 538), which removes the
+                // device on RDNA 2 (RX 6800 XT) about 15 s into play.
+                if let Some(check) = card.as_ref().and_then(|c| c.check.as_ref())
+                    && let Some(at) = lists.iter().position(|l| l.as_ref() == Some(check))
+                {
+                    cuts.push(at);
+                }
+                normalize_cuts(cuts, lists.len())
+            };
             if gpu_timings::on() {
                 for l in runs {
                     l.mark_submitted();
@@ -8176,6 +8641,7 @@ impl Host {
                     cuts,
                     submission: this_submission,
                     value: this_fence,
+                    post_present,
                     #[cfg(feature = "diagnostics")]
                     stamp,
                 });
@@ -8200,6 +8666,9 @@ impl Host {
                 stage.next("submit: noting what is in the air");
                 if let Err(e) = signalled {
                     fail(format_args!("a submission sent ahead could not be followed by a signal ({e})"));
+                }
+                if let Some(present) = post_present {
+                    present.run();
                 }
             }
             #[cfg(feature = "diagnostics")]
@@ -8260,7 +8729,9 @@ impl Host {
             let started = std::time::Instant::now();
             // SAFETY: closed lists; the fence and event are ours.
             unsafe {
-                self.queue.ExecuteCommandLists(group);
+                if !group.is_empty() {
+                    self.queue.ExecuteCommandLists(group);
+                }
                 self.card_sent();
                 let waited = self
                     .queue
@@ -8273,7 +8744,7 @@ impl Host {
                         working(false);
                         #[cfg(feature = "diagnostics")]
                         let _card = crate::timeline::card_wait(Some(*submitted));
-                        WaitForSingleObject(self.event, INFINITE);
+                        wait_card(self.event);
                         stood(started);
                         working(true);
                     }
@@ -8346,6 +8817,9 @@ impl Host {
                 self.removal_data(runs),
                 last_notes(runs)
             ));
+        }
+        if let Some(present) = post_present {
+            present.run();
         }
         submitting(3, runs.len());
         stage.next("submit: copying back");
@@ -8800,7 +9274,7 @@ impl HostList {
             }
         }
         // SAFETY: our list.
-        if let Err(e) = unsafe { self.list.Close() } {
+        if let Err(e) = unsafe { self.list.close() } {
             fail(format_args!(
                 "a host command list did not close ({e}): a command recorded into it was invalid"
             ));
@@ -8830,7 +9304,7 @@ impl HostList {
 
     /// Stable identity of this host list across moves into `Detached` (R2).
     pub(crate) fn id(&self) -> usize {
-        self.list.as_raw() as usize
+        self.list.raw()
     }
 
     /// Attaches an R2 `SubmissionPrep` (and this list's cut part index) to this
@@ -8942,7 +9416,7 @@ impl HostList {
             crate::flash::ran(self);
         }
         #[cfg(feature = "diagnostics")]
-        crate::flashrec::reset(self.list.as_raw() as usize);
+        crate::flashrec::reset(self.list.raw());
         #[cfg(feature = "diagnostics")]
         self.rt_ran();
         self.changed_buffers();
@@ -8990,7 +9464,7 @@ impl HostList {
         let reset = unsafe {
             self.allocator
                 .Reset()
-                .and_then(|()| self.list.Reset(&self.allocator, None))
+                .and_then(|()| self.list.reset(&self.allocator))
         };
         if let Err(e) = reset {
             fail(format_args!("a host command list did not reset ({e})"));
@@ -9136,6 +9610,50 @@ impl HostList {
         colour: bool,
         write: bool,
     ) -> bool {
+        self.twin_use_inner::<false>(resource, colour, write, None)
+    }
+
+    /// A use of title texture `resource` about to be recorded as a depth
+    /// clear ([`crate::list::clear_dsv`]): as [`HostList::twin_use`], with
+    /// the texture, view, flags, depth value and rectangle count of the
+    /// clear that follows it. A clear that overwrites every texel of the
+    /// live depth texture needs no copy of the old contents: they are dead
+    /// before anything reads them. Only an exact full clear of that texture
+    /// through that view does ([`full_depth_view`]); earlier readers keep
+    /// their copy ([`TwinUse::needs`]), and same-list producers and later
+    /// consumers keep their ordering ([`TwinUse::behind`]).
+    pub(crate) fn twin_clear(
+        &self,
+        resource: crate::object::This,
+        texture: &ID3D12Resource,
+        view: Option<&D3D12_DEPTH_STENCIL_VIEW_DESC>,
+        flags: u32,
+        depth: f32,
+        count: u32,
+    ) -> bool {
+        self.twin_use_inner::<true>(
+            resource,
+            false,
+            true,
+            Some((texture, view, flags, depth, count)),
+        )
+    }
+
+    /// `CLEAR`: the caller records a full clear right after this use
+    /// ([`HostList::twin_clear`]); `overwrite` is that clear as given.
+    fn twin_use_inner<const CLEAR: bool>(
+        &self,
+        resource: crate::object::This,
+        colour: bool,
+        write: bool,
+        overwrite: Option<(
+            &ID3D12Resource,
+            Option<&D3D12_DEPTH_STENCIL_VIEW_DESC>,
+            u32,
+            f32,
+            u32,
+        )>,
+    ) -> bool {
         const UNORDERED_ACCESS: u32 = 0x8;
         // Asked for every texture a draw reads: most have no twin.
         let Some(twin) = crate::resource::twin(resource) else {
@@ -9156,11 +9674,47 @@ impl HostList {
                 writing: false,
                 late: false,
             });
+        // A clear of an already-current depth side needs neither admission
+        // nor another copy: the side is overwritten anyway. Earlier readers
+        // keep their copy, and pending writes their ordering.
+        if CLEAR && u.behind[0] == Some(false) {
+            if u.behind[1] != Some(true) {
+                u.behind[1] = Some(true);
+                self.changed_something();
+            }
+            return true;
+        }
         let was = (u.needs, u.behind, u.writing);
+        // The old contents are only dead when the whole live depth texture
+        // is cleared, through the exact view it is cleared by. Any
+        // rectangle, another slice or mip, the stencil plane, MSAA or an
+        // uncertain view keeps them for the copy (`twin.plane` and
+        // `twin.through`: a depth format with a stencil plane has a twin of
+        // that plane too, which this clear does not overwrite).
+        let overwrites = || {
+            CLEAR
+                && overwrite.is_some_and(|(texture, view, flags, depth_value, count)| {
+                    let full_view = view.is_some_and(|view| {
+                        // SAFETY: the caller passes a live texture.
+                        full_depth_view(&unsafe { texture.GetDesc() }, view)
+                    });
+                    clear_overwrites_depth(
+                        flags,
+                        depth_value,
+                        count,
+                        texture.as_raw() == depth.texture.as_raw(),
+                        full_view,
+                        twin.plane.is_some() || twin.through.is_some(),
+                    )
+                })
+        };
         let copy = match u.behind[side] {
-            Some(behind) => behind,
+            Some(false) => false,
+            Some(true) => !overwrites(),
             None => {
-                u.needs[side] = true;
+                if !overwrites() {
+                    u.needs[side] = true;
+                }
                 false
             }
         };
@@ -9650,6 +10204,37 @@ impl HostList {
             && self.twins.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
     }
 
+    /// Whether this closed title-owned host list may be left out of its
+    /// submission's `ExecuteCommandLists` (`VICTORY_SKIP_EMPTY_LISTS`, on by
+    /// default): it recorded no GPU command or barrier, no submission-time
+    /// step was queued by [`HostList::run_deferred`] (`had_deferred`), and no
+    /// texture state or twin was touched (its prelude would carry work).
+    /// `layer_owned`: an internal list of ours that is always submitted.
+    ///
+    /// Skipping the call leaves everything else of the submission intact:
+    /// the list still runs its CPU-side steps, keeps its place in `runs` for
+    /// allocator recycling, and its hudless/prepare notes were already taken.
+    fn skippable(&self, layer_owned: bool, had_deferred: bool) -> bool {
+        #[cfg(feature = "diagnostics")]
+        let timing_active = timing() || gpu_timings::on();
+        #[cfg(not(feature = "diagnostics"))]
+        let timing_active = gpu_timings::on();
+        // Read-only: the list is closed, and no thread records into it now, so
+        // these say what its submission would carry ahead of its commands.
+        // (`untouched()` is not used: it takes the deferred write lock, which
+        // background folding reads on the lists of the next submissions.)
+        let touched = !self.states.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+            || !self.twins.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+        should_skip_host_list(
+            skip_empty_lists(),
+            timing_active,
+            layer_owned,
+            self.list.has_gpu_work(),
+            had_deferred,
+            touched,
+        )
+    }
+
     /// Notes an indirect execution, while device-removed data is kept
     /// ([`indirects`]).
     #[cfg(feature = "diagnostics")]
@@ -9697,7 +10282,7 @@ impl HostList {
     #[inline]
     pub(crate) fn time_pipeline(&self, name: &str) {
         if let Some(timer) = self.list_timer() {
-            timer.mark(&self.list, name);
+            timer.mark(self.list.quiet(), name);
         }
     }
 
@@ -9705,7 +10290,7 @@ impl HostList {
     #[inline]
     pub(crate) fn time_tag(&self, tag: &str) {
         if let Some(timer) = self.list_timer() {
-            timer.mark(&self.list, tag);
+            timer.mark(self.list.quiet(), tag);
         }
     }
 
@@ -9738,7 +10323,7 @@ impl HostList {
         let refreshes = deferred.copies.iter().filter(|s| matches!(s, Step::Refresh(..))).count();
         format!(
             "{:#x} steps {} refreshes {refreshes} programs {} writes [{}]",
-            self.list.as_raw() as usize,
+            self.list.raw(),
             deferred.copies.len(),
             deferred.programs.said(),
             writes.join(" ")
@@ -9932,32 +10517,43 @@ impl HostList {
     /// `len` bytes of upload memory (256-byte aligned) until the list is
     /// reset: the host GPU address and the CPU pointer.
     pub(crate) fn scratch(&self, len: u64) -> Option<(u64, *mut u8)> {
-        let (buffer, at, data) = self.scratch_at(len)?;
-        // SAFETY: a live buffer.
-        Some((unsafe { buffer.GetGPUVirtualAddress() } + at, data))
+        self.scratch_with(len, |_, gpu, _, data| (gpu, data))
     }
 
-    /// [`HostList::scratch`] and the buffer it lies in, for a descriptor
-    /// slot to hold: the slot outlives the list's use of it.
-    pub(crate) fn scratch_held(&self, len: u64) -> Option<(ID3D12Resource, u64, *mut u8)> {
-        let (buffer, at, data) = self.scratch_at(len)?;
-        // SAFETY: a live buffer.
-        let gpu = unsafe { buffer.GetGPUVirtualAddress() } + at;
-        Some((buffer, gpu, data))
+    /// [`HostList::scratch`] together with the buffer it lies in and its byte
+    /// offset within that buffer, so callers creating a raw twin SRV do not
+    /// query `GetGPUVirtualAddress` a second time.
+    #[allow(dead_code)]
+    pub(crate) fn scratch_held_at(&self, len: u64) -> Option<(ID3D12Resource, u64, u64, *mut u8)> {
+        self.scratch_with(len, |buffer, gpu, at, data| (buffer.clone(), gpu, at, data))
     }
 
     /// [`HostList::scratch`]: the buffer, the offset in it and the CPU
     /// pointer.
     fn scratch_at(&self, len: u64) -> Option<(ID3D12Resource, u64, *mut u8)> {
+        self.scratch_with(len, |buffer, _, at, data| (buffer.clone(), at, data))
+    }
+
+    /// Reserves `len` bytes (256-byte aligned) in the list's scratch upload
+    /// memory and passes `(&buffer, gpu, offset, data)` to `f`, using the
+    /// chunk's cached GPU VA and avoiding per-call COM `AddRef`/`Release` and
+    /// `GetGPUVirtualAddress` vtable overhead.
+    pub(crate) fn scratch_with<R>(
+        &self,
+        len: u64,
+        f: impl FnOnce(&ID3D12Resource, u64, u64, *mut u8) -> R,
+    ) -> Option<R> {
         let host = host()?;
-        let mut s = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
         let len = len.max(1).next_multiple_of(256);
         if len > SCRATCH_CHUNK {
             let (buffer, data) = host.upload_buffer(len)?;
             name(&buffer, || format!("list scratch {len:#x}"));
+            // SAFETY: a live upload buffer.
+            let gpu = unsafe { buffer.GetGPUVirtualAddress() };
             self.deferred().hold_upload(buffer.clone(), len);
-            return Some((buffer, 0, data));
+            return Some(f(&buffer, gpu, 0, data));
         }
+        let mut s = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
         // The chunk in use while `len` fits in what is left of it, else the
         // next one (a list's first chunk may be a small one).
         while s.current < s.chunks.len() && s.used + len > s.chunks[s.current].1 {
@@ -9973,10 +10569,12 @@ impl HostList {
             s.chunks.push((chunk, size));
             s.used = 0;
         }
-        let (data, buffer) = (s.chunks[s.current].0.data, s.chunks[s.current].0.buffer.clone());
         let at = s.used;
         s.used += len;
-        Some((buffer, at, (data + at as usize) as *mut u8))
+        let chunk = &s.chunks[s.current].0;
+        let gpu = chunk.gpu + at;
+        let ptr = (chunk.data + at as usize) as *mut u8;
+        Some(f(&chunk.buffer, gpu, at, ptr))
     }
 
     /// The bytes of scratch chunks the list holds now (after a reset:
@@ -10403,15 +11001,18 @@ impl HostList {
     /// `taken` names (by their place) are left out: they are done on the
     /// card ([`card_steps`]). Returns the textures whose host copies must be
     /// uploaded on this list's prelude, paired with whether it is their first
-    /// upload.
+    /// upload, and whether the list had any submission-time work at all (a
+    /// list that had none may be left out of `ExecuteCommandLists` when it
+    /// also recorded no GPU commands: `VICTORY_SKIP_EMPTY_LISTS`).
     fn run_deferred(
         &self,
         batch: &mut Batch,
         air: &[(usize, usize)],
         valid_fills: Option<&std::collections::HashSet<(usize, usize)>>,
         taken: impl Fn(usize) -> bool,
-    ) -> Vec<(crate::texture::PreludeUpload, bool)> {
+    ) -> (Vec<(crate::texture::PreludeUpload, bool)>, bool) {
         self.take_coming();
+        let had_work = self.deferred_read().has_submission_work();
         #[cfg(feature = "diagnostics")]
         use crate::copystat::{C, add};
         // The time and the bytes of the copies and fills, some 13,000 a
@@ -10626,7 +11227,7 @@ impl HostList {
         }
         #[cfg(feature = "diagnostics")]
         SPLIT[18].fetch_add(finishing.elapsed().as_nanos() as u64, Ordering::Relaxed);
-        uploads
+        (uploads, had_work)
     }
 }
 
@@ -10657,11 +11258,12 @@ fn upload_heap_line(supported: bool, on: bool) -> Option<(&'static str, bool)> {
         )),
         (false, true) => Some((
             "the card's memory is not mapped by the CPU: GPU upload heaps are unavailable (they \
-             need Resizable BAR on in the BIOS/UEFI, Windows 11 24H2 (build 26100) or newer, and \
-             a driver that offers them), so ReBAR mapped windows (VICTORY_WINDOWS_BAR_MB, part of \
-             the launcher's Extra GPU optimizations) and submission uploads through card memory \
-             (VICTORY_SEND_BAR=1) are off, and windows and uploads go through card buffers and the \
-             upload heap as before",
+             need Resizable BAR on in the BIOS/UEFI, Windows 11 24H2 (build 26100) or newer (or \
+             Windows 10 with developer mode on, which the runtime lets us ask for), and a driver \
+             that offers them), so ReBAR mapped windows (VICTORY_WINDOWS_BAR_MB, part of the \
+             launcher's Extra GPU optimizations) fall back to card-backed windows \
+             (VICTORY_CARD_WINDOWS_MB, unless set explicitly) and submission uploads through card \
+             memory (VICTORY_SEND_BAR=1) stay on the upload heap",
             true,
         )),
     }
@@ -10842,7 +11444,9 @@ impl Host {
 
     /// Whether buffers can lie in the card's memory and be mapped by the CPU
     /// (`D3D12_HEAP_TYPE_GPU_UPLOAD`: a resizable BAR, a Windows 11 24H2 or
-    /// newer runtime, and a driver that offers them); asked at startup, and
+    /// newer runtime — or, before 24H2, the experimental feature and Windows
+    /// developer mode, `crate::device::enable_upload_heaps_before_first_device`
+    /// — and a driver that offers them); asked at startup, and
     /// logged once ([`upload_heap_line`]). `VICTORY_REBAR_WARN=0`: no line.
     pub(crate) fn mapped_card_memory(&self) -> bool {
         static THERE: OnceLock<bool> = OnceLock::new();

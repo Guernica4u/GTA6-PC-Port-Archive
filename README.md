@@ -18,6 +18,7 @@
 - [PlayStation controllers](#playstation-controllers)
 - [The in-game overlay](#the-in-game-overlay)
 - [Upscaling and frame generation (AMD FSR & NVIDIA DLSS)](#upscaling-and-frame-generation-amd-fsr--nvidia-dlss)
+- [HDR10 output](#hdr10-output)
 - [Streaming & graphics memory](#streaming--graphics-memory)
 - [Ray tracing](#ray-tracing)
 - [Logs, profiles, captures and troubleshooting](#logs-profiles-captures-and-troubleshooting)
@@ -167,8 +168,9 @@ with `scripts\play.ps1` (enforced by unit tests). Navigate with `Q`/`E` (tabs), 
 - **Settings (4-page left rail + inline contextual help + shared bottom launch dock):**
   - **Display & Output:** Output resolution presets (`720p` → `5K2K`, `16:10`, `21:9`,
     `32:9`, `Native`), Hor+ Ultrawide toggle, frame cap (`30`/`40`/`60`/Uncapped),
-    borderless fullscreen, Series X / Series S profile, and a live 4-column **Active
-    Output Summary** (`Output`, `Hor+ Patch`, `Render Target`, `Shader Cache`).
+    borderless fullscreen, Series X / Series S profile, **HDR10 output** (on by default:
+    follows Windows HDR) with an **HDR peak brightness** override, and a live 4-column
+    **Active Output Summary** (`Output`, `Hor+ Patch`, `Render Target`, `HDR`).
   - **Upscaling & Quality:** Upscaler tier (`Off`, `Native AA`, `Quality`, `Balanced`,
     `Performance`, `Ultra Performance`), engine (`FSR 4`, `FSR 3.1`, and `NVIDIA DLSS` on
     NVIDIA), frame generation (`FSR 4`, `FSR 3.1`, `DLSS FG 2x–6x` on NVIDIA), hardware
@@ -215,6 +217,8 @@ in the `F1` menu).
 | `-DualSense` / `-DualShock` | Enable PS5 DualSense triggers, light bar & USB haptics (`-DualSense`) or DualShock 4 light bar (`-DualShock`) |
 | `-Console series-x\|series-s` | Console model reported to the title (Series S caps output at 1920×1080 and supports PC FSR/FG) |
 | `-Borderless` | Borderless fullscreen window at launch (`F12` toggles it at runtime) |
+| `-NoHdr` | Always SDR. By default the title renders **HDR10** whenever Windows HDR is on for the primary monitor (`VICTORY_HDR10=auto`; see [HDR10 output](#hdr10-output)) |
+| `-HdrPeak <nits>` / `-HdrPaperWhite <nits>` | HDR peak the title tone-maps to instead of the monitor's reported peak (`VICTORY_HDR_MAX_NITS`) / brightness of SDR white on HDR (`VICTORY_HDR_PAPER_WHITE`, 80–500, default 203) |
 | `-SkipIntro` | Skip only the 4K startup intro movie (keeps in-game cutscenes, TVs, and menus) |
 | `-RayTracing` | Enable the title's ray-traced lighting, reflections, and GI |
 | `-NoSoftPages` | Fallback to the legacy non-soft-page-table streaming path |
@@ -232,6 +236,7 @@ Useful `-More` overrides:
 |---|---|
 | `VICTORY_FRAME_INTERVAL_MS = '0'` | Uncapped fps (`'16.667'` = 60 fps, `'25.000'` = 40 fps, `'33.333'` = 30 fps) |
 | `VICTORY_OUTPUT = '2560x1440'` | Custom output resolution (or `'native'`; Series S caps at `1920x1080`) |
+| `VICTORY_SPLIT_UI_4K = '1'` | Opt in to the title's 4K interface plane at 1080p/720p: the scene stays at the output size, the interface is drawn at 3840x2160 and composed down by the host. Off by default (the root-size UI path is the default fix; 1440p stays on it) |
 | `VICTORY_ULTRAWIDE = '1'` | Force the Hor+ ultrawide aspect-ratio patch (auto-enabled for non-16:9 outputs) |
 | `VICTORY_THIN_SPLIT = '0'` | Disable parallel splitting of large command lists across translating threads (on by default; ~40–50% faster thin translation) |
 | `VICTORY_PIPELINE_WORKERS = 'high'` | Host pipeline compile workers: `low`, `medium`, `high`, `max`/`full`, or 1–64 (default: two thirds of the logical processors, 2–16, capped by installed RAM) |
@@ -254,6 +259,7 @@ Useful `-More` overrides:
 | `VICTORY_MOUSE_RAW = '0'` | Force the cursor-based mouse look for `VICTORY_KBM_GTA` (Raw Input is the default and removes pointer acceleration; a failed or silent sink falls back to the cursor automatically) |
 | `VICTORY_MOUSE_CAMERA = 'direct'` | Native 1:1 mouse camera (`'native'` / `'1'` too): the mouse turns the look camera directly, no stick, dead zone or smoothing; requires `VICTORY_KBM_GTA = '1'`, and the weapon wheel, pause menu and map keep the mouse on the stick |
 | `VICTORY_MOUSE_CAMERA_SENS = '0.0015'` | Radians per mouse count for `VICTORY_MOUSE_CAMERA` (default `0.0015`, clamped to `0.00005`–`0.05`) |
+| `VICTORY_MAP_MOUSE = '1'` | The world map's mouse (build 1.0.2.1): while the map is open the pointer is let go (and taken back when it closes) and the map's cursor follows the Windows cursor; a left click drops or picks a waypoint, holding the left button and dragging pans (for the whole hold; letting go anywhere ends it), the wheel zooms around the cursor, and middle/right/side buttons press X/B/LB/RB (the middle button never pans). Off by default |
 | `VICTORY_KEYBOARD_DRIVING = '1'` | At the wheel of a car, boat or bike (not an aircraft): W / S gas / brake, Shift / Ctrl lean, and the mouse's left / right buttons the shoulders; on foot and in aircraft nothing changes |
 | `VICTORY_VEHICLE_AUTO_CENTER = '0'` | Hold the follow camera where the player left it while in a vehicle instead of auto-centering behind it (`'false'` / `'off'` too); `'auto'` holds it for 1.5 s after mouse motion and then lets the title center again (the GTA V PC feel); unset or `'1'` keeps the title's auto-center |
 | `VICTORY_IME_DETACH = '0'` | Keep the Windows IME attached to the game window; unset, the IME is detached so CJK input methods cannot steal input from the title |
@@ -261,7 +267,7 @@ Useful `-More` overrides:
 | `VICTORY_D3D12_ADAPTER = 'NVIDIA'` | Select a GPU by index or name substring on multi-GPU systems |
 | `VICTORY_EXIT_GAME = '0'` | Leave the pause menu's **Exit** item to the title (a console reloads the last save); unset, **Exit Game** quits to the desktop instead |
 | `VICTORY_OWNED = '9PN4LLBR8RCH'` | Add-ons you own on your console account (comma-separated store ids) get a valid licence: only the ids listed are granted, and every id the game asks about is logged once (`9PN4LLBR8RCH` is the Ultimate Edition Upgrade) |
-| `VICTORY_HDR10 = '1'` | Opt-in **HDR10 output** on a Windows HDR display: a 10-bit `R10G10B10A2` swap chain with the PQ / BT.2020 color space, and the title told the display's HDR luminance so it renders HDR. Only when Windows HDR is on; on an SDR display (or with it unset, the default) presentation is SDR and unchanged. `'auto'` is accepted and means the same display check. `VICTORY_HDR_PAPER_WHITE` (80–500 nits, default 150) is where the SDR interface's white sits on the HDR output; `VICTORY_HDR_MAX_NITS` overrides the display's peak |
+| `VICTORY_HDR10 = 'auto'` | **HDR10 output** on a Windows HDR display (the launcher and `play.ps1` set it by default; `'0'` or unset = SDR, unchanged): a 10-bit `R10G10B10A2` swap chain with the PQ / BT.2020 color space and HDR10 metadata, and the title told the display's HDR luminance so it renders HDR. Only when Windows HDR is on for the primary monitor. `VICTORY_HDR_PAPER_WHITE` (80–500 nits, default 203, live in F1) is where SDR white sits on the HDR output; `VICTORY_HDR_MAX_NITS` overrides the display's peak. See [HDR10 output](#hdr10-output) |
 | `VICTORY_EXPOSURE = '0.5'` | Live brightness offset of the finished picture in EV (-2.0 to +2.0; `'0'`/`'off'` = no change). Also the Post-Processing **Exposure (EV)** slider in the F1 menu, remembered across runs. Works on SDR and HDR10 output |
 | `VICTORY_HOST_FLOAT = '1'` | NVIDIA only, off by default: write the console's float max/min, legacy product and med3 as the card's own forms (as AMD hosts already get), with `16` making the legacy product's zero sign exact. `1` = every form; any other number (decimal or `0x` hex) selects bits: `1` max/min, `2` legacy product, `4` med3, `16` exact legacy zero sign (with `2`); never the host's Frc. Changes every translation, so the shader cache is rebuilt. From longroad's `LONGROAD_HOST_FLOAT` |
 | `VICTORY_ACHIEVEMENTS = '0'` / `VICTORY_ACHIEVEMENT_SOUND = '0'` | Turn off the achievements kept on this PC (card, chime, tab) / keep them but silent (`VICTORY_ACHIEVEMENTS_DIR` moves the file) |
@@ -338,6 +344,12 @@ numbers for A, B, X, Y, LB, RB, LT, RT, View, Menu, LS, RS).
 - **Light bar:** Dynamic light bar colours (USB and Bluetooth).
 - **Haptics:** Routes the `PadHaptics` submix to the DualSense USB audio endpoint
   (*Speakers (DualSense Wireless Controller)*; USB required).
+- **Speaker:** `VICTORY_DUALSENSE_SPEAKER = '1'` (off by default) recreates the PS5
+  build's controller-speaker routing: the title's own controller-speaker effects
+  (phone, GPS, cop radio, mini-game audio) play on the pad's built-in speaker, on
+  the same USB audio endpoint (USB required). With no DualSense connected they stay
+  on the TV; `VICTORY_DUALSENSE_SPEAKER_SCANNER = '1'` adds the cop scanner (the TV
+  keeps it).
 - **Rumble curve:** Splits single-strength rumble across the DualSense actuators.
 
 `-DualShock` (`VICTORY_DUALSHOCK = '1'`) enables dynamic light bar colours on a DualShock 4.
@@ -345,9 +357,14 @@ numbers for A, B, X, Y, LB, RB, LT, RT, View, Menu, LS, RS).
 | Setting | What it does |
 |---|---|
 | `VICTORY_HAPTICS_GAIN_DB = '8'` | Haptics gain in dB (default `8`) |
+| `VICTORY_DUALSENSE_SPEAKER = '1'` | The title's controller-speaker effects play on the pad's speaker (off by default) |
+| `VICTORY_DUALSENSE_SPEAKER_SCANNER = '1'` | The cop scanner also plays on the pad's speaker (the TV keeps it) |
+| `VICTORY_DUALSENSE_SPEAKER_GAIN_DB = '10'` | Speaker gain in dB (default `10`) |
 | `VICTORY_RUMBLE_GAIN = '2'` | Motor level multiplier for Sony HID pads (`0.5`–`8`, default `2`) |
 | `VICTORY_DUALSENSE_RUMBLE = '0'` | Disable rumble output on Sony HID pads |
 | `VICTORY_PAD_EFFECTS_LOG = '1'` / `VICTORY_HAPTICS_LOG = '1'` | Log pad effect events or the haptics audio stream |
+
+**Note (DualSense speaker over USB):** The DualSense internal speaker requires USB with Bluetooth pairing disconnected — if the controller remains paired over Bluetooth, Windows keeps audio on Bluetooth even with USB plugged in (`route-6 -> pad-speaker` and `channels=4 usable=true` appear in logs, but nothing plays). Disconnect/remove the Bluetooth pairing, replug USB, and set Windows default playback back to your TV/desktop output so only controller-speaker effects route to the DualSense.
 
 Hooks byte-check the title before patching and stay off if a build does not match.
 
@@ -457,8 +474,61 @@ Both **AMD FidelityFX SDK 2.4.0** (FSR 4 / FSR 3.1) and **NVIDIA Streamline SDK 
   Streamline's `slShutdown` runs — so its NGX plugins release their feature handles while
   their instance managers are still alive, instead of failing at the process's very end.
   A removed D3D12 device skips the teardown; `=0` switches it off.
+- **AMD Anti-Lag 2 (`VICTORY_ANTILAG2=1`, or `F1` → Performance & Frame Pacing; AMD
+  Radeon only, off by default):** the driver starts each game tick as late as it can so
+  the input it reads is fresher when the frame is shown. Live and remembered across runs.
+  With FSR frame generation it marks each frame's end of rendering and gives FFX's
+  swap chain its context (`IID_IFfxAntiLag2Data`), so only real frames are paced
+  (`VICTORY_ANTILAG2_FG=0` pauses it while frames are generated instead). It hooks
+  the title's in-game tick (`VICTORY_ANTILAG2_HOOK=0` skips the hook); menus and
+  loading screens are not paced.
 - **Pacing tip:** For smooth frame-gen pacing, cap the base frame rate at half your
   monitor's refresh rate (e.g. `VICTORY_FRAME_INTERVAL_MS = '16.667'` on 120 Hz).
+
+---
+
+## HDR10 output
+
+The title renders HDR10 natively on the console; ReVIctory passes that through to a
+Windows HDR display. **It is on by default in the launcher and `play.ps1`** and follows
+Windows: turn on *Use HDR* for your monitor (Settings → System → Display, or
+**Win+Alt+B**) **before launching**, and the game starts in HDR. With Windows HDR off,
+nothing changes: the run is SDR exactly as before.
+
+How it works:
+
+1. When the title asks for HDR mode, it is told yes (with the primary monitor's peak,
+   full-frame peak and black level from DXGI) only if that monitor is in Windows HDR
+   mode. The title then tone-maps to your monitor and renders PQ / BT.2020.
+2. Each `PresentX` names the colour space of every plane it presents; the presenter
+   follows it, so the title's own in-game HDR switch is respected.
+3. The swap chain gets `DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020` plus HDR10 static
+   metadata (BT.2020 primaries, your monitor's peak as MaxCLL / mastering peak), so a
+   TV or monitor that tone-maps by metadata leaves the game's own tone mapping alone.
+4. The monitor is checked again every second and whenever the window moves. If Windows
+   HDR is turned off mid-game, or the window is dragged to an SDR monitor, the HDR
+   picture is **tone-mapped to SDR** (BT.2020 → BT.709, a soft shoulder from your peak
+   to SDR white, hue-preserving) instead of appearing washed out. Turning HDR back on
+   returns to HDR10 within a second.
+5. The F1/F3 overlay and the Series S interface plane are SDR graphics; on HDR they are
+   placed at the **paper white** (default 203 nits, BT.2408's reference).
+
+| Setting | Where | What it does |
+|---|---|---|
+| HDR10 output | Launcher → Settings → Display & Output; `play.ps1 -NoHdr`; `VICTORY_HDR10` | On (`auto`): HDR when Windows HDR is on. Off (`0`): always SDR |
+| HDR peak brightness | Launcher (same page); `-HdrPeak <nits>`; `VICTORY_HDR_MAX_NITS` | The peak the game tone-maps to. *Monitor's own* uses what Windows reads from the monitor; set it when that is wrong (e.g. an OLED in a *True Black 400* mode reporting 1000 nits) |
+| HDR UI brightness | **F1 → Game Settings → HDR Output** (live); `-HdrPaperWhite`; `VICTORY_HDR_PAPER_WHITE` | Brightness of SDR white for the overlay, the Series S UI and the SDR fallback tone map (80–500 nits). The game's own HUD brightness is in its HDR menu |
+| HDR10 metadata | `VICTORY_HDR_METADATA = '0'` | Sends no static metadata |
+| Declared colour spaces | `VICTORY_HDR_PLANE_SPACE = '0'` | Ignores the per-frame colour space the title declares; a 10-bit picture is then HDR whenever HDR mode was granted |
+
+**Check it:** F1 → Game Settings → *Session Summary* shows `HDR10 · peak … nits` while
+HDR is live, or why it is SDR. With `-Log`, look for `HDR10:` lines (the display queried,
+the colour space the title presents, and every change). The launcher's Display page
+shows whether Windows HDR is on for your monitor right now.
+
+**Tips:** calibrate with the *Windows HDR Calibration* app first, so Windows reports
+the right peak; use **Borderless fullscreen** for the most reliable HDR presentation;
+frame generation (FSR / DLSS) works on the HDR10 swap chain.
 
 ---
 

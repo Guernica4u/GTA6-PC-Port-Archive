@@ -931,10 +931,204 @@ mod rebar {
         assert!(off.contains("not mapped by the CPU"), "{off}");
         assert!(off.contains("Resizable BAR"), "{off}");
         assert!(off.contains("VICTORY_WINDOWS_BAR_MB"), "{off}");
+        assert!(off.contains("VICTORY_CARD_WINDOWS_MB"), "{off}");
         assert!(off.contains("VICTORY_SEND_BAR=1"), "{off}");
 
         // `VICTORY_REBAR_WARN=0`: no line either way.
         assert_eq!(upload_heap_line(true, false), None);
         assert_eq!(upload_heap_line(false, false), None);
+    }
+}
+
+#[cfg(test)]
+mod skip_empty_lists {
+    use super::super::rec::WorkState;
+    use super::super::{Deferred, Step, normalize_cuts, parse_skip_empty_lists, should_skip_host_list};
+
+    #[test]
+    fn env_switch_defaults_on_and_honors_opt_out_values() {
+        // `VICTORY_SKIP_EMPTY_LISTS` unset: on.
+        assert!(parse_skip_empty_lists(None));
+        for on in ["1", "true", "TRUE", "on", "yes", "", " 1 ", "anything"] {
+            assert!(parse_skip_empty_lists(Some(on)), "expected enabled for {on:?}");
+        }
+        for off in ["0", " 0 ", "false", "FALSE", "False", "off", "OFF", "no", "NO", " no "] {
+            assert!(!parse_skip_empty_lists(Some(off)), "expected disabled for {off:?}");
+        }
+    }
+
+    #[test]
+    fn only_untouched_title_lists_are_left_out() {
+        // The list recorded nothing and has no steps: an empty submission.
+        assert!(should_skip_host_list(true, false, false, false, false, false));
+        // `VICTORY_SKIP_EMPTY_LISTS=0` keeps submitting empty lists.
+        assert!(!should_skip_host_list(false, false, false, false, false, false));
+        // Per-list GPU timing needs every list's commands on the card.
+        assert!(!should_skip_host_list(true, true, false, false, false, false));
+        // Layer-owned lists of ours (present, card steps, joins) are always
+        // submitted: they record commands directly on the host list.
+        assert!(!should_skip_host_list(true, false, true, false, false, false));
+        // Anything recorded on the list (draw, dispatch, copy, clear, barrier,
+        // ExecuteIndirect) keeps it in the submission.
+        for (has_gpu_work, has_deferred_work, touched) in [
+            (true, false, false),
+            (false, true, false),
+            (false, false, true),
+            (true, true, true),
+        ] {
+            assert!(
+                !should_skip_host_list(true, false, false, has_gpu_work, has_deferred_work, touched),
+                "work={has_gpu_work} deferred={has_deferred_work} touched={touched} must never be skipped"
+            );
+        }
+    }
+
+    #[test]
+    fn work_state_counts_commands_and_held_barriers_until_reset() {
+        let work = WorkState::new();
+        assert!(!work.has_gpu_work(), "a fresh list has no GPU work");
+        // Pure state (pipeline, bindings, viewports) does not touch this. A
+        // command through `Rec`'s `Deref` marks it recorded.
+        work.mark_recorded();
+        assert!(work.has_gpu_work());
+        // A held barrier counts before it is flushed (it will be recorded).
+        let held = WorkState::new();
+        held.set_pending(true);
+        assert!(held.has_gpu_work());
+        // A held barrier folded away completely (round trip) leaves no work.
+        held.set_pending(false);
+        assert!(!held.has_gpu_work());
+        // Work recorded by a barrier that was already flushed stays recorded.
+        held.mark_recorded();
+        held.set_pending(false);
+        assert!(held.has_gpu_work());
+        // A reset starts the next recording empty.
+        held.reset();
+        assert!(!held.has_gpu_work());
+    }
+
+    #[test]
+    fn submission_time_work_is_seen_before_it_runs() {
+        let mut deferred = Deferred::default();
+        assert!(!deferred.has_submission_work(), "a new recording has no steps");
+        // A host step (a copy or run into title memory) is submission work.
+        deferred.copies.push(Step::Host(Box::new(|| {}), (0, 0)));
+        assert!(deferred.has_submission_work());
+        deferred.copies.clear();
+        // So is a filled scratch chunk, a placed card copy, the indirect-work
+        // budget, or a texture kept for its read-back.
+        deferred.filled.insert((0, 0), 0);
+        assert!(deferred.has_submission_work());
+        deferred.filled.clear();
+        deferred.has_placed = true;
+        assert!(deferred.has_submission_work());
+        deferred.has_placed = false;
+        deferred.budget_zeroed = true;
+        assert!(deferred.has_submission_work());
+    }
+
+    #[test]
+    fn cuts_are_checked_against_the_lists_actually_submitted() {
+        // A part that begins after everything submitted (or at 0) is no cut.
+        assert_eq!(normalize_cuts(vec![3, 0], 3), Vec::<usize>::new());
+        assert_eq!(normalize_cuts(vec![], 0), Vec::<usize>::new());
+        // Empty lists between two parts collapse the two cuts onto one place.
+        assert_eq!(normalize_cuts(vec![2, 2], 4), vec![2]);
+        // Out of order places are sorted, as `send_parts_as` walks them.
+        assert_eq!(normalize_cuts(vec![3, 1], 4), vec![1, 3]);
+        // The compare list's own cut (pushed after the parts') dedupes.
+        assert_eq!(normalize_cuts(vec![2, 1, 2], 4), vec![1, 2]);
+    }
+
+    /// Assembles a submission the way `Host::submit` does: each run's own
+    /// host list is pushed unless it is skippable, `firsts` records where each
+    /// run's lists begin, and every run stays around for recycling.
+    fn assemble(runs: &[(bool, bool, bool)]) -> (Vec<usize>, Vec<usize>, usize) {
+        let mut lists: Vec<usize> = Vec::new();
+        let mut firsts: Vec<usize> = Vec::new();
+        let mut recycled = 0usize;
+        for (run, &(has_gpu_work, has_deferred_work, touched)) in runs.iter().enumerate() {
+            firsts.push(lists.len());
+            recycled += 1;
+            if should_skip_host_list(true, false, false, has_gpu_work, has_deferred_work, touched) {
+                continue;
+            }
+            lists.push(run);
+        }
+        (lists, firsts, recycled)
+    }
+
+    #[test]
+    fn mixed_batch_keeps_order_cuts_and_recycles_every_list() {
+        // [drawn, empty, empty, drawn]: the two empty lists are left out, the
+        // drawn ones keep their order, and all four are still recycled (their
+        // allocators are reset once the submission's fence is reached).
+        let (lists, firsts, recycled) = assemble(&[(true, false, false), (false, false, false), (false, false, false), (true, false, false)]);
+        assert_eq!(lists, vec![0, 3]);
+        assert_eq!(firsts, vec![0, 1, 1, 1]);
+        assert_eq!(recycled, 4, "every run is still recycled, skipped or not");
+
+        // Parts beginning at runs 1, 2 and 3 all cut where run 3's list is:
+        // one real split point.
+        let raw: Vec<usize> = [1usize, 2, 3].iter().filter_map(|&n| firsts.get(n).copied()).collect();
+        assert_eq!(raw, vec![1, 1, 1]);
+        assert_eq!(normalize_cuts(raw, lists.len()), vec![1]);
+
+        // A whole submission of empty lists: nothing submitted (the caller
+        // signals the fence and `send_parts_as` returns before executing an
+        // empty call), cuts go, and every list is still recycled.
+        let (lists, firsts, recycled) = assemble(&[(false, false, false); 3]);
+        assert!(lists.is_empty());
+        assert_eq!(firsts, vec![0, 0, 0]);
+        let raw: Vec<usize> = [0usize, 1, 2].iter().filter_map(|&n| firsts.get(n).copied()).collect();
+        assert_eq!(normalize_cuts(raw, lists.len()), Vec::<usize>::new());
+        assert_eq!(recycled, 3);
+
+        // With `VICTORY_SKIP_EMPTY_LISTS=0`, the empty middle run stays and
+        // the parts keep their own cuts.
+        let mut lists: Vec<usize> = Vec::new();
+        for (run, &(has_gpu_work, has_deferred_work, touched)) in [(true, false, false), (false, false, false), (true, false, false)].iter().enumerate() {
+            if !should_skip_host_list(false, false, false, has_gpu_work, has_deferred_work, touched) {
+                lists.push(run);
+            }
+        }
+        assert_eq!(lists, vec![0, 1, 2]);
+    }
+
+    /// A real host list (the device is asked for one): closing it, casting it
+    /// for submission and naming it must not count as GPU work, a barrier
+    /// must, and a reset clears it. (Skipped without a host device.)
+    #[test]
+    fn close_cast_and_identity_leave_an_empty_list_skippable_but_a_barrier_does_not() {
+        let Some(host) = super::super::host() else { return };
+        let Ok(list) = host.new_list() else { return };
+        assert!(!list.list.has_gpu_work(), "a fresh list recorded nothing");
+
+        // Identity and submission casts are used on every submission and must
+        // not flush or count work (a barrier would go into a closed list).
+        assert!(!list.list.as_raw().is_null());
+        list.close();
+        assert!(!list.list.has_gpu_work(), "closing an empty list records no GPU work");
+        assert!(list.list.as_command_list().is_ok());
+        assert!(!list.list.has_gpu_work(), "casting for submission records no GPU work");
+
+        // A barrier is GPU work: the list is never left out of a submission.
+        list.reset();
+        assert!(!list.list.has_gpu_work(), "a reset clears the recorded work");
+        let Some((buffer, _)) = host.shared_buffer(65536) else { return };
+        let to_copy = super::super::transition(
+            &buffer,
+            windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATES(0),
+            windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COPY_DEST,
+        );
+        // SAFETY: an open list and a live buffer.
+        unsafe { list.list.barriers(&[to_copy]) };
+        assert!(list.list.has_gpu_work(), "a barrier (held or recorded) is GPU work");
+
+        // Reset for the next recording: nothing is left behind.
+        list.close();
+        list.reset();
+        assert!(!list.list.has_gpu_work());
+        list.close();
     }
 }

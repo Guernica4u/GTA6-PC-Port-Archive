@@ -3,6 +3,8 @@
 //! Every command reads the user's own files and writes only to stdout or to
 //! the user's cache directory (outside the repository).
 
+#[cfg(all(windows, target_arch = "x86_64"))]
+mod antilag_hook;
 #[cfg(windows)]
 mod boot_screen;
 mod census;
@@ -405,7 +407,7 @@ enum Command {
     /// Run a captured frame's GPU work again (diagnostics builds; see
     /// docs/replay.md).
     #[cfg(all(windows, feature = "diagnostics"))]
-    Replay(replay::Replay),
+    Replay(Box<replay::Replay>),
     /// Inflate every entry stream of one of the title's RPF9 archives (names
     /// are not known: streams are listed by offset) into a folder of yours.
     RpfScan {
@@ -540,6 +542,23 @@ fn main() -> Result<()> {
         return launcher::run();
     }
     let cli = Cli::parse();
+    // Before anything in this process makes a D3D12 device: GPU upload heaps
+    // (the card's memory mapped by the CPU) on Windows before 11 24H2 need the
+    // runtime's experimental feature asked for first (Darner forge #859); the
+    // title's device and the host's both come after this. Best effort, and
+    // switched off with `VICTORY_EXPERIMENTAL_UPLOAD_HEAPS=0`. Only run for
+    // commands that actually create a D3D12 device so CLI inspection/help
+    // commands do not load `d3d12.dll`.
+    #[cfg(windows)]
+    {
+        #[cfg(feature = "diagnostics")]
+        let uses_gpu = matches!(cli.command, Command::Run { .. } | Command::Warm { .. } | Command::Replay(_));
+        #[cfg(not(feature = "diagnostics"))]
+        let uses_gpu = matches!(cli.command, Command::Run { .. } | Command::Warm { .. });
+        if uses_gpu {
+            victory_gpu::device::enable_upload_heaps_before_first_device();
+        }
+    }
     match cli.command {
         Command::Inspect {
             file,
@@ -638,7 +657,7 @@ fn main() -> Result<()> {
             run::run(&exe, unimplemented, strict, execute, console)
         }
         #[cfg(all(windows, feature = "diagnostics"))]
-        Command::Replay(options) => replay::run(options),
+        Command::Replay(options) => replay::run(*options),
         Command::RpfScan {
             archive,
             out,
@@ -806,3 +825,5 @@ mod tests {
         assert_eq!(err.to_string(), "2 policy violation(s)");
     }
 }
+
+

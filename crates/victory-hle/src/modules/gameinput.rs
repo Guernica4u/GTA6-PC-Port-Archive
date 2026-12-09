@@ -13,7 +13,7 @@ use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::ops::Deref;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::thread::ThreadId;
 use std::time::{Duration, Instant};
@@ -30,6 +30,52 @@ pub mod mousehook;
 /// Raw Input mouse counts for the KB+M layer (`VICTORY_MOUSE_RAW`).
 #[cfg(windows)]
 mod rawmouse;
+
+// ---------------------------------------------------------------------------
+// The loader's USB DualSense audio-haptics stream and the HID rumble writer
+// live either side of the crate border (haptics is in `victory-loader`, the
+// HID pad reader here). These two switches are the whole bridge: the loader
+// says when its 4-channel WASAPI stream owns the actuators, and hands over a
+// sink for the title's `SetRumbleState` levels so scalar rumble can be fused
+// into that stream instead of switching the controller to HID rumble
+// emulation (which mutes USB audio haptics — see gamingwithhomie/larp#1909).
+// ---------------------------------------------------------------------------
+
+/// Whether the loader's 4-channel USB DualSense audio-haptics stream is
+/// streaming right now. While it is, HID rumble keeps the DualSense's
+/// mode-select bits clear so the hardware does not mute USB channels 3 and 4.
+static USB_HAPTICS_STREAMING: AtomicBool = AtomicBool::new(false);
+
+/// Called by the loader's `haptics` module when its WASAPI stream starts or stops.
+pub fn set_usb_haptics_streaming(on: bool) {
+    USB_HAPTICS_STREAMING.store(on, Ordering::Release);
+}
+
+/// Whether USB audio haptics currently owns a wired DualSense's actuators.
+pub fn usb_haptics_streaming() -> bool {
+    USB_HAPTICS_STREAMING.load(Ordering::Acquire)
+}
+
+/// A sink for `SetRumbleState` motor levels (each `0.0..=1.0`) while USB audio
+/// haptics streams: the loader's haptics module fuses them into the 48 kHz
+/// actuator waveform.
+pub type RumbleSink = fn(low: f32, high: f32);
+
+static RUMBLE_SINK: AtomicUsize = AtomicUsize::new(0);
+
+/// Registers (or with `None`, clears) the rumble sink; called by the loader's
+/// `haptics` module when its hook is installed.
+pub fn set_rumble_sink(sink: Option<RumbleSink>) {
+    RUMBLE_SINK.store(sink.map_or(0, |f| f as usize), Ordering::Release);
+}
+
+/// The registered sink, if any.
+pub(crate) fn rumble_sink() -> Option<RumbleSink> {
+    let at = RUMBLE_SINK.load(Ordering::Acquire);
+    // SAFETY: only `set_rumble_sink` stores, and only a real `fn(f32, f32)`
+    // address it was given; a cleared sink is zero and never transmuted.
+    (at != 0).then(|| unsafe { std::mem::transmute::<usize, RumbleSink>(at) })
+}
 
 /// Feeds one `WM_INPUT` message to the KB+M raw sink. No-op unless the layer
 /// registered it (`VICTORY_KBM_GTA=1` and `VICTORY_MOUSE_RAW` not zero).
@@ -122,6 +168,64 @@ fn pad_has_activity(pad: &PadState) -> bool {
         || pad.left_y.abs() > 0.25
         || pad.right_x.abs() > 0.25
         || pad.right_y.abs() > 0.25
+}
+
+/// Whether an axis reading is a real push this sample: above the deadzone and
+/// either newly above it or moved by at least this much since the last sample.
+/// A resting stick's drift, a release back to zero and a held control's
+/// unchanged packet are not.
+#[cfg(windows)]
+fn axis_activity(before: f32, now: f32, deadzone: f32) -> bool {
+    now.is_finite()
+        && before.is_finite()
+        && now.abs() > deadzone
+        && (before.abs() <= deadzone || (now - before).abs() >= 0.04)
+}
+
+/// Whether the pad reading changed in a way that is the player's own input this
+/// sample: a newly pressed button, a trigger or stick pushed past its deadzone
+/// or moved on. Held controls, drift and releases are not new activity, so
+/// prompts stay with the device the player is actually using (#658).
+#[cfg(windows)]
+fn pad_activity(before: &PadState, now: &PadState) -> bool {
+    now.buttons & !before.buttons != 0
+        || axis_activity(before.left_trigger, now.left_trigger, 0.15)
+        || axis_activity(before.right_trigger, now.right_trigger, 0.15)
+        || [
+            (before.left_x, now.left_x),
+            (before.left_y, now.left_y),
+            (before.right_x, now.right_x),
+            (before.right_y, now.right_y),
+        ]
+        .into_iter()
+        .any(|(before, now)| axis_activity(before, now, 0.25))
+}
+
+/// The keyboard's keys held at the last poll: prompts switch to the keyboard
+/// and mouse on a *new* press, not while a key stays held, so a held key cannot
+/// keep re-taking the prompts from a pad the player picked up (#658).
+#[cfg(windows)]
+static KEY_WAS_HELD: Mutex<[bool; 256]> = Mutex::new([false; 256]);
+
+/// Whether `held` holds a gameplay key that was not held at the last poll; the
+/// new held set is remembered. A key released and pressed again counts again.
+#[cfg(windows)]
+fn new_key_press(held: &[u8]) -> bool {
+    let mut was = KEY_WAS_HELD.lock().unwrap_or_else(|e| e.into_inner());
+    let mut current = [false; 256];
+    let mut pressed = false;
+    for &vk in held {
+        if !is_gameplay_key(vk) {
+            continue;
+        }
+        let at = usize::from(vk);
+        current[at] = true;
+        if !was[at] {
+            pressed = true;
+        }
+    }
+    *was = current;
+    pressed
 }
 
 #[cfg(windows)]
@@ -478,6 +582,113 @@ impl MouseLook {
 /// middle, and the two side buttons.
 const MOUSE_KEYS: [u8; 5] = [0x01, 0x02, 0x04, 0x05, 0x06];
 
+/// The mouse wheel as keys a binding can name (`WheelUp` / `WheelDown`,
+/// virtual keys 0x0E / 0x0F). One notch is one press of the key, held for
+/// [`WheelPresses::HOLD`] and let go for [`WheelPresses::GAP`], so a title that
+/// reads its input once a frame sees every press and every release (#689).
+const KEY_WHEEL_UP: u8 = 0x0E;
+const KEY_WHEEL_DOWN: u8 = 0x0F;
+/// Wheel units (one notch is 120) the window was sent since the last poll.
+#[cfg(any(windows, test))]
+static WHEEL_MOVED: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+/// `VICTORY_WHEEL_KEYS=0`: the wheel is not a key (the old behaviour).
+#[cfg(windows)]
+fn wheel_keys_enabled() -> bool {
+    static ON: LazyLock<bool> =
+        LazyLock::new(|| std::env::var("VICTORY_WHEEL_KEYS").map_or(true, |v| v.trim() != "0"));
+    *ON
+}
+
+/// The title's window was sent a turn of the mouse wheel (`WM_MOUSEWHEEL`).
+#[cfg(windows)]
+pub(crate) fn wheel_moved(delta: i16) {
+    WHEEL_MOVED.fetch_add(i32::from(delta), Ordering::Relaxed);
+}
+
+/// The wheel keys' press state: each notch is a press held [`Self::HOLD`],
+/// then let go for [`Self::GAP`] before the next, so both a press and a release
+/// land in some frame's input.
+#[cfg(any(windows, test))]
+#[derive(Default)]
+struct WheelPresses {
+    /// Movement not yet a whole notch.
+    rest: i32,
+    /// Notches waiting for their press: up positive.
+    waiting: i32,
+    /// The key held and since when.
+    held: Option<(u8, Instant)>,
+    /// When the last press was let go.
+    released: Option<Instant>,
+}
+
+#[cfg(any(windows, test))]
+impl WheelPresses {
+    const NOTCH: i32 = 120;
+    const HOLD: Duration = Duration::from_millis(100);
+    const GAP: Duration = Duration::from_millis(70);
+    /// Presses kept waiting at most: a fast spin does not run on for seconds.
+    const MOST_WAITING: i32 = 3;
+
+    /// Adds `moved` (wheel units) and gives the wheel key held now, if any.
+    fn step(&mut self, moved: i32, now: Instant) -> Option<u8> {
+        if moved != 0 {
+            // A turn the other way drops what was left of the last one.
+            if self.rest.signum() * moved.signum() < 0 || self.waiting.signum() * moved.signum() < 0 {
+                self.rest = 0;
+                self.waiting = 0;
+            }
+            self.rest += moved;
+            let notches = self.rest / Self::NOTCH;
+            self.rest -= notches * Self::NOTCH;
+            self.waiting = (self.waiting + notches).clamp(-Self::MOST_WAITING, Self::MOST_WAITING);
+        }
+        if let Some((key, since)) = self.held {
+            if now.duration_since(since) < Self::HOLD {
+                return Some(key);
+            }
+            self.held = None;
+            self.released = Some(now);
+            return None;
+        }
+        if self.released.is_some_and(|at| now.duration_since(at) < Self::GAP) || self.waiting == 0 {
+            return None;
+        }
+        let key = if self.waiting > 0 {
+            KEY_WHEEL_UP
+        } else {
+            KEY_WHEEL_DOWN
+        };
+        self.waiting -= self.waiting.signum();
+        self.held = Some((key, now));
+        Some(key)
+    }
+}
+
+/// The wheel key held now, with the KB+M layer on, the wheel keys enabled,
+/// and at least one binding using `WheelUp` or `WheelDown`; `focused`: the
+/// title's window has the keyboard (turns are dropped otherwise).
+#[cfg(windows)]
+fn wheel_key(focused: bool) -> Option<u8> {
+    static PRESSES: LazyLock<Mutex<WheelPresses>> = LazyLock::new(|| Mutex::new(WheelPresses::default()));
+    let moved = WHEEL_MOVED.swap(0, Ordering::Relaxed);
+    if !gta_kbm() || !wheel_keys_enabled() {
+        return None;
+    }
+    let (up_bound, down_bound) = {
+        let bindings = victory_core::bindings::current();
+        (bindings.uses_key(KEY_WHEEL_UP), bindings.uses_key(KEY_WHEEL_DOWN))
+    };
+    let mut presses = PRESSES.lock().unwrap_or_else(|e| e.into_inner());
+    if !focused || (!up_bound && !down_bound) {
+        *presses = WheelPresses::default();
+        return None;
+    }
+    presses.step(moved, Instant::now()).filter(|&vk| {
+        (vk == KEY_WHEEL_UP && up_bound) || (vk == KEY_WHEEL_DOWN && down_bound)
+    })
+}
+
 /// Edge-captured state for the mouse buttons in [`MOUSE_KEYS`] so holding one
 /// on window chrome or in another app and dragging into the client area never
 /// fires what it is bound to.
@@ -639,6 +850,31 @@ fn merged(a: PadState, b: PadState) -> PadState {
         left_y: further(a.left_y, b.left_y),
         right_x: further(a.right_x, b.right_x),
         right_y: further(a.right_y, b.right_y),
+    }
+}
+
+/// The world map's clicks as pad input (`VICTORY_MAP_MOUSE=1`): A, B, X, LB,
+/// RB and, where the title has no zoom call, the triggers.
+#[cfg(windows)]
+fn map_mouse_pad() -> PadState {
+    let map = crate::mapmouse::pad();
+    let mut buttons = 0u32;
+    for (pressed, bit) in [
+        (map.a, A),
+        (map.b, B),
+        (map.x, X),
+        (map.left_shoulder, LEFT_SHOULDER),
+        (map.right_shoulder, RIGHT_SHOULDER),
+    ] {
+        if pressed {
+            buttons |= bit;
+        }
+    }
+    PadState {
+        buttons,
+        left_trigger: f32::from(u8::from(map.left_trigger)),
+        right_trigger: f32::from(u8::from(map.right_trigger)),
+        ..Default::default()
     }
 }
 
@@ -952,6 +1188,12 @@ impl Hub {
             let mouse = source.mouse_pad(stand_in_active && !captured);
             (pads, keys, mouse)
         };
+        // The world map's clicks (`VICTORY_MAP_MOUSE=1`) press the pad as in
+        // play; the title still reads nothing while the overlay's menu is up.
+        #[cfg(windows)]
+        if !captured {
+            mouse = merged(mouse, map_mouse_pad());
+        }
         if let Some(bench) = crate::bench::pad_state() {
             let synth = PadState {
                 buttons: bench.buttons,
@@ -1743,6 +1985,11 @@ mod host {
         mouse_last_poll: Option<Instant>,
         mouse_look: MouseLook,
         mouse_buttons: MouseButtons,
+        /// The last sample of each host pad, for telling a new press from a
+        /// held control (`pad_activity`, #658).
+        pad_before: [PadState; PADS],
+        /// The world map has the pointer (`VICTORY_MAP_MOUSE=1`).
+        map_pointer: crate::mapmouse::PointerHandoff,
     }
 
     impl Drop for Host {
@@ -1816,6 +2063,7 @@ mod host {
 
         fn disarm_mouse(&mut self, hwnd: Option<HWND>, reason: &'static str) {
             self.unclip_cursor();
+            self.map_pointer.forget();
             if self.mouse_locked {
                 self.set_mouse_locked(false, hwnd);
                 tracing::info!(reason, "mouse look unlocked");
@@ -1876,7 +2124,11 @@ mod host {
                     (pad, victory_core::pad::ActiveDevice::Xbox)
                 }
                 None => {
-                    let (pad, is_sony) = self.hid(slot)?;
+                    let Some((pad, is_sony)) = self.hid(slot) else {
+                        // The slot's pad is gone: its next sample is a new one.
+                        self.pad_before[slot] = PadState::default();
+                        return None;
+                    };
                     let kind = if is_sony {
                         victory_core::pad::ActiveDevice::PlayStation
                     } else {
@@ -1885,11 +2137,19 @@ mod host {
                     (pad, kind)
                 }
             };
+            // Only a *new* push switches the prompts (#658): a held control's
+            // renewed packets, a resting stick's drift and a release are not
+            // the player picking the pad up, so a key or mouse that is still
+            // in use keeps the prompts.
+            let switching = pad_activity(&self.pad_before[slot], &pad);
+            self.pad_before[slot] = pad;
             if pad_has_activity(&pad)
                 && !victory_gpu::overlay::feed::menu_open()
                 && !victory_gpu::phone_screen::is_capturing_input()
             {
-                note_device(device_kind);
+                if switching {
+                    note_device(device_kind);
+                }
                 if let Some(hwnd) = foreground_window()
                     && !GAMEPAD_CURSOR_HIDDEN.swap(true, Ordering::AcqRel)
                 {
@@ -1928,10 +2188,17 @@ mod host {
                     // SAFETY: plain queries.
                     .filter(|&vk| unsafe { GetAsyncKeyState(i32::from(vk)) } < 0)
                     .collect();
-                if !overlay_captured() && held.iter().any(|&vk| is_gameplay_key(vk)) {
+                if !overlay_captured() && new_key_press(&held) {
                     note_device(victory_core::pad::ActiveDevice::KeyboardMouse);
                 }
                 down.extend(held);
+            }
+            // The mouse wheel's notches are `WheelUp` / `WheelDown` presses
+            // (#689), so a binding can name them. Polled every time: an
+            // unfocused window drops a queued turn.
+            #[cfg(windows)]
+            if let Some(wheel) = wheel_key(focused()) {
+                down.push(wheel);
             }
             down.into_iter()
                 .map(|vk| KeyState {
@@ -1978,6 +2245,45 @@ mod host {
                 self.mouse_look.reset();
                 self.mouse_last_poll = None;
                 self.just_locked = self.mouse_locked;
+                return PadState::default();
+            }
+            // The world map (`VICTORY_MAP_MOUSE=1`): while it is open the
+            // pointer is let go once, and it is taken back once when the map
+            // closes. The map's own messages move its cursor, and its clicks,
+            // drag and wheel drive the map (`crate::mapmouse`).
+            let map_hwnd = foreground_window();
+            let on_map = crate::mapmouse::is_map_active();
+            match self.map_pointer.sync(on_map, self.mouse_locked) {
+                crate::mapmouse::PointerChange::Release => {
+                    self.set_mouse_locked(false, map_hwnd);
+                    self.raw_live = false;
+                    self.just_locked = false;
+                    self.mouse_look.reset();
+                    self.mouse_last_poll = None;
+                    // A button held when the map opened is the map's click,
+                    // not a press in play when the map closes.
+                    self.mouse_buttons.reset();
+                    tracing::info!(
+                        "map mouse: the world map is open; the pointer is let go (VICTORY_MAP_MOUSE=1)"
+                    );
+                }
+                crate::mapmouse::PointerChange::Take => {
+                    if let Some(hwnd) = map_hwnd {
+                        self.set_mouse_locked(true, Some(hwnd));
+                        self.just_locked = self.mouse_locked;
+                        self.mouse_look.reset();
+                        self.mouse_last_poll = None;
+                        tracing::info!("map mouse: the world map closed; the pointer is taken back");
+                    } else {
+                        // No focus to capture into; nothing to take back.
+                        self.map_pointer.forget();
+                    }
+                }
+                crate::mapmouse::PointerChange::None => {}
+            }
+            if on_map {
+                self.mouse_look.reset();
+                self.mouse_last_poll = None;
                 return PadState::default();
             }
             if !gta_kbm() || !active {
@@ -2881,5 +3187,98 @@ mod tests {
             assert!(!note_mouse_activity());
             assert!(!GAMEPAD_CURSOR_HIDDEN.load(Ordering::Acquire));
         }
+    }
+
+    // The prompt-input detection of upstream #658: only a new push or a new
+    // key press is the player picking a device up.
+    #[cfg(windows)]
+    #[test]
+    fn drift_release_and_held_controls_do_not_take_prompts_back() {
+        let idle = PadState::default();
+        let drift = PadState {
+            left_x: 0.2,
+            right_y: -0.2,
+            left_trigger: 0.1,
+            ..idle
+        };
+        assert!(!pad_activity(&idle, &drift), "resting drift is not the player");
+        let held = PadState {
+            buttons: A,
+            left_x: 0.8,
+            ..idle
+        };
+        assert!(pad_activity(&idle, &held), "a fresh press is");
+        assert!(!pad_activity(&held, &held), "a held control's renewed packet is not");
+        assert!(!pad_activity(&held, &idle), "a release is not");
+        assert!(
+            !pad_activity(&held, &PadState { left_x: 0.81, ..held }),
+            "a held stick's unchanged reading is not"
+        );
+        assert!(
+            pad_activity(&held, &PadState { left_x: -0.8, ..held }),
+            "a real move is"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn triggers_buttons_and_nonfinite_axes() {
+        let idle = PadState::default();
+        assert!(pad_activity(&idle, &PadState { right_trigger: 0.4, ..idle }));
+        assert!(pad_activity(&idle, &PadState { buttons: 1, ..idle }));
+        assert!(
+            !pad_activity(&idle, &PadState { right_x: f32::NAN, ..idle }),
+            "an unreadable axis is not input"
+        );
+        assert!(!pad_activity(&idle, &PadState { left_y: f32::INFINITY, ..idle }));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn prompts_switch_on_a_new_key_press_not_while_a_key_is_held() {
+        // The latch is process-wide, so this test drives it through one
+        // sequence (no other test in the crate uses it).
+        assert!(new_key_press(b"W"), "a fresh key press switches the prompts");
+        assert!(!new_key_press(b"W"), "holding it does not");
+        assert!(new_key_press(b"WA"), "a second key does");
+        assert!(!new_key_press(b"WA"));
+        assert!(!new_key_press(&[]), "a release is not a press");
+        assert!(new_key_press(b"W"), "pressed again after a release");
+        // Hotkeys and lock keys never switch the prompts (F1, CapsLock).
+        assert!(!new_key_press(&[b'W', 0x70, 0x14]));
+        assert!(!new_key_press(&[0x70, 0x14]));
+    }
+
+    // The wheel keys of upstream #689: a notch is a press, held and released.
+    #[cfg(windows)]
+    #[test]
+    fn one_wheel_notch_is_one_press_of_its_key() {
+        let t = Instant::now();
+        let mut w = WheelPresses::default();
+        assert_eq!(w.step(120, t), Some(KEY_WHEEL_UP));
+        assert_eq!(
+            w.step(0, t + Duration::from_millis(50)),
+            Some(KEY_WHEEL_UP),
+            "the press is held a moment"
+        );
+        assert_eq!(w.step(0, t + Duration::from_millis(120)), None, "then let go");
+        assert_eq!(
+            w.step(-240, t + Duration::from_millis(200)),
+            Some(KEY_WHEEL_DOWN),
+            "two notches down are one press down"
+        );
+        // A partial notch waits for the rest of it.
+        let mut partial = WheelPresses::default();
+        assert_eq!(partial.step(60, t), None);
+        assert_eq!(partial.step(60, t + Duration::from_millis(10)), Some(KEY_WHEEL_UP));
+        // A turn the other way drops what was left of the last one.
+        let mut flip = WheelPresses::default();
+        assert_eq!(flip.step(240, t), Some(KEY_WHEEL_UP));
+        assert_eq!(flip.step(0, t + Duration::from_millis(120)), None);
+        assert_eq!(flip.step(-120, t + Duration::from_millis(200)), Some(KEY_WHEEL_DOWN));
+        // A fast spin does not run on for seconds: three presses wait at most.
+        let mut spin = WheelPresses::default();
+        assert_eq!(spin.step(120 * 20, t), Some(KEY_WHEEL_UP));
+        assert_eq!(spin.waiting, WheelPresses::MOST_WAITING - 1);
     }
 }

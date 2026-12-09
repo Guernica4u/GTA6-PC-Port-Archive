@@ -130,6 +130,16 @@ pub(crate) struct Listed {
     pub(crate) tabled: Option<(u32, bool)>,
 }
 
+/// Where [`HostHeap::make_listed`] copied a fresh-table descriptor from.
+#[derive(Clone, Copy)]
+pub(crate) enum ListedSlot {
+    /// Copied directly from this thread's persistent [`MirrorCache`] (buffer
+    /// view, never a texture); bypassed `ListViews` and `PARKED` completely.
+    Mirror(Option<victory_shader::native::ResourceType>),
+    /// Copied from this recording's [`ListViews`].
+    List(Listed),
+}
+
 /// Stack-buffered batch of single-descriptor CBV/SRV/UAV copies flushed in one
 /// `ID3D12Device::CopyDescriptors` call per fresh table or template.
 pub(crate) struct PendingCopies {
@@ -211,7 +221,7 @@ pub(super) struct ListView {
 /// frame waits for last (timeline waits-2: 24 of 65 ms). Here a list makes a
 /// view once, as it makes a table once (`crate::draw::State::tables`), and
 /// copies its descriptor.
-pub(super) struct ListViews {
+pub(crate) struct ListViews {
     pub(super) recording: u64,
     pub(super) heap: ID3D12DescriptorHeap,
     pub(super) step: usize,
@@ -367,12 +377,25 @@ pub(crate) fn list_views_done(recording: u64) {
     }
 }
 
-/// The view the record `words` names, as this thread made it for `recording`.
-pub(crate) fn listed_view(recording: u64, words: [u32; 3]) -> Option<View> {
+/// Lends the view cached in this thread's [`MirrorCache`] for record `key`,
+/// without cloning the 128-byte [`View`].
+pub(crate) fn mirror_cache_view_with<R>(key: u64, f: impl FnOnce(&View) -> R) -> Option<R> {
+    MIRROR_CACHE.with(|cache| {
+        let cache = cache.borrow();
+        let cache = cache.as_ref()?;
+        let entry = cache.made.get(&key)?;
+        Some(f(&entry.6))
+    })
+}
+
+/// Lends the view the record `words` names, as this thread made it for
+/// `recording`, without cloning the 128-byte [`View`].
+pub(crate) fn listed_view_with<R>(recording: u64, words: [u32; 3], f: impl FnOnce(&View) -> R) -> Option<R> {
     LIST_VIEWS.with(|views| {
         let views = views.borrow();
         let views = views.as_ref().filter(|v| v.recording == recording)?;
-        views.made.get(&words).map(|m| m.view.clone())
+        let made = views.made.get(&words)?;
+        Some(f(&made.view))
     })
 }
 

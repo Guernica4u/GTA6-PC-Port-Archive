@@ -1733,14 +1733,17 @@ extern "system" fn clear_dsv(
             unsafe { std::slice::from_raw_parts(rects.cast(), count as usize) }
         });
         const DEPTH_WRITE: u32 = 0x10;
-        // A depth texture shaders also write: what they wrote, first (the
-        // clear may be of one slice or of some rectangles).
-        list.twin_use(record.resource, false, true);
+        // A depth texture shaders also write: what they wrote, first (a
+        // partial or uncertain clear reads the old contents, so they are
+        // copied for it; an exact full clear overwrites them first, so the
+        // copy is skipped).
+        let view = record.depth_desc();
+        list.twin_clear(record.resource, texture, view.as_ref(), flags, depth, count);
         ensure_state(list, record.resource, DEPTH_WRITE);
         if crate::resource::depth_and_unordered(record.resource) {
             crate::resource::DEPTH_UNORDERED[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
-        let dsv = host.dsv(texture, record.depth_desc().as_ref());
+        let dsv = host.dsv(texture, view.as_ref());
         // SAFETY: an open list, a fresh view of a live texture.
         unsafe {
             list.list
@@ -2176,6 +2179,18 @@ mod state {
     pub(super) extern "system" fn depth_bounds(this: This, min: f32, max: f32) {
         with_state(this, |list, s| s.set_depth_bounds(list, min, max));
     }
+    pub(super) extern "system" fn shading_rate(
+        this: This,
+        base_rate: u32,
+        combiners: *const [u32; 2],
+    ) {
+        // SAFETY: the title passes two D3D12_SHADING_RATE_COMBINER dwords or null.
+        let comb = unsafe { combiners.as_ref() }.copied();
+        with_state(this, |list, s| s.set_shading_rate(list, base_rate, comb));
+    }
+    pub(super) extern "system" fn shading_rate_image(this: This, resource: This) {
+        with_state(this, |list, s| s.set_shading_rate_image(list, resource));
+    }
     pub(super) extern "system" fn heaps(this: This, count: u32, heaps: *const This) {
         with_state(this, |_, s| s.set_heaps(items(heaps, count)));
     }
@@ -2361,6 +2376,8 @@ mod state {
     pub(super) use super::ignored_state as scissors;
     pub(super) use super::ignored_state as stencil_ref;
     pub(super) use super::ignored_state as depth_bounds;
+    pub(super) use super::ignored_state as shading_rate;
+    pub(super) use super::ignored_state as shading_rate_image;
     pub(super) use super::ignored_state as targets;
     pub(super) use super::ignored_state as topology;
     pub(super) use super::ignored_state as vertex_buffers;
@@ -2752,6 +2769,7 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
         let mut split_items: Option<Vec<groups::Item>> = None;
         if let Some(raw) = items.as_deref() {
             use windows::Win32::Graphics::Direct3D12::*;
+            const RENDER_TARGET: u32 = 0x4;
             const UNORDERED_ACCESS: u32 = 0x8;
             const SHADER_READ: u32 = 0x40 | 0x80; // NON_PIXEL_SHADER_RESOURCE | PIXEL_SHADER_RESOURCE
             let is_uav_layout = |layout: u32| {
@@ -2772,6 +2790,7 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
             };
             let yt_open = crate::phone_screen::is_youtube_open();
             let split_depth = groups::on() && groups::targets() && enhanced();
+            let split_rt = split_depth;
             let split_uav = groups::on() && enhanced();
             for (i, item) in raw.iter().enumerate() {
                 if yt_open
@@ -2790,10 +2809,25 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
                 {
                     if tb.scopes.access_before & groups::access::UNORDERED_ACCESS != 0
                         && tb.scopes.access_after & (groups::access::WRITES | groups::access::TARGET_WRITES) == 0
-                        && (tb.scopes.access_after & groups::access::SHADER_RESOURCE != 0
+                        && (tb.scopes.access_after
+                            & (groups::access::SHADER_RESOURCE | groups::access::COPY_SOURCE)
+                            != 0
                             || is_read_layout(tb.layout_after))
                     {
-                        let prev = ensure_state_from(list, tb.resource, SHADER_READ);
+                        let want_copy = tb.scopes.access_after & groups::access::COPY_SOURCE != 0;
+                        let want_srv = tb.scopes.access_after & groups::access::SHADER_RESOURCE != 0
+                            || is_read_layout(tb.layout_after);
+                        let desired = match (want_srv, want_copy) {
+                            (true, true) => SHADER_READ | COPY_SOURCE,
+                            (false, true) => COPY_SOURCE,
+                            _ => SHADER_READ,
+                        };
+                        let target_state = if crate::host::legal_for(copy.flags(), desired) == desired {
+                            desired
+                        } else {
+                            SHADER_READ
+                        };
+                        let prev = ensure_state_from(list, tb.resource, target_state);
                         if split_uav
                             && prev == Some(UNORDERED_ACCESS)
                             && texture_kind(tb.resource) == groups::Texture::Plain
@@ -2803,11 +2837,50 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
                             && tb.scopes.access_before
                                 & (groups::access::TARGET_WRITES | groups::access::COPY_DEST | groups::access::STREAM_OUTPUT)
                                 == 0
-                            && tb.scopes.access_after == groups::access::SHADER_RESOURCE
+                            && tb.scopes.access_after != 0
+                            && tb.scopes.access_after
+                                & !(groups::access::SHADER_RESOURCE | groups::access::COPY_SOURCE)
+                                == 0
+                            && (tb.scopes.access_after & groups::access::SHADER_RESOURCE == 0
+                                || (target_state & SHADER_READ) == SHADER_READ)
+                            && (tb.scopes.access_after & groups::access::COPY_SOURCE == 0
+                                || (target_state & COPY_SOURCE) != 0)
                         {
                             let edited = split_items.get_or_insert_with(|| raw.to_vec());
                             if let groups::Item::Texture(dst) = &mut edited[i] {
                                 dst.scopes = groups::strip_uav_write(dst.scopes);
+                            }
+                        }
+                    } else if split_rt
+                        && tb.scopes.access_before & groups::access::RENDER_TARGET != 0
+                        && tb.scopes.access_after & (groups::access::WRITES | groups::access::TARGET_WRITES) == 0
+                        && texture_kind(tb.resource) == groups::Texture::Plain
+                        && tb.scopes.sync_before != groups::sync::NONE
+                        && (tb.scopes.sync_before | tb.scopes.sync_after) & groups::sync::SPLIT == 0
+                        && tb.scopes.access_before & groups::access::NO_ACCESS == 0
+                        && tb.scopes.access_before
+                            & (groups::access::DEPTH_STENCIL_WRITE
+                                | groups::access::RESOLVE_DEST
+                                | groups::access::UNORDERED_ACCESS
+                                | groups::access::COPY_DEST
+                                | groups::access::STREAM_OUTPUT)
+                            == 0
+                    {
+                        let target_state = if tb.scopes.access_after == groups::access::SHADER_RESOURCE
+                            && crate::host::legal_for(copy.flags(), SHADER_READ) == SHADER_READ
+                        {
+                            Some(SHADER_READ)
+                        } else if tb.scopes.access_after == groups::access::COPY_SOURCE {
+                            Some(COPY_SOURCE)
+                        } else {
+                            None
+                        };
+                        if let Some(target_state) = target_state
+                            && ensure_state_from(list, tb.resource, target_state) == Some(RENDER_TARGET)
+                        {
+                            let edited = split_items.get_or_insert_with(|| raw.to_vec());
+                            if let groups::Item::Texture(dst) = &mut edited[i] {
+                                dst.scopes = groups::strip_rt_write(dst.scopes);
                             }
                         }
                     } else if tb.scopes.access_after & groups::access::TARGET_WRITES == 0
@@ -2815,7 +2888,31 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
                             || is_uav_layout(tb.layout_after))
                         && copy.flags() & 0x4 != 0
                     {
-                        ensure_state(list, tb.resource, UNORDERED_ACCESS);
+                        let prev = ensure_state_from(list, tb.resource, UNORDERED_ACCESS);
+                        if split_uav
+                            && let Some(prev_state) = prev
+                            && prev_state != UNORDERED_ACCESS
+                            && texture_kind(tb.resource) == groups::Texture::Plain
+                            && tb.scopes.sync_before != groups::sync::NONE
+                            && (tb.scopes.sync_before | tb.scopes.sync_after) & groups::sync::SPLIT == 0
+                            && tb.scopes.access_before != groups::access::COMMON
+                            && tb.scopes.access_before
+                                & (groups::access::NO_ACCESS | groups::access::WRITES | groups::access::TARGET_WRITES)
+                                == 0
+                            && tb.scopes.access_before
+                                & !(groups::access::SHADER_RESOURCE | groups::access::COPY_SOURCE)
+                                == 0
+                            && (tb.scopes.access_before & groups::access::SHADER_RESOURCE == 0
+                                || (prev_state & SHADER_READ) == SHADER_READ)
+                            && (tb.scopes.access_before & groups::access::COPY_SOURCE == 0
+                                || (prev_state & COPY_SOURCE) != 0)
+                            && tb.scopes.access_after == groups::access::UNORDERED_ACCESS
+                        {
+                            let edited = split_items.get_or_insert_with(|| raw.to_vec());
+                            if let groups::Item::Texture(dst) = &mut edited[i] {
+                                dst.scopes = groups::strip_uav_after(dst.scopes);
+                            }
+                        }
                     }
                 }
                 if split_depth
@@ -3094,7 +3191,7 @@ fn defer_write(this: This, address: u64, what: Written, bytes: usize) {
 /// layout): IUnknown 3, object 4, device child 1, list 1, graphics list 96
 /// (59 as on PC, then console ones), then versions 1-6 (6 + 1 + 1 + 11 + 3
 /// + 13): 140 slots.
-const METHODS: [(usize, *const ()); 52] = [
+const METHODS: [(usize, *const ()); 54] = [
     (0, list_query as *const ()),
     (2, list_release as *const ()),
     (7, object::parent_device as *const ()),      // 0x38
@@ -3145,7 +3242,9 @@ const METHODS: [(usize, *const ()); 52] = [
     (73, ignored_state as *const ()),             // 0x248 pixel shader depth order
     (83, copy_texture_region_x as *const ()),     // 0x298
     (84, copy_resource_x as *const ()),           // 0x2a0
-    (124, ignored_state as *const ()),            // 0x3e0 shading rate
+    (124, state::shading_rate as *const ()),      // 0x3e0 (0x3f0 newer) RSSetShadingRate
+    (125, state::shading_rate_image as *const ()), // 0x3e8 (0x3f8 newer) RSSetShadingRateImage
+    (126, ignored_state as *const ()),            // 0x3f0 (0x400 newer) SetShadingRateImageX
     (127, state::dispatch_mesh as *const ()),     // 0x3f8 mesh dispatch
 ];
 /// The rest of [`METHODS`], kept apart only to stay readable.
@@ -3367,6 +3466,31 @@ mod tests {
             assert!(sample_mask_switch(Some(std::ffi::OsStr::new(on))), "{on:?}");
         }
         assert!(!sample_mask_switch(Some(std::ffi::OsStr::new("0"))));
+    }
+
+    /// Newer lists map `RSSetShadingRate` at 0x3f0 (slot 126),
+    /// `RSSetShadingRateImage` at 0x3f8 (slot 127), and `SetShadingRateImageX`
+    /// at 0x400 (slot 128) via `newer_slot(124..=126)`.
+    #[test]
+    fn shading_rate_slots_are_wired_on_direct_and_thin_tables() {
+        let sr = state::shading_rate as *const ();
+        let sri = state::shading_rate_image as *const ();
+        assert_eq!(LIST_FUNCTIONS.0[124], sr);
+        assert_eq!(LIST_FUNCTIONS.0[125], sri);
+        assert_eq!(NEWER_LIST_FUNCTIONS.0[126], sr);
+        assert_eq!(0x3f0 / 8, 126);
+        assert_eq!(NEWER_LIST_FUNCTIONS.0[127], sri);
+        assert_eq!(0x3f8 / 8, 127);
+        assert_eq!(NEWER_LIST_FUNCTIONS.0[128], ignored_state as *const ());
+        assert_eq!(0x400 / 8, 128);
+        assert_eq!(NEWER_LIST_FUNCTIONS.0[129], state::dispatch_mesh as *const ());
+        #[cfg(windows)]
+        {
+            assert_eq!(NEWER_THIN_FUNCTIONS.0[126], thin::table(true)[126]);
+            assert_ne!(NEWER_THIN_FUNCTIONS.0[126], sr);
+            assert_eq!(NEWER_THIN_FUNCTIONS.0[127], thin::table(true)[127]);
+            assert_ne!(NEWER_THIN_FUNCTIONS.0[127], sri);
+        }
     }
 
 }

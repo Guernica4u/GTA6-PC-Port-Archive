@@ -872,6 +872,18 @@ impl<'a> Lower<'a> {
                 let l = self.boolean(l, at)?;
                 self.s.m.bin(at, Bin::Or, a, l)
             }
+            (l, Bool::FALSE) => {
+                let t = m.bool(true);
+                let na = m.bin(at, Bin::Xor, a, t);
+                let l = self.boolean(l, at)?;
+                self.s.m.bin(at, Bin::And, na, l)
+            }
+            (Bool::TRUE, h) => {
+                let t = m.bool(true);
+                let na = m.bin(at, Bin::Xor, a, t);
+                let h = self.boolean(h, at)?;
+                self.s.m.bin(at, Bin::Or, na, h)
+            }
             (l, h) => {
                 let l = self.boolean(l, at)?;
                 let h = self.boolean(h, at)?;

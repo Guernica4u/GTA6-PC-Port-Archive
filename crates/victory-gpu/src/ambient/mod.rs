@@ -635,7 +635,11 @@ pub const POINTS_GROUPS: [u32; 3] = [160u32.div_ceil(8), 90u32.div_ceil(8), 1];
 pub const SKY_BYTES: u64 = (160 * 90 * 3 + 8) * 16;
 const CACHED_W: u32 = 640;
 const CACHED_H: u32 = 360;
-const EXTRA_BYTES: u64 = 1152 + (CACHED_W as u64) * (CACHED_H as u64) * 4;
+const TILE_W: u32 = CACHED_W.div_ceil(32);
+const TILE_H: u32 = CACHED_H.div_ceil(32);
+const EXTRA_TILE_FLAGS: u64 = 1152 + (CACHED_W as u64) * (CACHED_H as u64) * 4;
+const EXTRA_GRID_Z: u64 = EXTRA_TILE_FLAGS + (TILE_W as u64) * (TILE_H as u64) * 4;
+const EXTRA_BYTES: u64 = EXTRA_GRID_Z + 160 * 90 * 4;
 pub const CELLS_AT: u32 = CELLS as u32;
 
 struct Pass {
@@ -945,10 +949,10 @@ fn uav_barriers(list: &crate::host::rec::Rec, resources: &[&ID3D12Resource]) {
                 UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: std::mem::ManuallyDrop::new(None) }),
             },
         }
-    }; 5];
+    }; 6];
     let n = resources.len().min(barriers.len());
     for (dst, &res) in barriers[..n].iter_mut().zip(resources[..n].iter()) {
-        // SAFETY: `res` is a `'static` Pass resource kept alive on `list` via `list.keep`.
+        // SAFETY: every resource is either a `'static` Pass buffer or kept alive on `list` via `list.keep`.
         let p = unsafe { std::mem::transmute_copy::<ID3D12Resource, ID3D12Resource>(res) };
         *dst = D3D12_RESOURCE_BARRIER {
             Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
@@ -964,12 +968,42 @@ fn uav_barriers(list: &crate::host::rec::Rec, resources: &[&ID3D12Resource]) {
     unsafe { list.barriers(&barriers[..n]) };
 }
 
+/// Emits targeted named UAV barriers when the title output resource (`res_a`)
+/// is known, avoiding full-GPU legacy null UAV flushes; falls back to a null
+/// UAV barrier when the title resource handle is unavailable (raw buffers).
+fn sync_uavs(
+    list: &crate::host::rec::Rec,
+    res_a: Option<&ID3D12Resource>,
+    res_b: Option<&ID3D12Resource>,
+    extra: &[&ID3D12Resource],
+) {
+    let Some(a) = res_a else {
+        uav_barrier(list);
+        return;
+    };
+    let mut all: [&ID3D12Resource; 6] = [a; 6];
+    let mut n = 1usize;
+    if let Some(b) = res_b {
+        all[n] = b;
+        n += 1;
+    }
+    for &r in extra {
+        if n < all.len() {
+            all[n] = r;
+            n += 1;
+        }
+    }
+    uav_barriers(list, &all[..n]);
+}
+
 static KEPT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Views passed from `draw.rs` for the bound title compute dispatch.
 pub(crate) struct Views {
     /// Primary UAV (`u0`): output image or buffer the title's program wrote.
     pub(crate) image: D3D12_GPU_DESCRIPTOR_HANDLE,
+    /// Host resource backing `image` (when known) for targeted named UAV barriers.
+    pub(crate) image_res: Option<ID3D12Resource>,
     /// Primary SRV (`t0`): scene depth (or probe headers / light list / laser list / particle counts).
     pub(crate) depth: D3D12_GPU_DESCRIPTOR_HANDLE,
     /// Auxiliary SRV 1 (`t1`): `RAW_LIGHT` / ray metadata / ray dirs / light colors / laser mask / particle emitters.
@@ -983,6 +1017,8 @@ pub(crate) struct Views {
     /// Secondary UAV (`u6`): Rough-Surface Specular GI (`(1, 160)`/`(1, 168)`) for `Resolve`,
     /// or hit-distance buffer (`(1, 104)`) for `ProbeRayMiss`.
     pub(crate) aux_uav: Option<D3D12_GPU_DESCRIPTOR_HANDLE>,
+    /// Host resource backing `aux_uav` (when known) for targeted named UAV barriers.
+    pub(crate) aux_uav_res: Option<ID3D12Resource>,
     /// Output format (used by `Role::Secondary` to pick `u32` vs `f32` vs `f16` UAV).
     pub(crate) format: u32,
     /// Image dimensions (or `[ray_count, 1]` for `ProbeRayMiss`, `[groups_x, emitter_idx]` for `Particle`).
@@ -1124,6 +1160,14 @@ pub fn after(list: &HostList, role: Role, views: &Views) -> bool {
     list.keep(&pass.stats);
     list.keep(&pass.skies);
     list.keep(&pass.extra);
+    if let Some(res) = views.image_res.as_ref() {
+        list.keep(res);
+    }
+    if let Some(res) = views.aux_uav_res.as_ref() {
+        list.keep(res);
+    }
+    let img_res = views.image_res.as_ref();
+    let aux_res = views.aux_uav_res.as_ref();
     let local_gate = crate::live::AMBIENT_LOCAL_GATE.get();
     let l = &list.list;
 
@@ -1170,7 +1214,8 @@ pub fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 words[6] = screen[0];
                 words[7] = screen[1];
                 words[15] = ray_count;
-                uav_barrier(l);
+                list.time_pipeline("ambient_probe_raymiss");
+                sync_uavs(l, img_res, aux_res, &[]);
                 bind_ext(
                     &words,
                     views.depth,
@@ -1180,10 +1225,11 @@ pub fn after(list: &HostList, role: Role, views: &Views) -> bool {
                     views.aux_uav.unwrap(),
                 );
                 dispatch(&pass.probe_raymiss, ray_count.div_ceil(64), 1, 1);
-                uav_barrier(l);
+                sync_uavs(l, img_res, aux_res, &[]);
                 return true;
             }
             Role::RayMiss => {
+                list.time_pipeline("ambient_raymiss");
                 if let Some(probe) = views.probe {
                     let mut pwords = [0u32; 15];
                     pwords[13] = if crate::live::REFLECT_SKYLIT.get() { 1.0f32 } else { 0.0 }.to_bits();
@@ -1216,10 +1262,14 @@ pub fn after(list: &HostList, role: Role, views: &Views) -> bool {
                     let mut words = [0u32; 16];
                     words[..15].copy_from_slice(&base);
                     words[15] = views.flags;
-                    uav_barrier(l);
+                    if views.probe.is_some() {
+                        sync_uavs(l, img_res, None, &[&pass.stats]);
+                    } else {
+                        sync_uavs(l, img_res, None, &[]);
+                    }
                     bind_ext(&words, views.depth, meta, view_buf, views.image, views.image);
                     dispatch(&pass.raymiss, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
-                    uav_barrier(l);
+                    sync_uavs(l, img_res, None, &[]);
                 } else if views.probe.is_some() {
                     uav_barriers(l, &[&pass.stats]);
                 }
@@ -1233,7 +1283,8 @@ pub fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 }
                 words[6] = views.size[0];
                 words[7] = views.size[1];
-                uav_barrier(l);
+                list.time_pipeline("ambient_secondary");
+                sync_uavs(l, img_res, None, &[]);
                 bind_ext(&words, views.depth, views.depth, views.depth, views.image, views.image);
                 let pso = match views.format {
                     42 => &pass.secondary_u32,
@@ -1241,10 +1292,11 @@ pub fn after(list: &HostList, role: Role, views: &Views) -> bool {
                     _ => &pass.secondary_f16,
                 };
                 dispatch(pso, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
-                uav_barrier(l);
+                sync_uavs(l, img_res, None, &[]);
                 return true;
             }
             Role::Lights => {
+                list.time_pipeline("ambient_lights");
                 let words = [0u32; 16];
                 bind_ext(&words, views.depth, views.aux0.unwrap(), views.aux1.unwrap(), views.image, views.image);
                 dispatch(&pass.lights, 1, 1, 1);
@@ -1253,21 +1305,23 @@ pub fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 return true;
             }
             Role::Laser => {
+                list.time_pipeline("ambient_laser");
                 let words = [0u32; 16];
-                uav_barrier(l);
+                sync_uavs(l, img_res, None, &[]);
                 bind_ext(&words, views.depth, views.aux0.unwrap(), views.depth, views.image, views.image);
                 dispatch(&pass.laser, 12, 1, 1);
-                uav_barrier(l);
+                sync_uavs(l, img_res, None, &[]);
                 return true;
             }
             Role::Particle => {
+                list.time_pipeline("ambient_particle");
                 let mut words = [0u32; 16];
                 words[15] = views.size[1];
                 let groups_x = if views.size[0] > 0 { views.size[0].min(1024) } else { 256 };
-                uav_barrier(l);
+                sync_uavs(l, img_res, None, &[]);
                 bind_ext(&words, views.depth, views.aux0.unwrap(), views.depth, views.image, views.image);
                 dispatch(&pass.particle, groups_x, 1, 1);
-                uav_barrier(l);
+                sync_uavs(l, img_res, None, &[]);
                 return true;
             }
             _ => {}
@@ -1335,7 +1389,8 @@ pub fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 unreachable!()
             }
             Role::Radiance => {
-                uav_barrier(l);
+                list.time_pipeline("ambient_radiance");
+                sync_uavs(l, img_res, None, &[]);
                 bind_main();
                 dispatch(&pass.keep, 8, 9, 1);
                 uav_barriers(l, &[&pass.cells]);
@@ -1344,19 +1399,21 @@ pub fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 KEPT.store(true, Ordering::Relaxed);
             }
             Role::Air => {
+                list.time_pipeline("ambient_air");
                 let mut ewords = [0u32; 16];
                 ewords[..15].copy_from_slice(&words);
                 ewords[15] = u32::from(crate::live::AMBIENT_WINDOW_AIR.get());
-                uav_barrier(l);
+                sync_uavs(l, img_res, None, &[]);
                 bind_ext(&ewords, views.depth, views.depth, views.depth, views.image, views.image);
                 dispatch(&pass.air_ext, w, h, views.slices.div_ceil(2));
-                uav_barrier(l);
+                sync_uavs(l, img_res, None, &[]);
             }
             Role::Alpha => {
+                list.time_pipeline("ambient_alpha");
                 let mut ewords = [0u32; 16];
                 ewords[..15].copy_from_slice(&words);
                 ewords[15] = u32::from(crate::live::AMBIENT_WINDOW_AIR.get());
-                uav_barrier(l);
+                sync_uavs(l, img_res, None, &[]);
                 bind_ext(&ewords, views.depth, views.depth, views.depth, views.image, views.image);
                 dispatch(
                     &pass.alpha_ext,
@@ -1364,7 +1421,7 @@ pub fn after(list: &HostList, role: Role, views: &Views) -> bool {
                     views.size[1].div_ceil(4),
                     views.slices.div_ceil(2),
                 );
-                uav_barrier(l);
+                sync_uavs(l, img_res, None, &[]);
             }
             Role::Resolve { .. } => {
                 let do_estimate = (lit || any_extra) && constant == 0.0 && kept;
@@ -1377,13 +1434,16 @@ pub fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 let has_rough_spec = views.aux_uav.is_some();
 
                 let mut u0_synced = false;
+                if do_estimate || do_cache_depth {
+                    list.time_pipeline("ambient_resolve_prep");
+                }
                 if do_estimate && !use_raw_tally {
-                    uav_barrier(l);
+                    sync_uavs(l, img_res, None, &[]);
                     u0_synced = true;
                 }
                 bind_main();
                 // Phase 1: `place`/`place_ext` (`cells`), `tally`/`tally_raw` (`skies[LOCAL_RAW..]` + `stats[TALLY..]`),
-                // and `cache_depth` (`extra` CamFrame + 640x360 signed depth+stencil).
+                // and `cache_depth` (`extra` CamFrame + 640x360 signed depth+stencil + 20x12 tile zone flags).
                 let mut on_main = true;
                 if do_estimate || do_cache_depth {
                     if do_estimate {
@@ -1439,7 +1499,7 @@ pub fn after(list: &HostList, role: Role, views: &Views) -> bool {
                             views.image,
                             views.image,
                         );
-                        dispatch(&pass.cache_depth, CACHED_W.div_ceil(8), CACHED_H.div_ceil(8), 1);
+                        dispatch(&pass.cache_depth, TILE_W, TILE_H, 1);
                         DEPTH_CACHED.store(true, Ordering::Relaxed);
                         on_main = false;
                     }
@@ -1450,14 +1510,15 @@ pub fn after(list: &HostList, role: Role, views: &Views) -> bool {
                         (false, false) => {}
                     }
                 }
-                // Phase 2: `gather`/`gather_ext` (`points` + `skies[0..PX*PY]`) and `typical` (`stats[TITLE_AT]`).
+                // Phase 2: `gather`/`gather_ext` (`points` + `skies[0..PX*PY]` + `extra[EXTRA_GRID_Z..]`) and `typical` (`stats[TITLE_AT]`).
                 if do_estimate {
+                    list.time_pipeline("ambient_resolve_gather");
                     if has_stencil && do_cache_depth {
                         let mut ewords = [0u32; 16];
                         ewords[..15].copy_from_slice(&words);
                         ewords[15] = 1;
                         bind_ext(&ewords, views.depth, views.depth, views.depth, views.image, views.image);
-                        dispatch(&pass.gather_ext, px, py, pz);
+                        dispatch(&pass.gather_ext, 160u32.div_ceil(8), 90u32.div_ceil(4), 1);
                         bind_main();
                     } else {
                         if !on_main {
@@ -1472,6 +1533,7 @@ pub fn after(list: &HostList, role: Role, views: &Views) -> bool {
                     }
                     if do_add_lights {
                         uav_barriers(l, &[&pass.points, &pass.stats, &pass.skies]);
+                        list.time_pipeline("ambient_resolve_lights");
                         let mut ewords = [0u32; 16];
                         ewords[..15].copy_from_slice(&words);
                         ewords[0] = lights.to_bits();
@@ -1484,23 +1546,36 @@ pub fn after(list: &HostList, role: Role, views: &Views) -> bool {
                             views.image,
                         );
                         dispatch(&pass.add_lights, px, py, pz);
-                        if do_raise && !u0_synced {
-                            uav_barrier(l);
-                            u0_synced = true;
+                        if do_raise {
+                            if !u0_synced {
+                                sync_uavs(l, img_res, aux_res, &[&pass.points, &pass.extra]);
+                                u0_synced = true;
+                            } else if let Some(a) = aux_res {
+                                uav_barriers(l, &[a, &pass.points, &pass.extra]);
+                            } else {
+                                uav_barriers(l, &[&pass.points, &pass.extra]);
+                            }
                         } else {
-                            uav_barriers(l, &[&pass.points]);
+                            uav_barriers(l, &[&pass.points, &pass.extra]);
                         }
-                    } else if do_raise && !u0_synced {
-                        uav_barrier(l);
-                        u0_synced = true;
+                    } else if do_raise {
+                        if !u0_synced {
+                            sync_uavs(l, img_res, aux_res, &[&pass.points, &pass.stats, &pass.skies, &pass.extra]);
+                            u0_synced = true;
+                        } else if let Some(a) = aux_res {
+                            uav_barriers(l, &[a, &pass.points, &pass.stats, &pass.skies, &pass.extra]);
+                        } else {
+                            uav_barriers(l, &[&pass.points, &pass.stats, &pass.skies, &pass.extra]);
+                        }
                     } else {
-                        uav_barriers(l, &[&pass.points, &pass.stats, &pass.skies]);
+                        uav_barriers(l, &[&pass.points, &pass.stats, &pass.skies, &pass.extra]);
                     }
                 }
                 // Phase 3: Full-res Diffuse + Rough-Specular GI (`raise_ext`).
                 if do_raise {
+                    list.time_pipeline("ambient_resolve_raise");
                     if !u0_synced {
-                        uav_barrier(l);
+                        sync_uavs(l, img_res, aux_res, &[]);
                     }
                     if has_stencil || has_normal || has_rough_spec {
                         let mut ewords = [0u32; 16];
@@ -1521,7 +1596,7 @@ pub fn after(list: &HostList, role: Role, views: &Views) -> bool {
                         bind_main();
                         dispatch(&pass.raise, w, h, 1);
                     }
-                    uav_barrier(l);
+                    sync_uavs(l, img_res, aux_res, &[&pass.stats]);
                 }
             }
             Role::Reflect(k) => {
@@ -1532,34 +1607,46 @@ pub fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 };
                 let extra_u = target_bits | (views.flags & 4);
                 if k.target == ReflectTarget::Opaque {
+                    list.time_pipeline("ambient_reflect_prep");
                     bind_main();
                     dispatch(&pass.sky_bands, 1, 1, 1);
                     dispatch(&pass.sky_local, px, py, pz);
-                    if reflect_skylit && !PROBE_SAMPLED.swap(false, Ordering::Relaxed) {
+                    let probe_ran = reflect_skylit && !PROBE_SAMPLED.swap(false, Ordering::Relaxed);
+                    if probe_ran {
                         dispatch(&pass.probe, 1, 1, 1);
                     }
                     SKY_READY.store(true, Ordering::Relaxed);
                     if reflect > 0.0 {
+                        list.time_pipeline("ambient_reflect_opaque");
                         let mut ewords = [0u32; 16];
                         ewords[..15].copy_from_slice(&words);
                         ewords[15] = extra_u;
-                        uav_barrier(l);
+                        if probe_ran {
+                            sync_uavs(l, img_res, None, &[&pass.skies, &pass.stats]);
+                        } else {
+                            sync_uavs(l, img_res, None, &[&pass.skies]);
+                        }
                         bind_ext(&ewords, views.depth, views.depth, views.depth, views.image, views.image);
                         dispatch(&pass.mirror_ext, w, h, 1);
-                        uav_barrier(l);
-                    } else if reflect_skylit {
+                        sync_uavs(l, img_res, None, &[]);
+                    } else if probe_ran {
                         uav_barriers(l, &[&pass.skies, &pass.stats]);
                     } else {
                         uav_barriers(l, &[&pass.skies]);
                     }
                 } else {
+                    list.time_pipeline(match k.target {
+                        ReflectTarget::Glass => "ambient_reflect_glass",
+                        ReflectTarget::Water => "ambient_reflect_water",
+                        ReflectTarget::Opaque => unreachable!(),
+                    });
                     let mut ewords = [0u32; 16];
                     ewords[..15].copy_from_slice(&words);
                     ewords[15] = extra_u;
-                    uav_barrier(l);
+                    sync_uavs(l, img_res, None, &[]);
                     bind_ext(&ewords, views.depth, views.depth, views.depth, views.image, views.image);
                     dispatch(&pass.mirror_ext, w, h, 1);
-                    uav_barrier(l);
+                    sync_uavs(l, img_res, None, &[]);
                 }
             }
         }
@@ -1721,7 +1808,12 @@ mod tests {
         assert!(SOURCE.contains(&format!("#define TITLE_AT {TITLE_AT}\n")));
         assert!(SOURCE.contains(&format!("#define SCALE_AT {SCALE_AT}\n")));
         assert!(SOURCE.contains(&format!("#define PROBE_AT {PROBE_AT}\n")));
+        assert!(SOURCE_EXT.contains(&format!("#define TILE_W {TILE_W}\n")));
+        assert!(SOURCE_EXT.contains(&format!("#define TILE_H {TILE_H}\n")));
+        assert!(SOURCE_EXT.contains(&format!("#define EXTRA_TILE_FLAGS {EXTRA_TILE_FLAGS}\n")));
+        assert!(SOURCE_EXT.contains(&format!("#define EXTRA_GRID_Z {EXTRA_GRID_Z}\n")));
         const { assert!(TITLE_AT >= 16 && TITLE_AT + 8 <= SCALE_AT && SCALE_AT + 4 <= PROBE_AT && PROBE_AT + 16 <= 256) };
+        const { assert!(EXTRA_TILE_FLAGS.is_multiple_of(16) && EXTRA_GRID_Z.is_multiple_of(16)) };
     }
 
     #[test]

@@ -23,6 +23,7 @@ pub mod input;
 pub mod modmenu;
 pub(crate) mod paint;
 pub mod picker;
+pub mod playtime;
 #[cfg(all(test, feature = "diagnostics"))]
 mod shots;
 pub mod taa;
@@ -110,8 +111,13 @@ static HUD: AtomicBool = AtomicBool::new(false);
 static SPEEDO: AtomicBool = AtomicBool::new(false);
 /// Speedometer display unit: `false` = MPH (default), `true` = KM/H.
 static SPEEDO_METRIC: AtomicBool = AtomicBool::new(false);
+/// What the speedometer started with, for the menu's "put this page back".
+static SPEEDO_START: AtomicBool = AtomicBool::new(false);
+static SPEEDO_METRIC_START: AtomicBool = AtomicBool::new(false);
 /// Top-center pipeline compilation progress banner (default on; shown while pipelines compile).
 static PIPELINE_BANNER: AtomicBool = AtomicBool::new(true);
+/// What the banner started with, for the menu's "put this page back".
+static PIPELINE_BANNER_START: AtomicBool = AtomicBool::new(true);
 /// The menu is open (and has the input).
 static MENU: AtomicBool = AtomicBool::new(false);
 
@@ -194,11 +200,25 @@ fn speedo_at_start() {
         let on = saved("vehicle_speedo")
             .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"));
         SPEEDO.store(on, Relaxed);
+        SPEEDO_START.store(on, Relaxed);
         feed::set_speedo_enabled(enabled() && on);
         let metric = saved("vehicle_speedo_unit")
             .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "kmh" | "kph" | "metric" | "1"));
         SPEEDO_METRIC.store(metric, Relaxed);
+        SPEEDO_METRIC_START.store(metric, Relaxed);
     });
+}
+
+/// Whether the speedometer was enabled when the run started.
+pub(crate) fn speedo_start() -> bool {
+    speedo_at_start();
+    SPEEDO_START.load(Relaxed)
+}
+
+/// The speedometer unit the run started with (`true`: KM/H).
+pub(crate) fn speedo_metric_start() -> bool {
+    speedo_at_start();
+    SPEEDO_METRIC_START.load(Relaxed)
 }
 
 /// Whether the bottom-right vehicle speedometer toggle is enabled (default off).
@@ -251,8 +271,16 @@ fn pipeline_banner_at_start() {
     ONCE.call_once(|| {
         let env = std::env::var_os("VICTORY_PIPELINE_BANNER");
         let saved_val = saved("pipeline_banner");
-        PIPELINE_BANNER.store(pipeline_banner_initial_state(env.as_deref(), saved_val.as_deref()), Relaxed);
+        let on = pipeline_banner_initial_state(env.as_deref(), saved_val.as_deref());
+        PIPELINE_BANNER.store(on, Relaxed);
+        PIPELINE_BANNER_START.store(on, Relaxed);
     });
+}
+
+/// Whether the pipeline compile banner was enabled when the run started.
+pub(crate) fn pipeline_banner_start() -> bool {
+    pipeline_banner_at_start();
+    PIPELINE_BANNER_START.load(Relaxed)
 }
 
 /// Whether the top-center pipeline compile progress bar is enabled (default on).

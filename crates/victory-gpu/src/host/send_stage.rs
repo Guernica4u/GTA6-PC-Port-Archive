@@ -113,6 +113,10 @@ pub(super) struct Job {
     /// The value signalled on the host's fence behind them (may advance faster
     /// than `submission` when cross-queue pre-sync signals are issued).
     pub(super) value: u64,
+    /// Optional swap-chain present to run inline on `victory-send` once this
+    /// job's lists have been executed and signalled on `host.queue` (strictly
+    /// before popping any subsequent frame's submissions).
+    pub(super) post_present: Option<super::present_stage::Ticket>,
     /// For the timeline.
     #[cfg(feature = "diagnostics")]
     pub(super) stamp: Option<usize>,
@@ -253,8 +257,21 @@ fn worker() {
             }
         };
         let value = job.value;
-        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| send(host, job))).is_err() {
-            super::fail(format_args!("the send stage panicked sending the submission of fence value {value} (VICTORY_SEND_STAGE=1)"));
+        let post_present = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| send(host, job))) {
+            Ok(post_present) => post_present,
+            Err(_) => {
+                super::fail(format_args!("the send stage panicked sending the submission of fence value {value} (VICTORY_SEND_STAGE=1)"));
+            }
+        };
+        // Execute deferred `IDXGISwapChain3::Present` immediately after
+        // `ExecuteCommandLists` + `Signal` (before allocator resets so Present
+        // latency is minimal and `take_previous()` wakes `victory-submit` as
+        // soon as Present returns). Advance `s.done` right after `Present`
+        // (matching the pre-present-stage ordering before `land()`) so
+        // `send_stage::drain()` waits for all `host.queue` work (`Execute`,
+        // `Signal`, `Present`) without stalling behind command-allocator resets.
+        if let Some(present) = post_present {
+            present.run();
         }
         let mut s = sends();
         s.done += 1;
@@ -268,7 +285,7 @@ fn worker() {
     }
 }
 
-fn send(host: &super::Host, job: Job) {
+fn send(host: &super::Host, job: Job) -> Option<super::present_stage::Ticket> {
     let Job {
         queue,
         pre_wait_compute,
@@ -284,6 +301,7 @@ fn send(host: &super::Host, job: Job) {
         cuts,
         submission,
         value,
+        post_present,
         #[cfg(feature = "diagnostics")]
         stamp,
     } = job;
@@ -369,6 +387,7 @@ fn send(host: &super::Host, job: Job) {
     crate::timeline::sent(sending, value, stamp);
     host.card_sent();
     STATS[3].fetch_add(sending_began.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    post_present
 }
 
 /// For the split of the preparing on the frame line: empty when the stage

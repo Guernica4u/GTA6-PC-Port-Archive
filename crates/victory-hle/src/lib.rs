@@ -109,6 +109,13 @@ pub fn sync_camera_hook_state() {
 /// mouse motion to its camera deltas instead of the stand-in right stick.
 #[cfg(windows)]
 pub use modules::gameinput::mousehook;
+/// The mouse on the world map (`VICTORY_MAP_MOUSE=1`; off by default): while
+/// the map is open the cursor is let go and follows the Windows pointer, a
+/// left click drops a waypoint or picks the blip, left drag pans, the
+/// wheel zooms around the cursor, and the other buttons press the pad's X, B,
+/// LB and RB. Off unless the switch is on and the image is build 1.0.2.1.
+#[cfg(any(windows, test))]
+pub mod mapmouse;
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use victory_gpu::frame_phase;
 pub use victory_gpu::frames_begun;

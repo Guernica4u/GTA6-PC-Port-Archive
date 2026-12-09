@@ -2691,6 +2691,266 @@ fn entry_row_by_name(ui: &mut egui::Ui, state: &mut MenuState, name: &str, subti
 }
 
 // ============================================================================
+// Reset page: every setting of the F1 menu's page back to how the run started
+// ============================================================================
+
+/// The live entry of that setting's name, if it is one.
+fn live_entry(name: &str) -> Option<&'static Entry> {
+    crate::live::entries().iter().find(|e| e.name() == name)
+}
+
+/// One setting of a page the menu can put back, and whether it differs from
+/// how the run started. Ported from gamingwithhomie/larp#3676 ("reset every
+/// setting of a tab", GPL-3.0-or-later): the reset covers every kind of row,
+/// not only the live entries (the frame-rate cap, the upscaler chosen for the
+/// next start, the HUD's style and corner, the menu's layout, the controller
+/// menu's bind, and the keyboard bindings are all put back too).
+enum ResetItem {
+    /// A live entry of [`crate::live::entries`], by its setting's name.
+    Entry(&'static str),
+    /// A value the page keeps itself.
+    Custom { label: &'static str, changed: fn(&MenuState) -> bool, reset: fn(&mut MenuState) },
+}
+
+impl ResetItem {
+    fn label(&self) -> &'static str {
+        match self {
+            ResetItem::Entry(name) => live_entry(name).map_or(name, |e| e.label),
+            ResetItem::Custom { label, .. } => label,
+        }
+    }
+
+    fn changed(&self, state: &MenuState) -> bool {
+        match self {
+            ResetItem::Entry(name) => live_entry(name).is_some_and(Entry::changed),
+            ResetItem::Custom { changed, .. } => changed(state),
+        }
+    }
+
+    fn reset(&self, state: &mut MenuState) {
+        match self {
+            ResetItem::Entry(name) => {
+                if let Some(e) = live_entry(name) {
+                    e.reset();
+                }
+            }
+            ResetItem::Custom { reset, .. } => reset(state),
+        }
+    }
+}
+
+/// The live entries a page shows, by the groups its rows come from (the menu's
+/// pages are laid out by hand, so this table mirrors the tab functions).
+fn page_entries(page: SidebarPage) -> impl Iterator<Item = &'static Entry> {
+    let groups: &'static [&'static str] = match page {
+        SidebarPage::Display => &["Frame generation", "Post-processing", "Ray tracing"],
+        SidebarPage::Overlay => &["Overlay"],
+        _ => &[],
+    };
+    crate::live::entries().iter().filter(move |e| groups.contains(&e.group))
+}
+
+fn fps_cap_changed(_: &MenuState) -> bool {
+    crate::live::FRAME_INTERVAL_SET.get() != crate::live::FRAME_INTERVAL_SET.start()
+        || (crate::live::FRAME_INTERVAL_MS.get() - crate::live::FRAME_INTERVAL_MS.start()).abs() > 0.05
+}
+
+fn fps_cap_reset(_: &mut MenuState) {
+    // Through the live setters, so our frame clock and the title's rate follow
+    // as they do when a preset is picked.
+    crate::live::FRAME_INTERVAL_MS.set(crate::live::FRAME_INTERVAL_MS.start());
+    crate::live::FRAME_INTERVAL_SET.set(crate::live::FRAME_INTERVAL_SET.start());
+    crate::frame::interval_changed();
+}
+
+/// The upscaler profile and FSR version the run started with, snapshotted once
+/// so `overlay.txt` is not re-read per frame and `fsr_choice_reset` restores
+/// the true run-start values even after edits have been saved to disk.
+fn fsr_start() -> &'static (String, String) {
+    static START: std::sync::OnceLock<(String, String)> = std::sync::OnceLock::new();
+    START.get_or_init(|| {
+        fsr_next(super::saved("fsr_profile").as_deref(), super::saved("fsr_version").as_deref())
+    })
+}
+
+fn fsr_choice_changed(state: &MenuState) -> bool {
+    state.fsr_next.as_ref().is_some_and(|picked| picked != fsr_start())
+}
+
+fn fsr_choice_reset(state: &mut MenuState) {
+    let start = fsr_start().clone();
+    let prev_version = state.fsr_next.as_ref().map(|(_, v)| v.as_str());
+    super::save("fsr_profile", &start.0);
+    super::save("fsr_version", &start.1);
+    if prev_version != Some(start.1.as_str()) {
+        super::choose_fsr_version(&start.1);
+    }
+    state.fsr_next = Some(start);
+}
+
+fn hud_style_changed(_: &MenuState) -> bool {
+    crate::live::hud_style() != crate::live::hud_style_start()
+}
+
+fn hud_style_reset(_: &mut MenuState) {
+    crate::live::set_hud_style(crate::live::hud_style_start());
+}
+
+fn hud_corner_changed(_: &MenuState) -> bool {
+    crate::live::hud_corner() != crate::live::hud_corner_start()
+}
+
+fn hud_corner_reset(_: &mut MenuState) {
+    crate::live::set_hud_corner(crate::live::hud_corner_start());
+}
+
+fn pipeline_banner_changed(_: &MenuState) -> bool {
+    super::pipeline_banner_enabled() != super::pipeline_banner_start()
+}
+
+fn pipeline_banner_reset(_: &mut MenuState) {
+    super::set_pipeline_banner(super::pipeline_banner_start());
+}
+
+fn speedo_changed(_: &MenuState) -> bool {
+    super::speedo_enabled() != super::speedo_start()
+}
+
+fn speedo_reset(_: &mut MenuState) {
+    super::set_speedo(super::speedo_start());
+}
+
+fn speedo_unit_changed(_: &MenuState) -> bool {
+    super::speedo_metric() != super::speedo_metric_start()
+}
+
+fn speedo_unit_reset(_: &mut MenuState) {
+    super::set_speedo_metric(super::speedo_metric_start());
+}
+
+fn menu_layout_changed(_: &MenuState) -> bool {
+    crate::live::menu_layout() != crate::live::menu_layout_start()
+}
+
+fn menu_layout_reset(_: &mut MenuState) {
+    crate::live::set_menu_layout(crate::live::menu_layout_start());
+}
+
+fn menu_pos_changed(_: &MenuState) -> bool {
+    crate::live::MENU_POS_X.get() != crate::live::MENU_POS_X.start()
+        || crate::live::MENU_POS_Y.get() != crate::live::MENU_POS_Y.start()
+}
+
+fn menu_pos_reset(_: &mut MenuState) {
+    crate::live::save_menu_pos(crate::live::MENU_POS_X.start(), crate::live::MENU_POS_Y.start());
+}
+
+fn mod_menu_changed(_: &MenuState) -> bool {
+    super::modmenu::is_enabled() != super::modmenu::enabled_start()
+}
+
+fn mod_menu_reset(_: &mut MenuState) {
+    super::modmenu::set_enabled(super::modmenu::enabled_start());
+}
+
+fn mod_bind_changed(_: &MenuState) -> bool {
+    super::modmenu::bind_mask() != super::modmenu::bind_mask_start()
+}
+
+fn mod_bind_reset(_: &mut MenuState) {
+    super::modmenu::cancel_bind_capture();
+    super::modmenu::set_bind_mask(super::modmenu::bind_mask_start());
+}
+
+fn bindings_changed(_: &MenuState) -> bool {
+    bindings::snapshot() != Bindings::built_in()
+}
+
+fn bindings_reset(_: &mut MenuState) {
+    if let Err(error) = bindings::reset() {
+        tracing::warn!(%error, "menu: the built-in keyboard and mouse keys could not be kept");
+    }
+}
+
+/// The settings the page shows and their put-back, in row order.
+fn page_reset_items(page: SidebarPage) -> Vec<ResetItem> {
+    let mut items: Vec<ResetItem> = page_entries(page).map(|e| ResetItem::Entry(e.name())).collect();
+    match page {
+        SidebarPage::Display => {
+            // (The frame-rate cap row replaces the "Frame pacing" entries: its
+            // two settings are put back together.)
+            items.push(ResetItem::Custom {
+                label: "Framerate cap",
+                changed: fps_cap_changed,
+                reset: fps_cap_reset,
+            });
+            items.push(ResetItem::Custom {
+                label: "Upscaler quality & FSR version",
+                changed: fsr_choice_changed,
+                reset: fsr_choice_reset,
+            });
+        }
+        SidebarPage::Overlay => {
+            items.extend([
+                ResetItem::Custom { label: "F3 HUD layout", changed: hud_style_changed, reset: hud_style_reset },
+                ResetItem::Custom { label: "F3 HUD corner", changed: hud_corner_changed, reset: hud_corner_reset },
+                ResetItem::Custom {
+                    label: "Pipeline compile banner",
+                    changed: pipeline_banner_changed,
+                    reset: pipeline_banner_reset,
+                },
+                ResetItem::Custom { label: "Vehicle speedometer", changed: speedo_changed, reset: speedo_reset },
+                ResetItem::Custom { label: "Speedometer unit", changed: speedo_unit_changed, reset: speedo_unit_reset },
+                ResetItem::Custom { label: "F1 menu layout", changed: menu_layout_changed, reset: menu_layout_reset },
+                ResetItem::Custom { label: "F1 menu position", changed: menu_pos_changed, reset: menu_pos_reset },
+                ResetItem::Custom {
+                    label: "Controller Mod Menu",
+                    changed: mod_menu_changed,
+                    reset: mod_menu_reset,
+                },
+                ResetItem::Custom { label: "Controller toggle bind", changed: mod_bind_changed, reset: mod_bind_reset },
+            ]);
+        }
+        SidebarPage::Keys => items.push(ResetItem::Custom {
+            label: "Keyboard & mouse bindings",
+            changed: bindings_changed,
+            reset: bindings_reset,
+        }),
+        _ => {}
+    }
+    items
+}
+
+/// The page's settings that differ from how the run started.
+#[cfg(test)]
+fn page_modified_count(page: SidebarPage, state: &MenuState) -> usize {
+    page_reset_items(page).iter().filter(|item| item.changed(state)).count()
+}
+
+/// Puts every setting of `page` back to how the run started. What is not a
+/// setting stays: the panel shown (the F3 HUD, as larp's `panel_shown`), the
+/// cheats themselves, the live tunables and what the title's own menu holds.
+fn reset_page(page: SidebarPage, state: &mut MenuState) {
+    let items = page_reset_items(page);
+    let changed: Vec<&ResetItem> = items.iter().filter(|item| item.changed(state)).collect();
+    let put_back = changed.len();
+    let names: String = changed.iter().map(|item| item.label()).collect::<Vec<_>>().join(", ");
+    for item in &changed {
+        item.reset(state);
+    }
+    tracing::info!(page = page.nav_label(), put_back, settings = %names, "menu: every setting of the page back to how the run started");
+    state.last_inspector = InspectorInfo {
+        title: format!("{} page reset", page.nav_label()),
+        body: if names.is_empty() {
+            "Every setting of this page was already where the run started.".to_owned()
+        } else {
+            format!("{put_back} setting(s) put back where the run started: {names}.")
+        },
+        reset_entry: None,
+    };
+}
+
+// ============================================================================
 // Tab 1: Display (Framerate Cap Dropdown, Upscaler, Frame Gen, Live PostFX)
 // ============================================================================
 
@@ -2707,7 +2967,7 @@ fn display_tab(ui: &mut egui::Ui, stats: &Stats, state: &mut MenuState, inspecto
 
     let (profile, version) = state
         .fsr_next
-        .get_or_insert_with(|| fsr_next(super::saved("fsr_profile").as_deref(), super::saved("fsr_version").as_deref()))
+        .get_or_insert_with(|| fsr_start().clone())
         .clone();
     let mut picked = (profile.clone(), version.clone());
 
@@ -2750,6 +3010,15 @@ fn display_tab(ui: &mut egui::Ui, stats: &Stats, state: &mut MenuState, inspecto
             body: "Locks both ReVIctory's frame clock and the game's internal limiter to a single target rate — or Uncapped for maximum FPS. Remembered across launches.".to_owned(),
             reset_entry: None,
         };
+    }
+
+    // 1b. AMD Anti-Lag 2 (AMD cards only).
+    if crate::antilag::amd_card()
+        && let Some(e) = crate::live::entries().iter().find(|e| e.name() == "VICTORY_ANTILAG2")
+    {
+        let (al_line, al_live) = crate::antilag::status_line();
+        let sub = if al_live { (al_line.as_str(), TEAL) } else { (al_line.as_str(), DIM) };
+        entry_row(ui, state, e, Some(sub), inspector);
     }
 
     // 2. Frame Generation toggle.
@@ -2856,11 +3125,61 @@ fn display_tab(ui: &mut egui::Ui, stats: &Stats, state: &mut MenuState, inspecto
         state.fsr_next = Some(picked);
     }
 
+    // Button prompts: the title's icon movie can carry all three styles (Xbox
+    // pictures, PlayStation symbols, keyboard key caps) and the launcher asks
+    // for that (VICTORY_PROMPTS=auto, the default); the picker here pins one
+    // live instead of following the last input device
+    // (gamingwithhomie/larp#3548, "picked in F10").
+    section_label(ui, "Button Prompts");
+    let cur_prompt = victory_core::pad::prompt_style();
+    let mut picked_prompt = cur_prompt;
+    let prompt_active = glass_row(
+        ui,
+        state,
+        "display.prompt_style",
+        "Prompt icons",
+        Some(("Xbox, PlayStation or keyboard key caps; Auto follows the last device", DIM)),
+        Some(("LIVE", TEAL_SOFT, TEAL)),
+        cur_prompt != victory_core::pad::prompt_style_start(),
+        |ui| {
+            egui::ComboBox::from_id_salt("victory prompt style")
+                .selected_text(RichText::new(cur_prompt.label()).size(11.5).strong().color(TEXT))
+                .width(154.0)
+                .show_ui(ui, |ui| {
+                    for style in victory_core::pad::PromptStyle::ALL {
+                        if ui.selectable_label(cur_prompt == style, style.label()).clicked() {
+                            picked_prompt = style;
+                        }
+                    }
+                });
+        },
+    );
+    if picked_prompt != cur_prompt {
+        victory_core::pad::set_prompt_style(picked_prompt);
+        super::save("prompt_style", picked_prompt.code());
+        tracing::info!(style = picked_prompt.code(), "menu: the prompt icons' style");
+    }
+    if prompt_active {
+        *inspector = InspectorInfo {
+            title: "Button Prompt Icons".to_owned(),
+            body: "The icons the title shows for controls: Xbox pictures, PlayStation symbols or keyboard key caps. Auto follows the device you last used. Applies live when the launcher's Button prompts is Auto (the default) and is remembered for future runs.".to_owned(),
+            reset_entry: None,
+        };
+    }
+
     ray_tracing_section(ui, state, inspector);
 
     section_label(ui, "Post-Processing");
     for e in crate::live::entries().iter().filter(|e| e.group == "Post-processing") {
         entry_row(ui, state, e, Some(("Switches live on next frame", DIM)), inspector);
+    }
+
+    // HDR10 output (`VICTORY_HDR10`): only offered when the run asked for it.
+    if crate::hdr::hdr_requested() {
+        section_label(ui, "HDR Output");
+        for e in crate::live::entries().iter().filter(|e| e.group == "HDR") {
+            entry_row(ui, state, e, Some(("Applies on next frame", DIM)), inspector);
+        }
     }
 
     // Compact live session summary card.
@@ -2875,6 +3194,10 @@ fn display_tab(ui: &mut egui::Ui, stats: &Stats, state: &mut MenuState, inspecto
             ui.spacing_mut().item_spacing.y = 3.0;
             kv(ui, "Output", format!("{}×{}  ·  {} draws", stats.size.0, stats.size.1, stats.draws), TEXT);
             kv(ui, "Upscaler", active_upscaler, if dlss_active { TEAL } else { TEXT });
+            if crate::hdr::hdr_requested() {
+                let (text, color) = hdr_summary();
+                kv(ui, "HDR", text, color);
+            }
             let (rt_text, rt_col) = if crate::hwrt::active() {
                 ("DXR 1.1 (Live · F5)", TEAL)
             } else if crate::hwrt::ready() {
@@ -2890,7 +3213,28 @@ fn display_tab(ui: &mut egui::Ui, stats: &Stats, state: &mut MenuState, inspecto
             if !stats.gpu_name.is_empty() {
                 kv(ui, "Adapter", stats.gpu_name.clone(), DIM);
             }
+            // Elapsed time with the title running, and the total across runs
+            // (gamingwithhomie/larp#3649).
+            if let Some((session, total)) = super::playtime::summary() {
+                kv(ui, "Session", session, TEXT);
+                kv(ui, "Total played", total, DIM);
+            }
         });
+}
+
+/// The Session Summary's HDR line: what is shown now and why.
+fn hdr_summary() -> (String, Color32) {
+    let peak = crate::hdr::display_info().map(|lum| lum[1]);
+    if crate::hdr::hdr_active() {
+        let peak = peak.map_or_else(String::new, |p| format!("  ·  peak {p:.0} nits"));
+        (format!("HDR10{peak}  ·  UI {:.0} nits", crate::hdr::paper_white()), TEAL)
+    } else if crate::hdr::tonemap_active() {
+        ("SDR (HDR picture tone-mapped: monitor not in HDR mode)".to_owned(), AMBER)
+    } else if peak.is_none() {
+        ("SDR (Windows HDR was off when the game started)".to_owned(), DIM)
+    } else {
+        ("SDR (the game shows SDR)".to_owned(), DIM)
+    }
 }
 
 // ============================================================================
@@ -3843,17 +4187,22 @@ fn keys_tab(ui: &mut egui::Ui, state: &mut MenuState, inspector: &mut InspectorI
     );
 
     let current = bindings::snapshot();
+    // What a row's ↺ puts back (gamingwithhomie/larp#3637's per-control reset).
+    let built_in = Bindings::built_in();
     let mut section = "";
     let mut arm = None;
     let mut clear = None;
+    let mut restore = None;
     for row in binding_rows(&current, state.rebind) {
         if row.action.section() != section {
             section = row.action.section();
             section_label(ui, section);
         }
         let pending = row.state == BindingState::Waiting;
+        let customized = current.keys_for(row.action) != built_in.keys_for(row.action);
         let mut clicked = false;
         let mut wiped = false;
+        let mut restored = false;
         let active = glass_row(
             ui,
             state,
@@ -3869,6 +4218,13 @@ fn keys_tab(ui: &mut egui::Ui, state: &mut MenuState, inspector: &mut InspectorI
                 {
                     clicked = true;
                 }
+                if customized
+                    && chip_button(ui, "↺", false, true)
+                        .on_hover_text("Reset this action to its built-in keys")
+                        .clicked()
+                {
+                    restored = true;
+                }
                 if row.state == BindingState::Keys
                     && chip_button(ui, "×", false, true).on_hover_text("Clear this binding").clicked()
                 {
@@ -3881,6 +4237,9 @@ fn keys_tab(ui: &mut egui::Ui, state: &mut MenuState, inspector: &mut InspectorI
         }
         if wiped {
             clear = Some(row.action);
+        }
+        if restored {
+            restore = Some(row.action);
         }
         if active {
             *inspector = InspectorInfo {
@@ -3901,6 +4260,15 @@ fn keys_tab(ui: &mut egui::Ui, state: &mut MenuState, inspector: &mut InspectorI
         && let Err(error) = bindings::clear(action)
     {
         state.note = Some((error, now));
+    }
+    if let Some(action) = restore {
+        // Only this action goes back to the file's built-in table; the other
+        // rebinds stay (larp's reset_control).
+        if let Err(error) = bindings::reset_action(action) {
+            state.note = Some((error, now));
+        } else {
+            state.note = Some((format!("{}: the built-in keys", action.label()), now));
+        }
     }
 
     ui.add_space(6.0);
@@ -7430,7 +7798,8 @@ pub(crate) fn menu(ctx: &egui::Context, stats: &Stats, state: &mut MenuState, am
             );
 
             // Left Sidebar Content (grouped nav + pinned bottom Quit/Restart/hotkey footer).
-            let side_footer_h = 56.0;
+            let playtime_footer = super::playtime::footer_line();
+            let side_footer_h = if playtime_footer.is_some() { 70.0 } else { 56.0 };
             let side_nav_rect = Rect::from_min_max(
                 pos2(sidebar_rect.left() + 8.0, sidebar_rect.top() + 8.0),
                 pos2(sidebar_rect.right() - 8.0, (sidebar_rect.bottom() - side_footer_h - 6.0).max(sidebar_rect.top() + 40.0)),
@@ -7495,7 +7864,7 @@ pub(crate) fn menu(ctx: &egui::Context, stats: &Stats, state: &mut MenuState, am
             );
             let mut foot_ui = ui.new_child(egui::UiBuilder::new().max_rect(side_foot_rect).layout(Layout::top_down(Align::Min)));
             foot_ui.set_clip_rect(sidebar_rect.intersect(ui.clip_rect()));
-            foot_ui.spacing_mut().item_spacing = vec2(4.0, 5.0);
+            foot_ui.spacing_mut().item_spacing = vec2(4.0, 3.0);
             foot_ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
                 if chip_button(ui, "Restart", false, true).clicked() {
@@ -7510,6 +7879,11 @@ pub(crate) fn menu(ctx: &egui::Context, stats: &Stats, state: &mut MenuState, am
                 egui::Label::new(RichText::new(format!("{cap_badge} · Q/E · F1")).size(9.5).monospace().color(FAINT))
                     .truncate(),
             );
+            // How long the title has been running this session and in total
+            // (gamingwithhomie/larp#3649).
+            if let Some(line) = playtime_footer {
+                foot_ui.add(egui::Label::new(RichText::new(line).size(9.5).monospace().color(FAINT)).truncate());
+            }
 
             // 3. Right Spacious Workspace (Page Header + Full-Height Scrollable Body).
             let work_inner = work_rect.shrink2(vec2(14.0, 10.0));
@@ -7535,6 +7909,30 @@ pub(crate) fn menu(ctx: &egui::Context, stats: &Stats, state: &mut MenuState, am
 
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 5.0;
+                    // Every setting of this page back to how the run started
+                    // (gamingwithhomie/larp#3676).
+                    if !searching {
+                        let items = page_reset_items(active_page);
+                        if !items.is_empty() {
+                            let modified = items.iter().filter(|item| item.changed(state)).count();
+                            let label = if modified > 0 {
+                                format!("↺ Reset page ({modified})")
+                            } else {
+                                "↺ Reset page".to_owned()
+                            };
+                            let hover = if active_page == SidebarPage::Keys {
+                                "Reset keyboard & mouse bindings to built-in defaults"
+                            } else {
+                                "Put every setting of this page back to how the run started"
+                            };
+                            if chip_button(ui, &label, modified > 0, true)
+                                .on_hover_text(hover)
+                                .clicked()
+                            {
+                                reset_page(active_page, state);
+                            }
+                        }
+                    }
                     if searching {
                         if chip_button(ui, "Clear Search", false, true).clicked() {
                             state.global_search.clear();
@@ -7922,6 +8320,63 @@ pub(crate) mod tests {
         assert_eq!(current_fps_cap_label(true, 16.667), "60 FPS  (16.7 ms)");
         assert_eq!(current_fps_cap_label(true, 33.333), "30 FPS  (33.3 ms)");
         assert_eq!(current_fps_cap_label(true, 10.0), "100 FPS  (10.0 ms)");
+    }
+
+    #[test]
+    fn every_page_offers_every_setting_it_shows_for_a_reset() {
+        for page in [SidebarPage::Display, SidebarPage::Overlay, SidebarPage::Keys] {
+            let items = page_reset_items(page);
+            assert!(!items.is_empty(), "{page:?} should have settings to put back");
+            for item in &items {
+                assert!(!item.label().is_empty());
+                if let ResetItem::Entry(name) = item {
+                    assert!(crate::live::entries().iter().any(|e| e.name() == *name), "{name} is not a live setting");
+                    assert!(page_entries(page).any(|e| e.name() == *name), "{name} is not shown on {page:?}");
+                }
+            }
+        }
+        // What is not a setting of the page keeps no reset: the panel shown
+        // (the F3 HUD, as larp's #3676 leaves `panel_shown` alone), the
+        // cheats, the live tunables and the developer telemetry.
+        for page in [
+            SidebarPage::Graphics,
+            SidebarPage::Achievements,
+            SidebarPage::Player,
+            SidebarPage::Vehicles,
+            SidebarPage::Tunables,
+            SidebarPage::Dev,
+        ] {
+            assert!(page_reset_items(page).is_empty(), "{page:?}");
+        }
+    }
+
+    #[test]
+    fn a_changed_page_setting_is_counted_and_put_back() {
+        // A live entry of the Overlay page, through its own setters (which
+        // write nothing until the menu applies them).
+        let entry = crate::live::entries().iter().find(|e| e.name() == "VICTORY_HUD_GRAPH").unwrap();
+        let Kind::Bool(b) = entry.kind else { panic!("VICTORY_HUD_GRAPH is a switch") };
+        let start = b.start();
+        let before = page_modified_count(SidebarPage::Overlay, &MenuState::default());
+        b.store(!start);
+        assert_eq!(page_modified_count(SidebarPage::Overlay, &MenuState::default()), before + 1);
+        b.store(start);
+        assert_eq!(page_modified_count(SidebarPage::Overlay, &MenuState::default()), before);
+    }
+
+    #[test]
+    fn the_frame_rate_cap_is_one_setting_of_the_display_page() {
+        let before = page_modified_count(SidebarPage::Display, &MenuState::default());
+        let ms = crate::live::FRAME_INTERVAL_MS.start();
+        let set = crate::live::FRAME_INTERVAL_SET.start();
+        // Either of the cap's two settings changed counts as the one row.
+        crate::live::FRAME_INTERVAL_MS.store(ms + 10.0);
+        assert_eq!(page_modified_count(SidebarPage::Display, &MenuState::default()), before + 1);
+        crate::live::FRAME_INTERVAL_MS.store(ms);
+        crate::live::FRAME_INTERVAL_SET.store(!set);
+        assert_eq!(page_modified_count(SidebarPage::Display, &MenuState::default()), before + 1);
+        crate::live::FRAME_INTERVAL_SET.store(set);
+        assert_eq!(page_modified_count(SidebarPage::Display, &MenuState::default()), before);
     }
 
     #[test]

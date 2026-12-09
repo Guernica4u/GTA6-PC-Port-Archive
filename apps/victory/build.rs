@@ -174,6 +174,10 @@ fn main() {
         // runs BEFORE `d3d12.dll` loads and reads `D3D12SDKVersion`.
         println!("cargo:rustc-link-arg-bin=victory=/DELAYLOAD:d3d12.dll");
         println!("cargo:rustc-link-arg-bin=victory=delayimp.lib");
+        // Unoptimized debug builds with `--all-features` (which compile
+        // `Command::Replay`'s clap options) exceed Windows' 1 MiB default
+        // main-thread stack inside `Cli::parse()`; reserve 8 MiB like Unix.
+        println!("cargo:rustc-link-arg-bin=victory=/STACK:8388608");
     }
 
     let ffx = pack_group(&manifest_dir, &out_dir, "ffx", FIDELITYFX_DIR, &FIDELITYFX_FILES);

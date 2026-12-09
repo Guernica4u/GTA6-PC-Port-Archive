@@ -96,8 +96,12 @@ pub enum Nav {
 // ============================================================================
 
 static ENABLED: AtomicBool = AtomicBool::new(true);
+/// What the feature started with, for the menu's "put this page back".
+static ENABLED_START: AtomicBool = AtomicBool::new(true);
 static OPEN: AtomicBool = AtomicBool::new(false);
 static BIND_MASK: AtomicU32 = AtomicU32::new(btn::DEFAULT_TOGGLE);
+/// What the toggle bind started with, for the menu's "put this page back".
+static BIND_MASK_START: AtomicU32 = AtomicU32::new(btn::DEFAULT_TOGGLE);
 static DIRTY_SEQ: AtomicU64 = AtomicU64::new(1);
 
 static CAPTURING_BIND: AtomicBool = AtomicBool::new(false);
@@ -116,11 +120,14 @@ fn init_settings() {
     ONCE.call_once(|| {
         let env = std::env::var_os("VICTORY_MOD_MENU");
         let saved_en = super::saved("mod_menu_enabled");
-        ENABLED.store(enabled_initial_state(env.as_deref(), saved_en.as_deref()), Ordering::Relaxed);
+        let on = enabled_initial_state(env.as_deref(), saved_en.as_deref());
+        ENABLED.store(on, Ordering::Relaxed);
+        ENABLED_START.store(on, Ordering::Relaxed);
         if let Some(saved_bind) = super::saved("mod_menu_bind")
             && let Some(mask) = parse_bind(&saved_bind)
         {
             BIND_MASK.store(mask, Ordering::Relaxed);
+            BIND_MASK_START.store(mask, Ordering::Relaxed);
         }
     });
 }
@@ -163,6 +170,13 @@ pub fn is_enabled() -> bool {
     super::enabled() && ENABLED.load(Ordering::Relaxed)
 }
 
+/// Whether the feature was enabled when the run started (`VICTORY_MOD_MENU` or saved
+/// `mod_menu_enabled`), for the menu's "put this page back".
+pub(crate) fn enabled_start() -> bool {
+    init_settings();
+    ENABLED_START.load(Ordering::Relaxed)
+}
+
 /// Enables or disables the Controller Mod Menu and persists to `overlay.txt`.
 pub fn set_enabled(on: bool) {
     init_settings();
@@ -201,6 +215,14 @@ pub fn set_open(open: bool) {
 pub fn bind_mask() -> u32 {
     init_settings();
     let m = BIND_MASK.load(Ordering::Relaxed) & btn::ALL;
+    if m == 0 { btn::DEFAULT_TOGGLE } else { m }
+}
+
+/// The controller toggle bind the run started with (`mod_menu_bind` or default),
+/// for the menu's "put this page back".
+pub(crate) fn bind_mask_start() -> u32 {
+    init_settings();
+    let m = BIND_MASK_START.load(Ordering::Relaxed) & btn::ALL;
     if m == 0 { btn::DEFAULT_TOGGLE } else { m }
 }
 
@@ -836,7 +858,7 @@ fn build_items(st: &ModMenuState) -> Vec<MenuItem> {
                     cls.eq_ignore_ascii_case(class)
                 })
                 .collect();
-            list.sort_by(|a, b| a.display_label().to_ascii_lowercase().cmp(&b.display_label().to_ascii_lowercase()));
+            list.sort_by_key(|a| a.display_label().to_ascii_lowercase());
             if list.is_empty() {
                 return vec![MenuItem {
                     label: "No vehicles in class".to_owned(),
@@ -899,7 +921,7 @@ fn build_items(st: &ModMenuState) -> Vec<MenuItem> {
                     c.eq_ignore_ascii_case(cat)
                 })
                 .collect();
-            list.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
+            list.sort_by_key(|a| a.name.to_ascii_lowercase());
             list.into_iter()
                 .map(|w| {
                     let desc = if w.has_ammo {
@@ -1010,7 +1032,7 @@ fn build_items(st: &ModMenuState) -> Vec<MenuItem> {
                 .into_iter()
                 .filter(|p| npc_bucket_label(&p.name) == *bucket)
                 .collect();
-            list.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
+            list.sort_by_key(|a| a.name.to_ascii_lowercase());
             list.into_iter()
                 .map(|p| act(&p.name, &format!("Press A to spawn NPC '{}' in front of you.", p.name), ItemAction::SpawnPed(p.hash)))
                 .collect()
@@ -2048,3 +2070,5 @@ mod tests {
         set_open(false);
     }
 }
+
+
