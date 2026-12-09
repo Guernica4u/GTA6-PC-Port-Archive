@@ -154,13 +154,188 @@ pub(crate) struct Parts<'a> {
     pub mesh_stride: u32,
 }
 
+/// What [`Lower::new_with`] takes from the program alone ([`Parts`]): the same
+/// for every attempt of [`lower_with`], which differ only in what the attempts
+/// before found (`bad`, and the ray queries lifted). A program that needs
+/// several attempts spent a large part of its lowering building these again for
+/// each; made once here and borrowed by every attempt. Each field is the
+/// [`Lower`] field of its name.
+struct Fixed<'a> {
+    phi_at: HashMap<Value, (usize, usize)>,
+    def_block: HashMap<Value, usize>,
+    params: HashMap<Value, (usize, u32)>,
+    descriptors: HashMap<(Site, bool), &'a Source>,
+    scalar: HashMap<Site, Address>,
+    exports: HashMap<Site, &'a Export>,
+    interps: HashMap<Site, &'a Interp>,
+    half_outputs: HashMap<u8, (bool, Option<u8>)>,
+    /// See [`ordered_section`] (pixel programs).
+    ordered: HashSet<Site>,
+    /// See [`f16_round_modes`].
+    round_modes: Vec<Vec<Option<u8>>>,
+    /// Per scalar load, the resource descriptors with a leaf made of its dwords:
+    /// `(descriptor, first dword of its first such leaf)`, in descriptor order
+    /// ([`Lower::descriptor_data`]).
+    loaded_uses: HashMap<Site, Vec<(Site, u8)>>,
+    /// The scalar loads whose dwords make a leaf of a sampler's descriptor.
+    sampler_loads: HashSet<Site>,
+    /// [`all_lane_blocks`], made at the first ask: a program with no descriptor
+    /// join, no permlane fetch from outside its host branch and no barrier in a
+    /// lane branch never pays for it.
+    whole_blocks: std::cell::OnceCell<Option<Vec<bool>>>,
+}
+
+impl<'a> Fixed<'a> {
+    fn new(x: &'a Parts<'a>) -> Self {
+        #[cfg(test)]
+        note_fixed_build();
+        let p = x.p;
+        let mut phi_at = HashMap::new();
+        for (b, block) in p.blocks.iter().enumerate() {
+            for (i, phi) in block.phis.iter().enumerate() {
+                phi_at.insert(phi.value, (b, i));
+            }
+        }
+        // Which descriptors a scalar load's dwords are a leaf of, and which
+        // make a sampler's: [`Lower::descriptor_data`] and
+        // [`Lower::unused_descriptor_kind`] ask for these once per load
+        // otherwise, each a scan of every descriptor and its leaves.
+        let mut loaded_uses: HashMap<Site, Vec<(Site, u8)>> = HashMap::new();
+        let mut sampler_loads = HashSet::new();
+        for d in &x.res.descriptors {
+            let mut mine: Vec<Site> = Vec::new();
+            for leaf in d.source.leaves() {
+                let Source::Loaded { load, first } = *leaf else {
+                    continue;
+                };
+                match d.role {
+                    Role::Resource if !mine.contains(&load) => {
+                        mine.push(load);
+                        loaded_uses.entry(load).or_default().push((d.site, first));
+                    }
+                    Role::Resource => {}
+                    Role::Sampler => {
+                        sampler_loads.insert(load);
+                    }
+                }
+            }
+        }
+        #[cfg(test)]
+        note_descriptor_index();
+        Fixed {
+            phi_at,
+            def_block: p
+                .blocks
+                .iter()
+                .enumerate()
+                .flat_map(|(b, block)| {
+                    block
+                        .insts
+                        .iter()
+                        .flat_map(move |i| i.writes.iter().map(move |w| (w.1, b)))
+                        .chain(block.phis.iter().map(move |phi| (phi.value, b)))
+                })
+                .collect(),
+            params: x.res.params.iter().map(|&(v, p, d)| (v, (p, d))).collect(),
+            descriptors: x
+                .res
+                .descriptors
+                .iter()
+                .map(|d| ((d.site, d.role == Role::Sampler), &d.source))
+                .collect(),
+            scalar: x.res.scalar.iter().copied().collect(),
+            exports: x.io.exports.iter().map(|e| (e.site, e)).collect(),
+            interps: {
+                let mut m: HashMap<Site, &Interp> = x.io.interps.iter().map(|(s, i)| (*s, i)).collect();
+                // A first half whose result is also read as data (an f16 second half keeps
+                // the other half of its dst, PS_DeferredTextured): evaluated as the pair it
+                // starts. Approximate for those other bits (P0 + i P10 on the console); a
+                // first half only the second half reads is gone before lowering.
+                // Only in the second translation of a program the first
+                // one refused for it ([`with_first_half_pairs`]).
+                if FIRST_HALF_PAIRS.get() && std::env::var_os("VICTORY_FIRST_HALF").is_none_or(|v| v != "0") {
+                    for (_, i) in &x.io.interps {
+                        if let Interp::Interpolated { first, .. } = i {
+                            for s in first {
+                                m.entry(*s).or_insert(i);
+                            }
+                        }
+                    }
+                }
+                m
+            },
+            half_outputs: half_outputs(&x.native.io, &x.outputs),
+            ordered: if x.native.stage == HwStage::Ps {
+                ordered_section(p)
+            } else {
+                HashSet::new()
+            },
+            round_modes: f16_round_modes(p),
+            loaded_uses,
+            sampler_loads,
+            whole_blocks: std::cell::OnceCell::new(),
+        }
+    }
+
+    /// [`all_lane_blocks`] of `st` (the program's structure), made once for
+    /// every ask.
+    fn whole_blocks(&self, st: &Structured) -> Option<&[bool]> {
+        self.whole_blocks.get_or_init(|| all_lane_blocks(st)).as_deref()
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`Fixed::new`] calls on this thread, and lowering attempts
+    /// ([`Lower::new_with`]): the hot-path tests show the first stays one for a
+    /// program that takes several attempts.
+    static FIXED_BUILDS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    static LOWER_ATTEMPTS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// [`Fixed::loaded_uses`] made ([`Fixed::new`]), and the descriptor use
+    /// questions asked of it ([`Lower::descriptor_data`]): the hot-path tests
+    /// show one walk of the descriptors, however many questions.
+    static DESCRIPTOR_INDEX_BUILDS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    static DESCRIPTOR_ASKS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn note_fixed_build() {
+    FIXED_BUILDS.set(FIXED_BUILDS.get() + 1);
+}
+
+#[cfg(test)]
+fn note_descriptor_index() {
+    DESCRIPTOR_INDEX_BUILDS.set(DESCRIPTOR_INDEX_BUILDS.get() + 1);
+}
+
+/// A descriptor use question asked of [`Fixed::loaded_uses`]
+/// ([`Lower::descriptor_data`]).
+#[cfg(test)]
+fn note_descriptor_ask() {
+    DESCRIPTOR_ASKS.set(DESCRIPTOR_ASKS.get() + 1);
+}
+
+/// The [`Fixed::new`] calls and lowering attempts on this thread since the
+/// last call, and resets the two.
+#[cfg(test)]
+pub(super) fn take_lower_work() -> (u32, u32) {
+    (FIXED_BUILDS.replace(0), LOWER_ATTEMPTS.replace(0))
+}
+
+/// The [`Fixed::loaded_uses`] builds and descriptor use questions on this
+/// thread since the last call, and resets the two.
+#[cfg(test)]
+pub(super) fn take_descriptor_work() -> (u32, u32) {
+    (DESCRIPTOR_INDEX_BUILDS.replace(0), DESCRIPTOR_ASKS.replace(0))
+}
+
 enum Stop {
     /// A phi whose incoming value has no DXIL form was read: redo with it missing.
     Retry(Value, Why),
     Fail(ShaderError),
 }
 
-pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
+pub(crate) fn lower<'a>(parts: &'a Parts<'a>) -> Result<Lowered, ShaderError> {
     #[cfg(test)]
     record_test_ops(parts);
     lower_counted(parts, counted_in_threads(parts))
@@ -215,25 +390,28 @@ fn counted_in_threads(parts: &Parts) -> bool {
 /// [`lower`]; `counted`: the lanes past a dispatch's count of threads leave
 /// at once (`shader.rs` `USER_DISPATCH_THREADS_X`; after DexNom/VIctory
 /// bc3cd4b0, which does so for two of the programs by their digests).
-pub(super) fn lower_counted(parts: &Parts, counted: bool) -> Result<Lowered, ShaderError> {
+pub(super) fn lower_counted<'a>(parts: &'a Parts<'a>, counted: bool) -> Result<Lowered, ShaderError> {
+    // What every attempt needs of the program, made once for all of them
+    // (`Fixed`; a ray query plan the attempts differ in is not in it).
+    let fixed = Fixed::new(parts);
     // (without `VICTORY_HW_RT=1` the plan is empty: the program is lowered
     // as it always was, `lower_with` with nothing lifted)
     let plan = rayquery::analyze(parts);
     if !plan.is_active() {
-        let mut l = lower_with(parts, counted, rayquery::Plan::default())?;
+        let mut l = lower_with(parts, &fixed, counted, rayquery::Plan::default())?;
         l.ray_queries = plan.counts();
         return Ok(l);
     }
     let counts = plan.counts();
     // A program the lifted form does not lower is lowered again without it:
     // the software traversal (`intersect.rs`) for every query of it.
-    match lower_with(parts, counted, plan) {
+    match lower_with(parts, &fixed, counted, plan) {
         Ok(mut l) => {
             l.ray_queries = counts;
             Ok(l)
         }
         Err(e) => {
-            let mut l = lower_with(parts, counted, rayquery::Plan::default())?;
+            let mut l = lower_with(parts, &fixed, counted, rayquery::Plan::default())?;
             l.ray_queries = super::RayQueries {
                 found: counts.found,
                 why: Some(rayquery::lowering_refused(&e)),
@@ -245,14 +423,19 @@ pub(super) fn lower_counted(parts: &Parts, counted: bool) -> Result<Lowered, Sha
 }
 
 /// [`lower_counted`] with the ray queries of `plan` lifted (none: the
-/// program as it always was).
-fn lower_with(parts: &Parts, counted: bool, plan: rayquery::Plan) -> Result<Lowered, ShaderError> {
+/// program as it always was). `fixed`: what the attempts share.
+fn lower_with<'a>(
+    parts: &'a Parts<'a>,
+    fixed: &'a Fixed<'a>,
+    counted: bool,
+    plan: rayquery::Plan,
+) -> Result<Lowered, ShaderError> {
     let mut bad = HashMap::new();
     let lift = plan.is_active();
     let mut plan = Some(plan);
     loop {
         let rq = plan.take().unwrap_or_default();
-        match Lower::new_with(parts, &bad, rq).run(counted) {
+        match Lower::new_with(parts, fixed, &bad, rq).run(counted) {
             Ok(l) => return Ok(l),
             Err(Stop::Retry(v, why)) => {
                 if bad.insert(v, why).is_some() {
@@ -510,6 +693,8 @@ const GS_OP_EMIT: u16 = 2;
 struct Lower<'a> {
     s: Shader,
     x: &'a Parts<'a>,
+    /// What every attempt shares ([`Fixed`]).
+    fixed: &'a Fixed<'a>,
     /// A geometry program's vertices.
     gs: Option<GsLower>,
     bad: &'a HashMap<Value, Why>,
@@ -526,12 +711,12 @@ struct Lower<'a> {
     bools: HashMap<(usize, Bool), V>,
     lane_bits: HashMap<Value, V>,
     /// IR phi location by value.
-    phi_at: HashMap<Value, (usize, usize)>,
+    phi_at: &'a HashMap<Value, (usize, usize)>,
     /// Descriptor dwords with no host value (addresses, formats, all of a constant
     /// buffer's): no program reads them as numbers ([`Self::dead`]).
     stale: HashSet<Value>,
     /// See [`ordered_section`] (pixel programs).
-    ordered: HashSet<Site>,
+    ordered: &'a HashSet<Site>,
     /// Raw UAV buffers (see [`Lower::entry`]) the program loads from past its
     /// wave's cache (GLC): other groups write what it waits for. On the host
     /// they are globally coherent; a load in a loop that only waits would
@@ -546,17 +731,17 @@ struct Lower<'a> {
     pending_masks: Vec<(V, usize, usize)>,
     data_phis: Vec<(V, usize, usize)>,
     read_phis: HashSet<Value>,
-    params: HashMap<Value, (usize, u32)>,
+    params: &'a HashMap<Value, (usize, u32)>,
     user_data: Option<V>,
     user_reads: BTreeMap<u32, UserData>,
     samplers: Vec<[u32; 4]>,
-    descriptors: HashMap<(Site, bool), &'a Source>,
+    descriptors: &'a HashMap<(Site, bool), &'a Source>,
     /// The scalar loads of cube array descriptors ([`Lower::cube_array`]),
     /// found at the first image access that asks.
     cube_arrays: Option<HashSet<Site>>,
-    scalar: HashMap<Site, Address>,
-    exports: HashMap<Site, &'a Export>,
-    interps: HashMap<Site, &'a Interp>,
+    scalar: &'a HashMap<Site, Address>,
+    exports: &'a HashMap<Site, &'a Export>,
+    interps: &'a HashMap<Site, &'a Interp>,
     handles: HashMap<(usize, Site, u8, bool, (u32, u32), bool), V>,
     /// Element strides read from the host's table by heap slot
     /// ([`super::shader::SLOT_STRIDES`]), by block and descriptor load.
@@ -578,7 +763,7 @@ struct Lower<'a> {
     console_lanes: bool,
     /// The console's rounding of 16-bit float results before each
     /// instruction ([`f16_round_modes`]), and at the current one.
-    round_modes: Vec<Vec<Option<u8>>>,
+    round_modes: &'a [Vec<Option<u8>>],
     f16_round: Option<u8>,
     /// Mesh: the thread index in the group (made in the entry block).
     flat: Option<V>,
@@ -644,7 +829,7 @@ struct Lower<'a> {
     partial_active: Option<V>,
     /// Vertex and mesh outputs holding 16-bit values: row, whether two per
     /// dword, and the row packed after it.
-    half_outputs: HashMap<u8, (bool, Option<u8>)>,
+    half_outputs: &'a HashMap<u8, (bool, Option<u8>)>,
     /// How lane masks become data.
     mask_data: MaskData,
     /// The instruction being lowered may read lane masks as data.
@@ -656,7 +841,7 @@ struct Lower<'a> {
     /// with another) would otherwise recurse until the stack overflows.
     balloting: HashSet<Value>,
     /// Block writing each value.
-    def_block: HashMap<Value, usize>,
+    def_block: &'a HashMap<Value, usize>,
     /// IR block being lowered.
     cur_ir: usize,
     /// Whole-wave sections by block and start index.
@@ -939,14 +1124,15 @@ impl<'a> Lower<'a> {
     /// the analyses below leave out what the lifted loops were (their LDS
     /// stack, their lane reads), which the program no longer runs. With an
     /// empty plan (always without `VICTORY_HW_RT=1`) nothing is left out.
-    fn new_with(x: &'a Parts<'a>, bad: &'a HashMap<Value, Why>, rq: rayquery::Plan) -> Self {
+    fn new_with(
+        x: &'a Parts<'a>,
+        fixed: &'a Fixed<'a>,
+        bad: &'a HashMap<Value, Why>,
+        rq: rayquery::Plan,
+    ) -> Self {
+        #[cfg(test)]
+        LOWER_ATTEMPTS.set(LOWER_ATTEMPTS.get() + 1);
         let p = x.p;
-        let mut phi_at = HashMap::new();
-        for (b, block) in p.blocks.iter().enumerate() {
-            for (i, phi) in block.phis.iter().enumerate() {
-                phi_at.insert(phi.value, (b, i));
-            }
-        }
         let mut s = Shader::new(x.native.stage == HwStage::Ps);
         s.inputs = x.inputs.clone();
         s.outputs = x.outputs.clone();
@@ -1048,15 +1234,15 @@ impl<'a> Lower<'a> {
                         matches!(i.fields, Fields::Ds { .. })
                             && !(i.name().starts_with("ds_swizzle") || i.name().contains("permute"))
                     };
-                    if let Some(all) = all_lane_blocks(x.st) {
+                    if let Some(all) = fixed.whole_blocks(x.st) {
                         let ok = p.blocks.iter().enumerate().all(|(b, blk)| {
                             blk.insts.iter().all(|inst| {
                                 !lds(inst) || all.get(b).copied().unwrap_or(false)
                             })
                         });
                         let mut lds_ok = !(s.lds_dwords > 0 && group > 32) || ok;
-                        if !lds_ok && let Some(meet) = lds_meetings(p, x.st, &all) {
-                            lds_meet = Some((all.clone(), meet));
+                        if !lds_ok && let Some(meet) = lds_meetings(p, x.st, all) {
+                            lds_meet = Some((all.to_vec(), meet));
                             lds_ok = true;
                         }
                         if !lds_ok {
@@ -1075,7 +1261,7 @@ impl<'a> Lower<'a> {
                                 // lanes 32..63 are the other host wave: masks, lane reads and lane
                                 // numbers go through exchange dwords past the program's LDS
                                 // (two 2-dword banks when LDS fits, halving group barriers)
-                                exchange = Some((s.lds_dwords, group <= 32, all));
+                                exchange = Some((s.lds_dwords, group <= 32, all.to_vec()));
                                 exchange_banks = group > 32
                                     && s.lds_dwords + 4 * group.div_ceil(64) < 8192;
                                 s.lds_dwords +=
@@ -1111,9 +1297,9 @@ impl<'a> Lower<'a> {
                     }
                     if s.lds_dwords > 0 && group > 32 {
                         why.push("LDS in a group over 32");
-                        match all_lane_blocks(x.st) {
+                        match fixed.whole_blocks(x.st) {
                             None => why.push("an indirect exit"),
-                            Some(all) if lds_meetings(p, x.st, &all).is_none() => {
+                            Some(all) if lds_meetings(p, x.st, all).is_none() => {
                                 why.push("an LDS read and write in one lane-branch region")
                             }
                             Some(_) => {}
@@ -1172,13 +1358,12 @@ impl<'a> Lower<'a> {
                 .iter()
                 .enumerate()
                 .any(|(b, e)| matches!(*e, LaneExit::Jump(t) if back(b, t)));
-            let all = all_lane_blocks(x.st);
+            let all = fixed.whole_blocks(x.st);
             (0..p.blocks.len())
                 .filter(|&b| p.blocks[b].insts.iter().any(|i| i.name() == "s_barrier"))
                 .filter(|&b| {
                     cut_short
                         || all
-                            .as_ref()
                             .is_none_or(|all| !all.get(b).copied().unwrap_or(false))
                 })
                 .collect()
@@ -1255,6 +1440,7 @@ impl<'a> Lower<'a> {
         Lower {
             s,
             x,
+            fixed,
             gs,
             bad,
             rcp_readers: None,
@@ -1266,7 +1452,7 @@ impl<'a> Lower<'a> {
             cur: 0,
             bools: HashMap::new(),
             lane_bits: HashMap::new(),
-            phi_at,
+            phi_at: &fixed.phi_at,
             mask_phis: HashMap::new(),
             pending_masks: Vec::new(),
             data_phis: Vec::new(),
@@ -1275,43 +1461,16 @@ impl<'a> Lower<'a> {
             coherent: HashSet::new(),
             root_copy: None,
             page_there: None,
-            ordered: if x.native.stage == HwStage::Ps {
-                ordered_section(p)
-            } else {
-                HashSet::new()
-            },
-            params: x.res.params.iter().map(|&(v, p, d)| (v, (p, d))).collect(),
+            ordered: &fixed.ordered,
+            params: &fixed.params,
             user_data: None,
             user_reads: BTreeMap::new(),
             samplers: Vec::new(),
-            descriptors: x
-                .res
-                .descriptors
-                .iter()
-                .map(|d| ((d.site, d.role == Role::Sampler), &d.source))
-                .collect(),
+            descriptors: &fixed.descriptors,
             cube_arrays: None,
-            scalar: x.res.scalar.iter().copied().collect(),
-            exports: x.io.exports.iter().map(|e| (e.site, e)).collect(),
-            interps: {
-                let mut m: HashMap<Site, &Interp> = x.io.interps.iter().map(|(s, i)| (*s, i)).collect();
-                // A first half whose result is also read as data (an f16 second half keeps
-                // the other half of its dst, PS_DeferredTextured): evaluated as the pair it
-                // starts. Approximate for those other bits (P0 + i P10 on the console); a
-                // first half only the second half reads is gone before lowering.
-                // Only in the second translation of a program the first
-                // one refused for it ([`with_first_half_pairs`]).
-                if FIRST_HALF_PAIRS.get() && std::env::var_os("VICTORY_FIRST_HALF").is_none_or(|v| v != "0") {
-                    for (_, i) in &x.io.interps {
-                        if let Interp::Interpolated { first, .. } = i {
-                            for s in first {
-                                m.entry(*s).or_insert(i);
-                            }
-                        }
-                    }
-                }
-                m
-            },
+            scalar: &fixed.scalar,
+            exports: &fixed.exports,
+            interps: &fixed.interps,
             handles: HashMap::new(),
             strides: HashMap::new(),
             edges: HashMap::new(),
@@ -1321,7 +1480,7 @@ impl<'a> Lower<'a> {
             writes_uavs,
             src0: None,
             console_lanes,
-            round_modes: f16_round_modes(p),
+            round_modes: &fixed.round_modes,
             f16_round: Some(0),
             split_lds,
             lds_meet,
@@ -1355,7 +1514,7 @@ impl<'a> Lower<'a> {
             mesh_split: 0,
             no_barrier,
             fence_only,
-            half_outputs: half_outputs(&x.native.io, &x.outputs),
+            half_outputs: &fixed.half_outputs,
             mask_data: match x.native.stage {
                 HwStage::Cs => MaskData::Console,
                 HwStage::Ps | HwStage::Vs | HwStage::Gs => MaskData::Host,
@@ -1364,18 +1523,7 @@ impl<'a> Lower<'a> {
             mask_ok: false,
             ballots: HashMap::new(),
             balloting: HashSet::new(),
-            def_block: p
-                .blocks
-                .iter()
-                .enumerate()
-                .flat_map(|(b, block)| {
-                    block
-                        .insts
-                        .iter()
-                        .flat_map(move |i| i.writes.iter().map(move |w| (w.1, b)))
-                        .chain(block.phis.iter().map(move |phi| (phi.value, b)))
-                })
-                .collect(),
+            def_block: &fixed.def_block,
             cur_ir: 0,
             sections: HashMap::new(),
             section_out: HashSet::new(),
@@ -1929,7 +2077,7 @@ impl<'a> Lower<'a> {
         let every = if halves {
             self.all_lanes(self.cur_ir)
         } else {
-            all_lane_blocks(self.x.st).is_some_and(|all| all.get(self.cur_ir).copied().unwrap_or(false))
+            self.fixed.whole_blocks(self.x.st).is_some_and(|all| all.get(self.cur_ir).copied().unwrap_or(false))
         };
         if !every && halves {
             need(self.cur_ir);
@@ -2921,6 +3069,8 @@ fn interp_mode(kind: Barycentric) -> Option<u8> {
 }
 
 
+#[cfg(test)]
+mod hot_path_tests;
 #[cfg(test)]
 mod tests;
 

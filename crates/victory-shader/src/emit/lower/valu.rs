@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use super::super::{bitcode, shader_opt};
 use super::{
     Attr, Bin, Cast, Dpp, Fields, Inst, Lower, MaskData, NULL, Operand, Reg, V, Val, Value, Why,
-    all_lane_blocks, flags, need, pred,
+    flags, need, pred,
 };
 
 /// The largest exponent field [`Lower::rcp_rounded`] corrects: above it the
@@ -1345,7 +1345,7 @@ impl Lower<'_> {
                 self.cross_lane(false)?;
                 let fetch_inactive = v.opsel & 1 != 0;
                 if fetch_inactive
-                    && !all_lane_blocks(self.x.st).is_some_and(|all| all[self.cur_ir])
+                    && !self.fixed.whole_blocks(self.x.st).is_some_and(|all| all[self.cur_ir])
                 {
                     // DXIL cannot read the last VGPR value of a host invocation
                     // that has left through a lane branch. A guard keeps it here.

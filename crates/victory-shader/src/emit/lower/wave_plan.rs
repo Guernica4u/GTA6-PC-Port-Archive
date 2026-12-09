@@ -2,12 +2,28 @@
 
 use super::*;
 
+#[cfg(test)]
+thread_local! {
+    /// [`all_lane_blocks`] calls on this thread: its post-dominator walk is the
+    /// expensive part, and a program should pay for it once.
+    pub(super) static ALL_LANE_CALLS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// The [`all_lane_blocks`] calls on this thread since the last call, and
+/// resets the count.
+#[cfg(test)]
+pub(super) fn take_all_lane_calls() -> u32 {
+    ALL_LANE_CALLS.replace(0)
+}
+
 /// Instructions that read a lane mask (not EXEC implicitly, not a lane's
 /// bit) as a number.
 /// Per IR block: every lane of the wave that started the program runs it – no per-lane branch
 /// separates it from the entry (it lies in no lane branch's region: the blocks reachable from
 /// the branch that do not post-dominate it). None with an indirect exit (not followed).
 pub(super) fn all_lane_blocks(st: &Structured) -> Option<Vec<bool>> {
+    #[cfg(test)]
+    ALL_LANE_CALLS.set(ALL_LANE_CALLS.get() + 1);
     let n = st.exits.len();
     let mut all = vec![true; n];
     for (_, region) in lane_regions(st)? {
