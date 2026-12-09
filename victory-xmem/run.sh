@@ -266,6 +266,7 @@ if [ ! -f /proc/self/fd/1 ]; then
   exec > >(tee "$log") 2>&1
 fi
 echo "Runtime: ${PROTON_DIR:-$WINE_BIN} | Binary: $exe | RADV_PERFTEST=${RADV_PERFTEST:-}"
+if [ "$mode" = play ]; then source "$root/tools/audio-preflight.sh"; audio_preflight; fi
 # Play in a world runs at 10 GiB and more of its own (besides the title's
 # graphics memory, which is the driver's): under a cap below that it swaps,
 # and frames take seconds (both sessions play-1201: an 8.2 GiB cap, reached,

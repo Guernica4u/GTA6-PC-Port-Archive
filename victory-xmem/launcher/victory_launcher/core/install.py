@@ -27,6 +27,16 @@ def clone_command(parent: Path, name: str = DEFAULT_CHECKOUT_NAME, url: str = CL
     """`git clone <url> <parent>/<name>`, run from `parent`."""
     if not name or "/" in name or name in (".", ".."):
         raise ValueError(f"Invalid folder name: {name!r}")
+    try:
+        resolved = (parent / name).resolve()
+    except (OSError, RuntimeError) as exc:
+        raise ValueError(f"Cannot resolve installation path: {exc}") from exc
+    for ancestor in resolved.parents:
+        if (ancestor / ".victory-root").is_file():
+            raise ValueError(
+                f"Installation is inside another VIctory checkout ({ancestor}). "
+                "Choose a folder beside it, not inside it."
+            )
     return HostCommand(argv=("git", "clone", "--progress", url, str(parent / name)), cwd=parent)
 
 

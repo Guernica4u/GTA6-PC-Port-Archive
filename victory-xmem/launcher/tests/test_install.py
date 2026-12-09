@@ -66,6 +66,19 @@ class InstallTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             clone_command(Path("/x"), "../evil")
 
+    def test_clone_rejects_nested_checkout(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "outer"
+            root.mkdir()
+            (root / ".victory-root").touch()
+            with self.assertRaisesRegex(ValueError, "another VIctory checkout"):
+                clone_command(root / "subdir")
+            link = Path(tmp) / "alias"
+            link.symlink_to(root, target_is_directory=True)
+            with self.assertRaisesRegex(ValueError, "another VIctory checkout"):
+                clone_command(link)
+            clone_command(Path(tmp), "sibling")
+
     def test_versions(self) -> None:
         self.assertTrue(is_newer("0.2.0", "0.1.0"))
         self.assertTrue(is_newer("0.10.0", "0.9.9"))
