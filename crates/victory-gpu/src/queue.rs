@@ -990,6 +990,29 @@ fn system_timestamp() -> u64 {
 /// Frames presented so far.
 static FRAMES: AtomicU64 = AtomicU64::new(0);
 
+/// Host draws a frame needs for the world to be up: the same line
+/// `VICTORY_CAPTURE_WORLD` uses for the world's first frame
+/// (`crate::capture::frame_drew`).
+#[cfg(windows)]
+pub(crate) const WORLD_FRAME_DRAWS: u64 = 500;
+
+/// The host draws at the last present, for the frame's share ([`WORLD_DRAWN`]).
+#[cfg(windows)]
+static DRAWN_AT_PRESENT: AtomicU64 = AtomicU64::new(0);
+
+/// Whether a present has run a world frame ([`WORLD_FRAME_DRAWS`] draws or
+/// more): false through the title's load, true from its first world frame on.
+#[cfg(windows)]
+static WORLD_DRAWN: AtomicBool = AtomicBool::new(false);
+
+/// Whether the title's first world frame has been presented. The world's
+/// load is over then: `crate::pipeline` keeps the host pipelines the title
+/// created before it only (`VICTORY_KEEP_WORLD_LOAD`).
+#[cfg(windows)]
+pub(crate) fn world_drawn() -> bool {
+    WORLD_DRAWN.load(Ordering::Relaxed)
+}
+
 /// The title's presents so far (its next is this plus one).
 #[cfg(windows)]
 pub(crate) fn title_presents() -> u64 {
@@ -1039,6 +1062,17 @@ extern "system" fn present(
         release_held(forces());
     }
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
+    // The world's load ends with the first frame that draws a world's worth
+    // (the line `crate::capture::frame_drew` uses for `VICTORY_CAPTURE_WORLD`):
+    // what the title creates after it is in play, not loading.
+    #[cfg(windows)]
+    if !WORLD_DRAWN.load(Ordering::Relaxed) {
+        let drawn = crate::draw::drawn();
+        let before = DRAWN_AT_PRESENT.swap(drawn, Ordering::Relaxed);
+        if drawn.saturating_sub(before) >= WORLD_FRAME_DRAWS {
+            WORLD_DRAWN.store(true, Ordering::Relaxed);
+        }
+    }
     // HDR10 (`VICTORY_HDR10`): the colour space each plane is presented in,
     // so the swap chain follows what the title shows (`crate::hdr`).
     #[cfg(windows)]

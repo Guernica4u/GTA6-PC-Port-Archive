@@ -240,6 +240,7 @@ Useful `-More` overrides:
 | `VICTORY_ULTRAWIDE = '1'` | Force the Hor+ ultrawide aspect-ratio patch (auto-enabled for non-16:9 outputs) |
 | `VICTORY_THIN_SPLIT = '0'` | Disable parallel splitting of large command lists across translating threads (on by default; ~40–50% faster thin translation) |
 | `VICTORY_PIPELINE_WORKERS = 'high'` | Host pipeline compile workers: `low`, `medium`, `high`, `max`/`full`, or 1–64 (default: two thirds of the logical processors, 2–16, capped by installed RAM) |
+| `VICTORY_KEEP_WORLD_LOAD = '1'` | Opt-in: keep the host pipelines the title creates while it loads its world (before its first presented frame of 500 host draws). The title releases most of them before a draw asks, and they are made again at that first draw; this queues the first 256 graphics pipelines during the load and keeps them resident, so the draw that recreates one finds it made. None are kept once Windows commit headroom is low. Off by default |
 | `VICTORY_BCPACK_FAST_BC7 = '1'` | Opt-in BMI2/SSE2 packed BC7 texture decoder (fast on Zen 3+ / Intel Haswell+) |
 | `VICTORY_COPY_FILTER = '1'` | Opt-in: skip writing whole 256-byte blocks of a title-to-PC copy whose contents match what was last copied there; `'check'` also reads every skipped block back and verifies it (diagnostic) |
 | `VICTORY_APU_ASYNC = '0'` / `VICTORY_DSP_ASYNC = '0'` | Disable multi-threaded Opus decoding (`VICTORY_APU_THREADS`, default 4) or reverb convolution (`VICTORY_DSP_THREADS`, default 2) |
