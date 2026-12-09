@@ -40,6 +40,20 @@ pub(super) const CATALOG: &[OverrideSpec] = &[
         hints: &["0", "16.667", "8.333"],
     },
     OverrideSpec {
+        key: "VICTORY_VRR",
+        default: "auto",
+        category: "Display & Camera",
+        desc: "VRR-aware pacing: auto (default) keeps the fixed frame ticks because DXGI has no VRR state to read; 1 attests a VRR display, so the waitable present paces the frames instead of the frame clock's sleep (a frame cap stays the title's nominal rate); 0 reverts. Frame generation keeps fixed pacing.",
+        hints: &["auto", "0", "1"],
+    },
+    OverrideSpec {
+        key: "VICTORY_WAITABLE_SWAPCHAIN",
+        default: "1",
+        category: "Display & Camera",
+        desc: "Frame-latency waitable swap chain (on unless 0): each frame waits for a free back buffer instead of blocking inside Present; a swap chain or driver that refuses the flag is made again without it.",
+        hints: &["0", "1"],
+    },
+    OverrideSpec {
         key: "VICTORY_ULTRAWIDE",
         default: "1",
         category: "Display & Camera",

@@ -92,6 +92,9 @@ mod live;
 pub mod object;
 #[cfg(windows)]
 pub mod overlay;
+/// VRR-aware pacing (`VICTORY_VRR`): whether the fixed frame ticks or the
+/// waitable present paces the run ([`crate::frame`], [`crate::host`]).
+pub mod pacing;
 #[cfg(windows)]
 pub mod phone_screen;
 pub mod pipeline;

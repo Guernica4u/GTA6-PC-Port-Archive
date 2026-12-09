@@ -235,6 +235,8 @@ Useful `-More` overrides:
 | Setting | What it does |
 |---|---|
 | `VICTORY_FRAME_INTERVAL_MS = '0'` | Uncapped fps (`'16.667'` = 60 fps, `'25.000'` = 40 fps, `'33.333'` = 30 fps) |
+| `VICTORY_VRR = '1'` | Opt-in VRR-aware pacing: the flip wait stops sleeping to the fixed frame tick and the waitable swap chain's present paces the run, so a display in VRR mode shows each frame when it is made instead of on the clock's tick (a frame cap stays the title's nominal rate, without the sleeps it used to put in). `auto` (unset, the default) keeps everything as before, because DXGI has no VRR state to read: `=1` is your attestation, `=0` the way back. Frame generation keeps the fixed ticks (its generated frames must not desync), and a display that stops keeping up falls back to them by itself. **In-game A/B is still owed** |
+| `VICTORY_WAITABLE_SWAPCHAIN = '0'` | Turn off the frame-latency waitable swap chain, on by default for the plain DXGI swap chain (`DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT`, maximum frame latency 2): each frame waits for a free back buffer before it, bounded at 1 s, instead of blocking inside `Present`. FFX and DLSS-G proxy swap chains keep their own pacing; a swap chain or driver that refuses the flag is made again without it |
 | `VICTORY_OUTPUT = '2560x1440'` | Custom output resolution (or `'native'`; Series S caps at `1920x1080`) |
 | `VICTORY_SPLIT_UI_4K = '1'` | Opt in to the title's 4K interface plane at 1080p/720p: the scene stays at the output size, the interface is drawn at 3840x2160 and composed down by the host. Off by default (the root-size UI path is the default fix; 1440p stays on it) |
 | `VICTORY_ULTRAWIDE = '1'` | Force the Hor+ ultrawide aspect-ratio patch (auto-enabled for non-16:9 outputs) |
@@ -484,6 +486,12 @@ Both **AMD FidelityFX SDK 2.4.0** (FSR 4 / FSR 3.1) and **NVIDIA Streamline SDK 
   loading screens are not paced.
 - **Pacing tip:** For smooth frame-gen pacing, cap the base frame rate at half your
   monitor's refresh rate (e.g. `VICTORY_FRAME_INTERVAL_MS = '16.667'` on 120 Hz).
+- **VRR-aware pacing (`VICTORY_VRR = '1'`, opt-in; the frame-latency waitable swap
+  chain is on by default):** with the fixed frame ticks no longer slept, the present
+  paces the run and a VRR display shows each frame when it is made. Frame generation
+  keeps its fixed pacing, a frame cap stays the title's nominal rate, and a display
+  that stops keeping up falls back to the fixed ticks by itself. **In-game A/B is
+  still owed** before this becomes a default.
 
 ---
 

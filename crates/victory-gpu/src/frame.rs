@@ -14,6 +14,15 @@
 //! once); unset, the title's interval as before. The loader gives the title
 //! the matching frame rate too (`victory_loader::frame_rate`), as the title
 //! would otherwise keep to its 30 with a limiter of its own.
+//!
+//! VRR (`VICTORY_VRR=1`, [`crate::pacing`]): with the display able to show a
+//! frame as soon as it is made, the flip wait does not sleep to the fixed
+//! tick: it returns at once and the present, paced by the waitable swap chain
+//! ([`crate::host`]), paces the run instead (an explicit
+//! `VICTORY_FRAME_INTERVAL_MS` cap stays the title's nominal rate, without the
+//! sleep). Frame generation, or a swap chain without the waitable object,
+//! keeps the fixed ticks, and a display that does not keep up falls back to
+//! them on its own ([`crate::pacing::Latch`]).
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::sync::Mutex;
@@ -26,6 +35,8 @@ use crate::object::{HRESULT, S_FALSE, S_OK, This};
 const TIMEOUT: HRESULT = S_FALSE;
 /// The frame-origin event: the one that starts frames and makes tokens.
 const ORIGIN: u32 = 0;
+/// The flip event: the blocking wait before each present, which paces the run.
+const FLIP: u32 = 2;
 /// Make the frame's token even if the wait times out (the title starts the
 /// frame early).
 const TOKEN_ON_TIMEOUT: u32 = 2;
@@ -144,6 +155,16 @@ pub(crate) fn intervals() -> (Option<Duration>, Option<Duration>) {
     (now, title)
 }
 
+/// The frame cap as [`crate::pacing`] reads it: the title's own interval, ours
+/// at a positive one, or ours uncapped (`VICTORY_FRAME_INTERVAL_MS=0`).
+pub(crate) fn cap_for_pacing() -> crate::pacing::Cap {
+    match ours() {
+        Some(interval) if interval.is_zero() => crate::pacing::Cap::Uncapped,
+        Some(_) => crate::pacing::Cap::Ours,
+        None => crate::pacing::Cap::Title,
+    }
+}
+
 /// Device method: events are scheduled at every tick.
 pub(crate) extern "system" fn schedule(
     _: This,
@@ -231,6 +252,16 @@ pub(crate) extern "system" fn wait(
         && tick > last(kind).load(Ordering::Relaxed) + 1
     {
         tick -= 1;
+        wait = Duration::ZERO;
+    }
+    // VRR (`VICTORY_VRR=1`, `crate::pacing`): the flip wait hands the frame to
+    // the present, which the waitable swap chain paces, instead of sleeping to
+    // the fixed tick (a late sleep wake is what shows as a frame over 20 ms on
+    // a display that could have shown it at once). The tick still counts on by
+    // one, so switching back to the fixed ticks does not accumulate lateness;
+    // every other event and a run with frame generation keep the sleep.
+    if kind == FLIP && crate::pacing::flip_wait_softened() {
+        tick = last(kind).load(Ordering::Relaxed) + 1;
         wait = Duration::ZERO;
     }
     let _called = crate::timeline::span("the title's frame wait");
