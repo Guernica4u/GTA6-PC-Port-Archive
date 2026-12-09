@@ -69,7 +69,7 @@ seconds = 8.0
 [[step]]
 type = "glide"
 name = "steady_drag"
-heading_offset = 0.0
+heading_offset = 180.0
 z_offset = 0.0
 speed = 1.5
 seconds = 40.0
