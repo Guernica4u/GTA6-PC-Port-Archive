@@ -11,8 +11,11 @@
 //! working set's worth of pages, so [`raise_quota`] raises the working-set
 //! minimum (and the maximum, when it is below it) past the byte cap before
 //! the first `VirtualLock`, keeping whatever hard/soft flags the process had.
-//! A raise that fails leaves the run as it was and says so once; the switch
-//! then locks nothing.
+//! Windows refuses some flags words a process reports for itself (a run here
+//! reported `0xA` and got `ERROR_INVALID_PARAMETER`, while zero was taken), so
+//! a refused raise is tried once more with `flags = 0` (both limits soft); an
+//! error still leaves the run as it was and says so once, and the switch then
+//! locks nothing.
 //!
 //! The bounds: at most 512 MiB (`VICTORY_LOCK_HOT_MAX_MB`, 0-4096; 0 turns
 //! the whole thing off), only blocks of at least 4 MiB
@@ -187,11 +190,15 @@ fn current_quota() -> (u64, u64, u32) {
     if ok == 0 { (0, 0, 0) } else { (min as u64, max as u64, flags) }
 }
 
-/// What a raise left: the bounds asked for.
+/// What a raise left: the bounds asked for, the flags word it took with, and
+/// the process's own flags when those were refused first (then the raise is
+/// soft limits, `flags = 0`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Quota {
     pub(crate) min: u64,
     pub(crate) max: u64,
+    pub(crate) flags: u32,
+    pub(crate) refused: Option<u32>,
 }
 
 /// Why a raise did not happen.
@@ -218,33 +225,64 @@ fn quota_target(current_min: u64, current_max: u64, cap: u64, avail_phys: u64, a
     Some((min, current_max.max(min)))
 }
 
+/// The flags a refused raise is tried again with: zero, both working-set
+/// limits soft. `None` when the refused flags were zero already: there is
+/// nothing to change, and the failure is the API's own.
+///
+/// Windows refuses some flags words a process reports for itself: a live run
+/// here reported `0xA` (`QUOTA_LIMITS_HARDWS_MIN_DISABLE |
+/// QUOTA_LIMITS_HARDWS_MAX_DISABLE`, i.e. both limits soft) and answered
+/// `SetProcessWorkingSetSizeEx` with `ERROR_INVALID_PARAMETER` (87), while the
+/// same bounds with `flags = 0` were taken.
+fn retry_flags(refused: u32) -> Option<u32> {
+    (refused != 0).then_some(0)
+}
+
+/// Raises the working-set bounds through `set` (minimum, maximum, flags): the
+/// process's own flags word first, then — when that is refused and the flags
+/// were not zero — once more with [`retry_flags`]. Pure, so the retry decision
+/// is tested with a made-up `set` (the tests below); answers what the raise
+/// took with, or the first refusal's error when neither call was taken.
+fn raise_flags_with(
+    mut set: impl FnMut(usize, usize, u32) -> Result<(), u32>,
+    min: u64,
+    max: u64,
+    flags: u32,
+) -> Result<Quota, u32> {
+    match set(min as usize, max as usize, flags) {
+        Ok(()) => Ok(Quota { min, max, flags, refused: None }),
+        Err(first) => match retry_flags(flags) {
+            Some(soft) => match set(min as usize, max as usize, soft) {
+                Ok(()) => Ok(Quota { min, max, flags: soft, refused: Some(flags) }),
+                Err(_) => Err(first),
+            },
+            None => Err(first),
+        },
+    }
+}
+
 /// Raises the working-set minimum (and maximum, when it is below it) past
 /// `cap`: what `VirtualLock` counts its locked pages against.
 fn raise_quota(cap: u64) -> Result<Quota, QuotaError> {
-    use windows_sys::Win32::System::Memory::{
-        QUOTA_LIMITS_HARDWS_MAX_DISABLE, QUOTA_LIMITS_HARDWS_MAX_ENABLE, QUOTA_LIMITS_HARDWS_MIN_DISABLE,
-        QUOTA_LIMITS_HARDWS_MIN_ENABLE, SetProcessWorkingSetSizeEx,
-    };
+    use windows_sys::Win32::System::Memory::SetProcessWorkingSetSizeEx;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     let (current_min, current_max, flags) = current_quota();
     let (avail_phys, avail_pagefile) = free_memory();
     let Some((min, max)) = quota_target(current_min, current_max, cap, avail_phys, avail_pagefile) else {
         return Err(QuotaError::Tight);
     };
-    // SAFETY: our own process, sizes in bytes, the process's own flags.
-    let raised = unsafe { SetProcessWorkingSetSizeEx(GetCurrentProcess(), min as usize, max as usize, flags) };
-    if raised != 0 {
-        return Ok(Quota { min, max });
-    }
-    let first = last_error();
-    // A host that refuses the process's hard-limit flags may still take soft
-    // sizes: try once more with every hard limit off.
-    let soft = (flags & !(QUOTA_LIMITS_HARDWS_MIN_ENABLE | QUOTA_LIMITS_HARDWS_MAX_ENABLE))
-        | QUOTA_LIMITS_HARDWS_MIN_DISABLE
-        | QUOTA_LIMITS_HARDWS_MAX_DISABLE;
-    // SAFETY: as above.
-    let raised = unsafe { SetProcessWorkingSetSizeEx(GetCurrentProcess(), min as usize, max as usize, soft) };
-    if raised != 0 { Ok(Quota { min, max }) } else { Err(QuotaError::Api(first)) }
+    raise_flags_with(
+        |min, max, flags| {
+            // SAFETY: our own process, sizes in bytes, `flags` a working-set
+            // flags word.
+            let raised = unsafe { SetProcessWorkingSetSizeEx(GetCurrentProcess(), min, max, flags) };
+            if raised != 0 { Ok(()) } else { Err(last_error()) }
+        },
+        min,
+        max,
+        flags,
+    )
+    .map_err(QuotaError::Api)
 }
 
 /// What happened to one block: the answer of [`decide`].
@@ -401,15 +439,29 @@ fn say_once(done: &'static Init) {
         }
         LOGGING.store(true, Relaxed);
         match done.quota {
-            Some(quota) => tracing::info!(
+            // The process's own flags were refused and soft limits were taken:
+            // say so, so an A/B can tell the two paths apart.
+            Some(Quota { min, max, refused: Some(refused), .. }) => tracing::info!(
+                "hot-page locking on (VICTORY_LOCK_HOT): up to {} MiB of our own big blocks (of {} KiB and \
+                 more) locked, at most {} ranges, working set {}..{} MiB (soft limits: the process's own \
+                 quota flags {:#x} were refused); A/B owed: compare page faults a second and per-spot \
+                 gt50/gt100/max_ms at the same route (VICTORY_BENCH)",
+                done.plan.max_bytes >> 20,
+                done.plan.min_block >> 10,
+                PLACES,
+                min >> 20,
+                max >> 20,
+                refused,
+            ),
+            Some(Quota { min, max, .. }) => tracing::info!(
                 "hot-page locking on (VICTORY_LOCK_HOT): up to {} MiB of our own big blocks (of {} KiB and \
                  more) locked, at most {} ranges, working set {}..{} MiB; A/B owed: compare page faults a \
                  second and per-spot gt50/gt100/max_ms at the same route (VICTORY_BENCH)",
                 done.plan.max_bytes >> 20,
                 done.plan.min_block >> 10,
                 PLACES,
-                quota.min >> 20,
-                quota.max >> 20,
+                min >> 20,
+                max >> 20,
             ),
             None => tracing::info!(
                 "hot-page locking asked for but not available, nothing is locked (VICTORY_LOCK_HOT): {}",
@@ -615,6 +667,89 @@ mod tests {
         assert_eq!(quota_target(16 << 30, 16 << 30, 4096 * MIB, 64 << 30, 64 << 30), Some((QUOTA_MOST, 16 << 30)));
     }
 
+    /// Regression for the flags word a live run reported: `0xA` (both limits
+    /// soft) was answered with `ERROR_INVALID_PARAMETER` (87), while the same
+    /// bounds with `flags = 0` were taken. A refused raise is retried once
+    /// with zero, and that taking is a working raise.
+    #[test]
+    fn the_refused_process_flags_are_retried_with_soft_limits() {
+        let mut tried = Vec::new();
+        let raised = raise_flags_with(
+            |_, _, flags| {
+                tried.push(flags);
+                if flags == 0xa { Err(87) } else { Ok(()) }
+            },
+            528 * MIB,
+            528 * MIB,
+            0xa,
+        )
+        .expect("the retry with soft limits is taken");
+        assert_eq!(tried, [0xa, 0], "the process's flags first, then flags 0");
+        assert_eq!((raised.min, raised.max), (528 * MIB, 528 * MIB));
+        assert_eq!((raised.flags, raised.refused), (0, Some(0xa)));
+    }
+
+    /// A first try that takes is not retried, and says it took the process's
+    /// own flags.
+    #[test]
+    fn a_first_try_that_takes_is_not_retried() {
+        let mut tried = Vec::new();
+        let raised = raise_flags_with(
+            |_, _, flags| {
+                tried.push(flags);
+                Ok(())
+            },
+            MIB,
+            2 * MIB,
+            0xa,
+        )
+        .expect("taken first time");
+        assert_eq!(tried, [0xa]);
+        assert_eq!((raised.flags, raised.refused), (0xa, None));
+    }
+
+    /// A retry that fails too is one refusal: the run is inert and the error
+    /// reported is the first call's (the one naming the actual cause).
+    #[test]
+    fn a_retry_that_fails_too_is_the_first_refusal() {
+        let mut tried = Vec::new();
+        let error = raise_flags_with(
+            |_, _, flags| {
+                tried.push(flags);
+                Err(if flags == 0xa { 87 } else { 5 })
+            },
+            MIB,
+            2 * MIB,
+            0xa,
+        )
+        .unwrap_err();
+        assert_eq!(tried, [0xa, 0], "one retry at most");
+        assert_eq!(error, 87, "the first refusal is the cause");
+    }
+
+    /// Zero flags are not retried: there is nothing to change, and the error
+    /// is the API's own. Any other flags word is retried with zero.
+    #[test]
+    fn only_a_nonzero_flags_word_is_retried() {
+        let mut tried = Vec::new();
+        let error = raise_flags_with(
+            |_, _, flags| {
+                tried.push(flags);
+                Err(5)
+            },
+            MIB,
+            2 * MIB,
+            0,
+        )
+        .unwrap_err();
+        assert_eq!(tried, [0], "no retry with the same (zero) flags");
+        assert_eq!(error, 5);
+        assert_eq!(retry_flags(0), None);
+        for flags in [1u32, 2, 4, 8, 0xa, 0xf, u32::MAX] {
+            assert_eq!(retry_flags(flags), Some(0), "{flags:#x}");
+        }
+    }
+
     /// Recording the same block twice changes nothing, and taking it out on
     /// free gives its length back for the unlock.
     #[test]
@@ -716,10 +851,69 @@ mod tests {
             assert_ne!(VirtualFree(at.cast(), 0, MEM_RELEASE), 0, "VirtualFree after unlocking");
         }
         eprintln!(
-            "locked and unlocked {} KiB with a working set of {}..{} MiB",
+            "locked and unlocked {} KiB with a working set of {}..{} MiB (flags {:#x}, refused {:?})",
             len >> 10,
             quota.min >> 20,
-            quota.max >> 20
+            quota.max >> 20,
+            quota.flags,
+            quota.refused
         );
+    }
+
+    /// The OS half of the `0xA` bug, gated: a live run reported the process's
+    /// own quota flags as `0xA` and had the raise refused with
+    /// `ERROR_INVALID_PARAMETER` while `flags = 0` was taken. The real API is
+    /// asked here with a `0xA` word; where it is refused, the retry with soft
+    /// limits must take. Skips with a printed reason where neither does (a
+    /// service account) or where this host takes `0xA` directly.
+    #[test]
+    fn a_raise_with_the_reported_soft_flag_word_works_on_this_host() {
+        use windows_sys::Win32::System::Memory::SetProcessWorkingSetSizeEx;
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        let (current_min, current_max, _) = current_quota();
+        let (avail_phys, avail_pagefile) = free_memory();
+        // A small cap: the test only needs the quota path, not a big raise.
+        let cap = 64 * MIB;
+        let Some((min, max)) = quota_target(current_min, current_max, cap, avail_phys, avail_pagefile) else {
+            eprintln!("skip: free physical memory or page file is inside the floor");
+            return;
+        };
+        // The exact word the live run reported, as the first attempt.
+        // SAFETY: our own process, sizes in bytes, a working-set flags word.
+        let first = unsafe { SetProcessWorkingSetSizeEx(GetCurrentProcess(), min as usize, max as usize, 0xa) };
+        if first != 0 {
+            eprintln!(
+                "this host takes the 0xA flags word directly (working set {}..{} MiB); the retry is not exercised",
+                min >> 20,
+                max >> 20
+            );
+            return;
+        }
+        let first_error = last_error();
+        let raised = raise_flags_with(
+            |min, max, flags| {
+                // SAFETY: our own process, sizes in bytes, a working-set flags word.
+                let ok = unsafe { SetProcessWorkingSetSizeEx(GetCurrentProcess(), min, max, flags) };
+                if ok != 0 { Ok(()) } else { Err(last_error()) }
+            },
+            min,
+            max,
+            0xa,
+        );
+        match raised {
+            Ok(quota) => {
+                assert_eq!(quota.refused, Some(0xa), "the 0xA word was refused, so the raise was retried");
+                assert_eq!(quota.flags, 0, "the retry is the soft-limits word");
+                eprintln!(
+                    "0xA refused with error {first_error}; the soft-limits retry took: working set {}..{} MiB",
+                    quota.min >> 20,
+                    quota.max >> 20
+                );
+            }
+            Err(error) => eprintln!(
+                "skip: the 0xA word (error {first_error}) and the soft-limits retry (error {error}) were both \
+                 refused; the quota is not available to this process"
+            ),
+        }
     }
 }

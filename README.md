@@ -592,9 +592,12 @@ read once, at the first big block; after that the allocator sees a cached "off")
 What it does *not* do, by design in this first slice:
 
 - **The quota is the limit:** Windows lets a process lock only about its minimum
-  working-set's worth of pages, so the quota is raised first (keeping the process's own
-  hard/soft flags). Where that raise is refused (privilege, or a PC already at its commit
-  limit) the run logs one line and locks nothing; nothing else changes.
+  working-set's worth of pages, so the quota is raised first, with the process's own
+  flags word. Windows refuses some words it reports for itself (a run here reported `0xA`
+  and answered `ERROR_INVALID_PARAMETER`), so a refused raise is retried once with
+  `flags = 0` (both limits soft); only when that is refused too (privilege, or a PC
+  already at its commit limit) does the run log one line and lock nothing, changing
+  nothing else.
 - **Byte cap and floor:** at most `VICTORY_LOCK_HOT_MAX_MB` (default `512`, `0` turns the
   switch off, up to `4096`) and only blocks of `VICTORY_LOCK_HOT_MIN_KB` (default
   `4096`) and more. A lock that would take free physical memory or page file inside the
