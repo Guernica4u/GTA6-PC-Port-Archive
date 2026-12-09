@@ -114,12 +114,29 @@ The quick-gate helpers live under `runs/ab/` (gitignored):
 
 ## 2. Change / PR rules
 
+- **Never ship a feature default-off.** New player-visible behaviour ships
+  **on by default**, with an opt-out switch (`VICTORY_X=0`/`off`) — not
+  silently disabled behind a default-off switch. Default-off is only allowed
+  for a pure refactor, or a switch the user has explicitly agreed is opt-in.
+  (This rule was violated and corrected on P3-3 #436: hot-page locking is now
+  on by default, opt-out, and the PR stays a draft until independently
+  confirmed.)
+- **If unsure, ship as a draft and ask for independent testing.** When a PR
+  ships behaviour whose benefit is not proven (a mixed, inconclusive, or
+  single-host measurement), open it as a **draft**, say explicitly what is
+  unproven, and request an independent test with the exact protocol — route,
+  switches (`-Runs 1 -WarmRuns 0`, no warm-ups), the log lines that prove the
+  treatment engaged, and the metrics to record. It may be marked ready only
+  after someone else confirms it. A single-host result, positive or negative,
+  is not the final word.
 - One logical change per commit; imperative subject; no `.github/workflows`
   edits from a branch that cannot push them (workflow YAML goes in the PR
   body instead).
 - Every new switch gets a README row and stays read by source
-  (`cargo test -p xtask switches` must pass). Default off unless the switch
-  is a pure refactor; default-on features need a measured reason.
+  (`cargo test -p xtask switches` must pass). New behaviour defaults **on**
+  (opt-out switch) per the default-on rule above; only a pure refactor or an
+  explicitly agreed opt-in may default off, and an unproven change ships as a
+  **draft** with the independent-test request from the rule above.
 - Off path must be the old behaviour, byte-for-byte, and tested.
 - No game data, binaries, `.py`, or scratch files in a worktree; prose lives
   in README (or AGENTS.md), `docs/` is gitignored.
