@@ -247,6 +247,17 @@ fn open_alone() -> Option<std::fs::File> {
     }
 }
 
+/// Where the last whole line of `listed` ends. A crash can leave a torn last
+/// line, which the list must not keep: the next append would either preserve
+/// the junk or, without its own newline, merge with it. `None` when there is
+/// nothing to cut, `Some(0)` when the only line is torn.
+fn whole_lines(listed: &str) -> Option<usize> {
+    if listed.is_empty() || listed.ends_with('\n') {
+        return None;
+    }
+    Some(listed.rfind('\n').map_or(0, |at| at + 1))
+}
+
 fn sync(device: &ID3D12Device, mine: &[Words]) -> (usize, Vec<Words>) {
     let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
     let made = made.get_or_insert_with(|| Made { known: HashSet::new(), kept: Vec::new() });
@@ -254,6 +265,17 @@ fn sync(device: &ID3D12Device, mine: &[Words]) -> (usize, Vec<Words>) {
     let mut listed = String::new();
     if let Some(file) = &mut file {
         let _ = file.read_to_string(&mut listed);
+    }
+    // Cut back to the last whole line while the file is still held alone: a
+    // torn line left by a crash is not a sampler and must not stay in the list.
+    if let Some(file) = &mut file
+        && let Some(whole) = whole_lines(&listed)
+    {
+        if let Err(e) = file.set_len(whole as u64) {
+            tracing::warn!(error = %e, "static sampler list's torn last line was not cut");
+        } else {
+            listed.truncate(whole);
+        }
     }
     let mut new = Vec::new();
     for w in listed.lines().filter_map(parse) {
@@ -352,5 +374,16 @@ mod tests {
         assert!(enabled_for(true, None));
         assert!(enabled_for(true, Some("1")));
         assert!(!enabled_for(true, Some("0")));
+    }
+
+    /// A torn last line is cut back to the last whole one; a clean file (or
+    /// an empty one) is left alone.
+    #[test]
+    fn a_torn_last_line_is_cut_to_the_last_whole_one() {
+        assert_eq!(whole_lines(""), None);
+        assert_eq!(whole_lines("1\n2\n"), None);
+        assert_eq!(whole_lines("1\n2"), Some(2));
+        assert_eq!(whole_lines("1\n2\n3"), Some(4));
+        assert_eq!(whole_lines("torn"), Some(0));
     }
 }
