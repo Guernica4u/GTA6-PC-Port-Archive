@@ -24,6 +24,7 @@
 - [Logs, profiles, captures and troubleshooting](#logs-profiles-captures-and-troubleshooting)
 - [How it works](#how-it-works)
 - [Repacks and third-party distributions](#repacks-and-third-party-distributions)
+- [Standing upstream mirror](#standing-upstream-mirror)
 - [Credits](#credits) · [License](#license)
 
 ---
@@ -695,6 +696,53 @@ If you redistribute a build, distribute **only** binaries built from this reposi
 source (alongside its GPL-3.0 licence) and require every user to supply their own
 lawfully obtained title files. Never include game files or proprietary assets in any
 release archive.
+
+---
+
+## Standing upstream mirror
+
+The 2026-12-01 and 2026-12-03 DMCA waves removed **69 repositories in an afternoon**:
+`gh api repos/<owner>/<repo>` answered HTTP 451 with GitHub's block JSON, and a fork that
+only existed on GitHub was gone before anyone could clone it. The standing mirror is the
+machine-local answer: a bare copy of every audited upstream project, kept outside this
+repository where a takedown cannot reach it.
+
+- **The list:** [`scripts/mirror/upstreams.toml`](scripts/mirror/upstreams.toml) holds the
+  59 repos of the 2026-12-09 upstream audit, one `[[repo]]` table each
+  (`name = "owner/repo"`, optional `skip = true` and `note = "..."`). The 21 DMCA-blocked
+  repos are `skip = true` with the notice and the date in the note; the repos that
+  answered 404 are kept, so a rename shows up in the manifest instead of silently
+  disappearing.
+- **The run:** `scripts\mirror-upstreams.ps1` probes every non-skip repo (3 tries, and a
+  75 s wait on a rate-limit/secondary/abuse answer, as the audit's collector did), clones
+  it with `git clone --mirror` or refreshes it with `git -C <mirror> fetch --prune`, and
+  appends one line to `manifest.jsonl` (`checked_at`, `slug`, `status`, `default_branch`,
+  `head`, `size`, `bundle`). A repo that is gone (404 or 451) is recorded and does not
+  fail the run. `-Bundles` also writes a cold `git bundle create <dest>.bundle --all` per
+  repo, for archiving.
+- **Where:** `-Dest` must be a folder **outside this repository**. It holds other
+  projects' code, which the asset policy forbids in the tree, and it is never committed
+  or built into a release.
+
+```powershell
+.\scripts\mirror-upstreams.ps1 -Dest D:\mirror\upstreams            # refresh the mirrors
+.\scripts\mirror-upstreams.ps1 -Dest D:\mirror\upstreams -Bundles   # plus the cold bundles
+.\scripts\mirror-upstreams.ps1 -Dest D:\mirror\upstreams -Limit 5   # a few repos
+.\scripts\mirror-upstreams.ps1 -DryRun                              # print commands, no network, no writes
+.\scripts\mirror-upstreams.ps1 -SelfTest                            # offline parser/classifier checks
+```
+
+`<dest>\README.txt` carries the restore steps (`git clone <dest>\<owner>\<repo>.git`,
+`git bundle verify` then `git clone <bundle>`), so the copy explains itself where it is
+found. Schedule it weekly in **Task Scheduler** (*Start in* the repository root, run
+whether the user is logged on or not):
+
+```powershell
+pwsh -NoProfile -File D:\ReVIctory\scripts\mirror-upstreams.ps1 -Dest D:\mirror\upstreams
+```
+
+The mirror is only there to make the next takedown recoverable; nothing in it is ever
+committed.
 
 ---
 

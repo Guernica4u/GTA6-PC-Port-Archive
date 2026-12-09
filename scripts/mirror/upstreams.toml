@@ -1,0 +1,244 @@
+# Standing upstream mirror: the audited upstream repos, one [[repo]] table each.
+#
+# `scripts/mirror-upstreams.ps1` reads this file with its own small TOML subset
+# (no TOML library): `[[repo]]` tables with `name = "owner/repo"`, and the
+# optional `skip = true` and `note = "..."`. Unknown keys are an error.
+#
+# A repo marked `skip` is not cloned or fetched. The 21 DMCA-blocked repos below
+# answer HTTP 451 with GitHub's block JSON naming the takedown notice, so there
+# is nothing left to clone; they stay in the list so the record of what was
+# taken, and when, is committed with the script.
+#
+# Everything else (including the repos that answered 404 on 2026-12-09: gone or
+# renamed) is probed on every run, so a rename or a takedown shows up in
+# manifest.jsonl instead of in a silent gap.
+#
+# The audit this list comes from: research/refresh-2026-12-09/repos.txt (59
+# repos, checked 2026-12-09). The mirror itself lives outside this repository.
+[[repo]]
+name = "gamingwithhomie/larp"
+
+[[repo]]
+name = "iceboerg00/larp-amd"
+
+[[repo]]
+name = "lobomfz/VIctory-xmem"
+
+[[repo]]
+name = "VGLALALA/ReVictory-RDNA3"
+
+[[repo]]
+name = "srmooon/sixmoon"
+
+[[repo]]
+name = "readmet3xt-lab/foxhound"
+
+[[repo]]
+name = "Lesloo/longroad"
+
+[[repo]]
+name = "Androtim/MiniVI"
+
+[[repo]]
+name = "ByBogdy/victory-bogdy"
+
+[[repo]]
+name = "elaboratecl/VIctory-AMD-4K"
+
+[[repo]]
+name = "tyr0nsur/Darner"
+
+[[repo]]
+name = "0Arbor0/Arbor-mix"
+
+[[repo]]
+name = "ivall/xcl"
+skip = true
+note = "DMCA 451 (blocked 2026-12-03, github/dmca 2026-12-03-take-two-3): GitHub answers with the block JSON, nothing left to clone"
+
+[[repo]]
+name = "Zettrox/ztrx"
+note = "2026-12-09 audit: HTTP 404 (gone or renamed); kept so the probe records it"
+
+[[repo]]
+name = "brcly/TuxBox"
+skip = true
+note = "DMCA 451 (blocked 2026-12-03, github/dmca 2026-12-03-take-two-7): GitHub answers with the block JSON, nothing left to clone"
+
+[[repo]]
+name = "rpatty-dev/PercyScarlett"
+
+[[repo]]
+name = "OnlyMoisties/GTA6-BootTest"
+
+[[repo]]
+name = "fxceless/victory-fork"
+skip = true
+note = "DMCA 451 (blocked 2026-12-01, github/dmca 2026-12-01-take-two-8): GitHub answers with the block JSON, nothing left to clone"
+
+[[repo]]
+name = "trustno1-coder/VIctory-NVIDIA"
+skip = true
+note = "DMCA 451 (blocked 2026-12-01, github/dmca 2026-12-01-take-two-2): GitHub answers with the block JSON, nothing left to clone"
+
+[[repo]]
+name = "Marvisak/VIctory"
+skip = true
+note = "DMCA 451 (blocked 2026-12-01, github/dmca 2026-12-01-take-two-6): GitHub answers with the block JSON, nothing left to clone"
+
+[[repo]]
+name = "Belobug/VIctory-Belobug-AMD"
+note = "2026-12-09 audit: HTTP 404 (gone or renamed); kept so the probe records it"
+
+[[repo]]
+name = "ItsNotRexed/Leonida"
+note = "2026-12-09 audit: HTTP 404 (gone or renamed); kept so the probe records it"
+
+[[repo]]
+name = "ProjectLeonida/Leonida"
+note = "2026-12-09 audit: HTTP 404 (gone or renamed); kept so the probe records it"
+
+[[repo]]
+name = "ASTROWwwW/Leonida"
+skip = true
+note = "DMCA 451 (blocked 2026-11-24, github/dmca 2026-11-24-take-two): GitHub answers with the block JSON, nothing left to clone"
+
+[[repo]]
+name = "codec-d/cool_fox"
+note = "2026-12-09 audit: HTTP 404 (gone or renamed); kept so the probe records it"
+
+[[repo]]
+name = "luizwidmer/palmetto"
+
+[[repo]]
+name = "crossducking/RAZDA4A-XEN"
+skip = true
+note = "DMCA 451 (blocked 2026-12-01, github/dmca 2026-12-01-take-two-6): GitHub answers with the block JSON, nothing left to clone"
+
+[[repo]]
+name = "Leslie-d-a/VIctory-NVIDIA-HWRT"
+skip = true
+note = "DMCA 451 (blocked 2026-12-01, github/dmca 2026-12-01-take-two-2): GitHub answers with the block JSON, nothing left to clone"
+
+[[repo]]
+name = "warpGTAIV/VIctory-8GB"
+skip = true
+note = "DMCA 451 (blocked 2026-12-01, github/dmca 2026-12-01-take-two-2): GitHub answers with the block JSON, nothing left to clone"
+
+[[repo]]
+name = "LooperSalty/AnyXboxX"
+skip = true
+note = "DMCA 451 (blocked 2026-12-01, github/dmca 2026-12-01-take-two-3): GitHub answers with the block JSON, nothing left to clone"
+
+[[repo]]
+name = "ZigZagBoi1/ScarlettPort"
+skip = true
+note = "DMCA 451 (blocked 2026-12-01, github/dmca 2026-12-01-take-two-9): GitHub answers with the block JSON, nothing left to clone"
+
+[[repo]]
+name = "TaynanGT/Vice-Tay"
+skip = true
+note = "DMCA 451 (blocked 2026-12-01, github/dmca 2026-12-01-take-two): GitHub answers with the block JSON, nothing left to clone"
+
+[[repo]]
+name = "PastiiJay/klbf-lab"
+skip = true
+note = "DMCA 451 (blocked 2026-12-01, github/dmca 2026-12-01-take-two-4): GitHub answers with the block JSON, nothing left to clone"
+
+[[repo]]
+name = "edsuuu/VI-BR-PORT"
+skip = true
+note = "DMCA 451 (blocked 2026-12-01, github/dmca 2026-12-01-take-two-5): GitHub answers with the block JSON, nothing left to clone"
+
+[[repo]]
+name = "halfwave50/VIctory-macOS-halfwave50"
+skip = true
+note = "DMCA 451 (blocked 2026-12-01, github/dmca 2026-12-01-take-two-10): GitHub answers with the block JSON, nothing left to clone"
+
+[[repo]]
+name = "voidopcode/vilocity"
+skip = true
+note = "DMCA 451 (blocked 2026-12-01, github/dmca 2026-12-01-take-two-7): GitHub answers with the block JSON, nothing left to clone"
+
+[[repo]]
+name = "californiaAlmonds/OpenScarlett"
+skip = true
+note = "DMCA 451 (blocked 2026-12-03, github/dmca 2026-12-03-take-two-8): GitHub answers with the block JSON, nothing left to clone"
+
+[[repo]]
+name = "jadeowaowa/scarlett-layer"
+
+[[repo]]
+name = "R0Y00/Xbox2Windows"
+skip = true
+note = "DMCA 451 (blocked 2026-12-03, github/dmca 2026-12-03-take-two-5): GitHub answers with the block JSON, nothing left to clone"
+
+[[repo]]
+name = "ethan00013/keylime"
+
+[[repo]]
+name = "sammwyy/xvalkyrie"
+
+[[repo]]
+name = "JamesCicada/GTAVI-Recomp"
+
+[[repo]]
+name = "edupode/anyxboxseries"
+
+[[repo]]
+name = "p-portela/SCARAB"
+
+[[repo]]
+name = "Dark3581/AnyBox"
+
+[[repo]]
+name = "uiliannn/VItoriaBr"
+note = "2026-12-09 audit: HTTP 404 (gone or renamed); kept so the probe records it"
+
+[[repo]]
+name = "DexNom/VIctory"
+skip = true
+note = "DMCA 451 (blocked 2026-12-01, github/dmca 2026-12-01-take-two-6): GitHub answers with the block JSON, nothing left to clone"
+
+[[repo]]
+name = "omonkeyz/xbox-emulator"
+
+[[repo]]
+name = "xcl-dev/xcl"
+skip = true
+note = "DMCA 451 (blocked 2026-12-03, github/dmca 2026-12-03-take-two-3): GitHub answers with the block JSON, nothing left to clone"
+
+[[repo]]
+name = "Freminet/ScarlettX"
+
+[[repo]]
+name = "realdody/americas-recomp"
+note = "2026-12-09 audit: HTTP 404 (gone or renamed); kept so the probe records it"
+
+[[repo]]
+name = "stellarr-studio/kelvaroq"
+skip = true
+note = "DMCA 451 (blocked 2026-12-03, github/dmca 2026-12-03-take-two): GitHub answers with the block JSON, nothing left to clone"
+
+[[repo]]
+name = "Steinkoloss/port-of-the-americas"
+note = "2026-12-09 audit: HTTP 404 (gone or renamed); kept so the probe records it"
+
+[[repo]]
+name = "Jitheswar/VIspot"
+
+[[repo]]
+name = "ragetools/openrage"
+
+[[repo]]
+name = "KevinPratap/ApexVI"
+
+[[repo]]
+name = "n-romanovich/NVIctory"
+
+[[repo]]
+name = "ihaterockstargames/sixth-star"
+
+[[repo]]
+name = "saltdam36/VIctibard"
+
