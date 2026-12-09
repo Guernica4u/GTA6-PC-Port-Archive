@@ -2,7 +2,7 @@
 # with the left stick held so the controller is continuously touched and the
 # title's idle/demo camera cannot take over.
 #
-# The ped must be on foot, then turned away from the spawn wall: free_player runs twice (Y + a 2 s left-stick nudge,
+# The ped must be on foot, then turned so the drag follows the street: free_player runs twice (Y + a 2 s left-stick nudge,
 # then again) with waits between, so a car/spawn-scenario does not leave him
 # driving while the walk step holds the stick. No teleport (it dropped the ped),
 # no camera look, no vehicles, no falls, no collision changes, no damage, no
@@ -63,10 +63,18 @@ name = "steady_idle"
 settle_s = 2.0
 seconds = 8.0
 
-# Measured walk holding the left stick (0.5 = walking pace) for 40 s.
+# Dragged at walking pace for 40 s (not walking into walls).
+# Drag him (glide) at walking speed in the current direction: z_offset 0 keeps
+# the feet on the ground, 1.5 m/s for 40 s, measured. Gliding keeps the character
+# moving (so the idle/demo camera does not take over) without walking into walls.
 [[step]]
-type = "walk"
-name = "steady_walk"
-settle_s = 0.0
+type = "glide"
+name = "steady_drag"
+heading_offset = 0.0
+z_offset = 0.0
+speed = 1.5
 seconds = 40.0
-ly = 0.5
+settle_s = 0.0
+measure = true
+exit_vehicle = false
+free_move_s = 0.0
