@@ -446,6 +446,15 @@ const UAV_SNAPSHOT_MOST: u32 = 256;
 /// start.
 static UAV_SNAPSHOTS: AtomicU64 = AtomicU64::new(0);
 
+/// Whether a table's shape is one the recorded snapshot may copy
+/// (`VICTORY_SNAPSHOT_UAV_TABLES`, live; from VIda): it holds unordered
+/// access views, is not picked by index (such a table can be wide), and its
+/// highest slot is under [`UAV_SNAPSHOT_MOST`] records. Pure so the
+/// decision can be tested without a device.
+fn snapshots_uav_table(has_uav: bool, max_dword: u32, indexed: usize, switch_on: bool) -> bool {
+    has_uav && indexed == 0 && max_dword / 8 < UAV_SNAPSHOT_MOST && switch_on
+}
+
 /// The records clamped by the pass opened last ([`batches`]).
 struct Batch {
     table: crate::indirect::batch::Table,
@@ -6928,10 +6937,12 @@ impl State {
             // and what it culled for was drawn from an empty list (trees,
             // terrain pieces and shadows gone for a frame). Not for tables
             // picked by index (they can be wide).
-            let uav_snapshot = group.has_uav
-                && group.indexed.is_empty()
-                && group.max_dword / 8 < UAV_SNAPSHOT_MOST
-                && crate::live::SNAPSHOT_UAV_TABLES.get();
+            let uav_snapshot = snapshots_uav_table(
+                group.has_uav,
+                group.max_dword,
+                group.indexed.len(),
+                crate::live::SNAPSHOT_UAV_TABLES.get(),
+            );
             if uav_snapshot {
                 let n = UAV_SNAPSHOTS.fetch_add(1, Ordering::Relaxed) + 1;
                 if n == 1 || n == 1 << 20 {
@@ -9551,6 +9562,25 @@ mod tests {
             assert_ne!(table_key(table, 6, records(Some((slot, 7)))), key);
         }
         assert_ne!(table_key(table, 7, records(None)), key);
+        // The same bytes under the same shape reuse the key (a recorded table
+        // read again at execute time is not re-translated).
+        assert_eq!(table_key(table, 6, records(None)), key);
+    }
+
+    /// The recorded UAV-table snapshot covers exactly the tables it should:
+    /// unordered views, not index-picked, under 256 records, and only while
+    /// `VICTORY_SNAPSHOT_UAV_TABLES` is on. A table it copied holds a
+    /// translation of bytes the title rewrites later, so a shape outside this
+    /// set must be read at execute time instead.
+    #[test]
+    fn uav_snapshots_cover_exactly_the_small_index_free_unordered_tables() {
+        use super::snapshots_uav_table;
+        assert!(snapshots_uav_table(true, 0, 0, true), "a plain UAV table");
+        assert!(snapshots_uav_table(true, 2047, 0, true), "255 records: under the cap");
+        assert!(!snapshots_uav_table(true, 2048, 0, true), "256 records: over the cap");
+        assert!(!snapshots_uav_table(false, 32, 0, true), "no unordered view");
+        assert!(!snapshots_uav_table(true, 32, 1, true), "picked by index");
+        assert!(!snapshots_uav_table(true, 32, 0, false), "the switch is off");
     }
 
     #[test]
