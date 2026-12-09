@@ -3,7 +3,6 @@
 mod policy;
 #[cfg(test)]
 mod scripts;
-#[cfg(test)]
 mod switches;
 
 use std::path::{Path, PathBuf};
@@ -30,12 +29,21 @@ enum Cmd {
     },
     /// Point git at .githooks/ so every commit runs the policy check.
     InstallHooks,
+    /// Check (or with --write rewrite) `SWITCHES.md`, the one table of every
+    /// `VICTORY_*` switch the code reads; also fails when a switch a document
+    /// names is not read by any source.
+    Switches {
+        /// Rewrite SWITCHES.md from the sources instead of checking it.
+        #[arg(long)]
+        write: bool,
+    },
 }
 
 fn main() -> Result<()> {
     let root = workspace_root();
     match Cli::parse().command {
         Cmd::Policy { staged } => policy::run(&root, staged),
+        Cmd::Switches { write } => switches::run(&root, write),
         Cmd::InstallHooks => {
             let status = Command::new("git")
                 .args(["config", "core.hooksPath", ".githooks"])
