@@ -1,14 +1,14 @@
-# Steady gate route: spawn (no teleport), idle, then a measured WALK with the
-# left stick held, so the controller is continuously touched and the title's
-# idle/demo camera cannot take over.
+# Steady gate route: spawn, get OUT of any vehicle, idle, then a measured WALK
+# with the left stick held so the controller is continuously touched and the
+# title's idle/demo camera cannot take over.
 #
-# Teleporting at the old spot dropped the ped (it fell a different way each run),
-# so the route stays at the save's spawn. The bench's new `walk` step holds the
-# left stick (ly = 0.5, walking pace) for 40 s and measures the frames like
-# `measure` does. No camera look, no vehicles, no falls, no collision changes,
-# no damage, no warm-up lap.
+# The ped must be on foot: free_player runs twice (Y + a 2 s left-stick nudge,
+# then again) with waits between, so a car/spawn-scenario does not leave him
+# driving while the walk step holds the stick. No teleport (it dropped the ped),
+# no camera look, no vehicles, no falls, no collision changes, no damage, no
+# warm-up lap.
 auto_enter_world = true
-world_settle_s = 6.0
+world_settle_s = 8.0
 hour = 12
 minute = 0
 weather = 0
@@ -25,14 +25,25 @@ hour = 12
 minute = 0
 weather = 0
 
+# Exit any vehicle/scenario (first pass).
 [[step]]
 type = "free_player"
 exit_vehicle = true
-free_move_s = 1.0
+free_move_s = 2.0
 
 [[step]]
 type = "wait"
-seconds = 2.0
+seconds = 1.5
+
+# Exit any vehicle/scenario (second pass, in case the first was before control).
+[[step]]
+type = "free_player"
+exit_vehicle = true
+free_move_s = 1.5
+
+[[step]]
+type = "wait"
+seconds = 1.5
 
 [[step]]
 type = "measure"
