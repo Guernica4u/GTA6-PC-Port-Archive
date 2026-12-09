@@ -51,6 +51,8 @@ use super::{
 use victory_hle::profiles::{self, ProfileInfo};
 use victory_shader::emit::host::{AdapterInfo, GpuVendor};
 
+use crate::storage;
+
 /// A job is over: its exit code, and what it was.
 pub(super) const DONE: u32 = WM_APP + 1;
 /// Startup check for Windows 10 D3D12 Agility SDK requirement.
@@ -74,6 +76,15 @@ static SHADER_PACK_RESULT: Mutex<Option<Result<ShaderPackStats, String>>> = Mute
 const SHADER_PACK_UPDATE: u32 = WM_APP + 8;
 static SHADER_PACK_CHECKING: AtomicBool = AtomicBool::new(false);
 static SHADER_PACK_UPDATE_RESULT: Mutex<Option<ShaderPackRelease>> = Mutex::new(None);
+/// Background cache/save size walk for the Storage page finished.
+const STORAGE_DONE: u32 = WM_APP + 11;
+static STORAGE_CHECKING: AtomicBool = AtomicBool::new(false);
+static STORAGE_RESULT: Mutex<Option<Vec<storage::Entry>>> = Mutex::new(None);
+/// Background Storage page operation (delete a cache, back the saves up,
+/// restore a backup) finished.
+const STORAGE_OP_DONE: u32 = WM_APP + 10;
+static STORAGE_BUSY: AtomicBool = AtomicBool::new(false);
+static STORAGE_OP_RESULT: Mutex<Option<Result<String, String>>> = Mutex::new(None);
 
 const RELEASES_PREFIX: &str = "https://github.com/ReTerryDavis/ReVIctory/releases/";
 const RELEASES_FALLBACK: &str = "https://github.com/ReTerryDavis/ReVIctory/releases/latest";
@@ -211,6 +222,7 @@ enum SettingsSub {
     Game,
     Engine,
     Overrides,
+    Storage,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -247,6 +259,7 @@ enum What {
     SubGame,
     SubEngine,
     SubOverrides,
+    SubStorage,
     // Settings -> Display & Output
     Resolution,
     Ultrawide,
@@ -290,6 +303,19 @@ enum What {
     WarmAll,
     ShaderPack,
     ClearCaches,
+    // Settings -> Storage (cache inventory, open/delete, saves backup/restore)
+    StorageOpenShaders,
+    StorageDeleteShaders,
+    StorageOpenPipelines,
+    StorageDeletePipelines,
+    StorageOpenImages,
+    StorageDeleteImages,
+    StorageOpenOldCache,
+    StorageDeleteOldCache,
+    StorageOpenSaves,
+    StorageBackupSaves,
+    StorageRestoreSaves,
+    StorageOpenBackups,
     // Settings -> Launch Overrides
     OverrideAdd,
     OverrideClearAll,
@@ -354,7 +380,7 @@ const fn button(what: What, scope: Scope, label: &'static str, at: [i32; 4], hel
     Widget { what, scope, kind: Kind::Button, label, help, at }
 }
 
-const WIDGETS: [Widget; 65] = [
+const WIDGETS: [Widget; 78] = [
     // --- Global top bar (46px high, sharp hairline-separated cells) ---
     Widget { what: What::TabPlay, scope: Scope::Global, kind: Kind::Tab, label: "PLAY", help: "Hero launch hub with quick profile switch, display summary, and launch controls.", at: [192, 0, 114, 46] },
     Widget { what: What::TabSettings, scope: Scope::Global, kind: Kind::Tab, label: "SETTINGS", help: "Display, upscaling, gameplay, engine cache, and custom launch overrides.", at: [306, 0, 124, 46] },
@@ -378,6 +404,7 @@ const WIDGETS: [Widget; 65] = [
     Widget { what: What::SubGame, scope: Scope::Tab(Tab::Settings), kind: Kind::SubTab, label: "Gameplay & Startup", help: "Game executable, intro skip, button prompts, phone web apps, auto-warm, logs, and updates.", at: [0, 166, 226, 40] },
     Widget { what: What::SubEngine, scope: Scope::Tab(Tab::Settings), kind: Kind::SubTab, label: "Engine & Cache", help: "Renderer presets, worker threads, in-place memory, pagefile health, and shader/pipeline caches.", at: [0, 206, 226, 40] },
     Widget { what: What::SubOverrides, scope: Scope::Tab(Tab::Settings), kind: Kind::SubTab, label: "Launch Overrides", help: "Search, add, edit, and remove custom VICTORY_* environment overrides.", at: [0, 246, 226, 40] },
+    Widget { what: What::SubStorage, scope: Scope::Tab(Tab::Settings), kind: Kind::SubTab, label: "Storage", help: "Cache sizes with open and delete for each folder, plus save backup and restore.", at: [0, 286, 226, 40] },
     // --- Settings -> Display & Output (Single-column AAA video-menu rows) ---
     disp_row(What::Resolution, Kind::Dropdown, "Output resolution", 102, "Game presentation resolution (default 4K, native monitor, 16:9, 16:10, 21:9, or 32:9). Non-16:9 modes automatically enable the Hor+ ultrawide patch."),
     disp_row(What::Ultrawide, Kind::Switch, "Ultrawide Hor+ patch", 150, "Removes the console 16:9 aspect-ratio snap so the camera renders true Hor+ perspective for 16:10, 21:9, and 32:9 displays without stretching."),
@@ -421,6 +448,19 @@ const WIDGETS: [Widget; 65] = [
     button(What::WarmAll, Scope::Settings(SettingsSub::Engine), "WARM ALL", [448, 498, 134, 32], "Compiles every known pipeline so gameplay does not stutter. Long the first time; resumes where it stopped."),
     button(What::ShaderPack, Scope::Settings(SettingsSub::Engine), "SHADER PACK", [590, 498, 148, 32], "Downloads the optimized DXIL shader pack (~77 MB) into shader-replace\\ beside victory.exe for higher GPU performance."),
     button(What::ClearCaches, Scope::Settings(SettingsSub::Engine), "CLEAR CACHES", [960, 498, 140, 32], "Deletes translated shaders, compiled pipelines and cached images. Saves, settings and profiles stay; the next launch rebuilds them."),
+    // --- Settings -> Storage (each cache row has OPEN/DELETE; saves have BACKUP/RESTORE) ---
+    button(What::StorageOpenShaders, Scope::Settings(SettingsSub::Storage), "OPEN", [932, 117, 74, 30], "Opens the translated-shader cache folder in Explorer."),
+    button(What::StorageDeleteShaders, Scope::Settings(SettingsSub::Storage), "DELETE", [1014, 117, 86, 30], "Deletes the translated-shader cache. The next shader translation rebuilds it; saves and settings stay."),
+    button(What::StorageOpenPipelines, Scope::Settings(SettingsSub::Storage), "OPEN", [932, 179, 74, 30], "Opens the warmed-pipeline cache folder in Explorer."),
+    button(What::StorageDeletePipelines, Scope::Settings(SettingsSub::Storage), "DELETE", [1014, 179, 86, 30], "Deletes the warmed host pipelines. WARM ALL rebuilds them, which takes minutes the first time."),
+    button(What::StorageOpenImages, Scope::Settings(SettingsSub::Storage), "OPEN", [932, 241, 74, 30], "Opens the preloaded-image cache folder in Explorer."),
+    button(What::StorageDeleteImages, Scope::Settings(SettingsSub::Storage), "DELETE", [1014, 241, 86, 30], "Deletes the preloaded / rendered image cache. The next launch renders them again."),
+    button(What::StorageOpenOldCache, Scope::Settings(SettingsSub::Storage), "OPEN", [932, 303, 74, 30], "Opens the old (%LOCALAPPDATA%\\victory) home's cache folder, kept from before the launcher's rename."),
+    button(What::StorageDeleteOldCache, Scope::Settings(SettingsSub::Storage), "DELETE", [1014, 303, 86, 30], "Deletes nothing the current launcher reads: the cache left in the old (%LOCALAPPDATA%\\victory) home."),
+    button(What::StorageOpenSaves, Scope::Settings(SettingsSub::Storage), "OPEN", [818, 365, 74, 30], "Opens the active save profile's folder in Explorer."),
+    button(What::StorageBackupSaves, Scope::Settings(SettingsSub::Storage), "BACKUP", [900, 365, 98, 30], "Zips the active save profile's folder into the backups folder (saves-<stamp>.zip)."),
+    button(What::StorageRestoreSaves, Scope::Settings(SettingsSub::Storage), "RESTORE", [1006, 365, 94, 30], "Replaces the active saves with a ZIP backup. The current saves are zipped to a pre-restore backup first."),
+    button(What::StorageOpenBackups, Scope::Settings(SettingsSub::Storage), "OPEN BACKUPS", [986, 498, 114, 28], "Opens the folder where save backups (saves-<stamp>.zip) are written."),
     // --- Settings -> Launch Overrides ---
     button(What::OverrideClearAll, Scope::Settings(SettingsSub::Overrides), "CLEAR ALL", [866, 58, 102, 28], "Removes all custom launch overrides from the list."),
     button(What::OverrideAdd, Scope::Settings(SettingsSub::Overrides), "+ ADD OVERRIDE", [976, 58, 140, 28], "Search known VICTORY_* flags or add a custom launch override."),
@@ -608,6 +648,8 @@ struct State {
     selected: Option<usize>,
     status: String,
     cache: CacheHealth,
+    /// The Storage page's inventory; `None` while its background size walk runs.
+    storage: Option<Vec<storage::Entry>>,
     progress: Option<Progress>,
     gpu: Option<AdapterInfo>,
     gpus: Vec<AdapterInfo>,
@@ -973,6 +1015,18 @@ fn usable(what: What, c: &Choices, cache: CacheHealth, has_progress: bool) -> bo
         }
         What::Shaders | What::WarmAll | What::ShaderPack => !BUSY.load(Ordering::Acquire),
         What::ClearCaches => !BUSY.load(Ordering::Acquire) && !matches!(cache, CacheHealth::Checking),
+        What::StorageOpenSaves
+        | What::StorageBackupSaves
+        | What::StorageRestoreSaves
+        | What::StorageOpenBackups
+        | What::StorageOpenShaders
+        | What::StorageDeleteShaders
+        | What::StorageOpenPipelines
+        | What::StorageDeletePipelines
+        | What::StorageOpenImages
+        | What::StorageDeleteImages
+        | What::StorageOpenOldCache
+        | What::StorageDeleteOldCache => !STORAGE_BUSY.load(Ordering::Acquire),
         What::CheckUpdates => !UPDATE_CHECKING.load(Ordering::Acquire),
         What::OverrideClearAll => !overrides::parse_extra(&c.extra).is_empty(),
         _ => true,
@@ -1227,6 +1281,7 @@ fn sub_of(what: What) -> Option<SettingsSub> {
         What::SubGame => Some(SettingsSub::Game),
         What::SubEngine => Some(SettingsSub::Engine),
         What::SubOverrides => Some(SettingsSub::Overrides),
+        What::SubStorage => Some(SettingsSub::Storage),
         _ => None,
     }
 }
@@ -2662,6 +2717,9 @@ fn draw_settings(c: &Canvas, s: &State) {
         SettingsSub::Overrides => {
             draw_overrides_tab(c, s);
         }
+        SettingsSub::Storage => {
+            draw_storage(c, s);
+        }
     }
 
     // Determine active widget for contextual help in the left rail.
@@ -2723,6 +2781,425 @@ fn draw_settings(c: &Canvas, s: &State) {
     }
 
     draw_settings_help(c, s, active_idx);
+}
+
+/// The Storage page: one row per cache family (label, path, size, file count;
+/// OPEN/DELETE are widgets drawn by the generic settings loop) and a saves row
+/// with OPEN/BACKUP/RESTORE. Sizes come from the background walk in
+/// [`refresh_storage`], so this only ever reads the cached inventory.
+fn draw_storage(c: &Canvas, s: &State) {
+    c.text("STORAGE", [260, 62, 240, 22], 12, 700, ACCENT, LINE);
+    c.text(
+        "Where the caches and saves live \u{00b7} open, delete & back up",
+        [500, 62, 616, 22],
+        11,
+        400,
+        DIM,
+        LINE | DT_RIGHT,
+    );
+    c.line_argb(260, 94, 1116, 94, 1.0, HAIRLINE_ARGB);
+
+    let checking = s.storage.is_none();
+    for (i, kind) in [
+        storage::Kind::ShaderCache,
+        storage::Kind::PipelineCache,
+        storage::Kind::PreloadCache,
+        storage::Kind::OldCache,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let y = 104 + i as i32 * 62;
+        let row = [260, y, 856, 56];
+        let entry = s
+            .storage
+            .as_ref()
+            .and_then(|inventory| inventory.iter().find(|e| e.kind == kind));
+        c.slate_panel(row, PANEL_BG_ARGB, HAIRLINE_ARGB);
+        c.fill_rect_argb([row[0], row[1], 2, row[3]], 0xff00_0000 | accent_of_kind(kind));
+        c.text(kind.label(), [276, y + 7, 220, 18], 13, 600, INK, LINE);
+        if let Some(entry) = entry
+            && !entry.exists
+        {
+            let badge = [500, y + 8, 58, 16];
+            c.slate_panel(badge, 0x1e00_0000 | AMBER, 0xff00_0000 | AMBER);
+            c.text("EMPTY", badge, 9, 700, AMBER, LINE | DT_CENTER);
+        }
+        c.text(
+            &storage_size_text(entry, checking),
+            [600, y + 7, 220, 18],
+            12,
+            600,
+            if checking { DIM } else { INK },
+            LINE | DT_RIGHT,
+        );
+        c.text(
+            &entry.map_or_else(
+                || {
+                    if checking {
+                        "Checking the cache folders...".to_owned()
+                    } else {
+                        "The folder list could not be read: see the error dialog.".to_owned()
+                    }
+                },
+                |e| e.path.display().to_string(),
+            ),
+            [276, y + 29, 640, 16],
+            11,
+            400,
+            if checking { FAINT } else { DIM },
+            LINE,
+        );
+    }
+
+    // Saves row: the active profile's folder (never deleted from here).
+    let y = 352;
+    let row = [260, y, 856, 56];
+    let saves = s
+        .storage
+        .as_ref()
+        .and_then(|inventory| inventory.iter().find(|e| e.kind == storage::Kind::Saves));
+    c.slate_panel(row, PANEL_BG_ARGB, HAIRLINE_ARGB);
+    c.fill_rect_argb([row[0], row[1], 2, row[3]], 0xff00_0000 | ACCENT);
+    c.text("Saves (active profile)", [276, y + 7, 400, 18], 13, 600, INK, LINE);
+    c.text(
+        &storage_size_text(saves, checking),
+        [560, y + 7, 240, 18],
+        12,
+        600,
+        if checking { DIM } else { INK },
+        LINE | DT_RIGHT,
+    );
+    c.text(
+        &saves.map_or_else(
+            || {
+                if checking {
+                    "Choose the game's executable first.".to_owned()
+                } else {
+                    "The save folder could not be read: see the error dialog.".to_owned()
+                }
+            },
+            |e| e.path.display().to_string(),
+        ),
+        [276, y + 29, 520, 16],
+        11,
+        400,
+        if checking { FAINT } else { DIM },
+        LINE,
+    );
+
+    // Backups note (the folder OPEN BACKUPS opens).
+    let note = [260, 424, 856, 112];
+    c.slate_panel(note, PANEL_BG_ARGB, HAIRLINE_ARGB);
+    c.fill_rect_argb([note[0], note[1], 2, note[3]], 0xff00_0000 | DIM);
+    c.text("SAVE BACKUPS", [note[0] + 16, note[1] + 12, 300, 16], 10, 700, ACCENT, LINE);
+    c.text(
+        "BACKUP zips the active save profile into the backups folder (saves-<stamp>.zip). RESTORE replaces \
+         the active saves with a ZIP you pick; the current saves are zipped to a pre-restore backup first, \
+         so a wrong or old pick can always be undone. Caches above are rebuilt by the next translation, \
+         warm-up or launch; DELETING one frees its space now and costs that rebuild later.",
+        [note[0] + 16, note[1] + 34, note[2] - 180, 70],
+        11,
+        400,
+        SUBTEXT,
+        DT_WORDBREAK,
+    );
+}
+
+/// The accent a cache row's 2px bar uses.
+fn accent_of_kind(kind: storage::Kind) -> u32 {
+    match kind {
+        storage::Kind::OldCache => AMBER,
+        _ => GOOD,
+    }
+}
+
+/// `"12.3 MB · 456 files"`, or what the row says while the walk runs (or when
+/// the folder list could not be read).
+fn storage_size_text(entry: Option<&storage::Entry>, checking: bool) -> String {
+    entry.map_or_else(
+        || {
+            if checking {
+                "Checking...".to_owned()
+            } else {
+                "\u{2014}".to_owned()
+            }
+        },
+        |entry| {
+            format!(
+                "{} \u{00b7} {} files",
+                storage::human_bytes(entry.bytes),
+                fmt_num(entry.files as usize)
+            )
+        },
+    )
+}
+
+/// The roots the Storage page works on: the configured cache, the old home's
+/// cache and the active save profile's folder (when a title folder is known).
+fn storage_roots_now() -> Result<storage::Roots> {
+    let cfg = victory_core::Config::load()?;
+    let (title, profile) = with(|s| (s.title_data_dir.clone(), s.choices.save_profile.clone()))
+        .unwrap_or_default();
+    let saves = title.map(|title| profiles::saves_dir_for(&title, &profile));
+    Result::Ok(storage::roots(&cfg, saves))
+}
+
+/// Walks the cache folders on a worker thread and fills [`State::storage`]
+/// when [`STORAGE_DONE`] arrives (a big pipeline cache can take a moment).
+fn refresh_storage(window: HWND) {
+    if STORAGE_CHECKING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    with(|s| s.storage = None);
+    again(window);
+    let roots = match storage_roots_now() {
+        Result::Ok(roots) => roots,
+        Result::Err(error) => {
+            STORAGE_CHECKING.store(false, Ordering::Release);
+            with(|s| s.storage = Some(Vec::new()));
+            say(window, &format!("Could not read the storage folders:\n{error:#}"));
+            again(window);
+            return;
+        }
+    };
+    let hwnd = window as usize;
+    std::thread::spawn(move || {
+        let inventory = roots.inventory();
+        *STORAGE_RESULT.lock().unwrap_or_else(|e| e.into_inner()) = Some(inventory);
+        // SAFETY: posting our completion message back to our own launcher window.
+        unsafe { PostMessageW(hwnd as HWND, STORAGE_DONE, 0, 0) };
+    });
+}
+
+/// Runs one Storage page operation on a worker thread (deleting a cache or
+/// zipping / restoring the saves may take a while) and reports it back with
+/// [`STORAGE_OP_DONE`].
+fn run_storage_op(window: HWND, label: &'static str, op: impl FnOnce() -> Result<String> + Send + 'static) {
+    if STORAGE_BUSY.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    status(window, &format!("{label}..."));
+    let hwnd = window as usize;
+    std::thread::spawn(move || {
+        let result = op().map_err(|error| format!("{error:#}"));
+        *STORAGE_OP_RESULT.lock().unwrap_or_else(|e| e.into_inner()) = Some(result);
+        STORAGE_BUSY.store(false, Ordering::Release);
+        // SAFETY: posting our completion message back to our own launcher window.
+        unsafe { PostMessageW(hwnd as HWND, STORAGE_OP_DONE, 0, 0) };
+    });
+}
+
+/// The (kind, delete?) an OPEN/DELETE widget in the Storage page stands for.
+fn storage_cache_action(what: What) -> Option<(storage::Kind, bool)> {
+    Some(match what {
+        What::StorageOpenShaders => (storage::Kind::ShaderCache, false),
+        What::StorageDeleteShaders => (storage::Kind::ShaderCache, true),
+        What::StorageOpenPipelines => (storage::Kind::PipelineCache, false),
+        What::StorageDeletePipelines => (storage::Kind::PipelineCache, true),
+        What::StorageOpenImages => (storage::Kind::PreloadCache, false),
+        What::StorageDeleteImages => (storage::Kind::PreloadCache, true),
+        What::StorageOpenOldCache => (storage::Kind::OldCache, false),
+        What::StorageDeleteOldCache => (storage::Kind::OldCache, true),
+        _ => return None,
+    })
+}
+
+fn open_storage_cache(window: HWND, kind: storage::Kind) {
+    let path = with(|s| {
+        s.storage
+            .as_ref()
+            .and_then(|inventory| inventory.iter().find(|e| e.kind == kind))
+            .map(|e| (e.path.clone(), e.exists))
+    })
+    .flatten();
+    match path {
+        None => {
+            let checked = with(|s| s.storage.is_some()).unwrap_or(false);
+            if checked {
+                status(window, &format!("This machine has no {} folder.", kind.label()));
+            } else {
+                say(window, "Still checking the cache folders; try again in a moment.");
+            }
+        }
+        Some((_path, false)) => {
+            status(window, &format!("{} is empty: nothing cached there yet.", kind.label()))
+        }
+        Some((path, true)) => open_folder_in_explorer(window, &path, kind.label()),
+    }
+}
+
+fn open_storage_saves(window: HWND) {
+    let Some(title_dir) = require_title_data_dir(window) else { return };
+    let profile = with(|s| s.choices.save_profile.clone()).unwrap_or_default();
+    let dir = profiles::saves_dir_for(&title_dir, &profile);
+    open_folder_in_explorer(window, &dir, "saves");
+}
+
+fn open_storage_backups(window: HWND) {
+    match storage_roots_now() {
+        Result::Ok(roots) => open_folder_in_explorer(window, &roots.backups_dir, "save backups"),
+        Result::Err(error) => say(window, &format!("Could not locate the backups folder:\n{error:#}")),
+    }
+}
+
+fn delete_storage_cache(window: HWND, kind: storage::Kind) {
+    if STORAGE_BUSY.load(Ordering::Acquire) {
+        return;
+    }
+    let entry = with(|s| {
+        s.storage
+            .as_ref()
+            .and_then(|inventory| inventory.iter().find(|e| e.kind == kind))
+            .cloned()
+    })
+    .flatten();
+    let Some(entry) = entry else {
+        let checked = with(|s| s.storage.is_some()).unwrap_or(false);
+        if checked {
+            status(window, &format!("This machine has no {} folder.", kind.label()));
+        } else {
+            say(window, "Still checking the cache folders; try again in a moment.");
+        }
+        return;
+    };
+    if !entry.exists {
+        status(window, &format!("{} is already empty.", kind.label()));
+        return;
+    }
+    let prompt = format!(
+        "Delete the {} folder?\n\n{}\n({} files, {})\n\nSaves, settings and profiles are kept; the cache \
+         is rebuilt by the next translation, warm-up or launch.",
+        kind.label(),
+        entry.path.display(),
+        fmt_num(entry.files as usize),
+        storage::human_bytes(entry.bytes),
+    );
+    // SAFETY: standard Win32 Yes/No confirmation box over our window.
+    let go = unsafe {
+        MessageBoxW(
+            window,
+            wide(&prompt).as_ptr(),
+            wide("ReVIctory - Delete cache").as_ptr(),
+            MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
+        )
+    } == IDYES;
+    if !go {
+        return;
+    }
+    let roots = match storage_roots_now() {
+        Result::Ok(roots) => roots,
+        Result::Err(error) => {
+            say(window, &format!("Could not locate the cache folders:\n{error:#}"));
+            return;
+        }
+    };
+    run_storage_op(window, "Deleting cache", move || {
+        let freed = storage::delete_cache(&roots, kind)?;
+        Result::Ok(format!(
+            "Deleted {} ({} freed); it is rebuilt by the next translation, warm-up or launch.",
+            kind.label(),
+            storage::human_bytes(freed)
+        ))
+    });
+}
+
+fn backup_storage_saves(window: HWND) {
+    if STORAGE_BUSY.load(Ordering::Acquire) {
+        return;
+    }
+    let roots = match storage_roots_now() {
+        Result::Ok(roots) => roots,
+        Result::Err(error) => {
+            say(window, &format!("Could not locate the save folders:\n{error:#}"));
+            return;
+        }
+    };
+    if roots.saves_dir.is_none() {
+        say(window, "Choose the game's executable first so ReVIctory knows which save folder to back up.");
+        return;
+    }
+    run_storage_op(window, "Backing up saves", move || {
+        match storage::backup_saves(&roots, storage::now_stamp())? {
+            Some(backup) => Result::Ok(format!(
+                "Backed up {} file(s) ({}) to {}",
+                backup.files,
+                storage::human_bytes(backup.bytes),
+                backup.path.display()
+            )),
+            None => Result::Ok("No saves yet: nothing to back up.".to_owned()),
+        }
+    });
+}
+
+fn restore_storage_saves(window: HWND) {
+    if STORAGE_BUSY.load(Ordering::Acquire) {
+        return;
+    }
+    let roots = match storage_roots_now() {
+        Result::Ok(roots) => roots,
+        Result::Err(error) => {
+            say(window, &format!("Could not locate the save folders:\n{error:#}"));
+            return;
+        }
+    };
+    if roots.saves_dir.is_none() {
+        say(window, "Choose the game's executable first so ReVIctory knows which save folder to restore.");
+        return;
+    }
+    // Pick a backup ZIP, starting in the backups folder.
+    let mut file = vec![0u16; 1024];
+    let start: Vec<u16> = format!("{}\\", roots.backups_dir.display()).encode_utf16().collect();
+    if start.len() >= file.len() {
+        say(window, "The backups folder path is too long for the file dialog.");
+        return;
+    }
+    file[..start.len()].copy_from_slice(&start);
+    let filter = wide("Save backups (*.zip)\0*.zip\0All files\0*.*\0");
+    let mut dialog = OPENFILENAMEW {
+        lStructSize: size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: window,
+        lpstrFilter: filter.as_ptr(),
+        lpstrFile: file.as_mut_ptr(),
+        nMaxFile: file.len() as u32,
+        Flags: OFN_FILEMUSTEXIST | OFN_HIDEREADONLY | OFN_NOCHANGEDIR,
+        ..Default::default()
+    };
+    // SAFETY: a filled description whose buffers outlive the call.
+    if unsafe { GetOpenFileNameW(&mut dialog) } == 0 {
+        return;
+    }
+    let n = file.iter().position(|&c| c == 0).unwrap_or(0);
+    let picked = PathBuf::from(String::from_utf16_lossy(&file[..n]));
+    let prompt = format!(
+        "Replace the active save folder with?\n\n{}\n\nThe current saves are zipped to a pre-restore \
+         backup first, so this can be undone with RESTORE.",
+        picked.display()
+    );
+    // SAFETY: standard Win32 Yes/No confirmation box over our window.
+    let go = unsafe {
+        MessageBoxW(
+            window,
+            wide(&prompt).as_ptr(),
+            wide("ReVIctory - Restore saves").as_ptr(),
+            MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
+        )
+    } == IDYES;
+    if !go {
+        return;
+    }
+    run_storage_op(window, "Restoring saves", move || {
+        let report = storage::restore_saves(&roots, &picked, storage::now_stamp())?;
+        let backup = report.pre_restore_backup.map_or_else(String::new, |path| {
+            format!(" The current saves were backed up to {}.", path.display())
+        });
+        Result::Ok(format!(
+            "Restored {} file(s) ({}) from {}.{backup}",
+            report.files,
+            storage::human_bytes(report.bytes),
+            picked.display()
+        ))
+    });
 }
 
 fn profile_row_rect(visible_idx: usize) -> [i32; 4] {
@@ -3320,6 +3797,10 @@ fn switch_tab(window: HWND, tab: Tab) {
     .flatten();
     if let Some(sub) = sub {
         sync_edits(window, tab, sub);
+        if tab == Tab::Settings && sub == SettingsSub::Storage {
+            // The page shows live cache sizes: walk them again on entry.
+            refresh_storage(window);
+        }
         // SAFETY: return focus to main window so Q/E/Enter/Esc keep working cleanly.
         unsafe { SetFocus(window) };
         again(window);
@@ -3344,6 +3825,10 @@ fn switch_settings_sub(window: HWND, sub: SettingsSub) {
     .unwrap_or(false);
     if changed {
         sync_edits(window, Tab::Settings, sub);
+        if sub == SettingsSub::Storage {
+            // The page shows live cache sizes: walk them again on entry.
+            refresh_storage(window);
+        }
         // SAFETY: keep keyboard shortcuts active.
         unsafe { SetFocus(window) };
         again(window);
@@ -4294,6 +4779,31 @@ fn act(window: HWND, what: What) {
             clear_caches(window);
             return;
         }
+        What::StorageOpenSaves => {
+            open_storage_saves(window);
+            return;
+        }
+        What::StorageBackupSaves => {
+            backup_storage_saves(window);
+            return;
+        }
+        What::StorageRestoreSaves => {
+            restore_storage_saves(window);
+            return;
+        }
+        What::StorageOpenBackups => {
+            open_storage_backups(window);
+            return;
+        }
+        w if storage_cache_action(w).is_some() => {
+            let (kind, delete) = storage_cache_action(w).expect("the guard just matched");
+            if delete {
+                delete_storage_cache(window, kind);
+            } else {
+                open_storage_cache(window, kind);
+            }
+            return;
+        }
         What::CheckUpdates => {
             check_updates(window);
             return;
@@ -5047,6 +5557,32 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
             again(window);
             0
         }
+        STORAGE_DONE => {
+            STORAGE_CHECKING.store(false, Ordering::Release);
+            if let Some(inventory) = STORAGE_RESULT.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                with(|s| s.storage = Some(inventory));
+            }
+            again(window);
+            0
+        }
+        STORAGE_OP_DONE => {
+            if let Some(result) = STORAGE_OP_RESULT.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                match result {
+                    Result::Ok(message) => status(window, &message),
+                    Result::Err(error) => {
+                        status(window, "The storage operation failed.");
+                        say(
+                            window,
+                            &format!("{error}\n\nClose any game process using these folders and try again."),
+                        );
+                    }
+                }
+            }
+            refresh_storage(window);
+            refresh_cache(window);
+            again(window);
+            0
+        }
         UPDATE_DONE => {
             UPDATE_CHECKING.store(false, Ordering::Release);
             again(window);
@@ -5231,6 +5767,7 @@ pub(super) fn run() -> Result<()> {
         selected: first_inspectable(SettingsSub::Display),
         status: ready.to_owned(),
         cache: CacheHealth::Checking,
+        storage: None,
         progress: None,
         gpu,
         gpus,
@@ -5327,6 +5864,7 @@ impl State {
             selected: self.selected,
             status: self.status.clone(),
             cache: self.cache,
+            storage: self.storage.clone(),
             progress: self.progress.clone(),
             gpu: self.gpu.clone(),
             gpus: self.gpus.clone(),
@@ -5370,6 +5908,7 @@ mod tests {
             selected: first_inspectable(sub),
             status: "Ready.".into(),
             cache: CacheHealth::Checking,
+            storage: None,
             progress: None,
             gpu: Some(AdapterInfo {
                 vendor: GpuVendor::Nvidia,
@@ -5395,6 +5934,7 @@ mod tests {
             (Tab::Settings, SettingsSub::Engine, false),
             (Tab::Settings, SettingsSub::Engine, true),
             (Tab::Settings, SettingsSub::Overrides, false),
+            (Tab::Settings, SettingsSub::Storage, false),
             (Tab::Profiles, SettingsSub::Display, false),
         ];
         for (tab, sub, adv) in views {
@@ -5666,6 +6206,7 @@ mod tests {
                     selected: None,
                     status: "Ready.".into(),
                     cache: warm_cache,
+                    storage: None,
                     progress: None,
                     gpu: amd_gpu.clone(),
                     gpus: vec![amd_gpu.clone().unwrap(), nv_gpu.clone().unwrap()],
@@ -5694,6 +6235,7 @@ mod tests {
                     selected: first_inspectable(SettingsSub::Display),
                     status: "Ready.".into(),
                     cache: warm_cache,
+                    storage: None,
                     progress: None,
                     gpu: amd_gpu.clone(),
                     gpus: vec![amd_gpu.clone().unwrap()],
@@ -5722,6 +6264,7 @@ mod tests {
                     selected: first_inspectable(SettingsSub::Upscaling),
                     status: "Ready.".into(),
                     cache: warm_cache,
+                    storage: None,
                     progress: None,
                     gpu: amd_gpu.clone(),
                     gpus: vec![amd_gpu.clone().unwrap()],
@@ -5750,6 +6293,7 @@ mod tests {
                     selected: first_inspectable(SettingsSub::Game),
                     status: "Ready.".into(),
                     cache: warm_cache,
+                    storage: None,
                     progress: None,
                     gpu: amd_gpu.clone(),
                     gpus: vec![amd_gpu.clone().unwrap()],
@@ -5778,6 +6322,7 @@ mod tests {
                     selected: first_inspectable(SettingsSub::Engine),
                     status: "Ready.".into(),
                     cache: warm_cache,
+                    storage: None,
                     progress: None,
                     gpu: amd_gpu.clone(),
                     gpus: vec![amd_gpu.clone().unwrap()],
@@ -5806,6 +6351,7 @@ mod tests {
                     selected: first_inspectable(SettingsSub::Engine),
                     status: "Ready.".into(),
                     cache: warm_cache,
+                    storage: None,
                     progress: None,
                     gpu: nv_gpu.clone(),
                     gpus: vec![nv_gpu.clone().unwrap()],
@@ -5834,6 +6380,7 @@ mod tests {
                     selected: None,
                     status: "Ready.".into(),
                     cache: warm_cache,
+                    storage: None,
                     progress: None,
                     gpu: amd_gpu.clone(),
                     gpus: vec![amd_gpu.clone().unwrap()],
@@ -5862,6 +6409,7 @@ mod tests {
                     selected: None,
                     status: "Ready.".into(),
                     cache: warm_cache,
+                    storage: None,
                     progress: None,
                     gpu: amd_gpu.clone(),
                     gpus: vec![amd_gpu.clone().unwrap()],
@@ -5898,6 +6446,7 @@ mod tests {
                     selected: None,
                     status: "Ready.".into(),
                     cache: warm_cache,
+                    storage: None,
                     progress: None,
                     gpu: amd_gpu.clone(),
                     gpus: vec![amd_gpu.clone().unwrap()],
@@ -5926,6 +6475,7 @@ mod tests {
                     selected: None,
                     status: "Ready.".into(),
                     cache: warm_cache,
+                    storage: None,
                     progress: None,
                     gpu: amd_gpu,
                     gpus: Vec::new(),
@@ -5954,6 +6504,7 @@ mod tests {
                     selected: None,
                     status: "Warming the pipelines you have used ...".into(),
                     cache: CacheHealth::Checking,
+                    storage: None,
                     progress: Some(Progress {
                         step: 2,
                         steps: 2,
@@ -5970,6 +6521,55 @@ mod tests {
                 },
             ),
         ];
+
+        // The Storage page with a filled inventory (what the size walk supplies).
+        let mut storage_state = scenarios[1].1.clone_for_test();
+        storage_state.tab = Tab::Settings;
+        storage_state.settings_sub = SettingsSub::Storage;
+        storage_state.selected = first_inspectable(SettingsSub::Storage);
+        storage_state.storage = Some(vec![
+            storage::Entry {
+                kind: storage::Kind::ShaderCache,
+                label: storage::Kind::ShaderCache.label(),
+                path: PathBuf::from(r"C:\Cache\shaders"),
+                exists: true,
+                bytes: 1_870_000_000,
+                files: 25_985,
+            },
+            storage::Entry {
+                kind: storage::Kind::PipelineCache,
+                label: storage::Kind::PipelineCache.label(),
+                path: PathBuf::from(r"C:\Cache\pipelines"),
+                exists: true,
+                bytes: 12_800_000_000,
+                files: 84_000,
+            },
+            storage::Entry {
+                kind: storage::Kind::PreloadCache,
+                label: storage::Kind::PreloadCache.label(),
+                path: PathBuf::from(r"C:\Cache\images"),
+                exists: true,
+                bytes: 640_000_000,
+                files: 1_204,
+            },
+            storage::Entry {
+                kind: storage::Kind::OldCache,
+                label: storage::Kind::OldCache.label(),
+                path: PathBuf::from(r"C:\Users\Player\AppData\Local\victory\cache"),
+                exists: false,
+                bytes: 0,
+                files: 0,
+            },
+            storage::Entry {
+                kind: storage::Kind::Saves,
+                label: storage::Kind::Saves.label(),
+                path: PathBuf::from(r"C:\Data\7952987A\saves"),
+                exists: true,
+                bytes: 14_800_000,
+                files: 18,
+            },
+        ]);
+        scenarios.push(("settings_storage", storage_state));
 
         // Also render an open resolution dropdown popup to verify dropdown rendering.
         let mut drop_state = scenarios[1].1.clone_for_test();

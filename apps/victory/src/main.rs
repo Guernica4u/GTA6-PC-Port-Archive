@@ -24,6 +24,7 @@ mod replay;
 mod rpf_scan;
 mod run;
 mod shader;
+mod storage;
 mod translate;
 #[cfg(all(windows, target_arch = "x86_64"))]
 mod uma_hooks;
@@ -31,11 +32,12 @@ mod verify;
 #[cfg(windows)]
 mod warm;
 mod ziplogs;
+mod zipstore;
 
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 
-use anyhow::{anyhow, Result};
+use anyhow::{Context, Result, anyhow};
 use clap::{Parser, Subcommand, ValueEnum};
 
 /// D3D12 Agility SDK opt-in. Windows 10's in-box D3D12 runtime stops at
@@ -436,6 +438,14 @@ enum Command {
         #[arg(long)]
         out: Option<PathBuf>,
     },
+    /// Where the derived caches and the save folder are, how big they are, and
+    /// the safe operations on them (open, delete a cache, back the saves up or
+    /// restore a backup). The launcher's Settings > Storage page uses the same
+    /// operations.
+    Storage {
+        #[command(subcommand)]
+        action: StorageAction,
+    },
     /// Import a save made by the PS5 version of the title as a save slot (experimental).
     ///
     /// Takes the readable `ASAV` save file from the PS5's save folder (the one the game has
@@ -465,6 +475,41 @@ enum Command {
         /// Print each check's detail, and the path it concerns, too.
         #[arg(short, long)]
         verbose: bool,
+    },
+}
+
+/// What `victory storage` can do (all of it offered by the launcher's Storage
+/// page too).
+#[derive(Subcommand)]
+enum StorageAction {
+    /// List every cache and the save folder with its size and file count.
+    List,
+    /// Open a folder in the OS file manager: `shaders`, `pipelines`, `images`,
+    /// `old-cache`, `saves` or `backups`.
+    Open {
+        /// Which folder (see the command's help).
+        what: String,
+    },
+    /// Delete one cache folder (`shaders`, `pipelines`, `images`, `old-cache`).
+    /// The save folder is never deleted; only the caches, which are rebuilt on
+    /// the next launch or warm-up.
+    Delete {
+        /// Which cache folder.
+        what: String,
+    },
+    /// Zip the active save profile's folder into
+    /// `backups/saves-<stamp>.zip` (a save folder with no files is skipped).
+    Backup {
+        /// Write the zip here instead of the default backups folder.
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Replace the active save folder with a ZIP made by `storage backup`. The
+    /// current saves are zipped into `backups/saves-<stamp>-pre-restore.zip`
+    /// before anything is replaced, so the restore can be undone.
+    Restore {
+        /// The backup ZIP to restore (see `storage backup`).
+        zip: PathBuf,
     },
 }
 
@@ -668,8 +713,150 @@ fn main() -> Result<()> {
         Command::ImportPs5Save { file, slot, replace } => import_ps5_save(&file, slot, replace),
         Command::Config => show_config(),
         Command::ZipLogs { out } => ziplogs::run(out),
+        Command::Storage { action } => run_storage(action),
         Command::Verify { dir, verbose } => verify::run(dir, verbose),
     }
+}
+
+/// The roots the storage page and `victory storage` work on: the configured
+/// cache, the pre-rename home's cache when that home existed, the active save
+/// profile's folder and `<home>/backups`.
+fn storage_roots(cfg: &victory_core::Config) -> storage::Roots {
+    storage::roots(cfg, storage_saves_dir(cfg))
+}
+
+/// The active save profile's folder, if a title data folder is known. (No
+/// error when it is not: `storage list` still shows the caches.)
+fn storage_saves_dir(cfg: &victory_core::Config) -> Option<PathBuf> {
+    let title = title_data_dir(cfg).ok()?;
+    // The same choice `run` makes: a custom profile has its own saves folder.
+    let raw_profile = std::env::var("VICTORY_SAVE_PROFILE").unwrap_or_default();
+    Some(victory_hle::profiles::saves_dir_for(&title, &raw_profile))
+}
+
+/// `victory storage <action>`: the cache inventory, open/delete and the save
+/// backup/restore, all on the same allowlisted paths the launcher page uses.
+fn run_storage(action: StorageAction) -> Result<()> {
+    let cfg = victory_core::Config::load()?;
+    let roots = storage_roots(&cfg);
+    match action {
+        StorageAction::List => {
+            println!("{:<26} {:>10} {:>8}  {:<4}", "FOLDER", "SIZE", "FILES", "PATH");
+            for entry in roots.inventory() {
+                println!(
+                    "{:<26} {:>10} {:>8}  {}{}",
+                    entry.label,
+                    storage::human_bytes(entry.bytes),
+                    entry.files,
+                    entry.path.display(),
+                    if entry.exists { "" } else { "  (empty)" },
+                );
+            }
+            let (bytes, files) = storage::dir_size(&roots.backups_dir);
+            println!(
+                "{:<26} {:>10} {:>8}  {}",
+                "Save backups",
+                storage::human_bytes(bytes),
+                files,
+                roots.backups_dir.display()
+            );
+            Ok(())
+        }
+        StorageAction::Open { what } => {
+            let path = if what.eq_ignore_ascii_case("backups") {
+                roots.backups_dir.clone()
+            } else {
+                let kind = storage_kind(&what)?;
+                roots
+                    .path_of(kind)
+                    .with_context(|| format!("this machine has no {} folder", kind.arg()))?
+            };
+            anyhow::ensure!(
+                path.is_dir(),
+                "{} does not exist yet: nothing cached there",
+                path.display()
+            );
+            storage::open_in_file_manager(&path)?;
+            println!("Opened {}", path.display());
+            Ok(())
+        }
+        StorageAction::Delete { what } => {
+            let kind = storage_kind(&what)?;
+            let freed = storage::delete_cache(&roots, kind)?;
+            println!(
+                "Deleted {} ({})",
+                kind.arg(),
+                storage::human_bytes(freed)
+            );
+            Ok(())
+        }
+        StorageAction::Backup { out } => {
+            let Some(saves) = roots.saves_dir.as_deref() else {
+                return Err(anyhow!(
+                    "no save folder is known yet: run the game once so it creates its saves, or set \
+                     VICTORY_DATA_DIR to the folder the game uses"
+                ));
+            };
+            let backup = match out {
+                Some(out) => {
+                    let parent = out.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+                    let name = out
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .context("the --out path must end in a file name")?;
+                    if storage::dir_size(saves).1 == 0 {
+                        println!("No saves yet in {}: nothing to back up.", saves.display());
+                        return Ok(());
+                    }
+                    storage::backup_dir(saves, parent, name)?
+                }
+                None => match storage::backup_saves(&roots, storage::now_stamp())? {
+                    Some(backup) => backup,
+                    None => {
+                        println!("No saves yet in {}: nothing to back up.", saves.display());
+                        return Ok(());
+                    }
+                },
+            };
+            println!(
+                "Backed up {} file(s) from {} to {} ({})",
+                backup.files,
+                saves.display(),
+                backup.path.display(),
+                storage::human_bytes(backup.bytes)
+            );
+            Ok(())
+        }
+        StorageAction::Restore { zip } => {
+            anyhow::ensure!(zip.is_file(), "{} is not a file", zip.display());
+            let saves = roots
+                .saves_dir
+                .as_deref()
+                .context("no save folder is known yet: run the game once so it creates its saves")?;
+            let report = storage::restore_saves(&roots, &zip, storage::now_stamp())?;
+            if let Some(backup) = &report.pre_restore_backup {
+                println!("Current saves backed up first: {}", backup.display());
+            }
+            println!(
+                "Restored {} file(s) ({}) from {} into {}",
+                report.files,
+                storage::human_bytes(report.bytes),
+                zip.display(),
+                saves.display()
+            );
+            Ok(())
+        }
+    }
+}
+
+/// The [`storage::Kind`] a `storage open/delete` argument names.
+fn storage_kind(what: &str) -> Result<storage::Kind> {
+    storage::Kind::from_arg(what).ok_or_else(|| {
+        anyhow!(
+            "unknown folder {what:?}: use one of {}",
+            storage::Kind::ALL.map(storage::Kind::arg).join(", ")
+        )
+    })
 }
 
 /// `import-ps5-save`: write a readable PS5 save into the title's save folder as a new slot, and

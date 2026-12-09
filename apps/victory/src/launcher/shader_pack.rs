@@ -15,10 +15,9 @@ use std::sync::atomic::Ordering;
 use anyhow::{Context, Result, bail};
 use windows_sys::Win32::Foundation::HWND;
 
-use super::achievements::{
-    download_https_with_limit, extract_entry_bytes_with_limit, parse_zip_directory,
-};
+use super::achievements::download_https_with_limit;
 use super::{CANCELLED, Progress, window};
+use crate::zipstore::{extract_entry_bytes_with_limit, parse_zip_directory};
 
 const API_HOST: &str = "api.github.com";
 const LATEST_RELEASE_PATH: &str = "/repos/ReTerryDavis/stuff/releases/latest";

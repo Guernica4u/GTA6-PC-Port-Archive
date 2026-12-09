@@ -611,6 +611,7 @@ frame generation (FSR / DLSS) works on the HDR10 swap chain.
 | Crash records & minidumps (`VICTORY_HANG_DUMP`, `VICTORY_DUMP=0\|full`) | `%LOCALAPPDATA%\revictory\data\<title id>\` |
 | Overlay & launcher settings | `%LOCALAPPDATA%\revictory\overlay.txt` / `launcher.txt` |
 | Shader & pipeline caches | `cache_dir` in `victory.toml` (default `%LOCALAPPDATA%\revictory\cache`) |
+| Cache sizes, open/delete & save backups (`victory storage`, or *Settings → Storage* in the launcher) | `victory storage list` sizes the translated shaders, warmed pipelines, preloaded images and the pre-rename `%LOCALAPPDATA%\victory\cache`, plus the active save folder (each walk is bounded and never follows links/reparse points); `storage open <folder>`, `storage delete <cache>` (only cache folders, strictly inside the known roots, never the working directory or the repo; reports bytes freed), `storage backup` (zips the save folder to `%LOCALAPPDATA%\revictory\backups\saves-<stamp>.zip`) and `storage restore <zip>` (zips the current saves to `saves-<stamp>-pre-restore.zip` first, refuses ZIP entries that escape the save folder, and swaps the staging folder in with renames) |
 
 **Troubleshooting checklist:**
 
