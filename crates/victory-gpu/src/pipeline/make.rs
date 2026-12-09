@@ -732,7 +732,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     // Fast path: already resident (zero locks; one relaxed load once `used` is set).
     if let Some(made) = p.made.get() {
         if !p.used.load(Ordering::Relaxed) && !p.used.swap(true, Ordering::Relaxed) && p.record_used {
-            super::library::note_used(&p.title_key);
+            super::library::note_used(&p.title_key, &p.key);
         }
         return made.as_ref();
     }
@@ -1290,7 +1290,7 @@ fn start(p: &Arc<Pending>, priority: u8) {
     }
     if !workers() {
         if priority == REQUESTED && !p.used.swap(true, Ordering::AcqRel) && p.record_used {
-            super::library::note_used(&p.title_key);
+            super::library::note_used(&p.title_key, &p.key);
         }
         if p.queue_state.swap(MAKING, Ordering::AcqRel) == NOT_QUEUED {
             p.make();
@@ -1314,7 +1314,7 @@ fn start(p: &Arc<Pending>, priority: u8) {
         first_use
     };
     if first_use && p.record_used {
-        super::library::note_used(&p.title_key);
+        super::library::note_used(&p.title_key, &p.key);
     }
 }
 

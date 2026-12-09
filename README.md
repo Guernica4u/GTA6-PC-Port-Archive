@@ -140,6 +140,18 @@ no book yet (no `-Fast`/`-Cbv` run before) nothing is asked. `-NoAutoWarm` plays
 `-Warm`/`-WarmAll`/`-Shaders` never recurse into it, and `VICTORY_BENCH` runs leave warming to
 the benchmark.
 
+Beside `warm-done.txt`, runs also keep **`drawn-pipelines.txt`**: the replacement-aware warm
+keys of the host pipelines actual draws used, sorted, with a header naming the key space they
+belong to (the translator and its switches, the driver, and any active shader-replacement
+pack). It is written every 60 s while new pipelines are drawn and at exit, and capped at
+100,000 keys. A `victory warm` (full or `--used`) reads it and **leaves out known pipelines it
+does not name**: the title creates ~84,000 pipelines while loading but draws with ~2,000, so
+the warm makes what the game actually draws instead of the whole book. A list of another
+translator, switch, driver or shader-replacement pack is ignored, and no list leaves every
+pipeline a candidate as before. Deleting `drawn-pipelines.txt` restores warming the whole book;
+`VICTORY_DRAWN_RESIDENCY=0` turns the recording, the file and the warm's use of it off for a
+run or a warm.
+
 **Tip:** Close GPU/RAM-heavy apps (many browser tabs, Discord hardware acceleration,
 screen recorders) before playing, and ensure no previous `victory.exe` instance is still
 running.
@@ -240,6 +252,7 @@ Useful `-More` overrides:
 | `VICTORY_ULTRAWIDE = '1'` | Force the Hor+ ultrawide aspect-ratio patch (auto-enabled for non-16:9 outputs) |
 | `VICTORY_THIN_SPLIT = '0'` | Disable parallel splitting of large command lists across translating threads (on by default; ~40–50% faster thin translation) |
 | `VICTORY_PIPELINE_WORKERS = 'high'` | Host pipeline compile workers: `low`, `medium`, `high`, `max`/`full`, or 1–64 (default: two thirds of the logical processors, 2–16, capped by installed RAM) |
+| `VICTORY_DRAWN_RESIDENCY = '0'` | Turn off `drawn-pipelines.txt`: runs no longer record the pipelines their draws used, and `victory warm` does not leave out the known pipelines the list does not name (it warms the whole book, as before the file existed). On by default; the list itself is also honoured only while its header's key space (translator, switches, driver, shader replacements) matches the current build and settings |
 | `VICTORY_BCPACK_FAST_BC7 = '1'` | Opt-in BMI2/SSE2 packed BC7 texture decoder (fast on Zen 3+ / Intel Haswell+) |
 | `VICTORY_COPY_FILTER = '1'` | Opt-in: skip writing whole 256-byte blocks of a title-to-PC copy whose contents match what was last copied there; `'check'` also reads every skipped block back and verifies it (diagnostic) |
 | `VICTORY_APU_ASYNC = '0'` / `VICTORY_DSP_ASYNC = '0'` | Disable multi-threaded Opus decoding (`VICTORY_APU_THREADS`, default 4) or reverb convolution (`VICTORY_DSP_THREADS`, default 2) |

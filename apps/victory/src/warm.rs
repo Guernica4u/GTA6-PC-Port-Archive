@@ -108,12 +108,21 @@ fn early_warm_key_set<'a>(entries: &'a [known::KnownEntry], early: &HashSet<&str
 /// `stored_key`), while `warm-done.txt` and `warm-bad.txt` are matched strictly
 /// by `warm_key` so an un-replaced `title_key` never satisfies an overridden
 /// pipeline.
+///
+/// `drawn` (a `drawn-pipelines.txt` of this key space) is the honesty pass:
+/// a known pipeline whose warm key is absent from it was never drawn, so it is
+/// not a warm candidate — a run with the list warms the pipelines actual draws
+/// use, not every pipeline the title created. With it, `--used` selects the
+/// list's exact (replacement-aware) keys rather than the early title keys.
+/// `None` (no file, another key space, the switch off, or an empty list) keeps
+/// the earlier behaviour of every known pipeline.
 #[allow(clippy::too_many_arguments)]
 fn select_entries(
     entries: &[known::KnownEntry],
     done: &HashSet<&str>,
     bad: &HashSet<String>,
     early: &HashSet<&str>,
+    drawn: Option<&known::drawn::Keys>,
     again: bool,
     used: bool,
     grouped: bool,
@@ -129,7 +138,8 @@ fn select_entries(
             }
             (again || !done.contains(wk))
                 && (again || !bad.contains(wk))
-                && (!used || early_warm.contains(wk))
+                && (!used || drawn.map_or_else(|| early_warm.contains(wk), |drawn| drawn.contains(wk)))
+                && drawn.is_none_or(|drawn| drawn.contains(wk))
         })
         .collect();
     if grouped {
@@ -165,22 +175,26 @@ fn compute_status_counts(
     done: &HashSet<&str>,
     bad: &HashSet<String>,
     early: &HashSet<&str>,
+    drawn: Option<&known::drawn::Keys>,
 ) -> StatusCounts {
     let early_warm = early_warm_key_set(entries, early);
     let mut seen: HashSet<&str> = HashSet::new();
     let (mut used_total, mut known_total) = (0usize, 0usize);
     for entry in entries {
         let wk = entry.warm_key.as_str();
-        if !seen.insert(wk) || bad.contains(wk) {
+        if !seen.insert(wk) || bad.contains(wk) || drawn.is_some_and(|drawn| !drawn.contains(wk)) {
             continue;
         }
         known_total += 1;
-        if early_warm.contains(wk) {
+        // With a drawn list the warm's "used" set is its exact keys; early
+        // title keys are their replacement-folded warm keys otherwise.
+        let wanted = drawn.map_or_else(|| early_warm.contains(wk), |drawn| drawn.contains(wk));
+        if wanted {
             used_total += 1;
         }
     }
-    let used_missing = select_entries(entries, done, bad, early, false, true, false, None).len();
-    let known_missing = select_entries(entries, done, bad, early, false, false, false, None).len();
+    let used_missing = select_entries(entries, done, bad, early, drawn, false, true, false, None).len();
+    let known_missing = select_entries(entries, done, bad, early, drawn, false, false, false, None).len();
     StatusCounts {
         used_total,
         used_missing,
@@ -189,12 +203,24 @@ fn compute_status_counts(
     }
 }
 
+/// `drawn-pipelines.txt` of `dir` for this process's key space, unless the
+/// switch is off (`VICTORY_DRAWN_RESIDENCY=0`) or the list has no keys: then
+/// the warm makes its candidates as it did before the list existed.
+fn drawn_keys(dir: &Path) -> Option<known::drawn::Keys> {
+    if known::drawn::disabled() {
+        return None;
+    }
+    known::drawn::read(dir).filter(|keys| !keys.is_empty())
+}
+
 #[cfg(test)]
+#[allow(clippy::too_many_arguments)]
 fn select_pipelines(
     keys: &[String],
     done: &HashSet<&str>,
     bad: &HashSet<String>,
     early: &HashSet<&str>,
+    drawn: Option<&known::drawn::Keys>,
     again: bool,
     used: bool,
     limit: Option<usize>,
@@ -208,7 +234,7 @@ fn select_pipelines(
             group: [0u8; 32],
         })
         .collect();
-    select_entries(&entries, done, bad, early, again, used, false, limit)
+    select_entries(&entries, done, bad, early, drawn, again, used, false, limit)
 }
 
 #[cfg(test)]
@@ -219,6 +245,7 @@ fn select_pipelines_grouped(
     done: &HashSet<&str>,
     bad: &HashSet<String>,
     early: &HashSet<&str>,
+    drawn: Option<&known::drawn::Keys>,
     again: bool,
     used: bool,
     limit: Option<usize>,
@@ -233,7 +260,7 @@ fn select_pipelines_grouped(
             group: g,
         })
         .collect();
-    select_entries(&entries, done, bad, early, again, used, true, limit)
+    select_entries(&entries, done, bad, early, drawn, again, used, true, limit)
 }
 
 /// Reports shader translation & pipeline warm freshness for the current build
@@ -277,8 +304,9 @@ pub fn check_status() -> Result<()> {
     };
     let early = std::fs::read_to_string(dir.join("early-pipelines.txt")).unwrap_or_default();
     let early: HashSet<&str> = early.lines().collect();
+    let drawn = drawn_keys(&dir);
 
-    let counts = compute_status_counts(&entries, &done, &bad, &early);
+    let counts = compute_status_counts(&entries, &done, &bad, &early, drawn.as_ref());
 
     println!(
         "CACHE_STATUS shaders_fresh={} shaders_any={} shaders_count={} used_total={} used_missing={} known_total={} known_missing={} fp={}",
@@ -366,7 +394,11 @@ pub fn run(
     };
     let early = std::fs::read_to_string(dir.join("early-pipelines.txt")).unwrap_or_default();
     let early: HashSet<&str> = early.lines().collect();
-    let all = select_entries(&entries, &done, &bad, &early, again, used, true, limit);
+    let drawn = drawn_keys(&dir);
+    let drawn_note = drawn
+        .as_ref()
+        .map_or_else(String::new, |keys| format!(", {} drawn (drawn-pipelines.txt)", keys.len()));
+    let all = select_entries(&entries, &done, &bad, &early, drawn.as_ref(), again, used, true, limit);
     let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
     let default_jobs = if cores > 4 { cores - 1 } else { cores };
     let jobs = jobs.unwrap_or(default_jobs).max(1);
@@ -416,7 +448,7 @@ pub fn run(
         );
     }
     println!(
-        "{} pipelines known, {} made before ({kept}), {} bad; {} to make, {processes} persistent worker(s) of {threads} threads{}{}",
+        "{} pipelines known, {} made before ({kept}), {} bad{drawn_note}; {} to make, {processes} persistent worker(s) of {threads} threads{}{}",
         entries.len(),
         done.len(),
         bad.len(),
@@ -537,7 +569,7 @@ pub fn run(
         // the run's own pipeline library (as `--used` does on NVIDIA),
         // whatever the ledger says: one already there loads in ms.
         let none = HashSet::new();
-        let early_all = select_entries(&entries, &none, &bad, &early, false, true, true, None);
+        let early_all = select_entries(&entries, &none, &bad, &early, drawn.as_ref(), false, true, true, None);
         let pass_began = Instant::now();
         println!(
             "then the {} pipelines the runs start early, into the run's pipeline library (VICTORY_WARM_LIBRARY=0: not)",
@@ -1369,14 +1401,85 @@ mod tests {
         assert_eq!(bad, HashSet::from([k_bad_current.clone(), k_legacy_bad]));
 
         // Early non-done/non-bad first (k_fresh = 4), then stale-fingerprint k_bad_old (2).
-        assert_eq!(select_pipelines(&keys, &done, &bad, &early, false, false, None), vec![4, 2]);
+        assert_eq!(select_pipelines(&keys, &done, &bad, &early, None, false, false, None), vec![4, 2]);
         // --again retries done and bad pipelines (early indices 1, 4 first, then 0, 2, 3).
-        assert_eq!(select_pipelines(&keys, &done, &bad, &early, true, false, None), vec![1, 4, 0, 2, 3]);
-        assert_eq!(select_pipelines(&keys, &done, &bad, &early, true, true, None), vec![1, 4]);
+        assert_eq!(select_pipelines(&keys, &done, &bad, &early, None, true, false, None), vec![1, 4, 0, 2, 3]);
+        assert_eq!(select_pipelines(&keys, &done, &bad, &early, None, true, true, None), vec![1, 4]);
         // Simulating VICTORY_WARM_BAD=0 clears bad while still honoring done.
         assert_eq!(
-            select_pipelines(&keys, &done, &HashSet::new(), &early, false, false, None),
+            select_pipelines(&keys, &done, &HashSet::new(), &early, None, false, false, None),
             vec![1, 4, 2, 3]
+        );
+    }
+
+    /// The drawn list is the warm manifest's honesty pass: with a list of this
+    /// key space a known pipeline it does not name is never a candidate (full
+    /// warm or `--used`), and the status line counts what it names. No list
+    /// (absent, another key space, empty, switch off) keeps every pipeline as
+    /// before.
+    #[test]
+    fn drawn_pipelines_limit_the_warm_candidates() {
+        let keys: Vec<String> = ['0', '1', '2', '3']
+            .iter()
+            .map(|c| c.to_string().repeat(32))
+            .collect();
+        let done = HashSet::new();
+        let bad = HashSet::new();
+        let early = HashSet::new();
+        // Absent list: every known pipeline, as before this file existed.
+        assert_eq!(
+            select_pipelines(&keys, &done, &bad, &early, None, false, false, None),
+            vec![0, 1, 2, 3]
+        );
+        let mut drawn = known::drawn::Keys::new();
+        drawn.insert(&keys[2]);
+        drawn.insert(&keys[0]);
+        // The list of this key space: only the pipelines actual draws used.
+        assert_eq!(
+            select_pipelines(&keys, &done, &bad, &early, Some(&drawn), false, false, None),
+            vec![0, 2]
+        );
+        // `--used` still cannot make undrawn pipelines: the list wins over an
+        // early list that names all of them.
+        let early_all: HashSet<&str> = keys.iter().map(String::as_str).collect();
+        assert_eq!(
+            select_pipelines(&keys, &done, &bad, &early_all, Some(&drawn), false, true, None),
+            vec![0, 2]
+        );
+        // And a drawn key the early title keys do not name is still drawn: the
+        // list is the exact set, not an intersection with the approximation.
+        let mut other_drawn = known::drawn::Keys::new();
+        other_drawn.insert(&keys[0]);
+        other_drawn.insert(&keys[3]);
+        let early_one = HashSet::from([keys[2].as_str()]);
+        assert_eq!(
+            select_pipelines(&keys, &done, &bad, &early_one, Some(&other_drawn), false, true, None),
+            vec![0, 3]
+        );
+        // Keys the book no longer holds are not candidates; nothing is implied.
+        let mut gone = known::drawn::Keys::new();
+        gone.insert(&"9".repeat(32));
+        assert!(
+            select_pipelines(&keys, &done, &bad, &early, Some(&gone), false, false, None).is_empty()
+        );
+        // The status line (`victory warm --check`) counts the same candidates.
+        let entries: Vec<known::KnownEntry> = keys
+            .iter()
+            .map(|k| known::KnownEntry {
+                warm_key: k.clone(),
+                title_key: k.clone(),
+                stored_key: k.clone(),
+                group: [0u8; 32],
+            })
+            .collect();
+        assert_eq!(
+            compute_status_counts(&entries, &done, &bad, &early_all, Some(&drawn)),
+            StatusCounts {
+                used_total: 2,
+                used_missing: 2,
+                known_total: 2,
+                known_missing: 2,
+            }
         );
     }
 
@@ -1394,7 +1497,7 @@ mod tests {
         let bad = HashSet::new();
         let early = HashSet::new();
         assert_eq!(
-            select_pipelines_grouped(&keys, &groups, &done, &bad, &early, false, false, None),
+            select_pipelines_grouped(&keys, &groups, &done, &bad, &early, None, false, false, None),
             vec![1, 2, 0, 3]
         );
     }
@@ -1436,10 +1539,10 @@ mod tests {
         let bad = HashSet::new();
         let early = HashSet::from([base_a.as_str(), base_b.as_str(), legacy_stored.as_str()]);
 
-        let selected = select_entries(&entries, &done, &bad, &early, false, true, true, None);
+        let selected = select_entries(&entries, &done, &bad, &early, None, false, true, true, None);
         assert_eq!(selected, vec![0, 2]);
 
-        let counts = compute_status_counts(&entries, &done, &bad, &early);
+        let counts = compute_status_counts(&entries, &done, &bad, &early, None);
         assert_eq!(
             counts,
             StatusCounts {
@@ -1452,8 +1555,8 @@ mod tests {
 
         // Once warm_a is warmed, only index 2 remains.
         let done_after = HashSet::from([base_a.as_str(), base_b.as_str(), warm_a.as_str()]);
-        assert_eq!(select_entries(&entries, &done_after, &bad, &early, false, true, true, None), vec![2]);
-        assert_eq!(compute_status_counts(&entries, &done_after, &bad, &early).used_missing, 1);
+        assert_eq!(select_entries(&entries, &done_after, &bad, &early, None, false, true, true, None), vec![2]);
+        assert_eq!(compute_status_counts(&entries, &done_after, &bad, &early, None).used_missing, 1);
     }
 
     #[test]
@@ -1490,10 +1593,10 @@ mod tests {
         // Match via row 1's canonical title_key; row 0 is selected first and row 2 keeps index 2.
         let early = HashSet::from([base_a.as_str()]);
 
-        assert_eq!(select_entries(&entries, &done, &bad, &early, false, true, true, None), vec![0]);
-        assert_eq!(select_entries(&entries, &done, &bad, &early, false, false, true, None), vec![0, 2]);
+        assert_eq!(select_entries(&entries, &done, &bad, &early, None, false, true, true, None), vec![0]);
+        assert_eq!(select_entries(&entries, &done, &bad, &early, None, false, false, true, None), vec![0, 2]);
         assert_eq!(
-            compute_status_counts(&entries, &done, &bad, &early),
+            compute_status_counts(&entries, &done, &bad, &early, None),
             StatusCounts {
                 used_total: 1,
                 used_missing: 1,

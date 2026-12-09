@@ -1111,6 +1111,9 @@ pub(crate) fn pipeline(
 /// Writes the library and the early list if pipelines were added since the
 /// last save and `SAVE_EVERY` has passed (or `now`).
 pub(crate) fn save(now: bool) {
+    // Before the library's own early returns: the drawn list is saved on the
+    // same interval and at exit even when this run made no host pipeline.
+    super::known::drawn::save(now);
     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
     // Every minute instead of every 20 s: serialising a ~1 GB library and
     // rewriting early/slow lists contends with streaming I/O, and shutdown
@@ -1262,8 +1265,9 @@ fn replace_library(dir: &std::path::Path, tmp: &std::path::Path) -> std::io::Res
 /// Writes `bytes` to a temporary file beside `path`, then renames it over
 /// `path`: a reader never sees a part. Serialised so concurrent worker and
 /// shutdown saves do not race on the same staging file or target rename.
-/// Skipped when the file holds `bytes` already.
-fn write_atomically(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+/// Skipped when the file holds `bytes` already (the drawn list reuses it too,
+/// so its unchanged saves cost nothing).
+pub(super) fn write_atomically(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::collections::HashMap;
     use std::sync::atomic::AtomicU64;
     static WRITING: Mutex<()> = Mutex::new(());
@@ -1377,13 +1381,19 @@ pub(crate) fn wanted_early(key: &str) -> bool {
     used().as_ref().is_some_and(|s| s.contains(key))
 }
 
-/// A draw or dispatch requested the title pipeline with `key`.
-pub(crate) fn note_used(key: &str) {
-    let mut used = used();
-    let set = used.get_or_insert_with(HashSet::new);
-    if set.len() < EARLY_MAX && set.insert(key.to_owned()) {
-        USED_CHANGED.store(true, Ordering::Relaxed);
+/// A draw or dispatch requested the title pipeline with `key` and the host
+/// pipeline with replacement-aware `warm_key`.
+pub(crate) fn note_used(key: &str, warm_key: &str) {
+    {
+        let mut used = used();
+        let set = used.get_or_insert_with(HashSet::new);
+        if set.len() < EARLY_MAX && set.insert(key.to_owned()) {
+            USED_CHANGED.store(true, Ordering::Relaxed);
+        }
     }
+    // (After the early list's lock: a due save writes the drawn file, and the
+    // title's other first uses keep their list meanwhile.)
+    super::known::drawn::note(warm_key);
 }
 
 #[cfg(test)]

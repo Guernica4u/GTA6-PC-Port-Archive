@@ -17,6 +17,10 @@
 //! `known-pipelines.bin` (length, then the key, the shaders' stages and
 //! hashes, and the graphics state). They hold the title's own code: they stay
 //! in the cache folder.
+//!
+//! `drawn-pipelines.txt` names the pipelines actual draws used (their
+//! replacement-aware warm keys), so a warm can make those and leave the tens
+//! of thousands the title creates but never draws ([`drawn`]).
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::CString;
@@ -31,6 +35,7 @@ use windows::core::PCSTR;
 use super::Shader;
 use super::host::{GraphicsState, HostPipeline};
 
+pub mod drawn;
 mod writer;
 
 const SHADERS: &str = "known-shaders.bin";
@@ -576,6 +581,12 @@ pub fn seed_static_samplers() {
 /// Flushes the pipeline library if enabled via [`use_library`].
 pub fn save_library() {
     super::library::save(true);
+}
+
+/// Writes `drawn-pipelines.txt` now if this run has drawn a pipeline the last
+/// save did not ([`drawn::save`]); the exit save writes it too.
+pub fn save_drawn() {
+    drawn::save(true);
 }
 
 /// Current process working-set size in bytes (0 if unavailable). Used by

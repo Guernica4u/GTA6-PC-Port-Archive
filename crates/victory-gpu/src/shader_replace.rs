@@ -291,6 +291,26 @@ pub fn key_digest(hash: &str, stage: &str) -> Option<&'static [u8; 32]> {
     lookup(hash, stage).map(|f| &f.blake3)
 }
 
+/// A digest of the whole active replacement pack (each key, stage and file
+/// digest, sorted), `None` when no file is usable. `drawn-pipelines.txt`'s key
+/// space includes it: the warm keys of a pipeline a pack replaces are not the
+/// keys of a run without the pack, and a list of one must not prune the other.
+pub fn pack_key() -> Option<[u8; 32]> {
+    let files = files();
+    if files.is_empty() {
+        return None;
+    }
+    let mut named: Vec<(&str, &'static str)> = files.keys().map(|(hash, stage)| (hash.as_str(), *stage)).collect();
+    named.sort_unstable();
+    let mut h = blake3::Hasher::new();
+    for (hash, stage) in named {
+        h.update(hash.as_bytes());
+        h.update(stage.as_bytes());
+        h.update(&files[&(hash.to_owned(), stage)].blake3);
+    }
+    Some(*h.finalize().as_bytes())
+}
+
 /// Applies a validated DXIL override to `host` if one is loaded for
 /// `(hash, stage)` and its `PSV0` bindings fit `host`'s declared root
 /// signature. Returns the override's path when applied.
