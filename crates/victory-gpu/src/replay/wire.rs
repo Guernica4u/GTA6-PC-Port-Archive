@@ -6,7 +6,7 @@
 /// behind root views that named no buffer the capture knew (1: none). 3: the
 /// source of those bytes ([`source`]), this process's memory or a read-back
 /// of the card's.
-pub const VERSION: u32 = 3;
+pub const VERSION: u32 = 4;
 /// The first bytes of `frame.bin`.
 pub const MAGIC: [u8; 8] = *b"VICFRAME";
 /// Debug name of our indirect argument-clamp pipeline (matched by `victory-replay`).
@@ -569,6 +569,58 @@ wire_struct! {
 pub const MISSING: u32 = u32::MAX;
 
 wire_struct! {
+    /// A command queue a frame's work was sent to. `kind` is
+    /// `D3D12_COMMAND_LIST_TYPE` (0 drawing, 1 compute, 2 copy).
+    Queue { id: u32, kind: i32, node: u32 }
+}
+
+wire_enum! {
+    /// One submission of the frame, in the order they were sent.
+    Event {
+        /// A submission of the drawing queue: [`Frame::submits`]`[submit]`.
+        0 Draw { submit: u32 },
+        /// `lists` on queue `queue` (`frame` says what they belong to): the
+        /// work sent to a queue other than the drawing one, which a capture
+        /// of [`VERSION`] 3 and before does not hold.
+        1 Other { queue: u32, frame: u32, lists: Vec<u32> },
+    }
+}
+
+wire_struct! {
+    /// A fence signal or a queue's wait on one: `at` is the number of events
+    /// before it (0: before the frame's first event; `events.len()`: after the
+    /// last). A replay serializes the queues and needs these to say when a
+    /// wait is for work the capture does not have.
+    Edge { at: u32, wait: u8, queue: u32, fence: u32, value: u64 }
+}
+
+impl Edge {
+    /// Whether it is a queue's wait (else a signal).
+    pub fn is_wait(&self) -> bool {
+        self.wait != 0
+    }
+}
+
+/// How many of `edges` wait on a fence value no signal before them reaches: a
+/// capture that holds not all the work the frame waits for (a queue starts the
+/// work before the capture does, or its lists were not recorded).
+pub fn waits_without_signal(edges: &[Edge]) -> u32 {
+    let mut most: std::collections::HashMap<u32, u64> = std::collections::HashMap::new();
+    let mut missing = 0;
+    for e in edges {
+        if e.is_wait() {
+            if most.get(&e.fence).copied().unwrap_or(0) < e.value {
+                missing += 1;
+            }
+        } else {
+            let seen = most.entry(e.fence).or_default();
+            *seen = (*seen).max(e.value);
+        }
+    }
+    missing
+}
+
+wire_struct! {
     /// Contents at the start of the frame, in `contents.bin`: of a buffer,
     /// `len` bytes from `first`; of a texture, `count` subresources from
     /// `first`, laid out as `GetCopyableFootprints` lays them out.
@@ -720,8 +772,75 @@ wire_struct! {
     }
 }
 
+wire_struct! {
+    /// A [`Frame`] as a capture of [`VERSION`] 3 wrote it: every field the
+    /// same but the queues, events and edges a frame of queued work has.
+    FrameV3 {
+        adapter: String,
+        vendor: u32,
+        device: u32,
+        notes: Vec<String>,
+        heaps: Vec<Heap>,
+        resources: Vec<Resource>,
+        roots: Vec<(u32, Blob)>,
+        codes: Vec<Code>,
+        pipelines: Vec<Pipeline>,
+        signatures: Vec<Signature>,
+        descriptor_heaps: Vec<DescriptorHeap>,
+        query_heaps: Vec<QueryHeap>,
+        lists: Vec<List>,
+        submits: Vec<Submit>,
+        contents: Vec<Content>,
+        presents: Vec<Present>,
+        memory_views: MemoryViews,
+    }
+}
+
+/// A frame whose work all went to one drawing queue: what a capture before
+/// [`VERSION`] 4 holds. Its events are a drawing submission each.
+fn one_direct_queue(submits: usize) -> (Vec<Queue>, Vec<Event>, Vec<Edge>) {
+    (
+        vec![Queue {
+            id: 0,
+            kind: 0,
+            node: 0,
+        }],
+        (0..submits as u32).map(|submit| Event::Draw { submit }).collect(),
+        Vec::new(),
+    )
+}
+
+impl From<FrameV3> for Frame {
+    fn from(f: FrameV3) -> Frame {
+        let (queues, events, edges) = one_direct_queue(f.submits.len());
+        Frame {
+            adapter: f.adapter,
+            vendor: f.vendor,
+            device: f.device,
+            notes: f.notes,
+            heaps: f.heaps,
+            resources: f.resources,
+            roots: f.roots,
+            codes: f.codes,
+            pipelines: f.pipelines,
+            signatures: f.signatures,
+            descriptor_heaps: f.descriptor_heaps,
+            query_heaps: f.query_heaps,
+            lists: f.lists,
+            submits: f.submits,
+            contents: f.contents,
+            presents: f.presents,
+            memory_views: f.memory_views,
+            queues,
+            events,
+            edges,
+        }
+    }
+}
+
 impl From<FrameV2> for Frame {
     fn from(f: FrameV2) -> Frame {
+        let (queues, events, edges) = one_direct_queue(f.submits.len());
         Frame {
             adapter: f.adapter,
             vendor: f.vendor,
@@ -751,6 +870,9 @@ impl From<FrameV2> for Frame {
                     })
                     .collect(),
             ),
+            queues,
+            events,
+            edges,
         }
     }
 }
@@ -777,6 +899,13 @@ wire_struct! {
         /// The bytes behind root views of memory no buffer was known for
         /// ([`MemoryView`]); a capture of [`VERSION`] 1 has none.
         memory_views: MemoryViews,
+        /// The queues the work was sent to ([`Queue`]); a capture before
+        /// [`VERSION`] 4 has the one drawing queue, id 0.
+        queues: Vec<Queue>,
+        /// The submissions in the order they were sent ([`Event`]).
+        events: Vec<Event>,
+        /// Fence signals and waits ([`Edge`]), in the order they happened.
+        edges: Vec<Edge>,
     }
 }
 
@@ -800,6 +929,14 @@ impl Frame {
         }
         let frame = if version == VERSION {
             Frame::get(&mut from)?
+        } else if version == 3 {
+            // A version 3 capture holds every field the same but the queues,
+            // events and edges: its work is all drawing-queue submissions.
+            let frame = FrameV3::get(&mut from)?;
+            if !from.bytes.is_empty() {
+                return Err(Bad("bytes after its end").into());
+            }
+            return Ok(Frame::from(frame));
         } else {
             // An older capture holds every field the same in [`FrameV2`] (a
             // capture of version 1 has no memory views at all: read it as one
@@ -1221,12 +1358,86 @@ pub mod tests {
                 at: 0,
                 bytes: Blob(vec![1, 2, 3, 4, 5, 6, 7, 8]),
             }]),
+            queues: vec![
+                Queue {
+                    id: 0,
+                    kind: 0,
+                    node: 0,
+                },
+                Queue {
+                    id: 1,
+                    kind: 1,
+                    node: 0,
+                },
+            ],
+            events: vec![
+                Event::Draw { submit: 0 },
+                Event::Other {
+                    queue: 1,
+                    frame: 0,
+                    lists: vec![0],
+                },
+            ],
+            edges: vec![
+                Edge {
+                    at: 1,
+                    wait: 0,
+                    queue: 1,
+                    fence: 3,
+                    value: 7,
+                },
+                Edge {
+                    at: 2,
+                    wait: 1,
+                    queue: 0,
+                    fence: 3,
+                    value: 7,
+                },
+            ],
         };
         there_and_back(&frame);
+        // The orders are kept: events, and edges against the events.
+        assert_eq!(frame.events[1], Event::Other { queue: 1, frame: 0, lists: vec![0] });
+        assert_eq!(frame.edges[1].at, 2);
+        assert!(frame.edges[1].is_wait());
+        assert_eq!(waits_without_signal(&frame.edges), 0);
+        // A wait for a value no signal before it reaches is a capture that
+        // does not hold the work the frame waits for.
+        assert_eq!(waits_without_signal(&frame.edges[1..]), 1);
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("frame.bin");
         frame.write(&path).unwrap();
         assert_eq!(Frame::read(&path).unwrap(), frame);
+        // A capture of version 3 (no queues, events or edges) reads as one
+        // drawing queue with a drawing event per submission.
+        let v3 = FrameV3 {
+            adapter: frame.adapter.clone(),
+            vendor: frame.vendor,
+            device: frame.device,
+            notes: frame.notes.clone(),
+            heaps: frame.heaps.clone(),
+            resources: frame.resources.clone(),
+            roots: frame.roots.clone(),
+            codes: frame.codes.clone(),
+            pipelines: frame.pipelines.clone(),
+            signatures: frame.signatures.clone(),
+            descriptor_heaps: frame.descriptor_heaps.clone(),
+            query_heaps: frame.query_heaps.clone(),
+            lists: frame.lists.clone(),
+            submits: frame.submits.clone(),
+            contents: frame.contents.clone(),
+            presents: frame.presents.clone(),
+            memory_views: frame.memory_views.clone(),
+        };
+        let mut older = MAGIC.to_vec();
+        3u32.put(&mut older);
+        v3.put(&mut older);
+        std::fs::write(&path, &older).unwrap();
+        let read = Frame::read(&path).unwrap();
+        assert_eq!(read.queues.len(), 1);
+        assert_eq!(read.queues[0].kind, 0);
+        assert_eq!(read.events, vec![Event::Draw { submit: 0 }]);
+        assert!(read.edges.is_empty());
         std::fs::write(&path, b"VICFRAMEnothing at all").unwrap();
         assert!(Frame::read(&path).is_err());
     }

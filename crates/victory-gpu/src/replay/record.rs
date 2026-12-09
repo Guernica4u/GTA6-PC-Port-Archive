@@ -291,6 +291,9 @@ impl ListState {
 
 struct QueueState {
     kind: i32,
+    /// The id the capture names it by.
+    id: u32,
+    node: u32,
 }
 
 /// Shader code, written to `shaders.bin` as it is met, once each.
@@ -344,6 +347,14 @@ pub(super) struct Recorder {
     pub(super) codes: Mutex<Codes>,
     pub(super) states: Mutex<States>,
     pub(super) queues: Mutex<Vec<(ID3D12CommandQueue, i32)>>,
+    /// The queues the frame's work goes to, by the id the capture names them
+    /// (a queue per kind and node).
+    pub(super) queues_seen: Mutex<Vec<wire::Queue>>,
+    queue_ids: AtomicU32,
+    /// The fences the queues signal and wait on, by the id the capture names
+    /// them.
+    fences: Mutex<HashMap<usize, u32>>,
+    fence_ids: AtomicU32,
     device: Mutex<Option<ID3D12Device>>,
     /// Lists are recorded.
     armed: AtomicBool,
@@ -456,6 +467,10 @@ impl Recorder {
             }),
             states: Mutex::default(),
             queues: Mutex::default(),
+            queues_seen: Mutex::default(),
+            queue_ids: AtomicU32::new(0),
+            fences: Mutex::default(),
+            fence_ids: AtomicU32::new(0),
             device: Mutex::default(),
             armed: AtomicBool::new(false),
             watching: AtomicBool::new(false),
@@ -1138,13 +1153,14 @@ fn device_rest(t: &mut [usize; hook::SLOTS]) -> &'static [(usize, &'static str)]
 fn queue_table(t: &mut [usize; hook::SLOTS]) {
     set!(t, ID3D12CommandQueue_Vtbl.ExecuteCommandLists = execute);
     set!(t, ID3D12CommandQueue_Vtbl.UpdateTileMappings = update_tiles);
+    set!(t, ID3D12CommandQueue_Vtbl.Wait = queue_wait);
+    set!(t, ID3D12CommandQueue_Vtbl.Signal = queue_signal);
     let _ = queue_rest(t);
 }
 
 fn queue_rest(t: &mut [usize; hook::SLOTS]) -> &'static [(usize, &'static str)] {
     not_recorded!(t, QUEUE, NAMES:
         ID3D12CommandQueue_Vtbl.CopyTileMappings,
-        ID3D12CommandQueue_Vtbl.Wait,
     );
     NAMES
 }
@@ -1398,8 +1414,11 @@ unsafe extern "system" fn create_queue(
         let hr = own!(this, ID3D12Device_Vtbl.CreateCommandQueue)(this, desc, iid, out);
         if let Some((r, p)) = made(hr, out) {
             let kind = (*desc).Type.0;
-            let state = Box::leak(Box::new(QueueState { kind }));
+            let node = (*desc).NodeMask;
+            let id = r.queue_ids.fetch_add(1, Ordering::Relaxed);
+            let state = Box::leak(Box::new(QueueState { kind, id, node }));
             hook::install(p, (&raw const *state).cast(), queue_table);
+            lock(&r.queues_seen).push(wire::Queue { id, kind, node });
             lock(&r.queues).push((ID3D12CommandQueue::clone(&borrow(p)), kind));
         }
         hr
@@ -2149,6 +2168,55 @@ unsafe extern "system" fn copy_descriptors(
     }
 }
 
+/// The queue the call is on, as the capture names it.
+pub(super) fn queue_info(this: Ptr) -> wire::Queue {
+    // SAFETY: a queue with a shim; its state is a queue's.
+    let state = unsafe { hook::state::<QueueState>(this) };
+    wire::Queue {
+        id: state.id,
+        kind: state.kind,
+        node: state.node,
+    }
+}
+
+/// The id the capture names a fence by, made the first time it is met.
+fn fence_id(r: &Recorder, fence: Ptr) -> u32 {
+    let mut all = lock(&r.fences);
+    if let Some(id) = all.get(&(fence as usize)) {
+        return *id;
+    }
+    let id = r.fence_ids.fetch_add(1, Ordering::Relaxed);
+    all.insert(fence as usize, id);
+    id
+}
+
+/// A queue's wait on a fence: recorded with the queues it orders, so a replay
+/// knows the frame waits for work it may not have (an other queue's, or the
+/// capture's own before it started).
+unsafe extern "system" fn queue_wait(this: Ptr, fence: Ptr, value: u64) -> HRESULT {
+    // SAFETY: the caller's arguments, passed on.
+    unsafe {
+        let hr = own!(this, ID3D12CommandQueue_Vtbl.Wait)(this, fence, value);
+        if let Some(r) = recorder().filter(|_| !ours()) {
+            snap::edge(r, queue_info(this), true, fence_id(r, fence), value);
+        }
+        hr
+    }
+}
+
+/// A queue's signal of a fence: recorded so a replay can tell a wait that is
+/// satisfied from one that is not.
+unsafe extern "system" fn queue_signal(this: Ptr, fence: Ptr, value: u64) -> HRESULT {
+    // SAFETY: the caller's arguments, passed on.
+    unsafe {
+        let hr = own!(this, ID3D12CommandQueue_Vtbl.Signal)(this, fence, value);
+        if let Some(r) = recorder().filter(|_| !ours()) {
+            snap::edge(r, queue_info(this), false, fence_id(r, fence), value);
+        }
+        hr
+    }
+}
+
 unsafe extern "system" fn execute(this: Ptr, n: u32, lists: *const Ptr) {
     // SAFETY: `n` closed lists, as D3D12 asks; the state is the queue's.
     unsafe {
@@ -2157,11 +2225,11 @@ unsafe extern "system" fn execute(this: Ptr, n: u32, lists: *const Ptr) {
             return go();
         };
         let kind = hook::state::<QueueState>(this).kind;
+        let all = std::slice::from_raw_parts(lists, n as usize);
         if kind != D3D12_COMMAND_LIST_TYPE_DIRECT.0 {
-            snap::other_queue(r, n);
+            snap::other_queue(r, queue_info(this), all);
             return go();
         }
-        let all = std::slice::from_raw_parts(lists, n as usize);
         snap::submit(r, &borrow::<ID3D12CommandQueue>(this), all, go);
     }
 }
@@ -2212,8 +2280,8 @@ unsafe extern "system" fn list_reset(this: Ptr, allocator: Ptr, pso: Ptr) -> HRE
         {
             let mut inner = lock(&state.inner);
             inner.closed = None;
-            inner.whole =
-                r.armed.load(Ordering::SeqCst) && state.kind == D3D12_COMMAND_LIST_TYPE_DIRECT.0;
+            inner.whole = r.armed.load(Ordering::SeqCst)
+                && state.kind != D3D12_COMMAND_LIST_TYPE_BUNDLE.0;
             begin(&mut inner, r, pso);
         }
         hr

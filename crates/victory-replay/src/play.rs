@@ -138,6 +138,11 @@ pub struct Options {
     pub pace: f64,
     /// The card kept awake meanwhile (`victory_gpu::replay::support::awake`).
     pub awake: bool,
+    /// The work sent to queues other than the drawing one is replayed in
+    /// the frame's order, the queues serialized to it
+    /// (`VICTORY_REPLAY_QUEUES=0`: left out, as a capture before version 4
+    /// has none).
+    pub queues: bool,
     /// Run only these lists (by their place in the frame).
     pub only: Option<(u32, u32)>,
     /// The last command that runs (list, command); after it only barriers.
@@ -300,6 +305,7 @@ impl Default for Options {
             debug: false,
             breadcrumbs: false,
             pokes: Vec::new(),
+            queues: queues_from(std::env::var("VICTORY_REPLAY_QUEUES").ok().as_deref()),
             trace: std::env::var("VICTORY_REPLAY_TRACE").is_ok_and(|v| v.trim() == "1"),
             trace_list: std::env::var("VICTORY_REPLAY_TRACE_LIST")
                 .ok()
@@ -317,6 +323,47 @@ fn heap_patch_from(value: Option<&str>) -> bool {
         value.map(str::trim),
         Some("0") | Some("off") | Some("no") | Some("false")
     )
+}
+
+/// Whether the work sent to queues other than the drawing one is replayed
+/// (`VICTORY_REPLAY_QUEUES`; `0`/`off`/`no`: left out).
+fn queues_from(value: Option<&str>) -> bool {
+    !matches!(
+        value.map(str::trim),
+        Some("0") | Some("off") | Some("no") | Some("false")
+    )
+}
+
+/// The command-list type a recorded queue kind is (`D3D12_COMMAND_LIST_TYPE`:
+/// 0 drawing, 1 compute, 2 copy, 3 bundle). A kind a replay does not make is
+/// `None`.
+fn queue_list_type(kind: i32) -> Option<D3D12_COMMAND_LIST_TYPE> {
+    match kind {
+        0 => Some(D3D12_COMMAND_LIST_TYPE_DIRECT),
+        1 => Some(D3D12_COMMAND_LIST_TYPE_COMPUTE),
+        2 => Some(D3D12_COMMAND_LIST_TYPE_COPY),
+        _ => None,
+    }
+}
+
+/// The frame's work for queues other than the drawing one, in the order it
+/// was sent: `(before which drawing submission, its lists, its queue)`. Work
+/// before the first drawing submission has 0, work after the last has
+/// `steps`.
+fn events_by_step(events: &[wire::Event], steps: usize) -> Vec<(usize, Vec<u32>, u32)> {
+    let mut out = Vec::new();
+    let mut draws = 0usize;
+    for event in events {
+        match event {
+            wire::Event::Draw { .. } => draws += 1,
+            wire::Event::Other { queue, lists, .. } => {
+                if !lists.is_empty() {
+                    out.push((draws.min(steps), lists.clone(), *queue));
+                }
+            }
+        }
+    }
+    out
 }
 
 impl Options {
@@ -1320,6 +1367,16 @@ pub struct Player {
     heap_initial: HashMap<(u32, u32), Slot>,
     /// How many slot writes were patched into the heaps in this run.
     patched: u64,
+    /// A queue per kind and node the frame's work went to besides the
+    /// drawing one (`VICTORY_REPLAY_QUEUES`), and the fence their waits
+    /// use.
+    others: HashMap<u32, ID3D12CommandQueue>,
+    other_fence: Option<ID3D12Fence>,
+    other_wait: u64,
+    /// Lists sent in this run on those queues.
+    replayed_other: u64,
+    /// `VICTORY_REPLAY_QUEUES`: the work of those queues is replayed.
+    queue_work: bool,
     /// Render target and depth views by what they are of.
     targets: HashMap<Slot, D3D12_CPU_DESCRIPTOR_HANDLE>,
     _target_heaps: Vec<ID3D12DescriptorHeap>,
@@ -1428,6 +1485,39 @@ impl Player {
             .iter()
             .map(|l| Cmd::all(&l.commands.0))
             .collect::<std::result::Result<_, _>>()?;
+        // A queue for each kind and node the frame's other work went to: the
+        // commands recorded there are sent there again, in the frame's order.
+        let mut other_queues: HashMap<u32, ID3D12CommandQueue> = HashMap::new();
+        if options.queues {
+            let mut seen = HashSet::new();
+            for q in &frame.queues {
+                if q.kind == D3D12_COMMAND_LIST_TYPE_DIRECT.0 || !seen.insert(q.id) {
+                    continue;
+                }
+                let Some(kind) = queue_list_type(q.kind) else {
+                    continue;
+                };
+                // SAFETY: plain creation.
+                let made: windows::core::Result<ID3D12CommandQueue> = unsafe {
+                    device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                        Type: kind,
+                        NodeMask: q.node,
+                        ..Default::default()
+                    })
+                };
+                match made {
+                    Ok(queue) => {
+                        other_queues.insert(q.id, queue);
+                    }
+                    Err(e) => tracing::warn!(
+                        "no queue {} (kind {}, node {}) for the frame's other work: {e}",
+                        q.id,
+                        q.kind,
+                        q.node
+                    ),
+                }
+            }
+        }
         let names = std::fs::read_to_string(folder.join("names.txt")).map_or_else(|_| HashMap::new(), |t| read_names(&t));
         let mut player = Player {
             folder,
@@ -1448,6 +1538,11 @@ impl Player {
             heap_patches: Vec::new(),
             heap_initial: HashMap::new(),
             patched: 0,
+            others: other_queues,
+            other_fence: None,
+            other_wait: 0,
+            replayed_other: 0,
+            queue_work: options.queues,
             targets: HashMap::new(),
             _target_heaps: Vec::new(),
             masters: Vec::new(),
@@ -3235,6 +3330,27 @@ impl Player {
                 self._target_heaps.push(heap);
             }
         }
+        let other_lists: usize = self
+            .frame
+            .events
+            .iter()
+            .map(|e| match e {
+                wire::Event::Other { lists, .. } => lists.len(),
+                wire::Event::Draw { .. } => 0,
+            })
+            .sum();
+        if other_lists > 0 {
+            if self.queue_work {
+                self.note(format!(
+                    "{other_lists} lists of the frame's work on queues other than the drawing one are replayed in its order, serialized ({} sent in this run)",
+                    self.replayed_other
+                ));
+            } else {
+                self.note(format!(
+                    "{other_lists} lists of the frame's work on queues other than the drawing one are left out (VICTORY_REPLAY_QUEUES=0)"
+                ));
+            }
+        }
         if refused > 0 {
             self.note(format!(
                 "{refused} recorded views were a format or dimension their resource was not made with: their slots are null views, so what the capture held there is missing"
@@ -4659,7 +4775,55 @@ impl Player {
             }
             open
         };
+        // The frame's work for queues other than the drawing one: its lists
+        // again, on command lists of the kind they were recorded as, to be
+        // sent (serialized) in the frame's order.
+        let mut others = Vec::new();
+        if o.queues {
+            for (before, numbers, queue) in events_by_step(&self.frame.events, submits.len()) {
+                if !self.others.contains_key(&queue) {
+                    continue;
+                }
+                for number in numbers {
+                    let Some(list) = self.frame.lists.get(number as usize) else {
+                        continue;
+                    };
+                    let Some(commands) = self.commands.get(number as usize) else {
+                        continue;
+                    };
+                    let Some(kind) = queue_list_type(list.kind) else {
+                        continue;
+                    };
+                    let (allocator, list_obj) = self.plain_list_kind(kind)?;
+                    let stamps = self.translate(
+                        &list_obj,
+                        commands,
+                        before.min(submits.len().saturating_sub(1)),
+                        None,
+                        o.wait_all,
+                    );
+                    // SAFETY: an open list of its recorded kind.
+                    unsafe {
+                        list_obj.Close().context(
+                            "a list of the frame's other work could not be recorded again",
+                        )?;
+                    }
+                    others.push((
+                        before,
+                        queue,
+                        Built {
+                            _allocator: allocator,
+                            list: list_obj,
+                            first: 0,
+                            last: 0,
+                            stamps,
+                        },
+                    ));
+                }
+            }
+        }
         Ok(Sends {
+            others,
             steps,
             joints,
             resolve,
@@ -4707,17 +4871,19 @@ impl Player {
     }
 
     fn plain_list(&self) -> Result<(ID3D12CommandAllocator, ID3D12GraphicsCommandList)> {
+        self.plain_list_kind(D3D12_COMMAND_LIST_TYPE_DIRECT)
+    }
+
+    /// A list of `kind` (the frame's work on a queue other than the drawing
+    /// one: a compute list is sent to a compute queue).
+    fn plain_list_kind(
+        &self,
+        kind: D3D12_COMMAND_LIST_TYPE,
+    ) -> Result<(ID3D12CommandAllocator, ID3D12GraphicsCommandList)> {
         // SAFETY: plain creation.
         unsafe {
-            let allocator: ID3D12CommandAllocator = self
-                .device
-                .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
-            let list = self.device.CreateCommandList(
-                0,
-                D3D12_COMMAND_LIST_TYPE_DIRECT,
-                &allocator,
-                None,
-            )?;
+            let allocator: ID3D12CommandAllocator = self.device.CreateCommandAllocator(kind)?;
+            let list = self.device.CreateCommandList(0, kind, &allocator, None)?;
             Ok((allocator, list))
         }
     }
@@ -5468,6 +5634,8 @@ impl Player {
         // What each submission patches into the heaps before it runs (one
         // copy of each heap, VICTORY_REPLAY_HEAP_PATCH).
         let mut patches_at: Vec<Vec<(u32, u32, Slot)>> = Vec::new();
+        // The drawing submission each sent submission is of.
+        let mut step_of: Vec<usize> = Vec::new();
         let mut place = 0;
         // With `join_quiet`: whether the last submission may take the next
         // one's lists (it is the title's, not copies of ours), and the joints
@@ -5477,6 +5645,7 @@ impl Player {
             if let Some(d) = delta {
                 submissions.push(vec![cast(&d.list)?]);
                 patches_at.push(Vec::new());
+                step_of.push(i);
                 names.push(format!("the copies before submission {i}"));
                 open = false;
             }
@@ -5514,6 +5683,7 @@ impl Player {
                 _ => {
                     submissions.push(all);
                     patches_at.push(step_patches);
+                    step_of.push(i);
                 }
             }
             open = true;
@@ -5523,7 +5693,12 @@ impl Player {
                 "the submissions are kept separate: patched descriptor heaps need the card waited for between them (--one-submit/--join-parts are not used)"
             );
         }
-        if o.join_parts > 0 && !self.heap_patch {
+        if o.queues && (o.join_parts > 0 || o.one_submit || o.join_quiet) {
+            tracing::warn!(
+                "the submissions are kept separate: the frame's other-queue work is sent in its recorded order between them"
+            );
+        }
+        if o.join_parts > 0 && !self.heap_patch && !o.queues {
             // Rebuilt from the steps: per group, each submission's copies and
             // lists, a full wait before all but the first. (The host puts
             // the copies of parts prepared together in front of the first;
@@ -5553,7 +5728,7 @@ impl Player {
                 }
             }
         }
-        if o.one_submit && !self.heap_patch {
+        if o.one_submit && !self.heap_patch && !o.queues {
             let mut all = Vec::new();
             for (i, lists) in submissions.into_iter().enumerate() {
                 if i > 0
@@ -5604,7 +5779,15 @@ impl Player {
         let wait_lists = o.wait_lists || o.trace;
         // SAFETY: closed lists whose last run has finished.
         unsafe {
+            let others = s.others.as_slice();
+            let mut next_other = 0usize;
             for (sub, all) in submissions.iter().enumerate() {
+                let step = step_of.get(sub).copied().unwrap_or(0);
+                while next_other < others.len() && others[next_other].0 <= step {
+                    let (before, queue, built) = &others[next_other];
+                    self.run_other(*before, *queue, built)?;
+                    next_other += 1;
+                }
                 let patches = patches_at.get(sub).map_or(&[][..], Vec::as_slice);
                 if !patches.is_empty() {
                     // Every list sent before may have seen the old views: the
@@ -5654,6 +5837,11 @@ impl Player {
                     sent += 1;
                 }
             }
+            while next_other < others.len() {
+                let (before, queue, built) = &others[next_other];
+                self.run_other(*before, *queue, built)?;
+                next_other += 1;
+            }
             if o.trace {
                 tracing::info!("replay: every submission sent; waiting for the card");
             }
@@ -5672,6 +5860,57 @@ impl Player {
         }
         // SAFETY: the mapping of `count` resolved timestamps.
         Ok(unsafe { std::slice::from_raw_parts(s.data as *const u64, s.count as usize) }.to_vec())
+    }
+
+    /// Sends a list of the frame's work on a queue other than the drawing
+    /// one: the queues are serialized to it (the card is done with the
+    /// drawing queue's work before it, and with it before the drawing queue's
+    /// next), which is the frame's order, deterministically.
+    fn run_other(&mut self, before: usize, id: u32, built: &Built) -> Result<()> {
+        let Some(queue) = self.others.get(&id) else {
+            return Ok(());
+        };
+        if let Err(e) = self.worker.idle() {
+            return Err(anyhow!(e).context(format!(
+                "the card was lost before the work of queue {id} sent before submission {before}{}",
+                self.lost()
+            )));
+        }
+        // SAFETY: a closed list whose last run has finished.
+        unsafe {
+            queue.ExecuteCommandLists(&[Some(built.list.cast::<ID3D12CommandList>()?)]);
+        }
+        let fence = match &self.other_fence {
+            Some(fence) => fence.clone(),
+            None => {
+                // SAFETY: plain creation.
+                let fence: ID3D12Fence =
+                    unsafe { self.device.CreateFence(0, D3D12_FENCE_FLAG_NONE)? };
+                self.other_fence = Some(fence.clone());
+                fence
+            }
+        };
+        self.other_wait += 1;
+        let value = self.other_wait;
+        // SAFETY: live objects.
+        unsafe { queue.Signal(&fence, value)? };
+        let began = Instant::now();
+        // SAFETY: a live fence.
+        while unsafe { fence.GetCompletedValue() } < value {
+            if self.removed().is_some() {
+                bail!(
+                    "the card was lost on queue {id} (a list sent before submission {before}){}",
+                    self.lost()
+                );
+            }
+            if began.elapsed() > std::time::Duration::from_secs(120) {
+                bail!("queue {id} did not finish its list sent before submission {before}");
+            }
+            std::thread::sleep(std::time::Duration::from_micros(200));
+        }
+        self.replayed_other += 1;
+        tracing::debug!("replay: a list of queue {id} sent before submission {before} is done");
+        Ok(())
     }
 
     /// Runs the frame as the options say.
@@ -6018,6 +6257,9 @@ impl Player {
 
 /// Everything to send for a frame.
 struct Sends {
+    /// The frame's work for queues other than the drawing one: before
+    /// which drawing submission, its queue, and its list.
+    others: Vec<(usize, u32, Built)>,
     /// For each submission: the copies of what the CPU wrote, its lists.
     steps: Vec<(Option<Built>, Vec<Built>)>,
     joints: Vec<(ID3D12CommandAllocator, ID3D12GraphicsCommandList)>,
@@ -6987,6 +7229,53 @@ mod tests {
             "the same value again is no write"
         );
         assert_eq!(initial2.len(), 2);
+    }
+
+    #[test]
+    fn a_queue_kind_is_mapped() {
+        assert_eq!(queue_list_type(0), Some(D3D12_COMMAND_LIST_TYPE_DIRECT));
+        assert_eq!(queue_list_type(1), Some(D3D12_COMMAND_LIST_TYPE_COMPUTE));
+        assert_eq!(queue_list_type(2), Some(D3D12_COMMAND_LIST_TYPE_COPY));
+        assert_eq!(queue_list_type(3), None, "a bundle queue does not exist");
+        assert_eq!(queue_list_type(9), None);
+    }
+
+    #[test]
+    fn the_queue_setting_is_named() {
+        assert!(queues_from(None), "the other queues are replayed unless told");
+        assert!(!queues_from(Some("0")));
+        assert!(!queues_from(Some(" off ")));
+        assert!(!queues_from(Some("no")));
+        assert!(queues_from(Some("1")));
+    }
+
+    #[test]
+    fn the_work_of_other_queues_is_ordered_around_the_drawing_ones() {
+        let events = vec![
+            wire::Event::Draw { submit: 0 },
+            wire::Event::Other {
+                queue: 1,
+                frame: 0,
+                lists: vec![5, 6],
+            },
+            wire::Event::Draw { submit: 1 },
+            wire::Event::Other {
+                queue: 1,
+                frame: 0,
+                lists: vec![7],
+            },
+            wire::Event::Other {
+                queue: 1,
+                frame: 0,
+                lists: vec![8],
+            },
+        ];
+        assert_eq!(
+            events_by_step(&events, 2),
+            vec![(1, vec![5, 6], 1), (2, vec![7], 1), (2, vec![8], 1)]
+        );
+        let none = vec![wire::Event::Draw { submit: 0 }];
+        assert!(events_by_step(&none, 1).is_empty());
     }
 
     #[test]

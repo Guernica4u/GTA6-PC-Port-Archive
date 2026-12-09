@@ -63,13 +63,43 @@ impl Phase {
     }
 }
 
-/// A submission to a queue other than the drawing one: left out.
-pub(super) fn other_queue(r: &Recorder, lists: u32) {
-    if r.watching.load(Ordering::SeqCst) {
-        r.problem_times(
-            "lists sent to a queue other than the drawing one are not in the capture",
-            u64::from(lists),
-        );
+/// A submission to a queue other than the drawing one: its lists are recorded
+/// with the drawing queue's (they are lists like any other), and the event says
+/// on which queue they went and when, so a replay can send them there in the
+/// frame's order.
+pub(super) fn other_queue(r: &Recorder, queue: wire::Queue, lists: &[*mut std::ffi::c_void]) {
+    let mut phase = lock(&r.submits);
+    let mut stage = match &mut phase.stage {
+        Stage::Capturing(c) => Some(c),
+        _ => None,
+    };
+    let Some(c) = stage.as_deref_mut() else {
+        return;
+    };
+    let closed: Vec<Option<(Option<Arc<Vec<u8>>>, Arc<Vec<Change>>)>> = lists
+        .iter()
+        .map(|&p| r.list(p).and_then(|l| l.closed()))
+        .collect();
+    let _ours = Ours::new();
+    if let Err(e) = c.other(r, queue, &closed) {
+        drop(stage);
+        stop(r, &mut phase, &*e);
+        return;
+    }
+    let mut states = lock(&r.states);
+    for change in closed.iter().flatten().flat_map(|c| c.1.iter()) {
+        states.change(change);
+    }
+    states.decay();
+}
+
+/// A fence signal or a wait, with the queues it orders and the event it
+/// happened after: the capture says when a replay's ordering depends on work
+/// it may not have.
+pub(super) fn edge(r: &Recorder, queue: wire::Queue, wait: bool, fence: u32, value: u64) {
+    let mut phase = lock(&r.submits);
+    if let Stage::Capturing(c) = &mut phase.stage {
+        c.edge(queue, wait, fence, value);
     }
 }
 
@@ -318,7 +348,17 @@ struct Capture {
     deltas: File,
     delta_at: AtomicU64,
     lists: Vec<Arc<Vec<u8>>>,
+    /// The kind of each list in [Self::lists] (D3D12_COMMAND_LIST_TYPE).
+    list_kinds: Vec<i32>,
     submits: Vec<wire::Submit>,
+    /// The frame's submissions in the order they were sent, with the queues
+    /// of the work sent to queues other than the drawing one, and the fence
+    /// signals and waits that order them.
+    events: Vec<wire::Event>,
+    edges: Vec<wire::Edge>,
+    /// Lists and submissions to queues other than the drawing one.
+    other_lists: u32,
+    other_submits: u32,
     presents: Vec<wire::Present>,
     present_file: File,
     present_at: u64,
@@ -375,7 +415,12 @@ impl Capture {
             deltas: File::create(r.folder.join("deltas.bin"))?,
             delta_at: AtomicU64::new(0),
             lists: Vec::new(),
+            list_kinds: Vec::new(),
             submits: Vec::new(),
+            events: Vec::new(),
+            edges: Vec::new(),
+            other_lists: 0,
+            other_submits: 0,
             presents: Vec::new(),
             present_file: File::create(r.folder.join("present.bin"))?,
             present_at: 0,
@@ -894,19 +939,12 @@ impl Capture {
                     );
                     MISSING
                 }
-                Some(commands) => match self
-                    .lists
-                    .iter()
-                    .position(|have| Arc::ptr_eq(have, commands))
-                {
-                    Some(i) => i as u32,
-                    None => {
-                        self.lists.push(commands.clone());
-                        self.lists.len() as u32 - 1
-                    }
-                },
+                Some(commands) => self.list_number(D3D12_COMMAND_LIST_TYPE_DIRECT.0, commands),
             });
         }
+        self.events.push(wire::Event::Draw {
+            submit: self.submits.len() as u32,
+        });
         self.submits.push(wire::Submit {
             frame: self.frame,
             lists: numbers,
@@ -914,6 +952,72 @@ impl Capture {
             views,
         });
         Ok(())
+    }
+
+    /// The number of `commands` among the frame's lists, recorded as one of
+    /// `kind` the first time it is met: a list is one command list on the
+    /// card, whichever queue it is sent to.
+    fn list_number(&mut self, kind: i32, commands: &Arc<Vec<u8>>) -> u32 {
+        match self
+            .lists
+            .iter()
+            .position(|have| Arc::ptr_eq(have, commands))
+        {
+            Some(i) => i as u32,
+            None => {
+                self.lists.push(commands.clone());
+                self.list_kinds.push(kind);
+                self.lists.len() as u32 - 1
+            }
+        }
+    }
+
+    /// A submission to a queue other than the drawing one: its lists, numbered
+    /// like the drawing queue's, and the event in the frame's order.
+    fn other(
+        &mut self,
+        r: &Recorder,
+        queue: wire::Queue,
+        lists: &[Option<(Option<Arc<Vec<u8>>>, Arc<Vec<Change>>)>],
+    ) -> Result<(), Fault> {
+        let mut numbers = Vec::new();
+        for l in lists {
+            numbers.push(match l {
+                None => {
+                    r.problem(
+                        "a list sent to another queue was not recorded whole: its work is missing",
+                    );
+                    MISSING
+                }
+                Some((Some(commands), _)) => self.list_number(queue.kind, commands),
+                Some((None, _)) => {
+                    r.problem(
+                        "a list sent to another queue was not recorded whole: its work is missing",
+                    );
+                    MISSING
+                }
+            });
+        }
+        self.other_lists += lists.len() as u32;
+        self.other_submits += 1;
+        self.events.push(wire::Event::Other {
+            queue: queue.id,
+            frame: self.frame,
+            lists: numbers,
+        });
+        Ok(())
+    }
+
+    /// A fence signal or a wait, with the queues it orders: the event it
+    /// happened after is the number of events so far.
+    fn edge(&mut self, queue: wire::Queue, wait: bool, fence: u32, value: u64) {
+        self.edges.push(wire::Edge {
+            at: self.events.len() as u32,
+            wait: u8::from(wait),
+            queue: queue.id,
+            fence,
+            value,
+        });
     }
 
     fn present(&mut self, r: &Recorder, texture: &ID3D12Resource, state: u32) -> Result<(), Fault> {
@@ -1077,9 +1181,11 @@ impl Capture {
             .map(|c| c.len)
             .sum();
         notes.push(format!(
-            "{} submissions, {} lists, {} resources, {} pipelines; {} MB of the card's memory, {} MB of changes by the CPU; {:.1} s: {}",
+            "{} submissions, {} lists ({} on {} submissions to queues other than the drawing one), {} resources, {} pipelines; {} MB of the card's memory, {} MB of changes by the CPU; {:.1} s: {}",
             self.submits.len(),
             self.lists.len(),
+            self.other_lists,
+            self.other_submits,
             resources.len(),
             pipelines.len(),
             bytes >> 20,
@@ -1087,6 +1193,12 @@ impl Capture {
             self.began.elapsed().as_secs_f64(),
             self.took.iter().map(|(what, d)| format!("{what} {:.1} s", d.as_secs_f64())).collect::<Vec<_>>().join(", ")
         ));
+        let incomplete = wire::waits_without_signal(&self.edges);
+        if incomplete > 0 {
+            notes.push(format!(
+                "the frame waits {incomplete} times on work this capture does not have (a queue signals a fence value before the capture starts, or its lists were not recorded): those waits are in the frame's edges but not its work"
+            ));
+        }
         let memory_began = Instant::now();
         if self.clamp_missing > 0 {
             notes.push(format!(
@@ -1141,8 +1253,9 @@ impl Capture {
             lists: self
                 .lists
                 .iter()
-                .map(|l| wire::List {
-                    kind: D3D12_COMMAND_LIST_TYPE_DIRECT.0,
+                .zip(&self.list_kinds)
+                .map(|(l, kind)| wire::List {
+                    kind: *kind,
                     commands: wire::Blob(l.to_vec()),
                 })
                 .collect(),
@@ -1150,6 +1263,9 @@ impl Capture {
             contents: std::mem::take(&mut self.contents),
             presents: std::mem::take(&mut self.presents),
             memory_views: wire::MemoryViews(memory_views),
+            queues: lock(&r.queues_seen).clone(),
+            events: std::mem::take(&mut self.events),
+            edges: std::mem::take(&mut self.edges),
         };
         frame.write(&r.folder.join("frame.bin"))?;
         std::fs::write(r.folder.join("notes.txt"), notes.join("\n"))?;
