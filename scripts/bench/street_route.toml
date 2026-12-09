@@ -32,6 +32,14 @@ y = 477.10
 z = 3.30
 heading = 145.1
 
+# The title's camera can start pitched at the floor after a teleport. A short
+# right-stick look-up puts it near the horizon; tune `seconds`/`ry` here.
+[[step]]
+type = "hold"
+name = "camera_level"
+seconds = 0.25
+ry = 1.0
+
 [[step]]
 type = "wait"
 seconds = 5.0
@@ -100,6 +108,13 @@ x = -661.28
 y = 477.10
 z = 3.30
 heading = 145.1
+
+# Same camera-level nudge before the measured lap.
+[[step]]
+type = "hold"
+name = "camera_level"
+seconds = 0.25
+ry = 1.0
 
 [[step]]
 type = "measure"
