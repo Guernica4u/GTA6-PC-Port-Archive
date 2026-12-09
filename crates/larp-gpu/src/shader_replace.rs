@@ -293,7 +293,12 @@ fn select<'a>(file: &'a File, inline_rt: bool, hash: &str, stage: &str) -> Optio
         // and without a replacement their dispatches are dropped, leaving their tiles of the
         // shadow mask unwritten.
         if let Some(no_rt) = file.no_rt.as_deref().filter(|f| !f.rays) {
-            tracing::debug!(hash, stage, "shader replacement: its build without ray queries");
+            static SAID: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
+            let mut said = SAID.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !said.iter().any(|(h, s)| h == hash && s == stage) {
+                said.push((hash.to_owned(), stage.to_owned()));
+                tracing::info!(hash, stage, file = %no_rt.path.display(), "shader replacement: its build without ray queries");
+            }
             return Some(no_rt);
         }
         // Its ray queries would not compile on this host, nor have structures to trace: the
