@@ -188,6 +188,9 @@ pub fn message(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> Option<is
         // a mark folder: the title keeps F10 otherwise).
         #[cfg(feature = "diagnostics")]
         if marks_issue(vk, key_down, repeat) && crate::capture::request_mark() {
+            // The problem report keeps the moment too, with no category
+            // (`VICTORY_PROBLEM_REPORT`).
+            crate::problem::note_issue_mark();
             return Some(0);
         }
         if vk == VK_F1 || vk == VK_F3 {

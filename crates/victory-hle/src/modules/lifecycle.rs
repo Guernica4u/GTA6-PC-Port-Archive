@@ -618,6 +618,18 @@ extern "system" fn window_proc(
     {
         return 0;
     }
+    // Numpad 1-9 tags the current moment with a problem category for the
+    // report: the player points at what is wrong while it is visible.
+    #[cfg(windows)]
+    if message == wm::WM_KEYDOWN
+        && is_toggleable_window(hwnd)
+        && lparam & (1 << 30) == 0
+        && !key_down(VK_MENU)
+        && !key_down(VK_CONTROL)
+        && victory_gpu::problem::numpad(wparam as u16)
+    {
+        return 0;
+    }
     // The KB+M layer's Raw Input sink (`VICTORY_KBM_GTA=1`): bank device
     // counts for the mouse-look poll. No-op until the sink registered, and
     // the message still goes to the title's procedure below.

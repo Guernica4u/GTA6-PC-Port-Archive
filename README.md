@@ -326,6 +326,16 @@ overwrites an earlier one). 8-bit and 10-bit SDR back buffers are written; an HD
 picture is refused with a note in the log, since its PQ values are not colours.
 `VICTORY_SCREENSHOT_DIR` moves the folder and `VICTORY_SCREENSHOT=0` turns the key off.
 
+**Problem marks:** numpad `1`-`9` tags the current moment with a category while a
+problem is visible (`1` graphics, `2` lighting, `3` reflections, `4` textures,
+`5` effects, `6` audio, `7` performance, `8` interface, `9` other). Hitches (frames over
+50 ms, severe ones over 150 ms) and low-FPS seconds are recorded by kind as they happen,
+and everything goes into a bounded timeline flushed to
+`%LOCALAPPDATA%\revictory\problem-report.txt` — seconds, frame numbers, categories and
+hitch kinds only, no names or paths, so it can be attached to an issue as it is.
+`VICTORY_PROBLEM_REPORT_DIR` moves the file and `VICTORY_PROBLEM_REPORT=0` turns the
+feature (and the numpad keys) off.
+
 **Borderless at runtime:** `Shift+F12` switches the game's window to borderless fullscreen
 over the primary screen (the same style and screen a `-Borderless` launch uses), and back
 to the style and position it had before; the title never sees the key. `F11` is the

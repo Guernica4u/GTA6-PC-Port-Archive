@@ -103,6 +103,8 @@ mod png;
 /// F12 screenshots: the next presented full-size frame saved as a PNG.
 #[cfg(windows)]
 pub mod screenshot;
+/// In-game problem marking (numpad 1-9) and the scrubbed problem report.
+pub mod problem;
 #[cfg(windows)]
 mod card_pool;
 mod shared_pool;

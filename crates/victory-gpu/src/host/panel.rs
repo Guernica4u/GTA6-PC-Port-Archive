@@ -548,6 +548,9 @@ impl Panel {
     /// A frame was presented at `now`; `line`: the counters go back to 0 right
     /// behind this call.
     pub(super) fn frame(&mut self, line: bool, now: Instant) {
+        // Hitches and FPS drops are recorded for the problem report (a numpad
+        // mark says what was happening; the report groups the hitches).
+        crate::problem::note_present(now);
         input::poll();
         if self.log_hitches {
             self.log_present(now);
