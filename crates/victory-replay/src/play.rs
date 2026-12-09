@@ -2506,10 +2506,13 @@ impl Player {
         unsafe { self.device.GetDeviceRemovedReason() }.err()
     }
 
+
     /// Makes a view; one of a resource that is not there is null. `heap` and
-    /// `slot` name the slot for what a lost card says. `Ok(false)`: the
+    /// `slot` name the slot for what a lost card says. `ViewMade::Null`: the
     /// recorded view is one the card refuses (a format or dimension the
-    /// resource was not made with) and a null view is made in its place.
+    /// resource was not made with) and a typed null view is made in its place;
+    /// `ViewMade::Loosened`: the resource's own view stands for it, as the
+    /// game path does (`crate::descriptor`), so the frame's data stays.
     ///
     /// # Safety
     /// `at` is a slot of a heap of the view's type.
@@ -2520,7 +2523,7 @@ impl Player {
         s: &Slot,
         at: D3D12_CPU_DESCRIPTOR_HANDLE,
         sampler: bool,
-    ) -> Result<bool> {
+    ) -> Result<ViewMade> {
         let gone = s.res != NONE && !self.objects.contains_key(&s.res);
         let object = self.objects.get(&s.res);
         let res = object.map(|o| &o.res);
@@ -2558,6 +2561,51 @@ impl Player {
                 None => null_desc_takes(s),
             };
         if refused {
+            // The game path's rule: a view the card refuses is not the game's
+            // own view (the recorded bytes can be of another view than the
+            // resource they name); where the resource's own description makes
+            // a view the card takes, make that one — the shader samples the
+            // frame's data (as the resource is made) instead of zeros.
+            if let Some(o) = object
+                && let Some(resource) = self.frame.resources.get(o.index)
+                && let Some(fallback) = resource_view(s.kind, resource)
+            {
+                // SAFETY: a slot of the heap, and a resource this play made.
+                unsafe {
+                    match fallback {
+                        ResourceView::ShaderResource => self
+                            .device
+                            .CreateShaderResourceView(Some(&o.res), None, at),
+                        ResourceView::ConstantBuffer => {
+                            let size = (resource.desc.width.min(1 << 16)) & !255u64;
+                            if size >= 256 {
+                                let d = D3D12_CONSTANT_BUFFER_VIEW_DESC {
+                                    BufferLocation: o.va,
+                                    SizeInBytes: size as u32,
+                                };
+                                self.device.CreateConstantBufferView(Some(&d), at);
+                            }
+                        }
+                    }
+                }
+                if self.removed().is_some() {
+                    bail!(
+                        "the card was lost making the resource's own view of descriptor heap {heap} slot {slot} in place of a refused one{}",
+                        self.lost()
+                    );
+                }
+                tracing::debug!(
+                    heap,
+                    slot,
+                    kind = s.kind,
+                    format,
+                    dimension,
+                    res = s.res,
+                    resource = ?(resource.name.as_str(), resource.desc.format, resource.desc.dimension),
+                    "a recorded view the card would refuse: the resource's own view is made"
+                );
+                return Ok(ViewMade::Loosened);
+            }
             if let Some(o) = object {
                 let resource = self.frame.resources.get(o.index);
                 tracing::debug!(
@@ -2583,7 +2631,7 @@ impl Player {
                     self.lost()
                 );
             }
-            return Ok(false);
+            return Ok(ViewMade::Null);
         }
         // The descriptions lie in the slot unaligned.
         // SAFETY: the slot's description is of its kind; the resources live.
@@ -2683,7 +2731,7 @@ impl Player {
                 self.lost()
             );
         }
-        Ok(true)
+        Ok(ViewMade::Recorded)
     }
 
     /// The raw twin `twin` (slot `at`) of buffer view `main` moved to where
@@ -2788,6 +2836,9 @@ impl Player {
         // Recorded views the card refuses (a format or dimension the resource
         // was not made with): their slots are made null views instead (iew).
         let mut refused = 0u64;
+        // The recorded views the card refuses that the resource's own view can
+        // stand for: the frame's data stays (the game path's rule).
+        let mut loosened = 0u64;
         for h in &self.frame.descriptor_heaps {
             // What the versions of this heap cost on the card (a whole heap
             // again each): said once, for the memory the frame's loading
@@ -2850,7 +2901,11 @@ impl Player {
                         copy_views(&self.device, h.count - 1, step, at(1), start, kind);
                     }
                     for (first, n, s) in &h.runs {
-                        refused += u64::from(!self.view(h.id, *first, s, at(*first), sampler)?);
+                        match self.view(h.id, *first, s, at(*first), sampler)? {
+                ViewMade::Recorded => {}
+                ViewMade::Loosened => loosened += 1,
+                ViewMade::Null => refused += 1,
+            }
                         for i in 1..*n {
                             self.device
                                 .CopyDescriptorsSimple(1, at(first + i), at(*first), kind);
@@ -2902,7 +2957,11 @@ impl Player {
                     );
                 }
                 for (first, n, s) in &h.runs {
-                    refused += u64::from(!self.view(h.id, *first, s, at(*first), sampler)?);
+                    match self.view(h.id, *first, s, at(*first), sampler)? {
+                ViewMade::Recorded => {}
+                ViewMade::Loosened => loosened += 1,
+                ViewMade::Null => refused += 1,
+            }
                     for i in 1..*n {
                         self.device
                             .CopyDescriptorsSimple(1, at(first + i), at(*first), kind);
@@ -2948,7 +3007,11 @@ impl Player {
                     tracing::debug!(heap = h.id, version = all.len(), changes = mine.len(), "a descriptor heap version");
                     for (_, i, s) in &mine {
                         if *i < h.count {
-                            refused += u64::from(!self.view(h.id, *i, s, at(*i), sampler)?);
+                            match self.view(h.id, *i, s, at(*i), sampler)? {
+                                ViewMade::Recorded => {}
+                                ViewMade::Loosened => loosened += 1,
+                                ViewMade::Null => refused += 1,
+                            }
                             current.insert(*i, *s);
                         }
                     }
@@ -3231,12 +3294,69 @@ impl Player {
                 self._target_heaps.push(heap);
             }
         }
-        if refused > 0 {
+        if loosened > 0 {
             self.note(format!(
-                "{refused} recorded views were a format or dimension their resource was not made with: their slots are null views, so what the capture held there is missing"
+                "{loosened} recorded views named a format or dimension their resource was not made with: the resource's own view is made instead, so the frame's data stays (the game path's rule)"
             ));
         }
+        if refused > 0 {
+            self.note(format!(
+                "{refused} recorded views named a format or dimension no view of their resource can be made with: their slots are typed null views (a resource that is not there, or a texture made typeless)"
+            ));
+        }
+        for (n, what) in self.refused_summary(8) {
+            tracing::info!("replay: {n} recorded views the card refuses, {what}");
+        }
         Ok(())
+    }
+
+    /// The recorded views a replay cannot make as recorded, by what they name,
+    /// for the log: `(count, "<kind> <view format>/<dimension> of resource
+    /// <format>/<dimension> (<loosened|null>)")`, the most first.
+    fn refused_summary(&self, top: usize) -> Vec<(u64, String)> {
+        let mut counts: HashMap<String, u64> = HashMap::new();
+        let mut seen = |s: &Slot| {
+            let Some(object) = self.objects.get(&s.res) else {
+                return;
+            };
+            let Some(resource) = self.frame.resources.get(object.index) else {
+                return;
+            };
+            if s.kind == slot::SAMPLER || s.described == 0 {
+                return;
+            }
+            if view_takes(s, resource, object.va) {
+                return;
+            }
+            let at = |i: usize| i32::from_ne_bytes(s.desc[i..i + 4].try_into().unwrap_or_default());
+            let made = match resource_view(s.kind, resource) {
+                Some(_) => "loosened",
+                None => "null",
+            };
+            let key = format!(
+                "kind {} format {}/{} of resource {}/{} ({made})",
+                s.kind,
+                at(0),
+                at(4),
+                resource.desc.format,
+                resource.desc.dimension
+            );
+            *counts.entry(key).or_default() += 1;
+        };
+        for h in &self.frame.descriptor_heaps {
+            for (_, _, s) in &h.runs {
+                seen(s);
+            }
+        }
+        for submit in &self.frame.submits {
+            for (_, _, s) in &submit.views {
+                seen(s);
+            }
+        }
+        let mut all: Vec<(u64, String)> = counts.into_iter().map(|(k, n)| (n, k)).collect();
+        all.sort_by(|a, b| b.0.cmp(&a.0));
+        all.truncate(top);
+        all
     }
 
     /// The CPU handle of a slot of a heap this play made.
@@ -6324,6 +6444,42 @@ fn heap_writes(
     (initial, patches)
 }
 
+/// What making a slot's view did: the recorded view; the resource's own view
+/// where the recorded one is not one the card takes (the frame's data is kept,
+/// read as the resource is made); or a typed null view, where nothing of the
+/// resource can be bound there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ViewMade {
+    Recorded,
+    Loosened,
+    Null,
+}
+
+/// The resource's own view that can stand for a recorded one the card refuses:
+/// a shader-resource view of a texture made with a typed, non-depth format, or
+/// a constant-buffer view of a buffer (the card derives the format and
+/// dimension from the resource itself then, which is always a view it takes).
+/// A buffer's shader-resource view, an unordered-access one, and a texture
+/// made typeless have no such fallback (their description is not derivable).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ResourceView {
+    ShaderResource,
+    ConstantBuffer,
+}
+
+fn resource_view(kind: u8, resource: &wire::Resource) -> Option<ResourceView> {
+    let desc = &resource.desc;
+    match kind {
+        slot::SRV => {
+            let texture = desc.dimension != 1;
+            let typed = !is_typeless(desc.format);
+            let colour = !is_depth_format(desc.format);
+            (texture && typed && colour).then_some(ResourceView::ShaderResource)
+        }
+        slot::CBV if desc.dimension == 1 => Some(ResourceView::ConstantBuffer),
+        _ => None,
+    }
+}
 /// Whether a root view of the buffer `key` (resource and offset) is an
 /// unordered-access one: its memory has to be in the card's, which shaders
 /// may write (upload memory they may not). Otherwise the PC's memory does,
@@ -6931,6 +7087,27 @@ mod tests {
             "the same value again is no write"
         );
         assert_eq!(initial2.len(), 2);
+    }
+
+    #[test]
+    fn a_refused_view_keeps_its_data_where_the_resource_makes_one() {
+        // A texture of a typed colour format: its own view stands for a
+        // refused one, so the frame's data stays.
+        assert_eq!(
+            resource_view(slot::SRV, &resource(3, 42, 1, 1, 1, 0)),
+            Some(ResourceView::ShaderResource)
+        );
+        // Typeless or depth: no description of the resource's own to make.
+        assert_eq!(resource_view(slot::SRV, &resource(3, 39, 1, 1, 1, 0)), None);
+        assert_eq!(resource_view(slot::SRV, &resource(3, 40, 1, 1, 1, 0)), None);
+        // A buffer's shader view, an unordered-access view: no fallback.
+        assert_eq!(resource_view(slot::SRV, &resource(1, 0, 1, 1, 1, 0)), None);
+        assert_eq!(resource_view(slot::UAV, &resource(3, 42, 1, 1, 1, 0)), None);
+        // A constant buffer view of a buffer starts at the resource.
+        assert_eq!(
+            resource_view(slot::CBV, &resource(1, 0, 1, 1, 1, 0)),
+            Some(ResourceView::ConstantBuffer)
+        );
     }
 
     #[test]
