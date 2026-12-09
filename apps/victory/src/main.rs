@@ -435,6 +435,10 @@ enum Command {
         /// Folder for the zip (default: `%LOCALAPPDATA%\revictory\logs`).
         #[arg(long)]
         out: Option<PathBuf>,
+        /// Your name or handle, so the maintainer can reply (asked once and
+        /// kept in `reporter.txt` when this is left out).
+        #[arg(long)]
+        reporter: Option<String>,
     },
     /// Import a save made by the PS5 version of the title as a save slot (experimental).
     ///
@@ -667,7 +671,7 @@ fn main() -> Result<()> {
         } => rpf_scan::run(&archive, &out, &find, all, labels),
         Command::ImportPs5Save { file, slot, replace } => import_ps5_save(&file, slot, replace),
         Command::Config => show_config(),
-        Command::ZipLogs { out } => ziplogs::run(out),
+        Command::ZipLogs { out, reporter } => ziplogs::run(out, reporter),
         Command::Verify { dir, verbose } => verify::run(dir, verbose),
     }
 }

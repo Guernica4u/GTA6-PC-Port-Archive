@@ -19,8 +19,8 @@
 //! and #3613 (bundle every current log and the five newest run logs, cut at
 //! both ends, and deflate the entries).
 
-use std::fs::{self, File};
-use std::io::{Read as _, Seek as _, SeekFrom};
+use std::fs::{self, File, OpenOptions};
+use std::io::{IsTerminal as _, Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -173,6 +173,117 @@ fn sanitize(text: &str, user: Option<&str>, computer: Option<&str>) -> String {
     out
 }
 
+/// Text from a file's bytes: UTF-8 as it is, UTF-16 (a Windows log a title's
+/// tool wrote) decoded from its BOM or from its every-other-byte NULs, and
+/// anything undecodable lossily (a log is better with replacement characters
+/// than missing).
+fn decode_text(bytes: Vec<u8>) -> String {
+    if bytes.starts_with(&[0xFF, 0xFE]) {
+        let units: Vec<u16> = bytes[2..]
+            .chunks_exact(2)
+            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .collect();
+        return String::from_utf16_lossy(&units);
+    }
+    if bytes.starts_with(&[0xFE, 0xFF]) {
+        let units: Vec<u16> = bytes[2..]
+            .chunks_exact(2)
+            .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
+            .collect();
+        return String::from_utf16_lossy(&units);
+    }
+    // No BOM: UTF-16LE leaves a NUL in almost every other byte of ASCII text.
+    if bytes.len() >= 4 {
+        let pairs = bytes.len() / 2;
+        let nulls = bytes.iter().skip(1).step_by(2).filter(|b| **b == 0).count();
+        if pairs > 0 && nulls * 4 > pairs * 3 {
+            let units: Vec<u16> = bytes
+                .chunks_exact(2)
+                .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+                .collect();
+            return String::from_utf16_lossy(&units);
+        }
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+/// Replaces the whole Windows profile folder (`USERPROFILE`) with `<user>`,
+/// whatever drive, separator or `\\?\` prefix the log shows, before the
+/// user-name pass. A profile folder that is not the user name (a domain or
+/// Microsoft account, a relocated profile) would otherwise leak.
+fn sanitize_profile(text: &str, profile: Option<&str>) -> String {
+    let Some(profile) = profile.map(str::trim).filter(|p| p.len() >= 3) else {
+        return text.to_owned();
+    };
+    let mut out = text.to_owned();
+    for prefix in ["", "\\\\?\\"] {
+        for body in [profile.to_owned(), profile.replace('/', "\\"), profile.replace('\\', "/")] {
+            out = replace_ci(&out, &format!("{prefix}{body}"), "<user>");
+            out = replace_ci(&out, &format!("{prefix}{body}\\"), "<user>");
+            out = replace_ci(&out, &format!("{prefix}{body}/"), "<user>");
+        }
+    }
+    out
+}
+
+/// `path` opened for reading only when it is a regular file, never a symlink
+/// or reparse point: a log folder is user-writable, and following a link
+/// there would bundle a file the user did not mean to share.
+fn open_regular(path: &Path) -> Option<File> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return None;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return None;
+        }
+        use std::os::windows::fs::OpenOptionsExt as _;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+            .ok()
+    }
+    #[cfg(not(windows))]
+    {
+        File::open(path).ok()
+    }
+}
+
+/// Whether `path` is a regular file (never a symlink/reparse point).
+fn is_regular_file(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .map(|meta| meta.is_file() && !meta.file_type().is_symlink())
+        .unwrap_or(false)
+}
+
+/// The bundle's file, created exclusively: `victory-logs-<stamp>.zip`, then
+/// `-2`, `-3`, ... when an earlier export already has that name. Two exports
+/// in the same second must not overwrite one another.
+fn create_export(out_dir: &Path, stamp: u64) -> std::io::Result<(PathBuf, File)> {
+    let mut suffix = 1u32;
+    loop {
+        let name = if suffix == 1 {
+            format!("victory-logs-{stamp}.zip")
+        } else {
+            format!("victory-logs-{stamp}-{suffix}.zip")
+        };
+        let path = out_dir.join(name);
+        match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(file) => return Ok((path, file)),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists && suffix < 128 => {
+                suffix += 1;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 /// `text` in full, or its last [`MAX_TEXT`] bytes with a note when the file is
 /// bigger (a log's end is what says what happened).
 fn capped(text: String) -> String {
@@ -188,18 +299,18 @@ fn capped(text: String) -> String {
 
 /// The text of `path`, or `None` if it is not a file or cannot be read.
 fn read_text(path: &Path) -> Option<String> {
-    let mut file = File::open(path).ok()?;
+    let mut file = open_regular(path)?;
     let len = file.metadata().ok()?.len();
     if len > MAX_TEXT {
         file.seek(SeekFrom::Start(len - MAX_TEXT)).ok()?;
         let mut tail = Vec::with_capacity(MAX_TEXT as usize);
         file.read_to_end(&mut tail).ok()?;
-        let text = String::from_utf8_lossy(&tail).into_owned();
+        let text = decode_text(tail);
         return Some(format!("[... first {} bytes left out]\n{text}", len - MAX_TEXT));
     }
-    let mut text = String::new();
-    file.read_to_string(&mut text).ok()?;
-    Some(capped(text))
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).ok()?;
+    Some(capped(decode_text(bytes)))
 }
 
 /// The folder the user's settings and logs are kept in
@@ -250,12 +361,12 @@ fn head_and_tail(text: String, max: usize, head: usize, tail: usize) -> String {
 fn read_log(path: &Path) -> Option<String> {
     // (Far bigger than the cut: its whole start would only be thrown away.)
     const READ_AT_MOST: u64 = 256 << 20;
-    if File::open(path).ok()?.metadata().ok()?.len() > READ_AT_MOST {
+    if open_regular(path)?.metadata().ok()?.len() > READ_AT_MOST {
         return read_text(path);
     }
-    let mut text = String::new();
-    File::open(path).ok()?.read_to_string(&mut text).ok()?;
-    Some(head_and_tail(text, LOG_MAX, LOG_HEAD, LOG_TAIL))
+    let mut bytes = Vec::new();
+    open_regular(path)?.read_to_end(&mut bytes).ok()?;
+    Some(head_and_tail(decode_text(bytes), LOG_MAX, LOG_HEAD, LOG_TAIL))
 }
 
 /// A log found in `logs\`: its name in the zip, its path and when it was
@@ -291,7 +402,7 @@ fn found_logs(home: &Path) -> Vec<FoundLog> {
             let path = entry.path();
             let name = entry.file_name().to_string_lossy().into_owned();
             let wanted = name == "launcher-output.txt" || (name.starts_with("play-") && name.ends_with(".log"));
-            if !wanted || !path.is_file() {
+            if !wanted || !is_regular_file(&path) {
                 continue;
             }
             let modified = entry.metadata().and_then(|m| m.modified()).unwrap_or(UNIX_EPOCH);
@@ -312,7 +423,7 @@ fn settings_file(home: &Path, config: Option<&Path>, name: &str) -> Option<PathB
     [Some(home.join(name)), config.and_then(Path::parent).map(|dir| dir.join(name))]
         .into_iter()
         .flatten()
-        .find(|path| path.is_file())
+        .find(|path| is_regular_file(path))
 }
 
 /// The title data folders (`data/<title id>/temp`) with a crash log in them,
@@ -322,7 +433,7 @@ fn crash_dirs(data: &Path) -> Vec<PathBuf> {
         .map(|read| {
             read.flatten()
                 .map(|entry| entry.path().join("temp"))
-                .filter(|temp| temp.join("crashes.log").is_file())
+                .filter(|temp| is_regular_file(&temp.join("crashes.log")))
                 .collect()
         })
         .unwrap_or_default();
@@ -345,12 +456,138 @@ fn dump_names(temp: &Path) -> Vec<String> {
     names
 }
 
+/// What the support section of the summary adds to the machine's own facts:
+/// the six things a maintainer wants before reading 20 MB of log, plus the
+/// reporter's name so a reply is possible.
+#[derive(Default)]
+struct Facts {
+    gpu: Option<String>,
+    console: Option<String>,
+    playtime_min: Option<u64>,
+    last_fps: Option<String>,
+    memory: Option<String>,
+    last_error: Option<String>,
+    reporter: Option<String>,
+}
+
+/// A `key = value` line of a settings file (`launcher.txt` writes one per
+/// line), trimmed; the last line wins.
+fn settings_value(text: &str, key: &str) -> Option<String> {
+    let mut value = None;
+    for line in text.lines() {
+        let Some((name, found)) = line.split_once('=') else {
+            continue;
+        };
+        if name.trim() == key {
+            value = Some(found.trim().to_owned());
+        }
+    }
+    value.filter(|v| !v.is_empty())
+}
+
+/// The last `"<fps> fps | <ms>ms"` the presenter logged (a line every 5 s),
+/// as `"30.0 fps (33.3 ms)"`.
+fn last_fps(text: &str) -> Option<String> {
+    let mut found = None;
+    for line in text.lines() {
+        let Some(at) = line.find(" fps | ") else {
+            continue;
+        };
+        let fps = line[..at].trim();
+        let rest = &line[at + " fps | ".len()..];
+        let Some(ms_at) = rest.find("ms") else {
+            continue;
+        };
+        let ms = rest[..ms_at].trim();
+        if fps.parse::<f64>().is_ok() && ms.parse::<f64>().is_ok() {
+            found = Some(format!("{fps} fps ({ms} ms)"));
+        }
+    }
+    found
+}
+
+/// The last texture/VRAM line the renderer logged (`"<used>/<budget> MB (…)`"),
+/// which is the closest the logs get to the title's final memory.
+fn last_memory(text: &str) -> Option<String> {
+    let mut found = None;
+    for line in text.lines() {
+        let Some(at) = line.find(" MB (") else {
+            continue;
+        };
+        if !line[at..].contains("target") {
+            continue;
+        }
+        let start = line[..at]
+            .rfind(|c: char| !(c.is_ascii_digit() || c == '/'))
+            .map_or(0, |at| at + 1);
+        found = Some(format!("VRAM {} MB", line[start..at].trim()));
+    }
+    found
+}
+
+/// The last line that reads like an error, else the last non-empty one.
+fn last_error(text: &str) -> Option<String> {
+    let mut fallback = None;
+    let mut error = None;
+    for line in text.lines().rev() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if fallback.is_none() {
+            fallback = Some(line.to_owned());
+        }
+        if line.contains("ERROR") || line.contains("error") || line.contains("FATAL") {
+            error = Some(line.to_owned());
+            break;
+        }
+    }
+    error.or(fallback).map(|line| line.chars().take(200).collect())
+}
+
+/// `path`'s reporter name: the CLI's `--reporter`, `VICTORY_REPORTER`, then
+/// `reporter.txt` beside the settings (written when asked once).
+fn reporter(home: &Path, argument: Option<String>) -> Option<String> {
+    if let Some(name) = argument.map(|n| n.trim().to_owned()).filter(|n| !n.is_empty()) {
+        return Some(name);
+    }
+    if let Ok(name) = std::env::var("VICTORY_REPORTER") {
+        let name = name.trim().to_owned();
+        if !name.is_empty() {
+            return Some(name);
+        }
+    }
+    let path = home.join("reporter.txt");
+    if let Some(name) = read_text(&path) {
+        let name = name.lines().next().unwrap_or("").trim().to_owned();
+        if !name.is_empty() {
+            return Some(name);
+        }
+    }
+    // Asked once, only when someone is there to answer (never in a GUI or a
+    // redirected run), and kept beside the settings for the next report.
+    if std::io::stdin().is_terminal() && std::env::var_os("VICTORY_ZIPLOGS_NO_PROMPT").is_none() {
+        print!("Your name or handle, so the maintainer can reply (saved for next time): ");
+        let _ = std::io::stdout().flush();
+        let mut answer = String::new();
+        if std::io::stdin().read_line(&mut answer).is_ok() {
+            let name = answer.trim().to_owned();
+            if !name.is_empty() {
+                let _ = fs::write(&path, format!("{name}\n"));
+                return Some(name);
+            }
+        }
+    }
+    None
+}
+
 /// The short system summary at the top of the bundle; `env` is the process's
 /// environment so that the function stays testable.
 fn system_summary(
     env: impl Fn(&str) -> Option<String>,
     entries: &[String],
     dumps: &[String],
+    facts: &Facts,
 ) -> String {
     let mut out = String::new();
     out.push_str(&format!("victory        : {}\n", env!("CARGO_PKG_VERSION")));
@@ -372,6 +609,28 @@ fn system_summary(
     if let Ok(unix) = SystemTime::now().duration_since(UNIX_EPOCH) {
         out.push_str(&format!("zipped (unix)  : {}\n", unix.as_secs()));
     }
+    if let Some(gpu) = &facts.gpu {
+        out.push_str(&format!("gpu            : {gpu}\n"));
+    }
+    if let Some(console) = &facts.console {
+        out.push_str(&format!("console        : {console}\n"));
+    }
+    if let Some(minutes) = facts.playtime_min {
+        out.push_str(&format!("played         : {minutes} min\n"));
+    }
+    if let Some(fps) = &facts.last_fps {
+        out.push_str(&format!("last fps       : {fps}\n"));
+    }
+    out.push_str(&format!(
+        "memory (title) : {}\n",
+        facts.memory.as_deref().unwrap_or("not recorded (start a run with the F3 overlay on)")
+    ));
+    if let Some(error) = &facts.last_error {
+        out.push_str(&format!("last error     : {error}\n"));
+    }
+    if let Some(reporter) = &facts.reporter {
+        out.push_str(&format!("reporter       : {reporter}\n"));
+    }
     out.push_str("\nin this zip:\n");
     for name in entries {
         out.push_str(&format!("  {name}\n"));
@@ -385,26 +644,47 @@ fn system_summary(
     out
 }
 
-/// `victory zip-logs [--out <folder>]`.
-pub fn run(out: Option<PathBuf>) -> Result<()> {
+/// `victory zip-logs [--out <folder>] [--reporter <name>]`.
+pub fn run(out: Option<PathBuf>, reporter_argument: Option<String>) -> Result<()> {
     let home = home()?;
     let user = std::env::var("USERNAME").ok();
     let computer = std::env::var("COMPUTERNAME").ok();
+    let profile = std::env::var("USERPROFILE").ok().or_else(|| {
+        Some(format!(
+            "{}{}",
+            std::env::var("HOMEDRIVE").ok()?,
+            std::env::var("HOMEPATH").ok()?
+        ))
+    });
     let config = victory_core::Config::load().ok();
     let data = config
         .as_ref()
         .map_or_else(|| home.join("data"), |c| c.data_dir.clone());
-    let clean = |text: &str| sanitize(text, user.as_deref(), computer.as_deref());
+    let clean = |text: &str| {
+        let text = sanitize_profile(text, profile.as_deref());
+        sanitize(&text, user.as_deref(), computer.as_deref())
+    };
+    // The first log read is the current run's; its end is where the last
+    // frame time and the last error are.
+    let mut reference = String::new();
+    let mut settings = String::new();
+    let mut crash_text = String::new();
 
     let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
     let (logs, left_out) = pick_logs(found_logs(&home), OTHER_LOGS);
     for log in logs {
         if let Some(text) = read_log(&log.path) {
+            if reference.is_empty() {
+                reference = text.clone();
+            }
             entries.push((log.zip_name, clean(&text).into_bytes()));
         }
     }
     for name in ["overlay.txt", "launcher.txt"] {
         if let Some(text) = read_text(&home.join(name)) {
+            if name == "launcher.txt" {
+                settings = text.clone();
+            }
             entries.push((name.to_owned(), clean(&text).into_bytes()));
         }
     }
@@ -432,15 +712,68 @@ pub fn run(out: Option<PathBuf>) -> Result<()> {
             .map(|id| id.to_string_lossy().into_owned())
             .unwrap_or_else(|| "title".to_owned());
         if let Some(text) = read_text(&temp.join("crashes.log")) {
+            if crash_text.is_empty() {
+                crash_text = text.clone();
+            }
             entries.push((format!("data/{title}/crashes.log"), clean(&text).into_bytes()));
+        }
+        // Q0-2's freeze reports live beside the crash log.
+        if let Ok(read) = fs::read_dir(&temp) {
+            let mut reports: Vec<PathBuf> = read
+                .flatten()
+                .map(|entry| entry.path())
+                .filter(|path| {
+                    path.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.starts_with("freeze-") && n.ends_with(".txt"))
+                })
+                .collect();
+            reports.sort();
+            for report in reports {
+                if let Some(text) = read_text(&report) {
+                    let name = report.file_name().unwrap_or_default().to_string_lossy();
+                    entries.push((format!("data/{title}/{name}"), clean(&text).into_bytes()));
+                }
+            }
         }
         dumps.extend(dump_names(&temp));
     }
 
     let mut names = vec!["system.txt".to_owned()];
     names.extend(entries.iter().map(|(name, _)| name.clone()));
+    let facts = Facts {
+        gpu: victory_shader::emit::host::probe_preferred_adapter()
+            .map(|adapter| format!("{} ({} MB)", adapter.name, adapter.vram_mb))
+            .or_else(|| settings_value(&settings, "adapter")),
+        console: settings_value(&settings, "series_s")
+            .map(|value| match value.as_str() {
+                "true" | "1" => "Xbox Series S".to_owned(),
+                _ => "Xbox Series X".to_owned(),
+            })
+            .or_else(|| {
+                for line in reference.lines() {
+                    if let Some(at) = line.find("console") {
+                        let rest = line[at..].trim();
+                        if rest.contains("Series S") {
+                            return Some("Xbox Series S".to_owned());
+                        }
+                        if rest.contains("Series X") {
+                            return Some("Xbox Series X".to_owned());
+                        }
+                    }
+                }
+                None
+            }),
+        playtime_min: read_text(&home.join("playtime.txt"))
+            .and_then(|text| text.trim().parse::<u64>().ok())
+            .map(|seconds| seconds / 60),
+        last_fps: last_fps(&reference),
+        memory: last_memory(&reference),
+        last_error: last_error(&crash_text).or_else(|| last_error(&reference)),
+        reporter: reporter(&home, reporter_argument),
+    };
     let env = |name: &str| std::env::var(name).ok();
-    let summary = system_summary(env, &names, &dumps);
+    let summary = system_summary(env, &names, &dumps, &facts);
     entries.insert(0, ("system.txt".to_owned(), clean(&summary).into_bytes()));
 
     let out_dir = out.unwrap_or_else(|| home.join("logs"));
@@ -449,8 +782,10 @@ pub fn run(out: Option<PathBuf>) -> Result<()> {
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
-    let path = out_dir.join(format!("victory-logs-{stamp}.zip"));
-    fs::write(&path, zip_bytes(&entries)).with_context(|| format!("writing {}", path.display()))?;
+    let (path, mut file) =
+        create_export(&out_dir, stamp).with_context(|| format!("creating an export in {}", out_dir.display()))?;
+    let zip = zip_bytes(&entries);
+    file.write_all(&zip).with_context(|| format!("writing {}", path.display()))?;
     for (name, _) in &entries {
         println!("in the zip: {name}");
     }
@@ -601,12 +936,37 @@ mod tests {
             "PROCESSOR_IDENTIFIER" => Some("AMD64 Family 26 Model 0 Stepping 0, AuthenticAMD".to_owned()),
             _ => None,
         };
-        let summary = system_summary(env, &["system.txt".to_owned(), "logs/play-1.log".to_owned()], &["victory-1-2-crash.dmp".to_owned()]);
+        let facts = Facts {
+            gpu: Some("AMD Radeon RX 9070 XT (16304 MB)".to_owned()),
+            console: Some("Xbox Series X".to_owned()),
+            playtime_min: Some(42),
+            last_fps: Some("30.0 fps (33.3 ms)".to_owned()),
+            memory: Some("VRAM 8123/12288 MB".to_owned()),
+            last_error: Some("ERROR world load failed".to_owned()),
+            reporter: Some("tester".to_owned()),
+        };
+        let summary = system_summary(
+            env,
+            &["system.txt".to_owned(), "logs/play-1.log".to_owned()],
+            &["victory-1-2-crash.dmp".to_owned()],
+            &facts,
+        );
         assert!(summary.contains(&format!("victory        : {}", env!("CARGO_PKG_VERSION"))));
         assert!(summary.contains("processors     : 24"));
         assert!(summary.contains("  logs/play-1.log"));
         assert!(summary.contains("not in this zip"));
         assert!(summary.contains("victory-1-2-crash.dmp"));
+        for line in [
+            "gpu            : AMD Radeon RX 9070 XT (16304 MB)",
+            "console        : Xbox Series X",
+            "played         : 42 min",
+            "last fps       : 30.0 fps (33.3 ms)",
+            "memory (title) : VRAM 8123/12288 MB",
+            "last error     : ERROR world load failed",
+            "reporter       : tester",
+        ] {
+            assert!(summary.contains(line), "{line:?}");
+        }
         assert!(!summary.to_lowercase().contains("menski"));
     }
 
@@ -616,6 +976,99 @@ mod tests {
             path: PathBuf::from(zip_name),
             modified: UNIX_EPOCH + std::time::Duration::from_secs(secs),
         }
+    }
+
+
+    /// Q0-1: the fields the summary adds come from the files the bundle
+    /// already holds, and a field that is not there says so rather than
+    /// disappearing.
+    #[test]
+    fn the_summary_fields_are_read_from_settings_and_logs() {
+        assert_eq!(settings_value("builtin\nseries_s=true\nadapter=RX 9070 XT\n", "series_s").as_deref(), Some("true"));
+        assert_eq!(settings_value("adapter = RX 9070 XT\n", "adapter").as_deref(), Some("RX 9070 XT"));
+        assert_eq!(settings_value("other=1\n", "adapter"), None);
+        assert_eq!(
+            last_fps("noise\n30.0 fps | 33.3ms (prep 2.0ms, gpu 9.0ms) | focused=true\n45.5 fps | 22.0ms (prep 1.0ms)\n"),
+            Some("45.5 fps (22.0 ms)".to_owned())
+        );
+        assert_eq!(last_fps("no fps here"), None);
+        assert_eq!(
+            last_memory("8123/12288 MB (66%, target 70%) | shared=10 | tex=8000\n")
+                .as_deref(),
+            Some("VRAM 8123/12288 MB")
+        );
+        assert_eq!(last_memory("no memory line"), None);
+        assert_eq!(last_error("all good\nsomething\nERROR bad thing happened\n").as_deref(), Some("ERROR bad thing happened"));
+        assert_eq!(last_error("only a line\n").as_deref(), Some("only a line"));
+        assert_eq!(last_error("\n\n"), None);
+        let facts = Facts::default();
+        let summary = system_summary(|_| None, &[], &[], &facts);
+        assert!(summary.contains("memory (title) : not recorded"));
+    }
+
+    /// Q0-5: the whole profile folder is redacted, not just the user name.
+    #[test]
+    fn the_profile_folder_is_redacted_in_either_case_and_separator() {
+        let profile = r"C:\Users\Domain User";
+        for text in [
+            r"open C:\Users\Domain User\AppData\Roaming\x",
+            "open c:/users/domain user/appdata/roaming/x",
+            r"open \\?\C:\Users\Domain User\x",
+        ] {
+            let out = sanitize_profile(text, Some(profile));
+            assert!(!out.to_lowercase().contains("domain user"), "{text} -> {out}");
+            assert!(out.contains("<user>"), "{text} -> {out}");
+        }
+        assert_eq!(sanitize_profile("nothing", None), "nothing");
+        // A profile folder that is not the user name is the point.
+        assert_eq!(
+            sanitize_profile(r"in D:\profiles\abc\x", Some(r"D:\profiles\abc")),
+            "in <user>\\x"
+        );
+    }
+
+    /// Q0-5: a UTF-16 log (with or without BOM, LE or BE) is decoded before
+    /// redaction so the names in it can be stripped.
+    #[test]
+    fn utf16_logs_are_decoded() {
+        let le: Vec<u8> = "hello menski".encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
+        assert_eq!(decode_text(le.clone()), "hello menski");
+        let mut with_bom = vec![0xFF, 0xFE];
+        with_bom.extend(le);
+        assert_eq!(decode_text(with_bom), "hello menski");
+        let be: Vec<u8> = "hello menski".encode_utf16().flat_map(|u| u.to_be_bytes()).collect();
+        let mut be_bom = vec![0xFE, 0xFF];
+        be_bom.extend(be);
+        assert_eq!(decode_text(be_bom), "hello menski");
+        assert_eq!(decode_text(b"plain ascii".to_vec()), "plain ascii");
+    }
+
+    /// Q0-5: two exports in the same second never overwrite each other.
+    #[test]
+    fn an_earlier_export_is_never_overwritten() {
+        let folder = tempfile::tempdir().unwrap();
+        let (first, _) = create_export(folder.path(), 1234).unwrap();
+        let (second, _) = create_export(folder.path(), 1234).unwrap();
+        assert_ne!(first, second);
+        assert!(first.exists() && second.exists());
+        assert!(first.ends_with("victory-logs-1234.zip"));
+        assert!(second.ends_with("victory-logs-1234-2.zip"));
+    }
+
+    /// Q0-5: a symlinked log is not followed into the bundle.
+    #[cfg(windows)]
+    #[test]
+    fn a_symlinked_log_is_not_bundled() {
+        let folder = tempfile::tempdir().unwrap();
+        let real = folder.path().join("real.txt");
+        fs::write(&real, "secret").unwrap();
+        let link = folder.path().join("link.txt");
+        if std::os::windows::fs::symlink_file(&real, &link).is_err() {
+            eprintln!("skipping: this account cannot create symlinks");
+            return;
+        }
+        assert!(!is_regular_file(&link));
+        assert!(open_regular(&link).is_none());
     }
 
     /// Every current log, then the newest dated runs, newest first; the rest
