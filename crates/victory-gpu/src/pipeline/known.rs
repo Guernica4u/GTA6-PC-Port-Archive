@@ -34,7 +34,7 @@ use super::host::{GraphicsState, HostPipeline};
 mod writer;
 
 const SHADERS: &str = "known-shaders.bin";
-const PIPELINES: &str = "known-pipelines.bin";
+pub(super) const PIPELINES: &str = "known-pipelines.bin";
 /// Compiler crashes and hangs recorded by `victory warm` and the runtime guard.
 pub const WARM_BAD_FILE: &str = "warm-bad.txt";
 /// Stages by their number in the files.
@@ -69,9 +69,22 @@ fn book() -> Option<&'static Recorder> {
         std::fs::create_dir_all(&dir).ok()?;
         let mut keys = HashSet::new();
         let mut shaders = HashSet::new();
+        // The warm manifest holds the keys of the rows it names, so those are
+        // not derived again ([`super::manifest`]); rows appended since it was
+        // written are (see [`entries`]).
+        let seed = super::manifest::seed(&dir);
+        let mut seeded = 0usize;
         let ends = [
             walk_shaders(&dir, |_, hash, _, _| { let _ = shaders.insert(hash); }),
             walk_pipelines(&dir, |_, bytes| {
+                if let Some((title_key, _warm_key)) =
+                    bytes.first_chunk::<16>().and_then(|stored| seed.as_ref()?.get(stored))
+                {
+                    keys.insert(title_key);
+                    keys.extend(bytes.first_chunk::<16>().copied());
+                    seeded += 1;
+                    return;
+                }
                 let info = entry_info(bytes, |_, _| None);
                 if let Some(id) = hex_to_16(&info.title_key) {
                     keys.insert(id);
@@ -79,6 +92,7 @@ fn book() -> Option<&'static Recorder> {
                 keys.extend(bytes.first_chunk::<16>().copied());
             }),
         ];
+        super::manifest::note_seeded(seeded);
         for (file, end) in [SHADERS, PIPELINES].iter().zip(ends) {
             let path = dir.join(file);
             if std::fs::metadata(&path).is_ok_and(|m| m.len() > end)
@@ -261,7 +275,8 @@ pub struct KnownEntry {
     pub group: [u8; 32],
 }
 
-fn hex_to_16(key: &str) -> Option<[u8; 16]> {
+/// The 16 bytes of a 32-hex-digit key (the layout of the files' keys).
+pub(super) fn hex_to_16(key: &str) -> Option<[u8; 16]> {
     if key.len() != 32 {
         return None;
     }
@@ -421,16 +436,37 @@ fn entry_info(
 
 /// Returns one [`KnownEntry`] per physical row in `known-pipelines.bin`,
 /// preserving exact 1:1 row indexing with [`WarmWorker`].
+///
+/// The rows the warm manifest holds are not derived again ([`super::manifest`]):
+/// their keys come straight from it, a lookup per row instead of a BLAKE3.
+/// Such a row's `group` is not in the manifest and is left zero.
 pub fn entries(dir: &Path) -> Vec<KnownEntry> {
     let has_rep = crate::shader_replace::has_any();
+    let seed = super::manifest::seed(dir);
+    let mut seeded = 0usize;
     let mut all = Vec::new();
     walk_pipelines(dir, |_, e| {
+        let stored_key = e
+            .first_chunk::<16>()
+            .map_or_else(String::new, super::manifest::hex16_string);
+        let stored: Option<[u8; 16]> = e.first_chunk::<16>().copied();
+        if let Some((title_key, warm_key)) = stored.and_then(|stored| seed.as_ref()?.get(&stored)) {
+            seeded += 1;
+            all.push(KnownEntry {
+                warm_key: super::manifest::hex16_string(&warm_key),
+                title_key: super::manifest::hex16_string(&title_key),
+                stored_key,
+                group: [0; 32],
+            });
+            return;
+        }
         if !has_rep {
             all.push(entry_info(e, |_, _| None));
         } else {
             all.push(entry_info(e, |h, s| crate::shader_replace::key_digest(h, s).copied()));
         }
     });
+    super::manifest::note_seeded(seeded);
     all
 }
 
@@ -573,9 +609,27 @@ pub fn seed_static_samplers() {
     }
 }
 
-/// Flushes the pipeline library if enabled via [`use_library`].
+/// Flushes the pipeline library if enabled via [`use_library`], and the warm
+/// manifest of the pipelines this process made.
 pub fn save_library() {
     super::library::save(true);
+    save_manifest();
+}
+
+/// Writes the warm manifest (the pipelines this process made, merged with the
+/// one in the cache folder) so the next warm start seeds its index from it
+/// instead of deriving every pipeline of the book again
+/// ([`super::manifest`]; `VICTORY_WARM_MANIFEST=0`: not).
+pub fn save_manifest() {
+    if let Some(dir) = super::library::folder() {
+        super::manifest::save(&dir);
+    }
+}
+
+/// [`save_manifest`] into `dir` (the pipelines folder a warm processes
+/// without a library, where [`super::library::folder`] is not set).
+pub fn save_manifest_in(dir: &Path) {
+    super::manifest::save(dir);
 }
 
 /// Current process working-set size in bytes (0 if unavailable). Used by

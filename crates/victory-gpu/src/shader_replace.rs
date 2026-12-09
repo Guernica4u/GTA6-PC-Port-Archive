@@ -291,6 +291,26 @@ pub fn key_digest(hash: &str, stage: &str) -> Option<&'static [u8; 32]> {
     lookup(hash, stage).map(|f| &f.blake3)
 }
 
+/// A digest of the overrides active now: the pipelines a run makes and their
+/// library keys depend on them, so a warm manifest is of another key space
+/// once they change ([`crate::pipeline::known`]'s warm manifest).
+///
+/// Overrides are known by their file's BLAKE3 (the bytes' and the validated
+/// container's) so a file rewritten with the same contents keeps the digest.
+pub(crate) fn fingerprint() -> [u8; 32] {
+    let mut files: Vec<_> = files().iter().collect();
+    files.sort_by(|a, b| (a.0.0.as_str(), a.0.1).cmp(&(b.0.0.as_str(), b.0.1)));
+    let mut h = blake3::Hasher::new();
+    h.update(b"shader-replace");
+    h.update(&(files.len() as u32).to_le_bytes());
+    for ((hash, stage), file) in files {
+        h.update(stage.as_bytes());
+        h.update(hash.as_bytes());
+        h.update(&file.blake3);
+    }
+    *h.finalize().as_bytes()
+}
+
 /// Applies a validated DXIL override to `host` if one is loaded for
 /// `(hash, stage)` and its `PSV0` bindings fit `host`'s declared root
 /// signature. Returns the override's path when applied.

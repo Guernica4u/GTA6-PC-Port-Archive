@@ -1069,6 +1069,9 @@ fn worker_loop(dir: &Path, threads: usize, save_library: bool) -> Result<()> {
             if save_library {
                 known::save_library();
             }
+            // (The pipelines this process made are kept for the next warm's
+            // index whether or not this one saved a library.)
+            known::save_manifest_in(dir);
             std::process::exit(REFUSED_EXIT);
         }
         let rss = known::process_rss_bytes();
@@ -1084,6 +1087,7 @@ fn worker_loop(dir: &Path, threads: usize, save_library: bool) -> Result<()> {
     if save_library {
         known::save_library();
     }
+    known::save_manifest_in(dir);
     let _ = out.flush();
     std::process::exit(0)
 }
@@ -1107,6 +1111,8 @@ fn make(dir: &Path, these: &str, threads: usize) -> Result<()> {
     for n in &refused {
         let _ = writeln!(out, "refused {n}");
     }
+    // Keep what this process made for the next warm's index (`VICTORY_WARM_MANIFEST=0`: not).
+    known::save_manifest_in(dir);
     // Without what a run's end does (nothing to save, the host's threads).
     let _ = out.flush();
     // Pipelines the host refused with others still to come: made again alone by

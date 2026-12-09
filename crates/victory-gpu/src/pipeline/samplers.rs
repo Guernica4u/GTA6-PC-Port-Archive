@@ -97,6 +97,24 @@ pub(crate) fn use_folder(dir: PathBuf) {
     let _ = DIR.set(dir);
 }
 
+/// A digest of the static sampler order a host pipeline's library name depends
+/// on ([`crate::pipeline::library::name`]): whether ordering is on and what
+/// [`FILE`] primes. A warm manifest of another order is of another key space.
+pub(crate) fn fingerprint() -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    h.update(b"static-samplers");
+    h.update(&[u8::from(on())]);
+    // (A file that is not small is not this one: bound the read.)
+    if let Some(dir) = DIR.get()
+        && let Ok(metadata) = std::fs::metadata(dir.join(FILE))
+        && metadata.len() <= 1 << 20
+        && let Ok(listed) = std::fs::read(dir.join(FILE))
+    {
+        h.update(&listed);
+    }
+    *h.finalize().as_bytes()
+}
+
 /// Primes every static sampler listed in [`FILE`] in fixed order right after
 /// `CreateDevice`, before any other component creates a static sampler.
 pub(crate) fn prime(device: &ID3D12Device) {

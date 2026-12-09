@@ -35,7 +35,7 @@
 //!   can take many seconds and the wait holds the title's thread.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -75,6 +75,12 @@ pub(crate) struct Pending {
     /// Whether first use / compile time is written into `early-pipelines.txt`
     /// and `slow-pipelines.txt`. `false` for ephemeral debug twins (wireframe).
     record_used: bool,
+    /// Title threads waiting for it and the highest priority among them
+    /// ([`inheritance`]): a worker that takes or is making it runs at that
+    /// priority meanwhile, so an in-play wait is not stuck behind a worker
+    /// below normal. `waiters == 0`: no inheritance.
+    waiters: AtomicU32,
+    waiter_priority: AtomicI32,
 }
 
 // SAFETY: D3D12 objects are free-threaded; the graphics state (whose input
@@ -131,6 +137,8 @@ impl Pending {
             used: AtomicBool::new(false),
             asked: AtomicU64::new(u64::MAX),
             dropped_once: AtomicBool::new(false),
+            waiters: AtomicU32::new(0),
+            waiter_priority: AtomicI32::new(inheritance::NONE),
         }
     }
 
@@ -950,7 +958,7 @@ fn until_made(p: &Pending, left: Duration) {
 }
 
 /// Waits for `p` while frame `frame` has budget left.
-fn wait(p: &Pending, frame: u64) {
+fn wait(p: &Arc<Pending>, frame: u64) {
     let screen = p.screen && screens_first();
     let budget = if screen { screen_budget() } else { wait_budget() };
     if budget.is_zero() {
@@ -970,7 +978,11 @@ fn wait(p: &Pending, frame: u64) {
     }
     let waiting = crate::timeline::span("pipeline: first use waits for a host pipeline");
     let started = Instant::now();
-    until_made(p, left);
+    {
+        // A worker making it runs at this thread's priority while it waits.
+        let _inherit = inheritance::Wait::begin(p);
+        until_made(p, left);
+    }
     let waited = started.elapsed().min(left);
     waiting.end();
     if screen && waited > Duration::from_millis(500) {
@@ -1096,7 +1108,11 @@ fn wait_lasting(p: &Arc<Pending>, frame: u64) {
     }
     bump(p);
     let started = Instant::now();
-    until_made(p, left);
+    {
+        // A worker making it runs at this thread's priority while it waits.
+        let _inherit = inheritance::Wait::begin(p);
+        until_made(p, left);
+    }
     let waited = started.elapsed().min(left);
     waiting.end();
     {
@@ -1140,7 +1156,11 @@ fn wait_keep_once(p: &Arc<Pending>, frame: u64) {
     }
     let waiting = crate::timeline::span("pipeline: a one-time pipeline kept after a budgeted drop");
     let started = Instant::now();
-    until_made(p, left);
+    {
+        // A worker making it runs at this thread's priority while it waits.
+        let _inherit = inheritance::Wait::begin(p);
+        until_made(p, left);
+    }
     let waited = started.elapsed().min(left);
     waiting.end();
     {
@@ -1437,6 +1457,261 @@ fn workers() -> bool {
     })
 }
 
+/// Worker priority inheritance (upstream larp #2007, "worker boosts"): the
+/// title's threads wait for host pipelines with a budget each frame, and the
+/// workers run at [`THREAD_PRIORITY_LOWEST`] (or below normal for passes over
+/// the screen) so the title's own threads and streaming win the CPU. A title
+/// thread's wait raises the worker making the pipeline it waits for to the
+/// waiting thread's priority until the wait ends; a pipeline no worker has
+/// taken yet keeps the waiter's priority, and the worker that takes it makes
+/// that one at it. So an in-play wait is not queued behind warm work that runs
+/// below the wait's own priority.
+///
+/// Bounded: only the workers making that pipeline (or the one that takes it
+/// next), only ever raised from their own priority, never past
+/// [`THREAD_PRIORITY_HIGHEST`] (a thread at `TIME_CRITICAL` lifts a worker to
+/// highest only), and each raise ends with the wait that asked for it (or with
+/// the one compile a waited-for pipeline was taken for). On by default;
+/// `VICTORY_PIPELINE_INHERIT=0` turns it off.
+mod inheritance {
+    use super::*;
+
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{
+        GetCurrentThread, GetCurrentThreadId, GetThreadPriority, OpenThread, SetThreadPriority,
+        THREAD_PRIORITY, THREAD_PRIORITY_HIGHEST, THREAD_QUERY_INFORMATION, THREAD_SET_INFORMATION,
+    };
+
+    /// The error `GetThreadPriority` returns ([`PRIORITY_ERROR_RETURN`]).
+    const PRIORITY_ERROR_RETURN: i32 = 0x7fff_ffff;
+
+    /// [`Pending::waiter_priority`] with no waiter.
+    pub(super) const NONE: i32 = i32::MIN;
+
+    /// `VICTORY_PIPELINE_INHERIT=0`: no inheritance; anything else (unset too)
+    /// keeps it on.
+    pub(super) fn on_from(value: Option<&str>) -> bool {
+        !value.is_some_and(|v| v.trim() == "0")
+    }
+
+    /// Whether a wait raises the workers making its pipeline now.
+    pub(super) fn on() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| on_from(std::env::var("VICTORY_PIPELINE_INHERIT").ok().as_deref()))
+    }
+
+    /// The priority a worker at `base` runs at while a thread at `waiter` waits
+    /// for its pipeline: only a raise, and never past [`THREAD_PRIORITY_HIGHEST`].
+    pub(super) fn inherited(base: i32, waiter: i32) -> Option<i32> {
+        let target = waiter.min(THREAD_PRIORITY_HIGHEST.0);
+        (target > base).then_some(target)
+    }
+
+    /// [`inherited`] with (`waiter`) or without a waiter: a worker with none
+    /// keeps its base.
+    pub(super) fn effective(base: i32, waiter: Option<i32>) -> i32 {
+        waiter.and_then(|waiter| inherited(base, waiter)).unwrap_or(base)
+    }
+
+    /// The priority of the thread asking (the title's recording or rendering
+    /// thread), if the system reports one.
+    fn waiter_priority() -> Option<i32> {
+        // SAFETY: a plain query on our own thread.
+        let priority = unsafe { GetThreadPriority(GetCurrentThread()) };
+        (priority != PRIORITY_ERROR_RETURN).then_some(priority)
+    }
+
+    /// Workers started ([`spawn_worker`]), by slot: their thread ids and the
+    /// priority they run at with no waiter (0: no such worker).
+    static THREADS: [AtomicU32; MAX_SLOTS] = [const { AtomicU32::new(0) }; MAX_SLOTS];
+    static BASES: [AtomicI32; MAX_SLOTS] = [const { AtomicI32::new(NONE) }; MAX_SLOTS];
+    /// The waiters of the pipeline a worker is making, and the highest priority
+    /// among them ([`NONE`]: none).
+    static WAITERS: [AtomicU32; MAX_SLOTS] = [const { AtomicU32::new(0) }; MAX_SLOTS];
+    static TARGETS: [AtomicI32; MAX_SLOTS] = [const { AtomicI32::new(NONE) }; MAX_SLOTS];
+    /// Worker raises made so far (the summary line).
+    static RAISES: AtomicU64 = AtomicU64::new(0);
+
+    /// Worker raises made so far.
+    pub(super) fn raises() -> u64 {
+        RAISES.load(Ordering::Relaxed)
+    }
+
+    /// A worker has started at `priority`: remember it, so a waiter can raise
+    /// it (and lower it again when it is done waiting).
+    pub(super) fn register(slot: usize, priority: i32) {
+        let Some(threads) = THREADS.get(slot) else { return };
+        if BASES.get(slot).is_none_or(|base| base.load(Ordering::Acquire) != NONE) {
+            return;
+        }
+        // SAFETY: a plain query on our own thread.
+        threads.store(unsafe { GetCurrentThreadId() }, Ordering::Release);
+        BASES[slot].store(priority, Ordering::Release);
+    }
+
+    /// Sets `slot`'s worker thread to `priority`; whether it took.
+    fn set(slot: usize, priority: i32) -> bool {
+        let Some(threads) = THREADS.get(slot) else { return false };
+        let id = threads.load(Ordering::Acquire);
+        if id == 0 {
+            return false;
+        }
+        // SAFETY: a plain priority change on a worker of ours; the handle is
+        // closed at once.
+        unsafe {
+            let Ok(handle) = OpenThread(THREAD_QUERY_INFORMATION | THREAD_SET_INFORMATION, false, id) else {
+                return false;
+            };
+            let took = SetThreadPriority(handle, THREAD_PRIORITY(priority)).is_ok();
+            let _ = CloseHandle(handle);
+            took
+        }
+    }
+
+    /// Sets this thread's priority (a worker's own, in [`claim`]).
+    fn set_own(priority: i32) -> bool {
+        // SAFETY: a plain call on our own thread.
+        unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY(priority)).is_ok() }
+    }
+
+    /// Raises `slot`'s worker for one waiter at `waiter`; whether it took.
+    fn raise(slot: usize, waiter: i32) -> bool {
+        let Some(base) = BASES.get(slot).map(|base| base.load(Ordering::Acquire)) else {
+            return false;
+        };
+        let Some(target) = inherited(base, waiter) else {
+            return false;
+        };
+        WAITERS[slot].fetch_add(1, Ordering::AcqRel);
+        // Waiters come and go: keep the highest one's target (raises only).
+        let mut current = TARGETS[slot].load(Ordering::Acquire);
+        loop {
+            let next = if current == NONE { target } else { current.max(target) };
+            match TARGETS[slot].compare_exchange(current, next, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => break,
+                Err(seen) => current = seen,
+            }
+        }
+        if set(slot, effective(base, Some(current.max(target)))) {
+            RAISES.fetch_add(1, Ordering::Relaxed);
+            true
+        } else {
+            // (A worker that has ended, or a system that refused: no waiter.)
+            release(slot);
+            false
+        }
+    }
+
+    /// One waiter of `slot`'s worker has ended: with none left it returns to
+    /// the priority it runs at with no waiter.
+    fn release(slot: usize) {
+        if WAITERS[slot].fetch_sub(1, Ordering::AcqRel) != 1 {
+            return;
+        }
+        TARGETS[slot].store(NONE, Ordering::Release);
+        let base = BASES[slot].load(Ordering::Acquire);
+        if base != NONE {
+            let _ = set(slot, base);
+        }
+    }
+
+    /// The slots of the workers making `p` now.
+    fn makers(p: &Arc<Pending>) -> Vec<usize> {
+        let active = ACTIVE_JOBS.lock().unwrap_or_else(|e| e.into_inner());
+        active
+            .iter()
+            .enumerate()
+            .filter(|(_, job)| job.as_ref().is_some_and(|(pending, _)| Arc::ptr_eq(pending, p)))
+            .map(|(slot, _)| slot)
+            .collect()
+    }
+
+    /// A wait for a pipeline a worker has not taken yet: it keeps `waiter`'s
+    /// priority, and the worker that takes it makes that one at it ([`claim`]).
+    pub(super) struct Wait<'a> {
+        p: &'a Arc<Pending>,
+        /// The workers raised for this wait, lowered again when it ends.
+        raised: Vec<usize>,
+        active: bool,
+    }
+
+    impl<'a> Wait<'a> {
+        /// Starts a wait for `p` on this (title) thread: raises the workers
+        /// making it, and leaves this thread's priority on `p` for the worker
+        /// that takes it next.
+        pub(super) fn begin(p: &'a Arc<Pending>) -> Wait<'a> {
+            let mut wait = Wait { p, raised: Vec::new(), active: false };
+            if !on() {
+                return wait;
+            }
+            let Some(waiter) = waiter_priority() else {
+                return wait;
+            };
+            // A wait for a pipeline already made has nothing to raise (its
+            // first use does not come here).
+            wait.active = true;
+            p.waiters.fetch_add(1, Ordering::AcqRel);
+            p.waiter_priority.fetch_max(waiter, Ordering::AcqRel);
+            for slot in makers(p) {
+                if raise(slot, waiter) {
+                    wait.raised.push(slot);
+                }
+            }
+            wait
+        }
+    }
+
+    impl Drop for Wait<'_> {
+        fn drop(&mut self) {
+            if !self.active {
+                return;
+            }
+            for slot in self.raised.drain(..) {
+                release(slot);
+            }
+            if self.p.waiters.fetch_sub(1, Ordering::AcqRel) == 1 {
+                self.p.waiter_priority.store(NONE, Ordering::Release);
+            }
+        }
+    }
+
+    /// A worker has taken `p` to make it: whether a waiting title thread's
+    /// priority was taken for that one compile (the caller restores the base
+    /// after it, [`claim_ended`]).
+    pub(super) fn claim(slot: usize, p: &Pending) -> bool {
+        if !on() {
+            return false;
+        }
+        let waiter = p.waiter_priority.load(Ordering::Acquire);
+        if waiter == NONE {
+            return false;
+        }
+        let base = BASES[slot].load(Ordering::Acquire);
+        let Some(target) = inherited(base, waiter) else {
+            return false;
+        };
+        if set_own(target) {
+            RAISES.fetch_add(1, Ordering::Relaxed);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// The compile [`claim`] raised the worker for has ended: back to its base,
+    /// or to a waiter's raise that began meanwhile ([`raise`]).
+    pub(super) fn claim_ended(slot: usize) {
+        let base = BASES[slot].load(Ordering::Acquire);
+        let target = TARGETS[slot].load(Ordering::Acquire);
+        let _ = set_own(effective(base, (target != NONE).then_some(target)));
+    }
+}
+
+/// Worker raises inherited from waiting title threads so far (the summary).
+pub(crate) fn priority_inherited() -> u64 {
+    inheritance::raises()
+}
+
 /// Starts one worker: one for passes over the screen alone, or one of the
 /// others.
 fn spawn_worker(screens_only: bool) -> bool {
@@ -1451,19 +1726,32 @@ fn spawn_worker(screens_only: bool) -> bool {
             // (Upstream `e168b47` raises the workers to normal while the title
             // is held at its menu; we have no such hold signal, so no raise.)
             let lowest = !screens_only && std::env::var_os("VICTORY_PIPELINE_LOWEST").is_none_or(|v| v != "0");
+            let priority = if lowest {
+                windows::Win32::System::Threading::THREAD_PRIORITY_LOWEST
+            } else {
+                windows::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL
+            };
             // SAFETY: a plain call on our own thread.
             unsafe {
                 use windows::Win32::System::Threading::*;
-                let priority = if lowest { THREAD_PRIORITY_LOWEST } else { THREAD_PRIORITY_BELOW_NORMAL };
                 let _ = SetThreadPriority(GetCurrentThread(), priority);
             }
+            // A waiting title thread may raise this worker ([`inheritance`]).
+            inheritance::register(slot, priority.0);
             loop {
                 let p = next(screens_only);
                 {
                     // (If the compiler crashes in here this thread never
                     // returns: `lost` does what follows for it.)
                     let _compile = Compile::begin(slot, &p, screens_only);
+                    // A title thread waits for this pipeline: make it at that
+                    // thread's priority, this once, so the wait is not stuck
+                    // behind this worker's below-normal priority.
+                    let raised = inheritance::claim(slot, &p);
                     p.make();
+                    if raised {
+                        inheritance::claim_ended(slot);
+                    }
                 }
                 if p.was_slow.swap(false, Ordering::AcqRel) {
                     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
@@ -1975,6 +2263,41 @@ mod tests {
         assert!(Arc::ptr_eq(&queue.pop(false, usize::MAX).unwrap(), &taken));
         queue.bump(&taken);
         assert!(queue.pop(false, usize::MAX).is_none());
+    }
+
+    /// Worker priority inheritance (upstream larp #2007): a waiting title
+    /// thread's priority is taken only when it is above the worker's own, and
+    /// never past highest; a worker nobody waits for keeps its own.
+    #[test]
+    fn priorities_are_inherited_only_upwards_and_bounded() {
+        use inheritance::{effective, inherited, on_from};
+        // Priorities as the system reports them: -2 lowest, -1 below normal,
+        // 0 normal, 1 above normal, 2 highest, 15 time critical.
+        assert_eq!(inherited(-2, 0), Some(0));
+        assert_eq!(inherited(-1, 0), Some(0));
+        assert_eq!(inherited(-2, -1), Some(-1));
+        // A waiter at or below the worker's own priority: no inheritance.
+        assert_eq!(inherited(-2, -2), None);
+        assert_eq!(inherited(0, 0), None);
+        assert_eq!(inherited(0, -1), None);
+        assert_eq!(inherited(1, 0), None);
+        // Bounded: a time-critical title thread lifts a worker to highest, no
+        // further (the title's own threads still run).
+        assert_eq!(inherited(-2, 15), Some(2));
+        assert_eq!(inherited(-1, 3), Some(2));
+        // A worker with no waiter keeps its base (no inheritance).
+        assert_eq!(effective(-2, None), -2);
+        assert_eq!(effective(-1, None), -1);
+        // With one, the inherited priority.
+        assert_eq!(effective(-2, Some(0)), 0);
+        assert_eq!(effective(-1, Some(-2)), -1);
+        // The switch is on by default and off only with 0.
+        assert!(on_from(None));
+        for on in ["1", "", "on", "yes", "0x0"] {
+            assert!(on_from(Some(on)), "{on:?}");
+        }
+        assert!(!on_from(Some("0")));
+        assert!(!on_from(Some(" 0 ")));
     }
 
     #[test]

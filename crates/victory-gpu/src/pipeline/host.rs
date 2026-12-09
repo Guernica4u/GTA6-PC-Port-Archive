@@ -718,6 +718,7 @@ impl HostPipeline {
                     return None;
                 }
             };
+            super::manifest::note_made(shaders, None, &name);
             tracing::info!(?shaders, "host pipeline");
             crate::host::name(&pso, || format!("{shaders:?}"));
             return Some(HostPipeline {
@@ -779,6 +780,7 @@ impl HostPipeline {
                     return None;
                 }
             };
+            super::manifest::note_made(shaders, Some(g), &name);
             tracing::info!(?shaders, "host mesh pipeline");
             crate::host::name(&pso, || format!("{shaders:?}"));
             return Some(HostPipeline {
@@ -902,14 +904,16 @@ impl HostPipeline {
                 || unsafe { host.device.CreateGraphicsPipelineState(desc) },
             )
         };
-        let mut made = make(&desc, &name(rect_gs.as_ref()));
+        let mut used_name = name(rect_gs.as_ref());
+        let mut made = make(&desc, &used_name);
         if made.is_err() && rect_gs.is_some() {
             // The host refused the geometry stage: once more without it.
             tracing::warn!(?shaders, "host pipeline refused with the rectangle geometry stage");
             host.log_messages();
             desc.GS = D3D12_SHADER_BYTECODE::default();
             rect_gs = None;
-            made = make(&desc, &name(None));
+            used_name = name(None);
+            made = make(&desc, &used_name);
         }
         let pso = match made {
             Ok(pso) => pso,
@@ -919,6 +923,7 @@ impl HostPipeline {
                 return None;
             }
         };
+        super::manifest::note_made(shaders, Some(g), &used_name);
         tracing::info!(?shaders, "host pipeline");
         crate::host::name(&pso, || format!("{shaders:?}"));
         tracing::debug!(
