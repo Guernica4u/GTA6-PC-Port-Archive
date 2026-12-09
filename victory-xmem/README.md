@@ -400,6 +400,14 @@ it. If you would rather not post logs in public, send the file in a private mess
 | The game is very slow or closes | Look at the newest file in `local/run/`. `local/run/last.log` always points at it |
 | Poor frame rate on a Ryzen 5800X3D or an RDNA 4 (RX 9000) card | Set `VICTORY_CROSS_QUEUE_JOIN=0` in `run.conf`. Cross-queue submission joining is on by default (`1`) and can cost a lot of frame rate on those setups |
 
+### Try the descriptor compatibility path
+
+If the game still stutters once pipelines are ready, try **Compatibility** under **Game Settings →
+Performance & Memory → Direct GPU Descriptors**. From a terminal, use `./run.sh play VICTORY_RECORDS_VSHARP=0`.
+This uses fallback buffer and texture descriptors. After restarting, let pipeline preparation finish and
+compare the same scene. Select **Default (Auto)** or remove the override from `run.conf` to restore automatic
+driver selection.
+
 If you are stuck, open an [issue](https://github.com/lobomfz/VIctory-xmem/issues) and attach the diagnostic report
 (or that log file), or send it privately to the maintainers on Fluxer. The next section says what else to include.
 
@@ -607,7 +615,7 @@ VICTORY_FRAME_INTERVAL_MS=10
 | `MUTE=1` | No sound |
 | `LSFGVK_PROFILE=<profile>` | [lsfg-vk](https://lsfg-vk.dev) 2.x frame generation with that profile of its `conf.toml` (`LSFG_PROCESS=<entry>` for lsfg-vk 1.0; `run.sh` then sets `VICTORY_LSFG_V1_BRIDGE=1`, which gives the game's Vulkan device the surface and swap chain extensions that version looks for). Off by default |
 | `VICTORY_MENU=0` | No settings menu on `F1`. Its rows, descriptions and defaults come from `run.conf.default`; it edits `run.conf`. In it, `F10` saves and restarts the game |
-| `VICTORY_PANEL=full` | The performance panel: `full`, `compact`, `fps` or `off` (`F3` hides it, `Shift+F3` steps through) |
+| `VICTORY_PANEL=full` | The performance panel: `full`, `compact`, `fps` or `off` (`F3` hides it, `Shift+F3` steps through modes, `F3+Arrows` moves corner, `F3+ +/-/0` resizes, `F3+R` resets rolling lows/hitches) |
 | `VICTORY_LOG=info` | Log level: `info`, `warn`, `error`, `off` |
 | `VERBOSE=1` | Wine, vkd3d-proton and DXVK log lines back on (off by default) |
 | `VICTORY_PRESET=<name>` | `potato`, `low`, `medium`, `high` or `ultra`: the settings of `presets/<name>.conf` under those of `run.conf` and the command line |

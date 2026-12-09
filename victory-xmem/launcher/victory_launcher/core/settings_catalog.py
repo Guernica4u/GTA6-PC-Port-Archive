@@ -851,6 +851,19 @@ _CURATED: dict[str, SettingMeta] = {
         impacts=("FPS: Medium", "Re-warms pipelines"),
         rewarms_pipelines=True,
     ),
+    "VICTORY_RECORDS_VSHARP": SettingMeta(
+        key="VICTORY_RECORDS_VSHARP",
+        title="Direct GPU Descriptors",
+        group="Performance & Memory",
+        summary=(
+            "Automatic uses direct buffer and texture descriptors when supported by the driver. "
+            "Try Compatibility if the game still stutters once pipelines are ready. "
+            "Let pipeline preparation finish after restarting before comparing."
+        ),
+        default_label="Default (Auto)",
+        choice_labels={"0": "Compatibility — Use the fallback descriptor path"},
+        rewarms_pipelines=True,
+    ),
     # --- Controls, Audio & UI ---
     "VICTORY_KBM_PC": SettingMeta(
         key="VICTORY_KBM_PC",

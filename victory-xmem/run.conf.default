@@ -303,6 +303,13 @@ VICTORY_RECORD_PLACES=1
 # label: Faster buffer lookup
 VICTORY_RECORD_RANGES=1
 
+# Automatic uses direct GPU descriptors when the driver supports them.
+# Choose 0 to use fallback buffer and texture descriptors.
+# A change may require preparing pipelines on the next launch.
+# choices: 0
+# label: Direct GPU descriptors
+VICTORY_RECORDS_VSHARP=
+
 # Uniform descriptor selection for guest loads with an address proven the same
 # for the whole dispatch. Experimental.
 # label: Uniform memory loads
@@ -440,9 +447,11 @@ VICTORY_PRESENT_TIMING=
 
 # group: Menu
 
-# Performance panel (F3 hides it, Shift+F3 steps through the modes; changes
-# here apply at once). full: everything; compact: graph and a summary line;
-# fps: just the frame rate.
+# Performance panel (F3 hides it, Shift+F3 steps through modes, F3+Arrows moves
+# corner, F3+ +/-/0 resizes, F3+R resets rolling lows/hitches; changes here
+# apply at once). full: vertical bar-driven telemetry card (frame-time graph,
+# GPU/Submit/CPU/VRAM/RAM/xmem meters); compact: shorter vertical bar card;
+# fps: single-line FPS / ms / 1% / 0.1% pill.
 # choices: full|compact|fps|off
 # label: Performance panel (F3)
 VICTORY_PANEL=full
