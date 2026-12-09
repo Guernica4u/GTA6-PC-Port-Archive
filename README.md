@@ -334,12 +334,19 @@ The street route flies through streaming content; the same spot can see 1.3k to
 10k+ draws between runs, which swamps a few-percent effect. For gates of
 features that are **not** about streaming throughput (stand-in quality, frame
 pipelining, page locking, cache behaviour) use the checked-in steady route
-`scripts\bench\steady_route.toml`: one fixed street spot, 8 s stationary plus a
-6 s slow pass **back down the street** (the built-in cruise's second/back
-direction: heading offset 180, ground level `z_offset = 0`) at human walking
-speed 1.5 m/s. It is one measured pass, no warm-up lap; no vehicles, no falls,
-no collision changes, and it uses the isolated bench save/data directory, so a
-test cannot damage a real profile. With `-Config` pointing at it,
+`scripts\bench\steady_route.toml`:
+
+- starts from the save's **spawn** (no teleport: teleporting from the spawn state
+  dropped the ped from ground z and it fell/ragdolled a different way each run,
+  which drifted the heading), waits for the world, idles 8 s, then walks
+  **heading_offset 0** (forward from the spawn heading) on the ground at
+  1.5 m/s for 40 s (60 m);
+- the continuous movement keeps the title's idle/demo camera from taking over,
+  and there is no camera-look step, no vehicles, no falls, no collision changes
+  and no damage;
+- one measured pass, no warm-up lap (warm-up runs are banned).
+
+With `-Config` pointing at it,
 `scripts\batch.ps1 -Quick -Config scripts\bench\steady_route.toml` gives a
 short, low-variance A-vs-B pair; the street route stays for streaming/perf
 realism.
