@@ -29,6 +29,8 @@ mod shots;
 pub mod taa;
 pub(crate) mod ui;
 
+pub(crate) mod bench_data;
+
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
@@ -88,6 +90,20 @@ pub(crate) fn saved(key: &str) -> Option<String> {
 /// menu chose for the next start, read by the launcher).
 pub fn saved_setting(key: &str) -> Option<String> {
     saved(key)
+}
+
+/// The benchmark route the F1 Benchmark page saved for the next start
+/// (`bench_next` in `overlay.txt`). The title reads `VICTORY_BENCH` only when
+/// it starts, so a route picked while the game runs waits here for that start;
+/// `victory_hle::bench` takes it.
+pub fn saved_bench_route() -> Option<String> {
+    saved("bench_next").filter(|route| !route.trim().is_empty())
+}
+
+/// Forgets the saved next-launch benchmark route: it was taken by this start,
+/// or this start was given another route with `VICTORY_BENCH`.
+pub fn clear_saved_bench_route() {
+    save("bench_next", "");
 }
 
 /// Saves `key=value`, keeping the other keys.

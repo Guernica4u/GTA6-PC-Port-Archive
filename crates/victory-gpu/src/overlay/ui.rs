@@ -380,18 +380,20 @@ pub(crate) enum Tab {
     Overlay,
     Keys,
     Achievements,
+    Bench,
     Cheats,
     Tunables,
     Dev,
 }
 
 #[cfg(test)]
-const TABS: [(Tab, &str); 8] = [
+const TABS: [(Tab, &str); 9] = [
     (Tab::Display, "Display"),
     (Tab::Graphics, "Graphics"),
     (Tab::Overlay, "Overlay"),
     (Tab::Keys, "Keys"),
     (Tab::Achievements, "Achievements"),
+    (Tab::Bench, "Benchmark"),
     (Tab::Cheats, "Cheats"),
     (Tab::Tunables, "Tunables"),
     (Tab::Dev, "Dev"),
@@ -501,6 +503,14 @@ pub(crate) struct MenuState {
     tunable_auto_requested: bool,
     tunable_renaming_hash: Option<u32>,
     tunable_rename_buf: String,
+    // Benchmark tab state: the route list, the pick and the last run are read
+    // once when the page first opens (and on Reload), not per frame.
+    bench_routes: Vec<super::bench_data::Route>,
+    bench_selected: usize,
+    /// The route saved for the next start (`overlay.txt`'s `bench_next`).
+    bench_next: Option<String>,
+    bench_last: Option<super::bench_data::LastRun>,
+    bench_loaded: bool,
 }
 
 impl Default for MenuState {
@@ -548,6 +558,11 @@ impl Default for MenuState {
             tunable_auto_requested: false,
             tunable_renaming_hash: None,
             tunable_rename_buf: String::new(),
+            bench_routes: Vec::new(),
+            bench_selected: 0,
+            bench_next: None,
+            bench_last: None,
+            bench_loaded: false,
         }
     }
 }
@@ -4129,6 +4144,167 @@ fn binding_rows(bindings: &Bindings, pending: Option<BindAction>) -> Vec<Binding
         .collect()
 }
 
+/// The Benchmark page: this session's route (when it was started with one),
+/// the routes the bench knows (the built-ins, the saved bookmarks and every
+/// `.toml` in `%LOCALAPPDATA%\revictory\bench`), the route picked for the next
+/// launch and the last run's scorecard.
+///
+/// The title reads `VICTORY_BENCH` once at startup (`victory_hle::bench`), so a
+/// route cannot start mid-session. "Run on next launch" saves the pick as
+/// `bench_next` in `overlay.txt`, which `victory_hle::bench` reads at the next
+/// start, and the page shows the exact `bench.ps1` command for an immediate run.
+fn bench_tab(ui: &mut egui::Ui, state: &mut MenuState) {
+    if !state.bench_loaded {
+        reload_bench_page(state);
+    }
+
+    section_label(ui, "This Session");
+    let session_spec = std::env::var("VICTORY_BENCH").ok();
+    note(ui, &super::bench_data::session_route_line(session_spec.as_deref()), DIM);
+
+    section_label(ui, "Routes");
+    let count = state.bench_routes.len();
+    for index in 0..count {
+        let (label, about) = {
+            let route = &state.bench_routes[index];
+            (route.label.clone(), route.about.clone())
+        };
+        let selected = state.bench_selected == index;
+        let mut picked = false;
+        glass_row(
+            ui,
+            state,
+            &format!("bench.route.{index}"),
+            &label,
+            Some((about.as_str(), DIM)),
+            Some(("ROUTE", ROSE_SOFT, ROSE)),
+            selected,
+            |ui| {
+                if chip_button(ui, if selected { "Selected" } else { "Pick" }, selected, true).clicked() {
+                    picked = true;
+                }
+            },
+        );
+        if picked {
+            state.bench_selected = index;
+        }
+    }
+    ui.horizontal(|ui| {
+        if chip_button(ui, "Reload routes & last run", false, true).clicked() {
+            reload_bench_page(state);
+        }
+        ui.add(
+            egui::Label::new(
+                RichText::new(format!("{} route(s) found", state.bench_routes.len()))
+                    .size(10.0)
+                    .color(FAINT),
+            )
+            .truncate(),
+        );
+    });
+    if let Some(paths) = super::bench_data::BenchPaths::current() {
+        ui.add(
+            egui::Label::new(
+                RichText::new(format!("Extra TOML routes: {}", paths.routes.display()))
+                    .size(9.5)
+                    .monospace()
+                    .color(FAINT),
+            )
+            .truncate(),
+        );
+    }
+
+    section_label(ui, "Start");
+    let spec = state.bench_routes.get(state.bench_selected).map(|route| route.spec.clone());
+    if let Some(spec) = spec {
+        kv(ui, "VICTORY_BENCH", spec.clone(), TEXT);
+        ui.horizontal(|ui| {
+            if chip_button(ui, "Run on next launch", true, true)
+                .on_hover_text("Saves the pick as bench_next in overlay.txt; the next victory start runs it")
+                .clicked()
+            {
+                super::save(super::bench_data::NEXT_LAUNCH_KEY, &spec);
+                state.bench_next = Some(spec.clone());
+            }
+            if state.bench_next.is_some() && chip_button(ui, "Clear pending route", false, true).clicked() {
+                super::save(super::bench_data::NEXT_LAUNCH_KEY, "");
+                state.bench_next = None;
+            }
+        });
+        let pending_color = if state.bench_next.is_some() { TEAL } else { DIM };
+        note(ui, &super::bench_data::next_launch_line(state.bench_next.as_deref()), pending_color);
+        ui.add_space(2.0);
+        ui.add(
+            egui::Label::new(
+                RichText::new("Immediate run through the repo's bench script (it starts the title and writes a scorecard this page reads):")
+                    .size(10.0)
+                    .color(DIM),
+            )
+            .wrap(),
+        );
+        ui.add(
+            egui::Label::new(
+                RichText::new(super::bench_data::bench_command(&spec))
+                    .size(10.0)
+                    .monospace()
+                    .color(ROSE_TEXT),
+            )
+            .wrap(),
+        );
+    } else {
+        note(ui, "No routes found: reload the list, or check that the title's data folder is readable.", AMBER);
+    }
+
+    section_label(ui, "Last Run");
+    match state.bench_last.as_ref() {
+        Some(last) => {
+            if let Some(summary) = last.scorecard_summary() {
+                kv(ui, "Scorecard", summary, TEXT);
+            } else {
+                note(ui, "No scorecard for the last run: run the bench with bench.ps1 -Report.", DIM);
+            }
+            if let Some(path) = last.scorecard_path.as_ref() {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(path.display().to_string()).size(9.5).monospace().color(FAINT),
+                    )
+                    .truncate(),
+                );
+            }
+            if let Some(summary) = last.log_summary() {
+                let color = if last.log.as_ref().is_some_and(|log| log.clean()) { TEAL } else { AMBER };
+                kv(ui, "Log", summary, color);
+            }
+            if let Some(path) = last.log_path.as_ref() {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(path.display().to_string()).size(9.5).monospace().color(FAINT),
+                    )
+                    .truncate(),
+                );
+            }
+        }
+        None => note(
+            ui,
+            "No bench log or scorecard yet. Run a route (bench.ps1 -Report, or auto-tune) and its last scorecard appears here.",
+            DIM,
+        ),
+    }
+}
+
+/// Reads the page's files once: the route list, the pending next-launch pick and
+/// the last run. Called on the first frame and by the page's Reload chip.
+fn reload_bench_page(state: &mut MenuState) {
+    state.bench_loaded = true;
+    state.bench_routes = super::bench_data::routes_now();
+    state.bench_next =
+        super::saved(super::bench_data::NEXT_LAUNCH_KEY).filter(|next| !next.trim().is_empty());
+    state.bench_last = super::bench_data::latest_run_now();
+    if state.bench_selected >= state.bench_routes.len() {
+        state.bench_selected = 0;
+    }
+}
+
 /// The Keyboard & Mouse page: every action, the keys that drive it, and a
 /// click that takes the next key or mouse button (`bindings.txt`), written to
 /// the file and used by the game at once.
@@ -7383,6 +7559,7 @@ enum SidebarPage {
     Overlay,
     Keys,
     Achievements,
+    Bench,
     Player,
     Vehicles,
     Weapons,
@@ -7395,12 +7572,13 @@ enum SidebarPage {
 }
 
 impl SidebarPage {
-    const ALL: [SidebarPage; 14] = [
+    const ALL: [SidebarPage; 15] = [
         SidebarPage::Display,
         SidebarPage::Graphics,
         SidebarPage::Overlay,
         SidebarPage::Keys,
         SidebarPage::Achievements,
+        SidebarPage::Bench,
         SidebarPage::Player,
         SidebarPage::Vehicles,
         SidebarPage::Weapons,
@@ -7418,7 +7596,8 @@ impl SidebarPage {
             | SidebarPage::Graphics
             | SidebarPage::Overlay
             | SidebarPage::Keys
-            | SidebarPage::Achievements => SidebarGroup::System,
+            | SidebarPage::Achievements
+            | SidebarPage::Bench => SidebarGroup::System,
             SidebarPage::Player
             | SidebarPage::Vehicles
             | SidebarPage::Weapons
@@ -7437,6 +7616,7 @@ impl SidebarPage {
             SidebarPage::Overlay => "HUD & Overlay",
             SidebarPage::Keys => "Keyboard & Mouse",
             SidebarPage::Achievements => "Achievements",
+            SidebarPage::Bench => "Benchmark",
             SidebarPage::Player => "Player & Wanted",
             SidebarPage::Vehicles => "Vehicles",
             SidebarPage::Weapons => "Weapons",
@@ -7456,6 +7636,7 @@ impl SidebarPage {
             SidebarPage::Overlay => "Controller mod menu, F3 HUD, speedometer & menu layout",
             SidebarPage::Keys => "Rebind the keyboard and mouse keys of each action",
             SidebarPage::Achievements => "The achievements the title unlocked, kept on this PC",
+            SidebarPage::Bench => "Bench routes, the last scorecard & run on next launch",
             SidebarPage::Player => "Survivability, abilities, wanted level & teleport",
             SidebarPage::Vehicles => "Vehicle physics toys & clickable class spawner",
             SidebarPage::Weapons => "Infinite ammo & live weapon loadout spawner",
@@ -7475,6 +7656,7 @@ impl SidebarPage {
             Tab::Overlay => SidebarPage::Overlay,
             Tab::Keys => SidebarPage::Keys,
             Tab::Achievements => SidebarPage::Achievements,
+            Tab::Bench => SidebarPage::Bench,
             Tab::Cheats => match state.cheat_subtab {
                 CheatSubTab::Player => SidebarPage::Player,
                 CheatSubTab::Vehicles => SidebarPage::Vehicles,
@@ -7496,6 +7678,7 @@ impl SidebarPage {
             SidebarPage::Overlay => state.tab = Tab::Overlay,
             SidebarPage::Keys => state.tab = Tab::Keys,
             SidebarPage::Achievements => state.tab = Tab::Achievements,
+            SidebarPage::Bench => state.tab = Tab::Bench,
             SidebarPage::Player => {
                 state.tab = Tab::Cheats;
                 state.cheat_subtab = CheatSubTab::Player;
@@ -8064,6 +8247,7 @@ pub(crate) fn menu(ctx: &egui::Context, stats: &Stats, state: &mut MenuState, am
                             Tab::Overlay => overlay_tab(ui, state, &mut inspector),
                             Tab::Keys => keys_tab(ui, state, &mut inspector),
                             Tab::Achievements => achievements_tab(ui, state, &mut inspector),
+                            Tab::Bench => bench_tab(ui, state),
                             Tab::Cheats => cheats_tab(ui, state, &mut inspector),
                             Tab::Tunables => tunables_tab(ui, state, &mut inspector),
                             Tab::Dev => dev_tab(ui, stats, actions, state, ambient_on, &mut inspector),
@@ -8499,6 +8683,41 @@ pub(crate) mod tests {
         assert_eq!(shown_tabs().any(|(t, _)| t == Tab::Achievements), crate::achieve::enabled());
         assert_eq!(shown_tabs().any(|(t, _)| t == Tab::Tunables), crate::live::DEV_MODE.get());
         assert_eq!(shown_tabs().any(|(t, _)| t == Tab::Dev), crate::live::DEV_MODE.get());
+    }
+
+    #[test]
+    fn the_benchmark_page_is_a_visible_f1_page() {
+        // Registered like every other page: the tab maps to the sidebar entry,
+        // and a click on the entry maps back to the tab.
+        assert_eq!(SidebarPage::Bench.nav_label(), "Benchmark");
+        assert_eq!(SidebarPage::Bench.group(), SidebarGroup::System);
+        assert!(visible_sidebar_pages().contains(&SidebarPage::Bench));
+        assert!(shown_tabs().any(|(tab, label)| tab == Tab::Bench && label == "Benchmark"));
+        let mut state = MenuState::default();
+        SidebarPage::Bench.apply_to_state(&mut state);
+        assert_eq!(state.tab, Tab::Bench);
+        assert_eq!(SidebarPage::from_state(&state), SidebarPage::Bench);
+        // It has no live `Entry` settings to put back, so it keeps no reset.
+        assert!(page_reset_items(SidebarPage::Bench).is_empty());
+    }
+
+    #[test]
+    fn the_benchmark_page_lists_the_builtin_routes() {
+        // Opening the page reads the route list, then draws it; both routes the
+        // bench itself knows about must be there (no game or bench run needed).
+        let ctx = egui::Context::default();
+        apply_style(&ctx);
+        let mut state = MenuState { tab: Tab::Bench, ..Default::default() };
+        let out = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| bench_tab(ui, &mut state));
+        });
+        assert!(!out.shapes.is_empty());
+        assert!(state.bench_loaded);
+        assert!(state.bench_routes.iter().any(|route| route.spec == "builtin:smoke"));
+        assert!(state.bench_routes.iter().any(|route| route.spec == "builtin:cruise"));
+        // The command the page shows for the selected route names the route.
+        let spec = state.bench_routes[state.bench_selected].spec.clone();
+        assert!(crate::overlay::bench_data::bench_command(&spec).contains(&spec));
     }
 
     #[test]

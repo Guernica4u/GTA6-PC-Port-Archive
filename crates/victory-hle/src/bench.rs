@@ -1779,13 +1779,45 @@ mod title {
         );
     }
 
+    /// Which route this start runs: `VICTORY_BENCH` wins over the F1 Benchmark
+    /// page's saved next-launch pick (`bench_next` in `overlay.txt`); the flag
+    /// says the route came from that page. Empty values count as unset.
+    pub(super) fn route_for_start(env: Option<String>, saved: Option<String>) -> Option<(String, bool)> {
+        let clean = |spec: Option<String>| spec.filter(|spec| !spec.trim().is_empty());
+        match clean(env) {
+            Some(spec) => Some((spec, false)),
+            None => clean(saved).map(|spec| (spec, true)),
+        }
+    }
+
     pub(super) fn start(base: usize) {
         if base == 0 {
             return;
         }
-        let bench_env = std::env::var("VICTORY_BENCH").ok().filter(|v| !v.trim().is_empty());
+        let env_bench = std::env::var("VICTORY_BENCH").ok().filter(|v| !v.trim().is_empty());
         let coords_env = std::env::var("VICTORY_BENCH_COORDS").ok().as_deref() == Some("1");
-        if bench_env.is_none() && !coords_env {
+        // A route cannot start in a title that is already running: this is where
+        // the route is read. The F1 Benchmark page therefore saves its pick for
+        // the next start, and it is taken here, once.
+        let menu_bench = victory_gpu::overlay::saved_bench_route();
+        if menu_bench.is_some() {
+            victory_gpu::overlay::clear_saved_bench_route();
+        }
+        let picked = route_for_start(env_bench, menu_bench.clone());
+        if let Some((spec, from_menu)) = &picked {
+            if *from_menu {
+                tracing::info!(
+                    route = %spec,
+                    "BENCH_NEXT: starting the route the F1 Benchmark page picked for this launch"
+                );
+            } else if menu_bench.is_some() {
+                tracing::info!(
+                    route = %spec,
+                    "BENCH_NEXT: the F1 page's pick is dropped, this start was given VICTORY_BENCH"
+                );
+            }
+        }
+        if picked.is_none() && !coords_env {
             return;
         }
         BASE.store(base, Relaxed);
@@ -1795,10 +1827,10 @@ mod title {
                 // Wait briefly for the title image and hooks to settle (same as `title_cheats`).
                 std::thread::sleep(Duration::from_secs(1));
                 let _ = VERIFIED.set(verify(base));
-                if coords_env || bench_env.is_some() {
+                if coords_env || picked.is_some() {
                     spawn_coords_watcher(base);
                 }
-                if let Some(spec) = bench_env {
+                if let Some((spec, _)) = picked {
                     match load_bench_config(&spec) {
                         Ok(cfg) => run_script(base, spec, cfg),
                         Err(why) => tracing::error!(spec = %spec, why = %why, "BENCH_ERROR: failed to load benchmark config"),
@@ -1857,6 +1889,26 @@ fn summarize_frametimes(samples: &[f64]) -> (f64, f64, f64, f64, usize, usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[test]
+    fn a_start_takes_victory_bench_then_the_menus_next_launch_pick() {
+        assert_eq!(
+            title::route_for_start(Some("builtin:smoke".into()), Some("route.toml".into())),
+            Some(("builtin:smoke".into(), false))
+        );
+        assert_eq!(
+            title::route_for_start(None, Some("route.toml".into())),
+            Some(("route.toml".into(), true))
+        );
+        // An empty or blank switch is unset, not a route.
+        assert_eq!(
+            title::route_for_start(Some("  ".into()), Some("route.toml".into())),
+            Some(("route.toml".into(), true))
+        );
+        assert_eq!(title::route_for_start(None, Some(String::new())), None);
+        assert_eq!(title::route_for_start(None, None), None);
+    }
 
     #[test]
     fn heading_parses_and_wraps() {

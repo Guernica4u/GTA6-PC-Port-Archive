@@ -298,7 +298,10 @@ without changing its settings; the route and the switch are passed through
 The per-spot summary is printed at the end and, with `-Report`, the scorecard is
 written next to the run's log in `%LOCALAPPDATA%\revictory\logs\`
 (`play-*.scorecard.json`). `scripts\ab.ps1` compares two settings sets over that
-scorecard; `scripts\autotune.ps1` micro-benchmarks a matrix of them.
+scorecard; `scripts\autotune.ps1` micro-benchmarks a matrix of them. The F1
+menu's **Benchmark** page lists the same routes, shows the last run's scorecard
+and route status, and queues a route for the next launch (see
+[The in-game overlay](#the-in-game-overlay)).
 
 ### One-click auto-tune (`scripts\autotune.ps1`)
 
@@ -461,10 +464,21 @@ Hooks byte-check the title before patching and stay off if a build does not matc
 | **Lighting** | No-RT indirect light stand-in, crease shading, and indoor reflections (`F6`/`F7` adjust light, `F8` toggles crease shading, `F9` resets) |
 | **Runtime** | Live frame cap (30 / 40 / 60 / Uncapped), achievement toast style (Xbox / PS5 / Steam), texture, pipeline, and overlay switches, plus active `VICTORY_*` variables |
 | **Keyboard & Mouse** | Every action of the PC keyboard and mouse layer with its keys; click an action, press a key or mouse button, and it is saved and used at once |
+| **Benchmark** | The bench routes (`builtin:smoke`, `builtin:cruise`, the saved `bench_bookmarks.toml` and every `.toml` route in `%LOCALAPPDATA%\revictory\bench`), the last run's scorecard and route status, and **Run on next launch** |
 | **Tools** | In-game **Save Account Picker**, log counters / VRAM breakdown dump, pipeline library save, and `VICTORY_RECORD` frame capture trigger |
 | **Cheats** | Opt-in story-mode tools and **Controller Mod Menu** (enable under *Runtime → Overlay & Interface* or `VICTORY_CHEATS=1`), byte-checked before calling |
 
 Settings persist in `%LOCALAPPDATA%\revictory\overlay.txt`.
+
+**Benchmark page.** The title reads `VICTORY_BENCH` once when it starts
+(`victory_hle::bench`), so a route cannot begin in a session that is already
+running. The **Benchmark** page therefore lists the routes, shows the last
+run's scorecard (`play-*.scorecard.json`) and `BENCH_COMPLETE` /
+`BENCH_ROUTE_STATUS` from `%LOCALAPPDATA%\revictory\logs`, and its **Run on
+next launch** button saves the pick as `bench_next` in `overlay.txt`: the next
+start (the launcher's **LAUNCH**, `play.ps1`, ...) takes it once and runs the
+route. The exact `scripts\bench.ps1` command for an immediate run is shown on
+the page too.
 
 **Achievements are kept on this PC.** When the title reports one reached — its
 `achievements.xboxlive.com` update, whose token this layer answers offline — ReVIctory stores
