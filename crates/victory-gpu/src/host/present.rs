@@ -1236,15 +1236,24 @@ impl Host {
             let generated = p.framegen.as_mut().is_some_and(|fg| {
                 crate::framegen::presented_picture((width, height), desc.Format);
                 let at = boxed.map(|(_, at)| at);
-                let (x, y) = at.unwrap_or((0, 0));
-                let (w, h) = if boxed.is_some() { (width, height) } else { buffer_size };
                 // Two planes composed (Series S: the title's UI is on a display
                 // plane of its own): the base plane is the picture without the
                 // UI, back in `state` after the composite. (Not while an HDR
                 // picture is tone-mapped: the base is still PQ, the buffer SDR.)
                 let base = (two_plane && composed && !plan.tonemap).then_some((texture, state));
                 let hudless = fg.hudless(self, copy, (width, height), at, buffer_size, format, base);
-                fg.before_present(frame, (x, y, w, h), hudless, || settle_now(WHY_SYNC))
+                // The scene's viewport in the composited buffer, the one the
+                // picture is drawn into it at: the generation rectangle is the
+                // same one (`crate::framegen::frame_geometry`).
+                let viewport = at.map(|(x, y)| D3D12_VIEWPORT {
+                    TopLeftX: x as f32,
+                    TopLeftY: y as f32,
+                    Width: width as f32,
+                    Height: height as f32,
+                    MinDepth: 0.0,
+                    MaxDepth: 1.0,
+                });
+                fg.before_present(frame, (width, height), viewport, hudless, || settle_now(WHY_SYNC))
             });
             let dlss_generated = if let Some(dlss_fg) = p.dlss_fg.as_mut() {
                 crate::framegen::presented_picture((width, height), desc.Format);
