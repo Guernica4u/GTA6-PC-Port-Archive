@@ -1,13 +1,17 @@
-# Steady gate route: one fixed street spot, stationary idle + a human-walking
-# pass, no noclip flying, no streaming-heavy traversal.
+# Steady gate route: one fixed street spot, stationary idle + a slow ground-level
+# pass back down the street (the built-in cruise's second/back direction).
 #
-# Purpose: gates for features that are NOT about streaming/geometry throughput
-# (stand-ins, frame pipelining, page locking, cache behaviour). The street route
-# flies at 20 m/s and draw counts at the same spot can swing 1.3k-10k+ between
-# runs, which swamps a few-percent effect; here the spot, camera and motion are
-# almost constant, so A-vs-B differences are meaningful.
+# - No collision changes: movement is the bench's own noclip glide with
+#   z_offset = 0 (ground level, along the street), at human walking speed.
+# - No damage: no vehicles, no falls, no combat; the player is put on foot at a
+#   known safe spot, and the run uses the isolated bench save/data directory
+#   (VICTORY_DATA_DIR under runs\bench-data), never the user's real profile.
+# - One measured pass, no warm-up lap, no repeated directions.
 #
-# One measured pass only: no warm-up lap, no repeated directions.
+# Purpose: gates for features that are NOT about streaming throughput
+# (stand-ins, frame pipelining, page locking, cache behaviour), where the street
+# route's 20-30 m/s traversal makes draw counts swing 1.3k-10k+ and swamps a
+# few-percent effect.
 auto_enter_world = true
 world_settle_s = 6.0
 hour = 12
@@ -25,6 +29,12 @@ type = "env"
 hour = 12
 minute = 0
 weather = 0
+
+# On foot, out of any vehicle (no damage from a vehicle roll or exit).
+[[step]]
+type = "free_player"
+exit_vehicle = true
+free_move_s = 0.5
 
 [[step]]
 type = "teleport"
@@ -49,18 +59,17 @@ name = "steady_idle"
 settle_s = 2.0
 seconds = 8.0
 
-# Human walking speed (1.5 m/s) for 4 s = 6 m forward on the pavement, no noclip
-# altitude and no vehicle: the streamed working set barely changes.
+# Slow pass back down the street (heading offset 180, ground level z_offset 0),
+# human walking speed 1.5 m/s for 6 s = 9 m. Same direction as the built-in
+# cruise's final leg: it follows the street instead of flying through buildings.
 [[step]]
 type = "glide"
-name = "steady_walk"
-x = -661.28
-y = 477.10
-z = 3.30
-to_x = -667.28
-to_y = 477.10
-to_z = 3.30
+name = "steady_back"
+heading_offset = 180.0
 z_offset = 0.0
 speed = 1.5
+seconds = 6.0
 settle_s = 0.0
 measure = true
+exit_vehicle = false
+free_move_s = 0.0
