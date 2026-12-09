@@ -865,13 +865,130 @@ _CURATED: dict[str, SettingMeta] = {
         rewarms_pipelines=True,
     ),
     # --- Controls, Audio & UI ---
+    "VICTORY_NATIVE_INPUT": SettingMeta(
+        key="VICTORY_NATIVE_INPUT",
+        title="Native PC Keyboard & Mouse",
+        group="Controls, Audio & UI",
+        summary=(
+            "Context-aware PC keyboard and mouse bindings (WASD movement and car throttle, "
+            "direct 1:1 camera, world-map mouse, radial wheels, and aircraft controls)."
+        ),
+        default_label="Default (On)",
+        choice_labels={"0": "Off — Static/fallback pad", "1": "On — Native PC layout"},
+    ),
+    "VICTORY_MOUSE_CAMERA": SettingMeta(
+        key="VICTORY_MOUSE_CAMERA",
+        title="Mouse Camera Mode",
+        group="Controls, Audio & UI",
+        summary=(
+            "Direct injects 1:1 raw mouse motion straight into the game's camera with no "
+            "stick deadzone or smoothing. Stick uses emulated right-stick movement."
+        ),
+        default_label="Default (Direct 1:1)",
+        choice_labels={"direct": "Direct 1:1 — Raw camera hook", "stick": "Stick — Emulated right stick"},
+    ),
+    "VICTORY_MOUSE_SENS": SettingMeta(
+        key="VICTORY_MOUSE_SENS",
+        title="Mouse Sensitivity",
+        group="Controls, Audio & UI",
+        summary="Multiplier for mouse camera look speed (default 1.0).",
+        default_label="Default (1.0)",
+        choice_labels={
+            "0.5": "0.5x (Slow)",
+            "0.75": "0.75x",
+            "1.0": "1.0x (Default)",
+            "1.25": "1.25x",
+            "1.5": "1.5x",
+            "2.0": "2.0x (Fast)",
+        },
+    ),
+    "VICTORY_ADS_SENS": SettingMeta(
+        key="VICTORY_ADS_SENS",
+        title="Mouse ADS Sensitivity",
+        group="Controls, Audio & UI",
+        summary="Sensitivity multiplier while aiming a weapon on foot (0.1 to 2.0).",
+        default_label="Default (1.0)",
+        choice_labels={
+            "0.4": "0.4x (Precise)",
+            "0.6": "0.6x",
+            "0.8": "0.8x",
+            "1.0": "1.0x (Match hip-fire)",
+            "1.25": "1.25x",
+        },
+    ),
+    "VICTORY_MOUSE_INVERT_Y": SettingMeta(
+        key="VICTORY_MOUSE_INVERT_Y",
+        title="Invert Mouse Y Axis",
+        group="Controls, Audio & UI",
+        summary="Flips vertical mouse look up/down.",
+        default_label="Default (Off)",
+        choice_labels={"0": "Off — Standard", "1": "On — Inverted Y"},
+    ),
+    "VICTORY_MAP_MOUSE": SettingMeta(
+        key="VICTORY_MAP_MOUSE",
+        title="World Map Mouse",
+        group="Controls, Audio & UI",
+        summary=(
+            "Full shows a real mouse cursor on the world map with click select, drag pan, "
+            "and cursor-pivot scroll zoom. Wheel keeps scroll zoom only."
+        ),
+        default_label="Default (Full)",
+        choice_labels={
+            "full": "Full — Cursor, drag & zoom",
+            "wheel": "Wheel — Scroll zoom only",
+            "0": "Off — Gamepad map only",
+        },
+    ),
+    "VICTORY_VEHICLE_AUTO_CENTER": SettingMeta(
+        key="VICTORY_VEHICLE_AUTO_CENTER",
+        title="Vehicle Camera Auto-Center",
+        group="Controls, Audio & UI",
+        summary=(
+            "Auto holds the vehicle camera for 1.5 s after mouse movement before re-centering. "
+            "Off disables auto-centering completely. Press F8 in-game to cycle live."
+        ),
+        default_label="Default (Auto)",
+        choice_labels={
+            "auto": "Auto — Hold 1.5s after look",
+            "off": "Off — Never auto-center",
+            "on": "On — Stock auto-center",
+        },
+    ),
+    "VICTORY_LMB_MELEE": SettingMeta(
+        key="VICTORY_LMB_MELEE",
+        title="Left Click Unarmed Melee",
+        group="Controls, Audio & UI",
+        summary="On foot while unarmed, left mouse click also triggers melee punch (X).",
+        default_label="Default (Off)",
+        choice_labels={"0": "Off", "1": "On — LMB punches unarmed"},
+    ),
+    "VICTORY_PROMPTS": SettingMeta(
+        key="VICTORY_PROMPTS",
+        title="On-Screen Button Prompts",
+        group="Controls, Audio & UI",
+        summary=(
+            "Replaces the game's on-screen Xbox icons with PC keyboard keycaps or PlayStation "
+            "button symbols at launch. Auto picks PlayStation for DualSense/DualShock, Xbox for "
+            "Xbox/generic controllers, or PC keycaps for keyboard & mouse."
+        ),
+        default_label="Default (Auto)",
+        choice_labels={
+            "auto": "Auto — Detect controller / DualSense / KB&M",
+            "xbox": "Xbox — Stock icons",
+            "keyboard": "Keyboard — PC keycaps",
+            "playstation": "PlayStation — PS symbols",
+        },
+    ),
     "VICTORY_KBM_PC": SettingMeta(
         key="VICTORY_KBM_PC",
-        title="PC Keyboard & Mouse Controls",
+        title="Static PC Pad Layout (Legacy)",
         group="Controls, Audio & UI",
-        summary="Enables PC-style WASD + mouse camera controls instead of raw console keyboard bindings.",
+        summary=(
+            "Legacy static controller-style PC mapping, only used when Native PC Keyboard & "
+            "Mouse is turned off. Safe to leave off."
+        ),
         default_label="Default (Off)",
-        choice_labels={"0": "Off — Default bindings", "1": "On — PC keyboard & mouse layout"},
+        choice_labels={"0": "Off — Use Native PC layout", "1": "On — Static fallback pad"},
     ),
     "VICTORY_DUALSENSE": SettingMeta(
         key="VICTORY_DUALSENSE",

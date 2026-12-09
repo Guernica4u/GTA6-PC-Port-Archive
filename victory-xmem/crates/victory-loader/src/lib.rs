@@ -24,6 +24,8 @@
 #[cfg(windows)]
 pub mod bench_route;
 #[cfg(windows)]
+pub mod callhook;
+#[cfg(windows)]
 mod console_insn;
 mod crash;
 #[cfg(windows)]

@@ -398,6 +398,18 @@ def detect_changed_setup_steps(
             or path in ("Cargo.toml", "Cargo.lock", "rust-toolchain.toml")
         ):
             needed.add("build")
+            # Matches `crates/victory-shader/build.rs`: any `.rs` change under
+            # `crates/victory-shader/src/` (except `emit/by_hash.rs` and
+            # `emit/by_hash/*`) changes `VICTORY_SHADER_SOURCE_HASH`, invalidating
+            # both translated shaders and the pipeline cache fingerprint.
+            if (
+                path.startswith("crates/victory-shader/src/")
+                and path.endswith(".rs")
+                and path != "crates/victory-shader/src/emit/by_hash.rs"
+                and not path.startswith("crates/victory-shader/src/emit/by_hash/")
+            ):
+                needed.add("shaders")
+                needed.add("warm")
 
     if setup_sh_diff:
         changed_vars = set(_SETUP_VAR_CHANGE_RE.findall(setup_sh_diff))

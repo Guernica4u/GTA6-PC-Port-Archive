@@ -120,7 +120,7 @@ await test('rules from #rules and #automod-notes go into a cached system prompt'
 });
 
 await test('one call judges a batch, with context, and acts on the flagged message only', async () => {
-  const { am, calls } = harness({ flagsFor: (t) => (/exe/.test(t) ? [{}] : []) });
+  const { am, calls } = harness({ flagsFor: (t) => (/exe/.test(t) ? [{ action: 'severe' }] : []) });
   await am.loadRules();
   const ctx = msg('anyone tried the new build?', { author: 'u2' });
   am.observe(ctx, visitor);
@@ -154,10 +154,9 @@ await test('staff, helpers, commands and emoji-only messages are never sent to t
   assert.equal(calls.ai.length, 0);
 });
 
-await test('medium confidence: removed without a warning; left alone for Trusted Testers', async () => {
-  const { am, calls } = harness({ flagsFor: () => [{ confidence: 'medium' }] });
+await test('medium confidence severe: removed without a warning', async () => {
+  const { am, calls } = harness({ flagsFor: () => [{ confidence: 'medium', action: 'severe' }] });
   am.screen(msg('maybe dm me for it idk'), visitor);
-  am.screen(msg('maybe dm me for that thing idk', { author: 'trusted' }), { roles: [TRUSTED_ROLE] });
   await sleep(2800);
   assert.equal(deleted(calls).length, 1);
   assert.equal(calls.warn.length, 0);
@@ -191,7 +190,7 @@ await test('a refusal splits the batch until only the unreadable message is remo
 });
 
 await test('↩️ from staff undoes a case: warning gone, member told, mod-log edited, lesson written to #automod-notes', async () => {
-  const { am, calls } = harness({ flagsFor: () => [{}] });
+  const { am, calls } = harness({ flagsFor: () => [{ action: 'severe' }] });
   await am.loadRules();
   am.screen(msg('can someone give me the game files'), visitor);
   await sleep(2800);
@@ -208,7 +207,7 @@ await test('↩️ from staff undoes a case: warning gone, member told, mod-log 
 });
 
 await test('↩️ from a non-staff member is ignored', async () => {
-  const { am, calls } = harness({ flagsFor: () => [{}] });
+  const { am, calls } = harness({ flagsFor: () => [{ action: 'severe' }] });
   am.screen(msg('send the exe to me now'), visitor);
   await sleep(2800);
   const logId = [...am._test.cases.values()][0].logId;
@@ -217,7 +216,7 @@ await test('↩️ from a non-staff member is ignored', async () => {
 });
 
 await test('appeal accepted by the AI reverses the case; a second appeal is refused', async () => {
-  const { am, calls } = harness({ flagsFor: () => [{}], appealVerdict: { overturn: true, reason: 'It was a joke about the exe name.', reply: 'You were right, sorry.' } });
+  const { am, calls } = harness({ flagsFor: () => [{ action: 'severe' }], appealVerdict: { overturn: true, reason: 'It was a joke about the exe name.', reply: 'You were right, sorry.' } });
   am.screen(msg('lol the exe is called gta6.exe right'), visitor);
   await sleep(2800);
   const k = [...am._test.cases.values()][0];
@@ -228,13 +227,13 @@ await test('appeal accepted by the AI reverses the case; a second appeal is refu
   assert.equal(appealCall.output_config.effort, 'high');
   assert.match(appealCall.messages[0].content, /<removed_message>lol the exe is called gta6\.exe right<\/removed_message>/);
   assert.equal(calls.unwarn.length, 1);
-  assert.match(calls.dm.at(-1).text, /appeal of case `\w+` was accepted: the warning is removed\. You were right, sorry\./);
+  assert.match(calls.dm.at(-1).text, /appeal of case `\w+` was accepted: the warning is removed( and your timeout is lifted)?\. You were right, sorry\./);
   await am.command(dmMsg, null, '!appeal', [k.id, 'again', 'please', 'look', 'at', 'it', 'once', 'more'], (t) => replies.push(t));
   assert.match(replies.at(-1), /already reversed/);
 });
 
 await test('appeal denied keeps the warning and notes it on the case', async () => {
-  const { am, calls } = harness({ flagsFor: () => [{}] });
+  const { am, calls } = harness({ flagsFor: () => [{ action: 'severe' }] });
   am.screen(msg('pls someone upload the dump for me'), visitor);
   await sleep(2800);
   const k = [...am._test.cases.values()][0];
@@ -248,7 +247,7 @@ await test('appeal denied keeps the warning and notes it on the case', async () 
 });
 
 await test('someone else\'s case can\'t be appealed', async () => {
-  const { am } = harness({ flagsFor: () => [{}] });
+  const { am } = harness({ flagsFor: () => [{ action: 'severe' }] });
   am.screen(msg('give me the exe right now'), visitor);
   await sleep(2800);
   const k = [...am._test.cases.values()][0];
@@ -258,7 +257,7 @@ await test('someone else\'s case can\'t be appealed', async () => {
 });
 
 await test('copies of a judged message cost no second call', async () => {
-  const { am, calls } = harness({ flagsFor: (t) => (/exe/.test(t) ? [{}] : []) });
+  const { am, calls } = harness({ flagsFor: (t) => (/exe/.test(t) ? [{ action: 'severe' }] : []) });
   am.screen(msg('who can send me the exe for leila build', { author: 'a' }), visitor);
   await sleep(2800);
   am.screen(msg('who can send me the exe for leila build!!', { author: 'b' }), visitor);
@@ -318,6 +317,19 @@ await test('a banned word never reaches the warning reason (it is shown in chann
   assert.equal(calls.warn[0].reason, 'That word isn\'t allowed in this server.');
 });
 
+await test('ordinary "remove" flags are ignored: only severe breaks are acted on', async () => {
+  const { am, calls } = harness({ flagsFor: () => [{ action: 'remove' }] });
+  await am.loadRules();
+  const m = msg('someone send me the exe pls', { author: 'u9' });
+  am.observe(m, visitor);
+  am.screen(m, visitor);
+  await sleep(2800);
+  assert.equal(calls.ai.length, 1);
+  assert.equal(deleted(calls).length, 0);
+  assert.equal(calls.warn.length, 0);
+  assert.equal(calls.mute.length, 0);
+});
+
 await test('helpers: removed but never warned or timed out', async () => {
   const { am, calls } = harness({ flagsFor: () => [{ action: 'severe' }] });
   await am.enforceRule(msg('magnet:?xt=abc'), { roles: [HELPER_ROLE] }, { label: 'magnet link', reason: 'No magnets.', warn: true });
@@ -329,7 +341,7 @@ await test('helpers: removed but never warned or timed out', async () => {
 });
 
 await test('!automod test, status and pause', async () => {
-  const { am, calls } = harness({ flagsFor: (t) => (/exe/.test(t) ? [{}] : []) });
+  const { am, calls } = harness({ flagsFor: (t) => (/exe/.test(t) ? [{ action: 'severe' }] : []) });
   const replies = [], embeds = [];
   const staff = { roles: [STAFF_ROLE] };
   const m = { author: { id: 'mod' }, guild_id: G, channel_id: GENERAL };

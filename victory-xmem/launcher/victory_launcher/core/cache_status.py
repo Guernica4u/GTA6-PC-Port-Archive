@@ -96,6 +96,9 @@ def detect_log_active_fingerprint(repo: Path) -> str | None:
     for pattern in ("warm-*.log", "play-*.log"):
         matched = sorted(run_dir.glob(pattern), key=lambda p: p.stat().st_mtime, reverse=True)
         candidates.extend(matched[:2])
+    # Always inspect the most recently updated log first so a fresh `./run.sh warm`
+    # log takes precedence over an older `last.log` from an earlier play session.
+    candidates.sort(key=lambda p: p.stat().st_mtime, reverse=True)
 
     seen: set[Path] = set()
     for log_path in candidates:
@@ -112,8 +115,13 @@ def detect_log_active_fingerprint(repo: Path) -> str | None:
                 chunk = fh.read(65536)
         except OSError:
             continue
+        # Exclude the prune-advisory line listing *older* pipeline folders so its
+        # `native-*-<16hex>` entries are never mistaken for the active folder.
+        filtered = "\n".join(
+            line for line in chunk.splitlines() if "folders of pipelines of older keys" not in line
+        )
         for pat in _LOG_FP_PATTERNS:
-            matches = pat.findall(chunk)
+            matches = pat.findall(filtered)
             if matches:
                 return matches[-1]
     return None

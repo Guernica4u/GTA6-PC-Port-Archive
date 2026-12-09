@@ -95,6 +95,18 @@ class VersionControlTests(unittest.TestCase):
             ),
             ["build", "warm"],
         )
+        # Translator source edits change VICTORY_SHADER_SOURCE_HASH even without a manual revision bump,
+        # except emit/by_hash* which build.rs excludes.
+        self.assertEqual(
+            detect_changed_setup_steps(["crates/victory-shader/src/emit/bitcode/opt.rs"]),
+            ["build", "shaders", "warm"],
+        )
+        self.assertEqual(
+            detect_changed_setup_steps(
+                ["crates/victory-shader/src/emit/by_hash.rs", "crates/victory-shader/src/emit/by_hash/extra.rs"]
+            ),
+            ["build"],
+        )
 
     def test_repeatable_one_commit_revert_and_return_on_real_git_repo(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

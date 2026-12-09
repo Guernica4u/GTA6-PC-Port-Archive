@@ -148,8 +148,7 @@ Categories:
 - self_harm: a member saying they may hurt or kill themselves. Always action "support".
 - server_rule: breaks one of the server's own rules below that no category above covers. Name the rule in "rule".
 
-Action:
-- "remove": breaks a rule. The message is removed and the member is warned.
+Action (flag only severe breaks; ordinary rule breaks are left alone, so they are not flagged at all):
 - "severe": slurs aimed at someone, real threats, doxxing, sexual content involving minors, malware, scams. Removed, and the member is timed out.
 - "support": self-harm. Nothing is removed; the member is offered help and staff are told.
 
@@ -428,6 +427,8 @@ export function createAutomod(d) {
       const it = ids.get(f.id);
       if (!it || done.has(f.id)) continue;
       done.add(f.id);
+      // Only severe breaks (and self-harm support) are acted on; ordinary "remove" flags are ignored (owner, 2026-12-09).
+      if (f.action !== 'severe' && f.action !== 'support') { remember(it, null); continue; }
       remember(it, f);
       await apply(it, f).catch((e) => log('automod action failed', e.message));
     }

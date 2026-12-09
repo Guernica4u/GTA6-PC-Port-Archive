@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import shlex
+import struct
 import subprocess
 import tempfile
 import unittest
@@ -27,10 +28,14 @@ from victory_launcher.core.commands import (
     stop_scopes_command,
 )
 from victory_launcher.core.readiness import (
+    LauncherCacheStamps,
     compute_patch_stamp,
+    compute_shader_source_hash,
     compute_source_id_from_rev_parse,
     inspect_readiness,
+    inspect_shader_cache_source_hash,
     record_completed_step_stamp,
+    save_cache_stamps,
     snapshot_stamps_before_checkout,
 )
 from victory_launcher.core.run_conf import RunConfDocument
@@ -379,6 +384,125 @@ class ReadinessAndCommandsTests(unittest.TestCase):
             self.assertFalse(back_rep.shaders_stale)
             self.assertFalse(back_rep.warm_stale)
             self.assertEqual(back_rep.missing_prepare_steps, [])
+
+    def test_shader_source_hash_matches_build_rs_rules_and_detects_vsh2_staleness(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            game = root / "game"
+            repo.mkdir()
+            game.mkdir()
+            (game / "game_scarlett_master.exe").write_bytes(b"game")
+
+            (repo / "run.conf.default").write_text("VICTORY_FSR=\n", encoding="utf-8")
+            (repo / "run.conf").write_text(f"GAME={game}\n", encoding="utf-8")
+            (repo / "deps" / "msvc" / "VC").mkdir(parents=True)
+            (repo / "deps" / "dxc").mkdir(parents=True)
+            (repo / "deps" / "dxc" / "dxil.dll").write_bytes(b"dxil")
+            (repo / "deps" / "mesa-inst" / "share" / "vulkan" / "icd.d").mkdir(parents=True)
+            (repo / "deps" / "mesa-inst" / "share" / "vulkan" / "icd.d" / "radeon_icd.x86_64.json").write_text(
+                "{}", encoding="utf-8"
+            )
+            (repo / "local" / "prefix" / "drive_c" / "windows" / "system32").mkdir(parents=True)
+            (repo / "local" / "prefix" / "drive_c" / "windows" / "system32" / "d3d12.dll").write_bytes(b"d3d12")
+            rel = repo / "target" / "x86_64-pc-windows-msvc" / "release"
+            rel.mkdir(parents=True)
+            (rel / "victory.exe").write_bytes(b"exe")
+            (rel / "victory.source").write_text("0123456789abcdef\n", encoding="utf-8")
+
+            src = repo / "crates" / "victory-shader" / "src"
+            (src / "emit" / "bitcode").mkdir(parents=True)
+            (src / "emit" / "by_hash").mkdir(parents=True)
+            (src / "lib.rs").write_text("pub const TRANSLATOR_VERSION: u32 = 20;\n", encoding="utf-8")
+            (src / "fork.rs").write_text("pub const FORK_TRANSLATOR_REVISION: u32 = 15;\n", encoding="utf-8")
+            (src / "emit" / "shader.rs").write_text("pub const RECORDS_REVISION: u32 = 10;\n", encoding="utf-8")
+            opt_rs = src / "emit" / "bitcode" / "opt.rs"
+            opt_rs.write_text('pub fn opt() -> &\'static str { r#"a // b"# }\n', encoding="utf-8")
+            (src / "emit" / "by_hash.rs").write_text("pub fn rule() -> u64 { 1 }\n", encoding="utf-8")
+            (src / "emit" / "by_hash" / "extra.rs").write_text("pub const X: u64 = 1;\n", encoding="utf-8")
+            (repo / "crates" / "victory-gpu" / "src" / "pipeline").mkdir(parents=True)
+            (repo / "crates" / "victory-gpu" / "src" / "pipeline" / "known.rs").write_text(
+                'pub const SHADOW_REVISION: &str = "shadow-bounds-1";\nconst DESCRIPTOR_ABI: u32 = 1;\n',
+                encoding="utf-8",
+            )
+
+            h1 = compute_shader_source_hash(repo)
+            self.assertEqual(len(h1), 32)
+
+            # Comments, whitespace, and emit/by_hash* edits must NOT change the hash.
+            opt_rs.write_text(
+                '/* outer /* nested */ comment */\n// line comment\npub   fn   opt() -> &\'static str { r#"a // b"# }\n',
+                encoding="utf-8",
+            )
+            (src / "emit" / "by_hash.rs").write_text("pub fn rule() -> u64 { 999 }\n", encoding="utf-8")
+            (src / "emit" / "by_hash" / "extra.rs").write_text("pub const X: u64 = 999;\n", encoding="utf-8")
+            self.assertEqual(compute_shader_source_hash(repo), h1)
+
+            # Write a real VSH2 shader cache file matching h1 and a warmed pipeline folder (NO stamps yet!).
+            def _write_vsh2(source_hash: str) -> None:
+                shard = repo / "local" / "cache" / "shaders" / "aa"
+                shard.mkdir(parents=True, exist_ok=True)
+                payload = b"VSH2" + struct.pack("<I", 32) + source_hash.encode("ascii") + b"\x00" * 16
+                (shard / "deadbeef").write_bytes(payload)
+
+            _write_vsh2(h1)
+            self.assertEqual(inspect_shader_cache_source_hash(repo), h1)
+            pso_dir = repo / "local" / "cache" / "pipelines" / "native-shadow-bounds-1-1111111111111111" / "00"
+            pso_dir.mkdir(parents=True)
+            (pso_dir / "p1.pso").write_bytes(b"p" * 64)
+
+            doc = RunConfDocument.load(repo)
+            rep_ok = inspect_readiness(repo, doc, expected_source_id="0123456789abcdef")
+            self.assertTrue(rep_ok.can_play)
+            self.assertFalse(rep_ok.shaders_stale)
+            self.assertFalse(rep_ok.warm_stale)
+
+            # Legacy stamps (without -h) must not false-positive when disk VSH2 matches.
+            save_cache_stamps(
+                repo,
+                LauncherCacheStamps(
+                    known_shader_keys=["t20-f15-r10"],
+                    last_shader_key="t20-f15-r10",
+                    known_pipeline_folders={"t20-f15-r10|sshadow-bounds-1|d1|m": pso_dir.parent.name},
+                    last_pipeline_key="t20-f15-r10|sshadow-bounds-1|d1|m",
+                ),
+            )
+            rep_legacy = inspect_readiness(repo, doc, expected_source_id="0123456789abcdef")
+            self.assertFalse(rep_legacy.shaders_stale)
+            self.assertFalse(rep_legacy.warm_stale)
+
+            # Now simulate switching to `test` where opt.rs changed WITHOUT bumping FORK_TRANSLATOR_REVISION
+            # and with NO stamps file at all: VSH2 header mismatch must flag BOTH shaders and warm!
+            (repo / "local" / "cache" / ".xmemlauncher-stamps.json").unlink()
+            opt_rs.write_text('pub fn opt() -> &\'static str { r#"changed"# }\n', encoding="utf-8")
+            h2 = compute_shader_source_hash(repo)
+            self.assertNotEqual(h2, h1)
+
+            rep_stale = inspect_readiness(repo, doc, expected_source_id="0123456789abcdef")
+            self.assertTrue(rep_stale.shaders_stale)
+            self.assertTrue(rep_stale.warm_stale)
+            self.assertEqual(rep_stale.missing_prepare_steps, ["shaders", "warm"])
+
+            # Running ./run.sh shaders updates VSH2 headers -> clears shaders_stale, keeps warm_stale pending!
+            _write_vsh2(h2)
+            record_completed_step_stamp(repo, "shaders")
+            os.utime(pso_dir.parent, (900_000.0, 900_000.0))
+            os.utime(pso_dir, (900_000.0, 900_000.0))
+            os.utime(pso_dir / "p1.pso", (900_000.0, 900_000.0))
+            rep_after_shaders = inspect_readiness(repo, doc, expected_source_id="0123456789abcdef")
+            self.assertFalse(rep_after_shaders.shaders_stale)
+            self.assertTrue(rep_after_shaders.warm_stale)
+            self.assertEqual(rep_after_shaders.missing_prepare_steps, ["warm"])
+
+            # Running ./run.sh warm creates a new folder and clears warm_stale.
+            pso_dir2 = repo / "local" / "cache" / "pipelines" / "native-shadow-bounds-1-2222222222222222" / "00"
+            pso_dir2.mkdir(parents=True)
+            (pso_dir2 / "p2.pso").write_bytes(b"q" * 64)
+            record_completed_step_stamp(repo, "warm")
+            rep_warmed = inspect_readiness(repo, doc, expected_source_id="0123456789abcdef")
+            self.assertFalse(rep_warmed.shaders_stale)
+            self.assertFalse(rep_warmed.warm_stale)
+            self.assertEqual(rep_warmed.missing_prepare_steps, [])
 
 
 if __name__ == "__main__":

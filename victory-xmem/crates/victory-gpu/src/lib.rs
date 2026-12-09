@@ -134,7 +134,7 @@ mod records;
 pub mod um;
 
 #[cfg(windows)]
-pub use host::on_failure;
+pub use host::{WindowMessageHandler, on_failure, on_presenter_message};
 /// `victory node-probe` (see `host::node_test`).
 #[cfg(windows)]
 pub use host::node_test::standalone as node_probe;

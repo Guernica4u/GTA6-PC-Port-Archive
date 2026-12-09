@@ -12,15 +12,16 @@
 //! - `F5` switches On-Foot / Driving layouts (`F` auto-toggles); `F2` / `` ` `` / `F6`
 //!   toggles mouse lock; `Esc` releases cursor cleanly; clicking inside re-locks.
 
+use std::ffi::c_void;
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-use std::sync::{LazyLock, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, VK_F2, VK_F5, VK_F6, VK_LBUTTON, VK_MBUTTON, VK_OEM_3, VK_RBUTTON,
+    GetAsyncKeyState, VK_F2, VK_F5, VK_F6, VK_F8, VK_LBUTTON, VK_MBUTTON, VK_OEM_3, VK_RBUTTON,
 };
 use windows_sys::Win32::UI::Input::{
     GetRawInputData, MOUSE_MOVE_ABSOLUTE, MOUSE_VIRTUAL_DESKTOP, RAWINPUT, RAWINPUTDEVICE,
@@ -42,11 +43,13 @@ pub(super) fn native_input() -> bool {
     victory_loader::keyboard_events::native_input()
 }
 
-pub(super) fn enabled() -> bool {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        std::env::var_os("VICTORY_PC_CONTROLS").is_some_and(|s| s == "1") || native_input()
-    })
+pub(crate) fn enabled() -> bool {
+    static ENABLED: LazyLock<bool> = LazyLock::new(|| {
+        std::env::var_os("VICTORY_PC_CONTROLS").is_some_and(|s| s == "1")
+            || native_input()
+            || super::pc_kbm()
+    });
+    *ENABLED
 }
 
 /// Mouse look sensitivity multiplier (`VICTORY_MOUSE_SENS`, default `1.0`).
@@ -61,12 +64,79 @@ pub(super) fn sensitivity() -> f32 {
     *SCALE
 }
 
+/// Look sensitivity multiplier while aiming a weapon on foot (`VICTORY_ADS_SENS`,
+/// `0.1..=2.0`, default `1.0`).
+fn ads_sensitivity() -> f32 {
+    static ADS: LazyLock<f32> = LazyLock::new(|| {
+        std::env::var("VICTORY_ADS_SENS")
+            .ok()
+            .and_then(|s| s.trim().parse::<f32>().ok())
+            .filter(|v| v.is_finite())
+            .unwrap_or(1.0)
+            .clamp(0.1, 2.0)
+    });
+    *ADS
+}
+
+/// Updates whether the player is currently aiming an equipped weapon on foot.
+pub(super) fn set_armed_aiming(aiming: bool) {
+    ARMED_AIMING.store(aiming, Relaxed);
+}
+
+/// Effective sensitivity multiplier for direct 1:1 camera look (`mousehook`).
+pub(crate) fn camera_look_sensitivity() -> f32 {
+    let base = sensitivity();
+    if ARMED_AIMING.load(Relaxed) {
+        base * ads_sensitivity()
+    } else {
+        base
+    }
+}
+
 /// Invert vertical mouse look (`VICTORY_MOUSE_INVERT_Y=1|true|yes|on`).
-fn invert_y() -> bool {
+pub(crate) fn look_invert_y() -> bool {
     static INVERT: LazyLock<bool> = LazyLock::new(|| {
         std::env::var("VICTORY_MOUSE_INVERT_Y").is_ok_and(|v| super::parse_env_flag(&v))
     });
     *INVERT
+}
+
+/// Lock-free check of whether the mouse is currently captured (safe on camera thread).
+pub(crate) fn mouse_captured() -> bool {
+    CAPTURE_ACTIVE.load(Relaxed)
+}
+
+/// True while the player holds Left Alt to steer the 360-degree Right Stick
+/// with the mouse (for swipe/drag/turn minigames), pausing direct 1:1 camera.
+pub(crate) fn right_stick_mouse_active() -> bool {
+    RIGHT_STICK_MOUSE_ACTIVE.load(Relaxed)
+}
+
+pub(super) fn set_right_stick_mouse_active(active: bool) {
+    RIGHT_STICK_MOUSE_ACTIVE.store(active, Relaxed);
+}
+
+/// Refreshes the cached map-open hint and pokes the window thread (`WM_NULL`)
+/// whenever the `F1` settings menu or world map transitions so cursor capture
+/// releases and re-acquires immediately on the window's own Win32 thread.
+pub(super) fn sync_overlay_capture(on_map: bool, f1_open: bool) {
+    MAP_OPEN_HINT.store(on_map, Relaxed);
+    LAST_MAP_POLL_US.store(super::now(), Relaxed);
+    let want_free = f1_open || (on_map && !crate::mapmouse::wheel_only());
+    let captured = CAPTURE_ACTIVE.load(Relaxed);
+    let pending_restore = !want_free
+        && !captured
+        && WANTED.load(Relaxed)
+        && (MAP_RELEASED.load(Relaxed) || MENU_RELEASED.load(Relaxed));
+    if (want_free && captured) || pending_restore {
+        let hwnd = LAST_WINDOW.load(Relaxed) as HWND;
+        if !hwnd.is_null() {
+            // SAFETY: asynchronous no-op wake for the window's own message thread.
+            unsafe {
+                let _ = wm::PostMessageW(hwnd, wm::WM_NULL, 0, 0);
+            }
+        }
+    }
 }
 
 /// Frame-synchronized mouse-to-right-stick integrator.
@@ -219,8 +289,11 @@ pub(super) struct WheelStick {
 }
 
 impl WheelStick {
-    const RADIUS: f32 = 95.0;
-    const DEAD_ZONE: f32 = 0.14;
+    const RADIUS: f32 = 64.0;
+    const DEAD_ZONE: f32 = 0.12;
+    /// Radial deadzone floor matching RAGE's weapon-wheel right-stick threshold
+    /// (~0.24–0.35) so a short mouse flick immediately highlights the target wedge.
+    const OUT_MIN: f32 = 0.40;
 
     pub(super) fn clear(&mut self) {
         self.x = 0.0;
@@ -228,18 +301,28 @@ impl WheelStick {
     }
 
     pub(super) fn step(&mut self, (dx, dy): (i32, i32), sensitivity: f32) -> (f32, f32) {
-        let scale = sensitivity.max(0.2) / Self::RADIUS;
-        self.x += (dx as f32) * scale;
-        self.y -= (dy as f32) * scale;
-        let len = self.x.hypot(self.y);
-        if len > 1.0 {
-            self.x /= len;
-            self.y /= len;
+        if dx != 0 || dy != 0 {
+            let scale = sensitivity.max(0.2) / Self::RADIUS;
+            self.x += (dx as f32) * scale;
+            self.y -= (dy as f32) * scale;
+            let len = self.x.hypot(self.y);
+            if len > 1.0 {
+                self.x /= len;
+                self.y /= len;
+            }
         }
+        let len = self.x.hypot(self.y);
         if len < Self::DEAD_ZONE {
             (0.0, 0.0)
         } else {
-            (self.x, self.y)
+            let clamped = len.min(1.0);
+            let t = ((clamped - Self::DEAD_ZONE) / (1.0 - Self::DEAD_ZONE)).clamp(0.0, 1.0);
+            let mag = Self::OUT_MIN + (1.0 - Self::OUT_MIN) * t;
+            let k = mag / len;
+            (
+                (self.x * k).clamp(-1.0, 1.0),
+                (self.y * k).clamp(-1.0, 1.0),
+            )
         }
     }
 }
@@ -266,21 +349,62 @@ struct Capture {
     motion: Motion,
     raw_delta: (i32, i32),
     wheel: i32,
+    last_raw_wheel: Option<Instant>,
     absolute: Option<(usize, i32, i32)>,
     blocked: u8,
     last_flags: usize,
+    /// Last pad printed by `VICTORY_DEBUG_PAD=1` (log on change, not per poll).
+    last_log: PadState,
+    /// Whether the "not captured" state was already printed.
+    unattached_logged: bool,
 }
 
 static CAPTURE: LazyLock<Mutex<Capture>> = LazyLock::new(|| Mutex::new(Capture::default()));
 static DRIVING: AtomicBool = AtomicBool::new(false);
 static WANTED: AtomicBool = AtomicBool::new(true);
-static RAW: OnceLock<bool> = OnceLock::new();
+static RAW_REGISTERED: AtomicBool = AtomicBool::new(false);
+static RAW_WARNED: AtomicBool = AtomicBool::new(false);
+static CAPTURE_ACTIVE: AtomicBool = AtomicBool::new(false);
+static LAST_WINDOW: AtomicUsize = AtomicUsize::new(0);
+static MAP_RELEASED: AtomicBool = AtomicBool::new(false);
+static MENU_RELEASED: AtomicBool = AtomicBool::new(false);
+static MAP_OPEN_HINT: AtomicBool = AtomicBool::new(false);
+static LAST_MAP_POLL_US: AtomicU64 = AtomicU64::new(0);
+static ARMED_AIMING: AtomicBool = AtomicBool::new(false);
+static RIGHT_STICK_MOUSE_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+const MAP_HINT_MAX_AGE_US: u64 = 50_000;
 
 /// Whether `F` (enter / exit vehicle) also switches the W/S layout between
 /// on foot and driving: on unless `VICTORY_AUTO_DRIVE=0`.
 fn auto_drive() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_AUTO_DRIVE").map_or(true, |v| v.trim() != "0"))
+    static ON: LazyLock<bool> =
+        LazyLock::new(|| std::env::var("VICTORY_AUTO_DRIVE").map_or(true, |v| v.trim() != "0"));
+    *ON
+}
+
+fn ensure_raw_input() -> bool {
+    if RAW_REGISTERED.load(Relaxed) {
+        return true;
+    }
+    let mouse = RAWINPUTDEVICE {
+        usUsagePage: 1,
+        usUsage: 2,
+        dwFlags: 0,
+        hwndTarget: null_mut(),
+    };
+    // SAFETY: one device descriptor of the advertised size. Under Wine, null
+    // target with zero flags follows whichever window in our process has focus.
+    let ok = unsafe { RegisterRawInputDevices(&mouse, 1, size_of::<RAWINPUTDEVICE>() as u32) } != 0;
+    if ok {
+        RAW_REGISTERED.store(true, Relaxed);
+        tracing::info!("mouse: foreground raw mouse input registered");
+    } else if !RAW_WARNED.swap(true, Relaxed) {
+        tracing::warn!(
+            "could not register foreground raw mouse input; using cursor-warp fallback (will retry on focus)"
+        );
+    }
+    ok
 }
 
 pub(in crate::modules) fn install(hwnd: HWND) {
@@ -295,23 +419,8 @@ pub(in crate::modules) fn install(hwnd: HWND) {
         }
         wm::SetPropW(hwnd, w!("victory.pc_controls"), 1usize as _);
     }
-    RAW.get_or_init(|| {
-        let mouse = RAWINPUTDEVICE {
-            usUsagePage: 1,
-            usUsage: 2,
-            dwFlags: 0,
-            hwndTarget: null_mut(),
-        };
-        // SAFETY: one device descriptor of the advertised size.
-        let ok =
-            unsafe { RegisterRawInputDevices(&mouse, 1, size_of::<RAWINPUTDEVICE>() as u32) } != 0;
-        if !ok {
-            tracing::warn!(
-                "could not register foreground raw mouse input; using cursor-warp fallback"
-            );
-        }
-        ok
-    });
+    LAST_WINDOW.store(hwnd as usize, Relaxed);
+    ensure_raw_input();
     acquire(hwnd);
 }
 
@@ -371,7 +480,10 @@ fn recenter(center: POINT) -> POINT {
 }
 
 fn acquire(hwnd: HWND) {
-    if !WANTED.load(Relaxed) {
+    if !WANTED.load(Relaxed)
+        || victory_core::menu::is_open()
+        || crate::mapmouse::active_full()
+    {
         return;
     }
     // SAFETY: queries of the foreground and the supplied window.
@@ -382,6 +494,7 @@ fn acquire(hwnd: HWND) {
     } {
         return;
     }
+    ensure_raw_input();
     let mut state = lock(&CAPTURE);
     if state.window == hwnd as usize {
         return;
@@ -397,6 +510,8 @@ fn acquire(hwnd: HWND) {
         blocked: mouse_buttons(),
         ..Capture::default()
     };
+    LAST_WINDOW.store(hwnd as usize, Relaxed);
+    CAPTURE_ACTIVE.store(true, Relaxed);
     // SAFETY: an integer flag on our own window and a temporary invisible cursor.
     unsafe {
         wm::SetPropW(hwnd, w!("victory.mouse_look"), 1usize as _);
@@ -428,6 +543,8 @@ fn release(hwnd: HWND) {
             wm::SetCursor(wm::LoadCursorW(null_mut(), wm::IDC_ARROW));
         }
     }
+    CAPTURE_ACTIVE.store(false, Relaxed);
+    crate::mousehook::clear_motion();
     state.motion.reset();
     *state = Capture::default();
 }
@@ -435,11 +552,21 @@ fn release(hwnd: HWND) {
 fn toggle_capture(hwnd: HWND) {
     let captured = !WANTED.fetch_xor(true, Relaxed);
     if captured {
+        MAP_RELEASED.store(false, Relaxed);
+        MENU_RELEASED.store(false, Relaxed);
         acquire(hwnd);
     } else {
         release(hwnd);
     }
     tracing::info!(captured, "mouse look capture toggled");
+}
+
+fn wheel_notches(delta: i16) -> i32 {
+    if delta.abs() >= 120 {
+        i32::from(delta / 120)
+    } else {
+        i32::from(delta.signum())
+    }
 }
 
 fn raw_motion(hwnd: HWND, handle: LPARAM) -> bool {
@@ -512,20 +639,22 @@ fn raw_motion(hwnd: HWND, handle: LPARAM) -> bool {
         }
     };
     state.motion.add(dx, dy, now, true);
-    state.raw_delta.0 = state.raw_delta.0.saturating_add(dx.round() as i32);
-    state.raw_delta.1 = state.raw_delta.1.saturating_add(dy.round() as i32);
+    let rdx = dx.round() as i32;
+    let rdy = dy.round() as i32;
+    state.raw_delta.0 = state.raw_delta.0.saturating_add(rdx);
+    state.raw_delta.1 = state.raw_delta.1.saturating_add(rdy);
+    if rdx != 0 || rdy != 0 {
+        crate::vehicle::note_mouse_motion();
+        crate::mousehook::add_motion(rdx, rdy);
+    }
     // Capture scroll wheel notches (RI_MOUSE_WHEEL = 0x0400) for native KB/M mode.
     const RI_MOUSE_WHEEL: u16 = 0x0400;
     // SAFETY: reading union members of RAWMOUSE from valid WM_INPUT packet.
     let btn_flags = unsafe { mouse.Anonymous.Anonymous.usButtonFlags };
     if btn_flags & RI_MOUSE_WHEEL != 0 {
         let delta = unsafe { mouse.Anonymous.Anonymous.usButtonData } as i16;
-        let notches = if delta.abs() >= 120 {
-            i32::from(delta / 120)
-        } else {
-            i32::from(delta.signum())
-        };
-        state.wheel = state.wheel.saturating_add(notches);
+        state.wheel = state.wheel.saturating_add(wheel_notches(delta));
+        state.last_raw_wheel = Some(now);
     }
     // Keep the hidden cursor away from client borders under XWayland/Hyprland so
     // relative motion never stalls against a screen edge.
@@ -547,6 +676,38 @@ fn raw_motion(hwnd: HWND, handle: LPARAM) -> bool {
     true
 }
 
+/// Presenter window callback (`victory_gpu::on_presenter_message`) so raw
+/// input, capture, map mouse, and hotkeys also work if the host falls back to
+/// its own presenter window (`larp-xmem` #2772).
+pub fn presenter_window_message(
+    hwnd: *mut c_void,
+    msg: u32,
+    wp: usize,
+    lp: isize,
+) -> Option<isize> {
+    let hwnd = hwnd as HWND;
+    if !hwnd.is_null() && enabled() {
+        LAST_WINDOW.store(hwnd as usize, Relaxed);
+        ensure_raw_input();
+    }
+    window_message(hwnd, msg, wp, lp)
+}
+
+fn is_map_mouse_message(msg: u32) -> bool {
+    matches!(
+        msg,
+        wm::WM_MOUSEMOVE
+            | wm::WM_LBUTTONDOWN
+            | wm::WM_LBUTTONUP
+            | wm::WM_RBUTTONDOWN
+            | wm::WM_RBUTTONUP
+            | wm::WM_MBUTTONDOWN
+            | wm::WM_MBUTTONUP
+            | wm::WM_XBUTTONDOWN
+            | wm::WM_MOUSEWHEEL
+    )
+}
+
 pub(in crate::modules) fn window_message(
     hwnd: HWND,
     msg: u32,
@@ -556,16 +717,106 @@ pub(in crate::modules) fn window_message(
     if !enabled() {
         return None;
     }
+    if !hwnd.is_null()
+        && !matches!(msg, wm::WM_DESTROY | wm::WM_NCDESTROY)
+        // SAFETY: plain window query.
+        && unsafe { wm::GetAncestor(hwnd, wm::GA_ROOT) == hwnd }
+    {
+        LAST_WINDOW.store(hwnd as usize, Relaxed);
+    }
+
+    // Fast path for high-rate captured WM_INPUT: skip map check if the 8 ms poll
+    // recently confirmed the map is closed.
+    let hint_fresh = {
+        let last = LAST_MAP_POLL_US.load(Relaxed);
+        last != 0 && super::now().saturating_sub(last) <= MAP_HINT_MAX_AGE_US
+    };
+    let on_map = if msg == wm::WM_INPUT
+        && CAPTURE_ACTIVE.load(Relaxed)
+        && !MAP_RELEASED.load(Relaxed)
+        && hint_fresh
+        && !MAP_OPEN_HINT.load(Relaxed)
+    {
+        false
+    } else {
+        crate::mapmouse::is_map_active()
+    };
+
+    let f1_open = victory_core::menu::is_open();
+    if f1_open {
+        if CAPTURE_ACTIVE.load(Relaxed) {
+            release(hwnd);
+            MENU_RELEASED.store(true, Relaxed);
+        }
+    } else if on_map {
+        let wheel_only = crate::mapmouse::wheel_only();
+        if !wheel_only {
+            if CAPTURE_ACTIVE.load(Relaxed) {
+                release(hwnd);
+                MAP_RELEASED.store(true, Relaxed);
+            }
+            if is_map_mouse_message(msg) {
+                crate::mapmouse::on_message(hwnd, msg, wp, lp);
+                return None;
+            }
+        } else if msg == wm::WM_MOUSEWHEEL {
+            crate::mapmouse::on_message(hwnd, msg, wp, lp);
+            return None;
+        }
+    } else if (MAP_RELEASED.load(Relaxed) || MENU_RELEASED.load(Relaxed))
+        && matches!(
+            msg,
+            wm::WM_NULL | wm::WM_MOUSEMOVE | wm::WM_INPUT | wm::WM_LBUTTONDOWN
+        )
+    {
+        MAP_RELEASED.store(false, Relaxed);
+        MENU_RELEASED.store(false, Relaxed);
+        acquire(hwnd);
+    }
+
     match msg {
-        wm::WM_INPUT if raw_motion(hwnd, lp) => {
-            // SAFETY: raw input handled above; Windows requires foreground input cleanup.
-            return Some(unsafe { wm::DefWindowProcW(hwnd, msg, wp, lp) });
+        wm::WM_INPUT => {
+            if WANTED.load(Relaxed) && !CAPTURE_ACTIVE.load(Relaxed) && !f1_open && !on_map {
+                acquire(hwnd);
+            }
+            if raw_motion(hwnd, lp) {
+                // SAFETY: raw input handled above; Windows requires foreground input cleanup.
+                return Some(unsafe { wm::DefWindowProcW(hwnd, msg, wp, lp) });
+            }
+        }
+        wm::WM_MOUSEWHEEL if native_input() => {
+            let mut state = lock(&CAPTURE);
+            // SAFETY: plain foreground query.
+            let fg = unsafe { wm::GetForegroundWindow() } as usize;
+            if state.window != 0 && (state.window == hwnd as usize || state.window == fg) {
+                let now = Instant::now();
+                let raw_recent = state
+                    .last_raw_wheel
+                    .is_some_and(|t| now.duration_since(t) < Duration::from_millis(50));
+                if !raw_recent {
+                    let delta = (wp >> 16) as i16;
+                    state.wheel = state.wheel.saturating_add(wheel_notches(delta));
+                }
+            }
         }
         wm::WM_SETFOCUS => acquire(hwnd),
         wm::WM_ACTIVATE if (wp as u16) != wm::WA_INACTIVE as u16 => acquire(hwnd),
-        wm::WM_ACTIVATEAPP if wp == 0 => release(hwnd),
-        wm::WM_KILLFOCUS | wm::WM_ENTERSIZEMOVE => release(hwnd),
+        wm::WM_ACTIVATEAPP if wp == 0 => {
+            MAP_RELEASED.store(false, Relaxed);
+            MENU_RELEASED.store(false, Relaxed);
+            crate::mapmouse::on_focus_lost();
+            release(hwnd);
+        }
+        wm::WM_KILLFOCUS | wm::WM_ENTERSIZEMOVE => {
+            MAP_RELEASED.store(false, Relaxed);
+            MENU_RELEASED.store(false, Relaxed);
+            crate::mapmouse::on_focus_lost();
+            release(hwnd);
+        }
         wm::WM_LBUTTONDOWN | wm::WM_RBUTTONDOWN => {
+            if f1_open {
+                return None;
+            }
             WANTED.store(true, Relaxed);
             let mut state = lock(&CAPTURE);
             if state.window == hwnd as usize {
@@ -592,7 +843,13 @@ pub(in crate::modules) fn window_message(
             }
         }
         wm::WM_NCDESTROY => {
+            MAP_RELEASED.store(false, Relaxed);
+            MENU_RELEASED.store(false, Relaxed);
+            crate::mapmouse::on_focus_lost();
             release(hwnd);
+            if LAST_WINDOW.load(Relaxed) == hwnd as usize {
+                LAST_WINDOW.store(0, Relaxed);
+            }
             // SAFETY: remove the properties while the title window still exists.
             unsafe {
                 wm::RemovePropW(hwnd, w!("victory.pc_controls"));
@@ -623,7 +880,8 @@ pub(in crate::modules) fn window_message(
             if wp == usize::from(b'F')
                 && lp & (1 << 30) == 0
                 && auto_drive()
-                && !native_input() =>
+                && !native_input()
+                && !crate::vehicle::active() =>
         {
             let driving = !DRIVING.fetch_xor(true, Relaxed);
             tracing::info!(
@@ -653,6 +911,14 @@ pub(in crate::modules) fn window_message(
                     }
                 }
             }
+            return Some(0);
+        }
+        wm::WM_KEYDOWN
+            if wp == usize::from(VK_F8)
+                && lp & (1 << 30) == 0
+                && crate::vehicle::auto_center_hook_active() =>
+        {
+            let _ = crate::vehicle::cycle_auto_center();
             return Some(0);
         }
         wm::WM_KEYDOWN
@@ -706,28 +972,55 @@ fn mouse_pad(pressed: u8, right_x: f32, right_y: f32, driving: bool) -> PadState
 /// (physical gamepad + held keyboard axes), so deceleration, stops, and
 /// direction reversals take effect on the same frame without fighting the
 /// mouse's own previous peak (#878), while never clobbering a physical gamepad.
+/// When `direct_camera` is true (`mousehook::camera_live()`), the camera look
+/// hook already consumed the raw deltas 1:1 so the right stick is left untouched.
 pub(super) fn apply_stick(
+    pad: PadState,
+    stick: [f32; 2],
+    native: bool,
+    in_menu: bool,
+    in_map: bool,
+    in_wheel: bool,
+) -> PadState {
+    apply_stick_with(
+        pad,
+        stick,
+        native,
+        in_menu,
+        in_map,
+        in_wheel,
+        crate::mousehook::camera_live(),
+        right_stick_mouse_active(),
+        crate::mapmouse::active_full(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_stick_with(
     mut pad: PadState,
     [right_x, right_y]: [f32; 2],
     native: bool,
     in_menu: bool,
     in_map: bool,
     in_wheel: bool,
+    direct_camera: bool,
+    right_stick_drag: bool,
+    map_mouse_full: bool,
 ) -> PadState {
+    if right_stick_drag || map_mouse_full {
+        return pad;
+    }
     if native {
-        // (The wheel first, as `State::poll` has it.)
-        if in_wheel {
+        if in_menu && in_map {
+            if right_x.abs() > pad.left_x.abs() {
+                pad.left_x = right_x;
+            }
+            if right_y.abs() > pad.left_y.abs() {
+                pad.left_y = right_y;
+            }
             return pad;
         }
-        if in_menu {
-            if in_map {
-                if right_x.abs() > pad.left_x.abs() {
-                    pad.left_x = right_x;
-                }
-                if right_y.abs() > pad.left_y.abs() {
-                    pad.left_y = right_y;
-                }
-            }
+        if in_wheel || in_menu || direct_camera {
             return pad;
         }
         // Never clobber an active physical gamepad's right stick with zero mouse delta.
@@ -737,6 +1030,9 @@ pub(super) fn apply_stick(
         if right_y.abs() > pad.right_y.abs() {
             pad.right_y = right_y;
         }
+        return pad;
+    }
+    if direct_camera {
         return pad;
     }
     // Replace only the right stick if the keyboard/fallback wasn't holding I/J/K/L,
@@ -762,14 +1058,32 @@ pub(super) fn read_parts(keys: &[KeyState]) -> (PadState, [f32; 2]) {
         state.raw_delta = (0, 0);
         return (PadState::default(), [0.0; 2]);
     }
-    let driving = DRIVING.load(Relaxed);
+    let driving = if crate::vehicle::active() {
+        let d = crate::vehicle::seat() == crate::vehicle::Seat::Driver;
+        DRIVING.store(d, Relaxed);
+        d
+    } else {
+        DRIVING.load(Relaxed)
+    };
     let keyboard = pc_keyboard(keys, driving);
     let mut state = lock(&CAPTURE);
     let window = state.window as HWND;
     // SAFETY: only the focused title receives physical mouse inputs.
     if window.is_null() || unsafe { wm::GetForegroundWindow() } != window {
+        if super::debug_pad() && !state.unattached_logged {
+            // SAFETY: plain query.
+            let foreground = unsafe { wm::GetForegroundWindow() };
+            tracing::info!(
+                captured_window = state.window,
+                foreground_window = foreground as usize,
+                wanted = WANTED.load(Relaxed),
+                "mouse pad: not captured, keyboard only"
+            );
+            state.unattached_logged = true;
+        }
         return (keyboard, [0.0; 2]);
     }
+    state.unattached_logged = false;
     let now = Instant::now();
     // Fallback cursor-warp delta path if WM_INPUT hasn't fired recently (e.g.
     // Wayland/XWayland without relative-pointer raw input).
@@ -786,10 +1100,14 @@ pub(super) fn read_parts(keys: &[KeyState]) -> (PadState, [f32; 2]) {
         // SAFETY: query cursor position inside our focused window.
         if unsafe { wm::GetCursorPos(&mut pos) } != 0 {
             let anchor = state.center.unwrap_or(center);
-            let (dx, dy) = ((pos.x - anchor.x) as f32, (pos.y - anchor.y) as f32);
-            if dx != 0.0 || dy != 0.0 {
-                state.motion.add(dx, dy, now, false);
-                state.center = Some(recenter(center));
+            let (dx, dy) = (pos.x - anchor.x, pos.y - anchor.y);
+            if dx != 0 || dy != 0 {
+                state.motion.add(dx as f32, dy as f32, now, false);
+                crate::vehicle::note_mouse_motion();
+                crate::mousehook::add_motion(dx, dy);
+                let actual = recenter(center);
+                state.pending_warp = Some((actual.x - pos.x, actual.y - pos.y, now));
+                state.center = Some(actual);
             }
         }
     }
@@ -801,6 +1119,21 @@ pub(super) fn read_parts(keys: &[KeyState]) -> (PadState, [f32; 2]) {
     let stick = state.motion.last_stick;
     let base = merged(keyboard, mouse_pad(pressed, 0.0, 0.0, driving));
     let pad = apply_stick(base, stick, false, false, false, false);
+    if super::debug_pad() && pad != state.last_log {
+        let mut held_keys: Vec<u8> = keys.iter().map(|k| k.virtual_key).collect();
+        held_keys.sort_unstable();
+        tracing::info!(
+            pressed,
+            blocked = state.blocked,
+            driving,
+            buttons = format_args!("{:#x}", pad.buttons),
+            lt = pad.left_trigger,
+            rt = pad.right_trigger,
+            keys = ?held_keys,
+            "pc mouse pad"
+        );
+        state.last_log = pad;
+    }
     let flags = pad.buttons as usize
         | (usize::from(pad.left_trigger > 0.0) << 16)
         | (usize::from(pad.right_trigger > 0.0) << 17)
@@ -850,7 +1183,11 @@ pub(super) fn read_native() -> NativeMouse {
                 state.motion.add(dx as f32, dy as f32, now, false);
                 state.raw_delta.0 = state.raw_delta.0.saturating_add(dx);
                 state.raw_delta.1 = state.raw_delta.1.saturating_add(dy);
-                state.center = Some(recenter(center));
+                crate::vehicle::note_mouse_motion();
+                crate::mousehook::add_motion(dx, dy);
+                let actual = recenter(center);
+                state.pending_warp = Some((actual.x - pos.x, actual.y - pos.y, now));
+                state.center = Some(actual);
             }
         }
     }
@@ -885,11 +1222,13 @@ pub(super) fn sample_for_frame(base: PadState) -> PadState {
     }
     let stick = state
         .motion
-        .sample_frame(Instant::now(), sensitivity(), invert_y());
+        .sample_frame(Instant::now(), camera_look_sensitivity(), look_invert_y());
     let native = native_input();
     let in_menu = native && victory_loader::keyboard_events::IN_MENU.load(Relaxed);
     let in_map = native && victory_loader::keyboard_events::IN_MAP.load(Relaxed);
-    let in_wheel = native && victory_loader::keyboard_events::IN_WHEEL.load(Relaxed);
+    let in_wheel = native
+        && (victory_loader::keyboard_events::IN_WHEEL.load(Relaxed)
+            || crate::mousehook::radial_wheel_open());
     apply_stick(base, stick, native, in_menu, in_map, in_wheel)
 }
 
@@ -953,5 +1292,41 @@ mod tests {
         assert_eq!((pause.left_x, pause.right_x), (0.0, 0.0));
         let wheel = apply_stick(idle, [0.50, -0.25], true, false, false, true);
         assert_eq!((wheel.left_x, wheel.right_x), (0.0, 0.0));
+
+        // Direct 1:1 mouse camera, right-stick drag, and full map mouse suppress
+        // emulated stick overlay so camera / map never double-turn.
+        let direct = apply_stick_with(idle, [0.80, -0.40], true, false, false, false, true, false, false);
+        assert_eq!((direct.right_x, direct.right_y), (0.0, 0.0));
+        let drag = apply_stick_with(idle, [0.80, -0.40], true, false, false, false, false, true, false);
+        assert_eq!((drag.right_x, drag.right_y), (0.0, 0.0));
+        let map_full = apply_stick_with(idle, [0.80, -0.40], true, true, true, false, false, false, true);
+        assert_eq!((map_full.left_x, map_full.left_y), (0.0, 0.0));
+    }
+
+    #[test]
+    fn wheel_stick_clears_radial_deadzone_and_holds_direction() {
+        let mut ws = WheelStick::default();
+        assert_eq!(ws.step((2, 0), 1.0), (0.0, 0.0));
+        // Gentle flick to the right (~16 px) clears RAGE's ~0.35 radial wheel deadzone.
+        let (rx, ry) = ws.step((16, 0), 1.0);
+        assert!(rx >= 0.45 && ry.abs() < 1e-5, "got ({rx}, {ry})");
+        // Holding still keeps the selected wedge active.
+        assert_eq!(ws.step((0, 0), 1.0), (rx, ry));
+        // Diagonal deflection past unit circle stays bit-exact across idle polls (no 1-ULP drift).
+        let (dx, dy) = ws.step((100, -100), 1.0);
+        for _ in 0..8 {
+            let (nx, ny) = ws.step((0, 0), 1.0);
+            assert_eq!(nx.to_bits(), dx.to_bits());
+            assert_eq!(ny.to_bits(), dy.to_bits());
+        }
+    }
+
+    #[test]
+    fn wheel_notches_handles_standard_and_fine_scrolls() {
+        assert_eq!(wheel_notches(120), 1);
+        assert_eq!(wheel_notches(-240), -2);
+        assert_eq!(wheel_notches(30), 1);
+        assert_eq!(wheel_notches(-15), -1);
+        assert_eq!(wheel_notches(0), 0);
     }
 }

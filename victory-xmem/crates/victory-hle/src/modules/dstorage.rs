@@ -1548,7 +1548,11 @@ fn execute_with_queued(
         Some(tables) => bcpack::decode(bc, &source, out, tables)
             .map(|()| out.len())
             .map_err(|e| fail(INVALID_DATA, &e.to_string())),
-        None => inflate(&source, out).map_err(|hr| fail(hr, "zlib")),
+        None => {
+            let written = inflate(&source, out).map_err(|hr| fail(hr, "zlib"))?;
+            super::gameinput::prompts::rewrite(&mut out[..written]);
+            Ok(written)
+        }
     })?;
     tracing::trace!(
         options = format_args!("{options:#x}"),

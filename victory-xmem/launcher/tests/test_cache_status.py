@@ -120,6 +120,36 @@ class CacheStatusTests(unittest.TestCase):
             assert report.active_folder is not None
             self.assertEqual(report.active_folder.key_hash, "aaaaaaaa11111111")
 
+    def test_newer_warm_log_beats_older_last_log_and_ignores_prune_list(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            pipes = repo / "local" / "cache" / "pipelines"
+            pipes.mkdir(parents=True)
+            run_dir = repo / "local" / "run"
+            run_dir.mkdir(parents=True)
+
+            old_last = run_dir / "last.log"
+            old_last.write_text(
+                "99580 pipelines known, 99580 made before (aaaaaaaa11111111), 0 bad\n",
+                encoding="utf-8",
+            )
+            os.utime(old_last, (1_700_000_000, 1_700_000_000))
+
+            newer_warm = run_dir / "warm-test.log"
+            newer_warm.write_text(
+                "99872 pipelines known, 0 made before (bbbbbbbb22222222), 0 bad\n"
+                "1 folders of pipelines of older keys are kept beside this one (native-rev-aaaaaaaa11111111)\n",
+                encoding="utf-8",
+            )
+            os.utime(newer_warm, (1_700_100_000, 1_700_100_000))
+
+            self._make_native_folder(pipes, "native-rev-aaaaaaaa11111111", pso_count=4, mtime=1_700_000_000)
+            self._make_native_folder(pipes, "native-rev-bbbbbbbb22222222", pso_count=4, mtime=1_700_100_000)
+
+            report = inspect_cache(repo)
+            assert report.active_folder is not None
+            self.assertEqual(report.active_folder.key_hash, "bbbbbbbb22222222")
+
     def test_refuses_path_traversal_and_symlinks(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)

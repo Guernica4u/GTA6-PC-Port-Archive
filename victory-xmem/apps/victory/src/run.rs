@@ -444,6 +444,15 @@ pub fn run(
         // SAFETY: as above.
         unsafe { victory_loader::range_allocator::apply(image.base(), size) };
         hooks::install(&hash, image.base());
+        // Direct 1:1 mouse camera, native world-map mouse, and vehicle seat /
+        // camera auto-center hooks (build 1.0.2.1 only; every site verified).
+        // SAFETY: mapped title image at `image.base()`; no title thread runs yet.
+        unsafe {
+            victory_hle::mousehook::install(image.base());
+            victory_hle::mapmouse::install(image.base());
+            victory_hle::vehicle::install(&hash, image.base());
+        }
+        victory_hle::install_presenter_window_handler();
     }
     // A fixed benchmark route (VICTORY_BENCH_ROUTE=downtown|drive, off
     // without it): the game's script tick hooked to take the player along.

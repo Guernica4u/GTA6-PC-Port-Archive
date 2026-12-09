@@ -395,8 +395,57 @@ VICTORY_HW_RT_WHY=
 
 # group: Misc
 
-# PC-style keyboard and mouse controls (see Controls in the README).
-# label: PC keyboard and mouse
+# Context-aware PC keyboard & mouse bindings (config/native-keys.default.txt).
+# 0 falls back to the static pad table (or VICTORY_KBM_PC=1 if set).
+# label: Native PC keyboard & mouse
+VICTORY_NATIVE_INPUT=1
+
+# Mouse camera look mode: direct (1:1 raw look hook, no stick deadzone or
+# smoothing) or stick (emulated right stick). Hold Left Alt for 360° stick drag.
+# choices: direct|stick
+# label: Mouse camera mode
+VICTORY_MOUSE_CAMERA=direct
+
+# Mouse look sensitivity multiplier (default 1.0).
+# choices: 0.5|0.75|1.0|1.25|1.5|2.0
+# label: Mouse sensitivity
+VICTORY_MOUSE_SENS=1.0
+
+# Look sensitivity multiplier while aiming a weapon on foot (0.1 to 2.0).
+# choices: 0.4|0.6|0.8|1.0|1.25
+# label: Mouse ADS sensitivity
+VICTORY_ADS_SENS=1.0
+
+# Invert vertical mouse look.
+# label: Invert mouse Y
+VICTORY_MOUSE_INVERT_Y=
+
+# World map mouse control: full (real cursor, click, drag pan, wheel zoom),
+# wheel (scroll zoom only), or 0 (off).
+# choices: full|wheel|0
+# label: World map mouse
+VICTORY_MAP_MOUSE=full
+
+# Vehicle camera auto-center: auto (holds 1.5 s after mouse movement), off
+# (never auto-centers), or on (stock behavior). Press F8 in-game to cycle.
+# choices: auto|off|on
+# label: Vehicle camera auto-center
+VICTORY_VEHICLE_AUTO_CENTER=auto
+
+# On foot while unarmed, left mouse click also presses melee punch (X).
+# label: LMB unarmed melee
+VICTORY_LMB_MELEE=
+
+# On-screen button prompts: auto (default: PlayStation for DualSense/DualShock,
+# Xbox for Xbox/generic gamepads, keyboard keycaps otherwise), xbox (stock),
+# keyboard (PC keycaps), or playstation (PS symbols).
+# choices: auto|xbox|keyboard|playstation
+# label: Button prompts
+VICTORY_PROMPTS=auto
+
+# Legacy static PC controller layout (only used when VICTORY_NATIVE_INPUT=0;
+# setting this alone keeps Native PC keyboard & mouse active).
+# label: Static PC pad layout
 VICTORY_KBM_PC=
 
 # A DualSense on USB: the PS5 build's light bar, adaptive triggers and haptics
