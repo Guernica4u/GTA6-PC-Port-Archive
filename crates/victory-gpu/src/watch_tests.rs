@@ -3392,3 +3392,44 @@ mod kernel_write_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod claim_park_tests {
+    use super::*;
+
+    #[test]
+    fn a_sleeping_claim_waiter_goes_on_once_the_claim_is_let_go() {
+        // A block far above any other test's.
+        let block = (1 << 31) - 7;
+        let held = Claims::wait_for(&[block]);
+        let (went_on, gone) = std::sync::mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            let mut sleeps = 0u32;
+            while BUSY.has(block) {
+                park_for(block);
+                sleeps += 1;
+            }
+            went_on.send(()).unwrap();
+            sleeps
+        });
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        assert!(
+            gone.try_recv().is_err(),
+            "the waiter went on while the claim was held"
+        );
+        drop(held);
+        gone.recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the waiter never went on");
+        assert!(waiter.join().unwrap() >= 1);
+        assert!(!BUSY.has(block));
+    }
+
+    #[test]
+    fn claim_waiters_sleep_after_50_us_unless_told_otherwise() {
+        let us = std::time::Duration::from_micros;
+        assert_eq!(claim_park_from(None), Some(us(50)));
+        assert_eq!(claim_park_from(Some("x")), Some(us(50)));
+        assert_eq!(claim_park_from(Some(" 200 ")), Some(us(200)));
+        assert_eq!(claim_park_from(Some("0")), None);
+    }
+}

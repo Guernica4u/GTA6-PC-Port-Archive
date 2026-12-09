@@ -2644,11 +2644,22 @@ struct Claims(Vec<usize>);
 impl Claims {
     /// The claims of `blocks` (in order, each once), waited for one after
     /// the other: who waits holds only claims of lower blocks.
+    ///
+    /// A waiter that has yielded for [`claim_park`] (50 us unless
+    /// `VICTORY_CLAIM_PARK=<microseconds>`; `0`: never) sleeps until the
+    /// claim is let go ([`park_for`]) instead of yielding on. Yielding
+    /// waiters of a higher priority than the holder kept every core busy,
+    /// and the holder, preempted inside its `VirtualProtect`, stayed ready
+    /// until Windows' starvation boost, ~3 s later (freezes of 2.4-3.0 s in
+    /// fast flights over the city).
     fn wait_for(blocks: &[usize]) -> Claims {
         debug_assert!(blocks.windows(2).all(|w| w[0] < w[1]));
+        let park = claim_park();
         let mut spun = 0u64;
+        let mut parked = 0u64;
         for &block in blocks {
             let mut tries = 0u32;
+            let mut yielding: Option<std::time::Instant> = None;
             loop {
                 if !BUSY.has(block) && BUSY.try_set(block) {
                     break;
@@ -2657,6 +2668,14 @@ impl Claims {
                 spun += 1;
                 if tries < 64 {
                     std::hint::spin_loop();
+                } else if let Some(after) = park
+                    && yielding
+                        .get_or_insert_with(std::time::Instant::now)
+                        .elapsed()
+                        >= after
+                {
+                    park_for(block);
+                    parked += 1;
                 } else {
                     // Another thread's `VirtualProtect` of the block.
                     std::thread::yield_now();
@@ -2665,6 +2684,9 @@ impl Claims {
         }
         if spun != 0 {
             port6_count(P6_CLAIM_SPINS, spun);
+        }
+        if parked != 0 {
+            port6_count(P6_CLAIM_PARKS, parked);
         }
         Claims(blocks.to_vec())
     }
@@ -2693,6 +2715,7 @@ impl Claims {
         if self.0.last() == Some(&block) {
             self.0.pop();
             BUSY.clear(block);
+            unpark(block);
         }
     }
 }
@@ -2701,16 +2724,86 @@ impl Drop for Claims {
     fn drop(&mut self) {
         for &block in &self.0 {
             BUSY.clear(block);
+            unpark(block);
         }
     }
+}
+
+/// How long a claim's waiter yields before it sleeps: 50 us, or
+/// `VICTORY_CLAIM_PARK=<microseconds>`; `0` (none): it yields until it has
+/// the claim, as before.
+fn claim_park() -> Option<std::time::Duration> {
+    static PARK: std::sync::OnceLock<Option<std::time::Duration>> = std::sync::OnceLock::new();
+    *PARK.get_or_init(|| claim_park_from(std::env::var("VICTORY_CLAIM_PARK").ok().as_deref()))
+}
+
+/// [`claim_park`]'s reading of the switch's value (unset or not a number:
+/// the default).
+fn claim_park_from(value: Option<&str>) -> Option<std::time::Duration> {
+    match value.and_then(|v| v.trim().parse::<u64>().ok()) {
+        Some(0) => None,
+        Some(us) => Some(std::time::Duration::from_micros(us)),
+        None => Some(std::time::Duration::from_micros(50)),
+    }
+}
+
+/// Claim waiters asleep in [`park_for`]: who lets a claim go wakes the word
+/// only while there are some.
+static PARKED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Sleeps until the word of [`BUSY`] that holds `block`'s bit changes, at
+/// most 1 ms: [`unpark`] wakes it when a claim there is let go.
+#[cfg(windows)]
+fn park_for(block: usize) {
+    use std::sync::atomic::Ordering::SeqCst;
+    let Some(word) = BUSY.word_of(block) else {
+        std::thread::yield_now();
+        return;
+    };
+    PARKED.fetch_add(1, SeqCst);
+    // Read after the count: a holder that clears the bit later sees the count
+    // and wakes the word; one that cleared it already shows here.
+    let seen = word.load(SeqCst);
+    if seen & (1 << (block % 64)) != 0 {
+        // SAFETY: the word lives as long as the process (pieces of `Bits` are
+        // never freed) and `seen` for the call.
+        unsafe {
+            windows_sys::Win32::System::Threading::WaitOnAddress(
+                word.as_ptr().cast(),
+                std::ptr::from_ref(&seen).cast(),
+                std::mem::size_of::<u64>(),
+                1,
+            );
+        }
+    }
+    PARKED.fetch_sub(1, SeqCst);
+}
+
+#[cfg(not(windows))]
+fn park_for(_block: usize) {
+    std::thread::sleep(std::time::Duration::from_micros(100));
+}
+
+/// Wakes the claim waiters asleep on `block`'s word of [`BUSY`], if any.
+fn unpark(block: usize) {
+    if PARKED.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+        return;
+    }
+    #[cfg(windows)]
+    if let Some(word) = BUSY.word_of(block) {
+        // SAFETY: as in `park_for`.
+        unsafe { windows_sys::Win32::System::Threading::WakeByAddressAll(word.as_ptr().cast()) };
+    }
+    #[cfg(not(windows))]
+    let _ = block;
 }
 
 /// Renderer port #6's counts since the last line: faults opened under the
 /// shared lock; nanoseconds they waited for the lock; refreshes' guards
 /// done shared; blocks a refresh could not claim (left written); spins for
 /// claims; blocks rested longer for being hot; kernel askings left out for
-/// view memory; blocks found hot.
-static PORT6: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
+/// view memory; blocks found hot; sleeps of claim waiters.
+static PORT6: [std::sync::atomic::AtomicU64; 9] = [const { std::sync::atomic::AtomicU64::new(0) }; 9];
 const P6_FAULTS: usize = 0;
 const P6_FAULT_WAIT_NS: usize = 1;
 const P6_GUARDS: usize = 2;
@@ -2719,6 +2812,7 @@ const P6_CLAIM_SPINS: usize = 4;
 const P6_RESTED_HOT: usize = 5;
 const P6_NOT_ASKED: usize = 6;
 const P6_HOT: usize = 7;
+const P6_CLAIM_PARKS: usize = 8;
 
 fn port6_count(what: usize, n: u64) {
     PORT6[what].fetch_add(n, std::sync::atomic::Ordering::Relaxed);
@@ -2756,13 +2850,15 @@ pub(crate) fn port_guard_line(frames: f64) {
     }
     tracing::info!(
         "renderer port 6 (VICTORY_PORT_GUARD=1) per frame: faults opened under the shared lock {:.1} ({:.2} ms waiting for it), \
-         refreshes' guards done shared {:.1}, blocks left written for want of their claim {:.1}, spins for claims {:.0}; \
+         refreshes' guards done shared {:.1}, blocks left written for want of their claim {:.1}, spins for claims {:.0}, \
+         sleeps for claims {:.1} (VICTORY_CLAIM_PARK); \
          blocks found hot {:.1}, rests longer for it {:.1} (VICTORY_GUARD_HOT); kernel askings left out for view memory {:.1}",
         n[P6_FAULTS],
         n[P6_FAULT_WAIT_NS] / 1e6,
         n[P6_GUARDS],
         n[P6_CLAIMS_MISSED],
         n[P6_CLAIM_SPINS],
+        n[P6_CLAIM_PARKS],
         n[P6_HOT],
         n[P6_RESTED_HOT],
         n[P6_NOT_ASKED],
@@ -2953,6 +3049,12 @@ impl Bits {
         if let Some(piece) = self.piece(word) {
             piece[word % Bits::WORDS].fetch_or(1 << (block % 64), SeqCst);
         }
+    }
+
+    /// The word that holds `block`'s bit, once its piece is made.
+    fn word_of(&self, block: usize) -> Option<&std::sync::atomic::AtomicU64> {
+        let word = block / 64;
+        self.piece(word).map(|piece| &piece[word % Bits::WORDS])
     }
 
     /// Lock-free read-only check (no atomic RMW / cache-line invalidation).
