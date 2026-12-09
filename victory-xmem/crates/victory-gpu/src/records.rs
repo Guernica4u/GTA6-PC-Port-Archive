@@ -463,7 +463,10 @@ static TSHARP_SYNC: RwLock<()> = RwLock::new(());
 /// without waking worker threads or scanning the 6.29 MiB `cells` array.
 /// Overflow fallback (only if a hot shared texture bound in `>= 7` view slots
 /// changed): scans only active 64-slot blocks marked in `HEAP_COPY_HAS_TEX`
-/// across worker threads.
+/// inline on the calling thread. Must NEVER call `jobs::each_view(true, ...)`
+/// while holding `TSHARP_SYNC.write()`, because `process_runs` holds
+/// `POOLS[1].turn` across `each_view` while acquiring `TSHARP_SYNC.read()`
+/// per chunk (#924 AB-BA deadlock).
 fn propagate_dirty_tsharps(at: usize, count: u32, cells: &[AtomicU32]) {
     let _lock = TSHARP_SYNC.write().unwrap_or_else(|e| e.into_inner());
     if !TSHARP_ANY_DIRTY.swap(false, AcqRel) {
@@ -540,40 +543,33 @@ fn propagate_dirty_tsharps(at: usize, count: u32, cells: &[AtomicU32]) {
         return;
     }
     let tex_words = len.div_ceil(64).div_ceil(64).min(HEAP_COPY_TEX_WORDS);
-    let jobs = 6usize.min(tex_words.div_ceil(16)).max(1);
-    let per_job = tex_words.div_ceil(jobs);
     if overflow_n <= overflow_small.len() {
         let mut descs = [[0u32; 8]; 8];
         for i in 0..overflow_n {
             descs[i] = read_canon_desc(overflow_small[i], null_tsharp);
         }
         let small_slice = &overflow_small[..overflow_n];
-        let descs_ref = &descs;
-        crate::jobs::each_view(true, jobs, &|job| {
-            let w_lo = job * per_job;
-            let w_hi = (w_lo + per_job).min(tex_words);
-            for w_idx in w_lo..w_hi {
-                let mut mask = HEAP_COPY_HAS_TEX[w_idx].load(Acquire);
-                while mask != 0 {
-                    let b = mask.trailing_zeros() as usize;
-                    mask &= mask - 1;
-                    let lo = ((w_idx << 6) | b) << 6;
-                    let hi = (lo + 64).min(len);
-                    for index in lo..hi {
-                        let cslot = cells[index].load(Relaxed);
-                        if cslot >= min_slot && cslot <= max_slot {
-                            for (i, &target) in small_slice.iter().enumerate() {
-                                if cslot == target {
-                                    // SAFETY: `tdst_base + index * 32` is mapped in `HostHeap`'s `T#` mirror.
-                                    unsafe { write_slot_32(tdst_base + index * 32, &descs_ref[i]) };
-                                    break;
-                                }
+        for w_idx in 0..tex_words {
+            let mut mask = HEAP_COPY_HAS_TEX[w_idx].load(Acquire);
+            while mask != 0 {
+                let b = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                let lo = ((w_idx << 6) | b) << 6;
+                let hi = (lo + 64).min(len);
+                for index in lo..hi {
+                    let cslot = cells[index].load(Relaxed);
+                    if cslot >= min_slot && cslot <= max_slot {
+                        for (i, &target) in small_slice.iter().enumerate() {
+                            if cslot == target {
+                                // SAFETY: `tdst_base + index * 32` is mapped in `HostHeap`'s `T#` mirror.
+                                unsafe { write_slot_32(tdst_base + index * 32, &descs[i]) };
+                                break;
                             }
                         }
                     }
                 }
             }
-        });
+        }
     } else {
         const WORDS: usize = SLOTS as usize / 64;
         static SCRATCH: OnceLock<Mutex<Box<[u64]>>> = OnceLock::new();
@@ -589,32 +585,27 @@ fn propagate_dirty_tsharps(at: usize, count: u32, cells: &[AtomicU32]) {
             }
             dirty[w] |= 1u64 << (cslot & 63);
         }
-        let dirty_ref: &[u64] = &dirty;
-        crate::jobs::each_view(true, jobs, &|job| {
-            let w_lo = job * per_job;
-            let w_hi = (w_lo + per_job).min(tex_words);
-            for w_idx in w_lo..w_hi {
-                let mut mask = HEAP_COPY_HAS_TEX[w_idx].load(Acquire);
-                while mask != 0 {
-                    let b = mask.trailing_zeros() as usize;
-                    mask &= mask - 1;
-                    let lo = ((w_idx << 6) | b) << 6;
-                    let hi = (lo + 64).min(len);
-                    for index in lo..hi {
-                        let cslot = cells[index].load(Relaxed);
-                        if cslot >= min_slot && cslot <= max_slot {
-                            // SAFETY: `cslot <= max_slot < SLOTS`, so `(cslot >> 6) < WORDS`.
-                            let w = unsafe { *dirty_ref.get_unchecked((cslot >> 6) as usize) };
-                            if (w >> (cslot & 63)) & 1 != 0 {
-                                let desc = read_canon_desc(cslot, null_tsharp);
-                                // SAFETY: `tdst_base + index * 32` is mapped in `HostHeap`'s `T#` mirror.
-                                unsafe { write_slot_32(tdst_base + index * 32, &desc) };
-                            }
+        for w_idx in 0..tex_words {
+            let mut mask = HEAP_COPY_HAS_TEX[w_idx].load(Acquire);
+            while mask != 0 {
+                let b = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                let lo = ((w_idx << 6) | b) << 6;
+                let hi = (lo + 64).min(len);
+                for index in lo..hi {
+                    let cslot = cells[index].load(Relaxed);
+                    if cslot >= min_slot && cslot <= max_slot {
+                        // SAFETY: `cslot <= max_slot < SLOTS`, so `(cslot >> 6) < WORDS`.
+                        let w = unsafe { *dirty.get_unchecked((cslot >> 6) as usize) };
+                        if (w >> (cslot & 63)) & 1 != 0 {
+                            let desc = read_canon_desc(cslot, null_tsharp);
+                            // SAFETY: `tdst_base + index * 32` is mapped in `HostHeap`'s `T#` mirror.
+                            unsafe { write_slot_32(tdst_base + index * 32, &desc) };
                         }
                     }
                 }
             }
-        });
+        }
         for w_idx in dirty_words {
             dirty[w_idx] = 0;
         }
@@ -3485,5 +3476,68 @@ mod tests {
         for i in 0..8u32 {
             reset_tsharp_hints(BASE_CSLOT + i);
         }
+    }
+
+    #[test]
+    fn tsharp_overflow_propagation_never_deadlocks_against_records_pool() {
+        // Regression test for #924: `process_runs` holds `jobs::POOLS[1].turn`
+        // across `each_view(true, jobs >= 2, ...)` while acquiring `TSHARP_SYNC.read()`
+        // per chunk, so `propagate_dirty_tsharps` (holding `TSHARP_SYNC.write()`)
+        // must never re-enter `jobs::each_view(true, ...)` on the overflow path
+        // (`len >= 131_072` -> `tex_words >= 32` -> previously `jobs >= 2`).
+        const OVERFLOW_CSLOT: u32 = SLOTS - 16;
+        const HEAP_LEN: usize = 131_072;
+        const ROUNDS: u32 = 200;
+
+        let mut backing = vec![[0u32; 8]; HEAP_LEN];
+        let tdst_base = backing.as_mut_ptr() as usize;
+        let tdelta = victory_shader::emit::TSHARP_DELTA as usize * 32;
+        let at = tdst_base.wrapping_sub(tdelta);
+        let cells: Vec<AtomicU32> = (0..HEAP_LEN).map(|_| AtomicU32::new(0)).collect();
+
+        reset_tsharp_hints(OVERFLOW_CSLOT);
+        // Bind >6 slots to force `TSHARP_HINTS_OVERFLOW` and span multiple tex words.
+        let targets = [0usize, 64, 4096, 8192, 16384, 32768, 65536, 131008];
+        for &idx in &targets {
+            cells[idx].store(OVERFLOW_CSLOT, Release);
+            record_tsharp_hint(OVERFLOW_CSLOT, idx as u32);
+            mark_heap_copy_has_tex(idx);
+        }
+
+        let done = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            let done_ref = &done;
+            let pool_worker = s.spawn(move || {
+                while !done_ref.load(Acquire) {
+                    crate::jobs::each_view(true, 4, &|_| {
+                        for _ in 0..8 {
+                            let _r = TSHARP_SYNC.read().unwrap_or_else(|e| e.into_inner());
+                            std::thread::yield_now();
+                        }
+                    });
+                }
+            });
+
+            for r in 1..=ROUNDS {
+                let desc = [OVERFLOW_CSLOT, r, 0xCAFE_BABE, 0, 0, 0, 0, 0];
+                on_canon_descriptor_write(OVERFLOW_CSLOT, desc);
+                let w = (OVERFLOW_CSLOT >> 6) as usize;
+                TSHARP_DIRTY_CSLOTS[w].fetch_or(1u64 << (OVERFLOW_CSLOT & 63), AcqRel);
+                TSHARP_DIRTY_L1[w >> 6].fetch_or(1u64 << (w & 63), AcqRel);
+                TSHARP_ANY_DIRTY.store(true, Release);
+                propagate_dirty_tsharps(at, HEAP_LEN as u32, &cells);
+            }
+            done.store(true, Release);
+            pool_worker.join().unwrap();
+        });
+
+        let expected = [OVERFLOW_CSLOT, ROUNDS, 0xCAFE_BABE, 0, 0, 0, 0, 0];
+        for &idx in &targets {
+            assert_eq!(
+                backing[idx], expected,
+                "overflow propagation missed slot {idx}"
+            );
+        }
+        reset_tsharp_hints(OVERFLOW_CSLOT);
     }
 }

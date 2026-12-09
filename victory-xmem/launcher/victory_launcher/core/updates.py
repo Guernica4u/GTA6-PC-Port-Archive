@@ -10,6 +10,9 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import Enum
 
+# Periodic background repository update poll interval (10 minutes).
+UPDATE_CHECK_INTERVAL_SECS = 600
+
 
 class UpdateState(Enum):
     """High-level repository update check outcome."""
@@ -224,3 +227,21 @@ def can_safely_fast_forward(git_status_porcelain: str) -> tuple[bool, str]:
             "Commit or stash your changes before pulling.",
         )
     return True, "Working tree is clean for fast-forward pull (run.conf will not be touched)."
+
+
+def should_recheck_updates_after_scope_change(prev_scopes: list[str], curr_scopes: list[str]) -> bool:
+    """Return True when an externally tracked game/warm scope just finished exiting."""
+    return bool(prev_scopes) and not curr_scopes
+
+
+def diagnostic_update_warning(status: UpdateStatus | None) -> str:
+    """Return a prominent warning when creating a diagnostic report behind upstream."""
+    if status is None or status.state is not UpdateState.UPDATE_AVAILABLE:
+        return ""
+    local = status.local_short or "current"
+    remote = status.remote_short or "latest"
+    ref = status.tracking_ref or "origin/main"
+    return (
+        f"Your checkout ({local}) is behind {ref} ({remote}). "
+        "This issue may already be fixed — consider updating and retesting before reporting."
+    )

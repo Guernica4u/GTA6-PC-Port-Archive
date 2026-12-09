@@ -60,9 +60,9 @@ flatpak run --user io.github.tim_van_oudheusden.Xmemlauncher
 5. **Hardware Detection & Strictly Opt-In Tuning (`Hardware & Tuning`)**
    - Detects GPU model/architecture (AMD RDNA 2 / RDNA 3 / RDNA 4, NVIDIA, Intel), VRAM size, Resizable BAR status, CPU model/cores (including Ryzen X3D and 5800X3D detection), total system RAM, and display resolution.
    - Offers side-by-side hardware-tailored recommendations with plain-English explanations and explicit **Apply Selected** or **Decline & Keep Current** buttons (declining persists per hardware profile so it never nags or overrides your settings).
-6. **Non-Destructive Update Checker (Startup + Hourly)**
-   - Checks at startup and automatically once every hour (plus a manual **Check Now** button) using read-only `git ls-remote` against your remote tracking branch.
-   - Never mutates your working tree or `run.conf`. When behind, offers an optional clean fast-forward pull (`git pull --ff-only`).
+6. **Non-Destructive Update Checker (Startup, Every 10 Minutes, Post-Play & Pre-Report)**
+   - Checks at startup, automatically every 10 minutes, right after a game or build session ends, and before creating a diagnostic report (plus a manual **Check Now** button) using read-only `git ls-remote` against your remote tracking branch.
+   - Never mutates your working tree or `run.conf`. When behind, offers an optional clean fast-forward pull (`git pull --ff-only`) — including a **Pull Update First** option right inside the diagnostic report dialog if your checkout is behind upstream.
 
 7. **Gamescope (`Gamescope`)**
    - Wraps `./run.sh play` as `gamescope <options> -- bash run.sh play` when switched on. Every gamescope option is a dropdown or switch (window mode, output and game resolution, refresh rate, upscaling filter and sharpness, scaling mode, HDR, adaptive sync, tearing, MangoHud, cursor grab, backend), with presets, an extra-arguments field and a live command preview. Stored in `launcher.json` under `gamescope`; shader translation and warming never use it.

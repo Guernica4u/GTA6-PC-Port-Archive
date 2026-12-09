@@ -1372,7 +1372,7 @@ fn mesh_pipeline(
             ),
             mask: Sub(
                 D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK,
-                g.sample_mask,
+                sample_mask,
             ),
             raster: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, g.rasterizer),
             depth: Sub(

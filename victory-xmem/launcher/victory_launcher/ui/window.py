@@ -58,7 +58,12 @@ from victory_launcher.core.readiness import (
 )
 from victory_launcher.core.recommendations import RecommendationPlan, generate_recommendations
 from victory_launcher.core.run_conf import RunConfDocument
-from victory_launcher.core.updates import UpdateState, UpdateStatus
+from victory_launcher.core.updates import (
+    UPDATE_CHECK_INTERVAL_SECS,
+    UpdateState,
+    UpdateStatus,
+    should_recheck_updates_after_scope_change,
+)
 from victory_launcher.core.version_control import (
     BranchCatalogState,
     BranchChannel,
@@ -81,7 +86,6 @@ from victory_launcher.ui.settings_page import SettingsPage
 
 log = logging.getLogger(__name__)
 
-HOURLY_UPDATE_INTERVAL_SECS = 3600
 SCOPE_POLL_INTERVAL_SECS = 3
 
 
@@ -127,6 +131,8 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
         self._hw_profile: HardwareProfile | None = None
         self._hw_plan: RecommendationPlan | None = None
         self._update_status: UpdateStatus | None = None
+        self._update_check_in_flight: bool = False
+        self._update_check_notify: bool = False
         self._version_history: VersionHistoryState | None = None
         self._branch_catalog: BranchCatalogState | None = None
         self._remote_branch_heads: dict[str, dict[str, str]] = {}
@@ -241,9 +247,9 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
         self.detect_gamescope_async()
         self.trigger_update_check(silent_if_ok=True)
 
-        # Hourly automatic update check + live scope poller.
+        # Periodic automatic update check (every 10 min) + live scope poller.
         self._timers.append(
-            GLib.timeout_add_seconds(HOURLY_UPDATE_INTERVAL_SECS, self._on_hourly_update_tick)
+            GLib.timeout_add_seconds(UPDATE_CHECK_INTERVAL_SECS, self._on_periodic_update_tick)
         )
         self._timers.append(
             GLib.timeout_add_seconds(SCOPE_POLL_INTERVAL_SECS, self._on_scope_poll_tick)
@@ -565,8 +571,11 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
 
     def _apply_polled_scopes(self, scopes: list[str]) -> bool:
         if scopes != self._external_scopes:
+            just_exited = should_recheck_updates_after_scope_change(self._external_scopes, scopes)
             self._external_scopes = scopes
             self._sync_running_ui()
+            if just_exited:
+                self.trigger_update_check(silent_if_ok=True)
         return GLib.SOURCE_REMOVE
 
     def _start_streaming_task(
@@ -647,11 +656,13 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
                 self._run_prepare_step(next_step)
                 return GLib.SOURCE_REMOVE
             self.refresh_all(completed_step=completed_step)
+            self.trigger_update_check(silent_if_ok=True)
             return GLib.SOURCE_REMOVE
         else:
             self._queued_steps.clear()
             self.toast(f"{label} exited with code {code} — see log.")
         self.refresh_all()
+        self.trigger_update_check(silent_if_ok=True)
         return GLib.SOURCE_REMOVE
 
     def start_game(self, run_stale: bool = False) -> None:
@@ -904,22 +915,27 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
         self._rebuild_hardware_plan()
         self.toast("Kept your current run.conf settings untouched.")
 
-    # --- Hourly & Startup Repository Update Checker ---
+    # --- Periodic, Post-Session & Startup Repository Update Checker ---
 
-    def _on_hourly_update_tick(self) -> bool:
+    def _on_periodic_update_tick(self) -> bool:
         self.trigger_update_check(silent_if_ok=True)
         return GLib.SOURCE_CONTINUE
 
     def trigger_update_check(self, *, silent_if_ok: bool = False) -> None:
         if self._repo is None:
             return
+        if not silent_if_ok:
+            self._update_check_notify = True
+        if self._update_check_in_flight:
+            return
+        self._update_check_in_flight = True
         repo = self._repo
         saved_branch = self._cfg.revert_origin_branches.get(str(repo), "")
 
         def _worker() -> None:
             status = host.check_repo_updates(repo, saved_return_branch=saved_branch)
             catalog = host.query_branch_catalog(repo, check_remote=True)
-            GLib.idle_add(self._apply_update_status, repo, status, catalog, silent_if_ok)
+            GLib.idle_add(self._apply_update_status, repo, status, catalog)
 
         threading.Thread(target=_worker, name="check-updates", daemon=True).start()
 
@@ -928,8 +944,10 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
         repo: Path,
         status: UpdateStatus,
         catalog: BranchCatalogState,
-        silent_if_ok: bool,
     ) -> bool:
+        self._update_check_in_flight = False
+        notify_if_ok = self._update_check_notify
+        self._update_check_notify = False
         if self._repo != repo:
             return GLib.SOURCE_REMOVE
         self._update_status = status
@@ -945,7 +963,7 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
             self.update_banner.set_revealed(True)
         else:
             self.update_banner.set_revealed(False)
-            if not silent_if_ok:
+            if notify_if_ok:
                 self.toast(status.message)
         return GLib.SOURCE_REMOVE
 
@@ -1482,9 +1500,16 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
         if self._gamescope.options.enabled:
             hardware.append(("Gamescope", "on"))
         self._dashboard.set_report_busy(True)
+        saved_branch = self._cfg.revert_origin_branches.get(str(repo), "") if repo is not None else ""
 
         def _worker() -> None:
             name = report_filename()
+            fresh_update: UpdateStatus | None = None
+            if repo is not None:
+                try:
+                    fresh_update = host.check_repo_updates(repo, saved_return_branch=saved_branch)
+                except Exception:  # noqa: BLE001 - never block diagnostic report creation
+                    log.debug("pre-report update check failed", exc_info=True)
             try:
                 report = collect_report(
                     repo,
@@ -1498,15 +1523,30 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
                 )
                 out_dir = (repo / "local" / "diagnostics") if repo is not None else Path.home()
                 path = write_report(report, out_dir, name)
-                GLib.idle_add(self._after_report, report, path, "")
+                GLib.idle_add(self._after_report, repo, report, path, "", fresh_update)
             except Exception as exc:  # noqa: BLE001 - surface any failure to the user
                 log.exception("diagnostic report failed")
-                GLib.idle_add(self._after_report, None, None, str(exc))
+                GLib.idle_add(self._after_report, repo, None, None, str(exc), fresh_update)
 
         threading.Thread(target=_worker, name="diagnostic-report", daemon=True).start()
 
-    def _after_report(self, report: DiagnosticReport | None, path: Path | None, error: str) -> bool:
+    def _after_report(
+        self,
+        repo: Path | None,
+        report: DiagnosticReport | None,
+        path: Path | None,
+        error: str,
+        fresh_update: UpdateStatus | None = None,
+    ) -> bool:
         self._dashboard.set_report_busy(False)
+        if fresh_update is not None and repo is not None and self._repo == repo:
+            self._update_status = fresh_update
+            self._dashboard.update_version_status(fresh_update)
+            if fresh_update.state is UpdateState.UPDATE_AVAILABLE:
+                self.update_banner.set_title(fresh_update.message)
+                self.update_banner.set_revealed(True)
+            else:
+                self.update_banner.set_revealed(False)
         if report is None or path is None:
             self.toast(f"Could not create the report: {error}")
             return GLib.SOURCE_REMOVE
@@ -1517,6 +1557,7 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
             if display is not None:
                 display.get_clipboard().set(text)
 
+        on_pull = self._safe_git_pull if (repo is not None and not self._is_anything_running()) else None
         dialogs.show_diagnostic_report_dialog(
             self,
             report_path=path,
@@ -1524,6 +1565,8 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
             highlights=report.highlights,
             fluxer_note=FLUXER_NOTE,
             on_copy=_copy,
+            update_status=self._update_status,
+            on_pull_update=on_pull,
         )
         return GLib.SOURCE_REMOVE
 

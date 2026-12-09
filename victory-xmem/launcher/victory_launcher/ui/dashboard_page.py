@@ -667,7 +667,7 @@ class DashboardPage(Gtk.Box):
     def update_version_status(self, status: UpdateStatus) -> None:
         sub = status.message
         if status.checked_at_utc:
-            sub = f"{sub}  (checked {status.checked_at_utc}; auto-checks hourly)"
+            sub = f"{sub}  (checked {status.checked_at_utc}; auto-checks every 10 min)"
         self._update_row.set_subtitle(esc(sub))
         self._update_details_btn.set_visible(
             status.state in (UpdateState.UPDATE_AVAILABLE, UpdateState.LOCAL_AHEAD, UpdateState.UP_TO_DATE)

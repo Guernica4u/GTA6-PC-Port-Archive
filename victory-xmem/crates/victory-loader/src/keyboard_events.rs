@@ -73,6 +73,9 @@ unsafe extern "system" fn relay(me: *mut c_void, event: *const Event) {
     let menu_open = victory_core::menu::is_open();
     if MENU_WAS_OPEN.swap(menu_open, Ordering::Relaxed) != menu_open && menu_open {
         release_all_held(true);
+        DOWN.lock().unwrap_or_else(|p| p.into_inner()).clear();
+        *WHEEL_HOLD.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        IN_WHEEL.store(false, Ordering::Relaxed);
     }
     if menu_open {
         return;
@@ -181,6 +184,42 @@ const MENU_ACTIONS: [u32; 14] = [
     joaat("INPUT_FRONTEND_RDOWN"),
     joaat("INPUT_FRONTEND_RRIGHT"),
 ];
+/// Core menu confirm/cancel/d-pad actions eligible for the `in_menu` Pass-2 (`+0x158` bit `0x8`)
+/// fallback when Pass 1 (bit `0x2`) finds nothing (e.g. Overwrite Saved Game modal where RAGE
+/// deactivates `INPUT_FRONTEND_*` while keeping `INPUT_CURSOR_ACCEPT` active; #889).
+///
+/// Deliberately excludes `INPUT_SCRIPT_*`, `INPUT_CONTEXT_*`, `INPUT_SPECIAL_ABILITY`,
+/// `INPUT_GAME_MENU_STICK_*`, `INPUT_FRONTEND_RDOWN`/`RRIGHT`, and non-navigation menu keys so
+/// `LeftClick`/`RightClick` fall back to Accept/Cancel (not RT/LT), `W/A/S/D` fall back to D-pad
+/// (not Left Stick), and disabled keys (`X`, `P`, `CapsLock`, `Delete`, `Ctrl`, etc.) stay silent.
+const MENU_FALLBACK_ACTIONS: [u32; 18] = [
+    joaat("INPUT_MAP_MENU_ACCEPT"),
+    joaat("INPUT_GAME_MENU_ACCEPT"),
+    joaat("INPUT_FRONTEND_ACCEPT"),
+    joaat("INPUT_MAP_MENU_CANCEL"),
+    joaat("INPUT_GAME_MENU_CANCEL"),
+    joaat("INPUT_FRONTEND_CANCEL"),
+    joaat("INPUT_FRONTEND_NAV_UP"),
+    joaat("INPUT_FRONTEND_NAV_DOWN"),
+    joaat("INPUT_FRONTEND_NAV_LEFT"),
+    joaat("INPUT_FRONTEND_NAV_RIGHT"),
+    joaat("INPUT_GAME_MENU_UP"),
+    joaat("INPUT_GAME_MENU_DOWN"),
+    joaat("INPUT_GAME_MENU_LEFT"),
+    joaat("INPUT_GAME_MENU_RIGHT"),
+    joaat("INPUT_FRONTEND_UP"),
+    joaat("INPUT_FRONTEND_DOWN"),
+    joaat("INPUT_FRONTEND_LEFT"),
+    joaat("INPUT_FRONTEND_RIGHT"),
+];
+
+fn menu_fallback_actions(menu: &[u32]) -> Vec<u32> {
+    menu.iter()
+        .copied()
+        .filter(|id| MENU_FALLBACK_ACTIONS.contains(id))
+        .collect()
+}
+
 /// The arrow keys' virtual keys: left, up, right, down.
 const ARROWS: [u32; 4] = [0x25, 0x26, 0x27, 0x28];
 
@@ -380,6 +419,17 @@ fn in_menu_now(base: usize) -> bool {
     context(play, nav, false, false).0
 }
 
+/// Returns whether `ptr` points to an aligned slot inside `[array, array + count * 0x160)`.
+fn valid_action_slot(ptr: usize, array: usize, count: usize) -> bool {
+    let Some(bytes) = count.checked_mul(0x160) else {
+        return false;
+    };
+    let Some(end) = array.checked_add(bytes) else {
+        return false;
+    };
+    ptr >= array && ptr < end && (ptr - array).is_multiple_of(0x160)
+}
+
 /// Looks up an action pointer by id in the live action array (read-only).
 fn find_action(base: usize, id: u32, cached: &mut usize) -> usize {
     let read32 = |at: usize| unsafe { std::ptr::read_volatile(at as *const u32) };
@@ -389,7 +439,7 @@ fn find_action(base: usize, id: u32, cached: &mut usize) -> usize {
     if count == 0 || array == 0 {
         return 0;
     }
-    if *cached == 0 || read32(*cached + 0x128) != id {
+    if !valid_action_slot(*cached, array, count) || read32(*cached + 0x128) != id {
         *cached = (0..count)
             .map(|i| array + i * 0x160)
             .find(|&a| read32(a + 0x128) == id)
@@ -1004,10 +1054,21 @@ fn in_plane_now(base: usize) -> bool {
     is_plane_context(veh, plane_pitch_up, non_plane_veh)
 }
 
-/// Finds the first active action in `actions` that has pad binding record(s) (`0x3000..=0x3013`).
+/// Finds the first active action (`+0x158` bit `0x2`) in `actions` that has pad binding record(s)
+/// (`0x3000..=0x3013`).
+fn resolve_active_sources(base: usize, actions: &[u32]) -> Option<(u32, Vec<(u32, bool, f32)>)> {
+    resolve_sources_with_flags(base, actions, 2)
+}
+
+/// Finds the first action in `actions` whose `+0x158` state has any bit in `required_flags` set
+/// and has pad binding record(s) (`0x3000..=0x3013`).
 /// Returns `(action_id, vec![(pad_source, is_axis, value), ...])` — 1 source for normal OR entries,
 /// or all sources in the chord for `CHORD_ENTRY_VTABLE` entries so holding the PC key holds the full chord.
-fn resolve_active_sources(base: usize, actions: &[u32]) -> Option<(u32, Vec<(u32, bool, f32)>)> {
+fn resolve_sources_with_flags(
+    base: usize,
+    actions: &[u32],
+    required_flags: u32,
+) -> Option<(u32, Vec<(u32, bool, f32)>)> {
     // SAFETY (both): the title's action array and its objects, read only.
     let read32 = |at: usize| unsafe { std::ptr::read_volatile(at as *const u32) };
     let read = |at: usize| unsafe { std::ptr::read_volatile(at as *const usize) };
@@ -1027,7 +1088,10 @@ fn resolve_active_sources(base: usize, actions: &[u32]) -> Option<(u32, Vec<(u32
         else {
             continue;
         };
-        if read32(action + 0x158) & 2 == 0 || read32(action + 4) == 0 || read(action + 8) == 0 {
+        if read32(action + 0x158) & required_flags == 0
+            || read32(action + 4) == 0
+            || read(action + 8) == 0
+        {
             continue;
         }
         let entry = read(read(action + 8));
@@ -1168,7 +1232,15 @@ unsafe fn translate(me: &Relay, e: &Event) {
             if held.iter().any(|h| h.key == key) {
                 return;
             }
-            if let Some((id, sources)) = resolve_active_sources(base, &actions) {
+            let (resolved, fallback) = match resolve_active_sources(base, &actions) {
+                Some(hit) => (Some(hit), false),
+                None if in_menu => {
+                    let fb = menu_fallback_actions(&menu);
+                    (resolve_sources_with_flags(base, &fb, 8), true)
+                }
+                None => (None, false),
+            };
+            if let Some((id, sources)) = resolved {
                 // (Also where walking is off: a wheel's key that opens it is
                 // play, `context`.)
                 if matches!(id, OPEN_WHEEL_ACTION | OPEN_EMOTE_WHEEL | SELECT_ITEM_WHEEL) {
@@ -1189,7 +1261,7 @@ unsafe fn translate(me: &Relay, e: &Event) {
                 apply_press_many(&mut held, key, &sources, send);
                 static SAID: AtomicU64 = AtomicU64::new(0);
                 if SAID.fetch_add(1, Ordering::Relaxed) < 2000 {
-                    tracing::info!(target: "keyboard_events", key = format_args!("{key:#x}"), action = format_args!("{id:#010x}"), source = format_args!("{source:#x}"), chord, value, "key sent as its active action's pad source");
+                    tracing::info!(target: "keyboard_events", key = format_args!("{key:#x}"), action = format_args!("{id:#010x}"), source = format_args!("{source:#x}"), chord, value, fallback, "key sent as its active action's pad source");
                 }
             }
         }
@@ -1467,8 +1539,60 @@ unsafe fn hook_activation(base: usize) {
     tracing::info!(target: "keyboard_events", binds = BINDS.get().map_or(0, Vec::len), "keyboard bindings go in at each action activation");
 }
 
-/// Starts the subscriber thread when `VICTORY_KEYBOARD_EVENTS` is `1` or `log`.
+fn parse_truthy(v: &str) -> bool {
+    matches!(
+        v.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "on"
+    )
+}
+
+fn parse_falsy(v: &str) -> bool {
+    matches!(
+        v.trim().to_ascii_lowercase().as_str(),
+        "0" | "false" | "no" | "off"
+    )
+}
+
+/// Resolves whether native KB/M mode (`VICTORY_NATIVE_INPUT`) is enabled.
+/// Explicit `VICTORY_NATIVE_INPUT` wins; when unset/empty, enabling
+/// `VICTORY_KBM_PC` opts into the static PC controller mapping instead of
+/// silently keeping native mode active (#878).
+pub fn native_input_enabled(native_env: Option<&str>, kbm_pc_env: Option<&str>) -> bool {
+    if let Some(raw) = native_env.map(str::trim).filter(|s| !s.is_empty()) {
+        return !parse_falsy(raw);
+    }
+    !kbm_pc_env.is_some_and(parse_truthy)
+}
+
+/// Whether native KB/M mode is active for this process.
+pub fn native_input() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        native_input_enabled(
+            std::env::var("VICTORY_NATIVE_INPUT").ok().as_deref(),
+            std::env::var("VICTORY_KBM_PC").ok().as_deref(),
+        )
+    })
+}
+
+/// Returns `Some(forward)` when `keyboard_events` should start, or `None` when disabled.
+fn should_start_events(native: bool, events_env: Option<&str>) -> Option<bool> {
+    match events_env.map(str::trim).filter(|s| !s.is_empty()) {
+        Some("0") => None,
+        Some("log") => Some(false),
+        Some("1") => Some(true),
+        _ => native.then_some(true),
+    }
+}
+
+/// Starts the subscriber thread when native KB/M mode or `VICTORY_KEYBOARD_EVENTS` (`1` / `log`) is active.
 pub fn start(base: usize) {
+    let Some(forward) = should_start_events(
+        native_input(),
+        std::env::var("VICTORY_KEYBOARD_EVENTS").ok().as_deref(),
+    ) else {
+        return;
+    };
     IMAGE.store(base, Ordering::Relaxed);
     if let Ok(spec) = std::env::var("VICTORY_KEY_ACTIONS") {
         let entries = parse_key_actions(&spec);
@@ -1498,11 +1622,6 @@ pub fn start(base: usize) {
             unsafe { hook_activation(base) };
         }
     }
-    let forward = match std::env::var("VICTORY_KEYBOARD_EVENTS").as_deref() {
-        Ok("0") => return,
-        Ok("log") => false,
-        _ => true,
-    };
     let spawned = std::thread::Builder::new().name("keyboard events".into()).spawn(move || {
         let read = |at: usize| -> usize {
             // SAFETY: pointer-sized words of the mapped image or of title objects it points at.
@@ -1791,5 +1910,115 @@ mod tests {
         }
         assert!(MENU_ACTIONS.contains(&joaat("INPUT_FRONTEND_RDOWN")));
         assert!(MENU_ACTIONS.contains(&joaat("INPUT_FRONTEND_RRIGHT")));
+    }
+
+    #[test]
+    fn menu_fallback_actions_only_allow_core_confirm_cancel_and_dpad() {
+        let map = parse_native_keys(include_str!("../../../config/native-keys.default.txt"));
+        let fb_for = |vk: u32| {
+            let menu = map
+                .iter()
+                .find(|(k, _, _)| *k == vk)
+                .map(|(_, _, menu)| menu.as_slice())
+                .expect("key missing from default native keys");
+            menu_fallback_actions(menu)
+        };
+
+        // Enter / Space confirm; Esc / Backspace cancel.
+        for vk in [0x0du32, 0x20] {
+            assert_eq!(
+                fb_for(vk),
+                vec![
+                    joaat("INPUT_MAP_MENU_ACCEPT"),
+                    joaat("INPUT_GAME_MENU_ACCEPT"),
+                    joaat("INPUT_FRONTEND_ACCEPT"),
+                ]
+            );
+        }
+        for vk in [0x1bu32, 0x08] {
+            assert_eq!(
+                fb_for(vk),
+                vec![
+                    joaat("INPUT_MAP_MENU_CANCEL"),
+                    joaat("INPUT_GAME_MENU_CANCEL"),
+                    joaat("INPUT_FRONTEND_CANCEL"),
+                ]
+            );
+        }
+
+        // LeftClick / RightClick skip INPUT_SCRIPT_RT/LT and fall back to Accept/Cancel.
+        assert_eq!(fb_for(0x7c)[0], joaat("INPUT_MAP_MENU_ACCEPT"));
+        assert!(!fb_for(0x7c).contains(&joaat("INPUT_SCRIPT_RT")));
+        assert_eq!(fb_for(0x7d)[0], joaat("INPUT_MAP_MENU_CANCEL"));
+        assert!(!fb_for(0x7d).contains(&joaat("INPUT_SCRIPT_LT")));
+
+        // WASD skip INPUT_GAME_MENU_STICK_* and fall back to D-pad navigation.
+        assert_eq!(fb_for(b'W' as u32)[0], joaat("INPUT_FRONTEND_NAV_UP"));
+        assert_eq!(fb_for(b'S' as u32)[0], joaat("INPUT_FRONTEND_NAV_DOWN"));
+        assert_eq!(fb_for(b'A' as u32)[0], joaat("INPUT_FRONTEND_NAV_LEFT"));
+        assert_eq!(fb_for(b'D' as u32)[0], joaat("INPUT_FRONTEND_NAV_RIGHT"));
+
+        // Arrow keys keep their D-pad navigation actions.
+        assert_eq!(fb_for(0x26)[0], joaat("INPUT_GAME_MENU_UP"));
+        assert_eq!(fb_for(0x28)[0], joaat("INPUT_GAME_MENU_DOWN"));
+        assert_eq!(fb_for(0x25)[0], joaat("INPUT_GAME_MENU_LEFT"));
+        assert_eq!(fb_for(0x27)[0], joaat("INPUT_GAME_MENU_RIGHT"));
+
+        // Non-navigation / disabled keys stay silent on Pass-2 fallback.
+        for vk in [
+            0x14u32, // CapsLock
+            b'P' as u32,
+            0x2e, // Delete
+            0x24, // Home
+            b'O' as u32,
+            0xa2, // LCtrl
+            0xa0, // LShift
+            0x09, // Tab
+            b'F' as u32,
+            b'R' as u32,
+            b'C' as u32,
+            b'V' as u32,
+            b'X' as u32,
+        ] {
+            assert!(
+                fb_for(vk).is_empty(),
+                "vk {vk:#x} unexpectedly had Pass-2 menu fallback actions"
+            );
+        }
+    }
+
+    #[test]
+    fn valid_action_slot_rejects_out_of_bounds_and_misaligned_pointers() {
+        let base = 0x1000_0000usize;
+        assert!(valid_action_slot(base, base, 4));
+        assert!(valid_action_slot(base + 3 * 0x160, base, 4));
+        assert!(!valid_action_slot(0, base, 4));
+        assert!(!valid_action_slot(base - 0x160, base, 4));
+        assert!(!valid_action_slot(base + 4 * 0x160, base, 4));
+        assert!(!valid_action_slot(base + 4, base, 4));
+        assert!(!valid_action_slot(base, base, 0));
+    }
+
+    #[test]
+    fn native_input_and_keyboard_events_precedence() {
+        // Default: native mode on.
+        assert!(native_input_enabled(None, None));
+        assert!(native_input_enabled(Some(""), Some("0")));
+        // VICTORY_KBM_PC=1 opts out of native mode unless VICTORY_NATIVE_INPUT=1 overrides.
+        assert!(!native_input_enabled(None, Some("1")));
+        assert!(!native_input_enabled(None, Some(" true ")));
+        assert!(native_input_enabled(Some("1"), Some("1")));
+        // Explicit VICTORY_NATIVE_INPUT=0/false disables native mode.
+        assert!(!native_input_enabled(Some("0"), None));
+        assert!(!native_input_enabled(Some(" false "), None));
+        assert!(!native_input_enabled(Some("off"), Some("0")));
+
+        // keyboard_events follows native_input unless VICTORY_KEYBOARD_EVENTS overrides.
+        assert_eq!(should_start_events(true, None), Some(true));
+        assert_eq!(should_start_events(false, None), None);
+        assert_eq!(should_start_events(true, Some("0")), None);
+        assert_eq!(should_start_events(false, Some("1")), Some(true));
+        assert_eq!(should_start_events(false, Some("log")), Some(false));
+        assert_eq!(should_start_events(true, Some("log")), Some(false));
     }
 }

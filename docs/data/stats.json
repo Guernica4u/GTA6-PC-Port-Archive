@@ -90,15 +90,15 @@
   "updated": 1795715930
  },
  "victory-xmem": {
-  "issues": 279,
+  "issues": 281,
   "prs": 163,
-  "comments": 1698,
-  "updated": 1796788106
+  "comments": 1711,
+  "updated": 1796795301
  },
  "revictory": {
   "issues": 0,
   "prs": 19,
-  "comments": 615,
+  "comments": 616,
   "updated": 1796788436
  },
  "foxhound": {
@@ -108,9 +108,9 @@
   "updated": 1796307767
  },
  "larp": {
-  "issues": 2252,
+  "issues": 2267,
   "prs": 220,
-  "comments": 17521,
+  "comments": 17631,
   "updated": 1796784014
  },
  "revictory-rdna3": {

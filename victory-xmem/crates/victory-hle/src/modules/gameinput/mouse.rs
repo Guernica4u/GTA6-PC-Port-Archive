@@ -34,12 +34,12 @@ use super::{
     merged, pc_keyboard,
 };
 
-/// Native KB/M mode (`VICTORY_NATIVE_INPUT=1`): keys + mouse buttons + scroll
+/// Native KB/M mode (`VICTORY_NATIVE_INPUT=1`, or default unless `VICTORY_KBM_PC=1`
+/// opts into the static PC controller mapping): keys + mouse buttons + scroll
 /// wheel feed RAGE's native keyboard action bindings (`keyboard_events.rs`),
 /// while raw mouse motion drives frame-locked camera / map / menu / wheel.
 pub(super) fn native_input() -> bool {
-    static NATIVE: OnceLock<bool> = OnceLock::new();
-    *NATIVE.get_or_init(|| std::env::var_os("VICTORY_NATIVE_INPUT").is_none_or(|s| s != "0"))
+    victory_loader::keyboard_events::native_input()
 }
 
 pub(super) fn enabled() -> bool {
@@ -61,10 +61,11 @@ pub(super) fn sensitivity() -> f32 {
     *SCALE
 }
 
-/// Invert vertical mouse look (`VICTORY_MOUSE_INVERT_Y=1`).
+/// Invert vertical mouse look (`VICTORY_MOUSE_INVERT_Y=1|true|yes|on`).
 fn invert_y() -> bool {
-    static INVERT: LazyLock<bool> =
-        LazyLock::new(|| std::env::var_os("VICTORY_MOUSE_INVERT_Y").is_some_and(|v| v == "1"));
+    static INVERT: LazyLock<bool> = LazyLock::new(|| {
+        std::env::var("VICTORY_MOUSE_INVERT_Y").is_ok_and(|v| super::parse_env_flag(&v))
+    });
     *INVERT
 }
 
@@ -442,6 +443,9 @@ fn toggle_capture(hwnd: HWND) {
 }
 
 fn raw_motion(hwnd: HWND, handle: LPARAM) -> bool {
+    if victory_core::menu::is_open() {
+        return false;
+    }
     let mut state = lock(&CAPTURE);
     if state.window != hwnd as usize {
         return false;
@@ -563,14 +567,24 @@ pub(in crate::modules) fn window_message(
         wm::WM_KILLFOCUS | wm::WM_ENTERSIZEMOVE => release(hwnd),
         wm::WM_LBUTTONDOWN | wm::WM_RBUTTONDOWN => {
             WANTED.store(true, Relaxed);
-            let relock = {
-                let state = lock(&CAPTURE);
-                state.window == hwnd as usize && state.motion.last_raw.is_none()
-            };
-            if relock {
-                release(hwnd);
+            let mut state = lock(&CAPTURE);
+            if state.window == hwnd as usize {
+                // Refresh clip + recenter in place if raw input has not fired yet,
+                // without releasing/re-acquiring (which would wipe motion and block this click).
+                if state.motion.last_raw.is_none()
+                    && let Some((clip, center)) = clip_to_client(hwnd)
+                {
+                    state.clip = Some(clip);
+                    state.center = Some(recenter(center));
+                    // SAFETY: hide cursor inside our focused client area.
+                    unsafe {
+                        wm::SetCursor(null_mut());
+                    }
+                }
+            } else {
+                drop(state);
+                acquire(hwnd);
             }
-            acquire(hwnd);
         }
         wm::WM_MOUSEMOVE => {
             if WANTED.load(Relaxed) && lock(&CAPTURE).window != hwnd as usize {
@@ -594,6 +608,9 @@ pub(in crate::modules) fn window_message(
                     state.clip = Some(clip);
                     state.center = Some(recenter(center));
                 }
+            } else if WANTED.load(Relaxed) {
+                drop(state);
+                acquire(hwnd);
             }
         }
         wm::WM_KEYDOWN if wp == 0x1B && lp & (1 << 30) == 0 && !native_input() => {
@@ -685,17 +702,73 @@ fn mouse_pad(pressed: u8, right_x: f32, right_y: f32, driving: bool) -> PadState
     pad
 }
 
+/// Merges a frame-sampled mouse stick vector onto a non-mouse `base` pad
+/// (physical gamepad + held keyboard axes), so deceleration, stops, and
+/// direction reversals take effect on the same frame without fighting the
+/// mouse's own previous peak (#878), while never clobbering a physical gamepad.
+pub(super) fn apply_stick(
+    mut pad: PadState,
+    [right_x, right_y]: [f32; 2],
+    native: bool,
+    in_menu: bool,
+    in_map: bool,
+    in_wheel: bool,
+) -> PadState {
+    if native {
+        // (The wheel first, as `State::poll` has it.)
+        if in_wheel {
+            return pad;
+        }
+        if in_menu {
+            if in_map {
+                if right_x.abs() > pad.left_x.abs() {
+                    pad.left_x = right_x;
+                }
+                if right_y.abs() > pad.left_y.abs() {
+                    pad.left_y = right_y;
+                }
+            }
+            return pad;
+        }
+        // Never clobber an active physical gamepad's right stick with zero mouse delta.
+        if right_x.abs() > pad.right_x.abs() {
+            pad.right_x = right_x;
+        }
+        if right_y.abs() > pad.right_y.abs() {
+            pad.right_y = right_y;
+        }
+        return pad;
+    }
+    // Replace only the right stick if the keyboard/fallback wasn't holding I/J/K/L,
+    // otherwise keep whichever has larger magnitude.
+    if right_x.abs() >= pad.right_x.abs() {
+        pad.right_x = right_x;
+    }
+    if right_y.abs() >= pad.right_y.abs() {
+        pad.right_y = right_y;
+    }
+    pad
+}
+
 /// Called by the 8 ms background poll thread: updates keyboard + mouse buttons
 /// and cursor-warp fallback WITHOUT draining `pending` raw mouse deltas (which
 /// are consumed directly on each game frame by [`sample_for_frame`]).
-pub(super) fn read(keys: &[KeyState]) -> PadState {
+/// Returns `(base_pad_without_mouse_stick, last_mouse_stick)`.
+pub(super) fn read_parts(keys: &[KeyState]) -> (PadState, [f32; 2]) {
+    if victory_core::menu::is_open() {
+        let mut state = lock(&CAPTURE);
+        state.motion.reset();
+        state.wheel = 0;
+        state.raw_delta = (0, 0);
+        return (PadState::default(), [0.0; 2]);
+    }
     let driving = DRIVING.load(Relaxed);
     let keyboard = pc_keyboard(keys, driving);
     let mut state = lock(&CAPTURE);
     let window = state.window as HWND;
     // SAFETY: only the focused title receives physical mouse inputs.
     if window.is_null() || unsafe { wm::GetForegroundWindow() } != window {
-        return keyboard;
+        return (keyboard, [0.0; 2]);
     }
     let now = Instant::now();
     // Fallback cursor-warp delta path if WM_INPUT hasn't fired recently (e.g.
@@ -725,8 +798,9 @@ pub(super) fn read(keys: &[KeyState]) -> PadState {
     let pressed = held & !state.blocked;
     // Preserve last sampled right stick so 8 ms background polls never zero out
     // the camera stick between game frames.
-    let [right_x, right_y] = state.motion.last_stick;
-    let pad = merged(keyboard, mouse_pad(pressed, right_x, right_y, driving));
+    let stick = state.motion.last_stick;
+    let base = merged(keyboard, mouse_pad(pressed, 0.0, 0.0, driving));
+    let pad = apply_stick(base, stick, false, false, false, false);
     let flags = pad.buttons as usize
         | (usize::from(pad.left_trigger > 0.0) << 16)
         | (usize::from(pad.right_trigger > 0.0) << 17)
@@ -739,13 +813,19 @@ pub(super) fn read(keys: &[KeyState]) -> PadState {
         }
         state.last_flags = flags;
     }
-    pad
+    (base, stick)
 }
 
 /// Snapshot mouse buttons, wheel, raw delta, and last camera stick for
 /// `VICTORY_NATIVE_INPUT=1` mode (with cursor-warp fallback when raw is quiet).
 pub(super) fn read_native() -> NativeMouse {
     let mut state = lock(&CAPTURE);
+    if victory_core::menu::is_open() {
+        state.motion.reset();
+        state.wheel = 0;
+        state.raw_delta = (0, 0);
+        return NativeMouse::default();
+    }
     let window = state.window as HWND;
     // SAFETY: only the focused title receives physical mouse inputs.
     if window.is_null() || unsafe { wm::GetForegroundWindow() } != window {
@@ -791,55 +871,26 @@ pub(super) fn read_native() -> NativeMouse {
 /// Called directly from `IGameInput::GetCurrentReading` when the title polls
 /// gamepad input for the current frame. Consumes all accumulated mouse deltas
 /// since the previous game frame (with `< 4 ms` same-frame coalescing).
+/// `base` must be the non-mouse pad state (physical pad + held keyboard axes).
 pub(super) fn sample_for_frame(base: PadState) -> PadState {
     let mut state = lock(&CAPTURE);
+    if victory_core::menu::is_open() {
+        state.motion.reset();
+        return base;
+    }
     let window = state.window as HWND;
     // SAFETY: foreground window query.
     if window.is_null() || unsafe { wm::GetForegroundWindow() } != window {
         return base;
     }
-    let [right_x, right_y] = state
+    let stick = state
         .motion
         .sample_frame(Instant::now(), sensitivity(), invert_y());
-    if native_input() {
-        let in_menu = victory_loader::keyboard_events::IN_MENU.load(Relaxed);
-        let in_map = victory_loader::keyboard_events::IN_MAP.load(Relaxed);
-        let in_wheel = victory_loader::keyboard_events::IN_WHEEL.load(Relaxed);
-        let mut pad = base;
-        // (The wheel first, as `State::poll` has it.)
-        if in_wheel {
-            return pad;
-        }
-        if in_menu {
-            if in_map {
-                if right_x.abs() > pad.left_x.abs() {
-                    pad.left_x = right_x;
-                }
-                if right_y.abs() > pad.left_y.abs() {
-                    pad.left_y = right_y;
-                }
-            }
-            return pad;
-        }
-        // Never clobber an active physical gamepad's right stick with zero mouse delta.
-        if right_x.abs() > pad.right_x.abs() {
-            pad.right_x = right_x;
-        }
-        if right_y.abs() > pad.right_y.abs() {
-            pad.right_y = right_y;
-        }
-        return pad;
-    }
-    // Replace only the right stick if the keyboard/fallback wasn't holding I/J/K/L,
-    // otherwise keep whichever has larger magnitude.
-    let mut pad = base;
-    if right_x.abs() >= pad.right_x.abs() {
-        pad.right_x = right_x;
-    }
-    if right_y.abs() >= pad.right_y.abs() {
-        pad.right_y = right_y;
-    }
-    pad
+    let native = native_input();
+    let in_menu = native && victory_loader::keyboard_events::IN_MENU.load(Relaxed);
+    let in_map = native && victory_loader::keyboard_events::IN_MAP.load(Relaxed);
+    let in_wheel = native && victory_loader::keyboard_events::IN_WHEEL.load(Relaxed);
+    apply_stick(base, stick, native, in_menu, in_map, in_wheel)
 }
 
 #[cfg(test)]
@@ -861,5 +912,46 @@ mod tests {
         let _bridge = m.sample_frame(t0 + Duration::from_millis(66), 1.0, false);
         let stopped = m.sample_frame(t0 + Duration::from_millis(100), 1.0, false);
         assert_eq!(stopped, [0.0, 0.0]);
+    }
+
+    #[test]
+    fn apply_stick_allows_deceleration_stop_and_reversal_without_clobbering_pad() {
+        let idle = PadState::default();
+        // Fast flick -> slower move -> stop -> reverse all take effect immediately
+        // when applied over the non-mouse base pad (#878).
+        let fast = apply_stick(idle, [0.85, 0.0], true, false, false, false);
+        assert_eq!(fast.right_x, 0.85);
+        let slow = apply_stick(idle, [0.30, 0.0], true, false, false, false);
+        assert_eq!(slow.right_x, 0.30);
+        let stopped = apply_stick(idle, [0.0, 0.0], true, false, false, false);
+        assert_eq!(stopped.right_x, 0.0);
+        let reversed = apply_stick(idle, [-0.40, 0.25], true, false, false, false);
+        assert_eq!((reversed.right_x, reversed.right_y), (-0.40, 0.25));
+
+        // Physical gamepad deflection is preserved when mouse is idle or smaller.
+        let physical = PadState {
+            right_x: 0.70,
+            ..PadState::default()
+        };
+        assert_eq!(
+            apply_stick(physical, [0.0, 0.0], true, false, false, false).right_x,
+            0.70
+        );
+        assert_eq!(
+            apply_stick(physical, [-0.40, 0.0], true, false, false, false).right_x,
+            0.70
+        );
+        assert_eq!(
+            apply_stick(physical, [-0.90, 0.0], true, false, false, false).right_x,
+            -0.90
+        );
+
+        // Map mode pans left stick; pause menu and radial wheel leave sticks untouched.
+        let map = apply_stick(idle, [0.50, -0.25], true, true, true, false);
+        assert_eq!((map.left_x, map.left_y, map.right_x), (0.50, -0.25, 0.0));
+        let pause = apply_stick(idle, [0.50, -0.25], true, true, false, false);
+        assert_eq!((pause.left_x, pause.right_x), (0.0, 0.0));
+        let wheel = apply_stick(idle, [0.50, -0.25], true, false, false, true);
+        assert_eq!((wheel.left_x, wheel.right_x), (0.0, 0.0));
     }
 }

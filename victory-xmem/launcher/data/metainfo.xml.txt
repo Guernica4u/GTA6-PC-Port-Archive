@@ -16,7 +16,7 @@
     <p>
       It inspects shader and pipeline cache health with safe pruning that always protects your active
       pipeline cache, detects your GPU, CPU, RAM, and display for strictly opt-in setting recommendations,
-      and checks hourly whether your repository checkout is up to date.
+      and checks every 10 minutes (plus after play/build runs and before diagnostic reports) whether your repository checkout is up to date.
     </p>
     <p>
       It can run the game inside gamescope, and when something goes wrong it collects every log and
@@ -50,7 +50,12 @@
   <content_rating type="oars-1.1" />
 
   <releases>
-    <release version="@VERSION@" date="2026-12-08">
+    <release version="@VERSION@" date="2026-12-09">
+      <description>
+        <p>Check for repository updates every 10 minutes, automatically right after play or build tasks finish, and right before showing a diagnostic report (with a one-click Pull Update First option when your checkout is behind upstream). Also ships updated settings descriptions for Direct GPU Descriptors, 1440p 4K interface plane defaults, and movie skipping.</p>
+      </description>
+    </release>
+    <release version="0.2.2" date="2026-12-08">
       <description>
         <p>Add Release Branch switching (Main, Test, and Unstable automatically once published on GitHub), repeatable one-commit Revert to Previous Version and Return to Branch controls on the Play &amp; Status home screen, plus automatic setup freshness checks for patched Mesa, vkd3d-proton, core DLLs, Wine prefix, FSR 4, VIctory binary, shaders, and GPU pipelines with one-click Run Needed Steps.</p>
       </description>

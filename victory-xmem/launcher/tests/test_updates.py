@@ -6,11 +6,14 @@ import unittest
 from datetime import UTC, datetime
 
 from victory_launcher.core.updates import (
+    UPDATE_CHECK_INTERVAL_SECS,
     UpdateState,
     can_safely_fast_forward,
     classify_update_check,
+    diagnostic_update_warning,
     parse_ls_remote_sha,
     parse_upstream_ref,
+    should_recheck_updates_after_scope_change,
 )
 
 
@@ -85,6 +88,40 @@ class UpdatesTests(unittest.TestCase):
         ok_dirty, msg = can_safely_fast_forward(" M README.md\n?? notes.txt\n")
         self.assertFalse(ok_dirty)
         self.assertIn("1 modified", msg)
+
+    def test_periodic_interval_and_scope_exit_recheck(self) -> None:
+        self.assertEqual(UPDATE_CHECK_INTERVAL_SECS, 600)
+        self.assertFalse(should_recheck_updates_after_scope_change([], []))
+        self.assertFalse(should_recheck_updates_after_scope_change([], ["um-play-1.scope"]))
+        self.assertFalse(
+            should_recheck_updates_after_scope_change(["um-play-1.scope"], ["um-play-1.scope"])
+        )
+        self.assertTrue(should_recheck_updates_after_scope_change(["um-play-1.scope"], []))
+
+    def test_diagnostic_update_warning(self) -> None:
+        self.assertEqual(diagnostic_update_warning(None), "")
+        sha_a = "e18a55b55f5f12b4eb6ef29e3d141aa9f74bd617"
+        sha_b = "b2144a8000000000000000000000000000000000"
+        up = classify_update_check(
+            local_sha=sha_b,
+            local_branch="main",
+            tracking_ref="origin/main",
+            remote_sha=sha_b,
+            ls_remote_ok=True,
+        )
+        self.assertEqual(diagnostic_update_warning(up), "")
+
+        behind = classify_update_check(
+            local_sha=sha_a,
+            local_branch="main",
+            tracking_ref="origin/main",
+            remote_sha=sha_b,
+            ls_remote_ok=True,
+        )
+        warning = diagnostic_update_warning(behind)
+        self.assertIn("e18a55b", warning)
+        self.assertIn("b2144a8", warning)
+        self.assertIn("origin/main", warning)
 
 
 if __name__ == "__main__":

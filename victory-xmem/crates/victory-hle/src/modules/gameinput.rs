@@ -791,6 +791,11 @@ struct State {
     /// Latched map zoom direction (1=RT in / 2=LT out) and expiry timestamp (us).
     #[cfg(windows)]
     zoom_hold: (u8, u64),
+    /// Latest `FALLBACK` pad without the mouse camera/map stick baked in, so
+    /// per-frame `mouse::sample_for_frame()` can decay, stop, or reverse cleanly
+    /// while still preserving physical gamepad sticks and held keyboard axes (#878).
+    #[cfg(windows)]
+    fallback_base: Option<PadState>,
 }
 
 pub(crate) struct Hub {
@@ -867,6 +872,8 @@ impl Hub {
                 wheel_hold: (0, 0),
                 #[cfg(windows)]
                 zoom_hold: (0, 0),
+                #[cfg(windows)]
+                fallback_base: None,
             }),
             returned: Condvar::new(),
         }));
@@ -1007,117 +1014,139 @@ impl State {
         #[allow(unused_mut)]
         let mut keys = keys;
         #[cfg(windows)]
-        let stand_in = if mouse::native_input() {
+        let (base_stand_in, stand_in) = if mouse::native_input() {
             const WHEEL_HOLD_US: u64 = 55_000;
+            let f1_open = victory_core::menu::is_open();
             let nm = mouse::read_native();
             let in_menu = victory_loader::keyboard_events::IN_MENU.load(Ordering::Relaxed);
             let in_map = victory_loader::keyboard_events::IN_MAP.load(Ordering::Relaxed);
             let in_wheel = victory_loader::keyboard_events::IN_WHEEL.load(Ordering::Relaxed);
 
-            // Mouse buttons 1..5 -> F13..F17 on the title's keyboard device.
-            for (bit, (vk, scan)) in [
-                (0x7cu8, 0x64u32),
-                (0x7d, 0x65),
-                (0x7e, 0x66),
-                (0x7f, 0x67),
-                (0x80, 0x68),
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                if nm.buttons & (1u8 << bit) != 0 && !keys.iter().any(|k| k.virtual_key == vk) {
-                    keys.push(KeyState {
-                        scan_code: scan,
-                        virtual_key: vk,
-                        ..Default::default()
-                    });
-                }
-            }
-
-            // Mouse wheel -> native WheelUp/WheelDown (0x81/0x82) outside map,
-            // or RT/LT map zoom inside map, latched briefly so 20-30 FPS polls never miss notches.
-            if !in_map {
-                if nm.wheel > 0 {
-                    self.wheel_hold = (0x81, now + WHEEL_HOLD_US);
-                } else if nm.wheel < 0 {
-                    self.wheel_hold = (0x82, now + WHEEL_HOLD_US);
-                }
-                if self.wheel_hold.0 != 0 && now <= self.wheel_hold.1 {
-                    let vk = self.wheel_hold.0;
-                    let scan = if vk == 0x81 { 0x69 } else { 0x6a };
-                    if !keys.iter().any(|k| k.virtual_key == vk) {
+            if f1_open {
+                self.wheel_hold = (0, 0);
+                self.zoom_hold = (0, 0);
+                self.menu_stepper.clear();
+                self.wheel_stick.clear();
+                (PadState::default(), PadState::default())
+            } else {
+                // Mouse buttons 1..5 -> F13..F17 on the title's keyboard device.
+                for (bit, (vk, scan)) in [
+                    (0x7cu8, 0x64u32),
+                    (0x7d, 0x65),
+                    (0x7e, 0x66),
+                    (0x7f, 0x67),
+                    (0x80, 0x68),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    if nm.buttons & (1u8 << bit) != 0 && !keys.iter().any(|k| k.virtual_key == vk) {
                         keys.push(KeyState {
                             scan_code: scan,
                             virtual_key: vk,
                             ..Default::default()
                         });
                     }
+                }
+
+                // Mouse wheel -> native WheelUp/WheelDown (0x81/0x82) outside map,
+                // or RT/LT map zoom inside map, latched briefly so 20-30 FPS polls never miss notches.
+                if !in_map {
+                    if nm.wheel > 0 {
+                        self.wheel_hold = (0x81, now + WHEEL_HOLD_US);
+                    } else if nm.wheel < 0 {
+                        self.wheel_hold = (0x82, now + WHEEL_HOLD_US);
+                    }
+                    if self.wheel_hold.0 != 0 && now <= self.wheel_hold.1 {
+                        let vk = self.wheel_hold.0;
+                        let scan = if vk == 0x81 { 0x69 } else { 0x6a };
+                        if !keys.iter().any(|k| k.virtual_key == vk) {
+                            keys.push(KeyState {
+                                scan_code: scan,
+                                virtual_key: vk,
+                                ..Default::default()
+                            });
+                        }
+                    } else {
+                        self.wheel_hold = (0, 0);
+                    }
                 } else {
                     self.wheel_hold = (0, 0);
                 }
-            } else {
-                self.wheel_hold = (0, 0);
-            }
 
-            let mut zoom = (0.0f32, 0.0f32);
-            if in_menu && in_map {
-                if nm.wheel > 0 {
-                    self.zoom_hold = (1, now + WHEEL_HOLD_US);
-                } else if nm.wheel < 0 {
-                    self.zoom_hold = (2, now + WHEEL_HOLD_US);
-                }
-                if self.zoom_hold.0 == 1 && now <= self.zoom_hold.1 {
-                    zoom.1 = 1.0; // RT = zoom in
-                } else if self.zoom_hold.0 == 2 && now <= self.zoom_hold.1 {
-                    zoom.0 = 1.0; // LT = zoom out
+                let mut zoom = (0.0f32, 0.0f32);
+                if in_menu && in_map {
+                    if nm.wheel > 0 {
+                        self.zoom_hold = (1, now + WHEEL_HOLD_US);
+                    } else if nm.wheel < 0 {
+                        self.zoom_hold = (2, now + WHEEL_HOLD_US);
+                    }
+                    if self.zoom_hold.0 == 1 && now <= self.zoom_hold.1 {
+                        zoom.1 = 1.0; // RT = zoom in
+                    } else if self.zoom_hold.0 == 2 && now <= self.zoom_hold.1 {
+                        zoom.0 = 1.0; // LT = zoom out
+                    } else {
+                        self.zoom_hold = (0, 0);
+                    }
                 } else {
                     self.zoom_hold = (0, 0);
                 }
-            } else {
-                self.zoom_hold = (0, 0);
-            }
 
-            let mut pad = PadState::default();
-            // The wheel first: opened where walking is off, the menu flag
-            // goes down at the next look (`keyboard_events::context`, every
-            // 50 ms), and meanwhile the mouse would step as in a menu.
-            if in_wheel {
-                self.menu_stepper.clear();
-                let (wx, wy) = self.wheel_stick.step(nm.raw, mouse::sensitivity());
-                pad.right_x = wx;
-                pad.right_y = wy;
-            } else if in_menu {
-                self.wheel_stick.clear();
-                if in_map {
+                let mut pad = PadState::default();
+                // The wheel first: opened where walking is off, the menu flag
+                // goes down at the next look (`keyboard_events::context`, every
+                // 50 ms), and meanwhile the mouse would step as in a menu.
+                if in_wheel {
                     self.menu_stepper.clear();
-                    pad.left_x = nm.stick[0];
-                    pad.left_y = nm.stick[1];
-                    pad.left_trigger = zoom.0;
-                    pad.right_trigger = zoom.1;
+                    let (wx, wy) = self.wheel_stick.step(nm.raw, mouse::sensitivity());
+                    pad.right_x = wx;
+                    pad.right_y = wy;
+                } else if in_menu {
+                    self.wheel_stick.clear();
+                    if in_map {
+                        self.menu_stepper.clear();
+                        pad.left_trigger = zoom.0;
+                        pad.right_trigger = zoom.1;
+                    } else {
+                        pad.buttons |= self.menu_stepper.step(now, nm.raw);
+                    }
                 } else {
-                    pad.buttons |= self.menu_stepper.step(now, nm.raw);
+                    self.menu_stepper.clear();
+                    self.wheel_stick.clear();
+                    if victory_loader::keyboard_events::arrows_are_dpad() {
+                        pad.buttons |= arrows_dpad(&keys);
+                    }
                 }
-            } else {
-                self.menu_stepper.clear();
-                self.wheel_stick.clear();
-                pad.right_x = nm.stick[0];
-                pad.right_y = nm.stick[1];
-                if victory_loader::keyboard_events::arrows_are_dpad() {
-                    pad.buttons |= arrows_dpad(&keys);
-                }
+                let base = with_held_axes(pad, victory_loader::keyboard_events::held_axes());
+                let with_mouse =
+                    mouse::apply_stick(base, nm.stick, true, in_menu, in_map, in_wheel);
+                (base, with_mouse)
             }
-            with_held_axes(pad, victory_loader::keyboard_events::held_axes())
         } else if mouse::enabled() {
-            self.steer.smooth(mouse::read(&keys), now, key_steer_ms())
+            let (base_raw, stick) = mouse::read_parts(&keys);
+            let base = self.steer.smooth(base_raw, now, key_steer_ms());
+            let with_mouse = mouse::apply_stick(base, stick, false, false, false, false);
+            (base, with_mouse)
         } else {
-            self.steer
-                .smooth(merged(fallback(&keys), mouse), now, key_steer_ms())
+            let pad = self
+                .steer
+                .smooth(merged(fallback(&keys), mouse), now, key_steer_ms());
+            (pad, pad)
         };
         #[cfg(not(windows))]
         let stand_in = self
             .steer
             .smooth(merged(fallback(&keys), mouse), now, key_steer_ms());
         if one_pad {
+            #[cfg(windows)]
+            {
+                self.fallback_base = Some(
+                    pads.iter()
+                        .flatten()
+                        .copied()
+                        .fold(base_stand_in, merged),
+                );
+            }
             let pad = pads.into_iter().flatten().fold(stand_in, merged);
             self.update(devices, FALLBACK, Some(Value::Pad(pad)), now, &mut events);
             self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
@@ -1126,6 +1155,10 @@ impl State {
         let any_pad = pads.iter().any(Option::is_some);
         for (slot, pad) in pads.into_iter().enumerate() {
             self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
+        }
+        #[cfg(windows)]
+        {
+            self.fallback_base = (!any_pad).then_some(base_stand_in);
         }
         let fallback = (!any_pad).then_some(Value::Pad(stand_in));
         self.update(devices, FALLBACK, fallback, now, &mut events);
@@ -1267,16 +1300,17 @@ extern "system" fn current_reading(
     let acquired = started.map(|_| now());
     #[cfg(windows)]
     if kind & GAMEPAD_KIND != 0 && mouse::enabled() && state.slots[FALLBACK].connected {
-        let base = state.slots[FALLBACK]
+        let current = state.slots[FALLBACK]
             .history
             .back()
             .and_then(|r| match r.value {
                 Value::Pad(p) => Some(p),
                 Value::Keys(_) => None,
             });
-        if let Some(base) = base {
+        if let Some(current) = current {
+            let base = state.fallback_base.unwrap_or(current);
             let pad = mouse::sample_for_frame(base);
-            if pad != base {
+            if pad != current {
                 let mut ignored = Vec::new();
                 state.update(
                     &hub.devices,

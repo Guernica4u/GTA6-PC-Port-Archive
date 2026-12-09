@@ -1,5 +1,5 @@
 {
- "updated": "2026-12-09T03:46:08.753Z",
+ "updated": "2026-12-09T05:59:48.621Z",
  "pick": {
   "id": "americaslauncher",
   "day": "2026-12-09",
@@ -8,7 +8,7 @@
    "vise"
   ]
  },
- "testers": 44,
+ "testers": 46,
  "mods": [
   {
    "id": "vicemon",
@@ -44,7 +44,7 @@
     "fullName": "PEVsufferer/ViceMon",
     "description": "Ultra-lightweight in-process DX12 performance overlay and FrameView-compatible CSV benchmarker.",
     "lead": "Ultra-lightweight in-process DX12 performance overlay and FrameView-compatible CSV benchmarker.",
-    "stars": 5,
+    "stars": 6,
     "forks": 0,
     "pushedAt": "2026-12-08T23:30:56Z",
     "createdAt": "2026-12-08T17:42:59Z",
@@ -65,8 +65,8 @@
      "at": "2026-12-08T22:59:05Z"
     }
    },
-   "trending": 0,
-   "today": 0,
+   "trending": 1,
+   "today": 1,
    "stale": false
   },
   {
@@ -97,7 +97,7 @@
     "fullName": "Sweet-Victory/protagonist-swap-mod",
     "description": "Play as a side character in place of Lucia or Jason. One drop-in file for the official Darner and CNF, with an F5 menu.",
     "lead": "Play the game with any story character in place of Lucia or Jason: their own face, body, hair and outfits, with the protagonist's moves, phone, missions and cutscenes unchanged.",
-    "stars": 59,
+    "stars": 61,
     "forks": 2,
     "pushedAt": "2026-12-07T20:21:46Z",
     "createdAt": "2026-12-06T00:49:18Z",
@@ -111,8 +111,8 @@
      "at": "2026-12-07T20:21:46Z"
     }
    },
-   "trending": 0,
-   "today": 0,
+   "trending": 2,
+   "today": 2,
    "stale": false
   },
   {
@@ -123,14 +123,14 @@
    "also": [],
    "listedAt": "2026-12-08T13:30:17.581Z",
    "createdAt": "2026-12-08T13:30:17.581Z",
-   "likes": 0,
+   "likes": 1,
    "works": [],
    "endorsePoints": 0,
    "gh": {
     "fullName": "jackonick/Manual-6",
     "description": "Semi-realistic controller manual gearbox for GTA VI on VIctory-family PC layers (drives the game's own gearbox)",
     "lead": "Manual 6 is a semi-realistic manual gearbox for GTA VI (Xbox Series build 1.0.2.1) on VIctory-family PC layers (VIctory forks, Darner, cherrypick and other Rust forks of VIctory), played with a controller.",
-    "stars": 13,
+    "stars": 14,
     "forks": 0,
     "pushedAt": "2026-12-07T04:17:15Z",
     "createdAt": "2026-12-04T22:22:12Z",
@@ -141,8 +141,8 @@
     "archived": false,
     "release": null
    },
-   "trending": 1,
-   "today": 1,
+   "trending": 2,
+   "today": 2,
    "stale": false
   },
   {
@@ -160,7 +160,7 @@
     "fullName": "figa-0/vicemods6-app",
     "description": "",
     "lead": "A mod manager and launcher for GTA VI on PC. Browse, install and update mods, manage profiles and publish from Creator Studio.",
-    "stars": 12,
+    "stars": 13,
     "forks": 1,
     "pushedAt": "2026-12-08T16:48:05Z",
     "createdAt": "2026-12-05T23:58:52Z",
@@ -174,8 +174,8 @@
      "at": "2026-12-08T15:35:38Z"
     }
    },
-   "trending": 2,
-   "today": 2,
+   "trending": 3,
+   "today": 3,
    "stale": false
   },
   {
@@ -206,7 +206,7 @@
     "fullName": "sov87/hdr-larp",
     "description": "fixes hdr for larp and associated forks",
     "lead": "A ReShade 6.8+ add-on (larp-hdr.addon64) that unlocks and fixes native HDR10 / scRGB rendering for larp and larp-based forks (including larp-dilih and other D3D12 forks).",
-    "stars": 14,
+    "stars": 15,
     "forks": 0,
     "pushedAt": "2026-12-08T21:02:09Z",
     "createdAt": "2026-12-07T02:28:04Z",
@@ -220,8 +220,8 @@
      "at": "2026-12-08T21:02:52Z"
     }
    },
-   "trending": 3,
-   "today": 3,
+   "trending": 4,
+   "today": 4,
    "stale": false
   },
   {
@@ -246,9 +246,9 @@
     "fullName": "zro-zro-zro-zro/Ignition",
     "description": "Unofficial Windows launcher for larp (the VIctory fork). Fan project, not affiliated with Rockstar Games.",
     "lead": "A launcher for [larp][larp] and [Darner][darner], which run the Xbox Series build of GTA VI on Windows.",
-    "stars": 30,
+    "stars": 33,
     "forks": 3,
-    "pushedAt": "2026-12-09T03:42:05Z",
+    "pushedAt": "2026-12-09T05:44:02Z",
     "createdAt": "2026-12-06T03:01:55Z",
     "licence": "MIT",
     "language": "C#",
@@ -256,12 +256,12 @@
     "homepage": null,
     "archived": false,
     "release": {
-     "tag": "v1.10.2",
-     "at": "2026-12-09T03:42:05Z"
+     "tag": "v1.11.1",
+     "at": "2026-12-09T05:44:03Z"
     }
    },
-   "trending": 1,
-   "today": 1,
+   "trending": 4,
+   "today": 4,
    "stale": false
   },
   {
@@ -379,8 +379,8 @@
     "fullName": "ACDevkit/Kerosene",
     "description": "GTA VI Mod Menu / Trainer for VIctory, foxhound & darner",
     "lead": "A story-mode menu for GTA VI (Xbox Series build 1.0.2.1) running under VIctory, foxhound, darner, larp (listed as CNF, including forks of it such as GIMZZY's build and larp-amd) or Ocean Drive, built on the ViceHook SDK. Offline only.",
-    "stars": 201,
-    "forks": 25,
+    "stars": 207,
+    "forks": 26,
     "pushedAt": "2026-12-08T23:15:45Z",
     "createdAt": "2026-12-03T21:40:03Z",
     "licence": "MIT",
@@ -400,8 +400,8 @@
      "at": "2026-12-08T23:15:48Z"
     }
    },
-   "trending": 11,
-   "today": 11,
+   "trending": 17,
+   "today": 17,
    "stale": false
   },
   {
@@ -412,7 +412,7 @@
    "also": [],
    "listedAt": "2026-12-08T12:39:36.382Z",
    "createdAt": "2026-12-08T12:34:29.779Z",
-   "likes": 24,
+   "likes": 26,
    "works": [
     {
      "build": "cnf",
@@ -468,8 +468,8 @@
     "fullName": "isaac-btw/AmericasLauncher",
     "description": "A modern Windows launcher that automatically sets up, updates, builds, and launches Xbox Series X|S (GDK) compatibility layers on Windows — with live port progress tracking built in.",
     "lead": "☕ BUY ME A COFFEE You can buy me a coffee to support and develop Americas Launcher. Remember, the Launcher is free and will always remain free!",
-    "stars": 2650,
-    "forks": 211,
+    "stars": 2668,
+    "forks": 213,
     "pushedAt": "2026-12-09T01:59:21Z",
     "createdAt": "2026-11-25T11:02:41Z",
     "licence": "GPL-3.0",
@@ -487,8 +487,8 @@
      "at": "2026-12-08T22:45:13Z"
     }
    },
-   "trending": 23,
-   "today": 23,
+   "trending": 41,
+   "today": 41,
    "stale": false
   },
   {
@@ -519,9 +519,9 @@
     "fullName": "Modmee/modmee-character-editor",
     "description": "In-game character editor for GTA VI: body sliders with the game's own names, size, bounce, clothes fit and whole looks. Press F5. A VISE plugin.",
     "lead": "An in-game character editor for GTA VI. Press F5 and reshape the character you play: body sliders with the game's own names, size, bounce, clothes fit, or the whole look of another adult of the game.",
-    "stars": 6,
+    "stars": 8,
     "forks": 0,
-    "pushedAt": "2026-12-08T21:56:06Z",
+    "pushedAt": "2026-12-09T05:37:06Z",
     "createdAt": "2026-12-08T05:02:25Z",
     "licence": "GPL-3.0",
     "language": "C++",
@@ -540,8 +540,8 @@
      "at": "2026-12-08T21:56:06Z"
     }
    },
-   "trending": 2,
-   "today": 2,
+   "trending": 4,
+   "today": 4,
    "stale": false
   },
   {
@@ -559,8 +559,8 @@
     {
      "build": "cnf",
      "name": "LarpCity",
-     "yes": 8,
-     "n": 10
+     "yes": 10,
+     "n": 12
     },
     {
      "build": "darner",
@@ -589,8 +589,8 @@
     {
      "build": "minixs",
      "name": "MiniXS",
-     "yes": 2,
-     "n": 2
+     "yes": 3,
+     "n": 3
     }
    ],
    "endorsePoints": 5,
@@ -598,7 +598,7 @@
     "fullName": "joeplenty/menyoo-dx12",
     "description": "DirectX 12 overlay, trainer, and co-op mod menu for Windows — 4K UI, vehicle mods, 6-DOF spooner, Plugin SDK, and P2P multiplayer.",
     "lead": "A DirectX 12 trainer, overlay, and co-op mod menu for Windows.",
-    "stars": 179,
+    "stars": 186,
     "forks": 21,
     "pushedAt": "2026-12-09T03:23:58Z",
     "createdAt": "2026-11-28T00:22:47Z",
@@ -619,8 +619,8 @@
      "at": "2026-12-09T03:23:58Z"
     }
    },
-   "trending": 8,
-   "today": 8,
+   "trending": 15,
+   "today": 15,
    "stale": false
   },
   {
@@ -669,7 +669,7 @@
     "fullName": "letilav0/VISE",
     "description": "VI Script Extender: open C/C++ (.asi) and Luau modding framework for GTA VI",
     "lead": "VISE (VI Script Extender) is an open-source mod loader, scripting framework (hot-reloadable Luau + C++ .asi/.so), and built-in trainer menu (vise-menu.asi) for offline single-player GTA VI (1.0.2.1).",
-    "stars": 111,
+    "stars": 117,
     "forks": 13,
     "pushedAt": "2026-12-09T00:51:07Z",
     "createdAt": "2026-12-03T22:36:32Z",
@@ -690,12 +690,42 @@
      "at": "2026-12-09T00:57:17Z"
     }
    },
-   "trending": 3,
-   "today": 3,
+   "trending": 9,
+   "today": 9,
    "stale": false
   }
  ],
  "waiting": [
+  {
+   "id": "tz-vi-launcher",
+   "name": "TZ-VI-Launcher",
+   "repo": "Okaf6/TZ-VI-Launcher",
+   "category": "launchers",
+   "also": [],
+   "listedAt": null,
+   "createdAt": "2026-12-09T04:46:48.122Z",
+   "likes": 0,
+   "works": [],
+   "endorsePoints": 0,
+   "gh": {
+    "fullName": "Okaf6/TZ-VI-Launcher",
+    "description": "TZ-VI Launcher  One window for the PC builds of the Xbox Series game. It lists the community builds from PortWatch with their measured stats. It installs a build from its GitHub release, or builds it from its source. Then it starts the build on your own copy of the game. ",
+    "lead": "One window for the PC builds of the Xbox Series game. It lists the community builds from PortWatch with their measured stats. It installs a build from its GitHub release, or builds it from its source. Then it starts the build on your own copy of the game.",
+    "stars": 2,
+    "forks": 0,
+    "pushedAt": "2026-12-09T05:57:46Z",
+    "createdAt": "2026-12-09T02:59:52Z",
+    "licence": "GPL-3.0",
+    "language": "Rust",
+    "topics": [],
+    "homepage": null,
+    "archived": false,
+    "release": {
+     "tag": "v0.3.2",
+     "at": "2026-12-09T05:57:46Z"
+    }
+   }
+  },
   {
    "id": "victory-launcher",
    "name": "VIctory-Launcher",
@@ -711,7 +741,7 @@
     "fullName": "DismalWraps/VIctory-Launcher",
     "description": "Launcher for VIctory (among others) and its forks: download, build, prepare, start, and measure what each fork runs at on your PC.",
     "lead": "A window to download, build, prepare and start VIctory and its forks on Windows, and to see what each of them really runs at on your PC.",
-    "stars": 49,
+    "stars": 50,
     "forks": 6,
     "pushedAt": "2026-12-07T10:35:21Z",
     "createdAt": "2026-11-28T14:57:29Z",
@@ -736,12 +766,12 @@
    "createdAt": "2026-12-08T22:31:50.349Z",
    "likes": 0,
    "works": [],
-   "endorsePoints": 3,
+   "endorsePoints": 4,
    "gh": {
     "fullName": "Satanas1275/Kerosene-multiplayer",
     "description": "A multiplayer mod for Victory Kerosene mod menu !",
     "lead": "Co-op for GTA VI on ViceHook: the players of a lobby see each other in free roam. Built as Multi.asi, installed beside ViceHook.dll.",
-    "stars": 0,
+    "stars": 1,
     "forks": 0,
     "pushedAt": "2026-12-08T22:23:36Z",
     "createdAt": "2026-12-07T09:54:37Z",
@@ -768,7 +798,7 @@
     "fullName": "Cosatal/Mandy-love",
     "description": "",
     "lead": "Play the whole game as Mandy, in place of Lucia: gameplay, missions and cutscenes. One file, no menu, nothing to set up.",
-    "stars": 5,
+    "stars": 6,
     "forks": 0,
     "pushedAt": "2026-12-08T23:21:15Z",
     "createdAt": "2026-12-08T18:21:13Z",
@@ -784,27 +814,27 @@
  "history": {
   "vicemon": {
    "2026-12-08": 5,
-   "2026-12-09": 5
+   "2026-12-09": 6
   },
   "protagonist-swap-mod": {
    "2026-12-08": 59,
-   "2026-12-09": 59
+   "2026-12-09": 61
   },
   "manual-6": {
    "2026-12-08": 12,
-   "2026-12-09": 13
+   "2026-12-09": 14
   },
   "vicemods6-app": {
    "2026-12-08": 10,
-   "2026-12-09": 12
+   "2026-12-09": 13
   },
   "hdr-larp": {
    "2026-12-08": 11,
-   "2026-12-09": 14
+   "2026-12-09": 15
   },
   "ignition": {
    "2026-12-08": 29,
-   "2026-12-09": 30
+   "2026-12-09": 33
   },
   "minixs-launcher": {
    "2026-12-08": 12,
@@ -812,23 +842,23 @@
   },
   "kerosene": {
    "2026-12-08": 190,
-   "2026-12-09": 201
+   "2026-12-09": 207
   },
   "americaslauncher": {
    "2026-12-08": 2627,
-   "2026-12-09": 2650
+   "2026-12-09": 2668
   },
   "modmee-character-editor": {
    "2026-12-08": 4,
-   "2026-12-09": 6
+   "2026-12-09": 8
   },
   "menyoo-dx12": {
    "2026-12-08": 171,
-   "2026-12-09": 179
+   "2026-12-09": 186
   },
   "vise": {
    "2026-12-08": 108,
-   "2026-12-09": 111
+   "2026-12-09": 117
   }
  }
 }

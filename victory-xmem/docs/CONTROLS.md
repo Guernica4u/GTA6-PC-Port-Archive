@@ -2,9 +2,19 @@
 
 [Back to README](../README.md)
 
-A connected controller works, as does the keyboard while the window has focus.
+A connected controller works, as does the keyboard and mouse while the window has focus.
 
-### Default keyboard layout
+### Native PC layout (default, `VICTORY_NATIVE_INPUT=1`)
+
+By default, Victory maps keyboard keys, mouse buttons, and scroll wheel directly to the title's active in-game actions using [`config/native-keys.default.txt`](../config/native-keys.default.txt), while raw mouse motion drives the camera, map pan, radial wheels, and menu navigation.
+
+- `VICTORY_NATIVE_KEYS=<path>`: custom key-binding file in the same format (hot-reloaded within 1 s while playing).
+- `VICTORY_MOUSE_SENS=<float>`: scales mouse look sensitivity (default `1.0`).
+- `VICTORY_MOUSE_INVERT_Y=1`: inverts vertical mouse look.
+- `F2`, backtick/tilde (`` ` ``), or `F6`: toggles mouse capture.
+- `VICTORY_NATIVE_INPUT=0`: disables native KB/M mode (falls back to the static keyboard table below; `VICTORY_KEYBOARD_EVENTS=0|1|log` overrides keyboard event forwarding independently).
+
+### Fallback keyboard layout (`VICTORY_NATIVE_INPUT=0`)
 
 | Keys | Controller |
 |---|---|
@@ -15,7 +25,9 @@ A connected controller works, as does the keyboard while the window has focus.
 | F/H | Stick clicks |
 | Esc, Tab | Menu, View |
 
-### PC-style layout (`VICTORY_KBM_PC=1`)
+### Static PC controller layout (`VICTORY_KBM_PC=1`)
+
+Setting `VICTORY_KBM_PC=1` selects the static controller-style PC layout below and automatically disables `VICTORY_NATIVE_INPUT` (unless `VICTORY_NATIVE_INPUT=1` is also set explicitly).
 
 | Input | Controller |
 |---|---|

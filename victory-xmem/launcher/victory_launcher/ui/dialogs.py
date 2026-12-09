@@ -15,7 +15,7 @@ from gi.repository import Adw, Gio, GLib, Gtk
 from victory_launcher.core.cache_status import PipelineCacheFolder, format_bytes
 from victory_launcher.core.recommendations import RecommendationPlan
 from victory_launcher.core.settings_catalog import DisplaySetting, lookup_setting
-from victory_launcher.core.updates import UpdateState, UpdateStatus
+from victory_launcher.core.updates import UpdateState, UpdateStatus, diagnostic_update_warning
 from victory_launcher.core.version_control import (
     BranchChannel,
     VersionHistoryState,
@@ -423,6 +423,8 @@ def show_diagnostic_report_dialog(
     highlights: list[str],
     fluxer_note: str,
     on_copy: Callable[[], None],
+    update_status: UpdateStatus | None = None,
+    on_pull_update: Callable[[], None] | None = None,
 ) -> None:
     """Tell the user where the report is and how to send it (GitHub issue or Fluxer DM)."""
     found = (
@@ -431,14 +433,19 @@ def show_diagnostic_report_dialog(
         if highlights
         else "No error-looking lines were found, so describe what happened as well as you can."
     )
+    stale_warning = diagnostic_update_warning(update_status)
+    body_parts = []
+    if stale_warning:
+        body_parts.append(f"Update available: {stale_warning}")
+    body_parts.append(found)
+    body_parts.append(
+        "Report on GitHub opens a new issue with your system details filled in. Attach the file by "
+        "dragging it into the issue's text box."
+    )
+    body_parts.append(fluxer_note)
     dialog = Adw.AlertDialog(
         heading="Diagnostic Report Created",
-        body=(
-            f"{found}\n\n"
-            "Report on GitHub opens a new issue with your system details filled in. Attach the file by "
-            "dragging it into the issue's text box.\n\n"
-            f"{fluxer_note}"
-        ),
+        body="\n\n".join(body_parts),
     )
 
     box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
@@ -479,12 +486,19 @@ def show_diagnostic_report_dialog(
 
     dialog.add_response("close", "Close")
     dialog.add_response("github", "Report on GitHub")
-    dialog.set_response_appearance("github", Adw.ResponseAppearance.SUGGESTED)
-    dialog.set_default_response("github")
+    if stale_warning and on_pull_update is not None:
+        dialog.add_response("pull", "Pull Update First")
+        dialog.set_response_appearance("pull", Adw.ResponseAppearance.SUGGESTED)
+        dialog.set_default_response("pull")
+    else:
+        dialog.set_response_appearance("github", Adw.ResponseAppearance.SUGGESTED)
+        dialog.set_default_response("github")
     dialog.set_close_response("close")
 
     def _on_resp(_dlg: Adw.AlertDialog, resp: str) -> None:
-        if resp == "github":
+        if resp == "pull" and on_pull_update is not None:
+            on_pull_update()
+        elif resp == "github":
             show_in_folder(parent, report_path)
             open_uri(parent, issue_url)
 
