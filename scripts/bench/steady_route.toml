@@ -1,12 +1,16 @@
-# Steady gate route: teleport, then the fast route's LAST leg (south) at human speed.
+# Steady gate route: the fast bench's SECOND measured direction, at human speed.
 #
-# The fast street route's measured legs are spot_east, spot_west, spot_north,
-# spot_south. The one at the end of the run is spot_south: from y = 777.10 to
-# y = 477.10, i.e. -y, heading 180 (dx = sin(h), dy = cos(h), so h = 180 -> -y).
-# This route teleports to the known-safe bookmark spot facing south (180), then
-# does that same direction slowly: 1.5 m/s for 40 s = 60 m (y 477.1 -> 417.1),
-# ground level z_offset 0. No first leg, no return leg, no vehicles, no falls,
-# no collision changes, no damage. One measured pass, no warm-up lap.
+# The fast street route's measured legs in order: spot_east (+x), spot_west (-x),
+# spot_north (+y), spot_south (-y). The second one is spot_west, and the fast-run
+# log shows it exactly:
+#   step=14 spot=spot_west from=(-261.3, 477.1, 11.3) to=(-661.3, 477.1, 11.3)
+#   glide_heading=Some(90.0)
+# i.e. movement is -x with the character's heading 90 (facing the movement; in
+# this world +x is west, so heading 270 = +x and 90 = -x, matching the other legs).
+# This route teleports to the known-safe bookmark spot with heading 90, then does
+# that same direction slowly: -x 60 m at 1.5 m/s = 40 s, ground level z_offset 0.
+# No first leg, no return leg, no camera look (camera can be anywhere), no
+# vehicles/falls/collision changes/damage. One measured pass, no warm-up lap.
 auto_enter_world = true
 world_settle_s = 6.0
 hour = 12
@@ -30,16 +34,14 @@ type = "free_player"
 exit_vehicle = true
 free_move_s = 1.0
 
-# Known-safe bookmark spot, character heading 180 = exactly the fast run's last
-# leg (log: spot_south from y=777.1 to y=477.1, glide_heading=Some(180.0)). The
-# camera is left alone; only the character's facing/movement matters here.
+# Known-safe bookmark spot; character heading 90 = spot_west's fast-run heading.
 [[step]]
 type = "teleport"
 name = "steady_start"
 x = -661.28
 y = 477.1
 z = 3.3
-heading = 180.0
+heading = 90.0
 
 [[step]]
 type = "measure"
@@ -47,15 +49,15 @@ name = "steady_idle"
 settle_s = 2.0
 seconds = 8.0
 
-# The fast run's last direction (south/-y) at human speed: 60 m, 40 s.
+# spot_west's direction (-x, character heading 90) at 1.5 m/s for 40 s = 60 m.
 [[step]]
 type = "glide"
-name = "steady_south"
+name = "steady_second_direction"
 x = -661.28
 y = 477.1
 z = 3.3
-to_x = -661.28
-to_y = 417.1
+to_x = -721.28
+to_y = 477.1
 to_z = 3.3
 z_offset = 0.0
 speed = 1.5
