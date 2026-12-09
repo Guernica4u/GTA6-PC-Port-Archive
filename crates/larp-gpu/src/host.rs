@@ -11159,6 +11159,10 @@ impl Host {
         }
         #[cfg(feature = "diagnostics")]
         crate::bufobj::check::sweep();
+        // The direct feed's blocks (`crate::heapfeed::feeder_flush`): every
+        // one announced so far in the card buffer before this submission's
+        // lists go.
+        crate::heapfeed::feeder_flush();
         // Taken buffers' and buffer objects' bytes
         // (`crate::shadow::owned_sends`): up ahead of everything.
         crate::submitzones::to(crate::submitzones::Place::SmallSend);
