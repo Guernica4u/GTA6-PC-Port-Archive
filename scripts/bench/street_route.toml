@@ -1,9 +1,10 @@
 # Street route at the spot bookmarked in-game (F9) on 2026-12-08:
 # x -661.28, y 477.10, z 3.30, heading 145.1 (on foot).
 #
-# Same route as the earlier street route, just here: the player is teleported
-# to the spot at noon, an idle frame is measured, then four glides 8 m above
-# the ground along the block (east, back; north, back) measure the streets.
+# Two laps in one process: the first lap is a warm-up (no measured spots) so the
+# pipelines this route draws are compiled before measurement; the second lap is
+# measured. This keeps pipeline building out of the reported spots, which a
+# fresh process cannot do even with a warm shader cache.
 auto_enter_world = true
 world_settle_s = 20.0
 hour = 12
@@ -22,6 +23,76 @@ hour = 12
 minute = 0
 weather = 0
 
+# Warm-up lap: same path, no measurements.
+[[step]]
+type = "teleport"
+name = "warm_start"
+x = -661.28
+y = 477.10
+z = 3.30
+heading = 145.1
+
+[[step]]
+type = "wait"
+seconds = 5.0
+
+[[step]]
+type = "glide"
+name = "warm_east"
+x = -661.28
+y = 477.10
+z = 3.30
+to_x = -261.28
+to_y = 477.10
+to_z = 3.30
+z_offset = 8.0
+speed = 20.0
+settle_s = 0.0
+measure = false
+
+[[step]]
+type = "glide"
+name = "warm_west"
+x = -261.28
+y = 477.10
+z = 3.30
+to_x = -661.28
+to_y = 477.10
+to_z = 3.30
+z_offset = 8.0
+speed = 20.0
+settle_s = 0.0
+measure = false
+
+[[step]]
+type = "glide"
+name = "warm_north"
+x = -661.28
+y = 477.10
+z = 3.30
+to_x = -661.28
+to_y = 777.10
+to_z = 3.30
+z_offset = 8.0
+speed = 20.0
+settle_s = 0.0
+measure = false
+
+[[step]]
+type = "glide"
+name = "warm_south"
+x = -661.28
+y = 777.10
+z = 3.30
+to_x = -661.28
+to_y = 477.10
+to_z = 3.30
+z_offset = 8.0
+speed = 20.0
+settle_s = 0.0
+measure = false
+
+# Measured lap: the same route, now with the pipelines already compiled.
 [[step]]
 type = "teleport"
 name = "spot_start"
@@ -36,7 +107,6 @@ name = "spot_idle"
 settle_s = 3.0
 seconds = 12.0
 
-# East along the block, then back.
 [[step]]
 type = "glide"
 name = "spot_east"
@@ -48,7 +118,7 @@ to_y = 477.10
 to_z = 3.30
 z_offset = 8.0
 speed = 20.0
-settle_s = 0.5
+settle_s = 0.0
 measure = true
 
 [[step]]
@@ -65,7 +135,6 @@ speed = 20.0
 settle_s = 0.0
 measure = true
 
-# North along the block, then back.
 [[step]]
 type = "glide"
 name = "spot_north"
