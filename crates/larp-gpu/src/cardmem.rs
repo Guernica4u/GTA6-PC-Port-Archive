@@ -172,6 +172,7 @@ fn look() -> (Option<Figures>, u64) {
     });
     l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
     PLACED_SINCE.store(0, Relaxed);
+    RINGS_SINCE.store(0, Relaxed);
     (l.frame, l.at) = (frame, Some(Instant::now()));
     add(LOOKS, 1);
     if l.figures.is_some_and(|f| f.used > f.target()) {
@@ -289,6 +290,26 @@ const SHARE_UNDER: u64 = 10 << 30;
 
 /// The bytes [`may_place`] allowed since the last look at the system.
 static PLACED_SINCE: AtomicU64 = AtomicU64::new(0);
+
+/// The bytes of frame generation rings made since the last look at the
+/// system (`crate::hudless`): one frame can make more than one ring, and the
+/// figures of the look do not have the ones made after it.
+static RINGS_SINCE: AtomicU64 = AtomicU64::new(0);
+
+/// The card's use and the target for a frame generation ring about to be
+/// made (`crate::hudless`): the use with the rings made since the frame's
+/// look. `None`: the system reports no figures.
+pub(crate) fn ring_figures() -> Option<(u64, u64)> {
+    // The look first: a new frame's look starts the count of rings anew.
+    let f = figures()?;
+    Some((f.used.saturating_add(RINGS_SINCE.load(Relaxed)), f.target()))
+}
+
+/// A frame generation ring of `bytes` was made: counted with the use until
+/// the next look at the system.
+pub(crate) fn ring_made(bytes: u64) {
+    RINGS_SINCE.fetch_add(bytes, Relaxed);
+}
 
 // What was given up and what went past the target, since the last line.
 const LOOKS: usize = 0;

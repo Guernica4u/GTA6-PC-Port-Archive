@@ -167,8 +167,33 @@ fn pick_ring_slot(
     None
 }
 
+/// The three process-lifetime rings of frame generation's textures, in the
+/// order of [`RING_REFUSED`] and [`RING_SAID`].
+const RING_HUD: usize = 0;
+const RING_PLANE: usize = 1;
+const RING_UI: usize = 2;
+const RING_NAMES: [&str; 3] = ["HUD-less draw-time", "HUD-less plane", "UI"];
+
+/// Ring creations refused because the card's memory budget has no room for
+/// them ([`ring_fits`]), per ring ([`RING_NAMES`]).
+static RING_REFUSED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// Whether a ring's refusal has been said (once per ring).
+static RING_SAID: [AtomicBool; 3] = [const { AtomicBool::new(false) }; 3];
+
+/// Whether a ring of `bytes` may be made: with the card's use (`used`) it
+/// stays at or under the layer's target (`crate::cardmem::Figures::target`).
+/// With no figures (`None`), it may.
+fn ring_fits(figures: Option<(u64, u64)>, bytes: u64) -> bool {
+    match figures {
+        None => true,
+        // A sum past `u64::MAX` is past any target: no room.
+        Some((used, target)) => used.checked_add(bytes).is_some_and(|sum| sum <= target),
+    }
+}
+
 fn ensure_ring<'a>(
     slot: &'a mut Option<HudlessRing>,
+    kind: usize,
     size: [u32; 2],
     format: DXGI_FORMAT,
     flags: windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAGS,
@@ -189,9 +214,44 @@ fn ensure_ring<'a>(
             Flags: flags,
             ..Default::default()
         };
+        // Whether the card's memory budget has room for the ring: only when a
+        // ring must be made, so there is no per-frame cost once one exists
+        // (while one is refused, a size query and the frame's held figures
+        // per attempt). With no host to ask, 0 bytes, and the ring is made as
+        // before. The use counts the rings made earlier in the frame; it
+        // also still counts a ring being replaced (a resize), so a tight
+        // card refuses the new one until the old one's memory is given back
+        // a few presents later, and then makes it.
+        let bytes = crate::host::host()
+            .map_or(0, |host| {
+                // SAFETY: a plain query on a live device.
+                unsafe { host.device.GetResourceAllocationInfo(0, &[desc]).SizeInBytes }
+            })
+            .saturating_mul(count as u64);
+        let figures = crate::cardmem::ring_figures();
+        if !ring_fits(figures, bytes) {
+            // The old ring no longer matches; in-flight users hold their own
+            // `ID3D12Resource` clones, so dropping it is safe.
+            *slot = None;
+            RING_REFUSED[kind].fetch_add(1, Ordering::Relaxed);
+            if !RING_SAID[kind].swap(true, Ordering::Relaxed) {
+                let (used, target) = figures.unwrap_or((0, 0));
+                tracing::warn!(
+                    ring = RING_NAMES[kind],
+                    slots = count,
+                    needed_mb = bytes >> 20,
+                    used_mb = used >> 20,
+                    target_mb = target >> 20,
+                    "frame generation: no room within the card's memory budget for this ring; \
+                     frame generation runs without it until there is (said once)"
+                );
+            }
+            return None;
+        }
         let textures = (0..count)
             .map(|_| crate::dlssfg::texture(&desc, REST))
             .collect::<Option<Vec<_>>>()?;
+        crate::cardmem::ring_made(bytes);
         *slot = Some(HudlessRing {
             size,
             format: format.0,
@@ -223,7 +283,7 @@ pub(crate) fn plane_copy(size: [u32; 2], format: DXGI_FORMAT) -> Option<ID3D12Re
     let count = ring_len(in_flight);
     let seq = PRESENT_SEQ.load(Ordering::Relaxed);
     let mut slot = lock(&PLANE_TEXTURES);
-    let ring = ensure_ring(&mut slot, size, format, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, count)?;
+    let ring = ensure_ring(&mut slot, RING_PLANE, size, format, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, count)?;
     let start = PLANE_NEXT.fetch_add(1, Ordering::Relaxed) as usize;
     let pick = pick_ring_slot(&ring.last_presented, start, seq, in_flight, |_| false)?;
     ring.last_presented[pick] = seq;
@@ -239,7 +299,7 @@ pub(crate) fn ui_target(size: [u32; 2], swap_format: DXGI_FORMAT) -> Option<(ID3
     let count = ring_len(in_flight);
     let seq = PRESENT_SEQ.load(Ordering::Relaxed);
     let mut slot = lock(&UI_TEXTURES);
-    let ring = ensure_ring(&mut slot, size, format, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, count)?;
+    let ring = ensure_ring(&mut slot, RING_UI, size, format, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, count)?;
     let start = UI_NEXT.fetch_add(1, Ordering::Relaxed) as usize;
     let pick = pick_ring_slot(&ring.last_presented, start, seq, in_flight, |_| false)?;
     ring.last_presented[pick] = seq;
@@ -400,7 +460,7 @@ fn hudless_texture(target: &ID3D12Resource, id: u64) -> Option<ID3D12Resource> {
     let count = async_ring_len(in_flight);
     let seq = PRESENT_SEQ.load(Ordering::Relaxed);
     let mut slot = lock(&HUD_TEXTURES);
-    let ring = ensure_ring(&mut slot, size, format, D3D12_RESOURCE_FLAG_NONE, count)?;
+    let ring = ensure_ring(&mut slot, RING_HUD, size, format, D3D12_RESOURCE_FLAG_NONE, count)?;
     // A texture a copy still to be presented names, or one tagged in an
     // in-flight Streamline present, is not written over.
     let pending = lock(&HUD_PENDING);
@@ -485,6 +545,9 @@ pub(crate) fn presented(shown: &ID3D12Resource) -> Option<ID3D12Resource> {
             again = take(HUD_AGAIN),
             others = take(HUD_OTHERS),
             busy = take(HUD_BUSY),
+            ring_refused_hud = RING_REFUSED[RING_HUD].swap(0, Ordering::Relaxed),
+            ring_refused_plane = RING_REFUSED[RING_PLANE].swap(0, Ordering::Relaxed),
+            ring_refused_ui = RING_REFUSED[RING_UI].swap(0, Ordering::Relaxed),
             "frame generation: hudless copies, last ten seconds"
         );
     }
@@ -575,5 +638,35 @@ mod tests {
             );
             assert_eq!(pick, Some(in_flight + 1));
         }
+    }
+
+    #[test]
+    fn ring_fits_without_figures() {
+        assert!(ring_fits(None, u64::MAX));
+    }
+
+    #[test]
+    fn ring_fits_up_to_target() {
+        let used: u64 = 6 << 30;
+        let target: u64 = 7 << 30;
+        let bytes: u64 = target - used;
+        assert!(ring_fits(Some((used, target)), bytes));
+        assert!(!ring_fits(Some((used, target)), bytes + 1));
+    }
+
+    #[test]
+    fn ring_fits_saturates() {
+        // A use that overflows with the ring is past any target: no room, no panic.
+        assert!(!ring_fits(Some((u64::MAX - 1, u64::MAX)), 10));
+    }
+
+    #[test]
+    fn ring_fits_eight_gb_card_example() {
+        // An 8 GiB budget less its sixteenth: the layer's target.
+        let target: u64 = (8 << 30) - (512 << 20);
+        // Five 3440x1440 RGBA8 textures, about 94.5 MiB.
+        let ring: u64 = 5 * 3440 * 1440 * 4;
+        assert!(ring_fits(Some((7 << 30, target)), ring));
+        assert!(!ring_fits(Some(((7 << 30) + (460 << 20), target)), ring));
     }
 }
