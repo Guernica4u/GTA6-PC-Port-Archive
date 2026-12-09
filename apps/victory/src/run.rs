@@ -809,6 +809,9 @@ pub fn run(
         return Ok(());
     }
     victory_loader::report_crashes();
+    // An unhandled exception writes its report and dump first; the hook then
+    // bundles the logs into one zip the user can attach to a bug report.
+    victory_loader::on_unhandled(crate::ziplogs::auto_zip_on_crash);
     victory_loader::set_before_thread_shutdown(victory_hle::known_pipelines::flush);
     // NVIDIA Streamline is shut down before the process ends its other threads
     // (so Streamline's and its NGX plugins' own workers are still alive and none
@@ -850,9 +853,19 @@ pub fn run(
     // Session playtime counts from the title's start (gamingwithhomie/larp#3649);
     // the exit paths and its saver thread checkpoint the total.
     victory_gpu::overlay::playtime::start();
-    let code = main
-        .join()
-        .map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
+    // (The unhandled-exception path bundles through `on_unhandled` above;
+    // this is the other crash path: the title's main thread returning.)
+    let code = match main.join() {
+        Ok(Ok(code)) => code,
+        Ok(Err(error)) => {
+            crate::ziplogs::auto_zip_on_crash();
+            return Err(error);
+        }
+        Err(_) => {
+            crate::ziplogs::auto_zip_on_crash();
+            return Err(anyhow::anyhow!("title main thread panicked"));
+        }
+    };
     victory_gpu::overlay::playtime::checkpoint();
     victory_hle::known_pipelines::flush();
     #[cfg(windows)]

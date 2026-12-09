@@ -132,6 +132,33 @@ pub fn report_crashes() {
     }
 }
 
+/// What the host wants done once an unhandled-exception report (and its dump)
+/// is written: the app bundles the logs into the zip a user attaches to a bug
+/// report. A plain function pointer, set once before title code runs.
+static ON_UNHANDLED: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
+
+/// Sets the function that runs once on the unhandled-exception path, after the
+/// crash log and any dump are written and before the process ends. It is
+/// called for its side effect only; a panic in it is caught and said.
+pub fn on_unhandled(bundle: fn()) {
+    let _ = ON_UNHANDLED.set(bundle);
+}
+
+/// Calls [`ON_UNHANDLED`] at most once; a panic from it must not unwind into
+/// the exception filter.
+fn notify_unhandled() {
+    static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if ONCE.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    let Some(&bundle) = ON_UNHANDLED.get() else {
+        return;
+    };
+    if std::panic::catch_unwind(bundle).is_err() {
+        eprintln!("VIctory: the crash bundle could not be made");
+    }
+}
+
 /// What the vectored handler reports as it happens.
 const FATAL: [i32; 6] = [
     EXCEPTION_ACCESS_VIOLATION,
@@ -641,6 +668,9 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
             text.push_str(&l);
         }
         append_to_log(&text);
+        // The crash log and dump are written; the host's support bundle can
+        // pick them up now (it never changes what the report said).
+        notify_unhandled();
     }
     #[cfg(feature = "diagnostics")]
     for (address, len, file) in SAVE.get().into_iter().flatten() {

@@ -20,8 +20,9 @@
 //! both ends, and deflate the entries).
 
 use std::fs::{self, File};
-use std::io::{Read as _, Seek as _, SeekFrom};
+use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
@@ -315,25 +316,41 @@ fn settings_file(home: &Path, config: Option<&Path>, name: &str) -> Option<PathB
         .find(|path| path.is_file())
 }
 
-/// The title data folders (`data/<title id>/temp`) with a crash log in them,
-/// oldest title id first.
-fn crash_dirs(data: &Path) -> Vec<PathBuf> {
-    let mut dirs: Vec<PathBuf> = fs::read_dir(data)
+/// A title folder with crash files: the title id (for the zip path) and the
+/// folder its crash log and `dumps` are in.
+struct CrashDir {
+    title: String,
+    dir: PathBuf,
+}
+
+/// Every title folder under `data` with a crash log or dumps, oldest title id
+/// first. The loader writes both beside the title's `temp` folder
+/// (`data/<id>/crashes.log`, `data/<id>/dumps`); a build that kept them
+/// inside it (`data/<id>/temp/...`) is read too, so old folders still bundle.
+fn crash_dirs(data: &Path) -> Vec<CrashDir> {
+    let mut dirs: Vec<CrashDir> = fs::read_dir(data)
         .map(|read| {
             read.flatten()
-                .map(|entry| entry.path().join("temp"))
-                .filter(|temp| temp.join("crashes.log").is_file())
+                .flat_map(|entry| {
+                    let title = entry.path();
+                    let id = entry.file_name().to_string_lossy().into_owned();
+                    [title.clone(), title.join("temp")]
+                        .into_iter()
+                        .filter(|dir| dir.join("crashes.log").is_file() || dir.join("dumps").is_dir())
+                        .map(|dir| CrashDir { title: id.clone(), dir })
+                        .collect::<Vec<_>>()
+                })
                 .collect()
         })
         .unwrap_or_default();
-    dirs.sort();
+    dirs.sort_by(|a, b| a.title.cmp(&b.title).then_with(|| a.dir.cmp(&b.dir)));
     dirs
 }
 
 /// The dumps (raw memory: not made sanitized, so they are only listed, not
-/// bundled) under a `temp` folder, by name.
-fn dump_names(temp: &Path) -> Vec<String> {
-    let mut names: Vec<String> = fs::read_dir(temp.join("dumps"))
+/// bundled) under a crash folder, by name.
+fn dump_names(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(dir.join("dumps"))
         .map(|read| {
             read.flatten()
                 .map(|entry| entry.file_name().to_string_lossy().into_owned())
@@ -385,19 +402,30 @@ fn system_summary(
     out
 }
 
-/// `victory zip-logs [--out <folder>]`.
-pub fn run(out: Option<PathBuf>) -> Result<()> {
-    let home = home()?;
-    let user = std::env::var("USERNAME").ok();
-    let computer = std::env::var("COMPUTERNAME").ok();
-    let config = victory_core::Config::load().ok();
-    let data = config
-        .as_ref()
-        .map_or_else(|| home.join("data"), |c| c.data_dir.clone());
-    let clean = |text: &str| sanitize(text, user.as_deref(), computer.as_deref());
+/// The files a support bundle holds, built but not written: its entries in
+/// zip order (`system.txt` first), and the log names left out as too old.
+struct Bundle {
+    entries: Vec<(String, Vec<u8>)>,
+    left_out: Vec<String>,
+}
+
+/// Builds a support bundle's entries from the user's `home` (settings and
+/// logs), the title's `data` folder and the `config` `victory.toml` that was
+/// read, if any. `env` is the process environment for the summary, a
+/// parameter so the build is testable without touching the real one. Reads
+/// files; writes nothing.
+fn bundle_entries(
+    home: &Path,
+    data: &Path,
+    config: Option<&Path>,
+    user: Option<&str>,
+    computer: Option<&str>,
+    env: impl Fn(&str) -> Option<String>,
+) -> Bundle {
+    let clean = |text: &str| sanitize(text, user, computer);
 
     let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
-    let (logs, left_out) = pick_logs(found_logs(&home), OTHER_LOGS);
+    let (logs, left_out) = pick_logs(found_logs(home), OTHER_LOGS);
     for log in logs {
         if let Some(text) = read_log(&log.path) {
             entries.push((log.zip_name, clean(&text).into_bytes()));
@@ -411,54 +439,76 @@ pub fn run(out: Option<PathBuf>) -> Result<()> {
     // The player's controls file and the Dev menu's settings, looked for in
     // the folder of the read victory.toml too (the `settings.ini` folder's
     // files, gamingwithhomie/larp #3593 adapted to this tree's names).
-    let config_source = config.as_ref().and_then(|c| c.source.as_deref());
     for name in ["bindings.txt", "dev_settings.ini"] {
-        if let Some(path) = settings_file(&home, config_source, name)
+        if let Some(path) = settings_file(home, config, name)
             && let Some(text) = read_text(&path)
         {
             entries.push((name.to_owned(), clean(&text).into_bytes()));
         }
     }
-    if let Some(source) = config_source
+    if let Some(source) = config
         && let Some(text) = read_text(source)
     {
         entries.push(("victory.toml".to_owned(), clean(&text).into_bytes()));
     }
     let mut dumps = Vec::new();
-    for temp in crash_dirs(&data) {
-        let title = temp
-            .parent()
-            .and_then(|dir| dir.file_name())
-            .map(|id| id.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "title".to_owned());
-        if let Some(text) = read_text(&temp.join("crashes.log")) {
-            entries.push((format!("data/{title}/crashes.log"), clean(&text).into_bytes()));
+    for crash in crash_dirs(data) {
+        if let Some(text) = read_text(&crash.dir.join("crashes.log")) {
+            entries.push((
+                format!("data/{}/crashes.log", crash.title),
+                clean(&text).into_bytes(),
+            ));
         }
-        dumps.extend(dump_names(&temp));
+        dumps.extend(dump_names(&crash.dir));
     }
 
     let mut names = vec!["system.txt".to_owned()];
     names.extend(entries.iter().map(|(name, _)| name.clone()));
-    let env = |name: &str| std::env::var(name).ok();
     let summary = system_summary(env, &names, &dumps);
     entries.insert(0, ("system.txt".to_owned(), clean(&summary).into_bytes()));
+
+    Bundle {
+        entries,
+        left_out: left_out.iter().map(|log| log.zip_name.clone()).collect(),
+    }
+}
+
+/// `victory zip-logs [--out <folder>]`.
+pub fn run(out: Option<PathBuf>) -> Result<()> {
+    let home = home()?;
+    let config = victory_core::Config::load().ok();
+    let config_source = config.as_ref().and_then(|c| c.source.as_deref());
+    let data = config
+        .as_ref()
+        .map_or_else(|| home.join("data"), |c| c.data_dir.clone());
+    let user = std::env::var("USERNAME").ok();
+    let computer = std::env::var("COMPUTERNAME").ok();
+    let env = |name: &str| std::env::var(name).ok();
+    let bundle = bundle_entries(
+        &home,
+        &data,
+        config_source,
+        user.as_deref(),
+        computer.as_deref(),
+        env,
+    );
 
     let out_dir = out.unwrap_or_else(|| home.join("logs"));
     victory_core::ensure_outside_repo(&out_dir)?;
     fs::create_dir_all(&out_dir).with_context(|| format!("creating {}", out_dir.display()))?;
-    let stamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
-    let path = out_dir.join(format!("victory-logs-{stamp}.zip"));
-    fs::write(&path, zip_bytes(&entries)).with_context(|| format!("writing {}", path.display()))?;
-    for (name, _) in &entries {
+    let path = out_dir.join(format!("victory-logs-{}.zip", unix_now()));
+    fs::write(&path, zip_bytes(&bundle.entries))
+        .with_context(|| format!("writing {}", path.display()))?;
+    for (name, _) in &bundle.entries {
         println!("in the zip: {name}");
     }
-    if !left_out.is_empty() {
-        let names: Vec<&str> = left_out.iter().map(|log| log.zip_name.as_str()).collect();
-        println!("left out, older than the {OTHER_LOGS} newest logs: {}", names.join(", "));
+    if !bundle.left_out.is_empty() {
+        println!(
+            "left out, older than the {OTHER_LOGS} newest logs: {}",
+            bundle.left_out.join(", ")
+        );
     }
-    if entries.len() <= 1 {
+    if bundle.entries.len() <= 1 {
         println!("No log files found yet.");
     }
     let kb = fs::metadata(&path).map_or(0, |m| m.len()).div_ceil(1024);
@@ -467,6 +517,107 @@ pub fn run(out: Option<PathBuf>) -> Result<()> {
         path.display()
     );
     Ok(())
+}
+
+/// The crash bundle's file name: `victory-crash-logs-<unix>.zip`, with a
+/// `-<n>` suffix when the name is taken (`suffix` 0 is the plain name).
+fn crash_zip_name(unix: u64, suffix: usize) -> String {
+    if suffix == 0 {
+        format!("victory-crash-logs-{unix}.zip")
+    } else {
+        format!("victory-crash-logs-{unix}-{suffix}.zip")
+    }
+}
+
+/// The one line a crash bundle prints, telling the user to attach it to a
+/// bug report.
+fn crash_zip_line(path: &Path) -> String {
+    format!(
+        "VIctory: the logs were zipped after the crash; attach this file to a bug report: {}",
+        path.display()
+    )
+}
+
+/// Writes `bytes` as the next free crash bundle in `dir`, created with
+/// `create_new` so two crashes in the same second never share or clobber a
+/// file: `victory-crash-logs-<unix>.zip`, then `-1`, `-2`, ...
+fn write_crash_zip(dir: &Path, unix: u64, bytes: &[u8]) -> Result<PathBuf> {
+    fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    for suffix in 0..1000 {
+        let path = dir.join(crash_zip_name(unix, suffix));
+        match fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(mut file) => {
+                file.write_all(bytes)
+                    .with_context(|| format!("writing {}", path.display()))?;
+                return Ok(path);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => {
+                return Err(anyhow::Error::from(error)
+                    .context(format!("creating {}", path.display())));
+            }
+        }
+    }
+    anyhow::bail!("no free crash-bundle name in {}", dir.display())
+}
+
+/// Makes the support bundle after a crash: `victory-crash-logs-<unix>.zip`
+/// in the logs folder, and prints the line that says to attach it to a bug
+/// report. A failure is returned, not printed: the crash paths decide.
+fn crash_bundle() -> Result<PathBuf> {
+    let home = home()?;
+    let config = victory_core::Config::load().ok();
+    let config_source = config.as_ref().and_then(|c| c.source.as_deref());
+    let data = config
+        .as_ref()
+        .map_or_else(|| home.join("data"), |c| c.data_dir.clone());
+    let user = std::env::var("USERNAME").ok();
+    let computer = std::env::var("COMPUTERNAME").ok();
+    let env = |name: &str| std::env::var(name).ok();
+    let bundle = bundle_entries(
+        &home,
+        &data,
+        config_source,
+        user.as_deref(),
+        computer.as_deref(),
+        env,
+    );
+    let out_dir = home.join("logs");
+    victory_core::ensure_outside_repo(&out_dir)?;
+    let path = write_crash_zip(&out_dir, unix_now(), &zip_bytes(&bundle.entries))?;
+    eprintln!("{}", crash_zip_line(&path));
+    Ok(path)
+}
+
+/// Set while a crash bundle is being made, so a crash inside the bundler
+/// cannot make it re-enter itself (the crash handler's hook calls this).
+static BUNDLING: AtomicBool = AtomicBool::new(false);
+
+/// [`crash_bundle`] for the crash paths (an unhandled exception, or the
+/// title's main thread failing): never recurses, and a failure is printed
+/// and swallowed so it cannot hide or change the crash.
+pub fn auto_zip_on_crash() {
+    if BUNDLING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    // A panic in the bundler must not unwind into the crash handler: it is
+    // caught and said, and the crash goes on.
+    match std::panic::catch_unwind(crash_bundle) {
+        Ok(Ok(_)) => {}
+        Ok(Err(error)) => {
+            eprintln!("VIctory: could not zip the logs for a bug report: {error:#}");
+        }
+        Err(_) => {
+            eprintln!("VIctory: could not zip the logs for a bug report: the bundler panicked");
+        }
+    }
+    BUNDLING.store(false, Ordering::SeqCst);
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
 }
 
 #[cfg(test)]
@@ -707,5 +858,160 @@ mod tests {
         std::fs::write(home.join("dev_settings.ini"), "s").unwrap();
         assert_eq!(settings_file(&home, None, "dev_settings.ini"), Some(home.join("dev_settings.ini")));
         assert_eq!(settings_file(&home, None, "missing.txt"), None);
+    }
+
+    /// The crash bundle's name: the plain `<unix>` name, then numbered names
+    /// for another crash that made the plain one first.
+    #[test]
+    fn the_crash_bundle_name_is_numbered_when_taken() {
+        assert_eq!(
+            crash_zip_name(1_700_000_000, 0),
+            "victory-crash-logs-1700000000.zip"
+        );
+        assert_eq!(
+            crash_zip_name(1_700_000_000, 1),
+            "victory-crash-logs-1700000000-1.zip"
+        );
+        assert_eq!(
+            crash_zip_name(1_700_000_000, 42),
+            "victory-crash-logs-1700000000-42.zip"
+        );
+    }
+
+    /// Two crashes in the same second get two files: the second write takes
+    /// the next numbered name, created exclusively, and each file holds
+    /// exactly its own bundle.
+    #[test]
+    fn a_crash_bundle_is_created_exclusively_and_never_overwrites() {
+        let dir = tempfile::tempdir().unwrap();
+        let first_zip = zip_bytes(&[("system.txt".to_owned(), b"one".to_vec())]);
+        let second_zip = zip_bytes(&[("system.txt".to_owned(), b"two".to_vec())]);
+        let first = write_crash_zip(dir.path(), 1_700_000_000, &first_zip).unwrap();
+        let second = write_crash_zip(dir.path(), 1_700_000_000, &second_zip).unwrap();
+        assert_eq!(
+            first.file_name().unwrap(),
+            "victory-crash-logs-1700000000.zip"
+        );
+        assert_eq!(
+            second.file_name().unwrap(),
+            "victory-crash-logs-1700000000-1.zip"
+        );
+        assert_ne!(first, second);
+        assert_eq!(entries_of(&std::fs::read(&first).unwrap())[0].1, b"one".to_vec());
+        assert_eq!(entries_of(&std::fs::read(&second).unwrap())[0].1, b"two".to_vec());
+    }
+
+    /// The one line a crash bundle prints tells the user to attach it.
+    #[test]
+    fn the_crash_bundle_line_says_to_attach_it() {
+        let path = Path::new(
+            r"C:\Users\someone\AppData\Local\revictory\logs\victory-crash-logs-1700000000.zip",
+        );
+        let line = crash_zip_line(path);
+        assert!(line.contains("attach this file to a bug report: "), "{line}");
+        assert!(
+            line.ends_with("victory-crash-logs-1700000000.zip"),
+            "{line}"
+        );
+    }
+
+    /// The bundle builder, on a temp settings folder, takes the current log,
+    /// the settings, victory.toml and the title's crash log, lists the dump
+    /// without bundling it, and strips the user name from the text.
+    #[test]
+    fn the_bundle_holds_the_logs_settings_and_crash_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("revictory");
+        let config = dir.path().join("game").join("victory.toml");
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(home.join("logs")).unwrap();
+        std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+        let temp = data.join("00000001");
+        std::fs::create_dir_all(temp.join("dumps")).unwrap();
+        std::fs::write(
+            home.join("logs").join("launcher-output.txt"),
+            "launcher, user menski\n",
+        )
+        .unwrap();
+        std::fs::write(
+            home.join("logs").join("play-20261201-100000.log"),
+            "play log\n",
+        )
+        .unwrap();
+        std::fs::write(home.join("overlay.txt"), r"overlay C:\Users\menski\x").unwrap();
+        std::fs::write(home.join("bindings.txt"), "bindings\n").unwrap();
+        std::fs::write(&config, "user = 'menski'\n").unwrap();
+        std::fs::write(temp.join("crashes.log"), "VIctory: unhandled exception\n").unwrap();
+        std::fs::write(
+            temp.join("dumps").join("victory-1-2-crash.dmp"),
+            b"raw memory",
+        )
+        .unwrap();
+
+        let bundle = bundle_entries(
+            &home,
+            &data,
+            Some(config.as_path()),
+            Some("menski"),
+            None,
+            |_| None,
+        );
+        assert!(bundle.left_out.is_empty());
+        let entries = entries_of(&zip_bytes(&bundle.entries));
+        let names: Vec<&str> = entries.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(names[0], "system.txt");
+        assert!(names.contains(&"logs/launcher-output.txt"), "{names:?}");
+        assert!(names.contains(&"logs/play-20261201-100000.log"), "{names:?}");
+        assert!(names.contains(&"overlay.txt"), "{names:?}");
+        assert!(names.contains(&"bindings.txt"), "{names:?}");
+        assert!(names.contains(&"victory.toml"), "{names:?}");
+        assert!(names.contains(&"data/00000001/crashes.log"), "{names:?}");
+        // (the dump is raw memory: listed in system.txt, not bundled)
+        assert!(!names.iter().any(|name| name.ends_with(".dmp")), "{names:?}");
+        let text = |wanted: &str| {
+            String::from_utf8(
+                entries
+                    .iter()
+                    .find(|(name, _)| name == wanted)
+                    .unwrap()
+                    .1
+                    .clone(),
+            )
+            .unwrap()
+        };
+        assert!(text("system.txt").contains("victory-1-2-crash.dmp"));
+        assert!(text("overlay.txt").contains("<user>"));
+        assert!(!text("overlay.txt").contains("menski"));
+        assert!(text("victory.toml").contains("<user>"));
+        assert!(text("data/00000001/crashes.log").contains("unhandled exception"));
+    }
+
+    /// The title's crash log and dumps are found beside its `temp` folder
+    /// (where the loader writes them) and inside it (the older layout), with
+    /// the title id kept for the zip path either way.
+    #[test]
+    fn crash_files_are_found_in_both_layouts() {
+        let data = tempfile::tempdir().unwrap();
+        let beside = data.path().join("00000001");
+        std::fs::create_dir_all(beside.join("temp")).unwrap();
+        std::fs::create_dir_all(beside.join("dumps")).unwrap();
+        std::fs::write(beside.join("crashes.log"), "beside").unwrap();
+        std::fs::write(beside.join("dumps").join("a.dmp"), b"x").unwrap();
+        let inside = data.path().join("00000002");
+        std::fs::create_dir_all(inside.join("temp").join("dumps")).unwrap();
+        std::fs::write(inside.join("temp").join("crashes.log"), "inside").unwrap();
+        std::fs::write(inside.join("temp").join("dumps").join("b.dmp"), b"y").unwrap();
+
+        let dirs = crash_dirs(data.path());
+        assert_eq!(dirs.len(), 2, "{:?}", dirs.iter().map(|c| &c.dir).collect::<Vec<_>>());
+        assert_eq!(dirs[0].title, "00000001");
+        assert_eq!(dirs[0].dir, beside);
+        assert_eq!(dump_names(&dirs[0].dir), ["a.dmp"]);
+        assert_eq!(dirs[1].title, "00000002");
+        assert_eq!(dirs[1].dir, inside.join("temp"));
+        assert_eq!(dump_names(&dirs[1].dir), ["b.dmp"]);
+        // The beside folder wins over an empty `temp` beside it; a title
+        // with neither is not a crash folder.
+        assert_eq!(crash_dirs(&data.path().join("nothing")).len(), 0);
     }
 }

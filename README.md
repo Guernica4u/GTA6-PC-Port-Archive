@@ -608,6 +608,7 @@ frame generation (FSR / DLSS) works on the HDR10 swap chain.
 |---|---|
 | Run logs (`-Log`) | `%LOCALAPPDATA%\revictory\logs\play-*.log` |
 | Bug-report bundle (`victory zip-logs`) | `%LOCALAPPDATA%\revictory\logs\victory-logs-<stamp>.zip`: the three newest play logs and the launcher log, overlay/launcher settings, `victory.toml`, the title's crash log and a system summary, with the Windows user name and user paths replaced by `<user>` (crash dumps are listed, not bundled; `--out <folder>` picks the folder; nothing is uploaded) |
+| Crash support bundle (automatic) | On a crash (an unhandled exception, or the title's main thread failing) VIctory zips the same bundle itself as `%LOCALAPPDATA%\revictory\logs\victory-crash-logs-<unix>.zip` and prints `attach this file to a bug report: <path>`; a second crash in the same second gets `-1`, `-2`, …, and a bundle that cannot be written is logged and never hides the crash |
 | Crash records & minidumps (`VICTORY_HANG_DUMP`, `VICTORY_DUMP=0\|full`) | `%LOCALAPPDATA%\revictory\data\<title id>\` |
 | Overlay & launcher settings | `%LOCALAPPDATA%\revictory\overlay.txt` / `launcher.txt` |
 | Shader & pipeline caches | `cache_dir` in `victory.toml` (default `%LOCALAPPDATA%\revictory\cache`) |
