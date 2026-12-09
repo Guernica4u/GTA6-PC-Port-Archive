@@ -137,7 +137,8 @@ pub enum Kind {
     SimRate,
 }
 
-/// The three reads (game_scarlett_master.exe 1.0.2.1, image offsets).
+/// The legacy table, kept only as the migration guard for [`sites`].
+#[cfg(test)]
 pub const SITES: [Site; 3] = [
     // +0x1e0fb30: mov eax, [rdi+210h] ... mov [+0x98f84ac], eax
     Site {
@@ -201,6 +202,45 @@ pub enum Patched {
     /// Its bytes are not the ones expected: left alone.
     Differs,
     Failed(&'static str),
+}
+
+/// The title profile this crate ships (embedded at build time): patch sites
+/// and expected bytes live in the data file, not in code.
+pub const PROFILE: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../profiles/game_scarlett_master-1.0.2.1.toml"
+));
+
+/// The frame-rate sites from the embedded title profile.
+///
+/// The profile is validated on first use: the schema this build reads, a real
+/// build BLAKE3, unique names, offsets that fit, and hex bytes. A broken
+/// profile is a build error, not a silently unpatched title, so this panics
+/// with the validator's reason. `bytes` are leaked once: a site is `'static`
+/// for the process's life, like the constants it replaced.
+pub fn sites() -> &'static [Site] {
+    static SITES: std::sync::OnceLock<Vec<Site>> = std::sync::OnceLock::new();
+    SITES
+        .get_or_init(|| {
+            let profile = victory_core::profile::TitleProfile::parse(PROFILE).unwrap_or_else(|error| {
+                panic!("the embedded title profile does not parse: {error}")
+            });
+            let decoded = profile
+                .decoded()
+                .unwrap_or_else(|error| panic!("the embedded title profile does not validate: {error}"));
+            decoded
+                .into_iter()
+                .map(|site| Site {
+                    at: site.at,
+                    kind: match site.kind {
+                        victory_core::profile::SiteKind::Load => Kind::Load,
+                        victory_core::profile::SiteKind::SimRate => Kind::SimRate,
+                    },
+                    bytes: Box::leak(site.bytes.into_boxed_slice()),
+                })
+                .collect()
+        })
+        .as_slice()
 }
 
 /// Makes each site of `sites` in the image of `size` bytes at `base` load
@@ -397,6 +437,19 @@ mod tests {
         assert_eq!(title_interval_us(20, false), 50000);
     }
 
+
+    /// The externalised profile describes exactly the table the code used to
+    /// carry: the migration is a move, not a change.
+    #[test]
+    fn the_profile_holds_the_legacy_table() {
+        let from_profile = sites();
+        assert_eq!(from_profile.len(), SITES.len());
+        for (profile, legacy) in from_profile.iter().zip(SITES.iter()) {
+            assert_eq!(profile.at, legacy.at);
+            assert_eq!(profile.kind, legacy.kind);
+            assert_eq!(profile.bytes, legacy.bytes);
+        }
+    }
 
     #[test]
     fn the_sites_are_reads_of_the_setting() {

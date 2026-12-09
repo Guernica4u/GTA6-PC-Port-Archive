@@ -585,7 +585,7 @@ pub fn run(
     // used to carry the old interval, so a change needed a second one).
     #[cfg(windows)]
     if execute {
-        use victory_loader::frame_rate::{Patched, SITES, apply, initial_rate, title_interval_us, title_rate};
+        use victory_loader::frame_rate::{Patched, apply, initial_rate, sites, title_interval_us, title_rate};
         let asked = std::env::var("VICTORY_TITLE_FPS").ok();
         let ms = victory_loader::frame_rate::asked_interval_ms();
         let overlay = victory_gpu::overlay::is_enabled();
@@ -593,17 +593,18 @@ pub fn run(
             Some(rate) => {
                 let size = image.info().size_of_image as usize;
                 // SAFETY: the image stays mapped and nothing of it has run yet.
-                let done = unsafe { apply(image.base(), size, rate, &SITES) };
+                let sites = sites();
+                let done = unsafe { apply(image.base(), size, rate, sites) };
                 let patched = done.iter().filter(|d| **d == Patched::Done).count();
                 match ms {
                     Some(ms) => println!(
                         "frame rate: our clock {ms} ms; the title's rate {rate} ({patched} of {} reads of its setting patched; it asks for {} us at 60 Hz)",
-                        SITES.len(),
+                        sites.len(),
                         title_interval_us(rate, false)
                     ),
                     None => println!(
                         "frame rate: the overlay's Framerate cap; the title's rate {rate} ({patched} of {} reads of its setting patched; it follows the menu at once)",
-                        SITES.len()
+                        sites.len()
                     ),
                 }
                 // The menu's cap while playing: the title's reads and what it
@@ -613,7 +614,7 @@ pub fn run(
                     victory_hle::modules::fidelityfx::on_frame_interval(move |ms| {
                         let Some(rate) = title_rate(ms, None) else { return };
                         // SAFETY: the image stays mapped for the run.
-                        let done = unsafe { victory_loader::frame_rate::set_rate(base, size, rate, &SITES) };
+                        let done = unsafe { victory_loader::frame_rate::set_rate(base, size, rate, sites) };
                         tracing::info!(ms, rate, done, "the title's frame rate follows the menu's cap");
                     });
                 }

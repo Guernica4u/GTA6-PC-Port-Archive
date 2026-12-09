@@ -1,0 +1,33 @@
+# Title profile: what a specific build of the title looks like at the byte level.
+#
+# The engine code reads this instead of carrying the offsets and expected bytes as
+# Rust constants, so a profile change is a data review, not a code review, and the
+# build identity sits next to the data it describes. Every entry is checked before
+# use (schema, hash length, unique names, hex) by `victory_core::profile`.
+
+schema = 1
+
+[build]
+label = "game_scarlett_master.exe 1.0.2.1 (Xbox Series X|S console build)"
+blake3 = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93"
+
+[[site]]
+name = "the frame-time read through the menu path"
+at = "0x1e0fc62"
+kind = "load"
+note = "the frame-time read through the menu path: mov eax, [reg+210h] ... mov [+0x98f84ac], eax"
+bytes = "8b 87 10 02 00 00 ba e8 03 00 00 c5 fa 10 0d 9f a1 34 04 b9 e8 03 00 00 3d e8 03 00 00 0f 42 d0 85 c0 0f 44 d1 c5 ea 2a c2 c5 f2 5e c0 c4 e1 fa 2c c0 89 05 12 88 ae 07"
+
+[[site]]
+name = "the frame-time read through the screen-size path"
+at = "0x224359a"
+kind = "load"
+note = "the frame-time read through the screen-size path: mov eax, [rsi+210h] ... mov [+0x98f84ac], eax"
+bytes = "8b 86 10 02 00 00 ba e8 03 00 00 c5 fa 10 0d 67 68 f1 03 b9 e8 03 00 00 3d e8 03 00 00 0f 42 d0 85 c0 0f 44 d1 b1 ff c5 ea 2a c2 c5 f2 5e c0 c4 e1 fa 2c c0 89 05 d8 4e 6b 07"
+
+[[site]]
+name = "the timers' shortest step"
+at = "0x2241fdb"
+kind = "sim_rate"
+note = "the timers' shortest step: cmp dword [rax+210h], 0 ; je ; call ; mov eax, [rax+210h] ; vcvtsi2ss"
+bytes = "83 b8 10 02 00 00 00 74 12 e8 c7 a1 e0 02 8b 80 10 02 00 00 c4 e1 fa 2a c0"
