@@ -388,7 +388,7 @@ fn seek_penalty(file: &std::fs::File) -> Option<bool> {
             std::ptr::null_mut(),
         )
     };
-    (ok != 0 && size as usize >= size_of_val(&answer)).then_some(answer.IncursSeekPenalty)
+    (ok != 0 && size as usize >= size_of_val(&answer)).then_some(answer.IncursSeekPenalty != 0)
 }
 
 static FILE_VTABLE: Methods<8> = Methods([
