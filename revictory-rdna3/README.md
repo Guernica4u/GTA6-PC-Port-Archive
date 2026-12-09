@@ -1,270 +1,389 @@
-# ReVIctory for Radeon RX 7000
-
-**English** | [简体中文](README.zh-CN.md)
+# ReVictory-RDNA3
 
 [![GitHub stars](https://img.shields.io/github/stars/VGLALALA/ReVictory-RDNA3?style=social)](https://github.com/VGLALALA/ReVictory-RDNA3/stargazers)
 [![Discord](https://img.shields.io/badge/Discord-join-5865F2?logo=discord&logoColor=white)](https://discord.gg/X35VPawd8y)
-[![QQ group](https://img.shields.io/badge/QQ%20group-711944749-12B7F5?logo=tencentqq&logoColor=white)](#community)
+[![QQ group](https://img.shields.io/badge/QQ%20group-1137057759-12B7F5?logo=tencentqq&logoColor=white)](#community)
+
+**English** · [简体中文](README.zh-CN.md)
+
+Runs the Xbox Series version of the game on a Windows PC from **your own copy** of it, tuned
+for AMD Radeon RX 7000 cards (RDNA 3). It is built on
+[larp](https://github.com/gamingwithhomie/larp) v1.1.6: larp's engine (its graphics layer,
+shader translator, streaming memory, ray tracing and replacement shaders) with ReVictory's
+launcher, overlay, cheats and tools on top, in **one program, `ReVictory-RDNA3.exe`**.
+Releases from v3 on are built on larp; ReVictory's own engine is the v1 and v2 releases.
+
+> **This repository contains no game files, code or assets.** You need your own copy of the
+> game. The project is not affiliated with or endorsed by the game's developer or publisher.
+
+- [What you get](#what-you-get)
+- [What we changed in larp, and how it is faster](#what-we-changed-in-larp-and-how-it-is-faster)
+- [Requirements](#requirements)
+- [Playing](#playing)
+- [In the game](#in-the-game)
+- [The launcher](#the-launcher)
+- [Settings and switches](#settings-and-switches)
+- [Files and folders](#files-and-folders)
+- [Building](#building)
+- [Repository layout](#repository-layout)
+- [Status](#status)
+- [Community](#community) · [Credits](#credits) · [License](#license)
+
+## What you get
+
+- **One file.** `ReVictory-RDNA3.exe` holds everything: the launcher, larp's runtime and its
+  commands, and (in a release) the D3D12 Agility SDK runtime, AMD FidelityFX, NVIDIA DLSS and
+  larp's replacement shaders, which it writes beside itself on its first start. No Visual C++
+  runtime to install.
+- **The launcher**: ReVictory's window, with save profiles, GPU detection, the Agility SDK
+  check, a page-file helper and larp's options as plain choices.
+- **One overlay** in ReVictory's look:
+  - **F1**: the drawer, with a **Settings** tab (larp's options, changed while you play) and a
+    **Cheats** tab (vehicles, cash, god mode, never wanted, weather, time, wardrobe,
+    relationship and criminal profiles, and benchmark tools: teleport, speed, fly, damage
+    immunity).
+  - **F3** (or larp's F9): the performance panel.
+  - larp's F10 menu and panels are drawn in the same look.
+- Everything larp v1.1.6 has: FSR 4 / 3.1 and DLSS upscaling and frame generation, hardware
+  ray tracing, streaming memory, mouse and keyboard, DualSense / DualShock, button prompts,
+  HDR10, the phone-call audio fix, reverb, 7 languages and more ([larp's README](docs/larp-README.md)).
+
+## What we changed in larp, and how it is faster
+
+The engine is larp v1.1.6-amd. Our changes to larp's own files are small and kept apart, so larp's
+updates still merge in. What they do:
+
+### Fewer hitches while playing (the main gain)
+
+- **Pipelines drawn with before stay made** (`pipeline/used.rs`, `make.rs`). Stock larp makes every
+  pipeline from its disk blob at the start, then releases the ones no draw has asked for yet, to
+  save memory. The first draw that needs one again waits while it is rebuilt on the drawing
+  thread: 70 to 300 ms each on AMD's driver, up to several seconds when many come at once (entering
+  the world asks for thousands). larp notes each pipeline a draw asks for in `drawn-pipelines.txt` (since v3.7; before, our own `used-pipelines.txt`, carried over once),
+  and from the next start those are made and **kept**. Only pipelines never drawn in an earlier
+  session can still cause a hitch, once.
+- **A quicker warm start** (`pipeline/host.rs`, `blobs.rs`). A root signature is made once per
+  distinct one and shared (larp asked the driver for one per pipeline). Shader code is hashed where
+  it lies instead of copied first. The list of pipelines is saved after the menu's and the world's
+  batches, not only at a clean exit, so a crash no longer means compiling again at the next start.
+- **Build pipelines** in the launcher (Settings → Game): makes every listed pipeline once and
+  exits, for after a driver or program update.
+
+### Memory
+
+- **Commit headroom counts page-file growth** (`commit.rs`, `shadow.rs`). larp lets go of idle game
+  memory by how much physical memory is free. On a PC whose commit limit runs out first (one run
+  had 216 MB left to commit and 43 GB free), every allocation failed. Idle memory is now let go of
+  by the lesser of free memory and the commit left, counting how far the page files can still
+  grow.
+
+### Less overhead
+
+- **The cheats cost nothing when unused.** Their hook in the game's task queue returns at once
+  unless a cheat that needs it (god mode, never wanted, infinite ammo, vehicle god mode) is on or
+  the F1 drawer is open.
+- **One file.** The C/C++ runtimes are linked in, and D3D12, FidelityFX, DLSS and all replacement
+  shaders (with the 86 wide-heap ones a 24 GB card uses) are packed into the exe.
+- **The FSR version is passed on AMD too.** The launcher's FSR 4 / FSR 3.1 choice reaches the game
+  (`LARP_FSR_VERSION`); before, AMD cards had no such choice.
+
+### Measuring tools
+
+- `LARP_FRAMETIMES=<file>`: every time between presents, for exact 1% and 0.1% lows.
+- A wait log by kind (pipeline made here or elsewhere, card fence, locks) beside the frame times,
+  and the line `pipeline: made on the drawing thread (a hitch)` for each pipeline a frame had to
+  wait for.
+- `scripts\bench-larp.ps1`, `bench-v2.ps1`, `bench-stats.ps1`: scripted runs with fixed settings.
+
+### Results
+
+RX 7900 XTX, Ryzen 7 9800X3D. Series X, 60 fps cap, ray tracing on, frame generation off, same warm
+cache, a scripted route sprinting into the story while the camera turns. Lows are the average of the
+slowest 1% and 0.1% of frames. Full tables: [docs/bench-2026-12-06.md](docs/bench-2026-12-06.md).
+
+Upscaler: **FSR 4.1.2 at Performance**, rendering 1920x1088 for a 3840x2160 output. That's larp's
+default when no upscaler is set, in every build compared here. The launcher's own default (the game's
+upscaler) and FSR 3.1 weren't used in these runs.
+
+| Build | Avg fps | 1% low | 0.1% low | Longest frame | Frames > 100 ms |
+|---|---:|---:|---:|---:|---:|
+| larp v1.1.6-amd (2 runs) | 38.2 / 40.1 | 6.1 / 3.7 | 1.4 / 0.7 | 1524 / 2860 ms | 22 / 21 |
+| **ReVictory-RDNA3 v3 (2 runs)** | **41.4 / 40.7** | **32.0 / 32.0** | **20.6 / 22.9** | **51 / 48 ms** | **0 / 0** |
+
+Against [larp-amd](https://github.com/iceboerg00/larp-amd) 4.2 (its latest stable release, built
+from its source with only the frame-time log added). The runs alternated, and the character starts
+running at 120 s:
+
+| Build | Avg fps | 1% low | 0.1% low | p99 | Longest frame | Frames > 100 ms |
+|---|---:|---:|---:|---:|---:|---:|
+| larp-amd 4.2, run 1 | 38.4 | 10.1 | 1.8 | 34.8 ms | 2193 ms | 3 |
+| larp-amd 4.2, run 2 | 35.9 | 23.6 | 17.4 | 36.3 ms | 67 ms | 0 |
+| **ReVictory-RDNA3 v3, run 1** | **39.6** | **28.2** | **20.9** | **32.3 ms** | **51 ms** | **0** |
+| **ReVictory-RDNA3 v3, run 2** | **42.1** | **26.4** | **15.8** | **32.2 ms** | **112 ms** | **1** |
+
+- **Speed:** v3 is faster on average (+3% and +17%) and on the 1% lows (+12% and +179%) in both
+  runs.
+- **Hitches:** larp-amd's first run had a 2.2 s hitch. On this card larp-amd also turns on its
+  RX 6000 workaround (its log calls the card "RDNA 2"), which costs it some speed.
+- **First attempt:** larp-amd's first attempt closed by itself while loading into the story.
+
+On a standing spot ReVictory v2 (our old engine) averaged 18.1 fps, and v3 43.8 fps.
+
+### Tried and dropped
+
+All measured on the same route; none helped on this card:
+
+- **Shader rewrites.**
+  - Replacements compiled without `precise`: no change in fps.
+  - A hand-written version of the heaviest draw (2.8 ms a frame): 2.82 against 2.84 ms. Its cost isn't in its arithmetic.
+- **Skipping a draw once instead of waiting for its pipeline:** worse spikes, because the skipped draws come back with long waits.
+- **Making every pipeline in the background:** fewer than 10,000 of ~80,000 made in three minutes, and the average fell from 45 to 39 fps. AMD's driver makes them one at a time. It was left off, and the switch was removed in v3.7.
+
+## Requirements
+
+- Windows 10 or 11, x64
+- A Direct3D 12 GPU with shader model 6.6. Tuned on an RX 7900 XTX (24 GB); other cards work
+  as they do with larp.
+- 32 GB of RAM (larger page file recommended: the launcher's **Pagefile setup** helps)
+- Your own copy of the game (`game_scarlett_master.exe` and its files)
+
+## Playing
+
+### One-click setup
+
+Download `ReVictory-RDNA3.exe` and double-click it. On its first start a **setup wizard** (English
+and 中文) does the rest:
+
+1. **Checks your PC**: Windows, graphics card and driver (version and age), memory, page file,
+   processor, disk. It has a **Fix** button for the page file, and links to the driver page and
+   AMD Software.
+2. **Finds your game**: `game_scarlett_master.exe` of your own copy.
+3. **Installs** to a folder of its own (default `C:\Games\ReVictory-RDNA3`). It adds desktop and
+   Start-menu shortcuts, sets the high-performance graphics card for it, and points the launcher
+   at the game.
+4. **Writes the full guide** beside it: hardware, AMD Software and Windows settings, the first
+   start, recommended settings, troubleshooting. The same guide is
+   [apps/larp/assets/guide.html](apps/larp/assets/guide.html) in this repository.
+
+Run it again any time with `ReVictory-RDNA3.exe setup`. The steps below are the same by hand.
+
+### First-time setup
+
+1. **Have your own copy of the game** as a folder holding `game_scarlett_master.exe` and its
+   files, for example `D:\game\`. Nothing of the game comes with this program.
+2. **Update your graphics driver.** For AMD that means the latest Adrenalin driver. A driver
+   update makes the driver compile its shaders again, so update before the first start, not
+   after.
+3. **Download `ReVictory-RDNA3.exe`** from
+   [Releases](https://github.com/VGLALALA/ReVictory-RDNA3/releases/latest). That one file is all
+   you need.
+4. **Put it in a folder of its own**, for example `C:\Games\ReVictory\`. Avoid Program Files
+   (it writes files beside itself) and avoid the game's folder unless you want it to find the
+   game automatically.
+5. **Start it.** Windows SmartScreen may warn because the program is not signed: choose
+   **More info → Run anyway**. The first start writes `D3D12\`, `fsr\`, `dlss\` and
+   `shader-replace\` beside it, which takes about a second.
+6. **Point it at the game.** In **Settings → Game**, press **Browse** and pick your
+   `game_scarlett_master.exe`.
+7. **Set up the page file** (recommended). In **Settings → Engine**, press **Pagefile setup**
+   and follow it. The game expects a console's 16 GB of shared memory, and a small page file
+   is the most common cause of crashes after some time.
+8. **Choose your settings.** For an RX 7000 card:
+
+   | Setting | Recommended |
+   |---|---|
+   | Console | Series X |
+   | Output | Your monitor's resolution (4K, 1440p, 3440×1440, ...) |
+   | Frame cap | 60 |
+   | Upscaler | Quality or Balanced |
+   | Upscaler engine | FSR 3.1 (the default, fastest) or FSR 4 (sharper, about 11% slower on RX 7000) |
+   | Frame generation | Off for the lowest input delay; on (FSR 2x) for a smoother picture above ~40 fps |
+
+9. **Press Play.** The first start compiles the game's shaders and pipelines. This can take 20
+   to 30 minutes on a cold cache: leave the window open and let it finish. Later starts use
+   the cache and reach the menu in a minute or two.
+
+### FSR 3, FSR 4 or FSR 4 Lite?
+
+**FSR 3.1 is the default** on AMD cards; FSR 4 is a choice in the launcher (Upscaler engine).
+
+Measured on the RX 7900 XTX: FSR Balanced, frame generation off, run route, 2 runs each.
+
+| Upscaler | Avg fps | 1% low | Median frame | vs FSR 3.1 |
+|---|---|---|---|---|
+| **FSR 3.1** (default) | **44.8** | **34.2** | 22.4 ms | — |
+| **FSR 4 Lite** (a third-party beta, not included) | **43.6** | 33.7 | 23.0 ms | −2.6% |
+| **FSR 4** (AMD's 4.1.2) | 39.9 | 26.2 | 25.2 ms | −11% |
+
+- **FSR 4** looks better but costs about 11% of your frames on RX 7000, which have no FP8 units.
+- **FSR 4 Lite** looks close to FSR 4 at about FSR 3's cost.
+  - It's a beta by someone else ([fsr4-shader-performance-overrides](https://github.com/zgauthier2000/fsr4-shader-performance-overrides), file `fsr4.1.2-lossy-beta1`), unsigned.
+  - Its picture is not exactly AMD's: thin lines can look dimmer while the camera turns, and fast cars can leave ghosts.
+- **To use FSR 4 Lite:**
+  1. Make a folder named **`fidelityfx`** in your game's folder (beside `game_scarlett_master.exe`).
+  2. Copy into it the files of the **`fsr\`** folder beside `ReVictory-RDNA3.exe`.
+  3. Replace `amd_fidelityfx_upscaler_dx12.dll` with the beta's file.
+  4. In the launcher, choose **Upscaler engine: FSR 4**. The summary then says "FSR 4 (own build)".
+
+  Delete the folder to go back to the bundled FSR.
+
+### The first hour
+
+- In the first session, a place you enter for the first time can hitch once while its
+  pipelines are built. These pipelines are noted (`drawn-pipelines.txt`) and kept made from the
+  next start on, so the same place does not hitch again.
+- After a **driver update or a new release**, press **Build pipelines** in **Settings → Game**
+  once. It starts the game, makes every known pipeline and exits, so the first real session is
+  smooth.
+
+### Updating
+
+Replace `ReVictory-RDNA3.exe` with the new one. Saves, settings and caches live under
+`%LOCALAPPDATA%` and stay. The folders beside the exe are rewritten if the new release changed
+them.
+
+### If something goes wrong
+
+- **It crashes or closes:** run `ReVictory-RDNA3.exe zip-logs` and send the zip (your user name
+  is taken out) on Discord or in a GitHub issue, with your GPU and driver version.
+- **Stuck on the first start:** shader compiling can look idle. Check that the CPU is busy in
+  Task Manager before closing it.
+- **Out of memory / crashes after some minutes:** check the page file (step 7), and lower the
+  output resolution or the upscaler tier.
+- **Hitches after an update:** use **Build pipelines** (above).
+
+From a command line the program is larp's: `ReVictory-RDNA3.exe run <game exe> --execute`
+(also `inspect`, `census`, `translate`, `zip-logs`, `nv-profile`, ...; see
+[larp's reference](docs/environment-variables.md)). `scripts\play.ps1 -Exe <game exe>` starts
+it the way the launcher does.
+
+## In the game
+
+| Key | What it does |
+|---|---|
+| **F1** | ReVictory's drawer: Settings and Cheats tabs (Esc closes; the game gets no input while it is open) |
+| **F3** / **F9** | Performance panel |
+| **F10** | larp's settings menu |
+| **Alt+Enter** | Borderless full screen |
+| **Left click** in the window | Mouse look (mouse and keyboard); **F10** or **Alt+Tab** lets the mouse go |
+
+The drawer's **Quit game** and **Restart game** go through the game's own shutdown, so it saves
+first; restart starts it again from the launcher.
+
+## The launcher
+
+| Tab | What is there |
+|---|---|
+| **Play** | Save profile, display and status at a glance, Play |
+| **Settings → Display** | Output resolution (the sizes larp supports, 4K to 720p, 3440×1440), frame cap (30 / 40 / 60), borderless, console (Series X or S), hide cursor |
+| **Settings → Upscaling** | Upscaler tier (Quality to Ultra Performance, Native), FSR 4 or FSR 3.1, frame generation (FSR 2x; on NVIDIA cards DLSS 2x to 4x) |
+| **Settings → Engine** | Defaults for your GPU, logs folder, page file setup |
+| **Settings → Game** | Game path, skip the intro, button prompts, clear caches, build pipelines |
+| **Settings → Keyboard & Mouse** | Controls (auto, mouse and keyboard, controller), mouse sensitivity, invert Y, invert wheel, vehicle camera auto-center, keyboard driving, and every key binding (click a key, press the new one) |
+| **Profiles** | Save profiles: new, duplicate, rename, delete, open folder; **Saves folder** puts saves, profiles and settings in a folder of your choice (the current ones can be copied there); **Import Xbox save** brings in saves copied off an Xbox (a save tool's export, its `.zip` or the `container-index.json` in its folder) into the active profile, after backing its saves up |
+| **中文 / EN** (top bar) | The launcher in Simplified Chinese or English |
+
+The frame cap, upscaler and frame generation chosen here start the game but stay changeable in game
+(F1 or F10); a change made there shows in the launcher next time. Key bindings and mouse settings are
+kept in `%LOCALAPPDATA%\revictory\controls.ini`, which the game's F10 Controls page edits too.
+
+The launcher turns your choices into larp's own switches for each run (`LARP_UPSCALER`,
+`LARP_FRAME_GENERATION`, `LARP_RESOLUTION`, ...); anything else can be typed in as
+lines such as `LARP_HDR=1`.
+
+## Settings and switches
+
+- larp's settings live in `settings.ini` beside your saves; the F1 Settings tab, the F10 menu
+  and the launcher change the same ones. Every `LARP_*` switch:
+  [environment-variables.md](docs/environment-variables.md).
+- ReVictory's own:
+
+| Switch | Default | What it does |
+|---|---|---|
+| `LARP_RV_OVERLAY=0` | on | Turns the F1 drawer (and F3) off |
+| `LARP_RV_OVERLAY_SCALE` | 1 | Scales the drawer |
+| `LARP_RV_STYLE=0` | on | Leaves larp's panels in larp's own look |
+| `LARP_RV_CHEATS=0` | on | Turns the cheats (and their hook in the game) off |
+| `LARP_HIDE_CURSOR=1` | off | No cursor over the picture (the launcher's switch) |
+| `LARP_SAVES_DIR` | | Another saves folder (the launcher's save profiles) |
+| `LARP_COMMIT_GROWTH=0` | on | Memory headroom without counting page-file growth |
+| `LARP_BENCH` | | A benchmark run: a file of steps or spots, or `builtin:smoke` / `builtin:cruise` |
+| `LARP_BENCH_COORDS=1` | off | Logs your position and bookmarks spots |
+
+## Files and folders
+
+| Where | What |
+|---|---|
+| Beside `ReVictory-RDNA3.exe` | `D3D12\`, `fsr\`, `dlss\`, `shader-replace\` (written by it; deleting them is safe) |
+| `%LOCALAPPDATA%\revictory\data\<TitleId>\saves` | Your saves (save profiles under `save-profiles\`) |
+| `%LOCALAPPDATA%\revictory\data\<TitleId>\settings.ini` | larp's settings |
+| `%LOCALAPPDATA%\revictory\launcher.txt`, `overlay.txt` | The launcher's and the drawer's choices |
+| `%LOCALAPPDATA%\revictory\logs\launcher-output.txt` | The last run's output (earlier ones `.1` to `.5`) |
+| `%LOCALAPPDATA%\larp\cache` | Shader and pipeline caches (the launcher's **Clear caches**) |
+
+For a bug report: `ReVictory-RDNA3.exe zip-logs` packs the logs and crash records (your user
+name taken out).
+
+## Building
+
+Requirements: Windows 10/11 x64, [Rust](https://rustup.rs/) (pinned in `rust-toolchain.toml`),
+Visual Studio 2022 C++ Build Tools and the Windows SDK.
+
+```powershell
+cargo build --release -p larp
+```
+
+This makes `target\release\ReVictory-RDNA3.exe`. On its own it uses the `D3D12\`, `fsr\`,
+`dlss\` and `shader-replace\` folders beside it. To pack them into it (a release build), put
+them in a folder outside the repository and name it:
+
+```powershell
+$env:REVICTORY_BUNDLE_DIR = 'C:\path\to\bundle'
+cargo build --release -p larp
+```
+
+Checks: `cargo clippy --workspace --all-targets` (CI fails on correctness lints),
+`cargo test`, and `cargo xtask policy` (nothing from the game in the repository; install the
+pre-commit hook with `cargo xtask install-hooks`).
+
+## Repository layout
+
+| Path | What |
+|---|---|
+| `apps/larp` | The program: `main.rs`, the launcher (`launcher/`, `support/`), the packed folders (`bundle.rs`, `build.rs`), larp's commands and hooks |
+| `crates/larp-gpu/src/rv*` | ReVictory's overlay: drawing, input, the drawer, larp's panels in its look |
+| `crates/larp-hle/src/rv*` | The cheats and benchmark tools |
+| `crates/larp-*` | larp's engine (loader, HLE, GPU layer, shader translator, formats, game knowledge) |
+| `scripts/` | `play.ps1`, `shader-replace.ps1`, `rx7000-settings.ps1`, `pr-check.ps1` |
+| `docs/` | [MIGRATION.md](docs/MIGRATION.md) (what came over from ReVictory and what is left), [asset policy](docs/asset-policy.md), larp's guides |
+
+Changes to larp's own files are kept small, so larp's updates merge in.
+
+## Status
+
+The move onto larp (December 2026) is described item by item in
+[docs/MIGRATION.md](docs/MIGRATION.md). Open: the changelog, the GPU's idle time between
+command lists (about 2.3 ms a frame), and `victory-recomp` / `victory-replay` on larp's crates.
 
 ## Community
 
 - Discord: https://discord.gg/X35VPawd8y
-- QQ group (QQ 群): **711944749**
-
-## Star history
+- QQ group (QQ 群): **1137057759**
 
 [![Star History Chart](https://api.star-history.com/svg?repos=VGLALALA/ReVictory-RDNA3&type=Date)](https://star-history.com/#VGLALALA/ReVictory-RDNA3&Date)
 
-A version of [ReVIctory](https://github.com/ReTerryDavis/ReVIctory) tuned for **AMD Radeon
-RX 7000 graphics cards** (RDNA 3: RX 7600 up to RX 7900 XTX). It runs the Xbox Series
-version of the game on a Windows PC from **your own copy** of the game.
-
-> **No game files are in this repository or its downloads.** You need your own, legally
-> obtained copy of the Xbox Series game, version 1.0.2.1, dumped by yourself from hardware
-> you own, with its files readable on disk. Nothing here provides, links to or helps obtain
-> game files, keys or decrypted data, and copies that were not obtained lawfully are not
-> supported. This project is not affiliated with or endorsed by the game's developer,
-> publisher or the console's maker; all trademarks belong to their owners. See
-> [Legal, asset policy and takedown requests](#legal-asset-policy-and-takedown-requests).
-
-## What to expect
-
-Measured on one PC: **Radeon RX 7900 XTX**, **Ryzen 7 9800X3D**, **32 GB RAM**, Windows 11, **4K** (`3840×2160`, AMD FSR 3.1 Balanced `2258×1270`).
-
-### Verified Locked-Coordinate A/B Benchmark (Frame Gen OFF, Warmed Pipelines)
-
-Measured 2026-12-04 (commits `7392721` and `cd43b59`) with [`scripts\bench.ps1`](#benchmarking). 2-run warmed averages at identical heavy-town coordinates (`x=-2139.20, y=-5542.18, z=5.08, heading=8.8`, locked noon clear weather, ~8,000–9,400 draws/frame, `PipeMaking=0`):
-
-| Metric | Last-Gen `ReVictory-RDNA3` (`0dd5d54`) | Stock Upstream (`74ff043`) | **This Build (`ReVictory-RDNA3`)** | **vs Last-Gen (`0dd5d54`)** | **vs Upstream (`74ff043`)** |
-|---|---:|---:|---:|---:|---:|
-| **DXIL Shader Cache (25,985 shaders)** | 935.63 MiB (loose) | 765.99 MiB (packed) | **763.65 MiB** (packed) | **-172.0 MiB (-18.4%)** | **-2.33 MiB (-0.30%)** |
-| **Heavy Town Idle — Avg FPS** | 22.17 FPS | 29.80 FPS | **30.10 FPS** | **+7.93 FPS (+35.8%)** | **+0.30 FPS (+1.0%)** |
-| **Heavy Town Idle — Frame Time** | 45.60 ms | 34.70 ms | **33.20 ms** | **-12.40 ms (-27.2%)** | **-1.50 ms (-4.3%)** |
-| **Heavy Town Idle — CPU Prep** | 15.50 ms | 10.40 ms | **9.00 ms** | **-6.50 ms (-41.9%)** | **-1.40 ms (-13.5%)** |
-| **Heavy Town Idle — Thin Stall** | 9.20 ms | 4.60 ms | **4.10 ms** | **-5.10 ms (-55.4%)** | **-0.50 ms (-10.9%)** |
-| **Heavy Town Idle — Slot Lock Waits** | 20.05 ms | ~0.0 ms | **~0.0 ms** | **-20.0 ms (-100%)** | ~0 |
-| **67 mph Streaming Cruise — Avg FPS** | 19.93 FPS | 23.40 FPS | **23.95 FPS** | **+4.02 FPS (+20.2%)** | **+0.55 FPS (+2.4%)** |
-| **67 mph Streaming Cruise — Frame Time** | 51.00 ms | 45.55 ms | **41.65 ms** | **-9.35 ms (-18.3%)** | **-3.90 ms (-8.6%)** |
-| **67 mph Streaming Cruise — CPU Prep** | 21.60 ms | 17.20 ms | **15.00 ms** | **-6.60 ms (-30.6%)** | **-2.20 ms (-12.8%)** |
-| **67 mph Streaming Cruise — Thin Stall** | 13.55 ms | 8.55 ms | **7.60 ms** | **-5.95 ms (-43.9%)** | **-0.95 ms (-11.1%)** |
-| **67 mph Streaming Cruise — Slot Lock Waits** | 36.80 ms | ~0.0 ms | **~0.0 ms** | **-36.8 ms (-100%)** | ~0 |
-| **On-Screen with AMD FSR Frame Gen ON** | ~40–44 FPS | ~47–60 FPS | **~48–60+ FPS** | **+8–16 FPS smoother** | **-3.9 ms cleaner cruise** |
-
-Full historical notes are in [docs/my-pc/README.md](docs/my-pc/README.md). A slower RX 7000 card gives fewer frames; lower **Upscaler** to *FSR Performance* if yours struggles.
-
-## What is different in this version
-
-Maintained by **VGLALALA** — built on **ReVIctory v0.5.0** with original **RDNA 3 (RX 7000)** and **Ryzen X3D (Zen 5 AVX-512 / BMI2)** optimizations beyond upstream:
-
-- **Original Reverse-Engineered AVX-512 Kernels (`victory-recomp`, 33 functions total)**:
-  - **NEW `vic_SpatialSegmentCullAvx2` (`+0x2987e60`)**: reverse-engineered from `game_scarlett_master.exe` (twin sister of `vic_SpatialRadiusCullAvx2`, sharing the 8 KiB AVX2 compress LUT at `+0x65f23a0`) and recompiled to **full 16-wide AVX-512** with hardware `_mm512_mask_compressstoreu_*` (zero LUT loads, zero `VPERMPS`, zero stores on culled chunks).
-  - **Upgraded `vic_ClearBoundDescriptorSlots` (`+0x4da9ec0`)**: upgraded from 256-bit AVX2 to **512-bit AVX-512** (`vptestmq` + bit-scan) scanning 64 bytes (8 pointers) per cycle with zero branches on empty cache lines.
-  - Full upstream surgical recompilation (`VICTORY_RECOMP=2`: descriptor table fillers, constant ring, Heap 0/2 explicit GPU-only readback classification, draw vertex stream binding, sync/MPMC/hash/LOD/radius cull).
-- **RDNA 3 Shader Compiler Optimizations (`victory-shader` + `victory-dxil`)**:
-  - **Fixed `VICTORY_WAVE32_RELAX=1` for RDNA 3 (`gfx1100`)**: previously, enabling Wave32 relaxation on AMD GPUs accidentally entered NVIDIA's two-wave split-LDS emulation branch (injecting extra `GroupMemoryBarrierWithGroupSync` barriers and LDS exchange!). Now on native Wave64 GPUs (RDNA 2/3/4), it relaxes **only zero-overhead intra-half shaders** to Wave32 — unlocking **RDNA 3 2× dual-issue VALU** — while keeping cross-half/LDS shaders on native hardware Wave64.
-  - **New Exact DXIL Optimizer Passes (`victory-dxil/src/bitcode/opt.rs`)**: `Sub(x,x)/Xor(x,x) -> 0`, redundant shift-mask elimination (`(x >> 16) & 0xFFFF -> x >> 16`), shift & `Xor`/`Sub` reassociation, negated-guard select canonicalization (`Select(Xor(c,1), t, f) -> Select(c, f, t)`), `v_cndmask` compare collapse (`Cmp(NE, Select(c,1,0), 0) -> c`), generalized `Bitcast(Select(c, Bitcast(f), const))` elimination, lossless `FpTrunc(FpExt(h)) -> h`, `IMax`/`IMin`/`UMax` + `Saturate`/`FAbs` constant folds, and bounded `FpTrunc`/`FpExt` finiteness proofs for `VICTORY_LEGACY_MUL=data` + `VICTORY_NATIVE_FP16=1`.
-  - Ships with `VICTORY_SHADER_OPT=255`, `VICTORY_NATIVE_FP16=1`, `VICTORY_FAST_MATH=1` (`nsz|arcp`), `VICTORY_F32_DENORM=ftz`, `VICTORY_WAVE32_RELAX=1`, and `VICTORY_LEGACY_MUL=data` enabled in **Extra GPU optimizations**.
-- **Parallel CPU & Memory Upgrades**:
-  - **PR #55 (`VICTORY_BCPACK_FAST_BC7=1`)**: BMI2 `pext` packed BC7 texture decoder (enabled by default in **Extra GPU optimizations**).
-  - **PR #51 (`VICTORY_THIN_SPLIT=1`) & `VICTORY_LANE_CORE=1`**: included as opt-in switches for 12–16+ core CPUs (left off by default after locked A/B testing on an 8-core Ryzen 7 9800X3D showed they reduced `ThinStallMs` but increased game-thread CPU contention).
-  - **PR #48** (BAR windows stay under VRAM residency line — fixes vanishing textures), **PR #41** (4 MiB root-view boundary fix — fixes black vehicle bodywork), and **PR #50** (FSR Native AA 100% preset).
-- **Benchmark tools**: [`scripts\bench.ps1`](#benchmarking) (saved spots, automated idle + streaming-cruise runs, log summaries) and a **Benchmark tools** section in the F1 menu's **Cheats** tab.
-
-Upscaling and frame generation on AMD cards are **AMD FSR** only (FSR 3.1 / FSR 4 and FSR
-frame generation). NVIDIA DLSS (through NVIDIA Streamline) is for NVIDIA RTX cards, as in
-upstream ([docs/README-upstream.md](docs/README-upstream.md)). Earlier builds of this fork
-had an experimental "DLSS 5 on AMD" bridge over ZLUDA; it has been removed because it hurt
-frame times, and its `VICTORY_DLSS5*`, `VICTORY_DLSS_SR*` and `VICTORY_DLSSG*` switches no
-longer exist.
-
-## What you need
-
-- [ ] A **Radeon RX 7000** card with a recent [AMD Software: Adrenalin](https://www.amd.com/en/support/download/drivers.html) driver.
-      Other cards may work, but this version is tuned and tested for RX 7000 only.
-- [ ] **Windows 11** (Windows 10 needs Microsoft's newer Direct3D 12, see [docs/README-upstream.md](docs/README-upstream.md)).
-- [ ] **32 GB of RAM** or more.
-- [ ] **About 15 GB free** on drive C: for caches.
-- [ ] **Your own copy of the game**, dumped by you from your own console and copy (the folder that holds `game_scarlett_master.exe`). This project does not provide it.
-- [ ] Recommended: **Smart Access Memory / Resizable BAR** turned on in your PC's BIOS.
-
-## Setup, step by step
-
-You do steps 1-4 once. It takes about an hour the first time, most of it waiting.
-
-### 1. Make Windows' page file bigger (once)
-
-The game needs about 30 GB of memory. With 32 GB of RAM, Windows also needs a large page
-file, or the game runs out of memory and stutters or crashes.
-
-1. Press the **Windows key**, type **`advanced system settings`** and open *View advanced system settings*.
-2. Under **Performance**, click **Settings...**, then the **Advanced** tab, then **Change...**
-3. Untick **Automatically manage paging file size for all drives**.
-4. Click drive **C:**, choose **Custom size**, type **32768** as the initial size and **49152** as the maximum.
-5. Click **Set**, then **OK** in every window, and **restart the PC**.
-
-### 2. Download and unpack
-
-1. Go to the **[Releases page](https://github.com/VGLALALA/ReVictory-RDNA3/releases)** and download the newest `.zip`.
-2. Right-click the zip, choose **Extract All...**, and extract it anywhere.
-3. Copy **`victory.exe`** from the extracted folder into **your game folder**, next to
-   `game_scarlett_master.exe`.
-
-### 3. Prepare the shaders (once, and after each update of this version or of your graphics driver)
-
-1. Close your browser, Discord and other big programs.
-2. Double-click **`victory.exe`** in your game folder. The **ReVIctory launcher** opens.
-3. Click **Translate** and wait until it finishes (several minutes).
-4. Click **Warm used** and wait until it finishes.
-
-### 4. Play once, then apply the RX 7000 draw distance
-
-1. Click **Play**. The first start is slow, and the picture can look broken for a minute
-   while the graphics driver builds what it needs. That is normal.
-2. Once you are walking around in the game, **quit the game** and close the launcher.
-3. In the folder you extracted in step 2, click the address bar, type **`powershell`**
-   and press **Enter**. In the blue window, type this and press **Enter**:
-
-   ```powershell
-   powershell -ExecutionPolicy Bypass -File .\rx7000-settings.ps1
-   ```
-
-   It says *"RX 7000 settings written"*. (To undo it later, run the same line with
-   ` -Undo` at the end.)
-
-### 5. Play
-
-Double-click **`victory.exe`** and press **Play**. That's it. Next time, just this step.
-
-## FSR 3, FSR 4 Lite or FSR 4?
-
-Measured on the RX 7900 XTX, standing at the same spot (about 5,400 draws a frame), FSR
-Balanced with frame generation:
-
-| Upscaler | Frames rendered | Frame time | Graphics card busy |
-|---|---|---|---|
-| **FSR 3** (3.1, the default) | **31.7 fps** | 31.5 ms | 96 % |
-| **FSR 4 Lite** (a third-party beta, not included) | **31.3 fps** | 31.9 ms | 97 % |
-| **FSR 4** (AMD's own) | 28.3 fps | 35.3 ms | 99 % |
-
-- **FSR 4 costs about 11 % of your frames** on RX 7000: these cards have no FP8 units,
-  which AMD's FSR 4 is built around. It looks better than FSR 3, but it is slower.
-- **FSR 4 Lite** looks like FSR 4 and costs about what FSR 3 does. It is a beta by
-  someone else ([fsr4-shader-performance-overrides](https://github.com/zgauthier2000/fsr4-shader-performance-overrides),
-  file `fsr4.1.2-lossy-beta1`), unsigned, and its picture is not exactly AMD's (thin
-  lines can look dimmer while the camera turns, fast cars can leave ghosts). To use it:
-  make a folder named **`fidelityfx`** in your game folder, copy into it the files of
-  `%LOCALAPPDATA%\revictory\fidelityfx-2.4.0`, replace `amd_fidelityfx_upscaler_dx12.dll`
-  with the beta's files, and choose **FSR version: FSR 4** in the launcher. Delete the
-  folder to go back.
-- **FSR 3** is the default because it is fast and needs nothing extra.
-
-## Benchmarking
-
-`scripts\bench.ps1` runs the game through `scripts\play.ps1` (same settings) and measures
-fixed places, so runs can be compared:
-
-```powershell
-# Walk or drive to heavy places and press F9 to save each one
-.\scripts\bench.ps1 -Exe C:\path\to\your\title.exe -Bookmark
-# Measure every saved place: standing still, then a 67 mph streaming cruise; prints a table
-.\scripts\bench.ps1 -Exe C:\path\to\your\title.exe
-# Summarise an existing log without starting the game
-.\scripts\bench.ps1 -ParseLog
-```
-
-Saved places are in `%LOCALAPPDATA%\ReVIctory\bench_bookmarks.toml` (`[[spot]]` entries;
-`-Config <file>` uses another file). Other options: `-Build diag|release`, `-Recomp`,
-`-Gpu <name or index>` / `-ListGpus`, `-GpuTiming`, `-Safe`, `-RayTracing`, `-More @{ ... }`.
-The switches behind it are `VICTORY_BENCH=<file>` and `VICTORY_BENCH_COORDS=1`.
-
-The F1 menu's **Cheats** tab (turn it on in the F1 menu under *Overlay → Interface & Extra Tabs*, or
-`VICTORY_CHEATS=1`) has a **Benchmark tools** section for the same job by hand: the live
-position with *Save spot*, the saved spots with *Go*, typed teleport, speed and fly
-multipliers, an "AFK test mode" (no damage, never wanted), and *Set cash* / *Reset test
-state*. Every game function it calls is byte-checked against this game version first; a
-check that fails turns that tool off.
-
-## In the game
-
-| Key | Does |
-|---|---|
-| **F1** | ReVIctory's menu: frame generation, frame limit, FSR, lighting, cheats and benchmark tools, and more |
-| **F3** | The numbers panel: frames per second, how busy the graphics card is |
-| **F6 / F7** | Darker / brighter indirect light (the stand-in for ray-traced lighting) |
-| **F9** | Resets the lighting adjustments; with `-Bookmark` (`VICTORY_BENCH_COORDS=1`) it also saves the current place as a benchmark spot |
-
-## The launcher's settings, explained
-
-The launcher starts from upstream's defaults on a first start; the "RX 7000" column is what
-was measured best on the RX 7900 XTX above. Change them on the launcher's settings pages.
-
-| Setting | Default | RX 7000 setting | Why |
-|---|---|---|---|
-| Upscaler | Game's own upscaler | **FSR Balanced** (1270p to 4K) | the graphics card is what limits frames; *FSR Performance* if yours struggles |
-| FSR version | FSR 4 | **FSR 3** | RX 7000 has no FP8 units for FSR 4; AMD's FSR 4 runs, but costs more |
-| Frame generation | Off | **On** | about twice the frames on screen |
-| Frame cap | 30 fps | **60 fps** | |
-| Console | Xbox Series X | **Xbox Series X** | |
-| Ray-traced lighting | Off | **Off** | halves the frame rate |
-| Fast renderer, Larger streaming limits, Software page table, Extra GPU optimizations | On | **On** | |
-| Worker threads | Auto | **Auto** | never *Max* on an 8-core processor: it stutters |
-| Launch overrides | (empty) | (empty) | `VICTORY_CARD_AWAKE` is now off unless set to `1`, so run 10's `VICTORY_CARD_AWAKE=0` is no longer needed |
-
-## If something goes wrong
-
-| Problem | Fix |
-|---|---|
-| Missing bodies, spiky shapes, "Pipelines ... compiling" on F3 | Wait a minute, or close the game and click **Warm used** in the launcher |
-| Drops to 5-10 fps for many seconds | **Worker threads** back to *Auto* |
-| The game closes or stutters badly after a while | Check the page file (step 1); close other big programs |
-| Too bright or too reflective indoors | **F6**, or the *Lighting* page of **F1**; or add `;VICTORY_REFLECT_STANDIN=0` to *Launch overrides* |
-| Everything wrong after changing settings | Click **RESTORE DEFAULTS** in the launcher |
-| Something else | Click **Logs** in the launcher and look at `launcher-output.txt` |
-
-## Building it yourself (advanced)
-
-Install [Rust](https://rustup.rs/) and Visual Studio Build Tools (*Desktop development with
-C++*), then in this folder:
-
-```powershell
-cargo build --locked --release -p victory
-```
-
-The result is `target\release\victory.exe`. Everything else about the project (scripts,
-switches, how it works, ray tracing, tools) is in the original README,
-[docs/README-upstream.md](docs/README-upstream.md).
-
 ## Credits
 
-This version builds on [ReVIctory](https://github.com/ReTerryDavis/ReVIctory) by
-ReTerryDavis, which builds on [VIctory](https://github.com/Marvisak/VIctory) by Marvisak
-and the forks and people its README credits ([docs/README-upstream.md](docs/README-upstream.md#credits)).
-The RX 7000 tuning and benchmark tools are maintained by **VGLALALA**; the title watchdog
-switch is from [Leonida Continued](https://github.com/ProjectLeonida/mandy) (GPL-3.0).
-Code ported from other projects, and the third-party files the build carries, are listed
-with their licences in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
-
-## Legal, asset policy and takedown requests
-
-- **Bring your own game.** You must own the game and dump it yourself from your own
-  console. No game files (executables, archives, shaders, textures, audio, text), keys,
-  decrypted data or screenshots of the game belong in this repository or its release
-  downloads, and none will be provided on request. Requests or
-  links for game files are closed without reply.
-- **What the repository may hold** is set out in [docs/asset-policy.md](docs/asset-policy.md)
-  and enforced by `cargo xtask policy` (run by the pre-commit hook and CI).
-- **Third-party material** (AMD FidelityFX and NVIDIA Streamline/DLSS runtime files, format
-  tables, ported code) stays under its own terms: [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
-- **Takedown and copyright concerns.** If you hold rights in something in this repository
-  and believe it should not be here, open an issue at
-  [github.com/VGLALALA/ReVictory-RDNA3/issues](https://github.com/VGLALALA/ReVictory-RDNA3/issues)
-  titled "Copyright / takedown request", naming the file(s) and commit(s). It will be
-  looked at promptly and, where justified, removed, including from history. You can also
-  use GitHub's own [DMCA process](https://docs.github.com/en/site-policy/content-removal-policies/dmca-takedown-policy).
+- **[larp](https://github.com/gamingwithhomie/larp)** by gamingwithhomie and contributors
+  (GPL-3.0-or-later): the engine this is built on.
+- **[VIctory](https://github.com/Marvisak/VIctory)** by Marvisak and contributors
+  (GPL-3.0-or-later), which larp and ReVictory come from.
+- **[Darner](https://github.com/tyr0nsur/Darner)** and **[XCL](https://github.com/ivall/xcl)**, as
+  larp credits them.
+- ReVictory contributors, and the testers who report what breaks.
+- Third-party components (AMD FidelityFX, NVIDIA DLSS, the D3D12 Agility SDK, egui, ...):
+  [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
 ## License
 
-GPL-3.0-or-later, as VIctory. See [LICENSE](LICENSE). Bundled third-party files and code
-ported from other projects keep their own licences, listed in
-[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md); the GPL does not cover the AMD and NVIDIA
-binaries in `bin/` or the BCPack tables.
+GPL-3.0-or-later, as larp and VIctory. See [LICENSE](LICENSE).

@@ -1,0 +1,414 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ReVictory-RDNA3 Guide</title>
+<style>
+  :root {
+    --night: #0b0c0f; --stage: #0e1014; --panel: #13161d; --hair: #22252d; --border: #2e3442;
+    --ink: #eef1f6; --sub: #aeb7c6; --dim: #7c8696; --accent: #f0b23a; --good: #4bc27b; --bad: #e05b66; --info: #5ca8f0;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--stage); color: var(--sub); font: 16px/1.65 "Segoe UI", "Microsoft YaHei UI", system-ui, sans-serif; }
+  header { position: sticky; top: 0; z-index: 2; background: var(--night); border-bottom: 1px solid var(--hair); }
+  .bar { max-width: 1120px; margin: 0 auto; padding: 14px 24px; display: flex; align-items: center; gap: 16px; }
+  .brand { color: var(--ink); font-weight: 800; font-size: 20px; }
+  .brand small { color: var(--accent); font-weight: 700; font-size: 12px; letter-spacing: .08em; margin-left: 8px; }
+  .lang { margin-left: auto; display: flex; gap: 6px; }
+  .lang button { background: var(--panel); color: var(--sub); border: 1px solid var(--border); border-radius: 8px; padding: 6px 14px; font: inherit; font-size: 14px; cursor: pointer; }
+  .lang button.on { background: var(--accent); color: var(--night); border-color: var(--accent); font-weight: 700; }
+  .wrap { max-width: 1120px; margin: 0 auto; padding: 0 24px 80px; display: grid; grid-template-columns: 240px 1fr; gap: 40px; }
+  nav { position: sticky; top: 76px; align-self: start; padding-top: 32px; }
+  nav a { display: block; color: var(--dim); text-decoration: none; padding: 5px 0 5px 12px; border-left: 2px solid var(--hair); font-size: 14px; }
+  nav a:hover { color: var(--ink); border-left-color: var(--accent); }
+  main { min-width: 0; padding-top: 24px; }
+  h1 { color: var(--ink); font-size: 34px; margin: 16px 0 4px; }
+  h2 { color: var(--ink); font-size: 24px; margin: 48px 0 12px; padding-top: 12px; border-top: 1px solid var(--hair); }
+  h3 { color: var(--ink); font-size: 18px; margin: 28px 0 8px; }
+  a { color: var(--accent); }
+  strong { color: var(--ink); }
+  code, kbd { font-family: Consolas, "Cascadia Mono", monospace; font-size: .9em; background: var(--panel); border: 1px solid var(--hair); border-radius: 5px; padding: 1px 6px; color: var(--ink); }
+  kbd { border-bottom-width: 2px; }
+  .lead { font-size: 18px; color: var(--sub); }
+  .card { background: var(--panel); border: 1px solid var(--hair); border-radius: 12px; padding: 16px 20px; margin: 14px 0; }
+  .note { border-left: 4px solid var(--info); }
+  .warn { border-left: 4px solid var(--accent); }
+  .tag { display: inline-block; font-size: 11px; font-weight: 800; letter-spacing: .06em; border-radius: 10px; padding: 1px 9px; margin-right: 6px; vertical-align: 2px; }
+  .measured { background: rgba(75,194,123,.15); color: var(--good); }
+  .advice { background: rgba(92,168,240,.15); color: var(--info); }
+  .needed { background: rgba(240,178,58,.15); color: var(--accent); }
+  table { width: 100%; border-collapse: collapse; margin: 12px 0; font-size: 15px; }
+  th, td { text-align: left; padding: 9px 12px; border-bottom: 1px solid var(--hair); vertical-align: top; }
+  th { color: var(--ink); font-weight: 700; background: var(--panel); }
+  ol.steps { counter-reset: s; list-style: none; padding: 0; }
+  ol.steps > li { counter-increment: s; position: relative; padding: 2px 0 14px 48px; }
+  ol.steps > li::before { content: counter(s); position: absolute; left: 0; top: 0; width: 32px; height: 32px; border-radius: 9px; background: rgba(240,178,58,.15); color: var(--accent); font-weight: 800; display: grid; place-items: center; }
+  [data-l] { display: none; }
+  body.en [data-l="en"], body.zh [data-l="zh"] { display: revert; }
+  @media (max-width: 860px) { .wrap { grid-template-columns: 1fr; } nav { display: none; } }
+</style>
+</head>
+<body class="en">
+<header><div class="bar">
+  <div class="brand">ReVictory <small>RDNA3 · GUIDE</small></div>
+  <div class="lang"><button id="b-en" onclick="setLang('en')">English</button><button id="b-zh" onclick="setLang('zh')">中文</button></div>
+</div></header>
+<div class="wrap">
+<nav>
+  <a href="#need"><span data-l="en">1. What you need</span><span data-l="zh">1. 需要什么</span></a>
+  <a href="#driver"><span data-l="en">2. Driver and AMD Software</span><span data-l="zh">2. 驱动和 AMD 软件</span></a>
+  <a href="#windows"><span data-l="en">3. Windows settings</span><span data-l="zh">3. Windows 设置</span></a>
+  <a href="#install"><span data-l="en">4. Install</span><span data-l="zh">4. 安装</span></a>
+  <a href="#first"><span data-l="en">5. The first start</span><span data-l="zh">5. 第一次启动</span></a>
+  <a href="#settings"><span data-l="en">6. Recommended settings</span><span data-l="zh">6. 推荐设置</span></a>
+  <a href="#ingame"><span data-l="en">7. In the game</span><span data-l="zh">7. 游戏中</span></a>
+  <a href="#saves"><span data-l="en">8. Saves</span><span data-l="zh">8. 存档</span></a>
+  <a href="#update"><span data-l="en">9. Update and uninstall</span><span data-l="zh">9. 更新和卸载</span></a>
+  <a href="#trouble"><span data-l="en">10. Troubleshooting</span><span data-l="zh">10. 故障排除</span></a>
+</nav>
+<main>
+
+<div data-l="en">
+<h1>ReVictory-RDNA3: the full guide</h1>
+<p class="lead">From a fresh PC to playing, for Radeon RX 7000 cards. Every recommendation is labelled:
+<span class="tag measured">MEASURED</span> tested on the test PC (RX 7900 XTX, Ryzen 7 9800X3D, 32 GB),
+<span class="tag needed">NEEDED</span> something the program needs to run, or
+<span class="tag advice">ADVICE</span> general advice that was not measured.</p>
+</div>
+<div data-l="zh">
+<h1>ReVictory-RDNA3 完整教程</h1>
+<p class="lead">从一台新电脑到开始游戏，适用于 Radeon RX 7000 显卡。每条建议都有标注：
+<span class="tag measured">实测</span> 在测试电脑上测过（RX 7900 XTX、Ryzen 7 9800X3D、32 GB），
+<span class="tag needed">必需</span> 程序运行所必需，
+<span class="tag advice">建议</span> 一般性建议，没有实测。</p>
+</div>
+
+<!-- 1 -->
+<h2 id="need"><span data-l="en">1. What you need</span><span data-l="zh">1. 需要什么</span></h2>
+<div data-l="en">
+<table>
+<tr><th>Part</th><th>Needed</th><th>Recommended</th></tr>
+<tr><td>Windows</td><td>Windows 10 2004 (build 19041) or newer, 64-bit <span class="tag needed">NEEDED</span></td><td>Windows 11</td></tr>
+<tr><td>Graphics card</td><td>Direct3D 12 with shader model 6.6, 8 GB+ <span class="tag needed">NEEDED</span></td><td>Radeon RX 7000 (RDNA 3), 16 GB+. This build is tuned on an RX 7900 XTX.</td></tr>
+<tr><td>Memory (RAM)</td><td>16 GB</td><td>32 GB. The game is made for a console with 16 GB shared between game and graphics.</td></tr>
+<tr><td>Page file</td><td>Windows' default</td><td>32 GB or more (section 3). A small page file is the most common cause of crashes after some time.</td></tr>
+<tr><td>Processor</td><td>8 threads</td><td>12+ threads. The first start compiles pipelines on ¾ of your threads.</td></tr>
+<tr><td>Disk</td><td>20 GB free on the system drive</td><td>An SSD. Caches and saves live in <code>%LOCALAPPDATA%</code>; on the test PC they reach about 7 GB.</td></tr>
+<tr><td>The game</td><td colspan="2">Your own copy: a folder with <code>game_scarlett_master.exe</code> and its files. <strong>Nothing of the game comes with this program.</strong></td></tr>
+</table>
+</div>
+<div data-l="zh">
+<table>
+<tr><th>项目</th><th>最低</th><th>推荐</th></tr>
+<tr><td>Windows</td><td>Windows 10 2004（版本 19041）或更新，64 位 <span class="tag needed">必需</span></td><td>Windows 11</td></tr>
+<tr><td>显卡</td><td>支持 Direct3D 12、着色器模型 6.6，8 GB 以上显存 <span class="tag needed">必需</span></td><td>Radeon RX 7000（RDNA 3），16 GB 以上。本版本在 RX 7900 XTX 上调校。</td></tr>
+<tr><td>内存</td><td>16 GB</td><td>32 GB。这个游戏是为游戏和显卡共用 16 GB 内存的主机做的。</td></tr>
+<tr><td>虚拟内存（页面文件）</td><td>Windows 默认</td><td>32 GB 以上（第 3 节）。虚拟内存太小是运行一段时间后崩溃最常见的原因。</td></tr>
+<tr><td>处理器</td><td>8 线程</td><td>12 线程以上。第一次启动会用 ¾ 的线程编译管线。</td></tr>
+<tr><td>磁盘</td><td>系统盘至少 20 GB 可用</td><td>固态硬盘。缓存和存档在 <code>%LOCALAPPDATA%</code>；测试电脑上大约 7 GB。</td></tr>
+<tr><td>游戏</td><td colspan="2">你自己的游戏副本：一个包含 <code>game_scarlett_master.exe</code> 及其文件的文件夹。<strong>本程序不包含任何游戏内容。</strong></td></tr>
+</table>
+</div>
+
+<!-- 2 -->
+<h2 id="driver"><span data-l="en">2. Graphics driver and AMD Software</span><span data-l="zh">2. 显卡驱动和 AMD 软件</span></h2>
+<div data-l="en">
+<h3>Update the driver first <span class="tag needed">NEEDED</span></h3>
+<ol class="steps">
+<li>Open <a href="https://www.amd.com/en/support/download/drivers.html">AMD's driver page</a> (NVIDIA: <a href="https://www.nvidia.com/en-us/drivers/">nvidia.com/drivers</a>) and install the newest driver for your card.</li>
+<li>Restart Windows.</li>
+<li><strong>Do this before the first start, not after.</strong> A driver update makes the driver compile its shaders again, so updating later means a second long wait (section 5).</li>
+</ol>
+<p>The setup wizard shows your driver's version and date. It flags a driver that is more than half a year old.</p>
+
+<h3>AMD Software: Adrenalin Edition</h3>
+<p>Open it from the tray, or right-click the desktop → <strong>AMD Software: Adrenalin Edition</strong>. Under <strong>Gaming → Graphics</strong> (globally, or for <code>ReVictory-RDNA3.exe</code> once it has run):</p>
+<table>
+<tr><th>Setting</th><th>Set to</th><th>Why</th></tr>
+<tr><td>Radeon Chill</td><td>Off</td><td>It lowers the frame rate when it thinks little moves. ReVictory has its own frame cap. <span class="tag advice">ADVICE</span></td></tr>
+<tr><td>Radeon Boost</td><td>Off</td><td>It lowers the resolution while the camera moves, behind the game's back. <span class="tag advice">ADVICE</span></td></tr>
+<tr><td>Radeon Super Resolution</td><td>Off</td><td>It upscales the whole screen. ReVictory already upscales with FSR. <span class="tag advice">ADVICE</span></td></tr>
+<tr><td>Frame Rate Target Control</td><td>Off</td><td>Use ReVictory's frame cap instead, so frame generation knows the cap. <span class="tag advice">ADVICE</span></td></tr>
+<tr><td>AMD Fluid Motion Frames</td><td>Off</td><td>It generates frames on top of ReVictory's own frame generation. <span class="tag advice">ADVICE</span></td></tr>
+<tr><td>Wait for Vertical Refresh</td><td>Default</td><td>ReVictory paces frames itself. <span class="tag advice">ADVICE</span></td></tr>
+<tr><td>Shader Cache</td><td>AMD optimized (default)</td><td>Don't reset it unless you're troubleshooting: a reset makes the first start compile everything again. <span class="tag advice">ADVICE</span></td></tr>
+</table>
+<div class="card note">None of these was benchmarked. They are switched off so that the game, not the driver, decides frame rate and resolution. If you have a reason for one of them, try it.</div>
+</div>
+<div data-l="zh">
+<h3>先更新驱动 <span class="tag needed">必需</span></h3>
+<ol class="steps">
+<li>打开 <a href="https://www.amd.com/en/support/download/drivers.html">AMD 驱动下载页</a>（NVIDIA：<a href="https://www.nvidia.com/en-us/drivers/">nvidia.com/drivers</a>），安装你显卡的最新驱动。</li>
+<li>重启 Windows。</li>
+<li><strong>请在第一次启动之前更新，不要之后再更新。</strong>驱动更新后会重新编译着色器，之后再更新就要再等一次（第 5 节）。</li>
+</ol>
+<p>安装向导会显示你驱动的版本和日期；超过半年的驱动会被标出来。</p>
+
+<h3>AMD 软件：Adrenalin 版</h3>
+<p>从托盘打开，或在桌面右键 → <strong>AMD Software: Adrenalin Edition</strong>。在 <strong>游戏 → 图形</strong> 里（全局，或 <code>ReVictory-RDNA3.exe</code> 运行过一次后针对它单独设置）：</p>
+<table>
+<tr><th>设置</th><th>设为</th><th>原因</th></tr>
+<tr><td>Radeon Chill</td><td>关</td><td>它会在画面变化少时降低帧率。ReVictory 有自己的帧率上限。<span class="tag advice">建议</span></td></tr>
+<tr><td>Radeon Boost</td><td>关</td><td>镜头移动时它会在游戏不知情的情况下降低分辨率。<span class="tag advice">建议</span></td></tr>
+<tr><td>Radeon Super Resolution（RSR）</td><td>关</td><td>它会放大整个画面。ReVictory 已经用 FSR 超分辨率。<span class="tag advice">建议</span></td></tr>
+<tr><td>帧率目标控制（FRTC）</td><td>关</td><td>请用 ReVictory 的帧率上限，这样帧生成知道上限是多少。<span class="tag advice">建议</span></td></tr>
+<tr><td>AMD Fluid Motion Frames（AFMF）</td><td>关</td><td>它会在 ReVictory 自己的帧生成之上再生成帧。<span class="tag advice">建议</span></td></tr>
+<tr><td>等待垂直刷新</td><td>默认</td><td>ReVictory 自己控制帧节奏。<span class="tag advice">建议</span></td></tr>
+<tr><td>着色器缓存</td><td>AMD 优化（默认）</td><td>除非在排查问题，否则不要重置：重置后第一次启动要重新编译全部内容。<span class="tag advice">建议</span></td></tr>
+</table>
+<div class="card note">以上设置都没有做过帧率测试。关掉它们是为了让游戏而不是驱动来决定帧率和分辨率。如果你有理由开启某一项，可以试试。</div>
+</div>
+
+<!-- 3 -->
+<h2 id="windows"><span data-l="en">3. Windows settings</span><span data-l="zh">3. Windows 设置</span></h2>
+<div data-l="en">
+<h3>Page file: 32 GB or more <span class="tag needed">NEEDED</span> on 32 GB PCs</h3>
+<p>Everything the game and the graphics card hold counts against Windows' commit limit (memory + page file). When it runs out, every allocation fails and the game crashes, even with memory free. Below a 32 GB page file, players see repeated 1.5 s stutters and out-of-memory crashes.</p>
+<ol class="steps">
+<li><strong>Easiest:</strong> in the setup wizard's <em>Check your PC</em> page, press <strong>Fix</strong> beside <em>Page file</em> (or in the launcher: Settings → Engine → <strong>Pagefile setup</strong>). Windows asks for administrator rights once.</li>
+<li><strong>By hand:</strong> press <kbd>Win</kbd>+<kbd>R</kbd>, type <code>SystemPropertiesPerformance</code> → <strong>Advanced</strong> → <strong>Virtual memory: Change…</strong> → untick <em>Automatically manage</em> → pick a drive with 40–56 GB free → <strong>Custom size</strong>: Initial <code>32768</code>, Maximum <code>49152</code> → <strong>Set</strong> → OK.</li>
+<li>Restart Windows.</li>
+</ol>
+
+<h3>Two graphics cards (a processor with built-in graphics, a laptop) <span class="tag needed">NEEDED</span></h3>
+<p>ReVictory makes its device on the graphics card Windows hands it first. The wizard's <em>High-performance graphics card</em> switch sets that card for it. By hand: <strong>Settings → System → Display → Graphics</strong> → add <code>ReVictory-RDNA3.exe</code> → <strong>Options → High performance</strong>.</p>
+
+<h3>Other Windows settings</h3>
+<table>
+<tr><th>Setting</th><th>Set to</th><th></th></tr>
+<tr><td>Game Mode (Settings → Gaming)</td><td>On (default)</td><td><span class="tag advice">ADVICE</span></td></tr>
+<tr><td>Hardware-accelerated GPU scheduling</td><td>Leave as it is</td><td>Not measured either way. <span class="tag advice">ADVICE</span></td></tr>
+<tr><td>Power plan (Control Panel → Power Options)</td><td>Balanced or High performance</td><td>Not a power-saver plan while playing. <span class="tag advice">ADVICE</span></td></tr>
+<tr><td>Overlays (Discord, Steam, Xbox Game Bar, recording tools)</td><td>Off if you see problems</td><td>They hook into the same graphics calls. <span class="tag advice">ADVICE</span></td></tr>
+</table>
+</div>
+<div data-l="zh">
+<h3>虚拟内存：32 GB 以上 <span class="tag needed">32 GB 内存的电脑必需</span></h3>
+<p>游戏和显卡占用的所有内存都计入 Windows 的提交上限（内存 + 虚拟内存）。上限用完后，所有内存分配都会失败，即使还有空闲内存，游戏也会崩溃。虚拟内存小于 32 GB 时，玩家会遇到反复的 1.5 秒卡顿和内存不足崩溃。</p>
+<ol class="steps">
+<li><strong>最简单：</strong>在安装向导的“检查电脑”页面，点击“虚拟内存”旁的<strong>修复</strong>（或在启动器：设置 → 引擎 → <strong>Pagefile setup</strong>）。Windows 会请求一次管理员权限。</li>
+<li><strong>手动：</strong>按 <kbd>Win</kbd>+<kbd>R</kbd>，输入 <code>SystemPropertiesPerformance</code> → <strong>高级</strong> → <strong>虚拟内存：更改…</strong> → 取消勾选“自动管理” → 选一个有 40–56 GB 可用空间的磁盘 → <strong>自定义大小</strong>：初始大小 <code>32768</code>，最大值 <code>49152</code> → <strong>设置</strong> → 确定。</li>
+<li>重启 Windows。</li>
+</ol>
+
+<h3>两块显卡（带核显的处理器、笔记本） <span class="tag needed">必需</span></h3>
+<p>ReVictory 使用 Windows 交给它的第一块显卡。安装向导里的“高性能显卡”开关会为它设置好。手动：<strong>设置 → 系统 → 屏幕 → 显示卡</strong> → 添加 <code>ReVictory-RDNA3.exe</code> → <strong>选项 → 高性能</strong>。</p>
+
+<h3>其他 Windows 设置</h3>
+<table>
+<tr><th>设置</th><th>设为</th><th></th></tr>
+<tr><td>游戏模式（设置 → 游戏）</td><td>开（默认）</td><td><span class="tag advice">建议</span></td></tr>
+<tr><td>硬件加速 GPU 计划</td><td>保持原样</td><td>开关都没有测过。<span class="tag advice">建议</span></td></tr>
+<tr><td>电源计划（控制面板 → 电源选项）</td><td>平衡或高性能</td><td>玩游戏时不要用节能计划。<span class="tag advice">建议</span></td></tr>
+<tr><td>覆盖层（Discord、Steam、Xbox Game Bar、录屏工具）</td><td>出问题时关闭</td><td>它们会挂接同样的图形调用。<span class="tag advice">建议</span></td></tr>
+</table>
+</div>
+
+<!-- 4 -->
+<h2 id="install"><span data-l="en">4. Install</span><span data-l="zh">4. 安装</span></h2>
+<div data-l="en">
+<ol class="steps">
+<li>Download <code>ReVictory-RDNA3.exe</code> from <a href="https://github.com/VGLALALA/ReVictory-RDNA3/releases/latest">Releases</a>. That one file is the whole program.</li>
+<li>Double-click it. Windows SmartScreen may warn because the program is not signed: <strong>More info → Run anyway</strong>.</li>
+<li>The <strong>setup wizard</strong> opens on the first start. The button at the bottom left switches between English and 中文.
+  <ul>
+  <li><strong>Check your PC</strong>: each row says OK, INFO, CHECK or PROBLEM. Fix what says CHECK (driver, page file) before the first start.</li>
+  <li><strong>Your game</strong>: choose <code>game_scarlett_master.exe</code> of your own copy.</li>
+  <li><strong>Install</strong>: the folder (default <code>C:\Games\ReVictory-RDNA3</code>; not Program Files), desktop and Start-menu shortcuts, the high-performance graphics card. Press <strong>Install</strong>.</li>
+  <li><strong>Finish</strong>: <strong>Start ReVictory</strong> opens the launcher.</li>
+  </ul></li>
+</ol>
+<p>The wizard copies the program into the folder and writes <code>D3D12\</code>, <code>fsr\</code>, <code>dlss\</code> and <code>shader-replace\</code> beside it. It also writes this guide there, and points the launcher at your game. You can delete the downloaded file afterwards. To run the wizard again: <code>ReVictory-RDNA3.exe setup</code>.</p>
+</div>
+<div data-l="zh">
+<ol class="steps">
+<li>从 <a href="https://github.com/VGLALALA/ReVictory-RDNA3/releases/latest">Releases</a> 下载 <code>ReVictory-RDNA3.exe</code>。这一个文件就是完整的程序。</li>
+<li>双击运行。Windows SmartScreen 可能因为程序没有签名而警告：点 <strong>更多信息 → 仍要运行</strong>。</li>
+<li>第一次启动会打开<strong>安装向导</strong>。左下角的按钮可以在中文和 English 之间切换。
+  <ul>
+  <li><strong>检查电脑</strong>：每一行显示 正常、提示、建议 或 问题。首次启动前请处理标为“建议”的项目（驱动、虚拟内存）。</li>
+  <li><strong>选择游戏</strong>：选择你自己副本里的 <code>game_scarlett_master.exe</code>。</li>
+  <li><strong>安装</strong>：安装文件夹（默认 <code>C:\Games\ReVictory-RDNA3</code>，不要用 Program Files）、桌面和开始菜单快捷方式、高性能显卡。点<strong>安装</strong>。</li>
+  <li><strong>完成</strong>：<strong>启动 ReVictory</strong> 会打开启动器。</li>
+  </ul></li>
+</ol>
+<p>向导会把程序复制到该文件夹，在旁边写出 <code>D3D12\</code>、<code>fsr\</code>、<code>dlss\</code> 和 <code>shader-replace\</code>，写出本教程，并让启动器指向你的游戏。之后可以删除下载的那个文件。要再次运行向导：<code>ReVictory-RDNA3.exe setup</code>。</p>
+</div>
+
+<!-- 5 -->
+<h2 id="first"><span data-l="en">5. The first start</span><span data-l="zh">5. 第一次启动</span></h2>
+<div data-l="en">
+<ol class="steps">
+<li>In the launcher, press <strong>Play</strong>.</li>
+<li>The first start translates the game's shaders and compiles its pipelines: <strong>20 to 30 minutes</strong> on a fresh PC. The screen can look idle; Task Manager shows the processor busy. <strong>Leave it running.</strong> <span class="tag measured">MEASURED</span></li>
+<li>Later starts reach the menu in a minute or two.</li>
+<li>In the first hour, a place you enter for the first time can hitch once while its pipelines are built. They are remembered, so the same place doesn't hitch again.</li>
+<li>After a <strong>driver update</strong> or a <strong>new release</strong>, press <strong>Build pipelines</strong> (Settings → Game) once before playing.</li>
+</ol>
+</div>
+<div data-l="zh">
+<ol class="steps">
+<li>在启动器里点<strong>开始游戏</strong>。</li>
+<li>第一次启动会翻译游戏的着色器并编译管线：新电脑上需要 <strong>20 到 30 分钟</strong>。画面看起来可能没动，但任务管理器里处理器很忙。<strong>请让它运行完。</strong><span class="tag measured">实测</span></li>
+<li>之后每次启动一两分钟就能到主菜单。</li>
+<li>第一个小时里，第一次进入的地方可能会卡一下，因为在编译那里的管线。之后会记住，同一个地方不会再卡。</li>
+<li><strong>更新驱动</strong>或<strong>新版本</strong>之后，先点一次<strong>Build pipelines</strong>（设置 → 游戏）再玩。</li>
+</ol>
+</div>
+
+<!-- 6 -->
+<h2 id="settings"><span data-l="en">6. Recommended settings</span><span data-l="zh">6. 推荐设置</span></h2>
+<div data-l="en">
+<table>
+<tr><th>Launcher setting</th><th>Recommended for RX 7000</th></tr>
+<tr><td>Console</td><td>Series X</td></tr>
+<tr><td>Output resolution</td><td>Your monitor's (4K, 1440p, 3440×1440, 1080p)</td></tr>
+<tr><td>Frame cap</td><td><strong>60</strong>. Not 240 with frame generation: that judders and can make the audio crackle.</td></tr>
+<tr><td>Upscaler</td><td>Quality or Balanced (Performance for more speed)</td></tr>
+<tr><td>Upscaler engine</td><td><strong>FSR 3.1</strong> (the default, fastest on RX 7000) or FSR 4 (sharper, about 11% slower)</td></tr>
+<tr><td>Frame generation</td><td>Off for the lowest input delay; FSR 2x for a smoother picture when you already have ~40 fps</td></tr>
+</table>
+<p><span class="tag measured">MEASURED</span> RX 7900 XTX, FSR Balanced, frame generation off, the same route, 2 runs each:</p>
+<table>
+<tr><th>Upscaler engine</th><th>Average fps</th><th>1% low</th><th>vs FSR 3.1</th></tr>
+<tr><td><strong>FSR 3.1</strong> (default)</td><td><strong>44.8</strong></td><td><strong>34.2</strong></td><td>—</td></tr>
+<tr><td>FSR 4 Lite (third-party beta, not included)</td><td>43.6</td><td>33.7</td><td>−2.6%</td></tr>
+<tr><td>FSR 4 (AMD's 4.1.2)</td><td>39.9</td><td>26.2</td><td>−11%</td></tr>
+</table>
+<p>The upscaler tier matters less than you'd expect: on the test PC about ¾ of the graphics card's time per frame doesn't depend on resolution. <span class="tag measured">MEASURED</span></p>
+</div>
+<div data-l="zh">
+<table>
+<tr><th>启动器设置</th><th>RX 7000 推荐</th></tr>
+<tr><td>主机</td><td>Series X</td></tr>
+<tr><td>输出分辨率</td><td>你显示器的分辨率（4K、1440p、3440×1440、1080p）</td></tr>
+<tr><td>帧率上限</td><td><strong>60</strong>。开帧生成时不要用 240：会抖动，还可能导致声音爆音。</td></tr>
+<tr><td>超分辨率</td><td>质量或平衡（想要更快选性能）</td></tr>
+<tr><td>超分引擎</td><td><strong>FSR 3.1</strong>（默认，在 RX 7000 上最快）或 FSR 4（更清晰，约慢 11%）</td></tr>
+<tr><td>帧生成</td><td>想要最低操作延迟就关；已有约 40 帧、想要更顺就开 FSR 2 倍</td></tr>
+</table>
+<p><span class="tag measured">实测</span> RX 7900 XTX，FSR 平衡档，关帧生成，同一路线，各跑 2 次：</p>
+<table>
+<tr><th>超分引擎</th><th>平均帧率</th><th>1% 低帧</th><th>对比 FSR 3.1</th></tr>
+<tr><td><strong>FSR 3.1</strong>（默认）</td><td><strong>44.8</strong></td><td><strong>34.2</strong></td><td>—</td></tr>
+<tr><td>FSR 4 Lite（第三方测试版，不附带）</td><td>43.6</td><td>33.7</td><td>−2.6%</td></tr>
+<tr><td>FSR 4（AMD 官方 4.1.2）</td><td>39.9</td><td>26.2</td><td>−11%</td></tr>
+</table>
+<p>超分档位的影响比想象的小：测试电脑上，显卡每帧大约 ¾ 的时间和分辨率无关。<span class="tag measured">实测</span></p>
+</div>
+
+<!-- 7 -->
+<h2 id="ingame"><span data-l="en">7. In the game</span><span data-l="zh">7. 游戏中</span></h2>
+<div data-l="en">
+<table>
+<tr><th>Key</th><th>Opens</th></tr>
+<tr><td><kbd>F1</kbd></td><td>ReVictory's menu: Settings (frame cap, upscaler, frame generation, picture) and Cheats</td></tr>
+<tr><td><kbd>F10</kbd></td><td>larp's settings menu (also the controls page)</td></tr>
+<tr><td><kbd>F3</kbd></td><td>The performance panel: fps, lows, graphics memory</td></tr>
+<tr><td><kbd>[</kbd> <kbd>]</kbd></td><td>Mouse sensitivity down / up</td></tr>
+</table>
+<p>The frame cap, upscaler and frame generation chosen in the launcher are where each start begins; you can change them in game with F1 or F10.</p>
+</div>
+<div data-l="zh">
+<table>
+<tr><th>按键</th><th>打开</th></tr>
+<tr><td><kbd>F1</kbd></td><td>ReVictory 菜单：设置（帧率上限、超分、帧生成、画面）和作弊</td></tr>
+<tr><td><kbd>F10</kbd></td><td>larp 设置菜单（也有按键设置页）</td></tr>
+<tr><td><kbd>F3</kbd></td><td>性能面板：帧率、低帧、显存</td></tr>
+<tr><td><kbd>[</kbd> <kbd>]</kbd></td><td>鼠标灵敏度降低 / 提高</td></tr>
+</table>
+<p>启动器里选的帧率上限、超分和帧生成是每次启动的起点；游戏中可以用 F1 或 F10 修改。</p>
+</div>
+
+<!-- 8 -->
+<h2 id="saves"><span data-l="en">8. Saves</span><span data-l="zh">8. 存档</span></h2>
+<div data-l="en">
+<ul>
+<li>Saves live in <code>%LOCALAPPDATA%\revictory\data</code>, or the folder you chose under <strong>Profiles → Saves folder</strong>.</li>
+<li><strong>Save profiles</strong> (Profiles tab) keep separate save sets.</li>
+<li><strong>Saves from an Xbox:</strong> copy them off the console as a zip and import it in the launcher. The import is checked and staged first, so a bad zip changes nothing.</li>
+<li>Back up the saves folder before big changes.</li>
+</ul>
+</div>
+<div data-l="zh">
+<ul>
+<li>存档在 <code>%LOCALAPPDATA%\revictory\data</code>，或你在 <strong>档案 → 存档文件夹</strong> 里选的文件夹。</li>
+<li><strong>存档档案</strong>（档案页）可以分开保存多套存档。</li>
+<li><strong>Xbox 存档：</strong>从主机上把存档复制成 zip，在启动器里导入。导入前会先检查和暂存，坏的 zip 不会改动任何东西。</li>
+<li>做大改动前请备份存档文件夹。</li>
+</ul>
+</div>
+
+<!-- 9 -->
+<h2 id="update"><span data-l="en">9. Update and uninstall</span><span data-l="zh">9. 更新和卸载</span></h2>
+<div data-l="en">
+<h3>Update</h3>
+<p>Replace <code>ReVictory-RDNA3.exe</code> in the install folder with the new one. Saves, settings and caches stay. Then press <strong>Build pipelines</strong> once (section 5).</p>
+<h3>Uninstall</h3>
+<ol class="steps">
+<li>Delete the install folder (default <code>C:\Games\ReVictory-RDNA3</code>) and the two shortcuts.</li>
+<li>Caches: delete <code>%LOCALAPPDATA%\larp</code>.</li>
+<li>Settings and <strong>saves</strong>: <code>%LOCALAPPDATA%\revictory</code>. Back up <code>data\</code> first if you want to keep your saves.</li>
+<li>Optional: in Settings → System → Display → Graphics, remove <code>ReVictory-RDNA3.exe</code>. (The wizard's high-performance switch wrote it as a value under <code>HKEY_CURRENT_USER\Software\Microsoft\DirectX\UserGpuPreferences</code>; that page removes it. Left there, it does nothing.)</li>
+</ol>
+</div>
+<div data-l="zh">
+<h3>更新</h3>
+<p>用新的 <code>ReVictory-RDNA3.exe</code> 替换安装文件夹里的旧文件。存档、设置和缓存都会保留。然后点一次 <strong>Build pipelines</strong>（第 5 节）。</p>
+<h3>卸载</h3>
+<ol class="steps">
+<li>删除安装文件夹（默认 <code>C:\Games\ReVictory-RDNA3</code>）和两个快捷方式。</li>
+<li>缓存：删除 <code>%LOCALAPPDATA%\larp</code>。</li>
+<li>设置和<strong>存档</strong>：<code>%LOCALAPPDATA%\revictory</code>。想保留存档请先备份 <code>data\</code>。</li>
+<li>可选：在 设置 → 系统 → 屏幕 → 显示卡 里移除 <code>ReVictory-RDNA3.exe</code>。（向导的“高性能显卡”开关把它写在 <code>HKEY_CURRENT_USER\Software\Microsoft\DirectX\UserGpuPreferences</code> 下；在那个页面移除即可。留着也没有影响。）</li>
+</ol>
+</div>
+
+<!-- 10 -->
+<h2 id="trouble"><span data-l="en">10. Troubleshooting</span><span data-l="zh">10. 故障排除</span></h2>
+<div data-l="en">
+<table>
+<tr><th>Problem</th><th>What to do</th></tr>
+<tr><td>Crashes or closes after some minutes</td><td>Page file 32 GB+ (section 3). Lower the output resolution or the upscaler tier.</td></tr>
+<tr><td>First start looks stuck</td><td>It's compiling. Check Task Manager: if the processor is busy, wait (up to 30 minutes).</td></tr>
+<tr><td>Hitches after a driver update or a new version</td><td>Settings → Game → <strong>Build pipelines</strong>.</td></tr>
+<tr><td>Stutter and crackling audio</td><td>Set the frame cap to 30 or 60, not 240, especially with frame generation.</td></tr>
+<tr><td>Pressing F10 moves the player</td><td>Fixed in v3.5: fly mode is now only in the F1 Cheats tab.</td></tr>
+<tr><td>Pause menu or map missing below 4K</td><td>Reported once and not reproduced. Send your log (below) with your resolution.</td></tr>
+<tr><td>"D3D12" error at start</td><td>Let the launcher install the D3D12 runtime when it offers, or update Windows (section 1).</td></tr>
+<tr><td>Wrong graphics card used</td><td>Section 3, two graphics cards.</td></tr>
+</table>
+<div class="card warn"><strong>Reporting a problem:</strong> run <code>ReVictory-RDNA3.exe zip-logs</code> in the install folder and send the zip (your user name is removed) on Discord or in a <a href="https://github.com/VGLALALA/ReVictory-RDNA3/issues">GitHub issue</a>, with your graphics card and driver version.</div>
+</div>
+<div data-l="zh">
+<table>
+<tr><th>问题</th><th>怎么办</th></tr>
+<tr><td>运行几分钟后崩溃或闪退</td><td>把虚拟内存设到 32 GB 以上（第 3 节）。降低输出分辨率或超分档位。</td></tr>
+<tr><td>第一次启动像卡住了</td><td>它在编译。看任务管理器：处理器在忙就继续等（最多 30 分钟）。</td></tr>
+<tr><td>驱动更新或新版本后卡顿</td><td>设置 → 游戏 → <strong>Build pipelines</strong>。</td></tr>
+<tr><td>画面卡顿、声音爆音</td><td>帧率上限设为 30 或 60，不要 240，开帧生成时尤其如此。</td></tr>
+<tr><td>按 F10 角色会动</td><td>v3.5 已修复：飞行模式现在只在 F1 作弊页里。</td></tr>
+<tr><td>4K 以下暂停菜单或地图不显示</td><td>有人报告过一次，未能复现。请把日志（见下）和你的分辨率发给我们。</td></tr>
+<tr><td>启动时出现“D3D12”错误</td><td>启动器提示时让它安装 D3D12 运行库，或更新 Windows（第 1 节）。</td></tr>
+<tr><td>用错了显卡</td><td>见第 3 节“两块显卡”。</td></tr>
+</table>
+<div class="card warn"><strong>报告问题：</strong>在安装文件夹里运行 <code>ReVictory-RDNA3.exe zip-logs</code>，把生成的 zip（会去掉你的用户名）连同显卡型号和驱动版本发到 Discord 或 <a href="https://github.com/VGLALALA/ReVictory-RDNA3/issues">GitHub issue</a>。</div>
+</div>
+
+</main>
+</div>
+<script>
+  function setLang(l) {
+    document.body.className = l;
+    document.documentElement.lang = l === 'zh' ? 'zh-CN' : 'en';
+    document.getElementById('b-en').className = l === 'en' ? 'on' : '';
+    document.getElementById('b-zh').className = l === 'zh' ? 'on' : '';
+    try { localStorage.setItem('rv-guide-lang', l); } catch (e) {}
+  }
+  var saved = null;
+  try { saved = localStorage.getItem('rv-guide-lang'); } catch (e) {}
+  setLang(saved || ((navigator.language || '').toLowerCase().indexOf('zh') === 0 ? 'zh' : 'en'));
+</script>
+</body>
+</html>

@@ -13,10 +13,13 @@ name: Claude PR review and merge
 #   - repository variable AUTOMERGE_AUTHORS = name1,name2    (who may be merged
 #     automatically; unset: nobody)
 #
-# Security. Pull requests come from forks, and this workflow runs on
-# `pull_request_target`, which has the repository's secrets. So:
-#   - the pull request's code is never checked out or run here; Claude reads
-#     the diff through the GitHub API, with the base branch checked out;
+# Security. This workflow runs on `pull_request` (GitHub blocks
+# `pull_request_target` on public repositories by default): pull requests
+# from branches of this repository only. A fork's pull request gets no
+# secrets on this event, so it is skipped and reviewed by a person. Also:
+#   - the pull request's code is never run here; the base branch is checked
+#     out (not the merge commit this event checks out by default), and Claude
+#     reads the diff through the GitHub API;
 #   - Claude may only run the `gh` commands listed below, and its job cannot
 #     write to the repository's contents;
 #   - a pull request's text and code are untrusted and could try to talk
@@ -26,7 +29,7 @@ name: Claude PR review and merge
 #     checks, and the exact commit Claude reviewed.
 
 on:
-  pull_request_target:
+  pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
 
 permissions:
@@ -43,7 +46,8 @@ env:
 jobs:
   review:
     name: Claude review
-    if: github.event.pull_request.draft == false
+    # Not a draft, and not from a fork (no secrets for a fork on this event).
+    if: github.event.pull_request.draft == false && github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -51,8 +55,10 @@ jobs:
       pull-requests: write
       issues: write
     steps:
-      # The base branch, never the pull request's head.
+      # The base branch, never the pull request's head or merge commit.
       - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
 
       - name: Labels exist; a new push loses the last verdict
         env:
@@ -66,10 +72,6 @@ jobs:
         with:
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
           github_token: ${{ secrets.GITHUB_TOKEN }}
-          allow_fork_prs: true
-          # Contributors have no write access: allowed only because this job
-          # can do nothing but comment on and label pull requests.
-          allowed_non_write_users: "*"
           claude_args: |
             --model claude-opus-5-5
             --max-turns 80

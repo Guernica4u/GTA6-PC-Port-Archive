@@ -85,9 +85,9 @@ if ($Mode -eq 'issues') {
     # Signature -> (pattern over title, body and comments; advice).
     $signatures = [ordered]@{
         'device removed'        = @('887A0005|887A0006|887A0001|device (was )?removed|DXGI_ERROR_DEVICE|TDR|driver (reset|timeout|crash)',
-                                    'Ask for a run with VICTORY_D3D12_DEBUG=1 in victory-diag.exe; then one change per run: VICTORY_PORT_CONSTANTS=0, VICTORY_RELAY=0, VICTORY_CARD_BUFFERS=0. Older drivers lack ID3D12Device13 (E_NOINTERFACE in the log).')
+                                    'Ask for a run with LARP_D3D12_DEBUG=1 and LARP_D3D12_DRED=1 and its zip-logs. Older drivers lack ID3D12Device13 (E_NOINTERFACE in the log).')
         'known crash code'      = @('\+0x(3e42541|247af2d|2219650|2237178|2237320|1ce6e13|29defb1|2215c35|23cf683)|amdxc64|WaterTarget|0xC0000409|-1073740791|-1073741819|-2147483645',
-                                    'A known crash: ask for `victory zip-logs` (its summary.txt names the cause and the fix). amdxc64 on RX 9000: newest build + delete the shader cache.')
+                                    'A known crash: ask for `revictory zip-logs` (its summary.txt names the cause and the fix). amdxc64 on RX 9000: newest build + delete the shader cache.')
         'out of memory'         = @('out of memory|ERROR_NO_SYSTEM_RESOURCES|0x8007000E|E_OUTOFMEMORY|commit|page ?file|paging file',
                                     '32 GB RAM is the floor; page file System managed or 32 GB+ on an SSD. Check the log for "commit valve engaged again".')
         'stutter / paging'      = @('stutter|freez|hitch|spike|1% low|frame ?time|sawtooth|every \d+ sec',
@@ -100,8 +100,8 @@ if ($Mode -eq 'issues') {
                                     'Ask for the play log lines with "pipeline" and "refused"; a stale cache can be cleared with the launcher.')
         'crash on start'        = @("won'?t start|doesn'?t start|crash(es)? (on|at) (start|launch|boot)|closes immediately|nothing happens|0xc0000",
                                     'Ask for the newest play-*.log and the launcher log; check the game folder holds game_scarlett_master.exe.')
-        'launcher / settings'   = @('launcher (crash|error|close|won|does)|launch error|victory\.toml|missing exe|F1 menu|overlay|setting (does|is) not|UI (alignment|scale)',
-                                    'Launcher issue: ask for the launcher log and victory.toml.')
+        'launcher / settings'   = @('launcher (crash|error|close|won|does)|launch error|settings.ini|missing exe|F1 menu|overlay|setting (does|is) not|UI (alignment|scale)',
+                                    'Launcher issue: ask for the launcher log (launcher-output.txt) and settings.ini.')
         'performance'           = @('\d+\s*-?\s*\d*\s*fps|\bslow\b|low frame|performance (is|drops)',
                                     'Ask for GPU, CPU, resolution/upscaler and a bench.ps1 run at a fixed spot.')
         'DLSS / ZLUDA (removed)'= @('DLSS|ZLUDA|nvngx|frame ?gen',
@@ -177,7 +177,7 @@ function Invoke-Logged([string]$Name, [string]$Dir, [string]$Command) {
 }
 
 function Wait-GameFree {
-    while (Get-Process victory -ErrorAction SilentlyContinue) {
+    while (Get-Process ReVictory-RDNA3 -ErrorAction SilentlyContinue) {
         Write-Host 'A game is running; waiting for it to close...' -ForegroundColor Yellow
         Start-Sleep -Seconds 20
     }
@@ -193,13 +193,13 @@ function Invoke-Bench([string]$Dir, [string]$Tag) {
         $out = Join-Path $Root "bench-$Tag-$r.txt"
         $one = Join-Path $Root "bench-$Tag-$r.ps1"
         @"
-`$env:VICTORY_CACHE_DIR = '$cache'
-`$env:VICTORY_GAME_DIR = '$(Split-Path $GameExe)'
+`$env:LARP_CACHE_DIR = '$cache'
+`$env:LARP_GAME_DIR = '$(Split-Path $GameExe)'
 Set-Location '$Dir'
 & .\scripts\bench.ps1 -Exe '$GameExe' -Config '$Spots' -Build release
 "@ | Set-Content $one
         $peak = 0
-        $job = Start-Job { param($o) $p = 0; while ($true) { $g = Get-Process victory -ErrorAction SilentlyContinue | Sort-Object PrivateMemorySize64 -Descending | Select-Object -First 1; if ($g) { $p = [math]::Max($p, $g.PrivateMemorySize64) }; Set-Content $o $p; Start-Sleep 1 } } -ArgumentList "$out.mem"
+        $job = Start-Job { param($o) $p = 0; while ($true) { $g = Get-Process ReVictory-RDNA3 -ErrorAction SilentlyContinue | Sort-Object PrivateMemorySize64 -Descending | Select-Object -First 1; if ($g) { $p = [math]::Max($p, $g.PrivateMemorySize64) }; Set-Content $o $p; Start-Sleep 1 } } -ArgumentList "$out.mem"
         cmd /c "powershell -NoProfile -ExecutionPolicy Bypass -File `"$one`" > `"$out`" 2>&1"
         Stop-Job $job; Remove-Job $job
         if (Test-Path "$out.mem") { $peak = [int64](Get-Content "$out.mem") }
@@ -259,7 +259,7 @@ $rows = foreach ($pr in $prs | Sort-Object number) {
         } else {
             $row.Merge = 'clean'
             $env:CARGO_TARGET_DIR = $targetDir
-            $row.Build = if ((Invoke-Logged 'build' $wt 'cargo build --release --locked -p victory').Ok) { 'ok' } else { '**fail**' }
+            $row.Build = if ((Invoke-Logged 'build' $wt 'cargo build --release --locked -p larp').Ok) { 'ok' } else { '**fail**' }
             if ($row.Build -eq 'ok') {
                 $row.Clippy = if ((Invoke-Logged 'clippy' $wt 'cargo clippy --workspace --all-targets --locked -- -D warnings').Ok) { 'ok' } else { '**warn**' }
                 $row.Tests = if ((Invoke-Logged 'test' $wt 'cargo test --workspace --locked').Ok) { 'ok' } else { '**fail**' }

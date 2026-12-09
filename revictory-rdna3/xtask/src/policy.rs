@@ -10,18 +10,22 @@ use std::process::Command;
 
 use anyhow::{Context, Result, bail};
 
-// (The translator's one file is 570 KiB of source.)
-const MAX_FILE_SIZE: usize = 640 * 1024;
+// (larp's largest source files, `larp-gpu` `host.rs` and `larp-shader`
+// `emit/lower.rs`, are about 670 KiB each.)
+const MAX_FILE_SIZE: usize = 768 * 1024;
 const MAX_ENCODED_RUN: usize = 512;
 
 const ALLOWED_EXTENSIONS: &[&str] = &[
     "rs", "toml", "md", "txt", "lock", "yml", "yaml", "json", "hlsl", "hlsli", "ps1", "cmd", "sh",
+    // larp's C++ sources (D3D12 Memory Allocator, NVIDIA Image Scaling) and its
+    // example settings and launch scripts.
+    "cpp", "h", "ini", "bat",
 ];
 const ALLOWED_NAMES: &[&str] = &[
     ".gitignore",
     ".gitattributes",
     ".editorconfig",
-    ".victory-root",
+    ".larp-root",
     "pre-commit",
     "LICENSE",
     "LICENSE-MIT",
@@ -31,72 +35,16 @@ const ALLOWED_NAMES: &[&str] = &[
 /// Paths explicitly exempted, with a reason. Keep this empty if at all possible.
 const EXCEPTIONS: &[(&str, &str)] = &[
     (
-        "crates/victory-formats/src/bcpack-tables.bin",
+        "crates/larp-formats/src/bcpack-tables.bin",
         "the BCPack format's constant tables: nothing decodes without them and they cannot be derived (owner's decision, 2026-11-23; docs/asset-policy.md)",
     ),
     (
-        "bin/fidelityfx-2.4.0/amd_fidelityfx_loader_dx12.dll",
-        "AMD's signed FidelityFX SDK 2.4.0 redistributable (MIT), not from the game: the PC upscaler's loader (owner's decision, 2026-11-28)",
+        "apps/larp/src/hud_virtual.rs",
+        "larp's table of code addresses in the title (where its hooks go), not data from the game (2026-12-05)",
     ),
     (
-        "bin/fidelityfx-2.4.0/amd_fidelityfx_upscaler_dx12.dll",
-        "AMD's signed FidelityFX SDK 2.4.0 redistributable (MIT), not from the game: FSR 3.1 and 4 (owner's decision, 2026-11-28)",
-    ),
-    (
-        "bin/fidelityfx-2.4.0/amd_fidelityfx_framegeneration_dx12.dll",
-        "AMD's signed FidelityFX SDK 2.4.0 redistributable (MIT), not from the game: FSR frame generation (owner's decision, 2026-11-28)",
-    ),
-    (
-        "bin/streamline/sl.interposer.dll",
-        "NVIDIA's signed Streamline SDK 2.14.1 redistributable (MIT), not from the game: Streamline interposer (owner's decision, 2026-12-02)",
-    ),
-    (
-        "bin/streamline/sl.common.dll",
-        "NVIDIA's signed Streamline SDK 2.14.1 redistributable (MIT), not from the game: Streamline common runtime (owner's decision, 2026-12-02)",
-    ),
-    (
-        "bin/streamline/sl.dlss.dll",
-        "NVIDIA's signed Streamline SDK 2.14.1 redistributable (MIT), not from the game: DLSS Super Resolution plugin (owner's decision, 2026-12-02)",
-    ),
-    (
-        "bin/streamline/sl.dlss_d.dll",
-        "NVIDIA's signed Streamline SDK 2.14.1 redistributable (MIT), not from the game: DLSS Ray Reconstruction plugin (owner's decision, 2026-12-02)",
-    ),
-    (
-        "bin/streamline/sl.dlss_g.dll",
-        "NVIDIA's signed Streamline SDK 2.14.1 redistributable (MIT), not from the game: DLSS Frame Generation plugin (owner's decision, 2026-12-02)",
-    ),
-    (
-        "bin/streamline/sl.nis.dll",
-        "NVIDIA's signed Streamline SDK 2.14.1 redistributable (MIT), not from the game: NIS plugin (owner's decision, 2026-12-02)",
-    ),
-    (
-        "bin/streamline/sl.pcl.dll",
-        "NVIDIA's signed Streamline SDK 2.14.1 redistributable (MIT), not from the game: NVIDIA PC Latency plugin (owner's decision, 2026-12-02)",
-    ),
-    (
-        "bin/streamline/sl.reflex.dll",
-        "NVIDIA's signed Streamline SDK 2.14.1 redistributable (MIT), not from the game: NVIDIA Reflex plugin (owner's decision, 2026-12-02)",
-    ),
-    (
-        "bin/streamline/nvngx_dlss.dll",
-        "NVIDIA's signed NGX DLSS Super Resolution redistributable, not from the game (owner's decision, 2026-12-02)",
-    ),
-    (
-        "bin/streamline/nvngx_dlssd.dll",
-        "NVIDIA's signed NGX DLSS Ray Reconstruction redistributable, not from the game (owner's decision, 2026-12-02)",
-    ),
-    (
-        "bin/streamline/nvngx_dlssg.dll",
-        "NVIDIA's signed NGX DLSS Frame Generation redistributable, not from the game (owner's decision, 2026-12-02)",
-    ),
-    (
-        "apps/victory/assets/background.jpg",
+        "apps/larp/assets/background.jpg",
         "Launcher UI background artwork, not from the game (owner's decision, 2026-12-04)",
-    ),
-    (
-        "apps/victory/assets/logo.png",
-        "Launcher UI emblem graphic, not from the game (owner's decision, 2026-12-04)",
     ),
 ];
 
