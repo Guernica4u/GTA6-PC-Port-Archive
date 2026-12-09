@@ -1063,7 +1063,7 @@ mod tests {
         // with the after stub in its return slot.
         let before = 0x1122_3344_5566_7788usize;
         let after = 0x8877_6655_4433_2211usize;
-        let target = 0x1400b_69900usize;
+        let target = 0x14_00b6_9900usize;
         let code = redirect_stub(before, after, target);
         assert_eq!(
             &code[..8],

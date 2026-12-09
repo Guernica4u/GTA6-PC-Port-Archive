@@ -407,7 +407,7 @@ enum Command {
     /// Run a captured frame's GPU work again (diagnostics builds; see
     /// docs/replay.md).
     #[cfg(all(windows, feature = "diagnostics"))]
-    Replay(replay::Replay),
+    Replay(Box<replay::Replay>),
     /// Inflate every entry stream of one of the title's RPF9 archives (names
     /// are not known: streams are listed by offset) into a folder of yours.
     RpfScan {
@@ -496,18 +496,6 @@ fn parse_jobs(value: &str) -> Result<usize, &'static str> {
         .map_err(|_| "expected a worker count of 1 or more")
 }
 
-/// Parses the command line on a thread with a larger stack: clap's generated
-/// code for the diagnostics commands asks for a stack frame of over half a
-/// megabyte in debug builds, more than the 1 MiB main thread has left by the
-/// time parsing starts (it overflowed `victory census`).
-fn parse_cli() -> Cli {
-    std::thread::Builder::new()
-        .stack_size(16 << 20)
-        .spawn(Cli::parse)
-        .expect("a thread for the command line")
-        .join()
-        .expect("the command line parser")
-}
 fn main() -> Result<()> {
     #[cfg(windows)]
     let agility_local = agility::init();
@@ -553,7 +541,7 @@ fn main() -> Result<()> {
     if std::env::args_os().len() <= 1 {
         return launcher::run();
     }
-    let cli = parse_cli();
+    let cli = Cli::parse();
     match cli.command {
         Command::Inspect {
             file,
@@ -652,7 +640,7 @@ fn main() -> Result<()> {
             run::run(&exe, unimplemented, strict, execute, console)
         }
         #[cfg(all(windows, feature = "diagnostics"))]
-        Command::Replay(options) => replay::run(options),
+        Command::Replay(options) => replay::run(*options),
         Command::RpfScan {
             archive,
             out,

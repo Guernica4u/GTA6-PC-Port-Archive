@@ -1953,8 +1953,8 @@ mod gpu {
             Plan::Global(Scopes {
                 sync_before: sync::DEPTH_STENCIL,
                 sync_after: sync::COMPUTE_SHADING,
-                access_before: 0,
-                access_after: 0,
+                access_before: access::COMMON,
+                access_after: access::COMMON,
             })
         );
         assert!(targets, "the depth write was folded into the global barrier");
