@@ -420,11 +420,11 @@ impl Drop for SyncedHeaps {
 /// slots a frame in the world of the title this fork works on, against a
 /// few hundred views made by calls; without it those host slots stayed
 /// null, or went on showing what they showed before.
-/// `VICTORY_HEAP_SYNC=0`: no pages are synced, as before; idle-view eviction
-/// still runs. [`SYNCED`] counts.
+/// `VICTORY_HEAP_SYNC=0`: no pages are synced, as before; the idle-view sweep
+/// runs at the submission instead ([`sweep_idle_views`], outside the
+/// submission lock). [`SYNCED`] counts.
 #[cfg(windows)]
 pub(crate) fn sync_heaps() {
-    maybe_sweep_idle_views();
     use std::sync::atomic::Ordering::Relaxed;
     if !sync_on() {
         return;
@@ -1334,9 +1334,9 @@ struct Views {
     /// Maximum number of placed-view shapes kept inline before overflowing
     /// into the evictable table.
     shape_cap: usize,
-    /// Cursor for sliced idle-eviction sweeps across `list`.
-    sweep_cursor: usize,
-    /// Last frame a sweep slice ran.
+    /// The page of `list` the next periodic idle sweep begins at; wraps.
+    sweep_page: usize,
+    /// Last frame a sweep pass ran.
     last_sweep_frame: u64,
 }
 
@@ -1350,7 +1350,7 @@ impl Views {
             shapes: Vec::new(),
             shape_index: std::collections::HashMap::new(),
             shape_cap: shape_cap.min(SHAPES),
-            sweep_cursor: 0,
+            sweep_page: 0,
             last_sweep_frame: 0,
         }
     }
@@ -1392,11 +1392,85 @@ const PLACED_SHAPE_CAP: usize = 262_144;
 const IDLE_EVICT_FRAMES: u64 = 1_800;
 /// Minimum table size before periodic or on-insert idle eviction runs.
 const EVICT_HIGH_WATER: usize = 65_536;
-/// Minimum/maximum table entries inspected per sliced idle-eviction sweep.
-const SWEEP_SLICE: usize = 4_096;
-const SWEEP_SLICE_MAX: usize = 32_768;
-/// Minimum frames between periodic background sweep slices in `sync_heaps`.
+/// Entries in a page of the view table, for the schedule of the idle sweep:
+/// the table is one flat `Vec` here (upstream's stage tables are page arrays,
+/// larp#3986), and going by pages is what lets the schedule that covers the
+/// whole table be written and tested as one.
+const SWEEP_PAGE: usize = 4_096;
+/// Pages a periodic idle-sweep pass looks at: a quarter of the table's pages,
+/// never fewer than one, at most this. Past 32,768 entries a pass is capped
+/// here, as the slice was before: the pass takes [`VIEWS`]'s lock while the
+/// recording threads wait for it, so its length is bounded by entries and not
+/// by the table's size (which runs to millions after minutes of play).
+const SWEEP_PAGES_MOST: usize = 8;
+/// Pages an urgent pass looks at (a slot is wanted and none is free,
+/// [`EVICT_HIGH_WATER`]): further than a periodic pass, still bounded
+/// (65,536 entries), from the cursor the last pass left.
+const SWEEP_PAGES_URGENT: usize = 16;
+/// Minimum frames between periodic idle-sweep passes.
 const SWEEP_PERIOD_FRAMES: u64 = 4;
+
+/// The pages a pass of the view table's idle sweep looks at: the page it
+/// begins at (`cursor`), how many pages it looks at, and the page the next
+/// pass begins at (wrapping around the table). A periodic pass looks at a
+/// quarter of the table's pages, one at least and [`SWEEP_PAGES_MOST`] at
+/// most; an urgent one at up to [`SWEEP_PAGES_URGENT`]. No pass looks at an
+/// empty table.
+///
+/// With a quarter a pass, a table small enough for the cap covers the whole
+/// of itself in four passes at most (some pages of a table whose page count
+/// is not a multiple of four are looked at twice); a larger table covers it
+/// over the passes its cursor takes around it.
+fn sweep_pages(cursor: usize, len: usize, urgent: bool) -> (usize, usize, usize) {
+    let pages = len.div_ceil(SWEEP_PAGE);
+    if pages == 0 {
+        return (0, 0, 0);
+    }
+    let first = cursor % pages;
+    let budget = if urgent {
+        pages.min(SWEEP_PAGES_URGENT)
+    } else {
+        pages.div_ceil(4).clamp(1, SWEEP_PAGES_MOST)
+    };
+    (first, budget, (first + budget) % pages)
+}
+
+/// Whether a periodic pass is due at `frame`, the one before having run in
+/// `last`.
+fn sweep_due(last: u64, frame: u64) -> bool {
+    frame.saturating_sub(last) >= SWEEP_PERIOD_FRAMES
+}
+
+/// Whether the table needs an urgent pass now: a slot is wanted, none is
+/// free, and the table is past the size it is kept under
+/// ([`EVICT_HIGH_WATER`]).
+fn sweep_urgent(evict_on: bool, free: usize, len: usize) -> bool {
+    evict_on && free == 0 && len >= EVICT_HIGH_WATER
+}
+
+/// One idle sweep at a time: a pass that meets another sweeping skips instead
+/// of waiting (a submission is about to take the submission lock, and the
+/// sweep is no part of what it reads). The flag is let go however the pass
+/// ends, a panic included.
+struct SweepGate<'a>(&'a std::sync::atomic::AtomicBool);
+
+impl<'a> SweepGate<'a> {
+    fn enter(flag: &'a std::sync::atomic::AtomicBool) -> Option<SweepGate<'a>> {
+        use std::sync::atomic::Ordering::{AcqRel, Acquire};
+        flag.compare_exchange(false, true, AcqRel, Acquire)
+            .ok()
+            .map(|_| SweepGate(flag))
+    }
+}
+
+impl Drop for SweepGate<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Whether a pass of the idle sweep is running ([`SweepGate`]).
+static SWEEPING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// A view of placed memory without its address: whether it is unordered
 /// access, the resource description, and the view's words but the two that
@@ -1693,27 +1767,21 @@ impl Views {
         None
     }
 
-    /// Retire up to `slice` idle resource-less entries (`View::Placed` or
-    /// `View::Constant`) whose `last_used` is at least `idle_frames` old.
+    /// Retire up to `count` idle resource-less entries (`View::Placed` or
+    /// `View::Constant`) in `[from, from + count)`, wrapping past the table's
+    /// end, whose `last_used` is at least `idle_frames` old.
     /// The generation grows so any stale record still naming the slot
     /// resolves to `None`; the lock-free generation check is told at once.
-    fn evict_idle_slice(&mut self, now: u64, idle_frames: u64, slice: usize) -> usize {
+    fn evict_idle_range(&mut self, from: usize, count: usize, now: u64, idle_frames: u64) -> usize {
         use std::sync::atomic::Ordering::Relaxed;
         let len = self.list.len();
-        if len == 0 || slice == 0 {
+        if len == 0 || count == 0 {
             return 0;
         }
-        if self.sweep_cursor >= len {
-            self.sweep_cursor = 0;
-        }
-        let steps = slice.min(len);
+        let steps = count.min(len);
         let mut evicted = 0usize;
-        for _ in 0..steps {
-            let idx = self.sweep_cursor;
-            self.sweep_cursor += 1;
-            if self.sweep_cursor >= len {
-                self.sweep_cursor = 0;
-            }
+        for step in 0..steps {
+            let idx = (from + step) % len;
             let slot = &mut self.list[idx];
             if !slot.live || !slot.view.is_evictable() {
                 continue;
@@ -1736,6 +1804,24 @@ impl Views {
         evicted
     }
 
+    /// One pass of the idle sweep: the pages [`sweep_pages`] gives, from the
+    /// cursor it keeps, wrapping; the last of a table whose end is not on a
+    /// page's end is looked at whole. Does not touch [`Views::last_sweep_frame`]
+    /// (the caller's frame gate is).
+    fn sweep_idle_pass(&mut self, now: u64, urgent: bool) -> usize {
+        let len = self.list.len();
+        let (first, pages, next) = sweep_pages(self.sweep_page, len, urgent);
+        self.sweep_page = next;
+        let page_count = pages.min(len.div_ceil(SWEEP_PAGE));
+        let mut evicted = 0usize;
+        for page in 0..page_count {
+            let from = ((first + page) % len.div_ceil(SWEEP_PAGE)) * SWEEP_PAGE;
+            let count = SWEEP_PAGE.min(len - from);
+            evicted += self.evict_idle_range(from, count, now, IDLE_EVICT_FRAMES);
+        }
+        evicted
+    }
+
     /// The record words of `view` as a table entry: its entry (a new or a
     /// freed one if the view is not there yet) and that entry's generation.
     fn entry(&mut self, view: View, now: u64) -> [u32; 2] {
@@ -1745,14 +1831,17 @@ impl Views {
                 i
             }
             None => {
-                if view_evict_on()
-                    && self.free.is_empty()
-                    && self.list.len() >= EVICT_HIGH_WATER
+                // A slot is wanted and none is free, with the table past the
+                // size it is kept under: an urgent pass, further than a
+                // periodic one but bounded, before a new entry is pushed
+                // (`SWEEP_PAGES_URGENT`). The cursor carries on from where the
+                // last pass stopped, so repeated urgent passes cover the table.
+                if sweep_urgent(view_evict_on(), self.free.len(), self.list.len())
                     && self.last_sweep_frame != now
+                    && let Some(_sweep) = SweepGate::enter(&SWEEPING)
                 {
                     self.last_sweep_frame = now;
-                    let slice = (self.list.len() / 64).clamp(SWEEP_SLICE, SWEEP_SLICE_MAX);
-                    self.evict_idle_slice(now, IDLE_EVICT_FRAMES, slice);
+                    self.sweep_idle_pass(now, true);
                 }
                 let i = match self.free.pop() {
                     Some(i) => {
@@ -1781,11 +1870,28 @@ impl Views {
     }
 }
 
-/// Periodically sweeps a bounded slice of [`VIEWS`] from [`sync_heaps`] so
-/// idle placed/constant entries are recycled even when no new table entries
-/// are being allocated. One thread a sweep; a frame at most.
-#[cfg(windows)]
-fn maybe_sweep_idle_views() {
+/// Periodically sweeps a bounded part of [`VIEWS`] so idle placed/constant
+/// entries are recycled even when no new table entries are being allocated:
+/// up to a quarter of the table's pages ([`sweep_pages`]) every
+/// [`SWEEP_PERIOD_FRAMES`] frames, from a cursor the table keeps
+/// ([`Views::sweep_page`]), so the whole table is covered over several frames.
+/// One thread a sweep ([`SweepGate`]); a frame at most.
+///
+/// Called by the submitting thread **before** it takes the submission lock
+/// ([`crate::host::Host::submit`]), as upstream larp#3986 moves its stage
+/// tables' sweep out of `Host::sweep`'s locked section. What a pass gives back
+/// is named by no list: only records [`IDLE_EVICT_FRAMES`] frames old still
+/// name the entries it retires, and their generation moves so they resolve to
+/// nothing from then on (`Views::evict_idle_range`). A pass takes the table's
+/// lock for as long as its pages take to look at and never the submission
+/// lock, and a pass that meets another skips rather than waits for it.
+///
+/// The slice used to be taken at the head of [`sync_heaps`], whose round the
+/// submitting thread waits for with the submission lock held (`host.rs`,
+/// `drop(heaps_synced)`), and inline under that lock when the sync thread was
+/// not there: at most one slice every [`SWEEP_PERIOD_FRAMES`] frames widened
+/// the lock's critical section for work no submission reads.
+pub(crate) fn sweep_idle_views() {
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
     if !view_evict_on() {
         return;
@@ -1793,24 +1899,25 @@ fn maybe_sweep_idle_views() {
     static LAST_SWEEP_FRAME: AtomicU64 = AtomicU64::new(0);
     let now = crate::frame::current();
     let prev = LAST_SWEEP_FRAME.load(Relaxed);
-    if now.saturating_sub(prev) < SWEEP_PERIOD_FRAMES {
+    if !sweep_due(prev, now) {
         return;
     }
+    let Some(_sweep) = SweepGate::enter(&SWEEPING) else {
+        return;
+    };
     if LAST_SWEEP_FRAME
         .compare_exchange(prev, now, Relaxed, Relaxed)
         .is_err()
     {
         return;
     }
-    let len = views_read().list.len();
-    if len < EVICT_HIGH_WATER {
+    if views_read().list.len() < EVICT_HIGH_WATER {
         return;
     }
-    let slice = (len / 64).clamp(SWEEP_SLICE, SWEEP_SLICE_MAX);
     let mut views = views_write();
     if views.last_sweep_frame != now {
         views.last_sweep_frame = now;
-        views.evict_idle_slice(now, IDLE_EVICT_FRAMES, slice);
+        views.sweep_idle_pass(now, false);
     }
 }
 
@@ -3482,7 +3589,7 @@ mod tests {
         }
     }
 
-    /// Idle placed/constant entries are retired a slice at a time, and their
+    /// Idle placed/constant entries are retired a range at a time, and their
     /// slots reused; stale records of a retired entry resolve to nothing,
     /// never to the view that took its slot.
     #[test]
@@ -3503,9 +3610,9 @@ mod tests {
         for ([i, generation], expected) in &handles[..10] {
             assert_eq!(views.lookup_entry(*i, *generation, 1_800), Some(expected.clone()));
         }
-        // Two 64-entry slices cover all 100 entries at frame 1_810.
-        let evicted = views.evict_idle_slice(1_810, IDLE_EVICT_FRAMES, 64)
-            + views.evict_idle_slice(1_810, IDLE_EVICT_FRAMES, 64);
+        // Two 64-entry ranges cover all 100 entries at frame 1_810.
+        let evicted = views.evict_idle_range(0, 64, 1_810, IDLE_EVICT_FRAMES)
+            + views.evict_idle_range(64, 64, 1_810, IDLE_EVICT_FRAMES);
         assert_eq!(evicted, 90);
         assert_eq!(views.free.len(), 90);
         for ([i, generation], expected) in &handles[..10] {
@@ -3539,12 +3646,227 @@ mod tests {
         let sampler = views.entry(View::Sampler([1; 13]), 1);
         let console_sampler = views.entry(View::ConsoleSampler([2; 27]), 1);
         let constant = views.entry(View::Constant(0x1000, 256), 1);
-        let evicted = views.evict_idle_slice(10_000, IDLE_EVICT_FRAMES, 64);
+        let evicted = views.evict_idle_range(0, 64, 10_000, IDLE_EVICT_FRAMES);
         assert_eq!(evicted, 1, "only the resource-less constant entry retired");
         assert!(views.lookup_entry(srv[0], srv[1], 10_001).is_some());
         assert!(views.lookup_entry(uav[0], uav[1], 10_001).is_some());
         assert!(views.lookup_entry(sampler[0], sampler[1], 10_001).is_some());
         assert!(views.lookup_entry(console_sampler[0], console_sampler[1], 10_001).is_some());
         assert_eq!(views.lookup_entry(constant[0], constant[1], 10_001), None);
+    }
+
+    /// A periodic pass looks at a quarter of the table's pages (one at least,
+    /// [`SWEEP_PAGES_MOST`] at most), an urgent one at up to
+    /// [`SWEEP_PAGES_URGENT`]; no pass looks at an empty table.
+    #[test]
+    fn a_sweep_pass_is_a_bounded_quarter_of_the_tables_pages() {
+        assert_eq!(sweep_pages(0, 0, false), (0, 0, 0));
+        assert_eq!(sweep_pages(7, 0, true), (0, 0, 0));
+        // Fewer entries than a page: one page, one pass.
+        assert_eq!(sweep_pages(0, 1, false), (0, 1, 0));
+        for pages in 1..=64usize {
+            let len = pages * SWEEP_PAGE;
+            let (first, count, next) = sweep_pages(0, len, false);
+            assert_eq!(first, 0);
+            assert_eq!(
+                count,
+                pages.div_ceil(4).clamp(1, SWEEP_PAGES_MOST),
+                "{pages} pages took {count}"
+            );
+            assert!(count <= SWEEP_PAGES_MOST, "a periodic pass is bounded");
+            assert_eq!(next, count % pages);
+            let (first, count, next) = sweep_pages(3, len, true);
+            assert_eq!(first, 3 % pages);
+            assert_eq!(count, pages.min(SWEEP_PAGES_URGENT), "{pages} pages urgent");
+            assert!(count >= pages.div_ceil(4).clamp(1, SWEEP_PAGES_MOST), "an urgent pass goes further");
+            assert_eq!(next, (first + count) % pages);
+        }
+        // The table's end need not be on a page's end: the last page is short,
+        // the schedule is the same.
+        let len = 2 * SWEEP_PAGE + 7;
+        assert_eq!(sweep_pages(0, len, false), (0, 1, 1));
+        assert_eq!(sweep_pages(0, len, true), (0, 3, 0));
+    }
+
+    /// The cursor covers every page: the whole table within four passes while
+    /// the quarter fits under the cap, over as many passes as it takes
+    /// otherwise; and it wraps cleanly.
+    #[test]
+    fn the_cursor_covers_every_page_and_wraps() {
+        for pages in 1..=64usize {
+            let len = pages * SWEEP_PAGE;
+            let mut cursor = 0usize;
+            let mut seen = vec![false; pages];
+            let mut passes = 0usize;
+            while seen.iter().any(|seen| !seen) {
+                let (first, count, next) = sweep_pages(cursor, len, false);
+                assert!((1..=SWEEP_PAGES_MOST).contains(&count));
+                for page in 0..count {
+                    seen[(first + page) % pages] = true;
+                }
+                cursor = next;
+                passes += 1;
+                assert!(passes <= pages, "{pages} pages not covered in {passes} passes");
+            }
+            let budget = pages.div_ceil(4).clamp(1, SWEEP_PAGES_MOST);
+            assert_eq!(passes, pages.div_ceil(budget), "{pages} pages");
+            if pages <= 4 * SWEEP_PAGES_MOST {
+                assert!(passes <= 4, "{pages} pages took {passes} passes");
+            }
+        }
+        // Five pages, two a pass: the cursor walks 0, 2, 4, 1, 3 and wraps.
+        let mut cursor = 0usize;
+        let mut at = Vec::new();
+        for _ in 0..5 {
+            let (first, count, next) = sweep_pages(cursor, 5 * SWEEP_PAGE, false);
+            assert_eq!((first, count), (cursor, 2));
+            at.push(first);
+            cursor = next;
+        }
+        assert_eq!(at, vec![0, 2, 4, 1, 3]);
+        assert_eq!(cursor, 0);
+        // A large table: urgent passes go around it in [`SWEEP_PAGES_URGENT`]
+        // pages each, still bounded.
+        let mut cursor = 0usize;
+        let mut seen = 0usize;
+        while seen < 1_000 {
+            let (_, count, next) = sweep_pages(cursor, 1_000 * SWEEP_PAGE, true);
+            assert_eq!(count, SWEEP_PAGES_URGENT);
+            cursor = next;
+            seen += count;
+        }
+        assert_eq!(seen, 1_008);
+        assert_eq!(cursor, 1_008 % 1_000);
+    }
+
+    /// The periodic pass is due every [`SWEEP_PERIOD_FRAMES`] frames.
+    #[test]
+    fn the_periodic_pass_is_due_every_sweep_period() {
+        assert!(!sweep_due(10, 10));
+        assert!(!sweep_due(10, 10 + SWEEP_PERIOD_FRAMES - 1));
+        assert!(sweep_due(10, 10 + SWEEP_PERIOD_FRAMES));
+        assert!(!sweep_due(0, SWEEP_PERIOD_FRAMES - 1));
+        assert!(sweep_due(0, SWEEP_PERIOD_FRAMES));
+        // (The frame count only grows: a frame lower than the last is no due.)
+        assert!(!sweep_due(1_000, 3));
+    }
+
+    /// An urgent pass is asked for only with idle eviction on, the table past
+    /// the size it is kept under, and a slot wanted with none free.
+    #[test]
+    fn an_urgent_pass_is_asked_for_only_when_a_slot_is_wanted_and_none_is_free() {
+        assert!(sweep_urgent(true, 0, EVICT_HIGH_WATER));
+        assert!(!sweep_urgent(true, 1, EVICT_HIGH_WATER), "a slot is free");
+        assert!(!sweep_urgent(true, 0, EVICT_HIGH_WATER - 1), "below the size");
+        assert!(!sweep_urgent(false, 0, EVICT_HIGH_WATER), "idle eviction off");
+    }
+
+    /// A pass of the table's sweep is bounded by the pages the schedule gives,
+    /// retires only idle resource-less entries, and repeated passes cover the
+    /// whole table; an urgent pass covers a small table at once.
+    #[test]
+    fn passes_retire_idle_entries_page_by_page_and_cover_the_table() {
+        let mut views = Views::with_shape_cap(0);
+        // Three pages and a short last one: the table's end is not on a page's.
+        let len = 3 * SWEEP_PAGE + 7;
+        for n in 0..len as u32 {
+            let view = View::Constant(0x1_0000 + u64::from(n) * 256, 256);
+            views.entry(view, 10);
+        }
+        // A view of a resource among them stays for the run.
+        let kept = views.entry(View::Shader(0xdead_beef, None), 10);
+        let table = views.list.len();
+        let pages = table.div_ceil(SWEEP_PAGE);
+        assert_eq!(pages, 4);
+        let mut evicted = 0usize;
+        let mut passes = 0usize;
+        while views.free.len() < table - 1 {
+            let pass = views.sweep_idle_pass(1_810, false);
+            // A periodic pass is a quarter of the table's pages: a page here.
+            assert!(pass <= SWEEP_PAGE, "a pass looked at {pass} entries");
+            evicted += pass;
+            passes += 1;
+            assert!(passes <= pages, "the table was not covered in {passes} passes");
+        }
+        assert_eq!(passes, pages);
+        assert_eq!(evicted, table - 1);
+        assert_eq!(views.free.len(), table - 1);
+        assert!(views.lookup_entry(kept[0], kept[1], 1_811).is_some());
+
+        // An urgent pass looks at a whole small table in one go.
+        let mut small = Views::with_shape_cap(0);
+        for n in 0..(2 * SWEEP_PAGE + 3) as u32 {
+            small.entry(View::Constant(0x1_0000 + u64::from(n) * 256, 256), 10);
+        }
+        let table = small.list.len();
+        let evicted = small.sweep_idle_pass(1_810, true);
+        assert_eq!(evicted, table, "an urgent pass covers a small table");
+        assert_eq!(small.free.len(), table);
+    }
+
+    /// One sweep at a time: a second pass skips (it does not wait for the
+    /// first), and the gate is let go however a pass ends, a panic included.
+    #[test]
+    fn one_sweep_at_a_time_and_the_gate_unwinds_on_a_panic() {
+        use std::sync::atomic::{AtomicBool, Ordering::Acquire};
+        let flag = AtomicBool::new(false);
+        {
+            let first = SweepGate::enter(&flag);
+            assert!(first.is_some());
+            assert!(flag.load(Acquire));
+            assert!(SweepGate::enter(&flag).is_none(), "a second pass skips, it does not wait");
+        }
+        assert!(!flag.load(Acquire));
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _held = SweepGate::enter(&flag).expect("the gate was let go");
+            panic!("a pass ends in a panic");
+        }));
+        assert!(panicked.is_err());
+        assert!(!flag.load(Acquire), "the gate is let go by a panic too");
+        assert!(SweepGate::enter(&flag).is_some());
+    }
+
+    /// A reader without the lock never finds a retired entry as a live view: a
+    /// pass that retires entries moves their generation first, so a lookup
+    /// that raced it resolves to `None`, never to another view.
+    #[test]
+    fn a_reader_racing_a_pass_never_finds_a_stale_entry_live() {
+        use std::sync::{Arc, RwLock};
+        let views = Arc::new(RwLock::new(Views::with_shape_cap(0)));
+        let mut handles = Vec::new();
+        {
+            let mut views = views.write().unwrap();
+            for n in 0..(2 * SWEEP_PAGE) as u32 {
+                let view = View::Constant(0x1_0000 + u64::from(n) * 256, 256);
+                handles.push((views.entry(view.clone(), 10), view));
+            }
+        }
+        let sweeping = std::thread::spawn({
+            let views = views.clone();
+            move || {
+                for _ in 0..2 {
+                    views.write().unwrap().sweep_idle_pass(1_810, false);
+                }
+            }
+        });
+        let reading = std::thread::spawn({
+            let views = views.clone();
+            let handles = handles.clone();
+            move || {
+                for &([i, generation], ref expected) in &handles {
+                    // (Frame 10: a lookup touches the entry with the frame it
+                    // read it in, and must not make an idle entry look used.)
+                    if let Some(found) = views.read().unwrap().lookup_entry(i, generation, 10) {
+                        assert_eq!(&found, expected, "a lookup found another view at an old generation");
+                    }
+                }
+            }
+        });
+        sweeping.join().unwrap();
+        reading.join().unwrap();
+        let views = views.read().unwrap();
+        for &([i, generation], _) in &handles {
+            assert_eq!(views.lookup_entry(i, generation, 1_811), None, "a retired entry names nothing");
+        }
     }
 }

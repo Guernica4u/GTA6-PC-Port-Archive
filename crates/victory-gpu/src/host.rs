@@ -7993,6 +7993,17 @@ impl Host {
         let called = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
         crate::copystat::submission_begins();
+        // The descriptor view table's idle sweep (`crate::descriptor`): up to a
+        // quarter of its pages at most every `SWEEP_PERIOD_FRAMES` frames, here
+        // and before the submission lock is taken, so no submission holds that
+        // lock, or waits for a round of the heaps' records that holds it, while
+        // the table is walked (upstream larp#3986 moves its stage tables' sweep
+        // out of the submitting thread's locked section the same way). It
+        // retires views no draw has read for `IDLE_EVICT_FRAMES` frames, by
+        // generation, and is no part of what a submission reads.
+        let sweep_span = crate::timeline::span("submit: the view table's idle sweep");
+        crate::descriptor::sweep_idle_views();
+        sweep_span.end();
         // One submission at a time from preparation to copy-back: snapshots
         // and the ranges shaders write are per host copy, not per submission.
         let mut stage = crate::timeline::span("submit: the submission lock");
