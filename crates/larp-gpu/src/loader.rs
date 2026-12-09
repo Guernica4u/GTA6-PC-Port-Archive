@@ -207,25 +207,31 @@ fn game_text(text: &str, em: f32) -> Option<Caption> {
     })
 }
 
-/// The words last made, by which side they stand on, their percent and em:
-/// the text changes only with the percent, while the spinner turns every
-/// tick and the fade only scales the finished cover.
-static WORDS: Mutex<Option<((bool, u32, u32), Arc<Caption>)>> = Mutex::new(None);
-
-/// The line's words at `percent` for the side `right`, made once for each
-/// percent; `None` until the font is read.
-fn words(right: bool, percent: u32, em: f32) -> Option<Arc<Caption>> {
-    let key = (right, percent, em.to_bits());
-    let mut last = WORDS.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((at, words)) = last.as_ref()
-        && *at == key
-    {
-        return Some(words.clone());
-    }
-    let words = Arc::new(game_text(&line_words(!right, percent), em)?);
-    *last = Some((key, words.clone()));
-    Some(words)
+/// What of the line changes only with its percent, for one side and output
+/// height: where its parts stand, and the words' cover and shadow over the
+/// whole picture. The spinner turns every tick and the fade only scales the
+/// result, so a tick paints the spinner's columns alone over these.
+struct Still {
+    /// The side, the percent and the output's height they were made for.
+    key: (bool, u32, u32),
+    /// Whether the words are in (the font was read).
+    words: bool,
+    w: usize,
+    h: usize,
+    /// The spinner's box: from `lead` across `d` pixels, its middle `cap / 2`
+    /// above `base`.
+    lead: usize,
+    d: usize,
+    base: usize,
+    cap: f32,
+    blur: usize,
+    cover: Vec<f32>,
+    shadow: Vec<f32>,
 }
+
+/// The still parts last made: made again only when the percent, the side or
+/// the output's height changes.
+static STILL: Mutex<Option<Arc<Still>>> = Mutex::new(None);
 
 /// Spreads `cover` (`w` x `h`) by a box blur of radius `r`, twice.
 fn blurred(cover: &[f32], w: usize, h: usize, r: usize) -> Vec<f32> {
@@ -257,21 +263,24 @@ fn blurred(cover: &[f32], w: usize, h: usize, r: usize) -> Vec<f32> {
     out
 }
 
-/// The line for an output `height` high: a spinner (turned by `t`, seconds)
-/// and the words, white with a soft dark shadow, against the bottom left
-/// corner or, if `right`, the bottom right one, `solid` (0..1) over the
-/// frame. The picture reaches the output's edges there, so its margins are
-/// its own.
-fn paint(
-    height: u32,
-    percent: u32,
-    t: f32,
-    right: bool,
-    solid: f32,
-) -> Option<(u32, u32, Vec<[u8; 4]>)> {
+/// The shadow under `cover` (`w` x `h`): moved down a little and spread.
+fn shadow(cover: &[f32], w: usize, h: usize, blur: usize) -> Vec<f32> {
+    let down = blur / 2;
+    let mut moved = vec![0.0f32; w * h];
+    for y in down..h {
+        moved[y * w..(y + 1) * w].copy_from_slice(&cover[(y - down) * w..(y - down + 1) * w]);
+    }
+    blurred(&moved, w, h, blur)
+}
+
+/// The line's still parts for an output `height` high: a spinner's room and
+/// the words, against the bottom left corner or, if `right`, the bottom
+/// right one. The picture reaches the output's edges there, so its margins
+/// are its own.
+fn layout(height: u32, percent: u32, right: bool) -> Still {
     let s = height as f32 / AT_HEIGHT;
     let em = CAP_HEIGHT / CAP_OF_EM * s;
-    let words = words(right, percent.min(100), em);
+    let words = game_text(&line_words(!right, percent), em);
     let cap = (em * CAP_OF_EM).max(4.0);
     let margin = (PROMPT_MARGIN * s).round() as usize;
     let blur = ((3.0 * s).ceil() as usize).max(1);
@@ -293,53 +302,117 @@ fn paint(
     if let Some(c) = &words {
         let (x0, y0) = (lead + d + gap, base - c.baseline);
         for y in 0..c.h.min(h - y0) {
-            for x in 0..c.w {
-                cover[(y0 + y) * w + x0 + x] = c.cover[y * c.w + x];
-            }
+            cover[(y0 + y) * w + x0..][..c.w].copy_from_slice(&c.cover[y * c.w..][..c.w]);
         }
     }
-    // The spinner: a faint ring with a bright arc going round, tapering behind.
-    let (cx, cy) = (lead as f32 + d as f32 / 2.0, base as f32 - cap / 2.0);
-    let (r, thick) = (d as f32 / 2.0 - 1.0, (d as f32 * 0.13).max(1.5));
+    let shadow = shadow(&cover, w, h, blur);
+    Still {
+        key: (right, percent, height),
+        words: words.is_some(),
+        w,
+        h,
+        lead,
+        d,
+        base,
+        cap,
+        blur,
+        cover,
+        shadow,
+    }
+}
+
+/// The still parts for `height`, `percent` and `right`, made once for each.
+fn still(height: u32, percent: u32, right: bool) -> Arc<Still> {
+    let key = (right, percent, height);
+    let mut last = STILL.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(made) = last.as_ref()
+        && made.key == key
+    {
+        return made.clone();
+    }
+    let made = Arc::new(layout(height, percent, right));
+    // Without the words they are made again until the font is read.
+    if made.words {
+        *last = Some(made.clone());
+    }
+    made
+}
+
+/// How much of the pixel at `x`, `y` the spinner covers, turned by `t`
+/// (seconds): a faint ring with a bright arc going round, tapering behind.
+fn spinner(st: &Still, t: f32, x: usize, y: usize) -> f32 {
+    let (cx, cy) = (
+        st.lead as f32 + st.d as f32 / 2.0,
+        st.base as f32 - st.cap / 2.0,
+    );
+    let (r, thick) = (st.d as f32 / 2.0 - 1.0, (st.d as f32 * 0.13).max(1.5));
+    let (dx, dy) = (x as f32 + 0.5 - cx, y as f32 + 0.5 - cy);
+    let ring = (thick / 2.0 + 0.5 - ((dx * dx + dy * dy).sqrt() - (r - thick / 2.0)).abs())
+        .clamp(0.0, 1.0);
+    if ring <= 0.0 {
+        return 0.0;
+    }
     let head = (t * std::f32::consts::TAU * 1.1).rem_euclid(std::f32::consts::TAU);
+    let behind = (head - dy.atan2(dx)).rem_euclid(std::f32::consts::TAU) / std::f32::consts::TAU;
+    let arc = if behind < 0.35 {
+        1.0 - behind / 0.35
+    } else {
+        0.0
+    };
+    ring * (0.22 + 0.78 * arc)
+}
+
+/// White `white` over its shadow `dark`, `solid` (0..1) over the frame:
+/// premultiplied, then straight alpha in display values.
+fn pixel(white: f32, dark: f32, solid: f32) -> [u8; 4] {
+    let (white, dark) = (white * 0.95 * solid, (dark * 2.2).min(0.85) * solid);
+    let a = white + dark * (1.0 - white);
+    if a <= 1.0 / 512.0 {
+        return [0; 4];
+    }
+    let c = ((white / a).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+    [c, c, c, (a.clamp(0.0, 1.0) * 255.0 + 0.5) as u8]
+}
+
+/// The line for an output `height` high at `percent`, the spinner turned by
+/// `t` (seconds), white with a soft dark shadow, `solid` (0..1) over the
+/// frame ([`layout`] says where). Only the spinner's columns are painted
+/// and blurred here; the rest comes from [`still`].
+fn paint(
+    height: u32,
+    percent: u32,
+    t: f32,
+    right: bool,
+    solid: f32,
+) -> Option<(u32, u32, Vec<[u8; 4]>)> {
+    let st = still(height, percent.min(100), right);
+    let (w, h) = (st.w, st.h);
+    // The spinner's columns, with room for its shadow to spread both ways
+    // (the blur's two passes reach twice its radius).
+    let (x0, x1) = (
+        st.lead.saturating_sub(2 * st.blur),
+        (st.lead + st.d + 2 * st.blur).min(w),
+    );
+    let sw = x1 - x0;
+    let mut spin = vec![0.0f32; sw * h];
     for y in 0..h {
-        for x in 0..w {
-            let (dx, dy) = (x as f32 + 0.5 - cx, y as f32 + 0.5 - cy);
-            let ring = (thick / 2.0 + 0.5 - ((dx * dx + dy * dy).sqrt() - (r - thick / 2.0)).abs())
-                .clamp(0.0, 1.0);
-            if ring <= 0.0 {
-                continue;
-            }
-            let behind =
-                (head - dy.atan2(dx)).rem_euclid(std::f32::consts::TAU) / std::f32::consts::TAU;
-            let arc = if behind < 0.35 {
-                1.0 - behind / 0.35
-            } else {
-                0.0
-            };
-            let v = &mut cover[y * w + x];
-            *v = v.max(ring * (0.22 + 0.78 * arc));
+        for x in x0..x1 {
+            spin[y * sw + x - x0] = spinner(&st, t, x, y);
         }
     }
-    // The shadow: the cover spread and moved down a little, under the white.
-    let down = blur / 2;
-    let mut moved = vec![0.0f32; w * h];
-    for y in down..h {
-        moved[y * w..(y + 1) * w].copy_from_slice(&cover[(y - down) * w..(y - down + 1) * w]);
-    }
-    let shadow = blurred(&moved, w, h, blur);
-    let px = cover
-        .iter()
-        .zip(&shadow)
-        .map(|(&white, &dark)| {
-            // White over black, premultiplied, then straight alpha in display values.
-            let (white, dark) = (white * 0.95 * solid, (dark * 2.2).min(0.85) * solid);
-            let a = white + dark * (1.0 - white);
-            if a <= 1.0 / 512.0 {
-                return [0; 4];
+    // The blur is linear and the two covers do not meet, so the spinner's
+    // shadow adds to the words'.
+    let spin_shadow = shadow(&spin, sw, h, st.blur);
+    let px = (0..w * h)
+        .map(|i| {
+            let (x, y) = (i % w, i / w);
+            let (mut white, mut dark) = (st.cover[i], st.shadow[i]);
+            if (x0..x1).contains(&x) {
+                let j = y * sw + x - x0;
+                white = white.max(spin[j]);
+                dark += spin_shadow[j];
             }
-            let c = ((white / a).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-            [c, c, c, (a.clamp(0.0, 1.0) * 255.0 + 0.5) as u8]
+            pixel(white, dark, solid)
         })
         .collect();
     Some((w as u32, h as u32, px))
@@ -424,5 +497,92 @@ pub(crate) fn finish(held: bool) {
         });
     if ended.is_err() {
         hide();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use larp_formats::gfx::font::{EM, Font, Glyph};
+    use larp_formats::gfx::{Contour, Edge, Point};
+
+    /// Gives the line a font in which every glyph it uses is a box a capital high.
+    fn boxes() {
+        let p = |x, y| Point { x, y };
+        let (w, h) = (EM / 2, EM * 7 / 10);
+        let corners = [p(w, -h), p(w, 0), p(0, 0), p(0, -h)];
+        let glyph = Glyph {
+            contours: vec![Contour {
+                start: p(0, -h),
+                edges: corners.map(Edge::Line).to_vec(),
+            }],
+            advance: EM * 6 / 10,
+        };
+        let glyphs = "Precompiling shaders, please wait Compiling (0123456789%)"
+            .chars()
+            .filter(|c| *c != ' ')
+            .map(|c| (c, glyph.clone()))
+            .collect();
+        let _ = GAME_FONT.set(Font {
+            ascent: EM * 9 / 10,
+            descent: EM / 4,
+            glyphs,
+        });
+    }
+
+    /// The line as it was painted before [`Still`]: the spinner drawn over
+    /// the whole picture, and the shadow blurred from both together.
+    fn paint_whole(height: u32, percent: u32, t: f32, right: bool, solid: f32) -> Vec<[u8; 4]> {
+        let st = layout(height, percent, right);
+        let mut cover = st.cover.clone();
+        for y in 0..st.h {
+            for x in 0..st.w {
+                let v = &mut cover[y * st.w + x];
+                *v = v.max(spinner(&st, t, x, y));
+            }
+        }
+        let dark = shadow(&cover, st.w, st.h, st.blur);
+        cover
+            .iter()
+            .zip(&dark)
+            .map(|(&white, &dark)| pixel(white, dark, solid))
+            .collect()
+    }
+
+    #[test]
+    fn painting_the_spinner_alone_over_the_still_parts_gives_the_whole_line() {
+        boxes();
+        let first = still(1440, 42, true);
+        assert!(first.words, "the words are in");
+        assert!(
+            Arc::ptr_eq(&first, &still(1440, 42, true)),
+            "made once for a percent"
+        );
+        assert!(
+            !Arc::ptr_eq(&first, &still(1440, 43, true)),
+            "made again for the next"
+        );
+        for (height, percent, t, right, solid) in [
+            (1440, 0, 0.0, false, 1.0),
+            (1440, 42, 0.37, false, 1.0),
+            (2160, 100, 1.9, true, 1.0),
+            (1080, 57, 3.3, true, 0.4),
+            (720, 5, 0.8, false, 1.0),
+        ] {
+            let (w, h, px) = paint(height, percent, t, right, solid).unwrap();
+            let whole = paint_whole(height, percent, t, right, solid);
+            assert_eq!(px.len(), whole.len());
+            assert!(
+                px.iter().any(|p| p[3] > 128),
+                "something shows at {height} {percent}%"
+            );
+            for (i, (a, b)) in px.iter().zip(&whole).enumerate() {
+                let off = (0..4).map(|k| a[k].abs_diff(b[k])).max().unwrap();
+                assert!(
+                    off <= 1,
+                    "{w}x{h} at {height} {percent}% t={t}: pixel {i} {a:?}, whole {b:?}"
+                );
+            }
+        }
     }
 }
