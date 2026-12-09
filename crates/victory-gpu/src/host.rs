@@ -1289,6 +1289,78 @@ pub(crate) static ALIVE: [std::sync::atomic::AtomicU64; 8] = [const { std::sync:
 /// makes at its start).
 pub(crate) static LISTS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
+/// Parses `VICTORY_SKIP_EMPTY_LISTS`: enabled by default; `0`, `false`,
+/// `off`, or `no` (case-insensitive, trimmed) opts out.
+pub(crate) fn parse_skip_empty_lists(val: Option<&str>) -> bool {
+    match val {
+        None => true,
+        Some(v) => !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"),
+    }
+}
+
+/// Whether untouched host command lists are left out of
+/// `ExecuteCommandLists` (`VICTORY_SKIP_EMPTY_LISTS`; on by default,
+/// `0`/`false`/`off`/`no` disables). A/B-testable in diagnostics builds.
+pub(crate) fn skip_empty_lists() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_SKIP_EMPTY_LISTS") {
+        return on;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_skip_empty_lists(std::env::var("VICTORY_SKIP_EMPTY_LISTS").ok().as_deref()))
+}
+
+/// Whether a host list recording this evidence is left out of its
+/// submission's `ExecuteCommandLists`.
+///
+/// Only a title-owned list is ever left out: the internal lists of ours
+/// (present, card steps, joins, precorded passes) record commands directly
+/// onto the host list without going through the title's deferred work and
+/// must always be submitted. A list with any GPU command or held barrier
+/// ([`crate::host::rec::Rec::has_gpu_work`]), any submission-time step, or
+/// any touched texture state is submitted as before. Skipping is disabled
+/// under per-list GPU timing, which needs every list's commands.
+#[inline]
+pub(crate) const fn should_skip_host_list(
+    enabled: bool,
+    timing_active: bool,
+    layer_owned: bool,
+    has_gpu_work: bool,
+    has_deferred_work: bool,
+    touched: bool,
+) -> bool {
+    enabled && !timing_active && !layer_owned && !has_gpu_work && !has_deferred_work && !touched
+}
+
+/// Since the last frame-rate line: `[skipped, submitted]` host lists
+/// evaluated by [`Host::submit`].
+pub(crate) static SKIP_EMPTY_STATS: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// For the frame-rate line: reports empty host command lists left out of
+/// `ExecuteCommandLists` per frame.
+pub(super) fn skip_empty_line(frames: f64) {
+    let skipped = SKIP_EMPTY_STATS[0].swap(0, Ordering::Relaxed) as f64 / frames;
+    let submitted = SKIP_EMPTY_STATS[1].swap(0, Ordering::Relaxed) as f64 / frames;
+    if skipped > 0.0 {
+        tracing::info!(
+            target: victory_core::logging::STATS_TARGET,
+            "empty host lists skipped per frame (VICTORY_SKIP_EMPTY_LISTS): {skipped:.1} skipped, {submitted:.1} submitted"
+        );
+    }
+}
+
+/// Cuts a submission's pieces at the places in `cuts`, checked against the
+/// `list_len` lists actually submitted: places outside the lists (a part
+/// that starts after everything submitted) are dropped, and places that
+/// collapse together once empty lists were left out are one cut.
+pub(super) fn normalize_cuts(mut cuts: Vec<usize>, list_len: usize) -> Vec<usize> {
+    cuts.retain(|&c| c > 0 && c < list_len);
+    cuts.sort_unstable();
+    cuts.dedup();
+    cuts
+}
+
 /// The process's private bytes (diagnostics: around the making of lists).
 #[cfg(feature = "diagnostics")]
 fn private_bytes() -> u64 {
@@ -3300,6 +3372,28 @@ struct Deferred {
 }
 
 impl Deferred {
+    /// Whether anything recorded since the list was opened leaves the
+    /// submission work to do: steps to run on this side, uploads to hold,
+    /// bottom-of-pipe writes, read-backs, or host objects to keep alive.
+    /// A list without any of it works only through its GPU commands
+    /// ([`crate::host::rec::Rec::has_gpu_work`]), or not at all.
+    fn has_submission_work(&self) -> bool {
+        !(self.copies.is_empty()
+            && self.uploads.is_empty()
+            && self.kept.is_empty()
+            && self.held.is_empty()
+            && self.textures.is_empty()
+            && self.writes.is_empty()
+            && self.backs.is_empty()
+            && self.texture_backs.is_empty()
+            && self.copied_into.is_empty()
+            && self.filled.is_empty()
+            && self.back_wanted.is_empty()
+            && self.indirect_readable == 0
+            && !self.has_placed
+            && !self.budget_zeroed)
+    }
+
     /// Holds `buffer` (`size` bytes of upload memory) until the list is
     /// reset.
     fn hold_upload(&mut self, buffer: ID3D12Resource, size: u64) {
@@ -7809,8 +7903,14 @@ impl Host {
     unsafe fn send_parts_as(&self, queue: usize, lists: &[Option<ID3D12CommandList>], cuts: Vec<usize>, value: u64, join: bool) {
         // (The textures on their way to the card first, for a moment at most.)
         crate::texture::ahead::land();
+        if lists.is_empty() {
+            // Every list of the submission was empty and left out
+            // (`VICTORY_SKIP_EMPTY_LISTS`): nothing to execute. The caller
+            // still signals the fence behind it.
+            return;
+        }
         let target_queue = self.queue_of(queue);
-        let cuts: Vec<usize> = cuts.into_iter().filter(|&c| c > 0 && c < lists.len()).collect();
+        let cuts: Vec<usize> = normalize_cuts(cuts, lists.len());
         if join
             && !cuts.is_empty()
             && let Some(joints) = joints::take(self, queue, cuts.len(), value)
@@ -8222,12 +8322,23 @@ impl Host {
         let mut prelude_plans: Vec<(usize, PreludePlan)> = Vec::new();
         #[cfg_attr(not(feature = "diagnostics"), allow(clippy::unused_enumerate_index))]
         for (_run, list) in runs.iter().enumerate() {
-            let uploads = list.run_deferred(&mut batch, &air, valid_fills, |i| own.as_ref().is_some_and(|own| own.takes(list, i)));
+            let (uploads, had_deferred) = list.run_deferred(&mut batch, &air, valid_fills, |i| {
+                own.as_ref().is_some_and(|own| own.takes(list, i))
+            });
             if let Some(t) = touch.as_mut()
                 && !uploads.is_empty()
             {
                 t.has_uploads = true;
             }
+            // An internal list of ours is always submitted: the card's steps,
+            // and the present's/upscaler's/frame generation's own lists
+            // (`OWN_LIST`, whose records the title's heaps do not need).
+            let layer_owned =
+                OWN_LIST.get() || own.as_ref().is_some_and(|own| std::ptr::eq(own.list(), *list));
+            // Decided after the steps have run: its close may have queued work
+            // (texture read-backs, the card's budget, late refreshes), and the
+            // prelude carrying its texture transitions is made below.
+            let skippable = list.skippable(layer_owned, had_deferred);
             firsts.push(lists.len());
             #[cfg(feature = "diagnostics")]
             let preluding = std::time::Instant::now();
@@ -8245,6 +8356,15 @@ impl Host {
             }
             #[cfg(feature = "diagnostics")]
             SPLIT[17].fetch_add(preluding.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            if skippable {
+                // Left out of `ExecuteCommandLists`: it recorded no GPU command
+                // and every submission-time step ran above. Its place stays in
+                // `firsts` so the submission's parts still cut at the right
+                // lists, and it stays in `runs` for allocator recycling.
+                SKIP_EMPTY_STATS[0].fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+            SKIP_EMPTY_STATS[1].fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
             marks.push((
                 lists.len(),
@@ -8253,7 +8373,7 @@ impl Host {
                     _ => crate::copystat::Timed::Title(_run),
                 },
             ));
-            lists.push(list.list.cast().ok());
+            lists.push(list.list.as_command_list().ok());
         }
         batch.fill();
         stage.next("submit: the last refreshes");
@@ -8480,19 +8600,22 @@ impl Host {
                 firsts.iter_mut().for_each(|first| *first += 1);
                 prelude_plans.iter_mut().for_each(|(i, _)| *i += 1);
             }
-            let mut cuts: Vec<usize> = waited_parts.iter().filter_map(|&n| firsts.get(n).copied()).collect();
-            // The compare list goes in its own ExecuteCommandLists call: promoted to
-            // COPY_DEST by an earlier list of the same call, a buffer it reads as a
-            // root SRV is in an invalid state (debug layer id 538), which removes the
-            // device on RDNA 2 (RX 6800 XT) about 15 s into play.
-            if let Some(check) = card.as_ref().and_then(|c| c.check.as_ref())
-                && let Some(at) = lists.iter().position(|l| l.as_ref() == Some(check))
-                && at > 0
-                && !cuts.contains(&at)
-            {
-                cuts.push(at);
-                cuts.sort_unstable();
-            }
+            // The places the submission's parts cut at, checked against the
+            // lists actually submitted: empty lists left out above may collapse
+            // two parts onto one place, or leave a part with no list of its own.
+            let cuts: Vec<usize> = {
+                let mut cuts: Vec<usize> = waited_parts.iter().filter_map(|&n| firsts.get(n).copied()).collect();
+                // The compare list goes in its own ExecuteCommandLists call: promoted to
+                // COPY_DEST by an earlier list of the same call, a buffer it reads as a
+                // root SRV is in an invalid state (debug layer id 538), which removes the
+                // device on RDNA 2 (RX 6800 XT) about 15 s into play.
+                if let Some(check) = card.as_ref().and_then(|c| c.check.as_ref())
+                    && let Some(at) = lists.iter().position(|l| l.as_ref() == Some(check))
+                {
+                    cuts.push(at);
+                }
+                normalize_cuts(cuts, lists.len())
+            };
             if gpu_timings::on() {
                 for l in runs {
                     l.mark_submitted();
@@ -8606,7 +8729,9 @@ impl Host {
             let started = std::time::Instant::now();
             // SAFETY: closed lists; the fence and event are ours.
             unsafe {
-                self.queue.ExecuteCommandLists(group);
+                if !group.is_empty() {
+                    self.queue.ExecuteCommandLists(group);
+                }
                 self.card_sent();
                 let waited = self
                     .queue
@@ -9149,7 +9274,7 @@ impl HostList {
             }
         }
         // SAFETY: our list.
-        if let Err(e) = unsafe { self.list.Close() } {
+        if let Err(e) = unsafe { self.list.close() } {
             fail(format_args!(
                 "a host command list did not close ({e}): a command recorded into it was invalid"
             ));
@@ -9339,7 +9464,7 @@ impl HostList {
         let reset = unsafe {
             self.allocator
                 .Reset()
-                .and_then(|()| self.list.Reset(&self.allocator, None))
+                .and_then(|()| self.list.reset(&self.allocator))
         };
         if let Err(e) = reset {
             fail(format_args!("a host command list did not reset ({e})"));
@@ -10077,6 +10202,37 @@ impl HostList {
         }
         self.states.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
             && self.twins.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+    }
+
+    /// Whether this closed title-owned host list may be left out of its
+    /// submission's `ExecuteCommandLists` (`VICTORY_SKIP_EMPTY_LISTS`, on by
+    /// default): it recorded no GPU command or barrier, no submission-time
+    /// step was queued by [`HostList::run_deferred`] (`had_deferred`), and no
+    /// texture state or twin was touched (its prelude would carry work).
+    /// `layer_owned`: an internal list of ours that is always submitted.
+    ///
+    /// Skipping the call leaves everything else of the submission intact:
+    /// the list still runs its CPU-side steps, keeps its place in `runs` for
+    /// allocator recycling, and its hudless/prepare notes were already taken.
+    fn skippable(&self, layer_owned: bool, had_deferred: bool) -> bool {
+        #[cfg(feature = "diagnostics")]
+        let timing_active = timing() || gpu_timings::on();
+        #[cfg(not(feature = "diagnostics"))]
+        let timing_active = gpu_timings::on();
+        // Read-only: the list is closed, and no thread records into it now, so
+        // these say what its submission would carry ahead of its commands.
+        // (`untouched()` is not used: it takes the deferred write lock, which
+        // background folding reads on the lists of the next submissions.)
+        let touched = !self.states.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+            || !self.twins.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+        should_skip_host_list(
+            skip_empty_lists(),
+            timing_active,
+            layer_owned,
+            self.list.has_gpu_work(),
+            had_deferred,
+            touched,
+        )
     }
 
     /// Notes an indirect execution, while device-removed data is kept
@@ -10833,15 +10989,18 @@ impl HostList {
     /// `taken` names (by their place) are left out: they are done on the
     /// card ([`card_steps`]). Returns the textures whose host copies must be
     /// uploaded on this list's prelude, paired with whether it is their first
-    /// upload.
+    /// upload, and whether the list had any submission-time work at all (a
+    /// list that had none may be left out of `ExecuteCommandLists` when it
+    /// also recorded no GPU commands: `VICTORY_SKIP_EMPTY_LISTS`).
     fn run_deferred(
         &self,
         batch: &mut Batch,
         air: &[(usize, usize)],
         valid_fills: Option<&std::collections::HashSet<(usize, usize)>>,
         taken: impl Fn(usize) -> bool,
-    ) -> Vec<(crate::texture::PreludeUpload, bool)> {
+    ) -> (Vec<(crate::texture::PreludeUpload, bool)>, bool) {
         self.take_coming();
+        let had_work = self.deferred_read().has_submission_work();
         #[cfg(feature = "diagnostics")]
         use crate::copystat::{C, add};
         // The time and the bytes of the copies and fills, some 13,000 a
@@ -11056,7 +11215,7 @@ impl HostList {
         }
         #[cfg(feature = "diagnostics")]
         SPLIT[18].fetch_add(finishing.elapsed().as_nanos() as u64, Ordering::Relaxed);
-        uploads
+        (uploads, had_work)
     }
 }
 
