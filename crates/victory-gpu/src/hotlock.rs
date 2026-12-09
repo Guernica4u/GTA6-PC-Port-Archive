@@ -279,7 +279,7 @@ fn quota_target(
 /// documented requirement when either working-set bound is raised above its
 /// current value. All users generally hold it, but a token may carry it
 /// disabled. A refusal is not fatal: a small raise can still be accepted.
-fn enable_working_set_privilege() -> bool {
+fn enable_working_set_privilege() -> Option<u32> {
     use windows_sys::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, LUID};
     use windows_sys::Win32::Security::LUID_AND_ATTRIBUTES;
     use windows_sys::Win32::Security::{
@@ -297,7 +297,7 @@ fn enable_working_set_privilege() -> bool {
         )
     } == 0
     {
-        return false;
+        return Some(last_error());
     }
     let mut luid = LUID {
         LowPart: 0,
@@ -307,7 +307,7 @@ fn enable_working_set_privilege() -> bool {
     if unsafe { LookupPrivilegeValueW(std::ptr::null(), SE_INC_WORKING_SET_NAME, &mut luid) } == 0 {
         // SAFETY: the token opened above.
         unsafe { CloseHandle(token) };
-        return false;
+        return Some(last_error());
     }
     let privileges = TOKEN_PRIVILEGES {
         PrivilegeCount: 1,
@@ -316,6 +316,11 @@ fn enable_working_set_privilege() -> bool {
             Attributes: SE_PRIVILEGE_ENABLED,
         }],
     };
+    // A partial success is reported through the last error, and a successful
+    // call leaves the last error untouched: clear it first so a stale code from
+    // some earlier call cannot look like a failed assignment.
+    // SAFETY: a plain thread-local write, as Win32 documents for this pattern.
+    unsafe { windows_sys::Win32::Foundation::SetLastError(0) };
     // SAFETY: the token above and a one-entry privilege list.
     let adjusted = unsafe {
         AdjustTokenPrivileges(
@@ -329,9 +334,17 @@ fn enable_working_set_privilege() -> bool {
     };
     // A partial success is reported through the last error: not all assigned.
     let error = last_error();
+    tracing::debug!(
+        adjusted,
+        error,
+        "hot-page locking: asked to enable SeIncreaseWorkingSetPrivilege"
+    );
     // SAFETY: the token opened above.
     unsafe { CloseHandle(token) };
-    adjusted != 0 && error == ERROR_SUCCESS
+    if adjusted != 0 && error == ERROR_SUCCESS {
+        return None;
+    }
+    Some(if error == ERROR_SUCCESS { 0 } else { error })
 }
 
 /// A short hint for a refused `SetProcessWorkingSetSizeEx` error code.
@@ -366,6 +379,7 @@ fn retry_flags(refused: u32) -> Option<u32> {
 /// took with, or the first refusal's error when neither call was taken.
 fn raise_flags_with(
     mut set: impl FnMut(usize, usize, u32) -> Result<(), u32>,
+    mut plain: impl FnMut(usize, usize) -> Result<(), u32>,
     min: u64,
     max: u64,
     flags: u32,
@@ -385,9 +399,25 @@ fn raise_flags_with(
                     flags: soft,
                     refused: Some(flags),
                 }),
+                Err(_) => match plain(min as usize, max as usize) {
+                    Ok(()) => Ok(Quota {
+                        min,
+                        max,
+                        flags: soft,
+                        refused: Some(flags),
+                    }),
+                    Err(_) => Err(first),
+                },
+            },
+            None => match plain(min as usize, max as usize) {
+                Ok(()) => Ok(Quota {
+                    min,
+                    max,
+                    flags,
+                    refused: None,
+                }),
                 Err(_) => Err(first),
             },
-            None => Err(first),
         },
     }
 }
@@ -396,10 +426,17 @@ fn raise_flags_with(
 /// `cap`: what `VirtualLock` counts its locked pages against.
 fn raise_quota(cap: u64) -> Result<Quota, QuotaError> {
     use windows_sys::Win32::System::Memory::SetProcessWorkingSetSizeEx;
-    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
     // Documented requirement when a bound rises above its current value; not
     // fatal when refused (a small raise can still be inside the quota).
-    let privileged = enable_working_set_privilege();
+    let privilege_error = enable_working_set_privilege();
+    let privileged = privilege_error.is_none();
+    if let Some(error) = privilege_error {
+        tracing::info!(
+            error,
+            "hot-page locking: enabling SeIncreaseWorkingSetPrivilege failed"
+        );
+    }
     let (current_min, current_max, flags) = current_quota();
     let (avail_phys, avail_pagefile) = free_memory();
     let page = page_size() as u64;
@@ -413,14 +450,6 @@ fn raise_quota(cap: u64) -> Result<Quota, QuotaError> {
     ) else {
         return Err(QuotaError::Tight);
     };
-    tracing::debug!(
-        privileged,
-        current_min_mb = current_min >> 20,
-        current_max_mb = current_max >> 20,
-        min_mb = min >> 20,
-        max_mb = max >> 20,
-        "hot-page locking: raising the working set"
-    );
     raise_flags_with(
         |min, max, flags| {
             // SAFETY: our own process, sizes in bytes, `flags` a working-set
@@ -430,7 +459,21 @@ fn raise_quota(cap: u64) -> Result<Quota, QuotaError> {
             if raised != 0 {
                 Ok(())
             } else {
-                Err(last_error())
+                let error = last_error();
+                Err(error)
+            }
+        },
+        |min, max| {
+            // SAFETY: our own process and sizes in bytes; this is the older
+            // function documented to set the same bounds without a flags word.
+            let raised = unsafe {
+                SetProcessWorkingSetSize(GetCurrentProcess(), min as usize, max as usize)
+            };
+            if raised != 0 {
+                Ok(())
+            } else {
+                let error = last_error();
+                Err(error)
             }
         },
         min,
@@ -937,6 +980,23 @@ mod tests {
         );
     }
 
+    /// A host that refuses the flags word but takes the plain function: the
+    /// documented fallback must count as a working raise (the bounds are the
+    /// same; only the flags word differs).
+    #[test]
+    fn a_plain_raise_is_taken_when_the_flags_word_is_refused() {
+        let raised = raise_flags_with(
+            |_, _, _| Err(1314),
+            |_, _| Ok(()),
+            528 * MIB,
+            528 * MIB,
+            0xa,
+        )
+        .expect("the plain function is the documented fallback");
+        assert_eq!((raised.min, raised.max), (528 * MIB, 528 * MIB));
+        assert_eq!((raised.flags, raised.refused), (0, Some(0xa)));
+    }
+
     /// Regression for the flags word a live run reported: `0xA` (both limits
     /// soft) was answered with `ERROR_INVALID_PARAMETER` (87), while the same
     /// bounds with `flags = 0` were taken. A refused raise is retried once
@@ -949,6 +1009,7 @@ mod tests {
                 tried.push(flags);
                 if flags == 0xa { Err(87) } else { Ok(()) }
             },
+            |_, _| Err(7),
             528 * MIB,
             528 * MIB,
             0xa,
@@ -969,6 +1030,7 @@ mod tests {
                 tried.push(flags);
                 Ok(())
             },
+            |_, _| Err(7),
             MIB,
             2 * MIB,
             0xa,
@@ -988,6 +1050,7 @@ mod tests {
                 tried.push(flags);
                 Err(if flags == 0xa { 87 } else { 5 })
             },
+            |_, _| Err(9),
             MIB,
             2 * MIB,
             0xa,
@@ -1007,6 +1070,7 @@ mod tests {
                 tried.push(flags);
                 Err(5)
             },
+            |_, _| Err(9),
             MIB,
             2 * MIB,
             0,
@@ -1170,7 +1234,7 @@ mod tests {
     #[test]
     fn a_raise_with_the_reported_soft_flag_word_works_on_this_host() {
         use windows_sys::Win32::System::Memory::SetProcessWorkingSetSizeEx;
-        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
         let (current_min, current_max, _) = current_quota();
         let (avail_phys, avail_pagefile) = free_memory();
         // A small cap: the test only needs the quota path, not a big raise.
@@ -1205,6 +1269,11 @@ mod tests {
                 // SAFETY: our own process, sizes in bytes, a working-set flags word.
                 let ok =
                     unsafe { SetProcessWorkingSetSizeEx(GetCurrentProcess(), min, max, flags) };
+                if ok != 0 { Ok(()) } else { Err(last_error()) }
+            },
+            |min, max| {
+                // SAFETY: our own process and sizes in bytes.
+                let ok = unsafe { SetProcessWorkingSetSize(GetCurrentProcess(), min, max) };
                 if ok != 0 { Ok(()) } else { Err(last_error()) }
             },
             min,
