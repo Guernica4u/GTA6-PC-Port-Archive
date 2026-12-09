@@ -497,6 +497,9 @@ fn parse_jobs(value: &str) -> Result<usize, &'static str> {
 }
 
 fn main() -> Result<()> {
+    // The boot-stage ladder's clock: every stage line says how long after
+    // the process started it was reached.
+    victory_core::stage::start();
     #[cfg(windows)]
     let agility_local = agility::init();
     victory_core::logging::init("info");
@@ -653,6 +656,7 @@ fn main() -> Result<()> {
             console,
             title_args,
         } => {
+            victory_core::stage::reached(victory_core::stage::Stage::Init);
             victory_hle::runtime::set_title_args(title_args);
             run::run(&exe, unimplemented, strict, execute, console)
         }

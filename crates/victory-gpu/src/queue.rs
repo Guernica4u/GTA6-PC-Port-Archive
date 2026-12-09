@@ -1039,6 +1039,10 @@ extern "system" fn present(
         release_held(forces());
     }
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
+    // The boot-stage ladder's frame milestones (`first-present`,
+    // `first-gameplay`, `in-world`) in the run log.
+    #[cfg(windows)]
+    crate::stage::presented(frame);
     // HDR10 (`VICTORY_HDR10`): the colour space each plane is presented in,
     // so the swap chain follows what the title shows (`crate::hdr`).
     #[cfg(windows)]

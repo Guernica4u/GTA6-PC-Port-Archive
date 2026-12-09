@@ -271,6 +271,7 @@ pub fn run(
         image.base(),
         image.info().image_base
     );
+    victory_core::stage::reached(victory_core::stage::Stage::PeMapped);
     let resolver = HleResolver::new(if strict {
         HostPolicy::none()
     } else {
@@ -845,6 +846,9 @@ pub fn run(
     // ABI (`victory_on_title_mapped`) are told where it is now, before its code
     // runs (`mods\` loader and `VICTORY_LOAD_DLLS`).
     crate::mods::title_mapped(image.base(), image.info().size_of_image as u64, exe);
+    // The HLE runtime is up (its modules, the loader's thread calls, every
+    // import bound, the hooks placed): the title's own code is next.
+    victory_core::stage::reached(victory_core::stage::Stage::HleUp);
     // SAFETY: imports are bound; from here on we run title code.
     let main = unsafe { Arc::new(image).spawn_main(dlls)? };
     // Session playtime counts from the title's start (gamingwithhomie/larp#3649);

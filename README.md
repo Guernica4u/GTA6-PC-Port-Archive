@@ -207,7 +207,7 @@ in the `F1` menu).
 |---|---|
 | `-Exe <path>` | Path to the title's executable |
 | `-Build diag\|release` | Choose `target\diag\victory.exe` (default) or `target\release\victory.exe` |
-| `-Log` | Write detailed logs to `%LOCALAPPDATA%\revictory\logs\play-*.log` |
+| `-Log` | Write detailed logs to `%LOCALAPPDATA%\revictory\logs\play-*.log` (with `boot stage` lines naming `init`, `pe-mapped`, `hle-up`, `first-present`, `first-gameplay` and `in-world` and their milliseconds since start, so runs can be compared) |
 | `-Safe` | Disable newer fast-path optimizations (first thing to try when troubleshooting) |
 | `-Fsr4K <preset>` | PC FSR upscaler (`native`, `quality`, `balanced`, `performance`, `ultra-performance`); defaults to `-FsrVersion 4` (auto-falls back to FSR 3.1) |
 | `-Fsr3 <preset>` | Force AMD FSR 3.1 explicitly (same presets; works in both Series X and Series S) |

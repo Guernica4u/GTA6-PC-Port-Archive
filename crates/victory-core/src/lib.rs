@@ -6,12 +6,14 @@
 //!   game-derived data into the source tree.
 //! * [`logging`]: one tracing setup for all binaries.
 //! * [`last_words`]: what ends the process written down without allocating.
+//! * [`stage`]: the boot-stage ladder a run's log names its milestones by.
 
 pub mod bindings;
 pub mod config;
 pub mod last_words;
 pub mod logging;
 pub mod policy;
+pub mod stage;
 
 pub use config::Config;
 pub use policy::{PolicyError, ensure_outside_repo};
