@@ -896,7 +896,7 @@ extern "system" fn create_character_instance_hook(
                     let depth = unsafe { *(addr.wrapping_add(0x2c) as *const i32) };
                     let cur =
                         unsafe { *(addr.wrapping_add(SPRITE_CURRENT_FRAME_OFFSET) as *const u32) };
-                    let want = victory_core::pad::prompt_device() as u32;
+                    let want = super::visible_frame();
                     tracing::info!(
                         kind,
                         flags = format_args!("{flags:#06x}"),
@@ -945,7 +945,7 @@ extern "system" fn sprite_execute_frame0(sprite: *mut c_void) {
     if !unsafe { is_our_icon_sprite(sprite, title) } {
         return;
     }
-    let want = victory_core::pad::prompt_device() as u32;
+    let want = super::visible_frame();
     // SAFETY: `sprite` is live on its owning `MovieImpl`'s thread.
     let movie_impl = unsafe { sprite_movie_impl(sprite) };
     let synced = unsafe { sync_icon_sprite(sprite, want, title) };
@@ -1019,8 +1019,8 @@ extern "system" fn sprite_advance_frame(sprite: *mut c_void, next_frame: u8, fra
         return;
     };
     if !sprite.is_null() {
-        let dev = victory_core::pad::prompt_device() as u8;
-        let want = u32::from(dev);
+        let want = super::visible_frame();
+        let dev = want as u8;
         if LAST_SEEN_DEVICE.load(Ordering::Relaxed) != dev {
             LAST_SEEN_DEVICE.store(dev, Ordering::Relaxed);
             let count = LIVE_COUNT.load(Ordering::Acquire);

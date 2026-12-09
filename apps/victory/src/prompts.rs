@@ -15,7 +15,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
-use victory_core::pad::{PadControl, fallback_key};
+use victory_core::pad::{ActiveDevice, PadControl, fallback_key};
 use victory_formats::gfx::{
     self, Change, Contour, Depth, Edge, Movie, Placement, Point, ShapeBody, Sprite,
 };
@@ -56,6 +56,30 @@ impl Style {
             Self::Auto => auto_movie(movie, glyph),
         }
     }
+}
+
+/// The frame of the [`Style::Auto`] icon movie that shows `device`'s
+/// controls: 0 the title's Xbox pictures, 1 PlayStation symbols, 2 keyboard
+/// and mouse key caps.
+#[cfg_attr(
+    not(any(windows, test)),
+    expect(dead_code, reason = "only the Windows hook picks a frame")
+)]
+pub(crate) const fn frame_of(device: ActiveDevice) -> u32 {
+    device as u32
+}
+
+/// The frame the title's live icon sprites show now: the F1 menu's pinned
+/// style, else the device the input layer last saw the player use
+/// ([`victory_core::pad::prompt_device`], fed by `gameinput`'s
+/// `pad_activity` / `new_key_press`). Every sprite hook reads this one
+/// decision, so a device switch shows on the next frame the title advances.
+#[cfg_attr(
+    not(any(windows, test)),
+    expect(dead_code, reason = "only the Windows hook picks a frame")
+)]
+pub(crate) fn visible_frame() -> u32 {
+    frame_of(victory_core::pad::prompt_device())
 }
 
 /// An offset from an image's base to an 8-byte pointer.
@@ -763,6 +787,49 @@ mod tests {
         place, tag,
     };
     use super::{Glyph, ICONS, Refusal, controls, icon_number, input_labels, key_caps, key_label, label};
+
+    /// The active device and the pinned prompt style are process-wide: the
+    /// tests that change them take this in turn (the other tests here never
+    /// touch them).
+    static DEVICE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn the_last_input_device_reaches_the_prompts_visible_frame() {
+        use victory_core::pad::{
+            ActiveDevice, PromptStyle, init_prompt_style, note_input_device, set_active_device,
+            set_prompt_style,
+        };
+
+        let _guard = DEVICE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        init_prompt_style(PromptStyle::Auto);
+        set_active_device(ActiveDevice::KeyboardMouse);
+        assert_eq!(super::visible_frame(), 2, "the auto prompts show key caps");
+
+        // A fresh press of a pad's control is the decision the input layer
+        // takes (`gameinput::pad_activity`), and the frame follows it.
+        assert!(note_input_device(ActiveDevice::Xbox));
+        assert_eq!(super::visible_frame(), 0, "the pad's own pictures");
+        // The same for the PlayStation pad and, again, the keyboard (each
+        // note starts a fresh 180 ms debounce window, as a real switch does).
+        set_active_device(ActiveDevice::Xbox);
+        assert!(note_input_device(ActiveDevice::PlayStation));
+        assert_eq!(super::visible_frame(), 1, "PlayStation symbols");
+        set_active_device(ActiveDevice::PlayStation);
+        assert!(note_input_device(ActiveDevice::KeyboardMouse));
+        assert_eq!(super::visible_frame(), 2);
+
+        // A style the F1 menu pins wins over the last device, live.
+        set_prompt_style(PromptStyle::Xbox);
+        assert_eq!(super::visible_frame(), 0);
+        set_prompt_style(PromptStyle::PlayStation);
+        assert_eq!(super::visible_frame(), 1);
+        set_prompt_style(PromptStyle::Keyboard);
+        assert_eq!(super::visible_frame(), 2);
+
+        // Back to the default for anything else that runs after this test.
+        init_prompt_style(PromptStyle::Auto);
+        set_active_device(ActiveDevice::Xbox);
+    }
 
     #[test]
     fn look_prompts_match_the_stock_controls() {
