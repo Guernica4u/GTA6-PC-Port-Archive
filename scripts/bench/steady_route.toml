@@ -1,12 +1,12 @@
-# Steady gate route: the DEFAULT bench's second direction, on the ground, walking.
+# Steady gate route: turn the character to the fast leg's heading, then head
+# forward walking on the ground. No camera tricks, no heading offsets.
 #
-# Default bench (builtin:cruise) = idle at spawn, then two glides; the second
-# one (cruise_back, the leg at the end of the run) is heading_offset 180 from the
-# character's heading, z_offset 0 (ground level, follows the street). This route
-# keeps the required teleport to the known-safe bookmark spot and then does ONLY
-# that second direction, at human speed: 1.5 m/s for 40 s = 60 m, z_offset 0
-# (walking, not flying). No first leg, no camera look, no return leg, no
-# vehicles/falls/collision changes/damage. One measured pass, no warm-up lap.
+# The fast run's second measured leg (spot_west) has glide_heading 90 and goes
+# -x. So: teleport to the known-safe bookmark spot with the character already
+# facing 90, then walk FORWARD (heading_offset 0) at 1.5 m/s for 40 s = 60 m,
+# z_offset 0 (feet on the road, not flying). No first leg, no camera look, no
+# return leg, no vehicles/falls/collision changes/damage. One measured pass, no
+# warm-up lap.
 auto_enter_world = true
 world_settle_s = 6.0
 hour = 12
@@ -30,13 +30,14 @@ type = "free_player"
 exit_vehicle = true
 free_move_s = 1.0
 
+# Character already turned the way it will walk: fast spot_west's heading 90.
 [[step]]
 type = "teleport"
 name = "steady_start"
 x = -661.28
 y = 477.1
 z = 3.3
-heading = 0.0
+heading = 90.0
 
 [[step]]
 type = "measure"
@@ -44,12 +45,11 @@ name = "steady_idle"
 settle_s = 2.0
 seconds = 8.0
 
-# The default bench's second direction (heading_offset 180 from the teleported
-# heading), ground level, walking at 1.5 m/s for 40 s.
+# Head forward (no offset) at human walking speed, on the ground.
 [[step]]
 type = "glide"
-name = "cruise_back_slow"
-heading_offset = 180.0
+name = "steady_forward"
+heading_offset = 0.0
 z_offset = 0.0
 speed = 1.5
 seconds = 40.0
