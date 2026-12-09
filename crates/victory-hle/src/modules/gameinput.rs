@@ -4,6 +4,9 @@
 //! keyboard and mouse layer on: `victory_core::bindings`). The keyboard is a
 //! device of its own too. A poll thread turns host state into readings (a new
 //! one per change) and runs device callbacks on connect and disconnect.
+//! `VICTORY_INPUT_TIMING=1` adds one bounded line a second on where a poll's
+//! time went and how old the newest reading was when the title read it (no
+//! input values, `timing`).
 #![allow(non_snake_case)]
 // Title code calls these through the objects, passing pointers the real API
 // would trust.
@@ -25,6 +28,8 @@ use victory_core::bindings::{Action, Bindings};
 use victory_core::pad::{fallback_key, PadControl};
 
 mod hid;
+/// `VICTORY_INPUT_TIMING=1`: one bounded aggregate of input timing a second.
+mod timing;
 #[cfg(windows)]
 pub mod mousehook;
 /// Raw Input mouse counts for the KB+M layer (`VICTORY_MOUSE_RAW`).
@@ -1096,6 +1101,19 @@ fn lock<T: ?Sized>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// [`lock`], and how long it waited for the mutex in microseconds
+/// (`VICTORY_INPUT_TIMING`).
+fn timed_lock<T: ?Sized>(mutex: &Mutex<T>) -> (MutexGuard<'_, T>, u64) {
+    let started = Instant::now();
+    let guard = lock(mutex);
+    (guard, elapsed_us(started))
+}
+
+/// Microseconds since `started`, for the input timing window.
+fn elapsed_us(started: Instant) -> u64 {
+    u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX)
+}
+
 // SAFETY: the back pointers are set before the hub is shared and never
 // change; what changes sits behind the mutex or is atomic.
 unsafe impl Send for Hub {}
@@ -1162,32 +1180,34 @@ impl Hub {
         let captured = overlay_captured();
         #[cfg(windows)]
         let phone_capturing = victory_gpu::phone_screen::is_capturing_input();
-        let (mut pads, keys, mut mouse) = {
-            let mut source = lock(&self.source);
-            let pads: [_; PADS] = std::array::from_fn(|slot| {
-                source.pad(slot).map(|mut pad| {
-                    #[cfg(windows)]
-                    if slot == 0 {
-                        if phone_capturing {
-                            drive_phone_pad(pad);
-                        } else if SWALLOW_B_UNTIL_RELEASE.load(std::sync::atomic::Ordering::Acquire) {
-                            if pad.buttons & B != 0 {
-                                pad.buttons &= !B;
-                            } else {
-                                SWALLOW_B_UNTIL_RELEASE
-                                    .store(false, std::sync::atomic::Ordering::Release);
-                            }
+        // `VICTORY_INPUT_TIMING`: where this poll's time went.
+        let (mut source, source_wait_us) = timed_lock(&self.source);
+        let sampling_started = Instant::now();
+        let mut pads: [_; PADS] = std::array::from_fn(|slot| {
+            source.pad(slot).map(|mut pad| {
+                #[cfg(windows)]
+                if slot == 0 {
+                    if phone_capturing {
+                        drive_phone_pad(pad);
+                    } else if SWALLOW_B_UNTIL_RELEASE.load(std::sync::atomic::Ordering::Acquire) {
+                        if pad.buttons & B != 0 {
+                            pad.buttons &= !B;
+                        } else {
+                            SWALLOW_B_UNTIL_RELEASE
+                                .store(false, std::sync::atomic::Ordering::Release);
                         }
-                        drive_modmenu_pad(&mut pad, captured, phone_capturing);
                     }
-                    if captured { PadState::default() } else { pad }
-                })
-            });
-            let keys = if captured { Vec::new() } else { source.keys() };
-            let stand_in_active = self.one_pad || pads.iter().all(Option::is_none);
-            let mouse = source.mouse_pad(stand_in_active && !captured);
-            (pads, keys, mouse)
-        };
+                    drive_modmenu_pad(&mut pad, captured, phone_capturing);
+                }
+                if captured { PadState::default() } else { pad }
+            })
+        });
+        let keys = if captured { Vec::new() } else { source.keys() };
+        let stand_in_active = self.one_pad || pads.iter().all(Option::is_none);
+        let mouse = source.mouse_pad(stand_in_active && !captured);
+        let sampling_us = elapsed_us(sampling_started);
+        drop(source);
+        let mut mouse = mouse;
         // The world map's clicks (`VICTORY_MAP_MOUSE=1`) press the pad as in
         // play; the title still reads nothing while the overlay's menu is up.
         #[cfg(windows)]
@@ -1210,26 +1230,45 @@ impl Hub {
                     *pad = merged(*pad, synth);
                 }
         }
-        let events = self
-            .state()
-            .poll(&self.devices, self.one_pad, pads, keys, mouse);
-        self.deliver(events);
+        let publication_started = Instant::now();
+        let (events, publication_wait_us) = {
+            let (mut state, wait_us) = timed_lock(&self.state);
+            let events = state.poll(&self.devices, self.one_pad, pads, keys, mouse);
+            (events, wait_us)
+        };
+        let publication_us = elapsed_us(publication_started);
+        let (callback_us, callback_wait_us) = self.deliver(events);
+        timing::poll(
+            sampling_us,
+            publication_us,
+            callback_us,
+            source_wait_us
+                .saturating_add(publication_wait_us)
+                .saturating_add(callback_wait_us),
+        );
+        timing::log_if_due();
     }
 
     /// Runs callbacks, never under our lock: they call back into us. One
     /// unregistered since the event was taken does not run, and
-    /// `UnregisterCallback` waits for one that runs.
-    fn deliver(&self, events: Vec<Event>) {
+    /// `UnregisterCallback` waits for one that runs. Returns the microseconds
+    /// spent in the callbacks, and those spent waiting for the state lock
+    /// (`VICTORY_INPUT_TIMING`).
+    fn deliver(&self, events: Vec<Event>) -> (u64, u64) {
         let me = std::thread::current().id();
+        let mut callback_us = 0u64;
+        let mut lock_wait_us = 0u64;
         for e in events {
             let r = e.registration;
             {
-                let mut state = self.state();
+                let (mut state, wait_us) = timed_lock(&self.state);
+                lock_wait_us = lock_wait_us.saturating_add(wait_us);
                 if !state.callbacks.iter().any(|c| c.token == r.token) {
                     continue;
                 }
                 state.running.push((r.token, me));
             }
+            let started = Instant::now();
             (r.callback)(
                 r.token,
                 r.context as *mut c_void,
@@ -1238,12 +1277,15 @@ impl Hub {
                 e.current,
                 e.previous,
             );
-            let mut state = self.state();
+            callback_us = callback_us.saturating_add(elapsed_us(started));
+            let (mut state, wait_us) = timed_lock(&self.state);
+            lock_wait_us = lock_wait_us.saturating_add(wait_us);
             if let Some(i) = state.running.iter().position(|&x| x == (r.token, me)) {
                 state.running.swap_remove(i);
             }
             self.returned.notify_all();
         }
+        (callback_us, lock_wait_us)
     }
 
     fn index(&self, device: *const Device) -> Option<usize> {
@@ -1434,6 +1476,11 @@ extern "system" fn current_reading(
             Some(i) => newest(i),
         }
     };
+    // `VICTORY_INPUT_TIMING`: how old the newest reading is when the title
+    // asks for it (its consumer lag). No input value is read here.
+    if let Some(reading) = found {
+        timing::read_age(now().saturating_sub(reading.timestamp));
+    }
     tracing::trace!(
         kind = format_args!("{kind:#x}"),
         device = ?hub.index(device),
@@ -1600,7 +1647,7 @@ extern "system" fn register_device(
         // SAFETY: checked non-null.
         unsafe { out.write(registration.token) };
     }
-    hub.deliver(found);
+    let _ = hub.deliver(found);
     S_OK
 }
 /// Guide button and keyboard layout callbacks: neither ever changes here.

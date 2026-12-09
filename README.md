@@ -662,6 +662,11 @@ when the game cannot boot.
   (a folder outside the repository), then press `F10` while an issue is visible: the log
   timestamps it, and the next presented frame is saved there before the HUD is drawn as
   `marked-frame-<n>.png`.
+- **Input timing:** `VICTORY_INPUT_TIMING=1` logs one bounded line a second for the
+  gameinput poll: polls a second, sampling, publication, callback and lock-wait times,
+  and how old the newest reading was when the title asked, with a verdict that tells
+  poll starvation, slow callbacks and consumer lag apart. No input values, keys or
+  buttons are ever logged.
 - **Stack profiles:** `-More @{ VICTORY_PROFILE = '<from s>,<to s>,<ms>,<file>' }` (keep
   the matching `victory.pdb`).
 
