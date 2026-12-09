@@ -9,7 +9,7 @@
         "fr-LU"
     ],
     "messages": {
-        "advisor.nv_heap_fix": "[advisor] Corrigez une fois depuis PowerShell administrateur : larp.exe nv-profile --mb 2048",
+        "advisor.nv_heap_fix": "[advisor] Corrigez une fois depuis PowerShell administrateur : {0}",
         "advisor.nv_heap_warn": "[advisor] Le tas de shaders NVIDIA est à 512 Mio par défaut (risque de plantage Device Lost 0x887A0005).",
         "advisor.ram_below_rated": "[advisor] La RAM fonctionne à {0} MT/s (nominale {1} MT/s — XMP/EXPO semble désactivé dans le BIOS).",
         "controls.about.keyboard_driving": "Activée, W/S contrôlent l'accélérateur et le frein des voitures, bateaux et motos. Redémarrage du jeu requis.",
@@ -189,7 +189,7 @@
         "look.text.medium": "Moyen",
         "look.text.small": "Petit",
         "look.text.xlarge": "Très grand",
-        "look.title": "LARP PARAMÈTRES",
+        "look.title": "LARPCITY PARAMÈTRES",
         "menu.choice.1_level_down": "1 niveau en moins",
         "menu.choice.2_levels_down": "2 niveaux en moins",
         "menu.choice.auto": "auto",

@@ -18,6 +18,11 @@ import support
 from support import analyze
 
 
+def text_of(path: Path, encoding: str) -> str:
+    """The text of a file written with a two-byte byte order mark, without the mark."""
+    return path.read_bytes()[2:].decode(encoding)
+
+
 class AnalyzeTests(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory(prefix="larp-analyze-test-")
@@ -49,6 +54,20 @@ class AnalyzeTests(unittest.TestCase):
             self.assertEqual(report["source"][key], hashlib.sha256(path.read_bytes()).hexdigest())
         self.assertNotIn(b"\r\n", paths["report"].read_bytes())
 
+    def test_utf16_files_with_a_byte_order_mark_are_read(self):
+        # Windows PowerShell's `>` and Out-File write UTF-16 with a byte order mark.
+        for encoding, mark in (("utf-16-le", b"\xff\xfe"), ("utf-16-be", b"\xfe\xff")):
+            with self.subTest(encoding=encoding):
+                paths = support.write_run(self.dir, tag=encoding)
+                for key in ("summary", "csv", "log"):
+                    text = paths[key].read_text(encoding="utf-8")
+                    paths[key].write_bytes(mark + text.encode(encoding))
+                self.assertEqual(analyze.read_text(paths["summary"]), text_of(paths["summary"], encoding))
+                code, report, _ = support.run_analyze(paths)
+                self.assertEqual(code, 0)
+                self.assertEqual(report["status"], "pass")
+                self.assertEqual(report["flags"], [])
+
     def test_na_first_row_is_not_an_error(self):
         # PresentMon writes NA for the first MsBetweenPresents; a real capture
         # must still pass.
@@ -71,7 +90,8 @@ class AnalyzeTests(unittest.TestCase):
         self.assertEqual(metrics["frames_over_250ms"], 1)
         self.assertEqual(metrics["frames_over_500ms"], 1)
         self.assertEqual(metrics["frames_over_1000ms"], 0)
-        self.assertEqual(metrics["fps"], round(1000.0 / 16.7, 2))
+        # 100 intervals span 2.2533 seconds, including the 600 ms hitch.
+        self.assertEqual(metrics["fps"], 44.38)
         self.assertIsNotNone(metrics["p95_ms"])
         self.assertIsNotNone(metrics["p99_ms"])
 
@@ -626,6 +646,63 @@ class AnalyzeTests(unittest.TestCase):
                 self.assertEqual(code, expected_code)
                 self.assertEqual(report["status"], expected_status)
                 support.validate(report, schema)
+
+
+    def test_complete_summary_does_not_iterate_frame_intervals(self):
+        class NoIterList(list):
+            def __iter__(self):
+                raise AssertionError("complete summary must not scan frame intervals")
+
+        summary = {
+            "fps": 60.0,
+            "median_ms": 16.7,
+            "p95_ms": 18.0,
+            "p99_ms": 20.0,
+            "max_ms": 35.0,
+            "frames_over_250ms": 0,
+            "frames_over_500ms": 0,
+            "frames_over_1000ms": 0,
+        }
+        metrics = analyze.compute_metrics(summary, NoIterList([16.7]))
+        self.assertEqual(metrics["fps"], 60.0)
+        self.assertEqual(metrics["p95_ms"], 18.0)
+        self.assertEqual(metrics["max_ms"], 35.0)
+
+    def test_missing_hitch_counts_do_not_require_sorting(self):
+        from unittest import mock
+
+        summary = {
+            "fps": 60.0,
+            "median_ms": 16.7,
+            "p95_ms": 18.0,
+            "p99_ms": 20.0,
+            "max_ms": 600.0,
+            "frames_over_250ms": None,
+            "frames_over_500ms": None,
+            "frames_over_1000ms": None,
+        }
+        with mock.patch("builtins.sorted", side_effect=AssertionError("unexpected sort")):
+            metrics = analyze.compute_metrics(summary, [16.7, 250.1, 600.0])
+        self.assertEqual(metrics["frames_over_250ms"], 2)
+        self.assertEqual(metrics["frames_over_500ms"], 1)
+        self.assertEqual(metrics["frames_over_1000ms"], 0)
+
+    def test_missing_max_does_not_require_sorting_when_percentiles_exist(self):
+        from unittest import mock
+
+        summary = {
+            "fps": 60.0,
+            "median_ms": 16.7,
+            "p95_ms": 18.0,
+            "p99_ms": 20.0,
+            "max_ms": None,
+            "frames_over_250ms": 0,
+            "frames_over_500ms": 0,
+            "frames_over_1000ms": 0,
+        }
+        with mock.patch("builtins.sorted", side_effect=AssertionError("unexpected sort")):
+            metrics = analyze.compute_metrics(summary, [33.0, 16.0, 50.0])
+        self.assertEqual(metrics["max_ms"], 50.0)
 
 
 if __name__ == "__main__":
