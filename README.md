@@ -239,6 +239,7 @@ Useful `-More` overrides:
 | `VICTORY_SPLIT_UI_4K = '1'` | Opt in to the title's 4K interface plane at 1080p/720p: the scene stays at the output size, the interface is drawn at 3840x2160 and composed down by the host. Off by default (the root-size UI path is the default fix; 1440p stays on it) |
 | `VICTORY_ULTRAWIDE = '1'` | Force the Hor+ ultrawide aspect-ratio patch (auto-enabled for non-16:9 outputs) |
 | `VICTORY_THIN_SPLIT = '0'` | Disable parallel splitting of large command lists across translating threads (on by default; ~40–50% faster thin translation) |
+| `VICTORY_DRAW_MERGE = '1'` | Opt-in, off by default: merge runs of consecutive `DrawInstanced` calls whose draw state is identical into one `ExecuteIndirect` batch; each batch costs one host call instead of one per draw. Unset (or `'0'`) keeps the old path bit for bit. Exact fallback and limits in [GPU draw merge](#gpu-draw-merge-victory_draw_merge) |
 | `VICTORY_PIPELINE_WORKERS = 'high'` | Host pipeline compile workers: `low`, `medium`, `high`, `max`/`full`, or 1–64 (default: two thirds of the logical processors, 2–16, capped by installed RAM) |
 | `VICTORY_BCPACK_FAST_BC7 = '1'` | Opt-in BMI2/SSE2 packed BC7 texture decoder (fast on Zen 3+ / Intel Haswell+) |
 | `VICTORY_COPY_FILTER = '1'` | Opt-in: skip writing whole 256-byte blocks of a title-to-PC copy whose contents match what was last copied there; `'check'` also reads every skipped block back and verifies it (diagnostic) |
@@ -577,6 +578,71 @@ frame generation (FSR / DLSS) works on the HDR10 swap chain.
 - **Recent RAM cuts:** Reduced process working set by ~10 GiB and private commit by
   ~7.5 GiB via tighter backing pools, write-watched big-block allocation, and optional
   read-only page eviction.
+
+---
+
+## GPU draw merge (`VICTORY_DRAW_MERGE`)
+
+Opt-in, off by default. The title records 1.3k–7.5k draws a frame through its console
+command lists; runs of consecutive `DrawInstanced` calls often share their whole draw
+state. With `VICTORY_DRAW_MERGE=1` such a run becomes one argument buffer and one
+`ExecuteIndirect` batch instead of one host `DrawInstanced` call per draw.
+
+**What has to match for two draws to merge.** The merge key is the title's own state
+digest (`State::title_digest`, the same eight hashes the thin split checker uses) plus
+the host list's binding stamps: host pipeline and graphics root signature, descriptor
+heaps, root arguments (title side), vertex and index buffer views with their memo stamps,
+render targets and depth, viewports and scissors, blend factor, stencil reference, depth
+bounds, shading rate, topology, and the list's epochs and copy stamps. Any difference
+starts a new batch.
+
+**Exact fallback.** The batch's `ExecuteIndirect` is recorded where its first draw was;
+every later member is appended only while the key is still the same and the plan's
+records stay in order. Every command that can record something between draws — state
+setters (which record immediately for render targets, viewports, scissors, blend, stencil
+and depth bounds), dispatches, indirect executions, barriers, copies, clears, resolves,
+waits and `Close` — ends the open batch (`list::with_state` and `list::merge_break`), so
+the old path is always what a draw gets when the plan cannot prove compatibility. It also
+falls back when scratch memory or the host command signature is unavailable, and for
+pipelines outside the class: indexed draws, UAV stores, mesh, compute, the rectangle
+geometry stage, the decoration bake, light probes, ambient stand-ins, UI composite and
+watched draws. Per-frame counters (`merged_draws`, `culled_draws`, `indirect_batches`, run
+`splits`, and the per-frame reasons draws stayed on the old path) are logged on the
+existing frame-rate line, the five-second stats line and a debug counter line.
+
+**Culling in this slice** is what the arguments and the scissor already say: a batch
+record whose vertex or instance count is zero, or whose scissor is empty, provably
+rasterizes nothing and is dropped (`culled_draws`). Frustum and HZB occlusion culling are
+not wired: they need per-draw bounds the title does not pass to these calls. The HLSL
+compute argument generator for that next step exists and is tested on WARP
+(`crate::merge::SOURCE`, compiled with the same FXC path as the other hand-written
+passes): it reads a compact record block, writes the indirect arguments and the GPU-side
+argument count, and compacts culled records in order. It is not named by the live path
+yet — a mapped upload block is legal as `ExecuteIndirect` arguments but not as a shader
+resource view on every host, so the live compute path first needs a shader-readable record
+arena (a per-list mapped shared buffer, as host copies use).
+
+**Limits.** A batch holds at most 64 records; longer runs become several batches. Each
+batch takes one small scratch block (about 1 KiB), so frames with very short compatible
+runs pay that block per run — the counters show how many runs a frame actually has, which
+is the number to watch before turning this on by default.
+
+**A/B recipe (in-game pixel comparison is owed).** This slice is verified by unit tests,
+a shader compile test and WARP execution of both the argument generator and the
+`ExecuteIndirect` path; it has **not** been measured in the game here, so no fps claim is
+made. The only trustworthy measurement needs a deterministic scene:
+
+1. Save at a dense, draw-matched spot (a crowded street with the same time of day and
+   weather), then move through one fixed, recorded input sequence (or hold still and let
+   only the scene animate). Run it twice per setting with `-Log`.
+2. Compare the five-second frame line: `prep` ms, `draws`, `gpu`, `present`, and the
+   `merge=` counters. Watch `merged`/`culled`/`batches`/`splits` per frame — a frame with
+   hundreds of one- and two-draw runs should be left on the old path.
+3. Compare frame pacing with `VICTORY_TIMER_LOG=1` (p50/p95/p99/max and the >25 ms/>50 ms
+   band counts) and, for the pixels, the same frame captured with `VICTORY_RECORD` (or
+   `F11`) in each run and diffed with `victory replay`.
+4. Only a deterministic scene is trustworthy: with a changing camera, weather or traffic
+   the draw mix changes between runs and the numbers say nothing.
 
 ---
 

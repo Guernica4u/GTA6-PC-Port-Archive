@@ -202,22 +202,59 @@ impl Drop for StateHold<'_> {
 }
 
 /// Runs `f` with the host list and draw state of a title list, if there
-/// is a host GPU.
+/// is a host GPU. Any merge batch the opt-in draw merge has open ends first
+/// ([`crate::merge`]): the command `f` records must not slip between a
+/// batch's `ExecuteIndirect` and a later draw of it.
 #[cfg(windows)]
 pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
+    with_state_inner(this, true, f);
+}
+
+/// [`with_state`] for a `DrawInstanced` of the title's: the draw decides
+/// itself whether it joins the open merge batch.
+#[cfg(windows)]
+pub(crate) fn with_state_draw(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
+    with_state_inner(this, false, f);
+}
+
+/// Ends the opt-in merge batch of `this`, if one is open and the merge is on.
+/// Cheap (one lock-free load) while the switch is off, its default; safe to
+/// call from every entry point that records a command.
+#[cfg(windows)]
+pub(crate) fn merge_break(this: This) {
+    if this.is_null() || !crate::merge::wanted() {
+        return;
+    }
+    with_state(this, |_, state| state.merge_break());
+}
+
+#[cfg(windows)]
+fn with_state_inner(
+    this: This,
+    merge_break: bool,
+    f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State),
+) {
     let Some(list) = host_list(this) else { return };
     let (held_this, held_ptr) = HELD_STATE.get();
     if held_this == this && !held_ptr.is_null() {
         // SAFETY: `StateHold` on this thread exclusively holds `List::state`
         // for `this` for the duration of this call (non-reentrant).
-        unsafe { f(list, &mut *held_ptr) };
+        let state = unsafe { &mut *held_ptr };
+        if merge_break {
+            state.merge_break();
+        }
+        f(list, state);
         return;
     }
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
     // SAFETY: the title passes one of our lists.
     let state = unsafe { &(*this.cast::<List>()).state };
-    f(list, &mut state.lock().unwrap_or_else(|e| e.into_inner()));
+    let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
+    if merge_break {
+        state.merge_break();
+    }
+    f(list, &mut state);
     #[cfg(feature = "diagnostics")]
     crate::copystat::recorded(started);
 }
@@ -465,6 +502,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
 /// part has no wait after its first work).
 #[cfg(windows)]
 fn cut(this: This, wait: ValueWait) {
+    merge_break(this);
     if this.is_null() {
         return;
     }
@@ -509,6 +547,11 @@ fn cut(this: This, wait: ValueWait) {
 /// is left with nothing.
 #[cfg(windows)]
 pub(crate) fn join_split(first: This, second: This) {
+    #[cfg(windows)]
+    {
+        merge_break(first);
+        merge_break(second);
+    }
     if first.is_null() || second.is_null() || first == second {
         return;
     }
@@ -535,6 +578,7 @@ pub(crate) fn join_split(first: This, second: This) {
 /// there (`VICTORY_THIN_SPLIT`). Whether its state then says that.
 #[cfg(windows)]
 pub(crate) fn begin_split(this: This, at: &crate::draw::checkpoint::TitleShadow, records: &mut Box<[u64]>) -> bool {
+    merge_break(this);
     let allocator: This = std::ptr::NonNull::<u64>::dangling().as_ptr().cast_const().cast();
     reset(this, allocator, std::ptr::null());
     let mut same = false;
@@ -616,6 +660,9 @@ pub(crate) type Parts = Vec<(Vec<ValueWait>, Vec<Detached>, Vec<usize>)>;
 /// the second naming is dropped (logged once).
 #[cfg(windows)]
 pub(crate) fn detach_parts(lists: &[This]) -> Parts {
+    for &list in lists {
+        merge_break(list);
+    }
     let mut parts: Parts = vec![(Vec::new(), Vec::new(), Vec::new())];
     // The lists taken: where its one host list is (entry, place), or none
     // for a list of several parts.
@@ -694,6 +741,9 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
 /// its next reset: what was taken, and which of them run in what order.
 #[cfg(windows)]
 pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
+    for &list in lists {
+        merge_break(list);
+    }
     let mut taken: Vec<(This, Detached)> = Vec::new();
     let mut order = Vec::new();
     for &this in lists {
@@ -889,6 +939,8 @@ extern "system" fn list_type(this: This) -> u32 {
     unsafe { (*this.cast::<List>()).kind }
 }
 extern "system" fn close(this: This) -> HRESULT {
+    #[cfg(windows)]
+    merge_break(this);
     let _called = crate::timeline::span("the title's Close");
     #[cfg(windows)]
     if crate::phone_screen::is_youtube_open() {
@@ -1025,6 +1077,8 @@ const UAV_BARRIER: Barrier = Barrier {
 /// Returns the console's barrier "actions" (none).
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
     #[cfg(windows)]
+    merge_break(this);
+    #[cfg(windows)]
     if let Some(list) = host_list(this)
         && !barriers.is_null()
     {
@@ -1134,6 +1188,8 @@ extern "system" fn copy_buffer_region(
     len: u64,
 ) {
     #[cfg(windows)]
+    merge_break(this);
+    #[cfg(windows)]
     if let Some(list) = host_list(this)
         && let Some(to) = buffer_range(dst, dst_offset, len)
         && let Some(from) = buffer_range(src, src_offset, len)
@@ -1165,6 +1221,8 @@ fn unlike(dst: This, src: This) -> bool {
 pub(crate) static SELF_COPIES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 extern "system" fn copy_resource(this: This, dst: This, src: This) {
+    #[cfg(windows)]
+    merge_break(this);
     #[cfg(windows)]
     {
         let Some(list) = host_list(this) else {
@@ -1263,6 +1321,8 @@ extern "system" fn copy_texture_region(
     src: *const CopyLocation,
     source_box: *const [u32; 6],
 ) {
+    #[cfg(windows)]
+    merge_break(this);
     #[cfg(windows)]
     {
         use windows::Win32::Graphics::Direct3D12::{D3D12_BOX, D3D12_TEXTURE_COPY_LOCATION};
@@ -1574,6 +1634,8 @@ extern "system" fn copy_texture_region_x(
     source_box: *const [u32; 6],
     _flags: u32,
 ) {
+    #[cfg(windows)]
+    merge_break(this);
     copy_texture_region(this, dst, x, y, z, src, source_box);
 }
 
@@ -1585,6 +1647,8 @@ extern "system" fn resolve(
     src_sub: u32,
     format: u32,
 ) {
+    #[cfg(windows)]
+    merge_break(this);
     #[cfg(windows)]
     if let Some(list) = host_list(this)
         && let (Some(to), Some(from)) = (
@@ -1666,6 +1730,8 @@ extern "system" fn clear_rtv(
     rects: *const Rect,
 ) {
     #[cfg(windows)]
+    merge_break(this);
+    #[cfg(windows)]
     {
         let (Some(list), Some(record)) = (host_list(this), crate::descriptor::rtv_record(handle))
         else {
@@ -1716,6 +1782,8 @@ extern "system" fn clear_dsv(
     rects: *const Rect,
 ) {
     #[cfg(windows)]
+    merge_break(this);
+    #[cfg(windows)]
     {
         use windows::Win32::Graphics::Direct3D12::D3D12_CLEAR_FLAGS;
         let (Some(list), Some(record)) = (host_list(this), crate::descriptor::dsv_record(handle))
@@ -1758,6 +1826,8 @@ extern "system" fn clear_dsv(
 /// are title memory, copied at submission like buffer copies (if mapped), or
 /// read back from the host texture if `src` is a live GPU-rendered target.
 extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags: u32) {
+    #[cfg(windows)]
+    merge_break(this);
     #[cfg(windows)]
     if let Some(list) = host_list(this)
         && dst != 0
@@ -1835,6 +1905,8 @@ extern "system" fn resolve_queries(
     buffer: This,
     offset: u64,
 ) {
+    #[cfg(windows)]
+    merge_break(this);
     const OCCLUSION: u32 = 0;
     const BINARY: u32 = 1;
     const TIMESTAMP: u32 = 2;
@@ -2302,7 +2374,7 @@ mod state {
         first_instance: u32,
     ) {
         super::count_draw();
-        with_state(this, |list, s| {
+        super::with_state_draw(this, |list, s| {
             s.draw(list, vertices, instances, first, first_instance)
         });
     }
@@ -2707,6 +2779,8 @@ extern "system" fn wait_value(
     mask: u32,
     _flags: u32,
 ) {
+    #[cfg(windows)]
+    merge_break(this);
     static MASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let masked = *MASKED
         .get_or_init(|| std::env::var("VICTORY_WAIT_MASK").map_or(true, |v| v.trim() != "0"));
@@ -2727,6 +2801,8 @@ extern "system" fn wait_value(
 }
 /// `(address, comparison, reference, flags)`: no mask on 64-bit waits.
 extern "system" fn wait_value64(this: This, address: u64, comparison: u32, reference: u64) {
+    #[cfg(windows)]
+    merge_break(this);
     wait_for(this, address, comparison, reference, true, u32::MAX);
 }
 
@@ -2738,6 +2814,8 @@ extern "system" fn wait_value64(this: This, address: u64, comparison: u32, refer
 /// passes), or with `VICTORY_PRECISE_BARRIERS=1` the barriers the groups
 /// ask for ([`precise`]).
 extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
+    #[cfg(windows)]
+    merge_break(this);
     // Diagnostics: counted, and left out under `VICTORY_BARRIER_TEST=groups`.
     #[cfg(all(windows, feature = "diagnostics"))]
     if count > 0 {
@@ -3077,6 +3155,8 @@ fn precise(list: &crate::host::HostList, count: u32, items: Option<&[groups::Ite
 /// the value, 2 the system timestamp, in both widths (the 32-bit form keeps
 /// the low half).
 extern "system" fn write32(this: This, address: u64, value: u32, _flush: u32, flags: u32) {
+    #[cfg(windows)]
+    merge_break(this);
     let what = if timestamps32() {
         bop_written(u64::from(value), flags)
     } else {
@@ -3088,6 +3168,8 @@ extern "system" fn write32(this: This, address: u64, value: u32, _flush: u32, fl
     }
 }
 extern "system" fn write64(this: This, address: u64, value: u64, _flush: u32, flags: u32) {
+    #[cfg(windows)]
+    merge_break(this);
     let what = bop_written(value, flags);
     defer_write(this, address, what, 8);
     if let Written::Value(value) = what {

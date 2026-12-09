@@ -618,6 +618,9 @@ pub(crate) struct State {
     /// Direct-mapped cache of CBV title slots already verified in-place at the
     /// current `shadow::copies_changed()` stamp.
     cbv_verified: CbvVerifiedCache,
+    /// The opt-in draw merge (`VICTORY_DRAW_MERGE`, [`crate::merge`]): the
+    /// plan and the open `ExecuteIndirect` batch, if any.
+    merge: crate::merge::Merger,
 }
 
 /// Per-list 64-entry direct-mapped cache of `(slot_index, record_key)` CBVs
@@ -7529,6 +7532,14 @@ impl State {
                 // A pipeline with the rectangle geometry stage draws the title's
                 // vertices as they are; any other gets its rectangles expanded.
                 let rects = self.topology == RECTANGLES && !p.rects;
+                // Expanded rectangles are drawn from host vertex buffers made
+                // for them: outside the merge class, and an open batch ends at
+                // the commands that make and bind them.
+                if rects && self.merge.mode().on() {
+                    self.merge.break_();
+                    self.merge.note_reject(crate::merge::Why::Topology);
+                    self.merge.publish();
+                }
                 if !rects || self.rectangles(list, p, vertices, first) {
                     // Rectangles were expanded into their own vertex buffers.
                     let (count, from) = if rects {
@@ -7549,11 +7560,14 @@ impl State {
                         self.record_framegen_camera();
                     }
                     // SAFETY: an open list with everything set.
-                    unsafe {
-                        list.list
-                            .list_for_graphics(p.any_stores)
-                            .DrawInstanced(count, instances, from, first_instance)
-                    };
+                    match self.merged_draw(list, p, count, instances, from, first_instance) {
+                        crate::merge::Drawn::Merged => {}
+                        crate::merge::Drawn::Direct => unsafe {
+                            list.list
+                                .list_for_graphics(p.any_stores)
+                                .DrawInstanced(count, instances, from, first_instance)
+                        },
+                    }
                     self.drew(list, Some(p));
                     DRAWN.fetch_add(1, Ordering::Relaxed);
                     #[cfg(feature = "diagnostics")]
@@ -7702,6 +7716,138 @@ impl State {
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
+    }
+
+    /// Ends the opt-in merge batch here (`VICTORY_DRAW_MERGE`): the next
+    /// compatible draw starts another. Called by the command paths that record
+    /// something between draws (state setters, dispatches, barriers, copies,
+    /// clears, waits, a close), so nothing can slip between a batch's
+    /// execution and a draw appended after it.
+    pub(crate) fn merge_break(&mut self) {
+        self.merge.break_();
+    }
+
+    /// Whether a draw of `p` belongs to the merge class (non-indexed
+    /// `DrawInstanced` with a pipeline that does no more than one draw step).
+    fn mergeable(&self, p: &HostPipeline) -> bool {
+        #[cfg(feature = "diagnostics")]
+        let watched = p.any_watched;
+        #[cfg(not(feature = "diagnostics"))]
+        let watched = false;
+        !p.compute
+            && !p.mesh
+            && !p.rects
+            && !p.any_stores
+            && !p.is_bake
+            && !p.has_probe
+            && !p.is_ui_composite
+            && !watched
+            && p.mesh_split == 1
+            && !crate::pipeline::is_builder(self.pipeline as This)
+            && p.stages
+                .iter()
+                .all(|s| s.shader.ambient.is_none() && s.shader.probe.is_none())
+    }
+
+    /// The title's bound scissors are all empty: every fragment is cut.
+    fn scissors_empty(&self) -> bool {
+        !self.scissors.is_empty()
+            && self
+                .scissors
+                .iter()
+                .all(|r| r.right <= r.left || r.bottom <= r.top)
+    }
+
+    /// The state a merge batch needs constant across its draws: the title's
+    /// own digest plus the host list's binding stamps ([`crate::merge::Key`]).
+    fn merge_key(&self, list: &HostList) -> crate::merge::Key {
+        let flags = u32::from(self.host_viewports_set)
+            | u32::from(self.host_scissors_set) << 1
+            | u32::from(self.host_blend_set) << 2
+            | u32::from(self.host_stencil_set) << 3
+            | u32::from(self.host_depth_bounds_set) << 4
+            | u32::from(self.host_shading_rate_set) << 5
+            | u32::from(self.host_shading_rate_image_set) << 6
+            | u32::from(self.targets_set) << 7;
+        crate::merge::Key {
+            title: self.title_digest(),
+            host: crate::merge::HostKey {
+                list: list.use_id(),
+                pso: self.host_pipeline as u64,
+                root_signature: self.host_roots[0] as u64,
+                heaps: [self.host_heaps[0] as u64, self.host_heaps[1] as u64],
+                heaps_set: self.host_heaps_set,
+                topology: self.host_topology.unwrap_or(u32::MAX),
+                vertex: self
+                    .host_vertex
+                    .as_ref()
+                    .map(|(slots, _, s)| [u64::from(*slots), s.epoch, s.copies, s.moment]),
+                index: self.host_index.as_ref().map(|(_, s)| [s.epoch, s.copies, s.moment]),
+                targets_ready: self.targets_ready.map(|(epoch, depth)| [epoch, u64::from(depth)]),
+                epoch: list.epoch(),
+                buffer_epoch: list.buffer_epoch(),
+                copies: crate::shadow::copies_changed(),
+                moment: crate::host::moment(),
+                part: u64::from(self.part),
+                fresh_tables: self.fresh_tables.len() as u64,
+                dynamic: self.dynamic.len() as u64,
+                entries: [self.entries_ready.copies, self.entries_ready.moment, self.entries_ready.map.len() as u64],
+                root_views: self.root_views.len() as u64,
+                tables: self.table_counts,
+                flags,
+            },
+        }
+    }
+
+    /// What to record for this draw when `VICTORY_DRAW_MERGE` is on: a record
+    /// of the open batch, a new batch, or the old `DrawInstanced` path.
+    fn merged_draw(
+        &mut self,
+        list: &HostList,
+        p: &HostPipeline,
+        vertex_count: u32,
+        instance_count: u32,
+        start_vertex: u32,
+        start_instance: u32,
+    ) -> crate::merge::Drawn {
+        use crate::merge::{DrawArgs, Drawn, Step, Why};
+        if !self.merge.mode().on() {
+            return Drawn::Direct;
+        }
+        if !self.mergeable(p) {
+            self.merge.break_();
+            self.merge.note_reject(Why::Pipeline);
+            self.merge.publish();
+            return Drawn::Direct;
+        }
+        let args = DrawArgs::new(vertex_count, instance_count, start_vertex, start_instance);
+        let cull = args.idle() || self.scissors_empty();
+        let key = self.merge_key(list);
+        let drawn = match self.merge.step(&key, list.use_id(), cull) {
+            Step::Off => Drawn::Direct,
+            Step::Cull => Drawn::Merged,
+            Step::Append { at } => {
+                if at == 0 || !self.merge.append(args) {
+                    // No batch is open where the plan said one is: the old
+                    // path, never a wrong draw.
+                    self.merge.break_();
+                    Drawn::Direct
+                } else {
+                    Drawn::Merged
+                }
+            }
+            Step::Open => {
+                if self.merge.open_cpu(list, args, p.any_stores) {
+                    self.merge.opened(key, list.use_id());
+                    Drawn::Merged
+                } else {
+                    self.merge.break_();
+                    Drawn::Direct
+                }
+            }
+        };
+        self.merge.publish();
+        drawn
     }
 }
 
@@ -8180,7 +8326,7 @@ mod thread_tests {
 /// `stride` bytes apart (no root arguments, so no root signature), made
 /// once and cached per thread to avoid cross-thread mutex and COM refcount
 /// contention on every indirect execution.
-fn host_signature(kind: u32, stride: u32) -> Option<&'static ID3D12CommandSignature> {
+pub(crate) fn host_signature(kind: u32, stride: u32) -> Option<&'static ID3D12CommandSignature> {
     struct SyncSig(&'static ID3D12CommandSignature);
     // SAFETY: D3D12 command signatures are immutable, free-threaded COM objects
     // that live for the duration of the process once created.

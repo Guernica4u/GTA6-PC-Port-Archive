@@ -320,6 +320,18 @@ impl Meter {
             let dropped = drop_counts.total() as f64 / frames;
             let indirect_counts = crate::list::take_indirect_reasons();
             let indirect = indirect_counts.total() as f64 / frames;
+            let merge = crate::merge::take();
+            if merge.on || !merge.counts.is_empty() {
+                tracing::debug!(
+                    merged_draws = merge.counts.merged,
+                    culled_draws = merge.counts.culled,
+                    indirect_batches = merge.counts.batches,
+                    run_splits = merge.counts.splits,
+                    not_mergeable = merge.counts.not_mergeable,
+                    no_memory = merge.counts.no_memory,
+                    "draw merge counters since the last frame line (VICTORY_DRAW_MERGE)"
+                );
+            }
             if five {
                 let making = crate::pipeline::making();
                 let mut pipe_note = String::new();
@@ -353,9 +365,16 @@ impl Meter {
                         );
                     }
                 }
+                if let Some(note) = merge.note(frames) {
+                    use std::fmt::Write;
+                    let _ = write!(pipe_note, " | {note}");
+                }
                 tracing::info!(
                     "{fps:.1} fps | {ms:.1}ms (prep {cpu:.1}ms, gpu {gpu:.1}ms, present {present_ms:.1}ms, idle {idle_ms:.1}ms, thin {thin_ms:.1}ms, readback {back_ms:.1}ms) | focused={focused} | draws={draws:.0}{pipe_note}"
                 );
+                if let Some(line) = merge.rejects(frames) {
+                    tracing::info!(target: victory_core::logging::STATS_TARGET, "{line}");
+                }
             }
             super::gpu_timings::line(frames);
             if !stats {

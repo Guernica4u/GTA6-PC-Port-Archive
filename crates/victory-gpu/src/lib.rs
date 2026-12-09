@@ -73,6 +73,10 @@ mod host;
 pub mod hwrt;
 #[cfg(windows)]
 mod indirect;
+/// Opt-in merging of consecutive compatible draws into indirect batches
+/// (`VICTORY_DRAW_MERGE`).
+#[cfg(windows)]
+mod merge;
 #[cfg(windows)]
 mod inplace;
 #[cfg(windows)]
