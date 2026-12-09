@@ -228,7 +228,7 @@ impl Ripe {
     }
 
     fn is<B>(self, block: &Block<B>) -> bool {
-        self.ahead == 0 || block.made <= self.finished
+        block.made <= self.finished
     }
 }
 
@@ -565,7 +565,7 @@ impl<B: Clone> Pool<B> {
                 .into_iter()
                 .find_map(|(_, i)| Some((i, self.blocks[i].as_mut()?.free.take(len, align)?)));
         }
-        if grow && found.is_none() && ripe.ahead > 0 {
+        if grow && found.is_none() {
             let mut unripe: Vec<(u64, usize)> = self
                 .blocks
                 .iter()
@@ -1367,8 +1367,8 @@ fn wake_ahead(tex: bool, stg: bool) {
                                 {
                                     break;
                                 }
-                                let made_at = crate::host::submissions().0;
                                 let heap = make_texture_heap(&host.device);
+                                let made_at = crate::host::submissions().0;
                                 let mut pool = lock(&TEXTURES);
                                 if let Some(heap) = heap {
                                     pool.add(heap, made_at);
@@ -1397,8 +1397,8 @@ fn wake_ahead(tex: bool, stg: bool) {
                             if !need {
                                 break;
                             }
-                            let made_at = crate::host::submissions().0;
                             let heap = make_texture_heap(&host.device);
+                            let made_at = crate::host::submissions().0;
                             let mut pool = lock(&TEXTURES);
                             if let Some(heap) = heap {
                                 pool.add(heap, made_at);
@@ -1754,6 +1754,25 @@ pub(crate) fn begun_before(texture: &ID3D12Resource) -> Option<u64> {
     unseen.get(&raw).copied().filter(|&begun| begun > finished)
 }
 
+#[cfg(test)]
+pub(crate) fn note_unseen_for_test(texture: &ID3D12Resource, begun: u64) {
+    let raw = texture.as_raw() as usize;
+    NEWEST_BEGUN.fetch_max(begun, Ordering::Relaxed);
+    UNSEEN
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(raw, begun);
+}
+
+#[cfg(test)]
+pub(crate) fn clear_unseen_for_test(texture: &ID3D12Resource) {
+    let raw = texture.as_raw() as usize;
+    UNSEEN
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&raw);
+}
+
 const KEY: GUID = GUID::from_u128(0x6f0e2f0c_5a59_4b1e_9a3f_7f4d2c9be713);
 
 fn with_reclaim<T>(texture: &ID3D12Resource, read: impl FnOnce(&Reclaim) -> T) -> Option<T> {
@@ -1910,8 +1929,8 @@ pub(crate) unsafe fn texture_with_growth(
     if taken.is_none() && should_grow {
         // Allocate outside `TEXTURES` mutex so concurrent threads never block
         // behind `CreateHeap(64 MiB)` / `RADEON_FLAG_VM_UPDATE_WAIT`.
-        let made_at = crate::host::submissions().0;
         let made = make_texture_heap(device);
+        let made_at = crate::host::submissions().0;
         let mut pool = lock(&TEXTURES);
         if let Some(heap) = made {
             pool.add(heap, made_at);
@@ -1942,6 +1961,7 @@ pub(crate) unsafe fn texture_with_growth(
         (Ok(()), Some(made)) => {
             HELD.fetch_add(piece.len, Ordering::Relaxed);
             give_back_with(&made, piece);
+            crate::host::image_fence::placed_from(&made, &heap);
             made_now(&made);
             #[cfg(feature = "diagnostics")]
             {
@@ -2749,5 +2769,44 @@ void main() {
         assert_eq!(s2.block, 1, "subsequent small pieces pack into small block");
         let (b0_d, _, _) = pool.take(1 << 20, 64 << 10, REST, &mut make).unwrap();
         assert_eq!(b0_d.block, 0, "large pieces keep packing into fullest large block");
+    }
+
+    #[test]
+    fn ripe_prefers_finished_blocks_even_when_ahead_is_zero() {
+        let mut pool: Pool<u32> = Pool::new_fullest(4);
+        // Block 0: unripe (made at submission 10), empty.
+        let unripe_idx = pool.add(100, 10);
+        // Block 1: ripe (made at submission 2), empty.
+        let ripe_idx = pool.add(200, 2);
+        let ripe_zero_ahead = Ripe {
+            started: 10,
+            finished: 5,
+            ahead: 0,
+        };
+        assert!(!ripe_zero_ahead.is(pool.blocks[unripe_idx].as_ref().unwrap()));
+        assert!(ripe_zero_ahead.is(pool.blocks[ripe_idx].as_ref().unwrap()));
+
+        let mut dropped = Vec::new();
+        // With `ahead == 0`, primary allocation must still pick the ripe block,
+        // never mixing in unripe blocks ahead of ripe ones.
+        let (p1, _, _) = pool
+            .try_take_existing(32 << 20, 64 << 10, 0, ripe_zero_ahead, true, &mut dropped)
+            .expect("should take from ripe block");
+        assert_eq!(p1.block, ripe_idx);
+        let (p2, _, _) = pool
+            .try_take_existing(32 << 20, 64 << 10, 0, ripe_zero_ahead, true, &mut dropped)
+            .expect("should finish filling ripe block");
+        assert_eq!(p2.block, ripe_idx);
+
+        // Once ripe blocks are full: `grow == false` refuses the unripe block,
+        // while `grow == true` falls back to it cleanly.
+        assert!(
+            pool.try_take_existing(1 << 20, 64 << 10, 0, ripe_zero_ahead, false, &mut dropped)
+                .is_none()
+        );
+        let (p3, _, _) = pool
+            .try_take_existing(1 << 20, 64 << 10, 0, ripe_zero_ahead, true, &mut dropped)
+            .expect("grow == true falls back to unripe block when no ripe block fits");
+        assert_eq!(p3.block, unripe_idx);
     }
 }

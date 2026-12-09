@@ -283,7 +283,7 @@ pub(crate) struct HostHeap {
     /// of a slot takes it out ([`HostHeap::keep`]). (After VIctory-NVIDIA
     /// PR #3706.)
     has_tlas_slots: std::sync::atomic::AtomicBool,
-    tlas_slots: Mutex<std::collections::HashMap<u32, u64>>,
+    tlas_slots: Mutex<std::collections::HashMap<u32, (u64, Option<crate::hwrt::TlasKeep>)>>,
 }
 
 /// The spans of every view heap made ([`HostHeap::placed`]), for the
@@ -343,13 +343,26 @@ pub(crate) fn levels_changed(start: u64) {
 /// them) have run.
 pub(crate) fn levels_changed_after(start: u64) {
     let after = crate::host::submissions().0;
-    RESHOWN_AFTER
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push((after, start));
+    levels_changed_at(start, after);
+}
+
+/// The slots that show `start` are looked at again once submission `after` has
+/// finished (or immediately if `after <= finished`).
+pub(crate) fn levels_changed_at(start: u64, after: u64) {
+    if after > crate::host::submissions().1 {
+        RESHOWN_AFTER
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((after, start));
+    } else {
+        levels_changed(start);
+    }
 }
 
 static RESHOWN_AFTER: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+/// Per-slot rebuilds deferred because `begun_before(&view)` was still in flight:
+/// `(after_submission, heap_ptr, slot_index, record_key)`.
+static REFRESH_AFTER: Mutex<Vec<(u64, usize, u32, u64)>> = Mutex::new(Vec::new());
 
 /// Starts of placed textures whose host copy was let go to move it out of a
 /// texture block being emptied (`crate::resource` `move_out`): their slots are
@@ -396,8 +409,12 @@ fn begun_before(view: &View) -> Option<u64> {
     let View::Shader(resource, _) = placed.as_deref().unwrap_or(view) else {
         return None;
     };
-    let texture = crate::resource::host_resource(*resource as crate::object::This)?;
-    crate::pool::begun_before(texture)
+    let resource = *resource as crate::object::This;
+    let view_resource = crate::resource::direct_alias_of(resource).unwrap_or(resource);
+    // Hold the `Arc<HostTexture>` directly across `pool::begun_before` instead of
+    // borrowing an unbound reference from `resource::host_resource`.
+    let copy = crate::resource::host_copy(view_resource)?;
+    crate::pool::begun_before(&copy.texture)
 }
 
 /// Slots shown late, the frames they waited, the longest;
@@ -468,6 +485,7 @@ fn make_neutral(slices: u32) -> Option<ID3D12Resource> {
             )
             .ok()?;
         let made = made?;
+        let _ = crate::host::resident(&made);
         let queue: ID3D12CommandQueue = device
             .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
                 Type: D3D12_COMMAND_LIST_TYPE_COPY,
@@ -515,6 +533,7 @@ fn make_neutral(slices: u32) -> Option<ID3D12Resource> {
         fence
             .SetEventOnCompletion(1, windows::Win32::Foundation::HANDLE::default())
             .ok()?;
+        crate::host::image_fence::before(&made);
         Some(made)
     }
 }
@@ -648,6 +667,7 @@ fn make_far_occlusion() -> Option<ID3D12Resource> {
             )
             .ok()?;
         let made = made?;
+        let _ = crate::host::resident(&made);
         let queue: ID3D12CommandQueue = device
             .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
                 Type: D3D12_COMMAND_LIST_TYPE_COPY,
@@ -691,6 +711,7 @@ fn make_far_occlusion() -> Option<ID3D12Resource> {
         fence
             .SetEventOnCompletion(1, windows::Win32::Foundation::HANDLE::default())
             .ok()?;
+        crate::host::image_fence::before(&made);
         Some(made)
     }
 }
@@ -3711,10 +3732,36 @@ impl HostHeap {
         if self.sampler {
             return 0;
         }
+        let finished = crate::host::submissions().1;
+        let mut remade = 0;
+        {
+            let own = std::ptr::from_ref(self) as usize;
+            let ready_slots: Vec<(u32, u64)> = {
+                let mut pending = REFRESH_AFTER.lock().unwrap_or_else(|e| e.into_inner());
+                if pending.is_empty() {
+                    Vec::new()
+                } else {
+                    let mut ready = Vec::new();
+                    pending.retain(|&(at, heap, slot, key)| {
+                        if heap == own && at <= finished {
+                            ready.push((slot, key));
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                    ready
+                }
+            };
+            for (slot, key) in ready_slots {
+                if self.refresh_slot_remade(slot, key) {
+                    remade += 1;
+                }
+            }
+        }
         {
             let mut after = RESHOWN_AFTER.lock().unwrap_or_else(|e| e.into_inner());
             if !after.is_empty() {
-                let finished = crate::host::submissions().1;
                 let mut now = RESHOWN.lock().unwrap_or_else(|e| e.into_inner());
                 after.retain(|&(at, start)| {
                     if at <= finished {
@@ -3726,17 +3773,17 @@ impl HostHeap {
         }
         let starts = std::mem::take(&mut *RESHOWN.lock().unwrap_or_else(|e| e.into_inner()));
         if starts.is_empty() {
-            return 0;
+            return remade;
         }
-        let slots: Vec<u32> = {
+        let slots: Vec<(u32, u64)> = {
             let placed = self.placed.lock().unwrap_or_else(|e| e.into_inner());
             starts
                 .iter()
-                .flat_map(|&start| placed.slots_at(start))
+                .flat_map(|&start| placed.slots_at(start).into_iter().map(move |s| (s, start)))
                 .collect()
         };
-        let mut remade = 0;
-        for slot in slots {
+        let mut redefer: Vec<(u64, u64)> = Vec::new();
+        for (slot, start) in slots {
             let _made = self.made.lock(slot);
             let Some(key) = self.made.get(slot).filter(|&key| key != 0) else {
                 continue;
@@ -3747,11 +3794,34 @@ impl HostHeap {
             if !self.sampler && sampler_in_views(&view, "a slot made again") {
                 continue;
             }
-            if let Some(kept) = make_descriptor(&view, self.at(slot), None, true, true) {
+            if let Some(after) = begun_before(&view) {
+                redefer.push((after, start));
+                continue;
+            }
+            let mut unseen = None;
+            if let Some(kept) = make_descriptor(
+                &view,
+                self.at(slot),
+                None,
+                true,
+                true,
+                None,
+                Some(&mut unseen),
+            ) {
                 self.put(slot);
                 self.keep(slot, kept);
                 remade += 1;
+            } else if let Some(after) = unseen {
+                redefer.push((after, start));
             }
+        }
+        if !redefer.is_empty() {
+            redefer.sort_unstable();
+            redefer.dedup();
+            RESHOWN_AFTER
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .extend(redefer);
         }
         remade
     }
@@ -3801,26 +3871,60 @@ impl HostHeap {
         if self.sampler || key == 0 {
             return;
         }
-        let _made = self.made.lock(index);
-        if self.made.get(index) != Some(key) {
+        if !remake {
+            let _made = self.made.lock(index);
+            if self.made.get(index) == Some(key) {
+                self.unmake(index);
+            }
             return;
         }
-        if !remake {
-            self.unmake(index);
-            return;
+        let _ = self.refresh_slot_remade(index, key);
+    }
+
+    fn refresh_slot_remade(&self, index: u32, key: u64) -> bool {
+        let _made = self.made.lock(index);
+        if self.made.get(index) != Some(key) {
+            return false;
         }
         let Some(view) = view_at(key as u32, (key >> 32) as u32) else {
             self.unmake(index);
-            return;
+            return false;
         };
-        if let Some(kept) =
-            make_descriptor(&view, self.at(index), self.twin(index), true, false)
+        if is_texture_view(&view)
+            && let Some(after) = begun_before(&view)
         {
+            REFRESH_AFTER
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push((after, std::ptr::from_ref(self) as usize, index, key));
+            return false;
+        }
+        let mut tlas_hold = None;
+        let mut unseen = None;
+        if let Some(kept) = make_descriptor(
+            &view,
+            self.at(index),
+            self.twin(index),
+            true,
+            false,
+            Some(&mut tlas_hold),
+            Some(&mut unseen),
+        ) {
+            let structure = tlas_view_va(&view);
             self.put(index);
             self.twin_made(index, twinned(&view));
             self.keep(index, kept);
+            self.note_tlas_slot(index, structure, tlas_hold);
+            true
+        } else if let Some(after) = unseen {
+            REFRESH_AFTER
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push((after, std::ptr::from_ref(self) as usize, index, key));
+            false
         } else {
             self.unmake(index);
+            false
         }
     }
 
@@ -3834,6 +3938,7 @@ impl HostHeap {
             let placed = self.placed.lock().unwrap_or_else(|e| e.into_inner());
             placed.slots_at(start)
         };
+        let mut defer_after = 0u64;
         for slot in slots {
             let _made = self.made.lock(slot);
             let Some(key) = self.made.get(slot).filter(|&key| key != 0) else {
@@ -3847,15 +3952,33 @@ impl HostHeap {
                 self.unmake(slot);
                 continue;
             };
-            if let Some(kept) =
-                make_descriptor(&view, self.at(slot), self.twin(slot), true, false)
+            if is_texture_view(&view)
+                && let Some(after) = begun_before(&view)
             {
+                defer_after = defer_after.max(after);
+                continue;
+            }
+            let mut unseen = None;
+            if let Some(kept) = make_descriptor(
+                &view,
+                self.at(slot),
+                self.twin(slot),
+                true,
+                false,
+                None,
+                Some(&mut unseen),
+            ) {
                 self.put(slot);
                 self.twin_made(slot, twinned(&view));
                 self.keep(slot, kept);
+            } else if let Some(after) = unseen {
+                defer_after = defer_after.max(after);
             } else {
                 self.unmake(slot);
             }
+        }
+        if defer_after != 0 {
+            levels_changed_at(start, defer_after);
         }
     }
 
@@ -4066,7 +4189,31 @@ impl HostHeap {
             if !self.sampler && sampler_in_views(&view, "a slot flipped") {
                 continue;
             }
-            if let Some(kept) = make_descriptor(&view, self.at(f.index), None, true, true) {
+            if is_texture_view(&view)
+                && let Some(new_after) = begun_before(&view)
+            {
+                if f.late.is_some() {
+                    NEW_PENDING
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert((f.heap, f.index, f.key));
+                }
+                FLIPS
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(Flip { after: new_after, ..f });
+                continue;
+            }
+            let mut unseen = None;
+            if let Some(kept) = make_descriptor(
+                &view,
+                self.at(f.index),
+                None,
+                true,
+                true,
+                None,
+                Some(&mut unseen),
+            ) {
                 #[cfg(feature = "diagnostics")]
                 note_before(
                     f.index,
@@ -4111,6 +4258,20 @@ impl HostHeap {
                 } else {
                     flipped += 1;
                 }
+            } else if let Some(new_after) = unseen {
+                if f.late.is_some() {
+                    NEW_PENDING
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert((f.heap, f.index, f.key));
+                }
+                FLIPS
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(Flip {
+                        after: new_after,
+                        ..f
+                    });
             } else if needs_upload_retry(&view) {
                 // Host copy was replaced/evicted before this flip ran and its
                 // replacement has not finished uploading yet: keep the current
@@ -4480,47 +4641,81 @@ impl HostHeap {
     }
 
     /// Notes (or forgets) a slot holding a host structure's view, for
-    /// [`HostHeap::refresh_tlas`]. Only with hardware ray tracing on the
-    /// card: otherwise nothing is kept and nothing is locked.
-    fn note_tlas_slot(&self, index: u32, console_va: Option<u64>) {
+    /// [`HostHeap::refresh_tlas`], retiring any replaced `TlasKeep` (`Arc<HostAs>`
+    /// + `BlasRefs`) through `crate::host::retire` so BLAS buffers referenced by
+    /// the prior TLAS stay alive while in-flight shaders traverse it.
+    fn note_tlas_slot(
+        &self,
+        index: u32,
+        console_va: Option<u64>,
+        hold: Option<crate::hwrt::TlasKeep>,
+    ) {
         use std::sync::atomic::Ordering::{Acquire, Release};
-        if let Some(va) = console_va.filter(|_| crate::hwrt::active()) {
+        let old = if let Some(va) = console_va.filter(|_| crate::hwrt::active()) {
             let mut slots = self.tlas_slots.lock().unwrap_or_else(|e| e.into_inner());
-            slots.insert(index, va);
+            let prev = slots.insert(index, (va, hold.clone())).and_then(|(_, h)| h);
             self.has_tlas_slots.store(true, Release);
+            prev.filter(|p| hold.as_ref().is_none_or(|n| !p.ptr_eq(n)))
         } else if self.has_tlas_slots.load(Acquire) {
             let mut slots = self.tlas_slots.lock().unwrap_or_else(|e| e.into_inner());
-            slots.remove(&index);
+            let prev = slots.remove(&index).and_then(|(_, h)| h);
             if slots.is_empty() {
                 self.has_tlas_slots.store(false, Release);
             }
+            prev
+        } else {
+            None
+        };
+        if let Some(old) = old {
+            crate::host::retire(old);
         }
     }
 
     /// Makes every slot whose view names the console structure at
     /// `console_va` a view of its host structure at `host_va` (just made, or
-    /// made again in a larger buffer), holding `kept`.
-    pub(crate) fn refresh_tlas(&self, console_va: u64, host_va: u64, kept: &ID3D12Resource) {
+    /// made again in a larger buffer), holding `kept` and `hold`.
+    pub(crate) fn refresh_tlas(
+        &self,
+        console_va: u64,
+        host_va: u64,
+        kept: &ID3D12Resource,
+        hold: &crate::hwrt::TlasKeep,
+    ) {
         if self.sampler || !self.has_tlas_slots.load(std::sync::atomic::Ordering::Acquire) {
             return;
         }
         let matching: Vec<u32> = {
             let slots = self.tlas_slots.lock().unwrap_or_else(|e| e.into_inner());
-            slots.iter().filter_map(|(&idx, &va)| (va == console_va).then_some(idx)).collect()
+            slots
+                .iter()
+                .filter_map(|(&idx, &(va, _))| (va == console_va).then_some(idx))
+                .collect()
         };
+        if matching.is_empty() {
+            return;
+        }
         let Some(host) = host() else { return };
+        crate::host::image_fence::before(kept);
         let desc = tlas_srv(host_va);
         for index in matching {
             let _held = self.made.lock(index);
-            let still = self.tlas_slots.lock().unwrap_or_else(|e| e.into_inner()).get(&index) == Some(&console_va);
+            let still = self
+                .tlas_slots
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&index)
+                .is_some_and(|&(va, _)| va == console_va);
             if !still {
                 continue;
             }
             // SAFETY: a slot of this heap and a live host structure.
-            unsafe { host.device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&desc), self.at(index)) };
+            unsafe {
+                host.device
+                    .CreateShaderResourceView(None::<&ID3D12Resource>, Some(&desc), self.at(index))
+            };
             self.put(index);
             self.keep(index, Some(kept.clone()));
-            self.note_tlas_slot(index, Some(console_va));
+            self.note_tlas_slot(index, Some(console_va), Some(hold.clone()));
         }
     }
 
@@ -4564,7 +4759,7 @@ impl HostHeap {
     fn keep(&self, index: u32, resource: Option<ID3D12Resource>) {
         // (Whatever it views now, no structure the host may make again; the
         // path that makes a structure's view notes it after this.)
-        self.note_tlas_slot(index, None);
+        self.note_tlas_slot(index, None, None);
         if index < self.count {
             crate::host::image_fence::published(resource.as_ref());
         }
@@ -4612,6 +4807,40 @@ impl HostHeap {
             .map_or(0, |key| key.load(std::sync::atomic::Ordering::Acquire))
     }
 
+    /// Atomically reads the canonical 32-byte `T#` descriptor and clones its
+    /// backing `ID3D12Resource` (plus any `TlasKeep` holding `Arc<HostAs>` +
+    /// `BlasRefs`) under `self.made.lock(index)` so a concurrent `rest` /
+    /// `unmake` / `mirror` cannot retire the resource between reading the
+    /// descriptor words and retaining it on a command list.
+    pub(crate) fn read_tsharp_and_kept(
+        &self,
+        index: u32,
+        null_desc: [u32; 8],
+    ) -> ([u32; 8], Option<ID3D12Resource>, Option<crate::hwrt::TlasKeep>) {
+        if index == 0 || index >= self.count {
+            return (null_desc, None, None);
+        }
+        let _made = self.made.lock(index);
+        let desc = crate::records::read_canon_desc_locked(index, null_desc);
+        let kept = self
+            .kept
+            .get(index as usize)
+            .and_then(|slot| slot.lock().unwrap_or_else(|e| e.into_inner()).clone());
+        let tlas = if self
+            .has_tlas_slots
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            self.tlas_slots
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&index)
+                .and_then(|(_, hold)| hold.clone())
+        } else {
+            None
+        };
+        (desc, kept, tlas)
+    }
+
     pub(crate) fn stand_in(&self, to: u32, from: u32) -> bool {
         if to >= self.count || from >= self.count || self.sampler {
             return false;
@@ -4639,7 +4868,19 @@ impl HostHeap {
         if self.made.get(to).unwrap_or(0) != 0 {
             return false;
         }
-        let Some(kept) = make_descriptor(&old, self.at(to), None, true, true) else {
+        if begun_before(&old).is_some() {
+            return false;
+        }
+        let mut unseen = None;
+        let Some(kept) = make_descriptor(
+            &old,
+            self.at(to),
+            None,
+            true,
+            true,
+            None,
+            Some(&mut unseen),
+        ) else {
             return false;
         };
         self.put(to);
@@ -5027,15 +5268,7 @@ impl HostHeap {
                     }
                 }
             }
-            // A texture made while lists sent before it may still run: those
-            // read this slot by index, and must not find it.
-            // The slot shows what it showed (or the neutral texture), and the
-            // new view when they have all run.
-            if !later
-                && !self.sampler
-                && is_texture_view(&view)
-                && let Some(after) = begun_before(&view)
-            {
+            let defer_unseen_mirror = |after: u64| {
                 // Asked again (each draw that reads the slot, each pass)
                 // while it waits: nothing more to do.
                 let own = (std::ptr::from_ref(self) as usize, index, key);
@@ -5044,9 +5277,7 @@ impl HostHeap {
                     .unwrap_or_else(|e| e.into_inner())
                     .insert(own)
                 {
-                    drop(held);
-                    self.unmake_stale(index, stale);
-                    return Some(view);
+                    return;
                 }
                 let old = view_at(shown as u32, (shown >> 32) as u32);
                 let kept = old.is_some_and(|old| can_stand_in(&old, &view));
@@ -5072,6 +5303,43 @@ impl HostHeap {
                 };
                 FLIPS.lock().unwrap_or_else(|e| e.into_inner()).push(flip);
                 NEW_LATER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            };
+            // A texture made while lists sent before it may still run: those
+            // read this slot by index, and must not find it.
+            // The slot shows what it showed (or the neutral texture), and the
+            // new view when they have all run.
+            if !later
+                && !self.sampler
+                && is_texture_view(&view)
+                && let Some(after) = begun_before(&view)
+            {
+                defer_unseen_mirror(after);
+                drop(held);
+                self.unmake_stale(index, stale);
+                return Some(view);
+            }
+            let skip = later || (!self.sampler && sampler_in_views(&view, "a title slot mirrored"));
+            let mut tlas_hold = None;
+            let mut unseen = None;
+            let kept = if skip {
+                None
+            } else {
+                make_descriptor(
+                    &view,
+                    self.at(index),
+                    self.twin(index),
+                    true,
+                    false,
+                    Some(&mut tlas_hold),
+                    (!self.sampler).then_some(&mut unseen),
+                )
+            };
+            // Close the TOCTOU window where `shrink_held`/`move_out`/`want_level`
+            // detached `T_old` between `begun_before(&view)` and `make_descriptor`
+            // so `host_copy` allocated a brand-new `UNSEEN` pooled texture: defer
+            // publication instead of writing it into a live bindless slot.
+            if let Some(after) = unseen {
+                defer_unseen_mirror(after);
                 drop(held);
                 self.unmake_stale(index, stale);
                 return Some(view);
@@ -5080,14 +5348,8 @@ impl HostHeap {
             if !self.sampler && is_texture_view(&view) {
                 note_before(index, shown, if later { "null, waits" } else { "at once" });
             }
-            let skip = later || (!self.sampler && sampler_in_views(&view, "a title slot mirrored"));
             self.quick_is(index, 0);
             self.made.set(index, if skip { 0 } else { key });
-            let kept = if skip {
-                None
-            } else {
-                make_descriptor(&view, self.at(index), self.twin(index), true, false)
-            };
             let kept = if kept.is_none() && !self.sampler {
                 if let Some(far) = occlusion_far_for(&view, self.at(index)) {
                     Some(Some(far))
@@ -5111,7 +5373,7 @@ impl HostHeap {
             self.twin_made(index, kept.is_some() && twinned(&view));
             let structure = kept.is_some().then(|| tlas_view_va(&view)).flatten();
             self.keep(index, kept.flatten());
-            self.note_tlas_slot(index, structure);
+            self.note_tlas_slot(index, structure, tlas_hold);
             self.quick_is(index, if skip || unmade { 0 } else { key });
             drop(held);
             if let Some(t) = eager_make {
@@ -5750,6 +6012,7 @@ fn mirrored_srv(
     };
     desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
     let host = host()?;
+    crate::host::image_fence::before(&buffer);
     // SAFETY: a live buffer and slots of our heap.
     unsafe {
         host.device
@@ -5810,6 +6073,7 @@ fn mirrored_uav(
         Flags: D3D12_BUFFER_UAV_FLAG_NONE,
     };
     let host = host()?;
+    crate::host::image_fence::before(&buffer);
     // SAFETY: a live buffer and slots of our heap.
     unsafe {
         host.device
@@ -6482,6 +6746,8 @@ fn make_descriptor(
     twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
     shared: bool,
     ready_only: bool,
+    tlas_hold: Option<&mut Option<crate::hwrt::TlasKeep>>,
+    defer_unseen: Option<&mut Option<u64>>,
 ) -> Option<Kept> {
     let host = host()?;
     let device = &host.device;
@@ -6505,10 +6771,22 @@ fn make_descriptor(
             // is made as before.
             if crate::hwrt::requested()
                 && let Some(console_va) = tlas_view_va(view)
-                && let Some((host_va, kept)) = crate::hwrt::tlas_for_descriptor(console_va)
+                && let Some((host_va, kept, hold)) = crate::hwrt::tlas_for_descriptor(console_va)
             {
+                if shared {
+                    crate::host::image_fence::before(&kept);
+                }
                 // SAFETY: a slot of our heap and a live host structure.
-                unsafe { device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&tlas_srv(host_va)), at) };
+                unsafe {
+                    device.CreateShaderResourceView(
+                        None::<&ID3D12Resource>,
+                        Some(&tlas_srv(host_va)),
+                        at,
+                    )
+                };
+                if let Some(out) = tlas_hold {
+                    *out = hold;
+                }
                 return Some(Some(kept));
             }
             let direct_source = crate::resource::direct_alias_of(resource);
@@ -6537,6 +6815,12 @@ fn make_descriptor(
                     None
                 };
                 let texture = &copy.texture;
+                if let Some(unseen_out) = defer_unseen
+                    && let Some(after) = crate::pool::begun_before(texture)
+                {
+                    *unseen_out = Some(after);
+                    return None;
+                }
                 let cast_r9g9b9e5 = direct_source.is_some();
                 if shared {
                     crate::host::image_fence::before(texture);
@@ -6715,6 +6999,12 @@ fn make_descriptor(
                 }
                 None => (copy.texture.clone(), &copy.casts),
             };
+            if let Some(unseen_out) = defer_unseen
+                && let Some(after) = crate::pool::begun_before(&texture)
+            {
+                *unseen_out = Some(after);
+                return None;
+            }
             if shared {
                 crate::host::image_fence::before(&texture);
             }
@@ -6762,10 +7052,10 @@ fn make_descriptor(
                 && crate::resource::placed_title_fills(resource)
             {
                 let view = placed_texture_existing(view)?;
-                return make_descriptor(&view, at, None, shared, true);
+                return make_descriptor(&view, at, None, shared, true, None, defer_unseen);
             }
             if let Some(view) = placed_texture(view) {
-                return make_descriptor(&view, at, None, shared, ready_only);
+                return make_descriptor(&view, at, None, shared, ready_only, None, defer_unseen);
             }
             let memory = u64::from(desc[10]) | u64::from(desc[11]) << 32;
             if resource[0] != BUFFER && !*unordered {
@@ -9099,5 +9389,80 @@ mod tests {
         q.done(4, w4);
         q.remove(3);
         check(&q, 25);
+    }
+
+    #[test]
+    fn levels_changed_at_defers_unseen_submissions_to_reshown_after() {
+        let finished = crate::host::submissions().1;
+        let deferred_addr = 0xDEAD_BEEF_1000u64;
+        let ready_addr = 0xDEAD_BEEF_2000u64;
+        levels_changed_at(deferred_addr, finished + 5);
+        levels_changed_at(ready_addr, finished);
+        {
+            let mut after = RESHOWN_AFTER.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(
+                after.iter().any(|&(at, s)| at == finished + 5 && s == deferred_addr),
+                "future submission must defer to RESHOWN_AFTER"
+            );
+            after.retain(|&(_, s)| s != deferred_addr);
+        }
+        {
+            let mut now = RESHOWN.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(
+                now.contains(&ready_addr),
+                "already-finished submission must publish to RESHOWN immediately"
+            );
+            now.retain(|&s| s != ready_addr);
+        }
+    }
+
+    #[test]
+    fn make_descriptor_defers_unseen_pooled_texture_without_publishing() {
+        let Some(_host) = host() else {
+            return;
+        };
+        let heap = HostHeap::new(false, 1).expect("host heap");
+        let title_tex = crate::resource::test_texture_2d(64, 64, 28, 0);
+        let copy = crate::resource::host_copy(title_tex).expect("host texture copy");
+        let view = View::Shader(title_tex as usize, None);
+        let finished = crate::host::submissions().1;
+        let future_cut = finished.saturating_add(10);
+        crate::pool::note_unseen_for_test(&copy.texture, future_cut);
+
+        let mut unseen = None;
+        let made = make_descriptor(
+            &view,
+            heap.at(0),
+            None,
+            true,
+            false,
+            None,
+            Some(&mut unseen),
+        );
+        assert!(
+            made.is_none(),
+            "make_descriptor must refuse to publish an UNSEEN pooled texture"
+        );
+        assert_eq!(
+            unseen,
+            Some(future_cut),
+            "make_descriptor must report the exact unseen submission cut for deferral"
+        );
+
+        // Once the unseen mark clears, publication succeeds cleanly.
+        crate::pool::clear_unseen_for_test(&copy.texture);
+        let mut unseen2 = None;
+        let made2 = make_descriptor(
+            &view,
+            heap.at(0),
+            None,
+            true,
+            false,
+            None,
+            Some(&mut unseen2),
+        );
+        assert!(made2.is_some());
+        assert_eq!(unseen2, None);
+        crate::resource::release_test_resource(title_tex);
     }
 }

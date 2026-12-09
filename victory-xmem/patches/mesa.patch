@@ -83,7 +83,7 @@ index 06dcc25..128f547 100644
  
        if (buffer->vk.create_flags & VK_BUFFER_CREATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT) {
 diff --git a/src/amd/vulkan/radv_cmd_buffer.c b/src/amd/vulkan/radv_cmd_buffer.c
-index 6abb751..ee79659 100644
+index 6abb751..966842f 100644
 --- a/src/amd/vulkan/radv_cmd_buffer.c
 +++ b/src/amd/vulkan/radv_cmd_buffer.c
 @@ -68,7 +68,7 @@ typedef enum {
@@ -592,7 +592,7 @@ index 6abb751..ee79659 100644
  }
  
  static void
-@@ -8954,12 +9237,46 @@ radv_EndCommandBuffer(VkCommandBuffer commandBuffer)
+@@ -8954,12 +9237,49 @@ radv_EndCommandBuffer(VkCommandBuffer commandBuffer)
         */
        cmd_buffer->state.flush_bits |= cmd_buffer->active_query_flush_bits;
  
@@ -627,31 +627,44 @@ index 6abb751..ee79659 100644
 +         }
 +      }
 +
-+      const bool can_defer_rb_wb = pdev->info.gfx_level >= GFX10 && device->ws->cs_mark_l2_wb_flags &&
++      const bool can_defer_l2_wb = pdev->info.gfx_level >= GFX10 && !pdev->info.cp_sdma_ge_use_system_memory_scope;
++      const bool can_defer_rb_wb = can_defer_l2_wb && device->ws->cs_mark_l2_wb_flags &&
 +                                   cmd_buffer->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY && !cmd_buffer->gang.cs;
 +      if (cmd_buffer->state.l2_wb_pending && !can_defer_rb_wb &&
 +          !(cmd_buffer->state.flush_bits & (AC_BARRIER_INV_L2 | AC_BARRIER_WB_L2))) {
 +         cmd_buffer->state.flush_bits |= AC_BARRIER_WB_L2;
 +      } else if (cmd_buffer->state.l2_buf_wb_pending && !cmd_buffer->state.l2_wb_pending &&
 +                 !(cmd_buffer->state.flush_bits & (AC_BARRIER_INV_L2 | AC_BARRIER_WB_L2))) {
-+         /* Buffers and non-renderable images are GL2-coherent across all GPU clients on GFX10+;
++         /* Buffers and non-renderable images are GL2-coherent across all GPU clients on GFX10-11;
 +          * defer their single GL2 writeback to the end of the vkQueueSubmit2 (postamble IB) so
-+          * host/external readers see them before fence completion without flushing every CB. */
-+         if (!(pdev->info.gfx_level >= GFX10 && device->ws->cs_mark_l2_wb_tail))
++          * host/external readers see them before fence completion without flushing every CB.
++          * On GFX12 (cp_sdma_ge_use_system_memory_scope), CP/GE/SDMA bypass GL2 so pending
++          * shader GL2 writes must be flushed before leaving the CB. */
++         if (!(can_defer_l2_wb && device->ws->cs_mark_l2_wb_tail))
 +            cmd_buffer->state.flush_bits |= AC_BARRIER_WB_L2;
 +      }
  
        /* Since NGG streamout uses GDS, we need to make GDS idle when
         * we leave the IB, otherwise another process might overwrite
-@@ -8997,6 +9314,33 @@ radv_EndCommandBuffer(VkCommandBuffer commandBuffer)
+@@ -8995,8 +9315,43 @@ radv_EndCommandBuffer(VkCommandBuffer commandBuffer)
+        */
+       cmd_buffer->state.flush_bits |= AC_BARRIER_SYNC_CP_DMA;
  
++      /* On GFX12 (cp_sdma_ge_use_system_memory_scope), ensure trailing L2 writebacks finish
++       * before the next chained IB's PFP fetches indirect or index data. */
++      if (pdev->info.cp_sdma_ge_use_system_memory_scope && cmd_buffer->qf == RADV_QUEUE_GENERAL &&
++          (cmd_buffer->state.flush_bits & (AC_BARRIER_INV_L2 | AC_BARRIER_WB_L2))) {
++         cmd_buffer->state.flush_bits |= AC_BARRIER_PFP_SYNC_ME;
++      }
++
        /* Execute cache flushes at the end of command buffers. */
        radv_emit_cache_flush(cmd_buffer, false);
 +
 +      /* Propagate deferred GL2 writeback / pre-RB requirement to the winsys so
 +       * vkQueueSubmit2 only inserts WB_L2 before a CB that actually consumes a
 +       * STORAGE attachment (or once at submit tail), avoiding per-CB WB_L2. */
-+      if (pdev->info.gfx_level >= GFX10 && cmd_buffer->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY) {
++      if (pdev->info.gfx_level >= GFX10 && !pdev->info.cp_sdma_ge_use_system_memory_scope &&
++          cmd_buffer->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY) {
 +         if (cmd_buffer->state.l2_wb_pending && device->ws->cs_mark_l2_wb_flags && !cmd_buffer->gang.cs) {
 +            device->ws->cs_mark_l2_wb_flags(cmd_buffer->cs->b, true, cmd_buffer->state.needs_pre_rb_l2_wb, false);
 +         } else {
@@ -677,12 +690,15 @@ index 6abb751..ee79659 100644
     }
  
     radv_describe_end_cmd_buffer(cmd_buffer);
-@@ -10571,6 +10915,17 @@ radv_CmdExecuteCommands(VkCommandBuffer commandBuffer, uint32_t commandBufferCou
+@@ -10571,6 +10926,20 @@ radv_CmdExecuteCommands(VkCommandBuffer commandBuffer, uint32_t commandBufferCou
  
        /* Make sure CP DMA is idle on primary prior to executing secondary. */
        primary->state.flush_bits |= AC_BARRIER_SYNC_CP_DMA;
-+      if (primary->state.l2_wb_pending || primary->state.l2_buf_wb_pending)
++      if (primary->state.l2_wb_pending || primary->state.l2_buf_wb_pending) {
 +         primary->state.flush_bits |= AC_BARRIER_WB_L2;
++         if (pdev->info.cp_sdma_ge_use_system_memory_scope && primary->qf == RADV_QUEUE_GENERAL)
++            primary->state.flush_bits |= AC_BARRIER_PFP_SYNC_ME;
++      }
 +      if (!primary->state.emitted_l2_wb)
 +         primary->state.needs_pre_rb_l2_wb = true;
 +      if (primary->state.rb_color_dirty)
@@ -695,7 +711,7 @@ index 6abb751..ee79659 100644
  
        /* Emit pending flushes on primary prior to executing secondary */
        radv_emit_cache_flush(primary, false);
-@@ -10668,6 +11023,15 @@ radv_CmdExecuteCommands(VkCommandBuffer commandBuffer, uint32_t commandBufferCou
+@@ -10668,6 +11037,15 @@ radv_CmdExecuteCommands(VkCommandBuffer commandBuffer, uint32_t commandBufferCou
      *    buffers."
      */
     radv_invalidate_state(primary);
@@ -711,7 +727,7 @@ index 6abb751..ee79659 100644
  }
  
  static void
-@@ -10679,9 +11043,15 @@ radv_mark_noncoherent_rb(struct radv_cmd_buffer *cmd_buffer)
+@@ -10679,9 +11057,15 @@ radv_mark_noncoherent_rb(struct radv_cmd_buffer *cmd_buffer)
     /* Have to be conservative in cmdbuffers with inherited attachments. */
     if (!render->has_image_views) {
        cmd_buffer->state.rb_noncoherent_dirty = true;
@@ -727,7 +743,7 @@ index 6abb751..ee79659 100644
     for (uint32_t i = 0; i < render->color_att_count; i++) {
        const struct radv_image_view *iview = render->color_att[i].iview;
  
-@@ -10692,17 +11062,26 @@ radv_mark_noncoherent_rb(struct radv_cmd_buffer *cmd_buffer)
+@@ -10692,17 +11076,26 @@ radv_mark_noncoherent_rb(struct radv_cmd_buffer *cmd_buffer)
  
        if (!radv_image_is_l2_coherent(device, iview->image, &range)) {
           cmd_buffer->state.rb_noncoherent_dirty = true;
@@ -759,7 +775,7 @@ index 6abb751..ee79659 100644
     }
  }
  
-@@ -11075,6 +11454,15 @@ radv_cmd_buffer_begin_rendering(struct radv_cmd_buffer *cmd_buffer, const VkRend
+@@ -11075,6 +11468,15 @@ radv_cmd_buffer_begin_rendering(struct radv_cmd_buffer *cmd_buffer, const VkRend
        VkImageLayout initial_layout = attachment_initial_layout(att_info);
        if (initial_layout != color_att[i].layout) {
           assert(!(pRenderingInfo->flags & VK_RENDERING_RESUMING_BIT));
@@ -775,7 +791,7 @@ index 6abb751..ee79659 100644
           radv_handle_rendering_image_transition(cmd_buffer, color_att[i].iview, pRenderingInfo->layerCount,
                                                  pRenderingInfo->viewMask, initial_layout, VK_IMAGE_LAYOUT_UNDEFINED,
                                                  color_att[i].layout, VK_IMAGE_LAYOUT_UNDEFINED, NULL);
-@@ -11203,6 +11591,16 @@ radv_cmd_buffer_begin_rendering(struct radv_cmd_buffer *cmd_buffer, const VkRend
+@@ -11203,6 +11605,16 @@ radv_cmd_buffer_begin_rendering(struct radv_cmd_buffer *cmd_buffer, const VkRend
  
        if (initial_depth_layout != ds_att.layout || initial_stencil_layout != ds_att.stencil_layout) {
           assert(!(pRenderingInfo->flags & VK_RENDERING_RESUMING_BIT));
@@ -792,7 +808,7 @@ index 6abb751..ee79659 100644
           radv_handle_rendering_image_transition(cmd_buffer, ds_att.iview, pRenderingInfo->layerCount,
                                                  pRenderingInfo->viewMask, initial_depth_layout, initial_stencil_layout,
                                                  ds_att.layout, ds_att.stencil_layout, sample_locs_info);
-@@ -11339,6 +11737,34 @@ radv_cmd_buffer_begin_rendering(struct radv_cmd_buffer *cmd_buffer, const VkRend
+@@ -11339,6 +11751,34 @@ radv_cmd_buffer_begin_rendering(struct radv_cmd_buffer *cmd_buffer, const VkRend
  
     radv_emit_fb_mip_change_flush(cmd_buffer);
  
@@ -827,7 +843,22 @@ index 6abb751..ee79659 100644
     const uint32_t minx = render->area.offset.x;
     const uint32_t miny = render->area.offset.y;
     const uint32_t maxx = minx + render->area.extent.width;
-@@ -16125,7 +16551,7 @@ radv_init_depth_image_metadata(struct radv_cmd_buffer *cmd_buffer, struct radv_i
+@@ -15777,6 +16217,14 @@ radv_CmdDispatchIndirect2KHR(VkCommandBuffer commandBuffer, const VkDispatchIndi
+    VK_FROM_HANDLE(radv_cmd_buffer, cmd_buffer, commandBuffer);
+    struct radv_dispatch_info info = {.indirect_va = pInfo->addressRange.address};
+ 
++   /* Meta indirect dispatches (radv_CmdCopyAccelerationStructureKHR /
++    * CopyAccelerationStructureToMemoryKHR) read src->header.copy_dispatch_size
++    * on PFP on GFX queues; sync PFP with ME even when the caller synchronized
++    * via a legacy D3D12 UAV barrier or compute-only enhanced barrier without
++    * VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_COPY_BIT_KHR. */
++   if (cmd_buffer->state.meta.inside_meta_op && cmd_buffer->qf == RADV_QUEUE_GENERAL)
++      cmd_buffer->state.flush_bits |= AC_BARRIER_PFP_SYNC_ME;
++
+    radv_compute_dispatch(cmd_buffer, &info);
+ }
+ 
+@@ -16125,7 +16573,7 @@ radv_init_depth_image_metadata(struct radv_cmd_buffer *cmd_buffer, struct radv_i
     cmd_buffer->state.flush_bits |= flush_bits;
  }
  
@@ -836,7 +867,7 @@ index 6abb751..ee79659 100644
  radv_handle_depth_image_transition(struct radv_cmd_buffer *cmd_buffer, struct radv_image *image,
                                     VkImageLayout src_layout, VkImageLayout dst_layout, unsigned src_queue_mask,
                                     unsigned dst_queue_mask, const VkImageSubresourceRange *range,
-@@ -16135,23 +16561,30 @@ radv_handle_depth_image_transition(struct radv_cmd_buffer *cmd_buffer, struct ra
+@@ -16135,23 +16583,30 @@ radv_handle_depth_image_transition(struct radv_cmd_buffer *cmd_buffer, struct ra
     const struct radv_physical_device *pdev = radv_device_physical(device);
  
     if (!radv_htile_enabled(image, range->baseMipLevel) && (pdev->info.gfx_level < GFX12 || !radv_image_has_hiz(image)))
@@ -870,7 +901,7 @@ index 6abb751..ee79659 100644
  }
  
  static uint32_t
-@@ -16346,7 +16779,7 @@ radv_image_need_retile(const struct radv_image *image, VkImageLayout src_layout,
+@@ -16346,7 +16801,7 @@ radv_image_need_retile(const struct radv_image *image, VkImageLayout src_layout,
  /**
   * Handle color image transitions for DCC/FMASK/CMASK.
   */
@@ -879,7 +910,7 @@ index 6abb751..ee79659 100644
  radv_handle_color_image_transition(struct radv_cmd_buffer *cmd_buffer, struct radv_image *image,
                                     VkImageLayout src_layout, VkImageLayout dst_layout, unsigned src_queue_mask,
                                     unsigned dst_queue_mask, const VkImageSubresourceRange *range)
-@@ -16356,11 +16789,13 @@ radv_handle_color_image_transition(struct radv_cmd_buffer *cmd_buffer, struct ra
+@@ -16356,11 +16811,13 @@ radv_handle_color_image_transition(struct radv_cmd_buffer *cmd_buffer, struct ra
     bool needs_fce = false, needs_fmask_decompress = false, needs_fmask_color_expand = false;
  
     if (!radv_image_has_cmask(image) && !radv_image_has_fmask(image) && !radv_dcc_enabled(image, range->baseMipLevel))
@@ -895,7 +926,7 @@ index 6abb751..ee79659 100644
     }
  
     if (radv_dcc_enabled(image, range->baseMipLevel)) {
-@@ -16406,6 +16841,11 @@ radv_handle_color_image_transition(struct radv_cmd_buffer *cmd_buffer, struct ra
+@@ -16406,6 +16863,11 @@ radv_handle_color_image_transition(struct radv_cmd_buffer *cmd_buffer, struct ra
           needs_fmask_color_expand = true;
     }
  
@@ -907,7 +938,7 @@ index 6abb751..ee79659 100644
     if (needs_dcc_decompress) {
        radv_decompress_dcc(cmd_buffer, image, range);
     } else if (needs_fmask_decompress) {
-@@ -16429,6 +16869,8 @@ radv_handle_color_image_transition(struct radv_cmd_buffer *cmd_buffer, struct ra
+@@ -16429,6 +16891,8 @@ radv_handle_color_image_transition(struct radv_cmd_buffer *cmd_buffer, struct ra
  
     if (needs_dcc_retile)
        radv_retile_dcc(cmd_buffer, image);
@@ -916,7 +947,7 @@ index 6abb751..ee79659 100644
  }
  
  static unsigned
-@@ -16446,7 +16888,7 @@ radv_transition_queue_family_mask(struct radv_cmd_buffer *cmd_buffer, const stru
+@@ -16446,7 +16910,7 @@ radv_transition_queue_family_mask(struct radv_cmd_buffer *cmd_buffer, const stru
     return radv_image_queue_family_mask(image, qf);
  }
  
@@ -925,7 +956,7 @@ index 6abb751..ee79659 100644
  radv_handle_image_transition(struct radv_cmd_buffer *cmd_buffer, struct radv_image *image, VkImageLayout src_layout,
                               VkImageLayout dst_layout, uint32_t src_family_index, uint32_t dst_family_index,
                               const VkImageSubresourceRange *range, const VkSampleLocationsInfoEXT *sample_locs)
-@@ -16464,29 +16906,31 @@ radv_handle_image_transition(struct radv_cmd_buffer *cmd_buffer, struct radv_ima
+@@ -16464,29 +16928,31 @@ radv_handle_image_transition(struct radv_cmd_buffer *cmd_buffer, struct radv_ima
  
        if (cmd_buffer->qf == RADV_QUEUE_TRANSFER && (src_qf == RADV_QUEUE_GENERAL || dst_qf == RADV_QUEUE_GENERAL ||
                                                      src_qf == RADV_QUEUE_COMPUTE || dst_qf == RADV_QUEUE_COMPUTE))
@@ -964,7 +995,7 @@ index 6abb751..ee79659 100644
  }
  
  void
-@@ -16533,9 +16977,36 @@ radv_emit_cache_flush(struct radv_cmd_buffer *cmd_buffer, bool pws_defer_allowed
+@@ -16533,9 +16999,36 @@ radv_emit_cache_flush(struct radv_cmd_buffer *cmd_buffer, bool pws_defer_allowed
     if (radv_device_fault_detection_enabled(device))
        radv_cmd_buffer_trace_emit(cmd_buffer);
  
@@ -1002,7 +1033,7 @@ index 6abb751..ee79659 100644
     /* Clear the caches that have been flushed to avoid syncing too much
      * when there is some pending active queries.
      */
-@@ -16574,17 +17045,73 @@ radv_get_dst_access_flush(struct radv_cmd_buffer *cmd_buffer, VkPipelineStageFla
+@@ -16574,17 +17067,73 @@ radv_get_dst_access_flush(struct radv_cmd_buffer *cmd_buffer, VkPipelineStageFla
     return radv_dst_access_flush(cmd_buffer, dst_stage_mask, dst_access_mask, dst3_flags, image, range);
  }
  
@@ -1076,7 +1107,7 @@ index 6abb751..ee79659 100644
  
     if (cmd_buffer->state.render.active)
        radv_mark_noncoherent_rb(cmd_buffer);
-@@ -16592,39 +17119,213 @@ radv_barrier(struct radv_cmd_buffer *cmd_buffer, uint32_t dep_count, const VkDep
+@@ -16592,39 +17141,218 @@ radv_barrier(struct radv_cmd_buffer *cmd_buffer, uint32_t dep_count, const VkDep
     radv_describe_barrier_start(cmd_buffer, reason);
     radv_suspend_conditional_rendering(cmd_buffer);
  
@@ -1135,8 +1166,6 @@ index 6abb751..ee79659 100644
           dst_stage_mask |= barrier->dstStageMask;
 -         dst_flush_bits |= radv_get_dst_access_flush(cmd_buffer, barrier->dstStageMask, barrier->dstAccessMask, NULL,
 -                                                     NULL, barrier->pNext);
-+         if (!pure_shader_read)
-+            dst_needs_pfp |= radv_dst_barrier_needs_pfp(barrier->dstStageMask, barrier->dstAccessMask);
 +         if (barrier->dstAccessMask & VK_ACCESS_2_HOST_READ_BIT)
 +            radv_cmd_buffer_need_pre_rb_flush(cmd_buffer, RADV_RB_DIRTY_ALL, 2);
 +         if (pdev->info.tcc_rb_non_coherent && barrier->srcAccessMask == 0 && src3 == 0 &&
@@ -1185,6 +1214,10 @@ index 6abb751..ee79659 100644
 +                    }
 +                    f;
 +                 });
++         /* Execution-dependency chains (e.g. UAV->SRV followed by SRV->INDIRECT_ARGUMENT)
++          * still require PFP_SYNC_ME when dst reads on PFP (radv_dst_barrier_needs_pfp
++          * already returns false for pure shader destinations). */
++         dst_needs_pfp |= radv_dst_barrier_needs_pfp(barrier->dstStageMask, barrier->dstAccessMask);
 +         dst_flush_bits |= mem_dst_flush;
        }
  
@@ -1207,9 +1240,7 @@ index 6abb751..ee79659 100644
           dst_stage_mask |= barrier->dstStageMask;
 -         dst_flush_bits |= radv_get_dst_access_flush(cmd_buffer, barrier->dstStageMask, barrier->dstAccessMask, NULL,
 -                                                     NULL, barrier->pNext);
-+         if (!pure_shader_read)
-+            dst_needs_pfp |= radv_dst_barrier_needs_pfp(barrier->dstStageMask, barrier->dstAccessMask);
-+         dst_flush_bits |=
++         const enum ac_barrier_flags buf_dst_flush =
 +            pure_shader_read
 +               ? radv_dst_access_flush_wb_only(cmd_buffer, barrier->dstStageMask, barrier->dstAccessMask, NULL, true)
 +               : ({
@@ -1230,6 +1261,11 @@ index 6abb751..ee79659 100644
 +                    }
 +                    f;
 +                 });
++         /* Execution-dependency chains (e.g. UAV->SRV followed by SRV->INDIRECT_ARGUMENT)
++          * still require PFP_SYNC_ME when dst reads on PFP, including on GFX10-11 where
++          * CP is GL2-coherent and buf_dst_flush has no AC_BARRIER_WB_L2. */
++         dst_needs_pfp |= radv_dst_barrier_needs_pfp(barrier->dstStageMask, barrier->dstAccessMask);
++         dst_flush_bits |= buf_dst_flush;
        }
  
        for (uint32_t i = 0; i < dep_info->imageMemoryBarrierCount; i++) {
@@ -1302,7 +1338,7 @@ index 6abb751..ee79659 100644
        }
  
        has_image_transitions |= dep_info->imageMemoryBarrierCount > 0;
-@@ -16632,6 +17333,10 @@ radv_barrier(struct radv_cmd_buffer *cmd_buffer, uint32_t dep_count, const VkDep
+@@ -16632,6 +17360,10 @@ radv_barrier(struct radv_cmd_buffer *cmd_buffer, uint32_t dep_count, const VkDep
        const VkMemoryRangeBarriersInfoKHR *mem_barriers_info =
           vk_find_struct_const(dep_info->pNext, MEMORY_RANGE_BARRIERS_INFO_KHR);
        if (mem_barriers_info) {
@@ -1313,7 +1349,7 @@ index 6abb751..ee79659 100644
           for (uint32_t i = 0; i < mem_barriers_info->memoryRangeBarrierCount; i++) {
              const VkMemoryRangeBarrierKHR *barrier = &mem_barriers_info->pMemoryRangeBarriers[i];
  
-@@ -16639,21 +17344,42 @@ radv_barrier(struct radv_cmd_buffer *cmd_buffer, uint32_t dep_count, const VkDep
+@@ -16639,21 +17371,42 @@ radv_barrier(struct radv_cmd_buffer *cmd_buffer, uint32_t dep_count, const VkDep
              src_flush_bits |= radv_get_src_access_flush(cmd_buffer, barrier->srcStageMask, barrier->srcAccessMask, NULL,
                                                          NULL, barrier->pNext);
              dst_stage_mask |= barrier->dstStageMask;
@@ -1359,7 +1395,7 @@ index 6abb751..ee79659 100644
  
     bool inside_meta_op = cmd_buffer->state.meta.inside_meta_op;
     if (!inside_meta_op)
-@@ -16702,8 +17428,47 @@ radv_barrier(struct radv_cmd_buffer *cmd_buffer, uint32_t dep_count, const VkDep
+@@ -16702,8 +17455,47 @@ radv_barrier(struct radv_cmd_buffer *cmd_buffer, uint32_t dep_count, const VkDep
              dst_stencil_layout = vk_image_layout_stencil_only(dep_info->pImageMemoryBarriers[i].newLayout);
           }
  
@@ -1409,7 +1445,7 @@ index 6abb751..ee79659 100644
        }
     }
  
-@@ -16718,7 +17483,8 @@ radv_barrier(struct radv_cmd_buffer *cmd_buffer, uint32_t dep_count, const VkDep
+@@ -16718,7 +17510,8 @@ radv_barrier(struct radv_cmd_buffer *cmd_buffer, uint32_t dep_count, const VkDep
         * so we can't rely on it fow now.
         */
        radv_sdma_emit_nop(device, cs);
@@ -1419,7 +1455,7 @@ index 6abb751..ee79659 100644
        dst_flush_bits |= AC_BARRIER_SYNC_CP_DMA;
     }
  
-@@ -16840,6 +17606,8 @@ radv_CmdWaitEvents2(VkCommandBuffer commandBuffer, uint32_t eventCount, const Vk
+@@ -16840,6 +17633,8 @@ radv_CmdWaitEvents2(VkCommandBuffer commandBuffer, uint32_t eventCount, const Vk
     if (cmd_buffer->qf == RADV_QUEUE_VIDEO_DEC || cmd_buffer->qf == RADV_QUEUE_VIDEO_ENC)
        return;
  

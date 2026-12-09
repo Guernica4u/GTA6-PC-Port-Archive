@@ -181,7 +181,7 @@ pub(crate) fn kept_line(frames: f64) {
 /// What every shape's source has after its buffers.
 const COMMON: &str = r#"
 RWByteAddressBuffer dst_args : register(u0);
-RWByteAddressBuffer budget : register(u1);
+globallycoherent RWByteAddressBuffer budget : register(u1);
 static const uint BUDGET = 1u << 27;
 static const uint GROUPS = 1u << 20;
 groupshared uint largest_asked;
@@ -374,7 +374,7 @@ const OLD_BOTTOM: &str = r#"
         return;
     }
 #if PREFIX
-    if (cost > 0 && fits[gi] > BUDGET - group_start) {
+    if (cost > 0 && (group_start >= BUDGET || fits[gi] > BUDGET - group_start)) {
         uint told;
         budget.InterlockedAdd(12, 1, told);
 #else
@@ -397,8 +397,11 @@ const OLD_BOTTOM: &str = r#"
 /// (inside the table whatever the count).
 const SCAN_TOP: &str = r#"
 // Where the list's notes go, and whether this pass renews the budget first
-// (the list's first pass, `super::renew_in_pass`): the notes of the list's
-// last run are taken and the words zeroed, as the renewal pass did.
+// (the list's first pass, `super::renew_in_pass`):
+// - `renew == 0`: keep charging the existing budget;
+// - `renew == 1`: first use of a freshly placed `card_budget` (zero the budget
+//   without copying uninitialized VRAM into `notes`);
+// - `renew == 2`: copy the previous run's notes into `notes` and zero the budget.
 RWByteAddressBuffer notes : register(u2);
 cbuffer Renew : register(b0) { uint renew; };
 groupshared uint sums[JOBS];
@@ -474,12 +477,25 @@ const SCAN_BOTTOM: &str = r#"
     if (gi == 0) {
         uint before = 0;
         if (renew != 0) {
-            notes.Store4(4, budget.Load4(4));
-            notes.Store2(20, budget.Load2(20));
-            budget.Store4(0, uint4(0, 0, 0, 0));
-            budget.Store3(16, uint3(0, 0, 0));
-        }
-        if (total > 0) {
+            if (renew > 1) {
+                notes.Store4(4, budget.Load4(4));
+                notes.Store2(20, budget.Load2(20));
+            }
+            // Write all budget words with device-scope atomics so GFX12
+            // (where non-atomic stores default to CU scope) never races
+            // with the InterlockedAdd/Max updates below or in later passes.
+            // This is the list's first pass (ordered before later passes by
+            // `waits::CLAMPED_RENEWED`), so `before` is 0 and `budget[0]` is
+            // charged directly without an InterlockedOr/CAS loop.
+            uint prev;
+            budget.InterlockedExchange(0, min(BUDGET, total), prev);
+            budget.InterlockedExchange(4, 0, prev);
+            budget.InterlockedExchange(8, 0, prev);
+            budget.InterlockedExchange(12, 0, prev);
+            budget.InterlockedExchange(16, 0, prev);
+            budget.InterlockedExchange(20, 0, prev);
+            budget.InterlockedExchange(24, 0, prev);
+        } else if (total > 0) {
             budget.InterlockedOr(0, 0, before);
             [allow_uav_condition]
             while (before < BUDGET) {
@@ -494,7 +510,7 @@ const SCAN_BOTTOM: &str = r#"
     GroupMemoryBarrierWithGroupSync();
     // With REST, the first record that does not fit takes the rest: every
     // record after it with a cost has a larger sum and runs empty too.
-    if (active && cost > 0 && sums[gi] > BUDGET - start) {
+    if (active && cost > 0 && (start >= BUDGET || sums[gi] > BUDGET - start)) {
         uint was;
         InterlockedAdd(refused, 1, was);
         record[0] = 0;
@@ -731,7 +747,7 @@ pub(super) fn record_sized(
     sources: &[u64],
     jobs: u64,
     dispatch: Option<(&ID3D12CommandSignature, &ID3D12Resource, u64)>,
-    renew: Option<u64>,
+    renew: Option<(u64, bool)>,
 ) {
     debug_assert!(renew.is_none() || shape.scan);
     debug_assert_eq!(sources.len(), shape.sources);
@@ -763,8 +779,12 @@ pub(super) fn record_sized(
         l.SetComputeRootUnorderedAccessView(n + 1, dst.GetGPUVirtualAddress());
         l.SetComputeRootUnorderedAccessView(n + 2, budget);
         if shape.scan {
-            l.SetComputeRootUnorderedAccessView(n + 3, renew.unwrap_or(budget));
-            let flag = u32::from(renew.is_some());
+            let (notes, flag) = match renew {
+                None => (budget, 0u32),
+                Some((notes, false)) => (notes, 1u32),
+                Some((notes, true)) => (notes, 2u32),
+            };
+            l.SetComputeRootUnorderedAccessView(n + 3, notes);
             l.SetComputeRoot32BitConstants(n + 4, 1, (&raw const flag).cast(), 0);
         }
         match dispatch {
@@ -828,15 +848,22 @@ pub(super) fn checked_as(device: &ID3D12Device, shape: Shape, new: &str) -> Resu
     // tables of both passes in both rounds.
     const AREA: u64 = 4096;
     const ROUNDS: usize = 2;
+    // Extra scan-only checks: renew=1 (dirty uninitialized VRAM -> notes untouched)
+    // and renew=2 (prior run's notes -> copied into notes, budget cleanly reset).
+    let extra_rounds: usize = if shape.scan { 2 } else { 0 };
+    let total_slots = 2 * ROUNDS + extra_rounds;
     let table_at = |k: usize| 4 * AREA + k as u64 * table_bytes(WIDE_JOBS).next_multiple_of(256);
     let records = hard_records();
-    let (read, read_ptr) = mapped(device, table_at(2 * ROUNDS)).map_err(failed)?;
-    let (budgets, budgets_ptr) = mapped(device, 256 * 2 * ROUNDS as u64).map_err(failed)?;
+    let (read, read_ptr) = mapped(device, table_at(total_slots)).map_err(failed)?;
+    // Budgets for each slot, plus two 256-byte notes buffers for the scan renew checks.
+    let (budgets, budgets_ptr) =
+        mapped(device, 256 * (total_slots + extra_rounds) as u64).map_err(failed)?;
     let places = u64::from(CHECK_JOBS * SLOT);
-    let (dst, dst_ptr) = mapped(device, places * 2 * ROUNDS as u64).map_err(failed)?;
+    let (dst, dst_ptr) = mapped(device, places * total_slots as u64).map_err(failed)?;
     // SAFETY: live buffers.
     let (read_gpu, budgets_gpu) =
         unsafe { (read.GetGPUVirtualAddress(), budgets.GetGPUVirtualAddress()) };
+    let prior_notes: [u32; 7] = [0x0500_0000, 70_000, 12_345, 3, 1 << 22, 9, 4];
     // SAFETY: the mappings hold these bytes; nothing runs yet.
     unsafe {
         std::ptr::write_bytes(read_ptr, 0, table_at(0) as usize);
@@ -849,7 +876,12 @@ pub(super) fn checked_as(device: &ID3D12Device, shape: Shape, new: &str) -> Resu
                     .write_volatile(word);
             }
         }
-        std::ptr::write_bytes(dst_ptr, 0xAB, (places * 2 * ROUNDS as u64) as usize);
+        std::ptr::write_bytes(dst_ptr, 0xAB, (places * total_slots as u64) as usize);
+        std::ptr::write_bytes(
+            budgets_ptr,
+            0,
+            (256 * (total_slots + extra_rounds)) as usize,
+        );
         // The second round starts with 100 left, notes already there.
         let starts: [[u32; 7]; ROUNDS] =
             [[0; 7], [(1 << 27) - 100, 70_000, 12_345, 3, 1 << 22, 9, 4]];
@@ -858,6 +890,22 @@ pub(super) fn checked_as(device: &ID3D12Device, shape: Shape, new: &str) -> Resu
                 budgets_ptr
                     .cast::<u32>()
                     .add(k * 64 + w)
+                    .write_volatile(word);
+            }
+        }
+        if shape.scan {
+            // Slot `2 * ROUNDS`: dirty recycled VRAM (e.g. RGBA8 flat normal 0xFFFF8080).
+            for w in 0..7 {
+                budgets_ptr
+                    .cast::<u32>()
+                    .add((2 * ROUNDS) * 64 + w)
+                    .write_volatile(0xFFFF_8080);
+            }
+            // Slot `2 * ROUNDS + 1`: valid prior run's budget + notes.
+            for (w, &word) in prior_notes.iter().enumerate() {
+                budgets_ptr
+                    .cast::<u32>()
+                    .add((2 * ROUNDS + 1) * 64 + w)
                     .write_volatile(word);
             }
         }
@@ -921,6 +969,37 @@ pub(super) fn checked_as(device: &ID3D12Device, shape: Shape, new: &str) -> Resu
             );
             state = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
         }
+        if p == 1 && shape.scan {
+            for (idx, copy_notes) in [false, true].into_iter().enumerate() {
+                let k = 2 * ROUNDS + idx;
+                let at = table_at(k);
+                let mut table = unsafe {
+                    Table::new(
+                        read_ptr.add(at as usize),
+                        (k as u64 * places) as u32,
+                        &ids,
+                        shape,
+                    )
+                };
+                fill(&mut table, &records, shape.sources, || {
+                    unsafe { read_ptr.add(at as usize).cast::<u32>().read_volatile() }
+                })?;
+                let notes_gpu = budgets_gpu + 256 * (total_slots + idx) as u64;
+                record_sized(
+                    c,
+                    &list,
+                    &dst,
+                    Around::States(state),
+                    budgets_gpu + 256 * k as u64,
+                    shape,
+                    &sources,
+                    read_gpu + at,
+                    None,
+                    Some((notes_gpu, copy_notes)),
+                );
+                state = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
+            }
+        }
     }
     // SAFETY: our own list, queue, fence and event.
     let waited = unsafe {
@@ -965,6 +1044,47 @@ pub(super) fn checked_as(device: &ID3D12Device, shape: Shape, new: &str) -> Resu
             return Err(format!(
                 "round {round}: the old pass left the budget at {was:x?}, the new one at {now:x?}"
             ));
+        }
+    }
+    if shape.scan {
+        let ref_dst = bytes(dst_ptr, 0, places);
+        let ref_budget = bytes(budgets_ptr, 0, 28);
+        for (idx, copy_notes) in [false, true].into_iter().enumerate() {
+            let k = 2 * ROUNDS + idx;
+            let got_dst = bytes(dst_ptr, k as u64 * places, places);
+            if got_dst != ref_dst {
+                return Err(format!(
+                    "renew(copy_notes={copy_notes}): clamped output differed from round 0"
+                ));
+            }
+            let got_budget = bytes(budgets_ptr, k as u64 * 256, 28);
+            if got_budget != ref_budget {
+                return Err(format!(
+                    "renew(copy_notes={copy_notes}): budget left at {got_budget:x?}, expected {ref_budget:x?}"
+                ));
+            }
+            let got_notes = bytes(budgets_ptr, (total_slots + idx) as u64 * 256, 28);
+            let expected_notes: Vec<u8> = if copy_notes {
+                [
+                    0u32,
+                    prior_notes[1],
+                    prior_notes[2],
+                    prior_notes[3],
+                    prior_notes[4],
+                    prior_notes[5],
+                    prior_notes[6],
+                ]
+                .into_iter()
+                .flat_map(u32::to_le_bytes)
+                .collect()
+            } else {
+                vec![0u8; 28]
+            };
+            if got_notes != expected_notes {
+                return Err(format!(
+                    "renew(copy_notes={copy_notes}): notes left at {got_notes:x?}, expected {expected_notes:x?}"
+                ));
+            }
         }
     }
     Ok(pass)

@@ -536,6 +536,10 @@ struct Pipeline {
     host: Arc<make::Pending>,
     #[cfg(windows)]
     masked: OnceLock<Option<Arc<make::Pending>>>,
+    /// Lazy `D3D12_FILL_MODE_WIREFRAME` twin for 3D depth-tested geometry
+    /// when live `VICTORY_WIREFRAME` is toggled on in F1.
+    #[cfg(windows)]
+    wireframe: OnceLock<Option<Arc<make::Pending>>>,
     /// One of the ray-tracing structure builder's ([`Builder`]).
     #[cfg(windows)]
     builder: bool,
@@ -568,6 +572,31 @@ pub(crate) fn bound(this: This) {
     }
 }
 
+/// Clones `g` with `D3D12_FILL_MODE_WIREFRAME` if it represents 3D depth-tested
+/// triangle/patch/mesh geometry (leaving 2D HUD, sky, deferred lighting,
+/// post-FX, and already-wireframe passes untouched).
+#[cfg(windows)]
+fn wireframe_graphics(g: &host::GraphicsState) -> Option<Box<host::GraphicsState>> {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_FILL_MODE_WIREFRAME, D3D12_PRIMITIVE_TOPOLOGY_TYPE_PATCH,
+        D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE, D3D12_PRIMITIVE_TOPOLOGY_TYPE_UNDEFINED,
+    };
+    if !g.is_depth_tested_geometry() || g.rasterizer.FillMode == D3D12_FILL_MODE_WIREFRAME {
+        return None;
+    }
+    if !matches!(
+        g.topology,
+        D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE
+            | D3D12_PRIMITIVE_TOPOLOGY_TYPE_PATCH
+            | D3D12_PRIMITIVE_TOPOLOGY_TYPE_UNDEFINED
+    ) {
+        return None;
+    }
+    let mut wf = g.clone();
+    wf.rasterizer.FillMode = D3D12_FILL_MODE_WIREFRAME;
+    Some(Box::new(wf))
+}
+
 /// The host pipeline of a title pipeline; `None` if one of its shaders does
 /// not translate, the host refuses it, or it is still being made (its first
 /// use starts that, see [`make`]).
@@ -576,7 +605,22 @@ pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
     if this.is_null() {
         return None;
     }
-    make::ready(&pipeline(this).host)
+    let p = pipeline(this);
+    if crate::live::WIREFRAME.get() {
+        let wf = p
+            .wireframe
+            .get_or_init(|| {
+                let g = wireframe_graphics(p.host.graphics.as_deref()?)?;
+                Some(Arc::new(make::Pending::new_ephemeral(p.shaders.clone(), Some(g))))
+            })
+            .as_ref();
+        if let Some(wf) = wf
+            && let Some(made) = make::ready(wf)
+        {
+            return Some(made);
+        }
+    }
+    make::ready(&p.host)
 }
 
 /// The host pipeline of a title pipeline for a draw under the console's sample mask (as [`host_pipeline`]): its pixel shader discards the pixels the
@@ -587,7 +631,7 @@ pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
 /// position where the vertex or mesh shader writes it, which that translation says.
 #[cfg(windows)]
 pub(crate) fn host_pipeline_masked<'a>(this: This) -> Option<&'a host::HostPipeline> {
-    if this.is_null() {
+    if this.is_null() || crate::live::WIREFRAME.get() {
         return None;
     }
     let p = pipeline(this);
@@ -759,6 +803,8 @@ fn hand_out(
         host,
         #[cfg(windows)]
         masked: OnceLock::new(),
+        #[cfg(windows)]
+        wireframe: OnceLock::new(),
         #[cfg(windows)]
         builder,
         shaders,
@@ -1115,5 +1161,37 @@ mod tests {
                 (1, 28)
             );
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn wireframe_clones_only_depth_tested_3d_geometry() {
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_FILL_MODE_SOLID, D3D12_FILL_MODE_WIREFRAME,
+            D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE, D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+        };
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_UNKNOWN};
+
+        // 2D / screen pass (no depth format): untouched.
+        let mut screen = host::GraphicsState::default();
+        screen.depth_format = DXGI_FORMAT_UNKNOWN;
+        screen.topology = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        assert!(wireframe_graphics(&screen).is_none());
+
+        // 3D depth-tested triangle geometry: cloned with WIREFRAME fill mode.
+        let mut world = host::GraphicsState::default();
+        world.depth_format = DXGI_FORMAT_D32_FLOAT;
+        world.topology = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        world.rasterizer.FillMode = D3D12_FILL_MODE_SOLID;
+        let wf = wireframe_graphics(&world).expect("3D geometry gets wireframe clone");
+        assert_eq!(wf.rasterizer.FillMode, D3D12_FILL_MODE_WIREFRAME);
+        assert_ne!(wf.describe(), world.describe());
+        // Already wireframe: no redundant clone.
+        assert!(wireframe_graphics(&wf).is_none());
+
+        // Line topology: untouched.
+        let mut lines = world.clone();
+        lines.topology = D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE;
+        assert!(wireframe_graphics(&lines).is_none());
     }
 }

@@ -342,6 +342,7 @@ fn waited(kind: u32, scope: Scope) -> u32 {
     const READS: u32 = 0x1 | 0x2 | 0x4 | 0x40 | 0x80 | 0x200 | 0x800 | 0x2000 | 0x4000 | 0x1_0000;
     const RT_SYNC: u32 = 0x40;
     const DS_SYNC: u32 = 0x20;
+    const ALL_SYNC: u32 = 0x1;
     const DRAW_SYNC: u32 = 0x2;
     const RT_ACCESS: u32 = 0x8;
     const DS_WRITE_ACCESS: u32 = 0x20;
@@ -400,6 +401,9 @@ fn waited(kind: u32, scope: Scope) -> u32 {
     if scope.sync_before & CLEAR_UAV_SYNC != 0 {
         extra |= CLEAR_UAV_BEFORE;
     }
+    let all_or_release_after = scope.sync_after == NONE
+        || scope.access_after == NO_ACCESS
+        || (scope.sync_after & ALL_SYNC != 0 && scope.access_after == 0);
     if kind != BUFFER {
         if !before_read_only {
             if scope.sync_before & RT_SYNC != 0
@@ -415,15 +419,17 @@ fn waited(kind: u32, scope: Scope) -> u32 {
                 extra |= DS_BEFORE;
             }
         }
-        if scope.sync_after & RT_SYNC != 0
-            || (scope.sync_after & DRAW_SYNC != 0
+        if all_or_release_after
+            || scope.sync_after & RT_SYNC != 0
+            || (scope.sync_after & (DRAW_SYNC | ALL_SYNC) != 0
                 && (scope.access_after == 0
                     || (scope.access_after != NO_ACCESS && scope.access_after & RT_ACCESS != 0)))
         {
             extra |= RT_AFTER;
         }
-        if scope.sync_after & DS_SYNC != 0
-            || (scope.sync_after & DRAW_SYNC != 0
+        if all_or_release_after
+            || scope.sync_after & DS_SYNC != 0
+            || (scope.sync_after & (DRAW_SYNC | ALL_SYNC) != 0
                 && (scope.access_after == 0
                     || (scope.access_after != NO_ACCESS
                         && scope.access_after & (DS_WRITE_ACCESS | DS_READ_ACCESS) != 0)))
@@ -439,7 +445,9 @@ fn waited(kind: u32, scope: Scope) -> u32 {
             extra |= COPY_AFTER_WRITE;
         }
     }
-    if scope.sync_after & COPY_SYNC != 0 {
+    if all_or_release_after {
+        extra |= COPY_AFTER_READ | COPY_AFTER_WRITE;
+    } else if scope.sync_after & COPY_SYNC != 0 {
         if scope.access_after == 0 {
             extra |= COPY_AFTER_READ | COPY_AFTER_WRITE;
         } else if extra & (COPY_AFTER_READ | COPY_AFTER_WRITE) == 0 {
@@ -448,7 +456,9 @@ fn waited(kind: u32, scope: Scope) -> u32 {
     }
     if scope.sync_after & INDEX_SYNC != 0
         || (scope.access_after != NO_ACCESS && scope.access_after & INDEX_ACCESS != 0)
-        || (kind != TEXTURE && scope.sync_after & DRAW_SYNC != 0 && scope.access_after == 0)
+        || (kind != TEXTURE
+            && (all_or_release_after
+                || (scope.sync_after & DRAW_SYNC != 0 && scope.access_after == 0)))
     {
         extra |= INDEX_AFTER;
     }
@@ -1062,14 +1072,37 @@ mod tests {
         assert!(rt_trace.named());
         assert_eq!(rt_trace.writes(), COMPUTE | DRAWS_PIXEL);
         // Release barrier (SyncAfter = NONE / AccessAfter = NO_ACCESS) still
-        // waits for prior UAV writes with full `ALL_SHADING` scope so split
-        // cross-list barriers stay sound.
+        // waits for prior UAV writes with full `ALL_SHADING` plus index/copy
+        // scope so split cross-list barriers flush GL2 on GFX12 too.
         let release = asked(&[[0x1000, 0x0, 0x10, 0x8000_0000]]);
         assert!(release.named());
         assert_eq!(release.writes(), SHADERS);
         assert_eq!(release.war(), 0);
         assert_eq!(release.after_stages(), SHADERS);
         assert!(release.after_writes());
+        assert!(release.index_after());
+        assert!(release.copy_after_read() && release.copy_after_write());
+        assert!(!release.rb_after());
+        // Buffer COMPUTE/UAV -> ALL/COMMON (0x1/0x0) must keep index and copy
+        // consumer scopes so RADV flushes GL2 on GFX12 (where GE/CP-DMA bypass L2).
+        let to_all = asked(&[[0x80, 0x1, 0x10, 0x0]]);
+        assert!(to_all.named());
+        assert_eq!(to_all.writes(), COMPUTE);
+        assert_eq!(to_all.after_stages(), SHADERS);
+        assert!(to_all.index_after());
+        assert!(to_all.copy_after_read() && to_all.copy_after_write());
+        assert!(to_all.finals());
+        assert!(!to_all.rb_after());
+        assert_eq!(Asked::from_word(to_all.word()), to_all);
+        // Global COMPUTE/UAV -> ALL/COMMON must also preserve RB consumer scopes.
+        let g_all_scope = [0x80u32, 0x1, 0x10, 0x0];
+        let g_all_group = Group {
+            kind: GLOBAL,
+            count: 1,
+            barriers: g_all_scope.as_ptr().cast(),
+        };
+        let g_all = unsafe { Asked::of(1, (&raw const g_all_group).cast()) };
+        assert!(g_all.named() && g_all.rb_after() && g_all.index_after() && g_all.copy_after());
         // Pure compute->compute barrier narrows `after_stages` to `COMPUTE` and
         // preserves read-only `after_writes == false` on UAV -> SRV.
         let cs_to_cs = asked(&[[0x80, 0x80, 0x10, 0x80]]);
@@ -1234,6 +1267,20 @@ mod tests {
 
             let b = after_war_barrier(SHADERS, srv_to_copy.after_stages(), srv_to_copy);
             assert_eq!(b.SyncAfter, D3D12_BARRIER_SYNC_COPY);
+
+            let b = after_barrier(COMPUTE, to_all.after_stages(), to_all.after_writes(), to_all, false);
+            assert!(b.SyncAfter.contains(D3D12_BARRIER_SYNC_INDEX_INPUT));
+            assert!(b.AccessAfter.contains(D3D12_BARRIER_ACCESS_INDEX_BUFFER));
+            assert!(b.SyncAfter.contains(D3D12_BARRIER_SYNC_COPY));
+            assert!(b.AccessAfter.contains(D3D12_BARRIER_ACCESS_COPY_SOURCE));
+            assert!(b.AccessAfter.contains(D3D12_BARRIER_ACCESS_COPY_DEST));
+
+            let b = after_barrier(SHADERS, release.after_stages(), release.after_writes(), release, false);
+            assert!(b.SyncAfter.contains(D3D12_BARRIER_SYNC_INDEX_INPUT));
+            assert!(b.AccessAfter.contains(D3D12_BARRIER_ACCESS_INDEX_BUFFER));
+            assert!(b.SyncAfter.contains(D3D12_BARRIER_SYNC_COPY));
+            assert!(b.AccessAfter.contains(D3D12_BARRIER_ACCESS_COPY_SOURCE));
+            assert!(b.AccessAfter.contains(D3D12_BARRIER_ACCESS_COPY_DEST));
         }
     }
 }

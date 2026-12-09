@@ -3421,7 +3421,7 @@ impl State {
                     .is_some_and(|i| u64::from(i) + u64::from(n) <= u64::from(h.count()))
             })
         {
-            match self.beside_uav(table, n, &group.by_descriptor) {
+            match self.beside_uav(list, table, n, &group.by_descriptor) {
                 Some(snapped) => {
                     crate::records::count(crate::records::UAV_SNAP, 1);
                     crate::records::count(
@@ -3448,12 +3448,18 @@ impl State {
     /// non-indexed compute UAV table into the ReBAR VRAM ring (`uav_aside_table`)
     /// so subsequent CPU writes to `HEAP_COPY` cannot clobber in-flight
     /// dispatches without paying PCIe GPU reads or copying unused slots.
-    fn beside_uav(&self, table: u64, n: u32, slots: &[(u32, usize)]) -> Option<u32> {
+    fn beside_uav(
+        &self,
+        list: &HostList,
+        table: u64,
+        n: u32,
+        slots: &[(u32, usize)],
+    ) -> Option<u32> {
         let bytes = n as usize * 32;
-        let (to, locator) = crate::records::uav_aside_table(bytes)?;
+        let (to, locator) = crate::records::uav_aside_table(list, bytes)?;
         // SAFETY: `table` and `to` each hold `n * 32` valid bytes and do not overlap;
         // `slots` (`group.by_descriptor`) is sorted and deduplicated by slot index.
-        unsafe { crate::records::copy_resolved_sparse_slots(table as usize, to, n, slots) };
+        unsafe { crate::records::copy_resolved_sparse_slots(list, table as usize, to, n, slots) };
         Some(locator)
     }
 
@@ -3471,9 +3477,9 @@ impl State {
     ) -> Option<u32> {
         let bytes = n as usize * 32;
         let copy_bytes = copy_n.min(n) as usize * 32;
-        let (to, locator) = crate::records::aside_table(bytes)?;
+        let (to, locator) = crate::records::aside_table(list, bytes)?;
         // SAFETY: `copy_bytes` is a multiple of 32 and `aside` never overlaps `table`.
-        unsafe { crate::records::copy_resolved_slots(table as usize, to, copy_bytes) };
+        unsafe { crate::records::copy_resolved_slots(list, table as usize, to, copy_bytes) };
         if copy_bytes < bytes {
             // SAFETY: remaining tail `[copy_bytes..bytes)` is inside the allocated ring slice.
             unsafe { std::ptr::write_bytes((to + copy_bytes) as *mut u8, 0, bytes - copy_bytes) };
@@ -3748,14 +3754,20 @@ impl State {
             .find(|h| !h.samplers())?;
         let host = heap.host()?;
         let gpu = host.strides_gpu()?;
-        // One key per list, as textures have: no title resource is there.
+        // Retain every distinct view heap's stride table on `list` (even if the
+        // list rebinds a second view heap), since the list may outlive the
+        // title's heap object which owns the buffer. Setting bit 0 avoids
+        // colliding with aligned title resource pointers in `list.first_use`.
+        if let Some(buffer) = host.strides_buffer() {
+            let key = (windows::core::Interface::as_raw(buffer) as usize) | 1;
+            if list.first_use(key) {
+                list.keep(buffer);
+            }
+        }
+        // One pass trigger per list, as textures have: no title resource is there.
         const ONCE: usize = usize::MAX - 0x5e;
         if !list.first_use(ONCE) {
             return Some(gpu);
-        }
-        // The list may outlive the title's heap object, which owns the table.
-        if let Some(buffer) = host.strides_buffer() {
-            list.keep(buffer);
         }
         // The pass itself once per frame: per list it ran up to 51 times a
         // frame over 81,000 views and 4,100 host copies, 18 s of every

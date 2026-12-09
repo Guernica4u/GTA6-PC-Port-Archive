@@ -748,6 +748,7 @@ fn sweep() {
         && used > budget / 10 * 8
     {
         crate::shadow::trim_card_uav_pool();
+        crate::hwrt::trim_pools();
     }
     crate::vram::tick(memory);
     crate::pipeline::trim_library();

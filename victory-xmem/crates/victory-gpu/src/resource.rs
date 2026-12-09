@@ -2992,7 +2992,6 @@ fn move_out(waited: &[usize], budget: u64) {
         if bytes >= budget {
             break;
         }
-        let mut leaving: Vec<windows::Win32::Graphics::Direct3D12::ID3D12Resource> = Vec::new();
         {
             let all = textures();
             for &(at, addr) in chunk {
@@ -3020,16 +3019,17 @@ fn move_out(waited: &[usize], budget: u64) {
                 if !inside {
                     continue;
                 }
-                // Under the lock, as in `want_level`.
+                // Under the lock, as in `want_level`. Do not call `pool::leaving`
+                // here: live descriptor slots (`HostHeap::kept`) still hold COM
+                // references to `old.0.texture` until their views flip, so marking
+                // it leaving prematurely would count pinned blocks as `coming_back`
+                // and blind `vram_plan_at`.
                 crate::texture::unstage(at as This);
                 r.host.grown.store(true, Relaxed);
                 if let Some(old) = made.take() {
                     bytes += old.0.bytes;
                     if old.0.filled {
                         sweep_members().remove(&at);
-                    }
-                    if old.0.piece.is_some() {
-                        leaving.push(old.0.texture.clone());
                     }
                     REPLACED
                         .lock()
@@ -3039,9 +3039,6 @@ fn move_out(waited: &[usize], budget: u64) {
                 n += 1;
                 starts.push(r.data() as u64);
             }
-        }
-        for tex in leaving {
-            crate::pool::leaving(&tex);
         }
     }
     if n == 0 {
@@ -3400,7 +3397,6 @@ fn shrink_held(most: u64) {
         if saved_total >= most {
             break;
         }
-        let mut leaving: Vec<windows::Win32::Graphics::Direct3D12::ID3D12Resource> = Vec::new();
         {
             let all = textures();
             for &(_, at, expected_base) in chunk {
@@ -3438,9 +3434,8 @@ fn shrink_held(most: u64) {
                 if old.0.filled {
                     sweep_members().remove(&at);
                 }
-                if old.0.piece.is_some() {
-                    leaving.push(old.0.texture.clone());
-                }
+                // Do not call `pool::leaving` while descriptor slots still hold
+                // COM references to `old.0.texture` (see `move_out` and `let_go_idle`).
                 REPLACED
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -3450,9 +3445,6 @@ fn shrink_held(most: u64) {
                 shrunk_count += 1;
                 starts.push(r.data() as u64);
             }
-        }
-        for tex in leaving {
-            crate::pool::leaving(&tex);
         }
     }
     if !starts.is_empty() {
@@ -3596,6 +3588,14 @@ pub(crate) fn let_go_idle() {
         *replaced = keep;
         drop(replaced);
         for (_, made) in gone {
+            // Only mark a replaced pooled copy `leaving` once no live descriptor
+            // slot or command list holds any reference besides this retired copy.
+            if made.0.piece.is_some()
+                && std::sync::Arc::strong_count(&made.0) == 1
+                && crate::host::references(&made.0.texture) == 1
+            {
+                crate::pool::leaving(&made.0.texture);
+            }
             crate::host::retire(made);
         }
     }
@@ -5799,6 +5799,48 @@ pub(crate) fn test_buffer(width: u64) -> This {
     );
     assert_eq!(hr, S_OK);
     out
+}
+
+#[cfg(test)]
+pub(crate) fn test_texture_2d(width: u64, height: u32, format: u32, flags: u32) -> This {
+    let heap = HeapProperties {
+        kind: 1,
+        cpu_pages: 0,
+        pool: 0,
+        creation_nodes: 0,
+        visible_nodes: 0,
+    };
+    let desc = ResourceDesc {
+        dimension: 3, // TEXTURE2D
+        alignment: 0,
+        width,
+        height,
+        depth_or_array_size: 1,
+        mip_levels: 1,
+        format,
+        sample_count: 1,
+        sample_quality: 0,
+        layout: 0,
+        flags,
+    };
+    let mut out = std::ptr::null();
+    let hr = create_committed(
+        std::ptr::null(),
+        &heap,
+        0,
+        &desc,
+        0,
+        std::ptr::null(),
+        &RESOURCE_IIDS[0],
+        &mut out,
+    );
+    assert_eq!(hr, S_OK);
+    out
+}
+
+#[cfg(all(test, windows))]
+pub(crate) fn release_test_resource(this: This) {
+    let _ = crate::object::release(this);
 }
 
 #[cfg(test)]

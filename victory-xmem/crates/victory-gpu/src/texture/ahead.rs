@@ -587,7 +587,12 @@ fn finish(jobs: Vec<Arc<Job>>) {
         if sharpened
             || (job.staging.first == job.staging.level0 && job.copy.grown.swap(false, Relaxed))
         {
-            crate::descriptor::host::levels_changed(job.staging.memory as u64);
+            let after = job.begun_before();
+            if after != 0 {
+                crate::descriptor::host::levels_changed_at(job.staging.memory as u64, after);
+            } else {
+                crate::descriptor::host::levels_changed(job.staging.memory as u64);
+            }
         }
         BYTES.fetch_sub(job.staging.read as u64, Relaxed);
     }

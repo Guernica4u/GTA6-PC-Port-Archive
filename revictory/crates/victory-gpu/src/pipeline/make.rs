@@ -72,6 +72,9 @@ pub(crate) struct Pending {
     dropped_once: AtomicBool,
     /// A pass over the screen ([`GraphicsState::screen_pass`]).
     screen: bool,
+    /// Whether first use / compile time is written into `early-pipelines.txt`
+    /// and `slow-pipelines.txt`. `false` for ephemeral debug twins (wireframe).
+    record_used: bool,
 }
 
 // SAFETY: D3D12 objects are free-threaded; the graphics state (whose input
@@ -82,15 +85,31 @@ unsafe impl Sync for Pending {}
 
 impl Pending {
     pub(crate) fn new(shaders: Vec<Arc<Shader>>, graphics: Option<Box<GraphicsState>>) -> Pending {
-        Self::new_with_replace(shaders, graphics, |h, s| {
-            crate::shader_replace::key_digest(h, s).copied()
-        })
+        Self::new_with_replace(
+            shaders,
+            graphics,
+            |h, s| crate::shader_replace::key_digest(h, s).copied(),
+            true,
+        )
+    }
+
+    /// Ephemeral variant (such as a live wireframe twin): compiles through the
+    /// normal async workers and caches in memory, but never pollutes
+    /// `early-pipelines.txt` or `slow-pipelines.txt`.
+    pub(crate) fn new_ephemeral(shaders: Vec<Arc<Shader>>, graphics: Option<Box<GraphicsState>>) -> Pending {
+        Self::new_with_replace(
+            shaders,
+            graphics,
+            |h, s| crate::shader_replace::key_digest(h, s).copied(),
+            false,
+        )
     }
 
     fn new_with_replace(
         shaders: Vec<Arc<Shader>>,
         graphics: Option<Box<GraphicsState>>,
         replace_lookup: impl Fn(&str, &str) -> Option<[u8; 32]>,
+        record_used: bool,
     ) -> Pending {
         let title_key = super::known::title_key_for_shaders(&shaders, graphics.as_deref());
         let key = super::known::warm_key_for_shaders(&title_key, &shaders, replace_lookup);
@@ -101,6 +120,7 @@ impl Pending {
         }
         Pending {
             screen: graphics.as_ref().is_some_and(|g| g.screen_pass()),
+            record_used,
             shaders,
             graphics,
             queue_state: AtomicU8::new(NOT_QUEUED),
@@ -216,7 +236,9 @@ impl Pending {
                 let began = Instant::now();
                 let made = HostPipeline::new(&self.shaders, self.graphics.as_deref());
                 let ms = began.elapsed().as_millis() as u64;
-                super::library::note_time(&self.key, ms);
+                if self.record_used {
+                    super::library::note_time(&self.key, ms);
+                }
                 if slow_log_ms().is_some_and(|limit| ms >= limit) {
                     // Timestamped like the presenter's fps lines, so a hitch
                     // in play can be matched with the pipeline behind it.
@@ -709,7 +731,7 @@ fn async_geometry_on() -> bool {
 pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     // Fast path: already resident (zero locks; one relaxed load once `used` is set).
     if let Some(made) = p.made.get() {
-        if !p.used.load(Ordering::Relaxed) && !p.used.swap(true, Ordering::Relaxed) {
+        if !p.used.load(Ordering::Relaxed) && !p.used.swap(true, Ordering::Relaxed) && p.record_used {
             super::library::note_used(&p.title_key);
         }
         return made.as_ref();
@@ -1267,7 +1289,7 @@ fn start(p: &Arc<Pending>, priority: u8) {
         return;
     }
     if !workers() {
-        if priority == REQUESTED && !p.used.swap(true, Ordering::AcqRel) {
+        if priority == REQUESTED && !p.used.swap(true, Ordering::AcqRel) && p.record_used {
             super::library::note_used(&p.title_key);
         }
         if p.queue_state.swap(MAKING, Ordering::AcqRel) == NOT_QUEUED {
@@ -1291,7 +1313,7 @@ fn start(p: &Arc<Pending>, priority: u8) {
         }
         first_use
     };
-    if first_use {
+    if first_use && p.record_used {
         super::library::note_used(&p.title_key);
     }
 }
@@ -1634,15 +1656,15 @@ mod tests {
         let ps = super::super::shader("pixel", b"pending-key-test-ps");
         let ps_masked = ps.masked(victory_shader::emit::PixelMask { position_row: Some(2) });
 
-        let plain = Pending::new_with_replace(vec![cs.clone()], None, |_, _| None);
+        let plain = Pending::new_with_replace(vec![cs.clone()], None, |_, _| None, true);
         assert_eq!(plain.title_key(), plain.key());
 
         let replaced_a = Pending::new_with_replace(vec![cs.clone()], None, |h, s| {
             (h == cs.hash && s == "compute").then_some([0x11; 32])
-        });
+        }, true);
         let replaced_b = Pending::new_with_replace(vec![cs.clone()], None, |h, s| {
             (h == cs.hash && s == "compute").then_some([0x22; 32])
-        });
+        }, true);
         assert_eq!(replaced_a.title_key(), plain.title_key());
         assert_eq!(replaced_b.title_key(), plain.title_key());
         assert_ne!(replaced_a.key(), plain.key());
@@ -1651,11 +1673,12 @@ mod tests {
 
         // Masked pixel twin keeps distinct title_key and ignores shader replacement.
         let g = GraphicsState::default();
-        let unmasked = Pending::new_with_replace(vec![ps.clone()], Some(Box::new(g.clone())), |_, _| None);
+        let unmasked = Pending::new_with_replace(vec![ps.clone()], Some(Box::new(g.clone())), |_, _| None, true);
         let masked_with_rep = Pending::new_with_replace(
             vec![ps_masked],
             Some(Box::new(g)),
             |h, s| (h == ps.hash && s == "pixel").then_some([0x33; 32]),
+            true,
         );
         assert_ne!(masked_with_rep.title_key(), unmasked.title_key());
         assert_eq!(masked_with_rep.title_key(), masked_with_rep.key());

@@ -906,7 +906,6 @@ pub(crate) struct Barrier {
 #[cfg(windows)]
 fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
     use windows::core::Interface;
-    let host = |r: This| crate::resource::host_resource(r).map(|h| h.as_raw().cast_const().cast());
     match b.kind {
         0 => {
             // A split barrier's first half: its second half transitions.
@@ -926,33 +925,49 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
                 last: u64::from(crate::host::legal_state(texture, wanted)),
             })
         }
-        1 => Some(Barrier {
-            first: if b.first.is_null() {
-                b.first
+        1 => {
+            let first = if b.first.is_null() {
+                None
             } else {
-                host(b.first)?
-            },
-            second: if b.second == 0 {
-                0
+                Some(crate::resource::host_resource(b.first)?)
+            };
+            let second = if b.second == 0 {
+                None
             } else {
-                host(b.second as This)? as u64
-            },
-            ..*b
-        }),
-        2 => Some(Barrier {
-            first: if b.first.is_null() {
-                b.first
+                Some(crate::resource::host_resource(b.second as This)?)
+            };
+            if let Some(h) = first {
+                list.keep(h);
+            }
+            if let Some(h) = second {
+                list.keep(h);
+            }
+            Some(Barrier {
+                first: first.map_or(b.first, |h| h.as_raw().cast_const().cast()),
+                second: second.map_or(0, |h| h.as_raw() as usize as u64),
+                ..*b
+            })
+        }
+        2 => {
+            let first = if b.first.is_null() {
+                None
             } else {
                 // A depth texture's unordered access is its colour twin's
                 // (the host gives the depth texture none): the barrier is
                 // on the texture shaders write.
-                match crate::resource::twin_resource(b.first) {
-                    Some(twin) => twin.as_raw().cast_const().cast(),
-                    None => host(b.first)?,
-                }
-            },
-            ..*b
-        }),
+                Some(match crate::resource::twin_resource(b.first) {
+                    Some(twin) => twin,
+                    None => crate::resource::host_resource(b.first)?,
+                })
+            };
+            if let Some(h) = first {
+                list.keep(h);
+            }
+            Some(Barrier {
+                first: first.map_or(b.first, |h| h.as_raw().cast_const().cast()),
+                ..*b
+            })
+        }
         _ => None,
     }
 }
@@ -3198,6 +3213,90 @@ mod tests {
         let release = |o: This| slot::<extern "system" fn(This) -> u32>(o, 0x10)(o);
         for object in [buffer, list, allocator] {
             assert_eq!(release(object), 0);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn host_barrier_retains_alias_and_uav_resources_without_partial_keep() {
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        let Ok(list) = host.new_list() else {
+            return;
+        };
+        // Wildcard (null) alias and UAV barriers succeed cleanly without retaining anything.
+        let alias_null = Barrier {
+            kind: 1,
+            flags: 0,
+            first: std::ptr::null(),
+            second: 0,
+            last: 0,
+        };
+        assert!(host_barrier(&list, &alias_null).is_some());
+        let uav_null = Barrier {
+            kind: 2,
+            flags: 0,
+            first: std::ptr::null(),
+            second: 0,
+            last: 0,
+        };
+        assert!(host_barrier(&list, &uav_null).is_some());
+        assert_eq!(list.kept_len(), 0);
+
+        let tex_a = crate::resource::test_texture_2d(64, 64, 28, 4); // R8G8B8A8_UNORM | ALLOW_UAV
+        let tex_b = crate::resource::test_texture_2d(64, 64, 28, 4);
+        let buffer = crate::resource::test_buffer(64);
+
+        // Partial failure (valid first texture, invalid buffer second) must not retain `tex_a`.
+        let alias_partial = Barrier {
+            kind: 1,
+            flags: 0,
+            first: tex_a,
+            second: buffer as usize as u64,
+            last: 0,
+        };
+        assert!(host_barrier(&list, &alias_partial).is_none());
+        assert_eq!(list.kept_len(), 0, "failed alias barrier must not retain first operand");
+
+        // Valid alias barrier retains both host textures.
+        let alias_ok = Barrier {
+            kind: 1,
+            flags: 0,
+            first: tex_a,
+            second: tex_b as usize as u64,
+            last: 0,
+        };
+        assert!(host_barrier(&list, &alias_ok).is_some());
+        assert_eq!(list.kept_len(), 2, "alias barrier must retain both host textures");
+
+        // Valid UAV barrier retains its host texture.
+        let uav_ok = Barrier {
+            kind: 2,
+            flags: 0,
+            first: tex_a,
+            second: 0,
+            last: 0,
+        };
+        assert!(host_barrier(&list, &uav_ok).is_some());
+        assert_eq!(list.kept_len(), 3, "UAV barrier must retain its host texture");
+
+        let uav_bad = Barrier {
+            kind: 2,
+            flags: 0,
+            first: buffer,
+            second: 0,
+            last: 0,
+        };
+        assert!(host_barrier(&list, &uav_bad).is_none());
+        assert_eq!(list.kept_len(), 3);
+
+        list.close();
+        list.reset();
+        assert_eq!(list.kept_len(), 0);
+        let release = |o: This| slot::<extern "system" fn(This) -> u32>(o, 0x10)(o);
+        for o in [tex_a, tex_b, buffer] {
+            assert_eq!(release(o), 0);
         }
     }
 }
