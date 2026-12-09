@@ -443,6 +443,10 @@ pub(crate) struct OwnedBuild {
     pub instance_descs_va: u64,
     pub geometries: Vec<OwnedGeometry>,
     pub postbuild: Vec<(u64, u32)>,
+    /// Put off to a later frame by the per-frame caps: built into a buffer
+    /// of its own, never over the one top levels already built name
+    /// ([`defer_fresh`]).
+    pub deferred: bool,
 }
 
 pub(crate) enum HwRtOp {
@@ -1823,6 +1827,7 @@ impl BlasLru {
                 instance_descs_va: b.instance_descs_va,
                 geometries: b.geometries.clone(),
                 postbuild: Vec::new(),
+                deferred: false,
             },
         );
     }
@@ -2133,6 +2138,22 @@ enum BlasJob {
     Build,
     Rehydrate,
     Refit,
+}
+
+/// Whether a job the per-frame caps put off is built into a buffer of its
+/// own when its frame comes (`VICTORY_HWRT_DEFER_FRESH=1`; off by default).
+/// Top levels built meanwhile name the structure there as it was, and D3D12
+/// wants a top level built again after a bottom level it names is built over;
+/// built over in place, an RX 9070 XT's device hung inside lifted queries.
+fn defer_fresh() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_HWRT_DEFER_FRESH").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!("hwrt: deferred BLAS jobs build into fresh buffers (VICTORY_HWRT_DEFER_FRESH=1)");
+        }
+        on
+    })
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -2691,6 +2712,8 @@ struct PreparedBlas<'a> {
     dest_va: u64,
     source_va: u64,
     was_update_req: bool,
+    /// [`OwnedBuild::deferred`] with [`defer_fresh`] on.
+    fresh: bool,
     flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS,
     geoms: Vec<D3D12_RAYTRACING_GEOMETRY_DESC>,
     /// The title's index buffer of each geometry ([`GeomKey`]).
@@ -4494,7 +4517,10 @@ impl HwRtManager {
                     {
                         let uf = src_entry.base_flags | PERFORM_UPDATE;
                         let us = src_entry.update_scratch;
-                        if pb.dest_va == pb.source_va && Arc::strong_count(src_entry) == 1 {
+                        if pb.fresh {
+                            // Never over a structure top levels name.
+                            RefitPlan::AllocDest(src_entry.clone())
+                        } else if pb.dest_va == pb.source_va && Arc::strong_count(src_entry) == 1 {
                             let a = src_entry.clone();
                             RefitPlan::Ready(a.clone(), a, uf, us)
                         } else if let Some(dst_entry) = map.get(&pb.dest_va)
@@ -4592,7 +4618,7 @@ impl HwRtManager {
                         update_scratch,
                         geom_keys,
                         host_geoms.len() as u32,
-                        false,
+                        pb.fresh,
                     ) else {
                         continue;
                     };
@@ -4684,7 +4710,8 @@ impl HwRtManager {
                 self.evict_over_budget(frame, &held);
             }
             let mut taken: HashMap<u64, usize> = HashMap::new();
-            for (key, b, job) in waiting.take(budget) {
+            for (key, mut b, job) in waiting.take(budget) {
+                b.deferred = true;
                 moved = true;
                 taken.insert(key, go.len());
                 let bytes = input_bytes(&b);
@@ -4893,6 +4920,7 @@ impl HwRtManager {
                     dest_va: b.dest_va,
                     source_va: b.source_va,
                     was_update_req,
+                    fresh: b.deferred && defer_fresh(),
                     flags,
                     geoms: host_geoms,
                     topology,
@@ -6192,6 +6220,7 @@ pub fn build_batched2(list: This, num_descs: u32, descs: *const XboxBatchedBuild
             instance_descs_va: if is_tlas { d.desc.inputs.descs } else { 0 },
             geometries,
             postbuild,
+            deferred: false,
         });
     }
     crate::list::record_hwrt(list, HwRtOp::Build(builds));
@@ -6248,6 +6277,7 @@ pub fn rehydrate_batched2(
             instance_descs_va: 0,
             geometries,
             postbuild: Vec::new(),
+            deferred: false,
         });
     }
     STATS[3].fetch_add(u64::from(num_descs), Ordering::Relaxed);
@@ -7057,6 +7087,7 @@ mod tests {
             instance_descs_va: 0,
             geometries: vec![OwnedGeometry::Aabbs { flags: 0, count: 1, start_address: 0x1000, stride: 24 }],
             postbuild: vec![(0x2000, 0)],
+            deferred: false,
         }
     }
 
@@ -7338,6 +7369,7 @@ mod tests {
             instance_descs_va: 0,
             geometries: Vec::new(),
             postbuild: Vec::new(),
+            deferred: false,
         };
         lru.asked(&mk(0x1000), 1);
         lru.asked(&mk(0x2000), 1);
