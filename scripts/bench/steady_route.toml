@@ -1,12 +1,12 @@
-# Steady gate route: teleport, then the DEFAULT bench's second (back) direction
-# at human speed, one way.
+# Steady gate route: teleport, then the fast route's LAST leg (south) at human speed.
 #
-# The default streaming bench measures idle at spawn, glides forward (leg 1),
-# then glides BACK with heading_offset 180, z_offset 0 (leg 2, the direction at
-# the end of the run that follows the street). This route teleports to the known
-# bookmark spot facing the fast route's direction-1 heading (90 deg), then does
-# that same second leg at 1.5 m/s for 40 s (ground level). No first leg, no
-# return leg. No vehicles/falls/collision changes/damage. One pass, no warm-up.
+# The fast street route's measured legs are spot_east, spot_west, spot_north,
+# spot_south. The one at the end of the run is spot_south: from y = 777.10 to
+# y = 477.10, i.e. -y, heading 180 (dx = sin(h), dy = cos(h), so h = 180 -> -y).
+# This route teleports to the known-safe bookmark spot facing south (180), then
+# does that same direction slowly: 1.5 m/s for 40 s = 60 m (y 477.1 -> 417.1),
+# ground level z_offset 0. No first leg, no return leg, no vehicles, no falls,
+# no collision changes, no damage. One measured pass, no warm-up lap.
 auto_enter_world = true
 world_settle_s = 6.0
 hour = 12
@@ -30,15 +30,14 @@ type = "free_player"
 exit_vehicle = true
 free_move_s = 1.0
 
-# Teleport to the known-safe bookmark spot, facing the fast route's direction 1
-# (90 deg). The default bench's second leg is then heading_offset 180 from here.
+# Known-safe bookmark spot, facing south (heading 180 = the fast run's last leg).
 [[step]]
 type = "teleport"
 name = "steady_start"
 x = -661.28
 y = 477.1
 z = 3.3
-heading = 90.0
+heading = 180.0
 
 [[step]]
 type = "hold"
@@ -52,16 +51,20 @@ name = "steady_idle"
 settle_s = 2.0
 seconds = 8.0
 
-# The default bench's second direction at human speed: heading_offset 180
-# (~270 deg, back down the street), z_offset 0 ground level, 1.5 m/s for 40 s.
+# The fast run's last direction (south/-y) at human speed: 60 m, 40 s.
 [[step]]
 type = "glide"
-name = "steady_second_direction"
-heading_offset = 180.0
+name = "steady_south"
+x = -661.28
+y = 477.1
+z = 3.3
+to_x = -661.28
+to_y = 417.1
+to_z = 3.3
 z_offset = 0.0
 speed = 1.5
-seconds = 40.0
-settle_s = 0.5
+distance = 60.0
+settle_s = 0.0
 measure = true
 exit_vehicle = false
 free_move_s = 0.0
