@@ -45,6 +45,11 @@ mod flash;
 mod flashrec;
 #[cfg(windows)]
 mod bake;
+/// GPU BC decode (`VICTORY_GPU_BC=1`, off by default): BC1/BC3/BC4/BC5
+/// blocks decoded to RGBA8 by a hand-written compute pass, with the CPU
+/// reference decoder as the fallback. The pass is built, compiled and
+/// dispatched here; no upload path calls it yet (see the module doc).
+pub mod bc_decode;
 #[cfg(windows)]
 mod cores;
 pub mod descriptor;
