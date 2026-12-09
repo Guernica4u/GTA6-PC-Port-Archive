@@ -165,6 +165,11 @@ pub struct Options {
     /// Each list sent on its own, waited for and logged as it goes, so a card
     /// lost names the list it was lost in (`--trace`, `VICTORY_REPLAY_TRACE=1`).
     pub trace: bool,
+    /// The list (by its place in the frame) whose every command is logged
+    /// before the frame runs: what it is, its pipeline, and the arguments it
+    /// is given (`--trace-list`, `VICTORY_REPLAY_TRACE_LIST`). Implies
+    /// [`Self::trace`], so a card lost names the list.
+    pub trace_list: Option<u32>,
     /// Where the memory the capture took from behind root views comes from:
     /// the capture's bytes ([`Memory::Captured`]), a buffer of zeros, or none
     /// (the buffers the capture recorded, as before the memory was taken):
@@ -291,6 +296,9 @@ impl Default for Options {
             breadcrumbs: false,
             pokes: Vec::new(),
             trace: std::env::var("VICTORY_REPLAY_TRACE").is_ok_and(|v| v.trim() == "1"),
+            trace_list: std::env::var("VICTORY_REPLAY_TRACE_LIST")
+                .ok()
+                .and_then(|v| v.trim().parse().ok()),
             memory: Memory::from_env(),
         }
     }
@@ -2304,6 +2312,143 @@ impl Player {
         )
     }
 
+    /// Logs every command of a list as it is put into the replayed list: what
+    /// runs, with which pipeline, and the arguments it is given
+    /// (`--trace-list`): the command a card is lost in is the last one logged
+    /// (the whole list is one execution, so what the card last ran is the
+    /// riskiest of them, which its arguments show).
+    fn trace_commands(&self, place: usize, cmds: &[Cmd]) {
+        for (i, c) in cmds.iter().enumerate() {
+            tracing::info!("replay: list {place} command {i}: {}", self.command_text(c));
+        }
+    }
+
+    /// One command for `--trace-list`: its kind, pipeline where it has one,
+    /// and the arguments that matter (root constants, an indirect's arguments,
+    /// a copy's resources, dispatch and draw counts).
+    fn command_text(&self, c: &Cmd) -> String {
+        let words = |all: &[u32]| {
+            let first: Vec<String> = all.iter().take(8).map(|w| format!("{w:#x}")).collect();
+            if all.len() > 8 {
+                format!("{} … ({} words)", first.join(", "), all.len())
+            } else {
+                first.join(", ")
+            }
+        };
+        match c {
+            Cmd::Pipeline { pso } => format!("pipeline {pso} \"{}\"", self.pipeline_name(*pso)),
+            Cmd::RootSignature { graphics, root } => format!(
+                "{} root signature {root}",
+                if *graphics { "graphics" } else { "compute" }
+            ),
+            Cmd::Heaps { heaps } => format!("heaps {heaps:?}"),
+            Cmd::Table {
+                graphics,
+                param,
+                heap,
+                slot,
+            } => format!(
+                "{} table param {param} heap {heap} slot {slot}",
+                if *graphics { "graphics" } else { "compute" }
+            ),
+            Cmd::Constants {
+                graphics,
+                param,
+                offset,
+                values,
+            } => format!(
+                "{} constants param {param} offset {offset}: [{}]",
+                if *graphics { "graphics" } else { "compute" },
+                words(values)
+            ),
+            Cmd::RootView {
+                graphics,
+                kind,
+                param,
+                va,
+            } => format!(
+                "{} root view kind {kind} param {param} {va:?}",
+                if *graphics { "graphics" } else { "compute" }
+            ),
+            Cmd::Dispatch { groups } => format!("dispatch groups {groups:?}"),
+            Cmd::DispatchMesh { groups } => format!("mesh dispatch groups {groups:?}"),
+            Cmd::Draw {
+                vertices,
+                instances,
+                first,
+                first_instance,
+            } => format!(
+                "draw {vertices} vertices from {first}, {instances} instances from {first_instance}"
+            ),
+            Cmd::DrawIndexed {
+                indices,
+                instances,
+                first,
+                base,
+                first_instance,
+            } => format!(
+                "indexed draw {indices} indices from {first} base {base}, {instances} instances from {first_instance}"
+            ),
+            Cmd::Indirect {
+                signature,
+                most,
+                args,
+                at,
+                count,
+                count_at,
+            } => format!(
+                "indirect signature {signature} at most {most} arguments of buffer {args} at {at:#x}{}",
+                if *count == 0 {
+                    String::new()
+                } else {
+                    format!(", count of buffer {count} at {count_at:#x}")
+                }
+            ),
+            Cmd::CopyBuffer {
+                dst,
+                dst_at,
+                src,
+                src_at,
+                len,
+            } => format!("copy {len} bytes {src} at {src_at:#x} -> {dst} at {dst_at:#x}"),
+            Cmd::CopyResource { dst, src } => format!("copy {src} -> {dst}"),
+            Cmd::CopyTexture { dst, src, .. } => format!("copy texture {src:?} -> {dst:?}"),
+            Cmd::Barriers { all } => format!("{} barriers", all.len()),
+            Cmd::Enhanced { globals, buffers, textures } => format!(
+                "enhanced barriers: {} global, {} buffer, {} texture",
+                globals.len(),
+                buffers.len(),
+                textures.len()
+            ),
+            Cmd::Targets { colors, depth } => format!(
+                "targets: {} colours, depth {}",
+                colors.len(),
+                depth.is_some()
+            ),
+            Cmd::ClearDepth { .. } => "clear depth".to_string(),
+            Cmd::ClearTarget { .. } => "clear target".to_string(),
+            Cmd::WriteImmediate { all } => format!("{} immediate writes", all.len()),
+            Cmd::IndexBuffer { view } => format!("index buffer {view:?}"),
+            Cmd::VertexBuffers { start, count, views } => {
+                format!("vertex buffers from {start} ({count}): {}", views.as_ref().map_or(0, Vec::len))
+            }
+            Cmd::Viewports { all } => format!("{} viewports", all.len()),
+            Cmd::Scissors { all } => format!("{} scissors", all.len()),
+            Cmd::Topology { kind } => format!("topology {kind}"),
+            Cmd::BlendFactor { factor } => format!("blend factor {factor:?}"),
+            Cmd::StencilRef { value } => format!("stencil ref {value}"),
+            Cmd::DepthBounds { min, max } => format!("depth bounds {min}..{max}"),
+            Cmd::Discard { res, .. } => format!("discard {res}"),
+            Cmd::BeginQuery { heap, kind, index } => format!("begin query {heap} kind {kind} index {index}"),
+            Cmd::EndQuery { heap, kind, index } => format!("end query {heap} kind {kind} index {index}"),
+            Cmd::ResolveQuery { heap, kind, first, count, dst, at } => format!(
+                "resolve queries {heap} kind {kind} from {first} ({count}) -> buffer {dst} at {at:#x}"
+            ),
+            Cmd::Resolve { dst, src, .. } => format!("resolve {src} -> {dst}"),
+            Cmd::ResolveRegion { dst, src, .. } => format!("resolve region {src:?} -> {dst}"),
+        }
+    }
+
     /// The program names of the title's shaders of a pipeline (`names.txt`).
     fn program_names(&self, p: &wire::Pipeline) -> Vec<&str> {
         p.name
@@ -4155,45 +4300,82 @@ impl Player {
         )?;
         let mut next = 0u32;
         let mut steps = Vec::new();
+        let mut place = 0usize;
+        let mut put_ahead = 0usize;
         for (i, lists) in submits.iter().enumerate() {
             let parts = self.delta_parts.get(i).filter(|p| !p.is_empty());
-            let delta = match (parts, &self.deltas) {
-                (Some(parts), Some(from)) => {
-                    let open = self.open(&heap, &mut next)?;
-                    // SAFETY: an open list; live buffers.
-                    unsafe {
-                        let mut seen = HashSet::new();
-                        let mut after = Vec::new();
-                        let mut merges = Vec::new();
-                        for (d, at) in parts {
-                            let Some(ob) = self.objects.get(&d.res) else {
-                                continue;
-                            };
-                            if self.merging && self.card_writes.contains(&d.res) {
-                                merges.push((d.res, d.at, *at, d.len));
-                                continue;
+            // The arguments this submission's indirect commands read: the
+            // bytes its next boundary brings are put in before it (see
+            // [`args_put_ahead`]), as a replay may not reproduce the write.
+            let ahead: Vec<(u32, u64, u64, u64)> = match (&self.deltas, self.delta_parts.get(i + 1)) {
+                (Some(_), Some(next_parts)) => {
+                    let mut args = Vec::new();
+                    for cmds in lists {
+                        for c in cmds {
+                            // Only where the frame's card writes: an argument
+                            // buffer the CPU writes between submissions is
+                            // already right from this submission's copies.
+                            if let Some(a) = indirect_arguments(&self.frame.signatures, c)
+                                && self.card_writes.contains(&a.0)
+                            {
+                                args.push(a);
                             }
-                            open.1.CopyBufferRegion(&ob.res, d.at, from, *at, d.len);
-                            if seen.insert(d.res) {
-                                // Back to the common state by itself, for
-                                // lists in the same submission.
-                                after.push(gpu::transition(&ob.res, ALL, COPY_DEST, COMMON));
-                            }
-                        }
-                        barriers(&open.1, &after);
-                        if !merges.is_empty() {
-                            self.wait_for_all(&open.1);
-                            self.merge_all(&open.1, from.GetGPUVirtualAddress(), &merges);
-                            self.wait_for_all(&open.1);
                         }
                     }
-                    Some(self.close(open, &heap, &mut next, Vec::new())?)
+                    args_put_ahead(&args, next_parts, parts.map_or(&[], Vec::as_slice))
+                }
+                _ => Vec::new(),
+            };
+            put_ahead += ahead.len();
+            let delta = match &self.deltas {
+                Some(from) if parts.is_some() || !ahead.is_empty() => {
+                let open = self.open(&heap, &mut next)?;
+                // SAFETY: an open list; live buffers.
+                unsafe {
+                    let mut seen = HashSet::new();
+                    let mut after = Vec::new();
+                    let mut merges = Vec::new();
+                    for (d, at) in parts.into_iter().flatten() {
+                        let Some(ob) = self.objects.get(&d.res) else {
+                            continue;
+                        };
+                        if self.merging && self.card_writes.contains(&d.res) {
+                            merges.push((d.res, d.at, *at, d.len));
+                            continue;
+                        }
+                        open.1.CopyBufferRegion(&ob.res, d.at, from, *at, d.len);
+                        if seen.insert(d.res) {
+                            // Back to the common state by itself, for lists
+                            // in the same submission.
+                            after.push(gpu::transition(&ob.res, ALL, COPY_DEST, COMMON));
+                        }
+                    }
+                    for (res, at, len, from_at) in &ahead {
+                        let Some(ob) = self.objects.get(res) else {
+                            continue;
+                        };
+                        open.1.CopyBufferRegion(&ob.res, *at, from, *from_at, *len);
+                        if seen.insert(*res) {
+                            after.push(gpu::transition(&ob.res, ALL, COPY_DEST, COMMON));
+                        }
+                    }
+                    barriers(&open.1, &after);
+                    if !merges.is_empty() {
+                        self.wait_for_all(&open.1);
+                        self.merge_all(&open.1, from.GetGPUVirtualAddress(), &merges);
+                        self.wait_for_all(&open.1);
+                    }
+                }
+                Some(self.close(open, &heap, &mut next, Vec::new())?)
                 }
                 _ => None,
             };
             let mut built = Vec::new();
             for cmds in lists {
                 let open = self.open(&heap, &mut next)?;
+                if o.trace_list == Some(place as u32) {
+                    self.trace_commands(place, cmds);
+                }
                 let stamps = self.translate(
                     &open.1,
                     cmds,
@@ -4202,8 +4384,14 @@ impl Player {
                     o.wait_all,
                 );
                 built.push(self.close(open, &heap, &mut next, stamps)?);
+                place += 1;
             }
             steps.push((delta, built));
+        }
+        if put_ahead > 0 {
+            tracing::info!(
+                "replay: {put_ahead} copies of indirect arguments from the submission's next boundary are put in before it runs"
+            );
         }
         // Between submissions that are sent as one: everything waits. A list
         // each: one cannot stand twice in a submission.
@@ -5811,6 +5999,61 @@ fn root_memory_at(root_memory: &HashMap<(u32, u64), RootBytes>, res: u32, offset
         .map(|bytes| if bytes.zeros { 0 } else { bytes.gpu })
 }
 
+/// The arguments an indirect command reads from a buffer: `(buffer, at,
+/// bytes)`, as many of its signature's arguments as it may run (`most`).
+fn indirect_arguments(signatures: &[wire::Signature], command: &Cmd) -> Option<(u32, u64, u64)> {
+    let Cmd::Indirect {
+        signature,
+        most,
+        args,
+        at,
+        ..
+    } = command
+    else {
+        return None;
+    };
+    let stride = signatures.iter().find(|s| s.id == *signature)?.stride;
+    let bytes = u64::from((*most).min(1024)).saturating_mul(u64::from(stride));
+    (bytes > 0).then_some((*args, *at, bytes))
+}
+
+/// The copies that put the bytes a submission's next boundary holds into the
+/// memory its indirect commands read: `(buffer, at, len, from)`, where `from`
+/// is the byte in the replayed `deltas.bin` buffer. The frame's own compute
+/// passes write an indirect command's arguments during the submission that
+/// reads them; a replay may not reproduce that write (the frame's descriptor
+/// heaps may not all be replayed, and those writes go through them), so the
+/// capture's own bytes — what the CPU saw at the next boundary, after the
+/// writes — are put in before the submission runs. Nothing else of the next
+/// boundary's state is put in early, and a range the submission's own copies
+/// of what the CPU wrote already hold is not taken from the next boundary
+/// (that would be a later write, not this submission's arguments).
+fn args_put_ahead(
+    args: &[(u32, u64, u64)],
+    next: &[(wire::Delta, u64)],
+    before: &[(wire::Delta, u64)],
+) -> Vec<(u32, u64, u64, u64)> {
+    let covered = |res: u32, at: u64, bytes: u64| {
+        before.iter().any(|(d, _)| {
+            d.res == res && at < d.at + d.len && d.at < at + bytes
+        })
+    };
+    let mut out = Vec::new();
+    for &(res, at, bytes) in args {
+        for (d, from) in next {
+            if d.res != res {
+                continue;
+            }
+            let lo = at.max(d.at);
+            let hi = (at + bytes).min(d.at + d.len);
+            if lo < hi && !covered(res, lo, hi - lo) {
+                out.push((res, lo, hi - lo, from + (lo - d.at)));
+            }
+        }
+    }
+    out
+}
+
 /// Whether a root view of the buffer `key` (resource and offset) is an
 /// unordered-access one: its memory has to be in the card's, which shaders
 /// may write (upload memory they may not). Otherwise the PC's memory does,
@@ -6284,6 +6527,59 @@ mod tests {
         // Another offset of the same buffer is not this root view's memory.
         assert!(!key_is_uav(&commands, (241, 8)));
         assert!(!key_is_uav(&commands, (54719, 0)));
+    }
+
+    #[test]
+    fn an_indirect_command_says_what_it_reads() {
+        let sig = wire::Signature {
+            id: 54707,
+            stride: 12,
+            args: vec![[2, 0, 0, 0]],
+            root: 0,
+        };
+        let c = Cmd::Indirect {
+            signature: 54707,
+            most: 1,
+            args: 239,
+            at: 0x2a40480,
+            count: 0,
+            count_at: 0,
+        };
+        assert_eq!(
+            indirect_arguments(std::slice::from_ref(&sig), &c),
+            Some((239, 0x2a40480, 12))
+        );
+        // An unknown signature says nothing.
+        assert_eq!(indirect_arguments(&[], &c), None);
+        // Not an indirect command at all.
+        assert_eq!(
+            indirect_arguments(&[sig], &Cmd::Dispatch { groups: [1, 1, 1] }),
+            None
+        );
+    }
+
+    #[test]
+    fn the_arguments_of_a_submission_come_from_its_next_boundary() {
+        let d = |res, at, len| wire::Delta {
+            res,
+            at,
+            len,
+            file: 0,
+        };
+        let args = [(239u32, 0x2a40480u64, 12u64)];
+        // What the frame's own compute wrote during the submission is what
+        // the CPU saw at the next boundary: from its copy.
+        let next = [(d(239, 0x2a40000, 0x1000), 0x9000u64)];
+        assert_eq!(
+            args_put_ahead(&args, &next, &[]),
+            vec![(239, 0x2a40480, 12, 0x9000 + 0x480)]
+        );
+        // A range this submission's own copies of what the CPU wrote already
+        // hold is not taken from the next boundary (a later write).
+        let before = [(d(239, 0x2a40400, 0x200), 0u64)];
+        assert!(args_put_ahead(&args, &next, &before).is_empty());
+        // Another buffer is nothing to it.
+        assert!(args_put_ahead(&args, &[(d(241, 0, 0x1000), 0u64)], &[]).is_empty());
     }
 
     #[test]
