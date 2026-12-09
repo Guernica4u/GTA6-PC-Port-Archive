@@ -2485,6 +2485,9 @@ fn say_drained() {
             shader_cache_misses = translations.misses,
             shader_cache_evictions = translations.evictions,
             shader_cache_reloads = translations.reloads,
+            shader_cache_leased_mb = translations.leased_bytes >> 20,
+            shader_cache_leased_high_water_mb = translations.leased_high_water_bytes >> 20,
+            shader_cache_over_budget_ms = translations.over_budget_ms,
             made_by_title_threads = MADE_HERE.load(Ordering::Relaxed),
             created_in_play = from_blob.n + compiled.n,
             created_in_play_from_blob = from_blob.n,
@@ -2801,8 +2804,10 @@ mod tests {
             stage,
             hash: name.to_owned(),
             container: Default::default(),
-            translated: OnceLock::new(),
-            quad: OnceLock::new(),
+            key: [0; 32],
+            making: [const { std::sync::Mutex::new(()) }; 2],
+            failed: std::sync::atomic::AtomicU8::new(0),
+            inline: None,
         })
     }
 

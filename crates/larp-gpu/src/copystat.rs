@@ -723,7 +723,10 @@ fn log_memory() {
         misses = cache.misses,
         evictions = cache.evictions,
         reloads = cache.reloads,
-        "shader translation cache (capacity_mib 0/unbounded is the default; entries and bytes include leased translations, which may exceed a set budget)"
+        leased_mb = cache.leased_bytes >> 20,
+        leased_high_water_mb = cache.leased_high_water_bytes >> 20,
+        over_budget_ms = cache.over_budget_ms,
+        "shader translation cache (capacity_mib 0/unbounded is the default; a soft bound: entries and bytes include leased translations, which may exceed a set budget)"
     );
     tracing::debug!(
         "memory of textures: {} title textures have no host copy yet ({:.0} MB of title memory); \

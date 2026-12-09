@@ -135,6 +135,14 @@ pub struct TranslationCacheStats {
     /// Requests for a translation that had been evicted, and had to be made
     /// again.
     pub reloads: u64,
+    /// Bytes held by entries a user currently leases. They can take [`Self::bytes`]
+    /// past [`Self::capacity_bytes`]: the budget bounds eviction, not live users.
+    pub leased_bytes: u64,
+    /// The highest [`Self::leased_bytes`] seen at a stats sample since the start.
+    pub leased_high_water_bytes: u64,
+    /// Milliseconds, sampled at each stats call, during which [`Self::bytes`]
+    /// was above a positive [`Self::capacity_bytes`] (leased entries included).
+    pub over_budget_ms: u64,
 }
 
 struct Entry<V> {
@@ -164,6 +172,12 @@ pub(crate) struct Cache<K, V> {
     misses: u64,
     evictions: u64,
     reloads: u64,
+    /// Highest leased bytes seen at a stats sample.
+    leased_high_water: u64,
+    /// When the bytes first went above a positive capacity, for the sampled
+    /// over-budget duration.
+    over_budget_since: Option<std::time::Instant>,
+    over_budget_ms: u64,
 }
 
 impl<K: Copy + Eq + Hash, V> Cache<K, V> {
@@ -179,6 +193,9 @@ impl<K: Copy + Eq + Hash, V> Cache<K, V> {
             misses: 0,
             evictions: 0,
             reloads: 0,
+            leased_high_water: 0,
+            over_budget_since: None,
+            over_budget_ms: 0,
         }
     }
 
@@ -266,7 +283,28 @@ impl<K: Copy + Eq + Hash, V> Cache<K, V> {
         (bytes, removed)
     }
 
-    pub(crate) fn stats(&self) -> TranslationCacheStats {
+    pub(crate) fn stats(&mut self) -> TranslationCacheStats {
+        // A lease is a second strong reference; the entry's own Arc is the
+        // first. Sample under the same lock as the map, so the count is a
+        // consistent snapshot.
+        let leased_bytes = self
+            .entries
+            .values()
+            .filter(|entry| Arc::strong_count(&entry.value) > 1)
+            .map(|entry| entry.bytes)
+            .sum::<u64>();
+        self.leased_high_water = self.leased_high_water.max(leased_bytes);
+        // Sampled duration above a positive budget: the memory line calls this
+        // on an interval, so this is a gauge, not an exact clock.
+        let now = std::time::Instant::now();
+        if self.capacity > 0 && self.bytes > self.capacity {
+            if let Some(since) = self.over_budget_since {
+                self.over_budget_ms += u64::try_from(now.duration_since(since).as_millis()).unwrap_or(u64::MAX);
+            }
+            self.over_budget_since = Some(now);
+        } else if let Some(since) = self.over_budget_since.take() {
+            self.over_budget_ms += u64::try_from(now.duration_since(since).as_millis()).unwrap_or(u64::MAX);
+        }
         TranslationCacheStats {
             entries: self.entries.len() as u64,
             bytes: self.bytes,
@@ -275,6 +313,9 @@ impl<K: Copy + Eq + Hash, V> Cache<K, V> {
             misses: self.misses,
             evictions: self.evictions,
             reloads: self.reloads,
+            leased_bytes,
+            leased_high_water_bytes: self.leased_high_water,
+            over_budget_ms: self.over_budget_ms,
         }
     }
 
@@ -443,8 +484,8 @@ pub(crate) fn reclaim_unleased(target: u64) -> u64 {
 
 /// What the cache holds now and has done since the start.
 pub(crate) fn stats() -> TranslationCacheStats {
-    let cache = cache();
-    match cache.as_ref() {
+    let mut cache = cache();
+    match cache.as_mut() {
         Some(cache) => cache.stats(),
         None => TranslationCacheStats {
             capacity_bytes: capacity(),
@@ -618,6 +659,29 @@ mod tests {
         let _held = lease.clone();
         assert_eq!(cache.reclaim_unleased(0).0, 0);
         assert!(cache.contains(1));
+    }
+
+    #[test]
+    fn stats_report_leased_bytes_high_water_and_over_budget_time() {
+        let mut cache = Cache::new(100);
+        let first = cache.insert(1u32, value(1, 60), 60);
+        let stats = cache.stats();
+        assert_eq!(stats.leased_bytes, 60);
+        assert_eq!(stats.leased_high_water_bytes, 60);
+        // Both entries are leased, so the budget cannot evict either and the
+        // cache is over it with live bytes.
+        let second = cache.insert(2u32, value(2, 60), 60);
+        let stats = cache.stats();
+        assert_eq!(stats.bytes, 120);
+        assert_eq!(stats.leased_bytes, 120);
+        assert_eq!(stats.leased_high_water_bytes, 120);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let stats = cache.stats();
+        assert!(stats.over_budget_ms >= 1, "sampled over-budget time: {}", stats.over_budget_ms);
+        drop((first, second));
+        // With the leases gone the cache can evict back under the budget.
+        let stats = cache.stats();
+        assert_eq!(stats.leased_bytes, 0);
     }
 
     #[test]

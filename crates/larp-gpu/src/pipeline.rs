@@ -349,8 +349,6 @@ impl Shader {
                      since they met"
                 );
             }
-            KEPT[2].fetch_add(1, Ordering::Relaxed);
-            KEPT[3].fetch_add(t.host.dxil.len() as u64, Ordering::Relaxed);
         }
         match &done {
             Ok(t) => tracing::trace!(
