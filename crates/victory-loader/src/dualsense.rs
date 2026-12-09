@@ -28,6 +28,8 @@
 
 use std::sync::{Condvar, Mutex};
 
+use victory_core::pad::TriggerStrength;
+
 /// A trigger effect, as the title describes it (the PS5 build's modes).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Trigger {
@@ -164,6 +166,65 @@ pub fn encode(effect: Trigger) -> [u8; 11] {
         }
     }
     out
+}
+
+/// `effect` at the player's trigger strength (the F1 menu's Trigger strength,
+/// `VICTORY_DS_TRIGGER_STRENGTH`; after gamingwithhomie/larp 018661f): each
+/// resistance or vibration level scaled, zones and positions kept, an effect
+/// that was on kept on; at Off, the trigger free.
+#[must_use]
+pub fn scaled(effect: Trigger, strength: TriggerStrength) -> Trigger {
+    if strength == TriggerStrength::Off {
+        return Trigger::Off;
+    }
+    let s = |level: u8| strength.scale(level);
+    match effect {
+        Trigger::Off => Trigger::Off,
+        Trigger::Feedback { position, strength } => Trigger::Feedback {
+            position,
+            strength: s(strength),
+        },
+        Trigger::Weapon { start, end, strength } => Trigger::Weapon {
+            start,
+            end,
+            strength: s(strength),
+        },
+        Trigger::Vibration {
+            position,
+            amplitude,
+            frequency,
+        } => Trigger::Vibration {
+            position,
+            amplitude: s(amplitude),
+            frequency,
+        },
+        Trigger::MultiFeedback(zones) => Trigger::MultiFeedback(zones.map(s)),
+        Trigger::MultiVibration {
+            frequency,
+            amplitudes,
+        } => Trigger::MultiVibration {
+            frequency,
+            amplitudes: amplitudes.map(s),
+        },
+        Trigger::Slope {
+            start,
+            end,
+            start_strength,
+            end_strength,
+        } => Trigger::Slope {
+            start,
+            end,
+            start_strength: s(start_strength),
+            end_strength: s(end_strength),
+        },
+    }
+}
+
+/// The triggers the pad is sent for the title's effects `title`: those
+/// effects at the player's trigger strength.
+#[must_use]
+pub fn triggers_to_send(title: [Option<Trigger>; 2], strength: TriggerStrength) -> [Option<Trigger>; 2] {
+    title.map(|t| t.map(|t| scaled(t, strength)))
 }
 
 /// What the controller should show; `None` where the title has not said.
@@ -632,6 +693,14 @@ pub fn show(out: Output) {
     }
 }
 
+/// Writes the latest output again, as the trigger settings now make it (a
+/// trigger setting changed in the menu).
+#[cfg(windows)]
+fn refresh() {
+    WANTED.lock().unwrap_or_else(|e| e.into_inner()).1 = false;
+    CHANGED.notify_one();
+}
+
 /// How long to wait for an output change before looking for the controller
 /// again while none is open.
 #[cfg(windows)]
@@ -785,6 +854,7 @@ pub fn report_for(d: &Device, out: &Output, seq: u8, speaker: bool) -> Vec<u8> {
 pub fn start() {
     const NONE: &str = "Sony pad: no DualSense or DualShock 4 found over HID; light bar and trigger effects are not shown";
     STARTED.store(true, std::sync::atomic::Ordering::Release);
+    victory_core::pad::on_trigger_settings_changed(refresh);
     let spawned = std::thread::Builder::new()
         .name("victory-sony-pad".into())
         .spawn(|| {
@@ -853,6 +923,7 @@ pub fn start() {
                     // per connection, before the first colour.
                     let mut written = Ok(());
                     let mut out = out;
+                    out.triggers = triggers_to_send(out.triggers, victory_core::pad::trigger_strength());
                     if d.kind == Kind::DualSense {
                         if !released {
                             written = handle.write(&light_bar_release_report(d, next_seq()));
@@ -907,6 +978,45 @@ mod tests {
         assert_eq!(at_connect[1] & 0x04, 0);
         let ds4 = released(Kind::DualShock4, Some(LIGHT_BAR_DEFAULT));
         assert_eq!(ds4.triggers, [None, None]);
+    }
+
+    /// A weaker strength scales every kind of effect's levels and keeps its
+    /// zones; Off frees the trigger.
+    #[test]
+    fn the_trigger_strength_scales_every_effect() {
+        use victory_core::pad::TriggerStrength::{Medium, Off, Strong, Weak};
+        let weapon = Trigger::Weapon { start: 2, end: 6, strength: 8 };
+        assert_eq!(scaled(weapon, Strong), weapon);
+        assert_eq!(scaled(weapon, Medium), Trigger::Weapon { start: 2, end: 6, strength: 6 });
+        assert_eq!(scaled(weapon, Weak), Trigger::Weapon { start: 2, end: 6, strength: 3 });
+        assert_eq!(scaled(weapon, Off), Trigger::Off);
+        assert_eq!(
+            scaled(Trigger::Feedback { position: 3, strength: 1 }, Weak),
+            Trigger::Feedback { position: 3, strength: 1 },
+            "an effect that is on stays on"
+        );
+        assert_eq!(
+            scaled(Trigger::Vibration { position: 0, amplitude: 6, frequency: 40 }, Weak),
+            Trigger::Vibration { position: 0, amplitude: 2, frequency: 40 }
+        );
+        assert_eq!(
+            scaled(Trigger::MultiFeedback([0, 0, 0, 0, 0, 0, 2, 3, 2, 8]), Medium),
+            Trigger::MultiFeedback([0, 0, 0, 0, 0, 0, 2, 2, 2, 6])
+        );
+        assert_eq!(
+            scaled(Trigger::MultiVibration { frequency: 42, amplitudes: [0, 0, 0, 0, 0, 0, 0, 2, 8, 0] }, Weak),
+            Trigger::MultiVibration { frequency: 42, amplitudes: [0, 0, 0, 0, 0, 0, 0, 1, 3, 0] }
+        );
+        assert_eq!(
+            scaled(Trigger::Slope { start: 1, end: 7, start_strength: 0, end_strength: 8 }, Medium),
+            Trigger::Slope { start: 1, end: 7, start_strength: 0, end_strength: 6 }
+        );
+        // The encodings keep their zones: only the forces change.
+        let full = encode(Trigger::MultiFeedback([0, 0, 0, 0, 0, 0, 2, 3, 2, 8]));
+        let weak = encode(scaled(Trigger::MultiFeedback([0, 0, 0, 0, 0, 0, 2, 3, 2, 8]), Weak));
+        assert_eq!((full[0], full[1..3].to_vec()), (weak[0], weak[1..3].to_vec()));
+        // Triggers the title has not set stay unset.
+        assert_eq!(triggers_to_send([None, Some(weapon)], Off), [None, Some(Trigger::Off)]);
     }
 
     #[test]

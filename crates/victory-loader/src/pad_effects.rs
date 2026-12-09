@@ -186,6 +186,8 @@ pub unsafe fn apply_asked(base: usize, size: usize) {
         dualsense::start();
     }
     if dualsense_on {
+        // The F1 menu's trigger settings (strength, trigger rumble) apply.
+        victory_core::pad::show_trigger_settings();
         // SAFETY: as for this function.
         unsafe { crate::vehicle_notch::install(base, size, LOG.load(Ordering::Relaxed)) };
         // SAFETY: as for this function.

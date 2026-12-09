@@ -336,6 +336,172 @@ pub fn letter_in_layout(letter: u8, scan_to_vk: impl Fn(u32) -> u32) -> u8 {
     }
 }
 
+/// How hard a DualSense's adaptive triggers push back (the F1 menu's Trigger
+/// strength, `VICTORY_DS_TRIGGER_STRENGTH`; after gamingwithhomie/larp
+/// 018661f): the title's effects as they are, about two thirds, about a
+/// third, or none at all. The overlay sets it, the pad's writer reads it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum TriggerStrength {
+    /// The title's own effects (the default).
+    #[default]
+    Strong = 0,
+    Medium = 1,
+    Weak = 2,
+    /// No adaptive trigger effects: the triggers stay free.
+    Off = 3,
+}
+
+impl TriggerStrength {
+    pub const ALL: [TriggerStrength; 4] =
+        [TriggerStrength::Strong, TriggerStrength::Medium, TriggerStrength::Weak, TriggerStrength::Off];
+
+    /// The strength's code, as `overlay.txt` and `VICTORY_DS_TRIGGER_STRENGTH` spell it.
+    #[must_use]
+    pub fn code(self) -> &'static str {
+        match self {
+            TriggerStrength::Strong => "strong",
+            TriggerStrength::Medium => "medium",
+            TriggerStrength::Weak => "weak",
+            TriggerStrength::Off => "off",
+        }
+    }
+
+    /// The strength's name in the menu.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            TriggerStrength::Strong => "Strong (the game's)",
+            TriggerStrength::Medium => "Medium",
+            TriggerStrength::Weak => "Weak",
+            TriggerStrength::Off => "Off",
+        }
+    }
+
+    /// The strength `code` names (`strong`/`full`/`high`, `medium`/`med`,
+    /// `weak`/`low`, `off`/`0`/`none`), case and spaces ignored.
+    #[must_use]
+    pub fn parse(code: &str) -> Option<Self> {
+        match code.trim().to_ascii_lowercase().as_str() {
+            "strong" | "full" | "high" | "1" | "on" => Some(TriggerStrength::Strong),
+            "medium" | "med" => Some(TriggerStrength::Medium),
+            "weak" | "low" => Some(TriggerStrength::Weak),
+            "off" | "0" | "none" => Some(TriggerStrength::Off),
+            _ => None,
+        }
+    }
+
+    const fn from_u8(v: u8) -> Self {
+        match v {
+            1 => TriggerStrength::Medium,
+            2 => TriggerStrength::Weak,
+            3 => TriggerStrength::Off,
+            _ => TriggerStrength::Strong,
+        }
+    }
+
+    /// A trigger effect's strength or amplitude `level` (1 to 8; 0 is none)
+    /// at this strength: Medium about two thirds and Weak about a third,
+    /// rounded up so an effect that is on stays on (at least 1); Off is 0.
+    #[must_use]
+    pub fn scale(self, level: u8) -> u8 {
+        if level == 0 {
+            return 0;
+        }
+        let level = u16::from(level);
+        let scaled = match self {
+            TriggerStrength::Strong => level,
+            TriggerStrength::Medium => (level * 2).div_ceil(3),
+            TriggerStrength::Weak => level.div_ceil(3),
+            TriggerStrength::Off => 0,
+        };
+        scaled.min(255) as u8
+    }
+}
+
+static TRIGGER_STRENGTH: AtomicU8 = AtomicU8::new(TriggerStrength::Strong as u8);
+static TRIGGER_STRENGTH_START: AtomicU8 = AtomicU8::new(TriggerStrength::Strong as u8);
+/// Whether the title's trigger-motor rumble plays on a trigger that has no
+/// adaptive effect (on unless switched off).
+static TRIGGER_RUMBLE: AtomicU8 = AtomicU8::new(1);
+static TRIGGER_RUMBLE_START: AtomicU8 = AtomicU8::new(1);
+/// Who to tell when either trigger setting changes (the pad's writer, so the
+/// change shows at once).
+static TRIGGER_SETTINGS_CHANGED: OnceLock<fn()> = OnceLock::new();
+/// Whether this run shows a DualSense's trigger effects (`VICTORY_DUALSENSE=1`):
+/// the menu offers the trigger settings only then.
+static TRIGGER_SETTINGS_SHOWN: AtomicU8 = AtomicU8::new(0);
+
+/// Whether this run shows a DualSense's trigger effects, so the trigger
+/// settings mean something.
+#[must_use]
+pub fn trigger_settings_shown() -> bool {
+    TRIGGER_SETTINGS_SHOWN.load(Ordering::Relaxed) != 0
+}
+
+/// Marks this run as one that shows a DualSense's trigger effects.
+pub fn show_trigger_settings() {
+    TRIGGER_SETTINGS_SHOWN.store(1, Ordering::Relaxed);
+}
+
+/// The trigger strength now.
+#[must_use]
+pub fn trigger_strength() -> TriggerStrength {
+    TriggerStrength::from_u8(TRIGGER_STRENGTH.load(Ordering::Relaxed))
+}
+
+/// The trigger strength the run started with (the menu marks changes against it).
+#[must_use]
+pub fn trigger_strength_start() -> TriggerStrength {
+    TriggerStrength::from_u8(TRIGGER_STRENGTH_START.load(Ordering::Relaxed))
+}
+
+/// Sets the trigger strength, live.
+pub fn set_trigger_strength(strength: TriggerStrength) {
+    if TRIGGER_STRENGTH.swap(strength as u8, Ordering::Relaxed) != strength as u8 {
+        trigger_settings_changed();
+    }
+}
+
+/// Whether the title's trigger-motor rumble plays on free triggers now.
+#[must_use]
+pub fn trigger_rumble() -> bool {
+    TRIGGER_RUMBLE.load(Ordering::Relaxed) != 0
+}
+
+/// Whether trigger rumble was on when the run started.
+#[must_use]
+pub fn trigger_rumble_start() -> bool {
+    TRIGGER_RUMBLE_START.load(Ordering::Relaxed) != 0
+}
+
+/// Switches trigger rumble, live.
+pub fn set_trigger_rumble(on: bool) {
+    if TRIGGER_RUMBLE.swap(u8::from(on), Ordering::Relaxed) != u8::from(on) {
+        trigger_settings_changed();
+    }
+}
+
+/// The start of a run: the trigger settings (from their switches or the
+/// menu's saved ones) and the run's start marks.
+pub fn init_trigger_settings(strength: TriggerStrength, rumble: bool) {
+    TRIGGER_STRENGTH_START.store(strength as u8, Ordering::Relaxed);
+    TRIGGER_STRENGTH.store(strength as u8, Ordering::Relaxed);
+    TRIGGER_RUMBLE_START.store(u8::from(rumble), Ordering::Relaxed);
+    TRIGGER_RUMBLE.store(u8::from(rumble), Ordering::Relaxed);
+}
+
+/// Registers who to tell when a trigger setting changes (once).
+pub fn on_trigger_settings_changed(hook: fn()) {
+    let _ = TRIGGER_SETTINGS_CHANGED.set(hook);
+}
+
+fn trigger_settings_changed() {
+    if let Some(hook) = TRIGGER_SETTINGS_CHANGED.get() {
+        hook();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{PadControl, fallback_key, letter_in_layout};
@@ -442,5 +608,48 @@ mod tests {
         init_prompt_style(PromptStyle::Keyboard);
         assert_eq!((prompt_style(), prompt_style_start()), (PromptStyle::Keyboard, PromptStyle::Keyboard));
         init_prompt_style(PromptStyle::Auto);
+    }
+
+    #[test]
+    fn a_weaker_trigger_strength_scales_an_effect_down_but_keeps_it_on() {
+        use super::TriggerStrength;
+        let levels: Vec<u8> = (0..=8).collect();
+        let at = |s: TriggerStrength| levels.iter().map(|&l| s.scale(l)).collect::<Vec<_>>();
+        assert_eq!(at(TriggerStrength::Strong), levels);
+        assert_eq!(at(TriggerStrength::Medium), [0, 1, 2, 2, 3, 4, 4, 5, 6]);
+        assert_eq!(at(TriggerStrength::Weak), [0, 1, 1, 1, 2, 2, 2, 3, 3]);
+        assert_eq!(at(TriggerStrength::Off), [0; 9]);
+        // Every code names its strength again.
+        for s in TriggerStrength::ALL {
+            assert_eq!(TriggerStrength::parse(s.code()), Some(s));
+        }
+        assert_eq!(TriggerStrength::parse(" Weak "), Some(TriggerStrength::Weak));
+        assert_eq!(TriggerStrength::parse("loud"), None);
+    }
+
+    #[test]
+    fn a_changed_trigger_setting_is_told_once() {
+        use super::{
+            TriggerStrength, init_trigger_settings, on_trigger_settings_changed, set_trigger_rumble,
+            set_trigger_strength, trigger_rumble, trigger_strength, trigger_strength_start,
+        };
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static TOLD: AtomicU32 = AtomicU32::new(0);
+        fn told() {
+            TOLD.fetch_add(1, Ordering::Relaxed);
+        }
+        let _turn = STATE_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        on_trigger_settings_changed(told);
+        init_trigger_settings(TriggerStrength::Medium, true);
+        let before = TOLD.load(Ordering::Relaxed);
+        set_trigger_strength(TriggerStrength::Medium);
+        set_trigger_rumble(true);
+        assert_eq!(TOLD.load(Ordering::Relaxed), before, "nothing changed");
+        set_trigger_strength(TriggerStrength::Weak);
+        set_trigger_rumble(false);
+        assert_eq!(TOLD.load(Ordering::Relaxed), before + 2);
+        assert_eq!((trigger_strength(), trigger_strength_start()), (TriggerStrength::Weak, TriggerStrength::Medium));
+        assert!(!trigger_rumble());
+        init_trigger_settings(TriggerStrength::Strong, true);
     }
 }

@@ -3167,6 +3167,10 @@ fn display_tab(ui: &mut egui::Ui, stats: &Stats, state: &mut MenuState, inspecto
         };
     }
 
+    if victory_core::pad::trigger_settings_shown() {
+        dualsense_section(ui, state, inspector);
+    }
+
     ray_tracing_section(ui, state, inspector);
 
     section_label(ui, "Post-Processing");
@@ -3382,6 +3386,48 @@ fn stage_quality_preset(state: &mut MenuState, knobs: &[TitleKnob], tier: u32) {
         if target != k.value {
             state.title_edits.push((k.name, target));
         }
+    }
+}
+
+/// The DualSense's adaptive trigger settings (only in a run that shows them,
+/// `VICTORY_DUALSENSE=1`): live, and remembered for later runs.
+fn dualsense_section(ui: &mut egui::Ui, state: &mut MenuState, inspector: &mut InspectorInfo) {
+    use victory_core::pad::{TriggerStrength, set_trigger_strength, trigger_strength, trigger_strength_start};
+    section_label(ui, "DualSense Triggers");
+    let cur = trigger_strength();
+    let mut picked = cur;
+    let active = glass_row(
+        ui,
+        state,
+        "dualsense.trigger_strength",
+        "Trigger strength",
+        Some(("How hard the adaptive triggers push back", DIM)),
+        Some(("LIVE", TEAL_SOFT, TEAL)),
+        cur != trigger_strength_start(),
+        |ui| {
+            egui::ComboBox::from_id_salt("victory ds trigger strength")
+                .selected_text(RichText::new(cur.label()).size(11.5).strong().color(TEXT))
+                .width(154.0)
+                .show_ui(ui, |ui| {
+                    for strength in TriggerStrength::ALL {
+                        if ui.selectable_label(cur == strength, strength.label()).clicked() {
+                            picked = strength;
+                        }
+                    }
+                });
+        },
+    );
+    if picked != cur {
+        set_trigger_strength(picked);
+        super::save("ds_trigger_strength", picked.code());
+        tracing::info!(strength = picked.code(), "menu: the DualSense's trigger strength");
+    }
+    if active {
+        *inspector = InspectorInfo {
+            title: "DualSense Trigger Strength".to_owned(),
+            body: "Scales the game's adaptive trigger effects (weapon resistance, the throttle notch, trigger vibration): Strong is the game's own, Medium about two thirds, Weak about a third, Off leaves the triggers free. Applies at once and is remembered for future runs; VICTORY_DS_TRIGGER_STRENGTH sets it at start.".to_owned(),
+            reset_entry: None,
+        };
     }
 }
 

@@ -402,6 +402,17 @@ pub fn run(
                 })
                 .unwrap_or_default(),
         );
+        // A DualSense's trigger settings (the F1 menu's DualSense Triggers):
+        // the switches first, then what the menu saved last.
+        let strength = std::env::var("VICTORY_DS_TRIGGER_STRENGTH")
+            .ok()
+            .and_then(|s| victory_core::pad::TriggerStrength::parse(&s))
+            .or_else(|| {
+                victory_gpu::overlay::saved_setting("ds_trigger_strength")
+                    .and_then(|s| victory_core::pad::TriggerStrength::parse(&s))
+            })
+            .unwrap_or_default();
+        victory_core::pad::init_trigger_settings(strength, true);
         let style = match std::env::var("VICTORY_PROMPTS") {
             Ok(style) if style.eq_ignore_ascii_case("auto") => Some(Style::Auto),
             Ok(style) if style.eq_ignore_ascii_case("playstation") => Some(Style::PlayStation),
