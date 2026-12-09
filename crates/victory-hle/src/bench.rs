@@ -190,7 +190,13 @@ pub struct Mat34 {
 impl Mat34 {
     /// Builds a teleport matrix preserving the entity's existing `.w` lanes in
     /// columns 0..3 (which carry engine metadata in RAGE `Mat34V`).
-    pub fn for_teleport(existing: &Mat34, x: f32, y: f32, z: f32, heading_deg: Option<f32>) -> Self {
+    pub fn for_teleport(
+        existing: &Mat34,
+        x: f32,
+        y: f32,
+        z: f32,
+        heading_deg: Option<f32>,
+    ) -> Self {
         let mut out = *existing;
         if let Some(deg) = heading_deg {
             let rad = deg.to_radians();
@@ -338,6 +344,17 @@ pub enum Step {
         settle_s: f64,
         seconds: f64,
     },
+    /// Holds the left stick forward (and an optional right-stick turn) while
+    /// measuring the frames, like a player walking: the title keeps getting real
+    /// input (so its idle/demo camera never takes over) and the character and
+    /// camera move naturally at walking pace.
+    Walk {
+        name: String,
+        settle_s: f64,
+        seconds: f64,
+        forward: f32,
+        turn: f32,
+    },
     Exit,
 }
 
@@ -345,9 +362,21 @@ pub enum Step {
 pub fn builtin_smoke_config() -> BenchConfig {
     BenchConfig {
         steps: vec![
-            Step::WaitWorld { press_a: true, timeout_s: 180.0, settle_s: 16.0 },
-            Step::Env { hour: Some(12), minute: 0, weather: Some(0) },
-            Step::Measure { name: "spawn".to_owned(), settle_s: 6.0, seconds: 15.0 },
+            Step::WaitWorld {
+                press_a: true,
+                timeout_s: 180.0,
+                settle_s: 16.0,
+            },
+            Step::Env {
+                hour: Some(12),
+                minute: 0,
+                weather: Some(0),
+            },
+            Step::Measure {
+                name: "spawn".to_owned(),
+                settle_s: 6.0,
+                seconds: 15.0,
+            },
             Step::Exit,
         ],
         ..BenchConfig::default()
@@ -372,10 +401,25 @@ pub fn builtin_cruise_config() -> BenchConfig {
 pub fn builtin_cruise_config_heading(heading: Option<f32>) -> BenchConfig {
     BenchConfig {
         steps: vec![
-            Step::WaitWorld { press_a: true, timeout_s: 180.0, settle_s: 16.0 },
-            Step::Env { hour: Some(12), minute: 0, weather: Some(0) },
-            Step::FreePlayer { exit_vehicle: true, nudge_s: 1.0 },
-            Step::Measure { name: "spawn_idle".to_owned(), settle_s: 4.0, seconds: 10.0 },
+            Step::WaitWorld {
+                press_a: true,
+                timeout_s: 180.0,
+                settle_s: 16.0,
+            },
+            Step::Env {
+                hour: Some(12),
+                minute: 0,
+                weather: Some(0),
+            },
+            Step::FreePlayer {
+                exit_vehicle: true,
+                nudge_s: 1.0,
+            },
+            Step::Measure {
+                name: "spawn_idle".to_owned(),
+                settle_s: 4.0,
+                seconds: 10.0,
+            },
             Step::Glide {
                 name: "cruise_out".to_owned(),
                 start: None,
@@ -414,7 +458,10 @@ pub fn builtin_cruise_config_heading(heading: Option<f32>) -> BenchConfig {
 /// glides on (see [`builtin_cruise_config_heading`]); unset or unreadable
 /// keeps the player's own facing.
 pub fn bench_heading() -> Option<f32> {
-    std::env::var("VICTORY_BENCH_HEADING").ok().as_deref().and_then(parse_heading)
+    std::env::var("VICTORY_BENCH_HEADING")
+        .ok()
+        .as_deref()
+        .and_then(parse_heading)
 }
 
 /// A heading in degrees, wrapped to `0..360`; `None` for anything else.
@@ -439,7 +486,11 @@ enum SectionKind {
 
 impl RawSection {
     fn get(&self, key: &str) -> Option<&str> {
-        self.fields.iter().rev().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
+        self.fields
+            .iter()
+            .rev()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.as_str())
     }
 
     fn get_str(&self, key: &str) -> Option<String> {
@@ -482,7 +533,8 @@ impl RawSection {
             if name.is_empty() {
                 continue;
             }
-            let bit = parse_button(&name).ok_or_else(|| format!("unknown gamepad button '{name}'"))?;
+            let bit =
+                parse_button(&name).ok_or_else(|| format!("unknown gamepad button '{name}'"))?;
             mask |= bit;
         }
         Ok(mask)
@@ -517,7 +569,10 @@ fn strip_comment(line: &str) -> &str {
 /// Parses a `VICTORY_BENCH` TOML config containing global options, `[[step]]`
 /// actions, and/or `[[spot]]` bookmark entries.
 pub fn parse_config(text: &str) -> Result<BenchConfig, String> {
-    let mut sections: Vec<RawSection> = vec![RawSection { kind: SectionKind::Global, fields: Vec::new() }];
+    let mut sections: Vec<RawSection> = vec![RawSection {
+        kind: SectionKind::Global,
+        fields: Vec::new(),
+    }];
     for (lineno, raw_line) in text.lines().enumerate() {
         let line = strip_comment(raw_line).trim();
         if line.is_empty() {
@@ -528,9 +583,17 @@ pub fn parse_config(text: &str) -> Result<BenchConfig, String> {
             let kind = match header {
                 "step" => SectionKind::Step,
                 "spot" => SectionKind::Spot,
-                other => return Err(format!("line {}: unsupported table [[{other}]] (expected [[step]] or [[spot]])", lineno + 1)),
+                other => {
+                    return Err(format!(
+                        "line {}: unsupported table [[{other}]] (expected [[step]] or [[spot]])",
+                        lineno + 1
+                    ));
+                }
             };
-            sections.push(RawSection { kind, fields: Vec::new() });
+            sections.push(RawSection {
+                kind,
+                fields: Vec::new(),
+            });
             continue;
         }
         let Some((k, v)) = line.split_once('=') else {
@@ -538,7 +601,11 @@ pub fn parse_config(text: &str) -> Result<BenchConfig, String> {
         };
         let key = k.trim().to_ascii_lowercase();
         let val = v.trim().to_owned();
-        sections.last_mut().expect("global section").fields.push((key, val));
+        sections
+            .last_mut()
+            .expect("global section")
+            .fields
+            .push((key, val));
     }
 
     let mut cfg = BenchConfig::default();
@@ -600,25 +667,44 @@ pub fn parse_config(text: &str) -> Result<BenchConfig, String> {
         match sec.kind {
             SectionKind::Global => {}
             SectionKind::Spot => {
-                let name = sec.get_str("name").unwrap_or_else(|| format!("spot_{}", spots.len() + 1));
-                let x = sec.get_f32("x").ok_or_else(|| format!("spot '{name}': missing float 'x'"))?;
-                let y = sec.get_f32("y").ok_or_else(|| format!("spot '{name}': missing float 'y'"))?;
-                let z = sec.get_f32("z").ok_or_else(|| format!("spot '{name}': missing float 'z'"))?;
+                let name = sec
+                    .get_str("name")
+                    .unwrap_or_else(|| format!("spot_{}", spots.len() + 1));
+                let x = sec
+                    .get_f32("x")
+                    .ok_or_else(|| format!("spot '{name}': missing float 'x'"))?;
+                let y = sec
+                    .get_f32("y")
+                    .ok_or_else(|| format!("spot '{name}': missing float 'y'"))?;
+                let z = sec
+                    .get_f32("z")
+                    .ok_or_else(|| format!("spot '{name}': missing float 'z'"))?;
                 let heading = sec.get_f32("heading");
                 let settle_s = sec.get_f64("settle_s").unwrap_or(cfg.settle_s);
-                let measure_s = sec.get_f64("measure_s").or_else(|| sec.get_f64("seconds")).unwrap_or(cfg.measure_s);
+                let measure_s = sec
+                    .get_f64("measure_s")
+                    .or_else(|| sec.get_f64("seconds"))
+                    .unwrap_or(cfg.measure_s);
                 let cruise_s = if sec.get_bool("cruise") == Some(false) {
                     0.0
                 } else {
                     sec.get_f64("cruise_s").unwrap_or(cfg.cruise_s).max(0.0)
                 };
-                let cruise_speed = sec.get_f32("cruise_speed").unwrap_or(cfg.cruise_speed).max(0.5);
-                let cruise_z_offset = sec.get_f32("cruise_z_offset").unwrap_or(cfg.cruise_z_offset);
+                let cruise_speed = sec
+                    .get_f32("cruise_speed")
+                    .unwrap_or(cfg.cruise_speed)
+                    .max(0.5);
+                let cruise_z_offset = sec
+                    .get_f32("cruise_z_offset")
+                    .unwrap_or(cfg.cruise_z_offset);
                 let hour = sec.get_u32("hour");
                 let minute = sec.get_u32("minute").unwrap_or(0);
                 let weather = sec.get_u32("weather");
                 let exit_vehicle = sec.get_bool("exit_vehicle").unwrap_or(cfg.exit_vehicle);
-                let nudge_s = sec.get_f64("free_move_s").unwrap_or(cfg.free_move_s).max(0.0);
+                let nudge_s = sec
+                    .get_f64("free_move_s")
+                    .unwrap_or(cfg.free_move_s)
+                    .max(0.0);
                 spots.push((
                     name,
                     x,
@@ -638,16 +724,25 @@ pub fn parse_config(text: &str) -> Result<BenchConfig, String> {
                 ));
             }
             SectionKind::Step => {
-                let ty = sec.get_str("type").ok_or_else(|| format!("step #{}: missing 'type'", idx + 1))?;
+                let ty = sec
+                    .get_str("type")
+                    .ok_or_else(|| format!("step #{}: missing 'type'", idx + 1))?;
                 let step = match ty.to_ascii_lowercase().as_str() {
                     "wait_world" => Step::WaitWorld {
                         press_a: sec.get_bool("press_a").unwrap_or(true),
                         timeout_s: sec.get_f64("timeout_s").unwrap_or(cfg.world_timeout_s),
-                        settle_s: sec.get_f64("settle_s").unwrap_or(cfg.world_settle_s).max(0.0),
+                        settle_s: sec
+                            .get_f64("settle_s")
+                            .unwrap_or(cfg.world_settle_s)
+                            .max(0.0),
                     },
                     "free_player" => Step::FreePlayer {
                         exit_vehicle: sec.get_bool("exit_vehicle").unwrap_or(cfg.exit_vehicle),
-                        nudge_s: sec.get_f64("nudge_s").or_else(|| sec.get_f64("free_move_s")).unwrap_or(cfg.free_move_s).max(0.0),
+                        nudge_s: sec
+                            .get_f64("nudge_s")
+                            .or_else(|| sec.get_f64("free_move_s"))
+                            .unwrap_or(cfg.free_move_s)
+                            .max(0.0),
                     },
                     "wait" => Step::Wait {
                         seconds: sec.get_f64("seconds").unwrap_or(1.0),
@@ -677,31 +772,66 @@ pub fn parse_config(text: &str) -> Result<BenchConfig, String> {
                         weather: sec.get_u32("weather"),
                     },
                     "teleport" => {
-                        let name = sec.get_str("name").unwrap_or_else(|| format!("teleport_{}", idx + 1));
-                        let x = sec.get_f32("x").ok_or_else(|| format!("teleport '{name}': missing float 'x'"))?;
-                        let y = sec.get_f32("y").ok_or_else(|| format!("teleport '{name}': missing float 'y'"))?;
-                        let z = sec.get_f32("z").ok_or_else(|| format!("teleport '{name}': missing float 'z'"))?;
+                        let name = sec
+                            .get_str("name")
+                            .unwrap_or_else(|| format!("teleport_{}", idx + 1));
+                        let x = sec
+                            .get_f32("x")
+                            .ok_or_else(|| format!("teleport '{name}': missing float 'x'"))?;
+                        let y = sec
+                            .get_f32("y")
+                            .ok_or_else(|| format!("teleport '{name}': missing float 'y'"))?;
+                        let z = sec
+                            .get_f32("z")
+                            .ok_or_else(|| format!("teleport '{name}': missing float 'z'"))?;
                         let exit_vehicle = sec.get_bool("exit_vehicle").unwrap_or(cfg.exit_vehicle);
-                        let nudge_s = sec.get_f64("free_move_s").unwrap_or(cfg.free_move_s).max(0.0);
-                        Step::Teleport { name, x, y, z, heading: sec.get_f32("heading"), exit_vehicle, nudge_s }
+                        let nudge_s = sec
+                            .get_f64("free_move_s")
+                            .unwrap_or(cfg.free_move_s)
+                            .max(0.0);
+                        Step::Teleport {
+                            name,
+                            x,
+                            y,
+                            z,
+                            heading: sec.get_f32("heading"),
+                            exit_vehicle,
+                            nudge_s,
+                        }
                     }
                     "glide" | "fly" | "noclip" => {
-                        let name = sec.get_str("name").unwrap_or_else(|| format!("glide_{}", idx + 1));
+                        let name = sec
+                            .get_str("name")
+                            .unwrap_or_else(|| format!("glide_{}", idx + 1));
                         let start = match (sec.get_f32("x"), sec.get_f32("y"), sec.get_f32("z")) {
                             (Some(x), Some(y), Some(z)) => Some((x, y, z)),
                             (None, None, None) => None,
-                            _ => return Err(format!("glide '{name}': provide all of x, y, z or none")),
+                            _ => {
+                                return Err(format!(
+                                    "glide '{name}': provide all of x, y, z or none"
+                                ));
+                            }
                         };
-                        let end = match (sec.get_f32("to_x"), sec.get_f32("to_y"), sec.get_f32("to_z")) {
+                        let end = match (
+                            sec.get_f32("to_x"),
+                            sec.get_f32("to_y"),
+                            sec.get_f32("to_z"),
+                        ) {
                             (Some(x), Some(y), Some(z)) => Some((x, y, z)),
-                            (Some(x), Some(y), None) => Some((x, y, start.map_or(f32::NAN, |s| s.2))),
+                            (Some(x), Some(y), None) => {
+                                Some((x, y, start.map_or(f32::NAN, |s| s.2)))
+                            }
                             (None, None, None) => None,
-                            _ => return Err(format!("glide '{name}': provide to_x and to_y (and optional to_z)")),
+                            _ => {
+                                return Err(format!(
+                                    "glide '{name}': provide to_x and to_y (and optional to_z)"
+                                ));
+                            }
                         };
                         let speed = sec.get_f32("speed").unwrap_or(30.0).max(0.5);
-                        let seconds = sec.get_f64("seconds").or_else(|| {
-                            sec.get_f32("distance").map(|d| (d.abs() / speed) as f64)
-                        });
+                        let seconds = sec
+                            .get_f64("seconds")
+                            .or_else(|| sec.get_f32("distance").map(|d| (d.abs() / speed) as f64));
                         let heading_offset = if sec.get_bool("reverse").unwrap_or(false) {
                             180.0
                         } else {
@@ -719,13 +849,27 @@ pub fn parse_config(text: &str) -> Result<BenchConfig, String> {
                             settle_s: sec.get_f64("settle_s").unwrap_or(0.5).max(0.0),
                             measure: sec.get_bool("measure").unwrap_or(true),
                             exit_vehicle: sec.get_bool("exit_vehicle").unwrap_or(cfg.exit_vehicle),
-                            nudge_s: sec.get_f64("free_move_s").unwrap_or(cfg.free_move_s).max(0.0),
+                            nudge_s: sec
+                                .get_f64("free_move_s")
+                                .unwrap_or(cfg.free_move_s)
+                                .max(0.0),
                         }
                     }
                     "measure" => Step::Measure {
-                        name: sec.get_str("name").unwrap_or_else(|| format!("spot_{}", idx + 1)),
+                        name: sec
+                            .get_str("name")
+                            .unwrap_or_else(|| format!("spot_{}", idx + 1)),
                         settle_s: sec.get_f64("settle_s").unwrap_or(cfg.settle_s),
                         seconds: sec.get_f64("seconds").unwrap_or(cfg.measure_s),
+                    },
+                    "walk" => Step::Walk {
+                        name: sec
+                            .get_str("name")
+                            .unwrap_or_else(|| format!("walk_{}", idx + 1)),
+                        settle_s: sec.get_f64("settle_s").unwrap_or(cfg.settle_s),
+                        seconds: sec.get_f64("seconds").unwrap_or(cfg.measure_s),
+                        forward: sec.get_f32("ly").unwrap_or(1.0).clamp(0.0, 1.0),
+                        turn: sec.get_f32("rx").unwrap_or(0.0).clamp(-1.0, 1.0),
                     },
                     "exit" => Step::Exit,
                     other => return Err(format!("step #{}: unknown type '{other}'", idx + 1)),
@@ -737,7 +881,9 @@ pub fn parse_config(text: &str) -> Result<BenchConfig, String> {
 
     // Expand shorthand `[[spot]]` list into a full benchmark pipeline when
     // present (so a bookmarks file can be fed straight into VICTORY_BENCH).
-    let has_wait_world = explicit_steps.iter().any(|s| matches!(s, Step::WaitWorld { .. }));
+    let has_wait_world = explicit_steps
+        .iter()
+        .any(|s| matches!(s, Step::WaitWorld { .. }));
     if !spots.is_empty() {
         if cfg.auto_enter_world && !has_wait_world {
             cfg.steps.push(Step::WaitWorld {
@@ -775,7 +921,11 @@ pub fn parse_config(text: &str) -> Result<BenchConfig, String> {
         ) in spots.iter().enumerate()
         {
             if hour.is_some() || weather.is_some() {
-                cfg.steps.push(Step::Env { hour: *hour, minute: *minute, weather: *weather });
+                cfg.steps.push(Step::Env {
+                    hour: *hour,
+                    minute: *minute,
+                    weather: *weather,
+                });
             }
             if !cfg.glide_between || idx == 0 {
                 cfg.steps.push(Step::Teleport {
@@ -793,7 +943,11 @@ pub fn parse_config(text: &str) -> Result<BenchConfig, String> {
             } else {
                 name.clone()
             };
-            cfg.steps.push(Step::Measure { name: idle_name, settle_s: *settle_s, seconds: *measure_s });
+            cfg.steps.push(Step::Measure {
+                name: idle_name,
+                settle_s: *settle_s,
+                seconds: *measure_s,
+            });
             if cfg.glide_between {
                 if let Some((next_name, nx, ny, nz, ..)) = spots.get(idx + 1) {
                     cfg.steps.push(Step::Glide {
@@ -892,8 +1046,16 @@ mod title {
             at: RUN_IN_PHASE,
             hex: "41565657534883ec484889d78b059a2fb20665488b14255800000089ce488b04c280b808000000007505e8e55d2f0565488b042558000000488b08488b810014",
         },
-        Check { what: "closure copy", at: COPY_U32, hex: "4885c974048b028901c3" },
-        Check { what: "empty function", at: NOTHING, hex: "c3" },
+        Check {
+            what: "closure copy",
+            at: COPY_U32,
+            hex: "4885c974048b028901c3",
+        },
+        Check {
+            what: "empty function",
+            at: NOTHING,
+            hex: "c3",
+        },
         Check {
             what: "player world pos",
             at: PLAYER_POS_FN,
@@ -977,7 +1139,15 @@ mod title {
         let mut out = vec![0u8; n];
         let mut done = 0usize;
         // SAFETY: kernel copies at most `n` bytes into `out`, failing cleanly if unreadable.
-        let ok = unsafe { ReadProcessMemory(GetCurrentProcess(), at as *const _, out.as_mut_ptr().cast(), n, &mut done) };
+        let ok = unsafe {
+            ReadProcessMemory(
+                GetCurrentProcess(),
+                at as *const _,
+                out.as_mut_ptr().cast(),
+                n,
+                &mut done,
+            )
+        };
         (ok != 0 && done == n).then_some(out)
     }
 
@@ -994,20 +1164,42 @@ mod title {
         };
         let ok = victory_loader::same_code(&live, &expected[skip..]);
         if !ok {
-            tracing::warn!(what = c.what, at = format_args!("{:#x}", c.at), "bench: game code differs from expected build");
+            tracing::warn!(
+                what = c.what,
+                at = format_args!("{:#x}", c.at),
+                "bench: game code differs from expected build"
+            );
         }
         ok
     }
 
     fn verify(base: usize) -> Verified {
-        let ok = |name: &str| CHECKS.iter().find(|c| c.what == name).is_some_and(|c| check_one(base, c));
+        let ok = |name: &str| {
+            CHECKS
+                .iter()
+                .find(|c| c.what == name)
+                .is_some_and(|c| check_one(base, c))
+        };
         let queue_ok = ok("task queue") && ok("closure copy") && ok("empty function");
         let player_ok = ok("player world pos");
         let teleport_ok = player_ok && ok("entity set matrix");
         let clock_ok = ok("set clock exact");
         let weather_ok = ok("set weather immediate");
-        tracing::info!(queue_ok, player_ok, teleport_ok, clock_ok, weather_ok, "bench: verified title hooks");
-        Verified { queue_ok, player_ok, teleport_ok, clock_ok, weather_ok }
+        tracing::info!(
+            queue_ok,
+            player_ok,
+            teleport_ok,
+            clock_ok,
+            weather_ok,
+            "bench: verified title hooks"
+        );
+        Verified {
+            queue_ok,
+            player_ok,
+            teleport_ok,
+            clock_ok,
+            weather_ok,
+        }
     }
 
     fn read_mat34(entity: usize) -> Option<Mat34> {
@@ -1043,14 +1235,24 @@ mod title {
             return None;
         }
         let heading_deg = heading_from_forward(mat.cols[1][0], mat.cols[1][1]);
-        Some((WorldPos { x, y, z, heading_deg }, vehicle != 0))
+        Some((
+            WorldPos {
+                x,
+                y,
+                z,
+                heading_deg,
+            },
+            vehicle != 0,
+        ))
     }
 
     /// Checks whether the current thread has the title's task queues (same as `title_cheats`).
     fn thread_has_queues(base: usize) -> bool {
         let tls: usize;
         // SAFETY: reads TEB TLS array pointer (gs:[0x58] on Windows x64).
-        unsafe { std::arch::asm!("mov {}, qword ptr gs:[0x58]", out(reg) tls, options(nostack, readonly, preserves_flags)) };
+        unsafe {
+            std::arch::asm!("mov {}, qword ptr gs:[0x58]", out(reg) tls, options(nostack, readonly, preserves_flags))
+        };
         if tls == 0 {
             return false;
         }
@@ -1168,7 +1370,8 @@ mod title {
             let now = Instant::now();
             g.last_step_at = now;
             let dur = g.duration.as_secs_f32().max(1e-4);
-            let t = (now.saturating_duration_since(g.started_at).as_secs_f32() / dur).clamp(0.0, 1.0);
+            let t =
+                (now.saturating_duration_since(g.started_at).as_secs_f32() / dur).clamp(0.0, 1.0);
             let pos = lerp_pos(g.start, g.end, t);
             (pos, g.heading)
         };
@@ -1182,31 +1385,57 @@ mod title {
         };
         let base = BASE.load(Relaxed);
         let result = match pending.op {
-            GameOp::Teleport { name, x, y, z, heading } => run_teleport(base, &name, x, y, z, heading),
-            GameOp::Env { hour, minute, weather } => run_env(base, hour, minute, weather),
+            GameOp::Teleport {
+                name,
+                x,
+                y,
+                z,
+                heading,
+            } => run_teleport(base, &name, x, y, z, heading),
+            GameOp::Env {
+                hour,
+                minute,
+                weather,
+            } => run_env(base, hour, minute, weather),
         };
         let _ = pending.done.send(result);
     }
 
-    fn run_teleport(base: usize, name: &str, x: f32, y: f32, z: f32, heading: Option<f32>) -> Result<String, String> {
+    fn run_teleport(
+        base: usize,
+        name: &str,
+        x: f32,
+        y: f32,
+        z: f32,
+        heading: Option<f32>,
+    ) -> Result<String, String> {
         let Some(v) = VERIFIED.get() else {
             return Err("title hooks not verified yet".to_owned());
         };
         if !v.teleport_ok {
-            return Err("teleport hook disabled (game binary differs from expected build)".to_owned());
+            return Err(
+                "teleport hook disabled (game binary differs from expected build)".to_owned(),
+            );
         }
         let ped = peek(base + PLAYER_PED, 8).unwrap_or(0) as usize;
         if ped == 0 {
             return Err("no player ped in world yet".to_owned());
         }
         let vehicle = peek(base + PLAYER_VEHICLE, 8).unwrap_or(0) as usize;
-        let (entity, kind) = if vehicle != 0 { (vehicle, "vehicle") } else { (ped, "ped") };
+        let (entity, kind) = if vehicle != 0 {
+            (vehicle, "vehicle")
+        } else {
+            (ped, "ped")
+        };
         let existing = read_mat34(entity).ok_or_else(|| format!("{kind} transform unreadable"))?;
         let vtable = peek(entity, 8).ok_or_else(|| format!("{kind} vtable unreadable"))? as usize;
         let set_matrix_addr = peek(vtable + SET_MATRIX_VTABLE_OFF, 8)
-            .ok_or_else(|| format!("{kind} SetMatrix slot unreadable"))? as usize;
+            .ok_or_else(|| format!("{kind} SetMatrix slot unreadable"))?
+            as usize;
         if set_matrix_addr < base || set_matrix_addr >= base.saturating_add(MAX_IMAGE_SPAN) {
-            return Err(format!("{kind} SetMatrix target {set_matrix_addr:#x} outside image"));
+            return Err(format!(
+                "{kind} SetMatrix target {set_matrix_addr:#x} outside image"
+            ));
         }
         let target = Mat34::for_teleport(&existing, x, y, z, heading);
         type SetMatrixFn = unsafe extern "system" fn(usize, *const Mat34, u8, u8, u8);
@@ -1217,12 +1446,24 @@ mod title {
             set_matrix(entity, &target, 1, 1, 1);
         }
         let after = read_player_pose(base)
-            .map(|(p, _)| format!("({:.2}, {:.2}, {:.2}, hdg {:.1})", p.x, p.y, p.z, p.heading_deg))
+            .map(|(p, _)| {
+                format!(
+                    "({:.2}, {:.2}, {:.2}, hdg {:.1})",
+                    p.x, p.y, p.z, p.heading_deg
+                )
+            })
             .unwrap_or_else(|| "unreadable".to_owned());
-        Ok(format!("teleported {kind} to '{name}' requested=({x:.2}, {y:.2}, {z:.2}) actual={after}"))
+        Ok(format!(
+            "teleported {kind} to '{name}' requested=({x:.2}, {y:.2}, {z:.2}) actual={after}"
+        ))
     }
 
-    fn run_env(base: usize, hour: Option<u32>, minute: u32, weather: Option<u32>) -> Result<String, String> {
+    fn run_env(
+        base: usize,
+        hour: Option<u32>,
+        minute: u32,
+        weather: Option<u32>,
+    ) -> Result<String, String> {
         let Some(v) = VERIFIED.get() else {
             return Err("title hooks not verified yet".to_owned());
         };
@@ -1266,7 +1507,10 @@ mod title {
             Err(_) => {
                 PENDING_GAME_OP.store(false, Relaxed);
                 *PENDING_OP.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                Err(format!("timed out after {:.1}s waiting for game update thread", timeout.as_secs_f64()))
+                Err(format!(
+                    "timed out after {:.1}s waiting for game update thread",
+                    timeout.as_secs_f64()
+                ))
             }
         }
     }
@@ -1315,7 +1559,11 @@ mod title {
                 );
                 eprintln!(
                     "VIctory bench: saved bookmark '{name}' ({:.2}, {:.2}, {:.2}, hdg {:.1}) -> {}",
-                    pos.x, pos.y, pos.z, pos.heading_deg, path.display()
+                    pos.x,
+                    pos.y,
+                    pos.z,
+                    pos.heading_deg,
+                    path.display()
                 );
             }
             Err(e) => {
@@ -1333,36 +1581,40 @@ mod title {
 
     /// Background coordinate logger + `F9` bookmark watcher (`VICTORY_BENCH_COORDS=1`).
     fn spawn_coords_watcher(base: usize) {
-        let _ = std::thread::Builder::new().name("victory-bench-coords".into()).spawn(move || {
-            let mut last_log = Instant::now() - Duration::from_secs(10);
-            let mut was_f9 = false;
-            loop {
-                std::thread::sleep(Duration::from_millis(50));
-                let is_f9 = f9_down();
-                if is_f9 && !was_f9 {
-                    if let Some((pos, in_veh)) = read_player_pose(base) {
-                        save_bookmark(pos, in_veh);
-                    } else {
-                        tracing::info!("BENCH_BOOKMARK: F9 pressed, but player is not in world yet");
+        let _ = std::thread::Builder::new()
+            .name("victory-bench-coords".into())
+            .spawn(move || {
+                let mut last_log = Instant::now() - Duration::from_secs(10);
+                let mut was_f9 = false;
+                loop {
+                    std::thread::sleep(Duration::from_millis(50));
+                    let is_f9 = f9_down();
+                    if is_f9 && !was_f9 {
+                        if let Some((pos, in_veh)) = read_player_pose(base) {
+                            save_bookmark(pos, in_veh);
+                        } else {
+                            tracing::info!(
+                                "BENCH_BOOKMARK: F9 pressed, but player is not in world yet"
+                            );
+                        }
                     }
-                }
-                was_f9 = is_f9;
+                    was_f9 = is_f9;
 
-                if last_log.elapsed() >= Duration::from_secs(5) {
-                    if let Some((pos, in_veh)) = read_player_pose(base) {
-                        tracing::info!(
-                            x = format_args!("{:.2}", pos.x),
-                            y = format_args!("{:.2}", pos.y),
-                            z = format_args!("{:.2}", pos.z),
-                            heading = format_args!("{:.1}", pos.heading_deg),
-                            in_vehicle = in_veh,
-                            "BENCH_COORDS: player pose (press F9 to save bookmark)"
-                        );
+                    if last_log.elapsed() >= Duration::from_secs(5) {
+                        if let Some((pos, in_veh)) = read_player_pose(base) {
+                            tracing::info!(
+                                x = format_args!("{:.2}", pos.x),
+                                y = format_args!("{:.2}", pos.y),
+                                z = format_args!("{:.2}", pos.z),
+                                heading = format_args!("{:.1}", pos.heading_deg),
+                                in_vehicle = in_veh,
+                                "BENCH_COORDS: player pose (press F9 to save bookmark)"
+                            );
+                        }
+                        last_log = Instant::now();
                     }
-                    last_log = Instant::now();
                 }
-            }
-        });
+            });
     }
 
     fn load_bench_config(spec: &str) -> Result<BenchConfig, String> {
@@ -1370,7 +1622,8 @@ mod title {
         if trimmed.eq_ignore_ascii_case("builtin:smoke") || trimmed.eq_ignore_ascii_case("smoke") {
             return Ok(builtin_smoke_config());
         }
-        if trimmed.eq_ignore_ascii_case("builtin:cruise") || trimmed.eq_ignore_ascii_case("cruise") {
+        if trimmed.eq_ignore_ascii_case("builtin:cruise") || trimmed.eq_ignore_ascii_case("cruise")
+        {
             let heading = bench_heading();
             match heading {
                 Some(deg) => tracing::info!(
@@ -1394,9 +1647,14 @@ mod title {
     /// teleports are not ignored or snapped back by an active task.
     fn free_player_for_teleport(base: usize, exit_vehicle: bool, nudge_s: f64) {
         if exit_vehicle && read_player_pose(base).is_some_and(|(_, in_veh)| in_veh) {
-            tracing::info!("BENCH_PREP: player is in a vehicle; pressing Y to exit before teleport");
+            tracing::info!(
+                "BENCH_PREP: player is in a vehicle; pressing Y to exit before teleport"
+            );
             for attempt in 1..=2 {
-                set_pad_state(BenchPad { buttons: BTN_Y, ..BenchPad::default() });
+                set_pad_state(BenchPad {
+                    buttons: BTN_Y,
+                    ..BenchPad::default()
+                });
                 std::thread::sleep(Duration::from_millis(160));
                 clear_pad_state();
                 let wait_start = Instant::now();
@@ -1416,8 +1674,15 @@ mod title {
         if nudge_s > 0.0 {
             for attempt in 1..=3 {
                 let before = read_player_pose(base).map(|(p, _)| p);
-                tracing::info!(attempt, nudge_s, "BENCH_PREP: nudging left stick forward to exit leaning/idle scenario");
-                set_pad_state(BenchPad { left_y: 1.0, ..BenchPad::default() });
+                tracing::info!(
+                    attempt,
+                    nudge_s,
+                    "BENCH_PREP: nudging left stick forward to exit leaning/idle scenario"
+                );
+                set_pad_state(BenchPad {
+                    left_y: 1.0,
+                    ..BenchPad::default()
+                });
                 std::thread::sleep(Duration::from_secs_f64(nudge_s));
                 clear_pad_state();
                 std::thread::sleep(Duration::from_millis(350));
@@ -1426,7 +1691,11 @@ mod title {
                     _ => 1.0,
                 };
                 if moved >= 0.15 {
-                    tracing::info!(attempt, moved = format_args!("{moved:.2}"), "BENCH_PREP: player moved freely");
+                    tracing::info!(
+                        attempt,
+                        moved = format_args!("{moved:.2}"),
+                        "BENCH_PREP: player moved freely"
+                    );
                     break;
                 }
                 if attempt < 3 {
@@ -1451,8 +1720,18 @@ mod title {
         let mut freed_once = false;
         for (idx, step) in cfg.steps.iter().enumerate() {
             match step {
-                Step::WaitWorld { press_a, timeout_s, settle_s } => {
-                    tracing::info!(step = idx + 1, press_a, timeout_s, settle_s, "BENCH_STEP: waiting for player in 3D world");
+                Step::WaitWorld {
+                    press_a,
+                    timeout_s,
+                    settle_s,
+                } => {
+                    tracing::info!(
+                        step = idx + 1,
+                        press_a,
+                        timeout_s,
+                        settle_s,
+                        "BENCH_STEP: waiting for player in 3D world"
+                    );
                     let start = Instant::now();
                     let limit = Duration::from_secs_f64((*timeout_s).max(1.0));
                     let mut last_press = Instant::now() - Duration::from_secs(10);
@@ -1474,8 +1753,14 @@ mod title {
                             entered = true;
                             break;
                         }
-                        if *press_a && start.elapsed() >= Duration::from_secs(4) && last_press.elapsed() >= Duration::from_millis(1600) {
-                            set_pad_state(BenchPad { buttons: BTN_A, ..BenchPad::default() });
+                        if *press_a
+                            && start.elapsed() >= Duration::from_secs(4)
+                            && last_press.elapsed() >= Duration::from_millis(1600)
+                        {
+                            set_pad_state(BenchPad {
+                                buttons: BTN_A,
+                                ..BenchPad::default()
+                            });
                             std::thread::sleep(Duration::from_millis(140));
                             clear_pad_state();
                             last_press = Instant::now();
@@ -1485,17 +1770,31 @@ mod title {
                     }
                     clear_pad_state();
                     if !entered {
-                        tracing::error!(timeout_s, "BENCH_ERROR: timed out waiting for player in world");
+                        tracing::error!(
+                            timeout_s,
+                            "BENCH_ERROR: timed out waiting for player in world"
+                        );
                         break;
                     }
                     // Wait for the game's post-load world intro / camera zoom-in vignette to hand over control.
                     if *settle_s > 0.0 {
-                        tracing::info!(settle_s, "BENCH_WORLD_SETTLE: waiting for post-load world intro / camera handoff");
+                        tracing::info!(
+                            settle_s,
+                            "BENCH_WORLD_SETTLE: waiting for post-load world intro / camera handoff"
+                        );
                         std::thread::sleep(Duration::from_secs_f64(*settle_s));
                     }
                 }
-                Step::FreePlayer { exit_vehicle, nudge_s } => {
-                    tracing::info!(step = idx + 1, exit_vehicle, nudge_s, "BENCH_STEP: free player from vehicle/scenario");
+                Step::FreePlayer {
+                    exit_vehicle,
+                    nudge_s,
+                } => {
+                    tracing::info!(
+                        step = idx + 1,
+                        exit_vehicle,
+                        nudge_s,
+                        "BENCH_STEP: free player from vehicle/scenario"
+                    );
                     free_player_for_teleport(base, *exit_vehicle, *nudge_s);
                     freed_once = true;
                 }
@@ -1503,10 +1802,25 @@ mod title {
                     tracing::info!(step = idx + 1, seconds, "BENCH_STEP: wait");
                     std::thread::sleep(Duration::from_secs_f64((*seconds).max(0.0)));
                 }
-                Step::Press { buttons, hold_ms, after_ms, repeat } => {
-                    tracing::info!(step = idx + 1, buttons = format_args!("{buttons:#x}"), hold_ms, after_ms, repeat, "BENCH_STEP: press");
+                Step::Press {
+                    buttons,
+                    hold_ms,
+                    after_ms,
+                    repeat,
+                } => {
+                    tracing::info!(
+                        step = idx + 1,
+                        buttons = format_args!("{buttons:#x}"),
+                        hold_ms,
+                        after_ms,
+                        repeat,
+                        "BENCH_STEP: press"
+                    );
                     for _ in 0..(*repeat).max(1) {
-                        set_pad_state(BenchPad { buttons: *buttons, ..BenchPad::default() });
+                        set_pad_state(BenchPad {
+                            buttons: *buttons,
+                            ..BenchPad::default()
+                        });
                         std::thread::sleep(Duration::from_millis(*hold_ms));
                         clear_pad_state();
                         if *after_ms > 0 {
@@ -1520,17 +1834,39 @@ mod title {
                     std::thread::sleep(Duration::from_secs_f64((*seconds).max(0.0)));
                     clear_pad_state();
                 }
-                Step::Env { hour, minute, weather } => {
-                    tracing::info!(step = idx + 1, ?hour, minute, ?weather, "BENCH_STEP: lock time/weather");
+                Step::Env {
+                    hour,
+                    minute,
+                    weather,
+                } => {
+                    tracing::info!(
+                        step = idx + 1,
+                        ?hour,
+                        minute,
+                        ?weather,
+                        "BENCH_STEP: lock time/weather"
+                    );
                     match run_on_game_thread(
-                        GameOp::Env { hour: *hour, minute: *minute, weather: *weather },
+                        GameOp::Env {
+                            hour: *hour,
+                            minute: *minute,
+                            weather: *weather,
+                        },
                         Duration::from_secs(10),
                     ) {
                         Ok(msg) => tracing::info!(result = %msg, "BENCH_ENV_APPLIED"),
                         Err(why) => tracing::warn!(why = %why, "BENCH_ENV_FAILED"),
                     }
                 }
-                Step::Teleport { name, x, y, z, heading, exit_vehicle, nudge_s } => {
+                Step::Teleport {
+                    name,
+                    x,
+                    y,
+                    z,
+                    heading,
+                    exit_vehicle,
+                    nudge_s,
+                } => {
                     tracing::info!(step = idx + 1, name = %name, x, y, z, ?heading, exit_vehicle, nudge_s, "BENCH_STEP: teleport");
                     let in_veh = read_player_pose(base).is_some_and(|(_, v)| v);
                     if !freed_once || (*exit_vehicle && in_veh) {
@@ -1540,7 +1876,13 @@ mod title {
                     }
                     let do_tp = || {
                         run_on_game_thread(
-                            GameOp::Teleport { name: name.clone(), x: *x, y: *y, z: *z, heading: *heading },
+                            GameOp::Teleport {
+                                name: name.clone(),
+                                x: *x,
+                                y: *y,
+                                z: *z,
+                                heading: *heading,
+                            },
                             Duration::from_secs(10),
                         )
                     };
@@ -1558,15 +1900,25 @@ mod title {
                                         in_vehicle = after_veh,
                                         "BENCH_TELEPORT_RETRY: player snapped back; freeing player and retrying teleport"
                                     );
-                                    free_player_for_teleport(base, *exit_vehicle, (*nudge_s).max(1.0));
+                                    free_player_for_teleport(
+                                        base,
+                                        *exit_vehicle,
+                                        (*nudge_s).max(1.0),
+                                    );
                                     match do_tp() {
-                                        Ok(msg2) => tracing::info!(spot = %name, result = %msg2, "BENCH_TELEPORT_RETRY_OK"),
-                                        Err(why2) => tracing::warn!(spot = %name, why = %why2, "BENCH_TELEPORT_RETRY_FAILED"),
+                                        Ok(msg2) => {
+                                            tracing::info!(spot = %name, result = %msg2, "BENCH_TELEPORT_RETRY_OK")
+                                        }
+                                        Err(why2) => {
+                                            tracing::warn!(spot = %name, why = %why2, "BENCH_TELEPORT_RETRY_FAILED")
+                                        }
                                     }
                                 }
                             }
                         }
-                        Err(why) => tracing::warn!(spot = %name, why = %why, "BENCH_TELEPORT_FAILED"),
+                        Err(why) => {
+                            tracing::warn!(spot = %name, why = %why, "BENCH_TELEPORT_FAILED")
+                        }
                     }
                 }
                 Step::Glide {
@@ -1597,22 +1949,30 @@ mod title {
                     let glide_start = (base_start.0, base_start.1, base_start.2 + *z_offset);
                     let (glide_end, glide_heading, dur_s) = match *end {
                         Some((ex, ey, ez_raw)) => {
-                            let ez = if ez_raw.is_nan() { glide_start.2 } else { ez_raw + *z_offset };
+                            let ez = if ez_raw.is_nan() {
+                                glide_start.2
+                            } else {
+                                ez_raw + *z_offset
+                            };
                             let dx = ex - glide_start.0;
                             let dy = ey - glide_start.1;
                             let dz = ez - glide_start.2;
                             let dist = (dx * dx + dy * dy + dz * dz).sqrt();
-                            let dur = seconds.unwrap_or_else(|| (dist / (*speed).max(0.5)) as f64).max(0.2);
+                            let dur = seconds
+                                .unwrap_or_else(|| (dist / (*speed).max(0.5)) as f64)
+                                .max(0.2);
                             let hdg = heading.or_else(|| {
                                 (dx.hypot(dy) > 0.1).then(|| heading_from_forward(dx, dy))
                             });
                             ((ex, ey, ez), hdg, dur)
                         }
                         None => {
-                            let hdg = (heading.unwrap_or(cur_pose.heading_deg) + *heading_offset).rem_euclid(360.0);
+                            let hdg = (heading.unwrap_or(cur_pose.heading_deg) + *heading_offset)
+                                .rem_euclid(360.0);
                             let dur = seconds.unwrap_or(15.0).max(0.2);
                             let dist = (*speed).max(0.5) * dur as f32;
-                            let (ex, ey) = forward_endpoint(glide_start.0, glide_start.1, hdg, dist);
+                            let (ex, ey) =
+                                forward_endpoint(glide_start.0, glide_start.1, hdg, dist);
                             ((ex, ey, glide_start.2), Some(hdg), dur)
                         }
                     };
@@ -1673,20 +2033,33 @@ mod title {
                         std::thread::sleep(Duration::from_millis(33));
                         let stale = {
                             let guard = ACTIVE_GLIDE.lock().unwrap_or_else(|e| e.into_inner());
-                            guard.as_ref().is_some_and(|g| g.last_step_at.elapsed() > Duration::from_millis(100))
+                            guard.as_ref().is_some_and(|g| {
+                                g.last_step_at.elapsed() > Duration::from_millis(100)
+                            })
                         };
                         if stale {
-                            let t = (started_at.elapsed().as_secs_f32() / dur_s as f32).clamp(0.0, 1.0);
+                            let t =
+                                (started_at.elapsed().as_secs_f32() / dur_s as f32).clamp(0.0, 1.0);
                             let (px, py, pz) = lerp_pos(glide_start, glide_end, t);
                             let _ = run_on_game_thread(
-                                GameOp::Teleport { name: name.clone(), x: px, y: py, z: pz, heading: glide_heading },
+                                GameOp::Teleport {
+                                    name: name.clone(),
+                                    x: px,
+                                    y: py,
+                                    z: pz,
+                                    heading: glide_heading,
+                                },
                                 Duration::from_millis(250),
                             );
                         }
                     }
                     GLIDE_ACTIVE.store(false, Relaxed);
                     *ACTIVE_GLIDE.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                    let glide_samples = if *measure { victory_gpu::bench_sample_end() } else { Vec::new() };
+                    let glide_samples = if *measure {
+                        victory_gpu::bench_sample_end()
+                    } else {
+                        Vec::new()
+                    };
                     // Land cleanly at exact endpoint.
                     let _ = run_on_game_thread(
                         GameOp::Teleport {
@@ -1702,8 +2075,13 @@ mod title {
                         let elapsed = started_at.elapsed().as_secs_f64();
                         let frames_end = crate::frames_begun();
                         let delta_frames = frames_end.saturating_sub(frames_start);
-                        let avg_fps = if elapsed > 0.0 { delta_frames as f64 / elapsed } else { 0.0 };
-                        let (p1_low, p95_ms, p99_ms, max_ms, gt50, gt100) = summarize_frametimes(&glide_samples);
+                        let avg_fps = if elapsed > 0.0 {
+                            delta_frames as f64 / elapsed
+                        } else {
+                            0.0
+                        };
+                        let (p1_low, p95_ms, p99_ms, max_ms, gt50, gt100) =
+                            summarize_frametimes(&glide_samples);
                         tracing::info!(
                             spot = %name,
                             elapsed_s = format_args!("{elapsed:.2}"),
@@ -1719,7 +2097,11 @@ mod title {
                         );
                     }
                 }
-                Step::Measure { name, settle_s, seconds } => {
+                Step::Measure {
+                    name,
+                    settle_s,
+                    seconds,
+                } => {
                     if *settle_s > 0.0 {
                         tracing::info!(spot = %name, settle_s, "BENCH_SPOT_SETTLE: waiting for streaming/pipelines to settle");
                         std::thread::sleep(Duration::from_secs_f64(*settle_s));
@@ -1742,8 +2124,13 @@ mod title {
                     let elapsed = measure_start.elapsed().as_secs_f64();
                     let frames_end = crate::frames_begun();
                     let delta_frames = frames_end.saturating_sub(frames_start);
-                    let avg_fps = if elapsed > 0.0 { delta_frames as f64 / elapsed } else { 0.0 };
-                    let (p1_low, p95_ms, p99_ms, max_ms, gt50, gt100) = summarize_frametimes(&samples);
+                    let avg_fps = if elapsed > 0.0 {
+                        delta_frames as f64 / elapsed
+                    } else {
+                        0.0
+                    };
+                    let (p1_low, p95_ms, p99_ms, max_ms, gt50, gt100) =
+                        summarize_frametimes(&samples);
                     tracing::info!(
                         spot = %name,
                         elapsed_s = format_args!("{elapsed:.2}"),
@@ -1755,6 +2142,66 @@ mod title {
                         max_ms = format_args!("{max_ms:.1}"),
                         gt50,
                         gt100,
+                        "BENCH_SPOT_END"
+                    );
+                }
+                Step::Walk {
+                    name,
+                    settle_s,
+                    seconds,
+                    forward,
+                    turn,
+                } => {
+                    tracing::info!(
+                        step = idx + 1,
+                        name = %name,
+                        seconds,
+                        forward,
+                        turn,
+                        "BENCH_STEP: walk (left stick held, measured)"
+                    );
+                    if *settle_s > 0.0 {
+                        tracing::info!(spot = %name, settle_s, "BENCH_SPOT_SETTLE: waiting for streaming/pipelines to settle");
+                        std::thread::sleep(Duration::from_secs_f64(*settle_s));
+                    }
+                    let frames_start = crate::frames_begun();
+                    let pose_start = read_player_pose(base).map(|(p, _)| p);
+                    tracing::info!(
+                        spot = %name,
+                        seconds,
+                        frames_start,
+                        x = pose_start.map(|p| p.x).unwrap_or(f32::NAN),
+                        y = pose_start.map(|p| p.y).unwrap_or(f32::NAN),
+                        z = pose_start.map(|p| p.z).unwrap_or(f32::NAN),
+                        "BENCH_SPOT_START"
+                    );
+                    set_pad_state(BenchPad {
+                        left_y: *forward,
+                        right_x: *turn,
+                        ..BenchPad::default()
+                    });
+                    let measure_start = Instant::now();
+                    std::thread::sleep(Duration::from_secs_f64((*seconds).max(0.1)));
+                    clear_pad_state();
+                    let elapsed = measure_start.elapsed().as_secs_f64();
+                    let frames_end = crate::frames_begun();
+                    let delta_frames = frames_end.saturating_sub(frames_start);
+                    let avg_fps = if elapsed > 0.0 {
+                        delta_frames as f64 / elapsed
+                    } else {
+                        0.0
+                    };
+                    let pose_end = read_player_pose(base).map(|(p, _)| p);
+                    let moved = match (pose_start, pose_end) {
+                        (Some(a), Some(b)) => (b.x - a.x).hypot(b.y - a.y),
+                        _ => 0.0,
+                    };
+                    tracing::info!(
+                        spot = %name,
+                        elapsed_s = format_args!("{elapsed:.2}"),
+                        frames = delta_frames,
+                        avg_fps = format_args!("{avg_fps:.2}"),
+                        moved_m = format_args!("{moved:.1}"),
                         "BENCH_SPOT_END"
                     );
                 }
@@ -1783,7 +2230,9 @@ mod title {
         if base == 0 {
             return;
         }
-        let bench_env = std::env::var("VICTORY_BENCH").ok().filter(|v| !v.trim().is_empty());
+        let bench_env = std::env::var("VICTORY_BENCH")
+            .ok()
+            .filter(|v| !v.trim().is_empty());
         let coords_env = std::env::var("VICTORY_BENCH_COORDS").ok().as_deref() == Some("1");
         if bench_env.is_none() && !coords_env {
             return;
@@ -1835,7 +2284,11 @@ fn summarize_frametimes(samples: &[f64]) -> (f64, f64, f64, f64, usize, usize) {
     if samples.is_empty() {
         return (0.0, 0.0, 0.0, 0.0, 0, 0);
     }
-    let mut sorted: Vec<f64> = samples.iter().copied().filter(|v| v.is_finite() && *v > 0.0).collect();
+    let mut sorted: Vec<f64> = samples
+        .iter()
+        .copied()
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .collect();
     if sorted.is_empty() {
         return (0.0, 0.0, 0.0, 0.0, 0, 0);
     }
@@ -1848,7 +2301,11 @@ fn summarize_frametimes(samples: &[f64]) -> (f64, f64, f64, f64, usize, usize) {
     // 1% low FPS = 1000 / mean of slowest 1% of frames (at least 1 frame).
     let tail_n = (n / 100).max(1);
     let tail_mean = sorted[n - tail_n..].iter().sum::<f64>() / tail_n as f64;
-    let p1_low = if tail_mean > 0.0 { 1000.0 / tail_mean } else { 0.0 };
+    let p1_low = if tail_mean > 0.0 {
+        1000.0 / tail_mean
+    } else {
+        0.0
+    };
     let gt50 = sorted.iter().filter(|&&v| v > 50.0).count();
     let gt100 = sorted.iter().filter(|&&v| v > 100.0).count();
     (p1_low, p95, p99, max_ms, gt50, gt100)
@@ -1876,13 +2333,23 @@ mod tests {
             .steps
             .iter()
             .filter_map(|s| match s {
-                Step::Glide { heading, heading_offset, .. } => Some((*heading, *heading_offset)),
+                Step::Glide {
+                    heading,
+                    heading_offset,
+                    ..
+                } => Some((*heading, *heading_offset)),
                 _ => None,
             })
             .collect();
         assert_eq!(headings, vec![(Some(283.7), 0.0), (Some(283.7), 180.0)]);
         let facing = builtin_cruise_config();
-        assert!(facing.steps.iter().all(|s| !matches!(s, Step::Glide { heading: Some(_), .. })));
+        assert!(facing.steps.iter().all(|s| !matches!(
+            s,
+            Step::Glide {
+                heading: Some(_),
+                ..
+            }
+        )));
     }
 
     #[test]
@@ -1898,11 +2365,28 @@ mod tests {
         for (x, y, z) in cases {
             let packed = pack_sector_pos(x, y, z);
             let (ux, uy, uz) = unpack_sector_pos(packed);
-            assert!((ux - x).abs() < 1e-3, "x mismatch for ({x},{y},{z}): got {ux}");
-            assert!((uy - y).abs() < 1e-3, "y mismatch for ({x},{y},{z}): got {uy}");
-            assert!((uz - z).abs() < 1e-5, "z mismatch for ({x},{y},{z}): got {uz}");
-            assert!(packed[0].abs() < 32.0, "local x out of sector range: {}", packed[0]);
-            assert!(packed[1].abs() < 32.0, "local y out of sector range: {}", packed[1]);
+            assert!(
+                (ux - x).abs() < 1e-3,
+                "x mismatch for ({x},{y},{z}): got {ux}"
+            );
+            assert!(
+                (uy - y).abs() < 1e-3,
+                "y mismatch for ({x},{y},{z}): got {uy}"
+            );
+            assert!(
+                (uz - z).abs() < 1e-5,
+                "z mismatch for ({x},{y},{z}): got {uz}"
+            );
+            assert!(
+                packed[0].abs() < 32.0,
+                "local x out of sector range: {}",
+                packed[0]
+            );
+            assert!(
+                packed[1].abs() < 32.0,
+                "local y out of sector range: {}",
+                packed[1]
+            );
         }
     }
 
@@ -1954,8 +2438,18 @@ mod tests {
         "#;
         let cfg = parse_config(toml).expect("valid config");
         assert_eq!(cfg.steps.len(), 9);
-        assert!(matches!(cfg.steps[0], Step::WaitWorld { press_a: true, .. }));
-        assert_eq!(cfg.steps[1], Step::Env { hour: Some(14), minute: 0, weather: Some(2) });
+        assert!(matches!(
+            cfg.steps[0],
+            Step::WaitWorld { press_a: true, .. }
+        ));
+        assert_eq!(
+            cfg.steps[1],
+            Step::Env {
+                hour: Some(14),
+                minute: 0,
+                weather: Some(2)
+            }
+        );
         assert_eq!(
             cfg.steps[2],
             Step::Teleport {
@@ -1968,7 +2462,14 @@ mod tests {
                 nudge_s: 1.0,
             }
         );
-        assert_eq!(cfg.steps[3], Step::Measure { name: "downtown_idle".into(), settle_s: 4.0, seconds: 12.0 });
+        assert_eq!(
+            cfg.steps[3],
+            Step::Measure {
+                name: "downtown_idle".into(),
+                settle_s: 4.0,
+                seconds: 12.0
+            }
+        );
         assert!(matches!(
             &cfg.steps[4],
             Step::Glide { name, start: Some((100.5, -200.25, 22.0)), end: None, heading: Some(90.0), seconds: Some(15.0), .. }
@@ -1986,13 +2487,42 @@ mod tests {
                 nudge_s: 1.0,
             }
         );
-        assert_eq!(cfg.steps[6], Step::Measure { name: "beach_idle".into(), settle_s: 4.0, seconds: 12.0 });
+        assert_eq!(
+            cfg.steps[6],
+            Step::Measure {
+                name: "beach_idle".into(),
+                settle_s: 4.0,
+                seconds: 12.0
+            }
+        );
         assert!(matches!(
             &cfg.steps[7],
             Step::Glide { name, start: Some((-500.0, 800.0, 5.5)), end: None, heading: None, seconds: Some(15.0), .. }
                 if name == "beach_cruise"
         ));
         assert_eq!(cfg.steps[8], Step::Exit);
+    }
+
+    #[test]
+    fn parses_a_walk_step() {
+        let toml = r#"
+auto_exit = false
+
+[[step]]
+type = "walk"
+name = "steady_walk"
+seconds = 40.0
+ly = 0.5
+"#;
+        let cfg = parse_config(toml).expect("valid config");
+        assert!(matches!(
+            &cfg.steps[0],
+            Step::Walk { name, seconds, forward, turn, .. }
+                if name == "steady_walk"
+                    && (*seconds - 40.0).abs() < 1e-9
+                    && (*forward - 0.5).abs() < 1e-9
+                    && *turn == 0.0
+        ));
     }
 
     #[test]
@@ -2019,7 +2549,12 @@ mod tests {
         assert_eq!(cfg.steps.len(), 2);
         assert_eq!(
             cfg.steps[0],
-            Step::Press { buttons: BTN_A | BTN_RIGHT_SHOULDER, hold_ms: 200, after_ms: 300, repeat: 2 }
+            Step::Press {
+                buttons: BTN_A | BTN_RIGHT_SHOULDER,
+                hold_ms: 200,
+                after_ms: 300,
+                repeat: 2
+            }
         );
         assert_eq!(
             cfg.steps[1],
@@ -2043,7 +2578,12 @@ mod tests {
     fn bookmark_format_round_trips_through_parser() {
         let snippet = format_bookmark_toml(
             "spot_1",
-            WorldPos { x: 42.25, y: -99.5, z: 12.0, heading_deg: 135.5 },
+            WorldPos {
+                x: 42.25,
+                y: -99.5,
+                z: 12.0,
+                heading_deg: 135.5,
+            },
         );
         let cfg = parse_config(&snippet).expect("parse formatted bookmark");
         assert!(cfg.steps.iter().any(|s| matches!(
@@ -2112,7 +2652,11 @@ mod tests {
     fn pad_state_injection_activates_and_clears() {
         clear_pad_state();
         assert_eq!(pad_state(), None);
-        let p = BenchPad { buttons: BTN_A, right_x: 0.5, ..BenchPad::default() };
+        let p = BenchPad {
+            buttons: BTN_A,
+            right_x: 0.5,
+            ..BenchPad::default()
+        };
         set_pad_state(p);
         assert_eq!(pad_state(), Some(p));
         clear_pad_state();
@@ -2124,7 +2668,11 @@ mod tests {
     fn title_checks_match_game_exe_if_present() {
         for c in &title::CHECKS {
             assert_eq!(c.hex.len() % 2, 0, "odd hex length for {}", c.what);
-            assert!(c.hex.len() <= 512, "hex exceeds asset policy limit for {}", c.what);
+            assert!(
+                c.hex.len() <= 512,
+                "hex exceeds asset policy limit for {}",
+                c.what
+            );
             assert_eq!(title::bytes(c.hex).len(), c.hex.len() / 2);
         }
         let Ok(path) = std::env::var("VICTORY_TEST_GAME_EXE") else {

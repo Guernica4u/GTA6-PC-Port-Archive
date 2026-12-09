@@ -1,14 +1,12 @@
-# Steady gate route: at the spawn (no teleport -> no falling), idle, then the
-# DEFAULT bench's second direction at human walking speed.
+# Steady gate route: spawn (no teleport), idle, then a measured WALK with the
+# left stick held, so the controller is continuously touched and the title's
+# idle/demo camera cannot take over.
 #
-# Teleporting from the spawn state drops the ped from ground z and it falls a
-# different way each run, so this route does NOT teleport: the player stays where
-# the save spawned it (already standing on solid ground). The default bench's
-# second leg (cruise_back: heading_offset 180 from the current heading, z_offset
-# 0 following the street) is then walked at 1.5 m/s for 40 s. Real stick-free
-# glide keeps the character moving, so the title's idle/demo camera does not take
-# over. No camera look, no return leg, no vehicles, no falls, no collision
-# changes, no damage. One measured pass, no warm-up lap.
+# Teleporting at the old spot dropped the ped (it fell a different way each run),
+# so the route stays at the save's spawn. The bench's new `walk` step holds the
+# left stick (ly = 0.5, walking pace) for 40 s and measures the frames like
+# `measure` does. No camera look, no vehicles, no falls, no collision changes,
+# no damage, no warm-up lap.
 auto_enter_world = true
 world_settle_s = 6.0
 hour = 12
@@ -33,21 +31,19 @@ exit_vehicle = true
 free_move_s = 1.0
 
 [[step]]
+type = "wait"
+seconds = 2.0
+
+[[step]]
 type = "measure"
 name = "steady_idle"
 settle_s = 2.0
 seconds = 8.0
 
-# Walk the other way (heading_offset 0 = forward from the spawn heading) on the
-# ground at 1.5 m/s for 40 s.
+# Measured walk holding the left stick (0.5 = walking pace) for 40 s.
 [[step]]
-type = "glide"
-name = "steady_second_direction"
-heading_offset = 0.0
-z_offset = 0.0
-speed = 1.5
-seconds = 40.0
+type = "walk"
+name = "steady_walk"
 settle_s = 0.0
-measure = true
-exit_vehicle = false
-free_move_s = 0.0
+seconds = 40.0
+ly = 0.5

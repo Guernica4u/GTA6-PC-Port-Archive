@@ -338,9 +338,9 @@ pipelining, page locking, cache behaviour) use the checked-in steady route
 
 - starts from the save's **spawn** (no teleport: teleporting from the spawn state
   dropped the ped from ground z and it fell/ragdolled a different way each run,
-  which drifted the heading), waits for the world, idles 8 s, then walks
-  **heading_offset 0** (forward from the spawn heading) on the ground at
-  1.5 m/s for 40 s (60 m);
+  which drifted the heading), waits for the world, idles 8 s, then walks for 40 s using the bench's `walk` step, which **holds the left stick**
+  (ly = 0.5, walking pace) while measuring, so the controller is continuously
+  touched and the title's idle/demo camera cannot take over;
 - the continuous movement keeps the title's idle/demo camera from taking over,
   and there is no camera-look step, no vehicles, no falls, no collision changes
   and no damage;
