@@ -26,6 +26,7 @@ PROJECTS = {
     "revictory": ("ReTerryDavis/ReVIctory", r"## Status"),
     "foxhound": ("readmet3xt-lab/foxhound", r"Status: "),
     "larp": ("gamingwithhomie/larp", r"## What's Added in This Fork"),
+    "revictory-rdna3": ("VGLALALA/ReVictory-RDNA3", r"## What to expect"),
     "portwatch": ("4lwayz/portwatch-vi", None),  # a tracker site, not a port: no progress steps, and docs/portwatch/ is a copy of it
 }
 SITE_ONLY = {"portwatch"}  # archived and synced, but not a project card on our site

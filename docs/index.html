@@ -4,11 +4,11 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>GTA6 PC Port Archive</title>
-<meta name="description" content="Archive of the open-source projects trying to run GTA VI on PC: Leonida (old and new), xcl, VIctory, hyphenn, AnyXboxX, ztrx, DexNom Runtime, VIctory-Belobug-AMD, VIctory-7900XTX, cool_fox :CGBJ, VIctory-NVIDIA, Kelvaroq, VIctory xmem, ReVIctory, foxhound, larp, Xbox2Windows and TuxBox. Code, branches, pull requests, issues and comments, synced hourly. Projects removed from GitHub stay here.">
+<meta name="description" content="Archive of the open-source projects trying to run GTA VI on PC: Leonida (old and new), xcl, VIctory, hyphenn, AnyXboxX, ztrx, DexNom Runtime, VIctory-Belobug-AMD, VIctory-7900XTX, cool_fox :CGBJ, VIctory-NVIDIA, Kelvaroq, VIctory xmem, ReVIctory, foxhound, larp, ReVictory-RDNA3, Xbox2Windows and TuxBox. Code, branches, pull requests, issues and comments, synced hourly. Projects removed from GitHub stay here.">
 <link rel="icon" href="favicon.svg" type="image/svg+xml">
 <script>
   // old links pointed issues at index.html#project/number; they live on browse.html now ("leonida" is now "leonida-old")
-  if (/^#(leonida|leonida-old|leonida-new|xcl|victory|xbox2windows|tuxbox|hyphenn|victory-fork|anyxboxx|ztrx|dexnom|belobug|victory-7900xtx|cool-fox|victory-nvidia|kelvaroq|victory-xmem|revictory|foxhound|larp|victory-gta6)(\/\d+)?$/.test(location.hash))
+  if (/^#(leonida|leonida-old|leonida-new|xcl|victory|xbox2windows|tuxbox|hyphenn|victory-fork|anyxboxx|ztrx|dexnom|belobug|victory-7900xtx|cool-fox|victory-nvidia|kelvaroq|victory-xmem|revictory|foxhound|larp|revictory-rdna3|victory-gta6)(\/\d+)?$/.test(location.hash))
     location.replace("browse.html" + location.hash.replace(/^#leonida(?=\/|$)/, "#leonida-old").replace(/^#victory-(gta6|fork)/, "#hyphenn"));
 </script>
 <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -181,7 +181,7 @@
 </main>
 
 <footer><div class="wrap">
-  <span>Licenses: Leonida (old and new) GPL-3.0 · xcl GPL-2.0 · VIctory GPL-3.0 · Xbox2Windows MIT · TuxBox Apache-2.0 · hyphenn GPL-3.0 · AnyXboxX GPL-3.0 · ztrx GPL-3.0 · DexNom Runtime GPL-3.0 · VIctory-Belobug-AMD GPL-3.0 · VIctory-7900XTX GPL-3.0 · cool_fox :CGBJ GPL-3.0 · VIctory-NVIDIA GPL-3.0 · Kelvaroq GPL-3.0 · VIctory xmem GPL-3.0 · ReVIctory GPL-3.0 · foxhound GPL-3.0 · larp GPL-3.0</span>
+  <span>Licenses: Leonida (old and new) GPL-3.0 · xcl GPL-2.0 · VIctory GPL-3.0 · Xbox2Windows MIT · TuxBox Apache-2.0 · hyphenn GPL-3.0 · AnyXboxX GPL-3.0 · ztrx GPL-3.0 · DexNom Runtime GPL-3.0 · VIctory-Belobug-AMD GPL-3.0 · VIctory-7900XTX GPL-3.0 · cool_fox :CGBJ GPL-3.0 · VIctory-NVIDIA GPL-3.0 · Kelvaroq GPL-3.0 · VIctory xmem GPL-3.0 · ReVIctory GPL-3.0 · foxhound GPL-3.0 · larp GPL-3.0 · ReVictory-RDNA3 GPL-3.0</span>
   <a href="https://github.com/Guernica4u/GTA6-PC-Port-Archive">GitHub repository</a>
 </div></footer>
 
@@ -201,6 +201,9 @@ const PROJECTS = {
   larp: { repo: "gamingwithhomie/larp", saved: "6 Dec 2026", name: "larp", gta: true, gpu: "nvidia amd", top: 1, lic: "GPL-3.0", branch: "larp", up: "https://github.com/gamingwithhomie/larp",
     desc: "A community fork of the larp build of VIctory, with ready-made Windows NVIDIA, Windows AMD and Linux (Proton) releases, phone-call audio, mouse and keyboard, DualSense and HDR.", reached: 5,
     note: "Plays in the world; its FAQ puts RAM use at about 10 GB. The original larp source (1c2a608) is kept on its stock-original branch.", src: "https://github.com/gamingwithhomie/larp#whats-added-in-this-fork" },
+  "revictory-rdna3": { repo: "VGLALALA/ReVictory-RDNA3", saved: "6 Dec 2026", name: "ReVictory-RDNA3", gta: true, gpu: "nvidia amd", top: 2, lic: "GPL-3.0", branch: "revictory-rdna3", up: "https://github.com/VGLALALA/ReVictory-RDNA3",
+    desc: "ReVIctory tuned for AMD Radeon RX 7000 cards (RDNA 3), with FSR 3 and 4, a launcher and a benchmark script.", reached: 5,
+    note: "About 30 fps standing in a busy town and 24 fps driving at 67 mph on an RX 7900 XTX at 4K with FSR, 48-60 fps shown with frame generation.", src: "https://github.com/VGLALALA/ReVictory-RDNA3#what-to-expect" },
   "victory-xmem": { repo: "lobomfz/VIctory-xmem", saved: "2 Dec 2026", name: "VIctory xmem", gta: true, gpu: "amd", top: 3, lic: "GPL-3.0", branch: "victory-xmem", up: "https://github.com/lobomfz/VIctory-xmem",
     desc: "VIctory on Linux with an AMD card: a patched RADV driver maps the game's memory straight into the GPU, the way the console shares it.", reached: 5,
     note: "35-45 fps in the world on an RX 9070 XT at 1080p without ray tracing, about 28 fps with it.", src: "https://github.com/lobomfz/VIctory-xmem#presets" },

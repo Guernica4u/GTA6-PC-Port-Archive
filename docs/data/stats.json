@@ -93,24 +93,30 @@
   "issues": 271,
   "prs": 163,
   "comments": 1679,
-  "updated": 1796779592
+  "updated": 1796255219
  },
  "revictory": {
   "issues": 0,
   "prs": 19,
   "comments": 615,
-  "updated": 1796782065
+  "updated": 1796017926
  },
  "foxhound": {
   "issues": 368,
   "prs": 198,
   "comments": 957,
-  "updated": 1796307767
+  "updated": 1796207142
  },
  "larp": {
   "issues": 2168,
   "prs": 220,
   "comments": 17197,
-  "updated": 1796777469
+  "updated": 1796519162
+ },
+ "revictory-rdna3": {
+  "issues": 42,
+  "prs": 44,
+  "comments": 97,
+  "updated": 1796509914
  }
 }
