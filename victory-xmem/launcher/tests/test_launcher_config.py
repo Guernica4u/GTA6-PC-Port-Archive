@@ -23,12 +23,14 @@ class LauncherConfigTests(unittest.TestCase):
             cfg.declined_hardware_signature = "deadbeef12345678"
             cfg.distrobox_name = "development"
             cfg.use_distrobox_for_build = True
+            cfg.nix_shell_file = "dev shell/shell.nix"
             cfg.save(cfg_file)
 
             reloaded = LauncherConfig.load(cfg_file)
             self.assertEqual(reloaded.declined_hardware_signature, "deadbeef12345678")
             self.assertEqual(reloaded.distrobox_name, "development")
             self.assertTrue(reloaded.use_distrobox_for_build)
+            self.assertEqual(reloaded.nix_shell_file, "dev shell/shell.nix")
             self.assertEqual(reloaded.extra.get("future_field"), [1, 2, 3])
 
     def test_migrates_from_legacy_victory_launcher_config(self) -> None:

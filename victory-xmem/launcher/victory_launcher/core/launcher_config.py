@@ -42,6 +42,7 @@ class LauncherConfig:
     repo_path: str = ""
     distrobox_name: str = ""
     use_distrobox_for_build: bool = False
+    nix_shell_file: str = ""
     declined_hardware_signature: str = ""
     gamescope: dict[str, object] = field(default_factory=dict)
     revert_origin_branches: dict[str, str] = field(default_factory=dict)
@@ -68,6 +69,7 @@ class LauncherConfig:
             "repo_path",
             "distrobox_name",
             "use_distrobox_for_build",
+            "nix_shell_file",
             "declined_hardware_signature",
             "gamescope",
             "revert_origin_branches",
@@ -83,6 +85,7 @@ class LauncherConfig:
             repo_path=str(raw.get("repo_path", "") or ""),
             distrobox_name=str(raw.get("distrobox_name", "") or ""),
             use_distrobox_for_build=bool(raw.get("use_distrobox_for_build", False)),
+            nix_shell_file=raw["nix_shell_file"] if isinstance(raw.get("nix_shell_file"), str) else "",
             declined_hardware_signature=str(raw.get("declined_hardware_signature", "") or ""),
             gamescope=dict(raw["gamescope"]) if isinstance(raw.get("gamescope"), dict) else {},
             revert_origin_branches=revert_map,
@@ -97,6 +100,7 @@ class LauncherConfig:
         payload["repo_path"] = self.repo_path
         payload["distrobox_name"] = self.distrobox_name
         payload["use_distrobox_for_build"] = self.use_distrobox_for_build
+        payload["nix_shell_file"] = self.nix_shell_file
         payload["declined_hardware_signature"] = self.declined_hardware_signature
         if self.gamescope:
             payload["gamescope"] = dict(self.gamescope)

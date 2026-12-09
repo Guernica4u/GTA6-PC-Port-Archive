@@ -10,9 +10,6 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import Enum
 
-# Periodic background repository update poll interval (10 minutes).
-UPDATE_CHECK_INTERVAL_SECS = 600
-
 
 class UpdateState(Enum):
     """High-level repository update check outcome."""

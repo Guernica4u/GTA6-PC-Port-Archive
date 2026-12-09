@@ -1,5 +1,5 @@
 {
- "updated": "2026-12-09T08:23:39.077Z",
+ "updated": "2026-12-09T11:59:17.094Z",
  "pick": {
   "id": "americaslauncher",
   "day": "2026-12-09",
@@ -8,8 +8,54 @@
    "vise"
   ]
  },
- "testers": 48,
+ "testers": 51,
  "mods": [
+  {
+   "id": "kerosene-multiplayer",
+   "name": "Kerosene-multiplayer",
+   "repo": "Satanas1275/Kerosene-multiplayer",
+   "category": "multiplayer",
+   "also": [],
+   "listedAt": "2026-12-09T09:35:05.887Z",
+   "createdAt": "2026-12-08T22:31:50.349Z",
+   "likes": 1,
+   "works": [
+    {
+     "build": "cnf",
+     "name": "LarpCity",
+     "yes": 1,
+     "n": 1
+    },
+    {
+     "build": "victory-xmem",
+     "name": "VIctory-xmem",
+     "yes": 1,
+     "n": 1
+    }
+   ],
+   "endorsePoints": 5,
+   "gh": {
+    "fullName": "Satanas1275/Kerosene-multiplayer",
+    "description": "A multiplayer mod for Victory Kerosene mod menu !",
+    "lead": "Co-op for America on ViceHook: the players of a lobby see each other in free roam. Built as Multi.asi, installed beside ViceHook.dll.",
+    "stars": 1,
+    "forks": 0,
+    "pushedAt": "2026-12-09T11:26:18Z",
+    "createdAt": "2026-12-07T09:54:37Z",
+    "licence": "Custom licence",
+    "language": "Rust",
+    "topics": [],
+    "homepage": null,
+    "archived": false,
+    "release": {
+     "tag": "1.0.0",
+     "at": "2026-12-09T08:08:31Z"
+    }
+   },
+   "trending": 0,
+   "today": 0,
+   "stale": false
+  },
   {
    "id": "vicemon",
    "name": "ViceMon",
@@ -77,7 +123,7 @@
    "also": [],
    "listedAt": "2026-12-08T13:30:18.218Z",
    "createdAt": "2026-12-08T13:30:18.218Z",
-   "likes": 4,
+   "likes": 5,
    "works": [
     {
      "build": "cnf",
@@ -97,7 +143,7 @@
     "fullName": "Sweet-Victory/protagonist-swap-mod",
     "description": "Play as a side character in place of Lucia or Jason. One drop-in file for the official Darner and CNF, with an F5 menu.",
     "lead": "Play the game with any story character in place of Lucia or Jason: their own face, body, hair and outfits, with the protagonist's moves, phone, missions and cutscenes unchanged.",
-    "stars": 62,
+    "stars": 63,
     "forks": 2,
     "pushedAt": "2026-12-07T20:21:46Z",
     "createdAt": "2026-12-06T00:49:18Z",
@@ -111,8 +157,8 @@
      "at": "2026-12-07T20:21:46Z"
     }
    },
-   "trending": 3,
-   "today": 3,
+   "trending": 4,
+   "today": 4,
    "stale": false
   },
   {
@@ -124,7 +170,14 @@
    "listedAt": "2026-12-08T13:30:17.581Z",
    "createdAt": "2026-12-08T13:30:17.581Z",
    "likes": 1,
-   "works": [],
+   "works": [
+    {
+     "build": "victory-xmem",
+     "name": "VIctory-xmem",
+     "yes": 1,
+     "n": 1
+    }
+   ],
    "endorsePoints": 0,
    "gh": {
     "fullName": "jackonick/Manual-6",
@@ -186,7 +239,7 @@
    "also": [],
    "listedAt": "2026-12-08T13:30:16.394Z",
    "createdAt": "2026-12-08T13:30:16.394Z",
-   "likes": 3,
+   "likes": 4,
    "works": [
     {
      "build": "cnf",
@@ -246,8 +299,8 @@
     "fullName": "zro-zro-zro-zro/Ignition",
     "description": "Unofficial Windows launcher for larp (the VIctory fork). Fan project, not affiliated with Rockstar Games.",
     "lead": "A launcher for [larp][larp] and [Darner][darner], which run the Xbox Series build of GTA VI on Windows.",
-    "stars": 34,
-    "forks": 3,
+    "stars": 36,
+    "forks": 4,
     "pushedAt": "2026-12-09T06:05:49Z",
     "createdAt": "2026-12-06T03:01:55Z",
     "licence": "MIT",
@@ -260,8 +313,8 @@
      "at": "2026-12-09T06:05:49Z"
     }
    },
-   "trending": 5,
-   "today": 5,
+   "trending": 7,
+   "today": 7,
    "stale": false
   },
   {
@@ -272,8 +325,14 @@
    "also": [],
    "listedAt": "2026-12-08T14:25:46.411Z",
    "createdAt": "2026-12-08T13:30:13.471Z",
-   "likes": 9,
+   "likes": 10,
    "works": [
+    {
+     "build": "blackbebec",
+     "name": "blackbebec",
+     "yes": 1,
+     "n": 1
+    },
     {
      "build": "cnf",
      "name": "LarpCity",
@@ -289,8 +348,8 @@
     {
      "build": "minixs",
      "name": "MiniXS",
-     "yes": 9,
-     "n": 9
+     "yes": 10,
+     "n": 10
     }
    ],
    "endorsePoints": 5,
@@ -300,7 +359,7 @@
     "lead": "A lightweight, beginner-friendly Windows desktop launcher for Androtim/MiniXS built with Tauri v2, Rust, and React/TypeScript.",
     "stars": 14,
     "forks": 4,
-    "pushedAt": "2026-12-09T07:51:01Z",
+    "pushedAt": "2026-12-09T11:58:20Z",
     "createdAt": "2026-12-01T11:38:02Z",
     "licence": "GPL-3.0",
     "language": "Rust",
@@ -308,8 +367,8 @@
     "homepage": "https://playability.minixs.dev",
     "archived": false,
     "release": {
-     "tag": "v0.2.11",
-     "at": "2026-12-09T07:56:44Z"
+     "tag": "v0.2.12",
+     "at": "2026-12-09T10:52:40Z"
     }
    },
    "trending": 2,
@@ -379,8 +438,8 @@
     "fullName": "ACDevkit/Kerosene",
     "description": "GTA VI Mod Menu / Trainer for VIctory, foxhound & darner",
     "lead": "A story-mode menu for GTA VI (Xbox Series build 1.0.2.1) running under VIctory, foxhound, darner, larp (listed as CNF, including forks of it such as GIMZZY's build and larp-amd) or Ocean Drive, built on the ViceHook SDK. Offline only.",
-    "stars": 218,
-    "forks": 27,
+    "stars": 227,
+    "forks": 28,
     "pushedAt": "2026-12-08T23:15:45Z",
     "createdAt": "2026-12-03T21:40:03Z",
     "licence": "MIT",
@@ -400,8 +459,8 @@
      "at": "2026-12-08T23:15:48Z"
     }
    },
-   "trending": 28,
-   "today": 28,
+   "trending": 37,
+   "today": 37,
    "stale": false
   },
   {
@@ -412,13 +471,13 @@
    "also": [],
    "listedAt": "2026-12-08T12:39:36.382Z",
    "createdAt": "2026-12-08T12:34:29.779Z",
-   "likes": 27,
+   "likes": 30,
    "works": [
     {
      "build": "cnf",
      "name": "LarpCity",
-     "yes": 9,
-     "n": 9
+     "yes": 10,
+     "n": 10
     },
     {
      "build": "darner",
@@ -468,9 +527,9 @@
     "fullName": "isaac-btw/AmericasLauncher",
     "description": "A modern Windows launcher that automatically sets up, updates, builds, and launches Xbox Series X|S (GDK) compatibility layers on Windows — with live port progress tracking built in.",
     "lead": "☕ BUY ME A COFFEE You can buy me a coffee to support and develop Americas Launcher. Remember, the Launcher is free and will always remain free!",
-    "stars": 2679,
-    "forks": 213,
-    "pushedAt": "2026-12-09T01:59:21Z",
+    "stars": 2695,
+    "forks": 215,
+    "pushedAt": "2026-12-09T11:59:04Z",
     "createdAt": "2026-11-25T11:02:41Z",
     "licence": "GPL-3.0",
     "language": "C#",
@@ -487,8 +546,8 @@
      "at": "2026-12-08T22:45:13Z"
     }
    },
-   "trending": 52,
-   "today": 52,
+   "trending": 68,
+   "today": 68,
    "stale": false
   },
   {
@@ -519,9 +578,9 @@
     "fullName": "Modmee/modmee-character-editor",
     "description": "In-game character editor for GTA VI: body sliders with the game's own names, size, bounce, clothes fit and whole looks. Press F5. A VISE plugin.",
     "lead": "An in-game character editor for GTA VI. Press F5 and reshape the character you play: body sliders with the game's own names, size, bounce, clothes fit, or the whole look of another adult of the game.",
-    "stars": 11,
+    "stars": 13,
     "forks": 1,
-    "pushedAt": "2026-12-09T07:25:55Z",
+    "pushedAt": "2026-12-09T08:24:39Z",
     "createdAt": "2026-12-08T05:02:25Z",
     "licence": "GPL-3.0",
     "language": "C++",
@@ -540,8 +599,8 @@
      "at": "2026-12-08T21:56:06Z"
     }
    },
-   "trending": 7,
-   "today": 7,
+   "trending": 9,
+   "today": 9,
    "stale": false
   },
   {
@@ -554,7 +613,7 @@
    ],
    "listedAt": "2026-12-08T12:30:05.604Z",
    "createdAt": "2026-12-08T12:23:42.041Z",
-   "likes": 12,
+   "likes": 14,
    "works": [
     {
      "build": "cnf",
@@ -598,8 +657,8 @@
     "fullName": "joeplenty/menyoo-dx12",
     "description": "DirectX 12 overlay, trainer, and co-op mod menu for Windows — 4K UI, vehicle mods, 6-DOF spooner, Plugin SDK, and P2P multiplayer.",
     "lead": "A DirectX 12 trainer, overlay, and co-op mod menu for Windows.",
-    "stars": 188,
-    "forks": 21,
+    "stars": 204,
+    "forks": 22,
     "pushedAt": "2026-12-09T06:40:59Z",
     "createdAt": "2026-11-28T00:22:47Z",
     "licence": "Custom licence",
@@ -619,8 +678,8 @@
      "at": "2026-12-09T06:41:00Z"
     }
    },
-   "trending": 17,
-   "today": 17,
+   "trending": 33,
+   "today": 33,
    "stale": false
   },
   {
@@ -631,7 +690,7 @@
    "also": [],
    "listedAt": "2026-12-08T12:18:16.915Z",
    "createdAt": "2026-12-08T12:18:16.915Z",
-   "likes": 19,
+   "likes": 20,
    "works": [
     {
      "build": "cnf",
@@ -669,7 +728,7 @@
     "fullName": "letilav0/VISE",
     "description": "VI Script Extender: open C/C++ (.asi) and Luau modding framework for GTA VI",
     "lead": "VISE (VI Script Extender) is an open-source mod loader, scripting framework (hot-reloadable Luau + C++ .asi/.so), and built-in trainer menu (vise-menu.asi) for offline single-player GTA VI (1.0.2.1).",
-    "stars": 118,
+    "stars": 122,
     "forks": 14,
     "pushedAt": "2026-12-09T00:51:07Z",
     "createdAt": "2026-12-03T22:36:32Z",
@@ -690,12 +749,69 @@
      "at": "2026-12-09T00:57:17Z"
     }
    },
-   "trending": 10,
-   "today": 10,
+   "trending": 14,
+   "today": 14,
    "stale": false
   }
  ],
  "waiting": [
+  {
+   "id": "larp-trainer",
+   "name": "larp-trainer",
+   "repo": "Yoshi-233/larp-trainer",
+   "category": "menus",
+   "also": [],
+   "listedAt": null,
+   "createdAt": "2026-12-09T11:52:45.606Z",
+   "likes": 0,
+   "works": [],
+   "endorsePoints": 0,
+   "gh": {
+    "fullName": "Yoshi-233/larp-trainer",
+    "description": "Keyboard trainer for LARP story mode on Windows with Chinese controls and audio feedback.",
+    "lead": "Windows 上的 LARP 故事模式中文修改器。每项功能都有按钮和游戏内快捷键。打开面板可用鼠标直接点，游戏在前台时可用数字小键盘。面板用绿色和文字标明开启状态，执行一次的按钮只短暂亮起。",
+    "stars": 3,
+    "forks": 0,
+    "pushedAt": "2026-12-08T12:51:34Z",
+    "createdAt": "2026-12-08T07:04:23Z",
+    "licence": "GPL-3.0",
+    "language": "C#",
+    "topics": [],
+    "homepage": null,
+    "archived": false,
+    "release": {
+     "tag": "0.2.0",
+     "at": "2026-12-08T12:43:49Z"
+    }
+   }
+  },
+  {
+   "id": "meritline",
+   "name": "Meritline",
+   "repo": "iamdopamine/Meritline",
+   "category": "other",
+   "also": [],
+   "listedAt": null,
+   "createdAt": "2026-12-09T10:11:55.999Z",
+   "likes": 0,
+   "works": [],
+   "endorsePoints": 2,
+   "gh": {
+    "fullName": "iamdopamine/Meritline",
+    "description": "A lightweight, native achievement overlay with real-time tracking, automatic localization, minimalist UI, and seamless Xbox controller integration.",
+    "lead": "A native, lightweight achievement overlay designed to restore the console achievement experience on PC.",
+    "stars": 10,
+    "forks": 0,
+    "pushedAt": "2026-12-09T01:53:00Z",
+    "createdAt": "2026-12-08T14:28:04Z",
+    "licence": "Custom licence",
+    "language": "Rust",
+    "topics": [],
+    "homepage": null,
+    "archived": false,
+    "release": null
+   }
+  },
   {
    "id": "tz-vi-launcher",
    "name": "TZ-VI-Launcher",
@@ -757,36 +873,6 @@
    }
   },
   {
-   "id": "kerosene-multiplayer",
-   "name": "Kerosene-multiplayer",
-   "repo": "Satanas1275/Kerosene-multiplayer",
-   "category": "multiplayer",
-   "also": [],
-   "listedAt": null,
-   "createdAt": "2026-12-08T22:31:50.349Z",
-   "likes": 0,
-   "works": [],
-   "endorsePoints": 4,
-   "gh": {
-    "fullName": "Satanas1275/Kerosene-multiplayer",
-    "description": "A multiplayer mod for Victory Kerosene mod menu !",
-    "lead": "Co-op for America on ViceHook: the players of a lobby see each other in free roam. Built as Multi.asi, installed beside ViceHook.dll.",
-    "stars": 1,
-    "forks": 0,
-    "pushedAt": "2026-12-09T08:08:31Z",
-    "createdAt": "2026-12-07T09:54:37Z",
-    "licence": "GPL-3.0",
-    "language": "Rust",
-    "topics": [],
-    "homepage": null,
-    "archived": false,
-    "release": {
-     "tag": "1.0.0",
-     "at": "2026-12-09T08:08:31Z"
-    }
-   }
-  },
-  {
    "id": "mandy-love",
    "name": "Mandy-love",
    "repo": "Cosatal/Mandy-love",
@@ -796,7 +882,7 @@
    "createdAt": "2026-12-08T20:54:25.591Z",
    "likes": 0,
    "works": [],
-   "endorsePoints": 1,
+   "endorsePoints": 2,
    "gh": {
     "fullName": "Cosatal/Mandy-love",
     "description": "",
@@ -815,13 +901,16 @@
   }
  ],
  "history": {
+  "kerosene-multiplayer": {
+   "2026-12-09": 1
+  },
   "vicemon": {
    "2026-12-08": 5,
    "2026-12-09": 6
   },
   "protagonist-swap-mod": {
    "2026-12-08": 59,
-   "2026-12-09": 62
+   "2026-12-09": 63
   },
   "manual-6": {
    "2026-12-08": 12,
@@ -837,7 +926,7 @@
   },
   "ignition": {
    "2026-12-08": 29,
-   "2026-12-09": 34
+   "2026-12-09": 36
   },
   "minixs-launcher": {
    "2026-12-08": 12,
@@ -845,23 +934,23 @@
   },
   "kerosene": {
    "2026-12-08": 190,
-   "2026-12-09": 218
+   "2026-12-09": 227
   },
   "americaslauncher": {
    "2026-12-08": 2627,
-   "2026-12-09": 2679
+   "2026-12-09": 2695
   },
   "modmee-character-editor": {
    "2026-12-08": 4,
-   "2026-12-09": 11
+   "2026-12-09": 13
   },
   "menyoo-dx12": {
    "2026-12-08": 171,
-   "2026-12-09": 188
+   "2026-12-09": 204
   },
   "vise": {
    "2026-12-08": 108,
-   "2026-12-09": 118
+   "2026-12-09": 122
   }
  }
 }

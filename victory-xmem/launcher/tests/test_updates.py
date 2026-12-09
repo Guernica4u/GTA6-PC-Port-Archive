@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import unittest
 from datetime import UTC, datetime
+from pathlib import Path
 
+from victory_launcher.core import updates
 from victory_launcher.core.updates import (
-    UPDATE_CHECK_INTERVAL_SECS,
     UpdateState,
     can_safely_fast_forward,
     classify_update_check,
@@ -89,8 +90,15 @@ class UpdatesTests(unittest.TestCase):
         self.assertFalse(ok_dirty)
         self.assertIn("1 modified", msg)
 
-    def test_periodic_interval_and_scope_exit_recheck(self) -> None:
-        self.assertEqual(UPDATE_CHECK_INTERVAL_SECS, 600)
+    def test_no_periodic_update_poll_and_scope_exit_recheck(self) -> None:
+        self.assertFalse(hasattr(updates, "UPDATE_CHECK_INTERVAL_SECS"))
+        window_py = (
+            Path(__file__).resolve().parents[1] / "victory_launcher" / "ui" / "window.py"
+        ).read_text(encoding="utf-8")
+        self.assertNotIn("_on_periodic_update_tick", window_py)
+        self.assertNotIn("_on_hourly_update_tick", window_py)
+        self.assertNotIn("UPDATE_CHECK_INTERVAL_SECS", window_py)
+        self.assertNotIn("HOURLY_UPDATE_INTERVAL_SECS", window_py)
         self.assertFalse(should_recheck_updates_after_scope_change([], []))
         self.assertFalse(should_recheck_updates_after_scope_change([], ["um-play-1.scope"]))
         self.assertFalse(

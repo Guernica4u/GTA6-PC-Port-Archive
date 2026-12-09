@@ -22,6 +22,7 @@ from victory_launcher.core.commands import (
     profile_dir_path,
     run_script_command,
     setup_script_command,
+    wrap_nix_shell,
 )
 from victory_launcher.core.diagnostics import (
     FLUXER_NOTE,
@@ -59,7 +60,6 @@ from victory_launcher.core.readiness import (
 from victory_launcher.core.recommendations import RecommendationPlan, generate_recommendations
 from victory_launcher.core.run_conf import RunConfDocument
 from victory_launcher.core.updates import (
-    UPDATE_CHECK_INTERVAL_SECS,
     UpdateState,
     UpdateStatus,
     should_recheck_updates_after_scope_change,
@@ -204,7 +204,9 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
             on_build_env_changed=self._on_build_env_changed,
             on_install_missing=self._install_missing_programs,
             on_create_distrobox=self._create_distrobox,
+            on_nix_shell_changed=self._on_nix_shell_changed,
         )
+        self._prepare.set_nix_shell(self._cfg.nix_shell_file)
         self._gamescope = GamescopePage(on_changed=self._on_gamescope_changed)
         self._gamescope.load_options(GamescopeOptions.from_mapping(self._cfg.gamescope))
         self._cache = CachePage(
@@ -247,10 +249,7 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
         self.detect_gamescope_async()
         self.trigger_update_check(silent_if_ok=True)
 
-        # Periodic automatic update check (every 10 min) + live scope poller.
-        self._timers.append(
-            GLib.timeout_add_seconds(UPDATE_CHECK_INTERVAL_SECS, self._on_periodic_update_tick)
-        )
+        # Live scope poller only (no periodic background update polling during gameplay).
         self._timers.append(
             GLib.timeout_add_seconds(SCOPE_POLL_INTERVAL_SECS, self._on_scope_poll_tick)
         )
@@ -525,6 +524,12 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
         self._prepare.set_distroboxes(containers, selected=selected, use_distrobox=use_db)
         return GLib.SOURCE_REMOVE
 
+    def _on_nix_shell_changed(self, value: str) -> None:
+        self._cfg.nix_shell_file = value.strip()
+        self._cfg.save()
+        self._show_missing_programs()
+        self.toast("Nix shell preference saved.")
+
     def _on_build_env_changed(self, use_distrobox: bool, container_name: str) -> None:
         self._cfg.use_distrobox_for_build = use_distrobox
         self._cfg.distrobox_name = container_name
@@ -589,6 +594,9 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
         if self._is_anything_running():
             self.toast("A game or build task is already running.")
             return
+
+        if self._cfg.nix_shell_file and step_id:
+            cmd = wrap_nix_shell(cmd, self._cfg.nix_shell_file)
 
         self._active_step_id = step_id
         self._task_install_first = []
@@ -673,13 +681,13 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
         label = "VIctory Play"
         opts = self._gamescope.options
         if opts.enabled:
-            if self._gamescope_installed is False:
+            if self._gamescope_installed is False and not self._cfg.nix_shell_file:
                 self.toast("Gamescope is not installed. Install it, or turn it off on the Gamescope page.")
                 return
             wrapper = self._gamescope_argv()
             label = "VIctory Play (gamescope)"
         cmd = run_script_command(self._repo, "play", run_stale=run_stale, wrapper=wrapper)
-        self._start_streaming_task(label, cmd)
+        self._start_streaming_task(label, wrap_nix_shell(cmd, self._cfg.nix_shell_file))
 
     def _gamescope_argv(self) -> list[str]:
         output = ""
@@ -758,7 +766,7 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
         if self._repo is None:
             self.toast("Select your VIctory-xmem repository first.")
             return
-        use_db = self._cfg.use_distrobox_for_build
+        use_db = self._cfg.use_distrobox_for_build and not self._cfg.nix_shell_file
         db_name = self._cfg.distrobox_name
 
         if step_id == "setup":
@@ -915,11 +923,7 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
         self._rebuild_hardware_plan()
         self.toast("Kept your current run.conf settings untouched.")
 
-    # --- Periodic, Post-Session & Startup Repository Update Checker ---
-
-    def _on_periodic_update_tick(self) -> bool:
-        self.trigger_update_check(silent_if_ok=True)
-        return GLib.SOURCE_CONTINUE
+    # --- Startup, Post-Session & On-Demand Repository Update Checker ---
 
     def trigger_update_check(self, *, silent_if_ok: bool = False) -> None:
         if self._repo is None:
@@ -1368,11 +1372,13 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
 
     def _install_target(self) -> tuple[str, str]:
         """("host"|"distrobox"|"", description) for where missing programs get installed."""
+        if self._cfg.nix_shell_file:
+            return "nix", "Add these dependencies to your Nix shell expression and retry"
         if self._cfg.use_distrobox_for_build and self._cfg.distrobox_name:
-            return "distrobox", f"inside the “{self._cfg.distrobox_name}” distrobox container"
+            return "distrobox", f"Installs inside the “{self._cfg.distrobox_name}” distrobox container"
         if self._host_immutable:
-            return "", "into a distrobox container (create one under Build Environment first)"
-        return "host", "on this PC with your package manager"
+            return "", "Installs into a distrobox container (create one under Build Environment first)"
+        return "host", "Installs on this PC with your package manager"
 
     def _show_missing_programs(self) -> None:
         programs, modules = self._missing_programs
@@ -1385,6 +1391,9 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
         if not programs and not modules:
             return
         kind, _where = self._install_target()
+        if kind == "nix":
+            self.toast("Add the missing dependencies to your Nix shell file, then rerun Setup.")
+            return
         script = install_script(programs, modules)
         if kind == "distrobox":
             cmd = distrobox_install_command(self._cfg.distrobox_name, script)

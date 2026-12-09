@@ -5,6 +5,8 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shlex
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -20,6 +22,8 @@ from victory_launcher.core.commands import (
     profile_dir_path,
     run_script_command,
     setup_script_command,
+    wrap_nix_shell,
+    HostCommand,
     stop_scopes_command,
 )
 from victory_launcher.core.readiness import (
@@ -45,6 +49,37 @@ class ReadinessAndCommandsTests(unittest.TestCase):
 
         native_argv = cmd.to_spawn_argv(in_flatpak=False)
         self.assertEqual(native_argv, ["bash", str(repo / "run.sh"), "play"])
+
+    def test_nix_shell_argv_and_flatpak_preserve_environment(self) -> None:
+        repo = Path("/tmp/checkout with spaces")
+        for cmd in [
+            setup_script_command(repo, ["mesa"]),
+            build_script_command(repo),
+            run_script_command(repo, "shaders"),
+            run_script_command(repo, "warm"),
+            run_script_command(repo, "play", run_stale=True, wrapper=["gamescope", "-f", "--"]),
+        ]:
+            self.assertIs(wrap_nix_shell(cmd, ""), cmd)
+            wrapped = wrap_nix_shell(cmd, "nix env/shell.nix")
+            self.assertEqual(wrapped.argv[:3], ("nix-shell", str(repo / "nix env/shell.nix"), "--run"))
+            self.assertEqual(wrapped.cwd, repo)
+            self.assertEqual(wrapped.env, cmd.env)
+            self.assertEqual(shlex.split(wrapped.argv[3]), [
+                "cd", "--", str(repo), "&&", "exec", "env",
+                *(f"{k}={v}" for k, v in cmd.env.items()), *cmd.argv,
+            ])
+            self.assertEqual(wrapped.to_spawn_argv(in_flatpak=True)[-4:], list(wrapped.argv))
+
+    def test_nix_shell_command_does_not_interpret_argument_as_code(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            marker = repo / "unexpected"
+            payload = f"$(touch {marker}); echo oops"
+            cmd = HostCommand(("printf", "%s", payload), cwd=repo, env={"TEST": "a b"})
+            wrapped = wrap_nix_shell(cmd, "/tmp/shell.nix")
+            result = subprocess.run(["bash", "-c", wrapped.argv[3]], capture_output=True, text=True, check=True)
+            self.assertEqual(result.stdout, payload)
+            self.assertFalse(marker.exists())
 
     def test_distrobox_build_and_setup_wrapping(self) -> None:
         repo = Path("/var/home/tim/Git/VIctory-xmem")

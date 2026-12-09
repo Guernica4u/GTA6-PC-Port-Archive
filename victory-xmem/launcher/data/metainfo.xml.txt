@@ -16,7 +16,7 @@
     <p>
       It inspects shader and pipeline cache health with safe pruning that always protects your active
       pipeline cache, detects your GPU, CPU, RAM, and display for strictly opt-in setting recommendations,
-      and checks every 10 minutes (plus after play/build runs and before diagnostic reports) whether your repository checkout is up to date.
+      and checks at startup (plus after play/build runs and before diagnostic reports, with no periodic background polling during play) whether your repository checkout is up to date.
     </p>
     <p>
       It can run the game inside gamescope, and when something goes wrong it collects every log and
@@ -51,6 +51,11 @@
 
   <releases>
     <release version="@VERSION@" date="2026-12-09">
+      <description>
+        <p>Remove periodic background repository update polling so Xmemlauncher never runs timed git checks while playing; updates are checked at startup, after play or build sessions exit, before diagnostic reports, and on demand via Check Now.</p>
+      </description>
+    </release>
+    <release version="0.2.3" date="2026-12-09">
       <description>
         <p>Check for repository updates every 10 minutes, automatically right after play or build tasks finish, and right before showing a diagnostic report (with a one-click Pull Update First option when your checkout is behind upstream). Also ships updated settings descriptions for Direct GPU Descriptors, 1440p 4K interface plane defaults, and movie skipping.</p>
       </description>
