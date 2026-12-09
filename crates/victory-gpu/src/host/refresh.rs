@@ -835,16 +835,16 @@ impl Batch {
         // Coalesce soft-page alias guarding before `!many` filtering, `ask_ahead`,
         // sorting, or waking refresh workers, then re-cull spans whose soft
         // pages were just settled with no new writes.
-        let _soft_preguarded = if !spans.is_empty() {
-            let sr: Vec<(usize, usize)> = spans.iter().filter(|r| crate::soft::any(r.1, r.2)).map(|r| (r.1, r.2)).collect();
+        let _soft_preguarded = if !work.is_empty() {
+            let sr: Vec<(usize, usize)> = work.iter().filter(|r| crate::soft::any(r.1, r.2)).map(|r| (r.1, r.2)).collect();
             if !sr.is_empty() {
                 let guard = crate::soft::guard_views_ranges_scoped(&sr);
                 #[cfg(feature = "diagnostics")]
-                let before_recull = spans.len();
-                spans.retain(|(shadow, from, to)| !shadow.nothing_new_fast(*from, *to - *from));
+                let before_recull = work.len();
+                work.retain(|(shadow, from, to, _)| !shadow.nothing_new_fast(*from, *to - *from));
                 #[cfg(feature = "diagnostics")]
-                FLUSHES[2].fetch_add((before_recull - spans.len()) as u64, Ordering::Relaxed);
-                if spans.is_empty() && due.is_empty() {
+                FLUSHES[2].fetch_add((before_recull - work.len()) as u64, Ordering::Relaxed);
+                if work.is_empty() && due.is_empty() {
                     let took = started.elapsed().as_micros() as u64;
                     PREPARING[0].fetch_add(took, Ordering::Relaxed);
                     #[cfg(feature = "diagnostics")]
