@@ -156,6 +156,13 @@ pub use lower::{
     resolve_heap_first_lane, set_host_amd, set_host_hw_bvh, set_host_max_wave, set_host_native_fp16,
     set_host_nvidia, set_host_rdna, set_thread_max_wave,
 };
+/// `VICTORY_LDS_INIT=0`: the thread-0 constant-LDS setup fix is off (for
+/// bisecting a water-rendering difference). Part of the translation: the
+/// shader cache keys on it.
+pub fn lds_first_thread_init() -> bool {
+    lower::lds_first_thread_init()
+}
+
 pub use rect::rect_list_gs;
 pub use shader::{
     AMD_EXT_SPACE, MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE,
@@ -163,7 +170,7 @@ pub use shader::{
     SLOT_STRIDES_COUNT, SLOT_TLAS_BASE, SLOT_TLAS_MAX, USER_DATA_SPACE, USER_DISPATCH_THREADS_X,
     USER_MEMORY_BASE, USER_MESH_SPLIT, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
     VIEW_ADDRESSES, VIEW_INTEGER, VIEW_SIGNED, VIEW_SIZES, VIEW_STRIDE_BITS, VIEW_UAV,
-    constants_raw, raw_views, set_raw_views, set_view_heap_limit, size_from_table, view_heap_limit,
+    constants_raw, early_depth, raw_views, set_raw_views, set_view_heap_limit, size_from_table, view_heap_limit,
 };
 
 /// The 16-byte DXBC MD5 digest D3D12 checks over a container's bytes past the
@@ -903,7 +910,7 @@ pub fn emit(
             lower::host_max_wave(),
             wide_option.is_some(),
             wide_on,
-            std::env::var_os("VICTORY_SAFE_SINGLE_WAVE").is_some_and(|v| v == "0"),
+            safe_single_wave_off(),
             threads,
         );
         // exact first: each host wave on its own where that is exact (the idiom, every
@@ -1062,6 +1069,13 @@ fn wide_by_default(digest: &[u8; 16], threads: u32) -> bool {
 enum WidenMode {
     All,
     SafeSingleWave,
+}
+
+/// `VICTORY_SAFE_SINGLE_WAVE=0`: the single-wave64 compute groups on an
+/// NVIDIA Wave32 host are not widened as one wave (`safe_single_wave_for`).
+/// Part of the translation: the shader cache keys on it.
+pub fn safe_single_wave_off() -> bool {
+    std::env::var_os("VICTORY_SAFE_SINGLE_WAVE").is_some_and(|v| v == "0")
 }
 
 fn safe_single_wave_for(

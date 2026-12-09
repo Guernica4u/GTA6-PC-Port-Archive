@@ -28,7 +28,7 @@ pub fn lds_bounds_forced() -> bool {
 
 /// `VICTORY_LDS_INIT=0` turns the thread-0 constant-LDS setup fix off (for bisecting a
 /// water-rendering difference); on by default as the console's tile programs need it.
-fn first_thread_init_on() -> bool {
+pub(crate) fn first_thread_init_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("VICTORY_LDS_INIT").ok().is_none_or(|v| v.trim() != "0"))
 }

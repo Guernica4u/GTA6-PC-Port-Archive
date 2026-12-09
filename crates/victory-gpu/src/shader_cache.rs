@@ -50,6 +50,74 @@ static CHANGED: AtomicU64 = AtomicU64::new(0);
 /// The build of the translator (the BLAKE3 of its sources, `build.rs`).
 const SOURCE: &str = env!("VICTORY_TRANSLATOR");
 
+/// The translator switches [`build`] hashes by their literal name (the loop
+/// below). Every switch the translator reads must be here, appended by a
+/// helper (a `b"VICTORY_X=..."` literal below), listed in
+/// [`KEYED_BY_VALUE`], or listed in [`NOT_TRANSLATION`]; the
+/// `translator_switch_tests` module below fails on anything unclassified, so
+/// a new switch cannot silently split the cache without its author deciding
+/// how it is keyed.
+const KEYED: &[&str] = &[
+    "VICTORY_WAVE_WIDE",
+    "VICTORY_WAVE_DEEP_SKIPS",
+    "VICTORY_WAVE_OWN_BITS",
+    "VICTORY_WAVE_LOCAL",
+    "VICTORY_LDS_FLAGS",
+    "VICTORY_F16_NEAREST",
+    "VICTORY_F16_MODE",
+    "VICTORY_CS_DERIVATIVES",
+    "VICTORY_HELPER_OWN",
+    "VICTORY_FIRSTLANE_OWN",
+    "VICTORY_FIRST_HALF",
+    "VICTORY_STRICT_JOINS",
+    "VICTORY_MESH_OUTPUT_STRICT",
+    "VICTORY_BVH_FENCES",
+    "VICTORY_BVH_BOUNDS",
+    "VICTORY_CUBE_ARRAYS",
+    "VICTORY_F32_DENORM",
+];
+
+/// Switches the key carries as the value a helper returns, not as the name
+/// itself. The second field says where; it is what keeps the classification
+/// reviewable.
+#[cfg(test)]
+const KEYED_BY_VALUE: &[(&str, &str)] = &[
+    ("VICTORY_GROUP_SYNC", "hashed as its mode byte"),
+    ("VICTORY_SHADER_OPT", "hashed as its pass bits"),
+    ("VICTORY_SHADER_LOOP_LIMIT", "hashed as the loop limit"),
+    ("VICTORY_FAST_MATH", "hashed as its float-form bits"),
+    ("VICTORY_WAVE32_RELAX", "hashed as its flag"),
+    ("VICTORY_NATIVE_FP16", "hashed from the device probe"),
+    ("VICTORY_MESH_SPLIT", "hashed from the device probe"),
+    ("VICTORY_NVIDIA", "hashed as its mode"),
+    ("VICTORY_HW_BVH", "hashed as its intrinsic opcode"),
+    ("VICTORY_BVH_VA_CACHE", "hashed with `VICTORY_HW_BVH`"),
+    ("VICTORY_HEAP_FIRST_LANE", "hashed through `host_settings()`"),
+    ("VICTORY_HOST_FLOAT", "hashed through `host_key()` in `host_settings()`"),
+    ("VICTORY_RDNA_FLOAT", "hashed through `host_key()` in `host_settings()`"),
+    ("VICTORY_NAN_SCRUB_INF", "hashed through `nan_scrub_key()`"),
+    ("VICTORY_NAN_SCRUB_STORE_INF", "hashed through `nan_scrub_key()`"),
+    ("VICTORY_NAN_EXACT", "hashed through `nan_scrub_key()`"),
+];
+
+/// Switches the translator reads that cannot change the emitted code: the
+/// validator's device, diagnostics printing, and the test harness. Kept short
+/// on purpose; "it only logs" is not an excuse for a switch that also picks a
+/// lowering form.
+#[cfg(test)]
+const NOT_TRANSLATION: &[(&str, &str)] = &[
+    ("VICTORY_D3D12_ADAPTER", "picks the device the validator/diff harness runs on; not the emitted code"),
+    ("VICTORY_D3D12_DEBUG", "turns the debug layer on the validator's device"),
+    ("VICTORY_DESC_WHY", "prints descriptor decisions; the emitted code is unchanged"),
+    ("VICTORY_DXIL", "where `dxil.dll` is loaded from"),
+    ("VICTORY_HW_RT_WHY", "prints why a ray program was lifted; the emitted code is unchanged"),
+    ("VICTORY_SHADER_CENSUS", "counts the module a thread translated"),
+    ("VICTORY_TEST_OPS", "appends a test's opcode signatures to a file"),
+    ("VICTORY_WARP", "the shader host's device is WARP; the emitted code is unchanged"),
+    ("VICTORY_WAVE_DUMP", "prints wave64 LDS flags; the emitted code is unchanged"),
+    ("VICTORY_WAVE_WHY", "prints why a program keeps 64-lane waves; the emitted code is unchanged"),
+];
+
 /// How cached translations are keyed (`VICTORY_SHADER_KEY`).
 fn keyed_by_source() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -432,25 +500,7 @@ fn build() -> [u8; 32] {
         // without them here a run with `VICTORY_WAVE_WIDE=0` was
         // served the translations an earlier run of the same
         // executable had cached with the switch unset.
-        for name in [
-            "VICTORY_WAVE_WIDE",
-            "VICTORY_WAVE_DEEP_SKIPS",
-            "VICTORY_WAVE_OWN_BITS",
-            "VICTORY_WAVE_LOCAL",
-            "VICTORY_LDS_FLAGS",
-            "VICTORY_F16_NEAREST",
-            "VICTORY_F16_MODE",
-            "VICTORY_CS_DERIVATIVES",
-            "VICTORY_HELPER_OWN",
-            "VICTORY_FIRSTLANE_OWN",
-            "VICTORY_FIRST_HALF",
-            "VICTORY_STRICT_JOINS",
-            "VICTORY_MESH_OUTPUT_STRICT",
-            "VICTORY_BVH_FENCES",
-            "VICTORY_BVH_BOUNDS",
-            "VICTORY_CUBE_ARRAYS",
-            "VICTORY_F32_DENORM",
-        ] {
+        for name in KEYED {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');
             if let Some(value) = std::env::var_os(name) {
@@ -524,6 +574,22 @@ fn build() -> [u8; 32] {
         }
         if victory_shader::emit::wave32_relax() {
             bytes.extend_from_slice(b"VICTORY_WAVE32_RELAX=1");
+        }
+        // Lowering choices that were part of the translation but not of the
+        // key (C1, 2026-12-09): a run with one of them off was served the
+        // translations a run with it on had cached. Only their non-default
+        // value is appended, so existing default caches keep their key.
+        if !victory_shader::emit::early_depth() {
+            bytes.extend_from_slice(b"VICTORY_EARLY_DEPTH=0");
+        }
+        if !victory_shader::emit::size_from_table() {
+            bytes.extend_from_slice(b"VICTORY_SIZE_FROM_TABLE=0");
+        }
+        if !victory_shader::emit::lds_first_thread_init() {
+            bytes.extend_from_slice(b"VICTORY_LDS_INIT=0");
+        }
+        if victory_shader::emit::safe_single_wave_off() {
+            bytes.extend_from_slice(b"VICTORY_SAFE_SINGLE_WAVE=0");
         }
         bytes
     });
@@ -1390,4 +1456,149 @@ mod tests {
         }
     }
 
+}
+
+/// C1: every switch the translator reads is part of the cache key or says why
+/// it cannot be.
+///
+/// The scans are textual on purpose: the translator's switches are read with
+/// `std::env::var` literals all over `victory-shader` / `victory-dxil`, and a
+/// build-time list would still be written by hand. A switch the translator
+/// reads but this file does not mention fails the test; adding it to one of
+/// the lists above is the decision the author has to make.
+#[cfg(test)]
+mod translator_switch_tests {
+    use std::collections::BTreeSet;
+    use std::path::{Path, PathBuf};
+
+    use super::{KEYED, KEYED_BY_VALUE, NOT_TRANSLATION};
+
+    const PREFIX: &str = "VICTORY_";
+
+    /// The `VICTORY_*` names in `text` (the whole name; a trailing underscore
+    /// is not part of it), like `xtask`'s docs census.
+    fn names(text: &str) -> BTreeSet<String> {
+        let mut found = BTreeSet::new();
+        let mut rest = text;
+        while let Some(at) = rest.find(PREFIX) {
+            let tail = &rest[at + PREFIX.len()..];
+            let len = tail
+                .bytes()
+                .take_while(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || *b == b'_')
+                .count();
+            let suffix = tail[..len].trim_end_matches('_');
+            if !suffix.is_empty() {
+                found.insert(format!("{PREFIX}{suffix}"));
+            }
+            rest = &tail[len..];
+        }
+        found
+    }
+
+    fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                walk(&path, out);
+                continue;
+            }
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            // The translator's own unit tests name switches of their own.
+            if name.ends_with("_tests.rs") || name == "tests.rs" {
+                continue;
+            }
+            if name.ends_with(".rs") {
+                out.push(path);
+            }
+        }
+    }
+
+    /// Every `VICTORY_*` name read in the translator's sources (tests left out).
+    fn source_switches() -> BTreeSet<String> {
+        let here = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let mut files = Vec::new();
+        for dir in ["../victory-shader/src", "../victory-dxil/src"] {
+            let path = here.join(dir);
+            if path.is_dir() {
+                walk(&path, &mut files);
+            }
+        }
+        let mut found = BTreeSet::new();
+        for file in files {
+            if let Ok(text) = std::fs::read_to_string(&file) {
+                found.extend(names(&text));
+            }
+        }
+        found
+    }
+
+    /// Whether this file carries the switch as a quoted literal (`"VICTORY_X"` or
+    /// `b"VICTORY_X=..."`), i.e. [`super::build`] appends it.
+    fn keyed_by_literal(text: &str, name: &str) -> bool {
+        text.contains(&format!("\"{name}"))
+    }
+
+    fn classified(name: &str) -> bool {
+        KEYED.contains(&name)
+            || KEYED_BY_VALUE.iter().any(|(n, _)| *n == name)
+            || NOT_TRANSLATION.iter().any(|(n, _)| *n == name)
+    }
+
+    #[test]
+    fn every_translator_switch_is_keyed_or_classified() {
+        let found = source_switches();
+        assert!(
+            found.len() >= 40,
+            "the source scan found only {} switches; it is not looking at the translator",
+            found.len()
+        );
+        let own = include_str!("shader_cache.rs");
+        let mut missing = Vec::new();
+        for name in &found {
+            if !classified(name) && !keyed_by_literal(own, name) {
+                missing.push(name.clone());
+            }
+        }
+        assert!(
+            missing.is_empty(),
+            "translator switches that change the emitted code but are not part of the shader \
+             cache key and are not classified as not-translation:\n  {}\n\
+             Add each to KEYED (name-hashed by build()), KEYED_BY_VALUE (with how the key \
+             carries it), or NOT_TRANSLATION (with why it cannot change a translation).",
+            missing.join("\n  ")
+        );
+    }
+
+    #[test]
+    fn classifications_are_not_stale() {
+        let found = source_switches();
+        for (name, why) in KEYED_BY_VALUE.iter().chain(NOT_TRANSLATION.iter()) {
+            assert!(!why.trim().is_empty(), "{name} has no reason");
+            assert!(
+                found.contains(*name),
+                "{name} is classified but no translator source reads it; remove it"
+            );
+        }
+        for (name, _) in KEYED_BY_VALUE {
+            assert!(!KEYED.contains(name), "{name} is in two categories");
+            assert!(
+                !NOT_TRANSLATION.iter().any(|(n, _)| n == name),
+                "{name} is in two categories"
+            );
+        }
+        for name in KEYED {
+            assert!(name.starts_with(PREFIX), "{name} is not a VICTORY_* switch");
+        }
+    }
+
+    #[test]
+    fn keyed_names_are_read_by_the_translator() {
+        let found = source_switches();
+        for name in KEYED {
+            assert!(
+                found.contains(*name),
+                "{name} is in KEYED but no translator source reads it; remove it"
+            );
+        }
+    }
 }

@@ -49,6 +49,7 @@ mod wave_plan;
 
 pub use hdr::hdr_clamp_on;
 pub use lds_gs::{lds_bounds_forced, lds_bounds_on};
+pub(crate) use lds_gs::first_thread_init_on as lds_first_thread_init;
 pub use scrub::nan_scrub_key;
 pub use settings::{
     PixelMask, bvh_va_cache_on, heap_first_lane, host_amd, host_hw_bvh_active, host_hw_bvh_opcode,
