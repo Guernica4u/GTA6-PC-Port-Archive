@@ -453,6 +453,19 @@ enum Command {
         #[arg(long, requires = "slot")]
         replace: bool,
     },
+    /// Import an Xbox save-tool export (a `.zip` holding `container-index.json`) as new
+    /// versions of the title's save containers in the active profile (experimental).
+    ///
+    /// Each container in the export becomes the next version of that container in the
+    /// profile's save folder, which is where the game's own runtime reads it from; a container
+    /// the profile does not have yet is created. A container's blobs, the export's title id
+    /// (`titleId`), its archive size and entry count are all checked, symlinks are refused, and
+    /// a failure leaves the profile as it was. The profile is `VICTORY_SAVE_PROFILE`, the data
+    /// folder `VICTORY_DATA_DIR`, as for `run`.
+    ImportXboxSave {
+        /// The save tool's `.zip` export (it holds `container-index.json` and the blobs).
+        file: PathBuf,
+    },
     /// Audit the game dump without changing anything: the top-level archives,
     /// a complete `pack\` folder, links that resolve, truncated (0-byte)
     /// archives, every `.rpf`'s RPF9 header (the startup archive named), and
@@ -666,6 +679,7 @@ fn main() -> Result<()> {
             labels,
         } => rpf_scan::run(&archive, &out, &find, all, labels),
         Command::ImportPs5Save { file, slot, replace } => import_ps5_save(&file, slot, replace),
+        Command::ImportXboxSave { file } => import_xbox_save(&file),
         Command::Config => show_config(),
         Command::ZipLogs { out } => ziplogs::run(out),
         Command::Verify { dir, verbose } => verify::run(dir, verbose),
@@ -717,6 +731,52 @@ fn import_ps5_save(file: &Path, slot: Option<u32>, replace: bool) -> Result<()> 
         imported.slot + 1
     );
     Ok(())
+}
+
+/// `import-xbox-save`: write an Xbox save-tool export into the active profile's saves as new
+/// container versions, and say what was written and where.
+fn import_xbox_save(file: &Path) -> Result<()> {
+    let cfg = victory_core::Config::load()?;
+    let title_dir = title_data_dir(&cfg)?;
+    let title_id = title_id_of(&title_dir)?;
+    // The same choice `run` makes; a custom profile has its own saves folder.
+    let raw_profile = std::env::var("VICTORY_SAVE_PROFILE").unwrap_or_default();
+    let profile = victory_hle::profiles::display_name(&raw_profile);
+    let saves = victory_hle::profiles::saves_dir_for(&title_dir, &raw_profile);
+    victory_core::ensure_outside_repo(&saves)?;
+    let imported = victory_hle::xboxsave::import(file, &saves, title_id)
+        .map_err(anyhow::Error::msg)?;
+    println!("file           {}", file.display());
+    println!(
+        "title          {:08X} (the active title)",
+        imported.title_id
+    );
+    println!("profile        {profile} ({})", saves.display());
+    println!(
+        "containers     {} ({} blobs, {} MiB)",
+        imported.containers.len(),
+        imported.blobs,
+        imported.bytes >> 20
+    );
+    for container in &imported.containers {
+        println!(
+            "wrote          {} \"{}\" as version {}",
+            container.name, container.display, container.version
+        );
+    }
+    println!("verified       every blob's size and CRC-32, and every staged file read back");
+    println!("Start the game and load a save; the imported saves are there.");
+    Ok(())
+}
+
+/// The Xbox TitleId of the title's data folder (`<data>/<TitleId:08X>`).
+fn title_id_of(title_dir: &Path) -> Result<u32> {
+    let name = title_dir
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| anyhow!("cannot tell the title id from {}", title_dir.display()))?;
+    u32::from_str_radix(name, 16)
+        .map_err(|_| anyhow!("cannot tell the title id from {}", title_dir.display()))
 }
 
 /// The title's data folder, for the save folder's place under `<data>/<TitleId:08X>`: from the

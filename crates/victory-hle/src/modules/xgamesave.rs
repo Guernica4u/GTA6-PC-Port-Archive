@@ -597,6 +597,77 @@ fn delete(root: &Path, name: &str) -> HRESULT {
     S_OK
 }
 
+/// The container-name rule of the API, for the save importers.
+pub(crate) fn is_valid_container_name(name: &str) -> bool {
+    valid_container(name)
+}
+
+/// Writes one new version of a container from staged blob files, for the save
+/// importers (`import-xbox-save`). Returns the version number written.
+///
+/// This is the runtime's own commit path: the blobs are hard-linked (or copied)
+/// into `v<N>.new`, the manifest is written, and one rename commits it, so a
+/// crash leaves either the old version or the new one. The previous version is
+/// left for the runtime to remove on its next read, so a failed multi-container
+/// import can be rolled back by removing just the versions it wrote
+/// ([`remove_imported_version`]).
+pub(crate) fn import_container(
+    root: &Path,
+    name: &str,
+    display: &str,
+    blob_names: &[String],
+    blob_files: &[PathBuf],
+) -> std::io::Result<u64> {
+    if !valid_container(name) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{name:?} is not a valid container name"),
+        ));
+    }
+    if blob_names.is_empty() || blob_names.len() != blob_files.len() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "a container needs one staged file per blob name".to_owned(),
+        ));
+    }
+    let _saves = saves_lock();
+    let dir = container_dir(root, name);
+    std::fs::create_dir_all(&dir)?;
+    let current = current_named(&dir, name)?;
+    // A folder that holds something this name does not read back (a broken
+    // version, or a container whose name hashes alike) is not ours to add to.
+    if current.is_none() && std::fs::read_dir(&dir)?.next().is_some() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            format!("{} already holds another container", dir.display()),
+        ));
+    }
+    let number = current.as_ref().map_or(1, |v| v.highest + 1);
+    let blobs: Vec<(&str, Source<'_>)> = blob_names
+        .iter()
+        .zip(blob_files)
+        .map(|(blob, file)| (blob.as_str(), Source::Kept(file.clone())))
+        .collect();
+    commit_retried(&dir, number, name, display, &blobs)?;
+    Ok(number)
+}
+
+/// Removes a version [`import_container`] wrote, and the container folder when
+/// that import created it: the rollback of a failed multi-container import.
+pub(crate) fn remove_imported_version(
+    root: &Path,
+    name: &str,
+    number: u64,
+) -> std::io::Result<()> {
+    let _saves = saves_lock();
+    let dir = container_dir(root, name);
+    std::fs::remove_dir_all(dir.join(format!("v{number}")))?;
+    if std::fs::read_dir(&dir)?.next().is_none() {
+        std::fs::remove_dir(&dir)?;
+    }
+    Ok(())
+}
+
 /// Reads the named blobs (all of them for `None`) of a container.
 fn read(c: &Container, names: Option<Vec<String>>) -> Result<Vec<(String, Vec<u8>)>, HRESULT> {
     let _saves = saves_lock();
