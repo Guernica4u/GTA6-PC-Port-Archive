@@ -5542,7 +5542,7 @@ impl HwRtManager {
         work: &mut Work,
         was_update_req: bool,
         cache_meshlet_ib: bool,
-        mut source_ranges: Option<&mut Vec<(u64, u64)>>,
+        source_ranges: Option<&mut Vec<(u64, u64)>>,
     ) -> Option<(D3D12_RAYTRACING_GEOMETRY_DESC, u8, u64)> {
         let OwnedGeometry::Triangles {
             flags: gflags,
@@ -5872,7 +5872,7 @@ impl HwRtManager {
             0
         };
 
-        if let Some(ranges) = source_ranges.as_deref_mut() {
+        if let Some(ranges) = source_ranges {
             ranges.push(vb_range);
             if let Some(ir) = ib_range {
                 ranges.push(ir);

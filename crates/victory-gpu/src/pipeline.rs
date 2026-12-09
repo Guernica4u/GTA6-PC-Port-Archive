@@ -1173,15 +1173,19 @@ mod tests {
         use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_UNKNOWN};
 
         // 2D / screen pass (no depth format): untouched.
-        let mut screen = host::GraphicsState::default();
-        screen.depth_format = DXGI_FORMAT_UNKNOWN;
-        screen.topology = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        let screen = host::GraphicsState {
+            depth_format: DXGI_FORMAT_UNKNOWN,
+            topology: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+            ..Default::default()
+        };
         assert!(wireframe_graphics(&screen).is_none());
 
         // 3D depth-tested triangle geometry: cloned with WIREFRAME fill mode.
-        let mut world = host::GraphicsState::default();
-        world.depth_format = DXGI_FORMAT_D32_FLOAT;
-        world.topology = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        let mut world = host::GraphicsState {
+            depth_format: DXGI_FORMAT_D32_FLOAT,
+            topology: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+            ..Default::default()
+        };
         world.rasterizer.FillMode = D3D12_FILL_MODE_SOLID;
         let wf = wireframe_graphics(&world).expect("3D geometry gets wireframe clone");
         assert_eq!(wf.rasterizer.FillMode, D3D12_FILL_MODE_WIREFRAME);

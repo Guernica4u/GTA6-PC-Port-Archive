@@ -2326,21 +2326,35 @@ fn make_listed_reuses_mirror_cache_and_constant_raw_uses_held() {
     let base = heap.dynamic(4).expect("allocate 4 dynamic slots");
     let mut held = Held::default();
 
-    // 1) `constant_raw_at` writes directly using `(offset, width)` and holds via `held`,
-    //    leaving `heap.kept` untouched (zero per-slot atomic swap / retirement).
-    assert!(heap.constant_raw_at(base, &buf, gpu + 16, 16, 4096, 64, Some(&mut held)));
-    assert!(heap.kept[base as usize].load(Ordering::Acquire).is_null());
-    assert!(heap.twins[base as usize].load(Ordering::Relaxed));
-    assert_eq!(held.len(), 1);
-    // Unaligned offset or out-of-range offset must fail cleanly.
-    assert!(!heap.constant_raw_at(base + 1, &buf, gpu + 4, 4, 4096, 64, Some(&mut held)));
-    assert!(!heap.constant_raw_at(base + 1, &buf, gpu + 4096, 4096, 4096, 64, Some(&mut held)));
+    // A view heap has a raw twin of every slot only where `probe_view_limit`
+    // found room for the twin heap (`raw_views()` is 0 otherwise, as on the
+    // software adapter the CI runner has). Production only reaches the two
+    // direct-write paths there (`crate::port_cbv::in_place_on`), and
+    // `constant_raw_at` refuses a slot with no twin by design. Check that
+    // refusal where there are no twins and the writes themselves where there
+    // are; `make_listed` below needs none.
+    if victory_shader::emit::raw_views() != 0 {
+        // 1) `constant_raw_at` writes directly using `(offset, width)` and holds via `held`,
+        //    leaving `heap.kept` untouched (zero per-slot atomic swap / retirement).
+        assert!(heap.constant_raw_at(base, &buf, gpu + 16, 16, 4096, 64, Some(&mut held)));
+        assert!(heap.kept[base as usize].load(Ordering::Acquire).is_null());
+        assert!(heap.twins[base as usize].load(Ordering::Relaxed));
+        assert_eq!(held.len(), 1);
+        // Unaligned offset or out-of-range offset must fail cleanly.
+        assert!(!heap.constant_raw_at(base + 1, &buf, gpu + 4, 4, 4096, 64, Some(&mut held)));
+        assert!(!heap.constant_raw_at(base + 1, &buf, gpu + 4096, 4096, 4096, 64, Some(&mut held)));
 
-    // 2) `constant_at_offset` uses known offset directly and holds via `held`.
-    heap.constant_at_offset(base + 1, &buf, gpu + 256, 256, 256, Some(&mut held));
-    assert!(heap.kept[(base + 1) as usize].load(Ordering::Acquire).is_null());
-    assert!(heap.twins[(base + 1) as usize].load(Ordering::Relaxed));
-    assert_eq!(held.len(), 1);
+        // 2) `constant_at_offset` uses known offset directly and holds via `held`.
+        heap.constant_at_offset(base + 1, &buf, gpu + 256, 256, 256, Some(&mut held));
+        assert!(heap.kept[(base + 1) as usize].load(Ordering::Acquire).is_null());
+        assert!(heap.twins[(base + 1) as usize].load(Ordering::Relaxed));
+        assert_eq!(held.len(), 1);
+    } else {
+        // No twin slots: nothing made, nothing held, no slot retired.
+        assert!(!heap.constant_raw_at(base, &buf, gpu + 16, 16, 4096, 64, Some(&mut held)));
+        assert!(heap.kept[base as usize].load(Ordering::Acquire).is_null());
+        assert!(held.is_empty());
+    }
 
     // 3) `make_listed` populates `MirrorCache` on recording 1 and reuses it on recording 2.
     let backing = vec![0u64; 1 << 11];
