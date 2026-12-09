@@ -50,8 +50,12 @@ pub(crate) struct Pending {
     /// Taken by a worker from [`Queue::slow`].
     was_slow: AtomicBool,
     made: OnceLock<Option<HostPipeline>>,
-    /// What identifies it across runs (shader containers and state), and
-    /// whether a draw or dispatch has requested it yet.
+    /// Replacement-independent canonical identity of the title's pipeline
+    /// (used for `known-pipelines.bin` and `early-pipelines.txt`).
+    title_key: String,
+    /// Replacement-aware key of the compiled host pipeline variant (equals
+    /// `title_key` when no shader replacement is active; used for
+    /// `warm-bad.txt`, `slow-pipelines.txt`, and logging).
     key: String,
     used: AtomicBool,
     /// The frame a draw or dispatch first asked for it ([`ready`]); `u64::MAX`
@@ -78,22 +82,18 @@ unsafe impl Sync for Pending {}
 
 impl Pending {
     pub(crate) fn new(shaders: Vec<Arc<Shader>>, graphics: Option<Box<GraphicsState>>) -> Pending {
-        let mut key = blake3::Hasher::new();
-        for s in &shaders {
-            key.update(s.stage.as_bytes());
-            key.update(s.hash.as_bytes());
-            // A masked twin (`Shader::masked`) has the title shader's hash: its form tells them
-            // apart (the plain key stays as it was).
-            if let Some(mask) = s.mask {
-                key.update(b"masked");
-                key.update(&mask.position_row.map_or(u64::MAX, u64::from).to_le_bytes());
-            } else if let Some(rep) = crate::shader_replace::key_digest(&s.hash, s.stage) {
-                key.update(b"replace");
-                key.update(rep);
-            }
+        Self::new_with_replace(shaders, graphics, |h, s| {
+            crate::shader_replace::key_digest(h, s).copied()
+        })
+    }
 
-        }
-        key.update(graphics.as_ref().map(|g| g.describe()).unwrap_or_default().as_bytes());
+    fn new_with_replace(
+        shaders: Vec<Arc<Shader>>,
+        graphics: Option<Box<GraphicsState>>,
+        replace_lookup: impl Fn(&str, &str) -> Option<[u8; 32]>,
+    ) -> Pending {
+        let title_key = super::known::title_key_for_shaders(&shaders, graphics.as_deref());
+        let key = super::known::warm_key_for_shaders(&title_key, &shaders, replace_lookup);
         let made = OnceLock::new();
         if let Some(why) = left_out(&shaders) {
             tracing::info!(shaders = ?shaders, why, "host pipeline left out");
@@ -106,13 +106,54 @@ impl Pending {
             queue_state: AtomicU8::new(NOT_QUEUED),
             was_slow: AtomicBool::new(false),
             made,
-            key: key.finalize().to_hex()[..32].to_owned(),
+            title_key,
+            key,
             used: AtomicBool::new(false),
             asked: AtomicU64::new(u64::MAX),
             dropped_once: AtomicBool::new(false),
         }
     }
 
+    /// Legacy pre-fix inline replacement key (`stage + hash + "replace" + digest + graphics`),
+    /// returned only when at least one unmasked shader has an active override so existing
+    /// `early-pipelines.txt` entries written under the old formula still trigger early warming.
+    fn legacy_replaced_key_with(
+        &self,
+        replace_lookup: impl Fn(&str, &str) -> Option<[u8; 32]>,
+    ) -> Option<String> {
+        let mut key = blake3::Hasher::new();
+        let mut any_replaced = false;
+        for s in &self.shaders {
+            key.update(s.stage.as_bytes());
+            key.update(s.hash.as_bytes());
+            if let Some(mask) = s.mask {
+                key.update(b"masked");
+                key.update(&mask.position_row.map_or(u64::MAX, u64::from).to_le_bytes());
+            } else if let Some(rep) = replace_lookup(&s.hash, s.stage) {
+                any_replaced = true;
+                key.update(b"replace");
+                key.update(&rep);
+            }
+        }
+        if !any_replaced {
+            return None;
+        }
+        key.update(self.graphics.as_ref().map(|g| g.describe()).unwrap_or_default().as_bytes());
+        Some(key.finalize().to_hex()[..32].to_owned())
+    }
+
+    fn legacy_replaced_key(&self) -> Option<String> {
+        if !crate::shader_replace::has_any() {
+            return None;
+        }
+        self.legacy_replaced_key_with(|h, s| crate::shader_replace::key_digest(h, s).copied())
+    }
+
+    pub(super) fn title_key(&self) -> &str {
+        &self.title_key
+    }
+
+    #[cfg(test)]
     pub(super) fn key(&self) -> &str {
         &self.key
     }
@@ -669,7 +710,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     // Fast path: already resident (zero locks; one relaxed load once `used` is set).
     if let Some(made) = p.made.get() {
         if !p.used.load(Ordering::Relaxed) && !p.used.swap(true, Ordering::Relaxed) {
-            super::library::note_used(&p.key);
+            super::library::note_used(&p.title_key);
         }
         return made.as_ref();
     }
@@ -725,9 +766,17 @@ pub(crate) fn now(p: &Arc<Pending>) -> bool {
 /// At the title's creation of a pipeline: starts it at once if an earlier
 /// run drew with it (during loading, so the world's first frames find it).
 pub(crate) fn early(p: &Arc<Pending>) {
-    if p.made.get().is_none() && !p.shaders.is_empty() && super::library::wanted_early(&p.key) {
+    if p.made.get().is_none() && !p.shaders.is_empty() && p.wanted_early_with(super::library::wanted_early) {
         super::library::EARLY.fetch_add(1, Ordering::Relaxed);
         start(p, EARLY);
+    }
+}
+
+impl Pending {
+    fn wanted_early_with(&self, check: impl Fn(&str) -> bool) -> bool {
+        check(&self.title_key)
+            || check(&self.key)
+            || self.legacy_replaced_key().is_some_and(|k| check(&k))
     }
 }
 
@@ -1197,7 +1246,7 @@ fn start(p: &Arc<Pending>, priority: u8) {
     }
     if !workers() {
         if priority == REQUESTED && !p.used.swap(true, Ordering::AcqRel) {
-            super::library::note_used(&p.key);
+            super::library::note_used(&p.title_key);
         }
         if p.queue_state.swap(MAKING, Ordering::AcqRel) == NOT_QUEUED {
             p.make();
@@ -1221,7 +1270,7 @@ fn start(p: &Arc<Pending>, priority: u8) {
         first_use
     };
     if first_use {
-        super::library::note_used(&p.key);
+        super::library::note_used(&p.title_key);
     }
 }
 
@@ -1544,15 +1593,58 @@ mod tests {
     #[test]
     fn pending_pipeline_is_recorded_for_the_next_launch() {
         let mut p = Pending::new(Vec::new(), None);
-        p.key = "pending-pipeline-test".to_owned();
+        p.title_key = "pending-pipeline-test".to_owned();
+        p.key = "pending-pipeline-variant-test".to_owned();
         // Simulate a worker that has taken the job but cannot finish it yet.
         p.queue_state.store(MAKING, Ordering::Relaxed);
         let p = Arc::new(p);
 
-        assert!(!super::super::library::wanted_early(&p.key));
+        assert!(!super::super::library::wanted_early(&p.title_key));
         assert!(ready(&p).is_none());
         assert!(p.made.get().is_none());
-        assert!(super::super::library::wanted_early(&p.key));
+        assert!(super::super::library::wanted_early(&p.title_key));
+        assert!(!super::super::library::wanted_early(&p.key));
+    }
+
+    #[test]
+    fn pending_keys_separate_plain_masked_and_replaced_variants() {
+        let cs = super::super::shader("compute", b"pending-key-test-cs");
+        let ps = super::super::shader("pixel", b"pending-key-test-ps");
+        let ps_masked = ps.masked(victory_shader::emit::PixelMask { position_row: Some(2) });
+
+        let plain = Pending::new_with_replace(vec![cs.clone()], None, |_, _| None);
+        assert_eq!(plain.title_key(), plain.key());
+
+        let replaced_a = Pending::new_with_replace(vec![cs.clone()], None, |h, s| {
+            (h == cs.hash && s == "compute").then_some([0x11; 32])
+        });
+        let replaced_b = Pending::new_with_replace(vec![cs.clone()], None, |h, s| {
+            (h == cs.hash && s == "compute").then_some([0x22; 32])
+        });
+        assert_eq!(replaced_a.title_key(), plain.title_key());
+        assert_eq!(replaced_b.title_key(), plain.title_key());
+        assert_ne!(replaced_a.key(), plain.key());
+        assert_ne!(replaced_b.key(), plain.key());
+        assert_ne!(replaced_a.key(), replaced_b.key());
+
+        // Masked pixel twin keeps distinct title_key and ignores shader replacement.
+        let g = GraphicsState::default();
+        let unmasked = Pending::new_with_replace(vec![ps.clone()], Some(Box::new(g.clone())), |_, _| None);
+        let masked_with_rep = Pending::new_with_replace(
+            vec![ps_masked],
+            Some(Box::new(g)),
+            |h, s| (h == ps.hash && s == "pixel").then_some([0x33; 32]),
+        );
+        assert_ne!(masked_with_rep.title_key(), unmasked.title_key());
+        assert_eq!(masked_with_rep.title_key(), masked_with_rep.key());
+
+        // Legacy inline replaced key matches pre-PR early-pipelines.txt entries for affected pipelines.
+        let legacy_a = replaced_a
+            .legacy_replaced_key_with(|h, s| (h == cs.hash && s == "compute").then_some([0x11; 32]))
+            .expect("replaced pipeline has legacy inline key");
+        assert_ne!(legacy_a, replaced_a.title_key());
+        assert_ne!(legacy_a, replaced_a.key());
+        assert!(plain.legacy_replaced_key_with(|_, _| None).is_none());
     }
 
     #[test]
