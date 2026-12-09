@@ -1733,14 +1733,17 @@ extern "system" fn clear_dsv(
             unsafe { std::slice::from_raw_parts(rects.cast(), count as usize) }
         });
         const DEPTH_WRITE: u32 = 0x10;
-        // A depth texture shaders also write: what they wrote, first (the
-        // clear may be of one slice or of some rectangles).
-        list.twin_use(record.resource, false, true);
+        // A depth texture shaders also write: what they wrote, first (a
+        // partial or uncertain clear reads the old contents, so they are
+        // copied for it; an exact full clear overwrites them first, so the
+        // copy is skipped).
+        let view = record.depth_desc();
+        list.twin_clear(record.resource, texture, view.as_ref(), flags, depth, count);
         ensure_state(list, record.resource, DEPTH_WRITE);
         if crate::resource::depth_and_unordered(record.resource) {
             crate::resource::DEPTH_UNORDERED[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
-        let dsv = host.dsv(texture, record.depth_desc().as_ref());
+        let dsv = host.dsv(texture, view.as_ref());
         // SAFETY: an open list, a fresh view of a live texture.
         unsafe {
             list.list
