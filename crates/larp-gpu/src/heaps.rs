@@ -70,16 +70,27 @@ const MOST: u64 = 32 << 20;
 fn heap_size() -> u64 {
     static SIZE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *SIZE.get_or_init(|| {
-        let asked = std::env::var("LARP_HEAP_MB").ok().and_then(|v| v.trim().parse::<u64>().ok());
-        let size = match asked {
-            Some(mb @ (32 | 64 | 128)) => mb << 20,
-            _ => 128 << 20,
-        };
-        if asked.is_some() {
-            tracing::info!(?asked, mb = size >> 20, "heaps of placed buffers: their size (LARP_HEAP_MB: 32, 64 or 128)");
+        let asked = std::env::var("LARP_HEAP_MB").ok();
+        let size = heap_size_of(asked.as_deref());
+        if let Some(asked) = asked {
+            tracing::info!(
+                asked,
+                mb = size >> 20,
+                "heaps of placed buffers: their size (LARP_HEAP_MB: 32, 64 or 128)"
+            );
         }
-        size.max(MOST)
+        size
     })
+}
+
+/// The size of a heap for `LARP_HEAP_MB`'s value (`None`: unset): 32, 64
+/// or 128 MiB; anything else, 128 MiB. Never under [`MOST`].
+fn heap_size_of(asked: Option<&str>) -> u64 {
+    let size = match asked.and_then(|v| v.trim().parse::<u64>().ok()) {
+        Some(mb @ (32 | 64 | 128)) => mb << 20,
+        _ => 128 << 20,
+    };
+    size.max(MOST)
 }
 /// What a buffer is placed on (`D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT`).
 const STEP: u64 = 64 << 10;
@@ -484,4 +495,43 @@ pub(crate) fn counts() -> [u64; 5] {
         heaps,
         COUNT[3].load(Ordering::Relaxed),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn heap_size_takes_32_64_or_128_mib() {
+        assert_eq!(heap_size_of(Some("32")), 32 << 20);
+        assert_eq!(heap_size_of(Some("64")), 64 << 20);
+        assert_eq!(heap_size_of(Some("128")), 128 << 20);
+        assert_eq!(heap_size_of(Some(" 64 ")), 64 << 20);
+    }
+
+    #[test]
+    fn heap_size_is_128_mib_unset_or_invalid() {
+        let invalid = [
+            Some(""),
+            Some("abc"),
+            Some("64MB"),
+            Some("-64"),
+            Some("0"),
+            Some("16"),
+            Some("256"),
+        ];
+        for asked in [None].into_iter().chain(invalid) {
+            assert_eq!(heap_size_of(asked), 128 << 20, "LARP_HEAP_MB={asked:?}");
+        }
+    }
+
+    /// The largest piece, [`MOST`], fits a heap of every size: 32 MiB is
+    /// exactly it.
+    #[test]
+    fn the_largest_piece_fits_every_heap_size() {
+        assert_eq!(heap_size_of(Some("32")), MOST);
+        for asked in [None, Some("32"), Some("64"), Some("128")] {
+            assert!(heap_size_of(asked) >= MOST, "LARP_HEAP_MB={asked:?}");
+        }
+    }
 }
