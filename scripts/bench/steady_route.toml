@@ -1,12 +1,14 @@
-# Steady gate route: the direction that was accepted, WALKING on the street.
-#
-# Teleport to the known-safe bookmark spot facing heading 90, then glide with
-# heading_offset 180 -> glide heading 270, which follows the street at ground
-# level. Walking speed: 1.5 m/s for 40 s, z_offset 0 (feet on the road), no
-# camera look, no return leg, no vehicles, no falls, no collision changes, no
-# damage. One measured pass, no warm-up lap.
+# Steady gate route = the DEFAULT streaming bench (builtin:cruise), copied
+# step-for-step from crates/victory-hle/src/bench.rs builtin_cruise_config:
+#   WaitWorld, Env, FreePlayer, Measure spawn_idle,
+#   Glide cruise_out  (heading_offset 0,   z_offset 8, 30 m/s, 15 s),
+#   Glide cruise_back (heading_offset 180, z_offset 0, 30 m/s, 15 s)
+# with ONE change: the SECOND direction (cruise_back, the leg at the end of the
+# run that follows the street at ground level) runs at human speed 1.5 m/s
+# instead of 30 m/s, so its 450 m takes ~300 s. Everything else, including the
+# first leg and the camera behaviour, is the default bench verbatim.
 auto_enter_world = true
-world_settle_s = 6.0
+world_settle_s = 16.0
 hour = 12
 minute = 0
 weather = 0
@@ -14,8 +16,8 @@ weather = 0
 [[step]]
 type = "wait_world"
 press_a = true
-timeout_s = 240.0
-settle_s = 8.0
+timeout_s = 180.0
+settle_s = 16.0
 
 [[step]]
 type = "env"
@@ -29,28 +31,34 @@ exit_vehicle = true
 free_move_s = 1.0
 
 [[step]]
-type = "teleport"
-name = "steady_start"
-x = -661.28
-y = 477.1
-z = 3.3
-heading = 90.0
-
-[[step]]
 type = "measure"
-name = "steady_idle"
-settle_s = 2.0
-seconds = 8.0
+name = "spawn_idle"
+settle_s = 4.0
+seconds = 10.0
 
-# heading_offset 180 from 90 -> 270 (ground-level street direction), walking.
+# Leg 1, exactly the default bench: forward flight at 30 m/s for 15 s.
 [[step]]
 type = "glide"
-name = "steady_second_direction"
+name = "cruise_out"
+heading_offset = 0.0
+z_offset = 8.0
+speed = 30.0
+seconds = 15.0
+settle_s = 0.5
+measure = true
+exit_vehicle = true
+free_move_s = 1.0
+
+# Leg 2 (the default bench's second direction, the one at the end of the run,
+# ground level z_offset 0 following the street): same 450 m, human speed.
+[[step]]
+type = "glide"
+name = "cruise_back_slow"
 heading_offset = 180.0
 z_offset = 0.0
 speed = 1.5
-seconds = 40.0
-settle_s = 0.0
+seconds = 300.0
+settle_s = 0.5
 measure = true
 exit_vehicle = false
 free_move_s = 0.0
