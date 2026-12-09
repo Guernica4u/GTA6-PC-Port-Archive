@@ -274,6 +274,82 @@ Useful `-More` overrides:
 
 ---
 
+## Benchmarks and auto-tune
+
+`scripts\bench.ps1` runs the title through a scripted route and measures it, so
+settings can be compared with numbers instead of feel. It wraps `play.ps1`
+without changing its settings; the route and the switch are passed through
+`-More` and `VICTORY_BENCH`.
+
+| Option | What it does |
+|---|---|
+| `-Exe <path>` | Path to the title's executable (required unless `-ParseLog` / `-ListGpus`) |
+| *(default)* | Automated route run: `VICTORY_BENCH=<saved bookmarks or builtin:cruise>`, uncapped (`VICTORY_FRAME_INTERVAL_MS=0`), muted, post-load intro skipped |
+| `-Bookmark` | Interactive coordinate bookmarker: walk/drive to a heavy spot and press `F9` to append a `[[spot]]` to `%LOCALAPPDATA%\ReVIctory\bench_bookmarks.toml` |
+| `-Config <path.toml>` | A route TOML instead of the saved bookmarks (`builtin:smoke` and `builtin:cruise` are built in) |
+| `-ParseLog [<path>]` / `-LogPath <path>` | Parse an existing `play-*.log` (`BENCH_SPOT_START` / `BENCH_SPOT_END`) without launching the title |
+| `-Report` | Write the machine-readable scorecard next to the parsed log (`<log>.scorecard.json`) and zip it with the log |
+| `-Build diag\|release`, `-Recomp <n>` | Which `victory.exe` to run, and the surgical-recompilation level |
+| `-Gpu <name\|index>`, `-GpuTiming` | Pick the adapter, and log per-shader/per-list card times (needs the `diag` build) |
+| `-RayTracing`, `-Safe`, `-Nvidia`, `-NoNvidia`, `-Unmute` | Same-meaning pass-throughs to `play.ps1` |
+| `-More @{ NAME = 'value' }` | Extra `VICTORY_*` overrides for the run |
+| `-ListGpus` | List detected GPUs by DXGI index and vendor |
+
+The per-spot summary is printed at the end and, with `-Report`, the scorecard is
+written next to the run's log in `%LOCALAPPDATA%\revictory\logs\`
+(`play-*.scorecard.json`). `scripts\ab.ps1` compares two settings sets over that
+scorecard; `scripts\autotune.ps1` micro-benchmarks a matrix of them.
+
+### One-click auto-tune (`scripts\autotune.ps1`)
+
+`scripts\autotune.ps1` benchmarks combinations of the performance switches that
+are normally tuned by hand, keeps only combinations whose runs were stable, and
+prints plus writes the fastest one as a ready-to-paste environment. It uses the
+same bench and the same scorecard (`bench.ps1 -Report`).
+
+| Switch | Auto-tune values (default) | What it changes |
+|---|---|---|
+| `VICTORY_FSR_4K` | `off` (set as `0`), `quality`, `performance` | PC FSR upscaler profile (`0` = off); `VICTORY_FSR_VERSION=4` is set with it |
+| `VICTORY_FRAME_INTERVAL_MS` | `0` (uncapped), `33.333` (30 fps) | Frame-rate cap, ours and the title's own limiter |
+| `VICTORY_TEXTURE_BUDGET_MB` | unset (automatic), `4096` | Host budget for extra texture copies (streaming memory) |
+| `VICTORY_ANTILAG2` | `0`, `1` | AMD Radeon Anti-Lag 2 |
+
+The default matrix is `3 x 2 x 2 x 2 = 24` runs, one per combination. Each run
+is parsed for `BENCH_COMPLETE`, `BENCH_ERROR` and (when the build logs one)
+`BENCH_ROUTE_STATUS status=ok`; only clean runs with a scorecard count. The
+pick is the fastest mean `avg_fps` across the route's spots, ties broken by the
+lower frame-time p95. `autotune.json` (in `runs\<tag>\`, next to each run's log,
+scorecard and console output) records every combination, the pick, its `env`
+and the exact `bench.ps1 -More @{...}` command that repeats it. The recommended
+environment can be entered as-is in the launcher's **Settings -> Launch
+Overrides** tab, or passed to `play.ps1` with `-More`.
+
+| Option | What it does |
+|---|---|
+| `-Exe <path>` | Path to the title's executable (required for a real run) |
+| `-Config <path.toml>`, `-Gpu`, `-Build` | Same meaning as `bench.ps1`'s |
+| `-FsrPreset`, `-FrameCapMs`, `-TextureBudgetMB`, `-AntiLag2` | Values per knob to benchmark (arrays); `-TextureBudgetMB ''` is the automatic budget |
+| `-Runs <n>` | Runs per combination (default 1); all must be stable for the combination to count |
+| `-MaxRuns <n>` | Hard bound on the planned benchmark runs (default 24): a larger matrix is refused before anything launches |
+| `-SkipWarm` | Skip the one unmeasured warm-up run the script does first |
+| `-DryRun` | Print the matrix, the environment and the exact `bench.ps1` commands; launches nothing |
+| `-SelfTest` | Check the scorecard parsing, stability rules, selection and command formatting on synthetic scorecards; no game, no exe |
+| `-CacheDir`, `-DataDir`, `-Tag` | Where the run's derived data lives, and the `runs\<tag>` folder name |
+
+```powershell
+# See what would run, without starting the game:
+.\scripts\autotune.ps1 -Exe "C:\path\to\your\title.exe" -DryRun
+
+# Tune the default 24-run matrix on the bench's default route:
+.\scripts\autotune.ps1 -Exe "C:\path\to\your\title.exe"
+
+# Two FSR presets against two frame caps, three runs each, 16-run bound:
+.\scripts\autotune.ps1 -Exe "C:\path\to\your\title.exe" -FsrPreset off,quality `
+    -FrameCapMs 0,33.333 -TextureBudgetMB '' -AntiLag2 0 -Runs 3 -MaxRuns 16
+```
+
+---
+
 ## Native `mods\` loader
 
 The loader is **off unless a session opts in with `VICTORY_MODS=1`**. Then ReVIctory
