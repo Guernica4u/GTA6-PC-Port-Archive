@@ -516,12 +516,9 @@ impl Recorder {
         if address == 0 {
             return Va::Null {};
         }
-        match read(&self.addresses).range(..=address).next_back() {
-            Some((&start, &(size, res))) if address - start < size => Va::At {
-                res,
-                offset: address - start,
-            },
-            _ => Va::Unknown { address },
+        match covering(&read(&self.addresses), address) {
+            Some((res, offset)) => Va::At { res, offset },
+            None => Va::Unknown { address },
         }
     }
 
@@ -2664,6 +2661,93 @@ fn address(r: &Recorder, at: u64) -> Va {
     va
 }
 
+/// The buffer an address lies in: the nearest start below it whose range
+/// covers it. A later placement in a heap can start above a buffer that
+/// reaches past that start (the host layer reuses placed memory), so a start
+/// that does not cover the address does not mean that no buffer does.
+fn covering(all: &BTreeMap<u64, (u64, u32)>, address: u64) -> Option<(u32, u64)> {
+    // (A handful of placements can lie over one address; the cap keeps a
+    // wild address from walking the map.)
+    const MOST: usize = 64;
+    for (&start, &(size, res)) in all.range(..=address).rev().take(MOST) {
+        if address - start < size {
+            return Some((res, address - start));
+        }
+    }
+    None
+}
+
+/// The most bytes of memory taken for one address whose root views the
+/// capture knows no buffer for. The title's largest indirect argument tables
+/// are 65,535 records of 16 bytes (1 MiB); a window clamped ahead of its
+/// draws is 64 records.
+pub const MEMORY_MOST: u64 = 1 << 20;
+
+/// The most bytes of memory taken for one capture, in all: with the bytes
+/// behind a title buffer's root views being a megabyte each (one such address
+/// in each capture so far), this keeps a wild capture bounded.
+pub const MEMORY_ALL: u64 = 16 << 20;
+
+/// The most addresses whose memory is taken for one capture.
+pub const MEMORY_ADDRESSES: usize = 64;
+
+/// `len` bytes at `address` of this process, read as far as the pages are
+/// there and readable: `(bytes, how many of them were read)`. A page that is
+/// not committed or not readable is zeros, not a fault: root views name the
+/// card's memory (or memory that is gone) as much as the PC's, and a capture
+/// must not fall over reading it.
+pub fn memory(address: u64, len: u64) -> (Vec<u8>, u64) {
+    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    const PAGE: usize = 4096;
+    const CHUNK: usize = 64 << 10;
+    let mut bytes = vec![0u8; len as usize];
+    let mut readable = 0u64;
+    let mut at = 0usize;
+    while at < bytes.len() {
+        let n = (bytes.len() - at).min(CHUNK);
+        let mut done = 0usize;
+        // SAFETY: the range is ours to ask for; `bytes` is of `n` there.
+        let ok = unsafe {
+            ReadProcessMemory(
+                GetCurrentProcess(),
+                (address + at as u64) as *const _,
+                bytes[at..at + n].as_mut_ptr().cast(),
+                n,
+                &mut done,
+            )
+        };
+        if ok != 0 {
+            readable += done as u64;
+            at += n;
+            continue;
+        }
+        // One page of the chunk is not readable: ask for each page alone, so
+        // that the ones that are still come.
+        let mut page_at = at;
+        while page_at < at + n {
+            let pn = (at + n - page_at).min(PAGE);
+            let mut done = 0usize;
+            // SAFETY: as above, for the page.
+            let ok = unsafe {
+                ReadProcessMemory(
+                    GetCurrentProcess(),
+                    (address + page_at as u64) as *const _,
+                    bytes[page_at..page_at + pn].as_mut_ptr().cast(),
+                    pn,
+                    &mut done,
+                )
+            };
+            if ok != 0 || done > 0 {
+                readable += done as u64;
+            }
+            page_at += pn;
+        }
+        at += n;
+    }
+    (bytes, readable)
+}
+
 macro_rules! root_views {
     ($($name:ident, $method:ident, $graphics:literal, $kind:ident;)*) => {$(
         unsafe extern "system" fn $name(this: Ptr, param: u32, at: u64) {
@@ -2958,5 +3042,65 @@ mod tests {
         h.set(2, &s);
         assert_eq!(h.all(), [Slot::EMPTY, s]);
         assert_eq!(h.get(9), Slot::EMPTY);
+    }
+
+    /// A buffer's bytes are taken for the capture, the pages that are not
+    /// there are zeros, and the capture does not fall over either.
+    #[test]
+    fn memory_is_read_as_far_as_the_pages_come() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc,
+            VirtualFree, VirtualProtect,
+        };
+        // Our own bytes come whole.
+        let mine = [0xABu8, 0xCD, 0xEF, 0x01];
+        let (bytes, readable) = memory(mine.as_ptr() as u64, mine.len() as u64);
+        assert_eq!((&bytes[..], readable), (&mine[..], mine.len() as u64));
+        // Nothing at address 0: zeros, none read.
+        let (bytes, readable) = memory(0, 64);
+        assert_eq!(readable, 0);
+        assert!(bytes.iter().all(|&b| b == 0));
+        // One readable page and one that is not: the first comes, the second
+        // is zeros.
+        // SAFETY: a fresh allocation of our own.
+        let page = unsafe { VirtualAlloc(std::ptr::null(), 8192, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+        assert!(!page.is_null());
+        // SAFETY: the allocation just made.
+        unsafe { std::ptr::write_bytes(page, 0x5A, 8192) };
+        let mut old = 0;
+        // SAFETY: the second page of the allocation just made.
+        assert_ne!(
+            unsafe { VirtualProtect(page.cast::<u8>().add(4096).cast(), 4096, PAGE_NOACCESS, &mut old) },
+            0
+        );
+        let (bytes, readable) = memory(page as u64, 8192);
+        assert_eq!(readable, 4096);
+        assert!(bytes[..4096].iter().all(|&b| b == 0x5A));
+        assert!(bytes[4096..].iter().all(|&b| b == 0));
+        // SAFETY: the allocation just made.
+        unsafe { VirtualFree(page, 0, MEM_RELEASE) };
+    }
+
+    /// A placement that starts above a buffer that reaches past it does not
+    /// hide that buffer (the host layer reuses placed memory): the address
+    /// lies in the nearest start that covers it.
+    #[test]
+    fn an_address_lies_in_the_nearest_buffer_that_covers_it() {
+        let mut all = BTreeMap::new();
+        all.insert(0x1000, (0x1000, 1u32));
+        all.insert(0x1800, (0x800, 2));
+        // In both: the later placement (nearer) covers it.
+        assert_eq!(covering(&all, 0x1c00), Some((2, 0x400)));
+        // Before the later placement's start: the first buffer covers it,
+        // though its start is not the nearest.
+        assert_eq!(covering(&all, 0x1400), Some((1, 0x400)));
+        assert_eq!(covering(&all, 0x1000), Some((1, 0)), "its first byte");
+        assert_eq!(covering(&all, 0x2800), None, "past both");
+        assert_eq!(covering(&all, 0x800), None);
+        // A gap between two buffers is no buffer's.
+        let mut all = BTreeMap::new();
+        all.insert(0x1000, (0x100, 3u32));
+        all.insert(0x2000, (0x100, 3));
+        assert_eq!(covering(&all, 0x1800), None);
     }
 }

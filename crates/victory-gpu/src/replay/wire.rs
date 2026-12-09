@@ -2,8 +2,9 @@
 //! fields in order. Read on the machine that wrote it; nothing here is kept
 //! compatible between versions beyond the number in [`VERSION`].
 
-/// Changes with every change of the layout.
-pub const VERSION: u32 = 1;
+/// Changes with every change of the layout. 2: [`MemoryView`]s, the bytes
+/// behind root views that named no buffer the capture knew (1: none).
+pub const VERSION: u32 = 2;
 /// The first bytes of `frame.bin`.
 pub const MAGIC: [u8; 8] = *b"VICFRAME";
 /// Debug name of our indirect argument-clamp pipeline (matched by `victory-replay`).
@@ -589,6 +590,33 @@ wire_struct! {
 }
 
 wire_struct! {
+    /// The bytes behind a root view whose address named no buffer the capture
+    /// knew ([`Va::Unknown`]), read from the title's memory when the frame was
+    /// written: the card reads the same bytes where the recording host did
+    /// instead of a buffer of zeros (the saved capture's `victory: argument
+    /// clamp` pass read its arguments from such an address).
+    ///
+    /// `readable`: how many of the `bytes` could be read (fault-safe: only
+    /// committed, readable pages; the rest are zeros). `va`: the address the
+    /// first byte was at.
+    MemoryView { va: u64, readable: u64, bytes: Blob }
+}
+
+/// The [`MemoryView`]s of a [`Frame`], which a capture of [`VERSION`] 1 does
+/// not have: [`Frame::read`] gives such a capture an empty list.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MemoryViews(pub Vec<MemoryView>);
+
+impl Wire for MemoryViews {
+    fn put(&self, out: &mut Vec<u8>) {
+        self.0.put(out);
+    }
+    fn get(from: &mut Dec) -> Result<Self, Bad> {
+        Ok(MemoryViews(Vec::<MemoryView>::get(from)?))
+    }
+}
+
+wire_struct! {
     Frame {
         adapter: String,
         vendor: u32,
@@ -607,6 +635,9 @@ wire_struct! {
         submits: Vec<Submit>,
         contents: Vec<Content>,
         presents: Vec<Present>,
+        /// The bytes behind root views of memory no buffer was known for
+        /// ([`MemoryView`]); a capture of [`VERSION`] 1 has none.
+        memory_views: MemoryViews,
     }
 }
 
@@ -624,10 +655,25 @@ impl Frame {
         if from.take(8)? != MAGIC {
             return Err(Bad("it is not a frame").into());
         }
-        if u32::get(&mut from)? != VERSION {
+        let version = u32::get(&mut from)?;
+        if version == 0 || version > VERSION {
             return Err(Bad("it was made by another version of the recorder").into());
         }
-        let frame = Frame::get(&mut from)?;
+        let frame = if version == VERSION {
+            Frame::get(&mut from)?
+        } else {
+            // A capture of version 1 has every field but the memory views
+            // ([`MemoryViews`]); read it as one with none. (Its bytes are
+            // copied: the reader takes one slice of them.)
+            let mut rest = from.bytes.to_vec();
+            0u32.put(&mut rest);
+            let mut older = Dec::new(&rest);
+            let frame = Frame::get(&mut older)?;
+            if !older.bytes.is_empty() {
+                return Err(Bad("bytes after its end").into());
+            }
+            return Ok(frame);
+        };
         if !from.bytes.is_empty() {
             return Err(Bad("bytes after its end").into());
         }
@@ -1024,6 +1070,11 @@ pub mod tests {
                 pitch: 256,
                 file: 0,
             }],
+            memory_views: MemoryViews(vec![MemoryView {
+                va: 0x2_61ac_0000,
+                readable: 8,
+                bytes: Blob(vec![1, 2, 3, 4, 5, 6, 7, 8]),
+            }]),
         };
         there_and_back(&frame);
         let dir = tempfile::tempdir().unwrap();
@@ -1032,5 +1083,92 @@ pub mod tests {
         assert_eq!(Frame::read(&path).unwrap(), frame);
         std::fs::write(&path, b"VICFRAMEnothing at all").unwrap();
         assert!(Frame::read(&path).is_err());
+    }
+
+    /// A capture of [`VERSION`] 1: every field of [`Frame`] but the memory
+    /// views, and the version number 1. Reading it gives no memory views, as
+    /// it had none: the replay keeps the zeros fallback for its unknown root
+    /// views.
+    #[test]
+    fn an_old_capture_still_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("frame.bin");
+        let frame = Frame {
+            adapter: "an old card".into(),
+            vendor: 0x1002,
+            device: 0x744c,
+            notes: vec!["an old capture".into()],
+            heaps: Vec::new(),
+            resources: Vec::new(),
+            roots: Vec::new(),
+            codes: Vec::new(),
+            pipelines: Vec::new(),
+            signatures: Vec::new(),
+            descriptor_heaps: Vec::new(),
+            query_heaps: Vec::new(),
+            lists: vec![List {
+                kind: 0,
+                commands: Blob(vec![1, 1, 2, 3, 4]),
+            }],
+            submits: vec![Submit {
+                frame: 0,
+                lists: vec![0],
+                deltas: Vec::new(),
+                views: Vec::new(),
+            }],
+            contents: Vec::new(),
+            presents: Vec::new(),
+            memory_views: MemoryViews(Vec::new()),
+        };
+        // The bytes a version 1 recorder wrote: everything in order but the
+        // memory views, with version 1 in front.
+        let mut out = MAGIC.to_vec();
+        1u32.put(&mut out);
+        frame.adapter.put(&mut out);
+        frame.vendor.put(&mut out);
+        frame.device.put(&mut out);
+        frame.notes.put(&mut out);
+        frame.heaps.put(&mut out);
+        frame.resources.put(&mut out);
+        frame.roots.put(&mut out);
+        frame.codes.put(&mut out);
+        frame.pipelines.put(&mut out);
+        frame.signatures.put(&mut out);
+        frame.descriptor_heaps.put(&mut out);
+        frame.query_heaps.put(&mut out);
+        frame.lists.put(&mut out);
+        frame.submits.put(&mut out);
+        frame.contents.put(&mut out);
+        frame.presents.put(&mut out);
+        std::fs::write(&path, &out).unwrap();
+        let read = Frame::read(&path).unwrap();
+        assert_eq!(read.memory_views, MemoryViews(Vec::new()));
+        assert_eq!(read.lists, frame.lists);
+        assert_eq!(read.submits, frame.submits);
+        // A version the reader does not know is refused.
+        let mut newer = MAGIC.to_vec();
+        (VERSION + 1).put(&mut newer);
+        newer.extend_from_slice(&out[12..]);
+        std::fs::write(&path, &newer).unwrap();
+        assert!(Frame::read(&path).is_err());
+        // A memory view comes back whole, and cut anywhere it is refused.
+        there_and_back(&MemoryView {
+            va: 0x1_0000,
+            readable: 2,
+            bytes: Blob(vec![7, 8, 9]),
+        });
+        let views = MemoryViews(vec![MemoryView {
+            va: 0x1_0000,
+            readable: 3,
+            bytes: Blob(vec![7, 8, 9]),
+        }]);
+        let mut out = Vec::new();
+        views.put(&mut out);
+        assert_eq!(MemoryViews::get(&mut Dec::new(&out)).unwrap(), views);
+        // A list with none is still there (unlike one read off an old capture,
+        // which ends before the field).
+        let mut out = Vec::new();
+        MemoryViews(Vec::new()).put(&mut out);
+        assert!(!out.is_empty(), "a version 2 capture writes the empty list too");
     }
 }

@@ -13,7 +13,10 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::Interface;
 
 use super::gpu::{self, Seen, Worker};
-use super::record::{At, Heap, Ours, Recorder, Res, lock, not_recorded_calls, read};
+use super::record::{
+    At, Heap, MEMORY_ADDRESSES, MEMORY_ALL, MEMORY_MOST, Ours, Recorder, Res, lock, memory,
+    not_recorded_calls, read,
+};
 use super::states::{COMMON, COPY_SOURCE, Change, States};
 use super::wire::{
     self, ALL, Cmd, Content, Delta, Loc, MISSING, NONE, Place, Slot, Va, ZERO, slot,
@@ -1063,6 +1066,12 @@ impl Capture {
             self.began.elapsed().as_secs_f64(),
             self.took.iter().map(|(what, d)| format!("{what} {:.1} s", d.as_secs_f64())).collect::<Vec<_>>().join(", ")
         ));
+        let memory_began = Instant::now();
+        let memory_views = root_view_memory(&self.lists, &mut notes);
+        *self
+            .took
+            .entry("memory behind unknown root views")
+            .or_default() += memory_began.elapsed();
         for n in &notes {
             tracing::info!("frame recorder: {n}");
         }
@@ -1106,6 +1115,7 @@ impl Capture {
             submits: std::mem::take(&mut self.submits),
             contents: std::mem::take(&mut self.contents),
             presents: std::mem::take(&mut self.presents),
+            memory_views: wire::MemoryViews(memory_views),
         };
         frame.write(&r.folder.join("frame.bin"))?;
         std::fs::write(r.folder.join("notes.txt"), notes.join("\n"))?;
@@ -1283,6 +1293,77 @@ fn write_at(file: &File, mut bytes: &[u8], mut at: u64) -> std::io::Result<()> {
     Ok(())
 }
 
+/// The addresses of the root views of the lists' commands that name no buffer
+/// the capture knows ([`Va::Unknown`]), and how many views name each.
+fn unknown_root_views(lists: &[Arc<Vec<u8>>]) -> BTreeMap<u64, u64> {
+    let mut addresses: BTreeMap<u64, u64> = BTreeMap::new();
+    for l in lists {
+        let Ok(all) = Cmd::all(l) else { continue };
+        for c in all {
+            if let Cmd::RootView {
+                va: Va::Unknown { address },
+                ..
+            } = c
+            {
+                *addresses.entry(address).or_default() += 1;
+            }
+        }
+    }
+    addresses
+}
+
+/// The bytes behind the root views whose address names no buffer the capture
+/// knows ([`Va::Unknown`]), which a replay reads instead of a buffer of zeros
+/// (the saved capture's `victory: argument clamp` pass read its arguments
+/// from such an address). Up to [`MEMORY_MOST`] at each address, read
+/// from this process when the frame is written, as far as the pages are there
+/// and readable: a page that is not is zeros, and an address with no readable
+/// byte is left out (the replay's zeros do as well).
+///
+/// The memory of a root view is often the card's, not the PC's: those bytes
+/// cannot be read here, and the note says how many addresses were such.
+fn root_view_memory(lists: &[Arc<Vec<u8>>], notes: &mut Vec<String>) -> Vec<wire::MemoryView> {
+    let addresses = unknown_root_views(lists);
+    if addresses.is_empty() {
+        return Vec::new();
+    }
+    let views = addresses.values().sum::<u64>();
+    let mut out: Vec<wire::MemoryView> = Vec::new();
+    let (mut taken, mut readable_all, mut blank, mut left) = (0u64, 0u64, 0usize, 0u64);
+    for (&address, &named) in &addresses {
+        if out.len() == MEMORY_ADDRESSES {
+            left += named;
+            continue;
+        }
+        let len = MEMORY_MOST.min(MEMORY_ALL.saturating_sub(taken));
+        if len == 0 {
+            left += named;
+            continue;
+        }
+        let (bytes, readable) = memory(address, len);
+        taken += len;
+        readable_all += readable;
+        if readable == 0 {
+            blank += 1;
+            continue;
+        }
+        out.push(wire::MemoryView {
+            va: address,
+            readable,
+            bytes: wire::Blob(bytes),
+        });
+    }
+    notes.push(format!(
+        "{views} root views name memory in no known buffer: {} addresses, {} bytes taken from behind them, {} readable, {} not the PC's (the card's); {} views left out",
+        addresses.len(),
+        taken,
+        readable_all,
+        blank,
+        left
+    ));
+    out
+}
+
 /// Compares `len` bytes at `live` with those at `kept`, page by page, brings
 /// the changed ones in `kept` up to date, and answers their runs.
 ///
@@ -1344,6 +1425,33 @@ pub fn mapped_ranges(regions: &[[u32; 10]], width: u64) -> Vec<(u64, u64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unknown_root_views_are_found_in_the_lists() {
+        let root = |address: Va| {
+            let mut bytes = Vec::new();
+            // SAFETY-free: the enum's wire form is plain bytes.
+            wire::Wire::put(
+                &Cmd::RootView {
+                    graphics: false,
+                    kind: slot::SRV,
+                    param: 1,
+                    va: address,
+                },
+                &mut bytes,
+            );
+            bytes
+        };
+        let mut one = root(Va::Unknown { address: 0x2_61ac_0000 });
+        one.extend(root(Va::Unknown { address: 0x2_61ac_0000 }));
+        one.extend(root(Va::Unknown { address: 0x1_0000 }));
+        one.extend(root(Va::At { res: 7, offset: 0 }));
+        let lists = vec![Arc::new(one), Arc::new(Vec::new()), Arc::new(root(Va::Null {}))];
+        let found = unknown_root_views(&lists);
+        assert_eq!(found.len(), 2, "two addresses");
+        assert_eq!(found.get(&0x2_61ac_0000), Some(&2));
+        assert_eq!(found.get(&0x1_0000), Some(&1));
+    }
 
     #[test]
     fn mapped_ranges_follow_the_regions_in_order() {
