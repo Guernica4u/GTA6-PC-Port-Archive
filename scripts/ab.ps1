@@ -59,6 +59,11 @@ param(
     [string]$Tag = 'ab'
 )
 $ErrorActionPreference = 'Stop'
+# Human-readable numbers (-f, Format-Table, [math]::Round) follow the current
+# culture: a Russian Windows otherwise prints "59,9" where the docs, the log
+# parser's regexes and the JSON say "59.9". The JSON path is invariant already;
+# pinning the thread culture makes the printed table read the same everywhere.
+[System.Threading.Thread]::CurrentThread.CurrentCulture = [System.Globalization.CultureInfo]::InvariantCulture
 
 # ------------------------------------------------------------ scorer rules --
 # These are pure functions over logs and rows: the run does the I/O, -SelfTest

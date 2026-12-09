@@ -14,6 +14,7 @@
 - [Quick start](#quick-start)
 - [The launcher](#the-launcher)
 - [Script options](#script-options)
+- [Benchmark protocol](#benchmark-protocol)
 - [Native `mods\` loader](#native-mods-loader)
 - [PlayStation controllers](#playstation-controllers)
 - [The in-game overlay](#the-in-game-overlay)
@@ -271,6 +272,72 @@ Useful `-More` overrides:
 | `VICTORY_EXPOSURE = '0.5'` | Live brightness offset of the finished picture in EV (-2.0 to +2.0; `'0'`/`'off'` = no change). Also the Post-Processing **Exposure (EV)** slider in the F1 menu, remembered across runs. Works on SDR and HDR10 output |
 | `VICTORY_HOST_FLOAT = '1'` | NVIDIA only, off by default: write the console's float max/min, legacy product and med3 as the card's own forms (as AMD hosts already get), with `16` making the legacy product's zero sign exact. `1` = every form; any other number (decimal or `0x` hex) selects bits: `1` max/min, `2` legacy product, `4` med3, `16` exact legacy zero sign (with `2`); never the host's Frc. Changes every translation, so the shader cache is rebuilt. From longroad's `LONGROAD_HOST_FLOAT` |
 | `VICTORY_ACHIEVEMENTS = '0'` / `VICTORY_ACHIEVEMENT_SOUND = '0'` | Turn off the achievements kept on this PC (card, chime, tab) / keep them but silent (`VICTORY_ACHIEVEMENTS_DIR` moves the file) |
+
+---
+
+## Benchmark protocol
+
+`scripts\bench.ps1` measures one route and prints a per-spot table;
+`scripts\ab.ps1` runs that bench for two settings sets and decides between
+them. An fps number is only worth comparing when every run is the same route on
+the same warm build:
+
+1. **Fresh build.** `cargo build -p victory --profile diag` is the A/B default
+   (`-Build diag`); a `release` build's numbers are not comparable with a `diag`
+   one, and rebuilding in the middle of a series invalidates it.
+2. **Warm gate.** The first runs of a route make host pipelines; their frames
+   are compile waits, not the cost of a setting. `ab.ps1` keeps warming until a
+   log shows no pipeline building (no `pipe_making=`, no compile waits, no slow
+   pipelines, and no more than `-FreshPipelines` "compiled fresh"), and it
+   leaves a measured run that still shows them out of the table instead of
+   averaging it in.
+3. **Deterministic route.** Save your spots with `-Bookmark` and `F9`, or use
+   `builtin:cruise`. `VICTORY_BENCH_HEADING=<degrees>` pins the cruise glides to
+   one compass heading (0 = north): unset, they follow the player's spawn
+   facing, which differs between runs. A route TOML with
+   `deterministic = true` also pins the clock and weather from its `hour` /
+   `minute` / `weather` keys, freezes the clock, clears and caps the wanted
+   level and makes the player invincible before the first measured spot; the
+   builtin routes do this too. Both scripts pin their own culture, so the
+   printed tables read `59.9` and not `59,9` on a non-English Windows.
+4. **A/B exclusions and noise floor.** `ab.ps1` alternates A/B and compares
+   unrounded means; a difference under `-NoisePct` (default 0.5 %) is "within
+   the noise floor: not separable", not a win. It also warns when the run order
+   is unbalanced or an arm lost runs. A run is left out when its log shows
+   pipeline building or its `route_status` is not `ok` (below).
+5. **Scorecard.** `bench.ps1 -Report` writes `<log>.scorecard.json` (per-spot
+   fps/frame-time stats, `route_status`, `route_failures`) and zips it with the
+   log as `<log>.scorecard.zip`, ready for a PR or a bug report.
+   `bench.ps1 -ParseLog` re-reads an existing log without launching the title.
+6. **Soak.** `bench.ps1 -Soak <minutes>` repeats the route for that long into a
+   dedicated `soak-<stamp>.log` and samples the game process (working set,
+   private bytes, the latest VRAM line) every `-SoakEveryS` seconds. It prints
+   first/last and a least-squares slope in MB/h and %/h, writes the samples
+   next to the log as `soak-<stamp>.samples.json`, then the normal per-spot
+   table from the log. A soak should show a flat working set and VRAM within the
+   run's natural variation; a steady positive slope is a leak.
+7. **PGO.** `scripts\pgo.ps1 -Game <title.exe>` instruments, records a profile
+   from a real session, merges and builds `target\pgo\victory.exe`;
+   `-Unattended` records it from a bounded route nobody has to play or quit.
+   A/B the PGO binary against the plain release build (pass it as `-Victory` to
+   `bench.ps1`/`ab.ps1`) with the same route and warm gate: the profile must pay
+   for itself on the route it was recorded from.
+
+**Reading `route_status`.** Every run logs
+`BENCH_ROUTE_STATUS route_status=<status> failures=<n> total_s=<s>`, the
+summary table shows it as a `Route` column, and
+`<log>.scorecard.json` keeps `route_status` / `route_failures`:
+
+| `route_status` | What it means |
+|---|---|
+| `ok` | The route reached its exit step with no failed step: its spots are comparable. |
+| `setup_timeout` | `wait_world` timed out, so the route never reached its measured spots (raise the route's `world_timeout_s`, or check the title got into the world). |
+| `failed_after_setup` | An `env`, `teleport`, `glide` or deterministic step failed after the world was ready; its spots may be from the wrong place, time or state (the log names the failing step). |
+| `stopped` | The steps ran out without an `exit` step (the run was killed, or the route TOML has none); the numbers may be partial. |
+
+`ab.ps1` will not count a run whose `route_status` is not `ok` (a log from an
+older build without the line is not held against it), so an A/B cannot be won
+by a run that failed its way to a good-looking spot.
 
 ---
 

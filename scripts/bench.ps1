@@ -24,9 +24,21 @@
          Parses an existing play-*.log containing BENCH_SPOT_START / BENCH_SPOT_END
          markers and prints the per-spot summary table without launching the game.
 
+      4. Soak mode (-Soak <minutes>):
+         Repeats the automated benchmark for that long into one dedicated
+         soak-<stamp>.log, sampling the game process (working set, private
+         bytes and the latest VRAM line) every -SoakEveryS seconds in the
+         background. Prints first/last and a least-squares slope in MB/h and
+         %/h, writes the samples next to the log as JSON, then the normal
+         per-spot table from the log.
+
 .EXAMPLE
     # Bookmark heavy scenes interactively (aim down the street you want to fly and press F9):
     scripts\bench.ps1 -Exe C:\path\to\your\title.exe -Bookmark
+
+.EXAMPLE
+    # Soak one route for 30 minutes, sampling memory every 5 seconds:
+    scripts\bench.ps1 -Exe C:\path\to\your\title.exe -Soak 30 -SoakEveryS 5 -Report
 
 .EXAMPLE
     # Run the full automated idle + noclip cruise benchmark across all saved spots:
@@ -65,10 +77,17 @@ param(
     [switch]$Safe,
     [switch]$Report,
     [switch]$Unmute,
+    [double]$Soak = 0,
+    [int]$SoakEveryS = 5,
     [hashtable]$More = @{}
 )
 
 $ErrorActionPreference = 'Stop'
+# Human-readable numbers (-f, Format-Table, [math]::Round) follow the current
+# culture: a Russian Windows otherwise prints "59,9" where the docs, the log
+# parser's regexes and the JSON say "59.9". The JSON path is invariant already;
+# pinning the thread culture makes the printed table read the same everywhere.
+[System.Threading.Thread]::CurrentThread.CurrentCulture = [System.Globalization.CultureInfo]::InvariantCulture
 $logsDir = Join-Path $env:LOCALAPPDATA 'ReVIctory\logs'
 $defaultBookmarks = Join-Path $env:LOCALAPPDATA 'ReVIctory\bench_bookmarks.toml'
 
@@ -235,6 +254,52 @@ function Parse-BenchLog {
     }
 }
 
+# ------------------------------------------------------------------ soak math --
+# The soak watcher samples the game process every -SoakEveryS seconds; these
+# turn the samples into the first/last reading and a least-squares slope per
+# hour, so a leak shows as MB/h (and %/h of the first reading), not a guess.
+
+# Least-squares slope of `Field` over the sample times, in units per hour;
+# $null when there are fewer than two readings (or all at one time).
+function Get-SoakSlope {
+    param([object[]]$Samples, [string]$Field)
+    $points = @($Samples | Where-Object { $null -ne $_ -and $null -ne $_.$Field -and $_.at })
+    if ($points.Count -lt 2) { return $null }
+    $format = [System.Globalization.CultureInfo]::InvariantCulture
+    $t0 = [datetime]::Parse($points[0].at, $format)
+    $n = 0
+    $sumX = 0.0; $sumY = 0.0; $sumXY = 0.0; $sumXX = 0.0
+    foreach ($p in $points) {
+        $x = ([datetime]::Parse($p.at, $format) - $t0).TotalHours
+        $y = [double]$p.$Field
+        if (-not [double]::IsNaN($y) -and -not [double]::IsInfinity($y)) {
+            $n++
+            $sumX += $x; $sumY += $y; $sumXY += $x * $y; $sumXX += $x * $x
+        }
+    }
+    if ($n -lt 2) { return $null }
+    $den = $n * $sumXX - $sumX * $sumX
+    if ([math]::Abs($den) -lt 1e-12) { return $null }
+    return ($n * $sumXY - $sumX * $sumY) / $den
+}
+
+# One soak line: first -> last, the slope in MB/h and as a percentage of the
+# first reading per hour.
+function Show-SoakField {
+    param([object[]]$Samples, [string]$Label, [string]$Field)
+    $points = @($Samples | Where-Object { $null -ne $_ -and $null -ne $_.$Field })
+    if ($points.Count -eq 0) {
+        Write-Host ("  {0}: no samples" -f $Label)
+        return
+    }
+    $first = [double]$points[0].$Field
+    $last = [double]$points[$points.Count - 1].$Field
+    $slope = Get-SoakSlope $Samples $Field
+    $slopeText = if ($null -ne $slope) { '{0:+0.0;-0.0;0.0} MB/h' -f $slope } else { '-' }
+    $pctText = if ($null -ne $slope -and $first -gt 0) { '{0:+0.0;-0.0;0.0} %/h' -f (($slope / $first) * 100.0) } else { '-' }
+    Write-Host ("  {0}: {1:N1} -> {2:N1} MB (slope {3}, {4})" -f $Label, $first, $last, $slopeText, $pctText)
+}
+
 if ($ListGpus) {
     $gpus = @(Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue)
     if ($gpus.Count -eq 0) {
@@ -353,8 +418,74 @@ if ($Gpu) {
     Write-Host "Selected GPU: VICTORY_D3D12_ADAPTER=$($env:VICTORY_D3D12_ADAPTER)" -ForegroundColor Cyan
 }
 
+# A soak (-Soak <minutes>) loops the single run above while a background watcher
+# samples the game process; the dedicated log file is set before the loop so
+# the watcher can tail it like ab.ps1's per-run logs.
+$soakLog = $null
+$soakSamplesFile = $null
+$soakJson = $null
+$soakJob = $null
+$soakRuns = 0
+$soakEnd = $null
+if ($Soak -gt 0) {
+    if ($Bookmark) {
+        throw '-Soak measures the automated benchmark: -Bookmark has no fixed route to soak.'
+    }
+    $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+    New-Item -ItemType Directory -Force $logsDir | Out-Null
+    $soakLog = Join-Path $logsDir "soak-$stamp.log"
+    $soakSamplesFile = Join-Path $logsDir "soak-$stamp.samples.ndjson"
+    $soakJson = Join-Path $logsDir "soak-$stamp.samples.json"
+    $envOverrides['VICTORY_LOG_FILE'] = $soakLog
+    $soakEnd = (Get-Date).AddMinutes($Soak)
+    Remove-Item -LiteralPath $soakSamplesFile -Force -ErrorAction SilentlyContinue
+    Write-Host "Soak: $Soak min of repeated runs, log $soakLog, a sample every ${SoakEveryS}s (stop early: Ctrl+C)" -ForegroundColor Cyan
+    $soakJob = Start-Job -ScriptBlock {
+        param([string]$LogFile, [string]$SampleFile, [int]$EveryS, [long]$UntilTicks)
+        # The child PowerShell keeps the system culture: pin its numbers too.
+        [System.Threading.Thread]::CurrentThread.CurrentCulture = [System.Globalization.CultureInfo]::InvariantCulture
+        while ([DateTime]::UtcNow.Ticks -lt $UntilTicks) {
+            $proc = Get-Process -Name victory -ErrorAction SilentlyContinue | Select-Object -First 1
+            $vramMb = $null
+            $vramLine = $null
+            if (Test-Path -LiteralPath $LogFile) {
+                $line = Get-Content -LiteralPath $LogFile -Tail 400 -ErrorAction SilentlyContinue |
+                    Where-Object { $_ -match 'video memory|VRAM|the card''s memory' } |
+                    Select-Object -Last 1
+                if ($line) {
+                    $vramLine = $line.Trim()
+                    # The lines the layer writes: "local VRAM: budget=.. used=N MB",
+                    # "video memory policy ... in use N MB" and the others line's
+                    # "N MB of it ours"; any other N MB is a last resort.
+                    if ($line -match 'used=([0-9]+)\s*MB') { $vramMb = [double]$Matches[1] }
+                    elseif ($line -match 'in use ([0-9]+)\s*MB') { $vramMb = [double]$Matches[1] }
+                    elseif ($line -match '([0-9]+)\s*MB of it ours') { $vramMb = [double]$Matches[1] }
+                    elseif ($line -match '([0-9.]+)\s*MB') { $vramMb = [double]$Matches[1] }
+                }
+            }
+            [PSCustomObject]@{
+                at             = (Get-Date).ToString('o')
+                working_set_mb = if ($proc) { [math]::Round($proc.WorkingSet64 / 1MB, 1) } else { $null }
+                private_mb     = if ($proc) { [math]::Round($proc.PrivateMemorySize64 / 1MB, 1) } else { $null }
+                vram_mb        = $vramMb
+                vram_line      = $vramLine
+            } | ConvertTo-Json -Compress | Add-Content -LiteralPath $SampleFile
+            Start-Sleep -Seconds ([Math]::Max(1, $EveryS))
+        }
+    } -ArgumentList $soakLog, $soakSamplesFile, $SoakEveryS, $soakEnd.ToUniversalTime().Ticks
+}
+
 try {
-    & $playScript @playArgs
+    if ($soakLog) {
+        while ((Get-Date) -lt $soakEnd) {
+            $soakRuns++
+            $left = [math]::Round(($soakEnd - (Get-Date)).TotalMinutes, 1)
+            Write-Host "Soak run ${soakRuns} at $(Get-Date -Format 'HH:mm:ss') ($left min left)" -ForegroundColor Cyan
+            & $playScript @playArgs
+        }
+    } else {
+        & $playScript @playArgs
+    }
 } finally {
     if ($Gpu) {
         if ($hadPrevAdapter) {
@@ -365,7 +496,31 @@ try {
     }
 }
 
-if (-not $Bookmark) {
+if ($soakJob) {
+    Stop-Job $soakJob -ErrorAction SilentlyContinue
+    Remove-Job $soakJob -Force -ErrorAction SilentlyContinue
+}
+
+if ($soakLog) {
+    $samples = @()
+    if (Test-Path -LiteralPath $soakSamplesFile) {
+        $samples = @(Get-Content -LiteralPath $soakSamplesFile | ForEach-Object {
+            try { $_ | ConvertFrom-Json } catch { }
+        })
+    }
+    Write-Host ""
+    Write-Host "Soak summary: $soakRuns run(s) in $Soak min, $($samples.Count) sample(s)" -ForegroundColor Cyan
+    Show-SoakField $samples 'working set' 'working_set_mb'
+    Show-SoakField $samples 'private' 'private_mb'
+    Show-SoakField $samples 'VRAM (latest line)' 'vram_mb'
+    if ($samples.Count -gt 0) {
+        $samples | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $soakJson -Encoding utf8
+        Write-Host "Soak samples: $soakJson" -ForegroundColor Green
+    }
+    if (Test-Path -LiteralPath $soakLog) {
+        Parse-BenchLog -Path $soakLog
+    }
+} elseif (-not $Bookmark) {
     $after = Get-ChildItem -Path $logsDir -Filter 'play-*.log' -ErrorAction SilentlyContinue |
         Where-Object { $beforeLogs -notcontains $_.FullName } |
         Sort-Object LastWriteTime -Descending | Select-Object -First 1
