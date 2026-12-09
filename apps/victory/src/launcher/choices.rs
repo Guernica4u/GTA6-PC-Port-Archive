@@ -169,6 +169,10 @@ pub(super) struct Choices {
     pub inplace: u8,
     /// Index of [`THREAD_PROFILES`] (`VICTORY_THIN_THREADS` / `VICTORY_WIDE_THREADS`).
     pub threads: usize,
+    /// The command-list translating threads the in-game F1 menu chose for the
+    /// next start (`thin_threads` in `overlay.txt`), if it chose a count: the
+    /// Auto profile shows it in place of the machine's own count.
+    pub thin_override: Option<u8>,
     pub log: bool,
     /// Include extra stats, GPU timings, memory breakdown, and >50ms stutter
     /// spike diagnostics in the run log (`VICTORY_STATS_LOG=1`, `VICTORY_MEM_BREAKDOWN=1`).
@@ -307,6 +311,7 @@ impl Default for Choices {
             adapter: String::new(),
             inplace: 1,
             threads: 0,
+            thin_override: None,
             log: true,
             log_stats: false,
             skip_intro: false,
@@ -471,6 +476,13 @@ impl Choices {
             && let Some(pos) = THREAD_PROFILES.iter().position(|(k, _)| k == key)
         {
             c.threads = pos;
+        }
+        // The F1 menu's count for the next start, if it chose one (the Auto
+        // profile shows it in place of the machine's own count).
+        if let Some(n) = menu.get("thin_threads").and_then(|v| v.trim().parse::<u8>().ok())
+            && (1..=32).contains(&n)
+        {
+            c.thin_override = Some(n);
         }
         c.log = on("log", c.log);
         c.log_stats = on("log_stats", c.log_stats);
@@ -809,6 +821,7 @@ mod tests {
             adapter: "NVIDIA GeForce RTX 4070 SUPER".into(),
             inplace: 2,
             threads: 4,
+            thin_override: None,
             log: false,
             log_stats: true,
             skip_intro: true,
@@ -1056,6 +1069,20 @@ mod tests {
         assert_eq!(s["VICTORY_RELAY"], "1");
         assert!(s.keys().all(|k| k.starts_with("VICTORY_")));
         assert_eq!(extra(&typed.extra).len(), 1);
+    }
+
+    #[test]
+    fn the_in_game_menus_worker_count_lands_in_the_auto_profile() {
+        assert_eq!(Choices::read("", "thin_threads=8\n").thin_override, Some(8));
+        assert_eq!(Choices::read("", "thin_threads=auto\n").thin_override, None);
+        assert_eq!(Choices::read("", "thin_threads=0\n").thin_override, None);
+        assert_eq!(Choices::read("", "thin_threads=64\n").thin_override, None);
+        assert_eq!(Choices::default().thin_override, None);
+        // It is the menu's setting: the launcher's own file does not keep it,
+        // so choosing a preset here does not erase what F1 chose for Auto.
+        let own = Choices { thin_override: Some(8), ..Choices::default() }.own();
+        assert!(!own.lines().any(|line| line.starts_with("thin_threads")));
+        assert_eq!(Choices::read(&own, "thin_threads=8\n").thin_override, Some(8));
     }
 
     #[test]

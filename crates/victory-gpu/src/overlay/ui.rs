@@ -456,6 +456,9 @@ pub(crate) struct MenuState {
     /// `quality`, `balanced`, `performance`) and version (`3`, `4`), read
     /// from the saved settings once.
     pub(crate) fsr_next: Option<(String, String)>,
+    /// The command-list translating threads chosen for the next start
+    /// (`auto` or a count), read from the saved settings once.
+    pub(crate) thin_threads_next: Option<String>,
     /// The action the Keyboard & Mouse page waits for a key or button to bind.
     pub(crate) rebind: Option<BindAction>,
     /// Optional filter on the Dev tab's launch variables list.
@@ -511,6 +514,7 @@ impl Default for MenuState {
             title_edits: Vec::new(),
             content_height: 0.0,
             fsr_next: None,
+            thin_threads_next: None,
             rebind: None,
             env_filter: String::new(),
             selected_key: String::new(),
@@ -571,6 +575,65 @@ pub(crate) fn fsr_next(profile: Option<&str>, version: Option<&str>) -> (String,
         choices.iter().find(|(k, _)| *k == v).map_or(default, |(k, _)| *k).to_owned()
     };
     (pick(profile, &FSR_PROFILES, "off"), pick(version, &FSR_VERSIONS, "3"))
+}
+
+/// The saved key of the Game Settings row's command-list worker count for the
+/// next start; `victory_gpu::list::thin` reads it when a run starts.
+const THIN_THREADS_KEY: &str = "thin_threads";
+/// The most command-list translating threads there are: the cap
+/// `VICTORY_THIN_THREADS` has always had.
+const MOST_THIN_THREADS: u32 = 32;
+
+/// The logical processors this machine has (8 if Windows cannot say, as the
+/// list threads' own default does).
+fn logical_cpus() -> usize {
+    std::thread::available_parallelism().map_or(8, usize::from)
+}
+
+/// The menu's command-list worker setting for the next start: `auto`, or a
+/// count one to 32. A saved value that is not a count (an old or hand-edited
+/// line) is Auto, as the game reads it, so it cannot break a start.
+fn thin_threads_setting(saved: Option<&str>) -> String {
+    match saved.and_then(|value| value.trim().parse::<u32>().ok()) {
+        Some(n) => n.clamp(1, MOST_THIN_THREADS).to_string(),
+        None => "auto".to_owned(),
+    }
+}
+
+/// What the menu started with, so its row can be put back.
+fn thin_threads_start() -> &'static String {
+    static START: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    START.get_or_init(|| thin_threads_setting(super::saved(THIN_THREADS_KEY).as_deref()))
+}
+
+/// What the row shows for a setting: Auto with the count it gives on this
+/// machine, or the count.
+fn thin_thread_label(setting: &str) -> String {
+    match setting.parse::<u32>() {
+        Ok(n) if n >= 1 => {
+            if n == 1 {
+                "1 thread".to_owned()
+            } else {
+                format!("{n} threads")
+            }
+        }
+        _ => format!("Auto ({} threads)", crate::list::default_thin_threads(logical_cpus())),
+    }
+}
+
+/// The counts the row offers after Auto: one to the processors this machine
+/// has, at most the switch's 32.
+fn thin_thread_choices() -> impl Iterator<Item = u32> {
+    1..=(logical_cpus() as u32).min(MOST_THIN_THREADS)
+}
+
+fn thin_threads_changed(state: &MenuState) -> bool {
+    state.thin_threads_next.as_ref().is_some_and(|picked| picked != thin_threads_start())
+}
+
+fn thin_threads_reset(state: &mut MenuState) {
+    super::save(THIN_THREADS_KEY, thin_threads_start());
+    state.thin_threads_next = Some(thin_threads_start().clone());
 }
 
 pub(crate) fn gib(bytes: u64) -> f64 {
@@ -2889,6 +2952,11 @@ fn page_reset_items(page: SidebarPage) -> Vec<ResetItem> {
                 changed: fsr_choice_changed,
                 reset: fsr_choice_reset,
             });
+            items.push(ResetItem::Custom {
+                label: "Translation workers",
+                changed: thin_threads_changed,
+                reset: thin_threads_reset,
+            });
         }
         SidebarPage::Overlay => {
             items.extend([
@@ -3010,6 +3078,76 @@ fn display_tab(ui: &mut egui::Ui, stats: &Stats, state: &mut MenuState, inspecto
             body: "Locks both ReVIctory's frame clock and the game's internal limiter to a single target rate — or Uncapped for maximum FPS. Remembered across launches.".to_owned(),
             reset_entry: None,
         };
+    }
+
+    // 1c. Command-list translating threads (`VICTORY_THIN_THREADS`): the right
+    // count is per machine (on a Ryzen 7 3700X + RX 7800 XT, 8 workers beat
+    // 10), so the count is chosen here for the next start. The launcher's
+    // Worker threads preset sets the switch itself when it is not Auto, and
+    // then wins over this choice.
+    let current_threads = state
+        .thin_threads_next
+        .get_or_insert_with(|| thin_threads_setting(super::saved(THIN_THREADS_KEY).as_deref()))
+        .clone();
+    let mut picked_threads = current_threads.clone();
+    let launcher_threads = std::env::var("VICTORY_THIN_THREADS").ok();
+    let (threads_sub, threads_sub_color) = match &launcher_threads {
+        Some(pinned) => (
+            format!(
+                "The launcher's Worker threads preset pins {pinned} for this run; set it to Auto to use this next time"
+            ),
+            AMBER,
+        ),
+        None => (
+            "Threads that translate command lists during play. Auto leaves two processors to the title; a lower count can be smoother. Applies at the next launch."
+                .to_owned(),
+            DIM,
+        ),
+    };
+    let threads_modified = thin_threads_changed(state);
+    let threads_active = glass_row(
+        ui,
+        state,
+        "display.thin_threads",
+        "Translation workers",
+        Some((threads_sub.as_str(), threads_sub_color)),
+        Some(("NEXT RUN", ROSE_SOFT, ROSE_TEXT)),
+        threads_modified,
+        |ui| {
+            egui::ComboBox::from_id_salt("victory thin threads")
+                .selected_text(RichText::new(thin_thread_label(&current_threads)).size(11.5).strong().color(TEXT))
+                .width(154.0)
+                .show_ui(ui, |ui| {
+                    let auto = thin_thread_label("auto");
+                    if ui.selectable_label(current_threads == "auto", auto).clicked() {
+                        picked_threads = "auto".to_owned();
+                    }
+                    for count in thin_thread_choices() {
+                        let choice = count.to_string();
+                        if ui
+                            .selectable_label(current_threads == choice, thin_thread_label(&choice))
+                            .clicked()
+                        {
+                            picked_threads = count.to_string();
+                        }
+                    }
+                });
+        },
+    );
+    if threads_active {
+        *inspector = InspectorInfo {
+            title: "Translation Workers".to_owned(),
+            body: "Threads that translate the title's command lists during play (VICTORY_THIN_THREADS). Auto scales the count to your logical processors; on a Ryzen 7 3700X + RX 7800 XT 8 list workers measured faster than 10 (24.85 vs 22.37 fps), so a lower count is worth a try if the game still stutters once its pipelines are ready. Applies at the next launch; the launcher's Engine & Cache > Worker threads preset pins its own count and wins.".to_owned(),
+            reset_entry: None,
+        };
+    }
+    if picked_threads != current_threads {
+        super::save(THIN_THREADS_KEY, &picked_threads);
+        tracing::info!(
+            threads = %picked_threads,
+            "menu: command-list translating threads for the next start"
+        );
+        state.thin_threads_next = Some(picked_threads);
     }
 
     // 1b. AMD Anti-Lag 2 (AMD cards only).
@@ -8353,6 +8491,28 @@ pub(crate) mod tests {
         assert_eq!(current_fps_cap_label(true, 16.667), "60 FPS  (16.7 ms)");
         assert_eq!(current_fps_cap_label(true, 33.333), "30 FPS  (33.3 ms)");
         assert_eq!(current_fps_cap_label(true, 10.0), "100 FPS  (10.0 ms)");
+    }
+
+    /// The Game Settings translation-worker row: `auto` or a count one to 32,
+    /// and Auto shows the count this machine's processors give.
+    #[test]
+    fn translation_workers_are_auto_or_a_count() {
+        assert_eq!(thin_threads_setting(None), "auto");
+        assert_eq!(thin_threads_setting(Some("auto")), "auto");
+        assert_eq!(thin_threads_setting(Some("")), "auto");
+        assert_eq!(thin_threads_setting(Some(" 8 ")), "8");
+        assert_eq!(thin_threads_setting(Some("0")), "1");
+        assert_eq!(thin_threads_setting(Some("64")), "32");
+        assert_eq!(
+            thin_thread_label("auto"),
+            format!("Auto ({} threads)", crate::list::default_thin_threads(logical_cpus()))
+        );
+        assert_eq!(thin_thread_label("8"), "8 threads");
+        assert_eq!(thin_thread_label("1"), "1 thread");
+        let choices: Vec<u32> = thin_thread_choices().collect();
+        assert_eq!(choices.first(), Some(&1));
+        assert!(choices.len() <= MOST_THIN_THREADS as usize);
+        assert!(choices.iter().all(|&n| (1..=MOST_THIN_THREADS).contains(&n)));
     }
 
     #[test]

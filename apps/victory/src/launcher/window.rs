@@ -414,7 +414,7 @@ const WIDGETS: [Widget; 65] = [
     eng_flag(What::Stream, "Larger streaming limits", 696, 167, "The game's streaming limits raised from the console's. Recommended."),
     eng_flag(What::Soft, "Software page table", 274, 205, "Streams through a page table of ours: no freezes while driving. Recommended."),
     eng_flag(What::GpuOpt, "Extra GPU optimizations", 696, 205, "Enables full GPU optimizations: port 5 CBVs, ReBAR mapped windows, safe fast-math + native FP16, surgical recomp, no-RT GI preset when RT is off, and barrier joining."),
-    eng_row(What::Threads, Kind::Dropdown, "Worker threads", 160, "Command-list translator (thin) and host-copy refresh (wide) threads. Auto scales to your CPU core count."),
+    eng_row(What::Threads, Kind::Dropdown, "Worker threads", 160, "Command-list translator (thin) and host-copy refresh (wide) threads. Auto scales to your CPU core count; F1 > Game Settings > Translation workers can pin the thin count per machine for the next start."),
     eng_row(What::Inplace, Kind::Dropdown, "In-place memory", 216, "Exposes title RAM directly to the GPU (ID3D12Device13) instead of shadow-copying it. Pins up to 4 GiB of RAM up front; no shader rebuild needed."),
     button(What::ToolsPagefile, Scope::Settings(SettingsSub::Engine), "PAGEFILE SETUP", [976, 285, 140, 28], "Checks your Windows pagefile (32 GB+ recommended to prevent streaming stutter and OOM crashes) and helps configure it automatically or manually."),
     button(What::Shaders, Scope::Settings(SettingsSub::Engine), "TRANSLATE SHADERS", [276, 498, 164, 32], "Translates the game's shaders ahead of time. Run once after updates or renderer changes."),
@@ -803,6 +803,10 @@ fn values_for(what: What, c: &Choices, save_profiles: &[ProfileInfo]) -> (Vec<St
                 .enumerate()
                 .map(|(i, (_, label))| {
                     let (thin, wide) = threads_for(i, cpus);
+                    // Auto is the machine's own count unless the F1 menu chose
+                    // one for the next start: that one is what a run gets.
+                    let pinned = if i == 0 { c.thin_override } else { None };
+                    let thin = pinned.map_or(thin, usize::from);
                     format!("{label} ({thin} thin \u{00b7} {wide} wide)")
                 })
                 .collect();
@@ -4249,6 +4253,7 @@ fn act(window: HWND, what: What) {
                     adapter: cur.adapter,
                     save_profile: cur.save_profile,
                     prompts: cur.prompts,
+                    thin_override: cur.thin_override,
                     shader_pack_prompted: cur.shader_pack_prompted,
                     shader_pack_dismissed: cur.shader_pack_dismissed,
                     ..Choices::default_for(vendor)

@@ -31,7 +31,11 @@
 //! [`default_threads`] scales them to the machine: the logical processors it
 //! has (`std::thread::available_parallelism`) less the two left to the title
 //! and to the thread that submits lists, and never fewer than one or more
-//! than 32. A switch value overrides that exactly, as before.
+//! than 32. A switch value overrides that exactly, as before. When the switch
+//! is unset too, the choice the in-game menu saved for the next start
+//! (`thin_threads` in `overlay.txt`) is taken, and Auto leaves the machine's
+//! own rule: the launcher's Worker threads preset sets the switch itself
+//! whenever it is not Auto, so it wins over the menu's choice.
 
 use super::*;
 use std::collections::VecDeque;
@@ -1327,9 +1331,10 @@ pub fn default_threads(cpus: usize) -> usize {
     cpus.saturating_sub(2).clamp(MIN_THREADS, MAX_THREADS)
 }
 
-/// [`default_threads`] for this machine, or `VICTORY_THIN_THREADS` if it is
-/// set: a value that does not parse leaves the default, and any value is
-/// clamped to one to 32 as before.
+/// [`default_threads`] for this machine, or `setting` (`VICTORY_THIN_THREADS`
+/// or the in-game menu's saved choice) if it is set: a value that does not
+/// parse (such as `auto`) leaves the default, and any value is clamped to one
+/// to 32 as before.
 fn threads_for(setting: Option<&str>, cpus: usize) -> usize {
     match setting.and_then(|v| v.trim().parse::<usize>().ok()) {
         Some(n) => n.clamp(MIN_THREADS, MAX_THREADS),
@@ -1338,10 +1343,15 @@ fn threads_for(setting: Option<&str>, cpus: usize) -> usize {
 }
 
 fn start() {
-    let requested = threads_for(
-        std::env::var("VICTORY_THIN_THREADS").ok().as_deref(),
-        std::thread::available_parallelism().map_or(8, |n| n.get()),
-    );
+    let cpus = std::thread::available_parallelism().map_or(8, |n| n.get());
+    // The launcher's Worker threads preset sets `VICTORY_THIN_THREADS` itself
+    // whenever it is not Auto; with the switch unset the in-game menu's choice
+    // for the next start (`thin_threads` in `overlay.txt`) is taken instead,
+    // and Auto there leaves the machine's own rule.
+    let setting = std::env::var("VICTORY_THIN_THREADS")
+        .ok()
+        .or_else(|| crate::overlay::saved("thin_threads"));
+    let requested = threads_for(setting.as_deref(), cpus);
     let threads = match crate::cores::list_other_cpus() {
         Some(cap) if requested > cap => {
             tracing::info!(requested, cap, "capping list translators to non-fast CPU set count (VICTORY_LIST_OTHER=1)");
@@ -2210,6 +2220,10 @@ mod tests {
         assert_eq!(threads_for(Some("0"), 32), 1);
         assert_eq!(threads_for(Some("64"), 32), 32);
         assert_eq!(threads_for(Some("many"), 32), default_threads(32));
+        // The in-game menu's saved choice: `auto` (and anything else not a
+        // count) is the machine's own rule, a count is the count.
+        assert_eq!(threads_for(Some("auto"), 16), default_threads(16));
+        assert_eq!(threads_for(Some("8"), 16), 8);
         assert_eq!(threads_for(None, 6), default_threads(6));
     }
 
