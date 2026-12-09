@@ -252,6 +252,7 @@ fn ensure_ring<'a>(
             .map(|_| crate::dlssfg::texture(&desc, REST))
             .collect::<Option<Vec<_>>>()?;
         crate::cardmem::ring_made(bytes);
+        let replaced = slot.as_ref().map_or(0, |t| t.textures.len());
         *slot = Some(HudlessRing {
             size,
             format: format.0,
@@ -259,6 +260,16 @@ fn ensure_ring<'a>(
             last_presented: vec![0; textures.len()],
             textures,
         });
+        tracing::info!(
+            ring = RING_NAMES[kind],
+            slots = count,
+            width = size[0],
+            height = size[1],
+            format = format.0,
+            mb = bytes >> 20,
+            replaced,
+            "frame generation: ring made"
+        );
     }
     slot.as_mut()
 }
