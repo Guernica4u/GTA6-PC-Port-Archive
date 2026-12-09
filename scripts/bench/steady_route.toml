@@ -1,16 +1,14 @@
-# Steady gate route: the fast bench's SECOND measured direction, at human speed.
+# Steady gate route: the fast bench's SECOND measured leg, copied exactly, at a
+# different (human) speed.
 #
-# The fast street route's measured legs in order: spot_east (+x), spot_west (-x),
-# spot_north (+y), spot_south (-y). The second one is spot_west, and the fast-run
-# log shows it exactly:
+# Fast run, from its own log:
 #   step=14 spot=spot_west from=(-261.3, 477.1, 11.3) to=(-661.3, 477.1, 11.3)
-#   glide_heading=Some(90.0)
-# i.e. movement is -x with the character's heading 90 (facing the movement; in
-# this world +x is west, so heading 270 = +x and 90 = -x, matching the other legs).
-# This route teleports to the known-safe bookmark spot with heading 90, then does
-# that same direction slowly: -x 60 m at 1.5 m/s = 40 s, ground level z_offset 0.
-# No first leg, no return leg, no camera look (camera can be anywhere), no
-# vehicles/falls/collision changes/damage. One measured pass, no warm-up lap.
+#   speed=20.0 seconds=20.0 glide_heading=Some(90.0), z position 11.3 = ground 3.3
+#   + z_offset 8.0
+# This route is the same thing only slower: same start/end/z_offset/heading, the
+# speed is 1.5 m/s (human walking) instead of 20 m/s, so the same 400 m takes
+# ~267 s instead of 20 s. No other leg, no return, no camera look, no vehicles,
+# no falls, no collision changes, no damage. One measured pass, no warm-up lap.
 auto_enter_world = true
 world_settle_s = 6.0
 hour = 12
@@ -34,34 +32,20 @@ type = "free_player"
 exit_vehicle = true
 free_move_s = 1.0
 
-# Known-safe bookmark spot; character heading 90 = spot_west's fast-run heading.
-[[step]]
-type = "teleport"
-name = "steady_start"
-x = -661.28
-y = 477.1
-z = 3.3
-heading = 90.0
-
-[[step]]
-type = "measure"
-name = "steady_idle"
-settle_s = 2.0
-seconds = 8.0
-
-# spot_west's direction (-x, character heading 90) at 1.5 m/s for 40 s = 60 m.
+# spot_west copied exactly (start, end, z_offset, heading); only the speed differs.
 [[step]]
 type = "glide"
-name = "steady_second_direction"
-x = -661.28
+name = "spot_west_slow"
+x = -261.28
 y = 477.1
 z = 3.3
-to_x = -721.28
+to_x = -661.28
 to_y = 477.1
 to_z = 3.3
-z_offset = 0.0
+heading = 90.0
+z_offset = 8.0
 speed = 1.5
-distance = 60.0
+distance = 400.0
 settle_s = 0.0
 measure = true
 exit_vehicle = false
