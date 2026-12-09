@@ -24,7 +24,8 @@ use windows_sys::Win32::System::Console::{FreeConsole, GetConsoleProcessList};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::EM_SETCUEBANNER;
 use windows_sys::Win32::UI::Controls::Dialogs::{
-    GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_HIDEREADONLY, OFN_NOCHANGEDIR, OPENFILENAMEW,
+    GetOpenFileNameW, GetSaveFileNameW, OFN_FILEMUSTEXIST, OFN_HIDEREADONLY, OFN_NOCHANGEDIR,
+    OFN_OVERWRITEPROMPT, OPENFILENAMEW,
 };
 use windows_sys::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_SYSTEM_AWARE, GetDpiForSystem, SetProcessDpiAwarenessContext,
@@ -274,6 +275,8 @@ enum What {
     LogStats,
     ToolsLogs,
     CheckUpdates,
+    ExportProfile,
+    ImportProfile,
     // Settings -> Engine & Cache
     PresetFast,
     Safe,
@@ -354,7 +357,7 @@ const fn button(what: What, scope: Scope, label: &'static str, at: [i32; 4], hel
     Widget { what, scope, kind: Kind::Button, label, help, at }
 }
 
-const WIDGETS: [Widget; 65] = [
+const WIDGETS: [Widget; 67] = [
     // --- Global top bar (46px high, sharp hairline-separated cells) ---
     Widget { what: What::TabPlay, scope: Scope::Global, kind: Kind::Tab, label: "PLAY", help: "Hero launch hub with quick profile switch, display summary, and launch controls.", at: [192, 0, 114, 46] },
     Widget { what: What::TabSettings, scope: Scope::Global, kind: Kind::Tab, label: "SETTINGS", help: "Display, upscaling, gameplay, engine cache, and custom launch overrides.", at: [306, 0, 124, 46] },
@@ -405,6 +408,8 @@ const WIDGETS: [Widget; 65] = [
     game_row(What::Log, Kind::Switch, "Write run logs", 404, "Saves a log of each run in %LOCALAPPDATA%\\revictory\\logs."),
     game_row(What::LogStats, Kind::Switch, "Extra diagnostic logging", 450, "Enables VICTORY_STATS_LOG=1 and VICTORY_MEM_BREAKDOWN=1: logs per-second frame pacing (p50/p95/p99/1% low), >50ms stutter spikes, GPU timings, queue stalls, VRAM and memory breakdown."),
     button(What::CheckUpdates, Scope::Settings(SettingsSub::Game), "CHECK FOR UPDATES", [944, 516, 156, 30], "Asks GitHub for the newest release and opens its page when there is one newer than this build."),
+    button(What::ExportProfile, Scope::Settings(SettingsSub::Game), "EXPORT PROFILE", [836, 58, 132, 28], "Writes the Dev menu settings, launcher & overlay preferences and key bindings to one portable profile file. It holds only those files, by name: no paths, no user names."),
+    button(What::ImportProfile, Scope::Settings(SettingsSub::Game), "IMPORT PROFILE", [976, 58, 140, 28], "Restores the settings a profile file holds. The current files are backed up first (name.bak-<time>); files the profile does not list are left as they are."),
     // --- Settings -> Engine & Cache (Single-column engine rows + unified bottom Cache strip) ---
     button(What::PresetFast, Scope::Settings(SettingsSub::Engine), "FAST (REC.)", [728, 117, 104, 28], "Enables the recommended fast renderer, expanded streaming limits, software page table, and GPU optimizations."),
     button(What::Safe, Scope::Settings(SettingsSub::Engine), "SAFE MODE", [836, 117, 94, 28], "Turns newer optimizations off: the first preset to try if something goes wrong."),
@@ -2505,7 +2510,7 @@ fn draw_settings(c: &Canvas, s: &State) {
         }
         SettingsSub::Game => {
             c.text("GAMEPLAY & STARTUP", [260, 62, 340, 22], 12, 700, ACCENT, LINE);
-            c.text("Game executable, boot behavior, controller prompts & run logging", [520, 62, 596, 22], 11, 400, DIM, LINE | DT_RIGHT);
+            c.text("Boot behavior & run logging", [600, 62, 220, 22], 11, 400, DIM, LINE | DT_RIGHT);
             c.line_argb(260, 94, 1116, 94, 1.0, HAIRLINE_ARGB);
 
             // Clean single-column Game Executable row (label + inline Verified badge + EDIT + Browse).
@@ -3462,6 +3467,94 @@ fn browse(window: HWND) {
     }
 }
 
+/// The OS file dialog for a settings profile: `save` asks where to write one,
+/// otherwise asks which one to read. `None` when the user cancels.
+fn profile_file_dialog(window: HWND, save: bool) -> Option<PathBuf> {
+    let mut file = vec![0u16; 1024];
+    if save {
+        let suggested = wide("revictory-profile.toml");
+        file[..suggested.len()].copy_from_slice(&suggested);
+    }
+    let filter = wide("ReVIctory settings profile (*.toml)\0*.toml\0All files\0*.*\0");
+    let extension = wide("toml");
+    let mut dialog = OPENFILENAMEW {
+        lStructSize: size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: window,
+        lpstrFilter: filter.as_ptr(),
+        lpstrFile: file.as_mut_ptr(),
+        nMaxFile: file.len() as u32,
+        lpstrDefExt: extension.as_ptr(),
+        Flags: if save {
+            OFN_OVERWRITEPROMPT | OFN_HIDEREADONLY | OFN_NOCHANGEDIR
+        } else {
+            OFN_FILEMUSTEXIST | OFN_HIDEREADONLY | OFN_NOCHANGEDIR
+        },
+        ..Default::default()
+    };
+    // SAFETY: a filled description whose buffers outlive the call.
+    let picked = unsafe { if save { GetSaveFileNameW(&mut dialog) } else { GetOpenFileNameW(&mut dialog) } };
+    if picked == 0 {
+        return None;
+    }
+    let n = file.iter().position(|&c| c == 0).unwrap_or(0);
+    Some(PathBuf::from(String::from_utf16_lossy(&file[..n])))
+}
+
+/// EXPORT PROFILE: ask where to write the profile, then write the settings
+/// files the launcher has (the same files and format `victory config-export`
+/// uses, shared in `config_profile`).
+fn export_settings_profile(window: HWND) {
+    let Result::Ok(home) = home() else {
+        say(window, "There is no %LOCALAPPDATA% folder to read the settings from.");
+        return;
+    };
+    let Some(out) = profile_file_dialog(window, true) else {
+        return;
+    };
+    match crate::config_profile::export(&home, &out, crate::config_profile::now()) {
+        Result::Ok(report) => {
+            let names: Vec<&str> = report.files.iter().map(|(name, _)| name.as_str()).collect();
+            let included =
+                if names.is_empty() { "no settings files yet".to_owned() } else { names.join(", ") };
+            status(
+                window,
+                &format!("Exported settings profile to {} ({included}).", report.path.display()),
+            );
+        }
+        Result::Err(error) => say(window, &format!("The settings profile could not be exported:\n\n{error:#}")),
+    }
+}
+
+/// IMPORT PROFILE: ask which profile to read, then restore its settings. The
+/// current files are backed up first; files the profile does not list stay.
+fn import_settings_profile(window: HWND) {
+    let Some(input) = profile_file_dialog(window, false) else {
+        return;
+    };
+    let Result::Ok(home) = home() else {
+        say(window, "There is no %LOCALAPPDATA% folder to restore the settings into.");
+        return;
+    };
+    let unix = crate::config_profile::now();
+    match crate::config_profile::import(&input, &home, unix) {
+        Result::Ok(report) => {
+            let names: Vec<&str> = report.files.iter().map(|(name, _)| name.as_str()).collect();
+            let restored =
+                if names.is_empty() { "none (it lists no settings files)".to_owned() } else { names.join(", ") };
+            let backups = if report.backups.is_empty() {
+                String::new()
+            } else {
+                format!(" Previous files backed up as name.bak-{unix}.")
+            };
+            status(window, &format!("Imported settings profile {}: {restored}.{backups}", input.display()));
+        }
+        Result::Err(error) => say(
+            window,
+            &format!("The settings profile could not be imported:\n\n{error:#}\n\nThe current settings were not changed."),
+        ),
+    }
+}
+
 /// The visible widget at `(x, y)` (96-DPI logical coordinates) for `s`.
 fn under(s: &State, x: i32, y: i32) -> Option<usize> {
     WIDGETS.iter().position(|w| {
@@ -4296,6 +4389,14 @@ fn act(window: HWND, what: What) {
         }
         What::CheckUpdates => {
             check_updates(window);
+            return;
+        }
+        What::ExportProfile => {
+            export_settings_profile(window);
+            return;
+        }
+        What::ImportProfile => {
+            import_settings_profile(window);
             return;
         }
         What::OverrideAdd => {

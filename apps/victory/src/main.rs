@@ -8,6 +8,7 @@ mod antilag_hook;
 #[cfg(windows)]
 mod boot_screen;
 mod census;
+mod config_profile;
 #[cfg(windows)]
 mod discord;
 mod inspect;
@@ -428,6 +429,20 @@ enum Command {
     },
     /// Show the resolved configuration and check it.
     Config,
+    /// Write the user's settings files (`dev_settings.ini`, `launcher.txt`,
+    /// `overlay.txt`, `bindings.txt`) to one portable profile file. The
+    /// profile holds the files by base name only: no paths, no user names.
+    ConfigExport {
+        /// The profile file to write.
+        file: PathBuf,
+    },
+    /// Restore the settings files a profile `config-export` wrote. Every file
+    /// it replaces is backed up first (`<name>.bak-<unix>`); files the
+    /// profile does not list are left as they are.
+    ConfigImport {
+        /// The profile file `config-export` wrote.
+        file: PathBuf,
+    },
     /// Bundle the recent logs, overlay & launcher settings, `victory.toml`
     /// and crash logs into one `.zip` for a bug report, with the Windows user
     /// name and user paths stripped out. No network access.
@@ -667,6 +682,8 @@ fn main() -> Result<()> {
         } => rpf_scan::run(&archive, &out, &find, all, labels),
         Command::ImportPs5Save { file, slot, replace } => import_ps5_save(&file, slot, replace),
         Command::Config => show_config(),
+        Command::ConfigExport { file } => config_export(&file),
+        Command::ConfigImport { file } => config_import(&file),
         Command::ZipLogs { out } => ziplogs::run(out),
         Command::Verify { dir, verbose } => verify::run(dir, verbose),
     }
@@ -744,6 +761,48 @@ fn title_data_dir(cfg: &victory_core::Config) -> Result<PathBuf> {
             cfg.data_dir.display()
         )
     })
+}
+
+/// `config-export <file>`: the user's settings files as one portable profile,
+/// by base name only (no paths and no user names in it).
+fn config_export(file: &Path) -> Result<()> {
+    let home = config_profile::settings_home()?;
+    victory_core::ensure_outside_repo(file)?;
+    let report = config_profile::export(&home, file, config_profile::now())?;
+    println!("profile        {}", report.path.display());
+    println!("settings from  {}", home.display());
+    if report.files.is_empty() {
+        println!("included       (none: no settings files exist yet)");
+    }
+    for (name, bytes) in &report.files {
+        println!("included       {name} ({bytes} bytes)");
+    }
+    println!("wrote          {} ({} bytes)", report.path.display(), report.bytes);
+    println!("The profile holds only those files, by name: no paths, no user names.");
+    Ok(())
+}
+
+/// `config-import <file>`: back up the settings files the profile replaces,
+/// then write it, and say what was written.
+fn config_import(file: &Path) -> Result<()> {
+    let home = config_profile::settings_home()?;
+    let report = config_profile::import(file, &home, config_profile::now())?;
+    println!("profile        {}", file.display());
+    println!("settings in    {}", home.display());
+    for backup in &report.backups {
+        println!("backup         {}", backup.display());
+    }
+    if report.files.is_empty() {
+        println!("wrote          (nothing: the profile lists no settings files)");
+    }
+    for (name, bytes) in &report.files {
+        println!("wrote          {name} ({bytes} bytes)");
+    }
+    println!(
+        "Files the profile does not list were left as they were; backups above are this PC's \
+         previous settings."
+    );
+    Ok(())
 }
 
 fn show_config() -> Result<()> {

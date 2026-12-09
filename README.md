@@ -193,7 +193,11 @@ with `scripts\play.ps1` (enforced by unit tests). Navigate with `Q`/`E` (tabs), 
 
 Shared settings persist in `%LOCALAPPDATA%\revictory\overlay.txt`, launcher preferences in
 `%LOCALAPPDATA%\revictory\launcher.txt`, and inherited `VICTORY_*` variables are cleared
-before launch to match `play.ps1`.
+before launch to match `play.ps1`. The Settings page's **Gameplay & Startup** area can
+**EXPORT PROFILE** / **IMPORT PROFILE** those settings (with `bindings.txt` and
+`dev_settings.ini`) as one portable file; `victory config-export` / `config-import` do the
+same from the CLI. An import backs the current files up first and never deletes anything
+the profile does not list.
 
 ---
 
@@ -610,6 +614,7 @@ frame generation (FSR / DLSS) works on the HDR10 swap chain.
 | Bug-report bundle (`victory zip-logs`) | `%LOCALAPPDATA%\revictory\logs\victory-logs-<stamp>.zip`: the three newest play logs and the launcher log, overlay/launcher settings, `victory.toml`, the title's crash log and a system summary, with the Windows user name and user paths replaced by `<user>` (crash dumps are listed, not bundled; `--out <folder>` picks the folder; nothing is uploaded) |
 | Crash records & minidumps (`VICTORY_HANG_DUMP`, `VICTORY_DUMP=0\|full`) | `%LOCALAPPDATA%\revictory\data\<title id>\` |
 | Overlay & launcher settings | `%LOCALAPPDATA%\revictory\overlay.txt` / `launcher.txt` |
+| Settings profile (`victory config-export <file>` / `victory config-import <file>`, or **EXPORT PROFILE** / **IMPORT PROFILE** on the launcher's *Gameplay & Startup* page) | One portable text file holding `dev_settings.ini`, `launcher.txt`, `overlay.txt` and `bindings.txt` when present, by base name only: no absolute paths and no user names. Import checks the format, file names, sizes and the header's file list first, backs every file it replaces up as `<name>.bak-<unix>`, then writes atomically; files the profile does not list are left alone |
 | Shader & pipeline caches | `cache_dir` in `victory.toml` (default `%LOCALAPPDATA%\revictory\cache`) |
 
 **Troubleshooting checklist:**
