@@ -482,7 +482,7 @@ fn to_local(ticks: u64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use super::super::{Container, S_OK, Update, read};
+    use super::super::{Container, S_OK, Update, manifest, names_this, read};
 
     /// A saves folder with a provider root in it, removed at the end.
     struct Saves(PathBuf);
@@ -513,6 +513,26 @@ mod tests {
     fn data(dir: &Path) -> Vec<u8> {
         let c = Container { dir: dir.to_owned(), name: "test".into() };
         read(&c, None).unwrap().remove(0).1
+    }
+
+    /// Version `n` of `dir` written by hand: `manifest` as given (none: no
+    /// manifest file) and `blobs` blob files.
+    fn raw_version(dir: &Path, n: u64, manifest: Option<&[u8]>, blobs: usize) {
+        let path = dir.join(format!("v{n}"));
+        std::fs::create_dir_all(&path).unwrap();
+        if let Some(bytes) = manifest {
+            std::fs::write(path.join(MANIFEST), bytes).unwrap();
+        }
+        for i in 0..blobs {
+            std::fs::write(path.join(i.to_string()), b"blob").unwrap();
+        }
+    }
+
+    /// One length-prefixed manifest string, as `manifest` writes them.
+    fn entry(bytes: &[u8]) -> Vec<u8> {
+        let mut out = (bytes.len() as u32).to_le_bytes().to_vec();
+        out.extend_from_slice(bytes);
+        out
     }
 
     fn choose_now(saves: &Saves, choice: Choice) {
@@ -612,6 +632,108 @@ mod tests {
         assert_eq!(data(&dir), b"own", "unchanged until the next start");
         apply_choices(&saves.0);
         assert_eq!(data(&dir), b"stray");
+    }
+
+    #[test]
+    fn the_first_manifest_entry_is_the_container_identity() {
+        // The order on disk: identity, display name, blob names.
+        let bytes = manifest("test", "other", &["other", "test"]);
+        assert_eq!(parse_manifest(&bytes).unwrap(), ["test", "other", "other", "test"]);
+
+        // Each version names both containers; only its first entry says whose it is.
+        let saves = Saves::new("identity");
+        let dir = container_dir(&saves.root(), "test");
+        commit(&dir, 1, "test", "other", &[("other", Source::Data(b"own"))]).unwrap();
+        commit(&dir, 11, "other", "test", &[("test", Source::Data(b"stray"))]).unwrap();
+        assert!(names_this(&dir, &dir.join("v1")));
+        assert!(!names_this(&dir, &dir.join("v11")));
+        assert_eq!(in_use(&dir).unwrap(), (1, "test".into(), "other".into()), "the newer v11 is another slot's");
+        assert_eq!(data(&dir), b"own");
+
+        let found = scan(&saves.root());
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].slot.as_deref(), Some("test"));
+        let owners: Vec<_> = found[0].versions.iter().map(|v| (v.number, v.owner.clone())).collect();
+        assert_eq!(owners, [(11, Some("other".into())), (1, Some("test".into()))]);
+
+        // Using v11 writes this slot's identity first, whatever v11's other entries say.
+        choose_now(&saves, Choice::Use(11));
+        let names = parse_manifest(&std::fs::read(dir.join("v12").join(MANIFEST)).unwrap()).unwrap();
+        assert_eq!(names, ["test", "other", "test"]);
+        assert_eq!(data(&dir), b"stray");
+    }
+
+    #[test]
+    fn unreadable_manifests_are_listed_but_never_offered() {
+        let saves = Saves::new("malformed");
+        let dir = container_dir(&saves.root(), "test");
+        commit(&dir, 1, "test", "Test", &[("data", Source::Data(b"own"))]).unwrap();
+        let mut invalid_utf8 = entry(b"test");
+        invalid_utf8.extend(entry(&[0xff, 0xfe]));
+        let mut truncated = entry(b"test");
+        truncated.extend(100u32.to_le_bytes());
+        truncated.extend(b"abc");
+        let mut torn_prefix = manifest("test", "Test", &["data"]);
+        torn_prefix.extend([1, 0]);
+        let malformed: [(u64, Option<&[u8]>); 6] = [
+            (2, None),                 // no manifest file
+            (3, Some(&[])),            // empty
+            (4, Some(&truncated)),     // a string longer than the file
+            (5, Some(&invalid_utf8)),  // not UTF-8
+            (6, Some(&entry(b"test"))), // the identity alone, no display name
+            (7, Some(&torn_prefix)),   // a length cut short at the end
+        ];
+        for (n, bytes) in malformed {
+            raw_version(&dir, n, bytes, 1);
+        }
+        // A readable manifest naming a blob that is not there.
+        raw_version(&dir, 8, Some(&manifest("test", "Test", &["data", "more"])), 1);
+
+        // The game still gets the last good version; nothing is deleted.
+        assert_eq!(data(&dir), b"own");
+        assert_eq!(versions(&dir), [8, 7, 6, 5, 4, 3, 2, 1]);
+
+        let mut found = scan(&saves.root());
+        assert_eq!(found.len(), 1);
+        let c = &found[0];
+        assert_eq!((c.slot.as_deref(), c.in_use), (Some("test"), Some(1)));
+        for v in &c.versions {
+            match v.number {
+                1 => assert!(v.complete && v.owner.as_deref() == Some("test")),
+                8 => assert!(!v.complete && v.owner.as_deref() == Some("test"), "v8 is readable, parts missing"),
+                n => assert!(!v.complete && v.owner.is_none(), "v{n} reads as unreadable"),
+            }
+        }
+        assert_eq!(c.choices(), [Choice::Keep(1)], "no unreadable or incomplete version to use");
+
+        // Asked for anyway (a choices file from elsewhere): refused, nothing changes.
+        assert_eq!(choose_in(&saves.0, &mut found, 0, Some(Choice::Use(5)), |_| false), Err("not a choice of this slot".into()));
+        assert_eq!(apply(&saves.0, &dir, Some(1), Choice::Use(5)), Err("its manifest is unreadable".into()));
+        assert_eq!(apply(&saves.0, &dir, Some(1), Choice::Use(8)), Err("some of its blobs are missing".into()));
+        assert_eq!(versions(&dir).len(), 8);
+
+        // Keeping v1 sets every other version aside, readable or not.
+        assert_eq!(choose_in(&saves.0, &mut found, 0, Some(Choice::Keep(1)), |_| false), Ok(Chosen::Now(1)));
+        assert_eq!(versions(&dir), [1]);
+        let aside = saves.0.join(ASIDE).join(dir.strip_prefix(&saves.0).unwrap());
+        assert_eq!(std::fs::read_dir(aside).unwrap().count(), 7);
+        assert_eq!(data(&dir), b"own");
+    }
+
+    #[test]
+    fn a_slot_with_only_unreadable_versions_offers_nothing_to_use() {
+        let saves = Saves::new("only-malformed");
+        let dir = container_dir(&saves.root(), "test");
+        raw_version(&dir, 2, Some(b"\x05\x00"), 1);
+        raw_version(&dir, 3, None, 0);
+        let found = scan(&saves.root());
+        assert_eq!(found.len(), 1);
+        // The slot's name comes from its folder; with no version in use, nothing can be kept or used.
+        assert_eq!((found[0].slot.as_deref(), found[0].in_use), (Some("test"), None));
+        assert_eq!(found[0].choices(), []);
+        // The game gets an error for the slot, not another slot's data.
+        let c = Container { dir: dir.clone(), name: "test".into() };
+        assert!(read(&c, None).is_err());
     }
 
     #[test]

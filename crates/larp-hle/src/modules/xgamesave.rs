@@ -158,7 +158,10 @@ impl Version {
 }
 
 /// The manifest: length-prefixed strings (u32 LE): container name, display
-/// name, then each blob name.
+/// name, then each blob name. The first string is the container's identity,
+/// and the only one read as such (`current`, `names_this`, `conflicts`): the
+/// display name and the blob names may be any text, another container's
+/// name included.
 fn manifest(name: &str, display: &str, blobs: &[&str]) -> Vec<u8> {
     let mut out = Vec::new();
     for s in [name, display].into_iter().chain(blobs.iter().copied()) {

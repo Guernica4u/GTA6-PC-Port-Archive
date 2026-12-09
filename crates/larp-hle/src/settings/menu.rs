@@ -1423,7 +1423,9 @@ pub(super) fn versions_text(c: &Conflict) -> String {
             };
             let size = format!("{} KB", v.bytes.div_ceil(1024));
             let date = v.modified.map(conflicts::local_time).unwrap_or_default();
-            format("menu.saves.version", &[&v.number, &state, &size, &date])
+            let line = format("menu.saves.version", &[&v.number, &state, &size, &date]);
+            // No date (a version folder with no files): no empty field after the size.
+            if date.is_empty() { line.trim_end().trim_end_matches(',').to_owned() } else { line }
         })
         .collect::<Vec<_>>()
         .join("; ")
@@ -1537,5 +1539,59 @@ mod release_tests {
         assert_eq!(release_step(until, t0 + Duration::from_millis(10), false), Some(until));
         // Up for the whole time: over.
         assert_eq!(release_step(until, until, false), None);
+    }
+}
+
+#[cfg(test)]
+mod saves_tests {
+    use super::*;
+    use crate::modules::xgamesave::conflicts::Candidate;
+
+    fn version(number: u64, owner: Option<&str>, complete: bool) -> Candidate {
+        Candidate { number, owner: owner.map(str::to_owned), complete, bytes: 2048, modified: None }
+    }
+
+    /// A slot whose v1 is in use, beside versions that cannot be read (v2,
+    /// v3), one with parts missing (v4) and one of another slot (v5).
+    fn slot(in_use: Option<u64>) -> Conflict {
+        Conflict {
+            slot: Some("SARC0000".into()),
+            folder: "SARC0000~0123456789abcdef".into(),
+            dir: std::path::PathBuf::from("SARC0000~0123456789abcdef"),
+            in_use,
+            versions: vec![
+                version(5, Some("SARC0015"), true),
+                version(4, Some("SARC0000"), false),
+                version(3, None, false),
+                version(2, None, false),
+                version(1, Some("SARC0000"), true),
+            ],
+            choice: None,
+            done: None,
+            in_game: false,
+        }
+    }
+
+    #[test]
+    fn unreadable_versions_are_shown_as_such_and_not_offered() {
+        let c = slot(Some(1));
+        assert_eq!(
+            versions_text(&c),
+            "v5 names SARC0015, 2 KB; v4 parts missing, 2 KB; v3 unreadable, 2 KB; v2 unreadable, 2 KB; v1 in use, 2 KB"
+        );
+        // Decide later, keep v1, or use the other slot's complete v5: never v2, v3 or v4.
+        let options = saves_options(&c);
+        assert_eq!(options, [None, Some(Choice::Keep(1)), Some(Choice::Use(5))]);
+        let texts: Vec<_> = options.into_iter().map(choice_text).collect();
+        assert_eq!(texts, ["decide later", "keep v1", "use v5"]);
+    }
+
+    #[test]
+    fn a_slot_with_nothing_readable_offers_only_to_decide_later() {
+        let mut c = slot(None);
+        c.versions.retain(|v| v.owner.is_none());
+        assert_eq!(versions_text(&c), "v3 unreadable, 2 KB; v2 unreadable, 2 KB");
+        assert_eq!(saves_options(&c), [None]);
+        assert_eq!(effect_text(&c, None), "Nothing changes; the slot is offered again at the next start.");
     }
 }
