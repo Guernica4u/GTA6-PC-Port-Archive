@@ -1,4 +1,4 @@
-﻿<#
+<#
 .SYNOPSIS
     Automated multi-location benchmark runner, coordinate bookmarker, and log summary parser.
 
@@ -81,8 +81,17 @@ function Parse-BenchLog {
     $lines = Get-Content -Path $Path
     $spots = [System.Collections.Generic.List[object]]::new()
     $cur = $null
+    # The route's own honesty line (BENCH_ROUTE_STATUS, once per run): a run that
+    # timed out in setup, lost a step or stopped without its exit step says so
+    # here, so a table is not mistaken for a comparable measurement.
+    $routeStatus = $null
+    $routeFailures = $null
 
     foreach ($line in $lines) {
+        if ($line -match 'BENCH_ROUTE_STATUS') {
+            if ($line -match 'route_status=([A-Za-z_]+)') { $routeStatus = $Matches[1] }
+            if ($line -match 'failures=([0-9]+)') { $routeFailures = [int]$Matches[1] }
+        }
         if ($line -match 'BENCH_SPOT_START.*spot=(\S+)' -or $line -match 'spot=(\S+).*BENCH_SPOT_START') {
             $cur = [PSCustomObject]@{
                 Spot        = $Matches[1].Trim('"')
@@ -152,6 +161,12 @@ function Parse-BenchLog {
 
     Write-Host ""
     Write-Host "Benchmark summary: $Path" -ForegroundColor Cyan
+    if ($routeStatus) {
+        $routeColor = if ($routeStatus -eq 'ok') { 'Green' } else { 'Yellow' }
+        Write-Host "Route status: $routeStatus (failures: $(if ($null -ne $routeFailures) { $routeFailures } else { '?' }))" -ForegroundColor $routeColor
+    } else {
+        Write-Host 'Route status: not logged (an older build)' -ForegroundColor DarkGray
+    }
     $rows = foreach ($s in $spots) {
         [PSCustomObject]@{
             Spot        = $s.Spot
@@ -166,6 +181,8 @@ function Parse-BenchLog {
             PrepMs      = & $avg $s.PrepMs
             ThinStallMs = & $avg $s.ThinStallMs
             Draws       = if ($s.Draws.Count -gt 0) { '{0:N0}' -f (($s.Draws | Measure-Object -Average).Average) } else { '-' }
+            Route       = if ($routeStatus) { $routeStatus } else { '-' }
+            RouteFailed = if ($null -ne $routeFailures) { $routeFailures } else { '-' }
         }
     }
     $rows | Format-Table -AutoSize
@@ -200,11 +217,13 @@ function Parse-BenchLog {
         $gpu = @(Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue |
             Where-Object { $_.Name -notmatch 'Microsoft Basic' } | Select-Object -First 1)
         $report = [PSCustomObject]@{
-            generated = (Get-Date).ToString('o')
-            log       = (Resolve-Path -LiteralPath $Path).Path
-            gpu       = if ($gpu) { $gpu.Name } else { $null }
-            driver    = if ($gpu) { $gpu.DriverVersion } else { $null }
-            spots     = @($reportSpots)
+            generated      = (Get-Date).ToString('o')
+            log            = (Resolve-Path -LiteralPath $Path).Path
+            route_status   = $routeStatus
+            route_failures = $routeFailures
+            gpu            = if ($gpu) { $gpu.Name } else { $null }
+            driver         = if ($gpu) { $gpu.DriverVersion } else { $null }
+            spots          = @($reportSpots)
         }
         $json = [System.IO.Path]::ChangeExtension($Path, '.scorecard.json')
         $zip = [System.IO.Path]::ChangeExtension($Path, '.scorecard.zip')

@@ -237,6 +237,10 @@ pub struct BenchConfig {
     /// first teleport (and on retry) to break out of spawn leaning/sitting scenarios.
     pub free_move_s: f64,
     pub auto_exit: bool,
+    /// `deterministic = true`: pin the world before the first measured step, so
+    /// two runs of the route see the same time of day, weather, wanted level
+    /// and damage state (see [`with_deterministic`]).
+    pub deterministic: bool,
     pub steps: Vec<Step>,
 }
 
@@ -258,6 +262,7 @@ impl Default for BenchConfig {
             exit_vehicle: true,
             free_move_s: 1.0,
             auto_exit: true,
+            deterministic: false,
             steps: Vec::new(),
         }
     }
@@ -338,12 +343,18 @@ pub enum Step {
         settle_s: f64,
         seconds: f64,
     },
+    /// The `deterministic = true` preset's one-shot pin (clock frozen, wanted
+    /// level cleared and capped, player invincible), run once after the world
+    /// is ready; [`with_deterministic`] inserts it.
+    Deterministic,
     Exit,
 }
 
-/// Built-in smoke benchmark (`VICTORY_BENCH=builtin:smoke`).
+/// Built-in smoke benchmark (`VICTORY_BENCH=builtin:smoke`); deterministic by
+/// default (see [`with_deterministic`]).
 pub fn builtin_smoke_config() -> BenchConfig {
     BenchConfig {
+        deterministic: true,
         steps: vec![
             Step::WaitWorld { press_a: true, timeout_s: 180.0, settle_s: 16.0 },
             Step::Env { hour: Some(12), minute: 0, weather: Some(0) },
@@ -357,6 +368,7 @@ pub fn builtin_smoke_config() -> BenchConfig {
 /// Built-in streaming/driving benchmark (`VICTORY_BENCH=builtin:cruise`):
 /// measures idle at spawn, then noclip-glides forward at 30 m/s (~67 mph)
 /// for 15 s and glides back for 15 s to stress world streaming and `VICTORY_THIN`.
+/// Deterministic by default (see [`with_deterministic`]).
 pub fn builtin_cruise_config() -> BenchConfig {
     builtin_cruise_config_heading(None)
 }
@@ -371,6 +383,7 @@ pub fn builtin_cruise_config() -> BenchConfig {
 /// opposite one, the same route every run from the same spawn.
 pub fn builtin_cruise_config_heading(heading: Option<f32>) -> BenchConfig {
     BenchConfig {
+        deterministic: true,
         steps: vec![
             Step::WaitWorld { press_a: true, timeout_s: 180.0, settle_s: 16.0 },
             Step::Env { hour: Some(12), minute: 0, weather: Some(0) },
@@ -592,6 +605,9 @@ pub fn parse_config(text: &str) -> Result<BenchConfig, String> {
     }
     if let Some(v) = global.get_bool("auto_exit") {
         cfg.auto_exit = v;
+    }
+    if let Some(v) = global.get_bool("deterministic") {
+        cfg.deterministic = v;
     }
 
     let mut explicit_steps = Vec::new();
@@ -836,6 +852,66 @@ pub fn parse_config(text: &str) -> Result<BenchConfig, String> {
     Ok(cfg)
 }
 
+/// Adds the steps the `deterministic = true` preset needs to `cfg`: an `env`
+/// step holding the global `hour` / `minute` / `weather` before the first
+/// measured spot (unless the route has one), and one [`Step::Deterministic`]
+/// right after the world-ready step. A route without a `wait_world` step gets
+/// the pin first; the step itself refuses cleanly until the player is in the
+/// world.
+fn with_deterministic(mut cfg: BenchConfig) -> BenchConfig {
+    if !cfg.deterministic {
+        return cfg;
+    }
+    let after_world = cfg
+        .steps
+        .iter()
+        .position(|s| matches!(s, Step::WaitWorld { .. }))
+        .map_or(0, |idx| idx + 1);
+    cfg.steps.insert(after_world, Step::Deterministic);
+    // The clock/weather pin is the existing `env` step; keep it ahead of the
+    // first measurement so every measured spot sees the same time of day.
+    let first_measure = cfg
+        .steps
+        .iter()
+        .position(|s| matches!(s, Step::Measure { .. } | Step::Glide { .. }))
+        .unwrap_or(cfg.steps.len());
+    if !cfg.steps[..first_measure].iter().any(|s| matches!(s, Step::Env { .. })) {
+        cfg.steps.insert(
+            0,
+            Step::Env { hour: cfg.hour, minute: cfg.minute.unwrap_or(0), weather: cfg.weather },
+        );
+    }
+    cfg
+}
+
+// ---------------------------------------------------------------------------
+// Route honesty (`BENCH_ROUTE_STATUS`, the scorecard's `route_status`)
+// ---------------------------------------------------------------------------
+
+/// The route's honest outcome, as `BENCH_ROUTE_STATUS` logs it and the
+/// scorecards keep it:
+///
+/// - `setup_timeout`: the `wait_world` step timed out;
+/// - `failed_after_setup`: an `env`, `teleport`, `glide` or deterministic step
+///   failed after the world was ready;
+/// - `stopped`: the steps ran out without an `exit` step;
+/// - `ok`: the route reached its `exit` step with no failed step.
+///
+/// A timeout wins over a later failure (the route never got to its spots);
+/// a failure wins over a shorter status, since it explains why the numbers
+/// are to be distrusted.
+fn route_status(setup_timed_out: bool, failures: usize, reached_exit: bool) -> &'static str {
+    if setup_timed_out {
+        "setup_timeout"
+    } else if failures > 0 {
+        "failed_after_setup"
+    } else if reached_exit {
+        "ok"
+    } else {
+        "stopped"
+    }
+}
+
 /// Formats a captured player pose as a `[[spot]]` TOML entry.
 pub fn format_bookmark_toml(name: &str, pos: WorldPos) -> String {
     let mut s = String::new();
@@ -958,6 +1034,9 @@ mod title {
             minute: u32,
             weather: Option<u32>,
         },
+        /// The `deterministic = true` preset's one-shot pin; see
+        /// `crate::title_cheats::bench_deterministic`.
+        Deterministic,
     }
 
     struct PendingOp {
@@ -1184,6 +1263,8 @@ mod title {
         let result = match pending.op {
             GameOp::Teleport { name, x, y, z, heading } => run_teleport(base, &name, x, y, z, heading),
             GameOp::Env { hour, minute, weather } => run_env(base, hour, minute, weather),
+            GameOp::Deterministic => crate::title_cheats::bench_deterministic(base)
+                .map(|()| "clock frozen, wanted level cleared and capped, player invincible".to_owned()),
         };
         let _ = pending.done.send(result);
     }
@@ -1367,10 +1448,9 @@ mod title {
 
     fn load_bench_config(spec: &str) -> Result<BenchConfig, String> {
         let trimmed = spec.trim();
-        if trimmed.eq_ignore_ascii_case("builtin:smoke") || trimmed.eq_ignore_ascii_case("smoke") {
-            return Ok(builtin_smoke_config());
-        }
-        if trimmed.eq_ignore_ascii_case("builtin:cruise") || trimmed.eq_ignore_ascii_case("cruise") {
+        let cfg = if trimmed.eq_ignore_ascii_case("builtin:smoke") || trimmed.eq_ignore_ascii_case("smoke") {
+            builtin_smoke_config()
+        } else if trimmed.eq_ignore_ascii_case("builtin:cruise") || trimmed.eq_ignore_ascii_case("cruise") {
             let heading = bench_heading();
             match heading {
                 Some(deg) => tracing::info!(
@@ -1381,12 +1461,14 @@ mod title {
                     "BENCH_HEADING: gliding the way the player faces, which can differ between runs; VICTORY_BENCH_HEADING=<degrees> fixes the route"
                 ),
             }
-            return Ok(builtin_cruise_config_heading(heading));
-        }
-        let path = Path::new(trimmed);
-        let text = std::fs::read_to_string(path)
-            .map_err(|e| format!("reading benchmark config '{}': {e}", path.display()))?;
-        parse_config(&text)
+            builtin_cruise_config_heading(heading)
+        } else {
+            let path = Path::new(trimmed);
+            let text = std::fs::read_to_string(path)
+                .map_err(|e| format!("reading benchmark config '{}': {e}", path.display()))?;
+            parse_config(&text)?
+        };
+        Ok(with_deterministic(cfg))
     }
 
     /// Breaks the player out of spawn vehicles (`Y`) and leaning/sitting
@@ -1449,6 +1531,8 @@ mod title {
         );
         let run_start = Instant::now();
         let mut freed_once = false;
+        let mut setup_timed_out = false;
+        let mut failures = 0usize;
         for (idx, step) in cfg.steps.iter().enumerate() {
             match step {
                 Step::WaitWorld { press_a, timeout_s, settle_s } => {
@@ -1485,6 +1569,7 @@ mod title {
                     }
                     clear_pad_state();
                     if !entered {
+                        setup_timed_out = true;
                         tracing::error!(timeout_s, "BENCH_ERROR: timed out waiting for player in world");
                         break;
                     }
@@ -1527,7 +1612,10 @@ mod title {
                         Duration::from_secs(10),
                     ) {
                         Ok(msg) => tracing::info!(result = %msg, "BENCH_ENV_APPLIED"),
-                        Err(why) => tracing::warn!(why = %why, "BENCH_ENV_FAILED"),
+                        Err(why) => {
+                            failures += 1;
+                            tracing::warn!(why = %why, "BENCH_ENV_FAILED");
+                        }
                     }
                 }
                 Step::Teleport { name, x, y, z, heading, exit_vehicle, nudge_s } => {
@@ -1544,29 +1632,46 @@ mod title {
                             Duration::from_secs(10),
                         )
                     };
-                    match do_tp() {
+                    // The step counts as a failure only if it stays failed: a retry
+                    // that lands the player is a recovered teleport.
+                    let mut teleported = match do_tp() {
                         Ok(msg) => {
                             tracing::info!(spot = %name, result = %msg, "BENCH_TELEPORT_OK");
-                            // Verify the game did not snap the ped back into a spawn/leaning/vehicle task.
-                            std::thread::sleep(Duration::from_millis(350));
-                            if let Some((after, after_veh)) = read_player_pose(base) {
-                                let dist = (after.x - *x).hypot(after.y - *y);
-                                if dist > 25.0 {
-                                    tracing::warn!(
-                                        spot = %name,
-                                        dist = format_args!("{dist:.1}"),
-                                        in_vehicle = after_veh,
-                                        "BENCH_TELEPORT_RETRY: player snapped back; freeing player and retrying teleport"
-                                    );
-                                    free_player_for_teleport(base, *exit_vehicle, (*nudge_s).max(1.0));
-                                    match do_tp() {
-                                        Ok(msg2) => tracing::info!(spot = %name, result = %msg2, "BENCH_TELEPORT_RETRY_OK"),
-                                        Err(why2) => tracing::warn!(spot = %name, why = %why2, "BENCH_TELEPORT_RETRY_FAILED"),
+                            true
+                        }
+                        Err(why) => {
+                            tracing::warn!(spot = %name, why = %why, "BENCH_TELEPORT_FAILED");
+                            false
+                        }
+                    };
+                    if teleported {
+                        // Verify the game did not snap the ped back into a spawn/leaning/vehicle task.
+                        std::thread::sleep(Duration::from_millis(350));
+                        if let Some((after, after_veh)) = read_player_pose(base) {
+                            let dist = (after.x - *x).hypot(after.y - *y);
+                            if dist > 25.0 {
+                                tracing::warn!(
+                                    spot = %name,
+                                    dist = format_args!("{dist:.1}"),
+                                    in_vehicle = after_veh,
+                                    "BENCH_TELEPORT_RETRY: player snapped back; freeing player and retrying teleport"
+                                );
+                                free_player_for_teleport(base, *exit_vehicle, (*nudge_s).max(1.0));
+                                teleported = match do_tp() {
+                                    Ok(msg2) => {
+                                        tracing::info!(spot = %name, result = %msg2, "BENCH_TELEPORT_RETRY_OK");
+                                        true
                                     }
-                                }
+                                    Err(why2) => {
+                                        tracing::warn!(spot = %name, why = %why2, "BENCH_TELEPORT_RETRY_FAILED");
+                                        false
+                                    }
+                                };
                             }
                         }
-                        Err(why) => tracing::warn!(spot = %name, why = %why, "BENCH_TELEPORT_FAILED"),
+                    }
+                    if !teleported {
+                        failures += 1;
                     }
                 }
                 Step::Glide {
@@ -1590,6 +1695,7 @@ mod title {
                         freed_once = true;
                     }
                     let Some((cur_pose, _)) = read_player_pose(base) else {
+                        failures += 1;
                         tracing::warn!(spot = %name, "BENCH_GLIDE_FAILED: player pose unreadable");
                         continue;
                     };
@@ -1627,7 +1733,7 @@ mod title {
                         "BENCH_STEP: noclip glide"
                     );
                     // Snap to start first so lift/heading take effect before starting the clock.
-                    let _ = run_on_game_thread(
+                    match run_on_game_thread(
                         GameOp::Teleport {
                             name: name.clone(),
                             x: glide_start.0,
@@ -1636,7 +1742,13 @@ mod title {
                             heading: glide_heading,
                         },
                         Duration::from_secs(10),
-                    );
+                    ) {
+                        Ok(_) => {}
+                        Err(why) => {
+                            failures += 1;
+                            tracing::warn!(spot = %name, why = %why, "BENCH_GLIDE_FAILED: start snap");
+                        }
+                    }
                     if *settle_s > 0.0 {
                         std::thread::sleep(Duration::from_secs_f64(*settle_s));
                     }
@@ -1688,7 +1800,7 @@ mod title {
                     *ACTIVE_GLIDE.lock().unwrap_or_else(|e| e.into_inner()) = None;
                     let glide_samples = if *measure { victory_gpu::bench_sample_end() } else { Vec::new() };
                     // Land cleanly at exact endpoint.
-                    let _ = run_on_game_thread(
+                    match run_on_game_thread(
                         GameOp::Teleport {
                             name: name.clone(),
                             x: glide_end.0,
@@ -1697,7 +1809,13 @@ mod title {
                             heading: glide_heading,
                         },
                         Duration::from_secs(5),
-                    );
+                    ) {
+                        Ok(_) => {}
+                        Err(why) => {
+                            failures += 1;
+                            tracing::warn!(spot = %name, why = %why, "BENCH_GLIDE_FAILED: landing snap");
+                        }
+                    }
                     if *measure {
                         let elapsed = started_at.elapsed().as_secs_f64();
                         let frames_end = crate::frames_begun();
@@ -1758,9 +1876,29 @@ mod title {
                         "BENCH_SPOT_END"
                     );
                 }
+                Step::Deterministic => {
+                    tracing::info!(step = idx + 1, "BENCH_STEP: deterministic world preset (deterministic = true)");
+                    match run_on_game_thread(GameOp::Deterministic, Duration::from_secs(10)) {
+                        Ok(msg) => tracing::info!(result = %msg, "BENCH_DETERMINISTIC_APPLIED"),
+                        Err(why) => {
+                            failures += 1;
+                            tracing::warn!(why = %why, "BENCH_DETERMINISTIC_FAILED");
+                        }
+                    }
+                }
                 Step::Exit => {
+                    let total_s = run_start.elapsed().as_secs_f64();
+                    let status = route_status(setup_timed_out, failures, true);
                     tracing::info!(
-                        total_s = format_args!("{:.1}", run_start.elapsed().as_secs_f64()),
+                        route_status = status,
+                        failures,
+                        total_s = format_args!("{total_s:.1}"),
+                        "BENCH_ROUTE_STATUS"
+                    );
+                    tracing::info!(
+                        route_status = status,
+                        failures,
+                        total_s = format_args!("{total_s:.1}"),
                         "BENCH_COMPLETE: flushing caches and exiting cleanly"
                     );
                     clear_pad_state();
@@ -1773,8 +1911,18 @@ mod title {
             }
         }
         clear_pad_state();
+        let total_s = run_start.elapsed().as_secs_f64();
+        let status = route_status(setup_timed_out, failures, false);
         tracing::info!(
-            total_s = format_args!("{:.1}", run_start.elapsed().as_secs_f64()),
+            route_status = status,
+            failures,
+            total_s = format_args!("{total_s:.1}"),
+            "BENCH_ROUTE_STATUS"
+        );
+        tracing::info!(
+            route_status = status,
+            failures,
+            total_s = format_args!("{total_s:.1}"),
             "BENCH_COMPLETE: all steps finished"
         );
     }
@@ -2117,6 +2265,71 @@ mod tests {
         assert_eq!(pad_state(), Some(p));
         clear_pad_state();
         assert_eq!(pad_state(), None);
+    }
+
+    #[test]
+    fn route_status_names_the_honest_outcome() {
+        assert_eq!(route_status(false, 0, true), "ok");
+        // Ending without the exit step is not the same as finishing the route.
+        assert_eq!(route_status(false, 0, false), "stopped");
+        assert_eq!(route_status(true, 0, false), "setup_timeout");
+        assert_eq!(route_status(false, 2, true), "failed_after_setup");
+        // A timed-out setup explains more than the steps that never ran.
+        assert_eq!(route_status(true, 3, false), "setup_timeout");
+    }
+
+    #[test]
+    fn parses_deterministic_preset() {
+        let cfg = parse_config(
+            r#"
+            deterministic = true
+            hour = 9
+            minute = 30
+            weather = 2
+
+            [[step]]
+            type = "measure"
+            name = "spawn"
+            seconds = 10.0
+        "#,
+        )
+        .expect("parse deterministic config");
+        assert!(cfg.deterministic);
+        assert_eq!(cfg.hour, Some(9));
+        assert_eq!(cfg.minute, Some(30));
+        assert_eq!(cfg.weather, Some(2));
+        // Absent or false: no preset.
+        assert!(!parse_config("auto_exit = false").expect("parse").deterministic);
+        assert!(!parse_config("deterministic = false").expect("parse").deterministic);
+    }
+
+    #[test]
+    fn deterministic_preset_pins_the_world_before_the_first_measure() {
+        let cfg = with_deterministic(
+            parse_config(
+                r#"
+                deterministic = true
+                hour = 9
+                weather = 2
+
+                [[step]]
+                type = "measure"
+                name = "spawn"
+                seconds = 10.0
+            "#,
+            )
+            .expect("parse"),
+        );
+        assert!(matches!(cfg.steps[0], Step::Env { hour: Some(9), minute: 0, weather: Some(2) }));
+        assert_eq!(cfg.steps[1], Step::Deterministic);
+        assert!(matches!(cfg.steps[2], Step::Measure { .. }));
+        // The pin goes right after the world is ready, not before the wait.
+        let builtin = with_deterministic(builtin_smoke_config());
+        let wait = builtin.steps.iter().position(|s| matches!(s, Step::WaitWorld { .. })).expect("wait_world");
+        assert_eq!(builtin.steps[wait + 1], Step::Deterministic);
+        // A route that already locks time/weather gets no second env step.
+        let cruise = with_deterministic(builtin_cruise_config_heading(Some(90.0)));
+        assert_eq!(cruise.steps.iter().filter(|s| matches!(s, Step::Env { .. })).count(), 1);
     }
 
     #[cfg(all(windows, target_arch = "x86_64"))]

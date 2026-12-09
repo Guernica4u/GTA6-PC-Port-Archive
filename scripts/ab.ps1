@@ -92,9 +92,14 @@ function Get-RunHealth([string]$Text) {
         $pipeMaking += [int]$m.Groups[1].Value
     }
     $fresh = [regex]::Matches($Text, '(\d+) compiled fresh')
+    # The bench's own honesty line: a route that timed out in setup, failed a
+    # step or stopped without its exit step is not a measurement of A or B.
+    $route = [regex]::Matches($Text, 'BENCH_ROUTE_STATUS[^\r\n]*route_status=([A-Za-z_]+)')
     [PSCustomObject]@{
         # -1: the log does not say (an older build; the other signs decide).
         Fresh         = if ($fresh.Count -gt 0) { [int]$fresh[$fresh.Count - 1].Groups[1].Value } else { -1 }
+        # 'unknown': the log does not say (an older build; not held against it).
+        RouteStatus   = if ($route.Count -gt 0) { $route[$route.Count - 1].Groups[1].Value } else { 'unknown' }
         PipeMaking    = $pipeMaking
         CompileWaits  = ([regex]::Matches($scoped, 'pipeline compile wait stalled frame')).Count
         SlowPipelines = ([regex]::Matches($scoped, 'host pipeline took long to make')).Count
@@ -107,6 +112,9 @@ function Test-RunMeasurable($Health, [int]$FreshLimit) {
     $freshOk = ($Health.Fresh -lt 0) -or ($Health.Fresh -le $FreshLimit)
     $why = @()
     if (-not $freshOk) { $why += "$($Health.Fresh) host pipelines compiled fresh (limit $FreshLimit)" }
+    if ($Health.RouteStatus -and $Health.RouteStatus -ne 'ok' -and $Health.RouteStatus -ne 'unknown') {
+        $why += "route_status=$($Health.RouteStatus): the route did not finish cleanly"
+    }
     if ($Health.PipeMaking -gt 0) { $why += "pipe_making=$($Health.PipeMaking) in the log" }
     if ($Health.CompileWaits -gt 0) { $why += "$($Health.CompileWaits) pipeline compile wait(s)" }
     if ($Health.SlowPipelines -gt 0) { $why += "$($Health.SlowPipelines) slow host pipelines made" }
@@ -220,6 +228,17 @@ host pipelines since the start: 3 compiled fresh
     }
     Add-SelfCheck $checks 'a log without fresh counts still decides on the other signs' {
         (Test-RunMeasurable (Get-RunHealth 'nothing about pipelines') 5).Ok
+    }
+    Add-SelfCheck $checks 'a run whose route stopped without its exit step is left out' {
+        -not (Test-RunMeasurable (Get-RunHealth 'BENCH_ROUTE_STATUS route_status=stopped failures=0 total_s=12.0') 5).Ok
+    }
+    Add-SelfCheck $checks 'a run with failed route steps is left out and says why' {
+        $m = Test-RunMeasurable (Get-RunHealth 'BENCH_ROUTE_STATUS route_status=failed_after_setup failures=2 total_s=40.0') 5
+        (-not $m.Ok) -and ($m.Reason -match 'failed_after_setup')
+    }
+    Add-SelfCheck $checks 'an ok route (or a log without the line) stays measurable' {
+        (Test-RunMeasurable (Get-RunHealth 'BENCH_ROUTE_STATUS route_status=ok failures=0') 5).Ok -and
+        (Test-RunMeasurable (Get-RunHealth 'a log without the line') 5).Ok
     }
     Add-SelfCheck $checks 'a run that only waited on the screen for a pipeline is left out' {
         $m = Test-RunMeasurable (Get-RunHealth 'a pass over the screen was waited for') 5

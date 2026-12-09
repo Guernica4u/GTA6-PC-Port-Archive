@@ -3942,6 +3942,50 @@ fn freeze_time(base: usize, on: bool) -> Result<String, String> {
     Ok(if on { "Time frozen.".to_owned() } else { "Time resumed.".to_owned() })
 }
 
+/// The automated benchmark's deterministic world preset, applied once after the
+/// world is ready (`deterministic = true` in a `VICTORY_BENCH` route, and the
+/// builtin routes; calls `title_cheats`' verified helpers on the game's own
+/// update thread).
+///
+/// The route's `env` step sets the clock and locks the weather; this adds what
+/// is not a one-shot action: the clock is frozen (so a long route does not
+/// drift into another time of day), the wanted level is cleared and the
+/// maximum pinned to 0 (no police response mid-route), and the player ped is
+/// made invincible (a crash or a stray hit does not change the frame cost
+/// between spots). It refuses cleanly, and says why, when the build's code was
+/// not verified as the expected one; the bench's route status then reports
+/// `failed_after_setup` instead of hiding it.
+pub(crate) fn bench_deterministic(base: usize) -> Result<(), String> {
+    let Some(allowed) = ALLOWED.get() else {
+        return Err("the title cheats are not verified yet (the game's code check has not finished)".to_owned());
+    };
+    if base == 0 {
+        return Err("the title image is not known yet".to_owned());
+    }
+    let ped = peek(base + PLAYER_PED, 8).unwrap_or(0) as usize;
+    if ped == 0 {
+        return Err("no player ped in the world yet".to_owned());
+    }
+    is_allowed(allowed, Cheat::FreezeTime(true))?;
+    is_allowed(allowed, Cheat::NeverWanted(true))?;
+    is_allowed(allowed, Cheat::GodMode(true))?;
+    freeze_time(base, true)?;
+    type SetWanted = unsafe extern "system" fn(usize, i32, u8, u8, u8);
+    type SetMaxWanted = unsafe extern "system" fn(i32);
+    // SAFETY: `SET_WANTED` and `WANTED_SET_MAX_LEVEL` were byte-verified (the
+    // checks `Cheat::NeverWanted` needs), and this runs on the game's update
+    // thread through the bench's queued op.
+    unsafe {
+        game::<SetMaxWanted>(base, WANTED_SET_MAX_LEVEL)(0);
+        game::<SetWanted>(base, SET_WANTED)(ped, 0, 1, 1, 1);
+    }
+    set_entity_full_godmode(base, ped, true);
+    tracing::info!(
+        "title cheats: deterministic benchmark preset applied (clock frozen, wanted level capped at 0, player invincible)"
+    );
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Time Scale, World Gravity, Infinite Ammo, Infinite Stamina & Waypoint TP
 // ---------------------------------------------------------------------------
