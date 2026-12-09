@@ -1720,6 +1720,11 @@ mod title {
                     }
                 }
                 Step::Measure { name, settle_s, seconds } => {
+                    // Keep a tiny stick input alive for the whole measurement:
+                    // the title's idle camera otherwise starts after the settle
+                    // and flies the view away mid-spot, invalidating the frame
+                    // cost. 0.01 is below the walk deadzone but is still input.
+                    set_pad_state(BenchPad { left_x: 0.01, ..BenchPad::default() });
                     if *settle_s > 0.0 {
                         tracing::info!(spot = %name, settle_s, "BENCH_SPOT_SETTLE: waiting for streaming/pipelines to settle");
                         std::thread::sleep(Duration::from_secs_f64(*settle_s));
@@ -1739,6 +1744,7 @@ mod title {
                     let measure_start = Instant::now();
                     std::thread::sleep(Duration::from_secs_f64((*seconds).max(0.1)));
                     let samples = victory_gpu::bench_sample_end();
+                    clear_pad_state();
                     let elapsed = measure_start.elapsed().as_secs_f64();
                     let frames_end = crate::frames_begun();
                     let delta_frames = frames_end.saturating_sub(frames_start);
