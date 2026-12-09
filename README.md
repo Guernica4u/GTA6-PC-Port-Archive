@@ -251,6 +251,7 @@ Useful `-More` overrides:
 | `VICTORY_COMING_WAITS = '0'` | Disable deferring texture uploads whose pages are actively written by DirectStorage |
 | `VICTORY_QUEUE_MARKS = '0'` / `VICTORY_QUEUE_BATCH = '0'` | Take the texture queue's lock every time, as before (on: its marks say which slots it holds without the lock), or tell it what the upload pass found slot by slot rather than in a batch (`VICTORY_QUEUE_BATCH_MAX`, 64, sets a batch) |
 | `VICTORY_AMBIENT = '0'` / `VICTORY_REFLECT_STANDIN = '0'` | Disable the no-RT indirect light or reflection stand-ins |
+| `VICTORY_AMBIENT_QUALITY = 'medium'` | Opt-in cheaper no-RT ambient/reflection stand-ins: `high` (default: exactly today's stand-ins), `medium` (7 AO depth taps instead of 12, every 2nd of the 64x36 cells the 160x90 gather loops over) or `low` (5 AO taps, every 4th gather cell, and the full-resolution diffuse/reflection stand-ins run on a half-size grid, each sample replicated over its 2x2 block with a depth guard). Read once at start: restart to change. `medium`/`low` are non-lossless and off by default — expect noisier AO, softer/blockier lighting and reflections, and 2x2 ghosting at silhouettes |
 | `VICTORY_AIM_VIGNETTE = '0'` / `VICTORY_DARK_EDGES = '0'` | Leave out the title's darker vignette when aiming or moving fast, and the dark screen-edge gradient (restart the game after changing either) |
 | `VICTORY_TINT_LOOP_FIX = '0'` | Disable the tint-lookup fix for the house-repairs freeze (on by default for the retail title build) |
 | `VICTORY_KEEP_GAME_TAA = '1'` | Keep the title's own TAA when DLSS/FSR is active. Off by default: while an upscaler answers, the title's TAA is forced to 0 (no TAA, no jitter; the upscaler filters temporally), unless a `taa` level is set in the Graphics tab or by `VICTORY_TITLE_QUALITY` |
@@ -599,6 +600,24 @@ frame generation (FSR / DLSS) works on the HDR10 swap chain.
   shading, fixed `ProbeRayMiss` lookup, and night light pop-in fixes so outdoor lighting
   stays untouched while dark interiors and glass reflections remain cleanly lit without
   ray tracing.
+  The stand-ins are always-on compute and cost a few ms a frame, so a **quality tier**
+  can be opted into with `VICTORY_AMBIENT_QUALITY=high|medium|low`
+  (also in the launcher's Launch Overrides picker). `high` is the default and leaves the
+  stand-ins exactly as they were. `medium` compiles the two-ring horizon AO with 3 + 4
+  depth taps instead of 5 + 7 and evaluates every second of the 64x36 cells the 160x90
+  directional gather loops over (the depth-fallback `raise` spiral drops from 12 taps to
+  8). `low` uses 2 + 3 AO taps, every fourth gather cell, and dispatches the
+  full-resolution diffuse and reflection stand-ins (`raise_ext`, `mirror_ext`) on a
+  half-size grid, where each sample is replicated over its 2x2 block unless a pixel's
+  linear depth is more than 3% away from the sample's (5 cm floor), which leaves the
+  title's own value at silhouettes. All of it is per-run codegen (the tier is compiled
+  into the shaders), so a change needs a restart; `medium`/`low` are off by default and
+  are not lossless: expect noisier AO, softer ambient detail, blockier lighting and
+  reflections, and 2x2 ghosting along silhouettes, especially on glass/water where the
+  alpha depth buffer can be coarser than the output. Temporal reuse of the previous
+  frame's stand-in was deliberately left out for now: the live pass keeps no previous
+  stand-in output or previous-frame depth to validate it against, and inventing one
+  without that data would be a fake win.
 
 ---
 

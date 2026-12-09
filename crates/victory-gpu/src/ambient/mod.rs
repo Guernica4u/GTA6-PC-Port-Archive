@@ -248,6 +248,158 @@ pub(crate) const PARTICLE_STATE: (u8, u32) = (1, 80);
 /// Fallback `[near, tan_y]` when camera constants cannot be read.
 pub(crate) const FALLBACK_CAMERA: [f32; 2] = [0.1, 0.45];
 
+/// How much work the no-RT ambient/reflection stand-ins do
+/// (`VICTORY_AMBIENT_QUALITY`). [`Quality::High`] is exactly what every run
+/// had before the option existed and is the default: a run that does not set
+/// the variable is unchanged. The cheaper tiers are opt-in and non-lossless.
+///
+/// Temporal reuse of the previous frame's stand-in result is deliberately not a
+/// tier: this pass keeps no previous stand-in output and no previous-frame depth
+/// (the `extra` depth/stencil cache is rewritten every frame), so a reuse rule
+/// would have no validity data to check and would be a fake win. It is deferred
+/// until a history buffer and frame-age/validity bookkeeping exist.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Quality {
+    /// Today's stand-ins: every sample, full resolution.
+    High,
+    /// Fewer per-pixel taps and half of the gather cells, full resolution.
+    Medium,
+    /// Fewest taps, a quarter of the gather cells, and half-resolution
+    /// resolve/reflection stand-ins with a 2x2 replication upsample.
+    Low,
+}
+
+impl Quality {
+    /// The number the tier is compiled as (`#define AMBIENT_QUALITY`).
+    pub(crate) const fn code(self) -> u32 {
+        match self {
+            Self::High => 0,
+            Self::Medium => 1,
+            Self::Low => 2,
+        }
+    }
+
+    /// The tier's name, for logs and the README.
+    pub(crate) const fn name(self) -> &'static str {
+        match self {
+            Self::High => "high",
+            Self::Medium => "medium",
+            Self::Low => "low",
+        }
+    }
+
+    /// Depth taps of the two-ring horizon AO, `(contact, room)`: today's five
+    /// tight taps plus seven room taps (twelve) at [`Quality::High`]. A cheaper
+    /// tier takes a prefix of the same golden-angle spirals, so the estimator
+    /// keeps its shape and only gets noisier; the shader renormalizes by the
+    /// tap count it was compiled with.
+    pub(crate) const fn ao_taps(self) -> (u32, u32) {
+        match self {
+            Self::High => (5, 7),
+            Self::Medium => (3, 4),
+            Self::Low => (2, 3),
+        }
+    }
+
+    /// Depth taps of the depth-derivative `raise` fallback's AO spiral
+    /// (twelve today, `hlsl_core.rs`).
+    pub(crate) const fn spiral_taps(self) -> u32 {
+        match self {
+            Self::High => 12,
+            Self::Medium => 8,
+            Self::Low => 6,
+        }
+    }
+
+    /// One of every `gather_stride` 64x36 cells is evaluated by the 160x90
+    /// directional gather (all 2304 of them at [`Quality::High`]). The weighted
+    /// sums are ratios normalized by the weight sum, so uniform subsampling
+    /// only widens the estimate; the shader's cell preload is unchanged.
+    pub(crate) const fn gather_stride(self) -> u32 {
+        match self {
+            Self::High => 1,
+            Self::Medium => 2,
+            Self::Low => 4,
+        }
+    }
+
+    /// Whether the full-resolution resolve/reflection stand-ins run on a
+    /// half-size grid and replicate each sample over its 2x2 block ([`Quality::Low`]).
+    pub(crate) const fn half_res(self) -> bool {
+        matches!(self, Self::Low)
+    }
+}
+
+/// The tier `VICTORY_AMBIENT_QUALITY` asks for. Unset, empty, `high`, `on` and
+/// anything unrecognized is [`Quality::High`] (today's output unchanged);
+/// `medium`/`1` and `low`/`2` are the opt-in cheaper tiers.
+pub(crate) fn parse_quality(value: Option<&str>) -> Quality {
+    match value.map(str::trim) {
+        Some(v) if v.eq_ignore_ascii_case("medium") || v == "1" => Quality::Medium,
+        Some(v) if v.eq_ignore_ascii_case("low") || v == "2" => Quality::Low,
+        _ => Quality::High,
+    }
+}
+
+/// The tier this run compiles and dispatches the stand-ins with, read once.
+pub(crate) fn quality() -> Quality {
+    static QUALITY: OnceLock<Quality> = OnceLock::new();
+    *QUALITY.get_or_init(|| {
+        let quality = parse_quality(std::env::var("VICTORY_AMBIENT_QUALITY").ok().as_deref());
+        if quality != Quality::High {
+            let (contact, room) = quality.ao_taps();
+            tracing::info!(
+                quality = quality.name(),
+                ao_taps = contact + room,
+                spiral_taps = quality.spiral_taps(),
+                gather_stride = quality.gather_stride(),
+                half_res = quality.half_res(),
+                "the stand-in's quality tier (VICTORY_AMBIENT_QUALITY; restart to change): fewer samples, half resolution at low, so expect noisier AO, blockier lighting and ghosting at silhouettes"
+            );
+        }
+        quality
+    })
+}
+
+/// The preprocessor prefix every stand-in shader of this run is compiled with.
+/// These programs have no on-disk cache (`host::compile` compiles the embedded
+/// source with the system's compiler each run), so this prefix *is* the variant
+/// key: the tier's sample counts, half-resolution grid and the probe-colour
+/// filter are part of the source text, and two tiers can never share a
+/// compiled program. [`the_shader_variant_key_includes_the_quality`] pins that.
+fn defines(quality: Quality, filter: u32) -> String {
+    let (contact, room) = quality.ao_taps();
+    format!(
+        "#define AMBIENT_QUALITY {}\n#define AMBIENT_AO_CONTACT {contact}\n#define AMBIENT_AO_ROOM {room}\n#define AMBIENT_SPIRAL_TAPS {}\n#define AMBIENT_GATHER_STRIDE {}\n#define AMBIENT_FILTER {filter}\n",
+        quality.code(),
+        quality.spiral_taps(),
+        quality.gather_stride()
+    )
+}
+
+/// The grid the full-resolution diffuse/reflection stand-ins are dispatched on
+/// for `quality`: the size itself at full resolution, or its half rounded up at
+/// [`Quality::Low`]. The kernels step two pixels per thread and ignore samples
+/// past the edge, so odd sizes keep their last row/column and only an even size
+/// tiles exactly into 2x2 blocks.
+pub(crate) fn standin_dims(quality: Quality, size: [u32; 2]) -> [u32; 2] {
+    if quality.half_res() {
+        [size[0].div_ceil(2), size[1].div_ceil(2)]
+    } else {
+        size
+    }
+}
+
+/// The CPU twin of the half-resolution upsample's depth guard in
+/// `hlsl_ext.rs` (`AMBIENT_QUALITY >= 2` block store): a 2x2 block's sample is
+/// written to a pixel only while that pixel's linear depth is within 3% of the
+/// sample's (5 cm floor), so silhouettes keep the title's value instead of
+/// being smeared. Kept here so the GPU-side constant is testable.
+#[cfg(test)]
+pub(crate) fn same_surface(z: f32, other: f32) -> bool {
+    (other - z).abs() <= (0.03 * z).max(0.05)
+}
+
 #[cfg(test)]
 #[derive(Clone, Copy, Debug)]
 struct CameraFrame {
@@ -719,15 +871,23 @@ fn pipelines_from<const N: usize>(
     source: &str,
     parts: [(&str, windows::core::PCSTR); N],
 ) -> windows::core::Result<(ID3D12RootSignature, [ID3D12PipelineState; N])> {
+    pipelines_as(device, source, parts, quality())
+}
+
+/// [`pipelines_from`] for an explicit tier: the test that the opt-in tiers'
+/// bytecode still forms valid D3D12 compute pipelines uses it.
+fn pipelines_as<const N: usize>(
+    device: &ID3D12Device,
+    source: &str,
+    parts: [(&str, windows::core::PCSTR); N],
+    quality: Quality,
+) -> windows::core::Result<(ID3D12RootSignature, [ID3D12PipelineState; N])> {
     let filter = ambient_filter();
+    let defines = defines(quality, filter);
     let mut root: Option<ID3D12RootSignature> = None;
     let mut made = Vec::with_capacity(N);
     for (part, entry) in parts {
-        let code = crate::host::compile(
-            &format!("#define {part}\n#define AMBIENT_FILTER {filter}\n{source}"),
-            entry,
-            s!("cs_5_1"),
-        )?;
+        let code = crate::host::compile(&format!("#define {part}\n{defines}{source}"), entry, s!("cs_5_1"))?;
         // SAFETY: the root signature is inside the shader; plain creations.
         unsafe {
             if root.is_none() {
@@ -1378,6 +1538,13 @@ pub fn after(list: &HostList, role: Role, views: &Views) -> bool {
             }
         };
         let [w, h] = [views.size[0].div_ceil(8), views.size[1].div_ceil(8)];
+        // `VICTORY_AMBIENT_QUALITY=low` runs the two full-resolution stand-ins on
+        // the half grid; the kernels know the tier from `AMBIENT_QUALITY` and
+        // replicate each sample over its 2x2 block.
+        let [rw, rh] = {
+            let dims = standin_dims(quality(), views.size);
+            [dims[0].div_ceil(8), dims[1].div_ceil(8)]
+        };
         let [px, py, pz] = POINTS_GROUPS;
         match role {
             Role::ProbeRayMiss
@@ -1591,7 +1758,7 @@ pub fn after(list: &HostList, role: Role, views: &Views) -> bool {
                             views.image,
                             views.aux_uav.unwrap_or(views.image),
                         );
-                        dispatch(&pass.raise_ext, w, h, 1);
+                        dispatch(&pass.raise_ext, rw, rh, 1);
                     } else {
                         bind_main();
                         dispatch(&pass.raise, w, h, 1);
@@ -1627,7 +1794,7 @@ pub fn after(list: &HostList, role: Role, views: &Views) -> bool {
                             sync_uavs(l, img_res, None, &[&pass.skies]);
                         }
                         bind_ext(&ewords, views.depth, views.depth, views.depth, views.image, views.image);
-                        dispatch(&pass.mirror_ext, w, h, 1);
+                        dispatch(&pass.mirror_ext, rw, rh, 1);
                         sync_uavs(l, img_res, None, &[]);
                     } else if probe_ran {
                         uav_barriers(l, &[&pass.skies, &pass.stats]);
@@ -1645,7 +1812,7 @@ pub fn after(list: &HostList, role: Role, views: &Views) -> bool {
                     ewords[15] = extra_u;
                     sync_uavs(l, img_res, None, &[]);
                     bind_ext(&ewords, views.depth, views.depth, views.depth, views.image, views.image);
-                    dispatch(&pass.mirror_ext, w, h, 1);
+                    dispatch(&pass.mirror_ext, rw, rh, 1);
                     sync_uavs(l, img_res, None, &[]);
                 }
             }
@@ -1764,6 +1931,7 @@ mod tests {
 
     #[test]
     fn the_passes_compile() {
+        let prefix = defines(Quality::High, ambient_filter());
         for (part, entry) in [
             ("KEEP", s!("keep")),
             ("KEEP", s!("mean")),
@@ -1780,7 +1948,7 @@ mod tests {
             ("SKY", s!("sample_probe")),
             ("MIRROR", s!("mirror")),
         ] {
-            crate::host::compile(&format!("#define {part}\n{SOURCE}"), entry, s!("cs_5_1"))
+            crate::host::compile(&format!("#define {part}\n{prefix}{SOURCE}"), entry, s!("cs_5_1"))
                 .unwrap_or_else(|e| panic!("{part}: {e}"));
         }
         for (part, entry) in [
@@ -1802,7 +1970,7 @@ mod tests {
             ("LASER", s!("march_laser")),
             ("PARTICLE", s!("collide_particles")),
         ] {
-            crate::host::compile(&format!("#define {part}\n{SOURCE_EXT}"), entry, s!("cs_5_1"))
+            crate::host::compile(&format!("#define {part}\n{prefix}{SOURCE_EXT}"), entry, s!("cs_5_1"))
                 .unwrap_or_else(|e| panic!("EXT/{part}: {e}"));
         }
         assert!(SOURCE.contains(&format!("#define TITLE_AT {TITLE_AT}\n")));
@@ -1935,5 +2103,167 @@ mod tests {
             )
             .unwrap_or_else(|e| panic!("RAISE_EXT mode {mode}: {e}"));
         }
+    }
+
+    #[test]
+    fn quality_settings_parse_and_default_to_high() {
+        // Unset, empty and unknown are today's stand-ins, so an existing run
+        // (or a typo in the switch) never gets the opt-in cheaper tiers.
+        for unset in [None, Some(""), Some("high"), Some("HIGH"), Some("on"), Some("0"), Some("fast"), Some("3")] {
+            assert_eq!(parse_quality(unset), Quality::High, "{unset:?}");
+        }
+        assert_eq!(parse_quality(Some("medium")), Quality::Medium);
+        assert_eq!(parse_quality(Some("MEDIUM")), Quality::Medium);
+        assert_eq!(parse_quality(Some(" 1 ")), Quality::Medium);
+        assert_eq!(parse_quality(Some("low")), Quality::Low);
+        assert_eq!(parse_quality(Some("Low")), Quality::Low);
+        assert_eq!(parse_quality(Some("2")), Quality::Low);
+        // The tiers are ordered: every cheaper one does at most the work of the
+        // one above it, and only `low` leaves full resolution.
+        assert_eq!((Quality::High.code(), Quality::Medium.code(), Quality::Low.code()), (0, 1, 2));
+        assert_eq!(Quality::High.name(), "high");
+        assert!(!Quality::High.half_res() && !Quality::Medium.half_res() && Quality::Low.half_res());
+    }
+
+    #[test]
+    fn quality_tiers_reduce_samples() {
+        // `high` is exactly the constants the shaders had before the option:
+        // 5 + 7 AO taps, 12 spiral taps, every one of the 2304 gather cells.
+        assert_eq!(Quality::High.ao_taps(), (5, 7));
+        assert_eq!(Quality::High.spiral_taps(), 12);
+        assert_eq!(Quality::High.gather_stride(), 1);
+        for (above, below) in [(Quality::High, Quality::Medium), (Quality::Medium, Quality::Low)] {
+            let (ac, ar) = above.ao_taps();
+            let (bc, br) = below.ao_taps();
+            assert!(bc < ac && br < ar, "{} -> {}: AO taps not fewer", above.name(), below.name());
+            assert!(below.spiral_taps() < above.spiral_taps());
+            assert!(below.gather_stride() > above.gather_stride());
+            // A stride must divide the shader's 32-cell LDS batch, or cells of a
+            // batch would be skipped unevenly.
+            assert_eq!(32 % below.gather_stride(), 0, "{}", below.name());
+            assert_eq!(32 % above.gather_stride(), 0, "{}", above.name());
+        }
+        // The tap counts the tier asks for must fit the precomputed spirals the
+        // shaders hard-code, and the shader must never index past them.
+        assert!(SOURCE_EXT.contains("static const float2 AO_C[5]"));
+        assert!(SOURCE_EXT.contains("static const float2 AO_R[7]"));
+        assert!(SOURCE_EXT.contains("static const uint2 HALO_XY[36]"));
+        let (contact, room) = Quality::High.ao_taps();
+        assert!(contact as usize <= 5 && room as usize <= 7);
+    }
+
+    #[test]
+    fn half_resolution_dims_are_even_and_cover_the_output() {
+        // Full-resolution tiers dispatch exactly the output size.
+        for size in [[2560, 1440], [1920, 1080], [1, 1], [4097, 2161]] {
+            assert_eq!(standin_dims(Quality::High, size), size);
+            assert_eq!(standin_dims(Quality::Medium, size), size);
+        }
+        assert_eq!(standin_dims(Quality::Low, [2560, 1440]), [1280, 720]);
+        assert_eq!(standin_dims(Quality::Low, [1920, 1080]), [960, 540]);
+        assert_eq!(standin_dims(Quality::Low, [1, 1]), [1, 1]);
+        for size in [[2560, 1440], [1920, 1080], [1, 1], [2561, 1439], [4097, 2161], [3, 5]] {
+            let half = standin_dims(Quality::Low, size);
+            for (d, h) in size.into_iter().zip(half) {
+                assert!(h >= 1, "half of {d} is {h}");
+                // A 2x2 block per sample covers the output, and no more than one
+                // block of slack per half axis.
+                assert!(2 * h >= d && 2 * h <= d + 1, "half {h} of {d}");
+            }
+            // Even sizes tile exactly into 2x2 blocks; odd ones leave the last
+            // row/column to the title's own value (the kernels skip it).
+            let even = size.iter().all(|d| d % 2 == 0);
+            for (d, h) in size.into_iter().zip(standin_dims(Quality::Low, size)) {
+                assert_eq!(2 * h == d, even, "half {h} of {d}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_half_resolution_upsample_guard_matches_the_shader() {
+        // The CPU twin of `store_light`/`store_spec`/`store_reflect`'s guard: a
+        // 2x2 sample is replicated unless the pixel's linear depth differs by
+        // more than 3% (5 cm floor).
+        assert!(same_surface(10.0, 10.0));
+        assert!(same_surface(10.0, 10.2));
+        assert!(same_surface(10.0, 10.29));
+        assert!(!same_surface(10.0, 10.4));
+        assert!(!same_surface(10.0, 8.0));
+        // Near the camera the absolute floor keeps a whole block together.
+        assert!(same_surface(0.5, 0.54));
+        assert!(!same_surface(0.5, 0.56));
+        assert!(!same_surface(10.0, f32::NAN));
+        // The same formula is in the shaders' block stores.
+        assert!(SOURCE_EXT.contains("abs(qz - z) <= max(0.03 * z, 0.05)"));
+    }
+
+    #[test]
+    fn the_shader_variant_key_includes_the_quality() {
+        // These stand-in programs are compiled from the embedded source at
+        // start-up and have no on-disk cache: the `#define` prefix is the
+        // variant key, so a different tier must give a different prefix (no
+        // stale program can be served), and the same tier must give the same one.
+        let high = defines(Quality::High, 2);
+        let medium = defines(Quality::Medium, 2);
+        let low = defines(Quality::Low, 2);
+        assert_eq!(high, defines(Quality::High, 2));
+        assert_ne!(high, medium);
+        assert_ne!(high, low);
+        assert_ne!(medium, low);
+        for (quality, prefix) in [(Quality::High, &high), (Quality::Medium, &medium), (Quality::Low, &low)] {
+            let (contact, room) = quality.ao_taps();
+            assert!(prefix.contains(&format!("#define AMBIENT_QUALITY {}\n", quality.code())), "{quality:?}");
+            assert!(prefix.contains(&format!("#define AMBIENT_AO_CONTACT {contact}\n")), "{quality:?}");
+            assert!(prefix.contains(&format!("#define AMBIENT_AO_ROOM {room}\n")), "{quality:?}");
+            assert!(prefix.contains(&format!("#define AMBIENT_SPIRAL_TAPS {}\n", quality.spiral_taps())));
+            assert!(prefix.contains(&format!("#define AMBIENT_GATHER_STRIDE {}\n", quality.gather_stride())));
+            // The sources also default to `high` for a compile that passes no
+            // prefix at all (the offline replayer's path), and must agree with it.
+            assert!(SOURCE_EXT.contains("#ifndef AMBIENT_QUALITY\n#define AMBIENT_QUALITY 0\n#endif"));
+            assert!(SOURCE.contains("#ifndef AMBIENT_QUALITY\n#define AMBIENT_QUALITY 0\n#endif"));
+        }
+        // Same tier, different probe filter: still a different program.
+        assert_ne!(high, defines(Quality::High, 0));
+    }
+
+    #[test]
+    fn the_quality_variants_compile() {
+        // The entries whose HLSL depends on the tier, compiled through the same
+        // `host::compile` path `pipelines_from` uses: both opt-in tiers must
+        // build, not just `high` (which `the_passes_compile` covers).
+        for quality in [Quality::Medium, Quality::Low] {
+            let prefix = defines(quality, 2);
+            for (part, source, entry) in [
+                ("RAISE_EXT", SOURCE_EXT, s!("raise_ext")),
+                ("MIRROR_EXT", SOURCE_EXT, s!("mirror_ext")),
+                ("GATHER_EXT", SOURCE_EXT, s!("gather_ext")),
+                ("RAISE", SOURCE, s!("raise")),
+                ("GATHER", SOURCE, s!("gather")),
+            ] {
+                crate::host::compile(&format!("#define {part}\n{prefix}{source}"), entry, s!("cs_5_1"))
+                    .unwrap_or_else(|e| panic!("{}/{part}: {e}", quality.name()));
+            }
+        }
+    }
+
+    #[test]
+    fn the_low_quality_pipelines_build() {
+        let Some(host) = host() else {
+            return;
+        };
+        // The half-resolution tier's bytecode must still form valid D3D12
+        // compute pipelines through the same path `make()` uses (root signature
+        // from the shader, then the PSO).
+        let (_root, _states) = pipelines_as(
+            &host.device,
+            SOURCE_EXT,
+            [
+                ("RAISE_EXT", s!("raise_ext")),
+                ("MIRROR_EXT", s!("mirror_ext")),
+                ("GATHER_EXT", s!("gather_ext")),
+            ],
+            Quality::Low,
+        )
+        .expect("the low tier's passes");
     }
 }

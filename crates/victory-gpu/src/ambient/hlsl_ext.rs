@@ -90,6 +90,39 @@ bool garbage(float3 c) {
 #endif
 }
 
+// `VICTORY_AMBIENT_QUALITY`: the stand-in quality tier, compiled in by
+// `ambient/mod.rs` (`defines()`), which also supplies the tap counts and the
+// gather stride of the tier. The defaults below are the `high` tier, which is
+// what a run without the option gets and exactly the stand-ins of before the
+// option existed. Keep them in step with `Quality` in `mod.rs`:
+// - `AMBIENT_QUALITY`: 0 `high`, 1 `medium`, 2 `low` (low = half-resolution).
+// - `AMBIENT_AO_CONTACT`/`AMBIENT_AO_ROOM`: depth taps of the two AO rings
+//   (5 + 7 = 12 today; a cheaper tier takes a prefix of the same spirals).
+// - `AMBIENT_SPIRAL_TAPS`: taps of the depth-derivative `raise` AO spiral.
+// - `AMBIENT_GATHER_STRIDE`: evaluate one in this many 64x36 gather cells.
+#ifndef AMBIENT_QUALITY
+#define AMBIENT_QUALITY 0
+#endif
+#ifndef AMBIENT_AO_CONTACT
+#define AMBIENT_AO_CONTACT 5
+#endif
+#ifndef AMBIENT_AO_ROOM
+#define AMBIENT_AO_ROOM 7
+#endif
+#ifndef AMBIENT_SPIRAL_TAPS
+#define AMBIENT_SPIRAL_TAPS 12
+#endif
+#ifndef AMBIENT_GATHER_STRIDE
+#define AMBIENT_GATHER_STRIDE 1
+#endif
+// Pixels per full-resolution stand-in sample: `low` runs those passes on the
+// half grid, one thread per 2x2 block.
+#if AMBIENT_QUALITY >= 2
+#define AMBIENT_PIXEL_STRIDE 2
+#else
+#define AMBIENT_PIXEL_STRIDE 1
+#endif
+
 // Reflection-safe garbage filter: rejects NaN/Inf/negative and saturated
 // magenta/neon-green corruption without blacking out valid deep-blue sky
 // reflections on outdoor glass, cars, or water.
@@ -696,7 +729,7 @@ void gather_ext(uint3 at : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             gs_gcol[gi] = float4(col0.rgb, min(max(col0.a - 1.0, 0.0), 4.0));
             GroupMemoryBarrierWithGroupSync();
             if (valid) {
-                for (uint k = 0u; k < 32u; k++) {
+                for (uint k = 0u; k < 32u; k += AMBIENT_GATHER_STRIDE) {
                     float4 c = gs_gpos[k];
                     float4 cell = gs_gcol[k];
                     float3 d = c.xyz - p;
@@ -750,7 +783,7 @@ void gather_ext(uint3 at : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             gs_gmeta[gi] = float2(cw0, w_int0);
             GroupMemoryBarrierWithGroupSync();
             if (valid) {
-                for (uint k = 0u; k < 32u; k++) {
+                for (uint k = 0u; k < 32u; k += AMBIENT_GATHER_STRIDE) {
                     float4 c = gs_gpos[k];
                     float4 cell = gs_gcol[k];
                     float4 icell = gs_gcol_int[k];
@@ -1066,7 +1099,9 @@ static const float2 AO_R[7] = {
 };
 
 // 2-ring horizon-based AO: 5 tight contact taps (0.35 * radius) + 7 room
-// corner taps (1.0 * radius) using the exact surface normal.
+// corner taps (1.0 * radius) using the exact surface normal. A cheaper
+// `VICTORY_AMBIENT_QUALITY` tier compiles fewer taps (a prefix of the same
+// golden-angle spirals) and renormalizes by its own tap counts.
 float compute_ao(int2 p, float2 size, float3 c, float3 n, float noise, float px) {
     if (strength <= 0.0 || px < 1.5 || c.z >= 400.0) return 1.0;
     float ao_contact = 0.0;
@@ -1083,7 +1118,7 @@ float compute_ao(int2 p, float2 size, float3 c, float3 n, float noise, float px)
     float2 uv_scale = float2(2.0 * tan_y * inv_h, -2.0 * tan_y * inv_h);
     float2 uv_bias = float2(-tan_y * size.x * inv_h, tan_y) + 0.5 * uv_scale;
     int2 max_p = int2(size) - 1;
-    [loop] for (int i = 0; i < 5; i++) {
+    [loop] for (int i = 0; i < AMBIENT_AO_CONTACT; i++) {
         float2 k = AO_C[i];
         float2 o = float2(k.x * cp - k.y * sp, k.x * sp + k.y * cp) * px_c;
         int2 q = clamp(p + int2(round(o)), int2(0, 0), max_p);
@@ -1093,7 +1128,7 @@ float compute_ao(int2 p, float2 size, float3 c, float3 n, float noise, float px)
         float over = dot(v, n) - bias;
         ao_contact += max(over, 0.0) * rsqrt(vv + 1e-6) * saturate(1.0 - vv * inv_rc2);
     }
-    [loop] for (int j = 0; j < 7; j++) {
+    [loop] for (int j = 0; j < AMBIENT_AO_ROOM; j++) {
         float2 k = AO_R[j];
         float2 o = float2(k.x * cp - k.y * sp, k.x * sp + k.y * cp) * px_r;
         int2 q = clamp(p + int2(round(o)), int2(0, 0), max_p);
@@ -1103,7 +1138,7 @@ float compute_ao(int2 p, float2 size, float3 c, float3 n, float noise, float px)
         float over = dot(v, n) - bias * 1.5;
         ao_room += max(over, 0.0) * rsqrt(vv + 1e-6) * saturate(1.0 - vv * inv_rr2);
     }
-    float occ = 0.45 * (ao_contact * 0.2) + 0.55 * (ao_room * (1.0 / 7.0));
+    float occ = 0.45 * (ao_contact * (1.0 / AMBIENT_AO_CONTACT)) + 0.55 * (ao_room * (1.0 / AMBIENT_AO_ROOM));
     return saturate(1.0 - strength * 2.15 * occ);
 }
 
@@ -1157,6 +1192,44 @@ float3 suppress_firefly_hi3(float3 center, float hi3, float int_w, bool is_spec,
     return center;
 }
 
+// Writes a shaded diffuse sample. `high`/`medium` write the sample's own pixel;
+// `low` (`AMBIENT_QUALITY >= 2`, half-resolution) writes the sample's whole 2x2
+// block, replicating it: that replication is the cheap upsample, with no
+// bilinear weights to compute. A pixel whose linear depth is not within 3% of
+// the sample's (5 cm floor) keeps the title's value instead, so silhouettes and
+// depth discontinuities are not smeared across the block. The CPU twin of that
+// guard is `ambient::same_surface`.
+void store_light(int2 p, int2 lim, float z, float3 v) {
+#if AMBIENT_QUALITY >= 2
+    [unroll] for (int dy = 0; dy < 2; dy++) {
+        [unroll] for (int dx = 0; dx < 2; dx++) {
+            int2 q = p + int2(dx, dy);
+            if (q.x > lim.x || q.y > lim.y) continue;
+            float qz = min(near / max(depth.Load(int3(q, 0)), 1e-7), 1000.0);
+            if (abs(qz - z) <= max(0.03 * z, 0.05)) light[q] = pack(v);
+        }
+    }
+#else
+    light[p] = pack(v);
+#endif
+}
+
+// The rough-specular half of the same store (`u6`), same block rule.
+void store_spec(int2 p, int2 lim, float z, float3 v) {
+#if AMBIENT_QUALITY >= 2
+    [unroll] for (int dy = 0; dy < 2; dy++) {
+        [unroll] for (int dx = 0; dx < 2; dx++) {
+            int2 q = p + int2(dx, dy);
+            if (q.x > lim.x || q.y > lim.y) continue;
+            float qz = min(near / max(depth.Load(int3(q, 0)), 1e-7), 1000.0);
+            if (abs(qz - z) <= max(0.03 * z, 0.05)) rough_spec[q] = pack(v);
+        }
+    }
+#else
+    rough_spec[p] = pack(v);
+#endif
+}
+
 [RootSignature(RS_EXT)]
 [numthreads(8, 8, 1)]
 void raise_ext(uint3 at : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_GroupIndex) {
@@ -1165,9 +1238,16 @@ void raise_ext(uint3 at : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gti
     bool has_rough_spec = (extra_u & 4u) != 0u;
     float2 size = float2(width, height);
     int2 lim = int2(max(width, 1u) - 1u, max(height, 1u) - 1u);
+#if AMBIENT_QUALITY >= 2
+    // `low` is dispatched on the half grid: each thread samples the top-left
+    // pixel of its 2x2 block and the store above covers the rest.
+    int2 p = int2(at.xy) * AMBIENT_PIXEL_STRIDE;
+    bool in_bounds = p.x < int(width) && p.y < int(height);
+#else
     int2 p = int2(at.xy);
-    int2 p_clamped = clamp(p, int2(0, 0), lim);
     bool in_bounds = at.x < width && at.y < height;
+#endif
+    int2 p_clamped = clamp(p, int2(0, 0), lim);
     float3 c = in_bounds ? seen(p, size) : float3(0, 0, 1000.0);
     bool active = in_bounds && c.z <= 900.0;
 
@@ -1190,7 +1270,7 @@ void raise_ext(uint3 at : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gti
         gs_typical = title_light() * ramp;
         float4 day = daylight_reference();
         gs_ext_firefly_cap = day.w > 0.0 ? clamp(7.0 * day.w, 8.0, 36.0) : 28.0;
-        int2 c_mid = int2(((float2(gid.xy) * 8.0 + 4.0) / size) * float2(CACHED_W, CACHED_H));
+        int2 c_mid = int2(((float2(gid.xy) * 8.0 + 4.0) * AMBIENT_PIXEL_STRIDE / size) * float2(CACHED_W, CACHED_H));
         gs_zone_flags = has_stencil ? zone_flags_3x3(c_mid) : 0u;
         gs_use_grid_z = (extra.Load(EXTRA_GRID_Z_DIM) == (width | (height << 16u))) ? 1u : 0u;
     }
@@ -1219,7 +1299,7 @@ void raise_ext(uint3 at : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gti
     if (gi < 36u) {
         int2 tile_base = int2(gid.xy) * 8 - 1;
         uint2 hxy = HALO_XY[gi];
-        int2 tp = clamp(tile_base + int2(hxy), int2(0, 0), lim);
+        int2 tp = clamp((tile_base + int2(hxy)) * AMBIENT_PIXEL_STRIDE, int2(0, 0), lim);
         uint hs = hxy.y * 10u + hxy.x;
         float3 dc = unpack(light[tp]);
         gs_dluma[hs] = garbage(dc) ? 0.0 : energy(dc);
@@ -1257,7 +1337,7 @@ void raise_ext(uint3 at : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gti
     float px = min(radius * size.y / (2.0 * tan_y * c.z), 128.0);
     if (constant > 0.0) {
         float open_c = compute_ao(p, size, c, n, noise, px);
-        light[p] = pack(float3(1.0, 0.98, 0.94) * constant * open_c);
+        store_light(p, lim, c.z, float3(1.0, 0.98, 0.94) * constant * open_c);
         return;
     }
 
@@ -1361,7 +1441,7 @@ void raise_ext(uint3 at : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gti
 
     written = int_w >= 0.99 ? written_int : (int_w <= 0.01 ? written_ext : lerp(written_ext, written_int, int_w));
     if (modified || any(abs(written - was) > 1e-5)) {
-        light[p] = pack(written);
+        store_light(p, lim, c.z, written);
     }
 
     // Simultaneously clean Rough-Surface Specular GI (`u6`, `(1, 160)`/`(1, 168)`)
@@ -1403,7 +1483,7 @@ void raise_ext(uint3 at : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gti
             sp_mod = true;
         }
         if (sp_mod) {
-            rough_spec[p] = pack(sp);
+            store_spec(p, lim, c.z, sp);
         }
     }
 
@@ -1736,6 +1816,28 @@ void around_mirror(int2 p, float2 size, int2 dsize, bool is_glass, bool use_ch1,
     }
 }
 
+// Writes a bounded reflection sample. `high`/`medium` write the sample's own
+// pixel; `low` (`AMBIENT_QUALITY >= 2`, half-resolution) writes the sample's 2x2
+// block by replication (the cheap upsample), guarded per pixel by the same 3%
+// linear-depth rule as `store_light` so reflection edges are not smeared. On
+// Glass passes the Alpha Depth SRV can be coarser than the output, so its guard
+// cannot split a block there and a block may be replicated whole: the
+// documented cost of `low` on glass/water.
+void store_reflect(int2 p, int2 lim, float z, int2 dsize, bool is_glass, bool use_ch1, float3 v) {
+#if AMBIENT_QUALITY >= 2
+    [unroll] for (int dy = 0; dy < 2; dy++) {
+        [unroll] for (int dx = 0; dx < 2; dx++) {
+            int2 q = p + int2(dx, dy);
+            if (q.x > lim.x || q.y > lim.y) continue;
+            float3 cq = seen_mirror(q, float2(width, height), dsize, is_glass, use_ch1);
+            if (abs(cq.z - z) <= max(0.03 * z, 0.05)) light[q] = pack(v);
+        }
+    }
+#else
+    light[p] = pack(v);
+#endif
+}
+
 [RootSignature(RS_EXT)]
 [numthreads(8, 8, 1)]
 void mirror_ext(uint3 at : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_GroupIndex) {
@@ -1748,9 +1850,16 @@ void mirror_ext(uint3 at : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gt
 
     float2 size = float2(width, height);
     int2 lim = int2(max(width, 1u) - 1u, max(height, 1u) - 1u);
+#if AMBIENT_QUALITY >= 2
+    // `low` is dispatched on the half grid: each thread samples the top-left
+    // pixel of its 2x2 block and the store above covers the rest.
+    int2 p = int2(at.xy) * AMBIENT_PIXEL_STRIDE;
+    bool in_bounds = p.x < int(width) && p.y < int(height);
+#else
     int2 p = int2(at.xy);
-    int2 p_clamped = clamp(p, int2(0, 0), lim);
     bool in_bounds = at.x < width && at.y < height;
+#endif
+    int2 p_clamped = clamp(p, int2(0, 0), lim);
     float3 c = in_bounds ? seen_mirror(p, size, dsize, is_glass, use_ch1) : float3(0, 0, 1000.0);
     bool active = in_bounds && c.z <= 900.0;
 
@@ -1770,7 +1879,7 @@ void mirror_ext(uint3 at : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gt
         gs_mroom_base = room_bounce_base();
         float4 day = daylight_reference();
         gs_mfirefly_cap = day.w > 0.0 ? clamp(8.0 * day.w, 10.0, 40.0) : 32.0;
-        int2 c_mid = int2(((float2(gid.xy) * 8.0 + 4.0) / size) * float2(CACHED_W, CACHED_H));
+        int2 c_mid = int2(((float2(gid.xy) * 8.0 + 4.0) * AMBIENT_PIXEL_STRIDE / size) * float2(CACHED_W, CACHED_H));
         gs_mzone_flags = is_glass ? 0u : zone_flags_3x3(c_mid);
         gs_muse_grid_z = (target == 0u && !use_ch1 && dw == width && dh == height
             && extra.Load(EXTRA_GRID_Z_DIM) == (width | (height << 16u))) ? 1u : 0u;
@@ -1782,7 +1891,7 @@ void mirror_ext(uint3 at : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gt
     if (gi < 36u) {
         int2 tile_base = int2(gid.xy) * 8 - 1;
         uint2 hxy = HALO_XY[gi];
-        int2 tp = clamp(tile_base + int2(hxy), int2(0, 0), lim);
+        int2 tp = clamp((tile_base + int2(hxy)) * AMBIENT_PIXEL_STRIDE, int2(0, 0), lim);
         float3 mc = unpack(light[tp]);
         gs_mluma[hxy.y * 10u + hxy.x] = garbage_refl(mc) ? 0.0 : energy(mc);
     }
@@ -1826,7 +1935,8 @@ void mirror_ext(uint3 at : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gt
     // natural reflections and only sanitize corruption/fireflies.
     if (interior < 0.2 && (is_glass || (probe == 0u && air <= 0.0 && gs_mglobal_open >= 1.0))) {
         if (raw_bad || raw_e > ff_cap) {
-            light[p] = pack(raw_bad ? float3(0, 0, 0) : raw_was * (ff_cap / max(raw_e, 1e-6)));
+            store_reflect(p, lim, c.z, dsize, is_glass, use_ch1,
+                raw_bad ? float3(0, 0, 0) : raw_was * (ff_cap / max(raw_e, 1e-6)));
         }
         return;
     }
@@ -1853,7 +1963,8 @@ void mirror_ext(uint3 at : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gt
         if (constant > -1.5) view_open = max(view_open, lit * smoothstep(OUT_FROM, OUT_TO, place_title * gs_minv_shown));
         if (interior < 0.2 && view_open >= 1.0 && air <= 0.0) {
             if (raw_bad || raw_e > ff_cap) {
-                light[p] = pack(raw_bad ? float3(0, 0, 0) : raw_was * (ff_cap / max(raw_e, 1e-6)));
+                store_reflect(p, lim, c.z, dsize, is_glass, use_ch1,
+                    raw_bad ? float3(0, 0, 0) : raw_was * (ff_cap / max(raw_e, 1e-6)));
             }
             return;
         }
@@ -1909,7 +2020,7 @@ void mirror_ext(uint3 at : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gt
         modified = true;
     }
     if (open >= 1.0 && air <= 0.0) {
-        if (modified) light[p] = pack(was);
+        if (modified) store_reflect(p, lim, c.z, dsize, is_glass, use_ch1, was);
         return;
     }
 
@@ -1934,7 +2045,7 @@ void mirror_ext(uint3 at : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gt
         }
     }
     if (modified) {
-        light[p] = pack(was);
+        store_reflect(p, lim, c.z, dsize, is_glass, use_ch1, was);
     }
 }
 #endif

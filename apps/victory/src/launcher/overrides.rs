@@ -111,6 +111,13 @@ pub(super) const CATALOG: &[OverrideSpec] = &[
         hints: &["0", "2.5", "4.0"],
     },
     OverrideSpec {
+        key: "VICTORY_AMBIENT_QUALITY",
+        default: "high",
+        category: "Graphics & Lighting",
+        desc: "No-RT ambient/reflection stand-in quality tier: high (default, unchanged), medium (fewer AO/gather samples) or low (also half-resolution stand-ins). Opt-in and non-lossless; restart to change.",
+        hints: &["high", "medium", "low"],
+    },
+    OverrideSpec {
         key: "VICTORY_REFLECT_STANDIN",
         default: "1.0",
         category: "Graphics & Lighting",

@@ -92,6 +92,21 @@ float sky_lit() {
     return sky_lit_of(title_light());
 }
 
+// `VICTORY_AMBIENT_QUALITY`: the stand-in quality tier, compiled in by
+// `ambient/mod.rs` (`defines()`). The defaults are the `high` tier, which is
+// what a run without the option gets. The full-resolution `raise` fallback and
+// the 160x90 gather get the tier's sample counts here; the live stencil-aware
+// `raise_ext`/`mirror_ext` are the ones that also go half-resolution at `low`.
+#ifndef AMBIENT_QUALITY
+#define AMBIENT_QUALITY 0
+#endif
+#ifndef AMBIENT_SPIRAL_TAPS
+#define AMBIENT_SPIRAL_TAPS 12
+#endif
+#ifndef AMBIENT_GATHER_STRIDE
+#define AMBIENT_GATHER_STRIDE 1
+#endif
+
 #ifndef AMBIENT_FILTER
 #define AMBIENT_FILTER 2
 #endif
@@ -451,7 +466,7 @@ void gather(uint3 at : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         gs_gcol[gi] = cells[base + gi];
         GroupMemoryBarrierWithGroupSync();
         if (valid) {
-            for (uint k = 0u; k < 64u; k++) {
+            for (uint k = 0u; k < 64u; k += AMBIENT_GATHER_STRIDE) {
                 float4 c = gs_gpos[k];
                 float4 cell = gs_gcol[k];
                 float3 d = c.xyz - p;
@@ -661,7 +676,7 @@ void raise(uint3 at : SV_DispatchThreadID) {
         float open = 1.0;
         if (strength > 0.0 && px >= 1.5 && c.z < 400.0) {
             float sum = 0.0;
-            const int N = 12;
+            const int N = AMBIENT_SPIRAL_TAPS;
             for (int i = 0; i < N; i++) {
                 float a = i * 2.399963 + noise * 6.2831853;
                 float2 o = float2(cos(a), sin(a)) * (sqrt((i + 0.5) / N) * px);
@@ -709,7 +724,7 @@ void raise(uint3 at : SV_DispatchThreadID) {
         && (is_probe || typical < est_u || hole > 0.0 || typical * most < est_u * most_r))
     {
         float ao_sum = 0.0;
-        const int N = 12;
+        const int N = AMBIENT_SPIRAL_TAPS;
         float inv_r2 = rcp(radius * radius);
         for (int i = 0; i < N; i++) {
             float a = i * 2.399963 + noise * 6.2831853;
@@ -852,7 +867,7 @@ void sky_share(uint3 at : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint gi :
         gs_spos[gi] = cells[CELLS + 1 + base + gi];
         GroupMemoryBarrierWithGroupSync();
         if (valid) {
-            for (uint k = 0u; k < 64u; k++) {
+            for (uint k = 0u; k < 64u; k += AMBIENT_GATHER_STRIDE) {
                 float4 c = gs_spos[k];
                 float3 d = c.xyz - p;
                 float dd = dot(d, d);
