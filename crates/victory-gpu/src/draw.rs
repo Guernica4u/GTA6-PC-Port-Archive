@@ -434,6 +434,33 @@ mod clamp_tests {
     }
 }
 
+/// Whether `count` vertices from vertex `first`, `stride` bytes apart, lie
+/// within a vertex buffer of `size` bytes. The end is summed and multiplied in
+/// 64 bits: summed in 32, a `first` near the top of `u32` plus a small count
+/// wrapped to a small end, and a draw whose vertices lie past the buffer
+/// passed (after larpcity/larp bcbba29).
+fn vertices_fit(first: u32, count: u32, stride: u64, size: u32) -> bool {
+    (u64::from(first) + u64::from(count)).checked_mul(stride).is_some_and(|end| end <= u64::from(size))
+}
+
+#[cfg(test)]
+mod vertex_range_tests {
+    use super::vertices_fit;
+
+    /// A draw within its buffer fits, up to the last byte; one past it does
+    /// not; and a range that would wrap in 32 bits does not either.
+    #[test]
+    fn a_vertex_range_fits_only_within_its_buffer() {
+        assert!(vertices_fit(0, 3, 16, 48));
+        assert!(vertices_fit(10, 6, 4, 64));
+        assert!(!vertices_fit(10, 7, 4, 64));
+        assert!(vertices_fit(0, 0, 4, 0));
+        // 0xFFFF_FFF0 + 0x20 wrapped to 0x10 in 32 bits: 64 bytes, "in" a 4 KiB buffer.
+        assert!(!vertices_fit(0xFFFF_FFF0, 0x20, 4, 4096));
+        assert!(!vertices_fit(u32::MAX, u32::MAX, u64::MAX, u32::MAX));
+    }
+}
+
 /// Indirect executions of one record are clamped in batches
 /// (`crate::indirect::batch`, stage 2: a dispatch does not end the batch
 /// before the title waits for it via a barrier/pipeline sync or draws).
@@ -7608,7 +7635,7 @@ impl State {
             let from = v.address + u64::from(first) * stride;
             if v.address == 0
                 || stride == 0
-                || u64::from(first + count) * stride > u64::from(v.size)
+                || !vertices_fit(first, count, stride, v.size)
                 || crate::shadow::find(from, rects * 3 * stride).is_none()
             {
                 once!(slot, "rectangle vertices outside their buffer");
