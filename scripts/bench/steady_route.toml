@@ -1,7 +1,9 @@
 # Steady gate route: at the spawn (no teleport -> no falling), idle, then the
 # DEFAULT bench's second direction at human walking speed.
 #
-# The teleport is half a metre low so the engine grounds the ped (no fall). The default bench's
+# Teleporting from the spawn state drops the ped from ground z and it falls a
+# different way each run, so this route does NOT teleport: the player stays where
+# the save spawned it (already standing on solid ground). The default bench's
 # second leg (cruise_back: heading_offset 180 from the current heading, z_offset
 # 0 following the street) is then walked at 1.5 m/s for 40 s. Real stick-free
 # glide keeps the character moving, so the title's idle/demo camera does not take
@@ -29,17 +31,6 @@ weather = 0
 type = "free_player"
 exit_vehicle = true
 free_move_s = 1.0
-
-# Teleport slightly LOW (z = 2.8, half a metre under the spot's z) so the engine
-# grounds the ped instead of dropping it from above; this avoids the fall/ragdoll
-# that changed the heading every run.
-[[step]]
-type = "teleport"
-name = "steady_start"
-x = -661.28
-y = 477.1
-z = 2.8
-heading = 0.0
 
 [[step]]
 type = "measure"
