@@ -1513,12 +1513,44 @@ struct BlasSlot {
     buffer: Option<ID3D12Resource>,
     bucket: u64,
     memory: Arc<BlasMemory>,
+    /// Set once the initial build command list for this BLAS has actually
+    /// submitted (inside `show()`). `RefitPlan` requires `built == true` so a
+    /// parallel thin list can never issue `PERFORM_UPDATE` against a freshly
+    /// allocated or `blas_pool`-recycled buffer whose initial build has not yet
+    /// been submitted to the GPU.
+    built: AtomicBool,
+    /// Set when this BLAS is evicted, freed, or replaced so a still-deferred
+    /// `show()` on an unsubmitted thin list cannot resurrect it in
+    /// `HwRtManager::shown`.
+    revoked: AtomicBool,
 }
 
 // SAFETY: D3D12 resources and `Arc<BlasMemory>` are free-threaded.
 unsafe impl Send for BlasSlot {}
 // SAFETY: as above.
 unsafe impl Sync for BlasSlot {}
+
+impl BlasSlot {
+    #[inline]
+    fn mark_built(&self) {
+        self.built.store(true, Ordering::Release);
+    }
+
+    #[inline]
+    fn is_built(&self) -> bool {
+        self.built.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn revoke(&self) {
+        self.revoked.store(true, Ordering::Release);
+    }
+
+    #[inline]
+    fn is_revoked(&self) -> bool {
+        self.revoked.load(Ordering::Acquire)
+    }
+}
 
 impl Drop for BlasSlot {
     fn drop(&mut self) {
@@ -2081,6 +2113,10 @@ struct Work {
     /// `1` = `clamp_ib`, `2` = `copy_vb`), avoiding redundant root-signature
     /// and PSO binds across consecutive sanitize dispatches in one BLAS batch.
     sanitize_pso: u8,
+    /// Whether a pre-sanitize barrier has already synchronized prior compute
+    /// UAV/copy writes to title VB/IB shadow buffers before `SANITIZE_HLSL`
+    /// reads them in this batch.
+    pre_synced: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -2775,14 +2811,40 @@ unsafe impl Send for DecodedIb {}
 // SAFETY: as above.
 unsafe impl Sync for DecodedIb {}
 
+/// Opaque lifetime pin for a host TLAS (`HostAs` + its `BlasRefs`) held by
+/// descriptor-heap slots (`HostHeap`) so a TLAS visible in a bindless/dynamic
+/// descriptor slot can never drop its pinned BLAS buffers while still reachable.
+#[derive(Clone)]
+pub(crate) struct TlasPin(Arc<HostAs>);
+
+impl TlasPin {
+    #[inline]
+    pub(crate) fn ptr_eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
 /// A bottom structure as the instances of a top level may name it
 /// ([`HwRtManager::shown`]).
 struct Shown {
     gpu_va: u64,
     #[allow(dead_code)]
     buffer: ID3D12Resource,
-    #[allow(dead_code)]
     slot: Option<Arc<BlasSlot>>,
+}
+
+impl Shown {
+    #[inline]
+    fn mark_built(&self) {
+        if let Some(slot) = &self.slot {
+            slot.mark_built();
+        }
+    }
+
+    #[inline]
+    fn is_revoked(&self) -> bool {
+        self.slot.as_deref().is_some_and(BlasSlot::is_revoked)
+    }
 }
 
 // SAFETY: D3D12 resources are free-threaded.
@@ -2791,6 +2853,29 @@ unsafe impl Send for Shown {}
 unsafe impl Sync for Shown {}
 
 impl HostAs {
+    #[inline]
+    fn is_built(&self) -> bool {
+        self.slot.as_deref().is_some_and(BlasSlot::is_built)
+    }
+
+    #[inline]
+    fn is_revoked(&self) -> bool {
+        self.slot.as_deref().is_some_and(BlasSlot::is_revoked)
+    }
+
+    /// True only when no live `Shown` or TLAS `BlasRefs` holds this BLAS's
+    /// underlying buffer (`slot` strong count == 1).
+    #[inline]
+    fn is_unreferenced_blas(&self) -> bool {
+        self.slot.as_ref().is_some_and(|s| Arc::strong_count(s) == 1)
+    }
+
+    fn revoke(&self) {
+        if let Some(slot) = &self.slot {
+            slot.revoke();
+        }
+    }
+
     fn shown(&self) -> Arc<Shown> {
         Arc::new(Shown {
             gpu_va: self.gpu_va,
@@ -3439,17 +3524,25 @@ impl HwRtManager {
     /// TLAS updates can never write a stale address over a newer one.
     fn sync_tlas_views(&self, console_va: u64) {
         let _guard = self.tlas_view_sync.lock().unwrap_or_else(|e| e.into_inner());
-        let (gpu_va, buffer) = if live_enabled() {
+        let (gpu_va, buffer, pin) = if live_enabled() {
             let tlas = self.tlas_map.read().unwrap_or_else(|e| e.into_inner());
             if let Some((_, entry)) = tlas.iter().find(|(va, _)| *va == console_va) {
-                (entry.gpu_va, entry.buffer.clone())
+                (entry.gpu_va, entry.buffer.clone(), TlasPin(entry.clone()))
             } else {
-                (self.empty_tlas.gpu_va, self.empty_tlas.buffer.clone())
+                (
+                    self.empty_tlas.gpu_va,
+                    self.empty_tlas.buffer.clone(),
+                    TlasPin(self.empty_tlas.clone()),
+                )
             }
         } else {
-            (self.empty_tlas.gpu_va, self.empty_tlas.buffer.clone())
+            (
+                self.empty_tlas.gpu_va,
+                self.empty_tlas.buffer.clone(),
+                TlasPin(self.empty_tlas.clone()),
+            )
         };
-        crate::descriptor::refresh_tlas_views(console_va, gpu_va, &buffer);
+        crate::descriptor::refresh_tlas_views(console_va, gpu_va, &buffer, &pin);
     }
 
     /// The BLAS budget (#3706): [`blas_budget`] of the card's local budget,
@@ -3518,6 +3611,7 @@ impl HwRtManager {
                 {
                     if let Some(s) = &entry.slot {
                         s.memory.evicted.store(true, Ordering::Relaxed);
+                        s.revoked.store(true, Ordering::Release);
                     }
                     bytes = entry.size;
                     gone.push(map.remove(&key));
@@ -3561,6 +3655,7 @@ impl HwRtManager {
     #[allow(clippy::too_many_arguments)]
     fn sanitize(
         &self,
+        list: &HostList,
         list4: &ID3D12GraphicsCommandList4,
         work: &mut Work,
         which: u8,
@@ -3571,6 +3666,33 @@ impl HwRtManager {
         limit: u32,
         mode: u32,
     ) {
+        if !work.pre_synced {
+            work.pre_synced = true;
+            // Ensure prior compute/skinning UAV and copy writes to title VB/IB
+            // shadow buffers are visible BEFORE `clamp_ib`/`copy_vb` reads them.
+            if let Some(list7) = list.list.list7() {
+                let gb = D3D12_GLOBAL_BARRIER {
+                    SyncBefore: D3D12_BARRIER_SYNC_ALL_SHADING | D3D12_BARRIER_SYNC_COPY,
+                    SyncAfter: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                    AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS | D3D12_BARRIER_ACCESS_COPY_DEST,
+                    AccessAfter: D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+                };
+                let group = D3D12_BARRIER_GROUP {
+                    Type: D3D12_BARRIER_TYPE_GLOBAL,
+                    NumBarriers: 1,
+                    Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: &gb },
+                };
+                // SAFETY: open list; `gb` outlives the call.
+                unsafe { list7.Barrier(&[group]) };
+            } else {
+                let uav_barrier = D3D12_RESOURCE_BARRIER {
+                    Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                    ..Default::default()
+                };
+                // SAFETY: open list.
+                unsafe { list4.ResourceBarrier(&[uav_barrier]) };
+            }
+        }
         let params: [u32; 4] = [count, limit, (src & 15) as u32, mode];
         // SAFETY: open list; the source is a shadow kept on the list, the
         // destination a lease it holds; the title's binding is set again
@@ -3661,7 +3783,9 @@ impl HwRtManager {
                         && existing.num_descs == num_descs
                         && existing.geom_keys == geom_keys
                         && !existing.aliased.load(Ordering::Acquire)
+                        && !existing.is_revoked()
                         && Arc::strong_count(existing) == 1
+                        && existing.is_unreferenced_blas()
                 }
             {
                 return Some(existing.clone());
@@ -3707,6 +3831,8 @@ impl HwRtManager {
                 buffer: Some(buffer.clone()),
                 bucket: alloc_size,
                 memory: Arc::new(BlasMemory::new(alloc_size, &LEDGER)),
+                built: AtomicBool::new(false),
+                revoked: AtomicBool::new(false),
             })
         });
         let entry = Arc::new(HostAs {
@@ -3742,6 +3868,9 @@ impl HwRtManager {
                 old_as = Some(entry);
             } else {
                 old_as = map.insert(console_va, entry.clone());
+                if let Some(old) = &old_as {
+                    old.revoke();
+                }
                 let replaced_tlas = old_as.as_ref().is_some_and(|old| old.kind == AsKind::Tlas);
                 if kind == AsKind::Tlas {
                     // Mutate `tlas_map` while still holding `as_map.write()` so
@@ -3763,13 +3892,13 @@ impl HwRtManager {
                 chosen = entry;
             }
         }
-        // Drop replaced `HostAs` outside `as_map`/`tlas_map` locks so
-        // `HostAs::drop` retires resources/refs lock-free.
-        drop(old_as);
-        drop(old_tlas);
+        // Refresh descriptor-heap TLAS slots BEFORE dropping replaced `HostAs`
+        // so no live descriptor slot can ever observe retired `BlasRefs`.
         if need_view_sync {
             self.sync_tlas_views(console_va);
         }
+        drop(old_as);
+        drop(old_tlas);
         Some(chosen)
     }
 
@@ -3896,6 +4025,10 @@ impl HwRtManager {
             {
                 let mut shown = mgr.shown.write().unwrap_or_else(|e| e.into_inner());
                 for (va, new) in &items {
+                    if new.is_revoked() {
+                        continue;
+                    }
+                    new.mark_built();
                     if shown.get(va).is_some_and(|s| s.gpu_va == new.gpu_va) {
                         continue;
                     }
@@ -3921,6 +4054,9 @@ impl HwRtManager {
             let Some(new) = shown.get(&src).cloned() else {
                 return;
             };
+            if new.is_revoked() {
+                return;
+            }
             if shown.get(&dest).is_some_and(|s| s.gpu_va == new.gpu_va) {
                 return;
             }
@@ -4307,7 +4443,8 @@ impl HwRtManager {
                     | D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE
                     | D3D12_BARRIER_SYNC_EMIT_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO,
                 SyncAfter: D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE,
-                AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS
+                AccessBefore: D3D12_BARRIER_ACCESS_SHADER_RESOURCE
+                    | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS
                     | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ
                     | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE,
                 AccessAfter: D3D12_BARRIER_ACCESS_SHADER_RESOURCE
@@ -4383,6 +4520,8 @@ impl HwRtManager {
                     let map = self.as_map.read().unwrap_or_else(|e| e.into_inner());
                     if let Some(src_entry) = map.get(&pb.source_va)
                         && src_entry.kind == AsKind::Blas
+                        && src_entry.is_built()
+                        && !src_entry.is_revoked()
                         && src_entry.allow_update
                         && src_entry.update_scratch > 0
                         && (cur_base_flags & !ALLOW_COMPACT)
@@ -4391,7 +4530,10 @@ impl HwRtManager {
                     {
                         let uf = src_entry.base_flags | PERFORM_UPDATE;
                         let us = src_entry.update_scratch;
-                        if pb.dest_va == pb.source_va && Arc::strong_count(src_entry) == 1 {
+                        if pb.dest_va == pb.source_va
+                            && !src_entry.aliased.load(Ordering::Acquire)
+                            && Arc::strong_count(src_entry) == 1
+                        {
                             let a = src_entry.clone();
                             RefitPlan::Ready(a.clone(), a, uf, us)
                         } else if let Some(dst_entry) = map.get(&pb.dest_va)
@@ -4402,7 +4544,10 @@ impl HwRtManager {
                             && dst_entry.base_flags == src_entry.base_flags
                             && dst_entry.update_scratch == src_entry.update_scratch
                             && dst_entry.geom_keys == src_entry.geom_keys
+                            && !dst_entry.aliased.load(Ordering::Acquire)
+                            && !dst_entry.is_revoked()
                             && Arc::strong_count(dst_entry) == 1
+                            && dst_entry.is_unreferenced_blas()
                         {
                             RefitPlan::Ready(src_entry.clone(), dst_entry.clone(), uf, us)
                         } else {
@@ -5098,7 +5243,7 @@ impl HwRtManager {
                 let dst = self.work(list, work, u64::from(tris) * 12)?;
                 #[cfg(feature = "diagnostics")]
                 list.note_op(|| format!("hardware RT: index clamp, {tris} triangles, {eff_vc} vertices"));
-                self.sanitize(list4, work, 1, &self.clamp_ib_pso, host_ib, dst, tris, eff_vc, u32::from(isize == 4));
+                self.sanitize(list, list4, work, 1, &self.clamp_ib_pso, host_ib, dst, tris, eff_vc, u32::from(isize == 4));
                 *bound = true;
                 SANITY[0].fetch_add(1, Ordering::Relaxed);
                 (dst, icount, DXGI_FORMAT_R32_UINT, eff_vc)
@@ -5122,7 +5267,7 @@ impl HwRtManager {
             let components = if vfmt == DXGI_FORMAT_R32G32B32_FLOAT { 3 } else { 2 };
             #[cfg(feature = "diagnostics")]
             list.note_op(|| format!("hardware RT: vertex copy, {vcount_eff} vertices"));
-            self.sanitize(list4, work, 2, &self.copy_vb_pso, host_vb, dst, vcount_eff, vstride as u32, components);
+            self.sanitize(list, list4, work, 2, &self.copy_vb_pso, host_vb, dst, vcount_eff, vstride as u32, components);
             *bound = true;
             SANITY[1].fetch_add(1, Ordering::Relaxed);
             (vfmt, host_vb, vstride) = (DXGI_FORMAT_R32G32B32_FLOAT, dst, 12);
@@ -5383,8 +5528,27 @@ impl HwRtManager {
                 };
                 // SAFETY: open list, live buffers kept on list, the title's binding is set again after it (`bound`).
                 unsafe {
-                    let src_uav = uav_barrier_for(&src_shadow.buffer);
-                    list4.ResourceBarrier(std::slice::from_ref(&src_uav));
+                    // Synchronize both compute UAV writes AND GPU copy writes
+                    // to `src_shadow` before `REMAP_HLSL` reads console instance
+                    // descriptors from it.
+                    if let Some(list7) = list.list.list7() {
+                        let pre_remap = D3D12_GLOBAL_BARRIER {
+                            SyncBefore: D3D12_BARRIER_SYNC_ALL_SHADING | D3D12_BARRIER_SYNC_COPY,
+                            SyncAfter: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                            AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS
+                                | D3D12_BARRIER_ACCESS_COPY_DEST,
+                            AccessAfter: D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+                        };
+                        let group = D3D12_BARRIER_GROUP {
+                            Type: D3D12_BARRIER_TYPE_GLOBAL,
+                            NumBarriers: 1,
+                            Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: &pre_remap },
+                        };
+                        list7.Barrier(&[group]);
+                    } else {
+                        let src_uav = uav_barrier_for(&src_shadow.buffer);
+                        list4.ResourceBarrier(std::slice::from_ref(&src_uav));
+                    }
                     list4.SetComputeRootSignature(&self.remap_root);
                     list4.SetPipelineState(if stamp != 0 { &self.remap_pso } else { &self.remap_fast_pso });
                     list4.SetComputeRoot32BitConstants(0, 4, params.as_ptr().cast(), 0);
@@ -5441,7 +5605,8 @@ impl HwRtManager {
                             | D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE
                             | D3D12_BARRIER_SYNC_EMIT_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO,
                         SyncAfter: D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE,
-                        AccessBefore: D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ
+                        AccessBefore: D3D12_BARRIER_ACCESS_SHADER_RESOURCE
+                            | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ
                             | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE
                             | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
                         AccessAfter: D3D12_BARRIER_ACCESS_SHADER_RESOURCE
@@ -5750,11 +5915,11 @@ impl HwRtManager {
                 STATS[4].fetch_add(1, Ordering::Relaxed);
             }
         }
-        drop(old_as);
-        drop(old_tlas);
         if need_view_sync {
             self.sync_tlas_views(dest);
         }
+        drop(old_as);
+        drop(old_tlas);
         if is_blas {
             self.as_map_version.fetch_add(1, Ordering::Release);
             self.lru.lock().unwrap_or_else(|e| e.into_inner()).copied(dest, src, crate::frame::current());
@@ -6177,6 +6342,7 @@ impl HwRtManager {
                     q.waiting.remove(b.dest_va);
                     lru.record_paused(b, frame);
                     if let Some(old) = map.remove(&b.dest_va) {
+                        old.revoke();
                         if old.kind == AsKind::Tlas {
                             removed_tlas.push(b.dest_va);
                         }
@@ -6199,10 +6365,10 @@ impl HwRtManager {
                     }
                 }
             }
-            drop(dropped);
             for va in removed_tlas {
                 self.sync_tlas_views(va);
             }
+            drop(dropped);
             if changed {
                 self.as_map_version.fetch_add(1, Ordering::Release);
             }
@@ -6251,6 +6417,7 @@ impl HwRtManager {
             q.waiting.remove(dest);
             lru.copied_paused(dest, src, frame);
             if let Some(old) = map.remove(&dest) {
+                old.revoke();
                 removed_tlas = old.kind == AsKind::Tlas;
                 dropped.push(old);
                 changed = true;
@@ -6265,10 +6432,10 @@ impl HwRtManager {
                 }
             }
         }
-        drop(dropped);
         if removed_tlas {
             self.sync_tlas_views(dest);
         }
+        drop(dropped);
         if changed {
             self.as_map_version.fetch_add(1, Ordering::Release);
         }
@@ -6298,19 +6465,24 @@ pub(crate) fn tlas_gpu_va(list: &HostList, console_tlas_va: u64) -> u64 {
     mgr.empty_tlas.gpu_va
 }
 
-/// Returns `(host_tlas_gpu_va, kept_resource)` for a host descriptor heap SRV
-/// (`empty_tlas` while live RT is paused).
-pub(crate) fn tlas_for_descriptor(console_tlas_va: u64) -> Option<(u64, ID3D12Resource)> {
+/// Returns `(host_tlas_gpu_va, kept_resource, pin)` for a host descriptor heap
+/// SRV (`empty_tlas` while live RT is paused). Holding `pin` keeps the TLAS's
+/// `HostAs` and `BlasRefs` alive for as long as the descriptor slot points to it.
+pub(crate) fn tlas_for_descriptor(console_tlas_va: u64) -> Option<(u64, ID3D12Resource, TlasPin)> {
     let mgr = manager()?;
     if live_enabled() && console_tlas_va != 0 {
         let tlas = mgr.tlas_map.read().unwrap_or_else(|e| e.into_inner());
         if let Some((_, entry)) = tlas.iter().find(|(va, _)| *va == console_tlas_va) {
             STATS[6].fetch_add(1, Ordering::Relaxed);
-            return Some((entry.gpu_va, entry.buffer.clone()));
+            return Some((entry.gpu_va, entry.buffer.clone(), TlasPin(entry.clone())));
         }
         STATS[7].fetch_add(1, Ordering::Relaxed);
     }
-    Some((mgr.empty_tlas.gpu_va, mgr.empty_tlas.buffer.clone()))
+    Some((
+        mgr.empty_tlas.gpu_va,
+        mgr.empty_tlas.buffer.clone(),
+        TlasPin(mgr.empty_tlas.clone()),
+    ))
 }
 
 /// Deterministic O(1) BLAS eviction fed by `RtBvhHeapFree` (`RVA +0x00BFAFB0`).
@@ -6339,13 +6511,16 @@ pub extern "system" fn on_blas_freed(guest_va: u64) {
         }
         entry
     };
+    if let Some(entry) = &removed_entry {
+        entry.revoke();
+    }
     let removed = removed_entry.is_some();
     let was_tlas = removed_entry.as_ref().is_some_and(|e| e.kind == AsKind::Tlas);
-    drop(removed_entry);
-    drop(removed_tlas_entry);
     if was_tlas {
         mgr.sync_tlas_views(guest_va);
     }
+    drop(removed_entry);
+    drop(removed_tlas_entry);
     let hidden = mgr.hide_single(guest_va);
     let wait_removed = {
         let mut q = mgr.queue.lock().unwrap_or_else(|e| e.into_inner());
@@ -6465,12 +6640,15 @@ pub(crate) fn title_memory_freed(at: usize, len: usize) {
                 gone
             };
             removed += gone.len();
+            for (_, entry) in &gone {
+                entry.revoke();
+            }
             let removed_tlas_vas: Vec<u64> = retired_tlas.iter().map(|&(va, _)| va).collect();
-            drop(gone);
-            drop(retired_tlas);
             for va in removed_tlas_vas {
                 mgr.sync_tlas_views(va);
             }
+            drop(gone);
+            drop(retired_tlas);
         }
     }
 
@@ -7201,5 +7379,33 @@ mod tests {
 
             VirtualFree(base as *mut _, 0, MEM_RELEASE);
         }
+    }
+
+    #[test]
+    fn revoked_blas_slot_marks_entry_revoked_and_tracks_ledger() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        static TEST_LEDGER: super::Ledger = super::Ledger {
+            alive: std::sync::atomic::AtomicU64::new(0),
+            freed: std::sync::atomic::AtomicU64::new(0),
+            freed_evicted: std::sync::atomic::AtomicU64::new(0),
+        };
+        let slot = Arc::new(super::BlasSlot {
+            buffer: None,
+            bucket: 4096,
+            memory: Arc::new(super::BlasMemory::new(4096, &TEST_LEDGER)),
+            built: AtomicBool::new(false),
+            revoked: AtomicBool::new(false),
+        });
+        assert!(!slot.is_built());
+        assert!(!slot.is_revoked());
+        slot.mark_built();
+        assert!(slot.is_built());
+        slot.revoke();
+        assert!(slot.is_revoked());
+        drop(slot);
+        assert_eq!(TEST_LEDGER.alive.load(Ordering::Relaxed), 0);
+        assert_eq!(TEST_LEDGER.freed.load(Ordering::Relaxed), 4096);
     }
 }

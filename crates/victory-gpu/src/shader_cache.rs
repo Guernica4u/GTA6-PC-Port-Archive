@@ -1034,10 +1034,10 @@ fn encode(s: &HostShader, source: &str) -> Vec<u8> {
 }
 
 /// Surgical cache revision tag appended only to lifted RT shaders
-/// (`ray_queries.lifted() > 0`) so RayQuery handle-reuse and DXIL RayQuery
-/// CSE/DOM_LOADS improvements refresh only those ~16 RT compute shaders
-/// without invalidating the 450k-entry packed cache.
-const RQ_OPT_REV: u32 = 0x5251_0002;
+/// (`ray_queries.lifted() > 0`) so RayQuery handle-reuse, DXIL RayQuery
+/// CSE/DOM_LOADS, and `Proceed()` cap improvements refresh only those ~16 RT
+/// compute shaders without invalidating the 450k-entry packed cache.
+const RQ_OPT_REV: u32 = 0x5251_0003;
 
 /// The shader and the build of the translator that made it.
 fn decode(bytes: &[u8]) -> Option<(HostShader, Vec<u8>)> {

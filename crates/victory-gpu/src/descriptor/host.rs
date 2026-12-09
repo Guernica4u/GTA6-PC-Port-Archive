@@ -315,6 +315,12 @@ pub(crate) struct HostHeap {
     /// `tlas_slots` in O(1) lock-free.
     tlas_marked: Slots,
     tlas_slots: Mutex<std::collections::HashMap<u32, u64>>,
+    /// Per-slot `TlasPin` (`Arc<HostAs>`) for every title or dynamic slot
+    /// currently holding a host TLAS SRV, so the TLAS's `BlasRefs` can never be
+    /// dropped while any descriptor slot still points to its buffer.
+    has_tlas_pins: std::sync::atomic::AtomicBool,
+    tlas_pin_marked: Slots,
+    tlas_pins: Mutex<std::collections::HashMap<u32, crate::hwrt::TlasPin>>,
 }
 
 /// Whether a slot's write of no placed texture view leaves `placed` alone
@@ -3644,6 +3650,9 @@ impl HostHeap {
             has_tlas_slots: std::sync::atomic::AtomicBool::new(false),
             tlas_marked: Slots::new(if sampler { 0 } else { count as usize }),
             tlas_slots: Mutex::default(),
+            has_tlas_pins: std::sync::atomic::AtomicBool::new(false),
+            tlas_pin_marked: Slots::new(if sampler { 0 } else { (count + extra) as usize }),
+            tlas_pins: Mutex::default(),
         };
         // A slot never written is undefined: shaders reading one (a slot
         // the title wrote in a way we do not know, or a table entry no
@@ -5926,6 +5935,7 @@ impl HostHeap {
                     }
                 }
                 for slot_idx in slot_start..slot_end {
+                    self.pin_tlas(slot_idx as u32, None);
                     let old = self.kept[slot_idx].swap(std::ptr::null_mut(), Ordering::AcqRel);
                     if !old.is_null() {
                         cleared_slots += 1;
@@ -6013,6 +6023,7 @@ impl HostHeap {
             self.quick_is(slot, 0);
             self.made.set(slot, 0);
             self.note_tlas_slot(slot, None);
+            self.pin_tlas(slot, None);
             let _ = self.note_buffer_with(slot, None, false, false, false);
             write_null_desc(null_desc, self.at(slot));
             self.put(slot);
@@ -6081,6 +6092,25 @@ impl HostHeap {
     /// Makes slot `index` (a dynamic one) from `view`; a null view if the
     /// host cannot.
     pub(crate) fn make_at(&self, index: u32, view: &View) {
+        if !self.sampler
+            && crate::hwrt::requested()
+            && let Some(console_va) = tlas_view_va(view)
+            && crate::hwrt::ready()
+            && let Some((host_va, kept, pin)) = crate::hwrt::tlas_for_descriptor(console_va)
+            && let Some(host) = host()
+        {
+            let desc = tlas_srv(host_va);
+            // SAFETY: a slot of this heap and a live host structure.
+            unsafe {
+                host.device
+                    .CreateShaderResourceView(None::<&ID3D12Resource>, Some(&desc), self.at(index));
+            }
+            self.put(index);
+            self.size_is(index, 0);
+            self.clear_twin(index);
+            self.keep_tlas(index, kept, pin);
+            return;
+        }
         // (A sampler's record in a heap of views: a null view,
         // [`sampler_in_views`].)
         let kept = if !self.sampler && sampler_in_views(view, "a slot made for a draw") {
@@ -6314,8 +6344,55 @@ impl HostHeap {
         }
     }
 
+    /// Pins (or clears) a host TLAS lifetime pin (`Arc<HostAs>` + `BlasRefs`)
+    /// for slot `index`, retiring any replaced/removed pin behind active GPU
+    /// submissions. Lock-free no-op on non-TLAS slots.
+    fn pin_tlas(&self, index: u32, pin: Option<crate::hwrt::TlasPin>) {
+        use std::sync::atomic::Ordering::{Acquire, Release};
+        if let Some(pin) = pin {
+            let old = {
+                let mut pins = self.tlas_pins.lock().unwrap_or_else(|e| e.into_inner());
+                let old = if pins.get(&index).is_some_and(|cur| cur.ptr_eq(&pin)) {
+                    None
+                } else {
+                    pins.insert(index, pin)
+                };
+                self.tlas_pin_marked.put(index);
+                self.has_tlas_pins.store(true, Release);
+                old
+            };
+            if let Some(old) = old {
+                crate::host::retire(old);
+            }
+        } else if self.has_tlas_pins.load(Acquire) && self.tlas_pin_marked.contains(index) {
+            let old = {
+                let mut pins = self.tlas_pins.lock().unwrap_or_else(|e| e.into_inner());
+                let old = pins.remove(&index);
+                self.tlas_pin_marked.remove(index);
+                if pins.is_empty() {
+                    self.has_tlas_pins.store(false, Release);
+                }
+                old
+            };
+            if let Some(old) = old {
+                crate::host::retire(old);
+            }
+        }
+    }
+
+    /// Slot `index` now views a host TLAS resource and pins its `HostAs`/`BlasRefs`.
+    fn keep_tlas(&self, index: u32, resource: ID3D12Resource, pin: crate::hwrt::TlasPin) {
+        self.pin_tlas(index, Some(pin));
+        self.keep_resource_only(index, Some(resource));
+    }
+
     /// Slot `index` now views `resource` (or nothing of the host's).
     fn keep(&self, index: u32, resource: Option<ID3D12Resource>) {
+        self.pin_tlas(index, None);
+        self.keep_resource_only(index, resource);
+    }
+
+    fn keep_resource_only(&self, index: u32, resource: Option<ID3D12Resource>) {
         use std::sync::atomic::Ordering::{AcqRel, Acquire};
         use windows::core::Interface;
         let Some(slot) = self.kept.get(index as usize) else {
@@ -6341,13 +6418,14 @@ impl HostHeap {
     /// thread at once.)
     fn keep_ref(&self, index: u32, resource: Option<&ID3D12Resource>) {
         use windows::core::Interface;
+        self.pin_tlas(index, None);
         let Some(slot) = self.kept.get(index as usize) else {
             return;
         };
         if slot.load(std::sync::atomic::Ordering::Acquire) == resource.map_or(std::ptr::null_mut(), Interface::as_raw) {
             return;
         }
-        self.keep(index, resource.cloned());
+        self.keep_resource_only(index, resource.cloned());
     }
 
     /// What slot `index` views.
@@ -7343,6 +7421,7 @@ impl HostHeap {
                     self.unshown(index, shown, Unshown::NewLater);
                     self.quick_is(index, 0);
                     self.made.set(index, 0);
+                    self.note_tlas_slot(index, None);
                     let kept = neutral_for(&view, self.at(index));
                     self.put(index);
                     self.clear_twin(index);
@@ -7372,7 +7451,29 @@ impl HostHeap {
             }
             self.quick_is(index, 0);
             self.made.set(index, if later { 0 } else { key });
-            self.note_tlas_slot(index, if later { None } else { tlas_view_va(&view) });
+            let tlas_va = if later { None } else { tlas_view_va(&view) };
+            self.note_tlas_slot(index, tlas_va);
+            if !self.sampler
+                && crate::hwrt::requested()
+                && let Some(console_va) = tlas_va
+                && crate::hwrt::ready()
+                && let Some((host_va, kept, pin)) = crate::hwrt::tlas_for_descriptor(console_va)
+                && let Some(host) = host()
+            {
+                let desc = tlas_srv(host_va);
+                // SAFETY: a slot of this heap and a live host structure.
+                unsafe {
+                    host.device
+                        .CreateShaderResourceView(None::<&ID3D12Resource>, Some(&desc), self.at(index));
+                }
+                self.put(index);
+                self.clear_twin(index);
+                self.keep_tlas(index, kept, pin);
+                self.quick_is(index, key);
+                drop(held);
+                self.unmake_stale(index, stale);
+                return Some(view);
+            }
             // (What the slot keeps, kept as soon as it is made: lent by this
             // thread's cache of made views where it can be, `keep_lent`.)
             let dst_twin = (index < self.twins.len() as u32).then(|| self.cpu(self.raw + index));
@@ -7577,8 +7678,14 @@ impl HostHeap {
 
     /// Makes every slot whose view names the console structure at
     /// `console_va` a view of the host structure at `host_va` (just built,
-    /// or made again in a larger buffer), holding `kept`.
-    pub(crate) fn refresh_tlas(&self, console_va: u64, host_va: u64, kept: &ID3D12Resource) {
+    /// or made again in a larger buffer), holding `kept` and `pin`.
+    pub(crate) fn refresh_tlas(
+        &self,
+        console_va: u64,
+        host_va: u64,
+        kept: &ID3D12Resource,
+        pin: &crate::hwrt::TlasPin,
+    ) {
         if self.sampler || !self.has_tlas_slots.load(std::sync::atomic::Ordering::Acquire) {
             return;
         }
@@ -7603,7 +7710,7 @@ impl HostHeap {
             // SAFETY: a slot of this heap and a live host structure.
             unsafe { host.device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&desc), self.at(index)) };
             self.put(index);
-            self.keep(index, Some(kept.clone()));
+            self.keep_tlas(index, kept.clone(), pin.clone());
         }
     }
 
@@ -7623,7 +7730,7 @@ impl HostHeap {
         }
         let Some(host) = host() else { return };
         for (index, console_va) in entries {
-            let Some((host_va, kept)) = crate::hwrt::tlas_for_descriptor(console_va) else {
+            let Some((host_va, kept, pin)) = crate::hwrt::tlas_for_descriptor(console_va) else {
                 continue;
             };
             let _held = self.made.lock(index);
@@ -7638,7 +7745,7 @@ impl HostHeap {
             // SAFETY: a slot of this heap and a live host structure.
             unsafe { host.device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&desc), self.at(index)) };
             self.put(index);
-            self.keep(index, Some(kept));
+            self.keep_tlas(index, kept, pin);
         }
     }
 
@@ -9268,7 +9375,7 @@ fn make_twinned(
                 && let Some(console_va) = tlas_view_va(view)
                 && crate::hwrt::ready()
             {
-                let (host_va, kept) = crate::hwrt::tlas_for_descriptor(console_va)?;
+                let (host_va, kept, _pin) = crate::hwrt::tlas_for_descriptor(console_va)?;
                 // SAFETY: a slot of our heap and a live host structure.
                 unsafe { device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&tlas_srv(host_va)), at) };
                 return Some(Some(kept));

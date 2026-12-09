@@ -7044,13 +7044,23 @@ impl<'a> Lower<'a> {
             tmax,
         );
 
-        // 5. Emit the `while (rayQuery_Proceed(rq))` loop!
+        // 5. Emit the `while (rayQuery_Proceed(rq))` loop with a DXR 1.1
+        // iteration cap (`RAY_QUERY_PROCEED_CAP`). Normal compute loops get a
+        // `LOOP_LIMIT` counter in `Lower::run`, whereas lifted ray queries skip
+        // that pass. Without a cap here, a wave-divergent `FORCE_NON_OPAQUE`
+        // query or heavily overlapping non-opaque geometry can spin in
+        // `Proceed()` long enough to hit a ~2 s Windows GPU TDR. Calling
+        // `rayQuery_Abort` once the cap is reached makes the next `Proceed()`
+        // return `false` per DXR 1.1, finalizing `Committed*()` with the
+        // closest hit committed so far.
+        const RAY_QUERY_PROCEED_CAP: u32 = 512;
         let proceed_hdr = self.s.m.new_block();
         let done_blk = self.s.m.new_block();
         self.s.m.terminate(trace_c, Term::Br(proceed_hdr));
 
-        // Create `proceed_hdr` PHIs for user callback accumulators.
+        // Create `proceed_hdr` PHIs for the iteration counter and user callback accumulators.
         let i32t = self.s.t.i32;
+        let iter_phi = self.s.m.phi(proceed_hdr, i32t);
         let mut acc_phis = Vec::with_capacity(q.accumulators.len());
         for _ in &q.accumulators {
             acc_phis.push(self.s.m.phi(proceed_hdr, i32t));
@@ -7062,6 +7072,8 @@ impl<'a> Lower<'a> {
             let cb_check = self.s.m.new_block();
             let cb_body = self.s.m.new_block();
             let cb_latch = self.s.m.new_block();
+            let cb_abort = self.s.m.new_block();
+            let cb_back = self.s.m.new_block();
             self.s
                 .m
                 .terminate(proceed_hdr, Term::CondBr(has_more, cb_check, done_blk));
@@ -7352,7 +7364,7 @@ impl<'a> Lower<'a> {
                     );
                     self.s
                         .m
-                        .set_phi(*acc_phi, vec![(init, trace_c), (latch_phi, cb_latch)]);
+                        .set_phi(*acc_phi, vec![(init, trace_c), (latch_phi, cb_back)]);
                 }
             } else {
                 self.s.m.terminate(cb_end_dxil, Term::Br(cb_latch));
@@ -7365,15 +7377,43 @@ impl<'a> Lower<'a> {
                         .set_phi(latch_phi, vec![(*acc_phi, cb_check), (next_v, cb_end_dxil)]);
                     self.s
                         .m
-                        .set_phi(*acc_phi, vec![(init, trace_c), (latch_phi, cb_latch)]);
+                        .set_phi(*acc_phi, vec![(init, trace_c), (latch_phi, cb_back)]);
                 }
             }
-            self.s.m.terminate(cb_latch, Term::Br(proceed_hdr));
-        } else {
-            // Opaque-only: trivial `while (rayQuery_Proceed(rq)) {}` loop.
+            let k1 = self.s.m.i32(1);
+            let k_cap = self.s.m.i32(RAY_QUERY_PROCEED_CAP);
+            let iter_next = self.s.m.bin(cb_latch, Bin::Add, iter_phi, k1);
+            let at_cap = self.s.m.cmp(cb_latch, pred::IUGE, iter_next, k_cap);
             self.s
                 .m
-                .terminate(proceed_hdr, Term::CondBr(has_more, proceed_hdr, done_blk));
+                .terminate(cb_latch, Term::CondBr(at_cap, cb_abort, cb_back));
+            self.s.ray_query_abort(cb_abort, rq);
+            self.s.m.terminate(cb_abort, Term::Br(cb_back));
+            self.s.m.terminate(cb_back, Term::Br(proceed_hdr));
+            self.s
+                .m
+                .set_phi(iter_phi, vec![(zero, trace_c), (iter_next, cb_back)]);
+        } else {
+            // Opaque-only: `while (rayQuery_Proceed(rq)) {}` with the same DXR-compliant cap.
+            let op_latch = self.s.m.new_block();
+            let op_abort = self.s.m.new_block();
+            let op_back = self.s.m.new_block();
+            self.s
+                .m
+                .terminate(proceed_hdr, Term::CondBr(has_more, op_latch, done_blk));
+            let k1 = self.s.m.i32(1);
+            let k_cap = self.s.m.i32(RAY_QUERY_PROCEED_CAP);
+            let iter_next = self.s.m.bin(op_latch, Bin::Add, iter_phi, k1);
+            let at_cap = self.s.m.cmp(op_latch, pred::IUGE, iter_next, k_cap);
+            self.s
+                .m
+                .terminate(op_latch, Term::CondBr(at_cap, op_abort, op_back));
+            self.s.ray_query_abort(op_abort, rq);
+            self.s.m.terminate(op_abort, Term::Br(op_back));
+            self.s.m.terminate(op_back, Term::Br(proceed_hdr));
+            self.s
+                .m
+                .set_phi(iter_phi, vec![(zero, trace_c), (iter_next, op_back)]);
         }
 
         // 6. Materialize all live-out committed values in `done_blk`!

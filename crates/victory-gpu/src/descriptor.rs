@@ -971,6 +971,7 @@ pub(crate) fn refresh_tlas_views(
     console_va: u64,
     host_va: u64,
     kept: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    pin: &crate::hwrt::TlasPin,
 ) {
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
     for &(_, _, at) in heaps.iter() {
@@ -979,7 +980,7 @@ pub(crate) fn refresh_tlas_views(
         if !heap.samplers()
             && let Some(Some(host)) = heap.host.get()
         {
-            host.refresh_tlas(console_va, host_va, kept);
+            host.refresh_tlas(console_va, host_va, kept, pin);
         }
     }
 }
