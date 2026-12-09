@@ -67,8 +67,10 @@ pub mod vrs;
 pub mod weather_fix;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod profile;
-#[cfg(all(windows, feature = "diagnostics"))]
+#[cfg(windows)]
 mod stacks;
+#[cfg(windows)]
+pub mod freeze;
 #[cfg(windows)]
 mod threads;
 #[cfg(windows)]
@@ -107,7 +109,7 @@ pub use minidump::{watch_for_hangs, write_dumps_to};
 pub use crash::save_on_crash;
 pub use prepare::{PrepareError, PreparedImage, prepare};
 pub use resolve::{ImportResolver, Provenance, Resolution};
-#[cfg(all(windows, feature = "diagnostics"))]
+#[cfg(windows)]
 pub use stacks::{dump_stacks, dump_stacks_on_schedule};
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use profile::profile_on_schedule;

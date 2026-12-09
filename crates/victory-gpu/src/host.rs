@@ -1466,6 +1466,32 @@ pub(crate) fn wait_card(event: HANDLE) {
     }
 }
 
+/// What the card side of the submissions is waiting on, for the freeze report:
+/// the last submitted value, what each queue signalled and completed, and the
+/// cross-queue waits. Locks are tried, never waited for: a frozen thread may
+/// hold one, and saying so is the report.
+pub(crate) fn wait_summary() -> String {
+    let Some(host) = host() else {
+        return "  no card side yet (the device is not made)\\n".to_owned();
+    };
+    let submitted = host
+        .submitted
+        .try_lock()
+        .map_or_else(|_| "being changed by a frozen thread".to_owned(), |value| value.to_string());
+    let waited = host
+        .waited
+        .try_lock()
+        .map_or_else(|_| "being changed by a frozen thread".to_owned(), |value| format!("{value:?}"));
+    let load = |value: &std::sync::atomic::AtomicU64| value.load(std::sync::atomic::Ordering::Relaxed);
+    let signalled = [load(&host.signalled[0]), load(&host.signalled[1])];
+    let sends_at = [load(&host.sends_at[0]), load(&host.sends_at[1])];
+    // SAFETY: a live fence; reading its completed value is a plain query.
+    let completed = unsafe { [host.fence.GetCompletedValue(), host.compute_fence.GetCompletedValue()] };
+    format!(
+        "  last submitted {submitted}, signalled {signalled:?}, completed {completed:?}, cross-queue waits {waited}, uploads sent at {sends_at:?}\n"
+    )
+}
+
 pub(crate) fn host() -> Option<&'static Host> {
     HOST.get_or_init(|| match create() {
         Ok(host) => Some(host),

@@ -7,7 +7,7 @@ use std::ffi::c_void;
 use windows_sys::Wdk::System::Threading::{
     NtQueryInformationThread, ThreadBasicInformation, ThreadQuerySetWin32StartAddress,
 };
-use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE, LocalFree};
+use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, INVALID_HANDLE_VALUE, LocalFree};
 use windows_sys::Win32::System::Diagnostics::Debug::{
     CONTEXT, CONTEXT_FULL_AMD64, GetThreadContext,
 };
@@ -15,8 +15,8 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
 };
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcessId, GetCurrentThreadId, GetThreadDescription, OpenThread, ResumeThread,
-    SuspendThread, THREAD_GET_CONTEXT, THREAD_QUERY_INFORMATION, THREAD_SUSPEND_RESUME,
+    GetCurrentProcessId, GetCurrentThreadId, GetThreadDescription, GetThreadTimes, OpenThread,
+    ResumeThread, SuspendThread, THREAD_GET_CONTEXT, THREAD_QUERY_INFORMATION, THREAD_SUSPEND_RESUME,
 };
 
 use crate::crash::{MAX_FRAMES, locate, unwind_checks_enabled, unwind_into};
@@ -97,35 +97,72 @@ pub(crate) fn other_threads() -> Vec<u32> {
     ids
 }
 
-/// Prints every other thread's stack to stderr. Each thread is suspended
-/// only while its context is read and unwound into a buffer allocated
-/// beforehand (it may hold the heap lock).
+/// Opens one thread of this process for a stack read (`None` when it is
+/// gone or not accessible).
+pub(crate) fn open_thread(id: u32) -> Option<HANDLE> {
+    // SAFETY: opens a thread of our own process.
+    let thread = unsafe {
+        OpenThread(
+            THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION,
+            0,
+            id,
+        )
+    };
+    (!thread.is_null()).then_some(thread)
+}
+
+/// Closes a thread [`open_thread`] opened.
+pub(crate) fn close_thread(thread: HANDLE) {
+    // SAFETY: we opened it.
+    unsafe { CloseHandle(thread) };
+}
+
+/// The thread's kernel and user CPU time so far, in 100 ns units (`None` if
+/// the query fails: unknown, not zero).
+pub(crate) fn cpu_time(thread: HANDLE) -> Option<u64> {
+    // SAFETY: the four times are written by the call.
+    unsafe {
+        let (mut creation, mut exit, mut kernel, mut user) = (
+            std::mem::zeroed::<FILETIME>(),
+            std::mem::zeroed::<FILETIME>(),
+            std::mem::zeroed::<FILETIME>(),
+            std::mem::zeroed::<FILETIME>(),
+        );
+        if GetThreadTimes(thread, &mut creation, &mut exit, &mut kernel, &mut user) == 0 {
+            return None;
+        }
+        let of = |time: &FILETIME| (u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime);
+        Some(of(&kernel) + of(&user))
+    }
+}
+
+/// The thread's stack as report lines: its name, start and priority, then
+/// each frame's `module+rva` (top first). The thread is suspended only while
+/// its context is read and unwound into a buffer allocated beforehand (it may
+/// hold the heap lock).
+pub(crate) fn stack_text(id: u32, thread: HANDLE) -> String {
+    let (frames, (priority, base, affinity)) = frames_of(thread);
+    let name = name_of(thread);
+    let mut text = format!(
+        "  thread {id} \"{name}\" start {} priority {priority} (base {base}) affinity {affinity:#x}\n",
+        locate(start_of(thread))
+    );
+    for (i, pc) in frames.into_iter().enumerate() {
+        text.push_str(&format!("    #{i:<2} {}\n", locate(pc as usize)));
+    }
+    text
+}
+
+/// Prints every other thread's stack to stderr.
 pub fn dump_stacks() {
     let ids = other_threads();
     eprintln!("VIctory: stacks of {} threads", ids.len());
     for id in ids {
-        // SAFETY: opens a thread of our own process.
-        let thread = unsafe {
-            OpenThread(
-                THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION,
-                0,
-                id,
-            )
-        };
-        if thread.is_null() {
+        let Some(thread) = open_thread(id) else {
             continue;
-        }
-        let (frames, (priority, base, affinity)) = frames_of(thread);
-        eprintln!(
-            "  thread {id} \"{}\" start {} priority {priority} (base {base}) affinity {affinity:#x}",
-            name_of(thread),
-            locate(start_of(thread))
-        );
-        for (i, pc) in frames.into_iter().enumerate() {
-            eprintln!("    #{i:<2} {}", locate(pc as usize));
-        }
-        // SAFETY: we opened it.
-        unsafe { CloseHandle(thread) };
+        };
+        eprint!("{}", stack_text(id, thread));
+        close_thread(thread);
     }
 }
 

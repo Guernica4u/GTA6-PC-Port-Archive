@@ -821,6 +821,13 @@ pub fn run(
     // frames stop (VICTORY_DUMP, VICTORY_HANG_DUMP).
     victory_loader::write_dumps_to(temp.with_file_name("dumps"));
     victory_loader::watch_for_hangs(victory_hle::frames_begun);
+    // On a freeze (VICTORY_FREEZE, default 15 s without a present): one report
+    // naming what still runs, what each queue waits on and the last D3D12 call.
+    victory_loader::freeze::watch_for_freezes(
+        victory_gpu::frames_presented,
+        victory_gpu::freeze_snapshot,
+        temp.clone(),
+    );
     // What ends the process when nothing can be allocated (the commit limit
     // reached), a stack overflow, or the console closed: to both logs.
     victory_core::last_words::init(Some(&temp.with_file_name("crashes.log")));

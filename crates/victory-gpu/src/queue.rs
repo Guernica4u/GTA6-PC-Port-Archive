@@ -581,6 +581,8 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
         return;
     }
     let _called = crate::timeline::span("the title's ExecuteCommandLists");
+    #[cfg(windows)]
+    crate::lastop::note(1);
     #[cfg(all(windows, feature = "diagnostics"))]
     crate::timeline::title_thread();
     #[cfg(windows)]
@@ -820,6 +822,8 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
     }
     let _called = crate::timeline::span("the title's queue Signal");
     #[cfg(windows)]
+    crate::lastop::note(2);
+    #[cfg(windows)]
     if behind::on() && !this.is_null() {
         behind::signal(this, fence, value);
         return S_OK;
@@ -850,6 +854,8 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
         return E_INVALIDARG;
     }
     let _called = crate::timeline::span("the title's queue Wait");
+    #[cfg(windows)]
+    crate::lastop::note(3);
     #[cfg(windows)]
     if !this.is_null() {
         let now = crate::fence::completed(fence);
@@ -996,7 +1002,7 @@ pub(crate) fn title_presents() -> u64 {
     FRAMES.load(Ordering::Relaxed)
 }
 
-#[cfg(feature = "diagnostics")]
+/// The title's presents so far, for the freeze report.
 pub(crate) fn presented() -> u64 {
     FRAMES.load(Ordering::Relaxed)
 }
@@ -1016,6 +1022,8 @@ extern "system" fn present(
     #[cfg(all(windows, feature = "diagnostics"))]
     crate::copystat::present_begins();
     let called = crate::timeline::span("the title's Present");
+    #[cfg(windows)]
+    crate::lastop::note(4);
     #[cfg(all(windows, feature = "diagnostics"))]
     crate::timeline::title_thread();
     // Submissions sent to the card and not waited for are settled first,
@@ -1451,6 +1459,57 @@ const QUEUE_SLOTS: usize = 44;
 
 static FUNCTIONS: Table<QUEUE_SLOTS> = Table(queue_table(false));
 static NEWER_FUNCTIONS: Table<QUEUE_SLOTS> = Table(queue_table(true));
+
+
+/// What each title queue with held work is waiting on, for the freeze report.
+/// Read-only and `try_lock`-based: a frozen thread may hold a lock, and the
+/// report says so instead of hanging.
+#[cfg(windows)]
+pub(crate) fn waiting_summary() -> String {
+    let Ok(waiting) = WAITING.try_lock() else {
+        return "  (the queue list is being changed by a frozen thread)\n".to_owned();
+    };
+    if waiting.is_empty() {
+        return "  no queue holds anything back\n".to_owned();
+    }
+    let mut out = String::new();
+    for &queue in waiting.iter() {
+        let queue = queue as *const Queue;
+        // SAFETY: the address is one the registry put there: a live queue.
+        let held = unsafe { (*queue).held.try_lock() };
+        let Ok(held) = held else {
+            out.push_str("  a queue's held work is being changed by a frozen thread\n");
+            continue;
+        };
+        if held.is_empty() {
+            continue;
+        }
+        for item in held.iter() {
+            match item {
+                Held::Wait(_, value) => {
+                    out.push_str(&format!("  a queue waits for a fence to reach {value}\n"));
+                }
+                Held::Signal(_, value) => {
+                    out.push_str(&format!("  a queue has a signal for {value} due\n"));
+                }
+                Held::Value(_) => {
+                    out.push_str("  a queue waits for a memory value the GPU will write\n");
+                }
+                Held::Run(lists, order) => {
+                    out.push_str(&format!(
+                        "  a queue holds {} submissions ({} lists) that have not run\n",
+                        lists.len(),
+                        order.len()
+                    ));
+                }
+            }
+        }
+    }
+    if out.is_empty() {
+        out.push_str("  no queue holds anything back\n");
+    }
+    out
+}
 
 #[cfg(test)]
 mod tests {

@@ -607,7 +607,8 @@ frame generation (FSR / DLSS) works on the HDR10 swap chain.
 | What | Where |
 |---|---|
 | Run logs (`-Log`) | `%LOCALAPPDATA%\revictory\logs\play-*.log` |
-| Bug-report bundle (`victory zip-logs`) | `%LOCALAPPDATA%\revictory\logs\victory-logs-<stamp>.zip`: the three newest play logs and the launcher log, overlay/launcher settings, `victory.toml`, the title's crash log and a system summary, with the Windows user name and user paths replaced by `<user>` (crash dumps are listed, not bundled; `--out <folder>` picks the folder; nothing is uploaded) |
+| Bug-report bundle (`victory zip-logs`) | `%LOCALAPPDATA%\revictory\logs\victory-logs-<stamp>.zip`: the three newest play logs and the launcher log, overlay/launcher settings, `victory.toml`, the title's crash log, any freeze report and a system summary (graphics card, console mode, minutes played, last fps, last memory, last error, reporter), with the Windows user name and user paths replaced by `<user>` (crash dumps are listed, not bundled; `--out <folder>` picks the folder; `--reporter <name>` is remembered; nothing is uploaded) |
+| Freeze report (`VICTORY_FREEZE`, default 15 s, 0 off) | On 15 s without a presented frame: `<data>/<title id>/temp/freeze-<unix>-<pid>.txt` names the threads still burning CPU (one = stuck loop, none = deadlock), each title queue's held work, the card side's waits and the last title-facing D3D12 call, and the same text goes to `crashes.log`; the user sees one warning line and can attach the file from `victory zip-logs` |
 | Crash records & minidumps (`VICTORY_HANG_DUMP`, `VICTORY_DUMP=0\|full`) | `%LOCALAPPDATA%\revictory\data\<title id>\` |
 | Overlay & launcher settings | `%LOCALAPPDATA%\revictory\overlay.txt` / `launcher.txt` |
 | Shader & pipeline caches | `cache_dir` in `victory.toml` (default `%LOCALAPPDATA%\revictory\cache`) |
