@@ -62,20 +62,21 @@
 //!      so SafeZone containers lay out in virtual 4K space instead of
 //!      double-scaling under `root+0x108`.
 //! - **Split interface plane (opt-in).** `VICTORY_SPLIT_UI_4K=1` at
-//!   `1920x1080` or `1280x720` also writes `video/uiResolution = 3840x2160`
-//!   and `video/uiOverlay = true` into the settings (`+0x1ec`/`+0x1e8`) and
-//!   grows the Series X back-buffer pool to 82 MiB, so the title presents its
-//!   4K interface as a second plane and `victory_gpu::compose` downsamples it
-//!   onto the output-size scene (the SlaktarnVI `VICTORY_UI_PLANE` layout,
-//!   ported from closed PR #79). The root size from
-//!   [`ui_root_scale_for`] still lays the interface out at 4K, and the map
-//!   family follows that interface size ([`map_layout`]): the screen map is
-//!   laid out at 3840x2160 like the plane it draws into, and the pause-map
-//!   cursor needs no move into a scaled space. It is off by
-//!   default: the one-plane root-size path is the default fix, and the split
-//!   path is an alternative presentation that needs an A/B. `2560x1440`
-//!   (1.5x) is not supported: the 61-byte `OUTPUT` site has no room for a
-//!   non-integer `lea`, so it stays on the one-plane path.
+//!   `1920x1080`, `1280x720` or `2560x1440` also writes
+//!   `video/uiResolution = 3840x2160` and `video/uiOverlay = true` into the
+//!   settings (`+0x1ec`/`+0x1e8`) and grows the Series X back-buffer pool to
+//!   82 MiB (112 MiB at 1440p), so the title presents its 4K interface as a
+//!   second plane and `victory_gpu::compose` downsamples it onto the
+//!   output-size scene (the SlaktarnVI `VICTORY_UI_PLANE` layout, ported from
+//!   closed PR #79). The root size from [`ui_root_scale_for`] still lays the
+//!   interface out at 4K, and the map family follows that interface size
+//!   ([`map_layout`]): the screen map is laid out at 3840x2160 like the plane
+//!   it draws into, and the pause-map cursor needs no move into a scaled
+//!   space. It is off by default: the one-plane root-size path is the default
+//!   fix, and the split path is an alternative presentation that needs an
+//!   A/B. 1440p is the same 4K plane at 1.5x, written with a whole-site
+//!   patch (the 1080p/720p 35-byte prefix has no `lea` for it; see
+//!   [`ui_plane`]).
 //! - **Render scale.** The upscaler the title picks (+0x7e93f0: 6, its own,
 //!   except on Series S with a flag, 7, AMD FidelityFX) gives the render
 //!   size from the output size (+0x7e92f0 → the upscaler's +0x50 method):
@@ -699,8 +700,8 @@ pub fn map_cursor_ui_transform(width: u32, height: u32) -> Option<(f32, f32, f32
 /// ([`ui_plane::interface_size`]).
 ///
 /// The map draws into the plane that carries the interface. With the split
-/// plane on, that plane is the interface (`3840x2160` at 1080p/720p), so the
-/// map takes the interface size: its blips, its target and its physical
+/// plane on, that plane is the interface (`3840x2160` at 1080p/720p/1440p), so
+/// the map takes the interface size: its blips, its target and its physical
 /// cursor pixels are all in the 4K plane, and the cursor transform into the
 /// centered `3840x2160` safezone is the identity (`None`, so the cursor
 /// patches stay off). Off, the map follows the output, as
@@ -1058,11 +1059,12 @@ pub fn ui_root_code(width: u32, height: u32) -> Vec<u8> {
 /// `fsr_4k` has already patched the upscaler picker and FidelityFX scale).
 /// Output resolution (`VICTORY_OUTPUT`) and the ultrawide aspect-ratio patch
 /// (`VICTORY_ULTRAWIDE`) are always applied regardless of upscaler mode.
-/// With `VICTORY_SPLIT_UI_4K=1` the 1080p/720p output patch instead gives the
-/// interface a 4K plane of its own (see [`ui_plane`]) when the three sites it
-/// touches are the expected bytes. The map family then follows the interface
-/// plane ([`map_layout`]): the screen map is laid out at 3840x2160 like the
-/// plane it draws into, and the pause-map cursor needs no scaled-space move.
+/// With `VICTORY_SPLIT_UI_4K=1` the 1080p/720p/1440p output patch instead
+/// gives the interface a 4K plane of its own (see [`ui_plane`]) when the
+/// three sites it touches are the expected bytes. The map family then follows
+/// the interface plane ([`map_layout`]): the screen map is laid out at
+/// 3840x2160 like the plane it draws into, and the pause-map cursor needs no
+/// scaled-space move.
 ///
 /// `own_interface`: the title fits its interface to the output itself, so
 /// the interface scale ([`ui_scale_for_output`]) is not written, nor the
@@ -1099,11 +1101,12 @@ pub unsafe fn apply_asked(base: usize, size: usize, allow_upscaler_override: boo
             let value = format!("{w}x{h} scene, 3840x2160 interface");
             // `requested` checked above, so the patch exists.
             let code = ui_plane::output_code(w, h).expect("split output has a patch");
+            let pool_bytes = ui_plane::split_pool_bytes((w, h));
             asked.push((&POOL_CHECK, pool_check_code(), value.clone()));
             asked.push((
                 &POOL_SIZE,
-                pool_size_code(ui_plane::SPLIT_POOL_BYTES),
-                format!("{} MiB for {value}", ui_plane::SPLIT_POOL_BYTES >> 20),
+                pool_size_code(pool_bytes),
+                format!("{} MiB for {value}", pool_bytes >> 20),
             ));
             asked.push((&OUTPUT, code, value));
         } else {
@@ -1267,6 +1270,11 @@ mod tests {
         assert_eq!(map_layout((1920, 1080), Some((3840, 2160))), ((3840, 2160), None));
         // 720p split: the same interface plane.
         assert_eq!(map_layout((1280, 720), Some((3840, 2160))), ((3840, 2160), None));
+        // 1440p split: the same native 4K plane (1.5x), so the map is 4K too.
+        let interface_1440 = ui_plane::interface_size((2560, 1440))
+            .expect("1440p carries the native 4K interface plane");
+        assert_eq!(interface_1440, (3840, 2160));
+        assert_eq!(map_layout((2560, 1440), Some(interface_1440)), ((3840, 2160), None));
         // Off (the default): the output size as today, with the cursor moved
         // from physical output pixels into the 3840x2160 safezone (the
         // interface scale, 2x at 1080p).
