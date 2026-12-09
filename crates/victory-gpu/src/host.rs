@@ -5395,6 +5395,7 @@ fn late_line(frames: f64) {
 }
 
 pub(crate) mod aside;
+pub(crate) mod async_sched;
 pub(crate) mod gpu_timings;
 pub mod awake;
 mod card_steps;
@@ -6389,15 +6390,28 @@ impl Host {
                     let mut sent = Vec::new();
                     let mut transitioned = Vec::new();
                     let drawing_for_upq = (!defer_sync).then_some(&self.queue);
+                    // With `upq` (or the async schedule, which is `upq`'s
+                    // path budgeted): the copy queue takes the bytes.
+                    let copy_queue = upq::on() || async_sched::on();
                     if let Some(own) = &own {
                         // With `upq`: the submission's own memory (the PC's)
                         // comes whole into a buffer of ours in the card's on
-                        // the copy queue; the sends come from there.
-                        if looks.is_none() && upq::on() {
+                        // the copy queue; the sends come from there. With
+                        // `VICTORY_ASYNC_SCHED` the schedule admits the batch
+                        // against the frame's budget; a batch it turns down is
+                        // recorded into the list, as without `upq`.
+                        if looks.is_none() && copy_queue {
                             let (memory, used) = own.source();
-                            if let Some((slot, wait)) = upq::send_with_wait(self, drawing_for_upq, &[(memory, 0, memory, used)], |_, _, _| {}) {
-                                up = Some(slot);
-                                up_wait = wait;
+                            let admitted = async_sched::admit_upload(used);
+                            if admitted.copy() {
+                                if let Some((slot, wait)) =
+                                    upq::send_with_wait(self, drawing_for_upq, &[(memory, 0, memory, used)], |_, _, _| {})
+                                {
+                                    up = Some(slot);
+                                    up_wait = wait;
+                                } else {
+                                    admitted.refused();
+                                }
                             }
                         }
                         let from = up.as_ref().and_then(upq::Slot::bounce);
@@ -6405,8 +6419,11 @@ impl Host {
                     }
                     // With `upq`: the PC's bytes come into a buffer of ours
                     // on the copy queue, and this list copies them from
-                    // there (the card's memory), after a wait for that.
-                    if own.is_none() && looks.is_none() && upq::on() {
+                    // there (the card's memory), after a wait for that. With
+                    // `VICTORY_ASYNC_SCHED` the schedule admits the batch
+                    // against the frame's budget; a batch it turns down is
+                    // recorded into the list, as without `upq`.
+                    if own.is_none() && looks.is_none() && copy_queue {
                         let sides: Vec<_> = dirty.iter().map(|(shadow, _)| shadow.card_sides()).collect();
                         let mut ranges: Vec<upq::Range<'_>> = Vec::new();
                         let mut card_offsets: Vec<u64> = Vec::new();
@@ -6419,12 +6436,18 @@ impl Host {
                                 }
                             }
                         }
-                        if let Some((slot, wait)) = upq::send_with_wait(self, drawing_for_upq, &ranges, |i, bounce, at| {
-                            let (card, offset, _, bytes) = ranges[i];
-                            list.CopyBufferRegion(card, card_offsets[i] + offset, bounce, at, bytes);
-                        }) {
-                            up = Some(slot);
-                            up_wait = wait;
+                        let bytes: u64 = ranges.iter().map(|r| r.3).sum();
+                        let admitted = async_sched::admit_upload(bytes);
+                        if admitted.copy() {
+                            if let Some((slot, wait)) = upq::send_with_wait(self, drawing_for_upq, &ranges, |i, bounce, at| {
+                                let (card, offset, _, bytes) = ranges[i];
+                                list.CopyBufferRegion(card, card_offsets[i] + offset, bounce, at, bytes);
+                            }) {
+                                up = Some(slot);
+                                up_wait = wait;
+                            } else {
+                                admitted.refused();
+                            }
                         }
                     }
                     for (shadow, ranges) in &dirty {

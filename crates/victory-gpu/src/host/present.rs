@@ -396,6 +396,7 @@ impl Meter {
             crate::queue::behind_line(frames);
             card_clock_line(frames, ms);
             upq::line(frames);
+            super::async_sched::line(frames);
             rec::line(frames);
             skip_empty_line(frames);
             joints::line(frames);

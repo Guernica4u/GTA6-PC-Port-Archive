@@ -1560,6 +1560,9 @@ fn read_back(
             .CopyTextureRegion((&raw const to).cast(), 0, 0, 0, (&raw const from).cast(), host_box)
     };
     list.defer_read_back(buffer, data, [row as usize, rows as usize, pitch as usize]);
+    // Counted and planned by the async schedule (`VICTORY_ASYNC_SCHED=1`);
+    // the copy itself stays in this list in this slice (its docs say why).
+    crate::host::async_sched::note_readback(bytes);
     Ok(())
 }
 

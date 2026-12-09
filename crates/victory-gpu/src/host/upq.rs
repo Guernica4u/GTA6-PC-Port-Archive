@@ -129,6 +129,8 @@ pub(super) struct Slot {
     bounce: Option<(ID3D12Resource, u64)>,
     /// When its submission came back (`crate::host::now_ms`).
     used: u64,
+    /// The bytes it sent up, for the async schedule's in-flight bound.
+    bytes: u64,
 }
 
 // SAFETY: free-threaded D3D12 objects, used by one submission at a time.
@@ -197,7 +199,7 @@ fn make_slot(device: &ID3D12Device) -> Option<Slot> {
             let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY)?;
             let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &allocator, None)?;
             list.Close()?;
-            Ok(Slot { allocator, list, bounce: None, used: 0 })
+            Ok(Slot { allocator, list, bounce: None, used: 0, bytes: 0 })
         })()
         .ok()
     }
@@ -318,6 +320,7 @@ pub(super) unsafe fn send_with_wait(
         STATS[3].fetch_add(1, Relaxed);
         return None;
     }
+    slot.bytes = total;
     let wait = if let Some(drawing) = drawing {
         // SAFETY: a fence of ours that the copy queue signals.
         if let Err(e) = unsafe { drawing.Wait(&q.fence, q.sent) } {
@@ -345,6 +348,10 @@ pub(super) unsafe fn send_with_wait(
 /// A plan's slot, back once its submission has run.
 pub(super) fn give_back(mut slot: Slot) {
     slot.used = super::now_ms();
+    // The async schedule's in-flight bytes no longer hold these (a no-op
+    // without it).
+    super::async_sched::upload_done(slot.bytes);
+    slot.bytes = 0;
     let mut guard = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(Some(q)) = guard.as_mut() {
         q.free.push(slot);
