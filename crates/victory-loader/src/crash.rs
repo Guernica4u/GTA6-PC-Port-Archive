@@ -504,6 +504,21 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
 pub unsafe fn report_unhandled(info: *const EXCEPTION_POINTERS) {
     // SAFETY: forwarded from the caller.
     unsafe { report("unhandled exception", info, true) };
+    if let Some(hook) = ON_UNHANDLED.get() {
+        hook();
+    }
+}
+
+/// What runs after an unhandled exception is reported, as the process ends
+/// ([`set_on_unhandled`]).
+static ON_UNHANDLED: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
+
+/// Runs `hook` once an unhandled exception is reported, before the process
+/// ends: for what the hardware should not be left in (a pad's motors running,
+/// its triggers stiff). It must take no lock another thread may hold and
+/// must not wait.
+pub fn set_on_unhandled(hook: fn()) {
+    let _ = ON_UNHANDLED.set(hook);
 }
 
 /// The bytes at `at` as hex, as many as the longest x86 instruction (15),

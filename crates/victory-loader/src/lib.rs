@@ -100,6 +100,7 @@ mod windows;
 #[cfg(windows)]
 pub use crash::{
     locate, log_crash, log_crashes_to, note_title_output, report_crashes, report_unhandled,
+    set_on_unhandled,
 };
 #[cfg(windows)]
 pub use minidump::{watch_for_hangs, write_dumps_to};

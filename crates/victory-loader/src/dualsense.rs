@@ -445,7 +445,7 @@ mod host {
     impl Handle {
         /// Opens the NUL-terminated `path` for reading and writing, shared,
         /// so the input reader (`gameinput`'s HID pads) keeps its own handles.
-        fn open(path: &[u16]) -> Option<Handle> {
+        pub(super) fn open(path: &[u16]) -> Option<Handle> {
             // SAFETY: a NUL-terminated path.
             let h = unsafe {
                 CreateFileW(
@@ -642,7 +642,64 @@ const RETRY: std::time::Duration = std::time::Duration::from_secs(2);
 #[cfg(windows)]
 const SPEAKER_RETRY: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// Opens the first Sony pad, if one is connected.
+/// What the pad is left with when we let it go (at its connection, and as the
+/// process ends): both triggers free on a DualSense (a DualShock 4 has no
+/// adaptive triggers), and, at the end, the light bar back to the default
+/// colour. A DualSense keeps a trigger effect until it is told otherwise, so
+/// without this a quit or a crash in a car left R2 stiff until the pad was
+/// unplugged (after gamingwithhomie/larp bb3ce1d and 0152f15).
+pub fn released(kind: Kind, light_bar: Option<[u8; 3]>) -> Output {
+    Output {
+        triggers: match kind {
+            Kind::DualSense => [Some(Trigger::Off), Some(Trigger::Off)],
+            Kind::DualShock4 => [None, None],
+        },
+        light_bar,
+    }
+}
+
+/// Whether the output thread runs (`VICTORY_DUALSENSE` / `VICTORY_DUALSHOCK`):
+/// only then is the pad ours to release at the end.
+#[cfg(windows)]
+static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The pad the output thread opened last: its NUL-terminated path and what it
+/// is, for [`release_for_exit`] (which then needs no device search, so it is
+/// safe to call as a crash ends the process).
+#[cfg(windows)]
+static OPEN_PAD: Mutex<Option<(Vec<u16>, Device)>> = Mutex::new(None);
+
+/// Lets the pad go as the process ends ([`released`]): opens the pad the
+/// output thread uses for one report of its own, so a write that thread has
+/// in hand does not hold this up. Once only; nothing if the output thread
+/// never ran or found no pad, and nothing waits for a lock another thread
+/// holds.
+#[cfg(windows)]
+pub fn release_for_exit() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static DONE: AtomicBool = AtomicBool::new(false);
+    if !STARTED.load(Ordering::Acquire) || DONE.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let Ok(open) = OPEN_PAD.try_lock() else {
+        return;
+    };
+    let Some((path, d)) = open.as_ref() else {
+        return;
+    };
+    let Some(mut handle) = host::Handle::open(path) else {
+        return;
+    };
+    let out = released(d.kind, Some(LIGHT_BAR_DEFAULT));
+    match handle.write(&report_for(d, &out, 0, false)) {
+        Ok(()) => tracing::info!("Sony pad: triggers released and light bar reset at exit"),
+        Err(e) => tracing::warn!(error = %e, "Sony pad: could not release the triggers at exit"),
+    }
+}
+
+/// Opens the first Sony pad, if one is connected, and frees its triggers
+/// ([`released`]): an effect a run before this one left (a crash, or a quit
+/// through another path) is not kept.
 #[cfg(windows)]
 fn open() -> Option<(Device, host::Handle)> {
     let (d, mut handle) = host::open_first()?;
@@ -655,6 +712,14 @@ fn open() -> Option<(Device, host::Handle)> {
             Err(e) => tracing::warn!(error = %e, "Sony pad: could not enable the internal speaker"),
         }
     }
+    if matches!(d.kind, Kind::DualSense) {
+        let out = released(d.kind, None);
+        if let Err(e) = handle.write(&report_for(&d, &out, 0, speaker_enabled())) {
+            tracing::warn!(error = %e, "Sony pad: could not free the triggers on connecting");
+        }
+    }
+    let path: Vec<u16> = d.path.encode_utf16().chain([0]).collect();
+    *OPEN_PAD.lock().unwrap_or_else(|e| e.into_inner()) = Some((path, d.clone()));
     tracing::info!(
         path = %d.path,
         kind = ?d.kind,
@@ -719,6 +784,7 @@ pub fn report_for(d: &Device, out: &Output, seq: u8, speaker: bool) -> Vec<u8> {
 #[cfg(windows)]
 pub fn start() {
     const NONE: &str = "Sony pad: no DualSense or DualShock 4 found over HID; light bar and trigger effects are not shown";
+    STARTED.store(true, std::sync::atomic::Ordering::Release);
     let spawned = std::thread::Builder::new()
         .name("victory-sony-pad".into())
         .spawn(|| {
@@ -823,6 +889,25 @@ pub fn start() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Letting a DualSense go frees both triggers (mode 0x05, flagged valid
+    /// so the pad takes it) and leaves the light bar to what is asked; a
+    /// DualShock 4 has no triggers to free.
+    #[test]
+    fn a_released_dualsense_has_both_triggers_free() {
+        let out = released(Kind::DualSense, Some(LIGHT_BAR_DEFAULT));
+        assert_eq!(out.triggers, [Some(Trigger::Off), Some(Trigger::Off)]);
+        assert_eq!(out.light_bar, Some(LIGHT_BAR_DEFAULT));
+        let c = common(&out);
+        assert_eq!(c[0] & 0x0c, 0x0c, "both trigger fields valid");
+        assert_eq!((c[10], c[21]), (0x05, 0x05), "R2 and L2 off");
+        assert_eq!(c[1] & 0x04, 0x04, "light bar valid");
+        // At connection the light bar is not touched.
+        let at_connect = common(&released(Kind::DualSense, None));
+        assert_eq!(at_connect[1] & 0x04, 0);
+        let ds4 = released(Kind::DualShock4, Some(LIGHT_BAR_DEFAULT));
+        assert_eq!(ds4.triggers, [None, None]);
+    }
 
     #[test]
     fn trigger_encodings() {
