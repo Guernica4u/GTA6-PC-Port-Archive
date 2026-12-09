@@ -6,7 +6,8 @@
 # - No damage: no vehicles, no falls, no combat; the player is put on foot at a
 #   known safe spot, and the run uses the isolated bench save/data directory
 #   (VICTORY_DATA_DIR under runs\bench-data), never the user's real profile.
-# - One measured pass, no warm-up lap, no repeated directions.
+# - One measured out-and-back pass along the street, no warm-up lap: each leg
+#   matches the length/time of one fast-bench way (20 s), at human speed.
 #
 # Purpose: gates for features that are NOT about streaming throughput
 # (stand-ins, frame pipelining, page locking, cache behaviour), where the street
@@ -52,7 +53,8 @@ name = "camera_level"
 seconds = 0.25
 ry = 1.0
 
-# Stationary: the stand-ins/updates run on a fixed view.
+# Stationary: the stand-ins/updates run on a fixed view (8 s), then the slow
+# out-and-back (20 s + 20 s at 1.5 m/s).
 [[step]]
 type = "measure"
 name = "steady_idle"
@@ -62,18 +64,39 @@ seconds = 8.0
 # Slow pass back down the street: explicit street coordinates along the road axis
 # (west from the spot, the reverse of the street route's east leg), ground level
 # z_offset 0, human walking speed 1.5 m/s for 15 m = 10 s.
+# Slow out-and-back along the street: each leg is the length of one fast-bench
+# way (30 m at human walking speed 1.5 m/s = 20 s), ground level z_offset 0,
+# explicit street coordinates on the road axis (east out, west back). No
+# vehicles, no falls, no collision changes, no damage.
 [[step]]
 type = "glide"
-name = "steady_back"
+name = "steady_out"
 x = -661.28
 y = 477.1
 z = 3.3
-to_x = -676.28
+to_x = -631.28
 to_y = 477.1
 to_z = 3.3
 z_offset = 0.0
 speed = 1.5
-distance = 15.0
+distance = 30.0
+settle_s = 0.0
+measure = true
+exit_vehicle = false
+free_move_s = 0.0
+
+[[step]]
+type = "glide"
+name = "steady_back"
+x = -631.28
+y = 477.1
+z = 3.3
+to_x = -661.28
+to_y = 477.1
+to_z = 3.3
+z_offset = 0.0
+speed = 1.5
+distance = 30.0
 settle_s = 0.0
 measure = true
 exit_vehicle = false
