@@ -11,6 +11,7 @@ mod last_run;
 mod overrides;
 mod pagefile;
 mod profile_dialog;
+mod resume;
 mod shader_pack;
 mod support;
 mod window;
@@ -27,6 +28,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use anyhow::{Context, Result};
 use choices::Choices;
+use resume::{CacheManifest, Record};
 use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND};
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
@@ -40,8 +42,8 @@ use windows_sys::Win32::System::Threading::{
     PROCESS_INFORMATION, STARTUPINFOW, WaitForSingleObject,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, BringWindowToTop, FindWindowW, GetWindowThreadProcessId, IsIconic,
-    SW_RESTORE, SW_SHOW, SetForegroundWindow, ShowWindow,
+    AllowSetForegroundWindow, BringWindowToTop, FindWindowW, GetWindowThreadProcessId, IsIconic, PostMessageW,
+    SW_RESTORE, SW_SHOW, SetForegroundWindow, ShowWindow, WM_APP,
 };
 
 const TITLE: &str = "game_scarlett_master.exe";
@@ -53,6 +55,8 @@ static BUSY: AtomicBool = AtomicBool::new(false);
 static CANCELLED: AtomicBool = AtomicBool::new(false);
 static PROBE_SEQ: AtomicU64 = AtomicU64::new(0);
 static ACTIVE_JOB: Mutex<Option<usize>> = Mutex::new(None);
+/// A quick resume's cache probe is done: the resume continues (`window.rs`).
+pub(super) const RESUME_READY: u32 = WM_APP + 9;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct CacheCounts {
@@ -218,14 +222,43 @@ fn cancel() {
 
 /// Checks shader & pipeline cache freshness asynchronously for `c`'s settings.
 fn probe_cache(window: HWND, c: Choices) {
+    probe_cache_after(window, c, false);
+}
+
+/// As [`probe_cache`]; with `resume`, the window is told when the result is in
+/// (`RESUME_READY`) so a quick resume can go on with the probed cache state.
+fn probe_cache_after(window: HWND, c: Choices, resume: bool) {
     let seq = PROBE_SEQ.fetch_add(1, Ordering::AcqRel) + 1;
     let target = window as usize;
     std::thread::spawn(move || {
         let health = probe_cache_sync(&c).unwrap_or(CacheHealth::Cold);
         if PROBE_SEQ.load(Ordering::Acquire) == seq {
             window::cache_updated(target as HWND, health);
+            if resume {
+                // SAFETY: a message to our own launcher window (gone: not delivered).
+                unsafe { PostMessageW(target as HWND, RESUME_READY, 0, 0) };
+            }
         }
     });
+}
+
+/// Probes the cache for the settings a quick resume has just applied; when the
+/// probe's result is in, `RESUME_READY` lets the window start the run with it
+/// (the same warm-first decision as the PLAY button).
+fn probe_for_resume(window: HWND, c: Choices) {
+    probe_cache_after(window, c, true);
+}
+
+/// The shader/pipeline cache manifest quick-resume records keep refs to (the
+/// two files `warm --check` reads; missing ones are an empty manifest).
+fn cache_manifest() -> CacheManifest {
+    let Ok(cfg) = victory_core::Config::load() else {
+        return CacheManifest::default();
+    };
+    let Ok(shaders) = cfg.cache_subdir("shaders") else {
+        return CacheManifest::default();
+    };
+    CacheManifest::read(&shaders, &shaders.with_file_name("pipelines"))
 }
 
 fn probe_cache_sync(c: &Choices) -> Result<CacheHealth> {
@@ -838,6 +871,9 @@ fn one(job: Job, step: usize, steps: usize, c: &Choices, window: HWND) -> Result
             let out = std::fs::File::create(&log_path)?;
             cmd.stdin(Stdio::null()).stdout(out.try_clone()?).stderr(out).creation_flags(CREATE_NO_WINDOW);
             let mut child = cmd.spawn().with_context(|| format!("{} could not be started", job.name()))?;
+            // The run started: keep the scenario so it can be resumed in one
+            // action (unless `VICTORY_QUICK_RESUME=0`).
+            note_launch_record_now(c, &home);
             let code = child.wait()?.code().unwrap_or(-1) as u32;
             // The in-game menu's "Restart game" leaves this code: start again.
             if !starts_again(code) {
@@ -861,6 +897,189 @@ fn keep(c: &Choices) -> Result<()> {
     std::fs::write(home.join("launcher.txt"), c.own())?;
     std::fs::write(home.join("overlay.txt"), c.menu(&read("overlay.txt")))?;
     Ok(())
+}
+
+/// Writes the quick-resume record of a run that has just started: the choices
+/// it is made with and the cache files it is checked against. `write` is the
+/// `VICTORY_QUICK_RESUME` switch: `false` writes nothing at all (the run is
+/// exactly the run it was before quick resume existed). Returns the record's
+/// path when one was written.
+fn note_launch_record(
+    c: &Choices,
+    home: &Path,
+    write: bool,
+    now_unix: u64,
+    cache: &CacheManifest,
+) -> Option<std::path::PathBuf> {
+    if !write {
+        return None;
+    }
+    let record = Record::of(c, cache, now_unix);
+    let path = resume::path_in(home);
+    match resume::save(&path, &record) {
+        Ok(()) => Some(path),
+        Err(e) => {
+            tracing::warn!(error = %e, "quick resume: the record could not be written");
+            None
+        }
+    }
+}
+
+/// [`note_launch_record`] with this process's switch and clock.
+fn note_launch_record_now(c: &Choices, home: &Path) {
+    let _ = note_launch_record(c, home, resume::enabled_now(), resume::unix_now(), &cache_manifest());
+}
+
+/// What a quick-resumed run gets: the record's choices with the current GPU
+/// vendor, a recorded adapter that is no longer installed left out (as
+/// [`kept`] does), and a save profile that no longer exists dropped to the
+/// Default one.
+fn resumed_choices(record: &Record) -> Choices {
+    let saved_adapter = record.choices.adapter.clone();
+    let active_gpu = selected_gpu(&saved_adapter);
+    let mut c = record.apply(active_gpu.as_ref().map(|gpu| gpu.vendor));
+    if !c.adapter.trim().is_empty()
+        && !detected_gpus().iter().any(|gpu| gpu.name.eq_ignore_ascii_case(c.adapter.trim()))
+    {
+        c.adapter.clear();
+        if let Some(gpu) = active_gpu {
+            c.apply_vendor_defaults(gpu.vendor);
+        }
+    }
+    let (_, profiles) = load_save_profiles(&c.exe);
+    if !victory_hle::profiles::is_default_name(&c.save_profile)
+        && !profiles.iter().any(|profile| profile.name.eq_ignore_ascii_case(&c.save_profile))
+    {
+        c.save_profile.clear();
+    }
+    c
+}
+
+/// The settings a run's preparation needs, exactly as the launcher's PLAY
+/// decides them from the probed cache.
+fn preparation_jobs(cache: CacheHealth, prepare: bool) -> Vec<Job> {
+    match cache {
+        CacheHealth::Checking => Vec::new(),
+        CacheHealth::Cold | CacheHealth::NeedsWork(_) => window::warm_jobs_for(cache),
+        CacheHealth::Warm(_) if prepare => vec![Job::Shaders, Job::WarmAll],
+        CacheHealth::Warm(_) => Vec::new(),
+    }
+}
+
+/// Runs one launcher preparation job (`shaders`/`warm`) with the run's own
+/// environment, in this process tree, and waits for it.
+fn run_cli_job(job: Job, c: &Choices, home: &Path, here: &Path) -> Result<()> {
+    let game = Path::new(&c.exe);
+    let dir = game.parent().filter(|p| p.is_dir()).context("The game's executable folder was not found.")?;
+    let env = job_env(job, c, dir, home, here, resume::unix_now())?;
+    let mut cmd = Command::new(std::env::current_exe()?);
+    cmd.args(job.arguments());
+    cmd.env_clear();
+    for (k, v) in env.values() {
+        cmd.env(k, v);
+    }
+    if !here.as_os_str().is_empty() {
+        cmd.current_dir(here);
+    }
+    cmd.stdin(Stdio::null());
+    let code = cmd.status()?.code().unwrap_or(-1) as u32;
+    anyhow::ensure!(code == 0, "{} failed with {code:#010X}", job.name());
+    Ok(())
+}
+
+/// `victory resume`: starts the last launcher run again from its quick-resume
+/// record - its choices re-applied to the launcher settings, the same
+/// environment and cache preparation a launcher PLAY uses, and the same game
+/// command. `dry_run` prints what would be started and starts nothing.
+/// `no_fallback` refuses a record that cannot be resumed instead of starting
+/// with the current launcher settings (the launcher's own fallback).
+pub(crate) fn resume_command(dry_run: bool, no_fallback: bool) -> Result<()> {
+    let home = home()?;
+    let here = here();
+    if !resume::enabled_now() {
+        anyhow::bail!("{}", resume::Why::Disabled);
+    }
+    let path = resume::path_in(&home);
+    let record = resume::load(&path).and_then(|record| {
+        if record.game_exists() {
+            Ok(record)
+        } else {
+            Err(resume::Why::MissingGame(record.game))
+        }
+    });
+    let record = match record {
+        Ok(record) => record,
+        Err(why) => {
+            if dry_run || no_fallback {
+                anyhow::bail!("quick resume is not possible: {why}");
+            }
+            eprintln!("Quick resume is not possible: {why}");
+            eprintln!("Starting with the current launcher settings instead.");
+            start_cli_run(None, &home, &here)?;
+            return Ok(());
+        }
+    };
+    if dry_run {
+        println!("Quick resume: {}", record.summary(resume::unix_now()));
+        println!("  record : {}", path.display());
+        println!("  game   : {}", record.game);
+        println!(
+            "  profile: {}",
+            victory_hle::profiles::display_name(&record.profile)
+        );
+        println!("  cache  : {}", record.cache.check(&cache_manifest()).line());
+        println!("  would start `victory run` with the recorded settings.");
+        return Ok(());
+    }
+    start_cli_run(Some(record), &home, &here)
+}
+
+/// Starts the run of `record` (or, with `None`, the current launcher settings
+/// as the fallback): its settings re-applied, its cache prepared, then the
+/// same `victory run` command the launcher's PLAY builds. A restarted run
+/// (the in-game menu's "Restart game") is a new run and is started too.
+fn start_cli_run(record: Option<Record>, home: &Path, here: &Path) -> Result<()> {
+    let c = match &record {
+        Some(record) => {
+            println!("Quick resume: {}", record.summary(resume::unix_now()));
+            println!("  record : {}", resume::path_in(home).display());
+            println!("  cache  : {}", record.cache.check(&cache_manifest()).line());
+            resumed_choices(record)
+        }
+        None => kept(),
+    };
+    if !Path::new(&c.exe).is_file() {
+        anyhow::bail!(
+            "the game's executable was not found ({}); locate it in the launcher first",
+            if c.exe.trim().is_empty() { "none chosen" } else { c.exe.as_str() }
+        );
+    }
+    if let Err(e) = keep(&c) {
+        eprintln!("warning: the settings could not be saved: {e:#}");
+    }
+    let game = Path::new(&c.exe);
+    let dir = game.parent().filter(|p| p.is_dir()).context("The game's executable folder was not found.")?;
+    let jobs = preparation_jobs(probe_cache_sync(&c).unwrap_or(CacheHealth::Cold), c.prepare);
+    for job in jobs {
+        println!("{} ...", job.name());
+        run_cli_job(job, &c, home, here)?;
+    }
+    println!("Starting {} ...", game.display());
+    let mut next: Option<Choices> = None;
+    loop {
+        let c = next.as_ref().unwrap_or(&c);
+        let env = job_env(Job::Play, c, dir, home, here, resume::unix_now())?;
+        let mut cmd = play_command(c, game, &env, here)?;
+        cmd.stdin(Stdio::null()).stdout(Stdio::inherit()).stderr(Stdio::inherit());
+        let mut child = cmd.spawn().with_context(|| format!("{} could not be started", Job::Play.name()))?;
+        note_launch_record_now(c, home);
+        let code = child.wait()?.code().unwrap_or(-1) as u32;
+        if !starts_again(code) {
+            anyhow::ensure!(code == 0, "the game ended with {code:#010X}");
+            return Ok(());
+        }
+        next = Some(kept());
+    }
 }
 
 /// Cached DXR 1.1 hardware ray-tracing capability probe per adapter name.
@@ -1189,5 +1408,84 @@ mod tests {
         let mut env_on = env_from(&c_on);
         apply_dxr11_standby(&mut env_on, &c_on, true);
         assert_eq!(env_on.get("VICTORY_HW_RT").map(|(_, v)| v.as_str()), Some("1"));
+    }
+
+    fn run_manifest() -> CacheManifest {
+        CacheManifest {
+            shader_build: "0123456789abcdef".to_owned(),
+            shader_count: "15000".to_owned(),
+            warm_heads: vec!["4e5f6a7b8c9d0e1f/kept".to_owned()],
+            warm_last: "4e5f6a7b8c9d0e1f/kept".to_owned(),
+        }
+    }
+
+    #[test]
+    fn the_launch_record_is_the_run_and_nothing_is_written_when_off() {
+        let home = tempfile::tempdir().unwrap();
+        let c = Choices {
+            exe: r"C:\Games\GTA VI\game_scarlett_master.exe".into(),
+            output: "3440x1440".into(),
+            save_profile: "Testing".into(),
+            extra: "VICTORY_A=1".into(),
+            ..Choices::default()
+        };
+        // Switched off: not a file, not a directory entry.
+        assert_eq!(note_launch_record(&c, home.path(), false, 42, &run_manifest()), None);
+        assert!(!home.path().join(resume::FILE).exists(), "the off path writes nothing");
+        // Switched on: the record is the run, with its cache refs.
+        let path = note_launch_record(&c, home.path(), true, 42, &run_manifest()).expect("record written");
+        let record = resume::load(&path).expect("the record reads back");
+        assert_eq!(record.choices, c);
+        assert_eq!(record.saved_unix, 42);
+        assert_eq!(record.game, c.exe);
+        assert_eq!(record.profile, "Testing");
+        assert_eq!(record.cache.shader_build, "0123456789abcdef");
+        assert_eq!(record.cache.warm_head, "4e5f6a7b8c9d0e1f/kept");
+    }
+
+    #[test]
+    fn a_record_on_disk_does_not_change_what_the_run_gets() {
+        // The quick-resume record is written beside the launch files, never
+        // read by a launch: with one present, a Play run's environment is the
+        // one it was before quick resume existed.
+        let dir = tempfile::tempdir().unwrap();
+        let game = dir.path().join(TITLE);
+        std::fs::write(&game, b"MZ").unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let here = here();
+        let c = Choices {
+            exe: game.to_string_lossy().into_owned(),
+            ray_tracing: true,
+            ..Choices::default()
+        };
+        let dir_of_game = game.parent().unwrap();
+        let before = job_env(Job::Play, &c, dir_of_game, home.path(), &here, 7).unwrap();
+        note_launch_record(&c, home.path(), true, 42, &run_manifest()).unwrap();
+        assert!(home.path().join(resume::FILE).is_file());
+        let after = job_env(Job::Play, &c, dir_of_game, home.path(), &here, 7).unwrap();
+        assert_eq!(before, after, "quick resume never touches a run's environment");
+    }
+
+    #[test]
+    fn preparation_is_the_play_buttons_warm_first_rule() {
+        let warm = CacheHealth::Warm(CacheCounts {
+            shaders_fresh: true,
+            shaders_any: true,
+            shaders_count: 1,
+            known_total: 1,
+            known_missing: 0,
+        });
+        assert_eq!(preparation_jobs(warm, false), Vec::new());
+        assert_eq!(preparation_jobs(warm, true), vec![Job::Shaders, Job::WarmAll]);
+        assert_eq!(preparation_jobs(CacheHealth::Cold, false), vec![Job::Shaders, Job::WarmAll]);
+        let stale = CacheHealth::NeedsWork(CacheCounts {
+            shaders_fresh: false,
+            shaders_any: true,
+            shaders_count: 1,
+            known_total: 2,
+            known_missing: 1,
+        });
+        assert_eq!(preparation_jobs(stale, false), vec![Job::Shaders, Job::WarmAll]);
+        assert_eq!(preparation_jobs(CacheHealth::Checking, true), Vec::new());
     }
 }

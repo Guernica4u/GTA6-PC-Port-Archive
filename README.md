@@ -155,7 +155,8 @@ running.
 Running `victory.exe` with no arguments opens the frameless **Tactical Slate** launcher
 (`v0.9.0`), designed to match the in-game `F1`/`F3` overlay and kept strictly in sync
 with `scripts\play.ps1` (enforced by unit tests). Navigate with `Q`/`E` (tabs), `Enter`
-(launch), and `Esc` (return to Play or close).
+(launch), `R` (resume the last run, see [Quick resume](#quick-resume)) and `Esc` (return
+to Play or close).
 
 - **Top command bar:** Displays `v0.9.0`, the 3 primary tabs (**Play**, **Settings**,
   **Profiles**), and a clickable **GPU selector pill** that auto-detects AMD vs NVIDIA,
@@ -194,6 +195,70 @@ with `scripts\play.ps1` (enforced by unit tests). Navigate with `Q`/`E` (tabs), 
 Shared settings persist in `%LOCALAPPDATA%\revictory\overlay.txt`, launcher preferences in
 `%LOCALAPPDATA%\revictory\launcher.txt`, and inherited `VICTORY_*` variables are cleared
 before launch to match `play.ps1`.
+
+### Quick resume
+
+`R` on the Play tab starts the last launcher run again; `victory resume` does the same
+from the command line:
+
+```powershell
+victory resume                # start the last run again, warming first when needed
+victory resume --dry-run      # show what would be started (and why it cannot be)
+victory resume --no-fallback  # refuse an unusable record instead of starting normally
+```
+
+When a launcher run actually starts (the title's process was spawned) the launcher
+writes `%LOCALAPPDATA%\revictory\resume.txt`: the game executable, the save profile,
+every display / upscaler / frame-generation / override choice, the time, and refs into
+the shader and pipeline cache. Resuming re-applies those choices (to memory and to the
+launcher's own files) and starts through the same path a PLAY click uses: the cache is
+checked again and translated/warmed first when it needs it. A record whose game is gone,
+whose file is corrupt, or that was written by another format version is explained and
+the current settings are started instead (`victory resume` exits with the reason;
+`--no-fallback` refuses even the launcher's normal-start fallback).
+
+| Setting | What it does |
+|---|---|
+| `VICTORY_QUICK_RESUME = '0'` | Turn quick resume off (also `'off'`/`'false'`/`'no'`): no `resume.txt` is written, `R` says quick resume is off, and `victory resume` exits with that reason. **On by default**; a run with it off is exactly the run it was before quick resume existed |
+
+**What it does not do:** this resumes the *launcher's run state*, not the title's
+in-memory game world. There is no save-state capture - memory, GPU state and the player's
+exact position are not written or restored; the game performs its normal boot and loads
+whatever the profile's last save holds. Console-style quick resume needs memory/GPU state
+capture and is out of scope for this slice. The record is also only written by the
+launcher (and `victory resume`); a direct `victory run` or `play.ps1` launch does not
+update it.
+
+The record is a versioned `key=value` file:
+
+```text
+version=1
+saved_unix=1765400400
+game=C:\Games\GTA VI\game_scarlett_master.exe
+profile=Testing
+cache_shader_build=0123456789abcdef
+cache_shader_count=15000
+cache_warm_head=4e5f6a7b8c9d0e1f/kept
+[launcher]
+exe=C:\Games\GTA VI\game_scarlett_master.exe
+output=3440x1440
+dlss=1
+...
+[menu]
+fsr_profile=quality
+fsr_version=4
+fsr_framegen=0
+frame_interval_ms=33.333
+```
+
+The `[launcher]` section is `launcher.txt`'s own state and `[menu]` is the in-game
+menu's (`overlay.txt`); unknown keys are ignored, the header's `game`/`profile` win over
+the sections, and a record of another `version` is refused with a message rather than
+guessed at. `cache_shader_build` is the translation key from `<cache>\shaders\last-build.txt`
+and `cache_warm_head` a `<fingerprint>/kept` manifest line from `<cache>\pipelines\warm-done.txt`;
+the resume check confirms those refs are still on disk (whether they are current for this
+translator/driver is what the normal `victory warm --check` probe decides on the launch
+path). Deleting `resume.txt` is always safe: the next launcher run writes a new one.
 
 ---
 
@@ -610,6 +675,7 @@ frame generation (FSR / DLSS) works on the HDR10 swap chain.
 | Bug-report bundle (`victory zip-logs`) | `%LOCALAPPDATA%\revictory\logs\victory-logs-<stamp>.zip`: the three newest play logs and the launcher log, overlay/launcher settings, `victory.toml`, the title's crash log and a system summary, with the Windows user name and user paths replaced by `<user>` (crash dumps are listed, not bundled; `--out <folder>` picks the folder; nothing is uploaded) |
 | Crash records & minidumps (`VICTORY_HANG_DUMP`, `VICTORY_DUMP=0\|full`) | `%LOCALAPPDATA%\revictory\data\<title id>\` |
 | Overlay & launcher settings | `%LOCALAPPDATA%\revictory\overlay.txt` / `launcher.txt` |
+| Quick-resume record | `%LOCALAPPDATA%\revictory\resume.txt` (safe to delete; see [Quick resume](#quick-resume)) |
 | Shader & pipeline caches | `cache_dir` in `victory.toml` (default `%LOCALAPPDATA%\revictory\cache`) |
 
 **Troubleshooting checklist:**

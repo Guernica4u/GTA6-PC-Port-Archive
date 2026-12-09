@@ -404,6 +404,25 @@ enum Command {
         #[arg(last = true)]
         title_args: Vec<String>,
     },
+    /// Start the last launcher run again from its quick-resume record: the same
+    /// game, save profile, display/upscaler/override choices, with its shader
+    /// and pipeline cache checked (and warmed first when it needs it).
+    ///
+    /// The record is written by the launcher when a run starts
+    /// (`%LOCALAPPDATA%\revictory\resume.txt`); `VICTORY_QUICK_RESUME=0` turns
+    /// both the record and this command off. This resumes the run's settings,
+    /// not the title's in-memory game world (there is no save-state capture).
+    #[cfg(windows)]
+    Resume {
+        /// Print what would be started (and why, when it cannot be) and start
+        /// nothing.
+        #[arg(long)]
+        dry_run: bool,
+        /// Refuse a record that cannot be resumed instead of starting with the
+        /// current launcher settings.
+        #[arg(long)]
+        no_fallback: bool,
+    },
     /// Run a captured frame's GPU work again (diagnostics builds; see
     /// docs/replay.md).
     #[cfg(all(windows, feature = "diagnostics"))]
@@ -552,9 +571,15 @@ fn main() -> Result<()> {
     #[cfg(windows)]
     {
         #[cfg(feature = "diagnostics")]
-        let uses_gpu = matches!(cli.command, Command::Run { .. } | Command::Warm { .. } | Command::Replay(_));
+        let uses_gpu = matches!(
+            cli.command,
+            Command::Run { .. } | Command::Warm { .. } | Command::Replay(_) | Command::Resume { .. }
+        );
         #[cfg(not(feature = "diagnostics"))]
-        let uses_gpu = matches!(cli.command, Command::Run { .. } | Command::Warm { .. });
+        let uses_gpu = matches!(
+            cli.command,
+            Command::Run { .. } | Command::Warm { .. } | Command::Resume { .. }
+        );
         if uses_gpu {
             victory_gpu::device::enable_upload_heaps_before_first_device();
         }
@@ -656,6 +681,8 @@ fn main() -> Result<()> {
             victory_hle::runtime::set_title_args(title_args);
             run::run(&exe, unimplemented, strict, execute, console)
         }
+        #[cfg(windows)]
+        Command::Resume { dry_run, no_fallback } => launcher::resume_command(dry_run, no_fallback),
         #[cfg(all(windows, feature = "diagnostics"))]
         Command::Replay(options) => replay::run(*options),
         Command::RpfScan {
@@ -823,6 +850,25 @@ mod tests {
         assert!(check_policy([&outside]).is_ok());
         let err = check_policy([&outside, &inside, &inside]).unwrap_err();
         assert_eq!(err.to_string(), "2 policy violation(s)");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn resume_command_parses_its_flags() {
+        let flags = |args: &[&str]| {
+            match Cli::try_parse_from(std::iter::once("victory").chain(args.iter().copied())).unwrap().command {
+                Command::Resume { dry_run, no_fallback } => (dry_run, no_fallback),
+                _ => panic!("`{}` parsed as another command", args.join(" ")),
+            }
+        };
+        assert_eq!(flags(&["resume"]), (false, false));
+        assert_eq!(flags(&["resume", "--dry-run"]), (true, false));
+        assert_eq!(flags(&["resume", "--no-fallback"]), (false, true));
+        assert_eq!(flags(&["resume", "--dry-run", "--no-fallback"]), (true, true));
+        assert!(
+            Cli::try_parse_from(["victory", "resume", "--dry-run=maybe"]).is_err(),
+            "a flag takes no value"
+        );
     }
 }
 

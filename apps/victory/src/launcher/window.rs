@@ -43,10 +43,11 @@ use super::choices::{
 use super::overrides::{self, OverrideSpec};
 use super::pagefile::{self, PagefileHealth, PagefileInfo};
 use super::profile_dialog;
+use super::resume;
 use super::shader_pack::{self, InstallStats as ShaderPackStats, ReleaseInfo as ShaderPackRelease};
 use super::{
-    BUSY, CANCELLED, CANCELLED_CODE, CacheHealth, Job, Progress, TITLE, cancel, detected_gpus, fmt_num, home, keep,
-    kept, load_save_profiles, probe_cache, selected_gpu, start, wide,
+    BUSY, CANCELLED, CANCELLED_CODE, CacheHealth, Job, Progress, RESUME_READY, TITLE, cancel, detected_gpus, fmt_num,
+    home, keep, kept, load_save_profiles, probe_cache, probe_for_resume, selected_gpu, start, wide,
 };
 use victory_hle::profiles::{self, ProfileInfo};
 use victory_shader::emit::host::{AdapterInfo, GpuVendor};
@@ -979,7 +980,9 @@ fn usable(what: What, c: &Choices, cache: CacheHealth, has_progress: bool) -> bo
     }
 }
 
-fn warm_jobs_for(cache: CacheHealth) -> Vec<Job> {
+/// The preparation jobs `cache` needs before a run starts (the PLAY button's
+/// warm-first decision; `victory resume` uses the same one).
+pub(super) fn warm_jobs_for(cache: CacheHealth) -> Vec<Job> {
     match cache {
         CacheHealth::Cold => vec![Job::Shaders, Job::WarmAll],
         CacheHealth::NeedsWork(c) => {
@@ -3385,6 +3388,58 @@ fn refresh_cache(window: HWND) {
     probe_cache(window, chosen(window));
 }
 
+/// `R` on the Play tab: starts the last launcher run again from the
+/// quick-resume record (`resume.txt`). A record that cannot be used is
+/// explained and the current settings are started instead; with
+/// `VICTORY_QUICK_RESUME=0` the key says quick resume is off and does nothing.
+fn resume_last(window: HWND) {
+    if BUSY.load(Ordering::Acquire) {
+        return;
+    }
+    if !resume::enabled_now() {
+        status(window, "Quick resume is off (VICTORY_QUICK_RESUME=0).");
+        return;
+    }
+    if matches!(with(|s| s.cache), Some(CacheHealth::Checking)) {
+        status(window, "Quick resume: the cache is still being checked; try again in a moment.");
+        return;
+    }
+    let Result::Ok(home) = home() else {
+        status(window, "Quick resume: the launcher folder could not be found.");
+        return;
+    };
+    let record = match resume::load(&resume::path_in(&home)) {
+        Result::Ok(record) => record,
+        Err(resume::Why::Missing) => {
+            status(window, "Quick resume: no previous launcher run to resume yet.");
+            return;
+        }
+        Err(why) => return resume_fallback(window, &why.to_string()),
+    };
+    if !record.game_exists() {
+        return resume_fallback(window, &resume::Why::MissingGame(record.game).to_string());
+    }
+    show(window, super::resumed_choices(&record));
+    status(
+        window,
+        &format!("Quick resume: {} - checking the cache...", record.summary(resume::unix_now())),
+    );
+    with(|s| s.cache = CacheHealth::Checking);
+    again(window);
+    probe_for_resume(window, chosen(window));
+}
+
+/// Explains why the last run cannot be resumed and starts the current settings
+/// as a normal PLAY does (the fallback a bad record asks for).
+fn resume_fallback(window: HWND, why: &str) {
+    status(window, &format!("Quick resume is not possible: {why} - starting normally."));
+    say(
+        window,
+        &format!("The last session cannot be resumed.\n\n{why}\n\nThe current settings are used instead."),
+    );
+    act(window, What::HomePlay);
+}
+
 pub(super) fn say(window: HWND, text: &str) {
     // SAFETY: NUL-terminated texts.
     unsafe { MessageBoxW(window, wide(text).as_ptr(), wide("ReVIctory").as_ptr(), MB_OK | MB_ICONWARNING) };
@@ -4892,6 +4947,22 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
             }
             0
         }
+        WM_KEYDOWN if w == usize::from(b'R') => {
+            // Quick resume: the last launcher run (`resume.txt`), from the Play
+            // tab only, and not while a dropdown or a dialog owns the input.
+            let on_play = with(|s| {
+                s.tab == Tab::Play
+                    && s.open_dropdown.is_none()
+                    && s.shader_pack_modal.is_none()
+                    && s.override_modal.is_none()
+                    && s.override_editing.is_none()
+            })
+            .unwrap_or(false);
+            if on_play {
+                resume_last(window);
+            }
+            0
+        }
         AGILITY_CHECK => {
             if !BUSY.load(Ordering::Acquire)
                 && agility::needs_install()
@@ -5122,6 +5193,12 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
                 u32::MAX => status(window, "Not started."),
                 _ => status(window, &format!("Ended with {code:#010X}. Check logs: launcher-output.txt and the newest play log.")),
             }
+            0
+        }
+        RESUME_READY => {
+            // The quick resume's cache probe came back: start what the PLAY
+            // button would for the settings it applied (warm first if needed).
+            act(window, What::HomePlay);
             0
         }
         WM_CLOSE => {
