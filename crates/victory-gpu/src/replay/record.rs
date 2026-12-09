@@ -9,7 +9,7 @@
 //! captured, since the title records lists before they run.
 
 use std::cell::Cell;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
 use std::path::PathBuf;
@@ -360,9 +360,17 @@ pub(super) struct Recorder {
     /// Reserved resources by id: the tile regions mapped into them so far,
     /// as [`Place::Reserved`] holds them.
     pub(super) tiles: Mutex<HashMap<u32, Vec<[u32; 10]>>>,
+    /// The buffers that have died, by their address: `(va, bytes, id, name)`,
+    /// the last [`DEAD_MOST`] of them. A root view can name a buffer whose
+    /// address entry is gone by the time the frame is written (the resource
+    /// died first), and a capture note says which one that was.
+    dead: Mutex<VecDeque<(u64, u64, u32, String)>>,
     /// Submissions and presents, one at a time.
     pub(super) submits: Mutex<snap::Phase>,
 }
+
+/// How many dead buffers a recorder remembers.
+const DEAD_MOST: usize = 8192;
 
 static RECORDER: OnceLock<Recorder> = OnceLock::new();
 
@@ -450,6 +458,7 @@ impl Recorder {
             held: Mutex::default(),
             problems: Mutex::default(),
             tiles: Mutex::default(),
+            dead: Mutex::default(),
             submits: Mutex::new(snap::Phase::default()),
         })
     }
@@ -520,6 +529,94 @@ impl Recorder {
             Some((res, offset)) => Va::At { res, offset },
             None => Va::Unknown { address },
         }
+    }
+
+    /// A buffer's name, for notes; empty if it had none.
+    pub(super) fn buffer_name(&self, id: u32) -> String {
+        lock(&self.names).get(&id).cloned().unwrap_or_default()
+    }
+
+    /// A pipeline's name, for notes and for telling the clamps; `None` if it
+    /// had none.
+    pub(super) fn pipeline_name(&self, id: u32) -> Option<String> {
+        lock(&self.names).get(&id).cloned()
+    }
+
+    /// The resource kept alive for a capture, by id: live for as long as the
+    /// capture is (so a pass of ours can copy from it after the frame ran).
+    pub(super) fn held_resource(&self, id: u32) -> Option<ID3D12Resource> {
+        lock(&self.held).get(&id).cloned()
+    }
+
+    /// The buffer's size in bytes, from what the recorder knows of it.
+    pub(super) fn buffer_size(&self, id: u32) -> Option<u64> {
+        read(&self.resources).get(&id).map(|res| res.desc.width)
+    }
+
+    /// The recorded buffer an address lies in: its id, the offset in it and
+    /// its bytes, with its name. This asks the map again, after the frame was
+    /// recorded: a buffer that died meanwhile is no buffer's any more.
+    pub(super) fn covering_buffer(&self, address: u64) -> Option<(u32, u64, u64, String)> {
+        let all = read(&self.addresses);
+        let (res, offset) = covering(&all, address)?;
+        let size = all.get(&(address - offset))?.0;
+        let name = self.buffer_name(res);
+        Some((res, offset, size, name))
+    }
+
+    /// The recorded buffers nearest to an address, below and above it: the
+    /// two on each side, `(start, bytes, id)` with the name of each.
+    pub(super) fn nearest_buffers(&self, address: u64) -> Vec<(u64, u64, u32, String)> {
+        let all = read(&self.addresses);
+        let mut out = Vec::new();
+        for (&start, &(size, id)) in all.range(..address).rev().take(2) {
+            out.push((start, size, id, self.buffer_name(id)));
+        }
+        for (&start, &(size, id)) in all.range(address..).take(2) {
+            out.push((start, size, id, self.buffer_name(id)));
+        }
+        out
+    }
+
+    /// The recorded heap an address lies in, if it is in one: a placed
+    /// resource's placement gives the heap's address its own (a resource's
+    /// address less its offset), including heaps opened from existing memory.
+    pub(super) fn heap_of_address(&self, address: u64) -> Option<(u32, u64, u64)> {
+        let all = read(&self.addresses);
+        let resources = read(&self.resources);
+        let heaps = lock(&self.heaps);
+        let mut seen = std::collections::HashSet::new();
+        for (&va, &(_, id)) in all.iter() {
+            let Some(res) = resources.get(&id) else {
+                continue;
+            };
+            let Place::Placed { heap, offset } = &res.place else {
+                continue;
+            };
+            let (heap, offset) = (*heap, *offset);
+            let Some(base) = va.checked_sub(offset) else {
+                continue;
+            };
+            if !seen.insert((heap, base)) {
+                continue;
+            }
+            let size = heaps.get(&heap).map_or(0, |h| h.size);
+            if size > 0 && address >= base && address - base < size {
+                return Some((heap, base, size));
+            }
+        }
+        None
+    }
+
+    /// The dead buffer an address was, the last one whose range held it:
+    /// `(va, bytes, id, name)`. A root view can name one: its address entry
+    /// left the map when the resource died.
+    pub(super) fn dead_buffer(&self, address: u64) -> Option<(u64, u64, u32, String)> {
+        let dead = lock(&self.dead);
+        dead.iter()
+            .rev()
+            .find(|&&(va, size, ..)| address >= va && address - va < size)
+            .cloned()
     }
 
     /// The id of an object, [`NONE`] for null; an unknown one is a problem.
@@ -623,6 +720,16 @@ impl Recorder {
                     );
                 }
                 self.ids.remove(ptr, id);
+                if va != 0
+                    && let Some(res) = read(&self.resources).get(&id)
+                {
+                    let (size, name) = (res.desc.width, self.buffer_name(id));
+                    let mut dead = lock(&self.dead);
+                    if dead.len() >= DEAD_MOST {
+                        dead.pop_front();
+                    }
+                    dead.push_back((va, size, id, name));
+                }
                 write(&self.resources).remove(&id);
                 if va != 0 {
                     let mut all = write(&self.addresses);
@@ -2678,15 +2785,21 @@ fn covering(all: &BTreeMap<u64, (u64, u32)>, address: u64) -> Option<(u32, u64)>
 }
 
 /// The most bytes of memory taken for one address whose root views the
-/// capture knows no buffer for. The title's largest indirect argument tables
-/// are 65,535 records of 16 bytes (1 MiB); a window clamped ahead of its
-/// draws is 64 records.
+/// capture knows no buffer for, when only the start of the memory can be
+/// read (a fallback: a clamp usually reads its records further in).
 pub const MEMORY_MOST: u64 = 1 << 20;
 
-/// The most bytes of memory taken for one capture, in all: with the bytes
-/// behind a title buffer's root views being a megabyte each (one such address
-/// in each capture so far), this keeps a wild capture bounded.
+/// The most bytes of memory taken for one capture, in all, over the windows
+/// a clamp's job table names.
 pub const MEMORY_ALL: u64 = 16 << 20;
+
+/// The most windows taken for one address whose memory the card reads.
+pub const MEMORY_WINDOWS: usize = 256;
+
+/// The furthest into a root view's memory a replay's buffer for it reaches:
+/// a job offset past this is left to the zeros (the replay would have to make
+/// a buffer that long).
+pub const MEMORY_SPAN: u64 = 512 << 20;
 
 /// The most addresses whose memory is taken for one capture.
 pub const MEMORY_ADDRESSES: usize = 64;

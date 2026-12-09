@@ -1181,14 +1181,16 @@ pub fn replay(folder: &Path, options: &Options) -> Result<Vec<(String, Report)>>
 }
 
 /// Bytes the capture took from behind a root view of memory it knew no buffer
-/// for, in a buffer of the replay.
+/// for, in a buffer of the replay: the memory `[va, va + span)` there, as far
+/// as the capture read it (the bytes it did not read are zeros).
 struct RecordedMemory {
-    /// The address they were at.
+    /// The address of the root view's memory.
     va: u64,
-    /// Where the buffer's first byte is in the replay.
+    /// Where the replay's buffer for it starts.
     gpu: u64,
-    /// How many bytes the capture took.
-    len: u64,
+    /// How far into that memory the buffer reaches (the furthest byte the
+    /// capture read, or the start of the memory for a CPU read).
+    span: u64,
     _buffer: ID3D12Resource,
 }
 
@@ -1478,26 +1480,41 @@ impl Player {
         if !root_views.is_empty() {
             // Of those, whose bytes the capture took (a capture of this
             // build: `wire::MemoryView`); the others read a buffer of zeros.
+            // A view the card read (`wire::source::CARD`) is card memory the
+            // CPU cannot read; the bytes are the same to the replay.
             let recorded = self
                 .frame
                 .memory_views
                 .0
                 .iter()
                 .filter(|v| v.readable > 0 && !v.bytes.0.is_empty())
-                .map(|v| (v.va, v.bytes.0.len() as u64))
+                .map(|v| (v.va, v.at + v.bytes.0.len() as u64, v.source))
                 .collect::<Vec<_>>();
-            let taken = root_views
+            let held = |address: u64| {
+                recorded
+                    .iter()
+                    .find(|&&(va, span, _)| address >= va && address - va < span)
+                    .map(|&(_, _, source)| source)
+            };
+            let taken = root_views.iter().filter(|&&a| held(a).is_some()).count();
+            let with_card = root_views
                 .iter()
-                .filter(|&&address| recorded.iter().any(|&(va, len)| address >= va && address - va < len))
+                .filter(|&&a| held(a) == Some(wire::source::CARD))
                 .count();
             let unknown = root_views.len();
             if taken == unknown {
-                self.note(format!(
-                    "{unknown} root views name memory in no known buffer: the bytes recorded behind them are read"
-                ));
+                if with_card > 0 {
+                    self.note(format!(
+                        "{unknown} root views name memory in no known buffer: the bytes recorded behind them are read ({with_card} of them read with the card)"
+                    ));
+                } else {
+                    self.note(format!(
+                        "{unknown} root views name memory in no known buffer: the bytes recorded behind them are read"
+                    ));
+                }
             } else if taken > 0 {
                 self.note(format!(
-                    "{unknown} root views name memory in no known buffer: {taken} read the bytes recorded behind them, {} a buffer of zeros",
+                    "{unknown} root views name memory in no known buffer: {taken} read the bytes recorded behind them ({with_card} of them read with the card), {} a buffer of zeros",
                     unknown - taken
                 ));
             } else {
@@ -1595,33 +1612,121 @@ impl Player {
 
     /// Buffers of the bytes the capture took from behind root views of memory
     /// it knew no buffer for (a capture of this build: [`wire::MemoryView`]):
-    /// the replay reads them where the recording host read the memory. In the
-    /// card's memory and unordered-access capable, as a root view of any kind
-    /// may name them.
+    /// the replay reads them where the recording host read the memory. The
+    /// capture takes only the windows a clamp pass reads, which may lie tens of
+    /// megabytes into the memory: one buffer stands for the memory from the
+    /// root view's address on, zeros where nothing was read. A root view may be
+    /// a shader or constant resource view (the memory in the PC's, mapped) or
+    /// an unordered-access one (which needs the card's memory).
     fn make_memory(&mut self) -> Result<()> {
+        let mut groups: BTreeMap<u64, Vec<wire::MemoryView>> = BTreeMap::new();
         for view in &self.frame.memory_views.0 {
-            let bytes = &view.bytes.0;
-            if bytes.is_empty() || view.readable == 0 {
+            if view.bytes.0.is_empty() || view.readable == 0 {
                 continue;
             }
-            let len = bytes.len() as u64;
-            let (staging, data) = gpu::buffer(
-                &self.device,
-                D3D12_HEAP_TYPE_UPLOAD,
-                len,
-                D3D12_RESOURCE_FLAG_NONE,
-            )?;
-            // SAFETY: the mapping of the staging buffer just made, of `len`.
-            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), data, bytes.len()) };
-            let (buffer, _) = gpu::buffer(
-                &self.device,
-                D3D12_HEAP_TYPE_DEFAULT,
-                len,
-                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-            )?;
+            groups.entry(view.va).or_default().push(view.clone());
+        }
+        for (va, views) in groups {
+            let span = views
+                .iter()
+                .map(|v| v.at + v.bytes.0.len() as u64)
+                .max()
+                .unwrap_or(0);
+            if span == 0 {
+                continue;
+            }
+            if span > super::record::MEMORY_SPAN {
+                self.note(format!(
+                    "a root view's memory at {va:#x} reaches {span:#x} in, further than a replay keeps: the furthest windows are left as zeros"
+                ));
+                continue;
+            }
+            let needs_uav = self.commands.iter().flatten().any(|c| {
+                matches!(
+                    c,
+                    Cmd::RootView {
+                        kind: slot::UAV,
+                        va: Va::Unknown { address },
+                        ..
+                    } if *address >= va && *address - va < span
+                )
+            });
+            let buffer = if needs_uav {
+                self.memory_in_card(&views, span)?
+            } else {
+                self.memory_in_the_pc(&views, span)?
+            };
+            // SAFETY: a live buffer.
+            let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+            if gpu == 0 {
+                continue;
+            }
+            self.memory.push(RecordedMemory {
+                va,
+                gpu,
+                span,
+                _buffer: buffer,
+            });
+        }
+        Ok(())
+    }
+
+    /// The recorded windows of one root view's memory in a buffer the PC sees
+    /// (a mapped upload buffer, which a shader or constant resource view may
+    /// name). The bytes of the windows, zeros elsewhere.
+    fn memory_in_the_pc(&self, views: &[wire::MemoryView], span: u64) -> Result<ID3D12Resource> {
+        let (buffer, data) = gpu::buffer(
+            &self.device,
+            D3D12_HEAP_TYPE_UPLOAD,
+            span,
+            D3D12_RESOURCE_FLAG_NONE,
+        )?;
+        // SAFETY: the mapping of the buffer just made, `span` bytes; the
+        // windows are inside it (the span is their furthest end).
+        unsafe {
+            std::ptr::write_bytes(data, 0, span as usize);
+            for view in views {
+                std::ptr::copy_nonoverlapping(
+                    view.bytes.0.as_ptr(),
+                    data.add(view.at as usize),
+                    view.bytes.0.len(),
+                );
+            }
+        }
+        Ok(buffer)
+    }
+
+    /// The recorded windows of one root view's memory in a buffer of the
+    /// card's (an unordered-access root view of it may be written by shaders;
+    /// upload memory cannot be). The windows are copied up from the PC through
+    /// a staging buffer, zeros elsewhere.
+    fn memory_in_card(&mut self, views: &[wire::MemoryView], span: u64) -> Result<ID3D12Resource> {
+        let (staging, data) =
+            gpu::buffer(&self.device, D3D12_HEAP_TYPE_UPLOAD, span, D3D12_RESOURCE_FLAG_NONE)?;
+        // SAFETY: the staging mapping, `span` bytes; the windows are in it.
+        unsafe {
+            std::ptr::write_bytes(data, 0, span as usize);
+            for view in views {
+                std::ptr::copy_nonoverlapping(
+                    view.bytes.0.as_ptr(),
+                    data.add(view.at as usize),
+                    view.bytes.0.len(),
+                );
+            }
+        }
+        let (buffer, _) = gpu::buffer(
+            &self.device,
+            D3D12_HEAP_TYPE_DEFAULT,
+            span,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        )?;
+        // Piece by piece: a buffer of hundreds of megabytes is not one copy.
+        const PIECE: u64 = 8 << 20;
+        for at in (0..span).step_by(PIECE as usize) {
+            let len = PIECE.min(span - at);
             self.worker.run(|list| {
-                // SAFETY: an open list; the two buffers are live until it has
-                // run (the staging one until the wait below).
+                // SAFETY: an open list; the two buffers are live and the copy
+                // lies in them.
                 unsafe {
                     list.ResourceBarrier(&[gpu::transition(
                         &buffer,
@@ -1629,7 +1734,7 @@ impl Player {
                         COMMON,
                         COPY_DEST,
                     )]);
-                    list.CopyBufferRegion(&buffer, 0, &staging, 0, len);
+                    list.CopyBufferRegion(&buffer, at, &staging, at, len);
                     list.ResourceBarrier(&[gpu::transition(
                         &buffer,
                         ALL,
@@ -1638,20 +1743,9 @@ impl Player {
                     )]);
                 }
             })?;
-            drop(staging);
-            // SAFETY: a live buffer.
-            let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-            if gpu == 0 {
-                continue;
-            }
-            self.memory.push(RecordedMemory {
-                va: view.va,
-                gpu,
-                len,
-                _buffer: buffer,
-            });
         }
-        Ok(())
+        drop(staging);
+        Ok(buffer)
     }
 
     /// The address a root view is set to: where the capture's buffer is, or a
@@ -5465,15 +5559,15 @@ fn root_address(mapped: u64, zeros: Option<u64>) -> u64 {
 fn recorded_address(memory: &[RecordedMemory], address: u64) -> Option<u64> {
     memory
         .iter()
-        .find_map(|m| offset_in(m.va, m.gpu, m.len, address))
+        .find_map(|m| offset_in(m.va, m.gpu, m.span, address))
 }
 
 /// The address in the replay of `address`, if it lies in recorded memory of
-/// `len` bytes taken at `va` and put at `gpu`.
-fn offset_in(va: u64, gpu: u64, len: u64, address: u64) -> Option<u64> {
+/// `span` bytes taken at `va` and put at `gpu`.
+fn offset_in(va: u64, gpu: u64, span: u64, address: u64) -> Option<u64> {
     address
         .checked_sub(va)
-        .filter(|&at| at < len)
+        .filter(|&at| at < span)
         .map(|at| gpu + at)
 }
 

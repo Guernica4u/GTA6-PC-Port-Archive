@@ -14,10 +14,10 @@ use windows::core::Interface;
 
 use super::gpu::{self, Seen, Worker};
 use super::record::{
-    At, Heap, MEMORY_ADDRESSES, MEMORY_ALL, MEMORY_MOST, Ours, Recorder, Res, lock, memory,
-    not_recorded_calls, read,
+    At, Heap, MEMORY_ADDRESSES, MEMORY_ALL, MEMORY_MOST, MEMORY_SPAN, MEMORY_WINDOWS, Ours,
+    Recorder, Res, lock, memory, not_recorded_calls, read,
 };
-use super::states::{COMMON, COPY_SOURCE, Change, States};
+use super::states::{COMMON, COPY_SOURCE, Change, States, UNORDERED_ACCESS};
 use super::wire::{
     self, ALL, Cmd, Content, Delta, Loc, MISSING, NONE, Place, Slot, Va, ZERO, slot,
 };
@@ -323,6 +323,14 @@ struct Capture {
     present_file: File,
     present_at: u64,
     calls: Vec<(String, u64)>,
+    /// The byte ranges the frame's clamp passes read from root views whose
+    /// memory the capture has no object of, by that memory's address: what
+    /// the card has to read for a replay to see the arguments the host's
+    /// clamps saw. Taken when each submission is recorded (the job tables are
+    /// current then).
+    card_windows: BTreeMap<u64, Vec<(u64, u64)>>,
+    /// Clamp passes of such a root view whose job table could not be read.
+    clamp_missing: u32,
     began: Instant,
     took: BTreeMap<&'static str, std::time::Duration>,
 }
@@ -372,6 +380,8 @@ impl Capture {
             present_file: File::create(r.folder.join("present.bin"))?,
             present_at: 0,
             calls: not_recorded_calls(),
+            card_windows: BTreeMap::new(),
+            clamp_missing: 0,
             began: Instant::now(),
             took: BTreeMap::new(),
         })
@@ -864,6 +874,17 @@ impl Capture {
             reads.note(&Cmd::all(l)?);
         }
         let deltas = self.timed("what the CPU changed", |c| c.changed(r, &reads))?;
+        // What the clamps of these lists read out of root views of memory the
+        // capture has no object of: taken now, while their job tables are
+        // still the ones the lists were recorded with.
+        {
+            let arc_lists: Vec<Arc<Vec<u8>>> = lists.iter().flatten().cloned().collect();
+            let (found, missing) = clamp_ranges(&arc_lists, r, &mut self.worker);
+            self.clamp_missing += missing;
+            for (address, ranges) in found {
+                self.card_windows.entry(address).or_default().extend(ranges);
+            }
+        }
         let mut numbers = Vec::new();
         for l in lists {
             numbers.push(match l {
@@ -1067,7 +1088,14 @@ impl Capture {
             self.took.iter().map(|(what, d)| format!("{what} {:.1} s", d.as_secs_f64())).collect::<Vec<_>>().join(", ")
         ));
         let memory_began = Instant::now();
-        let memory_views = root_view_memory(&self.lists, &mut notes);
+        if self.clamp_missing > 0 {
+            notes.push(format!(
+                "{} clamp passes of a root view of unknown memory had no job table to say what they read: the start of the memory was taken instead",
+                self.clamp_missing
+            ));
+        }
+        let windows = std::mem::take(&mut self.card_windows);
+        let memory_views = root_view_memory(&self.lists, r, &mut self.worker, windows, &mut notes);
         *self
             .took
             .entry("memory behind unknown root views")
@@ -1312,53 +1340,507 @@ fn unknown_root_views(lists: &[Arc<Vec<u8>>]) -> BTreeMap<u64, u64> {
     addresses
 }
 
+/// The shader of our read-back: 4-byte words from the GPU address bound as a
+/// root SRV to the unordered-access buffer bound as a root UAV, 64 threads a
+/// group, one word each. The same way the host's argument clamp reads an
+/// address whose buffer it knows no object of; a capture uses it for the
+/// root views whose memory is the card's, which this process cannot read.
+const READ_SOURCE: &str = r#"
+#define RS "RootFlags(0), RootConstants(num32BitConstants=1, b0), SRV(t0), UAV(u0)"
+cbuffer Words : register(b0) { uint words; }
+ByteAddressBuffer src : register(t0);
+RWByteAddressBuffer dst : register(u0);
+[RootSignature(RS)]
+[numthreads(64, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID) {
+    uint i = id.x;
+    if (i < words) {
+        dst.Store(i * 4, src.Load(i * 4));
+    }
+}
+"#;
+
+/// Our read-back's root signature and pipeline, made once.
+struct ReadPass {
+    root: ID3D12RootSignature,
+    pso: ID3D12PipelineState,
+}
+
+/// The read-back pass on `device`, made at the first read.
+fn read_pass(device: &ID3D12Device) -> Option<&'static ReadPass> {
+    static PASS: std::sync::OnceLock<Option<ReadPass>> = std::sync::OnceLock::new();
+    PASS.get_or_init(|| {
+        let _ours = Ours::new();
+        match make_read_pass(device) {
+            Ok(pass) => Some(pass),
+            Err(e) => {
+                tracing::warn!(error = %e, "no read-back pass for memory the CPU cannot read");
+                None
+            }
+        }
+    })
+    .as_ref()
+}
+
+fn make_read_pass(device: &ID3D12Device) -> windows::core::Result<ReadPass> {
+    use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
+    use windows::Win32::Graphics::Direct3D::ID3DBlob;
+    use windows::core::s;
+    let mut code: Option<ID3DBlob> = None;
+    let mut errors: Option<ID3DBlob> = None;
+    // SAFETY: the source and names live through the call; out pointers ours.
+    let compiled = unsafe {
+        D3DCompile(
+            READ_SOURCE.as_ptr().cast(),
+            READ_SOURCE.len(),
+            s!("read"),
+            None,
+            None,
+            s!("main"),
+            s!("cs_5_1"),
+            0,
+            0,
+            &mut code,
+            Some(&mut errors),
+        )
+    };
+    compiled?;
+    let code = code.ok_or_else(windows::core::Error::empty)?;
+    // SAFETY: the blob's own bytes; the root signature is inside the shader.
+    unsafe {
+        let bytes =
+            std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize());
+        let root: ID3D12RootSignature = device.CreateRootSignature(0, bytes)?;
+        let pso = device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            pRootSignature: std::mem::transmute_copy(&root),
+            CS: D3D12_SHADER_BYTECODE {
+                pShaderBytecode: bytes.as_ptr().cast(),
+                BytecodeLength: bytes.len(),
+            },
+            ..Default::default()
+        })?;
+        Ok(ReadPass { root, pso })
+    }
+}
+
+/// `len` bytes (a multiple of 4) at `address` of the card's memory, copied by
+/// the card into a read-back buffer and read here: what a capture does for the
+/// root views of memory the CPU cannot read. `None` if the pass cannot be made
+/// or the card is lost; the card's own error of a lost read is the caller's
+/// note.
+fn read_with_the_card(worker: &mut Worker, address: u64, len: u64) -> Option<Vec<u8>> {
+    let _ours = Ours::new();
+    let device = worker.device.clone();
+    let pass = read_pass(&device)?;
+    let (uav, _) = gpu::buffer(
+        &device,
+        D3D12_HEAP_TYPE_DEFAULT,
+        len,
+        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+    )
+    .ok()?;
+    let (back, data) = gpu::buffer(&device, D3D12_HEAP_TYPE_READBACK, len, D3D12_RESOURCE_FLAG_NONE).ok()?;
+    // SAFETY: a live buffer.
+    let uav_va = unsafe { uav.GetGPUVirtualAddress() };
+    if uav_va == 0 {
+        return None;
+    }
+    let words = len / 4;
+    let groups = u32::try_from(words.div_ceil(64)).ok()?;
+    let words = u32::try_from(words).ok()?;
+    // SAFETY: an open list; live buffers (the mapping is of `back`, mapped
+    // already, and the copy into it has run when `run` returns).
+    let ran = worker.run(|list| unsafe {
+        list.ResourceBarrier(&[gpu::transition(&uav, ALL, COMMON, UNORDERED_ACCESS)]);
+        list.SetComputeRootSignature(&pass.root);
+        list.SetPipelineState(&pass.pso);
+        list.SetComputeRoot32BitConstants(0, 1, (&raw const words).cast(), 0);
+        list.SetComputeRootShaderResourceView(1, address);
+        list.SetComputeRootUnorderedAccessView(2, uav_va);
+        list.Dispatch(groups, 1, 1);
+        list.ResourceBarrier(&[gpu::transition(&uav, ALL, UNORDERED_ACCESS, COPY_SOURCE)]);
+        list.CopyBufferRegion(&back, 0, &uav, 0, len);
+    });
+    if ran.is_err() {
+        return None;
+    }
+    // SAFETY: the read-back mapping, `len` bytes, the copy into it has run.
+    Some(unsafe { std::slice::from_raw_parts(data, len as usize) }.to_vec())
+}
+
+/// What the capture knows of an address whose buffer it did not record: the
+/// recorded buffer or heap it lies in (if any), the nearest recorded buffers,
+/// and the buffer that died there (if one did): the note of a capture says it,
+/// so a replay's remaining zeros can be traced to what they should have been.
+fn describe_address(r: &Recorder, address: u64) -> String {
+    let mut parts = Vec::new();
+    match r.covering_buffer(address) {
+        Some((id, offset, size, name)) => parts.push(format!(
+            "in recorded buffer {id} '{}' at +{offset:#x} of 0x{size:x}",
+            short(&name)
+        )),
+        None => parts.push("in no recorded buffer".to_owned()),
+    }
+    match r.heap_of_address(address) {
+        Some((heap, base, size)) => {
+            parts.push(format!("in recorded heap {heap} 0x{base:x}+0x{size:x}"))
+        }
+        None => parts.push("in no recorded heap".to_owned()),
+    }
+    let nearest = r.nearest_buffers(address);
+    if !nearest.is_empty() {
+        let said = nearest
+            .iter()
+            .map(|(start, size, id, name)| {
+                let (what, by) = if *start < address {
+                    ("below", address - start)
+                } else {
+                    ("above", start - address)
+                };
+                format!("{start:#x} res {id} '{}' 0x{size:x} ({by:#x} {what})", short(name))
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        parts.push(format!("nearest: {said}"));
+    }
+    match r.dead_buffer(address) {
+        Some((va, size, id, name)) => parts.push(format!(
+            "a buffer that died: {id} '{}' 0x{va:x}+0x{size:x}",
+            short(&name)
+        )),
+        None => parts.push("no buffer that died".to_owned()),
+    }
+    parts.join("; ")
+}
+
+/// A name for a note: at most 60 characters.
+fn short(name: &str) -> String {
+    if name.chars().count() <= 60 {
+        return name.to_owned();
+    }
+    name.chars().take(60).collect::<String>() + "…"
+}
+
+/// A record of an indirect argument `kind` (PC numbering), in bytes: the same
+/// table `crate::indirect::min_stride` has.
+fn record_bytes(kind: u32) -> Option<u64> {
+    match kind {
+        0 => Some(16),
+        1 => Some(20),
+        2 | 10 => Some(12),
+        _ => None,
+    }
+}
+
+/// `len` bytes of a buffer the recorder keeps alive, copied down by the card
+/// (a job table in upload memory is what the CPU wrote: the card sees it).
+/// `None` if the card is lost.
+fn read_buffer_with_the_card(
+    worker: &mut Worker,
+    buffer: &ID3D12Resource,
+    offset: u64,
+    len: u64,
+) -> Option<Vec<u8>> {
+    let _ours = Ours::new();
+    let device = worker.device.clone();
+    let (back, data) =
+        gpu::buffer(&device, D3D12_HEAP_TYPE_READBACK, len, D3D12_RESOURCE_FLAG_NONE).ok()?;
+    let ran = worker.run(|list| {
+        // SAFETY: an open list; both buffers are live (the read-back mapping
+        // has the copy when `run` returns).
+        unsafe { list.CopyBufferRegion(&back, 0, buffer, offset, len) };
+    });
+    if ran.is_err() {
+        return None;
+    }
+    // SAFETY: the read-back mapping, `len` bytes, the copy has run.
+    Some(unsafe { std::slice::from_raw_parts(data, len as usize) }.to_vec())
+}
+
+/// The jobs of a batched clamp's job table, at most `jobs` of them:
+/// `(source, kind, offset)` — the source the record is read from, its kind (PC
+/// numbering) and the byte offset of the record in that source's buffer.
+/// Each job is 16 bytes from byte 16 on: `<source, kind, words, times>`, then
+/// the offset, then the place in the scratch buffer, then nothing.
+fn table_jobs(table: &[u8], jobs: u64) -> Vec<(usize, u32, u64)> {
+    let count = table
+        .get(..4)
+        .and_then(|b| b.try_into().ok())
+        .map(u32::from_le_bytes)
+        .unwrap_or(0) as u64;
+    let mut out = Vec::new();
+    for k in 0..count.min(jobs) {
+        let at = 16 + 16 * k as usize;
+        let Some(entry) = table.get(at..at + 16) else {
+            break;
+        };
+        let job = u32::from_le_bytes(entry[..4].try_into().unwrap_or_default());
+        let offset = u64::from(u32::from_le_bytes(
+            entry[4..8].try_into().unwrap_or_default(),
+        ));
+        out.push(((job & 0xf) as usize, (job >> 4) & 0xf, offset));
+    }
+    out
+}
+
+/// The byte ranges a clamp pass reads out of a root view whose buffer the
+/// capture has no object of: the offsets and lengths of its records, taken
+/// from the pass's own arguments. The batched clamp names them in a job table
+/// (`<index, kind, times>`, `<offset>`, ...) in memory the CPU sees; the single
+/// clamp has them in its root constants. Called when a submission is recorded:
+/// the tables are the ones its lists were recorded with then.
+fn clamp_ranges(
+    lists: &[Arc<Vec<u8>>],
+    r: &Recorder,
+    worker: &mut Worker,
+) -> (BTreeMap<u64, Vec<(u64, u64)>>, u32) {
+    let mut out: BTreeMap<u64, Vec<(u64, u64)>> = BTreeMap::new();
+    let mut missing = 0u32;
+    for l in lists {
+        let Ok(cmds) = Cmd::all(l) else { continue };
+        let mut i = 0;
+        while i < cmds.len() {
+            let Cmd::Pipeline { pso } = &cmds[i] else {
+                i += 1;
+                continue;
+            };
+            if !r
+                .pipeline_name(*pso)
+                .is_some_and(|name| name.contains(wire::CLAMP))
+            {
+                i += 1;
+                continue;
+            }
+            // The pass's root constants and root views, up to its dispatch.
+            let mut constants: Option<&Vec<u32>> = None;
+            let mut views: Vec<(u8, u32, &Va)> = Vec::new();
+            let mut j = i + 1;
+            while j < cmds.len() {
+                match &cmds[j] {
+                    Cmd::RootView {
+                        graphics: false,
+                        kind,
+                        param,
+                        va,
+                    } => {
+                        views.push((*kind, *param, va));
+                        j += 1;
+                    }
+                    Cmd::Constants {
+                        graphics: false,
+                        param: 0,
+                        values,
+                        ..
+                    } if values.len() >= 6 => {
+                        constants = Some(values);
+                        j += 1;
+                    }
+                    Cmd::Barriers { .. } | Cmd::Enhanced { .. } => j += 1,
+                    _ => break,
+                }
+            }
+            i = j.max(i + 1);
+            let srv: Vec<(u8, u32, &Va)> = views
+                .iter()
+                .filter(|(kind, _, _)| *kind == slot::SRV)
+                .copied()
+                .collect();
+            let uav = views.iter().any(|(kind, _, _)| *kind == slot::UAV);
+            if srv.len() >= 3 && uav {
+                // The batched clamp: sources, then the job table.
+                let (sources, jobs) = srv.split_at(srv.len() - 1);
+                let jobs = jobs[0].2;
+                let Va::At { res, offset } = jobs else {
+                    missing += 1;
+                    continue;
+                };
+                let Some(size) = r.buffer_size(*res) else {
+                    missing += 1;
+                    continue;
+                };
+                let jobs = if sources.len() >= 8 { 1024u64 } else { 256 };
+                // A copy's offset and length are multiples of 4.
+                let offset = *offset & !3;
+                let want = ((16 + 16 * jobs).min(size.saturating_sub(offset))) & !3;
+                if want < 16 {
+                    missing += 1;
+                    continue;
+                }
+                let Some(buffer) = r.held_resource(*res) else {
+                    missing += 1;
+                    continue;
+                };
+                let Some(table) = read_buffer_with_the_card(worker, &buffer, offset, want) else {
+                    missing += 1;
+                    continue;
+                };
+                if table.len() < 16 {
+                    missing += 1;
+                    continue;
+                }
+                for (source, kind, offset) in table_jobs(&table, jobs) {
+                    let Some(bytes) = record_bytes(kind) else { continue };
+                    let Some((_, _, Va::Unknown { address })) = sources.get(source) else {
+                        continue;
+                    };
+                    out.entry(*address).or_default().push((offset, bytes));
+                }
+            } else if srv.len() == 2 && uav {
+                // The single clamp: its source, count and destination in the
+                // constants (`kind, stride, records, offset, has count, ...`).
+                let Some(values) = constants else { continue };
+                let args_offset = u64::from(values[3]);
+                let bytes = u64::from(values[1]) * u64::from(values[2]);
+                if let (_, _, Va::Unknown { address }) = srv[0] {
+                    out.entry(*address).or_default().push((args_offset, bytes));
+                }
+                if values[4] & 1 == 1
+                    && let (_, _, Va::Unknown { address }) = srv[1]
+                {
+                    out.entry(*address)
+                        .or_default()
+                        .push((u64::from(values[5]), 4));
+                }
+            }
+        }
+    }
+    (out, missing)
+}
+
+/// Ranges sorted and joined where they touch or are within `gap`: a window
+/// the card reads as one. Empty ranges are left out.
+fn merge_ranges(mut ranges: Vec<(u64, u64)>, gap: u64) -> Vec<(u64, u64)> {
+    ranges.retain(|&(_, len)| len > 0);
+    ranges.sort_unstable();
+    let mut out: Vec<(u64, u64)> = Vec::new();
+    for (at, len) in ranges {
+        match out.last_mut() {
+            Some(last) if at <= last.0 + last.1 + gap => {
+                last.1 = (at + len).max(last.0 + last.1) - last.0;
+            }
+            _ => out.push((at, len)),
+        }
+    }
+    out
+}
+
 /// The bytes behind the root views whose address names no buffer the capture
 /// knows ([`Va::Unknown`]), which a replay reads instead of a buffer of zeros
 /// (the saved capture's `victory: argument clamp` pass read its arguments
-/// from such an address). Up to [`MEMORY_MOST`] at each address, read
-/// from this process when the frame is written, as far as the pages are there
-/// and readable: a page that is not is zeros, and an address with no readable
-/// byte is left out (the replay's zeros do as well).
-///
-/// The memory of a root view is often the card's, not the PC's: those bytes
-/// cannot be read here, and the note says how many addresses were such.
-fn root_view_memory(lists: &[Arc<Vec<u8>>], notes: &mut Vec<String>) -> Vec<wire::MemoryView> {
+/// from such an address). The CPU's readable pages come first; memory that is
+/// the card's is read by the card itself — at the ranges the frame's own clamp
+/// passes read (`clamp_ranges`), not just at its start, because a clamp reads
+/// its records tens of megabytes in — through [`read_with_the_card`]. An
+/// address with no readable byte and no card read is left out (the replay's
+/// zeros do as well), and the note says exactly why, with what the capture
+/// knows of the address (recorded buffers, heaps, dead buffers).
+fn root_view_memory(
+    lists: &[Arc<Vec<u8>>],
+    r: &Recorder,
+    worker: &mut Worker,
+    ranges: BTreeMap<u64, Vec<(u64, u64)>>,
+    notes: &mut Vec<String>,
+) -> Vec<wire::MemoryView> {
     let addresses = unknown_root_views(lists);
     if addresses.is_empty() {
         return Vec::new();
     }
     let views = addresses.values().sum::<u64>();
     let mut out: Vec<wire::MemoryView> = Vec::new();
-    let (mut taken, mut readable_all, mut blank, mut left) = (0u64, 0u64, 0usize, 0u64);
+    let (mut taken, mut pc_bytes, mut card_bytes, mut left, mut pc, mut card, mut failed) =
+        (0u64, 0u64, 0u64, 0u64, 0usize, 0usize, 0usize);
+    let mut addresses_done = 0usize;
     for (&address, &named) in &addresses {
-        if out.len() == MEMORY_ADDRESSES {
+        if addresses_done >= MEMORY_ADDRESSES || taken >= MEMORY_ALL {
             left += named;
             continue;
         }
-        let len = MEMORY_MOST.min(MEMORY_ALL.saturating_sub(taken));
+        addresses_done += 1;
+        let len = (MEMORY_MOST.min(MEMORY_ALL - taken)) & !3;
         if len == 0 {
             left += named;
             continue;
         }
         let (bytes, readable) = memory(address, len);
         taken += len;
-        readable_all += readable;
-        if readable == 0 {
-            blank += 1;
+        if readable > 0 {
+            pc_bytes += readable;
+            pc += 1;
+            out.push(wire::MemoryView {
+                va: address,
+                readable,
+                source: wire::source::PC,
+                at: 0,
+                bytes: wire::Blob(bytes),
+            });
             continue;
         }
-        out.push(wire::MemoryView {
-            va: address,
-            readable,
-            bytes: wire::Blob(bytes),
-        });
+        // The CPU cannot read it: the card can, from the same address its own
+        // clamps read (a root view is read as a shader resource either way).
+        // The ranges are the frame's own, merged into windows.
+        let mut windows = ranges.get(&address).cloned().unwrap_or_default();
+        let from_clamp = !windows.is_empty();
+        if windows.is_empty() {
+            windows.push((0, len));
+        }
+        windows = merge_ranges(windows, 4 << 10);
+        let (mut read_here, mut bytes_here, mut skipped, mut furthest) = (0u64, 0u64, 0u64, 0u64);
+        let mut done_windows = 0usize;
+        for (at, want) in windows {
+            if done_windows >= MEMORY_WINDOWS || taken + read_here >= MEMORY_ALL {
+                skipped += want;
+                continue;
+            }
+            let at = at & !3;
+            let want = want.min(MEMORY_MOST).min(MEMORY_ALL - taken - read_here) & !3;
+            if want == 0 || at + want > MEMORY_SPAN {
+                skipped += want;
+                continue;
+            }
+            match read_with_the_card(worker, address + at, want) {
+                Some(bytes) => {
+                    done_windows += 1;
+                    read_here += want;
+                    bytes_here += want;
+                    furthest = furthest.max(at + want);
+                    out.push(wire::MemoryView {
+                        va: address,
+                        readable: want,
+                        source: wire::source::CARD,
+                        at,
+                        bytes: wire::Blob(bytes),
+                    });
+                }
+                None => {
+                    skipped += want;
+                }
+            }
+        }
+        taken += read_here;
+        card_bytes += bytes_here;
+        if bytes_here > 0 {
+            card += 1;
+            let how = if from_clamp {
+                format!("the ranges its clamp passes read ({read_here:#x} bytes)")
+            } else {
+                format!("the start of the memory ({read_here:#x} bytes: its clamp pass's table was not found)")
+            };
+            notes.push(format!(
+                "{address:#x} ({named} root views): read with the card, {how}, furthest {furthest:#x} in{}; {}",
+                if skipped > 0 { format!(", {skipped:#x} bytes left out") } else { String::new() },
+                describe_address(r, address)
+            ));
+        } else {
+            failed += 1;
+            notes.push(format!(
+                "{address:#x} ({named} root views): could not be read, with the card either (no read-back pass, or the card was lost); {}",
+                describe_address(r, address)
+            ));
+        }
     }
     notes.push(format!(
-        "{views} root views name memory in no known buffer: {} addresses, {} bytes taken from behind them, {} readable, {} not the PC's (the card's); {} views left out",
+        "{views} root views name memory in no known buffer: {} addresses, {taken} bytes taken from behind them: {pc} ({pc_bytes} bytes) from the PC's memory, {card} ({card_bytes} bytes) read with the card, {failed} could not be read; {} views left out",
         addresses.len(),
-        taken,
-        readable_all,
-        blank,
         left
     ));
     out
@@ -1451,6 +1933,85 @@ mod tests {
         assert_eq!(found.len(), 2, "two addresses");
         assert_eq!(found.get(&0x2_61ac_0000), Some(&2));
         assert_eq!(found.get(&0x1_0000), Some(&1));
+        // A name in a note is at most 60 characters.
+        assert_eq!(short("a buffer"), "a buffer");
+        assert_eq!(short(&"x".repeat(80)).chars().count(), 61);
+    }
+
+    #[test]
+    fn the_read_back_source_compiles() {
+        use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
+        use windows::Win32::Graphics::Direct3D::ID3DBlob;
+        use windows::core::s;
+        let (mut code, mut errors): (Option<ID3DBlob>, Option<ID3DBlob>) = (None, None);
+        // SAFETY: the source and names live through the call; out pointers ours.
+        let compiled = unsafe {
+            D3DCompile(
+                READ_SOURCE.as_ptr().cast(),
+                READ_SOURCE.len(),
+                s!("read"),
+                None,
+                None,
+                s!("main"),
+                s!("cs_5_1"),
+                0,
+                0,
+                &mut code,
+                Some(&mut errors),
+            )
+        };
+        let text = errors.map(|e| {
+            // SAFETY: the blob's own bytes.
+            let bytes = unsafe { std::slice::from_raw_parts(e.GetBufferPointer().cast::<u8>(), e.GetBufferSize()) };
+            String::from_utf8_lossy(bytes).into_owned()
+        });
+        assert!(compiled.is_ok() && code.is_some(), "{text:?}");
+    }
+
+    #[test]
+    fn a_job_table_names_its_jobs() {
+        // Two jobs: sources 1 and 0, kinds 10 and 0, at 0x5a3df80 and 0x1000.
+        let mut table = vec![0u8; 16 + 2 * 16];
+        table[..4].copy_from_slice(&2u32.to_le_bytes());
+        let job = |source: u32, kind: u32, words: u32, times: u32| {
+            source | (kind << 4) | (words << 8) | (times << 16)
+        };
+        table[16..20].copy_from_slice(&job(1, 10, 3, 5).to_le_bytes());
+        table[20..24].copy_from_slice(&0x5a3df80u32.to_le_bytes());
+        table[32..36].copy_from_slice(&job(0, 0, 4, 1).to_le_bytes());
+        table[36..40].copy_from_slice(&0x1000u32.to_le_bytes());
+        assert_eq!(
+            table_jobs(&table, 16),
+            [(1, 10, 0x5a3df80u64), (0, 0, 0x1000)]
+        );
+        // The count bounds it, and an empty table has no jobs.
+        assert_eq!(table_jobs(&table, 1).len(), 1);
+        assert!(table_jobs(&[], 16).is_empty());
+    }
+
+    #[test]
+    fn ranges_are_merged_into_windows() {
+        // Touching and close ranges are one; a gap wider than `gap` splits.
+        assert_eq!(
+            merge_ranges(vec![(0x1000, 0x100), (0x1100, 0x20), (0x2000, 0x10)], 0),
+            [(0x1000, 0x120), (0x2000, 0x10)]
+        );
+        assert_eq!(
+            merge_ranges(vec![(0x2000, 0x10), (0x1000, 0x100)], 0x1000),
+            [(0x1000, 0x1010)]
+        );
+        // A gap wider than `gap`: two windows.
+        assert_eq!(
+            merge_ranges(vec![(0x2000, 0x10), (0x1000, 0x100)], 0x100),
+            [(0x1000, 0x100), (0x2000, 0x10)]
+        );
+        assert!(merge_ranges(Vec::new(), 0).is_empty());
+        // The bytes of a record, as the batch clamp's jobs have them.
+        assert_eq!(record_bytes(0), Some(16));
+        assert_eq!(record_bytes(1), Some(20));
+        assert_eq!(record_bytes(2), Some(12));
+        assert_eq!(record_bytes(10), Some(12));
+        assert_eq!(record_bytes(9), None);
     }
 
     #[test]
