@@ -11,6 +11,14 @@
 //! pad reader in `gameinput`). A DualShock 4 has no adaptive triggers or
 //! actuator haptics; only its light bar is used.
 //!
+//! On a DualSense over USB, opening the pad also sends the audio report that
+//! routes the right audio channel to the internal speaker and unmutes it
+//! (`VICTORY_DUALSENSE_SPEAKER=1`, off by default; see [`speaker_enabled`]).
+//! Without that report the speaker sink stays muted and the audio endpoint's
+//! channels 1 and 2 are silent. The report is repeated on the light bar and
+//! trigger reports and every few seconds while the pad is idle, because the
+//! audio stack can reset the routing when the endpoint opens.
+//!
 //! Ported from VIctory xmem (lobomfz/VIctory-xmem), where the same reports go
 //! to Linux's `/dev/hidrawN` through Wine's `Z:` drive.
 //!
@@ -228,6 +236,66 @@ pub fn usb_report(out: &Output) -> [u8; 63] {
 /// Bluetooth output report 0x31 (78 bytes) with sequence number `seq` (0-15).
 pub fn bluetooth_report(out: &Output, seq: u8) -> [u8; 78] {
     bluetooth_from(&common(out), seq)
+}
+
+/// DualSense output report flags and values for the internal speaker, from
+/// the controller's report layout (the same fields Linux's `hid-playstation`
+/// driver sets when no headphones are plugged in).
+const VALID_FLAG0_SPEAKER_VOLUME: u8 = 0x20;
+const VALID_FLAG0_AUDIO_CONTROL: u8 = 0x80;
+const VALID_FLAG1_AUDIO_CONTROL2: u8 = 0x80;
+/// Output path 3: mute the headphone sinks and route the right source
+/// channel to the internal speaker.
+const AUDIO_CONTROL_SPEAKER: u8 = 0x30;
+/// Speaker volume 100% (the accepted maximum).
+const SPEAKER_VOLUME: u8 = 0x64;
+/// Speaker preamp gain +6 dB.
+const AUDIO_CONTROL2_SPEAKER_GAIN: u8 = 0x02;
+
+/// Sets the audio fields that route audio to and unmute the controller's
+/// internal speaker. The flags are ORed so the caller's light bar and trigger
+/// fields stay valid.
+fn apply_speaker(r: &mut [u8; 63]) {
+    // Common report: valid_flag0, valid_flag1, ..., speaker_volume at +5,
+    // audio_control at +7, ..., audio_control2 at +37.
+    r[1] |= VALID_FLAG0_SPEAKER_VOLUME | VALID_FLAG0_AUDIO_CONTROL;
+    r[2] |= VALID_FLAG1_AUDIO_CONTROL2;
+    r[6] = SPEAKER_VOLUME;
+    r[8] = AUDIO_CONTROL_SPEAKER;
+    r[38] = AUDIO_CONTROL2_SPEAKER_GAIN;
+}
+
+/// USB output report 0x02 that routes audio to and unmutes the controller's
+/// internal speaker. Only the audio fields are flagged as valid, so light
+/// bar, trigger effects and rumble keep their state.
+pub fn usb_speaker_report() -> [u8; 63] {
+    let mut r = [0u8; 63];
+    r[0] = 0x02;
+    apply_speaker(&mut r);
+    r
+}
+
+/// USB output report 0x02 carrying `out` and, when `speaker`, the audio
+/// routing as well. Every report repeats the routing so a later light bar or
+/// trigger report can never leave the speaker muted.
+pub fn usb_report_with_speaker(out: &Output, speaker: bool) -> [u8; 63] {
+    let mut r = usb_report(out);
+    if speaker {
+        apply_speaker(&mut r);
+    }
+    r
+}
+
+/// Whether the controller's internal speaker should be turned on
+/// (`VICTORY_DUALSENSE_SPEAKER=1`; off by default). The speaker only exists
+/// over USB: the audio endpoint and this report both need the USB connection.
+pub(crate) fn speaker_enabled() -> bool {
+    on_value(std::env::var_os("VICTORY_DUALSENSE_SPEAKER").as_deref())
+}
+
+/// A switch's value as a bool: only `1` turns it on.
+fn on_value(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_some_and(|v| v == "1")
 }
 
 /// The DualSense report that releases its light bar to us
@@ -569,10 +637,24 @@ pub fn show(out: Output) {
 #[cfg(windows)]
 const RETRY: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// How often to repeat the speaker routing while the pad is open and idle; the
+/// audio stack can reset it when the controller's endpoint opens.
+#[cfg(windows)]
+const SPEAKER_RETRY: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// Opens the first Sony pad, if one is connected.
 #[cfg(windows)]
 fn open() -> Option<(Device, host::Handle)> {
-    let (d, handle) = host::open_first()?;
+    let (d, mut handle) = host::open_first()?;
+    // The controller starts with the speaker sink muted (audio routed to the
+    // headphone sinks); ask it to route the right channel to the speaker and
+    // unmute it. Bluetooth audio is not supported, so only do this over USB.
+    if matches!(d.kind, Kind::DualSense) && !d.bluetooth && speaker_enabled() {
+        match enable_speaker(&mut handle, &d) {
+            Ok(()) => tracing::info!("Sony pad: internal speaker routed and unmuted"),
+            Err(e) => tracing::warn!(error = %e, "Sony pad: could not enable the internal speaker"),
+        }
+    }
     tracing::info!(
         path = %d.path,
         kind = ?d.kind,
@@ -583,11 +665,48 @@ fn open() -> Option<(Device, host::Handle)> {
     Some((d, handle))
 }
 
-/// The output report for `d`, at the length it declares.
-pub fn report_for(d: &Device, out: &Output, seq: u8) -> Vec<u8> {
+/// Writes the report that routes audio to and unmutes `d`'s internal speaker,
+/// at the output length the pad declares.
+#[cfg(windows)]
+fn enable_speaker(handle: &mut host::Handle, d: &Device) -> std::io::Result<()> {
+    handle.write(&fit(&usb_speaker_report(), d.output_length, false))
+}
+
+/// Routes audio to and unmutes the DualSense's internal speaker, opening the
+/// pad just for it. The speaker player calls this when its stream starts,
+/// because opening the audio endpoint can reset the routing.
+#[cfg(windows)]
+pub fn enable_speaker_once() {
+    if !speaker_enabled() {
+        return;
+    }
+    let Some((d, mut handle)) = host::open_first() else {
+        return;
+    };
+    if !matches!(d.kind, Kind::DualSense) || d.bluetooth {
+        return;
+    }
+    let _ = enable_speaker(&mut handle, &d);
+}
+
+/// Repeats the speaker routing on the open pad, when it is a USB DualSense and
+/// the switch is on. The output thread calls this while the pad is idle.
+#[cfg(windows)]
+fn repeat_speaker(device: Option<&mut (Device, host::Handle)>) {
+    let Some((d, handle)) = device else {
+        return;
+    };
+    if matches!(d.kind, Kind::DualSense) && !d.bluetooth && speaker_enabled() {
+        let _ = enable_speaker(handle, d);
+    }
+}
+
+/// The output report for `d`, at the length it declares. A USB DualSense's
+/// report carries the internal-speaker routing too when `speaker` is set.
+pub fn report_for(d: &Device, out: &Output, seq: u8, speaker: bool) -> Vec<u8> {
     let report = match (d.kind, d.bluetooth) {
         (Kind::DualSense, true) => bluetooth_report(out, seq).to_vec(),
-        (Kind::DualSense, false) => usb_report(out).to_vec(),
+        (Kind::DualSense, false) => usb_report_with_speaker(out, speaker).to_vec(),
         (Kind::DualShock4, true) => dualshock4_bluetooth_report(out).to_vec(),
         (Kind::DualShock4, false) => dualshock4_usb_report(out).to_vec(),
     };
@@ -608,10 +727,14 @@ pub fn start() {
             // Whether the open DualSense's light bar was released to us.
             let mut released = false;
             let mut announced = device.is_none();
+            // Only the speaker path needs the periodic wake-up. With it off,
+            // the thread waits for an output change like it always did.
+            let speaker = speaker_enabled();
             if announced {
                 tracing::warn!("{NONE}");
             }
             loop {
+                let mut repeat = false;
                 let out = {
                     let mut wanted = WANTED.lock().unwrap_or_else(|e| e.into_inner());
                     while wanted.1 {
@@ -623,6 +746,17 @@ pub fn start() {
                             if timeout.timed_out() {
                                 break;
                             }
+                        } else if speaker {
+                            let (next, timeout) = CHANGED
+                                .wait_timeout(wanted, SPEAKER_RETRY)
+                                .unwrap_or_else(|e| e.into_inner());
+                            wanted = next;
+                            if timeout.timed_out() {
+                                // Idle: repeat the speaker routing, which the
+                                // audio stack or a later report may have reset.
+                                repeat = true;
+                                break;
+                            }
                         } else {
                             wanted = CHANGED.wait(wanted).unwrap_or_else(|e| e.into_inner());
                         }
@@ -630,6 +764,11 @@ pub fn start() {
                     wanted.1 = true;
                     wanted.0
                 };
+                if repeat {
+                    // Outside the WANTED lock: the HID write can block.
+                    repeat_speaker(device.as_mut());
+                    continue;
+                }
                 if device.is_none() {
                     device = open();
                     if device.is_none() && !announced {
@@ -663,7 +802,7 @@ pub fn start() {
                         out.light_bar.get_or_insert(LIGHT_BAR_DEFAULT);
                     }
                     if written.is_ok() {
-                        written = handle.write(&report_for(d, &out, next_seq()));
+                        written = handle.write(&report_for(d, &out, next_seq(), speaker));
                     }
                     if let Err(e) = written {
                         tracing::warn!(error = %e, "Sony pad: write failed; looking for it again");
@@ -806,7 +945,7 @@ mod tests {
             triggers: [None, None],
             light_bar: Some([10, 20, 30]),
         };
-        let r = report_for(&d, &out, 0);
+        let r = report_for(&d, &out, 0, false);
         assert_eq!(r.len(), 547);
         assert_eq!(r[..78], dualshock4_bluetooth_report(&out));
         assert!(r[78..].iter().all(|&b| b == 0));
@@ -855,20 +994,61 @@ mod tests {
         };
         // Cut to the 48 bytes Windows declares for a USB DualSense, with the
         // light bar still in it; padded when the device declares more.
-        let r = report_for(&usb(48), &out, 0);
+        let r = report_for(&usb(48), &out, 0, false);
         assert_eq!(r.len(), 48);
         assert_eq!(r[45..48], [1, 2, 3]);
-        assert_eq!(report_for(&usb(64), &out, 0).len(), 64);
+        assert_eq!(report_for(&usb(64), &out, 0, false).len(), 64);
         // Bluetooth: padded past the CRC, never cut.
         let bt = Device {
             bluetooth: true,
             output_length: 547,
             ..usb(0)
         };
-        let r = report_for(&bt, &out, 5);
+        let r = report_for(&bt, &out, 5, true);
         assert_eq!(r.len(), 547);
         assert_eq!(r[..78], bluetooth_report(&out, 5));
         assert!(r[78..].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn the_speaker_report_routes_audio_to_the_pad_speaker() {
+        // Only the audio fields are flagged as valid: light bar, triggers and
+        // rumble keep their state.
+        let audio = usb_speaker_report();
+        assert_eq!((audio[0], audio[1], audio[2]), (0x02, 0xa0, 0x80));
+        assert_eq!((audio[6], audio[8], audio[38]), (0x64, 0x30, 0x02));
+        assert_eq!(audio[45..48], [0, 0, 0]);
+        // A light bar report can carry the routing too, keeping its own fields.
+        let out = Output {
+            triggers: [None, Some(Trigger::Off)],
+            light_bar: Some([255, 0, 255]),
+        };
+        let with_speaker = usb_report_with_speaker(&out, true);
+        assert_eq!((with_speaker[1], with_speaker[2]), (0xa4, 0x84));
+        assert_eq!(with_speaker[45..48], [255, 0, 255]);
+        assert_eq!(usb_report_with_speaker(&out, false), usb_report(&out));
+        // Sent at the length the pad declares, the routing is in the first 48.
+        let d = Device {
+            path: String::new(),
+            kind: Kind::DualSense,
+            bluetooth: false,
+            output_length: 48,
+        };
+        let r = report_for(&d, &out, 0, true);
+        assert_eq!(r.len(), 48);
+        assert_eq!(
+            (r[1], r[2], r[6], r[8], r[38]),
+            (0xa4, 0x84, 0x64, 0x30, 0x02)
+        );
+    }
+
+    #[test]
+    fn only_a_one_turns_a_switch_on() {
+        assert!(on_value(Some(std::ffi::OsStr::new("1"))));
+        for value in ["0", "", "true", "yes", "2"] {
+            assert!(!on_value(Some(std::ffi::OsStr::new(value))), "{value:?}");
+        }
+        assert!(!on_value(None));
     }
 
     #[test]
