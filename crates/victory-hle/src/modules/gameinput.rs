@@ -761,6 +761,8 @@ trait Source: Send {
     fn keys(&mut self) -> Vec<KeyState>;
     /// Motor speeds: low frequency (left), high frequency (right).
     fn rumble(&mut self, slot: usize, low: u16, high: u16);
+    /// Stops every pad's motors (the process ends).
+    fn stop_rumble(&mut self) {}
     /// Extra stand-in pad input from the mouse when `VICTORY_KBM_GTA=1`.
     /// When `active` is false (a physical controller owns input), any active
     /// mouse-look capture must be released without warping the cursor.
@@ -1350,6 +1352,23 @@ fn host() -> Box<dyn Source> {
 
 static HUB: LazyLock<&'static Hub> = LazyLock::new(|| Hub::start(host()));
 
+/// Whether the title made the input object ([`HUB`]), so that the exit hook
+/// does not start one only to stop its motors.
+static HUB_MADE: AtomicBool = AtomicBool::new(false);
+
+/// Stops every pad's motors (XInput and HID): called as the process ends, so
+/// a pad the title left vibrating (a quit or a crash in a car) is still. Does
+/// nothing if the title never made the input object, and waits for no lock
+/// another thread holds.
+pub fn stop_rumble_for_exit() {
+    if !HUB_MADE.load(Ordering::Acquire) {
+        return;
+    }
+    if let Ok(mut source) = HUB.source.try_lock() {
+        source.stop_rumble();
+    }
+}
+
 type This = *const Object;
 type Out = *mut *const c_void;
 
@@ -1361,6 +1380,7 @@ pub extern "system" fn GameInputCreate(out: *mut This) -> HRESULT {
     }
     // SAFETY: checked non-null; the title passes room for a pointer.
     unsafe { out.write(&HUB.object) };
+    HUB_MADE.store(true, Ordering::Release);
     S_OK
 }
 
@@ -1730,6 +1750,35 @@ extern "system" fn device_status(this: *const Device) -> u32 {
         0
     }
 }
+/// The title's four rumble levels (`0.0..=1.0`: the low and high motors, the
+/// left and right triggers) as whole percents in steps of 5, what
+/// [`log_rumble`] compares and says.
+fn rumble_log_steps(levels: [f32; 4]) -> [u8; 4] {
+    levels.map(|v| {
+        let v = if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 };
+        ((v * 20.0).round() * 5.0) as u8
+    })
+}
+
+/// `VICTORY_PAD_EFFECTS_LOG=1`: says each change of the title's rumble levels
+/// (in steps of 5 %), so a vibration that stays on can be told apart: the
+/// title holding a level, or a report the pad did not get.
+fn log_rumble(device: usize, levels: [f32; 4]) {
+    static ON: LazyLock<bool> =
+        LazyLock::new(|| std::env::var("VICTORY_PAD_EFFECTS_LOG").is_ok_and(|v| v.trim() == "1"));
+    static LAST: Mutex<Option<(usize, [u8; 4])>> = Mutex::new(None);
+    if !*ON {
+        return;
+    }
+    let steps = rumble_log_steps(levels);
+    let mut last = lock(&LAST);
+    if *last != Some((device, steps)) {
+        *last = Some((device, steps));
+        let [low, high, left_trigger, right_trigger] = steps;
+        tracing::info!(device, low, high, left_trigger, right_trigger, "pad: the title's rumble levels (%)");
+    }
+}
+
 // shortcut: trigger motors are dropped (XInput has none). The host API that
 // drives them without a redistributable is Windows.Gaming.Input (WinRT
 // `Gamepad.Vibration`), which needs WinRT bindings this crate lacks outside
@@ -1741,12 +1790,14 @@ extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
     if device.index >= PADS && !(one_pad && device.index == FALLBACK) {
         return;
     }
-    let [low, high, ..] = if params.is_null() {
+    let levels = if params.is_null() {
         [0.0; 4]
     } else {
         // SAFETY: checked non-null; four motor levels.
         unsafe { *params }
     };
+    log_rumble(device.index, levels);
+    let [low, high, ..] = levels;
     let speed = |level: f32| (level.clamp(0.0, 1.0) * f32::from(u16::MAX)) as u16;
     let mut source = lock(&device.hub().source);
     if one_pad {
@@ -2224,6 +2275,18 @@ mod host {
             }
         }
 
+        fn stop_rumble(&mut self) {
+            let still = XINPUT_VIBRATION {
+                wLeftMotorSpeed: 0,
+                wRightMotorSpeed: 0,
+            };
+            for slot in 0..PADS {
+                // SAFETY: a valid vibration; an empty slot just fails.
+                unsafe { XInputSetState(slot as u32, &still) };
+            }
+            self.hid.stop_all();
+        }
+
         fn mouse_pad(&mut self, active: bool) -> PadState {
             // While the overlay menu is open, Free-Cam owns mouse look, or the
             // in-world phone YouTube app is capturing input, pause GTA mouse-look
@@ -2602,6 +2665,15 @@ mod tests {
     use crate::HostPolicy;
     use victory_loader::Provenance;
     use victory_pe::ImportSymbol;
+
+    /// The rumble log compares and says levels in whole percents, steps of 5;
+    /// out-of-range and non-finite levels are clamped or read as 0.
+    #[test]
+    fn the_rumble_log_says_levels_in_steps_of_five_percent() {
+        assert_eq!(rumble_log_steps([0.0, 1.0, 0.5, 0.26]), [0, 100, 50, 25]);
+        assert_eq!(rumble_log_steps([0.024, 0.026, 0.974, 0.976]), [0, 5, 95, 100]);
+        assert_eq!(rumble_log_steps([-1.0, 2.0, f32::NAN, f32::INFINITY]), [0, 100, 0, 0]);
+    }
 
     /// The interface tables are as long as the header's: input 22 (to
     /// 0xa8), device 22 (to 0xa8), reading 25 (to 0xc0).

@@ -211,6 +211,49 @@ fn generic_hid_on() -> bool {
     *ON
 }
 
+/// What a Sony pad's motors were last told, as far as we know: the levels of
+/// the last report that was written whole (`None` after a write failed, so
+/// the next call sends again even at the same levels), and the Bluetooth
+/// sequence counter.
+///
+/// A level was once taken as sent before its report was written, and a
+/// failed write was not noticed: the levels only change when the title asks
+/// for others, so a lost "stop" left the motors running, a vibration that
+/// stayed on while driving until the title next changed its rumble.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct RumbleSent {
+    levels: Option<(u16, u16)>,
+    seq: u8,
+}
+
+impl Default for RumbleSent {
+    /// A pad starts still: no report is needed to stop it.
+    fn default() -> Self {
+        Self { levels: Some((0, 0)), seq: 0 }
+    }
+}
+
+impl RumbleSent {
+    /// Whether `wanted` needs a report: it differs from what the pad was
+    /// last told, or that is not known (a write failed).
+    pub(super) fn needs(&self, wanted: (u16, u16)) -> bool {
+        self.levels != Some(wanted)
+    }
+
+    /// The sequence number for the next report, counted on.
+    pub(super) fn next_seq(&mut self) -> u8 {
+        let seq = self.seq;
+        self.seq = seq.wrapping_add(1);
+        seq
+    }
+
+    /// Records the report for `wanted`: kept when `written` (the whole report
+    /// went out), else forgotten so the next call tries again.
+    pub(super) fn record(&mut self, wanted: (u16, u16), written: bool) {
+        self.levels = written.then_some(wanted);
+    }
+}
+
 /// The output report that sets the motors (`low` the left, low-frequency
 /// one; `high` the right), `length` bytes as the device declares its
 /// output reports. Lights are left as they are.
@@ -559,9 +602,9 @@ mod host {
         is_sony: bool,
         /// Sony pads: the handle output reports go through (reads block
         /// the other), whether on Bluetooth, the output report's length,
-        /// and the last motor speeds sent + Bluetooth sequence counter.
+        /// and what its motors were last told ([`RumbleSent`]).
         output: Option<(Sony, Handle, bool, usize)>,
-        rumble: Mutex<(u16, u16, u8)>,
+        rumble: Mutex<RumbleSent>,
     }
 
     /// The HID pads found so far, in the order they were connected.
@@ -630,43 +673,57 @@ mod host {
                     );
                 }
                 let mut last = super::super::lock(&pad.rumble);
-                if (last.0, last.1) != (0, 0) {
-                    let seq = last.2;
-                    last.0 = 0;
-                    last.1 = 0;
-                    last.2 = seq.wrapping_add(1);
+                if last.needs((0, 0)) {
+                    let seq = last.next_seq();
                     let report = sony_rumble(*sony, *bluetooth, *length, 0, 0, seq, true);
-                    let mut written = 0;
-                    // SAFETY: the report outlives the call; a failed write (the
-                    // pad went away) is noticed by its reader.
-                    unsafe {
-                        WriteFile(
-                            handle.0,
-                            report.as_ptr(),
-                            report.len() as u32,
-                            &mut written,
-                            std::ptr::null_mut(),
-                        )
-                    };
+                    last.record((0, 0), write_report(handle, &report));
                 }
                 return;
             }
             // The report keeps the high byte: scale the level before it.
             let level = |v: u16| (((f32::from(v) / 255.0) * gain()).clamp(0.0, 255.0) as u16) << 8;
-            let (low, high) = (level(low), level(high));
+            let wanted = (level(low), level(high));
             let mut last = super::super::lock(&pad.rumble);
-            if (last.0, last.1) == (low, high) {
+            if !last.needs(wanted) {
                 return;
             }
-            let seq = last.2;
-            last.0 = low;
-            last.1 = high;
-            last.2 = seq.wrapping_add(1);
-            let report = sony_rumble(*sony, *bluetooth, *length, low, high, seq, false);
+            let seq = last.next_seq();
+            let report = sony_rumble(*sony, *bluetooth, *length, wanted.0, wanted.1, seq, false);
+            last.record(wanted, write_report(handle, &report));
+        }
+
+        /// Stops the motors of every connected Sony pad: at the process's
+        /// end, so a pad is not left vibrating when the title quits.
+        pub fn stop_all(&self) {
+            if !hid_pads_on() || !rumble_on() {
+                return;
+            }
+            let pads: Vec<Arc<Pad>> = super::super::lock(&self.pads).iter().cloned().collect();
+            for pad in pads {
+                let Some((sony, handle, bluetooth, length)) = &pad.output else {
+                    continue;
+                };
+                let mut last = super::super::lock(&pad.rumble);
+                let seq = last.next_seq();
+                // Over USB while audio haptics streams the mode bits stay
+                // clear; the stream ends with the process.
+                let streaming =
+                    *sony == Sony::DualSense && !*bluetooth && super::super::usb_haptics_streaming();
+                let report = sony_rumble(*sony, *bluetooth, *length, 0, 0, seq, streaming);
+                last.record((0, 0), write_report(handle, &report));
+            }
+        }
+    }
+
+    /// Writes one output report to a pad, twice at most: whether it went out
+    /// whole. A failure is said once (and counted), not on every report.
+    fn write_report(handle: &Handle, report: &[u8]) -> bool {
+        static FAILED: AtomicU64 = AtomicU64::new(0);
+        for _ in 0..2 {
             let mut written = 0;
-            // SAFETY: the report outlives the call; a failed write (the pad
-            // went away) is noticed by its reader.
-            unsafe {
+            // SAFETY: the report outlives the call; a pad that went away
+            // fails the write and is noticed by its reader.
+            let ok = unsafe {
                 WriteFile(
                     handle.0,
                     report.as_ptr(),
@@ -674,8 +731,18 @@ mod host {
                     &mut written,
                     std::ptr::null_mut(),
                 )
-            };
+            } != 0;
+            if ok && written as usize == report.len() {
+                return true;
+            }
         }
+        if FAILED.fetch_add(1, Ordering::Relaxed) == 0 {
+            tracing::warn!(
+                error = %std::io::Error::last_os_error(),
+                "HID pad: a rumble report was not written; it is sent again with the next change or call"
+            );
+        }
+        false
     }
 
     /// Looks for new pads for as long as the process runs.
@@ -838,7 +905,7 @@ mod host {
             connected: AtomicBool::new(true),
             is_sony,
             output,
-            rumble: Mutex::new((0, 0, 0)),
+            rumble: Mutex::new(RumbleSent::default()),
         };
         Some((pad, reader, usize::from(caps.InputReportByteLength), read))
     }
@@ -1040,6 +1107,33 @@ mod tests {
     #[test]
     fn the_crc_is_ieee_crc_32() {
         assert_eq!(crc32(&[b"1234", b"56789"]), 0xCBF4_3926);
+    }
+
+    /// A still pad needs no report to stop; a change does; a report that was
+    /// not written is sent again even at the same levels (a lost "stop" no
+    /// longer leaves the motors running), and the sequence counts on.
+    #[test]
+    fn a_rumble_report_that_failed_is_sent_again() {
+        let mut sent = RumbleSent::default();
+        assert!(!sent.needs((0, 0)));
+        assert!(sent.needs((0x8000, 0)));
+        assert_eq!(sent.next_seq(), 0);
+        sent.record((0x8000, 0), true);
+        assert!(!sent.needs((0x8000, 0)));
+        // The stop fails: the same stop is still needed.
+        assert!(sent.needs((0, 0)));
+        assert_eq!(sent.next_seq(), 1);
+        sent.record((0, 0), false);
+        assert!(sent.needs((0, 0)));
+        assert!(sent.needs((0x8000, 0)));
+        // Sent again, whole: done.
+        assert_eq!(sent.next_seq(), 2);
+        sent.record((0, 0), true);
+        assert!(!sent.needs((0, 0)));
+        // The sequence wraps.
+        let mut wrap = RumbleSent { levels: None, seq: 255 };
+        assert_eq!(wrap.next_seq(), 255);
+        assert_eq!(wrap.next_seq(), 0);
     }
 
     #[test]
