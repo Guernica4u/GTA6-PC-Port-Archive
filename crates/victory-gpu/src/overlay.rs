@@ -70,8 +70,15 @@ pub(crate) fn boot_logo_shown() -> bool {
 }
 
 /// The overlay's settings kept from run to run: `key=value` lines in
-/// `%LOCALAPPDATA%\revictory\overlay.txt`.
+/// `%LOCALAPPDATA%\revictory\overlay.txt`. Tests change settings through the
+/// same calls the menu uses (the bind-capture test commits LB + RB as the
+/// controller toggle), so a test build keeps them in a file of its own, one
+/// per test process: running the tests rebound the player's Controller Mod
+/// Menu to LB + RB, the weapon wheel's switch to the items.
 fn settings_file() -> Option<std::path::PathBuf> {
+    if cfg!(test) {
+        return Some(std::env::temp_dir().join(format!("victory-overlay-test-{}.txt", std::process::id())));
+    }
     Some(std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("revictory").join("overlay.txt"))
 }
 
