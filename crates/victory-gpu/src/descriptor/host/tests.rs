@@ -635,6 +635,36 @@ fn null_uavs_keep_the_titles_dimension() {
     assert_eq!(dimension(Some(6)), D3D12_UAV_DIMENSION_TEXTURE2D);
 }
 
+/// `is_texture_view` is for texture objects and placed textures: a null
+/// object, a buffer SRV and a TLAS SRV are not textures, and neither is a
+/// placed buffer or a placed unordered view.
+#[test]
+fn is_texture_view_excludes_null_buffer_and_tlas_views() {
+    let mut tex_desc = [0u32; 10];
+    tex_desc[0] = 28;
+    tex_desc[1] = 4; // D3D12_SRV_DIMENSION_TEXTURE2D
+    let mut buf_desc = [0u32; 10];
+    buf_desc[0] = 39;
+    buf_desc[1] = 1; // D3D12_SRV_DIMENSION_BUFFER
+    let mut tlas_desc = [0u32; 10];
+    tlas_desc[1] = 11; // D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE
+    tlas_desc[4] = 0x1000;
+
+    assert!(!is_texture_view(&View::Shader(0, None)));
+    assert!(!is_texture_view(&View::Shader(0, Some(tex_desc))));
+    assert!(!is_texture_view(&View::Shader(0, Some(buf_desc))));
+    assert!(!is_texture_view(&View::Shader(0, Some(tlas_desc))));
+    assert!(!is_texture_view(&View::Shader(0x1234_5670, Some(buf_desc))));
+    assert!(!is_texture_view(&View::Shader(0x1234_5670, Some(tlas_desc))));
+
+    let placed_tex = View::Placed(false, [3, 0, 0, 0, 4, 0, 4, 0x1_0001, 28, 1, 0, 0, 0, 0], [0; 16]);
+    let placed_buf = View::Placed(false, [1, 0, 0, 0, 256, 0, 1, 0x1_0001, 0, 0, 0, 0, 0, 0], [0; 16]);
+    let placed_uav = View::Placed(true, [3, 0, 0, 0, 4, 0, 4, 0x1_0001, 28, 1, 0, 0, 0, 0], [0; 16]);
+    assert!(is_texture_view(&placed_tex));
+    assert!(!is_texture_view(&placed_buf));
+    assert!(!is_texture_view(&placed_uav));
+}
+
 /// What the texture code asks of the spans (levels on demand): where
 /// the next texture starts inside a span, the lowest level a view of a
 /// texture shows, and a texture's slots.

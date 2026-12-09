@@ -3022,11 +3022,16 @@ impl TextureShards {
 }
 
 /// Whether `view` is of a texture the title may fill itself: a texture it
-/// placed in memory, or a texture object.
+/// placed in memory, or a non-null texture object (excluding buffer and TLAS
+/// SRVs).
 pub(crate) fn is_texture_view(view: &View) -> bool {
     match view {
         View::Placed(false, resource, _) => resource[0] != 1,
-        View::Shader(r, _) => crate::resource::buffer_bytes(*r as crate::object::This).is_none(),
+        View::Shader(r, desc) => {
+            *r != 0
+                && !matches!(desc, Some(d) if matches!(d[1], 1 | 11))
+                && crate::resource::buffer_bytes(*r as crate::object::This).is_none()
+        }
         _ => false,
     }
 }

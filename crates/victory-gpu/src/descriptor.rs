@@ -2533,7 +2533,7 @@ const GENERATION_CHUNKS: usize = 4096;
 #[inline]
 pub(crate) fn record_live(i: u32, generation: u32) -> bool {
     match generation >> KIND_SHIFT {
-        0 => generation_of(i) == Some(generation),
+        0 => generation != 0 && generation_of(i) == Some(generation),
         CONSTANT => true,
         // (Shapes are append-only and never taken out.)
         PLACED => shape_number(i, generation) < SHAPE_COUNT.load(std::sync::atomic::Ordering::Acquire),
@@ -3410,9 +3410,12 @@ mod tests {
         // SAFETY: the slots are in `slots`.
         let [_, i, generation] = unsafe { *(a as *const [u32; 3]) };
         assert!(record_live(i, generation) && view_at(i, generation).is_some());
+        assert!(!record_live(i, 0));
+        assert!(!record_live(0, 0));
         assert!(!record_live(i, generation + 1) && view_at(i, generation + 1).is_none());
         forget(0x777a_0000);
         assert!(!record_live(i, generation) && view_at(i, generation).is_none());
+        assert!(!record_live(i, 0));
         // A constant buffer view's description: its address (two words) and size.
         let constant = [0x10_0000u32, 0, 256, 0];
         create_cbv(std::ptr::null(), &constant, b);
