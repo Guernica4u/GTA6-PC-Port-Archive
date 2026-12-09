@@ -437,12 +437,14 @@ fn ime_detach_wanted(value: Option<&str>) -> bool {
 }
 
 /// The runtime borderless toggle's key. F11 is the diagnostics builds'
-/// single-frame recorder (`victory_gpu::flashrec`), so F12 is the default.
+/// single-frame recorder and unmodified F12 is the screenshot's
+/// (`victory_gpu::screenshot`), so the toggle moved to Shift+F12; `F12` still
+/// names the toggle in `VICTORY_BORDERLESS_KEY` if that is set explicitly.
 const DEFAULT_BORDERLESS_KEY: Hotkey = Hotkey {
     vk: VK_F12,
     alt: false,
     ctrl: false,
-    shift: false,
+    shift: true,
 };
 
 /// A virtual key and the modifiers that must be down with it.
@@ -474,6 +476,13 @@ fn key_name(vk: u16) -> String {
         0x70..=0x87 => format!("F{}", vk - 0x70 + 1),
         _ => format!("0x{vk:02X}"),
     }
+}
+
+/// Whether a key message is the screenshot's: an unmodified F12 a fresh press
+/// (`repeat`: held down). The borderless toggle's default is Shift+F12, so
+/// the two never fire on one press.
+fn screenshot_key(vk: u16, repeat: bool, alt: bool, ctrl: bool, shift: bool) -> bool {
+    vk == VK_F12 && !repeat && !alt && !ctrl && !shift
 }
 
 /// What `VICTORY_BORDERLESS_KEY` says.
@@ -589,6 +598,25 @@ extern "system" fn window_proc(
     #[cfg(windows)]
     if let Some(answer) = phone_youtube_message(hwnd, message, wparam, lparam) {
         return answer;
+    }
+    // F12 saves a screenshot of the next presented frame (the full-size one,
+    // as the player sees it) to `screenshots\` beside the executable
+    // (`VICTORY_SCREENSHOT=0` turns the key off, `VICTORY_SCREENSHOT_DIR`
+    // moves the folder); HDR10 is refused with a note. Taken before the
+    // borderless toggle, whose default is Shift+F12.
+    #[cfg(windows)]
+    if message == wm::WM_KEYDOWN
+        && is_toggleable_window(hwnd)
+        && screenshot_key(
+            wparam as u16,
+            lparam & (1 << 30) != 0,
+            key_down(VK_MENU),
+            key_down(VK_CONTROL),
+            key_down(VK_SHIFT),
+        )
+        && victory_gpu::screenshot::request()
+    {
+        return 0;
     }
     // The KB+M layer's Raw Input sink (`VICTORY_KBM_GTA=1`): bank device
     // counts for the mouse-look poll. No-op until the sink registered, and
@@ -1650,8 +1678,33 @@ mod tests {
         assert!(hotkey_matches(alt_enter, VK_RETURN, true, false, false));
         assert!(!hotkey_matches(alt_enter, VK_RETURN, false, false, false), "plain Enter");
         // F11 is the diagnostics frame recorder: the default must not be it.
+        // F12 alone is the screenshot's, so the toggle's default needs Shift.
         assert_eq!(DEFAULT_BORDERLESS_KEY.vk, VK_F12);
         assert_ne!(DEFAULT_BORDERLESS_KEY.vk, 0x7A);
+        assert_eq!(
+            DEFAULT_BORDERLESS_KEY,
+            Hotkey {
+                vk: VK_F12,
+                alt: false,
+                ctrl: false,
+                shift: true
+            }
+        );
+        assert!(
+            !hotkey_matches(DEFAULT_BORDERLESS_KEY, VK_F12, false, false, false),
+            "plain F12 is the screenshot's"
+        );
+        assert!(hotkey_matches(DEFAULT_BORDERLESS_KEY, VK_F12, false, false, true));
+    }
+
+    #[test]
+    fn only_an_unmodified_fresh_f12_is_the_screenshot_key() {
+        assert!(screenshot_key(VK_F12, false, false, false, false));
+        assert!(!screenshot_key(VK_F12, true, false, false, false), "held down");
+        assert!(!screenshot_key(VK_F12, false, true, false, false), "Alt+F12");
+        assert!(!screenshot_key(VK_F12, false, false, true, false), "Ctrl+F12");
+        assert!(!screenshot_key(VK_F12, false, false, false, true), "Shift+F12 is borderless");
+        assert!(!screenshot_key(0x7A, false, false, false, false), "F11 is the recorder");
     }
 
     #[test]

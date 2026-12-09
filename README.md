@@ -320,12 +320,18 @@ version 1). That is how [ScriptHook VI](https://github.com/modpapi/scripthook-vi
 $env:VICTORY_LOAD_DLLS = 'C:\mods\shvi_core.dll'
 ```
 
-**Borderless at runtime:** `F12` switches the game's window to borderless fullscreen over
-the primary screen (the same style and screen a `-Borderless` launch uses), and back to the
-style and position it had before; the title never sees the key. `F11` is the diagnostics
-build's single-frame recorder, so it is not the default. `VICTORY_BORDERLESS_KEY` rebinds
-the toggle (`f11`, `alt+enter`, `ctrl+f9`, `space`, ...; `off` disables it); `-Borderless`
-still sets the window borderless from the start.
+**Screenshots:** `F12` saves the next presented frame, at its full size with the HUD
+as shown, as `screenshots\screenshot-<n>.png` beside `victory.exe` (a shot never
+overwrites an earlier one). 8-bit and 10-bit SDR back buffers are written; an HDR10
+picture is refused with a note in the log, since its PQ values are not colours.
+`VICTORY_SCREENSHOT_DIR` moves the folder and `VICTORY_SCREENSHOT=0` turns the key off.
+
+**Borderless at runtime:** `Shift+F12` switches the game's window to borderless fullscreen
+over the primary screen (the same style and screen a `-Borderless` launch uses), and back
+to the style and position it had before; the title never sees the key. `F11` is the
+diagnostics build's single-frame recorder, so it is not the default.
+`VICTORY_BORDERLESS_KEY` rebinds the toggle (`f11`, `alt+enter`, `ctrl+f9`, `space`, ...;
+`off` disables it); `-Borderless` still sets the window borderless from the start.
 
 ---
 

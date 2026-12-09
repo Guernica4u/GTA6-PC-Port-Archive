@@ -981,7 +981,10 @@ impl Host {
             let (save, read_now) = crate::capture::present_plan(frame);
             #[cfg(not(feature = "diagnostics"))]
             let read_now = false;
-            let slot = if late_free_present() && !read_now {
+            // An F12 screenshot waits for this frame: present it synchronously,
+            // so the copy has run before it is mapped and saved.
+            let screenshot_pending = crate::screenshot::pending();
+            let slot = if late_free_present() && !read_now && !screenshot_pending {
                 let finished = FINISHED.load(Ordering::Acquire);
                 p.ahead.iter().position(|(_, flown)| *flown <= finished).or_else(|| {
                     let list = self.new_list().ok()?;
@@ -1298,6 +1301,9 @@ impl Host {
                 }
                 false
             };
+            // An F12 screenshot of what is presented (the panel's HUD too):
+            // the back buffer is the frame's last copy target from here on.
+            let screenshot = crate::screenshot::take(&self.device, list, &back, frame);
             #[cfg(not(feature = "diagnostics"))]
             let _ = frame;
             if composed {
@@ -1368,6 +1374,7 @@ impl Host {
             let _ = flown;
             #[cfg(feature = "diagnostics")]
             crate::capture::complete(frame, capture);
+            crate::screenshot::complete(frame, screenshot);
             #[cfg(feature = "diagnostics")]
             crate::replay::record::present(texture, state);
             if async_present {
