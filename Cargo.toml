@@ -88,3 +88,11 @@ codegen-units = 1
 inherits = "release"
 lto = false
 codegen-units = 16
+
+# The profile-guided build (scripts/pgo.ps1): the release settings, under its
+# own name so both stages live in their own folder and the plain release build
+# is never the one measured. The profile itself comes in through RUSTFLAGS
+# (`-Cprofile-use=<merged.profdata>`), which Cargo profiles cannot set: the
+# script adds it for the second build and puts the previous value back.
+[profile.pgo]
+inherits = "release"
