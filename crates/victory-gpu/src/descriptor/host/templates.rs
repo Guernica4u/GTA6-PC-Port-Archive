@@ -221,7 +221,7 @@ pub(super) struct ListView {
 /// frame waits for last (timeline waits-2: 24 of 65 ms). Here a list makes a
 /// view once, as it makes a table once (`crate::draw::State::tables`), and
 /// copies its descriptor.
-pub(super) struct ListViews {
+pub(crate) struct ListViews {
     pub(super) recording: u64,
     pub(super) heap: ID3D12DescriptorHeap,
     pub(super) step: usize,

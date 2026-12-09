@@ -161,7 +161,7 @@ impl Made {
 /// `table_reads`, `made_from`, and `tabled_in` in `draw::State::table_entry`
 /// share one L1 cache line instead of touching three separate 6–12 MiB arrays.
 #[repr(align(16))]
-struct SlotMeta {
+pub(crate) struct SlotMeta {
     /// The record (view index and generation) for a slot whose descriptor is
     /// made and stays (else 0): what [`HostHeap::mirror`] asks first, without
     /// the lock. Changed under `made`'s lock.
@@ -5406,36 +5406,58 @@ impl HostHeap {
         self.tabled_in(index, read, crate::frame::current());
     }
 
-    /// [`HostHeap::texture_slot_tabled`] in frame `frame`.
+    /// Hoisted hot-path feature flags for [`crate::draw::State::tables`]:
+    /// `(mark_table_read, tabled_out, queue_marks)`.
     #[inline]
-    pub(crate) fn tabled_in(&self, index: u32, read: bool, frame: u64) {
+    pub(crate) fn table_slot_fast_flags() -> (bool, bool, bool) {
+        (crate::tablewrite::on(), tabled_out(), queue_marks())
+    }
+
+    /// Precomputed `table_read` stamp for `frame`.
+    #[inline]
+    pub(crate) const fn table_read_stamp_now(frame: u64) -> u32 {
+        let now = (frame as u32).wrapping_add(1);
+        if now == 0 { 1 } else { now }
+    }
+
+    /// Precomputed `tabled` stamp for `frame`.
+    #[inline]
+    pub(crate) const fn tabled_stamp_now(frame: u64) -> u32 {
+        (frame as u32).wrapping_add(1) & !TABLED_READ
+    }
+
+    /// [`HostHeap::tabled_in`] reusing the [`SlotMeta`] already fetched by
+    /// [`HostHeap::read_table_slot_meta`] and hoisted frame/feature flags.
+    #[inline]
+    pub(crate) fn tabled_meta(
+        &self,
+        index: u32,
+        meta: Option<&SlotMeta>,
+        read: bool,
+        tabled_now: u32,
+        tabled_out_on: bool,
+        queue_marks_on: bool,
+    ) {
         use std::sync::atomic::Ordering::Relaxed;
         if self.sampler {
             return;
         }
-        let Some(meta) = self.slot_meta.get(index as usize) else {
+        let Some(meta) = meta else {
             return;
         };
         let stamp = &meta.tabled;
-        let now = (frame as u32).wrapping_add(1) & !TABLED_READ;
         let old = stamp.load(Relaxed);
         if !read {
-            if old & !TABLED_READ != now {
-                stamp.store(now, Relaxed);
+            if old & !TABLED_READ != tabled_now {
+                stamp.store(tabled_now, Relaxed);
             }
             return;
         }
-        // Once per slot and frame: tables are read by every draw.
-        if old != now | TABLED_READ {
-            stamp.store(now | TABLED_READ, Relaxed);
+        if old != tabled_now | TABLED_READ {
+            stamp.store(tabled_now | TABLED_READ, Relaxed);
         }
-        // Check the marks outside `old != now | TABLED_READ` (a single
-        // Acquire load, 0 once removed; `None` with the marks off) so no slot
-        // can stay orphaned in `TextureQueue` across duplicate calls in the
-        // same frame; and take no lock at all when they say the queue does not
-        // hold it (`VICTORY_QUEUE_MARKS`).
-        if tabled_out() {
-            if self.texture_slot_write(index) == Some(0) {
+        if tabled_out_on {
+            if queue_marks_on && self.marks.get(index) == Some(0) {
                 not_taken(crate::list::thin::queue_site::TABLE);
                 return;
             }
@@ -5443,6 +5465,37 @@ impl HostHeap {
             if textures.take_out(index) {
                 TABLED_WRITES[1].fetch_add(1, Relaxed);
             }
+        }
+    }
+
+    /// [`HostHeap::texture_slot_tabled`] in frame `frame`.
+    #[inline]
+    pub(crate) fn tabled_in(&self, index: u32, read: bool, frame: u64) {
+        if self.sampler {
+            return;
+        }
+        let meta = self.slot_meta.get(index as usize);
+        let tabled_now = Self::tabled_stamp_now(frame);
+        if !read {
+            self.tabled_meta(index, meta, false, tabled_now, false, false);
+            return;
+        }
+        self.tabled_meta(index, meta, true, tabled_now, tabled_out(), queue_marks());
+    }
+
+    /// Fast non-read `tabled` stamp update using a precomputed `tabled_now`.
+    #[inline]
+    pub(crate) fn tabled_non_read_stamped(&self, index: u32, tabled_now: u32) {
+        use std::sync::atomic::Ordering::Relaxed;
+        if self.sampler {
+            return;
+        }
+        let Some(meta) = self.slot_meta.get(index as usize) else {
+            return;
+        };
+        let old = meta.tabled.load(Relaxed);
+        if old & !TABLED_READ != tabled_now {
+            meta.tabled.store(tabled_now, Relaxed);
         }
     }
 
@@ -6611,6 +6664,7 @@ impl HostHeap {
     /// chunks go back to the pool and are freed past its limit: session n02
     /// lost the device to a page fault in the memory of three freed ones.
     /// `VICTORY_SLOT_HOLDS=0`: only the list holds it, as before.
+    #[allow(dead_code)]
     pub(crate) fn constant_at(&self, index: u32, buffer: &ID3D12Resource, gpu: u64, size: u32, held: Option<&mut Held>) {
         // SAFETY: a live buffer that holds the range.
         let offset = gpu.saturating_sub(unsafe { buffer.GetGPUVirtualAddress() });
@@ -6668,11 +6722,6 @@ impl HostHeap {
         } else {
             self.clear_twin(index);
         }
-        // After the descriptor: what it showed is let go when nothing shows
-        // it any more.
-        // (A list that holds what its tables show holds its scratch buffer
-        // once, instead of a reference and a retirement per slot: the
-        // slot is made null before it is given back.)
         match held {
             Some(held) if null_released() => hold(held, Some(buffer)),
             _ => self.keep(index, holds.then(|| buffer.clone())),
@@ -7676,9 +7725,42 @@ impl HostHeap {
 
     /// Combined hot-path check for [`crate::draw::State::table_entry`]:
     /// records `table_read` (`SeqCst`, strictly BEFORE reading the title
-    /// descriptor record at `handle`), reads `words`, and checks whether the
-    /// host slot was already mirrored from `words` using a single `slot_meta`
-    /// lookup.
+    /// descriptor record at `handle`), reads `words`, checks whether the host
+    /// slot was already mirrored from `words`, and returns the fetched
+    /// [`SlotMeta`] reference so [`HostHeap::tabled_meta`] reuses it without a
+    /// second bounds-checked lookup.
+    #[inline]
+    pub(crate) fn read_table_slot_meta(
+        &self,
+        index: u32,
+        handle: u64,
+        table_read_now: u32,
+        mark_read: bool,
+        entry_quick: bool,
+    ) -> ([u32; 3], bool, Option<&SlotMeta>) {
+        use std::sync::atomic::Ordering::{Acquire, Relaxed, SeqCst};
+        let meta = self.slot_meta.get(index as usize);
+        if mark_read
+            && !self.sampler
+            && let Some(m) = meta
+        {
+            let old = m.table_read.load(Relaxed);
+            if old != table_read_now {
+                let _ = m.table_read.compare_exchange(old, table_read_now, SeqCst, Relaxed);
+            }
+        }
+        // SAFETY: a descriptor slot in title memory, as `mirror` reads it.
+        let words = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+        let [tag, i, generation] = words;
+        if !entry_quick || tag != VIEW_TAG || index >= self.count || !quick_mirror() {
+            return (words, false, meta);
+        }
+        let key = u64::from(generation) << 32 | u64::from(i);
+        let already = meta.is_some_and(|m| m.quick.load(Acquire) == key) && super::record_live(i, generation);
+        (words, already, meta)
+    }
+
+    #[allow(dead_code)]
     #[inline]
     pub(crate) fn read_table_slot_and_check(
         &self,
@@ -7688,26 +7770,13 @@ impl HostHeap {
         mark_read: bool,
         entry_quick: bool,
     ) -> ([u32; 3], bool) {
-        use std::sync::atomic::Ordering::{Acquire, Relaxed, SeqCst};
-        let meta = self.slot_meta.get(index as usize);
-        if mark_read
-            && !self.sampler
-            && let Some(m) = meta
-        {
-            let now = (frame as u32).wrapping_add(1).max(1);
-            let old = m.table_read.load(Relaxed);
-            if old != now {
-                let _ = m.table_read.compare_exchange(old, now, SeqCst, Relaxed);
-            }
-        }
-        // SAFETY: a descriptor slot in title memory, as `mirror` reads it.
-        let words = unsafe { (handle as *const [u32; 3]).read_unaligned() };
-        let [tag, i, generation] = words;
-        if !entry_quick || tag != VIEW_TAG || index >= self.count || !quick_mirror() {
-            return (words, false);
-        }
-        let key = u64::from(generation) << 32 | u64::from(i);
-        let already = meta.is_some_and(|m| m.quick.load(Acquire) == key) && super::record_live(i, generation);
+        let (words, already, _) = self.read_table_slot_meta(
+            index,
+            handle,
+            Self::table_read_stamp_now(frame),
+            mark_read,
+            entry_quick,
+        );
         (words, already)
     }
 
