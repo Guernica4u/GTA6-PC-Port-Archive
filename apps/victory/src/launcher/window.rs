@@ -43,6 +43,7 @@ use super::choices::{
 use super::overrides::{self, OverrideSpec};
 use super::pagefile::{self, PagefileHealth, PagefileInfo};
 use super::profile_dialog;
+use super::ram;
 use super::shader_pack::{self, InstallStats as ShaderPackStats, ReleaseInfo as ShaderPackRelease};
 use super::{
     BUSY, CANCELLED, CANCELLED_CODE, CacheHealth, Job, Progress, TITLE, cancel, detected_gpus, fmt_num, home, keep,
@@ -1414,6 +1415,8 @@ fn draw_status_strip(c: &Canvas, s: &State, idx: usize, area: [i32; 4]) {
         (AMBER, "CACHE NEEDS WARM", AMBER)
     } else if s.pagefile.needs_attention() {
         (AMBER, "PAGEFILE ATTENTION", AMBER)
+    } else if ram::diagnostic().is_some() {
+        (AMBER, "ENABLE XMP/EXPO", AMBER)
     } else {
         (GOOD, "READY TO LAUNCH", INK)
     };
@@ -1470,6 +1473,8 @@ fn draw_status_strip(c: &Canvas, s: &State, idx: usize, area: [i32; 4]) {
             format!("Pagefile set to {} \u{00b7} Restart Windows before playing so it takes effect", s.pagefile.configured_text()),
             AMBER,
         )
+    } else if let Some(advice) = ram::diagnostic() {
+        (advice.short_text(), AMBER)
     } else {
         let (cache_lbl, _) = cache_summary(s.cache);
         let overrides = extra(&s.choices.extra).len();
@@ -1489,8 +1494,8 @@ fn draw_play_hub(c: &Canvas, s: &State, a: &Assets) {
     c.gradient_v_argb([0, TOP_H, WIDTH, 68], 0x700b0c0f, 0x000b0c0f);
     c.gradient_v_argb([0, 300, WIDTH, strip_y - 300], 0x000b0c0f, 0xe80b0c0f);
 
-    // Optional compact NVIDIA WIP tactical notice bar centered near top.
     let has_nv_banner = s.choices.nvidia || s.gpu.as_ref().is_some_and(|g| g.vendor.is_nvidia());
+    let ram_advice = ram::diagnostic();
     if has_nv_banner {
         let bw = 412;
         let banner = [(WIDTH - bw) / 2, 62, bw, 24];
@@ -1505,6 +1510,26 @@ fn draw_play_hub(c: &Canvas, s: &State, a: &Assets) {
             LINE | DT_CENTER,
         );
     }
+    if let Some(advice) = &ram_advice {
+        let bw = 640;
+        let y = 62 + if has_nv_banner { 28 } else { 0 };
+        let banner = [(WIDTH - bw) / 2, y, bw, 24];
+        c.slate_panel(banner, 0xe412151c, BORDER_CRISP_ARGB);
+        c.fill_rect_argb([banner[0], banner[1], 3, banner[3]], 0xff00_0000 | AMBER);
+        let text = format!(
+            "XMP/EXPO OFF  \u{00b7}  RAM AT {} MT/s, RATED {} MT/s  \u{00b7}  +2\u{2013}3 FPS WHEN ENABLED",
+            advice.configured_mts, advice.rated_mts
+        );
+        c.text(
+            &text,
+            [banner[0] + 8, banner[1], banner[2] - 12, banner[3]],
+            10,
+            700,
+            AMBER,
+            LINE | DT_CENTER,
+        );
+    }
+    let banner_rows = usize::from(has_nv_banner) + usize::from(ram_advice.is_some());
 
     // Centered ReVIctory emblem (`assets/logo.png`) + crisp centered subtitle underneath.
     let (draw_w, draw_h) = if a.logo_w > 0 && a.logo_h > 0 {
@@ -1514,7 +1539,7 @@ fn draw_play_hub(c: &Canvas, s: &State, a: &Assets) {
     } else {
         (420, 246)
     };
-    let hero_top = if has_nv_banner { 98 } else { 64 };
+    let hero_top = 64 + banner_rows as i32 * 34;
     let hero_bot = strip_y - 44;
     let lx = (WIDTH - draw_w) / 2;
     let ly = hero_top + ((hero_bot - hero_top) - draw_h) / 2;
