@@ -908,6 +908,16 @@ fn dof_changed() {
     crate::overlay::feed::notify_postfx(VIGNETTE.get(), on);
 }
 
+/// Wireframe rendering for 3D depth-tested geometry (`VICTORY_WIREFRAME=1`;
+/// off by default, session-only — not persisted across runs). Switched live
+/// via [`crate::pipeline::host_pipeline`] by cloning depth-tested graphics
+/// PSOs with `D3D12_FILL_MODE_WIREFRAME` while keeping 2D HUD, sky, deferred
+/// lighting, post-FX, and this overlay solid.
+pub(crate) static WIREFRAME: LiveBool = LiveBool::new("VICTORY_WIREFRAME", || {
+    std::env::var("VICTORY_WIREFRAME")
+        .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+});
+
 /// Live exposure offset in EV (`VICTORY_EXPOSURE` if set; else what the menu
 /// saved last; 0.0 = off). Read where the picture is presented
 /// ([`crate::compose`]), so it takes effect on the next frame, in SDR and in
@@ -1380,6 +1390,13 @@ pub(crate) fn entries() -> &'static [Entry] {
             description: "Live brightness offset of the finished picture, -2.0 to +2.0 EV (0 = off). Applied on the next frame, to SDR and to HDR10 output alike, and remembered for future runs.",
             kind: number(&EXPOSURE, -2.0, 2.0, 2, "EV"),
             apply: Some(exposure_changed),
+        },
+        Entry {
+            group: "Post-processing",
+            label: "Wireframe mode",
+            description: "Renders 3D depth-tested world geometry (VS and mesh shaders) in D3D12 wireframe while keeping the HUD, sky, lighting, post-FX, and this menu solid. Compiles wireframe PSO variants asynchronously on first toggle (no stall) and switches back to solid immediately. Session-only (not saved across runs).",
+            kind: Kind::Bool(&WIREFRAME),
+            apply: None,
         },
         Entry {
             group: "HDR",

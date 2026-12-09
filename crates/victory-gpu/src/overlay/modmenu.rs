@@ -557,6 +557,7 @@ enum ItemAction {
     VisualModeStep,
     Vignette,
     DepthOfField,
+    Wireframe,
     // Quick Settings
     HwRayTracing,
     FpsCapStep,
@@ -729,6 +730,7 @@ fn active_cheat_count() -> usize {
         + usize::from(feed::visual_mode_hash() != 0)
         + usize::from(feed::freecam_enabled())
         + usize::from(feed::camera_fov_override() > 0.0)
+        + usize::from(crate::live::WIREFRAME.get())
 }
 
 fn build_items(st: &ModMenuState) -> Vec<MenuItem> {
@@ -1088,6 +1090,7 @@ fn build_items(st: &ModMenuState) -> Vec<MenuItem> {
             ),
             tog("Vignette", "Toggles screen-edge PostFX vignette live.", crate::live::VIGNETTE.get(), ItemAction::Vignette),
             tog("Depth of Field", "Toggles PostFX Depth of Field blur live.", crate::live::DOF.get(), ItemAction::DepthOfField),
+            tog("Wireframe Mode", "Renders 3D depth-tested world geometry in D3D12 wireframe (HUD stays solid).", crate::live::WIREFRAME.get(), ItemAction::Wireframe),
         ],
 
         Page::QuickSettings => {
@@ -1417,6 +1420,11 @@ fn apply_item(st: &mut ModMenuState, item: &MenuItem, delta: i32) {
             feed::notify_postfx(crate::live::VIGNETTE.get(), next);
             st.set_status(if next { "Depth of Field: ON" } else { "Depth of Field: OFF" }, true);
         }
+        ItemAction::Wireframe => {
+            let next = !crate::live::WIREFRAME.get();
+            crate::live::WIREFRAME.set(next);
+            st.set_status(if next { "Wireframe Mode: ON" } else { "Wireframe Mode: OFF" }, true);
+        }
 
         // Quick Settings
         ItemAction::HwRayTracing => {
@@ -1525,6 +1533,9 @@ fn reset_all_cheats() {
     }
     if feed::camera_fov_override() > 0.0 {
         feed::set_camera_fov_override(0.0);
+    }
+    if crate::live::WIREFRAME.get() {
+        crate::live::WIREFRAME.set(false);
     }
 }
 

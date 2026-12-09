@@ -4827,6 +4827,7 @@ fn cheat_subtab_active_count(sub: CheatSubTab) -> usize {
             usize::from(super::feed::visual_mode_hash() != 0)
                 + usize::from(super::feed::freecam_enabled())
                 + usize::from(super::feed::camera_fov_override() > 0.0)
+                + usize::from(crate::live::WIREFRAME.get())
         }
     }
 }
@@ -4894,6 +4895,9 @@ fn reset_all_active_cheats(allowed_of: &impl Fn(super::feed::Cheat) -> Result<()
     }
     if super::feed::camera_fov_override() > 0.0 {
         super::feed::set_camera_fov_override(0.0);
+    }
+    if crate::live::WIREFRAME.get() {
+        crate::live::WIREFRAME.set(false);
     }
 }
 
@@ -6379,6 +6383,35 @@ fn cheats_subtab_visuals(
     inspector: &mut InspectorInfo,
 ) {
     use super::feed::Cheat;
+
+    section_label(ui, "Render Mode");
+    let mut wireframe = crate::live::WIREFRAME.get();
+    let wf_sub = if wireframe {
+        "Active · 3D geometry drawn in D3D12 wireframe (HUD stays solid)"
+    } else {
+        "Renders 3D world geometry as wireframe (VS & mesh shaders)"
+    };
+    let wf_active = glass_row(
+        ui,
+        state,
+        "cheat.wireframe",
+        "Wireframe mode",
+        Some((wf_sub, if wireframe { ROSE_TEXT } else { DIM })),
+        None,
+        wireframe,
+        |ui| {
+            if vice_toggle(ui, &mut wireframe).changed() {
+                crate::live::WIREFRAME.set(wireframe);
+            }
+        },
+    );
+    if wf_active {
+        *inspector = InspectorInfo {
+            title: "Wireframe Mode".to_owned(),
+            body: "Switches 3D depth-tested world geometry (VS and mesh shaders) to D3D12_FILL_MODE_WIREFRAME while keeping the HUD, sky, lighting, post-FX, and this menu solid. Compiles wireframe PSOs asynchronously on first toggle and switches back to solid instantly.".to_owned(),
+            reset_entry: None,
+        };
+    }
 
     section_label(ui, "Visual Cheat Modes (31 Built-In)");
 
