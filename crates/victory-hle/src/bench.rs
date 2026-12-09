@@ -324,6 +324,10 @@ pub enum Step {
         heading: Option<f32>,
         /// Relative heading offset added to the starting heading (e.g. `180.0` to reverse).
         heading_offset: f32,
+        /// Absolute world direction `(dx, dy)` for the glide (`x+`, `x-`, `y+`, `y-`
+        /// in the route): the movement is the same no matter where the character
+        /// faces or where the camera points.
+        direction: Option<(f32, f32)>,
         /// Height offset (meters) added during the glide (e.g. `+8.0` to stay
         /// clear of traffic/props).
         z_offset: f32,
@@ -426,6 +430,7 @@ pub fn builtin_cruise_config_heading(heading: Option<f32>) -> BenchConfig {
                 end: None,
                 heading,
                 heading_offset: 0.0,
+                direction: None,
                 z_offset: 8.0,
                 speed: 30.0,
                 seconds: Some(15.0),
@@ -440,6 +445,7 @@ pub fn builtin_cruise_config_heading(heading: Option<f32>) -> BenchConfig {
                 end: None,
                 heading,
                 heading_offset: 180.0,
+                direction: None,
                 z_offset: 0.0,
                 speed: 30.0,
                 seconds: Some(15.0),
@@ -837,12 +843,28 @@ pub fn parse_config(text: &str) -> Result<BenchConfig, String> {
                         } else {
                             sec.get_f32("heading_offset").unwrap_or(0.0)
                         };
+                        let direction = sec.get_str("direction").and_then(|d| {
+                            match d.trim().to_ascii_lowercase().as_str() {
+                                "x+" | "+x" => Some((1.0f32, 0.0f32)),
+                                "x-" | "-x" => Some((-1.0f32, 0.0f32)),
+                                "y+" | "+y" => Some((0.0f32, 1.0f32)),
+                                "y-" | "-y" => Some((0.0f32, -1.0f32)),
+                                other => {
+                                    tracing::warn!(
+                                        direction = other,
+                                        "BENCH_DIRECTION: expected x+/x-/y+/y-; ignoring"
+                                    );
+                                    None
+                                }
+                            }
+                        });
                         Step::Glide {
                             name,
                             start,
                             end,
                             heading: sec.get_f32("heading"),
                             heading_offset,
+                            direction,
                             z_offset: sec.get_f32("z_offset").unwrap_or(0.0),
                             speed,
                             seconds,
@@ -956,6 +978,7 @@ pub fn parse_config(text: &str) -> Result<BenchConfig, String> {
                         end: Some((*nx, *ny, *nz)),
                         heading: None,
                         heading_offset: 0.0,
+                        direction: None,
                         z_offset: *cruise_z_offset,
                         speed: *cruise_speed,
                         seconds: None,
@@ -972,6 +995,7 @@ pub fn parse_config(text: &str) -> Result<BenchConfig, String> {
                     end: None,
                     heading: *heading,
                     heading_offset: 0.0,
+                    direction: None,
                     z_offset: *cruise_z_offset,
                     speed: *cruise_speed,
                     seconds: Some(*cruise_s),
@@ -1927,6 +1951,7 @@ mod title {
                     end,
                     heading,
                     heading_offset,
+                    direction,
                     z_offset,
                     speed,
                     seconds,
@@ -1967,13 +1992,28 @@ mod title {
                             ((ex, ey, ez), hdg, dur)
                         }
                         None => {
-                            let hdg = (heading.unwrap_or(cur_pose.heading_deg) + *heading_offset)
-                                .rem_euclid(360.0);
                             let dur = seconds.unwrap_or(15.0).max(0.2);
                             let dist = (*speed).max(0.5) * dur as f32;
-                            let (ex, ey) =
-                                forward_endpoint(glide_start.0, glide_start.1, hdg, dist);
-                            ((ex, ey, glide_start.2), Some(hdg), dur)
+                            match *direction {
+                                Some((ux, uy)) => {
+                                    // Absolute world direction: the same movement
+                                    // no matter where the ped faces or the camera
+                                    // points.
+                                    let (ex, ey) =
+                                        (glide_start.0 + ux * dist, glide_start.1 + uy * dist);
+                                    let hdg = (ux.abs() + uy.abs() > 0.1)
+                                        .then(|| heading_from_forward(ux, uy));
+                                    ((ex, ey, glide_start.2), hdg, dur)
+                                }
+                                None => {
+                                    let hdg = (heading.unwrap_or(cur_pose.heading_deg)
+                                        + *heading_offset)
+                                        .rem_euclid(360.0);
+                                    let (ex, ey) =
+                                        forward_endpoint(glide_start.0, glide_start.1, hdg, dist);
+                                    ((ex, ey, glide_start.2), Some(hdg), dur)
+                                }
+                            }
                         }
                     };
                     tracing::info!(
@@ -2501,6 +2541,28 @@ mod tests {
                 if name == "beach_cruise"
         ));
         assert_eq!(cfg.steps[8], Step::Exit);
+    }
+
+    #[test]
+    fn parses_an_absolute_direction_glide() {
+        let toml = r#"
+auto_exit = false
+
+[[step]]
+type = "glide"
+name = "drag_south"
+direction = "y-"
+speed = 1.5
+seconds = 40.0
+z_offset = 0.0
+measure = true
+"#;
+        let cfg = parse_config(toml).expect("valid config");
+        assert!(matches!(
+            &cfg.steps[0],
+            Step::Glide { name, direction: Some((0.0, -1.0)), speed, .. }
+                if name == "drag_south" && (*speed - 1.5).abs() < 1e-6
+        ));
     }
 
     #[test]

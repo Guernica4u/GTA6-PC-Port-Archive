@@ -1,12 +1,11 @@
-# Steady gate route: spawn, get OUT of any vehicle, idle, then a measured WALK
-# with the left stick held so the controller is continuously touched and the
-# title's idle/demo camera cannot take over.
+# Steady gate route: spawn, get OUT of any vehicle, idle, then a measured DRAG
+# in an absolute world direction.
 #
-# The ped must be on foot: free_player runs twice (Y + a 2 s left-stick nudge,
-# then again) with waits between, so a car/spawn-scenario does not leave him
-# driving while the walk step holds the stick. No teleport (it dropped the ped),
-# no camera look, no vehicles, no falls, no collision changes, no damage, no
-# warm-up lap.
+# The drag uses the bench's `direction` field (world/map bound), so it moves the
+# same way every run regardless of where the character looks or the camera faces:
+#   direction = "x+"   (map +x; change to x- / y+ / y- to go another way)
+# at walking speed 1.5 m/s for 40 s, z_offset 0, no teleport, no walls, no
+# vehicles, no falls, no collision changes, no damage, no warm-up lap.
 auto_enter_world = true
 world_settle_s = 8.0
 hour = 12
@@ -25,7 +24,6 @@ hour = 12
 minute = 0
 weather = 0
 
-# Exit any vehicle/scenario (first pass).
 [[step]]
 type = "free_player"
 exit_vehicle = true
@@ -35,7 +33,6 @@ free_move_s = 2.0
 type = "wait"
 seconds = 1.5
 
-# Exit any vehicle/scenario (second pass, in case the first was before control).
 [[step]]
 type = "free_player"
 exit_vehicle = true
@@ -45,31 +42,17 @@ free_move_s = 1.5
 type = "wait"
 seconds = 1.5
 
-# The turn the user accepted: 90 degrees right, then the drag goes along the street.
-[[step]]
-type = "hold"
-name = "turn_away_from_wall"
-seconds = 1.5
-rx = 1.0
-
-[[step]]
-type = "wait"
-seconds = 0.5
-
 [[step]]
 type = "measure"
 name = "steady_idle"
 settle_s = 2.0
 seconds = 8.0
 
-# Dragged at walking pace for 40 s (not walking into walls).
-# Drag him (glide) at walking speed in the current direction: z_offset 0 keeps
-# the feet on the ground, 1.5 m/s for 40 s, measured. Gliding keeps the character
-# moving (so the idle/demo camera does not take over) without walking into walls.
+# Absolute map direction, clockwork-identical each run.
 [[step]]
 type = "glide"
 name = "steady_drag"
-heading_offset = 180.0
+direction = "x+"
 z_offset = 0.0
 speed = 1.5
 seconds = 40.0
