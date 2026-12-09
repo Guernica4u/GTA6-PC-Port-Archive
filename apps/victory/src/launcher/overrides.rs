@@ -310,6 +310,27 @@ pub(super) const CATALOG: &[OverrideSpec] = &[
         hints: &["xbox", "playstation", "keyboard"],
     },
     OverrideSpec {
+        key: "VICTORY_DS_TRIGGER_STRENGTH",
+        default: "strong",
+        category: "Gameplay & UI",
+        desc: "DualSense adaptive trigger strength at start (also in F1; needs PlayStation controller features).",
+        hints: &["strong", "medium", "weak", "off"],
+    },
+    OverrideSpec {
+        key: "VICTORY_DS_TRIGGER_RUMBLE",
+        default: "1",
+        category: "Gameplay & UI",
+        desc: "The game's trigger-motor rumble on a DualSense trigger without an adaptive effect (also in F1).",
+        hints: &["0", "1"],
+    },
+    OverrideSpec {
+        key: "VICTORY_RUMBLE_GAIN",
+        default: "2",
+        category: "Gameplay & UI",
+        desc: "Controller rumble gain over HID (2 = full strength from half the game's level; 1 = as the game asks).",
+        hints: &["1", "1.5", "2"],
+    },
+    OverrideSpec {
         key: "VICTORY_KBM_GTA",
         default: "1",
         category: "Gameplay & UI",

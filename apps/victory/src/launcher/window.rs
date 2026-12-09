@@ -269,6 +269,7 @@ enum What {
     Prompts,
     Kbm,
     PhoneYoutube,
+    DualSense,
     Prepare,
     Log,
     LogStats,
@@ -338,8 +339,12 @@ const fn upsc_row(what: What, kind: Kind, label: &'static str, y: i32, help: &'s
     Widget { what, scope: Scope::Settings(SettingsSub::Upscaling), kind, label, help, at: [260, y, 856, 48] }
 }
 
+/// The Gameplay page's row height: eight rows and the updates strip fit
+/// above the dock, each with its short description.
+const GAME_ROW_H: i32 = 42;
+
 const fn game_row(what: What, kind: Kind, label: &'static str, y: i32, help: &'static str) -> Widget {
-    Widget { what, scope: Scope::Settings(SettingsSub::Game), kind, label, help, at: [260, y, 856, 46] }
+    Widget { what, scope: Scope::Settings(SettingsSub::Game), kind, label, help, at: [260, y, 856, GAME_ROW_H] }
 }
 
 const fn eng_row(what: What, kind: Kind, label: &'static str, y: i32, help: &'static str) -> Widget {
@@ -354,7 +359,7 @@ const fn button(what: What, scope: Scope, label: &'static str, at: [i32; 4], hel
     Widget { what, scope, kind: Kind::Button, label, help, at }
 }
 
-const WIDGETS: [Widget; 65] = [
+const WIDGETS: [Widget; 66] = [
     // --- Global top bar (46px high, sharp hairline-separated cells) ---
     Widget { what: What::TabPlay, scope: Scope::Global, kind: Kind::Tab, label: "PLAY", help: "Hero launch hub with quick profile switch, display summary, and launch controls.", at: [192, 0, 114, 46] },
     Widget { what: What::TabSettings, scope: Scope::Global, kind: Kind::Tab, label: "SETTINGS", help: "Display, upscaling, gameplay, engine cache, and custom launch overrides.", at: [306, 0, 124, 46] },
@@ -397,14 +402,15 @@ const WIDGETS: [Widget; 65] = [
     // --- Settings -> Gameplay & Startup (Unified single-column rows) ---
     button(What::Browse, Scope::Settings(SettingsSub::Game), "BROWSE", [998, 130, 118, 32], "Locate game_scarlett_master.exe. Detected automatically when victory.exe is placed in the game's folder."),
     game_row(What::Kbm, Kind::Switch, "Keyboard & mouse controls", 174, "Enables full PC keyboard & mouse support: GTA V PC bindings (F2 or ` locks mouse look), unaccelerated Raw Input, direct 1:1 mouse camera, W/S keyboard driving, and free vehicle camera (auto hold)."),
-    game_row(What::Prompts, Kind::Dropdown, "Button prompts", 220, "Auto swaps prompts live mid-game (Xbox, PlayStation, Keyboard) based on your active input device, or locks one style (VICTORY_PROMPTS)."),
-    game_row(What::SkipIntro, Kind::Switch, "Skip starting intro", 266, "Skips only the game's 4K startup intro movie. In-game cutscenes, TVs, phone calls, and menu backgrounds still play normally."),
-    game_row(What::PhoneYoutube, Kind::Switch, "Phone web apps", 312, "Adds live YouTube & DuckDuckGo apps (via Edge WebView2) to the in-game 3D phone home screen (VICTORY_PHONE_YOUTUBE=1). Off by default."),
-    game_row(What::Prepare, Kind::Switch, "Auto-warm before playing", 358, "Automatically translates shaders and warms every known pipeline before each launch. Quick when already up to date."),
-    button(What::ToolsLogs, Scope::Settings(SettingsSub::Game), "OPEN FOLDER", [894, 413, 114, 28], "Opens the folder where run logs and launcher output are kept."),
-    game_row(What::Log, Kind::Switch, "Write run logs", 404, "Saves a log of each run in %LOCALAPPDATA%\\revictory\\logs."),
-    game_row(What::LogStats, Kind::Switch, "Extra diagnostic logging", 450, "Enables VICTORY_STATS_LOG=1 and VICTORY_MEM_BREAKDOWN=1: logs per-second frame pacing (p50/p95/p99/1% low), >50ms stutter spikes, GPU timings, queue stalls, VRAM and memory breakdown."),
-    button(What::CheckUpdates, Scope::Settings(SettingsSub::Game), "CHECK FOR UPDATES", [944, 516, 156, 30], "Asks GitHub for the newest release and opens its page when there is one newer than this build."),
+    game_row(What::Prompts, Kind::Dropdown, "Button prompts", 216, "Auto swaps prompts live mid-game (Xbox, PlayStation, Keyboard) based on your active input device, or locks one style (VICTORY_PROMPTS)."),
+    game_row(What::DualSense, Kind::Switch, "PlayStation controller features", 258, "For a DualSense (or DualShock 4) on USB or Bluetooth: the game's adaptive trigger effects, its light bar colours, and haptics on the DualSense's actuators over USB (VICTORY_DUALSENSE=1, VICTORY_DUALSHOCK=1). Trigger strength and trigger rumble are in the in-game F1 menu. Off by default; an Xbox pad needs nothing here."),
+    game_row(What::SkipIntro, Kind::Switch, "Skip starting intro", 300, "Skips only the game's 4K startup intro movie. In-game cutscenes, TVs, phone calls, and menu backgrounds still play normally."),
+    game_row(What::PhoneYoutube, Kind::Switch, "Phone web apps", 342, "Adds live YouTube & DuckDuckGo apps (via Edge WebView2) to the in-game 3D phone home screen (VICTORY_PHONE_YOUTUBE=1). Off by default."),
+    game_row(What::Prepare, Kind::Switch, "Auto-warm before playing", 384, "Automatically translates shaders and warms every known pipeline before each launch. Quick when already up to date."),
+    button(What::ToolsLogs, Scope::Settings(SettingsSub::Game), "OPEN FOLDER", [894, 433, 114, 28], "Opens the folder where run logs and launcher output are kept."),
+    game_row(What::Log, Kind::Switch, "Write run logs", 426, "Saves a log of each run in %LOCALAPPDATA%\\revictory\\logs."),
+    game_row(What::LogStats, Kind::Switch, "Extra diagnostic logging", 468, "Enables VICTORY_STATS_LOG=1 and VICTORY_MEM_BREAKDOWN=1: logs per-second frame pacing (p50/p95/p99/1% low), >50ms stutter spikes, GPU timings, queue stalls, VRAM and memory breakdown."),
+    button(What::CheckUpdates, Scope::Settings(SettingsSub::Game), "CHECK FOR UPDATES", [944, 525, 156, 30], "Asks GitHub for the newest release and opens its page when there is one newer than this build."),
     // --- Settings -> Engine & Cache (Single-column engine rows + unified bottom Cache strip) ---
     button(What::PresetFast, Scope::Settings(SettingsSub::Engine), "FAST (REC.)", [728, 117, 104, 28], "Enables the recommended fast renderer, expanded streaming limits, software page table, and GPU optimizations."),
     button(What::Safe, Scope::Settings(SettingsSub::Engine), "SAFE MODE", [836, 117, 94, 28], "Turns newer optimizations off: the first preset to try if something goes wrong."),
@@ -949,6 +955,7 @@ fn switch_of(what: What, c: &mut Choices) -> Option<&mut bool> {
         What::SkipIntro => &mut c.skip_intro,
         What::Kbm => &mut c.kbm,
         What::PhoneYoutube => &mut c.phone_youtube,
+        What::DualSense => &mut c.dualsense,
         _ => return None,
     })
 }
@@ -1745,6 +1752,7 @@ fn short_row_desc(what: What) -> Option<&'static str> {
         What::Kbm => "Full PC KB+M: direct 1:1 raw mouse camera, W/S driving & free vehicle camera (F2/` locks mouse).",
         What::Prompts => "In-game HUD button glyphs (Auto dynamic mid-game swap, Xbox, PlayStation, or Keyboard).",
         What::PhoneYoutube => "Adds live WebView2 YouTube & DuckDuckGo apps to the in-game 3D phone.",
+        What::DualSense => "DualSense adaptive triggers, light bar & USB haptics (DualShock 4: light bar).",
         What::Prepare => "Automatically translates stale shaders and warms every known pipeline on launch.",
         What::Log => "Saves a per-run diagnostic log in %LOCALAPPDATA%\\revictory\\logs.",
         What::LogStats => "Logs frame pacing (p99/1% low), >50ms stutter spikes, GPU timings, VRAM & memory breakdown.",
@@ -1752,6 +1760,14 @@ fn short_row_desc(what: What) -> Option<&'static str> {
         What::Inplace => "Direct virtual memory window mapping for reduced CPU copy overhead.",
         _ => return None,
     })
+}
+
+/// Where a row's label starts when its short description goes under it (the
+/// two lines take 38 px): 6 px down in a row of 46 or more, less in a
+/// Gameplay row.
+const fn desc_top(h: i32) -> i32 {
+    let top = (h - 34) / 2;
+    if top < 6 { top } else { 6 }
 }
 
 fn draw_row_switch(c: &Canvas, w: &Widget, rect: [i32; 4], set: bool, on: bool, hot: bool) {
@@ -1762,11 +1778,12 @@ fn draw_row_switch(c: &Canvas, w: &Widget, rect: [i32; 4], set: bool, on: bool, 
     c.line_argb(x, y + h, x + wide, y + h, 1.0, HAIRLINE_SOFT_ARGB);
 
     let fg = if !on { FAINT } else if hot { 0xffffff } else { INK };
-    let desc = (h >= 46).then(|| short_row_desc(w.what)).flatten();
+    let desc = (h >= GAME_ROW_H).then(|| short_row_desc(w.what)).flatten();
     let right_reserve = if w.what == What::Log { 236 } else { 120 };
     if let Some(sub) = desc {
-        c.text(w.label, [x + 2, y + 6, wide - right_reserve, 20], 13, 600, fg, LINE);
-        c.text(sub, [x + 2, y + 26, wide - right_reserve, 18], 11, 400, if on { DIM } else { FAINT }, LINE);
+        let top = desc_top(h);
+        c.text(w.label, [x + 2, y + top, wide - right_reserve, 20], 13, 600, fg, LINE);
+        c.text(sub, [x + 2, y + top + 20, wide - right_reserve, 18], 11, 400, if on { DIM } else { FAINT }, LINE);
     } else {
         c.text(w.label, [x + 2, y, wide - 112, h], 13, if hot && on { 600 } else { 400 }, fg, LINE);
     }
@@ -1814,10 +1831,11 @@ fn draw_row_dropdown(c: &Canvas, w: &Widget, rect: [i32; 4], value: &str, on: bo
     let box_w = if wide >= 600 { 248 } else { 224 };
     let box_h = 30;
     let fg = if !on { FAINT } else if hot || open { 0xffffff } else { INK };
-    let desc = (h >= 46).then(|| short_row_desc(w.what)).flatten();
+    let desc = (h >= GAME_ROW_H).then(|| short_row_desc(w.what)).flatten();
     if let Some(sub) = desc {
-        c.text(w.label, [x + 2, y + 6, wide - box_w - 20, 20], 13, 600, fg, LINE);
-        c.text(sub, [x + 2, y + 26, wide - box_w - 20, 18], 11, 400, if on { DIM } else { FAINT }, LINE);
+        let top = desc_top(h);
+        c.text(w.label, [x + 2, y + top, wide - box_w - 20, 20], 13, 600, fg, LINE);
+        c.text(sub, [x + 2, y + top + 20, wide - box_w - 20, 18], 11, 400, if on { DIM } else { FAINT }, LINE);
     } else {
         c.text(w.label, [x + 2, y, wide - box_w - 16, h], 13, if (hot || open) && on { 600 } else { 400 }, fg, LINE);
     }
@@ -2519,7 +2537,7 @@ fn draw_settings(c: &Canvas, s: &State) {
             c.line_argb(260, 172, 1116, 172, 1.0, HAIRLINE_SOFT_ARGB);
 
             // Slim bottom ReVIctory Updates strip.
-            let upd_box = [260, 504, 856, 54];
+            let upd_box = [260, 516, 856, 48];
             c.slate_panel(upd_box, PANEL_BG_ARGB, HAIRLINE_ARGB);
             c.fill_rect_argb([upd_box[0] + 16, upd_box[1] + 24, 6, 6], 0xff00_0000 | GOOD);
             c.text(

@@ -21,6 +21,9 @@ const BORDERLESS: Set = &[("VICTORY_BORDERLESS", "1")];
 /// off, the run is SDR exactly as without the setting.
 const HDR: Set = &[("VICTORY_HDR10", "auto")];
 const SKIP_INTRO: Set = &[("VICTORY_SKIP_BINK", "intro")];
+/// A Sony pad's own features (`play.ps1 -DualSense`): a DualSense's adaptive
+/// triggers, light bar and USB haptics; a DualShock 4's light bar.
+const DUALSENSE: Set = &[("VICTORY_DUALSENSE", "1"), ("VICTORY_DUALSHOCK", "1")];
 const FRAMEGEN: Set = &[("VICTORY_FSR_FRAMEGEN", "1")];
 const DLSS: Set = &[("VICTORY_DLSS", "1")];
 const NO_DLSS: Set = &[("VICTORY_DLSS", "0")];
@@ -184,6 +187,8 @@ pub(super) struct Choices {
     pub kbm: bool,
     /// Enable the custom in-game phone YouTube app (`VICTORY_PHONE_YOUTUBE=1`, off by default).
     pub phone_youtube: bool,
+    /// A PlayStation pad's own features ([`DUALSENSE`]; off by default).
+    pub dualsense: bool,
     /// Active save profile name (`""` = built-in `"Default"` profile backed by
     /// the existing `<data>/<TitleId>/saves` folder).
     pub save_profile: String,
@@ -314,6 +319,7 @@ impl Default for Choices {
             prompts: 0,
             kbm: true,
             phone_youtube: false,
+            dualsense: false,
             save_profile: String::new(),
             shader_pack_prompted: false,
             shader_pack_dismissed: String::new(),
@@ -483,6 +489,7 @@ impl Choices {
         }
         c.kbm = on("kbm", c.kbm);
         c.phone_youtube = on("phone_youtube", c.phone_youtube);
+        c.dualsense = on("dualsense", c.dualsense);
         c.save_profile = own.get("save_profile").cloned().unwrap_or_default();
         c.shader_pack_prompted = on("shader_pack_prompted", c.shader_pack_prompted);
         c.shader_pack_dismissed = own.get("shader_pack_dismissed").cloned().unwrap_or_default();
@@ -537,6 +544,7 @@ impl Choices {
             ("prompts", prompts),
             ("kbm", bit(self.kbm)),
             ("phone_youtube", bit(self.phone_youtube)),
+            ("dualsense", bit(self.dualsense)),
             ("save_profile", self.save_profile.as_str()),
             ("shader_pack_prompted", bit(self.shader_pack_prompted)),
             ("shader_pack_dismissed", self.shader_pack_dismissed.as_str()),
@@ -574,6 +582,9 @@ impl Choices {
         }
         if self.skip_intro {
             put(SKIP_INTRO);
+        }
+        if self.dualsense {
+            put(DUALSENSE);
         }
         if self.fast {
             put(FAST);
@@ -769,15 +780,13 @@ mod tests {
     #[test]
     fn the_settings_are_those_of_the_script() {
         let mut ours: std::collections::BTreeSet<(String, String)> = [
-            BASE, SAFE, NOT_SAFE, RAY_TRACING, PC_QUALITY, BORDERLESS, HDR, SKIP_INTRO, FRAMEGEN, DLSS, NO_DLSS, DLSS_FRAMEGEN, NO_DLSS_FRAMEGEN, FAST, FAST_SOFT, GPU_OPT, GPU_OPT_NO_RT, NVIDIA, NO_NVIDIA, CBV, STREAM, SOFT, MEMORY,
+            BASE, SAFE, NOT_SAFE, RAY_TRACING, PC_QUALITY, BORDERLESS, HDR, SKIP_INTRO, DUALSENSE, FRAMEGEN, DLSS, NO_DLSS, DLSS_FRAMEGEN, NO_DLSS_FRAMEGEN, FAST, FAST_SOFT, GPU_OPT, GPU_OPT_NO_RT, NVIDIA, NO_NVIDIA, CBV, STREAM, SOFT, MEMORY,
         ]
         .iter()
         .flat_map(|set| set.iter().map(|&(k, v)| (k.to_owned(), v.to_owned())))
         .collect();
         ours.insert((DRED.into(), "light".into()));
         ours.insert((DRED.into(), "faults".into()));
-        ours.insert(("VICTORY_DUALSENSE".into(), "1".into()));
-        ours.insert(("VICTORY_DUALSHOCK".into(), "1".into()));
         assert_eq!(ours, script());
     }
 
@@ -816,6 +825,7 @@ mod tests {
             prompts: 1,
             kbm: false,
             phone_youtube: true,
+            dualsense: true,
             save_profile: "Testing".into(),
             shader_pack_prompted: true,
             shader_pack_dismissed: "2@2026-12-08T01:05:00Z".into(),
@@ -1022,6 +1032,10 @@ mod tests {
         assert_eq!(diag_env["VICTORY_MEM_BREAKDOWN"], "1");
         let skipped = Choices { skip_intro: true, ..Choices::default() }.settings(false);
         assert_eq!(skipped["VICTORY_SKIP_BINK"], "intro");
+        // The PlayStation pad's features are off unless chosen.
+        assert!(!s.contains_key("VICTORY_DUALSENSE") && !s.contains_key("VICTORY_DUALSHOCK"));
+        let sony = Choices { dualsense: true, ..Choices::default() }.settings(false);
+        assert_eq!((sony["VICTORY_DUALSENSE"].as_str(), sony["VICTORY_DUALSHOCK"].as_str()), ("1", "1"));
         // Button prompts default to Auto (Dynamic) -> VICTORY_PROMPTS=auto,
         // or pinned to Xbox (unset), PlayStation, or Keyboard.
         assert_eq!(s["VICTORY_PROMPTS"], "auto");

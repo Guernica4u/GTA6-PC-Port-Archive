@@ -337,10 +337,16 @@ rumble (`VICTORY_HID_PADS = '0'` disables HID pad polling). Non-Sony HID gamepad
 enabled with `VICTORY_HID_GENERIC = '1'` (`VICTORY_PAD_BUTTONS` remaps twelve HID button
 numbers for A, B, X, Y, LB, RB, LT, RT, View, Menu, LS, RS).
 
-`-DualSense` (`VICTORY_DUALSENSE = '1'`) adds the PS5 controller features:
+`-DualSense` (`VICTORY_DUALSENSE = '1'`), or the launcher's **PlayStation controller
+features** switch (Settings → Gameplay & Startup), adds the PS5 controller features:
 
 - **Adaptive triggers:** Weapon resistance, feedback, vibration, and the R2 throttle notch
-  in vehicles (USB and Bluetooth).
+  in vehicles (USB and Bluetooth). The F1 menu's **DualSense Triggers** section sets their
+  **strength** live (Strong, the game's own; Medium; Weak; Off) and switches **trigger
+  rumble**: the game's trigger-motor rumble (an Xbox pad's impulse triggers) played as a
+  vibration on a trigger that has no adaptive effect of its own. Both are remembered. The
+  triggers are freed when the pad connects and when the game ends or crashes, so they
+  never stay stiff.
 - **Light bar:** Dynamic light bar colours (USB and Bluetooth).
 - **Haptics:** Routes the `PadHaptics` submix to the DualSense USB audio endpoint
   (*Speakers (DualSense Wireless Controller)*; USB required).
@@ -360,9 +366,11 @@ numbers for A, B, X, Y, LB, RB, LT, RT, View, Menu, LS, RS).
 | `VICTORY_DUALSENSE_SPEAKER = '1'` | The title's controller-speaker effects play on the pad's speaker (off by default) |
 | `VICTORY_DUALSENSE_SPEAKER_SCANNER = '1'` | The cop scanner also plays on the pad's speaker (the TV keeps it) |
 | `VICTORY_DUALSENSE_SPEAKER_GAIN_DB = '10'` | Speaker gain in dB (default `10`) |
-| `VICTORY_RUMBLE_GAIN = '2'` | Motor level multiplier for Sony HID pads (`0.5`–`8`, default `2`) |
+| `VICTORY_DS_TRIGGER_STRENGTH = 'medium'` | Adaptive trigger strength at start: `strong` (default), `medium`, `weak` or `off` (also in F1) |
+| `VICTORY_DS_TRIGGER_RUMBLE = '0'` | No trigger rumble on free triggers (on by default; also in F1) |
+| `VICTORY_RUMBLE_GAIN = '2'` | Motor level multiplier for Sony HID pads (`0.5`–`8`, default `2`: full strength from half the game's level). If rumble feels constant while driving, try `1` |
 | `VICTORY_DUALSENSE_RUMBLE = '0'` | Disable rumble output on Sony HID pads |
-| `VICTORY_PAD_EFFECTS_LOG = '1'` / `VICTORY_HAPTICS_LOG = '1'` | Log pad effect events or the haptics audio stream |
+| `VICTORY_PAD_EFFECTS_LOG = '1'` / `VICTORY_HAPTICS_LOG = '1'` | Log pad effect events and each change of the game's rumble levels, or the haptics audio stream |
 
 **Note (DualSense speaker over USB):** The DualSense internal speaker requires USB with Bluetooth pairing disconnected — if the controller remains paired over Bluetooth, Windows keeps audio on Bluetooth even with USB plugged in (`route-6 -> pad-speaker` and `channels=4 usable=true` appear in logs, but nothing plays). Disconnect/remove the Bluetooth pairing, replug USB, and set Windows default playback back to your TV/desktop output so only controller-speaker effects route to the DualSense.
 
