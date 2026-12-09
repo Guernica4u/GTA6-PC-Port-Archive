@@ -38,11 +38,12 @@ name = "steady_idle"
 settle_s = 2.0
 seconds = 8.0
 
-# Default bench second direction, walking on the ground at 1.5 m/s for 40 s.
+# Walk the other way (heading_offset 0 = forward from the spawn heading) on the
+# ground at 1.5 m/s for 40 s.
 [[step]]
 type = "glide"
 name = "steady_second_direction"
-heading_offset = 180.0
+heading_offset = 0.0
 z_offset = 0.0
 speed = 1.5
 seconds = 40.0
