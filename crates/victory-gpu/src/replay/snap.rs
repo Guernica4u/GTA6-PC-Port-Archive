@@ -14,8 +14,8 @@ use windows::core::Interface;
 
 use super::gpu::{self, Seen, Worker};
 use super::record::{
-    At, Heap, MEMORY_ADDRESSES, MEMORY_ALL, MEMORY_MOST, MEMORY_SPAN, MEMORY_WINDOWS, Ours,
-    Recorder, Res, lock, memory, not_recorded_calls, read,
+    At, Heap, MEMORY_ADDRESSES, MEMORY_ALL, MEMORY_MOST, MEMORY_SPAN, MEMORY_WINDOWS, Inside,
+    Ours, Recorder, Res, edge_recorded, inside, lock, memory, not_recorded_calls, read,
 };
 use super::states::{COMMON, COPY_SOURCE, Change, States, UNORDERED_ACCESS};
 use super::wire::{
@@ -68,7 +68,13 @@ impl Phase {
 /// on which queue they went and when, so a replay can send them there in the
 /// frame's order.
 pub(super) fn other_queue(r: &Recorder, queue: wire::Queue, lists: &[*mut std::ffi::c_void]) {
+    if inside() {
+        // The runtime sent this from inside one of our own capture hooks: it is
+        // not the frame's work (and taking the lock would wait for itself).
+        return;
+    }
     let mut phase = lock(&r.submits);
+    let _inside = Inside::new();
     let mut stage = match &mut phase.stage {
         Stage::Capturing(c) => Some(c),
         _ => None,
@@ -95,11 +101,25 @@ pub(super) fn other_queue(r: &Recorder, queue: wire::Queue, lists: &[*mut std::f
 
 /// A fence signal or a wait, with the queues it orders and the event it
 /// happened after: the capture says when a replay's ordering depends on work
-/// it may not have.
+/// it may not have. Never waits for a capture's lock (the runtime calls the
+/// hook from inside one when a submission is sent: taking it there waited for
+/// itself — the load hang): the edges have a lock of their own, tried once.
 pub(super) fn edge(r: &Recorder, queue: wire::Queue, wait: bool, fence: u32, value: u64) {
-    let mut phase = lock(&r.submits);
-    if let Stage::Capturing(c) = &mut phase.stage {
-        c.edge(queue, wait, fence, value);
+    if !edge_recorded(r.capturing.load(Ordering::Relaxed), inside()) {
+        return;
+    }
+    let at = r.events.load(Ordering::Relaxed);
+    match r.edges.try_lock() {
+        Ok(mut all) => all.push(wire::Edge {
+            at,
+            wait: u8::from(wait),
+            queue: queue.id,
+            fence,
+            value,
+        }),
+        Err(_) => {
+            r.edges_dropped.fetch_add(1, Ordering::Relaxed);
+        }
     }
 }
 
@@ -111,6 +131,7 @@ pub(super) fn submit(
     go: impl FnOnce(),
 ) {
     let mut phase = lock(&r.submits);
+    let _inside = Inside::new();
     type Closed = (Option<Arc<Vec<u8>>>, Arc<Vec<Change>>);
     let closed: Vec<Option<Closed>> = lists
         .iter()
@@ -144,6 +165,7 @@ pub(super) fn submit(
 /// The capture failed.
 fn stop(r: &Recorder, phase: &mut Phase, e: &(dyn std::error::Error + Send + Sync)) {
     tracing::error!("frame recorder: the capture failed: {e}");
+    r.capturing.store(false, Ordering::Relaxed);
     let _ = std::fs::write(r.folder.join("failed.txt"), e.to_string());
     phase.stage = Stage::Done;
     r.watching.store(false, Ordering::SeqCst);
@@ -154,6 +176,7 @@ fn stop(r: &Recorder, phase: &mut Phase, e: &(dyn std::error::Error + Send + Syn
 
 pub(super) fn present(r: &Recorder, texture: &ID3D12Resource, state: u32) {
     let mut phase = lock(&r.submits);
+    let _inside = Inside::new();
     phase.presents += 1;
     let presents = phase.presents;
     let (submits, missing) = (
@@ -355,7 +378,6 @@ struct Capture {
     /// of the work sent to queues other than the drawing one, and the fence
     /// signals and waits that order them.
     events: Vec<wire::Event>,
-    edges: Vec<wire::Edge>,
     /// Lists and submissions to queues other than the drawing one.
     other_lists: u32,
     other_submits: u32,
@@ -399,6 +421,9 @@ impl Capture {
         for (queue, _) in queues.iter().filter(|q| q.0 != direct.0) {
             others.push(Worker::new(&device, queue)?);
         }
+        r.capturing.store(true, Ordering::Relaxed);
+        r.events.store(0, Ordering::Relaxed);
+        lock(&r.edges).clear();
         Ok(Capture {
             worker: Worker::new(&device, &direct.0)?,
             others,
@@ -418,7 +443,6 @@ impl Capture {
             list_kinds: Vec::new(),
             submits: Vec::new(),
             events: Vec::new(),
-            edges: Vec::new(),
             other_lists: 0,
             other_submits: 0,
             presents: Vec::new(),
@@ -942,6 +966,7 @@ impl Capture {
                 Some(commands) => self.list_number(D3D12_COMMAND_LIST_TYPE_DIRECT.0, commands),
             });
         }
+        r.events.fetch_add(1, Ordering::Relaxed);
         self.events.push(wire::Event::Draw {
             submit: self.submits.len() as u32,
         });
@@ -1000,6 +1025,7 @@ impl Capture {
         }
         self.other_lists += lists.len() as u32;
         self.other_submits += 1;
+        r.events.fetch_add(1, Ordering::Relaxed);
         self.events.push(wire::Event::Other {
             queue: queue.id,
             frame: self.frame,
@@ -1008,17 +1034,6 @@ impl Capture {
         Ok(())
     }
 
-    /// A fence signal or a wait, with the queues it orders: the event it
-    /// happened after is the number of events so far.
-    fn edge(&mut self, queue: wire::Queue, wait: bool, fence: u32, value: u64) {
-        self.edges.push(wire::Edge {
-            at: self.events.len() as u32,
-            wait: u8::from(wait),
-            queue: queue.id,
-            fence,
-            value,
-        });
-    }
 
     fn present(&mut self, r: &Recorder, texture: &ID3D12Resource, state: u32) -> Result<(), Fault> {
         self.worker.idle()?;
@@ -1193,10 +1208,18 @@ impl Capture {
             self.began.elapsed().as_secs_f64(),
             self.took.iter().map(|(what, d)| format!("{what} {:.1} s", d.as_secs_f64())).collect::<Vec<_>>().join(", ")
         ));
-        let incomplete = wire::waits_without_signal(&self.edges);
+        r.capturing.store(false, Ordering::Relaxed);
+        let edges = std::mem::take(&mut *lock(&r.edges));
+        let dropped = r.edges_dropped.swap(0, Ordering::Relaxed);
+        let incomplete = wire::waits_without_signal(&edges);
         if incomplete > 0 {
             notes.push(format!(
                 "the frame waits {incomplete} times on work this capture does not have (a queue signals a fence value before the capture starts, or its lists were not recorded): those waits are in the frame's edges but not its work"
+            ));
+        }
+        if dropped > 0 {
+            notes.push(format!(
+                "{dropped} fence signals or waits of the frame were not taken (the capture was busy): the ordering they stood for is not in the frame"
             ));
         }
         let memory_began = Instant::now();
@@ -1265,7 +1288,7 @@ impl Capture {
             memory_views: wire::MemoryViews(memory_views),
             queues: lock(&r.queues_seen).clone(),
             events: std::mem::take(&mut self.events),
-            edges: std::mem::take(&mut self.edges),
+            edges,
         };
         frame.write(&r.folder.join("frame.bin"))?;
         std::fs::write(r.folder.join("notes.txt"), notes.join("\n"))?;

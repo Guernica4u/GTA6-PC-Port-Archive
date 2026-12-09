@@ -355,6 +355,15 @@ pub(super) struct Recorder {
     /// them.
     fences: Mutex<HashMap<usize, u32>>,
     fence_ids: AtomicU32,
+    /// Whether a frame is being captured (the edge hooks are cheap then).
+    pub(super) capturing: AtomicBool,
+    /// The frame's fence signals and waits, in the order they happened, and
+    /// how many were not taken (the capture was busy: never waited for).
+    pub(super) edges: Mutex<Vec<wire::Edge>>,
+    pub(super) edges_dropped: AtomicU32,
+    /// How many submissions (drawing or not) were recorded: the number of
+    /// events an edge happened after.
+    pub(super) events: AtomicU32,
     device: Mutex<Option<ID3D12Device>>,
     /// Lists are recorded.
     armed: AtomicBool,
@@ -430,6 +439,41 @@ fn ours() -> bool {
     OURS.with(|o| o.get() > 0)
 }
 
+thread_local! {
+    /// How deep this thread is inside a capture's lock (`Inside`).
+    static INSIDE: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Whether this thread is inside a capture's lock: a D3D12 call a hook of ours
+/// makes from there (the runtime waits on a queue when a submission is sent)
+/// must not take the lock again (it would wait for itself: the load hang).
+pub(super) fn inside() -> bool {
+    INSIDE.with(|i| i.get() > 0)
+}
+
+/// Marks this thread as inside a capture's lock until dropped (counted: hooks
+/// can nest).
+pub(super) struct Inside;
+
+impl Inside {
+    pub(super) fn new() -> Inside {
+        INSIDE.with(|i| i.set(i.get() + 1));
+        Inside
+    }
+}
+
+impl Drop for Inside {
+    fn drop(&mut self) {
+        INSIDE.with(|i| i.set(i.get().saturating_sub(1)));
+    }
+}
+
+/// Whether a wait or signal is recorded: only while a frame is captured, and
+/// never from inside a capture's own lock (the hook would block on it).
+pub(super) fn edge_recorded(capturing: bool, inside: bool) -> bool {
+    capturing && !inside
+}
+
 impl Recorder {
     fn new(settings: Settings) -> std::io::Result<Recorder> {
         std::fs::create_dir_all(&settings.folder)?;
@@ -471,6 +515,10 @@ impl Recorder {
             queue_ids: AtomicU32::new(0),
             fences: Mutex::default(),
             fence_ids: AtomicU32::new(0),
+            capturing: AtomicBool::new(false),
+            edges: Mutex::default(),
+            edges_dropped: AtomicU32::new(0),
+            events: AtomicU32::new(0),
             device: Mutex::default(),
             armed: AtomicBool::new(false),
             watching: AtomicBool::new(false),
@@ -2197,7 +2245,7 @@ unsafe extern "system" fn queue_wait(this: Ptr, fence: Ptr, value: u64) -> HRESU
     // SAFETY: the caller's arguments, passed on.
     unsafe {
         let hr = own!(this, ID3D12CommandQueue_Vtbl.Wait)(this, fence, value);
-        if let Some(r) = recorder().filter(|_| !ours()) {
+        if let Some(r) = recorder().filter(|_| !ours() && !inside()) {
             snap::edge(r, queue_info(this), true, fence_id(r, fence), value);
         }
         hr
@@ -2210,7 +2258,7 @@ unsafe extern "system" fn queue_signal(this: Ptr, fence: Ptr, value: u64) -> HRE
     // SAFETY: the caller's arguments, passed on.
     unsafe {
         let hr = own!(this, ID3D12CommandQueue_Vtbl.Signal)(this, fence, value);
-        if let Some(r) = recorder().filter(|_| !ours()) {
+        if let Some(r) = recorder().filter(|_| !ours() && !inside()) {
             snap::edge(r, queue_info(this), false, fence_id(r, fence), value);
         }
         hr
@@ -3203,6 +3251,32 @@ const _: () = assert!(ALL == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_capture_lock_is_not_taken_from_inside_it() {
+        // The runtime waits on a queue from inside ExecuteCommandLists; with
+        // the wait hook taking the capture's lock the sending thread waited
+        // for itself (the frame-5 load hang). `Inside` marks that thread, and
+        // a wait or signal is recorded only outside it, while a frame is
+        // captured.
+        assert!(!inside());
+        assert!(edge_recorded(true, inside()), "a wait of the frame's own");
+        assert!(!edge_recorded(false, inside()), "nothing before the frame");
+        let one = Inside::new();
+        assert!(inside());
+        assert!(!edge_recorded(true, inside()));
+        assert!(!edge_recorded(false, inside()));
+        {
+            let two = Inside::new();
+            assert!(inside(), "nested hooks stay inside");
+            drop(two);
+        }
+        assert!(inside(), "the outer one still holds");
+        drop(one);
+        assert!(!inside());
+        assert!(edge_recorded(true, inside()), "a wait of the frame's own");
+        assert!(!edge_recorded(false, inside()), "nothing before the frame");
+    }
 
     #[test]
     fn when_to_record() {
