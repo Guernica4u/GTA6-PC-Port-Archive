@@ -149,15 +149,15 @@ running.
 ## The launcher
 
 <p align="center">
-  <img src=".github/assets/launcher-overview.svg" alt="ReVIctory Tactical Slate Launcher v0.9.0 Layout" width="880" />
+  <img src=".github/assets/launcher-overview.svg" alt="ReVIctory Tactical Slate Launcher v0.10.0 Layout" width="880" />
 </p>
 
 Running `victory.exe` with no arguments opens the frameless **Tactical Slate** launcher
-(`v0.9.0`), designed to match the in-game `F1`/`F3` overlay and kept strictly in sync
+(`v0.10.0`), designed to match the in-game `F1`/`F3` overlay and kept strictly in sync
 with `scripts\play.ps1` (enforced by unit tests). Navigate with `Q`/`E` (tabs), `Enter`
 (launch), and `Esc` (return to Play or close).
 
-- **Top command bar:** Displays `v0.9.0`, the 3 primary tabs (**Play**, **Settings**,
+- **Top command bar:** Displays `v0.10.0`, the 3 primary tabs (**Play**, **Settings**,
   **Profiles**), and a clickable **GPU selector pill** that auto-detects AMD vs NVIDIA,
   hides NVIDIA-only DLSS options on AMD, defaults **≤ 8 GB VRAM GPUs to Series S**, and
   switches `VICTORY_D3D12_ADAPTER` on multi-GPU systems.
