@@ -341,7 +341,7 @@ numbers for A, B, X, Y, LB, RB, LT, RT, View, Menu, LS, RS).
 features** switch (Settings → Gameplay & Startup), adds the PS5 controller features:
 
 - **Adaptive triggers:** Weapon resistance, feedback, vibration, and the R2 throttle notch
-  in vehicles (USB and Bluetooth). The F1 menu's **DualSense Triggers** section sets their
+  in vehicles (USB and Bluetooth). The F1 menu's **Controller** page (DualSense Triggers) sets their
   **strength** live, from 1 (lightest) to 8 (strongest) or Off. 3 is the game's own: its
   effects are light (a pistol's R2 is 3 of the pad's 8 resistance steps), so each level
   moves it about one step and most of the range is above 3. It also switches **trigger
