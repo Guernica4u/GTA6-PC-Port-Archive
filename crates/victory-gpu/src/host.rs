@@ -1390,6 +1390,10 @@ pub fn on_failure(report: fn(&str) -> !) {
 /// the debug layer's first error, if any (`VICTORY_D3D12_DEBUG=1` in a
 /// diagnostics build names the command).
 pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
+    // The bounded frame pipeline gives up deciding before the report is made:
+    // a failure may be the card's removal, and nothing it planned may run
+    // after this.
+    pipelining::teardown("a host GPU failure");
     let mut text = what.to_string();
     if let Some(host) = host() {
         // SAFETY: a plain query.
@@ -3761,6 +3765,7 @@ fn landable(line: &[Option<(usize, u64)>], completed: [u64; 2]) -> usize {
 /// Compact summary of what a flight reads and writes across textures and
 /// shadow buffers, used to decide whether a submission on `other(q)` can
 /// overlap with it or must insert a GPU-side fence wait (`Host::order`).
+#[derive(Clone)]
 struct FlightTouch {
     /// Sorted `(host_texture_arc_ptr, mutated)` entries (`mutated` if written,
     /// state-transitioned, twin-synced, or read back).
@@ -4106,6 +4111,10 @@ const WHY_READ: usize = 6;
 const WHY_MOST: usize = 7;
 const WHY_WRITES: usize = 8;
 const WHY_FENCE: usize = 9;
+/// The bounded frame pipeline's backpressure: the card is waited for at a
+/// frame boundary because the frames in flight are at the pipeline's depth
+/// (`crate::host::pipelining`).
+const WHY_PIPELINE: usize = 10;
 
 /// Since the last frame-rate line: submissions sent without a wait;
 /// settles; settles by reason ([`WHY_SYNC`]..); flights settled;
@@ -4117,7 +4126,7 @@ static LATE_STATS: [std::sync::atomic::AtomicU64; 18] = [const { std::sync::atom
 
 /// Since the last frame-rate line: the microseconds settles waited for the
 /// card, by why they settled (the `WHY_` places).
-static LATE_WAITED: [std::sync::atomic::AtomicU64; 10] = [const { std::sync::atomic::AtomicU64::new(0) }; 10];
+static LATE_WAITED: [std::sync::atomic::AtomicU64; WHY_PIPELINE + 1] = [const { std::sync::atomic::AtomicU64::new(0) }; WHY_PIPELINE + 1];
 
 /// Whether `[from, to)` touches one of `ranges` (in order, joined).
 fn touches(ranges: &[(usize, usize)], from: usize, to: usize) -> bool {
@@ -4375,6 +4384,7 @@ fn blamed(why: usize, us: u64) {
                 WHY_STALE => "title memory changed under shader writes",
                 WHY_MOST => "lists in the air",
                 WHY_FENCE => "a blocking fence wait",
+                WHY_PIPELINE => "the frames in flight (the bounded frame pipeline)",
                 _ => "another reason",
             };
             ((kind, "", 0, 0, 0), 0)
@@ -5041,6 +5051,7 @@ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
         WHY_READ => "waiting for landings: title memory read",
         WHY_MOST => "waiting for landings: lists in the air",
         WHY_FENCE => "waiting for landings: a blocking fence wait",
+        WHY_PIPELINE => "waiting for landings: the card caught up with the frames in flight",
         _ => "waiting for landings: another reason",
     });
     while !done(&line) {
@@ -5051,7 +5062,7 @@ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
     working(was_working);
     let us = waiting.elapsed().as_micros() as u64;
     LATE_STATS[12].fetch_add(us, Ordering::Relaxed);
-    LATE_WAITED[why.min(10)].fetch_add(us, Ordering::Relaxed);
+    LATE_WAITED[why.min(WHY_PIPELINE)].fetch_add(us, Ordering::Relaxed);
     SUBMISSION_US[1].fetch_add(us, Ordering::Relaxed);
     #[cfg(feature = "diagnostics")]
     blamed(why, us);
@@ -5288,7 +5299,8 @@ fn late_line(frames: f64) {
         tracing::info!(
             "of the waiting for the card in settles, per frame, by what settled: a synchronous submission or present {:.1} ms, \
              the card had run them {:.1}, a wait for a memory value {:.1}, title memory changed under shader writes {:.1}, \
-             title memory read {:.1}, lists in the air {:.1}, bottom-of-pipe writes {:.1}, a blocking fence wait {:.1}",
+             title memory read {:.1}, lists in the air {:.1}, bottom-of-pipe writes {:.1}, a blocking fence wait {:.1}, \
+             the frames in flight at a frame boundary (bounded frame pipeline) {:.1}",
             w[WHY_SYNC],
             w[WHY_CARD_DONE],
             w[WHY_VALUE],
@@ -5297,6 +5309,7 @@ fn late_line(frames: f64) {
             w[WHY_MOST],
             w[WHY_WRITES],
             w[WHY_FENCE],
+            w[WHY_PIPELINE],
         );
     }
     if relay() {
@@ -5410,6 +5423,7 @@ pub(crate) mod prep;
 pub(crate) mod preludes;
 pub(crate) mod rec;
 mod present_stage;
+mod pipelining;
 mod send;
 mod send_stage;
 mod upq;
@@ -7650,6 +7664,9 @@ impl Host {
             // comes here, so each still sees title memory, fences and
             // bottom-of-pipe values as after a settle.
             relay_wait(why, |line| line.line.is_empty() && !line.settling);
+            // The frames of the bounded pipeline ([`pipelining`]) are done
+            // on the card now, as in the settle below.
+            pipelining::settled();
             return;
         }
         let was_working = working(true);
@@ -7699,7 +7716,7 @@ impl Host {
                 }
                 let gpu = waiting.elapsed();
                 LATE_STATS[12].fetch_add(gpu.as_micros() as u64, Ordering::Relaxed);
-                LATE_WAITED[why.min(10)].fetch_add(gpu.as_micros() as u64, Ordering::Relaxed);
+                LATE_WAITED[why.min(WHY_PIPELINE)].fetch_add(gpu.as_micros() as u64, Ordering::Relaxed);
                 SUBMISSION_US[1].fetch_add(gpu.as_micros() as u64, Ordering::Relaxed);
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::card_waited(gpu.as_micros() as u64, || {
@@ -7792,6 +7809,9 @@ impl Host {
             }
         }
         working(was_working);
+        // Everything that was in the air has run: the bounded pipeline's
+        // frames are done on the card (its slots keep their presents).
+        pipelining::settled();
     }
 
     /// For a submission of `runs` that refreshes the ranges `stale` of host
@@ -7861,6 +7881,19 @@ impl Host {
         waited[queue] = value;
         crate::queues::waited(queue, why);
         true
+    }
+
+    /// The value each host queue's fence has reached, without waiting: what
+    /// the bounded frame pipeline ([`pipelining`]) compares a frame's fences
+    /// against.
+    fn completed_values(&self) -> [u64; 2] {
+        // SAFETY: plain queries of our fences.
+        unsafe {
+            [
+                self.fence_of(crate::queues::GRAPHICS).GetCompletedValue(),
+                self.fence_of(crate::queues::COMPUTE).GetCompletedValue(),
+            ]
+        }
     }
 
     /// Notes a submission about to execute on host queue `queue`, counting
@@ -7996,9 +8029,41 @@ impl Host {
         // One submission at a time from preparation to copy-back: snapshots
         // and the ranges shaders write are per host copy, not per submission.
         let mut stage = crate::timeline::span("submit: the submission lock");
+        let pipe_on = pipelining::on();
+        let pipe_lock = pipe_on.then(std::time::Instant::now);
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(began) = pipe_lock {
+            // The title thread's wait for a lock another thread's submission
+            // held, measured for the pipeline's stats line.
+            pipelining::note_lock_wait(began.elapsed());
+        }
         let was_working = working(true);
         submitting(1, runs.len());
+        // The bounded frame pipeline ([`pipelining`]): the first submission of
+        // a frame starts while the frames still on the card are in flight;
+        // when those are at the pipeline's depth (or an overlap cannot be
+        // proven), the card is waited for here — one settle at the frame
+        // boundary, today's ordering, instead of a wait at whatever moment
+        // mid-frame the flights reach the list cap.
+        let mut pipe_frame = 0u64;
+        if pipe_on && late && !OWN_LIST.get() {
+            let frame = crate::frame::current();
+            let completed = self.completed_values();
+            if let pipelining::Begin::Backpressure(why) = pipelining::begin(frame, completed) {
+                let wait = std::time::Instant::now();
+                self.settle(&mut submitted, WHY_PIPELINE);
+                pipelining::note_pipeline_wait(wait.elapsed());
+                tracing::debug!(
+                    target: "victory_gpu::frame",
+                    frame,
+                    why,
+                    "frame pipeline: the card is waited for at the frame boundary"
+                );
+                let completed = self.completed_values();
+                let _ = pipelining::begin_after_settle(frame, completed);
+            }
+            pipe_frame = frame;
+        }
         // Reuse any `ListFront`s already folded at submission+translated time
         // (R2) of steps that are still the list's: not of one that was given
         // refreshes just now.
@@ -8477,6 +8542,25 @@ impl Host {
             }
             t.finalize();
         }
+        // The bounded frame pipeline ([`pipelining`]): a submission whose
+        // descriptors or buffers a frame still in flight may read or write is
+        // not overlapped with it (the conservative fallback of the hazard
+        // table); the card is waited for before it is sent, as the settle
+        // points before this switch did.
+        if pipe_frame != 0
+            && let Some(t) = touch.as_ref()
+            && let Some(hazard) = pipelining::hazard(pipe_frame, t)
+        {
+            let wait = std::time::Instant::now();
+            self.settle(&mut submitted, WHY_PIPELINE);
+            pipelining::note_pipeline_wait(wait.elapsed());
+            tracing::debug!(
+                target: "victory_gpu::frame",
+                frame = pipe_frame,
+                hazard = ?hazard,
+                "frame pipeline: a submission's touch overlaps a frame in flight; the card is waited for"
+            );
+        }
         // The sends are taken: from here on the references hold what the
         // copies in the lists put.
         let placed_as = card.as_ref().map_or(0, |c| c.sent_as);
@@ -8674,6 +8758,11 @@ impl Host {
             }
             #[cfg(feature = "diagnostics")]
             split.part(5);
+            // The frame's slot knows the fence behind this submission: the
+            // bound of "the card has run it" is that fence or a later settle.
+            if pipe_frame != 0 {
+                pipelining::sent(pipe_frame, queue_idx, this_fence, touch.as_ref());
+            }
             let back = crate::picked::with(declared, &picked.written);
             let mut texture_back_ranges = Vec::new();
             for list in runs {

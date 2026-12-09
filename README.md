@@ -235,6 +235,7 @@ Useful `-More` overrides:
 | Setting | What it does |
 |---|---|
 | `VICTORY_FRAME_INTERVAL_MS = '0'` | Uncapped fps (`'16.667'` = 60 fps, `'25.000'` = 40 fps, `'33.333'` = 30 fps) |
+| `VICTORY_FRAME_PIPELINE = '1'` | Opt-in bounded frame pipelining, off by default: a frame's submissions start while the frames before it are still on the card, up to 2 frames in flight (`'2'`–`'4'` sets the depth), and the submitting thread waits once at a frame boundary — today's wait — when the card falls behind, instead of at whatever moment mid-frame the list cap is reached. Needs submissions and presents sent ahead (`VICTORY_LATE_WAIT=3`, which the relay turns on), and falls back to today's ordering with the switch off, unset or `'0'`. See [Frame pipelining](#frame-pipelining). |
 | `VICTORY_OUTPUT = '2560x1440'` | Custom output resolution (or `'native'`; Series S caps at `1920x1080`) |
 | `VICTORY_SPLIT_UI_4K = '1'` | Opt in to the title's 4K interface plane at 1080p/720p: the scene stays at the output size, the interface is drawn at 3840x2160 and composed down by the host. Off by default (the root-size UI path is the default fix; 1440p stays on it) |
 | `VICTORY_ULTRAWIDE = '1'` | Force the Hor+ ultrawide aspect-ratio patch (auto-enabled for non-16:9 outputs) |
@@ -682,6 +683,41 @@ console OS/runtime calls, and translates its graphics and shaders to native PC D
   pass-editing diagnostics.
 - **`apps/victory`** — Standalone CLI and frameless Win32 launcher with embedded
   FidelityFX/Streamline DLLs, Windows 10 Agility SDK installer, and pagefile helper.
+
+### Frame pipelining
+
+The title's frame is already sent to the card without a wait for each submission, and
+with the present sent ahead the title records frame N+1 while the card still runs frame
+N. What is not bounded is how far ahead it gets: the flights are capped by their host
+lists (512 by default, several frames), and the waits for the card are placed wherever
+the title's own work reaches a memory-value read, a stale range, the sweep, or that cap
+— so the title thread's waits are real but unevenly placed.
+
+`VICTORY_FRAME_PIPELINE=1` adds the missing policy layer: a small state machine of frame
+slots with the host fence values behind each frame. At the first submission of a frame
+it decides whether the frame may start while earlier ones are still pending or whether
+the card is waited for first, at the frame boundary (exactly today's wait, one settle of
+the whole line). Frames retire in the order they were opened, and only once the card has
+run their work *and* their present was issued. It never reorders lists or frames, and
+records nothing observable to the title; a `Present` that does not move a frame forward,
+a swap-chain resize, a removed device or process exit disarm it for good, back to the
+ordering before the switch. The switch needs `VICTORY_LATE_WAIT` (the relay turns it on)
+and presents sent ahead (`VICTORY_LATE_WAIT=3`); without them it does nothing and says so
+once in the log. It is off unless asked for: with the switch unset or `'0'` every
+ordering is exactly the one before it.
+
+The trade-off is latency, and it must be measured, not assumed: up to one frame of GPU
+work (the pipeline's depth) may be ahead of the picture shown, and on a GPU-bound title
+the submitting thread now waits at the frame boundary instead of mid-frame. The
+per-second stats line gains a `frame pipeline (VICTORY_FRAME_PIPELINE, depth N)` line with
+`in_flight=` (the frames the machine holds, and the line's high water), `submit_wait_us=`
+(the submitting thread's waits: the submission lock and the frame boundary),
+`present_wait_us=` (waiting for the previous frame's present and the `Present` call
+itself) and the frames opened/retired per frame. Use it for A/B runs of a deterministic
+scene: present-to-present dt p95, p99 and max and the count of gaps over 20 ms,
+`gpu_wait`/`present`, `submit_wait_us`, plus a visual check for reordering or a stale
+frame — a scene that is not deterministic (the same drive, the same scripted route)
+cannot be compared this way.
 
 ---
 
