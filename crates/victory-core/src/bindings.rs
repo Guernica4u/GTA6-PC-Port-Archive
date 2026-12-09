@@ -563,6 +563,10 @@ fn write_file(bindings: &Bindings) -> Result<(), String> {
 
 /// The file's name for a virtual key.
 fn file_name(key: u8) -> String {
+    // F1..F12 are names, not the letters their codes would read as.
+    if (0x70..=0x7B).contains(&key) {
+        return format!("F{}", key - 0x6F);
+    }
     let name = match key {
         0x01 => "Mouse1",
         0x02 => "Mouse2",
@@ -591,6 +595,12 @@ fn file_name(key: u8) -> String {
         VK_UP => "Up",
         VK_RIGHT => "Right",
         VK_DOWN => "Down",
+        0x21 => "PageUp",
+        0x22 => "PageDown",
+        0x23 => "End",
+        0x24 => "Home",
+        0x2D => "Insert",
+        0x2E => "Delete",
         _ => "",
     };
     if !name.is_empty() {
@@ -614,6 +624,12 @@ fn key_name(name: &str) -> Option<u8> {
     }
     if let Some(hex) = name.strip_prefix("0X") {
         return u8::from_str_radix(hex, 16).ok().filter(|key| *key > 0);
+    }
+    // F1..F12: a number after an F, nothing else.
+    if let Some(number) = name.strip_prefix('F').and_then(|digits| digits.parse::<u8>().ok())
+        && (1..=12).contains(&number)
+    {
+        return Some(0x6F + number);
     }
     Some(match name.as_str() {
         "MOUSE1" => 0x01,
@@ -642,6 +658,12 @@ fn key_name(name: &str) -> Option<u8> {
         "UP" => VK_UP,
         "RIGHT" => VK_RIGHT,
         "DOWN" => VK_DOWN,
+        "PAGEUP" | "PGUP" => 0x21,
+        "PAGEDOWN" | "PGDN" => 0x22,
+        "END" => 0x23,
+        "HOME" => 0x24,
+        "INSERT" | "INS" => 0x2D,
+        "DELETE" | "DEL" => 0x2E,
         _ => return None,
     })
 }
@@ -671,6 +693,8 @@ fn held_by(bound: u8, held: &impl Fn(u8) -> bool) -> bool {
 pub fn key_label(virtual_key: u8) -> Option<&'static str> {
     const LETTERS: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
     const DIGITS: &str = "0123456789";
+    const F_LABELS: [&str; 12] =
+        ["F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10", "F11", "F12"];
     Some(match virtual_key {
         0x01 => "LMB",
         0x02 => "RMB",
@@ -692,6 +716,13 @@ pub fn key_label(virtual_key: u8) -> Option<&'static str> {
         VK_UP => "\u{2191}",
         VK_RIGHT => "\u{2192}",
         VK_DOWN => "\u{2193}",
+        0x21 => "PgUp",
+        0x22 => "PgDn",
+        0x23 => "End",
+        0x24 => "Home",
+        0x2D => "Ins",
+        0x2E => "Del",
+        0x70..=0x7B => F_LABELS[usize::from(virtual_key - 0x70)],
         b'0'..=b'9' => {
             let at = usize::from(virtual_key - b'0');
             DIGITS.get(at..=at)?
@@ -716,8 +747,8 @@ const HEADER: &str = "\
 # Keys: A-Z, 0-9, Mouse1-Mouse5 (the mouse buttons), WheelUp / WheelDown (one
 # notch of the wheel presses the key once), Backspace, Tab, Enter, Shift, Ctrl,
 # Alt (either side; LShift, RShift, LCtrl, RCtrl, LAlt, RAlt name one side),
-# Esc, Space, Left, Up, Right, Down, CapsLock, or a Windows virtual-key code
-# such as 0xNN (hex).
+# Esc, Space, Left, Up, Right, Down, CapsLock, Insert / Delete, Home, End,
+# PageUp / PageDown, F1-F12, or a Windows virtual-key code such as 0xNN (hex).
 #
 # The F1 menu's Keyboard & Mouse page edits this file and applies it live;
 # the title's key-cap prompts use it from the next start.
@@ -881,6 +912,35 @@ mod tests {
         }
         assert_eq!(key_name("Banana"), None);
         assert_eq!(key_name("0x00"), None);
+    }
+
+    /// Q0-4: the keys beyond letters/digits have file names, prompt caps and a
+    /// way back from their name — a bound F5 or PageUp renders instead of a
+    /// blank key cap.
+    #[test]
+    fn extended_keys_are_named_bound_and_shown() {
+        for (key, name, cap) in [
+            (0x21, "PageUp", "PgUp"),
+            (0x22, "PageDown", "PgDn"),
+            (0x23, "End", "End"),
+            (0x24, "Home", "Home"),
+            (0x2D, "Insert", "Ins"),
+            (0x2E, "Delete", "Del"),
+            (0x70, "F1", "F1"),
+            (0x7B, "F12", "F12"),
+        ] {
+            assert_eq!(file_name(key), name, "file name of {key:#04x}");
+            assert_eq!(key_name(name), Some(key), "{name} reads back");
+            assert_eq!(key_label(key), Some(cap), "cap of {key:#04x}");
+        }
+        // Case and aliases.
+        assert_eq!(key_name("pageup"), Some(0x21));
+        assert_eq!(key_name("pgdn"), Some(0x22));
+        assert_eq!(key_name("Ins"), Some(0x2D));
+        assert_eq!(key_name("f5"), Some(0x74));
+        assert_eq!(key_name("F13"), None);
+        // A lone letter still binds the letter.
+        assert_eq!(key_name("F"), Some(b'F'));
     }
 
     #[test]
