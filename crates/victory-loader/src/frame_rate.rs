@@ -71,6 +71,34 @@ pub fn title_rate(interval_ms: f64, title_fps: Option<&str>) -> Option<u32> {
     }
 }
 
+/// The rate to patch the title's reads to at load, or `None` to leave them
+/// alone.
+///
+/// Patching is what lets a frame-rate cap changed in the F1 menu reach the
+/// title at once (`set_rate`, gamingwithhomie/larp#3576's fix for #3556): the
+/// title's own limiter and step read the rate these sites give them, and
+/// `set_rate` rewrites those operands while it runs. With
+/// `VICTORY_FRAME_INTERVAL_MS` at launch the rate is the one asked for, as
+/// before. Without it, but with our overlay on (its menu's Framerate cap), the
+/// title is given the rate its own setting has on this host (30, the console
+/// default) so that a cap picked in the menu has sites to rewrite: previously
+/// such a run patched nothing and the menu's cap only re-paced our clock, not
+/// the title. `VICTORY_TITLE_FPS=<rate>` gives the rate outright; `off` (and an
+/// overlay-less run with no interval asked for) leaves the title alone.
+pub fn initial_rate(asked_ms: Option<f64>, title_fps: Option<&str>, overlay_controls: bool) -> Option<u32> {
+    match asked_ms {
+        Some(ms) => title_rate(ms, title_fps),
+        None if overlay_controls => match title_fps.map(str::trim) {
+            Some("off") => None,
+            Some(rate) => rate.parse::<u32>().ok().filter(|r| *r <= 1000),
+            // The title's own rate on this host: its graphics setting is 30
+            // (Series X). The menu's "Game Default" says 30 too.
+            None => Some(30),
+        },
+        None => None,
+    }
+}
+
 /// The frame time the title derives from a rate, in microseconds, as its
 /// code computes it (single-precision division, truncated).
 pub fn title_frame_us(rate: u32) -> u32 {
@@ -329,6 +357,24 @@ mod tests {
         assert_eq!(title_rate(16.667, Some("off")), None);
         assert_eq!(title_rate(0.0, Some("90")), Some(90));
         assert_eq!(title_rate(0.0, Some("lots")), None);
+    }
+
+    #[test]
+    fn the_title_is_patched_so_a_cap_picked_in_the_menu_applies_at_once() {
+        // With an interval at launch: the rate it asks for, as before.
+        assert_eq!(initial_rate(Some(16.667), None, true), Some(60));
+        assert_eq!(initial_rate(Some(16.667), None, false), Some(60));
+        // Without one, with our overlay on: the title's own 30, so the menu's
+        // cap has the sites `set_rate` rewrites.
+        assert_eq!(initial_rate(None, None, true), Some(30));
+        // Without either: nothing patched, as before.
+        assert_eq!(initial_rate(None, None, false), None);
+        // VICTORY_TITLE_FPS wins; `off` leaves the title alone.
+        assert_eq!(initial_rate(None, Some("90"), true), Some(90));
+        assert_eq!(initial_rate(None, Some("off"), true), None);
+        assert_eq!(initial_rate(Some(16.667), Some("off"), true), None);
+        assert_eq!(initial_rate(None, Some("off"), false), None);
+        assert_eq!(initial_rate(None, Some("lots"), true), None);
     }
 
     /// The title's own arithmetic: its 30 is the 33,333 us the log shows,
