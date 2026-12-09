@@ -15,6 +15,22 @@ the process we lost the most time to in practice; follow them literally.
    reporting. No test process or background job may outlive the step that
    started it, and none may keep running while you write the result. Report
    only after the machine is idle.
+3. **When it doesn't work, research before retrying.** If an API call, fix,
+   build, or test fails or behaves unexpectedly, stop and consult the official
+   documentation for the exact function/API (Microsoft Learn / Win32 docs,
+   Rust std and crate docs, the Windows SDK headers) **and** search for the
+   same symptom (GitHub source, Stack Overflow, MS Q&A, similar projects) —
+   always, before touching the code again. No guessing, no blind retries, no
+   "try this and see". Act on what the docs and real implementations say; cite
+   the sources in the commit/PR/notes.
+4. **Inconclusive is not a conclusion.** If a measurement is inconclusive,
+   negative, or the feature refuses to engage, that is when the real research
+   starts: docs + Google/GitHub for the exact behavior, read our own code path
+   again, instrument the missing fact. Only after that research may you close,
+   defer, or mark something "inconclusive" — and the finding must be written
+   down (proposal.md or research/*.md) with the evidence and the next test that
+   would decide it. Quitting on "inconclusive" without that research is not
+   allowed.
 
 ## 1. Performance / A/B testing gate
 
