@@ -1737,6 +1737,13 @@ fn clamp_ranges(
     (out, missing)
 }
 
+/// Whether `windows` (sorted, joined) hold every byte of `[at, at + len)`.
+/// A record the windows do not hold in one is a record a replay reads zeros
+/// in, which is what the note tells.
+fn covered(windows: &[(u64, u64)], at: u64, len: u64) -> bool {
+    windows.iter().any(|&(w, l)| at >= w && at + len <= w + l)
+}
+
 /// Ranges sorted and joined where they touch or are within `gap`: a window
 /// the card reads as one. Empty ranges are left out.
 fn merge_ranges(mut ranges: Vec<(u64, u64)>, gap: u64) -> Vec<(u64, u64)> {
@@ -1895,7 +1902,14 @@ fn root_view_memory(
             continue;
         };
         let (mut read_here, mut skipped, mut furthest) = (0u64, 0u64, 0u64);
-        for (at, want) in merge_ranges(ranges.clone(), 64 << 10) {
+        let records = ranges.len();
+        let windows = merge_ranges(ranges.clone(), 64 << 10);
+        let covered_records = ranges
+            .iter()
+            .filter(|&&(at, want)| covered(&windows, at & !3, want & !3))
+            .count();
+        let mut windows_done = 0usize;
+        for (at, want) in windows {
             if taken >= MEMORY_ALL {
                 skipped += want;
                 continue;
@@ -1912,6 +1926,7 @@ fn root_view_memory(
                     taken += want;
                     card_bytes += want;
                     furthest = furthest.max(at + want);
+                    windows_done += 1;
                     roots.push(wire::RootMemory {
                         res,
                         offset,
@@ -1928,9 +1943,10 @@ fn root_view_memory(
             root_ready.insert((res, offset));
             let name = r.buffer_name(res);
             notes.push(format!(
-                "root view of buffer {res} '{}' at {offset:#x} (its clamp's source, at {address:#x}): read with the card, {} bytes at the ranges its clamp pass reads, furthest {furthest:#x} in{}",
+                "root view of buffer {res} '{}' at {offset:#x} (its clamp's source, at {address:#x}): read with the card, {} bytes at {windows_done} of the windows its clamp pass reads ({records} record ranges){}; a replay's buffer for it reaches {furthest:#x} bytes (a shader resource view of a buffer: the PC's memory){}",
                 short(&name),
                 read_here,
+                if covered_records == records { String::new() } else { format!(", {} ranges outside the windows", records - covered_records) },
                 if skipped > 0 { format!(", {skipped:#x} bytes left out") } else { String::new() }
             ));
         } else {
@@ -2181,6 +2197,18 @@ mod tests {
         assert_eq!(clamp_source(&Va::Null {}), None);
         // The keys sort by buffer first, which the ranges map uses.
         assert!(ClampSource::Root { res: 1, offset: 0 } < ClampSource::Va(0));
+    }
+
+    #[test]
+    fn a_record_lies_in_a_window() {
+        let windows = merge_ranges(vec![(0x1000, 0x20), (0x1100, 0x40)], 64 << 10);
+        assert_eq!(windows.len(), 1);
+        assert!(covered(&windows, 0x1000, 0x20), "the first record");
+        assert!(covered(&windows, 0x1130, 0x10), "the last record");
+        assert!(!covered(&windows, 0x1138, 0x10), "past the window");
+        assert!(!covered(&windows, 0x800, 0x10), "before the window");
+        // A record wider than a window is not covered, and the note says so.
+        assert!(!covered(&windows, 0x1120, 0x40));
     }
 
     #[test]

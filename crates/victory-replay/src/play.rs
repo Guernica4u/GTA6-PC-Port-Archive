@@ -162,6 +162,49 @@ pub struct Options {
     /// see what a pass does with other inputs, as the title's own would
     /// have given ([`Poke`]).
     pub pokes: Vec<Poke>,
+    /// Each list sent on its own, waited for and logged as it goes, so a card
+    /// lost names the list it was lost in (`--trace`, `VICTORY_REPLAY_TRACE=1`).
+    pub trace: bool,
+    /// Where the memory the capture took from behind root views comes from:
+    /// the capture's bytes ([`Memory::Captured`]), a buffer of zeros, or none
+    /// (the buffers the capture recorded, as before the memory was taken):
+    /// `VICTORY_REPLAY_MEMORY`.
+    pub memory: Memory,
+}
+
+/// Where the memory a capture took from behind root views comes from.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Memory {
+    /// The bytes the capture took, bound where the root views were.
+    #[default]
+    Captured,
+    /// A buffer of zeros where the capture's bytes would be: what a replay
+    /// had before it could read them (and what an unread source gives).
+    Zeros,
+    /// Nothing: the recorded buffers are bound, as a capture without the
+    /// memory gives.
+    Off,
+    /// The memory keyed by a root view's buffer (the capture's own source
+    /// buffers) is bound, but not the memory keyed by a bare address (the
+    /// bytes behind a buffer that died; `VICTORY_REPLAY_MEMORY=no-address`).
+    NoAddress,
+}
+
+impl Memory {
+    /// From `VICTORY_REPLAY_MEMORY` (`captured` unless told otherwise).
+    fn from_env() -> Memory {
+        memory_from(std::env::var("VICTORY_REPLAY_MEMORY").ok().as_deref())
+    }
+}
+
+/// [`Memory`] for a setting: `captured` or unset, `zeros`, `off`.
+fn memory_from(value: Option<&str>) -> Memory {
+    match value.map(str::trim) {
+        Some("zeros") | Some("zero") => Memory::Zeros,
+        Some("off") | Some("0") | Some("none") => Memory::Off,
+        Some("no-address") | Some("no_address") | Some("address-off") => Memory::NoAddress,
+        _ => Memory::Captured,
+    }
 }
 
 /// `--poke`: `bytes` over buffer `res` from byte `at`, in every copy of the
@@ -247,6 +290,8 @@ impl Default for Options {
             debug: false,
             breadcrumbs: false,
             pokes: Vec::new(),
+            trace: std::env::var("VICTORY_REPLAY_TRACE").is_ok_and(|v| v.trim() == "1"),
+            memory: Memory::from_env(),
         }
     }
 }
@@ -1276,6 +1321,9 @@ pub struct Player {
     /// buffer for ([`wire::MemoryView`]): the replay's buffer of them, the
     /// address they were at, and where they lie in the buffer.
     memory: Vec<RecordedMemory>,
+    /// Where the memory behind root views comes from (`--memory`, an
+    /// experiment: the capture's bytes, zeros, or none).
+    memory_mode: Memory,
     /// The bytes the capture took from behind root views that named recorded
     /// buffers (`views.bin`, [`wire::RootMemory`]), by that buffer and the
     /// offset a replay binds there: the bytes are at the same offsets from
@@ -1379,6 +1427,7 @@ impl Player {
             extra: HashMap::new(),
             zeroes: None,
             memory: Vec::new(),
+            memory_mode: options.memory,
             root_memory: HashMap::new(),
             root_buffers: Vec::new(),
             commands,
@@ -1670,6 +1719,35 @@ impl Player {
     /// constant resource view (the memory in the PC's, mapped) or an
     /// unordered-access one (which needs the card's memory).
     fn make_memory(&mut self) -> Result<()> {
+        match self.memory_mode {
+            Memory::Off => {
+                self.note(
+                    "VICTORY_REPLAY_MEMORY=off: the recorded buffers are bound, as a capture without the memory gives"
+                        .into(),
+                );
+                return Ok(());
+            }
+            Memory::Zeros => {
+                if let Ok(views) = wire::Views::read(&self.folder.join("views.bin")) {
+                    for root in views.roots {
+                        self.root_memory
+                            .insert((root.res, root.offset), RootBytes { gpu: 0, zeros: true });
+                    }
+                }
+                self.note(
+                    "VICTORY_REPLAY_MEMORY=zeros: every root view with captured memory reads zeros"
+                        .into(),
+                );
+                return Ok(());
+            }
+            Memory::Captured | Memory::NoAddress => {}
+        }
+        if self.memory_mode == Memory::NoAddress {
+            self.note(
+                "VICTORY_REPLAY_MEMORY=no-address: the memory behind bare addresses (a buffer that died) is not bound; those root views read zeros"
+                    .into(),
+            );
+        }
         let mut groups: BTreeMap<u64, Vec<wire::MemoryView>> = BTreeMap::new();
         for view in &self.frame.memory_views.0 {
             if view.bytes.0.is_empty() || view.readable == 0 {
@@ -1677,7 +1755,14 @@ impl Player {
             }
             groups.entry(view.va).or_default().push(view.clone());
         }
+        let (mut made_buffers, mut made_bytes) = (0u32, 0u64);
         for (va, views) in groups {
+            if self.memory_mode == Memory::NoAddress {
+                self.note(format!(
+                    "the memory behind {va:#x} (a buffer that died) is not bound: its root views read zeros"
+                ));
+                continue;
+            }
             let span = views
                 .iter()
                 .map(|v| v.at + v.bytes.0.len() as u64)
@@ -1720,6 +1805,8 @@ impl Player {
                 span,
                 _buffer: buffer,
             });
+            made_buffers += 1;
+            made_bytes += span;
         }
         // The memory of root views that name recorded buffers, if the capture
         // took it (`views.bin`; a capture of this build's recorder).
@@ -1767,16 +1854,7 @@ impl Player {
                 continue;
             }
             spans += span;
-            let needs_uav = self.commands.iter().flatten().any(|c| {
-                matches!(
-                    c,
-                    Cmd::RootView {
-                        kind: slot::UAV,
-                        va: Va::At { res, offset },
-                        ..
-                    } if (*res, *offset) == key
-                )
-            });
+            let needs_uav = key_is_uav(&self.commands, key);
             let windows: Vec<(u64, &[u8])> =
                 reads.iter().map(|r| (r.at, r.bytes.0.as_slice())).collect();
             let buffer = if needs_uav {
@@ -1793,8 +1871,23 @@ impl Player {
                 );
                 continue;
             }
+            if needs_uav {
+                self.note(format!(
+                    "the memory behind buffer {} at {:#x} is bound from the card's memory (an unordered-access root view names it)",
+                    key.0, key.1
+                ));
+            }
             self.root_buffers.push(buffer);
             self.root_memory.insert(key, RootBytes { gpu, zeros: false });
+            made_buffers += 1;
+            made_bytes += span;
+        }
+        if matches!(self.memory_mode, Memory::Captured | Memory::NoAddress) {
+            tracing::info!(
+                "replay: the capture's memory behind root views: {made_buffers} buffers, {} MB, {} root views bound from it",
+                made_bytes >> 20,
+                self.root_memory.len()
+            );
         }
         Ok(())
     }
@@ -5058,11 +5151,19 @@ impl Player {
             bail!("the debug layer found errors in the lists made, so none was sent: {}", said.join("; "));
         }
         let mut sent = 0;
+        let wait_lists = o.wait_lists || o.trace;
         // SAFETY: closed lists whose last run has finished.
         unsafe {
             for all in &submissions {
-                if !o.wait_lists {
+                if !wait_lists {
+                    if o.trace {
+                        tracing::info!(
+                            "replay: sending submission {sent}: {} lists",
+                            all.len()
+                        );
+                    }
                     self.worker.queue.ExecuteCommandLists(all);
+                    sent += 1;
                     if o.pace > 0.0 {
                         let until = Instant::now() + std::time::Duration::from_secs_f64(o.pace / 1e3);
                         while Instant::now() < until {
@@ -5072,6 +5173,12 @@ impl Player {
                     continue;
                 }
                 for l in all {
+                    if o.trace {
+                        tracing::info!(
+                            "replay: sending {}",
+                            names.get(sent).map_or("a list", String::as_str)
+                        );
+                    }
                     self.worker.queue.ExecuteCommandLists(std::slice::from_ref(l));
                     if let Err(e) = self.worker.idle() {
                         return Err(anyhow!(e).context(format!("the card was lost in {}{}", names.get(sent).map_or("a list", String::as_str), self.lost())));
@@ -5083,6 +5190,9 @@ impl Player {
                     }
                     sent += 1;
                 }
+            }
+            if o.trace {
+                tracing::info!("replay: every submission sent; waiting for the card");
             }
             self.worker
                 .queue
@@ -5701,6 +5811,23 @@ fn root_memory_at(root_memory: &HashMap<(u32, u64), RootBytes>, res: u32, offset
         .map(|bytes| if bytes.zeros { 0 } else { bytes.gpu })
 }
 
+/// Whether a root view of the buffer `key` (resource and offset) is an
+/// unordered-access one: its memory has to be in the card's, which shaders
+/// may write (upload memory they may not). Otherwise the PC's memory does,
+/// as the capture recorded it.
+fn key_is_uav(commands: &[Vec<Cmd>], key: (u32, u64)) -> bool {
+    commands.iter().flatten().any(|c| {
+        matches!(
+            c,
+            Cmd::RootView {
+                kind: slot::UAV,
+                va: Va::At { res, offset },
+                ..
+            } if (*res, *offset) == key
+        )
+    })
+}
+
 /// The address in the replay of `address`, if it lies in recorded memory of
 /// `span` bytes taken at `va` and put at `gpu`.
 fn offset_in(va: u64, gpu: u64, span: u64, address: u64) -> Option<u64> {
@@ -6124,6 +6251,39 @@ mod tests {
             None,
             "an old capture has no views.bin"
         );
+    }
+
+    #[test]
+    fn a_memory_setting_is_named() {
+        assert_eq!(memory_from(None), Memory::Captured);
+        assert_eq!(memory_from(Some(" captured ")), Memory::Captured);
+        assert_eq!(memory_from(Some("zeros")), Memory::Zeros);
+        assert_eq!(memory_from(Some("off")), Memory::Off);
+        assert_eq!(memory_from(Some("0")), Memory::Off);
+        assert_eq!(memory_from(Some("no-address")), Memory::NoAddress);
+    }
+
+    #[test]
+    fn an_unordered_access_root_view_needs_the_card() {
+        let view = |graphics, kind, res, offset| Cmd::RootView {
+            graphics,
+            kind,
+            param: 0,
+            va: Va::At { res, offset },
+        };
+        // The frame's commands, list by list.
+        let mut commands = vec![vec![
+            view(false, slot::SRV, 241, 0),
+            view(true, slot::SRV, 241, 0),
+        ]];
+        // A shader resource view reads: the PC's memory does.
+        assert!(!key_is_uav(&commands, (241, 0)));
+        // An unordered-access one is written: only the card's memory may be.
+        commands[0].push(view(false, slot::UAV, 241, 0));
+        assert!(key_is_uav(&commands, (241, 0)));
+        // Another offset of the same buffer is not this root view's memory.
+        assert!(!key_is_uav(&commands, (241, 8)));
+        assert!(!key_is_uav(&commands, (54719, 0)));
     }
 
     #[test]
