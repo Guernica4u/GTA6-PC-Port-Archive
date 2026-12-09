@@ -1,11 +1,10 @@
-# Steady gate route: the fast second direction (spot_west), WALKING.
+# Steady gate route: the direction that was accepted, WALKING on the street.
 #
-# Same leg as the fast run's second measured direction (spot_west: from
-# (-261.3, 477.1) to (-661.3, 477.1), glide_heading 90 = -x), but on the ground:
-# the character walks it at 1.5 m/s for 40 s = 60 m instead of flying 8 m up at
-# 20 m/s. Start is the known-safe bookmark spot (ground z = 3.3), so z_offset 0
-# keeps the feet on the street. No camera look, no return leg, no vehicles, no
-# falls, no collision changes, no damage. One measured pass, no warm-up lap.
+# Teleport to the known-safe bookmark spot facing heading 90, then glide with
+# heading_offset 180 -> glide heading 270, which follows the street at ground
+# level. Walking speed: 1.5 m/s for 40 s, z_offset 0 (feet on the road), no
+# camera look, no return leg, no vehicles, no falls, no collision changes, no
+# damage. One measured pass, no warm-up lap.
 auto_enter_world = true
 world_settle_s = 6.0
 hour = 12
@@ -29,7 +28,6 @@ type = "free_player"
 exit_vehicle = true
 free_move_s = 1.0
 
-# Known-safe bookmark spot, character heading 90 = the fast spot_west heading.
 [[step]]
 type = "teleport"
 name = "steady_start"
@@ -44,19 +42,14 @@ name = "steady_idle"
 settle_s = 2.0
 seconds = 8.0
 
-# spot_west's direction at walking speed, on the ground: -x 60 m in 40 s.
+# heading_offset 180 from 90 -> 270 (ground-level street direction), walking.
 [[step]]
 type = "glide"
 name = "steady_second_direction"
-x = -661.28
-y = 477.1
-z = 3.3
-to_x = -721.28
-to_y = 477.1
-to_z = 3.3
+heading_offset = 180.0
 z_offset = 0.0
 speed = 1.5
-distance = 60.0
+seconds = 40.0
 settle_s = 0.0
 measure = true
 exit_vehicle = false
