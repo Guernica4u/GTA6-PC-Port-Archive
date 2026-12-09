@@ -143,9 +143,13 @@ fn env_value(name: &str) -> Option<EnvValue> {
     if n == 0 || n as usize > text.len() {
         return None;
     }
+    // `GetEnvironmentVariableW` returns the character count *excluding* the
+    // terminating NUL (Microsoft Learn), so the length is `n`, not `n - 1`.
+    // Subtracting one here made every value an empty string, which read the
+    // switch as "on": `VICTORY_LOCK_HOT=0` was treated as the treatment.
     Some(EnvValue {
         text,
-        len: n as usize - 1,
+        len: n as usize,
     })
 }
 
@@ -157,10 +161,29 @@ fn already_raised(current_min: u64, cap: u64) -> bool {
     cap > 0 && current_min >= cap.saturating_add(QUOTA_SLACK)
 }
 
+/// The exact text of a switch's environment value, trimmed for a log line.
+/// After this init-time call it allocates once; the hot path does not use it.
+fn env_text(name: &str) -> Option<String> {
+    let value = env_value(name)?;
+    let text: String = value.text[..value.len]
+        .iter()
+        .map(|unit| char::from_u32(u32::from(*unit)).unwrap_or('?'))
+        .collect();
+    Some(text)
+}
+
 /// Whether `name` is set and is not `0`: the meaning every `VICTORY_*` switch
 /// has (`crate::switch`).
 fn env_is_on(name: &str) -> bool {
-    env_value(name).is_some_and(|value| !(value.len == 1 && value.text[0] == u16::from(b'0')))
+    let Some(text) = env_text(name) else {
+        return false;
+    };
+    let text = text.trim();
+    !(text.is_empty()
+        || text == "0"
+        || text.eq_ignore_ascii_case("off")
+        || text.eq_ignore_ascii_case("false")
+        || text.eq_ignore_ascii_case("no"))
 }
 
 /// A decimal number in `name`, if set and readable.
@@ -1024,6 +1047,13 @@ impl Init {
 }
 
 fn build_init() -> Init {
+    if let Some(text) = env_text("VICTORY_LOCK_HOT") {
+        tracing::info!(
+            value = %text,
+            len = text.len(),
+            "hot-page locking: switch value read (diagnostic)"
+        );
+    }
     let plan = *plan();
     if plan.max_bytes == 0 {
         return Init::OFF;
