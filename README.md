@@ -1,6 +1,6 @@
 # foxhound GitHub export
 
-Issues, pull requests and comments from `readmet3xt-lab/foxhound`, exported from the GitHub REST API on 2026-12-08.
+Issues, pull requests and comments from `readmet3xt-lab/foxhound`, exported from the GitHub REST API on 2026-12-09.
 
 Each file in `data/` is gzipped JSON Lines: one API object per line, unchanged.
 
