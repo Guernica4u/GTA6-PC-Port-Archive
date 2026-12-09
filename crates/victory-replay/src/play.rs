@@ -4,6 +4,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
+use std::ffi::OsStr;
 use std::fs::File;
 use std::os::windows::fs::FileExt;
 use std::path::{Path, PathBuf};
@@ -1236,6 +1237,11 @@ pub struct Player {
     results: Option<ID3D12Resource>,
     /// Other buffers of ours that commands name.
     extra: HashMap<u32, ID3D12Resource>,
+    /// A buffer of zeros and its address: what root views of memory the
+    /// capture has no buffer for name (`root_view_address`; address 0 makes
+    /// the card read address 0 and stop, as the saved capture's
+    /// `victory: argument clamp` passes did).
+    zeroes: Option<(ID3D12Resource, u64)>,
     commands: Vec<Vec<Cmd>>,
     /// Resources in the states of the start (not those of the end).
     fresh: bool,
@@ -1329,6 +1335,7 @@ impl Player {
             card_writes: HashSet::new(),
             results: None,
             extra: HashMap::new(),
+            zeroes: None,
             commands,
             fresh: true,
             at: States::default(),
@@ -1341,6 +1348,7 @@ impl Player {
             frame,
         };
         player.check()?;
+        player.make_zeroes()?;
         let mut steps: Vec<(&str, std::time::Duration)> = Vec::new();
         // Each stage is waited for: a card lost names the stage it was lost
         // in, with what the system knows of it (`Player::lost`).
@@ -1522,6 +1530,36 @@ impl Player {
             Va::At { res, offset } => self.objects.get(res).map_or(0, |o| o.va + offset),
             _ => 0,
         }
+    }
+
+    /// A buffer of zeros and its address (16 MiB, in memory the PC sees: the
+    /// card reads zeros from it), made for the root views of memory the
+    /// capture has no buffer for.
+    fn make_zeroes(&mut self) -> Result<()> {
+        const BYTES: u64 = 16 << 20;
+        let (buffer, data) = gpu::buffer(
+            &self.device,
+            D3D12_HEAP_TYPE_UPLOAD,
+            BYTES,
+            D3D12_RESOURCE_FLAG_NONE,
+        )?;
+        // SAFETY: the mapping of the buffer just made, of BYTES bytes.
+        unsafe { std::ptr::write_bytes(data, 0, BYTES as usize) };
+        // SAFETY: a live buffer.
+        let va = unsafe { buffer.GetGPUVirtualAddress() };
+        self.zeroes = Some((buffer, va));
+        Ok(())
+    }
+
+    /// The address a root view is set to: where the capture's buffer is, or a
+    /// buffer of zeros for memory the capture has no buffer for (a root view
+    /// of address 0 makes the card read from 0 and stop: the saved capture's
+    /// `victory: argument clamp` dispatch did, 0x887A0006).
+    fn root_view_address(&self, va: &Va) -> u64 {
+        root_address(
+            self.va(va),
+            self.zeroes.as_ref().map(|(_, zeros)| *zeros),
+        )
     }
 
     fn make_resources(&mut self, buffers: Buffers, only: &[String]) -> Result<()> {
@@ -2169,7 +2207,12 @@ impl Player {
                 // SAFETY: plain creation.
                 unsafe { self.device.CreateDescriptorHeap(&d) }
             };
-            let cpu = make(D3D12_DESCRIPTOR_HEAP_FLAG_NONE)?;
+            let cpu = make(D3D12_DESCRIPTOR_HEAP_FLAG_NONE).with_context(|| {
+                format!(
+                    "making the CPU-side view heap {} ({} slots, kind {})",
+                    h.id, h.count, h.kind
+                )
+            })?;
             // SAFETY: slots of the heap just made; threads write other ones.
             unsafe {
                 let step = self.device.GetDescriptorHandleIncrementSize(kind) as usize;
@@ -2308,7 +2351,17 @@ impl Player {
                             all.push(same);
                             continue;
                         }
-                        Err(e) => return Err(e.into()),
+                        Err(e) => {
+                            return Err(e).with_context(|| {
+                                format!(
+                                    "making version heap {} of descriptor heap {} ({} slots, {} bytes)",
+                                    all.len(),
+                                    h.id,
+                                    h.count,
+                                    version_bytes
+                                )
+                            });
+                        }
                     };
                     if self.removed().is_some() {
                         bail!(
@@ -4240,7 +4293,7 @@ impl Player {
                     param,
                     va,
                 } => {
-                    let va = self.va(va);
+                    let va = self.root_view_address(va);
                     match (*kind, *graphics) {
                         (slot::CBV, true) => l.SetGraphicsRootConstantBufferView(*param, va),
                         (slot::CBV, false) => l.SetComputeRootConstantBufferView(*param, va),
@@ -5292,6 +5345,20 @@ fn read_at(file: &File, mut to: &mut [u8], mut at: u64) -> std::io::Result<()> {
     Ok(())
 }
 
+/// The address a root view is set to: `mapped` where the capture's buffer is,
+/// else `zeros` (a root view of address 0 makes the card read address 0 and
+/// stop: the saved capture's `victory: argument clamp` dispatch did).
+fn root_address(mapped: u64, zeros: Option<u64>) -> u64 {
+    if mapped != 0 { mapped } else { zeros.unwrap_or(0) }
+}
+
+/// Whether `VICTORY_REPLAY_WARP` asks for the software adapter (`1`: yes; off
+/// otherwise). WARP is the CPU's D3D12: a frame that removed the card cannot
+/// take the display with it.
+fn warp_from(value: Option<&OsStr>) -> bool {
+    value.is_some_and(|v| v == "1")
+}
+
 fn make_device(frame: &Frame, debug: bool, breadcrumbs: bool) -> Result<(ID3D12Device, Option<ID3D12InfoQueue>)> {
     // SAFETY: plain creation and queries.
     unsafe {
@@ -5319,18 +5386,38 @@ fn make_device(frame: &Frame, debug: bool, breadcrumbs: bool) -> Result<(ID3D12D
             }
         }
         let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
+        // `VICTORY_REPLAY_WARP=1`: WARP, D3D12 made in software on the CPU. A
+        // frame of the saved capture removed the card (a root view of memory
+        // the capture has no buffer for, `root_address`), and with it the
+        // display: a software device cannot take the display with it. WARP may
+        // not have the capture's mesh shaders: `make_pipelines` refuses those
+        // and says so.
+        let warp = warp_from(std::env::var_os("VICTORY_REPLAY_WARP").as_deref());
         let mut adapter = None;
-        for i in 0.. {
-            let Ok(a) = factory.EnumAdapters1(i) else {
-                break;
-            };
-            let d = a.GetDesc1()?;
-            if (d.VendorId, d.DeviceId) == (frame.vendor, frame.device) {
-                adapter = Some(a);
-                break;
+        let mut chosen = "the default adapter";
+        if warp {
+            match factory.EnumWarpAdapter::<IDXGIAdapter1>() {
+                Ok(a) => {
+                    adapter = Some(a);
+                    chosen = "WARP (VICTORY_REPLAY_WARP=1)";
+                }
+                Err(e) => tracing::warn!("no WARP adapter: {e}; the recorded adapter is used"),
             }
         }
         if adapter.is_none() {
+            for i in 0.. {
+                let Ok(a) = factory.EnumAdapters1(i) else {
+                    break;
+                };
+                let d = a.GetDesc1()?;
+                if (d.VendorId, d.DeviceId) == (frame.vendor, frame.device) {
+                    adapter = Some(a);
+                    chosen = "the recorded adapter";
+                    break;
+                }
+            }
+        }
+        if !warp && adapter.is_none() {
             tracing::warn!(
                 "the adapter recorded on ({}) is not here: the default one is used",
                 frame.adapter
@@ -5342,6 +5429,8 @@ fn make_device(frame: &Frame, debug: bool, breadcrumbs: bool) -> Result<(ID3D12D
             None => D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device)?,
         }
         let device = device.context("no device")?;
+        let (name, vendor, number) = gpu::adapter(&device);
+        tracing::info!(adapter = %name, vendor, device = number, chosen, "replay: the device made");
         let info = device.cast::<ID3D12InfoQueue>().ok();
         Ok((device, info))
     }
@@ -5634,4 +5723,25 @@ mod tests {
             "a dimension no UAV has"
         );
         assert!(null_desc_takes(&view(slot::UAV, NONE, &[(0, 42), (4, 1)])));
-    }}
+    }
+
+    #[test]
+    fn a_root_view_of_unknown_memory_names_the_zeros_buffer() {
+        // Where the capture's buffer is: its address.
+        assert_eq!(root_address(0x1_0000, Some(0x2_0000)), 0x1_0000);
+        // Memory the capture has no buffer for: ours, not address 0 (which
+        // the card reads and stops on).
+        assert_eq!(root_address(0, Some(0x2_0000)), 0x2_0000);
+        // Before the buffer is made (the tests of the plain case): 0.
+        assert_eq!(root_address(0, None), 0);
+    }
+
+    #[test]
+    fn warp_is_asked_for_one() {
+        assert!(!warp_from(None));
+        assert!(!warp_from(Some(OsStr::new(""))));
+        assert!(!warp_from(Some(OsStr::new("0"))));
+        assert!(!warp_from(Some(OsStr::new("true"))));
+        assert!(warp_from(Some(OsStr::new("1"))));
+    }
+}
