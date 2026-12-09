@@ -26,6 +26,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 
+use crate::pack_zip::zip_bytes;
+
 /// A text file larger than this is bundled from its end only (a log's end is
 /// what says what happened).
 const MAX_TEXT: u64 = 16 * 1024 * 1024;
@@ -41,96 +43,6 @@ const OTHER_LOGS: usize = 5;
 const LOG_MAX: usize = 16 << 20;
 const LOG_HEAD: usize = 1 << 20;
 const LOG_TAIL: usize = 12 << 20;
-
-/// `data` as raw Deflate (ZIP method 8) when that is smaller, else `None`
-/// (the entry is stored as it is). Logs shrink about tenfold
-/// (gamingwithhomie/larp #3613).
-fn deflated(data: &[u8]) -> Option<Vec<u8>> {
-    let mut out = vec![0u8; zlib_rs::compress_bound(data.len())];
-    let config = zlib_rs::DeflateConfig { window_bits: -15, ..zlib_rs::DeflateConfig::new(6) };
-    let (packed, code) = zlib_rs::compress_slice(&mut out, data, config);
-    (code == zlib_rs::ReturnCode::Ok && packed.len() < data.len()).then(|| packed.to_vec())
-}
-
-/// A ZIP of `(name, bytes)`, in memory: each entry stored uncompressed, or
-/// deflated where that is smaller, with the central directory and end record
-/// after them. The bytes are exactly the file [`run`] writes.
-fn zip_bytes(entries: &[(String, Vec<u8>)]) -> Vec<u8> {
-    let mut out = Vec::new();
-    let mut central = Vec::new();
-    let mut offset = 0u32;
-    for (name, data) in entries {
-        let crc = crc32(data);
-        let size = data.len() as u32;
-        let name_bytes = name.as_bytes();
-        let packed = deflated(data);
-        let (method, body) = match &packed {
-            Some(p) => (8u16, p.as_slice()),
-            None => (0u16, data.as_slice()),
-        };
-        let packed_size = body.len() as u32;
-        let mut local = Vec::with_capacity(30 + name_bytes.len());
-        local.extend_from_slice(&0x0403_4B50u32.to_le_bytes()); // local file header
-        local.extend_from_slice(&20u16.to_le_bytes()); // version needed
-        local.extend_from_slice(&0u16.to_le_bytes()); // flags
-        local.extend_from_slice(&method.to_le_bytes()); // 0 = Store, 8 = Deflate
-        local.extend_from_slice(&0u16.to_le_bytes()); // mod time
-        local.extend_from_slice(&0u16.to_le_bytes()); // mod date
-        local.extend_from_slice(&crc.to_le_bytes());
-        local.extend_from_slice(&packed_size.to_le_bytes());
-        local.extend_from_slice(&size.to_le_bytes());
-        local.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
-        local.extend_from_slice(&0u16.to_le_bytes()); // extra len
-        local.extend_from_slice(name_bytes);
-        out.extend_from_slice(&local);
-        out.extend_from_slice(body);
-        central.extend_from_slice(&0x0201_4B50u32.to_le_bytes()); // central directory
-        central.extend_from_slice(&20u16.to_le_bytes()); // version made by
-        central.extend_from_slice(&20u16.to_le_bytes()); // version needed
-        central.extend_from_slice(&0u16.to_le_bytes()); // flags
-        central.extend_from_slice(&method.to_le_bytes()); // 0 = Store, 8 = Deflate
-        central.extend_from_slice(&0u16.to_le_bytes()); // mod time
-        central.extend_from_slice(&0u16.to_le_bytes()); // mod date
-        central.extend_from_slice(&crc.to_le_bytes());
-        central.extend_from_slice(&packed_size.to_le_bytes());
-        central.extend_from_slice(&size.to_le_bytes());
-        central.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
-        central.extend_from_slice(&0u16.to_le_bytes()); // extra len
-        central.extend_from_slice(&0u16.to_le_bytes()); // comment len
-        central.extend_from_slice(&0u16.to_le_bytes()); // disk start
-        central.extend_from_slice(&0u16.to_le_bytes()); // internal attrs
-        central.extend_from_slice(&0u32.to_le_bytes()); // external attrs
-        central.extend_from_slice(&offset.to_le_bytes());
-        central.extend_from_slice(name_bytes);
-        offset = offset.wrapping_add((local.len() + body.len()) as u32);
-    }
-    let central_at = offset;
-    let central_size = central.len() as u32;
-    out.extend_from_slice(&central);
-    let count = entries.len() as u16;
-    out.extend_from_slice(&0x0605_4B50u32.to_le_bytes()); // end of central directory
-    out.extend_from_slice(&0u16.to_le_bytes()); // this disk
-    out.extend_from_slice(&0u16.to_le_bytes()); // disk with the directory
-    out.extend_from_slice(&count.to_le_bytes());
-    out.extend_from_slice(&count.to_le_bytes());
-    out.extend_from_slice(&central_size.to_le_bytes());
-    out.extend_from_slice(&central_at.to_le_bytes());
-    out.extend_from_slice(&0u16.to_le_bytes()); // comment len
-    out
-}
-
-/// The ZIP's CRC-32 of `data` (polynomial `0xEDB8_8320`, as the format asks).
-fn crc32(data: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFFu32;
-    for &byte in data {
-        crc ^= u32::from(byte);
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
-        }
-    }
-    !crc
-}
 
 /// `text` with an ASCII `from` replaced by `to`, ignoring case (Windows
 /// shows the same path in either case).
@@ -472,6 +384,7 @@ pub fn run(out: Option<PathBuf>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pack_zip::crc32;
 
     /// The ZIP a reader sees: every local header's name and data, from the
     /// end record's offsets.

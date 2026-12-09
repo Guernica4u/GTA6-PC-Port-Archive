@@ -393,6 +393,42 @@ pub fn probe_preferred_adapter() -> Option<AdapterInfo> {
     }
 }
 
+/// The preferred adapter's user-mode driver version, as Windows counts it
+/// (`IDXGIAdapter::CheckInterfaceSupport`), without creating a D3D12 device.
+/// The host pipeline library's file names carry the same number, so a
+/// warm-cache pack can name the driver it was made with.
+pub fn probe_preferred_driver_version() -> Option<u64> {
+    let wanted = probe_preferred_adapter()?;
+    // SAFETY: plain read-only DXGI enumeration and a version query.
+    unsafe {
+        let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?;
+        for index in 0.. {
+            let Ok(adapter) = factory.EnumAdapters1(index) else {
+                break;
+            };
+            let Ok(desc) = adapter.GetDesc1() else {
+                continue;
+            };
+            if desc.VendorId != wanted.vendor_id || desc.DeviceId != wanted.device_id {
+                continue;
+            }
+            let name = String::from_utf16_lossy(&desc.Description)
+                .trim_end_matches('\0')
+                .trim()
+                .to_owned();
+            if name != wanted.name {
+                continue;
+            }
+            return adapter
+                .CheckInterfaceSupport(&IDXGIDevice::IID)
+                .ok()
+                .filter(|version| *version > 0)
+                .map(|version| version as u64);
+        }
+    }
+    None
+}
+
 /// Enumerates all unique hardware (non-software) D3D12 DXGI adapters on this
 /// machine, sorted by dedicated VRAM descending (discrete GPUs first).
 pub fn probe_all_adapters() -> Vec<AdapterInfo> {

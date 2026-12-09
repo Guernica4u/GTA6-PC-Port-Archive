@@ -26,6 +26,7 @@ use windows_sys::Win32::Networking::WinHttp::{
 };
 
 use super::{CANCELLED, Progress, wide, window};
+use crate::pack_zip::{ZipEntry, extract_entry_bytes_with_limit, parse_zip_directory};
 
 const ARCHIVE_HOST: &str = "github.com";
 const ARCHIVE_PATH: &str = "/ReTerryDavis/stuff/archive/refs/heads/main.zip";
@@ -363,146 +364,6 @@ fn classify_entry(name: &str) -> Option<Target> {
     }
 }
 
-pub(super) struct ZipEntry<'a> {
-    pub(super) name: &'a str,
-    method: u16,
-    comp_size: usize,
-    uncomp_size: usize,
-    local_header_offset: usize,
-}
-
-fn read_u16(b: &[u8], at: usize) -> Option<u16> {
-    Some(u16::from_le_bytes(b.get(at..at + 2)?.try_into().ok()?))
-}
-
-fn read_u32(b: &[u8], at: usize) -> Option<u32> {
-    Some(u32::from_le_bytes(b.get(at..at + 4)?.try_into().ok()?))
-}
-
-/// Parses the ZIP End of Central Directory and returns all Central Directory
-/// entries (using Central Directory sizes so data-descriptor entries work).
-pub(super) fn parse_zip_directory(data: &[u8]) -> Result<Vec<ZipEntry<'_>>> {
-    if data.len() < 22 {
-        bail!("zip archive truncated");
-    }
-    // Search backward for End of Central Directory signature `PK\x05\x06`
-    // within the last 65,557 bytes (max comment length + 22).
-    let min_pos = data.len().saturating_sub(65_557);
-    let eocd = (min_pos..=data.len() - 22)
-        .rev()
-        .find(|&i| data.get(i..i + 4) == Some(b"PK\x05\x06"))
-        .context("missing ZIP end-of-central-directory signature")?;
-
-    let entry_count = read_u16(data, eocd + 10).context("bad EOCD count")? as usize;
-    let cd_size = read_u32(data, eocd + 12).context("bad EOCD size")? as usize;
-    let cd_offset = read_u32(data, eocd + 16).context("bad EOCD offset")? as usize;
-    let cd_end = cd_offset.checked_add(cd_size).context("CD overflow")?;
-    if cd_end > data.len() {
-        bail!("ZIP central directory out of bounds");
-    }
-
-    let mut entries = Vec::with_capacity(entry_count.min(256));
-    let mut pos = cd_offset;
-    for _ in 0..entry_count {
-        if pos + 46 > cd_end || data.get(pos..pos + 4) != Some(b"PK\x01\x02") {
-            bail!("malformed ZIP central directory header");
-        }
-        let method = read_u16(data, pos + 10).context("method")?;
-        let comp_size = read_u32(data, pos + 20).context("comp_size")? as usize;
-        let uncomp_size = read_u32(data, pos + 24).context("uncomp_size")? as usize;
-        let name_len = read_u16(data, pos + 28).context("name_len")? as usize;
-        let extra_len = read_u16(data, pos + 30).context("extra_len")? as usize;
-        let comment_len = read_u16(data, pos + 32).context("comment_len")? as usize;
-        let local_header_offset = read_u32(data, pos + 42).context("local_offset")? as usize;
-
-        let name_start = pos + 46;
-        let name_end = name_start.checked_add(name_len).context("name overflow")?;
-        if name_end > cd_end {
-            bail!("ZIP entry name out of bounds");
-        }
-        if let Ok(name) = std::str::from_utf8(&data[name_start..name_end]) {
-            entries.push(ZipEntry {
-                name,
-                method,
-                comp_size,
-                uncomp_size,
-                local_header_offset,
-            });
-        }
-        pos = name_end
-            .checked_add(extra_len)
-            .and_then(|p| p.checked_add(comment_len))
-            .context("CD advance overflow")?;
-    }
-    Ok(entries)
-}
-
-pub(super) fn extract_entry_bytes_with_limit(
-    data: &[u8],
-    entry: &ZipEntry<'_>,
-    max_entry_bytes: usize,
-) -> Result<Vec<u8>> {
-    if entry.uncomp_size > max_entry_bytes {
-        bail!("entry {} exceeds size limit ({} bytes)", entry.name, entry.uncomp_size);
-    }
-    let lh = entry.local_header_offset;
-    if lh + 30 > data.len() || data.get(lh..lh + 4) != Some(b"PK\x03\x04") {
-        bail!("bad local header for {}", entry.name);
-    }
-    let name_len = read_u16(data, lh + 26).context("local name_len")? as usize;
-    let extra_len = read_u16(data, lh + 28).context("local extra_len")? as usize;
-    let payload_start = lh
-        .checked_add(30)
-        .and_then(|p| p.checked_add(name_len))
-        .and_then(|p| p.checked_add(extra_len))
-        .context("local payload overflow")?;
-    let payload_end = payload_start.checked_add(entry.comp_size).context("payload end overflow")?;
-    let compressed = data.get(payload_start..payload_end).context("entry payload truncated")?;
-
-    match entry.method {
-        0 => Ok(compressed.to_vec()),
-        8 => inflate_raw(compressed, entry.uncomp_size, max_entry_bytes, entry.name),
-        other => bail!("unsupported ZIP compression method {other} for {}", entry.name),
-    }
-}
-
-fn extract_entry_bytes(data: &[u8], entry: &ZipEntry<'_>) -> Result<Vec<u8>> {
-    extract_entry_bytes_with_limit(data, entry, MAX_ENTRY_BYTES)
-}
-
-fn inflate_raw(compressed: &[u8], expected_len: usize, max_entry_bytes: usize, name: &str) -> Result<Vec<u8>> {
-    // Raw RFC 1951 deflate stream (no zlib wrapper header).
-    let mut state = zlib_rs::Inflate::new(false, 15);
-    let mut out = vec![0u8; expected_len.max(1)];
-    let mut in_pos = 0usize;
-    let mut out_pos = 0usize;
-    loop {
-        if out_pos == out.len() {
-            let next = out.len().saturating_mul(2).min(max_entry_bytes);
-            if next == out.len() {
-                bail!("decompressed size exceeded limit for {name}");
-            }
-            out.resize(next, 0);
-        }
-        let status = state
-            .decompress(&compressed[in_pos..], &mut out[out_pos..], zlib_rs::InflateFlush::NoFlush)
-            .map_err(|rc| anyhow::anyhow!("deflate error {rc:?} extracting {name}"))?;
-        let next_in = state.total_in() as usize;
-        let next_out = state.total_out() as usize;
-        match status {
-            zlib_rs::Status::StreamEnd => {
-                out.truncate(next_out);
-                return Ok(out);
-            }
-            zlib_rs::Status::Ok | zlib_rs::Status::BufError if next_in != in_pos || next_out != out_pos => {
-                in_pos = next_in;
-                out_pos = next_out;
-            }
-            other => bail!("unexpected deflate status {other:?} extracting {name}"),
-        }
-    }
-}
-
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -539,7 +400,7 @@ where
         if CANCELLED.load(Ordering::Acquire) {
             bail!("cancelled");
         }
-        let bytes = extract_entry_bytes(zip_bytes, entry)?;
+        let bytes = extract_entry_bytes_with_limit(zip_bytes, entry, MAX_ENTRY_BYTES)?;
         match target {
             Target::List => {
                 let text = std::str::from_utf8(&bytes).context("achievements-list.txt is not UTF-8")?;

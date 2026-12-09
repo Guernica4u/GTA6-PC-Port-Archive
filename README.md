@@ -611,6 +611,7 @@ frame generation (FSR / DLSS) works on the HDR10 swap chain.
 | Crash records & minidumps (`VICTORY_HANG_DUMP`, `VICTORY_DUMP=0\|full`) | `%LOCALAPPDATA%\revictory\data\<title id>\` |
 | Overlay & launcher settings | `%LOCALAPPDATA%\revictory\overlay.txt` / `launcher.txt` |
 | Shader & pipeline caches | `cache_dir` in `victory.toml` (default `%LOCALAPPDATA%\revictory\cache`) |
+| Warm-cache pack (`victory pack-export <file.zip> [--cache <dir>]`, `victory pack-import <file.zip> [--cache <dir>] [--force]`) | A `.zip` of the cache's warm files — `pipelines/` (`known-pipelines.bin`, `known-shaders.bin`, `host-pipelines*.bin`/`.next` with their `.translator` files, `early-pipelines.txt`, `warm-done.txt`, `warm-bad.txt`, `slow-pipelines.txt`, `static-samplers.txt`) and `shaders/` (`last-build.txt`, `shaders-pack.bin`, the translated shader entries) — plus a `pack.json` naming the app version, GPU adapter, driver version, cache format and every file's size and BLAKE3. One pack is for one GPU and driver (2 GiB per file and in all); `pack-import` validates every entry before touching the cache, refuses another GPU or driver unless `--force`, and keeps the files it replaces as `*.bak-<unix>` |
 
 **Troubleshooting checklist:**
 

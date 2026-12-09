@@ -15,6 +15,8 @@ mod inspect;
 mod launcher;
 #[cfg(windows)]
 mod mods;
+mod pack;
+mod pack_zip;
 #[cfg(windows)]
 mod phone_yt;
 #[cfg(windows)]
@@ -436,6 +438,33 @@ enum Command {
         #[arg(long)]
         out: Option<PathBuf>,
     },
+    /// Bundle the warm shader & pipeline caches into one `.zip` another PC
+    /// with the same GPU and driver can import (`pack-import`): the host
+    /// pipeline library blobs with their translator files, `known-pipelines.bin`
+    /// and its shaders, the warm manifests, and the translated shader cache,
+    /// with a `pack.json` naming the GPU, driver and app version and every
+    /// file's size and BLAKE3.
+    PackExport {
+        /// The `.zip` to write (outside the repository).
+        file: PathBuf,
+        /// Cache folder to read (default: `cache_dir` from `victory.toml`).
+        #[arg(long)]
+        cache: Option<PathBuf>,
+    },
+    /// Import a pack made by `pack-export` into the cache, backing up every
+    /// cache file it replaces as `<name>.bak-<unix>`. Validates every entry
+    /// (names, sizes, BLAKE3, format version) before touching the cache, and
+    /// refuses a pack made on another GPU or driver unless `--force` is given.
+    PackImport {
+        /// The `.zip` to read.
+        file: PathBuf,
+        /// Cache folder to write (default: `cache_dir` from `victory.toml`).
+        #[arg(long)]
+        cache: Option<PathBuf>,
+        /// Import a pack made on another GPU or driver anyway.
+        #[arg(long)]
+        force: bool,
+    },
     /// Import a save made by the PS5 version of the title as a save slot (experimental).
     ///
     /// Takes the readable `ASAV` save file from the PS5's save folder (the one the game has
@@ -668,6 +697,10 @@ fn main() -> Result<()> {
         Command::ImportPs5Save { file, slot, replace } => import_ps5_save(&file, slot, replace),
         Command::Config => show_config(),
         Command::ZipLogs { out } => ziplogs::run(out),
+        Command::PackExport { file, cache } => pack::export(&file, cache.as_deref()),
+        Command::PackImport { file, cache, force } => {
+            pack::import(&file, cache.as_deref(), force)
+        }
         Command::Verify { dir, verbose } => verify::run(dir, verbose),
     }
 }
