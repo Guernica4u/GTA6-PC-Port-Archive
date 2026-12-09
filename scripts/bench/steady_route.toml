@@ -45,6 +45,17 @@ free_move_s = 1.5
 type = "wait"
 seconds = 1.5
 
+# The turn the user accepted: 90 degrees right, then the drag goes along the street.
+[[step]]
+type = "hold"
+name = "turn_away_from_wall"
+seconds = 1.5
+rx = 1.0
+
+[[step]]
+type = "wait"
+seconds = 0.5
+
 [[step]]
 type = "measure"
 name = "steady_idle"
