@@ -1,0 +1,12 @@
+[Unit]
+Description=Build PortWatch from GitHub when main changes
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=deploy
+Group=deploy
+ExecStart=/usr/local/bin/portwatch-update
+TimeoutStartSec=300
+Nice=10

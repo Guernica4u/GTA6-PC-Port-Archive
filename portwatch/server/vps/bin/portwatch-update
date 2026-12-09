@@ -1,0 +1,51 @@
+#!/bin/bash
+# Pulls github.com/4lwayz/portwatch-vi and, when main has moved, builds the site the same way
+# .github/workflows/pages.yml does, then switches /srv/portwatch/current to the new build.
+# Runs as the "deploy" user every 2 minutes (portwatch-update.timer). --force rebuilds anyway.
+set -euo pipefail
+BASE=/srv/portwatch
+REPO=https://github.com/4lwayz/portwatch-vi.git
+cd "$BASE"
+[ -d repo/.git ] || git clone -q --depth 20 --branch main "$REPO" repo
+cd repo
+git fetch -q --depth 20 origin main
+NEW=$(git rev-parse FETCH_HEAD)
+CUR=$(cat "$BASE/built" 2>/dev/null || true)
+if [ "$NEW" = "$CUR" ] && [ "${1:-}" != "--force" ]; then exit 0; fi
+git reset -q --hard "$NEW"
+git clean -qfd
+
+OUT="$BASE/releases/$NEW"
+TMP="$OUT.tmp"
+rm -rf "$TMP"; mkdir -p "$TMP"
+cp -r index.html assets data lab fps mods "$TMP/"
+rm -f "$TMP/lab/sim.html" "$TMP/assets/js/lab-sim.js"   # the Lab simulator stays off the live site
+cp google*.html "$TMP/"                                  # Google Search Console ownership file
+node scripts/build-site.mjs "$TMP" | tail -1
+# ?v= follows the CSS and JS content, not the commit, so browsers keep them across the frequent data commits.
+v=$(cat assets/css/*.css assets/js/*.js | sha256sum | cut -c1-8)
+find "$TMP" -name '*.html' -exec sed -i -E "s#(assets/(css|js)/[A-Za-z0-9_-]+\.(css|js))([\"'])#\1?v=$v\4#g" {} +
+sed -i -E "s#(from '\./[A-Za-z0-9_-]+\.js)'#\1?v=$v'#g" "$TMP"/assets/js/*.js
+{ grep -rlZ --include='*.html' --include='*.xml' --include='*.json' 'https://4lwayz.github.io/portwatch-vi/' "$TMP" || true; } \
+  | xargs -0 -r sed -i 's#https://4lwayz\.github\.io/portwatch-vi/#https://portwatch-vi.xyz/#g'
+# Unchanged files keep their dates (so browsers get 304s); .gz/.br copies and AVIF/WebP images for nginx.
+nice node server/finish-release.mjs "$TMP" "$BASE/current"
+rm -rf "$OUT"; mv "$TMP" "$OUT"
+ln -sfn "$OUT" "$BASE/current.new" && mv -T "$BASE/current.new" "$BASE/current"
+
+# The Lab API (portwatch-lab.service, server/lab-server.mjs) runs its own copy of server/, functions/ and
+# assets/js/. Copy them only when they changed; writing lab-hash makes portwatch-lab-restart.path restart it.
+LABHASH=$(cat package.json server/*.mjs functions/api/*.js functions/api/lab/*.js assets/js/*.js | sha256sum | cut -c1-16)
+if [ "$LABHASH" != "$(cat "$BASE/lab-hash" 2>/dev/null || true)" ]; then
+  LAB="$BASE/lab/$NEW"
+  rm -rf "$LAB.tmp"; mkdir -p "$LAB.tmp/assets"
+  cp -r package.json server functions "$LAB.tmp/"; cp -r assets/js "$LAB.tmp/assets/"
+  rm -rf "$LAB"; mv "$LAB.tmp" "$LAB"
+  ln -sfn "$LAB" "$BASE/lab-current.new" && mv -T "$BASE/lab-current.new" "$BASE/lab-current"
+  echo "$LABHASH" > "$BASE/lab-hash"
+  ls -1dt "$BASE"/lab/*/ | tail -n +4 | xargs -r rm -rf   # keep the last 3
+  echo "lab code: ${NEW::8}"
+fi
+echo "$NEW" > "$BASE/built"
+ls -1dt "$BASE"/releases/*/ | tail -n +6 | xargs -r rm -rf   # keep the last 5 builds
+echo "live: ${NEW::8}"

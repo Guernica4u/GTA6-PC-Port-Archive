@@ -451,8 +451,7 @@ async function loadLive() {
 readHash();
 if (location.hash.includes('error=')) flash(decodeURIComponent(location.hash.split('error=')[1] || ''), true);
 // The repo details, and the race (data/community.json) so each card's port pills follow the board's order.
-const ts = Math.floor(Date.now() / 6e4);
-const readJson = (url) => fetch(`${url}?ts=${ts}`, { cache: 'no-cache' }).then((r) => (r.ok ? r.json() : null)).catch(() => null);
+const readJson = (url) => fetch(url, { cache: 'no-cache' }).then((r) => (r.ok ? r.json() : null)).catch(() => null);
 const [file, community] = await Promise.all([readJson('../data/mods.json'), readJson('../data/community.json')]);
 state.file = file;
 state.rank = boardRank(community);

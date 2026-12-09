@@ -1,0 +1,23 @@
+[Unit]
+Description=PortWatch Lab API (server/lab-server.mjs, Node + SQLite)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=lab
+Group=lab
+EnvironmentFile=/etc/portwatch-lab.env
+Environment=NODE_ENV=production LAB_DB_PATH=/srv/lab/data/lab.db SITE_ROOT=/srv/portwatch/current PORT=8787
+WorkingDirectory=/srv/lab
+ExecStart=/usr/bin/node --disable-warning=ExperimentalWarning /srv/portwatch/lab-current/server/lab-server.mjs
+Restart=always
+RestartSec=2
+MemoryMax=450M
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/srv/lab/data
+
+[Install]
+WantedBy=multi-user.target

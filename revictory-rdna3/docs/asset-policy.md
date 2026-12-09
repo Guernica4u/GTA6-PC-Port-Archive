@@ -41,7 +41,7 @@ Each is listed by exact path, with a reason, in `xtask/src/policy.rs`, and
 with its licence in [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md).
 None of them is covered by the repository's licence.
 
-* `crates/victory-formats/src/bcpack-tables.bin` (about 78 KB): the
+* `crates/larp-formats/src/bcpack-tables.bin` (about 78 KB): the
   constant tables of the BCPack format (entropy models, index rank tables,
   control codes, per-format dictionaries). A BCPack stream cannot be decoded
   without exactly these tables and they cannot be derived, so they ship by
@@ -56,11 +56,20 @@ None of them is covered by the repository's licence.
   licence: object code only, inside this application, never as a stand-alone
   download) so that DLSS works on NVIDIA RTX cards without a separate SDK
   download (2026-12-02).
-* `apps/victory/assets/background.jpg` and `logo.png`: the launcher's
-  artwork, from upstream ReVIctory.
+* `apps/larp/assets/background.jpg`: the launcher's artwork, from upstream
+  ReVIctory.
 
 `victory.exe` embeds the `bin/` files, so a release download carries them
 too, with the same notices.
+
+## Our own files of other types
+
+Files we wrote whose type the allowlist does not take otherwise, listed by
+exact path in `ALLOWED_PATHS` in `xtask/src/policy.rs`. Only the type check
+is waived: the size, signature and embedded-data checks still run on them.
+
+* `apps/larp/assets/guide.html`: the setup guide page (#115), text and a
+  small language-switch script (2026-12-09).
 
 ## Where data lives
 

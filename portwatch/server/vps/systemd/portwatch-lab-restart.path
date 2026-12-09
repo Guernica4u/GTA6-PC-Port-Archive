@@ -1,0 +1,8 @@
+[Unit]
+Description=Restart the Lab API when portwatch-update copies new Lab code
+
+[Path]
+PathChanged=/srv/portwatch/lab-hash
+
+[Install]
+WantedBy=multi-user.target

@@ -48,6 +48,14 @@ const EXCEPTIONS: &[(&str, &str)] = &[
     ),
 ];
 
+/// Our own files of a type the allowlist does not take otherwise, by exact
+/// path, with a reason. Only the type check is waived for them: the size,
+/// signature and embedded-data checks still run (unlike [`EXCEPTIONS`]).
+const ALLOWED_PATHS: &[(&str, &str)] = &[(
+    "apps/larp/assets/guide.html",
+    "the setup guide page we wrote (#115): text and a small script, no embedded data (owner's decision, 2026-12-09)",
+)];
+
 /// Signatures of formats that must never be committed.
 const FORBIDDEN_MAGIC: &[(&[u8], &str)] = &[
     (b"MZ", "PE executable"),
@@ -163,6 +171,7 @@ pub fn check(path: &str, content: &[u8]) -> Vec<String> {
     let name = path.rsplit('/').next().unwrap_or(path);
     let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase());
     let allowed = ALLOWED_NAMES.contains(&name)
+        || ALLOWED_PATHS.iter().any(|(p, _)| *p == path)
         || ext
             .as_deref()
             .is_some_and(|e| ALLOWED_EXTENSIONS.contains(&e));
@@ -267,6 +276,27 @@ mod tests {
             !check("a.rs", &vec![b'a'; 600 * 1024]).is_empty(),
             "too big"
         );
+    }
+
+    /// A path on [`super::ALLOWED_PATHS`] waives the type check and nothing
+    /// else: a data URI pasted into the guide is still refused.
+    #[test]
+    fn allowed_paths_keep_the_content_checks() {
+        let guide = "apps/larp/assets/guide.html";
+        assert!(check(guide, b"<!doctype html>
+<p>Hello</p>
+").is_empty());
+        assert!(
+            !check("apps/larp/assets/other.html", b"<p>Hello</p>
+").is_empty(),
+            "only the listed path"
+        );
+        const B64: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let run: String = synthetic(600).map(|i| B64[i as usize % 64] as char).collect();
+        let page = format!("<img src=\"data:image/png;base64,{run}\">
+");
+        assert!(!check(guide, page.as_bytes()).is_empty(), "embedded base64 passed");
+        assert!(!check(guide, &vec![b'a'; 800 * 1024]).is_empty(), "too big");
     }
 
     #[test]

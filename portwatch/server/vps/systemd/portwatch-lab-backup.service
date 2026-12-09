@@ -1,0 +1,9 @@
+[Unit]
+Description=Back up the PortWatch Lab database
+
+[Service]
+Type=oneshot
+User=lab
+Group=lab
+Nice=10
+ExecStart=/usr/local/bin/portwatch-lab-backup

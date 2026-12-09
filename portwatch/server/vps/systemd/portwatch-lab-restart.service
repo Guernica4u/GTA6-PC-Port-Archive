@@ -1,0 +1,6 @@
+[Unit]
+Description=Restart the Lab API after a code change
+
+[Service]
+Type=oneshot
+ExecStart=/bin/systemctl restart portwatch-lab.service

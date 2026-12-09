@@ -95,7 +95,7 @@ async function load() {
       ? getJson('../api/lab/me').then((m) => { labAnswered(); return m; }).catch((e) => ({ signedIn: false, offline: e.message }))
       : { signedIn: false },
     getJson('../api/lab/builds').catch((e) => ({ builds: [], offline: e.message })),
-    getJson(`../data/community.json?ts=${Math.floor(Date.now() / 6e4)}`).catch(() => null),
+    getJson(`../data/community.json`).catch(() => null),
   ]);
   // Signed-out visitors skip /me, so a failed builds call is what tells them the API is down.
   if (!me.signedIn && builds.offline) me.offline ||= builds.offline;
