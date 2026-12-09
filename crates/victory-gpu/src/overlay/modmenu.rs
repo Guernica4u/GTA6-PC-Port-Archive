@@ -1981,6 +1981,14 @@ fn truncate_label(s: &str, max_chars: usize) -> String {
 mod tests {
     use super::*;
 
+    /// The menu's state is the process's, and the tests run in parallel: the
+    /// ones that open, move, draw or rebind it take turns, or one resets it
+    /// under another.
+    fn shared() -> std::sync::MutexGuard<'static, ()> {
+        static SHARED: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        SHARED.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     #[test]
     fn bind_format_and_parse_roundtrip() {
         assert_eq!(format_bind(btn::DEFAULT_TOGGLE), "LB + D-Pad Right");
@@ -1995,6 +2003,7 @@ mod tests {
 
     #[test]
     fn bind_capture_supports_single_button_and_two_button_combo() {
+        let _shared = shared();
         let prev = bind_mask();
 
         // Single button: must wait for release first if already held.
@@ -2026,6 +2035,7 @@ mod tests {
 
     #[test]
     fn navigation_stack_and_scrolling_work() {
+        let _shared = shared();
         ENABLED.store(true, Ordering::Relaxed);
         set_open(true);
         with_state(|st| *st = ModMenuState::default());
@@ -2057,6 +2067,7 @@ mod tests {
 
     #[test]
     fn draw_smoke_renders_root_and_submenus() {
+        let _shared = shared();
         ENABLED.store(true, Ordering::Relaxed);
         set_open(true);
         with_state(|st| *st = ModMenuState::default());
