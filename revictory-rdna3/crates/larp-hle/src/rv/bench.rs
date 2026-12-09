@@ -1187,24 +1187,65 @@ mod title {
         let vehicle = peek(base + PLAYER_VEHICLE, 8).unwrap_or(0) as usize;
         let (entity, kind) = if vehicle != 0 { (vehicle, "vehicle") } else { (ped, "ped") };
         let existing = read_mat34(entity).ok_or_else(|| format!("{kind} transform unreadable"))?;
+        let target = Mat34::for_teleport(&existing, x, y, z, heading);
+        set_matrix(base, entity, kind, &target)?;
+        let after = read_player_pose(base)
+            .map(|(p, _)| format!("({:.2}, {:.2}, {:.2}, hdg {:.1})", p.x, p.y, p.z, p.heading_deg))
+            .unwrap_or_else(|| "unreadable".to_owned());
+        Ok(format!("teleported {kind} to '{name}' requested=({x:.2}, {y:.2}, {z:.2}) actual={after}"))
+    }
+
+    /// Calls `entity`'s own `SetMatrix` (vtable `+0x170`) with `target`, once
+    /// the slot is seen to point into the game's image. On the game's update
+    /// or task queue only, with `entity` a live ped or vehicle.
+    fn set_matrix(base: usize, entity: usize, kind: &str, target: &Mat34) -> Result<(), String> {
         let vtable = peek(entity, 8).ok_or_else(|| format!("{kind} vtable unreadable"))? as usize;
         let set_matrix_addr = peek(vtable + SET_MATRIX_VTABLE_OFF, 8)
             .ok_or_else(|| format!("{kind} SetMatrix slot unreadable"))? as usize;
         if set_matrix_addr < base || set_matrix_addr >= base.saturating_add(MAX_IMAGE_SPAN) {
             return Err(format!("{kind} SetMatrix target {set_matrix_addr:#x} outside image"));
         }
-        let target = Mat34::for_teleport(&existing, x, y, z, heading);
         type SetMatrixFn = unsafe extern "system" fn(usize, *const Mat34, u8, u8, u8);
-        // SAFETY: `entity` is the live player ped/vehicle on the game's update phase,
-        // `target` is 16-byte aligned `Mat34`, and vtable +0x170 was verified in the image.
+        // SAFETY: `entity` is a live ped/vehicle on the game's update phase (the
+        // caller's promise), `target` is a 16-byte aligned `Mat34`, and vtable
+        // +0x170 was verified in the image.
         unsafe {
             let set_matrix = std::mem::transmute::<usize, SetMatrixFn>(set_matrix_addr);
-            set_matrix(entity, &target, 1, 1, 1);
+            set_matrix(entity, target, 1, 1, 1);
         }
-        let after = read_player_pose(base)
-            .map(|(p, _)| format!("({:.2}, {:.2}, {:.2}, hdg {:.1})", p.x, p.y, p.z, p.heading_deg))
-            .unwrap_or_else(|| "unreadable".to_owned());
-        Ok(format!("teleported {kind} to '{name}' requested=({x:.2}, {y:.2}, {z:.2}) actual={after}"))
+        Ok(())
+    }
+
+    /// The player's transform (their vehicle's when in one) and the vehicle's
+    /// address, 0 on foot. `None` while loading, or when the position hook is
+    /// not this build's.
+    pub(super) fn player_matrix() -> Option<(Mat34, usize)> {
+        let base = BASE.load(Relaxed);
+        if base == 0 || !VERIFIED.get().is_some_and(|v| v.player_ok) {
+            return None;
+        }
+        let ped = peek(base + PLAYER_PED, 8)? as usize;
+        if ped == 0 {
+            return None;
+        }
+        let vehicle = peek(base + PLAYER_VEHICLE, 8).unwrap_or(0) as usize;
+        let mat = read_mat34(if vehicle != 0 { vehicle } else { ped })?;
+        Some((mat, vehicle))
+    }
+
+    /// An entity's transform, read without calling the game.
+    pub(super) fn entity_matrix(entity: usize) -> Option<Mat34> {
+        read_mat34(entity)
+    }
+
+    /// Sets a live entity's transform through its own `SetMatrix`; on the
+    /// game's update or task queue only.
+    pub(super) fn set_entity_matrix(entity: usize, target: &Mat34) -> Result<(), String> {
+        let base = BASE.load(Relaxed);
+        if base == 0 || !VERIFIED.get().is_some_and(|v| v.teleport_ok) {
+            return Err("teleport hook not verified".to_owned());
+        }
+        set_matrix(base, entity, "entity", target)
     }
 
     fn run_env(base: usize, hour: Option<u32>, minute: u32, weather: Option<u32>) -> Result<String, String> {
@@ -2019,6 +2060,25 @@ pub(crate) fn tools_teleport_ok() -> bool {
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub(crate) fn tools_teleport(x: f32, y: f32, z: f32, heading: Option<f32>) -> Result<String, String> {
     title::tools_teleport(x, y, z, heading)
+}
+
+/// The player's transform (their vehicle's when in one) and the vehicle's
+/// address, 0 on foot; for co-op (`crate::rv::coop`).
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(crate) fn player_matrix() -> Option<(Mat34, usize)> {
+    title::player_matrix()
+}
+
+/// An entity's transform as it is in memory.
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(crate) fn entity_matrix(entity: usize) -> Option<Mat34> {
+    title::entity_matrix(entity)
+}
+
+/// Sets a live entity's transform; on the game's update or task queue.
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(crate) fn set_entity_matrix(entity: usize, target: &Mat34) -> Result<(), String> {
+    title::set_entity_matrix(entity, target)
 }
 
 /// Game task-queue call-in (`crate::rv::title::queue_hook`). Single atomic load when idle.

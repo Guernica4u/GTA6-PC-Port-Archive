@@ -21,6 +21,7 @@ engine is the v1 and v2 releases.
 - [Requirements](#requirements)
 - [Playing](#playing)
 - [In the game](#in-the-game)
+- [Co-op](#co-op)
 - [The launcher](#the-launcher)
 - [Settings and switches](#settings-and-switches)
 - [Files and folders](#files-and-folders)
@@ -86,6 +87,8 @@ the upscaler's render size matter most.
     immunity).
   - **F3** (or larp's F9): the performance panel.
   - larp's F10 menu and panels are drawn in the same look.
+- **Co-op** (new in v3.8.1): play in one lobby with friends, see them on a radar and in name tags,
+  chat, teleport to them, and see copies of their cars. See [Co-op](#co-op).
 - Everything larp v1.3.0 has: FSR 4 / 3.1 and DLSS upscaling and frame generation, hardware
   ray tracing, streaming memory, mouse and keyboard, DualSense / DualShock, button prompts,
   HDR10, the phone-call audio fix, reverb, 7 languages and more ([larp's README](docs/larp-README.md)).
@@ -299,6 +302,26 @@ it the way the launcher does.
 
 The drawer's **Quit game** and **Restart game** go through the game's own shutdown, so it saves
 first; restart starts it again from the launcher.
+
+## Co-op
+
+New in v3.8.1. Open **F1 → Online**. Nothing connects and no port opens until you host or join.
+
+- **With a room code (easiest).** Someone runs a relay: **Local relay** in the Online tab, or
+  `ReVictory-RDNA3.exe relay` on any PC or server (UDP 27019). The host presses **Create room**
+  and shares the 6-letter code; friends use **Join by room code** with the same relay address. A host
+  behind a router can point a UDP tunnel (for example Playit.gg) at port 27019; only the host
+  needs it. Rooms marked **Public** show in **Browse public lobbies**.
+- **On the same network or a VPN** (Tailscale, ZeroTier, Hamachi): the host presses **Host** under **Host on LAN / VPN**;
+  friends pick it under **Nearby LAN hosts** or join by the host's address (UDP 7788).
+- **Over the internet without a relay:** the host forwards UDP 7788 and friends join by address.
+
+In a lobby: a session bar at the top, friends on a radar, name tags over them, **T** for chat,
+**Teleport to** a friend, and the host can **Kick**. A friend in a car shows as a copy of that car
+moving with them (no driver inside). Everyone needs the same game version.
+
+Not synced yet: friends on foot are shown on the radar and in name tags only (no character in the
+world yet), and missions, traffic, weather and damage are each player's own.
 
 ## The launcher
 

@@ -1,6 +1,7 @@
 //! The overlay's input: the title's window procedure asks [`message`] first
 //! (`larp_hle::modules::lifecycle`). F1 (the drawer) and F3 (the performance
-//! panel) are taken there; while the menu is open every
+//! panel) are taken there, and T in a co-op lobby (the chat line,
+//! `super::coop`); while the menu or the chat line is open every
 //! keyboard and mouse message is kept from the title and queued for egui,
 //! and the cursor is the arrow (or what egui asks for).
 //!
@@ -8,7 +9,7 @@
 //! presenting thread looks at the keys and the cursor itself ([`poll`]).
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, AtomicU16, Ordering::Relaxed};
 
 use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
 use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
@@ -158,7 +159,32 @@ pub fn message(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> Option<is
             }
             return Some(0);
         }
-        if !super::captured() {
+        // The key that closed the drawer or the chat line, still held: its
+        // repeats and its release stay ours ([`hold_until_released`]).
+        let was = HELD.load(Relaxed);
+        let (held, swallow) = held_key(was, vk, key_up);
+        if held != was {
+            // (Only if the presenter did not hold another key meanwhile.)
+            let _ = HELD.compare_exchange(was, held, Relaxed, Relaxed);
+        }
+        if swallow {
+            return Some(0);
+        }
+        if key_down {
+            super::coop::key_went_down();
+        }
+        // T: the co-op chat line, while in a lobby and the keys are the
+        // title's (its character, which follows, is dropped).
+        const VK_T: u16 = 0x54;
+        if vk == VK_T
+            && msg == WM_KEYDOWN
+            && !repeat
+            && !super::has_input()
+            && super::coop::open_chat()
+        {
+            return Some(0);
+        }
+        if !super::has_input() {
             return None;
         }
         // Alt+F4 closes the game as ever (Windows sends it as a system key).
@@ -166,7 +192,14 @@ pub fn message(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> Option<is
         if msg == WM_SYSKEYDOWN && vk == VK_F4 {
             return None;
         }
+        // Esc closes the chat line (the drawer is shut while it is open).
+        if key_down && vk == VK_ESCAPE && super::coop::chat_open() && !super::menu_open() {
+            hold_until_released(VK_ESCAPE);
+            super::coop::close_chat();
+            return Some(0);
+        }
         if key_down && vk == VK_ESCAPE && !super::ui::wants_keyboard() {
+            hold_until_released(VK_ESCAPE);
             super::set_menu(false);
             return Some(0);
         }
@@ -180,7 +213,7 @@ pub fn message(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> Option<is
         );
         return Some(0);
     }
-    if !super::captured() {
+    if !super::has_input() {
         return None;
     }
     match msg {
@@ -232,6 +265,10 @@ pub fn message(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> Option<is
             Some(0)
         }
         WM_CHAR => {
+            // The character of the T that opened the chat line.
+            if super::coop::take_skipped_char() {
+                return Some(0);
+            }
             let unit = wparam as u16;
             if (0xD800..0xDC00).contains(&unit) {
                 HIGH.store(unit, Relaxed);
@@ -263,6 +300,46 @@ pub fn message(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> Option<is
         }
         _ => None,
     }
+}
+
+/// The key (a virtual key; 0 for none) that closed the drawer or the chat
+/// line and is still held. The title reads the keyboard on its own
+/// (`GetAsyncKeyState`, larp's GameInput poll), blocked only while
+/// [`super::captured`]: let go at once, it would see that key as a new
+/// press (Esc as its pause, Enter as A).
+static HELD: AtomicU16 = AtomicU16::new(0);
+
+/// Keeps the title from the key `vk` until it is let go: until then
+/// [`super::captured`] holds, and its repeats and release stay ours. Called
+/// before the drawer or the chat line closes on that key.
+pub(crate) fn hold_until_released(vk: u16) {
+    HELD.store(vk, Relaxed);
+}
+
+/// What a key message does to the held key `held`: the key held after it,
+/// and whether the message is ours (the held key's own repeats and
+/// release).
+fn held_key(held: u16, vk: u16, key_up: bool) -> (u16, bool) {
+    if held == 0 || vk != held {
+        return (held, false);
+    }
+    (if key_up { 0 } else { held }, true)
+}
+
+/// Whether a key that closed the drawer or the chat line is still held
+/// ([`hold_until_released`]). Its release message may never come (focus
+/// lost, say), so the key's own state is asked too: up, the hold ends.
+pub(crate) fn holding() -> bool {
+    let held = HELD.load(Relaxed);
+    if held == 0 {
+        return false;
+    }
+    // SAFETY: a plain query.
+    let down = unsafe { GetAsyncKeyState(i32::from(held)) } < 0;
+    if !down {
+        let _ = HELD.compare_exchange(held, 0, Relaxed, Relaxed);
+    }
+    down
 }
 
 /// The menu opened or closed: what was queued goes, and the window is asked
@@ -311,8 +388,11 @@ pub(crate) fn poll() {
         match (i, down) {
             (0, true) => super::set_menu(!super::menu_open()),
             (3, true) => crate::overlay::perf::toggle(),
-            (1, true) if super::captured() => super::set_menu(false),
-            (2, _) if super::captured() => {
+            (1, true) if super::has_input() => {
+                hold_until_released(VK_ESCAPE);
+                super::set_menu(false);
+            }
+            (2, _) if super::has_input() => {
                 let at = cursor_share(hwnd);
                 push(
                     Raw::Button {
@@ -326,7 +406,7 @@ pub(crate) fn poll() {
             _ => {}
         }
     }
-    if super::captured() {
+    if super::has_input() {
         let mut pos = POINT::default();
         // SAFETY: room for the answer.
         if unsafe { GetCursorPos(&mut pos) } != 0 {
@@ -455,5 +535,26 @@ mod tests {
     #[test]
     fn points_are_signed() {
         assert_eq!(point(((-5i32 as u16 as isize) << 16) | 12), (12, -5));
+    }
+
+    #[test]
+    fn the_closing_key_stays_ours_until_released() {
+        // Esc closed the chat line and is still down: its repeats are ours.
+        assert_eq!(held_key(VK_ESCAPE, VK_ESCAPE, false), (VK_ESCAPE, true));
+        // Its release is ours too, and ends the hold.
+        assert_eq!(held_key(VK_ESCAPE, VK_ESCAPE, true), (0, true));
+        // Other keys are not held back by it.
+        assert_eq!(held_key(VK_ESCAPE, 0x57, false), (VK_ESCAPE, false));
+        assert_eq!(held_key(VK_RETURN, VK_ESCAPE, true), (VK_RETURN, false));
+        // Nothing held: nothing is ours.
+        assert_eq!(held_key(0, VK_ESCAPE, true), (0, false));
+    }
+
+    #[test]
+    fn a_hold_on_a_key_not_down_ends_at_once() {
+        // (VK 0xFF is no key: never down.)
+        hold_until_released(0xFF);
+        assert!(!holding());
+        assert_eq!(HELD.load(Relaxed), 0);
     }
 }

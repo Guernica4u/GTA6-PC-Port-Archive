@@ -17283,6 +17283,11 @@ impl Host {
             .collect();
         let own = (desc.Width as u32, desc.Height);
         let (width, height) = crate::output_mode::for_planes(own, over.iter().map(|p| (p.2, p.3)));
+        // The swap chain's buffers: the picture's size, or the window's with
+        // `LARP_WINDOW_BUFFERS=1` (`planes::buffer_size`); frame generation
+        // keeps the picture's.
+        let buffer = crate::planes::buffer_size([width, height]);
+        let [bw, bh] = if crate::slfg::live() || crate::dlssfg::running().is_some() { [width, height] } else { buffer };
         if larp_core::NATIVE_OUTPUT.get() == Some(&own) {
             static FIRST: std::sync::Once = std::sync::Once::new();
             FIRST.call_once(|| println!("resolution     title presented a {}x{} primary plane", own.0, own.1));
@@ -17290,6 +17295,7 @@ impl Host {
         // The first plane is copied where it has the picture's size and no
         // exposure adjustment is active; otherwise it is drawn through `planes`.
         let whole = own == (width, height)
+            && (bw, bh) == (width, height)
             && !crate::planes::exposure_active()
             && crate::planes::aspect_viewport([width, height]).is_none();
         if !over.is_empty() {
@@ -17327,7 +17333,7 @@ impl Host {
             *presenter = None;
         }
         if presenter.is_none() {
-            *presenter = match self.presenter(width, height, format) {
+            *presenter = match self.presenter(bw, bh, format) {
                 Ok(p) => Some(p),
                 Err(e) => {
                     tracing::warn!(error = %e, "swap chain: not made");
@@ -17336,7 +17342,7 @@ impl Host {
             };
         }
         let p = presenter.as_mut()?;
-        if (p.width, p.height, p.format) != (width, height, format) {
+        if (p.width, p.height, p.format) != (bw, bh, format) {
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);
             crate::dlssfg::before_resize();
@@ -17344,19 +17350,21 @@ impl Host {
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
                 p.swap_chain
-                    .ResizeBuffers(buffers(), width, height, format, swap_chain_flags())
+                    .ResizeBuffers(buffers(), bw, bh, format, swap_chain_flags())
             };
             match resized {
                 Ok(()) => {
-                    (p.width, p.height, p.format) = (width, height, format);
+                    (p.width, p.height, p.format) = (bw, bh, format);
                     OUTPUT_SIZE.store(
-                        u64::from(width) << 32 | u64::from(height),
+                        u64::from(bw) << 32 | u64::from(bh),
                         Ordering::Relaxed,
                     );
                     crate::hdr::apply_swap_chain(&p.swap_chain, format);
                     tracing::info!(
-                        width,
-                        height,
+                        width = bw,
+                        height = bh,
+                        picture_width = width,
+                        picture_height = height,
                         format = format.0,
                         frame,
                         "swap chain: buffers made again for another size or format"
@@ -17364,7 +17372,7 @@ impl Host {
                     self.log_video_memory("right after the swap chain's buffers were made again");
                 }
                 Err(e) => {
-                    tracing::warn!(error = %e, width, height, "swap chain: not resized");
+                    tracing::warn!(error = %e, width = bw, height = bh, "swap chain: not resized");
                     return None;
                 }
             }
@@ -17436,10 +17444,10 @@ impl Host {
             if drawn {
                 to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
                 if !whole {
-                    crate::planes::record(self, list, &back, [width, height], format, texture, format, false);
+                    crate::planes::record(self, list, &back, [bw, bh], [width, height], format, texture, format, false);
                 }
                 for plane in &over {
-                    crate::planes::record(self, list, &back, [width, height], format, &plane.0.texture, plane.1, true);
+                    crate::planes::record(self, list, &back, [bw, bh], [width, height], format, &plane.0.texture, plane.1, true);
                 }
             }
             let capture = crate::capture::wanted(frame)
@@ -17464,7 +17472,7 @@ impl Host {
             // ReVictory's F1 drawer, if open (`crate::rv`).
             if drawer_shown
                 && let Some(kept) =
-                    crate::rv::panel::draw(self, list, &back, (width, height), format, D3D12_RESOURCE_STATE_COPY_DEST, false)
+                    crate::rv::panel::draw(self, list, &back, (bw, bh), format, D3D12_RESOURCE_STATE_COPY_DEST, false)
             {
                 for resource in &kept {
                     copy.keep(resource);
@@ -17472,7 +17480,7 @@ impl Host {
             }
             // The layer's panel over the frame, if one shows.
             let overlay =
-                if overlay_shown { crate::overlay::record(self, list, &back, format, width, height) } else { None };
+                if overlay_shown { crate::overlay::record(self, list, &back, format, bw, bh) } else { None };
             #[cfg(feature = "diagnostics")]
             let probe = if slot.is_some() { None } else { crate::capture::probe(&self.device, list, texture) };
             // Diagnostics: rows for the pass recorder's flash detector.

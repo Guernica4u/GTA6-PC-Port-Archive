@@ -330,20 +330,76 @@ fn aspect_viewport_for(buf: [u32; 2], win: [u32; 2]) -> Option<D3D12_VIEWPORT> {
     })
 }
 
-pub(crate) fn aspect_viewport(buf: [u32; 2]) -> Option<D3D12_VIEWPORT> {
+fn stretch() -> bool {
     static STRETCH: OnceLock<bool> = OnceLock::new();
-    if *STRETCH.get_or_init(|| std::env::var("LARP_STRETCH").is_ok_and(|v| v.trim() == "1")) {
+    *STRETCH.get_or_init(|| std::env::var("LARP_STRETCH").is_ok_and(|v| v.trim() == "1"))
+}
+
+pub(crate) fn aspect_viewport(buf: [u32; 2]) -> Option<D3D12_VIEWPORT> {
+    if stretch() {
         return None;
     }
     let win = crate::host::shown_client_size()?;
     aspect_viewport_for(buf, win)
 }
 
+/// `LARP_WINDOW_BUFFERS=1`: where the window has another shape than the
+/// picture, the swap chain's buffers are the window's size and the picture
+/// is drawn 1:1 in their middle ([`buffer_size`], [`picture_viewport`]),
+/// in place of a picture-sized buffer with bars that the window stretches
+/// (which on a 32:9 monitor showed a 2560x1440 picture 1280 pixels wide,
+/// doubled). Not with `LARP_STRETCH=1`.
+pub(crate) fn window_buffers() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_WINDOW_BUFFERS").is_ok_and(|v| v.trim() == "1")) && !stretch()
+}
+
+/// The swap chain's buffer size for a picture `picture` large: the window's
+/// client size with [`window_buffers`] where the window's shape differs
+/// from the picture's, else the picture's.
+pub(crate) fn buffer_size(picture: [u32; 2]) -> [u32; 2] {
+    if !window_buffers() {
+        return picture;
+    }
+    match crate::host::shown_client_size() {
+        Some(win) if aspect_viewport_for(picture, win).is_some() => win,
+        _ => picture,
+    }
+}
+
+/// Where a picture `picture` large is drawn in a buffer `buffer` large: the
+/// picture's own size in the middle where it fits (1:1, on whole pixels),
+/// else as large as fits at its shape.
+fn fit_viewport(picture: [u32; 2], buffer: [u32; 2]) -> D3D12_VIEWPORT {
+    let (pw, ph) = (picture[0].max(1) as f32, picture[1].max(1) as f32);
+    let (bw, bh) = (buffer[0] as f32, buffer[1] as f32);
+    let s = (bw / pw).min(bh / ph).min(1.0);
+    let (w, h) = ((pw * s).round(), (ph * s).round());
+    D3D12_VIEWPORT {
+        TopLeftX: ((bw - w) * 0.5).floor(),
+        TopLeftY: ((bh - h) * 0.5).floor(),
+        Width: w,
+        Height: h,
+        MinDepth: 0.0,
+        MaxDepth: 1.0,
+    }
+}
+
+/// The viewport the picture is drawn at in a back buffer `buffer` large:
+/// with window-sized buffers ([`buffer_size`]) the picture fitted into it,
+/// else [`aspect_viewport`] (bars for the window's stretch), `None` where
+/// the picture covers the buffer.
+pub(crate) fn picture_viewport(picture: [u32; 2], buffer: [u32; 2]) -> Option<D3D12_VIEWPORT> {
+    if picture == buffer { aspect_viewport(picture) } else { Some(fit_viewport(picture, buffer)) }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn record(
     host: &crate::host::Host,
     list: &ID3D12GraphicsCommandList,
     back: &ID3D12Resource,
     size: [u32; 2],
+    picture: [u32; 2],
     format: DXGI_FORMAT,
     plane: &ID3D12Resource,
     viewed: DXGI_FORMAT,
@@ -384,7 +440,7 @@ pub(crate) fn record(
         };
         let constants = [exposure_mul.to_bits(), paper_white.to_bits(), flags];
         list.SetGraphicsRoot32BitConstants(1, constants.len() as u32, constants.as_ptr().cast(), 0);
-        let window_viewport = aspect_viewport(size);
+        let window_viewport = picture_viewport(picture, size);
         let mut vp = window_viewport.unwrap_or(D3D12_VIEWPORT {
             TopLeftX: 0.0,
             TopLeftY: 0.0,
@@ -417,6 +473,18 @@ pub(crate) fn record(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_picture_sits_1_to_1_in_a_wider_buffer() {
+        let v = fit_viewport([2560, 1440], [5120, 1440]);
+        assert_eq!((v.TopLeftX, v.TopLeftY, v.Width, v.Height), (1280.0, 0.0, 2560.0, 1440.0));
+        // A window smaller than the picture: as large as fits.
+        let v = fit_viewport([2560, 1440], [2000, 1101]);
+        assert_eq!((v.Width, v.Height), (1957.0, 1101.0));
+        assert_eq!(v.TopLeftX, 21.0);
+        // The same picture and buffer: no viewport of its own.
+        assert!(picture_viewport([2560, 1440], [2560, 1440]).is_none());
+    }
 
     #[test]
     fn aspect_viewport_matches_16_9_and_letterboxes_16_10_and_21_9() {

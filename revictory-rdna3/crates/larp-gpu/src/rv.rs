@@ -11,9 +11,15 @@
 //! - `LARP_RV_OVERLAY_SCALE=<factor>` scales it (default 1; the size also
 //!   follows the picture's height: 1 at 1080 lines).
 //!
+//! - In a co-op lobby (`rv_coop`, the Online tab) a HUD shows while the
+//!   drawer is closed, and T opens a chat line that has the keyboard and the
+//!   mouse until Enter or Esc ([`coop`]).
+//!
 //! larp's own panels are elsewhere: its settings menu (F10) and its
-//! performance overlay (F9). Closed, a frame costs a look at one flag.
+//! performance overlay (F9). Closed, a frame costs a look at one flag (and,
+//! out of a lobby, one more).
 
+pub mod coop;
 pub mod feed;
 pub mod input;
 pub(crate) mod larp_panels;
@@ -90,25 +96,64 @@ pub(crate) fn menu_open() -> bool {
     enabled() && MENU.load(Relaxed)
 }
 
-/// Whether the drawer has the keyboard and the mouse: the title must not
-/// get them.
+/// Whether the drawer (or the co-op chat line) is open and takes the
+/// window's keyboard and mouse messages.
+pub(crate) fn has_input() -> bool {
+    MENU.load(Relaxed) || coop::chat_open()
+}
+
+/// Whether the drawer (or the co-op chat line) has the keyboard and the
+/// mouse: the title must not get them. It stays true while the Esc or Enter
+/// that closed one is still held ([`input::holding`]), so that the title
+/// does not take that key as a fresh press (Esc as its pause, Enter as A)
+/// the moment the overlay lets go.
 pub fn captured() -> bool {
-    MENU.load(Relaxed)
+    has_input() || input::holding()
+}
+
+/// larp's own settings menu (F10) is open, as larp's window procedure last
+/// told ([`set_larp_menu`]).
+static LARP_MENU: AtomicBool = AtomicBool::new(false);
+
+/// Tells the overlay whether larp's settings menu (F10) is open. Called by
+/// the title's window procedure before [`input::message`]: while it is
+/// open, T is the menu's (a key to bind, say) and the chat line does not
+/// open; it shuts the chat line if that is somehow open.
+pub fn set_larp_menu(open: bool) {
+    if LARP_MENU.swap(open, Relaxed) != open && open {
+        coop::close_chat();
+    }
+}
+
+/// Whether larp's settings menu (F10) is open ([`set_larp_menu`]).
+pub(crate) fn larp_menu_open() -> bool {
+    LARP_MENU.load(Relaxed)
 }
 
 /// The drawer could not be drawn (`panel::draw`): it stays shut for the run.
 static BROKEN: AtomicBool = AtomicBool::new(false);
 
 /// The drawer cannot be drawn this run: shut, and not opened again (it would
-/// take the keyboard and mouse with nothing on screen).
+/// take the keyboard and mouse with nothing on screen). The chat line is
+/// drawn by the same painter, so it shuts too.
 pub(crate) fn drawer_broken() {
     BROKEN.store(true, Relaxed);
+    coop::close_chat();
     set_menu(false);
+}
+
+/// Whether the overlay's painter failed this run: nothing of ours can be
+/// drawn, so nothing of ours may take the input.
+pub(crate) fn drawer_is_broken() -> bool {
+    BROKEN.load(Relaxed)
 }
 
 pub(crate) fn set_menu(open: bool) {
     if open && BROKEN.load(Relaxed) {
         return;
+    }
+    if open {
+        coop::close_chat();
     }
     if !enabled() || MENU.swap(open, Relaxed) == open {
         return;

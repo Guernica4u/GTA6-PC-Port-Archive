@@ -920,10 +920,21 @@ pub(crate) const CARD_INPUTS: &str = "layer: frame generation's copies of depth 
 
 /// The title's upscaler dispatch was answered on `list`, the host side of
 /// `title_list`: the frame's depth and motion vectors are copied where the
-/// dispatch stands, and its camera is read.
+/// dispatch stands, and its camera is read. In a co-op lobby the camera is
+/// read with frame generation off too, for the name tags over friends
+/// (`crate::rv::coop`).
 pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
     // Streamline's frame generation (`crate::slfg`) tags the same copies.
-    if generated_each() == 0 && !(crate::slfg::live() && asked() != 0) {
+    let generating = generated_each() != 0 || (crate::slfg::live() && asked() != 0);
+    let coop = rv_coop::connected();
+    if !generating && !coop {
+        return;
+    }
+    let camera = CAMERA_SOURCE.get().and_then(|read| read());
+    if coop {
+        coop_camera(camera.as_ref(), d);
+    }
+    if !generating {
         return;
     }
     let _zone = larp_tracy::zone!("frame generation: copy the frame's inputs");
@@ -965,7 +976,7 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
         depth_inverted: d.depth_inverted,
         vectors_jittered: d.vectors_jittered,
         vectors_at_output: d.vectors_at_output,
-        camera: CAMERA_SOURCE.get().and_then(|read| read()),
+        camera,
     };
     let key = title_list as usize;
     let mut pending = held(&PENDING);
@@ -977,6 +988,16 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
     }
     pending.push((key, inputs));
     PENDING_ANY.store(true, Relaxed);
+}
+
+/// Keeps the dispatch's camera for co-op's name tags if it is the title's
+/// camera for this dispatch ([`View::of_dispatch`]'s checks).
+fn coop_camera(camera: Option<&Camera>, d: &Dispatched) {
+    let Some(view) = camera.and_then(|c| View::of_dispatch(c, d.planes, d.fov, d.depth_inverted)) else {
+        return;
+    };
+    let [right, up, forward, at] = view.axes();
+    crate::rv::coop::camera_seen(crate::rv::coop::Shot { right, up, forward, at, fov: view.fov, aspect: view.aspect, near: view.near });
 }
 
 fn take_pending<T>(pending: &mut Vec<(usize, T)>, list: usize) -> Option<T> {
@@ -1477,10 +1498,10 @@ impl Presenting {
                 if !whole || !pictures.over.is_empty() {
                     to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
                     if !whole {
-                        crate::planes::record(host, list, &back, size, format, source, DXGI_FORMAT(pictures.made_for.2), false);
+                        crate::planes::record(host, list, &back, size, size, format, source, DXGI_FORMAT(pictures.made_for.2), false);
                     }
                     for (plane, viewed) in &pictures.over {
-                        crate::planes::record(host, list, &back, size, format, plane, *viewed, true);
+                        crate::planes::record(host, list, &back, size, size, format, plane, *viewed, true);
                     }
                 }
                 if crate::rv::panel::shown() {

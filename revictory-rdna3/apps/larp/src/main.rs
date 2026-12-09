@@ -81,6 +81,13 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Run a co-op relay: friends make and join lobbies on it by room code.
+    Relay {
+        /// Where to listen: `0.0.0.0:27019` (IPv4) or `[::]:27019` (IPv6 only on
+        /// Windows: IPv4 friends cannot reach it).
+        #[arg(long, default_value = "0.0.0.0:27019")]
+        bind: String,
+    },
     /// Summarise one PE image: headers, sections, imports, TLS, build id.
     Inspect {
         file: PathBuf,
@@ -314,6 +321,7 @@ fn main() -> Result<()> {
                 &title_args,
             )
         }
+        Command::Relay { bind } => rv_coop::run_relay(&bind).map_err(Into::into),
         Command::Config => show_config(),
         Command::ZipLogs => ziplogs::run(),
         #[cfg(windows)]

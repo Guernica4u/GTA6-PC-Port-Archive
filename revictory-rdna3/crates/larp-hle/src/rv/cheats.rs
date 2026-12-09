@@ -1189,6 +1189,9 @@ static LAST_SPAWNED_VEH_ID: AtomicU32 = AtomicU32::new(0);
 /// gave to something else since (after a load) resolves to another.
 static LAST_SPAWNED_VEH: AtomicUsize = AtomicUsize::new(0);
 static LAST_SPAWNED_VEH_MODEL: AtomicUsize = AtomicUsize::new(0);
+/// The model hash the spawner last handed to the game's vehicle factory
+/// (co-op's second guess at the hash of the car the player drives).
+static LAST_SPAWN_HASH: AtomicU64 = AtomicU64::new(0);
 /// The weather the tab locked, as its index + 1; 0: none.
 static TAB_WEATHER_LOCK: AtomicU32 = AtomicU32::new(0);
 /// Catalog refresh state: tracks last discovered ped model hash & count.
@@ -2685,17 +2688,311 @@ extern "system" fn on_vehicle_spawn_failed(_capture: *const u32) {
     });
 }
 
-fn spawn_vehicle_by_hash(base: usize, ped: usize, hash: u64, warp_in: bool) -> Result<String, String> {
-    if hash == 0 {
-        return Err("Select a vehicle first.".to_owned());
-    }
+/// The model info and model index of vehicle model `hash`, when the game has
+/// it registered.
+fn lookup_vehicle_model(base: usize, hash: u64) -> Result<(usize, u32), String> {
     type Lookup = unsafe extern "system" fn(u64, *mut u32, u8) -> usize;
     let mut index = NO_MODEL;
+    // SAFETY: `MODEL_LOOKUP` is byte-verified at load; `index` is a local out value.
     let info = unsafe { game::<Lookup>(base, MODEL_LOOKUP)(hash, &mut index, 0) };
     let model_idx = index & NO_MODEL;
     if model_idx == NO_MODEL || info == 0 {
         return Err(format!("Model {hash:#018x} is not registered in the game right now."));
     }
+    Ok((info, model_idx))
+}
+
+/// Hands a script-style spawn of model `model_idx` (loaded already) to the
+/// game's vehicle factory, standing upright at `pos` and facing the
+/// horizontal `fwd`, and cleans the descriptor up as
+/// `CHEAT_SpawnVehicleByModelHash` does. `on_spawn` / `on_fail` are each a
+/// 4-byte capture and the function the factory calls with it later, on the
+/// game's thread. Returns the factory's request id, -1 when refused.
+fn queue_vehicle_spawn(
+    base: usize,
+    model_idx: u32,
+    right: [f32; 2],
+    fwd: [f32; 2],
+    pos: [f32; 3],
+    on_spawn: (u32, usize),
+    on_fail: (u32, usize),
+) -> i32 {
+    // Build script-style vehicle spawn descriptor (NOT frozen, NOT 2m in air!).
+    let mut desc = VehicleSpawnDesc { bytes: [0u8; 0x740] };
+    type DescInit = unsafe extern "system" fn(*mut u8);
+    type DescClean1 = unsafe extern "system" fn(*mut u8);
+    type DescClean2 = unsafe extern "system" fn(u64);
+    type QueueSpawn = unsafe extern "system" fn(*const Closure, *const Closure, *mut u8, *const [u64; 4]) -> i32;
+
+    unsafe { game::<DescInit>(base, SPAWN_DESC_INIT)(desc.bytes.as_mut_ptr()) };
+    desc.write_u16(0x730, 0x10);
+    desc.write_u32(0x630, model_idx);
+    // Normal script vehicle pop/ownership flags (from `FUN_144ab8920`), NOT cheat freeze flags.
+    desc.write_u64(0x634, 0x0000_0007_0000_0005);
+    // 4x4 transform matrix at +0x650 (Right, Forward, Up, Position).
+    desc.write_f32(0x650, right[0]);
+    desc.write_f32(0x654, right[1]);
+    desc.write_f32(0x658, 0.0);
+    desc.write_f32(0x65c, 0.0);
+    desc.write_f32(0x660, fwd[0]);
+    desc.write_f32(0x664, fwd[1]);
+    desc.write_f32(0x668, 0.0);
+    desc.write_f32(0x66c, 0.0);
+    desc.write_f32(0x670, 0.0);
+    desc.write_f32(0x674, 0.0);
+    desc.write_f32(0x678, 1.0);
+    desc.write_f32(0x67c, 0.0);
+    desc.write_f32(0x680, pos[0]);
+    desc.write_f32(0x684, pos[1]);
+    desc.write_f32(0x688, pos[2]);
+    desc.write_f32(0x68c, 0.0);
+    desc.write_u8(0x691, 1);
+    desc.write_u8(0x695, 1);
+    desc.write_u8(0x696, 1);
+    desc.write_u8(0x6c6, 1);
+    desc.write_u8(0x6e0, 6);
+
+    let spawn_capture: u32 = on_spawn.0;
+    let fail_capture: u32 = on_fail.0;
+    let on_spawn = Closure {
+        data: (&spawn_capture as *const u32).cast(),
+        invoke: on_spawn.1,
+        manage: base + COPY_U32,
+        finish: base + NOTHING,
+    };
+    let on_fail = Closure {
+        data: (&fail_capture as *const u32).cast(),
+        invoke: on_fail.1,
+        manage: base + COPY_U32,
+        finish: base + NOTHING,
+    };
+    let zero_extra = [0u64; 4];
+
+    let req_id = unsafe { game::<QueueSpawn>(base, VEHFACTORY_QUEUE_SPAWN)(&on_spawn, &on_fail, desc.bytes.as_mut_ptr(), &zero_extra) };
+
+    // Clean up descriptor just like `CHEAT_SpawnVehicleByModelHash`.
+    desc.write_u64(0x350, 0x16);
+    unsafe { game::<DescClean1>(base, SPAWN_DESC_CLEANUP1)(desc.bytes.as_mut_ptr().add(0x280)) };
+    desc.write_u64(0x158, 0x10);
+    let sub_obj = u64::from_le_bytes(desc.bytes[0x130..0x138].try_into().unwrap_or_default());
+    unsafe { game::<DescClean2>(base, SPAWN_DESC_CLEANUP2)(sub_obj) };
+    req_id
+}
+
+// ---------------------------------------------------------------------------
+// Co-op (`crate::rv::coop`): the same spawner and checks, for friends' cars
+// ---------------------------------------------------------------------------
+
+/// Whether co-op may spawn, find and delete vehicles: the spawner's and the
+/// delete's game functions are this build's.
+pub(super) fn coop_ok() -> bool {
+    ALLOWED.get().is_some_and(|a| {
+        is_allowed(a, Cheat::SpawnVehicle { hash: 0, warp_in: false }).is_ok() && is_allowed(a, Cheat::DeleteVehicle).is_ok()
+    }) && BASE.load(Relaxed) != 0
+}
+
+/// The image's base, once the cheats started.
+pub(super) fn base() -> usize {
+    BASE.load(Relaxed)
+}
+
+/// Runs `invoke(&code)` as the game's own work: handed to its task queue 4
+/// when this thread has the game's queues, at once otherwise (the update
+/// thread without queues, as the cheats do). On the game's update only.
+pub(super) fn on_game_phase(invoke: extern "system" fn(*const u32), code: u32) {
+    let base = BASE.load(Relaxed);
+    if base == 0 {
+        return;
+    }
+    if thread_has_queues() {
+        let closure = Closure {
+            data: (&code as *const u32).cast(),
+            invoke: invoke as *const () as usize,
+            manage: base + COPY_U32,
+            finish: base + NOTHING,
+        };
+        type RunInPhase = unsafe extern "system" fn(i32, *const Closure);
+        // SAFETY: verified at load (`coop_ok` includes the queue's checks);
+        // copies the 4-byte capture before returning.
+        unsafe { game::<RunInPhase>(base, RUN_IN_PHASE)(PHASE, &closure) };
+    } else {
+        invoke(&code);
+    }
+}
+
+/// The model hash of the vehicle at `vehicle`, confirmed by looking the hash
+/// up and getting the vehicle's own model info back. Tries the model info's
+/// `+0x60` (where a ped's model hash is) and then the hash the spawner made
+/// last. On the game's update only (`MODEL_LOOKUP` is the game's).
+pub(super) fn vehicle_model_hash(base: usize, vehicle: usize) -> Option<u32> {
+    let info = peek(vehicle + 0x20, 8).filter(|&i| i != 0)? as usize;
+    let guesses = [peek(info + 0x60, 4).unwrap_or(0), LAST_SPAWN_HASH.load(Relaxed)];
+    guesses
+        .into_iter()
+        .filter(|&h| h != 0 && h <= u64::from(u32::MAX))
+        .find(|&h| lookup_vehicle_model(base, h).is_ok_and(|(i, _)| i == info))
+        .map(|h| h as u32)
+}
+
+/// A vehicle model being streamed in for a co-op spawn; the request is held
+/// until [`release_model`] (released at once, it would never finish).
+pub(super) struct ModelLoad {
+    pub(super) info: usize,
+    index: u32,
+    /// The game's streaming request; boxed so it keeps its address.
+    req: Box<[u8; 16]>,
+}
+
+impl std::fmt::Debug for ModelLoad {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "ModelLoad({:#x})", self.info)
+    }
+}
+
+/// The model hashes the vehicle store lists, from the last vehicle catalog
+/// scan. `MODEL_LOOKUP` also finds ped and prop models, so a hash a friend
+/// sends must be in here before it goes near the vehicle factory.
+static VEHICLE_HASHES: Mutex<std::collections::BTreeSet<u32>> = Mutex::new(std::collections::BTreeSet::new());
+/// When co-op last scanned the vehicle store itself because no scan had
+/// filled [`VEHICLE_HASHES`] yet (ms since start, 0 never).
+static VEHICLE_SCAN_AT: AtomicU64 = AtomicU64::new(0);
+/// How often co-op may scan the vehicle store itself while none is known.
+const VEHICLE_SCAN_EVERY_MS: u64 = 10_000;
+
+/// Replaces the known vehicle hashes with those of a fresh scan; an empty
+/// scan (the store not there yet) keeps the old ones.
+fn note_vehicle_hashes(hashes: std::collections::BTreeSet<u32>) {
+    if !hashes.is_empty() {
+        *VEHICLE_HASHES.lock().unwrap_or_else(|e| e.into_inner()) = hashes;
+    }
+}
+
+/// Whether the vehicle store listed `hash` in the last scan.
+fn known_vehicle_hash(hash: u32) -> bool {
+    VEHICLE_HASHES.lock().unwrap_or_else(|e| e.into_inner()).contains(&hash)
+}
+
+/// Whether `hash` is a vehicle model: one the vehicle store lists. When no
+/// scan has filled the list yet, scans the store first (at most every
+/// [`VEHICLE_SCAN_EVERY_MS`]). On the game's update only.
+fn is_vehicle_hash(base: usize, hash: u32) -> bool {
+    let empty = VEHICLE_HASHES.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+    if empty {
+        let now = millis_since_start();
+        let at = VEHICLE_SCAN_AT.load(Relaxed);
+        if at == 0 || now.saturating_sub(at) >= VEHICLE_SCAN_EVERY_MS {
+            VEHICLE_SCAN_AT.store(now, Relaxed);
+            refresh_vehicle_catalog(base);
+        }
+    }
+    known_vehicle_hash(hash)
+}
+
+/// Asks the game to stream vehicle model `hash` in. Refused unless the
+/// vehicle store lists `hash`: a friend's pose may name any model, and a
+/// ped or prop model handed to the vehicle factory would break the game.
+pub(super) fn request_model(base: usize, hash: u32) -> Result<ModelLoad, String> {
+    if !is_vehicle_hash(base, hash) {
+        return Err(format!("model {hash:#x} is not a vehicle the game lists"));
+    }
+    let (info, index) = lookup_vehicle_model(base, u64::from(hash))?;
+    let mut req = Box::new([0u8; 16]);
+    type ReqLoad = unsafe extern "system" fn(*mut u8, u32);
+    // SAFETY: byte-verified streaming request; `req` is 16 bytes like the spawner's.
+    unsafe { game::<ReqLoad>(base, STREAMING_REQUEST_LOAD)(req.as_mut_ptr(), index) };
+    Ok(ModelLoad { info, index, req })
+}
+
+/// Whether the model is in memory.
+pub(super) fn model_loaded(base: usize, model: &ModelLoad) -> bool {
+    type IsLoaded = unsafe extern "system" fn(*const u8) -> u8;
+    // SAFETY: byte-verified; reads the request made by `request_model`.
+    unsafe { game::<IsLoaded>(base, STREAMING_IS_LOADED)(model.req.as_ptr()) != 0 }
+}
+
+/// Lets the game drop the model again when nothing uses it.
+pub(super) fn release_model(base: usize, mut model: ModelLoad) {
+    type ReleaseReq = unsafe extern "system" fn(*mut u8);
+    // SAFETY: byte-verified; the request made by `request_model`, released once.
+    unsafe { game::<ReleaseReq>(base, STREAMING_RELEASE_REQ)(model.req.as_mut_ptr()) };
+}
+
+/// Free vehicle-pool slots co-op leaves to the game and the spawner.
+const COOP_KEEP_FREE: i64 = 8;
+
+/// Hands a spawn of the loaded `model` at `pos` facing `fwd` to the game's
+/// vehicle factory; it later calls `on_spawn(&ticket, request, vehicle)` or
+/// `on_fail(&ticket)` on the game's thread. Refused while the vehicle pool
+/// has [`COOP_KEEP_FREE`] slots or fewer left (the spawner's own guard is 4).
+pub(super) fn queue_coop_spawn(
+    base: usize,
+    model: &ModelLoad,
+    pos: [f32; 3],
+    fwd: [f32; 2],
+    ticket: u32,
+    on_spawn: extern "system" fn(*const u32, i32, usize),
+    on_fail: extern "system" fn(*const u32),
+) -> Result<(), String> {
+    let free = spawn_pool_free(base);
+    if free.is_none_or(|f| f <= COOP_KEEP_FREE) {
+        return Err(format!("vehicle pool nearly full ({} free)", free.unwrap_or(0)));
+    }
+    let id = queue_vehicle_spawn(
+        base,
+        model.index,
+        [fwd[1], -fwd[0]],
+        fwd,
+        pos,
+        (ticket, on_spawn as *const () as usize),
+        (ticket, on_fail as *const () as usize),
+    );
+    if id == -1 { Err("the vehicle factory refused the spawn".to_owned()) } else { Ok(()) }
+}
+
+/// The id the game knows entity `entity` by.
+pub(super) fn entity_id(entity: usize) -> Option<u32> {
+    peek(entity + ENTITY_ID, 4).map(|v| v as u32)
+}
+
+/// The entity's model info pointer (`+0x20`).
+pub(super) fn entity_model(entity: usize) -> usize {
+    peek(entity + 0x20, 8).unwrap_or(0) as usize
+}
+
+/// The live entity with id `id`, 0 when none; on the game's update only.
+pub(super) fn resolve_entity(base: usize, id: u32) -> usize {
+    // SAFETY: `RESOLVE_ENTITY_ID` is byte-verified at load (`coop_ok`).
+    unsafe { game::<EntityToComponent>(base, RESOLVE_ENTITY_ID)(id) }
+}
+
+/// Deletes a live vehicle the deferred way, as the Delete cheat does; on the
+/// game's update only.
+pub(super) fn delete_entity(base: usize, entity: usize) {
+    type DelEntity = unsafe extern "system" fn(usize, u8);
+    // SAFETY: `ENTITY_DELETE_DEFERRED` is byte-verified at load (`coop_ok`);
+    // the caller resolved `entity` this frame.
+    unsafe { game::<DelEntity>(base, ENTITY_DELETE_DEFERRED)(entity, 0) };
+}
+
+/// Sets or clears an entity's frozen bit (`+0xe8` bit 0, the one the
+/// spawner clears), so a copy driven by its matrix is not also pushed by
+/// physics.
+pub(super) fn set_frozen(entity: usize, on: bool) {
+    if let Some(flags) = peek(entity + ENTITY_FROZEN_BYTE, 1) {
+        let flags = flags as u8;
+        let want = if on { flags | 1 } else { flags & !1 };
+        if want != flags {
+            // SAFETY: the byte was just read at a live entity's address.
+            unsafe { std::ptr::write_volatile((entity + ENTITY_FROZEN_BYTE) as *mut u8, want) };
+        }
+    }
+}
+
+fn spawn_vehicle_by_hash(base: usize, ped: usize, hash: u64, warp_in: bool) -> Result<String, String> {
+    if hash == 0 {
+        return Err("Select a vehicle first.".to_owned());
+    }
+    let (info, model_idx) = lookup_vehicle_model(base, hash)?;
     let before = spawn_pool_free(base);
     if before.is_some_and(|free| free <= 4) {
         return Err(format!("Vehicle pool is full ({} free slots).", before.unwrap_or(0)));
@@ -2750,65 +3047,20 @@ fn spawn_vehicle_by_hash(base: usize, ped: usize, hash: u64, warp_in: bool) -> R
         player_pos[2] - bbox_min_z + 0.25
     };
 
-    // Build script-style vehicle spawn descriptor (NOT frozen, NOT 2m in air!).
-    let mut desc = VehicleSpawnDesc { bytes: [0u8; 0x740] };
-    type DescInit = unsafe extern "system" fn(*mut u8);
-    type DescClean1 = unsafe extern "system" fn(*mut u8);
-    type DescClean2 = unsafe extern "system" fn(u64);
-    type QueueSpawn = unsafe extern "system" fn(*const Closure, *const Closure, *mut u8, *const [u64; 4]) -> i32;
+    let req_id = queue_vehicle_spawn(
+        base,
+        model_idx,
+        [right_x, right_y],
+        [fwd_x, fwd_y],
+        [spawn_x, spawn_y, spawn_z],
+        (u32::from(warp_in), on_vehicle_spawned as *const () as usize),
+        (0, on_vehicle_spawn_failed as *const () as usize),
+    );
+    if req_id != -1 {
+        LAST_SPAWN_HASH.store(hash, Relaxed);
+    }
 
-    unsafe { game::<DescInit>(base, SPAWN_DESC_INIT)(desc.bytes.as_mut_ptr()) };
-    desc.write_u16(0x730, 0x10);
-    desc.write_u32(0x630, model_idx);
-    // Normal script vehicle pop/ownership flags (from `FUN_144ab8920`), NOT cheat freeze flags.
-    desc.write_u64(0x634, 0x0000_0007_0000_0005);
-    // 4x4 transform matrix at +0x650 (Right, Forward, Up, Position).
-    desc.write_f32(0x650, right_x);
-    desc.write_f32(0x654, right_y);
-    desc.write_f32(0x658, 0.0);
-    desc.write_f32(0x65c, 0.0);
-    desc.write_f32(0x660, fwd_x);
-    desc.write_f32(0x664, fwd_y);
-    desc.write_f32(0x668, 0.0);
-    desc.write_f32(0x66c, 0.0);
-    desc.write_f32(0x670, 0.0);
-    desc.write_f32(0x674, 0.0);
-    desc.write_f32(0x678, 1.0);
-    desc.write_f32(0x67c, 0.0);
-    desc.write_f32(0x680, spawn_x);
-    desc.write_f32(0x684, spawn_y);
-    desc.write_f32(0x688, spawn_z);
-    desc.write_f32(0x68c, 0.0);
-    desc.write_u8(0x691, 1);
-    desc.write_u8(0x695, 1);
-    desc.write_u8(0x696, 1);
-    desc.write_u8(0x6c6, 1);
-    desc.write_u8(0x6e0, 6);
-
-    let warp_capture: u32 = u32::from(warp_in);
-    let fail_capture: u32 = 0;
-    let on_spawn = Closure {
-        data: (&warp_capture as *const u32).cast(),
-        invoke: on_vehicle_spawned as *const () as usize,
-        manage: base + COPY_U32,
-        finish: base + NOTHING,
-    };
-    let on_fail = Closure {
-        data: (&fail_capture as *const u32).cast(),
-        invoke: on_vehicle_spawn_failed as *const () as usize,
-        manage: base + COPY_U32,
-        finish: base + NOTHING,
-    };
-    let zero_extra = [0u64; 4];
-
-    let req_id = unsafe { game::<QueueSpawn>(base, VEHFACTORY_QUEUE_SPAWN)(&on_spawn, &on_fail, desc.bytes.as_mut_ptr(), &zero_extra) };
-
-    // Clean up descriptor & streaming request just like `CHEAT_SpawnVehicleByModelHash`.
-    desc.write_u64(0x350, 0x16);
-    unsafe { game::<DescClean1>(base, SPAWN_DESC_CLEANUP1)(desc.bytes.as_mut_ptr().add(0x280)) };
-    desc.write_u64(0x158, 0x10);
-    let sub_obj = u64::from_le_bytes(desc.bytes[0x130..0x138].try_into().unwrap_or_default());
-    unsafe { game::<DescClean2>(base, SPAWN_DESC_CLEANUP2)(sub_obj) };
+    // Release the streaming request just like `CHEAT_SpawnVehicleByModelHash`.
     unsafe { game::<ReleaseReq>(base, STREAMING_RELEASE_REQ)(stream_req.as_mut_ptr()) };
 
     if req_id == -1 {
@@ -3121,6 +3373,7 @@ fn refresh_vehicle_catalog(base: usize) -> usize {
     let mut valid_entries = 0usize;
     let mut registered_entries = 0usize;
     let mut samples: Vec<String> = Vec::new();
+    let mut vehicle_hashes = std::collections::BTreeSet::new();
 
     if store != 0 && pool_base != 0 {
         store_count = (peek(store + 0x14, 4).unwrap_or(0) as usize).min(8192);
@@ -3152,6 +3405,9 @@ fn refresh_vehicle_catalog(base: usize) -> usize {
                     continue;
                 }
                 registered_entries += 1;
+                if let Ok(hash) = u32::try_from(model_hash) {
+                    vehicle_hashes.insert(hash);
+                }
 
                 // Category/class directly from `CVehicleModelInfo + 0x3da` (`& 0x1f`,
                 // verified in `FUN_144aac230`).
@@ -3226,6 +3482,8 @@ fn refresh_vehicle_catalog(base: usize) -> usize {
             }
         }
     }
+
+    note_vehicle_hashes(vehicle_hashes);
 
     tracing::info!(
         store = format_args!("{store:#x}"),
@@ -4076,6 +4334,22 @@ mod tests {
         assert_eq!(std::mem::offset_of!(RewardRequest, package), 0x18);
         assert_eq!(std::mem::size_of::<ClothingItemId>(), 12);
         assert_eq!(std::mem::size_of::<VehicleSpawnDesc>(), 0x740);
+    }
+
+    #[test]
+    fn only_hashes_the_vehicle_store_lists_count_as_vehicles() {
+        let car = joaat("coop_test_car");
+        let other_car = joaat("coop_test_other_car");
+        let ped = joaat("coop_test_ped");
+        note_vehicle_hashes([car, other_car].into_iter().collect());
+        assert!(known_vehicle_hash(car));
+        assert!(known_vehicle_hash(other_car));
+        assert!(!known_vehicle_hash(ped), "a ped's hash is not a vehicle");
+        // An empty scan (the store not loaded) keeps what was known.
+        note_vehicle_hashes(std::collections::BTreeSet::new());
+        assert!(known_vehicle_hash(car));
+        // With the list filled, no scan runs and an unlisted hash is refused.
+        assert!(!is_vehicle_hash(0, ped));
     }
 
     #[test]

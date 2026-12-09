@@ -343,14 +343,19 @@ extern "system" fn window_proc(
         return 0;
     }
     // ReVictory's F1 drawer (`larp_gpu::rv`): F1, and while it is open the
-    // keyboard and the mouse.
+    // keyboard and the mouse. (It is told whether larp's settings menu is
+    // open: T is then the menu's, not the co-op chat line's.)
+    larp_gpu::rv::set_larp_menu(crate::settings::is_open());
     if let Some(answer) = larp_gpu::rv::input::message(hwnd as isize, message, wparam, lparam) {
-        // The mouse-look's hold (hidden, clipped cursor) let go while it is open.
+        // The mouse-look's hold (hidden, clipped cursor) let go while it is
+        // open, to be taken back when it closes.
         if larp_gpu::rv::captured() && super::gameinput::mouse::mouse_captured() {
             super::gameinput::mouse::set_capture(hwnd, false);
+            RV_RELEASED.store(true, Ordering::Relaxed);
         }
         return answer;
     }
+    rv_mouse_look(hwnd, message, wparam);
     if super::gameinput::mouse::handle_window_message(hwnd, message, wparam, lparam) {
         return 0;
     }
@@ -385,6 +390,58 @@ extern "system" fn window_proc(
             None => wm::DefWindowProcW(hwnd, message, wparam, lparam),
         }
     }
+}
+
+/// The mouse-look's hold was let go for ReVictory's overlay (its drawer or
+/// the co-op chat line, `larp_gpu::rv::captured`): taken back on the first
+/// move once the overlay lets go, as after larp's own settings menu, so that
+/// after a chat line the camera turns again without a click.
+static RV_RELEASED: AtomicBool = AtomicBool::new(false);
+
+/// Takes the mouse-look's hold back after the overlay had it
+/// ([`RV_RELEASED`]), or forgets it when the window loses the focus.
+fn rv_mouse_look(hwnd: HWND, message: u32, wparam: usize) {
+    if !RV_RELEASED.load(Ordering::Relaxed) {
+        return;
+    }
+    let lost = message == wm::WM_KILLFOCUS
+        || (message == wm::WM_ACTIVATE && wparam & 0xFFFF == 0)
+        || matches!(message, wm::WM_DESTROY | wm::WM_NCDESTROY);
+    if lost {
+        RV_RELEASED.store(false, Ordering::Relaxed);
+        return;
+    }
+    let moved = matches!(message, wm::WM_MOUSEMOVE | wm::WM_INPUT);
+    if !moved {
+        return;
+    }
+    // SAFETY: a plain query.
+    let focused = unsafe { wm::GetForegroundWindow() } == hwnd;
+    if take_back_after_overlay(
+        moved,
+        larp_gpu::rv::captured(),
+        crate::settings::is_open(),
+        crate::mapmouse::is_map_active(),
+        focused,
+    ) {
+        // One try: without mouse-look (KB+M off) it would fail every move.
+        RV_RELEASED.store(false, Ordering::Relaxed);
+        super::gameinput::mouse::set_capture(hwnd, true);
+    }
+}
+
+/// Whether the mouse-look's hold, let go for the overlay, is taken back on
+/// this message: a mouse move, the overlay shut (and its closing key let
+/// go), neither larp's settings menu nor the world map (which run the
+/// cursor themselves) open, and the window in front.
+fn take_back_after_overlay(
+    moved: bool,
+    overlay: bool,
+    settings: bool,
+    map: bool,
+    focused: bool,
+) -> bool {
+    moved && !overlay && !settings && !map && focused
 }
 
 /// Whether `LARP_HIDE_CURSOR=1` asks for no cursor over the picture.
@@ -623,5 +680,25 @@ mod wndproc_tests {
 
         // SAFETY: unregistering our test class after its window is destroyed.
         unsafe { wm::UnregisterClassA(class_name.as_ptr().cast(), instance) };
+    }
+}
+
+#[cfg(test)]
+mod rv_mouse_look_tests {
+    use super::*;
+
+    #[test]
+    fn the_mouse_look_comes_back_on_a_move_after_the_overlay() {
+        // The chat line closed (Enter let go), the window in front: a move
+        // takes the hold back, no click needed.
+        assert!(take_back_after_overlay(true, false, false, false, true));
+        // Not while the overlay (or its closing key) still has the input.
+        assert!(!take_back_after_overlay(true, true, false, false, true));
+        // Not while larp's settings menu or the world map has the cursor.
+        assert!(!take_back_after_overlay(true, false, true, false, true));
+        assert!(!take_back_after_overlay(true, false, false, true, true));
+        // Not in the background, and only on a move.
+        assert!(!take_back_after_overlay(true, false, false, false, false));
+        assert!(!take_back_after_overlay(false, false, false, false, true));
     }
 }

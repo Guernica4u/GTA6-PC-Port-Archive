@@ -359,6 +359,7 @@ dependencies = [
  "larp-tracy",
  "memchr",
  "mimalloc",
+ "rv-coop",
  "tempfile",
  "tracing",
  "walkdir",
@@ -408,6 +409,7 @@ dependencies = [
  "larp-pipeline",
  "larp-shader",
  "larp-tracy",
+ "rv-coop",
  "tracing",
  "windows",
  "windows-sys",
@@ -427,6 +429,7 @@ dependencies = [
  "larp-pe",
  "larp-tracy",
  "opus-pure",
+ "rv-coop",
  "tracing",
  "windows",
  "windows-sys",
@@ -721,6 +724,13 @@ name = "rustversion"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
+
+[[package]]
+name = "rv-coop"
+version = "0.1.0"
+dependencies = [
+ "tracing",
+]
 
 [[package]]
 name = "same-file"

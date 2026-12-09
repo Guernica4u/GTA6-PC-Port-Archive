@@ -7,12 +7,16 @@
 //! - [`bench`]: the benchmark tools (teleport, speed, fly) and the
 //!   benchmark runner (`LARP_BENCH=<file.toml>` or `builtin:smoke`,
 //!   `LARP_BENCH_COORDS=1`).
+//! - [`coop`]: co-op on the game's side (`rv_coop`): our pose, teleports to
+//!   friends, copies of their cars.
 //! - [`title`]: the reads, code checks and task-queue hook they use.
 
 #[cfg(target_arch = "x86_64")]
 pub mod bench;
 #[cfg(target_arch = "x86_64")]
 pub mod cheats;
+#[cfg(target_arch = "x86_64")]
+pub(crate) mod coop;
 #[cfg(target_arch = "x86_64")]
 pub(crate) mod title;
 
@@ -36,12 +40,15 @@ pub fn start(base: usize) {
 
 /// The game's update thread, once a frame (larp's hook of
 /// `frame_settings_mgr_needs_update`, `apps/larp` `hooks.rs`): the cheats'
-/// waiting clicks and the benchmark tools' steps (speed, fly, glide). Costs
-/// a few atomic loads when idle.
+/// waiting clicks, the benchmark tools' steps (speed, fly, glide) and co-op
+/// (`coop`: pose, teleport, friends' cars). Costs
+/// a few atomic loads when idle (co-op: one, `rv_coop::connected()`).
 pub fn update_point() {
     #[cfg(target_arch = "x86_64")]
     {
         cheats::update_point();
         bench::update_point();
+        #[cfg(windows)]
+        coop::update_point();
     }
 }

@@ -264,6 +264,75 @@ pub unsafe fn ultrawide_output(hash: &str, base: usize, series_s: bool, output: 
     Ok(())
 }
 
+/// `LARP_UI_ROOT=1` (Series X, outputs under 2160 lines): the interface laid
+/// out as at 4K. Below 2160 lines the title draws its interface into the
+/// legacy 4K UI surfaces (the flag at settings `+0x638`, their size at
+/// `+0x63C/+0x640` and the pool [`ui_pool_for_resolution`] makes room for)
+/// and scales them to the output, but lays it out at the output's size
+/// first, so it is drawn smaller and scaled up onto those surfaces, then
+/// down again: soft text and icons. This stores the UI root size (the
+/// layout size, `+0x92d7924/28`, written by `+0x1de410a` in `+0x1de4030`)
+/// as the output times `2160 / height` (3840x2160 at 2560x1440), so the
+/// interface is laid out 1:1 on the 4K surfaces and scaled once. The root
+/// size store is v2's (VGLALALA/ReVictory-RDNA3#37); v2's other parts
+/// (the screen map's size from the output, its cursor patches) belong to its
+/// path without legacy surfaces and are not needed here: with them the
+/// interface came out at two thirds of the screen. Returns whether the
+/// site was patched (nothing is when it differs).
+pub fn ui_root(blake3_hex: &str, base: usize, series_s: bool, (w, h): (u32, u32)) -> bool {
+    const SITE: usize = 0x01de_410a;
+    const SITE_BYTES: [u8; 45] = [
+        0x48, 0x8d, 0x86, 0x34, 0x01, 0x00, 0x00, 0x48, 0x81, 0xc6, 0x38, 0x01, 0x00, 0x00, 0x80, 0x3d, 0xd5, 0xf7, 0xb5,
+        0x08, 0x00, 0x49, 0x0f, 0x44, 0xc7, 0x49, 0x0f, 0x44, 0xf6, 0x8b, 0x00, 0x89, 0x05, 0xf5, 0x37, 0x4f, 0x07, 0x8b,
+        0x06, 0x89, 0x05, 0xf1, 0x37, 0x4f, 0x07,
+    ];
+    const ROOT_SIZE: usize = 0x092d_7924;
+    if std::env::var("LARP_UI_ROOT").as_deref().map(str::trim) != Ok("1") {
+        return false;
+    }
+    if blake3_hex != RETAIL_BUILD || series_s || h >= 2160 || h == 0 {
+        tracing::info!(width = w, height = h, series_s, "hook: LARP_UI_ROOT asked but not for this build, console or size");
+        return false;
+    }
+    let root = ui_root_size((w, h));
+    let code = ui_root_store_code(SITE, ROOT_SIZE, SITE_BYTES.len(), root);
+    // SAFETY: the verified retail image, mapped, no title thread running
+    // yet; `patch` compares the stock bytes before it writes.
+    match unsafe { larp_loader::patch(base + SITE, &SITE_BYTES, &code) } {
+        Ok(()) => {
+            tracing::info!(width = w, height = h, root_width = root.0, root_height = root.1, "hook: LARP_UI_ROOT: the interface is laid out at its root size on the legacy 4K UI surfaces");
+            println!("resolution     interface laid out at {}x{} for {w}x{h} (LARP_UI_ROOT)", root.0, root.1);
+            true
+        }
+        Err(e) => {
+            tracing::warn!("hook: LARP_UI_ROOT not applied: title+{SITE:#x}: {e}");
+            false
+        }
+    }
+}
+
+/// At `site`, `len` bytes: the root size stored at `root_size` (width) and
+/// `root_size + 4` (height) as two `mov dword [rip + d], imm32`, the rest
+/// `nop`.
+pub(crate) fn ui_root_store_code(site: usize, root_size: usize, len: usize, root: (u32, u32)) -> Vec<u8> {
+    let mut code = Vec::with_capacity(len);
+    for (i, v) in [root.0, root.1].into_iter().enumerate() {
+        code.extend([0xc7, 0x05]);
+        let next = site + code.len() + 8;
+        code.extend(((root_size + 4 * i) as i64 - next as i64).to_le_bytes()[..4].iter().copied());
+        code.extend(v.to_le_bytes());
+    }
+    code.resize(len, 0x90);
+    code
+}
+
+/// The UI root size for an output under 2160 lines: the output times
+/// `2160 / height`, even.
+pub(crate) fn ui_root_size((w, h): (u32, u32)) -> (u32, u32) {
+    let scale = 2160.0 / h as f32;
+    ((w as f32 * scale).round() as u32 & !1, (h as f32 * scale).round() as u32 & !1)
+}
+
 /// Patches the Series X (`+0x247AD4A`) and Series S (`+0x247AD45`) UI memory
 /// pool sizes in the retail build when a custom output resolution is requested,
 /// preventing the `+0x247AF2D` (`exit -2147483645`) assert at `System Init`.
@@ -2952,5 +3021,34 @@ mod tests {
             assert_eq!(map_upscaler_mode(mode, 0x40, false), mode);
             assert_eq!(map_upscaler_mode(mode, 0x40, true), mode);
         }
+    }
+}
+
+#[cfg(test)]
+mod ui_root_tests {
+    use super::{ui_root_size, ui_root_store_code};
+
+    #[test]
+    fn the_root_size_is_the_output_at_2160_lines() {
+        assert_eq!(ui_root_size((2560, 1440)), (3840, 2160));
+        assert_eq!(ui_root_size((1920, 1080)), (3840, 2160));
+        assert_eq!(ui_root_size((3440, 1440)), (5160, 2160));
+    }
+
+    /// The two stores land on the title's root size (as v2's test of the
+    /// same site), and the block keeps the site's length.
+    #[test]
+    fn the_root_stores_land_on_the_root_size() {
+        let (site, root_size, len) = (0x01de_410a_usize, 0x092d_7924_usize, 45);
+        let c = ui_root_store_code(site, root_size, len, (3840, 2160));
+        assert_eq!(c.len(), len);
+        for (i, start) in [0usize, 10].into_iter().enumerate() {
+            assert_eq!(c[start..start + 2], [0xc7, 0x05]);
+            let disp = i64::from(i32::from_le_bytes(c[start + 2..start + 6].try_into().unwrap()));
+            assert_eq!((site + start + 10) as i64 + disp, (root_size + 4 * i) as i64);
+        }
+        assert_eq!(u32::from_le_bytes(c[6..10].try_into().unwrap()), 3840);
+        assert_eq!(u32::from_le_bytes(c[16..20].try_into().unwrap()), 2160);
+        assert!(c[20..].iter().all(|&b| b == 0x90));
     }
 }

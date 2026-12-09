@@ -25,6 +25,7 @@ memchr.workspace = true
 clap.workspace = true
 walkdir.workspace = true
 larp-tracy.workspace = true
+rv-coop.workspace = true
 tracing.workspace = true
 windows = { workspace = true, features = ["Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_System_Com", "Win32_UI_Shell", "Win32_UI_Shell_Common"] }
 # The launcher (`launcher.rs`, the window shown when started without arguments).

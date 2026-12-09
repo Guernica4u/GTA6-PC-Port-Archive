@@ -1,7 +1,7 @@
 //! The presenter's part of the overlay ([`super`]): egui runs while the
 //! drawer is open, every frame, and its meshes are drawn onto the swap
 //! chain's buffer before the present ([`draw`]). Closed, nothing is
-//! recorded.
+//! recorded, unless a co-op lobby's HUD shows (`super::coop`).
 
 use std::sync::Mutex;
 use std::time::Instant;
@@ -23,17 +23,25 @@ struct Panel {
     failed: bool,
     primitives: Vec<ClippedPrimitive>,
     /// The target size and the size it is shown at that the drawer was last
-    /// laid out for, and whether the F1 menu was open then (else larp's
-    /// panels only): [`draw`]'s `again` paints that layout only for the
-    /// same. Cleared when nothing is shown, so a reopened drawer never
-    /// paints an old layout first.
-    laid_for: Option<(u32, u32, [u32; 2], bool)>,
+    /// laid out for, and what showed then ([`Showing`]): [`draw`]'s `again`
+    /// paints that layout only for the same. Cleared when nothing is shown,
+    /// so a reopened drawer never paints an old layout first.
+    laid_for: Option<(u32, u32, [u32; 2], Showing)>,
     menu: MenuState,
     actions: Vec<Action>,
     stats: Stats,
 }
 
 static PANEL: Mutex<Option<Panel>> = Mutex::new(None);
+
+/// What a layout was made with: the F1 menu, the co-op HUD (the menu shut,
+/// in a lobby) and its chat line. Neither: larp's panels only.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Showing {
+    menu: bool,
+    hud: bool,
+    chat: bool,
+}
 
 /// Asks the title to shut down as its own window's close menu does: a
 /// `WM_SYSCOMMAND` with `SC_CLOSE` on its window, which larp turns into the
@@ -109,7 +117,7 @@ fn events(points: egui::Vec2) -> (Vec<egui::Event>, egui::Modifiers) {
 /// brings the buffer to a render target).
 pub(crate) fn shown() -> bool {
     input::poll();
-    super::menu_open() || super::larp_panels::shown()
+    super::menu_open() || super::larp_panels::shown() || super::coop::hud_shown()
 }
 
 /// Records the drawer onto `target` (of that size and format, in state
@@ -128,7 +136,13 @@ pub(crate) fn draw(
     again: bool,
 ) -> Option<Vec<ID3D12Resource>> {
     let menu = super::menu_open();
-    if !menu && !super::larp_panels::shown() {
+    let hud = !menu && super::coop::hud_shown();
+    let showing = Showing {
+        menu,
+        hud,
+        chat: hud && super::coop::chat_open(),
+    };
+    if !menu && !hud && !super::larp_panels::shown() {
         if let Some(p) = PANEL.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
             p.primitives.clear();
             p.laid_for = None;
@@ -167,7 +181,7 @@ pub(crate) fn draw(
     let shown = super::paint::shown_size((width, height));
     let shown_key = [shown[0] as u32, shown[1] as u32];
     let pixels_per_point = super::pixels_per_point(shown_key[1], super::scale());
-    if again && p.laid_for == Some((width, height, shown_key, menu)) && !p.primitives.is_empty() {
+    if again && p.laid_for == Some((width, height, shown_key, showing)) && !p.primitives.is_empty() {
         let painter = p.painter.as_mut()?;
         let mut rec = Rec { list, kept: Vec::new() };
         // SAFETY: an open list; the target is in `held` and goes back to it.
@@ -176,12 +190,15 @@ pub(crate) fn draw(
             tracing::warn!(error = %e, "overlay: not drawn; the ReVictory drawer is off for this run");
             p.failed = true;
             super::drawer_broken();
+        } else if hud {
+            // On the screen: the chat line may open (`super::coop::open_chat`).
+            super::coop::hud_drawn();
         }
         // SAFETY: as above.
         unsafe { list.ResourceBarrier(&[transition(target, D3D12_RESOURCE_STATE_RENDER_TARGET, held)]) };
         return Some(rec.kept);
     }
-    p.laid_for = Some((width, height, shown_key, menu));
+    p.laid_for = Some((width, height, shown_key, showing));
     let ctx = p.ctx.get_or_insert_with(|| {
         let ctx = egui::Context::default();
         ui::apply_style(&ctx);
@@ -190,8 +207,9 @@ pub(crate) fn draw(
     // (The mouse comes as a share of the window's client area, which is
     // what `shown` measures: it maps onto these points as it is.)
     let points = egui::vec2(shown[0] / pixels_per_point, shown[1] / pixels_per_point);
-    // (Only the drawer takes input; larp's panels are its own to drive.)
-    let (events, modifiers) = if menu {
+    // (Only the drawer and the chat line take input; larp's panels are its
+    // own to drive.)
+    let (events, modifiers) = if menu || showing.chat {
         events(points)
     } else {
         (Vec::new(), egui::Modifiers::default())
@@ -213,6 +231,9 @@ pub(crate) fn draw(
     let mut closed = false;
     let output = ctx.run(raw, |ctx| {
         super::larp_panels::draw(ctx);
+        if hud {
+            ui::coop_hud(ctx, state);
+        }
         if menu && !ui::menu(ctx, stats, state, actions) {
             closed = true;
         }
@@ -220,7 +241,7 @@ pub(crate) fn draw(
     if closed {
         super::set_menu(false);
     }
-    ui::set_wants_keyboard(menu && ctx.wants_keyboard_input());
+    ui::set_wants_keyboard((menu || showing.chat) && ctx.wants_keyboard_input());
     input::set_cursor(match output.platform_output.cursor_icon {
         egui::CursorIcon::Text => input::Cursor::Text,
         egui::CursorIcon::PointingHand => input::Cursor::Hand,
@@ -269,6 +290,9 @@ pub(crate) fn draw(
         tracing::warn!(error = %e, "overlay: not drawn; the ReVictory drawer is off for this run");
         p.failed = true;
         super::drawer_broken();
+    } else if hud {
+        // On the screen: the chat line may open (`super::coop::open_chat`).
+        super::coop::hud_drawn();
     }
     // SAFETY: as above.
     unsafe { l.ResourceBarrier(&[transition(target, D3D12_RESOURCE_STATE_RENDER_TARGET, held)]) };

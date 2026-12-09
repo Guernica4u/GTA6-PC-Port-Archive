@@ -275,7 +275,7 @@ async function me(req, env) {
   const stats = await statsFor(env, user);
   // What they've endorsed and flagged, so the builds list shows "Take back" and "Flagged" on those.
   await Promise.all([ensureFlags(env), ensureMods(env)]);
-  const [endorsed, flagged, modEndorsed, modLiked, modWorks, modFlagged, modDev] = await env.LAB_DB.batch([
+  const [endorsed, flagged, modEndorsed, modLiked, modWorks, modFlagged, modDev, tested] = await env.LAB_DB.batch([
     env.LAB_DB.prepare('SELECT build_id FROM endorsements WHERE user_id = ?').bind(user.id),
     env.LAB_DB.prepare('SELECT build_id FROM flags WHERE user_id = ?').bind(user.id),
     // The mods catalogue's own marks (mods/): endorsed, liked, "worked on this port" answers, flagged.
@@ -284,12 +284,15 @@ async function me(req, env) {
     env.LAB_DB.prepare('SELECT mod_id, build_id, works FROM mod_works WHERE user_id = ?').bind(user.id),
     env.LAB_DB.prepare('SELECT mod_id FROM mod_flags WHERE user_id = ?').bind(user.id),
     env.LAB_DB.prepare('SELECT mod_id, comment FROM mod_devs WHERE user_id = ?').bind(user.id),
+    // Every build they've reported on (reports above stops at 50), so the builds list can grey those out.
+    env.LAB_DB.prepare('SELECT DISTINCT build_id FROM reports WHERE user_id = ?').bind(user.id),
   ]);
   const ids = (r) => (r.results || []).map((x) => x.mod_id);
   return json({
     signedIn: true,
     banned: await banReason(env, user.id), // null, or the reason ('' if none): the page says they can't send
     endorsed: (endorsed.results || []).map((r) => r.build_id), flagged: (flagged.results || []).map((r) => r.build_id),
+    tested: (tested.results || []).map((r) => r.build_id),
     mods: { endorsed: ids(modEndorsed), liked: ids(modLiked), flagged: ids(modFlagged),
       works: (modWorks.results || []).map((w) => ({ mod: w.mod_id, build: w.build_id, works: Boolean(w.works) })),
       dev: (modDev.results || []).map((d) => ({ mod: d.mod_id, comment: d.comment || '' })) },

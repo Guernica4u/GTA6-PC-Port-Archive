@@ -22,6 +22,14 @@ use egui::{
     StrokeKind, pos2, vec2,
 };
 
+mod online;
+
+/// The co-op HUD over the game while in a lobby and the menu is shut
+/// (`online::hud`).
+pub(crate) fn coop_hud(ctx: &egui::Context, state: &mut MenuState) {
+    online::hud(ctx, &mut state.online);
+}
+
 /// egui has a text field's keyboard focus (Esc is then its, not the menu's).
 static WANTS_KEYBOARD: AtomicBool = AtomicBool::new(false);
 
@@ -373,12 +381,18 @@ pub(crate) enum Tab {
     #[default]
     Settings,
     Cheats,
+    /// Co-op lobbies (`online`).
+    Online,
 }
 
-const TABS: [(Tab, &str); 2] = [(Tab::Settings, "Settings"), (Tab::Cheats, "Cheats")];
+const TABS: [(Tab, &str); 3] = [
+    (Tab::Settings, "Settings"),
+    (Tab::Cheats, "Cheats"),
+    (Tab::Online, "Online"),
+];
 
-/// The tabs shown: larp's settings (also its F10 menu) and the cheats. The
-/// performance panel is F3 (and larp's F9).
+/// The tabs shown: larp's settings (also its F10 menu), the cheats and
+/// co-op. The performance panel is F3 (and larp's F9).
 fn shown_tabs() -> impl Iterator<Item = (Tab, &'static str)> {
     TABS.into_iter()
 }
@@ -442,6 +456,8 @@ pub(crate) struct MenuState {
     bench_fly: u16,
     /// Target character for Fitness stats: `0` = Active, `1` = Jason, `2` = Lucia.
     fitness_target: u8,
+    /// The Online tab's fields and the co-op HUD's chat line.
+    online: online::Online,
 }
 
 impl Default for MenuState {
@@ -478,6 +494,7 @@ impl Default for MenuState {
             bench_speed: 4,
             bench_fly: 60,
             fitness_target: 0,
+            online: online::Online::default(),
         }
     }
 }
@@ -3706,6 +3723,7 @@ pub(crate) fn menu(
                     match state.tab {
                         Tab::Settings => settings_tab(ui, &mut inspector),
                         Tab::Cheats => cheats_tab(ui, state, &mut inspector),
+                        Tab::Online => online::tab(ui, &mut state.online),
                     }
                     ui.add_space(6.0);
                 });
