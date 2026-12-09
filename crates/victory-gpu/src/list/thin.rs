@@ -343,6 +343,17 @@ fn follow_words(stream: &[u64], shadow: &mut crate::draw::checkpoint::TitleShado
             n2 if n2 == Plain::TOPOLOGY as u64 => shadow.set_topology(word(0) as u32),
             n2 if n2 == Plain::STENCIL_REF as u64 => shadow.set_stencil_ref(word(0) as u32),
             n2 if n2 == Plain::DEPTH_BOUNDS as u64 => shadow.set_depth_bounds(Word::unword(word(0)), Word::unword(word(1))),
+            n2 if n2 == Plain::SHADING_RATE_IMAGE as u64 => shadow.set_shading_rate_image(word(0) as usize),
+            SHADING_RATE => {
+                let base = word(0) as u32;
+                let given = (word(0) >> 32) != 0;
+                let comb = if given {
+                    Some([word(1) as u32, (word(1) >> 32) as u32])
+                } else {
+                    None
+                };
+                shadow.set_shading_rate(base, comb);
+            }
             n2 if n2 == Plain::GRAPHICS_TABLE as u64 => shadow.set_table(false, word(0) as u32, word(1)),
             n2 if n2 == Plain::COMPUTE_TABLE as u64 => shadow.set_table(true, word(0) as u32, word(1)),
             n2 if n2 == Plain::GRAPHICS_VIEW as u64 => shadow.set_view(false, word(0) as u32, word(1)),
@@ -1617,6 +1628,7 @@ plain! {
     TOPOLOGY topology = state::topology, (v: u32);
     STENCIL_REF stencil_ref = state::stencil_ref, (v: u32);
     DEPTH_BOUNDS depth_bounds = state::depth_bounds, (min: f32, max: f32);
+    SHADING_RATE_IMAGE shading_rate_image = state::shading_rate_image, (resource: This);
     COMPUTE_TABLE compute_table = state::compute_table, (slot: u32, handle: u64);
     GRAPHICS_TABLE graphics_table = state::graphics_table, (slot: u32, handle: u64);
     COMPUTE_CONSTANT compute_constant = state::compute_constant, (slot: u32, value: u32, offset: u32);
@@ -1667,6 +1679,8 @@ const CLEAR_DSV: u64 = after(15);
 const COPY_TEXTURE: u64 = after(16);
 /// Work of ours (`super::external`), boxed.
 const EXTERNAL: u64 = after(17);
+/// `RSSetShadingRate(base_rate, combiners)` copied by value (title passes stack pointer).
+const SHADING_RATE: u64 = after(18);
 
 /// Writes down work of ours at this place of a title list's stream
 /// ([`super::external`]); gives it back if the list is not written down.
@@ -1787,6 +1801,22 @@ extern "system" fn scissors(this: This, count: u32, items: *const RECT) {
 extern "system" fn blend_factor(this: This, factor: *const [f32; 4]) {
     let given = !factor.is_null();
     front(this).put_with(BLEND_FACTOR, &[u64::from(given)], &[bytes_of(factor, usize::from(given))]);
+}
+extern "system" fn shading_rate(this: This, base_rate: u32, combiners: *const [u32; 2]) {
+    let given = !combiners.is_null();
+    let [c0, c1] = if given {
+        // SAFETY: the title passes two D3D12_SHADING_RATE_COMBINER dwords or null.
+        unsafe { *combiners }
+    } else {
+        [0, 0]
+    };
+    front(this).put(
+        SHADING_RATE,
+        &[
+            u64::from(base_rate) | u64::from(given) << 32,
+            u64::from(c0) | u64::from(c1) << 32,
+        ],
+    );
 }
 extern "system" fn heaps(this: This, count: u32, items: *const This) {
     let count = if items.is_null() { 0 } else { count };
@@ -1982,6 +2012,12 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool,
             VIEWPORTS => state::viewports(list, n as u32, at(w, 1, n)),
             SCISSORS => state::scissors(list, n as u32, at(w, 1, n)),
             BLEND_FACTOR => state::blend_factor(list, at(w, 1, n)),
+            SHADING_RATE => {
+                let base = w[0] as u32;
+                let given = (w[0] >> 32) != 0;
+                let comb = [w[1] as u32, (w[1] >> 32) as u32];
+                state::shading_rate(list, base, if given { &comb } else { std::ptr::null() });
+            }
             HEAPS => state::heaps(list, n as u32, at(w, 1, n)),
             COMPUTE_CONSTANTS => {
                 state::compute_constants(list, w[0] as u32, w[1] as u32, at(w, 2, w[1] as usize), (w[0] >> 32) as u32)
@@ -2077,7 +2113,7 @@ pub(super) const fn table(newer: bool) -> [*const (); 160] {
     f
 }
 
-const MINE: [(usize, *const ()); 50] = [
+const MINE: [(usize, *const ()); 52] = [
     (9, list_close as *const ()),
     (10, list_reset as *const ()),
     (12, draw as *const ()),
@@ -2124,6 +2160,8 @@ const MINE: [(usize, *const ()); 50] = [
     (83, copy_texture_region_x as *const ()),
     (84, copy_resource_x as *const ()),
     (98, dispatch_mesh_x as *const ()),
+    (124, shading_rate as *const ()),
+    (125, shading_rate_image as *const ()),
     (127, dispatch_mesh as *const ()),
     (129, sync as *const ()),
     (130, sync as *const ()),
@@ -2222,7 +2260,7 @@ mod tests {
     /// left in both tables alike records nothing.
     #[test]
     fn every_recording_method_is_written_down() {
-        const NOTHING: [usize; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 28, 29, 33, 34, 73, 99, 124];
+        const NOTHING: [usize; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 28, 29, 33, 34, 73, 99, 126];
         let mine: Vec<usize> = MINE.iter().map(|m| m.0).collect();
         for (slot, _) in METHODS.iter().chain(MORE_METHODS.iter()) {
             assert!(mine.contains(slot) != NOTHING.contains(slot), "slot {slot}");
