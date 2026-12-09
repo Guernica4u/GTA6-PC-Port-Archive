@@ -836,7 +836,7 @@ fn build_items(st: &ModMenuState) -> Vec<MenuItem> {
                     cls.eq_ignore_ascii_case(class)
                 })
                 .collect();
-            list.sort_by(|a, b| a.display_label().to_ascii_lowercase().cmp(&b.display_label().to_ascii_lowercase()));
+            list.sort_by_key(|a| a.display_label().to_ascii_lowercase());
             if list.is_empty() {
                 return vec![MenuItem {
                     label: "No vehicles in class".to_owned(),
@@ -899,7 +899,7 @@ fn build_items(st: &ModMenuState) -> Vec<MenuItem> {
                     c.eq_ignore_ascii_case(cat)
                 })
                 .collect();
-            list.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
+            list.sort_by_key(|a| a.name.to_ascii_lowercase());
             list.into_iter()
                 .map(|w| {
                     let desc = if w.has_ammo {
@@ -1010,7 +1010,7 @@ fn build_items(st: &ModMenuState) -> Vec<MenuItem> {
                 .into_iter()
                 .filter(|p| npc_bucket_label(&p.name) == *bucket)
                 .collect();
-            list.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
+            list.sort_by_key(|a| a.name.to_ascii_lowercase());
             list.into_iter()
                 .map(|p| act(&p.name, &format!("Press A to spawn NPC '{}' in front of you.", p.name), ItemAction::SpawnPed(p.hash)))
                 .collect()
@@ -2048,3 +2048,5 @@ mod tests {
         set_open(false);
     }
 }
+
+
