@@ -53,6 +53,9 @@ pub mod device;
 pub mod dlss;
 #[cfg(windows)]
 mod draw;
+/// Adaptive render scale (`VICTORY_DRS=1`): frame times in, a render scale
+/// out, applied at the next start by the FSR path (`fsr_4k.rs`).
+pub mod drs;
 pub mod dxgi;
 #[cfg(windows)]
 pub mod external;

@@ -272,6 +272,10 @@ impl Meter {
         if self.frame_ms.len() < 2048 {
             self.frame_ms.push(dt_ms);
         }
+        // Adaptive render scale (VICTORY_DRS, off by default): one sample per
+        // presented title frame (frame generation's own presents are left
+        // out), with the time it took. Nothing else in the path changes.
+        crate::drs::sample(crate::frame::current(), now);
         self.frames += 1;
         #[cfg(feature = "diagnostics")]
         {

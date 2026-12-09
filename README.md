@@ -238,6 +238,9 @@ Useful `-More` overrides:
 | `VICTORY_OUTPUT = '2560x1440'` | Custom output resolution (or `'native'`; Series S caps at `1920x1080`) |
 | `VICTORY_SPLIT_UI_4K = '1'` | Opt in to the title's 4K interface plane at 1080p/720p: the scene stays at the output size, the interface is drawn at 3840x2160 and composed down by the host. Off by default (the root-size UI path is the default fix; 1440p stays on it) |
 | `VICTORY_ULTRAWIDE = '1'` | Force the Hor+ ultrawide aspect-ratio patch (auto-enabled for non-16:9 outputs) |
+| `VICTORY_DRS = '1'` | Opt-in **adaptive render scale** (DRS, off by default): the PC FSR render size follows the frame times toward `VICTORY_DRS_TARGET_FPS`, in 5% steps within `VICTORY_DRS_MIN_SCALE`–`VICTORY_DRS_MAX_SCALE` (default 50%–100%). The title sizes its scene render targets at load, so the scale applies at the next start: this run's frame times pick it and it is saved when it changes. Also the F1 menu's **Adaptive render scale (DRS)** switch. Needs the PC upscaler (`-Fsr3`/`-Fsr4K`; NVIDIA DLSS runs off the same scene render size). See [Adaptive render scale](#adaptive-render-scale-drs) |
+| `VICTORY_DRS_TARGET_FPS = '60'` | The frame rate adaptive render scale holds (10–480; default 60, or the frame cap `VICTORY_FRAME_INTERVAL_MS` sets, since scaling cannot beat a cap) |
+| `VICTORY_DRS_MIN_SCALE = '50%'` / `VICTORY_DRS_MAX_SCALE = '100%'` | The adaptive render scale's limits: `0.25`–`1.0` or `25`–`100%`, snapped to the 5% step; the default range is 50%–100% |
 | `VICTORY_THIN_SPLIT = '0'` | Disable parallel splitting of large command lists across translating threads (on by default; ~40–50% faster thin translation) |
 | `VICTORY_PIPELINE_WORKERS = 'high'` | Host pipeline compile workers: `low`, `medium`, `high`, `max`/`full`, or 1–64 (default: two thirds of the logical processors, 2–16, capped by installed RAM) |
 | `VICTORY_BCPACK_FAST_BC7 = '1'` | Opt-in BMI2/SSE2 packed BC7 texture decoder (fast on Zen 3+ / Intel Haswell+) |
@@ -484,6 +487,32 @@ Both **AMD FidelityFX SDK 2.4.0** (FSR 4 / FSR 3.1) and **NVIDIA Streamline SDK 
   loading screens are not paced.
 - **Pacing tip:** For smooth frame-gen pacing, cap the base frame rate at half your
   monitor's refresh rate (e.g. `VICTORY_FRAME_INTERVAL_MS = '16.667'` on 120 Hz).
+
+### Adaptive render scale (DRS)
+
+`VICTORY_DRS=1` (off by default; also the F1 menu's **Adaptive render scale (DRS)**
+switch) makes the FSR render size follow the frame times: instead of the profile's fixed
+render size, the run draws at the scale a small controller chose from the last run's
+presented frame times, targeting `VICTORY_DRS_TARGET_FPS` (default: the frame cap) within
+`VICTORY_DRS_MIN_SCALE`–`VICTORY_DRS_MAX_SCALE` (default 50%–100%) in 5% steps (before the
+first run saves a scale, the profile's own scale starts it off, snapped to that ladder:
+Quality's 2/3 is 65%). Hysteresis
+keeps it from oscillating: it steps down after 6 frames over target (a load spike lowers
+the scale quickly), steps up only after 24 frames under target (recovery is slower),
+ignores the first ~45 frames of a run and one-off hitches, holds still within ±6% of the
+target frame time, and waits 30 frames after a change before another. Bounds are never
+left; sizes are the title's own arithmetic, even at the stock outputs.
+
+**When it applies.** The title sizes its scene render targets from a scale constant
+inside its own image *before its code runs* (`fsr_4k.rs` writes it at load), and the FSR
+dispatch is then told that size every frame; changing it mid-run would need the title to
+re-create its render targets and the FidelityFX context, which it does not offer. So the
+DRS controller measures this run and saves the scale it settles on (`drs_scale` in
+`overlay.txt`); the **next start** applies it — the run's own render size is fixed at
+load. The F1 menu shows the run's scale and measured frame rate, and each change is saved
+as it settles. Making it fully live is the remaining step: the same controller would drive
+a runtime re-query of the title's render size and a re-created FSR context instead of the
+load-time image patch.
 
 ---
 

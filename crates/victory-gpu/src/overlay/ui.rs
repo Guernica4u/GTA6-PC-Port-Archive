@@ -456,6 +456,9 @@ pub(crate) struct MenuState {
     /// `quality`, `balanced`, `performance`) and version (`3`, `4`), read
     /// from the saved settings once.
     pub(crate) fsr_next: Option<(String, String)>,
+    /// The adaptive render scale (DRS) switch for the next start, as this
+    /// menu has it (`overlay.txt`'s `drs`).
+    pub(crate) drs_next: Option<bool>,
     /// The action the Keyboard & Mouse page waits for a key or button to bind.
     pub(crate) rebind: Option<BindAction>,
     /// Optional filter on the Dev tab's launch variables list.
@@ -511,6 +514,7 @@ impl Default for MenuState {
             title_edits: Vec::new(),
             content_height: 0.0,
             fsr_next: None,
+            drs_next: None,
             rebind: None,
             env_filter: String::new(),
             selected_key: String::new(),
@@ -2773,6 +2777,17 @@ fn fsr_start() -> &'static (String, String) {
     })
 }
 
+/// The adaptive render scale switch saved for the next start (`drs` in
+/// `overlay.txt`); `VICTORY_DRS` in the environment wins for the run.
+fn drs_start() -> bool {
+    static START: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *START.get_or_init(|| {
+        super::saved("drs").is_some_and(|value| {
+            matches!(value.trim(), "1" | "on" | "true" | "yes")
+        })
+    })
+}
+
 fn fsr_choice_changed(state: &MenuState) -> bool {
     state.fsr_next.as_ref().is_some_and(|picked| picked != fsr_start())
 }
@@ -3123,6 +3138,68 @@ fn display_tab(ui: &mut egui::Ui, stats: &Stats, state: &mut MenuState, inspecto
         }
         tracing::info!("menu: FSR for the next start = {} (version {})", picked.0, picked.1);
         state.fsr_next = Some(picked);
+    }
+
+    // 5. Adaptive render scale (DRS, VICTORY_DRS): the title's scene render
+    // scale, chosen from this run's frame times for the next start (the
+    // image is patched at load: see `crate::drs`, and the applies-at-load
+    // note in README). The switch is remembered in `overlay.txt`; with
+    // VICTORY_DRS in the environment, that wins.
+    let drs_config = crate::drs::config();
+    let drs_env = std::env::var_os("VICTORY_DRS").is_some();
+    let mut drs_on = *state
+        .drs_next
+        .get_or_insert_with(|| drs_start() || drs_config.enabled);
+    let drs_sub = match crate::drs::status() {
+        Some(status) => format!(
+            "This run {:.0}% ({}) · {:.0} fps · target {:.0} fps",
+            status.applied * 100.0,
+            status.reason.label(),
+            status.fps,
+            status.config.target_fps
+        ),
+        None if drs_config.enabled => format!(
+            "Target {:.0} fps · {:.0}–{:.0}% · on from the next start",
+            drs_config.target_fps,
+            drs_config.min_scale * 100.0,
+            drs_config.max_scale * 100.0
+        ),
+        None => format!(
+            "Target {:.0} fps · {:.0}–{:.0}% · VICTORY_DRS=1 to use it",
+            drs_config.target_fps,
+            drs_config.min_scale * 100.0,
+            drs_config.max_scale * 100.0
+        ),
+    };
+    let drs_active = glass_row(
+        ui,
+        state,
+        "display.drs",
+        "Adaptive render scale (DRS)",
+        Some((&drs_sub, if drs_config.enabled { TEAL } else { DIM })),
+        Some(("NEXT RUN", ROSE_SOFT, ROSE_TEXT)),
+        drs_config.enabled,
+        |ui| {
+            let _ = ui.add_enabled_ui(!drs_env, |ui| {
+                if vice_toggle(ui, &mut drs_on).changed() {
+                    super::save("drs", if drs_on { "1" } else { "0" });
+                    tracing::info!(
+                        "menu: adaptive render scale (VICTORY_DRS) = {}",
+                        u8::from(drs_on)
+                    );
+                }
+            });
+        },
+    );
+    if drs_on != drs_config.enabled && !drs_env {
+        state.drs_next = Some(drs_on);
+    }
+    if drs_active {
+        *inspector = InspectorInfo {
+            title: "Adaptive Render Scale (DRS)".to_owned(),
+            body: "Lets the frame times pick the FSR render scale: the title sizes its scene render targets from that scale at load, so a change applies on the next start (this run's frames decide the next start's scale; it is saved when it changes). The target frame rate defaults to the frame cap; VICTORY_DRS_TARGET_FPS, VICTORY_DRS_MIN_SCALE and VICTORY_DRS_MAX_SCALE set it at launch.".to_owned(),
+            reset_entry: None,
+        };
     }
 
     // Button prompts: the title's icon movie can carry all three styles (Xbox

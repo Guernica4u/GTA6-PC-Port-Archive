@@ -95,22 +95,52 @@ fn use_fsr(
     cfg: &victory_core::Config,
     from_menu: bool,
 ) -> Result<std::path::PathBuf> {
-    fsr_4k::prepare_fsr_4k(prepared, preset)?;
+    // Adaptive render scale (VICTORY_DRS, off by default): the scale this
+    // start draws the scene at is the last run's controller answer, clamped
+    // and quantized to this run's limits; the preset's own scale without it.
+    let drs = victory_gpu::drs::config();
+    let scale = victory_gpu::drs::next_start_scale(&drs, preset.render_scale());
+    // The controller's grid scale is written a hair high so the title's own
+    // single-precision cut-off lands on its even size; the preset path writes
+    // its own scale untouched.
+    let literal = if drs.enabled { victory_gpu::drs::scale_literal(scale) } else { scale };
+    // The one safe point for a render-scale change: this patch runs before
+    // any title code, and the title sizes its scene render targets from the
+    // constant written here. A mid-run change would need it to re-create
+    // those targets and the FidelityFX context (said in the README).
+    fsr_4k::prepare_fsr_4k(prepared, preset, scale, literal)?;
+    if drs.enabled {
+        victory_gpu::drs::note_run_scale(scale);
+    }
     let asked = victory_loader::resolution::asked_output();
     let display_mode = asked
         .map(|(w, h)| format!("{w}x{h}"))
         .unwrap_or_else(|| "3840x2160".to_owned());
     let output = asked.unwrap_or((3840, 2160));
+    let render = fsr_4k::render_size_for_scale([output.0, output.1], literal);
     tracing::info!(
         console = match console {
             Console::SeriesX => "Series X",
             Console::SeriesS => "Series S",
         },
         preset = preset.name(),
-        expected_render = ?preset.render_size_for([output.0, output.1]),
+        scale,
+        expected_render = ?render,
         output = ?[output.0, output.1],
         "PC upscaler: the sizes this profile gives (VICTORY_OUTPUT if set; else the stock 4K frontend on Series X and 1920x1080, written, on Series S)"
     );
+    if drs.enabled {
+        tracing::info!(
+            scale,
+            preset_scale = preset.render_scale(),
+            render = ?render,
+            output = ?[output.0, output.1],
+            target_fps = drs.target_fps,
+            min_scale = drs.min_scale,
+            max_scale = drs.max_scale,
+            "adaptive render scale (VICTORY_DRS): this run draws the scene at this share of the output, fixed in the image at load; this run's frame times choose the next start's scale"
+        );
+    }
     if victory_hle::modules::fidelityfx::dlss_requested() {
         match victory_hle::modules::fidelityfx::use_dlss(cfg.streamline_dir.as_deref(), preset.mode()) {
             Ok(()) => {
@@ -255,6 +285,14 @@ pub fn run(
     }
     if fsr.is_none() {
         victory_hle::modules::fidelityfx::without_upscaler();
+        // The profile the menu chose could not be applied after all: the
+        // adaptive render scale noted before the failure has nothing to drive.
+        if victory_gpu::drs::run_scale().is_some() {
+            victory_gpu::drs::clear_run_scale();
+            tracing::warn!(
+                "adaptive render scale (VICTORY_DRS) is on, but this run ended up without the PC upscaler profile (VICTORY_FSR_4K / the menu's Upscaler quality): it does nothing"
+            );
+        }
     }
     let image = victory_loader::load(&prepared, fsr_cache.as_deref().unwrap_or(&images))?;
     // The program is mapped from the copy `load` wrote: the file's bytes
