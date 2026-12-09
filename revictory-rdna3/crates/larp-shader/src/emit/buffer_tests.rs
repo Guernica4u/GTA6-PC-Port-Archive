@@ -1160,8 +1160,10 @@ mod gpu {
                 for ((_, b_res), (backend, f_res)) in base.iter().zip(fast.iter()) {
                     for (&[a, ..], (&g0, &g1)) in single_cases.iter().zip(b_res.iter().zip(f_res.iter())) {
                         if f32::from_bits(a).is_nan() {
-                            if (lo_bits & 0x7FFF_FFFF) == 0 && (c2 & 0x7FFF_FFFF) == 0 && *backend == "warp" {
-                                assert_eq!(g1 & 0x7FFF_FFFF, 0, "warp med3 {label} NaN input {a:#010x}: got {g1:#010x}");
+                            if (lo_bits & 0x7FFF_FFFF) == 0 && (c2 & 0x7FFF_FFFF) == 0 {
+                                // Bounds -0 and +0: DXIL's FMax/FMin leave the zero's sign open, and
+                                // cards differ (an RX 7900 XTX gives +0 here), as below for numbers.
+                                assert_eq!(g1 & 0x7FFF_FFFF, 0, "{backend} med3 {label} NaN input {a:#010x}: got {g1:#010x}");
                             } else {
                                 // For med3(NaN, lo, hi), clamp yields lo (the non-NaN minimum), matching RDNA2.
                                 assert_eq!(
