@@ -404,6 +404,15 @@ impl Module {
             self.merge(passes);
             self.simplify_cfg();
         }
+        if passes & FOLD != 0 && self.hoist_mesh_vertex_stores() {
+            self.nonfinite_cache = None;
+            self.simplify_cfg();
+            self.merge(passes);
+            self.simplify_cfg();
+            if passes & DEAD != 0 {
+                self.drop_dead();
+            }
+        }
         if passes & DEAD != 0 {
             self.drop_dead();
             self.trim_raw_loads();
@@ -437,6 +446,13 @@ impl Module {
         }
         if passes & SINK != 0 {
             self.sink();
+            if passes & FOLD != 0 && self.simplify_cfg() {
+                self.nonfinite_cache = None;
+                self.merge(passes);
+                if passes & DEAD != 0 {
+                    self.drop_dead();
+                }
+            }
         }
     }
 

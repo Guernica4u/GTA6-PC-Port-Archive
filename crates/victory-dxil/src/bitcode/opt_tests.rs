@@ -5222,4 +5222,146 @@ fn batch_l2_two_arm_select_and_reconvergent_uniform_loop_wave_reads() {
     }
 }
 
+#[test]
+fn wave4_hoist_mesh_vertex_stores_and_uitofp_rcp_legacy_muls() {
+    // 1. `hoist_mesh_vertex_stores`: vertex diamond -> PHIs -> EmitIndices ->
+    //    negated-guard StoreVertexOutput block hoists into `v_end`, eliminating
+    //    the second vertex branch and dead PHIs (and skips when a barrier intervenes).
+    let run_mesh = |with_barrier: bool| -> (usize, usize, usize) {
+        let Kit { mut m, b: entry, reads, .. } = kit();
+        let void = m.void();
+        let i32t = m.int(32);
+        let i8t = m.int(8);
+        let i1t = m.int(1);
+        let f32t = m.float();
+        let flat_ty = m.func_ty(i32t, vec![i32t]);
+        let flat_fn = m.function("dx.op.flattenedThreadIdInGroup.i32", flat_ty, Some(Attr::ReadNone), false);
+        let sc_ty = m.func_ty(void, vec![i32t, i32t, i32t]);
+        let sc_fn = m.function("dx.op.setMeshOutputCounts", sc_ty, Some(Attr::NoUnwind), false);
+        let em_ty = m.func_ty(void, vec![i32t, i32t, i32t, i32t, i32t]);
+        let em_fn = m.function("dx.op.emitIndices", em_ty, Some(Attr::NoUnwind), false);
+        let sv_ty = m.func_ty(void, vec![i32t, i32t, i32t, i8t, f32t, i32t]);
+        let sv_fn = m.function("dx.op.storeVertexOutput.f32", sv_ty, Some(Attr::NoUnwind), false);
+        let bar_ty = m.func_ty(void, vec![i32t, i32t]);
+        let bar_fn = m.function("dx.op.barrier", bar_ty, Some(Attr::NoUnwind), false);
+
+        let (k0, k1, k2, k80, k96, k168, k169, k171) = (
+            m.i32(0), m.i32(1), m.i32(2), m.i32(80), m.i32(96), m.i32(168), m.i32(169), m.i32(171),
+        );
+        let col0 = m.i8(0);
+        let col1 = m.i8(1);
+        let btrue = m.bool(true);
+        let tid = m.call(entry, flat_fn, vec![k96]);
+        let nv = m.call(entry, reads, vec![k0, k1]);
+        let np = m.call(entry, reads, vec![k1, k2]);
+        m.call(entry, sc_fn, vec![k168, nv, np]);
+        let active_v = m.cmp(entry, pred::IUGT, nv, tid);
+
+        let v_work = m.new_block();
+        let v_skip = m.new_block();
+        let join = m.new_block();
+        let emit_b = m.new_block();
+        let emit_skip = m.new_block();
+        let e_branch = m.new_block();
+        let e_store = m.new_block();
+        let e_done = m.new_block();
+
+        m.terminate(entry, Term::CondBr(active_v, v_work, v_skip));
+        let raw0 = m.call(v_work, reads, vec![tid, k0]);
+        let raw1 = m.call(v_work, reads, vec![tid, k1]);
+        m.terminate(v_work, Term::Br(join));
+        m.terminate(v_skip, Term::Br(join));
+
+        let p0 = m.phi(join, i32t);
+        let p1 = m.phi(join, i32t);
+        m.set_phi(p0, vec![(raw0, v_work), (k0, v_skip)]);
+        m.set_phi(p1, vec![(raw1, v_work), (k0, v_skip)]);
+        let active_p = m.cmp(join, pred::IUGT, np, tid);
+        m.terminate(join, Term::CondBr(active_p, emit_b, emit_skip));
+
+        m.call(emit_b, em_fn, vec![k169, tid, k0, k1, k2]);
+        if with_barrier {
+            m.call(emit_b, bar_fn, vec![k80, k1]);
+        }
+        m.terminate(emit_b, Term::Br(e_branch));
+        m.terminate(emit_skip, Term::Br(e_branch));
+
+        let not_v = m.bin(e_branch, Bin::Xor, active_v, btrue);
+        let _ = i1t;
+        m.terminate(e_branch, Term::CondBr(not_v, e_done, e_store));
+
+        let f0 = m.cast(e_store, Cast::Bitcast, p0, f32t);
+        let f1 = m.cast(e_store, Cast::Bitcast, p1, f32t);
+        m.call(e_store, sv_fn, vec![k171, k0, k0, col0, f0, tid]);
+        m.call(e_store, sv_fn, vec![k171, k0, k0, col1, f1, tid]);
+        m.terminate(e_store, Term::Br(e_done));
+        m.terminate(e_done, Term::Ret);
+
+        m.optimise(ALL);
+        let phis: usize = m.blocks.iter().map(|b| b.phis.len()).sum();
+        let cond_brs = m.blocks.iter().filter(|b| matches!(b.term, Some(Term::CondBr(..)))).count();
+        let stores = m.blocks.iter().flat_map(|b| b.body.iter()).filter(|&&id| {
+            matches!(&m.insts[id as usize].op, Op::Call(f, _) if m.funcs[*f as usize].name == "dx.op.storeVertexOutput.f32")
+        }).count();
+        m.write();
+        (phis, cond_brs, stores)
+    };
+
+    let (phis_ok, brs_ok, stores_ok) = run_mesh(false);
+    assert_eq!(stores_ok, 2, "both StoreVertexOutput calls must survive");
+    assert_eq!(phis_ok, 0, "all vertex PHIs must vanish once StoreVertexOutput hoists into v_work");
+    assert_eq!(brs_ok, 2, "only the 1 vertex branch + 1 EmitIndices branch should remain");
+
+    let (phis_bar, brs_bar, stores_bar) = run_mesh(true);
+    assert_eq!(stores_bar, 2, "barrier case must preserve both StoreVertexOutput calls");
+    assert_eq!(phis_bar, 2, "barrier between join and e_branch must prevent hoisting");
+    assert_eq!(brs_bar, 3, "barrier case must preserve the second vertex branch");
+
+    // 2. `hoist_normalised_legacy_muls` Family C: `c * (1.0 / uitofp(n))` where `c`
+    //    contains finite factor `uitofp(n)` hoists ONE `select(d > 0, 1/d, 0)` and
+    //    eliminates per-product legacy select guards.
+    {
+        let Kit { mut m, b, reads, writes, .. } = kit();
+        m.finite_reads = true;
+        let f32t = m.float();
+        let i32t = m.int(32);
+        let (k0, k1, k2, k255) = (m.i32(0), m.i32(1), m.i32(2), m.i32(255));
+        let zero = m.f32(0.0f32.to_bits());
+        let one = m.f32(1.0f32.to_bits());
+
+        let raw_n = m.call(b, reads, vec![k0, k1]);
+        let n_u = m.bin(b, Bin::And, raw_n, k255);
+        let d = m.cast(b, Cast::UiToFp, n_u, f32t);
+        let inv = m.bin(b, Bin::SDiv, one, d);
+
+        let r_a = m.call(b, reads, vec![k1, k2]);
+        let r_b = m.call(b, reads, vec![k2, k0]);
+        let fa = m.cast(b, Cast::UiToFp, r_a, f32t);
+        let fb = m.cast(b, Cast::UiToFp, r_b, f32t);
+        let ca = m.bin(b, Bin::Mul, fa, d);
+        let cb = m.bin(b, Bin::Mul, fb, d);
+
+        let pa = m.bin(b, Bin::Mul, ca, inv);
+        let za = m.cmp(b, pred::OEQ, ca, zero);
+        let sa = m.select(b, za, zero, pa);
+        if let V::Inst(i) = sa { m.legacy.insert(i); }
+
+        let pb = m.bin(b, Bin::Mul, cb, inv);
+        let zb = m.cmp(b, pred::OEQ, cb, zero);
+        let sb = m.select(b, zb, zero, pb);
+        if let V::Inst(i) = sb { m.legacy.insert(i); }
+
+        let ba = m.cast(b, Cast::Bitcast, sa, i32t);
+        let bb = m.cast(b, Cast::Bitcast, sb, i32t);
+        m.call(b, writes, vec![ba, bb]);
+        m.terminate(b, Term::Ret);
+
+        m.optimise(ALL);
+        let selects = m.blocks[b].body.iter().filter(|&&id| matches!(m.insts[id as usize].op, Op::Select(..))).count();
+        assert_eq!(selects, 1, "2 uitofp-factor legacy muls must hoist into 1 shared r_safe select, got {selects}");
+        m.write();
+    }
+}
+
+
 

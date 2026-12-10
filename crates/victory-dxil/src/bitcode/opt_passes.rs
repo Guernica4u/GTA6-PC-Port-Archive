@@ -166,10 +166,22 @@ impl Module {
                     if !self.sum_of_squares(dot, nf, &mut squares, 8) {
                         continue;
                     }
+                    let unwrap_legacy_mul = |v: V| -> V {
+                        let s = self.strip_sign(v);
+                        if let V::Inst(ci) = s
+                            && self.legacy.contains(&ci)
+                            && let Op::Select(_, z, inner) = self.insts[ci as usize].op
+                            && self.float_k(z) == Some(0.0)
+                        {
+                            self.strip_sign(inner)
+                        } else {
+                            s
+                        }
+                    };
                     let matches_sq =
                         |u: V| squares.contains(&self.strip(u)) || squares.contains(&self.strip_sign(u));
                     let ok = matches_sq(c)
-                        || (match self.strip_sign(c) {
+                        || (match unwrap_legacy_mul(c) {
                             V::Inst(ci) => match self.insts[ci as usize].op {
                                 Op::Bin(Bin::Mul, a, b) => {
                                     (matches_sq(a) && self.finite_data(b, nf))
@@ -199,11 +211,54 @@ impl Module {
                     if inst_block[dj as usize].is_none() || !self.finite_data(c, nf) {
                         continue;
                     }
+                    // Family B: `c * (k / s)` where `s = sum_of_nonneg` including `c`.
+                    // Family C: `c * (k / d)` where `d = uitofp(...)` (so `d == 0` or `d >= 1`,
+                    // making `k / d` finite whenever `d > 0`) and `c` contains finite factor `d`
+                    // (so `d == 0 => c == 0`, making `c * select(d > 0, k / d, 0)` bit-exact).
                     let mut terms = Vec::new();
                     let base = self.strip_sign(c);
-                    if self.sum_of_nonneg(denom, nf, &mut terms, 8)
-                        && (terms.contains(&self.strip(c)) || terms.contains(&base))
+                    let mut rcp_ok = self.sum_of_nonneg(denom, nf, &mut terms, 8)
+                        && (terms.contains(&self.strip(c)) || terms.contains(&base));
+                    if !rcp_ok
+                        && let V::Inst(di) = self.strip(denom)
+                        && matches!(self.insts[di as usize].op, Op::Cast(Cast::UiToFp, _))
                     {
+                        fn has_finite_factor(
+                            m: &Module,
+                            v: V,
+                            target: V,
+                            nf: &[bool],
+                            depth: u32,
+                        ) -> bool {
+                            let s = m.strip_sign(v);
+                            if s == target {
+                                return true;
+                            }
+                            if depth == 0 {
+                                return false;
+                            }
+                            let inner = if let V::Inst(ci) = s
+                                && m.legacy.contains(&ci)
+                                && let Op::Select(_, z, iv) = m.insts[ci as usize].op
+                                && m.float_k(z) == Some(0.0)
+                            {
+                                m.strip_sign(iv)
+                            } else {
+                                s
+                            };
+                            if let V::Inst(ci) = inner
+                                && let Op::Bin(Bin::Mul, a, b) = m.insts[ci as usize].op
+                            {
+                                return (has_finite_factor(m, a, target, nf, depth - 1)
+                                    && m.finite_data(b, nf))
+                                    || (has_finite_factor(m, b, target, nf, depth - 1)
+                                        && m.finite_data(a, nf));
+                            }
+                            false
+                        }
+                        rcp_ok = has_finite_factor(self, c, V::Inst(di), nf, 4);
+                    }
+                    if rcp_ok {
                         groups
                             .entry(dj)
                             .or_insert_with(|| (denom, Vec::new()))
@@ -1185,6 +1240,358 @@ impl Module {
         true
     }
 
+    /// Hoists a guarded `dx.op.storeVertexOutput.*` block across `EmitIndices`
+    /// back into the tail of the dominating vertex-computation block when both
+    /// branches test the same (or negated) vertex-active condition and
+    /// `SetMeshOutputCounts` already dominates the vertex tail.
+    ///
+    /// In Xbox mesh shaders, vertex attributes are computed inside `if (tid < nv)`,
+    /// carried across `if (tid < np) EmitIndices(...)` via 22-38 PHIs, and then
+    /// unpacked and exported in a second `if (tid < nv) StoreVertexOutput(...)`.
+    /// Because `StoreVertexOutput` and `EmitIndices` write disjoint mesh output
+    /// arrays with no ordering dependency after `SetMeshOutputCounts`, hoisting
+    /// `StoreVertexOutput` + its local pure unpack ops into `V_end` eliminates
+    /// 22-38 live VGPR PHIs, drops the redundant branch, and exposes f16
+    /// pack/unpack peepholes directly in `V_end`.
+    pub(super) fn hoist_mesh_vertex_stores(&mut self) -> bool {
+        if self.blocks.len() <= 2
+            || !self.funcs.iter().any(|f| f.name == "dx.op.setMeshOutputCounts")
+        {
+            return false;
+        }
+        let n = self.blocks.len();
+        let tree = self.dominator_tree();
+        let (tin, tout, _post, loop_depth) = self.dfs_and_loop_depths(&tree);
+        let dominates = |a: usize, b: usize| tin[a] != 0 && tin[a] <= tin[b] && tout[b] <= tout[a];
+
+        let mut smoc_blk: Option<usize> = None;
+        for &b in &tree.order {
+            for &id in &self.blocks[b].body {
+                if let Op::Call(f, ref args) = self.insts[id as usize].op
+                    && self.funcs.get(f as usize).is_some_and(|ff| ff.name == "dx.op.setMeshOutputCounts")
+                    && args.len() == 3
+                    && self.int_k(args[0]) == Some((32, 168))
+                {
+                    if smoc_blk.is_some() {
+                        return false;
+                    }
+                    smoc_blk = Some(b);
+                }
+            }
+        }
+        let Some(smoc_blk) = smoc_blk else {
+            return false;
+        };
+
+        let mut def_blk = vec![usize::MAX; self.insts.len()];
+        let mut used_blk: Vec<Option<usize>> = vec![None; self.insts.len()];
+        let mark_use = |used: &mut [Option<usize>], v: V, b: usize| {
+            if let V::Inst(u) = v {
+                let slot = &mut used[u as usize];
+                *slot = match *slot {
+                    None => Some(b),
+                    Some(prev) if prev == b => Some(b),
+                    Some(_) => Some(usize::MAX),
+                };
+            }
+        };
+        for &b in &tree.order {
+            for &id in &self.blocks[b].phis {
+                def_blk[id as usize] = b;
+                for_each_operand(&self.insts[id as usize].op, |v| mark_use(&mut used_blk, v, b));
+            }
+            for &id in &self.blocks[b].body {
+                def_blk[id as usize] = b;
+                for_each_operand(&self.insts[id as usize].op, |v| mark_use(&mut used_blk, v, b));
+            }
+            if let Some(Term::CondBr(c, _, _)) = self.blocks[b].term {
+                mark_use(&mut used_blk, c, b);
+            }
+        }
+
+        let is_store_vertex = |id: u32| -> bool {
+            if let Op::Call(f, ref args) = self.insts[id as usize].op {
+                self.funcs
+                    .get(f as usize)
+                    .is_some_and(|ff| ff.name.starts_with("dx.op.storeVertexOutput."))
+                    && args.first().and_then(|&a| self.int_k(a)) == Some((32, 171))
+            } else {
+                false
+            }
+        };
+        let is_pure_unpack = |id: u32| -> bool {
+            match &self.insts[id as usize].op {
+                Op::Bin(..)
+                | Op::Cast(..)
+                | Op::Cmp(..)
+                | Op::Select(..)
+                | Op::Extract(..) => true,
+                Op::Call(f, _) => {
+                    self.funcs.get(*f as usize).and_then(|ff| ff.attr) == Some(Attr::ReadNone)
+                }
+                _ => false,
+            }
+        };
+        let has_blocking = |b: usize| -> bool {
+            for &id in &self.blocks[b].body {
+                if let Op::Call(f, _) = self.insts[id as usize].op
+                    && let Some(ff) = self.funcs.get(f as usize)
+                {
+                    let nm = ff.name.as_str();
+                    if nm == "dx.op.barrier"
+                        || nm.starts_with("dx.op.barrierBy")
+                        || nm == "dx.op.setMeshOutputCounts"
+                        || nm.starts_with("dx.op.storeVertexOutput.")
+                    {
+                        return true;
+                    }
+                }
+            }
+            false
+        };
+        let match_cond = |c2: V, c1: V| -> Option<bool> {
+            if c2 == c1 {
+                return Some(true);
+            }
+            let is_not = |x: V, y: V| -> bool {
+                if let V::Inst(i) = x
+                    && let Op::Bin(Bin::Xor, a, b) = self.insts[i as usize].op
+                {
+                    (a == y && self.int_k(b) == Some((1, 1)))
+                        || (b == y && self.int_k(a) == Some((1, 1)))
+                } else {
+                    false
+                }
+            };
+            if is_not(c2, c1) || is_not(c1, c2) {
+                return Some(false);
+            }
+            None
+        };
+
+        let mut moves: Vec<(usize, usize, HashMap<u32, V>)> = Vec::new();
+        let mut claimed_ecand: HashSet<usize> = HashSet::new();
+        let mut claimed_vend: HashSet<usize> = HashSet::new();
+
+        for &e_branch in &tree.order {
+            if loop_depth[e_branch] != 0 {
+                continue;
+            }
+            let Some(Term::CondBr(cond2, t2, f2)) = self.blocks[e_branch].term else {
+                continue;
+            };
+            if t2 == f2 {
+                continue;
+            }
+            for &(e_cand, took_true) in &[(t2, true), (f2, false)] {
+                if claimed_ecand.contains(&e_cand)
+                    || tin[e_cand] == 0
+                    || loop_depth[e_cand] != 0
+                    || tree.preds[e_cand].len() != 1
+                    || !self.blocks[e_cand].phis.is_empty()
+                    || !matches!(self.blocks[e_cand].term, Some(Term::Br(_)))
+                {
+                    continue;
+                }
+                let mut has_store = false;
+                let mut body_ok = true;
+                for &id in &self.blocks[e_cand].body {
+                    if is_store_vertex(id) {
+                        has_store = true;
+                    } else if is_pure_unpack(id)
+                        && used_blk[id as usize].is_none_or(|u| u == e_cand)
+                    {
+                        // Local pure unpack op only used inside `e_cand`.
+                    } else {
+                        body_ok = false;
+                        break;
+                    }
+                }
+                if !has_store || !body_ok {
+                    continue;
+                }
+
+                // Walk up `idom` from `e_branch` to find the vertex-diamond join `j`.
+                let mut cur = tree.idom[e_branch];
+                let mut steps = 0usize;
+                let mut found: Option<(usize, HashMap<u32, V>)> = None;
+                while cur != usize::MAX && steps < 64 {
+                    steps += 1;
+                    let j = cur;
+                    let next = tree.idom[j];
+                    if loop_depth[j] == 0
+                        && tree.preds[j].len() == 2
+                        && !self.blocks[j].phis.is_empty()
+                        && next != usize::MAX
+                        && next != j
+                        && loop_depth[next] == 0
+                        && let Some(Term::CondBr(cond1, t1, f1)) = self.blocks[next].term
+                        && t1 != f1
+                        && let Some(same_pol) = match_cond(cond2, cond1)
+                    {
+                        let (v_entry, v_skip) = if took_true == same_pol {
+                            (t1, f1)
+                        } else {
+                            (f1, t1)
+                        };
+                        let v_skip_pred = if v_skip == j {
+                            Some(next)
+                        } else if tin[v_skip] != 0
+                            && tree.preds[v_skip].len() == 1
+                            && self.blocks[v_skip].phis.is_empty()
+                            && self.blocks[v_skip].body.is_empty()
+                            && matches!(self.blocks[v_skip].term, Some(Term::Br(t)) if t == j)
+                        {
+                            Some(v_skip)
+                        } else {
+                            None
+                        };
+                        if let Some(skip_p) = v_skip_pred
+                            && tin[v_entry] != 0
+                            && tree.preds[v_entry].len() == 1
+                        {
+                            let p0 = tree.preds[j][0];
+                            let p1 = tree.preds[j][1];
+                            let v_end = if p0 == skip_p {
+                                Some(p1)
+                            } else if p1 == skip_p {
+                                Some(p0)
+                            } else {
+                                None
+                            };
+                            if let Some(v_end) = v_end
+                                && v_end != skip_p
+                                && !claimed_vend.contains(&v_end)
+                                && loop_depth[v_end] == 0
+                                && dominates(v_entry, v_end)
+                                && dominates(smoc_blk, v_end)
+                                && matches!(self.blocks[v_end].term, Some(Term::Br(t)) if t == j)
+                            {
+                                // Verify every path from `j` reaches `e_branch` via a
+                                // barrier/store-free finite DAG with no early exits.
+                                let mut color = vec![0u8; n];
+                                let mut region_ok = !has_blocking(e_branch);
+                                if region_ok {
+                                    let mut dfs: Vec<(usize, usize)> = vec![(j, 0)];
+                                    color[j] = 1;
+                                    while let Some((u, si)) = dfs.last_mut() {
+                                        let u = *u;
+                                        if u == e_branch {
+                                            color[u] = 2;
+                                            dfs.pop();
+                                            continue;
+                                        }
+                                        if *si == 0 {
+                                            if !dominates(j, u)
+                                                || u == e_cand
+                                                || has_blocking(u)
+                                            {
+                                                region_ok = false;
+                                                break;
+                                            }
+                                            if successors(self.blocks[u].term).is_empty() {
+                                                region_ok = false;
+                                                break;
+                                            }
+                                        }
+                                        let succs = successors(self.blocks[u].term);
+                                        if *si < succs.len() {
+                                            let s = succs[*si];
+                                            *si += 1;
+                                            if s >= n || color[s] == 1 {
+                                                region_ok = false;
+                                                break;
+                                            }
+                                            if color[s] == 0 {
+                                                color[s] = 1;
+                                                dfs.push((s, 0));
+                                            }
+                                        } else {
+                                            color[u] = 2;
+                                            dfs.pop();
+                                        }
+                                    }
+                                    if color[e_branch] != 2 || color[e_cand] != 0 {
+                                        region_ok = false;
+                                    }
+                                }
+                                if region_ok {
+                                    let mut phi_remap: HashMap<u32, V> = HashMap::new();
+                                    let mut phis_ok = true;
+                                    for &pid in &self.blocks[j].phis {
+                                        if let Op::Phi(ref inc) = self.insts[pid as usize].op
+                                            && let Some(&(v, _)) = inc.iter().find(|&&(_, p)| p == v_end)
+                                        {
+                                            phi_remap.insert(pid, v);
+                                        } else {
+                                            phis_ok = false;
+                                            break;
+                                        }
+                                    }
+                                    if phis_ok {
+                                        let mut in_ecand: HashSet<u32> = HashSet::new();
+                                        let mut ops_ok = true;
+                                        for &id in &self.blocks[e_cand].body {
+                                            for_each_operand(&self.insts[id as usize].op, |v| {
+                                                if !ops_ok {
+                                                    return;
+                                                }
+                                                let V::Inst(u) = v else { return };
+                                                if in_ecand.contains(&u) {
+                                                    return;
+                                                }
+                                                let resolved = phi_remap.get(&u).copied().unwrap_or(v);
+                                                if let V::Inst(r) = resolved {
+                                                    let db = def_blk[r as usize];
+                                                    if db == usize::MAX || !dominates(db, v_end) {
+                                                        ops_ok = false;
+                                                    }
+                                                }
+                                            });
+                                            if !ops_ok {
+                                                break;
+                                            }
+                                            in_ecand.insert(id);
+                                        }
+                                        if ops_ok {
+                                            found = Some((v_end, phi_remap));
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if next == j {
+                        break;
+                    }
+                    cur = next;
+                }
+
+                if let Some((v_end, phi_remap)) = found {
+                    claimed_ecand.insert(e_cand);
+                    claimed_vend.insert(v_end);
+                    moves.push((e_cand, v_end, phi_remap));
+                }
+            }
+        }
+
+        if moves.is_empty() {
+            return false;
+        }
+        for (e_cand, v_end, phi_remap) in moves {
+            let moved = std::mem::take(&mut self.blocks[e_cand].body);
+            for &id in &moved {
+                map_operands(&mut self.insts[id as usize].op, |v| match v {
+                    V::Inst(u) => phi_remap.get(&u).copied().unwrap_or(v),
+                    _ => v,
+                });
+            }
+            self.blocks[v_end].body.extend(moved);
+        }
+        true
+    }
+
     /// Promotes loop-nested indexed select chains (`v_movrels_b32` lowerings:
     /// `sel_k = select(idx == k, val_k, sel_{k-1})` for contiguous `k = 0..N`,
     /// `N >= 12`) to a read-only-in-loop `private_global [N x i32]` array
@@ -1567,7 +1974,7 @@ impl Module {
                 .sum();
             (chains, selects)
         };
-        clusters.sort_by(|a, b| cluster_score(b).1.cmp(&cluster_score(a).1));
+        clusters.sort_by_key(|a| std::cmp::Reverse(cluster_score(a).1));
 
         let dom_lca = |mut a: usize, b: usize| -> usize {
             while !dominates(a, b) {
@@ -1607,13 +2014,11 @@ impl Module {
         let ptr_i32 = self.ptr_in(i32_ty, 0);
 
         let mut splice_before: HashMap<(usize, u32), Vec<u32>> = HashMap::new();
-        let mut next_glob_id = 0usize;
 
-        for cl in accepted {
+        for (next_glob_id, cl) in accepted.into_iter().enumerate() {
             let arr_ty = self.array(cl.base_len as u32, i32_ty);
             let undef_arr = self.undef(arr_ty);
             let gname = format!("__movrel_{next_glob_id}");
-            next_glob_id += 1;
             let glob = self.private_global(&gname, undef_arr);
 
             let mut common_dom = slices[cl.members[0].0].pre;
