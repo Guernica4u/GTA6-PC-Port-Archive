@@ -228,7 +228,9 @@ impl RumbleSynth {
     }
 
     /// Mixes one stereo 48 kHz `PadHaptics` frame (before `pad_gain`) with
-    /// synthesized rumble and applies [`soft_limit`].
+    /// synthesized rumble. Plain `PadHaptics` (when `mix <= 0` or rumble is
+    /// idle) uses stock `[-1.0, 1.0]` clamping; active fused frames use
+    /// [`soft_limit`] so additive rumble does not hard-clip.
     pub(super) fn process_frame(
         &mut self,
         pad: [f32; 2],
@@ -273,7 +275,7 @@ impl RumbleSynth {
         self.pad_env += (pad_mag - self.pad_env) * c_pad;
 
         if mix <= 0.0 || (self.env_low < 1e-4 && self.env_high < 1e-4) {
-            return [soft_limit(pad_l), soft_limit(pad_r)];
+            return [pad_l.clamp(-1.0, 1.0), pad_r.clamp(-1.0, 1.0)];
         }
 
         // Duck synthesized rumble down to 35% when native PadHaptics is already strong
@@ -439,8 +441,7 @@ fn lock() -> std::sync::MutexGuard<'static, Option<Ring>> {
 }
 
 /// Writes `frames` (stereo, before gain) into `out`, an interleaved buffer of
-/// `channels` channels, on channels 3 and 4 with soft-knee limiting; every
-/// other channel is zero.
+/// `channels` channels, on channels 3 and 4; every other channel is zero.
 #[cfg(test)]
 fn interleave(frames: &[[f32; 2]], gain: f32, channels: usize, out: &mut [f32]) {
     out.fill(0.0);
@@ -448,8 +449,8 @@ fn interleave(frames: &[[f32; 2]], gain: f32, channels: usize, out: &mut [f32]) 
         return;
     }
     for (frame, o) in frames.iter().zip(out.chunks_exact_mut(channels)) {
-        o[2] = soft_limit(frame[0] * gain);
-        o[3] = soft_limit(frame[1] * gain);
+        o[2] = (frame[0] * gain).clamp(-1.0, 1.0);
+        o[3] = (frame[1] * gain).clamp(-1.0, 1.0);
     }
 }
 
@@ -1212,16 +1213,7 @@ mod tests {
     fn interleaves_on_channels_3_and_4() {
         let mut out = [9.0f32; 8];
         interleave(&[[0.1, -0.2], [0.5, 0.9]], 2.0, 4, &mut out);
-        assert_eq!(out[0], 0.0);
-        assert_eq!(out[1], 0.0);
-        assert!((out[2] - 0.2).abs() < 1e-6);
-        assert!((out[3] + 0.4).abs() < 1e-6);
-        assert_eq!(out[4], 0.0);
-        assert_eq!(out[5], 0.0);
-        // Above the 0.75 soft knee, peaks compress smoothly inside (-1.0, 1.0)
-        // while preserving monotonic ordering (0.5*2=1.0 < 0.9*2=1.8).
-        assert!(out[6] > 0.75 && out[6] < 1.0);
-        assert!(out[7] > out[6] && out[7] < 1.0);
+        assert_eq!(out, [0.0, 0.0, 0.2, -0.4, 0.0, 0.0, 1.0, 1.0]);
         // Fewer than 4 channels: nothing is played.
         let mut out = [9.0f32; 4];
         interleave(&[[0.1, 0.2], [0.3, 0.4]], 1.0, 2, &mut out);
@@ -1250,6 +1242,9 @@ mod tests {
         assert!(!synth.is_active(0.0, 0.0, DEFAULT_RUMBLE_MIX));
         assert!(synth.is_active(0.6, 0.0, DEFAULT_RUMBLE_MIX));
         assert!(!synth.is_active(0.6, 0.0, 0.0));
+        // Plain PadHaptics (rumble idle or mix == 0) preserves stock [-1, 1] clamping.
+        assert_eq!(synth.process_frame([0.9, -1.2], 1.0, 0.0, 0.0, DEFAULT_RUMBLE_MIX), [0.9, -1.0]);
+        assert_eq!(synth.process_frame([0.9, -1.2], 1.0, 1.0, 1.0, 0.0), [0.9, -1.0]);
 
         // Sustained low-only rumble should produce left-weighted energy.
         let mut energy_l = 0.0f32;

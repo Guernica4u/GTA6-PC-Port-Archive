@@ -94,7 +94,7 @@ Enhanced `larp.exe` includes **native HID support** over **both USB and Bluetoot
    - **DualSense light bar** (`LARP_DS_LIGHTBAR`): switch live between `Dynamic (game)`, `Off`, `Blue`, `Red`, `Amber`, `Magenta`, `White` (or set any `#RRGGBB` hex color in env)
    - **DualSense USB haptics & gain** (`LARP_DS_HAPTICS`, `LARP_HAPTICS_GAIN_DB`): toggle USB actuator haptics and adjust gain (`0` to `+14 dB`, default `+8 dB`) live in `F10 → Controls`
    - `$env:LARP_HAPTICS_RUMBLE_MIX = '0.65'` (scale synthesized `SetRumbleState` waveform fusion into USB haptics; `'0'` for pure `PadHaptics` only)
-   - `$env:LARP_DS_RUMBLE_V1 = '1'` (legacy pre-2.24 DualSense firmware rumble emulation; default uses firmware >= 2.24 improved rumble)
+   - `$env:LARP_DS_RUMBLE_V2 = '1'` (opt in to Sony firmware >= 2.24 improved HID rumble emulation when audio haptics is not streaming; default keeps stock v1 rumble)
    - `$env:LARP_DS_TRIGGER_RUMBLE = 'wall'` (use rigid wall instead of 28–80 Hz vibration for scalar trigger rumble fallback)
    - `$env:LARP_PROMPTS = 'xbox'` (if you prefer Xbox ABXY icons on a PlayStation pad)
 

@@ -925,10 +925,11 @@ pub(super) struct DualSenseOutput {
     /// so HID rumble flags (`valid_flag0` 0x01/0x02, `valid_flag2` 0x04) must
     /// stay cleared (setting them mutes USB channels 3–4).
     pub audio_haptics_active: bool,
-    /// Use legacy pre-2.24 firmware rumble emulation (`LARP_DS_RUMBLE_V1=1`).
-    /// When false (default), uses Sony's firmware >= 2.24 improved rumble
-    /// (`COMPATIBLE_VIBRATION2`, `valid_flag2 |= 0x04`).
-    pub legacy_rumble_v1: bool,
+    /// Opt in to Sony's firmware >= 2.24 improved HID rumble emulation
+    /// (`COMPATIBLE_VIBRATION2`, `valid_flag2 |= 0x04`) via `LARP_DS_RUMBLE_V2=1`.
+    /// When false (default), keeps stock v1 rumble (`valid_flag0 = 0x03`) when
+    /// audio haptics is not streaming so older firmware and Bluetooth match `main`.
+    pub rumble_v2: bool,
 }
 
 /// The output report that sets the motors (`low` the left, heavy one;
@@ -1041,10 +1042,10 @@ pub(super) fn rumble_report_with_options(
             // haptics without touching unrelated power_save_control bits.
             if !opts.audio_haptics_active && (low > 0 || high > 0) {
                 r[common] |= 0x02; // DS_OUTPUT_VALID_FLAG0_HAPTICS_SELECT
-                if opts.legacy_rumble_v1 {
-                    r[common] |= 0x01; // DS_OUTPUT_VALID_FLAG0_COMPATIBLE_VIBRATION
-                } else {
+                if opts.rumble_v2 {
                     r[common + 38] |= 0x04; // DS_OUTPUT_VALID_FLAG2_COMPATIBLE_VIBRATION2 (fw >= 2.24)
+                } else {
+                    r[common] |= 0x01; // DS_OUTPUT_VALID_FLAG0_COMPATIBLE_VIBRATION (default v1)
                 }
                 r[common + 2] = high;
                 r[common + 3] = low;
@@ -1775,7 +1776,7 @@ mod host {
         };
         let mut sent_lightbar: Option<[u8; 3]> = None;
         let mut sent_audio_haptics = false;
-        let legacy_rumble_v1 = super::env_flag("LARP_DS_RUMBLE_V1");
+        let rumble_v2 = super::env_flag("LARP_DS_RUMBLE_V2");
         let mut write_failed = false;
         // Clear any leftover adaptive-trigger resistance from a previous
         // session before the title sets new effects (#1285).
@@ -1816,7 +1817,7 @@ mod host {
                     super::DualSenseOutput {
                         lightbar,
                         audio_haptics_active: usb_haptics,
-                        legacy_rumble_v1,
+                        rumble_v2,
                     },
                 );
                 if !write(handle, wrote, &report) && !write_failed && !RELEASING.load(Ordering::Acquire)
@@ -2394,9 +2395,9 @@ mod tests {
 
     #[test]
     fn rumble_reports_put_the_motors_where_sony_reads_them() {
-        // DualSense default uses Sony firmware >= 2.24 improved rumble
-        // (valid_flag0 = 0x02 HAPTICS_SELECT, valid_flag2 = 0x04 COMPATIBLE_VIBRATION2)
-        // and always pads USB output reports to at least 48 bytes so valid_flag2 fits.
+        // DualSense default HID fallback keeps stock v1 rumble (valid_flag0 = 0x03)
+        // when non-zero motors are requested without audio haptics, while always
+        // sizing USB output reports to at least 48 bytes so valid_flag2 fits.
         let r = rumble_report(
             Sony::DualSense,
             false,
@@ -2406,11 +2407,12 @@ mod tests {
             Triggers::default(),
         );
         assert_eq!(r.len(), 48);
-        assert_eq!(&r[..5], &[0x02, 0x02, 0x00, 0x80, 0xFF]);
-        assert_eq!(r[1 + 38] & 0x04, 0x04);
+        assert_eq!(&r[..5], &[0x02, 0x03, 0x00, 0x80, 0xFF]);
+        assert_eq!(r[1 + 38] & 0x04, 0x00);
 
-        // Legacy pre-2.24 v1 mode sets valid_flag0 = 0x03 and leaves valid_flag2 clear.
-        let r_v1 = rumble_report_with_options(
+        // Opt-in firmware >= 2.24 v2 mode (LARP_DS_RUMBLE_V2=1) sets
+        // valid_flag0 = 0x02 and valid_flag2 = 0x04 (COMPATIBLE_VIBRATION2).
+        let r_v2 = rumble_report_with_options(
             Sony::DualSense,
             false,
             48,
@@ -2418,12 +2420,12 @@ mod tests {
             0x8000,
             Triggers::default(),
             DualSenseOutput {
-                legacy_rumble_v1: true,
+                rumble_v2: true,
                 ..Default::default()
             },
         );
-        assert_eq!(&r_v1[..5], &[0x02, 0x03, 0x00, 0x80, 0xFF]);
-        assert_eq!(r_v1[1 + 38] & 0x04, 0x00);
+        assert_eq!(&r_v2[..5], &[0x02, 0x02, 0x00, 0x80, 0xFF]);
+        assert_eq!(r_v2[1 + 38] & 0x04, 0x04);
 
         let r = rumble_report(Sony::DualShock4, false, 32, 0x1000, 0x2000, Triggers::default());
         assert_eq!(r.len(), 32);
@@ -2440,8 +2442,8 @@ mod tests {
             }
         }
         let r = rumble_report(Sony::DualSense, true, 547, 0xFFFF, 0, Triggers::default());
-        assert_eq!(&r[..7], &[0x31, 0x00, 0x10, 0x02, 0x00, 0x00, 0xFF]);
-        assert_eq!(r[3 + 38] & 0x04, 0x04);
+        assert_eq!(&r[..7], &[0x31, 0x00, 0x10, 0x03, 0x00, 0x00, 0xFF]);
+        assert_eq!(r[3 + 38] & 0x04, 0x00);
         let r = rumble_report(Sony::DualShock4, true, 547, 0xFFFF, 0, Triggers::default());
         assert_eq!(&r[..8], &[0x11, 0xC0, 0x00, 0x01, 0x00, 0x00, 0x00, 0xFF]);
     }
@@ -2494,7 +2496,7 @@ mod tests {
             DualSenseOutput {
                 lightbar: Some([0x10, 0x20, 0x30]),
                 audio_haptics_active: true,
-                legacy_rumble_v1: false,
+                rumble_v2: true,
             },
         );
         assert_eq!(r[0], 0x02);
