@@ -3684,7 +3684,8 @@ fn batch_d_normalize_hoist_mesh_folds_empty_diamond_wave_ballot_and_is_nan() {
         let ny = make_legacy(&mut m, y, r);
         let nz = make_legacy(&mut m, z, r);
 
-        // Non-finite vector: components come from unguarded `1.0 / d` (may be +-inf).
+        // Non-NaN vector: components come from unguarded `1.0 / d` (may be +-inf, never NaN).
+        // Hoists via shared `valid = (dot > 0.0) & (dot <= f32::MAX)` with `select(valid, c * r, 0.0)`.
         let inv_d = m.bin(b, Bin::SDiv, one_f, d);
         let nf_sq = m.bin(b, Bin::Mul, inv_d, inv_d);
         let nf_dot = m.bin(b, Bin::Add, nf_sq, xx);
@@ -3692,31 +3693,42 @@ fn batch_d_normalize_hoist_mesh_folds_empty_diamond_wave_ballot_and_is_nan() {
         let nf_nx = make_legacy(&mut m, inv_d, nf_r);
         let nf_ny = make_legacy(&mut m, x, nf_r);
 
+        // May-be-NaN vector: `y / d` can produce `0.0 / 0.0 = NaN` -> MUST stay in `m.legacy`!
+        let nan_q = m.bin(b, Bin::SDiv, y, d);
+        let nan_sq = m.bin(b, Bin::Mul, nan_q, nan_q);
+        let nan_dot = m.bin(b, Bin::Add, nan_sq, zz);
+        let nan_r = m.call(b, unary_f32, vec![k25, nan_dot]);
+        let nan_nx = make_legacy(&mut m, nan_q, nan_r);
+        let nan_ny = make_legacy(&mut m, z, nan_r);
+
         let nx_i = m.cast(b, Cast::Bitcast, nx, i32t);
         let ny_i = m.cast(b, Cast::Bitcast, ny, i32t);
         let nz_i = m.cast(b, Cast::Bitcast, nz, i32t);
         let nf_nx_i = m.cast(b, Cast::Bitcast, nf_nx, i32t);
         let nf_ny_i = m.cast(b, Cast::Bitcast, nf_ny, i32t);
+        let nan_nx_i = m.cast(b, Cast::Bitcast, nan_nx, i32t);
+        let nan_ny_i = m.cast(b, Cast::Bitcast, nan_ny, i32t);
         m.call(b, writes, vec![nx_i, ny_i]);
         m.call(b, writes, vec![nz_i, nf_nx_i]);
-        m.call(b, writes, vec![nf_ny_i, k1]);
+        m.call(b, writes, vec![nf_ny_i, nan_nx_i]);
+        m.call(b, writes, vec![nan_ny_i, k1]);
         let _ = (reads, k2);
         m.terminate(b, Term::Ret);
 
         m.optimise(ALL);
-        // Exactly 1 select for the finite normalize (`select(dot > 0, r, 0)`), while
-        // the non-finite `inv_d * nf_r` legacy product MUST remain in `m.legacy`.
+        // Finite + non-NaN normalize groups hoist out of `m.legacy`, while the
+        // may-be-NaN `y / d` group MUST remain guarded in `m.legacy`.
         assert!(
             m.legacy.len() <= 2 && !m.legacy.is_empty(),
-            "finite normalize legacy muls must hoist while non-finite 1/d mul stays guarded (legacy={:?})",
+            "finite & non-NaN normalize legacy muls must hoist while may-be-NaN y/d stays guarded (legacy={:?})",
             m.legacy
         );
-        let ogt_count = m.blocks[0]
+        let ole_max_count = m.blocks[0]
             .body
             .iter()
-            .filter(|&&id| matches!(m.insts[id as usize].op, Op::Cmp(pred::OGT, _, _)))
+            .filter(|&&id| matches!(m.insts[id as usize].op, Op::Cmp(pred::OLE, _, rhs) if m.float_k(rhs) == Some(f32::MAX)))
             .count();
-        assert_eq!(ogt_count, 1, "expected 1 hoisted `dot > 0.0` guard for finite normalize");
+        assert_eq!(ole_max_count, 1, "expected 1 shared `dot <= f32::MAX` guard for non-NaN 1/d normalize");
         m.write();
     }
 
@@ -5362,6 +5374,433 @@ fn wave4_hoist_mesh_vertex_stores_and_uitofp_rcp_legacy_muls() {
         m.write();
     }
 }
+
+#[test]
+fn wave5b_diamond_fusion_flag_phi_rmw16_and_exp_neg_mul() {
+    // 1. Consecutive same-condition diamond fusion with non-empty pure join body:
+    //    `b0 -> {b_t1, b_f1} -> m (pure body used after j2) -> {b_t2, b_f2} -> j2`
+    //    fuses into a single diamond and lets `merge()` CSE duplicate arm ops.
+    {
+        let Kit { mut m, b: b0, reads, writes, .. } = kit();
+        let i32t = m.int(32);
+        let k0 = m.i32(0);
+        let k1 = m.i32(1);
+        let k2 = m.i32(2);
+        let k48 = m.i32(48);
+        let x = m.call(b0, reads, vec![k0, k1]);
+        let cond = m.cmp(b0, pred::EQ, x, k0);
+        let bt1 = m.new_block();
+        let bf1 = m.new_block();
+        let mid = m.new_block();
+        let bt2 = m.new_block();
+        let bf2 = m.new_block();
+        let j2 = m.new_block();
+        m.terminate(b0, Term::CondBr(cond, bt1, bf1));
+
+        m.terminate(bt1, Term::Br(mid));
+        let f1_addr = m.bin(bf1, Bin::Add, x, k48);
+        let f1_val = m.call(bf1, reads, vec![f1_addr, k2]);
+        m.terminate(bf1, Term::Br(mid));
+
+        let p1 = m.phi(mid, i32t);
+        m.set_phi(p1, vec![(k0, bt1), (f1_val, bf1)]);
+        let mid_pure = m.bin(mid, Bin::Add, p1, k1);
+        m.terminate(mid, Term::CondBr(cond, bt2, bf2));
+
+        m.terminate(bt2, Term::Br(j2));
+        let f2_addr = m.bin(bf2, Bin::Add, x, k48);
+        let f2_val = m.call(bf2, reads, vec![f2_addr, k2]);
+        m.terminate(bf2, Term::Br(j2));
+
+        let p2 = m.phi(j2, i32t);
+        m.set_phi(p2, vec![(k1, bt2), (f2_val, bf2)]);
+        m.call(j2, writes, vec![mid_pure, p2]);
+        m.terminate(j2, Term::Ret);
+
+        let before = run(&m, &[5, 7, 11]);
+        let before_z = run(&m, &[0, 7, 11]);
+        m.optimise(ALL);
+        assert_eq!(run(&m, &[5, 7, 11]), before);
+        assert_eq!(run(&m, &[0, 7, 11]), before_z);
+        let cond_brs = m
+            .blocks
+            .iter()
+            .filter(|b| matches!(b.term, Some(Term::CondBr(..))))
+            .count();
+        assert_eq!(cond_brs, 1, "consecutive same-condition diamonds must fuse into 1 CondBr");
+        m.write();
+    }
+
+    // 2. Empty PHI trampoline inlining + constant-flag-PHI `select` folding.
+    {
+        let Kit { mut m, b: b0, reads, writes, .. } = kit();
+        let i32t = m.int(32);
+        let k0 = m.i32(0);
+        let k1 = m.i32(1);
+        let kneg1 = m.i32(u32::MAX);
+        let a = m.call(b0, reads, vec![k0, k0]);
+        let b_v = m.call(b0, reads, vec![k0, k1]);
+        let fallback = m.call(b0, reads, vec![k1, k0]);
+        let c1 = m.cmp(b0, pred::EQ, a, k0);
+        let c2 = m.cmp(b0, pred::EQ, b_v, k0);
+        let b_outer = m.new_block();
+        let b_inner = m.new_block();
+        let b_t1 = m.new_block();
+        let b_t2 = m.new_block();
+        let b_tramp = m.new_block();
+        let b_merge = m.new_block();
+        m.terminate(b0, Term::CondBr(c1, b_outer, b_inner));
+        m.terminate(b_outer, Term::Br(b_merge));
+        m.terminate(b_inner, Term::CondBr(c2, b_t1, b_t2));
+        let computed = m.bin(b_t1, Bin::Add, a, b_v);
+        m.terminate(b_t1, Term::Br(b_tramp));
+        m.terminate(b_t2, Term::Br(b_tramp));
+        let tp_val = m.phi(b_tramp, i32t);
+        m.set_phi(tp_val, vec![(computed, b_t1), (a, b_t2)]);
+        let tp_flag = m.phi(b_tramp, i32t);
+        m.set_phi(tp_flag, vec![(kneg1, b_t1), (k0, b_t2)]);
+        m.terminate(b_tramp, Term::Br(b_merge));
+
+        let mp_val = m.phi(b_merge, i32t);
+        m.set_phi(mp_val, vec![(tp_val, b_tramp), (a, b_outer)]);
+        let mp_flag = m.phi(b_merge, i32t);
+        m.set_phi(mp_flag, vec![(tp_flag, b_tramp), (k0, b_outer)]);
+        let is_set = m.cmp(b_merge, pred::EQ, mp_flag, kneg1);
+        let sel = m.select(b_merge, is_set, mp_val, fallback);
+        m.call(b_merge, writes, vec![sel, k0]);
+        m.terminate(b_merge, Term::Ret);
+
+        let r0 = run(&m, &[0, 0, 9]);
+        let r1 = run(&m, &[3, 0, 9]);
+        let r2 = run(&m, &[3, 4, 9]);
+        m.optimise(ALL);
+        assert_eq!(run(&m, &[0, 0, 9]), r0);
+        assert_eq!(run(&m, &[3, 0, 9]), r1);
+        assert_eq!(run(&m, &[3, 4, 9]), r2);
+        let selects: usize = m
+            .blocks
+            .iter()
+            .flat_map(|blk| blk.body.iter())
+            .filter(|&&id| matches!(m.insts[id as usize].op, Op::Select(..)))
+            .count();
+        assert_eq!(selects, 0, "flag-PHI select must fold into merge PHI");
+        m.write();
+    }
+
+    // 3. Dead high-16 RMW elimination: `Trunc((x & 0xFFFF0000) | zext(y_i16), i16) -> y_i16`
+    //    and `LShr(zext(y_i16), 16) -> 0` and `Trunc(Select(c, rmw16, zext(z_i16)), i16)`.
+    {
+        let Kit { mut m, b, reads, writes, .. } = kit();
+        let i16t = m.int(16);
+        let i32t = m.int(32);
+        let k0 = m.i32(0);
+        let k1 = m.i32(1);
+        let k16 = m.i32(16);
+        let khi = m.i32(0xFFFF_0000);
+        let x = m.call(b, reads, vec![k0, k0]);
+        let y32 = m.call(b, reads, vec![k0, k1]);
+        let z32 = m.call(b, reads, vec![k1, k0]);
+        let cond = m.cmp(b, pred::EQ, x, k0);
+        let y16 = m.cast(b, Cast::Trunc, y32, i16t);
+        let z16 = m.cast(b, Cast::Trunc, z32, i16t);
+        let yz = m.cast(b, Cast::ZExt, y16, i32t);
+        let zz = m.cast(b, Cast::ZExt, z16, i32t);
+        let hi_only = m.bin(b, Bin::And, x, khi);
+        let packed = m.bin(b, Bin::Or, hi_only, yz);
+        let sel = m.select(b, cond, packed, zz);
+        let lo16 = m.cast(b, Cast::Trunc, sel, i16t);
+        let lo32 = m.cast(b, Cast::ZExt, lo16, i32t);
+        let zero_hi = m.bin(b, Bin::LShr, yz, k16);
+        m.call(b, writes, vec![lo32, zero_hi]);
+        m.terminate(b, Term::Ret);
+
+        let before = run(&m, &[0, 0x1234_5678, 0x9ABC_DEF0]);
+        let before2 = run(&m, &[7, 0x1234_5678, 0x9ABC_DEF0]);
+        m.optimise(ALL);
+        assert_eq!(run(&m, &[0, 0x1234_5678, 0x9ABC_DEF0]), before);
+        assert_eq!(run(&m, &[7, 0x1234_5678, 0x9ABC_DEF0]), before2);
+        let has_rmw = m.blocks[b]
+            .body
+            .iter()
+            .any(|&id| matches!(m.insts[id as usize].op, Op::Bin(Bin::Or | Bin::LShr, ..)));
+        assert!(!has_rmw, "dead high-16 RMW and lshr(zext i16, 16) must eliminate completely");
+        m.write();
+    }
+
+    // 4. `exp_arg_bounded_above` on legacy-wrapped & signed `Mul` (`Exp2(legacy_mul(pos, -dist))`)
+    //    proves `Exp2` finite while rejecting unsafe plain `(-inf) * 0.0`.
+    {
+        let Kit { mut m, b, writes, .. } = kit();
+        m.finite_reads = true;
+        let i8t = m.int(8);
+        let i8p = m.ptr(i8t);
+        let i32t = m.int(32);
+        let f32t = m.float();
+        let h_ty = m.named_struct("dx.types.Handle", vec![i8p]);
+        let res_ty = m.named_struct("dx.types.ResRet.f32", vec![f32t, f32t, f32t, f32t, i32t]);
+        let raw_ty = m.func_ty(res_ty, vec![i32t, h_ty, i32t, i32t, i8t, i32t]);
+        let raw_fn = m.function("dx.op.rawBufferLoad.f32", raw_ty, Some(Attr::ReadOnly), false);
+        let u1_ty = m.func_ty(f32t, vec![i32t, f32t]);
+        let unary_f32 = m.function("dx.op.unary.f32", u1_ty, Some(Attr::ReadNone), false);
+        let b2_ty = m.func_ty(f32t, vec![i32t, f32t, f32t]);
+        let binary_f32 = m.function("dx.op.binary.f32", b2_ty, Some(Attr::ReadNone), false);
+        let h = m.undef(h_ty);
+        let (k0, k4, k6, k21, k35, k139) = (m.i32(0), m.i32(4), m.i32(6), m.i32(21), m.i32(35), m.i32(139));
+        let mask15 = m.int_const(i8t, 15);
+        let zf = m.f32(0);
+
+        let ld = m.call(b, raw_fn, vec![k139, h, k0, k0, mask15, k4]);
+        let a = m.extract(b, ld, 0);
+        let d = m.extract(b, ld, 1);
+        let one_f = m.f32(1.0f32.to_bits());
+        // `inv_abs = 1.0 / FAbs(d)` is non-NaN in `[0, +inf]` (not finite!).
+        let abs_d = m.call(b, unary_f32, vec![k6, d]);
+        let inv_abs = m.bin(b, Bin::SDiv, one_f, abs_d);
+        let neg_inv = m.bin(b, Bin::Sub, zf, inv_abs); // in `[-inf, 0]` (non-finite!)
+        let pos = m.call(b, binary_f32, vec![k35, a, zf]); // FMax(a, 0.0) in `[0, +inf]` (finite!)
+        // Legacy-wrapped product of `pos >= 0` and `neg_inv <= 0` -> `<= 0` -> `Exp2` is finite!
+        let prod = m.bin(b, Bin::Mul, pos, neg_inv);
+        let z1 = m.cmp(b, pred::OEQ, pos, zf);
+        let z2 = m.cmp(b, pred::OEQ, neg_inv, zf);
+        let oz = m.bin(b, Bin::Or, z1, z2);
+        let lmul = m.select(b, oz, zf, prod);
+        if let V::Inst(si) = lmul { m.legacy.insert(si); }
+        let exp_v = m.call(b, unary_f32, vec![k21, lmul]);
+        // Downstream legacy mul with `exp_v` and finite `a` MUST drop!
+        let dp = m.bin(b, Bin::Mul, exp_v, a);
+        let dz1 = m.cmp(b, pred::OEQ, exp_v, zf);
+        let dz2 = m.cmp(b, pred::OEQ, a, zf);
+        let doz = m.bin(b, Bin::Or, dz1, dz2);
+        let dsel = m.select(b, doz, zf, dp);
+        if let V::Inst(si) = dsel { m.legacy.insert(si); }
+        // Unsafe plain product `pos * neg_inv` (`0.0 * -inf = NaN`) -> `Exp2` MUST NOT be proven finite!
+        let unsafe_prod = m.bin(b, Bin::Mul, pos, neg_inv);
+        let unsafe_exp = m.call(b, unary_f32, vec![k21, unsafe_prod]);
+        let up = m.bin(b, Bin::Mul, unsafe_exp, a);
+        let uz1 = m.cmp(b, pred::OEQ, unsafe_exp, zf);
+        let uz2 = m.cmp(b, pred::OEQ, a, zf);
+        let uoz = m.bin(b, Bin::Or, uz1, uz2);
+        let usel = m.select(b, uoz, zf, up);
+        if let V::Inst(si) = usel { m.legacy.insert(si); }
+
+        let out_i = m.cast(b, Cast::Bitcast, dsel, i32t);
+        let uout_i = m.cast(b, Cast::Bitcast, usel, i32t);
+        m.call(b, writes, vec![out_i, uout_i]);
+        m.terminate(b, Term::Ret);
+
+        m.optimise(ALL);
+        let live_legacy: Vec<u32> = m.blocks[b]
+            .body
+            .iter()
+            .copied()
+            .filter(|id| m.legacy.contains(id))
+            .collect();
+        // `lmul` stays (pos * neg_inv can be 0 * -inf), `dsel` DROPS (`exp_v` is finite!),
+        // and `usel` MUST STAY (`unsafe_exp` can be NaN!).
+        let V::Inst(dsel_id) = dsel else { unreachable!() };
+        let V::Inst(usel_id) = usel else { unreachable!() };
+        assert!(
+            !live_legacy.contains(&dsel_id),
+            "downstream legacy mul after Exp2(legacy_mul(pos, -inv)) must drop (live_legacy={live_legacy:?})"
+        );
+        assert!(
+            live_legacy.contains(&usel_id),
+            "downstream legacy mul after Exp2(plain_mul(0, -inf)) must stay guarded (live_legacy={live_legacy:?})"
+        );
+        m.write();
+    }
+}
+
+#[test]
+fn step_a_dead_shl_const_phi_thread_guarded_sqrt_fdiv_and_u8_snorm() {
+    // 1. Dead `Shl` shift-out: `Shl(And(x, 0x10000), 16) -> 0` and `Shl(Shl(x, 16), 16) -> 0`.
+    {
+        let Kit { mut m, b, reads, writes, .. } = kit();
+        let (k0, k16, kmask) = (m.i32(0), m.i32(16), m.i32(0x0001_0000));
+        let x = m.call(b, reads, vec![k0, k0]);
+        let masked = m.bin(b, Bin::And, x, kmask);
+        let s1 = m.bin(b, Bin::Shl, masked, k16);
+        let s2a = m.bin(b, Bin::Shl, x, k16);
+        let s2 = m.bin(b, Bin::Shl, s2a, k16);
+        m.call(b, writes, vec![s1, s2]);
+        m.terminate(b, Term::Ret);
+        let before = run(&m, &[0xFFFF_FFFF, 0]);
+        m.optimise(ALL);
+        assert_eq!(run(&m, &[0xFFFF_FFFF, 0]), before);
+        assert!(
+            !m.blocks[b].body.iter().any(|&id| matches!(m.insts[id as usize].op, Op::Bin(Bin::Shl, ..))),
+            "dead Shl shift-outs must fold to 0"
+        );
+        m.write();
+    }
+
+    // 2. Constant-PHI branch jump-threading: `P -> M -> {T, F}` where `M` branches on `icmp(phi, K)`
+    //    threads `P` straight to `T` or `F` without increasing pred fan-in over 3.
+    {
+        let Kit { mut m, b: b0, reads, writes, .. } = kit();
+        let i32t = m.int(32);
+        let (k0, k1, k2) = (m.i32(0), m.i32(1), m.i32(2));
+        let x = m.call(b0, reads, vec![k0, k0]);
+        let c = m.cmp(b0, pred::EQ, x, k0);
+        let p1 = m.new_block();
+        let p2 = m.new_block();
+        let mid = m.new_block();
+        let bt = m.new_block();
+        let bf = m.new_block();
+        let exit = m.new_block();
+        m.terminate(b0, Term::CondBr(c, p1, p2));
+        let v1 = m.bin(p1, Bin::Add, x, k1);
+        m.terminate(p1, Term::Br(mid));
+        let v2 = m.bin(p2, Bin::Add, x, k2);
+        m.terminate(p2, Term::Br(mid));
+        let flag = m.phi(mid, i32t);
+        m.set_phi(flag, vec![(k1, p1), (k0, p2)]);
+        let val = m.phi(mid, i32t);
+        m.set_phi(val, vec![(v1, p1), (v2, p2)]);
+        let is_one = m.cmp(mid, pred::EQ, flag, k1);
+        m.terminate(mid, Term::CondBr(is_one, bt, bf));
+        let rt = m.bin(bt, Bin::Add, val, k2);
+        m.terminate(bt, Term::Br(exit));
+        let rf = m.bin(bf, Bin::Sub, val, k1);
+        m.terminate(bf, Term::Br(exit));
+        let out = m.phi(exit, i32t);
+        m.set_phi(out, vec![(rt, bt), (rf, bf)]);
+        m.call(exit, writes, vec![out, k0]);
+        m.terminate(exit, Term::Ret);
+        let before0 = run(&m, &[0, 0]);
+        let before5 = run(&m, &[5, 0]);
+        m.optimise(ALL);
+        assert_eq!(run(&m, &[0, 0]), before0);
+        assert_eq!(run(&m, &[5, 0]), before5);
+        let cond_brs = m.blocks.iter().filter(|blk| matches!(blk.term, Some(Term::CondBr(..)))).count();
+        assert_eq!(cond_brs, 1, "constant-PHI dispatch block must be jump-threaded away");
+        m.write();
+    }
+
+    // 3. Guarded `Sqrt(x)` (`select(0 < x, Sqrt(x), 0)`) and `u8` snorm nonzero
+    //    (`fma(2/255, uitofp(u & 255), -1)^2 >= 1e-5`) prove finiteness & drop downstream legacy guards.
+    {
+        let Kit { mut m, b, reads, writes, .. } = kit();
+        m.finite_reads = true;
+        let (i8t, i32t, f32t) = (m.int(8), m.int(32), m.float());
+        let i8p = m.ptr(i8t);
+        let h_ty = m.named_struct("dx.types.Handle", vec![i8p]);
+        let res_ty = m.named_struct("dx.types.ResRet.f32", vec![f32t, f32t, f32t, f32t, i32t]);
+        let raw_ty = m.func_ty(res_ty, vec![i32t, h_ty, i32t, i32t, i8t, i32t]);
+        let raw_fn = m.function("dx.op.rawBufferLoad.f32", raw_ty, Some(Attr::ReadOnly), false);
+        let u1_ty = m.func_ty(f32t, vec![i32t, f32t]);
+        let unary_f32 = m.function("dx.op.unary.f32", u1_ty, Some(Attr::ReadNone), false);
+        let fmad_ty = m.func_ty(f32t, vec![i32t, f32t, f32t, f32t]);
+        let fmad_fn = m.function("dx.op.tertiary.f32", fmad_ty, Some(Attr::ReadNone), false);
+        let h = m.undef(h_ty);
+        let (k0, k4, k24, k25, k46, k139, k255) = (
+            m.i32(0), m.i32(4), m.i32(24), m.i32(25), m.i32(46), m.i32(139), m.i32(255),
+        );
+        let mask15 = m.int_const(i8t, 15);
+        let zf = m.f32(0);
+        let neg1 = m.f32((-1.0f32).to_bits());
+        let scale = m.f32(0x3C00_8081); // 2.0 / 255.0
+
+        let ld = m.call(b, raw_fn, vec![k139, h, k0, k0, mask15, k4]);
+        let x = m.extract(b, ld, 0);
+        // Guarded Sqrt: `select(x > 0, Sqrt(x), 0.0)` is finite (never NaN).
+        let pos = m.cmp(b, pred::OGT, x, zf);
+        let sq = m.call(b, unary_f32, vec![k24, x]);
+        let gsq = m.select(b, pos, sq, zf);
+        let dp1 = m.bin(b, Bin::Mul, gsq, x);
+        let dz1 = m.cmp(b, pred::OEQ, gsq, zf);
+        let dz2 = m.cmp(b, pred::OEQ, x, zf);
+        let doz1 = m.bin(b, Bin::Or, dz1, dz2);
+        let dsel1 = m.select(b, doz1, zf, dp1);
+        if let V::Inst(si) = dsel1 { m.legacy.insert(si); }
+
+        // u8 snorm nonzero: `nx = fma(2/255, uitofp(u & 255), -1.0)`, `len_sq = fma(nx, nx, x*x)`, `Rsqrt(len_sq)`.
+        let raw_u = m.call(b, reads, vec![k0, k0]);
+        let u8v = m.bin(b, Bin::And, raw_u, k255);
+        let u8f = m.cast(b, Cast::UiToFp, u8v, f32t);
+        let nx = m.call(b, fmad_fn, vec![k46, scale, u8f, neg1]);
+        let xx = m.bin(b, Bin::Mul, x, x);
+        let len_sq = m.call(b, fmad_fn, vec![k46, nx, nx, xx]);
+        let rsq = m.call(b, unary_f32, vec![k25, len_sq]);
+        let dp2 = m.bin(b, Bin::Mul, rsq, nx);
+        let dz3 = m.cmp(b, pred::OEQ, rsq, zf);
+        let dz4 = m.cmp(b, pred::OEQ, nx, zf);
+        let doz2 = m.bin(b, Bin::Or, dz3, dz4);
+        let dsel2 = m.select(b, doz2, zf, dp2);
+        if let V::Inst(si) = dsel2 { m.legacy.insert(si); }
+
+        let o1 = m.cast(b, Cast::Bitcast, dsel1, i32t);
+        let o2 = m.cast(b, Cast::Bitcast, dsel2, i32t);
+        m.call(b, writes, vec![o1, o2]);
+        m.terminate(b, Term::Ret);
+
+        m.optimise(ALL);
+        let live_legacy: Vec<u32> = m.blocks[b]
+            .body
+            .iter()
+            .copied()
+            .filter(|id| m.legacy.contains(id))
+            .collect();
+        let V::Inst(d1) = dsel1 else { unreachable!() };
+        let V::Inst(d2) = dsel2 else { unreachable!() };
+        assert!(
+            !live_legacy.contains(&d1),
+            "guarded Sqrt(x) legacy mul must drop (live_legacy={live_legacy:?})"
+        );
+        assert!(
+            !live_legacy.contains(&d2),
+            "Rsqrt(fma(u8_snorm, u8_snorm, x*x)) legacy mul must drop (live_legacy={live_legacy:?})"
+        );
+        m.write();
+    }
+
+    // 4. `select_branch_non_nan`: `select(q > 0, Sqrt(q), 0.0)` where `q = x / d` (may be `±inf` or NaN)
+    //    is non-NaN (still may be `+inf`), so `Exp2(0.0 - select(...))` IS finite and drops its legacy mul!
+    {
+        let Kit { mut m, b, writes, .. } = kit();
+        m.finite_reads = true;
+        let (i8t, i32t, f32t) = (m.int(8), m.int(32), m.float());
+        let i8p = m.ptr(i8t);
+        let h_ty = m.named_struct("dx.types.Handle", vec![i8p]);
+        let res_ty = m.named_struct("dx.types.ResRet.f32", vec![f32t, f32t, f32t, f32t, i32t]);
+        let raw_ty = m.func_ty(res_ty, vec![i32t, h_ty, i32t, i32t, i8t, i32t]);
+        let raw_fn = m.function("dx.op.rawBufferLoad.f32", raw_ty, Some(Attr::ReadOnly), false);
+        let u1_ty = m.func_ty(f32t, vec![i32t, f32t]);
+        let unary_f32 = m.function("dx.op.unary.f32", u1_ty, Some(Attr::ReadNone), false);
+        let h = m.undef(h_ty);
+        let (k0, k4, k21, k24, k139) = (m.i32(0), m.i32(4), m.i32(21), m.i32(24), m.i32(139));
+        let mask15 = m.int_const(i8t, 15);
+        let zf = m.f32(0);
+
+        let ld = m.call(b, raw_fn, vec![k139, h, k0, k0, mask15, k4]);
+        let a = m.extract(b, ld, 0);
+        let d = m.extract(b, ld, 1);
+        let q = m.bin(b, Bin::SDiv, a, d); // may be ±inf or NaN
+        let q_pos = m.cmp(b, pred::OGT, q, zf);
+        let sq = m.call(b, unary_f32, vec![k24, q]);
+        let gsq = m.select(b, q_pos, sq, zf); // non-NaN in [0, +inf]
+        let neg_gsq = m.bin(b, Bin::Sub, zf, gsq); // non-NaN in [-inf, 0]
+        let exp_v = m.call(b, unary_f32, vec![k21, neg_gsq]); // finite in [0, 1]!
+        let prod = m.bin(b, Bin::Mul, exp_v, a);
+        let z1 = m.cmp(b, pred::OEQ, exp_v, zf);
+        let z2 = m.cmp(b, pred::OEQ, a, zf);
+        let oz = m.bin(b, Bin::Or, z1, z2);
+        let lmul = m.select(b, oz, zf, prod);
+        if let V::Inst(si) = lmul { m.legacy.insert(si); }
+        let out_i = m.cast(b, Cast::Bitcast, lmul, i32t);
+        m.call(b, writes, vec![out_i, k0]);
+        m.terminate(b, Term::Ret);
+
+        m.optimise(ALL);
+        let V::Inst(lm_id) = lmul else { unreachable!() };
+        assert!(
+            !m.blocks[b].body.contains(&lm_id),
+            "Exp2(-select(q > 0, Sqrt(q), 0.0)) must be finite via select_branch_non_nan"
+        );
+        m.write();
+    }
+}
+
 
 
 

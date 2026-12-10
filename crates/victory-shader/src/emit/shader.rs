@@ -1058,6 +1058,25 @@ impl Shader {
             if used.low_precision {
                 self.flags |= flags::MIN_PRECISION | flags::NATIVE_LOW_PRECISION;
             }
+            // If dead-code elimination removed every load of a trailing `SV_Barycentrics`
+            // pixel input (`kind == 28`), drop the signature element and clear
+            // `flags::BARYCENTRICS` (when `getAttributeAtVertex` is also absent) so the
+            // GPU skips unnecessary hardware barycentric SPI setup.
+            if self.pixel && (self.flags & flags::BARYCENTRICS) != 0 {
+                while self.inputs.last().is_some_and(|e| e.kind == 28) {
+                    let last_id = (self.inputs.len() - 1) as u32;
+                    if !self.m.uses_input(last_id) {
+                        self.inputs.pop();
+                    } else {
+                        break;
+                    }
+                }
+                if !self.inputs.iter().any(|e| e.kind == 28)
+                    && !self.m.uses_get_attribute_at_vertex()
+                {
+                    self.flags &= !flags::BARYCENTRICS;
+                }
+            }
         }
         // Mark the SV_Position def-use chain `!dx.precise` (with fast-math
         // flags stripped) on vertex/geometry/mesh shaders so separate passes

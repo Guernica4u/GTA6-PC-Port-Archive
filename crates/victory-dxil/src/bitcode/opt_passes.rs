@@ -19,10 +19,9 @@ impl Module {
         if !self.finite_reads || self.legacy.is_empty() || self.blocks.is_empty() {
             return false;
         }
-        if self.nonfinite_cache.is_none() {
-            self.nonfinite_cache = Some(self.nonfinite());
-        }
-        let nf = self.nonfinite_cache.as_deref().unwrap_or(&[]);
+        let (nf_vec, mn_vec) = self.nonfinite_and_nan();
+        let nf = nf_vec.as_slice();
+        let mn = mn_vec.as_slice();
 
         let mut inst_block: Vec<Option<usize>> = vec![None; self.insts.len()];
         for (bi, blk) in self.blocks.iter().enumerate() {
@@ -130,6 +129,12 @@ impl Module {
         // Member: `(select_id, mul_id, c_val, rmod)`.
         let mut groups: std::collections::BTreeMap<u32, (V, Vec<(u32, u32, V, RMod)>)> =
             std::collections::BTreeMap::new();
+        // Non-NaN (possibly `±inf`) `normalize()` groups: share ONE
+        // `valid = (dot > 0.0) & (dot <= f32::MAX)` (or `dot <= f32::MAX` when
+        // `dot` adds a positive epsilon) and rewrite each member to
+        // `select(valid, c * r, 0.0)`.
+        let mut non_nan_groups: std::collections::BTreeMap<u32, (V, Vec<(u32, u32)>)> =
+            std::collections::BTreeMap::new();
 
         for blk in &self.blocks {
             for &s_i in &blk.body {
@@ -158,45 +163,67 @@ impl Module {
                 if let Some((c, rj, dot, rmod)) = rsqrt_match {
                     if inst_block[rj as usize].is_none()
                         || !matches!(self.types[self.insts[rj as usize].ty.0 as usize], TypeDef::Float)
-                        || !self.finite_data(c, nf)
                     {
                         continue;
                     }
                     let mut squares = Vec::new();
-                    if !self.sum_of_squares(dot, nf, &mut squares, 8) {
+                    if self.finite_data(c, nf) && self.sum_of_squares(dot, nf, &mut squares, 8) {
+                        let unwrap_legacy_mul = |v: V| -> V {
+                            let s = self.strip_sign(v);
+                            if let V::Inst(ci) = s
+                                && self.legacy.contains(&ci)
+                                && let Op::Select(_, z, inner) = self.insts[ci as usize].op
+                                && self.float_k(z) == Some(0.0)
+                            {
+                                self.strip_sign(inner)
+                            } else {
+                                s
+                            }
+                        };
+                        let matches_sq =
+                            |u: V| squares.contains(&self.strip(u)) || squares.contains(&self.strip_sign(u));
+                        let ok = matches_sq(c)
+                            || (match unwrap_legacy_mul(c) {
+                                V::Inst(ci) => match self.insts[ci as usize].op {
+                                    Op::Bin(Bin::Mul, a, b) => {
+                                        (matches_sq(a) && self.finite_data(b, nf))
+                                            || (matches_sq(b) && self.finite_data(a, nf))
+                                    }
+                                    _ => false,
+                                },
+                                _ => false,
+                            });
+                        if ok {
+                            groups
+                                .entry(rj)
+                                .or_insert_with(|| (dot, Vec::new()))
+                                .1
+                                .push((s_i, mi, c, rmod));
+                        }
                         continue;
                     }
-                    let unwrap_legacy_mul = |v: V| -> V {
-                        let s = self.strip_sign(v);
-                        if let V::Inst(ci) = s
-                            && self.legacy.contains(&ci)
-                            && let Op::Select(_, z, inner) = self.insts[ci as usize].op
-                            && self.float_k(z) == Some(0.0)
-                        {
-                            self.strip_sign(inner)
-                        } else {
-                            s
+                    // Non-NaN `normalize()` (allows `±inf` components, e.g. `lightPos - worldPos`
+                    // or `1/d` inputs): under `0 < dot <= f32::MAX`, every squared component `c`
+                    // satisfies `|c| <= sqrt(f32::MAX)` and `rsqrt(dot) <= rsqrt(2^-149) < 3e22`,
+                    // so `c * r` is strictly finite and bit-identical to the legacy product;
+                    // when `dot == 0` or `dot == +inf`, `valid == false` yields `+0.0`.
+                    let rmod_safe = match rmod {
+                        RMod::Direct | RMod::Neg => true,
+                        RMod::Scale(k) | RMod::NegScale(k) => {
+                            self.float_k(k).is_some_and(|kv| kv.is_finite() && kv.abs() <= 1e15)
                         }
                     };
-                    let matches_sq =
-                        |u: V| squares.contains(&self.strip(u)) || squares.contains(&self.strip_sign(u));
-                    let ok = matches_sq(c)
-                        || (match unwrap_legacy_mul(c) {
-                            V::Inst(ci) => match self.insts[ci as usize].op {
-                                Op::Bin(Bin::Mul, a, b) => {
-                                    (matches_sq(a) && self.finite_data(b, nf))
-                                        || (matches_sq(b) && self.finite_data(a, nf))
-                                }
-                                _ => false,
-                            },
-                            _ => false,
-                        });
-                    if ok {
-                        groups
+                    squares.clear();
+                    if rmod_safe
+                        && self.non_nan_data(c, nf, mn)
+                        && self.sum_of_squares_in(dot, nf, Some(mn), &mut squares, 8)
+                        && (squares.contains(&self.strip(c)) || squares.contains(&self.strip_sign(c)))
+                    {
+                        non_nan_groups
                             .entry(rj)
                             .or_insert_with(|| (dot, Vec::new()))
                             .1
-                            .push((s_i, mi, c, rmod));
+                            .push((s_i, mi));
                     }
                     continue;
                 }
@@ -276,7 +303,55 @@ impl Module {
 
         let i1_ty = self.int(1);
         let zero_f = self.f32(0);
+        let max_f = self.f32(f32::MAX.to_bits());
         let fm = self.fast_math;
+
+        for (base_id, (dot, members)) in non_nan_groups {
+            if members.len() < 2 || groups.contains_key(&base_id) {
+                continue;
+            }
+            let Some(base_blk) = inst_block[base_id as usize] else {
+                continue;
+            };
+            let le_max_id = self.insts.len() as u32;
+            self.insts.push(Inst {
+                ty: i1_ty,
+                op: Op::Cmp(pred::OLE, dot, max_f),
+                flags: 0,
+                precise: false,
+            });
+            let valid_id = if self.non_nan_floor(dot, nf, mn, 6).is_some_and(|lo| lo > 0.0) {
+                insert_after.entry(base_id).or_default().push(le_max_id);
+                le_max_id
+            } else {
+                let gt_zero_id = self.insts.len() as u32;
+                self.insts.push(Inst {
+                    ty: i1_ty,
+                    op: Op::Cmp(pred::OGT, dot, zero_f),
+                    flags: 0,
+                    precise: false,
+                });
+                let and_id = self.insts.len() as u32;
+                self.insts.push(Inst {
+                    ty: i1_ty,
+                    op: Op::Bin(Bin::And, V::Inst(gt_zero_id), V::Inst(le_max_id)),
+                    flags: 0,
+                    precise: false,
+                });
+                insert_after
+                    .entry(base_id)
+                    .or_default()
+                    .extend([le_max_id, gt_zero_id, and_id]);
+                and_id
+            };
+            touched_blocks.insert(base_blk);
+            for (s_i, mi) in members {
+                self.insts[s_i as usize].op = Op::Select(V::Inst(valid_id), V::Inst(mi), zero_f);
+                self.legacy.remove(&s_i);
+                LEGACY_DROPPED.set(LEGACY_DROPPED.get() + 1);
+                changed = true;
+            }
+        }
 
         for (base_id, (denom, members)) in groups {
             if members.len() < 2 {
@@ -3247,10 +3322,566 @@ impl Module {
     /// RDNA4's 104-SGPR budget, causing 100-300 `v_writelane`/`v_readlane` SGPR
     /// spills into VGPRs and dozens of preheader `s_wait_kmcnt 0` stalls).
     ///
+    /// Folds constant-flag-PHI or branch-correlated `select`s in merge blocks directly
+    /// into PHIs when net PHI count does not grow (killing dead flag PHIs, redundant
+    /// `v_cndmask_b32` banks, and long-lived non-taken incoming VGPR ranges).
+    ///
+    /// Preserves structured 2/3-pred CFG topology: when a flag/value PHI passes through
+    /// a 1-hop empty PHI-only trampoline predecessor `T -> B`, pushes the folded PHI
+    /// arm into `T` rather than flattening `T` into `B` (avoiding 5+ pred unstructured
+    /// merges that trigger `StructurizeCFG` / PHI-elimination copy-bank bloat on RDNA4).
+    pub(super) fn fold_flag_phi_selects_and_trampolines(&mut self) -> bool {
+        if self.blocks.len() <= 2 {
+            return false;
+        }
+        let mut any_changed = false;
+        for _ in 0..6 {
+            let tree = self.dominator_tree();
+            let (tin, tout, _, _) = self.dfs_and_loop_depths(&tree);
+            let dominates = |a: usize, x: usize| tin[a] != 0 && tin[a] <= tin[x] && tout[x] <= tout[a];
+
+            let n_inst = self.insts.len();
+            let mut uses = vec![0u32; n_inst];
+            let mut def_blk: Vec<Option<usize>> = vec![None; n_inst];
+            for &b in &tree.order {
+                for &p in &self.blocks[b].phis {
+                    def_blk[p as usize] = Some(b);
+                }
+                for &id in &self.blocks[b].body {
+                    def_blk[id as usize] = Some(b);
+                }
+            }
+            for &b in &tree.order {
+                for &p in &self.blocks[b].phis {
+                    if let Op::Phi(ref inc) = self.insts[p as usize].op {
+                        for &(v, _) in inc {
+                            if let V::Inst(u) = v {
+                                uses[u as usize] += 1;
+                            }
+                        }
+                    }
+                }
+                for &id in &self.blocks[b].body {
+                    for_each_operand(&self.insts[id as usize].op, |v| {
+                        if let V::Inst(u) = v {
+                            uses[u as usize] += 1;
+                        }
+                    });
+                }
+                if let Some(Term::CondBr(V::Inst(u), ..)) = self.blocks[b].term {
+                    uses[u as usize] += 1;
+                }
+            }
+
+            let eval_int_cmp = |p: u8, bits: u32, lhs: u64, rhs: u64| -> bool {
+                let (sx, sy) = (signed(bits, lhs), signed(bits, rhs));
+                match p {
+                    pred::EQ => lhs == rhs,
+                    pred::NE => lhs != rhs,
+                    pred::IUGT => lhs > rhs,
+                    pred::IUGE => lhs >= rhs,
+                    pred::IULT => lhs < rhs,
+                    pred::IULE => lhs <= rhs,
+                    pred::SGT => sx > sy,
+                    pred::SGE => sx >= sy,
+                    pred::SLT => sx < sy,
+                    pred::SLE => sx <= sy,
+                    _ => false,
+                }
+            };
+
+            enum EdgeCond {
+                Const(bool),
+                // Empty PHI-only trampoline `t` -> per-predecessor static bools.
+                Tramp(Vec<(usize, bool)>),
+            }
+
+            let mut repls: HashMap<u32, V> = HashMap::new();
+            for &b in &tree.order {
+                let preds_b = &tree.preds[b];
+                if preds_b.len() < 2 || self.blocks[b].phis.is_empty() || self.blocks[b].body.is_empty() {
+                    continue;
+                }
+                let mut phi_map: HashMap<u32, Vec<(V, usize)>> =
+                    HashMap::with_capacity(self.blocks[b].phis.len());
+                let mut phis_clean = true;
+                for &p in &self.blocks[b].phis {
+                    let Op::Phi(ref inc) = self.insts[p as usize].op else {
+                        phis_clean = false;
+                        break;
+                    };
+                    if inc.len() != preds_b.len() {
+                        phis_clean = false;
+                        break;
+                    }
+                    phi_map.insert(p, inc.clone());
+                }
+                if !phis_clean {
+                    continue;
+                }
+                // Identify empty PHI-only non-header trampoline predecessors of `b`.
+                let mut tramp_phis: HashMap<usize, HashMap<u32, Vec<(V, usize)>>> = HashMap::new();
+                for &pb in preds_b {
+                    if pb != 0
+                        && pb != b
+                        && self.blocks[pb].body.is_empty()
+                        && !self.blocks[pb].phis.is_empty()
+                        && matches!(self.blocks[pb].term, Some(Term::Br(dst)) if dst == b)
+                        && !tree.preds[pb].is_empty()
+                        && !tree.preds[pb].iter().any(|&pp| dominates(pb, pp))
+                    {
+                        let mut tmap = HashMap::with_capacity(self.blocks[pb].phis.len());
+                        let mut tok = true;
+                        for &tp in &self.blocks[pb].phis {
+                            let Op::Phi(ref tinc) = self.insts[tp as usize].op else {
+                                tok = false;
+                                break;
+                            };
+                            if tinc.len() != tree.preds[pb].len() {
+                                tok = false;
+                                break;
+                            }
+                            tmap.insert(tp, tinc.clone());
+                        }
+                        if tok {
+                            tramp_phis.insert(pb, tmap);
+                        }
+                    }
+                }
+
+                // Per-condition `Select` user counts for each PHI in `b`.
+                let mut phi_sel_uses_by_cond: HashMap<(u32, V), u32> = HashMap::new();
+                for &id in &self.blocks[b].body {
+                    if self.legacy.contains(&id) {
+                        continue;
+                    }
+                    if let Op::Select(c, tv, fv) = self.insts[id as usize].op {
+                        if let V::Inst(u) = tv && phi_map.contains_key(&u) {
+                            *phi_sel_uses_by_cond.entry((u, c)).or_insert(0) += 1;
+                        }
+                        if let V::Inst(u) = fv && phi_map.contains_key(&u) {
+                            *phi_sel_uses_by_cond.entry((u, c)).or_insert(0) += 1;
+                        }
+                    }
+                }
+
+                // Dominating split branch conditions partitioning `preds_b`.
+                let mut dom_br_conds: Vec<(V, Vec<bool>)> = Vec::new();
+                let mut cur = b;
+                for _ in 0..4 {
+                    let Some(idom) = tree.idom.get(cur).copied() else {
+                        break;
+                    };
+                    if idom == cur || idom >= self.blocks.len() {
+                        break;
+                    }
+                    cur = idom;
+                    if let Some(Term::CondBr(br_c, s_t, s_f)) = self.blocks[cur].term
+                        && s_t != s_f
+                        && tree.preds[s_t].as_slice() == [cur]
+                        && tree.preds[s_f].as_slice() == [cur]
+                    {
+                        let mut bits_vec = Vec::with_capacity(preds_b.len());
+                        let mut all_split = true;
+                        for &pb in preds_b {
+                            if dominates(s_t, pb) {
+                                bits_vec.push(true);
+                            } else if dominates(s_f, pb) {
+                                bits_vec.push(false);
+                            } else {
+                                all_split = false;
+                                break;
+                            }
+                        }
+                        if all_split {
+                            dom_br_conds.push((br_c, bits_vec));
+                        }
+                    }
+                }
+
+                let eval_edge_cond = |cond: V| -> Option<Vec<EdgeCond>> {
+                    let (base_c, inv) = match self.bool_not(cond) {
+                        Some(nc) => (nc, true),
+                        None => (cond, false),
+                    };
+                    let eval_val = |v: V, pb: usize, eval_k: &dyn Fn(u64) -> bool| -> Option<EdgeCond> {
+                        if let Some((_, kv)) = self.int_k(v) {
+                            return Some(EdgeCond::Const(eval_k(kv) ^ inv));
+                        }
+                        if let V::Inst(tp) = v
+                            && let Some(tmap) = tramp_phis.get(&pb)
+                            && let Some(tinc) = tmap.get(&tp)
+                        {
+                            let mut sub = Vec::with_capacity(tinc.len());
+                            for &(tv, tpred) in tinc {
+                                let (_, tkv) = self.int_k(tv)?;
+                                sub.push((tpred, eval_k(tkv) ^ inv));
+                            }
+                            let first = sub[0].1;
+                            if sub.iter().all(|&(_, bval)| bval == first) {
+                                return Some(EdgeCond::Const(first));
+                            }
+                            return Some(EdgeCond::Tramp(sub));
+                        }
+                        None
+                    };
+                    // 1) Direct or negated `i1` PHI in `b`.
+                    if let V::Inst(fp) = base_c
+                        && let Some(inc) = phi_map.get(&fp)
+                    {
+                        let mut out = Vec::with_capacity(preds_b.len());
+                        let mut ok = true;
+                        for &pb in preds_b {
+                            let Some(&(v, _)) = inc.iter().find(|&&(_, p)| p == pb) else {
+                                ok = false;
+                                break;
+                            };
+                            let Some(ec) = eval_val(v, pb, &|kv| kv != 0) else {
+                                ok = false;
+                                break;
+                            };
+                            out.push(ec);
+                        }
+                        if ok {
+                            return Some(out);
+                        }
+                    }
+                    // 2) Integer `icmp pred flag_phi, K` where `flag_phi` is a PHI in `b`.
+                    if let V::Inst(ci) = base_c
+                        && let Op::Cmp(p, ca, cb) = self.insts[ci as usize].op
+                        && (pred::EQ..=pred::SLE).contains(&p)
+                    {
+                        let (fp, kv, bits, swapped) = match (ca, self.int_k(cb), self.int_k(ca), cb) {
+                            (V::Inst(fp), Some((bits, kv)), _, _) if phi_map.contains_key(&fp) => {
+                                (fp, kv, bits, false)
+                            }
+                            (_, _, Some((bits, kv)), V::Inst(fp)) if phi_map.contains_key(&fp) => {
+                                (fp, kv, bits, true)
+                            }
+                            _ => (u32::MAX, 0, 0, false),
+                        };
+                        if fp != u32::MAX && let Some(inc) = phi_map.get(&fp) {
+                            let mut out = Vec::with_capacity(preds_b.len());
+                            let mut ok = true;
+                            for &pb in preds_b {
+                                let Some(&(v, _)) = inc.iter().find(|&&(_, pr)| pr == pb) else {
+                                    ok = false;
+                                    break;
+                                };
+                                let Some(ec) = eval_val(v, pb, &|cv| {
+                                    if swapped {
+                                        eval_int_cmp(p, bits, kv, cv)
+                                    } else {
+                                        eval_int_cmp(p, bits, cv, kv)
+                                    }
+                                }) else {
+                                    ok = false;
+                                    break;
+                                };
+                                out.push(ec);
+                            }
+                            if ok {
+                                return Some(out);
+                            }
+                        }
+                    }
+                    // 3) Dominating split branch condition.
+                    for (br_c, bits_vec) in &dom_br_conds {
+                        if *br_c == cond {
+                            return Some(bits_vec.iter().map(|&x| EdgeCond::Const(x)).collect());
+                        }
+                        if self.bool_not(cond) == Some(*br_c) || self.bool_not(*br_c) == Some(cond) {
+                            return Some(bits_vec.iter().map(|&x| EdgeCond::Const(!x)).collect());
+                        }
+                    }
+                    None
+                };
+
+                let val_avail_before = |v: V, blk: usize, is_b: bool| -> bool {
+                    match v {
+                        V::Inst(u) => {
+                            if is_b && phi_map.contains_key(&u) {
+                                true
+                            } else if let Some(db) = def_blk[u as usize] {
+                                db != blk && dominates(db, blk)
+                            } else {
+                                false
+                            }
+                        }
+                        _ => true,
+                    }
+                };
+                let resolve_at_b = |v: V, pb: usize| -> Option<V> {
+                    if let V::Inst(u) = v
+                        && let Some(inc) = phi_map.get(&u)
+                    {
+                        return inc.iter().find(|&&(_, p)| p == pb).map(|&(iv, _)| iv);
+                    }
+                    Some(v)
+                };
+                let resolve_at_tramp = |v: V, pb: usize, tpred: usize| -> Option<V> {
+                    let at_pb = resolve_at_b(v, pb)?;
+                    if let V::Inst(u) = at_pb
+                        && let Some(tmap) = tramp_phis.get(&pb)
+                        && let Some(tinc) = tmap.get(&u)
+                    {
+                        return tinc.iter().find(|&&(_, p)| p == tpred).map(|&(iv, _)| iv);
+                    }
+                    if val_avail_before(at_pb, pb, false) {
+                        Some(at_pb)
+                    } else {
+                        None
+                    }
+                };
+
+                // Pending PHI creation:
+                // `(sel_id, sel_ty_raw, b_edges)` where each edge is either `Direct(v, pb)`
+                // or `NewTrampPhi(pb, tramp_incoming)`.
+                enum PendingEdge {
+                    Direct(V, usize),
+                    TrampPhi(usize, Vec<(V, usize)>),
+                }
+                let mut pending_new_phis: Vec<(u32, u32, Vec<PendingEdge>)> = Vec::new();
+                for &sel_id in &self.blocks[b].body {
+                    if self.legacy.contains(&sel_id) {
+                        continue;
+                    }
+                    let Op::Select(cond, t_val, f_val) = self.insts[sel_id as usize].op else {
+                        continue;
+                    };
+                    if !val_avail_before(t_val, b, true) || !val_avail_before(f_val, b, true) {
+                        continue;
+                    }
+                    let Some(edge_cond) = eval_edge_cond(cond) else {
+                        continue;
+                    };
+                    let mut edges: Vec<PendingEdge> = Vec::with_capacity(preds_b.len());
+                    let mut all_direct = true;
+                    let mut ok = true;
+                    for (&pb, ec) in preds_b.iter().zip(edge_cond.iter()) {
+                        match ec {
+                            EdgeCond::Const(take_t) => {
+                                let chosen = if *take_t { t_val } else { f_val };
+                                let Some(rv) = resolve_at_b(chosen, pb) else {
+                                    ok = false;
+                                    break;
+                                };
+                                edges.push(PendingEdge::Direct(rv, pb));
+                            }
+                            EdgeCond::Tramp(sub) => {
+                                let mut tinc = Vec::with_capacity(sub.len());
+                                for &(tpred, take_t) in sub {
+                                    let chosen = if take_t { t_val } else { f_val };
+                                    let Some(rv) = resolve_at_tramp(chosen, pb, tpred) else {
+                                        ok = false;
+                                        break;
+                                    };
+                                    tinc.push((rv, tpred));
+                                }
+                                if !ok {
+                                    break;
+                                }
+                                let first_tv = tinc[0].0;
+                                if tinc.iter().all(|&(v, _)| v == first_tv) {
+                                    edges.push(PendingEdge::Direct(first_tv, pb));
+                                } else {
+                                    all_direct = false;
+                                    edges.push(PendingEdge::TrampPhi(pb, tinc));
+                                }
+                            }
+                        }
+                    }
+                    if !ok {
+                        continue;
+                    }
+                    let sel_ty = self.insts[sel_id as usize].ty;
+                    if all_direct {
+                        let incoming: Vec<(V, usize)> = edges
+                            .iter()
+                            .map(|e| match *e {
+                                PendingEdge::Direct(v, pb) => (v, pb),
+                                PendingEdge::TrampPhi(..) => unreachable!(),
+                            })
+                            .collect();
+                        // Case (i): all incoming edges produce the exact same value.
+                        let first_v = incoming[0].0;
+                        if incoming.iter().all(|&(v, _)| v == first_v) {
+                            repls.insert(sel_id, first_v);
+                            continue;
+                        }
+                        // Case (ii): matches an existing PHI in `b` identically.
+                        let mut matched_phi: Option<u32> = None;
+                        for (&ep, einc) in &phi_map {
+                            if self.insts[ep as usize].ty == sel_ty
+                                && incoming.iter().all(|&(v, pb)| {
+                                    einc.iter().any(|&(ev, epb)| epb == pb && ev == v)
+                                })
+                            {
+                                matched_phi = Some(ep);
+                                break;
+                            }
+                        }
+                        if let Some(ep) = matched_phi {
+                            repls.insert(sel_id, V::Inst(ep));
+                            continue;
+                        }
+                    }
+                    // Case (iii): folding kills a PHI in `b` used solely by `Select`s
+                    // on `cond` (zero net PHI increase, eliminates select + dead live ranges).
+                    let kills_phi = [t_val, f_val].into_iter().any(|v| {
+                        if let V::Inst(u) = v
+                            && phi_map.contains_key(&u)
+                        {
+                            let sel_u = phi_sel_uses_by_cond.get(&(u, cond)).copied().unwrap_or(0);
+                            sel_u > 0 && sel_u == uses[u as usize]
+                        } else {
+                            false
+                        }
+                    });
+                    if !kills_phi {
+                        continue;
+                    }
+                    pending_new_phis.push((sel_id, sel_ty.0, edges));
+                }
+
+                let mut created_in_b: Vec<(u32, u32, Vec<(V, usize)>)> = Vec::new();
+                let mut created_in_tramp: HashMap<usize, Vec<(u32, u32, Vec<(V, usize)>)>> =
+                    HashMap::new();
+                for (sel_id, sel_ty_raw, edges) in pending_new_phis {
+                    let sel_ty = self.insts[sel_id as usize].ty;
+                    let mut incoming: Vec<(V, usize)> = Vec::with_capacity(edges.len());
+                    for e in edges {
+                        match e {
+                            PendingEdge::Direct(v, pb) => incoming.push((v, pb)),
+                            PendingEdge::TrampPhi(pb, tinc) => {
+                                let tlist = created_in_tramp.entry(pb).or_default();
+                                if let Some(&(tp, _, _)) = tlist
+                                    .iter()
+                                    .find(|&&(_, ty_r, ref inc)| ty_r == sel_ty_raw && *inc == tinc)
+                                {
+                                    incoming.push((V::Inst(tp), pb));
+                                } else {
+                                    let new_tp = self.insts.len() as u32;
+                                    self.insts.push(Inst {
+                                        ty: sel_ty,
+                                        op: Op::Phi(tinc.clone()),
+                                        flags: 0,
+                                        precise: false,
+                                    });
+                                    self.blocks[pb].phis.push(new_tp);
+                                    tlist.push((new_tp, sel_ty_raw, tinc));
+                                    incoming.push((V::Inst(new_tp), pb));
+                                }
+                            }
+                        }
+                    }
+                    if let Some(&(np, _, _)) = created_in_b
+                        .iter()
+                        .find(|&&(_, ty_r, ref ninc)| ty_r == sel_ty_raw && *ninc == incoming)
+                    {
+                        repls.insert(sel_id, V::Inst(np));
+                        continue;
+                    }
+                    let new_p = self.insts.len() as u32;
+                    self.insts.push(Inst {
+                        ty: sel_ty,
+                        op: Op::Phi(incoming.clone()),
+                        flags: 0,
+                        precise: false,
+                    });
+                    self.blocks[b].phis.push(new_p);
+                    created_in_b.push((new_p, sel_ty_raw, incoming));
+                    repls.insert(sel_id, V::Inst(new_p));
+                }
+            }
+
+            if repls.is_empty() {
+                break;
+            }
+            let resolve_repl = |mut v: V| -> V {
+                for _ in 0..16 {
+                    if let V::Inst(u) = v
+                        && let Some(&rv) = repls.get(&u)
+                        && rv != v
+                    {
+                        v = rv;
+                    } else {
+                        break;
+                    }
+                }
+                v
+            };
+            for &b in &tree.order {
+                for &p in &self.blocks[b].phis {
+                    if let Op::Phi(ref mut inc) = self.insts[p as usize].op {
+                        for (v, _) in inc.iter_mut() {
+                            *v = resolve_repl(*v);
+                        }
+                    }
+                }
+                self.blocks[b].body.retain(|id| !repls.contains_key(id));
+                for &id in &self.blocks[b].body {
+                    map_operands(&mut self.insts[id as usize].op, resolve_repl);
+                }
+                if let Some(Term::CondBr(ref mut cv, ..)) = self.blocks[b].term {
+                    *cv = resolve_repl(*cv);
+                }
+            }
+            let mut live_uses = vec![0u32; self.insts.len()];
+            for &b in &tree.order {
+                for &id in self.blocks[b].phis.iter().chain(&self.blocks[b].body) {
+                    for_each_operand(&self.insts[id as usize].op, |v| {
+                        if let V::Inst(u) = v {
+                            live_uses[u as usize] += 1;
+                        }
+                    });
+                }
+                if let Some(Term::CondBr(V::Inst(u), ..)) = self.blocks[b].term {
+                    live_uses[u as usize] += 1;
+                }
+            }
+            for &b in &tree.order {
+                self.blocks[b].body.retain(|&id| {
+                    live_uses[id as usize] > 0
+                        || !matches!(
+                            self.insts[id as usize].op,
+                            Op::Cmp(..) | Op::Bin(..) | Op::Select(..) | Op::Cast(..)
+                        )
+                });
+            }
+            live_uses.fill(0);
+            for &b in &tree.order {
+                for &id in self.blocks[b].phis.iter().chain(&self.blocks[b].body) {
+                    for_each_operand(&self.insts[id as usize].op, |v| {
+                        if let V::Inst(u) = v {
+                            live_uses[u as usize] += 1;
+                        }
+                    });
+                }
+                if let Some(Term::CondBr(V::Inst(u), ..)) = self.blocks[b].term {
+                    live_uses[u as usize] += 1;
+                }
+            }
+            for &b in &tree.order {
+                self.blocks[b].phis.retain(|&p| live_uses[p as usize] > 0);
+            }
+            any_changed = true;
+        }
+        if any_changed {
+            self.nonfinite_cache = None;
+        }
+        any_changed
+    }
+
     /// Adds a provably-zero loop-dependent scalar `zext(icmp eq (groupId + 0xFFFF0000),
     /// (waveReadLaneFirst(iter_phi) & 0xFFFF))` (guaranteed `0` since D3D12 `groupId < 65536`)
     /// so `amdxc64` keeps each cold load in its branch and folds the constant offset directly
     /// into `s_buffer_load ... offset:k` without `s_cselect` bloat.
+    ///
+    /// Pins each target using its innermost enclosing loop header with an `i32` PHI (when
+    /// that inner loop owns `>= 8` targets) so inner-loop loads aren't hoisted to the inner
+    /// preheader, and also pins single-block local spine bursts when latch-dominating spine
+    /// blocks carry `>= 48` constant-offset scalar dwords (guaranteed to overflow 106 SGPRs).
     pub(super) fn prevent_cold_loop_licm(&mut self) -> bool {
         let n_blk = self.blocks.len();
         if n_blk < 32 || self.threads.is_none() {
@@ -3271,7 +3902,7 @@ impl Module {
         let mut by_hdr: HashMap<usize, (Vec<bool>, Vec<usize>)> = HashMap::new();
         for &latch in &tree.order {
             for &h in successors(self.blocks[latch].term).iter() {
-                if !dominates(h, latch) {
+                if h == 0 || !dominates(h, latch) {
                     continue;
                 }
                 let (entry, latches) = by_hdr.entry(h).or_insert_with(|| {
@@ -3300,35 +3931,117 @@ impl Module {
         if hdr_order.is_empty() {
             return false;
         }
+
+        // Precompute per-instruction definition block and whether any use escapes
+        // its defining block (through `Extract` / `Bitcast` chains) for local-spine pinning.
+        let n_inst = self.insts.len();
+        let mut inst_blk: Vec<Option<usize>> = vec![None; n_inst];
+        for &b in &tree.order {
+            for &p in &self.blocks[b].phis {
+                inst_blk[p as usize] = Some(b);
+            }
+            for &id in &self.blocks[b].body {
+                inst_blk[id as usize] = Some(b);
+            }
+        }
+        let mut used_outside_blk = vec![false; n_inst];
+        let mut local_extract_users: HashMap<u32, Vec<u32>> = HashMap::new();
+        let mut local_bitcast_users: HashMap<u32, Vec<u32>> = HashMap::new();
+        for &b in &tree.order {
+            for &p in &self.blocks[b].phis {
+                if let Op::Phi(ref inc) = self.insts[p as usize].op {
+                    for &(v, _) in inc {
+                        if let V::Inst(u) = v {
+                            used_outside_blk[u as usize] = true;
+                        }
+                    }
+                }
+            }
+            for &id in &self.blocks[b].body {
+                for_each_operand(&self.insts[id as usize].op, |v| {
+                    if let V::Inst(u) = v && inst_blk[u as usize] != Some(b) {
+                        used_outside_blk[u as usize] = true;
+                    }
+                });
+                match self.insts[id as usize].op {
+                    Op::Extract(V::Inst(u), _) if inst_blk[u as usize] == Some(b) => {
+                        local_extract_users.entry(u).or_default().push(id);
+                    }
+                    Op::Cast(Cast::Bitcast, V::Inst(u)) if inst_blk[u as usize] == Some(b) => {
+                        local_bitcast_users.entry(u).or_default().push(id);
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(Term::CondBr(V::Inst(u), ..)) = self.blocks[b].term
+                && inst_blk[u as usize] != Some(b)
+            {
+                used_outside_blk[u as usize] = true;
+            }
+        }
+        let is_load_local_to_blk = |id: u32| -> bool {
+            if used_outside_blk[id as usize] {
+                return false;
+            }
+            if let Some(exts) = local_extract_users.get(&id) {
+                for &ex in exts {
+                    if used_outside_blk[ex as usize] {
+                        return false;
+                    }
+                    if let Some(bcs) = local_bitcast_users.get(&ex) {
+                        for &bc in bcs {
+                            if used_outside_blk[bc as usize] {
+                                return false;
+                            }
+                        }
+                    }
+                }
+            }
+            true
+        };
+
+        let mut hdr_iter_phi: HashMap<usize, u32> = HashMap::new();
+        for &h in &hdr_order {
+            if let Some(p) = self.blocks[h]
+                .phis
+                .iter()
+                .copied()
+                .find(|&p| self.int_bits(self.insts[p as usize].ty) == Some(32))
+            {
+                hdr_iter_phi.insert(h, p);
+            }
+        }
+
         let global_uni = self.wave_uniform_set();
         let i32_ty = self.int(32);
         let i1_ty = self.int(1);
         let mut gid_hi: Option<V> = None;
         let mut rlf_fn: Option<u32> = None;
+        let mut s_zero_for_hdr: HashMap<usize, u32> = HashMap::new();
         let mut touched_loads: HashSet<u32> = HashSet::new();
         let mut changed = false;
 
-        hdr_order.sort_by_key(|&h| tin[h]);
-        for h in hdr_order {
+        // Sort innermost-first so inner qualifying loops (`>= 32` blks, `>= 24` uniq)
+        // pin their own loads directly with their own header's `s_zero`.
+        hdr_order.sort_by_key(|&h| std::cmp::Reverse(tin[h]));
+        for h in hdr_order.clone() {
+            let Some(&_) = hdr_iter_phi.get(&h) else {
+                continue;
+            };
             let (in_loop, latches) = &by_hdr[&h];
             let loop_blks = in_loop.iter().filter(|&&x| x).count();
             if loop_blks < 32 {
                 continue;
             }
-            let Some(iter_phi) = self.blocks[h]
-                .phis
-                .iter()
-                .copied()
-                .find(|&p| self.int_bits(self.insts[p as usize].ty) == Some(32))
-            else {
-                continue;
-            };
             let mut uniq: HashSet<(V, u64, V)> = HashSet::new();
             let mut targets: Vec<(usize, u32, V)> = Vec::new();
+            let mut spine_dw_by_key: HashMap<(V, u64, V), u32> = HashMap::new();
+            let mut spine_local_cands: Vec<(usize, u32, V)> = Vec::new();
             for (b, &inside) in in_loop.iter().enumerate() {
-                if !inside || b == h || latches.iter().all(|&l| dominates(b, l)) {
+                if !inside || b == h {
                     continue;
                 }
+                let is_spine = latches.iter().all(|&l| dominates(b, l));
                 for &id in &self.blocks[b].body {
                     if touched_loads.contains(&id) {
                         continue;
@@ -3352,97 +4065,155 @@ impl Module {
                         continue;
                     };
                     let elem = args.get(3).copied().unwrap_or(V::Const(0));
-                    uniq.insert((hdl, k, elem));
-                    targets.push((b, id, idx_v));
+                    if is_spine {
+                        let dw = args
+                            .get(4)
+                            .and_then(|&m| self.int_k(m))
+                            .map_or(4, |(_, m)| (m & 0xF).count_ones().max(1));
+                        let entry = spine_dw_by_key.entry((hdl, k, elem)).or_insert(0);
+                        if dw > *entry {
+                            *entry = dw;
+                        }
+                        if is_load_local_to_blk(id) {
+                            spine_local_cands.push((b, id, idx_v));
+                        }
+                    } else {
+                        uniq.insert((hdl, k, elem));
+                        targets.push((b, id, idx_v));
+                    }
                 }
             }
             if uniq.len() < 24 {
                 continue;
             }
-            let gid_hi_v = *gid_hi.get_or_insert_with(|| {
-                let k_hi = self.i32(0xFFFF_0000);
-                let id = self.insts.len() as u32;
-                self.insts.push(Inst {
-                    ty: i32_ty,
-                    op: Op::Bin(Bin::Add, V::Inst(gid), k_hi),
-                    flags: 0,
-                    precise: false,
-                });
-                self.blocks[0].body.push(id);
-                V::Inst(id)
-            });
-            let mask16 = self.i32(0xFFFF);
-            let mut hdr_prefix = Vec::with_capacity(4);
-            let u_iter = if (iter_phi as usize) < global_uni.len() && global_uni[iter_phi as usize] {
-                V::Inst(iter_phi)
-            } else {
-                let f_id = *rlf_fn.get_or_insert_with(|| {
-                    let fty = self.func_ty(i32_ty, vec![i32_ty, i32_ty]);
-                    let V::Func(fid) = self.function(
-                        "dx.op.waveReadLaneFirst.i32",
-                        fty,
-                        Some(Attr::ReadNone),
-                        false,
-                    ) else {
-                        unreachable!()
-                    };
-                    fid
-                });
-                let op118 = self.i32(118);
-                let uid = self.insts.len() as u32;
-                self.insts.push(Inst {
-                    ty: i32_ty,
-                    op: Op::Call(f_id, vec![op118, V::Inst(iter_phi)]),
-                    flags: 0,
-                    precise: false,
-                });
-                hdr_prefix.push(uid);
-                V::Inst(uid)
-            };
-            let iter_lo = self.insts.len() as u32;
-            self.insts.push(Inst {
-                ty: i32_ty,
-                op: Op::Bin(Bin::And, u_iter, mask16),
-                flags: 0,
-                precise: false,
-            });
-            hdr_prefix.push(iter_lo);
-            let never = self.insts.len() as u32;
-            self.insts.push(Inst {
-                ty: i1_ty,
-                op: Op::Cmp(pred::EQ, gid_hi_v, V::Inst(iter_lo)),
-                flags: 0,
-                precise: false,
-            });
-            hdr_prefix.push(never);
-            let mask = self.insts.len() as u32;
-            self.insts.push(Inst {
-                ty: i32_ty,
-                op: Op::Cast(Cast::SExt, V::Inst(never)),
-                flags: 0,
-                precise: false,
-            });
-            hdr_prefix.push(mask);
-            let s_zero = self.insts.len() as u32;
-            self.insts.push(Inst {
-                ty: i32_ty,
-                op: Op::Bin(Bin::And, V::Inst(mask), u_iter),
-                flags: 0,
-                precise: false,
-            });
-            hdr_prefix.push(s_zero);
-            let old_hdr = std::mem::take(&mut self.blocks[h].body);
-            hdr_prefix.extend(old_hdr);
-            self.blocks[h].body = hdr_prefix;
+            let spine_dwords: u32 = spine_dw_by_key.values().sum();
+            if spine_dwords >= 48 {
+                targets.extend(spine_local_cands);
+            }
 
-            let mut by_blk: HashMap<usize, Vec<(u32, V)>> = HashMap::new();
-            for (b, id, idx_v) in targets {
+            // Route each target to its innermost enclosing loop `h_in` with an `i32`
+            // header PHI whenever `h_in` owns `>= 8` targets (prevents AMD LLVM LICM
+            // from hoisting inner-loop pinned loads into the inner preheader).
+            let mut cand_pin_hdr: Vec<usize> = Vec::with_capacity(targets.len());
+            let mut inner_counts: HashMap<usize, usize> = HashMap::new();
+            for &(b, _, _) in &targets {
+                let mut best_h = h;
+                for &oh in &hdr_order {
+                    if oh == h || !hdr_iter_phi.contains_key(&oh) {
+                        continue;
+                    }
+                    if by_hdr[&oh].0[b] && tin[oh] > tin[best_h] {
+                        best_h = oh;
+                    }
+                }
+                cand_pin_hdr.push(best_h);
+                if best_h != h {
+                    *inner_counts.entry(best_h).or_insert(0) += 1;
+                }
+            }
+
+            // Emit/reuse `s_zero` in every required header FIRST so `s_zero` always
+            // precedes `add_id` even if a target load resides in `h_pin` itself.
+            let mut target_s_zeros: Vec<(usize, u32, V, u32)> = Vec::with_capacity(targets.len());
+            for ((b, id, idx_v), best_h) in targets.into_iter().zip(cand_pin_hdr) {
+                let h_pin = if best_h != h && inner_counts.get(&best_h).copied().unwrap_or(0) >= 8 {
+                    best_h
+                } else {
+                    h
+                };
+                let s_zero = if let Some(&sz) = s_zero_for_hdr.get(&h_pin) {
+                    sz
+                } else {
+                    let iter_phi = hdr_iter_phi[&h_pin];
+                    let gid_hi_v = *gid_hi.get_or_insert_with(|| {
+                        let k_hi = self.i32(0xFFFF_0000);
+                        let gid_add = self.insts.len() as u32;
+                        self.insts.push(Inst {
+                            ty: i32_ty,
+                            op: Op::Bin(Bin::Add, V::Inst(gid), k_hi),
+                            flags: 0,
+                            precise: false,
+                        });
+                        self.blocks[0].body.push(gid_add);
+                        V::Inst(gid_add)
+                    });
+                    let mask16 = self.i32(0xFFFF);
+                    let mut hdr_prefix = Vec::with_capacity(5);
+                    let u_iter = if (iter_phi as usize) < global_uni.len() && global_uni[iter_phi as usize] {
+                        V::Inst(iter_phi)
+                    } else {
+                        let f_id = *rlf_fn.get_or_insert_with(|| {
+                            let fty = self.func_ty(i32_ty, vec![i32_ty, i32_ty]);
+                            let V::Func(fid) = self.function(
+                                "dx.op.waveReadLaneFirst.i32",
+                                fty,
+                                Some(Attr::ReadNone),
+                                false,
+                            ) else {
+                                unreachable!()
+                            };
+                            fid
+                        });
+                        let op118 = self.i32(118);
+                        let uid = self.insts.len() as u32;
+                        self.insts.push(Inst {
+                            ty: i32_ty,
+                            op: Op::Call(f_id, vec![op118, V::Inst(iter_phi)]),
+                            flags: 0,
+                            precise: false,
+                        });
+                        hdr_prefix.push(uid);
+                        V::Inst(uid)
+                    };
+                    let iter_lo = self.insts.len() as u32;
+                    self.insts.push(Inst {
+                        ty: i32_ty,
+                        op: Op::Bin(Bin::And, u_iter, mask16),
+                        flags: 0,
+                        precise: false,
+                    });
+                    hdr_prefix.push(iter_lo);
+                    let never = self.insts.len() as u32;
+                    self.insts.push(Inst {
+                        ty: i1_ty,
+                        op: Op::Cmp(pred::EQ, gid_hi_v, V::Inst(iter_lo)),
+                        flags: 0,
+                        precise: false,
+                    });
+                    hdr_prefix.push(never);
+                    let mask = self.insts.len() as u32;
+                    self.insts.push(Inst {
+                        ty: i32_ty,
+                        op: Op::Cast(Cast::SExt, V::Inst(never)),
+                        flags: 0,
+                        precise: false,
+                    });
+                    hdr_prefix.push(mask);
+                    let sz = self.insts.len() as u32;
+                    self.insts.push(Inst {
+                        ty: i32_ty,
+                        op: Op::Bin(Bin::And, V::Inst(mask), u_iter),
+                        flags: 0,
+                        precise: false,
+                    });
+                    hdr_prefix.push(sz);
+                    let old_hdr = std::mem::take(&mut self.blocks[h_pin].body);
+                    hdr_prefix.extend(old_hdr);
+                    self.blocks[h_pin].body = hdr_prefix;
+                    s_zero_for_hdr.insert(h_pin, sz);
+                    sz
+                };
+                target_s_zeros.push((b, id, idx_v, s_zero));
+            }
+
+            let mut by_blk: HashMap<usize, Vec<(u32, V, u32)>> = HashMap::new();
+            for (b, id, idx_v, s_zero) in target_s_zeros {
                 touched_loads.insert(id);
-                by_blk.entry(b).or_default().push((id, idx_v));
+                by_blk.entry(b).or_default().push((id, idx_v, s_zero));
             }
             for (b, loads) in by_blk {
                 let mut add_before: HashMap<u32, u32> = HashMap::with_capacity(loads.len());
-                for (id, idx_v) in loads {
+                for (id, idx_v, s_zero) in loads {
                     let add_id = self.insts.len() as u32;
                     self.insts.push(Inst {
                         ty: i32_ty,
