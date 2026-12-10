@@ -41,7 +41,7 @@ function harness({ flagsFor = () => [], refuse = () => false, usage = { input_to
   };
   const has = (m, r) => (m?.roles || []).includes(r);
   const am = createAutomod({
-    env: { LAB_MODLOG_CHANNEL: MODLOG, ...env }, guildId: G, rest, lab: async () => ({}), log: () => {}, ai,
+    env: { LAB_MODLOG_CHANNEL: MODLOG, AUTOMOD_AI: 'on', ...env }, guildId: G, rest, lab: async () => ({}), log: () => {}, ai,
     dm: async (uid, text) => { calls.dm.push({ uid, text }); },
     warn: async (uid, reason) => { calls.warn.push({ uid, reason }); return { count: calls.warn.length, muted: null, mutedMs: 0, id: 100 + calls.warn.length }; },
     unwarn: async (wid, uid) => { calls.unwarn.push({ wid, uid }); },

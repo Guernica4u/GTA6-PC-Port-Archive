@@ -306,7 +306,7 @@ function goRoute(route) {
 }
 
 function forgeLabel(f) {
-  return ({ github: 'GitHub', codeberg: 'Codeberg', gitlab: 'GitLab', git: 'Git forge' }[f] || 'GitHub');
+  return ({ github: 'GitHub', codeberg: 'Codeberg', codefloe: 'Codefloe', gitlab: 'GitLab', git: 'Git forge' }[f] || 'GitHub');
 }
 
 function renderProject(listed) {
@@ -324,7 +324,7 @@ function renderProject(listed) {
   const isOwner = mine().dev.some((d) => d.mod === m.id);
   const myPendingClaim = (mine().claims || []).find((cl) => cl.mod === m.id && cl.status === 'pending');
   const repoHref = m.repoUrl || `https://github.com/${m.repo}`;
-  const releasesHref = m.releases?.[0]?.externalUrl || (m.forge === 'codeberg' || !m.forge || m.forge === 'github' ? `${repoHref}/releases` : repoHref);
+  const releasesHref = m.releases?.[0]?.externalUrl || (m.forge === 'codeberg' || m.forge === 'codefloe' || !m.forge || m.forge === 'github' ? `${repoHref}/releases` : repoHref);
   const bannerSrc = m.bannerUrl || g.image || '';
   const galleryImgs = [...new Set([bannerSrc, ...(m.gallery || [])].filter(Boolean))];
   const summary = m.summary || g.description || g.lead || modBlurb(m) || '';

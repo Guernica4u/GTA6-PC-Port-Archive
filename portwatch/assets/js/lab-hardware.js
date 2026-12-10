@@ -29,6 +29,8 @@ export const GPUS = [
   ['RTX PRO 6000', 'NVIDIA', 96, 270], ['Quadro RTX 4000', 'NVIDIA', 8, 45],
   // RTX PRO 4500 Blackwell (added 2026-11-30, owner's list): the RTX 5080's chip at 200 W, so about an RTX 5070 Ti
   ['RTX PRO 4500 Blackwell', 'NVIDIA', 32, 140],
+  // RTX PRO 4000 Blackwell (added 2026-12-10, owner's list): a cut-down RTX 5080 chip at 140 W with 24 GB, about an RTX 5070
+  ['RTX PRO 4000 Blackwell', 'NVIDIA', 24, 112],
   // NVIDIA laptops (added 2026-11-30 from testers' PCs; laptop chips run well below the desktop card of the same name)
   ['RTX 5090 Laptop', 'NVIDIA', 24, 118], ['RTX 4090 Laptop', 'NVIDIA', 16, 105], ['RTX 5080 Laptop', 'NVIDIA', 16, 103],
   ['RTX 4080 Laptop', 'NVIDIA', 12, 90], ['RTX 5070 Ti Laptop', 'NVIDIA', 12, 88], ['RTX 3080 Ti Laptop', 'NVIDIA', 16, 70],
@@ -71,6 +73,8 @@ export const CPUS = [
   ['Ryzen 9 5900XT', 85], ['Ryzen 7 5800XT', 82], ['Ryzen 5 8400F', 80], ['Ryzen 7 5700', 70], ['Ryzen 7 5700G', 68],
   ['Ryzen 9 3950X', 66], ['Ryzen 9 3900X', 64], ['Ryzen 7 3800X', 64], ['Ryzen 5 4600G', 56], ['Ryzen 5 4500', 55],
   ['Ryzen 5 1600', 38], ['Threadripper Pro 9995WX', 100],
+  // Added 2026-12-10: Threadripper 3970X is 32 Zen 2 cores; it games a little below a Ryzen 9 3950X
+  ['Threadripper 3970X', 60],
   // AMD laptops and handheld-class chips
   ['Ryzen AI Max+ 395', 92], ['Ryzen 7 260', 80], ['Ryzen 9 5900HX', 70], ['Ryzen 7 6800H', 70], ['Ryzen 7 7435HS', 65],
   ['Ryzen 5 7235H', 58],

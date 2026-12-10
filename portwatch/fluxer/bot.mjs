@@ -327,7 +327,10 @@ async function devRoleId(key) {
   const R = DEV_ROLES[key];
   if (env[R.env]) return env[R.env];
   const { roles } = await guildLists();
-  return roles.find((r) => R.names.includes(String(r.name || '').toLowerCase().replace(/[^a-z]/g, '')))?.id || null;
+  // An exact name first, else any role whose name contains one (2026-12-10: Lead Dev was renamed, e.g.
+  // "Verified-lead-dev", and !claim stopped finding it). LEAD_DEV_ROLE_ID / MOD_DEV_ROLE_ID always win.
+  const flat = (r) => String(r.name || '').normalize('NFKC').toLowerCase().replace(/[^a-z]/g, '');
+  return (roles.find((r) => R.names.includes(flat(r))) || roles.find((r) => R.names.some((n) => flat(r).includes(n))))?.id || null;
 }
 async function claimsChannel() {
   if (env.LAB_CLAIMS_CHANNEL) return env.LAB_CLAIMS_CHANNEL;

@@ -64,7 +64,7 @@ export function readmeLead(md, max = 260) {
 // First real screenshot/banner image from the README (skipping badges, icons, and non-image links).
 const BADGE_URL = /shields\.io|badgen\.net|badge|actions\/workflows|coveralls|codecov|travis-ci|circleci|komarev|visitor-badge|star-history|buymeacoffee|ko-fi|patreon|discord\.com\/api\/guilds|opencollective|github-readme-stats/i;
 const NON_IMAGE_URL = /youtube\.com|youtu\.be|vimeo\.com|twitch\.tv|\.(mp4|webm|mov|avi|zip|exe|dll|asi)(\?|$)/i;
-export function readmeImage(md, repo, branch = 'main') {
+export function readmeImage(md, repo, branch = 'main', rawBase = null) {
   if (typeof md !== 'string' || !md) return null;
   const clean = md.replace(/<!--[\s\S]*?-->/g, '').replace(/```[\s\S]*?```/g, '');
   const urls = [];
@@ -76,7 +76,7 @@ export function readmeImage(md, repo, branch = 'main') {
     if (/\.svg(\?|$)/i.test(u) && !/banner|preview|screen/i.test(u)) continue;
     if (!/^https?:\/\//i.test(u)) {
       const rel = u.replace(/^\.?\//, '');
-      u = `https://raw.githubusercontent.com/${repo}/${encodeURIComponent(branch)}/${rel}`;
+      u = rawBase ? `${rawBase}/${rel}` : `https://raw.githubusercontent.com/${repo}/${encodeURIComponent(branch)}/${rel}`;
     } else if (/^https?:\/\/github\.com\/[^/]+\/[^/]+\/blob\//i.test(u)) {
       u = u.replace(/^https?:\/\/github\.com\//i, 'https://raw.githubusercontent.com/').replace('/blob/', '/');
     }
@@ -112,6 +112,44 @@ async function repoInfo(repo) {
   };
 }
 
+// Mods on a Forgejo host (Codeberg, Codefloe) are read through its own API, in the same shape as repoInfo (2026-12-10:
+// they were looked up on GitHub, came back 404 and were hidden as gone). Other hosts keep their last details.
+const FORGEJO_BASE = { codeberg: 'https://codeberg.org', codefloe: 'https://codefloe.com' };
+async function forgejoInfo(base, repo) {
+  const get = async (path, raw) => {
+    const res = await fetch(`${base}${path}`, { headers: { 'User-Agent': 'PortWatchMods' }, signal: AbortSignal.timeout(15000) });
+    if (res.status === 404) return { gone: true };
+    if (!res.ok) throw new Error(`${base} ${res.status} on ${path}`);
+    return raw ? res.text() : res.json();
+  };
+  const r = await get(`/api/v1/repos/${repo}`);
+  if (r.gone) return { gone: true };
+  const full = r.full_name || repo;
+  const branch = r.default_branch || 'main';
+  const rawBase = `${base}/${full}/raw/branch/${encodeURIComponent(branch)}`;
+  const [readme, release] = await Promise.all([
+    get(`/${full}/raw/branch/${encodeURIComponent(branch)}/README.md`, true).catch(() => ''),
+    get(`/api/v1/repos/${full}/releases/latest`).catch(() => null),
+  ]);
+  return {
+    fullName: full,
+    description: String(r.description || '').slice(0, 300),
+    lead: typeof readme === 'string' ? readmeLead(readme) : '',
+    image: typeof readme === 'string' ? readmeImage(readme, full, branch, rawBase) : null,
+    avatar: /^https:\/\//.test(r.owner?.avatar_url || '') ? r.owner.avatar_url : null,
+    stars: r.stars_count || 0,
+    forks: r.forks_count || 0,
+    pushedAt: r.updated_at || null,
+    createdAt: r.created_at || null,
+    licence: r.licenses?.[0] || null,
+    language: r.language || null,
+    topics: (r.topics || []).slice(0, 6),
+    homepage: /^https:\/\//.test(r.website || '') ? r.website : null,
+    archived: Boolean(r.archived),
+    release: release && !release.gone && release.tag_name ? { tag: String(release.tag_name).slice(0, 40), at: release.published_at } : null,
+  };
+}
+
 const old = await readFile(OUT, 'utf8').then(JSON.parse).catch(() => ({ mods: [], waiting: [], history: {} }));
 let api;
 try {
@@ -130,7 +168,11 @@ const waiting = [];
 let failures = 0;
 for (const m of api.mods || []) {
   let info;
-  try { info = await repoInfo(m.repo); } catch (err) {
+  try {
+    if (!m.forge || m.forge === 'github') info = await repoInfo(m.repo);
+    else if (FORGEJO_BASE[m.forge]) info = await forgejoInfo(FORGEJO_BASE[m.forge], m.repo);
+    else throw new Error(`no reader for ${m.forge}`);
+  } catch (err) {
     failures += 1;
     console.log(`${m.repo}: ${err.message}; keeping the last details.`);
     info = oldById[m.id]?.gh || null;
@@ -139,6 +181,7 @@ for (const m of api.mods || []) {
   }
   const entry = {
     id: m.id, name: m.name, repo: info?.fullName || m.repo, category: m.category, also: m.also || [],
+    ...(m.forge && m.forge !== 'github' ? { forge: m.forge, repoUrl: m.repoUrl } : {}),
     listedAt: m.listedAt ? new Date(m.listedAt).toISOString() : null, createdAt: new Date(m.createdAt).toISOString(),
     likes: m.likes, works: m.works, endorsePoints: m.endorsePoints, gh: info && !info.gone ? info : null,
   };

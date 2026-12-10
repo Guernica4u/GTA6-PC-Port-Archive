@@ -16,7 +16,7 @@
 // The AI's spend is counted per UTC day; at AUTOMOD_DAILY_USD (default $2) it stops until midnight UTC, and the hard
 // rules and spam checks keep working. Without ANTHROPIC_API_KEY the AI layer is off.
 //
-// Settings: ANTHROPIC_API_KEY, AUTOMOD_DAILY_USD, AUTOMOD_MODEL (prices below are Haiku 5.5's), LAB_RULES_CHANNEL
+// Settings: ANTHROPIC_API_KEY, AUTOMOD_AI (on = start with the AI on; otherwise it starts paused), AUTOMOD_DAILY_USD, AUTOMOD_MODEL (prices below are Haiku 5.5's), LAB_RULES_CHANNEL
 // (default: the channel named "rules"), LAB_AUTOMOD_NOTES_CHANNEL (default: the channel named "automod-notes").
 
 import Anthropic from '@anthropic-ai/sdk';
@@ -228,7 +228,9 @@ export function createAutomod(d) {
   const removed = new Set(); // message ids already removed, so an edit or a second check can't punish twice
   const verdicts = new Map(); // folded text → { flag, at }: copies of one message cost one AI read
   const supported = new Map(); // user id → when they were last sent the support message
-  let paused = false;
+  // The AI starts paused (owner, 2026-12-10: too strict, leave it off). !automod resume turns it on until the next
+  // restart; AUTOMOD_AI=on starts it on. Hard rules and spam checks run either way.
+  let paused = env.AUTOMOD_AI !== 'on';
   let stats = fresh();
   function fresh() { return { day: new Date().toISOString().slice(0, 10), calls: 0, read: 0, flagged: 0, removed: 0, warned: 0, timeouts: 0, spam: 0, appeals: 0, overturned: 0, undone: 0, errors: 0, refusals: 0, cost: 0, tin: 0, tout: 0, tread: 0, twrite: 0, capped: false }; }
   const today = () => { if (stats.day !== new Date().toISOString().slice(0, 10)) stats = fresh(); return stats; };

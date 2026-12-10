@@ -19,7 +19,7 @@ const REPO_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const HOST_REPO_RE = /^[a-z0-9-]+(?:\.[a-z0-9-]+)+\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/i;
 const repoHost = (repo) => (HOST_REPO_RE.test(repo || '') ? repo.split('/')[0].toLowerCase() : 'github.com');
 // "codefloe.com" → "Codefloe", for the card's link button.
-const hostName = (host) => (host === 'github.com' ? 'GitHub' : host.replace(/\.[^.]+$/, '').replace(/^./, (c) => c.toUpperCase()));
+const hostName = (host) => (host === 'github.com' ? 'GitHub' : host.replace(/^git\./, '').replace(/\.[^.]+$/, '').replace(/^./, (c) => c.toUpperCase()));
 const owner = (repo) => (HOST_REPO_RE.test(repo || '') ? repo.split('/')[1] : (repo || '').split('/')[0]);
 // Forgejo and Gitea hosts (Codefloe, Codeberg) also serve a user's avatar at /<owner>.png.
 const avatar = (repo) => (REPO_RE.test(repo || '') ? `https://github.com/${encodeURIComponent(owner(repo))}.png?size=88`

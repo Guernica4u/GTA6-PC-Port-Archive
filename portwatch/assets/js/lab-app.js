@@ -17,7 +17,7 @@ const svg = (d, cls = '') => `<svg class="ic${cls ? ` ${cls}` : ''}" viewBox="0 
 const repoLink = (repo) => {
   const other = /^[a-z0-9-]+(?:\.[a-z0-9-]+)+\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/i.test(repo);
   const host = other ? repo.split('/')[0].toLowerCase() : 'github.com';
-  const name = other ? host.replace(/\.[^.]+$/, '').replace(/^./, (c) => c.toUpperCase()) : 'GitHub';
+  const name = other ? host.replace(/^git\./, '').replace(/\.[^.]+$/, '').replace(/^./, (c) => c.toUpperCase()) : 'GitHub';
   return { url: `https://${other ? repo : `github.com/${repo}`}`, label: other ? repo : `github.com/${repo}`, name, icon: other ? ICON.code : ICON.gh };
 };
 const ICON = {

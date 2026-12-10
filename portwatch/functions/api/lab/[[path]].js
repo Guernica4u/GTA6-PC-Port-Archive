@@ -775,12 +775,17 @@ function ensureMods(env) {
 const FORGE_HOSTS = [
   ['github', /^https?:\/\/(?:www\.)?github\.com\/([A-Za-z0-9_.-]{1,39}\/[A-Za-z0-9_.-]{1,100})(?:\/.*)?$/i],
   ['codeberg', /^https?:\/\/(?:www\.)?codeberg\.org\/([A-Za-z0-9_.-]{1,39}\/[A-Za-z0-9_.-]{1,100})(?:\/.*)?$/i],
+  // Codefloe is a Forgejo host like Codeberg (2026-12-10: DriveLab lives there).
+  ['codefloe', /^https?:\/\/(?:www\.)?codefloe\.com\/([A-Za-z0-9_.-]{1,39}\/[A-Za-z0-9_.-]{1,100})(?:\/.*)?$/i],
   ['gitlab', /^https?:\/\/(?:www\.)?gitlab\.com\/([A-Za-z0-9_.-]{1,39}\/[A-Za-z0-9_.-]{1,100})(?:\/.*)?$/i],
 ];
+const FORGE_BASE = { github: 'https://github.com', codeberg: 'https://codeberg.org', codefloe: 'https://codefloe.com', gitlab: 'https://gitlab.com' };
+// Forgejo hosts answer Gitea's API at /api/v1.
+const FORGEJO = new Set(['codeberg', 'codefloe']);
 // Strict allowlist for offsite images: stops IP-loggers & attacker-controlled tracking servers.
 const ALLOWED_IMAGE_HOSTS = new Set([
   'raw.githubusercontent.com', 'user-images.githubusercontent.com', 'avatars.githubusercontent.com',
-  'codeberg.org', 'gitlab.com', 'i.imgur.com',
+  'codeberg.org', 'codefloe.com', 'gitlab.com', 'i.imgur.com',
 ]);
 function parseForgeRepo(raw) {
   const s = String(raw || '').trim().replace(/\.git$|\/+$/g, '');
@@ -792,12 +797,42 @@ function parseForgeRepo(raw) {
     const m = s.match(re);
     if (m) {
       const clean = m[1].replace(/\.git$/, '');
-      const base = forge === 'github' ? 'https://github.com' : forge === 'codeberg' ? 'https://codeberg.org' : 'https://gitlab.com';
+      const base = FORGE_BASE[forge];
       return { forge, repo: clean, repoUrl: `${base}/${clean}` };
     }
   }
   return null;
 }
+// Staff's mod-add for a repository that isn't on GitHub (2026-12-10, DriveLab on Codefloe). Listed at once, like a
+// GitHub mod-add; the repo is checked through the Forgejo API where the host has one.
+async function modAddForge(env, b, parsed, now) {
+  const category = String(b.category || '');
+  if (!MOD_CATEGORY_KEYS.includes(category)) return fail(400, `category must be one of ${MOD_CATEGORY_KEYS.join(', ')}`);
+  const dupe = await env.LAB_DB.prepare('SELECT id, status FROM mods WHERE lower(repo) = lower(?)').bind(parsed.repo).first();
+  if (dupe) return fail(400, `Already there as "${dupe.id}" (${dupe.status}): use the mod action.`);
+  let info = null;
+  if (FORGEJO.has(parsed.forge)) {
+    const res = await fetch(`${FORGE_BASE[parsed.forge]}/api/v1/repos/${parsed.repo}`, { headers: { 'User-Agent': 'PortWatchLab' }, signal: AbortSignal.timeout(8000) }).catch(() => null);
+    if (!res) return fail(503, `${parsed.forge} isn't answering right now.`);
+    if (res.status === 404) return fail(400, 'There\'s no public repository at that address.');
+    info = res.ok ? await res.json().catch(() => null) : null;
+    if (info?.private) return fail(400, 'That repository is private.');
+  }
+  const name = String(b.name || info?.name || parsed.repo.split('/')[1]).trim().slice(0, 40);
+  const summary = String(b.summary || info?.description || 'Added by staff.').trim().slice(0, 220);
+  const licence = String(b.licence || info?.licenses?.[0] || '').trim().slice(0, 40) || null;
+  const repo = info?.full_name || parsed.repo;
+  let id = slug(name) || slug(repo);
+  if (await env.LAB_DB.prepare('SELECT 1 FROM mods WHERE id = ?').bind(id).first()) id = slug(repo.replace('/', '-'));
+  await env.LAB_DB.batch([
+    env.LAB_DB.prepare('INSERT INTO mods (id, name, repo, category, licence, status, nominated_by, reason, created_at, listed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+      .bind(id, name, repo, category, licence, 'listed', null, 'Added by staff.', now, now),
+    env.LAB_DB.prepare('INSERT INTO mod_meta (mod_id, summary, body, repo_url, forge, icon_url, banner_url, gallery_json, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
+      .bind(id, summary, String(b.body || summary).slice(0, 8000), `${FORGE_BASE[parsed.forge]}/${repo}`, parsed.forge, null, null, '[]', now),
+  ]);
+  return json({ ok: true, id, status: 'listed', category, forge: parsed.forge });
+}
+
 function safeImageUrl(raw) {
   const s = String(raw || '').trim();
   if (!s) return null;
@@ -812,9 +847,9 @@ function safeImageUrl(raw) {
       if (m) return `https://raw.githubusercontent.com/${m[1]}/${m[2]}`.slice(0, 500);
       return null;
     }
-    if (host === 'codeberg.org' || host === 'www.codeberg.org') {
+    if (/^(?:www\.)?(?:codeberg\.org|codefloe\.com)$/.test(host)) {
       const p = u.pathname.replace(/^(\/[^/]+\/[^/]+)\/src\//, '$1/raw/');
-      return `https://codeberg.org${p}`.slice(0, 500);
+      return `https://${host.replace(/^www\./, '')}${p}`.slice(0, 500);
     }
     if (host === 'gitlab.com' || host === 'www.gitlab.com') {
       const p = u.pathname.replace('/-/blob/', '/-/raw/');
@@ -1789,6 +1824,9 @@ async function adminAction(req, env) {
   // Still public GitHub repositories with an open-source licence only.
   if (b.action === 'mod-add') {
     await ensureMods(env);
+    // A full link to Codeberg, Codefloe or GitLab: { repo: "https://codefloe.com/owner/name", category, name?, summary?, licence? }.
+    const forged = /^https?:\/\//i.test(String(b.repo || '').trim()) ? parseForgeRepo(b.repo) : null;
+    if (forged && forged.forge !== 'github') return modAddForge(env, b, forged, now);
     const repo = String(b.repo || '').trim().replace(/^https?:\/\/github\.com\//i, '').replace(/\.git$|\/$/g, '');
     if (!/^[A-Za-z0-9_.-]{1,39}\/[A-Za-z0-9_.-]{1,100}$/.test(repo)) return fail(400, 'repo must be owner/name');
     const category = String(b.category || '');
