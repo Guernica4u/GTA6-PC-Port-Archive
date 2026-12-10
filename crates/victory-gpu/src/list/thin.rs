@@ -32,6 +32,18 @@
 //! has (`std::thread::available_parallelism`) less the two left to the title
 //! and to the thread that submits lists, and never fewer than one or more
 //! than 32. A switch value overrides that exactly, as before.
+//!
+//! A direct list that holds work of ours with effects outside it (`EXTERNAL`,
+//! e.g. a hardware ray-tracing structure build) used not to be split at all:
+//! such work changes state of ours in recording order, and a second thread
+//! taking the pieces on the far side of it would translate them beside it,
+//! before it has been translated. `VICTORY_SPLIT_EXTERNAL=0` keeps that
+//! refusal. By default such a list is split at an ordered boundary: a later
+//! part may have the work, and what follows it, but begins only after the part
+//! before it translated the last `EXTERNAL` op before where it begins
+//! ([`Recording::split_wait`]). The parts' host lists still run in recording
+//! order ([`super::join_split`]). (`VICTORY_THIN_SPLIT=1` still turns splitting
+//! on; this only decides whether lists with `EXTERNAL` ops take part.)
 
 use super::*;
 use std::collections::VecDeque;
@@ -45,6 +57,80 @@ use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
 
 /// Words after which a stream is handed to the translating threads.
 const CHUNK: usize = 384;
+
+/// Whether a long direct list is split across translating threads
+/// (`crate::live::THIN_SPLIT`, `VICTORY_THIN_SPLIT=1`; off unless so).
+fn split_enabled() -> bool {
+    match test_switch(SWITCH_SPLIT) {
+        Some(on) => on,
+        None => crate::live::THIN_SPLIT.get(),
+    }
+}
+
+/// Whether what the title set is followed ahead and compared with the
+/// translating threads' state ([`crate::live::THIN_SPLIT_CHECK`]).
+fn split_check() -> bool {
+    match test_switch(SWITCH_SPLIT_CHECK) {
+        Some(on) => on,
+        None => crate::live::THIN_SPLIT_CHECK.get(),
+    }
+}
+
+/// Whether a list with `EXTERNAL` ops is split at ordered boundaries instead of
+/// refused whole (`VICTORY_SPLIT_EXTERNAL`, on unless `0`; T3): a later part
+/// begins only after the part before it translated the last `EXTERNAL` op
+/// before where it begins ([`Recording::split_wait`]). `0`: such a list is not
+/// split at all, as before.
+fn split_external() -> bool {
+    match test_switch(SWITCH_SPLIT_EXTERNAL) {
+        Some(on) => on,
+        None => crate::toggled!("VICTORY_SPLIT_EXTERNAL"),
+    }
+}
+
+/// Which switch [`test_switch`] asks about.
+const SWITCH_SPLIT: usize = 0;
+const SWITCH_SPLIT_CHECK: usize = 1;
+const SWITCH_SPLIT_EXTERNAL: usize = 2;
+/// The switches [`test_switch`] knows.
+#[cfg(test)]
+const SWITCHES: usize = 3;
+
+/// A switch as a test set it on this thread (`None`: the environment decides
+/// it). Tests run in parallel, so they never write the environment.
+fn test_switch(index: usize) -> Option<bool> {
+    let _ = index;
+    #[cfg(test)]
+    {
+        TEST_SWITCHES.with(|c| c.get()[index])
+    }
+    #[cfg(not(test))]
+    {
+        None
+    }
+}
+
+#[cfg(test)]
+std::thread_local! {
+    /// [`test_switch`]'s values for this thread.
+    static TEST_SWITCHES: std::cell::Cell<[Option<bool>; SWITCHES]> = const { std::cell::Cell::new([None; SWITCHES]) };
+}
+
+/// Tests: runs `f` with the three split switches set this way (this thread
+/// only; the environment is never written).
+#[cfg(test)]
+fn with_switches<R>(split: bool, check: bool, external: bool, f: impl FnOnce() -> R) -> R {
+    struct Restore([Option<bool>; SWITCHES]);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TEST_SWITCHES.with(|c| c.set(self.0));
+        }
+    }
+    let before = TEST_SWITCHES.with(|c| c.get());
+    TEST_SWITCHES.with(|c| c.set([Some(split), Some(check), Some(external)]));
+    let _restore = Restore(before);
+    f()
+}
 
 /// Whether list calls are only written down (`VICTORY_THIN=1`; needs the line
 /// of submissions, which it turns on).
@@ -70,6 +156,9 @@ pub(crate) fn wanted() -> bool {
 pub(super) struct Front {
     recording: Option<Arc<Recording>>,
     words: Vec<u64>,
+    /// The words hold an `EXTERNAL` op, handed over with them
+    /// (`VICTORY_SPLIT_EXTERNAL`: where a later part may begin).
+    external: bool,
     closed: bool,
     submitted: bool,
 }
@@ -93,12 +182,14 @@ impl Front {
             }
         }
         self.words.clear();
+        self.external = false;
     }
 
     /// Begins a recording, with `pipeline` bound.
     pub(super) fn begin(&mut self, kind: u32, pipeline: This) {
         self.leave();
         self.recording = Some(Arc::new(Recording::new(kind)));
+        self.external = false;
         self.closed = false;
         self.submitted = false;
         self.put(RESET, &[pipeline as u64]);
@@ -111,6 +202,9 @@ impl Front {
         }
         self.words.push(op | (args.len() as u64) << 16);
         self.words.extend_from_slice(args);
+        if op == EXTERNAL {
+            self.external = true;
+        }
         if self.words.len() >= CHUNK {
             self.hand_over();
         }
@@ -146,10 +240,11 @@ impl Front {
         }
         let fresh = held(&WORDS).pop().unwrap_or_else(|| Vec::with_capacity(CHUNK + 256));
         let words = std::mem::replace(&mut self.words, fresh);
+        let external = std::mem::replace(&mut self.external, false);
         CHUNKS.fetch_add(1, Relaxed);
         let seq = recording.handed.fetch_add(1, Relaxed);
-        if crate::live::THIN_SPLIT_CHECK.get() || crate::live::THIN_SPLIT.get() {
-            ahead_hand(recording, seq, words.clone());
+        if split_check() || split_enabled() {
+            ahead_hand(recording, seq, words.clone(), external);
         }
         // (Once the recording is split, what follows goes to the second
         // thread's part: `Recording::split`.)
@@ -202,10 +297,11 @@ static WORDS: Mutex<Vec<Vec<u64>>> = Mutex::new(Vec::new());
 
 /// A recording's words followed ahead of its translation
 /// (`VICTORY_THIN_SPLIT`, `VICTORY_THIN_SPLIT_CHECK`): copies of its pieces
-/// not read yet (by number), whether one of [`AHEAD`]'s threads has it.
+/// not read yet (by number, and whether the piece holds an `EXTERNAL` op),
+/// whether one of [`AHEAD`]'s threads has it.
 #[derive(Default)]
 struct Ahead {
-    pieces: VecDeque<(u64, Vec<u64>)>,
+    pieces: VecDeque<(u64, bool, Vec<u64>)>,
     scheduled: bool,
     /// What the title set, followed from piece 0 on (`VICTORY_THIN_SPLIT_CHECK`;
     /// `shadow_from_start`: piece 0 was read), and as it stood where each
@@ -216,14 +312,33 @@ struct Ahead {
     /// The same, whole, where pieces not taken yet begin (`VICTORY_THIN_SPLIT`):
     /// where a second thread can begin.
     snaps: VecDeque<(u64, crate::draw::checkpoint::TitleShadow)>,
+    /// The pieces whose words hold an `EXTERNAL` op, in order, not passed by
+    /// the translation yet (piece numbers): where a later part begins only
+    /// after the part before it translated through them
+    /// (`VICTORY_SPLIT_EXTERNAL`). Followed whether or not that switch is on
+    /// yet: one turned on later must not split blind.
+    externals: VecDeque<u64>,
+}
+
+impl Ahead {
+    /// The ordered boundary a later part that begins at piece `at` waits for:
+    /// the last piece before `at` whose words hold an `EXTERNAL` op, as the
+    /// count of pieces there are up to and including it (`at` or below; 0:
+    /// none, begin at once). `VICTORY_SPLIT_EXTERNAL`: a part that begins here
+    /// may hold the work and what follows it, but the work before it is
+    /// translated first, in recording order.
+    fn ordered_gate(&self, at: u64) -> u64 {
+        self.externals.iter().rev().find(|&&piece| piece < at).map_or(0, |&piece| piece + 1)
+    }
 }
 
 /// Recordings with words to read ahead, and their threads' wake-up.
 static AHEAD: Mutex<VecDeque<Arc<Recording>>> = Mutex::new(VecDeque::new());
 static AHEAD_WORK: Condvar = Condvar::new();
 
-/// A copy of piece `seq` of `recording` for [`AHEAD`]'s threads.
-fn ahead_hand(recording: &Arc<Recording>, seq: u64, words: Vec<u64>) {
+/// A copy of piece `seq` of `recording` for [`AHEAD`]'s threads, and whether
+/// the piece holds an `EXTERNAL` op.
+fn ahead_hand(recording: &Arc<Recording>, seq: u64, words: Vec<u64>, external: bool) {
     static STARTED: OnceLock<()> = OnceLock::new();
     STARTED.get_or_init(|| {
         let default = if std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get) >= 16 {
@@ -236,16 +351,20 @@ fn ahead_hand(recording: &Arc<Recording>, seq: u64, words: Vec<u64>) {
             .and_then(|v| v.parse().ok())
             .unwrap_or(default)
             .clamp(1, 32);
+        // (Tests read the words ahead themselves: no threads of their own.)
+        #[cfg(not(test))]
         for i in 0..threads {
             if let Err(e) = std::thread::Builder::new().name(format!("victory-ahead-{i}")).spawn(ahead_worker) {
                 tracing::warn!(%e, "a thread reading lists ahead was not made");
             }
         }
+        #[cfg(test)]
+        let _ = threads;
         tracing::info!(threads, "list words followed ahead by threads of ours, for where a list can be split (VICTORY_THIN_SPLIT)");
     });
     let schedule = {
         let mut ahead = held(&recording.ahead);
-        ahead.pieces.push_back((seq, words));
+        ahead.pieces.push_back((seq, external, words));
         !std::mem::replace(&mut ahead.scheduled, true)
     };
     if schedule {
@@ -254,6 +373,8 @@ fn ahead_hand(recording: &Arc<Recording>, seq: u64, words: Vec<u64>) {
     }
 }
 
+// (Tests read the words ahead themselves: no thread of theirs is started.)
+#[cfg_attr(test, allow(dead_code))]
 fn ahead_worker() {
     loop {
         let recording = {
@@ -273,18 +394,19 @@ fn ahead_worker() {
 
 impl Recording {
     /// Follows its pieces handed to [`AHEAD`], in order: what the title
-    /// set where each begins ([`Ahead::marks`], [`Ahead::snaps`]).
+    /// set where each begins ([`Ahead::marks`], [`Ahead::snaps`]), and where
+    /// the `EXTERNAL` ops are ([`Ahead::externals`], `VICTORY_SPLIT_EXTERNAL`).
     fn read_ahead(&self) {
         loop {
-            let (seq, words) = {
+            let (seq, external, words) = {
                 let mut ahead = held(&self.ahead);
-                let Some((seq, words)) = ahead.pieces.pop_front() else {
+                let Some((seq, external, words)) = ahead.pieces.pop_front() else {
                     ahead.scheduled = false;
                     return;
                 };
-                (seq, words)
+                (seq, external, words)
             };
-            let (check, split) = (crate::live::THIN_SPLIT_CHECK.get(), crate::live::THIN_SPLIT.get());
+            let (check, split) = (split_check(), split_enabled());
             if check || split {
                 let mut ahead = held(&self.ahead);
                 let ahead = &mut *ahead;
@@ -292,11 +414,26 @@ impl Recording {
                     ahead.shadow = Default::default();
                     ahead.shadow_from_start = true;
                 }
+                // Where the work of ours that halves the list is, whether or
+                // not `VICTORY_SPLIT_EXTERNAL` is on yet: a later part that
+                // begins after it waits for the part before it
+                // (`VICTORY_SPLIT_EXTERNAL`).
+                if external {
+                    let taken = self.taken.load(Relaxed);
+                    while ahead.externals.front().is_some_and(|&piece| piece < taken) {
+                        ahead.externals.pop_front();
+                    }
+                    ahead.externals.push_back(seq);
+                }
                 if ahead.shadow_from_start {
                     if check && seq > 0 && ahead.marks.len() < 4096 {
                         ahead.marks.push_back((seq, ahead.shadow.digest()));
                     }
-                    if split && seq > self.taken.load(Relaxed) && self.kind == 0 && !self.has_external.load(Acquire) {
+                    if split
+                        && seq > self.taken.load(Relaxed)
+                        && self.kind == 0
+                        && (split_external() || !self.has_external.load(Acquire))
+                    {
                         let taken = self.taken.load(Relaxed);
                         while ahead.snaps.front().is_some_and(|s| s.0 < taken) || ahead.snaps.len() >= 256 {
                             ahead.snaps.pop_front();
@@ -409,15 +546,23 @@ fn urgent_on() -> bool {
 
 /// Pops one recording from [`URGENT`] if any is waiting (non-blocking helper
 /// used by workers and by [`Recording::wait`] so `victory-submit` helps
-/// translate blocking urgent lists instead of sleeping idle).
+/// translate blocking urgent lists instead of sleeping idle). A later part
+/// that waits for an ordered boundary (`VICTORY_SPLIT_EXTERNAL`) is left to a
+/// translating thread: helping with it would hold the submitting thread until
+/// the part before it is through.
 fn try_pop_urgent() -> Option<Arc<Recording>> {
     if URGENT_LEN.load(Relaxed) == 0 {
         return None;
     }
-    let _ready = held(&READY);
-    let r = held(&URGENT).pop_front()?;
-    URGENT_LEN.fetch_sub(1, Relaxed);
-    Some(r)
+    let mut ready = held(&READY);
+    loop {
+        let r = held(&URGENT).pop_front()?;
+        URGENT_LEN.fetch_sub(1, Relaxed);
+        if r.split_ready.load(Acquire) {
+            return Some(r);
+        }
+        ready.push_back(r);
+    }
 }
 
 /// The title submitted `recording`: if it waits among [`READY`], it is
@@ -682,9 +827,10 @@ pub(crate) fn peek() -> Option<([u64; 4], [u64; 3])> {
     (wanted() && on()).then(|| (STATS.each_ref().map(|s| s.load(Relaxed)), LATE.each_ref().map(|s| s.load(Relaxed))))
 }
 
-/// Resets the per-second [`STATS`] and [`LATE`] counters when the verbose
-/// stats log line is skipped (release builds) so the overlay shows the last
-/// second rather than a cumulative lifetime total and frozen startup spike.
+/// Resets the per-second [`STATS`], [`LATE`] and split classification counters
+/// when the verbose stats log line is skipped (release builds) so the overlay
+/// shows the last second rather than a cumulative lifetime total and frozen
+/// startup spike.
 pub(crate) fn reset_line() {
     if !wanted() || !on() {
         return;
@@ -694,6 +840,14 @@ pub(crate) fn reset_line() {
     }
     for l in &LATE {
         l.swap(0, Relaxed);
+    }
+    for c in &CLASS {
+        for n in c {
+            n.swap(0, Relaxed);
+        }
+    }
+    for o in &ORDERED {
+        o.swap(0, Relaxed);
     }
 }
 /// The clock of [`Recording::submitted_at`].
@@ -758,11 +912,28 @@ pub(crate) struct Recording {
     prep_claimed: AtomicBool,
     /// Set if any `EXTERNAL` op (such as DXR BLAS/TLAS builds or copies) was
     /// recorded on this list; such lists mutate global manager/heap state in
-    /// strict recording order and must never be split across threads.
+    /// strict recording order, so they are split only at ordered boundaries
+    /// (`VICTORY_SPLIT_EXTERNAL`, on by default).
     has_external: AtomicBool,
     /// Set once `Front::close` has appended `CLOSE` and no further ops (in
     /// particular `EXTERNAL` ops) can arrive on this recording.
     front_closed: AtomicBool,
+    /// Of a later part (`VICTORY_SPLIT_EXTERNAL`): the piece number the part
+    /// before this one translates through before this one begins (0: nothing),
+    /// and whether it has (`split_ready`).
+    split_wait: AtomicU64,
+    split_ready: AtomicBool,
+    /// Of a direct list the title submitted: whether it was split, and what
+    /// the last split attempt became of it ([`why`], T3).
+    split_done: AtomicBool,
+    split_why: AtomicU64,
+    /// Of it: the most pieces queued behind its thread when a split was
+    /// considered, and whether a checkpoint was then there.
+    split_backlog: AtomicU64,
+    split_checkpoint: AtomicBool,
+    /// It has a later part (unset for every recording not split: the hot path
+    /// then need not look under [`Inner`]'s lock to release one).
+    later: AtomicBool,
 }
 
 /// Since the last line, of the recordings translated to their end: the one
@@ -803,6 +974,112 @@ const SPLIT_MIN: u64 = 4;
 /// second parts begun with a state not the title's, splits not made for
 /// want of where to begin.
 static SPLITS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+/// What became of a split of a direct list the title submitted, for the
+/// classification line (`VICTORY_THIN_SPLIT`; T3): the reasons a split is
+/// refused, that it was made, and that there was nothing to refuse it for.
+mod why {
+    /// No split was considered: never [`SPLIT_MIN`] pieces queued behind its
+    /// thread.
+    pub const NONE: u64 = 0;
+    /// Split.
+    pub const SPLIT: u64 = 1;
+    /// The title still recorded into the list.
+    pub const FRONT_OPEN: u64 = 2;
+    /// It holds `EXTERNAL` ops (and `VICTORY_SPLIT_EXTERNAL=0`).
+    pub const EXTERNAL: u64 = 3;
+    /// No checkpoint (snapshot) was read ahead for where a later part could
+    /// begin.
+    pub const NO_CHECKPOINT: u64 = 4;
+    /// Its thread has the back list out for the title, or it already has a
+    /// later part.
+    pub const BUSY: u64 = 5;
+    /// It is cut into as many parts as allowed.
+    pub const PARTS: u64 = 6;
+    /// A later part began with a state other than the title's
+    /// (`VICTORY_THIN_SPLIT_CHECK`); the split was abandoned.
+    pub const STATE: u64 = 7;
+
+    pub const COUNT: usize = 8;
+    pub const NAMES: [&str; COUNT] = [
+        "no backlog to split",
+        "split",
+        "title still recording",
+        "external op refused (VICTORY_SPLIT_EXTERNAL=0)",
+        "no checkpoint",
+        "busy (back list out, or already split)",
+        "part limit",
+        "state other than the title's",
+    ];
+}
+
+/// Why a closed direct list is not split, before a checkpoint is looked for
+/// ([`Recording::split`]; T3 classification).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Refusal {
+    Busy,
+    Parts,
+    FrontOpen,
+    External,
+}
+
+impl Refusal {
+    /// The [`why`] it is counted as.
+    fn why(self) -> u64 {
+        match self {
+            Refusal::Busy => why::BUSY,
+            Refusal::Parts => why::PARTS,
+            Refusal::FrontOpen => why::FRONT_OPEN,
+            Refusal::External => why::EXTERNAL,
+        }
+    }
+}
+
+/// Whether a later part that waits for the ordered boundary `gate` (the last
+/// piece before where it begins that holds an `EXTERNAL` op, counted up to and
+/// including it) may begin: `translated` pieces of the recording are translated
+/// (`VICTORY_SPLIT_EXTERNAL`).
+fn gate_reached(gate: u64, translated: u64) -> bool {
+    gate == 0 || translated >= gate
+}
+
+/// [`Refusal`] for a list in this state: with `has_external`, the whole list
+/// is refused unless `split_external` (T3).
+fn refusal(
+    has_child: bool,
+    waiting_for_back: bool,
+    part: u32,
+    parts: u32,
+    front_closed: bool,
+    has_external: bool,
+    split_external: bool,
+) -> Option<Refusal> {
+    if has_child || waiting_for_back {
+        return Some(Refusal::Busy);
+    }
+    if part + 1 >= parts {
+        return Some(Refusal::Parts);
+    }
+    if !front_closed {
+        return Some(Refusal::FrontOpen);
+    }
+    if has_external && !split_external {
+        return Some(Refusal::External);
+    }
+    None
+}
+
+/// Since the last line: the direct lists the title submitted, translated to
+/// their end, classified by what became of a split ([`why`], T3): lists,
+/// microseconds translating (all parts), calls translated, the most pieces one
+/// had queued behind its thread, and lists a checkpoint was there for.
+static CLASS: [[AtomicU64; 5]; why::COUNT] = [const { [const { AtomicU64::new(0) }; 5] }; why::COUNT];
+
+/// Since the last line: splits whose later part began after an ordered
+/// boundary (`VICTORY_SPLIT_EXTERNAL`), and what those later parts waited for
+/// the part before them to translate through it (microseconds in all, the
+/// longest).
+static ORDERED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 /// How many queued pieces past the current one a recording keeps before
 /// splitting the remainder onto a child recording. Divides evenly across
@@ -856,8 +1133,7 @@ struct Inner {
     /// The part of it a second thread translates, once split
     /// ([`Recording::split`]), and whether this one's part is translated.
     child: Option<Arc<Recording>>,
-    first_done: bool,
-    /// Callbacks invoked once `closed` becomes true (used by R2 / M4 to detect
+    first_done: bool,    /// Callbacks invoked once `closed` becomes true (used by R2 / M4 to detect
     /// the exact instant all recordings of a submission finish translating).
     on_done: Vec<Box<dyn FnOnce() + Send>>,
 }
@@ -891,6 +1167,15 @@ impl Recording {
             prep_claimed: AtomicBool::new(false),
             has_external: AtomicBool::new(false),
             front_closed: AtomicBool::new(false),
+            split_wait: AtomicU64::new(0),
+            // (Nothing holds this one back unless it is a later part that is
+            // given a `split_wait`.)
+            split_ready: AtomicBool::new(true),
+            split_done: AtomicBool::new(false),
+            split_why: AtomicU64::new(why::NONE),
+            split_backlog: AtomicU64::new(0),
+            split_checkpoint: AtomicBool::new(false),
+            later: AtomicBool::new(false),
         }
     }
 
@@ -984,28 +1269,38 @@ impl Recording {
     /// list of ours of its own begun where they begin (what the title set
     /// there, followed from the words: [`Ahead::snaps`]). Its host lists
     /// run after this one's ([`super::join_split`]). Once per recording.
+    ///
+    /// A list with `EXTERNAL` ops is split only with [`split_external`]: the
+    /// later part begins after this one translated the last `EXTERNAL` op
+    /// before where it begins ([`Recording::split_wait`], [`Ahead::ordered_gate`]).
+    /// Without it the whole list is refused, as before (classification: [`why`]).
     #[cfg(windows)]
     fn split(self: &Arc<Self>, seq: u64, left: u64) {
         if self.abandoned.load(Acquire) {
             return;
         }
-        {
+        let Some(root) = self.root() else { return };
+        root.split_backlog.fetch_max(left, Relaxed);
+        let (has_child, waiting_for_back) = {
             let inner = held(&self.inner);
-            if inner.child.is_some() || inner.waiting_for_back {
-                return;
-            }
-        }
+            (inner.child.is_some(), inner.waiting_for_back)
+        };
         let part = self.part.load(Relaxed);
-        if part + 1 >= split_parts() {
-            return;
-        }
         // (Pieces are numbered in the whole recording, whose first part
         // follows what the title set.) Only split once the title has finished
-        // recording into this list (`front_closed`) and recorded no `EXTERNAL`
-        // (e.g. DXR BLAS/TLAS build/copy) ops, which mutate global state and
-        // TLAS descriptors in strict recording order.
-        let Some(root) = self.root() else { return };
-        if !root.front_closed.load(Acquire) || root.has_external.load(Acquire) {
+        // recording into this list (`front_closed`): after that no `EXTERNAL`
+        // op can arrive, so where they are is known.
+        let refusal = refusal(
+            has_child,
+            waiting_for_back,
+            part,
+            split_parts(),
+            root.front_closed.load(Acquire),
+            root.has_external.load(Acquire),
+            split_external(),
+        );
+        if let Some(refused) = refusal {
+            root.note_why(refused.why());
             return;
         }
         let seq = seq + self.base.load(Relaxed);
@@ -1017,21 +1312,31 @@ impl Recording {
                 .iter()
                 .filter(|(s, _)| *s > seq + 1 && *s <= seq + left)
                 .min_by_key(|(s, _)| s.abs_diff(target))
-                .map(|(s, shadow)| (*s, shadow.clone()))
+                .map(|(s, shadow)| (*s, shadow.clone(), ahead.ordered_gate(*s)))
         };
-        let Some((at, shadow)) = snap else {
+        let Some((at, shadow, gate)) = snap else {
             SPLITS[3].fetch_add(1, Relaxed);
+            root.note_why(why::NO_CHECKPOINT);
             return;
         };
+        root.split_checkpoint.store(true, Relaxed);
         let child = Arc::new(Recording::new(self.kind));
         let _ = child.parent.set(Arc::downgrade(self));
         child.base.store(at, Relaxed);
         child.part.store(part + 1, Relaxed);
+        // (The part before this one translates through the ordered boundary
+        // before this one begins; with no `EXTERNAL` op before where it begins,
+        // it begins at once, as before. `taken` counts the piece being
+        // translated now, which is not translated yet.)
+        child.split_wait.store(gate, Relaxed);
+        let translated = self.base.load(Relaxed).saturating_add(self.taken.load(Relaxed).saturating_sub(1));
+        child.split_ready.store(gate_reached(gate, translated), Release);
         let back = back_list(self.kind);
         held(&child.inner).back = back as usize;
         let mut records = Box::default();
         if !super::begin_split(back, &shadow, &mut records) {
             SPLITS[2].fetch_add(1, Relaxed);
+            root.note_why(why::STATE);
             static SAID: std::sync::Once = std::sync::Once::new();
             SAID.call_once(|| tracing::warn!("a split list's second part began with a state other than the title's; aborting split (VICTORY_THIN_SPLIT)"));
             return;
@@ -1042,13 +1347,12 @@ impl Recording {
         let moved = {
             let mut inner = held(&self.inner);
             let from = (at - seq - 1) as usize;
-            let seq = seq - self.base.load(Relaxed);
-            let _ = seq;
             let mut later = held(&child.inner);
             if inner.waiting_for_back || from >= inner.chunks.len() {
                 drop(later);
                 drop(inner);
                 self.segments_left.store(0, Release);
+                root.note_why(why::BUSY);
                 return;
             }
             later.chunks = inner.chunks.split_off(from);
@@ -1061,9 +1365,15 @@ impl Recording {
         if self.abandoned.load(Acquire) {
             child.abandoned.store(true, Release);
         }
+        self.later.store(true, Release);
         SPLITS[0].fetch_add(1, Relaxed);
         SPLITS[1].fetch_add(moved, Relaxed);
         SPLITS[4].fetch_max(u64::from(part) + 2, Relaxed);
+        if gate != 0 {
+            ORDERED[0].fetch_add(1, Relaxed);
+        }
+        root.split_done.store(true, Relaxed);
+        root.split_why.store(why::SPLIT, Relaxed);
         child.queued_at.store(micros_now(), Relaxed);
         if urgent_on() && child.submitted_at.load(Relaxed) != 0 {
             let _ready = held(&READY);
@@ -1119,9 +1429,70 @@ impl Recording {
         held(&self.inner).back as This
     }
 
+    /// Notes, for the classification line (T3), what the last split attempt of
+    /// this recording became of it ([`why`]; the root's, for the whole list).
+    fn note_why(&self, why: u64) {
+        self.split_why.store(why, Relaxed);
+    }
+
+    /// Waits until the part before this one translated the ordered boundary
+    /// this part begins after ([`Recording::split_wait`],
+    /// `VICTORY_SPLIT_EXTERNAL`). Whether this part may go on translating now;
+    /// `false`: it is back among the recordings waiting for a thread, so the
+    /// one that has the part before it can go on.
+    fn wait_turn(self: &Arc<Self>) -> bool {
+        if self.split_ready.load(Acquire) {
+            return true;
+        }
+        let since = std::time::Instant::now();
+        let waited = {
+            let inner = held(&self.inner);
+            let _turn = self.moved.wait_timeout(inner, IDLE).unwrap_or_else(|e| e.into_inner());
+            since.elapsed().as_micros() as u64
+        };
+        // (The part before this one gone: nothing is translated further, so
+        // there is nothing to wait for.)
+        let ready = self.split_ready.load(Acquire)
+            || self.abandoned.load(Acquire)
+            || self.parent.get().and_then(Weak::upgrade).is_none();
+        if ready {
+            ORDERED[1].fetch_add(waited, Relaxed);
+            ORDERED[2].fetch_max(waited, Relaxed);
+            return true;
+        }
+        held(&READY).push_back(self.clone());
+        WORK.notify_one();
+        false
+    }
+
+    /// Releases the later part this one has (`split_wait`): it begins once this
+    /// part translated through the last `EXTERNAL` op before where it begins,
+    /// in recording order (`VICTORY_SPLIT_EXTERNAL`).
+    fn publish_later(&self) {
+        // (Most recordings are never split: one look, no lock.)
+        if !self.later.load(Relaxed) {
+            return;
+        }
+        let child = held(&self.inner).child.clone();
+        let Some(child) = child else { return };
+        let wait = child.split_wait.load(Acquire);
+        if wait == 0 || child.split_ready.load(Acquire) {
+            return;
+        }
+        if self.base.load(Relaxed) + self.taken.load(Relaxed) >= wait {
+            child.split_ready.store(true, Release);            child.moved.notify_all();
+            // (In case the later part was handed back to the threads and gave
+            // up its place while it waited.)
+            WORK.notify_one();
+        }
+    }
+
     /// Translates what there is. Unsubmitted recordings yield between chunks
     /// when submitted `URGENT` recordings are waiting for a worker.
     fn run(self: &Arc<Self>) {
+        if !self.wait_turn() {
+            return;
+        }
         loop {
             let (chunk, back, seq, left) = {
                 let mut inner = held(&self.inner);
@@ -1150,8 +1521,12 @@ impl Recording {
                         self.moved.notify_all();
                     }
                     // (Split: this part is all there is of it.)
-                    if inner.child.is_some() && !std::mem::replace(&mut inner.first_done, true) {
-                        drop(inner);
+                    let split = inner.child.is_some() && !std::mem::replace(&mut inner.first_done, true);
+                    drop(inner);
+                    // (Whatever this part translates is translated: a later part
+                    // waiting for it may begin.)
+                    self.publish_later();
+                    if split {
                         self.segment_done();
                     }
                     return;
@@ -1162,11 +1537,11 @@ impl Recording {
                 (chunk, inner.back as This, seq, left)
             };
             #[cfg(windows)]
-            if seq > 0 && crate::live::THIN_SPLIT_CHECK.get() && self.parent.get().is_none() {
+            if seq > 0 && split_check() && self.parent.get().is_none() {
                 self.check(seq, back);
             }
             #[cfg(windows)]
-            if left >= SPLIT_MIN && crate::live::THIN_SPLIT.get() && self.kind == 0 {
+            if left >= SPLIT_MIN && split_enabled() && self.kind == 0 {
                 self.split(seq, left);
             }
             let began = std::time::Instant::now();
@@ -1188,8 +1563,12 @@ impl Recording {
             self.calls.fetch_add(calls, Relaxed);
             let mut inner = held(&self.inner);
             inner.kept.push(chunk);
+            drop(inner);
+            // (This piece is translated: if the ordered boundary before a later
+            // part is behind it, that part may begin.)
+            self.publish_later();
             if closed {
-                self.whole(inner);
+                self.whole(held(&self.inner));
             }
         }
     }
@@ -1232,6 +1611,34 @@ impl Recording {
         out
     }
 
+    /// Adds this recording, translated to its end, to the split classification
+    /// line if it is a direct list the title submitted (`VICTORY_THIN_SPLIT`;
+    /// T3): what became of a split, its translation time (all parts), calls,
+    /// the most pieces its parts had queued behind their threads and whether a
+    /// checkpoint was there.
+    fn classify(&self) {
+        if self.kind != 0 || self.submitted_at.load(Relaxed) == 0 {
+            return;
+        }
+        let outcome = if self.split_done.load(Relaxed) { why::SPLIT } else { self.split_why.load(Relaxed) };
+        let mut busy = self.busy.load(Relaxed);
+        let mut calls = self.calls.load(Relaxed);
+        let mut backlog = self.backlog.load(Relaxed);
+        for part in self.later_parts() {
+            busy = busy.saturating_add(part.busy.load(Relaxed));
+            calls = calls.saturating_add(part.calls.load(Relaxed));
+            backlog = backlog.max(part.backlog.load(Relaxed));
+        }
+        let counted = &CLASS[outcome as usize];
+        counted[0].fetch_add(1, Relaxed);
+        counted[1].fetch_add(busy, Relaxed);
+        counted[2].fetch_add(calls, Relaxed);
+        counted[3].fetch_max(backlog, Relaxed);
+        if self.split_checkpoint.load(Relaxed) {
+            counted[4].fetch_add(1, Relaxed);
+        }
+    }
+
     /// Translated to its end (all parts of a split one, joined).
     fn complete(&self, mut inner: std::sync::MutexGuard<'_, Inner>) {
         {
@@ -1247,6 +1654,7 @@ impl Recording {
                 }
                 give_back(kept);
                 STATS[2].fetch_add(1, Relaxed);
+                self.classify();
                 self.finished();
                 let at = self.submitted_at.load(Relaxed);
                 if at != 0 {
@@ -1481,7 +1889,7 @@ pub(crate) fn line(frames: f64) {
         crate::draw::checkpoint::line(frames),
         {
             let v = SPLITS.each_ref().map(|c| c.swap(0, Relaxed));
-            if !crate::live::THIN_SPLIT.get() && v[0] == 0 {
+            if !split_enabled() && v[0] == 0 {
                 String::from("off")
             } else {
                 format!(
@@ -1509,6 +1917,44 @@ pub(crate) fn line(frames: f64) {
         crate::bigalloc::KEPT_COUNTS[2].load(Relaxed),
         crate::bigalloc::KEPT_COUNTS[3].load(Relaxed)
     );
+    // (T3: what the direct lists the title submits run into, so the next
+    // scheduler can be built on what they need, not on guesses.)
+    let classified: u64 = CLASS.iter().map(|c| c[0].load(Relaxed)).sum();
+    let mut detail = String::new();
+    for (name, c) in why::NAMES.iter().zip(&CLASS) {
+        let (lists, busy, calls, backlog, checkpoint) = (
+            c[0].swap(0, Relaxed),
+            c[1].swap(0, Relaxed),
+            c[2].swap(0, Relaxed),
+            c[3].swap(0, Relaxed),
+            c[4].swap(0, Relaxed),
+        );
+        if lists == 0 {
+            continue;
+        }
+        if !detail.is_empty() {
+            detail.push_str("; ");
+        }
+        detail.push_str(&format!(
+            "{name}: {:.2} a frame, {:.1} ms translating in all, {} calls, most {} pieces behind a thread, checkpoint for {}",
+            lists as f64 / frames,
+            busy as f64 / 1000.0 / frames,
+            calls,
+            backlog,
+            checkpoint
+        ));
+    }
+    let ordered = [ORDERED[0].swap(0, Relaxed), ORDERED[1].swap(0, Relaxed), ORDERED[2].swap(0, Relaxed)];
+    if classified > 0 {
+        tracing::info!(
+            "thin list-split classification (T3, VICTORY_THIN_SPLIT): {:.2} direct lists the title submitted, by what became of a split: {}; splits at an ordered boundary (VICTORY_SPLIT_EXTERNAL): {:.2} a frame, later parts waited for it {:.1} ms in all, the longest {:.1} ms",
+            classified as f64 / frames,
+            detail,
+            ordered[0] as f64 / frames,
+            ordered[1] as f64 / 1000.0 / frames,
+            ordered[2] as f64 / 1000.0
+        );
+    }
     let phases = PHASE_NS.each_ref().map(|c| c.swap(0, Relaxed) as f64 / 1_000_000.0 / frames);
     if phases.iter().copied().sum::<f64>() >= 0.05 {
         tracing::info!(
@@ -2423,5 +2869,233 @@ mod tests {
         assert_eq!(split_keep(10, 0, 8), 4);
         assert_eq!(split_keep(6, 0, 8), 3);
         assert_eq!(split_keep(4, 0, 8), 2);
+    }
+
+    // T3: classifying late direct lists and splitting lists with `EXTERNAL`
+    // ops at ordered boundaries (`VICTORY_SPLIT_EXTERNAL`).
+
+    /// A draw of three vertices, one instance.
+    const A_DRAW: (u64, &[u64]) = (Plain::DRAW as u64, &[3, 1, 0, 0]);
+    /// Work of ours whose effects are outside the list (a structure build).
+    const A_BUILD: (u64, &[u64]) = (EXTERNAL, &[0]);
+
+    /// The words of one piece: a whole `put` per call.
+    type Piece = (&'static [(u64, &'static [u64])], bool);
+
+    /// `recording`'s pieces followed ahead as pieces 0, 1, ...: what each says
+    /// and whether it holds an `EXTERNAL` op.
+    fn follow(recording: &Arc<Recording>, pieces: &[Piece]) {
+        for (seq, (puts, external)) in pieces.iter().enumerate() {
+            let mut words = Vec::new();
+            for &(op, args) in *puts {
+                words.push(op | (args.len() as u64) << 16);
+                words.extend_from_slice(args);
+            }
+            held(&recording.ahead).pieces.push_back((seq as u64, *external, words));
+        }
+        recording.read_ahead();
+    }
+
+    /// Direct draws either side of an `EXTERNAL` op in piece 2: the case the
+    /// ordered boundary is about.
+    const DRAWS_AROUND_A_BUILD: [Piece; 7] = [
+        (&[(RESET, &[0x1000]), A_DRAW], false),
+        (&[A_DRAW], false),
+        (&[A_DRAW, A_BUILD, A_DRAW], true),
+        (&[A_DRAW], false),
+        (&[A_DRAW], false),
+        (&[A_DRAW], false),
+        (&[A_DRAW], false),
+    ];
+
+    /// `VICTORY_SPLIT_EXTERNAL=0`: a list with work of ours is refused whole,
+    /// as before, and no checkpoint is kept for it. (Where the work is is still
+    /// noted, so switching the work-split on later cannot split blind.)
+    #[test]
+    fn with_the_switch_off_external_lists_are_refused_whole() {
+        // The two arms of the refusal itself.
+        assert_eq!(refusal(false, false, 0, 4, true, true, false), Some(Refusal::External));
+        assert_eq!(refusal(false, false, 0, 4, true, true, true), None);
+        // (And the other refusals still come first.)
+        assert_eq!(refusal(false, false, 3, 4, true, false, true), Some(Refusal::Parts));
+        assert_eq!(refusal(false, true, 0, 4, true, false, true), Some(Refusal::Busy));
+        assert_eq!(refusal(false, false, 0, 4, false, false, true), Some(Refusal::FrontOpen));
+
+        with_switches(true, false, false, || {
+            let recording = Arc::new(Recording::new(0));
+            recording.has_external.store(true, Release);
+            follow(&recording, &DRAWS_AROUND_A_BUILD);
+            let ahead = held(&recording.ahead);
+            assert!(ahead.snaps.is_empty(), "off: no checkpoint is kept for a list with work of ours");
+            assert_eq!(ahead.externals, VecDeque::from([2u64]), "where the work is is still noted");
+        });
+    }
+
+    /// `VICTORY_SPLIT_EXTERNAL` on (the default): a list with work of ours
+    /// keeps a checkpoint and the piece before which the work is, and that
+    /// piece after it is what a later part waits for.
+    #[test]
+    fn with_the_switch_on_draws_around_a_build_are_an_ordered_boundary() {
+        with_switches(true, false, true, || {
+            let recording = Arc::new(Recording::new(0));
+            recording.has_external.store(true, Release);
+            follow(&recording, &DRAWS_AROUND_A_BUILD);
+            let ahead = held(&recording.ahead);
+            assert_eq!(ahead.externals, VecDeque::from([2u64]), "the work is in piece 2");
+            assert!(ahead.snaps.iter().any(|(piece, _)| *piece == 4), "a checkpoint where a later part could begin");
+            // A part that begins at piece 4 (two draws after the work) waits
+            // until the part before it translated piece 2: three pieces up to
+            // and including it.
+            assert_eq!(ahead.ordered_gate(4), 3);
+            // A part that begins at piece 3 waits just the same.
+            assert_eq!(ahead.ordered_gate(3), 3);
+            // The work itself in the later part: nothing before it is waited for.
+            assert_eq!(ahead.ordered_gate(2), 0);
+            // A part that begins at piece 4 and one at piece 6: the same
+            // boundary, the last work before it.
+            assert_eq!(ahead.ordered_gate(6), 3);
+            // (And the refusal no longer stops the split.)
+            assert_eq!(refusal(false, false, 0, 4, true, true, true), None);
+        });
+    }
+
+    /// A later part that begins after an ordered boundary waits until the
+    /// part before it translated through it, and begins at once after.
+    #[test]
+    fn a_later_part_waits_for_the_ordered_boundary() {        let parent = Arc::new(Recording::new(0));
+        let child = Arc::new(Recording::new(0));
+        let _ = child.parent.set(Arc::downgrade(&parent));
+        child.split_wait.store(3, Relaxed);
+        child.split_ready.store(false, Release);
+        held(&parent.inner).child = Some(child.clone());
+        parent.later.store(true, Release);
+        parent.taken.store(2, Relaxed);
+        // Pieces 0 and 1 are translated: one to go.
+        parent.publish_later();
+        assert!(!child.split_ready.load(Acquire), "the boundary is not translated yet");
+        parent.taken.store(3, Relaxed);
+        parent.publish_later();
+        assert!(child.split_ready.load(Acquire), "the boundary is translated");
+        assert!(child.wait_turn(), "a released part translates");
+
+        // A part with no boundary before it goes at once.
+        let free = Arc::new(Recording::new(0));
+        assert!(free.split_ready.load(Acquire));
+        assert!(free.wait_turn());
+    }
+
+    /// The gate counts pieces translated through the boundary: the piece a
+    /// thread has taken but not translated yet does not let the later part in.
+    #[test]
+    fn the_gate_wants_the_work_before_it_translated() {
+        assert!(gate_reached(0, 0), "no boundary before it");
+        assert!(!gate_reached(3, 2), "piece 2 is taken, not translated");
+        assert!(gate_reached(3, 3), "pieces up to and including 2 translated");
+        assert!(gate_reached(3, 9));
+        // (A split is called after the piece being translated now was taken:
+        // one less than `taken` is translated.)
+        let (base, taken) = (0u64, 1u64);
+        assert!(!gate_reached(1, base + taken - 1));
+        let later = (base + taken - 1) + 1;
+        assert!(gate_reached(1, later));
+    }
+
+    /// A later part that has to wait is handed back to the translating threads,
+    /// so the thread that has the part before it is not the one held up.
+    #[test]
+    fn a_waiting_later_part_goes_back_to_the_threads() {
+        let parent = Arc::new(Recording::new(0));
+        let child = Arc::new(Recording::new(0));
+        let _ = child.parent.set(Arc::downgrade(&parent));
+        child.split_wait.store(2, Relaxed);
+        child.split_ready.store(false, Release);
+        held(&parent.inner).child = Some(child.clone());
+        parent.later.store(true, Release);
+        parent.taken.store(1, Relaxed);
+        clear_ready();
+        assert!(!child.wait_turn(), "not through the boundary: handed back");
+        assert!(held(&READY).iter().any(|r| Arc::ptr_eq(r, &child)));
+        clear_ready();
+        parent.taken.store(2, Relaxed);
+        parent.publish_later();
+        assert!(child.wait_turn(), "through the boundary: translates");
+    }
+
+    /// Tests: empties the recordings waiting for a translating thread (a test
+    /// that hands one over clears it, so no other test sees it).
+    fn clear_ready() {
+        held(&READY).clear();
+    }
+
+    /// The direct lists the title submitted are classified by what became of
+    /// a split (`why`): the counters the next scheduler is built on.
+    #[test]
+    fn a_submitted_direct_list_is_classified_by_its_split() {
+        let before = |why: u64| {
+            let c = &CLASS[why as usize];
+            (c[0].load(Relaxed), c[1].load(Relaxed), c[2].load(Relaxed), c[3].load(Relaxed), c[4].load(Relaxed))
+        };
+        // Refused for its work of ours (`VICTORY_SPLIT_EXTERNAL=0`), late.
+        let refused = Arc::new(Recording::new(0));
+        refused.submitted_at.store(5, Relaxed);
+        refused.split_why.store(why::EXTERNAL, Relaxed);
+        refused.busy.store(12_000, Relaxed);
+        refused.calls.store(400, Relaxed);
+        refused.backlog.store(9, Relaxed);
+        let (lists, busy, calls, backlog, checkpoints) = before(why::EXTERNAL);
+        refused.classify();
+        assert_eq!(
+            (before(why::EXTERNAL).0, before(why::EXTERNAL).1, before(why::EXTERNAL).2, before(why::EXTERNAL).3, before(why::EXTERNAL).4),
+            (lists + 1, busy + 12_000, calls + 400, backlog.max(9), checkpoints)
+        );
+        // Split at a boundary, with a checkpoint.
+        let split = Arc::new(Recording::new(0));
+        split.submitted_at.store(5, Relaxed);
+        split.split_done.store(true, Relaxed);
+        split.split_checkpoint.store(true, Relaxed);
+        let (lists, ..) = before(why::SPLIT);
+        let (checkpoints, ..) = (before(why::SPLIT).4, 0);
+        split.classify();
+        assert_eq!(before(why::SPLIT).0, lists + 1);
+        assert_eq!(before(why::SPLIT).4, checkpoints + 1);
+        // Nothing to refuse: no backlog to split.
+        let plain = Arc::new(Recording::new(0));
+        plain.submitted_at.store(5, Relaxed);
+        let (lists, ..) = before(why::NONE);
+        plain.classify();
+        assert_eq!(before(why::NONE).0, lists + 1);
+        // Not submitted (let go of before it was translated): not classified.
+        let abandoned = Arc::new(Recording::new(0));
+        let (lists, ..) = before(why::NONE);
+        abandoned.classify();
+        assert_eq!(before(why::NONE).0, lists);
+        // A compute list is not a direct one and is not classified.
+        let compute = Arc::new(Recording::new(2));
+        compute.submitted_at.store(5, Relaxed);
+        compute.classify();
+        assert_eq!(before(why::NONE).0, lists);
+    }
+
+    /// The words a piece holds an `EXTERNAL` op in are marked so when they are
+    /// handed over.
+    #[test]
+    fn a_piece_holds_the_work_it_was_given() {
+        with_switches(true, false, true, || {
+            let recording = Arc::new(Recording::new(0));
+            // (Nothing goes among the translating threads: the words only.)
+            held(&recording.inner).scheduled = true;
+            let mut f = Front::default();
+            f.recording = Some(recording.clone());
+            f.put(A_DRAW.0, A_DRAW.1);
+            f.put(A_BUILD.0, A_BUILD.1);
+            f.put(A_DRAW.0, A_DRAW.1);
+            assert!(f.external, "the words hold work of ours");
+            f.hand_over();
+            let ahead = held(&recording.ahead);
+            assert_eq!(ahead.pieces.len(), 1);
+            assert!(ahead.pieces[0].1, "the piece is known to hold it");
+            drop(ahead);
+            f.recording = None;
+        });
     }
 }
