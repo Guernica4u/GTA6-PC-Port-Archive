@@ -1199,37 +1199,25 @@ float3 suppress_firefly_hi3(float3 center, float hi3, float int_w, bool is_spec,
 // the sample's (5 cm floor) keeps the title's value instead, so silhouettes and
 // depth discontinuities are not smeared across the block. The CPU twin of that
 // guard is `ambient::same_surface`.
-void store_light(int2 p, int2 lim, float z, float3 v) {
+void store_block(int2 p, int2 lim, float z, bool diffuse, float3 v, bool specular, float3 sp) {
 #if AMBIENT_QUALITY >= 2
+    if (!diffuse && !specular) return;
     [unroll] for (int dy = 0; dy < 2; dy++) {
         [unroll] for (int dx = 0; dx < 2; dx++) {
             int2 q = p + int2(dx, dy);
             if (q.x > lim.x || q.y > lim.y) continue;
             float qz = min(near / max(depth.Load(int3(q, 0)), 1e-7), 1000.0);
-            if (abs(qz - z) <= max(0.03 * z, 0.05)) light[q] = pack(v);
+            if (abs(qz - z) <= max(0.03 * z, 0.05)) {
+                if (diffuse) light[q] = pack(v);
+                if (specular) rough_spec[q] = pack(sp);
+            }
         }
     }
 #else
-    light[p] = pack(v);
+    if (diffuse) light[p] = pack(v);
+    if (specular) rough_spec[p] = pack(sp);
 #endif
 }
-
-// The rough-specular half of the same store (`u6`), same block rule.
-void store_spec(int2 p, int2 lim, float z, float3 v) {
-#if AMBIENT_QUALITY >= 2
-    [unroll] for (int dy = 0; dy < 2; dy++) {
-        [unroll] for (int dx = 0; dx < 2; dx++) {
-            int2 q = p + int2(dx, dy);
-            if (q.x > lim.x || q.y > lim.y) continue;
-            float qz = min(near / max(depth.Load(int3(q, 0)), 1e-7), 1000.0);
-            if (abs(qz - z) <= max(0.03 * z, 0.05)) rough_spec[q] = pack(v);
-        }
-    }
-#else
-    rough_spec[p] = pack(v);
-#endif
-}
-
 [RootSignature(RS_EXT)]
 [numthreads(8, 8, 1)]
 void raise_ext(uint3 at : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_GroupIndex) {
@@ -1337,7 +1325,7 @@ void raise_ext(uint3 at : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gti
     float px = min(radius * size.y / (2.0 * tan_y * c.z), 128.0);
     if (constant > 0.0) {
         float open_c = compute_ao(p, size, c, n, noise, px);
-        store_light(p, lim, c.z, float3(1.0, 0.98, 0.94) * constant * open_c);
+        store_block(p, lim, c.z, true, float3(1.0, 0.98, 0.94) * constant * open_c, false, 0.0);
         return;
     }
 
@@ -1440,9 +1428,11 @@ void raise_ext(uint3 at : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gti
     }
 
     written = int_w >= 0.99 ? written_int : (int_w <= 0.01 ? written_ext : lerp(written_ext, written_int, int_w));
-    if (modified || any(abs(written - was) > 1e-5)) {
-        store_light(p, lim, c.z, written);
-    }
+    bool write_light = modified || any(abs(written - was) > 1e-5);
+#if AMBIENT_QUALITY < 2
+    if (write_light) light[p] = pack(written);
+#endif
+    bool write_spec = false;
 
     // Simultaneously clean Rough-Surface Specular GI (`u6`, `(1, 160)`/`(1, 168)`)
     // written by `CS_ScreenProbes_TemporalResolve*`! Applies race-free 3x3 `hi3`
@@ -1482,10 +1472,13 @@ void raise_ext(uint3 at : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gti
             sp = sp_bad ? float3(0, 0, 0) : sp * (gs_ext_firefly_cap / max(sp_e, 1e-6));
             sp_mod = true;
         }
-        if (sp_mod) {
-            store_spec(p, lim, c.z, sp);
-        }
+        write_spec = sp_mod;
     }
+#if AMBIENT_QUALITY >= 2
+    store_block(p, lim, c.z, write_light, written, write_spec, sp);
+#else
+    if (write_spec) rough_spec[p] = pack(sp);
+#endif
 
     if (is_probe) {
         uint ignored;
@@ -1819,7 +1812,7 @@ void around_mirror(int2 p, float2 size, int2 dsize, bool is_glass, bool use_ch1,
 // Writes a bounded reflection sample. `high`/`medium` write the sample's own
 // pixel; `low` (`AMBIENT_QUALITY >= 2`, half-resolution) writes the sample's 2x2
 // block by replication (the cheap upsample), guarded per pixel by the same 3%
-// linear-depth rule as `store_light` so reflection edges are not smeared. On
+// linear-depth rule as `store_block` so reflection edges are not smeared. On
 // Glass passes the Alpha Depth SRV can be coarser than the output, so its guard
 // cannot split a block there and a block may be replicated whole: the
 // documented cost of `low` on glass/water.
