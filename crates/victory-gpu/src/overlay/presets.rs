@@ -9,6 +9,12 @@
 //! are the same ones the launcher reads. Picking one again re-applies the
 //! table; changing a single row afterwards makes it a custom setup.
 //!
+//! The values a click applies are not just the preset's table: [`apply`] uses
+//! the resolution the launch did (`victory_core::config::preset::Launch`), so
+//! `[preset.overrides]` and the values the player chose in the launcher beat
+//! the table from the menu too — the menu and a launcher start cannot
+//! disagree.
+//!
 //! The mapping is [`plan`]: it builds the list of steps first, without
 //! touching anything, so the table the menu applies can be unit-tested apart
 //! from the live switches.
@@ -48,7 +54,12 @@ pub(crate) fn plan(settings: &Settings) -> Vec<Step> {
 /// own rows change, and the same saved values the next start reads. Returns
 /// what it set.
 pub(crate) fn apply(preset: Preset) -> Settings {
-    let settings = preset.settings();
+    // The same layering the launch used: the preset's table, the config
+    // file's `[preset.overrides]`, then the values the player chose
+    // explicitly. Before the preset layer has run (only tests see that) the
+    // table is all there is.
+    let settings = victory_core::config::preset::launch()
+        .map_or_else(|| preset.settings(), |launch| launch.settings_for(preset));
     for step in plan(&settings) {
         match step {
             Step::Upscaler(upscaler) => super::save("fsr_profile", upscaler.name()),
@@ -192,7 +203,8 @@ mod tests {
             },
         };
         let env = |key: &str| (key == "VICTORY_AMBIENT").then(|| "0.25".to_owned());
-        let settings = file.resolve(env);
+        let settings =
+            file.resolve(&victory_core::config::preset::Explicit::from_env(None, env));
         assert_eq!(
             settings.upscaler,
             Upscaler::Performance,
@@ -206,5 +218,46 @@ mod tests {
         let steps = plan(&settings);
         assert!(steps.contains(&Step::Switch("VICTORY_FSR_FRAMEGEN", false)));
         assert!(steps.contains(&Step::Number("VICTORY_AMBIENT", 0.25)));
+    }
+
+    #[test]
+    fn the_menu_applies_the_same_settings_the_launch_did() {
+        use victory_core::config::preset::{Explicit, Launch, PresetFile};
+
+        let file = PresetFile {
+            name: Preset::Balanced,
+            overrides: Overrides {
+                frame_gen: Some(false),
+                ..Overrides::default()
+            },
+        };
+        let explicit = Explicit::from_env(None, |key| {
+            (key == "VICTORY_FSR_4K").then(|| "ultra-performance".to_owned())
+        });
+        // What the launch (the launcher's child, with this config and the
+        // player's explicit upscaler) resolved.
+        let launched = file.resolve(&explicit);
+        // What the F1 row for the same preset applies. This is the same
+        // resolution `presets::apply` runs before `plan`.
+        let launch = Launch {
+            preset: Some(file),
+            explicit,
+        };
+        let from_menu = launch.settings_for(Preset::Balanced);
+        assert_eq!(from_menu, launched, "the menu and the launch cannot disagree");
+        // The effective values the renderer receives, either way.
+        assert_eq!(
+            plan(&from_menu),
+            vec![
+                Step::Upscaler(Upscaler::UltraPerformance),
+                Step::Switch("VICTORY_FSR_FRAMEGEN", false),
+                Step::Switch("VICTORY_FSR_FRAMEGEN_ASYNC", true),
+                Step::Switch("VICTORY_HW_RT", false),
+                Step::Number("VICTORY_AMBIENT", 1.0),
+                Step::Number("VICTORY_REFLECT_STANDIN", 1.0),
+                Step::FrameCap(true, 16.667),
+            ],
+            "the player's explicit upscaler, the override and the preset's rest"
+        );
     }
 }

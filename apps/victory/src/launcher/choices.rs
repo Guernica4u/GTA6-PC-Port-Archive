@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 
+use victory_core::config::preset;
 use victory_shader::emit::host::GpuVendor;
 
 pub(super) type Set = &'static [(&'static str, &'static str)];
@@ -692,7 +693,36 @@ impl Choices {
             out.remove("VICTORY_TITLE_QUALITY");
             out.insert("VICTORY_PERFORMANCE_MODE".to_owned(), "1".to_owned());
         }
-        out.extend(extra(&self.extra));
+        let typed = extra(&self.extra);
+        out.extend(typed.iter().map(|(k, v)| (k.clone(), v.clone())));
+        // Name the preset switches this launcher passes because the player
+        // chose them: the child applies a `[preset]` over the rest, and a
+        // launcher default must not look like an explicit override. The marker
+        // is always sent, even empty, so a launcher child is never mistaken for
+        // a direct `victory run` (where every `VICTORY_*` value is explicit).
+        let mut chosen: std::collections::BTreeSet<&'static str> =
+            std::collections::BTreeSet::new();
+        if fsr_on {
+            chosen.insert("VICTORY_FSR_4K");
+        }
+        if fsr_fg_on {
+            chosen.insert("VICTORY_FSR_FRAMEGEN");
+        }
+        if self.cap.trim() != CAPS[0].0 {
+            chosen.insert("VICTORY_FRAME_INTERVAL_MS");
+        }
+        if self.ray_tracing {
+            chosen.insert("VICTORY_HW_RT");
+        }
+        for name in preset::CONTROLLED {
+            if typed.contains_key(name) {
+                chosen.insert(name);
+            }
+        }
+        out.insert(
+            preset::EXPLICIT_MARKER.to_owned(),
+            chosen.into_iter().collect::<Vec<_>>().join(","),
+        );
         out
     }
 
@@ -1056,6 +1086,92 @@ mod tests {
         assert_eq!(s["VICTORY_RELAY"], "1");
         assert!(s.keys().all(|k| k.starts_with("VICTORY_")));
         assert_eq!(extra(&typed.extra).len(), 1);
+    }
+
+    /// The explicit values a launcher child reads back from this env map.
+    fn preset_explicit(env: &BTreeMap<String, String>) -> preset::Explicit {
+        preset::Explicit::from_env(
+            env.get(preset::EXPLICIT_MARKER).map(String::as_str),
+            |name| env.get(name).cloned(),
+        )
+    }
+
+    fn preset_file(name: preset::Preset) -> preset::PresetFile {
+        preset::PresetFile {
+            name,
+            overrides: preset::Overrides::default(),
+        }
+    }
+
+    #[test]
+    fn a_default_launch_lets_the_preset_win() {
+        let choices = Choices::default();
+        let env = choices.settings(false);
+        // The launcher still composes its defaults, for a run without a preset.
+        assert_eq!(env["VICTORY_FSR_4K"], "0");
+        assert_eq!(env["VICTORY_FSR_FRAMEGEN"], "0");
+        assert_eq!(env["VICTORY_FRAME_INTERVAL_MS"], "33.333");
+        assert_eq!(env["VICTORY_AMBIENT"], "0.8");
+        // None of them is a choice, so the marker names none of them.
+        assert_eq!(env[preset::EXPLICIT_MARKER], "");
+        // A default launch gets the preset the renderer would receive.
+        let settings = preset_file(preset::Preset::Balanced).resolve(&preset_explicit(&env));
+        assert_eq!(settings, preset::Preset::Balanced.settings());
+        assert_eq!(settings.upscaler, preset::Upscaler::Quality);
+        assert!(settings.frame_gen);
+        assert_eq!(settings.frame_cap_ms, 16.667);
+    }
+
+    #[test]
+    fn an_explicit_launch_choice_beats_the_preset() {
+        let choices = Choices {
+            fsr: 4,
+            framegen: true,
+            cap: "16.667".into(),
+            ..Choices::default()
+        };
+        let env = choices.settings(false);
+        let chosen = env[preset::EXPLICIT_MARKER].clone();
+        for name in [
+            "VICTORY_FSR_4K",
+            "VICTORY_FSR_FRAMEGEN",
+            "VICTORY_FRAME_INTERVAL_MS",
+        ] {
+            assert!(chosen.split(',').any(|chosen| chosen == name), "{name}");
+        }
+        // The player's choices win over the preset's table.
+        let settings = preset_file(preset::Preset::Quality).resolve(&preset_explicit(&env));
+        assert_eq!(settings.upscaler, preset::Upscaler::UltraPerformance);
+        assert!(settings.frame_gen);
+        assert_eq!(settings.frame_cap_ms, 16.667);
+        // The preset still sets what the player did not choose.
+        assert!(settings.ray_tracing);
+        assert_eq!(settings.standin, 1.0);
+    }
+
+    #[test]
+    fn a_typed_override_is_explicit_and_the_rest_of_the_preset_still_applies() {
+        let choices = Choices {
+            extra: "VICTORY_AMBIENT=0.25; VICTORY_FSR_FRAMEGEN_ASYNC=0".into(),
+            ..Choices::default()
+        };
+        let env = choices.settings(false);
+        let chosen = env[preset::EXPLICIT_MARKER].clone();
+        assert!(chosen.split(',').any(|name| name == "VICTORY_AMBIENT"));
+        assert!(
+            chosen
+                .split(',')
+                .any(|name| name == "VICTORY_FSR_FRAMEGEN_ASYNC")
+        );
+        assert!(!chosen.split(',').any(|name| name == "VICTORY_FSR_4K"));
+        // Only the switches typed in beat the preset; the rest of the preset
+        // still applies.
+        let settings =
+            preset_file(preset::Preset::Performance).resolve(&preset_explicit(&env));
+        assert_eq!(settings.standin, 0.25);
+        assert!(!settings.frame_gen_async);
+        assert_eq!(settings.upscaler, preset::Upscaler::Performance);
+        assert!(settings.frame_gen);
     }
 
     #[test]

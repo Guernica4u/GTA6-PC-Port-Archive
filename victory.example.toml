@@ -36,10 +36,12 @@ test_titles = []
 # run from one.
 #
 # A preset is a base layer, never a mode. `[preset.overrides]` beats the
-# preset's own value, and a value the run is already started with (the
-# launcher's switches, a `VICTORY_*` environment variable) beats both: an
-# explicit value always wins. In the F1 menu a preset only writes each switch
-# once, so every row stays separately changeable afterwards.
+# preset's own value, and a value the player explicitly chose (a launcher
+# setting that is not its default, or a `VICTORY_*` environment variable the
+# run is started with) beats both. The launcher's own defaults do not count:
+# a launcher start that left a setting alone gets the preset's value. In the
+# F1 menu a preset only writes each switch once, so every row stays separately
+# changeable afterwards.
 #
 #                        Quality    Balanced   Performance  Latency
 # upscaler (next start)  quality    quality    performance  performance

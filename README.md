@@ -405,8 +405,12 @@ and `VICTORY_ACHIEVEMENT_SOUND=0` keeps it silent.
 **F1 → Game Settings → Performance Presets** (or a `[preset]` table in `victory.toml`; see
 [`victory.example.toml`](victory.example.toml)) sets the switches below as one action. A preset is a
 base layer, not a mode: every value it sets stays the ordinary setting its own row changes, and an
-explicit value beats it — a launcher switch or `VICTORY_*` variable the run is started with, and
-`[preset.overrides]` in the config file. Changing a row after picking a preset makes the setup
+explicit value beats it — `[preset.overrides]` in the config file, and a value the player chose in
+the launcher or a `VICTORY_*` variable the run is started with. The launcher's own defaults are not
+explicit choices: a launcher start that left a setting alone gets the preset's value. The launcher
+passes `VICTORY_PRESET_EXPLICIT` (the switches it passed because the player chose them) to its child
+so the child can tell the two apart, and the F1 row resolves a preset from the same table,
+overrides and chosen values the launch did. Changing a row after picking a preset makes the setup
 custom.
 
 | | Quality | Balanced | Performance | Latency |

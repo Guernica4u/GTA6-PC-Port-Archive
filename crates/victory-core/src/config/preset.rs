@@ -3,17 +3,20 @@
 //! A preset is a base layer over the switches it composes — the PC upscaler,
 //! frame generation, hardware ray tracing, the no-RT lighting stand-in and
 //! frame pacing — never a mode. `[preset] name = "balanced"` in
-//! `victory.toml` gives a run those values ([`apply_environment`]),
-//! `[preset.overrides]` and the explicit `VICTORY_*` variables the run
-//! already has beat them ([`PresetFile::resolve`], [`Settings::apply_to`]),
-//! and the F1 menu's preset row only writes them once: each one stays the
-//! ordinary switch its own row (or a later launch) can change.
+//! `victory.toml` gives a run those values ([`apply_environment`]), and
+//! `[preset.overrides]` plus the values the player chose explicitly beat them
+//! ([`PresetFile::resolve`], [`Explicit`]). The launcher's own defaults do not
+//! count as explicit: the launcher names only the switches it passed for the
+//! player ([`EXPLICIT_MARKER`]), so a default launcher launch gets the
+//! preset's values. The F1 menu's preset row resolves a preset through the
+//! same layering ([`Launch::settings_for`]), so it honours `[preset.overrides]`
+//! and the player's explicit launcher choices too.
 //!
 //! The table itself ([`Preset::settings`]) is the single place that says what
-//! each preset means; the menu and the config file both read it, so they
-//! cannot drift apart.
+//! each preset means; the menu, the launcher's child and the config file all
+//! read it, so they cannot drift apart.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Deserialize;
 
@@ -254,15 +257,126 @@ impl Settings {
             ),
         ]
     }
+}
 
-    /// Adds the values of [`Settings::variables`] to `vars` where it does not
-    /// already have them. A value the run was started with wins over the
-    /// preset: an explicit value beats the preset.
-    pub fn apply_to(&self, vars: &mut BTreeMap<String, String>) {
-        for (name, value) in self.variables() {
-            vars.entry(name.to_owned()).or_insert(value);
+/// The variable the launcher puts in its child's environment to name the
+/// switches it passed because the player chose them.
+///
+/// The launcher composes every switch of a run, so the child cannot tell the
+/// launcher's own defaults from a choice by looking at the environment. This
+/// marker lists the chosen ones (comma-separated [`CONTROLLED`] names); an
+/// absent or empty marker means everything the launcher passed is its default
+/// and a preset may set it. Without the marker the run was not started by the
+/// launcher (a direct `victory run`, a script), and every switch it starts
+/// with is explicit, as before.
+pub const EXPLICIT_MARKER: &str = "VICTORY_PRESET_EXPLICIT";
+
+/// The switches a preset composes, in [`Settings::variables`] order.
+pub const CONTROLLED: [&str; 7] = [
+    "VICTORY_FSR_4K",
+    "VICTORY_FSR_FRAMEGEN",
+    "VICTORY_FSR_FRAMEGEN_ASYNC",
+    "VICTORY_HW_RT",
+    "VICTORY_AMBIENT",
+    "VICTORY_REFLECT_STANDIN",
+    "VICTORY_FRAME_INTERVAL_MS",
+];
+
+/// The values the run was started with because the player chose them: the
+/// last layer of a resolution, after the preset's table and
+/// `[preset.overrides]`. A preset is a base layer, so an explicit value beats
+/// both.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Explicit {
+    values: BTreeMap<String, String>,
+}
+
+impl Explicit {
+    /// Reads the explicit values from a run's environment (`get`).
+    ///
+    /// `marker` is [`EXPLICIT_MARKER`]'s value. The launcher names the
+    /// switches it set for the player there, and only those count; every other
+    /// value it passed is its own default, which the preset may set. Without
+    /// the marker every composed value the run already has counts as explicit
+    /// (the behaviour of a direct `victory run` or a script launch).
+    pub fn from_env(marker: Option<&str>, get: impl Fn(&str) -> Option<String>) -> Self {
+        let named = marker.map(|marker| {
+            marker
+                .split(',')
+                .map(str::trim)
+                .filter(|name| CONTROLLED.contains(name))
+                .collect::<BTreeSet<_>>()
+        });
+        let mut values = BTreeMap::new();
+        for name in CONTROLLED {
+            if let Some(named) = &named
+                && !named.contains(name)
+            {
+                continue;
+            }
+            if let Some(value) = get(name).map(|v| v.trim().to_owned()).filter(|v| !v.is_empty()) {
+                values.insert(name.to_owned(), value);
+            }
+        }
+        Self { values }
+    }
+
+    /// The value the player chose for `name`, if any.
+    pub fn get(&self, name: &str) -> Option<&str> {
+        self.values.get(name).map(String::as_str)
+    }
+
+    /// Whether the player chose `name`. A value that does not parse still
+    /// counts as a choice: the preset then leaves the switch alone, as before
+    /// with an explicit variable.
+    pub fn contains(&self, name: &str) -> bool {
+        self.values.contains_key(name)
+    }
+
+    /// The names chosen, for the log line.
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        self.values.keys().map(String::as_str)
+    }
+
+    /// The stand-in level chosen: the indirect light's, else the reflections'
+    /// (both name the same tier, as in [`Settings`]).
+    fn standin(&self) -> Option<f32> {
+        self.get("VICTORY_AMBIENT")
+            .or_else(|| self.get("VICTORY_REFLECT_STANDIN"))
+            .and_then(amount)
+    }
+
+    /// Puts the chosen values over `settings`.
+    fn apply_to(&self, settings: &mut Settings) {
+        if let Some(v) = self.get("VICTORY_FSR_4K").and_then(Upscaler::from_name) {
+            settings.upscaler = v;
+        }
+        if let Some(v) = self.get("VICTORY_FSR_FRAMEGEN").and_then(flag) {
+            settings.frame_gen = v;
+        }
+        if let Some(v) = self.get("VICTORY_FSR_FRAMEGEN_ASYNC").and_then(flag) {
+            settings.frame_gen_async = v;
+        }
+        if let Some(v) = self.get("VICTORY_HW_RT") {
+            settings.ray_tracing =
+                matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "standby");
+        }
+        if let Some(v) = self.standin() {
+            settings.standin = v;
+        }
+        if let Some(v) = self.get("VICTORY_FRAME_INTERVAL_MS").and_then(amount) {
+            settings.frame_cap_ms = v;
         }
     }
+}
+
+/// The one resolution the launch and the F1 menu share: `preset`'s table,
+/// then `overrides`, then the values the player chose explicitly.
+fn resolve(preset: Preset, overrides: &Overrides, explicit: &Explicit) -> Settings {
+    let mut settings = preset.settings();
+    overrides.apply_to(&mut settings);
+    explicit.apply_to(&mut settings);
+    settings
 }
 
 /// The config file's `[preset]` table: the preset a run starts from and the
@@ -289,64 +403,87 @@ pub struct Overrides {
     pub frame_cap_ms: Option<f32>,
 }
 
-impl PresetFile {
-    /// The values a run gets: the preset's table, the overrides on top of it,
-    /// and last the explicit `VICTORY_*` values `env` gives. A value set in
-    /// the environment wins over both: an explicit value beats the preset.
-    pub fn resolve(&self, env: impl Fn(&str) -> Option<String>) -> Settings {
-        let mut settings = self.name.settings();
-        if let Some(v) = self.overrides.upscaler {
+impl Overrides {
+    /// Puts this layer over `settings`: a value here beats the preset's.
+    fn apply_to(&self, settings: &mut Settings) {
+        if let Some(v) = self.upscaler {
             settings.upscaler = v;
         }
-        if let Some(v) = self.overrides.frame_gen {
+        if let Some(v) = self.frame_gen {
             settings.frame_gen = v;
         }
-        if let Some(v) = self.overrides.frame_gen_async {
+        if let Some(v) = self.frame_gen_async {
             settings.frame_gen_async = v;
         }
-        if let Some(v) = self.overrides.ray_tracing {
+        if let Some(v) = self.ray_tracing {
             settings.ray_tracing = v;
         }
-        if let Some(v) = self
-            .overrides
-            .standin
-            .filter(|v| v.is_finite() && *v >= 0.0)
-        {
+        if let Some(v) = self.standin.filter(|v| v.is_finite() && *v >= 0.0) {
             settings.standin = v;
         }
-        if let Some(v) = self
-            .overrides
-            .frame_cap_ms
-            .filter(|v| v.is_finite() && *v >= 0.0)
-        {
+        if let Some(v) = self.frame_cap_ms.filter(|v| v.is_finite() && *v >= 0.0) {
             settings.frame_cap_ms = v;
         }
-        let get = |key: &str| {
-            env(key)
-                .map(|v| v.trim().to_owned())
-                .filter(|v| !v.is_empty())
-        };
-        if let Some(v) = get("VICTORY_FSR_4K").and_then(|v| Upscaler::from_name(&v)) {
-            settings.upscaler = v;
-        }
-        if let Some(v) = get("VICTORY_FSR_FRAMEGEN").and_then(|v| flag(&v)) {
-            settings.frame_gen = v;
-        }
-        if let Some(v) = get("VICTORY_FSR_FRAMEGEN_ASYNC").and_then(|v| flag(&v)) {
-            settings.frame_gen_async = v;
-        }
-        if let Some(v) = get("VICTORY_HW_RT") {
-            settings.ray_tracing =
-                matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "standby");
-        }
-        if let Some(v) = get("VICTORY_AMBIENT").and_then(|v| amount(&v)) {
-            settings.standin = v;
-        }
-        if let Some(v) = get("VICTORY_FRAME_INTERVAL_MS").and_then(|v| amount(&v)) {
-            settings.frame_cap_ms = v;
-        }
-        settings
     }
+}
+
+impl PresetFile {
+    /// The values a run gets: the preset's table, the overrides on top of it,
+    /// and last the values the player chose explicitly (`explicit`). A preset
+    /// is a base layer — an explicit value beats both.
+    pub fn resolve(&self, explicit: &Explicit) -> Settings {
+        resolve(self.name, &self.overrides, explicit)
+    }
+}
+
+/// An empty [`Overrides`], for a resolution that has no config file's
+/// `[preset]` to take overrides from (the F1 menu without one).
+static NO_OVERRIDES: Overrides = Overrides {
+    upscaler: None,
+    frame_gen: None,
+    frame_gen_async: None,
+    ray_tracing: None,
+    standin: None,
+    frame_cap_ms: None,
+};
+
+/// What the `run` command found when it started, for the F1 menu: the config
+/// file's `[preset]` (if it had one) and the values the player chose in the
+/// launcher. The menu resolves a preset from these, so it applies what the
+/// launch did.
+#[derive(Debug, Clone)]
+pub struct Launch {
+    /// The config file's `[preset]`, whose `[preset.overrides]` beat a preset.
+    pub preset: Option<PresetFile>,
+    /// The launcher values the player chose (the launcher's defaults are not
+    /// in here).
+    pub explicit: Explicit,
+}
+
+impl Launch {
+    /// The values the F1 menu's `preset` click applies: the chosen preset's
+    /// table, the config file's `[preset.overrides]`, then the values the
+    /// player chose. For the config's own preset this is exactly
+    /// [`PresetFile::resolve`]'s result — the launch and the menu cannot
+    /// disagree.
+    pub fn settings_for(&self, preset: Preset) -> Settings {
+        let overrides = self
+            .preset
+            .as_ref()
+            .map_or(&NO_OVERRIDES, |file| &file.overrides);
+        resolve(preset, overrides, &self.explicit)
+    }
+}
+
+/// What [`apply_environment`] found, for the F1 menu: the same resolver
+/// inputs the launch used. `None` until [`apply_environment`] has run.
+static LAUNCH: std::sync::OnceLock<Launch> = std::sync::OnceLock::new();
+
+/// The launch's preset and explicit values, for the F1 menu. `None` before the
+/// `run` command's preset layer has been applied (only tests and commands that
+/// never start the title see that).
+pub fn launch() -> Option<&'static Launch> {
+    LAUNCH.get()
 }
 
 /// `1`/`on`/`true` and `0`/`off`/`false`, as the run's switches take them.
@@ -372,17 +509,37 @@ fn amount(value: &str) -> Option<f32> {
 /// variables, and says in the log what it applied.
 ///
 /// Call it once, before the title or any worker thread starts (the `run`
-/// command does): a variable the run already has — the launcher's own switch,
-/// an environment variable, a CLI choice — is left as it is, so an explicit
-/// value beats the preset. A preset value only fills a variable nobody set.
+/// command does). The layer it leaves is the preset's table, then
+/// `[preset.overrides]`, then the values the player chose explicitly: a value
+/// named in [`EXPLICIT_MARKER`] (or, for a run the launcher did not start,
+/// every composed `VICTORY_*` value already present) is kept exactly as it
+/// is, and the preset only fills the rest. That is what lets a default
+/// launcher launch get the preset's values without losing what the player
+/// chose.
 pub fn apply_environment(cfg: &Config) {
+    let explicit = Explicit::from_env(
+        std::env::var(EXPLICIT_MARKER).ok().as_deref(),
+        |name| std::env::var(name).ok(),
+    );
+    // The F1 menu resolves a preset from the same inputs the launch did.
+    let _ = LAUNCH.set(Launch {
+        preset: cfg.preset.clone(),
+        explicit: explicit.clone(),
+    });
     let Some(file) = &cfg.preset else {
         return;
     };
-    let settings = file.resolve(|name| std::env::var(name).ok());
+    let settings = file.resolve(&explicit);
+    // "standby" arms DXR so the live Ray Tracing toggle works without
+    // enabling ray tracing; a preset that wants it off keeps that arming,
+    // since the switch stays off either way.
+    let armed = std::env::var("VICTORY_HW_RT").is_ok_and(|v| v.eq_ignore_ascii_case("standby"));
     let mut applied = Vec::new();
     for (name, value) in settings.variables() {
-        if std::env::var_os(name).is_some() {
+        if explicit.contains(name) {
+            continue;
+        }
+        if armed && name == "VICTORY_HW_RT" && value == "0" {
             continue;
         }
         // SAFETY: called before the title runs and before any worker thread
@@ -390,16 +547,19 @@ pub fn apply_environment(cfg: &Config) {
         unsafe { std::env::set_var(name, &value) };
         applied.push(format!("{name}={value}"));
     }
+    let chosen: Vec<&str> = explicit.names().collect();
     if applied.is_empty() {
         tracing::info!(
             preset = file.name.name(),
-            "config: performance preset set; every switch of it is already set explicitly, so the explicit values stand"
+            explicit = %chosen.join(", "),
+            "config: performance preset set; every switch of it was chosen explicitly, so the chosen values stand"
         );
     } else {
         tracing::info!(
             preset = file.name.name(),
             values = %applied.join(", "),
-            "config: performance preset applied (an explicit VICTORY_* value beats the preset)"
+            explicit = %chosen.join(", "),
+            "config: performance preset applied (a value the player chose beats the preset)"
         );
     }
 }
@@ -412,8 +572,44 @@ mod tests {
         PresetFile { name, overrides }
     }
 
-    fn no_env(_: &str) -> Option<String> {
-        None
+    /// What the launcher puts in its child's environment: the switches it
+    /// composes plus [`EXPLICIT_MARKER`] naming the ones the player chose.
+    fn launcher_env(values: &[(&str, &str)], chosen: &[&str]) -> BTreeMap<String, String> {
+        let mut env: BTreeMap<String, String> = values
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect();
+        env.insert(EXPLICIT_MARKER.to_owned(), chosen.join(","));
+        env
+    }
+
+    fn explicit(env: &BTreeMap<String, String>) -> Explicit {
+        Explicit::from_env(env.get(EXPLICIT_MARKER).map(String::as_str), |name| {
+            env.get(name).cloned()
+        })
+    }
+
+    #[test]
+    fn the_marker_names_only_the_preset_switches() {
+        let explicit = Explicit::from_env(
+            Some("VICTORY_FSR_4K, VICTORY_DLSS, bogus, "),
+            |name| (name == "VICTORY_FSR_4K").then(|| "native".to_owned()),
+        );
+        assert_eq!(explicit.names().collect::<Vec<_>>(), ["VICTORY_FSR_4K"]);
+        assert_eq!(explicit.get("VICTORY_FSR_4K"), Some("native"));
+        // An empty marker says every launcher value is its default.
+        assert!(
+            Explicit::from_env(Some(""), |_| Some("1".to_owned()))
+                .names()
+                .next()
+                .is_none()
+        );
+        // Without the marker (a direct `victory run`): every composed value
+        // the run starts with is explicit.
+        let direct = Explicit::from_env(None, |name| {
+            (name == "VICTORY_HW_RT").then(|| "standby".to_owned())
+        });
+        assert_eq!(direct.names().collect::<Vec<_>>(), ["VICTORY_HW_RT"]);
     }
 
     #[test]
@@ -481,7 +677,7 @@ mod tests {
             standin: Some(0.75),
             frame_cap_ms: Some(8.333),
         };
-        let settings = file(Preset::Performance, overrides).resolve(no_env);
+        let settings = file(Preset::Performance, overrides).resolve(&Explicit::default());
         assert_eq!(settings.upscaler, Upscaler::Balanced);
         assert!(!settings.frame_gen);
         assert!(!settings.frame_gen_async);
@@ -491,7 +687,7 @@ mod tests {
     }
 
     #[test]
-    fn an_explicit_variable_beats_the_preset_and_its_overrides() {
+    fn an_explicit_value_beats_the_preset_and_its_overrides() {
         let overrides = Overrides {
             frame_gen: Some(true),
             ..Overrides::default()
@@ -504,7 +700,7 @@ mod tests {
             "VICTORY_FRAME_INTERVAL_MS" => Some("8.333".to_owned()),
             _ => None,
         };
-        let settings = file(Preset::Quality, overrides).resolve(env);
+        let settings = file(Preset::Quality, overrides).resolve(&Explicit::from_env(None, env));
         assert_eq!(settings.upscaler, Upscaler::UltraPerformance);
         assert!(!settings.frame_gen);
         assert!(
@@ -523,7 +719,8 @@ mod tests {
             "VICTORY_FSR_FRAMEGEN" => Some("maybe".to_owned()),
             _ => None,
         };
-        let settings = file(Preset::Balanced, Overrides::default()).resolve(env);
+        let settings =
+            file(Preset::Balanced, Overrides::default()).resolve(&Explicit::from_env(None, env));
         assert_eq!(settings.standin, Preset::Balanced.settings().standin);
         assert_eq!(
             settings.frame_cap_ms,
@@ -533,17 +730,98 @@ mod tests {
     }
 
     #[test]
-    fn preset_values_do_not_replace_variables_the_run_already_has() {
-        let mut vars = BTreeMap::new();
-        vars.insert("VICTORY_HW_RT".to_owned(), "0".to_owned());
-        vars.insert("VICTORY_FSR_4K".to_owned(), "native".to_owned());
-        Preset::Quality.settings().apply_to(&mut vars);
-        assert_eq!(vars["VICTORY_HW_RT"], "0");
-        assert_eq!(vars["VICTORY_FSR_4K"], "native");
-        assert_eq!(vars["VICTORY_FSR_FRAMEGEN"], "0");
-        assert_eq!(vars["VICTORY_AMBIENT"], "1.00");
-        assert_eq!(vars["VICTORY_REFLECT_STANDIN"], "1.00");
-        assert_eq!(vars["VICTORY_FRAME_INTERVAL_MS"], "0.000");
+    fn a_launcher_default_does_not_beat_the_preset() {
+        // The launcher composes every switch even when the player did not
+        // choose it; only the switches its marker names are explicit, so a
+        // default launch gets the preset's values.
+        let env = launcher_env(
+            &[
+                ("VICTORY_FSR_4K", "0"),
+                ("VICTORY_FSR_FRAMEGEN", "0"),
+                ("VICTORY_AMBIENT", "0.8"),
+                ("VICTORY_FRAME_INTERVAL_MS", "33.333"),
+            ],
+            &[],
+        );
+        let explicit = explicit(&env);
+        assert!(
+            explicit.names().next().is_none(),
+            "a launcher default is not a choice"
+        );
+        let settings = file(Preset::Balanced, Overrides::default()).resolve(&explicit);
+        assert_eq!(settings, Preset::Balanced.settings());
+        assert_eq!(
+            settings.variables(),
+            Preset::Balanced.settings().variables(),
+            "the renderer gets the preset's values"
+        );
+    }
+
+    #[test]
+    fn a_launcher_choice_beats_the_preset_and_its_overrides() {
+        let env = launcher_env(
+            &[
+                ("VICTORY_FSR_4K", "ultra-performance"),
+                ("VICTORY_FSR_FRAMEGEN", "1"),
+                ("VICTORY_AMBIENT", "0.8"),
+                ("VICTORY_FRAME_INTERVAL_MS", "8.333"),
+            ],
+            &[
+                "VICTORY_FSR_4K",
+                "VICTORY_FSR_FRAMEGEN",
+                "VICTORY_FRAME_INTERVAL_MS",
+            ],
+        );
+        let overrides = Overrides {
+            upscaler: Some(Upscaler::Balanced),
+            ..Overrides::default()
+        };
+        let settings = file(Preset::Quality, overrides).resolve(&explicit(&env));
+        // The chosen values beat both the table and [preset.overrides]; the
+        // preset still sets the rest.
+        assert_eq!(settings.upscaler, Upscaler::UltraPerformance);
+        assert!(settings.frame_gen);
+        assert_eq!(settings.frame_cap_ms, 8.333);
+        assert!(settings.ray_tracing);
+        assert_eq!(settings.standin, 1.0);
+    }
+
+    #[test]
+    fn the_f1_menu_resolves_a_preset_as_the_launch_did() {
+        let file = file(
+            Preset::Balanced,
+            Overrides {
+                frame_gen: Some(false),
+                ..Overrides::default()
+            },
+        );
+        let env = launcher_env(
+            &[
+                ("VICTORY_FSR_4K", "ultra-performance"),
+                ("VICTORY_FRAME_INTERVAL_MS", "33.333"),
+            ],
+            &["VICTORY_FSR_4K"],
+        );
+        let launch_resolution = file.resolve(&explicit(&env));
+        let launch = Launch {
+            preset: Some(file),
+            explicit: explicit(&env),
+        };
+        // The F1 row the player clicks for the same preset resolves the same
+        // inputs: the launch and the menu cannot disagree.
+        let from_menu = launch.settings_for(Preset::Balanced);
+        assert_eq!(from_menu, launch_resolution);
+        assert_eq!(from_menu.variables(), launch_resolution.variables());
+        // The effective values the renderer would receive.
+        assert_eq!(
+            from_menu.upscaler,
+            Upscaler::UltraPerformance,
+            "the player's explicit choice wins"
+        );
+        assert!(!from_menu.frame_gen, "[preset.overrides] wins over the table");
+        assert_eq!(from_menu.frame_cap_ms, 16.667, "the preset's frame cap");
+        assert!(!from_menu.ray_tracing);
+        assert_eq!(from_menu.standin, 1.0);
     }
 
     #[test]

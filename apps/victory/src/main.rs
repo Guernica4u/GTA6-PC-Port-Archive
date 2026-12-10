@@ -653,11 +653,13 @@ fn main() -> Result<()> {
             console,
             title_args,
         } => {
-            // The config file's `[preset]` layer (`victory.toml`): the
-            // switches a run starts from. A value the run already has — the
-            // launcher's own switch, an environment variable — wins over it
-            // (an explicit value beats the preset). Applied before the title
-            // or any worker thread starts.
+            // The config file's `[preset]` layer (`victory.toml`): the preset's
+            // table, then `[preset.overrides]`, then the values the player
+            // chose outright. Only values named in the launcher's explicit
+            // marker count as a choice for a launcher child (its own defaults
+            // must not shadow a preset); a direct `victory run` keeps every
+            // `VICTORY_*` value it starts with. Applied before the title or any
+            // worker thread starts, and kept for the F1 menu's presets.
             let cfg = victory_core::Config::load()?;
             victory_core::config::preset::apply_environment(&cfg);
             victory_hle::runtime::set_title_args(title_args);
