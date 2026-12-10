@@ -47,13 +47,33 @@
 //! What is locked, and what is not: a block is locked when the big-block
 //! allocator makes it ([`allocated`]) and unlocked when that allocator really
 //! gives it back, just before `VirtualFree` ([`freeing`]). A block kept for
-//! reuse (`VICTORY_BIG_KEEP`) keeps its pages and is not counted or locked
-//! twice when it is reused. Memory that is not a private `VirtualAlloc` block
-//! of ours is never locked: the title's own memory (it is not ours to pin and
-//! its pages are mapped by the title's own calls), D3D12 resources and their
+//! reuse (`VICTORY_BIG_KEEP`) keeps its pages and is not locked twice when it
+//! is reused: its bytes move to `retained` while it waits ([`retained`]) and
+//! back to `active` when it is taken again. Memory that is not a private
+//! `VirtualAlloc` block of ours is never locked: the title's own memory (it is
+//! not ours to pin and its pages are mapped by the title's own calls), D3D12
+//! resources and their
 //! CPU mappings (the shadow's host copies, windows of title memory, staging
 //! buffers), mapped file views, and every allocation under 1 MiB (mimalloc /
 //! the process heap). Those are the remaining candidates for a later slice.
+//!
+//! Evidence, not policy (the P3 source audit, `proposal.md` 2026-12-10). The
+//! policy is unchanged: it still takes big blocks in allocation order and a
+//! block kept for reuse stays pinned. What was missing was a record of what is
+//! actually pinned and what the locking costs, so [`evidence`] reports the
+//! bytes owned by a live allocation (`active`) apart from the bytes whose owner
+//! let them go and the size-class cache kept for reuse (`retained`; the two
+//! together are the pinned total the cap is counted against), the allocation
+//! classes of the blocks, the time spent inside every `VirtualLock` call, the
+//! raw Win32 error code of every failed lock, the refusals by policy reason,
+//! and the working-set quota the locks ran against. A kept block that is
+//! reused moves its bytes from `retained` back to `active` ([`allocated`] sees
+//! it again); [`freeing`] removes a block that is really given back. The
+//! purpose is attribution evidence: which pages are pinned, whether they are
+//! wanted or leftovers, and what the OS said. None of it can be read as fewer
+//! page faults — the process fault counter counts soft and hard faults
+//! together ([`crate::pgfault`]), so a paging claim still needs the frame-time
+//! tail at the same spot and a paging trace (`Memory\Pages Input/sec` or ETW).
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, MutexGuard, OnceLock};
@@ -1169,63 +1189,357 @@ fn decide(
     Decision::Lock
 }
 
-/// The ranges locked now: their start and page-rounded length (start 0: a
-/// free place).
-struct Locked {
-    ranges: [(usize, usize); PLACES],
-    count: usize,
+/// How many page-rounded block lengths the evidence keeps, and how many raw
+/// Win32 error codes it keeps: fixed tables, no allocation on the passing path.
+const CLASS_PLACES: usize = 16;
+const WIN32_PLACES: usize = 8;
+
+/// One allocation class of the pinned blocks: the page-rounded block length the
+/// allocator made (big blocks are made at their size class) and how many pinned
+/// blocks of it are alive now.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Class {
+    pub len: usize,
+    pub blocks: u64,
 }
 
-impl Locked {
-    const fn new() -> Locked {
-        Locked {
-            ranges: [(0, 0); PLACES],
+/// What the locking evidence says now: the plan and the quota it runs against,
+/// what is pinned and in which state, the allocation classes, the time inside
+/// `VirtualLock`, the raw errors of the locks that failed, and the refusals by
+/// policy reason. Read with [`evidence`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Evidence {
+    /// The plan the switch settled on: the byte cap (0 when off), the smallest
+    /// block worth locking and how many ranges can be tracked.
+    pub cap_bytes: u64,
+    pub min_block: usize,
+    pub places: usize,
+    /// Whether the quota raise succeeded, so locks are attempted at all.
+    pub usable: bool,
+    /// The raised working-set bounds in bytes (0 when no raise happened), the
+    /// flags word it took with, and the process's own word when that was
+    /// refused and the raise fell back to soft limits.
+    pub quota_min: u64,
+    pub quota_max: u64,
+    pub quota_flags: u32,
+    pub quota_refused: Option<u32>,
+    /// Pinned bytes and blocks now: owned by a live allocation (`active`), or
+    /// let go by the owner and kept by the size-class cache (`retained`: still
+    /// pinned, not locked twice). `active + retained` is the pinned total.
+    pub active_bytes: u64,
+    pub retained_bytes: u64,
+    pub active_blocks: u64,
+    pub retained_blocks: u64,
+    /// Pinned blocks by allocation class; distinct classes beyond
+    /// [`CLASS_PLACES`] are only counted in `classes_other`.
+    pub classes: [Class; CLASS_PLACES],
+    pub classes_other: u64,
+    /// Kept (retained) blocks taken for a new allocation since the start: the
+    /// reuse side of the policy.
+    pub retained_reused: u64,
+    /// `VirtualLock` calls made and the time spent inside them (microseconds:
+    /// all of them, and the longest single call).
+    pub lock_attempts: u64,
+    pub lock_us_total: u64,
+    pub lock_us_max: u64,
+    /// Refusals by policy: over the byte cap, free physical memory or page file
+    /// inside the floor, no range place left, and `VirtualLock` failed. Blocks
+    /// under the minimum are passed over, not attempted: `too_small`.
+    pub over_cap: u64,
+    pub low_memory: u64,
+    pub full: u64,
+    pub lock_failed: u64,
+    pub too_small: u64,
+    /// Raw Win32 codes of the failed locks: `(code, times)` for every distinct
+    /// code that fitted the table (code 0 marks a free place: Windows returns
+    /// no 0 for a failure), the codes that did not, and the last code seen.
+    /// Every failed lock's raw code is recorded here, not just the last one.
+    pub win32: [(u32, u64); WIN32_PLACES],
+    pub win32_other: u64,
+    pub last_win32: u32,
+}
+
+impl Evidence {
+    /// Bytes pinned now: a live block's plus a block let go and kept for reuse.
+    pub fn pinned_bytes(&self) -> u64 {
+        self.active_bytes + self.retained_bytes
+    }
+
+    /// Blocks pinned now, active and retained together.
+    pub fn pinned_blocks(&self) -> u64 {
+        self.active_blocks + self.retained_blocks
+    }
+
+    /// Blocks refused (over the cap, low memory, no place, lock failed); blocks
+    /// under the minimum are counted separately in [`Evidence::too_small`].
+    pub fn refused(&self) -> u64 {
+        self.over_cap + self.low_memory + self.full + self.lock_failed
+    }
+
+    /// Whether there is anything to report: the switch asked for locking or
+    /// something is pinned. Off runs (and an unarmed switch) stay silent.
+    pub fn reported(&self) -> bool {
+        self.cap_bytes != 0 || self.pinned_bytes() != 0
+    }
+}
+
+/// One pinned range: where it is, its page-rounded length, and whether its
+/// owner let it go and the size-class cache kept it for reuse.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Range {
+    at: usize,
+    len: usize,
+    retained: bool,
+}
+
+/// The ranges pinned now and the evidence about them, under one lock so the two
+/// cannot disagree.
+struct Book {
+    ranges: [Range; PLACES],
+    count: usize,
+    active_bytes: u64,
+    retained_bytes: u64,
+    active_blocks: u64,
+    retained_blocks: u64,
+    classes: [Class; CLASS_PLACES],
+    classes_other: u64,
+    retained_reused: u64,
+    lock_attempts: u64,
+    lock_us_total: u64,
+    lock_us_max: u64,
+    over_cap: u64,
+    low_memory: u64,
+    full: u64,
+    lock_failed: u64,
+    too_small: u64,
+    win32: [(u32, u64); WIN32_PLACES],
+    win32_other: u64,
+    last_win32: u32,
+}
+
+impl Book {
+    const fn new() -> Book {
+        Book {
+            ranges: [Range { at: 0, len: 0, retained: false }; PLACES],
             count: 0,
+            active_bytes: 0,
+            retained_bytes: 0,
+            active_blocks: 0,
+            retained_blocks: 0,
+            classes: [Class { len: 0, blocks: 0 }; CLASS_PLACES],
+            classes_other: 0,
+            retained_reused: 0,
+            lock_attempts: 0,
+            lock_us_total: 0,
+            lock_us_max: 0,
+            over_cap: 0,
+            low_memory: 0,
+            full: 0,
+            lock_failed: 0,
+            too_small: 0,
+            win32: [(0, 0); WIN32_PLACES],
+            win32_other: 0,
+            last_win32: 0,
         }
     }
 
     fn find(&self, at: usize) -> Option<usize> {
-        self.ranges.iter().position(|&(start, _)| start == at)
+        self.ranges.iter().position(|r| r.at == at)
     }
 
-    /// Records a range; `false` when it was already there or there is no
-    /// place left (nothing is changed then).
+    /// Records a newly locked block as active, in its class. `false` when it
+    /// was already there or there is no place left (nothing is changed then).
     fn insert(&mut self, at: usize, len: usize) -> bool {
-        if at == 0 || self.find(at).is_some() {
+        if at == 0 || len == 0 || self.find(at).is_some() {
             return false;
         }
-        let Some(place) = self.ranges.iter().position(|&(start, _)| start == 0) else {
+        let Some(place) = self.ranges.iter().position(|r| r.at == 0) else {
             return false;
         };
-        self.ranges[place] = (at, len);
+        self.ranges[place] = Range { at, len, retained: false };
         self.count += 1;
+        self.active_bytes += len as u64;
+        self.active_blocks += 1;
+        self.class_add(len);
         true
     }
 
-    /// Takes a range out; its length, or `None` when it was not there.
+    /// The owner let the block go but the allocator kept it for reuse: it stays
+    /// pinned and its bytes move from active to retained. `false` when it was
+    /// not pinned or is retained already (nothing changes then).
+    fn retain(&mut self, at: usize) -> bool {
+        let Some(place) = self.find(at) else {
+            return false;
+        };
+        if self.ranges[place].retained {
+            return false;
+        }
+        let len = self.ranges[place].len as u64;
+        self.ranges[place].retained = true;
+        self.active_bytes -= len;
+        self.active_blocks -= 1;
+        self.retained_bytes += len;
+        self.retained_blocks += 1;
+        true
+    }
+
+    /// A kept block was taken for a new allocation: its bytes move back from
+    /// retained to active. `false` when it was not pinned or was active already.
+    fn reactivate(&mut self, at: usize) -> bool {
+        let Some(place) = self.find(at) else {
+            return false;
+        };
+        if !self.ranges[place].retained {
+            return false;
+        }
+        let len = self.ranges[place].len as u64;
+        self.ranges[place].retained = false;
+        self.retained_bytes -= len;
+        self.retained_blocks -= 1;
+        self.active_bytes += len;
+        self.active_blocks += 1;
+        self.retained_reused += 1;
+        true
+    }
+
+    /// Takes a range out when the block is really given back: its length, or
+    /// `None` when it was not pinned. Its bytes leave the state they were in.
     fn remove(&mut self, at: usize) -> Option<usize> {
         let place = self.find(at)?;
-        let (_, len) = std::mem::take(&mut self.ranges[place]);
+        let gone =
+            std::mem::replace(&mut self.ranges[place], Range { at: 0, len: 0, retained: false });
         self.count -= 1;
-        Some(len)
+        if gone.retained {
+            self.retained_bytes -= gone.len as u64;
+            self.retained_blocks -= 1;
+        } else {
+            self.active_bytes -= gone.len as u64;
+            self.active_blocks -= 1;
+        }
+        self.class_remove(gone.len);
+        Some(gone.len)
+    }
+
+    fn class_add(&mut self, len: usize) {
+        if let Some(slot) = self.classes.iter_mut().find(|c| c.len == len) {
+            slot.blocks += 1;
+            return;
+        }
+        if let Some(slot) = self.classes.iter_mut().find(|c| c.len == 0) {
+            slot.len = len;
+            slot.blocks = 1;
+            return;
+        }
+        self.classes_other += 1;
+    }
+
+    fn class_remove(&mut self, len: usize) {
+        if let Some(slot) = self.classes.iter_mut().find(|c| c.len == len) {
+            slot.blocks -= 1;
+            if slot.blocks == 0 {
+                slot.len = 0;
+            }
+            return;
+        }
+        self.classes_other = self.classes_other.saturating_sub(1);
+    }
+
+    /// One `VirtualLock` call that took `us` microseconds (only blocks the
+    /// policy allows are attempted).
+    fn note_lock(&mut self, us: u64) {
+        self.lock_attempts += 1;
+        self.lock_us_total = self.lock_us_total.saturating_add(us);
+        self.lock_us_max = self.lock_us_max.max(us);
+    }
+
+    /// The raw Win32 code of a failed `VirtualLock`. Every failed lock's code
+    /// lands here: a new code gets a table place, a known one only a count.
+    fn note_win32(&mut self, code: u32) {
+        if code == 0 {
+            return;
+        }
+        self.last_win32 = code;
+        if let Some(slot) = self.win32.iter_mut().find(|slot| slot.0 == code) {
+            slot.1 += 1;
+            return;
+        }
+        if let Some(slot) = self.win32.iter_mut().find(|slot| slot.0 == 0) {
+            *slot = (code, 1);
+            return;
+        }
+        self.win32_other += 1;
+    }
+
+    /// Counts a refusal and returns the refusal total after it, for the
+    /// once-only log line.
+    fn refuse(&mut self, why: Decision) -> u64 {
+        match why {
+            Decision::OverCap => self.over_cap += 1,
+            Decision::LowMemory => self.low_memory += 1,
+            Decision::Full => self.full += 1,
+            Decision::LockFailed => self.lock_failed += 1,
+            Decision::TooSmall | Decision::Off | Decision::Lock => {}
+        }
+        self.refused()
+    }
+
+    fn refused(&self) -> u64 {
+        self.over_cap + self.low_memory + self.full + self.lock_failed
+    }
+
+    /// A block under the minimum size is passed over, not refused.
+    fn skip(&mut self) {
+        self.too_small += 1;
+    }
+
+    fn evidence(&self, plan: Plan, quota: Option<Quota>, usable: bool) -> Evidence {
+        let (quota_min, quota_max, quota_flags, quota_refused) = match quota {
+            Some(quota) => (quota.min, quota.max, quota.flags, quota.refused),
+            None => (0, 0, 0, None),
+        };
+        Evidence {
+            cap_bytes: plan.max_bytes,
+            min_block: plan.min_block,
+            places: PLACES,
+            usable,
+            quota_min,
+            quota_max,
+            quota_flags,
+            quota_refused,
+            active_bytes: self.active_bytes,
+            retained_bytes: self.retained_bytes,
+            active_blocks: self.active_blocks,
+            retained_blocks: self.retained_blocks,
+            classes: self.classes,
+            classes_other: self.classes_other,
+            retained_reused: self.retained_reused,
+            lock_attempts: self.lock_attempts,
+            lock_us_total: self.lock_us_total,
+            lock_us_max: self.lock_us_max,
+            over_cap: self.over_cap,
+            low_memory: self.low_memory,
+            full: self.full,
+            lock_failed: self.lock_failed,
+            too_small: self.too_small,
+            win32: self.win32,
+            win32_other: self.win32_other,
+            last_win32: self.last_win32,
+        }
     }
 }
-
-/// Bytes and blocks locked now, blocks refused (cap, free memory, places,
-/// `VirtualLock`), blocks too small to be worth it.
-static LOCKED_BYTES: AtomicU64 = AtomicU64::new(0);
-static LOCKED_BLOCKS: AtomicU64 = AtomicU64::new(0);
-static REFUSED: AtomicU64 = AtomicU64::new(0);
-static SKIPPED: AtomicU64 = AtomicU64::new(0);
 
 /// Set while the one summary line is written: a big allocation it makes is
 /// not locked (it would log from inside the allocator again).
 static LOGGING: AtomicBool = AtomicBool::new(false);
 
-static LOCKED: Mutex<Locked> = Mutex::new(Locked::new());
+/// The book of pinned ranges and their evidence, under one lock.
+static BOOK: Mutex<Book> = Mutex::new(Book::new());
 
-fn held() -> MutexGuard<'static, Locked> {
-    LOCKED.lock().unwrap_or_else(|e| e.into_inner())
+/// Pinned blocks now: the free path's fast check, without taking the lock.
+static PINNED_BLOCKS: AtomicU64 = AtomicU64::new(0);
+
+fn held() -> MutexGuard<'static, Book> {
+    BOOK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// What the planner decided, and why when it refused.
@@ -1244,6 +1558,10 @@ impl Init {
         why: String::new(),
     };
 }
+
+/// The switch's decision, made once, at the first big block (see [`init`]).
+/// [`evidence`] reads it without arming the switch.
+static INIT: OnceLock<Init> = OnceLock::new();
 
 fn build_init() -> Init {
     if let Some(text) = env_text("VICTORY_LOCK_HOT") {
@@ -1283,7 +1601,6 @@ fn build_init() -> Init {
 }
 
 fn init() -> &'static Init {
-    static INIT: OnceLock<Init> = OnceLock::new();
     if let Some(done) = INIT.get() {
         return done;
     }
@@ -1339,10 +1656,24 @@ fn say_once(done: &'static Init) {
     });
 }
 
-/// Counts a refusal, and says once (the first) why blocks are not being
-/// locked.
-fn refuse(at: *mut u8, len: usize, why: Decision) {
-    let refused = REFUSED.fetch_add(1, Relaxed) + 1;
+/// Books one `VirtualLock` attempt: `us` spent inside the call, `locked` its
+/// outcome, and `code` the raw Win32 error when it failed. A success pins the
+/// block as active; a failure records the code and refuses the block, so its
+/// bytes never enter the active budget. `false` when nothing was pinned.
+fn book_lock(book: &mut Book, at: usize, len: usize, us: u64, locked: bool, code: u32) -> bool {
+    book.note_lock(us);
+    if locked {
+        book.insert(at, len)
+    } else {
+        book.note_win32(code);
+        book.refuse(Decision::LockFailed);
+        false
+    }
+}
+
+/// Counts a refusal (already counted in the book) and says once (the first) why
+/// blocks are not being locked.
+fn refuse(at: *mut u8, len: usize, why: Decision, refused: u64, raw: Option<u32>) {
     if refused != 1
         || LOGGING
             .compare_exchange(false, true, Relaxed, Relaxed)
@@ -1357,19 +1688,25 @@ fn refuse(at: *mut u8, len: usize, why: Decision) {
         Decision::LockFailed => "VirtualLock failed (quota or privilege)",
         _ => "not lockable",
     };
+    let raw = match raw {
+        Some(code) => format!(" (raw Win32 error {code})"),
+        None => String::new(),
+    };
     tracing::info!(
-        "hot-page locking: block of {} KiB at {:#x} not locked: {}; {} refused so far",
+        "hot-page locking: block of {} KiB at {:#x} not locked: {}{}; {} refused so far",
         len >> 10,
         at as usize,
         reason,
+        raw,
         refused,
     );
     LOGGING.store(false, Relaxed);
 }
 
-/// Called by the big-block allocator after a block of `size` bytes was made
-/// at `at` (a `VirtualAlloc` allocation of ours, page aligned). Locks it when
-/// the plan allows; nothing when the switch is off.
+/// Called by the big-block allocator after a block of `size` bytes was made at
+/// `at` (a `VirtualAlloc` allocation of ours, page aligned). Locks it when the
+/// plan allows; a block the allocator kept for reuse comes back here and is
+/// reactivated instead of locked twice.
 pub(crate) fn allocated(at: *mut u8, size: usize) {
     if at.is_null() || LOGGING.load(Relaxed) {
         return;
@@ -1383,81 +1720,116 @@ pub(crate) fn allocated(at: *mut u8, size: usize) {
         return;
     }
     let outcome = {
-        let mut locked = held();
-        if locked.find(at as usize).is_some() {
-            // Kept and locked before it was reused: counted already.
+        let mut book = held();
+        if book.find(at as usize).is_some() {
+            // A kept block taken for a new allocation: still pinned, its bytes
+            // move from retained back to active. (An active range seen again
+            // would be a double allocation; there is nothing to change.)
+            book.reactivate(at as usize);
             return;
         }
         let (avail_phys, avail_pagefile) = free_memory();
         match decide(
             done.plan,
             len,
-            LOCKED_BYTES.load(Relaxed),
-            locked.count,
+            book.active_bytes + book.retained_bytes,
+            book.count,
             avail_phys,
             avail_pagefile,
         ) {
             Decision::Lock => {
+                let started = std::time::Instant::now();
                 // SAFETY: a block the allocator just made with `VirtualAlloc`,
                 // page aligned, wholly ours, its first `len` bytes committed.
-                if unsafe { windows_sys::Win32::System::Memory::VirtualLock(at.cast(), len) } != 0 {
-                    if locked.insert(at as usize, len) {
-                        LOCKED_BYTES.fetch_add(len as u64, Relaxed);
-                        LOCKED_BLOCKS.fetch_add(1, Relaxed);
-                        Ok(())
-                    } else {
-                        // No place to remember it: unlock again rather than
-                        // leave pages nobody can unlock before the free.
-                        // SAFETY: the range locked a moment ago.
-                        unsafe {
-                            windows_sys::Win32::System::Memory::VirtualUnlock(at.cast(), len)
-                        };
-                        Err(Decision::Full)
-                    }
+                let locked =
+                    unsafe { windows_sys::Win32::System::Memory::VirtualLock(at.cast(), len) };
+                // The raw code, read before anything else touches the thread's
+                // last-error word.
+                let code = if locked == 0 { last_error() } else { 0 };
+                let us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+                if book_lock(&mut book, at as usize, len, us, locked != 0, code) {
+                    PINNED_BLOCKS.fetch_add(1, Relaxed);
+                    Ok(())
+                } else if locked != 0 {
+                    // No place to remember it: unlock again rather than leave
+                    // pages nobody can unlock before the free.
+                    // SAFETY: the range locked a moment ago.
+                    unsafe {
+                        windows_sys::Win32::System::Memory::VirtualUnlock(at.cast(), len)
+                    };
+                    let refused = book.refuse(Decision::Full);
+                    Err((Decision::Full, refused, None))
                 } else {
-                    Err(Decision::LockFailed)
+                    Err((Decision::LockFailed, book.refused(), Some(code)))
                 }
             }
             Decision::TooSmall => {
-                SKIPPED.fetch_add(1, Relaxed);
+                book.skip();
                 Ok(())
             }
-            other => Err(other),
+            other => {
+                let refused = book.refuse(other);
+                Err((other, refused, None))
+            }
         }
     };
-    if let Err(why) = outcome {
-        refuse(at, len, why);
+    if let Err((why, refused, raw)) = outcome {
+        refuse(at, len, why, refused, raw);
     }
 }
 
+/// Called by the big-block allocator when a block's owner let it go and the
+/// allocator kept it for reuse instead of giving it back: the pages stay pinned
+/// and the evidence moves its bytes from active to retained. Nothing when the
+/// block is not pinned (too small, refused, or the switch off).
+pub(crate) fn retained(at: *mut u8) {
+    if at.is_null() || LOGGING.load(Relaxed) || PINNED_BLOCKS.load(Relaxed) == 0 {
+        return;
+    }
+    held().retain(at as usize);
+}
+
 /// Called by the big-block allocator just before it really gives a block back
-/// (`VirtualFree`): unlocks the block's pages, if they were locked. A block
+/// (`VirtualFree`): unlocks the block's pages, if they were pinned. A block
 /// kept for reuse is not freed and keeps its pages.
 pub(crate) fn freeing(at: *mut u8) {
-    if at.is_null() || LOCKED_BLOCKS.load(Relaxed) == 0 {
+    if at.is_null() || PINNED_BLOCKS.load(Relaxed) == 0 {
         return;
     }
     let unlocked = {
-        let mut locked = held();
-        locked.remove(at as usize)
+        let mut book = held();
+        book.remove(at as usize)
     };
     let Some(len) = unlocked else { return };
     // SAFETY: the range was locked by `allocated` (same start, same
     // page-rounded length) and the block is still ours: freed right after.
     unsafe { windows_sys::Win32::System::Memory::VirtualUnlock(at.cast(), len) };
-    LOCKED_BYTES.fetch_sub(len as u64, Relaxed);
-    LOCKED_BLOCKS.fetch_sub(1, Relaxed);
+    PINNED_BLOCKS.fetch_sub(1, Relaxed);
 }
 
-/// Bytes and blocks locked now, refused blocks, blocks too small (in that
-/// order), for the stats lines and the bench scorecard.
+/// Bytes and blocks pinned now (active and retained together), blocks refused,
+/// blocks too small (in that order). [`evidence`] is the split record.
 pub(crate) fn totals() -> [u64; 4] {
+    let book = held();
     [
-        LOCKED_BYTES.load(Relaxed),
-        LOCKED_BLOCKS.load(Relaxed),
-        REFUSED.load(Relaxed),
-        SKIPPED.load(Relaxed),
+        book.active_bytes + book.retained_bytes,
+        book.active_blocks + book.retained_blocks,
+        book.refused(),
+        book.too_small,
     ]
+}
+
+/// The locking evidence now: the plan, the working-set quota, what is pinned
+/// and in which state, the allocation classes, the time inside `VirtualLock`
+/// and the raw Win32 failures. Reads only: it does not arm the switch or raise
+/// the quota (the first big block does, through [`init`]).
+pub fn evidence() -> Evidence {
+    let plan = *plan();
+    let (usable, quota) = match INIT.get() {
+        Some(done) => (done.usable, done.quota),
+        None => (false, None),
+    };
+    held().evidence(plan, quota, usable)
 }
 
 /// Whether the switch asked for locking at all (for a log line and tests).
@@ -1953,7 +2325,7 @@ mod tests {
     /// free gives its length back for the unlock.
     #[test]
     fn the_range_book_is_idempotent_and_gives_the_length_back() {
-        let mut locked = Locked::new();
+        let mut locked = Book::new();
         assert!(locked.insert(0x1000_0000, 4 * MIB as usize));
         assert!(locked.insert(0x2000_0000, 8 * MIB as usize));
         assert_eq!(locked.count, 2);
@@ -1970,7 +2342,7 @@ mod tests {
     /// A full table refuses new ranges rather than overwriting a live one.
     #[test]
     fn a_full_range_book_refuses_without_losing_one() {
-        let mut locked = Locked::new();
+        let mut locked = Book::new();
         for i in 0..PLACES {
             assert!(locked.insert(0x1000_0000 + i * 0x10_0000, 0x10_0000));
         }
@@ -1978,6 +2350,145 @@ mod tests {
         assert_eq!(locked.count, PLACES);
         assert_eq!(locked.remove(0x1000_0000), Some(0x10_0000));
         assert!(locked.insert(0x9000_0000, 0x10_0000));
+    }
+
+    /// The evidence's first invariant: what is pinned is the active bytes plus
+    /// the retained bytes, and it equals the sum of the recorded ranges. The
+    /// classes count the same blocks.
+    #[test]
+    fn active_plus_retained_is_the_pinned_total() {
+        let mut book = Book::new();
+        for (i, len) in [4 * MIB, 4 * MIB, 7 * MIB].iter().enumerate() {
+            assert!(book.insert(0x1000_0000 + i * 0x1000_0000, *len as usize));
+        }
+        let ranges: u64 = book.ranges.iter().filter(|r| r.at != 0).map(|r| r.len as u64).sum();
+        assert_eq!(
+            book.active_bytes + book.retained_bytes,
+            ranges,
+            "active + retained is the total pinned, and it is the sum of the ranges"
+        );
+        assert_eq!(book.active_bytes, 15 * MIB);
+        assert_eq!(book.retained_bytes, 0);
+        assert_eq!(book.classes[0], Class { len: (4 * MIB) as usize, blocks: 2 });
+        assert_eq!(book.classes[1], Class { len: (7 * MIB) as usize, blocks: 1 });
+        let classed: u64 = book.classes.iter().map(|c| c.blocks).sum::<u64>() + book.classes_other;
+        assert_eq!(classed, book.active_blocks + book.retained_blocks, "every block is in a class");
+    }
+
+    /// A block its owner let go but the allocator kept for reuse moves from
+    /// active to retained: it stays pinned (the total is unchanged) and is not
+    /// locked twice. A kept block taken again moves back to active.
+    #[test]
+    fn a_block_let_go_for_reuse_moves_to_retained_and_stays_pinned() {
+        let mut book = Book::new();
+        let a = 0x1000_0000;
+        let len = 8 * MIB as usize;
+        assert!(book.insert(a, len));
+        assert_eq!((book.active_bytes, book.retained_bytes), (len as u64, 0));
+        assert!(book.retain(a), "the owner let it go and the allocator kept it");
+        assert_eq!(
+            (book.active_bytes, book.retained_bytes),
+            (0, len as u64),
+            "the bytes moved to retained"
+        );
+        assert_eq!(book.active_bytes + book.retained_bytes, len as u64, "still pinned");
+        assert_eq!(book.active_blocks + book.retained_blocks, 1, "not locked twice");
+        assert!(!book.retain(a), "retaining again changes nothing");
+        assert!(book.reactivate(a), "the kept block was taken again");
+        assert_eq!((book.active_bytes, book.retained_bytes), (len as u64, 0));
+        assert_eq!(book.retained_reused, 1);
+        assert!(book.retain(a));
+        assert_eq!(book.remove(a), Some(len), "a retained block really freed");
+        assert_eq!(
+            (book.active_bytes, book.retained_bytes, book.active_blocks, book.retained_blocks),
+            (0, 0, 0, 0)
+        );
+        assert_eq!(book.count, 0);
+        assert!(book.classes.iter().all(|c| c.blocks == 0), "the class went with the block");
+    }
+
+    /// A lock that failed keeps its bytes out of the active budget: the raw
+    /// Win32 code is recorded, the block is refused, and nothing is pinned.
+    #[test]
+    fn a_lock_failure_keeps_the_bytes_out_of_active() {
+        let mut book = Book::new();
+        let len = 4 * MIB as usize;
+        assert!(!book_lock(&mut book, 0x1000_0000, len, 31, false, 1453));
+        assert_eq!(
+            (book.active_bytes, book.retained_bytes),
+            (0, 0),
+            "a lock that failed pins nothing"
+        );
+        assert_eq!(book.lock_attempts, 1);
+        assert_eq!(book.lock_us_total, 31);
+        assert_eq!(book.lock_us_max, 31);
+        assert_eq!(book.lock_failed, 1, "the refusal is counted as a lock failure");
+        assert_eq!(book.last_win32, 1453);
+        assert_eq!(book.win32[0], (1453, 1));
+        assert!(book.classes.iter().all(|c| c.blocks == 0));
+        // The same book takes a successful lock: now the bytes are active.
+        assert!(book_lock(&mut book, 0x2000_0000, len, 8, true, 0));
+        assert_eq!(book.active_bytes, len as u64);
+        assert_eq!(book.active_bytes + book.retained_bytes, len as u64);
+        assert_eq!(book.lock_attempts, 2, "both attempts timed");
+        assert_eq!((book.lock_us_total, book.lock_us_max), (39, 31));
+        assert_eq!(book.win32[0], (1453, 1), "a success records no code");
+    }
+
+    /// Every failed lock's raw code lands in the table: a known code only adds
+    /// a count, a new one takes a place, and extra distinct codes are counted
+    /// without displacing the first ones.
+    #[test]
+    fn the_raw_win32_codes_are_kept_per_failed_lock() {
+        let mut book = Book::new();
+        book.note_win32(1453);
+        book.note_win32(1453);
+        book.note_win32(5);
+        assert_eq!(book.win32[0], (1453, 2));
+        assert_eq!(book.win32[1], (5, 1));
+        assert_eq!(book.last_win32, 5, "the last failed lock's code is kept");
+        for code in 100..100 + WIN32_PLACES as u32 {
+            book.note_win32(code);
+        }
+        // Two places were taken by 1453 and 5, so six of these eight fit.
+        assert_eq!(book.win32_other, 2, "codes beyond the table are only counted");
+        assert_eq!(book.win32[0], (1453, 2), "a full table keeps the first codes");
+    }
+
+    /// Refusals are counted by what refused the block, and a block under the
+    /// minimum is passed over (not a refusal). The evidence read carries the
+    /// plan, the quota it runs against and the pinned split.
+    #[test]
+    fn refusals_are_counted_by_reason_and_the_evidence_carries_the_quota() {
+        let mut book = Book::new();
+        assert_eq!(book.refuse(Decision::OverCap), 1);
+        assert_eq!(book.refuse(Decision::LowMemory), 2);
+        assert_eq!(book.refuse(Decision::Full), 3);
+        assert_eq!(book.refuse(Decision::LockFailed), 4);
+        assert_eq!(book.refused(), 4);
+        book.skip();
+        assert_eq!(book.too_small, 1, "under-minimum blocks are not refusals");
+        assert_eq!(book.refused(), 4, "a skipped block is not a refusal");
+
+        assert!(book.insert(0x1000_0000, (4 * MIB) as usize));
+        assert!(book.retain(0x1000_0000));
+        let plan = plan_of(512, 4096);
+        let quota = Quota { min: 528 * MIB, max: 4 << 30, flags: 0, refused: Some(0xa) };
+        let evidence = book.evidence(plan, Some(quota), true);
+        assert_eq!((evidence.cap_bytes, evidence.min_block), (512 * MIB, (4096 << 10) as usize));
+        assert_eq!((evidence.active_bytes, evidence.retained_bytes), (0, 4 * MIB));
+        assert_eq!(evidence.pinned_bytes(), 4 * MIB);
+        assert_eq!(evidence.pinned_blocks(), 1);
+        assert_eq!(
+            (evidence.quota_min, evidence.quota_max, evidence.quota_flags, evidence.quota_refused),
+            (528 * MIB, 4 << 30, 0, Some(0xa))
+        );
+        assert_eq!((evidence.over_cap, evidence.low_memory, evidence.full, evidence.lock_failed), (1, 1, 1, 1));
+        assert_eq!(evidence.too_small, 1);
+        assert!(evidence.reported());
+        let off = Book::new().evidence(plan_of(0, 4096), None, false);
+        assert!(!off.reported(), "an off plan with nothing pinned is silent");
+        assert_eq!((off.quota_min, off.quota_max, off.quota_refused), (0, 0, None));
     }
 
     /// Rounded lengths are whole pages and never less than asked.

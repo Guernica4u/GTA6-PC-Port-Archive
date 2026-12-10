@@ -186,6 +186,61 @@ fn hot_lock_totals() -> [u64; 4] {
     }
 }
 
+/// The pinning evidence for one finished spot (the P3 source audit): what
+/// `VICTORY_LOCK_HOT` pinned and in which state (active vs retained), the
+/// allocation classes, the quota the locks ran against, the time spent inside
+/// `VirtualLock` and the raw Win32 errors. One `BENCH_HOTLOCK` line per spot,
+/// silent when the switch is off. This is residency and lock-cost evidence; it
+/// is not a page-fault claim (see `FaultSample`: the process fault counter is
+/// soft and hard faults together).
+fn log_hotlock(spot: &str) {
+    #[cfg(windows)]
+    {
+        let evidence = victory_gpu::hotlock::evidence();
+        if !evidence.reported() {
+            return;
+        }
+        let win32: Vec<String> = evidence
+            .win32
+            .iter()
+            .filter(|(code, _)| *code != 0)
+            .map(|(code, times)| format!("{code}x{times}"))
+            .collect();
+        let classes: Vec<String> = evidence
+            .classes
+            .iter()
+            .filter(|class| class.blocks != 0)
+            .map(|class| format!("{}x{}", class.len >> 10, class.blocks))
+            .collect();
+        tracing::info!(
+            spot = %spot,
+            active_kib = evidence.active_bytes >> 10,
+            retained_kib = evidence.retained_bytes >> 10,
+            pinned_kib = evidence.pinned_bytes() >> 10,
+            active_blocks = evidence.active_blocks,
+            retained_blocks = evidence.retained_blocks,
+            cap_kib = evidence.cap_bytes >> 10,
+            quota_min_kib = evidence.quota_min >> 10,
+            quota_max_kib = evidence.quota_max >> 10,
+            lock_calls = evidence.lock_attempts,
+            lock_us = evidence.lock_us_total,
+            lock_us_max = evidence.lock_us_max,
+            lock_failed = evidence.lock_failed,
+            refused = evidence.refused(),
+            too_small = evidence.too_small,
+            reused_blocks = evidence.retained_reused,
+            last_win32 = evidence.last_win32,
+            win32 = %win32.join(","),
+            classes_kib = %classes.join(","),
+            "BENCH_HOTLOCK"
+        );
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = spot;
+    }
+}
+
 /// One measured spot of a benchmark run: its frame times (the numbers
 /// `BENCH_SPOT_END` gives) and the page faults it took. Written as one
 /// `BENCH_SCORECARD` line, and read back by [`ScoreRow::parse`] so an A/B can
@@ -1969,6 +2024,7 @@ mod title {
                             resident_end_mb = (faults_end.resident_bytes >> 20),
                             "BENCH_SPOT_END"
                         );
+                        log_hotlock(name);
                         scorecard.push(score_row(name, elapsed, delta_frames, &glide_samples, faults_start, faults_end));
                     }
                 }
@@ -2036,6 +2092,7 @@ mod title {
                         resident_end_mb = (faults_end.resident_bytes >> 20),
                         "BENCH_SPOT_END"
                     );
+                    log_hotlock(name);
                     scorecard.push(score_row(name, elapsed, delta_frames, &samples, faults_start, faults_end));
                 }
                 Step::Exit => {

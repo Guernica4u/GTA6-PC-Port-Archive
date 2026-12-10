@@ -6,7 +6,8 @@
 //! - Big blocks (`>= 1 MiB`) go straight to `VirtualAlloc` with a size-class
 //!   reuse cache (`VICTORY_BIG_DIRECT`, on; `VICTORY_BIG_KEEP`, on); with
 //!   `VICTORY_LOCK_HOT=1` a bounded subset of them is pinned with
-//!   `VirtualLock` while it lives ([`crate::hotlock`]).
+//!   `VirtualLock` while it lives ([`crate::hotlock`]); a block kept for reuse
+//!   stays pinned and is reported as retained instead of active.
 //!
 //! Whether a block takes the big-block path follows from its layout alone (size
 //! and alignment), and the backing allocator (`mimalloc` vs `System`) is decided
@@ -183,6 +184,10 @@ fn let_go(at: *mut u8, size: usize) {
     use std::sync::atomic::Ordering::Relaxed;
     if keeping() && keep(at, class(size)) {
         KEPT_COUNTS[2].fetch_add(1, Relaxed);
+        // The owner gave it back but the size-class cache kept it, pages and
+        // all: the locking evidence moves its bytes from active to retained
+        // (still pinned, not locked twice when it is taken again).
+        crate::hotlock::retained(at);
         return;
     }
     KEPT_COUNTS[3].fetch_add(1, Relaxed);

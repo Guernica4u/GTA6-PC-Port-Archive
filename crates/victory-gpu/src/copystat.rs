@@ -1247,6 +1247,64 @@ fn log_memory() {
         hot[2],
         hot[3],
     );
+    // The pinning evidence the P3 source audit asked for (proposal.md
+    // 2026-12-10): whether the pinned pages are wanted or leftovers, what
+    // sizes they are, what `VirtualLock` cost and what it said when it failed,
+    // and the quota they run against. Silent when the switch is off, so an off
+    // run's log is unchanged.
+    let evidence = crate::hotlock::evidence();
+    if evidence.reported() {
+        let classes: Vec<String> = evidence
+            .classes
+            .iter()
+            .filter(|class| class.blocks != 0)
+            .map(|class| format!("{:.1} MB x{}", mb(class.len as u64), class.blocks))
+            .collect();
+        let errors: Vec<String> = evidence
+            .win32
+            .iter()
+            .filter(|(code, _)| *code != 0)
+            .map(|(code, times)| format!("{code} x{times}"))
+            .collect();
+        let flags = match evidence.quota_refused {
+            Some(refused) => format!(
+                ", flags {:#x} (the process's own {:#x} was refused, soft limits taken)",
+                evidence.quota_flags, refused
+            ),
+            None => format!(", flags {:#x}", evidence.quota_flags),
+        };
+        tracing::info!(
+            "hot pages, evidence (VICTORY_LOCK_HOT): {:.0} MB active (a live allocation owns it) + {:.0} MB \
+             retained (let go by its owner, kept for reuse) = {:.0} MB pinned in {} + {} blocks; the \
+             working-set quota is {}..{} MB against a {} MB cap ({} ranges at most{}); VirtualLock: {} \
+             calls, {:.1} ms inside them, {:.1} ms worst; refused: {} over the cap, {} low memory, {} no range \
+             place, {} lock failed; {} blocks under the minimum, {} kept blocks reused; classes: {}; raw \
+             Win32 errors of failed locks: {} (last {}), {} codes beyond the table",
+            mb(evidence.active_bytes),
+            mb(evidence.retained_bytes),
+            mb(evidence.pinned_bytes()),
+            evidence.active_blocks,
+            evidence.retained_blocks,
+            mb(evidence.quota_min),
+            mb(evidence.quota_max),
+            mb(evidence.cap_bytes),
+            evidence.places,
+            flags,
+            evidence.lock_attempts,
+            evidence.lock_us_total as f64 / 1000.0,
+            evidence.lock_us_max as f64 / 1000.0,
+            evidence.over_cap,
+            evidence.low_memory,
+            evidence.full,
+            evidence.lock_failed,
+            evidence.too_small,
+            evidence.retained_reused,
+            if classes.is_empty() { "none".to_owned() } else { classes.join(", ") },
+            if errors.is_empty() { "none".to_owned() } else { errors.join(", ") },
+            evidence.last_win32,
+            evidence.win32_other,
+        );
+    }
     // Round 3: whether windows hold the same memory more than once (they
     // can, once they are cut finer than 4 MiB), and how many host lists
     // the title made and never used.

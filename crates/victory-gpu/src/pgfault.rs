@@ -25,6 +25,18 @@
 //! `Memory\Pages Input/sec` or an ETW page-fault trace, not by this number
 //! alone.
 //!
+//! The P3 source audit (2026-12-10) asked for the missing pinning evidence and
+//! said plainly what it is worth: `hotlock::evidence` now reports what
+//! `VICTORY_LOCK_HOT` pinned, in which state (active or retained), at what
+//! size, at what `VirtualLock` cost and with which raw Win32 errors, but this
+//! counter still cannot show that those pages are behind copy stalls. A drop
+//! here is **not** a fewer-soft-faults claim: soft faults are exactly what
+//! working-set touches and cheap re-touches produce, and both are in this
+//! number. Any claim that pinning avoided paging has to come from a paging
+//! trace (`Memory\Pages Input/sec`, an ETW page-fault trace) paired with the
+//! frame-time tail at the same draw-matched spot; the combined count may only
+//! be reported as what it is, faults of both kinds together.
+//!
 //! Sources: Microsoft Learn `PROCESS_MEMORY_COUNTERS` (psapi.h),
 //! `GetProcessMemoryInfo`, `NtQuerySystemInformation` and the Process object's
 //! `Page Faults/sec` counter; `SYSTEM_PROCESS_INFORMATION.HardFaultCount` as
