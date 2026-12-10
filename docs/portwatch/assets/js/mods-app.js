@@ -10,6 +10,72 @@ import { MOD_ICON, catIcon, modShown, byTrending, compact, modBlurb, modVerdicts
 const $ = (s, el = document) => el.querySelector(s);
 const $$ = (s, el = document) => [...el.querySelectorAll(s)];
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+
+// Basic markdown for a mod's full description, written by its dev or staff. Everything is escaped
+// first, so raw HTML never gets through; only these tags are added back: headings, bold, italic,
+// inline code, code blocks, lists, rules and http(s) links.
+// Notice under the description box in the submit and edit forms: the syntax mdBlock draws, as chips.
+const MD_HINT = `<span class="md-hint"><span class="md-hint-lead">Markdown works on your mod's page:</span>${
+  ['# Heading', '**bold**', '*italic*', '- list', '1. steps', '`code`', '[link](https://…)'].map((t) => `<code>${esc(t)}</code>`).join('')}</span>`;
+// Image tips shared by the submit and edit forms. Measured 2026-12-10 at 1440 px: cards show the banner
+// at 16:9 with category/version pills on the top corners; the mod page shows it at about 2.25:1 (max
+// 360 px tall), cutting about a tenth off the top and bottom; list view is about 1.25:1, cutting the sides.
+const IMAGE_TIPS = `
+          <b>Image size &amp; cropping tips:</b>
+          <ul style="margin:5px 0 0;padding-left:18px;display:grid;gap:3px">
+            <li><b>Banner:</b> <code>1280×720</code> or <code>1920×1080</code> (16:9). Cards show all of it, with the category and version pills over the <b>top-left and top-right corners</b>. Your mod's page shows a wider strip, cutting about a <b>tenth off the top and bottom</b>, and list view cuts the <b>sides</b>. Keep logos and text in the <b>middle</b> of the image.</li>
+            <li><b>Icon:</b> <code>256×256</code> (1:1 square) with ~10% edge padding (displayed with rounded corners).</li>
+            <li><b>Gallery:</b> <code>1280×720</code> or <code>1920×1080</code> (16:9, up to 8 images). Use direct links from GitHub, Codeberg, GitLab, or <code>i.imgur.com</code> (right-click on Imgur → <i>Copy image address</i>).</li>
+          </ul>`;
+function mdInline(text) {
+  const codes = [];
+  let s = esc(text).replace(/`([^`\n]+)`/g, (_, c) => `\u0000${codes.push(c) - 1}\u0000`);
+  s = s.replace(/\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)/g, (_, t, u) => `<a href="${u}" target="_blank" rel="noopener nofollow ugc">${t}</a>`)
+    .replace(/\*\*(?=\S)([^*\n]*?\S)\*\*/g, '<strong>$1</strong>')
+    .replace(/__(?=\S)([^_\n]*?\S)__/g, '<strong>$1</strong>')
+    .replace(/(^|[^*\w])\*(?=\S)([^*\n]*?\S)\*(?![*\w])/g, '$1<em>$2</em>')
+    .replace(/(^|[^_\w])_(?=\S)([^_\n]*?\S)_(?![_\w])/g, '$1<em>$2</em>');
+  return s.replace(/\u0000(\d+)\u0000/g, (_, i) => `<code>${codes[i]}</code>`);
+}
+function mdBlock(src) {
+  const lines = String(src ?? '').replace(/\r\n?/g, '\n').split('\n');
+  const out = [];
+  let para = [], list = null;
+  const flushPara = () => { if (para.length) out.push(`<p>${para.map(mdInline).join('<br>')}</p>`); para = []; };
+  const flushList = () => { if (list) out.push(`<${list.tag}>${list.items.map((i) => `<li>${mdInline(i)}</li>`).join('')}</${list.tag}>`); list = null; };
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (/^\s*```/.test(line)) {
+      flushPara(); flushList();
+      const code = [];
+      while (++i < lines.length && !/^\s*```/.test(lines[i])) code.push(lines[i]);
+      out.push(`<pre><code>${esc(code.join('\n'))}</code></pre>`);
+      continue;
+    }
+    let m;
+    if (!line.trim()) { flushPara(); flushList(); continue; }
+    if ((m = line.match(/^\s*(#{1,6})\s+(.+?)\s*#*\s*$/))) {
+      flushPara(); flushList();
+      const tag = m[1].length <= 2 ? 'h3' : 'h4';
+      out.push(`<${tag}>${mdInline(m[2])}</${tag}>`);
+      continue;
+    }
+    if (/^\s*([-*_])(\s*\1){2,}\s*$/.test(line)) { flushPara(); flushList(); out.push('<hr>'); continue; }
+    if ((m = line.match(/^\s*(?:[-*+•])\s+(.*)$/)) || (m = line.match(/^\s*\d+[.)]\s+(.*)$/))) {
+      const tag = /^\s*\d/.test(line) ? 'ol' : 'ul';
+      flushPara();
+      if (list && list.tag !== tag) flushList();
+      if (!list) list = { tag, items: [] };
+      list.items.push(m[1]);
+      continue;
+    }
+    if (list && /^\s{2,}\S/.test(line)) { list.items[list.items.length - 1] += ` ${line.trim()}`; continue; }
+    flushList();
+    para.push(line);
+  }
+  flushPara(); flushList();
+  return out.join('');
+}
 const svg = (d, cls = 'ic') => `<svg class="${cls}" viewBox="0 0 24 24" aria-hidden="true">${d}</svg>`;
 const GH = '<svg class="ic gh" viewBox="0 0 16 16" aria-hidden="true"><path fill="currentColor" stroke="none" d="M8 0a8 8 0 0 0-2.5 15.6c.4 0 .5-.2.5-.4v-1.5c-2.2.5-2.7-1-2.7-1-.4-.9-.9-1.2-.9-1.2-.7-.5.1-.5.1-.5.8.1 1.2.8 1.2.8.7 1.3 1.9.9 2.4.7 0-.5.3-.9.5-1.1-1.8-.2-3.6-.9-3.6-4 0-.9.3-1.6.8-2.1-.1-.2-.4-1 .1-2.1 0 0 .7-.2 2.2.8a7.5 7.5 0 0 1 4 0c1.5-1 2.2-.8 2.2-.8.4 1.1.2 1.9.1 2.1.5.6.8 1.3.8 2.1 0 3.1-1.9 3.8-3.6 4 .3.3.6.8.6 1.5v2.2c0 .2.1.5.6.4A8 8 0 0 0 8 0Z"/></svg>';
 const FLAG = '<path d="M4 15s1-1 4-1 5 2 8 2 4-1 4-1V3s-1 1-4 1-5-2-8-2-4 1-4 1z"/><path d="M4 22v-7"/>';
@@ -279,7 +345,7 @@ function renderProject(listed) {
     tabContent = `<section class="proj-card">
       ${bannerSrc ? `<div class="proj-banner-hero"><img class="mod-banner-img" src="${esc(bannerSrc)}" alt="" referrerpolicy="no-referrer"></div>` : ''}
       <h2>About ${esc(m.name)}</h2>
-      <p class="proj-body-text">${esc(fullBody)}</p>
+      <div class="proj-body-text md-body">${mdBlock(fullBody)}</div>
       ${g.topics?.length ? `<div class="md-topics" style="margin-top:14px">${g.topics.slice(0, 10).map((t) => `<span>${esc(t)}</span>`).join('')}</div>` : ''}
     </section>`;
   } else if (tab === 'gallery') {
@@ -409,14 +475,9 @@ function renderSubmit() {
         </div>
         <label>Public Git repository URL *<input name="repoUrl" required placeholder="https://github.com/you/your-mod (GitHub, Codeberg, or GitLab)"></label>
         <label>Short summary *<input name="summary" required maxlength="220" placeholder="One or two sentences explaining what your mod does."></label>
-        <label>Full description<textarea name="body" rows="5" maxlength="8000" placeholder="Features, install steps, requirements, known issues…"></textarea></label>
+        <label>Full description <em class="opt md-ok">Markdown</em><textarea name="body" rows="5" maxlength="8000" placeholder="Features, install steps, requirements, known issues…"></textarea>${MD_HINT}</label>
         <div class="studio-rule" style="margin-top:2px">
-          <b>Image size &amp; cropping tips:</b>
-          <ul style="margin:5px 0 0;padding-left:18px;display:grid;gap:3px">
-            <li><b>Banner:</b> <code>1280×720</code> or <code>1920×1080</code> (16:9). Cards display a 16:9 banner — keep logos/text <b>centered</b> and away from the <b>top-left &amp; top-right corners</b> (where category &amp; version pills sit).</li>
-            <li><b>Icon:</b> <code>256×256</code> (1:1 square) with ~10% edge padding (displayed with rounded corners).</li>
-            <li><b>Gallery:</b> <code>1280×720</code> or <code>1920×1080</code> (16:9, up to 8 images). Use direct links from GitHub, Codeberg, GitLab, or <code>i.imgur.com</code> (right-click on Imgur → <i>Copy image address</i>).</li>
-          </ul>
+${IMAGE_TIPS}
         </div>
         <div class="studio-row">
           <label>Offsite banner / cover URL <em class="opt">optional · 1280×720 (16:9) recommended</em><input name="bannerUrl" type="url" placeholder="https://raw.githubusercontent.com/you/mod/main/banner.png"></label>
@@ -480,9 +541,9 @@ function renderMyMods() {
         </div>
         <label>Repository URL <em class="opt">changing this re-queues for review</em><input name="repoUrl" value="${esc(editing.repoUrl)}"></label>
         <label>Short summary<input name="summary" maxlength="220" value="${esc(editing.summary)}"></label>
-        <label>Full description<textarea name="body" rows="5" maxlength="8000">${esc(editing.body)}</textarea></label>
+        <label>Full description <em class="opt md-ok">Markdown</em><textarea name="body" rows="5" maxlength="8000">${esc(editing.body)}</textarea>${MD_HINT}</label>
         <div class="studio-rule" style="margin-top:2px">
-          <b>Image size &amp; cropping tips:</b> Banner <code>1280×720</code> (16:9) or <code>1600×600</code> — keep text/logos <b>centered</b> and away from the <b>top corners</b> (category &amp; version badges sit there). Icon <code>256×256</code> (1:1). Gallery <code>1280×720+</code> (16:9). Use GitHub, Codeberg, GitLab, or <code>i.imgur.com</code> (right-click → <i>Copy image address</i>).
+${IMAGE_TIPS}
         </div>
         <div class="studio-row">
           <label>Offsite banner URL <em class="opt">1280×720 (16:9) · GitHub / Codeberg / GitLab / i.imgur.com</em><input name="bannerUrl" type="url" value="${esc(editing.bannerUrl)}"></label>

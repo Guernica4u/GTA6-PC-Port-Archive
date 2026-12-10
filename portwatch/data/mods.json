@@ -1,5 +1,5 @@
 {
- "updated": "2026-12-10T00:02:18.843Z",
+ "updated": "2026-12-10T00:28:45.335Z",
  "pick": {
   "id": "kerosene",
   "day": "2026-12-10",
@@ -11,6 +11,22 @@
  },
  "testers": 66,
  "mods": [
+  {
+   "id": "victory-mods",
+   "name": "victory-mods",
+   "repo": "Villain-GH/victory-mods",
+   "category": "other",
+   "also": [],
+   "listedAt": "2026-12-10T00:18:45.817Z",
+   "createdAt": "2026-12-10T00:18:45.817Z",
+   "likes": 0,
+   "works": [],
+   "endorsePoints": 0,
+   "gh": null,
+   "trending": 0,
+   "today": 0,
+   "stale": false
+  },
   {
    "id": "quicksilvervi",
    "name": "QuicksilverVI",
@@ -563,7 +579,7 @@
    "also": [],
    "listedAt": "2026-12-09T15:25:32.489Z",
    "createdAt": "2026-12-09T10:11:55.999Z",
-   "likes": 2,
+   "likes": 3,
    "works": [
     {
      "build": "cnf",
@@ -1137,7 +1153,7 @@
    "also": [],
    "listedAt": "2026-12-08T12:39:36.382Z",
    "createdAt": "2026-12-08T12:34:29.779Z",
-   "likes": 38,
+   "likes": 39,
    "works": [
     {
      "build": "cnf",
@@ -1412,6 +1428,7 @@
  ],
  "waiting": [],
  "history": {
+  "victory-mods": {},
   "quicksilvervi": {
    "2026-12-10": 2
   },

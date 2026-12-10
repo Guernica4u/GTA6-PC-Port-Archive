@@ -12,6 +12,10 @@
 #   GAME=/path/to/your/dump
 #   PROTON=/path/to/proton  (optional override; auto-detects Proton-CachyOS / GE-Proton / Steam Proton)
 
+# Steam Overlay/Input: preserve your host UID for Steam-launched Proton play.
+# STEAM_UID_MAP=auto (default); 1 forces current UID with Proton, 0 retains root mapping.
+# Both modes keep private network and mount namespaces.
+
 # group: Graphics
 
 # Settings preset: potato, low, medium, high or ultra. Rows below override it;

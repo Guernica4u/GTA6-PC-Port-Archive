@@ -125,6 +125,14 @@ class DisplaySetting:
 
 _CURATED: dict[str, SettingMeta] = {
     # --- Essential ---
+    "PROTON": SettingMeta(
+        key="PROTON",
+        title="Preferred Proton Folder (blank = auto)",
+        group="Essential",
+        summary="Optional absolute host path to a Proton installation containing files/bin/wine. Clear to restore automatic detection. Use the same runtime for setup and play.",
+        default_label="Default (Auto)",
+        kind="text",
+    ),
     "VICTORY_PRESET": SettingMeta(
         key="VICTORY_PRESET",
         title="Quality Preset",
@@ -1284,6 +1292,9 @@ _FALLBACK_GROUP_MAP: dict[str, str] = {
 def build_display_settings(defs: list[SettingDef]) -> list[DisplaySetting]:
     """Merge `run.conf.default` definitions with curated plain-English metadata."""
     merged: list[DisplaySetting] = []
+    # PROTON is a shell-only path, not an in-game menu setting.
+    if not any(sdef.name == "PROTON" for sdef in defs):
+        defs = [*defs, SettingDef("PROTON", "Preferred Proton Folder", "", "", (), "")]
     for sdef in defs:
         meta = _CURATED.get(sdef.name)
         if meta is not None:

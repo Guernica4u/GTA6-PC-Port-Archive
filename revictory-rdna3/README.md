@@ -47,13 +47,17 @@ The 1% lows are 5 to 8 times higher and no frame takes longer than about 50 ms. 
 to 3 s whenever a draw needs a pipeline it released; we keep the pipelines you have drawn with
 before. Full tables: [docs/bench-2026-12-06.md](docs/bench-2026-12-06.md).
 
-**Faster than other larp-based builds** (FSR 3.1, 1440p rendered for a 4K output, standing in the
-world, one round each on 2026-12-07):
+**Faster than stock larp v1.3.0** (FSR 3.1, 1440p rendered for a 4K output, standing in the world,
+three alternating rounds each on 2026-12-09, both release builds as downloaded: ReVictory-RDNA3
+v3.8.1 and larp's [v1.3.0 AMD FULL](https://github.com/larpcity/larp/releases/tag/v1.3.0) package):
 
-| Build | Avg fps |
-|---|---:|
-| **ReVictory-RDNA3 v3.7** | **39.7** |
-| larp v1.2.4 | 36.9 |
+| Build | Avg fps, rounds 1 / 2 / 3 | Mean | Slowest 5 s |
+|---|---:|---:|---:|
+| **ReVictory-RDNA3 v3.8.1** | **40.8 / 40.2 / 40.0** | **40.3** | **37.8** |
+| larp v1.3.0 AMD | 37.5 / 38.0 / 37.4 | 37.7 | 35.4 |
+
+**+7% average fps**, and the slowest ReVictory round beat the fastest larp round. One earlier round
+(2026-12-07, same settings): ReVictory-RDNA3 v3.7 39.7 fps against larp v1.2.4 36.9.
 
 Against [larp-amd](https://github.com/iceboerg00/larp-amd) 4.2 on the run route, v3 was faster in
 both alternating runs (+3% and +17% average, +12% and +179% on the 1% lows) with no hitch over

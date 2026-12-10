@@ -16,6 +16,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from victory_launcher.core.commands import HostCommand, git_command
+from victory_launcher.core.run_conf import parse_conf_values
 
 # Where bug reports go. The RDNA 2/3 line becomes the main line of this repository.
 ISSUES_REPO = "lobomfz/VIctory-xmem"
@@ -46,6 +47,9 @@ _HIGHLIGHT_RE = re.compile(
 _DRM_PANIC_REGISTRATION_RE = re.compile(
     r"\[drm\]\s+Registered \d+ planes? with drm panic\s*$", re.IGNORECASE
 )
+
+
+_SYSRQ_HELP_RE = re.compile(r"(?:^|\s)sysrq:\s+HELP\s*:", re.IGNORECASE)
 
 
 @dataclass
@@ -90,7 +94,12 @@ def find_highlights(lines: Iterable[str], limit: int = MAX_HIGHLIGHTS) -> list[s
     out: list[str] = []
     for line in lines:
         clean = line.rstrip()
-        if not clean or _DRM_PANIC_REGISTRATION_RE.search(clean) or not _HIGHLIGHT_RE.search(clean):
+        if (
+            not clean
+            or _DRM_PANIC_REGISTRATION_RE.search(clean)
+            or _SYSRQ_HELP_RE.search(clean)
+            or not _HIGHLIGHT_RE.search(clean)
+        ):
             continue
         key = re.sub(r"\d+", "#", clean)[:200]
         if key in seen:
@@ -185,6 +194,18 @@ def collect_report(
     if repo is None:
         repo_lines.append("No repository selected in the launcher.")
     else:
+        try:
+            runtime_config = parse_conf_values((repo / "run.conf").read_text(encoding="utf-8", errors="replace"))
+        except FileNotFoundError:
+            runtime_config = {}
+        except OSError:
+            runtime_config = None
+        if runtime_config is None:
+            summary["Proton override"] = "Unknown (run.conf unreadable)"
+        else:
+            summary["Proton override"] = runtime_config.get("PROTON") or (
+                "System Wine" if runtime_config.get("USE_SYSTEM_WINE") == "1" else "Auto-detect"
+            )
         repo_lines.append(f"Path:    {repo}")
         head = _run(runner, git_command(repo, "log", "-1", "--format=%h %s (%cI)"))
         branch = _run(runner, git_command(repo, "rev-parse", "--abbrev-ref", "HEAD"))

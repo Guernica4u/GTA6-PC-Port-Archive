@@ -1866,8 +1866,15 @@ async function adminAction(req, env) {
       await env.LAB_DB.prepare(`INSERT INTO mod_meta (mod_id, summary) VALUES (?, ?)
         ON CONFLICT(mod_id) DO UPDATE SET summary = excluded.summary`).bind(mod.id, summary).run();
     }
-    const by = mod.nominated_by ? await env.LAB_DB.prepare('SELECT id, name FROM users WHERE id = ?').bind(mod.nominated_by).first() : null;
-    return json({ ok: true, id: mod.id, status, category, also, summary, nominatedBy: by ? { id: by.id, name: by.name } : null });
+    // body: staff's full description for the mod's page (markdown, same 8000 limit as a dev's own; "" clears it).
+    let body;
+    if (typeof b.body === 'string') {
+      body = b.body.replace(/\r\n?/g, '\n').trim().slice(0, 8000) || null;
+      await env.LAB_DB.prepare(`INSERT INTO mod_meta (mod_id, body) VALUES (?, ?)
+        ON CONFLICT(mod_id) DO UPDATE SET body = excluded.body`).bind(mod.id, body).run();
+    }
+    const by =mod.nominated_by ? await env.LAB_DB.prepare('SELECT id, name FROM users WHERE id = ?').bind(mod.nominated_by).first() : null;
+    return json({ ok: true, id: mod.id, status, category, also, summary, body: body === undefined ? undefined : Boolean(body), nominatedBy: by ? { id: by.id, name: by.name } : null });
   }
   if (b.action === 'untrust' || b.action === 'trust') {
     await env.LAB_DB.prepare('UPDATE users SET untrusted = ?, updated_at = ? WHERE id = ?').bind(b.action === 'untrust' ? 1 : 0, now, String(b.user)).run();

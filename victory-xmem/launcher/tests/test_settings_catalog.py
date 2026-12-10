@@ -19,7 +19,7 @@ class SettingsCatalogTests(unittest.TestCase):
     def test_all_repo_defaults_have_plain_english_metadata(self) -> None:
         defs = parse_defaults((REPO_ROOT / "run.conf.default").read_text(encoding="utf-8"))
         display = build_display_settings(defs)
-        self.assertEqual(len(display), len(defs))
+        self.assertEqual({item.key for item in display}, {item.name for item in defs} | {"PROTON"})
         for item in display:
             self.assertIn(item.group, GROUP_ORDER)
             self.assertTrue(item.title, f"Empty title for {item.key}")
@@ -65,6 +65,15 @@ class SettingsCatalogTests(unittest.TestCase):
         self.assertEqual(defs_by_name["VICTORY_HW_RT_REUSE"].default, "1")
         self.assertEqual(defs_by_name["VICTORY_HW_RT_DEMOTE"].default, "1")
 
+    def test_proton_is_a_launcher_only_text_setting(self) -> None:
+        proton = next(item for item in build_display_settings([]) if item.key == "PROTON")
+        self.assertEqual(proton.kind, "text")
+        self.assertEqual(proton.default_value, "")
+        self.assertEqual(proton.choices, ())
+        self.assertFalse(proton.rewarms_pipelines)
+        defined = SettingDef("PROTON", "Proton", "", "", (), "")
+        self.assertEqual(sum(item.key == "PROTON" for item in build_display_settings([defined])), 1)
+
     def test_unknown_future_setting_falls_back_gracefully(self) -> None:
         future = SettingDef(
             name="VICTORY_BRAND_NEW_SWITCH",
@@ -75,7 +84,7 @@ class SettingsCatalogTests(unittest.TestCase):
             default="0",
         )
         display = build_display_settings([future])
-        self.assertEqual(len(display), 1)
+        self.assertEqual(len(display), 2)
         self.assertEqual(display[0].title, "Brand new switch")
         self.assertEqual(display[0].group, "Performance & Memory")
         self.assertTrue(display[0].rewarms_pipelines)
