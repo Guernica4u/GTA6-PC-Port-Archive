@@ -6366,6 +6366,140 @@ fn dead_call_stale_func_id_no_panic() {
     m.write();
 }
 
+#[test]
+fn v51_rsqrt_non_inf_and_isinf_abs_same_cond_sel_and_sel01_icmp() {
+    // 1. `isinf_abs`: `select(IsInf(r), FAbs(r), r)` folds to `r` for `r = 1.0 / (x*x)`
+    //    (denominator can never be `-0.0` or negative), while preserving it for `r = 1.0 / x`
+    //    where `x == -0.0` yields `-inf` and `FAbs(-inf) = +inf != -inf`.
+    {
+        let Kit { mut m, b, reads, writes, .. } = kit();
+        m.finite_reads = true;
+        let (i1t, i32t, f32t) = (m.int(1), m.int(32), m.float());
+        let un_ty = m.func_ty(f32t, vec![i32t, f32t]);
+        let un_fn = m.function("dx.op.unary.f32", un_ty, Some(Attr::ReadNone), false);
+        let sp_ty = m.func_ty(i1t, vec![i32t, f32t]);
+        let sp_fn = m.function("dx.op.isSpecialFloat.f32", sp_ty, Some(Attr::ReadNone), false);
+        let (k6, k9, f1) = (m.i32(6), m.i32(9), m.f32(1.0f32.to_bits()));
+
+        let xi = m.call(b, reads, vec![]);
+        let x = m.cast(b, Cast::Bitcast, xi, f32t);
+        let xx = m.bin(b, Bin::Mul, x, x);
+        let r_safe = m.bin(b, Bin::SDiv, f1, xx);
+        let inf_safe = m.call(b, sp_fn, vec![k9, r_safe]);
+        let abs_safe = m.call(b, un_fn, vec![k6, r_safe]);
+        let sel_safe = m.select(b, inf_safe, abs_safe, r_safe);
+
+        let r_unsafe = m.bin(b, Bin::SDiv, f1, x);
+        let inf_unsafe = m.call(b, sp_fn, vec![k9, r_unsafe]);
+        let abs_unsafe = m.call(b, un_fn, vec![k6, r_unsafe]);
+        let sel_unsafe = m.select(b, inf_unsafe, abs_unsafe, r_unsafe);
+
+        let o1 = m.cast(b, Cast::Bitcast, sel_safe, i32t);
+        let o2 = m.cast(b, Cast::Bitcast, sel_unsafe, i32t);
+        m.call(b, writes, vec![o1, o2]);
+        m.terminate(b, Term::Ret);
+
+        m.optimise(ALL);
+        let isinf_calls = m.blocks[b]
+            .body
+            .iter()
+            .filter(|&&id| {
+                matches!(&m.insts[id as usize].op, Op::Call(f, args)
+                    if m.funcs[*f as usize].name == "dx.op.isSpecialFloat.f32"
+                        && m.int_k(args[0]) == Some((32, 9)))
+            })
+            .count();
+        assert_eq!(isinf_calls, 1, "safe 1/(x*x) IsInf must fold, unsafe 1/x must remain");
+        m.write();
+    }
+
+    // 2. `same_cond_sel` (1-op pure wrapper) + `sel01_to_icmp` (`icmp eq (select c, 1, 0), 1 -> c`).
+    {
+        let Kit { mut m, b, reads, writes, .. } = kit();
+        let (k0, k1, k7, k99) = (m.i32(0), m.i32(1), m.i32(7), m.i32(99));
+        let a = m.call(b, reads, vec![]);
+        let c = m.cmp(b, pred::NE, a, k0);
+        let inner = m.select(b, c, a, k99);
+        let wrapped = m.bin(b, Bin::Add, inner, k7);
+        let outer = m.select(b, c, wrapped, k0);
+        let flag01 = m.select(b, c, k1, k0);
+        let flag_cmp = m.cmp(b, pred::EQ, flag01, k1);
+        let out2 = m.select(b, flag_cmp, outer, k7);
+        m.call(b, writes, vec![out2, k0]);
+        m.terminate(b, Term::Ret);
+
+        m.optimise(ALL);
+        let sel_count = m.blocks[b]
+            .body
+            .iter()
+            .filter(|&&id| matches!(m.insts[id as usize].op, Op::Select(..)))
+            .count();
+        assert_eq!(sel_count, 1, "same_cond_sel + sel01_to_icmp should collapse to 1 select");
+        m.write();
+    }
+}
+
+#[test]
+fn v51_hoist_anticipable_srv_raw_loads_multi_level() {
+    // 2-level sibling branches both load the same read-only SRV offset -> must hoist to entry `b0`.
+    let Kit { mut m, b: b0, reads, writes, .. } = kit();
+    let (i8t, i32t, f32t) = (m.int(8), m.int(32), m.float());
+    let i8p = m.ptr(i8t);
+    let h_ty = m.named_struct("dx.types.Handle", vec![i8p]);
+    let props_ty = m.named_struct("dx.types.ResourceProperties", vec![i32t, i32t]);
+    let res_ty = m.named_struct("dx.types.ResRet.f32", vec![f32t, f32t, f32t, f32t, i32t]);
+    let ann_ty = m.func_ty(h_ty, vec![i32t, h_ty, props_ty]);
+    let ann_fn = m.function("dx.op.annotateHandle", ann_ty, Some(Attr::ReadNone), false);
+    let raw_ty = m.func_ty(res_ty, vec![i32t, h_ty, i32t, i32t, i8t, i32t]);
+    let raw_fn = m.function("dx.op.rawBufferLoad.f32", raw_ty, Some(Attr::ReadOnly), false);
+
+    let (k0, k4, k11, k139, k216, k592) =
+        (m.i32(0), m.i32(4), m.i32(11), m.i32(139), m.i32(216), m.i32(592));
+    let mask1 = m.int_const(i8t, 1);
+    let props = m.aggregate(props_ty, &[k11, k0]);
+    let uh = m.undef(h_ty);
+    let h = m.call(b0, ann_fn, vec![k216, uh, props]);
+    let cond_in = m.call(b0, reads, vec![]);
+    let cond = m.cmp(b0, pred::NE, cond_in, k0);
+    let b1 = m.new_block();
+    let b1b = m.new_block();
+    let b2 = m.new_block();
+    let b2b = m.new_block();
+    let bm = m.new_block();
+    m.terminate(b0, Term::CondBr(cond, b1, b2));
+    m.terminate(b1, Term::Br(b1b));
+    let ld1 = m.call(b1b, raw_fn, vec![k139, h, k592, k0, mask1, k4]);
+    let x1 = m.extract(b1b, ld1, 0);
+    let i1 = m.cast(b1b, Cast::Bitcast, x1, i32t);
+    let i1p = m.bin(b1b, Bin::Add, i1, k4);
+    m.terminate(b1b, Term::Br(bm));
+
+    m.terminate(b2, Term::Br(b2b));
+    let ld2 = m.call(b2b, raw_fn, vec![k139, h, k592, k0, mask1, k4]);
+    let x2 = m.extract(b2b, ld2, 0);
+    let i2 = m.cast(b2b, Cast::Bitcast, x2, i32t);
+    let i2p = m.bin(b2b, Bin::Add, i2, k11);
+    m.terminate(b2b, Term::Br(bm));
+
+    let phi = m.phi(bm, i32t);
+    m.set_phi(phi, vec![(i1p, b1b), (i2p, b2b)]);
+    m.call(bm, writes, vec![phi, k0]);
+    m.terminate(bm, Term::Ret);
+
+    m.optimise(ALL);
+    let raw_loads: usize = m
+        .blocks
+        .iter()
+        .flat_map(|blk| &blk.body)
+        .filter(|&&id| {
+            matches!(&m.insts[id as usize].op, Op::Call(f, _)
+                if m.funcs[*f as usize].name == "dx.op.rawBufferLoad.f32")
+        })
+        .count();
+    assert_eq!(raw_loads, 1, "anticipable 2-level sibling SRV rawBufferLoad must hoist to 1 load");
+    m.write();
+}
+
 
 
 

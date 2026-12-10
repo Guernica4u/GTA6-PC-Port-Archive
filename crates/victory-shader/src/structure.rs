@@ -54,6 +54,18 @@ pub enum Atom {
     Constant(u64),
 }
 
+/// Direct SALU boolean gate expression recorded alongside a canonical ROBDD
+/// [`Bool`] so lowering can bypass exponential ROBDD expansion (`bdd_size >= 12`)
+/// without altering structurization or equivalence proofs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BoolExpr {
+    Not(Bool),
+    And(Bool, Bool),
+    Or(Bool, Bool),
+    Xor(Bool, Bool),
+    Ite(Bool, Bool, Bool),
+}
+
 /// Reduced ordered binary decision diagrams over [`Atom`]s.
 #[derive(Debug, Clone)]
 pub struct Bools {
@@ -61,6 +73,8 @@ pub struct Bools {
     nodes: Vec<(u32, Bool, Bool)>,
     unique: Map<(u32, Bool, Bool), Bool>,
     memo: Map<(Bool, Bool, Bool), Bool>,
+    /// Strictly decreasing-index acyclic gate expressions (`operand.0 < r.0`).
+    exprs: Map<Bool, BoolExpr>,
     atoms: Vec<Atom>,
     /// Reverse-postorder index of the block that defines each atom.
     born: Vec<usize>,
@@ -123,6 +137,7 @@ impl Bools {
             ],
             unique: Map::default(),
             memo: Map::default(),
+            exprs: Map::default(),
             atoms: Vec::new(),
             born: Vec::new(),
             ids: Map::default(),
@@ -135,6 +150,153 @@ impl Bools {
     pub fn node(&self, b: Bool) -> Option<(Atom, Bool, Bool)> {
         let (v, lo, hi) = self.nodes[b.0 as usize];
         (v != TERMINAL).then(|| (self.atoms[v as usize], lo, hi))
+    }
+
+    /// True if `b`'s ROBDD subgraph has at least `limit` distinct non-terminal nodes.
+    pub fn bdd_size_exceeds(&self, b: Bool, limit: usize) -> bool {
+        let mut seen = Vec::with_capacity(limit);
+        let mut stack = vec![b];
+        while let Some(cur) = stack.pop() {
+            let (v, lo, hi) = self.nodes[cur.0 as usize];
+            if v == TERMINAL || seen.contains(&cur) {
+                continue;
+            }
+            seen.push(cur);
+            if seen.len() >= limit {
+                return true;
+            }
+            stack.push(lo);
+            stack.push(hi);
+        }
+        false
+    }
+
+    /// Returns a compact algebraic [`BoolExpr`] for `b` when `b`'s ROBDD has
+    /// grown past `bdd_limit` nodes, every variable referenced by the
+    /// expression's operands is already live in `b`'s support (preventing any
+    /// dead/non-dominating/unsupported atom from being re-introduced), and
+    /// lowering through `expr` emits strictly fewer boolean ops than the ROBDD.
+    pub fn expr_if_large(&self, b: Bool, bdd_limit: usize) -> Option<BoolExpr> {
+        let expr = *self.exprs.get(&b)?;
+        if !self.bdd_size_exceeds(b, bdd_limit) {
+            return None;
+        }
+        let node_cost = |lo: Bool, hi: Bool| -> usize {
+            if lo == Bool::FALSE && hi == Bool::TRUE {
+                0
+            } else if lo == Bool::FALSE
+                || lo == Bool::TRUE
+                || hi == Bool::FALSE
+                || hi == Bool::TRUE
+            {
+                1
+            } else {
+                2
+            }
+        };
+        let mut b_vars = HashSet::new();
+        let mut seen = HashSet::new();
+        let mut stack = vec![b];
+        let mut bdd_cost = 0usize;
+        while let Some(cur) = stack.pop() {
+            let (v, lo, hi) = self.nodes[cur.0 as usize];
+            if v == TERMINAL || !seen.insert(cur) {
+                continue;
+            }
+            b_vars.insert(v);
+            bdd_cost += node_cost(lo, hi);
+            stack.push(lo);
+            stack.push(hi);
+        }
+        let subset = |op: Bool| -> bool {
+            let mut op_seen = HashSet::new();
+            let mut op_stack = vec![op];
+            while let Some(cur) = op_stack.pop() {
+                let (v, lo, hi) = self.nodes[cur.0 as usize];
+                if v == TERMINAL || !op_seen.insert(cur) {
+                    continue;
+                }
+                if !b_vars.contains(&v) {
+                    return false;
+                }
+                op_stack.push(lo);
+                op_stack.push(hi);
+            }
+            true
+        };
+        let ok = match expr {
+            BoolExpr::Not(a) => subset(a),
+            BoolExpr::And(a, c) | BoolExpr::Or(a, c) | BoolExpr::Xor(a, c) => subset(a) && subset(c),
+            BoolExpr::Ite(c, t, f) => subset(c) && subset(t) && subset(f),
+        };
+        if !ok {
+            return None;
+        }
+        // Count the weighted boolean-op cost of lowering through `expr`
+        // (0 for bare atoms, 1 for unary/binary gates, 2 for `select i1`),
+        // stopping once it reaches `bdd_cost`, so compact BDDs never expand.
+        let mut expr_seen = HashSet::new();
+        let mut expr_stack = vec![b];
+        let mut expr_cost = 0usize;
+        while let Some(cur) = expr_stack.pop() {
+            if cur == Bool::FALSE || cur == Bool::TRUE || !expr_seen.insert(cur) {
+                continue;
+            }
+            let (v, lo, hi) = self.nodes[cur.0 as usize];
+            if v == TERMINAL {
+                continue;
+            }
+            if (lo == Bool::FALSE && hi == Bool::TRUE) || (lo == Bool::TRUE && hi == Bool::FALSE) {
+                expr_cost += node_cost(lo, hi);
+                if expr_cost >= bdd_cost {
+                    return None;
+                }
+                continue;
+            }
+            if cur == b
+                || (self.exprs.contains_key(&cur) && self.bdd_size_exceeds(cur, bdd_limit))
+            {
+                match self.exprs[&cur] {
+                    BoolExpr::Not(a) => {
+                        expr_cost += 1;
+                        expr_stack.push(a);
+                    }
+                    BoolExpr::And(a, c) | BoolExpr::Or(a, c) | BoolExpr::Xor(a, c) => {
+                        expr_cost += 1;
+                        expr_stack.push(a);
+                        expr_stack.push(c);
+                    }
+                    BoolExpr::Ite(c, t, f) => {
+                        expr_cost += 2;
+                        expr_stack.push(c);
+                        expr_stack.push(t);
+                        expr_stack.push(f);
+                    }
+                }
+            } else {
+                expr_cost += node_cost(lo, hi);
+                expr_stack.push(lo);
+                expr_stack.push(hi);
+            }
+            if expr_cost >= bdd_cost {
+                return None;
+            }
+        }
+        (expr_cost < bdd_cost).then_some(expr)
+    }
+
+    fn record_expr(&mut self, r: Bool, expr: BoolExpr) {
+        if r == Bool::FALSE || r == Bool::TRUE || self.exprs.contains_key(&r) {
+            return;
+        }
+        let acyclic = match expr {
+            BoolExpr::Not(a) => a.0 < r.0,
+            BoolExpr::And(a, c) | BoolExpr::Or(a, c) | BoolExpr::Xor(a, c) => a.0 < r.0 && c.0 < r.0,
+            BoolExpr::Ite(c, t, f) => c.0 < r.0 && t.0 < r.0 && f.0 < r.0,
+        };
+        if acyclic {
+            self.exprs.insert(r, expr);
+        }
     }
 
     /// The atoms `b` depends on, in variable order.
@@ -218,21 +380,35 @@ impl Bools {
         r
     }
 
+    fn ite_top(&mut self, f: Bool, g: Bool, h: Bool) -> Bool {
+        let r = self.ite(f, g, h);
+        self.record_expr(r, BoolExpr::Ite(f, g, h));
+        r
+    }
+
     fn and(&mut self, a: Bool, b: Bool) -> Bool {
-        self.ite(a, b, Bool::FALSE)
+        let r = self.ite(a, b, Bool::FALSE);
+        self.record_expr(r, BoolExpr::And(a, b));
+        r
     }
 
     fn or(&mut self, a: Bool, b: Bool) -> Bool {
-        self.ite(a, Bool::TRUE, b)
+        let r = self.ite(a, Bool::TRUE, b);
+        self.record_expr(r, BoolExpr::Or(a, b));
+        r
     }
 
     fn not(&mut self, a: Bool) -> Bool {
-        self.ite(a, Bool::FALSE, Bool::TRUE)
+        let r = self.ite(a, Bool::FALSE, Bool::TRUE);
+        self.record_expr(r, BoolExpr::Not(a));
+        r
     }
 
     fn xor(&mut self, a: Bool, b: Bool) -> Bool {
         let nb = self.not(b);
-        self.ite(a, nb, b)
+        let r = self.ite(a, nb, b);
+        self.record_expr(r, BoolExpr::Xor(a, b));
+        r
     }
 
     /// Whether some lane can satisfy every `(b, holds)` of `all` at once:
@@ -378,16 +554,81 @@ impl Bools {
         r
     }
 
+    /// Rebuilds the recorded compact [`BoolExpr`] DAG of `b` with every
+    /// `(v, val)` in `decided` substituted, populating `self.exprs` for the
+    /// restricted canonical ROBDD `Bool` (and its subexpressions).
+    fn rebuild_expr_restricted(
+        &mut self,
+        b: Bool,
+        decided: &[(u32, bool)],
+        memo: &mut Map<Bool, Bool>,
+    ) -> Bool {
+        if b == Bool::FALSE || b == Bool::TRUE {
+            return b;
+        }
+        if let Some(&r) = memo.get(&b) {
+            return r;
+        }
+        let r = if let Some(&expr) = self.exprs.get(&b) {
+            match expr {
+                BoolExpr::Not(a) => {
+                    let a = self.rebuild_expr_restricted(a, decided, memo);
+                    self.not(a)
+                }
+                BoolExpr::And(a, c) => {
+                    let a = self.rebuild_expr_restricted(a, decided, memo);
+                    let c = self.rebuild_expr_restricted(c, decided, memo);
+                    self.and(a, c)
+                }
+                BoolExpr::Or(a, c) => {
+                    let a = self.rebuild_expr_restricted(a, decided, memo);
+                    let c = self.rebuild_expr_restricted(c, decided, memo);
+                    self.or(a, c)
+                }
+                BoolExpr::Xor(a, c) => {
+                    let a = self.rebuild_expr_restricted(a, decided, memo);
+                    let c = self.rebuild_expr_restricted(c, decided, memo);
+                    self.xor(a, c)
+                }
+                BoolExpr::Ite(c, t, f) => {
+                    let c = self.rebuild_expr_restricted(c, decided, memo);
+                    let t = self.rebuild_expr_restricted(t, decided, memo);
+                    let f = self.rebuild_expr_restricted(f, decided, memo);
+                    self.ite_top(c, t, f)
+                }
+            }
+        } else {
+            let mut cur = b;
+            for &(v, val) in decided {
+                cur = self.restrict(cur, v, val, &mut Map::default());
+            }
+            cur
+        };
+        memo.insert(b, r);
+        r
+    }
+
     /// `b` with each atom that `known` decides replaced by its value.
     fn given(&mut self, mut b: Bool, known: Bool) -> Bool {
+        let orig = b;
+        let mut decided = Vec::new();
         for v in self.vars(b) {
             let x = self.mk(v, Bool::FALSE, Bool::TRUE);
             let nx = self.not(x);
             if self.implies(known, x) {
                 b = self.restrict(b, v, true, &mut Map::default());
+                decided.push((v, true));
             } else if self.implies(known, nx) {
                 b = self.restrict(b, v, false, &mut Map::default());
+                decided.push((v, false));
             }
+        }
+        if !decided.is_empty()
+            && b != orig
+            && self.exprs.contains_key(&orig)
+            && self.bdd_size_exceeds(b, 12)
+        {
+            let _ = self.rebuild_expr_restricted(orig, &decided, &mut Map::default());
         }
         b
     }
@@ -1140,7 +1381,7 @@ impl<'a> Lanes<'a> {
                 } else {
                     let born = self.born(scc);
                     let u = self.b.atom(Atom::Uniform(scc), born);
-                    (self.b.ite(u, a, c), None)
+                    (self.b.ite_top(u, a, c), None)
                 }
             }
             _ => {
@@ -1966,5 +2207,31 @@ mod tests {
                 .any(|&e| matches!(s.bools.support(e)[..], [Atom::Lane(_)])),
             "{edges:?}"
         );
+    }
+
+    #[test]
+    fn large_bdd_preserves_compact_expr_and_restricts_cleanly() {
+        // Interleaved atom order `(a0 & b0) | (a1 & b1) | ... | (a4 & b4)` causes
+        // exponential ROBDD blowup (> 12 nodes) while the recorded `BoolExpr` DAG
+        // stays O(N) and survives `given()` restriction.
+        let mut bools = Bools::new();
+        let a: Vec<Bool> = (0..5)
+            .map(|i| bools.atom(Atom::Lane(Value(10 + i)), 0))
+            .collect();
+        let b: Vec<Bool> = (0..5)
+            .map(|i| bools.atom(Atom::Lane(Value(20 + i)), 0))
+            .collect();
+        let mut acc = Bool::FALSE;
+        for i in 0..5 {
+            let pair = bools.and(a[i], b[i]);
+            acc = bools.or(acc, pair);
+        }
+        assert!(bools.bdd_size_exceeds(acc, 12));
+        assert!(matches!(bools.expr_if_large(acc, 12), Some(BoolExpr::Or(_, _))));
+        // Restricting one unrelated atom (a0 = false) still preserves a compact expr.
+        let na0 = bools.not(a[0]);
+        let restricted = bools.given(acc, na0);
+        assert!(bools.bdd_size_exceeds(restricted, 12));
+        assert!(bools.expr_if_large(restricted, 12).is_some());
     }
 }

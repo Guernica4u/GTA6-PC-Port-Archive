@@ -866,6 +866,41 @@ impl<'a> Lower<'a> {
         if let Some(&v) = self.bools.get(&(at, b)) {
             return Ok(v);
         }
+        // When an ROBDD blows up exponentially on an interleaved SALU mask
+        // circuit (`bdd_size >= 12`), lower the equivalent compact `BoolExpr`
+        // gate DAG directly instead of materializing hundreds of `select i1`s.
+        if let Some(expr) = self.x.st.bools.expr_if_large(b, 12) {
+            let v = match expr {
+                crate::structure::BoolExpr::Not(a) => {
+                    let a = self.boolean(a, at)?;
+                    let t = self.s.m.bool(true);
+                    self.s.m.bin(at, Bin::Xor, a, t)
+                }
+                crate::structure::BoolExpr::And(a, c) => {
+                    let a = self.boolean(a, at)?;
+                    let c = self.boolean(c, at)?;
+                    self.s.m.bin(at, Bin::And, a, c)
+                }
+                crate::structure::BoolExpr::Or(a, c) => {
+                    let a = self.boolean(a, at)?;
+                    let c = self.boolean(c, at)?;
+                    self.s.m.bin(at, Bin::Or, a, c)
+                }
+                crate::structure::BoolExpr::Xor(a, c) => {
+                    let a = self.boolean(a, at)?;
+                    let c = self.boolean(c, at)?;
+                    self.s.m.bin(at, Bin::Xor, a, c)
+                }
+                crate::structure::BoolExpr::Ite(c, t, f) => {
+                    let c = self.boolean(c, at)?;
+                    let t = self.boolean(t, at)?;
+                    let f = self.boolean(f, at)?;
+                    self.s.m.select(at, c, t, f)
+                }
+            };
+            self.bools.insert((at, b), v);
+            return Ok(v);
+        }
         let (atom, lo, hi) = self.x.st.bools.node(b).expect("not a constant");
         let a = self.atom(atom, at)?;
         let m = &mut self.s.m;

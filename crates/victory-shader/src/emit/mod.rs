@@ -775,7 +775,7 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
     // failure is reported after the earlier stages').
     let st = structure::structure(&p);
     let res = resource::track(&p, &native.layout, native.stage, st.as_ref().ok())?;
-    let io = io::raise(&p, &native)?;
+    let io = io::raise_with(&p, &native, st.as_ref().ok())?;
     let st = st?;
     emit(&c, &native, &p, &st, &io, &res)
 }
@@ -1247,7 +1247,7 @@ fn widen(
     let mut wide = std::collections::HashSet::new();
     loop {
         let st = structure::structure_wide(p, &wide)?;
-        let io = io::raise(p, native)?;
+        let io = io::raise_with(p, native, Some(&st))?;
         let res = resource::track(p, &native.layout, native.stage, Some(&st))?;
         lower::take_needs();
         let r = emit_program(c, native, p, &st, &io, &res);

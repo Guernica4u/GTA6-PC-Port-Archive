@@ -43,9 +43,10 @@
 
 use crate::ShaderError;
 use crate::gfx10::{Fields, Operand};
-use crate::ir::{Exit, Inst, Program, Reg, Value, operand_reads};
+use crate::ir::{EXEC, Exit, Inst, Program, Reg, Value, operand_reads};
 use crate::native::{HwStage, NativeProgram, PsInput, StageIo, Usage};
 use crate::resource::Site;
+use crate::structure::Structured;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Input {
@@ -225,6 +226,17 @@ pub struct Io {
 /// Raises the I/O of `p`, built from `native`'s patched code. Fails for
 /// stages whose stage data is not read and on constructs not covered yet.
 pub fn raise(p: &Program, native: &NativeProgram) -> Result<Io, ShaderError> {
+    raise_with(p, native, None)
+}
+
+/// [`raise`] with optional control-flow [`Structured`] info so implicit
+/// EXEC-preserve reads of scratch `v_interp_p1*` VGPRs overwritten under a
+/// covering EXEC mask do not falsely trigger `Interp::Weighted`.
+pub(crate) fn raise_with(
+    p: &Program,
+    native: &NativeProgram,
+    st: Option<&Structured>,
+) -> Result<Io, ShaderError> {
     let unsupported = |offset, what| ShaderError::Unsupported { offset, what };
     let (loaded, ps_inputs, params) = match (&native.io, native.stage) {
         (
@@ -517,46 +529,230 @@ pub fn raise(p: &Program, native: &NativeProgram) -> Result<Io, ShaderError> {
     // half need not be evaluated. A first half also read as data (or used
     // without a second half) must keep P0 + i * P10. Follow phi uses too,
     // without forcing ordinary pairs to read per-vertex attributes.
+    //
+    // A scratch VGPR written by `v_interp_p1*` often remains live in SSA only
+    // via implicit EXEC-preservation reads (`ir.rs` appends written VGPRs to
+    // `inst.reads`) and merge phis whose result is never explicitly read or is
+    // wiped by a full 32-bit overwrite under a covering EXEC mask. Trace
+    // forward reachability from each first half's written VGPR value to check
+    // whether any non-`folded` explicit read can actually observe it.
     let folded: std::collections::HashSet<_> = io
         .interps
         .iter()
         .filter_map(|(s, i)| matches!(i, Interp::Interpolated { .. }).then_some(*s))
         .collect();
-    let mut used: std::collections::HashSet<_> = p
-        .blocks
-        .iter()
-        .enumerate()
-        .flat_map(|(b, blk)| {
-            blk.insts
-                .iter()
-                .enumerate()
-                .map(move |(i, inst)| ((b, i), inst))
-        })
-        .filter(|(s, _)| !folded.contains(s))
-        .flat_map(|(_, inst)| inst.reads.iter().map(|r| r.1))
-        .collect();
-    loop {
-        let before = used.len();
-        for phi in p.blocks.iter().flat_map(|b| &b.phis) {
-            if used.contains(&phi.value) {
-                used.extend(&phi.args);
+    let mut inst_uses: std::collections::HashMap<Value, Vec<(Site, Reg)>> =
+        std::collections::HashMap::new();
+    for (b, blk) in p.blocks.iter().enumerate() {
+        for (i, inst) in blk.insts.iter().enumerate() {
+            if folded.contains(&(b, i)) {
+                continue;
+            }
+            for &(reg, val) in &inst.reads {
+                inst_uses.entry(val).or_default().push(((b, i), reg));
             }
         }
-        if used.len() == before {
-            break;
+    }
+    let mut phi_uses: std::collections::HashMap<Value, Vec<Value>> =
+        std::collections::HashMap::new();
+    for blk in &p.blocks {
+        for phi in &blk.phis {
+            for &arg in &phi.args {
+                phi_uses.entry(arg).or_default().push(phi.value);
+            }
         }
     }
+    let mut op_reads_cache: std::collections::HashMap<Site, Vec<Reg>> =
+        std::collections::HashMap::new();
+    let exec_of = |inst: &Inst| -> (Option<Value>, Option<Value>, Option<crate::structure::Bool>) {
+        let lo = inst.read(Reg::S(EXEC));
+        let hi = p.wave64.then(|| inst.read(Reg::S(EXEC + 1))).flatten();
+        let mask = st.and_then(|st| lo.and_then(|l| st.mask_bits(l, hi)));
+        (lo, hi, mask)
+    };
+    let is_cross_lane_read = |inst: &Inst| -> bool {
+        let name = inst.name();
+        match &inst.fields {
+            Fields::Valu(v) => {
+                v.dpp.is_some()
+                    || name.contains("readlane")
+                    || name.contains("readfirstlane")
+                    || name.contains("permlane")
+                    || name.contains("swizzle")
+                    || name.contains("permute")
+                    || name.contains("movrel")
+                    || name.contains("writelane")
+            }
+            Fields::Ds { .. } => {
+                name.contains("swizzle") || name.contains("permute") || name.contains("bpermute")
+            }
+            Fields::Image { .. } => {
+                // Implicit-LOD image ops can read 2x2 quad helper lanes under WQM.
+                !name.contains("_load")
+                    && !name.contains("_store")
+                    && !name.contains("_atomic")
+                    && !name.contains("_l")
+                    && !name.contains("_d")
+                    && !name.contains("_lz")
+            }
+            _ => false,
+        }
+    };
     for (site, attribute) in first_halves {
-        if !io.interps.iter().any(|(s, _)| *s == site)
-            && p.blocks[site.0].insts[site.1]
-                .writes
-                .iter()
-                .any(|w| used.contains(&w.1))
-        {
+        if io.interps.iter().any(|(s, _)| *s == site) {
+            continue;
+        }
+        let p1_inst = &p.blocks[site.0].insts[site.1];
+        let (p1_lo, p1_hi, p1_mask) = exec_of(p1_inst);
+        let init_clause: Vec<(crate::structure::Bool, bool)> =
+            p1_mask.map_or_else(Vec::new, |m| vec![(m, true)]);
+        let mut seen: std::collections::HashMap<Value, Vec<Vec<(crate::structure::Bool, bool)>>> =
+            std::collections::HashMap::new();
+        let mut queue = std::collections::VecDeque::new();
+        for &(r, v) in &p1_inst.writes {
+            if matches!(r, Reg::V(_)) {
+                seen.entry(v).or_default().push(init_clause.clone());
+                queue.push_back((v, init_clause.clone()));
+            }
+        }
+        let mut observed = false;
+        'bfs: while let Some((u, clause)) = queue.pop_front() {
+            if let Some(pvs) = phi_uses.get(&u) {
+                for &pv in pvs {
+                    let entry = seen.entry(pv).or_default();
+                    if entry.contains(&clause) {
+                        continue;
+                    }
+                    if entry.len() >= 16 {
+                        observed = true;
+                        break 'bfs;
+                    }
+                    entry.push(clause.clone());
+                    queue.push_back((pv, clause.clone()));
+                }
+            }
+            if let Some(uses) = inst_uses.get(&u) {
+                for &(usite, reg) in uses {
+                    let uinst = &p.blocks[usite.0].insts[usite.1];
+                    let (u_lo, u_hi, u_mask) = exec_of(uinst);
+                    let written = if matches!(reg, Reg::V(_)) {
+                        uinst.write(reg)
+                    } else {
+                        None
+                    };
+                    let is_explicit = written.is_none() || {
+                        let op_reads = op_reads_cache
+                            .entry(usite)
+                            .or_insert_with(|| operand_reads(p, uinst));
+                        op_reads.contains(&reg)
+                    };
+                    if is_explicit {
+                        // Can `uinst` observe `p1` in any lane that still holds it?
+                        let can_observe = match (st, u_mask) {
+                            (Some(st), Some(um)) if !is_cross_lane_read(uinst) => {
+                                let mut test = clause.clone();
+                                test.push((um, true));
+                                st.bools.meet(&test)
+                            }
+                            (Some(st), _) if !clause.is_empty() => st.bools.meet(&clause),
+                            _ => true,
+                        };
+                        if can_observe {
+                            observed = true;
+                            break 'bfs;
+                        }
+                    }
+                    let Some(w) = written else {
+                        continue;
+                    };
+                    // Implicit EXEC/half-preservation (or masked-off explicit) read:
+                    // if `uinst` performs a full 32-bit overwrite of `reg`, subtract
+                    // its active EXEC lanes from `clause` so overwritten lanes are
+                    // known clean for all downstream reads.
+                    let next_clause = if full_vgpr_overwrite(uinst) {
+                        if p1_lo.is_some() && (p1_lo, p1_hi) == (u_lo, u_hi) {
+                            continue;
+                        }
+                        if let (Some(st), Some(um)) = (st, u_mask) {
+                            let mut nc = clause.clone();
+                            if !nc.contains(&(um, false)) && nc.len() < 8 {
+                                nc.push((um, false));
+                            }
+                            if !st.bools.meet(&nc) {
+                                continue;
+                            }
+                            nc
+                        } else {
+                            clause.clone()
+                        }
+                    } else {
+                        clause.clone()
+                    };
+                    let entry = seen.entry(w).or_default();
+                    if entry.contains(&next_clause) {
+                        continue;
+                    }
+                    if entry.len() >= 16 {
+                        observed = true;
+                        break 'bfs;
+                    }
+                    entry.push(next_clause.clone());
+                    queue.push_back((w, next_clause));
+                }
+            }
+        }
+        if observed {
             io.interps.push((site, Interp::Weighted { attribute }));
         }
     }
     Ok(io)
+}
+
+/// Conservatively true when `inst` overwrites every bit of each destination
+/// VGPR in active lanes (no partial-word SDWA, no DPP lane masking, no 16-bit
+/// half-preserving dst write, no cross-lane partial update).
+fn full_vgpr_overwrite(inst: &Inst) -> bool {
+    let name = inst.name();
+    match &inst.fields {
+        Fields::Vintrp { .. } => {
+            matches!(name, "v_interp_p1_f32" | "v_interp_p2_f32" | "v_interp_mov_f32")
+        }
+        Fields::Valu(v) => {
+            if v.dpp.is_some()
+                || v.sdwa.as_ref().is_some_and(|s| s.dst_sel != 6)
+                || (v.opsel & 8) != 0
+                || name.starts_with("v_writelane")
+                || name.starts_with("v_movrel")
+                || name.starts_with("v_permlane")
+            {
+                return false;
+            }
+            if matches!(name, "v_interp_p1ll_f16" | "v_interp_p1lv_f16")
+                || name.starts_with("v_pk_")
+                || name.starts_with("v_cvt_pk")
+                || name.starts_with("v_cvt_f32_")
+                || name.starts_with("v_cvt_u32_")
+                || name.starts_with("v_cvt_i32_")
+                || name.starts_with("v_dot")
+            {
+                return true;
+            }
+            !name.ends_with("_f16")
+                && !name.ends_with("_u16")
+                && !name.ends_with("_i16")
+                && !name.ends_with("_b16")
+                && !name.contains("_f16_")
+                && !name.contains("_u16_")
+                && !name.contains("_i16_")
+                && !name.contains("_b16_")
+        }
+        Fields::Image { d16, tfe, lwe, .. } => !*d16 && !*tfe && !*lwe,
+        Fields::Buffer { tfe, .. } => !*tfe && !name.contains("_d16") && !name.contains("atomic"),
+        Fields::Flat { .. } | Fields::Ds { .. } => {
+            !name.contains("_d16") && !name.contains("atomic")
+        }
+        _ => false,
+    }
 }
 
 /// A geometry program's LDS reads and writes and its messages (see the
@@ -1193,5 +1389,109 @@ mod tests {
                 (3, Input::Position(1)),
             ]
         );
+    }
+
+    #[test]
+    fn f16_interp_scratch_overwrite_does_not_force_weighted() {
+        let fp16_in = PsInput {
+            fp16: true,
+            ..TEXCOORD
+        };
+        let run = |words: &[u32]| {
+            let p = program(words);
+            let st = crate::structure::structure(&p).unwrap();
+            raise_with(&p, &pixel(vec![fp16_in], 2), Some(&st)).unwrap()
+        };
+        // `v_interp_p1ll_f16 v5, v0, attr0.x` (op 0x342, src0=attr0.x(0), src1=v0(256))
+        // `v_interp_p2_f16 v6, v1, attr0.x, v5` (op 0x35a, dst=v6 != v5, src0=0, src1=v1(257), src2=v5(261))
+        let p1ll = [0xD742_0005, 0x0002_0000];
+        let p2 = [0xD75A_0006, (257 << 9) | (261 << 18)];
+        // Case 1: full 32-bit overwrite of scratch v5 under the same EXEC mask -> single Interpolated, 0 Weighted.
+        let io_clean = run(&[
+            p1ll[0],
+            p1ll[1],
+            p2[0],
+            p2[1],
+            0x7E0A_0280, // v_mov_b32 v5, 0
+            S_ENDPGM,
+        ]);
+        assert_eq!(io_clean.interps.len(), 1, "{:?}", io_clean.interps);
+        assert!(matches!(io_clean.interps[0].1, Interp::Interpolated { .. }));
+
+        // Case 2: real operand read of v5 -> MUST keep Interp::Weighted on p1ll.
+        let io_read = run(&[
+            p1ll[0],
+            p1ll[1],
+            p2[0],
+            p2[1],
+            0x7E0E_0305, // v_mov_b32 v7, v5
+            S_ENDPGM,
+        ]);
+        assert!(
+            io_read
+                .interps
+                .iter()
+                .any(|(_, i)| matches!(i, Interp::Weighted { .. })),
+            "real read of first half must still produce Interp::Weighted: {:?}",
+            io_read.interps
+        );
+
+        // Case 3: overwrite of v5 under a narrower EXEC mask followed by restoring EXEC
+        // and reading v5 -> inactive lanes observe p1ll, MUST keep Interp::Weighted!
+        let io_narrow = run(&[
+            p1ll[0],
+            p1ll[1],
+            p2[0],
+            p2[1],
+            0x7D88_0084, // v_cmp_gt_u32 vcc_lo, 4, v0
+            0xBE86_3C6A, // s_and_saveexec_b32 s6, vcc_lo
+            0x7E0A_0280, // v_mov_b32 v5, 0 (under narrowed EXEC!)
+            0x887E_067E, // s_or_b32 exec_lo, exec_lo, s6 (restore EXEC)
+            0x7E0E_0305, // v_mov_b32 v7, v5 (reads v5 in restored lanes!)
+            S_ENDPGM,
+        ]);
+        assert!(
+            io_narrow
+                .interps
+                .iter()
+                .any(|(_, i)| matches!(i, Interp::Weighted { .. })),
+            "partial-EXEC overwrite later read must preserve Interp::Weighted: {:?}",
+            io_narrow.interps
+        );
+
+        // Case 4: scratch v5 flows into a merge phi (one arm overwrites v5, the other
+        // does not) and is then fully overwritten after the merge -> single Interpolated, 0 Weighted.
+        let io_phi_dead = run(&[
+            p1ll[0],
+            p1ll[1],
+            p2[0],
+            p2[1],
+            0xBF06_8000, // s_cmp_eq_u32 s0, 0
+            0xBF85_0001, // s_cbranch_scc1 -> merge (skip overwrite in one arm)
+            0x7E0A_0281, // v_mov_b32 v5, 1
+            0x7E0A_0280, // merge: v_mov_b32 v5, 0 (full 32-bit overwrite of phi(v5))
+            0x7E0E_0305, // v_mov_b32 v7, v5 (reads 0, never p1ll)
+            S_ENDPGM,
+        ]);
+        assert_eq!(io_phi_dead.interps.len(), 1, "{:?}", io_phi_dead.interps);
+        assert!(matches!(io_phi_dead.interps[0].1, Interp::Interpolated { .. }));
+
+        // Case 5: overwrite of v5 under a narrower EXEC mask, read ONLY inside that
+        // same narrowed EXEC mask, then EXEC restored with no further read of v5 ->
+        // p1ll is never observed in any active lane -> single Interpolated, 0 Weighted.
+        let io_narrow_dead = run(&[
+            p1ll[0],
+            p1ll[1],
+            p2[0],
+            p2[1],
+            0x7D88_0084, // v_cmp_gt_u32 vcc_lo, 4, v0
+            0xBE86_3C6A, // s_and_saveexec_b32 s6, vcc_lo
+            0x7E0A_0280, // v_mov_b32 v5, 0 (overwrites v5 in narrowed EXEC)
+            0x7E0E_0305, // v_mov_b32 v7, v5 (reads v5 ONLY inside narrowed EXEC -> 0!)
+            0x887E_067E, // s_or_b32 exec_lo, exec_lo, s6 (restore EXEC; v5 dead after)
+            S_ENDPGM,
+        ]);
+        assert_eq!(io_narrow_dead.interps.len(), 1, "{:?}", io_narrow_dead.interps);
+        assert!(matches!(io_narrow_dead.interps[0].1, Interp::Interpolated { .. }));
     }
 }
