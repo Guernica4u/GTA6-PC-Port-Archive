@@ -336,6 +336,9 @@ impl Flow {
 /// `VICTORY_DSP_CONVOLUTION`, `bypass` is [`reverb_bypass`] (both explicit so
 /// the tests need no environment).
 fn convolution_work(desc: &StreamDesc, id: u32, mode: Mode, bypass: bool) -> Work {
+    if bypass {
+        return Work::Dry;
+    }
     let (options, frames, channels, ir_floats, ir) = (
         desc.options,
         desc.frames,
@@ -362,29 +365,22 @@ fn convolution_work(desc: &StreamDesc, id: u32, mode: Mode, bypass: bool) -> Wor
         Mode::Dry | Mode::Silent => None,
     };
     let max_taps = (max_ir_seconds() * RATE) as usize;
-    let work = if bypass {
-        // The reverb block: its sound passes through unconvolved rather than
-        // costing the convolution's CPU (VICTORY_REVERB_BYPASS).
-        Work::Dry
-    } else {
-        match (mode, layout) {
-            (Mode::Silent, _) => Work::Silence,
-            (_, Some(layout)) if !ir.is_empty() => Work::Convolve(Box::new(Convolver::new(
-                ir,
-                ir_channels,
-                layout,
-                p,
-                channels as usize,
-                max_taps,
-            ))),
-            // Unrecognised: the sound goes through unconvolved rather than
-            // silencing everything on the submix.
-            _ => Work::Dry,
-        }
+    let work = match (mode, layout) {
+        (Mode::Silent, _) => Work::Silence,
+        (_, Some(layout)) if !ir.is_empty() => Work::Convolve(Box::new(Convolver::new(
+            ir,
+            ir_channels,
+            layout,
+            p,
+            channels as usize,
+            max_taps,
+        ))),
+        // Unrecognised: the sound goes through unconvolved rather than
+        // silencing everything on the submix.
+        _ => Work::Dry,
     };
     let (what, partitions) = match &work {
         Work::Silence => ("silence", 0),
-        Work::Dry if bypass => ("dry (reverb bypass)", 0),
         Work::Dry => ("dry", 0),
         Work::Convolve(c) => ("convolved", c.partitions()),
     };
@@ -416,7 +412,7 @@ fn convolution_work(desc: &StreamDesc, id: u32, mode: Mode, bypass: bool) -> Wor
     } else {
         log!(debug);
     }
-    if !bypass && mode == Mode::Auto && analysis.layout.is_none() && id < LOGGED_ACTIVATIONS {
+    if mode == Mode::Auto && analysis.layout.is_none() && id < LOGGED_ACTIVATIONS {
         tracing::warn!(
             stream = id,
             finite = analysis.finite,
