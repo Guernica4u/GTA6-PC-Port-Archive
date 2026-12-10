@@ -25,8 +25,8 @@ using System.Xml;
 [assembly: AssemblyTitle("GTA VI Launcher")]
 [assembly: AssemblyDescription("Runs your game dump through the PC port runtimes")]
 [assembly: AssemblyProduct("GTA VI Launcher")]
-[assembly: AssemblyVersion("1.11.0.0")]
-[assembly: AssemblyFileVersion("1.11.0.0")]
+[assembly: AssemblyVersion("1.12.0.0")]
+[assembly: AssemblyFileVersion("1.12.0.0")]
 
 // One runtime project, as the archive's site describes it.
 class Runtime
@@ -72,17 +72,21 @@ class Runtime
         get
         {
             var b = Known;
-            return Path.Combine(Dir, @"target\release\" + (b != null ? b[0] : Key == "xcl" ? "xcl.exe" : Key == "kelvaroq" ? "kelvaroq.exe" : "victory.exe"));
+            if (Key == "leonida-new") return Path.Combine(Dir, @"d3d12\target\diag\leonida.exe"); // its own build script makes the diag profile, and its play script runs that
+            return Path.Combine(Dir, @"target\release\" + (b != null ? b[0] : Key == "xcl" ? "xcl.exe" : Key == "kelvaroq" ? "kelvaroq.exe" :
+                Key == "larp" ? "larp.exe" : Key == "revictory-rdna3" ? "ReVictory-RDNA3.exe" : "victory.exe"));
         }
     }
     public bool Installed { get { return File.Exists(Exe); } }
     public bool Ready { get { return Release != null; } } // installs by download, no git or Rust
+    public bool LinuxOnly { get { return Key == "victory-xmem"; } } // a patched Linux AMD driver (RADV) does its work
 
     // The console command that installs it; null when the launcher can't.
     public string Install
     {
         get
         {
+            if (LinuxOnly) return null;
             if (Release == null)
             {
                 string clone = Directory.Exists(Dir) ? "" :
@@ -117,7 +121,11 @@ class Runtime
             if (Key == "dexnom") // its BCPack tables are fetched and hash-checked first
                 return "powershell -NoProfile -ExecutionPolicy Bypass -File Initialize-FormatTables.ps1 && cargo build --locked --release -p victory --features diagnostics --bins";
             if (Key == "victory-7900xtx") return "cargo build --locked --release -p victory --features diagnostics"; // its play.ps1 -Build release
-            if (Key == "cool-fox" || Key == "victory-nvidia") return "cargo build --release --locked -p victory";
+            if (Key == "cool-fox" || Key == "victory-nvidia" || Key == "foxhound") return "cargo build --release --locked -p victory";
+            if (Key == "revictory") return "cargo build --locked --release -p victory"; // its play.ps1 -Build release
+            // larp builds its replacement shaders into target\shader-replace too, where target\release\larp.exe finds them.
+            if (Key == "larp" || Key == "revictory-rdna3") return "cargo build --release -p larp";
+            if (Key == "leonida-new") return "powershell -NoProfile -ExecutionPolicy Bypass -File d3d12\\scripts\\build-nvidia.ps1";
             // Its CLI, then its native engine (fetches its pinned VIctory, patches it, puts kelvaroq-engine.exe in target\release\native).
             if (Key == "kelvaroq") return "cargo build --release --locked && python scripts\\build_native.py";
             return "cargo build --release -p victory";
@@ -135,14 +143,19 @@ class Runtime
         // victory-play.exe's flags; not victory-play itself, which forces saves into target\release\state inside the repo and victory refuses that.
         if (Key == "dexnom") return exe + "run \"" + game + "\" --execute --console series-x --unimplemented trap";
         // Its play.ps1 sets the tuned VICTORY_* switches and keeps our paths; exit with victory's code so a failure stays readable.
-        if (Key == "victory-7900xtx")
+        if (Key == "larp") return exe + "run \"" + game + "\" --execute --console series-x";
+        if (Key == "revictory-rdna3") // its play.ps1 sets larp's switches and its data folder, as its own launcher's Play
+            return "powershell -NoProfile -ExecutionPolicy Bypass -Command \"& '" + Path.Combine(Dir, @"scripts\play.ps1") + "' -Exe '" + game + "'; exit $LASTEXITCODE\"";
+        if (Key == "leonida-new")
+            return "powershell -NoProfile -ExecutionPolicy Bypass -Command \"& '" + Path.Combine(Dir, @"scripts\play-d3d12.ps1") + "' -Game '" + Path.GetDirectoryName(game) + "'; exit $LASTEXITCODE\"";
+        if (Key == "victory-7900xtx" || Key == "revictory")
             return "powershell -NoProfile -ExecutionPolicy Bypass -Command \"& '" + Path.Combine(Dir, @"scripts\play.ps1") + "' -Exe '" + game + "' -Build release; exit $LASTEXITCODE\"";
         // Its launcher sets the RTX-tested Series S settings and runs target\release\victory.exe on VICTORY_GAME_DIR's game_scarlett_master.exe.
         if (Key == "cool-fox") return "\"" + Path.Combine(Dir, "Play-VIctory.cmd") + "\" pareto-residency";
         if (Key == "kelvaroq") return exe + "play \"" + game + "\"";
         // Its play-nvidia.ps1: Series X, 1440p, DLSS Quality (when Get-NVIDIA-DLSS.cmd was run, else the game's own upscaling).
-        if (Key == "victory-nvidia")
-            return "powershell -NoProfile -ExecutionPolicy Bypass -Command \"& '" + Path.Combine(Dir, @"scripts\play-nvidia.ps1") + "' -Exe '" + game + "'; exit $LASTEXITCODE\"";
+        if (Key == "victory-nvidia" || Key == "foxhound") // VIctory-NVIDIA's play-nvidia.ps1 is foxhound's play-foxhound.ps1
+            return "powershell -NoProfile -ExecutionPolicy Bypass -Command \"& '" + Path.Combine(Dir, Key == "foxhound" ? @"scripts\play-foxhound.ps1" : @"scripts\play-nvidia.ps1") + "' -Exe '" + game + "'; exit $LASTEXITCODE\"";
         return exe + "run \"" + game + "\" --execute";
     }
 }
@@ -154,12 +167,13 @@ static class Launcher
     public static readonly string Settings = Path.Combine(Here, "launcher.txt");
     public const string Archive = "https://github.com/Guernica4u/GTA6-PC-Port-Archive.git";
     const string ArchiveSite = "https://raw.githubusercontent.com/Guernica4u/GTA6-PC-Port-Archive/main/docs/index.html";
-    static readonly string[] Wanted = { "ztrx", "hyphenn", "victory-fork", "victory", "xcl", "cool-fox", "kelvaroq", "victory-nvidia", "belobug", "victory-7900xtx" }; // the user's picks: Zettrox, Hyphen (renamed), VIctory, xcl, cool_fox, Kelvaroq, VIctory-NVIDIA, Belobug, 7900XTX; kept even once gone or unpinned
+    static readonly string[] Wanted = { "ztrx", "hyphenn", "victory-fork", "victory", "xcl", "cool-fox", "kelvaroq", "victory-nvidia", "belobug", "victory-7900xtx",
+        "larp", "revictory-rdna3", "victory-xmem", "revictory", "foxhound", "leonida-new" }; // the user's picks, plus every project the site adds; kept even once gone or unpinned
     public const string Repo = "https://github.com/Guernica4u/GTA6-PC-Port-Archive"; // the site's ${REPO}
     static readonly string[] Excluded = { "anyxboxx" }; // the user doesn't want it, even when it ranks
     static readonly Dictionary<string, string> Names = new Dictionary<string, string>
     {
-        { "hyphenn", "Hyphen" }, { "victory-fork", "Hyphen" }, { "dexnom", "DexNom" }, { "belobug", "Belobug" }, { "victory-7900xtx", "7900XTX" },
+        { "hyphenn", "Hyphen" }, { "victory-fork", "Hyphen" }, { "dexnom", "DexNom" }, { "belobug", "Belobug" }, { "victory-7900xtx", "7900XTX" }, { "larp", "LarpCity" },
     }; // cool_fox :CGBJ and NEWEST CGBJ private keep the site's names, as the user asked
     // The cards each is made for, where the site doesn't say: from their READMEs (ztrx: NVIDIA RTX only; VIctory tested on an RX 6700 XT; xcl developed on RDNA4).
     static readonly Dictionary<string, string> Gpus = new Dictionary<string, string> { { "ztrx", "nvidia" }, { "victory", "amd" }, { "xcl", "amd" } };
@@ -235,10 +249,15 @@ static class Launcher
         return pick;
     }
 
-    // Offline fallback: the archive on 28 Nov 2026: cool_fox :CGBJ (private, with two ready-made builds) first, VIctory-NVIDIA second,
-    // Kelvaroq third; Belobug and 7900XTX were taken off GitHub.
+    // Offline fallback: the archive on 10 Dec 2026: LarpCity first, ReVictory-RDNA3 second, VIctory xmem (Linux) third.
     const string Builtin =
-        "  \"cool-fox\": { repo: \"codec-d/cool_fox\", gone: \"26 Nov 2026\", private: true, name: \"cool_fox :CGBJ\", gpu: \"amd\", top: 1, branch: \"cool-fox\", reached: 5,\n" +
+        "  larp: { repo: \"gamingwithhomie/larp\", name: \"larp\", gpu: \"nvidia amd\", top: 1, branch: \"larp\", reached: 5, note: \"Plays in the world; about 10 GB of RAM.\" },\n" +
+        "  \"revictory-rdna3\": { repo: \"VGLALALA/ReVictory-RDNA3\", name: \"ReVictory-RDNA3\", gpu: \"nvidia amd\", top: 2, branch: \"revictory-rdna3\", reached: 5, note: \"About 30 fps in a busy town on an RX 7900 XTX at 4K with FSR.\" },\n" +
+        "  \"victory-xmem\": { repo: \"lobomfz/VIctory-xmem\", name: \"VIctory xmem\", gpu: \"amd\", top: 3, branch: \"victory-xmem\", reached: 5, note: \"Linux with a patched AMD driver: 35-45 fps in the world on an RX 9070 XT.\" },\n" +
+        "  revictory: { repo: \"ReTerryDavis/ReVIctory\", name: \"ReVIctory\", gpu: \"amd\", top: 4, branch: \"revictory\", reached: 5, note: \"25-30 fps while driving on an RX 9070 XT.\" },\n" +
+        "  \"leonida-new\": { repo: \"ProjectLeonida/mandy\", name: \"mandy\", gpu: \"amd nvidia\", top: 5, branch: \"leonida-new\", reached: 5, note: \"Open world at 16-18 fps on an RTX 4060 Ti, 14-16 fps on an RX 6800.\" },\n" +
+        "  foxhound: { repo: \"readmet3xt-lab/foxhound\", name: \"foxhound\", gpu: \"nvidia amd\", top: 6, branch: \"foxhound\", reached: 5, note: \"About 30 fps through a 26-minute run on a 12 GB RTX card.\" },\n" +
+        "  \"cool-fox\": { repo: \"codec-d/cool_fox\", gone: \"26 Nov 2026\", private: true, name: \"cool_fox :CGBJ\", gpu: \"amd\", top: 7, branch: \"cool-fox\", reached: 5,\n" +
         "    builds: [\n" +
         "      { label: \"willy build 30e54b4 (newest)\", url: `${REPO}/releases/download/cgbj-willy-30e54b4/victory-cool_fox-willy.zip` },\n" +
         "      { label: \"pareto-residency build (Defender flags it)\", url: `${REPO}/releases/download/cgbj-pareto-residency/cool_fox-pareto-residency-windows-x64.zip` },\n" +
@@ -246,11 +265,11 @@ static class Launcher
         "    note: \"Newest build: about 30 fps median on an RTX 4090, 60 fps cap, keyboard and mouse, memory peak about 27 GB.\" },\n" +
         "  \"victory-7900xtx\": { repo: \"avatarmanz/VIctory-7900XTX\", gone: \"27 Nov 2026\", name: \"VIctory-7900XTX\", gpu: \"amd\", branch: \"victory-7900xtx\", reached: 5, note: \"Prologue and first mission at 13-22 fps. Needs about 64 GB of RAM.\" },\n" +
         "  ztrx: { repo: \"Zettrox/ztrx\", gone: \"25 Nov 2026\", name: \"ztrx\", branch: \"ztrx\", reached: 5, note: \"The prologue is playable. NVIDIA only.\" },\n" +
-        "  hyphenn: { repo: \"fxceless/victory-fork\", name: \"hyphenn\", gpu: \"nvidia\", top: 5, branch: \"hyphenn\", reached: 4, note: \"First gameplay scene at 2-4 fps.\" },\n" +
-        "  dexnom: { repo: \"DexNom/VIctory\", name: \"DexNom Runtime\", gpu: \"amd\", top: 4, branch: \"dexnom\", reached: 4, note: \"VIctory fork tuned on Radeon, experimental ray tracing.\" },\n" +
+        "  hyphenn: { repo: \"fxceless/victory-fork\", name: \"hyphenn\", gpu: \"nvidia\", top: 11, branch: \"hyphenn\", reached: 4, note: \"First gameplay scene at 2-4 fps.\" },\n" +
+        "  dexnom: { repo: \"DexNom/VIctory\", name: \"DexNom Runtime\", gpu: \"amd\", top: 10, branch: \"dexnom\", reached: 4, note: \"VIctory fork tuned on Radeon, experimental ray tracing.\" },\n" +
         "  belobug: { repo: \"Belobug/VIctory-Belobug-AMD\", gone: \"27 Nov 2026\", name: \"VIctory-Belobug-AMD\", gpu: \"amd\", branch: \"belobug\", reached: 4, note: \"The world renders lit at 5-7 fps on an RX 9070 XT.\" },\n" +
-        "  kelvaroq: { repo: \"stellarr-studio/kelvaroq\", name: \"Kelvaroq\", gpu: \"nvidia\", top: 3, branch: \"kelvaroq\", reached: 5, note: \"Plays the prologue at about 10 fps at 4K on an RTX 5080.\" },\n" +
-        "  \"victory-nvidia\": { repo: \"trustno1-coder/VIctory-NVIDIA\", name: \"VIctory-NVIDIA\", gpu: \"nvidia\", top: 2, branch: \"victory-nvidia\", reached: 5, note: \"Opening rooms at 26-30 fps on an RTX 5070 with DLSS. Needs 32 GB of RAM.\" },\n" +
+        "  kelvaroq: { repo: \"stellarr-studio/kelvaroq\", name: \"Kelvaroq\", gpu: \"nvidia\", top: 9, branch: \"kelvaroq\", reached: 5, note: \"Plays the prologue at about 10 fps at 4K on an RTX 5080.\" },\n" +
+        "  \"victory-nvidia\": { repo: \"trustno1-coder/VIctory-NVIDIA\", name: \"VIctory-NVIDIA\", gpu: \"nvidia\", top: 8, branch: \"victory-nvidia\", reached: 5, note: \"Opening rooms at 26-30 fps on an RTX 5070 with DLSS. Needs 32 GB of RAM.\" },\n" +
         "  victory: { repo: \"Marvisak/VIctory\", name: \"VIctory\", branch: \"victory\", reached: 3, note: \"Menus and the world intro.\" },\n" +
         "  xcl: { repo: \"ivall/xcl\", name: \"xcl\", branch: \"xcl\", reached: 2, note: \"Its own code, not VIctory. Menus at 30 fps; gameplay not reached yet.\" },\n";
 
@@ -373,7 +392,7 @@ static class Launcher
             "  tuxbox: { repo: \"brcly/TuxBox\", name: \"TuxBox\", branch: \"tuxbox\", reached: 2 },\n" +
             "  \"leonida-old\": { repo: \"x/L\", gone: \"23 Nov 2026\", name: \"Leonida\", reached: 9 },\n";
         var keys = string.Join(",", Choose(ParseArchive(site)).Select(r => r.Key + r.Rank).ToArray());
-        if (keys != "cool-fox1,victory-nvidia2,kelvaroq3,hyphenn0,victory-7900xtx0,ztrx0,belobug0,victory0,xcl0") return 5;
+        if (keys != "larp1,revictory-rdna32,victory-xmem3,revictory0,leonida-new0,foxhound0,cool-fox0,victory-nvidia0,kelvaroq0,hyphenn0,victory-7900xtx0,ztrx0,belobug0,victory0,xcl0") return 5;
         // The download picker: ready-made builds install by download with their pinned checksum and start through their
         // own script; the last choice builds from source. A release-only entry is one build, no source.
         var all = ParseArchive(Builtin);
@@ -388,7 +407,7 @@ static class Launcher
         var one = ParseArchive("  solo: { saved: \"x\", name: \"Solo\", release: \"${REPO}/releases/download/t/cool_fox-pareto-residency-windows-x64.zip\" },\n")[0];
         if (one.Choices != 1 || one.SourceToo || !one.Install.Contains("DF748C62") || !one.Release.StartsWith(Repo + "/releases/")) return 13;
         foreach (var r in Choose(ParseArchive(Builtin))) // every runtime installs into runtimes\<dir>\target\release
-            if (!r.Exe.StartsWith(Path.Combine(r.Dir, @"target\release\")) || !r.Dir.StartsWith(Path.Combine(Here, "runtimes") + @"\")) return 9;
+            if (!r.Exe.StartsWith(Path.Combine(r.Dir, r.Key == "leonida-new" ? @"d3d12\target\diag\" : @"target\release\")) || !r.Dir.StartsWith(Path.Combine(Here, "runtimes") + @"\")) return 9;
         if (Choose(ParseArchive(Builtin)).First(r => r.Key == "hyphenn").Name != "Hyphen") return 6;
         var kel = all.First(r => r.Key == "kelvaroq");
         if (!kel.Exe.EndsWith(@"runtimes\kelvaroq\target\release\kelvaroq.exe") || !kel.Run(@"C:\g\game.exe").EndsWith(@"kelvaroq.exe"" play ""C:\g\game.exe""") ||
@@ -397,9 +416,16 @@ static class Launcher
         var nl = NewestLauncher("[{\"tag_name\": \"cgbj-willy-30e54b4\"}, {\"tag_name\":\"launcher-v1.9.0\"}, {\"tag_name\": \"launcher-v1.10.1\"}, {\"tag_name\": \"launcher\"}]");
         if (nl == null || nl.ToString() != "1.10.1" || !(new Version("1.10.2") > Version || Version >= nl) ||
             !all.First(r => r.Key == "kelvaroq").Update.EndsWith("git fetch --depth 1 origin kelvaroq/main && git reset -q --hard FETCH_HEAD && " + all.First(r => r.Key == "kelvaroq").Build)) return 16;
+        // The new tools: how each is built and started; VIctory xmem is Linux only.
+        var chosen = Choose(ParseArchive(Builtin)); Func<string, Runtime> rk = k => chosen.First(r => r.Key == k);
+        if (!rk("larp").Exe.EndsWith(@"target\release\larp.exe") || !rk("larp").Run(@"C:\g\game.exe").EndsWith(@"run ""C:\g\game.exe"" --execute --console series-x") ||
+            !rk("revictory-rdna3").Exe.EndsWith("ReVictory-RDNA3.exe") || !rk("revictory-rdna3").Run(@"C:\g\game.exe").Contains(@"scripts\play.ps1' -Exe 'C:\g\game.exe'") ||
+            !rk("revictory").Run(@"C:\g\game.exe").Contains("-Build release") || !rk("foxhound").Run(@"C:\g\game.exe").Contains("play-foxhound.ps1") ||
+            !rk("leonida-new").Run(@"C:\g\game.exe").Contains(@"play-d3d12.ps1' -Game 'C:\g'") || !rk("leonida-new").Build.Contains("build-nvidia.ps1") ||
+            rk("victory-xmem").Install != null || !rk("victory-xmem").LinuxOnly || rk("larp").Name != "LarpCity") return 17;
         // Every runtime says which cards it's made for: the site's gpu, else the launcher's own list.
         if (string.Join(",", Choose(ParseArchive(Builtin)).Select(r => r.Key + ":" + r.Gpu).ToArray()) !=
-            "cool-fox:amd,victory-nvidia:nvidia,kelvaroq:nvidia,hyphenn:nvidia,victory-7900xtx:amd,ztrx:nvidia,belobug:amd,victory:amd,xcl:amd") return 14;
+            "larp:nvidia amd,revictory-rdna3:nvidia amd,victory-xmem:amd,revictory:amd,leonida-new:amd nvidia,foxhound:nvidia amd,cool-fox:amd,victory-nvidia:nvidia,kelvaroq:nvidia,hyphenn:nvidia,victory-7900xtx:amd,ztrx:nvidia,belobug:amd,victory:amd,xcl:amd") return 14;
 
         // Opus packet lengths: 20 ms CELT, 2x10 ms SILK, 3x20 ms CELT (code 3, count in byte 2).
         if (OpusDecoder.Samples(new byte[] { 0xF8 }, 0, 1) != 960 || OpusDecoder.Samples(new byte[] { 0x01 }, 0, 1) != 960 ||
@@ -424,6 +450,7 @@ class LauncherForm : Form
 
     string exe, title, hover, state = "", runtimeKey; // state: "", "installing", "updating", "running"
     HashSet<string> outdated = new HashSet<string>(); // runtime folders with new code in the archive
+    int scroll; // the Conversion list's first row shown
     Version newer; // a newer launcher release, once GitHub says so
     bool muted, moving, musicBusy;
     int tab, song; // tab: 0 Launcher, 1 Conversion, 2 Settings; song: index into GameMusic.Songs
@@ -639,6 +666,12 @@ class LauncherForm : Form
 
     protected override void OnMouseLeave(EventArgs e) { hover = null; tip.Hide(this); Invalidate(); }
 
+    protected override void OnMouseWheel(MouseEventArgs e)
+    {
+        base.OnMouseWheel(e);
+        if (tab == 1) { scroll -= Math.Sign(e.Delta) * Math.Max(1, Math.Abs(e.Delta) / 120); Invalidate(); } // ConversionPage clamps it
+    }
+
     protected override void OnMouseClick(MouseEventArgs e)
     {
         try
@@ -723,7 +756,12 @@ class LauncherForm : Form
         if (rt.Installed) { Start(rt); return; }
 
         string install = rt.Install;
-        if (install == null) { Launcher.Error("The launcher can't install " + rt.Name + " yet."); return; }
+        if (install == null)
+        {
+            Launcher.Error(rt.LinuxOnly ? rt.Name + " runs on Linux only: its speed comes from a patched AMD driver (RADV) there. Pick another tool on Windows."
+                : "The launcher can't install " + rt.Name + " yet.");
+            return;
+        }
         string ask = rt.Ready
             ? rt.Name + " (" + rt.ChoiceLabel + ") isn't installed yet. Download this ready-made build from the archive now?\n\n" +
               "Its exe isn't signed, and antivirus may flag or remove it. The launcher checks the download against the archive's checksum and runs nothing that doesn't match."
@@ -1151,7 +1189,7 @@ class LauncherForm : Form
 
                 // The chosen conversion tool: its name and the cards it's made for. The Conversion tab picks another.
                 int nw = TextRenderer.MeasureText(cur.Name, pillF).Width;
-                var r = new Rectangle(x, h - S(80), nw + S(18) + (cur.Gpu != null ? GpuW() + S(4) : 0), S(34));
+                var r = new Rectangle(x, h - S(80), nw + S(18) + (cur.Gpu != null ? GpuSetW(cur.Gpu) + S(4) : 0), S(34));
                 using (var path = Rounded(r, r.Height / 2))
                 using (var b = new SolidBrush(Color.FromArgb(235, 255, 255, 255)))
                     g.FillPath(b, path);
@@ -1174,13 +1212,18 @@ class LauncherForm : Form
     {
         TextRenderer.DrawText(g, "CONVERSION TOOL", tagF, new Point(x, S(52)), Accent);
         TextRenderer.DrawText(g, "The PC port runtime PLAY runs the game with. #1 to #3 are the archive's current top 3.", pathF, new Point(x, S(74)), muted2);
-        int y = S(108), rw = w - x - S(40);
+        int y0 = S(108), rw = w - x - S(40);
         var mid = TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis;
-        // Rows shrink to fit the window. shortcut: no scrolling; past ~10 runtimes rows get too thin, add a scroll offset then.
-        int step = Math.Min(S(56), (ClientSize.Height - y - S(12)) / Math.Max(1, runtimes.Count));
+        // Fixed-height rows; the mouse wheel scrolls them a whole row at a time when they don't all fit
+        // (whole rows, since TextRenderer ignores a clip and half rows would spill over the heading).
+        int step = S(52);
+        var view = new Rectangle(x, y0, rw, Math.Max(0, ClientSize.Height - y0 - S(12)));
+        int fits = Math.Max(1, (view.Height + S(6)) / step), maxScroll = Math.Max(0, runtimes.Count - fits);
+        scroll = Math.Max(0, Math.Min(scroll, maxScroll));
+        int y = y0;
         // The name column fits the longest name (the site's own names, e.g. "NEWEST CGBJ private"), within reason.
         int nameW = Math.Min(S(230), runtimes.Max(rt => TextRenderer.MeasureText(rt.Name, pillF).Width));
-        for (int i = 0; i < runtimes.Count; i++, y += step)
+        for (int i = scroll; i < Math.Min(runtimes.Count, scroll + fits); i++, y += step)
         {
             var rt = runtimes[i];
             var r = new Rectangle(x, y, rw, step - S(6));
@@ -1202,7 +1245,7 @@ class LauncherForm : Form
             if (rt.Rank > 0) TextRenderer.DrawText(g, "#" + rt.Rank, pillF, new Rectangle(r.X + S(16), r.Y, S(40), r.Height), Accent, mid);
             TextRenderer.DrawText(g, rt.Name, pillF, new Rectangle(r.X + S(60), r.Y, nameW, r.Height), fg, mid);
             GpuBadge(g, rt.Gpu, r.X + S(68) + nameW, r.Y + r.Height / 2);
-            int noteL = r.X + S(80) + nameW + GpuW(), noteR = ob.IsEmpty ? r.Right - S(130) : ob.X - S(10);
+            int noteL = r.X + S(80) + nameW + 2 * GpuW() + S(4), noteR = ob.IsEmpty ? r.Right - S(130) : ob.X - S(10);
             TextRenderer.DrawText(g, rt.Note, pathF, new Rectangle(noteL, r.Y, noteR - noteL, r.Height), sub, mid);
             if (!ob.IsEmpty)
             {
@@ -1212,22 +1255,40 @@ class LauncherForm : Form
                 TextRenderer.DrawText(g, rt.ChoiceLabel + "  ▾", smallF, ob, fg, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine);
             }
             bool old = rt.Installed && outdated.Contains(rt.Dir);
-            TextRenderer.DrawText(g, old ? "Update available" : on ? "Selected" : rt.Installed ? "Installed" : "Not installed", smallF,
+            TextRenderer.DrawText(g, old ? "Update available" : on ? "Selected" : rt.Installed ? "Installed" : rt.LinuxOnly ? "Linux only" : "Not installed", smallF,
                 new Rectangle(r.Right - S(126), r.Y, S(110), r.Height), on || old ? Accent : sub, mid | TextFormatFlags.Right);
+        }
+        if (maxScroll > 0) // where the view is in the list
+        {
+            int th = Math.Max(S(30), view.Height * fits / runtimes.Count);
+            var thumb = new Rectangle(view.Right + S(14), view.Y + (view.Height - th) * scroll / maxScroll, S(4), th);
+            using (var path = Rounded(thumb, S(2)))
+            using (var b = new SolidBrush(Color.FromArgb(110, 255, 255, 255)))
+                g.FillPath(b, path);
         }
     }
 
     // NVIDIA green or AMD red tag, left edge at x, centred on cy. Every tag is as wide as "NVIDIA", so the notes line up.
+    // A tool made for both gets both tags, NVIDIA first.
     int GpuW() { return TextRenderer.MeasureText("NVIDIA", smallF).Width + S(12); }
+    int GpuSetW(string gpu)
+    {
+        int n = gpu == null ? 0 : (gpu.Contains("nvidia") ? 1 : 0) + (gpu.Contains("amd") ? 1 : 0);
+        return n == 0 ? 0 : n * GpuW() + (n - 1) * S(4);
+    }
     void GpuBadge(Graphics g, string gpu, int x, int cy)
     {
         if (gpu == null) return;
-        bool nv = gpu == "nvidia";
-        var r = new Rectangle(x, cy - S(11), GpuW(), S(22));
-        using (var path = Rounded(r, S(5)))
-        using (var b = new SolidBrush(nv ? Color.FromArgb(118, 185, 0) : Color.FromArgb(237, 28, 36)))
-            g.FillPath(b, path);
-        TextRenderer.DrawText(g, nv ? "NVIDIA" : "AMD", smallF, r, Color.White, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine);
+        foreach (bool nv in new[] { true, false })
+        {
+            if (!gpu.Contains(nv ? "nvidia" : "amd")) continue;
+            var r = new Rectangle(x, cy - S(11), GpuW(), S(22));
+            using (var path = Rounded(r, S(5)))
+            using (var b = new SolidBrush(nv ? Color.FromArgb(118, 185, 0) : Color.FromArgb(237, 28, 36)))
+                g.FillPath(b, path);
+            TextRenderer.DrawText(g, nv ? "NVIDIA" : "AMD", smallF, r, Color.White, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine);
+            x += GpuW() + S(4);
+        }
     }
 
     void SettingsPage(Graphics g, int x, int w, Color muted2)
@@ -1290,7 +1351,7 @@ class LauncherForm : Form
         using (var b = new SolidBrush(fill))
             g.FillPath(b, path);
         TextRenderer.DrawText(g, label2, label2.Length > 10 ? pillF : playF, playR, Color.White,
-            TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine);
+            TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
     }
 
     static GraphicsPath Rounded(Rectangle r, int rad)
