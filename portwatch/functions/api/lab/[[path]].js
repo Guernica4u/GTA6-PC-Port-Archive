@@ -91,6 +91,14 @@ async function limited(env, what, who) {
   return false;
 }
 
+// For forms that can fail their checks: peek at the limit up front without counting, then count with limited()
+// just before the write, so a rejected try (a bad URL, a short summary) doesn't use up the day. Until 2026-12-10
+// mod-submit counted every click, and a developer who hadn't submitted anything was told "3 per day".
+async function atLimit(env, what, who) {
+  const row = await env.LAB_DB.prepare('SELECT n, reset_at FROM rate WHERE key = ?').bind(`${what}:${who}`).first();
+  return Boolean(row && row.reset_at >= Date.now() && row.n >= LIMITS[what][0]);
+}
+
 // Writes from a page must come from the Lab itself, as JSON: that stops other sites posting with the tester's cookie.
 function badOrigin(req, env) {
   const want = env.LAB_ORIGIN || new URL(req.url).origin;
@@ -1042,7 +1050,7 @@ async function modFlag(req, env, user, ctx) {
 async function modSubmit(req, env, user) {
   if (user.untrusted) return fail(403, 'Your account is restricted from submitting mods.');
   await ensureMods(env);
-  if (await limited(env, 'modSubmit', user.id)) return fail(429, 'You can submit up to 3 mods per day.');
+  if (await atLimit(env, 'modSubmit', user.id)) return fail(429, 'You can submit up to 3 mods per day.');
   const b = await req.json().catch(() => ({}));
   const name = String(b.name || '').trim().slice(0, 60);
   if (name.length < 2) return fail(400, 'Give your mod a name (at least 2 characters).');
@@ -1089,13 +1097,14 @@ async function modSubmit(req, env, user) {
     stmts.push(env.LAB_DB.prepare('INSERT INTO mod_releases (id, mod_id, version, channel, changelog, external_url, sha256, ports_json, published_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
       .bind(`rel-${now.toString(36)}-${Math.random().toString(36).slice(2, 6)}`, id, relVer, 'release', String(b.releaseNotes || '').trim().slice(0, 2000), relUrl, null, JSON.stringify(ports), now));
   }
+  if (await limited(env, 'modSubmit', user.id)) return fail(429, 'You can submit up to 3 mods per day.');
   await env.LAB_DB.batch(stmts);
   return json({ ok: true, id, status: 'pending' });
 }
 
 async function modEdit(req, env, user) {
   await ensureMods(env);
-  if (await limited(env, 'modEdit', user.id)) return fail(429, 'Too many edits today. Try again tomorrow.');
+  if (await atLimit(env, 'modEdit', user.id)) return fail(429, 'Too many edits today. Try again tomorrow.');
   const b = await req.json().catch(() => ({}));
   const modId = String(b.id || '').trim();
   const mod = await env.LAB_DB.prepare('SELECT * FROM mods WHERE id = ?').bind(modId).first();
@@ -1131,6 +1140,7 @@ async function modEdit(req, env, user) {
   const body = b.body !== undefined ? String(b.body).trim().slice(0, 8000) : (existingMeta.body || '');
   // Changing the repo URL on a listed mod sends it back to the review queue to prevent bait-and-switch.
   const nextStatus = repoChanged || (mod.status === 'changes' && b.resubmit) ? 'pending' : mod.status;
+  if (await limited(env, 'modEdit', user.id)) return fail(429, 'Too many edits today. Try again tomorrow.');
   const now = Date.now();
   await env.LAB_DB.batch([
     env.LAB_DB.prepare('UPDATE mods SET name = ?, category = ?, licence = ?, repo = ?, status = ? WHERE id = ?')
@@ -1151,7 +1161,7 @@ async function modEdit(req, env, user) {
 
 async function modRelease(req, env, user) {
   await ensureMods(env);
-  if (await limited(env, 'modRelease', user.id)) return fail(429, 'Too many release updates today.');
+  if (await atLimit(env, 'modRelease', user.id)) return fail(429, 'Too many release updates today.');
   const b = await req.json().catch(() => ({}));
   const modId = String(b.mod || '').trim();
   const mod = await env.LAB_DB.prepare('SELECT id, repo, status FROM mods WHERE id = ?').bind(modId).first();
@@ -1174,6 +1184,7 @@ async function modRelease(req, env, user) {
   const changelog = String(b.changelog || '').trim().slice(0, 3000);
   const sha256 = /^[a-f0-9]{64}$/i.test(String(b.sha256 || '').trim()) ? String(b.sha256).trim().toLowerCase() : null;
   const ports = Array.isArray(b.ports) ? [...new Set(b.ports.map(String))].slice(0, 20) : [];
+  if (await limited(env, 'modRelease', user.id)) return fail(429, 'Too many release updates today.');
   const now = Date.now();
   const id = `rel-${now.toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
   await env.LAB_DB.prepare('INSERT INTO mod_releases (id, mod_id, version, channel, changelog, external_url, sha256, ports_json, published_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
@@ -1185,7 +1196,7 @@ async function modRelease(req, env, user) {
 async function modClaim(req, env, user) {
   if (user.untrusted) return fail(403, 'Your account is restricted from submitting claims.');
   await ensureMods(env);
-  if (await limited(env, 'modClaim', user.id)) return fail(429, 'Too many claim requests today.');
+  if (await atLimit(env, 'modClaim', user.id)) return fail(429, 'Too many claim requests today.');
   const b = await req.json().catch(() => ({}));
   const modId = String(b.mod || '').trim();
   const mod = await env.LAB_DB.prepare("SELECT id, name, repo FROM mods WHERE id = ? AND status = 'listed'").bind(modId).first();
@@ -1196,6 +1207,7 @@ async function modClaim(req, env, user) {
   if (existing) return fail(400, 'You already have a pending claim for this mod.');
   const note = String(b.note || '').trim().slice(0, 400);
   if (note.length < 5) return fail(400, 'Add a short note proving you are the developer (e.g. your GitHub username or link).');
+  if (await limited(env, 'modClaim', user.id)) return fail(429, 'Too many claim requests today.');
   const now = Date.now();
   const token = `portwatch-claim-${Math.random().toString(36).slice(2, 8)}`;
   const id = `clm-${now.toString(36)}-${Math.random().toString(36).slice(2, 6)}`;

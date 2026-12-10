@@ -174,6 +174,25 @@ class DiagnosticsTests(unittest.TestCase):
             self.assertIn("old GPU reset", report.text)
             self.assertFalse(any("GPU reset" in line for line in report.highlights))
 
+    def test_issue_title_prefers_specific_error_to_play_exit(self) -> None:
+        from victory_launcher.core.diagnostics import DiagnosticReport
+
+        exit_line = "=== VIctory Play exited with code 1 ==="
+        error = "wine: Unhandled exception 0xc0000005"
+        report = DiagnosticReport(text="", highlights=[error, exit_line])
+        query = urllib.parse.parse_qs(urllib.parse.urlparse(
+            build_issue_url(report, filename="r.txt")
+        ).query)
+        self.assertIn(error, query["title"][0])
+        self.assertIn(exit_line, query["body"][0])
+        self.assertIn(error, query["body"][0])
+
+        report.highlights = [exit_line]
+        query = urllib.parse.parse_qs(urllib.parse.urlparse(
+            build_issue_url(report, filename="r.txt")
+        ).query)
+        self.assertIn(exit_line, query["title"][0])
+
     def test_issue_url_shrinks_to_fit(self) -> None:
         from victory_launcher.core.diagnostics import DiagnosticReport
 

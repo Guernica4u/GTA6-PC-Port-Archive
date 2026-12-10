@@ -668,6 +668,15 @@ _CURATED: dict[str, SettingMeta] = {
         impacts=("Re-warms pipelines",),
         rewarms_pipelines=True,
     ),
+    "VICTORY_WEATHER": SettingMeta(
+        key="VICTORY_WEATHER",
+        title="Weather",
+        group="Visual Fixes",
+        summary="Varied enables the full dynamic weather cycle instead of story and season restrictions. Requires restart; ignored during benchmark runs and routes.",
+        default_label="Game (stock)",
+        choice_labels={"game": "Game", "varied": "Varied"},
+        impacts=("Restart required",),
+    ),
     "VICTORY_KILL_CONTINUE": SettingMeta(
         key="VICTORY_KILL_CONTINUE",
         title="Fix Frosted-Glass Lines",

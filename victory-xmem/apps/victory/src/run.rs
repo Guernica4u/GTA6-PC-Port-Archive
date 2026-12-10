@@ -449,6 +449,27 @@ pub fn run(
             },
         }
     }
+    // Darner's varied weather is opt-in and never affects benchmark routes.
+    #[cfg(windows)]
+    if execute {
+        use victory_loader::weather::{Patched, asked, apply_classic};
+        match asked() {
+            Ok(false) => {}
+            Err(value) => tracing::warn!(%value, "VICTORY_WEATHER: expected game or varied; weather unchanged"),
+            Ok(true) if victory_core::bench::running() || victory_core::bench::route().is_some() => {
+                tracing::info!("VICTORY_WEATHER: varied weather disabled during benchmark runs and routes");
+            }
+            Ok(true) => {
+                // SAFETY: the title image is mapped and its code has not run.
+                match unsafe { apply_classic(image.base(), image.info()) } {
+                    Patched::Done => println!("weather: varied (Darner / VI-Patch); story and season restrictions disabled"),
+                    Patched::Differs => victory_core::menu::needs_attention("VICTORY_WEATHER", "weather sites do not match this title build"),
+                    Patched::Failed => victory_core::menu::needs_attention("VICTORY_WEATHER", "weather patch failed; original bytes restored"),
+                    Patched::RollbackFailed => anyhow::bail!("weather patch rollback failed; refusing to run a partially patched title"),
+                }
+            }
+        }
+    }
     // The title's LOD and culling settings (VICTORY_LOD_SCALE,
     // VICTORY_SMALL_CULL, VICTORY_VEHICLE_LOD_BIAS; each off without it).
     #[cfg(windows)]

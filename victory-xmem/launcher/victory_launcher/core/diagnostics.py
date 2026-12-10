@@ -49,6 +49,9 @@ _DRM_PANIC_REGISTRATION_RE = re.compile(
 )
 
 
+_PLAY_EXIT_RE = re.compile(r"=== VIctory Play exited with code [1-9][0-9]* ===", re.IGNORECASE)
+
+
 _SYSRQ_HELP_RE = re.compile(r"(?:^|\s)sysrq:\s+HELP\s*:", re.IGNORECASE)
 
 
@@ -342,7 +345,11 @@ def collect_report(
 def build_issue_url(report: DiagnosticReport, *, filename: str) -> str:
     """Prefilled 'new issue' URL: summary table and the first error lines; the file is attached by hand."""
     title = "Crash report: "
-    first = report.highlights[-1] if report.highlights else ""
+    # a launcher exit status is a symptom; prefer an actual preceding error
+    first = next(
+        (line for line in reversed(report.highlights) if not _PLAY_EXIT_RE.fullmatch(line.strip())),
+        report.highlights[-1] if report.highlights else "",
+    )
     title += (first[:80] + "…") if len(first) > 80 else (first or "describe what happened")
 
     def body_for(n_highlights: int) -> str:
@@ -358,7 +365,10 @@ def build_issue_url(report: DiagnosticReport, *, filename: str) -> str:
             "",
         ]
         if n_highlights and report.highlights:
-            lines += ["### First error lines", "```", *report.highlights[-n_highlights:], "```", ""]
+            recent = report.highlights[-n_highlights:]
+            if first and first not in recent:
+                recent = [first, *recent[-(n_highlights - 1):]]
+            lines += ["### First error lines", "```", *recent, "```", ""]
         lines += [
             "### Diagnostic report",
             f"Drag `{filename}` (created by Xmemlauncher) into this box to attach it.",

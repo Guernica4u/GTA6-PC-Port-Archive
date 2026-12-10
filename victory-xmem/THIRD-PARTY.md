@@ -36,3 +36,11 @@ GTA VI NativeDB from ScriptHook VI
 (<https://creativecommons.org/licenses/by/4.0/>), as carried by ViceHook's
 `sdk/inc/natives.h`. The MIT text above covers ViceHook's own code; the
 database is attributed here separately.
+
+## Varied weather
+
+`crates/victory-loader/src/weather.rs` adapts Darner's GPL-3.0 weather module
+(<https://github.com/tyr0nsur/Darner/blob/bd9631f6f85b56dd69a0a4f77074162e67ec26cf/crates/darner-loader/src/weather.rs>), credited there to TrustNo1 / Darner,
+CNF-Larp and ZiZc3's VI-Patch (<https://github.com/ZiZc3/VI-Patch>).
+The six instruction rewrites and their weather arithmetic are retained;
+XMEM adds its configuration, benchmark exclusion and explicit rollback checks.

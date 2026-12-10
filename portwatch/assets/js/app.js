@@ -104,6 +104,15 @@ const IG_PRODUCTS = {
     img: `${IG_CDN}/5653/380x218/red-dead-redemption-2-ultimate-edition-ultimate-edition-pc-game-rockstar-cover.jpg` },
 };
 
+// The GTA VI PS5 key is an EU product: Instant Gaming shows US visitors a 404 for it. They get the PlayStation gift
+// card page instead (sponsor's suggestion), which lists the cards for their own store. `link`, not `path`, so the
+// price script leaves it alone; it has no price, so its button reads "Get the key".
+const IG_PSN_CARDS = { link: 'playstation/gift-cards/', name: 'PlayStation Store gift card', plat: 'PlayStation 5', short: 'PSN card',
+  img: `${IG_CDN}/10595/380x218/playstation-store-gift-card-75-75-card-playstation-4-playstation-5-game-playstation-store-united-states-cover.jpg` };
+// US visitors, told apart by their time zone (no location lookup).
+const US_ZONE = /^(America\/(New_York|Chicago|Denver|Los_Angeles|Phoenix|Anchorage|Juneau|Sitka|Metlakatla|Yakutat|Nome|Adak|Boise|Detroit|Menominee|Indianapolis|Louisville|Indiana\/\w+|Kentucky\/\w+|North_Dakota\/\w+)|Pacific\/Honolulu|US\/\w+)$/;
+const inUS = () => { try { return US_ZONE.test(Intl.DateTimeFormat().resolvedOptions().timeZone || ''); } catch { return false; } };
+
 // The prices start loading with the page: { [Instant Gaming product id]: { price, off } }, fresh ones only.
 const igPrices = fetch(`data/deals.json`, { cache: 'no-cache', signal: AbortSignal.timeout?.(PRICE_WAIT_MS) })
   .then((r) => (r.ok ? r.json() : null))
@@ -255,11 +264,14 @@ async function renderSponsor() {
   if (!lede && !news) return;
   const prices = await igPrices;
   const k = spName;
-  const priceOf = (p) => prices[p.path.split('-')[0]];
+  const priceOf = (p) => (p.path ? prices[p.path.split('-')[0]] : null);
   const igUrl = (path = '') => `${IG}/${IG_STORE[getLang()] || 'en'}/${path}?igr=${IG_REF}`;
   const offChip = (d) => (Number(d?.off) > 0 ? `<span class="${k('off')}">-${Math.round(d.off)}%</span>` : '');
   const money = (n) => new Intl.NumberFormat(locale(), { style: 'currency', currency: 'EUR' }).format(n);
-  const linkAttrs = (href, label) => `href="${esc(href)}" target="_blank" rel="sponsored noopener"${label ? ` aria-label="${esc(label)}"` : ''}`;
+  // No aria-label on the placements or their links: AdGuard Base hid the deal by `aside[aria-label^="Sponsored:"]`
+  // (2026-12). The visible "Sponsored" label and each link's own text name them instead.
+  const linkAttrs = (href) => `href="${esc(href)}" target="_blank" rel="sponsored noopener"`;
+  const ps5 = inUS() ? IG_PSN_CARDS : IG_PRODUCTS.ps5;
   const arrow = '<svg viewBox="0 0 20 20" aria-hidden="true"><path d="M4 10h11m-4.5-4.5L15 10l-4.5 4.5" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
   const head = `<p class="${k('head')}"><img class="${k('logo')}" src="assets/img/instant-gaming-logo.svg" alt="Instant Gaming" width="1218" height="348">` +
     `<span class="${k('ad')}">${esc(t('ig.sponsored'))}</span></p>`;
@@ -272,17 +284,16 @@ async function renderSponsor() {
   if (lede) {
     const btn = (p) => {
       const d = priceOf(p);
-      return `<a class="${k('btn')}" ${linkAttrs(igUrl(p.path), t('ig.buyFor', { game: p.name, plat: p.plat }))}>` +
+      return `<a class="${k('btn')}" ${linkAttrs(igUrl(p.link || p.path))}>` +
         `<span class="${k('btnText')}"><small>${esc(p.short)}</small><b>${d ? esc(money(d.price)) : esc(t('ig.getKey'))}</b></span>` +
         offChip(d) +
         `<span class="${k('go')}">${arrow}</span></a>`;
     };
-    const deal = document.createElement('aside');
+    const deal = document.createElement('div');
     deal.className = k('deal');
-    deal.setAttribute('aria-label', t('ig.aria'));
     deal.innerHTML = head +
       `<p class="${k('pitch')}"><b>${esc(t('ig.dealLead'))}</b> ${esc(t('ig.dealText'))}</p>` +
-      `<div class="${k('buy')}">${btn(IG_PRODUCTS.xbox)}${btn(IG_PRODUCTS.ps5)}</div>`;
+      `<div class="${k('buy')}">${btn(IG_PRODUCTS.xbox)}${btn(ps5)}</div>`;
     lede.after(deal);
   }
 
@@ -290,7 +301,7 @@ async function renderSponsor() {
   if (news) {
     const tile = (p) => {
       const d = priceOf(p);
-      return `<a class="${k('tile')}" ${linkAttrs(igUrl(p.path), t('ig.buyFor', { game: p.name, plat: p.plat }))}>` +
+      return `<a class="${k('tile')}" ${linkAttrs(igUrl(p.link || p.path))}>` +
         `<span class="${k('cover')}"><img src="${esc(p.img)}" alt="" width="380" height="218" loading="lazy" decoding="async" referrerpolicy="no-referrer">` +
         offChip(d) + '</span>' +
         `<span class="${k('tileBody')}"><span class="${k('plat')}">${esc(p.plat)}</span><b class="${k('name')}">${esc(p.name)}</b>` +
@@ -300,7 +311,6 @@ async function renderSponsor() {
       `<div class="${k('tiles')}">${products.map(tile).join('')}</div></div>`;
     const banner = document.createElement('section');
     banner.className = 'wrap section';
-    banner.setAttribute('aria-label', t('ig.aria'));
     banner.innerHTML =
       `<div class="${k('banner')}">` +
         `<div class="${k('sun')}" aria-hidden="true"></div>` +
@@ -309,7 +319,7 @@ async function renderSponsor() {
           `<a class="${k('all')}" ${linkAttrs(igUrl('l/gta6'))}>${esc(t('ig.allDeals'))}${arrow}</a>` +
         '</div>' +
         `<div class="${k('groups')}">` +
-          group(t('ig.consoleGroup'), [IG_PRODUCTS.xbox, IG_PRODUCTS.ps5, IG_PRODUCTS.ultimate]) +
+          group(t('ig.consoleGroup'), [IG_PRODUCTS.xbox, ps5, IG_PRODUCTS.ultimate]) +
           group(t('ig.pcGroup'), [IG_PRODUCTS.gtav, IG_PRODUCTS.rdr2]) +
         '</div>' +
       '</div>';

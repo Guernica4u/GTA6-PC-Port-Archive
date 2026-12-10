@@ -2612,9 +2612,46 @@ pub(super) struct Panel {
     menu_keys: MenuKeys,
 }
 
+/// The corner a `VICTORY_PANEL_LOCATION` value names: `top-left`, `top-right`,
+/// `bottom-left` or `bottom-right` (case-insensitive; `-`, `_` and spaces are
+/// ignored; `tl`/`tr`/`bl`/`br` also work). `None` for anything else.
+fn corner_named(value: &str) -> Option<u8> {
+    let key: String = value
+        .chars()
+        .filter(|c| !matches!(c, '-' | '_' | ' '))
+        .flat_map(char::to_lowercase)
+        .collect();
+    match key.as_str() {
+        "topleft" | "tl" => Some(0),
+        "topright" | "tr" => Some(CORNER_RIGHT),
+        "bottomleft" | "bl" => Some(CORNER_BOTTOM),
+        "bottomright" | "br" => Some(CORNER_RIGHT | CORNER_BOTTOM),
+        _ => None,
+    }
+}
+
+/// Sets the starting corner from `VICTORY_PANEL_LOCATION`, once. A missing or
+/// unrecognised value leaves the default (top left).
+fn init_location() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let Ok(value) = std::env::var("VICTORY_PANEL_LOCATION") else {
+            return;
+        };
+        match corner_named(&value) {
+            Some(corner) => CORNER.store(corner, Ordering::Relaxed),
+            None => tracing::warn!(
+                value = value.trim(),
+                "VICTORY_PANEL_LOCATION: expected topleft(tl), topright(tr), bottomleft(bl) or bottomright(br)"
+            ),
+        }
+    });
+}
+
 impl Panel {
     pub(super) fn new() -> Panel {
         let now = Instant::now();
+        init_location();
         Panel {
             since: now,
             frames: 0,

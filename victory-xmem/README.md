@@ -582,6 +582,7 @@ VICTORY_FRAME_INTERVAL_MS=10
 | `VICTORY_HW_RT=0` | Force software ray tracing fallback (default `1`: DXR 1.1 hardware ray tracing on RDNA 2/3/4, with automatic software fallback if the GPU lacks DXR 1.1; see [docs/HWRT.md](docs/HWRT.md)) |
 | `VICTORY_BVH_HARDWARE=0` | Software ray tracing without the card's own node test |
 | `VICTORY_BVH_LOOKAHEAD=1` | Experimental, off by default. After serving shader faults, try to show up to four adjacent 4 MiB cells in existing in-place mirrors. Compare page faults, frame times and rendering against the same run with `0` |
+| `VICTORY_WEATHER=game\|varied` | Optional Darner / VI-Patch weather cycle for build 1.0.2.1. Game (default) follows stock story and seasons; varied cycles all weather types. Restart required; ignored for benchmark runs/routes. |
 | `VICTORY_AMBIENT_ALPHA=1` | Dust and particles indoors: their light volume is held to this multiple of the light around, so the walls' sky light does not turn them into white specks and haze (0: the title's own) |
 | `VICTORY_PAGES=1` | Enable dynamic 64 KiB page residency migration between RAM and VRAM (off by default: static 2 MiB VRAM pools `1w`/`5w` stay on VRAM via `VICTORY_STATIC_VRAM`, while disabling dynamic 64 KiB moves removes `anchor_va` GPU stalls and CPU touch waits) |
 | `VICTORY_STATIC_VRAM=0` | Keep static write-combined pools (`1w`/`5w`) as 64 KiB paged pools instead of contiguous 2 MiB-aligned VRAM allocations when card room has at least 2 GiB headroom |
@@ -608,6 +609,7 @@ VICTORY_FRAME_INTERVAL_MS=10
 | `VICTORY_BCPACK_SCALAR=1` | Force the scalar BCPack decoder instead of the default AVX2/SSE4.1/SSSE3 SIMD path |
 | `VICTORY_SKIP_SDK_CHECK=1` | Skip the `clang-cl`/`lld-link` Windows SDK compiler probe in `build.sh`/`setup.sh` (still checks `VC` and `Windows Kits` exist) |
 | `VICTORY_SKIP_LIB32_CHECK=1` | Skip the old-WoW64 32-bit `glibc`/`FreeType` check before creating a fresh Wine prefix in `setup.sh prefix` |
+| `PATCHED_WINESERVER=/path/to/wineserver` | Explicit wineserver override for the selected Wine runtime. Must match the client's protocol version. Do not mix Wine builds in a running prefix; close its other sessions before switching. |
 | `VICTORY_CARD_DIRTY_SCAN=1` | Every copy in the card's memory is walked at each submission, as before. By default only the copies touched since the last one |
 | `VICTORY_QUAD_GUARD=1` | Pixel quad reads give 0 from lanes that did not run the block, for glass that flashes colored blocks. Changes the shader cache key. Off by default |
 | `VICTORY_POOL_MOVE=0` | On by default (`1`): relocate live textures out of sparse/draining 64 MiB texture blocks so fragmented heaps empty and return to the driver (`VICTORY_POOL_MOVE_MB`, default `128`, sets the pressure budget). Set to `0` to disable |
@@ -620,6 +622,7 @@ VICTORY_FRAME_INTERVAL_MS=10
 | `LSFGVK_PROFILE=<profile>` | [lsfg-vk](https://lsfg-vk.dev) 2.x frame generation with that profile of its `conf.toml` (`LSFG_PROCESS=<entry>` for lsfg-vk 1.0; `run.sh` then sets `VICTORY_LSFG_V1_BRIDGE=1`, which gives the game's Vulkan device the surface and swap chain extensions that version looks for). Off by default |
 | `VICTORY_MENU=0` | No settings menu on `F1`. Its rows, descriptions and defaults come from `run.conf.default`; it edits `run.conf`. In it, `F10` saves and restarts the game |
 | `VICTORY_PANEL=full` | The performance panel: `full`, `compact`, `fps` or `off` (`F3` hides it, `Shift+F3` steps through modes, `F3+Arrows` moves corner, `F3+ +/-/0` resizes, `F3+R` resets rolling lows/hitches) |
+| `VICTORY_PANEL_LOCATION=topleft` | Performance panel startup location: `topleft`, `topright`, `bottomleft`, `bottomright`. Shorthand `tl`,`tr`,`bl`,`br` also accepted |
 | `VICTORY_LOG=info` | Log level: `info`, `warn`, `error`, `off` |
 | `VERBOSE=1` | Wine, vkd3d-proton and DXVK log lines back on (off by default) |
 | `VICTORY_PRESET=<name>` | `potato`, `low`, `medium`, `high` or `ultra`: the settings of `presets/<name>.conf` under those of `run.conf` and the command line |
@@ -733,6 +736,7 @@ taken from there. Those carry work from [Vertex](https://github.com/proneonn/Ver
 [victory-linux-perf](https://github.com/zocram4cc/victory-linux-perf) by zocram4cc and AscilCH.
 
 Parts of the benchmark route follow [ViceHook](https://github.com/0x000NULL/vicehook) (MIT).
+The optional varied weather cycle (`VICTORY_WEATHER=varied`) is adapted from [Darner](https://github.com/tyr0nsur/Darner) (GPL-3.0, building on CNF-Larp and [ZiZc3's VI-Patch](https://github.com/ZiZc3/VI-Patch)).
 [THIRD-PARTY.md](THIRD-PARTY.md) has its notice and the other attributions.
 
 ## Licence
