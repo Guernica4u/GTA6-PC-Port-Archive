@@ -8078,7 +8078,11 @@ impl Host {
                         "frame pipeline: the card is waited for at the frame boundary"
                     );
                     let completed = self.completed_values();
-                    let _ = pipelining::begin_after_settle(frame, completed);
+                    if let pipelining::Begin::Backpressure(why) =
+                        pipelining::begin_after_settle(frame, completed)
+                    {
+                        fail(format_args!("frame pipeline could not admit frame {frame} after waiting: {why}"));
+                    }
                 }
                 pipe_frame = frame;
             }

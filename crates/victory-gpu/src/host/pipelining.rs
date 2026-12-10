@@ -432,26 +432,10 @@ impl Pipeline {
         }
     }
 
-    /// Opens `frame`'s slot after the card was waited for and the host
-    /// queues' completed values verified it, without deciding again: the
-    /// settle has drained the line, so the frame starts with nothing of ours
-    /// in the air. Never backpressures (a frame boundary after a settle
-    /// cannot be met again by the same frame).
+    /// Rechecks admission against the fences observed after a settle.
     pub(super) fn begin_after_settle(&mut self, frame: u64, completed: [u64; 2]) -> Begin {
-        if !self.on() {
-            return Begin::Pass;
-        }
-        let completed = self.observed(completed);
         self.settle_verified(completed);
-        self.retire(completed);
-        self.note_depth(completed);
-        match self.slots.back().map(|b| b.frame) {
-            Some(last) if frame <= last => Begin::Open,
-            _ => {
-                self.open(frame);
-                Begin::Opened
-            }
-        }
+        self.begin(frame, completed)
     }
 
     /// A submission of `frame` went to `queue` behind fence value `fence`.
@@ -1163,14 +1147,14 @@ mod tests {
         assert_eq!(p.frames_in_flight(NONE), 2);
         assert_eq!(p.slots.len(), 2);
         assert_eq!(
-            p.begin(3, NONE),
+            p.begin_after_settle(3, NONE),
             Begin::Backpressure("the frames in flight are at the depth")
         );
         // A made-up completion is refused outright, as for the other hooks.
         p.settle_verified([u64::MAX; 2]);
         assert_eq!(p.frames_in_flight(NONE), 2);
         assert_eq!(
-            p.begin(3, NONE),
+            p.begin_after_settle(3, NONE),
             Begin::Backpressure("the frames in flight are at the depth")
         );
         // Only a verified settle (the fences really reached) marks both done,
