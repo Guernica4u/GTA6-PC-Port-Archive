@@ -2077,8 +2077,7 @@ float compute_ao(int2 p, float2 size, float3 c, float3 n, float noise, float px)
         occ_c += max(over, 0.0) * rsqrt(vv + 1e-6) * saturate(1.0 - vv * inv_rc2);
     }
     float inv_rr2 = rcp(radius * radius);
-    float px_r = min(px, 128.0);
-    float2 r_rot = float2(cp, sp) * px_r;
+    float2 r_rot = float2(cp, sp) * px;
     float bias_r = bias * 1.5;
     float occ_r = 0.0;
     [unroll] for (uint j = 0u; j < 7u; j++) {
@@ -2220,31 +2219,158 @@ void raise_ext(uint3 at : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gti
     ext_ff_cap = WaveReadLaneFirst(ext_ff_cap);
     zone_flags = WaveReadLaneFirst(zone_flags);
 
+    // Issue diffuse `light`, `stencil_tex`, and `rough_spec` loads together so
+    // all three memory fetches overlap in flight before unpacking/hi3.
     uint light_u = light[p_clamped];
+    bool px_int_init = active && has_stencil && ((stencil_tex.Load(int3(p, 0)).g & 8u) != 0u);
+    uint sp_u_init = (has_rough_spec && constant <= 0.0) ? rough_spec[p_clamped] : 0u;
+
     float3 raw_was = unpack(light_u);
     bool is_bad = garbage_r9(raw_was);
     uint was_u = is_bad ? 0u : light_u;
     float was_e = is_bad ? 0.0 : energy(raw_was);
-    bool px_int_init = active && has_stencil && ((stencil_tex.Load(int3(p, 0)).g & 8u) != 0u);
     bool maybe_int = WaveActiveAnyTrue(px_int_init) || (zone_flags & 1u) != 0u;
     uint center_s = (gtid.y + 1u) * 10u + (gtid.x + 1u);
-    bool is_perim = (gtid.x == 0u || gtid.x == 7u || gtid.y == 0u || gtid.y == 7u);
-
-    // Precompute tile `points[]` patch bounds (4..9 cells) and load `points[]`
-    // into VGPRs of lanes 0..15 FIRST so pure-exterior tiles can evaluate the
-    // exact convex-hull upper bound and early-out with 0 LDS, 0 barriers, and
-    // 0 `cached_grid_z` reads.
     int2 tile_p0 = int2(gid.xy) * 8;
     int2 tile_p1 = min(tile_p0 + 7, lim);
+    const uint halo_n = 36u;
+
+    // Fused exact tile-wide diffuse + rough-spec `hi3` elision: every pixel in
+    // an 8x8 tile has >=3 in-tile neighbors (>= min) and halo >= 0, so
+    // `hi3(p) >= min` always. When both pass, zero LDS & zero barriers run;
+    // when either triggers, both share a single LDS barrier pair (4 -> 2).
+    bool d_check_needed = false;
+    float d_hi3_val = 0.0;
+    bool sp_bad_init = false;
+    float sp_e0_init = 0.0;
+    float3 raw_sp = float3(0, 0, 0);
+    bool s_check_needed = false;
+    float s_hi3_val = 0.0;
+    if (constant <= 0.0) {
+        float d_min = WaveActiveMin(was_e);
+        float d_max = WaveActiveMax(active ? was_e : 0.0);
+        float d_thresh = maybe_int ? 0.04 : 0.14;
+        float d_cap_tile = min(maybe_int ? (2.1 * d_min + 0.035) : (2.8 * d_min + 0.14), ext_ff_cap) * 0.999;
+        bool need_d_hi3 = d_max > max(d_thresh, d_cap_tile);
+
+        bool need_s_hi3 = false;
+        float s_thresh = maybe_int ? 0.03 : 0.14;
+        if (has_rough_spec) {
+            raw_sp = unpack(sp_u_init);
+            sp_bad_init = garbage_r9(raw_sp);
+            sp_e0_init = sp_bad_init ? 0.0 : energy(raw_sp);
+            float s_min = WaveActiveMin(sp_e0_init);
+            float s_max = WaveActiveMax(active ? sp_e0_init : 0.0);
+            float s_cap_tile = min(maybe_int ? (2.0 * s_min + 0.025) : (3.0 * s_min + 0.14), ext_ff_cap) * 0.999;
+            need_s_hi3 = s_max > max(s_thresh, s_cap_tile);
+        }
+
+        if (need_d_hi3 || need_s_hi3) {
+            if (need_d_hi3) {
+                gs_dluma[center_s] = was_e;
+                if (gi < halo_n) {
+                    uint2 hxy = HALO_XY[gi];
+                    gs_dluma[hxy.y * 10u + hxy.x] = 0.0;
+                }
+            }
+            if (need_s_hi3) {
+                gs_sluma[center_s] = sp_e0_init;
+                if (gi < halo_n) {
+                    uint2 hxy = HALO_XY[gi];
+                    gs_sluma[hxy.y * 10u + hxy.x] = 0.0;
+                }
+            }
+            GroupMemoryBarrier();
+            if (need_d_hi3 && active && was_e > d_thresh) {
+                d_hi3_val = tile_hi3_diffuse(gtid.xy);
+                float d_cap_lo = min(maybe_int ? (2.1 * d_hi3_val + 0.035) : (2.8 * d_hi3_val + 0.14), ext_ff_cap) * 0.999;
+                d_check_needed = was_e > d_cap_lo;
+            }
+            if (need_s_hi3 && active && sp_e0_init > s_thresh) {
+                s_hi3_val = tile_hi3_spec(gtid.xy);
+                float s_cap_lo = min(maybe_int ? (2.0 * s_hi3_val + 0.025) : (3.0 * s_hi3_val + 0.14), ext_ff_cap) * 0.999;
+                s_check_needed = sp_e0_init > s_cap_lo;
+            }
+            uint em = (gtid.y == 0u ? 1u : 0u)
+                | (gtid.y == 7u ? 2u : 0u)
+                | (gtid.x == 0u ? 4u : 0u)
+                | (gtid.x == 7u ? 8u : 0u);
+            uint d_em = need_d_hi3 ? WaveActiveBitOr(d_check_needed ? em : 0u) : 0u;
+            uint s_em = need_s_hi3 ? WaveActiveBitOr(s_check_needed ? em : 0u) : 0u;
+            bool need_d_halo = d_em != 0u;
+            bool need_s_halo = s_em != 0u;
+            if (need_d_halo || need_s_halo) {
+                if (gi < halo_n) {
+                    uint2 hxy = HALO_XY[gi];
+                    uint hm = (hxy.y == 0u ? 1u : 0u)
+                        | (hxy.y == 9u ? 2u : 0u)
+                        | (hxy.x == 0u ? 4u : 0u)
+                        | (hxy.x == 9u ? 8u : 0u);
+                    bool do_d = (d_em & hm) != 0u;
+                    bool do_s = (s_em & hm) != 0u;
+                    if (do_d || do_s) {
+                        int2 tp = clamp(tile_p0 - 1 + int2(hxy), int2(0, 0), lim);
+                        if (do_d) {
+                            float3 dc = unpack(light[tp]);
+                            gs_dluma[hxy.y * 10u + hxy.x] = garbage_r9(dc) ? 0.0 : energy(dc);
+                        }
+                        if (do_s) {
+                            float3 sc = unpack(rough_spec[tp]);
+                            gs_sluma[hxy.y * 10u + hxy.x] = garbage_r9(sc) ? 0.0 : energy(sc);
+                        }
+                    }
+                }
+                GroupMemoryBarrier();
+                if (need_d_halo && d_check_needed) {
+                    d_hi3_val = tile_hi3_diffuse(gtid.xy);
+                }
+                if (need_s_halo && s_check_needed) {
+                    s_hi3_val = tile_hi3_spec(gtid.xy);
+                }
+            }
+        }
+
+        if (has_rough_spec) {
+            if (!maybe_int) {
+                if (active && (sp_bad_init || s_check_needed || sp_e0_init > ext_ff_cap)) {
+                    float3 sp = sp_bad_init ? float3(0, 0, 0) : raw_sp;
+                    bool sp_ff = false;
+                    if (!sp_bad_init && s_check_needed) {
+                        sp = suppress_firefly_hi3_cap(sp, s_hi3_val, 0.0, true, ext_ff_cap, sp_ff);
+                    }
+                    float sp_e = sp_ff ? energy(sp) : sp_e0_init;
+                    bool sp_mod = sp_bad_init || sp_ff;
+                    if (sp_bad_init || sp_e > ext_ff_cap) {
+                        sp = sp_bad_init ? float3(0, 0, 0) : sp * (ext_ff_cap / max(sp_e, 1e-6));
+                        sp_mod = true;
+                    }
+                    if (sp_mod) {
+                        rough_spec[p] = pack(sp);
+                    }
+                }
+            } else {
+                // Stash rough-spec state in now-idle LDS so zero rough-spec VGPRs
+                // stay live across `compute_ao` on interior/mixed tiles.
+                gs_sp_u[gi] = sp_u_init;
+                gs_dluma[gi] = sp_e0_init;
+                gs_sluma[gi] = s_hi3_val;
+                gs_px_flags[gi] = (sp_bad_init ? 2u : 0u) | (s_check_needed ? 16u : 0u);
+            }
+        }
+    }
+
+    // Load tile `points[]` patch (typically 2x2..3x3 cells on 8x8) AFTER hi3 &
+    // rough-spec cleanup so `pt0..pt2` VGPRs do not overlap with rough-spec work.
     float2 g_lo = (float2(tile_p0) + 0.5) / size * float2(PX, PY) - 0.7501;
     float2 g_hi = (float2(tile_p1) + 0.5) / size * float2(PX, PY) - 0.2499;
     int2 cmin = clamp(int2(floor(g_lo)), int2(0, 0), int2(PX - 1, PY - 1));
     int2 cmax = clamp(int2(floor(g_hi)) + 1, int2(0, 0), int2(PX - 1, PY - 1));
     int2 cspan = cmax - cmin;
     bool pt_fit = cspan.x < 4 && cspan.y < 4;
-    int pt_dx = int(gi & 3u);
-    int pt_dy = int(gi >> 2u);
-    bool valid_cell = gi < 16u && pt_fit && pt_dx <= cspan.x && pt_dy <= cspan.y;
+    uint li = WaveGetLaneIndex();
+    int pt_dx = int(li & 3u);
+    int pt_dy = int(li >> 2u);
+    bool valid_cell = li < 16u && pt_fit && pt_dx <= cspan.x && pt_dy <= cspan.y;
     uint pt_q = 0u;
     float4 pt0_r = 0, pt1_r = 0, pt2_r = 0;
     if (valid_cell) {
@@ -2256,114 +2382,12 @@ void raise_ext(uint3 at : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gti
         pt2_r = points[at0 + 2u];
     }
 
-    // Exact tile-wide diffuse `hi3` elision: every pixel in an 8x8 tile has >=3
-    // in-tile neighbors (>= d_min) and halo >= 0, so `hi3(p) >= d_min` always!
-    // When `d_max <= max(d_thresh, d_cap(d_min))`, skip LDS + hi3 + halos 100%.
-    bool d_check_needed = false;
-    float d_hi3_val = 0.0;
-    if (constant <= 0.0) {
-        float d_min = WaveActiveMin(was_e);
-        float d_max = WaveActiveMax(active ? was_e : 0.0);
-        float d_thresh = maybe_int ? 0.04 : 0.14;
-        float d_cap_tile = min(maybe_int ? (2.1 * d_min + 0.035) : (2.8 * d_min + 0.14), ext_ff_cap) * 0.999;
-        if (d_max > max(d_thresh, d_cap_tile)) {
-            gs_dluma[center_s] = was_e;
-            if (gi < 36u) {
-                uint2 hxy = HALO_XY[gi];
-                gs_dluma[hxy.y * 10u + hxy.x] = 0.0;
-            }
-            GroupMemoryBarrier();
-            if (active && was_e > d_thresh) {
-                d_hi3_val = tile_hi3_diffuse(gtid.xy);
-                float d_cap_lo = min(maybe_int ? (2.1 * d_hi3_val + 0.035) : (2.8 * d_hi3_val + 0.14), ext_ff_cap) * 0.999;
-                d_check_needed = was_e > d_cap_lo;
-            }
-            if (WaveActiveAnyTrue(d_check_needed && is_perim)) {
-                if (gi < 36u) {
-                    uint2 hxy = HALO_XY[gi];
-                    int2 tp = clamp(tile_p0 - 1 + int2(hxy), int2(0, 0), lim);
-                    float3 dc = unpack(light[tp]);
-                    gs_dluma[hxy.y * 10u + hxy.x] = garbage_r9(dc) ? 0.0 : energy(dc);
-                }
-                GroupMemoryBarrier();
-                if (d_check_needed) {
-                    d_hi3_val = tile_hi3_diffuse(gtid.xy);
-                }
-            }
-        }
-    }
-
-    // Exact tile-wide rough-spec `hi3` elision. On pure-exterior tiles (`!maybe_int`),
-    // `rough_spec` cleanup does not depend on normals/AO, so finish it immediately
-    // and free all rough-spec VGPRs before `points`/`normals`/`compute_ao`!
-    if (has_rough_spec && constant <= 0.0) {
-        uint sp_u_init = rough_spec[p_clamped];
-        float3 raw_sp = unpack(sp_u_init);
-        bool sp_bad_init = garbage_r9(raw_sp);
-        float sp_e0_init = sp_bad_init ? 0.0 : energy(raw_sp);
-        bool s_check_needed = false;
-        float s_hi3_val = 0.0;
-        float s_min = WaveActiveMin(sp_e0_init);
-        float s_max = WaveActiveMax(active ? sp_e0_init : 0.0);
-        float s_thresh = maybe_int ? 0.03 : 0.14;
-        float s_cap_tile = min(maybe_int ? (2.0 * s_min + 0.025) : (3.0 * s_min + 0.14), ext_ff_cap) * 0.999;
-        if (s_max > max(s_thresh, s_cap_tile)) {
-            gs_sluma[center_s] = sp_e0_init;
-            if (gi < 36u) {
-                uint2 hxy = HALO_XY[gi];
-                gs_sluma[hxy.y * 10u + hxy.x] = 0.0;
-            }
-            GroupMemoryBarrier();
-            if (active && sp_e0_init > s_thresh) {
-                s_hi3_val = tile_hi3_spec(gtid.xy);
-                float s_cap_lo = min(maybe_int ? (2.0 * s_hi3_val + 0.025) : (3.0 * s_hi3_val + 0.14), ext_ff_cap) * 0.999;
-                s_check_needed = sp_e0_init > s_cap_lo;
-            }
-            if (WaveActiveAnyTrue(s_check_needed && is_perim)) {
-                if (gi < 36u) {
-                    uint2 hxy = HALO_XY[gi];
-                    int2 tp = clamp(tile_p0 - 1 + int2(hxy), int2(0, 0), lim);
-                    float3 sc = unpack(rough_spec[tp]);
-                    gs_sluma[hxy.y * 10u + hxy.x] = garbage_r9(sc) ? 0.0 : energy(sc);
-                }
-                GroupMemoryBarrier();
-                if (s_check_needed) {
-                    s_hi3_val = tile_hi3_spec(gtid.xy);
-                }
-            }
-        }
-        if (!maybe_int) {
-            if (active && (sp_bad_init || s_check_needed || sp_e0_init > ext_ff_cap)) {
-                float3 sp = sp_bad_init ? float3(0, 0, 0) : raw_sp;
-                bool sp_ff = false;
-                if (!sp_bad_init && s_check_needed) {
-                    sp = suppress_firefly_hi3_cap(sp, s_hi3_val, 0.0, true, ext_ff_cap, sp_ff);
-                }
-                float sp_e = sp_ff ? energy(sp) : sp_e0_init;
-                bool sp_mod = sp_bad_init || sp_ff;
-                if (sp_bad_init || sp_e > ext_ff_cap) {
-                    sp = sp_bad_init ? float3(0, 0, 0) : sp * (ext_ff_cap / max(sp_e, 1e-6));
-                    sp_mod = true;
-                }
-                if (sp_mod) {
-                    rough_spec[p] = pack(sp);
-                }
-            }
-        } else {
-            // Stash rough-spec state in now-idle LDS so zero rough-spec VGPRs
-            // stay live across `compute_ao` on interior/mixed tiles.
-            gs_sp_u[gi] = sp_u_init;
-            gs_dluma[gi] = sp_e0_init;
-            gs_sluma[gi] = s_hi3_val;
-            gs_px_flags[gi] = (sp_bad_init ? 2u : 0u) | (s_check_needed ? 16u : 0u);
-        }
-    }
     // Exact tile-wide convex-hull early-out for pure-exterior, non-probe tiles:
     // for any convex weights `w_k >= 0, sum(w_k) = 1` over the covering cells
     // and any unit normal `n`, `dir_hi <= min(max_k S_k, 2.5 * max_k A_k)` is a
     // strict upper bound. When every active lane passes the fast skip test
     // against `found_u_hi_tile`, return immediately with 0 LDS, 0 barriers,
-    // 0 `cached_grid_z` reads, 0 4-tap `around_grid`, and 0 64-lane `sqrt`s!
+    // 0 `cached_grid_z` reads, 0 4-tap `around_grid`, and 0 `sqrt`s!
     float inv_typical = typical_tile > 0.0 ? rcp(typical_tile) : 0.0;
     float ao_px_k = radius * size.y * 0.5 * rcp(tan_y);
 #ifdef RO_STATS
@@ -2376,7 +2400,24 @@ void raise_ext(uint3 at : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gti
         float3 c_sum = valid_cell
             ? (c_all + 1.2502 * float3(length(pt0_r.xyz), length(pt1_r.xyz), length(pt2_r.xyz)))
             : float3(0, 0, 0);
-        float3 dir_hi_tile = min(WaveActiveMax(c_sum), 2.5 * WaveActiveMax(c_all));
+        // 16-lane quad + lane reduction: only lanes 0..15 hold cell values
+        // (0..7 on >90% of tiles where cspan.y <= 1), eliminating 6x 64-lane
+        // WaveActiveMax chains and 24 `s_nop 6` stalls.
+        c_sum = max(c_sum, QuadReadAcrossX(c_sum));
+        c_all = max(c_all, QuadReadAcrossX(c_all));
+        c_sum = max(c_sum, QuadReadAcrossY(c_sum));
+        c_all = max(c_all, QuadReadAcrossY(c_all));
+        float3 max_sum = max(WaveReadLaneAt(c_sum, 0u), WaveReadLaneAt(c_sum, 4u));
+        float3 max_all = max(WaveReadLaneAt(c_all, 0u), WaveReadLaneAt(c_all, 4u));
+        if (cspan.y >= 2) {
+            max_sum = max(max_sum, WaveReadLaneAt(c_sum, 8u));
+            max_all = max(max_all, WaveReadLaneAt(c_all, 8u));
+        }
+        if (cspan.y >= 3) {
+            max_sum = max(max_sum, WaveReadLaneAt(c_sum, 12u));
+            max_all = max(max_all, WaveReadLaneAt(c_all, 12u));
+        }
+        float3 dir_hi_tile = min(max_sum, 2.5 * max_all);
         float3 found_u_hi_tile = lerp(dir_hi_tile, room_base, 0.15) * level;
         float est_u_hi_tile = max(dot(found_u_hi_tile, LUMA), 1e-6);
         float most_r_e = lerp(1.0, most, ramp);
@@ -2403,12 +2444,12 @@ void raise_ext(uint3 at : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gti
     }
 
     if (valid_cell) {
-        gs_pt0[gi] = pt0_r;
-        gs_pt1[gi] = pt1_r;
-        gs_pt2[gi] = pt2_r;
-        gs_ptz[gi] = cached_grid_z(pt_q);
+        gs_pt0[li] = pt0_r;
+        gs_pt1[li] = pt1_r;
+        gs_pt2[li] = pt2_r;
+        gs_ptz[li] = cached_grid_z(pt_q);
         if ((zone_flags & 1u) != 0u) {
-            gs_psky[gi] = sky[pt_q];
+            gs_psky[li] = sky[pt_q];
         }
     }
     GroupMemoryBarrier();
@@ -2558,7 +2599,8 @@ void raise_ext(uint3 at : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gti
     // for waves that survive past the Cauchy-Schwarz fast path.
     float3 c = view_pos(p, size, cz);
 
-    float3 n;
+    float3 n = 0;
+    bool used_gbuf = false;
     if (has_normal) {
         CamFrame rcam = load_cam_wave_first();
         if (rcam.valid) {
@@ -2566,10 +2608,10 @@ void raise_ext(uint3 at : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gti
             n = float3(dot(n_ws, rcam.right), dot(n_ws, rcam.up), dot(n_ws, rcam.forward));
             float nc = dot(n, c);
             if (nc > 0.0 && nc * nc > 0.1225 * dot(c, c)) n = -n;
-        } else {
-            n = normal_at(p, size, c);
+            used_gbuf = true;
         }
-    } else {
+    }
+    if (!used_gbuf) {
         n = normal_at(p, size, c);
     }
 

@@ -763,7 +763,7 @@ fn sweep() {
         });
         crate::pool::room(memory);
         if let Some([budget, used, ..]) = memory
-            && used > budget / 10 * 8
+            && used > budget / 100 * crate::vram::target_percent()
         {
             crate::shadow::trim_mapped_card_spare();
             crate::shadow::trim_card_uav_pool();
@@ -4507,32 +4507,44 @@ fn acquire_flight_guards(
     if !prep::wanted() {
         return Vec::new();
     }
-    let mut seen: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>> = Default::default();
-    let mut guards = Vec::new();
-    if let Some(whole) = whole {
-        guards.reserve(whole.len());
+    if let (Some(fronts), Some(whole)) = (folded, whole) {
+        // `whole` (from `join_whole`) is already deduplicated per `Shadow` and
+        // immutable `in_place` / `gpu_only` shadows can never be locked by R2
+        // early-copy workers (`Shadow::needs_flight_guard`). Avoid building a
+        // ~4,500-entry `HashSet` across `whole`: iterate `whole` directly and
+        // deduplicate only the small `write_shadows` list.
+        let mut guards = Vec::with_capacity(whole.len());
         for &(shadow, _, _) in whole {
-            if seen.insert(std::sync::Arc::as_ptr(shadow) as usize) {
+            if shadow.needs_flight_guard() {
                 guards.push(shadow.acquire_flight());
             }
         }
-    }
-    if let (Some(fronts), Some(_)) = (folded, whole) {
+        let mut write_seen: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>> = Default::default();
         for front in fronts {
             for shadow in &front.write_shadows {
-                if seen.insert(std::sync::Arc::as_ptr(shadow) as usize) {
+                if shadow.needs_flight_guard() && write_seen.insert(std::sync::Arc::as_ptr(shadow) as usize) {
                     guards.push(shadow.acquire_flight());
                 }
             }
         }
         return guards;
     }
+    let mut seen: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>> = Default::default();
+    let mut guards = Vec::new();
+    if let Some(whole) = whole {
+        guards.reserve(whole.len());
+        for &(shadow, _, _) in whole {
+            if shadow.needs_flight_guard() && seen.insert(std::sync::Arc::as_ptr(shadow) as usize) {
+                guards.push(shadow.acquire_flight());
+            }
+        }
+    }
     for list in runs {
         let def = list.deferred_read();
         if whole.is_none() {
             for g in &def.given {
                 for (shadow, ..) in g.iter() {
-                    if seen.insert(std::sync::Arc::as_ptr(shadow) as usize) {
+                    if shadow.needs_flight_guard() && seen.insert(std::sync::Arc::as_ptr(shadow) as usize) {
                         guards.push(shadow.acquire_flight());
                     }
                 }
@@ -4545,7 +4557,7 @@ fn acquire_flight_guards(
                 Step::Placed(p) => &p.shadow,
                 _ => continue,
             };
-            if seen.insert(std::sync::Arc::as_ptr(shadow) as usize) {
+            if shadow.needs_flight_guard() && seen.insert(std::sync::Arc::as_ptr(shadow) as usize) {
                 guards.push(shadow.acquire_flight());
             }
         }
@@ -8032,6 +8044,86 @@ impl Host {
         self.execute_owns_inner(&[list], Some(present))
     }
 
+    /// Enqueues a plain single-plane [`send_stage::DeferredCopy`] + [`present_stage::Ticket`]
+    /// directly onto `victory-send` without running `Host::submit`, waiting on
+    /// Frame N-1's `Present`, or recording a copy list on `victory-submit`.
+    /// Allocates a strictly monotonic fence + empty [`Flight`] so `settle_now()`
+    /// before `ResizeBuffers` / shutdown still waits for the copy to finish on GPU.
+    #[cfg_attr(feature = "diagnostics", allow(dead_code))]
+    fn execute_deferred_present(&self, copy: send_stage::DeferredCopy, present: present_stage::Ticket) -> u64 {
+        late_threads();
+        let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        let (wait_other, wait_why) = if crate::queues::enabled() {
+            let line = line();
+            let mut latest = 0u64;
+            for item in &line.line {
+                if let Late::Run(f) = item
+                    && f.queue == crate::queues::COMPUTE
+                {
+                    latest = latest.max(f.fence);
+                }
+            }
+            if latest > 0 {
+                (latest, crate::queues::WHY_PRESENT)
+            } else {
+                (0, crate::queues::WHY_SHARED)
+            }
+        } else {
+            (0, crate::queues::WHY_SHARED)
+        };
+        let this_submission = STARTED.fetch_add(1, Ordering::AcqRel) + 1;
+        *submitted += 1;
+        let this_fence = *submitted;
+        send_stage::hand(send_stage::Job {
+            queue: crate::queues::GRAPHICS,
+            pre_wait_compute: 0,
+            pre_sync_signal: 0,
+            wait_other,
+            wait_why,
+            pre_sync: None,
+            heaps: crate::descriptor::SyncedHeaps::none(),
+            heaps_on: false,
+            made: Vec::new(),
+            preludes: Vec::new(),
+            mid_syncs: Vec::new(),
+            tail_closes: Vec::new(),
+            tail_can_fuse: false,
+            needs_full_wait: false,
+            lists: Vec::new(),
+            cuts: Vec::new(),
+            submission: this_submission,
+            value: this_fence,
+            ahead_seq: 0,
+            deferred_copy: Some(copy),
+            post_present: Some(present),
+            followed_by_present: false,
+            #[cfg(feature = "diagnostics")]
+            stamp: None,
+        });
+        {
+            let mut line = line();
+            line.target[crate::queues::GRAPHICS] = line.target[crate::queues::GRAPHICS].max(this_fence);
+            line.line.push(Late::Run(Flight {
+                number: this_submission,
+                queue: crate::queues::GRAPHICS,
+                fence: this_fence,
+                touch: None,
+                lists: Vec::new(),
+                order: Vec::new(),
+                card: None,
+                back: Vec::new(),
+                own: None,
+                texture_back_ranges: Vec::new(),
+                _flight_guards: Vec::new(),
+            }));
+        }
+        LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
+        LINE_MOVED.notify_one();
+        RELAY_MOVED.notify_one();
+        drop(submitted);
+        this_submission
+    }
+
     /// [`Host::execute_own`] of several lists, in order.
     fn execute_owns(&self, lists: &[&HostList]) -> u64 {
         self.execute_owns_inner(lists, None)
@@ -9367,6 +9459,7 @@ impl Host {
                     submission: this_submission,
                     value: this_fence,
                     ahead_seq,
+                    deferred_copy: None,
                     post_present,
                     followed_by_present,
                     #[cfg(feature = "diagnostics")]
@@ -10144,6 +10237,18 @@ impl HostList {
                 deferred.front.dirty = true;
             }
         }
+    }
+
+    /// Read-only lookup of this list's heap-picking state for R2 early prep
+    /// (`aside::peek_for_prep`). Never consumes `coming`.
+    fn picks_for_prep(&self) -> Option<(usize, Option<std::sync::Arc<aside::Coming>>)> {
+        let picks = *self.picks.lock().unwrap_or_else(|e| e.into_inner());
+        if !given_at_the_turn(picks) {
+            return None;
+        }
+        let (heap, _) = picks?;
+        let own = self.coming.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|(_, c)| c.clone());
+        Some((heap, own))
     }
 
     /// [`HostList::take_coming`] ahead of the list's turn ([`prep`]). Not of
@@ -12218,6 +12323,12 @@ fn upload_heap_line(supported: bool, on: bool) -> Option<(&'static str, bool)> {
     }
 }
 
+struct VideoMemoryCache {
+    adapter: std::sync::atomic::AtomicUsize,
+    ts_ms: std::sync::atomic::AtomicU64,
+    vals: [std::sync::atomic::AtomicU64; 4],
+}
+
 impl Host {
     /// The card's memory as the system accounts it to this process, in
     /// bytes: the budget and the use of the card's own memory, then of the
@@ -12226,7 +12337,55 @@ impl Host {
     pub(crate) fn video_memory(&self) -> Option<[u64; 4]> {
         let [own, shared] = self.sample_video_memory();
         let (own, shared) = (own?, shared?);
-        Some([own.Budget, own.CurrentUsage, shared.Budget, shared.CurrentUsage])
+        let mem = [own.Budget, own.CurrentUsage, shared.Budget, shared.CurrentUsage];
+        self.store_video_memory_cache(mem);
+        Some(mem)
+    }
+
+    /// Cached DXGI video-memory snapshot (`[local_budget, local_used, shared_budget, shared_used]`,
+    /// 50 ms TTL per adapter) for hot allocation/recycling checks without spamming
+    /// `QueryVideoMemoryInfo` or `others::nudge()`.
+    pub(crate) fn video_memory_cached(&self) -> Option<[u64; 4]> {
+        let ptr = self.adapter.as_ref().map(|a| a.as_raw() as usize)?;
+        let now = now_ms();
+        let cache = Self::video_memory_cache();
+        if cache.adapter.load(Ordering::Acquire) == ptr {
+            let ts = cache.ts_ms.load(Ordering::Acquire);
+            if ts != 0 && now.saturating_sub(ts) < 50 {
+                let vals = [
+                    cache.vals[0].load(Ordering::Relaxed),
+                    cache.vals[1].load(Ordering::Relaxed),
+                    cache.vals[2].load(Ordering::Relaxed),
+                    cache.vals[3].load(Ordering::Relaxed),
+                ];
+                if vals[0] > 0 {
+                    return Some(vals);
+                }
+            }
+        }
+        let mem = self.video_memory_raw()?;
+        self.store_video_memory_cache(mem);
+        Some(mem)
+    }
+
+    fn video_memory_cache() -> &'static VideoMemoryCache {
+        static CACHE: VideoMemoryCache = VideoMemoryCache {
+            adapter: std::sync::atomic::AtomicUsize::new(0),
+            ts_ms: std::sync::atomic::AtomicU64::new(0),
+            vals: [const { std::sync::atomic::AtomicU64::new(0) }; 4],
+        };
+        &CACHE
+    }
+
+    fn store_video_memory_cache(&self, mem: [u64; 4]) {
+        if let Some(adapter) = &self.adapter {
+            let cache = Self::video_memory_cache();
+            for (slot, val) in cache.vals.iter().zip(mem) {
+                slot.store(val, Ordering::Relaxed);
+            }
+            cache.adapter.store(adapter.as_raw() as usize, Ordering::Release);
+            cache.ts_ms.store(now_ms().max(1), Ordering::Release);
+        }
     }
 
     /// Raw DXGI video-memory query (`[local_budget, local_used, shared_budget, shared_used]`)
@@ -12255,9 +12414,8 @@ impl Host {
             let pressured = own.Budget > 0 && u128::from(own.CurrentUsage) * 100 >= u128::from(own.Budget) * 80;
             let cooldown = if pressured && own.Budget < last[0] { 1_000 } else { 5_000 };
             let prev_ms = LAST_NOTED_MS.load(Ordering::Relaxed);
-            if prev_ms == 0
-                || (ms >= prev_ms.saturating_add(cooldown)
-                    && LAST_NOTED_MS.compare_exchange(prev_ms, ms, Ordering::Relaxed, Ordering::Relaxed).is_ok())
+            if (prev_ms == 0 || ms >= prev_ms.saturating_add(cooldown))
+                && LAST_NOTED_MS.compare_exchange(prev_ms, ms, Ordering::Relaxed, Ordering::Relaxed).is_ok()
             {
                 tracing::info!(
                     "the system changed the budget of the card's memory from {} MB to {} MB (frame {}); at the last look {} MB of the card's and {} MB of the PC's shared memory were in use",

@@ -172,35 +172,65 @@ pub(crate) fn send(job: &Arc<Job>) {
 
 struct OutState {
     next_seq: u64,
+    /// All queued + in-flight jobs (used by [`wait_idle`] on drain/resize/tests).
     in_flight: BTreeSet<u64>,
+    /// Jobs already submitted via `ExecuteCommandLists` on the copy queue
+    /// (excludes jobs waiting behind CPU detiling in `QUEUE`, so [`land_through`]
+    /// never stalls `victory-send` behind multi-ms CPU `staging.refresh()`).
+    submitted_in_flight: BTreeSet<u64>,
 }
 
 /// Jobs sent and not finished yet, tracked by monotonic sequence so a
-/// submission waits only for uploads already queued before it was prepared
-/// rather than stalling behind newer textures discovered while it waits.
+/// submission waits only for GPU copy-engine uploads already submitted before
+/// it was prepared rather than stalling behind CPU detiling or newer textures.
 static OUT: (Mutex<OutState>, Condvar) = (
-    Mutex::new(OutState { next_seq: 0, in_flight: BTreeSet::new() }),
+    Mutex::new(OutState {
+        next_seq: 0,
+        in_flight: BTreeSet::new(),
+        submitted_in_flight: BTreeSet::new(),
+    }),
     Condvar::new(),
 );
 /// Fast lock-free count of `OUT.in_flight.len()`.
 static OUT_COUNT: AtomicU64 = AtomicU64::new(0);
+/// Fast lock-free count of `OUT.submitted_in_flight.len()`.
+static SUBMITTED_COUNT: AtomicU64 = AtomicU64::new(0);
 
-/// Returns the latest in-flight upload sequence number (`0` if none are active)
-/// for [`land_through`].
+/// Returns the latest copy-queue-submitted in-flight upload sequence number
+/// (`0` if none are actively executing on the copy engine) for [`land_through`].
 pub(crate) fn snapshot() -> u64 {
-    if OUT_COUNT.load(std::sync::atomic::Ordering::Acquire) == 0 {
+    if SUBMITTED_COUNT.load(std::sync::atomic::Ordering::Acquire) == 0 {
         return 0;
     }
     let out = OUT.0.lock().unwrap_or_else(|e| e.into_inner());
-    if out.in_flight.is_empty() { 0 } else { out.next_seq }
+    out.submitted_in_flight.last().copied().unwrap_or(0)
+}
+
+fn mark_submitted(jobs: &[Arc<Job>]) {
+    let mut out = OUT.0.lock().unwrap_or_else(|e| e.into_inner());
+    let mut added = 0u64;
+    for job in jobs {
+        let seq = job.seq.load(Relaxed);
+        if seq != 0 && out.submitted_in_flight.insert(seq) {
+            added += 1;
+        }
+    }
+    if added > 0 {
+        SUBMITTED_COUNT.fetch_add(added, std::sync::atomic::Ordering::Release);
+    }
 }
 
 fn finish_out(jobs: &[Arc<Job>]) {
     let mut out = OUT.0.lock().unwrap_or_else(|e| e.into_inner());
     for job in jobs {
         let seq = job.seq.load(Relaxed);
-        if seq != 0 && out.in_flight.remove(&seq) {
-            OUT_COUNT.fetch_sub(1, std::sync::atomic::Ordering::Release);
+        if seq != 0 {
+            if out.in_flight.remove(&seq) {
+                OUT_COUNT.fetch_sub(1, std::sync::atomic::Ordering::Release);
+            }
+            if out.submitted_in_flight.remove(&seq) {
+                SUBMITTED_COUNT.fetch_sub(1, std::sync::atomic::Ordering::Release);
+            }
         }
     }
     OUT.1.notify_all();
@@ -262,13 +292,25 @@ fn land_left(most: u64, frame: u64, of: u64, spent: u64) -> u64 {
 /// the submission was prepared) within the frame's [`land_us`] budget, without
 /// stalling behind newer uploads enqueued by `victory-textures` after handoff.
 pub(crate) fn land_through(target_seq: u64) {
+    land_through_with_headroom(target_seq, true);
+}
+
+/// Starvation-aware [`land_through`]: waits for copy-queue-submitted uploads
+/// with sequence `<= target_seq` only while the graphics GPU already has
+/// enough in-flight headroom (`gpu_has_headroom`) so `victory-send` never lets
+/// the GPU run dry while waiting for best-effort texture landings.
+pub(crate) fn land_through_with_headroom(target_seq: u64, gpu_has_headroom: bool) {
     let most = land_us();
-    if most == 0 || target_seq == 0 || OUT_COUNT.load(std::sync::atomic::Ordering::Acquire) == 0 {
+    if most == 0
+        || !gpu_has_headroom
+        || target_seq == 0
+        || SUBMITTED_COUNT.load(std::sync::atomic::Ordering::Acquire) == 0
+    {
         return;
     }
     {
         let out = OUT.0.lock().unwrap_or_else(|e| e.into_inner());
-        if !out.in_flight.first().is_some_and(|&min| min <= target_seq) {
+        if !out.submitted_in_flight.first().is_some_and(|&min| min <= target_seq) {
             return;
         }
     }
@@ -292,11 +334,11 @@ pub(crate) fn land_through(target_seq: u64) {
     LANDED_FOR[2].fetch_add(u64::from(there), Relaxed);
 }
 
-/// Waits until every in-flight job with sequence `<= target_seq` has completed,
-/// or until `until`; whether all such jobs completed.
+/// Waits until every copy-queue-submitted job with sequence `<= target_seq` has
+/// completed, or until `until`; whether all such jobs completed.
 fn wait_through(target_seq: u64, until: std::time::Instant) -> bool {
     let mut out = OUT.0.lock().unwrap_or_else(|e| e.into_inner());
-    while out.in_flight.first().is_some_and(|&min| min <= target_seq) {
+    while out.submitted_in_flight.first().is_some_and(|&min| min <= target_seq) {
         let now = std::time::Instant::now();
         if now >= until {
             return false;
@@ -419,11 +461,48 @@ fn workers() -> Option<&'static ID3D12CommandQueue> {
         .map(|q| &q.0)
 }
 
-struct Worker {
-    queue: ID3D12CommandQueue,
+struct CopySlot {
     allocator: ID3D12CommandAllocator,
     list: ID3D12GraphicsCommandList,
     fence: ID3D12Fence,
+}
+
+impl CopySlot {
+    fn new(device: &ID3D12Device) -> windows::core::Result<Self> {
+        // SAFETY: plain object creation.
+        unsafe {
+            let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY)?;
+            let list: ID3D12GraphicsCommandList =
+                device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &allocator, None)?;
+            list.Close()?;
+            Ok(Self { allocator, list, fence: device.CreateFence(0, D3D12_FENCE_FLAG_NONE)? })
+        }
+    }
+
+    fn record_batch(&self, jobs: &[Arc<Job>]) -> windows::core::Result<ID3D12CommandList> {
+        // SAFETY: this worker owns the allocator and list, and its previous
+        // batch on this slot has completed.
+        unsafe {
+            self.allocator.Reset()?;
+            self.list.Reset(&self.allocator, None)?;
+            for job in jobs {
+                job.record(&self.list);
+            }
+            self.list.Close()?;
+            self.list.cast()
+        }
+    }
+}
+
+struct PendingBatch {
+    slot: usize,
+    value: u64,
+    jobs: Vec<Arc<Job>>,
+}
+
+struct Worker {
+    queue: ID3D12CommandQueue,
+    slots: [CopySlot; 2],
 }
 
 // SAFETY: a worker's objects are its thread's own; the queue is free-threaded.
@@ -431,25 +510,55 @@ unsafe impl Send for Worker {}
 
 impl Worker {
     fn new(device: &ID3D12Device, queue: ID3D12CommandQueue) -> windows::core::Result<Worker> {
-        // SAFETY: plain object creation.
-        unsafe {
-            let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY)?;
-            let list: ID3D12GraphicsCommandList =
-                device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &allocator, None)?;
-            list.Close()?;
-            Ok(Worker { queue, allocator, list, fence: device.CreateFence(0, D3D12_FENCE_FLAG_NONE)? })
+        Ok(Worker { queue, slots: [CopySlot::new(device)?, CopySlot::new(device)?] })
+    }
+
+    fn finish_pending(&self, pending: PendingBatch) {
+        let fence = &self.slots[pending.slot].fence;
+        // SAFETY: the jobs hold the copy resources until this worker confirms
+        // its fence.
+        let waited: windows::core::Result<()> = (|| unsafe {
+            if fence.GetCompletedValue() < pending.value {
+                fence.SetEventOnCompletion(pending.value, windows::Win32::Foundation::HANDLE::default())?;
+            }
+            verify_copy_fence(pending.value, fence.GetCompletedValue())
+        })();
+        match waited {
+            Ok(()) => finish(pending.jobs),
+            Err(e) => {
+                tracing::warn!(error = %e, textures = pending.jobs.len(), fence = pending.value, "uploads ahead did not run");
+                abort_jobs(pending.jobs);
+            }
         }
     }
 
     fn work(mut self) {
         crate::cores::keep_helper_on_fast_cores("uploads-ahead");
-        let mut value = 0;
+        let mut value = 0u64;
+        let mut next_slot = 0usize;
+        let mut pending: Option<PendingBatch> = None;
         loop {
+            // Reap an already-completed copy batch without blocking so its
+            // textures become visible as early as possible.
+            if let Some(ref p) = pending {
+                // SAFETY: live fence of this worker's copy slot.
+                if unsafe { self.slots[p.slot].fence.GetCompletedValue() } >= p.value {
+                    let done = pending.take().unwrap();
+                    self.finish_pending(done);
+                }
+            }
             let mut jobs = Vec::new();
             {
                 let mut queue = QUEUE.0.lock().unwrap_or_else(|e| e.into_inner());
-                while queue.is_empty() {
-                    queue = QUEUE.1.wait(queue).unwrap_or_else(|e| e.into_inner());
+                if queue.is_empty() {
+                    if let Some(done) = pending.take() {
+                        drop(queue);
+                        self.finish_pending(done);
+                        continue;
+                    }
+                    while queue.is_empty() {
+                        queue = QUEUE.1.wait(queue).unwrap_or_else(|e| e.into_inner());
+                    }
                 }
                 let mut bytes = 0;
                 while bytes < BATCH.0 && jobs.len() < BATCH.1
@@ -459,6 +568,8 @@ impl Worker {
                     jobs.push(job);
                 }
             }
+            // CPU detile/refresh runs concurrently with any in-flight GPU copy
+            // batch on the other `CopySlot`.
             for job in &jobs {
                 job.staging.refresh();
             }
@@ -471,9 +582,16 @@ impl Worker {
             if staged.is_empty() {
                 continue;
             }
+            let slot_idx = next_slot;
+            next_slot ^= 1;
             value += 1;
-            match self.copy(&staged, value) {
-                Ok(()) => finish(staged),
+            match self.submit_batch(slot_idx, &staged, value) {
+                Ok(()) => {
+                    let prev = pending.replace(PendingBatch { slot: slot_idx, value, jobs: staged });
+                    if let Some(done) = prev {
+                        self.finish_pending(done);
+                    }
+                }
                 Err(e) => {
                     tracing::warn!(error = %e, textures = staged.len(), fence = value, "uploads ahead did not run");
                     abort_jobs(staged);
@@ -482,38 +600,22 @@ impl Worker {
         }
     }
 
-    fn record_batch(&self, jobs: &[Arc<Job>]) -> windows::core::Result<ID3D12CommandList> {
-        // SAFETY: this worker owns the allocator and list, and its previous
-        // batch has completed.
-        unsafe {
-            self.allocator.Reset()?;
-            self.list.Reset(&self.allocator, None)?;
-            for job in jobs {
-                job.record(&self.list);
-            }
-            self.list.Close()?;
-            self.list.cast()
-        }
-    }
-
-    fn copy(&mut self, jobs: &[Arc<Job>], value: u64) -> windows::core::Result<()> {
-        let list = self.record_batch(jobs).or_else(|error| {
+    fn submit_batch(&mut self, slot_idx: usize, jobs: &[Arc<Job>], value: u64) -> windows::core::Result<()> {
+        let list = self.slots[slot_idx].record_batch(jobs).or_else(|error| {
             // Nothing was submitted yet; a list that failed Close cannot be reset.
             let host = crate::host::host().ok_or_else(|| error.clone())?;
             // SAFETY: querying the existing device before retrying on it.
             unsafe { host.device.GetDeviceRemovedReason()? };
             tracing::warn!(%error, "retrying background texture upload with a new copy list");
-            *self = Self::new(&host.device, self.queue.clone())?;
-            self.record_batch(jobs)
+            self.slots[slot_idx] = CopySlot::new(&host.device)?;
+            self.slots[slot_idx].record_batch(jobs)
         })?;
-        // SAFETY: the jobs hold the copy resources until this worker confirms
-        // its fence.
+        mark_submitted(jobs);
+        // SAFETY: the jobs hold the copy resources until `finish_pending` confirms
+        // this slot's fence.
         unsafe {
             self.queue.ExecuteCommandLists(&[Some(list)]);
-            self.queue.Signal(&self.fence, value)?;
-            // (Without an event: this waits.)
-            self.fence.SetEventOnCompletion(value, windows::Win32::Foundation::HANDLE::default())?;
-            verify_copy_fence(value, self.fence.GetCompletedValue())?;
+            self.queue.Signal(&self.slots[slot_idx].fence, value)?;
         }
         Ok(())
     }
@@ -650,19 +752,28 @@ mod tests {
 
     #[test]
     fn wait_through_ignores_newer_enqueued_uploads() {
-        let mut s = OutState { next_seq: 0, in_flight: BTreeSet::new() };
+        let mut s = OutState {
+            next_seq: 0,
+            in_flight: BTreeSet::new(),
+            submitted_in_flight: BTreeSet::new(),
+        };
         s.next_seq += 1;
         let seq1 = s.next_seq;
         s.in_flight.insert(seq1);
+        s.submitted_in_flight.insert(seq1);
         s.next_seq += 1;
         let seq2 = s.next_seq;
         s.in_flight.insert(seq2);
+        // Queued-only `seq2` does not appear in `submitted_in_flight` until submitted.
+        assert_eq!(s.submitted_in_flight.last().copied(), Some(seq1));
+        s.submitted_in_flight.insert(seq2);
         // Snapshot at `seq1` still waits while `seq1` is in flight.
-        assert!(s.in_flight.first().is_some_and(|&min| min <= seq1));
+        assert!(s.submitted_in_flight.first().is_some_and(|&min| min <= seq1));
         // Once `seq1` finishes, `seq1` snapshot is satisfied even while `seq2` remains active.
         s.in_flight.remove(&seq1);
-        assert!(!s.in_flight.first().is_some_and(|&min| min <= seq1));
-        assert!(s.in_flight.first().is_some_and(|&min| min <= seq2));
+        s.submitted_in_flight.remove(&seq1);
+        assert!(!s.submitted_in_flight.first().is_some_and(|&min| min <= seq1));
+        assert!(s.submitted_in_flight.first().is_some_and(|&min| min <= seq2));
     }
 
     /// The texels of a placed texture arrive by the copy queue, all levels of

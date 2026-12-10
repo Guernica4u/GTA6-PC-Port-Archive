@@ -897,6 +897,7 @@ unsafe impl Send for MappedSpare {}
 static MAPPED_CARD_SPARE: Mutex<MappedSpare> = Mutex::new(MappedSpare { kept: Vec::new(), bytes: 0 });
 const MAPPED_SPARE_MOST: u64 = 128 << 20;
 const MAPPED_SPARE_MOST_LIMITED: u64 = 32 << 20;
+const MAPPED_SPARE_HOT_FLOOR: u64 = 32 << 20;
 const MAPPED_SPARE_MAX_ONE: u64 = 8 << 20;
 
 /// Whether allocating `size` additional ReBAR (`D3D12_HEAP_TYPE_GPU_UPLOAD`)
@@ -905,7 +906,7 @@ pub(crate) fn mapped_vram_ok(host: &crate::host::Host, size: u64) -> bool {
     if !host.mapped_card_memory() || crate::residency::pressured() || crate::commit::low() {
         return false;
     }
-    if let Some([budget, used, ..]) = host.video_memory()
+    if let Some([budget, used, ..]) = host.video_memory_cached()
         && used + size > budget / 100 * window_mapped_share()
     {
         return false;
@@ -960,8 +961,16 @@ fn give_mapped_card_buffer(buffer: ID3D12Resource, data: *mut u8, size: u64) {
     {
         return;
     }
+    let over_target = host()
+        .and_then(|h| h.video_memory_cached())
+        .is_some_and(|[budget, used, ..]| used > budget / 100 * crate::vram::target_percent());
+    let limit = if over_target {
+        MAPPED_SPARE_HOT_FLOOR.min(mapped_spare_most())
+    } else {
+        mapped_spare_most()
+    };
     let mut spare = MAPPED_CARD_SPARE.lock().unwrap_or_else(|e| e.into_inner());
-    if spare.bytes + alloc <= mapped_spare_most() {
+    if spare.bytes + alloc <= limit {
         spare.bytes += alloc;
         spare.kept.push((buffer, data as usize, alloc));
     }
@@ -1116,13 +1125,27 @@ pub(crate) fn trim_mapped_card_pool() {
     trim_card_uav_pool();
 }
 
-/// Drops only idle ReBAR (`MAPPED_CARD_SPARE`) buffers under VRAM pressure
-/// (`used > budget * 80%`) while preserving `EXACT_SPARE` in host RAM.
+/// Trims idle ReBAR (`MAPPED_CARD_SPARE`) buffers down to a hot working floor
+/// (`MAPPED_SPARE_HOT_FLOOR`) under VRAM target pressure while preserving
+/// `EXACT_SPARE` in host RAM and avoiding 1 Hz ReBAR recreate churn.
 pub(crate) fn trim_mapped_card_spare() {
+    let floor = if crate::residency::limited_host_ram() {
+        16 << 20
+    } else {
+        MAPPED_SPARE_HOT_FLOOR
+    };
     let dropped = {
         let mut spare = MAPPED_CARD_SPARE.lock().unwrap_or_else(|e| e.into_inner());
-        spare.bytes = 0;
-        std::mem::take(&mut spare.kept)
+        let mut out = Vec::new();
+        while spare.bytes > floor {
+            let Some((idx, _)) = spare.kept.iter().enumerate().max_by_key(|(_, (_, _, s))| *s) else {
+                break;
+            };
+            let entry = spare.kept.swap_remove(idx);
+            spare.bytes = spare.bytes.saturating_sub(entry.2);
+            out.push(entry);
+        }
+        out
     };
     drop(dropped);
 }
@@ -1147,7 +1170,7 @@ fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
     if let Some(pair) = pop_mapped_card_spare(size, true) {
         return Some(pair);
     }
-    if let Some([budget, used, ..]) = host.video_memory()
+    if let Some([budget, used, ..]) = host.video_memory_cached()
         && used + size > budget / 100 * window_mapped_share()
     {
         WINDOW_MAPPED_BYTES.fetch_sub(size, Ordering::Relaxed);
@@ -2487,6 +2510,10 @@ struct Workers {
     more: std::sync::Condvar,
     /// How many jobs there are across both queues, for [`spin`].
     there: std::sync::atomic::AtomicUsize,
+    /// How many priority leaf chunks are currently queued in `jobs.leaf`,
+    /// checked lock-free inside [`wide_each_jobs`] so workers steal large
+    /// window `copy_stale` leaf chunks immediately instead of starving them.
+    leaf_there: std::sync::atomic::AtomicUsize,
 }
 
 /// Waits awake until `there` says so, `VICTORY_WIDE_SPIN` microseconds at
@@ -2571,6 +2598,7 @@ fn workers() -> &'static Workers {
         }),
         more: std::sync::Condvar::new(),
         there: std::sync::atomic::AtomicUsize::new(0),
+        leaf_there: std::sync::atomic::AtomicUsize::new(0),
     });
     STARTED.call_once(|| {
         for i in 0..wide_threads() {
@@ -2584,7 +2612,12 @@ fn workers() -> &'static Workers {
                         spin(|| workers.there.load(Ordering::Acquire) > 0);
                         let mut jobs = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
                         loop {
-                            if let Some(item) = jobs.leaf.pop_front().or_else(|| jobs.jobs.pop_front()) {
+                            if let Some(item) = jobs.leaf.pop_front() {
+                                workers.leaf_there.fetch_sub(1, Ordering::AcqRel);
+                                workers.there.fetch_sub(1, Ordering::AcqRel);
+                                break item;
+                            }
+                            if let Some(item) = jobs.jobs.pop_front() {
                                 workers.there.fetch_sub(1, Ordering::AcqRel);
                                 break item;
                             }
@@ -2662,7 +2695,12 @@ impl Spawned {
         loop {
             let item = {
                 let mut q = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
-                q.leaf.pop_front().or_else(|| q.jobs.pop_front())
+                if let Some(item) = q.leaf.pop_front() {
+                    workers.leaf_there.fetch_sub(1, Ordering::AcqRel);
+                    Some(item)
+                } else {
+                    q.jobs.pop_front()
+                }
             };
             match item {
                 Some((job, latch)) => {
@@ -2702,6 +2740,7 @@ fn spawn_leaf_detached(jobs: Vec<Job>) {
     {
         let mut queue = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
         for job in jobs {
+            workers.leaf_there.fetch_add(1, Ordering::AcqRel);
             workers.there.fetch_add(1, Ordering::AcqRel);
             queue.leaf.push_back((job, latch.clone()));
         }
@@ -2790,6 +2829,7 @@ fn run_leaf_work(jobs: Vec<Job>, local: impl FnOnce()) {
     {
         let mut queue = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
         for job in jobs {
+            workers.leaf_there.fetch_add(1, Ordering::AcqRel);
             workers.there.fetch_add(1, Ordering::AcqRel);
             queue.leaf.push_back((job, latch.clone()));
         }
@@ -2805,7 +2845,11 @@ fn run_leaf_work(jobs: Vec<Job>, local: impl FnOnce()) {
     while latch.rem.load(Ordering::Acquire) > 0 {
         let item = {
             let mut q = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
-            q.leaf.pop_front()
+            let item = q.leaf.pop_front();
+            if item.is_some() {
+                workers.leaf_there.fetch_sub(1, Ordering::AcqRel);
+            }
+            item
         };
         match item {
             Some((job, l)) => {
@@ -2821,19 +2865,40 @@ fn run_leaf_work(jobs: Vec<Job>, local: impl FnOnce()) {
     }
 }
 
-fn wide_each_jobs(n: usize, work: impl Fn(usize) + Send + Sync + 'static) -> Vec<Job> {
+fn drain_one_leaf() {
+    let workers = workers();
+    while workers.leaf_there.load(Ordering::Acquire) > 0 {
+        let item = {
+            let mut q = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
+            let item = q.leaf.pop_front();
+            if item.is_some() {
+                workers.leaf_there.fetch_sub(1, Ordering::AcqRel);
+                workers.there.fetch_sub(1, Ordering::AcqRel);
+            }
+            item
+        };
+        let Some((job, latch)) = item else {
+            break;
+        };
+        job();
+        latch.complete();
+    }
+}
+
+fn wide_each_jobs(n: usize, include_caller: bool, work: impl Fn(usize) + Send + Sync + 'static) -> Vec<Job> {
     if n == 0 {
         return Vec::new();
     }
     let next = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let work = Arc::new(work);
-    let threads = (wide_threads() + 1).min(n);
+    let threads = (wide_threads() + usize::from(include_caller)).min(n).max(1);
     let head = threads * 2;
     let chunked = n > threads * 4;
     (0..threads)
         .map(|_| {
             let (next, work) = (next.clone(), work.clone());
             Box::new(move || loop {
+                drain_one_leaf();
                 let cur = next.load(Ordering::Relaxed);
                 if cur >= n {
                     break;
@@ -2865,7 +2930,7 @@ pub(crate) fn wide_each(n: usize, work: impl Fn(usize) + Send + Sync + 'static) 
     if n == 0 {
         return;
     }
-    wide(wide_each_jobs(n, work));
+    wide(wide_each_jobs(n, true, work));
 }
 
 /// Asynchronous [`wide_each`]: hands guided worker jobs to the kept threads and
@@ -2875,7 +2940,7 @@ pub(crate) fn wide_each_spawn(n: usize, work: impl Fn(usize) + Send + Sync + 'st
     if n == 0 {
         return Spawned { left: None };
     }
-    wide_spawn(wide_each_jobs(n, work))
+    wide_spawn(wide_each_jobs(n, false, work))
 }
 
 /// About this many bytes to a piece of work for [`wide`].
@@ -5551,14 +5616,21 @@ impl Shadow {
         self.retired.load(Ordering::Acquire)
     }
 
+    /// Whether R2 early-copy workers can ever mutate this copy (false for
+    /// immutable `in_place` / `gpu_only` copies, which `try_early_lock` always
+    /// rejects, so `acquire_flight_guards` can skip them completely).
+    #[inline]
+    pub(crate) fn needs_flight_guard(&self) -> bool {
+        self.place.is_none() && !self.gpu_only
+    }
+
     /// Non-blocking attempt by an R2 early-prep worker to acquire exclusive
     /// early-copy ownership (`early_state: 0 -> -1`). Returns `None` if any
     /// flight or lane submission holds this copy, if shader writes are pending,
     /// if another early-prep worker is copying it, or if the copy needs no
     /// CPU refresh (`in_place` / `gpu_only`).
     pub(crate) fn try_early_lock(self: &Arc<Self>) -> Option<EarlyLock> {
-        if self.place.is_some()
-            || self.gpu_only
+        if !self.needs_flight_guard()
             || self.is_recomp_gpu_only_synced()
             || self.writes_pending()
         {

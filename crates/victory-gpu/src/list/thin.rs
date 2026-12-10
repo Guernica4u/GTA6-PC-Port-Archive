@@ -112,7 +112,7 @@ impl Front {
         self.words.push(op | (args.len() as u64) << 16);
         self.words.extend_from_slice(args);
         if self.words.len() >= CHUNK {
-            self.hand_over();
+            self.hand_over(false);
         }
     }
 
@@ -135,20 +135,26 @@ impl Front {
         let len = (self.words.len() - at - 1) as u64;
         self.words[at] = op | len << 16;
         if self.words.len() >= CHUNK {
-            self.hand_over();
+            self.hand_over(false);
         }
     }
 
-    fn hand_over(&mut self) {
+    fn hand_over(&mut self, closing: bool) {
         let Some(recording) = &self.recording else { return };
         if self.words.is_empty() {
+            if closing {
+                recording.front_closed.store(true, Release);
+            }
             return;
         }
         let fresh = held(&WORDS).pop().unwrap_or_else(|| Vec::with_capacity(CHUNK + 256));
         let words = std::mem::replace(&mut self.words, fresh);
         CHUNKS.fetch_add(1, Relaxed);
         let seq = recording.handed.fetch_add(1, Relaxed);
-        if crate::live::THIN_SPLIT_CHECK.get() || crate::live::THIN_SPLIT.get() {
+        // Eager `victory-ahead` threads only run for `THIN_SPLIT_CHECK`;
+        // `THIN_SPLIT` reconstructs `TitleShadow` on demand inside
+        // `Recording::split` with zero `words.clone()` on normal lists.
+        if crate::live::THIN_SPLIT_CHECK.get() {
             ahead_hand(recording, seq, words.clone());
         }
         // (Once the recording is split, what follows goes to the second
@@ -163,6 +169,9 @@ impl Front {
                     Some(child) => child,
                     None => {
                         inner.chunks.push_back(words);
+                        if closing {
+                            recording.front_closed.store(true, Release);
+                        }
                         break !std::mem::replace(&mut inner.scheduled, true);
                     }
                 }
@@ -190,10 +199,7 @@ impl Front {
         }
         self.put(CLOSE, &[]);
         self.closed = true;
-        if let Some(recording) = &self.recording {
-            recording.front_closed.store(true, Release);
-        }
-        self.hand_over();
+        self.hand_over(true);
     }
 }
 
@@ -418,6 +424,24 @@ fn try_pop_urgent() -> Option<Arc<Recording>> {
     let r = held(&URGENT).pop_front()?;
     URGENT_LEN.fetch_sub(1, Relaxed);
     Some(r)
+}
+
+/// Helps translate one waiting `URGENT` recording (yielding between chunks as
+/// soon as `stop()` returns true so `victory-submit` never delays a ready head
+/// submission). Returns `true` if a recording was popped and helped.
+pub(crate) fn help_one_urgent(stop: &dyn Fn() -> bool) -> bool {
+    if TRANSLATOR.get() {
+        return false;
+    }
+    let Some(urgent) = try_pop_urgent() else {
+        return false;
+    };
+    urgent.picked();
+    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| urgent.run_until(stop))).is_err() {
+        crate::host::fail(format_args!("victory-submit panicked helping translate an urgent list"));
+    }
+    crate::host::flush_retired_local();
+    true
 }
 
 /// The title submitted `recording`: if it waits among [`READY`], it is
@@ -752,9 +776,12 @@ pub(crate) struct Recording {
     ahead: Mutex<Ahead>,
     /// Of the later part of a split recording: the recording it is part of
     /// ([`Recording::split`]); the records its targets were given at its
-    /// start (its state points into them).
+    /// start (its state points into them); and the exact title shadow at its
+    /// first chunk (for on-demand recursive splits with zero `victory-ahead`).
     parent: OnceLock<Weak<Recording>>,
     records: Mutex<Box<[u64]>>,
+    #[cfg(windows)]
+    start_shadow: OnceLock<Box<crate::draw::checkpoint::TitleShadow>>,
     /// Of a split recording: parts not translated to their end yet.
     segments_left: AtomicU32,
     /// Of a later part: the number its first piece has in the whole
@@ -893,6 +920,8 @@ impl Recording {
             ahead: Mutex::default(),
             parent: OnceLock::new(),
             records: Mutex::default(),
+            #[cfg(windows)]
+            start_shadow: OnceLock::new(),
             segments_left: AtomicU32::new(0),
             base: AtomicU64::new(0),
             part: AtomicU32::new(0),
@@ -988,51 +1017,54 @@ impl Recording {
 
     /// With [`SPLIT_MIN`] or more pieces queued behind this thread after
     /// piece `seq` (`left` of them): a second thread takes those from about
-    /// the middle on, and what the title hands over from now on, into a
-    /// list of ours of its own begun where they begin (what the title set
-    /// there, followed from the words: [`Ahead::snaps`]). Its host lists
-    /// run after this one's ([`super::join_split`]). Once per recording.
+    /// the middle on into a list of ours of its own begun where they begin,
+    /// reconstructing `TitleShadow` on demand from `start_shadow`,
+    /// `inner.kept`, `current_chunk`, and `inner.chunks[..from]` (zero
+    /// `words.clone()` or `victory-ahead` threads on normal lists). Its host
+    /// lists run after this one's ([`super::join_split`]). Once per part.
     #[cfg(windows)]
-    fn split(self: &Arc<Self>, seq: u64, left: u64) {
+    fn split(self: &Arc<Self>, seq: u64, left: u64, current_chunk: &[u64]) {
         if self.abandoned.load(Acquire) {
             return;
-        }
-        {
-            let inner = held(&self.inner);
-            if inner.child.is_some() || inner.waiting_for_back {
-                return;
-            }
         }
         let part = self.part.load(Relaxed);
         if part + 1 >= split_parts() {
             return;
         }
-        // (Pieces are numbered in the whole recording, whose first part
-        // follows what the title set.) Only split once the title has finished
-        // recording into this list (`front_closed`) and recorded no `EXTERNAL`
-        // (e.g. DXR BLAS/TLAS build/copy) ops, which mutate global state and
-        // TLAS descriptors in strict recording order.
+        // Only split once the title has finished recording into this list
+        // (`front_closed`, stored after pushing the final `CLOSE` chunk) and
+        // recorded no `EXTERNAL` (e.g. DXR BLAS/TLAS build/copy) ops, which
+        // mutate global state and TLAS descriptors in strict recording order.
         let Some(root) = self.root() else { return };
         if !root.front_closed.load(Acquire) || root.has_external.load(Acquire) {
             return;
         }
-        let seq = seq + self.base.load(Relaxed);
-        let target = seq + 1 + split_keep(left, part, split_parts());
-        let snap = {
-            let ahead = held(&root.ahead);
-            ahead
-                .snaps
-                .iter()
-                .filter(|(s, _)| *s > seq + 1 && *s <= seq + left)
-                .min_by_key(|(s, _)| s.abs_diff(target))
-                .map(|(s, shadow)| (*s, shadow.clone()))
-        };
-        let Some((at, shadow)) = snap else {
-            SPLITS[3].fetch_add(1, Relaxed);
+        let from = split_keep(left, part, split_parts()) as usize;
+        if from == 0 {
             return;
+        }
+        let shadow = {
+            let inner = held(&self.inner);
+            if inner.child.is_some() || inner.waiting_for_back || from >= inner.chunks.len() {
+                return;
+            }
+            let mut shadow = self
+                .start_shadow
+                .get()
+                .map_or_else(crate::draw::checkpoint::TitleShadow::default, |s| (**s).clone());
+            for kept_chunk in &inner.kept {
+                follow_words(kept_chunk, &mut shadow);
+            }
+            follow_words(current_chunk, &mut shadow);
+            for kept_future in inner.chunks.iter().take(from) {
+                follow_words(kept_future, &mut shadow);
+            }
+            shadow
         };
+        let at = self.base.load(Relaxed) + seq + 1 + from as u64;
         let child = Arc::new(Recording::new(self.kind));
         let _ = child.parent.set(Arc::downgrade(self));
+        let _ = child.start_shadow.set(Box::new(shadow.clone()));
         child.base.store(at, Relaxed);
         child.part.store(part + 1, Relaxed);
         let back = back_list(self.kind);
@@ -1049,9 +1081,6 @@ impl Recording {
         self.segments_left.store(2, Release);
         let moved = {
             let mut inner = held(&self.inner);
-            let from = (at - seq - 1) as usize;
-            let seq = seq - self.base.load(Relaxed);
-            let _ = seq;
             let mut later = held(&child.inner);
             if inner.waiting_for_back || from >= inner.chunks.len() {
                 drop(later);
@@ -1130,9 +1159,30 @@ impl Recording {
     /// Translates what there is. Unsubmitted recordings yield between chunks
     /// when submitted `URGENT` recordings are waiting for a worker.
     fn run(self: &Arc<Self>) {
+        self.run_until(&|| false);
+    }
+
+    /// Translates chunks until done or `stop()` signals true between chunks
+    /// (in which case any remaining chunks are re-queued to the front of
+    /// `URGENT` or `READY` so a worker immediately picks them up).
+    fn run_until(self: &Arc<Self>, stop: &dyn Fn() -> bool) {
+        let mut ran_any = false;
         loop {
             let (chunk, back, seq, left) = {
                 let mut inner = held(&self.inner);
+                if ran_any && stop() && !inner.chunks.is_empty() {
+                    let is_urgent = urgent_on() && self.submitted_at.load(Relaxed) != 0;
+                    drop(inner);
+                    if is_urgent {
+                        let _ready = held(&READY);
+                        held(&URGENT).push_front(self.clone());
+                        URGENT_LEN.fetch_add(1, Relaxed);
+                    } else {
+                        held(&READY).push_back(self.clone());
+                    }
+                    WORK.notify_one();
+                    return;
+                }
                 if self.submitted_at.load(Relaxed) == 0
                     && URGENT_LEN.load(Relaxed) > 0
                     && !inner.chunks.is_empty()
@@ -1169,13 +1219,14 @@ impl Recording {
                 }
                 (chunk, inner.back as This, seq, left)
             };
+            ran_any = true;
             #[cfg(windows)]
             if seq > 0 && crate::live::THIN_SPLIT_CHECK.get() && self.parent.get().is_none() {
                 self.check(seq, back);
             }
             #[cfg(windows)]
             if left >= SPLIT_MIN && crate::live::THIN_SPLIT.get() && self.kind == 0 {
-                self.split(seq, left);
+                self.split(seq, left, &chunk);
             }
             let began = std::time::Instant::now();
             if self.began.load(Relaxed) == 0 {
@@ -1552,7 +1603,7 @@ pub(crate) fn for_external(this: This) -> Option<This> {
     if front.closed {
         return None;
     }
-    front.hand_over();
+    front.hand_over(false);
     let mut recording = front.recording.clone()?;
     // Follow any split chain until we own the tail part with no active
     // translator (`!scheduled && child.is_none()`).
@@ -1948,7 +1999,7 @@ extern "system" fn copy_texture_region_x(
 fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool, u64, u64) {
     let (mut i, mut calls, mut closed, mut work, mut work_ns) = (0, 0, false, 0, 0u64);
     let mut skip = left();
-    let measure = TRANSLATOR.get();
+    let measure = TRANSLATOR.get() && timing_phases();
     #[cfg(windows)]
     let mut state_hold = super::StateHold::acquire(list);
     while i < stream.len() {
@@ -2364,7 +2415,7 @@ mod tests {
         let mut f = Front::default();
         f.recording = Some(first.clone());
         f.put(Plain::TOPOLOGY as u64, &[4]);
-        f.hand_over();
+        f.hand_over(false);
         assert!(held(&first.inner).chunks.is_empty());
         assert!(held(&second.inner).chunks.is_empty());
         assert_eq!(held(&third.inner).chunks.len(), 1);

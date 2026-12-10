@@ -65,6 +65,10 @@ pub(super) trait Work: Send {
     fn met(ask: &Self::Ask) -> bool;
     /// Whether it is a present: everything before it goes first, met or not.
     fn shows(&self) -> bool;
+    /// Whether it is a lightweight fence signal that does not launch GPU work.
+    fn is_signal(&self) -> bool {
+        false
+    }
     /// Whether it is a submission.
     fn runs(&self) -> bool;
     /// Whether it stands for other work, which takes its place in the line
@@ -164,6 +168,12 @@ pub(super) trait Work: Send {
     /// numbers.
     fn stands(&self) -> usize {
         STOOD_OTHER
+    }
+    /// When the lane stands idle at [`STOOD_LISTS`], lets `victory-submit`
+    /// help translate one waiting `URGENT` list (stopping between chunks once
+    /// `stop()` returns true) instead of sleeping on a 1 ms timer.
+    fn help_translating(_stop: &dyn Fn() -> bool) -> bool {
+        false
     }
 }
 
@@ -441,6 +451,52 @@ impl<W: Work> Lane<W> {
                                 if state.items.is_empty() {
                                     continue;
                                 }
+                                // Still waiting on a CPU-written memory value: poll
+                                // up to 4x 250 us via a high-resolution waitable timer
+                                // instead of `Condvar::wait_timeout(1ms)` (which
+                                // overshoots 1-2 ms on Windows' default timer tick).
+                                drop(state);
+                                for _ in 0..4 {
+                                    sleep_high_res_us(250);
+                                    if self.asked_gen.load(Acquire) != seen_asked
+                                        || value_waits.iter().any(|ask| W::met(ask))
+                                    {
+                                        break;
+                                    }
+                                }
+                                state = self.lock();
+                                break;
+                            }
+                        }
+                        // When standing on untranslated lists (`STOOD_LISTS`),
+                        // let `victory-submit` help translate a waiting `URGENT`
+                        // recording (yielding between chunks the instant any
+                        // head entry wakes via `asked_gen`) instead of parking
+                        // idle on its fast core.
+                        let stands_lists = {
+                            let mut seen_q: Vec<usize> = Vec::new();
+                            let mut any_lists = false;
+                            for e in &state.items {
+                                if !seen_q.contains(&e.queue) {
+                                    seen_q.push(e.queue);
+                                    if e.what.stands() == STOOD_LISTS {
+                                        any_lists = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            any_lists
+                        };
+                        if stands_lists {
+                            let seen_asked = state.asked;
+                            drop(state);
+                            let helped = W::help_translating(&|| self.asked_gen.load(Acquire) != seen_asked);
+                            state = self.lock();
+                            if helped || state.asked != state.served {
+                                break;
+                            }
+                            if state.items.is_empty() {
+                                continue;
                             }
                         }
                         // It stands at something the CPU may write without
@@ -856,7 +912,11 @@ impl<W: Work> Lane<W> {
         if runs > 0 {
             let state = self.lock();
             let floor = state.floor(entry.queue);
-            let next_is_present = state.items.front().is_some_and(|e| e.what.shows());
+            let next_is_present = state
+                .items
+                .iter()
+                .find(|e| !e.what.is_signal())
+                .is_some_and(|e| e.what.shows());
             drop(state);
             if next_is_present {
                 W::followed_by_present();
@@ -872,6 +932,58 @@ impl<W: Work> Lane<W> {
         }
         self.moved.notify_all();
         true
+    }
+}
+
+/// Sleeps for `us` microseconds using a thread-local Windows high-resolution
+/// waitable timer (`CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`) so wakeup overshoot
+/// stays `<= 250 us` instead of Windows' default 1-2 ms timer tick.
+fn sleep_high_res_us(us: u64) {
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::System::Threading::{
+        CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, INFINITE, SetWaitableTimer,
+        TIMER_ALL_ACCESS, WaitForSingleObject,
+    };
+    struct HighResTimer(HANDLE);
+    impl Drop for HighResTimer {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: handle owned exclusively by this thread-local.
+                unsafe { CloseHandle(self.0) };
+            }
+        }
+    }
+    thread_local! {
+        static TIMER: HighResTimer = {
+            // SAFETY: null security attributes and unnamed high-res timer.
+            let h = unsafe {
+                CreateWaitableTimerExW(
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                    TIMER_ALL_ACCESS,
+                )
+            };
+            HighResTimer(h)
+        };
+    }
+    let due_100ns = -(us.saturating_mul(10) as i64);
+    let waited = TIMER.with(|t| {
+        if t.0.is_null() {
+            return false;
+        }
+        // SAFETY: live thread-local waitable timer handle with relative due time.
+        unsafe {
+            if SetWaitableTimer(t.0, &due_100ns, 0, None, std::ptr::null(), 0) != 0 {
+                let _ = WaitForSingleObject(t.0, INFINITE);
+                true
+            } else {
+                false
+            }
+        }
+    });
+    if !waited {
+        std::thread::sleep(Duration::from_micros(us));
     }
 }
 
@@ -1011,6 +1123,10 @@ impl Work for Job {
         }
     }
 
+    fn help_translating(stop: &dyn Fn() -> bool) -> bool {
+        crate::list::thin::help_one_urgent(stop)
+    }
+
     fn met(ask: &Ask) -> bool {
         match ask {
             Ask::Wait(fence, value) => crate::fence::completed(fence.as_this()) >= *value,
@@ -1021,6 +1137,10 @@ impl Work for Job {
 
     fn shows(&self) -> bool {
         matches!(self, Job::Present(..))
+    }
+
+    fn is_signal(&self) -> bool {
+        matches!(self, Job::Signal(..))
     }
 
     fn runs(&self) -> bool {

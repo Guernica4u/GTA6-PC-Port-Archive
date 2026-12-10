@@ -954,17 +954,18 @@ impl Batch {
         let _flush = crate::timeline::span("refreshes of copies");
         let started = std::time::Instant::now();
         let before = [0, 2].map(|i| PREPARING[i].load(Ordering::Relaxed));
-        // Partition `work` into soft-table spans (`soft::any`) versus truly
-        // non-soft spans (`ready_work`). Keeping ALL soft spans in `soft_work`
-        // guarantees every soft span is covered by ONE coalesced
-        // `guard_views_ranges_scoped_inline` + `PREGUARDED` scope (eliminating
-        // uncoalesced per-span `VirtualProtect` calls inside `Self::update`),
-        // while `victory-wide-*` concurrently refresh all non-soft `ready_work`
-        // and non-soft `ready_due` textures.
+        // Partition `work` into unsettled soft-table spans (`soft_work`) versus
+        // non-soft and already-settled soft spans (`ready_work`). A soft span
+        // with `check_per_page && !shadow.has_pending_any()` already proved in
+        // `nothing_new_fast_state()` that all its soft pages are settled
+        // (`QUIET && !WAITING`), so `victory-wide-*` can refresh it concurrently
+        // with `guard_views_ranges_scoped_inline` on `victory-submit` (and if a
+        // concurrent title fault opens an alias mid-flight, `soft::writes`
+        // outside `PREGUARDED` guards it on demand).
         let mut ready_work = Vec::with_capacity(work.len());
         let mut soft_work = Vec::new();
         for item in work {
-            if crate::soft::any(item.1, item.2) {
+            if crate::soft::any(item.1, item.2) && (!item.3 || item.0.has_pending_any()) {
                 soft_work.push(item);
             } else {
                 ready_work.push(item);

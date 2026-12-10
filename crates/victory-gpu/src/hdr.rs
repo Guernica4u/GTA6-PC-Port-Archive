@@ -416,7 +416,12 @@ impl Output {
     fn look(&mut self, swap_chain: &IDXGISwapChain3, hwnd: HWND) -> bool {
         // SAFETY: a window of ours; NEAREST always gives a monitor.
         let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) }.0 as isize;
-        if monitor == self.monitor && self.checked.is_some_and(|t| t.elapsed() < RECHECK) {
+        let interval = if !self.monitor_hdr && !self.ever {
+            Duration::from_secs(10)
+        } else {
+            RECHECK
+        };
+        if monitor == self.monitor && self.checked.is_some_and(|t| t.elapsed() < interval) {
             return false;
         }
         let first = self.checked.is_none();
@@ -456,6 +461,44 @@ impl Output {
         self.monitor_hdr = hdr;
         self.luminance = lum;
         changed
+    }
+
+    /// Fast read-only plan lookup that never touches `IDXGISwapChain3` while an
+    /// asynchronous `Present` may be in flight on another thread. Returns `None`
+    /// whenever a periodic monitor check or colour-space update is due.
+    pub(crate) fn cached_plan(
+        &self,
+        hwnd: HWND,
+        format: DXGI_FORMAT,
+        picture: Encoding,
+    ) -> Option<Plan> {
+        if !hdr_requested() {
+            return Some(Plan::default());
+        }
+        // SAFETY: a window of ours; NEAREST always gives a monitor.
+        let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) }.0 as isize;
+        let interval = if !self.monitor_hdr && !self.ever {
+            Duration::from_secs(10)
+        } else {
+            RECHECK
+        };
+        if monitor != self.monitor || !self.checked.is_some_and(|t| t.elapsed() < interval) {
+            return None;
+        }
+        let pq = picture == Encoding::Pq;
+        let want_hdr = pq && self.monitor_hdr && format == DXGI_FORMAT_R10G10B10A2_UNORM && !self.refused;
+        let target = if want_hdr {
+            DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
+        } else {
+            DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709
+        };
+        let needs_set = self.space != Some(target) && (self.ever || want_hdr);
+        if needs_set {
+            return None;
+        }
+        let hdr = self.space == Some(DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020);
+        let plan = Plan { hdr: hdr && pq, tonemap: pq && !hdr };
+        (plan == self.last).then_some(plan)
     }
 
     /// Sets the swap chain's colour space for a `picture` presented in

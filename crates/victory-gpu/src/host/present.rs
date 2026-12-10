@@ -783,11 +783,19 @@ const fn can_defer_present(presenting_ahead: bool, has_framegen: bool, has_dlss_
     presenting_ahead && !has_framegen && !has_dlss_fg
 }
 
-/// Completes the previous frame's asynchronous `Present` (if any) before this
-/// frame touches `ResizeBuffers`, `GetCurrentBackBufferIndex`, `before_present`,
-/// or `p.panel.draw`.
+/// Harvests any already-completed asynchronous `Present` results without blocking.
+fn drain_previous(p: &mut Presenter) {
+    for done in present_stage::drain_completed() {
+        let _meter = crate::timeline::span("the frame meter");
+        let _ = finish_present(p, done.status, done.finished_at, done.generated, done.dlss_generated);
+    }
+}
+
+/// Completes all in-flight asynchronous `Present`s (if any) before this frame
+/// touches `ResizeBuffers`, `GetCurrentBackBufferIndex`, `before_present`, or
+/// `p.panel.draw`.
 fn finish_previous(p: &mut Presenter) {
-    if let Some(done) = present_stage::take_previous() {
+    for done in present_stage::take_all_previous() {
         let _meter = crate::timeline::span("the frame meter");
         let _ = finish_present(p, done.status, done.finished_at, done.generated, done.dlss_generated);
     }
@@ -867,6 +875,75 @@ impl Host {
         }
         let state_u32 = state;
         let p = presenter.as_mut()?;
+        // Harvest any already-completed deferred presents non-blockingly so
+        // `p.meter` and `p.panel` stay current without stalling `victory-submit`.
+        drain_previous(p);
+        // Borderless, one plane: the buffers the window's size, the picture
+        // in the middle of them at its own size. Minimized (no client area),
+        // as the buffers are.
+        let boxed = if planes.is_none() && crate::borderless() {
+            let client = match client_size(p.hwnd) {
+                (0, _) | (_, 0) => (p.width, p.height),
+                client => client,
+            };
+            pillarbox((width, height), client)
+        } else {
+            None
+        };
+        // Hot path: plain single-plane present onto a matching swap chain with
+        // no overlay, exposure/tonemap composer, pillarbox, framegen, or visible
+        // panel. Defers `waitable`, `GetCurrentBackBufferIndex`, `CopyResource`
+        // (fused directly onto Frame N's open `TailClose` when available!), and
+        // `Present` onto `victory-send` with depth-2 pipelining so `victory-submit`
+        // returns immediately (< 10 us) to start Frame N+1!
+        #[cfg(not(feature = "diagnostics"))]
+        {
+            let plain_deferred_ok = send_stage::on()
+                && late_free_present()
+                && present_stage::on()
+                && planes.is_none()
+                && adjust.is_none()
+                && boxed.is_none()
+                && p.framegen.is_none()
+                && p.dlss_fg.is_none()
+                && (p.width, p.height, p.format) == (width, height, format)
+                && p.meter.last_present == windows::Win32::Foundation::S_OK
+                && present_stage::last_present_ok()
+                && p.hdr.cached_plan(p.hwnd, format, picture).is_some_and(|plan| !plan.tonemap)
+                && !p.panel.showing();
+            if plain_deferred_ok
+                && let Some((done, ticket)) = present_stage::reserve_pipelined(
+                    present_stage::Pending {
+                        swap_chain: p.swap_chain.clone(),
+                        allow_tearing: p.allow_tearing,
+                        generated: false,
+                        dlss_generated: false,
+                    },
+                    2,
+                )
+            {
+                for item in done {
+                    let _meter = crate::timeline::span("the frame meter");
+                    let _ = finish_present(p, item.status, item.finished_at, item.generated, item.dlss_generated);
+                }
+                if p.meter.last_present == windows::Win32::Foundation::S_OK && present_stage::last_present_ok() {
+                    let _ = self.execute_deferred_present(
+                        send_stage::DeferredCopy {
+                            texture: texture.clone(),
+                            state: D3D12_RESOURCE_STATES(state_u32 as i32),
+                            swap_chain: p.swap_chain.clone(),
+                            waitable: p.waitable.map(|h| h.0 as usize),
+                        },
+                        ticket,
+                    );
+                    let _ = frame;
+                    return Some(false);
+                }
+                // Status changed to occluded/error while waiting on slot 2:
+                // cancel reservation via Drop and fall through to the slow path.
+                drop(ticket);
+            }
+        }
         finish_previous(p);
         // Move DXGI's frame-latency wait onto `victory-submit` when the swap
         // chain is actively presenting (`S_OK`) so `Present()` on `victory-send`
@@ -894,18 +971,6 @@ impl Host {
                 }
             }
         }
-        // Borderless, one plane: the buffers the window's size, the picture
-        // in the middle of them at its own size. Minimized (no client area),
-        // as the buffers are.
-        let boxed = if planes.is_none() && crate::borderless() {
-            let client = match client_size(p.hwnd) {
-                (0, _) | (_, 0) => (p.width, p.height),
-                client => client,
-            };
-            pillarbox((width, height), client)
-        } else {
-            None
-        };
         if boxed.is_some() && p.clear_view.is_none() {
             // SAFETY: a plain descriptor heap of one render-target view.
             p.clear_view = unsafe {
@@ -923,6 +988,7 @@ impl Host {
         if (p.width, p.height, p.format) != (buffer_width, buffer_height, format) {
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);
+            send_stage::release_present_kept();
             if let Some(fg) = p.framegen.as_mut() {
                 fg.resizing();
             }
@@ -1417,6 +1483,7 @@ impl Host {
             }
             let mut showing = crate::timeline::span("the host's Present");
             let (status, finished_at, _) = present_stage::present_now(&p.swap_chain, p.allow_tearing);
+            present_stage::note_present_ok(status == windows::Win32::Foundation::S_OK);
             showing.next("the frame meter");
             let presented = finish_present(p, status, finished_at, generated, dlss_generated);
             showing.end();
@@ -1455,6 +1522,7 @@ impl Host {
                 "process exit: GPU work could not be waited for (a thread ended in a submission); letting the presenter go anyway"
             );
         }
+        send_stage::release_present_kept();
         // FSR frame generation retires while the swap chain and its textures
         // are still alive, as at a resize.
         if let Some(fg) = p.framegen.as_mut() {

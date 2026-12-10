@@ -40,7 +40,12 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
 
-use windows::Win32::Graphics::Direct3D12::{ID3D12CommandList, ID3D12GraphicsCommandList};
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE,
+    D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATES, ID3D12CommandAllocator, ID3D12CommandList,
+    ID3D12GraphicsCommandList, ID3D12Resource,
+};
+use windows::Win32::Graphics::Dxgi::IDXGISwapChain3;
 use windows::core::Interface;
 
 /// Whether the send stage is on: `VICTORY_SEND_STAGE=1`, submissions are
@@ -136,6 +141,22 @@ pub(super) struct TailClose {
 // `PreludeBatch` is `Send`; resources stay alive in the submission's `Flight`.
 unsafe impl Send for TailClose {}
 
+/// Plain single-plane swap-chain copy deferred onto `victory-send` so
+/// `victory-submit` does not block on Frame N-1's `Present`, waitable object,
+/// `GetCurrentBackBufferIndex`, or `Host::submit`. Fuses directly onto Frame N's
+/// open `TailClose` when available (0 extra command lists / `ExecuteCommandLists`).
+pub(super) struct DeferredCopy {
+    pub(super) texture: ID3D12Resource,
+    pub(super) state: D3D12_RESOURCE_STATES,
+    pub(super) swap_chain: IDXGISwapChain3,
+    pub(super) waitable: Option<usize>,
+}
+
+// SAFETY: D3D12/DXGI COM interfaces are ref-counted and free-threaded; swap-chain
+// calls run strictly on `victory-send` after `present_worker_wait_idle()`, and
+// `waitable` stays owned by `Presenter` until `finish_previous` + `settle`.
+unsafe impl Send for DeferredCopy {}
+
 /// What is left of a submission once it is prepared.
 pub(super) struct Job {
     /// Target host queue (`crate::queues::GRAPHICS` or `COMPUTE`).
@@ -187,6 +208,9 @@ pub(super) struct Job {
     /// Snapshot of copy-queue upload sequence queued before this submission was
     /// prepared (`0` for host-owned/empty submissions that need no texture land).
     pub(super) ahead_seq: u64,
+    /// Optional plain single-plane swap-chain copy to record on `victory-send`
+    /// (fused onto Frame N's open `TailClose` when available).
+    pub(super) deferred_copy: Option<DeferredCopy>,
     /// Optional swap-chain present to run inline on `victory-send` once this
     /// job's lists have been executed and signalled on `host.queue` (strictly
     /// before popping any subsequent frame's submissions).
@@ -208,6 +232,24 @@ unsafe impl Send for KeptPrefills {}
 
 static PRELUDE_KEPT: Mutex<KeptPrefills> = Mutex::new(KeptPrefills(VecDeque::new()));
 
+/// Swap-chain back buffers and source textures retained by deferred
+/// `present_copy` commands until their graphics fence completes (or drained
+/// explicitly right after `settle_now` before `ResizeBuffers` / shutdown).
+static PRESENT_KEPT: Mutex<KeptPrefills> = Mutex::new(KeptPrefills(VecDeque::new()));
+
+struct PresentCopySlot {
+    allocator: ID3D12CommandAllocator,
+    list: ID3D12GraphicsCommandList,
+    timer: Option<std::sync::Arc<super::gpu_timings::ListTimer>>,
+    flown_fence: u64,
+}
+
+// SAFETY: D3D12 allocators/lists are free-threaded and only touched on
+// `victory-send` once `host.fence.GetCompletedValue() >= flown_fence`.
+unsafe impl Send for PresentCopySlot {}
+
+static PRESENT_COPY_POOL: Mutex<Vec<PresentCopySlot>> = Mutex::new(Vec::new());
+
 fn release_prefills() {
     let finished = super::FINISHED.load(Ordering::Acquire);
     let mut done = Vec::new();
@@ -219,6 +261,210 @@ fn release_prefills() {
     }
     drop(kept);
     drop(done);
+}
+
+fn release_present_kept_done(completed_fence: u64) {
+    let mut done = Vec::new();
+    let mut kept = PRESENT_KEPT.lock().unwrap_or_else(|e| e.into_inner());
+    while kept.0.front().is_some_and(|(v, _)| *v <= completed_fence) {
+        if let Some((_, res)) = kept.0.pop_front() {
+            done.push(res);
+        }
+    }
+    drop(kept);
+    drop(done);
+}
+
+/// Drops all swap-chain back buffers and source textures held for deferred
+/// `present_copy` lists. Caller must ensure `send_stage::drain()` and GPU
+/// settle have completed (e.g. right before `ResizeBuffers` or shutdown).
+pub(super) fn release_present_kept() {
+    let mut kept = PRESENT_KEPT.lock().unwrap_or_else(|e| e.into_inner());
+    let done = std::mem::take(&mut kept.0);
+    drop(kept);
+    drop(done);
+}
+
+/// Records the exact plain single-plane `present_copy` barriers + `CopyResource`
+/// onto an open graphics command list (`texture` `state -> COPY_SOURCE -> state`,
+/// `back` `PRESENT -> COPY_DEST -> PRESENT`).
+///
+/// # Safety
+/// `list` must be open; `texture` and `back` must stay alive until GPU completion.
+unsafe fn record_plain_present_copy(
+    list: &ID3D12GraphicsCommandList,
+    texture: &ID3D12Resource,
+    state: D3D12_RESOURCE_STATES,
+    back: &ID3D12Resource,
+) {
+    // SAFETY: caller guarantees an open command list and live resources.
+    unsafe {
+        if state != D3D12_RESOURCE_STATE_COPY_SOURCE {
+            list.ResourceBarrier(&[
+                super::transition(texture, state, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                super::transition(back, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST),
+            ]);
+            list.CopyResource(back, texture);
+            list.ResourceBarrier(&[
+                super::transition(texture, D3D12_RESOURCE_STATE_COPY_SOURCE, state),
+                super::transition(back, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT),
+            ]);
+        } else {
+            list.ResourceBarrier(&[super::transition(
+                back,
+                D3D12_RESOURCE_STATE_PRESENT,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+            )]);
+            list.CopyResource(back, texture);
+            list.ResourceBarrier(&[super::transition(
+                back,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_STATE_PRESENT,
+            )]);
+        }
+    }
+}
+
+fn record_pooled_present_copy(
+    host: &super::Host,
+    texture: &ID3D12Resource,
+    state: D3D12_RESOURCE_STATES,
+    back: &ID3D12Resource,
+    fence_value: u64,
+) -> ID3D12CommandList {
+    // SAFETY: monotonic graphics fence query.
+    let completed = unsafe { host.fence.GetCompletedValue() };
+    let mut slot = {
+        let mut pool = PRESENT_COPY_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        pool.iter()
+            .position(|s| s.flown_fence <= completed)
+            .map(|i| pool.swap_remove(i))
+    };
+    if let Some(ref mut s) = slot {
+        if let Some(timer) = s.timer.as_deref() {
+            timer.harvest(host.timestamp_frequency());
+        }
+        // SAFETY: `s.flown_fence <= completed`, so GPU execution has finished.
+        if let Err(e) = unsafe { s.allocator.Reset().and_then(|()| s.list.Reset(&s.allocator, None)) } {
+            super::fail(format_args!("pooled deferred present_copy list did not reset ({e})"));
+        }
+    } else {
+        // SAFETY: plain D3D12 allocator + direct command list creation.
+        let (allocator, list) = unsafe {
+            let alloc: ID3D12CommandAllocator = match host.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) {
+                Ok(a) => a,
+                Err(e) => super::fail(format_args!("deferred present_copy allocator failed ({e})")),
+            };
+            let list: ID3D12GraphicsCommandList = match host.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None) {
+                Ok(l) => l,
+                Err(e) => super::fail(format_args!("deferred present_copy command list failed ({e})")),
+            };
+            (alloc, list)
+        };
+        let timer = super::gpu_timings::on()
+            .then(|| super::gpu_timings::ListTimer::new(&host.device).map(std::sync::Arc::new))
+            .flatten();
+        slot = Some(PresentCopySlot {
+            allocator,
+            list,
+            timer,
+            flown_fence: 0,
+        });
+    }
+    let mut slot = slot.unwrap();
+    if let Some(timer) = slot.timer.as_deref() {
+        timer.mark(&slot.list, "present_copy");
+    }
+    // SAFETY: `slot.list` is open; `texture` and `back` are retained in `PRESENT_KEPT`.
+    unsafe { record_plain_present_copy(&slot.list, texture, state, back) };
+    if let Some(timer) = slot.timer.as_deref() {
+        timer.finish(&slot.list);
+        timer.mark_submitted();
+    }
+    // SAFETY: `slot.list` is open and ready to close.
+    if let Err(e) = unsafe { slot.list.Close() } {
+        super::fail(format_args!("pooled deferred present_copy list did not close ({e})"));
+    }
+    let cmd: ID3D12CommandList = match slot.list.cast() {
+        Ok(c) => c,
+        Err(e) => super::fail(format_args!("pooled deferred present_copy cast failed ({e})")),
+    };
+    slot.flown_fence = fence_value;
+    PRESENT_COPY_POOL.lock().unwrap_or_else(|e| e.into_inner()).push(slot);
+    cmd
+}
+
+fn close_open_tail(tc: TailClose) {
+    if let Some(timer) = tc.timer.as_deref() {
+        timer.finish(tc.rec.list_for_query());
+    }
+    // SAFETY: `tc.rec` is open and ready to close before `ExecuteCommandLists`.
+    if let Err(e) = unsafe { tc.rec.close_now() } {
+        super::fail(format_args!("an open tail command list did not close ({e})"));
+    }
+}
+
+/// Finalizes any `DeferredCopy` (and/or still-open `TailClose`) on `victory-send`
+/// strictly after `present_worker_wait_idle()` so swap-chain calls never race
+/// with Frame N-1's `Present`.
+fn resolve_deferred_present(host: &super::Host, ready: &mut ReadyJob) {
+    let Some(copy) = ready.deferred_copy.take() else {
+        if let Some(tc) = ready.open_tail.take() {
+            close_open_tail(tc);
+        }
+        return;
+    };
+    // SAFETY: monotonic graphics fence query.
+    release_present_kept_done(unsafe { host.fence.GetCompletedValue() });
+    if let Some(h) = copy.waitable
+        && super::present_stage::last_present_ok()
+    {
+        // SAFETY: live handle from `GetFrameLatencyWaitableObject`, kept alive by `Presenter`.
+        unsafe {
+            windows::Win32::System::Threading::WaitForSingleObject(
+                windows::Win32::Foundation::HANDLE(h as *mut std::ffi::c_void),
+                100,
+            );
+        }
+    }
+    // SAFETY: `present_worker_wait_idle()` has returned; swap chain is live and idle.
+    let back = unsafe {
+        let index = copy.swap_chain.GetCurrentBackBufferIndex();
+        copy.swap_chain.GetBuffer::<ID3D12Resource>(index)
+    };
+    match (back, ready.open_tail.take()) {
+        (Ok(back), Some(tc)) => {
+            let list = tc.rec.list_for_copy_texture();
+            if let Some(timer) = tc.timer.as_deref() {
+                timer.mark(list, "present_copy");
+            }
+            // SAFETY: `tc.rec` is open and unique; `back` and `copy.texture` are retained in `PRESENT_KEPT`.
+            unsafe { record_plain_present_copy(list, &copy.texture, copy.state, &back) };
+            close_open_tail(tc);
+            PRESENT_KEPT
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .0
+                .push_back((ready.value, vec![back, copy.texture]));
+        }
+        (Ok(back), None) => {
+            let cmd = record_pooled_present_copy(host, &copy.texture, copy.state, &back, ready.value);
+            ready.lists.push(Some(cmd));
+            PRESENT_KEPT
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .0
+                .push_back((ready.value, vec![back, copy.texture]));
+        }
+        (Err(e), open_tail) => {
+            if let Some(tc) = open_tail {
+                close_open_tail(tc);
+            }
+            tracing::warn!(error = %e, "deferred present_copy: swap_chain.GetBuffer failed; cancelling present");
+            // Drops armed `Ticket`, incrementing `completed` and waking any waiter.
+            ready.post_present = None;
+        }
+    }
 }
 
 // SAFETY: D3D12 lists (free-threaded), closed, which nothing records into
@@ -291,6 +537,7 @@ struct PresentWorker {
     state: Mutex<PresentWorkerState>,
     has_work: Condvar,
     idle: Condvar,
+    active: std::sync::atomic::AtomicBool,
 }
 
 struct PresentWorkerState {
@@ -304,7 +551,12 @@ impl PresentWorker {
             state: Mutex::new(PresentWorkerState { pending: None, busy: false }),
             has_work: Condvar::new(),
             idle: Condvar::new(),
+            active: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    fn is_busy(&self) -> bool {
+        self.active.load(Ordering::Acquire)
     }
 
     fn start_fn(&self, job: Box<dyn FnOnce() + Send>) {
@@ -314,6 +566,7 @@ impl PresentWorker {
         }
         st.pending = Some(job);
         st.busy = true;
+        self.active.store(true, Ordering::Release);
         drop(st);
         self.has_work.notify_one();
     }
@@ -331,6 +584,7 @@ impl PresentWorker {
             fn drop(&mut self) {
                 let mut st = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
                 st.busy = false;
+                self.0.active.store(false, Ordering::Release);
                 drop(st);
                 self.0.idle.notify_all();
             }
@@ -381,6 +635,10 @@ fn present_worker_wait_idle() {
     if let Some(Some(w)) = PRESENT_WORKER.get() {
         w.wait_idle();
     }
+}
+
+fn present_worker_is_busy() -> bool {
+    PRESENT_WORKER.get().and_then(|w| *w).is_some_and(PresentWorker::is_busy)
 }
 
 /// Waits until every job handed so far is on the queue (and any deferred
@@ -451,7 +709,7 @@ fn worker() {
         let mut extra_heaps: Vec<crate::descriptor::SyncedHeaps> = Vec::new();
         let mut extra_sent_as: u64 = 0;
         let mut done_count = 1u64;
-        let job = {
+        let (job, keep_tail_open) = {
             let mut s = sends();
             let mut first = loop {
                 if let Some(job) = s.jobs.pop_front() {
@@ -475,7 +733,13 @@ fn worker() {
                     done_count += 1;
                 }
             }
-            first
+            let keep_tail_open = first.queue == crate::queues::GRAPHICS
+                && first.post_present.is_none()
+                && first.tail_can_fuse
+                && !first.tail_closes.is_empty()
+                && (first.followed_by_present
+                    || s.jobs.front().is_some_and(|j| j.is_fusable_present() && j.deferred_copy.is_some()));
+            (first, keep_tail_open)
         };
         let value = job.value;
         // Phase 1 (`prepare`): CPU-side prelude recording, deferred work-list
@@ -483,7 +747,7 @@ fn worker() {
         // zero `host.queue` calls, so Frame N+1 Job 1 prepares concurrently
         // with Frame N's in-flight `IDXGISwapChain3::Present` on `victory-present`.
         let mut ready = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            prepare(host, job, extra_heaps, extra_sent_as)
+            prepare(host, job, extra_heaps, extra_sent_as, keep_tail_open)
         })) {
             Ok(ready) => ready,
             Err(_) => {
@@ -492,13 +756,14 @@ fn worker() {
             }
         };
         // Strict FIFO barrier: wait for any prior frame's `Present(N-1)` to
-        // return BEFORE waiting for a trailing `present_copy(N)` so
-        // `victory-submit`'s `finish_previous(p)` is already unblocked.
+        // return BEFORE waiting for a trailing `present_copy(N)` or touching
+        // `IDXGISwapChain3`.
         present_worker_wait_idle();
-        // Coalesce an already-queued trailing `present_copy` job onto Frame N's
-        // last graphics submission, eliminating 1 separate WDDM `ExecuteCommandLists`
-        // + `Signal` round-trip right before `Present(N)`. Because `next.value >
-        // ready.value`, signalling `next.value` satisfies all waiters for both.
+        // Coalesce an already-queued trailing `present_copy` / `DeferredCopy`
+        // onto Frame N's last graphics submission, fusing plain copies directly
+        // onto `ready.open_tail` (0 extra command lists / `ExecuteCommandLists`
+        // / `Signal`). Because `next.value > ready.value`, signalling
+        // `next.value` satisfies all waiters for both.
         if ready.can_coalesce_present() {
             let next_present = {
                 let mut s = sends();
@@ -525,14 +790,19 @@ fn worker() {
                 STATS[0].fetch_add(1, Ordering::Relaxed);
                 drop(next_job.heaps);
                 ready.lists.extend(next_job.lists);
+                ready.deferred_copy = next_job.deferred_copy;
                 ready.value = next_job.value;
                 ready.post_present = next_job.post_present;
                 done_count += 1;
             }
         }
         let dispatch_value = ready.value;
-        // Phase 2 (`dispatch`): `ExecuteCommandLists` + `Signal` on `host.queue`.
-        let post_present = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| dispatch(host, ready))) {
+        // Phase 2 (`dispatch`): resolve deferred `present_copy` / open tail,
+        // then `ExecuteCommandLists` + `Signal` on `host.queue`.
+        let post_present = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            resolve_deferred_present(host, &mut ready);
+            dispatch(host, ready)
+        })) {
             Ok(post_present) => post_present,
             Err(_) => {
                 super::fail(format_args!("the send stage panicked sending the submission of fence value {dispatch_value} (VICTORY_SEND_STAGE=1)"));
@@ -553,17 +823,21 @@ fn worker() {
         let has_more = !s.jobs.is_empty();
         drop(s);
         DONE.notify_all();
-        // When another submission is queued (or `Present` was just launched and
-        // Frame N+1 Job 1 is imminent), do not stall `victory-send` resetting
-        // landed lists (`victory-late-wait` resets landed lists concurrently).
-        if !has_more && !launched_present {
+        // When `victory-late-wait` (`super::relay()`) is active, it resets landed
+        // lists and harvests timers concurrently off the critical path; only fall
+        // back to synchronous `super::land()` when the relay is off.
+        if !has_more && !launched_present && !super::relay() {
             let landing = std::time::Instant::now();
             let _landing = crate::timeline::span("send stage: landed lists reset and given back");
             super::land();
             release_prefills();
+            // SAFETY: monotonic graphics fence query.
+            release_present_kept_done(unsafe { host.fence.GetCompletedValue() });
             STATS[4].fetch_add(landing.elapsed().as_nanos() as u64, Ordering::Relaxed);
-        } else if dispatch_value.is_multiple_of(8) {
+        } else if !has_more || dispatch_value.is_multiple_of(8) {
             release_prefills();
+            // SAFETY: monotonic graphics fence query.
+            release_present_kept_done(unsafe { host.fence.GetCompletedValue() });
         }
     }
 }
@@ -596,7 +870,11 @@ impl Job {
             && next.pre_sync.as_ref().is_none_or(|p| {
                 let sync_ok = p.sync.is_none()
                     || (merge_pre_sync() && p.sync_can_merge && p.sync_queue == crate::queues::GRAPHICS);
-                sync_ok && p.up_wait.is_none() && p.extra.is_empty() && p.sync_wait_other == 0
+                let up_wait_ok = p.up_wait.as_ref().is_none_or(|(fence, val)| {
+                    // SAFETY: monotonic copy-queue fence already signalled before enqueue.
+                    unsafe { fence.GetCompletedValue() >= *val }
+                });
+                sync_ok && up_wait_ok && p.extra.is_empty() && p.sync_wait_other == 0
             })
             && self.lists.len() + next.lists.len() + usize::from(next.pre_sync.as_ref().is_some_and(|p| p.sync.is_some())) <= 192
     }
@@ -763,6 +1041,8 @@ struct ReadyJob {
     extra_sent_as: u64,
     lists: Vec<Option<ID3D12CommandList>>,
     cuts: Vec<usize>,
+    open_tail: Option<TailClose>,
+    deferred_copy: Option<DeferredCopy>,
     value: u64,
     post_present: Option<super::present_stage::Ticket>,
     followed_by_present: bool,
@@ -781,6 +1061,7 @@ fn prepare(
     job: Job,
     extra_heaps: Vec<crate::descriptor::SyncedHeaps>,
     extra_sent_as: u64,
+    keep_tail_open: bool,
 ) -> ReadyJob {
     let Job {
         queue,
@@ -794,7 +1075,7 @@ fn prepare(
         made,
         mut preludes,
         mid_syncs,
-        tail_closes,
+        mut tail_closes,
         tail_can_fuse: _,
         needs_full_wait: _,
         mut lists,
@@ -802,11 +1083,13 @@ fn prepare(
         submission,
         value,
         ahead_seq,
+        deferred_copy,
         post_present,
         followed_by_present,
         #[cfg(feature = "diagnostics")]
         stamp,
     } = job;
+    let mut open_tail = if keep_tail_open { tail_closes.pop() } else { None };
     STATS[0].fetch_add(1, Ordering::Relaxed);
     let mut kept: Vec<windows::Win32::Graphics::Direct3D12::ID3D12Resource> = Vec::new();
     let mut merged_pre: Option<(Option<(windows::Win32::Graphics::Direct3D12::ID3D12Fence, u64)>, Option<ID3D12CommandList>, u64)> =
@@ -867,7 +1150,7 @@ fn prepare(
     // Record deferred preludes and close deferred work lists (appending any
     // fused mid-submission prelude batches onto their tails) before waiting on
     // `heaps` so D3D12 recording overlaps with the heaps round.
-    if !preludes.is_empty() || !mid_syncs.is_empty() || !tail_closes.is_empty() {
+    if !preludes.is_empty() || !mid_syncs.is_empty() || !tail_closes.is_empty() || open_tail.is_some() {
         let _rec = crate::timeline::span("send stage: recording preludes");
         for (idx, sync, fused_prelude) in mid_syncs {
             let cmd = match (sync, fused_prelude) {
@@ -934,6 +1217,13 @@ fn prepare(
                 }
             }
         }
+        if let Some(ref mut tc) = open_tail
+            && let Some(batch) = tc.batch.take()
+        {
+            tc.rec.narrow_stage_state(tc.stage_cap);
+            // SAFETY: `tc.rec` is open and kept alive by this submission's `Flight`.
+            unsafe { batch.record_onto_rec(host, &tc.rec, tc.timer.as_deref(), &mut |r| kept.push(r.clone())) };
+        }
     }
     if !kept.is_empty() {
         PRELUDE_KEPT.lock().unwrap_or_else(|e| e.into_inner()).0.push_back((submission, kept));
@@ -949,11 +1239,14 @@ fn prepare(
     let making = std::time::Instant::now();
     crate::descriptor::make_waiting_of(made);
     STATS[2].fetch_add(making.elapsed().as_nanos() as u64, Ordering::Relaxed);
-    // Land copy-queue texture uploads during `prepare()` (concurrently with
-    // Frame N's `Present()` on `victory-present`) instead of stalling after
-    // `present_worker_wait_idle()`.
+    // Land copy-queue texture uploads during `prepare()` only when the GPU
+    // already has headroom (`victory-present` active or `> 1` batch in flight)
+    // so best-effort anti-pop-in waits never starve the graphics queue.
     if ahead_seq > 0 {
-        crate::texture::ahead::land_through(ahead_seq);
+        // SAFETY: monotonic graphics fence query.
+        let gpu_headroom = present_worker_is_busy()
+            || SENT_FENCE.load(Ordering::Acquire) > unsafe { host.fence.GetCompletedValue() }.saturating_add(1);
+        crate::texture::ahead::land_through_with_headroom(ahead_seq, gpu_headroom);
     }
     ReadyJob {
         queue,
@@ -966,6 +1259,8 @@ fn prepare(
         extra_sent_as,
         lists,
         cuts,
+        open_tail,
+        deferred_copy,
         value,
         post_present,
         followed_by_present,
@@ -986,6 +1281,8 @@ fn dispatch(host: &super::Host, ready: ReadyJob) -> Option<super::present_stage:
         extra_sent_as,
         mut lists,
         mut cuts,
+        open_tail: _,
+        deferred_copy: _,
         value,
         post_present,
         followed_by_present: _,
@@ -1421,6 +1718,7 @@ mod tests {
             submission,
             value,
             ahead_seq: submission,
+            deferred_copy: None,
             post_present: None,
             followed_by_present: false,
             #[cfg(feature = "diagnostics")]
@@ -1547,5 +1845,148 @@ mod tests {
             }),
         );
         assert!(!job_a.can_coalesce_graphics_next(&blocked_sync));
+    }
+
+    /// Fusing plain `present_copy` legacy `ResourceBarrier` + `CopyResource`
+    /// onto an open `Rec` tail list that already emitted Enhanced `Barrier()`
+    /// executes cleanly in a single command list under the D3D12 debug layer
+    /// and copies exact texture pixels.
+    #[test]
+    fn fused_present_copy_on_open_enhanced_tail_clean() {
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        let _ = host.log_messages();
+        let make_tex = |initial: D3D12_RESOURCE_STATES| -> Option<ID3D12Resource> {
+            let props = D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_DEFAULT,
+                ..Default::default()
+            };
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: 4,
+                Height: 4,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                ..Default::default()
+            };
+            let mut res: Option<ID3D12Resource> = None;
+            // SAFETY: plain 4x4 RGBA8 default texture.
+            unsafe {
+                host.device
+                    .CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc, initial, None, &mut res)
+                    .ok()?;
+            }
+            res
+        };
+        let (Some(src), Some(dst), Some((up, up_ptr)), Some((rb, rb_ptr))) = (
+            make_tex(D3D12_RESOURCE_STATE_COPY_DEST),
+            make_tex(D3D12_RESOURCE_STATE_PRESENT),
+            host.shared_buffer(4096),
+            host.shared_buffer(4096),
+        ) else {
+            return;
+        };
+        // SAFETY: mapped 4 KiB staging buffers.
+        unsafe {
+            up_ptr.cast::<u32>().write_volatile(0x1122_3344);
+            rb_ptr.cast::<u32>().write_volatile(0);
+        }
+        let work = host.new_list().unwrap();
+        let footprint = D3D12_SUBRESOURCE_FOOTPRINT {
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            Width: 4,
+            Height: 4,
+            Depth: 1,
+            RowPitch: 256,
+        };
+        // SAFETY: open command list, live resources, synchronized via fence before readback.
+        unsafe {
+            // Upload pixel `(0,0) = 0x1122_3344` into `src` and transition to `PIXEL_SHADER_RESOURCE`.
+            let list = work.list.list_for_copy_texture();
+            let dst_loc = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::ManuallyDrop::new(Some(src.clone())),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+            };
+            let src_loc = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::ManuallyDrop::new(Some(up.clone())),
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                        Offset: 0,
+                        Footprint: footprint,
+                    },
+                },
+            };
+            list.CopyTextureRegion(&dst_loc, 0, 0, 0, &src_loc, None);
+            std::mem::ManuallyDrop::into_inner(dst_loc.pResource);
+            std::mem::ManuallyDrop::into_inner(src_loc.pResource);
+            list.ResourceBarrier(&[transition(
+                &src,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+            )]);
+            // Also emit an Enhanced `WaitForAll` barrier onto the same open `Rec` list!
+            let batch = super::super::PreludeBatch {
+                items: vec![super::super::PreludeItem::WaitForAll],
+            };
+            batch.record_onto_rec(host, &work.list, None, &mut |_| {});
+            // Now fuse `record_plain_present_copy` directly onto the same open `Rec` tail!
+            super::record_plain_present_copy(
+                work.list.list_for_copy_texture(),
+                &src,
+                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                &dst,
+            );
+            // Copy `dst` back to readback buffer to verify exact pixels.
+            let list2 = work.list.list_for_copy_texture();
+            list2.ResourceBarrier(&[transition(
+                &dst,
+                D3D12_RESOURCE_STATE_PRESENT,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )]);
+            let rb_dst = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::ManuallyDrop::new(Some(rb.clone())),
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                        Offset: 0,
+                        Footprint: footprint,
+                    },
+                },
+            };
+            let rb_src = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::ManuallyDrop::new(Some(dst.clone())),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+            };
+            list2.CopyTextureRegion(&rb_dst, 0, 0, 0, &rb_src, None);
+            std::mem::ManuallyDrop::into_inner(rb_dst.pResource);
+            std::mem::ManuallyDrop::into_inner(rb_src.pResource);
+            work.list.close_now().unwrap();
+
+            let cmd = work.list.as_command_list().unwrap();
+            host.queue.ExecuteCommandLists(&[Some(cmd)]);
+            let fence: ID3D12Fence = host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            host.queue.Signal(&fence, 1).unwrap();
+            while fence.GetCompletedValue() < 1 {
+                std::thread::yield_now();
+            }
+            assert_eq!(rb_ptr.cast::<u32>().read_volatile(), 0x1122_3344);
+        }
+        assert_eq!(
+            host.log_messages(),
+            None,
+            "D3D12 debug layer reported an error on fused present_copy on open enhanced tail"
+        );
+        drop(src);
+        drop(dst);
+        drop(up);
+        drop(rb);
     }
 }

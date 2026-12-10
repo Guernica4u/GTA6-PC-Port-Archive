@@ -34,7 +34,8 @@
 //!   armed ticket completes its reservation so `victory-submit` can never
 //!   deadlock in [`take_previous`].
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Dxgi::{
@@ -67,8 +68,8 @@ struct State<R> {
     reserved: u64,
     /// Reservations completed (executed or cancelled) by the sender/drop.
     completed: u64,
-    /// Result of the last completed present, awaiting [`Stage::take_previous`].
-    result: Option<R>,
+    /// Completed present results in submission order, awaiting harvesting.
+    results: VecDeque<R>,
 }
 
 /// Single-in-flight asynchronous present handshake with RAII reservation
@@ -121,7 +122,7 @@ impl<J, R> Ticket<J, R> {
     fn finish(mut self, result: R) {
         self.armed = false;
         let mut s = self.stage.lock();
-        s.result = Some(result);
+        s.results.push_back(result);
         s.completed += 1;
         drop(s);
         self.stage.finished.notify_all();
@@ -145,7 +146,7 @@ impl<R> Stage<R> {
             state: Mutex::new(State {
                 reserved: 0,
                 completed: 0,
-                result: None,
+                results: VecDeque::new(),
             }),
             finished: Condvar::new(),
         })
@@ -170,12 +171,46 @@ impl<R> Stage<R> {
         }
     }
 
-    /// Waits for any reserved present to finish and returns its result.
-    /// Returns `(waited, wait_ns, result)`.
-    fn take_previous(&self) -> (bool, u64, Option<R>) {
+    /// Reserves a pipelined slot allowing up to `max_inflight` reservations in
+    /// flight simultaneously (strictly executed one at a time in FIFO order on
+    /// `victory-send` / `victory-present`). Blocks only when `reserved - completed >= max_inflight`,
+    /// returning `(waited, wait_ns, completed_results, ticket)`.
+    fn reserve_pipelined<J>(self: &Arc<Self>, job: J, max_inflight: u64) -> (bool, u64, Vec<R>, Ticket<J, R>) {
+        let max_inflight = max_inflight.max(1);
+        let mut s = self.lock();
+        let (waited, wait_ns) = if s.reserved.saturating_sub(s.completed) >= max_inflight {
+            let began = std::time::Instant::now();
+            let _waiting = crate::timeline::span("waiting for the previous present");
+            while s.reserved.saturating_sub(s.completed) >= max_inflight {
+                s = self.finished.wait(s).unwrap_or_else(|e| e.into_inner());
+            }
+            (true, began.elapsed().as_nanos() as u64)
+        } else {
+            (false, 0)
+        };
+        let done: Vec<R> = s.results.drain(..).collect();
+        s.reserved += 1;
+        drop(s);
+        let ticket = Ticket {
+            stage: self.clone(),
+            job: Some(job),
+            armed: true,
+        };
+        (waited, wait_ns, done, ticket)
+    }
+
+    /// Non-blocking drain of all completed present results so far.
+    fn drain_completed(&self) -> Vec<R> {
+        let mut s = self.lock();
+        s.results.drain(..).collect()
+    }
+
+    /// Waits for every reserved present to finish and drains all results.
+    /// Returns `(waited, wait_ns, results)`.
+    fn take_all_previous(&self) -> (bool, u64, Vec<R>) {
         let mut s = self.lock();
         if s.completed == s.reserved {
-            return (false, 0, s.result.take());
+            return (false, 0, s.results.drain(..).collect());
         }
         let target = s.reserved;
         let began = std::time::Instant::now();
@@ -183,10 +218,31 @@ impl<R> Stage<R> {
         while s.completed < target {
             s = self.finished.wait(s).unwrap_or_else(|e| e.into_inner());
         }
-        let result = s.result.take();
+        let results: Vec<R> = s.results.drain(..).collect();
         drop(s);
-        (true, began.elapsed().as_nanos() as u64, result)
+        (true, began.elapsed().as_nanos() as u64, results)
     }
+
+    /// Waits for any reserved present to finish and returns its result.
+    /// Returns `(waited, wait_ns, result)`.
+    #[cfg(test)]
+    fn take_previous(&self) -> (bool, u64, Option<R>) {
+        let (waited, wait_ns, mut results) = self.take_all_previous();
+        (waited, wait_ns, results.pop())
+    }
+}
+
+/// Whether the most recent `IDXGISwapChain3::Present` returned `S_OK`.
+/// Used by `victory-send` to skip `WaitForSingleObject(waitable, 100)` when
+/// the swap chain is occluded (`DXGI_STATUS_OCCLUDED`).
+static LAST_PRESENT_OK: AtomicBool = AtomicBool::new(true);
+
+pub(super) fn last_present_ok() -> bool {
+    LAST_PRESENT_OK.load(Ordering::Acquire)
+}
+
+pub(super) fn note_present_ok(ok: bool) {
+    LAST_PRESENT_OK.store(ok, Ordering::Release);
 }
 
 /// Since the last frame-rate line: presents run on `victory-send`,
@@ -227,16 +283,37 @@ pub(super) fn reserve(pending: Pending) -> Option<Ticket> {
     Some(stage()?.reserve(pending))
 }
 
-/// Waits for the previous frame's deferred present (if any) to complete and
-/// returns its result.
-pub(super) fn take_previous() -> Option<Done> {
+/// Reserves a pipelined present slot allowing up to `max_inflight` deferred
+/// presents in flight (blocking only when the queue depth reaches `max_inflight`),
+/// returning any completed results harvested so far plus the new ticket.
+#[cfg_attr(feature = "diagnostics", allow(dead_code))]
+pub(super) fn reserve_pipelined(pending: Pending, max_inflight: u64) -> Option<(Vec<Done>, Ticket)> {
     let stage = stage()?;
-    let (waited, wait_ns, done) = stage.take_previous();
+    let (waited, wait_ns, done, ticket) = stage.reserve_pipelined(pending, max_inflight);
     if waited {
         STATS[2].fetch_add(1, Ordering::Relaxed);
         STATS[3].fetch_add(wait_ns, Ordering::Relaxed);
     }
-    done
+    Some((done, ticket))
+}
+
+/// Non-blocking drain of all completed deferred present results.
+pub(super) fn drain_completed() -> Vec<Done> {
+    stage().map_or_else(Vec::new, |s| s.drain_completed())
+}
+
+/// Waits for all in-flight deferred presents (if any) to complete and returns
+/// their results in submission order.
+pub(super) fn take_all_previous() -> Vec<Done> {
+    let Some(stage) = stage() else {
+        return Vec::new();
+    };
+    let (waited, wait_ns, results) = stage.take_all_previous();
+    if waited {
+        STATS[2].fetch_add(1, Ordering::Relaxed);
+        STATS[3].fetch_add(wait_ns, Ordering::Relaxed);
+    }
+    results
 }
 
 /// Calls `IDXGISwapChain3::Present` with optional tearing and a one-time
@@ -282,6 +359,7 @@ fn run_present(job: Pending) -> Done {
     // `victory-send` runs no subsequent `ExecuteCommandLists` until `Present`
     // returns.
     let (status, finished_at, elapsed) = unsafe { present_now(&job.swap_chain, job.allow_tearing) };
+    note_present_ok(status == windows::Win32::Foundation::S_OK);
     STATS[0].fetch_add(1, Ordering::Relaxed);
     STATS[1].fetch_add(elapsed.as_nanos() as u64, Ordering::Relaxed);
     Done {
@@ -539,5 +617,36 @@ mod tests {
         land_release.wait();
         sender.join().unwrap();
         assert_eq!(*order.lock().unwrap(), vec!["send", "present", "land_enter", "land_exit"]);
+    }
+
+    #[test]
+    fn pipelined_depth_two_overlaps_two_frames_and_recovers_from_drop_cancel() {
+        let stage = Stage::<u64>::new();
+        // Depth 2: first two reservations must NOT block even while ticket 1 is still active.
+        let (w1, _, d1, t1) = stage.reserve_pipelined(10u64, 2);
+        assert!(!w1);
+        assert!(d1.is_empty());
+        let (w2, _, d2, t2) = stage.reserve_pipelined(20u64, 2);
+        assert!(!w2);
+        assert!(d2.is_empty());
+
+        // Complete t1 on a background thread after a short delay while reservation 3 blocks.
+        let s_bg = stage.clone();
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(10));
+            t1.run_with(|v| v * 2, || {});
+            // Drop t2 armed (cancelled) so a 4th wait / take_all_previous wakes cleanly.
+            drop(t2);
+            let _ = s_bg;
+        });
+
+        let (w3, _, d3, t3) = stage.reserve_pipelined(30u64, 2);
+        assert!(w3, "third reservation must wait while 2 presents are in flight");
+        assert_eq!(d3, vec![20]);
+        t3.run_with(|v| v * 2, || {});
+        releaser.join().unwrap();
+
+        let (_, _, rest) = stage.take_all_previous();
+        assert_eq!(rest, vec![60]);
     }
 }

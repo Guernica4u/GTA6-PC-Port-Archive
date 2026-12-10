@@ -164,6 +164,27 @@ pub(crate) fn sweep(heap: usize, work: impl FnOnce() -> Vec<Refresh> + Send + 's
     coming
 }
 
+/// Non-blocking read-only peek of the heap buffer sweep that a list picking
+/// views of `heap` is likely to receive at its turn, for R2 early write-watch
+/// asking (`prep::run_prep`). Never mutates `SWEEPS` (`frame`, `first_given`,
+/// `placed`) and never blocks if the sweep has not finished yet.
+pub(crate) fn peek_for_prep(heap: usize, own: Option<&Arc<Coming>>) -> Option<Arc<Vec<Refresh>>> {
+    let pass = {
+        let sweeps = SWEEPS.lock().unwrap_or_else(|e| e.into_inner());
+        match sweeps.as_ref() {
+            Some(s) if s.heap == heap => {
+                if s.frame != Some(SHOWN.load(Ordering::Relaxed)) {
+                    s.pass(own)
+                } else {
+                    own.cloned()
+                }
+            }
+            _ => own.cloned(),
+        }
+    };
+    pass.and_then(|c| c.now())
+}
+
 /// The refreshes a list that picks views of the heap at `heap` is given as it
 /// is submitted. `own`: the pass it began, if it did.
 pub(crate) fn given(heap: usize, own: Option<&Arc<Coming>>) -> Arc<Vec<Refresh>> {
