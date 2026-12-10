@@ -12,6 +12,9 @@
 //!   input messages stop at our window procedure, [`input::message`], and
 //!   the emulated GameInput reads every key, button and stick as released,
 //!   `victory_hle::modules::gameinput`), and the cursor shows.
+//! - The menu's Saves page exports the active profile's saves as one zip in
+//!   the game's `Saves/` and imports one back after staging, validating and
+//!   backing up the current saves ([`saves`]).
 //!
 //! `VICTORY_OVERLAY_SCALE=<factor>` scales both (default 1; the size also
 //! follows the picture's height: 1 at 1080 lines).
@@ -24,6 +27,7 @@ pub mod modmenu;
 pub(crate) mod paint;
 pub mod picker;
 pub mod playtime;
+pub mod saves;
 #[cfg(all(test, feature = "diagnostics"))]
 mod shots;
 pub mod taa;

@@ -380,18 +380,20 @@ pub(crate) enum Tab {
     Overlay,
     Keys,
     Achievements,
+    Saves,
     Cheats,
     Tunables,
     Dev,
 }
 
 #[cfg(test)]
-const TABS: [(Tab, &str); 8] = [
+const TABS: [(Tab, &str); 9] = [
     (Tab::Display, "Display"),
     (Tab::Graphics, "Graphics"),
     (Tab::Overlay, "Overlay"),
     (Tab::Keys, "Keys"),
     (Tab::Achievements, "Achievements"),
+    (Tab::Saves, "Saves"),
     (Tab::Cheats, "Cheats"),
     (Tab::Tunables, "Tunables"),
     (Tab::Dev, "Dev"),
@@ -458,6 +460,8 @@ pub(crate) struct MenuState {
     pub(crate) fsr_next: Option<(String, String)>,
     /// The action the Keyboard & Mouse page waits for a key or button to bind.
     pub(crate) rebind: Option<BindAction>,
+    /// Whether the Saves page has asked for the archive list of its folder.
+    saves_asked: bool,
     /// Optional filter on the Dev tab's launch variables list.
     pub(crate) env_filter: String,
     /// Last hovered or clicked item key on the active tab.
@@ -512,6 +516,7 @@ impl Default for MenuState {
             content_height: 0.0,
             fsr_next: None,
             rebind: None,
+            saves_asked: false,
             env_filter: String::new(),
             selected_key: String::new(),
             selected_tab: Tab::default(),
@@ -4077,6 +4082,122 @@ fn achievements_tab(ui: &mut egui::Ui, state: &mut MenuState, inspector: &mut In
 }
 
 // ============================================================================
+// Tab 4a: Saves (portable save export/import)
+// ============================================================================
+
+/// The Saves page: the active profile's saves as one portable zip in the
+/// game's `Saves/`, and an import that stages, validates and backs up before
+/// it replaces them ([`super::saves`]). The transfers themselves run off the
+/// frame path; the page only shows what the last one said.
+fn saves_tab(ui: &mut egui::Ui, state: &mut MenuState, inspector: &mut InspectorInfo) {
+    if !state.saves_asked {
+        state.saves_asked = true;
+        super::saves::run(super::saves::Request::Refresh);
+    }
+    let profile = super::saves::profile();
+    let folder = super::saves::archive_folder();
+    let ready = folder.is_some();
+    let waiting = "waiting for the title to open its saves".to_owned();
+    let profile_text = profile.as_ref().map_or_else(|| waiting.clone(), |p| p.display().to_string());
+    let archive_text = folder.as_ref().map_or_else(|| waiting.clone(), |p| p.display().to_string());
+
+    section_label(ui, "Portable Save Archive");
+    let archive_active = glass_row(
+        ui,
+        state,
+        "saves.archive",
+        "The active save profile",
+        Some((profile_text.as_str(), DIM)),
+        None,
+        false,
+        |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                // The control column lays out right to left: reverse the row so
+                // Export shows before the listing, left to right.
+                for (label, request) in super::saves::CHIPS.into_iter().rev() {
+                    if chip_button(ui, label, false, ready).clicked() {
+                        super::saves::run(request);
+                    }
+                }
+            });
+        },
+    );
+    if archive_active {
+        *inspector = InspectorInfo {
+            title: "Save archive".to_owned(),
+            body: format!(
+                "Export writes every file of {profile_text} as one zip in {archive_text}; \
+                 \"Find zips to import\" lists the zips already there."
+            ),
+            reset_entry: None,
+        };
+    }
+    kv(ui, "Archives", archive_text, TEXT);
+    let said = super::saves::status();
+    if !said.is_empty() {
+        ui.add_space(2.0);
+        note(ui, &said, DIM);
+    }
+
+    section_label(ui, "Import");
+    note(
+        ui,
+        "Import stages the zip, checks the saves it names, writes \
+         backup-before-import-<stamp>.zip of the current saves, then replaces them: a corrupt or \
+         failed import leaves the originals as they were. A save the title writes afterwards \
+         replaces an imported one, so import from the main menu where you can.",
+        FAINT,
+    );
+    let found = super::saves::found();
+    if found.is_empty() {
+        note(
+            ui,
+            "No archives listed yet: \"Export save\" writes one in the folder above, or \
+             \"Find zips to import\" lists what is already there.",
+            DIM,
+        );
+        return;
+    }
+    let mut import = None;
+    for (index, (name, path)) in found.into_iter().enumerate() {
+        let key = format!("saves.import.{index}");
+        let subtitle = path.display().to_string();
+        let mut clicked = false;
+        let active = glass_row(
+            ui,
+            state,
+            &key,
+            &name,
+            Some((subtitle.as_str(), FAINT)),
+            Some(("REPLACES SAVES", ROSE_SOFT, ROSE_TEXT)),
+            false,
+            |ui| {
+                if chip_button(ui, "Import", false, true).clicked() {
+                    clicked = true;
+                }
+            },
+        );
+        if clicked {
+            import = Some(index);
+        }
+        if active {
+            *inspector = InspectorInfo {
+                title: name.clone(),
+                body: "Stages this zip beside the saves, checks the saves it names, backs the current \
+                       saves up, then replaces them. The title reads the new saves the next time it \
+                       loads them."
+                    .to_owned(),
+                reset_entry: None,
+            };
+        }
+    }
+    if let Some(index) = import {
+        super::saves::run(super::saves::Request::Import(index));
+    }
+}
+
+// ============================================================================
 // Tab 4b: Keyboard & Mouse (bindings.txt)
 // ============================================================================
 
@@ -7383,6 +7504,7 @@ enum SidebarPage {
     Overlay,
     Keys,
     Achievements,
+    Saves,
     Player,
     Vehicles,
     Weapons,
@@ -7395,12 +7517,13 @@ enum SidebarPage {
 }
 
 impl SidebarPage {
-    const ALL: [SidebarPage; 14] = [
+    const ALL: [SidebarPage; 15] = [
         SidebarPage::Display,
         SidebarPage::Graphics,
         SidebarPage::Overlay,
         SidebarPage::Keys,
         SidebarPage::Achievements,
+        SidebarPage::Saves,
         SidebarPage::Player,
         SidebarPage::Vehicles,
         SidebarPage::Weapons,
@@ -7418,7 +7541,8 @@ impl SidebarPage {
             | SidebarPage::Graphics
             | SidebarPage::Overlay
             | SidebarPage::Keys
-            | SidebarPage::Achievements => SidebarGroup::System,
+            | SidebarPage::Achievements
+            | SidebarPage::Saves => SidebarGroup::System,
             SidebarPage::Player
             | SidebarPage::Vehicles
             | SidebarPage::Weapons
@@ -7437,6 +7561,7 @@ impl SidebarPage {
             SidebarPage::Overlay => "HUD & Overlay",
             SidebarPage::Keys => "Keyboard & Mouse",
             SidebarPage::Achievements => "Achievements",
+            SidebarPage::Saves => "Saves & Archive",
             SidebarPage::Player => "Player & Wanted",
             SidebarPage::Vehicles => "Vehicles",
             SidebarPage::Weapons => "Weapons",
@@ -7456,6 +7581,7 @@ impl SidebarPage {
             SidebarPage::Overlay => "Controller mod menu, F3 HUD, speedometer & menu layout",
             SidebarPage::Keys => "Rebind the keyboard and mouse keys of each action",
             SidebarPage::Achievements => "The achievements the title unlocked, kept on this PC",
+            SidebarPage::Saves => "Export the active save profile as one portable zip; import it back with a safety backup",
             SidebarPage::Player => "Survivability, abilities, wanted level & teleport",
             SidebarPage::Vehicles => "Vehicle physics toys & clickable class spawner",
             SidebarPage::Weapons => "Infinite ammo & live weapon loadout spawner",
@@ -7475,6 +7601,7 @@ impl SidebarPage {
             Tab::Overlay => SidebarPage::Overlay,
             Tab::Keys => SidebarPage::Keys,
             Tab::Achievements => SidebarPage::Achievements,
+            Tab::Saves => SidebarPage::Saves,
             Tab::Cheats => match state.cheat_subtab {
                 CheatSubTab::Player => SidebarPage::Player,
                 CheatSubTab::Vehicles => SidebarPage::Vehicles,
@@ -7496,6 +7623,7 @@ impl SidebarPage {
             SidebarPage::Overlay => state.tab = Tab::Overlay,
             SidebarPage::Keys => state.tab = Tab::Keys,
             SidebarPage::Achievements => state.tab = Tab::Achievements,
+            SidebarPage::Saves => state.tab = Tab::Saves,
             SidebarPage::Player => {
                 state.tab = Tab::Cheats;
                 state.cheat_subtab = CheatSubTab::Player;
@@ -8064,6 +8192,7 @@ pub(crate) fn menu(ctx: &egui::Context, stats: &Stats, state: &mut MenuState, am
                             Tab::Overlay => overlay_tab(ui, state, &mut inspector),
                             Tab::Keys => keys_tab(ui, state, &mut inspector),
                             Tab::Achievements => achievements_tab(ui, state, &mut inspector),
+                            Tab::Saves => saves_tab(ui, state, &mut inspector),
                             Tab::Cheats => cheats_tab(ui, state, &mut inspector),
                             Tab::Tunables => tunables_tab(ui, state, &mut inspector),
                             Tab::Dev => dev_tab(ui, stats, actions, state, ambient_on, &mut inspector),
@@ -8374,6 +8503,7 @@ pub(crate) mod tests {
         for page in [
             SidebarPage::Graphics,
             SidebarPage::Achievements,
+            SidebarPage::Saves,
             SidebarPage::Player,
             SidebarPage::Vehicles,
             SidebarPage::Tunables,
@@ -8381,6 +8511,38 @@ pub(crate) mod tests {
         ] {
             assert!(page_reset_items(page).is_empty(), "{page:?}");
         }
+    }
+
+    /// The Saves page is a System page whose two transfers are the export and
+    /// the listing that offers imports, and the keyboard cycling and the tab
+    /// dispatch find it like any other page.
+    #[test]
+    fn the_saves_page_is_a_system_page_offering_export_and_import() {
+        assert!(SidebarPage::ALL.contains(&SidebarPage::Saves));
+        assert_eq!(SidebarPage::Saves.group(), SidebarGroup::System);
+        assert!(visible_sidebar_pages().contains(&SidebarPage::Saves));
+        assert!(shown_tabs().any(|(tab, _)| tab == Tab::Saves));
+        assert_eq!(SidebarPage::Saves.nav_label(), "Saves & Archive");
+
+        // The page and the tab point at each other.
+        let mut state = MenuState::default();
+        SidebarPage::Saves.apply_to_state(&mut state);
+        assert_eq!(state.tab, Tab::Saves);
+        assert_eq!(SidebarPage::from_state(&state), SidebarPage::Saves);
+
+        // Its always-present controls: export, and the listing imports are
+        // picked from (a pick is `Request::Import` of that row's index).
+        assert_eq!(
+            crate::overlay::saves::CHIPS,
+            [
+                ("Export save", crate::overlay::saves::Request::Export),
+                ("Find zips to import", crate::overlay::saves::Request::Refresh)
+            ]
+        );
+        assert_eq!(
+            crate::overlay::saves::Request::Import(3),
+            crate::overlay::saves::Request::Import(3)
+        );
     }
 
     #[test]
