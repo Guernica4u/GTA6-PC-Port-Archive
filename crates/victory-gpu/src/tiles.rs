@@ -713,9 +713,36 @@ pub(crate) fn show_from(desc: &mut D3D12_SHADER_RESOURCE_VIEW_DESC, first: u32, 
     }
 }
 
+// Mip-0 copies from title staging into mapped, tiled BC7 host textures.
+// Count copies, not unique textures: a later upload consumes bandwidth again.
+#[cfg(feature = "diagnostics")]
+static BC7_UPLOADS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+#[cfg(feature = "diagnostics")]
+pub(crate) fn note_bc7_upload(tiled: &Tiled, width: u32, height: u32) {
+    let Some(&tiles) = tiled.standard.first() else { return };
+    let given = tiled.given.lock().unwrap_or_else(|e| e.into_inner());
+    if !given.levels[0] {
+        return;
+    }
+    BC7_UPLOADS[0].fetch_add(1, Ordering::Relaxed);
+    BC7_UPLOADS[1].fetch_add(u64::from(tiles), Ordering::Relaxed);
+    BC7_UPLOADS[2].fetch_add(
+        u64::from(width.div_ceil(4)) * u64::from(height.div_ceil(4)) * 16,
+        Ordering::Relaxed,
+    );
+}
+
 /// For the log, with the texture queue's line: what this saves, and what
 /// the mapping calls cost since the line before.
 pub(crate) fn status() {
+    #[cfg(feature = "diagnostics")]
+    {
+        let [copies, tiles, bytes] = BC7_UPLOADS.each_ref().map(|n| n.load(Ordering::Relaxed));
+        if copies != 0 {
+            tracing::info!(copies, tiles, bytes, "SAMPLER_FEEDBACK_BC7_UPLOAD_BASELINE");
+        }
+    }
     static BEFORE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
     let s: Vec<u64> = STATS.iter().map(|s| s.load(Ordering::Relaxed)).collect();
     if s[4] == 0 {

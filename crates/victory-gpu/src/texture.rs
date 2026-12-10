@@ -1616,6 +1616,15 @@ impl PreludeUpload {
                 on_card += 1;
                 continue;
             }
+            #[cfg(feature = "diagnostics")]
+            if level == 0
+                && matches!(self.staging.shape[2], 97..=99)
+                && self.copy.gpu_written.recorded.load(Relaxed) == 0
+                && let Some(tiled) = &self.copy.tiled
+            {
+                let f = footprint.Footprint;
+                crate::tiles::note_bc7_upload(tiled, f.Width, f.Height);
+            }
             uploaded += 1;
             let from = D3D12_TEXTURE_COPY_LOCATION {
                 // SAFETY: as above.

@@ -641,6 +641,17 @@ when the game cannot boot.
 - **Frame captures:** Launch with `-More @{ VICTORY_RECORD = 'D:\victory-captures'; VICTORY_RECORD_FRAMES = '1' }`,
   trigger via `F1 → Tools` (or `New-Item D:\victory-captures\go`), then trace any pixel
   offline with `victory replay <folder> --pixel x,y`.
+- **Sampler feedback probe:** On a sampler-feedback adapter with Windows SDK DXC,
+  run `cargo test -p victory-replay --test replay sampler_feedback_probe -- --ignored --nocapture`.
+  It compares identical point samples with and without a MinMip feedback write,
+  resolves the map, waits for readback, and reports demanded versus uploaded tiles
+  for a controlled reserved texture. It also checks coarse fallback with missing
+  fine tiles, a late fine-tile upload, and bilinear sampling across a tile edge.
+  The diagnostics texture log
+  `SAMPLER_FEEDBACK_BC7_UPLOAD_BASELINE` separately counts recorded mip-0 staging
+  copies to mapped BC7 tiled textures, standard tiles and BC7 payload bytes.
+  Enable the existing levels-on-demand policy to collect that upload baseline.
+  [D3D12 Sampler Feedback specification](https://microsoft.github.io/DirectX-Specs/d3d/SamplerFeedback.html)
 - **Single-frame recordings:** Press `F11` to start/stop (`%LOCALAPPDATA%\revictory\captures`).
 - **F10 issue capture:** Launch with `-More @{ VICTORY_MARK_FRAME_DIR = 'D:\issue-frames' }`
   (a folder outside the repository), then press `F10` while an issue is visible: the log

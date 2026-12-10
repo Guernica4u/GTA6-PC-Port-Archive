@@ -1919,3 +1919,6 @@ fn a_frame_is_recorded_and_replayed() {
     assert!(both.iter().all(|(_, r)| r.picture.unwrap().1));
     assert!(folder.join("replay.png").exists() && folder.join("replay-unchanged.png").exists());
 }
+
+#[path = "support/sampler_feedback.rs"]
+mod sampler_feedback;
