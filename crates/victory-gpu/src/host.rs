@@ -3869,6 +3869,27 @@ fn is_write_tex_state(state: u32) -> bool {
     state & (0x4 | 0x8 | 0x10 | 0x400 | 0x1000) != 0
 }
 
+/// The host-copy serials of every texture a submission names — those of its
+/// lists' `states` and those of `made`, whose waiting slots it publishes
+/// before it is sent — sorted and without repeats: the pending textures
+/// `crate::texture::ahead::land` waits for with `VICTORY_TEXTURE_SERIAL_WAIT`
+/// on, instead of every upload on its way.
+fn pending_texture_serials(runs: &[&HostList], made: &[usize]) -> Vec<u64> {
+    let mut serials = Vec::new();
+    for list in runs {
+        let states = list.states.lock().unwrap_or_else(|e| e.into_inner());
+        serials.extend(states.values().map(|(_, _, copy)| copy.serial));
+    }
+    for &resource in made {
+        if let Some(copy) = crate::resource::made_copy(resource as crate::object::This) {
+            serials.push(copy.serial);
+        }
+    }
+    serials.sort_unstable();
+    serials.dedup();
+    serials
+}
+
 /// For one plan of copies in the card's memory, with [`relay`]: `flags`
 /// holds, for every piece of every range of the plan, the copy, the
 /// piece's number in the copy and whether the compare flagged it there (or
@@ -7902,14 +7923,29 @@ impl Host {
     /// # Safety
     /// As [`Host::send_parts_on`].
     unsafe fn send_parts_as(&self, queue: usize, lists: &[Option<ID3D12CommandList>], cuts: Vec<usize>, value: u64, join: bool) {
-        // (The textures on their way to the card first, for a moment at most.)
-        crate::texture::ahead::land();
+        // (The textures on their way to the card first, for a moment at most:
+        // those the submission can use when they are known —
+        // `VICTORY_TEXTURE_SERIAL_WAIT` — else every one on its way, as
+        // before.)
+        let pending = crate::texture::ahead::take_pending(value);
         if lists.is_empty() {
             // Every list of the submission was empty and left out
             // (`VICTORY_SKIP_EMPTY_LISTS`): nothing to execute. The caller
             // still signals the fence behind it.
+            //
+            // What this batch must still publish is published before it is
+            // sent: the slots that waited for a texture's host copy
+            // (`crate::descriptor::make_waiting_of`, above the send) and the
+            // copy queue's completions, which publish their slots on the
+            // upload threads (`crate::texture::ahead::finish` →
+            // `crate::descriptor::host::flip_now`). Nothing of the batch runs
+            // on the card, so no upload's copy has to land before its fence:
+            // the wait is skipped (`VICTORY_TEXTURE_SERIAL_WAIT`; `0` takes
+            // the global wait as before).
+            crate::texture::ahead::land_submission(true, pending.as_deref());
             return;
         }
+        crate::texture::ahead::land_submission(false, pending.as_deref());
         let target_queue = self.queue_of(queue);
         let cuts: Vec<usize> = normalize_cuts(cuts, lists.len());
         if join
@@ -8497,15 +8533,29 @@ impl Host {
         // its round and the slots that waited for a texture (taken now:
         // those of textures made by later submissions are theirs) to that
         // thread, which does them before its lists go to the queue.
+        // The pending textures of this submission, when the serial wait
+        // (`VICTORY_TEXTURE_SERIAL_WAIT`) is on and there is anything on its
+        // way at all: noted for the fence value, so the send waits for those
+        // and not for every upload on its way ([`crate::texture::ahead`]).
+        let mut pending_serials: Option<Vec<u64>> = None;
+        let pending_known = late && crate::texture::ahead::serial_wait() && crate::texture::ahead::outstanding() > 0;
         let to_send = if late && send_stage::on() {
-            Some((heaps_synced, crate::descriptor::take_made_late()))
+            let made = crate::descriptor::take_made_late();
+            pending_serials = pending_known.then(|| pending_texture_serials(runs, &made));
+            Some((heaps_synced, made))
         } else {
             let heaps_began = std::time::Instant::now();
             drop(heaps_synced);
             crate::port_journal::heaps_waited(heaps_began.elapsed().as_nanos() as u64, heaps_on);
             // The slots that waited for a texture's host copy, before the
             // lists that may read them run.
-            crate::descriptor::make_waiting();
+            if pending_known {
+                let made = crate::descriptor::take_made_late();
+                pending_serials = Some(pending_texture_serials(runs, &made));
+                crate::descriptor::make_waiting_of(made);
+            } else {
+                crate::descriptor::make_waiting();
+            }
             None
         };
         #[cfg(feature = "diagnostics")]
@@ -8587,6 +8637,13 @@ impl Host {
             }
             *submitted += 1;
             let this_fence = *submitted;
+            // What this submission can use, for the send's narrowed wait
+            // (`VICTORY_TEXTURE_SERIAL_WAIT`; the send takes it by the fence
+            // value it is given). Noted before the lists are handed to the
+            // queue on the send stage's thread.
+            if let Some(serials) = pending_serials.take() {
+                crate::texture::ahead::note_pending(this_fence, serials);
+            }
             if dual_queues
                 && touch
                     .as_ref()
