@@ -331,7 +331,14 @@ impl Pool {
     /// Calls `f` with every number below `count`, on the pool's threads and
     /// this one, and returns when every call has.
     fn each(&self, count: usize, f: &(dyn Fn(usize) + Sync)) {
-        if count < 2 || self.threads < 2 {
+        self.each_asked(count, f, true);
+    }
+
+    /// [`Pool::each`] with the pool's helpers admitted or not: when they are
+    /// not, this thread runs every job itself and the kept threads stay
+    /// asleep (their number, names and priorities are not changed).
+    fn each_asked(&self, count: usize, f: &(dyn Fn(usize) + Sync), helpers: bool) {
+        if count < 2 || self.threads < 2 || !helpers {
             (0..count).for_each(f);
             return;
         }
@@ -409,18 +416,30 @@ fn view_threads(records: bool, setting: Option<&str>, logical_cpus: Option<usize
 /// the heaps' records copied as bytes, are others than those for the views
 /// picked by index: submissions wait for the first, lists for the second, and
 /// each kept the other waiting.
+///
+/// The records pool is where the speculative descriptor revalidation runs
+/// (`descriptor::sync_heaps`: the records of frames ago that no draw read
+/// since). While a submitted list or a refresh batch waits, the
+/// speculative-admission limiter (`crate::list::thin`) does not admit a
+/// records batch to the kept helpers: the thread that asks runs it alone, so
+/// no helper competes for a core. Everything the submission needs is still
+/// done, on that thread; the views pool and the landing pools are not
+/// limited (a list or a submission waits on their work).
 pub(crate) fn each_view(records: bool, count: usize, f: &(dyn Fn(usize) + Sync)) {
     static POOLS: [OnceLock<&'static Pool>; 2] = [const { OnceLock::new() }; 2];
-    POOLS[usize::from(records)]
-        .get_or_init(|| {
-            let threads = view_threads(
-                records,
-                std::env::var("VICTORY_VIEW_THREADS").ok().as_deref(),
-                std::thread::available_parallelism().ok().map(|n| n.get()),
-            );
-            Pool::new(if records { "victory-records" } else { "victory-views" }, threads)
-        })
-        .each(count, f);
+    let pool = POOLS[usize::from(records)].get_or_init(|| {
+        let threads = view_threads(
+            records,
+            std::env::var("VICTORY_VIEW_THREADS").ok().as_deref(),
+            std::thread::available_parallelism().ok().map(|n| n.get()),
+        );
+        Pool::new(if records { "victory-records" } else { "victory-views" }, threads)
+    });
+    let deferred = records && count > 0 && crate::list::thin::speculative_admission();
+    if deferred {
+        crate::list::thin::deferred(crate::list::thin::DEFER_DESCRIPTORS, count as u64);
+    }
+    pool.each_asked(count, f, !deferred);
 }
 
 /// A piece to land: the copy's number, the title address, its bytes.

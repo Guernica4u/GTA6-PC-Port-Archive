@@ -2372,6 +2372,31 @@ pub(crate) const fn wide_back() -> bool {
 
 pub(crate) type Job = Box<dyn FnOnce() + Send>;
 
+/// Threads standing waiting for a wide batch to finish ([`Latch::wait`]): a
+/// submission or a present waits for a refresh flush, the snapshots or the
+/// compares. That wait is the limiter's "a mandatory refresh is waiting"
+/// (`crate::list::thin::speculative_admission`), the pressure under which
+/// speculative work is deferred.
+static WIDE_WAITERS: AtomicUsize = AtomicUsize::new(0);
+
+/// Whether a thread waits for a wide batch ([`WIDE_WAITERS`]).
+pub(crate) fn refresh_waiting() -> bool {
+    WIDE_WAITERS.load(Ordering::Acquire) > 0
+}
+
+/// Counts one [`Latch::wait`] in [`WIDE_WAITERS`]; when the last such wait
+/// ends, the translating threads the limiter held look again
+/// (`crate::list::thin::wake_translators`).
+struct WideWait;
+
+impl Drop for WideWait {
+    fn drop(&mut self) {
+        if WIDE_WAITERS.fetch_sub(1, Ordering::AcqRel) == 1 {
+            crate::list::thin::wake_translators();
+        }
+    }
+}
+
 /// Atomic completion latch for a [`wide_spawn`] batch: workers decrement `rem`
 /// lock-free and only acquire `lock` to signal `done` on the final job.
 struct Latch {
@@ -2397,6 +2422,8 @@ impl Latch {
     }
 
     fn wait(&self) {
+        WIDE_WAITERS.fetch_add(1, Ordering::AcqRel);
+        let _waited = WideWait;
         spin(|| self.rem.load(Ordering::Acquire) == 0);
         if self.rem.load(Ordering::Acquire) == 0 {
             return;
@@ -2536,7 +2563,7 @@ fn wide(jobs: Vec<Job>) {
         return;
     }
     let _wide = crate::timeline::span("work spread over threads");
-    wide_spawn(jobs).wait();
+    spawn_all(jobs).wait();
 }
 
 /// Jobs handed to the kept threads ([`wide_spawn`]) and not waited for
@@ -2548,7 +2575,11 @@ pub(crate) struct Spawned {
 /// Hands `jobs` to the kept threads and returns at once. [`Spawned::wait`]
 /// (or its drop) does what is still queued on the waiting thread, then waits
 /// for the rest: what the jobs borrow must outlive that.
-pub(crate) fn wide_spawn(jobs: Vec<Job>) -> Spawned {
+///
+/// This is the way a batch no waiter treats as speculative goes: the
+/// refresh flush, the snapshots, the compares (`wide`). See [`wide_spawn`]
+/// for the plan beside a submission.
+fn spawn_all(jobs: Vec<Job>) -> Spawned {
     let count = jobs.len();
     if count == 0 {
         return Spawned { left: None };
@@ -2570,6 +2601,23 @@ pub(crate) fn wide_spawn(jobs: Vec<Job>) -> Spawned {
         }
     }
     Spawned { left: Some(left) }
+}
+
+/// The plan made beside a submission (`crate::host::front::Plan::start`):
+/// hands its jobs to the wide threads like [`spawn_all`], unless the
+/// speculative-admission limiter defers it (`crate::list::thin`).
+///
+/// The plan is pure preparation for the submission that made it: it folds
+/// the lists' fronts ahead. Deferring it loses nothing: the submission folds
+/// what it needs itself (`crate::host::front::Plan::take`), and the wide
+/// threads keep to the refresh flush, which the submission waits on.
+pub(crate) fn wide_spawn(jobs: Vec<Job>) -> Spawned {
+    let count = jobs.len();
+    if count > 0 && crate::list::thin::speculative_admission() {
+        crate::list::thin::deferred(crate::list::thin::DEFER_WIDE_PLAN, count as u64);
+        return Spawned { left: None };
+    }
+    spawn_all(jobs)
 }
 
 impl Spawned {
@@ -2886,6 +2934,11 @@ pub(crate) fn in_place_written(spans: &[(usize, usize)]) {
 /// could be in place (per frame); and how many refreshes that copied
 /// nothing were said so quickly (`crate::watch::nothing_new_quick`).
 pub(crate) fn kinds_line(frames: f64) {
+    // The speculative-admission limiter's account ([`crate::list::thin`]):
+    // printed with the frame log, nothing when it deferred nothing.
+    if let Some(line) = crate::list::thin::admission_line(frames) {
+        tracing::info!("{line}");
+    }
     let k: Vec<f64> = KINDS.iter().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames).collect();
     let (quick, walked) = crate::watch::quick_counts();
     let soft = crate::watch::soft_known_counts().map(|n| n as f64 / frames);
@@ -2999,11 +3052,13 @@ mod wide_tests {
         assert!(jobs.len() >= 3);
         wide(jobs);
         assert!(src == dst);
-        // In small pieces too, handed off and waited for later.
+        // In small pieces too, handed off and waited for later. (The plan's
+        // entry, [`super::wide_spawn`], may be deferred by the speculative
+        // limiter; this is the batch way that is never deferred.)
         dst.iter_mut().for_each(|b| *b = 0);
         let jobs = copy_jobs_of(copies, PIECE);
         assert!(jobs.len() >= len / PIECE);
-        super::wide_spawn(jobs).wait();
+        super::spawn_all(jobs).wait();
         assert!(src == dst);
     }
 
@@ -3020,7 +3075,7 @@ mod wide_tests {
                 }) as Job
             })
             .collect();
-        drop(super::wide_spawn(jobs));
+        drop(super::spawn_all(jobs));
         assert_eq!(ran.load(Ordering::Relaxed), 50);
     }
 
