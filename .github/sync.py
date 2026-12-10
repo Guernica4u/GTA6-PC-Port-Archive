@@ -25,7 +25,7 @@ PROJECTS = {
     "victory-xmem": ("lobomfz/VIctory-xmem", r"## Status"),
     "revictory": ("ReTerryDavis/ReVIctory", r"## Status"),
     "foxhound": ("readmet3xt-lab/foxhound", r"Status: "),
-    "larp": ("gamingwithhomie/larp", r"## What's Added in This Fork"),
+    "larp": ("larpcity/larp", r"## What's Added in "),  # was gamingwithhomie/larp; called LarpCity since 10 Dec 2026, mirrored at git.larpcity.xyz
     "revictory-rdna3": ("VGLALALA/ReVictory-RDNA3", r"## What to expect"),
     "portwatch": ("4lwayz/portwatch-vi", None),  # a tracker site, not a port: no progress steps, and docs/portwatch/ is a copy of it
 }
