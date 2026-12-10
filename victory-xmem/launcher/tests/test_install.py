@@ -42,6 +42,25 @@ class InstallTests(unittest.TestCase):
         self.assertEqual(programs, ["git", "ninja", "x86_64-w64-mingw32-gcc"])
         self.assertEqual(modules, ["libdrm", "libdrm_amdgpu", "xcb", "xcb-randr", "wayland-protocols"])
 
+    def test_outdated_modules_are_distinguished_from_missing(self) -> None:
+        from victory_launcher.core.install import parse_outdated_modules
+
+        lines = [
+            "install first: libdrm >= 2.4.133 xcb-dri3 >= 1.13 wayland-protocols >= 1.49",
+            "  libdrm >= 2.4.133 (installed: 2.4.132; does not satisfy requirement)",
+            "  xcb-dri3 >= 1.13 (not found by pkg-config)",
+            "  wayland-protocols >= 1.49 (installed: 1.47; does not satisfy requirement)",
+            "  unrelated >= 5 (installed: 4; does not satisfy requirement)",
+        ]
+        programs, modules = parse_install_first(lines)
+        self.assertEqual(programs, [])
+        self.assertEqual(parse_outdated_modules(lines, modules), {
+            "libdrm": "installed 2.4.132; requires >= 2.4.133",
+            "wayland-protocols": "installed 1.47; requires >= 1.49",
+        })
+        self.assertEqual(parse_outdated_modules(["install first: xcb-dri3"], ["xcb-dri3"]), {})
+        self.assertEqual(parse_outdated_modules(lines, []), {})
+
     def test_every_setup_program_has_a_package(self) -> None:
         progs = setup_sh_programs() + ["wine", "rustup"]
         for manager, table in PROGRAM_PACKAGES.items():

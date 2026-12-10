@@ -247,6 +247,11 @@ VICTORY_STAGING_LINGER_MB=
 # label: RAM left for the system
 KEEP_FREE=
 
+# Maximum swap in the game's systemd scope, in MiB (unset = 2048; 0 = no swap).
+# choices: 0|2048|4096|6144|8192
+# label: Game swap limit (MiB)
+SWAP_MAX_MB=
+
 # Dynamic 64 KiB page residency migration (1: on; off by default — static/demand
 # 2 MiB VRAM pools stay active without 64 KiB page-move stalls).
 # label: Memory paging (RAM and VRAM)

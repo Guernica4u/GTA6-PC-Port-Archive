@@ -747,3 +747,8 @@ Third-party code built in from source: [libdeflate](https://github.com/ebiggers/
 Biggers, 2024 Google LLC) through the crates `libdeflate-sys` and `libdeflater` (Apache-2.0), pinned to 1.26.1 in
 `Cargo.lock`, used by `VICTORY_DSTORAGE_LIBDEFLATE`. Cargo compiles its C files with `clang-cl` against the Windows
 SDK of `setup.sh sdk`, which the build uses already, so there is no extra step.
+
+
+### Low-memory Linux hosts
+
+`SWAP_MAX_MB` sets the systemd scope's swap limit in MiB (default 2048; 0 disables swap). It does not create swap or increase GPU memory. Increase it only if the host has sufficient configured swap. During play startup, a warning names each AMD DRM card with less than 10 GiB of GTT; check the selected GPU before changing kernel settings. The warning does not automatically change kernel parameters or cap memory.

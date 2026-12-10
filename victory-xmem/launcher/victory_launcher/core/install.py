@@ -154,6 +154,23 @@ def parse_install_first(lines: Iterable[str]) -> tuple[list[str], list[str]]:
     return programs, modules
 
 
+_OUTDATED_MODULE_RE = re.compile(
+    r"^\s*([a-z0-9_+\-]+)\s+(>=|<=|=|>|<)\s+([^\s()]+)"
+    r"\s+\(installed: ([^\s();]+); does not satisfy requirement\)\s*$"
+)
+
+
+def parse_outdated_modules(lines: Iterable[str], modules: Sequence[str]) -> dict[str, str]:
+    """Version details from setup.sh, restricted to the reported pkg-config modules."""
+    wanted = set(modules)
+    outdated: dict[str, str] = {}
+    for line in lines:
+        match = _OUTDATED_MODULE_RE.fullmatch(line)
+        if match and match[1] in wanted:
+            outdated[match[1]] = f"installed {match[4]}; requires {match[2]} {match[3]}"
+    return outdated
+
+
 def packages_for(manager: str, programs: Sequence[str], modules: Sequence[str]) -> tuple[list[str], list[str]]:
     """(packages, programs with no known package) for one package manager."""
     table = PROGRAM_PACKAGES.get(manager, {})

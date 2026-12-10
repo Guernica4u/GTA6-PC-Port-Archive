@@ -88,9 +88,9 @@ class PreparePage(Gtk.Box):
 
         # --- Missing host programs (filled from setup.sh's "install first:" lines) ---
         self._missing_group = Adw.PreferencesGroup(
-            title="Missing Programs",
+            title="Setup Dependencies",
             description=esc(
-                "Setup stopped because these are not installed. The launcher can install them for you; "
+                "Setup requires these programs or library versions. The launcher can install or update them; "
                 "your password is asked for by the system, not by the launcher."
             ),
         )
@@ -249,13 +249,24 @@ class PreparePage(Gtk.Box):
         finally:
             self._updating_env = False
 
-    def show_missing_programs(self, names: list[str], target: str) -> None:
-        """Show what setup.sh asked for and where Install will put it (`target`), or hide when empty."""
+    def show_missing_programs(self, names: list[str], target: str, outdated: dict[str, str] | None = None) -> None:
+        """Show missing or outdated dependencies and where Install will put them."""
         if not names:
             self._missing_group.set_visible(False)
             return
-        self._missing_row.set_title(f"{len(names)} Missing")
-        self._missing_row.set_subtitle(f"{' '.join(names)}\n{target}.")
+        outdated = outdated or {}
+        old = [name for name in names if name in outdated]
+        missing = [name for name in names if name not in outdated]
+        parts = []
+        if missing:
+            parts.append("Missing or unavailable: " + " ".join(missing))
+        if old:
+            parts.extend(f"{name}: {outdated[name]}" for name in old)
+            parts.append("If no newer package is available, use a newer supported build environment.")
+        parts.append(target + ".")
+        self._missing_row.set_title(f"{len(missing)} Missing / {len(old)} Outdated" if old else f"{len(missing)} Missing")
+        self._missing_row.set_subtitle(esc("\n".join(parts)))
+        self._install_missing_btn.set_label("Install / Update" if old else "Install")
         self._install_missing_btn.set_visible(not target.startswith("Add these dependencies"))
         self._missing_group.set_visible(True)
 

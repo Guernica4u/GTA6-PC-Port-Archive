@@ -276,6 +276,9 @@ if [ ! -f /proc/self/fd/1 ]; then
 fi
 echo "Runtime: ${PROTON_DIR:-$WINE_BIN} | Binary: $exe | RADV_PERFTEST=${RADV_PERFTEST:-}"
 if [ "$mode" = play ]; then source "$root/tools/audio-preflight.sh"; audio_preflight; fi
+source "$root/tools/memory-preflight.sh"
+swap_limit=$(memory_swap_limit "${SWAP_MAX_MB:-}") || exit 1
+if [ "$mode" = play ]; then gtt_preflight; fi
 # Play in a world runs at 10 GiB and more of its own (besides the title's
 # graphics memory, which is the driver's): under a cap below that it swaps,
 # and frames take seconds (both sessions play-1201: an 8.2 GiB cap, reached,
@@ -317,7 +320,7 @@ case "${STEAM_UID_MAP:-auto}" in
     ;;
   *) echo "STEAM_UID_MAP must be auto, 0 or 1." >&2; exit 1;;
 esac
-"${inhibit[@]}" systemd-run --user --scope --collect -q --unit "um-$mode-$$" -p "MemoryMax=${cap}M" -p MemorySwapMax=2G -- \
+"${inhibit[@]}" systemd-run --user --scope --collect -q --unit "um-$mode-$$" -p "MemoryMax=${cap}M" -p "MemorySwapMax=$swap_limit" -- \
   unshare "$uid_map" --propagation private "$root/tools/play-wine.sh" "$exe" "${args[@]}"
 code=$?
 if [ "$code" -eq 53 ]; then

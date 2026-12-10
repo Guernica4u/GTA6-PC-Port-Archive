@@ -43,6 +43,7 @@ from victory_launcher.core.install import (
     is_immutable_os,
     is_newer,
     parse_install_first,
+    parse_outdated_modules,
     read_checkout_launcher_version,
     reinstall_launcher_command,
 )
@@ -145,6 +146,7 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
         self._host_immutable = False
         self._missing_programs: tuple[list[str], list[str]] = ([], [])
         self._task_install_first: list[str] = []
+        self._outdated_modules: dict[str, str] = {}
         self._checkout_launcher_version = ""
 
         self._active_task: host.StreamingTask | None = None
@@ -662,7 +664,7 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
         self._sync_running_ui()
 
     def _append_task_output(self, line: str) -> bool:
-        if "install first:" in line:
+        if "install first:" in line or "does not satisfy requirement)" in line:
             self._task_install_first.append(line)
         self._dashboard.append_log(line)
         self._prepare.append_log(line)
@@ -679,16 +681,20 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
 
         if self._task_install_first:
             self._missing_programs = parse_install_first(self._task_install_first)
+            self._outdated_modules = parse_outdated_modules(
+                self._task_install_first, self._missing_programs[1]
+            )
             self._task_install_first = []
             self._show_missing_programs()
             if code != 0:
                 self.select_section("prepare")
-                self.toast("Setup needs a few programs first — see Missing Programs.")
+                self.toast("Setup dependencies need installation or updates — see Setup Dependencies.")
                 self._queued_steps.clear()
                 self.refresh_all()
                 return GLib.SOURCE_REMOVE
         elif code == 0 and "Setup" in label:
             self._missing_programs = ([], [])
+            self._outdated_modules = {}
             self._show_missing_programs()
 
         if callable(on_finished):
@@ -1475,7 +1481,7 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
         programs, modules = self._missing_programs
         names = [*programs, *modules]
         _kind, where = self._install_target()
-        self._prepare.show_missing_programs(names, where)
+        self._prepare.show_missing_programs(names, where, self._outdated_modules)
 
     def _install_missing_programs(self) -> None:
         programs, modules = self._missing_programs
@@ -1497,6 +1503,7 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
         def _after(code: int) -> None:
             if code == 0:
                 self._missing_programs = ([], [])
+                self._outdated_modules = {}
                 self._show_missing_programs()
                 self.toast("Installed. Run Setup again to continue.")
             else:

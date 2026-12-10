@@ -722,6 +722,14 @@ _CURATED: dict[str, SettingMeta] = {
         },
         impacts=("CPU frame time",),
     ),
+    "SWAP_MAX_MB": SettingMeta(
+        key="SWAP_MAX_MB",
+        title="Game Swap Limit",
+        group="Performance & Memory",
+        summary="Maximum swap (MiB) for the game scope. Default 2048; 0 disables swap. A higher limit can help low-RAM hosts avoid the scope limit, but does not add GPU memory.",
+        default_label="Default (2048 MiB)",
+        impacts=("RAM stability",),
+    ),
     "KEEP_FREE": SettingMeta(
         key="KEEP_FREE",
         title="System RAM Reserve",
