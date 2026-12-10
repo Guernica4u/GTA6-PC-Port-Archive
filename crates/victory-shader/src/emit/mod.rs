@@ -114,6 +114,8 @@ mod own_bits;
 mod permlane_tests;
 mod rect;
 mod sampler;
+mod sampler_feedback;
+pub use sampler_feedback::{SamplerFeedback, translate_with_sampler_feedback};
 mod shader;
 mod threading;
 #[cfg(windows)]
@@ -1389,6 +1391,7 @@ fn emit_program(
             mesh_stride,
         })
     })?;
+    sampler_feedback::emitted(l.sampler_feedback);
     let wave_size = l.wave_size;
     let shader = HostShader {
         stage: native.stage,

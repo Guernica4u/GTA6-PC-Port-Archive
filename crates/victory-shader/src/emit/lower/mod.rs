@@ -107,6 +107,7 @@ enum Val {
 
 pub(crate) struct Lowered {
     pub dxil: Vec<u8>,
+    pub sampler_feedback: bool,
     /// Bit n: immediate sampler n is a comparison sampler.
     pub cmp_samplers: u64,
     pub root_cbvs: Vec<u8>,
@@ -2206,7 +2207,9 @@ impl<'a> Lower<'a> {
         let tlas_srvs = std::mem::take(&mut self.tlas_srvs);
         let cmp_samplers = self.s.cmp_samplers;
         let wave_size = self.s.wave_size;
+        let sampler_feedback = self.s.sampler_feedback;
         Ok(Lowered {
+            sampler_feedback,
             wave_size,
             cmp_samplers,
             root_cbvs,

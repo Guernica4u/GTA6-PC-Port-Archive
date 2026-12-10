@@ -1348,7 +1348,31 @@ impl<'a> Lower<'a> {
                     };
                     args.extend(&os);
                     args.push(lod);
-                    call_sample(self, "sampleLevel.f32", 62, &args, &mut gathered)
+                    let sampled = call_sample(self, "sampleLevel.f32", 62, &args, &mut gathered);
+                    if self.s.pixel
+                        && kind == 2
+                        && !uav
+                        && guard.is_none()
+                        && !offset_word
+                        && sampler_choice.is_none()
+                        && let Source::Loaded { load, first } = *src
+                        && !self.x.res.waterfall.loads.contains(&load)
+                        && let Some(target) = super::super::sampler_feedback::at(inst.machine.offset)
+                    {
+                        let index = self.heap_index(load, first, false)?;
+                        // Match heap_handle_at's uniform index, including on
+                        // hosts that force uniform accesses to the first lane.
+                        let index = if !matches!(index, V::Const(_)) && super::heap_first_lane() {
+                            self.s.op(c, "waveReadLaneFirst.i32", Attr::NoUnwind, self.s.t.i32, 118, &[index])
+                        } else {
+                            index
+                        };
+                        let current = super::super::sampler_feedback::write_if_target(
+                            &mut self.s, c, target, index, h, sh, [cs[0], cs[1], fu, fu], lod,
+                        );
+                        self.cur = current;
+                    }
+                    sampled
                 }
                 _ => {
                     if name == "image_gather4" {

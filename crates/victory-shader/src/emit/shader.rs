@@ -371,6 +371,7 @@ pub(crate) struct Shader {
     /// Root `RaytracingAccelerationStructure` SRVs ([`SLOT_TLAS_BASE`]), likewise.
     pub root_tlas: Vec<(u8, V)>,
     pub flags: u64,
+    pub sampler_feedback: bool,
     /// Heap handles made with a non-uniform index.
     pub nonuniform_handles: u32,
     /// Legacy products (`v_mul_legacy_f32`...) that test a factor on zero.
@@ -454,6 +455,7 @@ impl Shader {
             root_uavs: Vec::new(),
             root_tlas: Vec::new(),
             flags: 0,
+            sampler_feedback: false,
             nonuniform_handles: 0,
             zero_tests: 0,
             #[cfg(test)]

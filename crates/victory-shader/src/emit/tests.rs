@@ -590,8 +590,8 @@ mod tests {
             0x0040_0400, // image_sample_c v4, v[0:2], s[0:7], s[8:11]
             0xF0BC_0108,
             0x0040_0500, // image_sample_c_lz v5, v[0:2], s[0:7], s[8:11]
-            0xF080_0108,
-            0x0040_0601, // image_sample v6, v[1:2], s[0:7], s[8:11]
+            0xF09C_0108,
+            0x0040_0601, // image_sample_lz v6, v[1:2], s[0:7], s[8:11]
             0xBF8C_3F70, // s_waitcnt vmcnt(0)
             0xF800_180F,
             0x0605_0403, // exp mrt0, v3, v4, v5, v6 done vm
@@ -659,6 +659,27 @@ mod tests {
         if let Some(path) = super::validator::Validator::default_path() {
             let mut v = super::validator::Validator::load(Some(&path)).unwrap();
             v.validate(&mut out.dxil.clone()).unwrap();
+        }
+        let instruction = p.blocks.iter().flat_map(|b| &b.insts)
+            .find(|inst| inst.name() == "image_sample_lz").unwrap().machine.offset;
+        let target = SamplerFeedback { instruction, texture_descriptor: 42, descriptor: 123 };
+        let reemit = || emit(&c, &native, &p, &st, &io, &res);
+        let feedback = super::sampler_feedback::with_site(target, reemit).unwrap();
+        assert_ne!(feedback.dxil, out.dxil);
+        assert!(super::sampler_feedback::with_site(
+            SamplerFeedback { instruction: usize::MAX, ..target }, reemit
+        ).is_err());
+        assert_eq!(reemit().unwrap().dxil, out.dxil);
+        #[cfg(windows)]
+        {
+            if let Some(path) = super::validator::Validator::default_path() {
+                let mut v = super::validator::Validator::load(Some(&path)).unwrap();
+                v.validate(&mut feedback.dxil.clone()).unwrap();
+            }
+            if let Some(dxil) = dump_dxil(&feedback.dxil) {
+                assert_eq!(dxil.matches("call void @dx.op.writeSamplerFeedbackLevel").count(), 1);
+                assert!(dxil.contains("i32 123"), "{dxil}");
+            }
         }
     }
 
