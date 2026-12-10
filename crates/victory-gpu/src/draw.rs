@@ -7757,15 +7757,6 @@ impl State {
                 .all(|s| s.shader.ambient.is_none() && s.shader.probe.is_none())
     }
 
-    /// The title's bound scissors are all empty: every fragment is cut.
-    fn scissors_empty(&self) -> bool {
-        !self.scissors.is_empty()
-            && self
-                .scissors
-                .iter()
-                .all(|r| r.right <= r.left || r.bottom <= r.top)
-    }
-
     /// The state a merge batch needs constant across its draws: the title's
     /// own digest plus the host list's binding stamps ([`crate::merge::Key`]).
     fn merge_key(&self, list: &HostList) -> crate::merge::Key {
@@ -7829,7 +7820,7 @@ impl State {
             return Drawn::Direct;
         }
         let args = DrawArgs::new(vertex_count, instance_count, start_vertex, start_instance);
-        let cull = args.idle() || self.scissors_empty();
+        let cull = args.idle();
         // The evidence line's key cost: the title digest (which hashes the
         // target and depth records) plus the host list's binding stamps.
         let started = std::time::Instant::now();

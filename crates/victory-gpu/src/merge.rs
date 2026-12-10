@@ -25,8 +25,7 @@
 //!   class: UAV stores, mesh and compute, the rectangle geometry stage, the
 //!   decoration bake, light probes, ambient stand-ins, watched and UI
 //!   composite passes. Those keep the old path bit for bit.
-//! - Draws that provably do nothing — no vertices or no instances, or a
-//!   scissor that is empty — are culled (counted as `culled_draws`).
+//! - Draws with zero vertices or instances are counted as `culled_draws`.
 //! - If scratch memory or the host command signature is unavailable the draw
 //!   is recorded exactly as before. A plan that cannot prove compatibility
 //!   never merges: the fallback is the old path, not a guess.
@@ -48,7 +47,7 @@
 //! - A batch holds at most [`CAP`] records; a longer run starts another batch.
 //! - The argument buffer's size is per batch: a list with tiny runs of
 //!   compatible draws pays one small scratch block each, not one record each.
-//! - Culling is what the arguments and the scissor already say. Real culling
+//! - Culling is limited to zero vertex or instance counts. Real culling
 //!   (frustum, HZB occlusion) needs per-draw bounds the title does not pass
 //!   to these draws; the compute pass is the hook for it (it takes a visible
 //!   per-record flag and compacts in order).

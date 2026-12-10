@@ -610,8 +610,8 @@ watched draws. Per-frame counters (`merged_draws`, `culled_draws`, `indirect_bat
 `splits`, and the per-frame reasons draws stayed on the old path) are logged on the
 existing frame-rate line, the five-second stats line and a debug counter line.
 
-**Culling in this slice** is what the arguments and the scissor already say: a batch
-record whose vertex or instance count is zero, or whose scissor is empty, provably
+**Culling in this slice** is limited to zero vertex or instance counts: a batch
+record whose vertex or instance count is zero provably
 rasterizes nothing and is dropped (`culled_draws`). Frustum and HZB occlusion culling are
 not wired: they need per-draw bounds the title does not pass to these calls. The HLSL
 compute argument generator for that next step exists and is tested on WARP
