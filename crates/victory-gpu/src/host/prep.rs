@@ -682,7 +682,11 @@ fn run_prep(prep: &SubmissionPrep) {
                 mark,
             });
         } else {
-            fronts.push(plan_steps(list.id(), part_index, &deferred.copies, textures_wide, fills.as_mut()));
+            let mut folded = plan_steps(list.id(), part_index, &deferred.copies, textures_wide, fills.as_mut());
+            if !deferred.given.is_empty() {
+                folded.front.given = deferred.given.clone();
+            }
+            fronts.push(folded);
         }
     };
 
@@ -723,6 +727,21 @@ fn run_prep(prep: &SubmissionPrep) {
                             s.1 = s.1.max(*to);
                         })
                         .or_insert((*from, *to));
+                }
+            }
+            for g in &front.given {
+                for (shadow, from, to) in g.iter() {
+                    if shadow.asked_ahead() {
+                        let (from, to) = (*from as usize, *to as usize);
+                        let key = Arc::as_ptr(shadow) as usize;
+                        by_copy
+                            .entry(key)
+                            .and_modify(|s| {
+                                s.0 = s.0.min(from);
+                                s.1 = s.1.max(to);
+                            })
+                            .or_insert((from, to));
+                    }
                 }
             }
         }

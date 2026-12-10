@@ -1335,6 +1335,8 @@ struct Lower<'a> {
     /// Early-exit block for out-of-bounds lanes when `counted` splits the entry
     /// block; these lanes skip `self.s.entry` and must keep `Term::Ret`.
     counted_done: Option<usize>,
+    /// Cached `all_lane_blocks(x.st)` for full-wave RDNA `QuadOp + WaveReadLaneAt` reductions.
+    full_wave_blocks: Option<Vec<bool>>,
     /// The lifted ray queries (`VICTORY_HW_RT=1`, [`rayquery`]); empty otherwise.
     rq: rayquery::Plan,
     /// `RayQuery` handle per lifted query.
@@ -2075,6 +2077,7 @@ impl<'a> Lower<'a> {
             counters: HashMap::new(),
             abort: None,
             counted_done: None,
+            full_wave_blocks: None,
             tlas_srvs: rq.tlas_bindings.clone(),
             rq,
             rq_handles: HashMap::new(),
@@ -2388,51 +2391,77 @@ impl<'a> Lower<'a> {
         let arg = if float { self.as_float(x) } else { x };
         let ty = if float { f32t } else { i32t };
         let sfx = if float { "f32" } else { "i32" };
-        let r = match (op, prefix) {
-            (Op::AddU | Op::AddF, Some(inclusive)) => {
-                let (k0, k1) = (self.s.m.i8(0), self.s.m.i8(1));
-                let r = self.s.op(
-                    c,
-                    &format!("wavePrefixOp.{sfx}"),
-                    Attr::NoUnwind,
-                    ty,
-                    121,
-                    &[arg, k0, k1],
-                );
-                if inclusive {
-                    self.s.m.bin(c, Bin::Add, r, arg)
-                } else {
-                    r
-                }
-            }
-            (_, Some(_)) => return Err("a wave prefix of an operation other than a sum"),
-            (Op::Or | Op::And | Op::Xor, None) => {
-                let k = self.s.m.i8(match op {
-                    Op::And => 0,
-                    Op::Or => 1,
-                    _ => 2,
+        let full_wave_rdna = host_rdna() != 0
+            && prefix.is_none()
+            && self.s.mesh.is_none()
+            && self.counted_done.is_none()
+            && self.s.wave_size.is_some_and(|w| {
+                matches!(w, 32 | 64)
+                    && self
+                        .s
+                        .threads
+                        .is_some_and(|[tx, ty, tz]| (tx * ty * tz) % w == 0)
+            })
+            && {
+                let map = self.full_wave_blocks.get_or_insert_with(|| {
+                    if let Some((_, _, ref all)) = self.exchange {
+                        all.clone()
+                    } else {
+                        all_lane_blocks(self.x.st).unwrap_or_default()
+                    }
                 });
-                self.s
-                    .op(c, "waveActiveBit.i32", Attr::NoUnwind, i32t, 120, &[arg, k])
-            }
-            (_, None) => {
-                let (code, unsigned) = match op {
-                    Op::AddU => (0, 1),
-                    Op::AddF => (0, 0),
-                    Op::MinU => (2, 1),
-                    Op::MaxU => (3, 1),
-                    Op::MinI | Op::MinF => (2, 0),
-                    _ => (3, 0),
-                };
-                let (k, u) = (self.s.m.i8(code), self.s.m.i8(unsigned));
-                self.s.op(
-                    c,
-                    &format!("waveActiveOp.{sfx}"),
-                    Attr::NoUnwind,
-                    ty,
-                    119,
-                    &[arg, k, u],
-                )
+                map.get(self.cur_ir).copied().unwrap_or(false)
+            };
+        let r = if full_wave_rdna {
+            let wave = self.s.wave_size.unwrap();
+            self.rdna_full_wave_reduce(c, op, arg, ty, sfx, wave)
+        } else {
+            match (op, prefix) {
+                (Op::AddU | Op::AddF, Some(inclusive)) => {
+                    let (k0, k1) = (self.s.m.i8(0), self.s.m.i8(1));
+                    let r = self.s.op(
+                        c,
+                        &format!("wavePrefixOp.{sfx}"),
+                        Attr::NoUnwind,
+                        ty,
+                        121,
+                        &[arg, k0, k1],
+                    );
+                    if inclusive {
+                        self.s.m.bin(c, Bin::Add, r, arg)
+                    } else {
+                        r
+                    }
+                }
+                (_, Some(_)) => return Err("a wave prefix of an operation other than a sum"),
+                (Op::Or | Op::And | Op::Xor, None) => {
+                    let k = self.s.m.i8(match op {
+                        Op::And => 0,
+                        Op::Or => 1,
+                        _ => 2,
+                    });
+                    self.s
+                        .op(c, "waveActiveBit.i32", Attr::NoUnwind, i32t, 120, &[arg, k])
+                }
+                (_, None) => {
+                    let (code, unsigned) = match op {
+                        Op::AddU => (0, 1),
+                        Op::AddF => (0, 0),
+                        Op::MinU => (2, 1),
+                        Op::MaxU => (3, 1),
+                        Op::MinI | Op::MinF => (2, 0),
+                        _ => (3, 0),
+                    };
+                    let (k, u) = (self.s.m.i8(code), self.s.m.i8(unsigned));
+                    self.s.op(
+                        c,
+                        &format!("waveActiveOp.{sfx}"),
+                        Attr::NoUnwind,
+                        ty,
+                        119,
+                        &[arg, k, u],
+                    )
+                }
             }
         };
         // two host waves of 32 hold the console's 64 lanes: their results combine
@@ -2497,6 +2526,67 @@ impl<'a> Lower<'a> {
             r
         };
         Ok(if float { self.as_int(r) } else { r })
+    }
+
+    /// Zero-`s_nop 6` RDNA full-wave reduction via `QuadReadAcrossX/Y` (`quad_perm` DPP)
+    /// and balanced 4-at-a-time `WaveReadLaneAt` tree (which RDNA4 lowers to scalar SALU
+    /// `s_or_b32`/`s_min_num_f32`/`s_max_num_f32`/`s_add_f32` with zero `row_shr` stalls).
+    /// Caller guarantees every lane `0..wave` of the compute wave is active.
+    fn rdna_full_wave_reduce(
+        &mut self,
+        c: usize,
+        op: super::wave::Op,
+        arg: V,
+        ty: super::bitcode::Ty,
+        sfx: &str,
+        wave: u32,
+    ) -> V {
+        use super::wave::Op;
+        let combine = |l: &mut Self, a: V, b: V| match op {
+            Op::Or => l.s.m.bin(c, Bin::Or, a, b),
+            Op::And => l.s.m.bin(c, Bin::And, a, b),
+            Op::Xor => l.s.m.bin(c, Bin::Xor, a, b),
+            Op::AddU | Op::AddF => l.s.m.bin(c, Bin::Add, a, b),
+            Op::MaxF => l.s.op(c, "binary.f32", Attr::ReadNone, ty, 35, &[a, b]),
+            Op::MinF => l.s.op(c, "binary.f32", Attr::ReadNone, ty, 36, &[a, b]),
+            Op::MaxI => l.s.op(c, "binary.i32", Attr::ReadNone, ty, 37, &[a, b]),
+            Op::MinI => l.s.op(c, "binary.i32", Attr::ReadNone, ty, 38, &[a, b]),
+            Op::MaxU => l.s.op(c, "binary.i32", Attr::ReadNone, ty, 39, &[a, b]),
+            Op::MinU => l.s.op(c, "binary.i32", Attr::ReadNone, ty, 40, &[a, b]),
+            Op::AddH => unreachable!("half_sum handled before rdna_full_wave_reduce"),
+        };
+        let quad_fn = format!("quadOp.{sfx}");
+        let read_fn = format!("waveReadLaneAt.{sfx}");
+        let k0 = self.s.m.i8(0);
+        let qx = self.s.op(c, &quad_fn, Attr::NoUnwind, ty, 123, &[arg, k0]);
+        let q = combine(self, arg, qx);
+        let k1 = self.s.m.i8(1);
+        let qy = self.s.op(c, &quad_fn, Attr::NoUnwind, ty, 123, &[q, k1]);
+        let q = combine(self, q, qy);
+        let read_lane_q = |l: &mut Self, idx: u32| {
+            let k = l.s.m.i32(idx);
+            l.s.op(c, &read_fn, Attr::NoUnwind, ty, 117, &[q, k])
+        };
+        let read4 = |l: &mut Self, base: u32| {
+            let a = read_lane_q(l, base);
+            let b = read_lane_q(l, base + 4);
+            let ab = combine(l, a, b);
+            let d = read_lane_q(l, base + 8);
+            let e = read_lane_q(l, base + 12);
+            let de = combine(l, d, e);
+            combine(l, ab, de)
+        };
+        let lo0 = read4(self, 0);
+        let lo1 = read4(self, 16);
+        let lo = combine(self, lo0, lo1);
+        if wave == 64 {
+            let hi0 = read4(self, 32);
+            let hi1 = read4(self, 48);
+            let hi = combine(self, hi0, hi1);
+            combine(self, lo, hi)
+        } else {
+            lo
+        }
     }
 
     /// `WaveActiveSum` of 64-bit floats (`f64(lo, hi)` in active lanes, `+0.0` elsewhere),

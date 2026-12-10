@@ -586,15 +586,10 @@ pub(crate) fn raise_with(
             Fields::Ds { .. } => {
                 name.contains("swizzle") || name.contains("permute") || name.contains("bpermute")
             }
-            Fields::Image { .. } => {
-                // Implicit-LOD image ops can read 2x2 quad helper lanes under WQM.
-                !name.contains("_load")
-                    && !name.contains("_store")
-                    && !name.contains("_atomic")
-                    && !name.contains("_l")
-                    && !name.contains("_d")
-                    && !name.contains("_lz")
-            }
+            // Implicit-LOD image ops read their explicit coordinate operands in active lanes
+            // (caught by the normal `st.bools.meet` active-lane check below). Inactive lanes
+            // of a divergent full-VGPR overwrite do not share hardware VGPRs with a dead `p1`
+            // intermediate in DXIL SSA.
             _ => false,
         }
     };

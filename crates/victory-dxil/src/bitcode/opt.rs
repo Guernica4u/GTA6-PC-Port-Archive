@@ -235,6 +235,7 @@ struct Facts {
     min_u: HashMap<V, u64>,
     or_pairs: HashSet<(V, V)>,
     finite_f: HashSet<V>,
+    nonzero_f: HashSet<V>,
 }
 
 impl Facts {
@@ -261,6 +262,12 @@ impl Facts {
             learned.finite_f.push(v);
         }
     }
+
+    fn record_nonzero(&mut self, v: V, learned: &mut Learned) {
+        if matches!(v, V::Inst(_)) && self.nonzero_f.insert(v) {
+            learned.nonzero_f.push(v);
+        }
+    }
 }
 
 /// The facts a block added, to forget when its part of the tree is done.
@@ -272,6 +279,7 @@ struct Learned {
     min_u: Vec<(V, Option<u64>)>,
     or_pairs: Vec<(V, V)>,
     finite_f: Vec<V>,
+    nonzero_f: Vec<V>,
 }
 
 fn mask(bits: u32) -> u64 {
@@ -1087,16 +1095,20 @@ impl Module {
                             learned.min_u.push((x, prev));
                         }
                     }
-                } else if p <= pred::TRUE
-                    && self.finite_reads
-                    && let Some((nf, mn, _)) = self.nonfinite_cache.as_ref()
-                {
+                } else if p <= pred::TRUE {
                     let eff_p = if holds { p } else { p ^ 0x0F };
-                    let mut proven = Vec::new();
-                    self.dom_cmp_proves_finite(eff_p, a, b, nf, mn, &mut proven);
-                    for fv in proven {
-                        if !self.finite_data(fv, nf) {
-                            facts.record_finite(fv, learned);
+                    if let Some(nz) = self.cmp_proves_nonzero_f(eff_p, a, b) {
+                        facts.record_nonzero(nz, learned);
+                    }
+                    if self.finite_reads
+                        && let Some((nf, mn, mi)) = self.nonfinite_cache.as_ref()
+                    {
+                        let mut proven = Vec::new();
+                        self.cmps_prove_finite(&[(eff_p, a, b)], nf, mn, mi, &mut proven);
+                        for fv in proven {
+                            if !self.finite_data(fv, nf) {
+                                facts.record_finite(fv, learned);
+                            }
                         }
                     }
                 }
@@ -1957,7 +1969,11 @@ impl Module {
                 false
             }
         };
-        let nonzero = |x: V| self.exact_nonzero(x, 8) || (self.finite_reads && nonzero_data(x));
+        let nonzero = |x: V| {
+            self.exact_nonzero(x, 8)
+                || (!facts.nonzero_f.is_empty() && facts.nonzero_f.contains(&self.strip(x)))
+                || (self.finite_reads && nonzero_data(x))
+        };
         let (fa, fb) = (finite(a), finite(b));
         let need_a = !fb && !nonzero(a);
         let need_b = !fa && !nonzero(b);
@@ -2385,18 +2401,30 @@ impl Module {
             Op::Bin(Bin::Xor, a, b) => match (self.int_k(*a), self.int_k(*b)) {
                 (_, Some((32, 0x8000_0000))) => !ok(*a),
                 (Some((32, 0x8000_0000)), _) => !ok(*b),
-                _ => true,
+                _ => !self.f32_bits_finite(i),
             },
-            Op::Bin(Bin::And, a, b) => match (self.int_k(*a), self.int_k(*b)) {
-                (_, Some((32, 0x7FFF_FFFF))) => !ok(*a),
-                (Some((32, 0x7FFF_FFFF)), _) => !ok(*b),
-                _ => true,
-            },
-            Op::Bin(Bin::Or, a, b) => match (self.int_k(*a), self.int_k(*b)) {
-                (_, Some((32, 0x8000_0000))) => !ok(*a),
-                (Some((32, 0x8000_0000)), _) => !ok(*b),
-                _ => true,
-            },
+            Op::Bin(Bin::And, a, b) => {
+                if self.f32_bits_finite(i) {
+                    false
+                } else {
+                    match (self.int_k(*a), self.int_k(*b)) {
+                        (_, Some((32, 0x7FFF_FFFF))) => !ok(*a),
+                        (Some((32, 0x7FFF_FFFF)), _) => !ok(*b),
+                        _ => true,
+                    }
+                }
+            }
+            Op::Bin(Bin::Or, a, b) => {
+                if self.f32_bits_finite(i) {
+                    false
+                } else {
+                    match (self.int_k(*a), self.int_k(*b)) {
+                        (_, Some((32, 0x8000_0000))) => !ok(*a),
+                        (Some((32, 0x8000_0000)), _) => !ok(*b),
+                        _ => true,
+                    }
+                }
+            }
             Op::Bin(_, _, _) => false,
             // Legacy guarded product: `0.0 * (±inf) == 0.0`, so never NaN when
             // both multiplicands are non-NaN.
@@ -2521,12 +2549,19 @@ impl Module {
             }
             Op::Bin(Bin::Add | Bin::Sub | Bin::Mul, a, b) if float => bad(*a) || bad(*b),
             Op::Bin(_, _, _) if float => true,
-            // A sign or magnitude taken with a mask keeps an infinity.
-            Op::Bin(Bin::And | Bin::Or | Bin::Xor, a, b) => match (self.int_k(*a), self.int_k(*b)) {
-                (_, Some(_)) => bad(*a),
-                (Some(_), _) => bad(*b),
-                _ => bad(*a) || bad(*b),
-            },
+            // A sign or magnitude taken with a mask keeps an infinity, unless
+            // bit-level analysis proves at least one f32 exponent bit is 0.
+            Op::Bin(Bin::And | Bin::Or | Bin::Xor, a, b) => {
+                if self.f32_bits_finite(i) {
+                    false
+                } else {
+                    match (self.int_k(*a), self.int_k(*b)) {
+                        (_, Some(_)) => bad(*a),
+                        (Some(_), _) => bad(*b),
+                        _ => bad(*a) || bad(*b),
+                    }
+                }
+            }
             // Other integer arithmetic: the bits of a number it computes.
             Op::Bin(_, _, _) => false,
             // A legacy product of a component and the reciprocal length of
@@ -7120,6 +7155,9 @@ impl Module {
                     }
                     for v in learned.finite_f {
                         facts.finite_f.remove(&v);
+                    }
+                    for v in learned.nonzero_f {
+                        facts.nonzero_f.remove(&v);
                     }
                     continue;
                 }

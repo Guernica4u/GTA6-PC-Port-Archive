@@ -4575,11 +4575,17 @@ impl Module {
                 !(no_inf(*a) && no_inf(*b)) && !(float && self.is_half_norm_product(*a, *b, nf))
             }
             Op::Bin(_, _, _) if float || half => true,
-            Op::Bin(Bin::And | Bin::Or | Bin::Xor, a, b) => match (self.int_k(*a), self.int_k(*b)) {
-                (_, Some(_)) => !no_inf(*a),
-                (Some(_), _) => !no_inf(*b),
-                _ => !no_inf(*a) || !no_inf(*b),
-            },
+            Op::Bin(Bin::And | Bin::Or | Bin::Xor, a, b) => {
+                if self.f32_bits_finite(i) {
+                    false
+                } else {
+                    match (self.int_k(*a), self.int_k(*b)) {
+                        (_, Some(_)) => !no_inf(*a),
+                        (Some(_), _) => !no_inf(*b),
+                        _ => !no_inf(*a) || !no_inf(*b),
+                    }
+                }
+            }
             Op::Bin(_, _, _) => false,
             Op::Select(c, a, b) => {
                 let (na, nb) = (no_inf(*a), no_inf(*b));
@@ -4616,11 +4622,13 @@ impl Module {
                     }
                     // `Sqrt` of a finite-or-NaN operand never yields `±inf`.
                     (6 | 12 | 13 | 22 | 24 | 26..=29, [x]) => !no_inf(*x),
-                    // `Exp2(x)` cannot overflow to `+inf` when `x <= 64.0` (`Exp2(-inf)=0`, `Exp2(NaN)=NaN`).
+                    // `Exp2(x)` cannot overflow to `+inf` when `x <= 64.0` (`Exp2(-inf)=0`, `Exp2(NaN)=NaN`),
+                    // including when `x` is guaranteed non-positive or NaN (e.g. `-k * (a² + b²)`).
                     (21, [x]) if float => {
                         !(self.ceiling(*x, nf).is_some_and(|hi| hi <= 64.0)
                             || self.exp_arg_bounded_above(*x, nf, mn, 8).is_some_and(|hi| hi <= 64.0)
-                            || self.pow_exp_finite(*x, nf))
+                            || self.pow_exp_finite(*x, nf)
+                            || self.nonpos_or_nan(*x, 6))
                     }
                     // `Log2(x)` cannot yield `±inf` when `!may_be_inf(x)` and `x >= 1e-30 > 0`.
                     (23, [x]) if float => {
@@ -4723,6 +4731,171 @@ impl Module {
             }
             _ => {}
         }
+    }
+
+    /// Whether 32-bit integer instruction `i` has at least one IEEE-754 f32
+    /// exponent bit (`0x7F80_0000`) guaranteed to be 0, so reinterpreting its
+    /// bits as `f32` can never produce `±inf` or `NaN`.
+    pub(super) fn f32_bits_finite(&self, i: usize) -> bool {
+        if self.int_bits(self.insts[i].ty) != Some(32) {
+            return false;
+        }
+        (self.known_zero_u32(V::Inst(i as u32), 4) & 0x7F80_0000) != 0
+    }
+
+    fn known_zero_u32(&self, v: V, depth: u32) -> u32 {
+        if let Some((32, k)) = self.int_k(v) {
+            return !(k as u32);
+        }
+        let Some(depth) = depth.checked_sub(1) else {
+            return 0;
+        };
+        let V::Inst(i) = v else {
+            return 0;
+        };
+        match self.insts[i as usize].op {
+            Op::Bin(Bin::And, a, b) => {
+                self.known_zero_u32(a, depth) | self.known_zero_u32(b, depth)
+            }
+            Op::Bin(Bin::Or, a, b) => {
+                self.known_zero_u32(a, depth) & self.known_zero_u32(b, depth)
+            }
+            Op::Bin(Bin::LShr, a, b) => match self.int_k(b) {
+                Some((32, s)) if s > 0 && s < 32 => {
+                    let s = s as u32;
+                    (self.known_zero_u32(a, depth) >> s) | !((1u32 << (32 - s)) - 1)
+                }
+                _ => 0,
+            },
+            Op::Bin(Bin::Shl, a, b) => match self.int_k(b) {
+                Some((32, s)) if s > 0 && s < 32 => {
+                    let s = s as u32;
+                    (self.known_zero_u32(a, depth) << s) | ((1u32 << s) - 1)
+                }
+                _ => 0,
+            },
+            Op::Cast(Cast::ZExt, a) => {
+                let ty = match a {
+                    V::Inst(j) => Some(self.insts[j as usize].ty),
+                    V::Const(c) => Some(self.consts[c as usize].0),
+                    _ => None,
+                };
+                match ty.and_then(|t| self.int_bits(t)) {
+                    Some(bits) if bits < 32 => !((1u32 << bits) - 1),
+                    _ => 0,
+                }
+            }
+            _ => 0,
+        }
+    }
+
+    /// Whether float value `v` is guaranteed `>= 0.0` whenever it is not NaN
+    /// (allowing `+inf` and `NaN`, never `< 0.0` / `-inf`).
+    fn nonneg_or_nan(&self, v: V, depth: u32) -> bool {
+        if let Some(k) = self.float_k(v) {
+            return k.is_nan() || k >= 0.0;
+        }
+        let Some(depth) = depth.checked_sub(1) else {
+            return false;
+        };
+        let V::Inst(i) = self.strip(v) else {
+            return false;
+        };
+        let inst = &self.insts[i as usize];
+        let float = matches!(self.types[inst.ty.0 as usize], TypeDef::Float | TypeDef::Half);
+        match &inst.op {
+            Op::Cast(Cast::Bitcast | Cast::FpExt, x) => self.nonneg_or_nan(*x, depth),
+            Op::Bin(Bin::Add, a, b) if float => {
+                self.nonneg_or_nan(*a, depth) && self.nonneg_or_nan(*b, depth)
+            }
+            Op::Bin(Bin::Mul, a, b) if float => {
+                self.strip_sign(*a) == self.strip_sign(*b)
+                    || (self.nonneg_or_nan(*a, depth) && self.nonneg_or_nan(*b, depth))
+            }
+            Op::Select(_, a, b) if float => {
+                self.nonneg_or_nan(*a, depth) && self.nonneg_or_nan(*b, depth)
+            }
+            Op::Call(_, args) => {
+                let Some((_, code)) = args.first().and_then(|a| self.int_k(*a)) else {
+                    return false;
+                };
+                match (code, &args[1..]) {
+                    // `FAbs`, `Saturate`, `Exp2`, `Sqrt`, `Rsqrt` are always `>= 0.0` or NaN.
+                    (6 | 7 | 21 | 24 | 25, [_]) => true,
+                    (35 | 36, [a, b]) => {
+                        self.nonneg_or_nan(*a, depth) && self.nonneg_or_nan(*b, depth)
+                    }
+                    (46, [a, b, c]) => {
+                        self.nonneg_or_nan(*c, depth)
+                            && (self.strip_sign(*a) == self.strip_sign(*b)
+                                || (self.nonneg_or_nan(*a, depth)
+                                    && self.nonneg_or_nan(*b, depth)))
+                    }
+                    _ => false,
+                }
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether float value `v` is guaranteed `<= 0.0` whenever it is not NaN
+    /// (allowing `-inf` and `NaN`, never `> 0.0` / `+inf`). Safe for proving
+    /// `!may_be_inf(Exp2(v))` since `Exp2(-inf) == 0.0` and `Exp2(NaN) == NaN`.
+    pub(super) fn nonpos_or_nan(&self, v: V, depth: u32) -> bool {
+        if let Some(k) = self.float_k(v) {
+            return k.is_nan() || k <= 0.0;
+        }
+        let Some(depth) = depth.checked_sub(1) else {
+            return false;
+        };
+        let V::Inst(i) = self.strip(v) else {
+            return false;
+        };
+        let inst = &self.insts[i as usize];
+        let float = matches!(self.types[inst.ty.0 as usize], TypeDef::Float | TypeDef::Half);
+        match &inst.op {
+            Op::Cast(Cast::Bitcast | Cast::FpExt, x) => self.nonpos_or_nan(*x, depth),
+            Op::Bin(Bin::Sub, a, b) if float => {
+                self.nonpos_or_nan(*a, depth) && self.nonneg_or_nan(*b, depth)
+            }
+            Op::Bin(Bin::Add, a, b) if float => {
+                self.nonpos_or_nan(*a, depth) && self.nonpos_or_nan(*b, depth)
+            }
+            Op::Bin(Bin::Mul, a, b) if float => {
+                (self.nonpos_or_nan(*a, depth) && self.nonneg_or_nan(*b, depth))
+                    || (self.nonneg_or_nan(*a, depth) && self.nonpos_or_nan(*b, depth))
+            }
+            Op::Select(_, a, b) if float => {
+                self.nonpos_or_nan(*a, depth) && self.nonpos_or_nan(*b, depth)
+            }
+            _ => false,
+        }
+    }
+
+    /// Returns the stripped float instruction proven `!= 0.0` (so `fcmp oeq x, 0.0`
+    /// is always `false`) when float comparison `(eff_p, a, b)` holds.
+    pub(super) fn cmp_proves_nonzero_f(&self, eff_p: u8, a: V, b: V) -> Option<V> {
+        let (var, k, p_norm) = if let Some(k) = self.float_k(b) {
+            (a, k, eff_p)
+        } else {
+            let k = self.float_k(a)?;
+            let sw = (eff_p & 9) | ((eff_p & 2) << 1) | ((eff_p & 4) >> 1);
+            (b, k, sw)
+        };
+        if !k.is_finite() {
+            return None;
+        }
+        let gt = (p_norm & 2) != 0;
+        let lt = (p_norm & 4) != 0;
+        let eq = (p_norm & 1) != 0;
+        // `fcmp oeq var, 0.0` is false even for NaN/inf; only check if `0.0`
+        // itself would satisfy `p_norm(0.0, k)`.
+        let zero_fits = (gt && 0.0 > k) || (lt && 0.0 < k) || (eq && k == 0.0);
+        if zero_fits {
+            return None;
+        }
+        let sv = self.strip(var);
+        matches!(sv, V::Inst(_)).then_some(sv)
     }
 
     /// Collects all values proven strictly finite by a conjunction of float

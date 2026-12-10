@@ -6500,6 +6500,80 @@ fn v51_hoist_anticipable_srv_raw_loads_multi_level() {
     m.write();
 }
 
+#[test]
+fn v52_f32_bits_finite_exp_nonpos_and_nonzero_facts() {
+    let Kit { mut m, b: b0, reads, writes, .. } = kit();
+    m.finite_reads = true;
+    let (i32t, f32t) = (m.int(32), m.float());
+    let u1f_ty = m.func_ty(f32t, vec![i32t, f32t]);
+    let unary_f = m.function("dx.op.unary.f32", u1f_ty, Some(Attr::ReadNone), false);
+    let k21 = m.i32(21); // Exp
+    let k0f = m.f32(0);
+    let k_neg2 = m.f32((-2.0f32).to_bits());
+    let k_sign = m.i32(0x8000_0000);
+    let k_one_bits = m.i32(0x3F80_0000);
+
+    // 1. `(x & 0x8000_0000) | 0x3F80_0000` (`±1.0f`) is strictly finite even when `x` is nonfinite.
+    let raw_i = m.call(b0, reads, vec![]);
+    let fin_f = m.cast(b0, Cast::UiToFp, raw_i, f32t);
+    let raw_f = m.cast(b0, Cast::Bitcast, raw_i, f32t);
+    let raw_f2 = m.call(b0, reads, vec![]);
+    let raw_f2 = m.cast(b0, Cast::Bitcast, raw_f2, f32t);
+    let maybe_nan = m.bin(b0, Bin::SDiv, raw_f, raw_f2);
+    let maybe_nan_i = m.cast(b0, Cast::Bitcast, maybe_nan, i32t);
+    let sign_only = m.bin(b0, Bin::And, maybe_nan_i, k_sign);
+    let pm_one_i = m.bin(b0, Bin::Or, sign_only, k_one_bits);
+    let pm_one = m.cast(b0, Cast::Bitcast, pm_one_i, f32t);
+    let legacy_pm = m.bin(b0, Bin::Mul, pm_one, fin_f);
+    let pm_eq0 = m.cmp(b0, pred::OEQ, pm_one, k0f);
+    let rf_eq0 = m.cmp(b0, pred::OEQ, fin_f, k0f);
+    let pm_or = m.bin(b0, Bin::Or, pm_eq0, rf_eq0);
+    let pm_sel = m.select(b0, pm_or, k0f, legacy_pm);
+    if let V::Inst(id) = pm_sel {
+        m.legacy.insert(id);
+    }
+
+    // 2. `Exp(-2.0 * (maybe_nan * maybe_nan))` is never `±inf` (`!may_be_inf`), so under
+    //    ordered `0.0 < exp_val` it becomes strictly finite and non-zero, stripping both
+    //    `fcmp oeq` checks of a downstream legacy product with `1.0 / exp_val`.
+    let sq = m.bin(b0, Bin::Mul, maybe_nan, maybe_nan);
+    let neg_sq = m.bin(b0, Bin::Mul, k_neg2, sq);
+    let exp_v = m.call(b0, unary_f, vec![k21, neg_sq]);
+    let pos_cond = m.cmp(b0, pred::OLT, k0f, exp_v);
+    let bt = m.new_block();
+    let bf = m.new_block();
+    m.terminate(b0, Term::CondBr(pos_cond, bt, bf));
+
+    let k1f = m.f32(1.0f32.to_bits());
+    let rcp = m.bin(bt, Bin::SDiv, k1f, exp_v);
+    let prod = m.bin(bt, Bin::Mul, exp_v, rcp);
+    let e_eq0 = m.cmp(bt, pred::OEQ, exp_v, k0f);
+    let r_eq0 = m.cmp(bt, pred::OEQ, rcp, k0f);
+    let er_or = m.bin(bt, Bin::Or, e_eq0, r_eq0);
+    let er_sel = m.select(bt, er_or, k0f, prod);
+    if let V::Inst(id) = er_sel {
+        m.legacy.insert(id);
+    }
+    let out1 = m.cast(bt, Cast::Bitcast, pm_sel, i32t);
+    let out2 = m.cast(bt, Cast::Bitcast, er_sel, i32t);
+    m.call(bt, writes, vec![out1, out2]);
+    m.terminate(bt, Term::Ret);
+    m.terminate(bf, Term::Ret);
+
+    m.optimise(ALL);
+    let oeq_count: usize = m
+        .blocks
+        .iter()
+        .flat_map(|blk| &blk.body)
+        .filter(|&&id| matches!(m.insts[id as usize].op, Op::Cmp(pred::OEQ, _, _)))
+        .count();
+    assert_eq!(
+        oeq_count, 0,
+        "±1.0 bitcast must prove finite (stripping pm_one legacy guard) and ordered `0 < Exp(-2*x^2)` must strip both legacy checks"
+    );
+    m.write();
+}
+
 
 
 
