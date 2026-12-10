@@ -21,8 +21,9 @@ use crate::overlay::paint::Painter;
 use crate::overlay::ui::{self, Action, MenuState, Stats, Translators};
 use crate::overlay::{self as overlay, input};
 
-/// How often the numbers are taken.
-const EVERY: Duration = Duration::from_millis(250);
+/// How often the numbers are taken: also the interval of the VRAM page's
+/// sample history ([`crate::overlay::vram_page`]).
+pub(crate) const EVERY: Duration = Duration::from_millis(250);
 
 /// The version and build the F3 HUD names (`build.rs`): the product's version
 /// (`apps/victory`) and the commits since its last tag with the commit

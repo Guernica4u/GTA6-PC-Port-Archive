@@ -7362,7 +7362,7 @@ fn dev_tab(
 }
 
 // ============================================================================
-// Tab: VRAM & Streaming (budget vs use, categories, per-frame history)
+// Tab: VRAM & Streaming (budget vs use, categories, a history of samples)
 // ============================================================================
 
 /// The stacked bar of the card's use by category, with the memory policy's
@@ -7394,15 +7394,17 @@ fn vram_use_bar(ui: &mut egui::Ui, sample: &super::vram_page::Snapshot, target: 
     }
 }
 
-/// The last frames' card use against the budget, one bar per time slice (the
-/// peak of the frames it spans), with the policy's lines behind them.
+/// The last samples' card use against the budget each sample was taken under,
+/// one bar per time slice (the peak share of the samples it spans), with the
+/// policy's lines behind them.
 fn vram_history_graph(ui: &mut egui::Ui, history: &super::vram_page::History, target: u64, room: u64, warn: u64) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width().max(160.0), 68.0), Sense::hover());
     let p = ui.painter_at(rect);
     p.rect(rect, 2.0, GLASS_WELL, Stroke::new(1.0f32, BORDER_SUBTLE), StrokeKind::Inside);
-    let budget = history.iter().map(|sample| sample.budget).max().unwrap_or(0);
     let inner = rect.shrink(3.0);
-    if budget == 0 || history.is_empty() {
+    let bars = ((inner.width() / 3.0) as usize).max(1);
+    let buckets = history.buckets(bars);
+    if buckets.iter().all(|bucket| bucket.ratio_peak.is_none()) {
         p.text(inner.center(), Align2::CENTER_CENTER, "waiting for the first sample\u{2026}", FontId::proportional(10.0), FAINT);
         return response;
     }
@@ -7418,12 +7420,14 @@ fn vram_history_graph(ui: &mut egui::Ui, history: &super::vram_page::History, ta
             color.gamma_multiply(0.8),
         );
     }
-    let bars = ((inner.width() / 3.0) as usize).max(1);
-    let buckets = history.buckets(bars);
     let slot = inner.width() / buckets.len().max(1) as f32;
     let width = (slot - 1.0).max(0.75);
     for (i, bucket) in buckets.iter().enumerate() {
-        let percent = bucket.used_peak as f64 * 100.0 / budget as f64;
+        // Each bucket is measured against its samples' own budgets, so the
+        // bar is already a share of 100%: no division by another sample's
+        // budget, and an over-budget sample stays at or past the top.
+        let Some(ratio) = bucket.ratio_peak else { continue };
+        let percent = ratio * 100.0;
         let top = y(percent);
         let x = inner.left() + i as f32 * slot;
         let color = if percent >= 100.0 {
@@ -7494,7 +7498,7 @@ fn vram_tab(ui: &mut egui::Ui, stats: &Stats, inspector: &mut InspectorInfo) {
         kv(ui, "Process RAM (copystat)", format!("{} working set · {} private", bytes_label(working), bytes_label(private)), DIM);
     }
 
-    section_label(ui, "Per-Frame History");
+    section_label(ui, &format!("History (last {} samples)", history.capacity()));
     match history.latest() {
         Some(latest) => {
             kv(
@@ -7503,20 +7507,27 @@ fn vram_tab(ui: &mut egui::Ui, stats: &Stats, inspector: &mut InspectorInfo) {
                 format!("{} · {} · {}", bytes_label(latest.used), bytes_label(history.peak()), bytes_label(history.mean())),
                 TEXT,
             );
-            kv(ui, "Samples", format!("{} of the last {} frames sampled with F1 open", history.len(), history.capacity()), FAINT);
+            kv(
+                ui,
+                "Samples",
+                format!("{} of the last {} over {:.1} s with F1 open", history.len(), history.capacity(), history.span_ms() as f64 / 1e3),
+                FAINT,
+            );
         }
-        None => note(
-            ui,
-            "No samples yet: the ring fills while this menu is open, one point per frame the presenter samples (about four a second).",
-            DIM,
-        ),
+        None => {
+            let text = format!(
+                "No samples yet: the ring fills while this menu is open, one per presenter sample (about every {} ms).",
+                super::vram_page::sample_interval_ms()
+            );
+            note(ui, &text, DIM);
+        }
     }
     let graph = vram_history_graph(ui, &history, target, room, warn);
     if graph.hovered() {
         *inspector = InspectorInfo {
             title: "VRAM history".to_owned(),
             body: format!(
-                "The card's use on each sampled frame as a share of the budget (one bar per time slice, the peak of its frames kept), behind the memory policy's lines: drain to {target}%, new textures to {room}%, warn from {warn}%. Past the budget the system moves memory to the PC's and the card reads it over the bus."
+                "The card's use on each sample as a share of the budget in force when it was taken (one bar per time slice, the highest share of the samples it spans kept, so a budget drop shows past 100%), behind the memory policy's lines: drain to {target}%, new textures to {room}%, warn from {warn}%. Past the budget the system moves memory to the PC's and the card reads it over the bus."
             ),
             reset_entry: None,
         };
@@ -7630,7 +7641,7 @@ impl SidebarPage {
     fn subtitle(self) -> &'static str {
         match self {
             SidebarPage::Display => "Frame rate cap, upscaler, frame generation & ray tracing",
-            SidebarPage::Vram => "Card budget vs use, what holds it & the per-frame history",
+            SidebarPage::Vram => "Card budget vs use, what holds it & the history of samples",
             SidebarPage::Graphics => "Live quality presets & engine graphics knobs",
             SidebarPage::Overlay => "Controller mod menu, F3 HUD, speedometer & menu layout",
             SidebarPage::Keys => "Rebind the keyboard and mouse keys of each action",
@@ -7859,9 +7870,9 @@ pub(crate) fn menu(ctx: &egui::Context, stats: &Stats, state: &mut MenuState, am
 
     super::feed::set_menu_open(super::overlay_active());
 
-    // The VRAM page's per-frame ring: one sample on each frame the menu is
-    // open for which the presenter took new figures, so the page is silent
-    // and costs nothing while the menu is closed.
+    // The VRAM page's history ring: one sample for each new presenter sample
+    // while the menu is open, so the page is silent and costs nothing while it
+    // is closed.
     super::vram_page::record(stats);
 
     // Q / E keyboard page cycling across all visible sidebar pages when no text box has focus.

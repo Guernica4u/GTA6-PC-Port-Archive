@@ -1,5 +1,5 @@
 //! The F1 VRAM page's data: the card's budget against its use, the
-//! categories that use is in, and a short per-frame history for its graph.
+//! categories that use is in, and a short history of samples for its graph.
 //!
 //! The drawing lives in [`super::ui`] (`vram_tab`); the aggregation and the
 //! ring here are pure (or only read figures the presenter already gathered)
@@ -25,9 +25,17 @@
 
 use std::collections::VecDeque;
 
-/// How many samples the page's history keeps: one per frame the presenter
-/// sampled (about four a second) while the F1 menu was open.
+/// How many samples the page's history keeps: one per presenter sample (the
+/// presenter takes new figures about every 250 ms, so four a second) while the
+/// F1 menu was open. 120 samples are about 30 s of history.
 pub(crate) const HISTORY: usize = 120;
+
+/// The presenter's sample interval in milliseconds (`host::panel`'s
+/// `EVERY`), which is also the history's: the menu records one sample per new
+/// presenter sample.
+pub(crate) fn sample_interval_ms() -> u64 {
+    crate::host::panel::EVERY.as_millis() as u64
+}
 
 /// The categories of the card's use, in table and bar order: what the HUD's
 /// bar is made of, then the rest of the system's count.
@@ -91,9 +99,15 @@ impl Snapshot {
         self.parts.iter().fold(0u64, |sum, bytes| sum.saturating_add(*bytes))
     }
 
+    /// The use as a share of the budget of its own sample (1.0 = 100%, so a
+    /// sample past its budget is above 1.0), `None` when it has no budget.
+    pub(crate) fn ratio(&self) -> Option<f64> {
+        (self.budget > 0).then(|| self.used as f64 / self.budget as f64)
+    }
+
     /// The use as a share of the budget, in percent (0 without a budget).
     pub(crate) fn percent(&self) -> f64 {
-        if self.budget == 0 { 0.0 } else { self.used as f64 * 100.0 / self.budget as f64 }
+        self.ratio().map_or(0.0, |ratio| ratio * 100.0)
     }
 
     /// Bytes of the budget no memory is counted against.
@@ -168,11 +182,16 @@ pub(crate) fn process_ram() -> Option<(u64, u64)> {
     }
 }
 
-/// One point of the graph: the highest use of the frames in its slice of the
-/// ring, so a spike is not averaged away by downsampling.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// One point of the graph: the highest share of the budget among the samples
+/// in its slice of the ring. Each sample is measured against the budget in
+/// force when it was taken, so an over-budget sample is not divided by a
+/// larger budget seen elsewhere in the history, and the peak is not averaged
+/// away by downsampling.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct Bucket {
-    pub(crate) used_peak: u64,
+    /// The highest use/budget ratio in the slice (1.0 = 100%), `None` when
+    /// none of its samples had a budget.
+    pub(crate) ratio_peak: Option<f64>,
     pub(crate) samples: usize,
 }
 
@@ -228,30 +247,39 @@ impl History {
 
     /// The mean use over the ring (0 when it is empty).
     pub(crate) fn mean(&self) -> u64 {
-        let len = self.slots.len();
-        if len == 0 {
+        if self.is_empty() {
             return 0;
         }
         let sum: u64 = self.slots.iter().map(|sample| sample.used).sum();
-        sum / len as u64
+        sum / self.slots.len() as u64
+    }
+
+    /// The time between the oldest and the newest sample, in milliseconds (0
+    /// when there are fewer than two).
+    pub(crate) fn span_ms(&self) -> u64 {
+        match (self.slots.front(), self.slots.back()) {
+            (Some(oldest), Some(newest)) => newest.at_ms.saturating_sub(oldest.at_ms),
+            _ => 0,
+        }
     }
 
     /// The samples grouped into at most `bars` buckets, oldest first: each
-    /// bucket the peak use of the samples it spans, so the graph keeps
-    /// spikes. Fewer samples than `bars` leave one bucket per sample.
+    /// bucket keeps the peak use/budget ratio of the samples it spans, so the
+    /// graph keeps spikes and every sample is measured against its own budget.
+    /// Fewer samples than `bars` leave one bucket per sample.
     pub(crate) fn buckets(&self, bars: usize) -> Vec<Bucket> {
         let len = self.slots.len();
         let bars = bars.min(len);
         if bars == 0 {
             return Vec::new();
         }
-        let samples: Vec<Snapshot> = self.slots.iter().copied().collect();
+        let samples: Vec<Snapshot> = self.iter().copied().collect();
         (0..bars)
             .map(|i| {
                 let from = i * len / bars;
                 let to = (i + 1) * len / bars;
                 let slice = &samples[from..to];
-                Bucket { used_peak: slice.iter().map(|sample| sample.used).max().unwrap_or(0), samples: slice.len() }
+                Bucket { ratio_peak: slice.iter().filter_map(Snapshot::ratio).reduce(f64::max), samples: slice.len() }
             })
             .collect()
     }
@@ -263,9 +291,9 @@ fn ring() -> &'static std::sync::Mutex<History> {
     RING.get_or_init(|| std::sync::Mutex::new(History::new(HISTORY)))
 }
 
-/// Records the frame's sample for the page's graph. Called from the F1 menu,
-/// once a frame; a frame with no new figures from the presenter is skipped,
-/// so the ring is the last frames sampled.
+/// Records the presenter's new sample for the page's graph. Called from the F1
+/// menu each time it draws; a call with no new presenter figures is skipped, so
+/// the ring holds the last presenter samples taken while the menu was open.
 pub(crate) fn record(stats: &super::ui::Stats) {
     if stats.vram_local.is_none() {
         return;
@@ -288,8 +316,14 @@ mod tests {
     use super::*;
     use crate::overlay::ui::Stats;
 
+    /// A sample of `used` bytes against a 100-byte budget, so the tests can
+    /// read a ratio as the percentage: 10 is 10%.
     fn sample(used: u64) -> Snapshot {
-        Snapshot { used, at_ms: used, ..Snapshot::default() }
+        sample_with(used, 100)
+    }
+
+    fn sample_with(used: u64, budget: u64) -> Snapshot {
+        Snapshot { used, budget, at_ms: used, ..Snapshot::default() }
     }
 
     #[test]
@@ -315,12 +349,12 @@ mod tests {
     #[test]
     fn buckets_keep_the_peak_of_every_slice() {
         let mut history = History::new(8);
-        for used in [1u64, 2, 3, 4, 5, 6, 7, 8] {
+        for used in [10u64, 20, 30, 40, 50, 60, 70, 80] {
             history.push(sample(used));
         }
         let buckets = history.buckets(4);
         assert_eq!(buckets.len(), 4);
-        assert_eq!(buckets.iter().map(|b| b.used_peak).collect::<Vec<_>>(), [2, 4, 6, 8]);
+        assert_eq!(buckets.iter().map(|b| b.ratio_peak).collect::<Vec<_>>(), [Some(0.2), Some(0.4), Some(0.6), Some(0.8)]);
         assert!(buckets.iter().all(|b| b.samples == 2));
     }
 
@@ -331,7 +365,7 @@ mod tests {
             history.push(sample(used));
         }
         let buckets = history.buckets(2);
-        assert_eq!(buckets.iter().map(|b| b.used_peak).collect::<Vec<_>>(), [100, 10]);
+        assert_eq!(buckets.iter().map(|b| b.ratio_peak).collect::<Vec<_>>(), [Some(1.0), Some(0.1)]);
     }
 
     #[test]
@@ -342,16 +376,56 @@ mod tests {
         }
         let buckets = history.buckets(8);
         assert_eq!(buckets.len(), 3);
-        assert_eq!(buckets.iter().map(|b| b.used_peak).collect::<Vec<_>>(), [10, 5, 20]);
+        assert_eq!(buckets.iter().map(|b| b.ratio_peak).collect::<Vec<_>>(), [Some(0.1), Some(0.05), Some(0.2)]);
         assert!(buckets.iter().all(|b| b.samples == 1));
     }
 
     #[test]
-    fn an_empty_ring_has_no_buckets_peak_or_mean() {
+    fn a_budget_drop_keeps_an_over_budget_sample_over_100_percent() {
+        // 5 GiB in use the whole time while the budget falls from 8 GiB to
+        // 4 GiB. Dividing the peak use by the highest budget in the history
+        // would show the second sample at 62.5% (5 GiB of 8 GiB); each sample
+        // must be read against its own budget, so the second one is 125%.
+        let mut history = History::new(2);
+        history.push(sample_with(5 << 30, 8 << 30));
+        history.push(sample_with(5 << 30, 4 << 30));
+        let buckets = history.buckets(2);
+        let peak = |index: usize| buckets[index].ratio_peak.expect("both samples have a budget");
+        assert!((peak(0) - 0.625).abs() < f64::EPSILON, "5 GiB of 8 GiB is 62.5%, got {}", peak(0) * 100.0);
+        assert!(peak(1) > 1.0, "5 GiB of a 4 GiB budget is over 100%, got {}%", peak(1) * 100.0);
+        assert!((peak(1) - 1.25).abs() < f64::EPSILON, "5 GiB of 4 GiB is 125%, got {}%", peak(1) * 100.0);
+    }
+
+    #[test]
+    fn buckets_keep_the_peak_ratio_not_the_ratio_of_peaks() {
+        // Both samples in one bucket: 9 of 12 GiB (75%) and 5 of 5 GiB
+        // (100%). The peak use over the largest budget would read 75%; the
+        // peak ratio is 100%.
+        let mut history = History::new(2);
+        history.push(sample_with(9 << 30, 12 << 30));
+        history.push(sample_with(5 << 30, 5 << 30));
+        let buckets = history.buckets(1);
+        assert_eq!(buckets[0].ratio_peak, Some(1.0));
+        assert_eq!(buckets[0].samples, 2);
+    }
+
+    #[test]
+    fn a_sample_without_a_budget_leaves_no_ratio() {
+        let mut history = History::new(2);
+        history.push(Snapshot::default());
+        history.push(sample_with(5, 10));
+        let buckets = history.buckets(2);
+        assert_eq!(buckets[0].ratio_peak, None);
+        assert_eq!(buckets[1].ratio_peak, Some(0.5));
+    }
+
+    #[test]
+    fn an_empty_ring_has_no_buckets_peak_mean_or_span() {
         let history = History::new(4);
         assert!(history.buckets(4).is_empty());
         assert_eq!(history.peak(), 0);
         assert_eq!(history.mean(), 0);
+        assert_eq!(history.span_ms(), 0);
         assert_eq!(history.latest(), None);
     }
 
@@ -363,6 +437,9 @@ mod tests {
         }
         assert_eq!(history.peak(), 30);
         assert_eq!(history.mean(), 20);
+        // The samples' clocks are their `used` values here: 30 - 10.
+        assert_eq!(history.span_ms(), 20);
+        assert_eq!(History::new(4).span_ms(), 0);
     }
 
     #[test]
@@ -392,14 +469,17 @@ mod tests {
     #[test]
     fn percent_and_headroom_read_the_budget() {
         let under = Snapshot::new(5, 10, [0; 4], None);
+        assert_eq!(under.ratio(), Some(0.5));
         assert_eq!(under.percent(), 50.0);
         assert_eq!(under.headroom(), 5);
         assert!(!under.over_budget());
         let over = Snapshot::new(11, 10, [0; 4], None);
-        assert_eq!(over.percent(), 110.0);
+        assert_eq!(over.ratio(), Some(1.1));
+        assert!((over.percent() - 110.0).abs() < 1e-9, "11 of 10 is 110%, got {}", over.percent());
         assert_eq!(over.headroom(), 0);
         assert!(over.over_budget());
         let unknown = Snapshot::new(5, 0, [0; 4], None);
+        assert_eq!(unknown.ratio(), None);
         assert_eq!(unknown.percent(), 0.0);
         assert!(!unknown.over_budget());
     }
