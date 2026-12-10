@@ -69,6 +69,51 @@ pub(super) const STARTS: &[Start] = &[
         values: &[("auto", "menu.choice.auto"), ("1", "menu.choice.on"), ("0", "menu.choice.off")],
         first: Some("LARP_DS_TRIGGERS"),
     },
+    Start {
+        key: "ds_trigger_strength",
+        store: Store::Menu,
+        values: &[
+            ("strong", "look.intensity.strong"),
+            ("medium", "look.intensity.medium"),
+            ("weak", "look.intensity.weak"),
+            ("off", "menu.choice.off"),
+        ],
+        first: Some("LARP_DS_TRIGGER_STRENGTH"),
+    },
+    Start {
+        key: "ds_lightbar",
+        store: Store::Menu,
+        values: &[
+            ("dynamic", "look.lightbar.dynamic"),
+            ("off", "menu.choice.off"),
+            ("blue", "look.lightbar.blue"),
+            ("red", "look.lightbar.red"),
+            ("amber", "look.lightbar.amber"),
+            ("magenta", "look.lightbar.magenta"),
+            ("white", "look.lightbar.white"),
+        ],
+        first: Some("LARP_DS_LIGHTBAR"),
+    },
+    Start {
+        key: "ds_haptics",
+        store: Store::Menu,
+        values: &[("auto", "menu.choice.auto"), ("1", "menu.choice.on"), ("0", "menu.choice.off")],
+        first: Some("LARP_DS_HAPTICS"),
+    },
+    Start {
+        key: "haptics_gain",
+        store: Store::Menu,
+        values: &[
+            ("8", "+8 dB"),
+            ("0", "0 dB"),
+            ("4", "+4 dB"),
+            ("6", "+6 dB"),
+            ("10", "+10 dB"),
+            ("12", "+12 dB"),
+            ("14", "+14 dB"),
+        ],
+        first: Some("LARP_HAPTICS_GAIN_DB"),
+    },
     Start { key: "mfg_unlocker", store: Store::Menu, values: OFF_ON, first: Some("LARP_MFG_UNLOCKER") },
     Start {
         key: "fg_backend",
@@ -181,12 +226,20 @@ fn controls_path() -> PathBuf {
 }
 
 fn controls_value(key: &str) -> Option<String> {
-    let text = std::fs::read_to_string(controls_path()).ok()?;
-    text.lines().find_map(|l| {
-        let t = l.split([';', '#']).next()?.trim();
-        let (k, v) = t.split_once('=')?;
-        k.trim().eq_ignore_ascii_case(key).then(|| v.trim().to_owned())
-    })
+    controls_value_at(&controls_path(), key)
+}
+
+/// `key`'s value in the `controls.ini` at `path`, decoded as the game reads
+/// it (UTF-16 or a code page too).
+fn controls_value_at(path: &std::path::Path, key: &str) -> Option<String> {
+    controls_value_in(&crate::modules::gameinput::mouse::decode_controls(&std::fs::read(path).ok()?), key)
+}
+
+/// `key`'s value in a `controls.ini` text as the game reads it
+/// (`crate::modules::gameinput::mouse`): its last line, empty values and a
+/// byte order mark skipped.
+fn controls_value_in(text: &str, key: &str) -> Option<String> {
+    crate::modules::gameinput::mouse::parse_ini_text(text).remove(&key.to_ascii_lowercase())
 }
 
 /// `key = to` in `controls.ini`, its other lines kept.
@@ -211,9 +264,11 @@ fn set_controls_value_at(path: &std::path::Path, key: &str, to: &str) -> std::io
         .lines()
         .map(|l| {
             let k = l.split([';', '#']).next().unwrap_or("").split_once('=').map(|(k, _)| k.trim().to_owned());
-            if k.is_some_and(|k| k.eq_ignore_ascii_case(key)) {
+            // (A byte order mark before the first key is kept, not taken as part of it.)
+            if k.is_some_and(|k| k.trim_start_matches('\u{FEFF}').eq_ignore_ascii_case(key)) {
                 found = true;
-                format!("{key} = {to}")
+                let bom = if l.starts_with('\u{FEFF}') { "\u{FEFF}" } else { "" };
+                format!("{bom}{key} = {to}")
             } else {
                 l.to_owned()
             }
@@ -225,7 +280,9 @@ fn set_controls_value_at(path: &std::path::Path, key: &str, to: &str) -> std::io
     std::fs::write(path, out.join("\r\n") + "\r\n")
 }
 
-/// The index of a start option's value as kept (0, the default, when not kept).
+/// The index of a start option's active value: what goes first (environment
+/// or command line) when it fixes the option and matches a known choice,
+/// otherwise the value kept in its file (or the default when not kept).
 pub(super) fn current(s: &State, i: usize) -> usize {
     if STARTS[i].key == "graphics_preset" {
         return usize::from(performance_backup_available(s));
@@ -235,11 +292,102 @@ pub(super) fn current(s: &State, i: usize) -> usize {
         // (What shows now: F9 changes it too.)
         return larp_gpu::overlay::perf::size() as usize;
     }
+    if fixed(i)
+        && let Some(raw) = o.first.and_then(first_raw)
+        && let Some(idx) = match_first_value(o, &raw)
+    {
+        return idx;
+    }
     let kept = match o.store {
         Store::Menu => menu::value(s, o.key),
         Store::Controls => controls_value(o.key),
     };
     kept.and_then(|k| o.values.iter().position(|(v, _)| *v == k)).unwrap_or_else(|| default_of(o))
+}
+
+/// The raw value supplied by the command line or environment for `first`, if any.
+fn first_raw(first: &str) -> Option<String> {
+    if first.starts_with("--") {
+        cli_arg_value(std::env::args(), first)
+    } else {
+        std::env::var(first).ok().filter(|v| !v.trim().is_empty())
+    }
+}
+
+/// Extracts the value of `--flag=VALUE` or `--flag VALUE` from an argument list.
+fn cli_arg_value<I: IntoIterator<Item = String>>(args: I, flag: &str) -> Option<String> {
+    let prefix = format!("{flag}=");
+    let mut it = args.into_iter();
+    while let Some(arg) = it.next() {
+        if let Some(rest) = arg.strip_prefix(&prefix) {
+            return Some(rest.to_owned());
+        }
+        if arg == flag {
+            return it.next();
+        }
+    }
+    None
+}
+
+/// Maps a raw environment-variable or command-line value for `o` onto its index
+/// in `o.values`, handling the aliases accepted by the option's runtime reader.
+fn match_first_value(o: &Start, raw: &str) -> Option<usize> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let find = |needle: &str| o.values.iter().position(|(v, _)| v.eq_ignore_ascii_case(needle));
+
+    // `LARP_NO_ADVISOR` is inverted relative to the `advisor` on/off row.
+    if o.key == "advisor" {
+        return match lower.as_str() {
+            "1" | "true" | "on" | "yes" => find("0"),
+            "0" | "false" | "off" | "no" => find("1"),
+            _ => None,
+        };
+    }
+
+    if let Some(idx) = find(&lower) {
+        return Some(idx);
+    }
+
+    match o.key {
+        "fg_backend" => match lower.as_str() {
+            "sl" => find("streamline"),
+            "larp" => find("ngx"),
+            _ => None,
+        },
+        "perf_overlay" => match lower.as_str() {
+            "medium" | "on" | "true" | "yes" => find("1"),
+            "small" => find("mini"),
+            "off" | "false" | "no" => find("0"),
+            _ => None,
+        },
+        "controls" => match lower.as_str() {
+            "kbm" | "mouse" | "keyboard" => find("mnk"),
+            "gamepad" | "controller" => find("pad"),
+            _ => None,
+        },
+        "prompts" => match lower.as_str() {
+            "ps" | "ps5" | "dualsense" => find("playstation"),
+            "mnk" | "kbm" | "keyboard" => find("keys"),
+            _ => None,
+        },
+        "panel_scale" | "panel_opacity" => find(lower.trim_end_matches('%').trim()),
+        "panel_corner" => find(&lower.replace('_', "-")),
+        "sensitivity" => {
+            let parsed = lower.parse::<f32>().ok()?;
+            o.values
+                .iter()
+                .position(|(v, _)| v.parse::<f32>().ok().is_some_and(|cand| (cand - parsed).abs() < 1e-4))
+        }
+        _ => match lower.as_str() {
+            "true" | "on" | "yes" => find("1"),
+            "false" | "off" | "no" => find("0"),
+            _ => None,
+        },
+    }
 }
 
 /// The value an option has when the file has none: the first, but for the panels' size, whose
@@ -252,9 +400,18 @@ fn default_of(o: &Start) -> usize {
 pub(super) fn fixed(i: usize) -> bool {
     match STARTS[i].first {
         Some(first) if first.starts_with("--") => std::env::args().any(|a| a == first || a.starts_with(&format!("{first}="))),
-        Some(var) => std::env::var_os(var).is_some_and(|v| !v.is_empty()) && !SET_BY_MENU.lock().unwrap_or_else(|e| e.into_inner()).contains(&var),
+        Some(var) => env_chooses(std::env::var_os(var).as_deref()) && !SET_BY_MENU.lock().unwrap_or_else(|e| e.into_inner()).contains(&var),
         None => false,
     }
+}
+
+/// Whether a start option's variable, of the value `value`, chooses for it:
+/// set and not blank. Every reader of these variables takes a blank value
+/// (cmd keeps the space of `set LARP_CONTROLS= && ...`) as unset, so it
+/// neither fixes the option here nor keeps `larp run` from taking the
+/// menu's choice.
+pub fn env_chooses(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_some_and(|v| !v.to_string_lossy().trim().is_empty())
 }
 
 /// The variables `larp run` set from the menu's file (not fixed by the user).
@@ -295,7 +452,55 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
         println!("settings       menu: display_mode -> {}{}", name(o.values[to].1), if now { "" } else { " at the next start" });
         return;
     }
+    if o.key == "ds_trigger_strength" {
+        crate::modules::gameinput::set_dualsense_trigger_intensity(value);
+        println!("settings       menu: ds_trigger_strength -> {}", name(o.values[to].1));
+        return;
+    }
+    if o.key == "ds_lightbar" {
+        crate::modules::gameinput::set_dualsense_lightbar((value != "dynamic").then_some(value));
+        println!("settings       menu: ds_lightbar -> {}", name(o.values[to].1));
+        return;
+    }
+    if o.key == "ds_haptics" {
+        let now = crate::modules::gameinput::set_dualsense_haptics(value);
+        println!(
+            "settings       menu: ds_haptics -> {}{}",
+            name(o.values[to].1),
+            if now { "" } else { " at the next start" }
+        );
+        return;
+    }
+    if o.key == "haptics_gain" {
+        if let Ok(db) = value.parse::<f32>() {
+            crate::modules::gameinput::set_dualsense_haptics_gain_db(db);
+        }
+        println!("settings       menu: haptics_gain -> {}", name(o.values[to].1));
+        return;
+    }
     println!("settings       menu: {} at the next start -> {}", o.key, name(o.values[to].1));
+}
+
+/// Alt+Enter switched the window (`larp_gpu::on_alt_enter`): the display
+/// mode is kept as the menu's row keeps it, so the row shows what is on the
+/// screen and the next start opens in it. Nothing is kept while the
+/// environment or the command line fixes the option, as it goes first at the
+/// next start anyway.
+pub(super) fn alt_enter_switched(s: &mut State, borderless: bool) {
+    let Some(i) = STARTS.iter().position(|o| o.key == "display_mode") else {
+        return;
+    };
+    if fixed(i) {
+        return;
+    }
+    let o = &STARTS[i];
+    let wanted = if borderless { "borderless" } else { "windowed" };
+    let to = o.values.iter().position(|(v, _)| *v == wanted).unwrap_or(0);
+    if current(s, i) == to {
+        return;
+    }
+    menu::set_value(s, o.key, (to != 0).then_some(o.values[to].0));
+    println!("settings       Alt+Enter: display_mode -> {} (kept for the next start)", name(o.values[to].1));
 }
 
 const PERFORMANCE_SETTINGS: &[(&str, &str)] = &[
@@ -417,9 +622,23 @@ pub(super) fn restart() -> bool {
 /// (none: the driver's default, 512).
 static HEAP: Mutex<Option<Option<u32>>> = Mutex::new(None);
 
-/// The shader heap as `larp run` read it at the start.
+/// The shader heap as `larp run` read it at the start; said in the log, as
+/// device-removed reports need it (the driver's 512 MiB default is a known
+/// cause of 0x887A0005, #2925).
 pub fn shader_heap_is(read: Option<Option<u32>>) {
+    if let Some(line) = heap_line(read) {
+        println!("nvidia         {line}");
+    }
     *HEAP.lock().unwrap_or_else(|e| e.into_inner()) = read;
+}
+
+/// The log's line for the heap read at the start (`None`: no NVIDIA driver,
+/// nothing to say).
+fn heap_line(read: Option<Option<u32>>) -> Option<String> {
+    Some(match read? {
+        None => "shader heap: 512 MiB, the driver's default".to_owned(),
+        Some(mb) => format!("shader heap: {mb} MiB, from the driver profile"),
+    })
 }
 
 pub(super) fn heap() -> Option<Option<u32>> {
@@ -475,6 +694,32 @@ pub(super) fn set_heap(mb: u32) -> bool {
 mod tests {
     use super::*;
 
+    /// An empty or blank variable chooses nothing, as its readers take it:
+    /// the menu's choice is used at the start and the row is not shown as
+    /// fixed by the environment.
+    #[test]
+    fn a_blank_variable_leaves_the_choice_to_the_menu() {
+        use std::ffi::OsStr;
+        for value in [None, Some(""), Some(" "), Some("\t"), Some(" \r")] {
+            assert!(!env_chooses(value.map(OsStr::new)), "{value:?}");
+        }
+        for value in ["pad", " mnk ", "0"] {
+            assert!(env_chooses(Some(OsStr::new(value))), "{value:?}");
+        }
+    }
+
+    /// The heap's size reaches the log at the start (#2925), and nothing is
+    /// said without an NVIDIA driver.
+    #[test]
+    fn heap_line_says_the_size_and_nothing_without_an_nvidia_driver() {
+        assert_eq!(heap_line(None), None);
+        assert_eq!(
+            heap_line(Some(None)).as_deref(),
+            Some("shader heap: 512 MiB, the driver's default")
+        );
+        assert_eq!(heap_line(Some(Some(2048))).as_deref(), Some("shader heap: 2048 MiB, from the driver profile"));
+    }
+
     /// A start option toggled in a UTF-16 controls.ini (PowerShell 5's `>`)
     /// changes its line and keeps the others, instead of writing a file of
     /// that one line.
@@ -494,6 +739,39 @@ mod tests {
             after,
             "jump = E\r\nkeyboard_driving = 1\r\nsensitivity = 2\r\n"
         );
+    }
+
+    /// A start option's row reads a UTF-16 controls.ini, and a first key
+    /// after a UTF-8 byte order mark, as the game does: the value in the
+    /// file, not the default.
+    #[test]
+    fn a_row_reads_its_value_from_a_utf16_or_bom_controls_ini() {
+        let dir = std::env::temp_dir().join(format!("larp-extra-read16-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a scratch folder");
+        let wide = dir.join("wide.ini");
+        let mut bytes = vec![0xFF, 0xFE];
+        bytes.extend("jump = E\r\nsensitivity = 2\r\n".encode_utf16().flat_map(u16::to_le_bytes));
+        std::fs::write(&wide, bytes).expect("the file written");
+        let bom = dir.join("bom.ini");
+        std::fs::write(&bom, "\u{FEFF}sensitivity = 1.5\r\njump = E\r\n").expect("the file written");
+        let (from_wide, from_bom) = (controls_value_at(&wide, "sensitivity"), controls_value_at(&bom, "sensitivity"));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(from_wide.as_deref(), Some("2"));
+        assert_eq!(from_bom.as_deref(), Some("1.5"));
+    }
+
+    /// A key on the first line of a controls.ini saved as UTF-8 with a byte
+    /// order mark is changed in place, not written a second time at the end.
+    #[test]
+    fn a_toggle_of_the_first_key_after_a_bom_changes_that_line() {
+        let dir = std::env::temp_dir().join(format!("larp-extra-bom-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a scratch folder");
+        let path = dir.join("controls.ini");
+        std::fs::write(&path, "\u{FEFF}sensitivity = 2\r\njump = E\r\n").expect("the file written");
+        set_controls_value_at(&path, "sensitivity", "3").expect("written");
+        let after = std::fs::read_to_string(&path).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(after, "\u{FEFF}sensitivity = 3\r\njump = E\r\n");
     }
 
     /// A missing controls.ini is made with the one line; one that is there
@@ -529,6 +807,53 @@ mod tests {
         }
     }
 
+    /// Alt+Enter keeps the mode it switched to in the menu's file, the way
+    /// the menu's row does: borderless written, windowed (the default) taken
+    /// out, and a switch to what is already kept writes nothing.
+    #[test]
+    fn alt_enter_keeps_the_display_mode_for_the_next_start() {
+        if fixed(STARTS.iter().position(|o| o.key == "display_mode").expect("display_mode")) {
+            return; // LARP_DISPLAY_MODE set where the tests run: the option is fixed
+        }
+        let dir = std::env::temp_dir().join(format!("larp-extra-alt-enter-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a scratch folder");
+        let mut s = State {
+            path: dir.join("settings.ini"),
+            file: super::super::file::File::parse(""),
+            opts: Vec::new(),
+            menu: super::super::menu::Menu::default(),
+            manager: None,
+            live: false,
+            applied: false,
+        };
+        let kept = |s: &State| menu::value(s, "display_mode");
+        alt_enter_switched(&mut s, true);
+        let after_on = kept(&s);
+        let file_on = std::fs::read_to_string(dir.join("menu_style.ini")).unwrap_or_default();
+        alt_enter_switched(&mut s, true);
+        let after_again = kept(&s);
+        alt_enter_switched(&mut s, false);
+        let after_off = kept(&s);
+        let file_off = std::fs::read_to_string(dir.join("menu_style.ini")).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(after_on.as_deref(), Some("borderless"));
+        assert!(file_on.contains("display_mode = borderless"), "{file_on:?}");
+        assert_eq!(after_again.as_deref(), Some("borderless"));
+        assert_eq!(after_off, None);
+        assert!(!file_off.contains("display_mode"), "{file_off:?}");
+    }
+
+    #[test]
+    fn a_controls_row_shows_the_value_the_game_reads() {
+        // `crate::modules::gameinput::mouse` takes a key's last line, skips
+        // empty values and a byte order mark; the row must show the same.
+        let text = "\u{FEFF}sensitivity = 2\ninvert_y = 1\nINVERT_Y = 0\nwheel_invert = 1\nwheel_invert =\n";
+        assert_eq!(controls_value_in(text, "sensitivity").as_deref(), Some("2"));
+        assert_eq!(controls_value_in(text, "invert_y").as_deref(), Some("0"));
+        assert_eq!(controls_value_in(text, "wheel_invert").as_deref(), Some("1"));
+        assert_eq!(controls_value_in(text, "vehicle_auto_center"), None);
+    }
+
     #[test]
     fn every_start_option_has_a_default_first_and_distinct_values() {
         for o in STARTS {
@@ -538,5 +863,75 @@ mod tests {
                 seen.push(v);
             }
         }
+    }
+
+    #[test]
+    fn env_and_cli_values_map_to_start_option_choices() {
+        let by_key = |k: &str| &STARTS[start(k).unwrap_or_else(|| panic!("missing start {k}"))];
+        let val = |k: &str, raw: &str| {
+            let o = by_key(k);
+            match_first_value(o, raw).map(|idx| o.values[idx].0)
+        };
+
+        assert_eq!(val("fg_backend", "streamline"), Some("streamline"));
+        assert_eq!(val("fg_backend", " STREAMLINE "), Some("streamline"));
+        assert_eq!(val("fg_backend", "sl"), Some("streamline"));
+        assert_eq!(val("fg_backend", "ngx"), Some("ngx"));
+        assert_eq!(val("fg_backend", "larp"), Some("ngx"));
+        assert_eq!(val("fg_backend", "unknown"), None);
+
+        assert_eq!(val("advisor", "1"), Some("0"));
+        assert_eq!(val("advisor", "true"), Some("0"));
+        assert_eq!(val("advisor", "0"), Some("1"));
+        assert_eq!(val("advisor", "off"), Some("1"));
+
+        assert_eq!(val("mfg_unlocker", "1"), Some("1"));
+        assert_eq!(val("mfg_unlocker", "true"), Some("1"));
+        assert_eq!(val("perf_overlay", "medium"), Some("1"));
+        assert_eq!(val("perf_overlay", "small"), Some("mini"));
+        assert_eq!(val("panel_scale", "120%"), Some("120"));
+        assert_eq!(val("panel_corner", "top_right"), Some("top-right"));
+        assert_eq!(val("sensitivity", "1.0"), Some("1"));
+        assert_eq!(val("stream_budget", "4000"), Some("4000"));
+
+        let args = |s: &[&str]| s.iter().map(|v| (*v).to_owned()).collect::<Vec<_>>();
+        assert_eq!(
+            cli_arg_value(args(&["larp", "run", "--stream-budget=4000"]), "--stream-budget").as_deref(),
+            Some("4000")
+        );
+        assert_eq!(
+            cli_arg_value(args(&["larp", "run", "--card-budget", "8192"]), "--card-budget").as_deref(),
+            Some("8192")
+        );
+    }
+
+    #[test]
+    fn current_shows_env_override_when_fixed_by_environment() {
+        let fg_idx = start("fg_backend").expect("fg_backend");
+        let dir = std::env::temp_dir().join(format!("larp-extra-env-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a scratch folder");
+        let s = State {
+            path: dir.join("settings.ini"),
+            file: super::super::file::File::parse(""),
+            opts: Vec::new(),
+            menu: super::super::menu::Menu::default(),
+            manager: None,
+            live: false,
+            applied: false,
+        };
+
+        let prev = std::env::var_os("LARP_FG_BACKEND");
+        // SAFETY: isolated single-var test, restored before returning.
+        unsafe { std::env::set_var("LARP_FG_BACKEND", "streamline") };
+        let shown = STARTS[fg_idx].values[current(&s, fg_idx)].0;
+        let is_fixed = fixed(fg_idx);
+        match prev {
+            Some(v) => unsafe { std::env::set_var("LARP_FG_BACKEND", v) },
+            None => unsafe { std::env::remove_var("LARP_FG_BACKEND") },
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(is_fixed);
+        assert_eq!(shown, "streamline");
     }
 }
