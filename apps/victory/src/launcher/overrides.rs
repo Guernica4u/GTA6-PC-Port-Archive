@@ -294,6 +294,13 @@ pub(super) const CATALOG: &[OverrideSpec] = &[
         desc: "Texture pool allocation block granularity in MiB.",
         hints: &["16", "32", "64"],
     },
+    OverrideSpec {
+        key: "VICTORY_RENDER_POOL_MB",
+        default: "auto",
+        category: "Memory & Streaming",
+        desc: "Render-target pool in MiB (stock 2199 on Series X, at most 4095). Sized automatically for scenes above the console's: 4095 for native AA at 4K.",
+        hints: &["3072", "4095"],
+    },
     // --- Gameplay & UI ---
     OverrideSpec {
         key: "VICTORY_SKIP_BINK",

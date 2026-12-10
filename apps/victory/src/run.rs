@@ -111,6 +111,15 @@ fn use_fsr(
         output = ?[output.0, output.1],
         "PC upscaler: the sizes this profile gives (VICTORY_OUTPUT if set; else the stock 4K frontend on Series X and 1920x1080, written, on Series S)"
     );
+    // A scene larger than the console's own (native at 4K, wide outputs)
+    // needs larger render-target pools, for DLSS and FSR alike.
+    let scene = preset.render_size_for([output.0, output.1]);
+    if let Some(mb) = fsr_4k::render_pool_for(console, scene) {
+        fsr_4k::grow_render_pool(prepared, console, mb)?;
+    }
+    if let Some(pages) = fsr_4k::alias_pages(console, scene) {
+        fsr_4k::grow_alias_pool(prepared, console, pages)?;
+    }
     if victory_hle::modules::fidelityfx::dlss_requested() {
         match victory_hle::modules::fidelityfx::use_dlss(cfg.streamline_dir.as_deref(), preset.mode()) {
             Ok(()) => {
