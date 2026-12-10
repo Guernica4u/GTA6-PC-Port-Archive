@@ -8046,23 +8046,34 @@ impl Host {
         // boundary, today's ordering, instead of a wait at whatever moment
         // mid-frame the flights reach the list cap.
         let mut pipe_frame = 0u64;
-        if pipe_on && late && !OWN_LIST.get() {
+        if pipe_on && late {
             let frame = crate::frame::current();
-            let completed = self.completed_values();
-            if let pipelining::Begin::Backpressure(why) = pipelining::begin(frame, completed) {
-                let wait = std::time::Instant::now();
-                self.settle(&mut submitted, WHY_PIPELINE);
-                pipelining::note_pipeline_wait(wait.elapsed());
-                tracing::debug!(
-                    target: "victory_gpu::frame",
-                    frame,
-                    why,
-                    "frame pipeline: the card is waited for at the frame boundary"
-                );
+            if OWN_LIST.get() {
+                // A list of ours (the present's copy, an upscaler's or frame
+                // generation's): GPU work of the frame it is for, sent after
+                // that frame's own submissions. Its fence is noted on the
+                // frame's slot like a submission's, so "the card has run the
+                // frame" covers the present's copy too; no slot is opened and
+                // no frame boundary is decided here (the frame's first
+                // submission did that).
+                pipe_frame = frame;
+            } else {
                 let completed = self.completed_values();
-                let _ = pipelining::begin_after_settle(frame, completed);
+                if let pipelining::Begin::Backpressure(why) = pipelining::begin(frame, completed) {
+                    let wait = std::time::Instant::now();
+                    self.settle(&mut submitted, WHY_PIPELINE);
+                    pipelining::note_pipeline_wait(wait.elapsed());
+                    tracing::debug!(
+                        target: "victory_gpu::frame",
+                        frame,
+                        why,
+                        "frame pipeline: the card is waited for at the frame boundary"
+                    );
+                    let completed = self.completed_values();
+                    let _ = pipelining::begin_after_settle(frame, completed);
+                }
+                pipe_frame = frame;
             }
-            pipe_frame = frame;
         }
         // Reuse any `ListFront`s already folded at submission+translated time
         // (R2) of steps that are still the list's: not of one that was given

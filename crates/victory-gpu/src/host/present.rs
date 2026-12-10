@@ -1384,8 +1384,11 @@ impl Host {
             if async_present {
                 // The present, its copy and the fence behind them are in the
                 // send stage's order: the frame is committed to be shown.
+                // The pipelining machine records the issuance here and only
+                // retires against the real host fences observed after the
+                // copy was queued (a queued copy is not a finished one).
                 pipelining::note_present();
-                pipelining::presented(frame);
+                pipelining::presented(frame, self.completed_values());
                 return Some(false);
             }
             // AMD Anti-Lag 2 with FSR frame generation: the frame's rendering
@@ -1406,8 +1409,11 @@ impl Host {
             let presented = finish_present(p, status, finished_at, generated, dlss_generated);
             showing.end();
             if !presented { return None; }
+            // The present was issued and the `Present` call returned: the
+            // pipelining machine records the issuance and retires only what
+            // the real host fences say has run.
             pipelining::note_present();
-            pipelining::presented(frame);
+            pipelining::presented(frame, self.completed_values());
             #[cfg(feature = "diagnostics")]
             return Some(probe.is_some_and(|b| crate::capture::black(&b)));
             #[cfg(not(feature = "diagnostics"))]

@@ -1,4 +1,5 @@
-//! Bounded multi-frame pipelining (`VICTORY_FRAME_PIPELINE=1`; off by default).
+//! Bounded multi-frame pipelining (`VICTORY_FRAME_PIPELINE`; on by default at
+//! depth [`DEFAULT_DEPTH`], `=0` opts out).
 //!
 //! # What is left to pipeline
 //!
@@ -53,6 +54,21 @@
 //! * A title that presents a frame number that does not move forward, or a
 //!   swap chain resize, or a removed device, disarms the machine: all
 //!   decisions then fall back to the ordering before this switch.
+//!
+//! # A present issued is not the card done
+//!
+//! A frame whose present is sent ahead ([`super::late_free_present`]) has its
+//! copy queued, not finished: the copy runs on the card later, behind the
+//! frame's submissions. The machine keeps the two facts apart: that the
+//! present was issued ([`Slot::presented`]) and that the host queues' fences
+//! behind the frame's work — including the present's own copy, whose fence is
+//! noted like a submission's — have really completed ([`Slot::done`]). Only
+//! the second one retires a slot, and it is only ever learned from
+//! [`super::Host::completed_values`]: no hook passes a made-up completion, and
+//! `u64::MAX` (which would make every fence look done) is refused outright.
+//! A frame whose present is issued but whose GPU work is still on the card
+//! therefore stays in flight and counts against the depth, so the bound the
+//! switch exists for is actually enforced.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -61,9 +77,9 @@ use std::time::Duration;
 
 use super::FlightTouch;
 
-/// Frames in flight a switch value of `1` asks for (2 is what the runs this
-/// slice was written for call for: frame N+1 submitted while N presents, no
-/// further).
+/// Frames in flight when the switch is on at its default: unset, `1`, `on`,
+/// `true` or a blank value (2 is what the runs this slice was written for call
+/// for: frame N+1 submitted while N presents, no further).
 const DEFAULT_DEPTH: usize = 2;
 
 /// Most frames in flight any switch value may ask for. More than this is
@@ -75,6 +91,15 @@ const MOST_DEPTH: usize = 4;
 /// submits) is not in flight any more, and does not hold up the next frame,
 /// but its slot is kept until its present comes or it is reaped.
 const SPARE_SLOTS: usize = 2;
+
+/// A fence value that is never a real completion: `u64::MAX` would make every
+/// slot look done, exactly the false retirement this machine must not do. The
+/// host's fences count submissions from 1, so this value is unreachable.
+const NEVER_COMPLETED: u64 = u64::MAX;
+
+/// The fences as they start: the completion observation used when a caller
+/// supplies none (a made-up `[u64::MAX; 2]`), so nothing looks done.
+const EMPTY_COMPLETED: [u64; 2] = [0, 0];
 
 /// What the pipeline knows about a frame's GPU work, for one host queue:
 /// the fence value signalled behind the frame's last submission on it.
@@ -191,16 +216,21 @@ pub(super) fn classify(prior: &FlightTouch, next: &FlightTouch) -> Hazard {
 }
 
 /// One frame slot: the frame it is, the last fence value signalled behind
-/// its submissions on each host queue, what its work touches (when the dual
-/// queue keeps summaries at all), whether the card has run it and whether
-/// its present was issued.
+/// its GPU work on each host queue (its own submissions and the list of ours
+/// that copies it to the back buffer), what its work touches (when the dual
+/// queue keeps summaries at all), whether the card has run it, and whether
+/// its present was issued. The last two are separate facts: a present issued
+/// ahead is a queued copy, not finished GPU work.
 struct Slot {
     frame: u64,
+    /// The last fence signalled behind the frame's work on each host queue.
+    /// Never `u64::MAX`: only real signalled values are noted.
     fences: [u64; 2],
     /// A settle waited for everything in the air since this slot's last
     /// send: its work is done on the card whatever the fence values say.
     settled: bool,
-    /// The present of the frame was issued (its copy is on the queue).
+    /// The present of the frame was issued (its copy is on the queue). It
+    /// says nothing about whether that copy has run.
     presented: bool,
     /// The frame's aggregate touch summary, when the dual queue keeps one.
     touch: Option<FlightTouch>,
@@ -269,7 +299,13 @@ pub(super) struct Pipeline {
     older: u64,
     skipped: u64,
     reaped: u64,
-    /// The most slots in flight seen since the last snapshot.
+    /// Completions refused because they were not a real host fence
+    /// observation (`u64::MAX` and the like): always 0 in a correct run, and
+    /// the counter the regression test reads.
+    refused: u64,
+    /// The most frames the fence-based depth counted at a frame boundary (or
+    /// a present) since the last snapshot: the high water a gate can check
+    /// against the depth to prove the queue really reached it.
     high: usize,
     /// Whether the environment was looked at once (the machine starts off).
     resolved: bool,
@@ -290,6 +326,7 @@ impl Pipeline {
             older: 0,
             skipped: 0,
             reaped: 0,
+            refused: 0,
             high: 0,
             resolved: true,
         }
@@ -320,6 +357,7 @@ impl Pipeline {
             older: 0,
             skipped: 0,
             reaped: 0,
+            refused: 0,
             high: 0,
             resolved: false,
         }
@@ -359,7 +397,9 @@ impl Pipeline {
         if !self.on() {
             return Begin::Pass;
         }
+        let completed = self.observed(completed);
         self.retire(completed);
+        self.note_depth(completed);
         match self.slots.back().map(|b| b.frame) {
             // A later submission of the frame the machine is on, or a
             // submission from another thread still on an older frame (the
@@ -390,7 +430,9 @@ impl Pipeline {
             return Begin::Pass;
         }
         self.settle_all();
+        let completed = self.observed(completed);
         self.retire(completed);
+        self.note_depth(completed);
         match self.slots.back().map(|b| b.frame) {
             Some(last) if frame <= last => Begin::Open,
             _ => {
@@ -435,8 +477,12 @@ impl Pipeline {
         }
     }
 
-    /// The present of `frame` was issued.
-    pub(super) fn presented(&mut self, frame: u64) -> Present {
+    /// The present of `frame` was issued (its copy is queued); `completed` are
+    /// the host queues' fence values observed after queueing it. Issuing the
+    /// present is recorded by itself: the slot is retired only if those real
+    /// fence values say the card has run the frame's work, never because a
+    /// present came (a present sent ahead runs on the card later).
+    pub(super) fn presented(&mut self, frame: u64, completed: [u64; 2]) -> Present {
         if !self.on() {
             return Present::Pass;
         }
@@ -457,7 +503,12 @@ impl Pipeline {
         {
             self.skipped += frame - last - 1;
         }
-        self.retire([u64::MAX; 2]);
+        // The retirement attempt uses the completion observed after the
+        // present was queued: real values only, and a frame still on the card
+        // stays in flight for the depth limit to count.
+        let completed = self.observed(completed);
+        self.retire(completed);
+        self.note_depth(completed);
         Present::Shown
     }
 
@@ -508,9 +559,49 @@ impl Pipeline {
         None
     }
 
+    /// The frames whose GPU work the card has not run yet, from the real
+    /// completion values: what the depth limit counts and what the stats
+    /// line reports as `in_flight_real`.
+    fn frames_in_flight(&self, completed: [u64; 2]) -> usize {
+        self.slots.iter().filter(|s| !s.done(completed)).count()
+    }
+
+    /// `completed` when it is a real host fence observation, else the empty
+    /// one (the fences as they start, `[0, 0]`: nothing observed is done).
+    /// A made-up completion is counted in `refused` and never used: it must
+    /// not make a frame look done, and it must not open the depth limit.
+    fn observed(&mut self, completed: [u64; 2]) -> [u64; 2] {
+        if is_real_completed(completed) {
+            completed
+        } else {
+            self.refused += 1;
+            EMPTY_COMPLETED
+        }
+    }
+
+    /// The slots whose present has not been issued yet: bookkeeping, not
+    /// depth (a present issued ahead is queued GPU work and still counts).
+    fn slots_awaiting_present(&self) -> usize {
+        self.slots.iter().filter(|s| !s.presented).count()
+    }
+
+    /// Records the fence-based depth seen now, so the stats line's `high`
+    /// proves the queue really reached the depth the switch asks for (the
+    /// one-second sample alone could come between two frames).
+    fn note_depth(&mut self, completed: [u64; 2]) {
+        self.high = self.high.max(self.frames_in_flight(completed));
+    }
+
     /// Retires the front frames whose card work is done and present issued,
     /// in the order they were opened (a later frame never retires first).
+    ///
+    /// `completed` must be the host queues' real fence values, as
+    /// [`Pipeline::observed`] delivers them; a direct caller's made-up
+    /// completion retires nothing.
     fn retire(&mut self, completed: [u64; 2]) {
+        if !is_real_completed(completed) {
+            return;
+        }
         while let Some(front) = self.slots.front() {
             if !(front.done(completed) && front.presented) {
                 break;
@@ -536,16 +627,20 @@ impl Pipeline {
             self.slots.pop_front();
             self.reaped += 1;
         }
-        let in_flight = self.slots.iter().filter(|s| !s.presented).count();
-        self.high = self.high.max(in_flight);
     }
 
     /// The machine's counters, for the stats line; resets the since-last-line
-    /// ones.
-    pub(super) fn line_snapshot(&mut self, frames: f64) -> LineSnapshot {
+    /// ones. Retires first against the real completion values passed in: a
+    /// presented frame whose fence has been reached since the present path
+    /// observed it should not stay in the line's count for a second.
+    pub(super) fn line_snapshot(&mut self, frames: f64, completed: [u64; 2]) -> LineSnapshot {
+        let completed = self.observed(completed);
+        self.retire(completed);
+        self.note_depth(completed);
         LineSnapshot {
             depth: self.depth,
-            in_flight: self.slots.iter().filter(|s| !s.presented).count(),
+            in_flight_real: self.frames_in_flight(completed),
+            in_flight: self.slots_awaiting_present(),
             slots: self.slots.len(),
             high: std::mem::take(&mut self.high),
             opened: std::mem::take(&mut self.opened),
@@ -554,9 +649,16 @@ impl Pipeline {
             older: std::mem::take(&mut self.older),
             skipped: std::mem::take(&mut self.skipped),
             reaped: std::mem::take(&mut self.reaped),
+            refused: std::mem::take(&mut self.refused),
             frames,
         }
     }
+}
+
+/// Whether `completed` are a real observation of the host queues' fences: not
+/// the sentinel fence value that no completion can reach.
+const fn is_real_completed(completed: [u64; 2]) -> bool {
+    completed[0] != NEVER_COMPLETED && completed[1] != NEVER_COMPLETED
 }
 
 /// The rank of a hazard, so [`Pipeline::hazard`] names the strongest one.
@@ -592,8 +694,13 @@ fn unknown_frame_hazard(touch: &FlightTouch) -> Option<Hazard> {
 /// The per-line numbers of the pipeline, taken and reset by [`line`].
 pub(super) struct LineSnapshot {
     pub(super) depth: usize,
+    /// The frames whose GPU fences were not reached yet: the fence-based
+    /// depth the limiter enforces.
+    pub(super) in_flight_real: usize,
+    /// The slots whose present was not issued yet: bookkeeping only.
     pub(super) in_flight: usize,
     pub(super) slots: usize,
+    /// The most `in_flight_real` seen since the last line.
     pub(super) high: usize,
     pub(super) opened: u64,
     pub(super) retired: u64,
@@ -601,6 +708,8 @@ pub(super) struct LineSnapshot {
     pub(super) older: u64,
     pub(super) skipped: u64,
     pub(super) reaped: u64,
+    /// Made-up completions refused (`u64::MAX`): always 0 in a correct run.
+    pub(super) refused: u64,
     pub(super) frames: f64,
 }
 
@@ -620,42 +729,52 @@ fn configured() -> Option<usize> {
     *DEPTH.get_or_init(|| {
         let depth = depth_from(std::env::var("VICTORY_FRAME_PIPELINE").ok().as_deref())?;
         if std::env::var_os("VICTORY_GPU_TIMING").is_some() {
-            tracing::warn!("VICTORY_FRAME_PIPELINE=1 does nothing in the GPU timing run (it waits for every submission)");
+            tracing::warn!(
+                "frame pipelining (VICTORY_FRAME_PIPELINE) does nothing in the GPU timing run (it waits for every \
+                 submission); VICTORY_FRAME_PIPELINE=0 makes this explicit"
+            );
             return None;
         }
         if !super::late() {
             tracing::warn!(
-                "VICTORY_FRAME_PIPELINE={depth} does nothing without submissions sent ahead: it needs \
+                "frame pipelining (VICTORY_FRAME_PIPELINE={depth}) does nothing without submissions sent ahead: it needs \
                  VICTORY_LATE_WAIT (the relay turns submissions sent ahead on), and leaves today's ordering"
             );
             return None;
         }
         if !super::late_free_present() {
             tracing::warn!(
-                "VICTORY_FRAME_PIPELINE={depth} does nothing unless presents are sent ahead too \
+                "frame pipelining (VICTORY_FRAME_PIPELINE={depth}) does nothing unless presents are sent ahead too \
                  (VICTORY_LATE_WAIT=3): the title still waits for the card at each present, and leaves today's ordering"
             );
             return None;
         }
         tracing::info!(
             depth,
-            "bounded frame pipelining (VICTORY_FRAME_PIPELINE={depth}): a frame's submissions start while the \
-             frames in flight are still on the card, up to {depth}, and the title thread waits at the frame boundary \
-             when the card falls behind; VICTORY_FRAME_PIPELINE=0 or unset keeps today's ordering"
+            "bounded frame pipelining (VICTORY_FRAME_PIPELINE, on by default at depth {depth}): a frame's submissions \
+             start while the frames in flight are still on the card, up to {depth}, and the title thread waits at the \
+             frame boundary when the card falls behind; VICTORY_FRAME_PIPELINE=0 (or off/false) keeps today's ordering"
         );
         Some(depth)
     })
 }
 
-/// The switch's value: `None` for off/unset/`0`/`off`, the frames in flight
-/// depth for `1`/`on`/`true` (the default depth) and for `1..=4`, and off
-/// with a warning for anything else. Pure, for the tests.
+/// The switch's value: frames in flight, or `None` for "leave today's
+/// ordering". The switch is **on by default** (the repo's default-on rule):
+/// unset, blank, `1`, `on` and `true` all mean on at [`DEFAULT_DEPTH`], and
+/// `2`–`4` ask for that many frames in flight. `0`, `off` and `false` opt
+/// out. An unrecognised value also leaves today's ordering, with a warning
+/// (rather than guessing a depth). Pure, for the tests.
 fn depth_from(spec: Option<&str>) -> Option<usize> {
-    let spec = spec?.trim();
-    if spec.is_empty() || spec.eq_ignore_ascii_case("off") || spec.eq_ignore_ascii_case("false") {
-        return None;
+    let Some(spec) = spec.map(str::trim) else {
+        // Unset: on (the default-on rule), at the default depth.
+        return Some(DEFAULT_DEPTH);
+    };
+    if spec.is_empty() {
+        // A blank value is an unset one in a launcher's environment.
+        return Some(DEFAULT_DEPTH);
     }
-    if spec == "0" {
+    if spec == "0" || spec.eq_ignore_ascii_case("off") || spec.eq_ignore_ascii_case("false") {
         return None;
     }
     if spec.eq_ignore_ascii_case("on") || spec.eq_ignore_ascii_case("true") {
@@ -664,14 +783,15 @@ fn depth_from(spec: Option<&str>) -> Option<usize> {
     match spec.parse::<usize>() {
         // `1` is the switch on at the default depth: depth 1 would be today
         // (no frame may start while another is on the card), and that is what
-        // leaving the switch unset already gives.
+        // `=0` already gives.
+        Ok(0) => None,
         Ok(1) => Some(DEFAULT_DEPTH),
         Ok(d) if d <= MOST_DEPTH => Some(d),
         _ => {
             tracing::warn!(
                 spec = %spec,
-                "VICTORY_FRAME_PIPELINE: expected `1` (on, {DEFAULT_DEPTH} frames in flight) or `2`-`{MOST_DEPTH}` \
-                 (that many); leaving today's ordering"
+                "VICTORY_FRAME_PIPELINE: expected unset, `1` or `on` (on, {DEFAULT_DEPTH} frames in flight), \
+                 `2`-`{MOST_DEPTH}` (that many), or `0`/`off`/`false` (today's ordering); leaving today's ordering"
             );
             None
         }
@@ -754,12 +874,14 @@ pub(super) fn settled() {
     global().settle_all();
 }
 
-/// The present of `frame` was issued.
-pub(super) fn presented(frame: u64) -> Present {
+/// The present of `frame` was issued; `completed` are the host queues' fence
+/// values observed after its copy was queued (the present path's own
+/// observation, before anything waits: this must never block).
+pub(super) fn presented(frame: u64, completed: [u64; 2]) -> Present {
     if !on() {
         return Present::Pass;
     }
-    let done = global().presented(frame);
+    let done = global().presented(frame, completed);
     if done == Present::Stale {
         // The title's presents are the one order the machine relies on: a
         // frame not newer than one shown means the host is looking at a
@@ -831,23 +953,32 @@ pub(super) fn note_present() {
 }
 
 /// The pipeline's periodic stats line (`VICTORY_FRAME_PIPELINE`): the frames
-/// in flight, the waits the title thread made at submit and at present, and
-/// what the machine decided since the last line. Silent when off.
+/// really in flight (fence-based, what the depth limit counts) and their high
+/// water, the bookkeeping slots beside them, the waits the title thread made
+/// at submit and at present, and what the machine decided since the last
+/// line. Silent when off.
 pub(super) fn line(frames: f64) {
     if !on() {
         return;
     }
-    let s = global().line_snapshot(frames);
+    // The real host fence values observed now (no wait: the stats thread must
+    // not block the card): they retire what finished since the present path's
+    // own observation and give the line its fence-based depth.
+    let completed = super::host().map_or([0; 2], |host| host.completed_values());
+    let s = global().line_snapshot(frames, completed);
     let [lock_us, pipeline_us, present_us, presents] =
         WAITS.each_ref().map(|n| n.swap(0, Ordering::Relaxed));
     tracing::info!(
         target: victory_core::logging::STATS_TARGET,
-        "frame pipeline (VICTORY_FRAME_PIPELINE, depth {}): in_flight={} (slots {}), submit_wait_us={:.0} (lock {:.0}, \
-         backpressure {:.0}) in {:.1} waits, present_wait_us={:.0} in {presents} presents, \
-         frames opened per frame {:.1} and retired {:.1}, skipped frames {}, slots reaped {}",
+        "frame pipeline (VICTORY_FRAME_PIPELINE, depth {}): in_flight_real={} (high {}), slots={} ({} present not \
+         issued), submit_wait_us={:.0} (lock {:.0}, backpressure {:.0}) in {:.1} waits, present_wait_us={:.0} in \
+         {presents} presents, frames opened per frame {:.1} and retired {:.1}, skipped frames {}, slots reaped {}, \
+         fake completions refused {}",
         s.depth,
-        s.in_flight,
+        s.in_flight_real,
+        s.high,
         s.slots,
+        s.in_flight,
         (lock_us + pipeline_us) as f64 / s.frames,
         lock_us as f64 / s.frames,
         pipeline_us as f64 / s.frames,
@@ -857,10 +988,12 @@ pub(super) fn line(frames: f64) {
         s.retired as f64 / s.frames,
         s.skipped,
         s.reaped,
+        s.refused,
     );
     tracing::debug!(
         target: "victory_gpu::frame",
         depth = s.depth,
+        in_flight_real = s.in_flight_real,
         in_flight = s.in_flight,
         high = s.high,
         opened = s.opened,
@@ -869,6 +1002,7 @@ pub(super) fn line(frames: f64) {
         older = s.older,
         skipped = s.skipped,
         reaped = s.reaped,
+        refused = s.refused,
         "frame pipeline per line"
     );
 }
@@ -900,7 +1034,7 @@ mod tests {
         let mut p = Pipeline::off();
         assert_eq!(p.begin(1, NONE), Begin::Pass);
         p.sent(1, GRAPHICS, 4, None);
-        assert_eq!(p.presented(1), Present::Pass);
+        assert_eq!(p.presented(1, NONE), Present::Pass);
         assert!(!p.on());
         assert!(!p.disarm("test"));
         assert_eq!(p.begin(2, [u64::MAX; 2]), Begin::Pass);
@@ -944,7 +1078,7 @@ mod tests {
         assert_eq!(p.begin(3, [10, 11]), Begin::Opened);
         assert_eq!(p.slots.front().unwrap().frame, 1);
         // Its present then retires it, and frame 2 stays.
-        assert_eq!(p.presented(1), Present::Shown);
+        assert_eq!(p.presented(1, [10, 11]), Present::Shown);
         assert_eq!(p.slots.front().unwrap().frame, 2);
     }
 
@@ -961,12 +1095,15 @@ mod tests {
         assert_eq!(p.begin(3, [20, 0]), Begin::Opened);
         assert_eq!(p.slots.front().unwrap().frame, 1);
         assert_eq!(p.retired, 0);
-        // A present of frame 1 (the card orders the copy after its work) is
-        // what lets it go; frame 2 then follows it, never before.
-        assert_eq!(p.presented(1), Present::Shown);
-        assert_eq!(p.retired, 1);
-        assert_eq!(p.slots.front().unwrap().frame, 2);
-        assert_eq!(p.presented(2), Present::Shown);
+        // The presents alone do not retire anything: their frames' work is
+        // still on the card (frame 1's fence 30 is behind the observed 20).
+        assert_eq!(p.presented(1, [20, 0]), Present::Shown);
+        assert_eq!(p.presented(2, [20, 0]), Present::Shown);
+        assert_eq!(p.retired, 0);
+        assert_eq!(p.slots.front().unwrap().frame, 1);
+        // A real completion (frame 1's fence 30) lets frame 1 go, and frame 2
+        // (fence 20, already reached) follows it, never before.
+        assert_eq!(p.begin(4, [30, 0]), Begin::Opened);
         assert_eq!(p.retired, 2);
         assert_eq!(p.slots.front().unwrap().frame, 3);
     }
@@ -988,14 +1125,14 @@ mod tests {
     fn a_present_that_does_not_move_forward_disarms() {
         let mut p = Pipeline::armed(2);
         p.begin(1, NONE);
-        assert_eq!(p.presented(1), Present::Shown);
+        assert_eq!(p.presented(1, NONE), Present::Shown);
         p.begin(2, NONE);
-        assert_eq!(p.presented(2), Present::Shown);
+        assert_eq!(p.presented(2, NONE), Present::Shown);
         // The same frame again, or an older one: the machine stops deciding.
-        assert_eq!(p.presented(2), Present::Stale);
+        assert_eq!(p.presented(2, NONE), Present::Stale);
         assert!(!p.on());
         assert_eq!(p.begin(3, NONE), Begin::Pass);
-        assert_eq!(p.presented(3), Present::Pass);
+        assert_eq!(p.presented(3, NONE), Present::Pass);
     }
 
     #[test]
@@ -1192,15 +1329,13 @@ mod tests {
 
     #[test]
     fn the_switch_value_is_read_as_off_on_and_a_depth() {
-        // Unset and every way of turning it off.
-        for off in [
-            None,
-            Some(""),
-            Some("0"),
-            Some("off"),
-            Some("false"),
-            Some(" OFF "),
-        ] {
+        // Unset and blank: on by default, at the default depth (the repo's
+        // default-on rule, with an opt-out switch).
+        for on in [None, Some(""), Some("  ")] {
+            assert_eq!(depth_from(on), Some(DEFAULT_DEPTH), "{on:?}");
+        }
+        // Every way of opting out.
+        for off in [Some("0"), Some("off"), Some("false"), Some(" OFF ")] {
             assert_eq!(depth_from(off), None, "{off:?}");
         }
         // On at the default depth.
@@ -1232,14 +1367,110 @@ mod tests {
     fn the_line_names_the_frames_in_flight_and_the_two_waits() {
         let mut p = Pipeline::armed(2);
         p.begin(1, NONE);
+        p.sent(1, GRAPHICS, 10, None);
         p.begin(2, NONE);
-        let s = p.line_snapshot(1.0);
+        p.sent(2, GRAPHICS, 20, None);
+        let s = p.line_snapshot(1.0, NONE);
         assert_eq!(s.depth, 2);
+        // Bookkeeping: neither present was issued yet.
         assert_eq!(s.in_flight, 2);
+        // Fence-based: both frames' real fences are behind the observed 0.
+        assert_eq!(s.in_flight_real, 2);
+        assert_eq!(s.high, 2);
+        assert_eq!(s.refused, 0);
         assert_eq!(s.opened, 2);
         // Counters are taken by the snapshot, not read twice.
-        let s = p.line_snapshot(1.0);
+        let s = p.line_snapshot(1.0, NONE);
         assert_eq!((s.opened, s.retired), (0, 0));
+    }
+
+    #[test]
+    fn a_present_issued_ahead_does_not_retire_a_frame_whose_fence_is_behind() {
+        // The reviewer's regression: a present that is queued (not finished)
+        // must not make the frame look done, must stay counted by the depth
+        // limit, and the third frame must get backpressure at depth two.
+        let mut p = Pipeline::armed(2);
+        p.begin(1, NONE);
+        p.sent(1, GRAPHICS, 10, None);
+        // The present of frame 1 is issued ahead while its fence is behind.
+        assert_eq!(p.presented(1, NONE), Present::Shown);
+        p.begin(2, NONE);
+        p.sent(2, GRAPHICS, 20, None);
+        assert_eq!(p.presented(2, NONE), Present::Shown);
+        // Both slots are still here and both frames are in flight by their
+        // fences, even though both presents were marked.
+        assert_eq!(p.slots.len(), 2);
+        assert_eq!(p.retired, 0);
+        assert_eq!(p.frames_in_flight(NONE), 2);
+        assert_eq!(p.slots_awaiting_present(), 0);
+        // Depth two is reached: the third frame is backpressured.
+        assert_eq!(
+            p.begin(3, NONE),
+            Begin::Backpressure("the frames in flight are at the depth")
+        );
+        assert_eq!(p.backpressure, 1);
+        // The real completion of frame 1's fence retires frame 1 only; frame
+        // 2's fence (20) is still behind, so it stays in flight.
+        assert_eq!(p.begin(3, [10, 0]), Begin::Opened);
+        assert_eq!(p.retired, 1);
+        assert_eq!(p.slots.front().unwrap().frame, 2);
+        assert_eq!(p.frames_in_flight([10, 0]), 1);
+        // The line's observation retires frame 2 when its graphics fence (20)
+        // is reached: completion is the host fences, `[GRAPHICS, COMPUTE]`.
+        // (The counter is cumulative since the last line: frame 1 from the
+        // boundary above, frame 2 here.)
+        let s = p.line_snapshot(1.0, [20, 20]);
+        assert_eq!(s.retired, 2);
+        assert_eq!(s.in_flight_real, 0);
+    }
+
+    #[test]
+    fn u64_max_is_never_accepted_as_a_completion() {
+        let mut p = Pipeline::armed(2);
+        p.begin(1, NONE);
+        p.sent(1, GRAPHICS, 10, None);
+        // A present that claims every fence is done is recorded as issued, but
+        // the made-up completion is refused: the frame stays in flight.
+        assert_eq!(p.presented(1, [u64::MAX; 2]), Present::Shown);
+        assert_eq!(p.retired, 0);
+        assert_eq!(p.refused, 1);
+        assert_eq!(p.slots.len(), 1);
+        assert_eq!(p.frames_in_flight(NONE), 1);
+        // A boundary that claims it too retires nothing and does not open the
+        // depth limit: with two frames' fences behind, the third waits.
+        p.begin(2, NONE);
+        p.sent(2, GRAPHICS, 20, None);
+        assert_eq!(p.presented(2, NONE), Present::Shown);
+        assert_eq!(
+            p.begin(3, [u64::MAX; 2]),
+            Begin::Backpressure("the frames in flight are at the depth")
+        );
+        assert_eq!(p.retired, 0);
+        assert_eq!(p.refused, 2);
+        assert_eq!(p.slots.len(), 2);
+        // The same for the stats line's observation.
+        let s = p.line_snapshot(1.0, [u64::MAX; 2]);
+        assert_eq!((s.retired, s.refused), (0, 3));
+        assert_eq!(s.in_flight_real, 2);
+        // Only the real host fences move anything: the graphics fence has
+        // reached 20, so frames 1 and 2 (both presented) retire in order.
+        assert_eq!(p.begin(4, [20, 0]), Begin::Opened);
+        assert_eq!(p.retired, 2);
+    }
+
+    #[test]
+    fn the_stats_high_water_reports_the_depth_the_queue_reached() {
+        let mut p = Pipeline::armed(2);
+        p.begin(1, NONE);
+        p.sent(1, GRAPHICS, 10, None);
+        assert_eq!(p.begin(2, NONE), Begin::Opened);
+        p.sent(2, GRAPHICS, 20, None);
+        // The frame boundary that backpressures is the one that proves the
+        // queue really reached depth two.
+        assert!(matches!(p.begin(3, NONE), Begin::Backpressure(_)));
+        let s = p.line_snapshot(1.0, NONE);
+        assert_eq!(s.in_flight_real, 2);
+        assert_eq!(s.high, 2);
     }
 
     impl Pipeline {
@@ -1257,26 +1488,27 @@ mod tests {
     /// path itself (the lists of the title, prepared and sent without a wait)
     /// is what the existing `card_steps` device tests drive; this test is
     /// about the pipeline's hooks around a real device. Kept out of the
-    /// default run: it needs a card and the switches (`VICTORY_FRAME_PIPELINE=1`
-    /// with `VICTORY_LATE_WAIT=3` or `VICTORY_RELAY=1`).
+    /// default run: it needs a card and the switches (`VICTORY_LATE_WAIT=3` or
+    /// `VICTORY_RELAY=1`; the frame pipeline itself is on by default at depth
+    /// 2, so `VICTORY_FRAME_PIPELINE` must not be `0`).
     #[test]
-    #[ignore = "wants VICTORY_FRAME_PIPELINE=1 VICTORY_LATE_WAIT=3 (or VICTORY_RELAY=1) and a process of its own"]
+    #[ignore = "wants VICTORY_LATE_WAIT=3 (or VICTORY_RELAY=1) and a card, and a process of its own"]
     fn a_real_card_submits_with_the_pipeline_armed() {
-        if std::env::var_os("VICTORY_FRAME_PIPELINE").is_none() {
-            // A test process without the switch: the run-through does not
-            // apply (the pure tests above cover the machine itself).
+        if std::env::var("VICTORY_FRAME_PIPELINE").is_ok_and(|v| v == "0") {
+            // The switch is opted out in this process: the run-through does
+            // not apply (the pure tests above cover the machine itself).
             return;
         }
         assert!(
             on(),
-            "VICTORY_FRAME_PIPELINE=1 with VICTORY_LATE_WAIT=3 (or VICTORY_RELAY=1) should arm the pipeline"
+            "the frame pipeline should be armed (on by default; VICTORY_LATE_WAIT=3 or VICTORY_RELAY=1 needed)"
         );
         let Some(host) = super::super::host() else {
             return;
         };
         assert!(
             super::super::late_free_present(),
-            "set VICTORY_LATE_WAIT=3 (or VICTORY_RELAY=1) with VICTORY_FRAME_PIPELINE=1"
+            "set VICTORY_LATE_WAIT=3 (or VICTORY_RELAY=1) for the frame pipeline's present path"
         );
         let (source, data) = host.upload_buffer(1 << 16).expect("an upload buffer");
         let dest = host.uav_buffer(1 << 16).expect("a default-heap buffer");
@@ -1299,14 +1531,14 @@ mod tests {
         assert_eq!(begin(1, completed), Begin::Opened);
         run();
         settled();
-        assert_eq!(presented(1), Present::Shown);
+        assert_eq!(presented(1, host.completed_values()), Present::Shown);
         // Frame 2 opens at the frame boundary: frame 1's fence was reached
         // and its present noted, so its slot retired in order.
         let completed = host.completed_values();
         assert_eq!(begin(2, completed), Begin::Opened);
         run();
         settled();
-        assert_eq!(presented(2), Present::Shown);
+        assert_eq!(presented(2, host.completed_values()), Present::Shown);
         line(1.0);
         // A resize forgets the slots but the machine stays armed.
         resize();
@@ -1318,6 +1550,6 @@ mod tests {
         teardown("the test is over");
         assert!(!on(), "the teardown is for good");
         assert_eq!(begin(4, [u64::MAX; 2]), Begin::Pass);
-        assert_eq!(presented(4), Present::Pass);
+        assert_eq!(presented(4, NONE), Present::Pass);
     }
 }
