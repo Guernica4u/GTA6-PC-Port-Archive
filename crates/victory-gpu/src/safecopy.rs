@@ -848,6 +848,116 @@ mod tests {
         }
     }
 
+    /// A size as the throughput table prints it: `4 KiB`, `64 KiB`, `1 MiB`,
+    /// `16 MiB`.
+    fn size_label(len: usize) -> String {
+        if len >= 1 << 20 {
+            format!("{} MiB", len >> 20)
+        } else {
+            format!("{} KiB", len >> 10)
+        }
+    }
+
+    /// Throughput of the large-copy arm's two instruction paths on ordinary
+    /// (write-back) memory, by size and alignment.
+    ///
+    /// Userland cannot allocate write-combined memory: that takes a WDDM
+    /// driver mapping physical pages for the process (`MmMapIoSpace`,
+    /// `MmAllocateContiguousMemorySpecifyCache`), which `VirtualAlloc` does
+    /// not do, so every allocation here is write-back. The arm exists for
+    /// write-combined memory, where larp #3568 measured `rep movsb` at ~5 GB/s
+    /// against 35-55 GB/s for these 128-byte moves (Zen 4/5); write-combined
+    /// memory cannot be checked from a test, so **the write-combined-vs-write-back
+    /// comparison still needs a title run** (the `VICTORY_COPY_AVX2=0` and on
+    /// arms, and the frame log's `safe copies by the AVX2 arm` line, as #464's
+    /// walk gate did). This measures the two instruction paths on the memory a
+    /// test can have: ordinary write-back memory.
+    ///
+    /// Both arms copy the same bytes at every size and alignment (asserted).
+    /// The rates are printed, never asserted, so the default suite stays
+    /// deterministic and this is `#[ignore]`d; the numbers are the running
+    /// profile's, so compare the two columns rather than the absolute values.
+    /// The rows up to 1 MiB stay in the caches on a desktop CPU and so show
+    /// the instruction paths; only the 16 MiB rows are memory-bound.
+    /// Run it with `cargo test -p victory-gpu --lib safecopy -- --ignored
+    /// --nocapture`.
+    #[test]
+    #[ignore = "throughput table, no timing assertions: run with --ignored --nocapture"]
+    fn large_copy_throughput_by_size_and_alignment() {
+        use std::time::Instant;
+        assert!(on());
+        // The arm's own block is 128 bytes, so 4 KiB is already well over it;
+        // 16 MiB stands for the multi-megabyte copies the title's uploads
+        // reach.
+        const SIZES: [usize; 4] = [4 << 10, 64 << 10, 1 << 20, 16 << 20];
+        // 0 and 64 put a 32-byte-aligned destination in front of the AVX2
+        // loop's aligned blocks, 1 its unaligned head; 4096 is page aligned.
+        const ALIGNMENTS: [usize; 4] = [0, 1, 64, 4096];
+        // About 256 MiB copied by each arm at each size and alignment: long
+        // enough for a stable rate at 4 KiB, short enough that the ignored run
+        // stays seconds.
+        const BYTES: usize = 256 << 20;
+        let biggest = SIZES[SIZES.len() - 1];
+        let (a, b) = (Pages::new(biggest + 4096), Pages::new(biggest + 4096));
+        a.fill();
+        println!(
+            "large copies, ordinary write-back memory only: userland cannot allocate write-combined \
+             memory, so the write-combined comparison still needs a title run (VICTORY_COPY_AVX2=0/1 \
+             and the `safe copies by the AVX2 arm` frame-log line)"
+        );
+        println!("rows up to 1 MiB stay in the caches; the 16 MiB rows are memory-bound");
+        println!(
+            "{:>6}  {:>5}  {:>11}  {:>9}  {:>8}",
+            "size", "align", "rep movsb", "AVX2", "AVX2/rep"
+        );
+        for &len in &SIZES {
+            for &align in &ALIGNMENTS {
+                let mut rate = [0.0f64; 2];
+                for (avx, slot) in [(false, 0usize), (true, 1)] {
+                    // Copy once before timing, so both arms start from the same
+                    // bytes and every destination page has been faulted in.
+                    // SAFETY: inside both allocations (`align + len` is).
+                    let done =
+                        unsafe { copy_with_limit_avx(b.0.add(align), a.0.add(align), len, 0, avx) };
+                    assert!(done, "len {len} align {align} avx {avx}");
+                    let iterations = (BYTES / len).max(8);
+                    let start = Instant::now();
+                    let mut all = true;
+                    for _ in 0..iterations {
+                        // SAFETY: as above; the large arm in either method.
+                        all &= unsafe {
+                            copy_with_limit_avx(b.0.add(align), a.0.add(align), len, 0, avx)
+                        };
+                    }
+                    let seconds = start.elapsed().as_secs_f64();
+                    rate[slot] = (len * iterations) as f64 / seconds / 1e6;
+                    assert!(all, "len {len} align {align} avx {avx}: a copy failed");
+                    // Correctness only: the bytes, never the time.
+                    // SAFETY: inside both allocations; this arm's copies are done.
+                    let (to, from) = unsafe {
+                        (
+                            std::slice::from_raw_parts(b.0, b.1),
+                            std::slice::from_raw_parts(a.0, a.1),
+                        )
+                    };
+                    assert_eq!(
+                        to[align..align + len],
+                        from[align..align + len],
+                        "len {len} align {align} avx {avx}: the bytes"
+                    );
+                }
+                println!(
+                    "{:>6}  {:>5}  {:>8.1} MB/s  {:>6.1} MB/s  {:>7.2}x",
+                    size_label(len),
+                    align,
+                    rate[0],
+                    rate[1],
+                    rate[1] / rate[0]
+                );
+            }
+        }
+    }
+
     /// A page that is not there fails the copy by either method, and the
     /// pages beside it still go through.
     #[test]
