@@ -15,6 +15,7 @@
 //!   single leaf function and adds a read-before-`LOCK OR` check so already-set
 //!   streaming residency bits cause zero cross-core atomic RFOs.
 
+use std::sync::OnceLock;
 use std::sync::atomic::{
     AtomicI64, AtomicU32, AtomicU64, AtomicUsize,
     Ordering::{AcqRel, Acquire, Relaxed, Release},
@@ -470,34 +471,159 @@ pub extern "win64" fn recomp_critical_section_unlock(lock: *mut u8) {
 // ---------------------------------------------------------------------------
 // 6. `SYNC_PushMpmcPriorityQueue` (`+0x4da41a0`).
 
-pub extern "win64" fn recomp_mpmc_priority_push(queue: *mut u8, item: *mut u8) {
-    // SAFETY: mirrors `+0x4da41a0` bit-for-bit with `spin_loop()` backoff.
+/// Queue-full spins before the bounded path yields the CPU, in `PAUSE`es
+/// (`core::hint::spin_loop`), so a few microseconds at console clock speeds:
+/// long enough to ride out a consumer that is running and about to free a slot,
+/// short enough that a consumer/producer the scheduler left off-CPU gets the
+/// CPU back. This is the starting point for the A/B in `proposal.md`, not a
+/// measured optimum.
+const MPMC_FULL_SPIN_BOUND: u32 = 256;
+
+/// The two reasons [`recomp_mpmc_priority_push`] retries a slot, counted
+/// separately so a sample can tell a full ring (consumer not running) apart
+/// from producer-on-producer tail CAS collisions (`proposal.md`, Xbox item 2:
+/// "sample queue-full retries separately from CAS collisions").
+///
+/// Each push keeps these counts in registers and adds them to `counters` once,
+/// when it publishes, so a waiting producer never turns its spin into a locked
+/// read-modify-write on a shared cache line. The counts therefore appear when
+/// the push returns, not while it is still spinning.
+#[derive(Default)]
+pub struct MpmcPushSpinCounters {
+    /// Retries that found the slot's generation not at `pos` yet (ring full:
+    /// the consumer has not recycled the slot).
+    pub queue_full: AtomicU64,
+    /// Tail CAS attempts lost to another producer that claimed `pos` first.
+    pub cas_lost: AtomicU64,
+}
+
+/// Process-lifetime [`MpmcPushSpinCounters`].
+pub static MPMC_PUSH_SPIN_COUNTERS: MpmcPushSpinCounters = MpmcPushSpinCounters {
+    queue_full: AtomicU64::new(0),
+    cas_lost: AtomicU64::new(0),
+};
+
+/// The MPMC push retry counters since process start: queue-full retries first,
+/// then tail CAS collisions.
+pub fn mpmc_push_spin_snapshot() -> (u64, u64) {
+    (
+        MPMC_PUSH_SPIN_COUNTERS.queue_full.load(Relaxed),
+        MPMC_PUSH_SPIN_COUNTERS.cas_lost.load(Relaxed),
+    )
+}
+
+/// The queue-full spin budget, or `None` for the old unbounded spin.
+///
+/// Only the value `0` turns the bound off, matching the `VICTORY_*` on/off
+/// switch convention the other crates use (`crate::switch::on`): unset keeps
+/// the bounded default on, and `0` restores the old unbounded spin unchanged.
+fn spin_bound_from_value(value: Option<&std::ffi::OsStr>) -> Option<u32> {
+    value
+        .is_none_or(|v| v != "0")
+        .then_some(MPMC_FULL_SPIN_BOUND)
+}
+
+/// [`spin_bound_from_value`] over `VICTORY_MPMC_SPIN_BOUND`, read once.
+fn mpmc_spin_bound() -> Option<u32> {
+    static BOUND: OnceLock<Option<u32>> = OnceLock::new();
+    *BOUND.get_or_init(|| {
+        spin_bound_from_value(std::env::var_os("VICTORY_MPMC_SPIN_BOUND").as_deref())
+    })
+}
+
+/// Core of `SYNC_PushMpmcPriorityQueue`: the title's bounded Vyukov MPMC
+/// priority enqueue.
+///
+/// `spin_bound` is `Some(n)` for the bounded queue-full path (up to `n`
+/// `PAUSE`es, then one `yield_now`) and `None` for the old unbounded spin.
+/// `yield_now` and `before_cas` are seams the unit tests use to drive the two
+/// retry paths; the live entry point passes no-ops that compile away.
+#[inline(always)]
+unsafe fn mpmc_priority_push_inner<Bound, YieldNow, BeforeCas>(
+    queue: *mut u8,
+    item: *mut u8,
+    counters: &MpmcPushSpinCounters,
+    spin_bound: Bound,
+    mut yield_now: YieldNow,
+    mut before_cas: BeforeCas,
+) where
+    Bound: Fn() -> Option<u32>,
+    YieldNow: FnMut(),
+    BeforeCas: FnMut(),
+{
+    // SAFETY: caller passes the title's queue and item; the slot layout, tail
+    // CAS and acquire/release publication mirror `+0x4da41a0`.
     unsafe {
         let prio = item.add(0x0c).read() as usize;
-        let ring = queue.add(prio * 0x6008);
+        let ring = queue.add(prio * MPMC_RING_STRIDE);
         let tail_atomic = &*(ring as *const AtomicU32);
         let mut pos = tail_atomic.load(Relaxed);
+        // Retry counts stay in registers until this push publishes.
+        let mut queue_full_retries = 0u64;
+        let mut cas_lost_retries = 0u64;
+        let mut full_spins = 0u32;
         loop {
-            let slot = (pos & 0x7ff) as usize;
+            let slot = (pos & MPMC_RING_MASK) as usize;
             let seq_slot = &*(ring.add(0x08 + slot * 4) as *const AtomicU32);
             if seq_slot.load(Acquire) != pos {
-                core::hint::spin_loop();
+                // Ring full: the consumer has not recycled this slot yet. The
+                // bounded path spins in short blocks, then yields so a
+                // descheduled consumer/producer can run.
+                queue_full_retries += 1;
+                match spin_bound() {
+                    Some(bound) => {
+                        full_spins += 1;
+                        if full_spins >= bound {
+                            full_spins = 0;
+                            yield_now();
+                        } else {
+                            core::hint::spin_loop();
+                        }
+                    }
+                    // `VICTORY_MPMC_SPIN_BOUND=0`: the old unbounded spin.
+                    None => core::hint::spin_loop(),
+                }
                 pos = tail_atomic.load(Relaxed);
                 continue;
             }
             let next = pos.wrapping_add(1);
+            before_cas();
             match tail_atomic.compare_exchange_weak(pos, next, Relaxed, Relaxed) {
                 Ok(_) => {
                     (ring.add(0x2008 + slot * 8) as *mut *mut u8).write(item);
                     seq_slot.store(next, Release);
+                    if queue_full_retries != 0 {
+                        counters.queue_full.fetch_add(queue_full_retries, Relaxed);
+                    }
+                    if cas_lost_retries != 0 {
+                        counters.cas_lost.fetch_add(cas_lost_retries, Relaxed);
+                    }
                     return;
                 }
                 Err(actual) => {
+                    // Another producer claimed `pos`: progress, so the
+                    // queue-full spin budget starts over.
+                    cas_lost_retries += 1;
+                    full_spins = 0;
                     pos = actual;
                     core::hint::spin_loop();
                 }
             }
         }
+    }
+}
+
+pub extern "win64" fn recomp_mpmc_priority_push(queue: *mut u8, item: *mut u8) {
+    // SAFETY: `queue` and `item` are valid RAGE structures passed by the title.
+    unsafe {
+        mpmc_priority_push_inner(
+            queue,
+            item,
+            &MPMC_PUSH_SPIN_COUNTERS,
+            mpmc_spin_bound,
+            std::thread::yield_now,
+            || {},
+        );
     }
 }
 
@@ -849,6 +975,18 @@ pub(crate) fn init_base(base: usize) {
 pub(crate) unsafe fn apply(base: usize, size: usize, pool: &mut super::DetourPool) -> usize {
     init_base(base);
 
+    // State the MPMC push spin arm in the log so an A/B can prove which arm
+    // ran (the queue retry counters are read through `mpmc_push_spin_snapshot`).
+    match mpmc_spin_bound() {
+        Some(bound) => tracing::info!(
+            spins_before_yield = bound,
+            "surgical recomp [sync]: MPMC push spin bound on (queue-full waits yield the CPU; VICTORY_MPMC_SPIN_BOUND=0 restores the old unbounded spin)"
+        ),
+        None => tracing::info!(
+            "surgical recomp [sync]: MPMC push spin bound off (VICTORY_MPMC_SPIN_BOUND=0): queue-full waits spin unbounded, as before"
+        ),
+    }
+
     let targets = [
         FunctionTarget {
             name: "vic_CriticalSectionLock",
@@ -1108,5 +1246,232 @@ mod tests {
             assert_eq!(seqs[1], 5);
             assert_eq!(DRAINED.load(Relaxed), 1);
         }
+    }
+
+    // -- `SYNC_PushMpmcPriorityQueue` bounded queue-full spin (proposal.md, Xbox item 2). --
+
+    /// The `VICTORY_MPMC_SPIN_BOUND` switch: the bounded default is on unless
+    /// the value is exactly `0`, which selects the old unbounded spin.
+    #[test]
+    fn mpmc_spin_bound_switch_defaults_on_and_only_zero_restores_the_old_spin() {
+        use std::ffi::OsStr;
+        assert_eq!(spin_bound_from_value(None), Some(MPMC_FULL_SPIN_BOUND));
+        assert_eq!(spin_bound_from_value(Some(OsStr::new("0"))), None);
+        for on in ["1", "true", "", "64", "0 "] {
+            assert_eq!(
+                spin_bound_from_value(Some(OsStr::new(on))),
+                Some(MPMC_FULL_SPIN_BOUND),
+                "{on:?}"
+            );
+        }
+    }
+
+    /// A one-priority ring with all 2048 slots published: producer head at
+    /// `MPMC_RING_CAP` and every slot's sequence at `slot + 1`. A consumer at
+    /// tail 0 can recycle slot 0; the next push has to wait for it.
+    fn full_ring() -> Vec<u64> {
+        let mut ring = vec![0u64; MPMC_RING_STRIDE / 8];
+        // SAFETY: `u64` backing keeps ring alignment; the offsets are the
+        // layout the push/pop functions expect.
+        unsafe {
+            let r = ring.as_mut_ptr() as *mut u8;
+            (r as *mut u32).write(MPMC_RING_CAP);
+            for slot in 0..MPMC_RING_CAP as usize {
+                (r.add(0x08 + slot * 4) as *mut u32).write(slot as u32 + 1);
+            }
+        }
+        ring
+    }
+
+    /// A one-priority empty ring: producer head at 0 and every slot's sequence
+    /// at its index, so slot 0 is immediately available.
+    fn empty_ring() -> Vec<u64> {
+        let mut ring = vec![0u64; MPMC_RING_STRIDE / 8];
+        // SAFETY: as in `full_ring`.
+        unsafe {
+            let r = ring.as_mut_ptr() as *mut u8;
+            for slot in 0..MPMC_RING_CAP as usize {
+                (r.add(0x08 + slot * 4) as *mut u32).write(slot as u32);
+            }
+        }
+        ring
+    }
+
+    /// Dequeue one item the way `recomp_mpmc_priority_pop` does, so a test can
+    /// stand in for the consumer that recycles a slot.
+    ///
+    /// # Safety
+    /// `ring` must be a ring whose slot `tail` holds a published item, and no
+    /// other thread may touch it while this runs.
+    unsafe fn test_ring_pop(ring: *mut u8) -> usize {
+        // SAFETY: the caller guarantees the layout and exclusive use.
+        unsafe {
+            let tail = &*(ring.add(0x04) as *const AtomicU32);
+            let t = tail.load(Relaxed);
+            let slot = (t & MPMC_RING_MASK) as usize;
+            let seq = &*(ring.add(0x08 + slot * 4) as *const AtomicU32);
+            assert_eq!(
+                seq.load(Acquire),
+                t.wrapping_add(1),
+                "slot was not published"
+            );
+            tail.store(t.wrapping_add(1), Relaxed);
+            let val = (ring.add(0x2008 + slot * 8) as *const usize).read();
+            seq.store(t.wrapping_add(MPMC_RING_CAP), Release);
+            val
+        }
+    }
+
+    /// Bounded arm: the full-ring wait yields exactly once after the spin
+    /// budget, then publishes the item exactly once.
+    #[test]
+    fn mpmc_push_bounded_arm_spins_then_yields_and_publishes_exactly_once() {
+        let mut ring = full_ring();
+        let ring_ptr = ring.as_mut_ptr() as *mut u8;
+        let counters = MpmcPushSpinCounters::default();
+        let mut item = [0u8; 0x10];
+        item[0x0c] = 0; // priority 0: the ring is the queue itself
+        let mut yields = 0u32;
+
+        // SAFETY: `ring` is a full one-priority ring and `item` a valid buffer.
+        unsafe {
+            mpmc_priority_push_inner(
+                ring_ptr,
+                item.as_mut_ptr(),
+                &counters,
+                || Some(4),
+                || {
+                    yields += 1;
+                    // One delayed consumer reclaims the single full slot.
+                    if yields == 1 {
+                        test_ring_pop(ring_ptr);
+                    }
+                },
+                || {},
+            );
+        }
+
+        // SAFETY: the push is done and `ring` is still alive.
+        unsafe {
+            assert_eq!(
+                (&*(ring_ptr as *const AtomicU32)).load(Relaxed),
+                MPMC_RING_CAP + 1
+            );
+            // Slot 0 was republished once: sequence at `pos + 1`, payload once.
+            assert_eq!((ring_ptr.add(0x08) as *const u32).read(), MPMC_RING_CAP + 1);
+            assert_eq!(
+                (ring_ptr.add(0x2008) as *const usize).read(),
+                item.as_mut_ptr() as usize
+            );
+            // Exactly one publication: no other slot changed.
+            assert_eq!((ring_ptr.add(0x08 + 4) as *const u32).read(), 2);
+            assert_eq!((ring_ptr.add(0x2008 + 8) as *const usize).read(), 0);
+        }
+        assert_eq!(counters.queue_full.load(Relaxed), 4, "the budget was spent");
+        assert_eq!(
+            counters.cas_lost.load(Relaxed),
+            0,
+            "no CAS collision on this path"
+        );
+        assert_eq!(yields, 1);
+    }
+
+    /// Off arm (`VICTORY_MPMC_SPIN_BOUND=0`): the old unbounded spin, no
+    /// yields, and still exactly one publication per push.
+    #[test]
+    fn mpmc_push_off_arm_keeps_the_old_unbounded_spin_and_publishes_once() {
+        let mut ring = full_ring();
+        let ring_ptr = ring.as_mut_ptr() as *mut u8;
+        let ring_addr = ring_ptr as usize;
+        let counters = MpmcPushSpinCounters::default();
+        let mut item = [0u8; 0x10];
+        item[0x0c] = 0;
+        let mut yields = 0u32;
+
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                // The push spins on the full ring for as long as it takes; a
+                // late consumer reclaims slot 0 exactly as the title's would.
+                std::thread::sleep(std::time::Duration::from_millis(2));
+                // SAFETY: single consumer, ring alive until the scope joins.
+                unsafe { test_ring_pop(ring_addr as *mut u8) };
+            });
+            // SAFETY: full one-priority ring and a valid item buffer.
+            unsafe {
+                mpmc_priority_push_inner(
+                    ring_ptr,
+                    item.as_mut_ptr(),
+                    &counters,
+                    || None,
+                    || yields += 1,
+                    || {},
+                );
+            }
+        });
+
+        // SAFETY: the scoped consumer has joined and the push is done.
+        unsafe {
+            assert_eq!(
+                (&*(ring_ptr as *const AtomicU32)).load(Relaxed),
+                MPMC_RING_CAP + 1
+            );
+            assert_eq!((ring_ptr.add(0x08) as *const u32).read(), MPMC_RING_CAP + 1);
+            assert_eq!(
+                (ring_ptr.add(0x2008) as *const usize).read(),
+                item.as_mut_ptr() as usize
+            );
+        }
+        assert!(
+            counters.queue_full.load(Relaxed) > 0,
+            "the full ring was retried"
+        );
+        assert_eq!(counters.cas_lost.load(Relaxed), 0);
+        assert_eq!(yields, 0, "the off arm must not yield");
+    }
+
+    /// The two counters are separate: a lost tail CAS is counted as one even
+    /// when the queue was never full.
+    #[test]
+    fn mpmc_push_counts_cas_collisions_apart_from_queue_full_retries() {
+        let mut ring = empty_ring();
+        let ring_ptr = ring.as_mut_ptr() as *mut u8;
+        let counters = MpmcPushSpinCounters::default();
+        let mut item = [0u8; 0x10];
+        item[0x0c] = 0;
+        let mut cas_attempts = 0u32;
+
+        // SAFETY: empty one-priority ring and a valid item buffer.
+        unsafe {
+            mpmc_priority_push_inner(
+                ring_ptr,
+                item.as_mut_ptr(),
+                &counters,
+                || Some(4),
+                || panic!("the ring is never full, so the bounded path must not yield"),
+                || {
+                    cas_attempts += 1;
+                    if cas_attempts == 1 {
+                        // Another producer claims `pos` 0 first: it advances the
+                        // head and publishes slot 0.
+                        (&*(ring_ptr as *const AtomicU32)).store(1, Relaxed);
+                        (&*(ring_ptr.add(0x08) as *const AtomicU32)).store(1, Release);
+                    }
+                },
+            );
+        }
+
+        // SAFETY: the push is done and `ring` is still alive.
+        unsafe {
+            assert_eq!((&*(ring_ptr as *const AtomicU32)).load(Relaxed), 2);
+            assert_eq!((ring_ptr.add(0x08) as *const u32).read(), 1);
+            assert_eq!((ring_ptr.add(0x08 + 4) as *const u32).read(), 2);
+            assert_eq!(
+                (ring_ptr.add(0x2008 + 8) as *const usize).read(),
+                item.as_mut_ptr() as usize
+            );
+        }
+        assert_eq!(counters.queue_full.load(Relaxed), 0, "no full-slot retries");
+        assert_eq!(counters.cas_lost.load(Relaxed), 1, "one lost tail CAS");
+        assert_eq!(cas_attempts, 2);
     }
 }
