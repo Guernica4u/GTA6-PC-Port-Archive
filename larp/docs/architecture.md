@@ -25,6 +25,7 @@ The root [Cargo.toml](../Cargo.toml) defines a Rust workspace containing `apps/*
 - The CLI coordinates commands and runtime startup. Shared configuration and logging live in `larp-core`, rather than in individual commands.
 - `larp-pe` reads image metadata. `larp-loader` handles native loading and import binding; `larp-hle` supplies console API implementations and decides which host imports are allowed. Keep parsing separate from runtime side effects.
 - Graphics calls cross into `larp-gpu`. Shader translation is a separate concern in `larp-shader`; pure format transformations belong in `larp-formats`. Do not assume the offline conversion cache in `larp-pipeline` is the same as the GPU's runtime pipeline or shader caches.
+- The `larp-hle` DirectStorage submit-capacity benchmark and the limits of its measurements are described in [the benchmark guide](dstorage-submit-benchmark.md).
 - Title-specific behavior belongs in `larp-game` where appropriate. Profiling instrumentation is exposed through `larp-tracy` and the corresponding build feature.
 
 ## Choosing a first change
