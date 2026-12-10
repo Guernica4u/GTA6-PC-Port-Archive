@@ -20,7 +20,8 @@
 //! this build does not know, and entries that do not parse, are ignored: an old
 //! or hand-edited file can never take the HUD away.
 
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use egui::Vec2;
 use egui::emath::TSTransform;
@@ -259,16 +260,91 @@ fn start() -> &'static HudLayout {
     START.get_or_init(|| HudLayout::decode(super::saved(SETTINGS_KEY).as_deref().unwrap_or_default()))
 }
 
-/// The layout being edited now. Seeded from [`start`], so the saved value is
-/// the run's own starting point.
-fn current() -> &'static Mutex<HudLayout> {
-    static CURRENT: OnceLock<Mutex<HudLayout>> = OnceLock::new();
-    CURRENT.get_or_init(|| Mutex::new(start().clone()))
+/// The layout while it is being edited: every drag frame changes it in memory,
+/// and `overlay.txt` is written once when the gesture finishes (one write per
+/// drag, not one per changed value).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct LayoutEdit {
+    layout: HudLayout,
+    /// Values changed since the last write.
+    pending: bool,
+}
+
+impl LayoutEdit {
+    /// An edit of `layout` with nothing pending: the saved value is up to date.
+    pub(crate) fn new(layout: HudLayout) -> Self {
+        Self { layout, pending: false }
+    }
+
+    /// The layout as edited so far.
+    pub(crate) fn layout(&self) -> &HudLayout {
+        &self.layout
+    }
+
+    /// Whether there are values `overlay.txt` does not have yet.
+    #[cfg(test)]
+    pub(crate) fn is_pending(&self) -> bool {
+        self.pending
+    }
+
+    /// Applies one drag frame in memory; nothing is written.
+    pub(crate) fn set(&mut self, element: HudElement, value: HudElementLayout) {
+        let before = self.layout.clone();
+        self.layout.set(element, value);
+        self.pending |= self.layout != before;
+    }
+
+    /// Puts one element back to its built-in slot and size in memory.
+    pub(crate) fn reset_element(&mut self, element: HudElement) {
+        let before = self.layout.clone();
+        self.layout.reset_element(element);
+        self.pending |= self.layout != before;
+    }
+
+    /// Puts every element back to its built-in slot and size in memory.
+    pub(crate) fn reset(&mut self) {
+        let before = self.layout.clone();
+        self.layout.reset();
+        self.pending |= self.layout != before;
+    }
+
+    /// Takes on `layout` (the run's start) in memory.
+    pub(crate) fn restore(&mut self, layout: &HudLayout) {
+        self.pending |= self.layout != *layout;
+        self.layout = layout.clone();
+    }
+
+    /// Writes the layout once if anything changed since the last write, then
+    /// forgets the pending state; returns whether it wrote.
+    pub(crate) fn finish(&mut self, write: impl FnOnce(&HudLayout)) -> bool {
+        if !self.pending {
+            return false;
+        }
+        self.pending = false;
+        write(&self.layout);
+        true
+    }
+}
+
+/// Whether the layout editor is in the middle of a drag or a text edit: while it
+/// is, changed values stay in memory and nothing is written.
+static EDITING: AtomicBool = AtomicBool::new(false);
+
+/// The layout being edited now, seeded from [`start`], so the saved value is the
+/// run's own starting point.
+fn edit() -> &'static Mutex<LayoutEdit> {
+    static EDIT: OnceLock<Mutex<LayoutEdit>> = OnceLock::new();
+    EDIT.get_or_init(|| Mutex::new(LayoutEdit::new(start().clone())))
+}
+
+/// [`edit`], with a poisoned lock taken as it is: a HUD layout cannot tear.
+fn locked() -> MutexGuard<'static, LayoutEdit> {
+    edit().lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// The F3 HUD's element layout now (a copy, taken once a frame by the HUD).
 pub(crate) fn hud_layout() -> HudLayout {
-    current().lock().unwrap_or_else(|e| e.into_inner()).clone()
+    locked().layout().clone()
 }
 
 /// The element layout the run started with, for the F1 "Reset page".
@@ -276,32 +352,57 @@ pub(crate) fn start_layout() -> HudLayout {
     start().clone()
 }
 
-/// Sets one element's layout and keeps it in `overlay.txt`.
-pub(crate) fn set_element(element: HudElement, value: HudElementLayout) {
-    let mut layout = current().lock().unwrap_or_else(|e| e.into_inner());
-    layout.set(element, value);
-    save(&layout);
+/// Starts a menu frame: no layout gesture is active until the editor notes one.
+pub(crate) fn begin_menu_frame() {
+    EDITING.store(false, Ordering::Relaxed);
 }
 
-/// Puts every element back to its built-in slot and size, and keeps that.
+/// Notes that the layout editor is (or is no longer) in the middle of a drag or
+/// a text edit.
+pub(crate) fn set_editing(editing: bool) {
+    EDITING.store(editing, Ordering::Relaxed);
+}
+
+/// Applies one live layout change in memory. `overlay.txt` is only written by
+/// [`finish_edit`] when the gesture ends, so a single drag does not rewrite the
+/// whole settings file on the UI path.
+pub(crate) fn set_element(element: HudElement, value: HudElementLayout) {
+    locked().set(element, value);
+}
+
+/// Writes the layout once if any changed value is still pending.
+pub(crate) fn finish_edit() {
+    locked().finish(save);
+}
+
+/// [`finish_edit`], but only when no drag or text edit is in progress: called at
+/// the end of a menu frame, so an edit cut short by closing the menu is kept.
+pub(crate) fn finish_edit_if_idle() {
+    if !EDITING.load(Ordering::Relaxed) {
+        finish_edit();
+    }
+}
+
+/// Puts every element back to its built-in slot and size, and keeps that (one
+/// write, immediately: a reset is not a drag).
 pub(crate) fn reset() {
-    let mut layout = current().lock().unwrap_or_else(|e| e.into_inner());
-    layout.reset();
-    save(&layout);
+    let mut draft = locked();
+    draft.reset();
+    draft.finish(save);
 }
 
 /// Puts one element back to its built-in slot and size, and keeps that.
 pub(crate) fn reset_element(element: HudElement) {
-    let mut layout = current().lock().unwrap_or_else(|e| e.into_inner());
-    layout.reset_element(element);
-    save(&layout);
+    let mut draft = locked();
+    draft.reset_element(element);
+    draft.finish(save);
 }
 
 /// Puts the whole layout back to how the run started, and keeps that.
 pub(crate) fn restore_start() {
-    let mut layout = current().lock().unwrap_or_else(|e| e.into_inner());
-    *layout = start().clone();
-    save(&layout);
+    let mut draft = locked();
+    draft.restore(start());
+    draft.finish(save);
 }
 
 /// Writes `layout` to `overlay.txt` as the `hud_layout` setting.
@@ -414,5 +515,72 @@ mod tests {
             close(transform.scaling * pixels_per_point, 1.25 * global);
             assert!((transform.scaling * pixels_per_point - global).abs() > 1e-3, "the per-element scale was dropped");
         }
+    }
+
+    #[test]
+    fn a_drag_sequence_writes_the_settings_once_when_it_finishes() {
+        let mut edit = LayoutEdit::new(HudLayout::new());
+        let mut writes: Vec<String> = Vec::new();
+        // Every frame of the drag changes the value in memory; nothing is
+        // written while the gesture lasts.
+        for x in [3.0_f32, 7.5, 12.0] {
+            edit.set(HudElement::Fps, HudElementLayout { offset: vec2(x, -6.0), scale: 1.0 });
+            assert!(edit.is_pending());
+            assert!(writes.is_empty(), "a drag frame wrote overlay.txt");
+        }
+        // Releasing the drag writes the whole sequence once.
+        assert!(edit.finish(|layout| writes.push(layout.encode())));
+        assert_eq!(writes.len(), 1, "one drag must write the settings once");
+        assert!(writes[0].contains("fps=12.0,-6.0,1.000"), "{}", writes[0]);
+        // The idle menu frames after the gesture write nothing.
+        assert!(!edit.finish(|layout| writes.push(layout.encode())));
+        assert_eq!(writes.len(), 1);
+        // A second drag is one more write, with its own final value.
+        edit.set(HudElement::Fps, HudElementLayout { offset: vec2(-4.0, 2.0), scale: 1.0 });
+        assert!(edit.finish(|layout| writes.push(layout.encode())));
+        assert_eq!(writes.len(), 2);
+        assert!(writes[1].contains("fps=-4.0,2.0,1.000"), "{}", writes[1]);
+    }
+
+    #[test]
+    fn a_reset_writes_the_built_in_layout_once() {
+        let mut edit = LayoutEdit::new(HudLayout::new());
+        edit.set(HudElement::Fps, HudElementLayout { offset: vec2(5.0, 6.0), scale: 1.25 });
+        edit.set(HudElement::Gpu, HudElementLayout { offset: vec2(7.0, 8.0), scale: 0.75 });
+        let mut writes: Vec<String> = Vec::new();
+        assert!(edit.finish(|layout| writes.push(layout.encode())));
+        assert_eq!(writes.len(), 1);
+        // "Reset every element" writes immediately: it is not a drag.
+        edit.reset();
+        assert!(edit.finish(|layout| writes.push(layout.encode())));
+        assert_eq!(writes.len(), 2, "the reset must be kept");
+        assert_eq!(writes[1], "", "the built-in layout saves as an empty value");
+        assert!(edit.layout().is_identity());
+        // Resetting an already built-in layout writes nothing.
+        edit.reset();
+        assert!(!edit.finish(|layout| writes.push(layout.encode())));
+        assert_eq!(writes.len(), 2);
+    }
+
+    #[test]
+    fn resetting_one_element_and_restoring_the_run_start_write_once() {
+        let start = HudLayout::decode("fps=5.0,6.0,1.000;gpu=7.0,8.0,1.000");
+        let mut edit = LayoutEdit::new(start.clone());
+        edit.set(HudElement::Vram, HudElementLayout { offset: vec2(1.0, 2.0), scale: 1.0 });
+        edit.set(HudElement::Fps, HudElementLayout { offset: vec2(9.0, 9.0), scale: 1.0 });
+        let mut writes: Vec<String> = Vec::new();
+        // "Reset this element" writes immediately, and only that element changes.
+        edit.reset_element(HudElement::Fps);
+        assert!(edit.finish(|layout| writes.push(layout.encode())));
+        assert_eq!(writes.len(), 1);
+        assert!(!writes[0].contains("fps="), "{}", writes[0]);
+        assert!(writes[0].contains("gpu=7.0,8.0,1.000"), "{}", writes[0]);
+        assert!(writes[0].contains("vram=1.0,2.0,1.000"), "{}", writes[0]);
+        // "Reset page" puts the whole run start back in one write.
+        edit.restore(&start);
+        assert!(edit.finish(|layout| writes.push(layout.encode())));
+        assert_eq!(writes.len(), 2);
+        assert_eq!(writes[1], start.encode());
+        assert_eq!(edit.layout(), &start);
     }
 }

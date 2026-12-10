@@ -3684,10 +3684,23 @@ fn graphics_tab(ui: &mut egui::Ui, state: &mut MenuState, inspector: &mut Inspec
 // Tab 3: Overlay (F3 HUD Style, Position, Opacity, Scale, Metrics & Tabs)
 // ============================================================================
 
+/// Folds one layout editor widget's response into the frame's edit state:
+/// whether a value changed, whether the gesture ended (so the settings are
+/// written once), and whether a drag or a text edit is still in progress.
+fn note_edit(response: &egui::Response, changed: &mut bool, finished: &mut bool, editing: &mut bool) {
+    *changed |= response.changed();
+    *finished |= response.drag_stopped() || response.lost_focus();
+    *editing |= response.dragged() || response.has_focus();
+}
+
 /// The F3 HUD's per-element layout editor: move (x/y offset) and scale any one
 /// element, or put one (or every one) back to its built-in slot and size. The
 /// values are kept in `overlay.txt` (`hud_layout`) and compose with the global
 /// HUD scale above.
+///
+/// A drag changes the values on every frame but only writes them to
+/// `overlay.txt` once, when the gesture ends, so dragging does not rewrite the
+/// whole settings file on the UI path.
 fn hud_element_layout_editor(ui: &mut egui::Ui, state: &mut MenuState, inspector: &mut InspectorInfo) {
     section_label(ui, "F3 HUD Element Layout");
     note(
@@ -3696,41 +3709,52 @@ fn hud_element_layout_editor(ui: &mut egui::Ui, state: &mut MenuState, inspector
         DIM,
     );
     let current = super::layout::hud_layout();
+    let mut editing = false;
     for element in HudElement::ALL {
         let mut value = current.get(element);
         let mut changed = false;
+        let mut finished = false;
         let mut reset_one = false;
         let key = format!("overlay.hud_element.{}", element.key());
         let active = glass_row(ui, state, &key, element.label(), None, None, !value.is_identity(), |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
-                changed |= ui
-                    .add(
+                note_edit(
+                    &ui.add(
                         egui::DragValue::new(&mut value.offset.x)
                             .speed(0.5)
                             .range(-HudElementLayout::MAX_OFFSET..=HudElementLayout::MAX_OFFSET)
                             .prefix("x ")
                             .max_decimals(1),
-                    )
-                    .changed();
-                changed |= ui
-                    .add(
+                    ),
+                    &mut changed,
+                    &mut finished,
+                    &mut editing,
+                );
+                note_edit(
+                    &ui.add(
                         egui::DragValue::new(&mut value.offset.y)
                             .speed(0.5)
                             .range(-HudElementLayout::MAX_OFFSET..=HudElementLayout::MAX_OFFSET)
                             .prefix("y ")
                             .max_decimals(1),
-                    )
-                    .changed();
-                changed |= ui
-                    .add(
+                    ),
+                    &mut changed,
+                    &mut finished,
+                    &mut editing,
+                );
+                note_edit(
+                    &ui.add(
                         egui::DragValue::new(&mut value.scale)
                             .speed(0.01)
                             .range(HudElementLayout::MIN_SCALE..=HudElementLayout::MAX_SCALE)
                             .prefix("× ")
                             .max_decimals(2),
-                    )
-                    .changed();
+                    ),
+                    &mut changed,
+                    &mut finished,
+                    &mut editing,
+                );
                 if chip_button(ui, "↺", false, true).on_hover_text("Reset this element").clicked() {
                     reset_one = true;
                 }
@@ -3747,11 +3771,18 @@ fn hud_element_layout_editor(ui: &mut egui::Ui, state: &mut MenuState, inspector
             };
         }
         if reset_one {
+            // A reset is not a drag: it is kept at once, in one write.
             super::layout::reset_element(element);
         } else if changed {
+            // One drag frame, in memory only.
             super::layout::set_element(element, value);
         }
+        if finished {
+            // The gesture ended: one write for the whole drag or typed value.
+            super::layout::finish_edit();
+        }
     }
+    super::layout::set_editing(editing);
     ui.add_space(3.0);
     if chip_button(ui, "Reset every element", false, !super::layout::hud_layout().is_identity()).clicked() {
         super::layout::reset();
@@ -7827,6 +7858,10 @@ fn paint_drag_grip(ui: &mut egui::Ui, hovered: bool) {
 /// grouped left navigation sidebar (System / Trainer / Developer, zero nested sub-tabs),
 /// and full-height right workspace. Supports Left/Right docked drawers and Floating Window.
 pub(crate) fn menu(ctx: &egui::Context, stats: &Stats, state: &mut MenuState, ambient_on: bool, actions: &mut Vec<Action>) -> bool {
+    // A layout drag edits in memory and writes overlay.txt once when it ends;
+    // if the menu frame ends with no gesture, any pending edit is kept now (so
+    // a drag cut short by closing the menu is not lost).
+    super::layout::begin_menu_frame();
     let mut open = true;
     let screen = ctx.content_rect();
     let layout = crate::live::menu_layout();
@@ -8430,6 +8465,7 @@ pub(crate) fn menu(ctx: &egui::Context, stats: &Stats, state: &mut MenuState, am
                 }
             }
         });
+    super::layout::finish_edit_if_idle();
     let _ = &mut open;
     open
 }
