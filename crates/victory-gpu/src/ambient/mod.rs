@@ -670,6 +670,7 @@ struct Pass {
     raise_ext_ro: Option<ID3D12PipelineState>,
     raise_ext_ro_stats: Option<ID3D12PipelineState>,
     probe_raymiss: ID3D12PipelineState,
+    probe_raymiss_ro: Option<ID3D12PipelineState>,
     mirror_ext: ID3D12PipelineState,
     mirror_ext_ro: Option<ID3D12PipelineState>,
     raymiss: ID3D12PipelineState,
@@ -922,20 +923,22 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
             Ok((r, [p])) => (Some(r), Some(p)),
             Err(_) => (None, None),
         };
-    let (ext_ro_all_root, raise_ext_ro_stats, mirror_ext_ro, raymiss_ro, alpha_ext_ro, air_ext_ro) = match pipelines_from(
-        device,
-        SOURCE_EXT,
-        [
-            ("RAISE_EXT\n#define RO_READERS\n#define RO_STATS", s!("raise_ext")),
-            ("MIRROR_EXT\n#define RO_READERS\n#define RO_STATS", s!("mirror_ext")),
-            ("RAYMISS\n#define RO_READERS\n#define RO_STATS", s!("bound_raymiss")),
-            ("ALPHA_EXT\n#define RO_READERS\n#define RO_STATS", s!("bound_alpha_ext")),
-            ("AIR_EXT\n#define RO_READERS\n#define RO_STATS", s!("clear_air_ext")),
-        ],
-    ) {
-        Ok((r, [ra, mi, rm, al, ai])) => (Some(r), Some(ra), Some(mi), Some(rm), Some(al), Some(ai)),
-        Err(_) => (None, None, None, None, None, None),
-    };
+    let (ext_ro_all_root, raise_ext_ro_stats, probe_raymiss_ro, mirror_ext_ro, raymiss_ro, alpha_ext_ro, air_ext_ro) =
+        match pipelines_from(
+            device,
+            SOURCE_EXT,
+            [
+                ("RAISE_EXT\n#define RO_READERS\n#define RO_STATS", s!("raise_ext")),
+                ("PROBE_RAYMISS\n#define RO_READERS\n#define RO_STATS", s!("clean_probe_raymiss")),
+                ("MIRROR_EXT\n#define RO_READERS\n#define RO_STATS", s!("mirror_ext")),
+                ("RAYMISS\n#define RO_READERS\n#define RO_STATS", s!("bound_raymiss")),
+                ("ALPHA_EXT\n#define RO_READERS\n#define RO_STATS", s!("bound_alpha_ext")),
+                ("AIR_EXT\n#define RO_READERS\n#define RO_STATS", s!("clear_air_ext")),
+            ],
+        ) {
+            Ok((r, [ra, pr, mi, rm, al, ai])) => (Some(r), Some(ra), Some(pr), Some(mi), Some(rm), Some(al), Some(ai)),
+            Err(_) => (None, None, None, None, None, None, None),
+        };
     let (ext_ro_gather_root, gather_ext_ro) =
         match pipelines_from(device, SOURCE_EXT, [("GATHER_EXT\n#define RO_GATHER", s!("gather_ext"))]) {
             Ok((r, [p])) => (Some(r), Some(p)),
@@ -965,6 +968,7 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
         raise_ext_ro,
         raise_ext_ro_stats,
         probe_raymiss,
+        probe_raymiss_ro,
         mirror_ext,
         mirror_ext_ro,
         raymiss,
@@ -1432,30 +1436,54 @@ pub fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 words[15] = ray_count;
                 list.time_pipeline("ambient_probe_raymiss");
                 sync_uavs(l, img_res, aux_res, &[]);
-                bind_ext(
-                    &words,
-                    views.depth,
-                    views.aux0.unwrap(),
-                    views.aux1.unwrap(),
-                    views.image,
-                    views.aux_uav.unwrap(),
-                );
-                dispatch(&pass.probe_raymiss, ray_count.div_ceil(64), 1, 1);
+                if use_ro_srv
+                    && let (Some(ro_root), Some(ro_pso)) =
+                        (pass.ext_ro_all_root.as_ref(), pass.probe_raymiss_ro.as_ref())
+                {
+                    bind_ext_ro(
+                        ro_root,
+                        true,
+                        &words,
+                        views.depth,
+                        views.aux0.unwrap(),
+                        views.aux1.unwrap(),
+                        views.image,
+                        views.aux_uav.unwrap(),
+                    );
+                    dispatch(ro_pso, ray_count.div_ceil(64), 1, 1);
+                } else {
+                    bind_ext(
+                        &words,
+                        views.depth,
+                        views.aux0.unwrap(),
+                        views.aux1.unwrap(),
+                        views.image,
+                        views.aux_uav.unwrap(),
+                    );
+                    dispatch(&pass.probe_raymiss, ray_count.div_ceil(64), 1, 1);
+                }
                 sync_uavs(l, img_res, aux_res, &[]);
                 return true;
             }
             Role::RayMiss => {
                 list.time_pipeline("ambient_raymiss");
+                let mut probe_ran = false;
                 if let Some(probe) = views.probe {
-                    let mut pwords = [0u32; 15];
-                    pwords[13] = if crate::live::REFLECT_SKYLIT.get() { 1.0f32 } else { 0.0 }.to_bits();
-                    let s = l.quiet();
-                    s.SetComputeRootSignature(&pass.root);
-                    s.SetComputeRoot32BitConstants(0, 15, pwords.as_ptr().cast(), 0);
-                    s.SetComputeRootUnorderedAccessView(5, pass.stats.GetGPUVirtualAddress());
-                    s.SetComputeRootDescriptorTable(7, probe);
-                    dispatch(&pass.probe, 1, 1, 1);
-                    PROBE_SAMPLED.store(true, Ordering::Relaxed);
+                    static LAST_PROBE_FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+                    let cur_frame = crate::frame::current();
+                    if LAST_PROBE_FRAME.swap(cur_frame, Ordering::Relaxed) != cur_frame {
+                        war_buf_barriers(l, &[&pass.stats, &pass.skies]);
+                        let mut pwords = [0u32; 15];
+                        pwords[13] = if crate::live::REFLECT_SKYLIT.get() { 1.0f32 } else { 0.0 }.to_bits();
+                        let s = l.quiet();
+                        s.SetComputeRootSignature(&pass.root);
+                        s.SetComputeRoot32BitConstants(0, 15, pwords.as_ptr().cast(), 0);
+                        s.SetComputeRootUnorderedAccessView(5, pass.stats.GetGPUVirtualAddress());
+                        s.SetComputeRootDescriptorTable(7, probe);
+                        dispatch(&pass.probe, 1, 1, 1);
+                        PROBE_SAMPLED.store(true, Ordering::Relaxed);
+                        probe_ran = true;
+                    }
                 }
                 if raymiss > 0.0
                     && GATHERED.load(Ordering::Relaxed)
@@ -1478,7 +1506,7 @@ pub fn after(list: &HostList, role: Role, views: &Views) -> bool {
                     let mut words = [0u32; 16];
                     words[..15].copy_from_slice(&base);
                     words[15] = views.flags;
-                    if views.probe.is_some() {
+                    if probe_ran {
                         sync_uavs(l, img_res, None, &[&pass.stats]);
                     } else {
                         sync_uavs(l, img_res, None, &[]);
@@ -1494,7 +1522,7 @@ pub fn after(list: &HostList, role: Role, views: &Views) -> bool {
                         dispatch(&pass.raymiss, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
                     }
                     sync_uavs(l, img_res, None, &[]);
-                } else if views.probe.is_some() {
+                } else if probe_ran {
                     uav_buf_barriers(l, &[&pass.stats]);
                 }
                 return true;
@@ -1680,6 +1708,7 @@ pub fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 // and `cache_depth` (`extra` CamFrame + 640x360 signed depth+stencil + 20x12 tile zone flags).
                 let mut on_main = false;
                 if do_estimate || do_cache_depth {
+                    war_buf_barriers(l, &[&pass.cells, &pass.points, &pass.stats, &pass.skies, &pass.extra]);
                     if do_estimate {
                         if has_stencil {
                             let mut ewords = [0u32; 16];

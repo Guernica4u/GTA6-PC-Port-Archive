@@ -765,6 +765,7 @@ fn sweep() {
         if let Some([budget, used, ..]) = memory
             && used > budget / 10 * 8
         {
+            crate::shadow::trim_mapped_card_spare();
             crate::shadow::trim_card_uav_pool();
             crate::hwrt::trim_pools();
         }

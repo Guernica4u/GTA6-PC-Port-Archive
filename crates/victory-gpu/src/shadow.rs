@@ -895,7 +895,7 @@ struct MappedSpare {
 unsafe impl Send for MappedSpare {}
 
 static MAPPED_CARD_SPARE: Mutex<MappedSpare> = Mutex::new(MappedSpare { kept: Vec::new(), bytes: 0 });
-const MAPPED_SPARE_MOST: u64 = 256 << 20;
+const MAPPED_SPARE_MOST: u64 = 128 << 20;
 const MAPPED_SPARE_MOST_LIMITED: u64 = 32 << 20;
 const MAPPED_SPARE_MAX_ONE: u64 = 8 << 20;
 
@@ -927,7 +927,7 @@ fn mapped_bucket(size: u64) -> u64 {
     if size > 0 && size <= MAPPED_SPARE_MAX_ONE { size.next_power_of_two() } else { size }
 }
 
-fn take_mapped_card_buffer(host: &crate::host::Host, size: u64, zero: bool) -> Option<(ID3D12Resource, *mut u8)> {
+fn pop_mapped_card_spare(size: u64, zero: bool) -> Option<(ID3D12Resource, *mut u8)> {
     let alloc = mapped_bucket(size);
     if alloc <= MAPPED_SPARE_MAX_ONE {
         let popped = {
@@ -948,7 +948,7 @@ fn take_mapped_card_buffer(host: &crate::host::Host, size: u64, zero: bool) -> O
             return Some((buf, data));
         }
     }
-    host.mapped_card_buffer(alloc, true)
+    None
 }
 
 fn give_mapped_card_buffer(buffer: ID3D12Resource, data: *mut u8, size: u64) {
@@ -1116,6 +1116,17 @@ pub(crate) fn trim_mapped_card_pool() {
     trim_card_uav_pool();
 }
 
+/// Drops only idle ReBAR (`MAPPED_CARD_SPARE`) buffers under VRAM pressure
+/// (`used > budget * 80%`) while preserving `EXACT_SPARE` in host RAM.
+pub(crate) fn trim_mapped_card_spare() {
+    let dropped = {
+        let mut spare = MAPPED_CARD_SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        spare.bytes = 0;
+        std::mem::take(&mut spare.kept)
+    };
+    drop(dropped);
+}
+
 /// A buffer for a window of `size` bytes in card memory the CPU maps, if it is
 /// to be there ([`window_mapped_most`]).
 fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
@@ -1127,16 +1138,23 @@ fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
     if !host.mapped_card_memory() {
         return None;
     }
-    if let Some([budget, used, ..]) = host.video_memory()
-        && used + size > budget / 100 * window_mapped_share()
-    {
-        return None;
-    }
     if WINDOW_MAPPED_BYTES.fetch_add(size, Ordering::Relaxed) + size > most {
         WINDOW_MAPPED_BYTES.fetch_sub(size, Ordering::Relaxed);
         return None;
     }
-    let made = take_mapped_card_buffer(host, size, true);
+    // Reuse an already-resident spare before checking live DXGI VRAM headroom
+    // (zero additional VRAM bytes allocated).
+    if let Some(pair) = pop_mapped_card_spare(size, true) {
+        return Some(pair);
+    }
+    if let Some([budget, used, ..]) = host.video_memory()
+        && used + size > budget / 100 * window_mapped_share()
+    {
+        WINDOW_MAPPED_BYTES.fetch_sub(size, Ordering::Relaxed);
+        return None;
+    }
+    let alloc = mapped_bucket(size);
+    let made = host.mapped_card_buffer(alloc, true);
     if made.is_none() {
         WINDOW_MAPPED_BYTES.fetch_sub(size, Ordering::Relaxed);
     }
@@ -5181,79 +5199,88 @@ pub(crate) fn let_go_idle() {
         mapped_idle_evictable(s.gpu_only, s.written.load(Ordering::Acquire))
             || !crate::texture::committed(s.start as *const u8, 1)
     };
-    {
+    let has_idle = {
         let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
-        if !map.iter().any(|(key, s)| idle(&map, key, s)) {
-            return;
-        }
-    }
-    let gone: Vec<Arc<Shadow>> = {
-        // Held from the look to the removal: `loose` hands a copy out
-        // under the same lock, so none is handed out in between.
-        let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
-        if map.is_empty() {
-            return;
-        }
-        let mut eligible: Vec<(u64, (u64, u64), usize, u64)> = map
-            .iter()
-            .filter(|(key, s)| idle(&map, key, s))
-            .map(|(&key, s)| {
-                (s.used.load(Ordering::Relaxed), key, Arc::as_ptr(s) as usize, s.len)
-            })
-            .collect();
-        eligible.sort_unstable_by_key(|&(used, _, _, _)| used);
-        if ruled {
-            eligible.truncate(WINDOWS_A_TURN);
-        }
-        let victims = if keep == u64::MAX {
-            (0..eligible.len()).collect()
-        } else {
-            let entries: Vec<(u64, u64, usize)> = eligible
-                .iter()
-                .map(|&(used, _, id, len)| (used, len, id))
-                .collect();
-            window_victims(&entries, keep)
-        };
-        if !victims.is_empty() {
-            LOOSE_GONE.fetch_add(1, Ordering::SeqCst);
-            COPIES_EPOCH.fetch_add(1, Ordering::SeqCst);
-        }
-        let mut gone = Vec::with_capacity(victims.len());
-        for i in victims {
-            let key = eligible[i].1;
-            let keys = match map.get(&key) {
-                Some(shadow) if window_reuse() => keys_of(&map, shadow),
-                Some(_) => vec![key],
-                None => continue,
-            };
-            let mut removed = None;
-            for k in keys {
-                if let Some(s) = map.remove(&k) {
-                    s.retired.store(true, Ordering::Release);
-                    removed.get_or_insert(s);
-                }
-            }
-            gone.extend(removed);
-        }
-        gone
+        map.iter().any(|(key, s)| idle(&map, key, s))
     };
-    if !gone.is_empty() {
-        let (went, bytes) = (gone.len(), gone.iter().map(|s| s.len).sum::<u64>());
-        crate::host::trail(|| {
-            format!("sweep: {went} host copies of windows of title memory let go ({} KiB), held by no list and no slot", bytes >> 10)
-        });
-    }
-    if ruled && !gone.is_empty() {
-        let now = crate::host::now_ms();
-        RULED_COUNTS[0].fetch_add(gone.len() as u64, Ordering::Relaxed);
-        RULED.lock().unwrap_or_else(|e| e.into_inner()).gone.extend(gone.iter().map(|s| ((s.start, s.len), now)));
-    }
-    for shadow in gone {
-        LET_GO[0].fetch_add(1, Ordering::Relaxed);
-        LET_GO[1].fetch_add(shadow.len, Ordering::Relaxed);
-        // Nothing runs now and nothing names it: freed at once unless a
-        // submission is running after all.
-        crate::host::retire(shadow);
+    if has_idle {
+        let gone: Vec<Arc<Shadow>> = {
+            // Held from the look to the removal: `loose` hands a copy out
+            // under the same lock, so none is handed out in between.
+            let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+            if map.is_empty() {
+                Vec::new()
+            } else {
+                let mut eligible: Vec<(bool, u64, (u64, u64), usize, u64)> = map
+                    .iter()
+                    .filter(|(key, s)| idle(&map, key, s))
+                    .map(|(&key, s)| {
+                        (
+                            !(s.mapped || s.card.is_some()),
+                            s.used.load(Ordering::Relaxed),
+                            key,
+                            Arc::as_ptr(s) as usize,
+                            s.len,
+                        )
+                    })
+                    .collect();
+                // Prioritize cold VRAM/ReBAR windows ahead of System RAM windows
+                // so `WINDOWS_A_TURN` never starves VRAM slot reclamation.
+                eligible.sort_unstable_by_key(|&(not_vram, used, _, _, _)| (not_vram, used));
+                if ruled {
+                    eligible.truncate(WINDOWS_A_TURN);
+                }
+                let victims = if keep == u64::MAX {
+                    (0..eligible.len()).collect()
+                } else {
+                    let entries: Vec<(u64, u64, usize)> = eligible
+                        .iter()
+                        .map(|&(_, used, _, id, len)| (used, len, id))
+                        .collect();
+                    window_victims(&entries, keep)
+                };
+                if !victims.is_empty() {
+                    LOOSE_GONE.fetch_add(1, Ordering::SeqCst);
+                    COPIES_EPOCH.fetch_add(1, Ordering::SeqCst);
+                }
+                let mut gone = Vec::with_capacity(victims.len());
+                for i in victims {
+                    let key = eligible[i].2;
+                    let keys = match map.get(&key) {
+                        Some(shadow) if window_reuse() => keys_of(&map, shadow),
+                        Some(_) => vec![key],
+                        None => continue,
+                    };
+                    let mut removed = None;
+                    for k in keys {
+                        if let Some(s) = map.remove(&k) {
+                            s.retired.store(true, Ordering::Release);
+                            removed.get_or_insert(s);
+                        }
+                    }
+                    gone.extend(removed);
+                }
+                gone
+            }
+        };
+        if !gone.is_empty() {
+            let (went, bytes) = (gone.len(), gone.iter().map(|s| s.len).sum::<u64>());
+            crate::host::trail(|| {
+                format!("sweep: {went} host copies of windows of title memory let go ({} KiB), held by no list and no slot", bytes >> 10)
+            });
+        }
+        if ruled && !gone.is_empty() {
+            let now = crate::host::now_ms();
+            RULED_COUNTS[0].fetch_add(gone.len() as u64, Ordering::Relaxed);
+            RULED.lock().unwrap_or_else(|e| e.into_inner()).gone.extend(gone.iter().map(|s| ((s.start, s.len), now)));
+        }
+        for shadow in gone {
+            LET_GO[0].fetch_add(1, Ordering::Relaxed);
+            LET_GO[1].fetch_add(shadow.len, Ordering::Relaxed);
+            // Nothing runs now and nothing names it: freed at once unless a
+            // submission is running after all.
+            crate::host::retire(shadow);
+        }
     }
 }
 

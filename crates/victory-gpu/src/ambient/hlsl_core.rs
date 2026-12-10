@@ -887,6 +887,7 @@ void sky_bands(uint3 gtid : SV_GroupThreadID) {
     }
 }
 
+groupshared float4 gs_lraw[256];
 #if defined(SM66) && defined(HAS_WAVE64)
 [WaveSize(64)]
 #else
@@ -894,11 +895,26 @@ groupshared float gs_lmin[64];
 #endif
 [RootSignature(RS)]
 [numthreads(8, 8, 1)]
-void sky_local(uint3 at : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint gi : SV_GroupIndex) {
+void sky_local(uint3 at : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_GroupIndex) {
+    // Cooperative 16x16 preload of `sky[LOCAL_RAW]` (4 loads/thread instead of 25),
+    // eliminating 6.25x UAV reads and all per-tap clamps in the 5x5 filter loop.
+    int2 tile_base = int2(gid.xy) * 8 - 4;
+    [unroll] for (uint k = 0u; k < 4u; k++) {
+        uint idx = gi + k * 64u;
+        int2 p0 = clamp(tile_base + int2(int(idx & 15u), int(idx >> 4u)), int2(0, 0), int2(PX - 1, PY - 1));
+        gs_lraw[idx] = sky[LOCAL_RAW + uint(p0.y * PX + p0.x)];
+    }
+#if defined(SM66) && defined(HAS_WAVE64)
+    GroupMemoryBarrier();
+#else
+    GroupMemoryBarrierWithGroupSync();
+#endif
     float cell_luma = 1e30;
     if (at.x < PX && at.y < PY) {
         float2 size = float2(width, height);
-        float4 raw_here = sky[LOCAL_RAW + at.y * PX + at.x];
+        uint cy = gtid.y + 4u;
+        uint cx = gtid.x + 4u;
+        float4 raw_here = gs_lraw[cy * 16u + cx];
         float ref_z = raw_here.y > 0.0 ? raw_here.z : seen(int2((float2(at.xy) + 0.5) * size / float2(PX, PY)), size).z;
         if (raw_here.y <= 0.0 && ref_z > 900.0) {
             sky[LOCAL_AT + at.y * PX + at.x] = float4(0.0, 0.0, 0.0, 0.0);
@@ -907,9 +923,9 @@ void sky_local(uint3 at : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint gi :
             float inv_ref_z = rcp(max(ref_z, 0.1));
             int lim4 = ((width | height) != 0u) ? 4 : -5;
             [loop] for (int dy = -4; dy <= lim4; dy += 2) {
+                uint row = uint(int(cy) + dy) * 16u;
                 [loop] for (int dx = -4; dx <= lim4; dx += 2) {
-                    int2 nb = clamp(int2(at.xy) + int2(dx, dy), int2(0, 0), int2(PX, PY) - 1);
-                    float4 s = sky[LOCAL_RAW + uint(nb.y * PX + nb.x)];
+                    float4 s = gs_lraw[row + uint(int(cx) + dx)];
                     if (s.y <= 0.0) continue;
                     float dz = abs(s.z - ref_z) * inv_ref_z;
                     float w = s.y * rcp(0.15 + dz);
