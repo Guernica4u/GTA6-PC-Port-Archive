@@ -21,6 +21,8 @@ pub mod antilag;
 #[cfg(windows)]
 mod ambient;
 #[cfg(windows)]
+pub mod bc7_cache;
+#[cfg(windows)]
 mod lightprobe;
 #[cfg(windows)]
 mod texlate;

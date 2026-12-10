@@ -545,6 +545,9 @@ impl Meter {
                 for line in crate::late::lines() {
                     tracing::info!(target: victory_core::logging::STATS_TARGET, "{line}");
                 }
+                if let Some(line) = crate::bc7_cache::line() {
+                    tracing::info!(target: victory_core::logging::STATS_TARGET, "{line}");
+                }
                 if let Some(line) = crate::texstore::line() {
                     tracing::info!(target: victory_core::logging::STATS_TARGET, "{line}");
                 }

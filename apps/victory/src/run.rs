@@ -228,6 +228,7 @@ pub fn run(
 
     let images = cfg.cache_subdir("images")?;
     victory_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
+    victory_gpu::bc7_cache::start(&cfg);
     if std::env::var_os("VICTORY_DISPLAY_MODE").is_none()
         && let Some((w, h)) = victory_loader::resolution::asked_output()
     {

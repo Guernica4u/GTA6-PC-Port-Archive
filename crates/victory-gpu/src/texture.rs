@@ -882,10 +882,10 @@ fn through_copy() -> bool {
 /// Calls `f` with the `size` bytes of title memory at `memory`, read
 /// through the kernel into this thread's read buffer; pages that are not
 /// there read as zeros. The bytes are those a read in place would see.
-fn with_title<R>(memory: *const u8, size: usize, f: impl FnOnce(&[u8]) -> R) -> R {
+fn with_title<R>(memory: *const u8, size: usize, f: impl FnOnce(&[u8], bool) -> R) -> R {
     with_read(size, |read| {
-        crate::host::copy_mapped(read.as_mut_ptr(), memory, size, false);
-        f(read)
+        let whole = crate::host::copy_mapped(read.as_mut_ptr(), memory, size, false);
+        f(read, whole)
     })
 }
 
@@ -2046,8 +2046,7 @@ impl Staging {
             // Read through the copy, which stands unmapped pages: memory of
             // big pools is too slow to ask page by page.
             let mut raced = false;
-            with_read(size, |read| {
-                crate::host::copy_mapped(read.as_mut_ptr(), self.memory, size, false);
+            with_title(self.memory, size, |read, whole| {
                 if raced_coming(last) {
                     raced = true;
                     return;
@@ -2063,7 +2062,7 @@ impl Staging {
                 // and one of before would say nothing changed. Only textures
                 // whose memory was written come here.
                 last.hash = Some(digest(read));
-                self.detile(read);
+                self.detile_with_cache(read, whole && self.cache_ready(read.len()));
             });
             if raced {
                 return 0;
@@ -2187,7 +2186,7 @@ impl Staging {
         // (Pages the runtime shows through its table, `crate::soft`, are not
         // mapped: read through it, never in place, which would map them.)
         if through_copy() || crate::soft::any(start, start + size) {
-            return with_title(self.memory, size, |tiled| {
+            return with_title(self.memory, size, |tiled, whole| {
                 if raced_coming(last) {
                     return 0;
                 }
@@ -2199,7 +2198,7 @@ impl Staging {
                 }
                 last.hash = Some(hash);
                 found_blind(last);
-                self.detile(tiled);
+                self.detile_with_cache(tiled, whole && self.cache_ready(tiled.len()));
                 self.keep_whole(tiled);
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::TexChanged, size as u64);
@@ -2217,6 +2216,28 @@ impl Staging {
         crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
         if last.hash == Some(hash) {
             return size;
+        }
+        if self.cache_ready(tiled.len()) {
+            // Use one immutable snapshot for change tracking, the cache
+            // key, and detiling while the title may write to this mapping.
+            let staged = with_read(size, |snapshot| {
+                crate::bc7_cache::snapshot(snapshot, tiled);
+                let hash = digest(snapshot);
+                if raced_coming(last) {
+                    return 0;
+                }
+                if last.hash == Some(hash) {
+                    return size;
+                }
+                last.hash = Some(hash);
+                found_blind(last);
+                self.detile_with_cache(snapshot, true);
+                self.keep_whole(snapshot);
+                #[cfg(feature = "diagnostics")]
+                crate::copystat::add(crate::copystat::C::TexChanged, size as u64);
+                size
+            });
+            return staged;
         }
         last.hash = Some(hash);
         found_blind(last);
@@ -2363,6 +2384,21 @@ impl Staging {
 
     /// Detiles `tiled` (the texture's memory) into the staging buffer.
     fn detile(&self, tiled: &[u8]) {
+        self.detile_with_cache(tiled, false);
+    }
+
+    fn cache_ready(&self, len: usize) -> bool {
+        #[cfg(feature = "diagnostics")]
+        if crate::copystat::mode() == 2 {
+            return false;
+        }
+        self.first == 0
+            && self.level0 == 0
+            && !self.on_demand
+            && crate::bc7_cache::ready(&self.layout, self.shape[2], len)
+    }
+
+    fn detile_with_cache(&self, tiled: &[u8], cache: bool) {
         *self.parts.lock().unwrap_or_else(|e| e.into_inner()) = level_digests(&self.layout, self.first, tiled);
         // (Read whole, unless the caller says otherwise after this.)
         let began = self.began.load(std::sync::atomic::Ordering::Relaxed);
@@ -2392,7 +2428,7 @@ impl Staging {
                 "a sampled texture's memory is all zero (not streamed yet, or a failed BCPack read)"
             );
         }
-        self.detile_levels(tiled, held, 0..kept);
+        self.detile_levels(tiled, held, 0..kept, cache);
         crate::descriptor::host::read_all(self.memory as u64);
         use std::sync::atomic::Ordering::Release;
         self.dirty.store(true, Release);
@@ -2402,7 +2438,7 @@ impl Staging {
     /// Detiles the levels `levels` of `tiled` (the title's level numbers)
     /// into the staging buffer; of them those not in `held` (a bit a level)
     /// are zeros.
-    fn detile_levels(&self, tiled: &[u8], held: u32, levels: std::ops::Range<u32>) {
+    fn detile_levels(&self, tiled: &[u8], held: u32, levels: std::ops::Range<u32>, cache: bool) {
         for (i, (footprint, &rows)) in self.footprints.iter().zip(&self.rows).enumerate() {
             let (mip, slice) = self.part(i);
             if !levels.contains(&mip) {
@@ -2422,6 +2458,11 @@ impl Staging {
             if mip < 32 && held & (1 << mip) == 0 {
                 // Not the title's: zeros, not what lies in that memory.
                 linear.fill(0);
+                continue;
+            }
+            if cache && mip == 0 && slice == 0 && f.Depth == 1
+                && crate::bc7_cache::detile(&self.layout, self.shape[2], tiled, linear, pitch, rows as usize)
+            {
                 continue;
             }
             if let Err(e) =
@@ -2486,7 +2527,7 @@ impl Staging {
                 raced = true;
                 return;
             }
-            self.detile_levels(read, u32::MAX, from..u32::MAX);
+            self.detile_levels(read, u32::MAX, from..u32::MAX, false);
         });
         *last = Last::default();
         drop(last);
@@ -3125,19 +3166,19 @@ mod title_memory_tests {
         unsafe {
             // The read buffer holds something else first.
             let other = vec![0x77u8; SIZE];
-            with_title(other.as_ptr(), SIZE, |bytes| assert!(bytes.iter().all(|&b| b == 0x77)));
+            with_title(other.as_ptr(), SIZE, |bytes, _| assert!(bytes.iter().all(|&b| b == 0x77)));
             let base = VirtualAlloc(std::ptr::null(), SIZE, MEM_RESERVE, PAGE_NOACCESS).cast::<u8>();
             assert!(!base.is_null());
             assert_eq!(VirtualAlloc(base.cast(), HEAD, MEM_COMMIT, PAGE_READWRITE), base.cast());
             base.write_bytes(0x5a, HEAD);
-            with_title(base, SIZE, |bytes| {
+            with_title(base, SIZE, |bytes, _| {
                 assert!(bytes[..HEAD].iter().all(|&b| b == 0x5a), "what is mapped");
                 assert!(bytes[HEAD..].iter().all(|&b| b == 0), "what is not: zeros");
             });
             // The title takes a page in the middle away: zeros from then
             // on, the rest as before.
             assert_ne!(VirtualFree(base.add(0x4_0000).cast(), 0x1_0000, MEM_DECOMMIT), 0);
-            with_title(base, SIZE, |bytes| {
+            with_title(base, SIZE, |bytes, _| {
                 assert!(bytes[..0x4_0000].iter().all(|&b| b == 0x5a));
                 assert!(bytes[0x4_0000..0x5_0000].iter().all(|&b| b == 0));
                 assert!(bytes[0x5_0000..HEAD].iter().all(|&b| b == 0x5a));
@@ -3187,7 +3228,7 @@ mod title_memory_tests {
                 let memory = base.add(within);
                 let in_place = std::slice::from_raw_parts(memory, size);
                 // The bytes: the same in place and through the copy.
-                with_title(memory, size, |copied| assert_eq!(copied, in_place));
+                with_title(memory, size, |copied, _| assert_eq!(copied, in_place));
                 // What the detiling writes: the same, and inside the bytes
                 // the host's staging buffer for this texture has.
                 let staged = (height as usize - 1) * pitch + row;
@@ -3201,7 +3242,7 @@ mod title_memory_tests {
                     linear
                 };
                 let direct = detile(in_place);
-                let through = with_title(memory, size, |copied| detile(copied));
+                let through = with_title(memory, size, |copied, _| detile(copied));
                 assert_eq!(direct, through);
                 for y in 0..height as usize {
                     assert!(direct[y * pitch..][..row].iter().any(|&b| b != 0xee), "row {y} written");

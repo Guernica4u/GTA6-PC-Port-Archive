@@ -241,6 +241,7 @@ Useful `-More` overrides:
 | `VICTORY_THIN_SPLIT = '0'` | Disable parallel splitting of large command lists across translating threads (on by default; ~40–50% faster thin translation) |
 | `VICTORY_PIPELINE_WORKERS = 'high'` | Host pipeline compile workers: `low`, `medium`, `high`, `max`/`full`, or 1–64 (default: two thirds of the logical processors, 2–16, capped by installed RAM) |
 | `VICTORY_BCPACK_FAST_BC7 = '1'` | Opt-in BMI2/SSE2 packed BC7 texture decoder (fast on Zen 3+ / Intel Haswell+) |
+| `VICTORY_BC7_CACHE = '0'` | Disable the default-on persistent cache of tight BC7 mip-0 blocks (`'off'` also works) |
 | `VICTORY_COPY_FILTER = '1'` | Opt-in: skip writing whole 256-byte blocks of a title-to-PC copy whose contents match what was last copied there; `'check'` also reads every skipped block back and verifies it (diagnostic) |
 | `VICTORY_APU_ASYNC = '0'` / `VICTORY_DSP_ASYNC = '0'` | Disable multi-threaded Opus decoding (`VICTORY_APU_THREADS`, default 4) or reverb convolution (`VICTORY_DSP_THREADS`, default 2) |
 | `VICTORY_AUDIO_MMCSS = '0'` | Leave the XMA decoder, Opus decoder and DSP threads out of Windows' "Pro Audio" multimedia class (`avrt.dll`); on by default, so a CPU whose cores are all busy does not delay them into a stutter |
@@ -641,6 +642,13 @@ when the game cannot boot.
 - **Frame captures:** Launch with `-More @{ VICTORY_RECORD = 'D:\victory-captures'; VICTORY_RECORD_FRAMES = '1' }`,
   trigger via `F1 → Tools` (or `New-Item D:\victory-captures\go`), then trace any pixel
   offline with `victory replay <folder> --pixel x,y`.
+- **BC7 streaming cache:** `VICTORY_BC7_CACHE=0` or `off` disables the default-on
+  mip-0 cache for complete mapped BC7 texture reads. It stores tight blocks
+  under `<cache>/bc7-v1` in up to 64 one-MiB slots. A background worker loads
+  and publishes entries while uploads use ready entries only.
+  `BC7_TEXTURE_CACHE` reports hits, misses, snapshot and lookup time, staging
+  copies, miss detiling, disk preload time, elapsed time from cache startup to
+  the first hit, disk occupancy, and bytes written.
 - **Single-frame recordings:** Press `F11` to start/stop (`%LOCALAPPDATA%\revictory\captures`).
 - **F10 issue capture:** Launch with `-More @{ VICTORY_MARK_FRAME_DIR = 'D:\issue-frames' }`
   (a folder outside the repository), then press `F10` while an issue is visible: the log
