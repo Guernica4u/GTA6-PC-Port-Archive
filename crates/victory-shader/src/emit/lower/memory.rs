@@ -1998,6 +1998,24 @@ impl<'a> Lower<'a> {
             .max_by_key(|u| u.table_offset_dwords)
     }
 
+    /// An unannotated descriptor heap handle for `src` (`Source::Loaded` only),
+    /// emitted once before dynamic `image_view_flags` splits so each leaf only
+    /// runs `dx.op.annotateHandle`.
+    pub(super) fn raw_heap_handle(
+        &mut self,
+        src: &Source,
+        sampler: bool,
+    ) -> Result<Option<V>, Why> {
+        let Source::Loaded { load, first } = src else {
+            return Ok(None);
+        };
+        let index = self.heap_index(*load, *first, sampler)?;
+        let per_lane = self.x.res.waterfall.loads.contains(load);
+        Ok(Some(
+            self.s.raw_heap_handle(self.cur, index, sampler, per_lane, false),
+        ))
+    }
+
     /// A handle for the descriptor `src` read at `site`.
     pub(super) fn handle(
         &mut self,

@@ -396,6 +396,8 @@ pub(crate) struct Shader {
     pub entry: usize,
     /// Constant-index uniform heap handles hoisted into `entry` and reused across blocks.
     const_handles: HashMap<(V, bool, (u32, u32), bool), V>,
+    /// Constant-index uniform unannotated raw heap handles hoisted into `entry`.
+    const_raw_handles: HashMap<(V, bool, bool), V>,
 }
 
 impl Shader {
@@ -468,6 +470,7 @@ impl Shader {
             main,
             entry,
             const_handles: HashMap::new(),
+            const_raw_handles: HashMap::new(),
         }
     }
 
@@ -874,15 +877,16 @@ impl Shader {
         self.heap_handle_at(block, index, sampler, nonuniform, props, false)
     }
 
-    /// [`Shader::heap_handle`]; `bounded`: the index is inside the host's heap already
-    /// ([`raw_views`]).
-    pub fn heap_handle_at(
+    /// An unannotated descriptor heap handle (`dx.op.createHandleFromHeap`),
+    /// with AMD wave-first-lane uniformization and bounds clamping. Callers
+    /// attach resource properties separately via [`Shader::annotate`], letting
+    /// dynamic format/UAV branches share a single `createHandleFromHeap`.
+    pub fn raw_heap_handle(
         &mut self,
         block: usize,
         index: V,
         sampler: bool,
         nonuniform: bool,
-        props: (u32, u32),
         bounded: bool,
     ) -> V {
         // On an AMD host (`super::lower::heap_first_lane`): an index without the
@@ -902,7 +906,7 @@ impl Shader {
         };
         let hoist = matches!(index, V::Const(_)) && !nonuniform;
         if hoist
-            && let Some(&cached) = self.const_handles.get(&(index, sampler, props, bounded))
+            && let Some(&cached) = self.const_raw_handles.get(&(index, sampler, bounded))
         {
             return cached;
         }
@@ -946,6 +950,31 @@ impl Shader {
             218,
             &[clamped, s, n],
         );
+        if hoist {
+            self.const_raw_handles.insert((index, sampler, bounded), h);
+        }
+        h
+    }
+
+    /// [`Shader::heap_handle`]; `bounded`: the index is inside the host's heap already
+    /// ([`raw_views`]).
+    pub fn heap_handle_at(
+        &mut self,
+        block: usize,
+        index: V,
+        sampler: bool,
+        nonuniform: bool,
+        props: (u32, u32),
+        bounded: bool,
+    ) -> V {
+        let hoist = matches!(index, V::Const(_)) && !nonuniform;
+        if hoist
+            && let Some(&cached) = self.const_handles.get(&(index, sampler, props, bounded))
+        {
+            return cached;
+        }
+        let emit_block = if hoist { self.entry } else { block };
+        let h = self.raw_heap_handle(block, index, sampler, nonuniform, bounded);
         let annotated = self.annotate(emit_block, h, props.0, props.1);
         if hoist {
             self.const_handles.insert((index, sampler, props, bounded), annotated);
@@ -981,12 +1010,31 @@ impl Shader {
         // The clean-up, before anything is declared about the code: a
         // feature whose last use it removed must not be declared (the
         // validator compares the flags with what the code uses).
-        let passes = super::shader_opt() & super::bitcode::opt::MODULE;
+        let compute = self.threads.is_some() && self.mesh.is_none() && self.geometry.is_none();
+        let mut passes = super::shader_opt() & super::bitcode::opt::MODULE;
         if passes != 0 {
+            if !self.pixel
+                && (self.mesh.is_some() || compute)
+                && (passes & super::bitcode::opt::FOLD) != 0
+            {
+                passes |= super::bitcode::opt::SINK;
+            }
             self.m.fast_math = super::fast_math();
             self.m.threads = self.threads;
             self.m.wave_size = self.wave_size;
-            self.m.cap_heap_handle_hoist = self.pixel;
+            self.m.host_wave_min = if super::lower::host_amd()
+                || super::lower::host_rdna() != 0
+                || super::lower::host_nvidia()
+            {
+                32
+            } else {
+                0
+            };
+            self.m.sv_position_input = self
+                .pixel
+                .then(|| self.inputs.iter().position(|e| e.kind == 3).map(|id| id as u32))
+                .flatten();
+            self.m.cap_heap_handle_hoist = self.pixel || compute;
             self.m.optimise(passes);
             let used = self.m.usage();
             for (flag, used) in [
@@ -1006,6 +1054,9 @@ impl Shader {
             }
             if used.wave_ops {
                 self.flags |= flags::WAVE_OPS;
+            }
+            if used.low_precision {
+                self.flags |= flags::MIN_PRECISION | flags::NATIVE_LOW_PRECISION;
             }
         }
         // Mark the SV_Position def-use chain `!dx.precise` (with fast-math
@@ -1238,9 +1289,8 @@ impl Shader {
         }
 
         let graphics = self.threads.is_none() || self.mesh.is_some();
+        let mut view_deps: Option<Vec<u32>> = None;
         if graphics {
-            // shortcut: every output is declared to depend on every input; the
-            // exact sets need a dependence pass. Drivers read this state.
             let scalars = |els: &[SigElement]| {
                 els.iter()
                     .filter_map(|e| e.row.map(|r| r * 4 + u32::from(e.col + e.cols)))
@@ -1253,14 +1303,23 @@ impl Shader {
             if self.mesh.is_some() {
                 view.push(scalars(&self.prims));
             }
-            for _ in 0..ni {
-                for k in 0..no.div_ceil(32) {
-                    let bits = (no - 32 * k).min(32);
-                    view.push(if bits == 32 {
-                        u32::MAX
-                    } else {
-                        (1 << bits) - 1
-                    });
+            if self.mesh.is_none() && ni > 0 && no > 0 {
+                let in_sigs: Vec<_> = self.inputs.iter().map(|e| (e.row, e.col, e.cols)).collect();
+                let out_sigs: Vec<_> = self.outputs.iter().map(|e| (e.row, e.col, e.cols)).collect();
+                view_deps = self.m.view_id_deps(&in_sigs, &out_sigs);
+            }
+            if let Some(ref deps) = view_deps {
+                view.extend_from_slice(deps);
+            } else {
+                for _ in 0..ni {
+                    for k in 0..no.div_ceil(32) {
+                        let bits = (no - 32 * k).min(32);
+                        view.push(if bits == 32 {
+                            u32::MAX
+                        } else {
+                            (1 << bits) - 1
+                        });
+                    }
                 }
             }
             // A geometry shader lists four streams: the other three have
@@ -1442,6 +1501,7 @@ impl Shader {
             bindings: &bindings,
             threads: self.threads.unwrap_or_default(),
             wave_size: self.wave_size,
+            view_deps: view_deps.as_deref(),
         });
         let hash = [0u8; 20];
         let psg1 = container::signature(&self.prims, false);

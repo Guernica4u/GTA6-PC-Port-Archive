@@ -689,6 +689,9 @@ struct Lower<'a> {
     /// Who reads each value, built on the first reciprocal correction question
     /// ([`valu::Lower::rcp_quantized`]).
     rcp_readers: Option<valu::RcpReaders>,
+    /// Unmodified `v_cube{id,sc,tc,ma}_f32` outputs mapped to their post-modifier
+    /// direction triple `[x, y, z]` so `cube_coords` can bypass `cube_direction`.
+    cube_origins: HashMap<V, cube::CubeOrigin>,
 }
 
 /// Iterations after which a loop is left (per entry into it), unless
@@ -1150,6 +1153,18 @@ impl<'a> Lower<'a> {
                 // concurrency per SIMD is not halved.
                 s.wave_size = Some(32);
             }
+            if host_rdna() != 0
+                && !lds_gs::lds_bounds_forced()
+                && s.lds_dwords > 0
+                && s.lds_dwords == s.title_lds_dwords
+                && !s.lds_dwords.is_multiple_of(128)
+            {
+                let padded = s.lds_dwords.next_multiple_of(128);
+                if padded <= 8192 {
+                    s.lds_dwords = padded;
+                    s.title_lds_dwords = padded;
+                }
+            }
         }
         // The title's barriers a thread of the group may never reach, which
         // leaves the others waiting on the host: those in blocks some lanes
@@ -1191,6 +1206,17 @@ impl<'a> Lower<'a> {
             s.threads = Some([ms.threads, 1, 1]);
             s.lds_dwords = ms.lds_bytes.div_ceil(4);
             s.title_lds_dwords = s.lds_dwords;
+            if host_rdna() != 0
+                && !lds_gs::lds_bounds_forced()
+                && s.lds_dwords > 0
+                && !s.lds_dwords.is_multiple_of(128)
+            {
+                let padded = s.lds_dwords.next_multiple_of(128);
+                if padded <= 8192 {
+                    s.lds_dwords = padded;
+                    s.title_lds_dwords = padded;
+                }
+            }
             s.mesh = Some(super::shader::Mesh {
                 max_vertices: ms.max_vertices,
                 max_primitives: ms.max_primitives,
@@ -1388,6 +1414,7 @@ impl<'a> Lower<'a> {
             rq_handles: HashMap::new(),
             rq_slot_handles: HashMap::new(),
             rq_merge_phis: HashMap::new(),
+            cube_origins: HashMap::new(),
         }
     }
 

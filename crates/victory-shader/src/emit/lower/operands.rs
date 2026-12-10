@@ -788,7 +788,10 @@ impl<'a> Lower<'a> {
             // so no plain product of two finite factors (0 times -1 is -0).
             // A value times itself is never -0. (Lesloo/longroad 630bdb4.)
             let exact = form == LegacyMul::Exact && bits & super::super::rdna::ZERO_SIGN != 0;
-            if a == b || !exact && (fa && fb || not_zero(self, a) || not_zero(self, b)) {
+            if a == b
+                || self.s.m.strip(a) == self.s.m.strip(b)
+                || !exact && (fa && fb || not_zero(self, a) || not_zero(self, b))
+            {
                 if fm != 0 {
                     self.s.m.set_flags(m, fm);
                 }
@@ -826,7 +829,11 @@ impl<'a> Lower<'a> {
                     let bz = self.s.m.cmp(c, pred::OEQ, b, zero);
                     let z = self.s.m.bin(c, Bin::Or, az, bz);
                     self.s.zero_tests += 1;
-                    return self.s.m.select(c, z, zero, m);
+                    let r = self.s.m.select(c, z, zero, m);
+                    if !exact && let V::Inst(i) = r {
+                        self.s.m.legacy.insert(i);
+                    }
+                    return r;
                 }
                 _ => {
                     let (a, b) = (self.unary(6, a), self.unary(6, b));
@@ -835,7 +842,11 @@ impl<'a> Lower<'a> {
             };
             let z = self.s.m.cmp(c, pred::OEQ, asked, zero);
             self.s.zero_tests += 1;
-            return self.s.m.select(c, z, zero, m);
+            let r = self.s.m.select(c, z, zero, m);
+            if !exact && let V::Inst(i) = r {
+                self.s.m.legacy.insert(i);
+            }
+            return r;
         }
         let m = self.s.m.bin(c, Bin::Mul, a, b);
         let zero = self.s.m.f32(0);
@@ -1737,30 +1748,6 @@ impl<'a> Lower<'a> {
             111,
             &[],
         )
-    }
-
-    /// `x` of lane `src` (in this lane's quad) through quad reads, whose
-    /// lane must be a constant.
-    pub(super) fn quad_pick(&mut self, x: V, src: V) -> V {
-        self.s.flags |= flags::WAVE_OPS;
-        let c = self.cur;
-        let three = self.s.m.i32(3);
-        let q = self.s.m.bin(c, Bin::And, src, three);
-        let mut r = x;
-        for n in 0..4 {
-            let kn = self.s.m.i32(n);
-            let read = self.s.op(
-                c,
-                "quadReadLaneAt.i32",
-                Attr::NoUnwind,
-                self.s.t.i32,
-                122,
-                &[x, kn],
-            );
-            let is = self.s.m.cmp(c, pred::EQ, q, kn);
-            r = self.s.m.select(c, is, read, r);
-        }
-        r
     }
 
     /// Whether a quad-local read takes its lane with the host's quad

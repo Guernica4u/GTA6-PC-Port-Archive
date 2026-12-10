@@ -961,3 +961,96 @@ fn first_thread_constant_lds_init_lowers_and_validates() {
         v.validate(&mut s.dxil).expect("first_thread_init DXIL validates");
     }
 }
+
+#[cfg(windows)]
+fn dump_test_dxil(container: &[u8]) -> Option<String> {
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let dxc = match std::env::var_os("VICTORY_PC_DXC") {
+        Some(p) => std::path::PathBuf::from(p),
+        None => super::super::validator::Validator::default_path()?.with_file_name("dxc.exe"),
+    };
+    if !dxc.exists() {
+        return None;
+    }
+    let seq = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let file = std::env::temp_dir().join(format!(
+        "victory-mesh-test-{}-{seq}.dxil",
+        std::process::id()
+    ));
+    std::fs::write(&file, container).ok()?;
+    let out = std::process::Command::new(dxc).arg("-dumpbin").arg(&file).output().ok()?;
+    let _ = std::fs::remove_file(&file);
+    assert!(out.status.success(), "dxc -dumpbin failed: {}", String::from_utf8_lossy(&out.stderr));
+    Some(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+
+#[test]
+fn v_cvt_u32_f32_elides_redundant_nan_check_while_i32_keeps_it() {
+    use crate::native::ComputeIo;
+    let lower_cvt = |cvt_op: u32| -> Lowered {
+        let words = [
+            cvt_op,      // v_cvt_{u32,i32}_f32 v0, s0
+            0x7E02_0280, // v_mov_b32 v1, 0
+            0xD834_0000, 0x0000_0001, // ds_write_b32 v1, v0
+            S_ENDPGM,
+        ];
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: true,
+            vgprs: 4,
+            layout: vec![root(RootType::Constants, 0, 0)],
+            used: vec![],
+            io: StageIo::Cs(ComputeIo {
+                threads: [64, 1, 1],
+                rsrc2: 1 << 15,
+            }),
+            code,
+        };
+        let p = ir::build(&native.code, true, 4).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let io = io::raise(&p, &native).unwrap();
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+        let mut lowered = lower(&Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: vec![],
+            outputs: vec![],
+            prims: vec![],
+            mesh_stride: 0,
+        })
+        .expect("cvt shader lowers");
+        #[cfg(windows)]
+        {
+            if let Some(p) = super::super::validator::Validator::default_path()
+                && let Ok(mut v) = super::super::validator::Validator::load(Some(&p))
+            {
+                v.validate(&mut lowered.dxil).expect("dxil validation");
+            }
+        }
+        lowered
+    };
+    let u32_cvt = lower_cvt(0x7E00_0E00); // v_cvt_u32_f32 v0, s0
+    let i32_cvt = lower_cvt(0x7E00_1000); // v_cvt_i32_f32 v0, s0
+    #[cfg(windows)]
+    {
+        if let Some(ll) = dump_test_dxil(&u32_cvt.dxil) {
+            assert!(
+                !ll.contains("2139095040"),
+                "v_cvt_u32_f32 should rely on FMax(NaN, 0.0) == 0.0 instead of bit-level NaN check:\n{ll}"
+            );
+            assert!(ll.contains("fptoui float"), "expected fptoui in DXIL:\n{ll}");
+        }
+        if let Some(ll) = dump_test_dxil(&i32_cvt.dxil) {
+            assert!(
+                ll.contains("2139095040"),
+                "v_cvt_i32_f32 must retain NaN -> 0.0 check:\n{ll}"
+            );
+            assert!(ll.contains("fptosi float"), "expected fptosi in DXIL:\n{ll}");
+        }
+    }
+}

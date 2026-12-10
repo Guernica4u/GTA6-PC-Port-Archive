@@ -372,46 +372,51 @@ impl<'a> Lower<'a> {
                 || offset & 0x1C == 0x1C && offset & 0x380 == 0 && offset >> 10 & 0x1F < 4;
             // Mesh: host quads are threads 4n..4n+3 of a 1D group, as the
             // console's, so quad-local swizzles read through quad operations.
+            // Compute with `console_lanes`: wave lanes 4n..4n+3 are host quads
+            // too, so quad-local swizzles lower directly to `quadOp`/`quadReadLaneAt`
+            // (single-cycle RDNA DPP/swizzle instead of `waveReadLaneAt` + lane math).
             let mesh_quad = self.s.mesh.is_some() && quad;
+            let compute_quad = self.s.threads.is_some_and(|[x, y, z]| (x * y * z) % 4 == 0)
+                && self.s.mesh.is_none()
+                && quad
+                && self.exchange.as_ref().is_none_or(|e| e.1);
             if !mesh_quad {
                 self.cross_lane(quad)?;
             }
             // The source sits in the address field.
             let x = self.vgprs(inst, addr.as_ref().ok_or("a swizzle source")?, 1)?[0];
-            let lane = self.lane_index();
-            let k = |l: &mut Self, v: u32| l.s.m.i32(v);
-            let src = if offset & 0x8000 != 0 {
-                let (three, one) = (k(self, 3), k(self, 1));
-                let sel = self.s.m.bin(c, Bin::And, lane, three);
-                let sh = self.s.m.bin(c, Bin::Shl, sel, one);
-                let pattern = k(self, offset & 0xFF);
-                let pick = self.s.m.bin(c, Bin::LShr, pattern, sh);
-                let pick = self.s.m.bin(c, Bin::And, pick, three);
-                let not3 = k(self, !3);
-                let base = self.s.m.bin(c, Bin::And, lane, not3);
-                self.s.m.bin(c, Bin::Or, base, pick)
-            } else {
-                let and = k(self, offset & 0x1F | !0x1F);
-                let or = k(self, offset >> 5 & 0x1F);
-                let xor = k(self, offset >> 10 & 0x1F);
-                let t = self.s.m.bin(c, Bin::And, lane, and);
-                let t = self.s.m.bin(c, Bin::Or, t, or);
-                self.s.m.bin(c, Bin::Xor, t, xor)
-            };
-            let r = if mesh_quad {
-                self.quad_pick(x, src)
-            } else if self.helpers_read(quad) {
+            let r = if mesh_quad || compute_quad || self.helpers_read(quad) {
                 let lanes = if offset & 0x8000 != 0 {
                     [0, 1, 2, 3].map(|i| (offset >> (2 * i) & 3) as u8)
                 } else {
                     [0, 1, 2, 3].map(|i| ((i & offset | offset >> 5 & 3) ^ offset >> 10 & 3) as u8 & 3)
                 };
-                if quad_guard_swizzle_on() {
+                if self.helpers_read(quad) && quad_guard_swizzle_on() {
                     self.quad_read_guarded(x, lanes)
                 } else {
                     self.quad_read(x, lanes)
                 }
             } else {
+                let lane = self.lane_index();
+                let k = |l: &mut Self, v: u32| l.s.m.i32(v);
+                let src = if offset & 0x8000 != 0 {
+                    let (three, one) = (k(self, 3), k(self, 1));
+                    let sel = self.s.m.bin(c, Bin::And, lane, three);
+                    let sh = self.s.m.bin(c, Bin::Shl, sel, one);
+                    let pattern = k(self, offset & 0xFF);
+                    let pick = self.s.m.bin(c, Bin::LShr, pattern, sh);
+                    let pick = self.s.m.bin(c, Bin::And, pick, three);
+                    let not3 = k(self, !3);
+                    let base = self.s.m.bin(c, Bin::And, lane, not3);
+                    self.s.m.bin(c, Bin::Or, base, pick)
+                } else {
+                    let and = k(self, offset & 0x1F | !0x1F);
+                    let or = k(self, offset >> 5 & 0x1F);
+                    let xor = k(self, offset >> 10 & 0x1F);
+                    let t = self.s.m.bin(c, Bin::And, lane, and);
+                    let t = self.s.m.bin(c, Bin::Or, t, or);
+                    self.s.m.bin(c, Bin::Xor, t, xor)
+                };
                 self.read_lane(x, src)
             };
             let reg = dst_reg.ok_or("a swizzle result")?;

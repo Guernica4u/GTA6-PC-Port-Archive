@@ -13,6 +13,16 @@ use std::collections::{HashMap, HashSet};
 
 use super::{Bin, Cast, Fields, Inst, Lower, Operand, Reg, Site, Source, V, Value, pred};
 
+/// Provenance of an unmodified `v_cube{id,sc,tc,ma}_f32` instruction, carrying
+/// its post-modifier `[x, y, z]` float direction operands.
+#[derive(Clone, Copy)]
+pub(super) enum CubeOrigin {
+    Id([V; 3]),
+    Sc([V; 3]),
+    Tc([V; 3]),
+    Ma([V; 3]),
+}
+
 thread_local! {
     /// The resource kinds (DXIL's) the console compiler noted for some of
     /// the program's descriptor loads, by the load's byte offset in the code
@@ -89,6 +99,9 @@ impl Lower<'_> {
     /// A sample's coordinates as the host takes them, for a cube (kind 5)
     /// or a cube array (9); others are left.
     pub(super) fn cube_coords(&mut self, kind: u32, cs: &mut [V], level_query: bool) {
+        if (kind == 5 || kind == 9) && self.try_direct_cube_coords(kind, cs, level_query) {
+            return;
+        }
         match kind {
             5 => {
                 let dir = self.cube_direction(cs[0], cs[1], cs[2]);
@@ -96,6 +109,95 @@ impl Lower<'_> {
             }
             9 => self.cube_array_coords(cs, level_query),
             _ => {}
+        }
+    }
+
+    /// Bypasses the ~87-op `cube_direction(v_cube{id,sc,tc,ma}(x, y, z))`
+    /// round-trip when `(cs[0], cs[1], cs[2])` come directly from the console
+    /// compiler's unmodified cubemap projection (`sc/|ma| + 1.5`, `tc/|ma| + 1.5`,
+    /// `face` [or `face + 8 * rounded_slice`]), passing `[x, y, z]` (and `slice`)
+    /// directly to host hardware cubemap sampling.
+    fn try_direct_cube_coords(&mut self, kind: u32, cs: &mut [V], level_query: bool) -> bool {
+        const ONE_HALF: u32 = 0x3fc0_0000;
+        const EIGHT: u32 = 0x4100_0000;
+        let same_dir = |a: [V; 3], b: [V; 3]| -> bool {
+            self.s.m.same_float_expr(a[0], b[0], 3)
+                && self.s.m.same_float_expr(a[1], b[1], 3)
+                && self.s.m.same_float_expr(a[2], b[2], 3)
+        };
+        let match_face_uv = |coord: V, want_sc: bool| -> Option<[V; 3]> {
+            let (a, b, addend) = self.s.m.match_fmad_or_add_mul(coord)?;
+            if self.s.m.float_bits(addend) != Some(ONE_HALF) {
+                return None;
+            }
+            for (cand_uv, cand_rcp) in [(a, b), (b, a)] {
+                let uv_origin = self.cube_origins.get(&self.s.m.strip_bitcasts(cand_uv)).copied();
+                let dir_uv = match (want_sc, uv_origin) {
+                    (true, Some(CubeOrigin::Sc(d))) => d,
+                    (false, Some(CubeOrigin::Tc(d))) => d,
+                    _ => continue,
+                };
+                let Some(ma) = self.s.m.match_rcp_abs(cand_rcp) else {
+                    continue;
+                };
+                if let Some(CubeOrigin::Ma(dir_ma)) = self.cube_origins.get(&ma).copied()
+                    && same_dir(dir_uv, dir_ma)
+                {
+                    return Some(dir_uv);
+                }
+            }
+            None
+        };
+        let Some(dir_s) = match_face_uv(cs[0], true) else {
+            return false;
+        };
+        let Some(dir_t) = match_face_uv(cs[1], false) else {
+            return false;
+        };
+        if !same_dir(dir_s, dir_t) {
+            return false;
+        }
+        let face_raw = self.s.m.strip_bitcasts(cs[2]);
+        match kind {
+            5 => {
+                if let Some(CubeOrigin::Id(dir_id)) = self.cube_origins.get(&face_raw).copied()
+                    && same_dir(dir_s, dir_id)
+                {
+                    cs[..3].copy_from_slice(&dir_s);
+                    return true;
+                }
+                false
+            }
+            9 => {
+                let slice = if let Some(CubeOrigin::Id(dir_id)) =
+                    self.cube_origins.get(&face_raw).copied()
+                    && same_dir(dir_s, dir_id)
+                {
+                    Some(self.s.m.f32(0))
+                } else if let Some((a, b, addend)) = self.s.m.match_fmad_or_add_mul(face_raw)
+                    && let Some(CubeOrigin::Id(dir_id)) =
+                        self.cube_origins.get(&self.s.m.strip_bitcasts(addend)).copied()
+                    && same_dir(dir_s, dir_id)
+                {
+                    let raw_slice = if self.s.m.float_bits(a) == Some(EIGHT) {
+                        Some(b)
+                    } else if self.s.m.float_bits(b) == Some(EIGHT) {
+                        Some(a)
+                    } else {
+                        None
+                    };
+                    raw_slice.filter(|&sl| self.s.m.is_exact_int_float(sl))
+                } else {
+                    None
+                };
+                let Some(slice) = slice else {
+                    return false;
+                };
+                cs[..3].copy_from_slice(&dir_s);
+                cs[3] = if level_query { self.s.m.undef(self.s.t.f32) } else { slice };
+                true
+            }
+            _ => false,
         }
     }
 

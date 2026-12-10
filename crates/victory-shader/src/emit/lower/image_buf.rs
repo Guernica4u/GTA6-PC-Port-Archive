@@ -605,15 +605,19 @@ impl<'a> Lower<'a> {
                 let mut vals = Vec::with_capacity(4);
                 for (k, &v) in raw_vs.iter().enumerate() {
                     vals.push(if *d16 {
-                        let mut x = l.i32_of(v)?;
-                        if k % 2 == 1 {
-                            let k16 = l.s.m.i32(16);
-                            x = l.s.m.bin(l.cur, Bin::LShr, x, k16);
-                        }
-                        let f32t = l.s.t.f32;
-                        let f = l
-                            .s
-                            .op(l.cur, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[x]);
+                        let f = if l.native_f16_on()
+                            && let Some(h) = l.f16_vals.get(&v).and_then(|p| p[k % 2])
+                        {
+                            l.s.m.cast(l.cur, Cast::FpExt, h, l.s.t.f32)
+                        } else {
+                            let mut x = l.i32_of(v)?;
+                            if k % 2 == 1 {
+                                let k16 = l.s.m.i32(16);
+                                x = l.s.m.bin(l.cur, Bin::LShr, x, k16);
+                            }
+                            let f32t = l.s.t.f32;
+                            l.s.op(l.cur, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[x])
+                        };
                         l.scrub_nan_stored(f)
                     } else {
                         let known = l.floats.contains_key(&v);
@@ -627,6 +631,7 @@ impl<'a> Lower<'a> {
             if let Some((is_int, is_signed, _)) = view_flags {
                 let at = self.begin_guarded(guard);
                 let head = self.cur;
+                let raw_h = self.raw_heap_handle(src, false)?;
                 let int_bb = self.s.m.new_block();
                 let sint_bb = self.s.m.new_block();
                 let uint_bb = self.s.m.new_block();
@@ -639,31 +644,40 @@ impl<'a> Lower<'a> {
                 // R16_UINT values 0..65535) are never flushed to zero and NaN
                 // bit patterns in R32_UINT are never scrubbed.
                 self.cur = int_bb;
-                let mut int_vals = Vec::with_capacity(4);
+                let mut int_raw = Vec::with_capacity(4);
                 for (k, &v) in raw_vs.iter().enumerate() {
                     let mut x = self.i32_of(v)?;
-                    if *d16 {
-                        if k % 2 == 1 {
-                            let k16 = self.s.m.i32(16);
-                            x = self.s.m.bin(int_bb, Bin::LShr, x, k16);
-                        }
-                        let (k16, low) = (self.s.m.i32(16), self.s.m.i32(0xFFFF));
-                        let zero_ext = self.s.m.bin(int_bb, Bin::And, x, low);
-                        let up = self.s.m.bin(int_bb, Bin::Shl, x, k16);
-                        let sign_ext = self.s.m.bin(int_bb, Bin::AShr, up, k16);
-                        x = self.s.m.select(int_bb, is_signed, sign_ext, zero_ext);
+                    if *d16 && k % 2 == 1 {
+                        let k16 = self.s.m.i32(16);
+                        x = self.s.m.bin(int_bb, Bin::LShr, x, k16);
                     }
-                    int_vals.push(x);
+                    int_raw.push(x);
                 }
                 self.s.m.terminate(int_bb, Term::CondBr(is_signed, sint_bb, uint_bb));
 
                 let void = self.s.t.void;
-                for (bb, comp) in [(sint_bb, 0x404), (uint_bb, 0x405)] {
+                for (bb, comp, signed_leaf) in [(sint_bb, 0x404, true), (uint_bb, 0x405, false)] {
                     self.cur = bb;
-                    let h = self.handle(site, src, false, (kind | 0x1000 | rov, comp))?;
+                    let h = match raw_h {
+                        Some(rh) => self.s.annotate(bb, rh, kind | 0x1000 | rov, comp),
+                        None => self.handle(site, src, false, (kind | 0x1000 | rov, comp))?,
+                    };
                     let mut args = vec![h];
                     args.extend(&cs);
-                    args.extend(&int_vals);
+                    if *d16 {
+                        let (k16, low) = (self.s.m.i32(16), self.s.m.i32(0xFFFF));
+                        for &x in &int_raw {
+                            let ext = if signed_leaf {
+                                let up = self.s.m.bin(bb, Bin::Shl, x, k16);
+                                self.s.m.bin(bb, Bin::AShr, up, k16)
+                            } else {
+                                self.s.m.bin(bb, Bin::And, x, low)
+                            };
+                            args.push(ext);
+                        }
+                    } else {
+                        args.extend(&int_raw);
+                    }
                     args.push(self.s.m.i8(0xF));
                     self.s
                         .op(bb, "textureStore.i32", Attr::NoUnwind, void, 67, &args);
@@ -672,7 +686,10 @@ impl<'a> Lower<'a> {
 
                 self.cur = flt_bb;
                 let flt_vals = emit_flt_vals(self)?;
-                let h = self.handle(site, src, false, props)?;
+                let h = match raw_h {
+                    Some(rh) => self.s.annotate(flt_bb, rh, props.0, props.1),
+                    None => self.handle(site, src, false, props)?,
+                };
                 let mut args = vec![h];
                 args.extend(&cs);
                 args.extend(flt_vals);
@@ -744,13 +761,17 @@ impl<'a> Lower<'a> {
                 let srv_mip = addr_val(self, 0)?;
                 let iu = self.s.m.undef(i32t);
                 let head = self.cur;
+                let raw_h = self.raw_heap_handle(src, false)?;
                 let uav_bb = self.s.m.new_block();
                 let srv_bb = self.s.m.new_block();
                 let join_bb = self.s.m.new_block();
                 self.s.m.terminate(head, Term::CondBr(is_uav, uav_bb, srv_bb));
 
                 self.cur = uav_bb;
-                let h_uav = self.handle(site, src, false, (kind | 0x1000, 0x409))?;
+                let h_uav = match raw_h {
+                    Some(rh) => self.s.annotate(uav_bb, rh, kind | 0x1000, 0x409),
+                    None => self.handle(site, src, false, (kind | 0x1000, 0x409))?,
+                };
                 let d_uav = self
                     .s
                     .op(uav_bb, "getDimensions", Attr::ReadOnly, dims, 72, &[h_uav, iu]);
@@ -767,7 +788,10 @@ impl<'a> Lower<'a> {
                 self.s.m.terminate(uav_bb, Term::Br(join_bb));
 
                 self.cur = srv_bb;
-                let h_srv = self.handle(site, src, false, props)?;
+                let h_srv = match raw_h {
+                    Some(rh) => self.s.annotate(srv_bb, rh, props.0, props.1),
+                    None => self.handle(site, src, false, props)?,
+                };
                 let d_srv = self
                     .s
                     .op(srv_bb, "getDimensions", Attr::ReadOnly, dims, 72, &[h_srv, srv_mip]);
@@ -848,11 +872,16 @@ impl<'a> Lower<'a> {
                 };
                 let i32t = self.s.t.i32;
                 let res_ret_i32 = self.s.m.named_struct("dx.types.ResRet.i32", vec![i32t; 5]);
+                let head = self.cur;
+                let raw_h = self.raw_heap_handle(src, false)?;
                 let join_bb = self.s.m.new_block();
                 let emit_leaf = |l: &mut Self, bb: usize, leaf_uav: bool, comp: u32| -> Result<Vec<V>, Why> {
                     l.cur = bb;
                     let prop_kind = if leaf_uav { kind | 0x1000 | uav_rov } else { kind };
-                    let h = l.handle(site, src, false, (prop_kind, comp))?;
+                    let h = match raw_h {
+                        Some(rh) => l.s.annotate(bb, rh, prop_kind, comp),
+                        None => l.handle(site, src, false, (prop_kind, comp))?,
+                    };
                     let mip = if let Some(m) = mip_arg {
                         m
                     } else if leaf_uav {
@@ -906,7 +935,6 @@ impl<'a> Lower<'a> {
                     l.s.m.terminate(bb, Term::Br(join_bb));
                     Ok(out)
                 };
-                let head = self.cur;
                 let int_bb = self.s.m.new_block();
                 let flt_bb = self.s.m.new_block();
                 self.s.m.terminate(head, Term::CondBr(is_int, int_bb, flt_bb));
@@ -1061,12 +1089,25 @@ impl<'a> Lower<'a> {
             let coord_base = first + 2 * deriv_regs;
             let mut cs = vec![fu; 4];
             // With a16, sampling coordinates, gradients, LOD and clamp are f16.
-            let to_float = |l: &mut Self, x: V| {
+            let addr_packed_f32 = |l: &mut Self, base_reg: usize, k: usize| -> Result<V, Why> {
+                let reg_idx = base_reg + if *a16 { k / 2 } else { k };
+                let r = *regs.get(reg_idx).ok_or("an image address")?;
+                let v = inst.read(Reg::V(r)).ok_or("an image address")?;
                 if *a16 {
+                    if l.native_f16_on()
+                        && let Some(h) = l.f16_vals.get(&v).and_then(|p| p[k % 2])
+                    {
+                        return Ok(l.s.m.cast(l.cur, Cast::FpExt, h, l.s.t.f32));
+                    }
+                    let mut x = l.i32_of(v)?;
+                    if k % 2 == 1 {
+                        let k16 = l.s.m.i32(16);
+                        x = l.s.m.bin(l.cur, Bin::LShr, x, k16);
+                    }
                     let f = l.s.t.f32;
-                    l.s.op(l.cur, "legacyF16ToF32", Attr::ReadNone, f, 131, &[x])
+                    Ok(l.s.op(l.cur, "legacyF16ToF32", Attr::ReadNone, f, 131, &[x]))
                 } else {
-                    l.as_float(x)
+                    l.float_of(v)
                 }
             };
             if (kind == 5 || kind == 9) && *unorm {
@@ -1077,8 +1118,7 @@ impl<'a> Lower<'a> {
             // (A cube's takes its face: the host's direction is all three.)
             let read = if op == 81 && kind != 5 && kind != 9 { spatial } else { coords };
             for (k, slot) in cs.iter_mut().enumerate().take(read) {
-                let x = addr_packed(self, coord_base, k)?;
-                *slot = to_float(self, x);
+                *slot = addr_packed_f32(self, coord_base, k)?;
             }
             self.cube_coords(kind, &mut cs, op == 81);
             if *unorm {
@@ -1139,8 +1179,7 @@ impl<'a> Lower<'a> {
             let mut args = vec![h, sh];
             args.extend(&cs);
             let clamp = if has_cl {
-                let x = addr_packed(self, coord_base, coords)?;
-                to_float(self, x)
+                addr_packed_f32(self, coord_base, coords)?
             } else {
                 fu
             };
@@ -1248,14 +1287,7 @@ impl<'a> Lower<'a> {
                 61 => {
                     // With a16 the bias is an f16 in the low half of its
                     // word (the word is whole, the value is not).
-                    let bias = addr_u32(self, usize::from(offset_word))?;
-                    let bias = if *a16 {
-                        let low = self.s.m.i32(0xFFFF);
-                        let bias = self.s.m.bin(c, Bin::And, bias, low);
-                        to_float(self, bias)
-                    } else {
-                        self.as_float(bias)
-                    };
+                    let bias = addr_packed_f32(self, usize::from(offset_word), 0)?;
                     args.extend(&os);
                     if self.s.pixel {
                         args.extend([bias, clamp]);
@@ -1284,8 +1316,7 @@ impl<'a> Lower<'a> {
                     for (axis, slot) in len.iter_mut().enumerate() {
                         let mut sum = self.s.m.f32(0);
                         for k in 0..2 {
-                            let x = addr_packed(self, first + axis * deriv_regs, k)?;
-                            let x = to_float(self, x);
+                            let x = addr_packed_f32(self, first + axis * deriv_regs, k)?;
                             let sq = self.s.m.bin(c, Bin::Mul, x, x);
                             sum = self.s.m.bin(c, Bin::Add, sum, sq);
                         }
@@ -1316,10 +1347,8 @@ impl<'a> Lower<'a> {
                 63 => {
                     let mut g = vec![fu; 6];
                     for k in 0..spatial {
-                        let x = addr_packed(self, first, k)?;
-                        g[k] = to_float(self, x);
-                        let y = addr_packed(self, first + deriv_regs, k)?;
-                        g[3 + k] = to_float(self, y);
+                        g[k] = addr_packed_f32(self, first, k)?;
+                        g[3 + k] = addr_packed_f32(self, first + deriv_regs, k)?;
                     }
                     args.extend(&os);
                     args.extend(g);
@@ -1341,8 +1370,7 @@ impl<'a> Lower<'a> {
                 }
                 62 => {
                     let lod = if name == "image_sample_l" {
-                        let x = addr_packed(self, coord_base, coords)?;
-                        to_float(self, x)
+                        addr_packed_f32(self, coord_base, coords)?
                     } else {
                         self.s.m.f32(0)
                     };
@@ -1378,8 +1406,7 @@ impl<'a> Lower<'a> {
                         // shortcut: the level is rounded to a whole one and
                         // coordinates past the edge are clamped, whatever
                         // the sampler says.
-                        let lod = addr_packed(self, coord_base, coords)?;
-                        let lod = to_float(self, lod);
+                        let lod = addr_packed_f32(self, coord_base, coords)?;
                         let (i32t, f32t) = (self.s.t.i32, self.s.t.f32);
                         let zero = self.s.m.f32(0);
                         let lod = self.binary(35, lod, zero); // maximum
@@ -1389,7 +1416,7 @@ impl<'a> Lower<'a> {
                         let d = self
                             .s
                             .op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[h, mip]);
-                        let half = self.s.m.f32(0.5f32.to_bits());
+                        let neg_half = self.s.m.f32((-0.5f32).to_bits());
                         let neg64 = self.s.m.f32((-64.0f32).to_bits());
                         let pos65k = self.s.m.f32(65536.0f32.to_bits());
                         let zero_i = self.s.m.i32(0);
@@ -1398,8 +1425,7 @@ impl<'a> Lower<'a> {
                         for k in 0..2 {
                             let n_i = self.s.m.extract(c, d, k as u32);
                             let n_f = self.s.m.cast(c, Cast::UiToFp, n_i, f32t);
-                            let t = self.s.m.bin(c, Bin::Mul, cs[k], n_f);
-                            let t = self.s.m.bin(c, Bin::Sub, t, half);
+                            let t = self.fmad(cs[k], n_f, neg_half);
                             let base_f = self.unary(27, t); // round down (floor)
                             // Pre-clamp to [-64, 65536] before FpToSi: exact for all 6-bit signed
                             // offsets in [-32, 31], all D3D12 texture sizes <= 16384, NaN (-> 0),
@@ -1442,6 +1468,8 @@ impl<'a> Lower<'a> {
             }
         };
         let mut xs = Vec::new();
+        // Refresh `c` in case `call_sample` merged a dynamic `sampler_choice`.
+        let c = self.cur;
         for ch in channels {
             let x = match gathered {
                 Some(g) => g[ch as usize],
@@ -1457,6 +1485,20 @@ impl<'a> Lower<'a> {
                 self.as_int(x)
             });
         }
+        let d16_halves: Option<Vec<[Option<V>; 2]>> = if *d16 && self.native_f16_on() {
+            let hs: Vec<V> = xs.iter().map(|&x| self.i32_low16_to_half(x)).collect();
+            let zero_h = self.s.m.f16(0);
+            Some(
+                hs.chunks(2)
+                    .map(|p| match *p {
+                        [lo, hi] => [Some(lo), Some(hi)],
+                        _ => [Some(p[0]), Some(zero_h)],
+                    })
+                    .collect(),
+            )
+        } else {
+            None
+        };
         if *d16 {
             // Two channels per VGPR, low half first (an odd last high half 0).
             let k16 = self.s.m.i32(16);
@@ -1472,7 +1514,30 @@ impl<'a> Lower<'a> {
                 .collect();
         }
         for (k, x) in xs.into_iter().enumerate() {
-            self.write(inst, Reg::V(reg + k as u8), x, guard);
+            let dst_reg = Reg::V(reg + k as u8);
+            let old_pair = inst.read(dst_reg).and_then(|o| self.f16_vals.get(&o).copied());
+            self.write(inst, dst_reg, x, guard);
+            if let Some(ref pairs) = d16_halves
+                && let Some(new) = inst.write(dst_reg)
+            {
+                let pair = match guard {
+                    None => pairs[k],
+                    Some(g) => {
+                        let mut out = [None, None];
+                        for j in 0..2 {
+                            if let (Some(nh), Some(oh)) = (pairs[k][j], old_pair.and_then(|p| p[j])) {
+                                let sel = self.s.m.select(c, g, nh, oh);
+                                self.s.m.tag(sel, Tag::Guard);
+                                out[j] = Some(sel);
+                            }
+                        }
+                        out
+                    }
+                };
+                if pair[0].is_some() || pair[1].is_some() {
+                    self.f16_vals.insert(new, pair);
+                }
+            }
         }
         Ok(())
     }
@@ -1861,17 +1926,29 @@ impl<'a> Lower<'a> {
                 // picks from the heap, not of those in its tables; and the
                 // handle stays a float one, whose bits the drivers pass.
                 let integer = if typed { self.integer_view(src)? } else { None };
+                let dreg = match data {
+                    Some(Operand::Vector { reg, .. }) => Some(*reg),
+                    _ => None,
+                };
                 let mut wide = Vec::new();
                 for k in 0..count {
+                    let raw_v = dreg.and_then(|r| inst.read(Reg::V(r + (k / 2) as u8)));
                     let mut x = vals[(k / 2) as usize];
                     if k % 2 == 1 {
                         let k16 = self.s.m.i32(16);
                         x = self.s.m.bin(c, Bin::LShr, x, k16);
                     }
-                    let f32t = self.s.t.f32;
-                    let f = self
-                        .s
-                        .op(c, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[x]);
+                    let f = if self.native_f16_on()
+                        && let Some(h) = raw_v
+                            .and_then(|v| self.f16_vals.get(&v))
+                            .and_then(|p| p[(k % 2) as usize])
+                    {
+                        self.s.m.cast(c, Cast::FpExt, h, self.s.t.f32)
+                    } else {
+                        let f32t = self.s.t.f32;
+                        self.s
+                            .op(c, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[x])
+                    };
                     let mut w = self.as_int(f);
                     if let Some((int, signed)) = integer {
                         let (k16, low) = (self.s.m.i32(16), self.s.m.i32(0xFFFF));
@@ -2023,6 +2100,7 @@ impl<'a> Lower<'a> {
             let i32t = self.s.t.i32;
             for k in 0..count.div_ceil(2) {
                 let mut x = None;
+                let mut pair_i = [None; 2];
                 for ch in (2 * k..(2 * k + 2).min(count)).rev() {
                     let f = self.s.m.extract(c, r, ch);
                     let mut h = self
@@ -2034,6 +2112,7 @@ impl<'a> Lower<'a> {
                         let low = self.s.m.bin(c, Bin::And, bits, low);
                         h = self.s.m.select(c, int, low, h);
                     }
+                    pair_i[(ch - 2 * k) as usize] = Some(h);
                     x = Some(match x {
                         Some(hi) => {
                             let hi = self.s.m.bin(c, Bin::Shl, hi, k16);
@@ -2042,7 +2121,36 @@ impl<'a> Lower<'a> {
                         None => h,
                     });
                 }
-                self.write(inst, Reg::V(reg + k as u8), x.expect("a channel"), guard);
+                let dst_reg = Reg::V(reg + k as u8);
+                let old_pair = inst.read(dst_reg).and_then(|o| self.f16_vals.get(&o).copied());
+                self.write(inst, dst_reg, x.expect("a channel"), guard);
+                if integer.is_none()
+                    && self.native_f16_on()
+                    && let Some(new) = inst.write(dst_reg)
+                {
+                    let zero_h = self.s.m.f16(0);
+                    let new_pair = [
+                        pair_i[0].map(|v| self.i32_low16_to_half(v)),
+                        Some(pair_i[1].map_or(zero_h, |v| self.i32_low16_to_half(v))),
+                    ];
+                    let pair = match guard {
+                        None => new_pair,
+                        Some(g) => {
+                            let mut out = [None, None];
+                            for j in 0..2 {
+                                if let (Some(nh), Some(oh)) = (new_pair[j], old_pair.and_then(|p| p[j])) {
+                                    let sel = self.s.m.select(c, g, nh, oh);
+                                    self.s.m.tag(sel, Tag::Guard);
+                                    out[j] = Some(sel);
+                                }
+                            }
+                            out
+                        }
+                    };
+                    if pair[0].is_some() || pair[1].is_some() {
+                        self.f16_vals.insert(new, pair);
+                    }
+                }
             }
             return Ok(());
         }

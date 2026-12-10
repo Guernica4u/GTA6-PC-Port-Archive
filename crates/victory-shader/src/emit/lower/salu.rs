@@ -344,6 +344,71 @@ impl<'a> Lower<'a> {
                 "s_lshl_b64" | "s_lshr_b64" | "s_ashr_i64" => {
                     let (a, b) = (half(self, 0, 0)?, half(self, 0, 1)?);
                     let n = src32(self, 1)?;
+                    if let Some((_, nv)) = self.s.m.int_k(n) {
+                        // Constant 64-bit scalar shift: pure `i32` lowering avoids
+                        // `flags::INT64` and lets `opt.rs` DCE unused halves.
+                        let k = (nv as u32) & 63;
+                        let zero = self.s.m.i32(0);
+                        let (rl, rh) = match (name, k) {
+                            (_, 0) => (a, b),
+                            ("s_lshl_b64", 1..=31) => {
+                                let sk = self.s.m.i32(k);
+                                let rk = self.s.m.i32(32 - k);
+                                let rl = self.s.m.bin(c, Bin::Shl, a, sk);
+                                let hi_s = self.s.m.bin(c, Bin::Shl, b, sk);
+                                let carry = self.s.m.bin(c, Bin::LShr, a, rk);
+                                let rh = self.s.m.bin(c, Bin::Or, hi_s, carry);
+                                (rl, rh)
+                            }
+                            ("s_lshl_b64", 32) => (zero, a),
+                            ("s_lshl_b64", 33..=63) => {
+                                let sk = self.s.m.i32(k - 32);
+                                let rh = self.s.m.bin(c, Bin::Shl, a, sk);
+                                (zero, rh)
+                            }
+                            ("s_lshr_b64", 1..=31) => {
+                                let sk = self.s.m.i32(k);
+                                let lk = self.s.m.i32(32 - k);
+                                let lo_s = self.s.m.bin(c, Bin::LShr, a, sk);
+                                let carry = self.s.m.bin(c, Bin::Shl, b, lk);
+                                let rl = self.s.m.bin(c, Bin::Or, lo_s, carry);
+                                let rh = self.s.m.bin(c, Bin::LShr, b, sk);
+                                (rl, rh)
+                            }
+                            ("s_lshr_b64", 32) => (b, zero),
+                            ("s_lshr_b64", 33..=63) => {
+                                let sk = self.s.m.i32(k - 32);
+                                let rl = self.s.m.bin(c, Bin::LShr, b, sk);
+                                (rl, zero)
+                            }
+                            (_, 1..=31) => {
+                                let sk = self.s.m.i32(k);
+                                let lk = self.s.m.i32(32 - k);
+                                let lo_s = self.s.m.bin(c, Bin::LShr, a, sk);
+                                let carry = self.s.m.bin(c, Bin::Shl, b, lk);
+                                let rl = self.s.m.bin(c, Bin::Or, lo_s, carry);
+                                let rh = self.s.m.bin(c, Bin::AShr, b, sk);
+                                (rl, rh)
+                            }
+                            (_, 32) => {
+                                let k31 = self.s.m.i32(31);
+                                let rh = self.s.m.bin(c, Bin::AShr, b, k31);
+                                (b, rh)
+                            }
+                            (_, _) => {
+                                let sk = self.s.m.i32(k - 32);
+                                let k31 = self.s.m.i32(31);
+                                let rl = self.s.m.bin(c, Bin::AShr, b, sk);
+                                let rh = self.s.m.bin(c, Bin::AShr, b, k31);
+                                (rl, rh)
+                            }
+                        };
+                        self.set(lo, Val::I32(rl));
+                        self.set(hi, Val::I32(rh));
+                        let s = nonzero(self, rl, rh);
+                        self.set(scc, Val::Bit(s));
+                        return Ok(());
+                    }
                     let i64t = self.s.m.int(64);
                     self.s.flags |= flags::INT64;
                     let a = self.s.m.cast(c, Cast::ZExt, a, i64t);
