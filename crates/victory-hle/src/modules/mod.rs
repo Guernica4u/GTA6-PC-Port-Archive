@@ -83,11 +83,15 @@ pub(crate) fn all() -> Vec<HleModule> {
         all.push(fidelityfx::module());
     }
     // Hardware ray tracing (`VICTORY_HW_RT=1`): the title's
-    // `XboxBvhBuilder.dll` is ours. Without the switch the module is not
-    // listed, and the title's DLL is loaded and bound as before.
+    // `XboxBvhBuilder.dll` is replaced by host DXR 1.1. When neither hardware
+    // RT nor the software BVH builder (`VICTORY_BVH_BUILDER=1`) is requested,
+    // use the lightweight NoRT stub so the title never loads the console DLL
+    // or records hundreds of dropped BVH dispatches and barriers every frame.
     #[cfg(windows)]
     if victory_gpu::hwrt::requested() {
         all.push(xboxbvh::module());
+    } else if victory_gpu::hwrt::nort_bvh_stub() {
+        all.push(xboxbvh::module_nort());
     }
     all
 }

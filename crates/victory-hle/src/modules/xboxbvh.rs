@@ -128,6 +128,139 @@ extern "system" fn validate_rehydrate(_this: *mut c_void, _desc: *const XboxBuil
 /// `XboxBvhBuilder::CpuValidateResultX(...)`.
 extern "system" fn cpu_validate(_this: *mut c_void, _list: This, _desc: *const XboxBuildDesc) {}
 
+extern "system" fn ctor_nort(
+    this: *mut [usize; 3],
+    _device: This,
+    rehydrate_only: bool,
+) -> *mut [usize; 3] {
+    if !this.is_null() {
+        // SAFETY: title allocates the 24-byte XboxBvhBuilder object.
+        unsafe { *this = [0, 0, 0] };
+    }
+    tracing::info!(
+        rehydrate_only,
+        "HLE XboxBvhBuilder constructed (NoRT stub; VICTORY_NORT_BVH_STUB)"
+    );
+    this
+}
+
+extern "system" fn get_prebuild_info_nort(
+    _this: *mut c_void,
+    _inputs: *const XboxBuildInputs,
+    _stream_desc: *const u8,
+    out: *mut XboxPrebuildInfo,
+) {
+    victory_gpu::hwrt::nort_prebuild_info(out);
+}
+
+extern "system" fn build_single_nort(
+    _this: *mut c_void,
+    list: This,
+    _desc: *const XboxBuildDesc,
+    num_postbuild: u32,
+    postbuild: *const XboxPostbuildDesc,
+) {
+    victory_gpu::hwrt::nort_build_single(list, num_postbuild, postbuild);
+}
+
+extern "system" fn build_batched2_nort(
+    _this: *mut c_void,
+    list: This,
+    num_descs: u32,
+    descs: *const XboxBatchedBuildDesc2,
+) {
+    victory_gpu::hwrt::nort_build_batched2(list, num_descs, descs);
+}
+
+extern "system" fn copy_as_nort(
+    _this: *mut c_void,
+    _list: This,
+    _dest_va: u64,
+    _src_va: u64,
+    _mode: u32,
+) {
+}
+
+extern "system" fn rehydrate_batched2_nort(
+    _this: *mut c_void,
+    _list: This,
+    _num_descs: u32,
+    _descs: *const XboxBuildDesc,
+    _src_vas: *const u64,
+) -> HRESULT {
+    S_OK
+}
+
+extern "system" fn rehydrate_batched_nort(
+    _this: *mut c_void,
+    _list: This,
+    _num_descs: u32,
+    _descs: *const XboxBuildDesc,
+) -> HRESULT {
+    S_OK
+}
+
+/// Lightweight NoRT HLE stub for `XboxBvhBuilder.dll` when neither hardware RT
+/// (`VICTORY_HW_RT=1`) nor the console software builder (`VICTORY_BVH_BUILDER=1`)
+/// is active: avoids loading the console DLL and prevents ~300+ dropped BVH
+/// compute dispatches and their barriers/heaps from being recorded every frame.
+pub(crate) fn module_nort() -> HleModule {
+    HleModule {
+        name: "xboxbvh_nort",
+        dlls: &["xboxbvhbuilder.dll"],
+        exports: vec![
+            HleExport {
+                name: "??0XboxBvhBuilder@@QEAA@PEAUID3D12Device11@@_N@Z",
+                address: ctor_nort as *const () as usize,
+            },
+            HleExport {
+                name: "??1XboxBvhBuilder@@QEAA@XZ",
+                address: dtor as *const () as usize,
+            },
+            HleExport {
+                name: "?Set64BitMortonCodes@XboxBvhBuilder@@QEAAX_N@Z",
+                address: set_64bit_morton as *const () as usize,
+            },
+            HleExport {
+                name: "?GetRaytracingAccelerationStructurePrebuildInfo@XboxBvhBuilder@@QEAAXPEBUD3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS@@PEBUD3D12XBOX_XDXR_STREAM_DESC@@PEAUD3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO@@@Z",
+                address: get_prebuild_info_nort as *const () as usize,
+            },
+            HleExport {
+                name: "?BuildRaytracingAccelerationStructure@XboxBvhBuilder@@QEAAXPEAUID3D12GraphicsCommandList4@@PEBUD3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC@@IPEBUD3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC@@@Z",
+                address: build_single_nort as *const () as usize,
+            },
+            HleExport {
+                name: "?BuildRaytracingAccelerationStructureBatched2X@XboxBvhBuilder@@QEAAXPEAUID3D12GraphicsCommandList6@@IPEBUD3D12XBOX_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_BATCHED_DESC2@@@Z",
+                address: build_batched2_nort as *const () as usize,
+            },
+            HleExport {
+                name: "?CopyRaytracingAccelerationStructure@XboxBvhBuilder@@QEAAXPEAUID3D12GraphicsCommandList4@@_K1W4D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE@@@Z",
+                address: copy_as_nort as *const () as usize,
+            },
+            HleExport {
+                name: "?RehydrateRaytracingAccelerationStructureBatched2X@XboxBvhBuilder@@QEAAJPEAUID3D12GraphicsCommandList8@@IPEBUD3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC@@PEB_K@Z",
+                address: rehydrate_batched2_nort as *const () as usize,
+            },
+            HleExport {
+                name: "?RehydrateRaytracingAccelerationStructureBatchedX@XboxBvhBuilder@@QEAAJPEAUID3D12GraphicsCommandList8@@IPEBUD3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC@@@Z",
+                address: rehydrate_batched_nort as *const () as usize,
+            },
+            HleExport {
+                name: "?RehydrateRaytracingAccelerationStructureX@XboxBvhBuilder@@QEAAJPEAUID3D12Device11@@PEBUD3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC@@@Z",
+                address: rehydrate_cpu as *const () as usize,
+            },
+            HleExport {
+                name: "?ValidateRehydrateAccelerationStructureBuildDesc@XboxBvhBuilder@@QEAAJPEBUD3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC@@@Z",
+                address: validate_rehydrate as *const () as usize,
+            },
+            HleExport {
+                name: "?CpuValidateResultX@XboxBvhBuilder@@QEAAXPEAUID3D12GraphicsCommandList4@@PEBUD3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC@@@Z",
+                address: cpu_validate as *const () as usize,
+            },
+        ],
+    }
+}
+
 pub(crate) fn module() -> HleModule {
     HleModule {
         name: "xboxbvh",
@@ -192,14 +325,15 @@ mod tests {
     /// nothing once the DLL is no longer loaded.
     #[test]
     fn every_export_of_the_builder_is_ours_once() {
-        let m = super::module();
-        assert!(m.serves("XboxBvhBuilder.dll"));
-        let mut names: Vec<&str> = m.exports.iter().map(|e| e.name).collect();
-        assert_eq!(names.len(), 12);
-        assert!(names.iter().all(|n| n.contains("XboxBvhBuilder@@")));
-        assert!(m.exports.iter().all(|e| e.address != 0));
-        names.sort_unstable();
-        names.dedup();
-        assert_eq!(names.len(), 12, "each export once");
+        for m in [super::module(), super::module_nort()] {
+            assert!(m.serves("XboxBvhBuilder.dll"));
+            let mut names: Vec<&str> = m.exports.iter().map(|e| e.name).collect();
+            assert_eq!(names.len(), 12);
+            assert!(names.iter().all(|n| n.contains("XboxBvhBuilder@@")));
+            assert!(m.exports.iter().all(|e| e.address != 0));
+            names.sort_unstable();
+            names.dedup();
+            assert_eq!(names.len(), 12, "each export once");
+        }
     }
 }

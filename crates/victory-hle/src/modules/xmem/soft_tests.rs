@@ -14,7 +14,8 @@ use super::*;
 
 /// Whether the table shows `at`, and whether a fault mapped it.
 fn mapped_at(at: usize) -> Option<bool> {
-    table().get(&(at - at % PAGE)).map(|e| e.mapped)
+    let page = at - at % PAGE;
+    table_shard(table_shard_index(page)).get(&page).map(|e| e.mapped)
 }
 
 /// One at a time: they count on the table and the views of before.
@@ -229,7 +230,7 @@ fn one_page_at_two_addresses_and_the_title_taking_one_back() {
     );
     assert_eq!(mapped_at(heap), Some(true));
     title_virtual_free(heap as *mut c_void, 0, MEM_RELEASE);
-    assert!(table().range(heap..heap + 4 * PAGE).next().is_none());
+    assert!(!shows(heap, 4 * PAGE));
     assert_eq!(
         XMemMapPhysicalPages(pool as *mut c_void, 2, std::ptr::null()),
         pool as *mut c_void

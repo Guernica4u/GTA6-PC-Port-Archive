@@ -63,7 +63,7 @@
 use std::cell::Cell;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Condvar, LazyLock, Mutex, RwLock};
+use std::sync::{Condvar, Mutex, RwLock};
 
 use super::{PAGE, Physical, Slice};
 
@@ -107,54 +107,129 @@ struct Entry {
     busy: bool,
 }
 
-/// The pages the table shows, by address. Taken after [`super::PHYSICAL`]
-/// and the GPU side's change of mapping where those are taken; the GPU side
-/// is never told anything with it held (it may hold its own locks and ask
-/// to read through the table).
-static TABLE: LazyLock<RwLock<BTreeMap<usize, Entry>>> = LazyLock::new(Default::default);
-/// Epoch incremented before (even -> odd) and after (odd -> even) every
-/// [`table_mut`] write lock: lets single-page [`read_write`] serve cached
-/// lookups from TLS without touching `TABLE`'s global RwLock or walking its
-/// `BTreeMap`.
-static TABLE_EPOCH: AtomicU64 = AtomicU64::new(2);
+/// Contiguous-region shards for the soft page table: each shard covers
+/// `1 << TABLE_SHARD_SHIFT` (256) 64 KiB pages (16 MiB), matching
+/// `victory_gpu::soft::STAMPS`. Eliminates global `TABLE.write()` lock convoys
+/// and false global `TABLE_EPOCH` invalidations when unrelated streaming pages
+/// are faulted or remapped elsewhere in the 24 GiB VA space.
+const TABLE_SHARDS: usize = 256;
+const TABLE_SHARD_SHIFT: usize = 8;
+const TABLE_FULL_CYCLE: usize = TABLE_SHARDS << TABLE_SHARD_SHIFT;
+
+#[repr(align(64))]
+struct TableShard {
+    map: RwLock<BTreeMap<usize, Entry>>,
+    /// Per-shard epoch incremented before (even -> odd) and after (odd -> even)
+    /// every write lock: lets [`read_write`] and [`read_write_run_with`] serve
+    /// cached lookups from TLS without touching `RwLock` or walking `BTreeMap`.
+    epoch: AtomicU64,
+}
+
+impl TableShard {
+    const fn new() -> Self {
+        Self {
+            map: RwLock::new(BTreeMap::new()),
+            epoch: AtomicU64::new(2),
+        }
+    }
+}
+
+/// The pages the table shows, by address, partitioned across [`TABLE_SHARDS`]
+/// contiguous 16 MiB shards. At most one shard lock is ever held at a time.
+/// Taken after [`super::PHYSICAL`] and the GPU side's change of mapping where
+/// those are taken; the GPU side is never told anything with it held (it may
+/// hold its own locks and ask to read through the table).
+static TABLES: [TableShard; TABLE_SHARDS] = [const { TableShard::new() }; TABLE_SHARDS];
 /// Whether the table ever showed a page: the hot paths' way out.
 static ANY: AtomicBool = AtomicBool::new(false);
 
-fn table() -> std::sync::RwLockReadGuard<'static, BTreeMap<usize, Entry>> {
-    TABLE.read().unwrap_or_else(|e| e.into_inner())
+#[inline]
+fn table_shard_index(page_addr: usize) -> usize {
+    ((page_addr / PAGE) >> TABLE_SHARD_SHIFT) & (TABLE_SHARDS - 1)
 }
 
-struct TableMut(std::sync::RwLockWriteGuard<'static, BTreeMap<usize, Entry>>);
+fn table_shard(shard: usize) -> std::sync::RwLockReadGuard<'static, BTreeMap<usize, Entry>> {
+    TABLES[shard].map.read().unwrap_or_else(|e| e.into_inner())
+}
+
+struct TableMut {
+    shard: usize,
+    guard: std::sync::RwLockWriteGuard<'static, BTreeMap<usize, Entry>>,
+}
 
 impl std::ops::Deref for TableMut {
     type Target = BTreeMap<usize, Entry>;
     fn deref(&self) -> &Self::Target {
-        &self.0
+        &self.guard
     }
 }
 
 impl std::ops::DerefMut for TableMut {
     fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.0
+        &mut self.guard
     }
 }
 
 impl Drop for TableMut {
     fn drop(&mut self) {
-        // Odd -> even before releasing `TABLE`: any reader that runs after
-        // this write lock drops observes the new even epoch.
-        TABLE_EPOCH.fetch_add(1, Ordering::Release);
+        // Odd -> even before releasing the shard write lock: any reader that
+        // runs after this lock drops observes the new even epoch.
+        TABLES[self.shard].epoch.fetch_add(1, Ordering::Release);
     }
 }
 
-fn table_mut() -> TableMut {
-    let guard = TABLE.write().unwrap_or_else(|e| e.into_inner());
-    // Even -> odd while mutating: concurrent TLS readers fall back to `TABLE`.
-    TABLE_EPOCH.fetch_add(1, Ordering::AcqRel);
-    TableMut(guard)
+fn table_shard_mut(shard: usize) -> TableMut {
+    let guard = TABLES[shard].map.write().unwrap_or_else(|e| e.into_inner());
+    // Even -> odd while mutating: concurrent TLS readers fall back to `TABLES`.
+    TABLES[shard].epoch.fetch_add(1, Ordering::AcqRel);
+    TableMut { shard, guard }
 }
 
-const SOFT_CACHE_LEN: usize = 512;
+/// Visits contiguous 16 MiB shard chunks covering `[first_addr, end_addr)` in
+/// strictly ascending address order (even for spans wider than 1 GiB).
+fn for_table_shards_ordered(first_addr: usize, end_addr: usize, mut f: impl FnMut(usize, usize, usize) -> bool) -> bool {
+    if first_addr >= end_addr {
+        return true;
+    }
+    let first_page = first_addr / PAGE;
+    let last_page = end_addr.div_ceil(PAGE);
+    let mut cur_page = first_page;
+    while cur_page < last_page {
+        let chunk_end_page = ((cur_page >> TABLE_SHARD_SHIFT) + 1)
+            .checked_shl(TABLE_SHARD_SHIFT as u32)
+            .map_or(last_page, |next| next.min(last_page));
+        let shard = (cur_page >> TABLE_SHARD_SHIFT) & (TABLE_SHARDS - 1);
+        let lo = cur_page * PAGE;
+        let hi = chunk_end_page.saturating_mul(PAGE).min(end_addr);
+        if !f(shard, lo, hi) {
+            return false;
+        }
+        cur_page = chunk_end_page;
+    }
+    true
+}
+
+/// Visits every shard covering byte range `[first_addr, end_addr)` (with
+/// `first_addr` page-aligned), passing `(shard, chunk_lo, chunk_hi)` and
+/// stopping early if `f` returns `false`.
+fn for_table_shards_in(first_addr: usize, end_addr: usize, mut f: impl FnMut(usize, usize, usize) -> bool) -> bool {
+    if first_addr >= end_addr {
+        return true;
+    }
+    let first_page = first_addr / PAGE;
+    let last_page = end_addr.div_ceil(PAGE);
+    if last_page - first_page > TABLE_FULL_CYCLE {
+        for shard in 0..TABLE_SHARDS {
+            if !f(shard, first_addr, end_addr) {
+                return false;
+            }
+        }
+        return true;
+    }
+    for_table_shards_ordered(first_addr, end_addr, f)
+}
+
+const SOFT_CACHE_LEN: usize = 4096;
 
 struct SoftCacheSlot {
     page: usize,
@@ -181,7 +256,7 @@ impl Default for SoftCacheSlot {
 #[inline]
 fn soft_cache_index(page: usize) -> usize {
     let p = page / PAGE;
-    (p ^ (p >> 9)) & (SOFT_CACHE_LEN - 1)
+    (p ^ (p >> 12)) & (SOFT_CACHE_LEN - 1)
 }
 
 fn soft_cache_put(slot_idx: usize, page: usize, epoch: u64, slice: &Slice, window_at: usize) {
@@ -205,9 +280,9 @@ thread_local! {
     /// This thread holds [`TABLE`] for a change: a fault now is not one to
     /// take here (it would wait for itself).
     static CHANGING: Cell<bool> = const { Cell::new(false) };
-    /// Direct-mapped TLS cache for single-page [`read_write`] hits, validated
-    /// by [`TABLE_EPOCH`] and holding `Weak<Section>` so sections drop
-    /// immediately when freed.
+    /// Direct-mapped TLS cache for [`read_write`] and [`read_write_run_with`]
+    /// hits, validated by per-shard [`TableShard::epoch`] and holding
+    /// `Weak<Section>` so sections drop immediately when freed.
     static SOFT_CACHE: std::cell::RefCell<Option<Box<[SoftCacheSlot]>>> = const { std::cell::RefCell::new(None) };
 }
 
@@ -556,7 +631,7 @@ fn beside(unmap: &[usize], map: &[usize]) {
                         if goes {
                             leave_beside(at);
                         // (Touched meanwhile, or changed again: nothing.)
-                        } else if table().get(&at).is_some_and(|e| !e.mapped && !e.busy) && map_now(at) {
+                        } else if table_shard(table_shard_index(at)).get(&at).is_some_and(|e| !e.mapped && !e.busy) && map_now(at) {
                             count(17, 1);
                         }
                     });
@@ -651,10 +726,19 @@ fn apply_aside(physical: &mut Physical, wanted: Vec<(usize, Option<Slice>)>) -> 
     let mut changed: Vec<(usize, Option<Slice>, Option<Slice>)> = Vec::with_capacity(last.len());
     let mut soft_removed: Vec<usize> = Vec::new();
     let mut soft_added: Vec<usize> = Vec::new();
-    {
-        let mut table = free_of(last.keys().copied());
+    let mut by_shard: Vec<(usize, usize)> = last.keys().map(|&at| (table_shard_index(at), at)).collect();
+    by_shard.sort_unstable();
+    let mut si = 0usize;
+    while si < by_shard.len() {
+        let shard = by_shard[si].0;
+        let mut send = si + 1;
+        while send < by_shard.len() && by_shard[send].0 == shard {
+            send += 1;
+        }
+        let mut table = free_of_shard(shard, &by_shard[si..send]);
         CHANGING.set(true);
-        for (&at, want) in &last {
+        for &(_, at) in &by_shard[si..send] {
+            let want = &last[&at];
             let before = table.get(&at);
             if let (Some(e), Some(s)) = (before, want)
                 && std::sync::Arc::ptr_eq(&e.slice.section, &s.section)
@@ -706,8 +790,12 @@ fn apply_aside(physical: &mut Physical, wanted: Vec<(usize, Option<Slice>)>) -> 
             ANY.store(true, Ordering::Release);
         }
         CHANGING.set(false);
+        drop(table);
+        si = send;
     }
-    // Notify GPU soft-table state OUTSIDE `TABLE.write()` in one batched call so
+    // Keep `changed` in ascending address order for `runs(...)` coalescing below.
+    changed.sort_unstable_by_key(|c| c.0);
+    // Notify GPU soft-table state OUTSIDE shard write locks in one batched call so
     // refresh/texture readers are never stalled behind GPU `STAMPS` / `FINALS` /
     // descriptor locks. Newly-added entries stay `busy = true` across this call
     // so `map_now()` cannot race ahead and flip `SOFT` before the batch completes.
@@ -723,7 +811,7 @@ fn apply_aside(physical: &mut Physical, wanted: Vec<(usize, Option<Slice>)>) -> 
         if want.is_some() && leaving().views.contains_key(at) {
             count(26, 1);
             settle(physical, *at, PAGE);
-            if let Some(e) = table_mut().get_mut(at) {
+            if let Some(e) = table_shard_mut(table_shard_index(*at)).get_mut(at) {
                 e.own = physical.holes.remove(at) == Some(PAGE);
             }
         }
@@ -833,13 +921,13 @@ impl Slow {
     }
 }
 
-/// The table, for a change of the pages `at`: none of them being mapped by
-/// another thread ([`Entry::busy`]).
-fn free_of(at: impl Iterator<Item = usize> + Clone) -> TableMut {
+/// Shard `shard` of the table, for a change of `pages`: none of them being
+/// mapped by another thread ([`Entry::busy`]).
+fn free_of_shard(shard: usize, pages: &[(usize, usize)]) -> TableMut {
     let mut slow = Slow::new("a change of the table");
     loop {
-        let table = table_mut();
-        let Some(busy) = at.clone().find(|at| table.get(at).is_some_and(|e| e.busy)) else {
+        let table = table_shard_mut(shard);
+        let Some(&(_, busy)) = pages.iter().find(|&&(_, at)| table.get(&at).is_some_and(|e| e.busy)) else {
             return table;
         };
         drop(table);
@@ -900,17 +988,20 @@ pub(super) fn slice_at(at: usize) -> Option<Slice> {
     if !ANY.load(Ordering::Acquire) {
         return None;
     }
-    table().get(&(at - at % PAGE)).map(|e| e.slice.clone())
+    let page = at - at % PAGE;
+    table_shard(table_shard_index(page)).get(&page).map(|e| e.slice.clone())
 }
 
 /// Whether the table shows a page of `[base, base + len)`.
 fn shows(base: usize, len: usize) -> bool {
-    ANY.load(Ordering::Acquire)
-        && len > 0
-        && table()
-            .range(base - base % PAGE..base.saturating_add(len))
-            .next()
-            .is_some()
+    if !ANY.load(Ordering::Acquire) || len == 0 {
+        return false;
+    }
+    let first = base - base % PAGE;
+    let end = base.saturating_add(len);
+    !for_table_shards_in(first, end, |shard, lo, hi| {
+        table_shard(shard).range(lo..hi).next().is_none()
+    })
 }
 
 /// What is shown at `at` now: the table's page, or a view's.
@@ -923,6 +1014,7 @@ fn hooks() {
     ONCE.call_once(|| {
         victory_gpu::use_soft_pages(victory_gpu::SoftHooks { read_write, fault });
         victory_gpu::use_soft_pages_batch(read_write_run);
+        victory_gpu::use_soft_pages_visit(visit_read_run);
     });
 }
 
@@ -1057,10 +1149,18 @@ fn apply(physical: &mut Physical, wanted: Vec<(usize, Option<Slice>)>) {
     let mut changed: Vec<(usize, Option<Slice>, Option<Slice>)> = Vec::with_capacity(order.len());
     let mut soft_removed: Vec<usize> = Vec::new();
     let mut soft_added: Vec<usize> = Vec::new();
-    {
-        let mut table = free_of(order.iter().copied());
+    let mut by_shard: Vec<(usize, usize)> = order.iter().map(|&at| (table_shard_index(at), at)).collect();
+    by_shard.sort_unstable();
+    let mut si = 0usize;
+    while si < by_shard.len() {
+        let shard = by_shard[si].0;
+        let mut send = si + 1;
+        while send < by_shard.len() && by_shard[send].0 == shard {
+            send += 1;
+        }
+        let mut table = free_of_shard(shard, &by_shard[si..send]);
         CHANGING.set(true);
-        for &at in &order {
+        for &(_, at) in &by_shard[si..send] {
             let want = last.remove(&at).flatten();
             let before = table.get(&at);
             if let (Some(e), Some(s)) = (before, &want)
@@ -1116,6 +1216,8 @@ fn apply(physical: &mut Physical, wanted: Vec<(usize, Option<Slice>)>) {
             ANY.store(true, Ordering::Release);
         }
         CHANGING.set(false);
+        drop(table);
+        si = send;
     }
     {
         let _clear_busy = ClearAddedBusy(&soft_added);
@@ -1269,34 +1371,33 @@ pub(super) fn take(physical: &mut Physical, base: usize, len: usize) {
         return;
     }
     let first = base - base % PAGE;
-    let taken: Vec<(usize, Entry)> = {
-        let mut slow = Slow::new("pages taken out of the table");
+    let end = base.saturating_add(len);
+    let mut taken: Vec<(usize, Entry)> = Vec::new();
+    let mut slow = Slow::new("pages taken out of the table");
+    for_table_shards_in(first, end, |shard, lo, hi| {
         let mut table = loop {
-            let table = table_mut();
-            let Some(busy) = table.range(first..base + len).find(|(_, e)| e.busy).map(|(&at, _)| at) else {
+            let table = table_shard_mut(shard);
+            let Some(busy) = table.range(lo..hi).find(|(_, e)| e.busy).map(|(&at, _)| at) else {
                 break table;
             };
             drop(table);
             slow.turn(busy);
         };
         CHANGING.set(true);
-        let at: Vec<usize> = table.range(first..base + len).map(|(&at, _)| at).collect();
-        let taken = at
-            .into_iter()
-            .filter_map(|at| {
-                table.remove(&at).map(|mut e| {
-                    victory_gpu::title_memory_soft_clear_bit(at);
-                    if e.mapped {
-                        e.own = unmap_or_leave(at, &e.slice);
-                        count(6, 1);
-                    }
-                    (at, e)
-                })
-            })
-            .collect();
+        let at: Vec<usize> = table.range(lo..hi).map(|(&at, _)| at).collect();
+        for at in at {
+            if let Some(mut e) = table.remove(&at) {
+                victory_gpu::title_memory_soft_clear_bit(at);
+                if e.mapped {
+                    e.own = unmap_or_leave(at, &e.slice);
+                    count(6, 1);
+                }
+                taken.push((at, e));
+            }
+        }
         CHANGING.set(false);
-        taken
-    };
+        true
+    });
     let taken_addrs: Vec<usize> = taken.iter().map(|&(at, _)| at).collect();
     victory_gpu::title_memory_soft_batch(&taken_addrs, &[]);
     count(8, taken.len() as u64);
@@ -1358,11 +1459,12 @@ fn before_kernel(at: usize, len: usize, counted: usize) {
     if !shows(at, len) {
         return;
     }
-    let pages: Vec<usize> = table()
-        .range(at - at % PAGE..at.saturating_add(len))
-        .filter(|e| !e.1.mapped)
-        .map(|e| *e.0)
-        .collect();
+    let mut pages: Vec<usize> = Vec::new();
+    for_table_shards_in(at - at % PAGE, at.saturating_add(len), |shard, lo, hi| {
+        let table = table_shard(shard);
+        pages.extend(table.range(lo..hi).filter(|e| !e.1.mapped).map(|e| *e.0));
+        true
+    });
     for page in pages {
         if map_now(page) {
             count(counted, 1);
@@ -1406,12 +1508,18 @@ pub(super) fn behind(at: usize, len: usize) -> Option<Behind> {
 fn behind_now(at: usize, len: usize) -> Option<Behind> {
     let first = at - at % PAGE;
     let end = at.checked_add(len)?;
-    let table = table();
     let mut slices = Vec::with_capacity((end - first).div_ceil(PAGE));
-    for page in (first..end).step_by(PAGE) {
-        slices.push(table.get(&page).filter(|e| !e.mapped && !e.busy)?.slice.clone());
-    }
-    Some(Behind { at, slices, within: at - first, len })
+    let ok = for_table_shards_ordered(first, end, |shard, lo, hi| {
+        let table = table_shard(shard);
+        for page in (lo..hi).step_by(PAGE) {
+            let Some(slice) = table.get(&page).filter(|e| !e.mapped && !e.busy).map(|e| e.slice.clone()) else {
+                return false;
+            };
+            slices.push(slice);
+        }
+        true
+    });
+    ok.then_some(Behind { at, slices, within: at - first, len })
 }
 
 impl Behind {
@@ -1421,13 +1529,19 @@ impl Behind {
     /// written again at the address if not, as for a page list that changes.)
     pub(crate) fn still(&self) -> bool {
         let first = self.at - self.within;
-        let table = table();
-        let same = self
-            .slices
-            .iter()
-            .enumerate()
-            .all(|(k, slice)| table.get(&(first + k * PAGE)).is_some_and(|e| shows_page(&e.slice) == shows_page(slice)));
-        drop(table);
+        let end = first + self.slices.len() * PAGE;
+        let mut idx = 0usize;
+        let same = for_table_shards_ordered(first, end, |shard, lo, hi| {
+            let table = table_shard(shard);
+            for page in (lo..hi).step_by(PAGE) {
+                let slice = &self.slices[idx];
+                idx += 1;
+                if !table.get(&page).is_some_and(|e| shows_page(&e.slice) == shows_page(slice)) {
+                    return false;
+                }
+            }
+            true
+        }) && idx == self.slices.len();
         if !same {
             static SAID: AtomicU64 = AtomicU64::new(0);
             let n = SAID.fetch_add(1, Ordering::Relaxed) + 1;
@@ -1603,13 +1717,15 @@ pub(super) fn coming_for_address(at: usize, len: usize) -> ComingGuard {
         && let Some(end) = at.checked_add(len)
     {
         let first = at - at % PAGE;
-        let table = table();
-        for page in (first..end).step_by(PAGE) {
-            if let Some(entry) = table.get(&page) {
-                slices.push(Some(entry.slice.clone()));
+        for_table_shards_in(first, end, |shard, lo, hi| {
+            let table = table_shard(shard);
+            for page in (lo..hi).step_by(PAGE) {
+                if let Some(entry) = table.get(&page) {
+                    slices.push(Some(entry.slice.clone()));
+                }
             }
-        }
-        drop(table);
+            true
+        });
         if !slices.is_empty() {
             ranges.extend(super::shown_of(&slices, at - first, len));
         }
@@ -1642,16 +1758,20 @@ static MAPPING_NOW: AtomicUsize = AtomicUsize::new(0);
 fn told_mapped(at: usize, n: usize) {
     let mut slow = Slow::new("the telling of a change of the table");
     while MAPPING_NOW.load(Ordering::SeqCst) != 0 {
-        let slices: Vec<Slice> =
-            table().range(at..at + n * PAGE).map(|(_, e)| e.slice.clone()).collect();
+        let mut slices: Vec<Slice> = Vec::new();
+        for_table_shards_in(at, at + n * PAGE, |shard, lo, hi| {
+            let table = table_shard(shard);
+            slices.extend(table.range(lo..hi).map(|(_, e)| e.slice.clone()));
+            true
+        });
         let others: Vec<usize> = {
             let shown = super::SHOWN.read().unwrap_or_else(|e| e.into_inner());
             slices.iter().flat_map(|s| shown.at(s)).map(|s| s.0).collect()
         };
-        let busy = {
-            let table = table();
-            others.iter().copied().find(|at| table.get(at).is_some_and(|e| e.busy))
-        };
+        let busy = others
+            .iter()
+            .copied()
+            .find(|at| table_shard(table_shard_index(*at)).get(at).is_some_and(|e| e.busy));
         let Some(busy) = busy else { return };
         slow.turn(busy);
     }
@@ -1667,8 +1787,9 @@ fn map_now(page: usize) -> bool {
     // goes: told after, a change made in between would be told first, and the
     // page taken for mapped memory after it was unmapped.
     let mut slow = Slow::new("the mapping of a page");
+    let shard = table_shard_index(page);
     let (slice, own, mut mapping) = loop {
-        let mut table = table_mut();
+        let mut table = table_shard_mut(shard);
         let Some(e) = table.get_mut(&page) else {
             return false;
         };
@@ -1723,8 +1844,17 @@ impl Drop for ClearAddedBusy<'_> {
         if self.0.is_empty() {
             return;
         }
-        let mut table = table_mut();
+        let mut cur_shard: Option<(usize, TableMut)> = None;
         for &at in self.0 {
+            let shard = table_shard_index(at);
+            let table = match &mut cur_shard {
+                Some((s, guard)) if *s == shard => guard,
+                _ => {
+                    drop(cur_shard.take());
+                    cur_shard = Some((shard, table_shard_mut(shard)));
+                    &mut cur_shard.as_mut().unwrap().1
+                }
+            };
             if let Some(e) = table.get_mut(&at) {
                 e.busy = false;
             }
@@ -1743,7 +1873,7 @@ struct Mapping {
 impl Drop for Mapping {
     fn drop(&mut self) {
         CHANGING.set(false);
-        let mut table = table_mut();
+        let mut table = table_shard_mut(table_shard_index(self.page));
         if let Some(e) = table.get_mut(&self.page) {
             e.busy = false;
             if self.done {
@@ -1799,14 +1929,12 @@ fn touched(page: usize, ns: u64, after: bool) {
     if n == 0 || !after {
         return;
     }
-    let next: Vec<usize> = {
-        let table = table();
-        table
-            .range(page + PAGE..page + (n + 1) * PAGE)
-            .filter(|(_, e)| !e.mapped && !e.busy)
-            .map(|(&at, _)| at)
-            .collect()
-    };
+    let mut next: Vec<usize> = Vec::new();
+    for_table_shards_in(page + PAGE, page + (n + 1) * PAGE, |shard, lo, hi| {
+        let table = table_shard(shard);
+        next.extend(table.range(lo..hi).filter(|(_, e)| !e.mapped && !e.busy).map(|(&at, _)| at));
+        true
+    });
     beside(&[], &next);
 }
 
@@ -1867,7 +1995,7 @@ fn fault(at: usize, write: bool, pc: usize) -> bool {
     let page = at - at % PAGE;
     // Mapped already (another thread was first, or a guard of the GPU side
     // made it read-only): not ours.
-    if table().get(&page).is_none_or(|e| e.mapped) {
+    if table_shard(table_shard_index(page)).get(&page).is_none_or(|e| e.mapped) {
         return false;
     }
     let started = std::time::Instant::now();
@@ -1927,17 +2055,30 @@ fn title_offset(pc: usize) -> Option<usize> {
     (base..base + size).contains(&pc).then(|| pc - base)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RwStatus {
+    Done,
+    Missing,
+    Aborted,
+}
+
 /// Copies between title memory at `title` (inside one page) and host
 /// memory at `host` (`write`: into title memory), through the section's own
-/// view of the page the table shows there. False if it shows none.
+/// view of the page the table shows there. False if it shows none or aborted.
 fn read_write(title: usize, host: *mut u8, len: usize, write: bool) -> bool {
+    read_write_status(title, host, len, write) == RwStatus::Done
+}
+
+fn read_write_status(title: usize, host: *mut u8, len: usize, write: bool) -> RwStatus {
     let page = title - title % PAGE;
     let within = title - page;
     if within + len > PAGE {
-        return false;
+        return RwStatus::Missing;
     }
+    let shard = table_shard_index(page);
     let slot_idx = soft_cache_index(page);
-    let epoch = TABLE_EPOCH.load(Ordering::Acquire);
+    let abort_coming = !write && victory_gpu::soft_abort_on_coming();
+    let epoch = TABLES[shard].epoch.load(Ordering::Acquire);
     let mut cached = None;
     if epoch & 1 == 0 {
         SOFT_CACHE.with(|cell| {
@@ -1957,9 +2098,9 @@ fn read_write(title: usize, host: *mut u8, len: usize, write: bool) -> bool {
     if let Some((section, index, window_at)) = &cached
         && *window_at != 0
     {
-        if !write && slice_coming(section.handle as usize, *index) {
+        if abort_coming && slice_coming(section.handle as usize, *index) {
             victory_gpu::title_memory_coming_raced(title, len);
-            return false;
+            return RwStatus::Aborted;
         }
         // SAFETY: `section` keeps the permanent section window alive and
         // `window_at` came from `Section::window(index, 1)` (committed,
@@ -1973,31 +2114,31 @@ fn read_write(title: usize, host: *mut u8, len: usize, write: bool) -> bool {
             }
         }
         if !write
-            && (slice_coming(section.handle as usize, *index)
-                || (TABLE_EPOCH.load(Ordering::Acquire) != epoch
+            && ((abort_coming && slice_coming(section.handle as usize, *index))
+                || (TABLES[shard].epoch.load(Ordering::Acquire) != epoch
                     && !page_still_maps(page, section.handle as usize, *index)))
         {
             victory_gpu::title_memory_coming_raced(title, len);
-            return false;
+            return RwStatus::Aborted;
         }
-        return true;
+        return RwStatus::Done;
     }
     let was_cached = cached.is_some();
     let (slice, cache_epoch) = match cached {
         Some((section, index, _)) => (Slice { section, index }, Some(epoch)),
         None => {
-            let table = table();
+            let table = table_shard(shard);
             let Some(slice) = table.get(&page).map(|e| e.slice.clone()) else {
-                return false;
+                return RwStatus::Missing;
             };
-            let e = TABLE_EPOCH.load(Ordering::Acquire);
+            let e = TABLES[shard].epoch.load(Ordering::Acquire);
             drop(table);
             (slice, (e & 1 == 0).then_some(e))
         }
     };
-    if !write && slice_coming(slice.section.handle as usize, slice.index) {
+    if abort_coming && slice_coming(slice.section.handle as usize, slice.index) {
         victory_gpu::title_memory_coming_raced(title, len);
-        return false;
+        return RwStatus::Aborted;
     }
     let committed = super::on_wine()
         || slice.section.committed[slice.index / 64].load(Ordering::Acquire) >> (slice.index % 64)
@@ -2014,13 +2155,13 @@ fn read_write(title: usize, host: *mut u8, len: usize, write: bool) -> bool {
         // SAFETY: the caller's `len` writable bytes.
         unsafe { host.write_bytes(0, len) };
         if let Some(e) = cache_epoch
-            && TABLE_EPOCH.load(Ordering::Acquire) != e
+            && TABLES[shard].epoch.load(Ordering::Acquire) != e
             && !page_still_maps(page, slice.section.handle as usize, slice.index)
         {
             victory_gpu::title_memory_coming_raced(title, len);
-            return false;
+            return RwStatus::Aborted;
         }
-        return true;
+        return RwStatus::Done;
     }
     let copy = |at: *mut u8| {
         // SAFETY: committed bytes of the section's own view (or of a view of
@@ -2042,35 +2183,37 @@ fn read_write(title: usize, host: *mut u8, len: usize, write: bool) -> bool {
         }
         None => match super::View::map(&slice, 1) {
             Some(mut view) => copy(view.bytes().as_mut_ptr()),
-            None => return false,
+            None => return RwStatus::Missing,
         },
     }
     if !write
-        && (slice_coming(slice.section.handle as usize, slice.index)
-            || (cache_epoch.is_some_and(|e| TABLE_EPOCH.load(Ordering::Acquire) != e)
+        && ((abort_coming && slice_coming(slice.section.handle as usize, slice.index))
+            || (cache_epoch.is_some_and(|e| TABLES[shard].epoch.load(Ordering::Acquire) != e)
                 && !page_still_maps(page, slice.section.handle as usize, slice.index)))
     {
         victory_gpu::title_memory_coming_raced(title, len);
-        return false;
+        return RwStatus::Aborted;
     }
-    true
+    RwStatus::Done
 }
 
-/// Checks under `TABLE.read()` whether `page` still maps to `(section_handle, index)`
-/// after a global `TABLE_EPOCH` advance (avoiding false aborts from unrelated
-/// streaming remaps elsewhere in the address space).
+/// Checks under the page's shard read lock whether `page` still maps to
+/// `(section_handle, index)` after a shard epoch advance.
 #[inline]
 fn page_still_maps(page: usize, section_handle: usize, index: usize) -> bool {
-    table()
+    table_shard(table_shard_index(page))
         .get(&page)
         .is_some_and(|e| e.slice.section.handle as usize == section_handle && e.slice.index == index)
 }
 
 /// Batched version of [`read_write`] over a contiguous run of soft pages
-/// `[title, title + len)`: acquires [`TABLE`] once, walks pages sequentially
-/// with a B-tree range cursor, deduplicates `Arc<Section>` clones, coalesces
-/// physically contiguous copies/zeros, and runs the copies after releasing
-/// [`TABLE`]. Returns the leading byte count handled before any missing page.
+/// `[title, title + len)`: tries the lock-free TLS `SOFT_CACHE` first for runs
+/// up to 1 MiB (e.g. 256 KiB `Shadow::copy_filtered` pieces), otherwise locks
+/// only the touched 16 MiB shard(s) one at a time, coalesces physically
+/// contiguous copies/zeros, and runs the copies after releasing locks. Returns
+/// the leading byte count handled before any missing page, or
+/// [`victory_gpu::SOFT_BATCH_ABORTED`] if aborted due to a DirectStorage or
+/// remap race.
 enum RunOp {
     Zero { dst_off: usize, bytes: usize },
     Copy { src: usize, dst_off: usize, bytes: usize },
@@ -2103,7 +2246,138 @@ fn read_write_run_with(
     };
     let first_page = title - title % PAGE;
     let last_page = (end - 1) - (end - 1) % PAGE;
+    let page_count = (last_page - first_page) / PAGE + 1;
     let on_wine = super::on_wine();
+    let abort_coming = !write && victory_gpu::soft_abort_on_coming();
+
+    // Lock-free TLS fast path for multi-page reads up to 1 MiB (covers all
+    // 256 KiB `Shadow::copy_filtered` chunks without touching any shard RwLock).
+    const TLS_RUN_MAX_PAGES: usize = 16;
+    if !write && page_count <= TLS_RUN_MAX_PAGES {
+        let coming_seq = COMING_SLICES_SEQ.load(Ordering::Acquire);
+        let check_coming = abort_coming && COMING_SLICES_ACTIVE.load(Ordering::Acquire) > 0;
+        let mut tls_shards = [(0usize, 0u64); 2];
+        let mut tls_shard_n = 0usize;
+        let mut tls_hit = true;
+        let mut tls_raced = false;
+        let mut handled = 0usize;
+        SOFT_CACHE.with(|cell| {
+            let Ok(cache) = cell.try_borrow() else {
+                tls_hit = false;
+                return;
+            };
+            let Some(slots) = cache.as_ref() else {
+                tls_hit = false;
+                return;
+            };
+            for k in 0..page_count {
+                let page = first_page + k * PAGE;
+                let shard = table_shard_index(page);
+                let epoch = if tls_shard_n > 0 && tls_shards[tls_shard_n - 1].0 == shard {
+                    tls_shards[tls_shard_n - 1].1
+                } else {
+                    let e = TABLES[shard].epoch.load(Ordering::Acquire);
+                    if e & 1 != 0 || tls_shard_n >= tls_shards.len() {
+                        tls_hit = false;
+                        return;
+                    }
+                    tls_shards[tls_shard_n] = (shard, e);
+                    tls_shard_n += 1;
+                    e
+                };
+                let s = &slots[soft_cache_index(page)];
+                if s.epoch != epoch || s.page != page || s.window_at == 0 {
+                    tls_hit = false;
+                    return;
+                }
+                let section_ptr = s.section.as_ptr();
+                let handle = if let Some(prev) = sections
+                    .iter()
+                    .rev()
+                    .find(|prev| std::ptr::eq(std::sync::Arc::as_ptr(prev), section_ptr))
+                {
+                    prev.handle as usize
+                } else {
+                    let Some(section) = s.section.upgrade() else {
+                        tls_hit = false;
+                        return;
+                    };
+                    let h = section.handle as usize;
+                    sections.push(section);
+                    h
+                };
+                if abort_coming {
+                    let slice_key = (handle, s.index);
+                    if check_coming
+                        && COMING_SLICE_BLOOM[coming_bloom_idx(slice_key.0, slice_key.1)].load(Ordering::Acquire) > 0
+                        && COMING_SLICES.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&slice_key)
+                    {
+                        tls_raced = true;
+                        return;
+                    }
+                    read_keys.push(slice_key);
+                }
+                let cur_addr = title + handled;
+                let within = cur_addr - page;
+                let bytes = (page + PAGE).min(end) - cur_addr;
+                let src = s.window_at + within;
+                match ops.last_mut() {
+                    Some(RunOp::Copy { src: psrc, dst_off, bytes: prev })
+                        if *psrc + *prev == src && *dst_off + *prev == handled =>
+                    {
+                        *prev += bytes;
+                    }
+                    _ => ops.push(RunOp::Copy { src, dst_off: handled, bytes }),
+                }
+                handled += bytes;
+            }
+        });
+        if tls_raced {
+            ops.clear();
+            sections.clear();
+            victory_gpu::title_memory_coming_raced(title, len);
+            return victory_gpu::SOFT_BATCH_ABORTED;
+        }
+        if tls_hit && handled == len {
+            for op in ops.drain(..) {
+                if let RunOp::Copy { src, dst_off, bytes } = op {
+                    // SAFETY: `sections` keeps each section's permanent window alive for the copy.
+                    unsafe {
+                        if write {
+                            std::ptr::copy_nonoverlapping(host.add(dst_off), src as *mut u8, bytes);
+                        } else {
+                            std::ptr::copy_nonoverlapping(src as *const u8, host.add(dst_off), bytes);
+                        }
+                    }
+                }
+            }
+            sections.clear();
+            if write {
+                return len;
+            }
+            let raced_coming = abort_coming
+                && COMING_SLICES_SEQ.load(Ordering::Acquire) != coming_seq
+                && COMING_SLICES_ACTIVE.load(Ordering::Acquire) > 0
+                && read_keys
+                    .iter()
+                    .any(|&(h, idx)| COMING_SLICE_BLOOM[coming_bloom_idx(h, idx)].load(Ordering::Acquire) > 0)
+                && {
+                    let active = COMING_SLICES.lock().unwrap_or_else(|e| e.into_inner());
+                    read_keys.iter().any(|k| active.contains_key(k))
+                };
+            if raced_coming {
+                victory_gpu::title_memory_coming_raced(title, len);
+                return victory_gpu::SOFT_BATCH_ABORTED;
+            }
+            if tls_shards[..tls_shard_n]
+                .iter()
+                .all(|&(sh, ep)| TABLES[sh].epoch.load(Ordering::Acquire) == ep)
+            {
+                return len;
+            }
+        }
+    }
+
     for _attempt in 0..3 {
         sections.clear();
         ops.clear();
@@ -2111,16 +2385,20 @@ fn read_write_run_with(
         let mut zero_pages = 0u64;
         let mut handled = 0usize;
         let mut suspect_coming: Vec<(usize, usize)> = Vec::new();
+        let mut touched_shards: Vec<(usize, u64, usize, usize, usize, usize)> = Vec::new();
         let coming_seq = COMING_SLICES_SEQ.load(Ordering::Acquire);
-        let epoch;
 
-        {
-            let table = table();
-            epoch = TABLE_EPOCH.load(Ordering::Acquire);
-            let check_coming = !write && COMING_SLICES_ACTIVE.load(Ordering::Acquire) > 0;
-            let mut expected_page = first_page;
-            for (&page, entry) in table.range(first_page..=last_page) {
+        let check_coming = abort_coming && COMING_SLICES_ACTIVE.load(Ordering::Acquire) > 0;
+        let mut expected_page = first_page;
+        for_table_shards_ordered(first_page, end, |shard, lo, hi| {
+            let table = table_shard(shard);
+            let epoch = TABLES[shard].epoch.load(Ordering::Acquire);
+            let can_cache = epoch & 1 == 0;
+            let key_lo = read_keys.len();
+            let mut stopped = false;
+            for (&page, entry) in table.range(lo..hi) {
                 if page != expected_page {
+                    stopped = true;
                     break;
                 }
                 let cur_addr = title + handled;
@@ -2150,6 +2428,9 @@ fn read_write_run_with(
                         _ => ops.push(RunOp::Zero { dst_off: handled, bytes }),
                     }
                 } else if let Some(at) = slice.section.window(slice.index, 1) {
+                    if can_cache {
+                        soft_cache_put(soft_cache_index(page), page, epoch, slice, at);
+                    }
                     if !sections
                         .last()
                         .is_some_and(|s| std::sync::Arc::ptr_eq(s, &slice.section))
@@ -2176,19 +2457,30 @@ fn read_write_run_with(
                 handled += bytes;
                 expected_page = match expected_page.checked_add(PAGE) {
                     Some(p) => p,
-                    None => break,
+                    None => {
+                        stopped = true;
+                        break;
+                    }
                 };
             }
-        }
+            let key_hi = read_keys.len();
+            if key_hi > key_lo {
+                touched_shards.push((shard, epoch, lo, hi, key_lo, key_hi));
+            }
+            !stopped && expected_page >= hi
+        });
 
-        if !suspect_coming.is_empty() && {
-            let active = COMING_SLICES.lock().unwrap_or_else(|e| e.into_inner());
-            suspect_coming.iter().any(|k| active.contains_key(k))
-        } {
+        if abort_coming
+            && !suspect_coming.is_empty()
+            && {
+                let active = COMING_SLICES.lock().unwrap_or_else(|e| e.into_inner());
+                suspect_coming.iter().any(|k| active.contains_key(k))
+            }
+        {
             ops.clear();
             sections.clear();
             victory_gpu::title_memory_coming_raced(title, len);
-            return 0;
+            return victory_gpu::SOFT_BATCH_ABORTED;
         }
 
         if zero_pages > 0 {
@@ -2234,10 +2526,11 @@ fn read_write_run_with(
             sections.clear();
             return result;
         }
-        // Re-validate COMING_SLICES (via lock-free bloom first) and TABLE_EPOCH
-        // after copying so we never stitch 64 KiB macro-tiles from two different
-        // textures or half-written BC blocks.
-        let raced_coming = COMING_SLICES_SEQ.load(Ordering::Acquire) != coming_seq
+        // Re-validate COMING_SLICES (via lock-free bloom first) and per-shard
+        // epochs after copying so we never stitch 64 KiB macro-tiles from two
+        // different textures or half-written BC blocks.
+        let raced_coming = abort_coming
+            && COMING_SLICES_SEQ.load(Ordering::Acquire) != coming_seq
             && COMING_SLICES_ACTIVE.load(Ordering::Acquire) > 0
             && read_keys
                 .iter()
@@ -2249,43 +2542,42 @@ fn read_write_run_with(
         if raced_coming {
             sections.clear();
             victory_gpu::title_memory_coming_raced(title, len);
-            return 0;
+            return victory_gpu::SOFT_BATCH_ABORTED;
         }
-        if TABLE_EPOCH.load(Ordering::Acquire) == epoch {
-            sections.clear();
-            return result;
-        }
-        // Global `TABLE_EPOCH` advanced (usually from an unrelated streaming
-        // remap elsewhere in the 24 GiB VA space): verify in ~1 us whether our
-        // exact `[first_page..=last_page]` run still maps to `read_keys` before
-        // discarding a multi-megabyte copy or falling back to sparse reads.
-        // Keep `sections` alive across this check to prevent handle-reuse ABA.
-        let same_mappings = {
-            let table = table();
-            let mut expected_page = first_page;
-            let mut matched = 0usize;
-            for (&page, entry) in table.range(first_page..=last_page) {
-                if page != expected_page || matched >= read_keys.len() {
+        // Keep `sections` alive across the re-check below to prevent handle-reuse ABA.
+        let mut all_same = true;
+        for &(shard, epoch, lo, hi, key_lo, key_hi) in &touched_shards {
+            if TABLES[shard].epoch.load(Ordering::Acquire) == epoch {
+                continue;
+            }
+            let table = table_shard(shard);
+            let mut expected = lo;
+            let mut matched = key_lo;
+            for (&page, entry) in table.range(lo..hi) {
+                if page != expected || matched >= key_hi {
                     break;
                 }
                 if (entry.slice.section.handle as usize, entry.slice.index) != read_keys[matched] {
                     break;
                 }
                 matched += 1;
-                match expected_page.checked_add(PAGE) {
-                    Some(p) => expected_page = p,
+                match expected.checked_add(PAGE) {
+                    Some(p) => expected = p,
                     None => break,
                 }
             }
-            matched == read_keys.len()
-        };
+            if matched != key_hi {
+                all_same = false;
+                break;
+            }
+        }
         sections.clear();
-        if same_mappings {
+        if all_same {
             return result;
         }
     }
     victory_gpu::title_memory_coming_raced(title, len);
-    0
+    victory_gpu::SOFT_BATCH_ABORTED
 }
 
 fn read_write_run(title: usize, host: *mut u8, len: usize, write: bool) -> usize {
@@ -2299,7 +2591,11 @@ fn read_write_run(title: usize, host: *mut u8, len: usize, write: bool) -> usize
     let first_page = title - title % PAGE;
     let last_page = (end - 1) - (end - 1) % PAGE;
     if first_page == last_page {
-        return if read_write(title, host, len, write) { len } else { 0 };
+        return match read_write_status(title, host, len, write) {
+            RwStatus::Done => len,
+            RwStatus::Missing => 0,
+            RwStatus::Aborted => victory_gpu::SOFT_BATCH_ABORTED,
+        };
     }
     RUN_SCRATCH.with(|cell| {
         if let Ok(mut guard) = cell.try_borrow_mut() {
@@ -2312,6 +2608,342 @@ fn read_write_run(title: usize, host: *mut u8, len: usize, write: bool) -> usize
     })
 }
 
+/// Zero-copy read visitor over a contiguous run of soft pages `[title, title + len)`:
+/// invokes `visit(offset, Some(slice), bytes)` directly on pinned `Section::window`
+/// memory (or `None` for uncommitted zero pages), avoiding intermediate staging copies.
+/// Returns bytes visited, `0` if a leading page is missing, or `SOFT_BATCH_ABORTED`
+/// if a concurrent DirectStorage write or remap invalidated the read (caller must
+/// invalidate any derived hashes and fall back).
+fn visit_read_run(
+    title: usize,
+    len: usize,
+    visit: &mut dyn FnMut(usize, Option<&[u8]>, usize),
+) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    RUN_SCRATCH.with(|cell| {
+        if let Ok(mut guard) = cell.try_borrow_mut() {
+            let (sections, ops, read_keys) = &mut *guard;
+            visit_read_run_with(title, len, visit, sections, ops, read_keys)
+        } else {
+            let (mut sections, mut ops, mut read_keys) = (Vec::new(), Vec::new(), Vec::new());
+            visit_read_run_with(title, len, visit, &mut sections, &mut ops, &mut read_keys)
+        }
+    })
+}
+
+fn visit_read_run_with(
+    title: usize,
+    len: usize,
+    visit: &mut dyn FnMut(usize, Option<&[u8]>, usize),
+    sections: &mut Vec<std::sync::Arc<super::Section>>,
+    ops: &mut Vec<RunOp>,
+    read_keys: &mut Vec<(usize, usize)>,
+) -> usize {
+    sections.clear();
+    ops.clear();
+    read_keys.clear();
+    let end = match title.checked_add(len) {
+        Some(e) => e,
+        None => return 0,
+    };
+    let first_page = title - title % PAGE;
+    let last_page = (end - 1) - (end - 1) % PAGE;
+    let page_count = (last_page - first_page) / PAGE + 1;
+    let on_wine = super::on_wine();
+    let abort_coming = victory_gpu::soft_abort_on_coming();
+    let coming_seq = COMING_SLICES_SEQ.load(Ordering::Acquire);
+    let check_coming = abort_coming && COMING_SLICES_ACTIVE.load(Ordering::Acquire) > 0;
+
+    // 1. Lock-free TLS fast path up to 1 MiB (16 pages).
+    const TLS_RUN_MAX_PAGES: usize = 16;
+    if page_count <= TLS_RUN_MAX_PAGES {
+        let mut tls_shards = [(0usize, 0u64); 2];
+        let mut tls_shard_n = 0usize;
+        let mut tls_hit = true;
+        let mut tls_raced = false;
+        let mut handled = 0usize;
+        SOFT_CACHE.with(|cell| {
+            let Ok(cache) = cell.try_borrow() else {
+                tls_hit = false;
+                return;
+            };
+            let Some(slots) = cache.as_ref() else {
+                tls_hit = false;
+                return;
+            };
+            for k in 0..page_count {
+                let page = first_page + k * PAGE;
+                let shard = table_shard_index(page);
+                let epoch = if tls_shard_n > 0 && tls_shards[tls_shard_n - 1].0 == shard {
+                    tls_shards[tls_shard_n - 1].1
+                } else {
+                    let e = TABLES[shard].epoch.load(Ordering::Acquire);
+                    if e & 1 != 0 || tls_shard_n >= tls_shards.len() {
+                        tls_hit = false;
+                        return;
+                    }
+                    tls_shards[tls_shard_n] = (shard, e);
+                    tls_shard_n += 1;
+                    e
+                };
+                let s = &slots[soft_cache_index(page)];
+                if s.epoch != epoch || s.page != page || s.window_at == 0 {
+                    tls_hit = false;
+                    return;
+                }
+                let section_ptr = s.section.as_ptr();
+                let handle = if let Some(prev) = sections
+                    .iter()
+                    .rev()
+                    .find(|prev| std::ptr::eq(std::sync::Arc::as_ptr(prev), section_ptr))
+                {
+                    prev.handle as usize
+                } else {
+                    let Some(section) = s.section.upgrade() else {
+                        tls_hit = false;
+                        return;
+                    };
+                    let h = section.handle as usize;
+                    sections.push(section);
+                    h
+                };
+                if abort_coming {
+                    let slice_key = (handle, s.index);
+                    if check_coming
+                        && COMING_SLICE_BLOOM[coming_bloom_idx(slice_key.0, slice_key.1)].load(Ordering::Acquire) > 0
+                        && COMING_SLICES.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&slice_key)
+                    {
+                        tls_raced = true;
+                        return;
+                    }
+                    read_keys.push(slice_key);
+                }
+                let cur_addr = title + handled;
+                let within = cur_addr - page;
+                let bytes = (page + PAGE).min(end) - cur_addr;
+                let src = s.window_at + within;
+                match ops.last_mut() {
+                    Some(RunOp::Copy { src: psrc, dst_off, bytes: prev })
+                        if *psrc + *prev == src && *dst_off + *prev == handled =>
+                    {
+                        *prev += bytes;
+                    }
+                    _ => ops.push(RunOp::Copy { src, dst_off: handled, bytes }),
+                }
+                handled += bytes;
+            }
+        });
+        if tls_raced {
+            ops.clear();
+            sections.clear();
+            victory_gpu::title_memory_coming_raced(title, len);
+            return victory_gpu::SOFT_BATCH_ABORTED;
+        }
+        if tls_hit && handled == len {
+            for op in ops.drain(..) {
+                if let RunOp::Copy { src, dst_off, bytes } = op {
+                    // SAFETY: `sections` keeps each section's permanent window alive for the slice lifetime.
+                    let slice = unsafe { std::slice::from_raw_parts(src as *const u8, bytes) };
+                    visit(dst_off, Some(slice), bytes);
+                }
+            }
+            sections.clear();
+            let raced_coming = abort_coming
+                && COMING_SLICES_SEQ.load(Ordering::Acquire) != coming_seq
+                && COMING_SLICES_ACTIVE.load(Ordering::Acquire) > 0
+                && read_keys
+                    .iter()
+                    .any(|&(h, idx)| COMING_SLICE_BLOOM[coming_bloom_idx(h, idx)].load(Ordering::Acquire) > 0)
+                && {
+                    let active = COMING_SLICES.lock().unwrap_or_else(|e| e.into_inner());
+                    read_keys.iter().any(|k| active.contains_key(k))
+                };
+            if raced_coming
+                || !tls_shards[..tls_shard_n]
+                    .iter()
+                    .all(|&(sh, ep)| TABLES[sh].epoch.load(Ordering::Acquire) == ep)
+            {
+                victory_gpu::title_memory_coming_raced(title, len);
+                return victory_gpu::SOFT_BATCH_ABORTED;
+            }
+            return len;
+        }
+        ops.clear();
+        sections.clear();
+        read_keys.clear();
+    }
+
+    // 2. Sharded table lookup path (populates `SOFT_CACHE` for subsequent calls).
+    let mut zero_pages = 0u64;
+    let mut handled = 0usize;
+    let mut suspect_coming: Vec<(usize, usize)> = Vec::new();
+    let mut touched_shards: Vec<(usize, u64, usize, usize, usize, usize)> = Vec::new();
+    let mut expected_page = first_page;
+    for_table_shards_ordered(first_page, end, |shard, lo, hi| {
+        let table = table_shard(shard);
+        let epoch = TABLES[shard].epoch.load(Ordering::Acquire);
+        let can_cache = epoch & 1 == 0;
+        let key_lo = read_keys.len();
+        let mut stopped = false;
+        for (&page, entry) in table.range(lo..hi) {
+            if page != expected_page {
+                stopped = true;
+                break;
+            }
+            let cur_addr = title + handled;
+            let within = cur_addr - page;
+            let bytes = (page + PAGE).min(end) - cur_addr;
+            let slice = &entry.slice;
+            let slice_key = (slice.section.handle as usize, slice.index);
+            if check_coming
+                && COMING_SLICE_BLOOM[coming_bloom_idx(slice_key.0, slice_key.1)].load(Ordering::Acquire) > 0
+            {
+                suspect_coming.push(slice_key);
+            }
+            read_keys.push(slice_key);
+            let committed = on_wine
+                || slice.section.committed[slice.index / 64].load(Ordering::Acquire)
+                    >> (slice.index % 64)
+                    & 1
+                    != 0;
+            if !committed {
+                zero_pages += 1;
+                match ops.last_mut() {
+                    Some(RunOp::Zero { dst_off, bytes: prev }) if *dst_off + *prev == handled => {
+                        *prev += bytes;
+                    }
+                    _ => ops.push(RunOp::Zero { dst_off: handled, bytes }),
+                }
+            } else if let Some(at) = slice.section.window(slice.index, 1) {
+                if can_cache {
+                    soft_cache_put(soft_cache_index(page), page, epoch, slice, at);
+                }
+                if !sections
+                    .last()
+                    .is_some_and(|s| std::sync::Arc::ptr_eq(s, &slice.section))
+                {
+                    sections.push(slice.section.clone());
+                }
+                let src = at + within;
+                match ops.last_mut() {
+                    Some(RunOp::Copy { src: psrc, dst_off, bytes: prev })
+                        if *psrc + *prev == src && *dst_off + *prev == handled =>
+                    {
+                        *prev += bytes;
+                    }
+                    _ => ops.push(RunOp::Copy { src, dst_off: handled, bytes }),
+                }
+            } else {
+                ops.push(RunOp::MapFallback {
+                    slice: slice.clone(),
+                    within,
+                    dst_off: handled,
+                    bytes,
+                });
+            }
+            handled += bytes;
+            expected_page = match expected_page.checked_add(PAGE) {
+                Some(p) => p,
+                None => {
+                    stopped = true;
+                    break;
+                }
+            };
+        }
+        let key_hi = read_keys.len();
+        if key_hi > key_lo {
+            touched_shards.push((shard, epoch, lo, hi, key_lo, key_hi));
+        }
+        !stopped && expected_page >= hi
+    });
+
+    if abort_coming
+        && !suspect_coming.is_empty()
+        && {
+            let active = COMING_SLICES.lock().unwrap_or_else(|e| e.into_inner());
+            suspect_coming.iter().any(|k| active.contains_key(k))
+        }
+    {
+        ops.clear();
+        sections.clear();
+        victory_gpu::title_memory_coming_raced(title, len);
+        return victory_gpu::SOFT_BATCH_ABORTED;
+    }
+
+    if zero_pages > 0 {
+        count(12, zero_pages);
+    }
+
+    let mut result = handled;
+    for op in ops.drain(..) {
+        match op {
+            RunOp::Zero { dst_off, bytes } => {
+                visit(dst_off, None, bytes);
+            }
+            RunOp::Copy { src, dst_off, bytes } => {
+                // SAFETY: `sections` keeps each section's permanent window alive for the slice lifetime.
+                let slice = unsafe { std::slice::from_raw_parts(src as *const u8, bytes) };
+                visit(dst_off, Some(slice), bytes);
+            }
+            RunOp::MapFallback { slice, within, dst_off, bytes } => {
+                let Some(mut view) = super::View::map(&slice, 1) else {
+                    result = dst_off;
+                    break;
+                };
+                let slice = &view.bytes()[within..within + bytes];
+                visit(dst_off, Some(slice), bytes);
+            }
+        }
+    }
+    ops.clear();
+    sections.clear();
+    if result == 0 {
+        return 0;
+    }
+    let raced_coming = abort_coming
+        && COMING_SLICES_SEQ.load(Ordering::Acquire) != coming_seq
+        && COMING_SLICES_ACTIVE.load(Ordering::Acquire) > 0
+        && read_keys
+            .iter()
+            .any(|&(h, idx)| COMING_SLICE_BLOOM[coming_bloom_idx(h, idx)].load(Ordering::Acquire) > 0)
+        && {
+            let active = COMING_SLICES.lock().unwrap_or_else(|e| e.into_inner());
+            read_keys.iter().any(|k| active.contains_key(k))
+        };
+    if raced_coming {
+        victory_gpu::title_memory_coming_raced(title, len);
+        return victory_gpu::SOFT_BATCH_ABORTED;
+    }
+    for &(shard, epoch, lo, hi, key_lo, key_hi) in &touched_shards {
+        if TABLES[shard].epoch.load(Ordering::Acquire) == epoch {
+            continue;
+        }
+        let table = table_shard(shard);
+        let mut expected = lo;
+        let mut matched = key_lo;
+        for (&page, entry) in table.range(lo..hi) {
+            if page != expected || matched >= key_hi {
+                break;
+            }
+            if (entry.slice.section.handle as usize, entry.slice.index) != read_keys[matched] {
+                break;
+            }
+            matched += 1;
+            match expected.checked_add(PAGE) {
+                Some(p) => expected = p,
+                None => break,
+            }
+        }
+        if matched != key_hi {
+            victory_gpu::title_memory_coming_raced(title, len);
+            return victory_gpu::SOFT_BATCH_ABORTED;
+        }
+    }
+    result
+}
+
 /// For the copier's line: what the table did since the last one.
 pub(super) fn line(secs: f64) -> Option<String> {
     if level() == 0 && !ANY.load(Ordering::Acquire) {
@@ -2319,10 +2951,12 @@ pub(super) fn line(secs: f64) -> Option<String> {
     }
     let n: [u64; 32] = std::array::from_fn(|i| COUNTS[i].swap(0, Ordering::Relaxed));
     let [read, written, passed, told_elsewhere, through_other, gpu_only] = victory_gpu::soft_counts();
-    let (pages, mapped) = {
-        let table = table();
-        (table.len(), table.values().filter(|e| e.mapped).count())
-    };
+    let (mut pages, mut mapped) = (0usize, 0usize);
+    for shard in 0..TABLE_SHARDS {
+        let table = table_shard(shard);
+        pages += table.len();
+        mapped += table.values().filter(|e| e.mapped).count();
+    }
     let per = |n: u64| n as f64 / secs;
     Some(format!(
         "streamed pages in our table (VICTORY_SOFT_PAGES={}) per second: {:.0} pages changed ({:.0} of them the same page again) by {:.1} page-mapping copies and {:.1} maps of the title's; \
