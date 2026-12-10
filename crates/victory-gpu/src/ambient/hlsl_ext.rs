@@ -630,6 +630,24 @@ float3 room_bounce_base_with_day(float4 day) {
     return max(base, float3(0.055, 0.052, 0.048));
 }
 
+#if defined(SM66) && defined(HAS_WAVE64)
+// Zero-`s_nop 6` full-Wave64 minimum reduction (`quad_perm` DPP + 16-lane
+// `WaveReadLaneAt` balanced tree; all 64 lanes must be active).
+float wave64_min_all(float x) {
+    x = min(x, QuadReadAcrossX(x));
+    x = min(x, QuadReadAcrossY(x));
+    float a0 = min(WaveReadLaneAt(x,  0u), WaveReadLaneAt(x,  4u));
+    float a1 = min(WaveReadLaneAt(x,  8u), WaveReadLaneAt(x, 12u));
+    float a2 = min(WaveReadLaneAt(x, 16u), WaveReadLaneAt(x, 20u));
+    float a3 = min(WaveReadLaneAt(x, 24u), WaveReadLaneAt(x, 28u));
+    float a4 = min(WaveReadLaneAt(x, 32u), WaveReadLaneAt(x, 36u));
+    float a5 = min(WaveReadLaneAt(x, 40u), WaveReadLaneAt(x, 44u));
+    float a6 = min(WaveReadLaneAt(x, 48u), WaveReadLaneAt(x, 52u));
+    float a7 = min(WaveReadLaneAt(x, 56u), WaveReadLaneAt(x, 60u));
+    return min(min(min(a0, a1), min(a2, a3)), min(min(a4, a5), min(a6, a7)));
+}
+#endif
+
 float3 room_bounce_base() {
     return room_bounce_base_with_day(daylight_reference());
 }
@@ -837,6 +855,18 @@ void gather_ext(uint3 at : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gt
     GroupMemoryBarrierWithGroupSync();
     float4 gp = gs_gp[lane];
     float3 p = gp.xyz;
+#if defined(SM66) && defined(HAS_WAVE64)
+    uint has_int = WaveReadLaneFirst(gs_has_int);
+    uint has_ext = WaveReadLaneFirst(gs_has_ext);
+    if ((has_int | has_ext) == 0u) return;
+    bool p_int = gp.w > 0.5;
+    float r2q = 0.0625 + 0.000625 * p.z * p.z;
+    float whole = 0;
+    float3 toward = 0, light = 0, red = 0, green = 0, blue = 0;
+    float sky_whole = 0, sky_share_acc = 0;
+    float3 sky_toward = 0, sky_open = 0;
+    float ext_cap = WaveReadLaneFirst(max(5.0 * gs_gint_base_l, 1.8));
+#else
     uint has_int = gs_has_int;
     uint has_ext = gs_has_ext;
     if ((has_int | has_ext) == 0u) return;
@@ -848,6 +878,7 @@ void gather_ext(uint3 at : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gt
     float sky_whole = 0, sky_share_acc = 0;
     float3 sky_toward = 0, sky_open = 0;
     float ext_cap = max(5.0 * gs_gint_base_l, 1.8);
+#endif
     uint zoff = z * 64u;
     // Uniform cbuffer-guarded bounds prevent FXC/amdxc64 from over-unrolling
     // the 9x64 gather loops (keeping VGPRs <= 64 for full RDNA4 occupancy).
@@ -970,11 +1001,11 @@ void gather_ext(uint3 at : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gt
                     red = mad(cb.r, wdb, red);
                     green = mad(cb.g, wdb, green);
                     blue = mad(cb.b, wdb, blue);
-                    if (pa.z > 900.0) {
+                    [branch] if (WaveReadLaneFirst(pa.z) > 900.0) {
                         sky_share_acc += wa;
                         sky_open += wda;
                     }
-                    if (pb.z > 900.0) {
+                    [branch] if (WaveReadLaneFirst(pb.z) > 900.0) {
                         sky_share_acc += wb;
                         sky_open += wdb;
                     }
@@ -1007,11 +1038,11 @@ void gather_ext(uint3 at : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gt
                     red = mad(Lb.r, wdb, red);
                     green = mad(Lb.g, wdb, green);
                     blue = mad(Lb.b, wdb, blue);
-                    if (pa.z > 900.0) {
+                    [branch] if (WaveReadLaneFirst(pa.z) > 900.0) {
                         sky_share_acc += wa;
                         sky_open += wda;
                     }
-                    if (pb.z > 900.0) {
+                    [branch] if (WaveReadLaneFirst(pb.z) > 900.0) {
                         sky_share_acc += wb;
                         sky_open += wdb;
                     }
@@ -1045,9 +1076,9 @@ void gather_ext(uint3 at : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gt
             GroupMemoryBarrier();
             if (!any_sky) {
                 [loop] for (uint k = zoff; k < kend; k++) {
-                    float4 ca = gs_gcell[k * 2u];
-                    float4 ia = gs_gcell[k * 2u + 1u];
-                    float2 ma = gs_gmeta[k];
+                    float4 ca = WaveReadLaneFirst(gs_gcell[k * 2u]);
+                    float4 ia = WaveReadLaneFirst(gs_gcell[k * 2u + 1u]);
+                    float2 ma = WaveReadLaneFirst(gs_gmeta[k]);
                     float3 da = ca.xyz - p;
                     float t2a = mad(da.z, da.z, mad(da.y, da.y, mad(da.x, da.x, r2q)));
                     float inv_a = rcp(mad(r2q, 3.0, t2a));
@@ -1066,9 +1097,9 @@ void gather_ext(uint3 at : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gt
                 }
             } else {
                 [loop] for (uint k = zoff; k < kend; k++) {
-                    float4 ca = gs_gcell[k * 2u];
-                    float4 ia = gs_gcell[k * 2u + 1u];
-                    float2 ma = gs_gmeta[k];
+                    float4 ca = WaveReadLaneFirst(gs_gcell[k * 2u]);
+                    float4 ia = WaveReadLaneFirst(gs_gcell[k * 2u + 1u]);
+                    float2 ma = WaveReadLaneFirst(gs_gmeta[k]);
                     float3 da = ca.xyz - p;
                     float t2a = mad(da.z, da.z, mad(da.y, da.y, mad(da.x, da.x, r2q)));
                     float inv_a = rcp(mad(r2q, 3.0, t2a));
@@ -1086,7 +1117,7 @@ void gather_ext(uint3 at : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gt
                     float3 rda = ma.x * ida;
                     sky_whole += wra;
                     sky_toward += rda;
-                    if (ca.z > 900.0) {
+                    [branch] if (WaveReadLaneFirst(ca.z) > 900.0) {
                         sky_share_acc += wra;
                         sky_open += rda;
                     }
@@ -1121,9 +1152,9 @@ void gather_ext(uint3 at : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gt
             bool has_sky = WaveActiveAnyTrue(is_sky0);
             GroupMemoryBarrier();
             [loop] for (uint k = zoff; k < kend; k++) {
-                float4 c = gs_gcell[k * 2u];
-                float4 cell = gs_gcell[k * 2u + 1u];
-                float2 meta = gs_gmeta[k];
+                float4 c = WaveReadLaneFirst(gs_gcell[k * 2u]);
+                float4 cell = WaveReadLaneFirst(gs_gcell[k * 2u + 1u]);
+                float2 meta = WaveReadLaneFirst(gs_gmeta[k]);
                 float3 d = c.xyz - p;
                 float t2 = mad(d.z, d.z, mad(d.y, d.y, mad(d.x, d.x, r2q)));
                 float inv_dr = rcp(mad(r2q, 3.0, t2));
@@ -1133,7 +1164,7 @@ void gather_ext(uint3 at : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gt
                 float w = wm * inv_dr;
                 float3 L;
                 if (p_int) {
-                    float4 ic = gs_gred[k];
+                    float4 ic = WaveReadLaneFirst(gs_gred[k]);
                     L = ic.rgb * min(s, ic.a);
                 } else {
                     L = cell.rgb * s;
@@ -1150,7 +1181,7 @@ void gather_ext(uint3 at : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gt
                 float3 raw_dir = cw * inv_dir;
                 sky_whole += w_raw;
                 sky_toward += raw_dir;
-                if (has_sky && c.z > 900.0) {
+                [branch] if (has_sky && WaveReadLaneFirst(c.z) > 900.0) {
                     sky_share_acc += w_raw;
                     sky_open += raw_dir;
                 }
@@ -1537,7 +1568,13 @@ void gather_ext(uint3 at : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gt
         gs_gred[32u + lane] = asfloat(extra.Load4(off + 16u));
     }
     GroupMemoryBarrierWithGroupSync();
+#if defined(SM66) && defined(HAS_WAVE64)
+    uint ax_out = WaveReadLaneFirst(gid.x) * 16u + (lane & 15u);
+    uint ay_out = WaveReadLaneFirst(gid.y) * 4u + (lane >> 4u);
+    if (z != 0u || ax_out >= PX || ay_out >= PY) return;
+#else
     if (z != 0u || !valid) return;
+#endif
     {
         float4 tw = gs_gcell[lane];
         float4 ls = gs_gcell[64u + lane];
@@ -1577,7 +1614,11 @@ void gather_ext(uint3 at : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gt
     float4 out_r = float4(red * inv_whole - light.r * toward, light.r);
     float4 out_g = float4(green * inv_whole - light.g * toward, light.g);
     float4 out_b = float4(blue * inv_whole - light.b * toward, light.b);
+#if defined(SM66) && defined(HAS_WAVE64)
+    uint idx = ay_out * PX + ax_out;
+#else
     uint idx = at.y * PX + at.x;
+#endif
     sky_whole = max(sky_whole, 1e-6);
     float inv_sky = rcp(sky_whole);
     float sh = sky_share_acc * inv_sky;
@@ -1586,7 +1627,7 @@ void gather_ext(uint3 at : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gt
     // dispatch, UAV barrier, or `points` RMW).
     uint nlights = gs_gnlights;
     if (nlights > 0u && p.z <= 900.0) {
-        float interior_v = gp.w;
+        float interior_v = gs_gp[lane].w;
         bool has_st = gs_gstencil_ready != 0u;
         uint int_mask = gs_gal_int_mask;
         uint ext_mask = gs_gal_ext_mask;
@@ -2066,6 +2107,31 @@ float compute_ao(int2 p, float2 size, float3 c, float3 n, float noise, float px)
     int2 max_p = int2(size) - 1;
     float2 c_rot = float2(cp, sp) * px_c;
     float occ_c = 0.0;
+    float inv_rr2 = rcp(radius * radius);
+    float2 r_rot = float2(cp, sp) * px;
+    float bias_r = bias * 1.5;
+    float occ_r = 0.0;
+#if defined(SM66) && defined(HAS_WAVE64)
+    // 3x4 batched loop: 4 overlapped `depth.Load()` in flight per iteration ->
+    // drops `compute_ao` peak VGPRs from 60 -> 42 while keeping identical taps.
+    uint nb = ((width | height) != 0u) ? 3u : 0u;
+    [loop] for (uint b = 0u; b < nb; b++) {
+        [unroll] for (uint k = 0u; k < 4u; k++) {
+            uint idx = b * 4u + k;
+            bool is_c = idx < 5u;
+            float2 tap = is_c ? AO_TAPS_C[min(idx, 4u)] : AO_TAPS_R[min(idx - 5u, 6u)];
+            float2 rot = is_c ? c_rot : r_rot;
+            float2 o = float2(tap.x * rot.x - tap.y * rot.y, tap.x * rot.y + tap.y * rot.x);
+            int2 q = clamp(p + int2(round(o)), int2(0, 0), max_p);
+            float qz = min(near * rcp(max(depth.Load(int3(q, 0)), 1e-7)), 1000.0);
+            float3 v = float3((float(q.x) * uvs + uvb_x) * qz, (uvb_y - float(q.y) * uvs) * qz, qz) - c;
+            float vv = dot(v, v);
+            float over = dot(v, n) - (is_c ? bias : bias_r);
+            float term = max(over, 0.0) * rsqrt(vv + 1e-6) * saturate(1.0 - vv * (is_c ? inv_rc2 : inv_rr2));
+            if (is_c) occ_c += term; else occ_r += term;
+        }
+    }
+#else
     [unroll] for (uint i = 0u; i < 5u; i++) {
         float2 tap = AO_TAPS_C[i];
         float2 o = float2(tap.x * c_rot.x - tap.y * c_rot.y, tap.x * c_rot.y + tap.y * c_rot.x);
@@ -2076,10 +2142,6 @@ float compute_ao(int2 p, float2 size, float3 c, float3 n, float noise, float px)
         float over = dot(v, n) - bias;
         occ_c += max(over, 0.0) * rsqrt(vv + 1e-6) * saturate(1.0 - vv * inv_rc2);
     }
-    float inv_rr2 = rcp(radius * radius);
-    float2 r_rot = float2(cp, sp) * px;
-    float bias_r = bias * 1.5;
-    float occ_r = 0.0;
     [unroll] for (uint j = 0u; j < 7u; j++) {
         float2 tap = AO_TAPS_R[j];
         float2 o = float2(tap.x * r_rot.x - tap.y * r_rot.y, tap.x * r_rot.y + tap.y * r_rot.x);
@@ -2090,6 +2152,7 @@ float compute_ao(int2 p, float2 size, float3 c, float3 n, float noise, float px)
         float over = dot(v, n) - bias_r;
         occ_r += max(over, 0.0) * rsqrt(vv + 1e-6) * saturate(1.0 - vv * inv_rr2);
     }
+#endif
     return saturate(1.0 - strength * 2.15 * ((0.45 * 0.2) * occ_c + (0.55 / 7.0) * occ_r));
 }
 
@@ -2148,6 +2211,20 @@ float3 suppress_firefly_hi3_cap(float3 center, float hi3, float int_w, bool is_s
 
 #if defined(SM66) && defined(HAS_WAVE64)
 CamFrame load_cam_wave_first() {
+#ifdef RO_STATS
+    float4 a = asfloat(extra.Load4(0));
+    float4 b = asfloat(extra.Load4(16));
+    float4 c = asfloat(extra.Load4(32));
+    float4 d = asfloat(extra.Load4(48));
+    uint mv = extra.Load(72u);
+    CamFrame cf;
+    cf.pos = a.xyz; cf.near_z = a.w;
+    cf.right = b.xyz; cf.tan_x = b.w;
+    cf.up = c.xyz; cf.tan_y = c.w;
+    cf.forward = d.xyz; cf.far_z = d.w;
+    cf.valid = mv != 0u;
+    return cf;
+#else
     float4 a = 0, b = 0, c = 0, d = 0;
     uint mv = 0u;
     if (WaveIsFirstLane()) {
@@ -2164,6 +2241,7 @@ CamFrame load_cam_wave_first() {
     cf.forward = WaveReadLaneFirst(d.xyz); cf.far_z = WaveReadLaneFirst(d.w);
     cf.valid = WaveReadLaneFirst(mv) != 0u;
     return cf;
+#endif
 }
 
 [WaveSize(64)]
@@ -2183,47 +2261,36 @@ void raise_ext(uint3 at : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gti
     // Zero-LDS, zero-UAV sky early-exit BEFORE touching metadata, light, or points.
     if (!WaveActiveAnyTrue(active)) return;
 
-    // Broadcast wave-uniform tile metadata into SGPRs (reading precomputed
-    // frame constants from `sky[FRAME_CACHE_*]` written once per frame by
-    // `typical()`, falling back inline only when standalone tests omit `typical`).
-    uint use_grid_z_u = 0u;
+    // Issue diffuse `light`, `stencil_tex`, and `rough_spec` loads BEFORE tile
+    // metadata (unconditional uniform-predicated loads so all 3 VRAM fetches
+    // overlap in flight with scalar metadata loads and zero mid-group `s_wait`).
+    uint light_u = light[p_clamped];
+    uint st_g = has_stencil ? stencil_tex.Load(int3(p_clamped, 0)).g : 0u;
+    uint sp_u_init = (has_rough_spec && constant <= 0.0) ? rough_spec[p_clamped] : 0u;
+
+    bool use_grid_z = extra.Load(EXTRA_GRID_Z_DIM) == (width | (height << 16u));
     float3 room_base = 0;
     float ramp = 1.0;
     float typical_tile = 0.0;
     float ext_ff_cap = 28.0;
-    uint zone_flags = 0u;
-    if (gi == 0u) {
-        use_grid_z_u = (extra.Load(EXTRA_GRID_Z_DIM) == (width | (height << 16u))) ? 1u : 0u;
-        float4 meta = sky[FRAME_CACHE_META];
-        if (meta.y == 1.0) {
-            float4 rm = sky[FRAME_CACHE_ROOM];
-            float4 mc = sky[FRAME_CACHE_MISC];
-            room_base = rm.rgb;
-            ext_ff_cap = rm.w;
-            ramp = mc.x;
-            typical_tile = mc.y;
-        } else {
-            float4 day = daylight_reference();
-            room_base = room_bounce_base_with_day(day);
-            ramp = fresh > 0.0 ? saturate(cells[CELLS].a / fresh) : 1.0;
-            typical_tile = title_light() * ramp;
-            ext_ff_cap = day.w > 0.0 ? clamp(7.0 * day.w, 8.0, 36.0) : 28.0;
-        }
-        int2 c_mid = int2(((float2(gid.xy) * 8.0 + 4.0) / size) * float2(CACHED_W, CACHED_H));
-        zone_flags = has_stencil ? zone_flags_3x3(c_mid) : 0u;
+    float4 meta = sky[FRAME_CACHE_META];
+    if (meta.y == 1.0) {
+        float4 rm = sky[FRAME_CACHE_ROOM];
+        float4 mc = sky[FRAME_CACHE_MISC];
+        room_base = rm.rgb;
+        ext_ff_cap = rm.w;
+        ramp = mc.x;
+        typical_tile = mc.y;
+    } else {
+        float4 day = daylight_reference();
+        room_base = room_bounce_base_with_day(day);
+        ramp = fresh > 0.0 ? saturate(cells[CELLS].a / fresh) : 1.0;
+        typical_tile = title_light() * ramp;
+        ext_ff_cap = day.w > 0.0 ? clamp(7.0 * day.w, 8.0, 36.0) : 28.0;
     }
-    bool use_grid_z = WaveReadLaneFirst(use_grid_z_u) != 0u;
-    room_base = WaveReadLaneFirst(room_base);
-    ramp = WaveReadLaneFirst(ramp);
-    typical_tile = WaveReadLaneFirst(typical_tile);
-    ext_ff_cap = WaveReadLaneFirst(ext_ff_cap);
-    zone_flags = WaveReadLaneFirst(zone_flags);
-
-    // Issue diffuse `light`, `stencil_tex`, and `rough_spec` loads together so
-    // all three memory fetches overlap in flight before unpacking/hi3.
-    uint light_u = light[p_clamped];
-    bool px_int_init = active && has_stencil && ((stencil_tex.Load(int3(p, 0)).g & 8u) != 0u);
-    uint sp_u_init = (has_rough_spec && constant <= 0.0) ? rough_spec[p_clamped] : 0u;
+    int2 c_mid = int2(((float2(WaveReadLaneFirst(gid.x), WaveReadLaneFirst(gid.y)) * 8.0 + 4.0) / size) * float2(CACHED_W, CACHED_H));
+    uint zone_flags = has_stencil ? zone_flags_3x3(c_mid) : 0u;
+    bool px_int_init = active && ((st_g & 8u) != 0u);
 
     float3 raw_was = unpack(light_u);
     bool is_bad = garbage_r9(raw_was);
@@ -2247,11 +2314,13 @@ void raise_ext(uint3 at : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gti
     bool s_check_needed = false;
     float s_hi3_val = 0.0;
     if (constant <= 0.0) {
-        float d_min = WaveActiveMin(was_e);
-        float d_max = WaveActiveMax(active ? was_e : 0.0);
         float d_thresh = maybe_int ? 0.04 : 0.14;
-        float d_cap_tile = min(maybe_int ? (2.1 * d_min + 0.035) : (2.8 * d_min + 0.14), ext_ff_cap) * 0.999;
-        bool need_d_hi3 = d_max > max(d_thresh, d_cap_tile);
+        bool need_d_hi3 = WaveActiveAnyTrue(active && was_e > d_thresh);
+        if (need_d_hi3) {
+            float d_min = wave64_min_all(was_e);
+            float d_cap_tile = min(maybe_int ? (2.1 * d_min + 0.035) : (2.8 * d_min + 0.14), ext_ff_cap) * 0.999;
+            need_d_hi3 = WaveActiveAnyTrue(active && was_e > max(d_thresh, d_cap_tile));
+        }
 
         bool need_s_hi3 = false;
         float s_thresh = maybe_int ? 0.03 : 0.14;
@@ -2259,10 +2328,12 @@ void raise_ext(uint3 at : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gti
             raw_sp = unpack(sp_u_init);
             sp_bad_init = garbage_r9(raw_sp);
             sp_e0_init = sp_bad_init ? 0.0 : energy(raw_sp);
-            float s_min = WaveActiveMin(sp_e0_init);
-            float s_max = WaveActiveMax(active ? sp_e0_init : 0.0);
-            float s_cap_tile = min(maybe_int ? (2.0 * s_min + 0.025) : (3.0 * s_min + 0.14), ext_ff_cap) * 0.999;
-            need_s_hi3 = s_max > max(s_thresh, s_cap_tile);
+            need_s_hi3 = WaveActiveAnyTrue(active && sp_e0_init > s_thresh);
+            if (need_s_hi3) {
+                float s_min = wave64_min_all(sp_e0_init);
+                float s_cap_tile = min(maybe_int ? (2.0 * s_min + 0.025) : (3.0 * s_min + 0.14), ext_ff_cap) * 0.999;
+                need_s_hi3 = WaveActiveAnyTrue(active && sp_e0_init > max(s_thresh, s_cap_tile));
+            }
         }
 
         if (need_d_hi3 || need_s_hi3) {
@@ -2291,12 +2362,20 @@ void raise_ext(uint3 at : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gti
                 float s_cap_lo = min(maybe_int ? (2.0 * s_hi3_val + 0.025) : (3.0 * s_hi3_val + 0.14), ext_ff_cap) * 0.999;
                 s_check_needed = sp_e0_init > s_cap_lo;
             }
-            uint em = (gtid.y == 0u ? 1u : 0u)
-                | (gtid.y == 7u ? 2u : 0u)
-                | (gtid.x == 0u ? 4u : 0u)
-                | (gtid.x == 7u ? 8u : 0u);
-            uint d_em = need_d_hi3 ? WaveActiveBitOr(d_check_needed ? em : 0u) : 0u;
-            uint s_em = need_s_hi3 ? WaveActiveBitOr(s_check_needed ? em : 0u) : 0u;
+            uint d_em = 0u;
+            if (need_d_hi3) {
+                d_em = (WaveActiveAnyTrue(d_check_needed && gtid.y == 0u) ? 1u : 0u)
+                    | (WaveActiveAnyTrue(d_check_needed && gtid.y == 7u) ? 2u : 0u)
+                    | (WaveActiveAnyTrue(d_check_needed && gtid.x == 0u) ? 4u : 0u)
+                    | (WaveActiveAnyTrue(d_check_needed && gtid.x == 7u) ? 8u : 0u);
+            }
+            uint s_em = 0u;
+            if (need_s_hi3) {
+                s_em = (WaveActiveAnyTrue(s_check_needed && gtid.y == 0u) ? 1u : 0u)
+                    | (WaveActiveAnyTrue(s_check_needed && gtid.y == 7u) ? 2u : 0u)
+                    | (WaveActiveAnyTrue(s_check_needed && gtid.x == 0u) ? 4u : 0u)
+                    | (WaveActiveAnyTrue(s_check_needed && gtid.x == 7u) ? 8u : 0u);
+            }
             bool need_d_halo = d_em != 0u;
             bool need_s_halo = s_em != 0u;
             if (need_d_halo || need_s_halo) {
@@ -2509,18 +2588,19 @@ void raise_ext(uint3 at : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gti
             int2 g0 = int2(floor(g));
             float2 f = g - float2(g0);
             float inv_z = rcp(max(cz, 0.05));
-            [unroll] for (int k = 0; k < 4; k++) {
-                int2 at_c = clamp(g0 + int2(k & 1, k >> 1), int2(0, 0), int2(PX, PY) - 1);
+            uint kn4g = ((width | height) != 0u) ? 4u : 0u;
+            [loop] for (uint k = 0u; k < kn4g; k++) {
+                int2 at_c = clamp(g0 + int2(int(k & 1u), int(k >> 1u)), int2(0, 0), int2(PX, PY) - 1);
                 int2 rel = at_c - cmin;
                 uint li = uint(rel.y * 4 + rel.x);
                 float there = gs_ptz[li];
-                float2 b = float2(k & 1 ? f.x : 1.0 - f.x, k >> 1 ? f.y : 1.0 - f.y);
+                float2 b = float2((k & 1u) != 0u ? f.x : 1.0 - f.x, (k >> 1u) != 0u ? f.y : 1.0 - f.y);
                 float wk = (b.x * b.y + 1e-3) * rcp(0.02 + abs(there - cz) * inv_z);
                 sr += wk * gs_pt0[li];
                 sg += wk * gs_pt1[li];
                 sb += wk * gs_pt2[li];
                 sum += wk;
-                if (int_w > 0.01) {
+                if (maybe_int && int_w > 0.01) {
                     so += wk * ((zone_flags & 1u) != 0u ? gs_psky[li] : sky[uint(at_c.y * PX + at_c.x)]);
                 }
             }
@@ -2602,9 +2682,10 @@ void raise_ext(uint3 at : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gti
     float3 n = 0;
     bool used_gbuf = false;
     if (has_normal) {
+        float3 raw_nrgb = gbuf_normal.Load(int3(p, 0)).rgb;
         CamFrame rcam = load_cam_wave_first();
         if (rcam.valid) {
-            float3 n_ws = decode_gbuf_normal_ws(gbuf_normal.Load(int3(p, 0)).rgb);
+            float3 n_ws = decode_gbuf_normal_ws(raw_nrgb);
             n = float3(dot(n_ws, rcam.right), dot(n_ws, rcam.up), dot(n_ws, rcam.forward));
             float nc = dot(n, c);
             if (nc > 0.0 && nc * nc > 0.1225 * dot(c, c)) n = -n;
@@ -3335,9 +3416,16 @@ void bound_raymiss(uint3 at : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3
         }
     }
     if (WaveReadLaneFirst(need_bands_u) != 0u) {
-        float4 my_band = gi < BANDS ? sky[PX * PY + gi] : float4(0, 0, 0, 0);
-        float clear_sum = WaveActiveSum(gi < BANDS ? max(my_band.x, 0.0) * my_band.y : 0.0);
-        float cnt_sum = WaveActiveSum(gi < BANDS ? my_band.y : 0.0);
+        float clear_v = 0.0, cnt_v = 0.0;
+        if (gi < BANDS) {
+            float4 my_band = sky[PX * PY + gi];
+            clear_v = max(my_band.x, 0.0) * my_band.y;
+            cnt_v = my_band.y;
+        }
+        clear_v += QuadReadAcrossX(clear_v); clear_v += QuadReadAcrossY(clear_v);
+        cnt_v += QuadReadAcrossX(cnt_v); cnt_v += QuadReadAcrossY(cnt_v);
+        float clear_sum = WaveReadLaneAt(clear_v, 0u) + WaveReadLaneAt(clear_v, 4u);
+        float cnt_sum = WaveReadLaneAt(cnt_v, 0u) + WaveReadLaneAt(cnt_v, 4u);
         rsky_open = smoothstep(0.03, 0.15, clear_sum / max(cnt_sum, 1.0));
     } else {
         rsky_open = WaveReadLaneFirst(rsky_open);
@@ -3419,8 +3507,6 @@ void bound_raymiss(uint3 at : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3
         }
     }
 
-    float r_min = WaveActiveMin(raw_e);
-    float r_max = WaveActiveMax(active ? raw_e : 0.0);
     uint center_s = (gtid.y + 1u) * 10u + (gtid.x + 1u);
     bool is_perim = (gtid.x == 0u || gtid.x == 7u || gtid.y == 0u || gtid.y == 7u);
 
@@ -3429,8 +3515,13 @@ void bound_raymiss(uint3 at : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3
         // `gs_rbands`, `room_bounce_base`, `points[]`/`sky[]`, and halo loads!
         float f_mul = is_glass ? lerp(3.2, 2.2, glass_interior) : 3.2;
         float f_add = is_glass ? lerp(0.16, 0.035, glass_interior) : 0.16;
-        float r_cap_tile = min(f_mul * r_min + f_add, rfirefly_cap) * 0.999;
-        if (r_max <= max(f_add, r_cap_tile)) {
+        bool need_r_hi3 = WaveActiveAnyTrue(active && raw_e > f_add);
+        if (need_r_hi3) {
+            float r_min = wave64_min_all(raw_e);
+            float r_cap_tile = min(f_mul * r_min + f_add, rfirefly_cap) * 0.999;
+            need_r_hi3 = WaveActiveAnyTrue(active && raw_e > max(f_add, r_cap_tile));
+        }
+        if (!need_r_hi3) {
             if (active && raw_bad) {
                 ray_out[p] = float3(0, 0, 0);
             }
@@ -3510,8 +3601,13 @@ void bound_raymiss(uint3 at : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3
 
     float r_hi3_val = 0.0;
     bool r_hi3_valid = false;
-    float r_cap_tile_int = min(2.2 * r_min + 0.035, rfirefly_cap) * 0.999;
-    if (r_max > max(0.035, r_cap_tile_int)) {
+    bool need_r_hi3_int = WaveActiveAnyTrue(active && raw_e > 0.035);
+    if (need_r_hi3_int) {
+        float r_min_int = wave64_min_all(raw_e);
+        float r_cap_tile_int = min(2.2 * r_min_int + 0.035, rfirefly_cap) * 0.999;
+        need_r_hi3_int = WaveActiveAnyTrue(active && raw_e > max(0.035, r_cap_tile_int));
+    }
+    if (need_r_hi3_int) {
         gs_rluma[center_s] = raw_e;
         if (gi < 36u) {
             uint2 hxy = HALO_XY[gi];
@@ -3594,21 +3690,29 @@ void bound_raymiss(uint3 at : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3
             }
         }
     } else {
-        uint q[4];
-        float w[4];
-        around_cached(p, size, c.z, noise_at(p), q, w);
-        [unroll] for (int k = 0; k < 4; k++) {
-            uint at0 = q[k] * 3u;
-            sr += w[k] * points[at0];
-            sg += w[k] * points[at0 + 1u];
-            sb += w[k] * points[at0 + 2u];
-            so += w[k] * sky[q[k]];
-            sum += w[k];
+        float2 g = (float2(p) + 0.5) / size * float2(PX, PY) - 0.5 + (noise_at(p) - 0.5) * 0.5;
+        int2 g0 = int2(floor(g));
+        float2 f = g - float2(g0);
+        float inv_z = rcp(max(c.z, 0.05));
+        uint kn4 = ((width | height) != 0u) ? 4u : 0u;
+        [loop] for (uint k = 0u; k < kn4; k++) {
+            int2 at_c = clamp(g0 + int2(int(k & 1u), int(k >> 1u)), int2(0, 0), int2(PX, PY) - 1);
+            uint qk = uint(at_c.y * PX + at_c.x);
+            float there = cached_z_at(int2((float2(at_c) + 0.5) * float2(CACHED_W, CACHED_H) / float2(PX, PY)));
+            float dz = there > 0.01 ? abs(there - c.z) * inv_z : 0.0;
+            float2 b = float2((k & 1u) != 0u ? f.x : 1.0 - f.x, (k >> 1u) != 0u ? f.y : 1.0 - f.y);
+            float wk = (b.x * b.y + 1e-3) * rcp(0.02 + dz);
+            uint at0 = qk * 3u;
+            sr += wk * points[at0];
+            sg += wk * points[at0 + 1u];
+            sb += wk * points[at0 + 2u];
+            so += wk * sky[qk];
+            sum += wk;
             if (probe != 0u && interior < 0.5) {
-                float4 lt = sky[LOCAL_AT + q[k]];
+                float4 lt = sky[LOCAL_AT + qk];
                 if (lt.y > 0.0) {
-                    local_sum += w[k] * lt.x;
-                    local_w += w[k];
+                    local_sum += wk * lt.x;
+                    local_w += wk;
                 }
             }
         }
@@ -4000,6 +4104,9 @@ void mirror_ext(uint3 at : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gt
     // Zero-LDS, zero-UAV sky/empty early-exit BEFORE loading bands, metadata, or light.
     if (!WaveActiveAnyTrue(active)) return;
 
+    // Issue full-res `light` VRAM fetch before scalar metadata loads so they overlap.
+    uint raw_u = light[p_clamped];
+
     // Read precomputed sky_open and frame constants from `sky[FRAME_CACHE_*]`
     // via lane 0 (scalar L1 SRV loads, falling back inline only when standalone
     // tests omit `typical`/`sky_bands`).
@@ -4075,7 +4182,6 @@ void mirror_ext(uint3 at : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gt
     if (constant >= 0.0) mglobal_open = max(mglobal_open, gl * msky_open);
     if (constant > -1.5) mglobal_open = max(mglobal_open, gl * smoothstep(OUT_FROM, OUT_TO, mtitle * minv_shown));
 
-    uint raw_u = light[p_clamped];
     bool raw_bad;
     float raw_e;
     {
@@ -4153,16 +4259,18 @@ void mirror_ext(uint3 at : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gt
             fast_ext_tile = !WaveActiveAnyTrue(fast_blocked_lane);
         }
     }
-    float m_min = WaveActiveMin(raw_e);
-    float m_max = WaveActiveMax(active ? raw_e : 0.0);
-
     if (fast_ext_tile) {
         // Exact tile-wide `hi3` elision on outdoor fast-ext & outdoor-glass tiles: zero LDS,
         // zero barriers, zero `room_bounce_base()`, zero halo loads on ~95%+ tiles!
         float f_mul = is_glass ? lerp(3.2, 2.2, glass_interior) : 3.2;
         float f_add = is_glass ? lerp(0.16, 0.035, glass_interior) : 0.16;
-        float m_cap_tile = min(f_mul * m_min + f_add, mfirefly_cap) * 0.999;
-        if (m_max <= max(f_add, m_cap_tile)) {
+        bool need_m_hi3 = WaveActiveAnyTrue(active && raw_e > f_add);
+        if (need_m_hi3) {
+            float m_min = wave64_min_all(raw_e);
+            float m_cap_tile = min(f_mul * m_min + f_add, mfirefly_cap) * 0.999;
+            need_m_hi3 = WaveActiveAnyTrue(active && raw_e > max(f_add, m_cap_tile));
+        }
+        if (!need_m_hi3) {
             if (active && raw_bad) {
                 light[p] = 0u;
             }
@@ -4240,8 +4348,13 @@ void mirror_ext(uint3 at : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gt
     // interior lower bound `2.2 * m_min + 0.035`).
     float m_hi3_val = 0.0;
     bool m_hi3_valid = false;
-    float m_cap_tile_int = min(2.2 * m_min + 0.035, mfirefly_cap) * 0.999;
-    if (m_max > max(0.035, m_cap_tile_int)) {
+    bool need_m_hi3_int = WaveActiveAnyTrue(active && raw_e > 0.035);
+    if (need_m_hi3_int) {
+        float m_min_int = wave64_min_all(raw_e);
+        float m_cap_tile_int = min(2.2 * m_min_int + 0.035, mfirefly_cap) * 0.999;
+        need_m_hi3_int = WaveActiveAnyTrue(active && raw_e > max(0.035, m_cap_tile_int));
+    }
+    if (need_m_hi3_int) {
         gs_mluma[(gtid.y + 1u) * 10u + (gtid.x + 1u)] = raw_e;
         if (gi < 36u) {
             uint2 hxy = HALO_XY[gi];
