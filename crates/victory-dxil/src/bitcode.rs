@@ -286,8 +286,8 @@ pub struct Module {
     /// on RDNA and suffer severe SGPR-to-VGPR spills when dozens of handles
     /// stay live from Block 0).
     pub cap_heap_handle_hoist: bool,
-    /// [`Module::nonfinite`], made once the joins are complete.
-    nonfinite_cache: Option<Vec<bool>>,
+    /// [`Module::nonfinite_and_nan`], made once the joins are complete.
+    nonfinite_cache: Option<(Vec<bool>, Vec<bool>)>,
 }
 
 impl Module {

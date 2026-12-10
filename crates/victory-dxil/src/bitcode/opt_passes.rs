@@ -4240,4 +4240,213 @@ impl Module {
         }
         changed
     }
+
+    /// Rank #4A (`DOM_LOADS`): Hoists an anticipable post-dominating read-only
+    /// `dx.op.rawBufferLoad.*` from a strict 2-arm diamond merge `M`
+    /// (`P -> {A, B} -> M`, `preds[A] == [P]`, `preds[B] == [P]`,
+    /// `preds[M].len() == 2`, zero intervening global buffer writes, barriers,
+    /// or discards) up to `P` whenever arm `A` or `B` already performs a subset
+    /// `rawBufferLoad` with identical `(func, handle, index, offset)` and
+    /// `(mask_sub & mask_wide) == mask_sub` (eliminating duplicate meshlet
+    /// header loads on direct draws with zero speculative reads).
+    pub(super) fn hoist_anticipable_diamond_raw_loads(&mut self) -> bool {
+        let n = self.blocks.len();
+        if n < 4 {
+            return false;
+        }
+        let tree = self.dominator_tree();
+        let effects = self.effects();
+        let mut def_block = vec![usize::MAX; self.insts.len()];
+        let mut has_status_extract = vec![false; self.insts.len()];
+        for &b in &tree.order {
+            for &p in &self.blocks[b].phis {
+                def_block[p as usize] = b;
+            }
+            for &id in &self.blocks[b].body {
+                def_block[id as usize] = b;
+                if let Op::Extract(V::Inst(src), lane) = self.insts[id as usize].op
+                    && lane >= 4
+                {
+                    has_status_extract[src as usize] = true;
+                }
+            }
+        }
+
+        let blocks_hoist = |id: u32| -> bool {
+            if self.is_global_buffer_write(&effects, id) {
+                return true;
+            }
+            if let Op::Call(f, _) = &self.insts[id as usize].op {
+                let name = self.funcs[*f as usize].name.as_str();
+                let short = name.strip_prefix("dx.op.").unwrap_or(name);
+                if short == "barrier" || short.starts_with("discard") {
+                    return true;
+                }
+            }
+            false
+        };
+
+        // Match read-only raw/structured buffer SRV `dx.op.rawBufferLoad.*` (kind 11 or 12).
+        let match_raw_srv = |id: u32| -> Option<(u32, Ty, V, V, V, u64, u64)> {
+            let Op::Call(f, args) = &self.insts[id as usize].op else {
+                return None;
+            };
+            if !self.funcs[*f as usize]
+                .name
+                .starts_with("dx.op.rawBufferLoad.")
+                || args.len() < 6
+            {
+                return None;
+            }
+            let V::Inst(handle) = args[1] else {
+                return None;
+            };
+            let Op::Call(annotate, a) = &self.insts[handle as usize].op else {
+                return None;
+            };
+            if self.funcs[*annotate as usize].name != "dx.op.annotateHandle" {
+                return None;
+            }
+            let V::Const(props) = *a.get(2)? else {
+                return None;
+            };
+            let Const::Aggregate(words) = &self.consts[props as usize].1 else {
+                return None;
+            };
+            let kind = self.int_k(V::Const(*words.first()?))?;
+            if !matches!(kind, (32, 11 | 12)) {
+                return None;
+            }
+            let (_, mask_v) = self.int_k(args[4])?;
+            let (_, align_v) = self.int_k(args[5])?;
+            Some((
+                *f,
+                self.insts[id as usize].ty,
+                args[1],
+                args[2],
+                args[3],
+                mask_v,
+                align_v,
+            ))
+        };
+
+        let mut repl: HashMap<u32, V> = HashMap::new();
+        let mut to_hoist: Vec<(usize, usize, u32)> = Vec::new(); // (from_m, to_p, mload)
+        let mut remove_arm: HashSet<u32> = HashSet::new();
+        let mut touched_blks: HashSet<usize> = HashSet::new();
+
+        for &p in &tree.order {
+            let Some(Term::CondBr(_, a, b)) = self.blocks[p].term else {
+                continue;
+            };
+            if a == b || a == p || b == p {
+                continue;
+            }
+            if tree.preds[a].as_slice() != [p] || tree.preds[b].as_slice() != [p] {
+                continue;
+            }
+            let (Some(Term::Br(m1)), Some(Term::Br(m2))) =
+                (self.blocks[a].term, self.blocks[b].term)
+            else {
+                continue;
+            };
+            if m1 != m2 || m1 == p || m1 == a || m1 == b || tree.preds[m1].len() != 2 {
+                continue;
+            }
+            let m = m1;
+            if touched_blks.contains(&p)
+                || touched_blks.contains(&a)
+                || touched_blks.contains(&b)
+                || touched_blks.contains(&m)
+            {
+                continue;
+            }
+            if self.blocks[a].body.iter().any(|&id| blocks_hoist(id))
+                || self.blocks[b].body.iter().any(|&id| blocks_hoist(id))
+            {
+                continue;
+            }
+            let mut hoisted_any = false;
+            for &mload in &self.blocks[m].body {
+                if blocks_hoist(mload) {
+                    break;
+                }
+                let Some((fm, tym, hdlm, idxm, offm, maskm, alignm)) = match_raw_srv(mload) else {
+                    continue;
+                };
+                // All operands of `mload` must dominate `p`.
+                let mut ops_dom = true;
+                for_each_operand(&self.insts[mload as usize].op, |v| {
+                    if let V::Inst(d) = v {
+                        let db = def_block[d as usize];
+                        if db >= n || !Self::dominates(&tree.idom, db, p) {
+                            ops_dom = false;
+                        }
+                    }
+                });
+                if !ops_dom {
+                    continue;
+                }
+                // Find any subset `rawBufferLoad` in `a` or `b`.
+                let mut matching_subs = Vec::new();
+                for &arm in &[a, b] {
+                    for &sload in &self.blocks[arm].body {
+                        if remove_arm.contains(&sload) || has_status_extract[sload as usize] {
+                            continue;
+                        }
+                        if let Some((fs, tys, hdls, idxs, offs, masks, aligns)) =
+                            match_raw_srv(sload)
+                            && fs == fm
+                            && tys == tym
+                            && hdls == hdlm
+                            && idxs == idxm
+                            && offs == offm
+                            && (masks & maskm) == masks
+                            && aligns <= alignm
+                        {
+                            matching_subs.push(sload);
+                        }
+                    }
+                }
+                if matching_subs.is_empty() {
+                    continue;
+                }
+                for sload in matching_subs {
+                    repl.insert(sload, V::Inst(mload));
+                    remove_arm.insert(sload);
+                }
+                to_hoist.push((m, p, mload));
+                def_block[mload as usize] = p;
+                hoisted_any = true;
+            }
+            if hoisted_any {
+                touched_blks.insert(p);
+                touched_blks.insert(a);
+                touched_blks.insert(b);
+                touched_blks.insert(m);
+            }
+        }
+
+        if to_hoist.is_empty() {
+            return false;
+        }
+        let moved_from_m: HashSet<u32> = to_hoist.iter().map(|&(_, _, mload)| mload).collect();
+        for blk in &mut self.blocks {
+            blk.body
+                .retain(|id| !remove_arm.contains(id) && !moved_from_m.contains(id));
+        }
+        for &(_, p, mload) in &to_hoist {
+            self.blocks[p].body.push(mload);
+        }
+        let (blocks, insts) = (&self.blocks, &mut self.insts);
+        for blk in blocks {
+            for &id in blk.phis.iter().chain(&blk.body) {
+                map_operands(&mut insts[id as usize].op, |v| match v {
+                    V::Inst(s) => repl.get(&s).copied().unwrap_or(v),
+                    _ => v,
+                });
+            }
+        }
+        true
+    }
 }

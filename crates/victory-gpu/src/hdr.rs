@@ -466,6 +466,7 @@ impl Output {
     /// Fast read-only plan lookup that never touches `IDXGISwapChain3` while an
     /// asynchronous `Present` may be in flight on another thread. Returns `None`
     /// whenever a periodic monitor check or colour-space update is due.
+    #[cfg(not(feature = "diagnostics"))]
     pub(crate) fn cached_plan(
         &self,
         hwnd: HWND,

@@ -234,6 +234,7 @@ struct Facts {
     max_u: HashMap<V, u64>,
     min_u: HashMap<V, u64>,
     or_pairs: HashSet<(V, V)>,
+    finite_f: HashSet<V>,
 }
 
 impl Facts {
@@ -254,6 +255,12 @@ impl Facts {
     fn has_or_pair(&self, a: V, b: V) -> bool {
         self.or_pairs.contains(&Self::pair_key(a, b))
     }
+
+    fn record_finite(&mut self, v: V, learned: &mut Learned) {
+        if matches!(v, V::Inst(_)) && self.finite_f.insert(v) {
+            learned.finite_f.push(v);
+        }
+    }
 }
 
 /// The facts a block added, to forget when its part of the tree is done.
@@ -264,6 +271,7 @@ struct Learned {
     max_u: Vec<(V, Option<u64>)>,
     min_u: Vec<(V, Option<u64>)>,
     or_pairs: Vec<(V, V)>,
+    finite_f: Vec<V>,
 }
 
 fn mask(bits: u32) -> u64 {
@@ -376,6 +384,9 @@ impl Module {
                     changed |= self.collapse_nested_selects();
                     changed |= self.thread_correlated_branches();
                     changed |= self.dedup_guarded_diamonds(passes & DOM_LOADS != 0);
+                    if passes & DOM_LOADS != 0 {
+                        changed |= self.hoist_anticipable_diamond_raw_loads();
+                    }
                     changed |= self.prune();
                     changed |= self.simplify_cfg();
                 }
@@ -433,6 +444,9 @@ impl Module {
                 let mut post_changed = self.fold_flag_phi_selects_and_trampolines();
                 post_changed |= self.merge_identical_regions();
                 post_changed |= self.dedup_guarded_diamonds(passes & DOM_LOADS != 0);
+                if passes & DOM_LOADS != 0 {
+                    post_changed |= self.hoist_anticipable_diamond_raw_loads();
+                }
                 post_changed |= self.thread_correlated_branches();
                 post_changed |= self.simplify_cfg();
                 if post_changed {
@@ -1068,6 +1082,18 @@ impl Module {
                         {
                             let prev = facts.min_u.insert(x, floor);
                             learned.min_u.push((x, prev));
+                        }
+                    }
+                } else if p <= pred::TRUE
+                    && self.finite_reads
+                    && let Some((nf, mn)) = self.nonfinite_cache.as_ref()
+                {
+                    let eff_p = if holds { p } else { p ^ 0x0F };
+                    let mut proven = Vec::new();
+                    self.dom_cmp_proves_finite(eff_p, a, b, nf, mn, &mut proven);
+                    for fv in proven {
+                        if !self.finite_data(fv, nf) {
+                            facts.record_finite(fv, learned);
                         }
                     }
                 }
@@ -1776,7 +1802,7 @@ impl Module {
     /// `i` simplifies to `v`; if `new_cond_inst` is `Some(cmp_id)`, a fresh
     /// single-factor `fcmp oeq` instruction was appended to `self.insts` and
     /// must be inserted right before `i` in its block.
-    fn legacy_product(&mut self, i: u32, changed: &mut bool) -> (Option<V>, Option<u32>) {
+    fn legacy_product(&mut self, i: u32, facts: &Facts, changed: &mut bool) -> (Option<V>, Option<u32>) {
         let Op::Select(cond, zero, m) = self.insts[i as usize].op else { return (None, None) };
         if self.float_k(zero) != Some(0.0) {
             return (None, None);
@@ -1861,10 +1887,16 @@ impl Module {
             return (Some(m), None);
         }
         if self.finite_reads && self.nonfinite_cache.is_none() {
-            self.nonfinite_cache = Some(self.nonfinite());
+            self.nonfinite_cache = Some(self.nonfinite_and_nan());
         }
-        let nf = self.nonfinite_cache.as_deref().unwrap_or(&[]);
-        let finite = |x: V| self.bounded_late(x) || self.finite_reads && self.finite_data(x, nf);
+        let nf = self.nonfinite_cache.as_ref().map_or(&[][..], |c| c.0.as_slice());
+        let finite = |x: V| {
+            self.bounded_late(x)
+                || (self.finite_reads
+                    && (self.finite_data(x, nf)
+                        || (!facts.finite_f.is_empty()
+                            && facts.finite_f.contains(&self.strip(x)))))
+        };
         let nonzero_data = |x: V| -> bool {
             if self.floor(x, nf).is_some_and(|f| f > 0.0)
                 || self.ceiling(x, nf).is_some_and(|c| c < 0.0)
@@ -1938,8 +1970,9 @@ impl Module {
                     flags: 0,
                     precise: false,
                 });
-                if let Some(nf) = &mut self.nonfinite_cache {
+                if let Some((nf, mn)) = &mut self.nonfinite_cache {
                     nf.push(false);
+                    mn.push(false);
                 }
                 self.insts[i as usize].op = Op::Select(V::Inst(cmp_id), zero, m);
                 *changed = true;
@@ -1953,8 +1986,9 @@ impl Module {
                     flags: 0,
                     precise: false,
                 });
-                if let Some(nf) = &mut self.nonfinite_cache {
+                if let Some((nf, mn)) = &mut self.nonfinite_cache {
                     nf.push(false);
+                    mn.push(false);
                 }
                 self.insts[i as usize].op = Op::Select(V::Inst(cmp_id), zero, m);
                 *changed = true;
@@ -2043,17 +2077,209 @@ impl Module {
         self.nonfinite_and_nan().0
     }
 
+    /// Collects values proven strictly finite by float comparison `(eff_p, a, b)`
+    /// holding true via upper/lower finite sandwiching: e.g. `a > b` (ordered,
+    /// or both non-NaN) with `a <= U` and `b >= L` implies `L <= b < a <= U`,
+    /// so `a`, `b`, and any lower-bounded argument of `b = FMax(..)` (or
+    /// upper-bounded argument of `a = FMin(..)`) are strictly finite.
+    fn dom_cmp_proves_finite(
+        &self,
+        eff_p: u8,
+        a: V,
+        b: V,
+        nf: &[bool],
+        mn: &[bool],
+        out: &mut Vec<V>,
+    ) {
+        let ordered = (eff_p & 8) == 0
+            || (self.non_nan_data(a, nf, mn) && self.non_nan_data(b, nf, mn));
+        if !ordered {
+            return;
+        }
+        let mut push_inst = |v: V| {
+            let sv = self.strip(v);
+            if matches!(sv, V::Inst(_)) && !out.contains(&sv) {
+                out.push(sv);
+            }
+        };
+        let gt = (eff_p & 2) != 0;
+        let lt = (eff_p & 4) != 0;
+        let eq = (eff_p & 1) != 0;
+        let check_sandwich = |hi_v: V, lo_v: V, push: &mut dyn FnMut(V)| {
+            if self.has_finite_upper(hi_v, nf, mn, 8) && self.has_finite_lower(lo_v, nf, mn, 8) {
+                push(hi_v);
+                push(lo_v);
+                // If `lo_v = FMax(u, w)`, any non-NaN lower-bounded arg `y`
+                // satisfies `L_y <= y <= FMax(u, w) <= hi_v <= U`.
+                if let V::Inst(li) = self.strip(lo_v)
+                    && let Op::Call(_, args) = &self.insts[li as usize].op
+                    && args.len() == 3
+                    && self.int_k(args[0]) == Some((32, 35))
+                {
+                    for &arg in &[args[1], args[2]] {
+                        if self.has_finite_lower(arg, nf, mn, 8) {
+                            push(arg);
+                        }
+                    }
+                }
+                // Symmetrically, if `hi_v = FMin(u, w)`, any non-NaN
+                // upper-bounded arg `y` satisfies `L <= lo_v <= FMin(u, w) <= y <= U_y`.
+                if let V::Inst(hi) = self.strip(hi_v)
+                    && let Op::Call(_, args) = &self.insts[hi as usize].op
+                    && args.len() == 3
+                    && self.int_k(args[0]) == Some((32, 36))
+                {
+                    for &arg in &[args[1], args[2]] {
+                        if self.has_finite_upper(arg, nf, mn, 8) {
+                            push(arg);
+                        }
+                    }
+                }
+            }
+        };
+        if gt && !lt {
+            check_sandwich(a, b, &mut push_inst);
+        } else if lt && !gt {
+            check_sandwich(b, a, &mut push_inst);
+        } else if eq && !gt && !lt {
+            check_sandwich(a, b, &mut push_inst);
+            check_sandwich(b, a, &mut push_inst);
+        }
+    }
+
     pub(super) fn nonfinite_and_nan(&self) -> (Vec<bool>, Vec<bool>) {
         let mut nf = vec![false; self.insts.len()];
         let mut mn = vec![false; self.insts.len()];
+        // Collect single-predecessor float-compare branch edges only when the
+        // module actually branches on a float comparison.
+        let has_float_branch = self.blocks.iter().any(|blk| {
+            matches!(blk.term, Some(Term::CondBr(V::Inst(_), t, f)) if t != f)
+                && matches!(blk.term, Some(Term::CondBr(c, _, _)) if {
+                    let mut conj = Vec::new();
+                    self.collect_cond_conjuncts(c, true, &mut conj, 3);
+                    conj.iter().any(|&(cv, _)| {
+                        matches!(cv, V::Inst(ci) if matches!(self.insts[ci as usize].op, Op::Cmp(p, _, _) if p <= pred::TRUE))
+                    })
+                })
+        });
+        let (blk_of, dom_edges, has_dom_edge) = if has_float_branch && !self.blocks.is_empty() {
+            let n = self.blocks.len();
+            let tree = self.dominator_tree();
+            let mut blk_of = vec![usize::MAX; self.insts.len()];
+            let mut edge_cmps: Vec<Vec<(u8, V, V)>> = vec![Vec::new(); n];
+            for &b in &tree.order {
+                for &p in &self.blocks[b].phis {
+                    blk_of[p as usize] = b;
+                }
+                for &id in &self.blocks[b].body {
+                    blk_of[id as usize] = b;
+                }
+                if let [pred_b] = tree.preds[b][..]
+                    && let Some(Term::CondBr(c, t, f)) = self.blocks[pred_b].term
+                    && t != f
+                {
+                    let mut conj = Vec::new();
+                    self.collect_cond_conjuncts(c, b == t, &mut conj, 4);
+                    for (cv, tk) in conj {
+                        if let V::Inst(ci) = cv
+                            && let Op::Cmp(p, lhs, rhs) = self.insts[ci as usize].op
+                            && p <= pred::TRUE
+                        {
+                            let eff_p = if tk { p } else { p ^ 0x0F };
+                            if eff_p != pred::FALSE && eff_p != pred::TRUE {
+                                edge_cmps[b].push((eff_p, lhs, rhs));
+                            }
+                        }
+                    }
+                }
+            }
+            // Propagate edge_cmps down the dominator tree (small list per block).
+            let mut dom_edges: Vec<Vec<(u8, V, V)>> = vec![Vec::new(); n];
+            let mut any_edge = false;
+            for &b in &tree.order {
+                let mut edges = if b > 0 && tree.idom[b] < n {
+                    dom_edges[tree.idom[b]].clone()
+                } else {
+                    Vec::new()
+                };
+                if !edge_cmps[b].is_empty() {
+                    edges.extend_from_slice(&edge_cmps[b]);
+                    any_edge = true;
+                }
+                dom_edges[b] = edges;
+            }
+            if any_edge {
+                (blk_of, dom_edges, true)
+            } else {
+                (Vec::new(), Vec::new(), false)
+            }
+        } else {
+            (Vec::new(), Vec::new(), false)
+        };
+        let mut dom_fin: Vec<Vec<V>> = if has_dom_edge {
+            vec![Vec::new(); self.blocks.len()]
+        } else {
+            Vec::new()
+        };
+        let mut dom_nonneg: Vec<Vec<V>> = if has_dom_edge {
+            vec![Vec::new(); self.blocks.len()]
+        } else {
+            Vec::new()
+        };
+        let mut dom_pos: Vec<Vec<V>> = if has_dom_edge {
+            vec![Vec::new(); self.blocks.len()]
+        } else {
+            Vec::new()
+        };
         loop {
+            if has_dom_edge {
+                for (b, edges) in dom_edges.iter().enumerate() {
+                    dom_fin[b].clear();
+                    dom_nonneg[b].clear();
+                    dom_pos[b].clear();
+                    for &(eff_p, a, b_op) in edges {
+                        self.dom_cmp_proves_finite(eff_p, a, b_op, &nf, &mn, &mut dom_fin[b]);
+                        let norm = if let Some(k) = self.float_k(b_op) {
+                            Some((a, k, eff_p))
+                        } else if let Some(k) = self.float_k(a) {
+                            let sw = (eff_p & 9) | ((eff_p & 2) << 1) | ((eff_p & 4) >> 1);
+                            Some((b_op, k, sw))
+                        } else {
+                            None
+                        };
+                        if let Some((var, k, p_norm)) = norm
+                            && k.is_finite()
+                            && ((p_norm & 8) == 0 || self.non_nan_data(var, &nf, &mn))
+                        {
+                            let gt = (p_norm & 2) != 0;
+                            let lt = (p_norm & 4) != 0;
+                            let eq = (p_norm & 1) != 0;
+                            let sv = self.strip(var);
+                            if matches!(sv, V::Inst(_)) {
+                                if ((gt && !lt && k >= 0.0) || (eq && !gt && !lt && k >= 0.0))
+                                    && !dom_nonneg[b].contains(&sv)
+                                {
+                                    dom_nonneg[b].push(sv);
+                                }
+                                if ((gt && !lt && ((!eq && k >= 0.0) || (eq && k > 0.0)))
+                                    || (eq && !gt && !lt && k > 0.0))
+                                    && !dom_pos[b].contains(&sv)
+                                {
+                                    dom_pos[b].push(sv);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             let mut changed = false;
             for i in 0..self.insts.len() {
-                if !nf[i] && self.may_be_nonfinite(i, &nf, &mn) {
+                let b = if has_dom_edge { blk_of[i] } else { usize::MAX };
+                if !nf[i] && self.may_be_nonfinite(i, &nf, &mn, &dom_fin, &dom_nonneg, &dom_pos, b) {
                     nf[i] = true;
                     changed = true;
                 }
-                if !mn[i] && nf[i] && self.may_be_nan(i, &nf, &mn) {
+                if !mn[i] && nf[i] && self.may_be_nan(i, &nf, &mn, &dom_fin, &dom_nonneg, b) {
                     mn[i] = true;
                     changed = true;
                 }
@@ -2064,12 +2290,28 @@ impl Module {
         }
     }
 
-    fn may_be_nan(&self, i: usize, nf: &[bool], mn: &[bool]) -> bool {
+    fn may_be_nan(
+        &self,
+        i: usize,
+        nf: &[bool],
+        mn: &[bool],
+        dom_fin: &[Vec<V>],
+        dom_nonneg: &[Vec<V>],
+        blk: usize,
+    ) -> bool {
         let inst = &self.insts[i];
         let float = matches!(self.types[inst.ty.0 as usize], TypeDef::Float);
         let half = matches!(self.types[inst.ty.0 as usize], TypeDef::Half);
-        let fin = |x: V| self.finite_data(x, nf);
-        let ok = |x: V| self.non_nan_data(x, nf, mn);
+        let local_fin: &[V] = dom_fin.get(blk).map_or(&[], Vec::as_slice);
+        let local_nn: &[V] = dom_nonneg.get(blk).map_or(&[], Vec::as_slice);
+        let fin = |x: V| {
+            self.finite_data(x, nf)
+                || (!local_fin.is_empty() && local_fin.contains(&self.strip(x)))
+        };
+        let ok = |x: V| {
+            self.non_nan_data(x, nf, mn)
+                || (!local_fin.is_empty() && local_fin.contains(&self.strip(x)))
+        };
         let nz_fin = |x: V| {
             fin(x)
                 && (self.float_k(x).is_some_and(|k| k != 0.0 && k.is_finite())
@@ -2110,7 +2352,7 @@ impl Module {
                         && (fin(*b) || nz_ok(*a))))
             }
             Op::Bin(Bin::SDiv | Bin::UDiv, a, b) if float => {
-                !((fin(*a) && fin(*b) && (nz_fin(*a) || nz_fin(*b)))
+                !((nz_fin(*a) && ok(*b))
                     || (fin(*a) && nz_ok(*b))
                     || (ok(*a) && nz_fin(*b)))
             }
@@ -2150,7 +2392,13 @@ impl Module {
                     || (!oa && ob && self.select_branch_non_nan(*cond, true, *a, nf, mn))
                     || (oa && !ob && self.select_branch_non_nan(*cond, false, *b, nf, mn)))
             }
-            Op::Phi(incoming) => incoming.is_empty() || incoming.iter().any(|&(x, _)| !ok(x)),
+            Op::Phi(incoming) => {
+                incoming.is_empty()
+                    || incoming.iter().any(|&(x, from)| {
+                        !self.non_nan_data(x, nf, mn)
+                            && !dom_fin.get(from).is_some_and(|lf| lf.contains(&self.strip(x)))
+                    })
+            }
             Op::Call(_, args) => {
                 let Some((_, code)) = args.first().and_then(|a| self.int_k(*a)) else {
                     return true;
@@ -2161,7 +2409,10 @@ impl Module {
                     // `FAbs`, `Exp2`, and roundings map `±inf` to `±inf`/`0.0`, never NaN.
                     (6 | 21 | 26..=29, [x]) => !ok(*x),
                     // `Log2`, `Sqrt`, `Rsqrt` are non-NaN on `[0.0, +inf]` (including `±0.0`).
-                    (23..=25, [x]) => !self.non_nan_floor(*x, nf, mn, 6).is_some_and(|lo| lo >= 0.0),
+                    (23..=25, [x]) => {
+                        !(self.non_nan_floor(*x, nf, mn, 6).is_some_and(|lo| lo >= 0.0)
+                            || (!local_nn.is_empty() && local_nn.contains(&self.strip(*x))))
+                    }
                     // DXIL `FMax`/`FMin` return the non-NaN operand if either is non-NaN.
                     (35 | 36, [a, b]) => !ok(*a) && !ok(*b),
                     (46, [a, b, c]) => {
@@ -2183,11 +2434,27 @@ impl Module {
         }
     }
 
-    fn may_be_nonfinite(&self, i: usize, nf: &[bool], mn: &[bool]) -> bool {
+    #[allow(clippy::too_many_arguments)]
+    fn may_be_nonfinite(
+        &self,
+        i: usize,
+        nf: &[bool],
+        mn: &[bool],
+        dom_fin: &[Vec<V>],
+        dom_nonneg: &[Vec<V>],
+        dom_pos: &[Vec<V>],
+        blk: usize,
+    ) -> bool {
         let inst = &self.insts[i];
         let float = matches!(self.types[inst.ty.0 as usize], TypeDef::Float);
         let half = matches!(self.types[inst.ty.0 as usize], TypeDef::Half);
-        let bad = |x: V| !self.finite_data(x, nf);
+        let local_fin: &[V] = dom_fin.get(blk).map_or(&[], Vec::as_slice);
+        let local_nn: &[V] = dom_nonneg.get(blk).map_or(&[], Vec::as_slice);
+        let local_pos: &[V] = dom_pos.get(blk).map_or(&[], Vec::as_slice);
+        let bad = |x: V| {
+            !self.finite_data(x, nf)
+                && (local_fin.is_empty() || !local_fin.contains(&self.strip(x)))
+        };
         match &inst.op {
             Op::Cast(Cast::Bitcast | Cast::FpExt, x) => bad(*x),
             // Narrowing `f32 -> half` is finite whenever `|x| <= 65504.0`
@@ -2257,7 +2524,13 @@ impl Module {
                     || (ba && !bb && self.select_branch_guarded(*cond, true, *a, nf, mn))
                     || (!ba && bb && self.select_branch_guarded(*cond, false, *b, nf, mn)))
             }
-            Op::Phi(incoming) => incoming.is_empty() || incoming.iter().any(|&(x, _)| bad(x)),
+            Op::Phi(incoming) => {
+                incoming.is_empty()
+                    || incoming.iter().any(|&(x, from)| {
+                        !self.finite_data(x, nf)
+                            && !dom_fin.get(from).is_some_and(|lf| lf.contains(&self.strip(x)))
+                    })
+            }
             Op::Extract(x, _) => {
                 let read = match *x {
                     V::Inst(j) => matches!(&self.insts[j as usize].op, Op::Call(_, args)
@@ -2306,11 +2579,20 @@ impl Module {
                             || self.pow_exp_finite(*x, nf);
                         !ok
                     }
-                    (24, [x]) => !self.floor(*x, nf).is_some_and(|f| f >= 0.0),
-                    (23, [x]) => !self.floor(*x, nf).is_some_and(|f| f > 0.0),
+                    (24, [x]) => {
+                        !(self.floor(*x, nf).is_some_and(|f| f >= 0.0)
+                            || (!bad(*x) && !local_nn.is_empty() && local_nn.contains(&self.strip(*x))))
+                    }
+                    (23, [x]) => {
+                        !(self.floor(*x, nf).is_some_and(|f| f > 0.0)
+                            || (!bad(*x) && !local_pos.is_empty() && local_pos.contains(&self.strip(*x))))
+                    }
                     // `rsqrt(+inf) == 0.0` is finite, so any non-NaN lower bound `> 0`
                     // guarantees a finite result even if `x` can reach `+inf`.
-                    (25, [x]) => !self.non_nan_floor(*x, nf, mn, 6).is_some_and(|f| f > 0.0),
+                    (25, [x]) => {
+                        !(self.non_nan_floor(*x, nf, mn, 6).is_some_and(|f| f > 0.0)
+                            || (!local_pos.is_empty() && local_pos.contains(&self.strip(*x))))
+                    }
                     // Dot products (`dot2`/`dot3`/`dot4`/`fdot2`) and derivatives of finite operands.
                     (54..=56 | 162, xs) => xs.iter().any(|&x| bad(x)),
                     (83..=86, [x]) => bad(*x),
@@ -2527,6 +2809,30 @@ impl Module {
             Op::Select(_, a, b) => {
                 self.has_finite_lower(*a, nf, mn, depth) && self.has_finite_lower(*b, nf, mn, depth)
             }
+            Op::Phi(incoming) => {
+                let mut any_base = false;
+                let self_v = V::Inst(i);
+                !incoming.is_empty()
+                    && incoming.iter().all(|&(x, _)| {
+                        let sx = self.strip(x);
+                        let is_self_fmax = sx == self_v
+                            || matches!(sx, V::Inst(xi) if matches!(
+                                &self.insts[xi as usize].op,
+                                Op::Call(_, args)
+                                    if args.len() == 3
+                                        && self.int_k(args[0]) == Some((32, 35))
+                                        && (self.strip(args[1]) == self_v
+                                            || self.strip(args[2]) == self_v)
+                            ));
+                        if is_self_fmax {
+                            true
+                        } else {
+                            any_base = true;
+                            self.has_finite_lower(x, nf, mn, depth)
+                        }
+                    })
+                    && any_base
+            }
             _ => false,
         }
     }
@@ -2546,6 +2852,30 @@ impl Module {
             }
             Op::Select(_, a, b) => {
                 self.has_finite_upper(*a, nf, mn, depth) && self.has_finite_upper(*b, nf, mn, depth)
+            }
+            Op::Phi(incoming) => {
+                let mut any_base = false;
+                let self_v = V::Inst(i);
+                !incoming.is_empty()
+                    && incoming.iter().all(|&(x, _)| {
+                        let sx = self.strip(x);
+                        let is_self_fmin = sx == self_v
+                            || matches!(sx, V::Inst(xi) if matches!(
+                                &self.insts[xi as usize].op,
+                                Op::Call(_, args)
+                                    if args.len() == 3
+                                        && self.int_k(args[0]) == Some((32, 36))
+                                        && (self.strip(args[1]) == self_v
+                                            || self.strip(args[2]) == self_v)
+                            ));
+                        if is_self_fmin {
+                            true
+                        } else {
+                            any_base = true;
+                            self.has_finite_upper(x, nf, mn, depth)
+                        }
+                    })
+                    && any_base
             }
             _ => false,
         }
@@ -3082,33 +3412,32 @@ impl Module {
         let mut ord_nonneg: Vec<V> = Vec::new();
         let mut ord_nonzero: Vec<V> = Vec::new();
         for (cv, tk) in conj {
-            if let Some((gv, _, _, _, ord_pos)) = self.float_cmp_guard(cv, tk) {
-                if ord_pos {
-                    ord_nonneg.push(gv);
-                    ord_nonzero.push(gv);
-                } else if let V::Inst(ci) = cv
-                    && let Op::Cmp(p, lhs, rhs) = self.insts[ci as usize].op
-                    && p <= pred::TRUE
-                {
-                    let eff_p = if tk { p } else { p ^ 0x0F };
-                    let (var, k, p_norm) = if let Some(k) = self.float_k(rhs) {
-                        (lhs, k, eff_p)
-                    } else if let Some(k) = self.float_k(lhs) {
-                        let sw = (eff_p & 9) | ((eff_p & 2) << 1) | ((eff_p & 4) >> 1);
-                        (rhs, k, sw)
-                    } else {
-                        continue;
-                    };
-                    if k.is_finite() && (p_norm & 8) == 0 {
-                        let gt = (p_norm & 2) != 0;
-                        let lt = (p_norm & 4) != 0;
-                        let eq = (p_norm & 1) != 0;
-                        if gt && !lt && eq && k >= 0.0 {
-                            ord_nonneg.push(self.strip(var));
-                        }
-                        if lt && !gt && ((!eq && k <= 0.0) || (eq && k < 0.0)) {
-                            ord_nonzero.push(self.strip(var));
-                        }
+            if let V::Inst(ci) = cv
+                && let Op::Cmp(p, lhs, rhs) = self.insts[ci as usize].op
+                && p <= pred::TRUE
+            {
+                let eff_p = if tk { p } else { p ^ 0x0F };
+                let (var, k, p_norm) = if let Some(k) = self.float_k(rhs) {
+                    (lhs, k, eff_p)
+                } else if let Some(k) = self.float_k(lhs) {
+                    let sw = (eff_p & 9) | ((eff_p & 2) << 1) | ((eff_p & 4) >> 1);
+                    (rhs, k, sw)
+                } else {
+                    continue;
+                };
+                if k.is_finite() && ((p_norm & 8) == 0 || self.non_nan_data(var, nf, mn)) {
+                    let gt = (p_norm & 2) != 0;
+                    let lt = (p_norm & 4) != 0;
+                    let eq = (p_norm & 1) != 0;
+                    if (gt && !lt && k >= 0.0) || (eq && !gt && !lt && k >= 0.0) {
+                        ord_nonneg.push(self.strip(var));
+                    }
+                    if (gt && !lt && ((!eq && k >= 0.0) || (eq && k > 0.0)))
+                        || (lt && !gt && ((!eq && k <= 0.0) || (eq && k < 0.0)))
+                        || (gt && lt && !eq && k == 0.0)
+                        || (eq && !gt && !lt && k != 0.0)
+                    {
+                        ord_nonzero.push(self.strip(var));
                     }
                 }
             } else if tk
@@ -3168,6 +3497,13 @@ impl Module {
         let inst = &self.insts[vi as usize];
         let float = matches!(self.types[inst.ty.0 as usize], TypeDef::Float);
         let ok = |x: V| self.val_non_nan_guarded_by(x, ord_nonneg, ord_nonzero, nf, mn, depth);
+        let nz_ok = |x: V| {
+            ord_nonzero.contains(&self.strip(x))
+                || (ok(x)
+                    && (self.float_k(x).is_some_and(|k| k != 0.0 && k.is_finite())
+                        || self.non_nan_floor(x, nf, mn, 6).is_some_and(|f| f > 0.0)
+                        || self.exp_arg_bounded_above(x, nf, mn, 6).is_some_and(|hi| hi < 0.0)))
+        };
         match &inst.op {
             Op::Select(_, zero, m)
                 if self.legacy.contains(&vi) && self.float_k(*zero) == Some(0.0) =>
@@ -3183,7 +3519,8 @@ impl Module {
             Op::Select(_, a, b) => ok(*a) && ok(*b),
             Op::Bin(Bin::SDiv | Bin::UDiv, a, b) if float => {
                 let sb = self.strip(*b);
-                self.finite_data(sb, nf) && ord_nonzero.contains(&sb) && ok(*a)
+                ord_nonzero.contains(&sb)
+                    && ((self.finite_data(sb, nf) && ok(*a)) || self.finite_data(*a, nf))
             }
             Op::Bin(Bin::Add | Bin::Sub, a, b) if float => {
                 (self.finite_data(*a, nf) && ok(*b)) || (self.finite_data(*b, nf) && ok(*a))
@@ -3191,6 +3528,10 @@ impl Module {
             Op::Bin(Bin::Mul, a, b) if float => {
                 (self.finite_data(*a, nf) && self.finite_data(*b, nf))
                     || (self.strip_sign(*a) == self.strip_sign(*b) && ok(*a))
+                    || (ok(*a)
+                        && ok(*b)
+                        && (self.finite_data(*a, nf) || nz_ok(*b))
+                        && (self.finite_data(*b, nf) || nz_ok(*a)))
             }
             Op::Call(_, args) => {
                 let Some((_, code)) = args.first().and_then(|a| self.int_k(*a)) else {
@@ -3200,6 +3541,18 @@ impl Module {
                     (23..=25, [x]) => ord_nonneg.contains(&self.strip(*x)),
                     (6 | 21 | 26..=29, [x]) => ok(*x),
                     (35 | 36, [a, b]) => ok(*a) || ok(*b),
+                    (46, [a, b, c]) => {
+                        (self.finite_data(*a, nf) && self.finite_data(*b, nf) && ok(*c))
+                            || (self.strip(*a) == self.strip(*b)
+                                && ok(*a)
+                                && self.non_nan_floor(*c, nf, mn, 6).is_some())
+                            || (self.finite_data(*c, nf)
+                                && ok(*a)
+                                && ok(*b)
+                                && (self.strip_sign(*a) == self.strip_sign(*b)
+                                    || ((self.finite_data(*a, nf) || nz_ok(*b))
+                                        && (self.finite_data(*b, nf) || nz_ok(*a)))))
+                    }
                     _ => false,
                 }
             }
@@ -4426,7 +4779,7 @@ impl Module {
     ) -> Option<V> {
         let ty = self.insts[i as usize].ty;
         if self.legacy.contains(&i) {
-            let (repl_v, new_cmp) = self.legacy_product(i, changed);
+            let (repl_v, new_cmp) = self.legacy_product(i, facts, changed);
             if let Some(v) = repl_v {
                 return Some(v);
             }
@@ -6696,6 +7049,9 @@ impl Module {
         // The reads of the block being walked since its last store.
         let mut read: HashMap<Key, V> = HashMap::new();
         let mut facts = Facts::default();
+        if passes & FACTS != 0 && self.finite_reads && self.nonfinite_cache.is_none() {
+            self.nonfinite_cache = Some(self.nonfinite_and_nan());
+        }
         let (yes, no) = (self.bool(true), self.bool(false));
         enum Step {
             Enter(usize),
@@ -6745,6 +7101,9 @@ impl Module {
                     for pair in learned.or_pairs {
                         facts.or_pairs.remove(&pair);
                     }
+                    for v in learned.finite_f {
+                        facts.finite_f.remove(&v);
+                    }
                     continue;
                 }
             };
@@ -6759,10 +7118,23 @@ impl Module {
             {
                 self.learn(resolve(&repl, c), b == t, &mut facts, &mut learned, 8);
             }
-            let known_bit = |facts: &Facts, v: V| match facts.bits.get(&v) {
-                Some(true) => yes,
-                Some(false) => no,
-                None => v,
+            let resolve_fact_val = |insts: &[Inst], repl: &[Option<V>], facts: &Facts, mut cur: V| -> V {
+                if passes & FACTS != 0 {
+                    for _ in 0..4 {
+                        if let Some(&bit) = facts.bits.get(&cur) {
+                            return if bit { yes } else { no };
+                        }
+                        if let V::Inst(si) = cur
+                            && let Op::Select(sc, st, sf) = insts[si as usize].op
+                            && let Some(&bit) = facts.bits.get(&resolve(repl, sc))
+                        {
+                            cur = resolve(repl, if bit { st } else { sf });
+                            continue;
+                        }
+                        break;
+                    }
+                }
+                cur
             };
             let mut region = regions.as_ref().map_or(0, |r| r[b]);
             let mut tex_region = tex_regions.as_ref().map_or(0, |r| r[b]);
@@ -6801,12 +7173,14 @@ impl Module {
             let body = std::mem::take(&mut self.blocks[b].body);
             let mut kept = Vec::with_capacity(body.len());
             for i in body {
-                map_operands(&mut self.insts[i as usize].op, |v| {
-                    let v = resolve(&repl, v);
-                    let bit = known_bit(&facts, v);
-                    changed |= bit != v;
-                    bit
+                let mut op = std::mem::replace(&mut self.insts[i as usize].op, Op::Load(V::Global(0)));
+                map_operands(&mut op, |v| {
+                    let r = resolve(&repl, v);
+                    let cur = resolve_fact_val(&self.insts, &repl, &facts, r);
+                    changed |= cur != r;
+                    cur
                 });
+                self.insts[i as usize].op = op;
                 if let Op::Cmp(p, x, y) = self.insts[i as usize].op
                     && let Some(&holds) = facts.compares.get(&(p, x, y))
                 {
@@ -6918,12 +7292,119 @@ impl Module {
                         read.clear();
                     }
                 }
+                if !facts.finite_f.is_empty()
+                    && self.finite_reads
+                    && let Some((nf, _)) = self.nonfinite_cache.as_ref()
+                    && !self.finite_data(V::Inst(i), nf)
+                {
+                    let is_fin = |x: V| {
+                        self.finite_data(x, nf) || facts.finite_f.contains(&self.strip(x))
+                    };
+                    let float_ty = matches!(
+                        self.types[self.insts[i as usize].ty.0 as usize],
+                        TypeDef::Float | TypeDef::Half
+                    );
+                    let becomes_fin = match &self.insts[i as usize].op {
+                        Op::Cast(Cast::Bitcast | Cast::FpExt, x) => is_fin(*x),
+                        Op::Bin(Bin::Add | Bin::Sub | Bin::Mul, a, b) if float_ty => {
+                            is_fin(*a) && is_fin(*b)
+                        }
+                        Op::Select(_, a, b) => is_fin(*a) && is_fin(*b),
+                        Op::Call(_, args) => match (
+                            args.first().and_then(|v| self.int_k(*v)).map(|(_, c)| c),
+                            args.get(1..),
+                        ) {
+                            (Some(6 | 22 | 26..=29 | 12 | 13), Some([x])) => is_fin(*x),
+                            (Some(35 | 36), Some([a, b])) => is_fin(*a) && is_fin(*b),
+                            (Some(46), Some([a, b, c])) => is_fin(*a) && is_fin(*b) && is_fin(*c),
+                            _ => false,
+                        },
+                        _ => false,
+                    };
+                    if becomes_fin {
+                        facts.record_finite(V::Inst(i), &mut learned);
+                    }
+                }
                 kept.push(i);
             }
             self.blocks[b].body = kept;
             if let Some(Term::CondBr(c, t, f)) = self.blocks[b].term {
-                let c = known_bit(&facts, resolve(&repl, c));
-                self.blocks[b].term = Some(Term::CondBr(c, t, f));
+                let r = resolve(&repl, c);
+                let cur = resolve_fact_val(&self.insts, &repl, &facts, r);
+                if cur != r {
+                    changed = true;
+                }
+                self.blocks[b].term = Some(Term::CondBr(cur, t, f));
+            }
+            if passes & FACTS != 0 {
+                let mut succ_edges: [(usize, Option<(V, bool)>); 2] = [(usize::MAX, None); 2];
+                let succ_len = match self.blocks[b].term {
+                    Some(Term::Br(s)) => {
+                        succ_edges[0] = (s, None);
+                        1
+                    }
+                    Some(Term::CondBr(c, t, f)) => {
+                        let rc = resolve(&repl, c);
+                        if t == f {
+                            succ_edges[0] = (t, None);
+                            1
+                        } else {
+                            succ_edges[0] = (t, Some((rc, true)));
+                            succ_edges[1] = (f, Some((rc, false)));
+                            2
+                        }
+                    }
+                    _ => 0,
+                };
+                for &(succ, edge_bit) in &succ_edges[..succ_len] {
+                    let phi_count = self.blocks[succ].phis.len();
+                    for pi in 0..phi_count {
+                        let p = self.blocks[succ].phis[pi];
+                        if repl[p as usize].is_some() {
+                            continue;
+                        }
+                        let mut op = std::mem::replace(
+                            &mut self.insts[p as usize].op,
+                            Op::Load(V::Global(0)),
+                        );
+                        if let Op::Phi(ref mut incoming) = op {
+                            for (v, from) in incoming.iter_mut() {
+                                if *from != b {
+                                    continue;
+                                }
+                                let r = resolve(&repl, *v);
+                                let mut cur = r;
+                                for _ in 0..4 {
+                                    let bit = facts.bits.get(&cur).copied().or_else(|| {
+                                        edge_bit.and_then(|(ec, eb)| (cur == ec).then_some(eb))
+                                    });
+                                    if let Some(bv) = bit {
+                                        cur = if bv { yes } else { no };
+                                        break;
+                                    }
+                                    if let V::Inst(si) = cur
+                                        && let Op::Select(sc, st, sf) = self.insts[si as usize].op
+                                    {
+                                        let rsc = resolve(&repl, sc);
+                                        let sbit = facts.bits.get(&rsc).copied().or_else(|| {
+                                            edge_bit.and_then(|(ec, eb)| (rsc == ec).then_some(eb))
+                                        });
+                                        if let Some(bv) = sbit {
+                                            cur = resolve(&repl, if bv { st } else { sf });
+                                            continue;
+                                        }
+                                    }
+                                    break;
+                                }
+                                if cur != r {
+                                    *v = cur;
+                                    changed = true;
+                                }
+                            }
+                        }
+                        self.insts[p as usize].op = op;
+                    }
+                }
             }
             steps.push(Step::Leave(added, learned));
             for &c in tree.children[b].iter().rev() {
@@ -8703,8 +9184,8 @@ impl Module {
                     .copied()
                     .filter(|&b| in_loop[b])
                     .collect();
-                let high_pressure_loop = total_heap_handles > 20
-                    && (self.blocks[h].phis.len() > 12 || loop_blocks.len() > 12);
+                let high_pressure_loop = total_heap_handles > 40
+                    || (total_heap_handles > 20 && loop_blocks.len() > 16);
                 let loop_no_buf_write = hoist_raw_srv
                     && !high_pressure_loop
                     && loop_blocks.iter().all(|&b| {
@@ -8724,6 +9205,8 @@ impl Module {
                 let mut hoisted_raw_srv = 0usize;
                 let mut hoisted_tex_srv = 0usize;
                 let mut hoisted_hp_cbv = 0usize;
+                let mut hoisted_hp_heap = 0usize;
+                let mut hoisted_hp_scalar = 0usize;
                 for &b in &loop_blocks {
                     let in_header = b == h;
                     let body = std::mem::take(&mut self.blocks[b].body);
@@ -8739,9 +9222,46 @@ impl Module {
                                             .name
                                             .starts_with("dx.op.cbufferLoadLegacy.")
                                 );
+                            let is_hp_heap = in_header
+                                && hoisted_hp_heap < 1
+                                && handles_in_blk[preheader] < 6
+                                && matches!(
+                                    &self.insts[id as usize].op,
+                                    Op::Call(f, _)
+                                        if self.funcs[*f as usize].name
+                                            == "dx.op.createHandleFromHeap"
+                                );
+                            let is_hp_scalar = in_header
+                                && hoisted_hp_scalar < 4
+                                && match &self.insts[id as usize].op {
+                                    Op::Bin(Bin::SDiv | Bin::UDiv, _, _) => matches!(
+                                        self.types[self.insts[id as usize].ty.0 as usize],
+                                        TypeDef::Float | TypeDef::Half
+                                    ),
+                                    Op::Bin(Bin::Sub, z, _) => {
+                                        matches!(
+                                            self.types[self.insts[id as usize].ty.0 as usize],
+                                            TypeDef::Float | TypeDef::Half
+                                        ) && self.float_k(*z) == Some(0.0)
+                                    }
+                                    Op::Bin(Bin::Mul | Bin::Add, _, _) => {
+                                        self.int_bits(self.insts[id as usize].ty).is_some()
+                                    }
+                                    Op::Cast(Cast::UiToFp | Cast::SiToFp, _) => true,
+                                    Op::Call(_, args) => {
+                                        args.len() == 3
+                                            && matches!(
+                                                args.first().and_then(|v| self.int_k(*v)),
+                                                Some((_, 35 | 36))
+                                            )
+                                    }
+                                    _ => false,
+                                };
                             let is_essential = in_header
                                 && (self.is_host_table_read(id)
                                     || is_cbv
+                                    || is_hp_heap
+                                    || is_hp_scalar
                                     || matches!(
                                         &self.insts[id as usize].op,
                                         Op::Call(f, _)
@@ -8760,6 +9280,14 @@ impl Module {
                             {
                                 if is_cbv {
                                     hoisted_hp_cbv += 1;
+                                }
+                                if is_hp_heap {
+                                    hoisted_hp_heap += 1;
+                                    handles_in_blk[b] = handles_in_blk[b].saturating_sub(1);
+                                    handles_in_blk[preheader] += 1;
+                                }
+                                if is_hp_scalar {
+                                    hoisted_hp_scalar += 1;
                                 }
                                 def_block[id as usize] = preheader;
                                 hoisted.push(id);
@@ -8816,6 +9344,84 @@ impl Module {
                         }
                     }
                     self.blocks[b].body = keep;
+                }
+                // Wrapping-exact integer `mul(mul(inv1, x), inv2) -> mul(x, mul(inv1, inv2))`
+                // reassociation: hoists the invariant product into `preheader`.
+                let reassoc_cap = if high_pressure_loop { 4 } else { 8 };
+                let mut reassoc_pairs: HashMap<(Ty, V, V), u32> = HashMap::new();
+                for &b in &loop_blocks {
+                    let body_len = self.blocks[b].body.len();
+                    for bi in 0..body_len {
+                        let id = self.blocks[b].body[bi];
+                        let ty = self.insts[id as usize].ty;
+                        if self.int_bits(ty).is_none() {
+                            continue;
+                        }
+                        let Op::Bin(Bin::Mul, a, b_op) = self.insts[id as usize].op else {
+                            continue;
+                        };
+                        let is_inv = |v: V| match v {
+                            V::Inst(d) => {
+                                let db = def_block[d as usize];
+                                db != usize::MAX && !in_loop[db]
+                            }
+                            _ => true,
+                        };
+                        let (inv2, inner_v) = if is_inv(a) && !is_inv(b_op) {
+                            (a, b_op)
+                        } else if is_inv(b_op) && !is_inv(a) {
+                            (b_op, a)
+                        } else {
+                            continue;
+                        };
+                        let V::Inst(inner_id) = inner_v else {
+                            continue;
+                        };
+                        if self.insts[inner_id as usize].ty != ty {
+                            continue;
+                        }
+                        let Op::Bin(Bin::Mul, u, w) = self.insts[inner_id as usize].op else {
+                            continue;
+                        };
+                        let (inv1, var_x) = if is_inv(u) && !is_inv(w) {
+                            (u, w)
+                        } else if is_inv(w) && !is_inv(u) {
+                            (w, u)
+                        } else {
+                            continue;
+                        };
+                        let key = if inv1 <= inv2 {
+                            (ty, inv1, inv2)
+                        } else {
+                            (ty, inv2, inv1)
+                        };
+                        let prod_id = if let Some(&existing) = reassoc_pairs.get(&key) {
+                            existing
+                        } else {
+                            if reassoc_pairs.len() >= reassoc_cap {
+                                continue;
+                            }
+                            let nid = self.insts.len() as u32;
+                            self.insts.push(Inst {
+                                ty,
+                                op: Op::Bin(Bin::Mul, key.1, key.2),
+                                flags: 0,
+                                precise: false,
+                            });
+                            def_block.push(preheader);
+                            if let Some((nf, mn)) = &mut self.nonfinite_cache {
+                                nf.push(false);
+                                mn.push(false);
+                            }
+                            hoisted.push(nid);
+                            reassoc_pairs.insert(key, nid);
+                            nid
+                        };
+                        self.insts[id as usize].op = Op::Bin(Bin::Mul, var_x, V::Inst(prod_id));
+                        self.insts[id as usize].flags = 0;
+                        round_changed = true;
+                        any_changed = true;
+                    }
                 }
                 if !hoisted.is_empty() {
                     self.blocks[preheader].body.extend(hoisted);
@@ -10929,8 +11535,9 @@ impl Module {
                             flags: 0,
                             precise: false,
                         });
-                        if let Some(nc) = &mut self.nonfinite_cache {
-                            nc.push(false);
+                        if let Some((nf, mn)) = &mut self.nonfinite_cache {
+                            nf.push(false);
+                            mn.push(false);
                         }
                         uses.push(1);
                         new_body.push(nid);
@@ -10972,8 +11579,9 @@ impl Module {
                             flags: 0,
                             precise: false,
                         });
-                        if let Some(nc) = &mut self.nonfinite_cache {
-                            nc.push(false);
+                        if let Some((nf, mn)) = &mut self.nonfinite_cache {
+                            nf.push(false);
+                            mn.push(false);
                         }
                         uses.push(1);
                         new_body.push(nid);
