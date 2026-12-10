@@ -1,6 +1,7 @@
 """Test command construction with synthetic paths and a mocked process."""
 
 import argparse
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -27,16 +28,19 @@ class RunnerTests(unittest.TestCase):
         return argparse.Namespace(
             action=action, binary=self.binary, title=self.title,
             runner=["example-runner"], state=self.root / "state",
-            capture_dir=self.root / "captures", console="series-s",
+            capture_dir=self.root / "captures", shader_replace=None, console="series-s",
         )
 
     @patch.object(run, "command")
     def test_smoke_inspects_without_executing_title(self, command):
-        run.runtime(self.options("smoke"))
+        with patch.dict(os.environ, {"LARP_D3D12_DRED": "1", "RUNNER_TEST": "kept"}):
+            run.runtime(self.options("smoke"))
         commands = [call.args[0] for call in command.call_args_list]
         self.assertEqual(commands[0][-1], "--help")
         for call in command.call_args_list:
             self.assertEqual(call.kwargs["cwd"], self.binary.parent.resolve())
+            self.assertNotIn("LARP_D3D12_DRED", call.kwargs["env"])
+            self.assertEqual(call.kwargs["env"]["RUNNER_TEST"], "kept")
         self.assertEqual(commands[1][-3:], [
             "inspect", run.windows_path(self.title.resolve(), ["example-runner"]), "--imports",
         ])
@@ -80,22 +84,61 @@ class RunnerTests(unittest.TestCase):
         state = self.root / "state"
         capture = self.root / "captures"
         program = (
-            "import os; from pathlib import Path; "
-            "print(Path.cwd()); print(os.environ['LARP_DATA_DIR']); print(os.environ['LARP_CAPTURE'])"
+            "import json, os; from pathlib import Path; "
+            "print(Path.cwd()); print(json.dumps({k: v for k, v in os.environ.items() "
+            "if k.upper().startswith('LARP_') or k == 'RUNNER_TEST'}))"
         )
+        inherited = {
+            **os.environ,
+            "LARP_D3D12_DRED": "1",
+            "LARP_PRELOAD_THREADS": "max",
+            "LARP_TEXTURE_AT_CACHE": "1",
+            "LARP_KEEP_WORLD_LOAD": "1",
+            "LARP_SHADER_REPLACE": "stale-path",
+            "LARP_PIPELINE_CACHE_DIR": "stale-pipeline-cache",
+            "larp_frame_rate": "30",
+            "RUNNER_TEST": "kept",
+        }
         result = subprocess.run(
             [sys.executable, "-B", str(Path(run.__file__).resolve()), "run",
              "--binary", str(self.binary), "--title", str(self.title), "--state", str(state),
              "--capture-dir", str(capture), "--runner", sys.executable,
              "--runner=-c", f"--runner={program}"],
-            capture_output=True, text=True,
+            capture_output=True, text=True, env=inherited,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout.splitlines(), [
-            str(self.binary.parent.resolve()),
-            run.windows_path(state.resolve() / "data", [sys.executable]),
-            run.windows_path(capture.resolve(), [sys.executable]),
-        ])
+        cwd, env = result.stdout.splitlines()
+        self.assertEqual(cwd, str(self.binary.parent.resolve()))
+        self.assertEqual(json.loads(env), {
+            "LARP_CACHE_DIR": run.windows_path(state.resolve() / "cache", [sys.executable]),
+            "LARP_DATA_DIR": run.windows_path(state.resolve() / "data", [sys.executable]),
+            "LARP_CAPTURE": run.windows_path(capture.resolve(), [sys.executable]),
+            "RUNNER_TEST": "kept",
+        })
+
+    @patch.object(run, "command")
+    def test_shader_replacement_is_selected_only_from_explicit_or_build_paths(self, command):
+        replacements = self.root / "target" / "shader-replace"
+        replacements.mkdir(parents=True)
+        self.binary = self.root / "target" / "release" / "layer.exe"
+        self.binary.parent.mkdir()
+        self.binary.touch()
+        external = self.root / "explicit-shaders"
+        external.mkdir()
+        with patch.object(run, "ROOT", self.root), patch.dict(
+            os.environ, {"LARP_SHADER_REPLACE": "stale-path", "LARP_CAPTURE": "stale-capture"},
+        ):
+            for requested, expected in ((None, replacements), (external, external)):
+                with self.subTest(shader_replace=requested):
+                    options = self.options("run")
+                    options.capture_dir = None
+                    options.shader_replace = requested
+                    run.runtime(options)
+                    env = command.call_args.kwargs["env"]
+                    self.assertEqual(
+                        env["LARP_SHADER_REPLACE"], run.windows_path(expected.resolve(), options.runner),
+                    )
+                    self.assertNotIn("LARP_CAPTURE", env)
 
     def test_rejects_tree_marked_as_checkout(self):
         (self.root / ".larp-root").touch()

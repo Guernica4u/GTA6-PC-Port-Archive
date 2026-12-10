@@ -91,22 +91,29 @@ def runtime(args):
         if not title.is_file():
             raise ValueError("title must be an executable file")
 
+    env = {key: value for key, value in os.environ.items() if not key.upper().startswith("LARP_")}
     if args.action == "smoke":
-        command([*launch, "--help"], cwd=launch_dir)
+        command([*launch, "--help"], cwd=launch_dir, env=env)
         if title:
-            command([*launch, "inspect", windows_path(title, runner), "--imports"], cwd=launch_dir)
+            command([*launch, "inspect", windows_path(title, runner), "--imports"], cwd=launch_dir, env=env)
         return
 
     state = external_path(args.state)
     if state == launch_dir:
         raise ValueError("--state must be separate from the launcher directory")
+    if args.shader_replace is not None:
+        replacements = args.shader_replace.resolve(strict=True)
+        if not replacements.is_dir():
+            raise ValueError("--shader-replace must be a directory")
+        env["LARP_SHADER_REPLACE"] = windows_path(replacements, runner)
+    elif binary.is_relative_to(ROOT / "target"):
+        replacements = ROOT / "target" / "shader-replace"
+        if replacements.is_dir():
+            env["LARP_SHADER_REPLACE"] = windows_path(replacements, runner)
+
     state.mkdir(parents=True, exist_ok=True)
-    env = os.environ.copy()
     for key, name in (("LARP_CACHE_DIR", "cache"), ("LARP_DATA_DIR", "data")):
         env[key] = windows_path(external_path(state / name), runner)
-    replacements = ROOT / "target" / "shader-replace"
-    if binary.is_relative_to(ROOT / "target") and replacements.is_dir():
-        env.setdefault("LARP_SHADER_REPLACE", windows_path(replacements, runner))
     if args.capture_dir:
         capture = external_path(args.capture_dir)
         capture.mkdir(parents=True, exist_ok=False)
@@ -142,6 +149,7 @@ def parser():
         if name == "run":
             launches.add_argument("--state", type=Path, required=True)
             launches.add_argument("--capture-dir", type=Path)
+            launches.add_argument("--shader-replace", type=Path, help="explicit replacement shader directory")
             launches.add_argument("--console", choices=("series-s", "series-x"), default="series-x")
         launches.set_defaults(handler=runtime)
     return top

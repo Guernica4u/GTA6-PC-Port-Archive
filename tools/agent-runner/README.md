@@ -38,8 +38,12 @@ launcher installed in a directory you trust, with a separate directory for
 
 For Wine, add `--runner /path/to/wine` for an already configured runtime using
 the standard `Z:` host mapping. Repeat `--runner` for arguments, using
-`--runner=VALUE` when the value begins with a dash. The wrapper inherits
-the parent's environment. For runtime packages, use their shader and DLL
-configuration. Builds under the repository's `target/` automatically use
-`target/shader-replace/` if it exists, with `LARP_SHADER_REPLACE` taking
-precedence.
+`--runner=VALUE` when the value begins with a dash. The wrapper forwards
+platform settings such as `PATH` and Wine configuration.
+
+Both commands start with inherited `LARP_*` variables cleared. For `run`,
+the wrapper sets the cache and data paths and enables capture when
+`--capture-dir` is present. Supply `--shader-replace PATH` to select a
+replacement shader directory explicitly. Builds under `target/` otherwise
+use `target/shader-replace/` if it exists. Packaged builds use the
+launcher's default shader lookup.
