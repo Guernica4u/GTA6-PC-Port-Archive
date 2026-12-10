@@ -173,10 +173,12 @@ impl Front {
         let recording = &recording;
         if schedule {
             recording.queued_at.store(micros_now(), Relaxed);
+            recording.wide_at_queued.store(crate::shadow::wide_mark(), Relaxed);
             if urgent_on() && recording.submitted_at.load(Relaxed) != 0 {
                 let _ready = held(&READY);
                 held(&URGENT).push_back(recording.clone());
                 URGENT_LEN.fetch_add(1, Relaxed);
+                SUBMITTED_MARK.fetch_add(1, Relaxed);
             } else {
                 held(&READY).push_back(recording.clone());
             }
@@ -407,6 +409,29 @@ fn urgent_on() -> bool {
     crate::toggled!("VICTORY_THIN_URGENT")
 }
 
+/// Changed whenever a list the title submitted appears, is queued for a
+/// thread, or stops waiting: the workers of the other pools tell a wait that
+/// a submitted list overlapped from one that nothing did
+/// ([`submitted_since`]; `research/worker-contention.md`).
+static SUBMITTED_MARK: AtomicU64 = AtomicU64::new(0);
+
+/// A mark of submitted-list activity, to compare with [`submitted_since`].
+pub(crate) fn submitted_mark() -> u64 {
+    SUBMITTED_MARK.load(Relaxed)
+}
+
+/// Whether a list the title submitted was waiting when this is called, or
+/// appeared or stopped waiting after `mark`: the pressure a pool worker's
+/// ready delay is judged against.
+pub(crate) fn submitted_since(mark: u64) -> bool {
+    URGENT_LEN.load(Relaxed) > 0 || SUBMITTED_MARK.load(Relaxed) != mark
+}
+
+/// Whether a list the title submitted is waiting for a translating thread.
+pub(crate) fn submitted_waiting() -> bool {
+    URGENT_LEN.load(Relaxed) > 0
+}
+
 /// Pops one recording from [`URGENT`] if any is waiting (non-blocking helper
 /// used by workers and by [`Recording::wait`] so `victory-submit` helps
 /// translate blocking urgent lists instead of sleeping idle).
@@ -433,6 +458,7 @@ fn hurry(recording: &Arc<Recording>) {
         held(&URGENT).push_back(r);
         URGENT_LEN.fetch_add(1, Relaxed);
         HURRIED.fetch_add(1, Relaxed);
+        SUBMITTED_MARK.fetch_add(1, Relaxed);
     }
 }
 
@@ -695,6 +721,7 @@ pub(crate) fn reset_line() {
     for l in &LATE {
         l.swap(0, Relaxed);
     }
+    SUBMITTED_READY.reset();
 }
 /// The clock of [`Recording::submitted_at`].
 static EPOCH: std::sync::LazyLock<std::time::Instant> = std::sync::LazyLock::new(std::time::Instant::now);
@@ -721,6 +748,11 @@ pub(crate) struct Recording {
     /// When it last went among the recordings waiting for a thread
     /// ([`micros_now`]; 0: never), for [`QUEUED`].
     queued_at: AtomicU64,
+    /// [`crate::shadow::wide_mark`] when the title submitted it, and when it
+    /// last went among the recordings waiting for a thread: whether a wide
+    /// refresh batch ran in its wait ([`Recording::picked`]).
+    wide_at_submitted: AtomicU64,
+    wide_at_queued: AtomicU64,
     /// Microseconds its translation took so far, calls translated, and when
     /// its first words began to be translated (0: not yet): [`LONGEST`].
     busy: AtomicU64,
@@ -872,6 +904,8 @@ impl Recording {
             abandoned: AtomicBool::new(false),
             submitted_at: AtomicU64::new(0),
             queued_at: AtomicU64::new(0),
+            wide_at_submitted: AtomicU64::new(0),
+            wide_at_queued: AtomicU64::new(0),
             busy: AtomicU64::new(0),
             calls: AtomicU64::new(0),
             began: AtomicU64::new(0),
@@ -917,17 +951,28 @@ impl Recording {
     }
 
     /// A thread took it to translate: how long it stood waiting for one
-    /// after it was submitted ([`QUEUED`]).
+    /// after it was submitted ([`QUEUED`]), and how much of that wait a wide
+    /// refresh batch ran in (the frame line's ready-delay account,
+    /// `research/worker-contention.md`).
     fn picked(&self) {
         let submitted = self.submitted_at.load(Relaxed);
         if submitted == 0 {
             return;
         }
-        let since = submitted.max(self.queued_at.load(Relaxed));
-        let waited = micros_now().saturating_sub(since);
+        let now = micros_now();
+        let queued = self.queued_at.load(Relaxed);
+        let since = submitted.max(queued);
+        let waited = now.saturating_sub(since);
         QUEUED[0].fetch_add(1, Relaxed);
         QUEUED[1].fetch_add(waited, Relaxed);
         QUEUED[2].fetch_max(waited, Relaxed);
+        let mark = if submitted >= queued {
+            self.wide_at_submitted.load(Relaxed)
+        } else {
+            self.wide_at_queued.load(Relaxed)
+        };
+        SUBMITTED_READY.note(lane(), waited, crate::shadow::wide_ran_since(mark));
+        SUBMITTED_MARK.fetch_add(1, Relaxed);
     }
 
     /// Translated to its end: noted for [`LONGEST`].
@@ -1408,10 +1453,14 @@ pub(crate) fn submitted(lists: &[This]) -> Arc<[Arc<Recording>]> {
             if let Some(r) = &front.recording
                 && !r.done()
             {
+                let mark = crate::shadow::wide_mark();
                 r.submitted_at.store(micros_now(), Relaxed);
+                r.wide_at_submitted.store(mark, Relaxed);
                 for later in r.later_parts() {
                     later.submitted_at.store(micros_now(), Relaxed);
+                    later.wide_at_submitted.store(mark, Relaxed);
                 }
+                SUBMITTED_MARK.fetch_add(1, Relaxed);
             }
             front.close();
             front.submitted = true;
@@ -1427,6 +1476,22 @@ pub(crate) fn submitted(lists: &[This]) -> Arc<[Arc<Recording>]> {
             recording
         })
         .collect()
+}
+
+/// Lanes of [`SUBMITTED_READY`]: 0 a thread helping, 1.. a translating thread
+/// (`victory-list-{lane - 1}`).
+const READY_LANES: usize = MAX_THREADS + 1;
+
+/// How long a list the title submitted stood ready (submitted, or queued for
+/// a thread) before one began it, by thread, and how much of that wait a wide
+/// refresh batch ran in: the frame line's account of the translating
+/// threads' runnable delay (`research/worker-contention.md`).
+static SUBMITTED_READY: crate::shadow::Ready<READY_LANES> = crate::shadow::Ready::new();
+
+/// The name a lane of [`SUBMITTED_READY`] reports under: the translating
+/// threads as they are named, and the threads that help them.
+fn submitted_lane_name(lane: usize) -> String {
+    if lane == 0 { String::from("a thread helping") } else { format!("victory-list-{}", lane - 1) }
 }
 
 /// For the frame-rate line.
@@ -1520,6 +1585,14 @@ pub(crate) fn line(frames: f64) {
             phases[phase::BIND_REST],
             phases[phase::DRAW_EXEC],
         );
+    }
+    if let Some(delay) = SUBMITTED_READY.line(
+        "lists the title submitted",
+        "a wide refresh batch",
+        frames,
+        submitted_lane_name,
+    ) {
+        tracing::info!("{delay}");
     }
 }
 
@@ -2423,5 +2496,15 @@ mod tests {
         assert_eq!(split_keep(10, 0, 8), 4);
         assert_eq!(split_keep(6, 0, 8), 3);
         assert_eq!(split_keep(4, 0, 8), 2);
+    }
+
+    /// The submitted lists' ready-delay lanes are the translating threads as
+    /// they are named, and a thread helping them.
+    #[test]
+    fn the_ready_delay_lanes_are_named_by_thread() {
+        assert_eq!(submitted_lane_name(0), "a thread helping");
+        assert_eq!(submitted_lane_name(1), "victory-list-0");
+        assert_eq!(submitted_lane_name(3), "victory-list-2");
+        assert_eq!(submitted_lane_name(MAX_THREADS), format!("victory-list-{}", MAX_THREADS - 1));
     }
 }

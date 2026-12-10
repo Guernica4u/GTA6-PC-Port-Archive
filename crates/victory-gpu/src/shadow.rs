@@ -2372,6 +2372,271 @@ pub(crate) const fn wide_back() -> bool {
 
 pub(crate) type Job = Box<dyn FnOnce() + Send>;
 
+/// The clock of the pools' ready times ([`Ready`]).
+fn micros_now() -> u64 {
+    static EPOCH: std::sync::LazyLock<std::time::Instant> = std::sync::LazyLock::new(std::time::Instant::now);
+    (EPOCH.elapsed().as_micros() as u64).max(1)
+}
+
+/// Batches of wide-pool work (a flush of refreshes, the plan beside a
+/// submission) in flight, a mark changed at each batch's beginning and end,
+/// and how many began since the last line, of them how many while a list the
+/// title submitted waited for a translator. A mark change across a wait means
+/// a batch ran in it ([`wide_ran_since`]); [`Ready`] uses this to tell waiting
+/// while the pools contend from waiting alone (`research/worker-contention.md`).
+static WIDE_ACTIVE: AtomicUsize = AtomicUsize::new(0);
+static WIDE_MARK: AtomicU64 = AtomicU64::new(0);
+static WIDE_BATCHES: AtomicU64 = AtomicU64::new(0);
+static WIDE_BATCHES_OVER: AtomicU64 = AtomicU64::new(0);
+
+/// Work of the wide pool is about to begin.
+fn wide_batch_started() {
+    WIDE_ACTIVE.fetch_add(1, Ordering::AcqRel);
+    WIDE_MARK.fetch_add(1, Ordering::AcqRel);
+    WIDE_BATCHES.fetch_add(1, Ordering::Relaxed);
+    if crate::list::thin::submitted_waiting() {
+        WIDE_BATCHES_OVER.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// It ended (its last job done, on a kept thread or the waiting thread).
+fn wide_batch_ended() {
+    WIDE_ACTIVE.fetch_sub(1, Ordering::AcqRel);
+    WIDE_MARK.fetch_add(1, Ordering::Release);
+}
+
+/// A mark of the wide pool's progress, to compare with [`wide_ran_since`].
+pub(crate) fn wide_mark() -> u64 {
+    WIDE_MARK.load(Ordering::Acquire)
+}
+
+/// Whether a wide batch ran at any time after `mark`, or is running now: was
+/// a refresh (or the plan beside a submission) in flight in that wait.
+pub(crate) fn wide_ran_since(mark: u64) -> bool {
+    WIDE_ACTIVE.load(Ordering::Acquire) > 0 || WIDE_MARK.load(Ordering::Acquire) != mark
+}
+
+/// The name a wide-pool lane reports under: 0 the thread waiting for a batch,
+/// 1.. the kept threads, as they are named.
+fn wide_lane_name(lane: usize) -> String {
+    if lane == 0 { String::from("the waiting thread") } else { format!("victory-wide-{}", lane - 1) }
+}
+
+/// Lanes of [`WIDE_READY`]: the waiting thread, and the most kept threads
+/// `VICTORY_WIDE_THREADS` gives (31).
+const WIDE_LANES: usize = 32;
+
+/// How long work handed to the wide threads stood ready before a thread began
+/// it, by thread, and the part of that wait that overlapped a list the title
+/// submitted waiting for a translator (the frame line's account of runnable
+/// delay; `research/worker-contention.md`).
+static WIDE_READY: Ready<WIDE_LANES> = Ready::new();
+
+/// How long work handed to a pool stood ready (queued, or woken for) before a
+/// thread began it, by lane, and how much of that wait was while work it
+/// competes with was in flight or ran in the wait: the runnable (ready) delay
+/// this repo's dense-frame work is to be judged on
+/// (`research/worker-contention.md`). The line takes the counters each time
+/// it is made, as the other frame-line accounts do.
+pub(crate) struct Ready<const N: usize> {
+    starts: [AtomicU64; N],
+    wait_us: [AtomicU64; N],
+    longest_us: [AtomicU64; N],
+    overlap_starts: [AtomicU64; N],
+    overlap_us: [AtomicU64; N],
+    overlap_longest_us: [AtomicU64; N],
+}
+
+/// [`Ready`]'s counters, taken.
+struct ReadyTaken {
+    starts: u64,
+    wait_us: u64,
+    longest_us: u64,
+    overlap_starts: u64,
+    overlap_us: u64,
+    overlap_longest_us: u64,
+    /// Per lane that began work: lane, starts, microseconds waiting, the
+    /// longest, busiest first.
+    lanes: Vec<(usize, u64, u64, u64)>,
+}
+
+impl<const N: usize> Ready<N> {
+    pub(crate) const fn new() -> Self {
+        Self {
+            starts: [const { AtomicU64::new(0) }; N],
+            wait_us: [const { AtomicU64::new(0) }; N],
+            longest_us: [const { AtomicU64::new(0) }; N],
+            overlap_starts: [const { AtomicU64::new(0) }; N],
+            overlap_us: [const { AtomicU64::new(0) }; N],
+            overlap_longest_us: [const { AtomicU64::new(0) }; N],
+        }
+    }
+
+    /// Lane `lane` stood `wait_us` ready before it began work; `overlapped`:
+    /// work of the pools it competes with was in flight or ran during the
+    /// wait.
+    pub(crate) fn note(&self, lane: usize, wait_us: u64, overlapped: bool) {
+        if lane >= N {
+            return;
+        }
+        self.starts[lane].fetch_add(1, Ordering::Relaxed);
+        self.wait_us[lane].fetch_add(wait_us, Ordering::Relaxed);
+        self.longest_us[lane].fetch_max(wait_us, Ordering::Relaxed);
+        if overlapped {
+            self.overlap_starts[lane].fetch_add(1, Ordering::Relaxed);
+            self.overlap_us[lane].fetch_add(wait_us, Ordering::Relaxed);
+            self.overlap_longest_us[lane].fetch_max(wait_us, Ordering::Relaxed);
+        }
+    }
+
+    /// Takes the counters (they begin again at the next note).
+    fn take(&self) -> ReadyTaken {
+        let mut taken = ReadyTaken {
+            starts: 0,
+            wait_us: 0,
+            longest_us: 0,
+            overlap_starts: 0,
+            overlap_us: 0,
+            overlap_longest_us: 0,
+            lanes: Vec::new(),
+        };
+        for lane in 0..N {
+            let starts = self.starts[lane].swap(0, Ordering::Relaxed);
+            let wait_us = self.wait_us[lane].swap(0, Ordering::Relaxed);
+            let longest_us = self.longest_us[lane].swap(0, Ordering::Relaxed);
+            let overlap_starts = self.overlap_starts[lane].swap(0, Ordering::Relaxed);
+            let overlap_us = self.overlap_us[lane].swap(0, Ordering::Relaxed);
+            let overlap_longest_us = self.overlap_longest_us[lane].swap(0, Ordering::Relaxed);
+            if starts == 0 {
+                continue;
+            }
+            taken.starts += starts;
+            taken.wait_us += wait_us;
+            taken.longest_us = taken.longest_us.max(longest_us);
+            taken.overlap_starts += overlap_starts;
+            taken.overlap_us += overlap_us;
+            taken.overlap_longest_us = taken.overlap_longest_us.max(overlap_longest_us);
+            taken.lanes.push((lane, starts, wait_us, longest_us));
+        }
+        taken.lanes.sort_by_key(|&(_, _, wait_us, _)| std::cmp::Reverse(wait_us));
+        taken
+    }
+
+    /// The counters not taken at the next line (`reset_line` when the verbose
+    /// line is skipped).
+    pub(crate) fn reset(&self) {
+        let _ = self.take();
+    }
+
+    /// The line's account of the wait, per frame: `None` when no lane waited.
+    /// `what` is the work handed to the pool, `competed` the work that counts
+    /// as an overlap (across a wait's end or during it); `lane_name` names a
+    /// lane as its thread is named.
+    pub(crate) fn line(&self, what: &str, competed: &str, frames: f64, lane_name: impl Fn(usize) -> String) -> Option<String> {
+        let taken = self.take();
+        if taken.starts == 0 {
+            return None;
+        }
+        let worst = taken
+            .lanes
+            .iter()
+            .take(3)
+            .map(|&(lane, starts, wait_us, longest_us)| {
+                format!(
+                    "{} {:.2} ms ({} jobs, the longest {:.2} ms)",
+                    lane_name(lane),
+                    wait_us as f64 / 1000.0 / frames,
+                    starts,
+                    longest_us as f64 / 1000.0
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        Some(format!(
+            "ready delay of {what} per frame, by thread: {:.1} jobs began, {:.2} ms in all waiting (the longest {:.2} ms); \
+             {:.1} began while {competed} was in flight or ran in the wait, {:.2} ms of the wait then (the longest {:.2} ms), \
+             {:.0}% of them; the most on {worst}",
+            taken.starts as f64 / frames,
+            taken.wait_us as f64 / 1000.0 / frames,
+            taken.longest_us as f64 / 1000.0,
+            taken.overlap_starts as f64 / frames,
+            taken.overlap_us as f64 / 1000.0 / frames,
+            taken.overlap_longest_us as f64 / 1000.0,
+            100.0 * taken.overlap_starts as f64 / taken.starts as f64,
+        ))
+    }
+
+    /// [`Ready::line`] in brief, for the pools that share one line.
+    pub(crate) fn summary(&self, competed: &str, frames: f64, lane_name: impl Fn(usize) -> String) -> Option<String> {
+        let taken = self.take();
+        if taken.starts == 0 {
+            return None;
+        }
+        let (lane, starts, wait_us, longest_us) = taken.lanes[0];
+        Some(format!(
+            "{:.1} jobs, {:.2} ms in all waiting (the longest {:.2} ms), {:.1} ({:.0}%) while {competed}, the most on {} \
+             ({:.2} ms in {} jobs, the longest {:.2} ms)",
+            taken.starts as f64 / frames,
+            taken.wait_us as f64 / 1000.0 / frames,
+            taken.longest_us as f64 / 1000.0,
+            taken.overlap_starts as f64 / frames,
+            100.0 * taken.overlap_starts as f64 / taken.starts as f64,
+            lane_name(lane),
+            wait_us as f64 / 1000.0 / frames,
+            starts,
+            longest_us as f64 / 1000.0,
+        ))
+    }
+}
+
+/// A job handed to a wide thread: what to run, the batch's latch, when it
+/// became ready and the mark of the lists the title submitted at that moment
+/// (its ready delay and overlap: [`Ready`]).
+struct Pending {
+    job: Job,
+    latch: Arc<Latch>,
+    ready: u64,
+    thin_mark: u64,
+}
+
+impl Pending {
+    /// It is about to begin on `lane`: notes how long it stood ready, and
+    /// whether a list the title submitted waited for a translator in that
+    /// time.
+    fn begin(&self, lane: usize) {
+        let waited = micros_now().saturating_sub(self.ready);
+        WIDE_READY.note(lane, waited, crate::list::thin::submitted_since(self.thin_mark));
+    }
+}
+
+/// The wide threads' ready delay, per frame, for the frame line: how long
+/// the work they are handed left a thread free, and how much of it wanted a
+/// list the title submitted. `None` when nothing waited.
+pub(crate) fn wide_ready_line(frames: f64) -> Option<String> {
+    let batches = WIDE_BATCHES.swap(0, Ordering::Relaxed);
+    let overlap = WIDE_BATCHES_OVER.swap(0, Ordering::Relaxed);
+    let detail = WIDE_READY.line(
+        "wide-pool work",
+        "a list the title submitted waiting for a translator",
+        frames,
+        wide_lane_name,
+    );
+    let mut line = match detail {
+        Some(line) => line,
+        None if batches == 0 => return None,
+        None => String::from("ready delay of wide-pool work per frame"),
+    };
+    use std::fmt::Write as _;
+    let _ = write!(
+        line,
+        "; {:.1} batches began per frame, {:.1} of them ({:.0}%) while a list the title submitted waited for a translator",
+        batches as f64 / frames,
+        overlap as f64 / frames,
+        100.0 * overlap as f64 / batches as f64
+    );
+    Some(line)
+}
+
 /// Atomic completion latch for a [`wide_spawn`] batch: workers decrement `rem`
 /// lock-free and only acquire `lock` to signal `done` on the final job.
 struct Latch {
@@ -2393,6 +2658,7 @@ impl Latch {
         if self.rem.fetch_sub(1, Ordering::AcqRel) == 1 {
             let _g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
             self.done.notify_all();
+            wide_batch_ended();
         }
     }
 
@@ -2409,9 +2675,9 @@ impl Latch {
 }
 
 /// Threads kept for [`wide`]: what they are to do, and the word that there
-/// is something.
+/// is something ([`Pending`] carries each job's ready time).
 struct Workers {
-    jobs: Mutex<std::collections::VecDeque<(Job, Arc<Latch>)>>,
+    jobs: Mutex<std::collections::VecDeque<Pending>>,
     more: std::sync::Condvar,
     /// How many jobs there are, for [`spin`].
     there: std::sync::atomic::AtomicUsize,
@@ -2499,11 +2765,12 @@ fn workers() -> &'static Workers {
     });
     STARTED.call_once(|| {
         for i in 0..wide_threads() {
+            let lane = i + 1;
             let _ = std::thread::Builder::new().name(format!("victory-wide-{i}")).spawn(move || {
                 crate::cores::keep_helper_on_fast_cores("victory-wide");
                 let workers = WORKERS.get().expect("made above");
                 loop {
-                    let (job, latch) = {
+                    let pending = {
                         // A little while awake first: the next work comes
                         // within microseconds more often than not.
                         spin(|| workers.there.load(Ordering::Acquire) > 0);
@@ -2516,9 +2783,10 @@ fn workers() -> &'static Workers {
                             jobs = workers.more.wait(jobs).unwrap_or_else(|e| e.into_inner());
                         }
                     };
+                    pending.begin(lane);
                     let _working = crate::timeline::span("a job for another thread");
-                    job();
-                    latch.complete();
+                    (pending.job)();
+                    pending.latch.complete();
                 }
             });
         }
@@ -2530,9 +2798,16 @@ fn workers() -> &'static Workers {
 /// of them are done. The jobs copy and compare memory; they do not panic.
 fn wide(jobs: Vec<Job>) {
     if jobs.len() < 2 {
+        if jobs.is_empty() {
+            return;
+        }
+        // A batch of one runs here, as before; for the waiters' counters the
+        // pool is still at work.
+        wide_batch_started();
         for job in jobs {
             job();
         }
+        wide_batch_ended();
         return;
     }
     let _wide = crate::timeline::span("work spread over threads");
@@ -2555,11 +2830,14 @@ pub(crate) fn wide_spawn(jobs: Vec<Job>) -> Spawned {
     }
     let workers = workers();
     let left = Arc::new(Latch::new(count));
+    let ready = micros_now();
+    let thin_mark = crate::list::thin::submitted_mark();
+    wide_batch_started();
     {
         let mut queue = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
         for job in jobs {
             workers.there.fetch_add(1, Ordering::AcqRel);
-            queue.push_back((job, left.clone()));
+            queue.push_back(Pending { job, latch: left.clone(), ready, thin_mark });
         }
     }
     if count >= wide_threads() {
@@ -2587,10 +2865,13 @@ impl Spawned {
         loop {
             let item = workers.jobs.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
             match item {
-                Some((job, latch)) => {
+                Some(pending) => {
                     workers.there.fetch_sub(1, Ordering::AcqRel);
-                    job();
-                    latch.complete();
+                    // The thread waiting for the batch runs what is queued:
+                    // its own ready delay is noted too (lane 0).
+                    pending.begin(0);
+                    (pending.job)();
+                    pending.latch.complete();
                 }
                 None => break,
             }
@@ -2946,7 +3227,9 @@ pub(crate) fn back_line(frames: f64) {
 
 #[cfg(test)]
 mod wide_tests {
-    use super::{Job, PIECE, WIDE_JOB, copy_jobs, copy_jobs_of, find_pieces, wide, wide_threads_for};
+    use super::{
+        Job, PIECE, Ready, WIDE_JOB, copy_jobs, copy_jobs_of, find_pieces, wide, wide_lane_name, wide_threads_for,
+    };
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -3062,6 +3345,53 @@ mod wide_tests {
         scans.push((0, 0, 0, 0, 0));
         wanted.push(Vec::new());
         assert_eq!(find_pieces(scans), wanted);
+    }
+
+    /// The ready-delay account takes the counters each line, names lanes by
+    /// thread, and splits the wait that overlapped from waiting alone: the
+    /// numbers the frame line reports for the pools.
+    #[test]
+    fn ready_delay_is_accounted_per_lane_and_overlap() {
+        let ready = Ready::<4>::new();
+        ready.note(1, 400, false);
+        ready.note(1, 200, true);
+        ready.note(2, 100, true);
+        ready.note(9, 500, true); // No lane there: left out.
+        let line = ready.line("work", "a refresh batch", 1.0, |lane| format!("t{lane}")).unwrap();
+        for wanted in [
+            "3.0 jobs began",
+            "0.70 ms in all waiting (the longest 0.40 ms)",
+            "2.0 began while a refresh batch was in flight or ran in the wait, 0.30 ms of the wait then (the longest 0.20 ms), 67% of them",
+            "the most on t1 0.60 ms (2 jobs, the longest 0.40 ms), t2 0.10 ms (1 jobs, the longest 0.10 ms)",
+        ] {
+            assert!(line.contains(wanted), "{wanted} not in {line}");
+        }
+        assert!(!line.contains("t9"), "{line}");
+        // Taken: the next line has nothing.
+        assert!(ready.line("work", "a refresh batch", 1.0, |lane| format!("t{lane}")).is_none());
+        assert!(ready.summary("a refresh batch", 1.0, |lane| format!("t{lane}")).is_none());
+    }
+
+    /// The brief account, for the pools that share a line, says the same
+    /// totals and the thread that waited most.
+    #[test]
+    fn the_brief_ready_delay_line_names_the_thread_that_waited_most() {
+        let ready = Ready::<3>::new();
+        ready.note(0, 50, false);
+        ready.note(2, 150, true);
+        let summary = ready.summary("a refresh batch", 1.0, |lane| format!("t{lane}")).unwrap();
+        assert!(summary.contains("2.0 jobs, 0.20 ms in all waiting (the longest 0.15 ms)"), "{summary}");
+        assert!(summary.contains("1.0 (50%) while a refresh batch"), "{summary}");
+        assert!(summary.contains("the most on t2 (0.15 ms in 1 jobs, the longest 0.15 ms)"), "{summary}");
+    }
+
+    /// The wide pool's lanes are its kept threads as they are named, and the
+    /// thread that waits for a batch.
+    #[test]
+    fn wide_ready_lanes_are_named_by_thread() {
+        assert_eq!(wide_lane_name(0), "the waiting thread");
+        assert_eq!(wide_lane_name(1), "victory-wide-0");
+        assert_eq!(wide_lane_name(31), "victory-wide-30");
     }
 }
 

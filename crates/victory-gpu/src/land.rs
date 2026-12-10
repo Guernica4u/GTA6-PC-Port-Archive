@@ -39,6 +39,26 @@ const PAGE: usize = 4096;
 /// About this many bytes to a job.
 const JOB: usize = 256 << 10;
 
+/// The most threads a pool starts, the thread that asks for a batch counting
+/// as the first lane: `VICTORY_UNDER_THREADS` and `VICTORY_VIEW_THREADS` are
+/// clamped to 16, `VICTORY_LAND_THREADS` too.
+const POOL_LANES: usize = 16;
+
+/// The clock of the pools' ready times ([`Pool::ready_at`]).
+fn micros_now() -> u64 {
+    static EPOCH: std::sync::LazyLock<std::time::Instant> = std::sync::LazyLock::new(std::time::Instant::now);
+    (EPOCH.elapsed().as_micros() as u64).max(1)
+}
+
+/// The name a pool lane reports under: the pool's threads as they are named.
+fn pool_lane_name(pool: &str, lane: usize) -> String {
+    if lane == 0 { format!("the thread asking ({pool})") } else { format!("{pool}-{lane}") }
+}
+
+/// A pool the landing pools' ready delay is reported for, made by
+/// [`Pool::new`] (`research/worker-contention.md`).
+static POOLS: Mutex<Vec<&'static Pool>> = Mutex::new(Vec::new());
+
 /// See the file.
 pub(crate) fn on() -> bool {
     crate::safecopy::on()
@@ -151,6 +171,36 @@ pub(crate) fn spent(which: usize, from: std::time::Instant) -> std::time::Instan
 
 /// For the frame-rate line: where landing went, per frame.
 pub(crate) fn log(frames: f64) {
+    // Ready (runnable) delay of the worker pools, by thread: whether their
+    // work waited while a list the title submitted waited for a translator or
+    // a wide refresh batch was in flight (`research/worker-contention.md`).
+    // Before the landings' own early returns: this is about the pools, not
+    // about landing.
+    if let Some(wide) = crate::shadow::wide_ready_line(frames) {
+        tracing::info!("{wide}");
+    }
+    let mut pools = String::new();
+    {
+        let made = POOLS.lock().unwrap_or_else(|e| e.into_inner());
+        for pool in made.iter() {
+            let Some(summary) = pool.ready.summary(
+                "a list the title submitted waited for a translator or a wide refresh batch was in flight",
+                frames,
+                |lane| pool_lane_name(pool.name, lane),
+            ) else {
+                continue;
+            };
+            if !pools.is_empty() {
+                pools.push_str("; ");
+            }
+            pools.push_str(&format!("{}: {summary}", pool.name));
+        }
+    }
+    if !pools.is_empty() {
+        tracing::info!(
+            "descriptor pools' ready delay per frame, by thread (VICTORY_LAND_THREADS, VICTORY_UNDER_THREADS, VICTORY_VIEW_THREADS): {pools}"
+        );
+    }
     let t: Vec<f64> = TAKEN.iter().map(|t| t.swap(0, Ordering::Relaxed) as f64 / frames).collect();
     if t[0] > 0.0 {
         tracing::info!(
@@ -234,6 +284,17 @@ struct Pool {
     /// One batch at a time.
     turn: Mutex<()>,
     threads: usize,
+    /// What its threads are named (`{name}-{i}`), for the ready-delay line.
+    name: &'static str,
+    /// When the batch now running became ready, and the marks of the pools it
+    /// competes with then ([`crate::list::thin::submitted_mark`],
+    /// [`crate::shadow::wide_mark`]): for the ready-delay line.
+    ready_at: AtomicU64,
+    thin_mark: AtomicU64,
+    wide_mark: AtomicU64,
+    /// The ready (runnable) delay of its threads, by lane
+    /// (`research/worker-contention.md`).
+    ready: crate::shadow::Ready<POOL_LANES>,
     /// Lock-free work index & batch size (no mutex per item).
     next: std::sync::atomic::AtomicUsize,
     count: std::sync::atomic::AtomicUsize,
@@ -269,26 +330,33 @@ impl Pool {
             idle: Condvar::new(),
             turn: Mutex::new(()),
             threads,
+            name,
+            ready_at: AtomicU64::new(0),
+            thin_mark: AtomicU64::new(0),
+            wide_mark: AtomicU64::new(0),
+            ready: crate::shadow::Ready::new(),
             next: std::sync::atomic::AtomicUsize::new(0),
             count: std::sync::atomic::AtomicUsize::new(0),
             running: std::sync::atomic::AtomicUsize::new(0),
             panicked: std::sync::atomic::AtomicBool::new(false),
         }));
+        POOLS.lock().unwrap_or_else(|e| e.into_inner()).push(pool);
         for i in 1..threads {
             // (A helper that is not there is only missed.)
+            let lane = i;
             let _ = std::thread::Builder::new().name(format!("{name}-{i}")).spawn(move || {
                 if name == "victory-land" {
                     crate::cores::keep_helper_on_fast_cores(name);
                 } else {
                     crate::cores::keep_many_on_fast_cores(name);
                 }
-                pool.help()
+                pool.help(lane)
             });
         }
         pool
     }
 
-    fn help(&self) {
+    fn help(&self, lane: usize) {
         let mut seen_gen = 0u64;
         loop {
             let (work, count) = {
@@ -300,6 +368,15 @@ impl Pool {
                     {
                         seen_gen = state.epoch;
                         self.running.fetch_add(1, Ordering::AcqRel);
+                        // How long this batch stood ready before this thread
+                        // began it, and whether a list the title submitted
+                        // waited for a translator or a wide refresh batch was
+                        // in flight in that time (the frame line's account of
+                        // runnable delay: `research/worker-contention.md`).
+                        let waited = micros_now().saturating_sub(self.ready_at.load(Ordering::Relaxed));
+                        let overlapped = crate::list::thin::submitted_since(self.thin_mark.load(Ordering::Relaxed))
+                            || crate::shadow::wide_ran_since(self.wide_mark.load(Ordering::Relaxed));
+                        self.ready.note(lane, waited, overlapped);
                         break (work, self.count.load(Ordering::Relaxed));
                     }
                     state = self.more.wait(state).unwrap_or_else(|e| e.into_inner());
@@ -345,6 +422,11 @@ impl Pool {
             self.next.store(0, Ordering::Relaxed);
             self.count.store(count, Ordering::Relaxed);
             self.panicked.store(false, Ordering::Relaxed);
+            // When the batch became ready, and what the pools it competes with
+            // were doing then (the helpers' ready delay).
+            self.ready_at.store(micros_now(), Ordering::Relaxed);
+            self.thin_mark.store(crate::list::thin::submitted_mark(), Ordering::Relaxed);
+            self.wide_mark.store(crate::shadow::wide_mark(), Ordering::Relaxed);
             state.work = Some(work);
             state.epoch = state.epoch.wrapping_add(1);
         }
@@ -767,3 +849,19 @@ fn for_pages(title: usize, parts: &[(usize, usize)], mut f: impl FnMut(usize, us
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod worker_contention_tests {
+    use super::{POOL_LANES, pool_lane_name};
+
+    /// The pool lanes are the pools' threads as they are named, and the
+    /// thread that asked for the batch; there are as many as a pool can
+    /// start (`VICTORY_*_THREADS` are clamped to 16).
+    #[test]
+    fn pool_lanes_are_named_by_thread() {
+        assert_eq!(pool_lane_name("victory-views", 1), "victory-views-1");
+        assert_eq!(pool_lane_name("victory-records", 5), "victory-records-5");
+        assert_eq!(pool_lane_name("victory-under", 0), "the thread asking (victory-under)");
+        assert_eq!(POOL_LANES, 16);
+    }
+}
