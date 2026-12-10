@@ -81,15 +81,41 @@ pub(super) static FLUSH_SHAPE: [std::sync::atomic::AtomicU64; 6] = [const { std:
 static SPARSE_STATS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 static REFRESH_SPAN_STATS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
+/// Since the last frame-rate line, [`Batch::title_written_range`]: the title
+/// writes a submission's steps made, the runs each looked at, the pending
+/// refreshes it enqueued (done before the write), the `ahead` entries it
+/// invalidated, and the writes that fell back to scanning everything (the
+/// submission's ranges were too large to index, or the write covered more
+/// pages than the index is worth for). `VICTORY_REFRESH_RANGE_INDEX=0` keeps
+/// every write on the scans, and the counts show that.
+static RANGE_INDEX_STATS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
+/// The frame line's title-write range index line, and the reset of its counts;
+/// printed only when a submission whose header was flushed since the last
+/// frame line had a title write.
+fn range_index_line() {
+    let [writes, examined, enqueued, invalidated, fell_back] = [0, 1, 2, 3, 4].map(|i| RANGE_INDEX_STATS[i].swap(0, Ordering::Relaxed));
+    if writes == 0 {
+        return;
+    }
+    tracing::info!(
+        target: victory_core::logging::STATS_TARGET,
+        "title-write range index since the last frame line: {writes} writes; {examined} spans examined for them; {enqueued} runs enqueued (refreshed before the write); {invalidated} ahead entries invalidated; {fell_back} writes fell back to the scans (VICTORY_REFRESH_RANGE_INDEX={})",
+        if range_index_on() { "on" } else { "off" },
+    );
+}
+
 pub(super) fn refresh_diag_stats() -> ([u64; 2], [u64; 3]) {
-    (
+    let stats = (
         [SPARSE_STATS[0].swap(0, Ordering::Relaxed), SPARSE_STATS[1].swap(0, Ordering::Relaxed)],
         [
             REFRESH_SPAN_STATS[0].swap(0, Ordering::Relaxed),
             REFRESH_SPAN_STATS[1].swap(0, Ordering::Relaxed),
             REFRESH_SPAN_STATS[2].swap(0, Ordering::Relaxed),
         ],
-    )
+    );
+    range_index_line();
+    stats
 }
 
 /// [`crate::shadow::wide_each`] for a flush of refreshes; in diagnostics
@@ -382,6 +408,30 @@ pub(super) struct Batch {
     /// Set once any `Step::GpuWrite` executes during this submission so later
     /// lists do not assume `self.ahead` covers refreshes of written copies.
     pub(super) gpu_wrote_since_turn: bool,
+    /// The submission's runs by the 64 KiB pages they cover, for
+    /// [`Batch::title_written_range`] (`VICTORY_REFRESH_RANGE_INDEX`).
+    pages: PageIndex,
+    /// `pages` is not in step with `refreshes`/`ahead` and is made again from
+    /// them before its next use (a flush that emptied the pending refreshes
+    /// leaves `ahead` only).
+    pages_stale: bool,
+    /// The switch `pages` was last made for: a diagnostics A/B may change it
+    /// while the title runs, and the index is then made again (or left).
+    pages_wanted: bool,
+    /// Pages and runs one title write looks up, kept from write to write: a
+    /// submission may write title memory thousands of times.
+    index_lookup: Vec<usize>,
+    index_runs: Vec<IndexedRun>,
+    /// [`RANGE_INDEX_STATS`] of this submission: title writes, runs examined,
+    /// refreshes enqueued, `ahead` entries invalidated, writes fallen back to
+    /// the scans. Added to the frame line's counts by [`Batch::flush`].
+    index_stats: [u64; 5],
+    /// For the tests: run one arm or the other of
+    /// `VICTORY_REFRESH_RANGE_INDEX` whatever the process's environment says
+    /// (edition 2024's `env::set_var` is `unsafe` and a test's write would race
+    /// every other test's read).
+    #[cfg(test)]
+    pages_forced: Option<bool>,
 }
 
 /// Whether the copies that a submission's shaders write are brought up to
@@ -551,6 +601,149 @@ pub(super) fn longest_first(refreshes: &mut [(std::sync::Arc<crate::shadow::Shad
     }
 }
 
+/// Whether [`Batch::title_written_range`] finds the runs a title write affects
+/// through the submission's page index ([`PageIndex`]) instead of walking
+/// every pending refresh and every `ahead` entry
+/// (`VICTORY_REFRESH_RANGE_INDEX`; on by default, `'0'` keeps the old scans,
+/// unchanged, for an A/B).
+fn range_index_on() -> bool {
+    crate::toggled!("VICTORY_REFRESH_RANGE_INDEX")
+}
+
+/// [`range_index_on`] of a setting as [`crate::switch`] reads one: on unless
+/// it is `0` (what `crate::toggled!` does for the switch, which the tests check
+/// without touching the process's environment).
+#[cfg(test)]
+fn range_index_enabled(setting: Option<&std::ffi::OsStr>) -> bool {
+    setting.is_none_or(|value| value != "0")
+}
+
+/// The page the index cuts title memory into: the same 64 KiB page the writes'
+/// physical aliases are looked at by.
+const INDEX_PAGE: usize = 64 << 10;
+
+/// Rows one submission's index may hold: 64 KiB pages of its runs' ranges, one
+/// per run covering the page. A submission whose ranges cover more (some 4 GiB
+/// here) is not indexed and keeps the old scans: an entry for every page of it
+/// would cost more to keep than the scans it removes, which is what the
+/// proposal's deciding test asks to compare.
+const INDEX_MOST_ROWS: usize = 1 << 16;
+
+/// Pages one title write may look up in the index before the scans are the
+/// cheaper way to find its runs.
+const INDEX_MOST_LOOKUP: usize = 4096;
+
+/// Calls `f` with each 64 KiB page `[from, to)` covers.
+fn for_index_pages(from: usize, to: usize, mut f: impl FnMut(usize)) {
+    if to <= from {
+        return;
+    }
+    let last = (to - 1) & !(INDEX_PAGE - 1);
+    let mut page = from & !(INDEX_PAGE - 1);
+    loop {
+        f(page);
+        if page >= last {
+            return;
+        }
+        page = page.saturating_add(INDEX_PAGE);
+    }
+}
+
+/// Whether `[from, to)` overlaps the title memory `[dst, end)` a step writes,
+/// or one of the 64 KiB pages `aliases` names (the physical aliases of the
+/// pages of `[dst, end)` the runtime shows elsewhere too).
+fn write_overlaps(from: usize, to: usize, dst: usize, end: usize, aliases: &[usize]) -> bool {
+    if from < end && dst < to {
+        return true;
+    }
+    aliases.iter().any(|&other| from < other.saturating_add(INDEX_PAGE) && other < to)
+}
+
+/// One run of a submission's refreshes the page index knows, by its shadow's
+/// address: `Batch::refreshes` holds its range (and its place in `Batch::index`)
+/// when `ahead` is false, `Batch::ahead` when it is true.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct IndexedRun {
+    key: usize,
+    ahead: bool,
+}
+
+/// A submission's runs by the 64 KiB pages they cover, for
+/// [`Batch::title_written_range`] to find the runs a title write affects
+/// without walking every pending refresh and every `ahead` entry.
+///
+/// An entry stays valid while the run it names is still in `Batch::refreshes`
+/// or `Batch::ahead` at the range it was put in, so every place that adds,
+/// extends or drops such a run keeps this in step: `Batch::add` (and its
+/// extension of a run already pending), `Batch::flush_one` (a shader write's
+/// flush), `Batch::note_ahead` (the front's `ahead` entries) and
+/// `Batch::title_written_range` itself. A flush that empties the pending
+/// refreshes marks the pages stale ([`Batch::pages_stale`]) instead of walking
+/// them; they are made again from what is left (`ahead`) before the next use.
+///
+/// A write served by the scans (the switch off, or a fallback) leaves its
+/// pages naming runs that are gone; that is safe, because a lookup reads the
+/// run again from `refreshes`/`ahead` and checks the range then, so a stale
+/// page can only cost a lookup, never enqueue the wrong run.
+#[derive(Default)]
+struct PageIndex {
+    pages: ByCopy<Vec<IndexedRun>>,
+    /// Page entries in `pages`, one per page a run covers.
+    rows: usize,
+    /// The submission's ranges did not fit ([`INDEX_MOST_ROWS`]): it is not
+    /// indexed any more and the old scans are used.
+    overflowed: bool,
+}
+
+impl PageIndex {
+    fn reset(&mut self) {
+        self.pages.clear();
+        self.rows = 0;
+        self.overflowed = false;
+    }
+
+    /// Notes `[from, to)` of `key` (`ahead` as [`IndexedRun`]). Drops the whole
+    /// index, once, when it would hold more rows than [`INDEX_MOST_ROWS`].
+    fn insert(&mut self, key: usize, from: usize, to: usize, ahead: bool) {
+        if self.overflowed || to <= from {
+            return;
+        }
+        let run = IndexedRun { key, ahead };
+        let mut rows = 0usize;
+        for_index_pages(from, to, |page| {
+            self.pages.entry(page).or_default().push(run);
+            rows += 1;
+        });
+        self.rows += rows;
+        if self.rows > INDEX_MOST_ROWS {
+            self.reset();
+            self.overflowed = true;
+        }
+    }
+
+    /// Forgets `[from, to)` of `key` (`ahead` as in [`PageIndex::insert`]): a
+    /// no-op for a run the index does not hold (it was never added, or it
+    /// overflowed). Empty page rows are kept: a write may put another run
+    /// there, and a lookup over an empty row is a load.
+    fn remove(&mut self, key: usize, from: usize, to: usize, ahead: bool) {
+        if self.overflowed || to <= from {
+            return;
+        }
+        let run = IndexedRun { key, ahead };
+        for_index_pages(from, to, |page| {
+            let Some(row) = self.pages.get_mut(&page) else { return };
+            let Some(at) = row.iter().position(|&r| r == run) else { return };
+            row.swap_remove(at);
+            self.rows = self.rows.saturating_sub(1);
+        });
+    }
+
+    /// The runs the page `page` names, if any.
+    fn on(&self, page: usize) -> &[IndexedRun] {
+        self.pages.get(&page).map(Vec::as_slice).unwrap_or_default()
+    }
+}
+
 impl Batch {
     pub(super) fn add(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize) {
         let end = address + len;
@@ -558,14 +751,25 @@ impl Batch {
         if self.ahead.get(&key).is_some_and(|&(from, to)| from <= address && end <= to) {
             return;
         }
+        // Maintained only while the index answers the writes
+        // (`VICTORY_REFRESH_RANGE_INDEX`, and not past `INDEX_MOST_ROWS`).
+        let indexed = self.pages_ready();
         match self.index.get(&key) {
             Some(&at) => {
+                let (from, to) = (self.refreshes[at].1.min(address), self.refreshes[at].2.max(end));
+                if indexed {
+                    self.pages.remove(key, self.refreshes[at].1, self.refreshes[at].2, false);
+                    self.pages.insert(key, from, to, false);
+                }
                 let r = &mut self.refreshes[at];
-                (r.1, r.2) = (r.1.min(address), r.2.max(end));
+                (r.1, r.2) = (from, to);
             }
             None => {
                 self.index.insert(key, self.refreshes.len());
                 self.refreshes.push((shadow.clone(), address, end));
+                if indexed {
+                    self.pages.insert(key, address, end, false);
+                }
             }
         }
     }
@@ -573,15 +777,23 @@ impl Batch {
     /// Before shaders are given a range of `shadow`'s copy: its pending
     /// refresh is done, the others stay pending.
     pub(super) fn flush_one(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>) {
+        let key = std::sync::Arc::as_ptr(shadow) as usize;
+        let indexed = self.pages_ready();
         // From here on it is refreshed around what the shaders write. (What
         // is in front of all the steps was, up to here.)
-        if !self.front {
-            self.ahead.remove(&(std::sync::Arc::as_ptr(shadow) as usize));
+        if !self.front
+            && let Some((from, to)) = self.ahead.remove(&key)
+            && indexed
+        {
+            self.pages.remove(key, from, to, true);
         }
-        let Some(at) = self.index.remove(&(std::sync::Arc::as_ptr(shadow) as usize)) else {
+        let Some(at) = self.index.remove(&key) else {
             return;
         };
         let (shadow, from, to) = self.refreshes.swap_remove(at);
+        if indexed {
+            self.pages.remove(key, from, to, false);
+        }
         // The last entry took its place.
         if let Some(moved) = self.refreshes.get(at) {
             self.index.insert(std::sync::Arc::as_ptr(&moved.0) as usize, at);
@@ -618,14 +830,77 @@ impl Batch {
         self.textures.insert(std::sync::Arc::as_ptr(staging) as *const () as usize)
     }
 
+    /// Whether the page index is to be used ([`range_index_on`], or the arm a
+    /// test forces).
+    fn switch_on(&self) -> bool {
+        #[cfg(test)]
+        if let Some(on) = self.pages_forced {
+            return on;
+        }
+        range_index_on()
+    }
+
+    /// Whether the page index may answer a title write, made current first: it
+    /// follows the switch ([`Batch::switch_on`]; a diagnostics A/B may change
+    /// it while the title runs) and is made again from `refreshes` and `ahead`
+    /// when a flush left it stale. `false` means the old scans are to be used.
+    fn pages_ready(&mut self) -> bool {
+        let on = self.switch_on();
+        if on != self.pages_wanted {
+            self.pages_wanted = on;
+            self.pages.reset();
+            self.pages_stale = true;
+        }
+        if !on || self.pages.overflowed {
+            return false;
+        }
+        if self.pages_stale {
+            self.pages_stale = false;
+            for at in 0..self.refreshes.len() {
+                let key = std::sync::Arc::as_ptr(&self.refreshes[at].0) as usize;
+                let (from, to) = (self.refreshes[at].1, self.refreshes[at].2);
+                self.pages.insert(key, from, to, false);
+                if self.pages.overflowed {
+                    return false;
+                }
+            }
+            for (&key, &(from, to)) in self.ahead.iter() {
+                self.pages.insert(key, from, to, true);
+                if self.pages.overflowed {
+                    return false;
+                }
+            }
+        }
+        !self.pages.overflowed
+    }
+
+    /// Notes that `[from, to)` of `shadow` is brought up to date in front: an
+    /// `ahead` entry (and its pages in the index, when it answers). The index
+    /// is made current before the entry is put in it, so a rebuilt page of
+    /// this entry is not left behind by the rebuild and then named again here.
+    fn note_ahead(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>, from: usize, to: usize) {
+        let key = std::sync::Arc::as_ptr(shadow) as usize;
+        let indexed = self.pages_ready();
+        if indexed && let Some(&(was_from, was_to)) = self.ahead.get(&key) {
+            self.pages.remove(key, was_from, was_to, true);
+        }
+        self.ahead.insert(key, (from, to));
+        if indexed {
+            self.pages.insert(key, from, to, true);
+        }
+    }
+
     /// Before a step that writes title memory in `[dst, dst + len)` (`Step::Copy`,
     /// `Step::Placed`): flushes only pending refreshes overlapping `[dst, dst + len)`
     /// (or any physical alias of those 64 KiB pages) and invalidates only
     /// overlapping entries of `self.ahead`, instead of wiping the whole
     /// submission's `ahead` table and forcing thousands of unrelated no-op
     /// refreshes.
+    ///
+    /// `VICTORY_REFRESH_RANGE_INDEX` (on by default) finds those runs in the
+    /// submission's page index, touching only the runs on the written pages and
+    /// their aliases; `'0'` walks all of them, as before.
     pub(super) fn title_written_range(&mut self, dst: usize, len: usize) {
-        const K64: usize = 64 * 1024;
         self.textures.clear();
         self.title_wrote_since_turn = true;
         if len == 0 {
@@ -636,18 +911,31 @@ impl Batch {
         let mut alias_pages = Vec::new();
         let mut alias_others = Vec::new();
         crate::inplace::shown_elsewhere_into(dst, end, |_| true, &mut alias_pages, &mut alias_others);
-        let overlaps_any = |from: usize, to: usize| -> bool {
-            if from < end && dst < to {
-                return true;
-            }
-            for &other in &alias_others {
-                let other_end = other.saturating_add(K64);
-                if from < other_end && other < to {
-                    return true;
-                }
-            }
-            false
-        };
+        self.index_stats[0] = self.index_stats[0].saturating_add(1);
+        let index = self.switch_on();
+        self.title_written_range_with(dst, end, &alias_others, index);
+    }
+
+    /// [`Batch::title_written_range`]'s body, with the arm chosen (`index`:
+    /// find the runs in the page index; else scan them all), so that both are
+    /// tested without touching the process's environment.
+    fn title_written_range_with(&mut self, dst: usize, end: usize, alias_others: &[usize], index: bool) -> bool {
+        if index && self.title_written_indexed(dst, end, alias_others) {
+            return true;
+        }
+        if index {
+            self.index_stats[4] = self.index_stats[4].saturating_add(1);
+        }
+        self.title_written_scanned(dst, end, alias_others);
+        false
+    }
+
+    /// [`Batch::title_written_range`] through the scans: every pending refresh
+    /// and every `ahead` entry is looked at (`VICTORY_REFRESH_RANGE_INDEX=0`,
+    /// and the fallback when the index cannot answer).
+    fn title_written_scanned(&mut self, dst: usize, end: usize, alias_others: &[usize]) {
+        let overlaps_any = |from: usize, to: usize| write_overlaps(from, to, dst, end, alias_others);
+        let before = (self.refreshes.len(), self.ahead.len());
         // Flush only pending refreshes overlapping the written range or its aliases.
         if !self.refreshes.is_empty() {
             let mut hit = Vec::new();
@@ -686,6 +974,91 @@ impl Batch {
         }
         // Invalidate only `ahead` entries that overlap the written range or its aliases.
         self.ahead.retain(|_, &mut (from, to)| !overlaps_any(from, to));
+        self.index_stats[1] = self.index_stats[1].saturating_add((before.0 + before.1) as u64);
+        self.index_stats[2] = self.index_stats[2].saturating_add((before.0 - self.refreshes.len()) as u64);
+        self.index_stats[3] = self.index_stats[3].saturating_add((before.1 - self.ahead.len()) as u64);
+    }
+
+    /// [`Batch::title_written_range`] through the page index: only the runs the
+    /// written pages (and the pages of their physical aliases) name are
+    /// looked at. `false` when the index cannot answer (the switch is off, a
+    /// submission's ranges overflowed it, or the write covers so many pages
+    /// that the scans are cheaper): the caller then scans.
+    fn title_written_indexed(&mut self, dst: usize, end: usize, alias_others: &[usize]) -> bool {
+        if !self.pages_ready() {
+            return false;
+        }
+        self.index_lookup.clear();
+        for_index_pages(dst, end, |page| self.index_lookup.push(page));
+        for &other in alias_others {
+            if self.index_lookup.len() > INDEX_MOST_LOOKUP {
+                break;
+            }
+            for_index_pages(other, other.saturating_add(INDEX_PAGE), |page| self.index_lookup.push(page));
+        }
+        if self.index_lookup.len() > INDEX_MOST_LOOKUP {
+            return false;
+        }
+        self.index_runs.clear();
+        for &page in &self.index_lookup {
+            self.index_runs.extend_from_slice(self.pages.on(page));
+        }
+        // A run covering several written pages is named once for each.
+        self.index_runs.sort_unstable_by_key(|run| (run.key, run.ahead));
+        self.index_runs.dedup_by_key(|run| (run.key, run.ahead));
+        let mut hit = Vec::new();
+        let mut examined = 0u64;
+        let mut invalidated = 0u64;
+        // (The runs are `Copy`: the loop does not hold the index's borrow.)
+        let runs = std::mem::take(&mut self.index_runs);
+        for run in &runs {
+            examined += 1;
+            if run.ahead {
+                if let Some(&(from, to)) = self.ahead.get(&run.key)
+                    && write_overlaps(from, to, dst, end, alias_others)
+                {
+                    self.ahead.remove(&run.key);
+                    self.pages.remove(run.key, from, to, true);
+                    invalidated += 1;
+                }
+                continue;
+            }
+            let Some(&at) = self.index.get(&run.key) else { continue };
+            let (from, to) = (self.refreshes[at].1, self.refreshes[at].2);
+            if !write_overlaps(from, to, dst, end, alias_others) {
+                continue;
+            }
+            let entry = self.refreshes.swap_remove(at);
+            self.index.remove(&run.key);
+            if let Some(moved) = self.refreshes.get(at) {
+                self.index.insert(std::sync::Arc::as_ptr(&moved.0) as usize, at);
+            }
+            self.pages.remove(run.key, from, to, false);
+            hit.push(entry);
+        }
+        self.index_runs = runs;
+        self.index_stats[1] = self.index_stats[1].saturating_add(examined);
+        self.index_stats[2] = self.index_stats[2].saturating_add(hit.len() as u64);
+        self.index_stats[3] = self.index_stats[3].saturating_add(invalidated);
+        if !hit.is_empty() {
+            #[cfg(feature = "diagnostics")]
+            let started = std::time::Instant::now();
+            let count = hit.len() as u64;
+            for (shadow, from, to) in hit {
+                if !(crate::watch::light() && shadow.nothing_new(from, to - from)) {
+                    Self::update(&shadow, from, to);
+                }
+            }
+            #[cfg(feature = "diagnostics")]
+            {
+                let ns = started.elapsed().as_nanos() as u64;
+                SPLIT[6].fetch_add(ns, Ordering::Relaxed);
+                SPLIT[9].fetch_add(ns, Ordering::Relaxed);
+                SPLIT[10].fetch_add(count, Ordering::Relaxed);
+            }
+            let _ = count;
+        }
+        true
     }
 
     /// Before the steps of `runs` ([`refresh_front`]), a new part of the
@@ -803,7 +1176,7 @@ impl Batch {
         planning.end();
         self.front = true;
         for (shadow, from, to) in &spans {
-            self.ahead.insert(std::sync::Arc::as_ptr(shadow) as usize, (*from, *to));
+            self.note_ahead(shadow, *from, *to);
         }
         // Lock-free fast-filter BEFORE ask_ahead, sorting, or waking worker
         // threads: drops ~80%+ of no-op refreshes in ~0.1 ms, and marks spans
@@ -983,7 +1356,7 @@ impl Batch {
             .filter_map(|(key, from, to)| Some((copies.get(&key)?.clone(), from, to)))
             .collect();
         for (shadow, from, to) in &due {
-            self.ahead.insert(std::sync::Arc::as_ptr(shadow) as usize, (*from, *to));
+            self.note_ahead(shadow, *from, *to);
         }
         #[cfg(feature = "diagnostics")]
         SPLIT[16].fetch_add(planning.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -1081,8 +1454,20 @@ impl Batch {
     }
 
     pub(super) fn flush(&mut self) {
+        // The frame line's counts of what the title writes found
+        // (`VICTORY_REFRESH_RANGE_INDEX`): this is the submission's end.
+        if self.index_stats.iter().any(|&n| n != 0) {
+            for (i, &n) in self.index_stats.iter().enumerate() {
+                RANGE_INDEX_STATS[i].fetch_add(n, Ordering::Relaxed);
+            }
+            self.index_stats = [0; 5];
+        }
         self.refresh_textures();
         self.index.clear();
+        // The pending refreshes go with `flush_all`; the `ahead` entries stay,
+        // so the pages are made again from them before the index next answers.
+        self.pages.reset();
+        self.pages_stale = !self.ahead.is_empty();
         if self.refreshes.is_empty() {
             return;
         }
@@ -1850,5 +2235,283 @@ mod read_sparse_tests {
 
         // SAFETY: releases our test reservation.
         unsafe { VirtualFree(base.cast(), 0, MEM_RELEASE) };
+    }
+}
+
+#[cfg(test)]
+mod page_index_tests {
+    use super::{Batch, INDEX_MOST_ROWS, INDEX_PAGE, IndexedRun, PageIndex, for_index_pages, range_index_enabled};
+    use crate::shadow::Shadow;
+    use std::sync::Arc;
+    use windows_sys::Win32::System::Memory::{
+        CreateFileMappingW, FILE_MAP_WRITE, MEM_COMMIT, MEM_RESERVE, MapViewOfFile, PAGE_READWRITE, VirtualAlloc,
+    };
+
+    const MEM_WRITE_WATCH: u32 = 0x20_0000;
+
+    /// Title memory for the tests (never given back: copies of it stay in the
+    /// guards), write-watched as the title's own copies of it are.
+    fn title(len: usize) -> usize {
+        // SAFETY: a plain allocation.
+        let at = unsafe { VirtualAlloc(std::ptr::null(), len, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE) }
+            as usize;
+        assert_ne!(at, 0);
+        at
+    }
+
+    /// A copy of title memory `[start, start + len)`, with a host side of its
+    /// own to refresh into.
+    fn copy(start: usize, len: usize) -> Arc<Shadow> {
+        // SAFETY: a plain allocation the test may read and write.
+        let data = unsafe { VirtualAlloc(std::ptr::null(), len, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as *mut u8;
+        assert!(!data.is_null());
+        Shadow::unbacked(start as u64, data, len as u64, false)
+    }
+
+    fn key(shadow: &Arc<Shadow>) -> usize {
+        Arc::as_ptr(shadow) as usize
+    }
+
+    /// A batch whose own runs use `index`, whatever the process's environment
+    /// says (`VICTORY_REFRESH_RANGE_INDEX` is read once, and a test may not
+    /// change it).
+    fn batch(index: bool) -> Batch {
+        let mut batch = Batch::default();
+        batch.pages_forced = Some(index);
+        batch
+    }
+
+    #[test]
+    fn the_switch_is_on_unless_it_is_zero() {
+        use std::ffi::OsStr;
+        assert!(range_index_enabled(None));
+        for on in ["1", "", "off", "true", "00"] {
+            assert!(range_index_enabled(Some(OsStr::new(on))), "{on:?}");
+        }
+        assert!(!range_index_enabled(Some(OsStr::new("0"))));
+    }
+
+    #[test]
+    fn the_pages_of_a_range_are_the_64_kib_pages_it_covers() {
+        let mut pages = Vec::new();
+        for_index_pages(0x1_0000, 0x2_0001, |page| pages.push(page));
+        assert_eq!(pages, [0x1_0000, 0x2_0000]);
+        pages.clear();
+        for_index_pages(0x1_2345, 0x1_2346, |page| pages.push(page));
+        assert_eq!(pages, [0x1_0000], "a range inside a page covers it from its 64 KiB line");
+        pages.clear();
+        for_index_pages(0x1_2345, 0x2_0000, |page| pages.push(page));
+        assert_eq!(pages, [0x1_0000], "up to, but not including, the next page's start");
+        pages.clear();
+        for_index_pages(0x2_0000, 0x2_0001, |page| pages.push(page));
+        assert_eq!(pages, [0x2_0000]);
+        for_index_pages(0x1_0000, 0x1_0000, |_| panic!("an empty range covers no page"));
+    }
+
+    #[test]
+    fn the_index_names_a_run_on_every_page_it_covers() {
+        let pending = IndexedRun { key: 7, ahead: false };
+        let ahead = IndexedRun { key: 7, ahead: true };
+        let mut pages = PageIndex::default();
+        pages.insert(7, 0x1_0000, 0x1_0000 + 2 * INDEX_PAGE, true);
+        assert_eq!(pages.on(0x1_0000), &[ahead][..]);
+        assert_eq!(pages.on(0x2_0000), &[ahead][..]);
+        assert!(pages.on(0x3_0000).is_empty());
+        // One copy's pending refresh and its `ahead` entry are told apart.
+        pages.insert(7, 0x1_0000, 0x1_0000 + INDEX_PAGE, false);
+        assert_eq!(pages.on(0x1_0000), &[ahead, pending][..]);
+        pages.remove(7, 0x1_0000, 0x1_0000 + 2 * INDEX_PAGE, true);
+        assert_eq!(pages.on(0x1_0000), &[pending][..]);
+        assert!(pages.on(0x2_0000).is_empty(), "the `ahead` entry's other page forgot it");
+        // (A run the index does not hold is a no-op.)
+        pages.remove(7, 0x1_0000, 0x1_0000 + INDEX_PAGE, true);
+        assert_eq!(pages.on(0x1_0000), &[pending][..]);
+    }
+
+    #[test]
+    fn an_index_past_its_row_cap_is_dropped() {
+        let mut pages = PageIndex::default();
+        let mut from = 0usize;
+        for _ in 0..=INDEX_MOST_ROWS {
+            pages.insert(1, from, from + INDEX_PAGE, false);
+            if pages.overflowed {
+                break;
+            }
+            from += INDEX_PAGE;
+        }
+        assert!(pages.overflowed, "the cap is reached");
+        assert!(pages.pages.is_empty(), "a dropped index holds nothing");
+        assert_eq!(pages.rows, 0);
+        pages.insert(1, 0, INDEX_PAGE, false);
+        assert!(pages.pages.is_empty(), "and takes nothing after being dropped");
+    }
+
+    /// A title write enqueues (flushes before it) the pending refreshes it
+    /// overlaps, and only those -- through the page index and through the
+    /// scans alike.
+    #[test]
+    fn a_title_write_enqueues_only_the_pending_runs_it_overlaps() {
+        let _one = crate::watch::one_test_at_a_time();
+        let region = title(16 * INDEX_PAGE);
+        let a = copy(region, INDEX_PAGE);
+        // A second range of the same copy extends its run onto the written page.
+        let late = region + 4 * INDEX_PAGE + 0x80;
+        let far: Vec<Arc<Shadow>> = (0..5).map(|i| copy(region + (8 + i) * INDEX_PAGE, INDEX_PAGE)).collect();
+        let mut examined = [0u64; 2];
+        for (arm, index) in [false, true].into_iter().enumerate() {
+            let mut batch = batch(index);
+            batch.add(&a, region, 0x100);
+            batch.add(&a, late, 0x10);
+            for (i, shadow) in far.iter().enumerate() {
+                batch.add(shadow, region + (8 + i) * INDEX_PAGE, 0x100);
+            }
+            assert_eq!(batch.refreshes.len(), 6, "six pending runs");
+            batch.title_written_range_with(region + 4 * INDEX_PAGE, region + 4 * INDEX_PAGE + 0x10, &[], index);
+            assert_eq!(batch.refreshes.len(), 5, "only the run the write overlaps is flushed (index {index})");
+            assert!(batch.index.get(&key(&a)).is_none(), "the flushed run is forgotten (index {index})");
+            assert_eq!(batch.index_stats[2], 1, "one run enqueued (index {index})");
+            examined[arm] = batch.index_stats[1];
+        }
+        assert!(examined[1] < examined[0], "the index examined {} runs, the scans {}", examined[1], examined[0]);
+    }
+
+    /// A title write invalidates the `ahead` entries it overlaps, and only
+    /// those -- through the page index and through the scans alike.
+    #[test]
+    fn a_title_write_invalidates_only_the_ahead_entries_it_overlaps() {
+        let region = title(16 * INDEX_PAGE);
+        let a = copy(region, 2 * INDEX_PAGE);
+        let b = copy(region + 8 * INDEX_PAGE, 2 * INDEX_PAGE);
+        let mut examined = [0u64; 2];
+        for (arm, index) in [false, true].into_iter().enumerate() {
+            let mut batch = batch(index);
+            batch.note_ahead(&a, region, region + 2 * INDEX_PAGE);
+            batch.note_ahead(&b, region + 8 * INDEX_PAGE, region + 10 * INDEX_PAGE);
+            batch.title_written_range_with(region + INDEX_PAGE + 0x100, region + INDEX_PAGE + 0x110, &[], index);
+            assert!(!batch.ahead.contains_key(&key(&a)), "the run on the written page goes (index {index})");
+            assert!(batch.ahead.contains_key(&key(&b)), "the run on another page stays (index {index})");
+            assert_eq!(batch.index_stats[3], 1, "one `ahead` entry invalidated (index {index})");
+            assert!(
+                batch.pages.on(region + INDEX_PAGE).iter().all(|run| run.key != key(&a)),
+                "the index forgot its pages (index {index})"
+            );
+            examined[arm] = batch.index_stats[1];
+        }
+        assert!(examined[1] < examined[0], "the index examined {} runs, the scans {}", examined[1], examined[0]);
+    }
+
+    /// A title write into a page the runtime also shows at another address
+    /// reaches the run of a copy of that other address: the 64 KiB page's
+    /// physical aliases are intersected with the index like the scan's ranges
+    /// are (`crate::inplace::shown_elsewhere_into`).
+    #[test]
+    fn a_title_write_reaches_a_run_through_the_pages_physical_alias() {
+        let _one = crate::watch::one_test_at_a_time();
+        let len = 4 * INDEX_PAGE;
+        // One section of physical pages, mapped twice: two addresses show the
+        // same bytes (the runtime's streamed pages are mapped beside like this).
+        // SAFETY: a plain page-file section and two views of it.
+        let section =
+            unsafe { CreateFileMappingW(-1isize as _, std::ptr::null(), PAGE_READWRITE, 0, len as u32, std::ptr::null()) };
+        assert!(!section.is_null(), "no section");
+        let map = || {
+            // SAFETY: the section just made, readable and writable.
+            unsafe { MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, len).Value as usize }
+        };
+        let (a, b) = (map(), map());
+        assert!(a != 0 && b != 0 && a != b, "two views of one section");
+        crate::title_memory_section(section as usize, len as u64, true);
+        for &at in &[a, b] {
+            crate::title_memory_remapped(at, len);
+            crate::title_memory_view(at, len, section as usize, 0);
+        }
+        let (at_a, at_b) = (a + INDEX_PAGE + 0x40, b + INDEX_PAGE + 0x40);
+        // The title writes the page through one view.
+        // SAFETY: the test's own view.
+        unsafe { std::ptr::write_bytes(at_a as *mut u8, 0x5A, 0x20) };
+        // The write's 64 KiB page is shown at the other address too, which no
+        // range of the write's own reaches.
+        let mut alias_pages = Vec::new();
+        let mut alias_others = Vec::new();
+        crate::inplace::shown_elsewhere_into(at_a, at_a + 0x20, |_| true, &mut alias_pages, &mut alias_others);
+        assert_eq!(alias_others, [b + INDEX_PAGE], "the written page's other address");
+        let shadow = copy(at_b, 0x100);
+        for index in [false, true] {
+            let mut batch = batch(index);
+            batch.add(&shadow, at_b, 0x20);
+            assert_eq!(batch.refreshes.len(), 1);
+            batch.title_written_range_with(at_a, at_a + 0x20, &alias_others, index);
+            assert!(batch.refreshes.is_empty(), "the run at the aliased view is enqueued (index {index})");
+            assert_eq!(batch.index_stats[2], 1, "one run enqueued (index {index})");
+        }
+        crate::inplace::views_gone(a, len);
+        crate::inplace::views_gone(b, len);
+    }
+
+    /// Before shaders write a copy its pending refresh is still flushed, its
+    /// `ahead` entry stays only in front, and the index keeps both in step.
+    #[test]
+    fn a_shader_write_flushes_its_pending_run_and_keeps_the_index_in_step() {
+        let _one = crate::watch::one_test_at_a_time();
+        let region = title(4 * INDEX_PAGE);
+        let a = copy(region, INDEX_PAGE);
+        for index in [false, true] {
+            for front in [false, true] {
+                let mut batch = batch(index);
+                batch.front = front;
+                batch.note_ahead(&a, region, region + INDEX_PAGE);
+                // (Not covered by the `ahead` entry: the page after it.)
+                batch.add(&a, region + INDEX_PAGE, 0x100);
+                assert_eq!(batch.refreshes.len(), 1, "one pending run");
+                batch.flush_one(&a);
+                assert!(batch.refreshes.is_empty(), "the pending run is done before the write (index {index}, front {front})");
+                assert_eq!(
+                    batch.ahead.contains_key(&key(&a)),
+                    front,
+                    "an `ahead` entry stays in front and goes before the steps otherwise (index {index})"
+                );
+                assert!(batch.pages.on(region + INDEX_PAGE).is_empty(), "the index forgot the flushed run");
+                if index {
+                    assert_eq!(
+                        batch.pages.on(region).is_empty(),
+                        !front,
+                        "and the `ahead` entry's pages with it when the steps begin (front {front})"
+                    );
+                }
+            }
+        }
+    }
+
+    /// A pending run extended after it was indexed is found at its new range.
+    #[test]
+    fn a_run_extended_after_it_was_indexed_is_found_at_its_new_range() {
+        let _one = crate::watch::one_test_at_a_time();
+        let region = title(8 * INDEX_PAGE);
+        let a = copy(region, INDEX_PAGE);
+        for index in [false, true] {
+            let mut batch = batch(index);
+            batch.add(&a, region, 0x100);
+            batch.add(&a, region + 6 * INDEX_PAGE, 0x100);
+            assert_eq!(batch.refreshes.len(), 1, "one run, extended");
+            batch.title_written_range_with(region + 6 * INDEX_PAGE + 0x80, region + 6 * INDEX_PAGE + 0x90, &[], index);
+            assert!(batch.refreshes.is_empty(), "the extended run overlaps the write (index {index})");
+            assert_eq!(batch.index_stats[2], 1, "one run enqueued (index {index})");
+        }
+    }
+
+    /// A submission whose ranges did not fit the index (or a write too large
+    /// to look up) is served by the old scans, and says so.
+    #[test]
+    fn an_index_that_cannot_answer_falls_back_to_the_scans() {
+        let region = title(4 * INDEX_PAGE);
+        let a = copy(region, INDEX_PAGE);
+        let mut batch = batch(true);
+        batch.note_ahead(&a, region, region + INDEX_PAGE);
+        // (As if the submission's ranges had overflowed the index.)
+        batch.pages.overflowed = true;
+        batch.title_written_range_with(region + 0x40, region + 0x50, &[], true);
+        assert!(batch.ahead.is_empty(), "the scans invalidated the run");
+        assert_eq!(batch.index_stats[4], 1, "the write fell back to the scans");
+        assert_eq!(batch.index_stats[1], 1, "and the scan looked at the one run");
     }
 }
