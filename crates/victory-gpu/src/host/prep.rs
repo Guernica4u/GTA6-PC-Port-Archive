@@ -469,8 +469,13 @@ impl SubmissionPrep {
 
     /// Takes a pre-folded `ListFront` for `list` if its `steps_mark` still matches.
     pub(super) fn take_front(&self, list: &HostList) -> Option<ListFront> {
-        let mark = steps_mark(&list.deferred().copies);
-        self.take_front_of(list.id(), mark)
+        let deferred = list.deferred_read();
+        let mark = steps_mark(&deferred.copies);
+        let mut front = self.take_front_of(list.id(), mark)?;
+        if !deferred.given.is_empty() {
+            front.given = deferred.given.clone();
+        }
+        Some(front)
     }
 
     /// [`SubmissionPrep::take_front`] of list `id`, whose steps are of `mark` now.
@@ -650,7 +655,28 @@ fn run_prep(prep: &SubmissionPrep) {
     let mut plan_list = |list: &HostList, part_index: usize| {
         list.take_coming_early();
         let deferred = list.deferred();
-        fronts.push(plan_steps(list.id(), part_index, &deferred.copies, textures_wide, fills.as_mut()));
+        if !deferred.front.dirty {
+            let mark = steps_mark(&deferred.copies);
+            if let Some(fills) = fills.as_mut().filter(|_| part_index == 0) {
+                for (step, what) in deferred.copies.iter().enumerate() {
+                    match what {
+                        Step::Copy(..) | Step::Placed(..) => fills.over = true,
+                        &Step::Fill(dst, src, len, _) if !fills.over => {
+                            fills.found.push((EarlyFill { list_id: list.id(), mark, step, src, len }, dst));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            fronts.push(FoldedList {
+                list_id: list.id(),
+                part_index,
+                front: deferred.front.to_front(&deferred.copies, &deferred.given, textures_wide),
+                mark,
+            });
+        } else {
+            fronts.push(plan_steps(list.id(), part_index, &deferred.copies, textures_wide, fills.as_mut()));
+        }
     };
 
     match source {
@@ -704,6 +730,8 @@ fn run_prep(prep: &SubmissionPrep) {
             .map(|f| ListFront {
                 copies: f.front.copies.clone(),
                 whole: f.front.whole.clone(),
+                write_shadows: Vec::new(),
+                given: f.front.given.clone(),
                 textures: Vec::new(),
                 #[cfg(feature = "diagnostics")]
                 exact: Vec::new(),
@@ -772,6 +800,20 @@ fn run_prep(prep: &SubmissionPrep) {
         let mut early_fills = Vec::new();
 
         crate::watch::with_local_ahead(&covered, || {
+            // Pre-guard any eligible soft-table spans once for this R2 early-copy
+            // batch so `shadow.update()` does not issue uncoalesced per-span
+            // `guard_soft_aliases` / `VirtualProtect` calls.
+            let soft_sr: Vec<(usize, usize)> = copy_spans
+                .iter()
+                .filter(|(shadow, from, to)| {
+                    !super::touches(&air, *from, *to)
+                        && crate::soft::any(*from, *to)
+                        && !shadow.nothing_new_fast(*from, *to - *from)
+                })
+                .map(|(_, from, to)| (*from, *to))
+                .collect();
+            let _soft_preguarded =
+                (!soft_sr.is_empty()).then(|| crate::soft::guard_views_ranges_scoped_inline(&soft_sr));
             // 3a. Buffer shadows that no active flight holds.
             for (shadow, from, to) in copy_spans {
                 if prep.stop.load(Ordering::Relaxed) {
@@ -902,10 +944,13 @@ impl Turn {
             clean
         };
         // Per copy: whether every list that refreshes it was asked about, what
-        // it refreshes of it, after it was submitted. (An asking for an earlier
-        // submission does not do: the title wrote what the later one reads.)
+        // it refreshes of it, after it was submitted (and the validated page
+        // spans so adjacent/overlapping asks across joined submissions union
+        // without re-asking the kernel on the lane).
         let mut copies: super::ByCopy<bool> = Default::default();
+        let mut copy_covered: super::ByCopy<Vec<(usize, usize)>> = Default::default();
         let mut fills_of = vec![false; preps.len()];
+        let mut list_earlies: Vec<Option<&crate::watch::EarlyAsk>> = Vec::with_capacity(lists.len());
         // Whether an earlier list of the turn has a step that writes title memory.
         let mut saw_title_write = false;
         for list in lists {
@@ -913,10 +958,19 @@ impl Turn {
             // (What stands behind a wait in its lists is not asked early.)
             let front_part = list.prep.as_ref().is_some_and(|(_, part)| *part == 0);
             let early = at.filter(|_| front_part).and_then(asked);
+            list_earlies.push(early);
             turn.any |= early.is_some();
             for (shadow, from, to) in list.front.whole.iter().filter(|w| w.0.asked_ahead()) {
-                let good = early.is_some_and(|early| crate::watch::skipped_by_kernel(*from, *to) || holds(early, *from, *to));
-                *copies.entry(Arc::as_ptr(shadow) as usize).or_insert(true) &= good;
+                let key = Arc::as_ptr(shadow) as usize;
+                let skipped = crate::watch::skipped_by_kernel(*from, *to);
+                let good = early.is_some_and(|early| skipped || holds(early, *from, *to));
+                *copies.entry(key).or_insert(true) &= good;
+                if good && !skipped && *from < *to {
+                    copy_covered
+                        .entry(key)
+                        .or_default()
+                        .push((*from / PAGE, to.div_ceil(PAGE)));
+                }
             }
             if let (Some(at), Some(_), true, false) = (at, early, reuse_fills, saw_title_write)
                 && !std::mem::replace(&mut fills_of[at], true)
@@ -938,17 +992,79 @@ impl Turn {
             // before that write.
             saw_title_write |= list.writes_title;
         }
+        // Any detached `given` refresh that collides with a copy already in
+        // `copies` must also satisfy `early` (non-colliding `given` entries are
+        // absent from `copies` and automatically land in `turn.missing`).
+        if !copies.is_empty() {
+            for (list, early) in lists.iter().zip(list_earlies) {
+                for g in &list.front.given {
+                    for (shadow, from, to) in g.iter() {
+                        if !shadow.asked_ahead() {
+                            continue;
+                        }
+                        let key = Arc::as_ptr(shadow) as usize;
+                        if let Some(all_good) = copies.get_mut(&key) {
+                            let (from, to) = (*from as usize, *to as usize);
+                            let skipped = crate::watch::skipped_by_kernel(from, to);
+                            let good = early.is_some_and(|early| skipped || holds(early, from, to));
+                            *all_good &= good;
+                            if good && !skipped && from < to {
+                                copy_covered
+                                    .entry(key)
+                                    .or_default()
+                                    .push((from / PAGE, to.div_ceil(PAGE)));
+                            }
+                        }
+                    }
+                }
+            }
+        }
         for &(shadow, from, to) in whole.iter().filter(|w| w.0.asked_ahead()) {
             if crate::watch::skipped_by_kernel(from, to) {
                 continue;
             }
-            // (The span is asked about at once, as `ask_once` would: one
-            // asking has to hold all of it.)
-            let good = copies.get(&(Arc::as_ptr(shadow) as usize)).is_some_and(|good| *good)
-                && (0..preps.len()).filter_map(asked).any(|early| holds(early, from, to));
-            match good {
-                true => turn.covered.push((from / PAGE, to.div_ceil(PAGE))),
-                false => turn.missing.push((from, to)),
+            let key = Arc::as_ptr(shadow) as usize;
+            let all_lists_good = copies.get(&key).is_some_and(|good| *good);
+            if !all_lists_good {
+                turn.missing.push((from, to));
+                continue;
+            }
+            let (first, last) = (from / PAGE, to.div_ceil(PAGE));
+            if (0..preps.len()).filter_map(asked).any(|early| holds(early, from, to)) {
+                turn.covered.push((first, last));
+                continue;
+            }
+            // Multiple joined submissions each asked their own sub-span of this
+            // copy after they were submitted: keep every validated page range
+            // and ask the kernel only for any uncovered gap between them.
+            let Some(parts) = copy_covered.remove(&key) else {
+                turn.missing.push((from, to));
+                continue;
+            };
+            let merged = crate::watch::merge_page_ranges(parts);
+            let mut cursor = first;
+            for (pf, pl) in merged {
+                let cf = pf.max(first);
+                let cl = pl.min(last);
+                if cf >= cl {
+                    continue;
+                }
+                if cf > cursor {
+                    let gap_from = (cursor * PAGE).max(from);
+                    let gap_to = (cf * PAGE).min(to);
+                    if gap_from < gap_to {
+                        turn.missing.push((gap_from, gap_to));
+                    }
+                }
+                turn.covered.push((cf, cl));
+                cursor = cl;
+            }
+            if cursor < last {
+                let gap_from = (cursor * PAGE).max(from);
+                let gap_to = (last * PAGE).min(to);
+                if gap_from < gap_to {
+                    turn.missing.push((gap_from, gap_to));
+                }
             }
         }
 
@@ -995,7 +1111,9 @@ impl TurnPrep {
                     prep: list.prep(),
                     id: list.id(),
                     mark: steps_mark(&deferred.copies),
-                    writes_title: deferred.copies.iter().any(|s| matches!(s, Step::Copy(..) | Step::Placed(..))),
+                    writes_title: deferred.has_placed
+                        || (deferred.has_copy_or_run
+                            && deferred.blockers.iter().any(|(_, b)| matches!(b, super::Blocker::Copy { .. }))),
                     front,
                 }
             })
@@ -1367,6 +1485,91 @@ mod tests {
         }
         let popped: Vec<u64> = std::iter::from_fn(|| heap.pop().map(|r| r.0.0.seq)).collect();
         assert_eq!(popped, vec![3, 7, 19, 42, 100]);
+    }
+
+    /// Two joined submissions ask adjacent or disjoint page ranges of the same
+    /// copy: adjacent ranges union into zero missing asks, and disjoint ranges
+    /// ask only the uncovered gap between them.
+    #[test]
+    fn joined_submissions_union_covered_ranges_and_ask_only_gaps() {
+        let _one = crate::watch::one_test_at_a_time();
+        const PAGE: usize = crate::watch::PAGE;
+        let title = Memory::new(16 * PAGE);
+        let mut side = vec![0u8; 16 * PAGE];
+        let copy = crate::shadow::Shadow::unbacked(title.0 as u64, side.as_mut_ptr(), (16 * PAGE) as u64, false);
+        let q = 0xdead_0099usize;
+
+        // Adjacent sub-spans [0..2P) and [2P..4P) asked by two separate preps.
+        let steps_a = vec![Step::Refresh(copy.clone(), title.0, 2 * PAGE)];
+        let steps_b = vec![Step::Refresh(copy.clone(), title.0 + 2 * PAGE, 2 * PAGE)];
+        let fa = list_front(&steps_a, false);
+        let fb = list_front(&steps_b, false);
+        let pa = done(
+            q,
+            PrepResult {
+                early_ask: Some(crate::watch::ask_early_ranges(&[(title.0, title.0 + 2 * PAGE)], &AtomicBool::new(false))),
+                wait_floor: queue_floor(q),
+                copy_write_gen: crate::watch::our_write_gen(),
+                ..Default::default()
+            },
+        );
+        let pb = done(
+            q,
+            PrepResult {
+                early_ask: Some(crate::watch::ask_early_ranges(
+                    &[(title.0 + 2 * PAGE, title.0 + 4 * PAGE)],
+                    &AtomicBool::new(false),
+                )),
+                wait_floor: queue_floor(q),
+                copy_write_gen: crate::watch::our_write_gen(),
+                ..Default::default()
+            },
+        );
+        let fronts_adj = [fa, fb];
+        let tl_adj = [
+            TurnList { prep: Some((pa, 0)), id: 1, mark: steps_mark(&steps_a), writes_title: false, front: &fronts_adj[0] },
+            TurnList { prep: Some((pb, 0)), id: 2, mark: steps_mark(&steps_b), writes_title: false, front: &fronts_adj[1] },
+        ];
+        let turn_adj = Turn::of(&tl_adj, &super::super::join_whole(&fronts_adj), &[], false);
+        assert!(turn_adj.missing.is_empty(), "adjacent ranges should union cleanly: {:?}", turn_adj.missing);
+        assert_eq!(turn_adj.covered, vec![(title.0 / PAGE, title.0 / PAGE + 4)]);
+
+        // Disjoint sub-spans [0..2P) and [5P..7P): only the [2P..5P) gap is missing.
+        let steps_c = vec![Step::Refresh(copy.clone(), title.0 + 5 * PAGE, 2 * PAGE)];
+        let fa2 = list_front(&steps_a, false);
+        let fc = list_front(&steps_c, false);
+        let pa2 = done(
+            q,
+            PrepResult {
+                early_ask: Some(crate::watch::ask_early_ranges(&[(title.0, title.0 + 2 * PAGE)], &AtomicBool::new(false))),
+                wait_floor: queue_floor(q),
+                copy_write_gen: crate::watch::our_write_gen(),
+                ..Default::default()
+            },
+        );
+        let pc = done(
+            q,
+            PrepResult {
+                early_ask: Some(crate::watch::ask_early_ranges(
+                    &[(title.0 + 5 * PAGE, title.0 + 7 * PAGE)],
+                    &AtomicBool::new(false),
+                )),
+                wait_floor: queue_floor(q),
+                copy_write_gen: crate::watch::our_write_gen(),
+                ..Default::default()
+            },
+        );
+        let fronts_gap = [fa2, fc];
+        let tl_gap = [
+            TurnList { prep: Some((pa2, 0)), id: 3, mark: steps_mark(&steps_a), writes_title: false, front: &fronts_gap[0] },
+            TurnList { prep: Some((pc, 0)), id: 4, mark: steps_mark(&steps_c), writes_title: false, front: &fronts_gap[1] },
+        ];
+        let turn_gap = Turn::of(&tl_gap, &super::super::join_whole(&fronts_gap), &[], false);
+        assert_eq!(turn_gap.missing, vec![(title.0 + 2 * PAGE, title.0 + 5 * PAGE)]);
+        assert_eq!(
+            turn_gap.covered,
+            vec![(title.0 / PAGE, title.0 / PAGE + 2), (title.0 / PAGE + 5, title.0 / PAGE + 7)]
+        );
     }
 
     #[test]

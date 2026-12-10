@@ -755,7 +755,7 @@ pub(super) fn bump(counter: &std::sync::atomic::AtomicU64, which: usize) {
     BUMPS.with(|b| {
         let mut all = b.get();
         all[which] += 1;
-        if all[which] >= 64 {
+        if all[which] >= 512 {
             counter.fetch_add(u64::from(all[which]), std::sync::atomic::Ordering::Relaxed);
             all[which] = 0;
         }

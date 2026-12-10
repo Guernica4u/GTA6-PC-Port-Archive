@@ -65,6 +65,10 @@ pub(crate) fn streaming_1155() -> bool {
 static HOOKS: OnceLock<SoftHooks> = OnceLock::new();
 /// Optional multi-page batched `read_write(at, host, len, write) -> bytes_done`.
 static BATCH_RW: OnceLock<fn(usize, *mut u8, usize, bool) -> usize> = OnceLock::new();
+/// Optional zero-copy multi-page read visitor: invokes `visit(offset, bytes_or_zero, len)`
+/// directly on permanent section windows without bouncing through a staging buffer.
+pub type SoftVisitFn = fn(usize, usize, &mut dyn FnMut(usize, Option<&[u8]>, usize)) -> usize;
+static VISIT_READ: OnceLock<SoftVisitFn> = OnceLock::new();
 /// Whether a page was ever shown by the table: the hot paths' way out.
 static ANY: AtomicBool = AtomicBool::new(false);
 
@@ -75,10 +79,66 @@ pub fn use_soft_pages(hooks: SoftHooks) {
     crate::watch::install();
 }
 
+/// Sentinel returned by [`use_soft_pages_batch`] when a read aborted due to an
+/// in-flight DirectStorage write or remap race while the page is still shown by
+/// the soft table (callers must NOT fall back to plain in-place memory reads,
+/// which would fault-map the soft page).
+pub const SOFT_BATCH_ABORTED: usize = usize::MAX;
+
+thread_local! {
+    /// Whether soft-table reads on this thread should abort when a physical
+    /// slice is actively being written by DirectStorage (`COMING_SLICES`).
+    /// True by default (protects texture detiling from half-written BC blocks);
+    /// set to `false` for non-texture buffer refreshes (`Shadow`), where
+    /// DirectStorage stamps the page upon completion.
+    static ABORT_ON_COMING: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+    /// Set by [`through`] when a soft-table read aborted due to a concurrent
+    /// DirectStorage write or remap race so callers (`copy_mapped`) skip
+    /// redundant `read_sparse` / `read_pieces` retries.
+    static LAST_READ_RACED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether soft-table reads on the current thread should abort on an in-flight
+/// DirectStorage write (`COMING_SLICES`).
+#[inline]
+pub fn soft_abort_on_coming() -> bool {
+    ABORT_ON_COMING.get()
+}
+
+/// Runs `f` with `soft_abort_on_coming()` temporarily disabled (for buffer
+/// shadow refreshes that must not zero/sparse-fallback on unrelated in-flight
+/// pages in a shared 256 KiB chunk).
+#[inline]
+pub(crate) fn with_allow_coming<R>(f: impl FnOnce() -> R) -> R {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            ABORT_ON_COMING.set(self.0);
+        }
+    }
+    let prev = ABORT_ON_COMING.replace(false);
+    let _reset = Reset(prev);
+    f()
+}
+
+/// Returns and clears whether the most recent [`through`] read on this thread
+/// aborted due to a concurrent DirectStorage write or remap race.
+#[inline]
+pub(crate) fn take_read_raced() -> bool {
+    LAST_READ_RACED.replace(false)
+}
+
 /// Installs an optional multi-page batched `read_write` hook that processes a
 /// contiguous run of soft pages under one table lock.
 pub fn use_soft_pages_batch(read_write_run: fn(usize, *mut u8, usize, bool) -> usize) {
     let _ = BATCH_RW.set(read_write_run);
+}
+
+/// Installs an optional zero-copy multi-page soft-read visitor hook that hands
+/// callers direct slices of committed section windows (or `None` for zero pages)
+/// without an intermediate staging copy.
+pub fn use_soft_pages_visit(visit_read_run: SoftVisitFn) {
+    let _ = VISIT_READ.set(visit_read_run);
 }
 
 /// Bits per 64 KiB page, in pieces of 4 GiB made when first needed and
@@ -1205,11 +1265,12 @@ pub(crate) fn involved(start: usize, end: usize) -> bool {
         }
 }
 
-/// Per bucket of 256 KiB of addresses (direct-mapped): a number at or above
-/// the newest stamp of any page in it. Raised before a stamp goes in, never
-/// lowered (a page that left the table leaves it high, which is only looser).
-static STAMP_NEWEST: [AtomicU64; 1 << 18] = [const { AtomicU64::new(0) }; 1 << 18];
-const STAMP_NEWEST_SHIFT: u32 = 2;
+/// Per 64 KiB page bucket (direct-mapped, 512K buckets = 32 GiB before wrap):
+/// a number at or above the newest stamp of any page in it. Raised before a
+/// stamp goes in, never lowered. Single-page granularity eliminates false
+/// neighbor collisions on `nothing_new_soft` (`matter = 5`).
+static STAMP_NEWEST: [AtomicU64; 1 << 19] = [const { AtomicU64::new(0) }; 1 << 19];
+const STAMP_NEWEST_SHIFT: u32 = 0;
 /// Ranges of more pages than this are not looked at by [`newest_in`].
 const STAMP_NEWEST_MOST: usize = 1 << 12;
 
@@ -1351,6 +1412,17 @@ fn is_preguarded(start: usize, end: usize) -> bool {
 /// and returns a RAII scope so worker threads inside `refresh_each` skip
 /// redundant per-span `guard_soft_aliases` calls over the same ranges.
 pub(crate) fn guard_views_ranges_scoped(ranges: &[(usize, usize)]) -> PreguardedGuard {
+    guard_views_ranges_scoped_inner(ranges, true)
+}
+
+/// Inline variant of [`guard_views_ranges_scoped`] that avoids fanning out its
+/// initial table scan onto `victory-wide-*` while those workers are already
+/// executing ready refreshes concurrently.
+pub(crate) fn guard_views_ranges_scoped_inline(ranges: &[(usize, usize)]) -> PreguardedGuard {
+    guard_views_ranges_scoped_inner(ranges, false)
+}
+
+fn guard_views_ranges_scoped_inner(ranges: &[(usize, usize)], parallel: bool) -> PreguardedGuard {
     if !ANY.load(Ordering::Acquire) || ranges.is_empty() || every_time() {
         return PreguardedGuard(None);
     }
@@ -1380,7 +1452,7 @@ pub(crate) fn guard_views_ranges_scoped(ranges: &[(usize, usize)]) -> Preguarded
         waiting_all.extend(waiting(first, last));
     }
     let (mut done, mut open) = (Vec::new(), Vec::new());
-    for (page, opened, covered) in crate::watch::guard_soft_aliases_ranges(ranges) {
+    for (page, opened, covered) in crate::watch::guard_soft_aliases_ranges_with(ranges, parallel) {
         if opened {
             done.push(page / PAGE);
         }
@@ -1433,7 +1505,7 @@ fn guard_elsewhere(start: usize, end: usize) {
 /// make it due again. A view open until now is not told to the texture pass:
 /// the texture is filled after this, and would be uploaded twice.
 pub(crate) fn guard_for_upload(start: usize, end: usize) {
-    if !any(start, end) || every_time() {
+    if !any(start, end) || every_time() || is_preguarded(start, end) {
         return;
     }
     guard_views(start, end, false);
@@ -1632,13 +1704,16 @@ pub(crate) fn through(
         return None;
     }
     let hooks = HOOKS.get()?;
-    let started = std::time::Instant::now();
+    let started = victory_core::logging::stats_enabled().then(std::time::Instant::now);
+    if !write {
+        LAST_READ_RACED.set(false);
+    }
     let mut ok = true;
     // A run of pages not the table's, copied in one go.
     let mut run: Option<usize> = None;
     let batch_rw = BATCH_RW.get().copied();
     let mut piece = at;
-    while piece < end {
+    'outer: while piece < end {
         let next = ((piece / PAGE + 1) * PAGE).min(end);
         if SOFT.get(piece / PAGE) {
             if let Some(from) = run.take() {
@@ -1653,6 +1728,13 @@ pub(crate) fn through(
                 let mut pages = 0u64;
                 while pos < soft_end {
                     let done = batch_rw(pos, host.wrapping_add(pos - at), soft_end - pos, write);
+                    if done == SOFT_BATCH_ABORTED {
+                        if !write {
+                            LAST_READ_RACED.set(true);
+                        }
+                        ok = false;
+                        break 'outer;
+                    }
                     if done > 0 {
                         pages += ((pos + done - 1) / PAGE - pos / PAGE + 1) as u64;
                         if write {
@@ -1661,7 +1743,16 @@ pub(crate) fn through(
                         pos += done;
                     }
                     if pos < soft_end {
-                        // Not the table's any more (unmapped meanwhile): fall back for this page.
+                        if SOFT.get(pos / PAGE) {
+                            // Still a soft page (aborted race): never call `plain()`,
+                            // which would fault-map the soft page on a GPU worker thread.
+                            if !write {
+                                LAST_READ_RACED.set(true);
+                            }
+                            ok = false;
+                            break 'outer;
+                        }
+                        // Not the table's any more (unmapped or fault-mapped meanwhile): fall back for this page.
                         let next_p = ((pos / PAGE + 1) * PAGE).min(soft_end);
                         ok &= plain(pos, host.wrapping_add(pos - at), next_p - pos);
                         pages += 1;
@@ -1675,6 +1766,13 @@ pub(crate) fn through(
             let host_at = host.wrapping_add(piece - at);
             let done = (hooks.read_write)(piece, host_at, next - piece, write);
             if !done {
+                if SOFT.get(piece / PAGE) {
+                    if !write {
+                        LAST_READ_RACED.set(true);
+                    }
+                    ok = false;
+                    break 'outer;
+                }
                 // Not the table's any more (unmapped meanwhile): as a page
                 // that is not there.
                 ok &= plain(piece, host_at, next - piece);
@@ -1689,10 +1787,63 @@ pub(crate) fn through(
         }
         piece = next;
     }
-    if let Some(from) = run {
+    if ok
+        && let Some(from) = run
+    {
         ok &= plain(from, host.wrapping_add(from - at), end - from);
     }
-    SOFT_THROUGH_NS.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    if let Some(started) = started {
+        SOFT_THROUGH_NS.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
+    Some(ok)
+}
+
+/// Zero-copy read visitor over `[at, at + len)` when every page in the range
+/// is shown by the soft table (`all(at, at + len)`) and [`use_soft_pages_visit`]
+/// is installed. Invokes `visit(offset, data_or_zero, n)` directly on permanent
+/// section windows; returns `Some(true)` if the full range succeeded,
+/// `Some(false)` if a remap/DirectStorage race aborted the read, or `None` if
+/// the caller should fall back to its standard copy path.
+pub(crate) fn visit_read_all(
+    at: usize,
+    len: usize,
+    visit: &mut dyn FnMut(usize, Option<&[u8]>, usize),
+) -> Option<bool> {
+    let end = at.checked_add(len)?;
+    if len == 0 || !all(at, end) {
+        return None;
+    }
+    let visit_fn = VISIT_READ.get().copied()?;
+    let started = victory_core::logging::stats_enabled().then(std::time::Instant::now);
+    LAST_READ_RACED.set(false);
+    let mut pos = at;
+    let mut pages = 0u64;
+    let mut ok = true;
+    while pos < end {
+        // Process in up to 1 MiB chunks so the TLS fast path (`<= 16` pages) stays hit.
+        let chunk_end = (pos + (1 << 20)).min(end);
+        let base_off = pos - at;
+        let done = visit_fn(pos, chunk_end - pos, &mut |off, data, n| {
+            visit(base_off + off, data, n);
+        });
+        if done == SOFT_BATCH_ABORTED {
+            LAST_READ_RACED.set(true);
+            ok = false;
+            break;
+        }
+        if done == 0 {
+            ok = false;
+            break;
+        }
+        pages += ((pos + done - 1) / PAGE - pos / PAGE + 1) as u64;
+        pos += done;
+    }
+    if pages > 0 {
+        COUNTS[0].fetch_add(pages, Ordering::Relaxed);
+    }
+    if let Some(started) = started {
+        SOFT_THROUGH_NS.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
     Some(ok)
 }
 

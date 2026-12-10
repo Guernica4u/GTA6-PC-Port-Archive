@@ -26,6 +26,7 @@ impl Counted {
     }
 
     /// The list made a prelude of its own.
+    #[allow(dead_code)]
     pub(super) fn has_prelude(&self) {
         if !self.prelude.swap(true, Ordering::Relaxed) {
             OWN_PRELUDES.fetch_add(1, Ordering::Relaxed);
@@ -144,7 +145,7 @@ pub(super) fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
         ALIVE[5].fetch_add(1, Ordering::Relaxed);
         return Some(chunk);
     }
-    let (buffer, data) = host.upload_buffer(size)?;
+    let (buffer, data) = host.later_upload_buffer(size)?;
     name(&buffer, || "list scratch".into());
     ALIVE[1].fetch_add(1, Ordering::Relaxed);
     ALIVE[2].fetch_add(size, Ordering::Relaxed);
@@ -279,7 +280,7 @@ pub(crate) fn give_shared_buffer(buffer: ID3D12Resource, data: *mut u8, size: u6
 }
 
 /// Pooled list upload buffers (`HostList::upload`), indexed by `[0]` upload
-/// heap (`Host::upload_buffer`) and `[1]` later shared buffer
+/// heap (`Host::later_upload_buffer`) and `[1]` later shared buffer
 /// (`Host::later_shared_buffer`).
 pub(super) static LIST_UPLOAD_SPARE: [Mutex<Spare<Chunk>>; 2] = [Mutex::new(Spare::new()), Mutex::new(Spare::new())];
 pub(super) const LIST_UPLOAD_MAX_ONE: u64 = 4 << 20;
@@ -303,14 +304,14 @@ pub(super) fn take_list_upload(host: &Host, size: u64, shared: bool) -> Option<(
         let (buffer, data) = if shared {
             host.later_shared_buffer(alloc)?
         } else {
-            host.upload_buffer(alloc)?
+            host.later_upload_buffer(alloc)?
         };
         return Some((buffer, data, alloc, true));
     }
     let (buffer, data) = if shared {
         host.later_shared_buffer(size)?
     } else {
-        host.upload_buffer(size)?
+        host.later_upload_buffer(size)?
     };
     Some((buffer, data, size, false))
 }

@@ -93,6 +93,27 @@ pub fn requested() -> bool {
     })
 }
 
+/// Whether `XboxBvhBuilder.dll` is replaced by a lightweight NoRT HLE stub
+/// (`!VICTORY_HW_RT && !VICTORY_BVH_BUILDER && !VICTORY_BVH_PROBE`, opt-out
+/// via `VICTORY_NORT_BVH_STUB=0`).
+///
+/// Without `VICTORY_HW_RT=1` or `VICTORY_BVH_BUILDER=1`, `victory-gpu` drops
+/// every compute dispatch recorded by `XboxBvhBuilder.dll` anyway, yet loading
+/// the console DLL still records ~300+ dropped dispatches/frame plus all of
+/// their surrounding UAV barriers, root-view binds, and ~500 MiB `RtBvhHeap`
+/// allocations. Replacing the DLL with a NoRT stub eliminates that dead work
+/// while still answering prebuild size queries (`256` bytes aligned) and any
+/// postbuild size readbacks cleanly.
+pub fn nort_bvh_stub() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !requested()
+            && std::env::var("VICTORY_BVH_BUILDER").ok().as_deref().map(str::trim) != Some("1")
+            && std::env::var("VICTORY_BVH_PROBE").ok().as_deref().map(str::trim) != Some("1")
+            && std::env::var("VICTORY_NORT_BVH_STUB").ok().as_deref().map(str::trim) != Some("0")
+    })
+}
+
 /// Whether live hardware ray tracing starts enabled at boot (`VICTORY_HW_RT=1`,
 /// vs `VICTORY_HW_RT=standby` which arms DXR 1.1 but starts paused).
 pub(crate) fn live_at_start() -> bool {
@@ -460,6 +481,10 @@ pub(crate) struct OwnedBuild {
 pub(crate) enum HwRtOp {
     Build(Vec<OwnedBuild>),
     Copy { dest: u64, src: u64, mode: u32 },
+    /// NoRT `XboxBvhBuilder` stub: writes the aligned 256-byte size answer for
+    /// rare `COMPACTED_SIZE` / `CURRENT_SIZE` postbuild-info queries without
+    /// initializing DXR or touching `Manager`.
+    NoRtPostbuild(Vec<u64>),
 }
 
 /// Whether two geometry lists produce an identical host DXR BLAS build
@@ -6902,10 +6927,99 @@ pub fn copy_as(list: This, dest_va: u64, src_va: u64, mode: u32) {
     );
 }
 
+/// NoRT stub prebuild answer: 256-byte aligned minimum sizes (`RtBvhHeap`
+/// stays tiny and aligned without creating a DXR manager).
+pub fn nort_prebuild_info(out: *mut XboxPrebuildInfo) {
+    if out.is_null() {
+        return;
+    }
+    // SAFETY: checked non-null out pointer.
+    unsafe {
+        *out = XboxPrebuildInfo {
+            result_data_max_size: 256,
+            scratch_data_size: 256,
+            update_scratch_data_size: 256,
+        };
+    }
+}
+
+/// NoRT stub for `BuildRaytracingAccelerationStructureBatched2X`: pure no-op
+/// unless a descriptor requests `COMPACTED_SIZE` (0) or `CURRENT_SIZE` (3)
+/// postbuild info, in which case `256` is written via `WriteBufferImmediate`.
+pub fn nort_build_batched2(list: This, num_descs: u32, descs: *const XboxBatchedBuildDesc2) {
+    if list.is_null() || descs.is_null() || num_descs == 0 {
+        return;
+    }
+    let mut vas: Vec<u64> = Vec::new();
+    for i in 0..num_descs as usize {
+        // SAFETY: title passed `num_descs` descriptors.
+        let d = unsafe { descs.add(i).read_unaligned() };
+        if d.num_postbuild_info_descs > 0 && !d.postbuild_info_descs.is_null() {
+            for j in 0..d.num_postbuild_info_descs as usize {
+                // SAFETY: title passed `num_postbuild_info_descs` descriptors.
+                let p = unsafe { d.postbuild_info_descs.add(j).read_unaligned() };
+                if matches!(p.info_type, 0 | 3) && p.dest_buffer != 0 {
+                    vas.push(p.dest_buffer);
+                }
+            }
+        }
+    }
+    if !vas.is_empty() {
+        crate::list::record_hwrt(list, HwRtOp::NoRtPostbuild(vas));
+    }
+}
+
+/// NoRT stub for `BuildRaytracingAccelerationStructure`.
+pub fn nort_build_single(list: This, num_postbuild: u32, postbuild: *const XboxPostbuildDesc) {
+    if list.is_null() || num_postbuild == 0 || postbuild.is_null() {
+        return;
+    }
+    let mut vas: Vec<u64> = Vec::new();
+    for j in 0..num_postbuild as usize {
+        // SAFETY: title passed `num_postbuild` descriptors.
+        let p = unsafe { postbuild.add(j).read_unaligned() };
+        if matches!(p.info_type, 0 | 3) && p.dest_buffer != 0 {
+            vas.push(p.dest_buffer);
+        }
+    }
+    if !vas.is_empty() {
+        crate::list::record_hwrt(list, HwRtOp::NoRtPostbuild(vas));
+    }
+}
+
+fn write_nort_postbuild_sizes(list: &HostList, vas: &[u64]) {
+    if vas.is_empty() {
+        return;
+    }
+    let Ok(list2) = list.list.cast::<ID3D12GraphicsCommandList2>() else {
+        return;
+    };
+    const SIZE: u64 = 256;
+    for &dest_va in vas {
+        let Some(sh) = crate::shadow::find(dest_va, 8) else {
+            continue;
+        };
+        sh.refresh(list, dest_va, 8);
+        sh.gpu_writes(list, dest_va, 8);
+        list.keep(&sh.buffer);
+        // SAFETY: live buffer.
+        let at = unsafe { sh.buffer.GetGPUVirtualAddress() } + sh.offset(dest_va);
+        let words = [(0u64, SIZE as u32), (4, (SIZE >> 32) as u32)].map(|(k, v)| {
+            D3D12_WRITEBUFFERIMMEDIATE_PARAMETER { Dest: at + k, Value: v }
+        });
+        // SAFETY: open list; shadow buffer stays alive via `list.keep`.
+        unsafe { list2.WriteBufferImmediate(2, words.as_ptr(), None) };
+    }
+}
+
 /// Executes a recorded `HwRtOp` on a real `HostList` (now, or in the title
 /// list's order with `VICTORY_THIN=1`: `crate::list::external`). Whether it
 /// bound a pipeline of its own.
 pub(crate) fn execute_op(list: &HostList, op: HwRtOp) -> bool {
+    if let HwRtOp::NoRtPostbuild(vas) = op {
+        write_nort_postbuild_sizes(list, &vas);
+        return false;
+    }
     let Some(mgr) = manager() else { return false };
     let mut bound = false;
     let _span = crate::timeline::span("hwrt: an op");
@@ -6913,10 +7027,12 @@ pub(crate) fn execute_op(list: &HostList, op: HwRtOp) -> bool {
         match op {
             HwRtOp::Build(builds) => mgr.pause_builds(list, &mut bound, builds),
             HwRtOp::Copy { dest, src, mode } => mgr.pause_copy(list, dest, src, mode),
+            HwRtOp::NoRtPostbuild(_) => unreachable!(),
         }
         return bound;
     }
     match op {
+        HwRtOp::NoRtPostbuild(_) => unreachable!(),
         HwRtOp::Build(builds) => {
             // A marker before each piece of our own work on the card
             // (diagnostics, `VICTORY_D3D12_DRED=1`): a device removal among

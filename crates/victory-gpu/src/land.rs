@@ -277,7 +277,7 @@ impl Pool {
         for i in 1..threads {
             // (A helper that is not there is only missed.)
             let _ = std::thread::Builder::new().name(format!("{name}-{i}")).spawn(move || {
-                if name == "victory-land" {
+                if matches!(name, "victory-land" | "victory-close" | "victory-views" | "victory-records") {
                     crate::cores::keep_helper_on_fast_cores(name);
                 } else {
                     crate::cores::keep_many_on_fast_cores(name);
@@ -384,6 +384,13 @@ pub(crate) fn each(count: usize, f: &(dyn Fn(usize) + Sync)) {
     POOL.get_or_init(|| Pool::new("victory-land", threads())).each(count, f);
 }
 
+/// [`Pool::each`] on threads kept for parallel deferred command-list closes
+/// and tail prelude recording on `victory-send` (`4` threads including caller).
+pub(crate) fn each_close(count: usize, f: &(dyn Fn(usize) + Sync)) {
+    static POOL: OnceLock<&'static Pool> = OnceLock::new();
+    POOL.get_or_init(|| Pool::new("victory-close", 4)).each(count, f);
+}
+
 /// [`Pool::each`] on threads kept for the title's bytes under flights' writes
 /// (`VICTORY_UNDER_THREADS`, 8 with this one).
 pub(crate) fn each_under(count: usize, f: &(dyn Fn(usize) + Sync)) {
@@ -395,11 +402,20 @@ pub(crate) fn each_under(count: usize, f: &(dyn Fn(usize) + Sync)) {
     .each(count, f);
 }
 
-/// Default worker count for [`each_view`]: 6 for descriptor records (and for
-/// `victory-views` on high-core CPUs with >= 12 logical processors), 4 for
-/// `victory-views` on smaller CPUs; `VICTORY_VIEW_THREADS` overrides both.
+/// Default worker count for [`each_view`]: 8 for `victory-views` on >= 24
+/// logical CPUs (matching `HeapRanges`' 8 disjoint shards), 6 on >= 12 logical
+/// CPUs or for descriptor records, and 4 on smaller CPUs; `VICTORY_VIEW_THREADS`
+/// overrides both.
 fn view_threads(records: bool, setting: Option<&str>, logical_cpus: Option<usize>) -> usize {
-    let default = if records || logical_cpus.is_some_and(|n| n >= 12) { 6 } else { 4 };
+    let default = if records {
+        6
+    } else if logical_cpus.is_some_and(|n| n >= 24) {
+        8
+    } else if logical_cpus.is_some_and(|n| n >= 12) {
+        6
+    } else {
+        4
+    };
     setting.and_then(|v| v.trim().parse().ok()).unwrap_or(default).clamp(1, 16)
 }
 

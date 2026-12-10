@@ -14,6 +14,8 @@ pub(super) struct FrontAcc {
     whole: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
     whole_at: ByCopy<usize>,
     whole_last: usize,
+    write_shadows: Vec<std::sync::Arc<crate::shadow::Shadow>>,
+    write_shadows_at: ByCopy<()>,
     textures: Vec<std::sync::Arc<crate::texture::Staging>>,
     #[cfg(feature = "diagnostics")]
     exact: Vec<(usize, usize)>,
@@ -31,6 +33,8 @@ impl Default for FrontAcc {
             whole: Vec::new(),
             whole_at: ByCopy::default(),
             whole_last: usize::MAX,
+            write_shadows: Vec::new(),
+            write_shadows_at: ByCopy::default(),
             textures: Vec::new(),
             #[cfg(feature = "diagnostics")]
             exact: Vec::new(),
@@ -103,9 +107,13 @@ impl FrontAcc {
     }
 
     #[inline]
-    pub(super) fn on_gpu_write(&mut self, key: usize) {
+    pub(super) fn on_gpu_write(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>) {
         if self.dirty {
             return;
+        }
+        let key = std::sync::Arc::as_ptr(shadow) as usize;
+        if self.write_shadows_at.insert(key, ()).is_none() {
+            self.write_shadows.push(shadow.clone());
         }
         let ci = if self.copies.get(self.copies_last).is_some_and(|c| c.0 == key) {
             self.copies_last
@@ -117,6 +125,17 @@ impl FrontAcc {
         };
         self.copies_last = ci;
         self.copies[ci].3 = true;
+    }
+
+    #[inline]
+    pub(super) fn on_placed(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>) {
+        if self.dirty {
+            return;
+        }
+        let key = std::sync::Arc::as_ptr(shadow) as usize;
+        if self.write_shadows_at.insert(key, ()).is_none() {
+            self.write_shadows.push(shadow.clone());
+        }
     }
 
     #[inline]
@@ -145,6 +164,14 @@ impl FrontAcc {
             self.whole_at.shrink_to(cap_most);
         }
         self.whole_last = usize::MAX;
+        self.write_shadows.clear();
+        if self.write_shadows.capacity() > cap_most {
+            self.write_shadows.shrink_to(cap_most);
+        }
+        self.write_shadows_at.clear();
+        if self.write_shadows_at.capacity() > cap_most {
+            self.write_shadows_at.shrink_to(cap_most);
+        }
         self.textures.clear();
         if self.textures.capacity() > cap_most {
             self.textures.shrink_to(cap_most);
@@ -159,13 +186,24 @@ impl FrontAcc {
         self.dirty = false;
     }
 
-    pub(super) fn to_front(&self, steps: &[Step], textures: bool) -> ListFront {
+    pub(super) fn to_front(
+        &self,
+        steps: &[Step],
+        given: &[std::sync::Arc<Vec<aside::Refresh>>],
+        textures: bool,
+    ) -> ListFront {
         if self.dirty {
-            return list_front(steps, textures);
+            let mut front = list_front(steps, textures);
+            if !given.is_empty() {
+                front.given = given.to_vec();
+            }
+            return front;
         }
         ListFront {
             copies: self.copies.clone(),
             whole: self.whole.clone(),
+            write_shadows: self.write_shadows.clone(),
+            given: given.to_vec(),
             textures: if textures { self.textures.clone() } else { Vec::new() },
             #[cfg(feature = "diagnostics")]
             exact: self.exact.clone(),
@@ -240,6 +278,14 @@ pub(super) struct ListFront {
     /// submission's asking and the look under flights' writes take
     /// ([`join_whole`]).
     pub(super) whole: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
+    /// Distinct copies touched by `Step::GpuWrite` or `Step::Placed` in this
+    /// list, so `acquire_flight_guards` never locks `deferred_read` or scans
+    /// `def.copies` on `victory-submit`.
+    pub(super) write_shadows: Vec<std::sync::Arc<crate::shadow::Shadow>>,
+    /// Detached heap-sweep refreshes ([`aside::given`]) preceding all writes
+    /// and copies of this list, kept as shared `Arc`s so `victory-submit` does
+    /// not splice, clone, or hash ~4,500 unchanged entries per frame.
+    pub(super) given: Vec<std::sync::Arc<Vec<aside::Refresh>>>,
     /// The textures to bring up to date, in order.
     pub(super) textures: Vec<std::sync::Arc<crate::texture::Staging>>,
     /// Diagnostics ([`ASK_COVER`]): the title ranges of its refreshes of
@@ -294,7 +340,20 @@ pub(super) fn note_ask_cover(fronts: &[ListFront], whole: &[(&std::sync::Arc<cra
         return;
     }
     let spans = covered(whole.iter().filter(|w| w.0.asked_ahead()).map(|w| (w.1, w.2)).collect());
-    let exact = covered(fronts.iter().flat_map(|f| f.exact.iter().copied()).collect());
+    let exact = covered(
+        fronts
+            .iter()
+            .flat_map(|f| {
+                f.exact.iter().copied().chain(
+                    f.given
+                        .iter()
+                        .flat_map(|g| g.iter())
+                        .filter(|(s, ..)| s.asked_ahead())
+                        .map(|(_, from, to)| (*from as usize, *to as usize)),
+                )
+            })
+            .collect(),
+    );
     ASK_COVER[0].fetch_add(spans, Ordering::Relaxed);
     ASK_COVER[1].fetch_add(exact, Ordering::Relaxed);
     ASK_COVER[2].fetch_add(1, Ordering::Relaxed);
@@ -309,6 +368,8 @@ pub(super) fn list_front(steps: &[Step], textures: bool) -> ListFront {
     let mut whole: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> = Vec::new();
     let mut whole_at: ByCopy<usize> = ByCopy::default();
     let mut whole_last = usize::MAX;
+    let mut write_shadows: Vec<std::sync::Arc<crate::shadow::Shadow>> = Vec::new();
+    let mut write_shadows_at: ByCopy<()> = ByCopy::default();
     let mut staged: Vec<std::sync::Arc<crate::texture::Staging>> = Vec::new();
     #[cfg(feature = "diagnostics")]
     let mut exact: Vec<(usize, usize)> = Vec::new();
@@ -352,6 +413,9 @@ pub(super) fn list_front(steps: &[Step], textures: bool) -> ListFront {
             }
             Step::GpuWrite(shadow, ..) => {
                 let key = std::sync::Arc::as_ptr(shadow) as usize;
+                if write_shadows_at.insert(key, ()).is_none() {
+                    write_shadows.push(shadow.clone());
+                }
                 let ci = if copies.get(copies_last).is_some_and(|c| c.0 == key) {
                     copies_last
                 } else {
@@ -363,6 +427,12 @@ pub(super) fn list_front(steps: &[Step], textures: bool) -> ListFront {
                 copies_last = ci;
                 copies[ci].3 = true;
             }
+            Step::Placed(p) => {
+                let key = std::sync::Arc::as_ptr(&p.shadow) as usize;
+                if write_shadows_at.insert(key, ()).is_none() {
+                    write_shadows.push(p.shadow.clone());
+                }
+            }
             Step::Texture(upload) if textures => {
                 staged.push(upload.staging.clone());
             }
@@ -372,6 +442,8 @@ pub(super) fn list_front(steps: &[Step], textures: bool) -> ListFront {
     ListFront {
         copies,
         whole,
+        write_shadows,
+        given: Vec::new(),
         textures: staged,
         #[cfg(feature = "diagnostics")]
         exact,
@@ -382,9 +454,12 @@ pub(super) fn list_front(steps: &[Step], textures: bool) -> ListFront {
 /// copies' first refreshes: what going over all the lists' steps found
 /// before (the asking's ranges, the copies under flights' writes).
 pub(super) fn join_whole(fronts: &[ListFront]) -> Vec<(&std::sync::Arc<crate::shadow::Shadow>, usize, usize)> {
-    let most = fronts.iter().map(|f| f.whole.len()).sum();
-    let mut at: ByCopy<usize> = ByCopy::with_capacity_and_hasher(most, Default::default());
-    let mut out: Vec<(&std::sync::Arc<crate::shadow::Shadow>, usize, usize)> = Vec::with_capacity(most);
+    let whole_most: usize = fronts.iter().map(|f| f.whole.len()).sum();
+    let given_arcs: usize = fronts.iter().map(|f| f.given.len()).sum();
+    let given_most: usize = fronts.iter().flat_map(|f| f.given.iter()).map(|g| g.len()).sum();
+    let map_cap = if given_arcs > 1 { whole_most + given_most } else { whole_most };
+    let mut at: ByCopy<usize> = ByCopy::with_capacity_and_hasher(map_cap, Default::default());
+    let mut out: Vec<(&std::sync::Arc<crate::shadow::Shadow>, usize, usize)> = Vec::with_capacity(whole_most + given_most);
     for front in fronts {
         for (shadow, from, to) in &front.whole {
             match at.entry(std::sync::Arc::as_ptr(shadow) as usize) {
@@ -395,6 +470,40 @@ pub(super) fn join_whole(fronts: &[ListFront]) -> Vec<(&std::sync::Arc<crate::sh
                 std::collections::hash_map::Entry::Vacant(v) => {
                     v.insert(out.len());
                     out.push((shadow, *from, *to));
+                }
+            }
+        }
+    }
+    if given_arcs == 1 {
+        // Single detached heap sweep (`aside::given` guarantees unique `Shadow`
+        // pointers per sweep): probe the small L1-resident `at` map read-only
+        // without inserting ~4,500 keys.
+        if let Some(g) = fronts.iter().flat_map(|f| f.given.iter()).next() {
+            for (shadow, from, to) in g.iter() {
+                let (from, to) = (*from as usize, *to as usize);
+                if let Some(&idx) = at.get(&(std::sync::Arc::as_ptr(shadow) as usize)) {
+                    let s = &mut out[idx];
+                    (s.1, s.2) = (s.1.min(from), s.2.max(to));
+                } else {
+                    out.push((shadow, from, to));
+                }
+            }
+        }
+    } else if given_arcs > 1 {
+        for front in fronts {
+            for g in &front.given {
+                for (shadow, from, to) in g.iter() {
+                    let (from, to) = (*from as usize, *to as usize);
+                    match at.entry(std::sync::Arc::as_ptr(shadow) as usize) {
+                        std::collections::hash_map::Entry::Occupied(i) => {
+                            let s = &mut out[*i.get()];
+                            (s.1, s.2) = (s.1.min(from), s.2.max(to));
+                        }
+                        std::collections::hash_map::Entry::Vacant(v) => {
+                            v.insert(out.len());
+                            out.push((shadow, from, to));
+                        }
+                    }
                 }
             }
         }
@@ -464,7 +573,10 @@ impl Plan {
                     let Ok(deferred) = list.deferred.try_read() else {
                         return;
                     };
-                    let fold = (deferred.front.to_front(&deferred.copies, textures), steps_mark(&deferred.copies));
+                    let fold = (
+                        deferred.front.to_front(&deferred.copies, &deferred.given, textures),
+                        steps_mark(&deferred.copies),
+                    );
                     drop(deferred);
                     *folds[n].lock().unwrap_or_else(|e| e.into_inner()) = Some(fold);
                 }) as crate::shadow::Job
@@ -501,7 +613,7 @@ impl Plan {
                     if self.lists.len() >= 2 && deferred.front.dirty {
                         PLANNED[2].fetch_add(1, Ordering::Relaxed);
                     }
-                    out.push(deferred.front.to_front(&deferred.copies, textures));
+                    out.push(deferred.front.to_front(&deferred.copies, &deferred.given, textures));
                 }
             }
         }
@@ -577,18 +689,170 @@ fn join_keys<'a>(lists: impl Iterator<Item = &'a [(usize, usize, usize, bool)]>,
     spans
 }
 
-/// [`join_keys`] of the lists' parts, with their copies.
-pub(super) fn join_fronts(fronts: &[ListFront], parts: &[usize]) -> Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> {
-    let most = fronts.iter().map(|f| f.whole.len()).sum();
-    let mut shadows: ByCopy<std::sync::Arc<crate::shadow::Shadow>> = ByCopy::with_capacity_and_hasher(most, Default::default());
+/// Joined front-refresh spans across `fronts` (with part boundaries `parts`),
+/// keeping a single detached [`aside::given`] sweep borrowed as
+/// `Some((given, skipped))` instead of cloning and hashing all ~4,500 entries.
+/// Every index in `skipped` (strictly ascending) was either already merged
+/// into the returned `Vec`, blocked by an earlier write in the same part, or
+/// empty (`from >= to`).
+pub(super) fn join_fronts_split(
+    fronts: &[ListFront],
+    parts: &[usize],
+) -> (
+    Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
+    Option<(std::sync::Arc<Vec<aside::Refresh>>, Vec<usize>)>,
+) {
+    let given_arcs: usize = fronts.iter().map(|f| f.given.len()).sum();
+    let whole_most: usize = fronts.iter().map(|f| f.whole.len()).sum();
+    let copies_room = fronts.iter().map(|f| f.copies.len()).max().unwrap_or(0);
+
+    if given_arcs == 0 {
+        let mut shadows: ByCopy<std::sync::Arc<crate::shadow::Shadow>> =
+            ByCopy::with_capacity_and_hasher(whole_most, Default::default());
+        for front in fronts {
+            for (shadow, ..) in &front.whole {
+                shadows.entry(std::sync::Arc::as_ptr(shadow) as usize).or_insert_with(|| shadow.clone());
+            }
+        }
+        let spans = join_keys(fronts.iter().map(|f| f.copies.as_slice()), parts);
+        let mut out = Vec::with_capacity(spans.len());
+        out.extend(spans.into_iter().filter_map(|(key, from, to)| Some((shadows.remove(&key)?, from, to))));
+        return (out, None);
+    }
+
+    if given_arcs == 1 {
+        let mut shadows: ByCopy<std::sync::Arc<crate::shadow::Shadow>> =
+            ByCopy::with_capacity_and_hasher(whole_most, Default::default());
+        for front in fronts {
+            for (shadow, ..) in &front.whole {
+                shadows.entry(std::sync::Arc::as_ptr(shadow) as usize).or_insert_with(|| shadow.clone());
+            }
+        }
+        let mut at: ByCopy<usize> = ByCopy::with_capacity_and_hasher(copies_room, Default::default());
+        let mut spans: Vec<(usize, usize, usize)> = Vec::with_capacity(copies_room);
+        let mut written_part: Vec<u32> = Vec::with_capacity(copies_room);
+        let mut part = 1u32;
+        let mut given_arc: Option<&std::sync::Arc<Vec<aside::Refresh>>> = None;
+        let mut written_before_gi: Vec<bool> = Vec::new();
+        for (n, front) in fronts.iter().enumerate() {
+            if parts.contains(&n) {
+                part += 1;
+            }
+            if let Some(g) = front.given.first() {
+                given_arc = Some(g);
+                written_before_gi = written_part.iter().map(|&wp| wp == part).collect();
+            }
+            for &(key, from, to, written) in &front.copies {
+                let i = *at.entry(key).or_insert_with(|| {
+                    spans.push((key, usize::MAX, 0));
+                    written_part.push(0);
+                    spans.len() - 1
+                });
+                if written_part[i] != part && from < to {
+                    (spans[i].1, spans[i].2) = (spans[i].1.min(from), spans[i].2.max(to));
+                }
+                if written {
+                    written_part[i] = part;
+                }
+            }
+        }
+        let mut skipped = Vec::new();
+        let pure_given = given_arc.map(|g| {
+            for (g_idx, (shadow, from, to)) in g.iter().enumerate() {
+                let (from, to) = (*from as usize, *to as usize);
+                if from >= to {
+                    skipped.push(g_idx);
+                    continue;
+                }
+                let key = std::sync::Arc::as_ptr(shadow) as usize;
+                if let Some(&si) = at.get(&key) {
+                    skipped.push(g_idx);
+                    let blocked = si < written_before_gi.len() && written_before_gi[si];
+                    if !blocked {
+                        (spans[si].1, spans[si].2) = (spans[si].1.min(from), spans[si].2.max(to));
+                        shadows.entry(key).or_insert_with(|| shadow.clone());
+                    }
+                }
+            }
+            (g.clone(), skipped)
+        });
+        spans.retain(|s| s.1 < s.2);
+        let mut out = Vec::with_capacity(spans.len());
+        out.extend(spans.into_iter().filter_map(|(key, from, to)| Some((shadows.remove(&key)?, from, to))));
+        return (out, pure_given);
+    }
+
+    // Multiple detached `given` sweeps across joined lists: merge everything
+    // in list/part order.
+    let given_most: usize = fronts.iter().flat_map(|f| f.given.iter()).map(|g| g.len()).sum();
+    let room = copies_room + given_most;
+    let mut shadows: ByCopy<std::sync::Arc<crate::shadow::Shadow>> =
+        ByCopy::with_capacity_and_hasher(whole_most + given_most, Default::default());
     for front in fronts {
         for (shadow, ..) in &front.whole {
             shadows.entry(std::sync::Arc::as_ptr(shadow) as usize).or_insert_with(|| shadow.clone());
         }
     }
-    let spans = join_keys(fronts.iter().map(|f| f.copies.as_slice()), parts);
+    let mut at: ByCopy<usize> = ByCopy::with_capacity_and_hasher(room, Default::default());
+    let mut spans: Vec<(usize, usize, usize)> = Vec::with_capacity(room);
+    let mut written_part: Vec<u32> = Vec::with_capacity(room);
+    let mut part = 1u32;
+    for (n, front) in fronts.iter().enumerate() {
+        if parts.contains(&n) {
+            part += 1;
+        }
+        for g in &front.given {
+            for (shadow, from, to) in g.iter() {
+                let (from, to) = (*from as usize, *to as usize);
+                if from >= to {
+                    continue;
+                }
+                let key = std::sync::Arc::as_ptr(shadow) as usize;
+                let i = *at.entry(key).or_insert_with(|| {
+                    spans.push((key, usize::MAX, 0));
+                    written_part.push(0);
+                    spans.len() - 1
+                });
+                if written_part[i] != part {
+                    (spans[i].1, spans[i].2) = (spans[i].1.min(from), spans[i].2.max(to));
+                    shadows.entry(key).or_insert_with(|| shadow.clone());
+                }
+            }
+        }
+        for &(key, from, to, written) in &front.copies {
+            let i = *at.entry(key).or_insert_with(|| {
+                spans.push((key, usize::MAX, 0));
+                written_part.push(0);
+                spans.len() - 1
+            });
+            if written_part[i] != part && from < to {
+                (spans[i].1, spans[i].2) = (spans[i].1.min(from), spans[i].2.max(to));
+            }
+            if written {
+                written_part[i] = part;
+            }
+        }
+    }
+    spans.retain(|s| s.1 < s.2);
     let mut out = Vec::with_capacity(spans.len());
     out.extend(spans.into_iter().filter_map(|(key, from, to)| Some((shadows.remove(&key)?, from, to))));
+    (out, None)
+}
+
+/// [`join_keys`] of the lists' parts, with their copies.
+pub(super) fn join_fronts(fronts: &[ListFront], parts: &[usize]) -> Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> {
+    let (mut out, pure_given) = join_fronts_split(fronts, parts);
+    if let Some((given, skipped)) = pure_given {
+        out.reserve(given.len().saturating_sub(skipped.len()));
+        let mut sk = 0usize;
+        for (i, (shadow, from, to)) in given.iter().enumerate() {
+            if skipped.get(sk) == Some(&i) {
+                sk += 1;
+                continue;
+            }
+            out.push((shadow.clone(), *from as usize, *to as usize));
+        }
+    }
     out
 }
 
@@ -636,6 +900,136 @@ mod front_tests {
             let want = front_spans(whole.into_iter());
             let got = join_keys(folds.iter().map(|f| f.as_slice()), &parts);
             assert_eq!(got, want, "parts {parts:?}");
+        }
+    }
+
+    /// Random submissions with 0, 1, or 2+ detached `given` sweeps: `join_whole`
+    /// and `join_fronts_split` match splicing `given` in front of each list's
+    /// steps, including writes in earlier lists of the same part, later parts,
+    /// write-only copies, and collisions.
+    #[test]
+    fn detached_given_matches_spliced_front_and_whole() {
+        use std::collections::BTreeMap;
+        use std::sync::Arc;
+
+        let mut backing = vec![0u8; 64 * 16];
+        let shadows: Vec<Arc<crate::shadow::Shadow>> = (0..16)
+            .map(|i| {
+                // SAFETY: disjoint 64-byte slices inside `backing`.
+                let ptr = unsafe { backing.as_mut_ptr().add(i * 64) };
+                crate::shadow::Shadow::unbacked((0x1000 * (i + 1)) as u64, ptr, 64, false)
+            })
+            .collect();
+
+        let mut seed = 0x517c_c1b7_2722_0a95_u64;
+        let mut next = |n: usize| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as usize % n
+        };
+
+        for _ in 0..1000 {
+            let lists = 1 + next(6);
+            let mut parts = Vec::new();
+            let mut fronts = Vec::new();
+            let mut spliced_touches: Vec<Touch> = Vec::new();
+            let mut spliced_whole: BTreeMap<usize, (usize, usize)> = BTreeMap::new();
+            let given_mode = next(3); // 0, 1, or 2 detached sweeps
+            let g_list_a = next(lists);
+            let g_list_b = next(lists);
+
+            for n in 0..lists {
+                if n > 0 && next(3) == 0 {
+                    parts.push(n);
+                    spliced_touches.push(Touch::Part);
+                }
+                let mut given = Vec::new();
+                let make_given = (given_mode == 1 && n == g_list_a)
+                    || (given_mode == 2 && (n == g_list_a || n == g_list_b));
+                if make_given {
+                    // Unique shadows per `given` sweep, matching `aside::given`.
+                    let mut sweep: Vec<super::aside::Refresh> = Vec::new();
+                    for s in &shadows {
+                        if next(3) == 0 {
+                            let from = next(40);
+                            let len = next(20); // allow 0-len edge case
+                            let to = from + len;
+                            let base = s.span().0 as usize;
+                            let key = Arc::as_ptr(s) as usize;
+                            sweep.push((s.clone(), (base + from) as u64, (base + to) as u64));
+                            if from < to {
+                                spliced_touches.push(Touch::Refresh(key, base + from, base + to));
+                            }
+                            spliced_whole
+                                .entry(key)
+                                .and_modify(|e| (e.0, e.1) = (e.0.min(base + from), e.1.max(base + to)))
+                                .or_insert((base + from, base + to));
+                        }
+                    }
+                    if !sweep.is_empty() {
+                        given.push(Arc::new(sweep));
+                    }
+                }
+                let mut acc = super::FrontAcc::default();
+                for _ in 0..next(10) {
+                    let s = &shadows[next(shadows.len())];
+                    let base = s.span().0 as usize;
+                    let key = Arc::as_ptr(s) as usize;
+                    if next(4) == 0 {
+                        acc.on_gpu_write(s);
+                        spliced_touches.push(Touch::Write(key));
+                    } else {
+                        let from = next(40);
+                        let len = 1 + next(20);
+                        acc.on_refresh(s, base + from, len);
+                        spliced_touches.push(Touch::Refresh(key, base + from, base + from + len));
+                        spliced_whole
+                            .entry(key)
+                            .and_modify(|e| (e.0, e.1) = (e.0.min(base + from), e.1.max(base + from + len)))
+                            .or_insert((base + from, base + from + len));
+                    }
+                }
+                fronts.push(acc.to_front(&[], &given, false));
+            }
+
+            // 1. Check `join_whole`
+            let got_whole: BTreeMap<usize, (usize, usize)> = super::join_whole(&fronts)
+                .into_iter()
+                .map(|(s, from, to)| (Arc::as_ptr(s) as usize, (from, to)))
+                .collect();
+            assert_eq!(got_whole, spliced_whole, "join_whole mismatch (mode={given_mode}, parts={parts:?})");
+
+            // 2. Check `join_fronts_split` (reconstructed) & `join_fronts`
+            let want_front: BTreeMap<usize, (usize, usize)> = front_spans(spliced_touches.into_iter())
+                .into_iter()
+                .map(|(k, f, t)| (k, (f, t)))
+                .collect();
+            let (small, pure) = super::join_fronts_split(&fronts, &parts);
+            let mut got_front: BTreeMap<usize, (usize, usize)> = BTreeMap::new();
+            for (s, f, t) in &small {
+                assert!(got_front.insert(Arc::as_ptr(s) as usize, (*f, *t)).is_none(), "dup in small");
+            }
+            if let Some((g, skipped)) = &pure {
+                assert!(skipped.windows(2).all(|w| w[0] < w[1]), "skipped must be strictly ascending");
+                let mut sk = 0usize;
+                for (i, (s, f, t)) in g.iter().enumerate() {
+                    if skipped.get(sk) == Some(&i) {
+                        sk += 1;
+                        continue;
+                    }
+                    assert!(
+                        got_front
+                            .insert(Arc::as_ptr(s) as usize, (*f as usize, *t as usize))
+                            .is_none(),
+                        "dup between small and pure_given"
+                    );
+                }
+            }
+            assert_eq!(got_front, want_front, "join_fronts_split mismatch (mode={given_mode}, parts={parts:?})");
+            let joined: BTreeMap<usize, (usize, usize)> = super::join_fronts(&fronts, &parts)
+                .into_iter()
+                .map(|(s, f, t)| (Arc::as_ptr(&s) as usize, (f, t)))
+                .collect();
+            assert_eq!(joined, want_front);
         }
     }
 }

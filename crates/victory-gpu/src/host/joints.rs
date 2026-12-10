@@ -171,7 +171,7 @@ mod tests {
         // SAFETY: closed lists; a fence of the test's own, waited for.
         unsafe {
             let done = host.fence.GetCompletedValue();
-            host.send_parts_as(crate::queues::GRAPHICS, &lists, vec![1, 2], done, true);
+            host.send_parts_as(crate::queues::GRAPHICS, &lists, vec![1, 2], done, true, 0);
             let fence: ID3D12Fence = host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
             host.queue.Signal(&fence, 1).unwrap();
             while fence.GetCompletedValue() < 1 {

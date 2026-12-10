@@ -31,7 +31,7 @@ impl Recording<'_> {
     pub fn texture(&self, resource: This, state: u32) -> Option<(ID3D12Resource, u32)> {
         let tracked = crate::resource::direct_alias_of(resource).unwrap_or(resource);
         let texture = crate::resource::host_resource(tracked)?.clone();
-        crate::list::ensure_state(self.0, tracked, state);
+        crate::list::ensure_state_exact(self.0, tracked, state);
         let state = crate::host::legal_state(&texture, state);
         Some((texture, state))
     }

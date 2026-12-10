@@ -41,6 +41,22 @@ pub(super) fn on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_UP_QUEUE").is_some_and(|v| v == "1"))
 }
 
+/// The fewest bytes one submission sends on the copy queue
+/// (`VICTORY_UP_QUEUE_MIN_KB`, default `256` KiB; `0`: send all sizes).
+/// Below this threshold, copying directly from upload memory inside the
+/// drawing queue's merged `sync` list avoids the Copy Queue WDDM submission,
+/// VRAM bounce hop, and cross-engine `Wait` stall.
+fn min_bytes() -> u64 {
+    static MIN: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MIN.get_or_init(|| {
+        let kb = std::env::var("VICTORY_UP_QUEUE_MIN_KB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(256);
+        kb << 10
+    })
+}
+
 /// The most bytes one submission sends this way; more go as before.
 const MOST: u64 = 512 << 20;
 
@@ -230,6 +246,9 @@ pub(super) unsafe fn send_with_wait(
         STATS[3].fetch_add(1, Relaxed);
         return None;
     }
+    if total < min_bytes() {
+        return None;
+    }
     let mut guard = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     let Some(q) = guard.get_or_insert_with(|| make_queue(&host.device)).as_mut() else {
         STATS[3].fetch_add(1, Relaxed);
@@ -320,7 +339,9 @@ pub(super) unsafe fn send_with_wait(
     }
     let wait = if let Some(drawing) = drawing {
         // SAFETY: a fence of ours that the copy queue signals.
-        if let Err(e) = unsafe { drawing.Wait(&q.fence, q.sent) } {
+        if unsafe { q.fence.GetCompletedValue() } < q.sent
+            && let Err(e) = unsafe { drawing.Wait(&q.fence, q.sent) }
+        {
             // The drawing queue cannot be made to wait: wait here, so that
             // what follows still finds the bytes.
             tracing::warn!(error = %e, "the drawing queue could not wait for the up queue: waited on the CPU");

@@ -19,7 +19,7 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::c_void;
-use std::sync::Mutex;
+use std::sync::{Condvar, Mutex};
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -524,6 +524,62 @@ impl<B: Clone> Pool<B> {
         self.take_ripe(len, align, now, Ripe::ALL, make, &mut Vec::new())
     }
 
+    /// Tries to cut `len` bytes from an existing block without growing.
+    fn take_existing(
+        &mut self,
+        len: u64,
+        align: u64,
+        now: u64,
+        ripe: Ripe,
+        retired: &mut Vec<B>,
+    ) -> Option<(Piece, B, bool)> {
+        if len == 0 || len > if ripe.ahead > 0 { self.size } else { self.size / 2 } {
+            return None;
+        }
+        *retired = self.rested(now);
+        let mut found = if self.fullest {
+            let small = len <= SMALL;
+            let mut order: Vec<(bool, bool, std::cmp::Reverse<u64>, usize)> = self
+                .blocks
+                .iter()
+                .enumerate()
+                .filter_map(|(i, b)| {
+                    let b = b.as_ref()?;
+                    (ripe.is(b) && b.hint >= len).then_some((b.held == 0, b.small != Some(small), std::cmp::Reverse(b.held), i))
+                })
+                .collect();
+            order.sort_unstable();
+            order.into_iter().find_map(|(.., i)| Some((i, self.cut(i, len, align)?)))
+        } else {
+            (0..self.blocks.len()).find_map(|i| {
+                if !self.blocks[i].as_ref().is_some_and(|b| ripe.is(b)) {
+                    return None;
+                }
+                Some((i, self.cut(i, len, align)?))
+            })
+        };
+        if found.is_none() && ripe.ahead > 0 {
+            let mut unripe: Vec<(u64, usize)> =
+                self.blocks.iter().enumerate().filter_map(|(i, b)| Some((b.as_ref()?.made, i))).collect();
+            unripe.sort_unstable();
+            found = unripe.into_iter().find_map(|(_, i)| Some((i, self.cut(i, len, align)?)));
+        }
+        let (i, start) = found?;
+        let block = self.blocks[i].as_mut()?;
+        let again = start < block.used_to;
+        block.used_to = block.used_to.max(start + len);
+        Some((Piece { block: i, start, len }, block.memory.clone(), again))
+    }
+
+    /// Cuts `len` bytes from block `i` (just added to the pool).
+    fn take_from_block(&mut self, i: usize, len: u64, align: u64) -> Option<(Piece, B, bool)> {
+        let start = self.cut(i, len, align)?;
+        let block = self.blocks[i].as_mut()?;
+        let again = start < block.used_to;
+        block.used_to = block.used_to.max(start + len);
+        Some((Piece { block: i, start, len }, block.memory.clone(), again))
+    }
+
     /// The same from a block that is ripe, if one has room; `make` makes one
     /// ahead too, when few are empty.
     ///
@@ -894,34 +950,10 @@ impl Drop for StagingPiece {
     }
 }
 
-/// `bytes` of upload memory, all zeros: the buffer it lies in, where in
-/// that buffer, and its mapping. `None`: not pooled.
-pub(crate) fn staging(host: &crate::host::Host, bytes: u64) -> Option<(StagingPiece, ID3D12Resource, u64, *mut u8)> {
-    if !on() {
-        return None;
-    }
-    let _taken = crate::list::thin::timed(crate::list::thin::Cost::Staging);
-    // Copies from a buffer begin at multiples of 512.
-    let bytes = bytes.next_multiple_of(512);
-    // Declared before the guard: the retired block's memory is let go after
-    // the lock is released (also by the `?` below).
-    let mut retired = Vec::new();
-    let mut pool = lock(&STAGING);
-    pool.fullest = fullest_first();
-    pool.most = staging_kept();
-    let (piece, memory, again) = pool.take_ripe(bytes, 512, now(), Ripe::ALL, || {
-        // (`VICTORY_RESIDENCY=1`: no new block for a texture picked by index
-        // while commit is short; those a draw samples now still get one.)
-        let speculative = crate::texture::PICKING.get().is_some() && !crate::texture::BAKING.get();
-        if speculative && !crate::residency::allow_staging_growth(false) {
-            return None;
-        }
-        let (buffer, data) = host.upload_buffer(STAGING_BLOCK)?;
-        crate::host::name(&buffer, || "staging of textures (a block)".into());
-        Some(Upload(buffer, data))
-    }, &mut retired)?;
-    drop(pool);
-    drop(retired);
+/// Single-flight gate for allocating a new `STAGING_BLOCK` outside `STAGING.lock()`.
+static STAGING_GROW: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
+
+fn finish_staging((piece, memory, again): (Piece, Upload, bool), bytes: u64) -> (StagingPiece, ID3D12Resource, u64, *mut u8) {
     let owned = StagingPiece(piece);
     // SAFETY: the piece lies in the block's mapping.
     let data = unsafe { memory.1.add(piece.start as usize) };
@@ -931,7 +963,98 @@ pub(crate) fn staging(host: &crate::host::Host, bytes: u64) -> Option<(StagingPi
         // SAFETY: the piece is ours alone.
         unsafe { std::ptr::write_bytes(data, 0, bytes as usize) };
     }
-    Some((owned, memory.0, piece.start, data))
+    (owned, memory.0, piece.start, data)
+}
+
+/// `bytes` of upload memory, all zeros: the buffer it lies in, where in
+/// that buffer, and its mapping. `None`: not pooled.
+pub(crate) fn staging(host: &crate::host::Host, bytes: u64) -> Option<(StagingPiece, ID3D12Resource, u64, *mut u8)> {
+    if !on() {
+        return None;
+    }
+    let _taken = crate::list::thin::timed(crate::list::thin::Cost::Staging);
+    // Copies from a buffer begin at multiples of 512.
+    let bytes = bytes.next_multiple_of(512);
+    if bytes == 0 || bytes > STAGING_BLOCK / 2 {
+        return None;
+    }
+    struct GrowGuard;
+    impl Drop for GrowGuard {
+        fn drop(&mut self) {
+            let mut g = STAGING_GROW.0.lock().unwrap_or_else(|e| e.into_inner());
+            *g = false;
+            STAGING_GROW.1.notify_all();
+        }
+    }
+    loop {
+        // Declared before the guard: retired blocks drop after `STAGING.lock()` releases.
+        let mut retired = Vec::new();
+        let t = now();
+        let retry_blocked = {
+            let mut pool = lock(&STAGING);
+            pool.fullest = fullest_first();
+            pool.most = staging_kept();
+            if let Some(hit) = pool.take_existing(bytes, 512, t, Ripe::ALL, &mut retired) {
+                drop(pool);
+                drop(retired);
+                return Some(finish_staging(hit, bytes));
+            }
+            t < pool.retry_growth_at
+        };
+        drop(retired);
+        if retry_blocked {
+            return None;
+        }
+        // (`VICTORY_RESIDENCY=1`: no new block for a texture picked by index
+        // while commit is short; those a draw samples now still get one.)
+        let speculative = crate::texture::PICKING.get().is_some() && !crate::texture::BAKING.get();
+        if speculative && !crate::residency::allow_staging_growth(false) {
+            return None;
+        }
+        // Single-flight growth outside `STAGING.lock()`: concurrent threads wait
+        // for one 16 MiB block instead of stalling `STAGING` or allocating N blocks.
+        let mut growing = STAGING_GROW.0.lock().unwrap_or_else(|e| e.into_inner());
+        if *growing {
+            let _waited = STAGING_GROW.1.wait(growing).unwrap_or_else(|e| e.into_inner());
+            continue;
+        }
+        *growing = true;
+        drop(growing);
+        let _guard = GrowGuard;
+        // Re-check once after becoming the grower in case a predecessor just added room.
+        {
+            let mut retired = Vec::new();
+            let t = now();
+            let retry_blocked = {
+                let mut pool = lock(&STAGING);
+                pool.fullest = fullest_first();
+                pool.most = staging_kept();
+                if let Some(hit) = pool.take_existing(bytes, 512, t, Ripe::ALL, &mut retired) {
+                    drop(pool);
+                    drop(retired);
+                    return Some(finish_staging(hit, bytes));
+                }
+                t < pool.retry_growth_at
+            };
+            drop(retired);
+            if retry_blocked {
+                return None;
+            }
+        }
+        let made = host.later_upload_buffer(STAGING_BLOCK).map(|(buffer, data)| {
+            crate::host::name(&buffer, || "staging of textures (a block)".into());
+            Upload(buffer, data)
+        });
+        let mut pool = lock(&STAGING);
+        let Some(memory) = made else {
+            pool.retry_growth_at = now().saturating_add(500);
+            return None;
+        };
+        let i = pool.add(memory, 0);
+        let hit = pool.take_from_block(i, bytes, 512)?;
+        drop(pool);
+        return Some(finish_staging(hit, bytes));
+    }
 }
 
 /// An object the host texture holds and releases when it goes: its piece

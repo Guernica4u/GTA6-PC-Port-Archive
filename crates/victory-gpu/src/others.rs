@@ -55,6 +55,9 @@ static CARD: AtomicU64 = AtomicU64::new(0);
 
 /// How often the sampler looks without being asked.
 const EVERY_MS: u64 = 5_000;
+/// Minimum interval between nudged PDH samples so oscillating WDDM budgets
+/// cannot spin `PdhCollectQueryData` at 100 Hz across every process in Windows.
+const NUDGE_COOLDOWN_MS: u64 = 2_000;
 /// How many other programs a line names.
 const NAMED: usize = 4;
 
@@ -161,6 +164,7 @@ fn sampler(instance: &str) {
     let mut names: std::collections::HashMap<u32, String> = std::collections::HashMap::new();
     // SAFETY: no arguments.
     let own = unsafe { windows_sys::Win32::System::Threading::GetCurrentProcessId() };
+    let mut last_nudged_ms = 0u64;
     loop {
         let nudged = {
             let (lock, wake) = &NUDGED;
@@ -170,6 +174,13 @@ fn sampler(instance: &str) {
                 .unwrap_or_else(|e| e.into_inner());
             std::mem::take(&mut *guard)
         };
+        if nudged {
+            let now = crate::host::now_ms();
+            if last_nudged_ms != 0 && now.saturating_sub(last_nudged_ms) < NUDGE_COOLDOWN_MS {
+                continue;
+            }
+            last_nudged_ms = now;
+        }
         let Some((adapters, processes)) = query.sample() else {
             continue;
         };
@@ -203,8 +214,10 @@ fn sampler(instance: &str) {
             largest,
         };
         *LAST.lock().unwrap_or_else(|e| e.into_inner()) = Some(sample.clone());
+        // Query DXGI raw without re-entering `sample_video_memory`'s budget-change
+        // hook, which otherwise recursively re-nudges this thread on oscillating budgets.
         if nudged
-            && let Some([budget, ours, ..]) = crate::host::host().and_then(|h| h.video_memory())
+            && let Some([budget, ours, ..]) = crate::host::host().and_then(|h| h.video_memory_raw())
         {
             tracing::info!("after the budget's change: {}", line(&sample, budget, ours));
         }

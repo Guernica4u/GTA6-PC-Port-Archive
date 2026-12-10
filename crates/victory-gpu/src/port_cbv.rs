@@ -99,32 +99,115 @@ const AFRESH_NAMES: [&str; 8] = ["indexed", "not a view heap's", "slot", "not a 
 
 static AFRESH: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 
+/// Thread-local batching for `port_cbv` counters: `table_direct()`,
+/// `in_place()`, `twinned()`, and `table_afresh()` run ~65k times/frame across
+/// all translating threads; flushing every 256 calls eliminates cross-core
+/// cache-line bouncing on `STATS` / `AFRESH`.
+struct LocalCounts {
+    stats: [u64; 6],
+    afresh: [u32; 8],
+    pending: u32,
+}
+
+impl LocalCounts {
+    const fn new() -> Self {
+        Self {
+            stats: [0; 6],
+            afresh: [0; 8],
+            pending: 0,
+        }
+    }
+
+    #[inline]
+    fn maybe_flush(&mut self) {
+        const THRESHOLD: u32 = if cfg!(test) { 1 } else { 256 };
+        self.pending += 1;
+        if self.pending >= THRESHOLD {
+            self.flush();
+        }
+    }
+
+    #[cold]
+    fn flush(&mut self) {
+        for (dst, val) in STATS.iter().zip(self.stats.iter_mut()) {
+            if *val != 0 {
+                dst.fetch_add(*val, Relaxed);
+                *val = 0;
+            }
+        }
+        for (dst, val) in AFRESH.iter().zip(self.afresh.iter_mut()) {
+            if *val != 0 {
+                dst.fetch_add(u64::from(*val), Relaxed);
+                *val = 0;
+            }
+        }
+        self.pending = 0;
+    }
+}
+
+impl Drop for LocalCounts {
+    fn drop(&mut self) {
+        if self.pending > 0 {
+            self.flush();
+        }
+    }
+}
+
+thread_local! {
+    static LOCAL_COUNTS: std::cell::RefCell<LocalCounts> = const { std::cell::RefCell::new(LocalCounts::new()) };
+}
+
 /// A draw's table with constant buffers kept the title's own slots.
+#[inline]
 pub(crate) fn table_direct() {
-    STATS[5].fetch_add(1, Relaxed);
+    let _ = LOCAL_COUNTS.try_with(|c| {
+        let mut c = c.borrow_mut();
+        c.stats[5] += 1;
+        c.maybe_flush();
+    });
 }
 
 /// A draw's table with constant buffers was made afresh with
 /// [`tables_on`], for `why`.
+#[inline]
 pub(crate) fn table_afresh(why: Afresh) {
-    AFRESH[why as usize].fetch_add(1, Relaxed);
+    let _ = LOCAL_COUNTS.try_with(|c| {
+        let mut c = c.borrow_mut();
+        c.afresh[why as usize] += 1;
+        c.maybe_flush();
+    });
 }
 
 /// A table's constant buffer of `size` bytes was given in place.
+#[inline]
 pub(crate) fn in_place(size: u32) {
-    STATS[0].fetch_add(1, Relaxed);
-    STATS[1].fetch_add(u64::from(size), Relaxed);
+    let _ = LOCAL_COUNTS.try_with(|c| {
+        let mut c = c.borrow_mut();
+        c.stats[0] += 1;
+        c.stats[1] += u64::from(size);
+        c.maybe_flush();
+    });
 }
 
 /// A table's constant buffer was copied as before: `aligned` false when it
 /// is in place but not on 16 bytes.
+#[inline]
 pub(crate) fn copied(aligned: bool) {
-    STATS[if aligned { 2 } else { 3 }].fetch_add(1, Relaxed);
+    let _ = LOCAL_COUNTS.try_with(|c| {
+        let mut c = c.borrow_mut();
+        c.stats[if aligned { 2 } else { 3 }] += 1;
+        c.maybe_flush();
+    });
 }
 
 /// A title slot's constant buffer view got a raw twin.
+#[inline]
 pub(crate) fn twinned() {
-    STATS[4].fetch_add(1, Relaxed);
+    let _ = LOCAL_COUNTS.try_with(|c| {
+        let mut c = c.borrow_mut();
+        c.stats[4] += 1;
+        c.maybe_flush();
+    });
 }
 
 /// Whether a constant buffer at host address `gpu` can be a raw view of

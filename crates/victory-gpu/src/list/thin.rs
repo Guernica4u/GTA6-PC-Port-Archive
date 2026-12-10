@@ -556,6 +556,14 @@ std::thread_local! {
         const { std::cell::Cell::new([0; phase::COUNT]) };
 }
 
+/// Whether per-draw thin-phase timers (`BindTimer`, `TABLES_*`) should run:
+/// only when translating on a thin worker AND stats logging is enabled, saving
+/// ~70k QPC calls/frame in release runs without `VICTORY_STATS_LOG=1`.
+#[inline]
+pub(crate) fn timing_phases() -> bool {
+    TRANSLATOR.get() && victory_core::logging::stats_enabled()
+}
+
 /// Adds `ns` nanoseconds to phase `slot` on the current translating thread.
 #[inline]
 pub(crate) fn add_phase_ns(slot: usize, ns: u64) {
@@ -609,7 +617,7 @@ static QUEUE_NOT_TAKEN: [AtomicU64; queue_site::COUNT] = [const { AtomicU64::new
 /// thread in batches (these happen hundreds of thousands of times in five
 /// seconds, on many threads at once).
 pub(crate) fn queue_not_taken(site: usize) {
-    const BATCH: u32 = 64;
+    const BATCH: u32 = 1024;
     thread_local! {
         static NOT_TAKEN: std::cell::Cell<[u32; queue_site::COUNT]> = const { std::cell::Cell::new([0; queue_site::COUNT]) };
     }

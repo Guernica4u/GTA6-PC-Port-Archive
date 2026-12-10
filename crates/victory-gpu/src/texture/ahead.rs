@@ -12,7 +12,7 @@
 //! (a copy queue's copies leave it there), from which the card's shaders read
 //! it as any texture.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
@@ -53,6 +53,9 @@ pub(crate) struct Job {
     staging: Arc<Staging>,
     copy: Arc<HostTexture>,
     asked: std::time::Instant,
+    /// Monotonic sequence number assigned in [`send`] so submissions only wait
+    /// for uploads already queued before they were prepared.
+    seq: AtomicU64,
     /// What to do when it has run; `None`: it has.
     then: Mutex<Option<Vec<Box<dyn FnOnce() + Send>>>>,
 }
@@ -141,7 +144,13 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
     if super::no_wait() && super::fill_unlocked() {
         staging.expected.store(if there == u64::MAX { super::mapped_bytes(staging.memory, staging.read) } else { there }, Relaxed);
     }
-    let job = Arc::new(Job { staging, copy, asked: std::time::Instant::now(), then: Mutex::new(Some(Vec::new())) });
+    let job = Arc::new(Job {
+        staging,
+        copy,
+        asked: std::time::Instant::now(),
+        seq: AtomicU64::new(0),
+        then: Mutex::new(Some(Vec::new())),
+    });
     BYTES.fetch_add(job.staging.read as u64, Relaxed);
     ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner()).push((job.copy.serial, job.clone()));
     Some(Taken::New(job))
@@ -149,13 +158,53 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
 
 /// Sends a job of [`take`] on its way.
 pub(crate) fn send(job: &Arc<Job>) {
-    *OUT.0.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+    {
+        let mut out = OUT.0.lock().unwrap_or_else(|e| e.into_inner());
+        out.next_seq += 1;
+        let seq = out.next_seq;
+        job.seq.store(seq, Relaxed);
+        out.in_flight.insert(seq);
+        OUT_COUNT.fetch_add(1, std::sync::atomic::Ordering::Release);
+    }
     QUEUE.0.lock().unwrap_or_else(|e| e.into_inner()).push_back(job.clone());
     QUEUE.1.notify_one();
 }
 
-/// Jobs sent and not finished yet, what waits for them called included.
-static OUT: (Mutex<u64>, Condvar) = (Mutex::new(0), Condvar::new());
+struct OutState {
+    next_seq: u64,
+    in_flight: BTreeSet<u64>,
+}
+
+/// Jobs sent and not finished yet, tracked by monotonic sequence so a
+/// submission waits only for uploads already queued before it was prepared
+/// rather than stalling behind newer textures discovered while it waits.
+static OUT: (Mutex<OutState>, Condvar) = (
+    Mutex::new(OutState { next_seq: 0, in_flight: BTreeSet::new() }),
+    Condvar::new(),
+);
+/// Fast lock-free count of `OUT.in_flight.len()`.
+static OUT_COUNT: AtomicU64 = AtomicU64::new(0);
+
+/// Returns the latest in-flight upload sequence number (`0` if none are active)
+/// for [`land_through`].
+pub(crate) fn snapshot() -> u64 {
+    if OUT_COUNT.load(std::sync::atomic::Ordering::Acquire) == 0 {
+        return 0;
+    }
+    let out = OUT.0.lock().unwrap_or_else(|e| e.into_inner());
+    if out.in_flight.is_empty() { 0 } else { out.next_seq }
+}
+
+fn finish_out(jobs: &[Arc<Job>]) {
+    let mut out = OUT.0.lock().unwrap_or_else(|e| e.into_inner());
+    for job in jobs {
+        let seq = job.seq.load(Relaxed);
+        if seq != 0 && out.in_flight.remove(&seq) {
+            OUT_COUNT.fetch_sub(1, std::sync::atomic::Ordering::Release);
+        }
+    }
+    OUT.1.notify_all();
+}
 
 /// The bytes on their way at most ([`MOST`]).
 fn most() -> u64 {
@@ -209,10 +258,19 @@ fn land_left(most: u64, frame: u64, of: u64, spent: u64) -> u64 {
 /// a frame. (401,523 of the 415,000 slots shown after their upload in
 /// play-20261128-164643-fast-softpages showed it meanwhile, 0.48 frames in
 /// the mean.)
-pub(crate) fn land() {
+/// Waits for uploads with sequence `<= target_seq` (those already queued when
+/// the submission was prepared) within the frame's [`land_us`] budget, without
+/// stalling behind newer uploads enqueued by `victory-textures` after handoff.
+pub(crate) fn land_through(target_seq: u64) {
     let most = land_us();
-    if most == 0 || *OUT.0.lock().unwrap_or_else(|e| e.into_inner()) == 0 {
+    if most == 0 || target_seq == 0 || OUT_COUNT.load(std::sync::atomic::Ordering::Acquire) == 0 {
         return;
+    }
+    {
+        let out = OUT.0.lock().unwrap_or_else(|e| e.into_inner());
+        if !out.in_flight.first().is_some_and(|&min| min <= target_seq) {
+            return;
+        }
     }
     static SPENT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
     let frame = crate::frame::current();
@@ -222,7 +280,7 @@ pub(crate) fn land() {
     }
     let began = std::time::Instant::now();
     let _waits = crate::timeline::span("a submission waits for textures on their way");
-    let there = wait_idle(began + std::time::Duration::from_micros(left));
+    let there = wait_through(target_seq, began + std::time::Duration::from_micros(left));
     let took = began.elapsed().as_micros() as u64;
     if SPENT[0].swap(frame, Relaxed) == frame {
         SPENT[1].fetch_add(took, Relaxed);
@@ -234,11 +292,25 @@ pub(crate) fn land() {
     LANDED_FOR[2].fetch_add(u64::from(there), Relaxed);
 }
 
+/// Waits until every in-flight job with sequence `<= target_seq` has completed,
+/// or until `until`; whether all such jobs completed.
+fn wait_through(target_seq: u64, until: std::time::Instant) -> bool {
+    let mut out = OUT.0.lock().unwrap_or_else(|e| e.into_inner());
+    while out.in_flight.first().is_some_and(|&min| min <= target_seq) {
+        let now = std::time::Instant::now();
+        if now >= until {
+            return false;
+        }
+        out = OUT.1.wait_timeout(out, until - now).unwrap_or_else(|e| e.into_inner()).0;
+    }
+    true
+}
+
 /// Waits until every job sent has run and called what waited for it, or
 /// until `until`; whether they have.
 pub(crate) fn wait_idle(until: std::time::Instant) -> bool {
     let mut out = OUT.0.lock().unwrap_or_else(|e| e.into_inner());
-    while *out > 0 {
+    while !out.in_flight.is_empty() {
         let now = std::time::Instant::now();
         if now >= until {
             return false;
@@ -370,6 +442,7 @@ impl Worker {
     }
 
     fn work(mut self) {
+        crate::cores::keep_helper_on_fast_cores("uploads-ahead");
         let mut value = 0;
         loop {
             let mut jobs = Vec::new();
@@ -472,13 +545,10 @@ fn abort_jobs(jobs: Vec<Arc<Job>>) {
         way.retain(|(serial, _)| !jobs.iter().any(|job| job.copy.serial == *serial));
         LANDED.notify_all();
     }
-    let count = jobs.len() as u64;
-    for job in jobs {
+    for job in &jobs {
         let _ = job.then.lock().unwrap_or_else(|e| e.into_inner()).take();
     }
-    let mut out = OUT.0.lock().unwrap_or_else(|e| e.into_inner());
-    *out = out.saturating_sub(count);
-    OUT.1.notify_all();
+    finish_out(&jobs);
 }
 
 impl Job {
@@ -544,9 +614,7 @@ fn finish(jobs: Vec<Arc<Job>>) {
         }
     }
     crate::descriptor::host::flip_now();
-    let mut out = OUT.0.lock().unwrap_or_else(|e| e.into_inner());
-    *out = out.saturating_sub(jobs.len() as u64);
-    OUT.1.notify_all();
+    finish_out(&jobs);
 }
 
 /// Whether `resource`'s host copy was filled here: no list still brings what
@@ -578,6 +646,23 @@ mod tests {
         assert_eq!(land_left(1_000, 7, 7, 900), 100);
         assert_eq!(land_left(1_000, 7, 7, 1_300), 0);
         assert_eq!(land_left(0, 7, 6, 0), 0);
+    }
+
+    #[test]
+    fn wait_through_ignores_newer_enqueued_uploads() {
+        let mut s = OutState { next_seq: 0, in_flight: BTreeSet::new() };
+        s.next_seq += 1;
+        let seq1 = s.next_seq;
+        s.in_flight.insert(seq1);
+        s.next_seq += 1;
+        let seq2 = s.next_seq;
+        s.in_flight.insert(seq2);
+        // Snapshot at `seq1` still waits while `seq1` is in flight.
+        assert!(s.in_flight.first().is_some_and(|&min| min <= seq1));
+        // Once `seq1` finishes, `seq1` snapshot is satisfied even while `seq2` remains active.
+        s.in_flight.remove(&seq1);
+        assert!(!s.in_flight.first().is_some_and(|&min| min <= seq1));
+        assert!(s.in_flight.first().is_some_and(|&min| min <= seq2));
     }
 
     /// The texels of a placed texture arrive by the copy queue, all levels of

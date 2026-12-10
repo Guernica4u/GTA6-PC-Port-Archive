@@ -366,9 +366,13 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
 }
 "#;
 
-/// One group: a prefix sum of the costs says which records fit (after
-/// [`OUT`] and [`BOUND`]). Sums saturate at `SAT`, one past the budget: two
-/// of them still fit 32 bits.
+/// One parallel group of `JOBS` threads: loads all active jobs and records in
+/// a single parallel memory round trip (avoiding serial PCIe upload-heap
+/// latency on large 200-600 job batches), uses vectorized `Load3`/`Load4` and
+/// `Store3`/`Store4`, early-exits when `count == 0`, skips inactive PCIe reads,
+/// and stops the lane-ordered Hillis-Steele prefix sum as soon as `d >= count`
+/// (uniform `count`). Sums saturate at `SAT`, one past the budget: two of them
+/// still fit 32 bits.
 const SCAN_BODY: &str = r#"
 #if CHECK_BUDGET
 static const uint SAT = BUDGET + 1u;
@@ -382,14 +386,11 @@ groupshared uint biggest_all;
 [RootSignature(RS)]
 [numthreads(JOBS, 1, 1)]
 void main(uint3 group : SV_GroupID, uint gi : SV_GroupIndex) {
-    uint count = jobs.Load(0);
-    bool active = group.x == 0 && gi < count;
-#if !CHECK_BUDGET
-    if (!active) {
+    uint count = min(jobs.Load(0), JOBS);
+    if (group.x != 0 || count == 0) {
         return;
     }
-#endif
-    uint4 job = jobs.Load4(16 + gi * 16);
+    bool active = gi < count;
 #if CHECK_BUDGET
     uint4 noted = uint4(0, 0, 0, 0);
     uint biggest_noted = 0;
@@ -401,20 +402,20 @@ void main(uint3 group : SV_GroupID, uint gi : SV_GroupIndex) {
         refused_all = 0;
         biggest_all = 0;
     }
-#endif
+    uint4 job = uint4(0, 0, 0, 0);
     uint record[5] = {0, 0, 0, 0, 0};
     uint cost = 0;
     uint asked = 0;
-    uint kind = (job.x >> 4) & 15;
-    uint words = active ? min((job.x >> 8) & 15, 5) : 0;
-    for (uint w = 0; w < words; w++) {
-        record[w] = load(job.x & 15, job.y + w * 4);
-    }
+    uint kind = 0;
+    uint words = 0;
     if (active) {
+        job = jobs.Load4(16 + gi * 16);
+        kind = (job.x >> 4) & 15;
+        words = min((job.x >> 8) & 15, 5);
+        load_record(job.x & 15, job.y, words, record);
         bound(kind, record, cost, asked);
         cost *= job.x >> 16;
     }
-#if CHECK_BUDGET
     sums[gi] = min(cost, SAT);
     if (gi == 0) {
         before_all = noted.x;
@@ -425,12 +426,13 @@ void main(uint3 group : SV_GroupID, uint gi : SV_GroupIndex) {
         InterlockedMax(largest_asked, asked, was);
         InterlockedAdd(all_asked, min(asked, 1u << 24), was);
     }
-    // Inclusive prefix sums, in lane order.
-    [unroll]
-    for (uint d = 1; d < JOBS; d <<= 1) {
-        uint add = gi >= d ? sums[gi - d] : 0u;
+    // Inclusive prefix sums in lane order; stops once `d >= count` (uniform `count`).
+    for (uint d = 1; d < count; d <<= 1) {
+        uint add = (gi >= d && gi < count) ? sums[gi - d] : 0u;
         GroupMemoryBarrierWithGroupSync();
-        sums[gi] = min(sums[gi] + add, SAT);
+        if (active) {
+            sums[gi] = min(sums[gi] + add, SAT);
+        }
         GroupMemoryBarrierWithGroupSync();
     }
     uint before = before_all;
@@ -444,8 +446,8 @@ void main(uint3 group : SV_GroupID, uint gi : SV_GroupIndex) {
         InterlockedMax(biggest_all, cost, was);
     }
     GroupMemoryBarrierWithGroupSync();
-    if (gi == 0 && group.x == 0) {
-        uint total = sums[JOBS - 1];
+    if (gi == 0) {
+        uint total = sums[count - 1];
         uint next = before + total > BUDGET ? BUDGET : before + total;
         // Diagnostics as the passes of 64 note them: the largest group count
         // a mesh record asked for and the groups asked in all; the records
@@ -472,10 +474,17 @@ void main(uint3 group : SV_GroupID, uint gi : SV_GroupIndex) {
             record[2] = 0;
         }
     }
-#endif
-    for (uint s = 0; s < words; s++) {
-        dst_args.Store(job.z + s * 4, record[s]);
+    if (words == 3) {
+        dst_args.Store3(job.z, uint3(record[0], record[1], record[2]));
+    } else if (words == 4) {
+        dst_args.Store4(job.z, uint4(record[0], record[1], record[2], record[3]));
+    } else {
+        dst_args.Store4(job.z, uint4(record[0], record[1], record[2], record[3]));
+        if (words >= 5) {
+            dst_args.Store(job.z + 16, record[4]);
+        }
     }
+#endif
 }
 "#;
 
@@ -680,30 +689,16 @@ pub(super) fn record_rec(
     // the sources and the table are read in the common state (promoted).
     unsafe {
         if use_enhanced {
-            if join_first {
-                let _ = rec.global(&crate::host::rec::uav_global_barrier());
-                if need_trans {
-                    let _ = rec.buffer_barrier(buf_barrier(
-                        dst,
-                        D3D12_BARRIER_SYNC_EXECUTE_INDIRECT,
-                        D3D12_BARRIER_SYNC_COMPUTE_SHADING,
-                        D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT,
-                        D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
-                    ));
-                }
-            } else {
-                let first = [uav_barrier()];
-                rec.ResourceBarrier(&first);
-                if need_trans {
-                    let _ = rec.buffer_barrier(buf_barrier(
-                        dst,
-                        D3D12_BARRIER_SYNC_EXECUTE_INDIRECT,
-                        D3D12_BARRIER_SYNC_COMPUTE_SHADING,
-                        D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT,
-                        D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
-                    ));
-                }
-            }
+            let opt_buf = need_trans.then(|| {
+                buf_barrier(
+                    dst,
+                    D3D12_BARRIER_SYNC_EXECUTE_INDIRECT,
+                    D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                    D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT,
+                    D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                )
+            });
+            let _ = rec.global_and_buffer(&crate::host::rec::uav_global_barrier(), opt_buf);
         } else if join_first {
             if crate::list::enhanced() && rec.global(&crate::host::rec::uav_global_barrier()) {
                 if need_trans {

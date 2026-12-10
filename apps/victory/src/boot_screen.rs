@@ -115,18 +115,52 @@ impl Snapshot {
     }
 }
 
-/// Samples the title's live `boot_flow` UI state safely.
+fn read_usize_safe(addr: usize) -> Option<usize> {
+    let mut buf = [0u8; std::mem::size_of::<usize>()];
+    match victory_gpu::safe_read_bytes(addr, &mut buf) {
+        Some(true) => Some(usize::from_ne_bytes(buf)),
+        Some(false) => None,
+        None => is_readable_ptr(addr, buf.len()).then(|| unsafe { *(addr as *const usize) }),
+    }
+}
+
+fn read_u16_safe(addr: usize) -> Option<u16> {
+    let mut buf = [0u8; 2];
+    match victory_gpu::safe_read_bytes(addr, &mut buf) {
+        Some(true) => Some(u16::from_ne_bytes(buf)),
+        Some(false) => None,
+        None => is_readable_ptr(addr, 2).then(|| unsafe { *(addr as *const u16) }),
+    }
+}
+
+/// Samples the title's live `boot_flow` UI state safely without locking the
+/// Windows kernel VAD via `VirtualQuery` (which can stall `GetWriteWatch` on
+/// `victory-submit` for >15 ms during gameplay).
 ///
 /// # Safety
 /// `base` must be the mapped image base of `game_scarlett_master.exe` matching
 /// [`SUPPORTED_BUILD`].
 unsafe fn sample(base: usize) -> Snapshot {
-    let splash_addr = base + RVA_SPLASH_TEX;
-    let splash_open = is_readable_ptr(splash_addr, 8)
-        && unsafe { *(splash_addr as *const usize) } != 0;
+    let splash_open = read_usize_safe(base + RVA_SPLASH_TEX).is_some_and(|v| v != 0);
 
-    let mgr_ptr_addr = base + RVA_GLOBAL_UI_APP_MGR;
-    if !is_readable_ptr(mgr_ptr_addr, 8) {
+    let Some(mgr) = read_usize_safe(base + RVA_GLOBAL_UI_APP_MGR) else {
+        return Snapshot {
+            splash_open,
+            boot_active: false,
+            settings_active: false,
+            boot_state: 0,
+        };
+    };
+    let (Some(entries_ptr), Some(count)) = (read_usize_safe(mgr.wrapping_add(0x20)), read_u16_safe(mgr.wrapping_add(0x28))) else {
+        return Snapshot {
+            splash_open,
+            boot_active: false,
+            settings_active: false,
+            boot_state: 0,
+        };
+    };
+    let entries_len = (count as usize) * 16;
+    if count == 0 || count > 256 {
         return Snapshot {
             splash_open,
             boot_active: false,
@@ -134,18 +168,14 @@ unsafe fn sample(base: usize) -> Snapshot {
             boot_state: 0,
         };
     }
-    let mgr = unsafe { *(mgr_ptr_addr as *const usize) };
-    if !is_readable_ptr(mgr, 0x30) {
-        return Snapshot {
-            splash_open,
-            boot_active: false,
-            settings_active: false,
-            boot_state: 0,
-        };
-    }
-    let entries_ptr = unsafe { *((mgr + 0x20) as *const usize) };
-    let count = unsafe { *((mgr + 0x28) as *const u16) };
-    if count == 0 || count > 256 || !is_readable_ptr(entries_ptr, (count as usize) * 16) {
+    // Validate the entry array via VEH-guarded copy (zero `VirtualQuery` syscalls
+    // when `VICTORY_SAFE_COPY` is on); fall back to `is_readable_ptr` only if off.
+    let mut probe = [0u8; 256 * 16];
+    let entries_ok = match victory_gpu::safe_read_bytes(entries_ptr, &mut probe[..entries_len]) {
+        Some(ok) => ok,
+        None => is_readable_ptr(entries_ptr, entries_len),
+    };
+    if !entries_ok {
         return Snapshot {
             splash_open,
             boot_active: false,

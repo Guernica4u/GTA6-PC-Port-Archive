@@ -663,17 +663,22 @@ fn record_clamp_rec(
     let need_trans = before != D3D12_RESOURCE_STATE_COMMON;
     unsafe {
         if enhanced_buf {
-            if waits {
-                let _ = rec.global(&crate::host::rec::uav_global_barrier());
-            }
-            if need_trans {
-                let _ = rec.buffer_barrier(batch::buf_barrier(
+            let opt_buf = need_trans.then(|| {
+                batch::buf_barrier(
                     dst,
                     D3D12_BARRIER_SYNC_EXECUTE_INDIRECT,
                     D3D12_BARRIER_SYNC_COMPUTE_SHADING,
                     D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT,
                     D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
-                ));
+                )
+            });
+            let skip_global = !budget_enabled()
+                && rec.is_compute_srv_synced(src)
+                && count.is_none_or(|(c, _)| rec.is_compute_srv_synced(c));
+            if waits && !skip_global {
+                let _ = rec.global_and_buffer(&crate::host::rec::uav_global_barrier(), opt_buf);
+            } else if let Some(b) = opt_buf {
+                let _ = rec.buffer_barrier(b);
             }
         } else {
             let trans = transition(dst, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
@@ -2518,6 +2523,85 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
             assert_eq!(words, [spent, 0, 0, refused, big], "{left} left");
             assert_eq!(gone, left < BUDGET, "the small budget runs out, the whole one does not");
         }
+    }
+
+    /// Verifies `SCAN_BODY` early-exit and uniform `d < count` prefix-sum
+    /// termination across empty, single-job, exact-wave (64), and multi-wave
+    /// (65, 130) counts with mesh records (`kind = 10`, `ONE_DIM`, diagnostic
+    /// words) and mid-batch budget exhaustion.
+    #[test]
+    fn warp_batch_scan_edge_counts_and_chunk_boundaries() {
+        let Some(mut warp) = WarpHarness::new() else {
+            return;
+        };
+        let shape = batch::Shape { jobs: batch::WIDE_JOBS, sources: batch::MOST_SOURCES, scan: true };
+        let pass = make_from(&warp.device, &shape.source()).expect("chunked SCAN_BODY must compile on WARP");
+        const BUDGET: u32 = 1 << 27;
+        let (src_buf, src_ptr, src_gpu) = warp.shared_buffer(64 << 10);
+        for i in 0..130usize {
+            // Mesh records: `(groups, 0, 0)` (ONE_DIM -> `(groups, 1, 1)`, cost = groups * 128).
+            let groups = if i == 0 { 10u32 } else { ((i % 7) as u32 + 1) * 100 };
+            for (w, word) in [groups, 0, 0].into_iter().enumerate() {
+                // SAFETY: 130 * 12 bytes fits comfortably in 64 KiB.
+                unsafe { src_ptr.cast::<u32>().add(i * 3 + w).write_volatile(word) };
+            }
+        }
+        let gpus = [src_gpu; batch::MOST_SOURCES];
+        let ids = [1u64; 1];
+
+        for &(count, left) in &[(0usize, BUDGET), (1, BUDGET), (64, BUDGET), (65, BUDGET), (130, 128 * 25_000)] {
+            let (_budget, budget_ptr, budget_gpu) = warp.shared_buffer(256);
+            let (back, back_ptr, _) = warp.shared_buffer(64 << 10);
+            let (_table, table_ptr, table_gpu) = warp.shared_buffer(shape.table());
+            let dst = warp.default_uav(64 << 10);
+            // SAFETY: mapped buffers before execution.
+            unsafe {
+                std::ptr::write_bytes(budget_ptr, 0, 256);
+                budget_ptr.cast::<u32>().write_volatile(BUDGET - left);
+            }
+            batch::record(&pass, shape, &warp.list, None, (&dst, D3D12_RESOURCE_STATE_COMMON), budget_gpu, &gpus, table_gpu);
+            // SAFETY: mapped table before execution.
+            let mut table = unsafe { batch::Table::with_jobs(table_ptr, 0, &ids, shape.jobs) };
+            for i in 0..count {
+                let at = table.place(1, (i * 12) as u64, 10);
+                assert_eq!(at, Some(i as u64 * u64::from(batch::SLOT)));
+            }
+            if count > 0 {
+                // SAFETY: open list; `dst` is readable as indirect arguments.
+                unsafe {
+                    warp.list.ResourceBarrier(&[transition(&dst, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                    warp.list.CopyBufferRegion(&back, 0, &dst, 0, count as u64 * u64::from(batch::SLOT));
+                }
+            }
+            warp.submit_and_wait();
+
+            let mut at = 0u32;
+            let mut gone = false;
+            let (mut refused, mut largest_asked, mut all_asked) = (0u32, 0u32, 0u32);
+            for i in 0..count {
+                let groups = if i == 0 { 10u32 } else { ((i % 7) as u32 + 1) * 100 };
+                let cost = groups * 128;
+                largest_asked = largest_asked.max(groups);
+                all_asked += groups;
+                let fits = cost == 0 || (!gone && at + cost <= left);
+                if cost > 0 && !fits {
+                    gone = true;
+                    refused += 1;
+                }
+                if fits {
+                    at += cost;
+                }
+                // SAFETY: list completed; read back 3 mesh words.
+                let out: Vec<u32> = (0..3).map(|w| unsafe { back_ptr.cast::<u32>().add(i * 8 + w).read_volatile() }).collect();
+                let want = if fits { [groups, 1, 1] } else { [0, 0, 0] };
+                assert_eq!(out, want, "count={count} left={left} record={i}");
+            }
+            // SAFETY: list completed; read back budget words.
+            let words: Vec<u32> = (0..5).map(|w| unsafe { budget_ptr.cast::<u32>().add(w).read_volatile() }).collect();
+            let spent = if count == 0 { BUDGET - left } else if gone { BUDGET } else { BUDGET - left + at };
+            assert_eq!(words, [spent, largest_asked, all_asked, refused, 0], "count={count} left={left}");
+        }
+        let _ = src_buf;
     }
 
     #[test]

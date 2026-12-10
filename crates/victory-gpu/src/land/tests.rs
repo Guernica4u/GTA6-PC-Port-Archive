@@ -360,7 +360,8 @@ fn landings_beside_the_title_and_its_refreshes_lose_nothing() {
 fn view_threads_scales_on_high_core_cpus_and_honors_override() {
     assert_eq!(view_threads(false, None, Some(8)), 4);
     assert_eq!(view_threads(false, None, Some(12)), 6);
-    assert_eq!(view_threads(false, None, Some(32)), 6);
+    assert_eq!(view_threads(false, None, Some(24)), 8);
+    assert_eq!(view_threads(false, None, Some(32)), 8);
     assert_eq!(view_threads(false, None, None), 4);
     assert_eq!(view_threads(true, None, Some(4)), 6);
     assert_eq!(view_threads(false, Some("2"), Some(32)), 2);

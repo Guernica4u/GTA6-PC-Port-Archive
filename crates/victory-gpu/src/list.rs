@@ -1045,10 +1045,71 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             .filter_map(|b| host_barrier(list, b))
             .collect();
         // Buffers have host copies, not resources the barrier can name:
-        // a barrier on one waits for every shader write before it.
-        if barriers.iter().any(|b| {
-            b.kind != 1 && !b.first.is_null() && crate::resource::buffer_bytes(b.first).is_some()
-        }) {
+        // target individual shadow buffers via Enhanced Barriers when possible,
+        // skipping pure read-to-read buffer transitions, and falling back to a
+        // global UAV barrier only when shadows cannot be resolved.
+        let use_enh_buf = enhanced() && list.list.has_enhanced();
+        let mut need_uav_fallback = false;
+        let mut seen_bufs: Vec<usize> = Vec::new();
+        for b in barriers {
+            if b.kind == 1 || b.first.is_null() {
+                continue;
+            }
+            let Some((ptr, len)) = crate::resource::buffer_bytes(b.first) else {
+                continue;
+            };
+            // Pure read-to-read legacy buffer transition requires no GPU flush.
+            if b.kind == 0 {
+                // VERTEX_AND_CONSTANT_BUFFER | INDEX_BUFFER | DEPTH_READ |
+                // NON_PIXEL_SRV | PIXEL_SRV | INDIRECT_ARGUMENT | COPY_SOURCE | RESOLVE_SOURCE.
+                const READ_ONLY_BITS: u32 = 0x1 | 0x2 | 0x20 | 0x40 | 0x80 | 0x200 | 0x800 | 0x2000;
+                let before = (b.second >> 32) as u32;
+                let after = b.last as u32;
+                if before != 0
+                    && after != 0
+                    && (before & !READ_ONLY_BITS) == 0
+                    && (after & !READ_ONLY_BITS) == 0
+                {
+                    continue;
+                }
+            }
+            if use_enh_buf
+                && let Some(shadows) = crate::shadow::barrier_shadows(ptr as u64, len)
+            {
+                use windows::Win32::Graphics::Direct3D12::*;
+                let mut all_ok = true;
+                for sh in &shadows {
+                    let raw = windows::core::Interface::as_raw(&sh.buffer) as usize;
+                    if seen_bufs.contains(&raw) {
+                        continue;
+                    }
+                    seen_bufs.push(raw);
+                    list.keep(&sh.buffer);
+                    let buf_b = D3D12_BUFFER_BARRIER {
+                        SyncBefore: D3D12_BARRIER_SYNC_ALL_SHADING | D3D12_BARRIER_SYNC_COPY,
+                        SyncAfter: D3D12_BARRIER_SYNC_ALL_SHADING
+                            | D3D12_BARRIER_SYNC_COPY
+                            | D3D12_BARRIER_SYNC_EXECUTE_INDIRECT,
+                        AccessBefore: D3D12_BARRIER_ACCESS_COMMON,
+                        AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
+                        // SAFETY: borrowed COM pointer kept alive by `list.keep(&sh.buffer)`.
+                        pResource: std::mem::ManuallyDrop::new(unsafe { std::mem::transmute_copy(&sh.buffer) }),
+                        Offset: 0,
+                        Size: u64::MAX,
+                    };
+                    // SAFETY: open command list and host buffer kept alive on `list`.
+                    if !unsafe { list.list.buffer_barrier(buf_b) } {
+                        all_ok = false;
+                        break;
+                    }
+                }
+                if all_ok {
+                    continue;
+                }
+            }
+            need_uav_fallback = true;
+        }
+        if need_uav_fallback {
             host.push(UAV_BARRIER);
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
@@ -1071,24 +1132,97 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
     0
 }
 
+/// Outcome of [`ensure_state_detail`]: whether an inline transition was
+/// recorded (`Changed(prev)`), a list-start prelude transition was scheduled
+/// (`FirstUse`), the texture was already in the requested state (`Same(state)`),
+/// or no move occurred (`Skipped`).
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StateMove {
+    Changed(u32),
+    FirstUse,
+    Same(u32),
+    Skipped,
+}
+
+/// Moves a title texture's host copy to `state` in the list, if needed,
+/// returning the detailed transition outcome.
+#[cfg(windows)]
+pub(crate) fn ensure_state_detail(list: &crate::host::HostList, resource: This, state: u32) -> StateMove {
+    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATES as State;
+    match list.transition_detail(resource, state) {
+        crate::host::StateTransition::Changed(texture, before) => {
+            let Some(state) = list.legal_state_for(texture, state) else {
+                return StateMove::Changed(before);
+            };
+            let barrier = crate::host::transition(texture, State(before as i32), State(state as i32));
+            // SAFETY: an open list and a live texture (the list's states hold
+            // it).
+            unsafe { list.list.barriers(&[barrier]) };
+            StateMove::Changed(before)
+        }
+        crate::host::StateTransition::FirstUse => StateMove::FirstUse,
+        crate::host::StateTransition::Same(cur) => StateMove::Same(cur),
+        crate::host::StateTransition::Skipped => StateMove::Skipped,
+    }
+}
+
+/// Moves a title texture's host copy to `state` in the list, if needed,
+/// establishing `initial` as its prelude entry state when `resource` has not
+/// yet been touched on this list and `work_recorded()` is already true.
+#[cfg(windows)]
+pub(crate) fn ensure_state_from_initial(
+    list: &crate::host::HostList,
+    resource: This,
+    initial: u32,
+    state: u32,
+) -> StateMove {
+    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATES as State;
+    match list.transition_from_initial(resource, initial, state) {
+        crate::host::StateTransition::Changed(texture, before) => {
+            let Some(state) = list.legal_state_for(texture, state) else {
+                return StateMove::Changed(before);
+            };
+            let barrier = crate::host::transition(texture, State(before as i32), State(state as i32));
+            // SAFETY: an open list and a live texture (the list's states hold it).
+            unsafe { list.list.barriers(&[barrier]) };
+            StateMove::Changed(before)
+        }
+        crate::host::StateTransition::FirstUse => StateMove::FirstUse,
+        crate::host::StateTransition::Same(cur) => StateMove::Same(cur),
+        crate::host::StateTransition::Skipped => StateMove::Skipped,
+    }
+}
+
 /// Moves a title texture's host copy to `state` in the list, if needed,
 /// returning the previous host state when a legacy transition was recorded.
 #[cfg(windows)]
+#[allow(dead_code)]
 pub(crate) fn ensure_state_from(list: &crate::host::HostList, resource: This, state: u32) -> Option<u32> {
-    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATES as State;
-    let (texture, before) = list.transition(resource, state)?;
-    let state = crate::host::legal_state(texture, state);
-    let barrier = crate::host::transition(texture, State(before as i32), State(state as i32));
-    // SAFETY: an open list and a live texture (the list's states hold
-    // it).
-    unsafe { list.list.barriers(&[barrier]) };
-    Some(before)
+    match ensure_state_detail(list, resource, state) {
+        StateMove::Changed(before) => Some(before),
+        _ => None,
+    }
 }
 
 /// Moves a title texture's host copy to `state` in the list, if needed.
 #[cfg(windows)]
 pub(crate) fn ensure_state(list: &crate::host::HostList, resource: This, state: u32) {
     let _ = ensure_state_from(list, resource, state);
+}
+
+/// Moves a title texture's host copy to exact `state` in the list (disabling
+/// the combinable read-only superset fast-path for external SDKs like FSR/DLSS).
+#[cfg(windows)]
+pub(crate) fn ensure_state_exact(list: &crate::host::HostList, resource: This, state: u32) {
+    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATES as State;
+    if let crate::host::StateTransition::Changed(texture, before) = list.transition_exact_detail(resource, state)
+        && let Some(state) = list.legal_state_for(texture, state)
+    {
+        let barrier = crate::host::transition(texture, State(before as i32), State(state as i32));
+        // SAFETY: an open list and a live texture (the list's states hold it).
+        unsafe { list.list.barriers(&[barrier]) };
+    }
 }
 
 #[cfg(windows)]
@@ -1220,7 +1354,7 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
             #[cfg(feature = "diagnostics")]
             list.note_op(|| format!("copy resource {src:?} to {dst:?}"));
             // SAFETY: an open list and live textures.
-            unsafe { list.list.CopyResource(to, from) };
+            unsafe { list.list.list_for_copy_texture().CopyResource(to, from) };
             if crate::resource::is_linear_2d_capture_rt(dst) {
                 list.texture_written(dst);
             }
@@ -1447,7 +1581,7 @@ extern "system" fn copy_texture_region(
         // SAFETY: an open list; both locations in the host's layout, naming
         // live resources; the box is the title's (same layout).
         unsafe {
-            list.list.CopyTextureRegion(
+            list.list.list_for_copy_texture().CopyTextureRegion(
                 (&raw const to_location).cast(),
                 x,
                 y,
@@ -1557,6 +1691,7 @@ fn read_back(
     // the list keeps until it is reset; the box is the title's.
     unsafe {
         list.list
+            .list_for_copy_texture()
             .CopyTextureRegion((&raw const to).cast(), 0, 0, 0, (&raw const from).cast(), host_box)
     };
     list.defer_read_back(buffer, data, [row as usize, rows as usize, pitch as usize]);
@@ -1593,11 +1728,8 @@ extern "system" fn resolve(
         )
     {
         use windows::Win32::Foundation::RECT;
-        use windows::Win32::Graphics::Direct3D12::{
-            D3D12_RESOLVE_MODE_AVERAGE, ID3D12GraphicsCommandList1,
-        };
+        use windows::Win32::Graphics::Direct3D12::D3D12_RESOLVE_MODE_AVERAGE;
         use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
-        use windows::core::Interface;
         const RESOLVE_DEST: u32 = 0x1000;
         const RESOLVE_SOURCE: u32 = 0x2000;
         if unlike(dst, src) {
@@ -1620,8 +1752,9 @@ extern "system" fn resolve(
             let format = if crate::resource::stands_in(dst) { a.Format } else { DXGI_FORMAT(format as i32) };
             if (a.Width, a.Height) == (b.Width, b.Height) {
                 list.list
+                    .list_for_copy_texture()
                     .ResolveSubresource(to, dst_sub, from, src_sub, format);
-            } else if let Ok(list1) = list.list.cast::<ID3D12GraphicsCommandList1>() {
+            } else if let Some(list1) = list.list.list1_for_copy_texture() {
                 // The console clips a larger source to the destination.
                 let rect = RECT {
                     left: 0,
@@ -1697,7 +1830,7 @@ extern "system" fn clear_rtv(
                     State(RENDER_TARGET as i32),
                 )]);
             }
-            list.list.ClearRenderTargetView(rtv, color, rects);
+            list.list.list_for_clear_target().ClearRenderTargetView(rtv, color, rects);
         }
     }
     #[cfg(not(windows))]
@@ -1747,6 +1880,7 @@ extern "system" fn clear_dsv(
         // SAFETY: an open list, a fresh view of a live texture.
         unsafe {
             list.list
+                .list_for_clear_target()
                 .ClearDepthStencilView(dsv, D3D12_CLEAR_FLAGS(flags as i32 & 3), depth, stencil, rects)
         };
     }
@@ -2769,9 +2903,10 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
         let mut split_items: Option<Vec<groups::Item>> = None;
         if let Some(raw) = items.as_deref() {
             use windows::Win32::Graphics::Direct3D12::*;
-            const RENDER_TARGET: u32 = 0x4;
             const UNORDERED_ACCESS: u32 = 0x8;
             const SHADER_READ: u32 = 0x40 | 0x80; // NON_PIXEL_SHADER_RESOURCE | PIXEL_SHADER_RESOURCE
+            let compute = list.list.is_compute();
+            let shader_read = SHADER_READ;
             let is_uav_layout = |layout: u32| {
                 layout == D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS.0 as u32
                     || layout == D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_UNORDERED_ACCESS.0 as u32
@@ -2792,8 +2927,73 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
             let split_depth = groups::on() && groups::targets() && enhanced();
             let split_rt = split_depth;
             let split_uav = groups::on() && enhanced();
+            static SPLIT_BUF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let split_buf = split_uav
+                && list.list.has_enhanced()
+                && *SPLIT_BUF.get_or_init(|| {
+                    std::env::var_os("VICTORY_SPLIT_BUFFER_BARRIERS").is_none_or(|v| v != "0")
+                });
+            let mut seen_bufs: Vec<(usize, groups::Scopes)> = Vec::new();
+            // Whole-resource texture transitions already emitted in this
+            // `barrier_groups` call: `(copy_ptr, kind)` where kind is
+            // 1 = UAV->read, 2 = COPY_DEST->*, 3 = read->UAV, 4 = RT->*, 5 = DEPTH->*.
+            // Multi-subresource barriers for the same texture (e.g. mips 0..N
+            // of a pyramid) hit `StateMove::Same` after mip 0 transitions all
+            // subresources and would otherwise fall through to a global barrier.
+            let mut done_tex: Vec<(usize, u8)> = Vec::new();
             for (i, item) in raw.iter().enumerate() {
-                if yt_open
+                if split_buf
+                    && let groups::Item::Buffer(bb) = item
+                    && !bb.resource.is_null()
+                    && crate::resource::is_resource(bb.resource)
+                    && let Some((ptr, len)) = crate::resource::buffer_bytes(bb.resource)
+                    && let Some(Ok(v)) = groups::plan_buffer_scopes(bb.scopes)
+                    && let Some(shadows) = crate::shadow::barrier_shadows(ptr as u64, len)
+                {
+                    let mut all_ok = true;
+                    #[cfg(feature = "diagnostics")]
+                    let mut emitted = 0u64;
+                    for sh in &shadows {
+                        let key = (windows::core::Interface::as_raw(&sh.buffer) as usize, v);
+                        if seen_bufs.contains(&key) {
+                            continue;
+                        }
+                        seen_bufs.push(key);
+                        list.keep(&sh.buffer);
+                        let buf_b = D3D12_BUFFER_BARRIER {
+                            SyncBefore: D3D12_BARRIER_SYNC(v.sync_before as i32),
+                            SyncAfter: D3D12_BARRIER_SYNC(v.sync_after as i32),
+                            AccessBefore: D3D12_BARRIER_ACCESS(v.access_before as i32),
+                            AccessAfter: D3D12_BARRIER_ACCESS(v.access_after as i32),
+                            // SAFETY: borrowed COM pointer kept alive by `list.keep(&sh.buffer)`; `ManuallyDrop` prevents release.
+                            pResource: std::mem::ManuallyDrop::new(unsafe { std::mem::transmute_copy(&sh.buffer) }),
+                            Offset: 0,
+                            Size: u64::MAX,
+                        };
+                        // SAFETY: open command list and host buffer kept alive on `list`.
+                        if !unsafe { list.list.buffer_barrier(buf_b) } {
+                            all_ok = false;
+                            break;
+                        }
+                        #[cfg(feature = "diagnostics")]
+                        {
+                            emitted += 1;
+                        }
+                    }
+                    if all_ok {
+                        #[cfg(feature = "diagnostics")]
+                        if emitted > 0 {
+                            groups::note_buf_targeted(emitted);
+                        }
+                        let edited = split_items.get_or_insert_with(|| raw.to_vec());
+                        if let groups::Item::Buffer(dst) = &mut edited[i] {
+                            dst.scopes = groups::strip_buffer(dst.scopes);
+                        }
+                    }
+                    continue;
+                }
+                if !compute
+                    && yt_open
                     && let groups::Item::Texture(tb) = item
                     && tb.scopes.access_before & groups::access::RENDER_TARGET != 0
                     && !tb.resource.is_null()
@@ -2807,6 +3007,7 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
                     && crate::resource::twin(tb.resource).is_none()
                     && let Some(copy) = crate::resource::made_copy(tb.resource)
                 {
+                    let copy_key = std::sync::Arc::as_ptr(&copy) as usize;
                     if tb.scopes.access_before & groups::access::UNORDERED_ACCESS != 0
                         && tb.scopes.access_after & (groups::access::WRITES | groups::access::TARGET_WRITES) == 0
                         && (tb.scopes.access_after
@@ -2827,9 +3028,35 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
                         } else {
                             SHADER_READ
                         };
-                        let prev = ensure_state_from(list, tb.resource, target_state);
+                        let mv = if split_uav
+                            && copy.flags() & 0x4 != 0
+                            && texture_kind(tb.resource) == groups::Texture::Plain
+                        {
+                            ensure_state_from_initial(list, tb.resource, UNORDERED_ACCESS, target_state)
+                        } else {
+                            ensure_state_detail(list, tb.resource, target_state)
+                        };
+                        let concrete_read_after = if tb.scopes.access_after == groups::access::COMMON {
+                            tb.scopes.sync_after != groups::sync::NONE
+                                && (tb.layout_after == D3D12_BARRIER_LAYOUT_SHADER_RESOURCE.0 as u32
+                                    || tb.layout_after == D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_SHADER_RESOURCE.0 as u32
+                                    || tb.layout_after == D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_SHADER_RESOURCE.0 as u32
+                                    || tb.layout_after == D3D12_BARRIER_LAYOUT_COPY_SOURCE.0 as u32
+                                    || tb.layout_after == D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_COPY_SOURCE.0 as u32
+                                    || tb.layout_after == D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_COPY_SOURCE.0 as u32
+                                    || tb.layout_after == D3D12_BARRIER_LAYOUT_GENERIC_READ.0 as u32
+                                    || tb.layout_after == D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_GENERIC_READ.0 as u32
+                                    || tb.layout_after == D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_GENERIC_READ.0 as u32)
+                        } else {
+                            tb.scopes.access_after
+                                & !(groups::access::SHADER_RESOURCE | groups::access::COPY_SOURCE)
+                                == 0
+                        };
+                        let uav_transitioned = matches!(mv, StateMove::Changed(UNORDERED_ACCESS))
+                            || (matches!(mv, StateMove::FirstUse) && !list.list.work_recorded())
+                            || (matches!(mv, StateMove::Same(s) if s == target_state) && done_tex.contains(&(copy_key, 1)));
                         if split_uav
-                            && prev == Some(UNORDERED_ACCESS)
+                            && uav_transitioned
                             && texture_kind(tb.resource) == groups::Texture::Plain
                             && tb.scopes.sync_before != groups::sync::NONE
                             && (tb.scopes.sync_before | tb.scopes.sync_after) & groups::sync::SPLIT == 0
@@ -2837,25 +3064,185 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
                             && tb.scopes.access_before
                                 & (groups::access::TARGET_WRITES | groups::access::COPY_DEST | groups::access::STREAM_OUTPUT)
                                 == 0
-                            && tb.scopes.access_after != 0
-                            && tb.scopes.access_after
-                                & !(groups::access::SHADER_RESOURCE | groups::access::COPY_SOURCE)
-                                == 0
+                            && concrete_read_after
                             && (tb.scopes.access_after & groups::access::SHADER_RESOURCE == 0
                                 || (target_state & SHADER_READ) == SHADER_READ)
                             && (tb.scopes.access_after & groups::access::COPY_SOURCE == 0
                                 || (target_state & COPY_SOURCE) != 0)
                         {
+                            if !done_tex.contains(&(copy_key, 1)) {
+                                done_tex.push((copy_key, 1));
+                            }
                             let edited = split_items.get_or_insert_with(|| raw.to_vec());
                             if let groups::Item::Texture(dst) = &mut edited[i] {
                                 dst.scopes = groups::strip_uav_write(dst.scopes);
                             }
                         }
-                    } else if split_rt
-                        && tb.scopes.access_before & groups::access::RENDER_TARGET != 0
-                        && tb.scopes.access_after & (groups::access::WRITES | groups::access::TARGET_WRITES) == 0
+                    } else if split_uav
+                        && tb.scopes.access_before == groups::access::UNORDERED_ACCESS
+                        && (tb.scopes.access_after == groups::access::UNORDERED_ACCESS
+                            || (tb.scopes.access_after == groups::access::COMMON
+                                && tb.scopes.sync_after != groups::sync::NONE
+                                && is_uav_layout(tb.layout_after)))
+                        && tb.scopes.sync_before != groups::sync::NONE
+                        && tb.scopes.sync_after != groups::sync::NONE
+                        && (tb.scopes.sync_before | tb.scopes.sync_after) & groups::sync::SPLIT == 0
+                        && copy.flags() & 0x4 != 0
+                        && texture_kind(tb.resource) == groups::Texture::Plain
+                    {
+                        ensure_state(list, tb.resource, UNORDERED_ACCESS);
+                        list.keep(&copy.texture);
+                        // Under enhanced barriers, emit a stage-scoped enhanced global
+                        // UAV barrier so it merges into one `list7.Barrier` call with
+                        // adjacent buffer/global barriers instead of forcing `Rec::flush`
+                        // to issue both `ResourceBarrier` (legacy UAV) and `list7.Barrier`.
+                        let emitted_enhanced = enhanced()
+                            && list.list.has_enhanced()
+                            && {
+                                let g = D3D12_GLOBAL_BARRIER {
+                                    SyncBefore: D3D12_BARRIER_SYNC(tb.scopes.sync_before as i32),
+                                    SyncAfter: D3D12_BARRIER_SYNC(tb.scopes.sync_after as i32),
+                                    AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                                    AccessAfter: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                                };
+                                // SAFETY: open list; stage-scoped UAV->UAV global barrier is
+                                // a strict superset of a single-texture legacy UAV barrier.
+                                unsafe { list.list.global(&g) }
+                            };
+                        if !emitted_enhanced {
+                            let uav_b = Barrier {
+                                first: windows::core::Interface::as_raw(&copy.texture).cast_const().cast(),
+                                ..UAV_BARRIER
+                            };
+                            // SAFETY: `Barrier` and `D3D12_RESOURCE_BARRIER` share layout; `copy.texture` is kept on `list`.
+                            let d3d_b = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(uav_b) };
+                            // SAFETY: an open command list and a live host texture.
+                            unsafe { list.list.barriers(&[d3d_b]) };
+                        }
+                        let edited = split_items.get_or_insert_with(|| raw.to_vec());
+                        if let groups::Item::Texture(dst) = &mut edited[i] {
+                            dst.scopes = groups::strip_uav_write(dst.scopes);
+                        }
+                    } else if split_uav
+                        && tb.scopes.access_before == groups::access::COPY_DEST
+                        && tb.scopes.sync_before != groups::sync::NONE
+                        && tb.scopes.sync_after != groups::sync::NONE
+                        && (tb.scopes.sync_before | tb.scopes.sync_after) & groups::sync::SPLIT == 0
+                        && texture_kind(tb.resource) == groups::Texture::Plain
+                    {
+                        let target_state = if tb.scopes.access_after == groups::access::UNORDERED_ACCESS
+                            || (tb.scopes.access_after == groups::access::COMMON && is_uav_layout(tb.layout_after))
+                        {
+                            (copy.flags() & 0x4 != 0).then_some(UNORDERED_ACCESS)
+                        } else if tb.scopes.access_after
+                            & (groups::access::WRITES | groups::access::TARGET_WRITES)
+                            == 0
+                        {
+                            if tb.scopes.access_after == groups::access::COMMON {
+                                let desired = if tb.layout_after == D3D12_BARRIER_LAYOUT_SHADER_RESOURCE.0 as u32
+                                    || tb.layout_after == D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_SHADER_RESOURCE.0 as u32
+                                    || tb.layout_after == D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_SHADER_RESOURCE.0 as u32
+                                {
+                                    shader_read
+                                } else if tb.layout_after == D3D12_BARRIER_LAYOUT_COPY_SOURCE.0 as u32
+                                    || tb.layout_after == D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_COPY_SOURCE.0 as u32
+                                    || tb.layout_after == D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_COPY_SOURCE.0 as u32
+                                {
+                                    COPY_SOURCE
+                                } else if tb.layout_after == D3D12_BARRIER_LAYOUT_GENERIC_READ.0 as u32
+                                    || tb.layout_after == D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_GENERIC_READ.0 as u32
+                                    || tb.layout_after == D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_GENERIC_READ.0 as u32
+                                {
+                                    shader_read | COPY_SOURCE
+                                } else {
+                                    0
+                                };
+                                (desired != 0 && crate::host::legal_for(copy.flags(), desired) == desired)
+                                    .then_some(desired)
+                            } else if tb.scopes.access_after
+                                & !(groups::access::SHADER_RESOURCE | groups::access::COPY_SOURCE)
+                                == 0
+                            {
+                                let want_copy = tb.scopes.access_after & groups::access::COPY_SOURCE != 0;
+                                let want_srv = tb.scopes.access_after & groups::access::SHADER_RESOURCE != 0;
+                                let desired = match (want_srv, want_copy) {
+                                    (true, true) => shader_read | COPY_SOURCE,
+                                    (true, false) => shader_read,
+                                    (false, true) => COPY_SOURCE,
+                                    (false, false) => 0,
+                                };
+                                (desired != 0 && crate::host::legal_for(copy.flags(), desired) == desired)
+                                    .then_some(desired)
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
+                        if let Some(target_state) = target_state {
+                            let mv = ensure_state_from_initial(list, tb.resource, COPY_DEST, target_state);
+                            let copy_transitioned = matches!(mv, StateMove::Changed(COPY_DEST))
+                                || (target_state != UNORDERED_ACCESS
+                                    && matches!(mv, StateMove::FirstUse)
+                                    && !list.list.work_recorded())
+                                || (matches!(mv, StateMove::Same(s) if s == target_state) && done_tex.contains(&(copy_key, 2)));
+                            if copy_transitioned {
+                                if !done_tex.contains(&(copy_key, 2)) {
+                                    done_tex.push((copy_key, 2));
+                                }
+                                let edited = split_items.get_or_insert_with(|| raw.to_vec());
+                                if let groups::Item::Texture(dst) = &mut edited[i] {
+                                    dst.scopes = groups::strip_copy_dest(dst.scopes);
+                                }
+                            }
+                        }
+                    } else if split_uav
+                        && copy.flags() & 0x4 != 0
                         && texture_kind(tb.resource) == groups::Texture::Plain
                         && tb.scopes.sync_before != groups::sync::NONE
+                        && tb.scopes.sync_after != groups::sync::NONE
+                        && (tb.scopes.sync_before | tb.scopes.sync_after) & groups::sync::SPLIT == 0
+                        && tb.scopes.access_before != groups::access::COMMON
+                        && tb.scopes.access_before & groups::access::NO_ACCESS == 0
+                        && tb.scopes.access_before
+                            & !(groups::access::SHADER_RESOURCE | groups::access::COPY_SOURCE)
+                            == 0
+                        && (tb.scopes.access_after == groups::access::UNORDERED_ACCESS
+                            || (tb.scopes.access_after == groups::access::COMMON && is_uav_layout(tb.layout_after)))
+                    {
+                        let want_srv = tb.scopes.access_before & groups::access::SHADER_RESOURCE != 0;
+                        let want_copy = tb.scopes.access_before & groups::access::COPY_SOURCE != 0;
+                        let expected_before = match (want_srv, want_copy) {
+                            (true, true) => shader_read | COPY_SOURCE,
+                            (true, false) => shader_read,
+                            (false, true) => COPY_SOURCE,
+                            (false, false) => 0,
+                        };
+                        if expected_before != 0
+                            && crate::host::legal_for(copy.flags(), expected_before) == expected_before
+                        {
+                            let mv = ensure_state_from_initial(list, tb.resource, expected_before, UNORDERED_ACCESS);
+                            let read_transitioned = matches!(mv, StateMove::Changed(prev) if prev != UNORDERED_ACCESS)
+                                || (matches!(mv, StateMove::FirstUse) && !list.list.work_recorded())
+                                || (matches!(mv, StateMove::Same(UNORDERED_ACCESS)) && done_tex.contains(&(copy_key, 3)));
+                            if read_transitioned {
+                                if !done_tex.contains(&(copy_key, 3)) {
+                                    done_tex.push((copy_key, 3));
+                                }
+                                let edited = split_items.get_or_insert_with(|| raw.to_vec());
+                                if let groups::Item::Texture(dst) = &mut edited[i] {
+                                    dst.scopes = groups::strip_read_before(
+                                        dst.scopes,
+                                        groups::access::SHADER_RESOURCE | groups::access::COPY_SOURCE,
+                                    );
+                                }
+                            }
+                        }
+                    } else if split_rt
+                        && tb.scopes.access_before & groups::access::RENDER_TARGET != 0
+                        && texture_kind(tb.resource) == groups::Texture::Plain
+                        && tb.scopes.sync_before != groups::sync::NONE
+                        && tb.scopes.sync_after != groups::sync::NONE
                         && (tb.scopes.sync_before | tb.scopes.sync_after) & groups::sync::SPLIT == 0
                         && tb.scopes.access_before & groups::access::NO_ACCESS == 0
                         && tb.scopes.access_before
@@ -2866,18 +3253,64 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
                                 | groups::access::STREAM_OUTPUT)
                             == 0
                     {
-                        let target_state = if tb.scopes.access_after == groups::access::SHADER_RESOURCE
-                            && crate::host::legal_for(copy.flags(), SHADER_READ) == SHADER_READ
+                        let target_state = if tb.scopes.access_after == groups::access::UNORDERED_ACCESS
+                            || (tb.scopes.access_after == groups::access::COMMON && is_uav_layout(tb.layout_after))
                         {
-                            Some(SHADER_READ)
-                        } else if tb.scopes.access_after == groups::access::COPY_SOURCE {
-                            Some(COPY_SOURCE)
+                            (copy.flags() & 0x4 != 0).then_some(UNORDERED_ACCESS)
+                        } else if tb.scopes.access_after == groups::access::COPY_DEST {
+                            Some(COPY_DEST)
+                        } else if tb.scopes.access_after
+                            & (groups::access::WRITES | groups::access::TARGET_WRITES)
+                            == 0
+                        {
+                            if tb.scopes.access_after == groups::access::COMMON {
+                                let desired = if tb.layout_after == D3D12_BARRIER_LAYOUT_SHADER_RESOURCE.0 as u32
+                                    || tb.layout_after == D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_SHADER_RESOURCE.0 as u32
+                                    || tb.layout_after == D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_SHADER_RESOURCE.0 as u32
+                                {
+                                    shader_read
+                                } else if tb.layout_after == D3D12_BARRIER_LAYOUT_COPY_SOURCE.0 as u32
+                                    || tb.layout_after == D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_COPY_SOURCE.0 as u32
+                                    || tb.layout_after == D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_COPY_SOURCE.0 as u32
+                                {
+                                    COPY_SOURCE
+                                } else if tb.layout_after == D3D12_BARRIER_LAYOUT_GENERIC_READ.0 as u32
+                                    || tb.layout_after == D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_GENERIC_READ.0 as u32
+                                    || tb.layout_after == D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_GENERIC_READ.0 as u32
+                                {
+                                    shader_read | COPY_SOURCE
+                                } else {
+                                    0
+                                };
+                                (desired != 0 && crate::host::legal_for(copy.flags(), desired) == desired)
+                                    .then_some(desired)
+                            } else if tb.scopes.access_after
+                                & !(groups::access::SHADER_RESOURCE | groups::access::COPY_SOURCE)
+                                == 0
+                            {
+                                let want_copy = tb.scopes.access_after & groups::access::COPY_SOURCE != 0;
+                                let want_srv = tb.scopes.access_after & groups::access::SHADER_RESOURCE != 0;
+                                let desired = match (want_srv, want_copy) {
+                                    (true, true) => shader_read | COPY_SOURCE,
+                                    (true, false) => shader_read,
+                                    (false, true) => COPY_SOURCE,
+                                    (false, false) => 0,
+                                };
+                                (desired != 0 && crate::host::legal_for(copy.flags(), desired) == desired)
+                                    .then_some(desired)
+                            } else {
+                                None
+                            }
                         } else {
                             None
                         };
-                        if let Some(target_state) = target_state
-                            && ensure_state_from(list, tb.resource, target_state) == Some(RENDER_TARGET)
-                        {
+                        if let Some(target_state) = target_state {
+                            // Render targets are only ever written after
+                            // `ensure_state(..., RENDER_TARGET)` (`OMSetRenderTargets`
+                            // / `ClearRenderTargetView`), so transitioning here
+                            // (inline or via list prelude across lists, just like
+                            // `split_depth`) covers the texture's RT write hazard.
+                            ensure_state(list, tb.resource, target_state);
                             let edited = split_items.get_or_insert_with(|| raw.to_vec());
                             if let groups::Item::Texture(dst) = &mut edited[i] {
                                 dst.scopes = groups::strip_rt_write(dst.scopes);
@@ -2888,10 +3321,24 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
                             || is_uav_layout(tb.layout_after))
                         && copy.flags() & 0x4 != 0
                     {
-                        let prev = ensure_state_from(list, tb.resource, UNORDERED_ACCESS);
+                        let mv = ensure_state_detail(list, tb.resource, UNORDERED_ACCESS);
+                        let read_transitioned = match mv {
+                            StateMove::Changed(prev_state) => {
+                                prev_state != UNORDERED_ACCESS
+                                    && (tb.scopes.access_before & groups::access::SHADER_RESOURCE == 0
+                                        || (prev_state & shader_read) != 0)
+                                    && (tb.scopes.access_before & groups::access::COPY_SOURCE == 0
+                                        || (prev_state & COPY_SOURCE) != 0)
+                            }
+                            StateMove::FirstUse => !list.list.work_recorded(),
+                            _ => false,
+                        };
+                        let uav_after_ok = tb.scopes.access_after == groups::access::UNORDERED_ACCESS
+                            || (tb.scopes.access_after == groups::access::COMMON
+                                && tb.scopes.sync_after != groups::sync::NONE
+                                && is_uav_layout(tb.layout_after));
                         if split_uav
-                            && let Some(prev_state) = prev
-                            && prev_state != UNORDERED_ACCESS
+                            && read_transitioned
                             && texture_kind(tb.resource) == groups::Texture::Plain
                             && tb.scopes.sync_before != groups::sync::NONE
                             && (tb.scopes.sync_before | tb.scopes.sync_after) & groups::sync::SPLIT == 0
@@ -2902,11 +3349,7 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
                             && tb.scopes.access_before
                                 & !(groups::access::SHADER_RESOURCE | groups::access::COPY_SOURCE)
                                 == 0
-                            && (tb.scopes.access_before & groups::access::SHADER_RESOURCE == 0
-                                || (prev_state & SHADER_READ) == SHADER_READ)
-                            && (tb.scopes.access_before & groups::access::COPY_SOURCE == 0
-                                || (prev_state & COPY_SOURCE) != 0)
-                            && tb.scopes.access_after == groups::access::UNORDERED_ACCESS
+                            && uav_after_ok
                         {
                             let edited = split_items.get_or_insert_with(|| raw.to_vec());
                             if let groups::Item::Texture(dst) = &mut edited[i] {

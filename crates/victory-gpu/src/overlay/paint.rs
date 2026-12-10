@@ -370,7 +370,7 @@ impl Painter {
         }
         let pitch = (w * 4).next_multiple_of(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT);
         let size = u64::from(pitch) * u64::from(h);
-        let (upload, data) = host.upload_buffer(size).ok_or_else(windows::core::Error::empty)?;
+        let (upload, data) = host.later_upload_buffer(size).ok_or_else(windows::core::Error::empty)?;
         // SAFETY: a mapped buffer of `size` bytes; rows within it.
         unsafe {
             for (row, pixels) in image.pixels.chunks_exact(w as usize).enumerate() {
@@ -465,7 +465,7 @@ impl Painter {
         }
         if self.uploads[slot].as_ref().is_none_or(|u| u.bytes < need) {
             let bytes = need.next_power_of_two().max(256 << 10);
-            let (buffer, data) = host.upload_buffer(bytes).ok_or_else(windows::core::Error::empty)?;
+            let (buffer, data) = host.later_upload_buffer(bytes).ok_or_else(windows::core::Error::empty)?;
             // (The slot's last frame has finished: its buffer can go.)
             self.uploads[slot] = Some(Upload { buffer, data, bytes });
         }

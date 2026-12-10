@@ -81,6 +81,10 @@ struct Sweeps {
     before: Option<Arc<Coming>>,
     /// The frame (by the presents so far) and what its lists were given.
     frame: Option<u64>,
+    /// Fast path: the first sweep handed out this frame, kept as an `Arc` so we
+    /// avoid inserting ~4,500 keys into `placed` or cloning them unless a second
+    /// list also asks in the same frame.
+    first_given: Option<Arc<Vec<Refresh>>>,
     placed: std::collections::HashSet<Key, std::hash::BuildHasherDefault<AddressHash>>,
 }
 
@@ -112,15 +116,29 @@ impl Sweeps {
         }
         if self.frame != Some(frame) {
             self.frame = Some(frame);
+            self.first_given = None;
             self.placed.clear();
             return self.pass(own).map(|pass| (pass, true));
         }
         own.map(|own| (own.clone(), false))
     }
 
-    /// Of `found`, what the frame's lists were not given yet.
-    fn rest(&mut self, found: &[Refresh]) -> Vec<Refresh> {
-        found.iter().filter(|r| self.placed.insert(key(r))).cloned().collect()
+    /// Of `found`, what the frame's lists were not given yet. When `first` is
+    /// true and this frame has not handed out any sweep yet, returns `found`
+    /// directly without hashing or cloning all ~4,500 entries; `placed` is
+    /// populated lazily only if a second list asks in the same frame.
+    fn take_rest(&mut self, heap: usize, first: bool, found: Arc<Vec<Refresh>>) -> Arc<Vec<Refresh>> {
+        if first && self.heap == heap && self.placed.is_empty() && self.first_given.is_none() {
+            self.first_given = Some(found.clone());
+            return found;
+        }
+        if let Some(prev) = self.first_given.take() {
+            self.placed.reserve(prev.len());
+            for r in prev.iter() {
+                self.placed.insert(key(r));
+            }
+        }
+        Arc::new(found.iter().filter(|r| self.placed.insert(key(r))).cloned().collect())
     }
 }
 
@@ -148,18 +166,18 @@ pub(crate) fn sweep(heap: usize, work: impl FnOnce() -> Vec<Refresh> + Send + 's
 
 /// The refreshes a list that picks views of the heap at `heap` is given as it
 /// is submitted. `own`: the pass it began, if it did.
-pub(crate) fn given(heap: usize, own: Option<&Arc<Coming>>) -> Vec<Refresh> {
+pub(crate) fn given(heap: usize, own: Option<&Arc<Coming>>) -> Arc<Vec<Refresh>> {
     let turn = {
         let mut sweeps = SWEEPS.lock().unwrap_or_else(|e| e.into_inner());
         sweeps.get_or_insert_with(Default::default).turn(SHOWN.load(Ordering::Relaxed), heap, own)
     };
     let Some((pass, first)) = turn else {
-        return Vec::new();
+        return Arc::new(Vec::new());
     };
     // (Not under the lock: lists that begin passes take it.)
     let found = pass.wait();
     let mut sweeps = SWEEPS.lock().unwrap_or_else(|e| e.into_inner());
-    let out = sweeps.get_or_insert_with(Default::default).rest(&found);
+    let out = sweeps.get_or_insert_with(Default::default).take_rest(heap, first, found);
     if first {
         GIVEN[0].fetch_add(1, Ordering::Relaxed);
         GIVEN[1].fetch_add(u64::from(own.is_none()), Ordering::Relaxed);
@@ -199,6 +217,9 @@ pub(crate) fn begin(work: impl FnOnce() -> Vec<Refresh> + Send + 'static) -> std
         let _aside = crate::timeline::span("beside: the heap's views");
         let found = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).unwrap_or_default();
         told.found(found);
+        // Run periodic hole audit AFTER waking any waiting `victory-submit` so
+        // `VirtualQuery` never sits on the submission critical path.
+        crate::watch::look_at_holes();
     });
     let thread = THREAD.get_or_init(|| {
         let (send, jobs) = std::sync::mpsc::channel::<Job>();
@@ -410,6 +431,22 @@ mod tests {
         // A pass over another heap: the old ones are none of its.
         sweeps.begun(9, &pass(None));
         assert!(sweeps.before.is_none());
+    }
+
+    #[test]
+    fn take_rest_reuses_arc_for_first_list_and_lazily_dedups_later_lists() {
+        let mut sweeps = Sweeps::default();
+        let one = pass(Some(Vec::new()));
+        sweeps.begun(7, &one);
+        let (p, first) = sweeps.turn(1, 7, None).unwrap();
+        assert!(first);
+        let found = p.wait();
+        let out1 = sweeps.take_rest(7, true, found.clone());
+        assert!(Arc::ptr_eq(&out1, &found), "first list reuses Arc without cloning");
+        assert!(sweeps.placed.is_empty(), "placed stays empty until a second list arrives");
+        let out2 = sweeps.take_rest(7, false, found);
+        assert!(out2.is_empty());
+        assert!(sweeps.first_given.is_none(), "first_given consumed on second list");
     }
 
     /// A slot handed back is there once, as the write it was handed as, and

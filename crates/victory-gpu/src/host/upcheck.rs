@@ -338,7 +338,22 @@ pub(super) fn reads(runs: &[&HostList]) {
     }
     let mut crossed = CROSSED.lock().unwrap_or_else(|e| e.into_inner());
     for list in runs {
-        for step in &list.deferred().copies {
+        let def = list.deferred_read();
+        for g in &def.given {
+            for (shadow, from, to) in g.iter() {
+                let (from, to) = (*from as usize, *to as usize);
+                if !touches(&all, from, to) {
+                    continue;
+                }
+                for (writer, a, b) in &writes {
+                    if *a < to && from < *b && !std::sync::Arc::ptr_eq(writer, shadow) {
+                        let e = crossed.1.entry((shadow.span(), writer.span())).or_default();
+                        *e = (e.0 + 1, (*a).max(from), (*b).min(to));
+                    }
+                }
+            }
+        }
+        for step in &def.copies {
             let Step::Refresh(shadow, at, len) = step else {
                 continue;
             };
@@ -385,7 +400,13 @@ pub(super) fn order(runs: &[&HostList]) {
     let meets = |all: &[(usize, usize)], from: usize, to: usize| all.iter().rev().find(|r| r.0 < to && from < r.1).copied();
     let mut misplaced = MISPLACED.lock().unwrap_or_else(|e| e.into_inner());
     for list in runs {
-        for step in &list.deferred().copies {
+        let def = list.deferred_read();
+        for g in &def.given {
+            for (_, from, to) in g.iter() {
+                read.push((*from as usize, *to as usize));
+            }
+        }
+        for step in &def.copies {
             match step {
                 Step::Refresh(_, at, len) => read.push((*at, *at + *len)),
                 Step::GpuWrite(_, at, len) => written.push((*at, *at + *len)),

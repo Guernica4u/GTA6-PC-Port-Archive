@@ -268,18 +268,29 @@ fn reads_any(writes: &[(usize, usize, usize)], runs: &[&HostList], steps: bool) 
     let mut all = Vec::new();
     join_ranges(&mut all, writes.iter().map(|w| (w.0, w.1)));
     runs.iter().any(|list| {
-        list.deferred_read().copies.iter().any(|step| match step {
-            &Step::Host(_, (from, to)) => steps && touches(&all, from, to),
-            Step::Refresh(shadow, at, len) if touches(&all, *at, *at + *len) && !shadow.in_place() => {
+        let def = list.deferred_read();
+        let given_hits = def.given.iter().flat_map(|g| g.iter()).any(|(shadow, from, to)| {
+            let (at, to) = (*from as usize, *to as usize);
+            touches(&all, at, to) && !shadow.in_place() && {
                 let own = Arc::as_ptr(shadow) as usize;
-                let (at, to) = (*at, *at + *len);
                 writes.iter().filter(|w| w.2 != own && w.0 < to && at < w.1).any(|w| {
-                    // (Not where the flights write this copy there as well.)
                     !writes.iter().any(|o| o.2 == own && o.0 <= w.0.max(at) && w.1.min(to) <= o.1)
                 })
             }
-            _ => false,
-        })
+        });
+        given_hits
+            || def.copies.iter().any(|step| match step {
+                &Step::Host(_, (from, to)) => steps && touches(&all, from, to),
+                Step::Refresh(shadow, at, len) if touches(&all, *at, *at + *len) && !shadow.in_place() => {
+                    let own = Arc::as_ptr(shadow) as usize;
+                    let (at, to) = (*at, *at + *len);
+                    writes.iter().filter(|w| w.2 != own && w.0 < to && at < w.1).any(|w| {
+                        // (Not where the flights write this copy there as well.)
+                        !writes.iter().any(|o| o.2 == own && o.0 <= w.0.max(at) && w.1.min(to) <= o.1)
+                    })
+                }
+                _ => false,
+            })
     })
 }
 

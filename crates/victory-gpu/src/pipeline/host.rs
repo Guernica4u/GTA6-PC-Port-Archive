@@ -438,6 +438,7 @@ pub(crate) struct HostPipeline {
     pub(crate) needs_view_heap: bool,
     pub(crate) is_ui_composite: bool,
     pub(crate) mesh_split: u32,
+    pub(crate) mesh_one_dim: bool,
     #[cfg(feature = "diagnostics")]
     pub(crate) any_watched: bool,
     /// Its shaders, for reports of slow submissions.
@@ -736,6 +737,7 @@ impl HostPipeline {
                 needs_view_heap,
                 is_ui_composite,
                 mesh_split,
+                mesh_one_dim: false,
                 #[cfg(feature = "diagnostics")]
                 any_watched,
                 state: String::new(),
@@ -797,6 +799,7 @@ impl HostPipeline {
                 needs_view_heap,
                 is_ui_composite,
                 mesh_split,
+                mesh_one_dim: mesh.is_some_and(|s| s.mesh_one_dim),
                 #[cfg(feature = "diagnostics")]
                 any_watched,
                 state: String::new(),
@@ -947,6 +950,7 @@ impl HostPipeline {
             needs_view_heap,
             is_ui_composite,
             mesh_split,
+            mesh_one_dim: false,
             #[cfg(feature = "diagnostics")]
             any_watched,
             state: {

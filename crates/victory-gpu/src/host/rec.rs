@@ -16,9 +16,15 @@
 //! see there.
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, AtomicUsize, Ordering::Relaxed};
 
 use windows::Win32::Graphics::Direct3D12::*;
+
+/// Whether `VICTORY_JOIN_BARRIERS` value `val` enables held barriers (`=1`).
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn on_for(val: Option<&std::ffi::OsStr>) -> bool {
+    val.is_some_and(|v| v == "1")
+}
 
 /// Whether barriers are held now (`VICTORY_JOIN_BARRIERS=1`, or its phase
 /// of `VICTORY_AB`).
@@ -28,7 +34,14 @@ pub(crate) fn on() -> bool {
         return on;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_JOIN_BARRIERS").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| on_for(std::env::var_os("VICTORY_JOIN_BARRIERS").as_deref()))
+}
+
+/// Whether `VICTORY_JOIN_BARRIERS_MORE` value `val` enables extended barrier
+/// folding (`base_on && val == "1"`).
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn more_for(base_on: bool, val: Option<&std::ffi::OsStr>) -> bool {
+    base_on && val.is_some_and(|v| v == "1")
 }
 
 /// Whether, with [`on`], more barrier calls are joined
@@ -62,7 +75,8 @@ pub fn more() -> bool {
         return on && self::on();
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    on() && *ON.get_or_init(|| std::env::var_os("VICTORY_JOIN_BARRIERS_MORE").is_some_and(|v| v == "1"))
+    let base_on = on();
+    *ON.get_or_init(|| more_for(base_on, std::env::var_os("VICTORY_JOIN_BARRIERS_MORE").as_deref()))
 }
 
 /// Barriers held. Their resources are borrowed: the list's states hold the
@@ -100,7 +114,7 @@ impl Held {
     /// If `self.1` is set and `self.0` holds any covered UAV barriers (or a
     /// null UAV barrier that widens `self.1` to `ALL/COMMON -> ALL/COMMON`),
     /// coalesces them and drops covered UAV barriers from `self.0`.
-    fn fold_held_null_uav(&mut self) -> u64 {
+    fn fold_held_null_uav(&mut self, stage_state: u16) -> u64 {
         let Some(mut cur) = self.1 else {
             return 0;
         };
@@ -112,7 +126,9 @@ impl Held {
             cur = merged;
             self.1 = Some(cur);
         }
-        if !self.0.is_empty() && (global_covers_named_uav(cur) || global_covers_null_uav(cur)) {
+        if !self.0.is_empty()
+            && (global_covers_named_uav_for_stage(cur, stage_state) || global_covers_null_uav(cur))
+        {
             return strip_uavs(&mut self.0, global_covers_null_uav(cur));
         }
         0
@@ -126,17 +142,88 @@ fn is_null_uav(b: &D3D12_RESOURCE_BARRIER) -> bool {
         && unsafe { b.Anonymous.UAV.pResource.as_ref() }.is_none()
 }
 
+/// Whether `barriers` contains a legacy null UAV barrier.
+pub(crate) fn has_null_uav(barriers: &[D3D12_RESOURCE_BARRIER]) -> bool {
+    barriers.iter().any(is_null_uav)
+}
+
 /// Enhanced global barrier scopes covering prior shader/clear UAV writes before
 /// the indirect-clamp compute pass reads indirect arguments (and updates the
 /// budget UAV when enabled), without stalling unrelated graphics/copy stages.
 pub(crate) fn uav_global_barrier() -> D3D12_GLOBAL_BARRIER {
     use crate::list::groups::{Scopes, access, sync};
+    // When `VICTORY_INDIRECT_BUDGET=0` (release default), clamp passes only
+    // read indirect args/count via SRV and write fresh scratch `dst` (never
+    // reading/updating a shared budget UAV across dispatches), so `SHADER_RESOURCE`
+    // suffices and allows `uav_global_subsumed` to skip redundant barriers.
+    let access_after = if crate::indirect::budget_enabled() {
+        access::UNORDERED_ACCESS | access::SHADER_RESOURCE
+    } else {
+        access::SHADER_RESOURCE
+    };
     to_d3d12_global(Scopes {
         sync_before: sync::ALL_SHADING | sync::CLEAR_UNORDERED_ACCESS_VIEW,
         sync_after: sync::COMPUTE_SHADING,
         access_before: access::UNORDERED_ACCESS,
-        access_after: access::UNORDERED_ACCESS | access::SHADER_RESOURCE,
+        access_after,
     })
+}
+
+/// Whether enhanced global barrier `g` completely subsumes enhanced buffer
+/// barrier `b` (same or broader sync and access on both before and after).
+fn global_subsumes_buffer(g: crate::list::groups::Scopes, b: &D3D12_BUFFER_BARRIER) -> bool {
+    use crate::list::groups::{access, sync};
+    let expand_sync = |mut s: u32| -> u32 {
+        if (s & sync::ALL_SHADING) != 0 {
+            s |= sync::VERTEX_SHADING | sync::PIXEL_SHADING | sync::COMPUTE_SHADING | sync::NON_PIXEL_SHADING;
+        }
+        if (s & sync::NON_PIXEL_SHADING) != 0 {
+            s |= sync::VERTEX_SHADING | sync::COMPUTE_SHADING;
+        }
+        if (s & sync::DRAW) != 0 {
+            s |= sync::INDEX_INPUT
+                | sync::VERTEX_SHADING
+                | sync::PIXEL_SHADING
+                | sync::DEPTH_STENCIL
+                | sync::RENDER_TARGET;
+        }
+        s
+    };
+    let sync_covers = |sup: u32, sub: u32| -> bool {
+        (sup & sync::ALL) != 0 || ((sub & sync::ALL) == 0 && (sub & !expand_sync(sup)) == 0)
+    };
+    let access_covers = |sup: u32, sub: u32| -> bool {
+        sup == access::COMMON || (sub != access::COMMON && (sub & !sup) == 0)
+    };
+    let sb = b.SyncBefore.0 as u32;
+    let sa = b.SyncAfter.0 as u32;
+    let ab = b.AccessBefore.0 as u32;
+    let aa = b.AccessAfter.0 as u32;
+    sync_covers(g.sync_before, sb)
+        && sync_covers(g.sync_after, sa)
+        && access_covers(g.access_before, ab)
+        && access_covers(g.access_after, aa)
+}
+
+/// Whether `scopes` covers all dirty shader/copy producers into `COMPUTE_SHADING`
+/// `SHADER_RESOURCE` for a single buffer.
+fn scope_covers_compute_srv_with(scopes: crate::list::groups::Scopes, copy_dirty: bool) -> bool {
+    use crate::list::groups::{access, sync};
+    let drains_cs = (scopes.sync_before
+        & (sync::ALL | sync::ALL_SHADING | sync::NON_PIXEL_SHADING | sync::COMPUTE_SHADING))
+        != 0;
+    let drains_uav =
+        scopes.access_before == access::COMMON || (scopes.access_before & access::UNORDERED_ACCESS) != 0;
+    let drains_copy = !copy_dirty
+        || ((scopes.sync_before & (sync::ALL | sync::COPY)) != 0
+            && (scopes.access_before == access::COMMON
+                || (scopes.access_before & access::COPY_DEST) != 0));
+    let after_cs = (scopes.sync_after
+        & (sync::ALL | sync::ALL_SHADING | sync::NON_PIXEL_SHADING | sync::COMPUTE_SHADING))
+        != 0;
+    let after_srv =
+        scopes.access_after == access::COMMON || (scopes.access_after & access::SHADER_RESOURCE) != 0;
+    drains_cs && drains_uav && drains_copy && after_cs && after_srv
 }
 
 /// Full enhanced global barrier scopes (`ALL/COMMON -> ALL/COMMON`) used when
@@ -191,6 +278,40 @@ fn global_covers_named_uav(s: crate::list::groups::Scopes) -> bool {
     uav_before && uav_after && sync_covers_uav(s.sync_before) && sync_covers_uav(s.sync_after)
 }
 
+/// Whether an enhanced global barrier `s` covers named UAV barriers given the
+/// current per-list `stage_state`: covers every currently-dirty UAV producer
+/// stage before, and `ALL_SHADING` (plus `CLEAR_UNORDERED_ACCESS_VIEW` only
+/// when `stage_state` has `STAGE_CLEAR_UAV`) after.
+fn global_covers_named_uav_for_stage(s: crate::list::groups::Scopes, stage_state: u16) -> bool {
+    use crate::list::groups::{access, sync};
+    if global_covers_named_uav(s) {
+        return true;
+    }
+    let uav_before = s.access_before == access::COMMON || (s.access_before & access::UNORDERED_ACCESS) != 0;
+    let uav_after = s.access_after == access::COMMON || (s.access_after & access::UNORDERED_ACCESS) != 0;
+    if !uav_before || !uav_after {
+        return false;
+    }
+    let before_covers = {
+        let m = s.sync_before;
+        if m == sync::ALL {
+            true
+        } else {
+            let cs_ok = (stage_state & STAGE_COMPUTE) == 0
+                || (m & (sync::ALL_SHADING | sync::NON_PIXEL_SHADING | sync::COMPUTE_SHADING)) != 0;
+            let gfx_ok = (stage_state & STAGE_GFX_UAV) == 0
+                || (m & (sync::DRAW | sync::ALL_SHADING)) != 0
+                || (m & (sync::VERTEX_SHADING | sync::PIXEL_SHADING))
+                    == (sync::VERTEX_SHADING | sync::PIXEL_SHADING);
+            let clr_ok = (stage_state & STAGE_CLEAR_UAV) == 0
+                || (m & sync::CLEAR_UNORDERED_ACCESS_VIEW) != 0;
+            cs_ok && gfx_ok && clr_ok
+        }
+    };
+    let after_covers = s.sync_after == sync::ALL || (s.sync_after & sync::ALL_SHADING) == sync::ALL_SHADING;
+    before_covers && after_covers
+}
+
 /// Whether an enhanced global barrier `s` provides full pipeline
 /// synchronization (`ALL/COMMON -> ALL/COMMON`), making a generic legacy null
 /// UAV barrier redundant.
@@ -202,14 +323,14 @@ fn global_covers_null_uav(s: crate::list::groups::Scopes) -> bool {
         && s.access_after == access::COMMON
 }
 
-fn global_covers_barrier(s: crate::list::groups::Scopes, b: &D3D12_RESOURCE_BARRIER) -> bool {
+fn global_covers_barrier(s: crate::list::groups::Scopes, b: &D3D12_RESOURCE_BARRIER, stage_state: u16) -> bool {
     if b.Type != D3D12_RESOURCE_BARRIER_TYPE_UAV {
         return false;
     }
     if is_null_uav(b) {
         global_covers_null_uav(s)
     } else {
-        global_covers_named_uav(s)
+        global_covers_named_uav_for_stage(s, stage_state)
     }
 }
 
@@ -275,33 +396,51 @@ pub(crate) fn narrow_barriers_on() -> bool {
 }
 
 /// Bitmask for `Rec::stage_state`: un-drained GPU stage families (low nibble)
-/// and barriers that drained those stages to `COMPUTE_SHADING` pending a
-/// compute dispatch to establish transitivity (high nibble).
-const STAGE_COMPUTE: u8 = 1 << 0;
-const STAGE_GFX_READ: u8 = 1 << 1;
-const STAGE_GFX_UAV: u8 = 1 << 2;
-const STAGE_CLEAR_UAV: u8 = 1 << 3;
-const STAGE_ALL: u8 = STAGE_COMPUTE | STAGE_GFX_READ | STAGE_GFX_UAV | STAGE_CLEAR_UAV;
-const DRAINED_GFX_READ_TO_CS: u8 = 1 << 4;
-const DRAINED_GFX_UAV_TO_CS: u8 = 1 << 5;
-const DRAINED_CLEAR_TO_CS: u8 = 1 << 6;
+/// and barriers that drained those stages to `COMPUTE_SHADING` or graphics
+/// pending a dispatch/draw to establish transitivity (upper bits).
+const STAGE_COMPUTE: u16 = 1 << 0;
+const STAGE_GFX_READ: u16 = 1 << 1;
+const STAGE_GFX_UAV: u16 = 1 << 2;
+const STAGE_CLEAR_UAV: u16 = 1 << 3;
+pub(crate) const STAGE_ALL: u16 = STAGE_COMPUTE | STAGE_GFX_READ | STAGE_GFX_UAV | STAGE_CLEAR_UAV;
+const DRAINED_GFX_READ_TO_CS: u16 = 1 << 4;
+const DRAINED_GFX_UAV_TO_CS: u16 = 1 << 5;
+const DRAINED_CLEAR_TO_CS: u16 = 1 << 6;
+const DRAINED_CS_TO_GFX: u16 = 1 << 7;
+const DRAINED_GFX_UAV_TO_GFX: u16 = 1 << 8;
+const DRAINED_CLEAR_TO_GFX: u16 = 1 << 9;
 
-/// Narrows `s.sync_before` when `stage_state` proves no graphics shader work
-/// (or UAV clear work) is in flight or unflushed since the last graphics drain
-/// on this command list. Never narrows `sync_after` or `sync::ALL`.
+/// Narrows `s.sync_before` when `stage_state` proves no graphics shader work,
+/// no compute shader work, or no UAV clear work is in flight or unflushed
+/// since the last corresponding drain on this command list. Never narrows
+/// `sync_after` or `sync::ALL`.
 fn narrow_sync_before(
     s: crate::list::groups::Scopes,
-    stage_state: u8,
+    stage_state: u16,
 ) -> (crate::list::groups::Scopes, bool) {
-    use crate::list::groups::{Scopes, scopes_valid, sync};
+    use crate::list::groups::{Scopes, access, scopes_valid, sync};
     if (s.sync_before & sync::ALL) != 0 {
         return (s, false);
     }
     let mut sb = s.sync_before;
-    if (stage_state & (STAGE_GFX_READ | STAGE_GFX_UAV)) == 0
-        && (sb & (sync::ALL_SHADING | sync::NON_PIXEL_SHADING)) != 0
-    {
+    let before_uav_only = s.access_before == access::UNORDERED_ACCESS;
+    let no_gfx_producer = if before_uav_only {
+        (stage_state & STAGE_GFX_UAV) == 0
+    } else {
+        (stage_state & (STAGE_GFX_READ | STAGE_GFX_UAV)) == 0
+    };
+    if no_gfx_producer && (sb & (sync::ALL_SHADING | sync::NON_PIXEL_SHADING)) != 0 {
         sb = (sb & !(sync::ALL_SHADING | sync::NON_PIXEL_SHADING)) | sync::COMPUTE_SHADING;
+    } else if (stage_state & STAGE_COMPUTE) == 0 {
+        if (sb & sync::ALL_SHADING) != 0 {
+            sb = (sb & !sync::ALL_SHADING) | sync::VERTEX_SHADING | sync::PIXEL_SHADING;
+        }
+        if (sb & sync::NON_PIXEL_SHADING) != 0 {
+            sb = (sb & !sync::NON_PIXEL_SHADING) | sync::VERTEX_SHADING;
+        }
+        if (sb & sync::COMPUTE_SHADING) != 0 && (sb & !sync::COMPUTE_SHADING) != 0 {
+            sb &= !sync::COMPUTE_SHADING;
+        }
     }
     if (stage_state & STAGE_CLEAR_UAV) == 0
         && (sb & sync::CLEAR_UNORDERED_ACCESS_VIEW) != 0
@@ -320,38 +459,142 @@ fn narrow_sync_before(
     }
 }
 
+/// Whether a drained consumer `have_sync` mask covers every stage in `need_sync`.
+fn uav_sync_subsumes(have_sync: u32, need_sync: u32) -> bool {
+    use crate::list::groups::sync;
+    if have_sync == 0 {
+        return false;
+    }
+    if have_sync & sync::ALL != 0 {
+        return true;
+    }
+    if need_sync & sync::ALL != 0 {
+        return false;
+    }
+    // Expand `ALL_SHADING` / `NON_PIXEL_SHADING` / `DRAW` on `have_sync`.
+    let mut expanded = have_sync;
+    if expanded & sync::ALL_SHADING != 0 {
+        expanded |= sync::VERTEX_SHADING
+            | sync::PIXEL_SHADING
+            | sync::COMPUTE_SHADING
+            | sync::NON_PIXEL_SHADING;
+    }
+    if expanded & sync::NON_PIXEL_SHADING != 0 {
+        expanded |= sync::VERTEX_SHADING | sync::COMPUTE_SHADING;
+    }
+    if expanded & sync::DRAW != 0 {
+        expanded |= sync::INDEX_INPUT
+            | sync::VERTEX_SHADING
+            | sync::PIXEL_SHADING
+            | sync::DEPTH_STENCIL
+            | sync::RENDER_TARGET
+            | sync::EXECUTE_INDIRECT;
+    }
+    (need_sync & !expanded) == 0
+}
+
+/// Whether `s` is a shader/clear UAV-only producer barrier whose consumer
+/// `(sync_after, access_after)` was already invalidated by earlier full-UAV-stage
+/// global barriers (`srv_sync`, `uav_sync`, `common_sync`) with zero intervening
+/// UAV writes.
+///
+/// Every UAV writer (`list_for_compute`, `list_for_graphics(true)`,
+/// `list_for_indirect(is_compute || writes_uav)`, `list6(true)`, `list7()`,
+/// `Deref`) zeroes all three masks, and `note_uav_sync` populates them only when
+/// every currently-dirty UAV stage (`STAGE_COMPUTE`, `STAGE_GFX_UAV`,
+/// `STAGE_CLEAR_UAV`) is drained by the barrier.
+fn uav_global_subsumed(
+    s: crate::list::groups::Scopes,
+    srv_sync: u32,
+    uav_sync: u32,
+    common_sync: u32,
+) -> bool {
+    use crate::list::groups::{access, sync};
+    const UAV_SYNC: u32 = sync::ALL_SHADING
+        | sync::NON_PIXEL_SHADING
+        | sync::COMPUTE_SHADING
+        | sync::VERTEX_SHADING
+        | sync::PIXEL_SHADING
+        | sync::CLEAR_UNORDERED_ACCESS_VIEW;
+    if (srv_sync | uav_sync | common_sync) == 0
+        || s.access_before != access::UNORDERED_ACCESS
+        || (s.sync_before & !UAV_SYNC) != 0
+        || s.sync_before == 0
+        || s.sync_after == sync::NONE
+    {
+        return false;
+    }
+    if s.access_after == access::COMMON {
+        return uav_sync_subsumes(common_sync, s.sync_after);
+    }
+    if (s.access_after & access::SHADER_RESOURCE) != 0 && !uav_sync_subsumes(srv_sync, s.sync_after) {
+        return false;
+    }
+    if (s.access_after & access::UNORDERED_ACCESS) != 0 && !uav_sync_subsumes(uav_sync, s.sync_after) {
+        return false;
+    }
+    let other = s.access_after & !(access::SHADER_RESOURCE | access::UNORDERED_ACCESS);
+    other == 0 || uav_sync_subsumes(common_sync, s.sync_after)
+}
+
 /// Computes the next `stage_state` after recording a global barrier `s`.
 /// A barrier with `SyncAfter = ALL` clears drained stage bits immediately;
 /// a barrier targeting `COMPUTE_SHADING` marks `DRAINED_*_TO_CS` so the next
-/// actual compute dispatch establishes transitivity and clears the dirty bits.
-fn advance_stage_state_on_global(mut st: u8, s: crate::list::groups::Scopes) -> u8 {
+/// actual compute dispatch establishes transitivity and clears the dirty bits;
+/// a barrier draining compute into `VERTEX_SHADING`/`ALL_SHADING`/`DRAW` marks
+/// `DRAINED_CS_TO_GFX` so the next graphics draw clears `STAGE_COMPUTE`.
+pub(crate) fn advance_stage_state_on_global(mut st: u16, s: crate::list::groups::Scopes) -> u16 {
     use crate::list::groups::{access, sync};
-    let drains_gfx = (s.sync_before & (sync::ALL | sync::DRAW | sync::ALL_SHADING)) != 0;
+    let drains_gfx = (s.sync_before & (sync::ALL | sync::DRAW | sync::ALL_SHADING)) != 0
+        || (s.sync_before & (sync::VERTEX_SHADING | sync::PIXEL_SHADING))
+            == (sync::VERTEX_SHADING | sync::PIXEL_SHADING);
+    let drains_cs = (s.sync_before
+        & (sync::ALL | sync::ALL_SHADING | sync::NON_PIXEL_SHADING | sync::COMPUTE_SHADING))
+        != 0;
     let drains_uav =
         s.access_before == access::COMMON || (s.access_before & access::UNORDERED_ACCESS) != 0;
     let drains_clear = (s.sync_before & (sync::ALL | sync::CLEAR_UNORDERED_ACCESS_VIEW)) != 0 && drains_uav;
     let after_all = (s.sync_after & sync::ALL) != 0;
     let after_cs =
         (s.sync_after & (sync::ALL | sync::ALL_SHADING | sync::NON_PIXEL_SHADING | sync::COMPUTE_SHADING)) != 0;
+    let after_gfx_entry = (s.sync_after
+        & (sync::ALL | sync::DRAW | sync::ALL_SHADING | sync::NON_PIXEL_SHADING | sync::VERTEX_SHADING))
+        != 0;
     if after_all {
         if drains_gfx {
             st &= !(STAGE_GFX_READ | DRAINED_GFX_READ_TO_CS);
             if drains_uav {
-                st &= !(STAGE_GFX_UAV | DRAINED_GFX_UAV_TO_CS);
+                st &= !(STAGE_GFX_UAV | DRAINED_GFX_UAV_TO_CS | DRAINED_GFX_UAV_TO_GFX);
             }
         }
-        if drains_clear {
-            st &= !(STAGE_CLEAR_UAV | DRAINED_CLEAR_TO_CS);
+        if drains_cs && drains_uav {
+            st &= !(STAGE_COMPUTE | DRAINED_CS_TO_GFX);
         }
-    } else if after_cs {
-        if drains_gfx {
-            st |= DRAINED_GFX_READ_TO_CS;
-            if drains_uav {
-                st |= DRAINED_GFX_UAV_TO_CS;
+        if drains_clear {
+            st &= !(STAGE_CLEAR_UAV | DRAINED_CLEAR_TO_CS | DRAINED_CLEAR_TO_GFX);
+        }
+    } else {
+        if after_cs {
+            if drains_gfx {
+                st |= DRAINED_GFX_READ_TO_CS;
+                if drains_uav {
+                    st |= DRAINED_GFX_UAV_TO_CS;
+                }
+            }
+            if drains_clear {
+                st |= DRAINED_CLEAR_TO_CS;
             }
         }
-        if drains_clear {
-            st |= DRAINED_CLEAR_TO_CS;
+        if after_gfx_entry {
+            if drains_cs && drains_uav {
+                st |= DRAINED_CS_TO_GFX;
+            }
+            if drains_gfx && drains_uav {
+                st |= DRAINED_GFX_UAV_TO_GFX;
+            }
+            if drains_clear {
+                st |= DRAINED_CLEAR_TO_GFX;
+            }
         }
     }
     st
@@ -369,11 +612,13 @@ pub(crate) static STATS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync:
 /// Pure pipeline/binding state set through [`Rec::quiet`] and
 /// [`Rec::list1_quiet`] does not count: D3D12 command lists inherit no state
 /// across `ExecuteCommandLists`, so state alone has no observable effect.
+#[cfg(test)]
 pub(super) struct WorkState {
     recorded: AtomicBool,
     pending: AtomicBool,
 }
 
+#[cfg(test)]
 impl WorkState {
     pub(super) const fn new() -> Self {
         Self {
@@ -383,6 +628,7 @@ impl WorkState {
     }
 
     /// Whether a barrier is held for the list's next use (or close).
+    #[allow(dead_code)]
     #[inline(always)]
     pub(super) fn has_pending(&self) -> bool {
         self.pending.load(Relaxed)
@@ -413,17 +659,264 @@ impl WorkState {
     }
 }
 
-pub(crate) struct Rec {
+
+/// Held barriers parked on a barrier-only `HostList` (`!work_recorded` and zero
+/// D3D12 barriers emitted) so submission can omit the empty command list and
+/// coalesce its barriers directly into an adjacent pooled prelude command list.
+pub(crate) struct ParkedBarriers {
+    pub(crate) legacy: Vec<D3D12_RESOURCE_BARRIER>,
+    pub(crate) global: Option<crate::list::groups::Scopes>,
+    pub(crate) buffers: Vec<D3D12_BUFFER_BARRIER>,
+}
+
+// SAFETY: borrowed COM pointers kept alive by the owning `HostList`'s `states`
+// and `deferred.kept` until GPU completion of the submission's `Flight`.
+unsafe impl Send for ParkedBarriers {}
+
+/// Accumulates and coalesces legacy transitions/UAVs and enhanced global/buffer
+/// barriers while recording a merged prelude command list (`PreludeBatch`).
+pub(crate) struct BarrierAcc {
+    legacy: Vec<D3D12_RESOURCE_BARRIER>,
+    global: Option<crate::list::groups::Scopes>,
+    buffers: Vec<D3D12_BUFFER_BARRIER>,
+}
+
+impl BarrierAcc {
+    pub(crate) fn new() -> Self {
+        Self {
+            legacy: Vec::new(),
+            global: None,
+            buffers: Vec::new(),
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.legacy.is_empty() && self.global.is_none() && self.buffers.is_empty()
+    }
+
+    /// Flushes all accumulated legacy and enhanced barriers onto `list` / `list7`.
+    ///
+    /// # Safety
+    /// Open command list; all resources referenced by accumulated barriers remain
+    /// alive until GPU execution finishes.
+    pub(crate) unsafe fn flush(
+        &mut self,
+        list: &ID3D12GraphicsCommandList,
+        list7: Option<&ID3D12GraphicsCommandList7>,
+    ) {
+        if !self.legacy.is_empty() {
+            // SAFETY: caller's contract.
+            unsafe { list.ResourceBarrier(&self.legacy) };
+            self.legacy.clear();
+        }
+        let g = self.global.take();
+        let has_bufs = !self.buffers.is_empty();
+        if (g.is_some() || has_bufs)
+            && let Some(list7) = list7
+        {
+            let global_b = g.map(to_d3d12_global);
+            let mut groups: [D3D12_BARRIER_GROUP; 2] = [D3D12_BARRIER_GROUP::default(); 2];
+            let mut n = 0usize;
+            if let Some(ref gb) = global_b {
+                groups[n] = D3D12_BARRIER_GROUP {
+                    Type: D3D12_BARRIER_TYPE_GLOBAL,
+                    NumBarriers: 1,
+                    Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: gb },
+                };
+                n += 1;
+            }
+            if has_bufs {
+                groups[n] = D3D12_BARRIER_GROUP {
+                    Type: D3D12_BARRIER_TYPE_BUFFER,
+                    NumBarriers: self.buffers.len() as u32,
+                    Anonymous: D3D12_BARRIER_GROUP_0 { pBufferBarriers: self.buffers.as_ptr() },
+                };
+                n += 1;
+            }
+            // SAFETY: open list; `global_b` and `self.buffers` outlive the call.
+            unsafe { list7.Barrier(&groups[..n]) };
+            self.buffers.clear();
+        } else {
+            self.buffers.clear();
+        }
+    }
+
+    /// Pushes legacy barriers into the accumulator, folding `A->B` + `B->C` ->
+    /// `A->C`, collapsing covered UAV barriers, and flushing before any
+    /// un-foldable same-resource conflict.
+    ///
+    /// # Safety
+    /// Open command list; barrier resources remain alive until GPU completion.
+    pub(crate) unsafe fn push_legacy(
+        &mut self,
+        list: &ID3D12GraphicsCommandList,
+        list7: Option<&ID3D12GraphicsCommandList7>,
+        barriers: &[D3D12_RESOURCE_BARRIER],
+    ) {
+        let use_more = more();
+        for b in barriers {
+            if self.global.is_some_and(|g| global_covers_barrier(g, b, STAGE_ALL))
+                || uav_covered(&self.legacy, b)
+                || (use_more && fold(&mut self.legacy, b))
+            {
+                continue;
+            }
+            if is_null_uav(b)
+                && let Some(g) = self.global
+                && let Some(merged) = merge_scopes(g, full_global_scopes())
+            {
+                self.global = Some(merged);
+                if !self.legacy.is_empty() {
+                    strip_uavs(&mut self.legacy, global_covers_null_uav(merged));
+                }
+                continue;
+            }
+            if named(b).is_some_and(|r| self.legacy.iter().filter_map(named).any(|h| h == r)) {
+                // SAFETY: caller's contract.
+                unsafe { self.flush(list, list7) };
+            }
+            // SAFETY: borrowed COM pointer copied bitwise (`ManuallyDrop`).
+            self.legacy.push(unsafe { std::ptr::read(b) });
+        }
+    }
+
+    /// Pushes an enhanced global barrier, coalescing with any compatible pending
+    /// global barrier or flushing first if incompatible.
+    ///
+    /// # Safety
+    /// Open command list; barrier resources remain alive until GPU completion.
+    pub(crate) unsafe fn push_global(
+        &mut self,
+        list: &ID3D12GraphicsCommandList,
+        list7: Option<&ID3D12GraphicsCommandList7>,
+        scopes: crate::list::groups::Scopes,
+    ) {
+        match self.global {
+            Some(prev) => {
+                if let Some(merged) = merge_scopes(prev, scopes) {
+                    self.global = Some(merged);
+                } else {
+                    // SAFETY: caller's contract.
+                    unsafe { self.flush(list, list7) };
+                    self.global = Some(scopes);
+                }
+            }
+            None => self.global = Some(scopes),
+        }
+        if let Some(cur) = self.global
+            && !self.legacy.is_empty()
+        {
+            self.legacy.retain(|b| !global_covers_barrier(cur, b, STAGE_ALL));
+        }
+    }
+
+    /// Pushes enhanced buffer barriers, flushing before any duplicate resource.
+    ///
+    /// # Safety
+    /// Open command list; barrier resources remain alive until GPU completion.
+    pub(crate) unsafe fn push_buffers(
+        &mut self,
+        list: &ID3D12GraphicsCommandList,
+        list7: Option<&ID3D12GraphicsCommandList7>,
+        bufs: &[D3D12_BUFFER_BARRIER],
+    ) {
+        for b in bufs {
+            let target_raw = b.pResource.as_ref().map(|r| windows::core::Interface::as_raw(r) as usize);
+            let dup = target_raw.is_some()
+                && self.buffers.iter().any(|h| {
+                    h.pResource.as_ref().map(|r| windows::core::Interface::as_raw(r) as usize) == target_raw
+                });
+            if dup {
+                // SAFETY: caller's contract.
+                unsafe { self.flush(list, list7) };
+            }
+            // SAFETY: borrowed COM pointer copied bitwise (`ManuallyDrop`).
+            self.buffers.push(unsafe { std::ptr::read(b) });
+        }
+    }
+
+    /// Pushes all legacy, global, and buffer barriers from a parked barrier-only
+    /// command list into this accumulator.
+    ///
+    /// # Safety
+    /// Open command list; barrier resources remain alive until GPU completion.
+    pub(crate) unsafe fn push_parked(
+        &mut self,
+        list: &ID3D12GraphicsCommandList,
+        list7: Option<&ID3D12GraphicsCommandList7>,
+        parked: &ParkedBarriers,
+    ) {
+        if !parked.legacy.is_empty() {
+            // SAFETY: caller's contract.
+            unsafe { self.push_legacy(list, list7, &parked.legacy) };
+        }
+        if let Some(g) = parked.global {
+            // SAFETY: caller's contract.
+            unsafe { self.push_global(list, list7, g) };
+        }
+        if !parked.buffers.is_empty() {
+            // SAFETY: caller's contract.
+            unsafe { self.push_buffers(list, list7, &parked.buffers) };
+        }
+    }
+    /// Pushes a full `ALL/COMMON -> ALL/COMMON` synchronization barrier (for
+    /// folded `VICTORY_JOIN_SEND` waited-part boundaries).
+    ///
+    /// # Safety
+    /// Open command list.
+    pub(crate) unsafe fn push_wait_for_all(
+        &mut self,
+        host: &super::Host,
+        list: &ID3D12GraphicsCommandList,
+        list7: Option<&ID3D12GraphicsCommandList7>,
+    ) {
+        if list7.is_some() {
+            // SAFETY: caller's contract.
+            unsafe { self.push_global(list, list7, full_global_scopes()) };
+        } else {
+            // SAFETY: caller's contract.
+            unsafe {
+                self.flush(list, None);
+                super::place::wait_for_all(host, list);
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct Rec(std::sync::Arc<RecInner>);
+
+struct RecInner {
     list: ID3D12GraphicsCommandList,
     list1: Option<ID3D12GraphicsCommandList1>,
+    list2: Option<ID3D12GraphicsCommandList2>,
     list5: Option<ID3D12GraphicsCommandList5>,
     list6: Option<ID3D12GraphicsCommandList6>,
     list7: Option<ID3D12GraphicsCommandList7>,
-    work: WorkState,
+    compute: bool,
+    any: AtomicBool,
+    /// True once any GPU work (draw, dispatch, indirect, copy, clear, or raw
+    /// deref) has been recorded on the current open recording.
+    work_recorded: AtomicBool,
+    barriers_recorded: AtomicBool,
+    /// True when `HostList::close()` left this work list open so submission can
+    /// append the next prelude batch onto its tail and close it once.
+    deferred_open: AtomicBool,
     /// Conservative per-list bitmask of un-drained GPU stage families and
     /// barriers pending a compute dispatch for transitivity (`STAGE_*` /
     /// `DRAINED_*_TO_CS`). Starts at `STAGE_ALL` on every fresh/reset list.
-    stage_state: AtomicU8,
+    stage_state: AtomicU16,
+    /// Exact bitmask of producer stage families (`STAGE_*` low nibble) actually
+    /// recorded on this list since reset (`STAGE_ALL` on conservative `Deref`
+    /// or `list7()` fallback). Used at submission time to narrow initial
+    /// `STAGE_ALL` bits using the preceding list's final `stage_state`.
+    touched_stages: AtomicU8,
+    /// Per-access consumer `sync_after` bitmasks already invalidated by global
+    /// barriers that drained all currently-dirty UAV producer stages, with zero
+    /// intervening UAV writes (0 = none).
+    uav_synced_srv: AtomicU32,
+    uav_synced_uav: AtomicU32,
+    uav_synced_common: AtomicU32,
     /// True once a global barrier covering pending compute UAV writes (and
     /// `COPY_DEST` when `copy_dirty` was set) -> `EXECUTE_INDIRECT`
     /// `INDIRECT_ARGUMENT` has been recorded with no intervening GPU writer.
@@ -443,6 +936,11 @@ pub(crate) struct Rec {
     /// current `indirect_sync_gen`.
     indirect_synced_bufs: [(AtomicUsize, AtomicU32); 4],
     indirect_synced_next: AtomicU8,
+    /// Lock-free 4-slot cache of `(resource_raw_ptr, sync_gen)` pairs that have
+    /// already received a targeted `-> COMPUTE_SHADING / SHADER_RESOURCE` buffer
+    /// barrier at the current `indirect_sync_gen`.
+    srv_synced_bufs: [(AtomicUsize, AtomicU32); 4],
+    srv_synced_next: AtomicU8,
     held: Mutex<Held>,
 }
 
@@ -467,8 +965,250 @@ fn enhanced_barriers_supported() -> bool {
 }
 
 impl Rec {
+    #[allow(dead_code)]
     pub(crate) fn new(list: ID3D12GraphicsCommandList) -> Self {
+        Self::new_with(list, false)
+    }
+
+    pub(crate) fn new_with(list: ID3D12GraphicsCommandList, compute: bool) -> Self {
+        Self(std::sync::Arc::new(RecInner::new_with(list, compute)))
+    }
+
+    #[inline]
+    pub(crate) fn reset_indirect_state(&self) {
+        self.0.reset_indirect_state();
+    }
+
+    #[inline]
+    pub(crate) fn work_recorded(&self) -> bool {
+        self.0.work_recorded()
+    }
+
+    #[inline]
+    pub(crate) fn can_omit_from_submit(&self) -> bool {
+        self.0.can_omit_from_submit()
+    }
+
+    pub(crate) fn clone_parked_barriers(&self) -> Option<ParkedBarriers> {
+        self.0.clone_parked_barriers()
+    }
+
+    #[inline]
+    pub(crate) fn mark_deferred_open(&self) {
+        self.0.deferred_open.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    #[inline]
+    pub(crate) fn take_deferred_open(&self) -> bool {
+        self.0.deferred_open.swap(false, std::sync::atomic::Ordering::AcqRel)
+    }
+
+    #[inline]
+    pub(crate) fn stage_state(&self) -> u16 {
+        self.0.stage_state.load(Relaxed)
+    }
+
+    #[inline]
+    pub(crate) fn touched_stages(&self) -> u16 {
+        u16::from(self.0.touched_stages.load(Relaxed)) & STAGE_ALL
+    }
+
+    /// Narrows the low-nibble producer stage bits of `stage_state` using an
+    /// upper bound computed across preceding lists in submission order
+    /// (`max_stages & STAGE_ALL`), preserving any `DRAINED_*` transitivity bits.
+    #[inline]
+    pub(crate) fn narrow_stage_state(&self, max_stages: u16) {
+        let mask = (max_stages & STAGE_ALL) | !STAGE_ALL;
+        self.0.stage_state.fetch_and(mask, Relaxed);
+    }
+
+    #[inline]
+    pub(crate) fn has_list2(&self) -> bool {
+        self.0.has_list2()
+    }
+
+    #[inline]
+    #[allow(dead_code)]
+    pub(crate) unsafe fn close(&self) -> windows::core::Result<()> {
+        // SAFETY: caller's contract.
+        unsafe { self.0.close() }
+    }
+
+    #[inline]
+    pub(crate) unsafe fn close_or_park(&self, park: bool) -> windows::core::Result<()> {
+        // SAFETY: caller's contract.
+        unsafe { self.0.close_or_park(park) }
+    }
+
+    #[inline]
+    pub(crate) unsafe fn close_now(&self) -> windows::core::Result<()> {
+        // SAFETY: caller's contract.
+        unsafe { self.0.close_or_park(false) }
+    }
+
+    #[inline]
+    pub(crate) unsafe fn reset(&self, allocator: &ID3D12CommandAllocator) -> windows::core::Result<()> {
+        // SAFETY: caller's contract.
+        unsafe { self.0.reset(allocator) }
+    }
+
+    #[inline]
+    pub(crate) fn as_command_list(&self) -> windows::core::Result<ID3D12CommandList> {
+        self.0.as_command_list()
+    }
+
+    #[inline]
+    pub(crate) fn list_for_query(&self) -> &ID3D12GraphicsCommandList {
+        self.0.list_for_query()
+    }
+
+    #[inline]
+    pub(crate) fn list_for_copy_texture(&self) -> &ID3D12GraphicsCommandList {
+        self.0.list_for_copy_texture()
+    }
+
+    #[inline]
+    pub(crate) fn list1_for_copy_texture(&self) -> Option<&ID3D12GraphicsCommandList1> {
+        self.0.list1_for_copy_texture()
+    }
+
+    #[inline]
+    pub(crate) fn list2_for_private_write(&self) -> Option<&ID3D12GraphicsCommandList2> {
+        self.0.list2_for_private_write()
+    }
+
+    #[inline]
+    pub(crate) fn list_for_copy_buffer(&self) -> &ID3D12GraphicsCommandList {
+        self.0.list_for_copy_buffer()
+    }
+
+    #[inline]
+    pub(crate) fn raw(&self) -> usize {
+        self.0.raw()
+    }
+
+    #[inline]
+    pub(crate) fn list_for_compute(&self) -> &ID3D12GraphicsCommandList {
+        self.0.list_for_compute()
+    }
+
+    #[inline]
+    pub(crate) fn list_for_clear_target(&self) -> &ID3D12GraphicsCommandList {
+        self.0.list_for_clear_target()
+    }
+
+    #[inline]
+    pub(crate) fn list_for_graphics(&self, writes_uav: bool) -> &ID3D12GraphicsCommandList {
+        self.0.list_for_graphics(writes_uav)
+    }
+
+    #[inline]
+    pub(crate) fn invalidate_indirect_sync(&self) {
+        self.0.invalidate_indirect_sync();
+    }
+
+    #[inline]
+    pub(crate) fn has_pfp_sync_pending(&self) -> bool {
+        self.0.has_pfp_sync_pending()
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn indirect_arg_synced(&self) -> bool {
+        self.0.indirect_arg_synced()
+    }
+
+    #[inline]
+    pub(crate) fn is_compute_srv_synced(&self, buf: &ID3D12Resource) -> bool {
+        self.0.is_compute_srv_synced(buf)
+    }
+
+    #[inline]
+    pub(crate) fn list_for_indirect(&self, is_compute: bool, writes_uav: bool) -> &ID3D12GraphicsCommandList {
+        self.0.list_for_indirect(is_compute, writes_uav)
+    }
+
+    #[inline]
+    pub(crate) fn has_enhanced(&self) -> bool {
+        self.0.has_enhanced()
+    }
+
+    #[inline]
+    pub(crate) fn is_compute(&self) -> bool {
+        self.0.is_compute()
+    }
+
+    pub(crate) unsafe fn barriers(&self, barriers: &[D3D12_RESOURCE_BARRIER]) {
+        // SAFETY: caller's contract.
+        unsafe { self.0.barriers(barriers) }
+    }
+
+    pub(crate) fn quiet(&self) -> &ID3D12GraphicsCommandList {
+        self.0.quiet()
+    }
+
+    pub(crate) fn list1_quiet(&self) -> Option<&ID3D12GraphicsCommandList1> {
+        self.0.list1_quiet()
+    }
+
+    pub(crate) fn list5_quiet(&self) -> Option<&ID3D12GraphicsCommandList5> {
+        self.0.list5_quiet()
+    }
+
+    /// Whether anything the GPU executes was recorded, or is held for later
+    /// (`VICTORY_SKIP_EMPTY_LISTS`).
+    /// Raw `ID3D12GraphicsCommandList` pointer without flushing or marking work.
+    pub(crate) fn as_raw(&self) -> *mut std::ffi::c_void {
+        windows::core::Interface::as_raw(&self.0.list)
+    }
+
+    pub(crate) fn has_gpu_work(&self) -> bool {
+        self.0.work_recorded.load(Relaxed)
+            || self.0.barriers_recorded.load(Relaxed)
+            || self.0.any.load(Relaxed)
+    }
+
+    pub(crate) fn list6(&self, writes_uav: bool) -> Option<&ID3D12GraphicsCommandList6> {
+        self.0.list6(writes_uav)
+    }
+
+    pub(crate) fn list7(&self) -> Option<&ID3D12GraphicsCommandList7> {
+        self.0.list7()
+    }
+
+    pub(crate) unsafe fn global(&self, barrier: &D3D12_GLOBAL_BARRIER) -> bool {
+        // SAFETY: caller's contract.
+        unsafe { self.0.global(barrier) }
+    }
+
+    pub(crate) unsafe fn buffer_barrier(&self, barrier: D3D12_BUFFER_BARRIER) -> bool {
+        // SAFETY: caller's contract.
+        unsafe { self.0.buffer_barrier(barrier) }
+    }
+
+    pub(crate) unsafe fn global_and_buffer(
+        &self,
+        barrier: &D3D12_GLOBAL_BARRIER,
+        buf: Option<D3D12_BUFFER_BARRIER>,
+    ) -> bool {
+        // SAFETY: caller's contract.
+        unsafe { self.0.global_and_buffer(barrier, buf) }
+    }
+
+    pub(crate) unsafe fn sync_indirect_arg_bufs(
+        &self,
+        args: &ID3D12Resource,
+        counter: Option<&ID3D12Resource>,
+    ) -> Option<usize> {
+        // SAFETY: caller's contract.
+        unsafe { self.0.sync_indirect_arg_bufs(args, counter) }
+    }
+}
+
+impl RecInner {
+    fn new_with(list: ID3D12GraphicsCommandList, compute: bool) -> Self {
         let list1 = windows::core::Interface::cast::<ID3D12GraphicsCommandList1>(&list).ok();
+        let list2 = windows::core::Interface::cast::<ID3D12GraphicsCommandList2>(&list).ok();
         let list5 = windows::core::Interface::cast::<ID3D12GraphicsCommandList5>(&list).ok();
         let list6 = windows::core::Interface::cast::<ID3D12GraphicsCommandList6>(&list).ok();
         // The QI succeeds even where the device cannot do enhanced barriers, and the
@@ -481,70 +1221,30 @@ impl Rec {
         Self {
             list,
             list1,
+            list2,
             list5,
             list6,
             list7,
-            work: WorkState::new(),
-            stage_state: AtomicU8::new(STAGE_ALL),
+            compute,
+            any: AtomicBool::new(false),
+            work_recorded: AtomicBool::new(false),
+            barriers_recorded: AtomicBool::new(false),
+            deferred_open: AtomicBool::new(false),
+            stage_state: AtomicU16::new(STAGE_ALL),
+            touched_stages: AtomicU8::new(0),
+            uav_synced_srv: AtomicU32::new(0),
+            uav_synced_uav: AtomicU32::new(0),
+            uav_synced_common: AtomicU32::new(0),
             uav_synced_indirect: AtomicBool::new(false),
             copy_dirty: AtomicBool::new(false),
             pfp_sync_pending: AtomicBool::new(false),
             indirect_sync_gen: AtomicU32::new(1),
             indirect_synced_bufs: [const { (AtomicUsize::new(0), AtomicU32::new(0)) }; 4],
             indirect_synced_next: AtomicU8::new(0),
+            srv_synced_bufs: [const { (AtomicUsize::new(0), AtomicU32::new(0)) }; 4],
+            srv_synced_next: AtomicU8::new(0),
             held: Mutex::new(Held(Vec::new(), None, Vec::new())),
         }
-    }
-
-    /// The list's interface pointer, for identity only: does not flush held
-    /// barriers or mark the list as having recorded GPU work.
-    #[inline(always)]
-    pub(crate) fn as_raw(&self) -> *mut std::ffi::c_void {
-        windows::core::Interface::as_raw(&self.list)
-    }
-
-    /// The closed list as `ID3D12CommandList`, for submission: does not flush
-    /// held barriers or mark the list as having recorded GPU work.
-    pub(crate) fn as_command_list(&self) -> windows::core::Result<ID3D12CommandList> {
-        windows::core::Interface::cast(&self.list)
-    }
-
-    /// Whether any GPU work was recorded on the list, or is held for later.
-    #[inline(always)]
-    pub(crate) fn has_gpu_work(&self) -> bool {
-        self.work.has_gpu_work()
-    }
-
-    /// Flushes any held barriers and closes the list without marking an
-    /// otherwise empty list as having recorded GPU work (so a submission may
-    /// leave it out of `ExecuteCommandLists`).
-    ///
-    /// # Safety
-    /// As `ID3D12GraphicsCommandList::Close`: an open list.
-    pub(crate) unsafe fn close(&self) -> windows::core::Result<()> {
-        if self.work.has_pending() {
-            self.flush();
-        }
-        // SAFETY: the caller's.
-        unsafe { self.list.Close() }
-    }
-
-    /// Clears held barrier state, resets GPU-work tracking, and resets the
-    /// list on `allocator`.
-    ///
-    /// # Safety
-    /// As `ID3D12GraphicsCommandList::Reset`: a closed list not executing on
-    /// the GPU.
-    pub(crate) unsafe fn reset(&self, allocator: &ID3D12CommandAllocator) -> windows::core::Result<()> {
-        {
-            let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
-            held.0.clear();
-            held.1 = None;
-            held.2.clear();
-        }
-        self.work.reset();
-        // SAFETY: the caller's.
-        unsafe { self.list.Reset(allocator, None) }
     }
 
     #[inline]
@@ -556,6 +1256,52 @@ impl Rec {
                 ptr.store(0, Relaxed);
                 epoch.store(0, Relaxed);
             }
+            for (ptr, epoch) in &self.srv_synced_bufs {
+                ptr.store(0, Relaxed);
+                epoch.store(0, Relaxed);
+            }
+        }
+    }
+
+    #[inline]
+    fn clear_uav_sync(&self) {
+        self.uav_synced_srv.store(0, Relaxed);
+        self.uav_synced_uav.store(0, Relaxed);
+        self.uav_synced_common.store(0, Relaxed);
+    }
+
+    #[inline]
+    fn note_uav_sync(&self, st: u16, scopes: crate::list::groups::Scopes) {
+        use crate::list::groups::{access, sync};
+        let drains_uav =
+            scopes.access_before == access::COMMON || (scopes.access_before & access::UNORDERED_ACCESS) != 0;
+        if !drains_uav || scopes.sync_after == sync::NONE {
+            return;
+        }
+        let cs_ok = (st & STAGE_COMPUTE) == 0
+            || (scopes.sync_before
+                & (sync::ALL | sync::ALL_SHADING | sync::NON_PIXEL_SHADING | sync::COMPUTE_SHADING))
+                != 0;
+        let gfx_ok = (st & STAGE_GFX_UAV) == 0
+            || (scopes.sync_before & (sync::ALL | sync::DRAW | sync::ALL_SHADING)) != 0
+            || (scopes.sync_before & (sync::VERTEX_SHADING | sync::PIXEL_SHADING))
+                == (sync::VERTEX_SHADING | sync::PIXEL_SHADING);
+        let clr_ok = (st & STAGE_CLEAR_UAV) == 0
+            || (scopes.sync_before & (sync::ALL | sync::CLEAR_UNORDERED_ACCESS_VIEW)) != 0;
+        if !(cs_ok && gfx_ok && clr_ok) {
+            return;
+        }
+        if scopes.access_after == access::COMMON {
+            self.uav_synced_common.fetch_or(scopes.sync_after, Relaxed);
+            self.uav_synced_srv.fetch_or(scopes.sync_after, Relaxed);
+            self.uav_synced_uav.fetch_or(scopes.sync_after, Relaxed);
+        } else {
+            if (scopes.access_after & access::SHADER_RESOURCE) != 0 {
+                self.uav_synced_srv.fetch_or(scopes.sync_after, Relaxed);
+            }
+            if (scopes.access_after & access::UNORDERED_ACCESS) != 0 {
+                self.uav_synced_uav.fetch_or(scopes.sync_after, Relaxed);
+            }
         }
     }
 
@@ -563,11 +1309,168 @@ impl Rec {
     /// is reset for reuse.
     #[inline]
     pub(crate) fn reset_indirect_state(&self) {
+        self.work_recorded.store(false, Relaxed);
+        self.barriers_recorded.store(false, Relaxed);
+        self.deferred_open.store(false, Relaxed);
+        if self.any.swap(false, Relaxed) {
+            let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+            held.0.clear();
+            held.1 = None;
+            held.2.clear();
+        }
         self.stage_state.store(STAGE_ALL, Relaxed);
+        self.touched_stages.store(0, Relaxed);
+        self.clear_uav_sync();
         self.uav_synced_indirect.store(false, Relaxed);
         self.copy_dirty.store(false, Relaxed);
         self.pfp_sync_pending.store(false, Relaxed);
         self.bump_indirect_gen();
+    }
+
+    /// Whether any GPU work command (draw, dispatch, indirect, copy, clear, or
+    /// untracked deref) has already been recorded on this open recording.
+    #[inline]
+    pub(crate) fn work_recorded(&self) -> bool {
+        self.work_recorded.load(Relaxed)
+    }
+
+    /// Whether this command list recorded zero GPU work and emitted zero D3D12
+    /// barriers directly into the underlying command list (any held barriers
+    /// remain parked in `self.held` and can be folded into an adjacent prelude).
+    #[inline]
+    pub(crate) fn can_omit_from_submit(&self) -> bool {
+        !self.work_recorded.load(Relaxed) && !self.barriers_recorded.load(Relaxed)
+    }
+
+    /// Clones any parked held barriers (for folding a barrier-only list into a
+    /// merged prelude command list) without mutating `self.held` so re-submission
+    /// before reset remains safe.
+    pub(crate) fn clone_parked_barriers(&self) -> Option<ParkedBarriers> {
+        if !self.any.load(Relaxed) {
+            return None;
+        }
+        let held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+        if held.0.is_empty() && held.1.is_none() && held.2.is_empty() {
+            return None;
+        }
+        // SAFETY: `Held` holds borrowed `ManuallyDrop` COM pointers kept alive
+        // by the owning `HostList`'s `states` and `deferred.kept` until GPU completion.
+        let legacy = held.0.iter().map(|b| unsafe { std::ptr::read(b) }).collect();
+        let buffers = held.2.iter().map(|b| unsafe { std::ptr::read(b) }).collect();
+        Some(ParkedBarriers { legacy, global: held.1, buffers })
+    }
+
+    /// Whether this command list supports `ID3D12GraphicsCommandList2`
+    /// (`WriteBufferImmediate`), without flushing or dirtying stage tracking.
+    #[inline]
+    pub(crate) fn has_list2(&self) -> bool {
+        self.list2.is_some()
+    }
+
+    /// Closes the underlying command list after flushing any held barriers,
+    /// without marking stage/copy tracking dirty.
+    ///
+    /// # Safety
+    /// An open command list.
+    #[inline]
+    #[allow(dead_code)]
+    pub(crate) unsafe fn close(&self) -> windows::core::Result<()> {
+        // SAFETY: caller guarantees an open command list.
+        unsafe { self.close_or_park(false) }
+    }
+
+    /// Closes the underlying command list; when `park` is true and neither GPU
+    /// work nor direct D3D12 barriers were recorded, leaves held barriers parked
+    /// in `self.held` so submission can omit this command list and fold its
+    /// barriers into an adjacent prelude command list.
+    ///
+    /// # Safety
+    /// An open command list.
+    #[inline]
+    pub(crate) unsafe fn close_or_park(&self, park: bool) -> windows::core::Result<()> {
+        if self.any.load(Relaxed) && !(park && self.can_omit_from_submit()) {
+            self.flush();
+        }
+        // SAFETY: caller guarantees an open command list.
+        unsafe { self.list.Close() }
+    }
+
+    /// Resets the underlying command list with `allocator` (only after the
+    /// list has closed and finished executing).
+    ///
+    /// # Safety
+    /// List is closed and not in flight on the GPU.
+    #[inline]
+    pub(crate) unsafe fn reset(&self, allocator: &ID3D12CommandAllocator) -> windows::core::Result<()> {
+        // SAFETY: caller's contract.
+        unsafe { self.list.Reset(allocator, None) }
+    }
+
+    /// Casts the closed command list to `ID3D12CommandList` for queue
+    /// submission without flushing or dirtying stage tracking.
+    #[inline]
+    pub(crate) fn as_command_list(&self) -> windows::core::Result<ID3D12CommandList> {
+        windows::core::Interface::cast(&self.list)
+    }
+
+    /// Underlying command list for timestamp query end/resolve on close:
+    /// flushes held barriers without dirtying stage or copy tracking.
+    #[inline]
+    pub(crate) fn list_for_query(&self) -> &ID3D12GraphicsCommandList {
+        if self.any.load(Relaxed) {
+            self.flush();
+        }
+        &self.list
+    }
+
+    /// Underlying command list for texture copies/resolves (`CopyResource` on
+    /// textures, `CopyTextureRegion`, `ResolveSubresource`) and host-private
+    /// readback copies: flushes held barriers and marks work recorded without
+    /// dirtying shader stages or buffer/indirect sync tracking.
+    #[inline]
+    pub(crate) fn list_for_copy_texture(&self) -> &ID3D12GraphicsCommandList {
+        if self.any.load(Relaxed) {
+            self.flush();
+        }
+        self.work_recorded.store(true, Relaxed);
+        &self.list
+    }
+
+    /// Cached `ID3D12GraphicsCommandList1` for texture `ResolveSubresourceRegion`.
+    #[inline]
+    pub(crate) fn list1_for_copy_texture(&self) -> Option<&ID3D12GraphicsCommandList1> {
+        if self.any.load(Relaxed) {
+            self.flush();
+        }
+        self.work_recorded.store(true, Relaxed);
+        self.list1.as_ref()
+    }
+
+    /// Cached `ID3D12GraphicsCommandList2` for host-private `WriteBufferImmediate`
+    /// (e.g. zeroing the list's private indirect-budget buffer): flushes held
+    /// barriers without dirtying title shader or indirect-arg tracking.
+    #[inline]
+    pub(crate) fn list2_for_private_write(&self) -> Option<&ID3D12GraphicsCommandList2> {
+        if self.any.load(Relaxed) {
+            self.flush();
+        }
+        self.work_recorded.store(true, Relaxed);
+        self.list2.as_ref()
+    }
+
+    /// Underlying command list for placed title buffer copies (`place_copy` /
+    /// `place_source`), which immediately emit targeted post-copy barriers
+    /// covering `COPY_DEST -> INDIRECT_ARGUMENT`: flushes held barriers and
+    /// bumps indirect sync without poisoning `copy_dirty` for unrelated buffers.
+    #[inline]
+    pub(crate) fn list_for_copy_buffer(&self) -> &ID3D12GraphicsCommandList {
+        if self.any.load(Relaxed) {
+            self.flush();
+        }
+        self.work_recorded.store(true, Relaxed);
+        self.uav_synced_indirect.store(false, Relaxed);
+        self.bump_indirect_gen();
+        &self.list
     }
 
     /// Raw interface pointer of the underlying command list for diagnostic
@@ -579,26 +1482,38 @@ impl Rec {
 
     #[inline]
     fn record_compute_stage(&self) {
+        self.touched_stages.fetch_or(STAGE_COMPUTE as u8, Relaxed);
         let mut st = self.stage_state.load(Relaxed);
         if (st & DRAINED_GFX_READ_TO_CS) != 0 {
             st &= !(STAGE_GFX_READ | DRAINED_GFX_READ_TO_CS);
         }
         if (st & DRAINED_GFX_UAV_TO_CS) != 0 {
-            st &= !(STAGE_GFX_UAV | DRAINED_GFX_UAV_TO_CS);
+            st &= !(STAGE_GFX_UAV | DRAINED_GFX_UAV_TO_CS | DRAINED_GFX_UAV_TO_GFX);
         }
         if (st & DRAINED_CLEAR_TO_CS) != 0 {
-            st &= !(STAGE_CLEAR_UAV | DRAINED_CLEAR_TO_CS);
+            st &= !(STAGE_CLEAR_UAV | DRAINED_CLEAR_TO_CS | DRAINED_CLEAR_TO_GFX);
         }
-        st |= STAGE_COMPUTE;
+        st = (st | STAGE_COMPUTE) & !DRAINED_CS_TO_GFX;
         self.stage_state.store(st, Relaxed);
     }
 
     #[inline]
     fn record_graphics_stage(&self, writes_uav: bool) {
+        let touched = STAGE_GFX_READ | if writes_uav { STAGE_GFX_UAV } else { 0 };
+        self.touched_stages.fetch_or(touched as u8, Relaxed);
         let mut st = self.stage_state.load(Relaxed);
+        if (st & DRAINED_CS_TO_GFX) != 0 {
+            st &= !(STAGE_COMPUTE | DRAINED_CS_TO_GFX);
+        }
+        if (st & DRAINED_GFX_UAV_TO_GFX) != 0 {
+            st &= !(STAGE_GFX_UAV | DRAINED_GFX_UAV_TO_CS | DRAINED_GFX_UAV_TO_GFX);
+        }
+        if (st & DRAINED_CLEAR_TO_GFX) != 0 {
+            st &= !(STAGE_CLEAR_UAV | DRAINED_CLEAR_TO_CS | DRAINED_CLEAR_TO_GFX);
+        }
         st = (st | STAGE_GFX_READ) & !DRAINED_GFX_READ_TO_CS;
         if writes_uav {
-            st = (st | STAGE_GFX_UAV) & !DRAINED_GFX_UAV_TO_CS;
+            st = (st | STAGE_GFX_UAV) & !(DRAINED_GFX_UAV_TO_CS | DRAINED_GFX_UAV_TO_GFX);
         }
         self.stage_state.store(st, Relaxed);
     }
@@ -608,13 +1523,26 @@ impl Rec {
     /// `GFX -> CS` drain transitivity), and invalidates indirect UAV sync.
     #[inline]
     pub(crate) fn list_for_compute(&self) -> &ID3D12GraphicsCommandList {
-        if self.work.has_pending() {
+        if self.any.load(Relaxed) {
             self.flush();
         }
+        self.work_recorded.store(true, Relaxed);
         self.record_compute_stage();
+        self.clear_uav_sync();
         self.uav_synced_indirect.store(false, Relaxed);
         self.bump_indirect_gen();
-        self.work.mark_recorded();
+        &self.list
+    }
+
+    /// Command list for fixed-function `ClearRenderTargetView` /
+    /// `ClearDepthStencilView`: flushes held barriers without dirtying compute,
+    /// graphics UAV, or copy tracking (target clears never touch those stages).
+    #[inline]
+    pub(crate) fn list_for_clear_target(&self) -> &ID3D12GraphicsCommandList {
+        if self.any.load(Relaxed) {
+            self.flush();
+        }
+        self.work_recorded.store(true, Relaxed);
         &self.list
     }
 
@@ -624,15 +1552,16 @@ impl Rec {
     /// without falsely marking `copy_dirty`.
     #[inline]
     pub(crate) fn list_for_graphics(&self, writes_uav: bool) -> &ID3D12GraphicsCommandList {
-        if self.work.has_pending() {
+        if self.any.load(Relaxed) {
             self.flush();
         }
+        self.work_recorded.store(true, Relaxed);
         self.record_graphics_stage(writes_uav);
         if writes_uav {
+            self.clear_uav_sync();
             self.uav_synced_indirect.store(false, Relaxed);
             self.bump_indirect_gen();
         }
-        self.work.mark_recorded();
         &self.list
     }
 
@@ -659,19 +1588,20 @@ impl Rec {
     /// write UAVs.
     #[inline]
     pub(crate) fn list_for_indirect(&self, is_compute: bool, writes_uav: bool) -> &ID3D12GraphicsCommandList {
-        if self.work.has_pending() {
+        if self.any.load(Relaxed) {
             self.flush();
         }
+        self.work_recorded.store(true, Relaxed);
         if is_compute {
             self.record_compute_stage();
         } else {
             self.record_graphics_stage(writes_uav);
         }
-        if writes_uav {
+        if is_compute || writes_uav {
+            self.clear_uav_sync();
             self.uav_synced_indirect.store(false, Relaxed);
             self.bump_indirect_gen();
         }
-        self.work.mark_recorded();
         &self.list
     }
 
@@ -679,6 +1609,12 @@ impl Rec {
     #[inline]
     pub(crate) fn has_enhanced(&self) -> bool {
         self.list7.is_some()
+    }
+
+    /// Whether this command list records onto `D3D12_COMMAND_LIST_TYPE_COMPUTE`.
+    #[inline]
+    pub(crate) fn is_compute(&self) -> bool {
+        self.compute
     }
 
     /// Records `barriers` now, or holds them for the next use of the list.
@@ -690,38 +1626,30 @@ impl Rec {
             return;
         }
         if barriers.iter().any(is_null_uav) {
-            let st = self.stage_state.load(Relaxed);
-            self.stage_state.store(
-                st & !(STAGE_GFX_READ
-                    | STAGE_GFX_UAV
-                    | STAGE_CLEAR_UAV
-                    | DRAINED_GFX_READ_TO_CS
-                    | DRAINED_GFX_UAV_TO_CS
-                    | DRAINED_CLEAR_TO_CS),
-                Relaxed,
-            );
+            self.stage_state.store(0, Relaxed);
             if !self.copy_dirty.load(Relaxed) {
                 self.uav_synced_indirect.store(true, Relaxed);
             }
         }
         if !on() {
             // (What was held while it was on goes first.)
-            if self.work.has_pending() {
+            if self.any.load(Relaxed) {
                 self.flush();
             }
-            self.work.mark_recorded();
             // SAFETY: the caller's.
             unsafe { self.list.ResourceBarrier(barriers) };
+            self.barriers_recorded.store(true, Relaxed);
             return;
         }
         let more = more();
+        let st = self.stage_state.load(Relaxed);
         let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
         let mut g_scopes = held.1;
         if barriers.len() <= 64 {
             let mut keep = 0u64;
             let mut folded = 0u64;
             for (i, b) in barriers.iter().enumerate() {
-                if g_scopes.is_some_and(|g| global_covers_barrier(g, b))
+                if g_scopes.is_some_and(|g| global_covers_barrier(g, b, st))
                     || uav_covered(&held.0, b)
                     || (more && fold(&mut held.0, b))
                 {
@@ -734,7 +1662,8 @@ impl Rec {
                 }
             }
             if folded > 0 {
-                STATS[2].fetch_add(folded, Relaxed);
+                let extra = held.fold_held_null_uav(st);
+                STATS[2].fetch_add(folded + extra, Relaxed);
             }
             if keep != 0 {
                 let conflict = !held.0.is_empty()
@@ -743,16 +1672,16 @@ impl Rec {
                             && named(b).is_some_and(|r| held.0.iter().filter_map(named).any(|h| h == r))
                     });
                 if conflict {
-                    self.work.mark_recorded();
                     // SAFETY: as in `flush`.
                     unsafe { self.list.ResourceBarrier(&held.0) };
+                    self.barriers_recorded.store(true, Relaxed);
                     STATS[1].fetch_add(1, Relaxed);
                     held.0.clear();
                 }
                 let mut late_folded = 0u64;
                 for (i, b) in barriers.iter().enumerate() {
                     if keep & (1u64 << i) != 0 {
-                        if g_scopes.is_some_and(|g| global_covers_barrier(g, b)) || uav_covered(&held.0, b) {
+                        if g_scopes.is_some_and(|g| global_covers_barrier(g, b, st)) || uav_covered(&held.0, b) {
                             late_folded += 1;
                         } else {
                             // SAFETY: a plain copy of the descriptions; nothing is released
@@ -769,7 +1698,7 @@ impl Rec {
             let mut rest: Vec<&D3D12_RESOURCE_BARRIER> = Vec::with_capacity(barriers.len());
             let mut folded = 0u64;
             for b in barriers {
-                if g_scopes.is_some_and(|g| global_covers_barrier(g, b))
+                if g_scopes.is_some_and(|g| global_covers_barrier(g, b, st))
                     || uav_covered(&held.0, b)
                     || (more && fold(&mut held.0, b))
                 {
@@ -782,15 +1711,16 @@ impl Rec {
                 }
             }
             if folded > 0 {
-                STATS[2].fetch_add(folded, Relaxed);
+                let extra = held.fold_held_null_uav(st);
+                STATS[2].fetch_add(folded + extra, Relaxed);
             }
             // A resource whose state changes again: what is held goes first, so
             // that no call holds two changes of one resource.
             if rest.iter().filter_map(|b| named(b)).any(|r| held.0.iter().filter_map(named).any(|h| h == r)) {
                 if !held.0.is_empty() {
-                    self.work.mark_recorded();
                     // SAFETY: as in `flush`.
                     unsafe { self.list.ResourceBarrier(&held.0) };
+                    self.barriers_recorded.store(true, Relaxed);
                     STATS[1].fetch_add(1, Relaxed);
                 }
                 held.0.clear();
@@ -799,7 +1729,7 @@ impl Rec {
             // through them (their pointers are borrowed, `ManuallyDrop`).
             let mut late_folded = 0u64;
             for b in rest {
-                if g_scopes.is_some_and(|g| global_covers_barrier(g, b)) || uav_covered(&held.0, b) {
+                if g_scopes.is_some_and(|g| global_covers_barrier(g, b, st)) || uav_covered(&held.0, b) {
                     late_folded += 1;
                 } else {
                     held.0.push(unsafe { std::ptr::read(b) });
@@ -810,7 +1740,7 @@ impl Rec {
             }
         }
         STATS[0].fetch_add(1, Relaxed);
-        self.work.set_pending(!held.0.is_empty() || held.1.is_some() || !held.2.is_empty());
+        self.any.store(!held.0.is_empty() || held.1.is_some() || !held.2.is_empty(), Relaxed);
     }
 
     /// The list for state that no barrier has to go before: the root
@@ -820,7 +1750,7 @@ impl Rec {
     /// writes a resource until a draw, clear or dispatch, which goes through
     /// `Deref`). With [`more`] what is held stays held; else as `Deref`.
     pub(crate) fn quiet(&self) -> &ID3D12GraphicsCommandList {
-        if !more() && self.work.has_pending() {
+        if !more() && self.any.load(Relaxed) {
             self.flush();
         }
         &self.list
@@ -829,7 +1759,7 @@ impl Rec {
     /// Cached `ID3D12GraphicsCommandList1`, leaving held barriers held when
     /// [`more`] is on (for `OMSetDepthBounds`).
     pub(crate) fn list1_quiet(&self) -> Option<&ID3D12GraphicsCommandList1> {
-        if !more() && self.work.has_pending() {
+        if !more() && self.any.load(Relaxed) {
             self.flush();
         }
         self.list1.as_ref()
@@ -838,7 +1768,7 @@ impl Rec {
     /// Cached `ID3D12GraphicsCommandList5`, leaving held barriers held when
     /// [`more`] is on (for `RSSetShadingRate` / `RSSetShadingRateImage`).
     pub(crate) fn list5_quiet(&self) -> Option<&ID3D12GraphicsCommandList5> {
-        if !more() && self.work.has_pending() {
+        if !more() && self.any.load(Relaxed) {
             self.flush();
         }
         self.list5.as_ref()
@@ -847,33 +1777,30 @@ impl Rec {
     /// Cached `ID3D12GraphicsCommandList6`, with held barriers recorded first
     /// (for `DispatchMesh`).
     pub(crate) fn list6(&self, writes_uav: bool) -> Option<&ID3D12GraphicsCommandList6> {
-        if self.work.has_pending() {
+        if self.any.load(Relaxed) {
             self.flush();
         }
+        self.work_recorded.store(true, Relaxed);
         self.record_graphics_stage(writes_uav);
         if writes_uav {
+            self.clear_uav_sync();
             self.uav_synced_indirect.store(false, Relaxed);
             self.bump_indirect_gen();
         }
-        let list6 = self.list6.as_ref();
-        if list6.is_some() {
-            self.work.mark_recorded();
-        }
-        list6
+        self.list6.as_ref()
     }
 
     /// Cached `ID3D12GraphicsCommandList7`, with held barriers recorded first
     /// (for direct enhanced barriers in host passes such as HWRT).
     pub(crate) fn list7(&self) -> Option<&ID3D12GraphicsCommandList7> {
-        if self.work.has_pending() {
+        if self.any.load(Relaxed) {
             self.flush();
         }
+        self.work_recorded.store(true, Relaxed);
         self.stage_state.store(STAGE_ALL, Relaxed);
-        let list7 = self.list7.as_ref();
-        if list7.is_some() {
-            self.work.mark_recorded();
-        }
-        list7
+        self.touched_stages.store(STAGE_ALL as u8, Relaxed);
+        self.clear_uav_sync();
+        self.list7.as_ref()
     }
 
     /// Records one enhanced global barrier (held and coalesced with adjacent
@@ -893,8 +1820,22 @@ impl Rec {
             access_before: barrier.AccessBefore.0 as u32,
             access_after: barrier.AccessAfter.0 as u32,
         };
+        if self.compute {
+            scopes = crate::list::groups::for_compute(scopes);
+        }
         let st = self.stage_state.load(Relaxed);
-        if narrow_barriers_on() {
+        if !self.compute && narrow_barriers_on() {
+            if !self.copy_dirty.load(Relaxed)
+                && uav_global_subsumed(
+                    scopes,
+                    self.uav_synced_srv.load(Relaxed),
+                    self.uav_synced_uav.load(Relaxed),
+                    self.uav_synced_common.load(Relaxed),
+                )
+            {
+                STATS[2].fetch_add(1, Relaxed);
+                return true;
+            }
             let (narrowed, did_narrow) = narrow_sync_before(scopes, st);
             if did_narrow {
                 scopes = narrowed;
@@ -903,6 +1844,7 @@ impl Rec {
         }
         let next_st = advance_stage_state_on_global(st, scopes);
         self.stage_state.store(next_st, Relaxed);
+        self.note_uav_sync(st, scopes);
         if scope_covers_indirect_arg_with(scopes, self.copy_dirty.load(Relaxed)) {
             self.uav_synced_indirect.store(true, Relaxed);
             self.copy_dirty.store(false, Relaxed);
@@ -916,9 +1858,9 @@ impl Rec {
                         held.1 = Some(merged);
                     } else {
                         if !held.0.is_empty() {
-                            self.work.mark_recorded();
                             // SAFETY: as in `flush`.
                             unsafe { self.list.ResourceBarrier(&held.0) };
+                            self.barriers_recorded.store(true, Relaxed);
                             held.0.clear();
                             STATS[1].fetch_add(1, Relaxed);
                         }
@@ -928,33 +1870,43 @@ impl Rec {
                             NumBarriers: 1,
                             Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: &prev_b },
                         };
-                        self.work.mark_recorded();
                         // SAFETY: open list; `prev_b` outlives the call.
                         unsafe { list7.Barrier(&[group]) };
+                        self.barriers_recorded.store(true, Relaxed);
                         held.1 = Some(scopes);
                     }
                 }
                 None => held.1 = Some(scopes),
             }
-            let dropped = held.fold_held_null_uav();
+            let dropped = held.fold_held_null_uav(st);
             if dropped > 0 {
                 STATS[2].fetch_add(dropped, Relaxed);
             }
-            self.work.set_pending(true);
+            if let Some(g) = held.1
+                && !held.2.is_empty()
+            {
+                let before_len = held.2.len();
+                held.2.retain(|b| !global_subsumes_buffer(g, b));
+                let stripped = (before_len - held.2.len()) as u64;
+                if stripped > 0 {
+                    STATS[2].fetch_add(stripped, Relaxed);
+                }
+            }
+            self.any.store(true, Relaxed);
             return true;
         }
-        if self.work.has_pending() {
+        if self.any.load(Relaxed) {
             self.flush();
         }
-        let b = to_d3d12_global(scopes);
+        let sanitized = to_d3d12_global(scopes);
         let group = D3D12_BARRIER_GROUP {
             Type: D3D12_BARRIER_TYPE_GLOBAL,
             NumBarriers: 1,
-            Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: &b },
+            Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: &sanitized },
         };
-        self.work.mark_recorded();
-        // SAFETY: the caller's; `b` outlives the call.
+        // SAFETY: the caller's; `sanitized` outlives the call.
         unsafe { list7.Barrier(&[group]) };
+        self.barriers_recorded.store(true, Relaxed);
         true
     }
 
@@ -965,33 +1917,110 @@ impl Rec {
     ///
     /// # Safety
     /// An open list; `barrier.pResource` is kept alive until the list finishes.
-    pub(crate) unsafe fn buffer_barrier(&self, barrier: D3D12_BUFFER_BARRIER) -> bool {
+    pub(crate) unsafe fn buffer_barrier(&self, mut barrier: D3D12_BUFFER_BARRIER) -> bool {
         let Some(list7) = self.list7.as_ref() else {
             return false;
         };
+        let mut scopes = crate::list::groups::Scopes {
+            sync_before: barrier.SyncBefore.0 as u32,
+            sync_after: barrier.SyncAfter.0 as u32,
+            access_before: barrier.AccessBefore.0 as u32,
+            access_after: barrier.AccessAfter.0 as u32,
+        };
+        if self.compute {
+            scopes = crate::list::groups::for_compute(scopes);
+        } else if narrow_barriers_on() {
+            if !self.copy_dirty.load(Relaxed)
+                && uav_global_subsumed(
+                    scopes,
+                    self.uav_synced_srv.load(Relaxed),
+                    self.uav_synced_uav.load(Relaxed),
+                    self.uav_synced_common.load(Relaxed),
+                )
+            {
+                STATS[2].fetch_add(1, Relaxed);
+                return true;
+            }
+            let (narrowed, did_narrow) = narrow_sync_before(scopes, self.stage_state.load(Relaxed));
+            if did_narrow {
+                scopes = narrowed;
+                STATS[3].fetch_add(1, Relaxed);
+            }
+        }
+        barrier.SyncBefore = D3D12_BARRIER_SYNC(scopes.sync_before as i32);
+        barrier.SyncAfter = D3D12_BARRIER_SYNC(scopes.sync_after as i32);
+        barrier.AccessBefore = D3D12_BARRIER_ACCESS(scopes.access_before as i32);
+        barrier.AccessAfter = D3D12_BARRIER_ACCESS(scopes.access_after as i32);
+        let target_raw = barrier.pResource.as_ref().map(|r| windows::core::Interface::as_raw(r) as usize);
+        let copy_dirty = self.copy_dirty.load(Relaxed);
+        if let Some(raw) = target_raw {
+            let epoch = self.indirect_sync_gen.load(Relaxed);
+            if scope_covers_indirect_arg_with(scopes, copy_dirty) {
+                let idx = (self.indirect_synced_next.fetch_add(1, Relaxed) as usize) & 3;
+                self.indirect_synced_bufs[idx].0.store(raw, Relaxed);
+                self.indirect_synced_bufs[idx].1.store(epoch, Relaxed);
+            }
+            if scope_covers_compute_srv_with(scopes, copy_dirty) {
+                let idx = (self.srv_synced_next.fetch_add(1, Relaxed) as usize) & 3;
+                self.srv_synced_bufs[idx].0.store(raw, Relaxed);
+                self.srv_synced_bufs[idx].1.store(epoch, Relaxed);
+            }
+        }
         if on() {
             let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
-            let target_raw = barrier.pResource.as_ref().map(|r| windows::core::Interface::as_raw(r) as usize);
-            let dup = target_raw.is_some()
-                && held.2.iter().any(|h| {
-                    h.pResource.as_ref().map(|r| windows::core::Interface::as_raw(r) as usize) == target_raw
-                });
-            if dup {
+            let dup_idx = target_raw.and_then(|tr| {
+                held.2.iter().position(|h| {
+                    h.pResource.as_ref().map(|r| windows::core::Interface::as_raw(r) as usize) == Some(tr)
+                })
+            });
+            if let Some(idx) = dup_idx {
+                let prev = &mut held.2[idx];
+                // Fold back-to-back placed copies on the same buffer with zero
+                // intervening work: `COPY/COPY_DEST -> shader` followed by
+                // `shader -> COPY/(COPY_DEST|COPY_SOURCE)` becomes a single
+                // `COPY/COPY_DEST -> COPY/(COPY_DEST|COPY_SOURCE)` barrier.
+                if prev.SyncBefore == D3D12_BARRIER_SYNC_COPY
+                    && prev.AccessBefore == D3D12_BARRIER_ACCESS_COPY_DEST
+                    && barrier.SyncAfter == D3D12_BARRIER_SYNC_COPY
+                    && (barrier.AccessAfter == D3D12_BARRIER_ACCESS_COPY_DEST
+                        || barrier.AccessAfter == D3D12_BARRIER_ACCESS_COPY_SOURCE)
+                {
+                    prev.SyncAfter = D3D12_BARRIER_SYNC_COPY;
+                    prev.AccessAfter = barrier.AccessAfter;
+                    STATS[2].fetch_add(1, Relaxed);
+                    self.any.store(true, Relaxed);
+                    return true;
+                }
+                let prev_s = crate::list::groups::Scopes {
+                    sync_before: prev.SyncBefore.0 as u32,
+                    sync_after: prev.SyncAfter.0 as u32,
+                    access_before: prev.AccessBefore.0 as u32,
+                    access_after: prev.AccessAfter.0 as u32,
+                };
+                if let Some(merged) = merge_scopes(prev_s, scopes) {
+                    prev.SyncBefore = D3D12_BARRIER_SYNC(merged.sync_before as i32);
+                    prev.SyncAfter = D3D12_BARRIER_SYNC(merged.sync_after as i32);
+                    prev.AccessBefore = D3D12_BARRIER_ACCESS(merged.access_before as i32);
+                    prev.AccessAfter = D3D12_BARRIER_ACCESS(merged.access_after as i32);
+                    STATS[2].fetch_add(1, Relaxed);
+                    self.any.store(true, Relaxed);
+                    return true;
+                }
                 let group = D3D12_BARRIER_GROUP {
                     Type: D3D12_BARRIER_TYPE_BUFFER,
                     NumBarriers: held.2.len() as u32,
                     Anonymous: D3D12_BARRIER_GROUP_0 { pBufferBarriers: held.2.as_ptr() },
                 };
-                self.work.mark_recorded();
                 // SAFETY: open list; buffered resources stay alive until reset.
                 unsafe { list7.Barrier(&[group]) };
+                self.barriers_recorded.store(true, Relaxed);
                 held.2.clear();
             }
             held.2.push(barrier);
-            self.work.set_pending(true);
+            self.any.store(true, Relaxed);
             return true;
         }
-        if self.work.has_pending() {
+        if self.any.load(Relaxed) {
             self.flush();
         }
         let group = D3D12_BARRIER_GROUP {
@@ -999,9 +2028,108 @@ impl Rec {
             NumBarriers: 1,
             Anonymous: D3D12_BARRIER_GROUP_0 { pBufferBarriers: &barrier },
         };
-        self.work.mark_recorded();
         // SAFETY: open list; `barrier` outlives the call.
         unsafe { list7.Barrier(&[group]) };
+        self.barriers_recorded.store(true, Relaxed);
+        true
+    }
+
+    /// Records an enhanced global barrier and optional enhanced buffer barrier
+    /// in a single `ID3D12GraphicsCommandList7::Barrier` call (or coalesces both
+    /// into `held` when `on()` is enabled). Returns `false` if enhanced
+    /// barriers are unavailable on this list.
+    ///
+    /// # Safety
+    /// An open list; any resource in `buf` stays alive until GPU completion.
+    pub(crate) unsafe fn global_and_buffer(
+        &self,
+        barrier: &D3D12_GLOBAL_BARRIER,
+        buf: Option<D3D12_BUFFER_BARRIER>,
+    ) -> bool {
+        let Some(list7) = self.list7.as_ref() else {
+            return false;
+        };
+        if on() || buf.is_none() {
+            // SAFETY: caller's contract.
+            let ok = unsafe { self.global(barrier) };
+            if ok && let Some(b) = buf {
+                // SAFETY: caller's contract.
+                let _ = unsafe { self.buffer_barrier(b) };
+            }
+            return ok;
+        }
+        let mut scopes = crate::list::groups::Scopes {
+            sync_before: barrier.SyncBefore.0 as u32,
+            sync_after: barrier.SyncAfter.0 as u32,
+            access_before: barrier.AccessBefore.0 as u32,
+            access_after: barrier.AccessAfter.0 as u32,
+        };
+        if self.compute {
+            scopes = crate::list::groups::for_compute(scopes);
+        }
+        let st = self.stage_state.load(Relaxed);
+        let skip_global = !self.compute
+            && narrow_barriers_on()
+            && !self.copy_dirty.load(Relaxed)
+            && uav_global_subsumed(
+                scopes,
+                self.uav_synced_srv.load(Relaxed),
+                self.uav_synced_uav.load(Relaxed),
+                self.uav_synced_common.load(Relaxed),
+            );
+        if skip_global {
+            STATS[2].fetch_add(1, Relaxed);
+            let b = buf.expect("checked above");
+            // SAFETY: caller's contract.
+            return unsafe { self.buffer_barrier(b) };
+        }
+        if !self.compute && narrow_barriers_on() {
+            let (narrowed, did_narrow) = narrow_sync_before(scopes, st);
+            if did_narrow {
+                scopes = narrowed;
+                STATS[3].fetch_add(1, Relaxed);
+            }
+        }
+        let next_st = advance_stage_state_on_global(st, scopes);
+        self.stage_state.store(next_st, Relaxed);
+        self.note_uav_sync(st, scopes);
+        if scope_covers_indirect_arg_with(scopes, self.copy_dirty.load(Relaxed)) {
+            self.uav_synced_indirect.store(true, Relaxed);
+            self.copy_dirty.store(false, Relaxed);
+            self.pfp_sync_pending.store(false, Relaxed);
+        }
+        let mut b = buf.expect("checked above");
+        if self.compute {
+            let b_scopes = crate::list::groups::for_compute(crate::list::groups::Scopes {
+                sync_before: b.SyncBefore.0 as u32,
+                sync_after: b.SyncAfter.0 as u32,
+                access_before: b.AccessBefore.0 as u32,
+                access_after: b.AccessAfter.0 as u32,
+            });
+            b.SyncBefore = D3D12_BARRIER_SYNC(b_scopes.sync_before as i32);
+            b.SyncAfter = D3D12_BARRIER_SYNC(b_scopes.sync_after as i32);
+            b.AccessBefore = D3D12_BARRIER_ACCESS(b_scopes.access_before as i32);
+            b.AccessAfter = D3D12_BARRIER_ACCESS(b_scopes.access_after as i32);
+        }
+        if self.any.load(Relaxed) {
+            self.flush();
+        }
+        let sanitized = to_d3d12_global(scopes);
+        let groups = [
+            D3D12_BARRIER_GROUP {
+                Type: D3D12_BARRIER_TYPE_GLOBAL,
+                NumBarriers: 1,
+                Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: &sanitized },
+            },
+            D3D12_BARRIER_GROUP {
+                Type: D3D12_BARRIER_TYPE_BUFFER,
+                NumBarriers: 1,
+                Anonymous: D3D12_BARRIER_GROUP_0 { pBufferBarriers: &b },
+            },
+        ];
+        // SAFETY: open list; both barrier structs and `b.pResource` outlive the call.
+        unsafe { list7.Barrier(&groups) };
+        self.barriers_recorded.store(true, Relaxed);
         true
     }
 
@@ -1085,15 +2213,34 @@ impl Rec {
         Some(n)
     }
 
+    /// Whether `buf` is already synchronized for `COMPUTE_SHADING` / `SHADER_RESOURCE`
+    /// reads with zero intervening writes (via either a prior full-UAV global barrier
+    /// or a targeted `buffer_barrier` in the current epoch).
+    fn is_compute_srv_synced(&self, buf: &ID3D12Resource) -> bool {
+        if self.list7.is_none() || self.pfp_sync_pending.load(Relaxed) || self.copy_dirty.load(Relaxed) {
+            return false;
+        }
+        use crate::list::groups::sync;
+        let srv_mask = self.uav_synced_srv.load(Relaxed) | self.uav_synced_common.load(Relaxed);
+        if srv_mask != 0 && uav_sync_subsumes(srv_mask, sync::COMPUTE_SHADING) {
+            return true;
+        }
+        let epoch = self.indirect_sync_gen.load(Relaxed);
+        let raw = windows::core::Interface::as_raw(buf) as usize;
+        self.srv_synced_bufs
+            .iter()
+            .any(|(p, g)| g.load(Relaxed) == epoch && p.load(Relaxed) == raw)
+    }
+
     /// What is held goes to the list, in one call.
     fn flush(&self) {
         let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
-        self.work.set_pending(false);
+        self.any.store(false, Relaxed);
         if !held.0.is_empty() {
-            self.work.mark_recorded();
             // SAFETY: the barriers were asked for on this open list, in order;
             // their resources are alive (`Held`).
             unsafe { self.list.ResourceBarrier(&held.0) };
+            self.barriers_recorded.store(true, Relaxed);
             held.0.clear();
             STATS[1].fetch_add(1, Relaxed);
         }
@@ -1121,9 +2268,9 @@ impl Rec {
                 };
                 n += 1;
             }
-            self.work.mark_recorded();
             // SAFETY: open list; `global_b` and `held.2` outlive the call.
             unsafe { list7.Barrier(&groups[..n]) };
+            self.barriers_recorded.store(true, Relaxed);
             held.2.clear();
         }
     }
@@ -1245,18 +2392,20 @@ fn fold(held: &mut Vec<D3D12_RESOURCE_BARRIER>, b: &D3D12_RESOURCE_BARRIER) -> b
 impl std::ops::Deref for Rec {
     type Target = ID3D12GraphicsCommandList;
 
-    /// The list, with what is held recorded first; a command recorded through
-    /// it executes on the GPU, so the list now holds GPU work.
+    /// The list, with what is held recorded first.
     fn deref(&self) -> &ID3D12GraphicsCommandList {
-        if self.work.has_pending() {
-            self.flush();
+        let s = &*self.0;
+        if s.any.load(Relaxed) {
+            s.flush();
         }
-        self.stage_state.store(STAGE_ALL, Relaxed);
-        self.uav_synced_indirect.store(false, Relaxed);
-        self.copy_dirty.store(true, Relaxed);
-        self.bump_indirect_gen();
-        self.work.mark_recorded();
-        &self.list
+        s.work_recorded.store(true, Relaxed);
+        s.stage_state.store(STAGE_ALL, Relaxed);
+        s.touched_stages.store(STAGE_ALL as u8, Relaxed);
+        s.clear_uav_sync();
+        s.uav_synced_indirect.store(false, Relaxed);
+        s.copy_dirty.store(true, Relaxed);
+        s.bump_indirect_gen();
+        &s.list
     }
 }
 
@@ -1407,11 +2556,11 @@ mod tests {
         };
         assert!(global_covers_named_uav(full));
         assert!(!global_covers_null_uav(full));
-        assert!(!global_covers_barrier(full, &uav));
+        assert!(!global_covers_barrier(full, &uav, STAGE_ALL));
         let common = full_global_scopes();
         assert!(global_covers_named_uav(common));
         assert!(global_covers_null_uav(common));
-        assert!(global_covers_barrier(common, &uav));
+        assert!(global_covers_barrier(common, &uav, STAGE_ALL));
         let shading_only = Scopes {
             sync_before: sync::ALL_SHADING,
             sync_after: sync::ALL_SHADING,
@@ -1495,7 +2644,7 @@ mod tests {
             access_after: access::INDIRECT_ARGUMENT | access::SHADER_RESOURCE,
         };
         let mut held = Held(vec![tr, uav], Some(partial), Vec::new());
-        assert_eq!(held.fold_held_null_uav(), 1);
+        assert_eq!(held.fold_held_null_uav(STAGE_ALL), 1);
         assert_eq!(held.0.len(), 1);
         assert_eq!(held.0[0].Type, D3D12_RESOURCE_BARRIER_TYPE_TRANSITION);
         let merged = held.1.expect("merged global barrier");
@@ -1668,6 +2817,37 @@ mod tests {
     }
 
     #[test]
+    fn global_and_buffer_records_cleanly_on_d3d12() {
+        let Some(host) = crate::host::host() else { return };
+        if !crate::list::enhanced() {
+            return;
+        }
+        let Some(buf) = buffer() else { return };
+        let Ok(hl) = host.new_list() else { return };
+        let rec = &hl.list;
+        if !rec.has_enhanced() {
+            hl.close();
+            return;
+        }
+        let _ = host.log_messages();
+        let b = D3D12_BUFFER_BARRIER {
+            SyncBefore: D3D12_BARRIER_SYNC_EXECUTE_INDIRECT,
+            SyncAfter: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+            AccessBefore: D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT,
+            AccessAfter: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+            // SAFETY: borrowed COM pointer kept alive by `buf` until after `hl.close()`.
+            pResource: std::mem::ManuallyDrop::new(unsafe { std::mem::transmute_copy(&buf) }),
+            Offset: 0,
+            Size: u64::MAX,
+        };
+        // SAFETY: open command list and live buffer.
+        assert!(unsafe { rec.global_and_buffer(&uav_global_barrier(), Some(b)) });
+        assert!(unsafe { rec.global_and_buffer(&uav_global_barrier(), None) });
+        hl.close();
+        assert_eq!(host.log_messages(), None);
+    }
+
+    #[test]
     fn global_covers_named_uav_accepts_full_uav_stage_mask() {
         use crate::list::groups::{Scopes, access, sync};
         let uav_stages = sync::ALL_SHADING | sync::CLEAR_UNORDERED_ACCESS_VIEW;
@@ -1785,5 +2965,432 @@ mod tests {
         let (s8, n8) = narrow_sync_before(vb, STAGE_COMPUTE);
         assert!(!n8);
         assert_eq!(s8.sync_before, sync::ALL_SHADING);
+
+        // 8. Pure graphics chain (compute drained via ALL_SHADING -> DRAW/VERTEX_SHADING + draw)
+        // narrows ALL_SHADING -> VERTEX_SHADING | PIXEL_SHADING (dropping COMPUTE_SHADING).
+        let cs_to_gfx = Scopes {
+            sync_before: sync::ALL_SHADING,
+            sync_after: sync::VERTEX_SHADING,
+            access_before: access::UNORDERED_ACCESS,
+            access_after: access::SHADER_RESOURCE,
+        };
+        let mut gst = STAGE_ALL;
+        gst = advance_stage_state_on_global(gst, cs_to_gfx);
+        assert_ne!(gst & DRAINED_CS_TO_GFX, 0);
+        // Simulate graphics draw establishing transitivity.
+        if (gst & DRAINED_CS_TO_GFX) != 0 {
+            gst &= !(STAGE_COMPUTE | DRAINED_CS_TO_GFX);
+        }
+        gst |= STAGE_GFX_READ;
+        let (s9, n9) = narrow_sync_before(all_uav_to_ps_srv, gst);
+        assert!(n9, "compute-clean graphics chain should drop COMPUTE_SHADING");
+        assert_eq!(s9.sync_before, sync::VERTEX_SHADING | sync::PIXEL_SHADING);
+        let non_pixel_to_ps = Scopes {
+            sync_before: sync::NON_PIXEL_SHADING,
+            sync_after: sync::PIXEL_SHADING,
+            access_before: access::UNORDERED_ACCESS,
+            access_after: access::SHADER_RESOURCE,
+        };
+        let (s10, n10) = narrow_sync_before(non_pixel_to_ps, gst);
+        assert!(n10, "compute-clean graphics chain should narrow NON_PIXEL_SHADING to VERTEX_SHADING");
+        assert_eq!(s10.sync_before, sync::VERTEX_SHADING);
+
+        // 9. UAV-only SyncBefore narrows across non-UAV graphics draws (`STAGE_GFX_UAV == 0`,
+        // `STAGE_GFX_READ != 0`), and `VERTEX_SHADING | PIXEL_SHADING` counts as `drains_gfx`.
+        let uav_clean_gfx = STAGE_COMPUTE | STAGE_GFX_READ;
+        let (s11, n11) = narrow_sync_before(all_uav_to_cs_srv, uav_clean_gfx);
+        assert!(n11, "UAV-only barrier should narrow to COMPUTE_SHADING when only non-UAV gfx draws ran");
+        assert_eq!(s11.sync_before, sync::COMPUTE_SHADING);
+        let (s12, n12) = narrow_sync_before(all_srv_to_cs_uav, uav_clean_gfx);
+        assert!(!n12, "SRV-reading barrier must NOT ignore STAGE_GFX_READ");
+        assert_eq!(s12.sync_before, sync::ALL_SHADING);
+        let drained_vp = advance_stage_state_on_global(
+            STAGE_GFX_READ | STAGE_GFX_UAV,
+            Scopes {
+                sync_before: sync::VERTEX_SHADING | sync::PIXEL_SHADING,
+                sync_after: sync::ALL,
+                access_before: access::UNORDERED_ACCESS,
+                access_after: access::SHADER_RESOURCE,
+            },
+        );
+        assert_eq!(drained_vp & (STAGE_GFX_READ | STAGE_GFX_UAV), 0);
+
+        // 10. `uav_global_subsumed` skips redundant UAV-only global barriers when
+        // prior barriers already drained all dirty UAV stages for the requested
+        // consumer `(sync_after, access_after)` with zero intervening UAV writes,
+        // without creating false cross-products between SRV and UAV sync masks.
+        let cs_uav_to_all_srv = Scopes {
+            sync_before: sync::COMPUTE_SHADING,
+            sync_after: sync::ALL_SHADING,
+            access_before: access::UNORDERED_ACCESS,
+            access_after: access::SHADER_RESOURCE,
+        };
+        let cs_uav_to_all_srv_uav = Scopes {
+            sync_before: sync::COMPUTE_SHADING,
+            sync_after: sync::ALL_SHADING,
+            access_before: access::UNORDERED_ACCESS,
+            access_after: access::SHADER_RESOURCE | access::UNORDERED_ACCESS,
+        };
+        assert!(uav_global_subsumed(cs_uav_to_all_srv, sync::ALL_SHADING, sync::ALL_SHADING, 0));
+        assert!(uav_global_subsumed(cs_uav_to_all_srv_uav, sync::ALL_SHADING, sync::ALL_SHADING, 0));
+        // Union of CS + PS covers CS|PS for SRV, but NOT UAV if uav_sync == 0.
+        assert!(uav_global_subsumed(
+            Scopes {
+                sync_before: sync::COMPUTE_SHADING,
+                sync_after: sync::COMPUTE_SHADING | sync::PIXEL_SHADING,
+                access_before: access::UNORDERED_ACCESS,
+                access_after: access::SHADER_RESOURCE,
+            },
+            sync::COMPUTE_SHADING | sync::PIXEL_SHADING,
+            0,
+            0,
+        ));
+        assert!(!uav_global_subsumed(cs_uav_to_all_srv_uav, sync::ALL_SHADING, 0, 0));
+        // No cross-product: (CS, SRV) + (PS, UAV) does NOT subsume (CS, UAV).
+        assert!(!uav_global_subsumed(
+            Scopes {
+                sync_before: sync::COMPUTE_SHADING,
+                sync_after: sync::COMPUTE_SHADING,
+                access_before: access::UNORDERED_ACCESS,
+                access_after: access::UNORDERED_ACCESS,
+            },
+            sync::COMPUTE_SHADING,
+            sync::PIXEL_SHADING,
+            0,
+        ));
+        assert!(!uav_global_subsumed(cs_uav_to_all_srv, 0, 0, 0));
+        assert!(!uav_global_subsumed(all_srv_to_cs_uav, sync::ALL, sync::ALL, sync::ALL));
+        let uav_to_indirect = Scopes {
+            sync_before: sync::COMPUTE_SHADING,
+            sync_after: sync::EXECUTE_INDIRECT,
+            access_before: access::UNORDERED_ACCESS,
+            access_after: access::INDIRECT_ARGUMENT,
+        };
+        assert!(!uav_global_subsumed(uav_to_indirect, sync::ALL_SHADING, sync::ALL_SHADING, 0));
+        assert!(uav_global_subsumed(uav_to_indirect, sync::ALL, sync::ALL, sync::ALL));
+
+        // 11. `after_gfx_entry` draining graphics UAV sets `DRAINED_GFX_UAV_TO_GFX`
+        // so a subsequent non-UAV graphics draw clears `STAGE_GFX_UAV` and `STAGE_CLEAR_UAV`.
+        let gfx_st = advance_stage_state_on_global(
+            STAGE_ALL,
+            Scopes {
+                sync_before: sync::ALL_SHADING | sync::CLEAR_UNORDERED_ACCESS_VIEW,
+                sync_after: sync::ALL_SHADING,
+                access_before: access::UNORDERED_ACCESS,
+                access_after: access::SHADER_RESOURCE,
+            },
+        );
+        assert_ne!(gfx_st & DRAINED_GFX_UAV_TO_GFX, 0);
+        assert_ne!(gfx_st & DRAINED_CLEAR_TO_GFX, 0);
+    }
+
+    #[test]
+    fn join_barriers_and_more_default_off_and_honor_one_opt_in() {
+        use std::ffi::OsStr;
+        assert!(!on_for(None));
+        assert!(!on_for(Some(OsStr::new("0"))));
+        assert!(!on_for(Some(OsStr::new(""))));
+        assert!(on_for(Some(OsStr::new("1"))));
+
+        assert!(!more_for(false, None));
+        assert!(!more_for(false, Some(OsStr::new("1"))));
+        assert!(!more_for(true, None));
+        assert!(!more_for(true, Some(OsStr::new("0"))));
+        assert!(more_for(true, Some(OsStr::new("1"))));
+    }
+
+    #[test]
+    fn compute_rec_sanitizes_global_barriers() {
+        use crate::list::groups::{Scopes, access, scopes_valid, sync};
+        let Some(host) = crate::host::host() else { return };
+        let Ok(hl) = host.new_list() else { return };
+        let rec = &hl.list;
+        if !rec.has_enhanced() {
+            hl.close();
+            return;
+        }
+        assert!(rec.is_compute());
+        let gfx_global = Scopes {
+            sync_before: sync::ALL_SHADING | sync::INDEX_INPUT,
+            sync_after: sync::PIXEL_SHADING,
+            access_before: access::VERTEX_BUFFER | access::SHADER_RESOURCE,
+            access_after: access::RENDER_TARGET | access::UNORDERED_ACCESS,
+        };
+        let d3d = to_d3d12_global(gfx_global);
+        let expected = crate::list::groups::for_compute(gfx_global);
+        assert!(scopes_valid(&expected));
+        // SAFETY: open compute command list with valid D3D12 global barrier description.
+        assert!(unsafe { rec.global(&d3d) });
+        if on() {
+            assert_eq!(rec.0.held.lock().unwrap().1, Some(expected));
+        }
+        hl.close();
+        assert_eq!(host.log_messages(), None);
+    }
+
+    #[test]
+    fn parked_barriers_and_barrier_acc_fold_cleanly_on_d3d12() {
+        use crate::list::groups::{Scopes, access, sync};
+        let Some(host) = crate::host::host() else { return };
+        let _ = host.log_messages();
+        let Ok(hl) = host.new_list() else { return };
+        let Some(buf_a) = host.uav_buffer(64 << 10) else { return };
+        let Some(buf_b) = host.uav_buffer(64 << 10) else { return };
+
+        // Fresh list with no GPU work or direct barriers can be omitted.
+        assert!(hl.list.can_omit_from_submit());
+        assert!(hl.list.clone_parked_barriers().is_none());
+
+        // Record transitions + global barrier onto `hl` without GPU work and
+        // close with `park = true`.
+        let t1 = crate::host::transition(
+            &buf_a,
+            D3D12_RESOURCE_STATE_COMMON,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+        );
+        let t2 = crate::host::transition(
+            &buf_a,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            D3D12_RESOURCE_STATE_COPY_SOURCE,
+        );
+        let t3 = crate::host::transition(
+            &buf_b,
+            D3D12_RESOURCE_STATE_COMMON,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        );
+        let g = to_d3d12_global(Scopes {
+            sync_before: sync::COMPUTE_SHADING,
+            sync_after: sync::COMPUTE_SHADING,
+            access_before: access::UNORDERED_ACCESS,
+            access_after: access::SHADER_RESOURCE,
+        });
+        // SAFETY: open direct command list and live buffers.
+        unsafe {
+            hl.list.barriers(&[t1]);
+            if hl.list.has_enhanced() {
+                assert!(hl.list.global(&g));
+            }
+            assert!(hl.list.close_or_park(true).is_ok());
+        }
+        if on() {
+            assert!(hl.list.can_omit_from_submit());
+            let parked = hl.list.clone_parked_barriers().expect("parked barriers present");
+            assert_eq!(parked.legacy.len(), 1);
+            if hl.list.has_enhanced() {
+                assert!(parked.global.is_some());
+            }
+
+            // Replay `parked` + follow-up transition `t2` + `t3` through `BarrierAcc`
+            // on a fresh command list and execute on D3D12 with zero debug-layer errors.
+            let Ok(out) = host.new_list() else { return };
+            let list7 = out.list.0.list7.as_ref();
+            let mut acc = BarrierAcc::new();
+            // SAFETY: open command list and live buffers.
+            unsafe {
+                acc.push_parked(out.list.quiet(), list7, &parked);
+                acc.push_legacy(out.list.quiet(), list7, &[t2, t3]);
+                let back_a = crate::host::transition(
+                    &buf_a,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    D3D12_RESOURCE_STATE_COMMON,
+                );
+                let back_b = crate::host::transition(
+                    &buf_b,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    D3D12_RESOURCE_STATE_COMMON,
+                );
+                acc.push_legacy(out.list.quiet(), list7, &[back_a, back_b]);
+                acc.flush(out.list.quiet(), list7);
+                assert!(acc.is_empty());
+                out.list.close_or_park(false).unwrap();
+            }
+            let cmd: ID3D12CommandList = out.list.as_command_list().unwrap();
+            // SAFETY: closed list on our direct queue; waited via fence.
+            unsafe {
+                host.queue.ExecuteCommandLists(&[Some(cmd)]);
+                let fence: ID3D12Fence = host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+                host.queue.Signal(&fence, 1).unwrap();
+                while fence.GetCompletedValue() < 1 {
+                    std::thread::yield_now();
+                }
+            }
+            assert_eq!(host.log_messages(), None, "D3D12 debug layer reported an error");
+        }
+        // Resetting clears parked barriers.
+        hl.list.reset_indirect_state();
+        assert!(hl.list.clone_parked_barriers().is_none());
+        assert!(hl.list.can_omit_from_submit());
+    }
+
+    #[test]
+    fn deferred_tail_fusion_and_copy_buffer_barriers_validate_on_d3d12() {
+        use crate::list::groups::{Scopes, access, sync};
+        let Some(host) = crate::host::host() else { return };
+        let _ = host.log_messages();
+        let Ok(work) = host.new_list() else { return };
+        let (Some((up, up_ptr)), Some(dst), Some((rb, rb_ptr))) = (
+            host.shared_buffer(256),
+            host.uav_buffer(64 << 10),
+            host.shared_buffer(256),
+        ) else {
+            return;
+        };
+        // SAFETY: mapped 256-byte shared buffers, idle.
+        unsafe {
+            up_ptr.cast::<u32>().write_volatile(0x1122_3344);
+            up_ptr.cast::<u32>().add(1).write_volatile(0x5566_7788);
+            rb_ptr.cast::<u32>().write_volatile(0);
+            rb_ptr.cast::<u32>().add(1).write_volatile(0);
+        }
+        let rec = work.list.clone();
+        if !rec.has_enhanced() {
+            work.close();
+            return;
+        }
+        let make_buf_b = |res: &ID3D12Resource, sb: u32, sa: u32, ab: u32, aa: u32| D3D12_BUFFER_BARRIER {
+            SyncBefore: D3D12_BARRIER_SYNC(sb as i32),
+            SyncAfter: D3D12_BARRIER_SYNC(sa as i32),
+            AccessBefore: D3D12_BARRIER_ACCESS(ab as i32),
+            AccessAfter: D3D12_BARRIER_ACCESS(aa as i32),
+            // SAFETY: borrowed pointer alive for entire test.
+            pResource: std::mem::ManuallyDrop::new(unsafe { std::mem::transmute_copy(res) }),
+            Offset: 0,
+            Size: u64::MAX,
+        };
+        let shader_sync = sync::ALL_SHADING | sync::COPY | sync::EXECUTE_INDIRECT | sync::INDEX_INPUT;
+        let buffer_access = access::VERTEX_BUFFER
+            | access::CONSTANT_BUFFER
+            | access::INDEX_BUFFER
+            | access::UNORDERED_ACCESS
+            | access::SHADER_RESOURCE
+            | access::INDIRECT_ARGUMENT
+            | access::COPY_DEST
+            | access::COPY_SOURCE;
+        // Simulate two back-to-back placed copies into `dst` (verifying
+        // `COPY->shader->COPY` folds in-place into `COPY->COPY` when held),
+        // leave the work list deferred-open, append a fused `WaitForAll` +
+        // copy-back onto its tail, then close and execute on D3D12.
+        // SAFETY: open command list and live buffers.
+        unsafe {
+            assert!(rec.buffer_barrier(make_buf_b(&dst, shader_sync, sync::COPY, buffer_access, access::COPY_DEST)));
+            rec.list_for_copy_buffer().CopyBufferRegion(&dst, 0, &up, 0, 4);
+            assert!(rec.buffer_barrier(make_buf_b(&dst, sync::COPY, shader_sync, access::COPY_DEST, buffer_access)));
+            // Second placed copy into the same buffer: should fold `COPY->shader->COPY` -> `COPY->COPY`.
+            assert!(rec.buffer_barrier(make_buf_b(&dst, shader_sync, sync::COPY, buffer_access, access::COPY_DEST)));
+            if on() {
+                let held = rec.0.held.lock().unwrap();
+                assert_eq!(held.2.len(), 1);
+                assert_eq!(held.2[0].SyncBefore, D3D12_BARRIER_SYNC_COPY);
+                assert_eq!(held.2[0].SyncAfter, D3D12_BARRIER_SYNC_COPY);
+            }
+            rec.list_for_copy_buffer().CopyBufferRegion(&dst, 4, &up, 4, 4);
+            assert!(rec.buffer_barrier(make_buf_b(&dst, sync::COPY, shader_sync, access::COPY_DEST, buffer_access)));
+            assert!(!rec.0.copy_dirty.load(Relaxed));
+            rec.mark_deferred_open();
+            assert!(rec.take_deferred_open());
+            assert!(!rec.take_deferred_open());
+            // Append folded `WaitForAll` + readback copy onto the deferred-open tail.
+            let batch = crate::host::PreludeBatch {
+                items: vec![
+                    crate::host::PreludeItem::Parked(ParkedBarriers {
+                        legacy: Vec::new(),
+                        global: Some(Scopes {
+                            sync_before: sync::COMPUTE_SHADING,
+                            sync_after: sync::COMPUTE_SHADING,
+                            access_before: access::UNORDERED_ACCESS,
+                            access_after: access::SHADER_RESOURCE,
+                        }),
+                        buffers: Vec::new(),
+                    }),
+                    crate::host::PreludeItem::WaitForAll,
+                ],
+            };
+            batch.record_onto_rec(host, &rec, None, &mut |_| {});
+            rec.list_for_copy_buffer().CopyBufferRegion(&rb, 0, &dst, 0, 8);
+            rec.close_now().unwrap();
+        }
+        let cmd = rec.as_command_list().unwrap();
+        // SAFETY: closed list on our direct queue; waited via fence.
+        unsafe {
+            host.queue.ExecuteCommandLists(&[Some(cmd)]);
+            let fence: ID3D12Fence = host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            host.queue.Signal(&fence, 1).unwrap();
+            while fence.GetCompletedValue() < 1 {
+                std::thread::yield_now();
+            }
+            assert_eq!(rb_ptr.cast::<u32>().read_volatile(), 0x1122_3344);
+            assert_eq!(rb_ptr.cast::<u32>().add(1).read_volatile(), 0x5566_7788);
+        }
+        assert_eq!(host.log_messages(), None, "D3D12 debug layer reported an error");
+    }
+
+    #[test]
+    fn buffer_srv_sync_cache_and_global_buffer_subsumption_work() {
+        use crate::list::groups::{Scopes, access, sync};
+        // `scope_covers_compute_srv_with` checks CS/UAV (and COPY when `copy_dirty`).
+        let uav_to_cs_srv = Scopes {
+            sync_before: sync::ALL_SHADING,
+            sync_after: sync::COMPUTE_SHADING,
+            access_before: access::UNORDERED_ACCESS,
+            access_after: access::SHADER_RESOURCE,
+        };
+        assert!(scope_covers_compute_srv_with(uav_to_cs_srv, false));
+        assert!(!scope_covers_compute_srv_with(uav_to_cs_srv, true));
+
+        let uav_copy_to_cs_srv = Scopes {
+            sync_before: sync::ALL_SHADING | sync::COPY,
+            sync_after: sync::ALL_SHADING,
+            access_before: access::COMMON,
+            access_after: access::COMMON,
+        };
+        assert!(scope_covers_compute_srv_with(uav_copy_to_cs_srv, true));
+
+        // `global_subsumes_buffer` matches only when both sync and access are covered.
+        let Some(host) = crate::host::host() else { return };
+        let Ok(hl) = host.new_list() else { return };
+        let Some(buf) = host.uav_buffer(64 << 10) else { return };
+        let rec = &hl.list;
+        if !rec.has_enhanced() {
+            hl.close();
+            return;
+        }
+        let make_b = |sb: u32, sa: u32, ab: u32, aa: u32| D3D12_BUFFER_BARRIER {
+            SyncBefore: D3D12_BARRIER_SYNC(sb as i32),
+            SyncAfter: D3D12_BARRIER_SYNC(sa as i32),
+            AccessBefore: D3D12_BARRIER_ACCESS(ab as i32),
+            AccessAfter: D3D12_BARRIER_ACCESS(aa as i32),
+            // SAFETY: borrowed COM pointer alive for the duration of the test.
+            pResource: std::mem::ManuallyDrop::new(unsafe { std::mem::transmute_copy(&buf) }),
+            Offset: 0,
+            Size: u64::MAX,
+        };
+        let b_srv = make_b(
+            sync::COMPUTE_SHADING,
+            sync::COMPUTE_SHADING,
+            access::UNORDERED_ACCESS,
+            access::SHADER_RESOURCE,
+        );
+        let b_copy = make_b(sync::COPY, sync::COPY, access::COPY_DEST, access::COPY_SOURCE);
+        assert!(global_subsumes_buffer(uav_to_cs_srv, &b_srv));
+        assert!(!global_subsumes_buffer(uav_to_cs_srv, &b_copy));
+        assert!(global_subsumes_buffer(full_global_scopes(), &b_copy));
+
+        // `buffer_barrier` records SRV sync into `srv_synced_bufs`; `list_for_compute` invalidates it.
+        assert!(!rec.is_compute_srv_synced(&buf));
+        // SAFETY: open command list and live buffer.
+        unsafe {
+            assert!(rec.buffer_barrier(b_srv));
+            assert!(rec.is_compute_srv_synced(&buf));
+            if on() {
+                assert_eq!(rec.0.held.lock().unwrap().2.len(), 1);
+                let g = to_d3d12_global(uav_to_cs_srv);
+                assert!(rec.global(&g));
+                assert!(rec.0.held.lock().unwrap().2.is_empty(), "subsumed buffer barrier should be stripped");
+            }
+            let _ = rec.list_for_compute();
+            assert!(!rec.is_compute_srv_synced(&buf), "compute work must invalidate per-buffer SRV sync");
+        }
+        hl.close();
+        assert_eq!(host.log_messages(), None);
     }
 }

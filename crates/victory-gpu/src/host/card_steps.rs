@@ -201,7 +201,13 @@ pub(super) fn copied_read(copies: &[Writer], runs: &[&HostList]) -> bool {
         return false;
     }
     runs.iter().any(|list| {
-        list.deferred_read().copies.iter().any(|step| match step {
+        let def = list.deferred_read();
+        def.given.iter().flat_map(|g| g.iter()).any(|(shadow, from, to)| {
+            let (from, to) = (*from as usize, *to as usize);
+            copies
+                .iter()
+                .any(|w| w.from < to && from < w.to && w.shadow.as_ref().is_none_or(|s| !Arc::ptr_eq(s, shadow)))
+        }) || def.copies.iter().any(|step| match step {
             Step::Refresh(shadow, at, len) => copies
                 .iter()
                 .any(|w| w.from < *at + *len && *at < w.to && w.shadow.as_ref().is_none_or(|s| !Arc::ptr_eq(s, shadow))),
@@ -519,7 +525,10 @@ fn elsewhere(does: &[Does], shadow: usize, from: usize, to: usize) -> bool {
 /// date in `[from, to)`.
 fn elsewhere_runs(runs: &[&HostList], shadow: usize, from: usize, to: usize) -> bool {
     runs.iter().any(|list| {
-        list.deferred_read().copies.iter().any(|step| match step {
+        let def = list.deferred_read();
+        def.given.iter().flat_map(|g| g.iter()).any(|(s, a, b)| {
+            Arc::as_ptr(s) as usize != shadow && meet((*a as usize, *b as usize), (from, to))
+        }) || def.copies.iter().any(|step| match step {
             Step::Refresh(s, at, len) => Arc::as_ptr(s) as usize != shadow && meet((*at, *at + *len), (from, to)),
             _ => false,
         })

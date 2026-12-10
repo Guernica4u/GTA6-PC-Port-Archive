@@ -374,7 +374,7 @@ enum Part {
 fn part_of(what: &str) -> Part {
     match what {
         "victory-submit" => Part::Lane,
-        "victory-textures" | "victory-list" | "victory-records" | "victory-views" => Part::Beside,
+        "victory-textures" | "victory-list" => Part::Beside,
         _ => Part::Helper,
     }
 }

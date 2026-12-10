@@ -740,6 +740,8 @@ fn reservation_target(available: u64, current: u64) -> Option<u64> {
 
 /// Last local VRAM reservation asked for, in bytes.
 static RESERVED: AtomicU64 = AtomicU64::new(0);
+/// Timestamp (`host::now_ms`) of the last reservation check after startup.
+static RESERVED_AT_MS: AtomicU64 = AtomicU64::new(0);
 
 /// Reserves up to `AvailableForReservation` on the local VRAM segment
 /// (`VICTORY_VRAM_RESERVE`, on). Safe to call at startup and on budget changes.
@@ -747,18 +749,32 @@ pub(crate) fn reserve(adapter: &IDXGIAdapter3) -> Option<u64> {
     if !reserve_on() {
         return None;
     }
+    let prev = RESERVED.load(Relaxed);
+    if prev != 0 {
+        let now = crate::host::now_ms();
+        let last = RESERVED_AT_MS.load(Relaxed);
+        if now < last.saturating_add(5_000)
+            || RESERVED_AT_MS.compare_exchange(last, now, Relaxed, Relaxed).is_err()
+        {
+            return Some(prev);
+        }
+    }
     use windows::Win32::Graphics::Dxgi::{DXGI_MEMORY_SEGMENT_GROUP_LOCAL, DXGI_QUERY_VIDEO_MEMORY_INFO};
     let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
     // SAFETY: plain query on a live adapter.
     unsafe { adapter.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut info) }.ok()?;
     let want = match reservation_target(info.AvailableForReservation, info.CurrentReservation) {
         Some(w) => w,
-        None => return Some(info.CurrentReservation),
+        None => {
+            RESERVED_AT_MS.store(crate::host::now_ms(), Relaxed);
+            return Some(info.CurrentReservation);
+        }
     };
     // SAFETY: `want <= info.AvailableForReservation` on a live adapter.
     match unsafe { adapter.SetVideoMemoryReservation(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, want) } {
         Ok(()) => {
             let prev = RESERVED.swap(want, Relaxed);
+            RESERVED_AT_MS.store(crate::host::now_ms(), Relaxed);
             if prev == 0 || prev.abs_diff(want) >= (256 << 20) {
                 tracing::info!(
                     reserved_mb = want >> 20,

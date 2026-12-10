@@ -209,17 +209,30 @@ impl ListTimer {
         let mut agg = AGG.lock().unwrap_or_else(|e| e.into_inner());
         let agg = agg.get_or_insert_with(Aggregator::new);
         let spans = labels.len().min(count.saturating_sub(1));
+        if stamps[count - 1] > stamps[0]
+            && ticks_to_ns(stamps[count - 1] - stamps[0], freq) <= MAX_SPAN_NS
+            && agg.intervals.len() < 32_768
+        {
+            agg.freq = freq;
+            let first_label = labels.first().cloned().unwrap_or_default();
+            let last_label = labels.last().cloned().unwrap_or_default();
+            agg.intervals.push((stamps[0], stamps[count - 1], first_label, last_label));
+        }
         for i in 0..spans {
             let ticks = stamps[i + 1].saturating_sub(stamps[i]);
             let ns = ticks_to_ns(ticks, freq);
             if ns == 0 || ns > MAX_SPAN_NS {
                 continue;
             }
-            let label = &labels[i];
+            let label = if spans == 1 && labels[0] == "list_head" {
+                "list_no_draw"
+            } else {
+                labels[i].as_str()
+            };
             let cat = categorize(label);
             agg.cat_ns[cat as usize] += ns;
             agg.total_ns += ns;
-            let entry = agg.by_pso.entry(label.clone()).or_insert((0, 0));
+            let entry = agg.by_pso.entry(label.to_owned()).or_insert((0, 0));
             entry.0 += ns;
             entry.1 += 1;
         }
@@ -233,6 +246,8 @@ struct Aggregator {
     lists_harvested: u64,
     frames_acc: f64,
     by_pso: HashMap<String, (u64, u64)>,
+    intervals: Vec<(u64, u64, String, String)>,
+    freq: u64,
     last_report: Instant,
 }
 
@@ -244,6 +259,8 @@ impl Aggregator {
             lists_harvested: 0,
             frames_acc: 0.0,
             by_pso: HashMap::new(),
+            intervals: Vec::with_capacity(4096),
+            freq: 0,
             last_report: Instant::now(),
         }
     }
@@ -274,6 +291,8 @@ pub(crate) fn line(frames: f64) {
             agg.total_ns,
             agg.cat_ns,
             std::mem::take(&mut agg.by_pso),
+            std::mem::take(&mut agg.intervals),
+            agg.freq,
         );
         agg.cat_ns = [0; NUM_CATS];
         agg.total_ns = 0;
@@ -282,10 +301,64 @@ pub(crate) fn line(frames: f64) {
         agg.last_report = Instant::now();
         snap
     };
-    let (frames_acc, lists, total_ns, cats, by_pso) = snapshot;
+    let (frames_acc, lists, total_ns, cats, by_pso, mut intervals, freq) = snapshot;
     let to_ms = |ns: u64| (ns as f64) / (frames_acc * 1_000_000.0);
+    let head_ms = by_pso.get("list_head").map_or(0.0, |v| to_ms(v.0));
+    let no_draw_ms = by_pso.get("list_no_draw").map_or(0.0, |v| to_ms(v.0));
+    let present_ms = by_pso.get("present_compose").map_or(0.0, |v| to_ms(v.0))
+        + by_pso.get("present_copy").map_or(0.0, |v| to_ms(v.0));
+    let mut gap_pairs: HashMap<(String, String), (u64, u64)> = HashMap::new();
+    let mut gap_buckets_ns = [0u64; 4];
+    let mut gap_buckets_cnt = [0u64; 4];
+    let (wall_ms, union_ms, gap_ms) = if intervals.len() >= 2 && freq > 0 {
+        intervals.sort_unstable_by_key(|(s, _, _, _)| *s);
+        let min_s = intervals[0].0;
+        let mut max_e = intervals[0].1;
+        let mut cur_s = intervals[0].0;
+        let mut cur_e = intervals[0].1;
+        let mut cur_last = intervals[0].3.clone();
+        let mut union_ticks = 0u64;
+        for (s, e, first_l, last_l) in intervals.into_iter().skip(1) {
+            if s <= cur_e {
+                if e >= cur_e {
+                    cur_e = e;
+                    cur_last = last_l;
+                }
+            } else {
+                let g_ns = ticks_to_ns(s.saturating_sub(cur_e), freq);
+                if g_ns > 0 && g_ns <= MAX_SPAN_NS {
+                    let b = if g_ns < 20_000 {
+                        0
+                    } else if g_ns < 100_000 {
+                        1
+                    } else if g_ns < 500_000 {
+                        2
+                    } else {
+                        3
+                    };
+                    gap_buckets_ns[b] += g_ns;
+                    gap_buckets_cnt[b] += 1;
+                    let entry = gap_pairs.entry((cur_last.clone(), first_l)).or_insert((0, 0));
+                    entry.0 += g_ns;
+                    entry.1 += 1;
+                }
+                union_ticks += cur_e.saturating_sub(cur_s);
+                cur_s = s;
+                cur_e = e;
+                cur_last = last_l;
+            }
+            max_e = max_e.max(e);
+        }
+        union_ticks += cur_e.saturating_sub(cur_s);
+        let wall_ticks = max_e.saturating_sub(min_s);
+        let w = to_ms(ticks_to_ns(wall_ticks, freq));
+        let u = to_ms(ticks_to_ns(union_ticks, freq));
+        (w, u, (w - u).max(0.0))
+    } else {
+        (0.0, 0.0, 0.0)
+    };
     tracing::info!(
-        "gpu timings per frame (VICTORY_GPU_TIMINGS=1, {:.1} lists/f): total {:.2} ms | compute {:.2}, mesh {:.2}, vertex {:.2}, clamp {:.2}, epilogue {:.2}, other {:.2} ms",
+        "gpu timings per frame (VICTORY_GPU_TIMINGS=1, {:.1} lists/f): total {:.2} ms | compute {:.2}, mesh {:.2}, vertex {:.2}, clamp {:.2}, epilogue {:.2}, other {:.2} ms | wall {:.2}, union {:.2}, outside {:.2} (head {:.2}, no_draw {:.2}, present {:.2})",
         lists as f64 / frames_acc,
         to_ms(total_ns),
         to_ms(cats[Cat::Compute as usize]),
@@ -294,18 +367,63 @@ pub(crate) fn line(frames: f64) {
         to_ms(cats[Cat::IndirectClamp as usize]),
         to_ms(cats[Cat::Epilogue as usize]),
         to_ms(cats[Cat::Other as usize]),
+        wall_ms,
+        union_ms,
+        gap_ms,
+        head_ms,
+        no_draw_ms,
+        present_ms,
     );
+    if !gap_pairs.is_empty() {
+        let mut ranked_gaps: Vec<((String, String), u64, u64)> =
+            gap_pairs.into_iter().map(|(k, (ns, c))| (k, ns, c)).collect();
+        ranked_gaps.sort_unstable_by_key(|r| std::cmp::Reverse(r.1));
+        let mut gtop = String::new();
+        for (idx, ((prev_l, next_l), ns, calls)) in ranked_gaps.into_iter().take(10).enumerate() {
+            if idx > 0 {
+                gtop.push_str(" | ");
+            }
+            use std::fmt::Write;
+            let _ = write!(
+                gtop,
+                "{}. {} -> {} {:.2}ms ({:.1}x, {:.0}us)",
+                idx + 1,
+                prev_l,
+                next_l,
+                to_ms(ns),
+                calls as f64 / frames_acc,
+                (ns as f64) / (calls.max(1) as f64 * 1000.0),
+            );
+        }
+        tracing::info!(
+            "gpu timings outside gaps (ms/f): <20us {:.2} ({:.1}x), 20-100us {:.2} ({:.1}x), 100-500us {:.2} ({:.1}x), >500us {:.2} ({:.1}x) | top: {}",
+            to_ms(gap_buckets_ns[0]),
+            gap_buckets_cnt[0] as f64 / frames_acc,
+            to_ms(gap_buckets_ns[1]),
+            gap_buckets_cnt[1] as f64 / frames_acc,
+            to_ms(gap_buckets_ns[2]),
+            gap_buckets_cnt[2] as f64 / frames_acc,
+            to_ms(gap_buckets_ns[3]),
+            gap_buckets_cnt[3] as f64 / frames_acc,
+            gtop,
+        );
+    }
     let mut ranked: Vec<(String, u64, u64)> = by_pso.into_iter().map(|(k, (ns, c))| (k, ns, c)).collect();
     ranked.sort_unstable_by_key(|r| std::cmp::Reverse(r.1));
+    let top_n = std::env::var("VICTORY_GPU_TIMINGS_TOP")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(25)
+        .clamp(1, 500);
     let mut top = String::new();
-    for (idx, (name, ns, calls)) in ranked.into_iter().take(25).enumerate() {
+    for (idx, (name, ns, calls)) in ranked.into_iter().take(top_n).enumerate() {
         if idx > 0 {
             top.push_str(" | ");
         }
         use std::fmt::Write;
         let _ = write!(top, "{}. {} {:.2}ms ({:.1}x)", idx + 1, name, to_ms(ns), calls as f64 / frames_acc);
     }
-    tracing::info!("gpu timings top 25 PSOs (ms/frame): {top}");
+    tracing::info!("gpu timings top {top_n} PSOs (ms/frame): {top}");
 }
 
 #[cfg(test)]

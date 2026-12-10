@@ -934,7 +934,7 @@ fn blit_internal(
     };
     // SAFETY: open host command list, live dst texture in COPY_DEST and valid upload buffer.
     unsafe {
-        list.list.CopyTextureRegion(&dst_loc, 0, 0, 0, &src_loc, None);
+        list.list.list_for_copy_texture().CopyTextureRegion(&dst_loc, 0, 0, 0, &src_loc, None);
     }
     // (`D3D12_TEXTURE_COPY_LOCATION::pResource` is `ManuallyDrop<Option<ID3D12Resource>>`,
     // so letting the locations go here releases nothing of the borrowed COM pointers;

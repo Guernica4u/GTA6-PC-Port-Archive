@@ -445,6 +445,22 @@ pub(crate) unsafe fn copy(dst: *mut u8, src: *const u8, len: usize) -> bool {
     unsafe { copy_with_limit(dst, src, len, small_copy()) }
 }
 
+/// Safely reads `dst.len()` bytes from `src` using the VEH-guarded copy path
+/// when enabled (avoiding `VirtualQuery` kernel VAD-lock contention). Returns
+/// `Some(true)` on a full read, `Some(false)` on a fault/invalid address, or
+/// `None` if `VICTORY_SAFE_COPY=0`.
+pub fn read_bytes(src: usize, dst: &mut [u8]) -> Option<bool> {
+    if !on() {
+        return None;
+    }
+    if src < 0x1_0000 || dst.is_empty() || src.checked_add(dst.len()).is_none() {
+        return Some(false);
+    }
+    // SAFETY: `dst` is valid writable memory; faults on `src` exit via
+    // `victory_safe_copy_failed` and return `false`.
+    Some(unsafe { copy(dst.as_mut_ptr(), src as *const u8, dst.len()) })
+}
+
 /// [`copy`], with the small-copy limit given: copies under `limit` bytes go
 /// by SSE2 moves and the rest by `rep movsb` (`0`: all by `rep movsb`). Tests
 /// call it to try both methods on the same bytes.
@@ -480,6 +496,14 @@ fn small_copy_from(value: Option<&str>) -> usize {
         Some(kib) => kib.max(16).saturating_mul(1024),
         None => SMALL_COPY_DEFAULT,
     }
+}
+
+/// For the fault handler: where a fault at instruction `at` is to go on if it
+/// is inside [`copy`] specifically (used to avoid triggering soft-page fault
+/// mapping on safe-copy reads).
+pub(crate) fn copy_failing_exit(at: usize) -> Option<usize> {
+    let (from, to) = (victory_safe_copy_at as *const () as usize, victory_safe_copy_after as *const () as usize);
+    (from..to).contains(&at).then_some(victory_safe_copy_failed as *const () as usize)
 }
 
 /// For the fault handler: where a fault at instruction `at` is to go on, if

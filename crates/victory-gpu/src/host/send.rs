@@ -152,7 +152,7 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
     let mapped = if on_card() { host.mapped_card_buffer(size, false) } else { None };
     let (buffer, data) = match mapped {
         Some(made) => made,
-        None => host.upload_buffer(size)?,
+        None => host.later_upload_buffer(size)?,
     };
     name(&buffer, || "bytes a submission sends up".into());
     Some(Memory {
@@ -300,6 +300,7 @@ impl Own {
         dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)],
         looked: impl Fn(&Shadow) -> bool,
         from: Option<&ID3D12Resource>,
+        to_common: bool,
     ) {
         // (With `crate::host::upq`: a copy of the memory in the card's.)
         let source = from.unwrap_or(&self.memory.buffer);
@@ -337,10 +338,12 @@ impl Own {
                 }
                 state = Some(write);
             }
-            if let Some(was) = state
-                && (hashed || has_pairs)
-            {
-                last.push(transition(buffer, was, read));
+            if let Some(was) = state {
+                if hashed || has_pairs {
+                    last.push(transition(buffer, was, if to_common && !hashed { D3D12_RESOURCE_STATE_COMMON } else { read }));
+                } else if to_common {
+                    last.push(transition(buffer, was, D3D12_RESOURCE_STATE_COMMON));
+                }
             }
         }
         // SAFETY: the caller's; live objects.
