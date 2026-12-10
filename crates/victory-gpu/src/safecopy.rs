@@ -17,8 +17,16 @@
 //! and otherwise sends it to its failing exit. `VICTORY_SAFE_COPY=0`: through
 //! the kernel, as before; `VICTORY_COPY_AVX2=0`: `rep movsb` for the large
 //! copies, as before.
+//!
+//! With `VICTORY_COPY_AVX2` on, the frame log's 5-second group prints what the
+//! arm did ([`avx_line`]): the copy calls and bytes that went by it, and the
+//! large copies it was not taken for and why (the destination's blocks not
+//! marked write-combined, a range out of the marked blocks, or under the
+//! 128-byte block). Every one of those counters stays zero while the switch is
+//! off, and the line is silent.
 
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 std::arch::global_asm!(
     ".globl victory_safe_copy",
@@ -509,6 +517,9 @@ pub(crate) fn on() -> bool {
         let on = std::env::var_os("VICTORY_SAFE_COPY").is_none_or(|v| v != "0");
         if on {
             crate::watch::install();
+            // The AVX2 arm's counters on the frame log's 5-second group (it
+            // prints nothing itself while VICTORY_COPY_AVX2 is off).
+            crate::recomp_mem::register_periodic_log(avx_line);
         }
         on
     })
@@ -549,6 +560,41 @@ unsafe fn copy_with_limit_avx(dst: *mut u8, src: *const u8, len: usize, limit: u
     unsafe { victory_safe_copy(dst, src, len, limit, usize::from(avx)) != 0 }
 }
 
+/// What the AVX2 arm did since the last frame-log line ([`avx_line`]), and what
+/// it was not taken for. [`avx_line`] takes (clears) them every 5 s; all stay
+/// zero while `VICTORY_COPY_AVX2` is off, since [`avx_large_copy_for_with`]
+/// counts nothing then.
+struct AvxCounters {
+    /// Copy calls that went by the arm (its 128-byte blocks) and their bytes.
+    calls: AtomicU64,
+    bytes: AtomicU64,
+    /// Large copies not taken: no 64 KiB block of the destination is marked
+    /// write-combined (ordinary write-back memory, or a heap not marked yet).
+    unmarked: AtomicU64,
+    /// Large copies not taken: the range reaches out of the marked blocks (the
+    /// block-granular check over-approximates the container's edge).
+    edge: AtomicU64,
+    /// Large copies not taken: under the arm's 128-byte block (only reachable
+    /// with `VICTORY_SMALL_COPY_KB=0`); the arm would take its 32-byte tail.
+    below_128: AtomicU64,
+}
+
+impl AvxCounters {
+    const fn new() -> AvxCounters {
+        AvxCounters {
+            calls: AtomicU64::new(0),
+            bytes: AtomicU64::new(0),
+            unmarked: AtomicU64::new(0),
+            edge: AtomicU64::new(0),
+            below_128: AtomicU64::new(0),
+        }
+    }
+}
+
+/// The process's AVX2 arm counters: [`avx_large_copy_for_with`] fills them,
+/// [`avx_line`] prints and clears them.
+static AVX: AvxCounters = AvxCounters::new();
+
 /// Whether the `len` bytes to `dst` take the large arm's 128-byte AVX2 moves:
 /// asked for (`VICTORY_COPY_AVX2`), long enough for the large arm (not under
 /// `limit`), and into write-combined title memory.
@@ -565,10 +611,75 @@ unsafe fn copy_with_limit_avx(dst: *mut u8, src: *const u8, len: usize, limit: u
 /// bit-table check is one atomic word of lookups per 64 KiB block, and only
 /// for copies already going by the large arm.
 fn avx_large_copy_for(dst: *mut u8, len: usize, limit: usize) -> bool {
-    avx_copy()
-        && len >= limit
-        && len != 0
-        && crate::watch::write_combined(dst.addr(), dst.addr().wrapping_add(len))
+    avx_large_copy_for_with(dst, len, limit, avx_copy(), &AVX)
+}
+
+/// [`avx_large_copy_for`] with the switch's value and the counters given, so
+/// that tests can count their own decisions (the switch is read once,
+/// process-wide, in [`avx_copy`]). The decision is the same either way. A
+/// *large* copy (`len` at or over `limit`, not 0) is counted in exactly one
+/// bucket: taken by the arm when it is long enough for the 128-byte block and
+/// its destination is wholly in marked write-combined blocks; otherwise not
+/// taken, by the reason the 128-byte arm cannot run -- under 128 bytes, no
+/// block of the destination marked write-combined, or a range that reaches out
+/// of the marked blocks. Nothing is counted when the switch is off.
+fn avx_large_copy_for_with(dst: *mut u8, len: usize, limit: usize, on: bool, counters: &AvxCounters) -> bool {
+    if !on {
+        return false;
+    }
+    let (start, end) = (dst.addr(), dst.addr().wrapping_add(len));
+    let large = len >= limit && len != 0;
+    let selected = large && crate::watch::write_combined(start, end);
+    if large {
+        if len < 128 {
+            counters.below_128.fetch_add(1, Ordering::Relaxed);
+        } else if selected {
+            counters.calls.fetch_add(1, Ordering::Relaxed);
+            counters.bytes.fetch_add(len as u64, Ordering::Relaxed);
+        } else if any_block_write_combined(start, end) {
+            counters.edge.fetch_add(1, Ordering::Relaxed);
+        } else {
+            counters.unmarked.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    selected
+}
+
+/// Whether any 64 KiB block of `[start, end)` is marked write-combined: a range
+/// [`crate::watch::write_combined`] refused is at the marked blocks' edge if
+/// one of its blocks is marked, and ordinary memory if none is.
+fn any_block_write_combined(start: usize, end: usize) -> bool {
+    let block = crate::watch::PAGE;
+    (start / block..end.div_ceil(block)).any(|n| crate::watch::write_combined(n * block, (n + 1) * block))
+}
+
+/// The AVX2 arm's line on the frame log's 5-second group: how many copy calls
+/// took it and how many bytes they copied, and what the large copies were not
+/// taken for. Printed only while `VICTORY_COPY_AVX2` is on; silent when it is
+/// off. Registered in [`on`], so the line joins the periodic lines the frame
+/// log already prints.
+fn avx_line(frames: f64) {
+    if !avx_copy() {
+        return;
+    }
+    let [calls, bytes, unmarked, edge, below] = [
+        AVX.calls.swap(0, Ordering::Relaxed),
+        AVX.bytes.swap(0, Ordering::Relaxed),
+        AVX.unmarked.swap(0, Ordering::Relaxed),
+        AVX.edge.swap(0, Ordering::Relaxed),
+        AVX.below_128.swap(0, Ordering::Relaxed),
+    ];
+    let f = frames.max(1.0);
+    let mb = bytes as f64 / (1u64 << 20) as f64;
+    tracing::info!(
+        target: victory_core::logging::STATS_TARGET,
+        "safe copies by the AVX2 arm (VICTORY_COPY_AVX2=1): {calls} calls ({:.1} a frame), {mb:.2} MB ({:.3} MB a \
+         frame); large copies into write-combined memory taken by it {calls}, not taken {} ({unmarked} container/block \
+         not marked write-combined, {edge} block edge, {below} under 128 bytes)",
+        calls as f64 / f,
+        mb / f,
+        unmarked + edge + below
+    );
 }
 
 /// Whether the large copies into write-combined memory go by 128-byte AVX2
@@ -788,6 +899,65 @@ mod tests {
         assert!(!avx_large_copy_for(out, 8192, 1024), "a range out of the marked block must keep rep movsb");
         // Under the small-copy limit it is the SSE2 arm, not this one.
         assert!(!avx_large_copy_for(ordinary.0, 1023, 1024), "under the limit is the small arm");
+        // The marking is process-wide and monotonic: keep the marked pages
+        // mapped, so a parallel test that allocates cannot get their blocks back
+        // and find them write-combined.
+        std::mem::forget((wc, mixed));
+    }
+
+    /// The accounting the frame log's AVX2 line reads: a large copy into marked
+    /// write-combined memory is one AVX2 call and its bytes; one into ordinary
+    /// memory is a large copy the arm was not taken for, counted by its reason
+    /// (no block marked), as is a range out of the marked block (block edge) and
+    /// a copy under the 128-byte block (size); and with the switch off nothing
+    /// is counted at all.
+    #[test]
+    fn avx_accounting_counts_the_arm_and_the_reasons_it_was_not_taken() {
+        assert!(on());
+        let wc = Pages::new(1 << 16);
+        let ordinary = Pages::new(1 << 16);
+        crate::watch::title_memory_write_combined(wc.0.addr(), wc.1);
+        let stats = AvxCounters::new();
+        let counts = |stats: &AvxCounters| {
+            [
+                stats.calls.load(Ordering::Relaxed),
+                stats.bytes.load(Ordering::Relaxed),
+                stats.unmarked.load(Ordering::Relaxed),
+                stats.edge.load(Ordering::Relaxed),
+                stats.below_128.load(Ordering::Relaxed),
+            ]
+        };
+        // 4 KiB into marked write-combined memory: the arm is taken, counted.
+        assert!(avx_large_copy_for_with(wc.0, 4096, 1024, true, &stats));
+        assert_eq!(counts(&stats), [1, 4096, 0, 0, 0]);
+        // 4 KiB into ordinary memory: not taken, and no block of it is marked.
+        assert!(!avx_large_copy_for_with(ordinary.0, 4096, 1024, true, &stats));
+        assert_eq!(counts(&stats), [1, 4096, 1, 0, 0]);
+        // One page short of the next block, reaching 4 KiB into it: the range
+        // is refused at the marked block's edge, not as ordinary memory.
+        let mixed = Pages::new(3 << 16);
+        crate::watch::title_memory_write_combined(mixed.0.addr(), 64 << 10);
+        // SAFETY: inside the allocation (address arithmetic only).
+        let out = unsafe { mixed.0.add((64 << 10) - 4096) };
+        assert!(!avx_large_copy_for_with(out, 8192, 1024, true, &stats));
+        assert_eq!(counts(&stats), [1, 4096, 1, 1, 0]);
+        // Under the 128-byte block (only reachable with the small-copy limit
+        // under it): the 128-byte arm cannot run, and that is the reason counted.
+        assert!(avx_large_copy_for_with(wc.0, 64, 0, true, &stats));
+        assert_eq!(counts(&stats), [1, 4096, 1, 1, 1]);
+        // Switch off: neither the arm nor a reason is counted, whatever the
+        // destination or size.
+        let off = AvxCounters::new();
+        for (at, len, limit) in [(wc.0, 4096usize, 1024usize), (ordinary.0, 4096, 1024), (wc.0, 64, 0)] {
+            assert!(!avx_large_copy_for_with(at, len, limit, false, &off), "the switch is off");
+        }
+        assert_eq!(counts(&off), [0, 0, 0, 0, 0]);
+        // Copies under the small-copy limit are not this arm's at all.
+        assert!(!avx_large_copy_for_with(ordinary.0, 1023, 1024, true, &stats));
+        assert_eq!(counts(&stats), [1, 4096, 1, 1, 1]);
+        // As in the WC-selection test: the marking is process-wide and
+        // monotonic, so the marked pages stay mapped for the test process.
+        std::mem::forget((wc, mixed));
     }
 
     /// Whether the code at `at` runs `vzeroupper` (`C5 F8 77`: VEX.128, map
