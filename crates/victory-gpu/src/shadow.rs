@@ -2396,9 +2396,14 @@ impl Latch {
         }
     }
 
+    /// Whether every job of the batch it counts has run.
+    fn done(&self) -> bool {
+        self.rem.load(Ordering::Acquire) == 0
+    }
+
     fn wait(&self) {
-        spin(|| self.rem.load(Ordering::Acquire) == 0);
-        if self.rem.load(Ordering::Acquire) == 0 {
+        spin(|| self.done());
+        if self.done() {
             return;
         }
         let mut g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -2546,8 +2551,9 @@ pub(crate) struct Spawned {
 }
 
 /// Hands `jobs` to the kept threads and returns at once. [`Spawned::wait`]
-/// (or its drop) does what is still queued on the waiting thread, then waits
-/// for the rest: what the jobs borrow must outlive that.
+/// (or its drop) runs queued jobs on the waiting thread until this batch's are
+/// done (or the queue is empty), then waits for the rest: what the jobs borrow
+/// must outlive that.
 pub(crate) fn wide_spawn(jobs: Vec<Job>) -> Spawned {
     let count = jobs.len();
     if count == 0 {
@@ -2573,8 +2579,9 @@ pub(crate) fn wide_spawn(jobs: Vec<Job>) -> Spawned {
 }
 
 impl Spawned {
-    /// Takes jobs off the queue (these or others) until it is empty, then
-    /// waits for those other threads are doing.
+    /// Runs queued jobs until this batch's are done (its own share, and that of
+    /// other batches ahead of them), then waits for those other threads are
+    /// doing.
     pub(crate) fn wait(mut self) {
         self.finish();
     }
@@ -2583,8 +2590,27 @@ impl Spawned {
         let Some(left) = self.left.take() else {
             return;
         };
-        let workers = workers();
+        Self::help(&left, workers());
+        left.wait();
+    }
+
+    /// Runs queued jobs until this batch is done or the queue is empty: those
+    /// ahead of its own (which it could not reach otherwise) as well. Once it
+    /// is done, another batch's job is not taken (`VICTORY_WIDE_JOIN`, on):
+    /// running it would hold this thread, and the work it waits on, behind a
+    /// submission of someone else's. `VICTORY_WIDE_JOIN=0`: drain the queue as
+    /// before, the arm a gate compares against.
+    fn help(own: &Latch, workers: &Workers) {
+        Self::help_with(own, workers, crate::toggled!("VICTORY_WIDE_JOIN"));
+    }
+
+    /// [`help`] with the switch read.
+    fn help_with(own: &Latch, workers: &Workers, stop_at_done: bool) {
         loop {
+            if stop_at_done && own.done() {
+                Self::note_join_stop(workers);
+                return;
+            }
             let item = workers.jobs.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
             match item {
                 Some((job, latch)) => {
@@ -2592,12 +2618,33 @@ impl Spawned {
                     job();
                     latch.complete();
                 }
-                None => break,
+                None => return,
             }
         }
-        left.wait();
+    }
+
+    /// Counts a stop at this batch's own work with other batches' jobs still
+    /// queued, and says so in the log the first time and every 256 after: the
+    /// evidence that `VICTORY_WIDE_JOIN` engaged (the arm a gate compares
+    /// against never stops, so it never says it).
+    fn note_join_stop(workers: &Workers) {
+        if workers.there.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let n = JOIN_STOPPED.fetch_add(1, Ordering::AcqRel) + 1;
+        if n == 1 || n % 256 == 0 {
+            tracing::info!(
+                stopped = n,
+                jobs_left = workers.there.load(Ordering::Acquire),
+                "a waiting batch stopped at its own work, with other batches' jobs queued (VICTORY_WIDE_JOIN)"
+            );
+        }
     }
 }
+
+/// Batches that stopped at their own work with other batches' jobs queued
+/// ([`Spawned::note_join_stop`]).
+static JOIN_STOPPED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 impl Drop for Spawned {
     fn drop(&mut self) {
@@ -10363,4 +10410,85 @@ mod copy_filter_tests {
     }
 }
 
+#[cfg(test)]
+mod spawn_tests {
+    use super::{Arc, Job, Latch, Mutex, Ordering, Spawned, Workers};
 
+    /// A queue of `jobs`, counted as [`wide_spawn`] counts it.
+    fn queue(jobs: Vec<(Job, Arc<Latch>)>) -> Workers {
+        Workers {
+            there: std::sync::atomic::AtomicUsize::new(jobs.len()),
+            jobs: Mutex::new(jobs.into()),
+            more: std::sync::Condvar::new(),
+        }
+    }
+
+    /// A latch with `n` jobs left on it.
+    fn latch(n: usize) -> Arc<Latch> {
+        Arc::new(Latch::new(n))
+    }
+
+    /// A job that counts itself in `ran`.
+    fn counting(ran: &Arc<std::sync::atomic::AtomicUsize>) -> Job {
+        let ran = ran.clone();
+        Box::new(move || {
+            ran.fetch_add(1, Ordering::AcqRel);
+        })
+    }
+
+    #[test]
+    fn a_finished_batch_does_not_take_another_batchs_jobs() {
+        let ran = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (own, other) = (latch(0), latch(1));
+        let workers = queue(vec![(counting(&ran), other.clone())]);
+        Spawned::help_with(&own, &workers, true);
+        assert_eq!(ran.load(Ordering::Acquire), 0, "another batch's job ran");
+        assert!(!other.done());
+        assert_eq!(workers.there.load(Ordering::Acquire), 1);
+        assert_eq!(workers.jobs.lock().unwrap_or_else(|e| e.into_inner()).len(), 1);
+    }
+
+    #[test]
+    fn a_waiting_thread_runs_its_own_batchs_jobs_until_they_are_done() {
+        let ran = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let own = latch(2);
+        let workers = queue(vec![(counting(&ran), own.clone()), (counting(&ran), own.clone())]);
+        Spawned::help_with(&own, &workers, true);
+        assert!(own.done());
+        assert_eq!(ran.load(Ordering::Acquire), 2);
+        assert_eq!(workers.there.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn a_waiting_thread_still_runs_jobs_queued_ahead_of_its_own() {
+        let ran = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (own, other) = (latch(1), latch(1));
+        let workers = queue(vec![(counting(&ran), other.clone())]);
+        Spawned::help_with(&own, &workers, true);
+        assert_eq!(ran.load(Ordering::Acquire), 1);
+        assert!(other.done());
+        assert!(!own.done());
+        assert_eq!(workers.there.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn with_the_switch_off_a_finished_batch_drains_the_queue_as_before() {
+        let ran = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (own, other) = (latch(0), latch(2));
+        let workers = queue(vec![(counting(&ran), other.clone()), (counting(&ran), other.clone())]);
+        Spawned::help_with(&own, &workers, false);
+        assert_eq!(ran.load(Ordering::Acquire), 2);
+        assert!(other.done());
+        assert_eq!(workers.there.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn a_stop_with_other_jobs_queued_is_counted() {
+        let before = super::JOIN_STOPPED.load(Ordering::Acquire);
+        let ran = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (own, other) = (latch(0), latch(1));
+        let workers = queue(vec![(counting(&ran), other)]);
+        Spawned::help_with(&own, &workers, true);
+        assert!(super::JOIN_STOPPED.load(Ordering::Acquire) > before);
+    }
+}
