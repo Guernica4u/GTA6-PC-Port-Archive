@@ -271,6 +271,7 @@ Useful `-More` overrides:
 | `VICTORY_EXPOSURE = '0.5'` | Live brightness offset of the finished picture in EV (-2.0 to +2.0; `'0'`/`'off'` = no change). Also the Post-Processing **Exposure (EV)** slider in the F1 menu, remembered across runs. Works on SDR and HDR10 output |
 | `VICTORY_HOST_FLOAT = '1'` | NVIDIA only, off by default: write the console's float max/min, legacy product and med3 as the card's own forms (as AMD hosts already get), with `16` making the legacy product's zero sign exact. `1` = every form; any other number (decimal or `0x` hex) selects bits: `1` max/min, `2` legacy product, `4` med3, `16` exact legacy zero sign (with `2`); never the host's Frc. Changes every translation, so the shader cache is rebuilt. From longroad's `LONGROAD_HOST_FLOAT` |
 | `VICTORY_ACHIEVEMENTS = '0'` / `VICTORY_ACHIEVEMENT_SOUND = '0'` | Turn off the achievements kept on this PC (card, chime, tab) / keep them but silent (`VICTORY_ACHIEVEMENTS_DIR` moves the file) |
+| `VICTORY_BLAS_TABLE_CACHE = '0'` | Hardware RT only: old behaviour for TLAS BLAS address tables — copy each build's table into fresh upload memory per fill. Unset (or any value but `'0'`) reuses a fence-retired immutable upload buffer while the visible BLAS generation, feedback layout and capacity are unchanged (on by default; the log's `hardware RT BLAS tables` line counts full uploads, bytes, fill time, reuses and repeated generations) |
 
 ---
 

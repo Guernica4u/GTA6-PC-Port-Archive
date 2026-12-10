@@ -140,6 +140,29 @@ fn rehydrate_dedup_enabled() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_HWRT_REHYDRATE_DEDUP").is_none_or(|v| v != "0"))
 }
 
+/// The value rule of [`blas_table_cache_enabled`], without the process
+/// environment so both arms can be tested in parallel (unset = on, `0` = the
+/// old per-fill copy).
+fn table_cache_value_on(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_none_or(|v| v != "0")
+}
+
+/// Whether an immutable BLAS address table published for one TLAS build is
+/// reused, without a fresh upload copy, by later builds whose visible BLAS
+/// generation and feedback layout are unchanged (`VICTORY_BLAS_TABLE_CACHE`,
+/// default ON; `=0` restores the per-fill copy into fresh upload memory).
+fn blas_table_cache_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        // A diagnostics build can A/B it while the title runs (`VICTORY_AB`).
+        #[cfg(feature = "diagnostics")]
+        if let Some(bit) = crate::ab::bit("VICTORY_BLAS_TABLE_CACHE") {
+            return crate::ab::on(bit);
+        }
+        table_cache_value_on(std::env::var_os("VICTORY_BLAS_TABLE_CACHE").as_deref())
+    })
+}
+
 // Retail title image RVAs verified in `game_scarlett_master.exe` v1.0.2.1:
 // - `byte_14840D8B0` / `byte_14840D8B1`: static / dynamic BLAS compaction enables
 // - `g_root_cbv0_remap_size` / `g_root_cbv0_remap_dst`: 24 GiB GPU-RO streaming alias
@@ -3122,6 +3145,269 @@ fn can_reuse_tlas_table(cur: TlasTableSpec, cur_filled: bool, want: TlasTableSpe
         && (cur.want_feedback || !want.want_feedback)
 }
 
+/// What a published BLAS remap table was filled for: the visible BLAS
+/// generation ([`HwRtManager::as_map_version`]) and the feedback layout and
+/// capacity (`cap` slots) of the fill. A later TLAS build whose fill resolves
+/// to the same generation and layout would copy the very same 16-byte
+/// entries, so it may name the published buffer instead of copying into fresh
+/// upload memory. A version of `0` means "just allocated, not filled yet".
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct TlasTableGen {
+    version: u64,
+    cap: u32,
+    want_feedback: bool,
+}
+
+impl TlasTableGen {
+    #[inline]
+    fn bytes(self) -> u64 {
+        u64::from(self.cap) * 16
+    }
+}
+
+/// At most this many published tables are retained (the table is rebuilt only
+/// when the visible generation or layout moves, so a handful covers the
+/// frames in flight)...
+const TABLE_CACHE_MOST: usize = 4;
+/// ...and at most this many bytes of GPU-visible upload memory.
+const TABLE_CACHE_MOST_BYTES: u64 = 8 << 20;
+/// One table bigger than this is not retained: the copy that made it would
+/// stay the cost of every fill.
+const TABLE_CACHE_MOST_ONE: u64 = 4 << 20;
+
+/// Whether the fill for `generation` would copy the cached entries again: the claim
+/// holds no table, was published for another generation, or for the other
+/// feedback layout (`REMAP_HLSL`'s fast and full forms read different
+/// entries).
+fn cached_fill_needs_copy(
+    claim: Option<TlasTableGen>,
+    fill_version: u64,
+    want_feedback: bool,
+) -> bool {
+    claim.is_none_or(|generation| {
+        generation.version == 0
+            || generation.version != fill_version
+            || generation.want_feedback != want_feedback
+    })
+}
+
+/// Whether a retained table holds the entries a fill for this generation,
+/// layout and capacity would write (the capacity only has to be big enough:
+/// the hash mask is the table's own).
+fn table_can_be_reused(
+    generation: TlasTableGen,
+    version: u64,
+    want_feedback: bool,
+    needed_cap: u32,
+) -> bool {
+    generation.version == version
+        && generation.want_feedback == want_feedback
+        && generation.cap >= needed_cap
+}
+
+/// A retained table as selection sees it (the buffer itself is in
+/// [`HwRtManager::blas_tables`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PublishedShape {
+    generation: TlasTableGen,
+    /// The newest submission that named it (`crate::host::submissions().0`
+    /// when it was filled); a claim may only refill it once `finished` has
+    /// passed that, so no submission in flight reads the slots it writes.
+    used_started: u64,
+}
+
+/// What a build asks a retained table for.
+#[derive(Clone, Copy, Debug)]
+struct TableClaimQuery {
+    version: u64,
+    cap: u32,
+    want_feedback: bool,
+    finished: u64,
+}
+
+/// The index of the retained table a build may claim: one that would hold
+/// this generation, has a capacity the build fits in, uses the same feedback
+/// layout, and whose submissions have all finished (so a submission-time
+/// change of generation may refill it in place). The tightest capacity wins:
+/// a refill writes its slots.
+fn claim_published(shapes: &[PublishedShape], query: TableClaimQuery) -> Option<usize> {
+    shapes
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| {
+            table_can_be_reused(s.generation, query.version, query.want_feedback, query.cap)
+                && s.used_started <= query.finished
+        })
+        .min_by_key(|(_, s)| s.generation.cap)
+        .map(|(at, _)| at)
+}
+
+/// Whether the fill for `generation` on list `use_id` repeats the visible generation
+/// another list last filled: the counter that says whether publishing tables
+/// is worth anything, in both arms.
+fn table_generation_repeats(
+    previous: Option<(TlasTableGen, u64)>,
+    generation: TlasTableGen,
+    use_id: u64,
+) -> bool {
+    previous.is_some_and(|(prev, prev_id)| prev == generation && prev_id != use_id)
+}
+
+/// Whether a table of `bytes` is worth retaining.
+#[inline]
+fn table_cache_admits(bytes: u64) -> bool {
+    bytes <= TABLE_CACHE_MOST_ONE
+}
+
+/// The indices of `shapes` (oldest first) to let go, after a table of
+/// `new_bytes` joins, so the retained set stays within the count and byte
+/// caps. Tables no submission names any more go first (their memory frees at
+/// once), then the oldest; letting go of a table a submission still names is
+/// still safe, as it is retired past the fences and so is never freed under
+/// a list in flight.
+fn table_cache_victims(shapes: &[PublishedShape], new_bytes: u64, finished: u64) -> Vec<usize> {
+    let mut count = shapes.len() + 1;
+    let mut bytes = shapes.iter().map(|s| s.generation.bytes()).sum::<u64>() + new_bytes;
+    if count <= TABLE_CACHE_MOST && bytes <= TABLE_CACHE_MOST_BYTES {
+        return Vec::new();
+    }
+    let mut order: Vec<usize> = (0..shapes.len())
+        .filter(|&i| shapes[i].used_started <= finished)
+        .collect();
+    order.extend((0..shapes.len()).filter(|&i| shapes[i].used_started > finished));
+    let mut victims = Vec::new();
+    for i in order {
+        if count <= TABLE_CACHE_MOST && bytes <= TABLE_CACHE_MOST_BYTES {
+            break;
+        }
+        victims.push(i);
+        count -= 1;
+        bytes = bytes.saturating_sub(shapes[i].generation.bytes());
+    }
+    victims
+}
+
+/// A filled BLAS remap table in GPU-visible upload memory
+/// (`VICTORY_BLAS_TABLE_CACHE`): a TLAS build whose fill resolves to the same
+/// visible generation and feedback layout names its bytes instead of copying
+/// the cached entries into fresh upload memory. It is claimed by one
+/// recording at a time and said again at its submission; a buffer let go is
+/// retired past the fences, so it is never freed under a list in flight.
+struct PublishedTable {
+    generation: TlasTableGen,
+    /// Taken by `Drop`, which retires the one reference this table holds past
+    /// the fences; `ManuallyDrop` keeps the field from dropping it again.
+    buffer: std::mem::ManuallyDrop<ID3D12Resource>,
+    /// The buffer's persistently mapped start (`generation.cap` `[u64; 2]`
+    /// slots).
+    data: *mut [u64; 2],
+    /// The BLASes the table names, pinned to every TLAS that names the table
+    /// ([`BlasRefs`]) until the buffer is let go past the fences.
+    refs: Option<Arc<BlasRefs>>,
+    /// The newest submission that named it.
+    used_started: u64,
+}
+
+// SAFETY: D3D12 resources and persistently mapped upload memory are
+// free-threaded, and one submission (or one recording) owns a table at a
+// time.
+unsafe impl Send for PublishedTable {}
+
+impl Drop for PublishedTable {
+    fn drop(&mut self) {
+        // SAFETY: the buffer is taken exactly once, here.
+        let buffer = unsafe { std::mem::ManuallyDrop::take(&mut self.buffer) };
+        retire_resource(buffer);
+        if let Some(refs) = self.refs.take() {
+            retire(refs);
+        }
+    }
+}
+
+/// Pins a table's exact BLASes to every TLAS that named it, retiring what each
+/// held before. Done directly on the TLASes sharing one upload (rather than
+/// re-looking up `as_map`) so a concurrent TLAS replacement can never orphan
+/// BLAS pins. Shared by both arms.
+fn bind_table_refs(targets: Arc<Mutex<Vec<Arc<HostAs>>>>, refs: Arc<BlasRefs>) {
+    let targets = std::mem::take(&mut *targets.lock().unwrap_or_else(|e| e.into_inner()));
+    let mut retired: Vec<Arc<BlasRefs>> = Vec::new();
+    if targets.is_empty() {
+        retired.push(refs);
+    } else {
+        for tlas in targets {
+            let mut slot = tlas.refs.lock().unwrap_or_else(|e| e.into_inner());
+            if !slot.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &refs))
+                && let Some(old) = slot.replace(refs.clone())
+            {
+                retired.push(old);
+            }
+        }
+    }
+    for old in retired {
+        retire(old);
+    }
+}
+
+/// Submission-time half of [`HwRtManager::record_cached_tlas_table`]: resolves
+/// the visible generation now (after the deferred visibility changes recorded
+/// before this build have run, in their order), reuses the claimed table's
+/// bytes when they are that generation's, else refills it in place (the claim
+/// is exclusive and every submission that named it has finished), pins its
+/// exact BLASes to each TLAS sharing the build, and publishes it again.
+#[allow(clippy::too_many_arguments)]
+fn fill_cached_tlas_table(
+    cap: u32,
+    want_feedback: bool,
+    use_id: u64,
+    slot: Arc<Mutex<Option<PublishedTable>>>,
+    targets: Arc<Mutex<Vec<Arc<HostAs>>>>,
+    given: Arc<Mutex<Option<Arc<BlasRefs>>>>,
+    filled: Arc<AtomicBool>,
+) {
+    let Some(mgr) = manager() else { return };
+    filled.store(true, Ordering::Release);
+    {
+        let mut last = mgr.last_tlas_table.lock().unwrap_or_else(|e| e.into_inner());
+        if last.as_ref().is_some_and(|t| t.spec.use_id == use_id) {
+            *last = None;
+        }
+    }
+    let t0 = std::time::Instant::now();
+    let version = mgr.as_map_version.load(Ordering::Acquire);
+    let Some(mut table) = slot.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+        return;
+    };
+    let claim = table.refs.as_ref().map(|_| table.generation);
+    let refs = if cached_fill_needs_copy(claim, version, want_feedback) {
+        let fill_started = std::time::Instant::now();
+        let (refs, version) = mgr.fill_blas_table(cap, want_feedback, table.data);
+        TABLE_STATS[0].fetch_add(1, Ordering::Relaxed);
+        TABLE_STATS[1].fetch_add(u64::from(cap) * 16, Ordering::Relaxed);
+        TABLE_STATS[2].fetch_add(fill_started.elapsed().as_micros() as u64, Ordering::Relaxed);
+        if let Some(old) = table.refs.replace(refs.clone()) {
+            retire(old);
+        }
+        table.generation = TlasTableGen {
+            version,
+            cap,
+            want_feedback,
+        };
+        refs
+    } else {
+        // The published bytes are already this generation's: no copy at all.
+        TABLE_STATS[3].fetch_add(1, Ordering::Relaxed);
+        TABLE_STATS[4].fetch_add(u64::from(cap) * 16, Ordering::Relaxed);
+        table.refs.clone().unwrap_or_default()
+    };
+    mgr.note_table_fill(table.generation, use_id);
+    if want_feedback {
+        *given.lock().unwrap_or_else(|e| e.into_inner()) = Some(refs.clone());
+    }
+    bind_table_refs(targets, refs);
+    STATS[13].fetch_add(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
+    mgr.publish_tlas_table(table);
+}
+
 struct DecodedIb {
     slab: Arc<UploadSlab>,
     gpu_va: u64,
@@ -3263,6 +3549,16 @@ struct HwRtManager {
     /// Most recently scheduled unsubmitted TLAS remap table upload (`ListTlasTable`).
     /// Never nested with other manager locks except its private `tlas_targets` mutex.
     last_tlas_table: Mutex<Option<ListTlasTable>>,
+    /// Published immutable BLAS remap tables (`VICTORY_BLAS_TABLE_CACHE`),
+    /// oldest first: a TLAS build whose visible generation and feedback layout
+    /// match names one instead of copying the table into fresh upload memory.
+    /// Already filled buffers are dropped outside this lock (their `Drop`
+    /// retires them past the fences). Lock order: after `blas_table`; never
+    /// nested with other manager locks except its own.
+    blas_tables: Mutex<Vec<PublishedTable>>,
+    /// The previous table fill's generation and list ID: the
+    /// repeated-visible-generation counter's state, set by both arms.
+    last_table_fill: Mutex<Option<(TlasTableGen, u64)>>,
     /// Per console address, the bottom structure whose build or copy lies
     /// in lists submitted so far: what a top level's instances are given.
     /// `as_map` is written as lists are recorded, up to a frame ahead of the
@@ -3338,6 +3634,13 @@ static SANITY: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 static PROGRAMS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 /// Their dispatches since the last report line: all lifted, some, none.
 static DISPATCHES: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// TLAS BLAS remap tables (`VICTORY_BLAS_TABLE_CACHE`), both arms: 0 full
+/// uploads (the whole table copied into upload memory), 1 their bytes,
+/// 2 their fill time in microseconds, 3 fills that named a published table
+/// without a copy (cache on), 4 the bytes that would have been copied,
+/// 5 fills that repeated the visible generation another list last filled.
+static TABLE_STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
 /// 0: every loop lifted, 1: some, 2: none; `None` without loops.
 fn lift_class(q: &victory_shader::emit::RayQueries) -> Option<usize> {
@@ -3489,6 +3792,28 @@ pub(crate) fn report_line(frames: f64) {
         LEDGER.freed_evicted.load(Ordering::Relaxed) >> 20,
         l(5),
         l(6),
+    );
+    // TLAS BLAS remap tables: what full uploads cost, and how much of that
+    // the published tables kept off the wire. Both counters run in both arms
+    // (`VICTORY_BLAS_TABLE_CACHE=0` included), so the repetition figure is a
+    // decision input, not a description of the cache.
+    let t = |i: usize| TABLE_STATS[i].load(Ordering::Relaxed);
+    let (retained_tables, retained_bytes) = {
+        let cache = mgr.blas_tables.lock().unwrap_or_else(|e| e.into_inner());
+        (cache.len(), cache.iter().map(|table| table.generation.bytes()).sum::<u64>())
+    };
+    tracing::info!(
+        "hardware RT BLAS tables ({}): {} full uploads ({} MB, {} ms fill), {} reused without a copy ({} MB not copied), \
+         {} fills repeated a generation across lists; {} published, {} MB retained",
+        if blas_table_cache_enabled() { "cache on" } else { "cache off" },
+        t(0),
+        t(1) >> 20,
+        t(2) / 1000,
+        t(3),
+        t(4) >> 20,
+        t(5),
+        retained_tables,
+        retained_bytes >> 20,
     );
 }
 
@@ -3705,6 +4030,8 @@ impl HwRtManager {
             blas_table: Mutex::new([CachedBlasTable::default(), CachedBlasTable::default()]),
             tlas_table_epoch: AtomicU64::new(1),
             last_tlas_table: Mutex::new(None),
+            blas_tables: Mutex::new(Vec::new()),
+            last_table_fill: Mutex::new(None),
             shown: RwLock::new(TrackedBTree::new(shown_buckets.clone())),
             shown_buckets,
             decoded_ibs: RwLock::new(TrackedBTree::new(decoded_ib_buckets.clone())),
@@ -4284,7 +4611,15 @@ impl HwRtManager {
     /// `queue.waiting` and `lru.evicted` `[c_va, 0]` dummy entries and skips
     /// scanning `active_slots` (a hash miss in `REMAP_HLSL` already outputs
     /// `VA = 0, InstanceMask = 0`), halving table capacity and WC upload bytes.
-    fn fill_blas_table(&self, cap: u32, want_feedback: bool, dst_ptr: *mut [u64; 2]) -> Arc<BlasRefs> {
+    ///
+    /// Returns the BLASes the table names and the visible generation it was
+    /// built for (the caller counts repeats and remembers what it published).
+    fn fill_blas_table(
+        &self,
+        cap: u32,
+        want_feedback: bool,
+        dst_ptr: *mut [u64; 2],
+    ) -> (Arc<BlasRefs>, u64) {
         let ver = self.as_map_version.load(Ordering::Acquire);
         let mut tables = self.blas_table.lock().unwrap_or_else(|e| e.into_inner());
         let cached = &mut tables[usize::from(want_feedback)];
@@ -4377,11 +4712,225 @@ impl HwRtManager {
                 retire(old);
             }
         }
-        // SAFETY: `dst_ptr` points to `cap` writable `[u64; 2]` slots from `plane_upload`.
+        // SAFETY: `dst_ptr` points to `cap` writable `[u64; 2]` slots from
+        // fresh upload memory held by a list (`plane_upload`) or claimed
+        // (`PublishedTable`), which nothing else reads while it is written.
         unsafe {
             std::ptr::copy_nonoverlapping(cached.entries.as_ptr(), dst_ptr, cap as usize);
         }
-        cached.refs.clone().unwrap_or_default()
+        (cached.refs.clone().unwrap_or_default(), ver)
+    }
+
+    /// Counts a table fill and whether it repeats the visible generation the
+    /// last fill (by another list) used: the deciding counter for whether
+    /// publishing tables is worth anything, run in both arms. `generation` is the
+    /// generation the fill resolved (a copy or a reuse of it).
+    fn note_table_fill(&self, generation: TlasTableGen, use_id: u64) {
+        let mut last = self.last_table_fill.lock().unwrap_or_else(|e| e.into_inner());
+        if table_generation_repeats(*last, generation, use_id) {
+            TABLE_STATS[5].fetch_add(1, Ordering::Relaxed);
+        }
+        *last = Some((generation, use_id));
+    }
+
+    /// Claims a published table for a build: it must hold this generation,
+    /// fit the build's capacity, use its feedback layout, and no submission
+    /// may still name it (so the submission-time refill of another generation
+    /// can write it in place). It stays out of the cache until its fill
+    /// publishes it again.
+    fn claim_published_table(
+        &self,
+        version: u64,
+        cap: u32,
+        want_feedback: bool,
+    ) -> Option<PublishedTable> {
+        let finished = crate::host::submissions().1;
+        let mut cache = self.blas_tables.lock().unwrap_or_else(|e| e.into_inner());
+        let shapes: Vec<PublishedShape> = cache
+            .iter()
+            .map(|t| PublishedShape {
+                generation: t.generation,
+                used_started: t.used_started,
+            })
+            .collect();
+        let at = claim_published(
+            &shapes,
+            TableClaimQuery {
+                version,
+                cap,
+                want_feedback,
+                finished,
+            },
+        )?;
+        Some(cache.remove(at))
+    }
+
+    /// Publishes a filled table for later builds with the same visible
+    /// generation and feedback layout, letting go of retained tables past the
+    /// count and byte caps. A table let go is retired past the fences, so it
+    /// is never freed under a list in flight; one too big to retain is simply
+    /// let go.
+    fn publish_tlas_table(&self, mut table: PublishedTable) {
+        table.used_started = crate::host::submissions().0;
+        let bytes = table.generation.bytes();
+        if !table_cache_admits(bytes) {
+            drop(table);
+            return;
+        }
+        let mut dropped = Vec::new();
+        {
+            let mut cache = self.blas_tables.lock().unwrap_or_else(|e| e.into_inner());
+            let shapes: Vec<PublishedShape> = cache
+                .iter()
+                .map(|t| PublishedShape {
+                    generation: t.generation,
+                    used_started: t.used_started,
+                })
+                .collect();
+            let finished = crate::host::submissions().1;
+            for at in table_cache_victims(&shapes, bytes, finished).into_iter().rev() {
+                dropped.push(cache.remove(at));
+            }
+            cache.push(table);
+        }
+        drop(dropped);
+    }
+
+    /// Records a TLAS build's table the old way: a fresh `plane_upload` buffer
+    /// whose submission-time fill copies the cached table into it and pins the
+    /// exact BLASes to each TLAS sharing it. The off arm of
+    /// [`blas_table_cache_enabled`], and the fallback when a published table's
+    /// buffer cannot be made. Returns the capacity, the buffer and the shared
+    /// `given` slot, or `None` when no upload memory could be made.
+    fn record_upload_tlas_table(
+        &self,
+        list: &HostList,
+        spec: TlasTableSpec,
+        tlas_targets: Arc<Mutex<Vec<Arc<HostAs>>>>,
+        given: Arc<Mutex<Option<Arc<BlasRefs>>>>,
+        filled: Arc<AtomicBool>,
+    ) -> Option<(u32, ID3D12Resource, Arc<Mutex<Option<Arc<BlasRefs>>>>)> {
+        let TlasTableSpec {
+            use_id,
+            want_feedback,
+            cap,
+            ..
+        } = spec;
+        let table_bytes = u64::from(cap) * 16;
+        let targets_fill = tlas_targets.clone();
+        let given_fill = given.clone();
+        let filled_mark = filled.clone();
+        let table_buf = list.plane_upload(table_bytes, (0, 0), move |dst_ptr| {
+            let Some(mgr) = manager() else { return };
+            filled_mark.store(true, Ordering::Release);
+            {
+                let mut last = mgr.last_tlas_table.lock().unwrap_or_else(|e| e.into_inner());
+                if last.as_ref().is_some_and(|t| t.spec.use_id == use_id) {
+                    *last = None;
+                }
+            }
+            let t0 = std::time::Instant::now();
+            let fill_started = std::time::Instant::now();
+            let (refs, version) = mgr.fill_blas_table(cap, want_feedback, dst_ptr as *mut [u64; 2]);
+            TABLE_STATS[0].fetch_add(1, Ordering::Relaxed);
+            TABLE_STATS[1].fetch_add(table_bytes, Ordering::Relaxed);
+            TABLE_STATS[2].fetch_add(fill_started.elapsed().as_micros() as u64, Ordering::Relaxed);
+            mgr.note_table_fill(
+                TlasTableGen {
+                    version,
+                    cap,
+                    want_feedback,
+                },
+                use_id,
+            );
+            if want_feedback {
+                *given_fill.lock().unwrap_or_else(|e| e.into_inner()) = Some(refs.clone());
+            }
+            bind_table_refs(targets_fill.clone(), refs);
+            STATS[13].fetch_add(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
+        })?;
+        *self.last_tlas_table.lock().unwrap_or_else(|e| e.into_inner()) = Some(ListTlasTable {
+            spec,
+            table_buf: table_buf.clone(),
+            tlas_targets,
+            given: given.clone(),
+            filled,
+        });
+        Some((cap, table_buf, given))
+    }
+
+    /// Records a TLAS build's table the cache way: claims a published table
+    /// (or makes a fresh upload buffer) at recording time, names it in the
+    /// command list, and resolves the visible generation at submission in
+    /// [`fill_cached_tlas_table`], which reuses its bytes when the generation
+    /// and feedback layout did not move or refills them in place when they
+    /// did. Returns the capacity, the buffer and the shared `given` slot, or
+    /// `None` when no upload memory could be made (the caller falls back to
+    /// [`Self::record_upload_tlas_table`]).
+    fn record_cached_tlas_table(
+        &self,
+        list: &HostList,
+        spec: TlasTableSpec,
+        tlas_targets: Arc<Mutex<Vec<Arc<HostAs>>>>,
+        given: Arc<Mutex<Option<Arc<BlasRefs>>>>,
+        filled: Arc<AtomicBool>,
+    ) -> Option<(u32, ID3D12Resource, Arc<Mutex<Option<Arc<BlasRefs>>>>)> {
+        let version = self.as_map_version.load(Ordering::Acquire);
+        let (table, cap) = match self.claim_published_table(version, spec.cap, spec.want_feedback) {
+            Some(claimed) => {
+                let cap = claimed.generation.cap;
+                (claimed, cap)
+            }
+            None => {
+                let bytes = u64::from(spec.cap) * 16;
+                let host = host()?;
+                let (buffer, data) = host.upload_buffer(bytes)?;
+                // Generation 0: never reused, filled at submission.
+                let table = PublishedTable {
+                    generation: TlasTableGen {
+                        version: 0,
+                        cap: spec.cap,
+                        want_feedback: spec.want_feedback,
+                    },
+                    buffer: std::mem::ManuallyDrop::new(buffer),
+                    data: data.cast(),
+                    refs: None,
+                    used_started: 0,
+                };
+                (table, spec.cap)
+            }
+        };
+        let buffer = (*table.buffer).clone();
+        let slot = Arc::new(Mutex::new(Some(table)));
+        let fill_slot = slot.clone();
+        let fill_targets = tlas_targets.clone();
+        let fill_given = given.clone();
+        let fill_filled = filled.clone();
+        let fill_use_id = spec.use_id;
+        let want_feedback = spec.want_feedback;
+        // The generation is resolved at submission, in the same order as the
+        // deferred visibility changes recorded before this build.
+        list.defer_host(move || {
+            fill_cached_tlas_table(
+                cap,
+                want_feedback,
+                fill_use_id,
+                fill_slot.clone(),
+                fill_targets.clone(),
+                fill_given.clone(),
+                fill_filled.clone(),
+            );
+        });
+        *self.last_tlas_table.lock().unwrap_or_else(|e| e.into_inner()) = Some(ListTlasTable {
+            // The buffer's capacity, not the request's: later builds on this
+            // list share it under its own hash mask.
+            spec: TlasTableSpec { cap, ..spec },
+            table_buf: buffer.clone(),
+            tlas_targets,
+            given: given.clone(),
+            filled,
+        });
+        Some((cap, buffer, given))
     }
 
     /// What top levels submitted from `list` on may name at these console
@@ -6047,60 +6596,40 @@ impl HwRtManager {
                 let (cap, table_buf, shared_given) = if let Some(hit) = reused {
                     hit
                 } else {
-                    let cap = needed_cap;
-                    let table_bytes = u64::from(cap) * 16;
                     let tlas_targets = Arc::new(Mutex::new(vec![dest_as.clone()]));
                     let given: Arc<Mutex<Option<Arc<BlasRefs>>>> = Arc::new(Mutex::new(None));
                     let filled = Arc::new(AtomicBool::new(false));
-                    let targets_fill = tlas_targets.clone();
-                    let given_fill = given.clone();
-                    let filled_mark = filled.clone();
-                    let Some(table_buf) = list.plane_upload(table_bytes, (0, 0), move |dst_ptr| {
-                        let Some(mgr) = manager() else { return };
-                        filled_mark.store(true, Ordering::Release);
-                        {
-                            let mut last = mgr.last_tlas_table.lock().unwrap_or_else(|e| e.into_inner());
-                            if last.as_ref().is_some_and(|t| t.spec.use_id == use_id) {
-                                *last = None;
-                            }
+                    // The cache arm claims a published table (or makes one)
+                    // and names its buffer now, resolving the visible
+                    // generation at its submission; the off arm — and a
+                    // failed allocation of that buffer — records the old
+                    // per-fill copy into fresh upload memory.
+                    let cached = blas_table_cache_enabled()
+                        .then(|| {
+                            self.record_cached_tlas_table(
+                                list,
+                                want_spec,
+                                tlas_targets.clone(),
+                                given.clone(),
+                                filled.clone(),
+                            )
+                        })
+                        .flatten();
+                    match cached {
+                        Some(made) => made,
+                        None => {
+                            let Some(made) = self.record_upload_tlas_table(
+                                list,
+                                want_spec,
+                                tlas_targets,
+                                given,
+                                filled,
+                            ) else {
+                                return;
+                            };
+                            made
                         }
-                        let t0 = std::time::Instant::now();
-                        let refs = mgr.fill_blas_table(cap, want_feedback, dst_ptr as *mut [u64; 2]);
-                        if want_feedback {
-                            *given_fill.lock().unwrap_or_else(|e| e.into_inner()) = Some(refs.clone());
-                        }
-                        // Bind `refs` directly to each `HostAs` sharing this
-                        // upload (rather than re-looking up `as_map`), so a
-                        // concurrent TLAS replacement can never orphan BLAS pins.
-                        let targets = std::mem::take(&mut *targets_fill.lock().unwrap_or_else(|e| e.into_inner()));
-                        let mut retired: Vec<Arc<BlasRefs>> = Vec::new();
-                        if targets.is_empty() {
-                            retired.push(refs);
-                        } else {
-                            for tlas in targets {
-                                let mut slot = tlas.refs.lock().unwrap_or_else(|e| e.into_inner());
-                                if !slot.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &refs))
-                                    && let Some(old) = slot.replace(refs.clone())
-                                {
-                                    retired.push(old);
-                                }
-                            }
-                        }
-                        for old in retired {
-                            retire(old);
-                        }
-                        STATS[13].fetch_add(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
-                    }) else {
-                        return;
-                    };
-                    *self.last_tlas_table.lock().unwrap_or_else(|e| e.into_inner()) = Some(ListTlasTable {
-                        spec: want_spec,
-                        table_buf: table_buf.clone(),
-                        tlas_targets,
-                        given: given.clone(),
-                        filled,
-                    });
-                    (cap, table_buf, given)
+                    }
                 };
                 // The marks of the BLASes its instances name (#3706): sampled
                 // every `FEEDBACK_FRAME_STRIDE` frames (30 full samples inside
@@ -7114,9 +7643,18 @@ pub(crate) fn trim_pools() {
             .unwrap_or_else(|e| e.into_inner())
             .drain_all(),
     );
+    // Published BLAS remap tables are a cache too: let them go first, past the
+    // fences they may still be read behind (`Drop` retires them).
+    let tables = std::mem::take(
+        &mut *mgr
+            .blas_tables
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()),
+    );
     if !dropped.is_empty() {
         crate::host::retire_resources(dropped);
     }
+    drop(tables);
     let evicted = {
         let mut cache = mgr.decoded_ibs.write().unwrap_or_else(|e| e.into_inner());
         HwRtManager::sweep_decoded_ib_slabs(
@@ -8320,6 +8858,157 @@ mod tests {
             decide_rehydrate_skip(&req, true, false, 42, &ranges, Some(&req), |lo, _, _| lo != 0x7_0000_2000),
             RehydrateSkip::InputsChanged
         );
+    }
+
+    /// `VICTORY_BLAS_TABLE_CACHE` is on unless set to `0`: the off arm is the
+    /// old per-fill copy and the on arm names a published table. Both arms'
+    /// value rule is tested here, without touching the process environment.
+    #[test]
+    fn blas_table_cache_switch_is_on_by_default_and_only_zero_is_the_old_copy() {
+        use super::table_cache_value_on;
+        use std::ffi::OsStr;
+        assert!(table_cache_value_on(None), "unset (and any other value) is on");
+        for value in ["1", "true", "on", "yes", "", "2", "no"] {
+            assert!(table_cache_value_on(Some(OsStr::new(value))), "{value:?}");
+        }
+        assert!(!table_cache_value_on(Some(OsStr::new("0"))), "=0 is the off arm");
+    }
+
+    /// A published table is reused only by a fill resolving to its own visible
+    /// generation, feedback layout and capacity; any change rebuilds it.
+    #[test]
+    fn published_table_is_reused_only_for_its_own_generation_layout_and_capacity() {
+        use super::{TlasTableGen, cached_fill_needs_copy, table_can_be_reused};
+        let published = TlasTableGen {
+            version: 7,
+            cap: 8192,
+            want_feedback: false,
+        };
+        // Same generation, layout and enough capacity: nothing to copy.
+        assert!(table_can_be_reused(published, 7, false, 4096));
+        assert!(table_can_be_reused(published, 7, false, 8192));
+        assert!(!cached_fill_needs_copy(Some(published), 7, false));
+        // A generation move invalidates it: the fill must rebuild.
+        assert!(!table_can_be_reused(published, 8, false, 4096));
+        assert!(cached_fill_needs_copy(Some(published), 8, false));
+        assert!(cached_fill_needs_copy(Some(published), 6, false));
+        // The other feedback layout reads different entries, and a request
+        // that does not fit cannot use it either.
+        assert!(!table_can_be_reused(published, 7, true, 4096));
+        assert!(cached_fill_needs_copy(Some(published), 7, true));
+        assert!(!table_can_be_reused(published, 7, false, 16384));
+        // A just-allocated buffer (generation 0) and no claim at all are
+        // always filled.
+        let fresh = TlasTableGen {
+            version: 0,
+            cap: 8192,
+            want_feedback: false,
+        };
+        assert!(cached_fill_needs_copy(Some(fresh), 7, false));
+        assert!(cached_fill_needs_copy(None, 7, false));
+    }
+
+    /// A build claims a retained table only when it holds the recorded
+    /// generation, fits its capacity, uses its feedback layout, and every
+    /// submission that named it has finished (so an in-place refill cannot
+    /// race a list still reading it).
+    #[test]
+    fn claims_need_the_recorded_generation_a_fitting_capacity_and_a_finished_buffer() {
+        use super::{PublishedShape, TableClaimQuery, TlasTableGen, claim_published};
+        let shape = |version, cap, want_feedback, used_started| PublishedShape {
+            generation: TlasTableGen {
+                version,
+                cap,
+                want_feedback,
+            },
+            used_started,
+        };
+        let shapes = [
+            shape(9, 8192, false, 4),
+            shape(9, 16384, false, 6),
+            shape(9, 8192, true, 1),
+        ];
+        let query = |version, cap, want_feedback, finished| TableClaimQuery {
+            version,
+            cap,
+            want_feedback,
+            finished,
+        };
+        // The tightest capacity that fits and whose submission finished wins.
+        assert_eq!(claim_published(&shapes, query(9, 8192, false, 5)), Some(0));
+        assert_eq!(claim_published(&shapes, query(9, 4096, false, 5)), Some(0));
+        // A build that needs the bigger table cannot use the smaller one.
+        assert_eq!(claim_published(&shapes, query(9, 16384, false, 6)), Some(1));
+        // A buffer a submission still names is not claimable.
+        assert_eq!(claim_published(&shapes, query(9, 8192, false, 3)), None);
+        assert_eq!(claim_published(&shapes, query(9, 16384, false, 5)), None);
+        // Other generations and feedback layouts are not compatible.
+        assert_eq!(claim_published(&shapes, query(10, 4096, false, 9)), None);
+        assert_eq!(claim_published(&shapes, query(9, 4096, true, 9)), Some(2));
+        assert_eq!(claim_published(&[], query(9, 4096, false, 9)), None);
+    }
+
+    /// Retained tables stay under the count and byte caps; finished tables go
+    /// before ones a submission still names, and an oversized table is not
+    /// retained at all.
+    #[test]
+    fn retained_tables_stay_under_the_count_and_byte_caps() {
+        use super::{
+            PublishedShape, TABLE_CACHE_MOST, TABLE_CACHE_MOST_ONE, TlasTableGen,
+            table_cache_admits, table_cache_victims,
+        };
+        let shape = |version, cap, used_started| PublishedShape {
+            generation: TlasTableGen {
+                version,
+                cap,
+                want_feedback: false,
+            },
+            used_started,
+        };
+        // The retained set at the count cap, plus one more: the oldest goes.
+        let full: Vec<PublishedShape> = (0..TABLE_CACHE_MOST as u64)
+            .map(|i| shape(i + 1, 8192, i + 1))
+            .collect();
+        assert_eq!(table_cache_victims(&full, 128 << 10, 10), [0]);
+        // While an older table is still named, a finished younger one goes
+        // first: its memory frees at once.
+        let mixed = [shape(1, 8192, 9), shape(2, 8192, 2), shape(3, 8192, 3), shape(4, 8192, 8)];
+        assert_eq!(table_cache_victims(&mixed, 128 << 10, 4), [1]);
+        // Byte cap: four 4 MiB tables plus a fifth must go down to 8 MiB.
+        let big: Vec<PublishedShape> = (0..4).map(|i| shape(i + 1, 262_144, 0)).collect();
+        assert_eq!(table_cache_victims(&big, 4 << 20, 0), [0, 1, 2]);
+        // Under both caps nothing goes.
+        assert!(table_cache_victims(&full[..2], 128 << 10, 10).is_empty());
+        // One table too big to retain is not admitted at all.
+        assert!(table_cache_admits(TABLE_CACHE_MOST_ONE));
+        assert!(!table_cache_admits(TABLE_CACHE_MOST_ONE + 1));
+    }
+
+    /// The deciding counter: fills that repeat the visible generation another
+    /// list last filled are counted; first fills, same-list fills and moved
+    /// generations/layouts/capacities are not.
+    #[test]
+    fn repeated_generations_across_list_ids_are_counted() {
+        use super::{TlasTableGen, table_generation_repeats};
+        let generation = TlasTableGen {
+            version: 5,
+            cap: 4096,
+            want_feedback: false,
+        };
+        assert!(!table_generation_repeats(None, generation, 7));
+        // The same list filling twice shares one upload: not a cross-list repeat.
+        assert!(!table_generation_repeats(Some((generation, 7)), generation, 7));
+        // Another list at the same generation, layout and capacity is.
+        assert!(table_generation_repeats(Some((generation, 7)), generation, 8));
+        let mut moved = generation;
+        moved.version = 6;
+        assert!(!table_generation_repeats(Some((moved, 7)), generation, 8));
+        let mut full = generation;
+        full.want_feedback = true;
+        assert!(!table_generation_repeats(Some((full, 7)), generation, 8));
+        let mut bigger = generation;
+        bigger.cap = 8192;
+        assert!(!table_generation_repeats(Some((bigger, 7)), generation, 8));
     }
 }
 
