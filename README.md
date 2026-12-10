@@ -641,6 +641,15 @@ when the game cannot boot.
 - **Frame captures:** Launch with `-More @{ VICTORY_RECORD = 'D:\victory-captures'; VICTORY_RECORD_FRAMES = '1' }`,
   trigger via `F1 → Tools` (or `New-Item D:\victory-captures\go`), then trace any pixel
   offline with `victory replay <folder> --pixel x,y`.
+- **Indexed bundle census:** In a diagnostics build, capture consecutive frames with
+  `VICTORY_RECORD_FRAMES=2` or more, then run `victory replay <folder> --bundle-census`.
+  Each `INDEXED_BUNDLE_CENSUS` line counts direct indexed draws, adjacent pairs, contiguous runs
+  of at least two draws, and exact matches against the preceding frame. Compare
+  `matched_draws` with `indexed` for draw coverage and check `missing_lists` for gaps.
+  Bound heap writes, even to unrelated slots, invalidate recurrence for that heap.
+  Check capture notes for unrecorded state or unresolved buffer addresses.
+  The census uses captured host commands and runs without a GPU. Establish
+  geometry immutability and shader write behavior before selecting a pass to bundle.
 - **Single-frame recordings:** Press `F11` to start/stop (`%LOCALAPPDATA%\revictory\captures`).
 - **F10 issue capture:** Launch with `-More @{ VICTORY_MARK_FRAME_DIR = 'D:\issue-frames' }`
   (a folder outside the repository), then press `F10` while an issue is visible: the log

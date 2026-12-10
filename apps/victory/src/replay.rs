@@ -27,6 +27,9 @@ enum Buffers {
 pub(crate) struct Replay {
     /// The folder given as VICTORY_RECORD (its last capture) or a capture.
     folder: PathBuf,
+    /// Count recurring indexed runs in one multi-frame capture without GPU replay.
+    #[arg(long)]
+    bundle_census: bool,
     /// How often the frame is run.
     #[arg(long, default_value_t = 5)]
     loops: u32,
@@ -373,6 +376,9 @@ fn poke(text: &str) -> Option<play::Poke> {
 }
 
 pub(crate) fn run(r: Replay) -> Result<()> {
+    if r.bundle_census {
+        return play::bundle_census::report(&r.folder);
+    }
     if let Some(text) = &r.dump {
         for line in play::dump(&r.folder, text)? {
             println!("{line}");
