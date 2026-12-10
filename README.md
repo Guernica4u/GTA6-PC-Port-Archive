@@ -248,6 +248,7 @@ Useful `-More` overrides:
 | `VICTORY_TILE_HEAP_MB = '3977'` | Series X streaming heap size in MiB (1,024-6,236; the title asks for 6,236, Series S for 3,977) - less pinned RAM on 16 GB hosts |
 | `VICTORY_HID_PADS = '0'` / `VICTORY_HID_GENERIC = '1'` | Disable raw HID pad polling / opt in to non-Sony generic HID gamepads |
 | `VICTORY_OCCLUSION_FAR = '0'` / `VICTORY_SNAPSHOT_UAV_TABLES = '0'` | A/B toggles for the CPU occlusion far-depth stand-in and record-time UAV table snapshots |
+| `VICTORY_ROOT_CONSTANTS_FIRST = '0'` / `VICTORY_ROOT_DENY_UNUSED = '0'` | AMD cards only (on by default there): leave each stage's root constants behind the earlier stages' root views, as before, or stop denying root access to the stages a pipeline does not run. The title's pipelines are cached per root signature, so the first start after a change makes them again |
 | `VICTORY_COMING_WAITS = '0'` | Disable deferring texture uploads whose pages are actively written by DirectStorage |
 | `VICTORY_QUEUE_MARKS = '0'` / `VICTORY_QUEUE_BATCH = '0'` | Take the texture queue's lock every time, as before (on: its marks say which slots it holds without the lock), or tell it what the upload pass found slot by slot rather than in a batch (`VICTORY_QUEUE_BATCH_MAX`, 64, sets a batch) |
 | `VICTORY_AMBIENT = '0'` / `VICTORY_REFLECT_STANDIN = '0'` | Disable the no-RT indirect light or reflection stand-ins |
