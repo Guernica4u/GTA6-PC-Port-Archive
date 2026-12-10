@@ -4047,9 +4047,16 @@ void mirror_ext(uint3 at : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gt
         }
     }
     if (WaveReadLaneFirst(need_bands_u) != 0u) {
-        float4 my_band = gi < BANDS ? sky[PX * PY + gi] : float4(0, 0, 0, 0);
-        float clear_sum = WaveActiveSum(gi < BANDS ? max(my_band.x, 0.0) * my_band.y : 0.0);
-        float cnt_sum = WaveActiveSum(gi < BANDS ? my_band.y : 0.0);
+        float clear_v = 0.0, cnt_v = 0.0;
+        if (gi < BANDS) {
+            float4 my_band = sky[PX * PY + gi];
+            clear_v = max(my_band.x, 0.0) * my_band.y;
+            cnt_v = my_band.y;
+        }
+        clear_v += QuadReadAcrossX(clear_v); clear_v += QuadReadAcrossY(clear_v);
+        cnt_v += QuadReadAcrossX(cnt_v); cnt_v += QuadReadAcrossY(cnt_v);
+        float clear_sum = WaveReadLaneAt(clear_v, 0u) + WaveReadLaneAt(clear_v, 4u);
+        float cnt_sum = WaveReadLaneAt(cnt_v, 0u) + WaveReadLaneAt(cnt_v, 4u);
         msky_open = smoothstep(0.03, 0.15, clear_sum / max(cnt_sum, 1.0));
     } else {
         msky_open = WaveReadLaneFirst(msky_open);
@@ -4148,8 +4155,6 @@ void mirror_ext(uint3 at : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gt
     }
     float m_min = WaveActiveMin(raw_e);
     float m_max = WaveActiveMax(active ? raw_e : 0.0);
-    uint center_s = (gtid.y + 1u) * 10u + (gtid.x + 1u);
-    bool is_perim = (gtid.x == 0u || gtid.x == 7u || gtid.y == 0u || gtid.y == 7u);
 
     if (fast_ext_tile) {
         // Exact tile-wide `hi3` elision on outdoor fast-ext & outdoor-glass tiles: zero LDS,
@@ -4163,7 +4168,7 @@ void mirror_ext(uint3 at : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gt
             }
             return;
         }
-        gs_mluma[center_s] = raw_e;
+        gs_mluma[(gtid.y + 1u) * 10u + (gtid.x + 1u)] = raw_e;
         if (gi < 36u) {
             uint2 hxy = HALO_XY[gi];
             gs_mluma[hxy.y * 10u + hxy.x] = 0.0;
@@ -4176,7 +4181,7 @@ void mirror_ext(uint3 at : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gt
             float m_cap_lo = min(f_mul * m_hi3 + f_add, mfirefly_cap) * 0.999;
             m_chk = raw_e > m_cap_lo;
         }
-        if (WaveActiveAnyTrue(m_chk && is_perim)) {
+        if (WaveActiveAnyTrue(m_chk && (gtid.x == 0u || gtid.x == 7u || gtid.y == 0u || gtid.y == 7u))) {
             if (gi < 36u) {
                 uint2 hxy = HALO_XY[gi];
                 int2 tp = clamp(tile_p0 - 1 + int2(hxy), int2(0, 0), lim);
@@ -4237,7 +4242,7 @@ void mirror_ext(uint3 at : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gt
     bool m_hi3_valid = false;
     float m_cap_tile_int = min(2.2 * m_min + 0.035, mfirefly_cap) * 0.999;
     if (m_max > max(0.035, m_cap_tile_int)) {
-        gs_mluma[center_s] = raw_e;
+        gs_mluma[(gtid.y + 1u) * 10u + (gtid.x + 1u)] = raw_e;
         if (gi < 36u) {
             uint2 hxy = HALO_XY[gi];
             gs_mluma[hxy.y * 10u + hxy.x] = 0.0;
@@ -4250,7 +4255,7 @@ void mirror_ext(uint3 at : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gt
             float m_cap_lo = min(2.2 * m_hi3_val + 0.035, mfirefly_cap) * 0.999;
             m_chk_int = raw_e > m_cap_lo;
         }
-        if (WaveActiveAnyTrue(m_chk_int && is_perim)) {
+        if (WaveActiveAnyTrue(m_chk_int && (gtid.x == 0u || gtid.x == 7u || gtid.y == 0u || gtid.y == 7u))) {
             if (gi < 36u) {
                 uint2 hxy = HALO_XY[gi];
                 int2 tp = clamp(tile_p0 - 1 + int2(hxy), int2(0, 0), lim);
@@ -4276,7 +4281,7 @@ void mirror_ext(uint3 at : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gt
 
     if (interior < 0.2 && (is_glass || (probe == 0u && air <= 0.0 && mglobal_open >= 1.0))) {
         if (raw_bad || raw_e > ff_cap) {
-            light[p] = raw_bad ? 0u : pack(unpack(raw_u) * (ff_cap / max(raw_e, 1e-6)));
+            light[p] = raw_bad ? 0u : pack(unpack(light[p]) * (ff_cap / max(raw_e, 1e-6)));
         }
         return;
     }
@@ -4347,7 +4352,7 @@ void mirror_ext(uint3 at : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gt
         if (constant > -1.5) view_open = max(view_open, lit * smoothstep(OUT_FROM, OUT_TO, place_title * minv_shown));
         if (interior < 0.2 && view_open >= 1.0 && air <= 0.0) {
             if (raw_bad || raw_e > ff_cap) {
-                light[p] = raw_bad ? 0u : pack(unpack(raw_u) * (ff_cap / max(raw_e, 1e-6)));
+                light[p] = raw_bad ? 0u : pack(unpack(light[p]) * (ff_cap / max(raw_e, 1e-6)));
             }
             return;
         }
@@ -4388,7 +4393,7 @@ void mirror_ext(uint3 at : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gt
         open = lerp(ext_open, win_open, smoothstep(0.2, 0.5, interior));
     }
     bool bad = raw_bad;
-    float3 was = bad ? float3(0, 0, 0) : unpack(raw_u);
+    float3 was = bad ? float3(0, 0, 0) : unpack(light[p]);
     bool was_sky_tinted = interior >= 0.5 && is_sky_tinted(was);
     float has = raw_e;
     bool modified = bad;
@@ -4759,7 +4764,7 @@ void mirror_ext(uint3 at : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gt
         open = lerp(ext_open, win_open, smoothstep(0.2, 0.5, interior));
     }
     bool bad = raw_bad;
-    float3 was = bad ? float3(0, 0, 0) : unpack(raw_u);
+    float3 was = bad ? float3(0, 0, 0) : unpack(light[p]);
     bool was_sky_tinted = interior >= 0.5 && is_sky_tinted(was);
     float has = raw_e;
     bool modified = bad;

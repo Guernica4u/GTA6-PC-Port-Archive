@@ -6174,6 +6174,155 @@ fn v49_rank1_rank2_rank4_passes() {
     }
 }
 
+#[test]
+fn v50_non_inf_affine_sandwich_and_wave_uitofp_rcp() {
+    // 1. Half-normalized vector (`fpext half * Rsqrt(sum_of_squares)`) is never `±inf`,
+    //    so `select(0 < disc, -b - Sqrt(disc), -MAX)` where `disc = FMad(b, b, c)` is
+    //    proven strictly finite; AND affine-sandwich `select((0 < FMad(t, a, b)) & (FMad(t, a, b) < hi), t, -MAX)`
+    //    proves `t` strictly finite even when `t` came from an unguarded `1 / denom`.
+    {
+        let Kit { mut m, b, writes, .. } = kit();
+        m.finite_reads = true;
+        let (i8t, i16t, i32t, f16t, f32t) = (m.int(8), m.int(16), m.int(32), m.half(), m.float());
+        let i8p = m.ptr(i8t);
+        let h_ty = m.named_struct("dx.types.Handle", vec![i8p]);
+        let res_ty = m.named_struct("dx.types.ResRet.f32", vec![f32t, f32t, f32t, f32t, i32t]);
+        let raw_ty = m.func_ty(res_ty, vec![i32t, h_ty, i32t, i32t, i8t, i32t]);
+        let raw_fn = m.function("dx.op.rawBufferLoad.f32", raw_ty, Some(Attr::ReadOnly), false);
+        let u1_ty = m.func_ty(f32t, vec![i32t, f32t]);
+        let unary_f32 = m.function("dx.op.unary.f32", u1_ty, Some(Attr::ReadNone), false);
+        let b2_ty = m.func_ty(f32t, vec![i32t, f32t, f32t]);
+        let bin_f32 = m.function("dx.op.binary.f32", b2_ty, Some(Attr::ReadNone), false);
+        let t3_ty = m.func_ty(f32t, vec![i32t, f32t, f32t, f32t]);
+        let tri_f32 = m.function("dx.op.tertiary.f32", t3_ty, Some(Attr::ReadNone), false);
+        let h = m.undef(h_ty);
+        let (k0, k4, k24, k25, k35, k46, k139) = (
+            m.i32(0), m.i32(4), m.i32(24), m.i32(25), m.i32(35), m.i32(46), m.i32(139),
+        );
+        let mask15 = m.int_const(i8t, 15);
+        let zf = m.f32(0);
+        let one = m.f32(1.0f32.to_bits());
+        let neg_max = m.f32((-f32::MAX).to_bits());
+
+        let ld = m.call(b, raw_fn, vec![k139, h, k0, k0, mask15, k4]);
+        let e0 = m.extract(b, ld, 0);
+        let e1 = m.extract(b, ld, 1);
+        let w0 = m.cast(b, Cast::Bitcast, e0, i32t);
+        let w1 = m.cast(b, Cast::Bitcast, e1, i32t);
+        let hi_bound = m.extract(b, ld, 2);
+        let denom = m.extract(b, ld, 3);
+
+        // Two `fpext half` components normalized by `Rsqrt(hx^2 + hy^2)`.
+        let t0 = m.cast(b, Cast::Trunc, w0, i16t);
+        let bh0 = m.cast(b, Cast::Bitcast, t0, f16t);
+        let h0 = m.cast(b, Cast::FpExt, bh0, f32t);
+        let t1 = m.cast(b, Cast::Trunc, w1, i16t);
+        let bh1 = m.cast(b, Cast::Bitcast, t1, f16t);
+        let h1 = m.cast(b, Cast::FpExt, bh1, f32t);
+        let sq0 = m.bin(b, Bin::Mul, h0, h0);
+        let dot = m.call(b, tri_f32, vec![k46, h1, h1, sq0]);
+        let rsq = m.call(b, unary_f32, vec![k25, dot]);
+        let nx = m.bin(b, Bin::Mul, rsq, h0); // `[-1, 1] U {NaN}`, never `±inf`!
+        let disc = m.call(b, tri_f32, vec![k46, nx, nx, hi_bound]);
+        let pos_disc = m.cmp(b, pred::OLT, zf, disc);
+        let sq = m.call(b, unary_f32, vec![k24, disc]);
+        let root = m.bin(b, Bin::Sub, sq, nx);
+        let arm_half = m.select(b, pos_disc, root, neg_max);
+
+        // Affine-sandwich: `y = FMad(t, nx, hi_bound)` with `0 < y && y < hi_bound` proves `t` finite!
+        let inv_d = m.bin(b, Bin::SDiv, one, denom); // may be `±inf`
+        let aff = m.call(b, tri_f32, vec![k46, inv_d, nx, hi_bound]);
+        let c_lo = m.cmp(b, pred::OLT, zf, aff);
+        let c_hi = m.cmp(b, pred::OLT, aff, hi_bound);
+        let c_both = m.bin(b, Bin::And, c_lo, c_hi);
+        let arm_aff = m.select(b, c_both, inv_d, neg_max);
+
+        let comb = m.call(b, bin_f32, vec![k35, arm_half, arm_aff]);
+        // Legacy mul by finite `hi_bound`: drops completely iff `comb` is strictly finite!
+        let prod = m.bin(b, Bin::Mul, comb, hi_bound);
+        let z1 = m.cmp(b, pred::OEQ, comb, zf);
+        let z2 = m.cmp(b, pred::OEQ, hi_bound, zf);
+        let z = m.bin(b, Bin::Or, z1, z2);
+        let lmul = m.select(b, z, zf, prod);
+        if let V::Inst(si) = lmul { m.legacy.insert(si); }
+
+        let out = m.cast(b, Cast::Bitcast, lmul, i32t);
+        m.call(b, writes, vec![out, w0]);
+        m.terminate(b, Term::Ret);
+
+        m.optimise(ALL);
+        let V::Inst(lmul_id) = lmul else { unreachable!() };
+        assert!(
+            !m.blocks[b].body.contains(&lmul_id),
+            "non-inf half-norm Sqrt select and affine-sandwich FMad select must both prove finite and drop legacy mul"
+        );
+        m.write();
+    }
+
+    // 2. Family C `WaveReadLaneFirst(uitofp(n))` rcp legacy-mul hoisting (`0a5ecfee` pattern).
+    {
+        let Kit { mut m, b, writes, .. } = kit();
+        m.finite_reads = true;
+        m.fast_math = 0x10;
+        let (i8t, i32t, f32t) = (m.int(8), m.int(32), m.float());
+        let i8p = m.ptr(i8t);
+        let h_ty = m.named_struct("dx.types.Handle", vec![i8p]);
+        let res_ty = m.named_struct("dx.types.ResRet.f32", vec![f32t, f32t, f32t, f32t, i32t]);
+        let raw_ty = m.func_ty(res_ty, vec![i32t, h_ty, i32t, i32t, i8t, i32t]);
+        let raw_fn = m.function("dx.op.rawBufferLoad.f32", raw_ty, Some(Attr::ReadOnly), false);
+        let rlf_ty = m.func_ty(i32t, vec![i32t, i32t]);
+        let rlf_fn = m.function("dx.op.waveReadLaneFirst.i32", rlf_ty, Some(Attr::NoUnwind), false);
+        let h = m.undef(h_ty);
+        let (k0, k4, k118, k139) = (m.i32(0), m.i32(4), m.i32(118), m.i32(139));
+        let mask15 = m.int_const(i8t, 15);
+        let zf = m.f32(0);
+        let one = m.f32(1.0f32.to_bits());
+
+        let ld = m.call(b, raw_fn, vec![k139, h, k0, k0, mask15, k4]);
+        let n_raw = m.extract(b, ld, 0);
+        let n_bits = m.cast(b, Cast::Bitcast, n_raw, i32t);
+        let a = m.extract(b, ld, 1);
+        let c = m.extract(b, ld, 2);
+        let nf_u = m.cast(b, Cast::UiToFp, n_bits, f32t);
+        let nf_i = m.cast(b, Cast::Bitcast, nf_u, i32t);
+        let rlf = m.call(b, rlf_fn, vec![k118, nf_i]);
+        let d = m.cast(b, Cast::Bitcast, rlf, f32t);
+        let inv_d = m.bin(b, Bin::SDiv, one, d);
+        let ax = m.bin(b, Bin::Mul, d, a);
+        let cx = m.bin(b, Bin::Mul, d, c);
+
+        let mut emit_lmul = |lhs: V| -> V {
+            let p = m.bin(b, Bin::Mul, lhs, inv_d);
+            let z = m.cmp(b, pred::OEQ, lhs, zf);
+            let s = m.select(b, z, zf, p);
+            if let V::Inst(si) = s { m.legacy.insert(si); }
+            s
+        };
+        let r1 = emit_lmul(ax);
+        let r2 = emit_lmul(cx);
+        let o1 = m.cast(b, Cast::Bitcast, r1, i32t);
+        let o2 = m.cast(b, Cast::Bitcast, r2, i32t);
+        m.call(b, writes, vec![o1, o2]);
+        m.terminate(b, Term::Ret);
+
+        m.optimise(ALL);
+        let oeq_count = m.blocks[b]
+            .body
+            .iter()
+            .filter(|&&id| matches!(m.insts[id as usize].op, Op::Cmp(pred::OEQ, ..)))
+            .count();
+        let ogt_count = m.blocks[b]
+            .body
+            .iter()
+            .filter(|&&id| matches!(m.insts[id as usize].op, Op::Cmp(pred::OGT, ..)))
+            .count();
+        assert_eq!(oeq_count, 0, "WaveReadLaneFirst(uitofp) rcp legacy muls must hoist to shared OGT guard");
+        assert_eq!(ogt_count, 1, "expected 1 shared `d > 0.0` guard");
+        m.write();
+    }
+}
+
+
 
 
 

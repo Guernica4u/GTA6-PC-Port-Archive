@@ -2097,16 +2097,13 @@ impl Module {
             return;
         }
         let mut push_inst = |v: V| {
-            let sv = self.strip(v);
-            if matches!(sv, V::Inst(_)) && !out.contains(&sv) {
-                out.push(sv);
-            }
+            self.propagate_proven_finite(v, out, 3);
         };
         let gt = (eff_p & 2) != 0;
         let lt = (eff_p & 4) != 0;
         let eq = (eff_p & 1) != 0;
         let check_sandwich = |hi_v: V, lo_v: V, push: &mut dyn FnMut(V)| {
-            if self.has_finite_upper(hi_v, nf, mn, 8) && self.has_finite_lower(lo_v, nf, mn, 8) {
+            if self.has_finite_upper(hi_v, nf, mn, 24) && self.has_finite_lower(lo_v, nf, mn, 24) {
                 push(hi_v);
                 push(lo_v);
                 // If `lo_v = FMax(u, w)`, any non-NaN lower-bounded arg `y`
@@ -2117,7 +2114,7 @@ impl Module {
                     && self.int_k(args[0]) == Some((32, 35))
                 {
                     for &arg in &[args[1], args[2]] {
-                        if self.has_finite_lower(arg, nf, mn, 8) {
+                        if self.has_finite_lower(arg, nf, mn, 24) {
                             push(arg);
                         }
                     }
@@ -2130,7 +2127,7 @@ impl Module {
                     && self.int_k(args[0]) == Some((32, 36))
                 {
                     for &arg in &[args[1], args[2]] {
-                        if self.has_finite_upper(arg, nf, mn, 8) {
+                        if self.has_finite_upper(arg, nf, mn, 24) {
                             push(arg);
                         }
                     }
@@ -2150,6 +2147,7 @@ impl Module {
     pub(super) fn nonfinite_and_nan(&self) -> (Vec<bool>, Vec<bool>) {
         let mut nf = vec![false; self.insts.len()];
         let mut mn = vec![false; self.insts.len()];
+        let mut mi = vec![false; self.insts.len()];
         // Collect single-predecessor float-compare branch edges only when the
         // module actually branches on a float comparison.
         let has_float_branch = self.blocks.iter().any(|blk| {
@@ -2237,8 +2235,10 @@ impl Module {
                     dom_fin[b].clear();
                     dom_nonneg[b].clear();
                     dom_pos[b].clear();
+                    if !edges.is_empty() {
+                        self.cmps_prove_finite(edges, &nf, &mn, &mi, &mut dom_fin[b]);
+                    }
                     for &(eff_p, a, b_op) in edges {
-                        self.dom_cmp_proves_finite(eff_p, a, b_op, &nf, &mn, &mut dom_fin[b]);
                         let norm = if let Some(k) = self.float_k(b_op) {
                             Some((a, k, eff_p))
                         } else if let Some(k) = self.float_k(a) {
@@ -2275,12 +2275,16 @@ impl Module {
             let mut changed = false;
             for i in 0..self.insts.len() {
                 let b = if has_dom_edge { blk_of[i] } else { usize::MAX };
-                if !nf[i] && self.may_be_nonfinite(i, &nf, &mn, &dom_fin, &dom_nonneg, &dom_pos, b) {
+                if !nf[i] && self.may_be_nonfinite(i, &nf, &mn, &mi, &dom_fin, &dom_nonneg, &dom_pos, b) {
                     nf[i] = true;
                     changed = true;
                 }
                 if !mn[i] && nf[i] && self.may_be_nan(i, &nf, &mn, &dom_fin, &dom_nonneg, b) {
                     mn[i] = true;
+                    changed = true;
+                }
+                if !mi[i] && nf[i] && self.may_be_inf(i, &nf, &mi, &dom_fin, b) {
+                    mi[i] = true;
                     changed = true;
                 }
             }
@@ -2440,6 +2444,7 @@ impl Module {
         i: usize,
         nf: &[bool],
         mn: &[bool],
+        mi: &[bool],
         dom_fin: &[Vec<V>],
         dom_nonneg: &[Vec<V>],
         dom_pos: &[Vec<V>],
@@ -2521,8 +2526,8 @@ impl Module {
             Op::Select(cond, a, b) => {
                 let (ba, bb) = (bad(*a), bad(*b));
                 !((!ba && !bb)
-                    || (ba && !bb && self.select_branch_guarded(*cond, true, *a, nf, mn))
-                    || (!ba && bb && self.select_branch_guarded(*cond, false, *b, nf, mn)))
+                    || (ba && !bb && self.select_branch_guarded(*cond, true, *a, nf, mn, mi))
+                    || (!ba && bb && self.select_branch_guarded(*cond, false, *b, nf, mn, mi)))
             }
             Op::Phi(incoming) => {
                 incoming.is_empty()
@@ -2796,89 +2801,17 @@ impl Module {
     /// Whether `v` is guaranteed non-NaN and bounded below by some finite value
     /// (allowing `+inf`), including symbolic `FMax(finite, x)`.
     fn has_finite_lower(&self, v: V, nf: &[bool], mn: &[bool], depth: u32) -> bool {
-        if self.finite_data(v, nf) || self.non_nan_floor(v, nf, mn, 4).is_some() {
-            return true;
-        }
-        let Some(depth) = depth.checked_sub(1) else { return false };
-        let V::Inst(i) = self.strip(v) else { return false };
-        match &self.insts[i as usize].op {
-            Op::Call(_, args) if args.len() == 3 && self.int_k(args[0]) == Some((32, 35)) => {
-                self.has_finite_lower(args[1], nf, mn, depth)
-                    || self.has_finite_lower(args[2], nf, mn, depth)
-            }
-            Op::Select(_, a, b) => {
-                self.has_finite_lower(*a, nf, mn, depth) && self.has_finite_lower(*b, nf, mn, depth)
-            }
-            Op::Phi(incoming) => {
-                let mut any_base = false;
-                let self_v = V::Inst(i);
-                !incoming.is_empty()
-                    && incoming.iter().all(|&(x, _)| {
-                        let sx = self.strip(x);
-                        let is_self_fmax = sx == self_v
-                            || matches!(sx, V::Inst(xi) if matches!(
-                                &self.insts[xi as usize].op,
-                                Op::Call(_, args)
-                                    if args.len() == 3
-                                        && self.int_k(args[0]) == Some((32, 35))
-                                        && (self.strip(args[1]) == self_v
-                                            || self.strip(args[2]) == self_v)
-                            ));
-                        if is_self_fmax {
-                            true
-                        } else {
-                            any_base = true;
-                            self.has_finite_lower(x, nf, mn, depth)
-                        }
-                    })
-                    && any_base
-            }
-            _ => false,
-        }
+        let mut budget = 128u32;
+        let mut stack = Vec::new();
+        self.has_finite_lower_in(v, nf, mn, depth, &mut budget, &mut stack)
     }
 
     /// Whether `v` is guaranteed non-NaN and bounded above by some finite value
     /// (allowing `-inf`), including symbolic `FMin(finite, x)`.
     fn has_finite_upper(&self, v: V, nf: &[bool], mn: &[bool], depth: u32) -> bool {
-        if self.finite_data(v, nf) || self.exp_arg_bounded_above(v, nf, mn, 4).is_some() {
-            return true;
-        }
-        let Some(depth) = depth.checked_sub(1) else { return false };
-        let V::Inst(i) = self.strip(v) else { return false };
-        match &self.insts[i as usize].op {
-            Op::Call(_, args) if args.len() == 3 && self.int_k(args[0]) == Some((32, 36)) => {
-                self.has_finite_upper(args[1], nf, mn, depth)
-                    || self.has_finite_upper(args[2], nf, mn, depth)
-            }
-            Op::Select(_, a, b) => {
-                self.has_finite_upper(*a, nf, mn, depth) && self.has_finite_upper(*b, nf, mn, depth)
-            }
-            Op::Phi(incoming) => {
-                let mut any_base = false;
-                let self_v = V::Inst(i);
-                !incoming.is_empty()
-                    && incoming.iter().all(|&(x, _)| {
-                        let sx = self.strip(x);
-                        let is_self_fmin = sx == self_v
-                            || matches!(sx, V::Inst(xi) if matches!(
-                                &self.insts[xi as usize].op,
-                                Op::Call(_, args)
-                                    if args.len() == 3
-                                        && self.int_k(args[0]) == Some((32, 36))
-                                        && (self.strip(args[1]) == self_v
-                                            || self.strip(args[2]) == self_v)
-                            ));
-                        if is_self_fmin {
-                            true
-                        } else {
-                            any_base = true;
-                            self.has_finite_upper(x, nf, mn, depth)
-                        }
-                    })
-                    && any_base
-            }
-            _ => false,
-        }
+        let mut budget = 128u32;
+        let mut stack = Vec::new();
+        self.has_finite_upper_in(v, nf, mn, depth, &mut budget, &mut stack)
     }
 
     /// Finite lower bound for a non-NaN value `v` that may take `+inf` (dual of
@@ -3343,7 +3276,15 @@ impl Module {
     /// Checks whether `cond` being `taken` guarantees that `branch_val`
     /// (typically a guarded division `a / d`, `rsqrt(d)`, `sqrt(d)`, or
     /// `log2(d)`, or finite arithmetic combining one) is finite.
-    fn select_branch_guarded(&self, cond: V, taken: bool, branch_val: V, nf: &[bool], mn: &[bool]) -> bool {
+    fn select_branch_guarded(
+        &self,
+        cond: V,
+        taken: bool,
+        branch_val: V,
+        nf: &[bool],
+        mn: &[bool],
+        mi: &[bool],
+    ) -> bool {
         let V::Inst(ci) = cond else { return false };
         let stripped_branch = self.strip(branch_val);
         // `select(isFinite(y), y, fallback)` or `select((bits(y) & 0x7FFF_FFFF) < 0x7F80_0000, y, fallback)`:
@@ -3396,11 +3337,27 @@ impl Module {
         }
         let mut conj = Vec::new();
         self.collect_cond_conjuncts(cond, taken, &mut conj, 6);
-        let guards: Vec<(V, bool, bool, bool, bool)> = conj
-            .into_iter()
-            .filter_map(|(cv, tk)| self.float_cmp_guard(cv, tk))
-            .collect();
-        self.val_guarded_by(branch_val, cond, taken, &guards, nf, mn, 3)
+        let mut cmps: Vec<(u8, V, V)> = Vec::new();
+        let mut guards: Vec<(V, bool, bool, bool, bool)> = Vec::new();
+        for &(cv, tk) in &conj {
+            if let Some(g) = self.float_cmp_guard(cv, tk) {
+                guards.push(g);
+            }
+            if let V::Inst(fci) = cv
+                && let Op::Cmp(p, lhs, rhs) = self.insts[fci as usize].op
+                && p <= pred::TRUE
+            {
+                let eff_p = if tk { p } else { p ^ 0x0F };
+                if eff_p != pred::FALSE && eff_p != pred::TRUE {
+                    cmps.push((eff_p, lhs, rhs));
+                }
+            }
+        }
+        let mut proven_fin = Vec::new();
+        if !cmps.is_empty() {
+            self.cmps_prove_finite(&cmps, nf, mn, mi, &mut proven_fin);
+        }
+        self.val_guarded_by(branch_val, cond, taken, &guards, &proven_fin, nf, mn, 3)
     }
 
     /// Dual of [`Module::select_branch_guarded`] for `may_be_nan`: checks whether
@@ -3605,11 +3562,16 @@ impl Module {
         cond: V,
         taken: bool,
         guards: &[(V, bool, bool, bool, bool)],
+        proven_fin: &[V],
         nf: &[bool],
         mn: &[bool],
         depth: u32,
     ) -> bool {
-        if self.finite_data(val, nf) {
+        let is_fin = |x: V| {
+            self.finite_data(x, nf)
+                || (!proven_fin.is_empty() && proven_fin.contains(&self.strip(x)))
+        };
+        if is_fin(val) {
             return true;
         }
         let Some(depth) = depth.checked_sub(1) else { return false };
@@ -3619,17 +3581,17 @@ impl Module {
         match &inst.op {
             Op::Select(c2, ta, fb) if *c2 == cond => {
                 let arm = if taken { *ta } else { *fb };
-                self.val_guarded_by(arm, cond, taken, guards, nf, mn, depth)
+                self.val_guarded_by(arm, cond, taken, guards, proven_fin, nf, mn, depth)
             }
             Op::Bin(Bin::SDiv | Bin::UDiv, a, b) if float => {
                 let sb = self.strip(*b);
-                self.finite_data(sb, nf)
+                is_fin(sb)
                     && guards.iter().any(|&(gv, _, _, nz, _)| nz && gv == sb)
-                    && self.val_guarded_by(*a, cond, taken, guards, nf, mn, depth)
+                    && self.val_guarded_by(*a, cond, taken, guards, proven_fin, nf, mn, depth)
             }
             Op::Bin(Bin::Add | Bin::Sub | Bin::Mul, a, b) if float => {
-                self.val_guarded_by(*a, cond, taken, guards, nf, mn, depth)
-                    && self.val_guarded_by(*b, cond, taken, guards, nf, mn, depth)
+                self.val_guarded_by(*a, cond, taken, guards, proven_fin, nf, mn, depth)
+                    && self.val_guarded_by(*b, cond, taken, guards, proven_fin, nf, mn, depth)
             }
             Op::Call(_, args) => {
                 let Some((_, code)) = args.first().and_then(|a| self.int_k(*a)) else {
@@ -3653,33 +3615,32 @@ impl Module {
                     }
                     (23, [x]) => {
                         let sx = self.strip(*x);
-                        self.finite_data(sx, nf)
-                            && guards.iter().any(|&(gv, pos, _, _, _)| pos && gv == sx)
+                        is_fin(sx) && guards.iter().any(|&(gv, pos, _, _, _)| pos && gv == sx)
                     }
                     // `rsqrt(+inf) == 0.0` is finite, so an ordered `x > 0.0`
                     // (or `x >= k > 0`) guard makes `rsqrt(x)` unconditionally
                     // finite even if `x` is not statically `finite_data`.
                     (25, [x]) => {
                         let sx = self.strip(*x);
-                        let fin_x = self.finite_data(sx, nf);
+                        let fin_x = is_fin(sx);
                         guards
                             .iter()
                             .any(|&(gv, pos, _, _, ord_pos)| gv == sx && (ord_pos || (fin_x && pos)))
                     }
                     (24, [x]) => {
                         let sx = self.strip(*x);
-                        self.finite_data(sx, nf)
+                        is_fin(sx)
                             && guards.iter().any(|&(gv, _, nonneg, _, _)| nonneg && gv == sx)
                     }
-                    (6, [x]) => self.val_guarded_by(*x, cond, taken, guards, nf, mn, depth),
+                    (6, [x]) => self.val_guarded_by(*x, cond, taken, guards, proven_fin, nf, mn, depth),
                     (35 | 36, [a, b]) => {
-                        self.val_guarded_by(*a, cond, taken, guards, nf, mn, depth)
-                            && self.val_guarded_by(*b, cond, taken, guards, nf, mn, depth)
+                        self.val_guarded_by(*a, cond, taken, guards, proven_fin, nf, mn, depth)
+                            && self.val_guarded_by(*b, cond, taken, guards, proven_fin, nf, mn, depth)
                     }
                     (46, [a, b, c]) => {
-                        self.val_guarded_by(*a, cond, taken, guards, nf, mn, depth)
-                            && self.val_guarded_by(*b, cond, taken, guards, nf, mn, depth)
-                            && self.val_guarded_by(*c, cond, taken, guards, nf, mn, depth)
+                        self.val_guarded_by(*a, cond, taken, guards, proven_fin, nf, mn, depth)
+                            && self.val_guarded_by(*b, cond, taken, guards, proven_fin, nf, mn, depth)
+                            && self.val_guarded_by(*c, cond, taken, guards, proven_fin, nf, mn, depth)
                     }
                     _ => false,
                 }

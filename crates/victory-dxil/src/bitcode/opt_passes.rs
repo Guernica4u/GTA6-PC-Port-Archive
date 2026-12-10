@@ -210,7 +210,19 @@ impl Module {
                     let rmod_safe = match rmod {
                         RMod::Direct | RMod::Neg => true,
                         RMod::Scale(k) | RMod::NegScale(k) => {
-                            self.float_k(k).is_some_and(|kv| kv.is_finite() && kv.abs() <= 1e15)
+                            let fin_k = |v: V| {
+                                self.float_k(v)
+                                    .is_some_and(|kv| kv.is_finite() && kv.abs() <= 1e15)
+                            };
+                            fin_k(k)
+                                || matches!(
+                                    self.strip(k),
+                                    V::Inst(ki) if matches!(
+                                        self.insts[ki as usize].op,
+                                        Op::Select(_, a, b) if fin_k(a) && fin_k(b)
+                                    )
+                                )
+                                || self.bounded_in(k, 4, true).is_some_and(|e| e <= 50.0)
                         }
                     };
                     squares.clear();
@@ -246,8 +258,27 @@ impl Module {
                     let base = self.strip_sign(c);
                     let mut rcp_ok = self.sum_of_nonneg(denom, nf, &mut terms, 8)
                         && (terms.contains(&self.strip(c)) || terms.contains(&base));
+                    let strip_lane_read = |mut v: V| -> V {
+                        for _ in 0..4 {
+                            v = self.strip(v);
+                            let V::Inst(vi) = v else { break };
+                            match &self.insts[vi as usize].op {
+                                Op::Call(_, args)
+                                    if args.len() >= 2
+                                        && matches!(
+                                            self.int_k(args[0]),
+                                            Some((32, 117 | 118 | 122 | 123))
+                                        ) =>
+                                {
+                                    v = args[1];
+                                }
+                                _ => break,
+                            }
+                        }
+                        self.strip(v)
+                    };
                     if !rcp_ok
-                        && let V::Inst(di) = self.strip(denom)
+                        && let V::Inst(di) = strip_lane_read(denom)
                         && matches!(self.insts[di as usize].op, Op::Cast(Cast::UiToFp, _))
                     {
                         fn has_finite_factor(
@@ -283,7 +314,10 @@ impl Module {
                             }
                             false
                         }
-                        rcp_ok = has_finite_factor(self, c, V::Inst(di), nf, 4);
+                        let sdenom = self.strip(denom);
+                        rcp_ok = has_finite_factor(self, c, sdenom, nf, 4)
+                            || (sdenom != V::Inst(di)
+                                && has_finite_factor(self, c, V::Inst(di), nf, 4));
                     }
                     if rcp_ok {
                         groups
@@ -4448,5 +4482,419 @@ impl Module {
             }
         }
         true
+    }
+
+    /// True if `v` can never produce `±inf` (only finite or `NaN`).
+    pub(super) fn non_inf_data(&self, v: V, nf: &[bool], mi: &[bool]) -> bool {
+        if self.finite_data(v, nf) {
+            return true;
+        }
+        match v {
+            V::Inst(i) => !mi.get(i as usize).copied().unwrap_or(true),
+            V::Const(c) => {
+                if let Some(k) = self.float_k(v) {
+                    return !k.is_infinite();
+                }
+                if let Const::Half(bits) = self.consts[c as usize].1 {
+                    return (bits & 0x7FFF) != 0x7C00;
+                }
+                self.int_k(v)
+                    .is_some_and(|(bits, x)| bits != 32 || !f32::from_bits(x as u32).is_infinite())
+            }
+            _ => false,
+        }
+    }
+
+    /// True if `a * b` is a plain normalisation `c * Rsqrt(sum_of_squares)` where
+    /// every squared component comes from IEEE binary16 (`fpext half` or
+    /// `LegacyF16ToF32`). Since every non-zero finite `half` has magnitude in
+    /// `[2^-24, 65504]`, its square `>= 2^-48` never underflows `f32`, so the
+    /// product is either in `[-1.0, 1.0]` or `NaN` (`0 * +inf`), never `±inf`.
+    fn is_half_norm_product(&self, a: V, b: V, nf: &[bool]) -> bool {
+        let rsqrt_arg = |v: V| -> Option<V> {
+            let V::Inst(i) = self.strip_sign(v) else { return None };
+            match &self.insts[i as usize].op {
+                Op::Call(_, args) if args.len() == 2 && self.int_k(args[0]) == Some((32, 25)) => {
+                    Some(args[1])
+                }
+                _ => None,
+            }
+        };
+        let (dot, c) = if let Some(d) = rsqrt_arg(a) {
+            (d, b)
+        } else if let Some(d) = rsqrt_arg(b) {
+            (d, a)
+        } else {
+            return false;
+        };
+        let mut squares = Vec::new();
+        if !self.sum_of_squares(dot, nf, &mut squares, 8)
+            || squares.is_empty()
+            || squares.len() > 16
+            || (!squares.contains(&self.strip(c)) && !squares.contains(&self.strip_sign(c)))
+        {
+            return false;
+        }
+        squares.iter().all(|&sq| {
+            let V::Inst(si) = self.strip_sign(sq) else { return false };
+            match &self.insts[si as usize].op {
+                Op::Cast(Cast::FpExt, h) => {
+                    matches!(self.types[self.type_of(*h).0 as usize], TypeDef::Half)
+                }
+                Op::Call(_, args) => args.len() == 2 && self.int_k(args[0]) == Some((32, 131)),
+                _ => false,
+            }
+        })
+    }
+
+    /// Monotone `may_be_inf` transfer function for [`Module::nonfinite_and_nan`]:
+    /// distinguishes `{finite, NaN}` (`false`) from values that can be `±inf` (`true`).
+    pub(super) fn may_be_inf(
+        &self,
+        i: usize,
+        nf: &[bool],
+        mi: &[bool],
+        dom_fin: &[Vec<V>],
+        blk: usize,
+    ) -> bool {
+        let inst = &self.insts[i];
+        let float = matches!(self.types[inst.ty.0 as usize], TypeDef::Float);
+        let half = matches!(self.types[inst.ty.0 as usize], TypeDef::Half);
+        let local_fin: &[V] = dom_fin.get(blk).map_or(&[], Vec::as_slice);
+        let no_inf = |x: V| {
+            self.non_inf_data(x, nf, mi)
+                || (!local_fin.is_empty() && local_fin.contains(&self.strip(x)))
+        };
+        match &inst.op {
+            Op::Cast(Cast::Bitcast | Cast::FpExt, x) => !no_inf(*x),
+            Op::Cast(Cast::FpTrunc, _) => true,
+            Op::Cast(_, _) => false,
+            Op::Bin(Bin::Add | Bin::Sub, a, b) if float || half => !no_inf(*a) || !no_inf(*b),
+            Op::Bin(Bin::Mul, a, b) if float || half => {
+                !(no_inf(*a) && no_inf(*b)) && !(float && self.is_half_norm_product(*a, *b, nf))
+            }
+            Op::Bin(_, _, _) if float || half => true,
+            Op::Bin(Bin::And | Bin::Or | Bin::Xor, a, b) => match (self.int_k(*a), self.int_k(*b)) {
+                (_, Some(_)) => !no_inf(*a),
+                (Some(_), _) => !no_inf(*b),
+                _ => !no_inf(*a) || !no_inf(*b),
+            },
+            Op::Bin(_, _, _) => false,
+            Op::Select(_, a, b) => !no_inf(*a) || !no_inf(*b),
+            Op::Phi(incoming) => {
+                incoming.is_empty()
+                    || incoming.iter().any(|&(x, from)| {
+                        !self.non_inf_data(x, nf, mi)
+                            && !dom_fin.get(from).is_some_and(|lf| lf.contains(&self.strip(x)))
+                    })
+            }
+            Op::Extract(x, _) => {
+                let read = match *x {
+                    V::Inst(j) => matches!(
+                        &self.insts[j as usize].op,
+                        Op::Call(_, args)
+                            if args.first().and_then(|a| self.int_k(*a)).is_some_and(|(_, code)| reads_data(code))
+                    ),
+                    _ => false,
+                };
+                float && !read
+            }
+            Op::Call(_, args) => {
+                let Some((_, code)) = args.first().and_then(|a| self.int_k(*a)) else {
+                    return true;
+                };
+                match (code, &args[1..]) {
+                    (4 | 81 | 137 | 89 | 90 | 91 | 7, _) => false,
+                    (114 | 115 | 116 | 117 | 118 | 119 | 121 | 122 | 123 | 125 | 126 | 130 | 131, [x, ..]) => {
+                        !no_inf(*x)
+                    }
+                    // `Sqrt` of a finite-or-NaN operand never yields `±inf`.
+                    (6 | 12 | 13 | 22 | 24 | 26..=29, [x]) => !no_inf(*x),
+                    (35 | 36, [a, b]) => !no_inf(*a) || !no_inf(*b),
+                    (46, [a, b, c]) => {
+                        !(no_inf(*c)
+                            && ((no_inf(*a) && no_inf(*b))
+                                || (float && self.is_half_norm_product(*a, *b, nf))))
+                    }
+                    (54..=56 | 162, xs) => xs.iter().any(|&x| !no_inf(x)),
+                    (83..=86, [x]) => !no_inf(*x),
+                    _ => float || half,
+                }
+            }
+            Op::Load(p) => {
+                let mut cur = *p;
+                for _ in 0..4 {
+                    match cur {
+                        V::Inst(j) => match &self.insts[j as usize].op {
+                            Op::Gep(_, base, _) | Op::Cast(Cast::Bitcast, base) => cur = *base,
+                            _ => break,
+                        },
+                        _ => break,
+                    }
+                }
+                match cur {
+                    V::Global(g) => self
+                        .globals
+                        .get(g as usize)
+                        .is_none_or(|gl| !(gl.space == 3 || (gl.init.is_some() && !gl.writable))),
+                    _ => true,
+                }
+            }
+            _ => true,
+        }
+    }
+
+    /// Back-propagates proven strict finiteness into operands of IEEE-754 ops
+    /// whose output is non-finite whenever any operand is non-finite (`FMad`,
+    /// plain `Add`/`Sub`/`Mul`, `FAbs`, `Sin`/`Cos`/`Frc`, `Log2`, `Sqrt`,
+    /// `Round*`). Never crosses `Exp2`/`Rsqrt`/`Saturate`/`FMin`/`FMax`/legacy.
+    pub(super) fn propagate_proven_finite(&self, v: V, out: &mut Vec<V>, depth: u32) {
+        let sv = self.strip(v);
+        let V::Inst(i) = sv else { return };
+        if !out.contains(&sv) {
+            out.push(sv);
+        }
+        let Some(depth) = depth.checked_sub(1) else { return };
+        let inst = &self.insts[i as usize];
+        let float = matches!(self.types[inst.ty.0 as usize], TypeDef::Float | TypeDef::Half);
+        match &inst.op {
+            Op::Bin(Bin::Add | Bin::Sub | Bin::Mul, a, b) if float => {
+                self.propagate_proven_finite(*a, out, depth);
+                self.propagate_proven_finite(*b, out, depth);
+            }
+            Op::Call(_, args) => {
+                let Some((_, code)) = args.first().and_then(|a| self.int_k(*a)) else {
+                    return;
+                };
+                match (code, &args[1..]) {
+                    (46, [a, b, c]) => {
+                        self.propagate_proven_finite(*a, out, depth);
+                        self.propagate_proven_finite(*b, out, depth);
+                        self.propagate_proven_finite(*c, out, depth);
+                    }
+                    (6 | 12 | 13 | 22 | 23 | 24 | 26..=29, [x]) => {
+                        self.propagate_proven_finite(*x, out, depth);
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Collects all values proven strictly finite by a conjunction of float
+    /// comparisons `cmps`: single-cmp sandwiches, ordered-cmp + `!may_be_inf`
+    /// elimination, and two-sided multi-conjunct sandwiches (`lo <= y && y <= hi`).
+    pub(super) fn cmps_prove_finite(
+        &self,
+        cmps: &[(u8, V, V)],
+        nf: &[bool],
+        mn: &[bool],
+        mi: &[bool],
+        out: &mut Vec<V>,
+    ) {
+        for &(eff_p, a, b) in cmps {
+            self.dom_cmp_proves_finite(eff_p, a, b, nf, mn, out);
+            if (eff_p & 8) == 0 {
+                if self.non_inf_data(a, nf, mi) {
+                    self.propagate_proven_finite(a, out, 3);
+                }
+                if self.non_inf_data(b, nf, mi) {
+                    self.propagate_proven_finite(b, out, 3);
+                }
+            }
+        }
+        if cmps.len() >= 2 {
+            let mut bounds: Vec<(V, bool, bool)> = Vec::new();
+            let mut mark = |v: V, lo: bool, hi: bool| {
+                let sv = self.strip(v);
+                if !matches!(sv, V::Inst(_)) {
+                    return;
+                }
+                if let Some(slot) = bounds.iter_mut().find(|(x, _, _)| *x == sv) {
+                    slot.1 |= lo;
+                    slot.2 |= hi;
+                } else {
+                    bounds.push((sv, lo, hi));
+                }
+            };
+            for &(eff_p, a, b) in cmps {
+                let ordered = (eff_p & 8) == 0
+                    || (self.non_nan_data(a, nf, mn) && self.non_nan_data(b, nf, mn));
+                if !ordered {
+                    continue;
+                }
+                let gt = (eff_p & 2) != 0;
+                let lt = (eff_p & 4) != 0;
+                let eq = (eff_p & 1) != 0;
+                if gt && !lt {
+                    if self.has_finite_lower(b, nf, mn, 12) {
+                        mark(a, true, false);
+                    }
+                    if self.has_finite_upper(a, nf, mn, 12) {
+                        mark(b, false, true);
+                    }
+                } else if lt && !gt {
+                    if self.has_finite_lower(a, nf, mn, 12) {
+                        mark(b, true, false);
+                    }
+                    if self.has_finite_upper(b, nf, mn, 12) {
+                        mark(a, false, true);
+                    }
+                } else if eq && !gt && !lt {
+                    if self.has_finite_lower(b, nf, mn, 12) {
+                        mark(a, true, false);
+                    }
+                    if self.has_finite_upper(b, nf, mn, 12) {
+                        mark(a, false, true);
+                    }
+                    if self.has_finite_lower(a, nf, mn, 12) {
+                        mark(b, true, false);
+                    }
+                    if self.has_finite_upper(a, nf, mn, 12) {
+                        mark(b, false, true);
+                    }
+                }
+            }
+            for (v, has_lo, has_hi) in bounds {
+                if has_lo && has_hi {
+                    self.propagate_proven_finite(v, out, 3);
+                }
+            }
+        }
+    }
+
+    pub(super) fn has_finite_lower_in(
+        &self,
+        v: V,
+        nf: &[bool],
+        mn: &[bool],
+        depth: u32,
+        budget: &mut u32,
+        stack: &mut Vec<u32>,
+    ) -> bool {
+        if self.finite_data(v, nf) || self.non_nan_floor(v, nf, mn, 4).is_some() {
+            return true;
+        }
+        let Some(depth) = depth.checked_sub(1) else { return false };
+        if *budget == 0 {
+            return false;
+        }
+        let V::Inst(i) = self.strip(v) else { return false };
+        if stack.contains(&i) {
+            return false;
+        }
+        *budget -= 1;
+        stack.push(i);
+        let ok = match &self.insts[i as usize].op {
+            Op::Call(_, args) if args.len() == 3 && self.int_k(args[0]) == Some((32, 35)) => {
+                self.finite_data(args[1], nf)
+                    || self.finite_data(args[2], nf)
+                    || self.has_finite_lower_in(args[1], nf, mn, depth, budget, stack)
+                    || self.has_finite_lower_in(args[2], nf, mn, depth, budget, stack)
+            }
+            Op::Call(_, args) if args.len() == 3 && self.int_k(args[0]) == Some((32, 36)) => {
+                self.has_finite_lower_in(args[1], nf, mn, depth, budget, stack)
+                    && self.has_finite_lower_in(args[2], nf, mn, depth, budget, stack)
+            }
+            Op::Select(_, a, b) => {
+                self.has_finite_lower_in(*a, nf, mn, depth, budget, stack)
+                    && self.has_finite_lower_in(*b, nf, mn, depth, budget, stack)
+            }
+            Op::Phi(incoming) => {
+                let mut any_base = false;
+                let self_v = V::Inst(i);
+                !incoming.is_empty()
+                    && incoming.iter().all(|&(x, _)| {
+                        let sx = self.strip(x);
+                        let is_self_fmax = sx == self_v
+                            || matches!(sx, V::Inst(xi) if matches!(
+                                &self.insts[xi as usize].op,
+                                Op::Call(_, args)
+                                    if args.len() == 3
+                                        && self.int_k(args[0]) == Some((32, 35))
+                                        && (self.strip(args[1]) == self_v
+                                            || self.strip(args[2]) == self_v)
+                            ));
+                        if is_self_fmax {
+                            true
+                        } else {
+                            any_base = true;
+                            self.has_finite_lower_in(x, nf, mn, depth, budget, stack)
+                        }
+                    })
+                    && any_base
+            }
+            _ => false,
+        };
+        stack.pop();
+        ok
+    }
+
+    pub(super) fn has_finite_upper_in(
+        &self,
+        v: V,
+        nf: &[bool],
+        mn: &[bool],
+        depth: u32,
+        budget: &mut u32,
+        stack: &mut Vec<u32>,
+    ) -> bool {
+        if self.finite_data(v, nf) || self.exp_arg_bounded_above(v, nf, mn, 4).is_some() {
+            return true;
+        }
+        let Some(depth) = depth.checked_sub(1) else { return false };
+        if *budget == 0 {
+            return false;
+        }
+        let V::Inst(i) = self.strip(v) else { return false };
+        if stack.contains(&i) {
+            return false;
+        }
+        *budget -= 1;
+        stack.push(i);
+        let ok = match &self.insts[i as usize].op {
+            Op::Call(_, args) if args.len() == 3 && self.int_k(args[0]) == Some((32, 36)) => {
+                self.finite_data(args[1], nf)
+                    || self.finite_data(args[2], nf)
+                    || self.has_finite_upper_in(args[1], nf, mn, depth, budget, stack)
+                    || self.has_finite_upper_in(args[2], nf, mn, depth, budget, stack)
+            }
+            Op::Call(_, args) if args.len() == 3 && self.int_k(args[0]) == Some((32, 35)) => {
+                self.has_finite_upper_in(args[1], nf, mn, depth, budget, stack)
+                    && self.has_finite_upper_in(args[2], nf, mn, depth, budget, stack)
+            }
+            Op::Select(_, a, b) => {
+                self.has_finite_upper_in(*a, nf, mn, depth, budget, stack)
+                    && self.has_finite_upper_in(*b, nf, mn, depth, budget, stack)
+            }
+            Op::Phi(incoming) => {
+                let mut any_base = false;
+                let self_v = V::Inst(i);
+                !incoming.is_empty()
+                    && incoming.iter().all(|&(x, _)| {
+                        let sx = self.strip(x);
+                        let is_self_fmin = sx == self_v
+                            || matches!(sx, V::Inst(xi) if matches!(
+                                &self.insts[xi as usize].op,
+                                Op::Call(_, args)
+                                    if args.len() == 3
+                                        && self.int_k(args[0]) == Some((32, 36))
+                                        && (self.strip(args[1]) == self_v
+                                            || self.strip(args[2]) == self_v)
+                            ));
+                        if is_self_fmin {
+                            true
+                        } else {
+                            any_base = true;
+                            self.has_finite_upper_in(x, nf, mn, depth, budget, stack)
+                        }
+                    })
+                    && any_base
+            }
+            _ => false,
+        };
+        stack.pop();
+        ok
     }
 }
