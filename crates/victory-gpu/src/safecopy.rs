@@ -7,10 +7,16 @@
 //! the pages it copies, 39 ms of kernel time on the submitting thread alone.
 //!
 //! [`copy`] is one `rep movsb` (32-byte SSE2 moves under [`small_copy`]'s
-//! limit). A fault in it is taken by the handler of [`crate::watch`]
-//! (`on_write`, the first in the process), which opens a block we guard
-//! ourselves and lets the copy go on, and otherwise sends it to its failing
-//! exit. `VICTORY_SAFE_COPY=0`: through the kernel, as before.
+//! limit). Above it, copies *into write-combined memory* go by 128-byte AVX2
+//! moves, ported from larp #3568, which measured ~5 GB/s for `rep movsb` into
+//! write-combined upload memory on Zen 4/5 against 35-55 GB/s for those; that
+//! result cannot be assumed for write-back memory, which keeps `rep movsb`
+//! ([`avx_large_copy_for`], [`crate::watch::write_combined`]). A fault in it
+//! is taken by the handler of [`crate::watch`] (`on_write`, the first in the
+//! process), which opens a block we guard ourselves and lets the copy go on,
+//! and otherwise sends it to its failing exit. `VICTORY_SAFE_COPY=0`: through
+//! the kernel, as before; `VICTORY_COPY_AVX2=0`: `rep movsb` for the large
+//! copies, as before.
 
 use std::sync::OnceLock;
 
@@ -20,9 +26,11 @@ std::arch::global_asm!(
     ".globl victory_safe_copy_after",
     ".globl victory_safe_copy_failed",
     // rcx destination, rdx source, r8 bytes, r9 the small-copy limit
-    // ([`small_copy`]); eax: whether all were copied.
-    // A leaf that leaves the stack alone (the two registers it must give
-    // back are kept in volatile ones), so a stack walk through it works.
+    // ([`small_copy`]), the fifth argument ([`copy_with_limit`]'s decision
+    // [`avx_large_copy_for`]) whether the large copies go by 128-byte AVX2
+    // moves (1) or `rep movsb` (0); eax: whether all were copied. A leaf that
+    // leaves the stack alone (the two registers it must give back are kept in
+    // volatile ones), so a stack walk through it works.
     "victory_safe_copy:",
     "mov r10, rsi",
     "mov r11, rdi",
@@ -37,7 +45,7 @@ std::arch::global_asm!(
     // (Darner's copy_costs on a Ryzen 7 3700X); from 4 KiB it is as fast as
     // anything (memory bound).
     "cmp rcx, r9",
-    "jae 17f",
+    "jae 20f",
     "cmp rcx, 32",
     "jb 13f",
     "12:",
@@ -72,6 +80,76 @@ std::arch::global_asm!(
     "dec rcx",
     "jnz 16b",
     "jmp victory_safe_copy_after",
+    // The rest ([`small_copy`]'s limit or more): 128-byte AVX2 moves when
+    // [`avx_large_copy_for`] asks for them (`VICTORY_COPY_AVX2` and a
+    // write-combined destination, larp #3568: into write-combined upload
+    // memory `rep movsb` reaches ~5 GB/s on Zen 4/5 where these reach
+    // 35-55 GB/s), `rep movsb` otherwise.
+    "20:",
+    "cmp qword ptr [rsp + 40], 0",
+    "je 17f",
+    "cmp rcx, 128",
+    "jb 22f",
+    // Align the destination to 32 bytes with an unaligned 32-byte head.
+    "vmovdqu ymm0, ymmword ptr [rsi]",
+    "vmovdqu ymmword ptr [rdi], ymm0",
+    "mov rax, rdi",
+    "and rax, 31",
+    "mov r9, 32",
+    "sub r9, rax",
+    "add rsi, r9",
+    "add rdi, r9",
+    "sub rcx, r9",
+    "cmp rcx, 128",
+    "jb 22f",
+    ".p2align 4",
+    "21:",
+    "vmovdqu ymm0, ymmword ptr [rsi]",
+    "vmovdqu ymm1, ymmword ptr [rsi + 32]",
+    "vmovdqu ymm2, ymmword ptr [rsi + 64]",
+    "vmovdqu ymm3, ymmword ptr [rsi + 96]",
+    "vmovdqa ymmword ptr [rdi], ymm0",
+    "vmovdqa ymmword ptr [rdi + 32], ymm1",
+    "vmovdqa ymmword ptr [rdi + 64], ymm2",
+    "vmovdqa ymmword ptr [rdi + 96], ymm3",
+    "add rsi, 128",
+    "add rdi, 128",
+    "sub rcx, 128",
+    "cmp rcx, 128",
+    "jae 21b",
+    "22:",
+    "cmp rcx, 32",
+    "jb 23f",
+    "vmovdqu ymm0, ymmword ptr [rsi]",
+    "vmovdqu ymmword ptr [rdi], ymm0",
+    "add rsi, 32",
+    "add rdi, 32",
+    "sub rcx, 32",
+    "jmp 22b",
+    "23:",
+    "cmp rcx, 8",
+    "jb 25f",
+    "24:",
+    "mov rax, qword ptr [rsi]",
+    "mov qword ptr [rdi], rax",
+    "add rsi, 8",
+    "add rdi, 8",
+    "sub rcx, 8",
+    "cmp rcx, 8",
+    "jae 24b",
+    "25:",
+    "test rcx, rcx",
+    "jz 26f",
+    "27:",
+    "mov al, byte ptr [rsi]",
+    "mov byte ptr [rdi], al",
+    "inc rsi",
+    "inc rdi",
+    "dec rcx",
+    "jnz 27b",
+    "26:",
+    "vzeroupper",
+    "jmp victory_safe_copy_after",
     "17:",
     "rep movsb",
     "victory_safe_copy_after:",
@@ -80,6 +158,9 @@ std::arch::global_asm!(
     "mov rdi, r11",
     "ret",
     "victory_safe_copy_failed:",
+    // A fault can be taken inside the AVX2 loop: leave the upper halves clean,
+    // as the successful exit does.
+    "vzeroupper",
     "xor eax, eax",
     "mov rsi, r10",
     "mov rdi, r11",
@@ -219,7 +300,7 @@ std::arch::global_asm!(
 );
 
 unsafe extern "system" {
-    fn victory_safe_copy(dst: *mut u8, src: *const u8, len: usize, small: usize) -> u32;
+    fn victory_safe_copy(dst: *mut u8, src: *const u8, len: usize, small: usize, avx: usize) -> u32;
     fn victory_safe_copy_at();
     fn victory_safe_copy_after();
     fn victory_safe_copy_failed();
@@ -446,15 +527,62 @@ pub(crate) unsafe fn copy(dst: *mut u8, src: *const u8, len: usize) -> bool {
 }
 
 /// [`copy`], with the small-copy limit given: copies under `limit` bytes go
-/// by SSE2 moves and the rest by `rep movsb` (`0`: all by `rep movsb`). Tests
-/// call it to try both methods on the same bytes.
+/// by SSE2 moves and the rest by [`avx_large_copy_for`]'s method (`0`: all by
+/// the large arm). Tests call it to try both methods on the same bytes.
 ///
 /// # Safety
 /// As [`copy`]'s.
 unsafe fn copy_with_limit(dst: *mut u8, src: *const u8, len: usize, limit: usize) -> bool {
+    let avx = avx_large_copy_for(dst, len, limit);
     // SAFETY: a fault on either side leaves through the failing exit
     // ([`failing_exit`]); the rest is the caller's.
-    unsafe { victory_safe_copy(dst, src, len, limit) != 0 }
+    unsafe { copy_with_limit_avx(dst, src, len, limit, avx) }
+}
+
+/// [`copy_with_limit`] with the large copies' method given as well: `avx`
+/// false forces `rep movsb`, true the AVX2 moves (tests try both).
+///
+/// # Safety
+/// As [`copy`]'s.
+unsafe fn copy_with_limit_avx(dst: *mut u8, src: *const u8, len: usize, limit: usize, avx: bool) -> bool {
+    // SAFETY: as above.
+    unsafe { victory_safe_copy(dst, src, len, limit, usize::from(avx)) != 0 }
+}
+
+/// Whether the `len` bytes to `dst` take the large arm's 128-byte AVX2 moves:
+/// asked for (`VICTORY_COPY_AVX2`), long enough for the large arm (not under
+/// `limit`), and into write-combined title memory.
+///
+/// The 35-55 GB/s that larp #3568 measured were into write-combined upload
+/// memory on Zen 4/5; that result cannot be assumed for ordinary memory,
+/// which keeps `rep movsb`, as before. The callers carry no destination class
+/// (`crate::host::refresh::read_plain` writes into our write-back buffers,
+/// `write_mapped` and `zero` into title memory, which is write-combined for
+/// the title's upload heaps only), so the destination is classified where it
+/// is known: [`crate::watch::write_combined`] is the same XMem write-combined
+/// heap marking the title's own WC copies are skipped by (per 64 KiB block,
+/// [`crate::watch::PAGE`], as the title's WC heaps are far larger). Its
+/// bit-table check is one atomic word of lookups per 64 KiB block, and only
+/// for copies already going by the large arm.
+fn avx_large_copy_for(dst: *mut u8, len: usize, limit: usize) -> bool {
+    avx_copy()
+        && len >= limit
+        && len != 0
+        && crate::watch::write_combined(dst.addr(), dst.addr().wrapping_add(len))
+}
+
+/// Whether the large copies into write-combined memory go by 128-byte AVX2
+/// moves (`VICTORY_COPY_AVX2=0`: by `rep movsb`, as before; A/B-able). On by
+/// default: the rest of this module assumes AVX2 anyway
+/// (`victory_safe_changed`, `victory_safe_put`).
+fn avx_copy() -> bool {
+    crate::toggled!("VICTORY_COPY_AVX2")
+}
+
+/// [`avx_copy`] for a value of `VICTORY_COPY_AVX2`: off only for `0`.
+#[cfg(test)]
+fn avx_copy_from(value: Option<&str>) -> bool {
+    value.is_none_or(|v| v != "0")
 }
 
 /// The small-copy limit unless `VICTORY_SMALL_COPY_KB` says otherwise: 1024
@@ -567,33 +695,41 @@ mod tests {
         assert_eq!(small_copy_from(Some("16")), 16 << 10);
         assert_eq!(small_copy_from(Some(" 32 ")), 32 << 10);
         assert_eq!(small_copy_from(Some("1024")), 1 << 20);
+        // The large copies' method: AVX2 moves unless the switch is `0`.
+        assert!(avx_copy_from(None));
+        for on in ["1", " 1 ", "yes", ""] {
+            assert!(avx_copy_from(Some(on)), "{on:?}");
+        }
+        assert!(!avx_copy_from(Some("0")));
     }
 
     /// Both methods copy the same bytes at every length and alignment: the
-    /// small path is SSE2 moves up to its limit, the other `rep movsb`.
+    /// small path is SSE2 moves up to its limit, the large one `rep movsb` or
+    /// the AVX2 moves (larp #3568), whichever is asked for.
     #[test]
     fn both_copy_methods_copy_identical_bytes() {
         assert!(on());
         let (a, b) = (Pages::new(1 << 16), Pages::new(1 << 16));
         a.fill();
         for len in [
-            0usize, 1, 3, 7, 8, 9, 16, 17, 31, 32, 33, 63, 64, 65, 100, 255, 513, 1023, 1024,
-            1025, 4096, 4097, 60_000,
+            0usize, 1, 3, 7, 8, 9, 16, 17, 31, 32, 33, 63, 64, 65, 100, 127, 128, 129, 255, 256,
+            511, 512, 513, 1023, 1024, 1025, 4096, 4097, 60_000,
         ] {
-            for (da, sa) in [(0usize, 0usize), (1, 0), (0, 3), (5, 2)] {
-                // 0: all by `rep movsb`; usize::MAX: all by SSE2 moves.
-                for limit in [0usize, usize::MAX] {
+            for (da, sa) in [(0usize, 0usize), (1, 0), (0, 3), (5, 2), (31, 1), (32, 7)] {
+                // 0: all by `rep movsb`/AVX2; usize::MAX: all by SSE2 moves.
+                // Each of those with the AVX2 moves off and on.
+                for (limit, avx) in [(0usize, false), (0, true), (usize::MAX, false), (usize::MAX, true)] {
                     // SAFETY: inside the two allocations.
                     unsafe {
                         std::ptr::write_bytes(b.0, 0xEE, b.1);
-                        let done = copy_with_limit(b.0.add(da), a.0.add(sa), len, limit);
-                        assert!(done, "limit {limit} len {len}");
+                        let done = copy_with_limit_avx(b.0.add(da), a.0.add(sa), len, limit, avx);
+                        assert!(done, "limit {limit} avx {avx} len {len}");
                         let to = std::slice::from_raw_parts(b.0, b.1);
                         let from = std::slice::from_raw_parts(a.0, a.1);
-                        assert_eq!(to[da..da + len], from[sa..sa + len], "limit {limit} len {len}");
+                        assert_eq!(to[da..da + len], from[sa..sa + len], "limit {limit} avx {avx} len {len}");
                         assert!(
                             to[..da].iter().chain(&to[da + len..]).all(|&x| x == 0xEE),
-                            "limit {limit} len {len} bytes beside the copy"
+                            "limit {limit} avx {avx} len {len} bytes beside the copy"
                         );
                     }
                 }
@@ -609,18 +745,122 @@ mod tests {
         let (a, b) = (Pages::new(2 << 12), Pages::new(2 << 12));
         a.fill();
         let mut old = 0;
-        for limit in [0usize, usize::MAX] {
+        for (limit, avx) in [(0usize, false), (0, true), (usize::MAX, false), (usize::MAX, true)] {
             // SAFETY: pages of our allocations; the source's second is gone.
             unsafe {
                 assert!(copy(b.0, a.0, 4096));
                 VirtualProtect(a.0.add(4096).cast(), 4096, PAGE_NOACCESS, &mut old);
-                assert!(!copy_with_limit(b.0, a.0, 8192, limit), "limit {limit}");
-                assert!(!copy_with_limit(b.0.add(1), a.0.add(4000), 1200, limit), "limit {limit}");
-                assert!(copy_with_limit(b.0, a.0, 4096, limit), "limit {limit}");
+                assert!(!copy_with_limit_avx(b.0, a.0, 8192, limit, avx), "limit {limit} avx {avx}");
+                assert!(!copy_with_limit_avx(b.0.add(1), a.0.add(4000), 1200, limit, avx), "limit {limit} avx {avx}");
+                assert!(copy_with_limit_avx(b.0, a.0, 4096, limit, avx), "limit {limit} avx {avx}");
                 VirtualProtect(a.0.add(4096).cast(), 4096, PAGE_READWRITE, &mut old);
-                assert!(copy_with_limit(b.0, a.0, 8192, limit), "limit {limit}");
+                assert!(copy_with_limit_avx(b.0, a.0, 8192, limit, avx), "limit {limit} avx {avx}");
             }
         }
+    }
+
+    /// The AVX2 large copy is asked for only into write-combined memory:
+    /// ordinary memory keeps `rep movsb` (larp #3568's write-combined result
+    /// does not carry over to it), a range only partly write-combined keeps it
+    /// too, and under the small-copy limit the large arm is not reached.
+    #[test]
+    fn avx_large_copies_go_only_into_write_combined_memory() {
+        assert!(on());
+        let ordinary = Pages::new(1 << 12);
+        let wc = Pages::new(1 << 12);
+        // The title's write-combined heaps are marked like this by the XMem
+        // hooks (`victory_hle`'s `xmem`). The marking is monotonic for the
+        // process, as in `finals`' test, and it only picks the instruction
+        // path: both arms copy the same bytes and are tested here.
+        crate::watch::title_memory_write_combined(wc.0.addr(), wc.1);
+        assert!(crate::watch::write_combined(wc.0.addr(), wc.0.addr() + wc.1));
+        assert!(!avx_large_copy_for(ordinary.0, 4096, 1024), "ordinary memory must keep rep movsb");
+        assert_eq!(avx_large_copy_for(wc.0, 4096, 1024), avx_copy(), "write-combined memory takes the switch's arm");
+        // The marking is per 64 KiB block (`watch::PAGE`): inside a marked
+        // block the large arm is taken, but a range that reaches out of it is
+        // ordinary, so every block of the range must be marked.
+        let mixed = Pages::new(3 << 16);
+        crate::watch::title_memory_write_combined(mixed.0.addr(), 64 << 10);
+        assert_eq!(avx_large_copy_for(mixed.0, 4096, 1024), avx_copy(), "a marked block takes the switch's arm");
+        // One page short of the next block, reaching 4 KiB into it.
+        // SAFETY: inside the allocation.
+        let out = unsafe { mixed.0.add((64 << 10) - 4096) };
+        assert!(!avx_large_copy_for(out, 8192, 1024), "a range out of the marked block must keep rep movsb");
+        // Under the small-copy limit it is the SSE2 arm, not this one.
+        assert!(!avx_large_copy_for(ordinary.0, 1023, 1024), "under the limit is the small arm");
+    }
+
+    /// Whether the code at `at` runs `vzeroupper` (`C5 F8 77`: VEX.128, map
+    /// 0F, opcode 77, its only encoding) within its first instructions. The
+    /// successful exit of a copy runs it, and so must the failing one: a fault
+    /// taken inside the AVX2 loop leaves the upper YMM halves dirty, and the
+    /// SSE code after the copy would pay for them.
+    fn clears_ymms(at: usize) -> bool {
+        // SAFETY: `at` is a code address of this module (the copy's exits).
+        let code = unsafe { std::slice::from_raw_parts(at as *const u8, 16) };
+        code.windows(3).any(|bytes| bytes == [0xC5, 0xF8, 0x77])
+    }
+
+    /// A fault taken inside the AVX2 large copy, and in the non-AVX arm, leaves
+    /// through the failing exit: the call fails, the bytes the copy got to
+    /// before the fault are right, none after it is written, no byte is half a
+    /// block's, the guard page stays one, and the exit clears the upper YMM
+    /// halves instead of leaving them dirty.
+    #[test]
+    fn a_large_copy_fault_exit_keeps_the_destination_and_clears_the_ymms() {
+        assert!(on());
+        let source = Pages::new(2 << 12);
+        source.fill();
+        let mut old = 0;
+        // SAFETY: the second page of our allocation becomes a guard page.
+        unsafe {
+            assert_ne!(
+                VirtualProtect(source.0.add(4096).cast(), 4096, PAGE_READWRITE | PAGE_GUARD, &mut old),
+                0
+            );
+        }
+        let dst = Pages::new(3 << 12);
+        for avx in [true, false] {
+            for (da, sa) in [(0usize, 0usize), (3, 0), (0, 5)] {
+                // The source is two pages, the second a guard page: the copy
+                // walks into it and fails.
+                let len = 8192 - sa;
+                // How much the copy is sure to have done before its fault (the
+                // AVX2 loop takes its whole 128-byte block, so up to that less).
+                let copied = 4096 - sa - 128;
+                // SAFETY: both allocations are ours.
+                unsafe {
+                    std::ptr::write_bytes(dst.0, 0xEE, dst.1);
+                    let done = copy_with_limit_avx(dst.0.add(da), source.0.add(sa), len, 0, avx);
+                    assert!(!done, "avx {avx} da {da} sa {sa}: the guard page must fail the copy");
+                    let from = std::slice::from_raw_parts(source.0, 4096);
+                    let to = std::slice::from_raw_parts(dst.0, dst.1);
+                    assert!(to[..da].iter().all(|&x| x == 0xEE), "avx {avx} da {da} sa {sa}: before the copy");
+                    // What the copy got to before the fault is there ...
+                    assert_eq!(
+                        to[da..da + copied],
+                        from[sa..sa + copied],
+                        "avx {avx} da {da} sa {sa}: before the fault"
+                    );
+                    // ... nothing past where the guard page starts is ...
+                    assert!(
+                        to[da + (4096 - sa)..].iter().all(|&x| x == 0xEE),
+                        "avx {avx} da {da} sa {sa}: written past the fault"
+                    );
+                    // ... and no byte of what was written is a torn half.
+                    for i in 0..(4096 - sa) {
+                        let byte = to[da + i];
+                        assert!(byte == from[sa + i] || byte == 0xEE, "avx {avx} da {da} sa {sa} byte {i}: {byte:#x}");
+                    }
+                }
+                assert!(guarded(source.0.addr() + 4096), "avx {avx} da {da} sa {sa}: the guard flag was consumed");
+            }
+        }
+        // The successful exit clears the YMMs; so must the failing one.
+        assert!(
+            clears_ymms(victory_safe_copy_failed as *const () as usize),
+            "vzeroupper was skipped on the failing exit"
+        );
     }
 
     /// The records that differ get their bits and go over those last seen;
@@ -963,15 +1203,18 @@ mod tests {
         pages
     }
 
-    /// A copy into a guard page fails, and the page stays a guard page.
+    /// A copy into a guard page fails by either large-copy arm, and the page
+    /// stays a guard page.
     #[test]
     fn a_guard_page_in_the_destination_fails_a_copy_and_stays_guarded() {
         assert!(on());
         let pages = guard_second_page();
         let at = pages.0.addr() + 4096;
         let src = vec![0x5Au8; 4096];
-        // SAFETY: the destination is a guard page of our allocation; the source is ours.
-        assert!(!unsafe { copy(at as *mut u8, src.as_ptr(), 4096) });
+        for avx in [false, true] {
+            // SAFETY: the destination is a guard page of our allocation; the source is ours.
+            assert!(!unsafe { copy_with_limit_avx(at as *mut u8, src.as_ptr(), 4096, 0, avx) }, "avx {avx}");
+        }
         assert!(guarded(at), "the copy's fault cleared the guard flag");
     }
 
