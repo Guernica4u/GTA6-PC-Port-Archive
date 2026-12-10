@@ -6322,6 +6322,51 @@ fn v50_non_inf_affine_sandwich_and_wave_uitofp_rcp() {
     }
 }
 
+#[test]
+fn dead_call_stale_func_id_no_panic() {
+    // Regression: `drop_unused_functions()` shrinks `self.funcs` and leaves
+    // removed (dead) `Op::Call` entries in `self.insts` with stale function IDs.
+    // Subsequent `wave_uniform_set()` and `nonfinite_and_nan()` must skip dead
+    // instructions and never panic on out-of-range function indices.
+    let Kit { mut m, b, writes, .. } = kit();
+    let (i8t, i32t, f32t) = (m.int(8), m.int(32), m.float());
+    let i8p = m.ptr(i8t);
+    let h_ty = m.named_struct("dx.types.Handle", vec![i8p]);
+    let props_ty = m.named_struct("dx.types.ResourceProperties", vec![i32t, i32t]);
+    let res_ty = m.named_struct("dx.types.ResRet.f32", vec![f32t, f32t, f32t, f32t, i32t]);
+    let gid_ty = m.func_ty(i32t, vec![i32t, i32t]);
+    let gid_fn = m.function("dx.op.groupId.i32", gid_ty, Some(Attr::ReadNone), false);
+    let raw_ty = m.func_ty(res_ty, vec![i32t, h_ty, i32t, i32t, i8t, i32t]);
+    let raw_fn = m.function("dx.op.rawBufferLoad.f32", raw_ty, Some(Attr::ReadOnly), false);
+    let ann_ty = m.func_ty(h_ty, vec![i32t, h_ty, props_ty]);
+    // Declared AFTER `raw_fn`, so when both become dead and `drop_unused_functions()`
+    // removes `ann_fn`, `self.funcs.len()` shrinks below `ann_fn`'s stale index.
+    let ann_fn = m.function("dx.op.annotateHandle", ann_ty, Some(Attr::ReadNone), false);
+
+    let (k0, k4, k11, k94, k139, k216) =
+        (m.i32(0), m.i32(4), m.i32(11), m.i32(94), m.i32(139), m.i32(216));
+    let mask15 = m.int_const(i8t, 15);
+    let props = m.aggregate(props_ty, &[k11, k0]);
+    let uh = m.undef(h_ty);
+
+    // Live rawBufferLoad (keeps `raw_fn` alive) + dead annotated rawBufferLoad
+    // (removed by `drop_dead()`, dropping `ann_fn` and shrinking `self.funcs`).
+    let live_ld = m.call(b, raw_fn, vec![k139, uh, k0, k0, mask15, k4]);
+    let live_x = m.extract(b, live_ld, 0);
+    let live_i = m.cast(b, Cast::Bitcast, live_x, i32t);
+    let gid = m.call(b, gid_fn, vec![k94, k0]);
+    let dead_ann = m.call(b, ann_fn, vec![k216, uh, props]);
+    let _dead_ld = m.call(b, raw_fn, vec![k139, dead_ann, k0, k0, mask15, k4]);
+    m.call(b, writes, vec![live_i, gid]);
+    m.terminate(b, Term::Ret);
+
+    m.optimise(ALL);
+    let _ = m.wave_uniform_set();
+    let _ = m.nonfinite_and_nan();
+    m.write();
+}
+
+
 
 
 

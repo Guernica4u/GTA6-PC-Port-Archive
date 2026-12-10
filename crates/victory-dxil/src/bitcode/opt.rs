@@ -2229,6 +2229,12 @@ impl Module {
         } else {
             Vec::new()
         };
+        let mut live_insts: Vec<usize> = Vec::with_capacity(self.insts.len());
+        for blk in &self.blocks {
+            for &id in blk.phis.iter().chain(&blk.body) {
+                live_insts.push(id as usize);
+            }
+        }
         loop {
             if has_dom_edge {
                 for (b, edges) in dom_edges.iter().enumerate() {
@@ -2273,7 +2279,7 @@ impl Module {
                 }
             }
             let mut changed = false;
-            for i in 0..self.insts.len() {
+            for &i in &live_insts {
                 let b = if has_dom_edge { blk_of[i] } else { usize::MAX };
                 if !nf[i] && self.may_be_nonfinite(i, &nf, &mn, &mi, &dom_fin, &dom_nonneg, &dom_pos, b) {
                     nf[i] = true;
@@ -6851,7 +6857,7 @@ impl Module {
         let Op::Call(f, args) = &self.insts[i as usize].op else {
             return None;
         };
-        let fname = self.funcs[*f as usize].name.as_str();
+        let fname = self.funcs.get(*f as usize)?.name.as_str();
         let is_raw = fname.starts_with("dx.op.rawBufferLoad.");
         let is_typed = !is_raw && fname.starts_with("dx.op.bufferLoad.");
         if !is_raw && !is_typed {
@@ -6863,7 +6869,7 @@ impl Module {
         let Op::Call(annotate, a) = &self.insts[handle as usize].op else {
             return None;
         };
-        if self.funcs[*annotate as usize].name != "dx.op.annotateHandle" {
+        if self.funcs.get(*annotate as usize)?.name != "dx.op.annotateHandle" {
             return None;
         }
         let V::Const(props) = *a.get(2)? else {
@@ -6935,7 +6941,7 @@ impl Module {
         let Op::Call(annotate, a) = &self.insts[handle as usize].op else {
             return None;
         };
-        if self.funcs[*annotate as usize].name != "dx.op.annotateHandle" {
+        if self.funcs.get(*annotate as usize)?.name != "dx.op.annotateHandle" {
             return None;
         }
         let V::Const(props) = *a.get(2)? else {
@@ -12557,25 +12563,29 @@ impl Module {
                 _ => false,
             }
         };
-        for id in 0..self.insts.len() as u32 {
-            if matches!(
-                self.insts[id as usize].op,
-                Op::Bin(..)
-                    | Op::Cmp(..)
-                    | Op::Cast(..)
-                    | Op::Extract(..)
-                    | Op::Select(..)
-                    | Op::Phi(..)
-                    | Op::Gep(..)
-                    | Op::Load(..)
-                    | Op::Call(..)
-            ) {
-                uni[id as usize] = true;
+        let mut live_ids: Vec<u32> = Vec::with_capacity(self.insts.len());
+        for blk in &self.blocks {
+            for &id in blk.phis.iter().chain(&blk.body) {
+                live_ids.push(id);
+                if matches!(
+                    self.insts[id as usize].op,
+                    Op::Bin(..)
+                        | Op::Cmp(..)
+                        | Op::Cast(..)
+                        | Op::Extract(..)
+                        | Op::Select(..)
+                        | Op::Phi(..)
+                        | Op::Gep(..)
+                        | Op::Load(..)
+                        | Op::Call(..)
+                ) {
+                    uni[id as usize] = true;
+                }
             }
         }
         loop {
             let mut changed = false;
-            for id in 0..self.insts.len() as u32 {
+            for &id in &live_ids {
                 if uni[id as usize] && !op_uniform(id, &uni) {
                     uni[id as usize] = false;
                     changed = true;
