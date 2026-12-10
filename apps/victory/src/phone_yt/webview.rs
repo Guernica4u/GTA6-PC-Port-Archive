@@ -417,7 +417,10 @@ unsafe extern "system" fn opt_get_null_str(_this: *mut EnvOptions, out: *mut *mu
     S_OK
 }
 
-unsafe extern "system" fn opt_get_target_ver(this: *mut EnvOptions, out: *mut *mut u16) -> HRESULT {
+unsafe extern "system" fn opt_get_target_ver(
+    this: *mut EnvOptions,
+    out: *mut *mut u16,
+) -> HRESULT {
     if out.is_null() {
         return E_POINTER;
     }
@@ -471,10 +474,7 @@ type CreateEnvInternalFn = unsafe extern "system" fn(
 ) -> HRESULT;
 
 fn wide(s: &str) -> Vec<u16> {
-    OsStr::new(s)
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect()
+    OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
 }
 
 /// Finds `EmbeddedBrowserWebView.dll` and its version folder inside the installed
@@ -675,12 +675,8 @@ impl WebViewHandle {
         let m = wide(method);
         let p = wide(params_json);
         // ICoreWebView2::CallDevToolsProtocolMethod = vtable slot 36
-        let f: unsafe extern "system" fn(
-            *mut c_void,
-            *const u16,
-            *const u16,
-            *mut c_void,
-        ) -> HRESULT = unsafe { std::mem::transmute(com_slot(self.webview, 36)) };
+        let f: unsafe extern "system" fn(*mut c_void, *const u16, *const u16, *mut c_void) -> HRESULT =
+            unsafe { std::mem::transmute(com_slot(self.webview, 36)) };
         let _ = unsafe { f(self.webview, m.as_ptr(), p.as_ptr(), std::ptr::null_mut()) };
     }
 
@@ -767,8 +763,14 @@ impl CaptureSurface {
                 ..Default::default()
             };
             let mut bits = std::ptr::null_mut();
-            let bmp =
-                CreateDIBSection(dc, &bmi, DIB_RGB_COLORS, &mut bits, std::ptr::null_mut(), 0);
+            let bmp = CreateDIBSection(
+                dc,
+                &bmi,
+                DIB_RGB_COLORS,
+                &mut bits,
+                std::ptr::null_mut(),
+                0,
+            );
             if bmp.is_null() || bits.is_null() {
                 DeleteDC(dc);
                 return None;
@@ -878,9 +880,7 @@ unsafe fn init_webview2(hwnd: HWND, start_url: &str) -> Option<WebViewHandle> {
     let proc = unsafe {
         GetProcAddress(
             hmod,
-            c"CreateWebViewEnvironmentWithOptionsInternal"
-                .as_ptr()
-                .cast(),
+            c"CreateWebViewEnvironmentWithOptionsInternal".as_ptr().cast(),
         )
     }?;
     let create_env: CreateEnvInternalFn = unsafe { std::mem::transmute(proc) };
@@ -909,10 +909,7 @@ unsafe fn init_webview2(hwnd: HWND, start_url: &str) -> Option<WebViewHandle> {
     unsafe { com_release(env_cb) };
     if hr < 0 {
         phone_screen::diag_log(&format!("CreateWebViewEnvironment failed: hr={hr:#x}"));
-        tracing::warn!(
-            hr = format_args!("{hr:#x}"),
-            "phone-yt: CreateWebViewEnvironment failed"
-        );
+        tracing::warn!(hr = format_args!("{hr:#x}"), "phone-yt: CreateWebViewEnvironment failed");
         return None;
     }
     let (env_hr, env_ptr) = pump_until(&env_rx, Duration::from_secs(15))?;
@@ -933,10 +930,7 @@ unsafe fn init_webview2(hwnd: HWND, start_url: &str) -> Option<WebViewHandle> {
     unsafe { com_release(ctrl_cb) };
     unsafe { com_release(env_ptr) };
     if hr < 0 {
-        tracing::warn!(
-            hr = format_args!("{hr:#x}"),
-            "phone-yt: CreateCoreWebView2Controller failed"
-        );
+        tracing::warn!(hr = format_args!("{hr:#x}"), "phone-yt: CreateCoreWebView2Controller failed");
         return None;
     }
     let (ctrl_hr, ctrl_ptr) = pump_until(&ctrl_rx, Duration::from_secs(15))?;
@@ -972,10 +966,7 @@ unsafe fn init_webview2(hwnd: HWND, start_url: &str) -> Option<WebViewHandle> {
     let mut wv_ptr = std::ptr::null_mut();
     let hr = unsafe { get_wv(ctrl_ptr, &mut wv_ptr) };
     if hr < 0 || wv_ptr.is_null() {
-        tracing::warn!(
-            hr = format_args!("{hr:#x}"),
-            "phone-yt: get_CoreWebView2 failed"
-        );
+        tracing::warn!(hr = format_args!("{hr:#x}"), "phone-yt: get_CoreWebView2 failed");
         unsafe { com_release(ctrl_ptr) };
         return None;
     }
@@ -1007,8 +998,7 @@ fn dispatch_input(wv: &WebViewHandle, ev: PhoneInput, left_held: &mut bool) {
             PhoneInput::MouseMove { nx, ny } => {
                 let (x, y) = to_px(nx, ny);
                 let buttons = if *left_held { 1 } else { 0 };
-                let json =
-                    format!(r#"{{"type":"mouseMoved","x":{x},"y":{y},"buttons":{buttons}}}"#);
+                let json = format!(r#"{{"type":"mouseMoved","x":{x},"y":{y},"buttons":{buttons}}}"#);
                 wv.call_cdp("Input.dispatchMouseEvent", &json);
             }
             PhoneInput::MouseButton {
@@ -1021,11 +1011,7 @@ fn dispatch_input(wv: &WebViewHandle, ev: PhoneInput, left_held: &mut bool) {
                     *left_held = down;
                 }
                 let (x, y) = to_px(nx, ny);
-                let ty = if down {
-                    "mousePressed"
-                } else {
-                    "mouseReleased"
-                };
+                let ty = if down { "mousePressed" } else { "mouseReleased" };
                 let btn = if right { "right" } else { "left" };
                 let buttons = if down { if right { 2 } else { 1 } } else { 0 };
                 let json = format!(
@@ -1037,11 +1023,7 @@ fn dispatch_input(wv: &WebViewHandle, ev: PhoneInput, left_held: &mut bool) {
                 *left_held = down;
                 let (nx, ny, _) = phone_screen::cursor_norm();
                 let (x, y) = to_px(nx, ny);
-                let ty = if down {
-                    "mousePressed"
-                } else {
-                    "mouseReleased"
-                };
+                let ty = if down { "mousePressed" } else { "mouseReleased" };
                 let buttons = if down { 1 } else { 0 };
                 let json = format!(
                     r#"{{"type":"{ty}","x":{x},"y":{y},"button":"left","buttons":{buttons},"clickCount":1}}"#
@@ -1053,8 +1035,9 @@ fn dispatch_input(wv: &WebViewHandle, ev: PhoneInput, left_held: &mut bool) {
                 let (x, y) = to_px(nx, ny);
                 // CDP deltaY > 0 scrolls down; Win32 wheel delta > 0 scrolls up.
                 let dy = -delta_y;
-                let json =
-                    format!(r#"{{"type":"mouseWheel","x":{x},"y":{y},"deltaX":0,"deltaY":{dy}}}"#);
+                let json = format!(
+                    r#"{{"type":"mouseWheel","x":{x},"y":{y},"deltaX":0,"deltaY":{dy}}}"#
+                );
                 wv.call_cdp("Input.dispatchMouseEvent", &json);
             }
             PhoneInput::Key { vk, down } => {
@@ -1071,7 +1054,9 @@ fn dispatch_input(wv: &WebViewHandle, ev: PhoneInput, left_held: &mut bool) {
                     _ => "",
                 };
                 let json = if !key_name.is_empty() {
-                    format!(r#"{{"type":"{ty}","windowsVirtualKeyCode":{vk},"key":"{key_name}"}}"#)
+                    format!(
+                        r#"{{"type":"{ty}","windowsVirtualKeyCode":{vk},"key":"{key_name}"}}"#
+                    )
                 } else {
                     format!(r#"{{"type":"{ty}","windowsVirtualKeyCode":{vk}}}"#)
                 };
@@ -1139,10 +1124,7 @@ fn run_thread() {
     // SAFETY: STA COM initialization dedicated to this WebView2 UI thread.
     let com_hr = unsafe { CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32) };
     if com_hr < 0 {
-        tracing::warn!(
-            hr = format_args!("{com_hr:#x}"),
-            "phone-yt: CoInitializeEx failed"
-        );
+        tracing::warn!(hr = format_args!("{com_hr:#x}"), "phone-yt: CoInitializeEx failed");
         return;
     }
 
@@ -1240,9 +1222,7 @@ fn run_thread() {
             phone_screen::diag_log("starting Edge WebView2 initialization (YouTube)...");
             yt_wv = unsafe { init_webview2(yt_hwnd, YOUTUBE_URL) };
             if yt_wv.is_some() {
-                phone_screen::diag_log(
-                    "Edge WebView2 initialized successfully -> https://m.youtube.com",
-                );
+                phone_screen::diag_log("Edge WebView2 initialized successfully -> https://m.youtube.com");
             } else {
                 phone_screen::diag_log("Edge WebView2 initialization FAILED (YouTube)");
             }
@@ -1252,9 +1232,7 @@ fn run_thread() {
             phone_screen::diag_log("starting Edge WebView2 initialization (DuckDuckGo)...");
             ddg_wv = unsafe { init_webview2(ddg_hwnd, DUCKDUCKGO_URL) };
             if ddg_wv.is_some() {
-                phone_screen::diag_log(
-                    "Edge WebView2 initialized successfully -> https://duckduckgo.com",
-                );
+                phone_screen::diag_log("Edge WebView2 initialized successfully -> https://duckduckgo.com");
             } else {
                 phone_screen::diag_log("Edge WebView2 initialization FAILED (DuckDuckGo)");
             }
@@ -1346,30 +1324,20 @@ mod tests {
             assert!(surface.capture(hwnd), "PrintWindow failed");
             let len = (VIEW_W as usize) * (VIEW_H as usize) * 4;
             let pixels = std::slice::from_raw_parts(surface.bits, len);
-            let non_zero = pixels
-                .chunks_exact(4)
-                .filter(|p| p[0] != 0 || p[1] != 0 || p[2] != 0)
-                .count();
+            let non_zero = pixels.chunks_exact(4).filter(|p| p[0] != 0 || p[1] != 0 || p[2] != 0).count();
             let distinct = pixels
                 .chunks_exact(4)
                 .step_by(37)
                 .map(|p| (p[0], p[1], p[2]))
                 .collect::<std::collections::HashSet<_>>()
                 .len();
-            eprintln!(
-                "Captured {VIEW_W}x{VIEW_H}: non_zero={non_zero}, distinct_colors={distinct}"
-            );
-            assert!(
-                non_zero > 10_000,
-                "captured frame looks blank (non_zero={non_zero})"
-            );
-            assert!(
-                distinct > 10,
-                "captured frame looks solid color (distinct={distinct})"
-            );
+            eprintln!("Captured {VIEW_W}x{VIEW_H}: non_zero={non_zero}, distinct_colors={distinct}");
+            assert!(non_zero > 10_000, "captured frame looks blank (non_zero={non_zero})");
+            assert!(distinct > 10, "captured frame looks solid color (distinct={distinct})");
             wv.close();
             DestroyWindow(hwnd);
             CoUninitialize();
         }
     }
 }
+

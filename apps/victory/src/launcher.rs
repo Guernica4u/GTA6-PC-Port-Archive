@@ -27,15 +27,13 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use anyhow::{Context, Result};
 use choices::Choices;
-use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND,
-};
+use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND};
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
-    SetInformationJobObject, TerminateJobObject,
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation, SetInformationJobObject,
+    TerminateJobObject,
 };
-use windows_sys::Win32::System::Threading::CreateMutexW;
+use windows_sys::Win32::System::Threading::{CreateEventW, CreateMutexW, SetEvent};
 #[cfg(test)]
 use windows_sys::Win32::System::Threading::{
     CREATE_NEW_CONSOLE, CREATE_UNICODE_ENVIRONMENT, CreateProcessW, GetExitCodeProcess, INFINITE,
@@ -135,9 +133,7 @@ fn parse_cache_status(line: &str) -> Option<CacheHealth> {
     let rest = line.strip_prefix("CACHE_STATUS ")?;
     let mut c = CacheCounts::default();
     for pair in rest.split_whitespace() {
-        let Some((k, v)) = pair.split_once('=') else {
-            continue;
-        };
+        let Some((k, v)) = pair.split_once('=') else { continue };
         match k {
             "shaders_fresh" => c.shaders_fresh = v == "1",
             "shaders_any" => c.shaders_any = v == "1",
@@ -234,10 +230,7 @@ fn probe_cache(window: HWND, c: Choices) {
 
 fn probe_cache_sync(c: &Choices) -> Result<CacheHealth> {
     let here = here();
-    let dir = Path::new(&c.exe)
-        .parent()
-        .filter(|p| p.is_dir())
-        .unwrap_or(&here);
+    let dir = Path::new(&c.exe).parent().filter(|p| p.is_dir()).unwrap_or(&here);
     let home = home()?;
     let env = job_env(Job::WarmAll, c, dir, &home, &here, 0)?;
     let exe = std::env::current_exe()?;
@@ -298,17 +291,11 @@ fn home() -> Result<PathBuf> {
 
 /// The folder this executable is in.
 fn here() -> PathBuf {
-    std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(Path::to_path_buf))
-        .unwrap_or_default()
+    std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)).unwrap_or_default()
 }
 
 fn read(name: &str) -> String {
-    home()
-        .ok()
-        .and_then(|h| std::fs::read_to_string(h.join(name)).ok())
-        .unwrap_or_default()
+    home().ok().and_then(|h| std::fs::read_to_string(h.join(name)).ok()).unwrap_or_default()
 }
 
 // AMD's FidelityFX DLLs (MIT licence, `bin/fidelityfx-2.4.0`) and NVIDIA's
@@ -347,10 +334,7 @@ fn decompress_bundled(file: &BundledFile) -> Result<Vec<u8>> {
                 out_pos = next_out;
             }
             other => {
-                anyhow::bail!(
-                    "unexpected zlib status {other:?} decompressing {}",
-                    file.name
-                );
+                anyhow::bail!("unexpected zlib status {other:?} decompressing {}", file.name);
             }
         }
     }
@@ -366,9 +350,9 @@ fn extract_bundled(own: &Path, files: &[BundledFile]) -> Result<()> {
     std::fs::create_dir_all(own)?;
     for file in files {
         let path = own.join(file.name);
-        let up_to_date = std::fs::metadata(&path).is_ok_and(|m| m.len() == file.raw_len as u64)
-            && std::fs::read(&path)
-                .is_ok_and(|there| *blake3::hash(&there).as_bytes() == file.hash);
+        let up_to_date = std::fs::metadata(&path)
+            .is_ok_and(|m| m.len() == file.raw_len as u64)
+            && std::fs::read(&path).is_ok_and(|there| *blake3::hash(&there).as_bytes() == file.hash);
         if up_to_date {
             continue;
         }
@@ -418,30 +402,19 @@ fn streamline(home: &Path) -> Result<PathBuf> {
 /// Whether a `victory.toml` in `dir` names the FidelityFX folder (it is left
 /// to it then).
 fn toml_names_fidelityfx(dir: &Path) -> bool {
-    std::fs::read_to_string(dir.join("victory.toml")).is_ok_and(|text| {
-        text.lines()
-            .any(|l| l.trim_start().starts_with("fidelityfx_dir"))
-    })
+    std::fs::read_to_string(dir.join("victory.toml"))
+        .is_ok_and(|text| text.lines().any(|l| l.trim_start().starts_with("fidelityfx_dir")))
 }
 
 /// Whether a `victory.toml` in `dir` names the Streamline folder.
 fn toml_names_streamline(dir: &Path) -> bool {
-    std::fs::read_to_string(dir.join("victory.toml")).is_ok_and(|text| {
-        text.lines()
-            .any(|l| l.trim_start().starts_with("streamline_dir"))
-    })
+    std::fs::read_to_string(dir.join("victory.toml"))
+        .is_ok_and(|text| text.lines().any(|l| l.trim_start().starts_with("streamline_dir")))
 }
 
 /// Environment for a child job: inherits non-`VICTORY_*` variables plus path
 /// variables, then applies the chosen launch settings.
-fn job_env(
-    job: Job,
-    c: &Choices,
-    dir: &Path,
-    home: &Path,
-    here: &Path,
-    stamp: u64,
-) -> Result<BTreeMap<String, (String, String)>> {
+fn job_env(job: Job, c: &Choices, dir: &Path, home: &Path, here: &Path, stamp: u64) -> Result<BTreeMap<String, (String, String)>> {
     const PATHS: [&str; 6] = [
         "VICTORY_CONFIG",
         "VICTORY_CACHE_DIR",
@@ -467,16 +440,10 @@ fn job_env(
         put(&k, v);
     }
     if !toml_names_fidelityfx(here) {
-        put(
-            "VICTORY_FIDELITYFX_DIR",
-            fidelityfx(home)?.to_string_lossy().into_owned(),
-        );
+        put("VICTORY_FIDELITYFX_DIR", fidelityfx(home)?.to_string_lossy().into_owned());
     }
     if !toml_names_streamline(here) {
-        put(
-            "VICTORY_STREAMLINE_DIR",
-            streamline(home)?.to_string_lossy().into_owned(),
-        );
+        put("VICTORY_STREAMLINE_DIR", streamline(home)?.to_string_lossy().into_owned());
     }
     // Headless shader translation and pipeline warming never present frames or
     // run DLSS; disabling Streamline/NGX init avoids 3+ seconds of wasted DLL
@@ -487,13 +454,7 @@ fn job_env(
         put("VICTORY_DLSS_FRAMEGEN", "0".to_owned());
     }
     if c.log && job == Job::Play {
-        put(
-            "VICTORY_LOG_FILE",
-            home.join("logs")
-                .join(format!("play-{stamp}.log"))
-                .to_string_lossy()
-                .into_owned(),
-        );
+        put("VICTORY_LOG_FILE", home.join("logs").join(format!("play-{stamp}.log")).to_string_lossy().into_owned());
     }
     if !c.ray_tracing && !env.contains_key("VICTORY_HW_RT") {
         let has_dxr11 = {
@@ -515,9 +476,7 @@ fn job_env(
 
 /// Resolves the title's data folder (`<data_dir>/<TitleId:08X>`) and lists all
 /// save profiles (with `"Default"` always first, backed by legacy `saves/`).
-pub(super) fn load_save_profiles(
-    exe: &str,
-) -> (Option<PathBuf>, Vec<victory_hle::profiles::ProfileInfo>) {
+pub(super) fn load_save_profiles(exe: &str) -> (Option<PathBuf>, Vec<victory_hle::profiles::ProfileInfo>) {
     let data_dir = victory_core::Config::load()
         .map(|cfg| cfg.data_dir)
         .or_else(|_| home().map(|h| h.join("data")));
@@ -544,11 +503,7 @@ pub(super) fn load_save_profiles(
 /// Quotes one Windows command-line argument per `CommandLineToArgvW` rules.
 #[cfg(test)]
 fn quote_arg(arg: &str) -> String {
-    if !arg.is_empty()
-        && !arg
-            .chars()
-            .any(|c| matches!(c, ' ' | '\t' | '\n' | '\x0b' | '"'))
-    {
+    if !arg.is_empty() && !arg.chars().any(|c| matches!(c, ' ' | '\t' | '\n' | '\x0b' | '"')) {
         return arg.to_owned();
     }
     let mut out = String::with_capacity(arg.len() + 2);
@@ -620,10 +575,7 @@ fn run_in_new_console(
     let cwd_buf = (!cwd.as_os_str().is_empty()).then(|| wide(&cwd.to_string_lossy()));
     let cwd_ptr = cwd_buf.as_ref().map_or(null(), |v| v.as_ptr());
 
-    let startup = STARTUPINFOW {
-        cb: size_of::<STARTUPINFOW>() as u32,
-        ..Default::default()
-    };
+    let startup = STARTUPINFOW { cb: size_of::<STARTUPINFOW>() as u32, ..Default::default() };
     let mut info = PROCESS_INFORMATION::default();
     // SAFETY: valid NUL-terminated UTF-16 buffers, `bInheritHandles = 0`, and
     // `dwFlags = 0` so Windows gives the child fresh console stdio handles.
@@ -656,12 +608,7 @@ fn run_in_new_console(
 }
 
 /// This executable, to do `Job::Play` with what is chosen.
-fn play_command(
-    c: &Choices,
-    game: &Path,
-    env: &BTreeMap<String, (String, String)>,
-    here: &Path,
-) -> Result<Command> {
+fn play_command(c: &Choices, game: &Path, env: &BTreeMap<String, (String, String)>, here: &Path) -> Result<Command> {
     let mut cmd = Command::new(std::env::current_exe()?);
     cmd.args(Job::Play.arguments()).arg(game).arg("--execute");
     if c.series_s {
@@ -747,9 +694,7 @@ fn run_with_progress(
         .stderr(Stdio::piped())
         .creation_flags(CREATE_NO_WINDOW);
 
-    let mut child = cmd
-        .spawn()
-        .with_context(|| format!("{} could not be started", job.name()))?;
+    let mut child = cmd.spawn().with_context(|| format!("{} could not be started", job.name()))?;
     let _job_guard = JobGuard::attach(child.as_raw_handle() as HANDLE);
     if CANCELLED.load(Ordering::Acquire) {
         cancel();
@@ -803,11 +748,7 @@ fn run_with_progress(
         let _ = h.join();
     }
     let code = child.wait()?.code().unwrap_or(-1) as u32;
-    Ok(if CANCELLED.load(Ordering::Acquire) {
-        CANCELLED_CODE
-    } else {
-        code
-    })
+    Ok(if CANCELLED.load(Ordering::Acquire) { CANCELLED_CODE } else { code })
 }
 
 /// Does `jobs` one after the other, up to the first that fails.
@@ -869,12 +810,87 @@ fn starts_again(code: u32) -> bool {
     code == victory_core::restart::AGAIN as u32
 }
 
+/// The hot-page locking plan the **child** of this launch will use, decided
+/// from the environment the launcher constructs for it (`env`) and never from
+/// the launcher's own process environment.
+///
+/// The child's environment is built by [`job_env`] (inherited non-`VICTORY_*`
+/// variables plus the chosen launch settings), so it can differ from the
+/// launcher's: a per-launch override (Extra Settings) can turn hot-page
+/// locking off or change its cap. Reading `std::env` here instead — what
+/// [`victory_gpu::hotlock::raise_launched`] used to do internally — let the
+/// launcher raise a working-set quota for locking the child would not do, or
+/// miss the raise for a child whose settings turned it on.
+fn child_hotlock_plan(env: &BTreeMap<String, (String, String)>) -> victory_gpu::hotlock::Plan {
+    let value = |name: &str| env.get(name).map(|(_, value)| value.as_str());
+    victory_gpu::hotlock::plan_from(
+        value("VICTORY_LOCK_HOT"),
+        value("VICTORY_LOCK_HOT_MAX_MB"),
+        value("VICTORY_LOCK_HOT_MIN_KB"),
+    )
+}
+
+/// The named event the launched game waits on before its first hot-page lock:
+/// created **before** the spawn (so the child cannot miss it) and set by the
+/// launcher **after** its working-set raise. That is what makes the
+/// raise-before-first-lock order deterministic instead of scheduling-
+/// dependent: the child reads the minimum the launcher left, so a block whose
+/// lock is refused is never stranded.
+struct LaunchSignal {
+    handle: HANDLE,
+    name: String,
+}
+
+impl LaunchSignal {
+    fn create() -> Option<Self> {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|since| since.as_nanos())
+            .unwrap_or(0);
+        let name = format!(
+            "Local\\ReVIctoryHotlock-{}-{}-{}",
+            std::process::id(),
+            nanos,
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        );
+        let wide: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
+        // SAFETY: a NUL-terminated name, no security attributes, a manual-reset
+        // event that starts unsignalled.
+        let handle = unsafe { CreateEventW(null(), 1, 0, wide.as_ptr()) };
+        if handle.is_null() {
+            // SAFETY: `GetLastError` immediately inspects the `CreateEventW`
+            // result on this thread.
+            let error = unsafe { GetLastError() };
+            tracing::warn!(
+                error,
+                "hot-page locking: could not create the launch signal; the child will use its own bounded wait"
+            );
+            return None;
+        }
+        Some(LaunchSignal { handle, name })
+    }
+
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn set(&self) {
+        // SAFETY: the event handle this struct owns.
+        unsafe { SetEvent(self.handle) };
+    }
+}
+
+impl Drop for LaunchSignal {
+    fn drop(&mut self) {
+        // SAFETY: the event handle this struct owns, closed once.
+        unsafe { CloseHandle(self.handle) };
+    }
+}
+
 fn one(job: Job, step: usize, steps: usize, c: &Choices, window: HWND) -> Result<u32> {
     let game = Path::new(&c.exe);
-    let dir = game
-        .parent()
-        .filter(|p| p.is_dir())
-        .context("The game's executable was not found.")?;
+    let dir = game.parent().filter(|p| p.is_dir()).context("The game's executable was not found.")?;
     let home = home()?;
     std::fs::create_dir_all(home.join("logs"))?;
     let here = here();
@@ -894,26 +910,41 @@ fn one(job: Job, step: usize, steps: usize, c: &Choices, window: HWND) -> Result
         let mut next: Option<Choices> = None;
         loop {
             let c = next.as_ref().unwrap_or(c);
-            let stamp = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)?
-                .as_secs();
-            let env = job_env(job, c, dir, &home, &here, stamp)?;
+            let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs();
+            let mut env = job_env(job, c, dir, &home, &here, stamp)?;
+            // Hot-page locking: decide the quota from the child's own settings,
+            // name the event it waits on before its first lock, and only then
+            // spawn it.
+            let plan = child_hotlock_plan(&env);
+            let signal = if plan.on() { LaunchSignal::create() } else { None };
+            if let Some(signal) = &signal {
+                env.insert(
+                    "VICTORY_HOTLOCK_SIGNAL".to_owned(),
+                    ("VICTORY_HOTLOCK_SIGNAL".to_owned(), signal.name().to_owned()),
+                );
+            }
             let mut cmd = play_command(c, game, &env, &here)?;
             let out = std::fs::File::create(&log_path)?;
-            cmd.stdin(Stdio::null())
-                .stdout(out.try_clone()?)
-                .stderr(out)
-                .creation_flags(CREATE_NO_WINDOW);
-            let mut child = cmd
-                .spawn()
-                .with_context(|| format!("{} could not be started", job.name()))?;
+            cmd.stdin(Stdio::null()).stdout(out.try_clone()?).stderr(out).creation_flags(CREATE_NO_WINDOW);
+            let mut child = cmd.spawn().with_context(|| format!("{} could not be started", job.name()))?;
             // Opt-in hot-page locking: raise the child's working-set quota from
-            // here, the launcher's own process. The title process cannot raise
-            // it itself (ERROR_PRIVILEGE_NOT_HELD 1314 even with the privilege
-            // enabled), while an external caller holding PROCESS_SET_QUOTA can.
-            // The child's hotlock then sees the raised quota and locks directly.
-            if victory_gpu::hotlock::raise_launched(child.id()) {
-                tracing::info!("hot-page locking: launcher raised pid {}", child.id());
+            // here, the launcher's own process (the child cannot raise it
+            // itself on this host: ERROR_PRIVILEGE_NOT_HELD 1314). The plan is
+            // the child's effective settings, and the signal is set even when
+            // the raise failed: the child re-reads the quota and takes its own
+            // fallback, it never waits past the bound.
+            if plan.on() {
+                let raised = victory_gpu::hotlock::raise_launched(child.id(), plan);
+                if let Some(signal) = &signal {
+                    signal.set();
+                }
+                if raised {
+                    tracing::info!(
+                        pid = child.id(),
+                        cap_mb = plan.cap_bytes() >> 20,
+                        "hot-page locking: launcher raised the child's quota before its first lock"
+                    );
+                }
             }
             let code = child.wait()?.code().unwrap_or(-1) as u32;
             // The in-game menu's "Restart game" leaves this code: start again.
@@ -923,22 +954,10 @@ fn one(job: Job, step: usize, steps: usize, c: &Choices, window: HWND) -> Result
             next = Some(kept());
         }
     } else {
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)?
-            .as_secs();
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs();
         let env = job_env(job, c, dir, &home, &here, stamp)?;
         let exe = std::env::current_exe()?;
-        run_with_progress(
-            job,
-            step,
-            steps,
-            &exe,
-            &env,
-            &here,
-            &log_path,
-            step > 1,
-            window,
-        )
+        run_with_progress(job, step, steps, &exe, &env, &here, &log_path, step > 1, window)
     }
 }
 
@@ -1007,8 +1026,7 @@ pub(super) fn detected_gpus() -> &'static [victory_shader::emit::host::AdapterIn
 pub(super) fn detected_gpu() -> Option<&'static victory_shader::emit::host::AdapterInfo> {
     static GPU: std::sync::OnceLock<Option<victory_shader::emit::host::AdapterInfo>> =
         std::sync::OnceLock::new();
-    GPU.get_or_init(victory_shader::emit::host::probe_preferred_adapter)
-        .as_ref()
+    GPU.get_or_init(victory_shader::emit::host::probe_preferred_adapter).as_ref()
 }
 
 /// Resolves the active GPU adapter from a saved/selected adapter name (or
@@ -1021,25 +1039,17 @@ pub(super) fn selected_gpu(adapter: &str) -> Option<victory_shader::emit::host::
             return Some(found.clone());
         }
         let lower = want.to_ascii_lowercase();
-        if let Some(found) = gpus
-            .iter()
-            .find(|g| g.name.to_ascii_lowercase().contains(&lower))
-        {
+        if let Some(found) = gpus.iter().find(|g| g.name.to_ascii_lowercase().contains(&lower)) {
             return Some(found.clone());
         }
     }
-    detected_gpu()
-        .cloned()
-        .or_else(|| detected_gpus().first().cloned())
+    detected_gpu().cloned().or_else(|| detected_gpus().first().cloned())
 }
 
 /// What was kept; the game next to us where none was chosen or it is gone.
 fn kept() -> Choices {
     let own = read("launcher.txt");
-    let saved_adapter = choices::lines(&own)
-        .get("adapter")
-        .cloned()
-        .unwrap_or_default();
+    let saved_adapter = choices::lines(&own).get("adapter").cloned().unwrap_or_default();
     let active_gpu = selected_gpu(&saved_adapter);
     let vendor = active_gpu.as_ref().map(|g| g.vendor);
     let mut c = Choices::read_for(&own, &read("overlay.txt"), vendor);
@@ -1047,9 +1057,7 @@ fn kept() -> Choices {
     // removed), clear `c.adapter` so we never pass a stale VICTORY_D3D12_ADAPTER
     // that fails D3D12CreateDevice, and sync vendor-specific flags cleanly.
     if !c.adapter.trim().is_empty()
-        && !detected_gpus()
-            .iter()
-            .any(|g| g.name.eq_ignore_ascii_case(c.adapter.trim()))
+        && !detected_gpus().iter().any(|g| g.name.eq_ignore_ascii_case(c.adapter.trim()))
     {
         c.adapter.clear();
         if let Some(gpu) = active_gpu {
@@ -1155,10 +1163,7 @@ mod tests {
     fn quotes_windows_arguments_and_builds_env_block() {
         assert_eq!(quote_arg("warm"), "warm");
         assert_eq!(quote_arg("--used"), "--used");
-        assert_eq!(
-            quote_arg(r"C:\My Games\victory.exe"),
-            r#""C:\My Games\victory.exe""#
-        );
+        assert_eq!(quote_arg(r"C:\My Games\victory.exe"), r#""C:\My Games\victory.exe""#);
         assert_eq!(quote_arg(r#"a "b" c\"#), r#""a \"b\" c\\""#);
 
         let mut env = BTreeMap::new();
@@ -1174,29 +1179,18 @@ mod tests {
         let mut env = BTreeMap::new();
         for (k, v) in std::env::vars_os() {
             let name = k.to_string_lossy().into_owned();
-            env.insert(
-                name.to_uppercase(),
-                (name, v.to_string_lossy().into_owned()),
-            );
+            env.insert(name.to_uppercase(), (name, v.to_string_lossy().into_owned()));
         }
-        let comspec =
-            std::env::var("ComSpec").unwrap_or_else(|_| r"C:\Windows\System32\cmd.exe".into());
-        let code = run_in_new_console(
-            Path::new(&comspec),
-            &["/c", "exit", "0"],
-            &env,
-            Path::new(""),
-        )
-        .expect("CreateProcessW with CREATE_NEW_CONSOLE should not fail with os error 50");
+        let comspec = std::env::var("ComSpec").unwrap_or_else(|_| r"C:\Windows\System32\cmd.exe".into());
+        let code = run_in_new_console(Path::new(&comspec), &["/c", "exit", "0"], &env, Path::new(""))
+            .expect("CreateProcessW with CREATE_NEW_CONSOLE should not fail with os error 50");
         assert_eq!(code, 0);
     }
 
     #[test]
     fn parses_cache_status_and_progress_lines() {
         assert_eq!(
-            parse_cache_status(
-                "CACHE_STATUS shaders_fresh=0 shaders_any=0 shaders_count=0 used_total=0 used_missing=0 known_total=0 known_missing=0 fp=abc"
-            ),
+            parse_cache_status("CACHE_STATUS shaders_fresh=0 shaders_any=0 shaders_count=0 used_total=0 used_missing=0 known_total=0 known_missing=0 fp=abc"),
             Some(CacheHealth::Cold)
         );
         let stale = parse_cache_status(
@@ -1222,17 +1216,11 @@ mod tests {
 
         let p = parse_progress("PROGRESS shaders 18 42 14200 12", Job::Shaders, 1, 2).unwrap();
         assert_eq!((p.step, p.steps, p.done, p.total), (1, 2, 18, 42));
-        assert!(
-            p.detail.contains("14,200") && p.detail.contains("18 / 42") && p.detail.contains("12s")
-        );
+        assert!(p.detail.contains("14,200") && p.detail.contains("18 / 42") && p.detail.contains("12s"));
 
         let w = parse_progress("PROGRESS warm 1280 2000 420 860 75", Job::WarmAll, 2, 2).unwrap();
         assert_eq!((w.done, w.total), (1280, 2000));
-        assert!(
-            w.detail.contains("1,280 / 2,000")
-                && w.detail.contains("420 cached")
-                && w.detail.contains("1m 15s")
-        );
+        assert!(w.detail.contains("1,280 / 2,000") && w.detail.contains("420 cached") && w.detail.contains("1m 15s"));
     }
 
     #[test]
@@ -1246,18 +1234,13 @@ mod tests {
             raw_total += f.raw_len;
             comp_total += f.compressed.len();
         }
-        assert!(
-            comp_total < raw_total,
-            "expected zlib compression savings: {comp_total} vs {raw_total}"
-        );
+        assert!(comp_total < raw_total, "expected zlib compression savings: {comp_total} vs {raw_total}");
         let dir = tempfile::tempdir().unwrap();
         extract_bundled(dir.path(), &FIDELITYFX[..1]).unwrap();
         // Second call hits the size+hash fast-path without re-extracting.
         extract_bundled(dir.path(), &FIDELITYFX[..1]).unwrap();
         assert_eq!(
-            std::fs::metadata(dir.path().join(FIDELITYFX[0].name))
-                .unwrap()
-                .len(),
+            std::fs::metadata(dir.path().join(FIDELITYFX[0].name)).unwrap().len(),
             FIDELITYFX[0].raw_len as u64
         );
     }
@@ -1267,15 +1250,9 @@ mod tests {
         let name = format!("Local\\ReVIctoryLauncherTest_{}", std::process::id());
         let first = acquire_single_instance(&name);
         assert!(first.is_some(), "first acquisition should succeed");
-        assert!(
-            acquire_single_instance(&name).is_none(),
-            "second acquisition while held must fail"
-        );
+        assert!(acquire_single_instance(&name).is_none(), "second acquisition while held must fail");
         drop(first);
-        assert!(
-            acquire_single_instance(&name).is_some(),
-            "acquisition should succeed after drop"
-        );
+        assert!(acquire_single_instance(&name).is_some(), "acquisition should succeed after drop");
     }
 
     #[test]
@@ -1290,68 +1267,119 @@ mod tests {
         // 1. Default choices (ray_tracing=false, gpu_opt=true) on DXR 1.1 GPU -> standby + drops automatic nort.
         let c = Choices::default();
         let mut env = env_from(&c);
-        assert_eq!(
-            env.get("VICTORY_RT_PRESET").map(|(_, v)| v.as_str()),
-            Some("nort")
-        );
+        assert_eq!(env.get("VICTORY_RT_PRESET").map(|(_, v)| v.as_str()), Some("nort"));
         apply_dxr11_standby(&mut env, &c, true);
-        assert_eq!(
-            env.get("VICTORY_HW_RT").map(|(_, v)| v.as_str()),
-            Some("standby")
-        );
+        assert_eq!(env.get("VICTORY_HW_RT").map(|(_, v)| v.as_str()), Some("standby"));
         assert!(!env.contains_key("VICTORY_RT_PRESET"));
 
         // 2. Same choices on non-DXR-1.1 GPU -> stays on classic No-RT.
         let mut env_no_dxr = env_from(&c);
         apply_dxr11_standby(&mut env_no_dxr, &c, false);
         assert!(!env_no_dxr.contains_key("VICTORY_HW_RT"));
-        assert_eq!(
-            env_no_dxr.get("VICTORY_RT_PRESET").map(|(_, v)| v.as_str()),
-            Some("nort")
-        );
+        assert_eq!(env_no_dxr.get("VICTORY_RT_PRESET").map(|(_, v)| v.as_str()), Some("nort"));
 
         // 3. Explicit VICTORY_HW_RT=0 in extra -> respected, no standby injection.
-        let c_off = Choices {
-            extra: "VICTORY_HW_RT=0".into(),
-            ..Choices::default()
-        };
+        let c_off = Choices { extra: "VICTORY_HW_RT=0".into(), ..Choices::default() };
         let mut env_off = env_from(&c_off);
         apply_dxr11_standby(&mut env_off, &c_off, true);
-        assert_eq!(
-            env_off.get("VICTORY_HW_RT").map(|(_, v)| v.as_str()),
-            Some("0")
-        );
-        assert_eq!(
-            env_off.get("VICTORY_RT_PRESET").map(|(_, v)| v.as_str()),
-            Some("nort")
-        );
+        assert_eq!(env_off.get("VICTORY_HW_RT").map(|(_, v)| v.as_str()), Some("0"));
+        assert_eq!(env_off.get("VICTORY_RT_PRESET").map(|(_, v)| v.as_str()), Some("nort"));
 
         // 4. Explicit VICTORY_RT_PRESET=low in extra -> standby injected, explicit preset preserved.
-        let c_preset = Choices {
-            extra: "VICTORY_RT_PRESET=low".into(),
-            ..Choices::default()
-        };
+        let c_preset = Choices { extra: "VICTORY_RT_PRESET=low".into(), ..Choices::default() };
         let mut env_preset = env_from(&c_preset);
         apply_dxr11_standby(&mut env_preset, &c_preset, true);
-        assert_eq!(
-            env_preset.get("VICTORY_HW_RT").map(|(_, v)| v.as_str()),
-            Some("standby")
-        );
-        assert_eq!(
-            env_preset.get("VICTORY_RT_PRESET").map(|(_, v)| v.as_str()),
-            Some("low")
-        );
+        assert_eq!(env_preset.get("VICTORY_HW_RT").map(|(_, v)| v.as_str()), Some("standby"));
+        assert_eq!(env_preset.get("VICTORY_RT_PRESET").map(|(_, v)| v.as_str()), Some("low"));
 
         // 5. Ray Tracing checked -> keeps VICTORY_HW_RT=1 untouched.
-        let c_on = Choices {
-            ray_tracing: true,
-            ..Choices::default()
-        };
+        let c_on = Choices { ray_tracing: true, ..Choices::default() };
         let mut env_on = env_from(&c_on);
         apply_dxr11_standby(&mut env_on, &c_on, true);
-        assert_eq!(
-            env_on.get("VICTORY_HW_RT").map(|(_, v)| v.as_str()),
-            Some("1")
+        assert_eq!(env_on.get("VICTORY_HW_RT").map(|(_, v)| v.as_str()), Some("1"));
+    }
+
+    /// The environment the launcher constructs for a run (`job_env`'s settings
+    /// half): the chosen launch settings plus anything typed in Extra Settings.
+    fn child_env(c: &Choices) -> BTreeMap<String, (String, String)> {
+        c.settings(false)
+            .into_iter()
+            .map(|(k, v)| (k.to_uppercase(), (k, v)))
+            .collect()
+    }
+
+    /// The defect this fixes: the working-set raise has to use the settings the
+    /// child is actually launched with, not the launcher's own environment. A
+    /// per-launch override that disables hot-page locking in the child must
+    /// also stop the launcher's raise (and a different cap must be the cap the
+    /// raise covers), and the plan the launcher raises for is exactly the plan
+    /// the child computes from the same values.
+    #[test]
+    fn the_quota_raise_plan_is_the_childs_effective_settings() {
+        // Unset in the constructed environment: on by default, for the child
+        // and for the raise alike.
+        let default = child_env(&Choices::default());
+        let plan = child_hotlock_plan(&default);
+        assert!(plan.on(), "hot-page locking is on by default");
+        assert_eq!(plan.cap_bytes(), 512 << 20);
+        assert!(!default.contains_key("VICTORY_LOCK_HOT"));
+
+        // The reviewer's case: Extra Settings turn it off for the child, so the
+        // launcher must not raise a quota for locking that will not happen.
+        let off = child_env(&Choices {
+            extra: "VICTORY_LOCK_HOT=0".into(),
+            ..Choices::default()
+        });
+        assert_eq!(off.get("VICTORY_LOCK_HOT").map(|(_, v)| v.as_str()), Some("0"));
+        assert!(
+            !child_hotlock_plan(&off).on(),
+            "a child-side opt-out must also stop the launcher's raise"
         );
+
+        // A different cap in the child's settings is the cap the raise covers.
+        let tuned = child_env(&Choices {
+            extra: "VICTORY_LOCK_HOT=1; VICTORY_LOCK_HOT_MAX_MB=128; VICTORY_LOCK_HOT_MIN_KB=8192"
+                .into(),
+            ..Choices::default()
+        });
+        let plan = child_hotlock_plan(&tuned);
+        assert_eq!(plan.cap_bytes(), 128 << 20);
+        assert_eq!(plan.smallest_block(), 8192 << 10);
+
+        // And the plan used for the raise is equal to the plan the child's own
+        // `hotlock` computes from those same values (`plan_from` is shared).
+        let child_plan = victory_gpu::hotlock::plan_from(
+            tuned.get("VICTORY_LOCK_HOT").map(|(_, v)| v.as_str()),
+            tuned.get("VICTORY_LOCK_HOT_MAX_MB").map(|(_, v)| v.as_str()),
+            tuned.get("VICTORY_LOCK_HOT_MIN_KB").map(|(_, v)| v.as_str()),
+        );
+        assert_eq!(plan, child_plan);
+    }
+
+    /// The launcher creates the launch signal before the spawn and sets it
+    /// after the raise, so the child's wait (bounded) ends only then; this pins
+    /// the kernel object the child opens by the name it is handed.
+    #[test]
+    fn the_launch_signal_is_named_created_and_set() {
+        use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+        use windows_sys::Win32::System::Threading::OpenEventW;
+        let signal = LaunchSignal::create().expect("CreateEventW");
+        assert!(signal.name().starts_with("Local\\ReVIctoryHotlock-"));
+        let wide: Vec<u16> = signal.name().encode_utf16().chain(Some(0)).collect();
+        // SAFETY: the NUL-terminated name above; SYNCHRONIZE (0x0010_0000).
+        let opened = unsafe { OpenEventW(0x0010_0000, 0, wide.as_ptr()) };
+        assert!(!opened.is_null(), "the child opens the signal by the name it is given");
+        // Before the launcher sets it the child must not see it as signalled.
+        // SAFETY: the event handle opened above; a zero-time query.
+        assert_ne!(unsafe { WaitForSingleObject(opened, 0) }, WAIT_OBJECT_0);
+        signal.set();
+        // SAFETY: the event handle opened above; a zero-time query.
+        assert_eq!(
+            unsafe { WaitForSingleObject(opened, 0) },
+            WAIT_OBJECT_0,
+            "the launcher sets the signal once its raise is done"
+        );
+        // SAFETY: the handle opened above, closed once.
+        unsafe { CloseHandle(opened) };
     }
 }

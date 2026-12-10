@@ -419,9 +419,7 @@ pub(super) const CATALOG: &[OverrideSpec] = &[
 
 /// Looks up metadata for a known `VICTORY_*` variable (case-insensitive).
 pub(super) fn lookup(key: &str) -> Option<&'static OverrideSpec> {
-    CATALOG
-        .iter()
-        .find(|s| s.key.eq_ignore_ascii_case(key.trim()))
+    CATALOG.iter().find(|s| s.key.eq_ignore_ascii_case(key.trim()))
 }
 
 /// Parses `Choices::extra` (`KEY=VALUE; KEY2=VALUE2`) into an ordered list of
@@ -460,10 +458,7 @@ pub(super) fn format_extra(entries: &[(String, String)]) -> String {
 /// Filters `CATALOG` by optional category index (`0` = All Categories) and
 /// case-insensitive search substring against key, category, or description.
 pub(super) fn filter_catalog(query: &str, category_idx: usize) -> Vec<&'static OverrideSpec> {
-    let cat_filter = CATEGORIES
-        .get(category_idx)
-        .copied()
-        .filter(|_| category_idx > 0);
+    let cat_filter = CATEGORIES.get(category_idx).copied().filter(|_| category_idx > 0);
     let q = query.trim().to_ascii_lowercase();
     CATALOG
         .iter()
@@ -515,8 +510,7 @@ mod tests {
 
     #[test]
     fn parse_and_format_extra_roundtrip_and_deduplicate() {
-        let parsed =
-            parse_extra("VICTORY_LOD_SCALE=0.75; VICTORY_VIGNETTE=0; victory_lod_scale=0.65; junk");
+        let parsed = parse_extra("VICTORY_LOD_SCALE=0.75; VICTORY_VIGNETTE=0; victory_lod_scale=0.65; junk");
         assert_eq!(
             parsed,
             vec![
@@ -524,10 +518,7 @@ mod tests {
                 ("VICTORY_VIGNETTE".to_owned(), "0".to_owned()),
             ]
         );
-        assert_eq!(
-            format_extra(&parsed),
-            "VICTORY_LOD_SCALE=0.65; VICTORY_VIGNETTE=0"
-        );
+        assert_eq!(format_extra(&parsed), "VICTORY_LOD_SCALE=0.65; VICTORY_VIGNETTE=0");
         assert_eq!(format_extra(&[]), "");
     }
 
@@ -573,14 +564,8 @@ mod tests {
 
     #[test]
     fn custom_candidate_normalizes_and_skips_known_keys() {
-        assert_eq!(
-            custom_candidate("my_flag"),
-            Some("VICTORY_MY_FLAG".to_owned())
-        );
-        assert_eq!(
-            custom_candidate("victory_custom_1"),
-            Some("VICTORY_CUSTOM_1".to_owned())
-        );
+        assert_eq!(custom_candidate("my_flag"), Some("VICTORY_MY_FLAG".to_owned()));
+        assert_eq!(custom_candidate("victory_custom_1"), Some("VICTORY_CUSTOM_1".to_owned()));
         assert_eq!(custom_candidate("VICTORY_VIGNETTE"), None);
         assert_eq!(custom_candidate("vignette"), None);
         assert_eq!(custom_candidate("ab"), None);

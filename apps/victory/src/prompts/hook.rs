@@ -267,44 +267,37 @@ pub unsafe fn install(
         execute_frame0,
         goto_frame,
         set_play_state,
-    ) = if style == Style::Auto {
-        let create_addr = read_code_slot(offsets.create_character_instance.0)?;
-        let dtor_addr = read_code_slot(offsets.sprite_dtor.0)?;
-        let adv_addr = read_code_slot(offsets.sprite_advance_frame.0)?;
-        let f0_addr = read_code_slot(offsets.sprite_execute_frame0.0)?;
-        let goto_addr = image.code_address(offsets.sprite_goto_frame.0)?;
-        let play_addr = image.code_address(offsets.sprite_set_play_state.0)?;
-        let vtable_addr = image.base().wrapping_add(offsets.sprite_dtor.0 as usize);
-        let sprite_def_vt = image
-            .base()
-            .wrapping_add(offsets.sprite_def_vtable.0 as usize);
-        let movie_data_vt = image
-            .base()
-            .wrapping_add(offsets.movie_data_def_vtable.0 as usize);
-        let load_task_vt = image
-            .base()
-            .wrapping_add(offsets.load_task_data_vtable.0 as usize);
-        // SAFETY: all addresses were verified inside the image's code sections
-        // and match the Scaleform `AS3Support` / `GFx::Sprite` Win64 ABI.
-        unsafe {
-            (
-                Some(std::mem::transmute::<usize, CreateCharacterInstance>(
-                    create_addr,
-                )),
-                vtable_addr,
-                sprite_def_vt,
-                movie_data_vt,
-                load_task_vt,
-                Some(std::mem::transmute::<usize, SpriteDtor>(dtor_addr)),
-                Some(std::mem::transmute::<usize, AdvanceFrame>(adv_addr)),
-                Some(std::mem::transmute::<usize, ExecuteFrame0>(f0_addr)),
-                Some(std::mem::transmute::<usize, GotoFrame>(goto_addr)),
-                Some(std::mem::transmute::<usize, SetPlayState>(play_addr)),
-            )
-        }
-    } else {
-        (None, 0, 0, 0, 0, None, None, None, None, None)
-    };
+    ) =
+        if style == Style::Auto {
+            let create_addr = read_code_slot(offsets.create_character_instance.0)?;
+            let dtor_addr = read_code_slot(offsets.sprite_dtor.0)?;
+            let adv_addr = read_code_slot(offsets.sprite_advance_frame.0)?;
+            let f0_addr = read_code_slot(offsets.sprite_execute_frame0.0)?;
+            let goto_addr = image.code_address(offsets.sprite_goto_frame.0)?;
+            let play_addr = image.code_address(offsets.sprite_set_play_state.0)?;
+            let vtable_addr = image.base().wrapping_add(offsets.sprite_dtor.0 as usize);
+            let sprite_def_vt = image.base().wrapping_add(offsets.sprite_def_vtable.0 as usize);
+            let movie_data_vt = image.base().wrapping_add(offsets.movie_data_def_vtable.0 as usize);
+            let load_task_vt = image.base().wrapping_add(offsets.load_task_data_vtable.0 as usize);
+            // SAFETY: all addresses were verified inside the image's code sections
+            // and match the Scaleform `AS3Support` / `GFx::Sprite` Win64 ABI.
+            unsafe {
+                (
+                    Some(std::mem::transmute::<usize, CreateCharacterInstance>(create_addr)),
+                    vtable_addr,
+                    sprite_def_vt,
+                    movie_data_vt,
+                    load_task_vt,
+                    Some(std::mem::transmute::<usize, SpriteDtor>(dtor_addr)),
+                    Some(std::mem::transmute::<usize, AdvanceFrame>(adv_addr)),
+                    Some(std::mem::transmute::<usize, ExecuteFrame0>(f0_addr)),
+                    Some(std::mem::transmute::<usize, GotoFrame>(goto_addr)),
+                    Some(std::mem::transmute::<usize, SetPlayState>(play_addr)),
+                )
+            }
+        } else {
+            (None, 0, 0, 0, 0, None, None, None, None, None)
+        };
 
     // SAFETY: both addresses are code of the build the offsets belong to,
     // checked to lie in its code sections, and the types are those
@@ -654,8 +647,7 @@ unsafe fn read_movie_data_url(movie_data: usize, title: &Title) -> Option<UiText
         return None;
     }
     // SAFETY: `MovieDataDef (+0x40) -> LoadTaskData*`.
-    let load_task =
-        unsafe { *(movie_data.wrapping_add(MOVIE_DATA_LOAD_TASK_OFFSET) as *const usize) };
+    let load_task = unsafe { *(movie_data.wrapping_add(MOVIE_DATA_LOAD_TASK_OFFSET) as *const usize) };
     if !(0x10000..=0x0000_7FFF_FFFF_FFFF).contains(&load_task) {
         return None;
     }
@@ -897,37 +889,37 @@ extern "system" fn create_character_instance_hook(
         // SAFETY: `obj` is a freshly constructed polymorphic `DisplayObjectBase*`.
         let vtable = unsafe { *(obj as *const usize) };
         if vtable == title.sprite_vtable && unsafe { is_our_icon_sprite(obj, title) } {
-            let addr = obj.addr();
-            let movie_addr = movie_impl.addr();
-            if !LOGGED_FIRST_REG.swap(true, Ordering::Relaxed) {
-                let flags = unsafe { *(addr.wrapping_add(SPRITE_FLAGS_OFFSET) as *const u16) };
-                let depth = unsafe { *(addr.wrapping_add(0x2c) as *const i32) };
-                let cur =
-                    unsafe { *(addr.wrapping_add(SPRITE_CURRENT_FRAME_OFFSET) as *const u32) };
-                let want = victory_core::pad::prompt_device() as u32;
-                tracing::info!(
-                    kind,
-                    flags = format_args!("{flags:#06x}"),
-                    depth,
-                    cur,
-                    want,
-                    movie_impl = format_args!("{movie_addr:#x}"),
-                    "prompts: registered first live 3-frame icon sprite via CreateCharacterInstance"
-                );
-            }
-            let mut live = LIVE_SPRITES.lock().unwrap_or_else(PoisonError::into_inner);
-            if let Some(existing) = live.iter_mut().find(|e| e.sprite == addr) {
-                existing.movie_impl = movie_addr;
-                existing.last_frame = u32::MAX;
-            } else {
-                live.push(LiveSprite {
-                    sprite: addr,
-                    movie_impl: movie_addr,
-                    last_frame: u32::MAX,
-                });
-            }
-            LIVE_COUNT.store(live.len(), Ordering::Release);
-            DIRTY_SPRITES.fetch_add(1, Ordering::Release);
+                let addr = obj.addr();
+                let movie_addr = movie_impl.addr();
+                if !LOGGED_FIRST_REG.swap(true, Ordering::Relaxed) {
+                    let flags = unsafe { *(addr.wrapping_add(SPRITE_FLAGS_OFFSET) as *const u16) };
+                    let depth = unsafe { *(addr.wrapping_add(0x2c) as *const i32) };
+                    let cur =
+                        unsafe { *(addr.wrapping_add(SPRITE_CURRENT_FRAME_OFFSET) as *const u32) };
+                    let want = victory_core::pad::prompt_device() as u32;
+                    tracing::info!(
+                        kind,
+                        flags = format_args!("{flags:#06x}"),
+                        depth,
+                        cur,
+                        want,
+                        movie_impl = format_args!("{movie_addr:#x}"),
+                        "prompts: registered first live 3-frame icon sprite via CreateCharacterInstance"
+                    );
+                }
+                let mut live = LIVE_SPRITES.lock().unwrap_or_else(PoisonError::into_inner);
+                if let Some(existing) = live.iter_mut().find(|e| e.sprite == addr) {
+                    existing.movie_impl = movie_addr;
+                    existing.last_frame = u32::MAX;
+                } else {
+                    live.push(LiveSprite {
+                        sprite: addr,
+                        movie_impl: movie_addr,
+                        last_frame: u32::MAX,
+                    });
+                }
+                LIVE_COUNT.store(live.len(), Ordering::Release);
+                DIRTY_SPRITES.fetch_add(1, Ordering::Release);
         }
     }
     obj

@@ -13,7 +13,8 @@ use windows_sys::Win32::System::Memory::{
 };
 
 /// Verified build SHA-256 of `game_scarlett_master.exe` (Series 1.0.2.1).
-const SUPPORTED_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
+const SUPPORTED_BUILD: &str =
+    "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
 
 // Verified RVAs (base 0x140000000):
 /// `DAT_147453f10`: non-null while `xg:/xbs_splash.png` loading bar is drawn;
@@ -87,8 +88,9 @@ fn is_readable_ptr(addr: usize, len: usize) -> bool {
     if (prot & (PAGE_NOACCESS | PAGE_GUARD)) != 0 {
         return false;
     }
-    let readable =
-        (prot & (PAGE_READONLY | PAGE_READWRITE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE)) != 0;
+    let readable = (prot
+        & (PAGE_READONLY | PAGE_READWRITE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE))
+        != 0;
     if !readable {
         return false;
     }
@@ -120,8 +122,8 @@ impl Snapshot {
 /// [`SUPPORTED_BUILD`].
 unsafe fn sample(base: usize) -> Snapshot {
     let splash_addr = base + RVA_SPLASH_TEX;
-    let splash_open =
-        is_readable_ptr(splash_addr, 8) && unsafe { *(splash_addr as *const usize) } != 0;
+    let splash_open = is_readable_ptr(splash_addr, 8)
+        && unsafe { *(splash_addr as *const usize) } != 0;
 
     let mgr_ptr_addr = base + RVA_GLOBAL_UI_APP_MGR;
     if !is_readable_ptr(mgr_ptr_addr, 8) {
@@ -156,20 +158,14 @@ unsafe fn sample(base: usize) -> Snapshot {
     let is_active: IsUiAppActiveFn = unsafe { std::mem::transmute(base + RVA_IS_UI_APP_ACTIVE) };
     let get_state: GetUiAppStateFn = unsafe { std::mem::transmute(base + RVA_GET_UI_APP_STATE) };
 
-    let boot_active =
-        unsafe { is_active(entries_ptr as *const c_void, count, HASH_BOOT_FLOW) } != 0;
+    let boot_active = unsafe { is_active(entries_ptr as *const c_void, count, HASH_BOOT_FLOW) } != 0;
     let settings_active =
         unsafe { is_active(entries_ptr as *const c_void, count, HASH_SETTINGS_MENU) } != 0;
 
     let mut boot_state: u32 = 0;
     if boot_active {
         unsafe {
-            get_state(
-                entries_ptr as *const c_void,
-                count,
-                &mut boot_state,
-                HASH_BOOT_FLOW,
-            );
+            get_state(entries_ptr as *const c_void, count, &mut boot_state, HASH_BOOT_FLOW);
         }
     }
 
@@ -192,10 +188,7 @@ pub(crate) unsafe fn start(base: usize, build_hash: &str) {
         return;
     }
     if build_hash != SUPPORTED_BUILD {
-        tracing::debug!(
-            build = build_hash,
-            "boot_screen: build hash not matched; welcome logo disabled"
-        );
+        tracing::debug!(build = build_hash, "boot_screen: build hash not matched; welcome logo disabled");
         return;
     }
     tracing::info!("boot_screen: welcome logo watcher started (VICTORY_BOOT_LOGO=0 disables)");
@@ -264,49 +257,13 @@ mod tests {
             boot_state: STATE_INITIAL_INTERACTION,
         };
         assert!(iis.show_welcome());
-        assert!(
-            !Snapshot {
-                splash_open: true,
-                ..iis
-            }
-            .show_welcome()
-        );
-        assert!(
-            !Snapshot {
-                boot_active: false,
-                ..iis
-            }
-            .show_welcome()
-        );
-        assert!(
-            !Snapshot {
-                settings_active: true,
-                ..iis
-            }
-            .show_welcome()
-        );
-        assert!(
-            !Snapshot {
-                boot_state: 0,
-                ..iis
-            }
-            .show_welcome()
-        );
+        assert!(!Snapshot { splash_open: true, ..iis }.show_welcome());
+        assert!(!Snapshot { boot_active: false, ..iis }.show_welcome());
+        assert!(!Snapshot { settings_active: true, ..iis }.show_welcome());
+        assert!(!Snapshot { boot_state: 0, ..iis }.show_welcome());
         // `boot_flow` root state (pre-IIS init & .bik intro movie after pressing A).
-        assert!(
-            !Snapshot {
-                boot_state: HASH_BOOT_FLOW,
-                ..iis
-            }
-            .show_welcome()
-        );
+        assert!(!Snapshot { boot_state: HASH_BOOT_FLOW, ..iis }.show_welcome());
         // Calibration / other boot_flow screens.
-        assert!(
-            !Snapshot {
-                boot_state: 0x20e5_8783,
-                ..iis
-            }
-            .show_welcome()
-        );
+        assert!(!Snapshot { boot_state: 0x20e5_8783, ..iis }.show_welcome());
     }
 }

@@ -586,8 +586,21 @@ physical memory: big blocks of 4 MiB and more from our own `VirtualAlloc` alloca
 large maps, tables and destination buffers our code makes). Before the first
 `VirtualLock` it raises the process's working-set quota to cover the cap; a block's pages
 are unlocked just before the block is given back to the system, and a block kept for
-reuse keeps its pages. When the switch is unset the run is unchanged (the switch is
-read once, at the first big block; after that the allocator sees a cached "off").
+reuse keeps its pages. The switch is read once, at the first big block; after that the
+allocator sees a cached plan.
+
+The raise is a launcher job, and it follows the **child's** settings: the launcher
+decides the plan from the environment it constructs for the run (the launch settings,
+including `VICTORY_LOCK_HOT_MAX_MB`/`_MIN_KB` typed into Extra Settings), never from the
+launcher's own process environment, so a per-launch opt-out also stops the raise (and a
+different cap is the cap raised for). The order is deterministic instead of
+scheduling-dependent: the launcher creates a named event before the spawn, raises the
+child's quota with `SetProcessWorkingSetSizeEx` from outside (the child's own raise is
+refused on this host with `ERROR_PRIVILEGE_NOT_HELD`), and only then sets the event; the
+child names that event in `VICTORY_HOTLOCK_SIGNAL`, waits for it (bounded, 2 s) before
+its first `VirtualLock`, and reads the raised minimum it left. A launch that already has
+a raised quota locks directly, and one started another way (no signal named) keeps the
+old bounded poll plus the external helper fallback.
 
 What it does *not* do, by design in this first slice:
 
@@ -609,8 +622,11 @@ What it does *not* do, by design in this first slice:
 - **No huge pages yet:** these are 4 KiB pages pinned with `VirtualLock`. Large pages
   (`VirtualAlloc2` with `MEM_LARGE_PAGES`) are a later slice.
 
-**Measurement (A/B owed).** No improvement is claimed yet, and none of this is on by
-default. Measure it on the same build, the same route (`VICTORY_BENCH_HEADING` fixed;
+**Measurement (A/B owed).** No improvement is claimed yet: the switch stays on by
+default (opt-out) only because the default-on rule asks for that, and the draft PR is
+held until an independent A/B confirms it. Whether hot-page locking should stay on by
+default at all is an **open policy question** — it is not settled by the data so far.
+Measure it on the same build, the same route (`VICTORY_BENCH_HEADING` fixed;
 `VICTORY_BENCH=builtin:cruise` or a saved `[[spot]]` file), once with
 `VICTORY_LOCK_HOT=0` and once with `=1`: page faults a second are logged while each spot
 runs (`BENCH_FAULTS`), and each spot's `BENCH_SPOT_END` and final `BENCH_SCORECARD` line
@@ -619,6 +635,17 @@ frame-time tail (`gt50`, `gt100`, `max_ms`, `p95`/`p99`). The claim to earn is *
 average fps with fewer faults per second and no worse tail at the same draw-matched
 spot**; `copystat`'s periodic line carries the same fault rate plus the locked/refused
 counters (`hot pages locked`).
+
+**Fault metric caveat (hard vs soft).** `PageFaultCount` (and the Process object's
+`Page Faults/sec`) counts **soft and hard faults together**, and Windows exposes no
+cheap per-process hard-fault-only counter: the only one,
+`SYSTEM_PROCESS_INFORMATION.HardFaultCount`, needs a system-wide
+`NtQuerySystemInformation` enumeration, which this build does not read per spot. So a
+drop in `faults_per_s` can be fewer soft faults (working-set touches) and does not by
+itself prove avoided paging: the verdict has to pair it with the frame-time tail at the
+same draw-matched spot, and — if paging is the question — with the system's
+`Memory\Pages Input/sec` or an ETW page-fault trace. The logs say the combined scope
+explicitly rather than faking a split.
 
 ---
 

@@ -194,9 +194,7 @@ pub(crate) struct Glyph {
 /// from the player's layout ([`use_printed_letters`]) when it is known.
 fn key_label(virtual_key: u8) -> Option<&'static str> {
     let letter = match virtual_key {
-        b'A'..=b'Z' => PRINTED.get().map_or(virtual_key, |printed| {
-            printed[usize::from(virtual_key - b'A')]
-        }),
+        b'A'..=b'Z' => PRINTED.get().map_or(virtual_key, |printed| printed[usize::from(virtual_key - b'A')]),
         _ => virtual_key,
     };
     victory_core::bindings::key_label(letter)
@@ -597,8 +595,7 @@ pub(crate) fn auto_movie(
         extra_shapes.push(body.with_id(fresh));
     }
 
-    let mut sprite_frames: HashMap<u16, Vec<Vec<(Depth, u16)>>> =
-        HashMap::with_capacity(icons.len());
+    let mut sprite_frames: HashMap<u16, Vec<Vec<(Depth, u16)>>> = HashMap::with_capacity(icons.len());
     for icon in &icons {
         let frame1: Vec<(Depth, u16)> = icon
             .shapes
@@ -765,9 +762,7 @@ mod tests {
         DEFINE_SHAPE_3, PLACE_OBJECT_3, SHOW_FRAME, icon_movie, known_icons, mask, parts, picture,
         place, tag,
     };
-    use super::{
-        Glyph, ICONS, Refusal, controls, icon_number, input_labels, key_caps, key_label, label,
-    };
+    use super::{Glyph, ICONS, Refusal, controls, icon_number, input_labels, key_caps, key_label, label};
 
     #[test]
     fn look_prompts_match_the_stock_controls() {
@@ -1174,18 +1169,9 @@ mod tests {
             (PadControl::X, vec![0x20]),
             (PadControl::Y, vec![b'5']),
         ];
-        assert_eq!(
-            labels_for(Some(&bound), &[PadControl::A]),
-            Some(vec!["Shift"])
-        );
-        assert_eq!(
-            labels_for(Some(&bound), &[PadControl::RightTrigger]),
-            Some(vec!["LMB"])
-        );
-        assert_eq!(
-            labels_for(Some(&bound), &[PadControl::X, PadControl::Y]),
-            Some(vec!["Space", "5"])
-        );
+        assert_eq!(labels_for(Some(&bound), &[PadControl::A]), Some(vec!["Shift"]));
+        assert_eq!(labels_for(Some(&bound), &[PadControl::RightTrigger]), Some(vec!["LMB"]));
+        assert_eq!(labels_for(Some(&bound), &[PadControl::X, PadControl::Y]), Some(vec!["Space", "5"]));
         // Not bound (the right stick is the mouse): the gamepad picture stays.
         assert_eq!(labels_for(Some(&bound), &[PadControl::RightStickUp]), None);
         // Without bindings, the stand-in pad's keys.

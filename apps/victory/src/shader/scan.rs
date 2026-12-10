@@ -54,19 +54,13 @@ impl FileScan {
             Ok(metadata) => metadata.len(),
             Err(error) => {
                 self.metadata_errors += 1;
-                self.problem(format_args!(
-                    "reading metadata for {}: {error}",
-                    path.display()
-                ));
+                self.problem(format_args!("reading metadata for {}: {error}", path.display()));
                 return None;
             }
         };
         if size > self.limit {
             self.over_limit += 1;
-            self.detail(format_args!(
-                "skipping large file {} ({size} bytes)",
-                path.display()
-            ));
+            self.detail(format_args!("skipping large file {} ({size} bytes)", path.display()));
             return None;
         }
         match fs::read(path) {
@@ -106,11 +100,7 @@ impl fmt::Display for FileScan {
                 0 => format!("{} bytes", self.limit),
                 gb => format!("{gb} GB"),
             };
-            write!(
-                f,
-                "; {} large archives skipped, over {limit} each (normal)",
-                self.over_limit
-            )?;
+            write!(f, "; {} large archives skipped, over {limit} each (normal)", self.over_limit)?;
         }
         let errors = self.walk_errors + self.metadata_errors + self.read_errors;
         if errors > 0 {
@@ -149,17 +139,17 @@ mod tests {
         let files: std::collections::BTreeMap<_, _> = scan.files(root.path()).collect();
         assert_eq!(files[&full], b"abcd");
         assert!(files[&empty].is_empty());
-        assert_eq!(summary(&scan), "file scan: 2 files read");
+        assert_eq!(
+            summary(&scan),
+            "file scan: 2 files read"
+        );
     }
 
     #[test]
     fn the_limit_is_said_in_gigabytes() {
         let mut scan = FileScan::new(2 << 30, false);
         (scan.files_read, scan.over_limit) = (9, 16);
-        assert_eq!(
-            summary(&scan),
-            "file scan: 9 files read; 16 large archives skipped, over 2 GB each (normal)"
-        );
+        assert_eq!(summary(&scan), "file scan: 9 files read; 16 large archives skipped, over 2 GB each (normal)");
     }
 
     #[test]
@@ -167,7 +157,10 @@ mod tests {
         let root = tempdir().unwrap();
         let mut scan = FileScan::new(4, false);
         assert_eq!(scan.files(root.path()).count(), 0);
-        assert_eq!(summary(&scan), "file scan: 0 files read");
+        assert_eq!(
+            summary(&scan),
+            "file scan: 0 files read"
+        );
     }
 
     #[test]

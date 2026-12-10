@@ -8,9 +8,7 @@ use windows_sys::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPAR
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::{EM_SETCUEBANNER, EM_SETLIMITTEXT, EM_SETSEL};
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    EnableWindow, SetFocus, VK_ESCAPE, VK_RETURN,
-};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus, VK_ESCAPE, VK_RETURN};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use super::wide;
@@ -48,13 +46,7 @@ static DIALOG: Mutex<Option<DialogState>> = Mutex::new(None);
 fn edit_text(hwnd: HWND) -> String {
     let mut buf = vec![0u16; 256];
     // SAFETY: child EDIT control of our modal dialog.
-    let n = unsafe {
-        GetWindowTextW(
-            GetDlgItem(hwnd, ID_EDIT),
-            buf.as_mut_ptr(),
-            buf.len() as i32,
-        )
-    };
+    let n = unsafe { GetWindowTextW(GetDlgItem(hwnd, ID_EDIT), buf.as_mut_ptr(), buf.len() as i32) };
     String::from_utf16_lossy(&buf[..n.max(0) as usize])
 }
 
@@ -66,11 +58,7 @@ fn try_submit(hwnd: HWND) {
         match victory_hle::profiles::validate_name(&raw) {
             Err(e) => Err(e),
             Ok(clean) => {
-                if state
-                    .existing
-                    .iter()
-                    .any(|p| p.eq_ignore_ascii_case(&clean))
-                {
+                if state.existing.iter().any(|p| p.eq_ignore_ascii_case(&clean)) {
                     Err(format!("A profile named \"{clean}\" already exists."))
                 } else {
                     Ok((clean, state.show_copy))
@@ -87,10 +75,7 @@ fn try_submit(hwnd: HWND) {
                 false
             };
             if let Some(state) = DIALOG.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-                state.result = Some(PromptResult {
-                    name: clean,
-                    copy_current,
-                });
+                state.result = Some(PromptResult { name: clean, copy_current });
                 state.done = true;
             }
             // SAFETY: closes our modal window cleanly.
@@ -99,12 +84,7 @@ fn try_submit(hwnd: HWND) {
         Err(msg) => {
             // SAFETY: NUL-terminated warning message over our modal dialog.
             unsafe {
-                MessageBoxW(
-                    hwnd,
-                    wide(&msg).as_ptr(),
-                    wide("Save Profile").as_ptr(),
-                    MB_OK | MB_ICONWARNING,
-                );
+                MessageBoxW(hwnd, wide(&msg).as_ptr(), wide("Save Profile").as_ptr(), MB_OK | MB_ICONWARNING);
                 SetFocus(GetDlgItem(hwnd, ID_EDIT));
             }
         }
@@ -117,14 +97,7 @@ unsafe extern "system" fn dlg_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
             static BG_BRUSH: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
             // SAFETY: GDI DC provided by Windows for painting our dialog controls.
             unsafe {
-                SetTextColor(
-                    w as HDC,
-                    colour(if msg == WM_CTLCOLORSTATIC {
-                        SUB_RGB
-                    } else {
-                        INK_RGB
-                    }),
-                );
+                SetTextColor(w as HDC, colour(if msg == WM_CTLCOLORSTATIC { SUB_RGB } else { INK_RGB }));
                 SetBkColor(w as HDC, colour(BG_RGB));
                 *BG_BRUSH.get_or_init(|| CreateSolidBrush(colour(BG_RGB)) as usize) as LRESULT
             }
@@ -256,38 +229,8 @@ pub(super) fn prompt(
             return None;
         }
 
-        let font = CreateFontW(
-            -15,
-            0,
-            0,
-            0,
-            400,
-            0,
-            0,
-            0,
-            1,
-            0,
-            0,
-            5,
-            0,
-            wide("Segoe UI").as_ptr(),
-        );
-        let font_bold = CreateFontW(
-            -14,
-            0,
-            0,
-            0,
-            600,
-            0,
-            0,
-            0,
-            1,
-            0,
-            0,
-            5,
-            0,
-            wide("Segoe UI").as_ptr(),
-        );
+        let font = CreateFontW(-15, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, wide("Segoe UI").as_ptr());
+        let font_bold = CreateFontW(-14, 0, 0, 0, 600, 0, 0, 0, 1, 0, 0, 5, 0, wide("Segoe UI").as_ptr());
 
         let lbl = CreateWindowExW(
             0,
@@ -320,18 +263,8 @@ pub(super) fn prompt(
             null(),
         );
         SendMessageW(edit, WM_SETFONT, font as usize, 1);
-        SendMessageW(
-            edit,
-            EM_SETLIMITTEXT,
-            victory_hle::profiles::MAX_NAME_LEN,
-            0,
-        );
-        SendMessageW(
-            edit,
-            EM_SETCUEBANNER,
-            1,
-            wide("e.g. Testing, Story, Modded").as_ptr() as isize,
-        );
+        SendMessageW(edit, EM_SETLIMITTEXT, victory_hle::profiles::MAX_NAME_LEN, 0);
+        SendMessageW(edit, EM_SETCUEBANNER, 1, wide("e.g. Testing, Story, Modded").as_ptr() as isize);
 
         let btn_y = if let Some(label) = copy_label {
             let chk = CreateWindowExW(

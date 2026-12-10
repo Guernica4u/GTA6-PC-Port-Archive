@@ -14,11 +14,7 @@ const BASE: Set = &[
     ("VICTORY_FRAME_INTERVAL_MS", "33.333"),
 ];
 const SAFE: Set = &[("VICTORY_UNDER_WIDE", "0"), ("VICTORY_LAND_ECHO", "0")];
-const NOT_SAFE: Set = &[
-    ("VICTORY_THIN", "1"),
-    ("VICTORY_JOIN_PARTS", "8"),
-    ("VICTORY_UPLOAD_AHEAD", "1"),
-];
+const NOT_SAFE: Set = &[("VICTORY_THIN", "1"), ("VICTORY_JOIN_PARTS", "8"), ("VICTORY_UPLOAD_AHEAD", "1")];
 const RAY_TRACING: Set = &[("VICTORY_HW_RT", "1")];
 const BORDERLESS: Set = &[("VICTORY_BORDERLESS", "1")];
 /// HDR10 output whenever Windows HDR is on for the game's monitor; with it
@@ -28,10 +24,7 @@ const SKIP_INTRO: Set = &[("VICTORY_SKIP_BINK", "intro")];
 const FRAMEGEN: Set = &[("VICTORY_FSR_FRAMEGEN", "1")];
 const DLSS: Set = &[("VICTORY_DLSS", "1")];
 const NO_DLSS: Set = &[("VICTORY_DLSS", "0")];
-const DLSS_FRAMEGEN: Set = &[
-    ("VICTORY_DLSS_FRAMEGEN", "1"),
-    ("VICTORY_FSR_FRAMEGEN", "0"),
-];
+const DLSS_FRAMEGEN: Set = &[("VICTORY_DLSS_FRAMEGEN", "1"), ("VICTORY_FSR_FRAMEGEN", "0")];
 const NO_DLSS_FRAMEGEN: Set = &[("VICTORY_DLSS_FRAMEGEN", "0")];
 const FAST: Set = &[
     ("VICTORY_PORT_GUARD", "1"),
@@ -117,28 +110,16 @@ const PC_QUALITY: Set = &[
     ("VICTORY_SMALL_CULL", "1.35"),
     ("VICTORY_LOD_SCALE", "0.85"),
 ];
-const FAST_SOFT: Set = &[
-    ("VICTORY_INDIRECT_BATCH_WIDE", "1"),
-    ("VICTORY_CLAMP_SCAN", "1"),
-    ("VICTORY_JOIN_SEND", "1"),
-];
+const FAST_SOFT: Set =
+    &[("VICTORY_INDIRECT_BATCH_WIDE", "1"), ("VICTORY_CLAMP_SCAN", "1"), ("VICTORY_JOIN_SEND", "1")];
 /// The script's `-Cbv` and `-Memory`, which the launcher does not offer.
 #[cfg(test)]
 const CBV: Set = &[("VICTORY_PORT_CBV", "1")];
-const STREAM: Set = &[
-    ("VICTORY_TITLE_STREAM_RING", "32"),
-    ("VICTORY_TITLE_TEX_JOB_CAPS", "2"),
-];
-const SOFT: Set = &[
-    ("VICTORY_SOFT_PAGES", "1"),
-    ("VICTORY_SOFT_TITLE_MAPS", "2"),
-    ("VICTORY_SOFT_WRITE_PAGES", "1"),
-];
+const STREAM: Set = &[("VICTORY_TITLE_STREAM_RING", "32"), ("VICTORY_TITLE_TEX_JOB_CAPS", "2")];
+const SOFT: Set =
+    &[("VICTORY_SOFT_PAGES", "1"), ("VICTORY_SOFT_TITLE_MAPS", "2"), ("VICTORY_SOFT_WRITE_PAGES", "1")];
 #[cfg(test)]
-const MEMORY: Set = &[
-    ("VICTORY_POOL_BLOCK_MB", "32"),
-    ("VICTORY_POOL_EVACUATE", "1"),
-];
+const MEMORY: Set = &[("VICTORY_POOL_BLOCK_MB", "32"), ("VICTORY_POOL_EVACUATE", "1")];
 /// Of a diagnostics build, with and without the fast set.
 const DRED: &str = "VICTORY_D3D12_DRED";
 
@@ -222,12 +203,8 @@ pub(super) const PROFILES: [(&str, &str); 6] = [
     ("ultra-performance", "Ultra Performance (720p to 4K)"),
     ("native", "Native (100% Native AA)"),
 ];
-pub(super) const CAPS: [(&str, &str); 4] = [
-    ("33.333", "30 fps"),
-    ("25.000", "40 fps"),
-    ("16.667", "60 fps"),
-    ("0.000", "Uncapped"),
-];
+pub(super) const CAPS: [(&str, &str); 4] =
+    [("33.333", "30 fps"), ("25.000", "40 fps"), ("16.667", "60 fps"), ("0.000", "Uncapped")];
 /// Output resolution presets offered in the Graphics tab (`key`, `label`).
 /// Empty key (`""`) leaves the title at stock 4K (`3840x2160`) without patching
 /// `VICTORY_OUTPUT`; `"native"` resolves the primary monitor's exact size.
@@ -289,14 +266,11 @@ pub(super) fn logical_cpus() -> usize {
 pub(super) fn threads_for(idx: usize, logical: usize) -> (usize, usize) {
     let n = logical.max(2);
     match idx {
-        1 => ((n * 3 / 8).clamp(2, 8), (n / 5).clamp(1, 4)), // Low
-        2 => ((n / 2).clamp(3, 12), (n / 4).clamp(2, 6)),    // Medium
-        3 => ((n * 3 / 4).clamp(4, 24), (n * 3 / 8).clamp(2, 10)), // High
-        4 => (n.clamp(4, 32), (n / 2).clamp(2, 12)),         // Max
-        _ => (
-            victory_gpu::list::default_thin_threads(n),
-            (n / 3).clamp(2, 10),
-        ), // Auto
+        1 => ((n * 3 / 8).clamp(2, 8), (n / 5).clamp(1, 4)),        // Low
+        2 => ((n / 2).clamp(3, 12), (n / 4).clamp(2, 6)),           // Medium
+        3 => ((n * 3 / 4).clamp(4, 24), (n * 3 / 8).clamp(2, 10)),  // High
+        4 => (n.clamp(4, 32), (n / 2).clamp(2, 12)),                // Max
+        _ => (victory_gpu::list::default_thin_threads(n), (n / 3).clamp(2, 10)), // Auto
     }
 }
 
@@ -432,10 +406,8 @@ pub(super) fn lines(text: &str) -> BTreeMap<String, String> {
 
 /// `text` with `key` set to `value`, its other lines as they are.
 pub(super) fn with_line(text: &str, key: &str, value: &str) -> String {
-    let mut out: Vec<&str> = text
-        .lines()
-        .filter(|l| l.split_once('=').is_none_or(|(k, _)| k.trim() != key))
-        .collect();
+    let mut out: Vec<&str> =
+        text.lines().filter(|l| l.split_once('=').is_none_or(|(k, _)| k.trim() != key)).collect();
     let line = format!("{key}={value}");
     out.push(&line);
     out.join("\n") + "\n"
@@ -505,9 +477,7 @@ impl Choices {
         c.skip_intro = on("skip_intro", c.skip_intro);
         c.prepare = on("prepare", c.prepare);
         if let Some(key) = own.get("prompts")
-            && let Some(pos) = PROMPT_STYLES
-                .iter()
-                .position(|(k, _)| k.eq_ignore_ascii_case(key))
+            && let Some(pos) = PROMPT_STYLES.iter().position(|(k, _)| k.eq_ignore_ascii_case(key))
         {
             c.prompts = pos;
         }
@@ -515,19 +485,13 @@ impl Choices {
         c.phone_youtube = on("phone_youtube", c.phone_youtube);
         c.save_profile = own.get("save_profile").cloned().unwrap_or_default();
         c.shader_pack_prompted = on("shader_pack_prompted", c.shader_pack_prompted);
-        c.shader_pack_dismissed = own
-            .get("shader_pack_dismissed")
-            .cloned()
-            .unwrap_or_default();
+        c.shader_pack_dismissed = own.get("shader_pack_dismissed").cloned().unwrap_or_default();
         if let Some(profile) = menu.get("fsr_profile") {
             c.fsr = PROFILES.iter().position(|(k, _)| k == profile).unwrap_or(0);
         }
         c.fsr4 = menu.get("fsr_version").map_or(c.fsr4, |v| v == "4");
         c.framegen = menu.get("fsr_framegen").map_or(c.framegen, |v| v == "1");
-        if let Some(cap) = menu
-            .get("frame_interval_ms")
-            .filter(|v| v.parse::<f64>().is_ok())
-        {
+        if let Some(cap) = menu.get("frame_interval_ms").filter(|v| v.parse::<f64>().is_ok()) {
             c.cap = cap.clone();
         }
         c
@@ -541,9 +505,7 @@ impl Choices {
             2..=6 => self.dlss_fg.to_string(),
             _ => "0".to_owned(),
         };
-        let threads = THREAD_PROFILES
-            .get(self.threads)
-            .map_or("auto", |(k, _)| *k);
+        let threads = THREAD_PROFILES.get(self.threads).map_or("auto", |(k, _)| *k);
         let prompts = PROMPT_STYLES.get(self.prompts).map_or("", |(k, _)| *k);
         let hdr_peak = HDR_PEAKS.get(self.hdr_peak).map_or("", |(k, _)| *k);
         let all = [
@@ -580,9 +542,7 @@ impl Choices {
             ("shader_pack_dismissed", self.shader_pack_dismissed.as_str()),
             ("extra", self.extra.as_str()),
         ];
-        all.iter()
-            .map(|(k, v)| format!("{k}={}\n", v.replace(['\r', '\n'], " ")))
-            .collect()
+        all.iter().map(|(k, v)| format!("{k}={}\n", v.replace(['\r', '\n'], " "))).collect()
     }
 
     /// The menu's file with what both can change.
@@ -667,19 +627,13 @@ impl Choices {
         }
         // (Named always, so what the menu saved for a next start does not
         // go before what is chosen here.)
-        set(
-            "VICTORY_FSR_4K",
-            if fsr_on { PROFILES[self.fsr].0 } else { "0" },
-        );
+        set("VICTORY_FSR_4K", if fsr_on { PROFILES[self.fsr].0 } else { "0" });
         set("VICTORY_FSR_VERSION", if self.fsr4 { "4" } else { "3" });
         if !fsr_fg_on {
             set("VICTORY_FSR_FRAMEGEN", "0");
         }
         if dlss_fg_on {
-            set(
-                "VICTORY_DLSS_FG_MULT",
-                &self.dlss_fg.clamp(2, 6).to_string(),
-            );
+            set("VICTORY_DLSS_FG_MULT", &self.dlss_fg.clamp(2, 6).to_string());
         }
         if self.framegen_3 {
             set("VICTORY_FRAMEGEN_VERSION", "3");
@@ -756,11 +710,7 @@ pub(super) fn extra(text: &str) -> BTreeMap<String, String> {
         .flat_map(one_line_settings)
         .filter_map(|part| part.split_once('='))
         .map(|(k, v)| (k.trim().to_uppercase(), unquoted(v.trim()).to_owned()))
-        .filter(|(k, _)| {
-            k.strip_prefix("VICTORY_").is_some_and(|n| {
-                !n.is_empty() && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-            })
-        })
+        .filter(|(k, _)| k.strip_prefix("VICTORY_").is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')))
         .collect()
 }
 
@@ -769,11 +719,8 @@ pub(super) fn extra(text: &str) -> BTreeMap<String, String> {
 /// path) stays whole unless a setting name follows a blank inside it.
 fn one_line_settings(part: &str) -> Vec<&str> {
     let starts_setting = |rest: &str| {
-        let Some((name, _)) = rest.split_once('=') else {
-            return false;
-        };
-        name.get(..8)
-            .is_some_and(|p| p.eq_ignore_ascii_case("VICTORY_"))
+        let Some((name, _)) = rest.split_once('=') else { return false };
+        name.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("VICTORY_"))
             && name.len() > 8
             && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
     };
@@ -806,23 +753,12 @@ mod tests {
     /// Every `VICTORY_NAME = 'value'` of play.ps1's code.
     fn script() -> std::collections::BTreeSet<(String, String)> {
         let text = include_str!("../../../../scripts/play.ps1");
-        let code: String = text
-            .lines()
-            .filter(|l| !l.trim_start().starts_with('#'))
-            .map(|l| format!("{l}\n"))
-            .collect();
+        let code: String = text.lines().filter(|l| !l.trim_start().starts_with('#')).map(|l| format!("{l}\n")).collect();
         let mut out = std::collections::BTreeSet::new();
         for part in code.split("VICTORY_").skip(1) {
-            let name: String = part
-                .chars()
-                .take_while(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || *c == '_')
-                .collect();
+            let name: String = part.chars().take_while(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || *c == '_').collect();
             let rest = part[name.len()..].trim_start();
-            if let Some(value) = rest
-                .strip_prefix('=')
-                .map(str::trim_start)
-                .and_then(|r| r.strip_prefix('\''))
-            {
+            if let Some(value) = rest.strip_prefix('=').map(str::trim_start).and_then(|r| r.strip_prefix('\'')) {
                 let value = value.split('\'').next().unwrap_or("");
                 out.insert((format!("VICTORY_{name}"), value.to_owned()));
             }
@@ -833,29 +769,7 @@ mod tests {
     #[test]
     fn the_settings_are_those_of_the_script() {
         let mut ours: std::collections::BTreeSet<(String, String)> = [
-            BASE,
-            SAFE,
-            NOT_SAFE,
-            RAY_TRACING,
-            PC_QUALITY,
-            BORDERLESS,
-            HDR,
-            SKIP_INTRO,
-            FRAMEGEN,
-            DLSS,
-            NO_DLSS,
-            DLSS_FRAMEGEN,
-            NO_DLSS_FRAMEGEN,
-            FAST,
-            FAST_SOFT,
-            GPU_OPT,
-            GPU_OPT_NO_RT,
-            NVIDIA,
-            NO_NVIDIA,
-            CBV,
-            STREAM,
-            SOFT,
-            MEMORY,
+            BASE, SAFE, NOT_SAFE, RAY_TRACING, PC_QUALITY, BORDERLESS, HDR, SKIP_INTRO, FRAMEGEN, DLSS, NO_DLSS, DLSS_FRAMEGEN, NO_DLSS_FRAMEGEN, FAST, FAST_SOFT, GPU_OPT, GPU_OPT_NO_RT, NVIDIA, NO_NVIDIA, CBV, STREAM, SOFT, MEMORY,
         ]
         .iter()
         .flat_map(|set| set.iter().map(|&(k, v)| (k.to_owned(), v.to_owned())))
@@ -908,17 +822,12 @@ mod tests {
             extra: "VICTORY_A=1; VICTORY_B=2=3".into(),
         };
         let menu = c.menu("cheats=1\nfsr_profile=quality\n");
-        assert!(
-            menu.contains("cheats=1\n"),
-            "the menu's other settings stay: {menu}"
-        );
+        assert!(menu.contains("cheats=1\n"), "the menu's other settings stay: {menu}");
         assert_eq!(Choices::read(&c.own(), &menu), c);
         assert_eq!(Choices::read("", ""), Choices::default());
         // Auto-detect enables NVIDIA mode, DLSS, DLSS FG (2x), and safe in-place on NVIDIA GPUs.
         let nv = Choices::read_for("", "", Some(GpuVendor::Nvidia));
-        assert!(
-            nv.nvidia && !nv.fsr4 && nv.dlss && nv.dlss_fg == 2 && nv.framegen_3 && nv.inplace == 0
-        );
+        assert!(nv.nvidia && !nv.fsr4 && nv.dlss && nv.dlss_fg == 2 && nv.framegen_3 && nv.inplace == 0);
         let nv_env = nv.settings(false);
         assert_eq!(nv_env["VICTORY_NVIDIA"], "1");
         assert_eq!(nv_env["VICTORY_MESH_SPLIT"], "1");
@@ -937,10 +846,7 @@ mod tests {
         assert_eq!(nv_env["VICTORY_WC_NO_BACK"], "1");
         assert_eq!(nv_env["VICTORY_WC_NO_BACK_MIN_KB"], "1024");
         assert_eq!(nv_env["VICTORY_NONCOHERENT_NO_BACK"], "1");
-        assert_eq!(
-            nv_env["VICTORY_LEAVE_OUT"],
-            "02384a60fda6f2d0,731a39171b568298"
-        );
+        assert_eq!(nv_env["VICTORY_LEAVE_OUT"], "02384a60fda6f2d0,731a39171b568298");
         assert!(!nv_env.contains_key("VICTORY_INDIRECT_CLAMP"));
         assert_eq!(nv_env["VICTORY_FRAMEGEN_VERSION"], "3");
         assert_eq!(nv_env["VICTORY_FSR_VERSION"], "3");
@@ -948,12 +854,7 @@ mod tests {
         assert_eq!(nv_env["VICTORY_DLSS_FRAMEGEN"], "0");
         assert!(!nv_env.contains_key("VICTORY_INPLACE"));
         // With a 4K upscaling profile and frame generation enabled on NVIDIA, DLSS + DLSS FG activate.
-        let nv_dlss = Choices {
-            fsr: 1,
-            framegen: true,
-            dlss_fg: 4,
-            ..nv
-        };
+        let nv_dlss = Choices { fsr: 1, framegen: true, dlss_fg: 4, ..nv };
         let nv_dlss_env = nv_dlss.settings(false);
         assert_eq!(nv_dlss_env["VICTORY_FSR_4K"], "quality");
         assert_eq!(nv_dlss_env["VICTORY_DLSS"], "1");
@@ -968,19 +869,8 @@ mod tests {
         assert!(!amd_saved_on.nvidia);
         assert_eq!(amd_saved_on.settings(false)["VICTORY_NVIDIA"], "0");
         // AMD defaults keep NVIDIA mode and DLSS off, and saved DLSS flags are cleared on AMD.
-        let amd = Choices::read_for(
-            "dlss=1\ndlss_fg=4\n",
-            "fsr_profile=ultra-performance\n",
-            Some(GpuVendor::Amd),
-        );
-        assert!(
-            !amd.nvidia
-                && amd.fsr4
-                && !amd.dlss
-                && amd.dlss_fg == 0
-                && !amd.framegen_3
-                && amd.inplace == 1
-        );
+        let amd = Choices::read_for("dlss=1\ndlss_fg=4\n", "fsr_profile=ultra-performance\n", Some(GpuVendor::Amd));
+        assert!(!amd.nvidia && amd.fsr4 && !amd.dlss && amd.dlss_fg == 0 && !amd.framegen_3 && amd.inplace == 1);
         assert_eq!(amd.fsr, 4);
         assert_eq!(amd.settings(false)["VICTORY_FSR_4K"], "ultra-performance");
         assert_eq!(amd.settings(false)["VICTORY_NVIDIA"], "0");
@@ -1004,20 +894,10 @@ mod tests {
         // The run gets the chosen multiplier, clamped to 2..=6 for the child's env.
         let nv = Choices::default_for(Some(GpuVendor::Nvidia));
         for (chosen, sent) in [(2u8, "2"), (4, "4"), (5, "5"), (6, "6")] {
-            let c = Choices {
-                fsr: 1,
-                framegen: true,
-                dlss_fg: chosen,
-                ..nv.clone()
-            };
+            let c = Choices { fsr: 1, framegen: true, dlss_fg: chosen, ..nv.clone() };
             assert_eq!(c.settings(false)["VICTORY_DLSS_FG_MULT"], sent);
         }
-        let c = Choices {
-            fsr: 1,
-            framegen: true,
-            dlss_fg: 9,
-            ..nv
-        };
+        let c = Choices { fsr: 1, framegen: true, dlss_fg: 9, ..nv };
         assert_eq!(c.settings(false)["VICTORY_DLSS_FG_MULT"], "6");
     }
 
@@ -1029,10 +909,7 @@ mod tests {
                      VICTORY_SHADOW_CASCADES=2; VICTORY_SHADOW_DIST=low; \
                      VICTORY_LOW_VOLUMETRIC=1; VICTORY_TREE_TESS=0; \
                      VICTORY_WORLD_DIST_SCALE=0.75";
-        let c = Choices {
-            extra: extra.into(),
-            ..Choices::default()
-        };
+        let c = Choices { extra: extra.into(), ..Choices::default() };
         let read = Choices::read(&c.own(), "");
         assert_eq!(read.extra, extra, "the settings file kept them");
         let settings = read.settings(false);
@@ -1047,22 +924,13 @@ mod tests {
         ] {
             assert_eq!(settings.get(key).map(String::as_str), Some(value), "{key}");
             // And the overrides editor offers each one by the same name.
-            assert!(
-                crate::launcher::overrides::lookup(key).is_some(),
-                "{key} is not offered"
-            );
+            assert!(crate::launcher::overrides::lookup(key).is_some(), "{key} is not offered");
         }
     }
 
     #[test]
     fn what_a_run_gets() {
-        let c = Choices {
-            fsr: 1,
-            framegen: true,
-            gpu_opt: false,
-            inplace: 0,
-            ..Choices::default()
-        };
+        let c = Choices { fsr: 1, framegen: true, gpu_opt: false, inplace: 0, ..Choices::default() };
         let s = c.settings(false);
         assert_eq!(s["VICTORY_FSR_4K"], "quality");
         assert_eq!(s["VICTORY_FSR_VERSION"], "4");
@@ -1101,38 +969,20 @@ mod tests {
         assert_eq!(opt["VICTORY_PERFORMANCE_MODE"], "1");
         assert!(!opt.contains_key("VICTORY_TITLE_QUALITY"));
         // With Performance mode off and PC High quality on, VICTORY_TITLE_QUALITY applies.
-        let pc_only = Choices {
-            performance_mode: false,
-            ..Choices::default()
-        }
-        .settings(false);
+        let pc_only = Choices { performance_mode: false, ..Choices::default() }.settings(false);
         assert!(!pc_only.contains_key("VICTORY_PERFORMANCE_MODE"));
         assert!(pc_only["VICTORY_TITLE_QUALITY"].contains("volumetricsRaymarchQuality=0"));
         assert!(!opt.contains_key("VICTORY_CARD_BUFFERS_MIN_MB"));
-        let stock_q = Choices {
-            pc_quality: false,
-            performance_mode: false,
-            ..Choices::default()
-        }
-        .settings(false);
+        let stock_q = Choices { pc_quality: false, performance_mode: false, ..Choices::default() }.settings(false);
         assert!(!stock_q.contains_key("VICTORY_TITLE_QUALITY"));
         assert!(!stock_q.contains_key("VICTORY_PERFORMANCE_MODE"));
         assert!(!stock_q.contains_key("VICTORY_SMALL_CULL"));
         assert!(!stock_q.contains_key("VICTORY_LOD_SCALE"));
-        let opt_rt = Choices {
-            ray_tracing: true,
-            ..Choices::default()
-        }
-        .settings(false);
+        let opt_rt = Choices { ray_tracing: true, ..Choices::default() }.settings(false);
         assert!(!opt_rt.contains_key("VICTORY_RT_PRESET"));
         // In-place memory & CPU-scaled worker thread profiles.
         assert!(!s.contains_key("VICTORY_INPLACE"));
-        let ip = Choices {
-            inplace: 1,
-            threads: 4,
-            ..Choices::default()
-        }
-        .settings(false);
+        let ip = Choices { inplace: 1, threads: 4, ..Choices::default() }.settings(false);
         assert_eq!(ip["VICTORY_INPLACE"], "1");
         let (max_thin, max_wide) = thread_counts(4);
         assert_eq!(ip["VICTORY_THIN_THREADS"], max_thin.to_string());
@@ -1158,117 +1008,50 @@ mod tests {
             let (high, _) = threads_for(3, cpus);
             let (max, _) = threads_for(4, cpus);
             assert!(low <= med && med <= high && high <= max, "cpus={cpus}");
-            assert!(
-                auto <= max,
-                "Auto ({auto}) exceeded Max ({max}) on {cpus} CPUs"
-            );
+            assert!(auto <= max, "Auto ({auto}) exceeded Max ({max}) on {cpus} CPUs");
         }
         // Skip intro sets VICTORY_SKIP_BINK=intro (and stays unset when off).
         assert!(!s.contains_key("VICTORY_SKIP_BINK"));
         // Extra diagnostic logging sets VICTORY_STATS_LOG=1 and VICTORY_MEM_BREAKDOWN=1 (off by default).
         assert!(!s.contains_key("VICTORY_STATS_LOG"));
         assert!(!s.contains_key("VICTORY_MEM_BREAKDOWN"));
-        let diag = Choices {
-            log_stats: true,
-            ..Choices::default()
-        };
+        let diag = Choices { log_stats: true, ..Choices::default() };
         assert!(Choices::read(&diag.own(), "").log_stats);
         let diag_env = diag.settings(false);
         assert_eq!(diag_env["VICTORY_STATS_LOG"], "1");
         assert_eq!(diag_env["VICTORY_MEM_BREAKDOWN"], "1");
-        let skipped = Choices {
-            skip_intro: true,
-            ..Choices::default()
-        }
-        .settings(false);
+        let skipped = Choices { skip_intro: true, ..Choices::default() }.settings(false);
         assert_eq!(skipped["VICTORY_SKIP_BINK"], "intro");
         // Button prompts default to Auto (Dynamic) -> VICTORY_PROMPTS=auto,
         // or pinned to Xbox (unset), PlayStation, or Keyboard.
         assert_eq!(s["VICTORY_PROMPTS"], "auto");
-        let xb = Choices {
-            prompts: 1,
-            ..Choices::default()
-        }
-        .settings(false);
+        let xb = Choices { prompts: 1, ..Choices::default() }.settings(false);
         assert!(!xb.contains_key("VICTORY_PROMPTS"));
-        let ps = Choices {
-            prompts: 2,
-            ..Choices::default()
-        }
-        .settings(false);
+        let ps = Choices { prompts: 2, ..Choices::default() }.settings(false);
         assert_eq!(ps["VICTORY_PROMPTS"], "playstation");
-        let kb = Choices {
-            prompts: 3,
-            ..Choices::default()
-        }
-        .settings(false);
+        let kb = Choices { prompts: 3, ..Choices::default() }.settings(false);
         assert_eq!(kb["VICTORY_PROMPTS"], "keyboard");
         // Series S mode keeps the PC upscaler and frame generation, at the console's own output size.
-        let ss = Choices {
-            series_s: true,
-            fsr: 1,
-            framegen: true,
-            ..Choices::default()
-        }
-        .settings(false);
-        assert_eq!(
-            (
-                ss["VICTORY_FSR_4K"].as_str(),
-                ss["VICTORY_FSR_FRAMEGEN"].as_str()
-            ),
-            ("quality", "1")
-        );
+        let ss = Choices { series_s: true, fsr: 1, framegen: true, ..Choices::default() }.settings(false);
+        assert_eq!((ss["VICTORY_FSR_4K"].as_str(), ss["VICTORY_FSR_FRAMEGEN"].as_str()), ("quality", "1"));
         assert_eq!(ss["VICTORY_OUTPUT"], "1920x1080");
         // (And the output list says so for the entries that do not stand there.)
-        let s_mode = Choices {
-            series_s: true,
-            ..Choices::default()
-        };
-        assert_eq!(
-            s_mode.series_s_output_label("").as_deref(),
-            Some("1920\u{00d7}1080 (Series S \u{00b7} Default)")
-        );
-        assert_eq!(
-            s_mode.series_s_output_label("2560x1440").as_deref(),
-            Some("2560\u{00d7}1440 (1920\u{00d7}1080 on Series S)")
-        );
+        let s_mode = Choices { series_s: true, ..Choices::default() };
+        assert_eq!(s_mode.series_s_output_label("").as_deref(), Some("1920\u{00d7}1080 (Series S \u{00b7} Default)"));
+        assert_eq!(s_mode.series_s_output_label("2560x1440").as_deref(), Some("2560\u{00d7}1440 (1920\u{00d7}1080 on Series S)"));
         assert_eq!(s_mode.series_s_output_label("1280x720"), None);
         assert_eq!(s_mode.series_s_output_label("1920x1080"), None);
         assert_eq!(Choices::default().series_s_output_label("2560x1440"), None);
-        assert!(
-            !Choices::default()
-                .settings(false)
-                .contains_key("VICTORY_OUTPUT")
-        );
+        assert!(!Choices::default().settings(false).contains_key("VICTORY_OUTPUT"));
         // Frame generation needs the upscaler.
-        let s = Choices {
-            framegen: true,
-            ..Choices::default()
-        }
-        .settings(true);
-        assert_eq!(
-            (
-                s["VICTORY_FSR_4K"].as_str(),
-                s["VICTORY_FSR_FRAMEGEN"].as_str()
-            ),
-            ("0", "0")
-        );
+        let s = Choices { framegen: true, ..Choices::default() }.settings(true);
+        assert_eq!((s["VICTORY_FSR_4K"].as_str(), s["VICTORY_FSR_FRAMEGEN"].as_str()), ("0", "0"));
         assert_eq!(s[DRED], "faults");
-        let safe = Choices {
-            fast: false,
-            stream: false,
-            soft: false,
-            gpu_opt: false,
-            ..Choices::default()
-        }
-        .settings(false);
+        let safe = Choices { fast: false, stream: false, soft: false, gpu_opt: false, ..Choices::default() }.settings(false);
         assert_eq!(safe["VICTORY_LAND_ECHO"], "0");
         assert!(!safe.contains_key("VICTORY_THIN"));
         // What is typed in goes over the rest; only our settings.
-        let typed = Choices {
-            extra: "victory_relay = 1; PATH=x; VICTORY_=2; VICTORY_A B=1".into(),
-            ..Choices::default()
-        };
+        let typed = Choices { extra: "victory_relay = 1; PATH=x; VICTORY_=2; VICTORY_A B=1".into(), ..Choices::default() };
         let s = typed.settings(false);
         assert_eq!(s["VICTORY_RELAY"], "1");
         assert!(s.keys().all(|k| k.starts_with("VICTORY_")));
@@ -1288,36 +1071,20 @@ mod tests {
         assert!(Choices::read("borderless=1\n", "").hdr);
         // A peak chosen is passed on, and kept.
         let peak = HDR_PEAKS.iter().position(|(k, _)| *k == "1000").unwrap();
-        let c = Choices {
-            hdr_peak: peak,
-            ..Choices::default()
-        };
+        let c = Choices { hdr_peak: peak, ..Choices::default() };
         assert_eq!(c.settings(false)["VICTORY_HDR_MAX_NITS"], "1000");
         assert_eq!(Choices::read(&c.own(), "").hdr_peak, peak);
         // Off: no HDR setting at all (an SDR run as before), peak or not.
-        let off = Choices {
-            hdr: false,
-            hdr_peak: peak,
-            ..Choices::default()
-        };
+        let off = Choices { hdr: false, hdr_peak: peak, ..Choices::default() };
         let s = off.settings(false);
         assert!(!s.contains_key("VICTORY_HDR10") && !s.contains_key("VICTORY_HDR_MAX_NITS"));
         assert!(!Choices::read(&off.own(), "").hdr);
         // A peak not offered (a hand edit) is the monitor's own.
         assert_eq!(Choices::read("hdr_peak=123\n", "").hdr_peak, 0);
         // Typed overrides still win.
-        let typed = Choices {
-            extra: "VICTORY_HDR10=0; VICTORY_HDR_PAPER_WHITE=250".into(),
-            ..Choices::default()
-        };
+        let typed = Choices { extra: "VICTORY_HDR10=0; VICTORY_HDR_PAPER_WHITE=250".into(), ..Choices::default() };
         let s = typed.settings(false);
-        assert_eq!(
-            (
-                s["VICTORY_HDR10"].as_str(),
-                s["VICTORY_HDR_PAPER_WHITE"].as_str()
-            ),
-            ("0", "250")
-        );
+        assert_eq!((s["VICTORY_HDR10"].as_str(), s["VICTORY_HDR_PAPER_WHITE"].as_str()), ("0", "250"));
     }
 
     #[test]
@@ -1346,20 +1113,10 @@ mod tests {
     fn semicolons_new_lines_and_bad_fragments_read_as_before() {
         // `;` and a new line still split settings, quoted or not.
         let s = extra("VICTORY_A=1;VICTORY_B=2\nVICTORY_C=3;");
-        assert_eq!(
-            (
-                s["VICTORY_A"].as_str(),
-                s["VICTORY_B"].as_str(),
-                s["VICTORY_C"].as_str()
-            ),
-            ("1", "2", "3")
-        );
+        assert_eq!((s["VICTORY_A"].as_str(), s["VICTORY_B"].as_str(), s["VICTORY_C"].as_str()), ("1", "2", "3"));
         // Lone or mismatched quotes are left as typed.
         let s = extra("VICTORY_A=\"x\nVICTORY_B=\"y'");
-        assert_eq!(
-            (s["VICTORY_A"].as_str(), s["VICTORY_B"].as_str()),
-            ("\"x", "\"y'")
-        );
+        assert_eq!((s["VICTORY_A"].as_str(), s["VICTORY_B"].as_str()), ("\"x", "\"y'"));
         // Names that are not ours, empty names and names with blanks are out.
         let s = extra("PATH=x; VICTORY_=2; VICTORY_A B=1; VICTORY_OK=1; VICTORY_BAD-NAME=2");
         assert_eq!(s.len(), 1);

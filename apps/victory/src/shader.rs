@@ -91,9 +91,7 @@ pub fn run(paths: Vec<PathBuf>, verbose: bool, disasm: bool, ops: Option<PathBuf
                 };
                 found_here += 1;
                 t.containers += 1;
-                let dxil = container
-                    .part(FourCC::DXIL)
-                    .or(container.part(FourCC::ACCC));
+                let dxil = container.part(FourCC::DXIL).or(container.part(FourCC::ACCC));
                 t.with_dxil_part += usize::from(dxil.is_some());
                 let program = dxil.and_then(|p| DxilProgram::parse(p.data).ok());
                 let mut listing = Vec::new();
@@ -103,8 +101,7 @@ pub fn run(paths: Vec<PathBuf>, verbose: bool, disasm: bool, ops: Option<PathBuf
                         t.with_native += 1;
                         let mut list = Vec::new();
                         let notes = if disasm {
-                            dxil.and_then(|p| victory_shader::program_notes(p.data).ok())
-                                .unwrap_or_default()
+                            dxil.and_then(|p| victory_shader::program_notes(p.data).ok()).unwrap_or_default()
                         } else {
                             Vec::new()
                         };
@@ -114,9 +111,7 @@ pub fn run(paths: Vec<PathBuf>, verbose: bool, disasm: bool, ops: Option<PathBuf
                                     "    {:?} float mode {:#x}, dx10 clamp {}, ieee {}",
                                     note.stage, note.float_mode, note.dx10_clamp, note.ieee_mode
                                 ));
-                                listing.extend(
-                                    note.descriptor_loads.iter().map(|d| format!("    {d:?}")),
-                                );
+                                listing.extend(note.descriptor_loads.iter().map(|d| format!("    {d:?}")));
                             }
                             *t.native_stages.entry(n.stage).or_default() += 1;
                             list.push(format!("{:?} {} B", n.stage, n.code.len()));
@@ -185,12 +180,7 @@ pub fn run(paths: Vec<PathBuf>, verbose: bool, disasm: bool, ops: Option<PathBuf
                 if verbose {
                     // As a run's log and a replay name it (`hash=`).
                     let hash = blake3::hash(&bytes).to_hex();
-                    println!(
-                        "{}{} #{}: {line}",
-                        path.display(),
-                        source.label(),
-                        &hash[..16]
-                    );
+                    println!("{}{} #{}: {line}", path.display(), source.label(), &hash[..16]);
                     for l in &listing {
                         println!("{l}");
                     }
@@ -255,10 +245,7 @@ impl OpCensus {
         let mut here = std::collections::HashSet::new();
         for i in insts {
             let sig = gfx10::signature::signature(i, wave64);
-            let e = self
-                .by
-                .entry(sig.clone())
-                .or_insert_with(|| (0, 0, example.to_owned()));
+            let e = self.by.entry(sig.clone()).or_insert_with(|| (0, 0, example.to_owned()));
             e.0 += 1;
             if here.insert(sig) {
                 e.1 += 1;

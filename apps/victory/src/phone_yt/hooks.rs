@@ -190,8 +190,7 @@ type PostUiEventFn = unsafe extern "system" fn(*mut c_void, u32, *const UiScript
 type CollectionAddItemFn = unsafe extern "system" fn(*mut c_void, *mut c_void);
 type EnumManagedCollFn = unsafe extern "system" fn(u32, *mut c_void, *const ManagedDelegate) -> u64;
 type ManagedGetCountFn = unsafe extern "system" fn(*mut c_void) -> u32;
-type ManagedListGetItemFn =
-    unsafe extern "system" fn(u32, *mut c_void, u32, *const ManagedDelegate);
+type ManagedListGetItemFn = unsafe extern "system" fn(u32, *mut c_void, u32, *const ManagedDelegate);
 type ResolveManagedPathFn = unsafe extern "system" fn(
     *mut c_void,
     *mut c_void,
@@ -204,7 +203,8 @@ type ResolveUiTextFn = unsafe extern "system" fn(*mut c_void, u32) -> *const i8;
 type CopyManagedPropFn =
     unsafe extern "system" fn(*mut c_void, *mut c_void, *mut c_void, u32) -> u64;
 type UiImageGetStateFn = unsafe extern "system" fn(*mut c_void) -> u64;
-type UiImageApplyTexFn = unsafe extern "system" fn(*mut c_void, *mut c_void, u64, u32, u64, u8);
+type UiImageApplyTexFn =
+    unsafe extern "system" fn(*mut c_void, *mut c_void, u64, u32, u64, u8);
 type UiSyncTransformFn = unsafe extern "system" fn(*mut c_void, *mut c_void, u8);
 type UiGetParentOriginFn = unsafe extern "system" fn(*mut c_void, *mut [f32; 2]);
 type ApplySfTiledTexFn =
@@ -446,9 +446,7 @@ pub(super) unsafe fn install(base: usize) -> Result<()> {
             ),
             orig_resolve_path: std::mem::transmute::<usize, ResolveManagedPathFn>(tramp_resolve),
             orig_resolve_ui_text: std::mem::transmute::<usize, ResolveUiTextFn>(tramp_resolve_text),
-            orig_copy_managed_prop: std::mem::transmute::<usize, CopyManagedPropFn>(
-                tramp_copy_prop,
-            ),
+            orig_copy_managed_prop: std::mem::transmute::<usize, CopyManagedPropFn>(tramp_copy_prop),
             orig_ui_image_get_state: std::mem::transmute::<usize, UiImageGetStateFn>(
                 tramp_img_state,
             ),
@@ -656,12 +654,7 @@ pub(super) fn poll_phone_open() -> bool {
             // Query exact UIApp state via FUN_1406affb0 (matches FUN_1423bf890).
             let mut state: u32 = 0;
             unsafe {
-                (fns.get_ui_app_state)(
-                    entries_ptr as *const c_void,
-                    count,
-                    &mut state,
-                    CHANNEL_CELLPHONE,
-                );
+                (fns.get_ui_app_state)(entries_ptr as *const c_void, count, &mut state, CHANNEL_CELLPHONE);
             }
             return state != 0 && state != APP_STATE_CLOSED;
         }
@@ -906,51 +899,51 @@ extern "system" fn hook_post_ui_event(
                 return 1;
             }
 
-            // Track focus on our injected YouTube and DuckDuckGo app tiles.
-            if ev.hash_param == APP_YOUTUBE_ID || ev.hash_param == APP_DDG_ID {
-                let which = if ev.hash_param == APP_YOUTUBE_ID {
-                    PhoneApp::YouTube
-                } else {
-                    PhoneApp::DuckDuckGo
-                };
-                FOCUSED_CUSTOM_APP.store(which as u8, Ordering::Release);
-                write_focused_label_youtube(fns);
-                // Forward an alternating non-adjacent stock app focus event
-                // (Messages <-> Camera) so `UiHomeScreenApp` always fires
-                // PropertyChanged on `_appHomeScreenFocusedAppLabel` even when
-                // stepping directly between YouTube and DuckDuckGo.
-                let last_stock = LAST_STOCK_APP_ID.load(Ordering::Relaxed);
-                let (alt_hash, alt_idx) = if last_stock == 0xde4c_1007 {
-                    (0x2558_4db6_u32, 2_i32) // Camera (row 0)
-                } else {
-                    (0xde4c_1007_u32, 0_i32) // Messages (row 0)
-                };
-                LAST_STOCK_APP_ID.store(alt_hash, Ordering::Relaxed);
-                let mut ev_alt = ev;
-                ev_alt.hash_param = alt_hash;
-                ev_alt.int_param = alt_idx;
-                return unsafe { (fns.orig_post_event)(mgr, channel_hash, &ev_alt) };
-            } else if is_hash(ev.hash_param, HASH_LAUNCH_LOWER, HASH_LAUNCH_CASE) {
-                match FOCUSED_CUSTOM_APP.load(Ordering::Acquire) {
-                    1 => {
-                        phone_screen::diag_log("LAUNCHING YouTube from phone home screen tile!");
-                        phone_screen::open_app(PhoneApp::YouTube);
-                        return 1;
-                    }
-                    2 => {
-                        phone_screen::diag_log("LAUNCHING DuckDuckGo from phone home screen tile!");
-                        phone_screen::open_app(PhoneApp::DuckDuckGo);
-                        return 1;
-                    }
-                    _ => {}
+        // Track focus on our injected YouTube and DuckDuckGo app tiles.
+        if ev.hash_param == APP_YOUTUBE_ID || ev.hash_param == APP_DDG_ID {
+            let which = if ev.hash_param == APP_YOUTUBE_ID {
+                PhoneApp::YouTube
+            } else {
+                PhoneApp::DuckDuckGo
+            };
+            FOCUSED_CUSTOM_APP.store(which as u8, Ordering::Release);
+            write_focused_label_youtube(fns);
+            // Forward an alternating non-adjacent stock app focus event
+            // (Messages <-> Camera) so `UiHomeScreenApp` always fires
+            // PropertyChanged on `_appHomeScreenFocusedAppLabel` even when
+            // stepping directly between YouTube and DuckDuckGo.
+            let last_stock = LAST_STOCK_APP_ID.load(Ordering::Relaxed);
+            let (alt_hash, alt_idx) = if last_stock == 0xde4c_1007 {
+                (0x2558_4db6_u32, 2_i32) // Camera (row 0)
+            } else {
+                (0xde4c_1007_u32, 0_i32) // Messages (row 0)
+            };
+            LAST_STOCK_APP_ID.store(alt_hash, Ordering::Relaxed);
+            let mut ev_alt = ev;
+            ev_alt.hash_param = alt_hash;
+            ev_alt.int_param = alt_idx;
+            return unsafe { (fns.orig_post_event)(mgr, channel_hash, &ev_alt) };
+        } else if is_hash(ev.hash_param, HASH_LAUNCH_LOWER, HASH_LAUNCH_CASE) {
+            match FOCUSED_CUSTOM_APP.load(Ordering::Acquire) {
+                1 => {
+                    phone_screen::diag_log("LAUNCHING YouTube from phone home screen tile!");
+                    phone_screen::open_app(PhoneApp::YouTube);
+                    return 1;
                 }
-            } else if ev.hash_param != 0
-                && !is_hash(ev.hash_param, HASH_EXIT_LOWER, HASH_EXIT_CASE)
-                && !is_hash(ev.hash_param, HASH_TEMP_EXIT_LOWER, HASH_TEMP_EXIT_CASE)
-            {
-                FOCUSED_CUSTOM_APP.store(0, Ordering::Release);
-                LAST_STOCK_APP_ID.store(ev.hash_param, Ordering::Relaxed);
+                2 => {
+                    phone_screen::diag_log("LAUNCHING DuckDuckGo from phone home screen tile!");
+                    phone_screen::open_app(PhoneApp::DuckDuckGo);
+                    return 1;
+                }
+                _ => {}
             }
+        } else if ev.hash_param != 0
+            && !is_hash(ev.hash_param, HASH_EXIT_LOWER, HASH_EXIT_CASE)
+            && !is_hash(ev.hash_param, HASH_TEMP_EXIT_LOWER, HASH_TEMP_EXIT_CASE)
+        {
+            FOCUSED_CUSTOM_APP.store(0, Ordering::Release);
+            LAST_STOCK_APP_ID.store(ev.hash_param, Ordering::Relaxed);
+        }
         }
     }
 
@@ -1019,14 +1012,7 @@ extern "system" fn hook_collection_add_item(list: *mut c_void, item: *mut c_void
         phone_screen::diag_log(&format!(
             "CollectionAddItem{}: list={list:p} idx={count_before} item={item:p} vtbl_rva={vtbl_rva:#x} w20..3c=[{:#010x},{:#010x},{:#010x},{:#010x},{:#010x},{:#010x},{:#010x},{:#010x}]",
             if hit_phone_app { " [PHONE_APP!]" } else { "" },
-            w[0],
-            w[1],
-            w[2],
-            w[3],
-            w[4],
-            w[5],
-            w[6],
-            w[7],
+            w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7],
         ));
     }
 }
@@ -1082,8 +1068,9 @@ fn is_readable_ptr(addr: usize, len: usize) -> bool {
     if (prot & (PAGE_NOACCESS | PAGE_GUARD)) != 0 {
         return false;
     }
-    let readable =
-        (prot & (PAGE_READONLY | PAGE_READWRITE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE)) != 0;
+    let readable = (prot
+        & (PAGE_READONLY | PAGE_READWRITE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE))
+        != 0;
     if !readable {
         return false;
     }
@@ -1348,13 +1335,9 @@ extern "system" fn hook_managed_list_get_item(
         {
             let mt = FAKE_YT_WRAPPER_MT.load(Ordering::Acquire) as *mut c_void;
             let (name, fake_ptr) = if idx == real_count {
-                ("YouTube", unsafe {
-                    (&raw mut FAKE_YT_WRAPPER.0).cast::<c_void>()
-                })
+                ("YouTube", unsafe { (&raw mut FAKE_YT_WRAPPER.0).cast::<c_void>() })
             } else {
-                ("DuckDuckGo", unsafe {
-                    (&raw mut FAKE_DDG_WRAPPER.0).cast::<c_void>()
-                })
+                ("DuckDuckGo", unsafe { (&raw mut FAKE_DDG_WRAPPER.0).cast::<c_void>() })
             };
             let orig_cb = unsafe { *cb };
             unsafe { call_get_item_cb(&orig_cb, mt, fake_ptr) };
@@ -1424,8 +1407,9 @@ extern "system" fn hook_enum_managed_coll(
     {
         let inject_idx = state.item_count;
         let yt_ptr = unsafe { (&raw mut FAKE_YT_WRAPPER.0).cast::<c_void>() };
-        let r1 =
-            unsafe { call_managed_cb(&state.orig_cb, state.last_elem_type, inject_idx, yt_ptr) };
+        let r1 = unsafe {
+            call_managed_cb(&state.orig_cb, state.last_elem_type, inject_idx, yt_ptr)
+        };
         if r1 != 1 {
             let ddg_ptr = unsafe { (&raw mut FAKE_DDG_WRAPPER.0).cast::<c_void>() };
             let _ = unsafe {
@@ -1471,16 +1455,8 @@ extern "system" fn hook_resolve_managed_path(
             let h0 = unsafe { *arr_ptr };
             if h0 == H_HOME_APP_C || h0 == H_HOME_APP_L {
                 let h1 = unsafe { *arr_ptr.add(1) };
-                let h2 = if arr_len >= 3 {
-                    unsafe { *arr_ptr.add(2) }
-                } else {
-                    0
-                };
-                let h3 = if arr_len >= 4 {
-                    unsafe { *arr_ptr.add(3) }
-                } else {
-                    0
-                };
+                let h2 = if arr_len >= 3 { unsafe { *arr_ptr.add(2) } } else { 0 };
+                let h3 = if arr_len >= 4 { unsafe { *arr_ptr.add(3) } } else { 0 };
                 let mut seen = LOGGED_PHONE_PATHS.lock().unwrap_or_else(|e| e.into_inner());
                 let key = (h1, h2, h3);
                 if seen.len() < 48 && !seen.contains(&key) {
@@ -1552,11 +1528,7 @@ extern "system" fn hook_copy_managed_prop(
     };
     let focused = FOCUSED_CUSTOM_APP.load(Ordering::Acquire);
     if focused != 0 && !src_prop.is_null() {
-        let override_hash = if focused == 1 {
-            YT_LABEL_HASH
-        } else {
-            DDG_LABEL_HASH
-        };
+        let override_hash = if focused == 1 { YT_LABEL_HASH } else { DDG_LABEL_HASH };
         let vtbl = unsafe { *(src_prop.cast::<*const usize>()) };
         if !vtbl.is_null() {
             let mut leaf_hash: u32 = 0;
@@ -1590,8 +1562,7 @@ extern "system" fn hook_copy_managed_prop(
                     let slot = src_ptr.cast::<u32>();
                     let old = unsafe { *slot };
                     unsafe { *slot = override_hash };
-                    let ret =
-                        unsafe { (fns.orig_copy_managed_prop)(src_prop, p2, dst_prop, flags) };
+                    let ret = unsafe { (fns.orig_copy_managed_prop)(src_prop, p2, dst_prop, flags) };
                     unsafe { *slot = old };
                     return ret;
                 }
@@ -1727,7 +1698,13 @@ extern "system" fn hook_ui_image_apply_tex(
             ));
         }
         unsafe {
-            (fns.apply_sf_tiled_tex)(sf_obj, tiled_id, &size, rect_ptr, u8::from(flag == 2));
+            (fns.apply_sf_tiled_tex)(
+                sf_obj,
+                tiled_id,
+                &size,
+                rect_ptr,
+                u8::from(flag == 2),
+            );
             (fns.ui_image_clear_pending)(ui_image);
             *base.add(0x1a2) = 1;
         }

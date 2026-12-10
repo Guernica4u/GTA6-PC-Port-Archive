@@ -3,15 +3,28 @@
 //! (`crate::bigalloc`: `VirtualAlloc` blocks of 1 MiB and more) into physical
 //! memory, so the pages a run keeps reading and writing are not faulted in
 //! again after a trim or a working-set sweep. The switch is read once, at the
-//! first big block (no allocation), and from then on [`allocated`] and
-//! [`freeing`] see the cached plan and make no system call. `VICTORY_LOCK_HOT=0`
-//! (or `off`/`false`/`no`) leaves the allocator exactly as before; unit tests
-//! default to off so the suite stays hermetic.
+//! first big block (no system call; the text forms allocate once), and from
+//! then on [`allocated`] and [`freeing`] see the cached plan and make no system
+//! call. `VICTORY_LOCK_HOT=0` (or `off`/`false`/`no`) leaves the allocator
+//! exactly as before; unit tests default to off so the suite stays hermetic.
 //!
 //! The quota comes first: Windows lets a process lock only about its minimum
 //! working set's worth of pages, so [`raise_quota`] raises the working-set
 //! minimum (and the maximum, when it is below it) past the byte cap before
 //! the first `VirtualLock`, keeping whatever hard/soft flags the process had.
+//!
+//! Launch ordering: the launcher (the only process that can raise our quota on
+//! this host) decides the plan from the **child's effective settings** — the
+//! environment it is about to hand us, built by the launcher, never its own
+//! process environment — through [`plan_from`], creates a named event before
+//! the spawn, raises the quota with [`raise_launched`], and only then sets the
+//! event. The child names that event in `VICTORY_HOTLOCK_SIGNAL`; before its
+//! first `VirtualLock` it waits for it (bounded, [`LAUNCHER_SIGNAL_WAIT_MS`])
+//! and then reads the raised minimum, so the lock cannot run against the old
+//! quota and fail for a block that is never retried. A launch that already
+//! has a raised quota (an external raiser, or the launcher's raise already
+//! in) locks directly; one started another way (no signal named) keeps the
+//! existing bounded poll and helper fallback.
 //! The raise follows the documented contract of `SetProcessWorkingSetSizeEx`
 //! (Microsoft Learn): the minimum must be positive and no larger than the
 //! maximum, and the maximum must be *less than the system-wide maximum* —
@@ -58,45 +71,120 @@ const QUOTA_SLACK: u64 = 16 << 20;
 const QUOTA_MOST: u64 = 8 << 30;
 /// Ranges that can be locked at once.
 const PLACES: usize = 256;
+/// How long the child waits for the launcher's raise signal before its first
+/// lock: the launcher raises right after the spawn, so this is only a safety
+/// bound (a launcher that crashed between the spawn and its raise must not
+/// hang the allocating thread forever).
+const LAUNCHER_SIGNAL_WAIT_MS: u32 = 2000;
+/// The variable naming the launcher's raise event. The launcher sets it in the
+/// child's constructed environment only (it is not inherited), so a child
+/// started another way (a bench watcher's launch, a manual run) has none and
+/// keeps the existing poll-and-helper fallback.
+const LAUNCHER_SIGNAL: &str = "VICTORY_HOTLOCK_SIGNAL";
 
 /// What the switches ask for: the byte cap and the smallest block worth
 /// locking. `max_bytes == 0`: off.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Plan {
+pub struct Plan {
     pub(crate) max_bytes: u64,
     pub(crate) min_block: usize,
 }
 
 impl Plan {
-    const OFF: Plan = Plan {
+    pub(crate) const OFF: Plan = Plan {
         max_bytes: 0,
         min_block: 0,
     };
+
+    /// Whether the switches ask for any locking at all.
+    pub fn on(&self) -> bool {
+        self.max_bytes != 0
+    }
+
+    /// The byte cap the plan locks up to (0 when off).
+    pub fn cap_bytes(&self) -> u64 {
+        self.max_bytes
+    }
+
+    /// The smallest block worth locking, in bytes.
+    pub fn smallest_block(&self) -> usize {
+        self.min_block
+    }
 }
 
-/// The plan the switches give, read once (no allocation: this runs inside the
-/// global allocator, on the first big block's thread).
+/// Whether a switch's exact text turns it off (`0`, `off`, `false`, `no`);
+/// unset or empty means on, the default for `VICTORY_LOCK_HOT`.
+fn switch_is_off(text: &str) -> bool {
+    let text = text.trim();
+    text == "0"
+        || text.eq_ignore_ascii_case("off")
+        || text.eq_ignore_ascii_case("false")
+        || text.eq_ignore_ascii_case("no")
+}
+
+/// A decimal number in a switch value with the same rules as [`EnvValue`]:
+/// surrounding spaces trimmed, ASCII digits only, and overflow is not a
+/// number (it falls back to the default, as unset does).
+fn switch_number(text: &str) -> Option<u64> {
+    let text = text.trim_matches(' ');
+    if text.is_empty() {
+        return None;
+    }
+    let mut number = 0u64;
+    for digit in text.bytes() {
+        let digit = digit.checked_sub(b'0')?;
+        if digit > 9 {
+            return None;
+        }
+        number = number.checked_mul(10)?.checked_add(u64::from(digit))?;
+    }
+    Some(number)
+}
+
+/// The plan from an already-parsed switch and numeric bounds. Pure: both
+/// [`plan_from`] (explicit values, the launcher's case) and [`plan`] (this
+/// process's environment) go through it, so the two can never drift.
+fn plan_of(off: bool, max_mib: Option<u64>, min_kib: Option<u64>) -> Plan {
+    if off {
+        return Plan::OFF;
+    }
+    let max_mib = max_mib.unwrap_or(DEFAULT_MAX_MIB).min(4096);
+    let min_kib = min_kib.unwrap_or(DEFAULT_MIN_KIB).clamp(1024, 262144);
+    Plan {
+        max_bytes: max_mib << 20,
+        min_block: (min_kib << 10) as usize,
+    }
+}
+
+/// The plan explicit switch values ask for. Pure, so [`plan`] can apply it to
+/// this process's environment and the launcher can apply it to the environment
+/// it is about to hand the child: a per-launch override has to decide both the
+/// raise and the child's own locking, and the launcher's own environment must
+/// never stand in for the child's.
+pub fn plan_from(lock_hot: Option<&str>, max_mib: Option<&str>, min_kib: Option<&str>) -> Plan {
+    plan_of(
+        lock_hot.is_some_and(switch_is_off),
+        max_mib.and_then(switch_number),
+        min_kib.and_then(switch_number),
+    )
+}
+
+/// The plan the switches give, read once from this process's environment (the
+/// first call allocates for the text forms; the hot path never calls it again).
 fn plan() -> &'static Plan {
     static PLAN: OnceLock<Plan> = OnceLock::new();
     PLAN.get_or_init(|| {
+        let lock_hot = env_text("VICTORY_LOCK_HOT");
         // The unit-test suite never touches the OS working-set quota unless the
         // switch is set explicitly, so it stays hermetic; production defaults on.
-        if cfg!(test) && env_text("VICTORY_LOCK_HOT").is_none() {
+        if cfg!(test) && lock_hot.is_none() {
             return Plan::OFF;
         }
-        if env_is_off("VICTORY_LOCK_HOT") {
-            return Plan::OFF;
-        }
-        let max_mib = env_number("VICTORY_LOCK_HOT_MAX_MB")
-            .unwrap_or(DEFAULT_MAX_MIB)
-            .min(4096);
-        let min_kib = env_number("VICTORY_LOCK_HOT_MIN_KB")
-            .unwrap_or(DEFAULT_MIN_KIB)
-            .clamp(1024, 262144);
-        Plan {
-            max_bytes: max_mib << 20,
-            min_block: (min_kib << 10) as usize,
-        }
+        plan_of(
+            lock_hot.as_deref().is_some_and(switch_is_off),
+            env_number("VICTORY_LOCK_HOT_MAX_MB"),
+            env_number("VICTORY_LOCK_HOT_MIN_KB"),
+        )
     })
 }
 
@@ -178,24 +266,82 @@ fn env_text(name: &str) -> Option<String> {
     Some(text)
 }
 
-/// Whether `name` is set and is not `0`: the meaning every `VICTORY_*` switch
-/// has (`crate::switch`).
-/// Whether the switch is explicitly turned **off** (`0`, `off`, `false`, `no`).
-/// Unset means "on": hot-page locking is on by default and opt-out.
-fn env_is_off(name: &str) -> bool {
-    let Some(text) = env_text(name) else {
-        return false;
-    };
-    let text = text.trim();
-    text == "0"
-        || text.eq_ignore_ascii_case("off")
-        || text.eq_ignore_ascii_case("false")
-        || text.eq_ignore_ascii_case("no")
-}
-
 /// A decimal number in `name`, if set and readable.
 fn env_number(name: &str) -> Option<u64> {
     env_value(name)?.as_u64()
+}
+
+/// What the first lock attempt does about the quota, in order. Pure, so the
+/// ordering is pinned by tests without a second process.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FirstLock {
+    /// The quota is already raised (an external caller did it): lock directly.
+    AlreadyRaised,
+    /// A launcher named its raise signal: wait for that raise to finish before
+    /// anything else, then read the quota it left.
+    WaitForLauncher,
+    /// Nothing named a raise: the process's own raise, then the existing poll.
+    SelfRaise,
+}
+
+/// The order of the first attempt: an already-raised quota locks directly (the
+/// fast path that avoids the refused self-raise), a launcher that named its
+/// signal is waited for first, and only then does the process try its own
+/// raise. The launcher's raise finishing before the child's first
+/// `VirtualLock` is what makes a refused lock impossible to strand: the child
+/// reads the minimum the launcher left, it never guesses.
+fn first_lock_choice(current_min: u64, cap: u64, launcher_named_signal: bool) -> FirstLock {
+    if already_raised(current_min, cap) {
+        FirstLock::AlreadyRaised
+    } else if launcher_named_signal {
+        FirstLock::WaitForLauncher
+    } else {
+        FirstLock::SelfRaise
+    }
+}
+
+/// The launcher's raise event name, when this launch named one (only the
+/// launcher writes `VICTORY_HOTLOCK_SIGNAL`, into the child's environment).
+fn launcher_signal_name() -> Option<String> {
+    env_text(LAUNCHER_SIGNAL).filter(|name| !name.is_empty())
+}
+
+/// Waits (bounded) for the launcher's quota raise to be done, so the first
+/// `VirtualLock` cannot run against the old quota and fail for a block that is
+/// never retried. `true` when the launcher signalled: its raise may have
+/// succeeded or failed, and the caller reads the quota (which is the result).
+/// `false` when the event is missing — already gone, or this launch has no
+/// launcher — or when the wait timed out.
+fn wait_for_launcher_signal(name: &str, timeout_ms: u32) -> bool {
+    use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+    use windows_sys::Win32::System::Threading::{OpenEventW, WaitForSingleObject};
+    // `SYNCHRONIZE` (0x0010_0000): the access right `WaitForSingleObject`
+    // needs; windows-sys only names it under the file-access-rights module.
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    let mut wide = [0u16; 160];
+    let mut len = 0usize;
+    for unit in name.encode_utf16() {
+        if len + 1 >= wide.len() {
+            return false;
+        }
+        wide[len] = unit;
+        len += 1;
+    }
+    wide[len] = 0;
+    // SAFETY: the name is NUL-terminated in the stack buffer above.
+    let event = unsafe { OpenEventW(SYNCHRONIZE, 0, wide.as_ptr()) };
+    if event.is_null() {
+        tracing::info!(
+            error = last_error(),
+            "hot-page locking: launcher raise signal not found; not waiting"
+        );
+        return false;
+    }
+    // SAFETY: the event handle opened above, and a bounded wait.
+    let waited = unsafe { WaitForSingleObject(event, timeout_ms) };
+    // SAFETY: the handle opened above, closed once.
+    unsafe { windows_sys::Win32::Foundation::CloseHandle(event) };
+    waited == WAIT_OBJECT_0
 }
 
 /// The system's page size.
@@ -587,9 +733,14 @@ fn quota_of(handle: windows_sys::Win32::Foundation::HANDLE) -> (u64, u64, u32) {
 /// process (an external caller): the child cannot raise itself on this host
 /// (`ERROR_PRIVILEGE_NOT_HELD` 1314 even with the privilege enabled), while an
 /// external caller holding `PROCESS_SET_QUOTA` succeeds.
-pub fn raise_launched(pid: u32) -> bool {
-    let plan = *plan();
-    if plan.max_bytes == 0 || pid == 0 {
+///
+/// `plan` is the plan decided from the **child's effective settings** — the
+/// environment the launcher constructed for it (see [`plan_from`]) — never
+/// from the launcher's own process environment: a per-launch override may turn
+/// the child's locking off (no quota is then needed) or change its cap, and the
+/// raise must follow the child, not the launcher.
+pub fn raise_launched(pid: u32, plan: Plan) -> bool {
+    if !plan.on() || pid == 0 {
         return false;
     }
     let (avail_phys, avail_pagefile) = free_memory();
@@ -789,20 +940,20 @@ fn log_self_raise_diagnostics(min: u64, max: u64) {
             GetCurrentProcessId(),
         )
     };
-    let mut explicit = Err(0u32);
-    if !handle.is_null() {
+    let explicit = if handle.is_null() {
+        Err(last_error())
+    } else {
         // SAFETY: our own process through an explicit handle and documented sizes.
         let raised = unsafe { SetProcessWorkingSetSizeEx(handle, min as usize, max as usize, 0) };
-        explicit = if raised != 0 {
+        let explicit = if raised != 0 {
             Ok(())
         } else {
             Err(last_error())
         };
         // SAFETY: the handle opened above.
         unsafe { CloseHandle(handle) };
-    } else {
-        explicit = Err(last_error());
-    }
+        explicit
+    };
     tracing::info!(
         privilege_enabled = privileged,
         job = ?job,
@@ -814,7 +965,9 @@ fn log_self_raise_diagnostics(min: u64, max: u64) {
 }
 
 /// Raises the working-set minimum (and maximum, when it is below it) past
-/// `cap`: what `VirtualLock` counts its locked pages against.
+/// `cap`: what `VirtualLock` counts its locked pages against. The launcher's
+/// raise is waited for first when this launch named one, so the child cannot
+/// try its first lock against the old quota.
 fn raise_quota(cap: u64) -> Result<Quota, QuotaError> {
     use windows_sys::Win32::System::Memory::SetProcessWorkingSetSizeEx;
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
@@ -832,22 +985,60 @@ fn raise_quota(cap: u64) -> Result<Quota, QuotaError> {
         );
     }
     let (current_min, current_max, flags) = current_quota();
-    if already_raised(current_min, cap) {
-        // The launcher (an external caller) already raised this process's
-        // quota: the title's own raise is refused on this host, so go straight
-        // to the locks the caller made possible.
-        tracing::info!(
-            current_min_mb = current_min >> 20,
-            cap_mb = cap >> 20,
-            "hot-page locking: quota already raised for us, locking without a self-raise"
-        );
-        return Ok(Quota {
-            min: current_min,
-            max: current_max,
-            flags,
-            refused: None,
-        });
+    let signal = launcher_signal_name();
+    // `true` once the launcher answered (either way): its chance is spent, so a
+    // refused self-raise does not also poll for an external raise afterwards.
+    let mut launcher_answered = false;
+    match first_lock_choice(current_min, cap, signal.is_some()) {
+        FirstLock::AlreadyRaised => {
+            // The launcher (an external caller) already raised this process's
+            // quota: the title's own raise is refused on this host, so go
+            // straight to the locks the caller made possible.
+            tracing::info!(
+                current_min_mb = current_min >> 20,
+                cap_mb = cap >> 20,
+                "hot-page locking: quota already raised for us, locking without a self-raise"
+            );
+            return Ok(Quota {
+                min: current_min,
+                max: current_max,
+                flags,
+                refused: None,
+            });
+        }
+        FirstLock::WaitForLauncher => {
+            // The launcher raises the quota right after the spawn and then sets
+            // this event; waiting here is what makes "raised before the first
+            // lock" true instead of scheduling-dependent.
+            let signalled = signal
+                .as_deref()
+                .is_some_and(|name| wait_for_launcher_signal(name, LAUNCHER_SIGNAL_WAIT_MS));
+            launcher_answered = signalled;
+            // The result of the raise is the process's own minimum now, not a
+            // message: read it.
+            let (read_min, read_max, read_flags) = current_quota();
+            if already_raised(read_min, cap) {
+                tracing::info!(
+                    read_min_mb = read_min >> 20,
+                    cap_mb = cap >> 20,
+                    signalled,
+                    "hot-page locking: launcher raised the quota before the first lock, locking directly"
+                );
+                return Ok(Quota {
+                    min: read_min,
+                    max: read_max,
+                    flags: read_flags,
+                    refused: None,
+                });
+            }
+            tracing::info!(
+                signalled,
+                "hot-page locking: no raised quota after waiting for the launcher; trying the self-raise"
+            );
+        }
+        FirstLock::SelfRaise => {}
     }
+    let (current_min, current_max, flags) = current_quota();
     let (avail_phys, avail_pagefile) = free_memory();
     let page = page_size() as u64;
     let Some((min, max)) = quota_target(
@@ -877,9 +1068,7 @@ fn raise_quota(cap: u64) -> Result<Quota, QuotaError> {
         |min, max| {
             // SAFETY: our own process and sizes in bytes; this is the older
             // function documented to set the same bounds without a flags word.
-            let raised = unsafe {
-                SetProcessWorkingSetSize(GetCurrentProcess(), min as usize, max as usize)
-            };
+            let raised = unsafe { SetProcessWorkingSetSize(GetCurrentProcess(), min, max) };
             if raised != 0 {
                 Ok(())
             } else {
@@ -896,24 +1085,27 @@ fn raise_quota(cap: u64) -> Result<Quota, QuotaError> {
         Err(code) => {
             // The self-raise is refused on this host even with the privilege
             // enabled (1314), while an external process holding
-            // PROCESS_SET_QUOTA can raise it. The launcher raises it right
-            // after spawning us (and the bench watcher does the same), so wait
-            // briefly for that external raise before trying a helper.
-            for _ in 0..60 {
-                let (read_min, read_max, read_flags) = current_quota();
-                if already_raised(read_min, cap) {
-                    tracing::info!(
-                        read_min_mb = read_min >> 20,
-                        "hot-page locking: external caller raised the quota, locking without a self-raise"
-                    );
-                    return Ok(Quota {
-                        min: read_min,
-                        max: read_max,
-                        flags: read_flags,
-                        refused: Some(code),
-                    });
+            // PROCESS_SET_QUOTA can raise it. When no launcher named its signal,
+            // wait briefly for that external raise before trying a helper; when
+            // one did, it already answered, so polling again would only delay
+            // the fallback.
+            if !launcher_answered {
+                for _ in 0..60 {
+                    let (read_min, read_max, read_flags) = current_quota();
+                    if already_raised(read_min, cap) {
+                        tracing::info!(
+                            read_min_mb = read_min >> 20,
+                            "hot-page locking: external caller raised the quota, locking without a self-raise"
+                        );
+                        return Ok(Quota {
+                            min: read_min,
+                            max: read_max,
+                            flags: read_flags,
+                            refused: Some(code),
+                        });
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(25));
                 }
-                std::thread::sleep(std::time::Duration::from_millis(25));
             }
             // Spawn the same binary in helper mode, then verify our own quota
             // before locking anything.
@@ -1476,6 +1668,177 @@ mod tests {
         assert!(already_raised(512 * MIB + QUOTA_SLACK, 512 * MIB));
         assert!(already_raised(1 << 30, 512 * MIB));
         assert!(!already_raised(1 << 30, 0));
+    }
+
+    /// The plan is exactly the switch values it is given, which is what lets
+    /// the launcher decide the child's plan from the child's own environment.
+    /// Unset and empty stay the default (on), the off words turn it off, and
+    /// the bounds clamp the same way the in-process read does.
+    #[test]
+    fn the_plan_comes_from_the_values_it_is_given() {
+        let default = plan_from(None, None, None);
+        assert!(default.on(), "hot-page locking is on by default");
+        assert_eq!(default.cap_bytes(), DEFAULT_MAX_MIB << 20);
+        assert_eq!(default.smallest_block(), (DEFAULT_MIN_KIB << 10) as usize);
+        assert_eq!(
+            plan_from(Some(""), Some(""), Some("")),
+            default,
+            "an empty value is unset, not off"
+        );
+        for off in ["0", " off ", "OFF", "false", "no"] {
+            assert_eq!(plan_from(Some(off), None, None), Plan::OFF, "{off:?}");
+        }
+        assert!(plan_from(Some("1"), None, None).on());
+        let tuned = plan_from(Some("1"), Some("128"), Some("8192"));
+        assert_eq!(tuned.cap_bytes(), 128 << 20);
+        assert_eq!(tuned.smallest_block(), 8192 << 10);
+        assert_eq!(
+            plan_from(None, Some("99999"), None).cap_bytes(),
+            4096 << 20,
+            "the cap clamps to 4096 MiB"
+        );
+        assert_eq!(plan_from(None, None, Some("1")).smallest_block(), 1024 << 10);
+        assert_eq!(
+            plan_from(None, None, Some("999999")).smallest_block(),
+            262144 << 10,
+            "the minimum block clamps to 262144 KiB"
+        );
+        assert!(
+            !plan_from(None, Some("0"), None).on(),
+            "a cap of 0 turns it off, like the in-process read"
+        );
+    }
+
+    /// The order of the first attempt: an already-raised quota locks directly
+    /// (the fast path is kept), a launch that named the launcher's signal
+    /// waits for the raise before trying its own, and nothing named means the
+    /// old self-raise path.
+    #[test]
+    fn the_first_lock_waits_for_the_launcher_before_its_own_raise() {
+        let cap = 512 * MIB;
+        assert_eq!(
+            first_lock_choice(cap + QUOTA_SLACK, cap, true),
+            FirstLock::AlreadyRaised,
+            "a quota raised already is used directly, signal or not"
+        );
+        assert_eq!(
+            first_lock_choice(cap + QUOTA_SLACK, cap, false),
+            FirstLock::AlreadyRaised
+        );
+        assert_eq!(
+            first_lock_choice(0, cap, true),
+            FirstLock::WaitForLauncher,
+            "the launcher's raise must finish before the first lock"
+        );
+        assert_eq!(
+            first_lock_choice(0, cap, false),
+            FirstLock::SelfRaise,
+            "no launcher named a raise: the old path"
+        );
+        assert_eq!(
+            first_lock_choice(0, cap, true),
+            FirstLock::WaitForLauncher,
+            "a signal named by the launcher is waited for even with a default quota"
+        );
+    }
+
+    /// A named event this test opens (manual reset, initially unsignalled).
+    fn test_event(name: &str) -> windows_sys::Win32::Foundation::HANDLE {
+        let wide: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
+        // SAFETY: a NUL-terminated name, default attributes, manual reset.
+        let event =
+            unsafe { windows_sys::Win32::System::Threading::CreateEventW(std::ptr::null(), 1, 0, wide.as_ptr()) };
+        assert!(!event.is_null(), "CreateEventW failed: {}", last_error());
+        event
+    }
+
+    /// A unique kernel event name for this test process.
+    fn test_event_name(what: &str) -> String {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        format!(
+            "Local\\ReVIctoryHotlockTest-{what}-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Relaxed)
+        )
+    }
+
+    /// The ordering fix in one process: the first lock's wait blocks until the
+    /// launcher's signal arrives, so the quota it then reads is the raised one
+    /// (the test that follows pins the bound and the missing-event fallback).
+    #[test]
+    fn the_launcher_signal_is_waited_for_before_the_quota_is_read() {
+        use std::time::{Duration, Instant};
+        let name = test_event_name("signalled");
+        let event = test_event(&name);
+        let raw = event as usize;
+        let signaller = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            // SAFETY: the event handle the test opened; it stays open until the
+            // join below.
+            unsafe {
+                windows_sys::Win32::System::Threading::SetEvent(
+                    raw as windows_sys::Win32::Foundation::HANDLE,
+                )
+            };
+        });
+        let start = Instant::now();
+        let signalled = wait_for_launcher_signal(&name, 2_000);
+        let waited = start.elapsed();
+        signaller.join().expect("the signaller thread");
+        // SAFETY: the handle opened above, closed once.
+        unsafe { windows_sys::Win32::Foundation::CloseHandle(event) };
+        assert!(signalled, "the launcher's signal must be seen");
+        assert!(
+            waited >= Duration::from_millis(50),
+            "the child must wait for the launcher's raise, waited {waited:?}"
+        );
+    }
+
+    /// A launcher that never signals is a bounded wait (the allocating thread
+    /// must not hang), and a missing event returns at once instead of waiting.
+    #[test]
+    fn a_launcher_signal_that_never_comes_is_bounded() {
+        use std::time::{Duration, Instant};
+        let missing = test_event_name("missing");
+        let start = Instant::now();
+        assert!(!wait_for_launcher_signal(&missing, 2_000));
+        assert!(
+            start.elapsed() < Duration::from_millis(500),
+            "a missing event is not waited for"
+        );
+        let name = test_event_name("never-set");
+        let event = test_event(&name);
+        let start = Instant::now();
+        assert!(!wait_for_launcher_signal(&name, 50));
+        let waited = start.elapsed();
+        // SAFETY: the handle opened above, closed once.
+        unsafe { windows_sys::Win32::Foundation::CloseHandle(event) };
+        assert!(
+            waited >= Duration::from_millis(40),
+            "an event that exists but is never set is the timeout, waited {waited:?}"
+        );
+        assert!(
+            waited < Duration::from_secs(2),
+            "the wait is bounded, waited {waited:?}"
+        );
+    }
+
+    /// The control path: an off plan raises nothing (no process is opened) and
+    /// the policy locks nothing.
+    #[test]
+    fn a_disabled_plan_raises_nothing_and_locks_nothing() {
+        let off = plan_from(Some("0"), None, None);
+        assert!(!off.on());
+        assert!(
+            !raise_launched(std::process::id(), off),
+            "no raise for a launch whose child turned the switch off"
+        );
+        assert!(!raise_launched(0, plan_from(None, None, None)), "no pid, no raise");
+        assert_eq!(
+            decide(off, MIB as usize, 0, 0, 64 << 30, 64 << 30),
+            Decision::Off,
+            "the policy locks nothing when the switch is off"
+        );
     }
 
     /// The helper's spec parsing is bounded and refuses junk.

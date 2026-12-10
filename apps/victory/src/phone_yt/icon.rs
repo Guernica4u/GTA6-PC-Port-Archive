@@ -19,16 +19,7 @@ fn sd_rounded_box(x: f32, y: f32, hx: f32, hy: f32, r: f32) -> f32 {
 /// `(bx, by)`, `(cx, cy)` (negative inside).
 #[allow(clippy::too_many_arguments)]
 #[inline]
-fn point_in_triangle(
-    px: f32,
-    py: f32,
-    ax: f32,
-    ay: f32,
-    bx: f32,
-    by: f32,
-    cx: f32,
-    cy: f32,
-) -> bool {
+fn point_in_triangle(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32, cx: f32, cy: f32) -> bool {
     let d1 = (px - bx) * (ay - by) - (ax - bx) * (py - by);
     let d2 = (px - cx) * (by - cy) - (bx - cx) * (py - cy);
     let d3 = (px - ax) * (cy - ay) - (cx - ax) * (py - ay);

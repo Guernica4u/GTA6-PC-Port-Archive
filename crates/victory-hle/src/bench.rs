@@ -108,6 +108,15 @@ fn clear_pad_state() {
 /// spot ran through: the number an A/B of a memory policy (hot-page locking,
 /// `VICTORY_LOCK_HOT`) has to move. "Same fps, fewer faults" is the claim such
 /// a change has to earn at the same spot and route ([`ScoreRow`]).
+///
+/// **Caveat: the count mixes hard and soft faults.** `PageFaultCount`
+/// (`GetProcessMemoryInfo`) is soft and hard together; Windows has no cheap
+/// per-process hard-fault-only counter (the only one,
+/// `SYSTEM_PROCESS_INFORMATION.HardFaultCount`, needs a system-wide
+/// `NtQuerySystemInformation` enumeration, see `victory_gpu::page_faults`). A
+/// drop here can be fewer soft faults and does not by itself prove avoided
+/// paging: pair it with the frame-time tail at the same draw-matched spot (and,
+/// for paging specifically, `Memory\Pages Input/sec` or an ETW fault trace).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FaultSample {
     /// `PageFaultCount`: soft and hard faults together, since the start.
@@ -193,7 +202,9 @@ pub struct ScoreRow {
     pub max_ms: f64,
     pub gt50: u64,
     pub gt100: u64,
-    /// Page faults taken during the spot.
+    /// Page faults taken during the spot: soft and hard together
+    /// (`PageFaultCount`), so a drop is not by itself proof of avoided paging
+    /// (see [`FaultSample`]); read it with `gt50`/`gt100`/`max_ms`.
     pub faults: u64,
     pub faults_per_s: f64,
     /// Working set change over the spot, in KiB.
@@ -285,8 +296,10 @@ fn score_row(spot: &str, elapsed: f64, frames: u64, samples: &[f64], start: Faul
     }
 }
 
-/// The soft-fault rate during a spot, every second while it runs: the number
-/// to watch move between two runs of the same route.
+/// The fault rate (soft and hard together) during a spot, logged while it
+/// runs: the number to watch move between two runs of the same route, with the
+/// caveat that only the frame-time tail can say whether paging was avoided
+/// (see [`FaultSample`]).
 fn log_faults(spot: &str, start: FaultSample, elapsed: f64, frames: u64) {
     let now = FaultSample::now();
     let delta = now.delta(start);
@@ -297,7 +310,8 @@ fn log_faults(spot: &str, start: FaultSample, elapsed: f64, frames: u64) {
         faults_per_s = format_args!("{:.1}", delta.per_second(elapsed)),
         faults_per_frame = format_args!("{:.1}", delta.per_frame(frames)),
         resident_mb = (delta.resident_bytes >> 20),
-        "BENCH_FAULTS: page faults since the spot began"
+        "BENCH_FAULTS: page faults since the spot began (PageFaultCount: soft and hard together; a drop \
+         is not by itself proof of avoided paging, read it with the spot's gt50/gt100/max_ms)"
     );
 }
 
@@ -310,7 +324,8 @@ fn log_scorecard(rows: &[ScoreRow]) {
     tracing::info!(
         spots = rows.len(),
         "BENCH_SCORECARD: measured spots; A/B the same route and draw-matched spot, and compare \
-         faults_per_s and gt50/gt100/max_ms (VICTORY_LOCK_HOT=1 against 0)"
+         faults_per_s (soft and hard faults together) with gt50/gt100/max_ms (VICTORY_LOCK_HOT=1 \
+         against 0)"
     );
     for row in rows {
         tracing::info!("{}", row.line());
