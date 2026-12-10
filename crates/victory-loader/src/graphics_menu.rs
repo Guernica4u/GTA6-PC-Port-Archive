@@ -63,7 +63,9 @@
 //!    vehicle seat/hood attach positions (`mode == 1 | 2 | 3`) in `FUN_14427e590`
 //!    to `case 0` (`FUN_14427e850`, driver ped head bone transformed into
 //!    vehicle-local space) so interior First Person always sits at eye level
-//!    instead of the uncalibrated `seat_dside_f` pelvis cushion.
+//!    instead of the uncalibrated `seat_dside_f` pelvis cushion. When it is off
+//!    the hooks pass through to the title, so First Person the title enters
+//!    itself is untouched; only the On -> Off change leaves First Person, once.
 //!
 //! All site bytes are compared before anything is written; another build of
 //! the title is left alone and logged.
@@ -133,6 +135,11 @@ static LAST_VIEW_MODE_MGR: AtomicUsize = AtomicUsize::new(0);
 /// Set on the exact frame a View-button press exits First Person so the
 /// subsequent `CycleViewMode` call lands cleanly on Third-Person Close (`0`).
 static FP_JUST_EXITED: AtomicBool = AtomicBool::new(false);
+/// Set when the Dev toggle goes On -> Off; [`fp_enforce_restrictions`] consumes
+/// it on the next gameplay frame to leave First Person once.
+// shortcut: exits whatever First Person is active at that moment, not only the
+// one our hooks entered; track the entering hook if the title's own gets cut.
+static FP_EXIT_PENDING: AtomicBool = AtomicBool::new(false);
 /// Tracks whether First Person (`mode == 2`) was active on the previous frame
 /// so state transitions are logged once.
 static FP_WAS_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -592,7 +599,11 @@ extern "system" fn custom_toggle_on_changed(
             save_dev_settings_if_enabled();
             tracing::info!(enabled, "dev_menu: Ultimate Edition entitlements toggled");
         } else if kind == ToggleKind::FirstPerson as u8 {
-            FIRST_PERSON_ENABLED.store(enabled, Ordering::Release);
+            let was_on = FIRST_PERSON_ENABLED.swap(enabled, Ordering::AcqRel);
+            // On -> Off arms the one-shot exit, back On cancels it, Off -> Off leaves it.
+            if enabled || was_on {
+                FP_EXIT_PENDING.store(!enabled, Ordering::Release);
+            }
             save_dev_settings_if_enabled();
             tracing::info!(enabled, "dev_menu: Enable First Person toggled");
         }
@@ -1000,8 +1011,8 @@ pub extern "system" fn entitlement_override(entitlement_hash: u32) -> u8 {
 /// Hook 8a (`+0x42242de`, `call FUN_14014c9a0` inside `FUN_1442240e0`):
 /// checks the `ToggleFirstPerson` (`0x5596a781`) input action.
 ///
-/// - When [`FIRST_PERSON_ENABLED`] is `false`, returns `0` so First Person
-///   cannot be activated.
+/// - When [`FIRST_PERSON_ENABLED`] is `false`, returns what the title's own
+///   check returns, so Off behaves exactly like the unhooked title.
 /// - When [`FIRST_PERSON_ENABLED`] is `true`, preserves the native `0x5596a781`
 ///   action and additionally maps a View/Camera button press (`0xbd4a4d8d` /
 ///   `0xb36375c2`) while already in First Person (`*(mgr + 0x98) == 2`) to exit
@@ -1012,13 +1023,16 @@ pub extern "system" fn entitlement_override(entitlement_hash: u32) -> u8 {
 pub unsafe extern "system" fn fp_toggle_input_check(count: u32, arr: *const *const u8, action_hash: u32) -> u8 {
     type HasInputAction = unsafe extern "system" fn(u32, *const *const u8, u32) -> u8;
     let has_action_addr = ADDR_HAS_INPUT_ACTION.load(Ordering::Acquire);
-    if has_action_addr == 0 || !FIRST_PERSON_ENABLED.load(Ordering::Acquire) {
+    if has_action_addr == 0 {
         return 0;
     }
     // SAFETY: `has_action_addr` is `FUN_14014c9a0` and `(count, arr)` were
     // loaded directly from `DAT_14a9b3e18 + 0xe94 / +0xe98` by `FUN_1442240e0`.
     unsafe {
         let has_action: HasInputAction = std::mem::transmute(has_action_addr);
+        if !FIRST_PERSON_ENABLED.load(Ordering::Acquire) {
+            return has_action(count, arr, action_hash);
+        }
         if has_action(count, arr, action_hash) != 0 {
             return 1;
         }
@@ -1101,8 +1115,10 @@ pub unsafe extern "system" fn fp_cycle_view_mode(mgr: *mut u8) {
 /// Hook 8c (`+0x4224467`, `call FUN_144224620` inside `FUN_1442240e0`):
 /// runs every gameplay frame on `camViewModeManager` to:
 /// 1. Record `LAST_VIEW_MODE_MGR` and clear any stale `FP_JUST_EXITED` flag.
-/// 2. Immediately exit First Person (`mode = 0`, `d8 = 1`) if the user toggled
-///    **Enable First Person** OFF while in First Person.
+/// 2. Exit First Person (`mode = 0`, `d8 = 1`) once, on the first frame after
+///    the user toggled **Enable First Person** OFF while in First Person. On
+///    every other frame with the toggle OFF only `FUN_144224620` runs, so First
+///    Person the title enters itself is left alone.
 /// 3. Temporarily suppress the global metadata disable expression at
 ///    `*(mgr + 0x30) / *(mgr + 0x38)` while [`FIRST_PERSON_ENABLED`] is on so
 ///    `FUN_144224620` does not kick First Person back to Third Person, while
@@ -1132,7 +1148,10 @@ pub unsafe extern "system" fn fp_enforce_restrictions(mgr: *mut u8) {
     unsafe {
         let enforce: EnforceFn = std::mem::transmute(enforce_addr);
         if !enabled {
-            if mgr.add(0x98).cast::<i32>().read() == 2 && set_mode_addr != 0 {
+            if FP_EXIT_PENDING.swap(false, Ordering::AcqRel)
+                && mgr.add(0x98).cast::<i32>().read() == 2
+                && set_mode_addr != 0
+            {
                 let set_mode: SetModeFn = std::mem::transmute(set_mode_addr);
                 set_mode(mgr, 0);
                 mgr.add(0xd8).write(1);
@@ -2148,6 +2167,7 @@ pub unsafe fn apply(base: usize, size: usize, layout: &Layout) -> Patched {
     ADDR_FP_PITCH_OFFSET.store(base + layout.fp_pitch_offset_at, Ordering::Release);
     LAST_VIEW_MODE_MGR.store(0, Ordering::Release);
     FP_JUST_EXITED.store(false, Ordering::Release);
+    FP_EXIT_PENDING.store(false, Ordering::Release);
     FP_WAS_ACTIVE.store(false, Ordering::Release);
     FP_LAST_DIAG.store(0, Ordering::Release);
     FP_LOGGED_MODES.store(0, Ordering::Release);
@@ -3047,6 +3067,20 @@ mod tests {
             assert_eq!(fake_vm.as_ptr().add(0x98).cast::<i32>().read(), 0);
             assert_eq!(fake_vm[0xd8], 1);
 
+            // Toggle stays OFF: that exit was one-shot, so First Person the title enters itself
+            // is left alone (metadata block cleared, or fake_enforce_fp kicks it as the title would).
+            fake_vm.as_mut_ptr().add(0x30).cast::<usize>().write(0);
+            fake_vm[0xd8] = 0;
+            fake_set_view_mode(fake_vm.as_mut_ptr(), 2);
+            fp_enf_fn(fake_vm.as_mut_ptr());
+            assert_eq!(fake_vm.as_ptr().add(0x98).cast::<i32>().read(), 2);
+            assert_eq!(fake_vm[0xd8], 0);
+
+            // Toggle OFF: 8a is the title's own check, with no View-button mapping in First Person.
+            assert_eq!(fp_in_fn(1, action_ptrs.as_ptr(), 0x5596_a781), 0);
+            action_rec.as_mut_ptr().add(0x24).cast::<u32>().write(0x5596_a781);
+            assert_eq!(fp_in_fn(1, action_ptrs.as_ptr(), 0x5596_a781), 1);
+
             // Destroy all three widgets cleanly via vt0[0] (simulating tab switch in FUN_1422fa620).
             let dtor: extern "system" fn(*mut u8, i32) -> *mut u8 =
                 std::mem::transmute(CUSTOM_VT0[0].load(Ordering::Acquire));
@@ -3094,6 +3128,7 @@ mod tests {
             FIRST_PERSON_ENABLED.store(true, Ordering::Release);
             LAST_VIEW_MODE_MGR.store(0, Ordering::Release);
             FP_JUST_EXITED.store(false, Ordering::Release);
+            FP_EXIT_PENDING.store(false, Ordering::Release);
             FP_WAS_ACTIVE.store(false, Ordering::Release);
             FP_LOGGED_MODES.store(0, Ordering::Release);
             FP_HEAD_META_PTR.store(0, Ordering::Release);
