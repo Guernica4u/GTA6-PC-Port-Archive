@@ -3755,7 +3755,7 @@ pub fn title_memory_freed(at: usize, len: usize) {
     // (Host ray-tracing structures filed at that address go, hardware ray
     // tracing only; a whole allocation by its extent, as no budget evicts
     // them.)
-    if crate::hwrt::requested() {
+    if crate::hwrt::rt_active() {
         let len = if len != 0 { len } else { allocation_end(at, at) - at };
         crate::hwrt::title_memory_freed(at, len);
     }

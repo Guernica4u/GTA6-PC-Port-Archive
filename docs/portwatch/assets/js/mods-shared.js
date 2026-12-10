@@ -17,6 +17,8 @@ export const MOD_CATEGORIES = [
     mark: '<circle cx="12" cy="12" r="4"/><path d="M12 2.5v2.2M12 19.3v2.2M4.6 4.6l1.6 1.6M17.8 17.8l1.6 1.6M2.5 12h2.2M19.3 12h2.2M4.6 19.4l1.6-1.6M17.8 6.2l1.6-1.6"/>' },
   { key: 'fixes', label: 'Fixes', blurb: 'Performance, stutter and bug fixes', tone: 'green',
     mark: '<path d="M14.7 6.3a4 4 0 0 0 5 5L21 13l-7.5 7.5a2.1 2.1 0 0 1-3-3L18 10"/><path d="M3 21l6-6"/><path d="M9.3 6.3 6 3 3 6l3.3 3.3"/>' },
+  { key: 'fun', label: 'Fun', blurb: 'Powers, AI NPCs, sandbox and wild stuff', tone: 'magenta',
+    mark: '<path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9L12 3z"/><path d="M19 3v3M20.5 4.5h-3M5 17v3M6.5 18.5h-3"/>' },
   { key: 'other', label: 'Other', blurb: 'Photo modes, radio, everything else', tone: 'gold',
     mark: '<rect x="4" y="4" width="7" height="7" rx="1.5"/><rect x="13" y="4" width="7" height="7" rx="1.5"/><rect x="4" y="13" width="7" height="7" rx="1.5"/><rect x="13" y="13" width="7" height="7" rx="1.5"/>' },
 ];

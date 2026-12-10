@@ -192,8 +192,8 @@ _CURATED: dict[str, SettingMeta] = {
         title="Ray Tracing",
         group="Essential",
         summary=(
-            "Enables hardware-accelerated ray-traced lighting and reflections (~34 fps avg at 1440p FSR Balanced "
-            "on RX 7900 XT). Turning this OFF boosts FPS (~40+ fps) and saves ~1–2 GB of VRAM."
+            "Enables ray-traced lighting and reflections (runs on GPU RT cores via DXR 1.1 by default, "
+            "~44 fps avg at 1440p FSR Quality on RX 7900 XT). Turning this OFF boosts FPS and saves ~1–2 GB of VRAM."
         ),
         default_label="Default (On — Ray tracing enabled)",
         choice_labels={
@@ -201,6 +201,23 @@ _CURATED: dict[str, SettingMeta] = {
             "1": "On — Ray-traced reflections & global illumination",
         },
         impacts=("FPS: High", "Visuals: High", "VRAM: Medium"),
+    ),
+    "VICTORY_HW_RT": SettingMeta(
+        key="VICTORY_HW_RT",
+        title="Hardware Ray Tracing (DXR 1.1)",
+        group="Essential",
+        summary=(
+            "Default RT backend: runs ray-tracing queries directly on your GPU's RT cores via DXR 1.1 for ~20% higher FPS "
+            "with RT on. Automatically falls back to software RT on GPUs without DXR 1.1; set Off to force software RT fallback. "
+            "Switching between Hardware and Software RT needs shaders + pipeline warming once for that mode."
+        ),
+        default_label="Default (On — Hardware RT)",
+        choice_labels={
+            "0": "Off — Software RT fallback (needs software shaders + warm)",
+            "1": "On — DXR 1.1 hardware RT (default)",
+        },
+        impacts=("FPS: Higher with RT", "Re-warms if changed"),
+        rewarms_pipelines=True,
     ),
     "VICTORY_FRAME_INTERVAL_MS": SettingMeta(
         key="VICTORY_FRAME_INTERVAL_MS",
@@ -1113,23 +1130,6 @@ _CURATED: dict[str, SettingMeta] = {
         default_label="Default (Off)",
         choice_labels={"0": "Off", "1": "On — Experimental look-ahead"},
     ),
-    "VICTORY_HW_RT": SettingMeta(
-        key="VICTORY_HW_RT",
-        title="Hardware Ray Tracing (DXR 1.1)",
-        group="Advanced & Experimental",
-        summary=(
-            "Experimental: lifts ray-tracing traversal loops to DXR 1.1 ray queries on host acceleration structures. "
-            "Requires DXR 1.1 and Ray Tracing = On; pair with Drop Overwritten Structures = On on 16–20 GB GPUs. "
-            "Needs HWRT shader translation and pipeline warming."
-        ),
-        default_label="Default (Off — Software RT)",
-        choice_labels={
-            "0": "Off — Standard software RT",
-            "1": "On — DXR 1.1 hardware RT (needs HWRT shaders + warm)",
-        },
-        impacts=("FPS: Higher with RT", "VRAM: Higher", "Re-warms pipelines"),
-        rewarms_pipelines=True,
-    ),
     "VICTORY_HW_RT_REFIT": SettingMeta(
         key="VICTORY_HW_RT_REFIT",
         title="Hardware RT: Refit Updates",
@@ -1150,9 +1150,9 @@ _CURATED: dict[str, SettingMeta] = {
         key="VICTORY_HW_RT_DEMOTE",
         title="Hardware RT: Compact Idle Structures",
         group="Advanced & Experimental",
-        summary="With Hardware Ray Tracing enabled, rebuilds idle updatable BLAS compactly to save VRAM until updated again.",
-        default_label="Default (Off)",
-        choice_labels={"0": "Off", "1": "On — Compact idle BLAS (saves VRAM)"},
+        summary="On by default with Hardware Ray Tracing: rebuilds idle updatable BLAS compactly to save VRAM until updated again.",
+        default_label="Default (On — Compact idle)",
+        choice_labels={"0": "Off — Keep updatable BLAS uncompacted", "1": "On — Compact idle BLAS (default)"},
         impacts=("VRAM: Lower with HWRT",),
     ),
     "VICTORY_HW_RT_PACK": SettingMeta(
@@ -1168,11 +1168,11 @@ _CURATED: dict[str, SettingMeta] = {
         title="Hardware RT: Drop Overwritten Structures",
         group="Advanced & Experimental",
         summary=(
-            "Recommended with Hardware Ray Tracing: frees host BLAS structures whose title memory has been overwritten "
+            "On by default with Hardware Ray Tracing: frees host BLAS structures whose title memory has been overwritten "
             "so HWRT VRAM stays bounded instead of growing until OOM."
         ),
-        default_label="Default (Off)",
-        choice_labels={"0": "Off — Keep structures (VRAM grows)", "1": "On — Reclaim overwritten BLAS (recommended)"},
+        default_label="Default (On — Reclaim BLAS)",
+        choice_labels={"0": "Off — Keep structures (VRAM grows)", "1": "On — Reclaim overwritten BLAS (default)"},
         impacts=("VRAM: Essential for HWRT",),
     ),
     "VICTORY_HW_RT_NAMED": SettingMeta(

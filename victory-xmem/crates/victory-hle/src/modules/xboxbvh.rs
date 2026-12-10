@@ -307,7 +307,7 @@ fn wrappers() -> [usize; 7] {
 /// its wrapper when the import is one of [`TAPPED`] and the switch is on
 /// (VIctory-xmem HWRT — LOCKhart07, dyshay, Tommie Hansen, PR #825).
 pub fn wrap(dll: &str, name: &str, address: usize) -> usize {
-    wrap_with(victory_gpu::hwrt::requested(), dll, name, address)
+    wrap_with(victory_gpu::hwrt::rt_active(), dll, name, address)
 }
 
 /// Testable implementation of [`wrap`] gated on explicit `on` flag.

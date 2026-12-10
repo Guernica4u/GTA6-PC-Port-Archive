@@ -1,14 +1,42 @@
+# Locate clang-cl, falling back to versioned Debian/Ubuntu names (clang-cl-18,
+# /usr/lib/llvm-*/bin/clang-cl) when unversioned clang-cl is not on PATH (#951).
+find_clang_cl() {
+  local cand
+  if cand=$(command -v clang-cl 2>/dev/null); then
+    printf '%s\n' "$cand"
+    return 0
+  fi
+  local dir
+  local -a cands=()
+  local IFS=:
+  for dir in $PATH; do
+    [ -d "$dir" ] || continue
+    for cand in "$dir"/clang-cl-[0-9]*; do
+      [ -x "$cand" ] && cands+=("$cand")
+    done
+  done
+  for cand in /usr/lib/llvm-*/bin/clang-cl; do
+    [ -x "$cand" ] && cands+=("$cand")
+  done
+  if (( ${#cands[@]} )); then
+    printf '%s\n' "${cands[@]}" | sort -rV | head -n 1
+    return 0
+  fi
+  return 1
+}
+
 # Check the actual cross-compiler inputs, not merely an extracted VC directory.
 # Returns 0 when usable, 2 when clang-cl/lld-link are missing from PATH, or 1
 # when the SDK tree is missing/incomplete. Pass "verbose" as $2 to print probe
 # diagnostics on failure.
 sdk_ready() (
-  local sdk=$1 verbose=${2:-} probe rc
+  local sdk=$1 verbose=${2:-} probe rc clang_cl
   [ -d "$sdk/VC" ] && [ -d "$sdk/Windows Kits" ] || return 1
   if [ "${VICTORY_SKIP_SDK_CHECK:-0}" = 1 ]; then
     return 0
   fi
-  if ! command -v clang-cl >/dev/null 2>&1 || ! command -v lld-link >/dev/null 2>&1; then
+  clang_cl=$(find_clang_cl) || clang_cl=""
+  if [ -z "$clang_cl" ] || ! command -v lld-link >/dev/null 2>&1; then
     if [ "$verbose" = verbose ]; then
       echo "sdk probe requires clang-cl and lld-link on PATH (run inside the build environment, e.g. distrobox enter development)" >&2
     fi
@@ -24,7 +52,7 @@ C
   # Compiled and linked in two steps: clang-cl's own link step asks for its
   # clang_rt.builtins, which a clang-cl without Windows runtimes (ROCm's)
   # does not have, and the SDK is not at fault then.
-  if ! env -u INCLUDE -u LIB -u LIBPATH clang-cl --target=x86_64-pc-windows-msvc \
+  if ! env -u INCLUDE -u LIB -u LIBPATH "$clang_cl" --target=x86_64-pc-windows-msvc \
     -winsysroot "$sdk" /nologo /MD /TC /c "$probe/check.c" "/Fo$probe/check.obj" \
     >"$probe/err" 2>&1; then
     if [ "$verbose" = verbose ]; then

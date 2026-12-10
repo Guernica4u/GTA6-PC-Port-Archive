@@ -2977,6 +2977,11 @@ impl State {
                     // (matching `root_view`); avoid stamping 64 MiB of `WANT`
                     // onward across unrelated streaming regions.
                     crate::um::lazy::want(address as usize, 1 << 16, crate::um::lazy::Who::Root);
+                } else if writable {
+                    crate::um::lazy::want_onward_writable(
+                        address as usize,
+                        crate::um::lazy::Who::Root,
+                    );
                 } else {
                     crate::um::lazy::want_onward(address as usize, crate::um::lazy::Who::Root);
                 }
@@ -3013,6 +3018,12 @@ impl State {
                 continue;
             };
             crate::um::cpu_pointer(address, 1, "writable root address");
+            if crate::um::covers(address, 4) {
+                crate::um::lazy::want_onward_writable(
+                    address as usize,
+                    crate::um::lazy::Who::Root,
+                );
+            }
             if let Some(shadow) = crate::shadow::find(address, 1) {
                 if builder && shadow.in_place() && shadow.is_window() {
                     let len = list.defer_bvh(&shadow, address, false, true, || {
@@ -5614,7 +5625,7 @@ impl State {
                 self.sent.forget(true, param);
             }
         }
-        if crate::hwrt::requested()
+        if crate::hwrt::rt_active()
             && let Some(s) = p.stages.first()
         {
             crate::hwrt::note_dispatch(&s.translated().ray_queries);
@@ -7357,7 +7368,7 @@ impl State {
         // (The title's traversal programs run indirect too: counted as a
         // direct dispatch is.)
         if kind == DISPATCH
-            && crate::hwrt::requested()
+            && crate::hwrt::rt_active()
             && let Some(s) = p.stages.first()
         {
             crate::hwrt::note_dispatch(&s.translated().ray_queries);

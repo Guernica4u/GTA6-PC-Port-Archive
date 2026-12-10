@@ -59,6 +59,11 @@ class SettingsCatalogTests(unittest.TestCase):
 
         hwrt = next(item for item in display if item.key == "VICTORY_HW_RT")
         self.assertTrue(hwrt.rewarms_pipelines)
+        self.assertEqual(hwrt.group, "Essential")
+        defs_by_name = {d.name: d for d in defs}
+        self.assertEqual(defs_by_name["VICTORY_HW_RT"].default, "1")
+        self.assertEqual(defs_by_name["VICTORY_HW_RT_REUSE"].default, "1")
+        self.assertEqual(defs_by_name["VICTORY_HW_RT_DEMOTE"].default, "1")
 
     def test_unknown_future_setting_falls_back_gracefully(self) -> None:
         future = SettingDef(

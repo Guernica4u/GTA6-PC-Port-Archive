@@ -295,8 +295,12 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
         self.select_section("settings")
         self._settings.focus_search()
 
-    def toast(self, message: str) -> None:
-        self.toast_overlay.add_toast(Adw.Toast(title=message))
+    def toast(self, message: str, *, button_label: str = "", action_name: str = "") -> None:
+        toast = Adw.Toast(title=message)
+        if button_label and action_name:
+            toast.set_button_label(button_label)
+            toast.set_action_name(action_name)
+        self.toast_overlay.add_toast(toast)
 
     # --- Sidebar Navigation ---
 
@@ -356,6 +360,12 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
         )
 
     def _set_repo_path(self, path: Path) -> None:
+        if host.is_flatpak_portal_path(path):
+            self.toast(
+                "Flatpak could not resolve that folder's host path (/run/flatpak/doc/…). "
+                "Grant filesystem access in Flatseal or move the repo into your home folder."
+            )
+            return
         ok, msg = validate_repo_dir(path)
         if not ok:
             self.toast(msg)
@@ -380,10 +390,17 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
         )
 
     def _set_game_dir(self, path: Path) -> None:
-        if not (path / "game_scarlett_master.exe").is_file():
+        if host.is_flatpak_portal_path(path):
+            self.toast(
+                "Flatpak returned a sandbox-only path (/run/flatpak/doc/…) that run.sh cannot use. "
+                "Set GAME=/real/host/path in run.conf or grant folder access in Flatseal."
+            )
+            return
+        if not host.check_game_dir(str(path)):
             self.toast("That folder does not contain game_scarlett_master.exe.")
             return
-        self._save_run_conf_edits({"GAME": str(path.resolve())})
+        resolved = path if host.in_flatpak() and not path.exists() else path.resolve()
+        self._save_run_conf_edits({"GAME": str(resolved)})
 
     def open_profile_dir(self) -> None:
         if self._repo is None:
@@ -430,12 +447,15 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
                 protected_folders=protected,
                 preferred_active_folder=preferred,
             )
+            game_dir = doc.explicit.get("GAME", "")
+            game_dir_ok = host.check_game_dir(game_dir)
             readiness = inspect_readiness(
                 repo,
                 doc,
                 expected_source_id=expected_id,
                 cache=cache,
                 gamescope_hdr=gamescope_hdr,
+                game_dir_valid=game_dir_ok,
             )
             history = host.query_version_history(repo, saved_return_branch=saved_branch)
             catalog = host.query_branch_catalog(
@@ -517,8 +537,9 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
         if wrote:
             if edits.get("VICTORY_HDR") == "1":
                 self.toast("Saved run.conf — warning: HDR is currently broken and prevents the game from booting.")
-            elif edits.get("VICTORY_HW_RT") == "1":
-                self.toast("Saved Hardware RT — run Translate Shaders & Warm Pipelines on Play & Status.")
+            elif "VICTORY_HW_RT" in edits:
+                mode_label = "Software RT fallback" if edits.get("VICTORY_HW_RT") == "0" else "Hardware RT"
+                self.toast(f"Saved {mode_label} — check Setup & Readiness on Play & Status if shaders/warm are needed.")
             else:
                 self.toast("Saved changes to run.conf.")
         else:
@@ -695,7 +716,12 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
             return GLib.SOURCE_REMOVE
         else:
             self._queued_steps.clear()
-            self.toast(f"{label} exited with code {code} — see log.")
+            hint = (
+                f"{label} exited with code 53 (missing Windows DLL / outdated Proton) — see log."
+                if code == 53
+                else f"{label} exited with code {code} — see log."
+            )
+            self.toast(hint, button_label="Create Report", action_name="win.diagnostic-report")
         self.refresh_all()
         self.trigger_update_check(silent_if_ok=True)
         return GLib.SOURCE_REMOVE

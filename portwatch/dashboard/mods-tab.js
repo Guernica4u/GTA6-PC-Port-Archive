@@ -116,8 +116,9 @@ panel?.addEventListener('click', async (ev) => {
     const note = card?.querySelector('.mod-review-note')?.value?.trim() || '';
     b.disabled = true;
     try {
-      await api('admin/mod-review', { method: 'POST', body: JSON.stringify({ id: b.dataset.id, decision: b.dataset.modDecision, note }) });
+      const r = await api('admin/mod-review', { method: 'POST', body: JSON.stringify({ id: b.dataset.id, decision: b.dataset.modDecision, note }) });
       await load();
+      roleNote(r);
     } catch (e) {
       $('#mods-q-status').textContent = `Review failed: ${e.message}`;
       b.disabled = false;
@@ -127,14 +128,25 @@ panel?.addEventListener('click', async (ev) => {
   if (b.dataset.claimDecision) {
     b.disabled = true;
     try {
-      await api('admin/claim-review', { method: 'POST', body: JSON.stringify({ id: b.dataset.id, decision: b.dataset.claimDecision }) });
+      const r = await api('admin/claim-review', { method: 'POST', body: JSON.stringify({ id: b.dataset.id, decision: b.dataset.claimDecision }) });
       await load();
+      roleNote(r);
     } catch (e) {
       $('#mods-q-status').textContent = `Claim review failed: ${e.message}`;
       b.disabled = false;
     }
   }
 });
+
+// Approvals give the developer the Mod Dev role on Fluxer; say whether that worked.
+function roleNote(r) {
+  const role = r && r.role;
+  if (!role) return;
+  const el = $('#mods-q-status');
+  if (role.failed?.length) el.textContent = `Approved, but the Mod Dev role couldn't be given${role.error ? ` (${role.error})` : ''}: give it by hand on Fluxer.`;
+  else if (role.granted?.length) el.textContent = `Approved: Mod Dev role given on Fluxer (${role.granted.length}).`;
+  else el.textContent = 'Approved: no linked developer to give the Mod Dev role to.';
+}
 
 window.addEventListener('db-tab', (ev) => { if (ev.detail === 'mods') load(); });
 if (panel && !panel.hidden) load();

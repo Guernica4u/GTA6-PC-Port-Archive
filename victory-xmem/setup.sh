@@ -172,6 +172,10 @@ step_tools() {
   fi
   for t in git curl unzip tar xz python3 pkg-config ninja glslangValidator clang-cl lld-link llvm-lib x86_64-w64-mingw32-gcc x86_64-w64-mingw32-g++ x86_64-w64-mingw32-strip widl cargo make flex bison systemd-run unshare; do
     if [ "$t" = cargo ] && (( rustup_init )); then continue; fi
+    if [ "$t" = clang-cl ]; then
+      find_clang_cl >/dev/null || missing+=("$t")
+      continue
+    fi
     command -v "$t" >/dev/null || missing+=("$t")
   done
   if [ -z "${PROTON_DIR:-}" ]; then
@@ -252,9 +256,12 @@ step_mesa() {
       -Dgles1=disabled -Dgles2=disabled -Dopengl=false -Dgbm=disabled -Dglx=disabled -Degl=disabled \
       -Dvideo-codecs= -Dvulkan-layers= -Dtools=
   fi
-  logged mesa meson configure "$b" -Dradv-build-id="${RADV_BUILD_ID[0]}"
+  logged mesa meson configure "$b" --prefix "$deps/mesa-inst" -Dradv-build-id="${RADV_BUILD_ID[0]}"
   echo "building mesa"
   logged mesa meson install -C "$b"
+  if [ -f "$deps/mesa/.git/um-stamp" ]; then
+    cp -f "$deps/mesa/.git/um-stamp" "$deps/mesa-inst/.um-stamp"
+  fi
 }
 
 step_vkd3d() {
@@ -335,8 +342,13 @@ step_fsr4() {
   local bridge=
   if [ -f "${PROTON_DIR:-}/files/lib/wine/x86_64-windows/amdxc64.dll" ]; then bridge=$PROTON_DIR/files/lib/wine/x86_64-windows/amdxc64.dll; fi
   local proton
+  local -a sys_ge steam_protons
+  mapfile -t sys_ge < <(printf '%s\n' \
+    /usr/share/steam/compatibilitytools.d/proton-ge-custom* \
+    /usr/share/steam/compatibilitytools.d/GE-Proton* | sort -rV)
+  mapfile -t steam_protons < <(printf '%s\n' "$HOME"/.local/share/Steam/steamapps/common/Proton* | sort -rV)
   # The Proton env.sh found first: it may be none of Steam's own.
-  for proton in "$PROTON_DIR" "$HOME/.local/share/Steam/steamapps/common/Proton - Experimental" "$HOME"/.local/share/Steam/steamapps/common/Proton*; do
+  for proton in "$PROTON_DIR" "${sys_ge[@]}" "$HOME/.local/share/Steam/steamapps/common/Proton - Experimental" "$HOME/.local/share/Steam/steamapps/common/Proton Hotfix" "${steam_protons[@]}"; do
     if [ -n "$bridge" ]; then break; fi
     if [ -f "$proton/files/lib/wine/x86_64-windows/amdxc64.dll" ]; then bridge=$proton/files/lib/wine/x86_64-windows/amdxc64.dll; fi
   done

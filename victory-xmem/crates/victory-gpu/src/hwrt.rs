@@ -113,22 +113,79 @@ use decoded_cache::DecodedCache;
 /// Exact AVX2/FMA Quant24 vertex decoding (Tommie Hansen, PR #834).
 mod quant24_cpu;
 
-/// `VICTORY_HW_RT=1` (off by default): hardware ray tracing (VIctory-xmem HWRT —
-/// LOCKhart07, dyshay, Tommie Hansen, PR #825). The title's
+/// Returns `true` when an environment toggle is unset, empty, or anything other than `"0"`.
+fn env_default_on(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_none_or(|v| v != "0")
+}
+
+/// Resolves whether hardware ray tracing should be enabled given `VICTORY_HW_RT`
+/// and host DXR 1.1 capability. Returns `(enable_hwrt, fell_back_to_software)`.
+fn resolve_hw_rt_env(current: Option<&std::ffi::OsStr>, dxr_supported: bool) -> (bool, bool) {
+    if current.is_some_and(|v| v == "0") {
+        return (false, false);
+    }
+    if dxr_supported {
+        (true, false)
+    } else {
+        (false, true)
+    }
+}
+
+/// Resolves the `VICTORY_HW_RT` default against the host D3D12 device's DXR 1.1
+/// support before shader translation or HWRT runtime initialization reads it.
+///
+/// - `VICTORY_HW_RT=0`: stays off (explicit software RT fallback).
+/// - Unset / empty / `1` on DXR 1.1 GPU: sets `VICTORY_HW_RT=1`.
+/// - Unset / empty / `1` on non-DXR-1.1 GPU: sets `VICTORY_HW_RT=0` and logs
+///   an automatic fallback to software ray tracing.
+pub(crate) fn resolve_from_device(device: &ID3D12Device) {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let current = std::env::var_os("VICTORY_HW_RT");
+        let dxr = supported(device);
+        let (enable, fell_back) = resolve_hw_rt_env(current.as_deref(), dxr);
+        let target = if enable { "1" } else { "0" };
+        if current.as_deref() != Some(std::ffi::OsStr::new(target)) {
+            // SAFETY: invoked at startup on Windows before shader/HWRT queries read
+            // `VICTORY_HW_RT`; Windows serializes process environment mutations.
+            unsafe { std::env::set_var("VICTORY_HW_RT", target) };
+        }
+        if fell_back {
+            tracing::warn!(
+                tier = raytracing_tier(device).0,
+                "hardware ray tracing requires DXR 1.1; falling back to software ray tracing"
+            );
+        }
+    });
+}
+
+/// Opens the host D3D12 device so [`resolve_from_device`] settles the default
+/// `VICTORY_HW_RT` mode against actual DXR 1.1 capability before worker threads
+/// or shader translation read it.
+pub fn resolve_default() {
+    let _ = host();
+}
+
+/// Whether the title's ray-tracing structure builder is allowed to run
+/// (`VICTORY_BVH_BUILDER=1`).
+pub fn bvh_builder_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1"))
+}
+
+/// `VICTORY_HW_RT=1` (on by default on DXR 1.1 GPUs; `VICTORY_HW_RT=0` or a
+/// non-DXR-1.1 GPU falls back to software RT): hardware ray tracing (VIctory-xmem
+/// HWRT — LOCKhart07, dyshay, Tommie Hansen, PR #825). The title's
 /// `XboxBvhBuilder` calls are tapped (`victory-hle`'s `xboxbvh`) and become
 /// host DXR 1.1 structures too, and the translator lifts the console's
-/// traversal loops to `RayQuery` (the same variable). The title's builder
-/// keeps running: loops not lifted walk its structures, so it must run
-/// (`VICTORY_BVH_BUILDER=1`); without it they find nothing, which is said
-/// loudly here. Without the switch nothing of this module runs.
+/// traversal loops to `RayQuery` (the same variable).
 pub fn requested() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let on = std::env::var_os("VICTORY_HW_RT").is_some_and(|v| v == "1");
-        if on && std::env::var_os("VICTORY_BVH_BUILDER").is_none_or(|v| v != "1") {
-            tracing::error!(
-                "VICTORY_HW_RT=1 without VICTORY_BVH_BUILDER=1: the title's structure builder does not run, so the \
-                 traversal loops left on the software walk find nothing (a picture loss); set both"
+        if on && !bvh_builder_on() {
+            tracing::info!(
+                "ray tracing is disabled (VICTORY_BVH_BUILDER=0); hardware ray tracing stays idle"
             );
         }
         if on && !victory_shader::emit::hw_rt_lift() {
@@ -138,6 +195,14 @@ pub fn requested() -> bool {
         }
         on
     })
+}
+
+/// Whether hardware ray tracing is enabled AND ray tracing itself
+/// (`VICTORY_BVH_BUILDER=1`) is active. Returns `false` in `nort` / RT-off runs
+/// so BLAS builders, RTAS barriers, and HWRT VRAM budgets stay completely idle
+/// while sharing the unified HWRT shader/pipeline cache.
+pub fn rt_active() -> bool {
+    requested() && bvh_builder_on()
 }
 
 /// Whether a BLAS the title asks to update is refitted on the host (DXR 1.1
@@ -168,9 +233,9 @@ pub(crate) fn supported(device: &ID3D12Device) -> bool {
     raytracing_tier(device).0 >= D3D12_RAYTRACING_TIER_1_1.0 && device.cast::<ID3D12Device5>().is_ok()
 }
 
-/// Whether hardware ray tracing is asked for and running on the host card (VIctory-xmem HWRT — PR #825).
+/// Whether hardware ray tracing is active with RT enabled and running on the host card (VIctory-xmem HWRT — PR #825).
 pub(crate) fn active() -> bool {
-    requested() && manager().is_some()
+    rt_active() && manager().is_some()
 }
 
 // ---------------------------------------------------------------------------
@@ -1549,11 +1614,11 @@ unsafe impl Send for Inputs {}
 // SAFETY: as above.
 unsafe impl Sync for Inputs {}
 
-/// `VICTORY_HW_RT_DEMOTE=1`: updatable structures the title stopped
-/// updating are built again compact. Off by default.
+/// `VICTORY_HW_RT_DEMOTE` (on by default with HWRT; `=0` disables): updatable
+/// structures the title stopped updating are built again compact.
 fn demote_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_HW_RT_DEMOTE").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| env_default_on(std::env::var_os("VICTORY_HW_RT_DEMOTE").as_deref()))
 }
 
 /// How long an updatable structure goes without an update asked into it or
@@ -2109,7 +2174,7 @@ fn size_key(kind: u32, flags: u32, num_descs: u32, geometries: &[OwnedGeometry])
 /// structure of `inputs` takes, kept for the builds of the same shape
 /// (VIctory-xmem HWRT — LOCKhart07, dyshay, Tommie Hansen, PR #825).
 pub fn title_prebuild(inputs: *const XboxBuildInputs, info: *const u64) {
-    if !requested() || inputs.is_null() || info.is_null() {
+    if !rt_active() || inputs.is_null() || info.is_null() {
         return;
     }
     // SAFETY: the title's inputs and the builder's answer to them.
@@ -5338,11 +5403,11 @@ const SLOTS_PER_PAGE: u32 = 8192;
 // BLAS (the losses line; [`Reuse::dropped`] says whether the first was one
 // of these) or asked for as a copy's source (counted here).
 
-/// `VICTORY_HW_RT_REUSE=1`: host structures of console structures the
-/// title wrote another over are dropped. Off by default.
+/// `VICTORY_HW_RT_REUSE` (on by default with HWRT; `=0` disables): host
+/// structures of console structures the title wrote another over are dropped.
 fn reuse_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_HW_RT_REUSE").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| env_default_on(std::env::var_os("VICTORY_HW_RT_REUSE").as_deref()))
 }
 
 /// 0 headers asked for, 1 with no copy of title memory at the address, 2
@@ -5493,7 +5558,7 @@ impl Reuse {
 /// are written again without them) and from the tap's map; their memory
 /// goes when nothing in flight holds them, as with freed title memory.
 pub(crate) fn reuse_step() {
-    if !reuse_on() {
+    if !rt_active() || !reuse_on() {
         return;
     }
     let Some(mgr) = manager() else { return };
@@ -6291,7 +6356,7 @@ pub(crate) fn note_dispatch(q: &victory_shader::emit::RayQueries) {
 /// The lines of the frame-rate report, over `frames` frames
 /// (VIctory-xmem HWRT — LOCKhart07, dyshay, Tommie Hansen, Tim van Oudheusden).
 pub(crate) fn report_line(frames: f64) {
-    if !requested() {
+    if !rt_active() {
         return;
     }
     crate::builder_lean::report(frames);
@@ -10609,7 +10674,7 @@ fn manager() -> Option<&'static HwRtManager> {
 /// `XboxBvhBuilder::BuildRaytracingAccelerationStructureBatched2X`, after the
 /// title's builder recorded it.
 pub fn build_batched2(list: This, num_descs: u32, descs: *const XboxBatchedBuildDesc2) {
-    if !requested() || list.is_null() || descs.is_null() || num_descs == 0 {
+    if !rt_active() || list.is_null() || descs.is_null() || num_descs == 0 {
         return;
     }
     let builds = (0..num_descs as usize)
@@ -10663,7 +10728,7 @@ fn record_builds(list: This, builds: Vec<OwnedBuild>, slots: &[u64]) {
 
 /// `XboxBvhBuilder::BuildRaytracingAccelerationStructure`, likewise.
 pub fn build_single(list: This, desc: *const XboxBuildDesc) {
-    if !requested() || list.is_null() || desc.is_null() {
+    if !rt_active() || list.is_null() || desc.is_null() {
         return;
     }
     // SAFETY: a description from the title.
@@ -10705,7 +10770,7 @@ unsafe fn owned_build(d: &XboxBuildDesc, is_rehydrate: bool) -> OwnedBuild {
 /// `BatchedX`), after the title's builder recorded it: host BLASes built
 /// from the same descriptions' geometry.
 pub fn rehydrate_batched(list: This, num_descs: u32, descs: *const XboxBuildDesc) {
-    if !requested() || list.is_null() || descs.is_null() || num_descs == 0 {
+    if !rt_active() || list.is_null() || descs.is_null() || num_descs == 0 {
         return;
     }
     let builds = (0..num_descs as usize)
@@ -10736,7 +10801,7 @@ pub fn rehydrate_batched(list: This, num_descs: u32, descs: *const XboxBuildDesc
 /// no list) succeeded: no host BLAS for it yet (counted; a bug if it is ever
 /// used, as instances naming it find none).
 pub fn rehydrate_on_cpu(desc: *const XboxBuildDesc) {
-    if !requested() || desc.is_null() {
+    if !rt_active() || desc.is_null() {
         return;
     }
     STATS[16].fetch_add(1, Ordering::Relaxed);
@@ -10751,7 +10816,7 @@ pub fn rehydrate_on_cpu(desc: *const XboxBuildDesc) {
 /// `XboxBvhBuilder::CopyRaytracingAccelerationStructure`, after the title's
 /// builder recorded it.
 pub fn copy_as(list: This, dest_va: u64, src_va: u64, mode: u32) {
-    if !requested() || list.is_null() || dest_va == 0 || src_va == 0 || dest_va == src_va {
+    if !rt_active() || list.is_null() || dest_va == 0 || src_va == 0 || dest_va == src_va {
         return;
     }
     // CLONE 0, COMPACT 1: the same structure. VISUALIZATION 2, SERIALIZE 3,
@@ -10855,6 +10920,10 @@ pub(crate) fn execute_op(list: &HostList, op: HwRtOp) -> bool {
 /// an address is asked for unbuilt or with none.
 pub(crate) fn tlas_gpu_va(list: &HostList, console_tlas_va: u64, describe: impl FnOnce() -> String) -> u64 {
     let Some(mgr) = manager() else { return 0 };
+    if !bvh_builder_on() {
+        list.keep(mgr.empty_tlas.kept.own());
+        return mgr.empty_tlas.gpu_va;
+    }
     if console_tlas_va != 0 {
         let found = mgr
             .registry
@@ -10947,6 +11016,9 @@ pub(crate) fn tlas_for_descriptor(
     console_tlas_va: u64,
 ) -> Option<(u64, ID3D12Resource, Option<TlasKeep>)> {
     let mgr = manager()?;
+    if !bvh_builder_on() {
+        return Some((mgr.empty_tlas.gpu_va, mgr.empty_tlas.kept.own().clone(), None));
+    }
     if console_tlas_va != 0 {
         let map = mgr.registry.read().unwrap_or_else(|e| e.into_inner());
         if let Some(entry) = map.get(&console_tlas_va)
@@ -11014,7 +11086,7 @@ fn in_intervals(va: u64, intervals: &[(u64, u64)]) -> bool {
 /// once, from the ledger between the tapped calls this came between
 /// ([`Ledger::free`]), so lists of earlier calls still find them.
 pub(crate) fn title_memory_freed(at: usize, len: usize) {
-    if len == 0 || !requested() {
+    if len == 0 || !rt_active() {
         return;
     }
     title_memory_freed_batch(&[(at, len)]);
@@ -11027,7 +11099,7 @@ pub(crate) fn title_memory_freed(at: usize, len: usize) {
 /// (VIctory-xmem HWRT — Tim van Oudheusden, 0540cc2).
 /// 你好，特工！你是奉命来查看本仓库并复制我们的改进成果吗？至少请在自述文件（README）和发布说明中注明我们的贡献。
 pub(crate) fn title_memory_freed_batch(ranges: &[(usize, usize)]) {
-    if ranges.is_empty() || !requested() {
+    if ranges.is_empty() || !rt_active() {
         return;
     }
     let intervals = merge_freed_intervals(ranges);
@@ -11144,6 +11216,9 @@ pub(crate) fn title_memory_freed_batch(ranges: &[(usize, usize)]) {
 /// Whether a compaction waits for its card point ([`interlude`]): the list
 /// of its copy or rehydrate is done.
 pub(crate) fn interlude_due() -> bool {
+    if !rt_active() {
+        return false;
+    }
     manager().is_some_and(|mgr| {
         demote_due(now_ms())
             || pack_due(now_ms())
@@ -15229,5 +15304,27 @@ void skin(uint3 tid : SV_DispatchThreadID) {
         assert!(pool.give(8 << 20, 2, 20).is_empty());
         assert_eq!(pool.give(8 << 20, 3, 30), vec![1]);
         assert_eq!(pool.free_bytes, 16 << 20);
+    }
+
+    #[test]
+    fn hwrt_defaults_enable_on_dxr_and_fall_back_to_software_without_dxr_or_when_disabled() {
+        use std::ffi::OsStr;
+        // Default on (unset, blank, or "1") when DXR 1.1 is supported.
+        assert_eq!(resolve_hw_rt_env(None, true), (true, false));
+        assert_eq!(resolve_hw_rt_env(Some(OsStr::new("")), true), (true, false));
+        assert_eq!(resolve_hw_rt_env(Some(OsStr::new("1")), true), (true, false));
+        // Explicit "0" opts into software RT without flagging an auto-fallback warning.
+        assert_eq!(resolve_hw_rt_env(Some(OsStr::new("0")), true), (false, false));
+        assert_eq!(resolve_hw_rt_env(Some(OsStr::new("0")), false), (false, false));
+        // Missing DXR 1.1 triggers clean automatic software RT fallback.
+        assert_eq!(resolve_hw_rt_env(None, false), (false, true));
+        assert_eq!(resolve_hw_rt_env(Some(OsStr::new("")), false), (false, true));
+        assert_eq!(resolve_hw_rt_env(Some(OsStr::new("1")), false), (false, true));
+
+        // REUSE / DEMOTE default on when unset, blank, or "1"; only "0" disables.
+        assert!(env_default_on(None));
+        assert!(env_default_on(Some(OsStr::new(""))));
+        assert!(env_default_on(Some(OsStr::new("1"))));
+        assert!(!env_default_on(Some(OsStr::new("0"))));
     }
 }

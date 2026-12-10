@@ -89,7 +89,7 @@ PROGRAM_PACKAGES: Mapping[str, Mapping[str, Sequence[str]]] = {
     "apt": {
         "rustup": ["rustup"], "cargo": ["rustup"], "git": ["git"], "curl": ["curl"], "unzip": ["unzip"],
         "tar": ["tar"], "xz": ["xz-utils"], "python3": ["python3", "python3-venv"], "pkg-config": ["pkg-config"],
-        "ninja": ["ninja-build"], "glslangValidator": ["glslang-tools"], "clang-cl": ["clang"], "lld-link": ["lld"],
+        "ninja": ["ninja-build"], "glslangValidator": ["glslang-tools"], "clang-cl": ["clang", "clang-tools"], "lld-link": ["lld"],
         "llvm-lib": ["llvm"], "x86_64-w64-mingw32-gcc": ["gcc-mingw-w64-x86-64"],
         "x86_64-w64-mingw32-g++": ["g++-mingw-w64-x86-64"], "x86_64-w64-mingw32-strip": ["binutils-mingw-w64-x86-64"],
         "widl": ["wine64-tools"], "make": ["make"], "flex": ["flex"], "bison": ["bison"],

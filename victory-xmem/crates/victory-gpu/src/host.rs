@@ -1110,6 +1110,7 @@ fn create() -> windows::core::Result<Host> {
             on = card_tests,
             "the ray-tracing node test by the card's own instruction"
         );
+        crate::hwrt::resolve_from_device(&device);
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
             .flatten();
@@ -2260,7 +2261,7 @@ fn record_joint(host: &Host, list: &ID3D12GraphicsCommandList, jb: JointBefore) 
         }
         let mut sync_before = D3D12_BARRIER_SYNC_COMPUTE_SHADING.0;
         let mut access_before = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0;
-        if crate::hwrt::requested() {
+        if crate::hwrt::rt_active() {
             sync_before |= D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE.0
                 | D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE.0;
             access_before |= D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE.0;
@@ -2285,7 +2286,7 @@ fn record_joint(host: &Host, list: &ID3D12GraphicsCommandList, jb: JointBefore) 
         let mut access_after = D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0
             | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0
             | D3D12_BARRIER_ACCESS_CONSTANT_BUFFER.0;
-        if crate::hwrt::requested() {
+        if crate::hwrt::rt_active() {
             sync_after |= D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE.0;
             access_after |= D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ.0
                 | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE.0;

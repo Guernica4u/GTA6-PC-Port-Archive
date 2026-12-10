@@ -38,7 +38,7 @@ _HIGHLIGHT_RE = re.compile(
     r"(unhandled exception|unhandled page fault|page fault|segmentation fault|sigsegv|sigabrt|"
     r"panicked at|\bpanic\b|fatal|device[_ ]lost|vk_error|gpu reset|ring \S+ timeout|"
     r"amdgpu.*(?:error|fault|timeout|reset)|out of memory|oom-kill|killed process|core dumped|"
-    r"\bstop:|the game is built from an older version|not enough free memory|^err:|\berror:)",
+    r"\bstop:|the game is built from an older version|not enough free memory|exited with code [1-9]|no game:|^err:|\berror:)",
     re.IGNORECASE,
 )
 

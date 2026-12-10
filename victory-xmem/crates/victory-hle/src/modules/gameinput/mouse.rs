@@ -1046,17 +1046,27 @@ fn apply_stick_with(
     pad
 }
 
+/// Whether the cursor-warp fallback path should harvest `GetCursorPos()` deltas.
+/// Only active before any `WM_INPUT` packet arrives in the current capture
+/// session (`acquire()` resets `Capture::default()`). Never re-arm on a 250 ms
+/// idle timeout: `raw_motion()` leaves the hidden cursor up to ±48 px off-center
+/// when the user stops moving, so a timeout fallback double-injects that offset
+/// as a post-stop camera jump (#955).
+fn raw_fallback_due(last_raw: Option<Instant>) -> bool {
+    last_raw.is_none()
+}
+
 /// Called by the 8 ms background poll thread: updates keyboard + mouse buttons
 /// and cursor-warp fallback WITHOUT draining `pending` raw mouse deltas (which
 /// are consumed directly on each game frame by [`sample_for_frame`]).
-/// Returns `(base_pad_without_mouse_stick, last_mouse_stick)`.
-pub(super) fn read_parts(keys: &[KeyState]) -> (PadState, [f32; 2]) {
+/// Returns `(base_pad_without_mouse_stick, last_mouse_stick, drained_raw_delta)`.
+pub(super) fn read_parts(keys: &[KeyState]) -> (PadState, [f32; 2], (i32, i32)) {
     if victory_core::menu::is_open() {
         let mut state = lock(&CAPTURE);
         state.motion.reset();
         state.wheel = 0;
         state.raw_delta = (0, 0);
-        return (PadState::default(), [0.0; 2]);
+        return (PadState::default(), [0.0; 2], (0, 0));
     }
     let driving = if crate::vehicle::active() {
         let d = crate::vehicle::seat() == crate::vehicle::Seat::Driver;
@@ -1081,17 +1091,15 @@ pub(super) fn read_parts(keys: &[KeyState]) -> (PadState, [f32; 2]) {
             );
             state.unattached_logged = true;
         }
-        return (keyboard, [0.0; 2]);
+        return (keyboard, [0.0; 2], (0, 0));
     }
     state.unattached_logged = false;
     let now = Instant::now();
-    // Fallback cursor-warp delta path if WM_INPUT hasn't fired recently (e.g.
-    // Wayland/XWayland without relative-pointer raw input).
-    let raw_quiet = state
-        .motion
-        .last_raw
-        .is_none_or(|t| now.duration_since(t) > Duration::from_millis(250));
-    if raw_quiet && let Some(clip) = state.clip {
+    // Fallback cursor-warp delta path only when WM_INPUT has never fired in
+    // this capture session (e.g. Wayland/XWayland without relative raw input).
+    if raw_fallback_due(state.motion.last_raw)
+        && let Some(clip) = state.clip
+    {
         let center = POINT {
             x: (clip.left + clip.right) / 2,
             y: (clip.top + clip.bottom) / 2,
@@ -1103,6 +1111,8 @@ pub(super) fn read_parts(keys: &[KeyState]) -> (PadState, [f32; 2]) {
             let (dx, dy) = (pos.x - anchor.x, pos.y - anchor.y);
             if dx != 0 || dy != 0 {
                 state.motion.add(dx as f32, dy as f32, now, false);
+                state.raw_delta.0 = state.raw_delta.0.saturating_add(dx);
+                state.raw_delta.1 = state.raw_delta.1.saturating_add(dy);
                 crate::vehicle::note_mouse_motion();
                 crate::mousehook::add_motion(dx, dy);
                 let actual = recenter(center);
@@ -1114,6 +1124,7 @@ pub(super) fn read_parts(keys: &[KeyState]) -> (PadState, [f32; 2]) {
     let held = mouse_buttons();
     state.blocked &= held;
     let pressed = held & !state.blocked;
+    let raw = std::mem::take(&mut state.raw_delta);
     // Preserve last sampled right stick so 8 ms background polls never zero out
     // the camera stick between game frames.
     let stick = state.motion.last_stick;
@@ -1146,11 +1157,11 @@ pub(super) fn read_parts(keys: &[KeyState]) -> (PadState, [f32; 2]) {
         }
         state.last_flags = flags;
     }
-    (base, stick)
+    (base, stick, raw)
 }
 
 /// Snapshot mouse buttons, wheel, raw delta, and last camera stick for
-/// `VICTORY_NATIVE_INPUT=1` mode (with cursor-warp fallback when raw is quiet).
+/// `VICTORY_NATIVE_INPUT=1` mode (with cursor-warp fallback before WM_INPUT).
 pub(super) fn read_native() -> NativeMouse {
     let mut state = lock(&CAPTURE);
     if victory_core::menu::is_open() {
@@ -1165,11 +1176,9 @@ pub(super) fn read_native() -> NativeMouse {
         return NativeMouse::default();
     }
     let now = Instant::now();
-    let raw_quiet = state
-        .motion
-        .last_raw
-        .is_none_or(|t| now.duration_since(t) > Duration::from_millis(250));
-    if raw_quiet && let Some(clip) = state.clip {
+    if raw_fallback_due(state.motion.last_raw)
+        && let Some(clip) = state.clip
+    {
         let center = POINT {
             x: (clip.left + clip.right) / 2,
             y: (clip.top + clip.bottom) / 2,
@@ -1328,5 +1337,12 @@ mod tests {
         assert_eq!(wheel_notches(30), 1);
         assert_eq!(wheel_notches(-15), -1);
         assert_eq!(wheel_notches(0), 0);
+    }
+
+    #[test]
+    fn cursor_fallback_never_rearms_after_wm_input_stops() {
+        assert!(raw_fallback_due(None));
+        let past = Instant::now() - Duration::from_secs(10);
+        assert!(!raw_fallback_due(Some(past)));
     }
 }

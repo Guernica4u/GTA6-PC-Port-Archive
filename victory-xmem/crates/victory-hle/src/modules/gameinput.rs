@@ -1323,7 +1323,14 @@ impl State {
             let right_stick_drag =
                 !f1_open && !on_map_hook && keys.iter().any(|k| k.virtual_key == 0xA4);
             mouse::set_right_stick_mouse_active(right_stick_drag);
-            let (mut base_raw, stick) = mouse::read_parts(&keys);
+            let (mut base_raw, stick, raw) = mouse::read_parts(&keys);
+            if right_stick_drag {
+                let (wx, wy) = self.wheel_stick.step(raw, mouse::sensitivity());
+                base_raw.right_x = wx;
+                base_raw.right_y = wy;
+            } else {
+                self.wheel_stick.clear();
+            }
             mouse::set_armed_aiming(
                 !f1_open
                     && !on_map_hook

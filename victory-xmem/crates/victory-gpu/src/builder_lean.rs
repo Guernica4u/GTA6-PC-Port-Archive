@@ -56,10 +56,10 @@ pub fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let asked = std::env::var_os("VICTORY_HW_RT_LEAN_BUILDER").is_some_and(|v| v == "1");
-        if asked && !crate::hwrt::requested() {
+        if asked && !crate::hwrt::rt_active() {
             tracing::error!(
-                "VICTORY_HW_RT_LEAN_BUILDER=1 without VICTORY_HW_RT=1: ignored (the software walks read every \
-                 structure the title's builder makes)"
+                "VICTORY_HW_RT_LEAN_BUILDER=1 without active hardware RT (VICTORY_HW_RT=1 and VICTORY_BVH_BUILDER=1): \
+                 ignored (the software walks read every structure the title's builder makes)"
             );
             return false;
         }

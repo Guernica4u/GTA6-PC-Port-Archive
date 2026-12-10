@@ -327,14 +327,14 @@ class SettingsPage(Gtk.Box):
         self._hdr_banner.set_revealed(hdr_val == "1")
 
         if hwrt_val == "1":
-            if hwrt_reuse_val != "1":
+            if hwrt_reuse_val == "0":
                 self._hwrt_banner.set_title(
-                    "Hardware RT needs HWRT shaders + pipeline warming after saving, and Drop Overwritten "
-                    "Structures (VICTORY_HW_RT_REUSE=1) to keep VRAM bounded."
+                    "Disabling Drop Overwritten Structures (VICTORY_HW_RT_REUSE=0) with Hardware RT "
+                    "lets structure VRAM grow unbounded; keep it enabled unless diagnosing."
                 )
-                self._hwrt_banner.set_button_label("Enable VRAM Reuse")
+                self._hwrt_banner.set_button_label("Re-enable VRAM Reuse")
                 self._hwrt_banner.set_revealed(True)
-            elif self._pending.get("VICTORY_HW_RT") == "1":
+            elif "VICTORY_HW_RT" in self._pending:
                 self._hwrt_banner.set_title(
                     "After saving, run Translate Shaders and Warm Pipelines on Play & Status (Run Needed Steps) for HWRT."
                 )
@@ -342,6 +342,12 @@ class SettingsPage(Gtk.Box):
                 self._hwrt_banner.set_revealed(True)
             else:
                 self._hwrt_banner.set_revealed(False)
+        elif self._pending.get("VICTORY_HW_RT") == "0":
+            self._hwrt_banner.set_title(
+                "Switching to Software RT fallback (VICTORY_HW_RT=0) uses the software-RT shader & pipeline cache."
+            )
+            self._hwrt_banner.set_button_label("")
+            self._hwrt_banner.set_revealed(True)
         else:
             self._hwrt_banner.set_revealed(False)
 

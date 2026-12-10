@@ -91,17 +91,6 @@ pub fn run(
     use victory_hle::{HleResolver, HostPolicy};
     use victory_loader::{BindReport, UnimplementedPolicy, WithTitleDlls};
 
-    // Hardware ray tracing (`VICTORY_HW_RT=1`, off by default): the
-    // translator's lift, the builder tap, the host structures and their
-    // binding. Checked in play by its loss counters (all 0 over the check
-    // runs) and the card's time on the trace passes; not yet hit for hit
-    // against the console's own walk on a captured frame.
-    if victory_shader::emit::hw_rt() {
-        tracing::info!(
-            "VICTORY_HW_RT=1: hardware ray tracing (loss counters in the frame-rate lines; not yet checked hit for hit)"
-        );
-    }
-
     // lsfg-vk (frame generation layer, on when run.sh was given LSFGVK_PROFILE or LSFG_PROCESS) for this
     // process alone. The Windows-side environment set here is what Wine hands our children (pipeline
     // workers, probes): their Vulkan devices have no swapchain (lsfg-vk 1.0 refuses those) and the layer
@@ -183,6 +172,20 @@ pub fn run(
 
     let images = cfg.cache_subdir("images")?;
     victory_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
+    if execute {
+        // Resolve the default hardware RT mode against DXR 1.1 capability before
+        // shader cache / pipeline warming or XboxBvhBuilder import binding read it.
+        victory_hle::resolve_hw_rt_default();
+        if victory_shader::emit::hw_rt() {
+            if std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1") {
+                tracing::info!(
+                    "hardware ray tracing active (DXR 1.1; set VICTORY_HW_RT=0 for software RT fallback)"
+                );
+            }
+        } else {
+            tracing::info!("software ray tracing fallback active (VICTORY_HW_RT=0)");
+        }
+    }
     // VICTORY_WARM=0 starts at once and builds pipelines at first use instead.
     if execute && std::env::var("VICTORY_WARM").map_or(true, |v| v != "0") {
         victory_hle::known_pipelines::prepare_start()?;

@@ -130,6 +130,11 @@ if [ -f "$root/run.conf" ]; then
 fi
 export VICTORY_MENU_FILE=$(win "$root/run.conf") VICTORY_MENU_STATE=$(win "$root/local") VICTORY_MENU_DEFS=$(win "$root/run.conf.default")
 for kv in "$@"; do case "$kv" in *=*) export "$kv";; esac; done
+# Hardware ray tracing (DXR 1.1) is the default RT path; VICTORY_HW_RT=0 falls
+# back to software RT, and GPUs lacking DXR 1.1 fall back automatically inside victory.exe.
+if [ "${VICTORY_HW_RT:-1}" != 0 ]; then
+  export VICTORY_HW_RT=1
+fi
 # VICTORY_DSP_DUMP=1: the audio DSP's impulse responses go to local/dsp.
 if [ "${VICTORY_DSP_DUMP:-}" = 1 ]; then mkdir -p "$root/local/dsp"; export VICTORY_DSP_DUMP=$(win "$root/local/dsp"); fi
 # RADV keeps its command buffers and push-data uploads in system memory
@@ -295,6 +300,10 @@ fi
 "${inhibit[@]}" systemd-run --user --scope --collect -q --unit "um-$mode-$$" -p "MemoryMax=${cap}M" -p MemorySwapMax=2G -- \
   unshare -rnm --propagation private "$root/tools/play-wine.sh" "$exe" "${args[@]}"
 code=$?
+if [ "$code" -eq 53 ]; then
+  echo "exit code 53 (STATUS_DLL_NOT_FOUND): Wine/Proton (${PROTON_DIR:-$WINE_BIN}) is missing a required Windows 10 DLL or the prefix is incomplete." >&2
+  echo "  Install a newer GE-Proton / Proton Experimental, set PROTON=/path/to/proton in run.conf, or re-run with VERBOSE=1." >&2
+fi
 next=
 if [ -f "$root/local/restart" ]; then
   # The in-game menu asked for a restart with the settings it saved.

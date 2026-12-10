@@ -2436,7 +2436,7 @@ fn env_percent(name: &str) -> Option<u64> {
 
 #[cfg(windows)]
 fn room_percent_for(override_pct: Option<u64>, budget: u64) -> u64 {
-    room_percent_for_mode(override_pct, budget, crate::hwrt::requested())
+    room_percent_for_mode(override_pct, budget, crate::hwrt::rt_active())
 }
 
 #[cfg(windows)]
@@ -2454,7 +2454,7 @@ fn room_percent_for_mode(override_pct: Option<u64>, budget: u64, hwrt: bool) -> 
 
 #[cfg(windows)]
 fn room_cap_percent_for(override_pct: Option<u64>, budget: u64) -> u64 {
-    room_cap_percent_for_mode(override_pct, budget, crate::hwrt::requested())
+    room_cap_percent_for_mode(override_pct, budget, crate::hwrt::rt_active())
 }
 
 #[cfg(windows)]
@@ -5114,12 +5114,12 @@ impl Drop for Resource {
             crate::texlate::gone(address);
             {
                 let mut all = textures_write();
-                if fills(&self.desc) {
-                    sweep_members().remove(&address);
-                } else {
-                    target_members().remove(&address);
-                }
                 all.remove(&address);
+            }
+            if fills(&self.desc) {
+                sweep_members().remove(&address);
+            } else {
+                target_members().remove(&address);
             }
             if !fills(&self.desc) {
                 let mut targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());

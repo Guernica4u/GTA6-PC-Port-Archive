@@ -1856,7 +1856,7 @@ pub(crate) fn resident(at: usize, len: usize) -> bool {
 
 /// Unlike `dedicated_vram`, includes pages shared through another title alias.
 /// A span crossing pools can still be used directly when its whole GPU mirror exists.
-pub(crate) fn touches_card(at: usize, len: usize) -> bool {
+pub fn touches_card(at: usize, len: usize) -> bool {
     let a = at.max(VRAM_LOW.load(Ordering::Relaxed)).max(SPACE.0);
     let b = at
         .saturating_add(len)

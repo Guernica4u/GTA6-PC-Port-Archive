@@ -145,6 +145,24 @@ function cardPills(m) {
   return `<div class="mod-pills-row">${shownVerdicts.map((w) => `<span class="works-chip v-${w.v.kind}${w.v.early ? ' is-early' : ''}" title="${esc(`${VERDICT_WORD[w.v.kind]} on ${w.name}: worked for ${w.yes} of ${w.n} tester${w.n === 1 ? '' : 's'}${w.dev ? " (one is the developer's own word)" : ''}${w.v.early ? ' (too few answers for a verdict yet)' : ''}`)}">${svg(VERDICT_MARK[w.v.kind])}<span>${esc(w.name)}</span><em>${w.yes}/${w.n}</em></span>`).join('')}${shownTags.map((t) => `<span class="mod-tag-pill">${esc(t)}</span>`).join('')}${overflow > 0 ? `<span class="works-more" title="${esc(`${overflow} more tags & ports`)}">+${overflow}</span>` : ''}</div>`;
 }
 
+// Hand-picked crops for repo images that don't fit the 16:9 banner, so menus and UI stay in view (owner, 2026-12-10).
+// Each applies only while the mod still shows that same image: a new banner from its developer gets the default.
+// pos: which part shows when the image is cropped; fit 'contain': the whole image fitted on a dark backdrop.
+const BANNER_CROPS = {
+  'gta-vi-controller-icons-mod': { src: 'docs/all-icons.png', pos: '50% 0%' },
+  'ignition': { src: 'docs/play.png', pos: '50% 20%' },
+  'meritline': { src: '05bd6cb5-5700-4f47-8a2b-03000ca44590', fit: 'contain', bg: '#000' },
+  'modmee-character-editor': { src: 'assets/banner.png', fit: 'contain', bg: '#111013' },
+  'tz-vi-launcher': { src: 'tzvi-logo-purple.png', fit: 'contain', bg: '#000' },
+  'vicemods6-app': { src: 'app-dashboard.png', pos: '50% 0%' },
+  'victory-launcher': { src: 'screenshots/play.png', pos: '50% 15%' },
+};
+function bannerStyle(m, src) {
+  const k = BANNER_CROPS[m.id];
+  if (!k || !src.includes(k.src)) return '';
+  return ` style="${k.fit === 'contain' ? `object-fit:contain;background:${k.bg || '#000'}` : `object-position:${k.pos}`}"`;
+}
+
 function card(m) {
   const c = modCategory(m.category);
   const liked = mine().liked.includes(m.id);
@@ -155,7 +173,7 @@ function card(m) {
   const repoHref = m.repoUrl || `https://github.com/${m.repo}`;
   return `<article class="mod-card tone-${c.tone}${m.stale ? ' is-stale' : ''}" id="${esc(m.id)}" data-open="${esc(m.id)}">
     <div class="mod-banner${hasImg ? ' has-img' : ''}">
-      ${hasImg ? `<img class="mod-banner-img" src="${esc(bannerSrc)}" alt="" loading="lazy" decoding="async" referrerpolicy="no-referrer">` : ''}
+      ${hasImg ? `<img class="mod-banner-img" src="${esc(bannerSrc)}"${bannerStyle(m, bannerSrc)} alt="" loading="lazy" decoding="async" referrerpolicy="no-referrer">` : ''}
       <span class="mod-banner-wm" aria-hidden="true">${svg(c.mark, '')}</span>
       <div class="mod-banner-top">
         <span class="mod-banner-cat">${svg(c.mark, '')}${esc(c.label)}</span>
@@ -237,7 +255,7 @@ function renderProject(listed) {
   const c = modCategory(m.category);
   const g = m.gh || {};
   const liked = mine().liked.includes(m.id);
-  const isOwner = mine().dev.some((d) => d.mod === m.id) || (mine().mine || []).some((x) => x.id === m.id);
+  const isOwner = mine().dev.some((d) => d.mod === m.id);
   const myPendingClaim = (mine().claims || []).find((cl) => cl.mod === m.id && cl.status === 'pending');
   const repoHref = m.repoUrl || `https://github.com/${m.repo}`;
   const releasesHref = m.releases?.[0]?.externalUrl || (m.forge === 'codeberg' || !m.forge || m.forge === 'github' ? `${repoHref}/releases` : repoHref);
@@ -395,7 +413,7 @@ function renderSubmit() {
         <div class="studio-rule" style="margin-top:2px">
           <b>Image size &amp; cropping tips:</b>
           <ul style="margin:5px 0 0;padding-left:18px;display:grid;gap:3px">
-            <li><b>Banner:</b> <code>1280×720</code> (16:9) or <code>1600×600</code>. Cards crop to a wide strip (~2.8:1, centered) — keep logos/text <b>centered</b> and away from the <b>top-left &amp; top-right corners</b> (where category &amp; version pills sit).</li>
+            <li><b>Banner:</b> <code>1280×720</code> or <code>1920×1080</code> (16:9). Cards display a 16:9 banner — keep logos/text <b>centered</b> and away from the <b>top-left &amp; top-right corners</b> (where category &amp; version pills sit).</li>
             <li><b>Icon:</b> <code>256×256</code> (1:1 square) with ~10% edge padding (displayed with rounded corners).</li>
             <li><b>Gallery:</b> <code>1280×720</code> or <code>1920×1080</code> (16:9, up to 8 images). Use direct links from GitHub, Codeberg, GitLab, or <code>i.imgur.com</code> (right-click on Imgur → <i>Copy image address</i>).</li>
           </ul>
@@ -897,8 +915,48 @@ document.addEventListener('click', (ev) => {
   else if (b.dataset.page) { state.page = Math.max(1, Number(b.dataset.page) || 1); render(); $('#grid')?.scrollIntoView({ behavior: 'smooth', block: 'start' }); }
 });
 $('#q').addEventListener('input', (ev) => { state.q = ev.target.value; state.page = 1; render(); });
-$('#sort').addEventListener('change', (ev) => { state.sort = ev.target.value; state.page = 1; render(); });
-$('#per-page')?.addEventListener('change', (ev) => { state.perPage = Number(ev.target.value) || 20; state.page = 1; render(); });
+function closeDropdowns(except) {
+  $$('.cat-dd.is-open').forEach((dd) => {
+    if (dd === except) return;
+    dd.classList.remove('is-open');
+    dd.querySelector('.cat-select')?.setAttribute('aria-expanded', 'false');
+    const menu = dd.querySelector('.cat-dd-menu');
+    if (menu) menu.hidden = true;
+  });
+}
+$$('.cat-dd').forEach((dd) => {
+  const btn = dd.querySelector('.cat-select');
+  const valEl = dd.querySelector('.cat-select-val');
+  const menu = dd.querySelector('.cat-dd-menu');
+  const kind = dd.dataset.dd;
+  btn?.addEventListener('click', (ev) => {
+    ev.stopPropagation();
+    const opening = !dd.classList.contains('is-open');
+    closeDropdowns(dd);
+    dd.classList.toggle('is-open', opening);
+    btn.setAttribute('aria-expanded', String(opening));
+    if (menu) menu.hidden = !opening;
+  });
+  menu?.addEventListener('click', (ev) => {
+    const opt = ev.target.closest('.cat-dd-opt');
+    if (!opt) return;
+    const val = opt.dataset.val;
+    menu.querySelectorAll('.cat-dd-opt').forEach((o) => {
+      const on = o === opt;
+      o.classList.toggle('is-on', on);
+      o.setAttribute('aria-selected', String(on));
+    });
+    if (valEl) valEl.textContent = opt.textContent.trim();
+    if (kind === 'sort') state.sort = val;
+    else if (kind === 'perPage') state.perPage = Number(val) || 20;
+    state.page = 1;
+    closeDropdowns();
+    btn?.focus();
+    render();
+  });
+});
+document.addEventListener('click', (ev) => { if (!ev.target.closest('.cat-dd')) closeDropdowns(); });
+document.addEventListener('keydown', (ev) => { if (ev.key === 'Escape') closeDropdowns(); });
 $('#view-toggle')?.addEventListener('click', () => { state.view = state.view === 'grid' ? 'list' : 'grid'; render(); });
 
 // Hash router: #discover (or #cat=...), #submit, #my-mods, or #<mod-slug>.

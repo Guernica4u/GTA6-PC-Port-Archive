@@ -12,6 +12,7 @@ gi.require_version("Adw", "1")
 
 from gi.repository import Adw, Gio, GLib, Gtk
 
+from victory_launcher import host
 from victory_launcher.core.cache_status import PipelineCacheFolder, format_bytes
 from victory_launcher.core.recommendations import RecommendationPlan
 from victory_launcher.core.settings_catalog import DisplaySetting, lookup_setting
@@ -45,7 +46,9 @@ def choose_folder(
         except GLib.Error:
             return
         if gfile is not None and (path := gfile.get_path()):
-            on_selected(Path(path))
+            raw = Path(path)
+            resolved = host.resolve_portal_path(raw)
+            on_selected(resolved if resolved is not None else raw)
 
     dialog.select_folder(parent, None, _done)
 

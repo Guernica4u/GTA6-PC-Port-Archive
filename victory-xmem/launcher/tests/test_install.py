@@ -57,6 +57,10 @@ class InstallTests(unittest.TestCase):
         self.assertIn("dnf install -y ninja-build", script)
         self.assertIn("apt-get install -y ninja-build", script)
         self.assertIn("pacman -S --needed --noconfirm ninja", script)
+        # Ubuntu 24.04 ships clang-cl in clang-tools, not clang (#951).
+        apt_clang_pkgs, apt_unknown = packages_for("apt", ["clang-cl"], [])
+        self.assertIn("clang-tools", apt_clang_pkgs)
+        self.assertEqual(apt_unknown, [])
         cmd = distrobox_install_command("development", script)
         self.assertEqual(cmd.argv[:6], ("distrobox", "enter", "--no-tty", "development", "--", "sudo"))
 

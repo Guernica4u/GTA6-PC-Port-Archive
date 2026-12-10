@@ -287,12 +287,12 @@ async function me(req, env) {
     env.LAB_DB.prepare('SELECT mod_id, comment FROM mod_devs WHERE user_id = ?').bind(user.id),
     // Every build they've reported on (reports above stops at 50), so the builds list can grey those out.
     env.LAB_DB.prepare('SELECT DISTINCT build_id FROM reports WHERE user_id = ?').bind(user.id),
-    // Mods owned or submitted by this user (including pending / needs changes), for the Creator Studio.
+    // Mods owned by this user in mod_devs (submitted or claimed — never legacy nominators).
     env.LAB_DB.prepare(`SELECT m.id, m.name, m.repo, m.category, m.licence, m.status, m.created_at, m.listed_at,
         mt.summary, mt.body, mt.repo_url, mt.forge, mt.icon_url, mt.banner_url, mt.gallery_json, mt.review_note, mt.updated_at
       FROM mods m LEFT JOIN mod_meta mt ON mt.mod_id = m.id
-      WHERE m.nominated_by = ? OR EXISTS (SELECT 1 FROM mod_devs d WHERE d.mod_id = m.id AND d.user_id = ?)
-      ORDER BY m.created_at DESC LIMIT 100`).bind(user.id, user.id),
+      WHERE EXISTS (SELECT 1 FROM mod_devs d WHERE d.mod_id = m.id AND d.user_id = ?)
+      ORDER BY m.created_at DESC LIMIT 100`).bind(user.id),
     env.LAB_DB.prepare('SELECT id, mod_id, status, token, note, created_at FROM mod_owner_claims WHERE user_id = ? ORDER BY created_at DESC LIMIT 50').bind(user.id),
   ]);
   const ids = (r) => (r.results || []).map((x) => x.mod_id);
@@ -1235,6 +1235,36 @@ async function adminModsQueue(env) {
   });
 }
 
+// Owner's ask, 2026-12-10: approving a mod submission or an ownership claim on the dashboard gives its developer the
+// Mod Dev role on Fluxer right away, instead of a separate !claim mod-dev ticket. The role is MOD_DEV_ROLE_ID, else
+// the server's role named "Mod Dev" (the same lookup as the bot's). A failed grant never undoes the approval: the
+// answer says so, and staff can still give the role by hand.
+let modDevRole = { id: null, at: 0 };
+async function modDevRoleId(env) {
+  if (env.MOD_DEV_ROLE_ID) return env.MOD_DEV_ROLE_ID;
+  if (modDevRole.id && Date.now() - modDevRole.at < 3600e3) return modDevRole.id;
+  const res = await fluxer(env, `/guilds/${env.FLUXER_GUILD_ID}/roles`);
+  const want = ['moddev', 'moddeveloper', 'modder'];
+  const id = res.ok && Array.isArray(res.body) ? res.body.find((r) => want.includes(String(r.name || '').toLowerCase().replace(/[^a-z]/g, '')))?.id : null;
+  if (id) modDevRole = { id, at: Date.now() };
+  return id || null;
+}
+async function grantModDev(env, userIds) {
+  const ids = [...new Set(userIds.map(String).filter((u) => /^\d{5,30}$/.test(u)))];
+  if (!ids.length) return { granted: [], failed: [] };
+  let roleId;
+  try { roleId = await modDevRoleId(env); } catch { roleId = null; }
+  if (!roleId) return { granted: [], failed: ids, error: 'No Mod Dev role found on the server' };
+  const granted = [], failed = [];
+  for (const uid of ids) {
+    try {
+      const res = await fluxer(env, `/guilds/${env.FLUXER_GUILD_ID}/members/${uid}/roles/${roleId}`, { method: 'PUT' });
+      (res.ok ? granted : failed).push(uid);
+    } catch { failed.push(uid); }
+  }
+  return { granted, failed };
+}
+
 async function adminModReview(req, env) {
   await ensureMods(env);
   const b = await req.json().catch(() => ({}));
@@ -1252,7 +1282,12 @@ async function adminModReview(req, env) {
       ON CONFLICT(mod_id) DO UPDATE SET review_note = excluded.review_note, updated_at = excluded.updated_at`)
       .bind(mod.id, note, now),
   ]);
-  return json({ ok: true, id: mod.id, status: next });
+  let role;
+  if (next === 'listed') {
+    const devs = await env.LAB_DB.prepare('SELECT user_id FROM mod_devs WHERE mod_id = ?').bind(mod.id).all();
+    role = await grantModDev(env, (devs.results || []).map((d) => d.user_id));
+  }
+  return json({ ok: true, id: mod.id, status: next, role });
 }
 
 async function adminClaimReview(req, env) {
@@ -1276,7 +1311,8 @@ async function adminClaimReview(req, env) {
     );
   }
   await env.LAB_DB.batch(stmts);
-  return json({ ok: true, id: claim.id, status: decision === 'approve' ? 'approved' : 'rejected' });
+  const role = decision === 'approve' ? await grantModDev(env, [claim.user_id]) : undefined;
+  return json({ ok: true, id: claim.id, status: decision === 'approve' ? 'approved' : 'rejected', role });
 }
 
 // ---------- a mod developer's own comment (mods/, the open card) ----------
@@ -1822,8 +1858,16 @@ async function adminAction(req, env) {
         ...also.map((k) => env.LAB_DB.prepare('INSERT INTO mod_also (mod_id, category) VALUES (?, ?)').bind(mod.id, k)),
       ]);
     }
+    // summary: staff's own short card text for a mod nobody has claimed yet ("" clears it, so the card falls back to
+    // the repo's README). Its developer can still rewrite it from My mods once they own it.
+    let summary;
+    if (typeof b.summary === 'string') {
+      summary = b.summary.trim().slice(0, 220) || null;
+      await env.LAB_DB.prepare(`INSERT INTO mod_meta (mod_id, summary) VALUES (?, ?)
+        ON CONFLICT(mod_id) DO UPDATE SET summary = excluded.summary`).bind(mod.id, summary).run();
+    }
     const by = mod.nominated_by ? await env.LAB_DB.prepare('SELECT id, name FROM users WHERE id = ?').bind(mod.nominated_by).first() : null;
-    return json({ ok: true, id: mod.id, status, category, also, nominatedBy: by ? { id: by.id, name: by.name } : null });
+    return json({ ok: true, id: mod.id, status, category, also, summary, nominatedBy: by ? { id: by.id, name: by.name } : null });
   }
   if (b.action === 'untrust' || b.action === 'trust') {
     await env.LAB_DB.prepare('UPDATE users SET untrusted = ?, updated_at = ? WHERE id = ?').bind(b.action === 'untrust' ? 1 : 0, now, String(b.user)).run();

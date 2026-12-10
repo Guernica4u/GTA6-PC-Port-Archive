@@ -56,6 +56,7 @@ pub fn run(
     }
     let began = Instant::now();
     victory_hle::known_pipelines::use_translations(dir.with_file_name("shaders"));
+    victory_hle::resolve_hw_rt_default();
     if let Some(game) = victory_core::Config::load()?.game_dir {
         seed_compute(&dir, &game)?;
         known::seed_passes(&dir)?;

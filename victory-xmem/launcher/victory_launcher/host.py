@@ -717,3 +717,103 @@ def diagnostic_runner(cmd: HostCommand) -> tuple[int, str]:
     if res.stderr.strip():
         out = f"{out}\n{res.stderr}" if out.strip() else res.stderr
     return res.returncode, out
+
+
+_PORTAL_DOC_PREFIX = "/run/flatpak/doc/"
+
+
+def is_flatpak_portal_path(path: Path | str) -> bool:
+    """Return True when `path` is a sandbox-only `/run/flatpak/doc/...` FUSE mount."""
+    text = str(path)
+    return text == "/run/flatpak/doc" or text.startswith(_PORTAL_DOC_PREFIX)
+
+
+def resolve_portal_path(path: Path) -> Path | None:
+    """Resolve a Flatpak document-portal path (`/run/flatpak/doc/<id>/...`) to its real host path.
+
+    Returns `path` unchanged for normal paths, the real host `Path` if resolution
+    succeeds, or `None` if `path` is a `/run/flatpak/doc/` path that cannot be resolved (#950).
+    """
+    text = str(path)
+    if not is_flatpak_portal_path(text):
+        return path
+
+    # 1. Preferred: FUSE extended attribute exposed by xdg-document-portal.
+    try:
+        raw = os.getxattr(text, "user.document-portal.host-path")
+        resolved = raw.rstrip(b"\x00").decode("utf-8", errors="replace").strip()
+        if resolved and not is_flatpak_portal_path(resolved):
+            return Path(resolved)
+    except OSError:
+        pass
+
+    # Extract `<doc_id>` and any relative suffix under `/run/flatpak/doc/<doc_id>/...`.
+    rest = text[len(_PORTAL_DOC_PREFIX):].strip("/")
+    parts = rest.split("/", 1) if rest else []
+    doc_id = parts[0] if parts else ""
+    rel_suffix = parts[1] if len(parts) > 1 else ""
+    if not doc_id:
+        return None
+
+    # 2. D-Bus `org.freedesktop.portal.Documents.GetHostPaths([doc_id])`.
+    try:
+        import gi
+
+        gi.require_version("Gio", "2.0")
+        from gi.repository import Gio, GLib
+
+        bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        res = bus.call_sync(
+            "org.freedesktop.portal.Documents",
+            "/org/freedesktop/portal/documents",
+            "org.freedesktop.portal.Documents",
+            "GetHostPaths",
+            GLib.Variant("(as)", ([doc_id],)),
+            None,
+            Gio.DBusCallFlags.NONE,
+            2000,
+            None,
+        )
+        mapping = res.unpack()[0] if res is not None else {}
+        host_bytes = mapping.get(doc_id)
+        if isinstance(host_bytes, (bytes, bytearray)):
+            origin = bytes(host_bytes).rstrip(b"\x00").decode("utf-8", errors="replace").strip()
+        elif isinstance(host_bytes, str):
+            origin = host_bytes.rstrip("\x00").strip()
+        else:
+            origin = ""
+        if origin and not is_flatpak_portal_path(origin):
+            origin_path = Path(origin)
+            # GetHostPaths returns the exported host path (often already ending in rel_suffix).
+            if rel_suffix and origin_path.name != rel_suffix and not str(origin_path).endswith("/" + rel_suffix):
+                return origin_path / rel_suffix
+            return origin_path
+    except Exception:
+        pass
+
+    # 3. Host `flatpak document-info <doc_id>` fallback.
+    info = run_sync(HostCommand(argv=("flatpak", "document-info", doc_id)), timeout=5.0)
+    if info.returncode == 0:
+        for line in info.stdout.splitlines():
+            if line.lower().startswith("origin:"):
+                origin = line.split(":", 1)[1].strip()
+                if origin and not is_flatpak_portal_path(origin):
+                    origin_path = Path(origin)
+                    if rel_suffix and origin_path.name != rel_suffix and not str(origin_path).endswith("/" + rel_suffix):
+                        return origin_path / rel_suffix
+                    return origin_path
+    return None
+
+
+def check_game_dir(game_dir: str) -> bool:
+    """Verify `game_scarlett_master.exe` exists in `game_dir`, checking on the host inside Flatpak (#950)."""
+    cleaned = game_dir.strip()
+    if not cleaned or is_flatpak_portal_path(cleaned):
+        return False
+    exe = Path(cleaned).expanduser() / "game_scarlett_master.exe"
+    if exe.is_file():
+        return True
+    if in_flatpak():
+        res = run_sync(HostCommand(argv=("test", "-f", str(exe))), timeout=5.0)
+        return res.returncode == 0
+    return False

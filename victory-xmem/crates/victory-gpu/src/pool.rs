@@ -94,7 +94,7 @@ fn prewarm_blocks(budget: u64) -> usize {
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
     });
-    prewarm_blocks_for(budget, configured, crate::hwrt::requested())
+    prewarm_blocks_for(budget, configured, crate::hwrt::rt_active())
 }
 
 fn prewarm_blocks_for(budget: u64, configured: Option<u64>, hwrt: bool) -> usize {
@@ -176,7 +176,7 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
 }
 
 fn spares(memory: Option<[u64; 4]>) -> usize {
-    spares_for(memory, crate::hwrt::requested())
+    spares_for(memory, crate::hwrt::rt_active())
 }
 
 fn spares_for(memory: Option<[u64; 4]>, hwrt: bool) -> usize {

@@ -1795,6 +1795,47 @@ fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     result
 }
 
+/// Runs `fill` into `dst[..len]`, bouncing through cached system RAM when
+/// `bounce_wc` is true (uncached write-combined PCIe BAR VRAM, e.g. static `1w`
+/// pools under `VICTORY_PAGES=0`) so LZ77 decompression and Adler-32 readbacks
+/// never stall at ~8 MB/s reading back over PCIe (#944).
+unsafe fn fill_into_destination(
+    dst: *mut u8,
+    len: usize,
+    bounce_wc: bool,
+    mut fill: impl FnMut(&mut [u8]) -> Result<usize, HRESULT>,
+) -> Result<usize, HRESULT> {
+    if !bounce_wc {
+        // SAFETY: caller guarantees `dst[..len]` is writable and exclusive.
+        let out = unsafe { std::slice::from_raw_parts_mut(dst, len) };
+        return fill(out);
+    }
+    const RETAIN_CAP: usize = 16 << 20;
+    thread_local! {
+        static WC_BOUNCE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    WC_BOUNCE.with(|cell| {
+        let mut buf = cell.borrow_mut();
+        buf.resize(len, 0);
+        let result = fill(&mut buf[..len]);
+        if let Ok(n) = result
+            && n <= len
+            && n > 0
+        {
+            // SAFETY: `dst[..n]` is valid, writable, and non-overlapping with our
+            // thread-local RAM buffer; single sequential WC write burst.
+            unsafe {
+                std::ptr::copy_nonoverlapping(buf.as_ptr(), dst, n);
+            }
+        }
+        if buf.capacity() > RETAIN_CAP {
+            buf.clear();
+            buf.shrink_to_fit();
+        }
+        result
+    })
+}
+
 /// Runs `fill` on the destination's first `len` bytes; `fill` returns how
 /// many it produced. GPU-visible destinations are host memory like the
 /// rest (GPU address = CPU address), so an address is written in place;
@@ -1810,6 +1851,7 @@ fn into_destination(
         if victory_gpu::um::lazy::bound(request.destination as usize, len) {
             return into_bound(request.destination as usize, len, queued, fill);
         }
+        let bounce_wc = victory_gpu::um::touches_card(request.destination as usize, len);
         // Raw reads land through the kernel, which does not fault into the
         // GPU side's guard on title buffers; open them first, and until the
         // bytes are there. Also mark the range coming so texture uploads wait
@@ -1818,8 +1860,9 @@ fn into_destination(
         let writing = victory_gpu::kernel_writing(request.destination as usize, len);
         // SAFETY: the title's destination holds `destination_size` bytes, at
         // least `len`, and nothing else writes it until completion.
-        let out = unsafe { std::slice::from_raw_parts_mut(request.destination.cast::<u8>(), len) };
-        let filled = fill(out);
+        let filled = unsafe {
+            fill_into_destination(request.destination.cast::<u8>(), len, bounce_wc, fill)
+        };
         drop(writing);
         drop(coming);
         let n = match filled {
@@ -2905,5 +2948,34 @@ mod tests {
         assert!(libdeflate_from(None));
         assert!(!libdeflate_from(Some("0")));
         assert!(libdeflate_from(Some("1")));
+    }
+
+    #[test]
+    fn wc_bounce_buffer_copies_exact_bytes_without_touching_tail_or_on_error() {
+        let plain = pattern(4096);
+        let packed = compress_zlib(&plain);
+        let mut dst = vec![0xCCu8; plain.len() + 64];
+        let n = unsafe {
+            fill_into_destination(dst.as_mut_ptr(), plain.len() + 32, true, |buf| {
+                // Verify bounce buffer is not aliased to destination.
+                assert_ne!(buf.as_ptr(), dst.as_ptr());
+                inflate_whole(&packed, buf)
+            })
+        }
+        .expect("bounced inflate");
+        assert_eq!(n, plain.len());
+        assert_eq!(&dst[..plain.len()], &plain[..]);
+        assert!(dst[plain.len()..].iter().all(|&b| b == 0xCC));
+
+        // On error, destination stays untouched.
+        let mut untouched = vec![0x5Au8; 128];
+        let err = unsafe {
+            fill_into_destination(untouched.as_mut_ptr(), 128, true, |buf| {
+                buf.fill(0x11);
+                Err(INVALID_DATA)
+            })
+        };
+        assert_eq!(err, Err(INVALID_DATA));
+        assert!(untouched.iter().all(|&b| b == 0x5A));
     }
 }

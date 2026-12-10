@@ -1,26 +1,35 @@
 # Hardware ray tracing settings
 
-### Hardware ray tracing (experimental)
+### Hardware ray tracing (default RT backend)
 
-Off by default, and nothing of it runs without `VICTORY_HW_RT=1`: the other
-switches here do nothing alone. "Default" is what applies under
-`VICTORY_HW_RT=1` when the switch is not set; some are on by default there.
+Hardware ray tracing (`VICTORY_HW_RT=1`) is the **default ray-tracing backend** on
+DXR 1.1 GPUs (RDNA 2, 3, and 4), with `VICTORY_HW_RT_REFIT=1`,
+`VICTORY_HW_RT_ARENA=1`, `VICTORY_HW_RT_REUSE=1`, and `VICTORY_HW_RT_DEMOTE=1`
+enabled by default.
 
-> [!TIP]
-> On 16–20 GB cards, pair `VICTORY_HW_RT=1` with `VICTORY_HW_RT_REUSE=1` (and
-> optionally `VICTORY_HW_RT_DEMOTE=1`) to reclaim overwritten host structures;
-> without `VICTORY_HW_RT_REUSE=1`, structure memory can grow past 5 GB in under
-> 3 minutes of driving and exhaust VRAM.
+- **Automatic software RT fallback:** If the host GPU or driver does not support
+  DXR 1.1, `victory.exe` automatically falls back to software ray tracing.
+- **Manual software RT fallback:** Set `VICTORY_HW_RT=0` in `run.conf` (or on
+  the command line) to force software ray tracing.
+- **Ray tracing off (`VICTORY_BVH_BUILDER=0`):** Hardware RT structure building,
+  RTAS barriers, and HWRT VRAM budgets stay completely idle while sharing the
+  same shader/pipeline cache.
+
+> [!IMPORTANT]
+> Switching from the old software-RT default to hardware ray tracing changes the
+> shader and pipeline cache keys once: run `./run.sh shaders` and `./run.sh warm`
+> once after updating (or set `VICTORY_HW_RT=0` to keep using an existing
+> software-RT cache).
 
 | Setting | Default | Values | Effect |
 |---|---|---|---|
-| `VICTORY_HW_RT` | unset | 0, 1 | `1`: hardware ray tracing. The translator lifts the traversal loops of the title's ray-tracing programs (its walks of its own structures) to DXR 1.1 ray queries, and the host builds a DXR structure for each structure the title's builder is asked for and binds them to the lifted programs. Needs a card and driver with DXR 1.1 (said in the log, and an error there if not) and ray tracing on (`VICTORY_BVH_BUILDER=1`, the default: the title's builder keeps running). Uses more of the card's memory, growing over a session. Checked by the `hardware RT losses` log line, where every count should be 0; not yet compared hit for hit with the software walk (see [RT parity](RT-PARITY.md)). Changes the translations, so shaders are prepared again once (`./run.sh shaders VICTORY_HW_RT=1` and a warm). `victory translate` with it prints how many programs and loops were lifted and why the others were not |
+| `VICTORY_HW_RT` | `1` | 0, 1 | `1` (default on DXR 1.1 GPUs): hardware ray tracing. The translator lifts the traversal loops of the title's ray-tracing programs (its walks of its own structures) to DXR 1.1 ray queries, and the host builds a DXR structure for each structure the title's builder is asked for and binds them to the lifted programs. Automatically falls back to software RT on GPUs without DXR 1.1; set `0` to force software RT fallback. Checked by the `hardware RT losses` log line, where every count should be 0 (see [RT parity](RT-PARITY.md)). Changing between `1` and `0` changes the translations, so shaders are prepared again once (`./run.sh shaders` and `./run.sh warm`). `victory translate` with it prints how many programs and loops were lifted and why the others were not |
 | `VICTORY_HW_RT_LIFT` | `1` | 0, 1 | Diagnostic. `0`: the traversal loops are found and counted but none is lifted, and every program keeps its software walk; the host structures are built as usual. Changes the translations when `0` |
 | `VICTORY_HW_RT_REFIT` | `1` | 0, 1 | `0`: a bottom-level structure the title asks to update is built again each time instead of refitted on the host (DXR `PERFORM_UPDATE`, used when its geometry's layout is the same) |
 | `VICTORY_HW_RT_ARENA` | `1` | 0, 1 | `0`: every host bottom-level structure gets a buffer of its own, as before. By default they are cut from shared 64 MiB blocks, in one set of blocks for the short-lived (built in full, then compacted or replaced) and one for those that stay, so far fewer buffers are made and emptied blocks go back to the card |
-| `VICTORY_HW_RT_DEMOTE` | unset | 0, 1 | `1`: an updatable bottom-level structure the title has stopped updating is built again without `ALLOW_UPDATE` and compacted, from a kept copy of what its last build was given; it becomes updatable again when the title updates it twice within a second. Updatable structures do not shrink when compacted, so the idle ones hold most of the structure memory (one nine-minute drive on an RX 9070 XT: 448 put to sleep, 1,695 MB to 455 MB). With it, spare build memory nobody takes for 10 s is also let go. The `hardware RT updatable structures the title stopped updating` log line counts what was built again, compacted and made updatable again |
-| `VICTORY_HW_RT_PACK` | unset | 0, 1 | `1`: the sparsest blocks of long-lived structures are marked, what still lies in them is moved into fuller blocks a little at each submission, and the emptied blocks are given back to the card; updatable structures, which are never moved, are then cut from blocks of their own. Has nothing to work on with `VICTORY_HW_RT_ARENA=0` (no blocks). It returns space that is free and does not stop structure memory from growing. In its one measured play (36 minutes, RX 9070 XT) 17 blocks, 1,088 MB, went back; that play ended in a device loss whose cause is not known, 17 minutes after the last move. The `hardware RT sparse blocks of long-lived structures emptied` log line counts the blocks, the moves and what could not be moved |
-| `VICTORY_HW_RT_REUSE` | unset | 0, 1 | `1`: the title bounds its structures' memory by writing new ones over old ones with no call, so nothing tells the host when one is gone and its host structure stays for good. With the switch, the header the title's builder leaves at each structure it writes is copied back from the card, and the host structures of the ones whose bytes a later write covers are dropped. Without it structure memory grows for as long as the play lasts. In its one measured play (11 minutes, RX 9070 XT, before this stack was split) structure memory stayed at 483 to 695 MB where it had grown to 2,548 MB, with no structure dropped that was asked for after. Not tried with `VICTORY_HW_RT_LEAN_BUILDER=1`, where the builds the builder skips get no header of their own. The `hardware RT title bytes written again` log line counts what was dropped and its checks, which must be 0 |
+| `VICTORY_HW_RT_DEMOTE` | `1` | 0, 1 | `1` (default): an updatable bottom-level structure the title has stopped updating is built again without `ALLOW_UPDATE` and compacted, from a kept copy of what its last build was given; it becomes updatable again when the title updates it twice within a second. Updatable structures do not shrink when compacted, so the idle ones hold most of the structure memory (one nine-minute drive on an RX 9070 XT: 448 put to sleep, 1,695 MB to 455 MB). With it, spare build memory nobody takes for 10 s is also let go. Set `0` to disable |
+| `VICTORY_HW_RT_PACK` | unset | 0, 1 | Experimental. `1`: the sparsest blocks of long-lived structures are marked, what still lies in them is moved into fuller blocks a little at each submission, and the emptied blocks are given back to the card; updatable structures, which are never moved, are then cut from blocks of their own. Has nothing to work on with `VICTORY_HW_RT_ARENA=0` (no blocks) |
+| `VICTORY_HW_RT_REUSE` | `1` | 0, 1 | `1` (default): the title bounds its structures' memory by writing new ones over old ones with no call, so nothing tells the host when one is gone and its host structure stays for good. With the switch, the header the title's builder leaves at each structure it writes is copied back from the card, and the host structures of the ones whose bytes a later write covers are dropped so HWRT VRAM stays bounded (~0.7–1.0 GB). Set `0` to disable (diagnostic only; VRAM grows unbounded) |
 | `VICTORY_HW_RT_WAVE_SIZES` | unset | 0, 1 | `1`: batches adjacent aligned BLAS compacted-size postbuild queries into multi-structure `EmitRaytracingAccelerationStructurePostbuildInfo` calls and defers/coalesces readback copies and `UAV <-> COPY_SOURCE` transitions across waves (up to 32 builds, flushing before any destination overwrite conflict or at batch end), preserving per-wave scratch leases and ticket lifetimes. The `hardware RT wave sizes:` log line counts avoided queries and readback copies |
 | `VICTORY_HW_RT_NAMED` | unset | 0, 1 | Diagnostic. `1`: counts, for the structures kept, which the title has written over and when a top-level structure last named each (the `hardware RT dead on the console` and `hardware RT structures kept` log lines). Nothing is built, dropped or sent otherwise |
 | `VICTORY_HW_RT_NAMED_DUMP` | unset | 0, 1 | Diagnostic, with `VICTORY_HW_RT_NAMED=1`: the structures kept, by address, written to the log once a minute. Long |

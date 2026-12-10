@@ -66,22 +66,32 @@
 
       <div class="mods-toolbar">
         <div class="mods-toolbar-left">
-          <label class="cat-select"><span>Sort by:</span>
-            <select id="sort">
-              <option value="trending">Trending</option>
-              <option value="likes">Most liked</option>
-              <option value="stars">Most stars</option>
-              <option value="updated">Recently updated</option>
-              <option value="new">Newest</option>
-            </select>
-          </label>
-          <label class="cat-select"><span>View:</span>
-            <select id="per-page">
-              <option value="12">12</option>
-              <option value="20" selected>20</option>
-              <option value="100">All</option>
-            </select>
-          </label>
+          <div class="cat-dd" id="sort" data-dd="sort">
+            <button type="button" class="cat-select" aria-haspopup="listbox" aria-expanded="false">
+              <span class="cat-select-lbl">Sort by:</span>
+              <span class="cat-select-val">Trending</span>
+              <svg class="cat-select-chev" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+            </button>
+            <div class="cat-dd-menu" role="listbox" aria-label="Sort by" hidden>
+              <button type="button" class="cat-dd-opt is-on" role="option" aria-selected="true" data-val="trending">Trending</button>
+              <button type="button" class="cat-dd-opt" role="option" aria-selected="false" data-val="likes">Most liked</button>
+              <button type="button" class="cat-dd-opt" role="option" aria-selected="false" data-val="stars">Most stars</button>
+              <button type="button" class="cat-dd-opt" role="option" aria-selected="false" data-val="updated">Recently updated</button>
+              <button type="button" class="cat-dd-opt" role="option" aria-selected="false" data-val="new">Newest</button>
+            </div>
+          </div>
+          <div class="cat-dd" id="per-page" data-dd="perPage">
+            <button type="button" class="cat-select" aria-haspopup="listbox" aria-expanded="false">
+              <span class="cat-select-lbl">View:</span>
+              <span class="cat-select-val">20</span>
+              <svg class="cat-select-chev" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+            </button>
+            <div class="cat-dd-menu" role="listbox" aria-label="Items per page" hidden>
+              <button type="button" class="cat-dd-opt" role="option" aria-selected="false" data-val="12">12</button>
+              <button type="button" class="cat-dd-opt is-on" role="option" aria-selected="true" data-val="20">20</button>
+              <button type="button" class="cat-dd-opt" role="option" aria-selected="false" data-val="100">All</button>
+            </div>
+          </div>
           <button type="button" class="view-toggle" id="view-toggle" title="Switch between gallery and list view" aria-label="Switch between gallery and list view">
             <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>
           </button>

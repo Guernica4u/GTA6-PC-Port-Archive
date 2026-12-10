@@ -57,6 +57,13 @@ pub use victory_gpu::port_descriptors;
 #[cfg(windows)]
 pub use victory_gpu::um::require as require_unified_memory;
 
+/// Resolves the default `VICTORY_HW_RT` mode against host DXR 1.1 capability
+/// before shader translation or HWRT runtime initialization reads it.
+pub fn resolve_hw_rt_default() {
+    #[cfg(windows)]
+    victory_gpu::hwrt::resolve_default();
+}
+
 use victory_loader::{ImportResolver, Provenance, Resolution};
 use victory_pe::ImportSymbol;
 

@@ -520,6 +520,18 @@ def find_installed_radv_so(repo: Path) -> Path | None:
     mesa_inst = repo / "deps" / "mesa-inst"
     if not mesa_inst.is_dir():
         return None
+    # Prefer the exact library path named by Mesa's installed ICD JSON (#950).
+    icd_json = mesa_inst / "share" / "vulkan" / "icd.d" / "radeon_icd.x86_64.json"
+    if icd_json.is_file():
+        try:
+            data = json.loads(icd_json.read_text(encoding="utf-8", errors="replace"))
+            lib = str((data.get("ICD") or {}).get("library_path", "") or "").strip()
+            if lib:
+                cand = Path(lib) if Path(lib).is_absolute() else (icd_json.parent / lib).resolve()
+                if cand.is_file():
+                    return cand
+        except (OSError, ValueError, TypeError):
+            pass
     for rel in (
         Path("lib64") / "libvulkan_radeon.so",
         Path("lib") / "x86_64-linux-gnu" / "libvulkan_radeon.so",
@@ -963,6 +975,7 @@ def inspect_readiness(
     expected_source_id: str = "",
     cache: CacheReport | None = None,
     gamescope_hdr: bool = False,
+    game_dir_valid: bool | None = None,
 ) -> ReadinessReport:
     """Build a complete setup, driver, binary, and cache freshness checklist (read-only)."""
     pins = parse_setup_pins(repo)
@@ -984,7 +997,15 @@ def inspect_readiness(
     )
 
     game_dir = doc.explicit.get("GAME", "")
-    game_dir_valid = bool(game_dir) and (Path(game_dir).expanduser() / "game_scarlett_master.exe").is_file()
+    is_portal_game_dir = game_dir.startswith("/run/flatpak/doc/") or game_dir == "/run/flatpak/doc"
+    if game_dir_valid is None:
+        game_dir_valid = (
+            bool(game_dir)
+            and not is_portal_game_dir
+            and (Path(game_dir).expanduser() / "game_scarlett_master.exe").is_file()
+        )
+    elif is_portal_game_dir:
+        game_dir_valid = False
 
     deps = repo / "deps"
     sys32 = repo / "local" / "prefix" / "drive_c" / "windows" / "system32"
@@ -1048,15 +1069,28 @@ def inspect_readiness(
     if mesa_icd_exists and pins.has_setup_sh:
         expected_mesa_stamp = compute_patch_stamp(repo, "mesa", pins.mesa_ref)
         mesa_stamp_file = deps / "mesa" / ".git" / "um-stamp"
+        mesa_inst_stamp = deps / "mesa-inst" / ".um-stamp"
         radv_so = find_installed_radv_so(repo)
         if expected_mesa_stamp and mesa_stamp_file.is_file():
             try:
                 actual_stamp = mesa_stamp_file.read_text(encoding="utf-8", errors="replace").strip()
             except OSError:
                 actual_stamp = ""
+            installed_stamp = ""
+            if mesa_inst_stamp.is_file():
+                try:
+                    installed_stamp = mesa_inst_stamp.read_text(encoding="utf-8", errors="replace").strip()
+                except OSError:
+                    installed_stamp = ""
             if actual_stamp and actual_stamp != expected_mesa_stamp.strip():
                 mesa_stale = True
                 mesa_reason = "patches/mesa.patch or Mesa version changed — rebuild patched Mesa (./setup.sh mesa)."
+            elif installed_stamp:
+                # Prefer setup.sh's post-install `.um-stamp` over `libvulkan_radeon.so`
+                # mtime, which `meson install` preserves via `shutil.copy2` (#950).
+                if installed_stamp != expected_mesa_stamp.strip():
+                    mesa_stale = True
+                    mesa_reason = "Mesa source was updated after the last install — finish ./setup.sh mesa."
             elif radv_so is not None and _safe_mtime(mesa_stamp_file) > _safe_mtime(radv_so) + 2.0:
                 mesa_stale = True
                 mesa_reason = "Mesa source was updated after the last install — finish ./setup.sh mesa."

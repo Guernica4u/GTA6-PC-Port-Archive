@@ -7,7 +7,10 @@
 # the value after "=" is what applies when nothing sets it, shown by the menu
 # (it is not applied from here; empty: unset).
 # Your values go in run.conf, which the menu shows and edits (or on the command
-# line, for one run).
+# line, for one run). Host launcher paths (not shown in the F1 menu) also go in
+# run.conf, e.g.:
+#   GAME=/path/to/your/dump
+#   PROTON=/path/to/proton  (optional override; auto-detects Proton-CachyOS / GE-Proton / Steam Proton)
 
 # group: Graphics
 
@@ -331,12 +334,13 @@ VICTORY_BAKE_SOURCES_ONLY=1
 # label: Ray tracing look-ahead
 VICTORY_BVH_LOOKAHEAD=
 
-# Hardware ray tracing: the title's structure walks become DXR 1.1 ray queries
-# on structures the host builds. Experimental; needs DXR 1.1 and ray tracing
-# on, uses more card memory, and shaders are prepared again once after a
-# change. The switches below do nothing without it.
+# Hardware ray tracing: lifts the title's structure walks to DXR 1.1 ray queries
+# on host acceleration structures (on by default on DXR 1.1 GPUs; automatically
+# falls back to software RT on GPUs without DXR 1.1, or set 0 to force software
+# RT fallback). Changing between 1 and 0 needs shaders + warm once for that mode.
+# The switches below apply when hardware ray tracing is active.
 # label: Hardware ray tracing
-VICTORY_HW_RT=
+VICTORY_HW_RT=1
 
 # Hardware ray tracing: 0 builds an updated structure again each time instead
 # of refitting it. On by default with hardware ray tracing.
@@ -350,10 +354,10 @@ VICTORY_HW_RT_REFIT=1
 VICTORY_HW_RT_ARENA=1
 
 # Hardware ray tracing: updatable structures the title stopped updating are
-# built again compact (much smaller) until it updates them again.
-# Experimental.
+# built again compact (much smaller) until it updates them again. On by default
+# with hardware ray tracing; 0 disables.
 # label: Hardware RT: compact idle structures
-VICTORY_HW_RT_DEMOTE=
+VICTORY_HW_RT_DEMOTE=1
 
 # Hardware ray tracing: sparse blocks of long-lived structures are emptied
 # into fuller ones and given back to the card. Experimental.
@@ -361,10 +365,10 @@ VICTORY_HW_RT_DEMOTE=
 VICTORY_HW_RT_PACK=
 
 # Hardware ray tracing: host structures of the structures the title has
-# written over are dropped; without it their memory grows all play long.
-# Experimental.
+# written over are dropped so structure VRAM stays bounded. On by default with
+# hardware ray tracing; 0 disables.
 # label: Hardware RT: drop overwritten structures
-VICTORY_HW_RT_REUSE=
+VICTORY_HW_RT_REUSE=1
 
 # Hardware ray tracing, diagnostic: counts which kept structures the title
 # has written over (log only).
