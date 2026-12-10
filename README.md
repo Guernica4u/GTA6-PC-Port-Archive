@@ -472,7 +472,10 @@ Both **AMD FidelityFX SDK 2.4.0** (FSR 4 / FSR 3.1) and **NVIDIA Streamline SDK 
   sized to the scene's pixels at start: the render-target pool, up to the 4095 MiB the
   title's allocator can address (native 4K gets that; `VICTORY_RENDER_POOL_MB`
   overrides), and the pages each frame's render targets share (710 → 1598 MiB).
-  Native at 4K draws 2.25× the pixels of Quality, with the GPU time and VRAM that costs.
+  Native at 4K draws 2.25× the pixels of Quality, with the GPU time and VRAM that costs:
+  **it needs a 16 GB card** (about 12.5 GB at peak on one; with 12 GB or less, use
+  Quality). Scenes up to native 4K are tested; much larger ones (native 5K, Quality at
+  8K) are expected to run out of the 4095 MiB pool.
 - **Clean exit (`VICTORY_DLSS_TEARDOWN`, on by default):** before the process ends its
   other threads (Streamline's and its NGX plugins' workers are still alive then) and
   before the process's own DLLs are detached, DLSS Frame Generation is turned off, the
