@@ -7709,7 +7709,15 @@ impl Host {
                                     stood(waiting);
                                     working(true);
                                 }
-                                Err(e) => tracing::warn!(error = %e, queue = q, "submissions sent ahead not waited for"),
+                                // A wait that cannot be set is not a reason to go
+                                // on: everything below reads what the card wrote
+                                // and makes the CPU-side state (copies, fences,
+                                // FINISHED) say it ran. A removed device is the
+                                // usual cause; `fail` reports it and ends the run.
+                                Err(e) => fail(format_args!(
+                                    "host queue {q} could not be waited for at fence {t} ({flights} submissions sent \
+                                     ahead): {e}"
+                                )),
                             }
                         }
                     }

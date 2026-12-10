@@ -69,6 +69,14 @@
 //! A frame whose present is issued but whose GPU work is still on the card
 //! therefore stays in flight and counts against the depth, so the bound the
 //! switch exists for is actually enforced.
+//!
+//! A settle is held to the same standard. [`Pipeline::settle_verified`] marks
+//! a slot's work done only when the host queues' real completed values
+//! ([`super::Host::completed_values`], from `GetCompletedValue`) cover its
+//! fences; a settle whose wait failed or was skipped therefore leaves the
+//! frames it did not cover in flight, still counted by the depth limit. (The
+//! host that cannot set its wait goes through its error path and ends the run:
+//! it never goes on as if the card had run.)
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -226,8 +234,9 @@ struct Slot {
     /// The last fence signalled behind the frame's work on each host queue.
     /// Never `u64::MAX`: only real signalled values are noted.
     fences: [u64; 2],
-    /// A settle waited for everything in the air since this slot's last
-    /// send: its work is done on the card whatever the fence values say.
+    /// A settle observed the host queues' completed values covering this
+    /// slot's fences: its work is done on the card from then on, even when a
+    /// later caller sees fewer completions.
     settled: bool,
     /// The present of the frame was issued (its copy is on the queue). It
     /// says nothing about whether that copy has run.
@@ -247,8 +256,10 @@ impl Slot {
         }
     }
 
-    /// Whether the card has run the frame's work: either a settle has waited
-    /// for it, or both host queues' fences behind it have been reached.
+    /// Whether the card has run the frame's work: either a settle has seen
+    /// the host queues' completed values cover its fences, or both host
+    /// queues' fences behind it have been reached by the completion observed
+    /// now.
     fn done(&self, completed: [u64; 2]) -> bool {
         self.settled
             || (self.fences[GRAPHICS] <= completed[GRAPHICS]
@@ -421,16 +432,17 @@ impl Pipeline {
         }
     }
 
-    /// Opens `frame`'s slot after the card was waited for, without deciding
-    /// again: the settle has drained the line, so the frame starts with
-    /// nothing of ours in the air. Never backpressures (a frame boundary
-    /// after a settle cannot be met again by the same frame).
+    /// Opens `frame`'s slot after the card was waited for and the host
+    /// queues' completed values verified it, without deciding again: the
+    /// settle has drained the line, so the frame starts with nothing of ours
+    /// in the air. Never backpressures (a frame boundary after a settle
+    /// cannot be met again by the same frame).
     pub(super) fn begin_after_settle(&mut self, frame: u64, completed: [u64; 2]) -> Begin {
         if !self.on() {
             return Begin::Pass;
         }
-        self.settle_all();
         let completed = self.observed(completed);
+        self.settle_verified(completed);
         self.retire(completed);
         self.note_depth(completed);
         match self.slots.back().map(|b| b.frame) {
@@ -467,13 +479,22 @@ impl Pipeline {
         }
     }
 
-    /// The card was waited for: everything that was in the air has run.
-    pub(super) fn settle_all(&mut self) {
-        if !self.on() {
+    /// The card was waited for; `completed` are the host queues' fence values
+    /// observed after the wait (`GetCompletedValue`). A slot is marked
+    /// settled only when those values verify its own fences: a settle whose
+    /// wait failed or was skipped leaves the frames it did not cover in
+    /// flight, so the depth limit still holds the next frame. A made-up
+    /// completion settles nothing.
+    fn settle_verified(&mut self, completed: [u64; 2]) {
+        if !self.on() || !is_real_completed(completed) {
             return;
         }
         for slot in &mut self.slots {
-            slot.settled = true;
+            if slot.fences[GRAPHICS] <= completed[GRAPHICS]
+                && slot.fences[COMPUTE] <= completed[COMPUTE]
+            {
+                slot.settled = true;
+            }
         }
     }
 
@@ -866,12 +887,16 @@ pub(super) fn sent(frame: u64, queue: usize, fence: u64, touch: Option<&FlightTo
     global().sent(frame, queue, fence, touch);
 }
 
-/// The card was waited for: everything in the air has run.
+/// The card was waited for. The proof is the host queues' completed values
+/// observed now (`GetCompletedValue`): a slot is marked done only when its
+/// fences are covered by them, so a failed or skipped wait cannot retire a
+/// frame or open the depth limit.
 pub(super) fn settled() {
     if !on() {
         return;
     }
-    global().settle_all();
+    let completed = super::host().map_or(EMPTY_COMPLETED, |host| host.completed_values());
+    global().settle_verified(completed);
 }
 
 /// The present of `frame` was issued; `completed` are the host queues' fence
@@ -1055,8 +1080,9 @@ mod tests {
             p.begin(3, NONE),
             Begin::Backpressure("the frames in flight are at the depth")
         );
-        // After the settle (everything done) the frame opens at once.
-        assert_eq!(p.begin_after_settle(3, NONE), Begin::Opened);
+        // After the settle (the queues' completed values cover both fences)
+        // the frame opens at once.
+        assert_eq!(p.begin_after_settle(3, [20, 0]), Begin::Opened);
         // And the next frame starts while 3 is in flight.
         assert_eq!(p.begin(4, NONE), Begin::Opened);
     }
@@ -1115,10 +1141,43 @@ mod tests {
         p.sent(1, GRAPHICS, 9, None);
         p.begin(2, NONE);
         p.sent(2, GRAPHICS, 9, None);
-        p.settle_all();
-        // The settle waited for the card: the depth no longer holds the
-        // boundary, even though no fence was asked for.
-        assert_eq!(p.begin_after_settle(3, NONE), Begin::Opened);
+        p.settle_verified([9, 0]);
+        // The settle verified the card's completion: the depth no longer
+        // holds the boundary, even though no fence was asked for.
+        assert_eq!(p.begin_after_settle(3, [9, 0]), Begin::Opened);
+    }
+
+    #[test]
+    fn a_settle_that_cannot_verify_the_card_cannot_admit_the_third_frame() {
+        // The audit's failure path: the host settled, but the wait could not
+        // be set (or was skipped), so the host queues' observed completions
+        // do not cover the frames' fences. The settle must not mark a slot
+        // done on the strength of the wait alone: at depth two the queue is
+        // still occupied and frame three is backpressured.
+        let mut p = Pipeline::armed(2);
+        p.begin(1, NONE);
+        p.sent(1, GRAPHICS, 10, None);
+        p.begin(2, NONE);
+        p.sent(2, GRAPHICS, 20, None);
+        p.settle_verified(NONE);
+        assert_eq!(p.frames_in_flight(NONE), 2);
+        assert_eq!(p.slots.len(), 2);
+        assert_eq!(
+            p.begin(3, NONE),
+            Begin::Backpressure("the frames in flight are at the depth")
+        );
+        // A made-up completion is refused outright, as for the other hooks.
+        p.settle_verified([u64::MAX; 2]);
+        assert_eq!(p.frames_in_flight(NONE), 2);
+        assert_eq!(
+            p.begin(3, NONE),
+            Begin::Backpressure("the frames in flight are at the depth")
+        );
+        // Only a verified settle (the fences really reached) marks both done,
+        // and only then does frame three open.
+        p.settle_verified([20, 0]);
+        assert_eq!(p.frames_in_flight([20, 0]), 0);
+        assert_eq!(p.begin(3, [20, 0]), Begin::Opened);
     }
 
     #[test]
@@ -1474,9 +1533,10 @@ mod tests {
     }
 
     impl Pipeline {
-        /// Test shorthand for "a settle waited for the card".
+        /// Test shorthand for "a settle verified that nothing a slot has
+        /// sent is still on the card" (all frames here are sent nothing).
         fn settled_for_test(&mut self) {
-            self.settle_all();
+            self.settle_verified(NONE);
         }
     }
 
