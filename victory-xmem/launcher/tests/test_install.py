@@ -9,6 +9,7 @@ from pathlib import Path
 from victory_launcher import config
 from victory_launcher.core.install import (
     PROGRAM_PACKAGES,
+    MESA_DEV_PACKAGES,
     clone_command,
     distrobox_install_command,
     install_script,
@@ -63,6 +64,31 @@ class InstallTests(unittest.TestCase):
         self.assertEqual(apt_unknown, [])
         cmd = distrobox_install_command("development", script)
         self.assertEqual(cmd.argv[:6], ("distrobox", "enter", "--no-tty", "development", "--", "sudo"))
+
+    def test_xcb_split_development_packages(self) -> None:
+        _, modules = parse_install_first([
+            "install first: xcb-randr xcb-dri3 >= 1.13 xcb-present >= 1.13 xcb-sync xcb-xfixes",
+        ])
+        self.assertEqual(modules, ["xcb-randr", "xcb-dri3", "xcb-present", "xcb-sync", "xcb-xfixes"])
+        expected = {"libxcb-randr0-dev", "libxcb-dri3-dev", "libxcb-present-dev",
+                    "libxcb-sync-dev", "libxcb-xfixes0-dev", "libxcb-shm0-dev"}
+        pkgs, unknown = packages_for("apt", [], modules)
+        self.assertEqual(unknown, [])
+        self.assertTrue(expected.issubset(pkgs), sorted(expected.difference(pkgs)))
+        script = install_script([], modules)
+        apt_line = next(line for line in script.splitlines() if line.startswith("  exec apt-get "))
+        self.assertTrue(expected.issubset(apt_line.split()))
+        self.assertIn("libxcb-devel", packages_for("dnf", [], modules)[0])
+        self.assertIn("libxcb", packages_for("pacman", [], modules)[0])
+
+    def test_mesa_packages_match_setup_hints(self) -> None:
+        text = (REPO_ROOT / "setup.sh").read_text(encoding="utf-8")
+        for manager, label in (("apt", "Debian/Ubuntu"), ("dnf", "Fedora/Nobara"),
+                               ("pacman", "Arch/CachyOS")):
+            hint = next(line for line in text.splitlines()
+                        if label + ":" in line and "libdrm" in line)
+            pkgs = hint.split(label + ":", 1)[1].split('"', 1)[0].split()
+            self.assertEqual(set(MESA_DEV_PACKAGES[manager]), set(pkgs), manager)
 
     def test_clone_command(self) -> None:
         cmd = clone_command(Path("/home/u/Games"), "VIctory-xmem")

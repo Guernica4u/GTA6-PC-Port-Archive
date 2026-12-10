@@ -110,7 +110,9 @@ PROGRAM_PACKAGES: Mapping[str, Mapping[str, Sequence[str]]] = {
 MESA_DEV_PACKAGES: Mapping[str, Sequence[str]] = {
     "dnf": ["libdrm-devel", "libxcb-devel", "libX11-devel", "libXrandr-devel", "libxshmfence-devel",
             "wayland-devel", "wayland-protocols-devel"],
-    "apt": ["libdrm-dev", "libxcb1-dev", "libx11-dev", "libx11-xcb-dev", "libxrandr-dev", "libxshmfence-dev",
+    "apt": ["libdrm-dev", "libxcb1-dev", "libxcb-randr0-dev", "libxcb-dri3-dev", "libxcb-present-dev",
+            "libxcb-shm0-dev", "libxcb-sync-dev", "libxcb-xfixes0-dev", "libx11-dev", "libx11-xcb-dev",
+            "libxrandr-dev", "libxshmfence-dev",
             "libwayland-dev", "wayland-protocols"],
     "pacman": ["libdrm", "libxcb", "libx11", "libxrandr", "libxshmfence", "wayland", "wayland-protocols"],
 }
