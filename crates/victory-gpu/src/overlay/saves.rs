@@ -6,12 +6,22 @@
 //! `saves/<relative path>` entries (STORE; the zip writer and reader here are
 //! ours, so no zip crate is needed, and `crc32`/`inflate` carry the format
 //! details). Import reads a zip, stages its entries in a hidden folder beside
-//! the saves, validates the staged XGameSave layout (user id, provider,
-//! container folder, version folder and its manifest naming every blob file),
-//! writes a `backup-before-import-<stamp>.zip` of the current saves and only
-//! then replaces the saves folder; a failed or corrupt import leaves the
-//! original saves exactly as they were, and the backup is itself an export
-//! that can be imported back.
+//! the saves and validates the staged XGameSave layout (user id, provider,
+//! container folder, version folder and its manifest naming every blob file)
+//! **before** it takes the save lock every XGameSave read/write/delete takes
+//! ([`save_lock`], the same lock `victory_hle::modules::xgamesave` uses), then
+//! holds that lock while it writes a `backup-before-import-<stamp>.zip` of the
+//! current saves and commits the replacement — so a game save cannot land
+//! between the backup and the folder swap. A failed or corrupt import leaves
+//! the original saves exactly as they were.
+//!
+//! The replacement is two renames (the saves moved aside, the staged tree
+//! renamed in), so a process death between them would leave the active path
+//! missing with the old saves in a hidden `.revictory-old-*` sibling. That is
+//! the one crash window the backup covers; [`set_dirs`] looks for the hidden
+//! folder whenever the title opens its save provider and puts the old saves
+//! back (the import is rolled back, never left half-applied). The backup is
+//! itself an export that can be imported back.
 //!
 //! The zip format, the CRC and the DEFLATE reader are the same as the
 //! cancelled #75's `saves.rs` (port of longroad's and Darner's EXPORT SAVE);
@@ -58,10 +68,27 @@ pub struct Dirs {
 
 static DIRS: Mutex<Option<Dirs>> = Mutex::new(None);
 
+/// The lock every XGameSave operation takes: `victory_hle::modules::xgamesave`
+/// reads, writes and deletes under this same lock (through
+/// [`save_lock`] here), so an archive transfer and a game save never touch the
+/// saves folder at once.
+static SAVE_LOCK: Mutex<()> = Mutex::new(());
+
+/// The save lock: the HLE's XGameSave hook takes it for every save read, write
+/// and delete, and the archive transfers take it around the destination backup
+/// and replacement. That way a game save cannot land between the backup and
+/// the folder swap, and neither can see the other's half-finished tree.
+pub fn save_lock() -> std::sync::MutexGuard<'static, ()> {
+    SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// Said by the title's save provider when it opens the active profile, and
-/// again when a save-profile switch happens.
+/// again when a save-profile switch happens. Opening the provider is also the
+/// start-up moment an interrupted import is finished off: the hidden old saves
+/// of a crashed swap are put back before the title reads the folder.
 pub fn set_dirs(saves: PathBuf, game: Option<PathBuf>) {
-    *DIRS.lock().unwrap_or_else(|e| e.into_inner()) = Some(Dirs { saves, game });
+    *DIRS.lock().unwrap_or_else(|e| e.into_inner()) = Some(Dirs { saves: saves.clone(), game });
+    recover(&saves);
 }
 
 fn dirs() -> Option<Dirs> {
@@ -306,10 +333,14 @@ fn collect(root: &Path, prefix: &str, out: &mut Vec<(String, Vec<u8>)>) -> Resul
 }
 
 /// Writes the active profile's saves under `saves` as one zip in `archives`
-/// and returns its path.
+/// and returns its path. The reads are taken under the save lock, so the
+/// archive is one consistent tree and not a game save's half-finished version.
 pub(crate) fn export_saves(saves: &Path, archives: &Path) -> Result<PathBuf, String> {
     let mut files = Vec::new();
-    collect(saves, PREFIX, &mut files)?;
+    {
+        let _saves = save_lock();
+        collect(saves, PREFIX, &mut files)?;
+    }
     if files.is_empty() {
         return Err("the active profile has no saves to export".to_owned());
     }
@@ -506,14 +537,16 @@ fn place(name: &str) -> Option<PathBuf> {
     (!rest.as_os_str().is_empty()).then_some(rest)
 }
 
-/// Puts an archive's saves in place: stage, validate, back up, then replace.
+/// Puts an archive's saves in place: stage, validate, take the save lock, then
+/// back up and replace.
 ///
-/// The stages are ordered so that everything that can fail on the archive's
-/// own contents fails before the destination is touched: the zip's checksums
-/// and names are checked as it is read, the staged saves are validated as an
-/// XGameSave tree, and only then is the destination backed up and replaced
-/// (the replacement is two renames beside the saves, with the old folder put
-/// back if the second one fails).
+/// The order is the safety property: everything that can fail on the archive's
+/// own contents (the zip's checksums and names as it is read, the staged saves
+/// as a validated XGameSave tree) fails while holding no lock and before the
+/// destination is touched. Only then does the import take the save lock, and
+/// it holds it across the destination backup and the two-rename replacement,
+/// so a game save cannot change the saves folder between the backup and the
+/// swap. The replacement puts the old folder back if its second rename fails.
 pub(crate) fn import_from(archive: &Path, saves: &Path, archives: &Path) -> Result<ImportReport, String> {
     let bytes = std::fs::read(archive).map_err(|error| format!("{}: {error}", archive.display()))?;
     let files = unzip(&bytes)?;
@@ -541,20 +574,21 @@ pub(crate) fn import_from(archive: &Path, saves: &Path, archives: &Path) -> Resu
             return Err(error);
         }
     };
-    // The destination as it is now, as a zip the import itself can restore;
-    // a failure here stops the import with the destination untouched.
-    let backup = match backup_saves(saves, archives) {
-        Ok(backup) => backup,
+    // Everything above could fail without the saves being involved. Below is
+    // the only part that reads or writes the destination, and it runs under
+    // the lock every XGameSave operation takes: the backup is the destination
+    // as the game saw it, and no save lands between the backup and the swap.
+    let committed = {
+        let _saves = save_lock();
+        backup_saves(saves, archives).and_then(|backup| replace(&staging, saves).map(|()| backup))
+    };
+    match committed {
+        Ok(backup) => Ok(ImportReport { files, backup }),
         Err(error) => {
             let _ = std::fs::remove_dir_all(&staging);
-            return Err(error);
+            Err(error)
         }
-    };
-    if let Err(error) = replace(&staging, saves) {
-        let _ = std::fs::remove_dir_all(&staging);
-        return Err(error);
     }
-    Ok(ImportReport { files, backup })
 }
 
 /// Writes the archive's files below `staging`, leaving out what `xgamesave`
@@ -578,16 +612,62 @@ fn stage(staging: &Path, places: &[(PathBuf, Vec<u8>)]) -> Result<(), String> {
     Ok(())
 }
 
+/// The folder a transfer's hidden scratch folders live in: the saves' parent
+/// (which is also the volume the renames stay on).
+fn sibling_parent(saves: &Path) -> &Path {
+    saves.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."))
+}
+
+/// The saves folder's own name, as the hidden scratch folders carry it.
+fn saves_name(saves: &Path) -> String {
+    saves.file_name().map_or_else(|| "saves".into(), |n| n.to_string_lossy().into_owned())
+}
+
 /// A hidden sibling of `saves` for a transfer's temporary folder: the same
 /// volume, removed on sight (a crash can leave one behind and it is never a
 /// save: a profile folder's name may not hold a dot, so save-profile listings
-/// ignore it, and the next transfer of the same name removes it).
+/// ignore it).
 fn scratch(saves: &Path, kind: &str) -> PathBuf {
-    let parent = saves.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    let name = saves.file_name().map_or_else(|| "saves".into(), |n| n.to_string_lossy().into_owned());
-    let path = parent.join(format!(".revictory-{kind}-{name}-{}-{}", std::process::id(), stamp_ms()));
+    let path = sibling_parent(saves).join(format!(
+        ".revictory-{kind}-{}-{}-{}",
+        saves_name(saves),
+        std::process::id(),
+        stamp_ms()
+    ));
     let _ = std::fs::remove_dir_all(&path);
     path
+}
+
+/// The hidden scratch folders of `kind` beside `saves`, whatever process and
+/// time made them. The saves folder's name may itself hold dashes, so the
+/// name is matched exactly: the scratch name is
+/// `.revictory-<kind>-<name>-<pid>-<stamp>` and the last two fields are
+/// numbers. Callers hold the save lock where a live transfer could be using
+/// one (a transfer's commit takes it, and recovery does).
+fn hidden_dirs(saves: &Path, kind: &str) -> Vec<PathBuf> {
+    let marker = format!(".revictory-{kind}-");
+    let name = saves_name(saves);
+    std::fs::read_dir(sibling_parent(saves))
+        .map(|entries| {
+            entries
+                .flatten()
+                .map(|entry| entry.path())
+                .filter(|path| {
+                    path.is_dir()
+                        && path.file_name().is_some_and(|file| {
+                            let file = file.to_string_lossy();
+                            let Some(rest) = file.strip_prefix(&marker) else { return false };
+                            let Some((rest, stamp)) = rest.rsplit_once('-') else { return false };
+                            if stamp.parse::<u128>().is_err() {
+                                return false;
+                            }
+                            let Some((owner, pid)) = rest.rsplit_once('-') else { return false };
+                            pid.parse::<u32>().is_ok() && owner == name
+                        })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// Whether `&[u8]` is `string` as the zip holds it (`saves/<string>`).
@@ -786,7 +866,8 @@ fn parse_manifest(bytes: &[u8]) -> Option<Vec<String>> {
 /// The archive's current saves as `saves/...` entries, written as
 /// `backup-before-import-<stamp>.zip` in `archives`; `None` when there is
 /// nothing to back up. A destination that cannot be read refuses the import
-/// (going on would replace saves with no backup to restore).
+/// (going on would replace saves with no backup to restore). The caller holds
+/// the save lock, so this is the destination as one game save left it.
 fn backup_saves(saves: &Path, archives: &Path) -> Result<Option<PathBuf>, String> {
     let mut files = Vec::new();
     collect(saves, PREFIX, &mut files)?;
@@ -801,9 +882,12 @@ fn backup_saves(saves: &Path, archives: &Path) -> Result<Option<PathBuf>, String
 
 /// Puts the staged saves in `saves`, keeping the destination's old folder
 /// beside them until the new one is in place: two renames, and the old folder
-/// put back if the second fails.
+/// put back if the second fails. The caller holds the save lock, so no game
+/// save runs between the two renames; a process death between them leaves the
+/// old saves in a hidden `.revictory-old-*` sibling for [`recover`] to put
+/// back, never a mix of the two trees at the active path.
 fn replace(staging: &Path, saves: &Path) -> Result<(), String> {
-    let parent = saves.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let parent = sibling_parent(saves);
     std::fs::create_dir_all(parent).map_err(|error| format!("{}: {error}", parent.display()))?;
     let old = scratch(saves, "old");
     let had_saves = saves.exists();
@@ -828,6 +912,72 @@ fn replace(staging: &Path, saves: &Path) -> Result<(), String> {
     }
     let _ = std::fs::remove_dir_all(&old);
     Ok(())
+}
+
+/// The millisecond stamp a hidden scratch folder's name ends with (its
+/// `stamp_ms`), or 0 for a name that has none.
+fn hidden_stamp(path: &Path) -> u128 {
+    path.file_name()
+        .and_then(|name| name.to_string_lossy().rsplit_once('-').map(|(_, stamp)| stamp.to_owned()))
+        .and_then(|stamp| stamp.parse().ok())
+        .unwrap_or(0)
+}
+
+/// Finishes a replacement a crash interrupted, when the title next opens its
+/// save provider ([`set_dirs`]).
+///
+/// The replacement is two renames: the active saves moved aside to a hidden
+/// `.revictory-old-*` sibling, then the staged saves renamed in. A process
+/// death between them leaves the active path missing. Recovery runs under the
+/// save lock, so no transfer or game save is halfway through: if the active
+/// path is missing, the newest hidden old folder is moved back — the import is
+/// rolled back, which the backup zip's copy of the same saves also covers —
+/// and if the active path exists the swap had committed, so the hidden copies
+/// are stale and are dropped. A rename that fails keeps the old saves hidden
+/// for the next open rather than risking them.
+fn recover(saves: &Path) {
+    let _saves = save_lock();
+    let olds = hidden_dirs(saves, "old");
+    if olds.is_empty() {
+        return;
+    }
+    let mut restored = false;
+    if !saves.exists() {
+        let Some(newest) = olds.iter().max_by_key(|path| hidden_stamp(path)) else {
+            return;
+        };
+        if let Err(error) = std::fs::rename(newest, saves) {
+            tracing::warn!(
+                saves = %saves.display(),
+                %error,
+                "menu: an interrupted import's old saves could not be put back; kept for the next open"
+            );
+            return;
+        }
+        restored = true;
+        tracing::info!(
+            saves = %saves.display(),
+            "menu: put back the saves an interrupted import had moved aside"
+        );
+    }
+    // An active path that exists with a staged tree still beside it is not a
+    // committed swap: the crash came before the staged rename, and the path
+    // the title opened may be a provider's fresh, empty profile folder. The
+    // hidden old folder is then the only copy of the originals, so it is kept
+    // (a live import's staging is outside the lock too and must not be
+    // mistaken for the crash's leftover).
+    if !restored && !hidden_dirs(saves, "import").is_empty() {
+        tracing::warn!(
+            saves = %saves.display(),
+            "menu: an interrupted import's staged tree is still beside the saves; kept the old saves hidden"
+        );
+        return;
+    }
+    // The active path exists and the staged tree is in it: the swap committed.
+    // What is still hidden is a stale copy (the backup zip has it).
+    for old in &olds {
+        let _ = std::fs::remove_dir_all(old);
+    }
 }
 
 /// The CRC-32 the zip format uses.
@@ -920,6 +1070,23 @@ mod tests {
 
     fn new_saves() -> &'static [(&'static str, &'static [u8])] {
         &[("Save Game Data", b"new save bytes"), ("Save Game Header", b"new header")]
+    }
+
+    /// The `v1/0` blob file of `container` under `saves`.
+    fn blob(saves: &Path, container: &str) -> PathBuf {
+        saves.join(USER).join("default").join(container_folder(container)).join("v1/0")
+    }
+
+    /// Waits for `ready`, failing the test rather than hanging forever.
+    fn wait_for(what: &str, mut ready: impl FnMut() -> bool) {
+        let started = std::time::Instant::now();
+        while !ready() {
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(10),
+                "timed out waiting for {what}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
     }
 
     #[test]
@@ -1123,6 +1290,192 @@ mod tests {
         let error = import_from(&archive, &saves, &archives).unwrap_err();
         assert!(!error.is_empty());
         assert_eq!(snapshot(&saves), before);
+    }
+
+    /// A game save and an archive import are serialised by the save lock: the
+    /// import stages before it takes the lock, then cannot back the destination
+    /// up until the game's save is done, so its backup holds that save and the
+    /// game's write cannot land between the backup and the swap.
+    #[test]
+    fn a_game_save_during_an_import_is_serialised_with_its_backup_and_swap() {
+        let dir = tempfile::tempdir().unwrap();
+        let saves = dir.path().join("saves");
+        let archives = dir.path().join("game/Saves");
+        saved(&saves, "Save Game", old_saves());
+        let before = snapshot(&saves);
+        let made = dir.path().join("made");
+        saved(&made, "Save Game", new_saves());
+        let archive = export_saves(&made, &archives).unwrap();
+
+        // The game holds the lock for its save, as every XGameSave operation
+        // does (`victory_hle::modules::xgamesave::saves_lock`).
+        let game = save_lock();
+        let worker_saves = saves.clone();
+        let worker_archives = archives.clone();
+        let import = std::thread::spawn(move || import_from(&archive, &worker_saves, &worker_archives));
+
+        // Staging happens before the lock. Once the staged tree is there, the
+        // import must still be waiting for the game's lock to back up.
+        wait_for("the staged saves", || !hidden_dirs(&saves, "import").is_empty());
+        assert_eq!(snapshot(&saves), before, "the import touched the saves before taking the lock");
+        assert!(backups_in(&archives).is_empty(), "the import backed up while the game held the lock");
+
+        // The game's save lands before it lets go: only an import that waited
+        // for the lock can back this up.
+        std::fs::write(blob(&saves, "Save Game"), b"a game save made during the import").unwrap();
+        drop(game);
+
+        let report = import.join().unwrap().expect("the import had a valid archive");
+        let backup = report.backup.expect("the import backed the saves up");
+        let backed = unzip(&std::fs::read(&backup).unwrap()).unwrap();
+        assert!(
+            backed.iter().any(|(_, data)| data == b"a game save made during the import"),
+            "the backup does not hold the game's save: {backed:?}"
+        );
+        // The swap still committed the archive's saves over the game's.
+        assert_eq!(std::fs::read(blob(&saves, "Save Game")).unwrap(), b"new save bytes");
+    }
+
+    /// A failure before the swap leaves the originals intact, and validation
+    /// fails before the lock is taken: a refused archive finishes even while
+    /// the game holds the save lock.
+    #[test]
+    fn a_failure_before_the_swap_keeps_the_originals_and_the_lock_free() {
+        let dir = tempfile::tempdir().unwrap();
+        let saves = dir.path().join("saves");
+        let archives = dir.path().join("game/Saves");
+        saved(&saves, "Save Game", old_saves());
+        let before = snapshot(&saves);
+
+        let made = dir.path().join("made");
+        saved(&made, "Save Game", new_saves());
+        let good = export_saves(&made, &archives).unwrap();
+        let mut bytes = std::fs::read(&good).unwrap();
+        let at = bytes.windows(9).position(|w| w == b"new save ").unwrap();
+        bytes[at] ^= 0x5a;
+        let corrupt = dir.path().join("corrupt.zip");
+        std::fs::write(&corrupt, bytes).unwrap();
+
+        let game = save_lock();
+        let worker_saves = saves.clone();
+        let worker_archives = archives.clone();
+        let failed = std::thread::spawn(move || import_from(&corrupt, &worker_saves, &worker_archives));
+        let started = std::time::Instant::now();
+        while !failed.is_finished() && started.elapsed() < std::time::Duration::from_secs(10) {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(
+            failed.is_finished(),
+            "a refused import waited for the save lock it never uses (validation runs before the lock)"
+        );
+        drop(game);
+        let error = failed.join().unwrap().expect_err("a corrupt archive must be refused");
+        assert!(!error.is_empty());
+        assert_eq!(snapshot(&saves), before, "the refused import changed the saves");
+        assert!(backups_in(&archives).is_empty(), "the refused import wrote a backup");
+        assert!(hidden_dirs(&saves, "import").is_empty(), "the refused import left a staged tree");
+    }
+
+    /// The crash window the swap has: the old saves were moved aside and the
+    /// staged tree's rename never happened, so the active path is missing. The
+    /// next save-provider open puts the old saves back (rolls the import back).
+    #[test]
+    fn an_interrupted_swap_is_rolled_back_when_the_provider_next_opens() {
+        let dir = tempfile::tempdir().unwrap();
+        let saves = dir.path().join("saves");
+        saved(&saves, "Save Game", old_saves());
+        let before = snapshot(&saves);
+
+        // The crash, exactly between replace's two renames: the old folder was
+        // moved aside and the staged folder never got its rename.
+        let old = dir.path().join(format!(
+            ".revictory-old-saves-{}-{}",
+            std::process::id(),
+            1_700_000_000_000u128
+        ));
+        std::fs::rename(&saves, &old).unwrap();
+        assert!(!saves.exists(), "the simulated crash did not leave the active path missing");
+
+        recover(&saves);
+
+        assert!(saves.is_dir(), "recovery left the active saves path missing");
+        assert_eq!(snapshot(&saves), before, "recovery did not restore the old saves");
+        assert!(!old.exists(), "the restored copy was not the one put back");
+        assert!(hidden_dirs(&saves, "old").is_empty(), "recovery left a hidden old folder");
+    }
+
+    /// The other side of the crash window: the staged tree got its rename and
+    /// the old copy was not dropped yet. Recovery keeps the active saves and
+    /// drops only the stale hidden copy.
+    #[test]
+    fn a_committed_swap_drops_only_the_stale_hidden_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let saves = dir.path().join("saves");
+        saved(&saves, "Save Game", new_saves()); // the committed tree
+        let before = snapshot(&saves);
+        let old = dir.path().join(format!(
+            ".revictory-old-saves-{}-{}",
+            std::process::id(),
+            1_700_000_000_001u128
+        ));
+        saved(&old, "Save Game", old_saves()); // the crash's leftover copy
+
+        recover(&saves);
+
+        assert_eq!(snapshot(&saves), before, "recovery touched the committed saves");
+        assert!(!old.exists(), "the stale old copy was kept");
+    }
+
+    /// Recovery matches a saves folder's own hidden folders exactly: a profile
+    /// whose folder name starts with another's (`a` and `a-b`) keeps its crash
+    /// leftovers.
+    #[test]
+    fn recovery_leaves_another_profiles_hidden_folder_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let saves = dir.path().join("a");
+        saved(&saves, "Save Game", new_saves());
+        let before = snapshot(&saves);
+        let other = dir.path().join(format!(
+            ".revictory-old-a-b-{}-{}",
+            std::process::id(),
+            1_700_000_000_002u128
+        ));
+        saved(&other, "Save Game", old_saves());
+
+        recover(&saves);
+
+        assert_eq!(snapshot(&saves), before, "recovery touched the committed saves");
+        assert!(other.is_dir(), "recovery removed another profile's old saves");
+    }
+
+    /// A hidden old folder beside an active path that the provider recreated
+    /// after a failed rollback is not stale: the staged tree is still there, so
+    /// the swap never committed and recovery must keep what may be the only
+    /// copy of the originals.
+    #[test]
+    fn recovery_keeps_the_old_saves_when_a_staged_tree_is_still_beside_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let saves = dir.path().join("saves");
+        std::fs::create_dir_all(&saves).unwrap(); // the provider's fresh folder
+        let old = dir.path().join(format!(
+            ".revictory-old-saves-{}-{}",
+            std::process::id(),
+            1_700_000_000_003u128
+        ));
+        saved(&old, "Save Game", old_saves());
+        let before_old = snapshot(&old);
+        let staged = dir.path().join(format!(
+            ".revictory-import-saves-{}-{}",
+            std::process::id(),
+            1_700_000_000_004u128
+        ));
+        save_tree(&staged, &[("Save Game", new_saves())]);
+
+        recover(&saves);
+
+        assert!(saves.is_dir(), "recovery removed the provider's active path");
+        assert!(old.is_dir(), "recovery deleted the possible only copy of the old saves");
+        assert_eq!(snapshot(&old), before_old, "recovery touched the kept old saves");
     }
 
     #[test]

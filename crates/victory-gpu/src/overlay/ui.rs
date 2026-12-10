@@ -4143,10 +4143,12 @@ fn saves_tab(ui: &mut egui::Ui, state: &mut MenuState, inspector: &mut Inspector
     section_label(ui, "Import");
     note(
         ui,
-        "Import stages the zip, checks the saves it names, writes \
-         backup-before-import-<stamp>.zip of the current saves, then replaces them: a corrupt or \
-         failed import leaves the originals as they were. A save the title writes afterwards \
-         replaces an imported one, so import from the main menu where you can.",
+        "Import stages the zip, checks the saves it names, then waits for the game's own save \
+         operations, writes backup-before-import-<stamp>.zip of the current saves and replaces \
+         them: a corrupt or failed import leaves the originals as they were. If the process dies \
+         between the two folder renames, the next time the title opens its saves puts the old \
+         saves back. A save the title writes afterwards replaces an imported one, so import from \
+         the main menu where you can.",
         FAINT,
     );
     let found = super::saves::found();

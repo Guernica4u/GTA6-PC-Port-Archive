@@ -22,6 +22,7 @@
 use std::ffi::{CString, c_char, c_void};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
+#[cfg(not(windows))]
 use std::sync::Mutex;
 
 use super::xasync::{self, AsyncBlock, E_INVALIDARG};
@@ -69,8 +70,21 @@ const MANIFEST: &str = "manifest";
 const READABLE: usize = 100;
 
 /// Every save operation, so none sees another's half-made version.
+///
+/// On Windows the F1 menu's Saves page also moves this folder (its archive
+/// import backs the saves up, then swaps the folder), so both sides take one
+/// lock: `victory_gpu::overlay::saves::save_lock` is that lock, and every
+/// operation here takes it through [`saves_lock`]. Elsewhere there is no
+/// overlay and no archive worker, so the module keeps its own lock.
+#[cfg(not(windows))]
 static SAVES: Mutex<()> = Mutex::new(());
 
+#[cfg(windows)]
+fn saves_lock() -> std::sync::MutexGuard<'static, ()> {
+    victory_gpu::overlay::saves::save_lock()
+}
+
+#[cfg(not(windows))]
 fn saves_lock() -> std::sync::MutexGuard<'static, ()> {
     SAVES.lock().unwrap_or_else(|e| e.into_inner())
 }
