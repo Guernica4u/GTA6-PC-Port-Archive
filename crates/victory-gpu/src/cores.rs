@@ -2,9 +2,12 @@
 //! of cores. `cpu_sets` and `keep_on_fast_cores` are fxceless/victory-fork's
 //! (`framelog.rs`, commit 0b0074e0, GPL-3.0-or-later, as this).
 
-/// The system's processor sets of group 0: each one's id, its efficiency
-/// class (higher is faster) and its core (which two of them may share).
-fn cpu_sets() -> Vec<(u32, u8, u8)> {
+/// One processor set of group 0: its id, its efficiency class (higher is
+/// faster), its core (which two of them may share) and its logical processor.
+type Set = (u32, u8, u8, u32);
+
+/// The system's processor sets of group 0, as [`Set`]s.
+fn cpu_set_records() -> Vec<Set> {
     use windows_sys::Win32::System::SystemInformation::{GetSystemCpuSetInformation, SYSTEM_CPU_SET_INFORMATION};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     let mut bytes = 0u32;
@@ -24,11 +27,17 @@ fn cpu_sets() -> Vec<(u32, u8, u8)> {
         // SAFETY: the record's type is CpuSet (the only one there is).
         let set = unsafe { &info.Anonymous.CpuSet };
         if set.Group == 0 {
-            sets.push((set.Id, set.EfficiencyClass, set.CoreIndex));
+            sets.push((set.Id, set.EfficiencyClass, set.CoreIndex, u32::from(set.LogicalProcessorIndex)));
         }
         at += info.Size as usize;
     }
     sets
+}
+
+/// The system's processor sets of group 0: each one's id, its efficiency
+/// class (higher is faster) and its core (which two of them may share).
+fn cpu_sets() -> Vec<(u32, u8, u8)> {
+    cpu_set_records().into_iter().map(|(id, class, core, _)| (id, class, core)).collect()
 }
 
 /// The bytes of the last-level cache each processor set of group 0 shares,
@@ -732,13 +741,76 @@ fn title_set(named: usize, group: u16, all: usize, free: bool) -> usize {
     if free && group == 0 && all != 0 { all } else { named }
 }
 
-/// The processor the `n`-th of the title's threads prefers when they are free:
-/// one of each core in turn, then the other of each (`all`: the process's
-/// processors). Set in a set of the console's, a thread prefers one of that
-/// set, and goes on doing so.
-fn title_ideal(n: usize, all: usize) -> Option<u32> {
-    let of: Vec<u32> = (0..usize::BITS).filter(|&p| all >> p & 1 != 0).collect();
-    let order: Vec<u32> = of.iter().copied().step_by(2).chain(of.iter().copied().skip(1).step_by(2)).collect();
+/// One of the process's processors and the core it is on, when the system
+/// says which (`cpu_set_records`).
+type Eligible = (u32, Option<u8>);
+
+/// The processors `all` names, each with its core.
+fn eligible(all: usize, cores: &[Set]) -> Vec<Eligible> {
+    let bit = |p: usize| all >> p & 1 != 0;
+    (0..usize::BITS as usize)
+        .filter(|&p| bit(p))
+        .map(|p| (p as u32, cores.iter().find(|s| s.3 as usize == p).map(|s| s.2)))
+        .collect()
+}
+
+/// The order the title's threads prefer [`Eligible`] processors in, `by_core`
+/// (`VICTORY_TITLE_IDEAL_CORES`, on): one of each physical core first, then
+/// that core's other one, cores by their first processor. The console's layout
+/// usually pairs a core's two processors next to each other, where every other
+/// one would do (`by_core == false`, the old order: `VICTORY_TITLE_IDEAL_CORES=0`);
+/// a restricted mask (say the odd processors only) or another numbering does
+/// not, and would give the first threads two processors of one core while
+/// other cores stood idle.
+fn title_order(of: &[Eligible], by_core: bool) -> Vec<u32> {
+    // Every other processor, then the ones between them: the old guess, and
+    // what stands where no core is known for any of them (nothing to group).
+    if !by_core || of.iter().all(|&(_, core)| core.is_none()) {
+        let every_other = of.iter().map(|e| e.0).step_by(2);
+        let between = of.iter().map(|e| e.0).skip(1).step_by(2);
+        return every_other.chain(between).collect();
+    }
+    let mut order = Vec::with_capacity(of.len());
+    let mut taken = vec![false; of.len()];
+    let mut cores: Vec<u8> = Vec::new();
+    for (i, &(p, core)) in of.iter().enumerate() {
+        if let Some(core) = core
+            && !cores.contains(&core)
+        {
+            cores.push(core);
+            taken[i] = true;
+            order.push(p);
+        }
+    }
+    order.extend(of.iter().enumerate().filter(|(i, _)| !taken[*i]).map(|(_, e)| e.0));
+    order
+}
+
+/// The order the title's threads take this process's processors in
+/// ([`title_order`]). Kept once per `all` and switch value: every title thread
+/// that names its processors asks, under the title's own lock, and the
+/// processor sets are two system calls away.
+fn title_ideal_order(all: usize) -> Vec<u32> {
+    let by_core = crate::toggled!("VICTORY_TITLE_IDEAL_CORES");
+    static ORDER: std::sync::Mutex<Option<(usize, bool, Vec<u32>)>> = std::sync::Mutex::new(None);
+    let mut cache = ORDER.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((was_all, was_by_core, order)) = cache.as_ref()
+        && *was_all == all
+        && *was_by_core == by_core
+    {
+        return order.clone();
+    }
+    let computed = title_order(&eligible(all, &cpu_set_records()), by_core);
+    *cache = Some((all, by_core, computed.clone()));
+    computed
+}
+
+/// The processor the `n`-th of the title's threads prefers when they are free,
+/// one of each core in turn, then the other of each: `order`, as
+/// [`title_ideal_order`] gives it (`n` past the end: from the start again).
+/// Set in a set of the console's, a thread prefers one of that set, and goes
+/// on doing so.
+fn title_ideal(n: usize, order: &[u32]) -> Option<u32> {
     (!order.is_empty()).then(|| order[n % order.len()])
 }
 
@@ -758,13 +830,12 @@ fn title_place(t: &TitleThread, n: usize, all: usize, free: bool) -> bool {
     set.Mask = title_set(t.named.Mask, t.named.Group, all, free);
     // SAFETY: a handle kept open; plain data.
     let done = unsafe { SetThreadGroupAffinity(t.handle as _, &set, std::ptr::null_mut()) } != 0;
-    if done
-        && free
-        && t.named.Group == 0
-        && let Some(p) = title_ideal(n, all)
-    {
-        // SAFETY: as above.
-        unsafe { SetThreadIdealProcessor(t.handle as _, p) };
+    if done && free && t.named.Group == 0 {
+        let order = title_ideal_order(all);
+        if let Some(p) = title_ideal(n, &order) {
+            // SAFETY: as above.
+            unsafe { SetThreadIdealProcessor(t.handle as _, p) };
+        }
     }
     done
 }
@@ -812,9 +883,13 @@ pub fn title_names_processors(
         let n = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let (all, free) = (process_set(), title_free());
         if n == 0 {
+            // The processors the first threads prefer, in order, for a run to
+            // check the grouping by core against the machine it runs on.
+            let ideal = if free { title_ideal_order(all) } else { Vec::new() };
             tracing::info!(
                 free,
                 processors = all.count_ones(),
+                ideal = format_args!("{:?}", &ideal[..ideal.len().min(16)]),
                 "the title's threads run on any processor, not on the console's it names (VICTORY_TITLE_FREE=0: on those)"
             );
         }
@@ -879,13 +954,53 @@ mod tests {
         // Another group, or the process's set not known: as it says.
         assert_eq!(title_set(0xff, 1, all, true), 0xff);
         assert_eq!(title_set(0xff, 0, 0, true), 0xff);
-        // Each core once before any a second time.
-        let ideal: Vec<u32> = (0..33).filter_map(|n| title_ideal(n, all)).collect();
-        assert_eq!(ideal[..4], [0, 2, 4, 6]);
-        assert_eq!(ideal[15..18], [30, 1, 3]);
+        // Each processor once, then from the start again.
+        let order: Vec<u32> = (0..32).collect();
+        let ideal: Vec<u32> = (0..33).filter_map(|n| title_ideal(n, &order)).collect();
         assert_eq!((ideal[31], ideal[32]), (31, 0));
-        assert_eq!(title_ideal(3, 0), None);
-        assert_eq!(title_ideal(1, 0b1010), Some(3));
+        assert_eq!(title_ideal(3, &[]), None);
+    }
+
+    #[test]
+    fn the_titles_threads_take_one_processor_of_each_core_first() {
+        // Two processors to a core, paired next to each other (the usual
+        // layout): every other one is a core, as the guess had it.
+        let paired: Vec<Eligible> = (0..8).map(|p| (p, Some((p / 2) as u8))).collect();
+        assert_eq!(title_order(&paired, true), [0, 2, 4, 6, 1, 3, 5, 7]);
+        // A core's two processors not next to each other (0..3, then their
+        // partners): one of each core first.
+        let apart: Vec<Eligible> = (0..8).map(|p| (p, Some((p % 4) as u8))).collect();
+        assert_eq!(title_order(&apart, true), [0, 1, 2, 3, 4, 5, 6, 7]);
+        // A restricted mask: processors 1, 2, 3 and 4 of cores 0, 1, 1 and 2.
+        // Thread 1 is core 0's, thread 2 core 1's, thread 4 core 2's; core 1's
+        // other one is the last, not thread 3's.
+        let sparse: Vec<Eligible> =
+            [(1, 0), (2, 1), (3, 1), (4, 2)].map(|(p, c)| (p, Some(c))).to_vec();
+        assert_eq!(title_order(&sparse, true), [1, 2, 4, 3]);
+        // Nothing known about the cores: the old guess stands.
+        let unknown: Vec<Eligible> = (0..4).map(|p| (p, None)).collect();
+        assert_eq!(title_order(&unknown, true), [0, 2, 1, 3]);
+        // The switch off: the old order, siblings first (the bug this fixes).
+        assert_eq!(title_order(&apart, false), [0, 2, 4, 6, 1, 3, 5, 7]);
+        assert_eq!(title_order(&sparse, false), [1, 3, 2, 4]);
+        // Every processor once, either way.
+        for by_core in [true, false] {
+            for of in [&paired, &apart, &sparse, &unknown] {
+                let mut seen: Vec<u32> = title_order(of, by_core);
+                let n = seen.len();
+                seen.sort_unstable();
+                seen.dedup();
+                assert_eq!(seen.len(), n, "{of:?} by_core={by_core}");
+            }
+        }
+        // This machine's own processors are all in its order once.
+        let all = process_set();
+        assert!(all != 0);
+        let mut seen = title_ideal_order(all);
+        let n = seen.len();
+        seen.sort_unstable();
+        seen.dedup();
+        assert_eq!((seen.len(), n), (all.count_ones() as usize, n));
     }
 
     #[test]
