@@ -17,6 +17,17 @@ pub(super) const SOURCE: &str = r#"
 //   float4(smoothed_luma, valid, interior_frac, 0)
 #define LOCAL_RAW (PX * PY + BANDS)
 #define LOCAL_AT  (LOCAL_RAW + PX * PY)
+// Per-8x8-cell-block (20x12 = 240 blocks) minimum valid local luma written by
+// `sky_local` / `sky_share` for 1-scalar-load fast-ext gating in `mirror_ext`.
+#define LOCAL_MIN_AT (LOCAL_AT + PX * PY)
+// Precomputed frame-constant float4s written once per frame by `typical`,
+// `sky_bands`, and `sample_probe`, read via scalar L1 SRV loads in `raise_ext`
+// and `mirror_ext` instead of recomputing per 8x8 screen tile (32,400x/frame).
+#define FRAME_CACHE_DAY  (LOCAL_MIN_AT + 240)
+#define FRAME_CACHE_ROOM (LOCAL_MIN_AT + 241)
+#define FRAME_CACHE_MISC (LOCAL_MIN_AT + 242)
+#define FRAME_CACHE_META (LOCAL_MIN_AT + 243)
+#define FRAME_CACHE_SKY  (LOCAL_MIN_AT + 244)
 // Where in `stats` the title's own light is tallied, in how many octaves,
 // and where its median is.
 #define TALLY 64
@@ -90,6 +101,60 @@ float sky_lit_of(float t) {
 }
 float sky_lit() {
     return sky_lit_of(title_light());
+}
+
+bool ok1_core(float v) { return !(isnan(v) || isinf(v)); }
+bool ok3_core(float3 v) { return !(any(isnan(v)) || any(isinf(v))); }
+
+void write_frame_cache(float title_v) {
+    float4 sp = asfloat(stats.Load4(PROBE_AT));
+    float4 em = asfloat(stats.Load4(EXT_MEAN_AT));
+    float sp_e = (sp.w > 0.0 && ok3_core(sp.rgb)) ? energy(max(sp.rgb, 0.0)) : 0.0;
+    float em_e = (em.w > 0.0 && ok3_core(em.rgb)) ? energy(max(em.rgb, 0.0)) * 2.0 : 0.0;
+    float4 day = float4(0.0, 0.0, 0.0, 0.0);
+    if (sp_e >= em_e && sp_e > 1e-5) {
+        day = float4(max(sp.rgb, 0.0), sp_e);
+    } else if (em_e > 1e-5) {
+        day = float4(max(em.rgb, 0.0) * 2.0, em_e);
+    }
+
+    float4 im4 = asfloat(stats.Load4(INT_MEAN_AT));
+    float3 slow_int = ok3_core(im4.rgb) ? max(im4.rgb, 0.0) : float3(0, 0, 0);
+    float4 cell_mean = cells[CELLS];
+    float3 slow_glob = max(cell_mean.rgb, 0.0);
+    float3 slow = dot(slow_int, LUMA) > 1e-6 ? slow_int : slow_glob;
+    float4 b4 = asfloat(stats.Load4(BOUNCE_AT));
+    float3 bounce = (b4.a > 0.0 && ok3_core(b4.rgb)) ? max(b4.rgb, 0.0) : slow;
+    float3 base = lerp(slow, bounce, 0.55) * 1.45;
+    float bl0 = dot(base, LUMA);
+    if (bl0 > 1.6) base *= 1.6 / bl0;
+    float bl = dot(base, LUMA);
+    if (base.b > 1.18 * max(base.r, base.g) && bl > 1e-5) {
+        float3 neutral = float3(1.02, 0.99, 0.94) * bl;
+        base = lerp(base, neutral, 0.65);
+    }
+    float wmem = ok1_core(im4.a) ? saturate(im4.a) : 0.0;
+    if (wmem > 1e-4 && day.w > 0.0) {
+        float day_gate = smoothstep(0.15, 1.0, day.w);
+        if (day_gate > 0.0) {
+            float3 day_tint = lerp(float3(1.02, 0.99, 0.94) * day.w, day.rgb, 0.16);
+            float3 portal = day_tint * (0.20 * day_gate * wmem);
+            float pl = dot(portal, LUMA);
+            if (pl > 1.35) portal *= 1.35 / pl;
+            base = max(base, portal);
+        }
+    }
+    float3 room_base = max(base, float3(0.055, 0.052, 0.048));
+    float ext_ff_cap = day.w > 0.0 ? clamp(7.0 * day.w, 8.0, 36.0) : 28.0;
+    float ramp = fresh > 0.0 ? saturate(cell_mean.a / fresh) : 1.0;
+    float typical_tile = title_v * ramp;
+    float minv_shown = rcp(max(dot(cell_mean.rgb, LUMA), 1e-6));
+    float minv_probe_e = sp.w > 0.0 ? rcp(max(energy(sp.rgb), 1e-6)) : 0.0;
+
+    sky[FRAME_CACHE_DAY] = day;
+    sky[FRAME_CACHE_ROOM] = float4(room_base, ext_ff_cap);
+    sky[FRAME_CACHE_MISC] = float4(ramp, typical_tile, minv_shown, minv_probe_e);
+    sky[FRAME_CACHE_META] = float4(title_v, 1.0, 0.0, 0.0);
 }
 
 #ifndef AMBIENT_FILTER
@@ -167,14 +232,14 @@ void around(int2 p, float2 size, float z, float noise, out uint q[4], out float 
 }
 
 float3 unpack(uint v) {
-    return float3(v & 511u, (v >> 9u) & 511u, (v >> 18u) & 511u) * exp2(float(v >> 27u) - 24.0);
+    return float3(v & 511u, (v >> 9u) & 511u, (v >> 18u) & 511u) * asfloat(((v >> 27u) + 103u) << 23u);
 }
 uint pack(float3 c) {
     c = clamp(c, 0.0, 65408.0);
     float top = max(c.r, max(c.g, c.b));
     int e = clamp(int(floor(log2(max(top, 1e-9)))) + 16, 0, 31);
-    float scale = exp2(float(24 - e));
-    if (top * scale >= 511.5) { e = min(e + 1, 31); scale = exp2(float(24 - e)); }
+    float scale = asfloat((151u - uint(e)) << 23u);
+    if (top * scale >= 511.5) { e = min(e + 1, 31); scale = asfloat((151u - uint(e)) << 23u); }
     uint3 m = min(uint3(c * scale + 0.5), 511u);
     return m.r | (m.g << 9u) | (m.b << 18u) | (uint(e) << 27u);
 }
@@ -550,6 +615,7 @@ void typical() {
     float t = all >= 64u ? quantile(bins, 0.5) : 0.0;
     stats.Store2(TITLE_AT, uint2(asuint(t), all));
     for (uint k = 0u; k < BINS; k++) stats.Store(TALLY + 4u * k, 0u);
+    write_frame_cache(t);
 }
 #endif
 
@@ -808,35 +874,75 @@ void sky_bands(uint3 gtid : SV_GroupThreadID) {
         float clear = float(gs_bclr[tid]);
         sky[PX * PY + tid] = float4(counted > 0.0 ? clear / counted : -1.0, counted, low, high);
     }
+    if (tid == 0u) {
+        float clear_sum = 0.0, cnt_sum = 0.0;
+        for (uint k = 0u; k < BANDS; k++) {
+            float c = float(gs_bcnt[k]);
+            float cl = float(gs_bclr[k]);
+            clear_sum += c > 0.0 ? (cl / c) * c : 0.0;
+            cnt_sum += c;
+        }
+        float msky_open = smoothstep(0.03, 0.15, clear_sum / max(cnt_sum, 1.0));
+        sky[FRAME_CACHE_SKY] = float4(msky_open, 1.0, 0.0, 0.0);
+    }
 }
 
+#if defined(SM66) && defined(HAS_WAVE64)
+[WaveSize(64)]
+#else
+groupshared float gs_lmin[64];
+#endif
 [RootSignature(RS)]
 [numthreads(8, 8, 1)]
-void sky_local(uint3 at : SV_DispatchThreadID) {
-    if (at.x >= PX || at.y >= PY) return;
-    float2 size = float2(width, height);
-    float4 raw_here = sky[LOCAL_RAW + at.y * PX + at.x];
-    float ref_z = raw_here.y > 0.0 ? raw_here.z : seen(int2((float2(at.xy) + 0.5) * size / float2(PX, PY)), size).z;
-    if (raw_here.y <= 0.0 && ref_z > 900.0) {
-        sky[LOCAL_AT + at.y * PX + at.x] = float4(0.0, 0.0, 0.0, 0.0);
-        return;
-    }
-    float local_sum = 0.0, local_int = 0.0, local_w = 0.0;
-    for (int dy = -4; dy <= 4; dy += 2) {
-        for (int dx = -4; dx <= 4; dx += 2) {
-            int2 nb = clamp(int2(at.xy) + int2(dx, dy), int2(0, 0), int2(PX, PY) - 1);
-            float4 s = sky[LOCAL_RAW + uint(nb.y * PX + nb.x)];
-            if (s.y <= 0.0) continue;
-            float dz = abs(s.z - ref_z) / max(ref_z, 0.1);
-            float w = s.y / (0.15 + dz);
-            local_sum += w * s.x;
-            local_int += w * s.w;
-            local_w += w;
+void sky_local(uint3 at : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint gi : SV_GroupIndex) {
+    float cell_luma = 1e30;
+    if (at.x < PX && at.y < PY) {
+        float2 size = float2(width, height);
+        float4 raw_here = sky[LOCAL_RAW + at.y * PX + at.x];
+        float ref_z = raw_here.y > 0.0 ? raw_here.z : seen(int2((float2(at.xy) + 0.5) * size / float2(PX, PY)), size).z;
+        if (raw_here.y <= 0.0 && ref_z > 900.0) {
+            sky[LOCAL_AT + at.y * PX + at.x] = float4(0.0, 0.0, 0.0, 0.0);
+        } else {
+            float local_sum = 0.0, local_int = 0.0, local_w = 0.0;
+            float inv_ref_z = rcp(max(ref_z, 0.1));
+            int lim4 = ((width | height) != 0u) ? 4 : -5;
+            [loop] for (int dy = -4; dy <= lim4; dy += 2) {
+                [loop] for (int dx = -4; dx <= lim4; dx += 2) {
+                    int2 nb = clamp(int2(at.xy) + int2(dx, dy), int2(0, 0), int2(PX, PY) - 1);
+                    float4 s = sky[LOCAL_RAW + uint(nb.y * PX + nb.x)];
+                    if (s.y <= 0.0) continue;
+                    float dz = abs(s.z - ref_z) * inv_ref_z;
+                    float w = s.y * rcp(0.15 + dz);
+                    local_sum += w * s.x;
+                    local_int += w * s.w;
+                    local_w += w;
+                }
+            }
+            if (local_w > 0.0) {
+                float lum = local_sum / local_w;
+                sky[LOCAL_AT + at.y * PX + at.x] = float4(lum, 1.0, local_int / local_w, 0.0);
+                cell_luma = lum;
+            } else {
+                sky[LOCAL_AT + at.y * PX + at.x] = float4(0.0, 0.0, 0.0, 0.0);
+            }
         }
     }
-    sky[LOCAL_AT + at.y * PX + at.x] = local_w > 0.0
-        ? float4(local_sum / local_w, 1.0, local_int / local_w, 0.0)
-        : float4(0.0, 0.0, 0.0, 0.0);
+#if defined(SM66) && defined(HAS_WAVE64)
+    float bmin = WaveActiveMin(cell_luma);
+    if (gi == 0u && gid.x < 20u && gid.y < 12u) {
+        sky[LOCAL_MIN_AT + gid.y * 20u + gid.x] = float4(bmin, 1.0, 0.0, 0.0);
+    }
+#else
+    gs_lmin[gi] = cell_luma;
+    GroupMemoryBarrierWithGroupSync();
+    for (uint s = 32u; s > 0u; s >>= 1u) {
+        if (gi < s) gs_lmin[gi] = min(gs_lmin[gi], gs_lmin[gi + s]);
+        GroupMemoryBarrierWithGroupSync();
+    }
+    if (gi == 0u && gid.x < 20u && gid.y < 12u) {
+        sky[LOCAL_MIN_AT + gid.y * 20u + gid.x] = float4(gs_lmin[0], 1.0, 0.0, 0.0);
+    }
+#endif
 }
 
 [RootSignature(RS)]
@@ -868,6 +974,7 @@ void sky_share(uint3 at : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint gi :
         }
         GroupMemoryBarrierWithGroupSync();
     }
+    float share_luma = 1e30;
     if (valid) {
         whole = max(whole, 1e-6);
         share /= whole;
@@ -890,10 +997,23 @@ void sky_share(uint3 at : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint gi :
                     local_w += w;
                 }
             }
-            sky[LOCAL_AT + at.y * PX + at.x] = local_w > 0.0
-                ? float4(local_sum / local_w, 1.0, local_int / local_w, 0.0)
-                : float4(0.0, 0.0, 0.0, 0.0);
+            if (local_w > 0.0) {
+                float lum = local_sum / local_w;
+                sky[LOCAL_AT + at.y * PX + at.x] = float4(lum, 1.0, local_int / local_w, 0.0);
+                share_luma = lum;
+            } else {
+                sky[LOCAL_AT + at.y * PX + at.x] = float4(0.0, 0.0, 0.0, 0.0);
+            }
         }
+    }
+    gs_lo[gi] = share_luma;
+    GroupMemoryBarrierWithGroupSync();
+    for (uint rs = 32u; rs > 0u; rs >>= 1u) {
+        if (gi < rs) gs_lo[gi] = min(gs_lo[gi], gs_lo[gi + rs]);
+        GroupMemoryBarrierWithGroupSync();
+    }
+    if (gi == 0u && gid.x < 20u && gid.y < 12u) {
+        sky[LOCAL_MIN_AT + gid.y * 20u + gid.x] = float4(gs_lo[0], 1.0, 0.0, 0.0);
     }
     if (gid.x == 0u && gid.y == 0u) {
         float lo = 1.0, hi = -1.0;
@@ -932,6 +1052,17 @@ void sky_share(uint3 at : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint gi :
             float clear = float(gs_bclr[gi]);
             sky[PX * PY + gi] = float4(counted > 0.0 ? clear / counted : -1.0, counted, low, high);
         }
+        if (gi == 0u) {
+            float clear_sum = 0.0, cnt_sum = 0.0;
+            for (uint k = 0u; k < BANDS; k++) {
+                float c = float(gs_bcnt[k]);
+                float cl = float(gs_bclr[k]);
+                clear_sum += c > 0.0 ? (cl / c) * c : 0.0;
+                cnt_sum += c;
+            }
+            float msky_open = smoothstep(0.03, 0.15, clear_sum / max(cnt_sum, 1.0));
+            sky[FRAME_CACHE_SKY] = float4(msky_open, 1.0, 0.0, 0.0);
+        }
         if (fresh > 0.0) {
             if (gi < BINS) gs_pbins[gi] = 0u;
             GroupMemoryBarrierWithGroupSync();
@@ -964,6 +1095,7 @@ void sky_share(uint3 at : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint gi :
             }
             if (gi == 0u) {
                 stats.Store4(PROBE_AT, asuint(float4(gs_psum[0] / PROBE_N, 1.0)));
+                write_frame_cache(title_light());
             }
         }
     }
@@ -974,7 +1106,10 @@ void sky_share(uint3 at : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint gi :
 void sample_probe(uint3 gtid : SV_GroupThreadID) {
     uint tid = gtid.x;
     if (fresh <= 0.0) {
-        if (tid == 0u) stats.Store4(PROBE_AT, asuint(float4(0, 0, 0, 0)));
+        if (tid == 0u) {
+            stats.Store4(PROBE_AT, asuint(float4(0, 0, 0, 0)));
+            write_frame_cache(title_light());
+        }
         return;
     }
     if (tid < BINS) gs_pbins[tid] = 0u;
@@ -1008,6 +1143,7 @@ void sample_probe(uint3 gtid : SV_GroupThreadID) {
     }
     if (tid == 0u) {
         stats.Store4(PROBE_AT, asuint(float4(gs_psum[0] / PROBE_N, 1.0)));
+        write_frame_cache(title_light());
     }
 }
 #endif

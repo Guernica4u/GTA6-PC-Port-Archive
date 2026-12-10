@@ -38,6 +38,7 @@
 //!      `LIGHTFLAG_EXTERIOR_ONLY` filtering), `CS_LaserLightShadowRaytracing`,
 //!      and `CS_CollisionRaytraced`.
 
+mod dxc;
 mod hlsl_core;
 mod hlsl_ext;
 
@@ -632,19 +633,25 @@ const CELLS: u64 = 64 * 36;
 const CELL_BYTES: u64 = (2 * CELLS + 1) * 16;
 const POINT_BYTES: u64 = 160 * 90 * 48;
 pub const POINTS_GROUPS: [u32; 3] = [160u32.div_ceil(8), 90u32.div_ceil(8), 1];
-pub const SKY_BYTES: u64 = (160 * 90 * 3 + 8) * 16;
+// Tail of `skies`: 240 (20x12) per-8x8-cell-block minimum valid local luma (`LOCAL_MIN_AT`)
+// + 5 precomputed frame-constant float4s (`FRAME_CACHE_DAY..FRAME_CACHE_SKY`).
+pub const SKY_BYTES: u64 = (160 * 90 * 3 + 8 + 245) * 16;
 const CACHED_W: u32 = 640;
 const CACHED_H: u32 = 360;
 const TILE_W: u32 = CACHED_W.div_ceil(32);
 const TILE_H: u32 = CACHED_H.div_ceil(32);
 const EXTRA_TILE_FLAGS: u64 = 1152 + (CACHED_W as u64) * (CACHED_H as u64) * 4;
 const EXTRA_GRID_Z: u64 = EXTRA_TILE_FLAGS + (TILE_W as u64) * (TILE_H as u64) * 4;
-const EXTRA_BYTES: u64 = EXTRA_GRID_Z + 160 * 90 * 4;
+const EXTRA_TILE_FLAGS_3X3: u64 = EXTRA_GRID_Z + 160 * 90 * 4;
+const EXTRA_BYTES: u64 = EXTRA_TILE_FLAGS_3X3 + (TILE_W as u64) * (TILE_H as u64) * 4;
 pub const CELLS_AT: u32 = CELLS as u32;
 
 struct Pass {
     root: ID3D12RootSignature,
     ext_root: ID3D12RootSignature,
+    ext_ro_root: Option<ID3D12RootSignature>,
+    ext_ro_all_root: Option<ID3D12RootSignature>,
+    ext_ro_gather_root: Option<ID3D12RootSignature>,
     keep: ID3D12PipelineState,
     mean: ID3D12PipelineState,
     place: ID3D12PipelineState,
@@ -658,12 +665,18 @@ struct Pass {
     // Extended live-gameplay passes (`RS_EXT`)
     place_ext: ID3D12PipelineState,
     gather_ext: ID3D12PipelineState,
+    gather_ext_ro: Option<ID3D12PipelineState>,
     raise_ext: ID3D12PipelineState,
+    raise_ext_ro: Option<ID3D12PipelineState>,
+    raise_ext_ro_stats: Option<ID3D12PipelineState>,
     probe_raymiss: ID3D12PipelineState,
     mirror_ext: ID3D12PipelineState,
+    mirror_ext_ro: Option<ID3D12PipelineState>,
     raymiss: ID3D12PipelineState,
     alpha_ext: ID3D12PipelineState,
+    alpha_ext_ro: Option<ID3D12PipelineState>,
     air_ext: ID3D12PipelineState,
+    air_ext_ro: Option<ID3D12PipelineState>,
     tally_raw: ID3D12PipelineState,
     secondary_u32: ID3D12PipelineState,
     secondary_f32: ID3D12PipelineState,
@@ -720,26 +733,55 @@ fn pipelines_from<const N: usize>(
     parts: [(&str, windows::core::PCSTR); N],
 ) -> windows::core::Result<(ID3D12RootSignature, [ID3D12PipelineState; N])> {
     let filter = ambient_filter();
+    let caps = dxc::Caps::query(device);
     let mut root: Option<ID3D12RootSignature> = None;
     let mut made = Vec::with_capacity(N);
+    let mut dxc_count = 0usize;
     for (part, entry) in parts {
-        let code = crate::host::compile(
-            &format!("#define {part}\n#define AMBIENT_FILTER {filter}\n{source}"),
-            entry,
-            s!("cs_5_1"),
-        )?;
-        // SAFETY: the root signature is inside the shader; plain creations.
-        unsafe {
-            if root.is_none() {
-                root = Some(device.CreateRootSignature(0, &code)?);
+        let full = format!("#define {part}\n#define AMBIENT_FILTER {filter}\n{source}");
+        // SAFETY: `entry` is a static ASCII NUL-terminated string literal (`s!(...)`).
+        let entry_str = unsafe { entry.to_string() }.unwrap_or_default();
+        let mut try_build = |code: &[u8]| -> windows::core::Result<ID3D12PipelineState> {
+            // SAFETY: the root signature is embedded in the shader; plain creations.
+            unsafe {
+                if root.is_none() {
+                    root = Some(device.CreateRootSignature(0, code)?);
+                }
+                let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::transmute_copy(&root),
+                    CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+                    ..Default::default()
+                };
+                device.CreateComputePipelineState(&desc)
             }
-            let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
-                pRootSignature: std::mem::transmute_copy(&root),
-                CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
-                ..Default::default()
-            };
-            made.push(device.CreateComputePipelineState(&desc)?);
-        }
+        };
+        let pso = if let Some(dxil) = dxc::compile_cs66(&full, &entry_str, caps) {
+            match try_build(&dxil) {
+                Ok(pso) => {
+                    dxc_count += 1;
+                    pso
+                }
+                Err(e) => {
+                    tracing::warn!(entry = %entry_str, error = %e, "DXC cs_6_6 PSO creation failed; falling back to FXC");
+                    let fxc = crate::host::compile(&full, entry, s!("cs_5_1"))?;
+                    try_build(&fxc)?
+                }
+            }
+        } else {
+            let fxc = crate::host::compile(&full, entry, s!("cs_5_1"))?;
+            try_build(&fxc)?
+        };
+        made.push(pso);
+    }
+    if dxc_count > 0 {
+        tracing::info!(
+            dxc = dxc_count,
+            total = N,
+            wave32 = caps.wave32,
+            wave64 = caps.wave64,
+            fp16 = caps.fp16,
+            "ambient compute pipelines built with DXC cs_6_6"
+        );
     }
     let root = root.ok_or_else(windows::core::Error::empty)?;
     let made: [ID3D12PipelineState; N] = made.try_into().map_err(|_| windows::core::Error::empty())?;
@@ -874,10 +916,36 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
         ("LASER", s!("march_laser")),
         ("PARTICLE", s!("collide_particles")),
     ])?;
+    let (ext_ro_root, raise_ext_ro) =
+        match pipelines_from(device, SOURCE_EXT, [("RAISE_EXT\n#define RO_READERS", s!("raise_ext"))]) {
+            Ok((r, [p])) => (Some(r), Some(p)),
+            Err(_) => (None, None),
+        };
+    let (ext_ro_all_root, raise_ext_ro_stats, mirror_ext_ro, alpha_ext_ro, air_ext_ro) = match pipelines_from(
+        device,
+        SOURCE_EXT,
+        [
+            ("RAISE_EXT\n#define RO_READERS\n#define RO_STATS", s!("raise_ext")),
+            ("MIRROR_EXT\n#define RO_READERS\n#define RO_STATS", s!("mirror_ext")),
+            ("ALPHA_EXT\n#define RO_READERS\n#define RO_STATS", s!("bound_alpha_ext")),
+            ("AIR_EXT\n#define RO_READERS\n#define RO_STATS", s!("clear_air_ext")),
+        ],
+    ) {
+        Ok((r, [ra, mi, al, ai])) => (Some(r), Some(ra), Some(mi), Some(al), Some(ai)),
+        Err(_) => (None, None, None, None, None),
+    };
+    let (ext_ro_gather_root, gather_ext_ro) =
+        match pipelines_from(device, SOURCE_EXT, [("GATHER_EXT\n#define RO_GATHER", s!("gather_ext"))]) {
+            Ok((r, [p])) => (Some(r), Some(p)),
+            Err(_) => (None, None),
+        };
     let made = |bytes| buffer(bytes).ok_or_else(windows::core::Error::empty);
     Ok(Pass {
         root,
         ext_root,
+        ext_ro_root,
+        ext_ro_all_root,
+        ext_ro_gather_root,
         keep,
         mean,
         place,
@@ -890,12 +958,18 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
         probe,
         place_ext,
         gather_ext,
+        gather_ext_ro,
         raise_ext,
+        raise_ext_ro,
+        raise_ext_ro_stats,
         probe_raymiss,
         mirror_ext,
+        mirror_ext_ro,
         raymiss,
         alpha_ext,
+        alpha_ext_ro,
         air_ext,
+        air_ext_ro,
         tally_raw,
         secondary_u32,
         secondary_f32,
@@ -931,15 +1005,80 @@ pub(crate) fn probe_buffers() -> Option<(ID3D12Resource, ID3D12Resource)> {
     pass().map(|p| (p.stats.clone(), p.cells.clone()))
 }
 
+/// Enhanced global barrier ordering compute UAV writes and read-only SRV reads
+/// across ambient passes without stalling graphics or copy queues, and
+/// coalescing with adjacent title enhanced global barriers in [`Rec`].
+const AMBIENT_CS_UAV_GLOBAL: D3D12_GLOBAL_BARRIER = D3D12_GLOBAL_BARRIER {
+    SyncBefore: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+    SyncAfter: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+    AccessBefore: D3D12_BARRIER_ACCESS(
+        D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 | D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0,
+    ),
+    AccessAfter: D3D12_BARRIER_ACCESS(
+        D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 | D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0,
+    ),
+};
+
 fn uav_barrier(list: &crate::host::rec::Rec) {
+    if crate::list::enhanced() && list.has_enhanced() {
+        // SAFETY: an open list; ambient passes are pure compute UAV dispatches.
+        if unsafe { list.global(&AMBIENT_CS_UAV_GLOBAL) } {
+            return;
+        }
+    }
     let barrier = D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() };
     // SAFETY: an open list; the barrier names no resource.
     unsafe { list.barriers(&[barrier]) };
 }
 
+/// Targeted enhanced `D3D12_BUFFER_BARRIER`s for our internal `Pass`
+/// buffers (`cells`, `points`, `stats`, `skies`, `extra`), ordering compute
+/// UAV writes -> compute UAV reads/writes without stalling unrelated title
+/// compute shaders behind a global barrier.
+fn uav_buf_barriers(list: &crate::host::rec::Rec, resources: &[&ID3D12Resource]) {
+    if resources.is_empty() {
+        return;
+    }
+    if crate::list::enhanced() && list.has_enhanced() {
+        let mut all_ok = true;
+        for &res in resources {
+            // SAFETY: every internal `Pass` buffer lives for `'static`; `ManuallyDrop` avoids extra Release.
+            let p = unsafe { std::mem::transmute_copy::<ID3D12Resource, ID3D12Resource>(res) };
+            let bar = D3D12_BUFFER_BARRIER {
+                SyncBefore: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                SyncAfter: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                AccessBefore: D3D12_BARRIER_ACCESS(
+                    D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 | D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0,
+                ),
+                AccessAfter: D3D12_BARRIER_ACCESS(
+                    D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 | D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0,
+                ),
+                pResource: std::mem::ManuallyDrop::new(Some(p)),
+                Offset: 0,
+                Size: u64::MAX,
+            };
+            // SAFETY: open list; internal `'static` `Pass` buffer in `COMMON` layout.
+            if !unsafe { list.buffer_barrier(bar) } {
+                all_ok = false;
+                break;
+            }
+        }
+        if all_ok {
+            return;
+        }
+    }
+    uav_barriers(list, resources);
+}
+
 fn uav_barriers(list: &crate::host::rec::Rec, resources: &[&ID3D12Resource]) {
     if resources.is_empty() {
         return;
+    }
+    if crate::list::enhanced() && list.has_enhanced() {
+        // SAFETY: an open list; ambient passes are pure compute UAV dispatches.
+        if unsafe { list.global(&AMBIENT_CS_UAV_GLOBAL) } {
+            return;
+        }
     }
     let mut barriers = [const {
         D3D12_RESOURCE_BARRIER {
@@ -1023,6 +1162,7 @@ pub(crate) struct Views {
     pub(crate) format: u32,
     /// Image dimensions (or `[ray_count, 1]` for `ProbeRayMiss`, `[groups_x, emitter_idx]` for `Particle`).
     pub(crate) size: [u32; 2],
+    #[allow(dead_code)]
     pub(crate) slices: u32,
     /// Title's sky probe cube SRV (`Role::RayMiss`).
     pub(crate) probe: Option<D3D12_GPU_DESCRIPTOR_HANDLE>,
@@ -1192,9 +1332,57 @@ pub fn after(list: &HostList, role: Role, views: &Views) -> bool {
         s.SetComputeRootUnorderedAccessView(9, pass.skies.GetGPUVirtualAddress());
         s.SetComputeRootUnorderedAccessView(10, pass.extra.GetGPUVirtualAddress());
     };
+    let use_ro_srv = crate::list::enhanced() && l.has_enhanced();
+    let bind_ext_ro = |root: &ID3D12RootSignature,
+                       ro_stats: bool,
+                       words: &[u32; 16],
+                       t0: D3D12_GPU_DESCRIPTOR_HANDLE,
+                       t1: D3D12_GPU_DESCRIPTOR_HANDLE,
+                       t2: D3D12_GPU_DESCRIPTOR_HANDLE,
+                       u0: D3D12_GPU_DESCRIPTOR_HANDLE,
+                       u6: D3D12_GPU_DESCRIPTOR_HANDLE| unsafe {
+        let s = l.quiet();
+        s.SetComputeRootSignature(root);
+        s.SetComputeRoot32BitConstants(0, 16, words.as_ptr().cast(), 0);
+        s.SetComputeRootDescriptorTable(1, t0);
+        s.SetComputeRootDescriptorTable(2, t1);
+        s.SetComputeRootDescriptorTable(3, t2);
+        s.SetComputeRootDescriptorTable(4, u0);
+        s.SetComputeRootDescriptorTable(5, u6);
+        s.SetComputeRootShaderResourceView(6, pass.cells.GetGPUVirtualAddress());
+        s.SetComputeRootShaderResourceView(7, pass.points.GetGPUVirtualAddress());
+        if ro_stats {
+            s.SetComputeRootShaderResourceView(8, pass.stats.GetGPUVirtualAddress());
+        } else {
+            s.SetComputeRootUnorderedAccessView(8, pass.stats.GetGPUVirtualAddress());
+        }
+        s.SetComputeRootShaderResourceView(9, pass.skies.GetGPUVirtualAddress());
+        s.SetComputeRootShaderResourceView(10, pass.extra.GetGPUVirtualAddress());
+    };
+    let bind_ext_ro_gather = |root: &ID3D12RootSignature,
+                              words: &[u32; 16],
+                              t0: D3D12_GPU_DESCRIPTOR_HANDLE,
+                              t1: D3D12_GPU_DESCRIPTOR_HANDLE,
+                              t2: D3D12_GPU_DESCRIPTOR_HANDLE,
+                              u0: D3D12_GPU_DESCRIPTOR_HANDLE,
+                              u6: D3D12_GPU_DESCRIPTOR_HANDLE| unsafe {
+        let s = l.quiet();
+        s.SetComputeRootSignature(root);
+        s.SetComputeRoot32BitConstants(0, 16, words.as_ptr().cast(), 0);
+        s.SetComputeRootDescriptorTable(1, t0);
+        s.SetComputeRootDescriptorTable(2, t1);
+        s.SetComputeRootDescriptorTable(3, t2);
+        s.SetComputeRootDescriptorTable(4, u0);
+        s.SetComputeRootDescriptorTable(5, u6);
+        s.SetComputeRootShaderResourceView(6, pass.cells.GetGPUVirtualAddress());
+        s.SetComputeRootUnorderedAccessView(7, pass.points.GetGPUVirtualAddress());
+        s.SetComputeRootUnorderedAccessView(8, pass.stats.GetGPUVirtualAddress());
+        s.SetComputeRootUnorderedAccessView(9, pass.skies.GetGPUVirtualAddress());
+        s.SetComputeRootUnorderedAccessView(10, pass.extra.GetGPUVirtualAddress());
+    };
     let dispatch = |pso: &ID3D12PipelineState, x, y, z| unsafe {
         l.quiet().SetPipelineState(pso);
-        l.Dispatch(x, y, z);
+        l.list_for_compute().Dispatch(x, y, z);
     };
 
     // SAFETY: an open list with the title's view heap set; internal buffers
@@ -1271,7 +1459,7 @@ pub fn after(list: &HostList, role: Role, views: &Views) -> bool {
                     dispatch(&pass.raymiss, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
                     sync_uavs(l, img_res, None, &[]);
                 } else if views.probe.is_some() {
-                    uav_barriers(l, &[&pass.stats]);
+                    uav_buf_barriers(l, &[&pass.stats]);
                 }
                 return true;
             }
@@ -1300,7 +1488,7 @@ pub fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 let words = [0u32; 16];
                 bind_ext(&words, views.depth, views.aux0.unwrap(), views.aux1.unwrap(), views.image, views.image);
                 dispatch(&pass.lights, 1, 1, 1);
-                uav_barriers(l, &[&pass.extra]);
+                uav_buf_barriers(l, &[&pass.extra]);
                 LIGHTS_READY.store(true, Ordering::Relaxed);
                 return true;
             }
@@ -1393,9 +1581,9 @@ pub fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 sync_uavs(l, img_res, None, &[]);
                 bind_main();
                 dispatch(&pass.keep, 8, 9, 1);
-                uav_barriers(l, &[&pass.cells]);
+                uav_buf_barriers(l, &[&pass.cells]);
                 dispatch(&pass.mean, 1, 1, 1);
-                uav_barriers(l, &[&pass.cells, &pass.stats]);
+                uav_buf_barriers(l, &[&pass.cells, &pass.stats]);
                 KEPT.store(true, Ordering::Relaxed);
             }
             Role::Air => {
@@ -1404,8 +1592,16 @@ pub fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 ewords[..15].copy_from_slice(&words);
                 ewords[15] = u32::from(crate::live::AMBIENT_WINDOW_AIR.get());
                 sync_uavs(l, img_res, None, &[]);
-                bind_ext(&ewords, views.depth, views.depth, views.depth, views.image, views.image);
-                dispatch(&pass.air_ext, w, h, views.slices.div_ceil(2));
+                if use_ro_srv
+                    && let (Some(ro_root), Some(ro_pso)) =
+                        (pass.ext_ro_all_root.as_ref(), pass.air_ext_ro.as_ref())
+                {
+                    bind_ext_ro(ro_root, true, &ewords, views.depth, views.depth, views.depth, views.image, views.image);
+                    dispatch(ro_pso, w, h, 1);
+                } else {
+                    bind_ext(&ewords, views.depth, views.depth, views.depth, views.image, views.image);
+                    dispatch(&pass.air_ext, w, h, 1);
+                }
                 sync_uavs(l, img_res, None, &[]);
             }
             Role::Alpha => {
@@ -1414,13 +1610,16 @@ pub fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 ewords[..15].copy_from_slice(&words);
                 ewords[15] = u32::from(crate::live::AMBIENT_WINDOW_AIR.get());
                 sync_uavs(l, img_res, None, &[]);
-                bind_ext(&ewords, views.depth, views.depth, views.depth, views.image, views.image);
-                dispatch(
-                    &pass.alpha_ext,
-                    views.size[0].div_ceil(8),
-                    views.size[1].div_ceil(4),
-                    views.slices.div_ceil(2),
-                );
+                if use_ro_srv
+                    && let (Some(ro_root), Some(ro_pso)) =
+                        (pass.ext_ro_all_root.as_ref(), pass.alpha_ext_ro.as_ref())
+                {
+                    bind_ext_ro(ro_root, true, &ewords, views.depth, views.depth, views.depth, views.image, views.image);
+                    dispatch(ro_pso, views.size[0].div_ceil(8), views.size[1].div_ceil(4), 1);
+                } else {
+                    bind_ext(&ewords, views.depth, views.depth, views.depth, views.image, views.image);
+                    dispatch(&pass.alpha_ext, views.size[0].div_ceil(8), views.size[1].div_ceil(4), 1);
+                }
                 sync_uavs(l, img_res, None, &[]);
             }
             Role::Resolve { .. } => {
@@ -1441,10 +1640,9 @@ pub fn after(list: &HostList, role: Role, views: &Views) -> bool {
                     sync_uavs(l, img_res, None, &[]);
                     u0_synced = true;
                 }
-                bind_main();
                 // Phase 1: `place`/`place_ext` (`cells`), `tally`/`tally_raw` (`skies[LOCAL_RAW..]` + `stats[TALLY..]`),
                 // and `cache_depth` (`extra` CamFrame + 640x360 signed depth+stencil + 20x12 tile zone flags).
-                let mut on_main = true;
+                let mut on_main = false;
                 if do_estimate || do_cache_depth {
                     if do_estimate {
                         if has_stencil {
@@ -1462,6 +1660,8 @@ pub fn after(list: &HostList, role: Role, views: &Views) -> bool {
                             dispatch(&pass.place_ext, 8, 9, 1);
                             on_main = false;
                         } else {
+                            bind_main();
+                            on_main = true;
                             dispatch(&pass.place, 8, 9, 1);
                         }
                         if !use_raw_tally {
@@ -1504,21 +1704,43 @@ pub fn after(list: &HostList, role: Role, views: &Views) -> bool {
                         on_main = false;
                     }
                     match (do_estimate, do_cache_depth) {
-                        (true, true) => uav_barriers(l, &[&pass.cells, &pass.stats, &pass.skies, &pass.extra]),
-                        (true, false) => uav_barriers(l, &[&pass.cells, &pass.stats, &pass.skies]),
-                        (false, true) => uav_barriers(l, &[&pass.extra]),
+                        (true, true) => uav_buf_barriers(l, &[&pass.cells, &pass.stats, &pass.skies, &pass.extra]),
+                        (true, false) => uav_buf_barriers(l, &[&pass.cells, &pass.stats, &pass.skies]),
+                        (false, true) => uav_buf_barriers(l, &[&pass.extra]),
                         (false, false) => {}
                     }
                 }
-                // Phase 2: `gather`/`gather_ext` (`points` + `skies[0..PX*PY]` + `extra[EXTRA_GRID_Z..]`) and `typical` (`stats[TITLE_AT]`).
+                // Phase 2: `gather`/`gather_ext` (`points` + `skies[0..PX*PY]` + `extra[EXTRA_GRID_Z..]`),
+                // `typical` (`stats[TITLE_AT]`), and overlapped `sky_bands`/`sky_local`
+                // (hiding `ambient_reflect_prep` behind `gather_ext`'s 450 groups).
                 if do_estimate {
                     list.time_pipeline("ambient_resolve_gather");
+                    let mut fused_add_lights = false;
                     if has_stencil && do_cache_depth {
                         let mut ewords = [0u32; 16];
                         ewords[..15].copy_from_slice(&words);
-                        ewords[15] = 1;
-                        bind_ext(&ewords, views.depth, views.depth, views.depth, views.image, views.image);
-                        dispatch(&pass.gather_ext, 160u32.div_ceil(8), 90u32.div_ceil(4), 1);
+                        // Fuse `add_lights` directly into `gather_ext` when active,
+                        // eliminating a 160x90 dispatch, UAV barrier, and `points` RMW.
+                        ewords[15] = if do_add_lights { lights.to_bits() } else { 0 };
+                        if use_ro_srv
+                            && let (Some(ro_root), Some(ro_pso)) =
+                                (pass.ext_ro_gather_root.as_ref(), pass.gather_ext_ro.as_ref())
+                        {
+                            bind_ext_ro_gather(
+                                ro_root,
+                                &ewords,
+                                views.depth,
+                                views.depth,
+                                views.depth,
+                                views.image,
+                                views.image,
+                            );
+                            dispatch(ro_pso, 160u32.div_ceil(16), 90u32.div_ceil(4), 1);
+                        } else {
+                            bind_ext(&ewords, views.depth, views.depth, views.depth, views.image, views.image);
+                            dispatch(&pass.gather_ext, 160u32.div_ceil(16), 90u32.div_ceil(4), 1);
+                        }
+                        fused_add_lights = do_add_lights;
                         bind_main();
                     } else {
                         if !on_main {
@@ -1527,12 +1749,18 @@ pub fn after(list: &HostList, role: Role, views: &Views) -> bool {
                         dispatch(&pass.gather, px, py, pz);
                     }
                     dispatch(&pass.typical, 1, 1, 1);
+                    if any_extra {
+                        dispatch(&pass.sky_bands, 1, 1, 1);
+                        dispatch(&pass.sky_local, px, py, pz);
+                        SKY_READY.store(true, Ordering::Relaxed);
+                        SKY_FRESH.store(true, Ordering::Release);
+                    }
                     GATHERED.store(true, Ordering::Relaxed);
                     if let Ok(mut size) = GATHERED_SIZE.lock() {
                         *size = views.size;
                     }
-                    if do_add_lights {
-                        uav_barriers(l, &[&pass.points, &pass.stats, &pass.skies]);
+                    if do_add_lights && !fused_add_lights {
+                        uav_buf_barriers(l, &[&pass.points, &pass.stats, &pass.skies]);
                         list.time_pipeline("ambient_resolve_lights");
                         let mut ewords = [0u32; 16];
                         ewords[..15].copy_from_slice(&words);
@@ -1553,10 +1781,10 @@ pub fn after(list: &HostList, role: Role, views: &Views) -> bool {
                             } else if let Some(a) = aux_res {
                                 uav_barriers(l, &[a, &pass.points, &pass.extra]);
                             } else {
-                                uav_barriers(l, &[&pass.points, &pass.extra]);
+                                uav_buf_barriers(l, &[&pass.points, &pass.extra]);
                             }
                         } else {
-                            uav_barriers(l, &[&pass.points, &pass.extra]);
+                            uav_buf_barriers(l, &[&pass.points, &pass.extra]);
                         }
                     } else if do_raise {
                         if !u0_synced {
@@ -1565,10 +1793,10 @@ pub fn after(list: &HostList, role: Role, views: &Views) -> bool {
                         } else if let Some(a) = aux_res {
                             uav_barriers(l, &[a, &pass.points, &pass.stats, &pass.skies, &pass.extra]);
                         } else {
-                            uav_barriers(l, &[&pass.points, &pass.stats, &pass.skies, &pass.extra]);
+                            uav_buf_barriers(l, &[&pass.points, &pass.stats, &pass.skies, &pass.extra]);
                         }
                     } else {
-                        uav_barriers(l, &[&pass.points, &pass.stats, &pass.skies, &pass.extra]);
+                        uav_buf_barriers(l, &[&pass.points, &pass.stats, &pass.skies, &pass.extra]);
                     }
                 }
                 // Phase 3: Full-res Diffuse + Rough-Specular GI (`raise_ext`).
@@ -1583,20 +1811,57 @@ pub fn after(list: &HostList, role: Role, views: &Views) -> bool {
                         ewords[15] = u32::from(has_stencil)
                             | (u32::from(has_normal) << 1)
                             | (u32::from(has_rough_spec) << 2);
-                        bind_ext(
-                            &ewords,
-                            views.depth,
-                            views.stencil.unwrap_or(views.depth),
-                            views.normal.unwrap_or(views.depth),
-                            views.image,
-                            views.aux_uav.unwrap_or(views.image),
-                        );
-                        dispatch(&pass.raise_ext, w, h, 1);
+                        if use_ro_srv
+                            && !crate::lightprobe::on()
+                            && let (Some(ro_root), Some(ro_pso)) =
+                                (pass.ext_ro_all_root.as_ref(), pass.raise_ext_ro_stats.as_ref())
+                        {
+                            bind_ext_ro(
+                                ro_root,
+                                true,
+                                &ewords,
+                                views.depth,
+                                views.stencil.unwrap_or(views.depth),
+                                views.normal.unwrap_or(views.depth),
+                                views.image,
+                                views.aux_uav.unwrap_or(views.image),
+                            );
+                            dispatch(ro_pso, w, h, 1);
+                        } else if use_ro_srv
+                            && let (Some(ro_root), Some(ro_pso)) =
+                                (pass.ext_ro_root.as_ref(), pass.raise_ext_ro.as_ref())
+                        {
+                            bind_ext_ro(
+                                ro_root,
+                                false,
+                                &ewords,
+                                views.depth,
+                                views.stencil.unwrap_or(views.depth),
+                                views.normal.unwrap_or(views.depth),
+                                views.image,
+                                views.aux_uav.unwrap_or(views.image),
+                            );
+                            dispatch(ro_pso, w, h, 1);
+                        } else {
+                            bind_ext(
+                                &ewords,
+                                views.depth,
+                                views.stencil.unwrap_or(views.depth),
+                                views.normal.unwrap_or(views.depth),
+                                views.image,
+                                views.aux_uav.unwrap_or(views.image),
+                            );
+                            dispatch(&pass.raise_ext, w, h, 1);
+                        }
                     } else {
                         bind_main();
                         dispatch(&pass.raise, w, h, 1);
                     }
-                    sync_uavs(l, img_res, aux_res, &[&pass.stats]);
+                    if crate::lightprobe::on() {
+                        sync_uavs(l, img_res, aux_res, &[&pass.stats]);
+                    } else {
+                        sync_uavs(l, img_res, aux_res, &[]);
+                    }
                 }
             }
             Role::Reflect(k) => {
@@ -1607,13 +1872,18 @@ pub fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 };
                 let extra_u = target_bits | (views.flags & 4);
                 if k.target == ReflectTarget::Opaque {
-                    list.time_pipeline("ambient_reflect_prep");
-                    bind_main();
-                    dispatch(&pass.sky_bands, 1, 1, 1);
-                    dispatch(&pass.sky_local, px, py, pz);
+                    let need_sky = !SKY_FRESH.swap(false, Ordering::AcqRel);
                     let probe_ran = reflect_skylit && !PROBE_SAMPLED.swap(false, Ordering::Relaxed);
-                    if probe_ran {
-                        dispatch(&pass.probe, 1, 1, 1);
+                    if need_sky || probe_ran {
+                        list.time_pipeline("ambient_reflect_prep");
+                        bind_main();
+                        if need_sky {
+                            dispatch(&pass.sky_bands, 1, 1, 1);
+                            dispatch(&pass.sky_local, px, py, pz);
+                        }
+                        if probe_ran {
+                            dispatch(&pass.probe, 1, 1, 1);
+                        }
                     }
                     SKY_READY.store(true, Ordering::Relaxed);
                     if reflect > 0.0 {
@@ -1621,18 +1891,38 @@ pub fn after(list: &HostList, role: Role, views: &Views) -> bool {
                         let mut ewords = [0u32; 16];
                         ewords[..15].copy_from_slice(&words);
                         ewords[15] = extra_u;
-                        if probe_ran {
-                            sync_uavs(l, img_res, None, &[&pass.skies, &pass.stats]);
-                        } else {
-                            sync_uavs(l, img_res, None, &[&pass.skies]);
+                        match (need_sky, probe_ran) {
+                            (true, true) => sync_uavs(l, img_res, None, &[&pass.skies, &pass.stats]),
+                            (true, false) => sync_uavs(l, img_res, None, &[&pass.skies]),
+                            (false, true) => sync_uavs(l, img_res, None, &[&pass.stats]),
+                            (false, false) => sync_uavs(l, img_res, None, &[]),
                         }
-                        bind_ext(&ewords, views.depth, views.depth, views.depth, views.image, views.image);
-                        dispatch(&pass.mirror_ext, w, h, 1);
+                        if use_ro_srv
+                            && let (Some(ro_root), Some(ro_pso)) =
+                                (pass.ext_ro_all_root.as_ref(), pass.mirror_ext_ro.as_ref())
+                        {
+                            bind_ext_ro(
+                                ro_root,
+                                true,
+                                &ewords,
+                                views.depth,
+                                views.depth,
+                                views.depth,
+                                views.image,
+                                views.image,
+                            );
+                            dispatch(ro_pso, w, h, 1);
+                        } else {
+                            bind_ext(&ewords, views.depth, views.depth, views.depth, views.image, views.image);
+                            dispatch(&pass.mirror_ext, w, h, 1);
+                        }
                         sync_uavs(l, img_res, None, &[]);
+                    } else if need_sky && probe_ran {
+                        uav_buf_barriers(l, &[&pass.skies, &pass.stats]);
+                    } else if need_sky {
+                        uav_buf_barriers(l, &[&pass.skies]);
                     } else if probe_ran {
-                        uav_barriers(l, &[&pass.skies, &pass.stats]);
-                    } else {
-                        uav_barriers(l, &[&pass.skies]);
+                        uav_buf_barriers(l, &[&pass.stats]);
                     }
                 } else {
                     list.time_pipeline(match k.target {
@@ -1644,8 +1934,25 @@ pub fn after(list: &HostList, role: Role, views: &Views) -> bool {
                     ewords[..15].copy_from_slice(&words);
                     ewords[15] = extra_u;
                     sync_uavs(l, img_res, None, &[]);
-                    bind_ext(&ewords, views.depth, views.depth, views.depth, views.image, views.image);
-                    dispatch(&pass.mirror_ext, w, h, 1);
+                    if use_ro_srv
+                        && let (Some(ro_root), Some(ro_pso)) =
+                            (pass.ext_ro_all_root.as_ref(), pass.mirror_ext_ro.as_ref())
+                    {
+                        bind_ext_ro(
+                            ro_root,
+                            true,
+                            &ewords,
+                            views.depth,
+                            views.depth,
+                            views.depth,
+                            views.image,
+                            views.image,
+                        );
+                        dispatch(ro_pso, w, h, 1);
+                    } else {
+                        bind_ext(&ewords, views.depth, views.depth, views.depth, views.image, views.image);
+                        dispatch(&pass.mirror_ext, w, h, 1);
+                    }
                     sync_uavs(l, img_res, None, &[]);
                 }
             }
@@ -1658,6 +1965,7 @@ static GATHERED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::
 static PROBE_SAMPLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static GATHERED_SIZE: Mutex<[u32; 2]> = Mutex::new([0; 2]);
 static SKY_READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static SKY_FRESH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static LIGHTS_READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static DEPTH_CACHED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -1812,8 +2120,37 @@ mod tests {
         assert!(SOURCE_EXT.contains(&format!("#define TILE_H {TILE_H}\n")));
         assert!(SOURCE_EXT.contains(&format!("#define EXTRA_TILE_FLAGS {EXTRA_TILE_FLAGS}\n")));
         assert!(SOURCE_EXT.contains(&format!("#define EXTRA_GRID_Z {EXTRA_GRID_Z}\n")));
+        assert!(SOURCE_EXT.contains(&format!("#define EXTRA_TILE_FLAGS_3X3 {EXTRA_TILE_FLAGS_3X3}\n")));
         const { assert!(TITLE_AT >= 16 && TITLE_AT + 8 <= SCALE_AT && SCALE_AT + 4 <= PROBE_AT && PROBE_AT + 16 <= 256) };
-        const { assert!(EXTRA_TILE_FLAGS.is_multiple_of(16) && EXTRA_GRID_Z.is_multiple_of(16)) };
+        const { assert!(EXTRA_TILE_FLAGS.is_multiple_of(16) && EXTRA_GRID_Z.is_multiple_of(16) && EXTRA_TILE_FLAGS_3X3.is_multiple_of(16)) };
+    }
+
+    #[test]
+    fn dxc_cs66_compiles_signed_dxil_for_hot_passes() {
+        let caps = dxc::Caps { sm66: true, wave32: true, wave64: true, fp16: true };
+        // Skip cleanly if `VICTORY_DXC=0` or `dxcompiler.dll` is not installed on the test machine.
+        let probe = format!("#define SKY\n#define AMBIENT_FILTER 2\n{SOURCE}");
+        if dxc::compile_cs66(&probe, "sky_local", caps).is_none() {
+            return;
+        }
+        for (part, entry) in [
+            ("GATHER_EXT", "gather_ext"),
+            ("GATHER_EXT\n#define RO_GATHER", "gather_ext"),
+            ("RAISE_EXT", "raise_ext"),
+            ("RAISE_EXT\n#define RO_READERS", "raise_ext"),
+            ("RAISE_EXT\n#define RO_READERS\n#define RO_STATS", "raise_ext"),
+            ("MIRROR_EXT", "mirror_ext"),
+            ("MIRROR_EXT\n#define RO_READERS\n#define RO_STATS", "mirror_ext"),
+            ("ALPHA_EXT\n#define RO_READERS\n#define RO_STATS", "bound_alpha_ext"),
+            ("AIR_EXT\n#define RO_READERS\n#define RO_STATS", "clear_air_ext"),
+            ("CACHE_DEPTH", "cache_depth"),
+        ] {
+            let full = format!("#define {part}\n#define AMBIENT_FILTER 2\n{SOURCE_EXT}");
+            let bytes = dxc::compile_cs66(&full, entry, caps)
+                .unwrap_or_else(|| panic!("DXC cs_6_6 failed on {part}/{entry}"));
+            assert!(bytes.len() > 64 && &bytes[..4] == b"DXBC");
+            assert!(bytes[4..20].iter().any(|&b| b != 0), "{part}/{entry} DXIL container is unsigned");
+        }
     }
 
     #[test]
@@ -1913,7 +2250,830 @@ mod tests {
         let Some(host) = host() else {
             return;
         };
-        make(&host.device, |bytes| host.uav_buffer(bytes)).expect("the passes");
+        let p = make(&host.device, |bytes| host.uav_buffer(bytes)).expect("the passes");
+        assert!(p.gather_ext_ro.is_some(), "gather_ext_ro should build");
+        assert!(p.raise_ext_ro.is_some(), "raise_ext_ro should build");
+        assert!(p.raise_ext_ro_stats.is_some(), "raise_ext_ro_stats should build");
+        assert!(p.mirror_ext_ro.is_some(), "mirror_ext_ro should build");
+        assert!(p.alpha_ext_ro.is_some(), "alpha_ext_ro should build");
+        assert!(p.air_ext_ro.is_some(), "air_ext_ro should build");
+    }
+
+    #[test]
+    fn gather_ext_matches_cpu_reference() {
+        use crate::host::transition;
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R32_FLOAT, DXGI_SAMPLE_DESC};
+        let Some(host) = host() else {
+            return;
+        };
+        // Run `gather_ext` on the real GPU across pure-exterior, pure-interior,
+        // and mixed workgroups, and compare `points` + `sky` against an exact
+        // CPU implementation of the original 32-cell formula.
+        let device = &host.device;
+        let (root, [pso]) = pipelines_from(device, SOURCE_EXT, [("GATHER_EXT", s!("gather_ext"))])
+            .expect("compile gather_ext");
+        const W: u32 = 320;
+        const H: u32 = 180;
+        const NEAR: f32 = 0.15;
+        const TAN_Y: f32 = 0.45;
+        const CELLS: usize = 64 * 36;
+        const PX: usize = 160;
+        const PY: usize = 90;
+
+        // Build deterministic synthetic depth (R32_FLOAT), cells, stats, and extra.
+        let mut depth_vals = vec![0.0f32; (W * H) as usize];
+        for y in 0..H {
+            for x in 0..W {
+                let d_z = if y < 10 { 1000.0 } else { 2.0 + ((x * 7 + y * 13) % 40) as f32 * 0.5 };
+                depth_vals[(y * W + x) as usize] = NEAR / d_z;
+            }
+        }
+        let mut cells_data = vec![[0.0f32; 4]; CELLS * 2 + 1];
+        for i in 0..CELLS {
+            let is_sky = (i % 19) == 0;
+            let is_int = !is_sky && (i % 3) != 0;
+            let z = if is_sky { 1000.0 } else { 1.5 + (i % 29) as f32 * 0.4 };
+            let x = ((i % 64) as f32 - 32.0) * 0.15;
+            let y = ((i / 64) as f32 - 18.0) * 0.15;
+            let cw = 1.0 + (i % 17) as f32 * 3.5;
+            cells_data[CELLS + 1 + i] = [x, y, z, if is_int { -cw } else { cw }];
+            let r = 0.1 + ((i * 3) % 10) as f32 * 0.12;
+            let g = 0.1 + ((i * 5) % 10) as f32 * 0.10;
+            let b = 0.1 + ((i * 7) % 10) as f32 * 0.20;
+            let a = 0.5 + (i % 7) as f32 * 0.8;
+            cells_data[i] = [r, g, b, a];
+        }
+        // stats: SCALE_AT=200 (0.85), INT_SCALE_AT=204 (1.1), BOUNCE_AT=224, INT_MEAN_AT=240
+        let mut stats_bytes = vec![0u8; 256];
+        stats_bytes[200..204].copy_from_slice(&0.85f32.to_le_bytes());
+        stats_bytes[204..208].copy_from_slice(&1.10f32.to_le_bytes());
+        for (k, v) in [0.22f32, 0.20, 0.18, 1.0].iter().enumerate() {
+            stats_bytes[224 + k * 4..228 + k * 4].copy_from_slice(&v.to_le_bytes());
+        }
+        // extra: mark stencil ready (EXTRA_HAS_STENCIL=80 -> 1) and fill EXTRA_DEPTH (640x360)
+        // so rows y < 30 are exterior (+z), rows 30..60 are mixed (left half int, right half ext),
+        // and rows >= 60 are pure interior (-z).
+        let mut extra_bytes = vec![0u8; EXTRA_BYTES as usize];
+        extra_bytes[80..84].copy_from_slice(&1u32.to_le_bytes());
+        for cy in 0..360usize {
+            for cx in 0..640usize {
+                let is_int = cy >= 240 || (cy >= 120 && cx < 320);
+                let signed_z: f32 = if is_int { -5.0 } else { 5.0 };
+                let off = 1152 + (cy * 640 + cx) * 4;
+                extra_bytes[off..off + 4].copy_from_slice(&signed_z.to_le_bytes());
+            }
+        }
+
+        // Upload helpers
+        let make_buf = |size: u64, heap: D3D12_HEAP_TYPE, flags: D3D12_RESOURCE_FLAGS, state: D3D12_RESOURCE_STATES| {
+            let hp = D3D12_HEAP_PROPERTIES { Type: heap, ..Default::default() };
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: size,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                Flags: flags,
+                ..Default::default()
+            };
+            let mut r: Option<ID3D12Resource> = None;
+            // SAFETY: plain committed buffer creation.
+            unsafe { device.CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut r) }.unwrap();
+            r.unwrap()
+        };
+        let write_upload = |r: &ID3D12Resource, bytes: &[u8]| {
+            let mut ptr = std::ptr::null_mut();
+            // SAFETY: upload buffer map/copy/unmap.
+            unsafe {
+                r.Map(0, None, Some(&mut ptr)).unwrap();
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr.cast::<u8>(), bytes.len());
+                r.Unmap(0, None);
+            }
+        };
+
+        let cells_bytes: &[u8] = unsafe {
+            std::slice::from_raw_parts(cells_data.as_ptr().cast::<u8>(), cells_data.len() * 16)
+        };
+        let u_cells = make_buf(cells_bytes.len() as u64, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ);
+        write_upload(&u_cells, cells_bytes);
+        let u_stats = make_buf(256, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ);
+        write_upload(&u_stats, &stats_bytes);
+        let u_extra = make_buf(EXTRA_BYTES, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ);
+        write_upload(&u_extra, &extra_bytes);
+
+        let d_cells = make_buf(cells_bytes.len() as u64, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
+        let d_points = make_buf((PX * PY * 3 * 16) as u64, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
+        let d_stats = make_buf(256, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
+        let d_sky = make_buf(SKY_BYTES, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
+        let d_extra = make_buf(EXTRA_BYTES, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
+        let rb_points = make_buf((PX * PY * 3 * 16) as u64, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
+        let rb_sky = make_buf((PX * PY * 16) as u64, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
+
+        // Depth texture (320x180 R32_FLOAT)
+        let tex_desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: u64::from(W),
+            Height: H,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R32_FLOAT,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        };
+        let mut d_depth: Option<ID3D12Resource> = None;
+        unsafe {
+            device.CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                D3D12_HEAP_FLAG_NONE, &tex_desc, D3D12_RESOURCE_STATE_COMMON, None, &mut d_depth,
+            ).unwrap();
+        }
+        let d_depth = d_depth.unwrap();
+        let row_pitch = (W * 4).next_multiple_of(256);
+        let u_depth = make_buf(u64::from(row_pitch * H), D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ);
+        unsafe {
+            let mut ptr = std::ptr::null_mut();
+            u_depth.Map(0, None, Some(&mut ptr)).unwrap();
+            for y in 0..H {
+                let src = &depth_vals[(y * W) as usize..((y + 1) * W) as usize];
+                std::ptr::copy_nonoverlapping(src.as_ptr().cast::<u8>(), ptr.cast::<u8>().add((y * row_pitch) as usize), (W * 4) as usize);
+            }
+            u_depth.Unmap(0, None);
+        }
+
+        // Shader-visible CBV/SRV/UAV heap with 2 descriptors (depth SRV + dummy UAV)
+        let heap: ID3D12DescriptorHeap = unsafe {
+            device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                NumDescriptors: 2,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                NodeMask: 0,
+            })
+        }.unwrap();
+        let cpu0 = unsafe { heap.GetCPUDescriptorHandleForHeapStart() };
+        let gpu0 = unsafe { heap.GetGPUDescriptorHandleForHeapStart() };
+        let srv_desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_R32_FLOAT,
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() },
+            },
+        };
+        unsafe { device.CreateShaderResourceView(&d_depth, Some(&srv_desc), cpu0) };
+
+        // Record & execute on host direct queue
+        let alloc: ID3D12CommandAllocator = unsafe { device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) }.unwrap();
+        let list: ID3D12GraphicsCommandList = unsafe { device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None) }.unwrap();
+        unsafe {
+            list.CopyResource(&d_cells, &u_cells);
+            list.CopyResource(&d_stats, &u_stats);
+            list.CopyResource(&d_extra, &u_extra);
+            let dst_loc = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::ManuallyDrop::new(Some(d_depth.clone())),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+            };
+            let src_loc = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::ManuallyDrop::new(Some(u_depth.clone())),
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                        Offset: 0,
+                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                            Format: DXGI_FORMAT_R32_FLOAT, Width: W, Height: H, Depth: 1, RowPitch: row_pitch,
+                        },
+                    },
+                },
+            };
+            list.CopyTextureRegion(&dst_loc, 0, 0, 0, &src_loc, None);
+            std::mem::ManuallyDrop::into_inner(dst_loc.pResource);
+            std::mem::ManuallyDrop::into_inner(src_loc.pResource);
+            let b_in = [
+                transition(&d_cells, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                transition(&d_stats, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                transition(&d_extra, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                transition(&d_depth, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+            ];
+            list.ResourceBarrier(&b_in);
+            list.SetDescriptorHeaps(&[Some(heap.clone())]);
+            list.SetComputeRootSignature(&root);
+            let mut words = [0u32; 16];
+            words[4] = NEAR.to_bits();
+            words[5] = TAN_Y.to_bits();
+            words[6] = W;
+            words[7] = H;
+            words[15] = 1;
+            list.SetComputeRoot32BitConstants(0, 16, words.as_ptr().cast(), 0);
+            list.SetComputeRootDescriptorTable(1, gpu0);
+            list.SetComputeRootDescriptorTable(2, gpu0);
+            list.SetComputeRootDescriptorTable(3, gpu0);
+            list.SetComputeRootDescriptorTable(4, gpu0);
+            list.SetComputeRootDescriptorTable(5, gpu0);
+            list.SetComputeRootUnorderedAccessView(6, d_cells.GetGPUVirtualAddress());
+            list.SetComputeRootUnorderedAccessView(7, d_points.GetGPUVirtualAddress());
+            list.SetComputeRootUnorderedAccessView(8, d_stats.GetGPUVirtualAddress());
+            list.SetComputeRootUnorderedAccessView(9, d_sky.GetGPUVirtualAddress());
+            list.SetComputeRootUnorderedAccessView(10, d_extra.GetGPUVirtualAddress());
+            list.SetPipelineState(&pso);
+            list.Dispatch((PX as u32).div_ceil(16), (PY as u32).div_ceil(4), 1);
+            let b_out = [
+                transition(&d_points, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                transition(&d_sky, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
+            ];
+            list.ResourceBarrier(&b_out);
+            list.CopyBufferRegion(&rb_points, 0, &d_points, 0, (PX * PY * 3 * 16) as u64);
+            list.CopyBufferRegion(&rb_sky, 0, &d_sky, 0, (PX * PY * 16) as u64);
+            list.Close().unwrap();
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            let q = host.queue();
+            q.ExecuteCommandLists(&[Some(list.into())]);
+            q.Signal(&fence, 1).unwrap();
+            while fence.GetCompletedValue() < 1 {
+                std::thread::yield_now();
+            }
+        }
+
+        // Read back GPU results
+        let mut gpu_points = vec![[0.0f32; 4]; PX * PY * 3];
+        let mut gpu_sky = vec![[0.0f32; 4]; PX * PY];
+        unsafe {
+            let mut ptr = std::ptr::null_mut();
+            rb_points.Map(0, None, Some(&mut ptr)).unwrap();
+            std::ptr::copy_nonoverlapping(ptr.cast::<[f32; 4]>(), gpu_points.as_mut_ptr(), gpu_points.len());
+            rb_points.Unmap(0, None);
+            rb_sky.Map(0, None, Some(&mut ptr)).unwrap();
+            std::ptr::copy_nonoverlapping(ptr.cast::<[f32; 4]>(), gpu_sky.as_mut_ptr(), gpu_sky.len());
+            rb_sky.Unmap(0, None);
+        }
+
+        // Exact CPU reference of the original gather_ext math at sample points
+        // across pure-exterior (y=10), mixed (y=40, x=20 & x=120), and pure-interior (y=75).
+        let luma = [0.2126f32, 0.7152, 0.0722];
+        let dot3 = |a: [f32; 3], b: [f32; 3]| a[0]*b[0] + a[1]*b[1] + a[2]*b[2];
+        let energy = |c: [f32; 3]| dot3(c, luma).max(0.65 * c[0].max(c[1]).max(c[2]));
+        let room_base = [0.22f32 * 0.55 * 1.45, 0.20 * 0.55 * 1.45, 0.18 * 0.55 * 1.45];
+        let ext_cap = (5.0 * dot3(room_base, luma).max(0.02)).max(1.8);
+
+        for &(ax, ay, expected_int) in &[(20usize, 10usize, false), (20, 40, true), (120, 40, false), (80, 75, true)] {
+            let px_i = (((ax as f32 + 0.5) * W as f32 / PX as f32) as usize).min(W as usize - 1);
+            let py_i = (((ay as f32 + 0.5) * H as f32 / PY as f32) as usize).min(H as usize - 1);
+            let d = depth_vals[py_i * W as usize + px_i];
+            let z = (NEAR / d.max(1e-7)).min(1000.0);
+            let nx = ((px_i as f32 + 0.5) / W as f32 * 2.0 - 1.0) * (W as f32 / H as f32) * TAN_Y;
+            let ny = (1.0 - (py_i as f32 + 0.5) / H as f32 * 2.0) * TAN_Y;
+            let p = [nx * z, ny * z, z];
+            let p_int = z < 900.0 && expected_int;
+            let r2 = 0.25 + 0.0025 * z * z;
+            let (mut whole, mut sky_whole, mut sky_share_acc) = (0.0f32, 0.0f32, 0.0f32);
+            let (mut toward, mut light, mut red, mut green, mut blue) = ([0.0f32; 3], [0.0f32; 3], [0.0f32; 3], [0.0f32; 3], [0.0f32; 3]);
+            let (mut sky_toward, mut sky_open) = ([0.0f32; 3], [0.0f32; 3]);
+            for i in 0..CELLS {
+                let c0 = cells_data[CELLS + 1 + i];
+                let col0 = cells_data[i];
+                let is_sky = c0[2] > 900.0;
+                let cell_int = c0[3] < 0.0 && !is_sky;
+                let cw = c0[3].abs();
+                let w_mult = if p_int {
+                    if is_sky { cw * 0.06 } else if cell_int { cw } else { cw.min(45.0) * 0.35 }
+                } else if is_sky { cw * 0.04 } else { cw };
+                let d3 = [c0[0]-p[0], c0[1]-p[1], c0[2]-p[2]];
+                let dd = dot3(d3, d3);
+                let inv_dr = 1.0 / (dd + r2);
+                let inv_len = 1.0 / (dd + 0.25 * r2).sqrt();
+                let dir = [d3[0]*inv_len, d3[1]*inv_len, d3[2]*inv_len];
+                let boost = (col0[3] - 1.0).clamp(0.0, 4.0);
+                let s = 1.0 + boost * (r2 * inv_dr);
+                let mut lcol = [col0[0], col0[1], col0[2]];
+                let mut max_s = 1e9f32;
+                if p_int && (is_sky || !cell_int) {
+                    max_s = ext_cap / energy(lcol).max(1e-6);
+                    let ll = dot3(lcol, luma);
+                    if lcol[2] > 1.15 * lcol[0].max(lcol[1]) && ll > 1e-5 {
+                        let t = if is_sky { 0.72 } else { 0.60 };
+                        let tgt = [1.02 * ll, 0.99 * ll, 0.94 * ll];
+                        for m in 0..3 { lcol[m] = lcol[m] + (tgt[m] - lcol[m]) * t; }
+                    }
+                }
+                let sm = if p_int { s.min(max_s) } else { s };
+                let lc = [lcol[0]*sm, lcol[1]*sm, lcol[2]*sm];
+                let w = w_mult * inv_dr;
+                whole += w;
+                for m in 0..3 {
+                    let wd = w * dir[m];
+                    toward[m] += wd;
+                    light[m] += w * lc[m];
+                    red[m] += lc[0] * wd;
+                    green[m] += lc[1] * wd;
+                    blue[m] += lc[2] * wd;
+                }
+                let w_raw = cw * inv_dr;
+                sky_whole += w_raw;
+                for m in 0..3 { sky_toward[m] += w_raw * dir[m]; }
+                if is_sky {
+                    sky_share_acc += w_raw;
+                    for m in 0..3 { sky_open[m] += w_raw * dir[m]; }
+                }
+            }
+            let scale = if p_int { 1.10 } else { 0.85 };
+            whole = whole.max(1e-6);
+            for m in 0..3 { toward[m] /= whole; }
+            whole /= scale;
+            for m in 0..3 { light[m] /= whole; }
+            if p_int { for m in 0..3 { light[m] = light[m].max(room_base[m] * 0.65); } }
+            let idx = ay * PX + ax;
+            let exp_pts = [
+                [red[0]/whole - light[0]*toward[0], red[1]/whole - light[0]*toward[1], red[2]/whole - light[0]*toward[2], light[0]],
+                [green[0]/whole - light[1]*toward[0], green[1]/whole - light[1]*toward[1], green[2]/whole - light[1]*toward[2], light[1]],
+                [blue[0]/whole - light[2]*toward[0], blue[1]/whole - light[2]*toward[1], blue[2]/whole - light[2]*toward[2], light[2]],
+            ];
+            sky_whole = sky_whole.max(1e-6);
+            let sh = sky_share_acc / sky_whole;
+            let exp_sky = [
+                sky_open[0]/sky_whole - sh*(sky_toward[0]/sky_whole),
+                sky_open[1]/sky_whole - sh*(sky_toward[1]/sky_whole),
+                sky_open[2]/sky_whole - sh*(sky_toward[2]/sky_whole),
+                sh,
+            ];
+            for ch in 0..3 {
+                let got = gpu_points[idx * 3 + ch];
+                for m in 0..4 {
+                    assert!(
+                        (got[m] - exp_pts[ch][m]).abs() < 2e-3,
+                        "points mismatch at ({ax},{ay}) int={p_int} ch={ch}[{m}]: got={} exp={}",
+                        got[m], exp_pts[ch][m]
+                    );
+                }
+            }
+            let got_s = gpu_sky[idx];
+            for m in 0..4 {
+                assert!(
+                    (got_s[m] - exp_sky[m]).abs() < 2e-3,
+                    "sky mismatch at ({ax},{ay}) int={p_int} [{m}]: got={} exp={}",
+                    got_s[m], exp_sky[m]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn raise_ext_and_mirror_ext_match_cpu_reference() {
+        use crate::host::transition;
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_X32_TYPELESS_G8X24_UINT,
+            DXGI_SAMPLE_DESC,
+        };
+        let Some(host) = host() else {
+            return;
+        };
+        let device = &host.device;
+        let (root, [raise_pso, mirror_pso]) =
+            pipelines_from(device, SOURCE_EXT, [("RAISE_EXT", s!("raise_ext")), ("MIRROR_EXT", s!("mirror_ext"))])
+                .expect("compile raise_ext and mirror_ext");
+        // 640x360 exercises `gs_pt_fit == 1` (4x4 LDS patch) and `gs_use_grid_z == 1`
+        // across exterior no-op (Cauchy-Schwarz skip), exterior lift, exterior clamp,
+        // firefly, interior, and sky pixels.
+        const W: u32 = 640;
+        const H: u32 = 360;
+        const NEAR: f32 = 0.15;
+        const TAN_Y: f32 = 0.45;
+        const PX: usize = 160;
+        const PY: usize = 90;
+        const CELLS: usize = 64 * 36;
+
+        let pack_r9 = |c: [f32; 3]| -> u32 {
+            let c = [c[0].clamp(0.0, 65408.0), c[1].clamp(0.0, 65408.0), c[2].clamp(0.0, 65408.0)];
+            let top = c[0].max(c[1]).max(c[2]);
+            let mut e = (top.max(1e-9).log2().floor() as i32 + 16).clamp(0, 31);
+            let mut scale = 2.0f32.powi(24 - e);
+            if top * scale >= 511.5 {
+                e = (e + 1).min(31);
+                scale = 2.0f32.powi(24 - e);
+            }
+            let m0 = ((c[0] * scale + 0.5) as u32).min(511);
+            let m1 = ((c[1] * scale + 0.5) as u32).min(511);
+            let m2 = ((c[2] * scale + 0.5) as u32).min(511);
+            m0 | (m1 << 9) | (m2 << 18) | ((e as u32) << 27)
+        };
+        let unpack_r9 = |v: u32| -> [f32; 3] {
+            let s = 2.0f32.powi((v >> 27) as i32 - 24);
+            [(v & 511) as f32 * s, ((v >> 9) & 511) as f32 * s, ((v >> 18) & 511) as f32 * s]
+        };
+
+        let mut depth_vals = vec![0.0f32; (W * H) as usize];
+        let mut light_init = vec![0u32; (W * H) as usize];
+        let mut spec_init = vec![0u32; (W * H) as usize];
+        let mut refl_init = vec![0u32; (W * H) as usize];
+        let mut norm_vals = vec![0u32; (W * H) as usize];
+        for y in 0..H {
+            for x in 0..W {
+                let idx = (y * W + x) as usize;
+                let z = if y < 16 { 1000.0 } else { 4.0 + ((x * 3 + y * 5) % 20) as f32 * 0.25 };
+                depth_vals[idx] = NEAR / z;
+                // Quadrant layout:
+                // - y in 16..120: exterior no-op (`was` safely in [found_hi*lift, min_top])
+                // - y in 120..220: exterior dark hole (needs lift + AO!)
+                // - y in 220..280: exterior super-bright (needs clamp!)
+                // - y in 280..360: exterior firefly spike at (x%16==5, y%16==5)
+                let col = if y < 120 {
+                    [0.95, 0.90, 0.85]
+                } else if y < 220 {
+                    [0.01, 0.01, 0.01]
+                } else if y < 280 {
+                    [5.5, 5.2, 5.0]
+                } else if (x % 16) == 5 && (y % 16) == 5 {
+                    [8.0, 7.8, 7.5]
+                } else {
+                    [0.6, 0.58, 0.55]
+                };
+                light_init[idx] = pack_r9(col);
+                spec_init[idx] = pack_r9(if y == 40 && x == 40 { [40.0, 38.0, 36.0] } else { [0.25, 0.24, 0.22] });
+                refl_init[idx] = pack_r9(if y == 300 && x == 300 { [45.0, 44.0, 42.0] } else { [0.50, 0.48, 0.46] });
+                // Valid octahedral normal `(0, 0, 1)` -> ox=0, oy=0 -> 2048 | (2048 << 12)
+                let oct = 2048u32 | (2048u32 << 12);
+                norm_vals[idx] = (oct & 0xff) | (((oct >> 8) & 0xff) << 8) | (((oct >> 16) & 0xff) << 16) | (255u32 << 24);
+            }
+        }
+
+        let mut points_data = vec![[0.0f32; 4]; PX * PY * 3];
+        for i in 0..(PX * PY) {
+            let v = 0.25 + ((i * 11) % 10) as f32 * 0.02;
+            points_data[i * 3] = [0.05, 0.03, 0.04, v];
+            points_data[i * 3 + 1] = [0.04, 0.03, 0.03, v * 0.96];
+            points_data[i * 3 + 2] = [0.03, 0.02, 0.04, v * 0.90];
+        }
+        let mut cells_data = vec![[0.0f32; 4]; CELLS * 2 + 1];
+        cells_data[CELLS] = [0.5, 0.48, 0.45, 10.0];
+        let mut sky_data = vec![[0.0f32; 4]; (SKY_BYTES as usize) / 16];
+        // Bands (PX*PY..PX*PY+8): wide open daytime sky -> sky_open = 1.0
+        for b in 0..8 {
+            sky_data[PX * PY + b] = [0.8, 100.0, -1.0, 1.0];
+        }
+        // LOCAL_AT = PX*PY + 8 + PX*PY: bright local title light -> view_open = 1.0
+        let local_at = PX * PY + 8 + PX * PY;
+        for i in 0..(PX * PY) {
+            sky_data[local_at + i] = [0.8, 1.0, 5.0, 0.0];
+        }
+        let mut stats_bytes = vec![0u8; 256];
+        // TITLE_AT=192 -> 0.8; PROBE_AT=208 -> (1.0, 1.0, 1.0, 1.0); BOUNCE_AT=224 -> (0.2, 0.19, 0.18, 1.0)
+        stats_bytes[192..196].copy_from_slice(&0.8f32.to_le_bytes());
+        for (k, v) in [1.0f32, 1.0, 1.0, 1.0].iter().enumerate() {
+            stats_bytes[208 + k * 4..212 + k * 4].copy_from_slice(&v.to_le_bytes());
+        }
+        for (k, v) in [0.2f32, 0.19, 0.18, 1.0].iter().enumerate() {
+            stats_bytes[224 + k * 4..228 + k * 4].copy_from_slice(&v.to_le_bytes());
+        }
+        let mut extra_bytes = vec![0u8; EXTRA_BYTES as usize];
+        // Valid identity camera at bytes 0..76
+        for (off, v) in [
+            (0usize, 0.0f32), (4, 0.0), (8, 0.0), (12, NEAR),
+            (16, 1.0), (20, 0.0), (24, 0.0), (28, 0.8),
+            (32, 0.0), (36, 1.0), (40, 0.0), (44, TAN_Y),
+            (48, 0.0), (52, 0.0), (56, 1.0), (60, 1000.0),
+        ] {
+            extra_bytes[off..off + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        extra_bytes[64..68].copy_from_slice(&640u32.to_le_bytes());
+        extra_bytes[68..72].copy_from_slice(&360u32.to_le_bytes());
+        extra_bytes[72..76].copy_from_slice(&1u32.to_le_bytes()); // cf.valid = true
+        extra_bytes[80..84].copy_from_slice(&1u32.to_le_bytes()); // EXTRA_HAS_STENCIL = 1
+        extra_bytes[92..96].copy_from_slice(&(W | (H << 16)).to_le_bytes()); // EXTRA_GRID_Z_DIM
+        // Pure-exterior tile flags (2u) across 20x12 tiles
+        for t in 0..(20 * 12) {
+            let off = 922_752 + t * 4;
+            extra_bytes[off..off + 4].copy_from_slice(&2u32.to_le_bytes());
+        }
+        // Populate EXTRA_GRID_Z (923_712) matching depth_vals
+        for gy in 0..PY {
+            for gx in 0..PX {
+                let px_i = (((gx as f32 + 0.5) * W as f32 / PX as f32) as usize).min(W as usize - 1);
+                let py_i = (((gy as f32 + 0.5) * H as f32 / PY as f32) as usize).min(H as usize - 1);
+                let z = (NEAR / depth_vals[py_i * W as usize + px_i].max(1e-7)).min(1000.0);
+                let off = 923_712 + (gy * PX + gx) * 4;
+                extra_bytes[off..off + 4].copy_from_slice(&z.to_le_bytes());
+            }
+        }
+
+        let make_buf = |size: u64, heap: D3D12_HEAP_TYPE, flags: D3D12_RESOURCE_FLAGS, state: D3D12_RESOURCE_STATES| {
+            let hp = D3D12_HEAP_PROPERTIES { Type: heap, ..Default::default() };
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: size,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                Flags: flags,
+                ..Default::default()
+            };
+            let mut r: Option<ID3D12Resource> = None;
+            unsafe { device.CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut r) }.unwrap();
+            r.unwrap()
+        };
+        let write_upload = |r: &ID3D12Resource, bytes: &[u8]| {
+            let mut ptr = std::ptr::null_mut();
+            unsafe {
+                r.Map(0, None, Some(&mut ptr)).unwrap();
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr.cast::<u8>(), bytes.len());
+                r.Unmap(0, None);
+            }
+        };
+        let make_tex = |fmt: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT, flags: D3D12_RESOURCE_FLAGS| {
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: u64::from(W),
+                Height: H,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: fmt,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Flags: flags,
+                ..Default::default()
+            };
+            let mut r: Option<ID3D12Resource> = None;
+            unsafe {
+                device
+                    .CreateCommittedResource(
+                        &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                        D3D12_HEAP_FLAG_NONE,
+                        &desc,
+                        D3D12_RESOURCE_STATE_COMMON,
+                        None,
+                        &mut r,
+                    )
+                    .unwrap();
+            }
+            r.unwrap()
+        };
+        let row_pitch = (W * 4).next_multiple_of(256);
+        let stage_tex = |src: &[u32]| {
+            let u = make_buf(u64::from(row_pitch * H), D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ);
+            unsafe {
+                let mut ptr = std::ptr::null_mut();
+                u.Map(0, None, Some(&mut ptr)).unwrap();
+                for y in 0..H {
+                    let row = &src[(y * W) as usize..((y + 1) * W) as usize];
+                    std::ptr::copy_nonoverlapping(row.as_ptr().cast::<u8>(), ptr.cast::<u8>().add((y * row_pitch) as usize), (W * 4) as usize);
+                }
+                u.Unmap(0, None);
+            }
+            u
+        };
+
+        let depth_u32: Vec<u32> = depth_vals.iter().map(|f| f.to_bits()).collect();
+        let u_depth = stage_tex(&depth_u32);
+        let u_light = stage_tex(&light_init);
+        let u_spec = stage_tex(&spec_init);
+        let u_refl = stage_tex(&refl_init);
+        let u_norm = stage_tex(&norm_vals);
+
+        let cells_bytes = unsafe { std::slice::from_raw_parts(cells_data.as_ptr().cast::<u8>(), cells_data.len() * 16) };
+        let points_bytes = unsafe { std::slice::from_raw_parts(points_data.as_ptr().cast::<u8>(), points_data.len() * 16) };
+        let sky_bytes = unsafe { std::slice::from_raw_parts(sky_data.as_ptr().cast::<u8>(), sky_data.len() * 16) };
+        let u_cells = make_buf(cells_bytes.len() as u64, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ);
+        write_upload(&u_cells, cells_bytes);
+        let u_points = make_buf(points_bytes.len() as u64, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ);
+        write_upload(&u_points, points_bytes);
+        let u_sky = make_buf(sky_bytes.len() as u64, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ);
+        write_upload(&u_sky, sky_bytes);
+        let u_stats = make_buf(256, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ);
+        write_upload(&u_stats, &stats_bytes);
+        let u_extra = make_buf(EXTRA_BYTES, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ);
+        write_upload(&u_extra, &extra_bytes);
+
+        let d_cells = make_buf(cells_bytes.len() as u64, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
+        let d_points = make_buf(points_bytes.len() as u64, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
+        let d_sky = make_buf(sky_bytes.len() as u64, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
+        let d_stats = make_buf(256, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
+        let d_extra = make_buf(EXTRA_BYTES, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
+
+        let d_depth = make_tex(DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_FLAG_NONE);
+        let d_norm = make_tex(DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_NONE);
+        let d_light = make_tex(DXGI_FORMAT_R32_UINT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        let d_spec = make_tex(DXGI_FORMAT_R32_UINT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        let d_refl = make_tex(DXGI_FORMAT_R32_UINT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+
+        let rb_light = make_buf(u64::from(row_pitch * H), D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
+        let rb_spec = make_buf(u64::from(row_pitch * H), D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
+        let rb_refl = make_buf(u64::from(row_pitch * H), D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
+
+        let heap: ID3D12DescriptorHeap = unsafe {
+            device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                NumDescriptors: 6,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                NodeMask: 0,
+            })
+        }
+        .unwrap();
+        let inc = unsafe { device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) } as usize;
+        let cpu0 = unsafe { heap.GetCPUDescriptorHandleForHeapStart() };
+        let gpu0 = unsafe { heap.GetGPUDescriptorHandleForHeapStart() };
+        let cpu_at = |i: usize| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu0.ptr + i * inc };
+        let gpu_at = |i: usize| D3D12_GPU_DESCRIPTOR_HANDLE { ptr: gpu0.ptr + (i * inc) as u64 };
+        let srv2d = |fmt| D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: fmt,
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() },
+            },
+        };
+        let uav2d = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            Format: DXGI_FORMAT_R32_UINT,
+            ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                Texture2D: D3D12_TEX2D_UAV { MipSlice: 0, PlaneSlice: 0 },
+            },
+        };
+        unsafe {
+            device.CreateShaderResourceView(&d_depth, Some(&srv2d(DXGI_FORMAT_R32_FLOAT)), cpu_at(0));
+            device.CreateShaderResourceView(&d_norm, Some(&srv2d(DXGI_FORMAT_R8G8B8A8_UNORM)), cpu_at(1));
+            device.CreateUnorderedAccessView(&d_light, None, Some(&uav2d), cpu_at(2));
+            device.CreateUnorderedAccessView(&d_spec, None, Some(&uav2d), cpu_at(3));
+            device.CreateUnorderedAccessView(&d_refl, None, Some(&uav2d), cpu_at(4));
+            let _ = DXGI_FORMAT_X32_TYPELESS_G8X24_UINT;
+        }
+
+        let alloc: ID3D12CommandAllocator = unsafe { device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) }.unwrap();
+        let list: ID3D12GraphicsCommandList =
+            unsafe { device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None) }.unwrap();
+        let copy_tex_up = |dst: &ID3D12Resource, src: &ID3D12Resource, fmt| unsafe {
+            let dst_loc = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::ManuallyDrop::new(Some(dst.clone())),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+            };
+            let src_loc = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::ManuallyDrop::new(Some(src.clone())),
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                        Offset: 0,
+                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Format: fmt, Width: W, Height: H, Depth: 1, RowPitch: row_pitch },
+                    },
+                },
+            };
+            list.CopyTextureRegion(&dst_loc, 0, 0, 0, &src_loc, None);
+            std::mem::ManuallyDrop::into_inner(dst_loc.pResource);
+            std::mem::ManuallyDrop::into_inner(src_loc.pResource);
+        };
+        let copy_tex_down = |dst: &ID3D12Resource, src: &ID3D12Resource| unsafe {
+            let dst_loc = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::ManuallyDrop::new(Some(dst.clone())),
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                        Offset: 0,
+                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                            Format: DXGI_FORMAT_R32_UINT,
+                            Width: W,
+                            Height: H,
+                            Depth: 1,
+                            RowPitch: row_pitch,
+                        },
+                    },
+                },
+            };
+            let src_loc = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::ManuallyDrop::new(Some(src.clone())),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+            };
+            list.CopyTextureRegion(&dst_loc, 0, 0, 0, &src_loc, None);
+            std::mem::ManuallyDrop::into_inner(dst_loc.pResource);
+            std::mem::ManuallyDrop::into_inner(src_loc.pResource);
+        };
+
+        unsafe {
+            list.CopyResource(&d_cells, &u_cells);
+            list.CopyResource(&d_points, &u_points);
+            list.CopyResource(&d_sky, &u_sky);
+            list.CopyResource(&d_stats, &u_stats);
+            list.CopyResource(&d_extra, &u_extra);
+            copy_tex_up(&d_depth, &u_depth, DXGI_FORMAT_R32_FLOAT);
+            copy_tex_up(&d_norm, &u_norm, DXGI_FORMAT_R8G8B8A8_UNORM);
+            copy_tex_up(&d_light, &u_light, DXGI_FORMAT_R32_UINT);
+            copy_tex_up(&d_spec, &u_spec, DXGI_FORMAT_R32_UINT);
+            copy_tex_up(&d_refl, &u_refl, DXGI_FORMAT_R32_UINT);
+            let b_in = [
+                transition(&d_cells, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                transition(&d_points, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                transition(&d_sky, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                transition(&d_stats, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                transition(&d_extra, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                transition(&d_depth, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                transition(&d_norm, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                transition(&d_light, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                transition(&d_spec, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                transition(&d_refl, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+            ];
+            list.ResourceBarrier(&b_in);
+            list.SetDescriptorHeaps(&[Some(heap.clone())]);
+            list.SetComputeRootSignature(&root);
+
+            // 1. Dispatch raise_ext (has_normal=2 | has_rough_spec=4 -> extra_u=6; stencil off so int_w=0)
+            let mut rwords = [0u32; 16];
+            rwords[0] = 1.0f32.to_bits(); // level
+            rwords[2] = 0.6f32.to_bits(); // strength
+            rwords[3] = 1.0f32.to_bits(); // radius
+            rwords[4] = NEAR.to_bits();
+            rwords[5] = TAN_Y.to_bits();
+            rwords[6] = W;
+            rwords[7] = H;
+            rwords[9] = 4.0f32.to_bits(); // most
+            rwords[13] = 1.0f32.to_bits(); // fresh (cells[CELLS].a=10 -> ramp=1)
+            rwords[15] = 6u32; // has_normal | has_rough_spec
+            list.SetComputeRoot32BitConstants(0, 16, rwords.as_ptr().cast(), 0);
+            list.SetComputeRootDescriptorTable(1, gpu_at(0));
+            list.SetComputeRootDescriptorTable(2, gpu_at(0));
+            list.SetComputeRootDescriptorTable(3, gpu_at(1));
+            list.SetComputeRootDescriptorTable(4, gpu_at(2));
+            list.SetComputeRootDescriptorTable(5, gpu_at(3));
+            list.SetComputeRootUnorderedAccessView(6, d_cells.GetGPUVirtualAddress());
+            list.SetComputeRootUnorderedAccessView(7, d_points.GetGPUVirtualAddress());
+            list.SetComputeRootUnorderedAccessView(8, d_stats.GetGPUVirtualAddress());
+            list.SetComputeRootUnorderedAccessView(9, d_sky.GetGPUVirtualAddress());
+            list.SetComputeRootUnorderedAccessView(10, d_extra.GetGPUVirtualAddress());
+            list.SetPipelineState(&raise_pso);
+            list.Dispatch(W.div_ceil(8), H.div_ceil(8), 1);
+
+            // 2. Dispatch mirror_ext (probe=1 -> exercises 4x4 LDS grid_z + local_at fast path)
+            let mut mwords = [0u32; 16];
+            mwords[0] = 1.0f32.to_bits();
+            mwords[4] = NEAR.to_bits();
+            mwords[5] = TAN_Y.to_bits();
+            mwords[6] = W;
+            mwords[7] = H;
+            mwords[9] = 4.0f32.to_bits();
+            mwords[11] = 1u32; // probe = local_gate
+            list.SetComputeRoot32BitConstants(0, 16, mwords.as_ptr().cast(), 0);
+            list.SetComputeRootDescriptorTable(4, gpu_at(4));
+            list.SetPipelineState(&mirror_pso);
+            list.Dispatch(W.div_ceil(8), H.div_ceil(8), 1);
+
+            let b_out = [
+                transition(&d_light, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                transition(&d_spec, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                transition(&d_refl, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
+            ];
+            list.ResourceBarrier(&b_out);
+            copy_tex_down(&rb_light, &d_light);
+            copy_tex_down(&rb_spec, &d_spec);
+            copy_tex_down(&rb_refl, &d_refl);
+            list.Close().unwrap();
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            let q = host.queue();
+            q.ExecuteCommandLists(&[Some(list.into())]);
+            q.Signal(&fence, 1).unwrap();
+            while fence.GetCompletedValue() < 1 {
+                std::thread::yield_now();
+            }
+        }
+
+        let read_tex = |rb: &ID3D12Resource| -> Vec<u32> {
+            let mut out = vec![0u32; (W * H) as usize];
+            unsafe {
+                let mut ptr = std::ptr::null_mut();
+                rb.Map(0, None, Some(&mut ptr)).unwrap();
+                for y in 0..H {
+                    std::ptr::copy_nonoverlapping(
+                        ptr.cast::<u8>().add((y * row_pitch) as usize).cast::<u32>(),
+                        out[(y * W) as usize..].as_mut_ptr(),
+                        W as usize,
+                    );
+                }
+                rb.Unmap(0, None);
+            }
+            out
+        };
+        let got_light = read_tex(&rb_light);
+        let got_spec = read_tex(&rb_spec);
+        let got_refl = read_tex(&rb_refl);
+
+        // 1. Sky pixel (y=4, x=100): untouched!
+        assert_eq!(got_light[(4 * W + 100) as usize], light_init[(4 * W + 100) as usize]);
+        // 2. Exterior no-op pixel (y=60, x=200): Cauchy-Schwarz fast path leaves pixel bit-exact!
+        assert_eq!(got_light[(60 * W + 200) as usize], light_init[(60 * W + 200) as usize]);
+        // 3. Exterior dark hole (y=160, x=200): lifted well above initial 0.01!
+        let lifted = unpack_r9(got_light[(160 * W + 200) as usize]);
+        assert!(lifted[0] > 0.10, "expected dark hole to be lifted, got {lifted:?}");
+        // 4. Exterior over-bright (y=250, x=200): clamped down to <= min_top (0.8 * 4 = 3.2)!
+        let clamped = unpack_r9(got_light[(250 * W + 200) as usize]);
+        let cluma = 0.2126 * clamped[0] + 0.7152 * clamped[1] + 0.0722 * clamped[2];
+        assert!(cluma <= 3.25 && cluma >= 3.10, "expected clamp near 3.2, got {cluma} ({clamped:?})");
+        // 5. Exterior isolated firefly spike (y=309, x=213 -> x%16==5, y%16==5): suppressed below 2.5!
+        let ff = unpack_r9(got_light[(309 * W + 213) as usize]);
+        assert!(ff[0] < 2.5, "expected firefly suppression, got {ff:?}");
+        // 6. Rough spec extreme spike at (40, 40): clamped well below 40.0!
+        let sp = unpack_r9(got_spec[(40 * W + 40) as usize]);
+        assert!(sp[0] < 3.0, "expected rough_spec firefly suppression, got {sp:?}");
+        // 7. Mirror_ext: normal outdoor pixel untouched, firefly at (300, 300) suppressed!
+        assert_eq!(got_refl[(60 * W + 200) as usize], refl_init[(60 * W + 200) as usize]);
+        let mr = unpack_r9(got_refl[(300 * W + 300) as usize]);
+        assert!(mr[0] < 3.0, "expected mirror_ext firefly suppression, got {mr:?}");
     }
 
     #[test]
