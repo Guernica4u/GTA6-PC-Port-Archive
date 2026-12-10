@@ -8995,12 +8995,19 @@ impl Host {
                         stages = rec::advance_stage_state_on_global(stages, g) & rec::STAGE_ALL;
                     }
                     PreludeItem::Parked(p) => {
-                        if rec::has_null_uav(&p.legacy) {
-                            stages = 0;
+                        fn advance_parked(mut s: u16, p: &rec::ParkedBarriers) -> u16 {
+                            for prior in &p.prior {
+                                s = advance_parked(s, prior);
+                            }
+                            if rec::has_null_uav(&p.legacy) {
+                                s = 0;
+                            }
+                            if let Some(g) = p.global {
+                                s = rec::advance_stage_state_on_global(s, g) & rec::STAGE_ALL;
+                            }
+                            s
                         }
-                        if let Some(g) = p.global {
-                            stages = rec::advance_stage_state_on_global(stages, g) & rec::STAGE_ALL;
-                        }
+                        stages = advance_parked(stages, p);
                     }
                     PreludeItem::Plan(_) => {}
                 }

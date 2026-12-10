@@ -909,9 +909,9 @@ impl Host {
                 && (p.width, p.height, p.format) == (width, height, format)
                 && p.meter.last_present == windows::Win32::Foundation::S_OK
                 && present_stage::last_present_ok()
-                && p.hdr.cached_plan(p.hwnd, format, picture).is_some_and(|plan| !plan.tonemap)
-                && !p.panel.showing();
+                && p.hdr.cached_plan(p.hwnd, format, picture).is_some_and(|plan| !plan.tonemap);
             if plain_deferred_ok
+                && let Some(deferred_overlay) = p.panel.try_deferred_overlay(self, (width, height), format)
                 && let Some((done, ticket)) = present_stage::reserve_pipelined(
                     present_stage::Pending {
                         swap_chain: p.swap_chain.clone(),
@@ -933,6 +933,7 @@ impl Host {
                             state: D3D12_RESOURCE_STATES(state_u32 as i32),
                             swap_chain: p.swap_chain.clone(),
                             waitable: p.waitable.map(|h| h.0 as usize),
+                            overlay: deferred_overlay,
                         },
                         ticket,
                     );
@@ -1602,7 +1603,12 @@ impl Host {
                             .and_then(|s| s.cast::<IDXGISwapChain3>())
                         {
                             Ok(sc) if want_waitable => {
-                                let _ = sc.SetMaximumFrameLatency(3);
+                                let latency = std::env::var("VICTORY_SWAPCHAIN_LATENCY")
+                                    .ok()
+                                    .and_then(|v| v.trim().parse::<u32>().ok())
+                                    .unwrap_or(3)
+                                    .clamp(1, 4);
+                                let _ = sc.SetMaximumFrameLatency(latency);
                                 let h = sc.GetFrameLatencyWaitableObject();
                                 (sc, (!h.is_invalid()).then_some(h))
                             }

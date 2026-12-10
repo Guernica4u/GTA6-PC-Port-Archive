@@ -463,6 +463,11 @@ pub(super) struct Panel {
     compile_banner: CompileBannerState,
     /// The runtime's file reads at the last sample.
     file_reads: Option<crate::overlay::feed::FileReads>,
+    /// Cached immutable draw snapshot for deferred-present HUD rendering.
+    cached_overlay: Option<((DXGI_FORMAT, (u32, u32), f32), std::sync::Arc<crate::overlay::paint::DeferredOverlay>)>,
+    /// egui texture updates deferred from `try_deferred_overlay` when a 250 ms
+    /// refresh unexpectedly allocates/frees a font atlas texture.
+    pending_textures: Option<egui::TexturesDelta>,
 }
 
 /// What the frame recording's mark says now (diagnostics builds).
@@ -501,6 +506,7 @@ impl Panel {
             || rec_mark().is_some();
         if !shown {
             self.primitives.clear();
+            self.cached_overlay = None;
             self.boot_logo_since = None;
         }
         shown
@@ -538,6 +544,8 @@ impl Panel {
             mark: None,
             compile_banner: CompileBannerState::new(now),
             file_reads: None,
+            cached_overlay: None,
+            pending_textures: None,
         }
     }
 
@@ -841,11 +849,139 @@ impl Panel {
             _ => input::Cursor::Arrow,
         });
         self.primitives = ctx.tessellate(output.shapes, output.pixels_per_point);
+        self.cached_overlay = None;
         if let Some(painter) = self.painter.as_mut() {
             painter.set_textures(host, list, &output.textures_delta);
             painter.free_textures(list, &output.textures_delta);
         }
         self.fresh = false;
+    }
+
+    /// Returns `Some(overlay)` when this frame can use the deferred present path
+    /// on `victory-send` (`Some(None)` if nothing is drawn, `Some(Some(arc))` if
+    /// an immutable HUD/speedo overlay snapshot is ready). Returns `None` when
+    /// interactive UI, animations, or pending font-atlas texture uploads require
+    /// the synchronous `draw_onto` path.
+    #[cfg(not(feature = "diagnostics"))]
+    pub(super) fn try_deferred_overlay(
+        &mut self,
+        host: &Host,
+        (width, height): (u32, u32),
+        format: DXGI_FORMAT,
+    ) -> Option<Option<std::sync::Arc<crate::overlay::paint::DeferredOverlay>>> {
+        self.last_size = (width, height);
+        if !self.showing() || self.failed {
+            return Some(None);
+        }
+        let (menu, picker, modmenu, hud, speedo) = (
+            overlay::menu_open(),
+            overlay::picker::is_open(),
+            overlay::modmenu::is_open(),
+            overlay::hud_shown(),
+            overlay::speedo_shown(),
+        );
+        let toast = overlay::achievement_shown()
+            && !picker
+            && (!menu || crate::achieve::toast_is_preview());
+        let boot_logo = overlay::boot_logo_shown();
+        let banner_visible = self.compile_banner.snapshot.is_some();
+        let mark = rec_mark();
+        if menu
+            || picker
+            || modmenu
+            || toast
+            || boot_logo
+            || banner_visible
+            || mark.is_some()
+            || self.painter.is_none()
+            || self.pending_textures.is_some()
+            || !self.actions.is_empty()
+        {
+            return None;
+        }
+        let pixels_per_point = overlay::pixels_per_point(height, crate::live::OVERLAY_SCALE.get());
+        let drawn_for = (
+            pixels_per_point,
+            (width, height),
+            menu,
+            picker,
+            modmenu,
+            hud,
+            speedo,
+            boot_logo,
+            banner_visible,
+            None,
+        );
+        let speedo_seq = if speedo { overlay::feed::vehicle_telemetry_seq() } else { 0 };
+        let speedo_metric = overlay::speedo_metric();
+        let speedo_dirty = speedo && (speedo_seq != self.speedo_seq || speedo_metric != self.speedo_metric);
+        let need_run = self.fresh
+            || speedo_dirty
+            || self.primitives.is_empty()
+            || self.drawn_for != drawn_for
+            || self.mark != mark;
+        if need_run {
+            let ctx = self.ctx.get_or_insert_with(|| {
+                let ctx = egui::Context::default();
+                ui::apply_style(&ctx);
+                ctx
+            });
+            let points = egui::vec2(width as f32 / pixels_per_point, height as f32 / pixels_per_point);
+            let mut raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, points)),
+                time: Some(self.began.elapsed().as_secs_f64()),
+                modifiers: egui::Modifiers::default(),
+                events: Vec::new(),
+                focused: true,
+                max_texture_side: Some(8192),
+                ..Default::default()
+            };
+            raw.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(pixels_per_point);
+            let stats = &self.stats;
+            let output = ctx.run(raw, |ctx| {
+                if hud {
+                    ui::hud(ctx, stats);
+                }
+                if speedo {
+                    let telemetry = overlay::feed::vehicle_telemetry();
+                    if telemetry.in_vehicle {
+                        ui::vehicle_speedo(ctx, &telemetry, speedo_metric);
+                    }
+                }
+            });
+            self.mark = mark;
+            self.speedo_seq = speedo_seq;
+            self.speedo_metric = speedo_metric;
+            self.drawn_for = drawn_for;
+            self.primitives = ctx.tessellate(output.shapes, output.pixels_per_point);
+            self.fresh = false;
+            self.cached_overlay = None;
+            if !output.textures_delta.set.is_empty() || !output.textures_delta.free.is_empty() {
+                // Rare glyph/texture atlas change: hand off to the slow path
+                // for this single frame without dropping `textures_delta`.
+                self.pending_textures = Some(output.textures_delta);
+                return None;
+            }
+        }
+        let key = (format, (width, height), pixels_per_point);
+        if let Some((cached_key, ov)) = &self.cached_overlay
+            && *cached_key == key
+        {
+            return Some(Some(ov.clone()));
+        }
+        let painter = self.painter.as_mut()?;
+        match painter.build_deferred(host, format, (width, height), pixels_per_point, &self.primitives) {
+            Ok(Some(ov)) => {
+                let ov = std::sync::Arc::new(ov);
+                self.cached_overlay = Some((key, ov.clone()));
+                Some(Some(ov))
+            }
+            Ok(None) => Some(None),
+            Err(e) => {
+                tracing::warn!(error = %e, "overlay: deferred snapshot failed; falling back");
+                None
+            }
+        }
     }
 
     /// Records the overlay onto `back`, a buffer of the swap chain of that
@@ -974,6 +1110,10 @@ impl Panel {
                 toast,
             );
             self.drawn_for = drawn_for;
+        }
+        if let (Some(painter), Some(delta)) = (self.painter.as_mut(), self.pending_textures.take()) {
+            painter.set_textures(host, list, &delta);
+            painter.free_textures(list, &delta);
         }
         for action in std::mem::take(&mut self.actions) {
             self.act(host, action);

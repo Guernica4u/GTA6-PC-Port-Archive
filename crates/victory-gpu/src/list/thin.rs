@@ -1466,7 +1466,47 @@ fn start() {
             tracing::warn!(error = %e, "a thread less to translate lists");
         }
     }
-    tracing::info!(threads, "list calls are written down and translated by threads of ours (VICTORY_THIN=1)");
+    // On dual-CCD systems where normal translators are capped to non-fast cores
+    // (`VICTORY_LIST_OTHER=1`), spawn 2 dedicated fast-core URGENT-only workers
+    // so submitted blocking lists never stall waiting for busy CCD1 workers.
+    let urgent_fast = if crate::cores::list_other_cpus().is_some() { 2 } else { 0 };
+    for u in 0..urgent_fast {
+        let lane_idx = threads + u + 1;
+        let worker = move || {
+            crate::cores::keep_helper_on_fast_cores("urgent list translator");
+            crate::queue::no_drain_here();
+            TRANSLATOR.set(true);
+            LANE.set(lane_idx);
+            loop {
+                let recording = {
+                    let mut ready = held(&READY);
+                    loop {
+                        if let Some(r) = held(&URGENT).pop_front() {
+                            URGENT_LEN.fetch_sub(1, Relaxed);
+                            break r;
+                        }
+                        let (r, waited) = WORK.wait_timeout(ready, IDLE).unwrap_or_else(|e| e.into_inner());
+                        ready = r;
+                        if waited.timed_out() {
+                            drop(ready);
+                            crate::shadow::let_go_held();
+                            crate::host::flush_retired_local();
+                            ready = held(&READY);
+                        }
+                    }
+                };
+                recording.picked();
+                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| recording.run())).is_err() {
+                    crate::host::fail(format_args!("an urgent thread that translates lists panicked"));
+                }
+                crate::host::flush_retired_local();
+            }
+        };
+        if let Err(e) = std::thread::Builder::new().name(format!("victory-list-urgent-{u}")).spawn(worker) {
+            tracing::warn!(error = %e, "an urgent fast-core list translator could not start");
+        }
+    }
+    tracing::info!(threads, urgent_fast, "list calls are written down and translated by threads of ours (VICTORY_THIN=1)");
 }
 
 /// The recordings of submitted lists, in order (one that was not begun is left

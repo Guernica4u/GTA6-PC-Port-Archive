@@ -549,6 +549,181 @@ impl Painter {
         }
         Ok(())
     }
+
+    /// Builds an immutable, free-threaded [`DeferredOverlay`] snapshot from the
+    /// current tessellated `primitives` so `victory-send` can record HUD draws
+    /// directly onto the swap-chain back buffer (fused onto `open_tail` or a
+    /// pooled present-copy list) without locking `Painter` or copying vertices
+    /// every frame.
+    pub(crate) fn build_deferred(
+        &mut self,
+        host: &Host,
+        format: DXGI_FORMAT,
+        (width, height): (u32, u32),
+        pixels_per_point: f32,
+        primitives: &[ClippedPrimitive],
+    ) -> windows::core::Result<Option<DeferredOverlay>> {
+        let meshes: Vec<(&egui::Rect, &egui::epaint::Mesh)> = primitives
+            .iter()
+            .filter_map(|p| match &p.primitive {
+                Primitive::Mesh(mesh) if !mesh.indices.is_empty() => Some((&p.clip_rect, mesh)),
+                _ => None,
+            })
+            .collect();
+        if meshes.is_empty() {
+            return Ok(None);
+        }
+        let vertex_bytes: usize = meshes.iter().map(|(_, m)| m.vertices.len() * size_of::<Vertex>()).sum();
+        let index_bytes: usize = meshes.iter().map(|(_, m)| m.indices.len() * 4).sum();
+        let index_at = vertex_bytes.next_multiple_of(256);
+        let need = (index_at + index_bytes) as u64;
+        let bytes = need.next_power_of_two().max(4096);
+        let (upload, data) = host.later_upload_buffer(bytes).ok_or_else(windows::core::Error::empty)?;
+        let pso = self.pipeline(&host.device, format)?;
+        // SAFETY: freshly allocated, persistently mapped immutable upload buffer of `bytes >= need`.
+        unsafe {
+            let (mut v, mut i) = (0usize, index_at);
+            for (_, mesh) in &meshes {
+                let n = mesh.vertices.len() * size_of::<Vertex>();
+                std::ptr::copy_nonoverlapping(mesh.vertices.as_ptr().cast::<u8>(), data.add(v), n);
+                v += n;
+                let n = mesh.indices.len() * 4;
+                std::ptr::copy_nonoverlapping(mesh.indices.as_ptr().cast::<u8>(), data.add(i), n);
+                i += n;
+            }
+        }
+        // SAFETY: live upload buffer GPU virtual address.
+        let base = unsafe { upload.GetGPUVirtualAddress() };
+        let points = [width as f32 / pixels_per_point, height as f32 / pixels_per_point];
+        let pq = u32::from(format == DXGI_FORMAT_R10G10B10A2_UNORM && crate::hdr::hdr_active());
+        let constants = [
+            points[0].to_bits(),
+            points[1].to_bits(),
+            u32::from(linear(format)),
+            pq,
+            crate::hdr::paper_white().to_bits(),
+        ];
+        let mut draws = Vec::with_capacity(meshes.len());
+        let mut textures = Vec::new();
+        let mut seen_views = Vec::new();
+        let (mut first_vertex, mut first_index) = (0i32, 0u32);
+        for (clip, mesh) in &meshes {
+            let count = mesh.indices.len() as u32;
+            if let (Some(rect), Some(texture)) = (
+                scissor(**clip, pixels_per_point, (width, height)),
+                self.textures.get(&mesh.texture_id),
+            ) {
+                if !seen_views.contains(&texture.view) {
+                    seen_views.push(texture.view);
+                    textures.push(texture.resource.clone());
+                }
+                draws.push(DeferredOverlayDraw {
+                    rect,
+                    index_count: count,
+                    start_index: first_index,
+                    base_vertex: first_vertex,
+                    view: texture.view,
+                    gpu_handle: self.gpu_view(texture.view),
+                });
+            }
+            first_vertex += mesh.vertices.len() as i32;
+            first_index += count;
+        }
+        if draws.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(DeferredOverlay {
+            _upload: upload,
+            _textures: textures,
+            heap: self.heap.clone(),
+            root: self.root.clone(),
+            pso,
+            constants,
+            vb: D3D12_VERTEX_BUFFER_VIEW {
+                BufferLocation: base,
+                SizeInBytes: vertex_bytes as u32,
+                StrideInBytes: size_of::<Vertex>() as u32,
+            },
+            ib: D3D12_INDEX_BUFFER_VIEW {
+                BufferLocation: base + index_at as u64,
+                SizeInBytes: index_bytes as u32,
+                Format: DXGI_FORMAT_R32_UINT,
+            },
+            viewport: D3D12_VIEWPORT {
+                Width: width as f32,
+                Height: height as f32,
+                MaxDepth: 1.0,
+                ..Default::default()
+            },
+            draws,
+        }))
+    }
+}
+
+struct DeferredOverlayDraw {
+    rect: RECT,
+    index_count: u32,
+    start_index: u32,
+    base_vertex: i32,
+    view: u32,
+    gpu_handle: D3D12_GPU_DESCRIPTOR_HANDLE,
+}
+
+/// Immutable, thread-safe snapshot of an overlay frame's GPU draw state.
+/// Kept alive by `PRESENT_KEPT` until the graphics fence retires.
+pub(crate) struct DeferredOverlay {
+    _upload: ID3D12Resource,
+    _textures: Vec<ID3D12Resource>,
+    heap: ID3D12DescriptorHeap,
+    root: ID3D12RootSignature,
+    pso: ID3D12PipelineState,
+    constants: [u32; 5],
+    vb: D3D12_VERTEX_BUFFER_VIEW,
+    ib: D3D12_INDEX_BUFFER_VIEW,
+    viewport: D3D12_VIEWPORT,
+    draws: Vec<DeferredOverlayDraw>,
+}
+
+// SAFETY: Every D3D12 COM handle inside is immutable and free-threaded for
+// command-list recording; `_upload` and `_textures` stay alive with the `Arc`.
+unsafe impl Send for DeferredOverlay {}
+unsafe impl Sync for DeferredOverlay {}
+
+impl DeferredOverlay {
+    /// Records the snapshot onto `target` (already in `RENDER_TARGET` state).
+    ///
+    /// # Safety
+    /// `list` must be open, `target` must be in `RENDER_TARGET` state, and
+    /// `self` must remain alive until the GPU finishes executing `list`.
+    pub(crate) unsafe fn record(
+        &self,
+        host: &Host,
+        list: &ID3D12GraphicsCommandList,
+        target: &ID3D12Resource,
+    ) {
+        // SAFETY: caller guarantees an open command list and live `self`/`target`.
+        unsafe {
+            let rtv = host.rtv(Some(target), None);
+            list.OMSetRenderTargets(1, Some(&rtv), false, None);
+            list.SetDescriptorHeaps(&[Some(self.heap.clone())]);
+            list.SetGraphicsRootSignature(&self.root);
+            list.SetPipelineState(&self.pso);
+            list.SetGraphicsRoot32BitConstants(0, self.constants.len() as u32, self.constants.as_ptr().cast(), 0);
+            list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            list.IASetVertexBuffers(0, Some(&[self.vb]));
+            list.IASetIndexBuffer(Some(&self.ib));
+            list.RSSetViewports(&[self.viewport]);
+            let mut bound: Option<u32> = None;
+            for d in &self.draws {
+                if bound != Some(d.view) {
+                    list.SetGraphicsRootDescriptorTable(1, d.gpu_handle);
+                    bound = Some(d.view);
+                }
+                list.RSSetScissorRects(&[d.rect]);
+                list.DrawIndexedInstanced(d.index_count, 1, d.start_index, d.base_vertex, 0);
+            }
+        }
+    }
 }
 
 #[cfg(test)]

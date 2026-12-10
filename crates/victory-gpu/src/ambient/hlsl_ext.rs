@@ -2104,7 +2104,8 @@ float compute_ao(int2 p, float2 size, float3 c, float3 n, float noise, float px)
     float uvs = 2.0 * ty_ih;
     float uvb_x = (1.0 - size.x) * ty_ih;
     float uvb_y = tan_y - ty_ih;
-    int2 max_p = int2(size) - 1;
+    float2 fp = float2(p);
+    float2 flim = size - 1.0;
     float2 c_rot = float2(cp, sp) * px_c;
     float occ_c = 0.0;
     float inv_rr2 = rcp(radius * radius);
@@ -2112,8 +2113,9 @@ float compute_ao(int2 p, float2 size, float3 c, float3 n, float noise, float px)
     float bias_r = bias * 1.5;
     float occ_r = 0.0;
 #if defined(SM66) && defined(HAS_WAVE64)
-    // 3x4 batched loop: 4 overlapped `depth.Load()` in flight per iteration ->
-    // drops `compute_ao` peak VGPRs from 60 -> 42 while keeping identical taps.
+    // 3x4 batched loop with float-coord clamping (saves 24 `v_cvt_f32_i32`/px):
+    // 4 overlapped `depth.Load()` in flight per iteration keeps peak VGPRs <= 60
+    // (12 waves/SIMD on gfx1201 Wave64) with zero scratch and zero s_nop 6.
     uint nb = ((width | height) != 0u) ? 3u : 0u;
     [loop] for (uint b = 0u; b < nb; b++) {
         [unroll] for (uint k = 0u; k < 4u; k++) {
@@ -2122,9 +2124,9 @@ float compute_ao(int2 p, float2 size, float3 c, float3 n, float noise, float px)
             float2 tap = is_c ? AO_TAPS_C[min(idx, 4u)] : AO_TAPS_R[min(idx - 5u, 6u)];
             float2 rot = is_c ? c_rot : r_rot;
             float2 o = float2(tap.x * rot.x - tap.y * rot.y, tap.x * rot.y + tap.y * rot.x);
-            int2 q = clamp(p + int2(round(o)), int2(0, 0), max_p);
-            float qz = min(near * rcp(max(depth.Load(int3(q, 0)), 1e-7)), 1000.0);
-            float3 v = float3((float(q.x) * uvs + uvb_x) * qz, (uvb_y - float(q.y) * uvs) * qz, qz) - c;
+            float2 qf = clamp(fp + round(o), 0.0, flim);
+            float qz = min(near * rcp(max(depth.Load(int3(int2(qf), 0)), 1e-7)), 1000.0);
+            float3 v = float3((qf.x * uvs + uvb_x) * qz, (uvb_y - qf.y * uvs) * qz, qz) - c;
             float vv = dot(v, v);
             float over = dot(v, n) - (is_c ? bias : bias_r);
             float term = max(over, 0.0) * rsqrt(vv + 1e-6) * saturate(1.0 - vv * (is_c ? inv_rc2 : inv_rr2));
@@ -2132,6 +2134,7 @@ float compute_ao(int2 p, float2 size, float3 c, float3 n, float noise, float px)
         }
     }
 #else
+    int2 max_p = int2(size) - 1;
     [unroll] for (uint i = 0u; i < 5u; i++) {
         float2 tap = AO_TAPS_C[i];
         float2 o = float2(tap.x * c_rot.x - tap.y * c_rot.y, tap.x * c_rot.y + tap.y * c_rot.x);
@@ -2248,14 +2251,22 @@ CamFrame load_cam_wave_first() {
 [RootSignature(RS_EXT)]
 [numthreads(8, 8, 1)]
 void raise_ext(uint3 at : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_GroupIndex) {
+    // Bijective 2x2 quad-swizzled local coordinates inside the 8x8 tile:
+    // consecutive 4-lane quads {4q..4q+3} map to exact 2x2 pixel blocks so
+    // `QuadReadAcrossX/Y/Diagonal` read 3 distinct 8-connected neighbors of
+    // every pixel (improving 2D L0 locality and giving a strictly exact
+    // per-pixel `hi3(p)` lower bound without 64-lane reductions or LDS).
+    uint qid = gi >> 2u;
+    uint2 gxy = uint2(((qid & 3u) << 1u) | (gi & 1u), ((qid >> 2u) << 1u) | ((gi >> 1u) & 1u));
+    int2 tile_p0 = int2(gid.xy) * 8;
     bool has_stencil = (extra_u & 1u) != 0u;
     bool has_normal = (extra_u & 2u) != 0u;
     bool has_rough_spec = (extra_u & 4u) != 0u;
     float2 size = float2(width, height);
     int2 lim = int2(max(width, 1u) - 1u, max(height, 1u) - 1u);
-    int2 p = int2(at.xy);
+    int2 p = tile_p0 + int2(gxy);
     int2 p_clamped = clamp(p, int2(0, 0), lim);
-    bool in_bounds = at.x < width && at.y < height;
+    bool in_bounds = uint(p.x) < width && uint(p.y) < height;
     float cz = in_bounds ? seen_z(p, size) : 1000.0;
     bool active = in_bounds && cz <= 900.0;
     // Zero-LDS, zero-UAV sky early-exit BEFORE touching metadata, light, or points.
@@ -2297,15 +2308,15 @@ void raise_ext(uint3 at : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gti
     uint was_u = is_bad ? 0u : light_u;
     float was_e = is_bad ? 0.0 : energy(raw_was);
     bool maybe_int = WaveActiveAnyTrue(px_int_init) || (zone_flags & 1u) != 0u;
-    uint center_s = (gtid.y + 1u) * 10u + (gtid.x + 1u);
-    int2 tile_p0 = int2(gid.xy) * 8;
+    uint center_s = (gxy.y + 1u) * 10u + (gxy.x + 1u);
     int2 tile_p1 = min(tile_p0 + 7, lim);
     const uint halo_n = 36u;
 
-    // Fused exact tile-wide diffuse + rough-spec `hi3` elision: every pixel in
-    // an 8x8 tile has >=3 in-tile neighbors (>= min) and halo >= 0, so
-    // `hi3(p) >= min` always. When both pass, zero LDS & zero barriers run;
-    // when either triggers, both share a single LDS barrier pair (4 -> 2).
+    // Fused exact per-pixel 2x2-quad diffuse + rough-spec `hi3` elision:
+    // every pixel's 3 quad siblings are 3 distinct 8-connected neighbors, so
+    // `min(QuadX, QuadY, QuadDiag) <= hi3(p)` strictly per-pixel (zero
+    // 64-lane reductions, zero false-positive LDS/halo trips across contrast
+    // or shadow boundaries inside an 8x8 tile).
     bool d_check_needed = false;
     float d_hi3_val = 0.0;
     bool sp_bad_init = false;
@@ -2317,9 +2328,9 @@ void raise_ext(uint3 at : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gti
         float d_thresh = maybe_int ? 0.04 : 0.14;
         bool need_d_hi3 = WaveActiveAnyTrue(active && was_e > d_thresh);
         if (need_d_hi3) {
-            float d_min = wave64_min_all(was_e);
-            float d_cap_tile = min(maybe_int ? (2.1 * d_min + 0.035) : (2.8 * d_min + 0.14), ext_ff_cap) * 0.999;
-            need_d_hi3 = WaveActiveAnyTrue(active && was_e > max(d_thresh, d_cap_tile));
+            float d_qlo = min(QuadReadAcrossX(was_e), min(QuadReadAcrossY(was_e), QuadReadAcrossDiagonal(was_e)));
+            float d_cap_q = min(maybe_int ? (2.1 * d_qlo + 0.035) : (2.8 * d_qlo + 0.14), ext_ff_cap) * 0.999;
+            need_d_hi3 = WaveActiveAnyTrue(active && was_e > max(d_thresh, d_cap_q));
         }
 
         bool need_s_hi3 = false;
@@ -2330,9 +2341,9 @@ void raise_ext(uint3 at : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gti
             sp_e0_init = sp_bad_init ? 0.0 : energy(raw_sp);
             need_s_hi3 = WaveActiveAnyTrue(active && sp_e0_init > s_thresh);
             if (need_s_hi3) {
-                float s_min = wave64_min_all(sp_e0_init);
-                float s_cap_tile = min(maybe_int ? (2.0 * s_min + 0.025) : (3.0 * s_min + 0.14), ext_ff_cap) * 0.999;
-                need_s_hi3 = WaveActiveAnyTrue(active && sp_e0_init > max(s_thresh, s_cap_tile));
+                float s_qlo = min(QuadReadAcrossX(sp_e0_init), min(QuadReadAcrossY(sp_e0_init), QuadReadAcrossDiagonal(sp_e0_init)));
+                float s_cap_q = min(maybe_int ? (2.0 * s_qlo + 0.025) : (3.0 * s_qlo + 0.14), ext_ff_cap) * 0.999;
+                need_s_hi3 = WaveActiveAnyTrue(active && sp_e0_init > max(s_thresh, s_cap_q));
             }
         }
 
@@ -2353,28 +2364,28 @@ void raise_ext(uint3 at : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gti
             }
             GroupMemoryBarrier();
             if (need_d_hi3 && active && was_e > d_thresh) {
-                d_hi3_val = tile_hi3_diffuse(gtid.xy);
+                d_hi3_val = tile_hi3_diffuse(gxy);
                 float d_cap_lo = min(maybe_int ? (2.1 * d_hi3_val + 0.035) : (2.8 * d_hi3_val + 0.14), ext_ff_cap) * 0.999;
                 d_check_needed = was_e > d_cap_lo;
             }
             if (need_s_hi3 && active && sp_e0_init > s_thresh) {
-                s_hi3_val = tile_hi3_spec(gtid.xy);
+                s_hi3_val = tile_hi3_spec(gxy);
                 float s_cap_lo = min(maybe_int ? (2.0 * s_hi3_val + 0.025) : (3.0 * s_hi3_val + 0.14), ext_ff_cap) * 0.999;
                 s_check_needed = sp_e0_init > s_cap_lo;
             }
             uint d_em = 0u;
             if (need_d_hi3) {
-                d_em = (WaveActiveAnyTrue(d_check_needed && gtid.y == 0u) ? 1u : 0u)
-                    | (WaveActiveAnyTrue(d_check_needed && gtid.y == 7u) ? 2u : 0u)
-                    | (WaveActiveAnyTrue(d_check_needed && gtid.x == 0u) ? 4u : 0u)
-                    | (WaveActiveAnyTrue(d_check_needed && gtid.x == 7u) ? 8u : 0u);
+                d_em = (WaveActiveAnyTrue(d_check_needed && gxy.y == 0u) ? 1u : 0u)
+                    | (WaveActiveAnyTrue(d_check_needed && gxy.y == 7u) ? 2u : 0u)
+                    | (WaveActiveAnyTrue(d_check_needed && gxy.x == 0u) ? 4u : 0u)
+                    | (WaveActiveAnyTrue(d_check_needed && gxy.x == 7u) ? 8u : 0u);
             }
             uint s_em = 0u;
             if (need_s_hi3) {
-                s_em = (WaveActiveAnyTrue(s_check_needed && gtid.y == 0u) ? 1u : 0u)
-                    | (WaveActiveAnyTrue(s_check_needed && gtid.y == 7u) ? 2u : 0u)
-                    | (WaveActiveAnyTrue(s_check_needed && gtid.x == 0u) ? 4u : 0u)
-                    | (WaveActiveAnyTrue(s_check_needed && gtid.x == 7u) ? 8u : 0u);
+                s_em = (WaveActiveAnyTrue(s_check_needed && gxy.y == 0u) ? 1u : 0u)
+                    | (WaveActiveAnyTrue(s_check_needed && gxy.y == 7u) ? 2u : 0u)
+                    | (WaveActiveAnyTrue(s_check_needed && gxy.x == 0u) ? 4u : 0u)
+                    | (WaveActiveAnyTrue(s_check_needed && gxy.x == 7u) ? 8u : 0u);
             }
             bool need_d_halo = d_em != 0u;
             bool need_s_halo = s_em != 0u;
@@ -2401,10 +2412,10 @@ void raise_ext(uint3 at : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gti
                 }
                 GroupMemoryBarrier();
                 if (need_d_halo && d_check_needed) {
-                    d_hi3_val = tile_hi3_diffuse(gtid.xy);
+                    d_hi3_val = tile_hi3_diffuse(gxy);
                 }
                 if (need_s_halo && s_check_needed) {
-                    s_hi3_val = tile_hi3_spec(gtid.xy);
+                    s_hi3_val = tile_hi3_spec(gxy);
                 }
             }
         }

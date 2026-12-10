@@ -1106,13 +1106,8 @@ fn uav_barriers(list: &crate::host::rec::Rec, resources: &[&ID3D12Resource]) {
     if resources.is_empty() {
         return;
     }
-    if crate::list::enhanced() && list.has_enhanced() {
-        // SAFETY: an open list; ambient passes are pure compute UAV dispatches.
-        if unsafe { list.global(&AMBIENT_CS_UAV_GLOBAL) } {
-            return;
-        }
-    }
-    let mut barriers = [const {
+    let enhanced_on = crate::list::enhanced() && list.has_enhanced();
+    let mut legacy = [const {
         D3D12_RESOURCE_BARRIER {
             Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
             Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
@@ -1121,11 +1116,34 @@ fn uav_barriers(list: &crate::host::rec::Rec, resources: &[&ID3D12Resource]) {
             },
         }
     }; 6];
-    let n = resources.len().min(barriers.len());
-    for (dst, &res) in barriers[..n].iter_mut().zip(resources[..n].iter()) {
+    let mut n = 0usize;
+    for &res in resources.iter().take(legacy.len()) {
+        // Use targeted enhanced buffer barriers for buffers so compute UAV-to-UAV
+        // waits stay scoped to `COMPUTE_SHADING` without emitting a full-GPU
+        // `AMBIENT_CS_UAV_GLOBAL` drain; for textures, emit a named legacy UAV
+        // barrier (held and coalesced by `Rec`, avoiding global compute drains
+        // and any Enhanced Barrier layout mismatch on legacy-tracked textures).
+        // SAFETY: live resource handle.
+        if enhanced_on && unsafe { res.GetDesc() }.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
+            // SAFETY: every resource is either a `'static` Pass buffer or kept alive on `list`.
+            let p = unsafe { std::mem::transmute_copy::<ID3D12Resource, ID3D12Resource>(res) };
+            let bar = D3D12_BUFFER_BARRIER {
+                SyncBefore: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                SyncAfter: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                AccessAfter: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                pResource: std::mem::ManuallyDrop::new(Some(p)),
+                Offset: 0,
+                Size: u64::MAX,
+            };
+            // SAFETY: an open list; resource is alive for the list's lifetime.
+            if unsafe { list.buffer_barrier(bar) } {
+                continue;
+            }
+        }
         // SAFETY: every resource is either a `'static` Pass buffer or kept alive on `list` via `list.keep`.
         let p = unsafe { std::mem::transmute_copy::<ID3D12Resource, ID3D12Resource>(res) };
-        *dst = D3D12_RESOURCE_BARRIER {
+        legacy[n] = D3D12_RESOURCE_BARRIER {
             Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
             Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
             Anonymous: D3D12_RESOURCE_BARRIER_0 {
@@ -1134,9 +1152,12 @@ fn uav_barriers(list: &crate::host::rec::Rec, resources: &[&ID3D12Resource]) {
                 }),
             },
         };
+        n += 1;
     }
-    // SAFETY: an open list; every resource is alive for the list's lifetime.
-    unsafe { list.barriers(&barriers[..n]) };
+    if n > 0 {
+        // SAFETY: an open list; every resource is alive for the list's lifetime.
+        unsafe { list.barriers(&legacy[..n]) };
+    }
 }
 
 /// Emits targeted named UAV barriers when the title output resource (`res_a`)

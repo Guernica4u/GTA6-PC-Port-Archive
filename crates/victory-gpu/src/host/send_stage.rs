@@ -42,8 +42,8 @@ use std::sync::{Condvar, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE,
-    D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATES, ID3D12CommandAllocator, ID3D12CommandList,
-    ID3D12GraphicsCommandList, ID3D12Resource,
+    D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATES,
+    ID3D12CommandAllocator, ID3D12CommandList, ID3D12GraphicsCommandList, ID3D12Resource,
 };
 use windows::Win32::Graphics::Dxgi::IDXGISwapChain3;
 use windows::core::Interface;
@@ -150,6 +150,7 @@ pub(super) struct DeferredCopy {
     pub(super) state: D3D12_RESOURCE_STATES,
     pub(super) swap_chain: IDXGISwapChain3,
     pub(super) waitable: Option<usize>,
+    pub(super) overlay: Option<std::sync::Arc<crate::overlay::paint::DeferredOverlay>>,
 }
 
 // SAFETY: D3D12/DXGI COM interfaces are ref-counted and free-threaded; swap-chain
@@ -232,10 +233,21 @@ unsafe impl Send for KeptPrefills {}
 
 static PRELUDE_KEPT: Mutex<KeptPrefills> = Mutex::new(KeptPrefills(VecDeque::new()));
 
-/// Swap-chain back buffers and source textures retained by deferred
-/// `present_copy` commands until their graphics fence completes (or drained
-/// explicitly right after `settle_now` before `ResizeBuffers` / shutdown).
-static PRESENT_KEPT: Mutex<KeptPrefills> = Mutex::new(KeptPrefills(VecDeque::new()));
+struct KeptPresent(
+    VecDeque<(
+        u64,
+        Vec<windows::Win32::Graphics::Direct3D12::ID3D12Resource>,
+        Option<std::sync::Arc<crate::overlay::paint::DeferredOverlay>>,
+    )>,
+);
+// SAFETY: D3D12 resources and `DeferredOverlay` are free-threaded; guarded by mutex.
+unsafe impl Send for KeptPresent {}
+
+/// Swap-chain back buffers, source textures, and deferred overlay snapshots
+/// retained by deferred `present_copy` commands until their graphics fence
+/// completes (or drained explicitly right after `settle_now` before
+/// `ResizeBuffers` / shutdown).
+static PRESENT_KEPT: Mutex<KeptPresent> = Mutex::new(KeptPresent(VecDeque::new()));
 
 struct PresentCopySlot {
     allocator: ID3D12CommandAllocator,
@@ -266,9 +278,9 @@ fn release_prefills() {
 fn release_present_kept_done(completed_fence: u64) {
     let mut done = Vec::new();
     let mut kept = PRESENT_KEPT.lock().unwrap_or_else(|e| e.into_inner());
-    while kept.0.front().is_some_and(|(v, _)| *v <= completed_fence) {
-        if let Some((_, res)) = kept.0.pop_front() {
-            done.push(res);
+    while kept.0.front().is_some_and(|(v, _, _)| *v <= completed_fence) {
+        if let Some((_, res, ov)) = kept.0.pop_front() {
+            done.push((res, ov));
         }
     }
     drop(kept);
@@ -292,10 +304,12 @@ pub(super) fn release_present_kept() {
 /// # Safety
 /// `list` must be open; `texture` and `back` must stay alive until GPU completion.
 unsafe fn record_plain_present_copy(
+    host: &super::Host,
     list: &ID3D12GraphicsCommandList,
     texture: &ID3D12Resource,
     state: D3D12_RESOURCE_STATES,
     back: &ID3D12Resource,
+    overlay: Option<&crate::overlay::paint::DeferredOverlay>,
 ) {
     // SAFETY: caller guarantees an open command list and live resources.
     unsafe {
@@ -305,10 +319,23 @@ unsafe fn record_plain_present_copy(
                 super::transition(back, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST),
             ]);
             list.CopyResource(back, texture);
-            list.ResourceBarrier(&[
-                super::transition(texture, D3D12_RESOURCE_STATE_COPY_SOURCE, state),
-                super::transition(back, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT),
-            ]);
+            if let Some(ov) = overlay {
+                list.ResourceBarrier(&[
+                    super::transition(texture, D3D12_RESOURCE_STATE_COPY_SOURCE, state),
+                    super::transition(back, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_RENDER_TARGET),
+                ]);
+                ov.record(host, list, back);
+                list.ResourceBarrier(&[super::transition(
+                    back,
+                    D3D12_RESOURCE_STATE_RENDER_TARGET,
+                    D3D12_RESOURCE_STATE_PRESENT,
+                )]);
+            } else {
+                list.ResourceBarrier(&[
+                    super::transition(texture, D3D12_RESOURCE_STATE_COPY_SOURCE, state),
+                    super::transition(back, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT),
+                ]);
+            }
         } else {
             list.ResourceBarrier(&[super::transition(
                 back,
@@ -316,11 +343,25 @@ unsafe fn record_plain_present_copy(
                 D3D12_RESOURCE_STATE_COPY_DEST,
             )]);
             list.CopyResource(back, texture);
-            list.ResourceBarrier(&[super::transition(
-                back,
-                D3D12_RESOURCE_STATE_COPY_DEST,
-                D3D12_RESOURCE_STATE_PRESENT,
-            )]);
+            if let Some(ov) = overlay {
+                list.ResourceBarrier(&[super::transition(
+                    back,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    D3D12_RESOURCE_STATE_RENDER_TARGET,
+                )]);
+                ov.record(host, list, back);
+                list.ResourceBarrier(&[super::transition(
+                    back,
+                    D3D12_RESOURCE_STATE_RENDER_TARGET,
+                    D3D12_RESOURCE_STATE_PRESENT,
+                )]);
+            } else {
+                list.ResourceBarrier(&[super::transition(
+                    back,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    D3D12_RESOURCE_STATE_PRESENT,
+                )]);
+            }
         }
     }
 }
@@ -330,6 +371,7 @@ fn record_pooled_present_copy(
     texture: &ID3D12Resource,
     state: D3D12_RESOURCE_STATES,
     back: &ID3D12Resource,
+    overlay: Option<&crate::overlay::paint::DeferredOverlay>,
     fence_value: u64,
 ) -> ID3D12CommandList {
     // SAFETY: monotonic graphics fence query.
@@ -375,8 +417,8 @@ fn record_pooled_present_copy(
     if let Some(timer) = slot.timer.as_deref() {
         timer.mark(&slot.list, "present_copy");
     }
-    // SAFETY: `slot.list` is open; `texture` and `back` are retained in `PRESENT_KEPT`.
-    unsafe { record_plain_present_copy(&slot.list, texture, state, back) };
+    // SAFETY: `slot.list` is open; `texture`, `back`, and `overlay` are retained in `PRESENT_KEPT`.
+    unsafe { record_plain_present_copy(host, &slot.list, texture, state, back, overlay) };
     if let Some(timer) = slot.timer.as_deref() {
         timer.finish(&slot.list);
         timer.mark_submitted();
@@ -557,23 +599,32 @@ fn resolve_deferred_present(host: &super::Host, ready: &mut ReadyJob) {
             if let Some(timer) = tc.timer.as_deref() {
                 timer.mark(list, "present_copy");
             }
-            // SAFETY: `tc.rec` is open and unique; `back` and `copy.texture` are retained in `PRESENT_KEPT`.
-            unsafe { record_plain_present_copy(list, &copy.texture, copy.state, &back) };
+            // SAFETY: `tc.rec` is open and unique; `back`, `copy.texture`, and `copy.overlay` are retained in `PRESENT_KEPT`.
+            unsafe {
+                record_plain_present_copy(host, list, &copy.texture, copy.state, &back, copy.overlay.as_deref())
+            };
             close_open_tail(tc);
             PRESENT_KEPT
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .0
-                .push_back((ready.value, vec![back, copy.texture]));
+                .push_back((ready.value, vec![back, copy.texture], copy.overlay));
         }
         (Ok(back), None) => {
-            let cmd = record_pooled_present_copy(host, &copy.texture, copy.state, &back, ready.value);
+            let cmd = record_pooled_present_copy(
+                host,
+                &copy.texture,
+                copy.state,
+                &back,
+                copy.overlay.as_deref(),
+                ready.value,
+            );
             ready.lists.push(Some(cmd));
             PRESENT_KEPT
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .0
-                .push_back((ready.value, vec![back, copy.texture]));
+                .push_back((ready.value, vec![back, copy.texture], copy.overlay));
         }
         (Err(e), open_tail) => {
             if let Some(tc) = open_tail {
@@ -1955,10 +2006,12 @@ mod tests {
             batch.record_onto_rec(host, &work.list, None, &mut |_| {});
             // Now fuse `record_plain_present_copy` directly onto the same open `Rec` tail!
             super::record_plain_present_copy(
+                host,
                 work.list.list_for_copy_texture(),
                 &src,
                 D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
                 &dst,
+                None,
             );
             // Copy `dst` back to readback buffer to verify exact pixels.
             let list2 = work.list.list_for_copy_texture();
