@@ -100,7 +100,8 @@ fn build_name() {
             .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
             .unwrap_or_default()
     };
-    // What a new commit changes: HEAD, the branch it names and the packed refs. (Where git keeps
+    // What a new commit changes: HEAD, its log (a commit to a packed branch changes neither HEAD nor
+    // the packed refs), the branch it names and the packed refs. (Where git keeps
     // them is asked of git: in a worktree `.git` is a file, and with no git there is no such path;
     // a path watched that is missing makes cargo run this script at every build.)
     let watch = |name: &str| {
@@ -110,6 +111,7 @@ fn build_name() {
         }
     };
     watch("HEAD");
+    watch("logs/HEAD");
     watch("packed-refs");
     if let Some(branch) = git(&["symbolic-ref", "-q", "HEAD"]).strip_prefix("refs/") {
         watch(&format!("refs/{branch}"));
