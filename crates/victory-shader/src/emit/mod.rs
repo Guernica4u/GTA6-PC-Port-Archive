@@ -1312,7 +1312,7 @@ fn emit_program(
             (13, _) => 1,
             // Until a read says which mode (`lower`).
             (28, _) => 2,
-            (0 | 6 | 7, 9) => 2,
+            (0 | 6 | 7, 8 | 9) => 2,
             (0, _) => 1,
             _ => 0,
         };
@@ -1330,7 +1330,7 @@ fn emit_program(
         for e in &mut inputs {
             e.interp = match (e.kind, e.comp) {
                 (3, _) => 4,
-                (0 | 6 | 7, 9) => 2,
+                (0 | 6 | 7, 8 | 9) => 2,
                 (0, _) => 1,
                 _ => 0,
             };
@@ -1574,14 +1574,16 @@ fn signature(part: &[u8]) -> Result<Vec<container::SigElement>, ShaderError> {
                 });
             }
         };
-        // 16-bit elements are declared 32-bit; reading or writing one
-        // converts (16-bit values travel packed on the console).
+        // Keep arbitrary 16-bit floats native f16 (`comp = 8`, DXIL Half) when
+        // the host supports SM 6.2 16-bit shader ops, halving MS->PS LDS
+        // staging; fall back to 32-bit widening (`9`) otherwise.
         let raw = u32_at(part, at + 16)?;
         let comp = match (kind, raw) {
             // DXIL declares the front face a uint (the validator insists).
             (13, _) => 5,
             (_, 1 | 4) => 5,
             (_, 2 | 5) => 4,
+            (0, 6) if lower::host_native_fp16() => 8,
             (_, 3 | 6) => 9,
             (_, c) => {
                 return Err(ShaderError::Unsupported {

@@ -54,6 +54,7 @@ impl SigElement {
         match self.comp {
             1 | 5 => 1, // bool and u32
             4 => 2,
+            8 => 6,
             9 => 3,
             _ => 0,
         }
@@ -71,7 +72,7 @@ impl SigElement {
 /// value beside a float means the float was `nointerpolation`).
 /// (After VIctory 13091f6e.)
 pub fn same_mode_per_row(elements: &mut [SigElement], read: bool) {
-    let free = |e: &SigElement| e.kind == 0 && e.comp == 9 && !(read && e.usage != 0);
+    let free = |e: &SigElement| e.kind == 0 && matches!(e.comp, 8 | 9) && !(read && e.usage != 0);
     let mut rows: Vec<u32> = elements.iter().filter_map(|e| e.row).collect();
     rows.sort_unstable();
     rows.dedup();
@@ -145,7 +146,8 @@ pub const MESH_OUTPUT_LIMIT: u64 = 32 * 1024;
 
 /// A mesh shader's output size as the DXIL validator measures it against
 /// [`MESH_OUTPUT_LIMIT`]: 4 bytes per component of every vertex element
-/// and primitive element, times the maxima rounded up to multiples of 32.
+/// and primitive element (including native `f16` `comp == 8`), times the
+/// maxima rounded up to multiples of 32.
 pub fn mesh_output_bytes(
     vertex: &[SigElement],
     primitive: &[SigElement],
@@ -568,5 +570,77 @@ mod tests {
         let mut outputs = vec![el("TEXCOORD", 0, 9, 2, 0, 0, 1), el("TEXCOORD", 0, 5, 1, 0, 1, 1)];
         same_mode_per_row(&mut outputs, false);
         assert_eq!(outputs.iter().map(|e| e.interp).collect::<Vec<_>>(), [1, 1]);
+    }
+
+    #[test]
+    fn native_f16_signature_and_mesh_output_bytes() {
+        let pos = SigElement {
+            name: "SV_Position".into(),
+            index: 0,
+            kind: 3,
+            comp: 9,
+            interp: 4,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 0xF,
+            half: false,
+        };
+        let half_tc = SigElement {
+            name: "TEXCOORD".into(),
+            index: 0,
+            kind: 0,
+            comp: 8,
+            interp: 2,
+            row: Some(1),
+            col: 0,
+            cols: 4,
+            usage: 0xF,
+            half: true,
+        };
+        let osg1 = signature(&[pos.clone(), half_tc.clone()], false);
+        assert_eq!(u32::from_le_bytes(osg1[8 + 32 + 16..8 + 32 + 20].try_into().unwrap()), 6);
+        let recovered = super::super::signature(&osg1).unwrap();
+        assert_eq!(recovered[1].comp, 8);
+        assert!(recovered[1].half);
+
+        // DXIL validator enforces 4B/component even for `comp == 8`:
+        // 1 f32x4 + 15 f16x4 (64 scalars) fits at 128 verts (32,768 B);
+        // 1 f32x4 + 16 f16x4 (68 scalars) exceeds 32 KiB at 128 verts (34,816 B)
+        // and fits at 96 split verts (26,112 B).
+        let mut half_outs = vec![pos.clone()];
+        let mut wide_outs = vec![pos];
+        for i in 0..15u32 {
+            half_outs.push(SigElement {
+                index: i,
+                row: Some(i + 1),
+                ..half_tc.clone()
+            });
+            wide_outs.push(SigElement {
+                index: i,
+                row: Some(i + 1),
+                comp: 9,
+                ..half_tc.clone()
+            });
+        }
+        assert_eq!(mesh_output_bytes(&half_outs, &[], 128, 128), 32_768);
+        assert!(mesh_output_bytes(&half_outs, &[], 128, 128) <= MESH_OUTPUT_LIMIT);
+        half_outs.push(SigElement {
+            index: 15,
+            row: Some(16),
+            ..half_tc.clone()
+        });
+        wide_outs.push(SigElement {
+            index: 15,
+            row: Some(16),
+            comp: 9,
+            ..half_tc
+        });
+        assert_eq!(mesh_output_bytes(&half_outs, &[], 128, 128), 34_816);
+        assert!(mesh_output_bytes(&half_outs, &[], 128, 128) > MESH_OUTPUT_LIMIT);
+        assert_eq!(mesh_output_bytes(&half_outs, &[], 96, 128), 26_112);
+        assert!(mesh_output_bytes(&half_outs, &[], 96, 128) <= MESH_OUTPUT_LIMIT);
+        assert_eq!(mesh_output_bytes(&wide_outs, &[], 128, 128), 34_816);
+        assert!(mesh_output_bytes(&wide_outs, &[], 128, 128) > MESH_OUTPUT_LIMIT);
     }
 }

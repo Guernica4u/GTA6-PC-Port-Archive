@@ -275,6 +275,661 @@ const TWO_PI: f32 = std::f32::consts::TAU;
 const GS_ALLOC_REQ: u16 = 9;
 /// `s_sendmsg` id that ends a pixel wave's ordered section.
 const ORDERED_PS_DONE: u16 = 7;
+
+/// Planned dynamic `SetMeshOutputCounts` lowering for a mesh shader whose
+/// `s_sendmsg(GS_ALLOC_REQ)` runs once in or right after uniform control flow
+/// and dominates all exports.
+struct MeshAlloc {
+    anchor: usize,
+    at_inst: Option<usize>,
+    alloc_block: usize,
+    slice: Vec<usize>,
+    m0: Value,
+}
+
+fn post_dominates_entry(p: &crate::ir::Program, target: usize) -> bool {
+    let mut vis = vec![false; p.blocks.len()];
+    let mut stack = vec![0usize];
+    while let Some(b) = stack.pop() {
+        if b == target || vis[b] {
+            continue;
+        }
+        vis[b] = true;
+        match p.blocks[b].exit {
+            crate::ir::Exit::Jump(t) => stack.push(t),
+            crate::ir::Exit::Branch { taken, not_taken } => {
+                stack.push(taken);
+                stack.push(not_taken);
+            }
+            crate::ir::Exit::End | crate::ir::Exit::Indirect => return false,
+        }
+    }
+    true
+}
+
+/// Checks whether `alloc.m0` and every instruction, phi, and controlling branch
+/// it depends on are workgroup-uniform across all waves of a mesh threadgroup.
+/// When `alloc.at_inst` is `None`, instructions in `alloc.alloc_block[..]` are
+/// hoisted to execute at `alloc.anchor`.
+fn is_workgroup_uniform_scalar(
+    x: &Parts<'_>,
+    all: &[bool],
+    index: &[usize],
+    alloc: &MeshAlloc,
+) -> bool {
+    let (p, st, io, res) = (x.p, x.st, x.io, x.res);
+    let MeshAlloc {
+        anchor,
+        at_inst,
+        alloc_block,
+        m0,
+        ..
+    } = *alloc;
+    let n = p.blocks.len();
+    let mut can_end = vec![false; n];
+    let mut stk: Vec<usize> = (0..n)
+        .filter(|&b| index[b] != usize::MAX && matches!(p.blocks[b].exit, crate::ir::Exit::End))
+        .collect();
+    while let Some(b) = stk.pop() {
+        if can_end[b] {
+            continue;
+        }
+        can_end[b] = true;
+        for &pred in &p.blocks[b].preds {
+            if index[pred] != usize::MAX {
+                stk.push(pred);
+            }
+        }
+    }
+    for b in 0..n {
+        if index[b] != usize::MAX && matches!(p.blocks[b].exit, crate::ir::Exit::Indirect) {
+            return false;
+        }
+    }
+
+    // Exact CFG post-dominators over reachable blocks (non-terminating paths -> empty).
+    let words = n.div_ceil(64);
+    let mut all_end_bits = vec![0u64; words];
+    for (b, &ce) in can_end.iter().enumerate() {
+        if ce {
+            all_end_bits[b / 64] |= 1 << (b % 64);
+        }
+    }
+    let mut pdom: Vec<Vec<u64>> = (0..n)
+        .map(|b| {
+            let mut v = vec![0u64; words];
+            if can_end[b] {
+                if matches!(p.blocks[b].exit, crate::ir::Exit::End) {
+                    v[b / 64] |= 1 << (b % 64);
+                } else {
+                    v = all_end_bits.clone();
+                }
+            }
+            v
+        })
+        .collect();
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for b in (0..n).rev() {
+            if !can_end[b] {
+                continue;
+            }
+            let succs: [usize; 2] = match p.blocks[b].exit {
+                crate::ir::Exit::End | crate::ir::Exit::Indirect => continue,
+                crate::ir::Exit::Jump(t) => [t, t],
+                crate::ir::Exit::Branch { taken, not_taken } => [taken, not_taken],
+            };
+            let mut v = pdom[succs[0]].clone();
+            for w in 0..words {
+                v[w] &= pdom[succs[1]][w];
+            }
+            v[b / 64] |= 1 << (b % 64);
+            if v != pdom[b] {
+                pdom[b] = v;
+                changed = true;
+            }
+        }
+    }
+    let postdoms = |u: usize, d: usize| -> bool { (pdom[d][u / 64] >> (u % 64)) & 1 != 0 };
+
+    // Forward reachability bitset from every reachable block (reflexive).
+    let mut reach: Vec<Vec<u64>> = vec![vec![0u64; words]; n];
+    for start in 0..n {
+        if index[start] == usize::MAX {
+            continue;
+        }
+        let mut s = vec![start];
+        while let Some(b) = s.pop() {
+            if (reach[start][b / 64] >> (b % 64)) & 1 != 0 {
+                continue;
+            }
+            reach[start][b / 64] |= 1 << (b % 64);
+            match p.blocks[b].exit {
+                crate::ir::Exit::Jump(t) => s.push(t),
+                crate::ir::Exit::Branch { taken, not_taken } => {
+                    s.push(taken);
+                    s.push(not_taken);
+                }
+                crate::ir::Exit::End | crate::ir::Exit::Indirect => {}
+            }
+        }
+    }
+    let can_reach = |from: usize, to: usize| -> bool {
+        (reach[from][to / 64] >> (to % 64)) & 1 != 0
+    };
+
+    let param_vals: HashSet<Value> = res.params.iter().map(|p| p.0).collect();
+    let io_inputs: HashMap<Value, crate::io::Input> = io.inputs.iter().copied().collect();
+    let inputs_map: HashMap<Value, Reg> = p.inputs.iter().map(|&(r, v)| (v, r)).collect();
+    let mut defs: HashMap<Value, (usize, usize, Option<&crate::ir::Inst>)> = HashMap::new();
+    let mut blk_valu_exec_write = vec![usize::MAX; n];
+    let mut blk_mem_write = vec![usize::MAX; n];
+    for (b, blk) in p.blocks.iter().enumerate() {
+        if index[b] == usize::MAX {
+            continue;
+        }
+        for phi in &blk.phis {
+            defs.insert(phi.value, (b, 0, None));
+        }
+        for (idx, ins) in blk.insts.iter().enumerate() {
+            for &(_, w) in &ins.writes {
+                defs.insert(w, (b, idx, Some(ins)));
+            }
+            if blk_valu_exec_write[b] == usize::MAX
+                && !matches!(ins.fields, Fields::Sop { .. })
+                && (ins.write(Reg::S(EXEC)).is_some() || ins.write(Reg::S(EXEC + 1)).is_some())
+            {
+                blk_valu_exec_write[b] = idx;
+            }
+            let nm = ins.name();
+            if blk_mem_write[b] == usize::MAX
+                && (nm.contains("store")
+                    || nm.contains("atomic")
+                    || matches!(ins.fields, Fields::Buffer { lds: true, .. }))
+            {
+                blk_mem_write[b] = idx;
+            }
+        }
+    }
+    let earlier_hazard = |hazards: &[usize], eb: usize, idx: usize| -> bool {
+        if hazards[eb] < idx {
+            return true;
+        }
+        (0..n).any(|pre| pre != eb && index[pre] != usize::MAX && hazards[pre] != usize::MAX && can_reach(pre, eb))
+    };
+
+    let push_scalar_reg = |ins: &crate::ir::Inst, code: u8, dwords: u8, work: &mut Vec<Value>| -> bool {
+        if matches!(code, 251 | 252 | 254) {
+            return false;
+        }
+        if code == 253 {
+            if let Some(rv) = ins.read(Reg::Scc) {
+                work.push(rv);
+            }
+            return true;
+        }
+        for off in 0..dwords {
+            let c = code + off;
+            if c == crate::gfx10::NULL {
+                continue;
+            }
+            if let Some(rv) = ins.read(Reg::S(c)) {
+                work.push(rv);
+            }
+        }
+        true
+    };
+
+    let mut val_work = vec![m0];
+    let mut seen_vals = HashSet::new();
+    let mut blk_work = Vec::new();
+    let mut seen_blks = HashSet::new();
+    let mut seen_phi_masks = HashSet::new();
+
+    // Proves that a structured lane boolean (`st.masks` / `st.scc_some`)
+    // evaluates to the same bit in every lane of the workgroup, pushing all
+    // uniform SCC/block dependencies onto `val_work` and `blk_work`.
+    let push_bool = |root: crate::structure::Bool,
+                     blk_work: &mut Vec<usize>,
+                     val_work: &mut Vec<Value>,
+                     seen_phi_masks: &mut HashSet<Value>|
+     -> bool {
+        let mut bool_work = vec![root];
+        let mut seen_bools = HashSet::new();
+        while let Some(b) = bool_work.pop() {
+            if !seen_bools.insert(b) {
+                continue;
+            }
+            for atom in st.bools.support(b) {
+                match atom {
+                    crate::structure::Atom::Uniform(scc_v) => val_work.push(scc_v),
+                    crate::structure::Atom::Phi(phi_v) => {
+                        if !seen_phi_masks.insert(phi_v) {
+                            continue;
+                        }
+                        let Some(&(pb, _, None)) = defs.get(&phi_v) else {
+                            return false;
+                        };
+                        blk_work.push(pb);
+                        for &q in &p.blocks[pb].preds {
+                            blk_work.push(q);
+                        }
+                        let Some(incoming) = st.phi_masks.get(&phi_v) else {
+                            return false;
+                        };
+                        bool_work.extend(incoming.iter().copied());
+                    }
+                    _ => return false,
+                }
+            }
+        }
+        true
+    };
+
+    loop {
+        if let Some(b) = blk_work.pop() {
+            if !seen_blks.insert(b) {
+                continue;
+            }
+            if !all.get(b).copied().unwrap_or(false) {
+                return false;
+            }
+            for (d, blk) in p.blocks.iter().enumerate() {
+                if index[d] == usize::MAX {
+                    continue;
+                }
+                let crate::ir::Exit::Branch { taken, not_taken } = blk.exit else {
+                    continue;
+                };
+                if (can_reach(taken, b) || can_reach(not_taken, b)) && !postdoms(b, d) {
+                    let Some(last) = blk.insts.last() else {
+                        return false;
+                    };
+                    let lnm = last.name();
+                    if lnm.contains("exec") || lnm.contains("vcc") {
+                        return false;
+                    }
+                    let Some(scc_v) = last.read(Reg::Scc) else {
+                        return false;
+                    };
+                    val_work.push(scc_v);
+                }
+            }
+            continue;
+        }
+        let Some(v) = val_work.pop() else {
+            return true;
+        };
+        if !seen_vals.insert(v) {
+            continue;
+        }
+        if let Some(&r) = inputs_map.get(&v) {
+            let uniform_input = match r {
+                Reg::S(_) if param_vals.contains(&v) => true,
+                Reg::V(_) if matches!(io_inputs.get(&v), Some(crate::io::Input::MeshGroup)) => true,
+                Reg::S(_) if matches!(io_inputs.get(&v), Some(crate::io::Input::GroupId(_))) => true,
+                _ => false,
+            };
+            if !uniform_input {
+                return false;
+            }
+            continue;
+        }
+        let Some(&(b, idx, ins_opt)) = defs.get(&v) else {
+            return false;
+        };
+        let (exec_blk, exec_idx) = if at_inst.is_none() && ins_opt.is_some() && b == alloc_block {
+            (anchor, p.blocks[anchor].insts.len())
+        } else {
+            (b, idx)
+        };
+        blk_work.push(exec_blk);
+        let Some(ins) = ins_opt else {
+            let phi = p.blocks[b]
+                .phis
+                .iter()
+                .find(|ph| ph.value == v)
+                .expect("phi def");
+            for &q in &p.blocks[b].preds {
+                blk_work.push(q);
+            }
+            val_work.extend(phi.args.iter().copied());
+            continue;
+        };
+        let nm = ins.name();
+        match &ins.fields {
+            Fields::Sop { src, .. } => {
+                if let Some(&some_bool) = st.scc_some.get(&v) {
+                    if !push_bool(some_bool, &mut blk_work, &mut val_work, &mut seen_phi_masks) {
+                        return false;
+                    }
+                    continue;
+                }
+                if (ins.read(Reg::S(EXEC)).is_some() || ins.read(Reg::S(EXEC + 1)).is_some())
+                    && (earlier_hazard(&blk_valu_exec_write, exec_blk, exec_idx)
+                        || !matches!(
+                            nm,
+                            "s_cselect_b64"
+                                | "s_or_b64"
+                                | "s_and_b64"
+                                | "s_andn2_b64"
+                                | "s_xor_b64"
+                                | "s_orn2_b64"
+                        ))
+                {
+                    return false;
+                }
+                if ins.read(Reg::S(crate::ir::VCC)).is_some()
+                    || ins.read(Reg::S(crate::ir::VCC + 1)).is_some()
+                {
+                    return false;
+                }
+                for op in src {
+                    if let crate::gfx10::Operand::Const(c) = *op
+                        && matches!(c, 251 | 252 | 254)
+                    {
+                        return false;
+                    }
+                }
+                for &(r, rv) in &ins.reads {
+                    if matches!(r, Reg::S(c) if c < EXEC || c == crate::ir::M0)
+                        || matches!(r, Reg::Scc)
+                    {
+                        val_work.push(rv);
+                    } else if !matches!(r, Reg::S(c) if c == EXEC || c == EXEC + 1) {
+                        return false;
+                    }
+                }
+            }
+            Fields::Smem { .. } if nm.starts_with("s_load_") || nm.starts_with("s_buffer_load_") => {
+                if earlier_hazard(&blk_mem_write, exec_blk, exec_idx) {
+                    return false;
+                }
+                for &(_, rv) in &ins.reads {
+                    val_work.push(rv);
+                }
+            }
+            Fields::Valu(vf) => {
+                if vf.dpp.is_some()
+                    || vf.sdwa.is_some()
+                    || nm == "v_readlane_b32"
+                    || nm == "v_writelane_b32"
+                    || nm.starts_with("v_mbcnt")
+                    || nm.starts_with("v_cmpx")
+                    || st
+                        .guards
+                        .get(exec_blk)
+                        .and_then(|g| g.get(exec_idx))
+                        .copied()
+                        .flatten()
+                        .is_some()
+                {
+                    return false;
+                }
+                let cndmask_src = (nm == "v_cndmask_b32").then_some(2);
+                for (si, op) in vf.src.iter().enumerate() {
+                    if cndmask_src == Some(si) {
+                        let crate::gfx10::Operand::Scalar { code, .. } = *op else {
+                            return false;
+                        };
+                        let Some(mask_lo) = ins.read(Reg::S(code)) else {
+                            return false;
+                        };
+                        let mask_hi = if x.native.wave64 {
+                            ins.read(Reg::S(code + 1))
+                        } else {
+                            None
+                        };
+                        let Some(mask_bool) = st.mask_bits(mask_lo, mask_hi) else {
+                            return false;
+                        };
+                        if !push_bool(mask_bool, &mut blk_work, &mut val_work, &mut seen_phi_masks) {
+                            return false;
+                        }
+                        continue;
+                    }
+                    match *op {
+                        crate::gfx10::Operand::Scalar { code, dwords } => {
+                            if !push_scalar_reg(ins, code, dwords, &mut val_work) {
+                                return false;
+                            }
+                        }
+                        crate::gfx10::Operand::Vector { reg, dwords } => {
+                            for off in 0..dwords {
+                                if let Some(rv) = ins.read(Reg::V(reg + off)) {
+                                    val_work.push(rv);
+                                }
+                            }
+                        }
+                        crate::gfx10::Operand::Const(c) => {
+                            if matches!(c, 251 | 252 | 254) {
+                                return false;
+                            }
+                            if c == 253
+                                && let Some(rv) = ins.read(Reg::Scc)
+                            {
+                                val_work.push(rv);
+                            }
+                        }
+                        crate::gfx10::Operand::Literal(_) => {}
+                        crate::gfx10::Operand::Attr { .. } => return false,
+                    }
+                }
+                if nm == "v_cndmask_b32" && vf.src.len() < 3 {
+                    let Some(mask_lo) = ins.read(Reg::S(crate::ir::VCC)) else {
+                        return false;
+                    };
+                    let mask_hi = if x.native.wave64 {
+                        ins.read(Reg::S(crate::ir::VCC + 1))
+                    } else {
+                        None
+                    };
+                    let Some(mask_bool) = st.mask_bits(mask_lo, mask_hi) else {
+                        return false;
+                    };
+                    if !push_bool(mask_bool, &mut blk_work, &mut val_work, &mut seen_phi_masks) {
+                        return false;
+                    }
+                }
+            }
+            Fields::Buffer { lds: false, tfe: false, .. }
+                if !earlier_hazard(&blk_mem_write, exec_blk, exec_idx)
+                    && st
+                        .guards
+                        .get(exec_blk)
+                        .and_then(|g| g.get(exec_idx))
+                        .copied()
+                        .flatten()
+                        .is_none()
+                    && (nm.starts_with("buffer_load_") || nm.starts_with("tbuffer_load_")) =>
+            {
+                for &(r, rv) in &ins.reads {
+                    if !matches!(r, Reg::S(c) if c == EXEC || c == EXEC + 1) {
+                        val_work.push(rv);
+                    }
+                }
+            }
+            _ => return false,
+        }
+    }
+}
+
+fn plan_mesh_alloc(
+    x: &Parts<'_>,
+    index: &[usize],
+    idom: &[usize],
+) -> Option<MeshAlloc> {
+    let (p, st, io) = (x.p, x.st, x.io);
+    let mut sites = Vec::new();
+    for (b, blk) in p.blocks.iter().enumerate() {
+        if index[b] == usize::MAX {
+            continue;
+        }
+        for (i, inst) in blk.insts.iter().enumerate() {
+            if inst.name() == "s_sendmsg"
+                && matches!(inst.fields, Fields::Sopp { imm } if imm & 0xF == GS_ALLOC_REQ)
+            {
+                sites.push((b, i, inst.read(Reg::S(crate::ir::M0))));
+            }
+        }
+    }
+    if sites.len() != 1 {
+        return None;
+    }
+    let (alloc_block, alloc_inst, Some(m0)) = sites[0] else {
+        return None;
+    };
+    let all = all_lane_blocks(st)?;
+    let dominates = |a: usize, mut b: usize| -> bool {
+        loop {
+            if b == a {
+                return true;
+            }
+            if idom[b] == b || idom[b] == usize::MAX {
+                return false;
+            }
+            b = idom[b];
+        }
+    };
+    let in_cycle = |start: usize| -> bool {
+        let mut seen = vec![false; p.blocks.len()];
+        let mut stack = Vec::new();
+        let push_succs = |b: usize, stack: &mut Vec<usize>| match p.blocks[b].exit {
+            crate::ir::Exit::Jump(t) => stack.push(t),
+            crate::ir::Exit::Branch { taken, not_taken } => {
+                stack.push(taken);
+                stack.push(not_taken);
+            }
+            crate::ir::Exit::End | crate::ir::Exit::Indirect => {}
+        };
+        push_succs(start, &mut stack);
+        while let Some(b) = stack.pop() {
+            if b == start {
+                return true;
+            }
+            if !seen[b] {
+                seen[b] = true;
+                push_succs(b, &mut stack);
+            }
+        }
+        false
+    };
+    let dom_exports = |anchor: usize, after_inst: Option<usize>| -> bool {
+        io.exports.iter().all(|e| {
+            let eb = e.site.0;
+            if index[eb] == usize::MAX {
+                true
+            } else if eb == anchor {
+                after_inst.is_some_and(|ai| e.site.1 > ai)
+            } else {
+                dominates(anchor, eb)
+            }
+        })
+    };
+
+    if all.get(alloc_block).copied().unwrap_or(false)
+        && !in_cycle(alloc_block)
+        && post_dominates_entry(p, alloc_block)
+        && dom_exports(alloc_block, Some(alloc_inst))
+    {
+        let alloc = MeshAlloc {
+            anchor: alloc_block,
+            at_inst: Some(alloc_inst),
+            alloc_block,
+            slice: Vec::new(),
+            m0,
+        };
+        return is_workgroup_uniform_scalar(x, &all, index, &alloc).then_some(alloc);
+    }
+
+    if p.blocks[alloc_block].preds.len() != 1 {
+        return None;
+    }
+    let anchor = p.blocks[alloc_block].preds[0];
+    let anchor_safe_for_hoist = match p.blocks[anchor].exit {
+        crate::ir::Exit::Jump(t) => t == alloc_block,
+        crate::ir::Exit::Branch { .. } => p.blocks[anchor]
+            .insts
+            .last()
+            .is_some_and(|i| matches!(i.name(), "s_cbranch_execz" | "s_cbranch_execnz")),
+        crate::ir::Exit::End | crate::ir::Exit::Indirect => false,
+    };
+    if anchor == alloc_block
+        || index[anchor] == usize::MAX
+        || !all.get(anchor).copied().unwrap_or(false)
+        || in_cycle(anchor)
+        || !anchor_safe_for_hoist
+        || !post_dominates_entry(p, anchor)
+        || !dom_exports(anchor, None)
+    {
+        return None;
+    }
+
+    let is_mask = |v: Value| st.masks.contains_key(&v) || st.highs.contains_key(&v);
+    // Collect the pure scalar ALU slice in `alloc_block[..alloc_inst]` needed
+    // to materialize `m0` cleanly at the end of `anchor`.
+    let blk = &p.blocks[alloc_block];
+    let mut later_or_phi: HashSet<Value> = blk.phis.iter().map(|phi| phi.value).collect();
+    for inst in &blk.insts[alloc_inst..] {
+        for &(_, w) in &inst.writes {
+            later_or_phi.insert(w);
+        }
+    }
+    let mut def_in_alloc = HashMap::new();
+    for (k, inst) in blk.insts[..alloc_inst].iter().enumerate() {
+        for &(_, w) in &inst.writes {
+            def_in_alloc.insert(w, k);
+        }
+    }
+    let mut work = vec![m0];
+    let mut seen_vals = HashSet::new();
+    let mut slice_set = HashSet::new();
+    while let Some(v) = work.pop() {
+        if later_or_phi.contains(&v) {
+            return None;
+        }
+        if !seen_vals.insert(v) {
+            continue;
+        }
+        if let Some(&k) = def_in_alloc.get(&v) {
+            let inst = &blk.insts[k];
+            let name = inst.name();
+            if !matches!(inst.fields, Fields::Sop { .. })
+                || matches!(
+                    name,
+                    "s_getpc_b64" | "s_setreg_imm32_b32" | "s_setreg_b32" | "s_swappc_b64" | "s_version"
+                )
+                || name.starts_with("s_waitcnt")
+                || inst.write(Reg::S(EXEC)).is_some()
+                || inst
+                    .writes
+                    .iter()
+                    .chain(&inst.reads)
+                    .any(|&(r, val)| matches!(r, Reg::S(_)) && is_mask(val))
+            {
+                return None;
+            }
+            for &(r, rv) in &inst.reads {
+                if !matches!(r, Reg::S(c) if c < EXEC || c == crate::ir::M0) {
+                    return None;
+                }
+                work.push(rv);
+            }
+            slice_set.insert(k);
+        }
+    }
+    let mut slice: Vec<usize> = slice_set.into_iter().collect();
+    slice.sort_unstable();
+    let alloc = MeshAlloc {
+        anchor,
+        at_inst: None,
+        alloc_block,
+        slice,
+        m0,
+    };
+    is_workgroup_uniform_scalar(x, &all, index, &alloc).then_some(alloc)
+}
 /// Hardware register (of `s_setreg_b32`) a pixel wave names its packer in
 /// before it waits for the waves it overlaps.
 const POPS_PACKER: u16 = 25;
@@ -584,6 +1239,12 @@ struct Lower<'a> {
     flat: Option<V>,
     /// Mesh: host groups per console group ([`MESH_SPLIT`]), 0 unsplit.
     mesh_split: u32,
+    /// Mesh: dynamic allocation site and scalar `m0` slice (`GS_ALLOC_REQ`).
+    mesh_alloc: Option<MeshAlloc>,
+    /// Mesh: IR sites pre-lowered in the uniform anchor before `alloc_block`.
+    pre_lowered: HashSet<Site>,
+    /// Mesh: clamped runtime `(console_vertices, host_primitives)` from `GS_ALLOC_REQ`.
+    dyn_mesh_counts: Option<(V, V)>,
     /// Mesh: IR blocks whose `s_barrier` is left out.
     no_barrier: HashSet<usize>,
     /// IR blocks whose `s_barrier` not every lane is sure to reach (a lane
@@ -1201,6 +1862,7 @@ impl<'a> Lower<'a> {
             HashSet::new()
         };
         let mut no_barrier = HashSet::new();
+        let mut mesh_alloc = None;
         if let StageIo::Ms(ms) = &x.native.io {
             s.prims = x.prims.clone();
             s.threads = Some([ms.threads, 1, 1]);
@@ -1256,6 +1918,7 @@ impl<'a> Lower<'a> {
                     no_barrier.insert(b);
                 }
             }
+            mesh_alloc = plan_mesh_alloc(x, &index, &idom);
         }
         let mut gs = None;
         if let (StageIo::Gs(g), Some(geometry)) = (&x.native.io, &x.io.geometry) {
@@ -1379,6 +2042,9 @@ impl<'a> Lower<'a> {
             wave_base: None,
             flat: None,
             mesh_split: 0,
+            mesh_alloc,
+            pre_lowered: HashSet::new(),
+            dyn_mesh_counts: None,
             no_barrier,
             fence_only,
             half_outputs: half_outputs(&x.native.io, &x.outputs),
@@ -2142,8 +2808,10 @@ impl<'a> Lower<'a> {
         {
             self.pixel_mask(mask).map_err(|w| unsupported(0, w))?;
         }
-        if let Some(mesh) = self.s.mesh {
-            self.mesh_prologue(mesh).map_err(|w| unsupported(0, w))?;
+        if let Some(mesh) = self.s.mesh
+            && self.mesh_alloc.is_none()
+        {
+            self.mesh_prologue(mesh);
             self.block[order[0]] = Some(self.cur);
         }
         for &b in &order {
@@ -2201,6 +2869,10 @@ impl<'a> Lower<'a> {
             }
             let mut i = 0;
             while i < p.blocks[b].insts.len() {
+                if self.pre_lowered.contains(&(b, i)) {
+                    i += 1;
+                    continue;
+                }
                 if let Some(next) = self.try_global_load_cluster(b, i)? {
                     i = next;
                     continue;
@@ -2218,6 +2890,21 @@ impl<'a> Lower<'a> {
             self.mask_ok = self.mask_data == MaskData::Console;
             if self.lds_meet.as_ref().is_some_and(|(_, meet)| meet[b].1) {
                 self.lds_meeting();
+            }
+            if let Some((alloc_block, m0, slice)) = self
+                .mesh_alloc
+                .as_ref()
+                .filter(|a| a.anchor == b && a.at_inst.is_none())
+                .map(|a| (a.alloc_block, a.m0, a.slice.clone()))
+            {
+                let saved_ir = self.cur_ir;
+                self.cur_ir = alloc_block;
+                for k in slice {
+                    self.inst(alloc_block, k)?;
+                    self.pre_lowered.insert((alloc_block, k));
+                }
+                self.cur_ir = saved_ir;
+                self.emit_dynamic_mesh_counts(m0);
             }
             self.tail[b] = Some(self.cur);
             self.exit(b)?;
@@ -2467,8 +3154,27 @@ impl<'a> Lower<'a> {
         self.load_any_input(id, col)
     }
 
-    /// An input element's channel as declared (16-bit ones as 32-bit floats).
+    /// Loads a native SM 6.2 `half` (`comp == 8`) input element channel.
+    pub(super) fn load_half_input(&mut self, id: usize, col: u8) -> V {
+        let e = &mut self.s.inputs[id];
+        e.usage |= 1 << col;
+        let ty = self.s.f16_ty();
+        let entry = self.s.entry;
+        let args = [
+            self.s.m.i32(id as u32),
+            self.s.m.i32(0),
+            self.s.m.i8(col),
+            self.s.m.undef(self.s.t.i32),
+        ];
+        self.s.op(entry, "loadInput.f16", Attr::ReadNone, ty, 4, &args)
+    }
+
+    /// An input element's channel as declared (`i32` / `f32` / native `half` bits).
     fn load_any_input(&mut self, id: usize, col: u8) -> Val {
+        if self.s.inputs[id].comp == 8 {
+            let h = self.load_half_input(id, col);
+            return Val::I32(self.half_to_i32_low16(h));
+        }
         let e = &mut self.s.inputs[id];
         e.usage |= 1 << col;
         let (int, bit) = (e.comp != 9, e.comp == 1);
@@ -2893,6 +3599,18 @@ impl<'a> Lower<'a> {
             // once (the message has no result to go missing).
             Fields::Sopp { imm } if name == "s_sendmsg" && self.gs.is_some() => {
                 return self.gs_message(*imm, b, i).map_err(|why| unsupported(offset, why));
+            }
+            Fields::Sopp { imm }
+                if name == "s_sendmsg"
+                    && (*imm & 0xF) == GS_ALLOC_REQ
+                    && self
+                        .mesh_alloc
+                        .as_ref()
+                        .is_some_and(|a| a.anchor == b && a.at_inst == Some(i)) =>
+            {
+                let m0 = self.mesh_alloc.as_ref().expect("checked").m0;
+                self.emit_dynamic_mesh_counts(m0);
+                return Ok(());
             }
             Fields::Sopp { .. } => Ok(()),
             Fields::Smem { .. } => self.smem(inst, (b, i)),
