@@ -12,6 +12,7 @@
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
+use egui::emath::TSTransform;
 use egui::epaint::{CornerRadius, Mesh, Shadow};
 use egui::{Align, Align2, Color32, FontId, Key, Layout, Margin, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, pos2, vec2};
 
@@ -1039,17 +1040,23 @@ fn hud_identity_shadowed(ui: &mut egui::Ui, stats: &Stats, shadow_a: f32) {
     }
 }
 
+/// The visual transform that moves and scales one HUD element's drawing around
+/// its `pivot` (its top-left in points), or `None` when the element is at its
+/// built-in slot and size: the old drawing path then runs with no extra scope.
+fn element_scope(element: HudElement, layout: &HudLayout, pivot: Pos2) -> Option<TSTransform> {
+    let value = layout.get(element);
+    (!value.is_identity()).then(|| value.layer_transform(pivot))
+}
+
 /// Draws one F3 HUD element with its per-element layout transform from the F1
 /// editor ([`super::layout`]): the element is moved by its x/y offset and
 /// scaled around its top-left, while its slot in the HUD does not move. An
 /// untouched element draws exactly as it always did (no extra scope).
 fn hud_element<R>(ui: &mut egui::Ui, element: HudElement, layout: &HudLayout, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
-    let value = layout.get(element);
-    if value.is_identity() {
-        return add(ui);
+    match element_scope(element, layout, ui.cursor().min) {
+        Some(transform) => ui.with_visual_transform(transform, add).inner,
+        None => add(ui),
     }
-    let pivot = ui.cursor().min;
-    ui.with_visual_transform(value.layer_transform(pivot), add).inner
 }
 
 /// Layout D (default): Frameless — zero box/border/background, sharp left
@@ -1469,6 +1476,10 @@ fn hud_pill(ui: &mut egui::Ui, stats: &Stats, opacity: f32, show_graph: bool, la
                         ui.spacing_mut().item_spacing.x = 3.0;
                         ui.label(RichText::new(format!("{fps:.0}")).size(15.5).strong().monospace().color(fps_color(fps)));
                         ui.label(RichText::new("FPS").size(9.5).strong().monospace().color(ROSE_TEXT));
+                        // The frame time belongs to the FPS readout: inside its
+                        // group, so moving/scaling FPS takes the milliseconds too.
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        ui.label(RichText::new(format!("{:.1}ms", stats.frame_ms)).size(10.5).monospace().color(SUBTEXT));
                     });
                 });
                 if show_graph {
@@ -1476,7 +1487,6 @@ fn hud_pill(ui: &mut egui::Ui, stats: &Stats, opacity: f32, show_graph: bool, la
                         graph(ui, stats, 60.0, 15.0, false, false);
                     });
                 }
-                ui.label(RichText::new(format!("{:.1}ms", stats.frame_ms)).size(10.5).monospace().color(SUBTEXT));
                 if let Some((used, budget)) = stats.vram_local {
                     let pct = used as f64 * 100.0 / budget.max(1) as f64;
                     hud_element(ui, HudElement::Vram, layout, |ui| {
@@ -8710,6 +8720,97 @@ pub(crate) mod tests {
         assert_eq!(shown_tabs().any(|(t, _)| t == Tab::Achievements), crate::achieve::enabled());
         assert_eq!(shown_tabs().any(|(t, _)| t == Tab::Tunables), crate::live::DEV_MODE.get());
         assert_eq!(shown_tabs().any(|(t, _)| t == Tab::Dev), crate::live::DEV_MODE.get());
+    }
+
+    /// The text shapes one F3 HUD style paints, with their positions in points,
+    /// drawn at a non-default global HUD scale (`pixels_per_point` = 1.5, as
+    /// `VICTORY_OVERLAY_SCALE=1.5` paints it).
+    fn hud_style_texts(style: HudStyle, layout: &HudLayout) -> Vec<(String, Pos2)> {
+        const GLOBAL_SCALE: f32 = 1.5;
+        let ctx = egui::Context::default();
+        apply_style(&ctx);
+        let stats = sample_stats();
+        let mut raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0) / GLOBAL_SCALE)),
+            ..Default::default()
+        };
+        raw.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(GLOBAL_SCALE);
+        let out = ctx.run(raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| match style {
+                HudStyle::Frameless => hud_frameless(ui, &stats, 0.85, true, true, true, layout),
+                HudStyle::Ticker => hud_ticker(ui, &stats, 0.85, true, true, true, layout),
+                HudStyle::Card => hud_card(ui, &stats, 0.85, true, true, true, layout),
+                HudStyle::Pill => hud_pill(ui, &stats, 0.85, true, layout),
+            });
+        });
+        assert_eq!(out.pixels_per_point, GLOBAL_SCALE, "the global HUD scale was not applied");
+        fn collect(shape: &egui::Shape, out: &mut Vec<(String, Pos2)>) {
+            match shape {
+                egui::Shape::Text(text) => out.push((text.galley.job.text.clone(), text.pos)),
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| collect(shape, out)),
+                _ => {}
+            }
+        }
+        let mut texts = Vec::new();
+        for clipped in &out.shapes {
+            collect(&clipped.shape, &mut texts);
+        }
+        texts
+    }
+
+    /// Every position the style paints `text` at (a shadowed text is painted
+    /// more than once).
+    fn text_positions(texts: &[(String, Pos2)], text: &str) -> Vec<Pos2> {
+        texts.iter().filter(|(t, _)| t == text).map(|(_, pos)| *pos).collect()
+    }
+
+    #[test]
+    fn moving_the_fps_element_takes_the_frame_time_with_it_in_every_hud_style() {
+        // The Compact Badge used to draw its frame-time text outside the FPS
+        // group, so moving FPS left the milliseconds behind.
+        let offset = vec2(12.0, -6.0);
+        for style in HudStyle::ALL {
+            let built_in = hud_style_texts(style, &HudLayout::new());
+            let mut layout = HudLayout::new();
+            layout.set(HudElement::Fps, HudElementLayout { offset, scale: 1.0 });
+            let moved = hud_style_texts(style, &layout);
+
+            let frame_time = match style {
+                HudStyle::Pill => "31.8ms",
+                _ => "31.8 ms",
+            };
+            for text in ["FPS", frame_time] {
+                let before = text_positions(&built_in, text);
+                let after = text_positions(&moved, text);
+                assert!(!before.is_empty(), "{style:?} draws no {text:?} text; texts: {built_in:?}");
+                assert_eq!(after.len(), before.len(), "{style:?} paints a different number of {text:?} texts");
+                for (before, after) in before.iter().zip(&after) {
+                    let delta = *after - *before;
+                    assert!(
+                        (delta.x - offset.x).abs() < 1e-3 && (delta.y - offset.y).abs() < 1e-3,
+                        "{style:?}: {text:?} moved by {delta:?}, not {offset:?} (it is outside the FPS group)"
+                    );
+                }
+            }
+            // The rest of the HUD keeps its slot: only the FPS group moves.
+            let vram = |texts: &[(String, Pos2)]| texts.iter().find(|(t, _)| t.starts_with("VRAM")).map(|(_, pos)| *pos);
+            assert_eq!(vram(&built_in), vram(&moved), "{style:?}: VRAM moved with the FPS element");
+        }
+    }
+
+    #[test]
+    fn an_untouched_element_takes_the_old_drawing_path() {
+        let layout = HudLayout::new();
+        let pivot = Pos2::new(40.0, 50.0);
+        for element in HudElement::ALL {
+            assert_eq!(element_scope(element, &layout, pivot), None, "{} took an extra scope", element.key());
+        }
+        // Moving one element scopes only that element; the others stay direct.
+        let mut moved = HudLayout::new();
+        moved.set(HudElement::Gpu, HudElementLayout { offset: vec2(3.0, 4.0), scale: 1.0 });
+        assert_eq!(element_scope(HudElement::Fps, &moved, pivot), None);
+        let transform = element_scope(HudElement::Gpu, &moved, pivot).expect("a moved element must be scoped");
+        assert_eq!(transform.mul_pos(pivot), pivot + vec2(3.0, 4.0));
     }
 
     #[test]
