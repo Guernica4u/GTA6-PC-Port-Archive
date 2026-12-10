@@ -619,20 +619,76 @@ fn a_short_filling_is_looked_at_again_a_few_times() {
 /// wind field), and is 2D when the title names none.
 #[test]
 fn null_uavs_keep_the_titles_dimension() {
-    let d = null_uav_desc(Some(8));
+    let d = null_uav_desc(Some(8), DXGI_FORMAT_R32_UINT);
     assert_eq!(d.ViewDimension, D3D12_UAV_DIMENSION_TEXTURE3D);
     // SAFETY: the member the dimension names.
     assert_eq!(unsafe { d.Anonymous.Texture3D.WSize }, u32::MAX);
-    let d = null_uav_desc(Some(5));
+    let d = null_uav_desc(Some(5), DXGI_FORMAT_R32_UINT);
     assert_eq!(d.ViewDimension, D3D12_UAV_DIMENSION_TEXTURE2DARRAY);
     // SAFETY: the member the dimension names.
     assert_eq!(unsafe { d.Anonymous.Texture2DArray.ArraySize }, 1);
-    let dimension = |d| null_uav_desc(d).ViewDimension;
+    let dimension = |d| null_uav_desc(d, DXGI_FORMAT_R32_UINT).ViewDimension;
     assert_eq!(dimension(Some(2)), D3D12_UAV_DIMENSION_TEXTURE1D);
     assert_eq!(dimension(Some(4)), D3D12_UAV_DIMENSION_TEXTURE2D);
     assert_eq!(dimension(None), D3D12_UAV_DIMENSION_TEXTURE2D);
     // Multisampled UAVs need a cap; they stay 2D.
     assert_eq!(dimension(Some(6)), D3D12_UAV_DIMENSION_TEXTURE2D);
+}
+
+/// A null typed UAV's format is the named DXGI format of the shader's channel
+/// class: `R32_FLOAT` for float and normalized (and typeless, depth) views,
+/// `R32_UINT` for unsigned-integer views, `R32_SINT` for signed-integer ones.
+/// A view of another class under the typed handle is a mismatch GPU-based
+/// validation reports. The dimension stays the title's whichever class, and a
+/// caller that knows no channel type keeps `R32_UINT`, the class null typed
+/// UAVs always had.
+#[test]
+fn null_uavs_match_the_views_channel_class() {
+    let classes = [
+        (DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_FORMAT_R32_FLOAT),
+        (DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R32_FLOAT),
+        (DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R32_FLOAT),
+        (DXGI_FORMAT_R16G16_SNORM, DXGI_FORMAT_R32_FLOAT),
+        (DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_R32_FLOAT),
+        (DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_R32_FLOAT),
+        (DXGI_FORMAT_R32G32_UINT, DXGI_FORMAT_R32_UINT),
+        (DXGI_FORMAT_R8G8B8A8_UINT, DXGI_FORMAT_R32_UINT),
+        (DXGI_FORMAT_R16_UINT, DXGI_FORMAT_R32_UINT),
+        (DXGI_FORMAT_R32G32B32A32_SINT, DXGI_FORMAT_R32_SINT),
+        (DXGI_FORMAT_R16G16_SINT, DXGI_FORMAT_R32_SINT),
+        (DXGI_FORMAT_R8G8B8A8_SINT, DXGI_FORMAT_R32_SINT),
+    ];
+    // 2 is 1D, 3 1D array, 4 2D, 5 2D array, 8 3D (`D3D12_UAV_DIMENSION`);
+    // a title that names none gets 2D.
+    let dimensions = [
+        (Some(2), D3D12_UAV_DIMENSION_TEXTURE1D),
+        (Some(3), D3D12_UAV_DIMENSION_TEXTURE1DARRAY),
+        (Some(4), D3D12_UAV_DIMENSION_TEXTURE2D),
+        (Some(5), D3D12_UAV_DIMENSION_TEXTURE2DARRAY),
+        (Some(8), D3D12_UAV_DIMENSION_TEXTURE3D),
+        (None, D3D12_UAV_DIMENSION_TEXTURE2D),
+    ];
+    for (format, expected) in classes {
+        for (dimension, view_dimension) in dimensions {
+            let d = null_uav_desc(dimension, null_uav_format(Some(format.0 as u32)));
+            assert_eq!(d.Format, expected, "{format:?} {dimension:?}");
+            assert_eq!(d.ViewDimension, view_dimension, "{format:?} {dimension:?}");
+        }
+    }
+    // A caller that knows no channel type (a forgotten view's record, a view
+    // that names no format): the safe default.
+    assert_eq!(null_uav_format(None), DXGI_FORMAT_R32_UINT);
+    assert_eq!(null_uav_format(Some(DXGI_FORMAT_UNKNOWN.0 as u32)), DXGI_FORMAT_R32_UINT);
+    // A live title view's own format and dimension are what its null gets.
+    let mut words = [0u32; 10];
+    (words[0], words[1]) = (DXGI_FORMAT_R32_FLOAT.0 as u32, 8);
+    let view = View::Unordered(0, 0, Some(words));
+    assert_eq!(view_pc_format(&view), Some(DXGI_FORMAT_R32_FLOAT.0 as u32));
+    let d = null_uav_desc(Some(words[1]), null_uav_format(view_pc_format(&view)));
+    assert_eq!(
+        (d.Format, d.ViewDimension),
+        (DXGI_FORMAT_R32_FLOAT, D3D12_UAV_DIMENSION_TEXTURE3D)
+    );
 }
 
 /// What the texture code asks of the spans (levels on demand): where
