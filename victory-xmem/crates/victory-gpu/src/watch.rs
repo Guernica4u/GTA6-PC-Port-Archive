@@ -4312,10 +4312,31 @@ mod tests {
         unsafe { UnmapViewOfFile(view) };
     }
 
+    /// Whether `NtQueryVirtualMemory(MemoryRegionInformationEx)` reports
+    /// placeholder reservations on this host (Windows NT: yes; Wine: no).
+    pub(super) fn placeholder_query_supported() -> bool {
+        static SUPPORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *SUPPORTED.get_or_init(|| {
+            let p = placeholder(1);
+            let supported = super::placeholder(p / BLOCK);
+            // SAFETY: our single placeholder block from `placeholder(1)`.
+            unsafe {
+                VirtualFree(p as *mut _, 0, MEM_RELEASE);
+            }
+            supported
+        })
+    }
+
     /// A hole the kernel is to write is no known hole meanwhile, nor is one
     /// the runtime has begun to change; after that it is again.
     #[test]
     fn what_is_left_alone_is_no_known_hole() {
+        if !placeholder_query_supported() {
+            eprintln!(
+                "skipping placeholder-hole test: host does not report placeholder reservations"
+            );
+            return;
+        }
         let p = placeholder(3);
         let known = |block: usize| published(p + block * BLOCK, p + (block + 1) * BLOCK);
         let ask = || writes(p, p + 3 * BLOCK, true).expect("as a view");
@@ -5426,6 +5447,12 @@ mod many_askers_tests {
     /// allocated there. A hole that is no placeholder's is asked about.
     #[test]
     fn holes_are_known_until_the_runtime_tells() {
+        if !super::tests::placeholder_query_supported() {
+            eprintln!(
+                "skipping placeholder-hole test: host does not report placeholder reservations"
+            );
+            return;
+        }
         use windows_sys::Win32::System::Threading::GetCurrentProcess;
         const BLOCKS: usize = 8;
         // SAFETY (all): a placeholder and a section of our own, which stay.
@@ -5534,6 +5561,12 @@ mod many_askers_tests {
     /// whoever asks after it, and blocks are known by their bits meanwhile.
     #[test]
     fn no_mapping_is_lost_between_askers() {
+        if !super::tests::placeholder_query_supported() {
+            eprintln!(
+                "skipping placeholder-hole test: host does not report placeholder reservations"
+            );
+            return;
+        }
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         use windows_sys::Win32::System::Threading::GetCurrentProcess;
         const BLOCKS: usize = 12;
@@ -5582,22 +5615,25 @@ mod many_askers_tests {
                             let block = t * 3 + round % 3;
                             let to = at + block * PAGE;
                             let (before, _) = writes(at, end, true).expect("a view");
-                            unsafe {
-                                let view = MapViewOfFile3(
-                                    section as _,
-                                    GetCurrentProcess(),
-                                    to as *const _,
-                                    (block * PAGE) as u64,
-                                    PAGE,
-                                    MEM_REPLACE_PLACEHOLDER,
-                                    PAGE_READWRITE,
-                                    std::ptr::null_mut(),
-                                    0,
-                                );
-                                assert_eq!(view.Value as usize, to);
-                                super::title_memory_remapped(to, PAGE);
-                                (to as *mut u8).write_volatile(round as u8);
+                            {
+                                let _changing = super::title_memory_remapping();
+                                unsafe {
+                                    let view = MapViewOfFile3(
+                                        section as _,
+                                        GetCurrentProcess(),
+                                        to as *const _,
+                                        (block * PAGE) as u64,
+                                        PAGE,
+                                        MEM_REPLACE_PLACEHOLDER,
+                                        PAGE_READWRITE,
+                                        std::ptr::null_mut(),
+                                        0,
+                                    );
+                                    assert_eq!(view.Value as usize, to);
+                                    super::title_memory_remapped(to, PAGE);
+                                }
                             }
+                            unsafe { (to as *mut u8).write_volatile(round as u8) };
                             let (mapped, written) = writes(at, end, true).expect("a view");
                             assert!(
                                 number(&written, block) > before,
@@ -5606,19 +5642,22 @@ mod many_askers_tests {
                             unsafe { ((to + 9) as *mut u8).write_volatile(round as u8) };
                             let (again, written) = writes(to, to + PAGE, true).expect("a view");
                             assert!(number(&written, block) > mapped, "written again: not told");
-                            super::title_memory_unmapping(to, PAGE);
-                            unsafe {
-                                let view = MEMORY_MAPPED_VIEW_ADDRESS {
-                                    Value: to as *mut _,
-                                };
-                                assert_ne!(
-                                    UnmapViewOfFile2(
-                                        GetCurrentProcess(),
-                                        view,
-                                        MEM_PRESERVE_PLACEHOLDER
-                                    ),
-                                    0
-                                );
+                            {
+                                let _changing = super::title_memory_remapping();
+                                super::title_memory_unmapping(to, PAGE);
+                                unsafe {
+                                    let view = MEMORY_MAPPED_VIEW_ADDRESS {
+                                        Value: to as *mut _,
+                                    };
+                                    assert_ne!(
+                                        UnmapViewOfFile2(
+                                            GetCurrentProcess(),
+                                            view,
+                                            MEM_PRESERVE_PLACEHOLDER
+                                        ),
+                                        0
+                                    );
+                                }
                             }
                             let _ = again;
                         }

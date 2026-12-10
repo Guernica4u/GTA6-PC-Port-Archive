@@ -335,6 +335,22 @@ class AnalyzeTests(unittest.TestCase):
         self.assertIn("crash", report["flags"])
         self.assertEqual(report["capture"]["title_exit_code"], -1073741819)
 
+    def test_device_hung_exit_code_is_device_removal(self):
+        # 0x887A0006 DXGI_ERROR_DEVICE_HUNG, the code docs/troubleshooting-and-crashes.md lists for a hang.
+        summary = support.make_summary(title_exit_code=-2005270522)
+        code, report, _, _ = self.run_case(summary=summary)
+        self.assertEqual(code, 1)
+        self.assertIn("device_removed", report["flags"])
+        log = support.GOOD_LOG.replace("title exited with 0", "title exited with -2005270522")
+        code, report, _, _ = self.run_case(log_text=log)
+        self.assertIn("device_removed", report["flags"])
+
+    def test_unsupported_is_no_device_removal(self):
+        # 0x887A0004 DXGI_ERROR_UNSUPPORTED was listed in place of DEVICE_HUNG.
+        summary = support.make_summary(title_exit_code=-2005270524)
+        _, report, _, _ = self.run_case(summary=summary)
+        self.assertNotIn("device_removed", report["flags"])
+
     def test_title_exit_code_in_summary_is_device_removal(self):
         summary = support.make_summary(title_exit_code=-2005270523)
         code, report, _, _ = self.run_case(summary=summary)

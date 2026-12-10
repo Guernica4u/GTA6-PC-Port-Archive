@@ -1559,10 +1559,12 @@ mod tests {
             &name,
         )
         .expect("made again");
-        assert!(
-            super::super::library::LOADED.load(Ordering::Relaxed) > loaded,
-            "the mesh pipeline was compiled again instead of loaded from the library"
-        );
+        if super::super::library::available() {
+            assert!(
+                super::super::library::LOADED.load(Ordering::Relaxed) > loaded,
+                "the mesh pipeline was compiled again instead of loaded from the library"
+            );
+        }
     }
 
     fn targets(formats: &[DXGI_FORMAT]) -> D3D12_RT_FORMAT_ARRAY {
@@ -1648,14 +1650,16 @@ mod tests {
         let (root, root_blob) = root_signature(&host.device, &[], &[], false).unwrap();
 
         let mut g = GraphicsState::default();
-        // Subobject 21 (`DEPTH_STENCIL1`) with `DepthBoundsTestEnable = true`,
-        // depth test itself off so only depth bounds gates the draw.
+        // Subobject 21 (`DEPTH_STENCIL1`) with `DepthBoundsTestEnable = true`.
+        // `DepthEnable = true` with `ALWAYS` + `WRITE_MASK_ZERO` keeps standard
+        // depth comparison a no-op while preventing WARP from bypassing the
+        // depth-stencil stage (and skipping depth bounds) when `DepthEnable = false`.
         #[repr(C, align(8))]
         struct Sub21(u32, D3D12_DEPTH_STENCIL_DESC1);
         let sub = Sub21(
             21,
             D3D12_DEPTH_STENCIL_DESC1 {
-                DepthEnable: false.into(),
+                DepthEnable: true.into(),
                 DepthWriteMask: D3D12_DEPTH_WRITE_MASK_ZERO,
                 DepthFunc: D3D12_COMPARISON_FUNC_ALWAYS,
                 DepthBoundsTestEnable: true.into(),
@@ -1699,10 +1703,12 @@ mod tests {
         let loaded = super::super::library::LOADED.load(Ordering::Relaxed);
         graphics_depth_bounds_pipeline(&host.device, &root, &desc, g.depth1(), &name)
             .expect("depth-bounds PSO made again");
-        assert!(
-            super::super::library::LOADED.load(Ordering::Relaxed) > loaded,
-            "the depth-bounds pipeline was compiled again instead of loaded from the library"
-        );
+        if super::super::library::available() {
+            assert!(
+                super::super::library::LOADED.load(Ordering::Relaxed) > loaded,
+                "the depth-bounds pipeline was compiled again instead of loaded from the library"
+            );
+        }
 
         // Execute two draws against a depth buffer cleared to 0.5:
         // 1) bounds [0.6, 1.0] -> rejected (target stays 0)

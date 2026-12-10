@@ -465,6 +465,13 @@ fn library() -> Option<&'static Library> {
         .as_ref()
 }
 
+/// Whether the host adapter supports `ID3D12PipelineLibrary` (hardware GPUs:
+/// yes; Microsoft WARP software adapter: typically no).
+#[cfg(test)]
+pub(crate) fn available() -> bool {
+    library().is_some()
+}
+
 fn create_native_library(
     device: &ID3D12Device1,
     bytes: &[u8],
@@ -656,6 +663,14 @@ pub(crate) fn pipeline(
             if n.is_power_of_two() {
                 tracing::warn!(n, "pipeline cache writer full; live pipeline kept");
             }
+        }
+    } else {
+        // No cache directory configured (e.g. unit tests): store directly in
+        // the in-memory library so subsequent loads find it.
+        let _call = call("store", name);
+        // SAFETY: live library, NUL-terminated wide name, and live PSO.
+        if unsafe { library.library.StorePipeline(PCWSTR(wide.as_ptr()), &pso) }.is_ok() {
+            library.added.fetch_add(1, Ordering::Relaxed);
         }
     }
     Ok(pso)

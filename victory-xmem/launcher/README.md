@@ -36,6 +36,24 @@ Launch from your desktop application menu as **Xmemlauncher**, or from a termina
 flatpak run --user io.github.tim_van_oudheusden.Xmemlauncher
 ```
 
+### Instant Play (`--play`)
+
+To boot straight into the game without opening the launcher window (for terminal shortcuts, desktop quick actions, or Steam Non-Steam Game launch options), pass `--play` (or `-p`):
+
+```sh
+flatpak run --user io.github.tim_van_oudheusden.Xmemlauncher --play
+```
+
+This bypasses GTK startup completely and runs `./run.sh play` on the host using your saved repository path, Gamescope wrapper settings, and Nix shell from `~/.config/xmemlauncher/launcher.json`. Right-clicking **Xmemlauncher** in your desktop app grid/dock also offers **Play VIctory Immediately**.
+
+Optional companion flags with `--play`:
+
+- `--run-stale` — start the existing `victory.exe` even if it predates `HEAD` (`RUN_STALE=1`).
+- `--no-gamescope` — bypass saved Gamescope settings for this launch (useful inside Steam Gaming Mode).
+- `--repo /path/to/VIctory-xmem` — use a specific checkout instead of the saved path.
+- `--dry-run` — print the resolved host command and exit without launching.
+- Trailing `KEY=VALUE` arguments (for example `MUTE=1` or `CONSOLE=series-s`) are forwarded straight to `./run.sh play`.
+
 ## Features
 
 1. **Play, Stop, Branch Switching, Version Rollback & Setup Checks (`Play & Status`)**
