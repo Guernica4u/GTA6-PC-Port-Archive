@@ -2730,6 +2730,10 @@ pub(super) enum PreludeItem {
     Plan(PreludePlan),
     Parked(rec::ParkedBarriers),
     WaitForAll,
+    /// Narrowed barrier before a coalesced mid-batch `pre_sync` card copy
+    /// (`CopyBufferRegion` / compute `SCATTER`): waits for prior shader/copy
+    /// work without draining unrelated render-target/depth/ROP stages.
+    SyncBeforeCopy,
 }
 
 /// One or more consecutive preludes and omitted barrier-only lists merged into
@@ -2843,6 +2847,23 @@ impl PreludeBatch {
                     PreludeItem::WaitForAll => {
                         acc.push_wait_for_all(host, list, list7.as_ref());
                     }
+                    PreludeItem::SyncBeforeCopy => {
+                        use crate::list::groups::{Scopes, access, sync};
+                        if let Some(l7) = list7.as_ref() {
+                            acc.push_global(
+                                list,
+                                Some(l7),
+                                Scopes {
+                                    sync_before: sync::ALL_SHADING | sync::COPY | sync::INDEX_INPUT | sync::EXECUTE_INDIRECT,
+                                    sync_after: sync::COPY | sync::COMPUTE_SHADING,
+                                    access_before: access::COMMON,
+                                    access_after: access::COMMON,
+                                },
+                            );
+                        } else {
+                            acc.push_wait_for_all(host, list, None);
+                        }
+                    }
                 }
             }
             if !acc.is_empty() {
@@ -2943,6 +2964,27 @@ impl PreludeBatch {
                             AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
                         };
                         if !rec.global(&all) {
+                            place::wait_for_all(host, rec.list_for_query());
+                        }
+                    }
+                    PreludeItem::SyncBeforeCopy => {
+                        if let Some(t) = timer {
+                            t.mark(rec.quiet(), "prelude_sync_copy");
+                        }
+                        let sync_copy = D3D12_GLOBAL_BARRIER {
+                            SyncBefore: D3D12_BARRIER_SYNC(
+                                D3D12_BARRIER_SYNC_ALL_SHADING.0
+                                    | D3D12_BARRIER_SYNC_COPY.0
+                                    | D3D12_BARRIER_SYNC_INDEX_INPUT.0
+                                    | D3D12_BARRIER_SYNC_EXECUTE_INDIRECT.0,
+                            ),
+                            SyncAfter: D3D12_BARRIER_SYNC(
+                                D3D12_BARRIER_SYNC_COPY.0 | D3D12_BARRIER_SYNC_COMPUTE_SHADING.0,
+                            ),
+                            AccessBefore: D3D12_BARRIER_ACCESS_COMMON,
+                            AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
+                        };
+                        if !rec.global(&sync_copy) {
                             place::wait_for_all(host, rec.list_for_query());
                         }
                     }
@@ -6730,10 +6772,11 @@ impl Host {
                     let mut transitioned = Vec::new();
                     let drawing_for_upq = (!defer_sync).then_some(&self.queue);
                     if let Some(own) = &own {
-                        // With `upq`: the submission's own memory (the PC's)
+                        // With `upq`: the submission's own memory (when in PC RAM)
                         // comes whole into a buffer of ours in the card's on
-                        // the copy queue; the sends come from there.
-                        if looks.is_none() && upq::on() {
+                        // the copy queue; the sends come from there. Skip the
+                        // bounce copy when `own` already lives in ReBAR VRAM.
+                        if looks.is_none() && upq::on() && !own.on_card() {
                             let (memory, used) = own.source();
                             if let Some((slot, wait)) = upq::send_with_wait(self, drawing_for_upq, &[(memory, 0, memory, used)], |_, _, _| {}) {
                                 up = Some(slot);
@@ -8543,6 +8586,7 @@ impl Host {
             None => runs,
         };
         let shift = usize::from(own.is_some());
+        let needs_full_wait = parts.first().is_some_and(|&(_, w)| w);
         let waited_parts: Vec<usize> = parts.iter().filter(|&&(_, w)| w).map(|&(n, _)| n + shift).collect();
         let parts: Vec<usize> = parts.iter().map(|&(n, _)| n + shift).collect();
         stage.next("submit: the sweep");
@@ -8838,6 +8882,16 @@ impl Host {
             for item in items {
                 match item {
                     PreludeItem::WaitForAll => stages = 0,
+                    PreludeItem::SyncBeforeCopy => {
+                        use crate::list::groups::{Scopes, access, sync};
+                        let g = Scopes {
+                            sync_before: sync::ALL_SHADING | sync::COPY | sync::INDEX_INPUT | sync::EXECUTE_INDIRECT,
+                            sync_after: sync::COPY | sync::COMPUTE_SHADING,
+                            access_before: access::COMMON,
+                            access_after: access::COMMON,
+                        };
+                        stages = rec::advance_stage_state_on_global(stages, g) & rec::STAGE_ALL;
+                    }
                     PreludeItem::Parked(p) => {
                         if rec::has_null_uav(&p.legacy) {
                             stages = 0;
@@ -9306,6 +9360,7 @@ impl Host {
                     mid_syncs: Vec::new(),
                     tail_closes,
                     tail_can_fuse,
+                    needs_full_wait,
                     lists,
                     cuts,
                     submission: this_submission,
@@ -12449,6 +12504,69 @@ impl Host {
             Ok(()) => Some((buffer?, data.cast())),
             Err(e) => {
                 tracing::warn!(error = %e, size, "no buffer in card memory the CPU maps");
+                None
+            }
+        }
+    }
+
+    /// [`Host::mapped_card_buffer`] that starts resident (no synchronous
+    /// `MakeResident` / residency tracking overhead) for pooled write-once
+    /// scratch and small submission upload buffers.
+    #[track_caller]
+    pub(crate) fn later_mapped_card_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        let caller = std::panic::Location::caller();
+        if !self.mapped_card_memory() {
+            return None;
+        }
+        MADE[4].fetch_add(1, Ordering::Relaxed);
+        MADE[5].fetch_add(size, Ordering::Relaxed);
+        let heap = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_GPU_UPLOAD,
+            ..Default::default()
+        };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: size.max(1),
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: D3D12_RESOURCE_FLAG_NONE,
+            ..Default::default()
+        };
+        let mut buffer: Option<ID3D12Resource> = None;
+        let mut data = std::ptr::null_mut();
+        // SAFETY: plain creation and persistent mapping of a read-only GPU upload buffer.
+        let made = unsafe {
+            self.device
+                .CreateCommittedResource(
+                    &heap,
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc,
+                    D3D12_RESOURCE_STATE_COMMON,
+                    None,
+                    &mut buffer,
+                )
+                .and_then(|()| {
+                    let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
+                    b.Map(0, None, Some(&mut data))
+                })
+        };
+        if made.is_ok()
+            && let Some(b) = &buffer
+        {
+            crate::ledger::note(b, crate::ledger::slot_at("mapped card buffers", caller, true), crate::ledger::buffer_bytes(size), || {
+                format!("a mapped card buffer of {} KB", size >> 10)
+            });
+        }
+        match made {
+            Ok(()) => Some((buffer?, data.cast())),
+            Err(e) => {
+                tracing::warn!(error = %e, size, "no later mapped card buffer");
                 None
             }
         }

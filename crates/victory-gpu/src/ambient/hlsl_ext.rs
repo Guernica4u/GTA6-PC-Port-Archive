@@ -3066,6 +3066,9 @@ float raymiss_hi3(uint2 gtid) {
     return m3;
 }
 
+#if defined(SM66) && defined(HAS_WAVE64)
+[WaveSize(64)]
+#endif
 [RootSignature(RS_EXT)]
 [numthreads(8, 8, 1)]
 void bound_raymiss(uint3 at : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_GroupIndex) {
@@ -3080,6 +3083,9 @@ void bound_raymiss(uint3 at : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3
     float z = miss_px ? depth.Load(int3(p_clamped, 0)) : 1000.0;
     bool active = miss_px && ok1(z) && z > 0.01 && z <= 900.0;
 
+#if defined(SM66) && defined(HAS_WAVE64)
+    if (!WaveActiveAnyTrue(active)) return;
+#else
     if (gi == 0u) {
         gs_rany_active = 0u;
     }
@@ -3089,6 +3095,7 @@ void bound_raymiss(uint3 at : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3
     }
     GroupMemoryBarrierWithGroupSync();
     if (gs_rany_active == 0u) return;
+#endif
 
     bool is_glass = (extra_u & 3u) == 1u;
     if (gi < BANDS) gs_rbands[gi] = sky[PX * PY + gi];
@@ -3105,29 +3112,52 @@ void bound_raymiss(uint3 at : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint3
     } else if (gi == 36u) {
         gs_rcf = decode_view288(view_buf);
     } else if (gi == 37u) {
-        gs_rroom_base = room_bounce_base();
-        float4 day = daylight_reference();
-        gs_rfirefly_cap = day.w > 0.0 ? clamp(8.0 * day.w, 10.0, 40.0) : 32.0;
+        float4 meta_c = sky[FRAME_CACHE_META];
+        if (meta_c.y == 1.0) {
+            gs_rroom_base = sky[FRAME_CACHE_ROOM].rgb;
+            float day_w = sky[FRAME_CACHE_DAY].w;
+            gs_rfirefly_cap = day_w > 0.0 ? clamp(8.0 * day_w, 10.0, 40.0) : 32.0;
+        } else {
+            gs_rroom_base = room_bounce_base();
+            float4 day = daylight_reference();
+            gs_rfirefly_cap = day.w > 0.0 ? clamp(8.0 * day.w, 10.0, 40.0) : 32.0;
+        }
     } else if (gi == 38u) {
         int2 c_mid = int2(((float2(gid.xy) * 8.0 + 4.0) / size) * float2(CACHED_W, CACHED_H));
         gs_rzone_flags = is_glass ? 0u : zone_flags_3x3(c_mid);
     } else if (gi == 39u) {
-        float clear = 0, counted = 0;
-        [unroll] for (uint band = 0u; band < BANDS; band++) {
-            float4 bd = sky[PX * PY + band];
-            clear += max(bd.x, 0.0) * bd.y;
-            counted += bd.y;
+        float4 sky_c = sky[FRAME_CACHE_SKY];
+        float sky_open_v;
+        if (sky_c.y == 1.0) {
+            sky_open_v = sky_c.x;
+        } else {
+            float clear = 0, counted = 0;
+            [unroll] for (uint band = 0u; band < BANDS; band++) {
+                float4 bd = sky[PX * PY + band];
+                clear += max(bd.x, 0.0) * bd.y;
+                counted += bd.y;
+            }
+            sky_open_v = smoothstep(0.03, 0.15, clear / max(counted, 1.0));
         }
-        gs_rsky_open = smoothstep(0.03, 0.15, clear / max(counted, 1.0));
-        float gt = title_light();
-        float inv_shown = rcp(max(dot(cells[CELLS].rgb, LUMA), 1e-6));
-        float4 sp = sky_probe_mean();
-        float inv_pe = sp.w > 0.0 ? rcp(max(energy(sp.rgb), 1e-6)) : 0.0;
+        gs_rsky_open = sky_open_v;
+        float4 meta_c = sky[FRAME_CACHE_META];
+        float gt, inv_shown, inv_pe;
+        if (meta_c.y == 1.0) {
+            gt = meta_c.x;
+            float4 mc = sky[FRAME_CACHE_MISC];
+            inv_shown = mc.z;
+            inv_pe = mc.w;
+        } else {
+            gt = title_light();
+            inv_shown = rcp(max(dot(cells[CELLS].rgb, LUMA), 1e-6));
+            float4 sp = sky_probe_mean();
+            inv_pe = sp.w > 0.0 ? rcp(max(energy(sp.rgb), 1e-6)) : 0.0;
+        }
         gs_rtitle = gt;
         gs_rinv_shown = inv_shown;
         gs_rinv_probe_e = inv_pe;
         float gl = inv_pe > 0.0 ? smoothstep(LIT_FROM, LIT_TO, gt * inv_pe) : 1.0;
-        gs_rglobal_open = max(gl * gs_rsky_open, gl * smoothstep(OUT_FROM, OUT_TO, gt * inv_shown));
+        gs_rglobal_open = max(gl * sky_open_v, gl * smoothstep(OUT_FROM, OUT_TO, gt * inv_shown));
     }
     GroupMemoryBarrierWithGroupSync();
     if (!active) return;

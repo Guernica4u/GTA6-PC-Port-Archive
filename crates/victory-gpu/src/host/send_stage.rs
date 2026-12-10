@@ -171,6 +171,10 @@ pub(super) struct Job {
     /// True when `tail_closes.last()` is the exact final list in `lists` and
     /// can safely absorb a coalesced next job's leading prelude batch.
     pub(super) tail_can_fuse: bool,
+    /// True when a title memory-value wait preceded this submission's first
+    /// part, requiring a full `WaitForAll` drain if coalesced behind an earlier
+    /// graphics job.
+    pub(super) needs_full_wait: bool,
     pub(super) lists: Vec<Option<ID3D12CommandList>>,
     /// Where a part begins in `lists`: each goes in a call of its own.
     pub(super) cuts: Vec<usize>,
@@ -597,8 +601,10 @@ impl Job {
             && self.lists.len() + next.lists.len() + usize::from(next.pre_sync.as_ref().is_some_and(|p| p.sync.is_some())) <= 192
     }
 
-    /// Merges compatible `GRAPHICS` job `next` into `self`, inserting a
-    /// `WaitForAll` barrier at the submission boundary and fusing `next`'s
+    /// Merges compatible `GRAPHICS` job `next` into `self`, inserting only the
+    /// minimal boundary barrier needed (`WaitForAll` if a title wait preceded
+    /// `next`, narrowed `SyncBeforeCopy` if `next` runs a mid-batch card copy,
+    /// or none for clean back-to-back graphics lists) and fusing `next`'s
     /// leading prelude (or clean `pre_sync.sync` + leading prelude) cleanly.
     fn merge_graphics_next(
         &mut self,
@@ -615,24 +621,36 @@ impl Job {
         }
         extra_heaps.push(next.heaps);
         let has_sync = next_sync.is_some();
+        let mut boundary = if next.needs_full_wait {
+            Some(super::PreludeItem::WaitForAll)
+        } else if has_sync {
+            Some(super::PreludeItem::SyncBeforeCopy)
+        } else {
+            None
+        };
         let fused_on_tail = if self.tail_can_fuse
             && let Some(tc) = self.tail_closes.last_mut()
         {
-            let batch = tc.batch.get_or_insert_with(|| super::PreludeBatch { items: Vec::new() });
-            batch.items.push(super::PreludeItem::WaitForAll);
-            if !has_sync && next.preludes.first().is_some_and(|&(idx, _)| idx == 0) {
-                let (_, batch0) = next.preludes.remove(0);
-                next.lists.remove(0);
-                for (idx, _) in &mut next.preludes {
-                    *idx -= 1;
+            let has_leading_prelude = !has_sync && next.preludes.first().is_some_and(|&(idx, _)| idx == 0);
+            if boundary.is_some() || has_leading_prelude {
+                let batch = tc.batch.get_or_insert_with(|| super::PreludeBatch { items: Vec::new() });
+                if let Some(b) = boundary.take() {
+                    batch.items.push(b);
                 }
-                for (idx, _, _) in &mut next.mid_syncs {
-                    *idx -= 1;
+                if has_leading_prelude {
+                    let (_, batch0) = next.preludes.remove(0);
+                    next.lists.remove(0);
+                    for (idx, _) in &mut next.preludes {
+                        *idx -= 1;
+                    }
+                    for (idx, _, _) in &mut next.mid_syncs {
+                        *idx -= 1;
+                    }
+                    for cut in &mut next.cuts {
+                        *cut = cut.saturating_sub(1);
+                    }
+                    batch.items.extend(batch0.items);
                 }
-                for cut in &mut next.cuts {
-                    *cut = cut.saturating_sub(1);
-                }
-                batch.items.extend(batch0.items);
             }
             true
         } else {
@@ -659,7 +677,9 @@ impl Job {
                 }
             }
             next.mid_syncs.insert(0, (0, sync, fused_prelude0));
-            if !fused_on_tail {
+            if !fused_on_tail
+                && let Some(b) = boundary.take()
+            {
                 next.lists.insert(0, None);
                 for (idx, _) in &mut next.preludes {
                     *idx += 1;
@@ -670,16 +690,15 @@ impl Job {
                 for cut in &mut next.cuts {
                     *cut += 1;
                 }
-                next.preludes.insert(
-                    0,
-                    (0, super::PreludeBatch { items: vec![super::PreludeItem::WaitForAll] }),
-                );
+                next.preludes.insert(0, (0, super::PreludeBatch { items: vec![b] }));
             }
-        } else if !fused_on_tail {
+        } else if !fused_on_tail
+            && let Some(b) = boundary.take()
+        {
             if let Some((idx, batch0)) = next.preludes.first_mut()
                 && *idx == 0
             {
-                batch0.items.insert(0, super::PreludeItem::WaitForAll);
+                batch0.items.insert(0, b);
             } else {
                 next.lists.insert(0, None);
                 for (idx, _) in &mut next.preludes {
@@ -691,10 +710,7 @@ impl Job {
                 for cut in &mut next.cuts {
                     *cut += 1;
                 }
-                next.preludes.insert(
-                    0,
-                    (0, super::PreludeBatch { items: vec![super::PreludeItem::WaitForAll] }),
-                );
+                next.preludes.insert(0, (0, super::PreludeBatch { items: vec![b] }));
             }
         }
         let offset = self.lists.len();
@@ -780,6 +796,7 @@ fn prepare(
         mid_syncs,
         tail_closes,
         tail_can_fuse: _,
+        needs_full_wait: _,
         mut lists,
         cuts,
         submission,
@@ -1398,6 +1415,7 @@ mod tests {
             mid_syncs: Vec::new(),
             tail_closes: Vec::new(),
             tail_can_fuse: false,
+            needs_full_wait: false,
             lists: (0..lists_n).map(|_| None).collect(),
             cuts: Vec::new(),
             submission,
@@ -1448,12 +1466,13 @@ mod tests {
         let mut extra_sent_as = 0u64;
         job_a.merge_graphics_next(job_b, &mut extra_heaps, &mut extra_sent_as);
 
-        // `job_b.lists[0]` (the leading prelude placeholder) was fused onto `job_a.tail_closes[0]`.
+        // `job_b.lists[0]` (the leading prelude placeholder) was fused onto `job_a.tail_closes[0]`
+        // without injecting a synthetic `WaitForAll` because `job_b.needs_full_wait == false`.
         assert_eq!(job_a.lists.len(), 3);
         assert_eq!(job_a.preludes.len(), 1);
         assert_eq!(job_a.preludes[0].0, 2); // shifted: (2 - 1) + 1 = 2
         assert_eq!(job_a.cuts, vec![2]);
-        assert_eq!(job_a.tail_closes[0].batch.as_ref().unwrap().items.len(), 2);
+        assert_eq!(job_a.tail_closes[0].batch.as_ref().unwrap().items.len(), 1);
         assert_eq!(job_a.submission, 11);
         assert_eq!(job_a.value, 101);
         assert_eq!(job_a.ahead_seq, 11);
@@ -1495,9 +1514,18 @@ mod tests {
         assert_eq!(extra_sent_as, 78);
         assert_eq!(job_a.mid_syncs.len(), 1);
         assert!(job_a.mid_syncs[0].2.is_some());
-        // Leading `WaitForAll` prelude was inserted before `mid_syncs[0]` because `job_a.tail_can_fuse` was false.
+        // Leading `SyncBeforeCopy` prelude was inserted before `mid_syncs[0]` because `job_a.tail_can_fuse` was false.
         assert_eq!(job_a.preludes.len(), 2);
         assert_eq!(job_a.mid_syncs[0].0, job_a.preludes[1].0 + 1);
+        // Verify recording `SyncBeforeCopy` onto a real D3D12 command list closes cleanly under debug layer.
+        let test_list = host.new_list().unwrap();
+        let sync_batch = super::super::PreludeBatch {
+            items: vec![super::super::PreludeItem::SyncBeforeCopy],
+        };
+        unsafe {
+            sync_batch.record_onto_rec(host, &test_list.list, None, &mut |_| {});
+            test_list.list.close().expect("SyncBeforeCopy barrier must be valid on ID3D12GraphicsCommandList7");
+        }
 
         let alloc2: ID3D12CommandAllocator =
             unsafe { host.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) }.unwrap();

@@ -1161,12 +1161,6 @@ impl Batch {
             let ranges: Vec<(usize, usize)> = work.iter().filter(|r| r.0.asked_ahead()).map(|r| (r.1, r.2)).collect();
             crate::watch::ask_ahead(&ranges);
         }
-        let _soft_preguarded = if work.len() > 1 {
-            let sr: Vec<(usize, usize)> = work.iter().filter(|r| crate::soft::any(r.1, r.2)).map(|r| (r.1, r.2)).collect();
-            (!sr.is_empty()).then(|| crate::soft::guard_views_ranges_scoped(&sr))
-        } else {
-            None
-        };
         #[cfg(feature = "diagnostics")]
         FLUSHES[3].fetch_add(work.len() as u64, Ordering::Relaxed);
         if longest_first_on() && work.len() > 2 {

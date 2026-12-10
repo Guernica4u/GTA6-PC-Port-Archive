@@ -673,6 +673,7 @@ struct Pass {
     mirror_ext: ID3D12PipelineState,
     mirror_ext_ro: Option<ID3D12PipelineState>,
     raymiss: ID3D12PipelineState,
+    raymiss_ro: Option<ID3D12PipelineState>,
     alpha_ext: ID3D12PipelineState,
     alpha_ext_ro: Option<ID3D12PipelineState>,
     air_ext: ID3D12PipelineState,
@@ -921,18 +922,19 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
             Ok((r, [p])) => (Some(r), Some(p)),
             Err(_) => (None, None),
         };
-    let (ext_ro_all_root, raise_ext_ro_stats, mirror_ext_ro, alpha_ext_ro, air_ext_ro) = match pipelines_from(
+    let (ext_ro_all_root, raise_ext_ro_stats, mirror_ext_ro, raymiss_ro, alpha_ext_ro, air_ext_ro) = match pipelines_from(
         device,
         SOURCE_EXT,
         [
             ("RAISE_EXT\n#define RO_READERS\n#define RO_STATS", s!("raise_ext")),
             ("MIRROR_EXT\n#define RO_READERS\n#define RO_STATS", s!("mirror_ext")),
+            ("RAYMISS\n#define RO_READERS\n#define RO_STATS", s!("bound_raymiss")),
             ("ALPHA_EXT\n#define RO_READERS\n#define RO_STATS", s!("bound_alpha_ext")),
             ("AIR_EXT\n#define RO_READERS\n#define RO_STATS", s!("clear_air_ext")),
         ],
     ) {
-        Ok((r, [ra, mi, al, ai])) => (Some(r), Some(ra), Some(mi), Some(al), Some(ai)),
-        Err(_) => (None, None, None, None, None),
+        Ok((r, [ra, mi, rm, al, ai])) => (Some(r), Some(ra), Some(mi), Some(rm), Some(al), Some(ai)),
+        Err(_) => (None, None, None, None, None, None),
     };
     let (ext_ro_gather_root, gather_ext_ro) =
         match pipelines_from(device, SOURCE_EXT, [("GATHER_EXT\n#define RO_GATHER", s!("gather_ext"))]) {
@@ -966,6 +968,7 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
         mirror_ext,
         mirror_ext_ro,
         raymiss,
+        raymiss_ro,
         alpha_ext,
         alpha_ext_ro,
         air_ext,
@@ -1008,12 +1011,14 @@ pub(crate) fn probe_buffers() -> Option<(ID3D12Resource, ID3D12Resource)> {
 /// Enhanced global barrier ordering compute UAV writes and read-only SRV reads
 /// across ambient passes without stalling graphics or copy queues, and
 /// coalescing with adjacent title enhanced global barriers in [`Rec`].
+/// Narrowed enhanced compute UAV-producer global barrier: `AccessBefore` is
+/// strictly `UNORDERED_ACCESS` (avoiding unnecessary compute SRV cache flushes
+/// on read-only title textures and allowing `Rec::uav_global_subsumed` /
+/// `narrow_sync_before` to fold redundant adjacent barriers).
 const AMBIENT_CS_UAV_GLOBAL: D3D12_GLOBAL_BARRIER = D3D12_GLOBAL_BARRIER {
     SyncBefore: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
     SyncAfter: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
-    AccessBefore: D3D12_BARRIER_ACCESS(
-        D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 | D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0,
-    ),
+    AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
     AccessAfter: D3D12_BARRIER_ACCESS(
         D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 | D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0,
     ),
@@ -1047,9 +1052,7 @@ fn uav_buf_barriers(list: &crate::host::rec::Rec, resources: &[&ID3D12Resource])
             let bar = D3D12_BUFFER_BARRIER {
                 SyncBefore: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
                 SyncAfter: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
-                AccessBefore: D3D12_BARRIER_ACCESS(
-                    D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 | D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0,
-                ),
+                AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
                 AccessAfter: D3D12_BARRIER_ACCESS(
                     D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 | D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0,
                 ),
@@ -1068,6 +1071,31 @@ fn uav_buf_barriers(list: &crate::host::rec::Rec, resources: &[&ID3D12Resource])
         }
     }
     uav_barriers(list, resources);
+}
+
+/// Targeted enhanced WAR (`SRV|UAV -> UAV`) barrier on internal `Pass` buffers
+/// before writing them after an `RO_SRV` reader pass (`raise_ext_ro` / `mirror_ext_ro`).
+fn war_buf_barriers(list: &crate::host::rec::Rec, resources: &[&ID3D12Resource]) {
+    if resources.is_empty() || !(crate::list::enhanced() && list.has_enhanced()) {
+        return;
+    }
+    for &res in resources {
+        // SAFETY: every internal `Pass` buffer lives for `'static`.
+        let p = unsafe { std::mem::transmute_copy::<ID3D12Resource, ID3D12Resource>(res) };
+        let bar = D3D12_BUFFER_BARRIER {
+            SyncBefore: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+            SyncAfter: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+            AccessBefore: D3D12_BARRIER_ACCESS(
+                D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0 | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0,
+            ),
+            AccessAfter: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+            pResource: std::mem::ManuallyDrop::new(Some(p)),
+            Offset: 0,
+            Size: u64::MAX,
+        };
+        // SAFETY: open list; internal `'static` `Pass` buffer.
+        let _ = unsafe { list.buffer_barrier(bar) };
+    }
 }
 
 fn uav_barriers(list: &crate::host::rec::Rec, resources: &[&ID3D12Resource]) {
@@ -1455,8 +1483,16 @@ pub fn after(list: &HostList, role: Role, views: &Views) -> bool {
                     } else {
                         sync_uavs(l, img_res, None, &[]);
                     }
-                    bind_ext(&words, views.depth, meta, view_buf, views.image, views.image);
-                    dispatch(&pass.raymiss, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
+                    if use_ro_srv
+                        && let (Some(ro_root), Some(ro_pso)) =
+                            (pass.ext_ro_all_root.as_ref(), pass.raymiss_ro.as_ref())
+                    {
+                        bind_ext_ro(ro_root, true, &words, views.depth, meta, view_buf, views.image, views.image);
+                        dispatch(ro_pso, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
+                    } else {
+                        bind_ext(&words, views.depth, meta, view_buf, views.image, views.image);
+                        dispatch(&pass.raymiss, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
+                    }
                     sync_uavs(l, img_res, None, &[]);
                 } else if views.probe.is_some() {
                     uav_buf_barriers(l, &[&pass.stats]);
@@ -1876,6 +1912,12 @@ pub fn after(list: &HostList, role: Role, views: &Views) -> bool {
                     let probe_ran = reflect_skylit && !PROBE_SAMPLED.swap(false, Ordering::Relaxed);
                     if need_sky || probe_ran {
                         list.time_pipeline("ambient_reflect_prep");
+                        match (need_sky, probe_ran) {
+                            (true, true) => war_buf_barriers(l, &[&pass.skies, &pass.stats]),
+                            (true, false) => war_buf_barriers(l, &[&pass.skies]),
+                            (false, true) => war_buf_barriers(l, &[&pass.stats]),
+                            (false, false) => {}
+                        }
                         bind_main();
                         if need_sky {
                             dispatch(&pass.sky_bands, 1, 1, 1);

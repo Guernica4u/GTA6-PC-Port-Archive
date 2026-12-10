@@ -111,6 +111,8 @@ pub(super) struct Memory {
     buffer: ID3D12Resource,
     data: usize,
     size: u64,
+    /// True when backed by a ReBAR `D3D12_HEAP_TYPE_GPU_UPLOAD` buffer in VRAM.
+    on_card: bool,
     /// When its submission came back (`crate::host::now_ms`).
     used: u64,
 }
@@ -118,8 +120,14 @@ pub(super) struct Memory {
 // SAFETY: a D3D12 object (free-threaded) and its mapping, with one owner.
 unsafe impl Send for Memory {}
 
-/// What submissions that have run gave back.
+/// What submissions that have run gave back (System RAM / global `on_card`).
 static SPARE: Mutex<Vec<Memory>> = Mutex::new(Vec::new());
+/// Dedicated compact ReBAR pool for small/medium submissions (`<= HYBRID_BAR_MAX`)
+/// so `< 256 KiB` uploads avoid Graphics-Queue PCIe reads and `256–512 KiB`
+/// uploads avoid Copy-Queue bounce + fence stalls without slowing large bursts.
+static SPARE_BAR: Mutex<Vec<Memory>> = Mutex::new(Vec::new());
+const HYBRID_BAR_MAX: u64 = 512 << 10;
+const HYBRID_BAR_KEPT: u64 = 32 << 20;
 
 /// At most this much is kept (of the card's memory, with [`on_card`]).
 fn kept() -> u64 {
@@ -139,6 +147,33 @@ fn on_card() -> bool {
 }
 
 fn memory(host: &Host, size: u64) -> Option<Memory> {
+    if !on_card() && size <= HYBRID_BAR_MAX && host.mapped_card_memory() {
+        {
+            let mut spare = SPARE_BAR.lock().unwrap_or_else(|e| e.into_inner());
+            let fit = spare
+                .iter()
+                .enumerate()
+                .filter(|(_, m)| m.size >= size)
+                .min_by_key(|(_, m)| m.size)
+                .map(|(i, _)| i);
+            if let Some(i) = fit {
+                return Some(spare.swap_remove(i));
+            }
+        }
+        let alloc = size.max(64 << 10).next_power_of_two();
+        if crate::shadow::mapped_vram_ok(host, alloc)
+            && let Some((buffer, data)) = host.later_mapped_card_buffer(alloc)
+        {
+            name(&buffer, || "bytes a submission sends up (ReBAR)".into());
+            return Some(Memory {
+                buffer,
+                data: data as usize,
+                size: alloc,
+                on_card: true,
+                used: 0,
+            });
+        }
+    }
     {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
         let fit = spare.iter().enumerate().filter(|(_, m)| m.size >= size).min_by_key(|(_, m)| m.size).map(|(i, _)| i);
@@ -150,6 +185,7 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
     // submissions send differs from frame to frame.
     let size = size.max(8 << 20).next_power_of_two();
     let mapped = if on_card() { host.mapped_card_buffer(size, false) } else { None };
+    let is_card = mapped.is_some();
     let (buffer, data) = match mapped {
         Some(made) => made,
         None => host.later_upload_buffer(size)?,
@@ -159,6 +195,7 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
         buffer,
         data: data as usize,
         size,
+        on_card: is_card,
         used: 0,
     })
 }
@@ -166,6 +203,15 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
 /// The submission has run.
 pub(super) fn give_back(mut memory: Memory) {
     memory.used = super::now_ms();
+    if memory.on_card && !on_card() {
+        let mut spare = SPARE_BAR.lock().unwrap_or_else(|e| e.into_inner());
+        spare.push(memory);
+        spare.sort_by_key(|m| std::cmp::Reverse(m.size));
+        while spare.iter().map(|m| m.size).sum::<u64>() > HYBRID_BAR_KEPT {
+            spare.remove(0);
+        }
+        return;
+    }
     let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
     spare.push(memory);
     spare.sort_by_key(|m| std::cmp::Reverse(m.size));
@@ -178,15 +224,25 @@ pub(super) fn give_back(mut memory: Memory) {
 /// (`crate::vram::trim_idle`): a submission that sends more than 256 MB leaves
 /// a buffer of 512 MB behind, kept for the run before.
 pub(super) fn trim() {
-    let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
     let now = super::now_ms();
+    {
+        let mut spare = SPARE_BAR.lock().unwrap_or_else(|e| e.into_inner());
+        let things: Vec<(u64, u64)> = spare.iter().map(|m| (m.size, now.saturating_sub(m.used))).collect();
+        let mut go = crate::vram::idle_beyond(&things, 4 << 20);
+        go.sort_unstable_by_key(|&i| std::cmp::Reverse(i));
+        for i in go {
+            let gone = spare.remove(i);
+            crate::vram::TRIMMED[0].fetch_add(gone.size, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
     let things: Vec<(u64, u64)> = spare.iter().map(|m| (m.size, now.saturating_sub(m.used))).collect();
     let mut go = crate::vram::idle_beyond(&things, 64 << 20);
     go.sort_unstable_by_key(|&i| std::cmp::Reverse(i));
     for i in go {
         // (Not in use: its submission ran.)
         let gone = spare.remove(i);
-        crate::vram::TRIMMED[usize::from(!on_card())].fetch_add(gone.size, std::sync::atomic::Ordering::Relaxed);
+        crate::vram::TRIMMED[usize::from(!gone.on_card)].fetch_add(gone.size, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
@@ -380,6 +436,11 @@ impl Own {
     /// The memory and the bytes of it used.
     pub(super) fn source(&self) -> (&ID3D12Resource, u64) {
         (&self.memory.buffer, self.used)
+    }
+
+    /// True when the backing staging memory already lives in ReBAR VRAM.
+    pub(super) fn on_card(&self) -> bool {
+        self.memory.on_card
     }
 
     /// The memory, to be kept until the submission has run.

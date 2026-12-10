@@ -52,12 +52,17 @@ impl Drop for Counted {
 }
 
 /// A chunk of upload memory for lists' scratch data: the buffer, its
-/// mapping.
+/// mapping, and whether it sits in ReBAR GPU upload memory.
 pub(super) struct Chunk {
     pub(super) buffer: ID3D12Resource,
     pub(super) gpu: u64,
     pub(super) data: usize,
+    pub(super) on_card: bool,
 }
+
+/// Live bytes of ReBAR GPU-upload scratch chunks across in-use + spare pools.
+static SCRATCH_BAR_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+const SCRATCH_BAR_MOST: u64 = 96 << 20;
 
 // SAFETY: a D3D12 resource (free-threaded) and its persistent mapping,
 // written only by the list that holds the chunk.
@@ -145,7 +150,24 @@ pub(super) fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
         ALIVE[5].fetch_add(1, Ordering::Relaxed);
         return Some(chunk);
     }
-    let (buffer, data) = host.later_upload_buffer(size)?;
+    let mut on_card = false;
+    let mut mapped = None;
+    if size <= SCRATCH_CHUNK && crate::shadow::mapped_vram_ok(host, size) {
+        if SCRATCH_BAR_BYTES.fetch_add(size, Ordering::Relaxed) + size <= SCRATCH_BAR_MOST {
+            if let Some(pair) = host.later_mapped_card_buffer(size) {
+                on_card = true;
+                mapped = Some(pair);
+            } else {
+                SCRATCH_BAR_BYTES.fetch_sub(size, Ordering::Relaxed);
+            }
+        } else {
+            SCRATCH_BAR_BYTES.fetch_sub(size, Ordering::Relaxed);
+        }
+    }
+    let (buffer, data) = match mapped {
+        Some(pair) => pair,
+        None => host.later_upload_buffer(size)?,
+    };
     name(&buffer, || "list scratch".into());
     ALIVE[1].fetch_add(1, Ordering::Relaxed);
     ALIVE[2].fetch_add(size, Ordering::Relaxed);
@@ -155,6 +177,7 @@ pub(super) fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
         buffer,
         gpu,
         data: data as usize,
+        on_card,
     })
 }
 
@@ -183,6 +206,9 @@ pub(super) fn give_chunks(chunks: Vec<(Chunk, u64)>) {
                     ALIVE[4].fetch_add(size, Ordering::Relaxed);
                 }
                 Some(chunk) => {
+                    if chunk.on_card {
+                        SCRATCH_BAR_BYTES.fetch_sub(size, Ordering::Relaxed);
+                    }
                     ALIVE[1].fetch_sub(1, Ordering::Relaxed);
                     ALIVE[2].fetch_sub(size, Ordering::Relaxed);
                     freed.push(chunk);
@@ -209,6 +235,10 @@ pub(super) fn trim_spare_chunks() {
     if !freed.is_empty() {
         let count = freed.len() as u64;
         let bytes: u64 = freed.iter().map(|(_, s)| *s).sum();
+        let bar_freed: u64 = freed.iter().filter(|(c, _)| c.on_card).map(|(_, s)| *s).sum();
+        if bar_freed > 0 {
+            SCRATCH_BAR_BYTES.fetch_sub(bar_freed, Ordering::Relaxed);
+        }
         ALIVE[1].fetch_sub(count, Ordering::Relaxed);
         ALIVE[2].fetch_sub(bytes, Ordering::Relaxed);
         ALIVE[3].fetch_sub(count, Ordering::Relaxed);
@@ -274,7 +304,7 @@ pub(crate) fn give_shared_buffer(buffer: ID3D12Resource, data: *mut u8, size: u6
         return;
     }
     let limit = shared_spare_limit(crate::residency::limited_host_ram());
-    let chunk = Chunk { buffer, gpu: 0, data: data as usize };
+    let chunk = Chunk { buffer, gpu: 0, data: data as usize, on_card: false };
     let back = SHARED_RESIDENT_SPARE.lock().unwrap_or_else(|e| e.into_inner()).give(chunk, alloc, limit);
     drop(back);
 }
@@ -330,7 +360,7 @@ pub(super) fn give_list_uploads(uploads: &mut Vec<HeldUpload>) {
             && u.size <= LIST_UPLOAD_MAX_ONE
             && references(&u.buffer) == 1
         {
-            by_kind[usize::from(shared)].push((Chunk { buffer: u.buffer, gpu: 0, data: u.data }, u.size));
+            by_kind[usize::from(shared)].push((Chunk { buffer: u.buffer, gpu: 0, data: u.data, on_card: false }, u.size));
         } else {
             freed.push(u.buffer);
         }

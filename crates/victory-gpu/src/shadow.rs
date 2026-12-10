@@ -835,6 +835,12 @@ fn capped_mapped_most(asked_mb: u64, vram_mb: u64, nvidia_mode: bool) -> u64 {
         } else {
             asked_mb
         }
+    } else if !nvidia_mode && vram_mb >= 14 * 1024 && asked_mb >= 1024 {
+        // On 16+ GiB non-NVIDIA ReBAR cards, `window_mapped_share()` dynamically
+        // caps live VRAM at `target_percent - 5` (80% of WDDM budget, proven
+        // eviction-free at 3072 MiB), so scale the legacy 1024 MiB preset floor
+        // up to 3072 MiB to keep loose mesh/vertex/index windows out of System RAM.
+        asked_mb.max(3072)
     } else {
         asked_mb
     };
@@ -889,9 +895,23 @@ struct MappedSpare {
 unsafe impl Send for MappedSpare {}
 
 static MAPPED_CARD_SPARE: Mutex<MappedSpare> = Mutex::new(MappedSpare { kept: Vec::new(), bytes: 0 });
-const MAPPED_SPARE_MOST: u64 = 64 << 20;
+const MAPPED_SPARE_MOST: u64 = 256 << 20;
 const MAPPED_SPARE_MOST_LIMITED: u64 = 32 << 20;
 const MAPPED_SPARE_MAX_ONE: u64 = 8 << 20;
+
+/// Whether allocating `size` additional ReBAR (`D3D12_HEAP_TYPE_GPU_UPLOAD`)
+/// bytes stays strictly below the live `window_mapped_share()` WDDM VRAM ceiling.
+pub(crate) fn mapped_vram_ok(host: &crate::host::Host, size: u64) -> bool {
+    if !host.mapped_card_memory() || crate::residency::pressured() || crate::commit::low() {
+        return false;
+    }
+    if let Some([budget, used, ..]) = host.video_memory()
+        && used + size > budget / 100 * window_mapped_share()
+    {
+        return false;
+    }
+    true
+}
 
 fn mapped_spare_most() -> u64 {
     if crate::residency::limited_host_ram() {
@@ -1100,7 +1120,7 @@ pub(crate) fn trim_mapped_card_pool() {
 /// to be there ([`window_mapped_most`]).
 fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
     let most = window_mapped_most();
-    if most == 0 || crate::frame::current() <= 60 {
+    if most == 0 {
         return None;
     }
     let host = host()?;
