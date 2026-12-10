@@ -1289,7 +1289,7 @@ pub(crate) fn entries() -> &'static [Entry] {
         Entry {
             group: "Overlay",
             label: "Developer HUD metrics",
-            description: "Shows translator timings (Submit ms and Late command lists) on the F3 HUD. Off by default to keep gameplay uncluttered.",
+            description: "Shows translator timings on the full F3 layouts. In compact layouts, it also shows the detailed frame-time and memory breakdown.",
             kind: Kind::Bool(&HUD_SHOW_DEV),
             apply: Some(hud_dev_changed),
         },

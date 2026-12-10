@@ -432,13 +432,16 @@ fn by_address_share() -> u64 {
 
 /// Local-VRAM buffer breakdown for the HUD: `[card_buffers_and_windows, bvh_arenas]`.
 pub(crate) fn vram_breakdown() -> [u64; 2] {
+    let [copies, windows, bvh] = hud_vram_breakdown();
+    [copies + windows + CARD_BYTES[1].load(Ordering::Relaxed), bvh]
+}
+
+/// Local title buffer copies, title memory windows, and ray-tracing arenas.
+pub(crate) fn hud_vram_breakdown() -> [u64; 3] {
     let bvh = BY_ADDRESS_CARD_BYTES.load(Ordering::Relaxed);
-    let win = WINDOW_CARD_BYTES.load(Ordering::Relaxed).saturating_sub(bvh);
-    let buf = CARD_BYTES[0].load(Ordering::Relaxed)
-        + CARD_BYTES[1].load(Ordering::Relaxed)
-        + win
+    let windows = WINDOW_CARD_BYTES.load(Ordering::Relaxed).saturating_sub(bvh)
         + WINDOW_MAPPED_BYTES.load(Ordering::Relaxed);
-    [buf, bvh]
+    [CARD_BYTES[0].load(Ordering::Relaxed), windows, bvh]
 }
 
 /// Whether the texture queue leaves room on the card for the card copies

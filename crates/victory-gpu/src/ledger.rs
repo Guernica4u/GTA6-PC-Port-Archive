@@ -257,6 +257,26 @@ pub(crate) fn parts() -> Vec<Part> {
     parts
 }
 
+/// Local scratch pools and shader-visible descriptor heaps for the HUD.
+pub(crate) fn hud_memory() -> [u64; 2] {
+    let names = lock(&NAMES);
+    let mut bytes = [0u64; 2];
+    for (i, (name, local)) in names.iter().enumerate() {
+        if !local {
+            continue;
+        }
+        let group = if name.starts_with("card buffer pool") {
+            0
+        } else if name.starts_with("descriptor heaps the shaders see") {
+            1
+        } else {
+            continue;
+        };
+        bytes[group] = bytes[group].saturating_add(COUNTS[i][1].load(Relaxed));
+    }
+    bytes
+}
+
 /// Bytes noted alive: the card's own, the PC's shared with the card.
 pub(crate) fn totals() -> [u64; 2] {
     let names = lock(&NAMES);

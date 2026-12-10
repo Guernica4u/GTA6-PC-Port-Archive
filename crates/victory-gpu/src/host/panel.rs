@@ -237,11 +237,11 @@ impl CpuMeter {
 #[derive(Clone, Copy, Default)]
 struct Counters([u64; COUNTERS]);
 
-const COUNTERS: usize = 7;
+const COUNTERS: usize = 8;
 
 impl Counters {
     fn now() -> Counters {
-        use super::{CARD_CLOCK_US, PREPARING};
+        use super::{CARD_CLOCK_US, HUD_COPY_BYTES, PREPARING};
         let get = |a: &std::sync::atomic::AtomicU64| a.load(Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         let record_ns = crate::copystat::peek(crate::copystat::C::RecordNs);
@@ -255,6 +255,7 @@ impl Counters {
             crate::draw::dropped_now(),
             crate::draw::drawn(),
             record_ns,
+            get(&HUD_COPY_BYTES),
         ])
     }
 
@@ -269,15 +270,21 @@ impl Counters {
     }
 }
 
-/// The share of frame times at or under which `q` of them are (0..1).
-fn quantile(history: &VecDeque<(f32, f32)>, since: f32, q: f64) -> Option<f64> {
-    let mut times: Vec<f32> = history.iter().filter(|(t, _)| *t >= since).map(|h| h.1).collect();
+/// p90, p99, p99.9 and longest frame from one sort of the recent history.
+fn frame_percentiles(history: &VecDeque<(f32, f32)>, since: f32) -> [Option<f64>; 4] {
+    let mut times: Vec<f32> = history
+        .iter()
+        .filter(|(t, ms)| *t >= since && *ms > 0.0 && ms.is_finite())
+        .map(|&(_, ms)| ms)
+        .collect();
     if times.is_empty() {
-        return None;
+        return [None; 4];
     }
-    times.sort_by(f32::total_cmp);
-    let at = ((times.len() as f64 * q) as usize).min(times.len() - 1);
-    Some(f64::from(times[at]))
+    times.sort_unstable_by(f32::total_cmp);
+    [0.9, 0.99, 0.999, 1.0].map(|q| {
+        let at = ((times.len() as f64 * q) as usize).min(times.len() - 1);
+        Some(f64::from(times[at]))
+    })
 }
 
 /// Tracks a background pipeline compilation burst for the top-center progress
@@ -630,17 +637,36 @@ impl Panel {
         let idle = (c[1] / 1e3).min(ms);
         let card_ms = (ms - idle).max(0.0);
         let t = self.seconds(now);
-        let p90 = quantile(&self.history, t - ui::GRAPH_SECONDS, 0.9).unwrap_or(ms);
-        let p99 = quantile(&self.history, t - ui::GRAPH_SECONDS, 0.99).unwrap_or(ms);
+        let [p90, p99, p999, longest] = frame_percentiles(&self.history, t - ui::GRAPH_SECONDS);
 
         let [local, shared] = host.sample_video_memory();
         let all_tex = crate::resource::HOST_TEXTURES[1].load(Ordering::Relaxed);
         let filled_tex = crate::resource::KINDS[1].load(Ordering::Relaxed);
         let rt_bytes = all_tex.saturating_sub(filled_tex);
-        let pool_bytes = crate::pool::memory()[0] << 20;
-        let tex_bytes = filled_tex.max(pool_bytes) + crate::tiles::given_total();
-        let [buf_bytes, bvh_bytes] = crate::shadow::vram_breakdown();
+        let pool = crate::pool::usage();
+        let tile_bytes = crate::tiles::given_total();
+        let tex_bytes = filled_tex.max(pool.bytes()) + tile_bytes;
+        let [card_copies, mapped_windows, bvh_bytes] = crate::shadow::hud_vram_breakdown();
+        let [buf_bytes, _] = crate::shadow::vram_breakdown();
         let known = rt_bytes + tex_bytes + buf_bytes + bvh_bytes;
+        let [scratch, descriptors] = crate::ledger::hud_memory();
+        let pool_free = pool.holes + pool.empty_bytes();
+        let vram_detail = local.map(|v| {
+            ui::HudVram::new(
+                [
+                    rt_bytes,
+                    pool.bytes().saturating_sub(pool_free)
+                        + filled_tex.saturating_sub(pool.live) + tile_bytes,
+                    card_copies,
+                    mapped_windows,
+                    pool_free,
+                    bvh_bytes,
+                    scratch,
+                    descriptors,
+                ],
+                v.CurrentUsage,
+            )
+        });
         let (ram_used, commit) = process_memory();
         let (ram_total, ram_free, commit_used, commit_total) = system_memory();
         let (gpu_name, dedicated) = gpu_info(host);
@@ -662,8 +688,10 @@ impl Panel {
         s.file_io = file_io;
         s.fps = 1e3 / ms.max(0.001);
         s.frame_ms = ms;
-        s.p90_ms = p90;
-        s.low1_fps = 1e3 / p99.max(0.001);
+        s.p90_ms = p90.unwrap_or(ms);
+        s.low1_fps = 1e3 / p99.unwrap_or(ms).max(0.001);
+        s.frame_tails = [p99, p999, longest];
+        s.copy_bytes_per_frame = c[7];
         s.max_ms = self.worst;
         s.card_ms = card_ms;
         s.card_busy = (card_ms / ms.max(0.001) * 100.0).clamp(0.0, 100.0);
@@ -683,6 +711,8 @@ impl Panel {
         s.vram_reserved = local.map(|v| v.CurrentReservation);
         s.vram_dedicated = dedicated;
         s.vram_shared = shared.map(|v| v.CurrentUsage);
+        s.vram_shared_budget = shared.map(|v| v.Budget);
+        s.vram_detail = vram_detail;
         s.vram_parts = [rt_bytes, tex_bytes, buf_bytes, bvh_bytes];
         s.vram_other = local.map(|v| v.CurrentUsage.saturating_sub(known));
         s.vram_others = local.and_then(|v| {
@@ -1093,9 +1123,11 @@ mod tests {
     #[test]
     fn quantiles_of_the_recent_frames() {
         let history: VecDeque<(f32, f32)> = (0..100).map(|i| (i as f32, i as f32 + 1.0)).collect();
-        assert_eq!(quantile(&history, 0.0, 0.9), Some(91.0));
-        assert_eq!(quantile(&history, 90.0, 0.0), Some(91.0));
-        assert_eq!(quantile(&history, 200.0, 0.5), None);
+        assert_eq!(frame_percentiles(&history, 0.0), [Some(91.0), Some(100.0), Some(100.0), Some(100.0)]);
+        assert_eq!(frame_percentiles(&history, 200.0), [None; 4]);
+        let history: VecDeque<(f32, f32)> = (0..2000).map(|i| (i as f32, i as f32 + 1.0)).collect();
+        assert_eq!(frame_percentiles(&history, 1000.0), [Some(1901.0), Some(1991.0), Some(2000.0), Some(2000.0)]);
+        assert_eq!(frame_percentiles(&history, 0.0)[2], Some(1999.0));
     }
 
     #[test]

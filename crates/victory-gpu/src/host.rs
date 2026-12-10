@@ -1253,6 +1253,9 @@ fn card_clock_line(frames: f64, ms: f64) {
     );
 }
 
+/// Cumulative buffer-copy bytes for overlay sampling across stats log resets.
+static HUD_COPY_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Of the preparing: title memory copies (microseconds, bytes) and texture
 /// refreshes (microseconds, bytes hashed), since the last frame-rate line.
 pub(crate) static PREPARING: [std::sync::atomic::AtomicU64; 4] = [
@@ -11195,6 +11198,7 @@ impl HostList {
         drop(deferred);
         PREPARING[0].fetch_add(us.as_micros() as u64, Ordering::Relaxed);
         PREPARING[1].fetch_add(bytes, Ordering::Relaxed);
+        HUD_COPY_BYTES.fetch_add(bytes, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         {
             add(C::Copies, copies);

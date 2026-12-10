@@ -375,6 +375,10 @@ Hooks byte-check the title before patching and stay off if a build does not matc
 - **`F3`** toggles the live telemetry HUD: FPS, frame time (avg / p90 / max), GPU busy,
   submit-thread prep time, **game process RAM (working set)**, VRAM usage vs Windows
   budget, late command lists, and active pipeline compilations.
+  Frameless and Telemetry Card also show 1% and 0.1% lows, the longest recent
+  frame, buffer-copy bytes per frame, process commit, local VRAM used/budget/capacity,
+  shared GPU memory used/budget, allocation categories, and pipelines created.
+  Enable Developer HUD metrics to see the breakdown in the compact layouts.
 - **`F1`** opens/closes the **Tactical Slate** menu (`Q`/`E` switch tabs, `Esc` closes).
   While open, game input is paused and the right-hand inspector describes the focused item.
 
