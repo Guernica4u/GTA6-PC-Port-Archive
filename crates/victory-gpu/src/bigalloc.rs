@@ -146,6 +146,8 @@ fn keep(at: *mut u8, size: usize) -> bool {
     let Some(place) = kept.blocks.iter().position(|&(at, _)| at == 0) else {
         return false;
     };
+    // Mark the block retained before another allocator can take it.
+    crate::hotlock::retained(at);
     kept.blocks[place] = (at as usize, size);
     kept.bytes += size;
     true
@@ -184,10 +186,6 @@ fn let_go(at: *mut u8, size: usize) {
     use std::sync::atomic::Ordering::Relaxed;
     if keeping() && keep(at, class(size)) {
         KEPT_COUNTS[2].fetch_add(1, Relaxed);
-        // The owner gave it back but the size-class cache kept it, pages and
-        // all: the locking evidence moves its bytes from active to retained
-        // (still pinned, not locked twice when it is taken again).
-        crate::hotlock::retained(at);
         return;
     }
     KEPT_COUNTS[3].fetch_add(1, Relaxed);
