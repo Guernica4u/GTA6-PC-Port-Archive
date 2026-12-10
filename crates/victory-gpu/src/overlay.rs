@@ -16,10 +16,15 @@
 //! `VICTORY_OVERLAY_SCALE=<factor>` scales both (default 1; the size also
 //! follows the picture's height: 1 at 1080 lines).
 //!
+//! The F1 menu's Overlay tab moves and scales the F3 HUD one element at a time
+//! ([`layout`]): each element has an x/y offset and a scale of its own, kept in
+//! `overlay.txt` and applied on top of the global overlay scale above.
+//!
 //! Hidden, a frame costs a look at two flags.
 
 pub mod feed;
 pub mod input;
+pub(crate) mod layout;
 pub mod modmenu;
 pub(crate) mod paint;
 pub mod picker;

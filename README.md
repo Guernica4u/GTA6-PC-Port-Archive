@@ -375,6 +375,12 @@ Hooks byte-check the title before patching and stay off if a build does not matc
 - **`F3`** toggles the live telemetry HUD: FPS, frame time (avg / p90 / max), GPU busy,
   submit-thread prep time, **game process RAM (working set)**, VRAM usage vs Windows
   budget, late command lists, and active pipeline compilations.
+- **F1 → HUD & Overlay → F3 HUD Element Layout** moves and scales each F3 HUD part on its
+  own: an x/y offset (points at 1080 lines) and a scale for the FPS readout, frame-time
+  graph, GPU, VRAM, CPU & RAM, developer rows, pipeline count, and version footer. Each is
+  applied on top of the global HUD scale (`VICTORY_OVERLAY_SCALE`), so the two compose; a
+  per-element ↺ and **Reset every element** put them back to the built-in layout, and the
+  values persist in `overlay.txt` as `hud_layout`.
 - **`F1`** opens/closes the **Tactical Slate** menu (`Q`/`E` switch tabs, `Esc` closes).
   While open, game input is paused and the right-hand inspector describes the focused item.
 
