@@ -620,7 +620,8 @@ struct Lanes {
     /// Bytes of staging held by running requests, and the limit.
     staged: u64,
     staging: u64,
-    /// A start waited for staging space since the last finish.
+    /// A start waited for staging space or decode admission since the last
+    /// finish.
     starved: bool,
     /// Weighted round robin: each class's virtual time (bytes × cost), and
     /// the time of the last start; within a class, the lane clock of the
@@ -739,6 +740,12 @@ fn scheduler() -> Option<&'static Scheduler> {
             wake = if wake_one() { "one per read" } else { "all" },
             "dstorage: workers (VICTORY_DSTORAGE_WORKERS, _PRIORITY, _ORDER, _WAKE)"
         );
+        let admission = if decode_admission() {
+            format!("on: at most {} of {} workers on the background class", admission_workers(workers), workers)
+        } else {
+            "off: today's admission".to_string()
+        };
+        tracing::info!(admission = %admission, "dstorage: decode admission (VICTORY_DECODE_ADMISSION)");
         victory_gpu::overlay::feed::set_file_reads(file_reads);
     });
     Some(scheduler)
@@ -931,6 +938,17 @@ pub(crate) mod counts {
     static FIRST_LOOK: [Timed; CLASSES] = [const { [const { AtomicU64::new(0) }; 3] }; CLASSES];
     /// The first looks that found their batch still decoding, by class.
     static FIRST_PENDING: [AtomicU64; CLASSES] = [const { AtomicU64::new(0) }; CLASSES];
+    /// The window ([`decode_line`]) of the last first look that found its
+    /// batch still decoding: the decode-admission cap stays off for the rest
+    /// of that window ([`late_ask_in_window`]).
+    static LATE_WINDOW: AtomicU64 = AtomicU64::new(0);
+    /// Counts the windows [`decode_line`] takes, so a late ask is tied to the
+    /// window it happened in (1: before the first line).
+    static WINDOW: AtomicU64 = AtomicU64::new(1);
+    /// Since the last [`decode_line`]: background starts the decode-admission
+    /// cap held back, and reads that waited for a slot (once each).
+    static ADMISSION_HELD: AtomicU64 = AtomicU64::new(0);
+    static ADMISSION_WAITED: AtomicU64 = AtomicU64::new(0);
 
     /// `class` as an index into the per-class arrays.
     fn class_of(class: usize) -> usize {
@@ -978,7 +996,105 @@ pub(crate) mod counts {
         add(&FIRST_LOOK[class_of(class)], us);
         if !done {
             FIRST_PENDING[class_of(class)].fetch_add(1, Relaxed);
+            LATE_WINDOW.store(WINDOW.load(Relaxed), Relaxed);
         }
+    }
+
+    /// The decode-admission cap's held-back start, and a read that waited for
+    /// an admission slot (once each; [`decode_line`] prints and clears them).
+    pub(crate) fn admission_held_back() {
+        ADMISSION_HELD.fetch_add(1, Relaxed);
+    }
+
+    pub(crate) fn admission_waited() {
+        ADMISSION_WAITED.fetch_add(1, Relaxed);
+    }
+
+    /// The decode-admission counters since the last taking, and clear them.
+    pub(crate) fn admission_take() -> (u64, u64) {
+        (ADMISSION_HELD.swap(0, Relaxed), ADMISSION_WAITED.swap(0, Relaxed))
+    }
+
+    /// Whether the title's consumer asked about a completion entry within the
+    /// last second ([`looked`], called from `is_complete`). While it does not,
+    /// nothing is waiting on the decode and the admission cap stays off.
+    pub(crate) fn title_active() -> bool {
+        /// A frame's worth of polls, generously: the title polls once or twice
+        /// a frame, and a long frame must not be read as "not rendering".
+        const ACTIVE_US: u64 = 1_000_000;
+        let last = LOOKS[3].load(Relaxed);
+        last != 0 && now_us().saturating_sub(last) < ACTIVE_US
+    }
+
+    /// Whether a first ask in the current counters window found its batch
+    /// still decoding: the decode was on the consumer's critical path
+    /// (`first_look`), so admission must not be lowered for the rest of it.
+    pub(crate) fn late_ask_in_window() -> bool {
+        LATE_WINDOW.load(Relaxed) == WINDOW.load(Relaxed)
+    }
+
+    /// The counters [`deadlines_met`] reads, live (not swapped by a line),
+    /// summed over the classes, for this window.
+    pub(crate) struct Ages {
+        /// The title's first asks, and their age from the batch's enqueue.
+        pub(crate) asks: u64,
+        pub(crate) first_us: u64,
+        /// Those that found the batch still decoding.
+        pub(crate) pending: u64,
+        /// Batches completed, and their age from the enqueue.
+        pub(crate) completed: u64,
+        pub(crate) completed_us: u64,
+        /// Reads that started, their time waiting for a worker
+        /// (submit -> start), and their time decoding (start -> end).
+        pub(crate) queued: u64,
+        pub(crate) queued_us: u64,
+        pub(crate) decoded: u64,
+        pub(crate) decoded_us: u64,
+    }
+
+    impl Ages {
+        /// The counters as they are now, this window.
+        pub(crate) fn now() -> Ages {
+            let mut ages =
+                Ages { asks: 0, first_us: 0, pending: 0, completed: 0, completed_us: 0, queued: 0, queued_us: 0, decoded: 0, decoded_us: 0 };
+            for class in 0..CLASSES {
+                ages.asks += FIRST_LOOK[class][0].load(Relaxed);
+                ages.first_us += FIRST_LOOK[class][1].load(Relaxed);
+                ages.pending += FIRST_PENDING[class].load(Relaxed);
+                ages.completed += COMPLETED[class][0].load(Relaxed);
+                ages.completed_us += COMPLETED[class][1].load(Relaxed);
+                ages.queued += QUEUED[class][0].load(Relaxed);
+                ages.queued_us += QUEUED[class][1].load(Relaxed);
+                ages.decoded += DECODED[class][0].load(Relaxed);
+                ages.decoded_us += DECODED[class][1].load(Relaxed);
+            }
+            ages
+        }
+    }
+
+    /// The admission decision the counters feed (`decode_line`'s table): the
+    /// decode keeps ahead of its first ask. `None` when this window has too
+    /// few samples for a verdict; the caller then keeps today's admission.
+    ///
+    /// Deadlines met means: enough first asks, at most a few percent of them
+    /// found the batch still decoding, their mean age is at or after the mean
+    /// completion age (the title asked after the batch was done), and a
+    /// request's mean wait for a worker (submit -> start) is below its mean
+    /// decode (start -> end): the workers, not the queue, are where the
+    /// decode's time goes, so the consumer is not waiting on the queue.
+    pub(crate) fn deadlines_met(ages: &Ages) -> Option<bool> {
+        /// Enough first asks for a verdict: about one batch's worth.
+        const MIN_ASKS: u64 = 8;
+        /// "At most a few percent" (`research/decode-admission.md`): 5%.
+        const MAX_PENDING: u64 = 20;
+        if ages.asks < MIN_ASKS || ages.completed == 0 || ages.queued == 0 || ages.decoded == 0 {
+            return None;
+        }
+        // Cross-multiplied means (us times counts, well inside u64).
+        let after_completion = ages.first_us * ages.completed >= ages.completed_us * ages.asks;
+        let short_queue = ages.queued_us * ages.decoded < ages.decoded_us * ages.queued;
+        let few_pending = ages.pending * MAX_PENDING <= ages.asks;
+        Some(after_completion && short_queue && few_pending)
     }
 
     /// How long a request was enqueued (`enqueued_us`), submitted
@@ -1066,8 +1182,12 @@ pub(crate) mod counts {
     /// comparison the admission question is decided on: the age from a
     /// batch's enqueue to the title's first ask about its completion entry,
     /// and how many asks found the batch still decoding. `seconds`: how long
-    /// the line covers, for the worker time.
+    /// the line covers, for the worker time. Also prints how often the
+    /// decode-admission cap held a background start back and how many reads
+    /// waited for a slot, then starts a new window (a late ask from before it
+    /// no longer holds the cap off).
     pub(crate) fn decode_line(seconds: f64) -> String {
+        WINDOW.fetch_add(1, Relaxed);
         let each: Vec<String> = (0..CLASSES)
             .map(|class| {
                 let (n, build_sum, build_max) = take_one(&BUILD[class]);
@@ -1096,7 +1216,12 @@ pub(crate) mod counts {
                 )
             })
             .collect();
-        format!("decode age to the title's first ask, by priority: {}", each.join("; "))
+        let (held, waited) = admission_take();
+        format!(
+            "decode age to the title's first ask, by priority: {}; decode admission (VICTORY_DECODE_ADMISSION): \
+             {held} background starts held back, {waited} reads waited for a slot",
+            each.join("; ")
+        )
     }
 }
 
@@ -1173,6 +1298,76 @@ fn wake(scheduler: &Scheduler, reads: usize) {
     for _ in 0..reads.min(IDLE_WORKERS.load(Ordering::Relaxed)) {
         scheduler.work.notify_one();
     }
+}
+
+/// `VICTORY_DECODE_ADMISSION`: cap how many workers run the background
+/// (lowest priority) class's reads while the title renders and the decode's
+/// counters say it is ahead of its first ask. `0`/`off`/`false`/`no`: today's
+/// admission, unchanged. Default on (`proposal.md` T1, #452's counters).
+///
+/// Why: the decode is the console's hardware decompressor here; on the PC it
+/// is one worker thread per logical processor, and when streaming saturates
+/// them the title's own submit and render threads share the machine with
+/// them. #452's counters show whether that streaming is ahead of the title's
+/// first ask (deadlines met). If it is, running fewer background reads at once
+/// leaves cores to the title without delaying anything the title waits for;
+/// if a first ask then finds its batch still decoding, the cap is lifted for
+/// that window before it can slow the title down.
+fn decode_admission() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| admission_switch(std::env::var("VICTORY_DECODE_ADMISSION").ok().as_deref()))
+}
+
+/// [`decode_admission`]'s parse: on unless the value says off.
+fn admission_switch(value: Option<&str>) -> bool {
+    !matches!(value.map(str::trim), Some("0" | "off" | "false" | "no"))
+}
+
+/// Concurrent background reads allowed when the cap is in force: half the
+/// pool (at least one), so the title's threads keep the other half's worth of
+/// cores. The decoder is unchanged; only how many of the workers it may run
+/// on at once.
+fn admission_workers(workers: usize) -> usize {
+    (workers / 2).max(1)
+}
+
+/// [`admission_workers`] of this run's pool, fixed when first asked (the pool
+/// is sized when its workers start).
+fn admission_pool_cap() -> usize {
+    static CAP: OnceLock<usize> = OnceLock::new();
+    *CAP.get_or_init(|| admission_workers(workers()))
+}
+
+/// The admission cap in force now: 0 (today's admission), or how many
+/// background reads may run at once. Only when the switch is on, the title's
+/// consumer is asking (it polled within the last second), this window has no
+/// first ask that found a batch still decoding, and #452's counters say the
+/// decode is ahead of its first ask ([`counts::deadlines_met`]).
+fn decode_admission_cap() -> usize {
+    #[cfg(test)]
+    let (active, late, met) = {
+        // The counters below are process-wide, and the unit tests run in
+        // parallel in one process: their counters are not a title run's, so
+        // the tests keep today's admission in `start` and exercise the cap
+        // through `Lanes::start_with` and the decision through `cap_for`.
+        let _ = (counts::title_active(), counts::late_ask_in_window(), counts::Ages::now(), counts::deadlines_met(&counts::Ages::now()));
+        (false, false, None)
+    };
+    #[cfg(not(test))]
+    let (active, late, met) = (
+        counts::title_active(),
+        counts::late_ask_in_window(),
+        counts::deadlines_met(&counts::Ages::now()),
+    );
+    cap_for(decode_admission(), active, late, met, admission_pool_cap())
+}
+
+/// [`decode_admission_cap`]'s decision, from its inputs ([`decode_admission`]).
+fn cap_for(on: bool, active: bool, late: bool, met: Option<bool>, workers: usize) -> usize {
+    if !on || !active || late || met != Some(true) {
+        return 0;
+    }
+    admission_workers(workers)
 }
 
 /// What a read is thought to cost a worker, in nanoseconds, for the order of
@@ -1290,6 +1485,9 @@ impl Lanes {
         let since = *self.since.get_or_insert(started);
         let elapsed = since.elapsed();
         if elapsed.as_secs() >= 5 {
+            // Before `decode_line` takes its counters: the admission verdict
+            // is read from the window that is about to be reported.
+            let admission = decode_admission_cap();
             let waiting: usize = self.lanes.values().map(|l| l.reads.len()).sum();
             let running: usize = self.lanes.values().map(|l| l.running.len()).sum();
             let statuses: usize = self.lanes.values().map(|l| l.statuses.len()).sum();
@@ -1313,6 +1511,7 @@ impl Lanes {
                 statuses_unwritten = statuses,
                 batches = %counts::line(),
                 decode = %counts::decode_line(elapsed.as_secs_f64()),
+                decode_admission = admission,
                 mb_per_s = format_args!("{:.1}", *bytes as f64 / elapsed.as_secs_f64() / 1e6),
                 busy_workers = format_args!("{:.2}", busy.as_secs_f64() / elapsed.as_secs_f64()),
                 reading_workers = format_args!("{:.2}", reading / elapsed.as_secs_f64()),
@@ -1336,11 +1535,45 @@ impl Lanes {
     /// Starts the next read of the class with the least virtual time, from
     /// its lane that has started the fewest bytes (with [`order_oldest`]: its
     /// lane with the oldest submitted batch), if the staging buffer
-    /// has room for it (or nothing else holds any).
+    /// has room for it (or nothing else holds any), under the decode-admission
+    /// cap ([`decode_admission_cap`]).
     fn start(&mut self) -> Option<Job> {
+        self.start_with(decode_admission_cap())
+    }
+
+    /// [`Lanes::start`], with the decode-admission cap given (`cap`: how many
+    /// background-class reads may run at once; 0: today's admission). This is
+    /// how the two arms are tested, without the process-wide counters.
+    fn start_with(&mut self, cap: usize) -> Option<Job> {
         self.tick();
         let busy = || self.lanes.iter().filter(|(_, l)| !l.reads.is_empty());
-        let (_, class) = busy().map(|(_, l)| (self.clock[l.class], l.class)).min()?;
+        let (_, mut class) = busy().map(|(_, l)| (self.clock[l.class], l.class)).min()?;
+        // The decode-admission cap ([`decode_admission_cap`]): while it is in
+        // force, at most `cap` reads of the background (lowest priority) class
+        // may run at once. A start the round robin would give to that class
+        // goes to the next class with work instead, and only when there is
+        // none does a worker wait (the finish side wakes it, `starved`). The
+        // title's higher classes keep today's admission, and within a class
+        // nothing changes.
+        if cap > 0
+            && let Some(background) = busy().map(|(_, l)| l.class).min()
+            && class == background
+            && self.running_in_class(background) >= cap
+        {
+            match busy()
+                .filter(|(_, l)| l.class != background)
+                .map(|(_, l)| (self.clock[l.class], l.class))
+                .min()
+            {
+                Some((_, other)) => class = other,
+                None => {
+                    counts::admission_held_back();
+                    self.hold_back(background);
+                    self.starved = true;
+                    return None;
+                }
+            }
+        }
         // A lane's first read is of its oldest batch, whose reads all lie
         // between that batch's submit and the next ([`Lanes::submit`]), so
         // the first reads' numbers order the lanes' oldest batches.
@@ -1395,6 +1628,25 @@ impl Lanes {
             note,
             staging,
         })
+    }
+
+    /// Reads of `class` running now.
+    fn running_in_class(&self, class: usize) -> usize {
+        self.lanes.values().filter(|l| l.class == class).map(|l| l.running.len()).sum()
+    }
+
+    /// A background start was held back by the decode-admission cap: count
+    /// it, and count the reads that now wait for a slot (each once: the front
+    /// read of every background lane, the next ones in line).
+    fn hold_back(&mut self, background: usize) {
+        for lane in self.lanes.values_mut().filter(|l| l.class == background) {
+            if let Some((_, read)) = lane.reads.front_mut()
+                && !read.note.waited
+            {
+                read.note.waited = true;
+                counts::admission_waited();
+            }
+        }
     }
 
     fn finish(&mut self, job: &Job, result: Result<(), HRESULT>) {
@@ -1671,6 +1923,9 @@ struct Note {
     submitted_us: u64,
     /// Its queue's priority class ([`Lane::class`]).
     class: usize,
+    /// The decode-admission cap held this read back at least once
+    /// ([`Lanes::hold_back`], counted once per read).
+    waited: bool,
 }
 
 impl Default for Note {
@@ -1684,6 +1939,7 @@ impl Default for Note {
             enqueued_us: 0,
             submitted_us: 0,
             class: counts::NORMAL,
+            waited: false,
         }
     }
 }
@@ -2613,6 +2869,39 @@ mod decode_admission_tests {
         out.cast()
     }
 
+    /// The admission counters are process-wide; the tests that assert on them
+    /// (and the line that takes them) run one at a time.
+    fn serial() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: Mutex<()> = Mutex::new(());
+        LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// A lane of `priority` (`Lane::new`) with `reads` submitted reads.
+    fn lane(lanes: &mut Lanes, id: u64, priority: i8, reads: usize) {
+        lanes.lanes.insert(id, Lane::new(priority, 8));
+        for _ in 0..reads {
+            let note = Note::default();
+            lanes.lanes.get_mut(&id).unwrap().unsubmitted.push(Command::Read(Read { request: request(), note }));
+        }
+        lanes.submit(id, false);
+    }
+
+    /// The counters the admission decision reads, with the numbers the cases
+    /// below change: deadlines met as they are.
+    fn ages() -> counts::Ages {
+        counts::Ages {
+            asks: 100,
+            first_us: 2_000,     // 20 ms mean age at the title's first ask
+            pending: 1,          // 1 % found the batch still decoding
+            completed: 100,
+            completed_us: 1_000, // 10 ms mean completion
+            queued: 100,
+            queued_us: 1_000,    // 10 ms mean wait for a worker
+            decoded: 100,
+            decoded_us: 5_000,   // 50 ms mean decode
+        }
+    }
+
     #[test]
     fn a_requests_stages_are_its_age_at_submit_start_and_end() {
         assert_eq!(counts::stages(10, 20, 35, 90), (10, 15, 55));
@@ -2679,11 +2968,119 @@ mod decode_admission_tests {
     }
 
     #[test]
-    fn the_decode_line_names_every_class() {
+    fn the_decode_admission_switch_is_on_unless_set_to_zero() {
+        assert!(admission_switch(None), "unset: on by default");
+        assert!(admission_switch(Some("1")), "on");
+        assert!(admission_switch(Some("on")));
+        for off in ["0", "off", "false", "no", " off "] {
+            assert!(!admission_switch(Some(off)), "{off:?} is off");
+        }
+        assert_eq!(
+            decode_admission(),
+            admission_switch(std::env::var("VICTORY_DECODE_ADMISSION").ok().as_deref()),
+            "the switch read is this parse"
+        );
+    }
+
+    #[test]
+    fn the_cap_is_half_the_workers_at_least_one() {
+        assert_eq!(admission_workers(0), 1);
+        assert_eq!(admission_workers(1), 1);
+        assert_eq!(admission_workers(2), 1);
+        assert_eq!(admission_workers(3), 1);
+        assert_eq!(admission_workers(4), 2);
+        assert_eq!(admission_workers(24), 12);
+    }
+
+    #[test]
+    fn the_cap_needs_the_switch_activity_deadlines_and_no_late_ask() {
+        assert_eq!(cap_for(true, true, false, Some(true), 24), 12, "all inputs: capped");
+        assert_eq!(cap_for(false, true, false, Some(true), 24), 0, "switch off: today's admission");
+        assert_eq!(cap_for(true, false, false, Some(true), 24), 0, "the title is not asking: full admission");
+        assert_eq!(cap_for(true, true, true, Some(true), 24), 0, "a late ask this window lifts it");
+        assert_eq!(cap_for(true, true, false, None, 24), 0, "too few samples: unchanged");
+        assert_eq!(cap_for(true, true, false, Some(false), 24), 0, "deadline missed: unchanged");
+    }
+
+    #[test]
+    fn deadlines_are_met_only_when_asks_follow_completion_and_the_queue_is_short() {
+        assert_eq!(counts::deadlines_met(&ages()), Some(true));
+        let mut few = ages();
+        few.asks = 7;
+        assert_eq!(counts::deadlines_met(&few), None, "too few first asks for a verdict");
+        let mut pending = ages();
+        pending.pending = 6;
+        assert_eq!(counts::deadlines_met(&pending), Some(false), "6 % of first asks found the batch decoding");
+        let mut early = ages();
+        early.first_us = 500; // 5 ms mean: the title asked before the batch was done
+        assert_eq!(counts::deadlines_met(&early), Some(false), "the title asked before completion");
+        let mut queued = ages();
+        queued.queued_us = 5_000; // mean queue age 50 ms == mean decode time
+        assert_eq!(counts::deadlines_met(&queued), Some(false), "the queue age is not under the decode time");
+        let mut no_completed = ages();
+        no_completed.completed = 0;
+        assert_eq!(counts::deadlines_met(&no_completed), None, "no completions: no verdict");
+    }
+
+    #[test]
+    fn a_late_ask_holds_the_cap_off_for_its_window() {
+        let _serial = serial();
+        // The counters are global; only the window id matters to this check.
+        counts::first_look(counts::NORMAL, 1_000, false);
+        assert!(counts::late_ask_in_window(), "the ask found its batch decoding, so the cap stays off");
+    }
+
+    #[test]
+    fn the_cap_holds_back_a_background_start_until_a_read_finishes() {
+        let _serial = serial();
+        let mut lanes = lanes();
+        // The title's queues are all priority 2 (class high) on this build.
+        lane(&mut lanes, 0, 2, 2);
+        let _ = counts::admission_take();
+        let first = lanes.start_with(1).expect("the first background read starts under the cap");
+        assert!(lanes.start_with(1).is_none(), "the cap allows one background read at once");
+        assert!(lanes.starved, "the worker is to be woken when the started read finishes");
+        assert_eq!(counts::admission_take(), (1, 1), "one start held back, one read waited for it");
+        lanes.finish(&first, Ok(()));
+        let second = lanes.start_with(1).expect("the finished read freed the slot");
+        assert_eq!(second.seq, 1, "the next read, in order");
+    }
+
+    #[test]
+    fn the_switch_off_keeps_todays_admission() {
+        let _serial = serial();
+        let mut lanes = lanes();
+        lane(&mut lanes, 0, 2, 2);
+        let first = lanes.start_with(0).expect("with the switch off every read starts as before");
+        let second = lanes.start_with(0).expect("nothing is held back");
+        assert!(lanes.start_with(0).is_none(), "no reads left");
+        assert!(!lanes.starved, "no admission wait");
+        assert!(!first.note.waited && !second.note.waited, "no read waited for admission");
+    }
+
+    #[test]
+    fn the_cap_leaves_the_titles_higher_classes_alone() {
+        let _serial = serial();
+        let mut lanes = lanes();
+        lane(&mut lanes, 0, -1, 2); // background: the lowest class present
+        lane(&mut lanes, 1, 2, 1); // the title's high-priority work
+        let background = lanes.start_with(1).expect("the first background read starts under the cap");
+        assert_eq!(background.lane, 0);
+        let high = lanes.start_with(1).expect("the capped class does not hold back a higher one");
+        assert_eq!(high.lane, 1, "the high class still starts");
+        assert!(lanes.start_with(1).is_none(), "the background class is capped at one");
+        lanes.finish(&background, Ok(()));
+        assert!(lanes.start_with(1).is_some(), "a background read starts once one has finished");
+    }
+
+    #[test]
+    fn the_decode_line_names_every_class_and_the_admission_counts() {
+        let _serial = serial();
         let line = counts::decode_line(5.0);
         for name in counts::CLASS_NAMES {
             assert!(line.contains(&format!("{name}:")), "{line}");
         }
+        assert!(line.contains("decode admission"), "the admission counters print: {line}");
         assert!(counts::line().contains("status entries written"), "the batch line stays");
     }
 }
