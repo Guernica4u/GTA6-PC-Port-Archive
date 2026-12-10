@@ -28,6 +28,7 @@ pub mod playtime;
 mod shots;
 pub mod taa;
 pub(crate) mod ui;
+pub(crate) mod vram_page;
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
