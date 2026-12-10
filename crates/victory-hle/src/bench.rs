@@ -328,6 +328,7 @@ pub enum Step {
         /// in the route): the movement is the same no matter where the character
         /// faces or where the camera points.
         direction: Option<(f32, f32)>,
+        keep_input: bool,
         /// Height offset (meters) added during the glide (e.g. `+8.0` to stay
         /// clear of traffic/props).
         z_offset: f32,
@@ -431,6 +432,7 @@ pub fn builtin_cruise_config_heading(heading: Option<f32>) -> BenchConfig {
                 heading,
                 heading_offset: 0.0,
                 direction: None,
+                keep_input: false,
                 z_offset: 8.0,
                 speed: 30.0,
                 seconds: Some(15.0),
@@ -446,6 +448,7 @@ pub fn builtin_cruise_config_heading(heading: Option<f32>) -> BenchConfig {
                 heading,
                 heading_offset: 180.0,
                 direction: None,
+                keep_input: false,
                 z_offset: 0.0,
                 speed: 30.0,
                 seconds: Some(15.0),
@@ -865,6 +868,7 @@ pub fn parse_config(text: &str) -> Result<BenchConfig, String> {
                             heading: sec.get_f32("heading"),
                             heading_offset,
                             direction,
+                            keep_input: sec.get_bool("keep_input").unwrap_or(false),
                             z_offset: sec.get_f32("z_offset").unwrap_or(0.0),
                             speed,
                             seconds,
@@ -979,6 +983,7 @@ pub fn parse_config(text: &str) -> Result<BenchConfig, String> {
                         heading: None,
                         heading_offset: 0.0,
                         direction: None,
+                        keep_input: false,
                         z_offset: *cruise_z_offset,
                         speed: *cruise_speed,
                         seconds: None,
@@ -996,6 +1001,7 @@ pub fn parse_config(text: &str) -> Result<BenchConfig, String> {
                     heading: *heading,
                     heading_offset: 0.0,
                     direction: None,
+                    keep_input: false,
                     z_offset: *cruise_z_offset,
                     speed: *cruise_speed,
                     seconds: Some(*cruise_s),
@@ -1952,6 +1958,7 @@ mod title {
                     heading,
                     heading_offset,
                     direction,
+                    keep_input,
                     z_offset,
                     speed,
                     seconds,
@@ -1966,10 +1973,14 @@ mod title {
                         free_player_for_teleport(base, *exit_vehicle, do_nudge);
                         freed_once = true;
                     }
-                    let Some((cur_pose, _)) = read_player_pose(base) else {
-                        tracing::warn!(spot = %name, "BENCH_GLIDE_FAILED: player pose unreadable");
+                    let Some((cur_pose, in_vehicle)) = read_player_pose(base) else {
+                        tracing::warn!(spot = %name, "BENCH_SPOT_INVALID: glide pose unreadable");
                         continue;
                     };
+                    if *keep_input && in_vehicle {
+                        tracing::warn!(spot = %name, "BENCH_SPOT_INVALID: steady glide must start on foot");
+                        continue;
+                    }
                     let base_start = start.unwrap_or((cur_pose.x, cur_pose.y, cur_pose.z));
                     let glide_start = (base_start.0, base_start.1, base_start.2 + *z_offset);
                     let (glide_end, glide_heading, dur_s) = match *end {
@@ -2023,11 +2034,11 @@ mod title {
                         to = format_args!("({:.1}, {:.1}, {:.1})", glide_end.0, glide_end.1, glide_end.2),
                         speed,
                         seconds = format_args!("{dur_s:.1}"),
-                        ?glide_heading,
+                        ?glide_heading, keep_input,
                         "BENCH_STEP: noclip glide"
                     );
                     // Snap to start first so lift/heading take effect before starting the clock.
-                    let _ = run_on_game_thread(
+                    if let Err(error) = run_on_game_thread(
                         GameOp::Teleport {
                             name: name.clone(),
                             x: glide_start.0,
@@ -2036,7 +2047,10 @@ mod title {
                             heading: glide_heading,
                         },
                         Duration::from_secs(10),
-                    );
+                    ) {
+                        tracing::warn!(spot = %name, %error, "BENCH_SPOT_INVALID: glide start failed");
+                        continue;
+                    }
                     if *settle_s > 0.0 {
                         std::thread::sleep(Duration::from_secs_f64(*settle_s));
                     }
@@ -2053,8 +2067,12 @@ mod title {
                             last_step_at: started_at,
                         });
                     }
+                    if *keep_input {
+                        set_pad_state(BenchPad { left_y: 0.5, ..BenchPad::default() });
+                    }
                     GLIDE_ACTIVE.store(true, Relaxed);
                     let frames_start = crate::frames_begun();
+                    let compile_start = victory_gpu::pipeline::fresh_compile_count();
                     if *measure {
                         victory_gpu::bench_sample_begin();
                         tracing::info!(
@@ -2095,26 +2113,22 @@ mod title {
                     }
                     GLIDE_ACTIVE.store(false, Relaxed);
                     *ACTIVE_GLIDE.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                    let glide_samples = if *measure {
-                        victory_gpu::bench_sample_end()
-                    } else {
-                        Vec::new()
-                    };
-                    // Land cleanly at exact endpoint.
-                    let _ = run_on_game_thread(
-                        GameOp::Teleport {
-                            name: name.clone(),
-                            x: glide_end.0,
-                            y: glide_end.1,
-                            z: glide_end.2,
-                            heading: glide_heading,
-                        },
-                        Duration::from_secs(5),
-                    );
-                    if *measure {
-                        let elapsed = started_at.elapsed().as_secs_f64();
-                        let frames_end = crate::frames_begun();
-                        let delta_frames = frames_end.saturating_sub(frames_start);
+                    let measurement = measure.then(victory_gpu::bench_sample_end);
+                    let fresh_compiles = victory_gpu::pipeline::fresh_compile_count().saturating_sub(compile_start);
+                    if *keep_input {
+                        clear_pad_state();
+                    }
+                    let observed_end = read_player_pose(base).map(|(pose, _)| pose);
+                    if *keep_input && observed_end.is_none_or(|pose| {
+                        let error = (pose.x - glide_end.0).hypot(pose.y - glide_end.1)
+                            .hypot(pose.z - glide_end.2);
+                        !error.is_finite() || error > 2.0
+                    }) {
+                        tracing::warn!(spot = %name, ?observed_end, ?glide_end,
+                            "BENCH_SPOT_INVALID: glide missed its measured endpoint");
+                        continue;
+                    }
+                    if let Some((elapsed, delta_frames, glide_samples)) = measurement {
                         let avg_fps = if elapsed > 0.0 {
                             delta_frames as f64 / elapsed
                         } else {
@@ -2133,9 +2147,22 @@ mod title {
                             max_ms = format_args!("{max_ms:.1}"),
                             gt50,
                             gt100,
+                            fresh_compiles,
+                            ?observed_end,
                             "BENCH_SPOT_END"
                         );
                     }
+                    // Land cleanly at exact endpoint.
+                    let _ = run_on_game_thread(
+                        GameOp::Teleport {
+                            name: name.clone(),
+                            x: glide_end.0,
+                            y: glide_end.1,
+                            z: glide_end.2,
+                            heading: glide_heading,
+                        },
+                        Duration::from_secs(5),
+                    );
                 }
                 Step::Measure {
                     name,
@@ -2148,6 +2175,7 @@ mod title {
                     }
                     let frames_start = crate::frames_begun();
                     let pose_start = read_player_pose(base).map(|(p, _)| p);
+                    let compile_start = victory_gpu::pipeline::fresh_compile_count();
                     victory_gpu::bench_sample_begin();
                     tracing::info!(
                         spot = %name,
@@ -2158,12 +2186,9 @@ mod title {
                         z = pose_start.map(|p| p.z).unwrap_or(f32::NAN),
                         "BENCH_SPOT_START"
                     );
-                    let measure_start = Instant::now();
                     std::thread::sleep(Duration::from_secs_f64((*seconds).max(0.1)));
-                    let samples = victory_gpu::bench_sample_end();
-                    let elapsed = measure_start.elapsed().as_secs_f64();
-                    let frames_end = crate::frames_begun();
-                    let delta_frames = frames_end.saturating_sub(frames_start);
+                    let (elapsed, delta_frames, samples) = victory_gpu::bench_sample_end();
+                    let fresh_compiles = victory_gpu::pipeline::fresh_compile_count().saturating_sub(compile_start);
                     let avg_fps = if elapsed > 0.0 {
                         delta_frames as f64 / elapsed
                     } else {
@@ -2182,6 +2207,7 @@ mod title {
                         max_ms = format_args!("{max_ms:.1}"),
                         gt50,
                         gt100,
+                        fresh_compiles,
                         "BENCH_SPOT_END"
                     );
                 }
@@ -2204,44 +2230,72 @@ mod title {
                         tracing::info!(spot = %name, settle_s, "BENCH_SPOT_SETTLE: waiting for streaming/pipelines to settle");
                         std::thread::sleep(Duration::from_secs_f64(*settle_s));
                     }
-                    let frames_start = crate::frames_begun();
-                    let pose_start = read_player_pose(base).map(|(p, _)| p);
+                    let Some((pose_start, false)) = read_player_pose(base) else {
+                        tracing::warn!(spot = %name, "BENCH_SPOT_INVALID: walk must start on foot with a readable pose");
+                        continue;
+                    };
                     tracing::info!(
-                        spot = %name,
-                        seconds,
-                        frames_start,
-                        x = pose_start.map(|p| p.x).unwrap_or(f32::NAN),
-                        y = pose_start.map(|p| p.y).unwrap_or(f32::NAN),
-                        z = pose_start.map(|p| p.z).unwrap_or(f32::NAN),
-                        "BENCH_SPOT_START"
+                        spot = %name, seconds, x = pose_start.x, y = pose_start.y, z = pose_start.z,
+                        heading = pose_start.heading_deg, "BENCH_SPOT_START"
                     );
                     set_pad_state(BenchPad {
                         left_y: *forward,
                         right_x: *turn,
                         ..BenchPad::default()
                     });
-                    let measure_start = Instant::now();
-                    std::thread::sleep(Duration::from_secs_f64((*seconds).max(0.1)));
+                    let compile_start = victory_gpu::pipeline::fresh_compile_count();
+                    victory_gpu::bench_sample_begin();
+                    let duration = Duration::from_secs_f64((*seconds).max(0.1));
+                    let deadline = Instant::now() + duration;
+                    let interval = Duration::from_secs(2);
+                    let mut last_pose = pose_start;
+                    let walk_result = loop {
+                        let remaining = deadline.saturating_duration_since(Instant::now());
+                        if remaining.is_zero() {
+                            break Ok(last_pose);
+                        }
+                        let wait = remaining.min(interval);
+                        std::thread::sleep(wait);
+                        let Some((pose, false)) = read_player_pose(base) else {
+                            break Err("player left foot control or pose became unreadable");
+                        };
+                        let progress = (pose.x - last_pose.x).hypot(pose.y - last_pose.y);
+                        if !progress.is_finite() || (wait == interval && progress < 0.25) {
+                            break Err("walk stalled, possibly blocked by a wall or obstacle");
+                        }
+                        last_pose = pose;
+                    };
+                    let (elapsed, frames, samples) = victory_gpu::bench_sample_end();
+                    let fresh_compiles = victory_gpu::pipeline::fresh_compile_count().saturating_sub(compile_start);
                     clear_pad_state();
-                    let elapsed = measure_start.elapsed().as_secs_f64();
-                    let frames_end = crate::frames_begun();
-                    let delta_frames = frames_end.saturating_sub(frames_start);
-                    let avg_fps = if elapsed > 0.0 {
-                        delta_frames as f64 / elapsed
-                    } else {
-                        0.0
+                    let pose_end = match walk_result {
+                        Ok(pose) => pose,
+                        Err(reason) => {
+                            tracing::warn!(spot = %name, reason, x = last_pose.x, y = last_pose.y,
+                                z = last_pose.z, "BENCH_SPOT_INVALID: walk lost progress");
+                            continue;
+                        }
                     };
-                    let pose_end = read_player_pose(base).map(|(p, _)| p);
-                    let moved = match (pose_start, pose_end) {
-                        (Some(a), Some(b)) => (b.x - a.x).hypot(b.y - a.y),
-                        _ => 0.0,
-                    };
+                    let moved = (pose_end.x - pose_start.x).hypot(pose_end.y - pose_start.y);
+                    if !moved.is_finite() || moved < 1.0 || samples.is_empty() {
+                        tracing::warn!(spot = %name, moved_m = moved, frames,
+                            "BENCH_SPOT_INVALID: walk did not move at least one metre or did not record two presents");
+                        continue;
+                    }
+                    let avg_fps = frames as f64 / elapsed;
+                    let (p1_low, p95_ms, p99_ms, max_ms, gt50, gt100) = summarize_frametimes(&samples);
                     tracing::info!(
                         spot = %name,
                         elapsed_s = format_args!("{elapsed:.2}"),
-                        frames = delta_frames,
+                        frames,
                         avg_fps = format_args!("{avg_fps:.2}"),
+                        p1_low = format_args!("{p1_low:.2}"),
+                        p95_ms = format_args!("{p95_ms:.1}"),
+                        p99_ms = format_args!("{p99_ms:.1}"),
+                        max_ms = format_args!("{max_ms:.1}"),
+                        gt50, gt100, fresh_compiles,
                         moved_m = format_args!("{moved:.1}"),
+                        end_x = pose_end.x, end_y = pose_end.y, end_z = pose_end.z,
                         "BENCH_SPOT_END"
                     );
                 }

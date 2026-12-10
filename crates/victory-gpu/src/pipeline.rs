@@ -674,7 +674,7 @@ pub(crate) fn compile_progress() -> (u64, u64, u64) {
 /// (slow loads/creations >= `VICTORY_PIPELINE_CACHED_MS`), excluding fast
 /// library and driver-cache hits.
 #[cfg(windows)]
-pub(crate) fn fresh_compile_count() -> u64 {
+pub fn fresh_compile_count() -> u64 {
     use std::sync::atomic::Ordering::Relaxed;
     library::PATHS[library::LIBRARY_COMPILED][0].load(Relaxed)
         + library::PATHS[library::FRESH][0].load(Relaxed)

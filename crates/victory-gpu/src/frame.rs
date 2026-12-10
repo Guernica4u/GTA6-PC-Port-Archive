@@ -255,7 +255,6 @@ pub(crate) extern "system" fn wait(
         // Tokens count frames (consecutive), not ticks.
         let frame = FRAME.fetch_add(1, Ordering::Relaxed) + 1;
         pace::begun();
-        bench_record_frame();
         if !token.is_null() {
             // SAFETY: checked non-null; the title passes its token.
             unsafe { token.write(frame) };
@@ -369,33 +368,50 @@ pub(crate) extern "system" fn statistics(
 /// Exact per-frame frametime capture for automated benchmarks (zero overhead
 /// when inactive — gated by a single relaxed atomic load).
 static BENCH_SAMPLING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-static BENCH_SAMPLES: Mutex<(Option<Instant>, Vec<f64>)> = Mutex::new((None, Vec::new()));
+#[derive(Default)]
+struct BenchSamples {
+    started: Option<Instant>,
+    last_present: Option<Instant>,
+    intervals: Vec<f64>,
+}
+
+static BENCH_SAMPLES: Mutex<BenchSamples> = Mutex::new(BenchSamples {
+    started: None,
+    last_present: None,
+    intervals: Vec::new(),
+});
 
 #[inline]
-fn bench_record_frame() {
-    if !BENCH_SAMPLING.load(Ordering::Relaxed) {
+pub(crate) fn bench_record_present(now: Instant) {
+    if !BENCH_SAMPLING.load(Ordering::Acquire) {
         return;
     }
-    let now = Instant::now();
-    let mut guard = BENCH_SAMPLES.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(prev) = guard.0.replace(now) {
-        guard.1.push(now.duration_since(prev).as_secs_f64() * 1000.0);
+    let mut samples = BENCH_SAMPLES.lock().unwrap_or_else(|e| e.into_inner());
+    if samples.started.is_none_or(|start| now < start)
+        || samples.last_present.is_some_and(|last| now <= last)
+    {
+        return;
+    }
+    if let Some(last) = samples.last_present.replace(now) {
+        samples.intervals.push(now.duration_since(last).as_secs_f64() * 1000.0);
     }
 }
 
 pub(crate) fn bench_sample_begin() {
-    let mut guard = BENCH_SAMPLES.lock().unwrap_or_else(|e| e.into_inner());
-    guard.0 = Some(Instant::now());
-    guard.1.clear();
-    guard.1.reserve(2048);
+    let mut samples = BENCH_SAMPLES.lock().unwrap_or_else(|e| e.into_inner());
+    samples.intervals.clear();
+    samples.intervals.reserve(2048);
+    samples.last_present = None;
+    samples.started = Some(Instant::now());
     BENCH_SAMPLING.store(true, Ordering::Release);
 }
 
-pub(crate) fn bench_sample_end() -> Vec<f64> {
+pub(crate) fn bench_sample_end() -> (f64, u64, Vec<f64>) {
+    let mut samples = BENCH_SAMPLES.lock().unwrap_or_else(|e| e.into_inner());
+    let elapsed = samples.started.take().map_or(0.0, |start| start.elapsed().as_secs_f64());
     BENCH_SAMPLING.store(false, Ordering::Release);
-    let mut guard = BENCH_SAMPLES.lock().unwrap_or_else(|e| e.into_inner());
-    guard.0 = None;
-    std::mem::take(&mut guard.1)
+    let presents = samples.intervals.len() as u64 + u64::from(samples.last_present.take().is_some());
+    (elapsed, presents, std::mem::take(&mut samples.intervals))
 }
 
 #[cfg(test)]

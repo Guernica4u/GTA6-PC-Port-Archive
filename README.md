@@ -328,23 +328,13 @@ scripts\batch.ps1 -Exe ...\game_scarlett_master.exe `
 `-Baseline` / `-Candidate` default to `target\<Build>\victory.exe`, so switch
 sets alone can be measured on one build.
 
-### Steady route (walking-speed, deterministic gates)
+### Steady route (fixed-direction glide)
 
-The street route flies through streaming content; the same spot can see 1.3k to
-10k+ draws between runs, which swamps a few-percent effect. For gates of
-features that are **not** about streaming throughput (stand-in quality, frame
-pipelining, page locking, cache behaviour) use the checked-in steady route
-`scripts\bench\steady_route.toml`:
-
-- starts from the save's **spawn** (no teleport: teleporting from the spawn state
-  dropped the ped from ground z and it fell/ragdolled a different way each run,
-  which drifted the heading), waits for the world, idles 8 s, then walks for 40 s using the bench's `walk` step, which **holds the left stick**
-  (ly = 0.5, walking pace) while measuring, so the controller is continuously
-  touched and the title's idle/demo camera cannot take over;
-- the continuous movement keeps the title's idle/demo camera from taking over,
-  and there is no camera-look step, no vehicles, no falls, no collision changes
-  and no damage;
-- one measured pass, no warm-up lap (warm-up runs are banned).
+Use `scripts/bench/steady_route.toml` for an 8-second idle followed by a
+40-second measured glide at 1.5 m/s. The glide starts from the same world
+coordinate above ground, travels in a fixed direction, and holds bench stick
+input to keep the title from idling. Use the same save and cache for both arms.
+The A/B scorer rejects fresh pipeline compiles recorded during a measured spot.
 
 With `-Config` pointing at it,
 `scripts\batch.ps1 -Quick -Config scripts\bench\steady_route.toml` gives a

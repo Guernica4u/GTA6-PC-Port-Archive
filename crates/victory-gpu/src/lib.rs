@@ -204,13 +204,13 @@ pub fn frames_begun() -> u64 {
     frame::current()
 }
 
-/// Begins collecting per-frame deltas (in ms) for automated benchmarks.
+/// Begins collecting successful native presents for an automated benchmark.
 pub fn bench_sample_begin() {
     frame::bench_sample_begin();
 }
 
-/// Stops collecting per-frame deltas and returns all recorded frame times (ms).
-pub fn bench_sample_end() -> Vec<f64> {
+/// Returns the capture duration in seconds, present count, and present intervals in milliseconds.
+pub fn bench_sample_end() -> (f64, u64, Vec<f64>) {
     frame::bench_sample_end()
 }
 #[cfg(windows)]

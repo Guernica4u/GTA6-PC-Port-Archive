@@ -101,10 +101,16 @@ function Get-RunHealth([string]$Text) {
     foreach ($m in [regex]::Matches($scoped, 'pipe_making=(\d+)')) {
         $pipeMaking += [int]$m.Groups[1].Value
     }
+    $measuredFresh = 0
+    foreach ($m in [regex]::Matches($scoped, 'BENCH_SPOT_END.*fresh_compiles=(\d+)')) {
+        $measuredFresh += [int]$m.Groups[1].Value
+    }
     $fresh = [regex]::Matches($Text, '(\d+) compiled fresh')
     [PSCustomObject]@{
         # -1: the log does not say (an older build; the other signs decide).
         Fresh         = if ($fresh.Count -gt 0) { [int]$fresh[$fresh.Count - 1].Groups[1].Value } else { -1 }
+        MeasuredFresh = $measuredFresh
+        InvalidSpots  = ([regex]::Matches($Text, 'BENCH_SPOT_INVALID')).Count
         PipeMaking    = $pipeMaking
         CompileWaits  = ([regex]::Matches($scoped, 'pipeline compile wait stalled frame')).Count
         SlowPipelines = ([regex]::Matches($scoped, 'host pipeline took long to make')).Count
@@ -116,6 +122,8 @@ function Get-RunHealth([string]$Text) {
 function Test-RunMeasurable($Health, [int]$FreshLimit) {
     $freshOk = ($Health.Fresh -lt 0) -or ($Health.Fresh -le $FreshLimit)
     $why = @()
+    if ($Health.MeasuredFresh -gt 0) { $why += "$($Health.MeasuredFresh) pipeline compile(s) during measured spots" }
+    if ($Health.InvalidSpots -gt 0) { $why += "$($Health.InvalidSpots) invalid benchmark spot(s)" }
     if (-not $freshOk) { $why += "$($Health.Fresh) host pipelines compiled fresh (limit $FreshLimit)" }
     if ($Health.PipeMaking -gt 0) { $why += "pipe_making=$($Health.PipeMaking) in the log" }
     if ($Health.CompileWaits -gt 0) { $why += "$($Health.CompileWaits) pipeline compile wait(s)" }
@@ -214,6 +222,16 @@ host pipelines since the start: 3 compiled fresh
 
     Add-SelfCheck $checks 'a clean run is measurable' {
         (Test-RunMeasurable (Get-RunHealth $clean) 5).Ok
+    }
+    Add-SelfCheck $checks 'an invalid walk disqualifies a run with a valid idle spot' {
+        $log = "BENCH_SPOT_START spot=steady_idle`nBENCH_SPOT_END spot=steady_idle`nBENCH_SPOT_INVALID spot=steady_walk"
+        $health = Test-RunMeasurable (Get-RunHealth $log) 5
+        (-not $health.Ok) -and ($health.Reason -match 'invalid benchmark spot')
+    }
+    Add-SelfCheck $checks 'one fresh compile in a measured spot rejects an otherwise clean run' {
+        $log = "BENCH_SPOT_START spot=steady_glide`nBENCH_SPOT_END spot=steady_glide fresh_compiles=1"
+        $health = Test-RunMeasurable (Get-RunHealth $log) 5
+        (-not $health.Ok) -and ($health.Reason -match 'compile.*during measured spots')
     }
     Add-SelfCheck $checks 'a run with pipe_making is left out' {
         -not (Test-RunMeasurable (Get-RunHealth $warm) 5).Ok
@@ -465,7 +483,13 @@ foreach ($arm in @('A', 'B')) {
             }
             $fpsVal = if ($null -ne $spot.avg_fps) { [double]$spot.avg_fps } else { [double]$spot.fps.avg }
             $agg[$arm][$key].Fps.Add($fpsVal)
-            $agg[$arm][$key].P95.Add([double]$spot.frame_ms.p95)
+            $exactP95 = $spot.PSObject.Properties['p95_ms']
+            $p95 = if ($null -ne $exactP95 -and $null -ne $exactP95.Value) {
+                [double]$exactP95.Value
+            } else {
+                [double]$spot.frame_ms.p95
+            }
+            $agg[$arm][$key].P95.Add($p95)
         }
     }
 }

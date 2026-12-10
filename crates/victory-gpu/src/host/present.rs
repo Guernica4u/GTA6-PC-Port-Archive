@@ -227,6 +227,7 @@ impl Meter {
         if status != S_OK {
             return false;
         }
+        crate::frame::bench_record_present(now);
         self.frame_at(hwnd, now);
         true
     }

@@ -100,6 +100,7 @@ function Parse-BenchLog {
                 MaxMs       = $null
                 Gt50        = $null
                 Gt100       = $null
+                FreshCompiles = $null
                 DurationS   = $null
                 Frames      = $null
                 Fps         = [System.Collections.Generic.List[double]]::new()
@@ -114,6 +115,11 @@ function Parse-BenchLog {
         }
         if ($null -eq $cur) { continue }
 
+        if ($line -match 'BENCH_SPOT_INVALID') {
+            $cur = $null
+            continue
+        }
+
         if ($line -match 'BENCH_SPOT_END') {
             if ($line -match 'elapsed_s=([0-9.]+)') { $cur.DurationS = [double]$Matches[1] }
             if ($line -match 'frames=([0-9]+)') { $cur.Frames = [int]$Matches[1] }
@@ -124,6 +130,7 @@ function Parse-BenchLog {
             if ($line -match 'max_ms=([0-9.]+)') { $cur.MaxMs = [double]$Matches[1] }
             if ($line -match 'gt50=([0-9]+)') { $cur.Gt50 = [int]$Matches[1] }
             if ($line -match 'gt100=([0-9]+)') { $cur.Gt100 = [int]$Matches[1] }
+            if ($line -match 'fresh_compiles=([0-9]+)') { $cur.FreshCompiles = [int]$Matches[1] }
             $spots.Add($cur)
             $cur = $null
             continue
@@ -200,6 +207,13 @@ function Parse-BenchLog {
                 avg_fps  = $s.AvgFpsEnd
                 fps      = & $stats $s.Fps
                 frame_ms = & $stats $s.FrameMs
+                p1_low   = $s.P1Low
+                p95_ms   = $s.P95Ms
+                p99_ms   = $s.P99Ms
+                max_ms   = $s.MaxMs
+                gt50     = $s.Gt50
+                gt100    = $s.Gt100
+                fresh_compiles = $s.FreshCompiles
                 prep_ms  = & $stats $s.PrepMs
                 draws    = & $stats $s.Draws
             }

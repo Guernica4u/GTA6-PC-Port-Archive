@@ -1,11 +1,5 @@
-# Steady gate route: spawn, get OUT of any vehicle, idle, then a measured DRAG
-# in an absolute world direction.
-#
-# The drag uses the bench's `direction` field (world/map bound), so it moves the
-# same way every run regardless of where the character looks or the camera faces:
-#   direction = "x+"   (map +x; change to x- / y+ / y- to go another way)
-# at walking speed 1.5 m/s for 40 s, z_offset 0, no teleport, no walls, no
-# vehicles, no falls, no collision changes, no damage, no warm-up lap.
+# Steady gate with an elevated, fixed-direction glide and held stick input.
+# Use the same save for both arms.
 auto_enter_world = true
 world_settle_s = 8.0
 hour = 12
@@ -48,15 +42,20 @@ name = "steady_idle"
 settle_s = 2.0
 seconds = 8.0
 
-# Absolute map direction, clockwork-identical each run.
 [[step]]
 type = "glide"
-name = "steady_drag"
+name = "steady_glide"
+x = -2396.0
+y = -5665.7
+z = 3.8
 direction = "x+"
-z_offset = 0.0
+z_offset = 8.0
 speed = 1.5
 seconds = 40.0
 settle_s = 0.0
+keep_input = true
 measure = true
-exit_vehicle = false
-free_move_s = 0.0
+exit_vehicle = true
+
+[[step]]
+type = "exit"
