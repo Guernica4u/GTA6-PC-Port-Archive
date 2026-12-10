@@ -2913,7 +2913,11 @@ fn wide_each_jobs(n: usize, include_caller: bool, work: impl Fn(usize) + Send + 
                     break;
                 }
                 let end = (start + stride).min(n);
+                let workers = workers();
                 for i in start..end {
+                    if i > start && workers.leaf_there.load(Ordering::Relaxed) > 0 {
+                        drain_one_leaf();
+                    }
                     work(i);
                 }
             }) as Job

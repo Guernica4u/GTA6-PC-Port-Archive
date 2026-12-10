@@ -2936,23 +2936,32 @@ impl PreludeBatch {
                         if let Some(t) = timer {
                             t.mark(rec.quiet(), "prelude_parked");
                         }
-                        if !parked.legacy.is_empty() {
-                            rec.barriers(&parked.legacy);
-                        }
-                        if let Some(g) = parked.global {
-                            let gb = D3D12_GLOBAL_BARRIER {
-                                SyncBefore: D3D12_BARRIER_SYNC(g.sync_before as i32),
-                                SyncAfter: D3D12_BARRIER_SYNC(g.sync_after as i32),
-                                AccessBefore: D3D12_BARRIER_ACCESS(g.access_before as i32),
-                                AccessAfter: D3D12_BARRIER_ACCESS(g.access_after as i32),
-                            };
-                            if !rec.global(&gb) {
-                                place::wait_for_all(host, rec.list_for_query());
+                        fn replay_parked(host: &Host, rec: &rec::Rec, p: &rec::ParkedBarriers) {
+                            for prev in &p.prior {
+                                replay_parked(host, rec, prev);
+                            }
+                            // SAFETY: caller upholds open list and borrowed COM lifetimes.
+                            unsafe {
+                                if !p.legacy.is_empty() {
+                                    rec.barriers(&p.legacy);
+                                }
+                                if let Some(g) = p.global {
+                                    let gb = D3D12_GLOBAL_BARRIER {
+                                        SyncBefore: D3D12_BARRIER_SYNC(g.sync_before as i32),
+                                        SyncAfter: D3D12_BARRIER_SYNC(g.sync_after as i32),
+                                        AccessBefore: D3D12_BARRIER_ACCESS(g.access_before as i32),
+                                        AccessAfter: D3D12_BARRIER_ACCESS(g.access_after as i32),
+                                    };
+                                    if !rec.global(&gb) {
+                                        place::wait_for_all(host, rec.list_for_query());
+                                    }
+                                }
+                                for b in &p.buffers {
+                                    let _ = rec.buffer_barrier(std::ptr::read(b));
+                                }
                             }
                         }
-                        for b in &parked.buffers {
-                            let _ = rec.buffer_barrier(std::ptr::read(b));
-                        }
+                        replay_parked(host, rec, parked);
                     }
                     PreludeItem::WaitForAll => {
                         if let Some(t) = timer {

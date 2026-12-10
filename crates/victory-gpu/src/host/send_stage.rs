@@ -404,6 +404,111 @@ fn close_open_tail(tc: TailClose) {
     }
 }
 
+/// Executes a `ReadyJob`'s pending `deferred_pre`, `wait_other`, `merged_pre`,
+/// `extra_sent_as`, and `lists` onto `host.queue_of(queue)` WITHOUT calling
+/// `Signal`, clearing the consumed fields from `ready`. Used both by normal
+/// [`dispatch`] and by [`resolve_deferred_present`] to push Frame N's final
+/// graphics work to the GPU immediately whenever the swap-chain latency
+/// waitable is not yet signaled.
+fn dispatch_prefix(host: &super::Host, ready: &mut ReadyJob) {
+    let queue = ready.queue;
+    // Submit unmerged `pre_sync` right before the main batch (after prelude
+    // recording, tail closes, and heap sync) so the copy queue has maximal
+    // time to finish before `up_wait` checks `GetCompletedValue()`.
+    if let Some(pre) = ready.deferred_pre.take() {
+        if pre.sync.is_some() || pre.sent_as > 0 {
+            if pre.sync_wait_other > 0 {
+                host.order(pre.sync_queue, pre.sync_wait_other, pre.sync_wait_why);
+            }
+            let sync_q = host.queue_of(pre.sync_queue);
+            if let Some((fence, val)) = pre.up_wait {
+                // SAFETY: a fence of ours that the copy queue signals.
+                if unsafe { fence.GetCompletedValue() } < val
+                    && let Err(e) = unsafe { sync_q.Wait(&fence, val) }
+                {
+                    tracing::warn!(error = %e, "the queue could not wait for the up queue: waited on the CPU");
+                    // SAFETY: as above; a null event waits until the value is reached.
+                    let _ = unsafe { fence.SetEventOnCompletion(val, windows::Win32::Foundation::HANDLE::default()) };
+                }
+            }
+            let mut order = super::DRAW_ORDER.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(sync) = pre.sync {
+                let cmd = match sync.close_into_cmd() {
+                    Ok(cmd) => cmd,
+                    Err(e) => super::fail(format_args!("a deferred pre-sync list did not close ({e})")),
+                };
+                // SAFETY: closed sync list for `pre.sync_queue`; live buffers held by the flight.
+                unsafe { sync_q.ExecuteCommandLists(&[Some(cmd)]) };
+            }
+            if pre.sent_as > 0 {
+                *order = (*order).max(pre.sent_as);
+            }
+            drop(order);
+        }
+        if !pre.extra.is_empty() {
+            if ready.pre_wait_compute > 0 {
+                host.order(crate::queues::GRAPHICS, ready.pre_wait_compute, crate::queues::WHY_SEND);
+                ready.pre_wait_compute = 0;
+            }
+            let batch: Vec<Option<ID3D12CommandList>> = pre.extra.into_iter().map(Some).collect();
+            // SAFETY: closed DIRECT pre-transition lists; live textures held by the flight.
+            unsafe { host.queue.ExecuteCommandLists(&batch) };
+        }
+        if ready.pre_sync_signal > 0 {
+            let sig = std::mem::replace(&mut ready.pre_sync_signal, 0);
+            // SAFETY: our graphics queue and graphics fence; monotonic value.
+            if let Err(e) = unsafe { host.queue.Signal(&host.fence, sig) } {
+                super::fail(format_args!("pre-sync signal on graphics queue failed ({e})"));
+            }
+            host.signalled[crate::queues::GRAPHICS].store(sig, Ordering::Release);
+            SENT_FENCE.store(sig, Ordering::Release);
+        }
+    }
+    if ready.wait_other > 0 {
+        let wait_other = std::mem::replace(&mut ready.wait_other, 0);
+        host.order(queue, wait_other, ready.wait_why);
+    }
+    let mut lists = std::mem::take(&mut ready.lists);
+    let mut cuts = std::mem::take(&mut ready.cuts);
+    if let Some((up_wait, sync, sent_as)) = ready.merged_pre.take() {
+        let sync_q = host.queue_of(queue);
+        if let Some((fence, val)) = up_wait {
+            // SAFETY: a fence of ours that the copy queue signals.
+            if unsafe { fence.GetCompletedValue() } < val
+                && let Err(e) = unsafe { sync_q.Wait(&fence, val) }
+            {
+                tracing::warn!(error = %e, "the queue could not wait for the up queue: waited on the CPU");
+                // SAFETY: as above; a null event waits until the value is reached.
+                let _ = unsafe { fence.SetEventOnCompletion(val, windows::Win32::Foundation::HANDLE::default()) };
+            }
+        }
+        if sent_as > 0 {
+            let mut order = super::DRAW_ORDER.lock().unwrap_or_else(|e| e.into_inner());
+            *order = (*order).max(sent_as);
+        }
+        if let Some(cmd) = sync {
+            lists.insert(0, Some(cmd));
+            cuts.iter_mut().for_each(|c| *c += 1);
+        }
+    }
+    if ready.extra_sent_as > 0 {
+        let extra = std::mem::replace(&mut ready.extra_sent_as, 0);
+        let mut order = super::DRAW_ORDER.lock().unwrap_or_else(|e| e.into_inner());
+        *order = (*order).max(extra);
+    }
+    if !lists.is_empty() {
+        if !ready.queue_noted {
+            host.note_queue_sent(queue);
+            ready.queue_noted = true;
+        }
+        // SAFETY: closed lists; the fence is signalled by `dispatch` once all lists
+        // (including any deferred `present_copy`) have been submitted.
+        unsafe {
+            host.send_parts_on_with_ahead(queue, &lists, cuts, ready.value, 0);
+        }
+    }
+}
+
 /// Finalizes any `DeferredCopy` (and/or still-open `TailClose`) on `victory-send`
 /// strictly after `present_worker_wait_idle()` so swap-chain calls never race
 /// with Frame N-1's `Present`.
@@ -419,12 +524,26 @@ fn resolve_deferred_present(host: &super::Host, ready: &mut ReadyJob) {
     if let Some(h) = copy.waitable
         && super::present_stage::last_present_ok()
     {
+        let handle = windows::Win32::Foundation::HANDLE(h as *mut std::ffi::c_void);
+        // Probe the frame-latency waitable without blocking first. If it is not
+        // yet signaled and this submission carries Frame N's final graphics
+        // work, close `open_tail` and dispatch that graphics work onto
+        // `host.queue` immediately so the GPU stays busy while we wait for the
+        // swap chain, then record the `present_copy` on a pooled list right
+        // before `dispatch` signals `ready.value` (strict FIFO preserved).
         // SAFETY: live handle from `GetFrameLatencyWaitableObject`, kept alive by `Presenter`.
-        unsafe {
-            windows::Win32::System::Threading::WaitForSingleObject(
-                windows::Win32::Foundation::HANDLE(h as *mut std::ffi::c_void),
-                100,
-            );
+        let probe = unsafe { windows::Win32::System::Threading::WaitForSingleObject(handle, 0) };
+        if probe != windows::Win32::Foundation::WAIT_OBJECT_0 {
+            if !ready.lists.is_empty() || ready.deferred_pre.is_some() || ready.merged_pre.is_some() {
+                if let Some(tc) = ready.open_tail.take() {
+                    close_open_tail(tc);
+                }
+                dispatch_prefix(host, ready);
+            }
+            // SAFETY: live handle from `GetFrameLatencyWaitableObject`, kept alive by `Presenter`.
+            unsafe {
+                windows::Win32::System::Threading::WaitForSingleObject(handle, 100);
+            }
         }
     }
     // SAFETY: `present_worker_wait_idle()` has returned; swap chain is live and idle.
@@ -537,7 +656,6 @@ struct PresentWorker {
     state: Mutex<PresentWorkerState>,
     has_work: Condvar,
     idle: Condvar,
-    active: std::sync::atomic::AtomicBool,
 }
 
 struct PresentWorkerState {
@@ -551,12 +669,7 @@ impl PresentWorker {
             state: Mutex::new(PresentWorkerState { pending: None, busy: false }),
             has_work: Condvar::new(),
             idle: Condvar::new(),
-            active: std::sync::atomic::AtomicBool::new(false),
         }
-    }
-
-    fn is_busy(&self) -> bool {
-        self.active.load(Ordering::Acquire)
     }
 
     fn start_fn(&self, job: Box<dyn FnOnce() + Send>) {
@@ -566,7 +679,6 @@ impl PresentWorker {
         }
         st.pending = Some(job);
         st.busy = true;
-        self.active.store(true, Ordering::Release);
         drop(st);
         self.has_work.notify_one();
     }
@@ -584,7 +696,6 @@ impl PresentWorker {
             fn drop(&mut self) {
                 let mut st = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
                 st.busy = false;
-                self.0.active.store(false, Ordering::Release);
                 drop(st);
                 self.0.idle.notify_all();
             }
@@ -635,10 +746,6 @@ fn present_worker_wait_idle() {
     if let Some(Some(w)) = PRESENT_WORKER.get() {
         w.wait_idle();
     }
-}
-
-fn present_worker_is_busy() -> bool {
-    PRESENT_WORKER.get().and_then(|w| *w).is_some_and(PresentWorker::is_busy)
 }
 
 /// Waits until every job handed so far is on the queue (and any deferred
@@ -1046,6 +1153,7 @@ struct ReadyJob {
     value: u64,
     post_present: Option<super::present_stage::Ticket>,
     followed_by_present: bool,
+    queue_noted: bool,
     #[cfg(feature = "diagnostics")]
     stamp: Option<usize>,
 }
@@ -1239,13 +1347,14 @@ fn prepare(
     let making = std::time::Instant::now();
     crate::descriptor::make_waiting_of(made);
     STATS[2].fetch_add(making.elapsed().as_nanos() as u64, Ordering::Relaxed);
-    // Land copy-queue texture uploads during `prepare()` only when the GPU
-    // already has headroom (`victory-present` active or `> 1` batch in flight)
-    // so best-effort anti-pop-in waits never starve the graphics queue.
+    // Land copy-queue texture uploads during `prepare()` only when the graphics
+    // queue genuinely has `> 1` batch in flight (never treating `victory-present`
+    // backpressure as headroom), so best-effort anti-pop-in waits never starve
+    // the graphics queue.
     if ahead_seq > 0 {
         // SAFETY: monotonic graphics fence query.
-        let gpu_headroom = present_worker_is_busy()
-            || SENT_FENCE.load(Ordering::Acquire) > unsafe { host.fence.GetCompletedValue() }.saturating_add(1);
+        let gpu_headroom =
+            SENT_FENCE.load(Ordering::Acquire) > unsafe { host.fence.GetCompletedValue() }.saturating_add(1);
         crate::texture::ahead::land_through_with_headroom(ahead_seq, gpu_headroom);
     }
     ReadyJob {
@@ -1264,120 +1373,28 @@ fn prepare(
         value,
         post_present,
         followed_by_present,
+        queue_noted: false,
         #[cfg(feature = "diagnostics")]
         stamp,
     }
 }
 
-fn dispatch(host: &super::Host, ready: ReadyJob) -> Option<super::present_stage::Ticket> {
-    let ReadyJob {
-        queue,
-        pre_wait_compute,
-        pre_sync_signal,
-        wait_other,
-        wait_why,
-        deferred_pre,
-        merged_pre,
-        extra_sent_as,
-        mut lists,
-        mut cuts,
-        open_tail: _,
-        deferred_copy: _,
-        value,
-        post_present,
-        followed_by_present: _,
-        #[cfg(feature = "diagnostics")]
-        stamp,
-    } = ready;
+fn dispatch(host: &super::Host, mut ready: ReadyJob) -> Option<super::present_stage::Ticket> {
     let _stage = crate::timeline::span("send stage: sending");
     let sending_began = std::time::Instant::now();
-    // Submit unmerged `pre_sync` right before the main batch (after prelude
-    // recording, tail closes, and heap sync) so the copy queue has maximal
-    // time to finish before `up_wait` checks `GetCompletedValue()`.
-    if let Some(pre) = deferred_pre {
-        if pre.sync.is_some() || pre.sent_as > 0 {
-            if pre.sync_wait_other > 0 {
-                host.order(pre.sync_queue, pre.sync_wait_other, pre.sync_wait_why);
-            }
-            let sync_q = host.queue_of(pre.sync_queue);
-            if let Some((fence, val)) = pre.up_wait {
-                // SAFETY: a fence of ours that the copy queue signals.
-                if unsafe { fence.GetCompletedValue() } < val
-                    && let Err(e) = unsafe { sync_q.Wait(&fence, val) }
-                {
-                    tracing::warn!(error = %e, "the queue could not wait for the up queue: waited on the CPU");
-                    // SAFETY: as above; a null event waits until the value is reached.
-                    let _ = unsafe { fence.SetEventOnCompletion(val, windows::Win32::Foundation::HANDLE::default()) };
-                }
-            }
-            let mut order = super::DRAW_ORDER.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(sync) = pre.sync {
-                let cmd = match sync.close_into_cmd() {
-                    Ok(cmd) => cmd,
-                    Err(e) => super::fail(format_args!("a deferred pre-sync list did not close ({e})")),
-                };
-                // SAFETY: closed sync list for `pre.sync_queue`; live buffers held by the flight.
-                unsafe { sync_q.ExecuteCommandLists(&[Some(cmd)]) };
-            }
-            if pre.sent_as > 0 {
-                *order = (*order).max(pre.sent_as);
-            }
-            drop(order);
-        }
-        if !pre.extra.is_empty() {
-            if pre_wait_compute > 0 {
-                host.order(crate::queues::GRAPHICS, pre_wait_compute, crate::queues::WHY_SEND);
-            }
-            let batch: Vec<Option<ID3D12CommandList>> = pre.extra.into_iter().map(Some).collect();
-            // SAFETY: closed DIRECT pre-transition lists; live textures held by the flight.
-            unsafe { host.queue.ExecuteCommandLists(&batch) };
-        }
-        if pre_sync_signal > 0 {
-            // SAFETY: our graphics queue and graphics fence; monotonic value.
-            if let Err(e) = unsafe { host.queue.Signal(&host.fence, pre_sync_signal) } {
-                super::fail(format_args!("pre-sync signal on graphics queue failed ({e})"));
-            }
-            host.signalled[crate::queues::GRAPHICS].store(pre_sync_signal, Ordering::Release);
-            SENT_FENCE.store(pre_sync_signal, Ordering::Release);
-        }
+    let queue = ready.queue;
+    let value = ready.value;
+    #[cfg(feature = "diagnostics")]
+    let stamp = ready.stamp;
+    dispatch_prefix(host, &mut ready);
+    if !ready.queue_noted {
+        host.note_queue_sent(queue);
     }
-    if wait_other > 0 {
-        host.order(queue, wait_other, wait_why);
-    }
-    if let Some((up_wait, sync, sent_as)) = merged_pre {
-        let sync_q = host.queue_of(queue);
-        if let Some((fence, val)) = up_wait {
-            // SAFETY: a fence of ours that the copy queue signals.
-            if unsafe { fence.GetCompletedValue() } < val
-                && let Err(e) = unsafe { sync_q.Wait(&fence, val) }
-            {
-                tracing::warn!(error = %e, "the queue could not wait for the up queue: waited on the CPU");
-                // SAFETY: as above; a null event waits until the value is reached.
-                let _ = unsafe { fence.SetEventOnCompletion(val, windows::Win32::Foundation::HANDLE::default()) };
-            }
-        }
-        if sent_as > 0 {
-            let mut order = super::DRAW_ORDER.lock().unwrap_or_else(|e| e.into_inner());
-            *order = (*order).max(sent_as);
-        }
-        if let Some(cmd) = sync {
-            lists.insert(0, Some(cmd));
-            cuts.iter_mut().for_each(|c| *c += 1);
-        }
-    }
-    if extra_sent_as > 0 {
-        let mut order = super::DRAW_ORDER.lock().unwrap_or_else(|e| e.into_inner());
-        *order = (*order).max(extra_sent_as);
-    }
-    host.note_queue_sent(queue);
     #[cfg(feature = "diagnostics")]
     let sending = crate::timeline::ticks();
-    // SAFETY: closed lists; the fence is ours, and its values are given in
-    // the order the jobs come. (`ahead_seq` was already landed in `prepare()`.)
-    let signalled = unsafe {
-        host.send_parts_on_with_ahead(queue, &lists, cuts, value, 0);
-        host.queue_of(queue).Signal(host.fence_of(queue), value)
-    };
+    // SAFETY: closed lists already submitted by `dispatch_prefix`; fence values
+    // are monotonic in job order.
+    let signalled = unsafe { host.queue_of(queue).Signal(host.fence_of(queue), value) };
     if let Err(e) = signalled {
         super::fail(format_args!("a submission sent ahead could not be followed by a signal ({e})"));
     }
@@ -1390,7 +1407,7 @@ fn dispatch(host: &super::Host, ready: ReadyJob) -> Option<super::present_stage:
     crate::timeline::sent(sending, value, stamp);
     host.card_sent();
     STATS[3].fetch_add(sending_began.elapsed().as_nanos() as u64, Ordering::Relaxed);
-    post_present
+    ready.post_present
 }
 
 /// For the split of the preparing on the frame line: empty when the stage

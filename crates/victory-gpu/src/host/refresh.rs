@@ -992,10 +992,10 @@ impl Batch {
             // concurrently.
             #[cfg(feature = "diagnostics")]
             FLUSHES[3].fetch_add((ready_work.len() + soft_work.len()) as u64, Ordering::Relaxed);
-            if longest_first_on() && ready_work.len() > 2 {
+            if longest_first_on() && ready_work.len() > 1 {
                 ready_work.sort_by_key(|r| std::cmp::Reverse(r.2.saturating_sub(r.1)));
             }
-            if longest_first_on() && ready_due.len() > 2 {
+            if longest_first_on() && ready_due.len() > 1 {
                 ready_due.sort_by_key(|s| std::cmp::Reverse(s.memory().1));
             }
             let soft_sr: Vec<(usize, usize)> = soft_work
@@ -1049,10 +1049,10 @@ impl Batch {
             #[cfg(feature = "diagnostics")]
             FLUSHES[2].fetch_add((before_recull - soft_work.len()) as u64, Ordering::Relaxed);
             if !soft_work.is_empty() || !soft_due.is_empty() {
-                if longest_first_on() && soft_work.len() > 2 {
+                if longest_first_on() && soft_work.len() > 1 {
                     soft_work.sort_by_key(|r| std::cmp::Reverse(r.2.saturating_sub(r.1)));
                 }
-                if longest_first_on() && soft_due.len() > 2 {
+                if longest_first_on() && soft_due.len() > 1 {
                     soft_due.sort_by_key(|s| std::cmp::Reverse(s.memory().1));
                 }
                 let max_soft = max_span_ns.clone();
@@ -1164,10 +1164,10 @@ impl Batch {
         }
         #[cfg(feature = "diagnostics")]
         FLUSHES[3].fetch_add(work.len() as u64, Ordering::Relaxed);
-        if longest_first_on() && work.len() > 2 {
+        if longest_first_on() && work.len() > 1 {
             work.sort_by_key(|r| std::cmp::Reverse(r.2.saturating_sub(r.1)));
         }
-        if longest_first_on() && due.len() > 2 {
+        if longest_first_on() && due.len() > 1 {
             due.sort_by_key(|s| std::cmp::Reverse(s.memory().1));
         }
         if !work.is_empty() || !due.is_empty() {

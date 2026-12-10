@@ -426,19 +426,33 @@ fn try_pop_urgent() -> Option<Arc<Recording>> {
     Some(r)
 }
 
-/// Helps translate one waiting `URGENT` recording (yielding between chunks as
-/// soon as `stop()` returns true so `victory-submit` never delays a ready head
-/// submission). Returns `true` if a recording was popped and helped.
-pub(crate) fn help_one_urgent(stop: &dyn Fn() -> bool) -> bool {
-    if TRANSLATOR.get() {
+/// Helps translate one waiting recording belonging to `targets` (if any is
+/// still queued in `URGENT` or `READY`, avoiding pulling an unrelated later
+/// recording while the blocking head list is already actively translating on a
+/// worker). Yields between chunks as soon as `stop()` returns true.
+pub(crate) fn help_one_matching(targets: &[Arc<Recording>], stop: &dyn Fn() -> bool) -> bool {
+    if TRANSLATOR.get() || targets.is_empty() {
         return false;
     }
-    let Some(urgent) = try_pop_urgent() else {
+    let picked = {
+        let mut ready = held(&READY);
+        let mut urgent = held(&URGENT);
+        if let Some(pos) = urgent.iter().position(|r| targets.iter().any(|t| Arc::ptr_eq(r, t))) {
+            let r = urgent.remove(pos).unwrap();
+            URGENT_LEN.fetch_sub(1, Relaxed);
+            Some(r)
+        } else if let Some(pos) = ready.iter().position(|r| targets.iter().any(|t| Arc::ptr_eq(r, t))) {
+            ready.remove(pos)
+        } else {
+            None
+        }
+    };
+    let Some(target) = picked else {
         return false;
     };
-    urgent.picked();
-    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| urgent.run_until(stop))).is_err() {
-        crate::host::fail(format_args!("victory-submit panicked helping translate an urgent list"));
+    target.picked();
+    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| target.run_until(stop))).is_err() {
+        crate::host::fail(format_args!("victory-submit panicked helping translate a blocking list"));
     }
     crate::host::flush_retired_local();
     true

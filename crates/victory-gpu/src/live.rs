@@ -375,7 +375,7 @@ pub(crate) static SNAPSHOT_UAV_TABLES: LiveBool =
 /// `crate::draw::checkpoint`). Its host lists run right after the first part's,
 /// in recording order.
 pub(crate) static THIN_SPLIT: LiveBool =
-    LiveBool::new("VICTORY_THIN_SPLIT", || std::env::var_os("VICTORY_THIN_SPLIT").is_none_or(|v| v != "0"));
+    LiveBool::new("VICTORY_THIN_SPLIT", || std::env::var_os("VICTORY_THIN_SPLIT").is_some_and(|v| v == "1"));
 /// What the title set, followed from a list's words, compared with the
 /// translating thread's state where each piece begins: the evidence that
 /// [`THIN_SPLIT`] begins its parts right (`VICTORY_THIN_SPLIT_CHECK=1`; off

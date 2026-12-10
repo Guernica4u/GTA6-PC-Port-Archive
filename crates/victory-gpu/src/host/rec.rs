@@ -85,8 +85,15 @@ pub fn more() -> bool {
 /// global barrier (coalesced across `Rec::quiet` and across legacy transitions
 /// with no work between, so `VICTORY_JOIN_BARRIERS_MORE` still folds depth and
 /// buffer round-trips); `2` holds deferred enhanced buffer barriers emitted in
-/// the same `ID3D12GraphicsCommandList7::Barrier` call as `1`.
-struct Held(Vec<D3D12_RESOURCE_BARRIER>, Option<crate::list::groups::Scopes>, Vec<D3D12_BUFFER_BARRIER>);
+/// the same `ID3D12GraphicsCommandList7::Barrier` call as `1`; `3` holds prior
+/// evicted batches parked while `!work_recorded` so multi-batch barrier-only
+/// lists remain omittable and fold cleanly into adjacent preludes in strict order.
+struct Held(
+    Vec<D3D12_RESOURCE_BARRIER>,
+    Option<crate::list::groups::Scopes>,
+    Vec<D3D12_BUFFER_BARRIER>,
+    Vec<ParkedBarriers>,
+);
 
 // SAFETY: borrowed interface pointers of free-threaded objects.
 unsafe impl Send for Held {}
@@ -664,9 +671,26 @@ impl WorkState {
 /// D3D12 barriers emitted) so submission can omit the empty command list and
 /// coalesce its barriers directly into an adjacent pooled prelude command list.
 pub(crate) struct ParkedBarriers {
+    pub(crate) prior: Vec<ParkedBarriers>,
     pub(crate) legacy: Vec<D3D12_RESOURCE_BARRIER>,
     pub(crate) global: Option<crate::list::groups::Scopes>,
     pub(crate) buffers: Vec<D3D12_BUFFER_BARRIER>,
+}
+
+impl ParkedBarriers {
+    /// Deep-copies borrowed COM barrier descriptors (`ManuallyDrop`) without
+    /// altering reference counts (owned by the `HostList`'s `states` / `kept`).
+    unsafe fn clone_borrowed(&self) -> Self {
+        // SAFETY: caller upholds borrowed COM lifetimes.
+        unsafe {
+            Self {
+                prior: self.prior.iter().map(|p| p.clone_borrowed()).collect(),
+                legacy: self.legacy.iter().map(|b| std::ptr::read(b)).collect(),
+                global: self.global,
+                buffers: self.buffers.iter().map(|b| std::ptr::read(b)).collect(),
+            }
+        }
+    }
 }
 
 // SAFETY: borrowed COM pointers kept alive by the owning `HostList`'s `states`
@@ -846,6 +870,10 @@ impl BarrierAcc {
         list7: Option<&ID3D12GraphicsCommandList7>,
         parked: &ParkedBarriers,
     ) {
+        for prev in &parked.prior {
+            // SAFETY: caller's contract.
+            unsafe { self.push_parked(list, list7, prev) };
+        }
         if !parked.legacy.is_empty() {
             // SAFETY: caller's contract.
             unsafe { self.push_legacy(list, list7, &parked.legacy) };
@@ -1243,7 +1271,7 @@ impl RecInner {
             indirect_synced_next: AtomicU8::new(0),
             srv_synced_bufs: [const { (AtomicUsize::new(0), AtomicU32::new(0)) }; 4],
             srv_synced_next: AtomicU8::new(0),
-            held: Mutex::new(Held(Vec::new(), None, Vec::new())),
+            held: Mutex::new(Held(Vec::new(), None, Vec::new(), Vec::new())),
         }
     }
 
@@ -1317,6 +1345,7 @@ impl RecInner {
             held.0.clear();
             held.1 = None;
             held.2.clear();
+            held.3.clear();
         }
         self.stage_state.store(STAGE_ALL, Relaxed);
         self.touched_stages.store(0, Relaxed);
@@ -1350,14 +1379,15 @@ impl RecInner {
             return None;
         }
         let held = self.held.lock().unwrap_or_else(|e| e.into_inner());
-        if held.0.is_empty() && held.1.is_none() && held.2.is_empty() {
+        if held.0.is_empty() && held.1.is_none() && held.2.is_empty() && held.3.is_empty() {
             return None;
         }
         // SAFETY: `Held` holds borrowed `ManuallyDrop` COM pointers kept alive
         // by the owning `HostList`'s `states` and `deferred.kept` until GPU completion.
+        let prior = held.3.iter().map(|p| unsafe { p.clone_borrowed() }).collect();
         let legacy = held.0.iter().map(|b| unsafe { std::ptr::read(b) }).collect();
         let buffers = held.2.iter().map(|b| unsafe { std::ptr::read(b) }).collect();
-        Some(ParkedBarriers { legacy, global: held.1, buffers })
+        Some(ParkedBarriers { prior, legacy, global: held.1, buffers })
     }
 
     /// Whether this command list supports `ID3D12GraphicsCommandList2`
@@ -1672,11 +1702,21 @@ impl RecInner {
                             && named(b).is_some_and(|r| held.0.iter().filter_map(named).any(|h| h == r))
                     });
                 if conflict {
-                    // SAFETY: as in `flush`.
-                    unsafe { self.list.ResourceBarrier(&held.0) };
-                    self.barriers_recorded.store(true, Relaxed);
-                    STATS[1].fetch_add(1, Relaxed);
-                    held.0.clear();
+                    if !self.work_recorded.load(Relaxed) {
+                        let legacy = std::mem::take(&mut held.0);
+                        held.3.push(ParkedBarriers {
+                            prior: Vec::new(),
+                            legacy,
+                            global: None,
+                            buffers: Vec::new(),
+                        });
+                    } else {
+                        // SAFETY: as in `flush`.
+                        unsafe { self.list.ResourceBarrier(&held.0) };
+                        self.barriers_recorded.store(true, Relaxed);
+                        STATS[1].fetch_add(1, Relaxed);
+                        held.0.clear();
+                    }
                 }
                 let mut late_folded = 0u64;
                 for (i, b) in barriers.iter().enumerate() {
@@ -1716,14 +1756,24 @@ impl RecInner {
             }
             // A resource whose state changes again: what is held goes first, so
             // that no call holds two changes of one resource.
-            if rest.iter().filter_map(|b| named(b)).any(|r| held.0.iter().filter_map(named).any(|h| h == r)) {
-                if !held.0.is_empty() {
+            if !held.0.is_empty()
+                && rest.iter().filter_map(|b| named(b)).any(|r| held.0.iter().filter_map(named).any(|h| h == r))
+            {
+                if !self.work_recorded.load(Relaxed) {
+                    let legacy = std::mem::take(&mut held.0);
+                    held.3.push(ParkedBarriers {
+                        prior: Vec::new(),
+                        legacy,
+                        global: None,
+                        buffers: Vec::new(),
+                    });
+                } else {
                     // SAFETY: as in `flush`.
                     unsafe { self.list.ResourceBarrier(&held.0) };
                     self.barriers_recorded.store(true, Relaxed);
                     STATS[1].fetch_add(1, Relaxed);
+                    held.0.clear();
                 }
-                held.0.clear();
             }
             // SAFETY: a plain copy of the descriptions; nothing is released
             // through them (their pointers are borrowed, `ManuallyDrop`).
@@ -1740,7 +1790,10 @@ impl RecInner {
             }
         }
         STATS[0].fetch_add(1, Relaxed);
-        self.any.store(!held.0.is_empty() || held.1.is_some() || !held.2.is_empty(), Relaxed);
+        self.any.store(
+            !held.0.is_empty() || held.1.is_some() || !held.2.is_empty() || !held.3.is_empty(),
+            Relaxed,
+        );
     }
 
     /// The list for state that no barrier has to go before: the root
@@ -1856,6 +1909,15 @@ impl RecInner {
                 Some(prev) => {
                     if let Some(merged) = merge_scopes(prev, scopes) {
                         held.1 = Some(merged);
+                    } else if !self.work_recorded.load(Relaxed) {
+                        let legacy = std::mem::take(&mut held.0);
+                        held.3.push(ParkedBarriers {
+                            prior: Vec::new(),
+                            legacy,
+                            global: Some(prev),
+                            buffers: Vec::new(),
+                        });
+                        held.1 = Some(scopes);
                     } else {
                         if !held.0.is_empty() {
                             // SAFETY: as in `flush`.
@@ -2006,15 +2068,25 @@ impl RecInner {
                     self.any.store(true, Relaxed);
                     return true;
                 }
-                let group = D3D12_BARRIER_GROUP {
-                    Type: D3D12_BARRIER_TYPE_BUFFER,
-                    NumBarriers: held.2.len() as u32,
-                    Anonymous: D3D12_BARRIER_GROUP_0 { pBufferBarriers: held.2.as_ptr() },
-                };
-                // SAFETY: open list; buffered resources stay alive until reset.
-                unsafe { list7.Barrier(&[group]) };
-                self.barriers_recorded.store(true, Relaxed);
-                held.2.clear();
+                if !self.work_recorded.load(Relaxed) {
+                    let buffers = std::mem::take(&mut held.2);
+                    held.3.push(ParkedBarriers {
+                        prior: Vec::new(),
+                        legacy: Vec::new(),
+                        global: None,
+                        buffers,
+                    });
+                } else {
+                    let group = D3D12_BARRIER_GROUP {
+                        Type: D3D12_BARRIER_TYPE_BUFFER,
+                        NumBarriers: held.2.len() as u32,
+                        Anonymous: D3D12_BARRIER_GROUP_0 { pBufferBarriers: held.2.as_ptr() },
+                    };
+                    // SAFETY: open list; buffered resources stay alive until reset.
+                    unsafe { list7.Barrier(&[group]) };
+                    self.barriers_recorded.store(true, Relaxed);
+                    held.2.clear();
+                }
             }
             held.2.push(barrier);
             self.any.store(true, Relaxed);
@@ -2232,24 +2304,26 @@ impl RecInner {
             .any(|(p, g)| g.load(Relaxed) == epoch && p.load(Relaxed) == raw)
     }
 
-    /// What is held goes to the list, in one call.
-    fn flush(&self) {
-        let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
-        self.any.store(false, Relaxed);
-        if !held.0.is_empty() {
+    /// Emits one batch of legacy and enhanced global/buffer barriers to `self.list`.
+    fn emit_batch(
+        &self,
+        legacy: &mut Vec<D3D12_RESOURCE_BARRIER>,
+        global: Option<crate::list::groups::Scopes>,
+        buffers: &mut Vec<D3D12_BUFFER_BARRIER>,
+    ) {
+        if !legacy.is_empty() {
             // SAFETY: the barriers were asked for on this open list, in order;
             // their resources are alive (`Held`).
-            unsafe { self.list.ResourceBarrier(&held.0) };
+            unsafe { self.list.ResourceBarrier(legacy) };
             self.barriers_recorded.store(true, Relaxed);
-            held.0.clear();
+            legacy.clear();
             STATS[1].fetch_add(1, Relaxed);
         }
-        let g = held.1.take();
-        let has_bufs = !held.2.is_empty();
-        if (g.is_some() || has_bufs)
+        let has_bufs = !buffers.is_empty();
+        if (global.is_some() || has_bufs)
             && let Some(list7) = self.list7.as_ref()
         {
-            let global_b = g.map(to_d3d12_global);
+            let global_b = global.map(to_d3d12_global);
             let mut groups: [D3D12_BARRIER_GROUP; 2] = [D3D12_BARRIER_GROUP::default(); 2];
             let mut n = 0usize;
             if let Some(ref gb) = global_b {
@@ -2263,16 +2337,30 @@ impl RecInner {
             if has_bufs {
                 groups[n] = D3D12_BARRIER_GROUP {
                     Type: D3D12_BARRIER_TYPE_BUFFER,
-                    NumBarriers: held.2.len() as u32,
-                    Anonymous: D3D12_BARRIER_GROUP_0 { pBufferBarriers: held.2.as_ptr() },
+                    NumBarriers: buffers.len() as u32,
+                    Anonymous: D3D12_BARRIER_GROUP_0 { pBufferBarriers: buffers.as_ptr() },
                 };
                 n += 1;
             }
-            // SAFETY: open list; `global_b` and `held.2` outlive the call.
+            // SAFETY: open list; `global_b` and `buffers` outlive the call.
             unsafe { list7.Barrier(&groups[..n]) };
             self.barriers_recorded.store(true, Relaxed);
-            held.2.clear();
+            buffers.clear();
+        } else {
+            buffers.clear();
         }
+    }
+
+    /// What is held goes to the list, in strict recording order.
+    fn flush(&self) {
+        let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+        self.any.store(false, Relaxed);
+        for mut batch in held.3.drain(..) {
+            self.emit_batch(&mut batch.legacy, batch.global, &mut batch.buffers);
+        }
+        let g = held.1.take();
+        let Held(ref mut legacy, _, ref mut buffers, _) = *held;
+        self.emit_batch(legacy, g, buffers);
     }
 }
 
@@ -2610,7 +2698,7 @@ mod tests {
             access_before: access::UNORDERED_ACCESS,
             access_after: access::INDIRECT_ARGUMENT | access::SHADER_RESOURCE,
         };
-        let mut held = Held(vec![tr, named_uav], Some(partial), Vec::new());
+        let mut held = Held(vec![tr, named_uav], Some(partial), Vec::new(), Vec::new());
         // Generic null UAV widens partial global barrier to full ALL/COMMON -> ALL/COMMON
         // and folds held named/null UAVs (never downgrading to UAV-only).
         assert_eq!(held.absorb_null_uav(&null_uav), Some(2));
@@ -2643,7 +2731,7 @@ mod tests {
             access_before: access::UNORDERED_ACCESS,
             access_after: access::INDIRECT_ARGUMENT | access::SHADER_RESOURCE,
         };
-        let mut held = Held(vec![tr, uav], Some(partial), Vec::new());
+        let mut held = Held(vec![tr, uav], Some(partial), Vec::new(), Vec::new());
         assert_eq!(held.fold_held_null_uav(STAGE_ALL), 1);
         assert_eq!(held.0.len(), 1);
         assert_eq!(held.0[0].Type, D3D12_RESOURCE_BARRIER_TYPE_TRANSITION);
@@ -3293,6 +3381,7 @@ mod tests {
             let batch = crate::host::PreludeBatch {
                 items: vec![
                     crate::host::PreludeItem::Parked(ParkedBarriers {
+                        prior: Vec::new(),
                         legacy: Vec::new(),
                         global: Some(Scopes {
                             sync_before: sync::COMPUTE_SHADING,
@@ -3391,6 +3480,62 @@ mod tests {
             assert!(!rec.is_compute_srv_synced(&buf), "compute work must invalidate per-buffer SRV sync");
         }
         hl.close();
+        assert_eq!(host.log_messages(), None);
+    }
+
+    #[test]
+    fn zero_work_conflicting_barriers_remain_parked_and_omittable() {
+        if !on() {
+            return;
+        }
+        use crate::list::groups::{Scopes, access, sync};
+        let Some(host) = crate::host::host() else { return };
+        let Some(hl) = host.new_list().ok() else { return };
+        let rec = &hl.list;
+        if !rec.has_enhanced() {
+            hl.close();
+            return;
+        }
+        // Two incompatible enhanced global barriers (different sync/access masks that
+        // do not merge via `merge_scopes`) on a zero-work list must stay parked in
+        // `held.3` (`can_omit_from_submit() == true`) rather than flushing to `list`.
+        let g1 = to_d3d12_global(Scopes {
+            sync_before: sync::COMPUTE_SHADING,
+            sync_after: sync::PIXEL_SHADING,
+            access_before: access::UNORDERED_ACCESS,
+            access_after: access::SHADER_RESOURCE,
+        });
+        let g2 = to_d3d12_global(Scopes {
+            sync_before: sync::COPY,
+            sync_after: sync::COMPUTE_SHADING,
+            access_before: access::COPY_DEST,
+            access_after: access::UNORDERED_ACCESS,
+        });
+        // SAFETY: open command list; global barriers borrow no resource pointers.
+        unsafe {
+            assert!(rec.global(&g1));
+            assert!(rec.global(&g2));
+        }
+        assert!(
+            rec.can_omit_from_submit(),
+            "conflicting barriers on a zero-work list must stay parked for omission"
+        );
+        let parked = rec.clone_parked_barriers().expect("parked barriers present");
+        assert_eq!(parked.prior.len(), 1, "evicted global barrier must be preserved in prior");
+        assert!(parked.prior[0].global.is_some());
+        assert!(parked.global.is_some());
+        // Replay parked sequence onto a fresh open command list and close cleanly.
+        let Some(dst) = host.new_list().ok() else {
+            hl.close();
+            return;
+        };
+        let batch = crate::host::PreludeBatch { items: vec![crate::host::PreludeItem::Parked(parked)] };
+        // SAFETY: open list; global barriers borrow no resources.
+        unsafe {
+            batch.record_onto_rec(host, &dst.list, None, &mut |_| {});
+            dst.list.close_now().unwrap();
+            hl.list.close_or_park(true).unwrap();
+        }
         assert_eq!(host.log_messages(), None);
     }
 }
