@@ -26,7 +26,7 @@ mod share;
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 
 use larp_game::hooks::SettingsManager;
 use larp_game::settings::{BLOCK_SIZE, Kind, SETTINGS, Setting, Target, When, size, size_of};
@@ -121,7 +121,10 @@ impl Opt {
             None => {
                 let title_word = larp_core::i18n::text("menu.value.title");
                 match self.title {
-                    Some(v) => format!("{title_word} ({})", self.number(v)),
+                    Some(v) => {
+                        let shown = display_choice(self.def.target, &self.number(v));
+                        format!("{title_word} ({shown})")
+                    }
                     None => title_word.to_owned(),
                 }
             }
@@ -132,6 +135,9 @@ impl Opt {
     fn number(&self, v: f64) -> String {
         if let Some(c) = self.def.choices.iter().find(|c| (c.value - v).abs() < 1e-4) {
             return c.text.to_owned();
+        }
+        if let Some(text) = self.def.title_only_choice(v) {
+            return text.to_owned();
         }
         if let Target::OutputSize { .. } = self.def.target {
             let (w, h) = size_of(v);
@@ -159,6 +165,20 @@ static STATE: Mutex<Option<State>> = Mutex::new(None);
 /// A change waits for the manager's update: the one thing the update's
 /// hook reads while none does.
 static QUEUED: AtomicBool = AtomicBool::new(false);
+/// The title's settings manager update's condition was hooked: a change
+/// made while the title runs takes effect at once, and [`asking`] runs
+/// every frame (the LOD scale's hold rides on it).
+static LIVE: AtomicBool = AtomicBool::new(false);
+/// The world LOD scale the `lod_scale` option asked for, as f32 bits (`0` =
+/// nothing asked): the title's LOD start-up stores 1.0 over it and a
+/// subsystem init 0.0, and its per-frame consumer divides by it, so
+/// [`lod_scale_once`] puts the asked value back.
+static LOD_WANT: AtomicU32 = AtomicU32::new(0);
+/// Where the title keeps that scale in the image (the table's global; `0`
+/// until `apps/larp` `hooks.rs` `lod_scale` installed it).
+static LOD_SCALE_AT: AtomicUsize = AtomicUsize::new(0);
+/// Corrections said so far, to the log's sixteen lines a run.
+static LOD_SAID: AtomicU8 = AtomicU8::new(0);
 /// Whether the F10 settings menu overlay is currently open (lock-free read).
 static MENU_OPEN: AtomicBool = AtomicBool::new(false);
 
@@ -312,10 +332,46 @@ fn env(s: &Setting) -> Option<(String, f64)> {
     };
     match value {
         Some(v) => Some((text.trim().to_owned(), v)),
+        // Blank (cmd keeps the space of `set LARP_UPSCALER= && ...`): unset,
+        // as the start options' variables take it (`extra::env_chooses`).
+        None if text.trim().is_empty() => None,
         None => {
-            tracing::warn!("settings: {var}={text} is not a value this option takes, not used");
+            tracing::warn!(
+                "settings: {var}={text} is not a value this option takes ({}), not used",
+                env_values(s)
+            );
             None
         }
+    }
+}
+
+/// What [`env`] takes for `s`, for its warning: `settings.ini`'s warning
+/// lists the file's values, and a variable takes some the file does not
+/// (numbers, ranges, shorthands).
+fn env_values(s: &Setting) -> String {
+    let names = || {
+        s.choices
+            .iter()
+            .map(|c| c.text)
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    match s.target {
+        Target::UpscalerScale => format!("{}, or a number from 0.33 to 1", names()),
+        Target::Field { .. } => "a whole number from 1 to 1000".to_owned(),
+        Target::Upscaler => format!("{}, or 0 to 3", names()),
+        Target::FrameGenerator => format!("{}, or 1 to 4", names()),
+        Target::Sharpening => "off, or a number from 0 to 1".to_owned(),
+        Target::Exposure => "off, or a number from -2 to 2".to_owned(),
+        Target::HudPlacement | Target::HudScale | Target::Reflex => names(),
+        Target::FrameGeneration => format!("{}, or 0 to 6", names()),
+        Target::OutputSize { .. } => {
+            format!("{}, 4k, 2160p, 1440p, 1080p, 936p, 720p", names())
+        }
+        Target::TextureDetail => format!("{}, or 0 to 2", names()),
+        Target::FirstPerson => format!("{}, or 0 or 1", names()),
+        Target::NvapiCvv => "on, off, 1, 0, true, false, yes, no".to_owned(),
+        Target::Language => format!("auto, system, {}", names()),
     }
 }
 
@@ -366,6 +422,8 @@ fn display_choice(target: Target, text: &str) -> String {
         "medium" => Some("menu.choice.medium"),
         "high" => Some("menu.choice.high"),
         "ultra" => Some("menu.choice.ultra"),
+        "custom" => Some("menu.choice.custom"),
+        "special" => Some("menu.choice.special"),
         "native" => Some("menu.choice.native"),
         "ultra quality" => Some("menu.choice.ultra_quality"),
         "quality" => Some("menu.choice.quality"),
@@ -399,7 +457,7 @@ fn ours_status(target: Target) -> String {
     }
 }
 
-pub use extra::{set_by_menu, shader_heap_is};
+pub use extra::{env_chooses, set_by_menu, shader_heap_is};
 
 /// The menu's own file beside the settings file (`menu::menu_file`).
 fn menu_path(settings: &Path) -> PathBuf {
@@ -741,6 +799,7 @@ fn alt_enter_switched(borderless: bool) {
 /// The title's settings manager is hooked: its apply always, its update's
 /// condition if `live` (else every change waits for the next start).
 pub fn hooked(manager: &'static SettingsManager, live: bool) {
+    LIVE.store(live, Ordering::Relaxed);
     if let Some(s) = state().as_mut() {
         s.manager = Some(manager);
         s.live = live;
@@ -749,6 +808,78 @@ pub fn hooked(manager: &'static SettingsManager, live: bool) {
     if live {
         let _ = count::TABLE.set(manager);
         larp_gpu::on_report(count::report);
+    }
+}
+
+/// Whether the title's update's condition is hooked: a change made while
+/// the title runs takes effect at once, and [`asking`] (with the LOD
+/// scale's hold in it) runs every frame.
+pub fn live() -> bool {
+    LIVE.load(Ordering::Relaxed)
+}
+
+/// Where the title keeps its world LOD scale, in the image
+/// (`larp_game::hooks::LodScale`).
+pub fn lod_scale_at(at: usize) {
+    LOD_SCALE_AT.store(at, Ordering::Relaxed);
+}
+
+/// The value the `lod_scale` option asks this run for, `None` for the
+/// title's own: as much of it as the hold needs (`0` = nothing asked).
+fn lod_want(want: Option<f64>) {
+    LOD_WANT.store(want.map_or(0, |v| (v as f32).to_bits()), Ordering::Relaxed);
+}
+
+/// One look at the title's world LOD scale and its correction: the value
+/// found before the write, when it wrote. Nothing is touched while nothing
+/// is asked for, and an equal value is not written again.
+fn lod_hold(want: u32, at: usize) -> Option<u32> {
+    if want == 0 || at == 0 {
+        return None;
+    }
+    // SAFETY: the global the table names, in the image at `at` (the caller
+    // stored the table's RVA plus the base, before the title ran): a f32,
+    // read and written here as the u32 the title's own store makes it.
+    let was = unsafe { (at as *const u32).read_volatile() };
+    if was == want {
+        return None;
+    }
+    // SAFETY: as above; the same width and alignment the title stores it
+    // with.
+    unsafe { (at as *mut u32).write_volatile(want) };
+    Some(was)
+}
+
+/// Whether a correction may be said: sixteen lines a run, then silence.
+fn lod_say(said: &AtomicU8) -> bool {
+    let n = said.load(Ordering::Relaxed);
+    if n >= 16 {
+        return false;
+    }
+    said.store(n + 1, Ordering::Relaxed);
+    true
+}
+
+/// One hold of the title's world LOD scale: what the `lod_scale` option
+/// asked for is put back whenever the title has replaced it (its LOD
+/// start-up stores 1.0 at +0x1df504d, a subsystem init 0.0 at +0x5c7c855,
+/// and the per-frame consumer divides by it, so 0.0 is worse than 1.0).
+///
+/// Called at the entry of the settings manager update's condition, which
+/// the title asks every frame in the world, so the correction lands before
+/// the next frame; from a thread's loop when that condition is not watched
+/// (no hook of it in this build).
+pub fn lod_scale_once() {
+    let want = LOD_WANT.load(Ordering::Relaxed);
+    let Some(was) = lod_hold(want, LOD_SCALE_AT.load(Ordering::Relaxed)) else {
+        return;
+    };
+    if lod_say(&LOD_SAID) {
+        tracing::info!(
+            "settings: object detail distance put back to {} (the title's LOD start-up stored {})",
+            f32::from_bits(want),
+            f32::from_bits(was)
+        );
     }
 }
 
@@ -959,11 +1090,18 @@ pub unsafe fn applying(block: *mut u8) {
     let first = !s.applied;
     s.applied = true;
     let mut ours = Vec::new();
+    let mut own = Vec::new();
     for o in &mut s.opts {
+        if o.def.key == "lod_scale" {
+            lod_want(o.written());
+        }
         // SAFETY: the caller's block.
         let Some(was) = (unsafe { get(block, o.def.target) }) else {
             continue;
         };
+        if first {
+            own.push((o.def.key, o.number(was)));
+        }
         match o.written() {
             None => o.title = Some(was),
             Some(v) => {
@@ -997,7 +1135,18 @@ pub unsafe fn applying(block: *mut u8) {
                 format!("ours put in: {}", ours.join(", "))
             }
         );
+        println!("{}", title_values_line(&own));
     }
+}
+
+/// The line of the title's own value of every option at its first apply,
+/// `key=value` in the options' order, for a launcher to show as "the
+/// game's value". The separator is `", "`; a choice word may hold spaces
+/// ("ultra performance") but none holds the separator, so a reader splits
+/// on it.
+fn title_values_line(pairs: &[(&str, String)]) -> String {
+    let list: Vec<String> = pairs.iter().map(|(k, v)| format!("{k}={v}")).collect();
+    format!("settings       the title's own values: {}", list.join(", "))
 }
 
 /// At the entry of `frame_settings_mgr_update(manager)`, in a diagnostics
@@ -1027,10 +1176,16 @@ pub unsafe fn updating(manager: usize) {
 /// the update commits the change in the same frame. A change of the
 /// restart list needs no update (`larp_game::settings::When::Reset`).
 ///
+/// The frame's ask is also where the world LOD scale is held
+/// ([`lod_scale_once`]): before any return, so a frame that hands nothing
+/// over still corrects the scale the title's LOD start-up or its
+/// subsystem init has replaced.
+///
 /// # Safety
 /// `manager` must be the title's settings manager, at the entry of its
 /// update's condition.
 pub unsafe fn asking(manager: usize) {
+    lod_scale_once();
     #[cfg(feature = "diagnostics")]
     count::asked();
     if !QUEUED.load(Ordering::Acquire) {
@@ -1120,11 +1275,13 @@ fn thread() -> String {
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
+    use std::sync::atomic::Ordering;
 
     use larp_game::settings::{BLOCK_SIZE, SETTINGS, Setting, Target, size_of};
 
     use super::{
-        Opt, Pick, State, applying, env, file, get, legacy_ui_size, menu, parse, put, state,
+        Opt, Pick, State, applying, env, env_values, file, get, legacy_ui_size, lod_hold, lod_say,
+        menu, parse, put, state,
     };
 
     #[test]
@@ -1153,6 +1310,49 @@ mod tests {
     fn legacy_ui_size_only_uses_active_virtual_hud() {
         assert_eq!(legacy_ui_size(None), (3840, 2160));
         assert_eq!(legacy_ui_size(Some((5160, 2160))), (5160, 2160));
+    }
+
+    /// The hold writes only when the title's value differs from what was
+    /// asked for: a correction says its line once, an equal value and a run
+    /// with nothing asked for are silent, and the log stops at sixteen.
+    #[test]
+    fn the_lod_hold_corrects_only_a_differing_value_and_says_it_sixteen_times() {
+        let mut cell = 1.0f32.to_bits();
+        let at = std::ptr::addr_of_mut!(cell) as usize;
+        let read = || unsafe { (at as *const u32).read_volatile() };
+        // The title's LOD start-up stored 1.0: the asked 2.0 goes back, once.
+        assert_eq!(lod_hold(2.0f32.to_bits(), at), Some(1.0f32.to_bits()));
+        assert_eq!(f32::from_bits(read()), 2.0);
+        // Already the asked value: nothing written, nothing said.
+        assert_eq!(lod_hold(2.0f32.to_bits(), at), None);
+        // Nothing asked for: the title's own value stays as it is.
+        assert_eq!(lod_hold(0, at), None);
+        assert_eq!(f32::from_bits(read()), 2.0);
+        // No global installed yet: nothing.
+        assert_eq!(lod_hold(2.0f32.to_bits(), 0), None);
+        let said = std::sync::atomic::AtomicU8::new(0);
+        for i in 0..16 {
+            assert!(lod_say(&said), "line {i}");
+        }
+        assert_eq!(said.load(Ordering::Relaxed), 16);
+        assert!(!lod_say(&said), "sixteen lines a run");
+        assert_eq!(said.load(Ordering::Relaxed), 16);
+    }
+
+    /// The line of the title's own values: `key=value`, in order, split on
+    /// `", "`.
+    #[test]
+    fn title_values_line_lists_every_pair_in_order() {
+        let pairs = [
+            ("taa", "high".to_owned()),
+            ("resolution", "2560x1440".to_owned()),
+            ("upscaler", "ultra performance".to_owned()),
+        ];
+        assert_eq!(
+            super::title_values_line(&pairs),
+            "settings       the title's own values: taa=high, resolution=2560x1440, upscaler=ultra performance"
+        );
+        assert!(super::title_values_line(&[]).ends_with("values: "));
     }
 
     /// The title's first [`applying`] of a block holding its own `taa`:
@@ -1241,5 +1441,145 @@ mod tests {
         assert_eq!(scale_from_env("0.75"), Some(("0.75".to_owned(), 0.75)));
         assert_eq!(scale_from_env("0.2"), None);
         assert_eq!(scale_from_env("junk"), None);
+    }
+
+    /// `s` read from a variable of its own (`LARP_TEST_ENV_<key>`), so no
+    /// other test or the user's environment can race it.
+    fn own_env(def: &Setting, value: &str) -> Option<(String, f64)> {
+        let var: &'static str =
+            Box::leak(format!("LARP_TEST_ENV_{}", def.key.to_ascii_uppercase()).into_boxed_str());
+        let s = Setting {
+            env: Some(var),
+            ..*def
+        };
+        // SAFETY: only this test reads or writes this variable.
+        unsafe { std::env::set_var(var, value) };
+        let got = env(&s);
+        // SAFETY: as above.
+        unsafe { std::env::remove_var(var) };
+        got
+    }
+
+    /// Every value a variable's warning lists by name is one the variable
+    /// takes, and a blank variable counts as unset.
+    #[test]
+    fn env_warning_lists_values_the_variable_takes() {
+        // `resolution` also reads LARP_NATIVE_OUTPUT/LARP_NATIVE_SIZE first.
+        for def in SETTINGS
+            .iter()
+            .filter(|s| s.env.is_some() && !matches!(s.target, Target::OutputSize { .. }))
+        {
+            let listed = env_values(def);
+            for c in def.choices {
+                assert!(
+                    own_env(def, c.text).is_some(),
+                    "{}: {} not taken",
+                    def.key,
+                    c.text
+                );
+                let named = !matches!(
+                    def.target,
+                    Target::Field { .. } | Target::Sharpening | Target::Exposure
+                );
+                if named {
+                    assert!(
+                        listed.split(", ").any(|v| v == c.text),
+                        "{}: {} not listed in `{listed}`",
+                        def.key,
+                        c.text
+                    );
+                }
+            }
+            assert_eq!(own_env(def, " "), None, "{}", def.key);
+        }
+        let by_key = |k: &str| SETTINGS.iter().find(|s| s.key == k).unwrap();
+        assert_eq!(
+            env_values(by_key("upscaler_mode")),
+            "native, ultra quality, quality, balanced, performance, ultra performance, or a number from 0.33 to 1"
+        );
+        assert_eq!(
+            env_values(by_key("upscaler")),
+            "off, dlss, fsr, dittosr, or 0 to 3"
+        );
+        assert_eq!(own_env(by_key("upscaler_mode"), "perf"), None);
+        assert_eq!(own_env(by_key("upscaler"), "dlss3"), None);
+        // The numbers the lists name are taken too.
+        assert_eq!(
+            own_env(by_key("upscaler"), "3"),
+            Some(("3".to_owned(), 3.0))
+        );
+        assert_eq!(
+            own_env(by_key("frame_generator"), "4"),
+            Some(("4".to_owned(), 4.0))
+        );
+        assert_eq!(
+            own_env(by_key("frame_generation"), "6"),
+            Some(("6".to_owned(), 5.0))
+        );
+        assert_eq!(
+            own_env(by_key("texture_detail"), "2"),
+            Some(("2".to_owned(), 2.0))
+        );
+        assert_eq!(
+            own_env(by_key("language"), "auto"),
+            Some(("auto".to_owned(), -1.0))
+        );
+    }
+
+    fn opt_with_title(key: &str, title: f64) -> Opt {
+        let def = SETTINGS.iter().find(|s| s.key == key).expect("setting exists");
+        Opt { def, wanted: None, running: None, queued: None, title: Some(title), env: None }
+    }
+
+    #[test]
+    fn quality_title_values_name_custom_and_special_without_offering_them() {
+        let vol_custom = opt_with_title("volumetrics_quality", 4.0);
+        let vol_special = opt_with_title("volumetrics_quality", 5.0);
+        let ssro = opt_with_title("ssro_sample_count", 4.0);
+
+        assert_eq!(vol_custom.number(4.0), "custom");
+        assert_eq!(vol_custom.text(None), "title (custom)");
+        assert_eq!(vol_special.number(5.0), "special");
+        assert_eq!(vol_special.text(None), "title (special)");
+        assert_eq!(ssro.number(4.0), "4");
+        assert_eq!(ssro.text(None), "title (4)");
+
+        // Custom (4) and Special (5) stay title-only, never accepted as user choices.
+        assert_eq!(parse(vol_custom.def, "custom"), None);
+        assert_eq!(parse(vol_custom.def, "4"), None);
+        assert_eq!(parse(vol_custom.def, "special"), None);
+        assert_eq!(parse(vol_custom.def, "5"), None);
+    }
+
+    /// The only test of this module that switches `larp_core::i18n`.
+    #[test]
+    fn display_text_localizes_title_defaults() {
+        struct RestoreEnglish;
+        impl Drop for RestoreEnglish {
+            fn drop(&mut self) {
+                larp_core::i18n::set_language(Some("en"));
+            }
+        }
+        let _guard = RestoreEnglish;
+
+        let vol_custom = opt_with_title("volumetrics_quality", 4.0);
+        let vol_special = opt_with_title("volumetrics_quality", 5.0);
+        let shadow_med = opt_with_title("directional_shadow_quality", 1.0);
+        let blur_on = opt_with_title("motion_blur", 1.0);
+        let ssro_four = opt_with_title("ssro_sample_count", 4.0);
+
+        larp_core::i18n::set_language(Some("en"));
+        assert_eq!(vol_custom.display_text(None), "title (custom)");
+        assert_eq!(vol_special.display_text(None), "title (special)");
+        assert_eq!(shadow_med.display_text(None), "title (medium)");
+        assert_eq!(blur_on.display_text(None), "title (on)");
+        assert_eq!(ssro_four.display_text(None), "title (4)");
+
+        larp_core::i18n::set_language(Some("zh-CN"));
+        assert_eq!(vol_custom.display_text(None), "游戏原值 (自定义)");
+        assert_eq!(vol_special.display_text(None), "游戏原值 (特殊)");
+        assert_eq!(shadow_med.display_text(None), "游戏原值 (中)");
+        assert_eq!(blur_on.display_text(None), "游戏原值 (开)");
+        assert_eq!(ssro_four.display_text(None), "游戏原值 (4)");
     }
 }
