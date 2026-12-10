@@ -22,6 +22,183 @@ pub(super) fn record_present_us(us: u64) {
     PRESENT_US.fetch_add(us, Ordering::Relaxed);
 }
 
+/// A frame at least this long is a spike: logged at once as `stutter:` and
+/// recorded for the periodic spike timeline.
+const SPIKE_MS: f32 = 50.0;
+
+/// Which CPU-side interval between presents owns most of a spike frame.
+///
+/// The intervals are differences of cumulative counters at present: preparing
+/// submissions, waiting for GPU fences (a CPU wait, not GPU execution) and
+/// `Present` itself. They overlap and together can exceed the frame; what they
+/// leave is [`SpikeOwner::Unaccounted`], so a frame that no counter covers
+/// still gets an owner to follow.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SpikeOwner {
+    Preparation,
+    GpuWait,
+    Present,
+    Unaccounted,
+}
+
+impl SpikeOwner {
+    /// The name logged in the `stutter:` and spike-timeline lines.
+    pub(super) const fn label(self) -> &'static str {
+        match self {
+            Self::Preparation => "preparation",
+            Self::GpuWait => "gpu_wait",
+            Self::Present => "present",
+            Self::Unaccounted => "unaccounted",
+        }
+    }
+
+    const fn index(self) -> usize {
+        match self {
+            Self::Preparation => 0,
+            Self::GpuWait => 1,
+            Self::Present => 2,
+            Self::Unaccounted => 3,
+        }
+    }
+}
+
+/// One presented frame's CPU-side accounting at a spike, kept for the periodic
+/// spike timeline.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct FrameSpike {
+    pub(super) token: u64,
+    pub(super) draws: u64,
+    pub(super) frame_ms: f64,
+    pub(super) prep_ms: f64,
+    pub(super) gpu_wait_ms: f64,
+    pub(super) present_ms: f64,
+    pub(super) unaccounted_ms: f64,
+}
+
+impl FrameSpike {
+    /// `frame_ms` is the present-to-present time; the other three are deltas of
+    /// cumulative CPU-side counters over the same interval. The remainder is
+    /// clamped at 0: the intervals overlap and can account for more than the
+    /// frame.
+    pub(super) fn new(token: u64, draws: u64, frame_ms: f64, prep_ms: f64, gpu_wait_ms: f64, present_ms: f64) -> Self {
+        let unaccounted_ms = (frame_ms - (prep_ms + gpu_wait_ms + present_ms)).max(0.0);
+        Self {
+            token,
+            draws,
+            frame_ms,
+            prep_ms,
+            gpu_wait_ms,
+            present_ms,
+            unaccounted_ms,
+        }
+    }
+
+    /// The interval that owns the frame: the largest of the four, ties to the
+    /// earlier interval in [`SpikeOwner`] order (preparation first).
+    pub(super) fn owner(&self) -> SpikeOwner {
+        let intervals = [
+            (self.prep_ms, SpikeOwner::Preparation),
+            (self.gpu_wait_ms, SpikeOwner::GpuWait),
+            (self.present_ms, SpikeOwner::Present),
+            (self.unaccounted_ms, SpikeOwner::Unaccounted),
+        ];
+        let mut owner = intervals[0];
+        for &candidate in &intervals[1..] {
+            if candidate.0 > owner.0 {
+                owner = candidate;
+            }
+        }
+        owner.1
+    }
+
+    /// The four intervals with their owner, for a timeline entry.
+    fn timeline_entry(&self) -> String {
+        use std::fmt::Write;
+        let mut out = String::new();
+        let _ = write!(
+            out,
+            "token={} frame={:.1}ms prep={:.1} gpu_wait={:.1} present={:.1} unaccounted={:.1} owner={} draws={}",
+            self.token,
+            self.frame_ms,
+            self.prep_ms,
+            self.gpu_wait_ms,
+            self.present_ms,
+            self.unaccounted_ms,
+            self.owner().label(),
+            self.draws
+        );
+        out
+    }
+}
+
+/// The spikes since the last stats line, oldest first (the timeline), with the
+/// count by owner over the whole window; at most [`TIMELINE_MAX`] entries are
+/// kept for the line.
+#[derive(Default)]
+struct SpikeLog {
+    recent: std::collections::VecDeque<FrameSpike>,
+    counts: [u64; 4],
+    total: u64,
+}
+
+/// Most spikes one timeline line prints; a busier window is reported by its
+/// owner counts.
+const TIMELINE_MAX: usize = 8;
+
+static SPIKES: Mutex<SpikeLog> = Mutex::new(SpikeLog {
+    recent: std::collections::VecDeque::new(),
+    counts: [0; 4],
+    total: 0,
+});
+
+impl SpikeLog {
+    fn record(&mut self, spike: FrameSpike) {
+        self.total += 1;
+        self.counts[spike.owner().index()] += 1;
+        if self.recent.len() == TIMELINE_MAX {
+            self.recent.pop_front();
+        }
+        self.recent.push_back(spike);
+    }
+
+    /// The periodic line, or `None` when the window had no spikes.
+    fn line(&self) -> Option<String> {
+        if self.total == 0 {
+            return None;
+        }
+        use std::fmt::Write;
+        let mut out = format!(
+            "spike timeline: {} frame{} over {:.0} ms since the last line, owned by preparation={}, gpu_wait={}, present={}, unaccounted={}",
+            self.total,
+            if self.total == 1 { "" } else { "s" },
+            SPIKE_MS,
+            self.counts[SpikeOwner::Preparation.index()],
+            self.counts[SpikeOwner::GpuWait.index()],
+            self.counts[SpikeOwner::Present.index()],
+            self.counts[SpikeOwner::Unaccounted.index()],
+        );
+        if self.total > self.recent.len() as u64 {
+            let _ = write!(out, " (oldest {} not listed)", self.total - self.recent.len() as u64);
+        }
+        for spike in &self.recent {
+            out.push_str(" | ");
+            out.push_str(&spike.timeline_entry());
+        }
+        Some(out)
+    }
+}
+
+/// Records a spike for the periodic timeline ([`Meter::frame_at`]).
+fn record_spike(spike: FrameSpike) {
+    SPIKES.lock().unwrap_or_else(|e| e.into_inner()).record(spike);
+}
+
+/// Drains the spikes since the last call and formats the timeline line.
+fn take_spike_timeline() -> Option<String> {
+    let log = std::mem::take(&mut *SPIKES.lock().unwrap_or_else(|e| e.into_inner()));
+    log.line()
+}
+
 /// Appends a compact per-reason breakdown ` (reason=N, ...)` for non-zero
 /// buckets so the 5-second status line stays parse-compatible with the leading
 /// total while showing why draws or indirects were dropped.
@@ -237,7 +414,9 @@ impl Meter {
         self.frame_at(hwnd, std::time::Instant::now());
     }
 
-    /// Counts a presented frame completed at `now`.
+    /// Counts a presented frame completed at `now`. A frame over [`SPIKE_MS`]
+    /// is attributed to one CPU-side interval ([`SpikeOwner`]) and recorded for
+    /// the periodic spike timeline.
     pub(super) fn frame_at(&mut self, hwnd: HWND, now: std::time::Instant) {
         #[cfg(feature = "diagnostics")]
         tracing::debug!(target: "victory_gpu::frame", token = crate::frame::current(), "present");
@@ -258,13 +437,18 @@ impl Meter {
             self.last_sub_cpu_us = cur_cpu;
             self.last_sub_gpu_us = cur_gpu;
             self.last_pres_us = cur_pres;
-            if self.frames > 0 && dt_ms >= 50.0 {
+            if self.frames > 0 && dt_ms >= SPIKE_MS {
                 let making = crate::pipeline::making();
                 let token = crate::frame::current();
+                let spike = FrameSpike::new(token, d_draws, f64::from(dt_ms), prep_ms, gpu_wait_ms, pres_ms);
+                record_spike(spike);
+                let owner = spike.owner();
+                let unaccounted = spike.unaccounted_ms;
                 meter_lines(move || {
                     tracing::info!(
                         target: victory_core::logging::STATS_TARGET,
-                        "stutter: frame={dt_ms:.1}ms (prep {prep_ms:.1}ms, gpu_wait {gpu_wait_ms:.1}ms, present {pres_ms:.1}ms) | draws={d_draws} | pipe_making={making} | token={token}"
+                        "stutter: frame={dt_ms:.1}ms (prep {prep_ms:.1}ms, gpu_wait {gpu_wait_ms:.1}ms, present {pres_ms:.1}ms, unaccounted {unaccounted:.1}ms) | owner={} | draws={d_draws} | pipe_making={making} | token={token}",
+                        owner.label()
                     );
                 });
             }
@@ -357,7 +541,10 @@ impl Meter {
                     "{fps:.1} fps | {ms:.1}ms (prep {cpu:.1}ms, gpu {gpu:.1}ms, present {present_ms:.1}ms, idle {idle_ms:.1}ms, thin {thin_ms:.1}ms, readback {back_ms:.1}ms) | focused={focused} | draws={draws:.0}{pipe_note}"
                 );
             }
-            super::gpu_timings::line(frames);
+            super::gpu_timings::line(frames, ms);
+            if stats && five && let Some(line) = take_spike_timeline() {
+                tracing::info!(target: victory_core::logging::STATS_TARGET, "{line}");
+            }
             if !stats {
                 let _ = (copy_ms, copy_mb, texture_ms, texture_mb, back_mb, &samples);
                 #[cfg(feature = "diagnostics")]
@@ -1624,5 +1811,70 @@ mod present_status_tests {
         assert!(!can_defer_present(true, true, false));
         assert!(!can_defer_present(true, false, true));
         assert!(!can_defer_present(true, true, true));
+    }
+}
+
+#[cfg(test)]
+mod spike_attribution_tests {
+    use super::{FrameSpike, SPIKE_MS, SpikeLog, SpikeOwner, TIMELINE_MAX};
+
+    fn spike(frame_ms: f64, prep_ms: f64, gpu_wait_ms: f64, present_ms: f64) -> FrameSpike {
+        FrameSpike::new(7, 100, frame_ms, prep_ms, gpu_wait_ms, present_ms)
+    }
+
+    #[test]
+    fn the_largest_interval_owns_the_spike() {
+        assert_eq!(spike(40.0, 30.0, 5.0, 2.0).owner(), SpikeOwner::Preparation);
+        assert_eq!(spike(40.0, 5.0, 30.0, 2.0).owner(), SpikeOwner::GpuWait);
+        assert_eq!(spike(40.0, 5.0, 2.0, 30.0).owner(), SpikeOwner::Present);
+        assert_eq!(spike(70.0, 5.0, 2.0, 3.0).owner(), SpikeOwner::Unaccounted);
+    }
+
+    #[test]
+    fn unaccounted_owns_a_low_draw_spike_with_no_gpu_wait() {
+        // The proposal.md sample: token 24933, 66.2 ms frame, 10.8 ms of
+        // preparation, no GPU wait. The counters leave the rest unaccounted, so
+        // the timeline points past them rather than at preparation.
+        let spike = FrameSpike::new(24933, 1_131, 66.2, 10.8, 0.0, 0.9);
+        assert_eq!(spike.owner(), SpikeOwner::Unaccounted);
+        assert!((spike.unaccounted_ms - 54.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn overlapping_intervals_leave_no_unaccounted_time() {
+        // The counters overlap (a present can wait on the GPU), so together
+        // they can exceed the frame; the remainder is clamped, not negative.
+        let spike = spike(10.0, 8.0, 4.0, 1.0);
+        assert_eq!(spike.unaccounted_ms, 0.0);
+        assert_eq!(spike.owner(), SpikeOwner::Preparation);
+    }
+
+    #[test]
+    fn ties_go_to_the_earlier_interval() {
+        // preparation 15 ms and unaccounted 15 ms: preparation wins the tie.
+        let spike = spike(30.0, 15.0, 0.0, 0.0);
+        assert_eq!(spike.owner(), SpikeOwner::Preparation);
+    }
+
+    #[test]
+    fn the_timeline_is_oldest_first_and_counts_every_owner() {
+        let mut log = SpikeLog::default();
+        let spikes = TIMELINE_MAX as u64 + 1;
+        for token in 0..spikes {
+            log.record(FrameSpike::new(token, 0, 60.0, 60.0, 0.0, 0.0));
+        }
+        let line = log.line().expect("spikes make a timeline line");
+        assert!(line.contains(&format!("{} frames over {:.0} ms", spikes, SPIKE_MS)), "{line}");
+        assert!(line.contains("preparation="), "{line}");
+        assert!(line.contains(&format!("(oldest {} not listed)", spikes - TIMELINE_MAX as u64)), "{line}");
+        let entries: Vec<&str> = line.split("token=").skip(1).collect();
+        assert_eq!(entries.len(), TIMELINE_MAX);
+        assert!(entries[0].starts_with('1'), "oldest kept is token 1: {}", entries[0]);
+        assert!(entries[TIMELINE_MAX - 1].starts_with(&TIMELINE_MAX.to_string()), "{line}");
+    }
+
+    #[test]
+    fn no_spikes_means_no_timeline_line() {
+        assert!(SpikeLog::default().line().is_none());
     }
 }

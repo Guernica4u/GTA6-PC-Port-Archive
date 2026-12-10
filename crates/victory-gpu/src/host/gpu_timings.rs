@@ -6,8 +6,10 @@
 //! are emitted only on pipeline/tag transitions (not per draw), keeping query
 //! counts low (~300-600 spans/frame) and avoiding per-draw end-of-pipe bubbles.
 //! Results are harvested asynchronously on `HostList::reset` / `Drop` after GPU
-//! completion and summarized every few seconds into category totals and the
-//! slowest PSOs per frame.
+//! completion and summarized every few seconds into category totals and a
+//! ranking of passes by GPU time and share of the frame. A pass is one
+//! pipeline label, so the ranking names the pass to rewrite; the share says
+//! whether it is worth rewriting before any GPU-limited scene is measured.
 
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
@@ -59,6 +61,51 @@ fn ticks_to_ns(ticks: u64, freq: u64) -> u64 {
         return 0;
     }
     ((u128::from(ticks) * 1_000_000_000u128) / u128::from(freq)) as u64
+}
+
+/// `part_ns` as a percentage of `whole_ns`: 0 when the wall time is unmeasured
+/// rather than NaN.
+fn share_pct(part_ns: u64, whole_ns: u64) -> f64 {
+    if whole_ns == 0 {
+        0.0
+    } else {
+        part_ns as f64 * 100.0 / whole_ns as f64
+    }
+}
+
+/// One pipeline label in the per-frame GPU pass ranking.
+#[derive(Clone, Debug, PartialEq)]
+struct RankedPass {
+    label: String,
+    per_frame_ms: f64,
+    share_pct: f64,
+    spans_per_frame: f64,
+}
+
+/// Most passes one ranking line prints.
+const TOP_PASSES: usize = 25;
+
+/// Ranks the window's `by_label` (`ns`, `spans`) by total GPU time and converts
+/// each entry to ms/frame and a share of the frames' wall time (`wall_ns`, the
+/// summed present-to-present time of the same frames). `frames` is the number
+/// the totals were gathered over. Ties break by label so the line is stable
+/// across reports.
+fn rank_passes(by_label: &HashMap<String, (u64, u64)>, frames: f64, wall_ns: u64) -> Vec<RankedPass> {
+    if !frames.is_finite() || frames <= 0.0 {
+        return Vec::new();
+    }
+    let mut ranked: Vec<RankedPass> = by_label
+        .iter()
+        .map(|(label, &(ns, spans))| RankedPass {
+            label: label.clone(),
+            per_frame_ms: ns as f64 / frames / 1_000_000.0,
+            share_pct: share_pct(ns, wall_ns),
+            spans_per_frame: spans as f64 / frames,
+        })
+        .collect();
+    ranked.sort_unstable_by(|a, b| b.per_frame_ms.total_cmp(&a.per_frame_ms).then_with(|| a.label.cmp(&b.label)));
+    ranked.truncate(TOP_PASSES);
+    ranked
 }
 
 struct SpanState {
@@ -219,7 +266,7 @@ impl ListTimer {
             let cat = categorize(label);
             agg.cat_ns[cat as usize] += ns;
             agg.total_ns += ns;
-            let entry = agg.by_pso.entry(label.clone()).or_insert((0, 0));
+            let entry = agg.by_label.entry(label.clone()).or_insert((0, 0));
             entry.0 += ns;
             entry.1 += 1;
         }
@@ -230,9 +277,12 @@ impl ListTimer {
 struct Aggregator {
     cat_ns: [u64; NUM_CATS],
     total_ns: u64,
+    /// Summed wall time of the frames in this window, in ns: the denominator
+    /// for each pass's share of the frame.
+    wall_ns: u64,
     lists_harvested: u64,
     frames_acc: f64,
-    by_pso: HashMap<String, (u64, u64)>,
+    by_label: HashMap<String, (u64, u64)>,
     last_report: Instant,
 }
 
@@ -241,9 +291,10 @@ impl Aggregator {
         Self {
             cat_ns: [0; NUM_CATS],
             total_ns: 0,
+            wall_ns: 0,
             lists_harvested: 0,
             frames_acc: 0.0,
-            by_pso: HashMap::new(),
+            by_label: HashMap::new(),
             last_report: Instant::now(),
         }
     }
@@ -251,8 +302,14 @@ impl Aggregator {
 
 static AGG: Mutex<Option<Aggregator>> = Mutex::new(None);
 
-/// Periodically logs aggregated per-frame GPU pass times and the Top-25 slowest PSOs.
-pub(crate) fn line(frames: f64) {
+/// Periodically logs aggregated per-frame GPU category totals and the ranking of
+/// passes by GPU time and share of the frame.
+///
+/// `frames` and `frame_ms` are the presenting meter's frame count and average
+/// frame time for the interval since the last call; their product is the wall
+/// time the pass shares are taken from. A pass that runs from several command
+/// lists or queues is summed, so a GPU busy total can exceed the frame.
+pub(crate) fn line(frames: f64, frame_ms: f64) {
     if !on() {
         return;
     }
@@ -260,6 +317,9 @@ pub(crate) fn line(frames: f64) {
         let mut guard = AGG.lock().unwrap_or_else(|e| e.into_inner());
         let agg = guard.get_or_insert_with(Aggregator::new);
         agg.frames_acc += frames;
+        if frames.is_finite() && frames > 0.0 && frame_ms.is_finite() && frame_ms > 0.0 {
+            agg.wall_ns = agg.wall_ns.saturating_add((frames * frame_ms * 1_000_000.0) as u64);
+        }
         let elapsed = agg.last_report.elapsed().as_secs_f64();
         if elapsed < 5.0 && !(elapsed >= 3.0 && agg.frames_acc >= 60.0) {
             return;
@@ -272,22 +332,27 @@ pub(crate) fn line(frames: f64) {
             agg.frames_acc,
             agg.lists_harvested,
             agg.total_ns,
+            agg.wall_ns,
             agg.cat_ns,
-            std::mem::take(&mut agg.by_pso),
+            std::mem::take(&mut agg.by_label),
         );
         agg.cat_ns = [0; NUM_CATS];
         agg.total_ns = 0;
+        agg.wall_ns = 0;
         agg.lists_harvested = 0;
         agg.frames_acc = 0.0;
         agg.last_report = Instant::now();
         snap
     };
-    let (frames_acc, lists, total_ns, cats, by_pso) = snapshot;
+    let (frames_acc, lists, total_ns, wall_ns, cats, by_label) = snapshot;
     let to_ms = |ns: u64| (ns as f64) / (frames_acc * 1_000_000.0);
+    let wall_ms = wall_ns as f64 / frames_acc / 1_000_000.0;
     tracing::info!(
-        "gpu timings per frame (VICTORY_GPU_TIMINGS=1, {:.1} lists/f): total {:.2} ms | compute {:.2}, mesh {:.2}, vertex {:.2}, clamp {:.2}, epilogue {:.2}, other {:.2} ms",
+        "gpu timings per frame (VICTORY_GPU_TIMINGS=1, {:.1} lists/f, {:.1} ms frames): total {:.2} ms ({:.1}% of frame time) | compute {:.2}, mesh {:.2}, vertex {:.2}, clamp {:.2}, epilogue {:.2}, other {:.2} ms",
         lists as f64 / frames_acc,
+        wall_ms,
         to_ms(total_ns),
+        share_pct(total_ns, wall_ns),
         to_ms(cats[Cat::Compute as usize]),
         to_ms(cats[Cat::Mesh as usize]),
         to_ms(cats[Cat::Vertex as usize]),
@@ -295,22 +360,34 @@ pub(crate) fn line(frames: f64) {
         to_ms(cats[Cat::Epilogue as usize]),
         to_ms(cats[Cat::Other as usize]),
     );
-    let mut ranked: Vec<(String, u64, u64)> = by_pso.into_iter().map(|(k, (ns, c))| (k, ns, c)).collect();
-    ranked.sort_unstable_by_key(|r| std::cmp::Reverse(r.1));
+    let ranked = rank_passes(&by_label, frames_acc, wall_ns);
+    if ranked.is_empty() {
+        return;
+    }
     let mut top = String::new();
-    for (idx, (name, ns, calls)) in ranked.into_iter().take(25).enumerate() {
+    for (idx, pass) in ranked.iter().enumerate() {
         if idx > 0 {
             top.push_str(" | ");
         }
         use std::fmt::Write;
-        let _ = write!(top, "{}. {} {:.2}ms ({:.1}x)", idx + 1, name, to_ms(ns), calls as f64 / frames_acc);
+        let _ = write!(
+            top,
+            "{}. {} {:.2}ms ({:.1}% of frame, {:.1}x)",
+            idx + 1,
+            pass.label,
+            pass.per_frame_ms,
+            pass.share_pct,
+            pass.spans_per_frame
+        );
     }
-    tracing::info!("gpu timings top 25 PSOs (ms/frame): {top}");
+    tracing::info!("gpu timings top {} passes (ms/frame, share of frame time): {top}", ranked.len());
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Cat, categorize, ticks_to_ns};
+    use std::collections::HashMap;
+
+    use super::{Cat, TOP_PASSES, categorize, rank_passes, share_pct, ticks_to_ns};
 
     #[test]
     fn categorize_and_convert_ticks_accurately() {
@@ -327,5 +404,49 @@ mod tests {
         assert_eq!(ticks_to_ns(25_000_000_000, 1_000_000_000), 25_000_000_000);
         assert_eq!(ticks_to_ns(0, 100_000_000), 0);
         assert_eq!(ticks_to_ns(100, 0), 0);
+    }
+
+    #[test]
+    fn ranks_passes_by_gpu_time_and_share_of_the_frame() {
+        let mut by_label = HashMap::new();
+        // 10 frames at 20 ms of wall time each = 200 ms of frame time.
+        by_label.insert("pixel_pass".to_owned(), (150_000_000u64, 20u64));
+        by_label.insert("compute_pass".to_owned(), (50_000_000u64, 10u64));
+        let ranked = rank_passes(&by_label, 10.0, 200_000_000);
+        assert_eq!(ranked.len(), 2);
+        assert_eq!(ranked[0].label, "pixel_pass");
+        assert!((ranked[0].per_frame_ms - 15.0).abs() < 1e-9);
+        assert!((ranked[0].share_pct - 75.0).abs() < 1e-9);
+        assert!((ranked[0].spans_per_frame - 2.0).abs() < 1e-9);
+        assert_eq!(ranked[1].label, "compute_pass");
+        assert!((ranked[1].per_frame_ms - 5.0).abs() < 1e-9);
+        assert!((ranked[1].share_pct - 25.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn equal_passes_rank_stably_by_label() {
+        let mut by_label = HashMap::new();
+        for label in ["z", "a", "m"] {
+            by_label.insert(label.to_owned(), (10_000_000u64, 1u64));
+        }
+        let ranked = rank_passes(&by_label, 1.0, 100_000_000);
+        let labels: Vec<&str> = ranked.iter().map(|pass| pass.label.as_str()).collect();
+        assert_eq!(labels, ["a", "m", "z"]);
+    }
+
+    #[test]
+    fn ranking_is_bounded_and_never_divides_by_zero() {
+        let mut by_label = HashMap::new();
+        for i in 0..(TOP_PASSES + 5) {
+            by_label.insert(format!("pass{i}"), (1_000_000u64 + i as u64, 1u64));
+        }
+        // No measured frame time: the shares are 0, not NaN, and the line keeps
+        // only the top passes.
+        let ranked = rank_passes(&by_label, 2.0, 0);
+        assert_eq!(ranked.len(), TOP_PASSES);
+        assert!(ranked.iter().all(|pass| pass.share_pct == 0.0));
+        assert!(rank_passes(&by_label, 0.0, 0).is_empty());
+        assert_eq!(share_pct(5, 0), 0.0);
+        assert!((share_pct(5, 20) - 25.0).abs() < 1e-9);
     }
 }
