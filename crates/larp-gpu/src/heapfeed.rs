@@ -477,9 +477,29 @@ fn retain_unflushed_writes(writes: &mut Vec<SmallWrite>, first_unflushed: usize)
     writes.drain(..first_unflushed);
 }
 
-/// What the feed holds, under one lock: an announcement takes its bytes and
-/// queues its copy under it, so the copies are queued in the order the
-/// bytes were taken, whatever threads announce.
+/// What the feed holds, under one lock: an announcement cuts its upload
+/// memory and queues its copy under it, and takes its bytes after, with the
+/// lock let go ([`Owed`]): some thousand announcements a frame come from
+/// threads the frame waits for, which stood in line for each other's bytes.
+///
+/// Of two copies of the same bytes the one queued later still holds every
+/// write announced before it was queued: its bytes are read after it took
+/// its place, and an announcement takes its place after the write it is of.
+/// Who takes copies from the queue first waits, under the lock, for the
+/// bytes still being taken ([`UNFINISHED`]).
+///
+/// A copy is not a snapshot of its range at the announcement, and was not one
+/// when the bytes were taken under this lock: the title's threads write their
+/// memory without it, so a copy can hold part of a write made meanwhile and
+/// not announced yet. What counts is the card buffer once the copies have run
+/// in the queue's order: that write is announced after it is made, so its own
+/// copy has a later place, reads all of it, and goes over what an earlier
+/// copy took of it. Bytes it does not cover are the earlier copy's.
+///
+/// An announcement of at most [`SMALL_MAX`] bytes owes nothing: its bytes
+/// are taken under the lock into [`Feed::scratch`], and go to upload memory
+/// when a submission takes the queue, or before a larger copy over them is
+/// queued ([`Feed::flush_pending`]).
 ///
 /// The lock protects what the feed holds; the host's calls that make memory
 /// (upload memory, `crate::staging`) are made with no lock held, since every
@@ -495,6 +515,10 @@ struct Feed {
     coalesced_blocks: Vec<CoalescedBlock>,
     scratch: Vec<u8>,
     block_buf: Vec<u8>,
+    /// Whether small writes are buffered ([`coalesce_on`] decides too):
+    /// tests of owed copies turn it off, so that small ranges are queued
+    /// as the direct copies larger ones are.
+    coalescing: bool,
     staging: Staging,
     /// The ranges the card alone writes, `[from, to)`, sorted and apart
     /// ([`cards_own`]).
@@ -512,24 +536,51 @@ struct Feed {
     follow: Follow,
 }
 
-static FEED: Mutex<Feed> = Mutex::new(Feed {
-    heap: None,
-    queued: Vec::new(),
-    pending_small: Vec::new(),
-    pending_min_at: u64::MAX,
-    pending_max_end: 0,
-    coalesced_blocks: Vec::new(),
-    scratch: Vec::new(),
-    block_buf: Vec::new(),
-    staging: Staging::new("upload memory of the fed graphics heap", uploads_made),
-    cards_own: Vec::new(),
-    #[cfg(feature = "diagnostics")]
-    regions: Vec::new(),
-    #[cfg(feature = "diagnostics")]
-    model: None,
-    #[cfg(feature = "diagnostics")]
-    follow: Follow::new(),
-});
+/// Room a new queue is made with, the feed's lock not held: a frame queues
+/// some thousands.
+const QUEUE_ROOM: usize = 2048;
+
+/// The most room a queue is kept with ([`Spare`]): one burst's is not held on
+/// to.
+const QUEUE_KEPT: usize = 8 * QUEUE_ROOM;
+
+/// The queue the last submission is done with, empty, to be the next one: the
+/// feed goes back and forth between two, and a submission makes none. It keeps
+/// the room it grew to, up to [`QUEUE_KEPT`].
+struct Spare(Mutex<Vec<Queued>>);
+
+static SPARE: Spare = Spare::new();
+
+impl Spare {
+    const fn new() -> Spare {
+        Spare(Mutex::new(Vec::new()))
+    }
+
+    /// An empty queue with room. Asked with the feed's lock not held.
+    fn take(&self) -> Vec<Queued> {
+        let spare = std::mem::take(&mut *self.0.lock().unwrap_or_else(|e| e.into_inner()));
+        // None there: the first ones, or two submissions at once.
+        if spare.capacity() == 0 { Vec::with_capacity(QUEUE_ROOM) } else { spare }
+    }
+
+    /// `queue` is done with: what is left in it is dropped, its room kept.
+    fn give(&self, mut queue: Vec<Queued>) {
+        queue.clear();
+        // Less room: the feed's first queue, made with none.
+        if (QUEUE_ROOM..=QUEUE_KEPT).contains(&queue.capacity()) {
+            let mut spare = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            // The one there before is dropped with the lock let go.
+            std::mem::swap(&mut *spare, &mut queue);
+        }
+    }
+}
+
+/// A queue from [`take_for_send`] is done with, its copies sent.
+pub(crate) fn give_back(queue: Vec<Queued>) {
+    SPARE.give(queue);
+}
+
+static FEED: Mutex<Feed> = Mutex::new(Feed::new());
 
 /// The transient pool's title range `[from, to)` ([`transient_pool`]).
 static TRANSIENT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -573,13 +624,15 @@ static QUEUED: AtomicBool = AtomicBool::new(false);
 /// Since the last frame line: per [`Event`], copies queued and their bytes;
 /// then ranges refused (in the card's own memory) and their bytes; ranges
 /// dropped before the card buffer was made and their bytes; reads of title
-/// memory that faulted and went through the kernel; microseconds the
-/// feed's lock was held by announcements.
-static COUNTS: [AtomicU64; 2 * EVENTS + 6] = [const { AtomicU64::new(0) }; 2 * EVENTS + 6];
+/// memory that faulted and went through the kernel; and with debug logging
+/// nanoseconds the feed's lock was held by announcements, and nanoseconds
+/// drains waited under it for bytes still being taken ([`Feed::drain`]).
+static COUNTS: [AtomicU64; 2 * EVENTS + 7] = [const { AtomicU64::new(0) }; 2 * EVENTS + 7];
 const REFUSED: usize = 2 * EVENTS;
 const DROPPED: usize = 2 * EVENTS + 2;
 const FAULTED: usize = 2 * EVENTS + 4;
-const HELD_US: usize = 2 * EVENTS + 5;
+const HELD_NS: usize = 2 * EVENTS + 5;
+const DRAIN_NS: usize = 2 * EVENTS + 6;
 
 fn count(at: usize, n: u64) {
     COUNTS[at].fetch_add(n, Ordering::Relaxed);
@@ -606,8 +659,8 @@ fn take(src: usize, dst: *mut u8, len: usize) {
         return;
     }
     count(FAULTED, 1);
-    // SAFETY: `dst` is mapped upload memory of `len` bytes, written only
-    // by this thread under the feed's lock.
+    // SAFETY: `dst` is mapped upload memory of `len` bytes, cut for this
+    // range alone and written only by this thread.
     let into = unsafe { std::slice::from_raw_parts_mut(dst, len) };
     if !crate::host::read_title(src as *const u8, into) {
         into.fill(0);
@@ -641,7 +694,130 @@ fn can_coalesce_span(
     }
 }
 
+/// Bytes a queued copy is still owed: `len` of title memory at `src`, into
+/// its upload memory at `dst`. Good while the copy stays in [`Feed::queued`]:
+/// used under the feed's lock, or handed to a [`Taking`] under it.
+#[must_use]
+struct Owed {
+    src: usize,
+    dst: *mut u8,
+    len: usize,
+}
+
+impl Owed {
+    fn take(self) {
+        take(self.src, self.dst, self.len);
+    }
+}
+
+/// Counts the threads that take bytes with the feed's lock let go. Begun
+/// under the lock, waited for under it ([`Feed::drain`]): none begins during
+/// a wait.
+struct Unfinished(std::sync::atomic::AtomicUsize);
+
+static UNFINISHED: Unfinished = Unfinished::new();
+
+/// One thread's bytes being taken with the feed's lock let go. It holds the
+/// only pointer to their upload memory, and is counted until it goes, however
+/// it goes (taken, passed over, unwound): while the pointer can be used,
+/// [`Feed::drain`] waits, the copy stays queued, and its upload memory is
+/// neither cut again nor given back (`Staging`: a piece waits in it) nor, a
+/// buffer of its own, retired.
+#[must_use]
+struct Taking<'a> {
+    owed: Owed,
+    counted: &'a Unfinished,
+}
+
+impl Taking<'_> {
+    fn take(self) {
+        self.take_by(take);
+    }
+
+    /// `by` is given the source, the upload memory and the length. `self` is
+    /// borrowed for it and goes after it, also where it unwinds.
+    fn take_by(self, by: impl FnOnce(usize, *mut u8, usize)) {
+        by(self.owed.src, self.owed.dst, self.owed.len);
+    }
+}
+
+impl Drop for Taking<'_> {
+    fn drop(&mut self) {
+        // Each ending is published to the wait that reads 0, not only the
+        // last: the count changes by read-modify-writes alone, which carry
+        // every release on to it.
+        self.counted.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+impl Unfinished {
+    const fn new() -> Unfinished {
+        Unfinished(std::sync::atomic::AtomicUsize::new(0))
+    }
+
+    /// `owed` is taken with the lock let go. `_locked`: what the lock
+    /// protects, so that this is asked under it.
+    fn begin(&self, _locked: &mut Feed, owed: Owed) -> Taking<'_> {
+        self.0.fetch_add(1, Ordering::Relaxed);
+        Taking { owed, counted: self }
+    }
+
+    /// Returns once every taking begun has ended, its bytes visible here.
+    fn wait(&self) {
+        let mut turns = 0u32;
+        while self.0.load(Ordering::Acquire) != 0 {
+            turns += 1;
+            match turns {
+                0..=256 => std::hint::spin_loop(),
+                257..=512 => std::thread::yield_now(),
+                // A taker off its processor needs one to finish.
+                _ => std::thread::sleep(std::time::Duration::from_micros(100)),
+            }
+        }
+    }
+}
+
 impl Feed {
+    const fn new() -> Feed {
+        Feed {
+            heap: None,
+            queued: Vec::new(),
+            pending_small: Vec::new(),
+            pending_min_at: u64::MAX,
+            pending_max_end: 0,
+            coalesced_blocks: Vec::new(),
+            scratch: Vec::new(),
+            block_buf: Vec::new(),
+            coalescing: true,
+            staging: Staging::new("upload memory of the fed graphics heap", uploads_made),
+            cards_own: Vec::new(),
+            #[cfg(feature = "diagnostics")]
+            regions: Vec::new(),
+            #[cfg(feature = "diagnostics")]
+            model: None,
+            #[cfg(feature = "diagnostics")]
+            follow: Follow::new(),
+        }
+    }
+
+    /// The queued copies, in order, taken by submission `number`; `next` is
+    /// the queue from here on. The only way out of the queue, and the only
+    /// place a piece stops waiting in its arena: first every [`Taking`] of
+    /// `unfinished` has ended, and with the lock held none begins.
+    fn drain(&mut self, unfinished: &Unfinished, next: Vec<Queued>, number: u64) -> Vec<Queued> {
+        let began = tracing::enabled!(tracing::Level::DEBUG).then(std::time::Instant::now);
+        unfinished.wait();
+        if let Some(began) = began {
+            count(DRAIN_NS, began.elapsed().as_nanos() as u64);
+        }
+        // Small writes left after a flush that found no upload memory
+        // still wait for the next submission.
+        QUEUED.store(!self.pending_small.is_empty(), Ordering::Release);
+        let queued = std::mem::replace(&mut self.queued, next);
+        take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena| self.staging.taken(arena, number));
+        queued
+    }
+
     fn reset_pending_bounds(&mut self) {
         self.pending_min_at = u64::MAX;
         self.pending_max_end = 0;
@@ -785,16 +961,18 @@ impl Feed {
         }
     }
 
-    /// Title bytes `[from, to)` of the heap into upload memory, and their
-    /// copy queued, in this one section of the feed's lock. `made`: upload
+    /// Upload memory for title bytes `[from, to)` of the heap, and their
+    /// copy queued; the bytes are owed (`None`: taken already, with the
+    /// check or into the small writes' scratch), to be taken before the lock
+    /// is let go or under [`UNFINISHED`]. `made`: upload
     /// memory made for this range's [`Want`] with the lock let go, taken
     /// first; what of it is not used stays there for the caller to drop
     /// with the lock let go. `Err`: the range needs upload memory not yet
     /// made, and nothing was taken or queued.
-    fn queue(&mut self, start: usize, from: usize, to: usize, made: &mut Option<Made>) -> Result<(), Want> {
+    fn queue(&mut self, start: usize, from: usize, to: usize, made: &mut Option<Made>) -> Result<Option<Owed>, Want> {
         let byte_len = to - from;
         debug_assert!(byte_len > 0);
-        if coalesce_on() && byte_len <= SMALL_MAX {
+        if self.coalescing && coalesce_on() && byte_len <= SMALL_MAX {
             if pending_over_cap(self.pending_small.len(), self.scratch.len(), byte_len) {
                 self.flush_pending(made)?;
             }
@@ -817,7 +995,7 @@ impl Feed {
             if self.pending_small.len() == 1 {
                 QUEUED.store(true, Ordering::Release);
             }
-            return Ok(());
+            return Ok(None);
         }
         // Preserve strict chronological ordering only when the direct large
         // write overlaps or lies within a bridgeable gap of buffered writes.
@@ -848,11 +1026,10 @@ impl Feed {
             // apart from the model.
             unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), data, byte_len) };
             self.push_queued(buffer, offset, arena, (from - start) as u64, len);
-            return Ok(());
+            return Ok(None);
         }
-        take(from, data, byte_len);
         self.push_queued(buffer, offset, arena, (from - start) as u64, len);
-        Ok(())
+        Ok(Some(Owed { src: from, dst: data, len: to - from }))
     }
 }
 
@@ -886,7 +1063,13 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
         if check_on() {
             feed.model = Some(vec![0; end - start]);
         }
-        if let Err(want) = feed.queue(start, start, end, &mut made) {
+        let queued = feed.queue(start, start, end, &mut made).map(|owed| {
+            // Under the lock: an announcement is before the fill or after.
+            if let Some(owed) = owed {
+                owed.take();
+            }
+        });
+        if let Err(want) = queued {
             #[cfg(feature = "diagnostics")]
             {
                 feed.model = None;
@@ -1078,9 +1261,9 @@ fn outside(from: usize, to: usize, skip: &[(usize, usize)]) -> OutsidePieces {
 /// Where a range needs upload memory not yet made, the feed's lock is let
 /// go while it is made ([`Feed`]) and the announcement goes on from that
 /// range with the lock taken again, the ranges worked out again with the
-/// card's own ranges as they are then. Each range's bytes are taken and
-/// its copy queued in one section of the lock, so a later copy of the same
-/// bytes holds later bytes.
+/// card's own ranges as they are then. A range's bytes are taken after its
+/// copy has its place in the queue, with the lock let go, and before this
+/// returns ([`Feed`]).
 pub fn written(address: usize, len: usize, event: Event) {
     if len == 0 || !on() {
         return;
@@ -1099,7 +1282,7 @@ pub fn written(address: usize, len: usize, event: Event) {
     let mut refused = false;
     loop {
         let mut feed = feed();
-        let held = std::time::Instant::now();
+        let held = tracing::enabled!(tracing::Level::DEBUG).then(std::time::Instant::now);
         let Some(heap) = &feed.heap else {
             drop(feed);
             drop(made);
@@ -1110,12 +1293,16 @@ pub fn written(address: usize, len: usize, event: Event) {
         let (start, from, to) = (heap.start, at.max(heap.start), end.min(heap.end));
         // The range that wants upload memory, and where it begins.
         let mut wanted: Option<(Want, usize)> = None;
+        // The last range's bytes, taken with the lock let go.
+        let mut owed: Option<Owed> = None;
         if from < to {
-            let pieces = outside(from, to, &feed.cards_own);
             let mut kept = 0;
-            for (a, b) in pieces {
+            for (a, b) in outside(from, to, &feed.cards_own) {
                 match feed.queue(start, a, b, &mut made) {
-                    Ok(()) => {
+                    Ok(bytes) => {
+                        if let Some(before) = std::mem::replace(&mut owed, bytes) {
+                            before.take();
+                        }
                         kept += b - a;
                         count(2 * event as usize, 1);
                         count(2 * event as usize + 1, (b - a) as u64);
@@ -1141,8 +1328,19 @@ pub fn written(address: usize, len: usize, event: Event) {
                 count(REFUSED + 1, (passed - kept) as u64);
             }
         }
+        if !crate::perf_flags::opt_feed_unlocked()
+            && let Some(owed) = owed.take()
+        {
+            owed.take();
+        }
+        let taking = owed.map(|owed| UNFINISHED.begin(&mut feed, owed));
         drop(feed);
-        count(HELD_US, held.elapsed().as_micros() as u64);
+        if let Some(held) = held {
+            count(HELD_NS, held.elapsed().as_nanos() as u64);
+        }
+        if let Some(taking) = taking {
+            taking.take();
+        }
         // Made for a range that came out otherwise: dropped unlocked.
         drop(made.take());
         let Some((want, a)) = wanted else { return };
@@ -2074,7 +2272,7 @@ pub(crate) fn report(frames: f64) {
 /// queue was sent, and the submissions put behind it: `crate::host`
 /// `copy_line`.)
 pub(crate) fn line(frames: f64) {
-    let c: [u64; 2 * EVENTS + 6] = std::array::from_fn(|i| COUNTS[i].swap(0, Ordering::Relaxed));
+    let c: [u64; 2 * EVENTS + 7] = std::array::from_fn(|i| COUNTS[i].swap(0, Ordering::Relaxed));
     if !made() {
         return;
     }
@@ -2099,7 +2297,7 @@ pub(crate) fn line(frames: f64) {
          enqueue {:.1} ({:.2}), the material constants {:.1} \
          ({:.2}), the record pool {:.1} ({:.2}), views' instance lists {:.1} ({:.2}), writes of ours {:.1} ({:.2}); ranges refused in the card's own \
          memory {:.2} ({:.3} MB), dropped before \
-         the card buffer was made {:.2} ({:.3} MB); the feed's lock held by announcements {:.0} microseconds; reads of \
+         the card buffer was made {:.2} ({:.3} MB); the feed's lock held by announcements {:.1} microseconds, and by submissions waiting for bytes still being taken {:.1}; reads of \
          title memory that faulted {:.2}",
         w.0,
         w.1,
@@ -2123,7 +2321,8 @@ pub(crate) fn line(frames: f64) {
         mb(c[REFUSED + 1]),
         n(c[DROPPED]),
         mb(c[DROPPED + 1]),
-        n(c[HELD_US]),
+        n(c[HELD_NS]) / 1000.0,
+        n(c[DRAIN_NS]) / 1000.0,
         n(c[FAULTED]),
     );
     lie_line(frames);
@@ -2197,6 +2396,10 @@ fn lie_line(frames: f64) {
     );
 }
 
+#[cfg(test)]
+#[path = "heapfeed/taking_tests.rs"]
+mod taking_tests;
+
 /// Whether copies wait for a submission ([`send`]).
 pub(crate) fn queued() -> bool {
     QUEUED.load(Ordering::Acquire)
@@ -2218,17 +2421,25 @@ fn take_queued_pieces<T>(
 }
 
 /// Drains `pending_small` into `queued` (allocating upload memory unlocked if
-/// needed) and returns `(queued, card_buffer)` for submission `number`.
+/// needed) and returns `(queued, card_buffer)` for submission `number`, once
+/// the bytes still being taken have been ([`Feed::drain`]).
 fn drain_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
+    let next = SPARE.take();
+    let timed = tracing::enabled!(tracing::Level::DEBUG);
+    let held_ns = |held: Option<std::time::Instant>| {
+        if let Some(held) = held {
+            count(HELD_NS, held.elapsed().as_nanos() as u64);
+        }
+    };
     let mut made: Option<Made> = None;
     let (mut guard, held) = loop {
         let mut guard = feed();
-        let held = std::time::Instant::now();
+        let held = timed.then(std::time::Instant::now);
         let Err(want) = guard.flush_pending(&mut made) else {
             break (guard, held);
         };
         drop(guard);
-        count(HELD_US, held.elapsed().as_micros() as u64);
+        held_ns(held);
         drop(made.take());
         if let Some(m) = want.make() {
             made = Some(m);
@@ -2241,29 +2452,35 @@ fn drain_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
         // `scratch` so bytes from already-flushed blocks do not pin
         // `SCRATCH_CAP` on subsequent small writes.
         let mut guard = feed();
-        let held = std::time::Instant::now();
+        let held = timed.then(std::time::Instant::now);
         if !guard.pending_small.is_empty() {
             let Feed { pending_small, scratch, .. } = &mut *guard;
             compact_pending_writes(pending_small, scratch);
         }
         break (guard, held);
     };
-    QUEUED.store(!guard.pending_small.is_empty(), Ordering::Release);
-    let out = if guard.queued.is_empty() {
-        None
-    } else {
-        let queued = std::mem::take(&mut guard.queued);
-        take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena| guard.staging.taken(arena, number));
-        guard.heap.as_ref().map(|h| (queued, h.shadow.buffer.clone()))
+    // With the lock held from the flush on: no taking begins before the
+    // queue is out.
+    let queued = guard.drain(&UNFINISHED, next, number);
+    let out = match &guard.heap {
+        Some(heap) if !queued.is_empty() => Some((queued, heap.shadow.buffer.clone())),
+        _ => {
+            drop(guard);
+            held_ns(held);
+            drop(made);
+            SPARE.give(queued);
+            return None;
+        }
     };
     drop(guard);
-    count(HELD_US, held.elapsed().as_micros() as u64);
+    held_ns(held);
     drop(made);
     out
 }
 
 /// Drains queued fed-heap copies for submission `number` so `Host::submit`
 /// can batch them with disjoint `small_send` copies in one `copy_send` call.
+/// The queue comes back by [`give_back`].
 pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
     let (queued, buffer) = drain_for_send(number)?;
     if crate::cardzones::times() {
@@ -2277,7 +2494,7 @@ pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)
 /// pieces taken by `number`. The submission's queue goes behind them where
 /// its lists are sent (`Host::behind_copies`).
 pub(crate) fn send(host: &crate::host::Host, number: u64) {
-    let Some((queued, buffer)) = drain_for_send(number) else { return };
+    let Some((mut queued, buffer)) = drain_for_send(number) else { return };
     if crate::cardzones::times() {
         lie(&queued);
     }
@@ -2297,11 +2514,12 @@ pub(crate) fn send(host: &crate::host::Host, number: u64) {
     host.copy_send_refs(number, &copies);
     // A buffer of its own is kept until this submission has finished (its
     // queue ran behind the copy); an arena's piece by its arena.
-    for q in queued {
+    for q in queued.drain(..) {
         if q.arena.is_none() {
             crate::host::retire(q.buffer);
         }
     }
+    SPARE.give(queued);
 }
 
 #[cfg(test)]

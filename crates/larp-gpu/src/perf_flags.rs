@@ -73,6 +73,20 @@ pub(crate) fn opt_skip_untouched_lists() -> bool {
     )
 }
 
+/// An announcement's bytes are taken with the fed heap's lock let go
+/// (`crate::heapfeed`, `Feed`), not under it. A temporary kill switch: it goes,
+/// and the path under the lock with it, once a stable release with it on has
+/// been out for two weeks with no fault that turning it off cures.
+#[inline]
+pub(crate) fn opt_feed_unlocked() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "LARP_OPT_FEED_UNLOCKED",
+        "heap bytes taken with the feed's lock let go",
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::flag_on;
