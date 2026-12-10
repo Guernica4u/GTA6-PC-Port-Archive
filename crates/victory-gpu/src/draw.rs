@@ -7696,6 +7696,14 @@ impl State {
             } else {
                 #[cfg(feature = "diagnostics")]
                 list.note_op(|| self.op_text(format!("indexed {indices}x{instances}"), false));
+                if self.merge.mode().on() {
+                    // Indexed draws are a class the plan does not merge yet:
+                    // counted as direct here, so the evidence line can say how
+                    // many draws are indexed. The `with_state` that reached
+                    // this command already ended any open batch.
+                    self.merge.note_reject(crate::merge::Why::Indexed);
+                    self.merge.publish();
+                }
                 // SAFETY: an open list with everything set.
                 unsafe {
                     list.list
@@ -7822,7 +7830,11 @@ impl State {
         }
         let args = DrawArgs::new(vertex_count, instance_count, start_vertex, start_instance);
         let cull = args.idle() || self.scissors_empty();
+        // The evidence line's key cost: the title digest (which hashes the
+        // target and depth records) plus the host list's binding stamps.
+        let started = std::time::Instant::now();
         let key = self.merge_key(list);
+        self.merge.key_taken(started.elapsed());
         let drawn = match self.merge.step(&key, list.use_id(), cull) {
             Step::Off => Drawn::Direct,
             Step::Cull => Drawn::Merged,

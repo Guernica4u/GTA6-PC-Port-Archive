@@ -324,11 +324,24 @@ impl Meter {
             if merge.on || !merge.counts.is_empty() {
                 tracing::debug!(
                     merged_draws = merge.counts.merged,
+                    calls_saved = merge.counts.saved,
                     culled_draws = merge.counts.culled,
                     indirect_batches = merge.counts.batches,
                     run_splits = merge.counts.splits,
-                    not_mergeable = merge.counts.not_mergeable,
-                    no_memory = merge.counts.no_memory,
+                    indexed = merge.counts.indexed,
+                    pipeline = merge.counts.pipeline,
+                    topology = merge.counts.topology,
+                    memory = merge.counts.memory,
+                    size_one = merge.counts.sizes.one,
+                    size_two = merge.counts.sizes.two,
+                    size_three_four = merge.counts.sizes.three_four,
+                    size_five_eight = merge.counts.sizes.five_eight,
+                    size_nine_sixteen = merge.counts.sizes.nine_sixteen,
+                    size_seventeen_thirtytwo = merge.counts.sizes.seventeen_thirtytwo,
+                    size_thirtythree_sixtyfour = merge.counts.sizes.thirtythree_sixtyfour,
+                    key_ns = merge.counts.key_ns,
+                    upload_ns = merge.counts.upload_ns,
+                    record_ns = merge.counts.record_ns,
                     "draw merge counters since the last frame line (VICTORY_DRAW_MERGE)"
                 );
             }
@@ -373,6 +386,12 @@ impl Meter {
                     "{fps:.1} fps | {ms:.1}ms (prep {cpu:.1}ms, gpu {gpu:.1}ms, present {present_ms:.1}ms, idle {idle_ms:.1}ms, thin {thin_ms:.1}ms, readback {back_ms:.1}ms) | focused={focused} | draws={draws:.0}{pipe_note}"
                 );
                 if let Some(line) = merge.rejects(frames) {
+                    tracing::info!(target: victory_core::logging::STATS_TARGET, "{line}");
+                }
+                if let Some(line) = merge.sizes(frames) {
+                    tracing::info!(target: victory_core::logging::STATS_TARGET, "{line}");
+                }
+                if let Some(line) = merge.timings(frames) {
                     tracing::info!(target: victory_core::logging::STATS_TARGET, "{line}");
                 }
             }

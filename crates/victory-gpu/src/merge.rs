@@ -53,6 +53,22 @@
 //!   to these draws; the compute pass is the hook for it (it takes a visible
 //!   per-record flag and compacts in order).
 //! - In-game pixel comparison is owed (README: the A/B recipe).
+//!
+//! What the counters mean (evidence, not a claim): `merged_draws` counts the
+//! first, and only, record of a batch as merged, so one whole batch can save
+//! zero D3D12 draw calls. `calls_saved` is the real count — every appended
+//! record, that is `batch size - 1` summed — and the batch-size histogram
+//! says how many batches are one record long (saving nothing while still
+//! costing one `ExecuteIndirect`). Direct draws are split by class: indexed,
+//! pipeline outside the class, rectangle topology, missing scratch/signature.
+//! The three costs this switch adds are timed per frame: key construction
+//! (title digest plus binding stamps), upload (the mapped argument records)
+//! and recording (the `ExecuteIndirect` call). A one-record batch keeps the
+//! current recording, one `ExecuteIndirect`; the counters just count it as
+//! zero saved, so a later "leave singletons on `DrawInstanced`" change has a
+//! baseline. Timing adds a few clock reads per candidate draw (key
+//! construction, and the upload/record of an open or appended batch); it is
+//! evidence, not intended to stay on the hot path forever.
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -221,6 +237,8 @@ pub(crate) struct Key {
 /// Why a draw was recorded directly instead of merged.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Why {
+    /// An indexed draw: only non-indexed `DrawInstanced` is merged so far.
+    Indexed,
     /// The pipeline is outside the class (stores, mesh, rectangles, bake,
     /// probes, ambient, watched, UI composite).
     Pipeline,
@@ -230,26 +248,91 @@ pub(crate) enum Why {
     Memory,
 }
 
-/// Counters of the plan, per frame for the stats line.
+/// Closed batches by size: the batch-size histogram. The number that matters
+/// most is [`Sizes::one`] — a one-record batch saves no D3D12 draw call, it
+/// only costs an `ExecuteIndirect`; [`Plan::opened`] counts that first (and
+/// only) record as merged, so `merged == saved` is the case with no savings.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Sizes {
+    pub one: u64,
+    pub two: u64,
+    pub three_four: u64,
+    pub five_eight: u64,
+    pub nine_sixteen: u64,
+    pub seventeen_thirtytwo: u64,
+    pub thirtythree_sixtyfour: u64,
+}
+
+impl Sizes {
+    /// Counts one closed batch of `n` records (`1..=CAP`).
+    fn add(&mut self, n: u32) {
+        let bucket = match n {
+            0 => return,
+            1 => &mut self.one,
+            2 => &mut self.two,
+            3..=4 => &mut self.three_four,
+            5..=8 => &mut self.five_eight,
+            9..=16 => &mut self.nine_sixteen,
+            17..=32 => &mut self.seventeen_thirtytwo,
+            _ => &mut self.thirtythree_sixtyfour,
+        };
+        *bucket += 1;
+    }
+
+    /// The closed batches the histogram counts.
+    pub(crate) fn batches(self) -> u64 {
+        self.one
+            + self.two
+            + self.three_four
+            + self.five_eight
+            + self.nine_sixteen
+            + self.seventeen_thirtytwo
+            + self.thirtythree_sixtyfour
+    }
+}
+
+/// Counters of the plan, per frame for the stats lines.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Counts {
-    /// Draws folded into a batch and run through `ExecuteIndirect`.
+    /// Records folded into a batch (opened + appended): draws that no longer
+    /// each record a `DrawInstanced` of their own.
     pub merged: u64,
+    /// D3D12 draw calls the batches really save: every appended record, that
+    /// is the summed `batch size - 1`. A one-record batch saves **zero**.
+    pub saved: u64,
     /// Draws the plan proved do nothing.
     pub culled: u64,
     /// `ExecuteIndirect` executions recorded.
     pub batches: u64,
     /// Runs ended by a state change, a new host list or a full batch.
     pub splits: u64,
-    /// Draws outside the merge class.
-    pub not_mergeable: u64,
+    /// Recorded indexed draws left direct: their class is not merged yet.
+    pub indexed: u64,
+    /// Non-indexed draws left direct because the pipeline is outside the
+    /// class.
+    pub pipeline: u64,
+    /// Draws left direct because the rectangle geometry stage expands them.
+    pub topology: u64,
     /// Draws left direct for want of scratch memory or a signature.
-    pub no_memory: u64,
+    pub memory: u64,
+    /// Closed batches by size.
+    pub sizes: Sizes,
+    /// Nanoseconds in key construction of a candidate draw.
+    pub key_ns: u64,
+    /// Nanoseconds writing a batch's mapped argument records.
+    pub upload_ns: u64,
+    /// Nanoseconds in a batch's `ExecuteIndirect` call.
+    pub record_ns: u64,
 }
 
 impl Counts {
     pub(crate) fn is_empty(self) -> bool {
         self == Counts::default()
+    }
+
+    /// Draws left on the old path, all classes together.
+    pub(crate) fn direct(self) -> u64 {
+        self.indexed + self.pipeline + self.topology + self.memory
     }
 }
 
@@ -285,18 +368,11 @@ pub(crate) struct Plan {
 }
 
 impl Plan {
-    pub(crate) const fn new(mode: Mode) -> Self {
+    pub(crate) fn new(mode: Mode) -> Self {
         Self {
             mode,
             run: None,
-            counts: Counts {
-                merged: 0,
-                culled: 0,
-                batches: 0,
-                splits: 0,
-                not_mergeable: 0,
-                no_memory: 0,
-            },
+            counts: Counts::default(),
         }
     }
 
@@ -327,35 +403,69 @@ impl Plan {
             let run = self.run.as_mut().expect("an open run");
             let at = run.len;
             run.len += 1;
-            self.counts.merged += 1;
             return Step::Append { at };
         }
-        if self.run.is_some() {
+        if let Some(run) = self.run.take() {
+            // The open batch ends here, full or on a state change: its size
+            // joins the histogram.
+            self.counts.sizes.add(run.len);
             self.counts.splits += 1;
         }
-        self.run = None;
         Step::Open
     }
 
     /// A batch was recorded for the draw that asked to [`Step::Open`], and
-    /// its first (visible) record was written: it is open from here.
+    /// its first (visible) record was written: it is open from here. The
+    /// ExecuteIndirect it records already replaces this one draw's call, so
+    /// it saves nothing yet.
     pub(crate) fn opened(&mut self, key: Key, list: u64) {
         self.run = Some(Run { key, list, len: 1 });
         self.counts.batches += 1;
         self.counts.merged += 1;
     }
 
-    /// Whatever is open ends here (a state change, a command of the title's, a
-    /// list close, an unavailable batch).
-    pub(crate) fn close(&mut self) {
-        self.run = None;
+    /// The draw that asked to [`Step::Append`] was written into the open
+    /// batch: it saves exactly one D3D12 draw call. (Called after the write
+    /// so a failed append is never counted as merged or saved.)
+    pub(crate) fn appended(&mut self) {
+        self.counts.merged += 1;
+        self.counts.saved += 1;
+    }
+
+    /// Whatever is open ends here (a state change, a command of the title's,
+    /// a list close, an unavailable batch). The batch's size joins the
+    /// histogram; true if a batch was open.
+    pub(crate) fn close(&mut self) -> bool {
+        let Some(run) = self.run.take() else {
+            return false;
+        };
+        self.counts.sizes.add(run.len);
+        true
     }
 
     pub(crate) fn note_reject(&mut self, why: Why) {
         match why {
-            Why::Pipeline | Why::Topology => self.counts.not_mergeable += 1,
-            Why::Memory => self.counts.no_memory += 1,
+            Why::Indexed => self.counts.indexed += 1,
+            Why::Pipeline => self.counts.pipeline += 1,
+            Why::Topology => self.counts.topology += 1,
+            Why::Memory => self.counts.memory += 1,
         }
+    }
+
+    /// Time of one draw's key construction (the title digest plus the host
+    /// list's binding stamps), nanoseconds.
+    pub(crate) fn key_ns(&mut self, ns: u64) {
+        self.counts.key_ns += ns;
+    }
+
+    /// Time writing argument records into a batch's mapped block, nanoseconds.
+    pub(crate) fn upload_ns(&mut self, ns: u64) {
+        self.counts.upload_ns += ns;
+    }
+
+    /// Time in a batch's `ExecuteIndirect` call, nanoseconds.
+    pub(crate) fn record_ns(&mut self, ns: u64) {
+        self.counts.record_ns += ns;
     }
 
     /// The counters since the last call.
@@ -394,10 +504,15 @@ impl Merger {
     /// Ends the open batch here. Cheap and lock-free when the merge is off.
     pub(crate) fn break_(&mut self) {
         if self.plan.mode().on() {
-            self.plan.close();
+            let had = self.plan.close();
             #[cfg(windows)]
             {
                 self.batch = None;
+            }
+            if had {
+                // The closed batch's size and the counters so far reach the
+                // frame lines even when no draw follows to publish them.
+                self.publish();
             }
         }
     }
@@ -414,6 +529,11 @@ impl Merger {
         self.plan.note_reject(why);
     }
 
+    /// Time of one draw's key construction, from [`State::merge_key`].
+    pub(crate) fn key_taken(&mut self, elapsed: std::time::Duration) {
+        self.plan.key_ns(elapsed.as_nanos() as u64);
+    }
+
     /// Records a new CPU-built batch: a scratch block holding the count and
     /// the first record, and one `ExecuteIndirect` of up to [`CAP`] records.
     pub(crate) fn open_cpu(
@@ -425,6 +545,8 @@ impl Merger {
         #[cfg(windows)]
         {
             if let Some(batch) = open_cpu(list, args, writes_uav) {
+                self.plan.upload_ns(batch.upload_ns);
+                self.plan.record_ns(batch.record_ns);
                 self.batch = Some(batch);
                 true
             } else {
@@ -440,14 +562,22 @@ impl Merger {
     }
 
     /// Appends one record to the open batch. False if there is none, or it is
-    /// full (the caller records the draw as before then).
+    /// full (the caller records the draw as before then). A written record is
+    /// one D3D12 draw call saved, so both counters move only on true.
     pub(crate) fn append(&mut self, args: DrawArgs) -> bool {
+        let started = std::time::Instant::now();
         #[cfg(windows)]
-        if let Some(batch) = &self.batch {
-            return batch.append(args);
+        let ok = self.batch.as_ref().is_some_and(|batch| batch.append(args));
+        #[cfg(not(windows))]
+        let ok = {
+            let _ = args;
+            false
+        };
+        if ok {
+            self.plan.appended();
+            self.plan.upload_ns(started.elapsed().as_nanos() as u64);
         }
-        let _ = args;
-        false
+        ok
     }
 
     /// Publishes the plan's counters to the frame line's atomics.
@@ -462,19 +592,45 @@ impl Merger {
 /// The counters since the last frame line, atomics the presenting thread
 /// takes without touching any list.
 static MERGED: AtomicU64 = AtomicU64::new(0);
+static SAVED: AtomicU64 = AtomicU64::new(0);
 static CULLED: AtomicU64 = AtomicU64::new(0);
 static BATCHES: AtomicU64 = AtomicU64::new(0);
 static SPLITS: AtomicU64 = AtomicU64::new(0);
-static NOT_MERGEABLE: AtomicU64 = AtomicU64::new(0);
-static NO_MEMORY: AtomicU64 = AtomicU64::new(0);
+static INDEXED: AtomicU64 = AtomicU64::new(0);
+static PIPELINE: AtomicU64 = AtomicU64::new(0);
+static TOPOLOGY: AtomicU64 = AtomicU64::new(0);
+static MEMORY: AtomicU64 = AtomicU64::new(0);
+static SIZE_ONE: AtomicU64 = AtomicU64::new(0);
+static SIZE_TWO: AtomicU64 = AtomicU64::new(0);
+static SIZE_THREE_FOUR: AtomicU64 = AtomicU64::new(0);
+static SIZE_FIVE_EIGHT: AtomicU64 = AtomicU64::new(0);
+static SIZE_NINE_SIXTEEN: AtomicU64 = AtomicU64::new(0);
+static SIZE_SEVENTEEN_THIRTYTWO: AtomicU64 = AtomicU64::new(0);
+static SIZE_THIRTYTHREE_SIXTYFOUR: AtomicU64 = AtomicU64::new(0);
+static KEY_NS: AtomicU64 = AtomicU64::new(0);
+static UPLOAD_NS: AtomicU64 = AtomicU64::new(0);
+static RECORD_NS: AtomicU64 = AtomicU64::new(0);
 
 fn publish(counts: Counts) {
     MERGED.fetch_add(counts.merged, Ordering::Relaxed);
+    SAVED.fetch_add(counts.saved, Ordering::Relaxed);
     CULLED.fetch_add(counts.culled, Ordering::Relaxed);
     BATCHES.fetch_add(counts.batches, Ordering::Relaxed);
     SPLITS.fetch_add(counts.splits, Ordering::Relaxed);
-    NOT_MERGEABLE.fetch_add(counts.not_mergeable, Ordering::Relaxed);
-    NO_MEMORY.fetch_add(counts.no_memory, Ordering::Relaxed);
+    INDEXED.fetch_add(counts.indexed, Ordering::Relaxed);
+    PIPELINE.fetch_add(counts.pipeline, Ordering::Relaxed);
+    TOPOLOGY.fetch_add(counts.topology, Ordering::Relaxed);
+    MEMORY.fetch_add(counts.memory, Ordering::Relaxed);
+    SIZE_ONE.fetch_add(counts.sizes.one, Ordering::Relaxed);
+    SIZE_TWO.fetch_add(counts.sizes.two, Ordering::Relaxed);
+    SIZE_THREE_FOUR.fetch_add(counts.sizes.three_four, Ordering::Relaxed);
+    SIZE_FIVE_EIGHT.fetch_add(counts.sizes.five_eight, Ordering::Relaxed);
+    SIZE_NINE_SIXTEEN.fetch_add(counts.sizes.nine_sixteen, Ordering::Relaxed);
+    SIZE_SEVENTEEN_THIRTYTWO.fetch_add(counts.sizes.seventeen_thirtytwo, Ordering::Relaxed);
+    SIZE_THIRTYTHREE_SIXTYFOUR.fetch_add(counts.sizes.thirtythree_sixtyfour, Ordering::Relaxed);
+    KEY_NS.fetch_add(counts.key_ns, Ordering::Relaxed);
+    UPLOAD_NS.fetch_add(counts.upload_ns, Ordering::Relaxed);
+    RECORD_NS.fetch_add(counts.record_ns, Ordering::Relaxed);
 }
 
 /// The counters taken for the frame line, and whether the merge is on.
@@ -488,11 +644,26 @@ pub(crate) struct Taken {
 pub(crate) fn take() -> Taken {
     let counts = Counts {
         merged: MERGED.swap(0, Ordering::Relaxed),
+        saved: SAVED.swap(0, Ordering::Relaxed),
         culled: CULLED.swap(0, Ordering::Relaxed),
         batches: BATCHES.swap(0, Ordering::Relaxed),
         splits: SPLITS.swap(0, Ordering::Relaxed),
-        not_mergeable: NOT_MERGEABLE.swap(0, Ordering::Relaxed),
-        no_memory: NO_MEMORY.swap(0, Ordering::Relaxed),
+        indexed: INDEXED.swap(0, Ordering::Relaxed),
+        pipeline: PIPELINE.swap(0, Ordering::Relaxed),
+        topology: TOPOLOGY.swap(0, Ordering::Relaxed),
+        memory: MEMORY.swap(0, Ordering::Relaxed),
+        sizes: Sizes {
+            one: SIZE_ONE.swap(0, Ordering::Relaxed),
+            two: SIZE_TWO.swap(0, Ordering::Relaxed),
+            three_four: SIZE_THREE_FOUR.swap(0, Ordering::Relaxed),
+            five_eight: SIZE_FIVE_EIGHT.swap(0, Ordering::Relaxed),
+            nine_sixteen: SIZE_NINE_SIXTEEN.swap(0, Ordering::Relaxed),
+            seventeen_thirtytwo: SIZE_SEVENTEEN_THIRTYTWO.swap(0, Ordering::Relaxed),
+            thirtythree_sixtyfour: SIZE_THIRTYTHREE_SIXTYFOUR.swap(0, Ordering::Relaxed),
+        },
+        key_ns: KEY_NS.swap(0, Ordering::Relaxed),
+        upload_ns: UPLOAD_NS.swap(0, Ordering::Relaxed),
+        record_ns: RECORD_NS.swap(0, Ordering::Relaxed),
     };
     Taken {
         on: wanted(),
@@ -509,27 +680,82 @@ impl Taken {
         }
         let per = |n: u64| n as f64 / frames;
         Some(format!(
-            "merge: merged_draws={:.0} culled_draws={:.0} indirect_batches={:.0} run_splits={:.0}",
+            "merge: merged_draws={:.0} calls_saved={:.0} culled_draws={:.0} indirect_batches={:.0} run_splits={:.0}",
             per(self.counts.merged),
+            per(self.counts.saved),
             per(self.counts.culled),
             per(self.counts.batches),
             per(self.counts.splits),
         ))
     }
 
-    /// The rejected reasons, when the merge is on and something was left
-    /// direct (the 5 s line; [`Self::note`] carries the per-frame counts).
+    /// The draws that stayed direct, split by class, when the merge is on and
+    /// something did (the 5 s line; [`Self::note`] carries the per-frame
+    /// counts).
     pub(crate) fn rejects(&self, frames: f64) -> Option<String> {
-        if !self.on || (self.counts.not_mergeable == 0 && self.counts.no_memory == 0) {
+        if !self.on || self.counts.direct() == 0 {
             return None;
         }
         let per = |n: u64| n as f64 / frames;
         Some(format!(
-            "draw merge: {:.0} draws a frame stayed on the old path: outside the class (indexed, stores, probes, \
-             bake, UI, rectangles) {:.0}, no scratch or signature {:.0} (VICTORY_DRAW_MERGE)",
-            per(self.counts.not_mergeable + self.counts.no_memory),
-            per(self.counts.not_mergeable),
-            per(self.counts.no_memory),
+            "draw merge direct draws a frame: indexed {:.0}, pipeline outside the class {:.0}, \
+             rectangle topology {:.0}, no scratch or signature {:.0} (of {:.0} merged records) \
+             (VICTORY_DRAW_MERGE)",
+            per(self.counts.indexed),
+            per(self.counts.pipeline),
+            per(self.counts.topology),
+            per(self.counts.memory),
+            per(self.counts.merged),
+        ))
+    }
+
+    /// The batch-size histogram of closed batches, and the share of merged
+    /// records that really saved a call (the 5 s line). A frame whose batches
+    /// are mostly one record saves almost nothing even with `merged > 0`.
+    pub(crate) fn sizes(&self, frames: f64) -> Option<String> {
+        if !self.on || self.counts.sizes.batches() == 0 {
+            return None;
+        }
+        let per = |n: u64| n as f64 / frames;
+        let saved = if self.counts.merged == 0 {
+            0.0
+        } else {
+            100.0 * self.counts.saved as f64 / self.counts.merged as f64
+        };
+        Some(format!(
+            "draw merge batches a frame: {:.0} ({:.0} of one record), sizes 1:{:.0} 2:{:.0} 3-4:{:.0} \
+             5-8:{:.0} 9-16:{:.0} 17-32:{:.0} 33-64:{:.0}; {:.1}% of merged records saved \
+             (VICTORY_DRAW_MERGE)",
+            per(self.counts.sizes.batches()),
+            per(self.counts.sizes.one),
+            per(self.counts.sizes.one),
+            per(self.counts.sizes.two),
+            per(self.counts.sizes.three_four),
+            per(self.counts.sizes.five_eight),
+            per(self.counts.sizes.nine_sixteen),
+            per(self.counts.sizes.seventeen_thirtytwo),
+            per(self.counts.sizes.thirtythree_sixtyfour),
+            saved,
+        ))
+    }
+
+    /// Key construction, upload and recording time (the 5 s line), the three
+    /// costs the switch adds on top of the old path.
+    pub(crate) fn timings(&self, frames: f64) -> Option<String> {
+        if !self.on
+            || (self.counts.key_ns == 0 && self.counts.upload_ns == 0 && self.counts.record_ns == 0)
+        {
+            return None;
+        }
+        let us = |n: u64| n as f64 / frames / 1000.0;
+        Some(format!(
+            "draw merge time a frame: key {:.1} us, upload {:.1} us, record {:.1} us over {:.0} merged \
+             records and {:.0} batches (VICTORY_DRAW_MERGE)",
+            us(self.counts.key_ns),
+            us(self.counts.upload_ns),
+            us(self.counts.record_ns),
+            self.counts.merged as f64 / frames,
+            self.counts.batches as f64 / frames,
         ))
     }
 }
@@ -550,6 +776,11 @@ pub(crate) struct CpuBatch {
     /// before it, in the same scratch block).
     args: usize,
     count: usize,
+    /// Nanoseconds making the block ready (signature lookup and the first
+    /// record's write).
+    upload_ns: u64,
+    /// Nanoseconds in the batch's `ExecuteIndirect` call.
+    record_ns: u64,
 }
 
 #[cfg(windows)]
@@ -593,6 +824,7 @@ pub(crate) fn open_cpu(
     args: DrawArgs,
     writes_uav: bool,
 ) -> Option<CpuBatch> {
+    let started = std::time::Instant::now();
     let signature = crate::draw::host_signature(0, RECORD_BYTES as u32)?;
     let (buffer, _gpu, at, data) = list.scratch_held_at(CPU_BLOCK)?;
     let count = data.cast::<u32>();
@@ -602,9 +834,13 @@ pub(crate) fn open_cpu(
     unsafe {
         count.write_volatile(1);
         write_args(data.add(16), args);
-        // SAFETY: an open list with everything set; the scratch block is live
-        // and the signature is cached. Arguments at +16 and the count at 0,
-        // both 4-byte aligned, both in the same live buffer.
+    }
+    let upload_ns = started.elapsed().as_nanos() as u64;
+    let started = std::time::Instant::now();
+    // SAFETY: an open list with everything set; the scratch block is live
+    // and the signature is cached. Arguments at +16 and the count at 0,
+    // both 4-byte aligned, both in the same live buffer.
+    unsafe {
         list.list
             .list_for_indirect(false, writes_uav)
             .ExecuteIndirect(signature, CAP, &buffer, at + 16, Some(&buffer), at);
@@ -612,6 +848,8 @@ pub(crate) fn open_cpu(
     Some(CpuBatch {
         args: data as usize + 16,
         count: count as usize,
+        upload_ns,
+        record_ns: started.elapsed().as_nanos() as u64,
     })
 }
 
@@ -800,7 +1038,9 @@ mod tests {
     }
 
     /// The tiles of a plan for a sequence: `(batch, index in it)` per draw, as
-    /// the recording sees them, and the batches recorded.
+    /// the recording sees them, and the batches recorded. The write of an
+    /// appended record is reported back to the plan as the live path does
+    /// (`Plan::appended`), so the saved calls are counted where they happen.
     fn record(
         plan: &mut Plan,
         key: &Key,
@@ -820,6 +1060,7 @@ mod tests {
                     let batch = batches.last_mut().expect("a batch for an append");
                     assert_eq!(at as usize, batch.len(), "records are appended in order");
                     batch.push(draw.words());
+                    plan.appended();
                 }
                 other => panic!("unexpected step {other:?}"),
             }
@@ -860,13 +1101,85 @@ mod tests {
             plan.counts(),
             Counts {
                 merged: 5,
-                culled: 0,
+                saved: 4,
                 batches: 1,
-                splits: 0,
-                not_mergeable: 0,
-                no_memory: 0
+                ..Counts::default()
             }
         );
+        // The batch is still open: only closing counts its size.
+        assert_eq!(plan.counts().sizes, Sizes::default());
+        assert!(plan.close());
+        assert_eq!(plan.counts().sizes.five_eight, 1, "one batch of 5");
+    }
+
+    /// The audit's counting: a batch of N really saves N-1 D3D12 draw calls;
+    /// a singleton saves none, it only costs one `ExecuteIndirect` (with one
+    /// record). `Plan::opened` counting that one record as merged is why
+    /// `merged_draws=1, indirect_batches=1` must not be read as a saving.
+    #[test]
+    fn a_batch_of_n_reports_n_minus_one_calls_saved() {
+        for n in 1..=CAP {
+            let mut plan = Plan::new(Mode::Cpu);
+            let draws: Vec<DrawArgs> = (0..n).map(args).collect();
+            let (batches, _) = record(&mut plan, &key(1), 1, &draws);
+            assert_eq!(batches.len(), 1, "one batch of {n}");
+            assert_eq!(batches[0].len(), n as usize);
+            assert_eq!(
+                plan.counts().saved,
+                u64::from(n) - 1,
+                "a batch of {n} saves {} calls",
+                n - 1
+            );
+            assert_eq!(plan.counts().merged, u64::from(n));
+            assert_eq!(plan.counts().batches, 1);
+        }
+        // A singleton: one merged record, one batch, zero saved.
+        let mut plan = Plan::new(Mode::Cpu);
+        record(&mut plan, &key(1), 1, &[args(1)]);
+        let counts = plan.counts();
+        assert_eq!((counts.merged, counts.batches, counts.saved), (1, 1, 0));
+        assert_eq!(counts.sizes, Sizes::default(), "not closed yet");
+        assert!(plan.close());
+        assert_eq!(plan.counts().sizes.one, 1, "a one-record batch");
+    }
+
+    /// The histogram buckets closed batches by size, including the
+    /// one-record batches that save nothing.
+    #[test]
+    fn closed_batches_are_counted_in_size_buckets() {
+        let mut plan = Plan::new(Mode::Cpu);
+        let key = key(1);
+        for n in [1u32, 2, 3, 5, CAP] {
+            let draws: Vec<DrawArgs> = (0..n).map(args).collect();
+            record(&mut plan, &key, 1, &draws);
+            assert!(plan.close(), "the batch of {n} was open");
+        }
+        let sizes = plan.counts().sizes;
+        assert_eq!(
+            (sizes.one, sizes.two, sizes.three_four, sizes.five_eight, sizes.thirtythree_sixtyfour),
+            (1, 1, 1, 1, 1)
+        );
+        assert_eq!(sizes.batches(), 5);
+        assert!(!plan.close(), "nothing open: not counted again");
+        assert_eq!(plan.counts().sizes.batches(), 5);
+    }
+
+    /// A batch ended by a full run (or a state change) joins the histogram at
+    /// the split, and the next batch of one at its close: the frame with
+    /// `indirect_batches` but tiny batches shows here.
+    #[test]
+    fn a_split_records_the_full_batch_size() {
+        let mut plan = Plan::new(Mode::Cpu);
+        let key = key(1);
+        let draws: Vec<DrawArgs> = (0..=CAP).map(args).collect();
+        record(&mut plan, &key, 1, &draws);
+        assert_eq!(plan.counts().batches, 2);
+        assert_eq!(plan.counts().splits, 1);
+        assert_eq!(plan.counts().sizes.thirtythree_sixtyfour, 1);
+        assert!(plan.close());
+        assert_eq!(plan.counts().sizes.one, 1);
+        assert_eq!(plan.counts().sizes.batches(), 2);
+        assert_eq!(plan.counts().saved, u64::from(CAP) - 1, "the one-record batch saves nothing");
     }
 
     #[test]
@@ -1003,7 +1316,10 @@ mod tests {
         assert_eq!(plan.step(&key, 1, true), Step::Cull);
         assert_eq!(plan.step(&key, 1, true), Step::Cull);
         assert_eq!(plan.step(&key, 1, false), Step::Append { at: 1 });
+        // The write of the appended record is what makes it merged.
+        plan.appended();
         assert_eq!(plan.counts().merged, 2);
+        assert_eq!(plan.counts().saved, 1);
         assert_eq!(plan.counts().culled, 2);
     }
 
@@ -1050,54 +1366,119 @@ mod tests {
     }
 
     #[test]
-    fn rejects_are_counted_by_reason() {
+    fn rejects_are_counted_by_class() {
         let mut plan = Plan::new(Mode::Cpu);
+        plan.note_reject(Why::Indexed);
         plan.note_reject(Why::Pipeline);
         plan.note_reject(Why::Topology);
         plan.note_reject(Why::Memory);
         let counts = plan.take_counts();
-        assert_eq!(counts.not_mergeable, 2);
-        assert_eq!(counts.no_memory, 1);
+        assert_eq!(
+            (counts.indexed, counts.pipeline, counts.topology, counts.memory),
+            (1, 1, 1, 1),
+            "each class has its own count, indexed draws included"
+        );
+        assert_eq!(counts.direct(), 4);
         assert_eq!(plan.take_counts(), Counts::default(), "taken once");
     }
 
     #[test]
-    fn the_frame_note_says_the_per_frame_numbers() {
+    fn timing_counters_accumulate() {
+        let mut plan = Plan::new(Mode::Cpu);
+        plan.key_ns(1_000);
+        plan.key_ns(500);
+        plan.upload_ns(30);
+        plan.record_ns(40);
+        let counts = plan.counts();
+        assert_eq!(
+            (counts.key_ns, counts.upload_ns, counts.record_ns),
+            (1_500, 30, 40)
+        );
+        assert!(!counts.is_empty(), "time alone is evidence to publish");
+    }
+
+    #[test]
+    fn the_frame_lines_say_the_per_frame_numbers_and_the_classes() {
         let taken = Taken {
             on: true,
             counts: Counts {
                 merged: 18,
+                saved: 12,
                 culled: 2,
                 batches: 6,
                 splits: 4,
-                not_mergeable: 9,
-                no_memory: 1,
+                indexed: 9,
+                pipeline: 3,
+                topology: 2,
+                memory: 1,
+                sizes: Sizes {
+                    one: 3,
+                    two: 2,
+                    three_four: 1,
+                    ..Sizes::default()
+                },
+                key_ns: 2_000,
+                upload_ns: 300,
+                record_ns: 400,
             },
         };
         assert_eq!(
             taken.note(2.0).unwrap(),
-            "merge: merged_draws=9 culled_draws=1 indirect_batches=3 run_splits=2"
+            "merge: merged_draws=9 calls_saved=6 culled_draws=1 indirect_batches=3 run_splits=2"
         );
         let rejects = taken.rejects(1.0).unwrap();
-        assert!(rejects.contains("outside the class"));
-        assert!(rejects.contains("no scratch or signature 1"));
+        assert!(rejects.contains("indexed 9"), "{rejects}");
+        assert!(rejects.contains("pipeline outside the class 3"), "{rejects}");
+        assert!(rejects.contains("rectangle topology 2"), "{rejects}");
+        assert!(rejects.contains("no scratch or signature 1"), "{rejects}");
+        let sizes = taken.sizes(1.0).unwrap();
+        assert!(sizes.contains("batches a frame: 6"), "{sizes}");
+        assert!(sizes.contains("(3 of one record)"), "{sizes}");
+        assert!(sizes.contains("sizes 1:3 2:2 3-4:1 5-8:0"), "{sizes}");
+        assert!(sizes.contains("66.7% of merged records saved"), "{sizes}");
+        let timings = taken.timings(1.0).unwrap();
+        assert!(timings.contains("key 2.0 us, upload 0.3 us, record 0.4 us"), "{timings}");
+        assert!(timings.contains("18 merged records and 6 batches"), "{timings}");
         // Off and nothing done: no line.
-        assert!(
+        for line in [
             Taken {
                 on: false,
-                counts: Counts::default()
+                counts: Counts::default(),
             }
-            .note(1.0)
-            .is_none()
-        );
-        assert!(
+            .note(1.0),
             Taken {
                 on: false,
-                counts: Counts::default()
+                counts: Counts::default(),
             }
-            .rejects(1.0)
-            .is_none()
-        );
+            .rejects(1.0),
+            Taken {
+                on: false,
+                counts: Counts::default(),
+            }
+            .sizes(1.0),
+            Taken {
+                on: false,
+                counts: Counts::default(),
+            }
+            .timings(1.0),
+        ] {
+            assert!(line.is_none());
+        }
+        // On but a frame with only merged records and no closed batch yet:
+        // the note and the class line stay, the histogram does not.
+        let quiet = Taken {
+            on: true,
+            counts: Counts {
+                merged: 2,
+                saved: 1,
+                batches: 1,
+                ..Counts::default()
+            },
+        };
+        assert!(quiet.note(1.0).is_some());
+        assert!(quiet.rejects(1.0).is_none(), "nothing stayed direct");
+        assert!(quiet.sizes(1.0).is_none(), "no batch has closed yet");
+        assert!(quiet.timings(1.0).is_none());
     }
 
     #[test]
