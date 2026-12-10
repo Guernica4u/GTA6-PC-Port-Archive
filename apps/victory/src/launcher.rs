@@ -327,8 +327,9 @@ fn here() -> PathBuf {
     std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)).unwrap_or_default()
 }
 
-fn read(name: &str) -> String {
-    home().ok().and_then(|h| std::fs::read_to_string(h.join(name)).ok()).unwrap_or_default()
+/// `name` in `home`, or `""` when it is not there.
+fn read_in(home: &Path, name: &str) -> String {
+    std::fs::read_to_string(home.join(name)).unwrap_or_default()
 }
 
 // AMD's FidelityFX DLLs (MIT licence, `bin/fidelityfx-2.4.0`) and NVIDIA's
@@ -843,9 +844,84 @@ fn starts_again(code: u32) -> bool {
     code == victory_core::restart::AGAIN as u32
 }
 
+/// One run derived from exactly one set of [`Choices`]: the title executable
+/// and the environment built for it, checked together before anything is
+/// spawned. A restart builds a new plan from its own choices, so the child it
+/// starts - and the quick-resume record of that run - always name the same
+/// executable.
+struct RunPlan {
+    /// The title executable, from the same choices as [`Self::env`].
+    game: PathBuf,
+    /// The `Job::Play` environment `job_env` builds for [`Self::game`]'s
+    /// folder.
+    env: BTreeMap<String, (String, String)>,
+}
+
+impl RunPlan {
+    /// `c`'s title executable and the folder it is in, checked.
+    fn game_of(c: &Choices) -> Result<(PathBuf, PathBuf)> {
+        let exe = c.exe.trim();
+        if exe.is_empty() {
+            anyhow::bail!("the game's executable is not chosen; locate it in the launcher first");
+        }
+        let game = PathBuf::from(exe);
+        if !game.is_file() {
+            anyhow::bail!("the game's executable was not found ({exe}); locate it in the launcher first");
+        }
+        let dir = game
+            .parent()
+            .filter(|p| p.is_dir())
+            .with_context(|| format!("the game's executable folder was not found ({exe})"))?
+            .to_path_buf();
+        Ok((game, dir))
+    }
+
+    /// The plan of a run of `c`: [`Self::game_of`] plus the `Job::Play`
+    /// environment for that executable's folder and `stamp`.
+    fn for_choices(c: &Choices, home: &Path, here: &Path, stamp: u64) -> Result<Self> {
+        let (game, dir) = Self::game_of(c)?;
+        let env = job_env(Job::Play, c, &dir, home, here, stamp)?;
+        Ok(Self { game, env })
+    }
+
+    /// The launcher's `victory run <game> --execute` command for this plan.
+    fn command(&self, c: &Choices, here: &Path) -> Result<Command> {
+        play_command(c, &self.game, &self.env, here)
+    }
+}
+
+/// Runs the game, and starts it again every time it asks to come back (the
+/// in-game menu's "Restart game"): the launcher's PLAY and `victory resume`
+/// share this loop. Every iteration derives and validates the executable, its
+/// folder and the environment from that iteration's choices - a restart reads
+/// the settings kept on disk, so a changed executable starts the new one -
+/// and writes the quick-resume record of the run it has just spawned.
+/// `write_record` is the `VICTORY_QUICK_RESUME` switch. `spawn` builds the
+/// platform command (window or inherited stdio) and starts the child.
+fn run_loop(
+    first: Choices,
+    home: &Path,
+    here: &Path,
+    write_record: bool,
+    mut spawn: impl FnMut(&Choices, &RunPlan) -> Result<std::process::Child>,
+) -> Result<u32> {
+    let mut c = first;
+    loop {
+        let plan = RunPlan::for_choices(&c, home, here, resume::unix_now())?;
+        let mut child = spawn(&c, &plan)?;
+        // The run was spawned: its record describes exactly the run the child
+        // got (a record means spawned, not successfully started; `resume`).
+        note_launch_record(&c, home, write_record, resume::unix_now(), &cache_manifest());
+        let code = child.wait()?.code().unwrap_or(-1) as u32;
+        // The in-game menu's "Restart game" leaves this code: start again.
+        if !starts_again(code) {
+            return Ok(code);
+        }
+        c = kept_in(home, here);
+    }
+}
+
 fn one(job: Job, step: usize, steps: usize, c: &Choices, window: HWND) -> Result<u32> {
-    let game = Path::new(&c.exe);
-    let dir = game.parent().filter(|p| p.is_dir()).context("The game's executable was not found.")?;
     let home = home()?;
     std::fs::create_dir_all(home.join("logs"))?;
     let here = here();
@@ -859,49 +935,49 @@ fn one(job: Job, step: usize, steps: usize, c: &Choices, window: HWND) -> Result
             return Ok(CANCELLED_CODE);
         }
         window::hide(window);
-        // A run asked to start again is a new run: a new stamp (its own play
-        // log) and the settings the game's menu saved meanwhile (`overlay.txt`)
-        // read again, so restarting keeps neither the old log nor the old ones.
-        let mut next: Option<Choices> = None;
-        loop {
-            let c = next.as_ref().unwrap_or(c);
-            let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs();
-            let env = job_env(job, c, dir, &home, &here, stamp)?;
-            let mut cmd = play_command(c, game, &env, &here)?;
+        // A run asked to start again is a new run: the loop reads the settings
+        // the game's menu saved meanwhile (`overlay.txt`) and derives the new
+        // executable, folder and environment from them, so restarting keeps
+        // neither the old run's settings nor its executable.
+        return run_loop(c.clone(), &home, &here, resume::enabled_now(), |c, plan| {
             let out = std::fs::File::create(&log_path)?;
-            cmd.stdin(Stdio::null()).stdout(out.try_clone()?).stderr(out).creation_flags(CREATE_NO_WINDOW);
-            let mut child = cmd.spawn().with_context(|| format!("{} could not be started", job.name()))?;
-            // The run started: keep the scenario so it can be resumed in one
-            // action (unless `VICTORY_QUICK_RESUME=0`).
-            note_launch_record_now(c, &home);
-            let code = child.wait()?.code().unwrap_or(-1) as u32;
-            // The in-game menu's "Restart game" leaves this code: start again.
-            if !starts_again(code) {
-                return Ok(code);
-            }
-            next = Some(kept());
-        }
-    } else {
-        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs();
-        let env = job_env(job, c, dir, &home, &here, stamp)?;
-        let exe = std::env::current_exe()?;
-        run_with_progress(job, step, steps, &exe, &env, &here, &log_path, step > 1, window)
+            let mut cmd = plan.command(c, &here)?;
+            cmd.stdin(Stdio::null())
+                .stdout(out.try_clone()?)
+                .stderr(out)
+                .creation_flags(CREATE_NO_WINDOW);
+            cmd.spawn().with_context(|| format!("{} could not be started", job.name()))
+        });
     }
+    let game = Path::new(&c.exe);
+    let dir = game.parent().filter(|p| p.is_dir()).context("The game's executable was not found.")?;
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs();
+    let env = job_env(job, c, dir, &home, &here, stamp)?;
+    let exe = std::env::current_exe()?;
+    run_with_progress(job, step, steps, &exe, &env, &here, &log_path, step > 1, window)
 }
 
 /// Keeps what the window shows. (What the game's menu saved meanwhile is read
 /// again when a run is over, before the window can be used.)
 fn keep(c: &Choices) -> Result<()> {
     let home = home()?;
-    std::fs::create_dir_all(&home)?;
+    keep_in(c, &home)
+}
+
+/// [`keep`] in an explicit launcher folder (the run loop and tests write the
+/// settings they were given, not the process's).
+fn keep_in(c: &Choices, home: &Path) -> Result<()> {
+    std::fs::create_dir_all(home)?;
     std::fs::write(home.join("launcher.txt"), c.own())?;
-    std::fs::write(home.join("overlay.txt"), c.menu(&read("overlay.txt")))?;
+    std::fs::write(home.join("overlay.txt"), c.menu(&read_in(home, "overlay.txt")))?;
     Ok(())
 }
 
-/// Writes the quick-resume record of a run that has just started: the choices
-/// it is made with and the cache files it is checked against. `write` is the
-/// `VICTORY_QUICK_RESUME` switch: `false` writes nothing at all (the run is
+/// Writes the quick-resume record of a run the launcher has just spawned: the
+/// choices it was started with and the cache files it is checked against. A
+/// record means **spawned**: this is called once the child process exists,
+/// before it has shown that it booted (see `resume`'s module docs). `write` is
+/// the `VICTORY_QUICK_RESUME` switch: `false` writes nothing at all (the run is
 /// exactly the run it was before quick resume existed). Returns the record's
 /// path when one was written.
 fn note_launch_record(
@@ -923,11 +999,6 @@ fn note_launch_record(
             None
         }
     }
-}
-
-/// [`note_launch_record`] with this process's switch and clock.
-fn note_launch_record_now(c: &Choices, home: &Path) {
-    let _ = note_launch_record(c, home, resume::enabled_now(), resume::unix_now(), &cache_manifest());
 }
 
 /// What a quick-resumed run gets: the record's choices with the current GPU
@@ -1036,8 +1107,10 @@ pub(crate) fn resume_command(dry_run: bool, no_fallback: bool) -> Result<()> {
 
 /// Starts the run of `record` (or, with `None`, the current launcher settings
 /// as the fallback): its settings re-applied, its cache prepared, then the
-/// same `victory run` command the launcher's PLAY builds. A restarted run
-/// (the in-game menu's "Restart game") is a new run and is started too.
+/// same `victory run` command the launcher's PLAY builds, through the same
+/// restart loop. A restarted run (the in-game menu's "Restart game") is a new
+/// run: its executable, folder and environment are derived from the settings
+/// kept on disk, not from the run before it.
 fn start_cli_run(record: Option<Record>, home: &Path, here: &Path) -> Result<()> {
     let c = match &record {
         Some(record) => {
@@ -1046,40 +1119,28 @@ fn start_cli_run(record: Option<Record>, home: &Path, here: &Path) -> Result<()>
             println!("  cache  : {}", record.cache.check(&cache_manifest()).line());
             resumed_choices(record)
         }
-        None => kept(),
+        None => kept_in(home, here),
     };
-    if !Path::new(&c.exe).is_file() {
-        anyhow::bail!(
-            "the game's executable was not found ({}); locate it in the launcher first",
-            if c.exe.trim().is_empty() { "none chosen" } else { c.exe.as_str() }
-        );
-    }
-    if let Err(e) = keep(&c) {
+    // The run's executable and folder are checked before preparation starts,
+    // from the same choices the run's command is built from; the loop checks
+    // them again for every restarted run.
+    let (game, _dir) = RunPlan::game_of(&c)?;
+    if let Err(e) = keep_in(&c, home) {
         eprintln!("warning: the settings could not be saved: {e:#}");
     }
-    let game = Path::new(&c.exe);
-    let dir = game.parent().filter(|p| p.is_dir()).context("The game's executable folder was not found.")?;
     let jobs = preparation_jobs(probe_cache_sync(&c).unwrap_or(CacheHealth::Cold), c.prepare);
     for job in jobs {
         println!("{} ...", job.name());
         run_cli_job(job, &c, home, here)?;
     }
     println!("Starting {} ...", game.display());
-    let mut next: Option<Choices> = None;
-    loop {
-        let c = next.as_ref().unwrap_or(&c);
-        let env = job_env(Job::Play, c, dir, home, here, resume::unix_now())?;
-        let mut cmd = play_command(c, game, &env, here)?;
+    let code = run_loop(c, home, here, resume::enabled_now(), |c, plan| {
+        let mut cmd = plan.command(c, here)?;
         cmd.stdin(Stdio::null()).stdout(Stdio::inherit()).stderr(Stdio::inherit());
-        let mut child = cmd.spawn().with_context(|| format!("{} could not be started", Job::Play.name()))?;
-        note_launch_record_now(c, home);
-        let code = child.wait()?.code().unwrap_or(-1) as u32;
-        if !starts_again(code) {
-            anyhow::ensure!(code == 0, "the game ended with {code:#010X}");
-            return Ok(());
-        }
-        next = Some(kept());
-    }
+        cmd.spawn().with_context(|| format!("{} could not be started", Job::Play.name()))
+    })?;
+    anyhow::ensure!(code == 0, "the game ended with {code:#010X}");
+    Ok(())
 }
 
 /// Cached DXR 1.1 hardware ray-tracing capability probe per adapter name.
@@ -1159,11 +1220,18 @@ pub(super) fn selected_gpu(adapter: &str) -> Option<victory_shader::emit::host::
 
 /// What was kept; the game next to us where none was chosen or it is gone.
 fn kept() -> Choices {
-    let own = read("launcher.txt");
+    kept_in(&home().unwrap_or_default(), &here())
+}
+
+/// [`kept`] from an explicit launcher folder and executable folder: the run
+/// loop (and its tests) read the settings they were given, not the process's,
+/// so a restarted run is derived from the same files a launcher PLAY saves.
+fn kept_in(home: &Path, here: &Path) -> Choices {
+    let own = read_in(home, "launcher.txt");
     let saved_adapter = choices::lines(&own).get("adapter").cloned().unwrap_or_default();
     let active_gpu = selected_gpu(&saved_adapter);
     let vendor = active_gpu.as_ref().map(|g| g.vendor);
-    let mut c = Choices::read_for(&own, &read("overlay.txt"), vendor);
+    let mut c = Choices::read_for(&own, &read_in(home, "overlay.txt"), vendor);
     // If the saved adapter is no longer installed (e.g. a second GPU was
     // removed), clear `c.adapter` so we never pass a stale VICTORY_D3D12_ADAPTER
     // that fails D3D12CreateDevice, and sync vendor-specific flags cleanly.
@@ -1175,7 +1243,7 @@ fn kept() -> Choices {
             c.apply_vendor_defaults(gpu.vendor);
         }
     }
-    let beside = here().join(TITLE);
+    let beside = here.join(TITLE);
     if beside.is_file() {
         c.exe = beside.to_string_lossy().into_owned();
     } else if !Path::new(&c.exe).is_file() {
@@ -1487,5 +1555,215 @@ mod tests {
         });
         assert_eq!(preparation_jobs(stale, false), vec![Job::Shaders, Job::WarmAll]);
         assert_eq!(preparation_jobs(CacheHealth::Checking, true), Vec::new());
+    }
+
+    /// A launcher folder (`home`) and executable folder (`here`) for the
+    /// restart-loop tests.
+    fn restart_folders(work: &Path) -> (PathBuf, PathBuf) {
+        let home = work.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let here = work.join("here");
+        std::fs::create_dir_all(&here).unwrap();
+        (home, here)
+    }
+
+    /// A game folder with a real executable stub: a copy of `cmd.exe` named like
+    /// the title, so a plan's executable can be started without the title ever
+    /// running.
+    fn stub_game(work: &Path, folder: &str) -> PathBuf {
+        let dir = work.join(folder);
+        std::fs::create_dir_all(&dir).unwrap();
+        let game = dir.join(TITLE);
+        let comspec = std::env::var("ComSpec").unwrap_or_else(|_| r"C:\Windows\System32\cmd.exe".into());
+        std::fs::copy(&comspec, &game).expect("a copy of cmd.exe as a stub child");
+        game
+    }
+
+    /// The `VICTORY_GAME_DIR` in a stub child's marker dump.
+    fn stub_game_dir(marker: &Path) -> String {
+        let text = std::fs::read_to_string(marker).expect("the stub child's environment dump");
+        text.lines()
+            .find_map(|line| line.strip_prefix("VICTORY_GAME_DIR="))
+            .map(str::to_owned)
+            .unwrap_or_else(|| panic!("no VICTORY_GAME_DIR in {marker:?}"))
+    }
+
+    /// The restart-loop tests' stub child: each round starts the plan's own
+    /// executable (a copy of `cmd.exe`) with the plan's environment; the child
+    /// dumps that environment to `marker-<round>.txt` in `work` and leaves the
+    /// round's code, so the loop sees the in-game menu's "Restart game" code
+    /// without the title ever running.
+    struct StubLauncher {
+        home: PathBuf,
+        work: PathBuf,
+        /// The exit code of each round (a missing one is 0).
+        codes: Vec<u32>,
+        /// The settings kept on disk are replaced with these on the first
+        /// round (an executable changed while the first run was live).
+        next: Option<Choices>,
+        /// The executable each round was asked to start, in order.
+        launched: Vec<PathBuf>,
+        round: usize,
+    }
+
+    impl StubLauncher {
+        fn new(home: &Path, work: &Path, codes: &[u32]) -> Self {
+            Self {
+                home: home.to_path_buf(),
+                work: work.to_path_buf(),
+                codes: codes.to_vec(),
+                next: None,
+                launched: Vec::new(),
+                round: 0,
+            }
+        }
+
+        fn spawn(&mut self, _c: &Choices, plan: &RunPlan) -> Result<std::process::Child> {
+            if self.round == 0
+                && let Some(next) = &self.next
+            {
+                // The settings kept on disk name another executable now.
+                std::fs::write(self.home.join("launcher.txt"), next.own())?;
+            }
+            if let Some(previous) = self.launched.last() {
+                // The record of the run before was written before its child
+                // left, and already names the executable that child ran.
+                let record = resume::load(&resume::path_in(&self.home)).expect("the previous run's record");
+                assert_eq!(
+                    record.game,
+                    previous.to_string_lossy().into_owned(),
+                    "the record of the run before names the child that run spawned"
+                );
+            }
+            let round = self.round;
+            self.round += 1;
+            self.launched.push(plan.game.clone());
+            let code = self.codes.get(round).copied().unwrap_or(0);
+            // The stub child dumps its environment (`set`) and leaves `code`;
+            // `>>marker`/`exit` keep the command line free of spaces and paths.
+            let mut cmd = Command::new(&plan.game);
+            cmd.args(["/d", "/c", &format!("set>>marker-{round}.txt&exit /b {code}")]);
+            cmd.env_clear();
+            for (name, value) in plan.env.values() {
+                cmd.env(name, value);
+            }
+            cmd.current_dir(&self.work);
+            cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+            Ok(cmd.spawn()?)
+        }
+    }
+
+    #[test]
+    fn a_run_plan_checks_the_executable_and_its_folder() {
+        let work = tempfile::tempdir().unwrap();
+        let missing = work.path().join("gone").join(TITLE);
+        let c = Choices { exe: missing.to_string_lossy().into_owned(), ..Choices::default() };
+        let err = RunPlan::game_of(&c).expect_err("a missing executable is refused");
+        assert!(err.to_string().contains("was not found"), "{err:#}");
+        let err = RunPlan::game_of(&Choices::default()).expect_err("no executable is refused");
+        assert!(err.to_string().contains("not chosen"), "{err:#}");
+        let game = stub_game(work.path(), "old");
+        let c = Choices { exe: game.to_string_lossy().into_owned(), ..Choices::default() };
+        assert_eq!(RunPlan::game_of(&c).unwrap(), (game.clone(), work.path().join("old")));
+    }
+
+    #[test]
+    fn a_restart_with_the_same_executable_starts_it_again_and_records_the_run() {
+        let work = tempfile::tempdir().unwrap();
+        let (home, here) = restart_folders(work.path());
+        let game = stub_game(work.path(), "old");
+        let c = Choices { exe: game.to_string_lossy().into_owned(), ..Choices::default() };
+        std::fs::write(home.join("launcher.txt"), c.own()).unwrap();
+
+        let mut stub = StubLauncher::new(&home, work.path(), &[victory_core::restart::AGAIN as u32, 0]);
+        let code = run_loop(c.clone(), &home, &here, true, |c, plan| stub.spawn(c, plan)).unwrap();
+
+        assert_eq!(code, 0, "the second run's own code ends the loop");
+        assert_eq!(stub.launched, vec![game.clone(), game.clone()]);
+        for round in 0..stub.launched.len() {
+            assert_eq!(
+                stub_game_dir(&work.path().join(format!("marker-{round}.txt"))),
+                game.parent().unwrap().to_string_lossy().into_owned(),
+                "each child's environment is its own executable's folder"
+            );
+        }
+        // A record means the run was spawned: the last one is the last child.
+        let record = resume::load(&resume::path_in(&home)).unwrap();
+        assert_eq!(record.game, c.exe);
+        assert_eq!(record.choices, kept_in(&home, &here));
+    }
+
+    #[test]
+    fn a_restart_with_a_changed_executable_starts_the_new_one_and_records_it() {
+        let work = tempfile::tempdir().unwrap();
+        let (home, here) = restart_folders(work.path());
+        let old_game = stub_game(work.path(), "old");
+        let new_game = stub_game(work.path(), "new");
+        let old = Choices { exe: old_game.to_string_lossy().into_owned(), ..Choices::default() };
+        let new = Choices { exe: new_game.to_string_lossy().into_owned(), ..old.clone() };
+        std::fs::write(home.join("launcher.txt"), old.own()).unwrap();
+
+        let mut stub = StubLauncher::new(&home, work.path(), &[victory_core::restart::AGAIN as u32, 0]);
+        stub.next = Some(new.clone());
+        let code = run_loop(old.clone(), &home, &here, true, |c, plan| stub.spawn(c, plan)).unwrap();
+
+        assert_eq!(code, 0);
+        assert_eq!(
+            stub.launched,
+            vec![old_game.clone(), new_game.clone()],
+            "the restarted child is the changed executable, not the first one"
+        );
+        assert_eq!(
+            stub_game_dir(&work.path().join("marker-0.txt")),
+            old_game.parent().unwrap().to_string_lossy().into_owned()
+        );
+        assert_eq!(
+            stub_game_dir(&work.path().join("marker-1.txt")),
+            new_game.parent().unwrap().to_string_lossy().into_owned(),
+            "the new child's environment is the new executable's folder"
+        );
+        // The record describes the run that was spawned - the new executable -
+        // and not the first one.
+        let record = resume::load(&resume::path_in(&home)).unwrap();
+        assert_eq!(record.game, new.exe);
+        assert_eq!(record.choices.exe, new.exe);
+        assert_eq!(record.choices, kept_in(&home, &here));
+    }
+
+    #[test]
+    fn a_restart_refuses_an_executable_that_is_gone_instead_of_starting_the_old_one() {
+        let work = tempfile::tempdir().unwrap();
+        let (home, here) = restart_folders(work.path());
+        let old_game = stub_game(work.path(), "old");
+        let old = Choices { exe: old_game.to_string_lossy().into_owned(), ..Choices::default() };
+        std::fs::write(home.join("launcher.txt"), old.own()).unwrap();
+        let gone = Choices {
+            exe: work.path().join("gone").join(TITLE).to_string_lossy().into_owned(),
+            ..old.clone()
+        };
+        let mut stub = StubLauncher::new(&home, work.path(), &[victory_core::restart::AGAIN as u32, 0]);
+        stub.next = Some(gone);
+        let err = run_loop(old.clone(), &home, &here, true, |c, plan| stub.spawn(c, plan))
+            .expect_err("the restarted run's executable is gone");
+        assert!(err.to_string().contains("the game's executable"), "{err:#}");
+        assert_eq!(stub.launched, vec![old_game], "the old executable is not started again");
+        // The first run's record is untouched: nothing else was spawned.
+        assert_eq!(resume::load(&resume::path_in(&home)).unwrap().game, old.exe);
+    }
+
+    #[test]
+    fn a_run_that_was_not_spawned_writes_no_record() {
+        // A record means "spawned": a failed spawn leaves no record (and no
+        // half record a later resume could read).
+        let work = tempfile::tempdir().unwrap();
+        let (home, here) = restart_folders(work.path());
+        let game = stub_game(work.path(), "old");
+        let c = Choices { exe: game.to_string_lossy().into_owned(), ..Choices::default() };
+        let err = run_loop(c, &home, &here, true, |_c, _plan| {
+            anyhow::bail!("the stub could not be started")
+        })
+        .expect_err("the stub refuses to start");
+        assert!(err.to_string().contains("could not be started"), "{err:#}");
+        assert_eq!(resume::load(&resume::path_in(&home)), Err(resume::Why::Missing));
     }
 }

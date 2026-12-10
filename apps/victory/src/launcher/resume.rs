@@ -9,17 +9,21 @@
 //! "Quick resume", for the boundary and the file format.
 //!
 //! The record is `<launcher folder>\resume.txt` (`%LOCALAPPDATA%\revictory`),
-//! written when a run actually starts (the title's process was spawned) and
-//! by `victory resume` once it has re-applied it. It is versioned: a record of
-//! another version is refused with a reason, never guessed at. The switch
-//! `VICTORY_QUICK_RESUME=0` (`off`/`false`/`no` too) turns the record and the
-//! resume off; it is on by default.
+//! written when the launcher **spawns** a run (its child process exists) and
+//! by `victory resume` when it spawns the resumed run. A record therefore means
+//! "spawned", not "successfully started": it is written immediately after the
+//! child exists, so a title that dies during boot still leaves the record (and
+//! replaces an older one) of the run that was attempted. It is versioned: a
+//! record of another version is refused with a reason, never guessed at. The
+//! switch `VICTORY_QUICK_RESUME=0` (`off`/`false`/`no` too) turns the record and
+//! the resume off; it is on by default.
 //!
 //! The record logic here is pure (text in, text out; files and the clock are
 //! passed in), so it is tested without a launcher window or a game.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use victory_hle::profiles;
 use victory_shader::emit::host::GpuVendor;
@@ -30,6 +34,9 @@ use super::choices::{self, Choices};
 pub(super) const VERSION: u32 = 1;
 /// The record's file name in the launcher's folder.
 pub(super) const FILE: &str = "resume.txt";
+/// Distinguishes the temporary files of concurrent [`save`] calls in one
+/// process (the writer's process id distinguishes processes).
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 /// `VICTORY_QUICK_RESUME`: quick resume is on unless this is `0`/`off`.
 pub(super) const SWITCH: &str = "VICTORY_QUICK_RESUME";
 /// Section holding [`Choices::own`] (the launcher's `launcher.txt` side).
@@ -444,15 +451,30 @@ pub(super) fn load(path: &Path) -> Result<Record, Why> {
     }
 }
 
-/// Writes `record` to `path` through a temporary file, so a crash halfway
-/// cannot leave a half record a later resume would read.
+/// Writes `record` to `path` through a unique temporary file in the same
+/// folder, then replaces `path` with it, so a crash halfway cannot leave a half
+/// record a later resume would read, and two writers (the launcher and
+/// `victory resume`, or two resumes) never share a temporary file: the last
+/// complete record wins and every reader sees a whole one.
 pub(super) fn save(path: &Path, record: &Record) -> std::io::Result<()> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
+    let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(dir)?;
+    let temporary = dir.join(format!(
+        ".{FILE}.{}.{}.tmp",
+        std::process::id(),
+        TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    if let Err(e) = std::fs::write(&temporary, record.text()) {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(e);
     }
-    let temporary = path.with_extension("new");
-    std::fs::write(&temporary, record.text())?;
-    std::fs::rename(&temporary, path)
+    // `rename` replaces an existing `path` (MoveFileExW with
+    // MOVEFILE_REPLACE_EXISTING): a reader sees the old record or the new one.
+    if let Err(e) = std::fs::rename(&temporary, path) {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(e);
+    }
+    Ok(())
 }
 
 /// The record path in `folder`.
@@ -691,6 +713,16 @@ mod tests {
         }
     }
 
+    /// The names in `dir`, sorted: used to assert no temporary file is left.
+    fn names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
     #[test]
     fn a_record_is_saved_atomically_and_read_back() {
         let dir = tempfile::tempdir().unwrap();
@@ -698,14 +730,62 @@ mod tests {
         assert_eq!(load(&path), Err(Why::Missing));
         save(&path, &record()).unwrap();
         assert_eq!(load(&path).unwrap(), record());
-        // No `.new` file is left behind.
-        assert!(!path.with_extension("new").exists());
+        // The record is the folder's only file: the temporary file was renamed,
+        // not left beside it.
+        assert_eq!(names(dir.path()), vec![FILE.to_owned()]);
         // Writing a second record replaces the first in place.
         let mut second = record();
         second.game = r"D:\elsewhere\game_scarlett_master.exe".into();
         second.choices.exe = second.game.clone();
         save(&path, &second).unwrap();
         assert_eq!(load(&path).unwrap(), second);
+        assert_eq!(names(dir.path()), vec![FILE.to_owned()]);
+    }
+
+    #[test]
+    fn concurrent_writers_replace_the_record_atomically() {
+        // The launcher window and `victory resume` (or two resumes) can write
+        // the record at the same time: each writer has its own temporary file
+        // in the record's folder and replaces the record in one step, so no
+        // save fails on a shared temporary name and no reader sees a half
+        // record. (With one fixed `resume.new` this loses whole records: a
+        // writer renames a file another writer is still writing.)
+        let dir = tempfile::tempdir().unwrap();
+        let path = path_in(dir.path());
+        // Start from a record of the same shape as the writers': a reader must
+        // only ever see one complete writer's record.
+        let mut seed = record();
+        seed.game = r"D:\game0\game_scarlett_master.exe".into();
+        seed.choices.exe = seed.game.clone();
+        save(&path, &seed).unwrap();
+        let writers = 4u64;
+        let rounds = 25u64;
+        std::thread::scope(|scope| {
+            for writer in 0..writers {
+                let path = &path;
+                scope.spawn(move || {
+                    let mut record = record();
+                    record.saved_unix = 100 + writer;
+                    record.game = format!(r"D:\game{writer}\game_scarlett_master.exe");
+                    record.choices.exe = record.game.clone();
+                    for _ in 0..rounds {
+                        save(path, &record).expect("a concurrent save must not fail");
+                    }
+                });
+            }
+            let path = &path;
+            scope.spawn(move || {
+                for _ in 0..writers * rounds {
+                    let read = load(path).expect("a reader must always see a whole record");
+                    assert!(read.game.starts_with(r"D:\game"), "{read:?}");
+                }
+            });
+        });
+        // The last complete record wins, and every temporary file is gone.
+        assert_eq!(names(dir.path()), vec![FILE.to_owned()]);
+        let last = load(&path).unwrap();
+        assert!(last.game.starts_with(r"D:\game"), "{last:?}");
+        assert!((100..100 + writers).contains(&last.saved_unix), "{last:?}");
     }
 
     #[test]

@@ -408,10 +408,12 @@ enum Command {
     /// game, save profile, display/upscaler/override choices, with its shader
     /// and pipeline cache checked (and warmed first when it needs it).
     ///
-    /// The record is written by the launcher when a run starts
-    /// (`%LOCALAPPDATA%\revictory\resume.txt`); `VICTORY_QUICK_RESUME=0` turns
-    /// both the record and this command off. This resumes the run's settings,
-    /// not the title's in-memory game world (there is no save-state capture).
+    /// The record is written by the launcher once it has spawned a run (its
+    /// child process exists; `%LOCALAPPDATA%\revictory\resume.txt`), so a
+    /// record means "spawned", not "successfully started";
+    /// `VICTORY_QUICK_RESUME=0` turns both the record and this command off. This
+    /// resumes the run's settings, not the title's in-memory game world (there
+    /// is no save-state capture).
     #[cfg(windows)]
     Resume {
         /// Print what would be started (and why, when it cannot be) and start

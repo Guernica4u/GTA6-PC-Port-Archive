@@ -207,15 +207,20 @@ victory resume --dry-run      # show what would be started (and why it cannot be
 victory resume --no-fallback  # refuse an unusable record instead of starting normally
 ```
 
-When a launcher run actually starts (the title's process was spawned) the launcher
-writes `%LOCALAPPDATA%\revictory\resume.txt`: the game executable, the save profile,
+When the launcher spawns the title's child process it writes
+`%LOCALAPPDATA%\revictory\resume.txt`: the game executable, the save profile,
 every display / upscaler / frame-generation / override choice, the time, and refs into
-the shader and pipeline cache. Resuming re-applies those choices (to memory and to the
-launcher's own files) and starts through the same path a PLAY click uses: the cache is
-checked again and translated/warmed first when it needs it. A record whose game is gone,
-whose file is corrupt, or that was written by another format version is explained and
-the current settings are started instead (`victory resume` exits with the reason;
-`--no-fallback` refuses even the launcher's normal-start fallback).
+the shader and pipeline cache. A record means **spawned**, not "successfully started":
+it is written once the child exists, so a run that dies during boot still leaves the
+record of the run that was attempted (replacing an older one). Resuming re-applies those
+choices (to memory and to the launcher's own files) and starts through the same path a
+PLAY click uses: the cache is checked again and translated/warmed first when it needs
+it. A record whose game is gone, whose file is corrupt, or that was written by another
+format version is explained and the current settings are started instead (`victory
+resume` exits with the reason; `--no-fallback` refuses even the launcher's
+normal-start fallback). The in-game menu's "Restart game" starts each new run from the
+settings kept on disk, re-deriving the executable, its folder and the run's environment
+from them (a quick-resumed restart included).
 
 | Setting | What it does |
 |---|---|
