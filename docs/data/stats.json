@@ -98,7 +98,7 @@
  "revictory": {
   "issues": 0,
   "prs": 19,
-  "comments": 647,
+  "comments": 652,
   "updated": 1796797422
  },
  "foxhound": {
@@ -108,13 +108,13 @@
   "updated": 1796307767
  },
  "larp": {
-  "issues": 2842,
+  "issues": 2851,
   "prs": 220,
-  "comments": 21432,
-  "updated": 1796889150
+  "comments": 21502,
+  "updated": 1796890845
  },
  "revictory-rdna3": {
-  "issues": 61,
+  "issues": 62,
   "prs": 44,
   "comments": 214,
   "updated": 1796863362
