@@ -48,7 +48,7 @@ use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, OnceLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use super::{HostList, ListFront, Step, join_fronts, list_front, steps_mark, wide_textures};
 
@@ -106,6 +106,25 @@ pub(crate) fn use_ask() -> bool {
 /// Whether the prep workers run early copies (`Full`).
 pub(crate) fn early_copy() -> bool {
     mode() == Mode::Full
+}
+
+/// Whether a lane wait that overruns may ask the prep worker to end the phase
+/// it is waiting on at the worker's next checkpoint
+/// (`VICTORY_PREP_PHASE_CANCEL=0` = never: the old, unbounded wait path).
+fn phase_cancel_on() -> bool {
+    crate::toggled!("VICTORY_PREP_PHASE_CANCEL")
+}
+
+/// How long one prep phase may run while the lane waits on it before the lane
+/// asks the worker to end it at the next checkpoint. The wait itself then
+/// still holds until the worker has let go of the submission's lists, so a
+/// deferred list is never unfolded while `Planning` may still read it.
+const PHASE_OVERRUN: Duration = Duration::from_micros(500);
+
+/// The budget a lane wait uses: `None` when `VICTORY_PREP_PHASE_CANCEL=0`
+/// (the old wait path, unchanged).
+fn phase_overrun() -> Option<Duration> {
+    phase_cancel_on().then_some(PHASE_OVERRUN)
 }
 
 /// Whether R2 is on or may come on in this run (`VICTORY_AB` names it): what
@@ -182,7 +201,7 @@ pub(crate) fn record_m4_gap(gap_us: u64) {
 }
 
 /// R2 counters since the last frame-rate line.
-static R2_STATS: [AtomicU64; 17] = [const { AtomicU64::new(0) }; 17];
+static R2_STATS: [AtomicU64; 27] = [const { AtomicU64::new(0) }; 27];
 pub(crate) const S_QUEUED: usize = 0;
 pub(crate) const S_DONE: usize = 1;
 pub(crate) const S_CANCELLED: usize = 2;
@@ -200,6 +219,23 @@ pub(crate) const S_FRONTS_REUSED: usize = 13;
 pub(crate) const S_LANE_WAIT_NS: usize = 14;
 pub(crate) const S_WORKER_US: usize = 15;
 pub(crate) const S_PLAN_STALE: usize = 16;
+/// Lane wait, by the phase that held the submission (`Planning`, `Asking`,
+/// `Copying`): which one a submit/turn stall is spent in.
+pub(crate) const S_LANE_PLAN_NS: usize = 17;
+pub(crate) const S_LANE_ASK_NS: usize = 18;
+pub(crate) const S_LANE_COPY_NS: usize = 19;
+/// Phases a lane wait asked to end after `PHASE_OVERRUN`
+/// (`VICTORY_PREP_PHASE_CANCEL`), one counter per phase.
+pub(crate) const S_CANCEL_PLAN: usize = 20;
+pub(crate) const S_CANCEL_ASK: usize = 21;
+pub(crate) const S_CANCEL_COPY: usize = 22;
+/// Staged work: folds and early fills a worker made ahead of a turn, and the
+/// lists a cancelled `Planning` left unfolded (abandoned).
+pub(crate) const S_FRONTS_STAGED: usize = 23;
+pub(crate) const S_LISTS_ABANDONED: usize = 24;
+pub(crate) const S_FILLS_STAGED: usize = 25;
+/// Staged early fills the turn actually used.
+pub(crate) const S_FILLS_USED: usize = 26;
 
 #[inline]
 pub(crate) fn stat_add(which: usize, n: u64) {
@@ -225,6 +261,44 @@ enum Phase {
     Done,
     /// Cancelled before starting `Planning` (lane reached it first).
     Cancelled,
+}
+
+/// Which phases a lane wait holds for: until the worker is out of them.
+#[derive(Clone, Copy)]
+enum Release {
+    /// `before_unfold`: only `Planning` reads `HostList`s; unfold may go on as
+    /// soon as the worker is out of it.
+    Planning,
+    /// `finish_for_turn`: through every phase that may still touch this
+    /// submission's lists or work.
+    Turn,
+}
+
+impl Release {
+    fn holds(self, phase: Phase) -> bool {
+        match self {
+            Release::Planning => phase == Phase::Planning,
+            Release::Turn => matches!(phase, Phase::Planning | Phase::Asking | Phase::Copying),
+        }
+    }
+}
+
+/// The lane-wait timing counter and the phase-cancel counter of a phase the
+/// lane waits on, by index (`0` planning, `1` asking, `2` copying).
+fn waited_stat(at: usize) -> usize {
+    match at {
+        0 => S_LANE_PLAN_NS,
+        1 => S_LANE_ASK_NS,
+        _ => S_LANE_COPY_NS,
+    }
+}
+
+fn cancel_stat(at: usize) -> usize {
+    match at {
+        0 => S_CANCEL_PLAN,
+        1 => S_CANCEL_ASK,
+        _ => S_CANCEL_COPY,
+    }
 }
 
 enum PrepSource {
@@ -295,6 +369,11 @@ pub(crate) struct SubmissionPrep {
     /// Set by the lane when this submission reaches its turn (or is dropped)
     /// so the worker stops promptly without stalling the lane.
     stop: AtomicBool,
+    /// Set by the lane when a phase it waited on overran `PHASE_OVERRUN`
+    /// (`VICTORY_PREP_PHASE_CANCEL`): the worker ends that phase at its next
+    /// checkpoint. The lane still waits until the worker has let go of the
+    /// lists, so their ownership and mappings stay valid.
+    phase_cancel: AtomicBool,
     /// Source lists to inspect during `Planning`.
     source: Mutex<Option<PrepSource>>,
     /// Lifecycle state + condvar for synchronization with `unfold` / `Host::submit`.
@@ -322,6 +401,7 @@ impl SubmissionPrep {
             turn_recorded: AtomicBool::new(false),
             behind_wait,
             stop: AtomicBool::new(false),
+            phase_cancel: AtomicBool::new(false),
             source: Mutex::new(recordings.map(PrepSource::Recordings)),
             phase: Mutex::new(Phase::WaitingTranslation),
             moved: Condvar::new(),
@@ -347,6 +427,7 @@ impl SubmissionPrep {
             turn_recorded: AtomicBool::new(false),
             behind_wait,
             stop: AtomicBool::new(false),
+            phase_cancel: AtomicBool::new(false),
             source: Mutex::new(Some(PrepSource::Detached(ptrs))),
             phase: Mutex::new(Phase::Queued),
             moved: Condvar::new(),
@@ -417,12 +498,16 @@ impl SubmissionPrep {
     /// wants that lock. If the worker is still in `Planning`
     /// (reading `r.back()`), waits only until `Planning` hands off to `Asking`;
     /// if the worker hasn't started yet (`Queued` / `WaitingTranslation`),
-    /// cancels it so the lane takes over immediately with zero wait.
+    /// cancels it so the lane takes over immediately with zero wait. A
+    /// `Planning` that overruns `PHASE_OVERRUN` is asked to end at the worker's
+    /// next checkpoint (`VICTORY_PREP_PHASE_CANCEL`), and the turn is still
+    /// held until the worker has let go of the lists.
     pub(crate) fn before_unfold(&self) {
-        let mut p = self.phase.lock().unwrap_or_else(|e| e.into_inner());
+        let p = self.phase.lock().unwrap_or_else(|e| e.into_inner());
         match *p {
             Phase::WaitingTranslation | Phase::Queued => {
                 self.stop.store(true, Ordering::Release);
+                let mut p = p;
                 *p = Phase::Cancelled;
                 self.moved.notify_all();
                 drop(p);
@@ -432,11 +517,7 @@ impl SubmissionPrep {
                 }
             }
             Phase::Planning => {
-                let began = Instant::now();
-                while *p == Phase::Planning {
-                    p = self.moved.wait(p).unwrap_or_else(|e| e.into_inner());
-                }
-                stat_add(S_LANE_WAIT_NS, began.elapsed().as_nanos() as u64);
+                drop(self.wait_for_release(p, Release::Planning, phase_overrun()));
             }
             Phase::Asking | Phase::Copying | Phase::Done | Phase::Cancelled => {}
         }
@@ -444,12 +525,16 @@ impl SubmissionPrep {
 
     /// Called at the start of `Host::submit` (or on `HostList::drop`): signals
     /// the worker to stop starting new optional work and waits until no worker
-    /// touches this submission's data.
+    /// touches this submission's data. A phase that overruns `PHASE_OVERRUN`
+    /// is asked to end at the worker's next checkpoint
+    /// (`VICTORY_PREP_PHASE_CANCEL`), and the wait still holds until the worker
+    /// has released the submission.
     pub(crate) fn finish_for_turn(&self) {
         self.stop.store(true, Ordering::Release);
-        let mut p = self.phase.lock().unwrap_or_else(|e| e.into_inner());
+        let p = self.phase.lock().unwrap_or_else(|e| e.into_inner());
         match *p {
             Phase::WaitingTranslation | Phase::Queued => {
+                let mut p = p;
                 *p = Phase::Cancelled;
                 self.moved.notify_all();
                 drop(p);
@@ -457,14 +542,71 @@ impl SubmissionPrep {
                 stat_add(S_CANCELLED, 1);
             }
             Phase::Planning | Phase::Asking | Phase::Copying => {
-                let began = Instant::now();
-                while matches!(*p, Phase::Planning | Phase::Asking | Phase::Copying) {
-                    p = self.moved.wait(p).unwrap_or_else(|e| e.into_inner());
-                }
-                stat_add(S_LANE_WAIT_NS, began.elapsed().as_nanos() as u64);
+                drop(self.wait_for_release(p, Release::Turn, phase_overrun()));
             }
             Phase::Done | Phase::Cancelled => {}
         }
+    }
+
+    /// Waits until the worker is out of the phases `release` holds for, timing
+    /// each phase into its own counter (`S_LANE_PLAN_NS`, `S_LANE_ASK_NS`,
+    /// `S_LANE_COPY_NS`), so a submit/turn stall says which phase spent it.
+    ///
+    /// `overrun`: `Some(budget)` asks a phase that runs longer than `budget`
+    /// to end at the worker's next checkpoint (and counts it in that phase's
+    /// `S_CANCEL_*`). The wait itself still holds until the worker has left
+    /// the phase: a deferred list is only unfolded once `Planning` has
+    /// released it, so the ownership and the mappings over it stay valid.
+    /// `None` is the old, unbounded wait path.
+    fn wait_for_release<'a>(
+        &self,
+        p: std::sync::MutexGuard<'a, Phase>,
+        release: Release,
+        overrun: Option<Duration>,
+    ) -> std::sync::MutexGuard<'a, Phase> {
+        let mut p = p;
+        let mut waited = [0u64; 3];
+        // When the budget for each phase began, and whether that phase has
+        // already been asked to end.
+        let mut since: [Option<Instant>; 3] = [None; 3];
+        let mut asked = [false; 3];
+        loop {
+            let here = *p;
+            if !release.holds(here) {
+                break;
+            }
+            let at = match here {
+                Phase::Planning => 0,
+                Phase::Asking => 1,
+                Phase::Copying => 2,
+                _ => break,
+            };
+            let began = Instant::now();
+            let left = overrun.map(|budget| {
+                let since = *since[at].get_or_insert(began);
+                budget.saturating_sub(began.saturating_duration_since(since))
+            });
+            match left {
+                Some(left) if !left.is_zero() => {
+                    p = self.moved.wait_timeout(p, left).unwrap_or_else(|e| e.into_inner()).0;
+                }
+                Some(_) if !asked[at] => {
+                    // Overrun: ask the worker to end this phase at its next
+                    // checkpoint. The wait goes on until it has let go.
+                    asked[at] = true;
+                    self.phase_cancel.store(true, Ordering::Release);
+                    stat_add(cancel_stat(at), 1);
+                    p = self.moved.wait(p).unwrap_or_else(|e| e.into_inner());
+                }
+                _ => p = self.moved.wait(p).unwrap_or_else(|e| e.into_inner()),
+            }
+            waited[at] = waited[at].saturating_add(began.elapsed().as_nanos() as u64);
+        }
+        stat_add(S_LANE_WAIT_NS, waited.iter().sum());
+        for at in 0..3 {
+            stat_add(waited_stat(at), waited[at]);
+        }
+        p
     }
 
     /// Takes a pre-folded `ListFront` for `list` if its `steps_mark` still matches.
@@ -646,8 +788,18 @@ fn run_prep(prep: &SubmissionPrep) {
 
     let mut fronts: Vec<FoldedList> = Vec::new();
     let mut fills = do_copy.then(Fills::default);
+    // How many lists (parts) Planning set out to fold: with
+    // `VICTORY_PREP_PHASE_CANCEL` a lane wait may end it at a checkpoint, and
+    // the ones it never reached are counted as abandoned.
+    let mut attempted = 0usize;
 
     let mut plan_list = |list: &HostList, part_index: usize| {
+        attempted += 1;
+        // The lane waited past `PHASE_OVERRUN` on `Planning` and asked it to
+        // end at this checkpoint: stop folding, keeping the folds made so far.
+        if prep.phase_cancel.load(Ordering::Relaxed) {
+            return;
+        }
         list.take_coming_early();
         let deferred = list.deferred();
         fronts.push(plan_steps(list.id(), part_index, &deferred.copies, textures_wide, fills.as_mut()));
@@ -668,6 +820,8 @@ fn run_prep(prep: &SubmissionPrep) {
         }
         None => {}
     }
+    stat_add(S_FRONTS_STAGED, fronts.len() as u64);
+    stat_add(S_LISTS_ABANDONED, attempted.saturating_sub(fronts.len()) as u64);
 
     // Extract part-0 ask ranges and copy spans from `fronts` before handing
     // `fronts` to `result` (which allows `unfold` to proceed).
@@ -808,6 +962,7 @@ fn run_prep(prep: &SubmissionPrep) {
 
         stat_add(S_SHADOWS_COPIED, shadows_copied);
         stat_add(S_SHADOWS_HELD, shadows_held);
+        stat_add(S_FILLS_STAGED, early_fills.len() as u64);
         let mut res = prep.result.lock().unwrap_or_else(|e| e.into_inner());
         res.copy_write_gen = copy_write_gen;
         res.early_fills = early_fills;
@@ -929,8 +1084,9 @@ impl Turn {
                     if same
                         && !super::touches(air, fill.src, fill.src + fill.len)
                         && crate::watch::our_any_writes_clean(fill.src, fill.src + fill.len, res.copy_write_gen)
+                        && turn.fills.insert((fill.list_id, fill.step))
                     {
-                        turn.fills.insert((fill.list_id, fill.step));
+                        stat_add(S_FILLS_USED, 1);
                     }
                 }
             }
@@ -1087,24 +1243,29 @@ pub(crate) fn line(frames: f64) {
         );
     }
 
-    let s: [u64; 17] = std::array::from_fn(|i| R2_STATS[i].swap(0, Ordering::Relaxed));
+    let s: [u64; 27] = std::array::from_fn(|i| R2_STATS[i].swap(0, Ordering::Relaxed));
     if !wanted() && s[S_QUEUED] == 0 {
         return;
     }
     tracing::info!(
-        "R2 submission prep (VICTORY_SUBMIT_PREP={:?}, check={}) per frame: queued {:.1}, done {:.1}, cancelled {:.1}, behind wait {:.1}, \
-         floor stale {:.1}; fronts reused {:.1} (stale {:.1}); ask ranges reused {:.1}, missing {:.1}, dirty bucket {:.1}; \
-         check diffs {:.2} ({:.1} pages); early copies: shadows {:.1} (held {:.1}), fills skipped {:.1}; \
-         lane waited {:.2} ms, workers {:.2} ms",
+        "R2 submission prep (VICTORY_SUBMIT_PREP={:?}, check={}, phase cancel={}) per frame: queued {:.1}, done {:.1}, cancelled {:.1}, \
+         behind wait {:.1}, floor stale {:.1}; fronts staged {:.1}, reused {:.1} (stale {:.1}), lists abandoned {:.1}; \
+         ask ranges reused {:.1}, missing {:.1}, dirty bucket {:.1}; \
+         check diffs {:.2} ({:.1} pages); early copies: shadows {:.1} (held {:.1}), fills staged {:.1}, used {:.1}, skipped {:.1}; \
+         lane waited {:.2} ms (planning {:.2}, asking {:.2}, copying {:.2}), phase cancels planning {:.1}, asking {:.1}, copying {:.1}; \
+         workers {:.2} ms",
         mode(),
         check_on(),
+        phase_cancel_on(),
         s[S_QUEUED] as f64 / f,
         s[S_DONE] as f64 / f,
         s[S_CANCELLED] as f64 / f,
         s[S_BEHIND_WAIT] as f64 / f,
         s[S_FLOOR_STALE] as f64 / f,
+        s[S_FRONTS_STAGED] as f64 / f,
         s[S_FRONTS_REUSED] as f64 / f,
         s[S_PLAN_STALE] as f64 / f,
+        s[S_LISTS_ABANDONED] as f64 / f,
         s[S_ASK_REUSED] as f64 / f,
         s[S_ASK_MISSING] as f64 / f,
         s[S_ASK_DIRTY_BUCKET] as f64 / f,
@@ -1112,9 +1273,16 @@ pub(crate) fn line(frames: f64) {
         s[S_CHECK_PAGES] as f64 / f,
         s[S_SHADOWS_COPIED] as f64 / f,
         s[S_SHADOWS_HELD] as f64 / f,
-
+        s[S_FILLS_STAGED] as f64 / f,
+        s[S_FILLS_USED] as f64 / f,
         s[S_FILLS_SKIPPED] as f64 / f,
         s[S_LANE_WAIT_NS] as f64 / 1e6 / f,
+        s[S_LANE_PLAN_NS] as f64 / 1e6 / f,
+        s[S_LANE_ASK_NS] as f64 / 1e6 / f,
+        s[S_LANE_COPY_NS] as f64 / 1e6 / f,
+        s[S_CANCEL_PLAN] as f64 / f,
+        s[S_CANCEL_ASK] as f64 / f,
+        s[S_CANCEL_COPY] as f64 / f,
         s[S_WORKER_US] as f64 / 1e3 / f,
     );
 }
@@ -1384,5 +1552,160 @@ mod tests {
         prep.note_turn();
         prep.note_turn();
         assert_eq!(M4_STATS[0].load(Ordering::Relaxed), before + 1);
+    }
+
+    /// `VICTORY_PREP_PHASE_CANCEL` on: a phase the lane has waited on past its
+    /// budget is asked to end at the worker's next checkpoint, and the wait
+    /// still holds until the worker has let go — the deferred lists are never
+    /// unfolded while `Planning` may still read them.
+    #[test]
+    fn an_overrun_phase_is_asked_to_end_at_a_checkpoint_and_still_waits_for_it() {
+        let prep = SubmissionPrep::for_recordings(1, 0xdead_0020, None, false);
+        *prep.phase.lock().unwrap() = Phase::Planning;
+        let released = Arc::new(AtomicBool::new(false));
+        let cancel_before = R2_STATS[S_CANCEL_PLAN].load(Ordering::Relaxed);
+        let worker = std::thread::spawn({
+            let (prep, released) = (prep.clone(), released.clone());
+            move || {
+                // A planning worker at its checkpoint: it lets go of the lists
+                // once the lane has asked the phase to end (or after a
+                // deadline, so a regression fails the test instead of hanging).
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !prep.phase_cancel.load(Ordering::Acquire) && Instant::now() < deadline {
+                    std::thread::yield_now();
+                }
+                released.store(true, Ordering::SeqCst);
+                let mut p = prep.phase.lock().unwrap();
+                *p = Phase::Done;
+                prep.moved.notify_all();
+            }
+        });
+        {
+            let p = prep.phase.lock().unwrap();
+            let p = prep.wait_for_release(p, Release::Planning, Some(Duration::from_micros(200)));
+            assert_eq!(*p, Phase::Done);
+        }
+        worker.join().unwrap();
+        assert!(released.load(Ordering::SeqCst), "the lane went on before the worker let go of the lists");
+        assert!(prep.phase_cancel.load(Ordering::Acquire), "the overrun phase was never asked to end");
+        assert!(
+            R2_STATS[S_CANCEL_PLAN].load(Ordering::Relaxed) > cancel_before,
+            "the overrun in `Planning` was not counted"
+        );
+    }
+
+    /// A phase that finishes within its budget is not asked to end: nothing of
+    /// what it staged is abandoned.
+    #[test]
+    fn a_phase_that_finishes_within_its_budget_is_not_asked_to_end() {
+        let prep = SubmissionPrep::for_recordings(2, 0xdead_0021, None, false);
+        *prep.phase.lock().unwrap() = Phase::Planning;
+        let worker = std::thread::spawn({
+            let prep = prep.clone();
+            move || {
+                std::thread::sleep(Duration::from_millis(1));
+                let mut p = prep.phase.lock().unwrap();
+                *p = Phase::Done;
+                prep.moved.notify_all();
+            }
+        });
+        {
+            let p = prep.phase.lock().unwrap();
+            let p = prep.wait_for_release(p, Release::Planning, Some(Duration::from_secs(10)));
+            assert_eq!(*p, Phase::Done);
+        }
+        worker.join().unwrap();
+        assert!(!prep.phase_cancel.load(Ordering::Acquire), "a phase within its budget was asked to end");
+    }
+
+    /// `VICTORY_PREP_PHASE_CANCEL=0`: the old, unbounded wait path — the lane
+    /// waits the phase out and never asks it to end.
+    #[test]
+    fn the_old_wait_path_waits_a_phase_out_without_asking_it_to_end() {
+        let prep = SubmissionPrep::for_recordings(3, 0xdead_0022, None, false);
+        *prep.phase.lock().unwrap() = Phase::Planning;
+        let released = Arc::new(AtomicBool::new(false));
+        let worker = std::thread::spawn({
+            let (prep, released) = (prep.clone(), released.clone());
+            move || {
+                // The planning worker finishes in its own time: nothing from
+                // the lane may hurry it.
+                std::thread::sleep(Duration::from_millis(5));
+                released.store(true, Ordering::SeqCst);
+                let mut p = prep.phase.lock().unwrap();
+                *p = Phase::Done;
+                prep.moved.notify_all();
+            }
+        });
+        {
+            let p = prep.phase.lock().unwrap();
+            let p = prep.wait_for_release(p, Release::Planning, None);
+            assert_eq!(*p, Phase::Done);
+        }
+        worker.join().unwrap();
+        assert!(released.load(Ordering::SeqCst), "the old wait path returned before the worker finished");
+        assert!(!prep.phase_cancel.load(Ordering::Acquire), "the old wait path asked the worker to end a phase");
+    }
+
+    /// `finish_for_turn` holds the turn until the worker has left every phase
+    /// that may still touch the submission: `Planning`, `Asking` or `Copying`.
+    #[test]
+    fn finish_for_turn_waits_for_the_worker_to_release_asking_and_copying() {
+        let prep = SubmissionPrep::for_recordings(4, 0xdead_0023, None, false);
+        *prep.phase.lock().unwrap() = Phase::Copying;
+        let released = Arc::new(AtomicBool::new(false));
+        let worker = std::thread::spawn({
+            let (prep, released) = (prep.clone(), released.clone());
+            move || {
+                // An early-copy worker: it sees `stop`, finishes the item in
+                // hand, and only then releases the phase.
+                while !prep.stop.load(Ordering::Acquire) {
+                    std::thread::yield_now();
+                }
+                std::thread::sleep(Duration::from_millis(2));
+                released.store(true, Ordering::SeqCst);
+                let mut p = prep.phase.lock().unwrap();
+                *p = Phase::Done;
+                prep.moved.notify_all();
+            }
+        });
+        prep.finish_for_turn();
+        assert_eq!(*prep.phase.lock().unwrap(), Phase::Done);
+        worker.join().unwrap();
+        assert!(released.load(Ordering::SeqCst), "finish_for_turn returned before the worker released the copy");
+        assert!(prep.stop.load(Ordering::Acquire));
+    }
+
+    /// A staged early fill is counted as used when the turn validates it, so
+    /// the log's staged/used pair separates work a cancelled phase left unused
+    /// from work the turn took.
+    #[test]
+    fn a_staged_fill_used_at_the_turn_is_counted_as_used() {
+        let _one = crate::watch::one_test_at_a_time();
+        const PAGE: usize = crate::watch::PAGE;
+        let title = Memory::new(8 * PAGE);
+        let queue = 0xdead_0024usize;
+        let before = R2_STATS[S_FILLS_USED].load(Ordering::Relaxed);
+        let used = (0..50).any(|_| {
+            let fill = EarlyFill { list_id: 2, mark: (0, 0), step: 0, src: title.0, len: 16 };
+            let prep = done(
+                queue,
+                PrepResult {
+                    early_ask: Some(crate::watch::ask_early_ranges(&[], &AtomicBool::new(false))),
+                    wait_floor: queue_floor(queue),
+                    copy_write_gen: crate::watch::our_write_gen(),
+                    early_fills: vec![fill],
+                    ..Default::default()
+                },
+            );
+            let front = ListFront::default();
+            let its = TurnList { prep: Some((prep, 0)), id: 2, mark: (0, 0), writes_title: false, front: &front };
+            Turn::of(&[its], &[], &[], true).fills.contains(&(2, 0))
+        });
+        assert!(used, "the staged fill was never validated for the turn");
+        assert!(
+            R2_STATS[S_FILLS_USED].load(Ordering::Relaxed) > before,
+            "a staged fill the turn used was not counted"
+        );
     }
 }
