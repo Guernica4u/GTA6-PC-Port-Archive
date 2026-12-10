@@ -7867,6 +7867,20 @@ impl HostHeap {
         (words, already, meta)
     }
 
+    /// Fast read-only check that host slot `index` still mirrors descriptor
+    /// record `key = (generation << 32) | i` (`Acquire` ordering), without
+    /// touching `table_read`, `tabled`, or `marks`.
+    #[inline]
+    pub(crate) fn slot_quick_matches(&self, index: u32, key: u64) -> bool {
+        use std::sync::atomic::Ordering::Acquire;
+        quick_mirror()
+            && index < self.count
+            && self
+                .slot_meta
+                .get(index as usize)
+                .is_some_and(|m| m.quick.load(Acquire) == key)
+    }
+
     #[allow(dead_code)]
     #[inline]
     pub(crate) fn read_table_slot_and_check(
