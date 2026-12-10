@@ -41,7 +41,11 @@ impl Coming {
         let mut found = self.0.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             if let Some(found) = found.as_ref() {
-                WAITED.fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+                let waited = began.elapsed();
+                WAITED.fetch_add(waited.as_micros() as u64, Ordering::Relaxed);
+                // The same wait in nanoseconds, without `diagnostics`
+                // (`crate::draw::heap_pass_line`).
+                crate::draw::HEAP_PASS_NS[1].fetch_add(waited.as_nanos() as u64, Ordering::Relaxed);
                 return found.clone();
             }
             found = self.1.wait(found).unwrap_or_else(|e| e.into_inner());

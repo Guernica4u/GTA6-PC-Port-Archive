@@ -1511,6 +1511,16 @@ pub(crate) static HANDED_BACK: AtomicU64 = AtomicU64::new(0);
 /// Since the last frame line: buffer slots of the heap the pass over its
 /// buffer views looked at, and of them those written since the pass before.
 pub(crate) static HEAP_BUFFER_LOOKED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// Since the last frame line: the same two counts as [`HEAP_BUFFER_LOOKED`],
+/// for [`heap_pass_line`]. Kept apart so that the line is built without the
+/// `diagnostics` feature while the split line (which consumes the pair above)
+/// is not.
+pub(crate) static HEAP_PASS_LOOKED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// Since the last frame line: nanoseconds the pass over the heap's views spent
+/// looking at slots, and nanoseconds lists waited at their close for the pass
+/// to end (added by `crate::host::aside::Coming::wait`). [`heap_pass_line`]
+/// says both per frame.
+pub(crate) static HEAP_PASS_NS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// Maximum due slots fetched per batch on the aside texture thread
 /// (`HostHeap::texture_slots_due`).
@@ -1880,6 +1890,7 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     let BufferSweep { passes, ranges, unwatched } = &mut *kept;
     let changed = host.buffer_changes();
     HEAP_BUFFER_LOOKED[1].fetch_add(changed.len() as u64, Ordering::Relaxed);
+    HEAP_PASS_LOOKED[1].fetch_add(changed.len() as u64, Ordering::Relaxed);
     let all = *passes == 0 || (*passes % HEAP_ROUND == 0 && !heap_spread());
     let slots = if all {
         ranges.clear();
@@ -1895,6 +1906,7 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         changed
     };
     HEAP_BUFFER_LOOKED[0].fetch_add(slots.len() as u64, Ordering::Relaxed);
+    HEAP_PASS_LOOKED[0].fetch_add(slots.len() as u64, Ordering::Relaxed);
     *passes += 1;
     // Whether the device was there before the pass: a view that removes
     // it is named below.
@@ -1985,6 +1997,9 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     if crate::picked::on() {
         crate::picked::shown(unordered, all);
     }
+    // The looking above, kept without the `diagnostics` feature too
+    // ([`heap_pass_line`]).
+    HEAP_PASS_NS[0].fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
     #[cfg(feature = "diagnostics")]
     let looked = std::time::Instant::now();
     // Per host copy, the span its picked views cover (borrow `&Arc<Shadow>`
@@ -9418,6 +9433,61 @@ pub(crate) fn vrs_line(frames: f64) {
             calls as f64 / frames,
             coarse as f64 / frames,
             images as f64 / frames,
+        );
+    }
+}
+
+/// For the frame log: what the pass over the heap's buffer views cost, and how
+/// much of its slot inspection only the periodic revalidation of unwritten
+/// slots asks for. `slots looked at` against `written since the pass before`
+/// is the share a resource-lifetime notification would spare; `ns looking` and
+/// `ns lists waited at their close` are what the pass buys. Built without the
+/// `diagnostics` feature (the split line's same numbers are not), so a plain
+/// release log decides the notification work. The periodic sweep itself stays
+/// until that measurement says it can go.
+pub(crate) fn heap_pass_line(frames: f64) {
+    let totals = [
+        HEAP_PASS_LOOKED[0].swap(0, Ordering::Relaxed),
+        HEAP_PASS_LOOKED[1].swap(0, Ordering::Relaxed),
+        HEAP_PASS_NS[0].swap(0, Ordering::Relaxed),
+        HEAP_PASS_NS[1].swap(0, Ordering::Relaxed),
+    ];
+    let Some([looked, changed, inspect_ns, close_wait_ns]) = heap_pass_stats(totals, frames) else {
+        return;
+    };
+    tracing::info!(
+        target: victory_core::logging::STATS_TARGET,
+        "the pass over the heap's buffer views per frame: {looked:.0} slots looked at, {changed:.0} written since the pass before \
+         ({pct:.1}%), {inspect_ns:.0} ns looking at them, {close_wait_ns:.0} ns lists waited at their close for the pass",
+        pct = if looked > 0.0 { 100.0 * changed / looked } else { 0.0 },
+    );
+}
+
+/// [`heap_pass_line`]'s per-frame numbers (slots looked at, written since the
+/// pass before, ns looking, ns lists waited), or `None` when no pass ran.
+fn heap_pass_stats(totals: [u64; 4], frames: f64) -> Option<[f64; 4]> {
+    if frames <= 0.0 || totals.iter().all(|&n| n == 0) {
+        return None;
+    }
+    Some(totals.map(|n| n as f64 / frames))
+}
+
+#[cfg(test)]
+mod heap_pass_stats_tests {
+    use super::heap_pass_stats;
+
+    /// The line's numbers are each total divided by the frames it covers; with
+    /// no pass (and no wait) in the interval, there is no line.
+    #[test]
+    fn the_lines_numbers_are_the_frames_share_and_none_without_a_pass() {
+        assert_eq!(heap_pass_stats([0, 0, 0, 0], 100.0), None);
+        assert_eq!(
+            heap_pass_stats([14_146, 4_321, 3_500_000, 1_300_000], 0.0),
+            None
+        );
+        assert_eq!(
+            heap_pass_stats([14_146, 4_321, 3_500_000, 1_300_000], 2.0),
+            Some([7_073.0, 2_160.5, 1_750_000.0, 650_000.0])
         );
     }
 }
