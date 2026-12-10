@@ -333,6 +333,19 @@ pub(crate) fn load_icon_rgba(id: u32) -> Option<(u32, u32, Vec<u8>)> {
 /// Decodes a standard 8-bit non-interlaced PNG (grayscale, RGB, indexed palette,
 /// grayscale+alpha, or RGBA) into tightly packed RGBA8 pixels using `zlib-rs`.
 pub(crate) fn decode_png_rgba(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+    decode_png_rgba_max(bytes, ICON_MAX_SIDE)
+}
+
+/// The most pixels a side may have for [`decode_png_rgba`]: achievement icons
+/// and the boot logo are small, and the limit keeps a damaged or hostile
+/// header from asking for a huge allocation on the overlay's path.
+const ICON_MAX_SIDE: u32 = 2048;
+
+/// As [`decode_png_rgba`], for a caller whose PNGs are bigger than an icon:
+/// a recorded frame is the presented picture (up to 4K a side), so the
+/// ambient diff harness (`ambient::diff`) passes its own, looser limit. The
+/// icon path keeps its tighter one.
+pub(crate) fn decode_png_rgba_max(bytes: &[u8], max_side: u32) -> Option<(u32, u32, Vec<u8>)> {
     const SIG: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
     if bytes.len() < 33 || &bytes[..8] != SIG {
         return None;
@@ -371,8 +384,8 @@ pub(crate) fn decode_png_rgba(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
                 let interlace = chunk[12];
                 if width == 0
                     || height == 0
-                    || width > 2048
-                    || height > 2048
+                    || width > max_side
+                    || height > max_side
                     || bit_depth != 8
                     || compression != 0
                     || filter != 0

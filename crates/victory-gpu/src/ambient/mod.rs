@@ -1829,6 +1829,9 @@ static LIGHTS_READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBo
 static DEPTH_CACHED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 #[cfg(test)]
+mod diff;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

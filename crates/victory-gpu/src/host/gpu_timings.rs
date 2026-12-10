@@ -251,6 +251,40 @@ impl Aggregator {
 
 static AGG: Mutex<Option<Aggregator>> = Mutex::new(None);
 
+/// The prefix the ambient stand-ins label their passes with
+/// (`HostList::time_pipeline`, called by `ambient/mod.rs`): their spans are
+/// printed on their own lines, with the run's tier, so a tier's per-pass cost
+/// can be read without parsing the Top-25 PSO list.
+const AMBIENT_PREFIX: &str = "ambient_";
+
+/// One parseable `AMBIENT_PASS_GPU_MS` line per ambient stand-in pass that
+/// was harvested in the report window: `ms` and `calls` are per frame, the
+/// tier is the one this run compiled the stand-ins for. Lines are sorted by
+/// pass name so two reports diff cleanly. Passes that did not run (a scene
+/// without reflections never records `ambient_reflect_*`) are absent, not
+/// zero: a missing line means the pass was not recorded in the window.
+fn ambient_pass_lines(by_pso: &HashMap<String, (u64, u64)>, frames: f64, tier: &str) -> Vec<String> {
+    if frames <= 0.0 {
+        return Vec::new();
+    }
+    let mut passes: Vec<(&str, u64, u64)> = by_pso
+        .iter()
+        .filter(|(label, _)| label.starts_with(AMBIENT_PREFIX))
+        .map(|(label, &(ns, calls))| (label.as_str(), ns, calls))
+        .collect();
+    passes.sort_unstable_by(|a, b| a.0.cmp(b.0));
+    passes
+        .into_iter()
+        .map(|(pass, ns, calls)| {
+            format!(
+                "AMBIENT_PASS_GPU_MS pass={pass} tier={tier} ms={:.3} calls={:.1}",
+                ns as f64 / (frames * 1_000_000.0),
+                calls as f64 / frames
+            )
+        })
+        .collect()
+}
+
 /// Periodically logs aggregated per-frame GPU pass times and the Top-25 slowest PSOs.
 pub(crate) fn line(frames: f64) {
     if !on() {
@@ -284,6 +318,12 @@ pub(crate) fn line(frames: f64) {
     };
     let (frames_acc, lists, total_ns, cats, by_pso) = snapshot;
     let to_ms = |ns: u64| (ns as f64) / (frames_acc * 1_000_000.0);
+    // The ambient stand-ins' own spans, before `by_pso` is consumed below.
+    let ambient = if by_pso.keys().any(|label| label.starts_with(AMBIENT_PREFIX)) {
+        ambient_pass_lines(&by_pso, frames_acc, crate::ambient::quality().name())
+    } else {
+        Vec::new()
+    };
     tracing::info!(
         "gpu timings per frame (VICTORY_GPU_TIMINGS=1, {:.1} lists/f): total {:.2} ms | compute {:.2}, mesh {:.2}, vertex {:.2}, clamp {:.2}, epilogue {:.2}, other {:.2} ms",
         lists as f64 / frames_acc,
@@ -306,11 +346,26 @@ pub(crate) fn line(frames: f64) {
         let _ = write!(top, "{}. {} {:.2}ms ({:.1}x)", idx + 1, name, to_ms(ns), calls as f64 / frames_acc);
     }
     tracing::info!("gpu timings top 25 PSOs (ms/frame): {top}");
+    if !ambient.is_empty() {
+        // One note per report: these stamps are written at pipeline
+        // transitions on the title's own lists, so the profiler does not
+        // serialize them and the frame stays representative. (`VICTORY_GPU_TIMING`,
+        // the per-command run, does serialize: it runs each list on its own
+        // and waits for it, so its numbers are not this frame.)
+        tracing::info!(
+            "ambient pass GPU timings (VICTORY_GPU_TIMINGS=1, tier={}): ms and calls per frame; timestamp queries at pipeline transitions only, no serialization",
+            crate::ambient::quality().name()
+        );
+        for line in &ambient {
+            tracing::info!("{line}");
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Cat, categorize, ticks_to_ns};
+    use super::{Cat, ambient_pass_lines, categorize, ticks_to_ns};
+    use std::collections::HashMap;
 
     #[test]
     fn categorize_and_convert_ticks_accurately() {
@@ -327,5 +382,29 @@ mod tests {
         assert_eq!(ticks_to_ns(25_000_000_000, 1_000_000_000), 25_000_000_000);
         assert_eq!(ticks_to_ns(0, 100_000_000), 0);
         assert_eq!(ticks_to_ns(100, 0), 0);
+    }
+
+    #[test]
+    fn ambient_pass_lines_name_the_pass_the_tier_and_ms_per_frame() {
+        let mut by_pso = HashMap::new();
+        by_pso.insert("ambient_resolve_raise".to_owned(), (150_000u64, 30u64));
+        by_pso.insert("ambient_resolve_gather".to_owned(), (300_000, 40));
+        // A title pipeline is not an ambient pass: it stays on the Top-25 line.
+        by_pso.insert("[compute 1234]".to_owned(), (999_000, 10));
+        let lines = ambient_pass_lines(&by_pso, 10.0, "low");
+        // Sorted by pass name, one line each, ms and calls per frame.
+        assert_eq!(
+            lines,
+            [
+                "AMBIENT_PASS_GPU_MS pass=ambient_resolve_gather tier=low ms=0.030 calls=4.0",
+                "AMBIENT_PASS_GPU_MS pass=ambient_resolve_raise tier=low ms=0.015 calls=3.0",
+            ]
+        );
+        // No frames: no average to report (and no division by zero).
+        assert!(ambient_pass_lines(&by_pso, 0.0, "low").is_empty());
+        // No ambient spans: nothing to print, even with the profiler on.
+        let mut none = HashMap::new();
+        none.insert("[compute 1234]".to_owned(), (1, 1));
+        assert!(ambient_pass_lines(&none, 10.0, "high").is_empty());
     }
 }

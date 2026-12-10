@@ -619,6 +619,94 @@ frame generation (FSR / DLSS) works on the HDR10 swap chain.
   stand-in output or previous-frame depth to validate it against, and inventing one
   without that data would be a fake win.
 
+### Verifying ambient tiers
+
+`VICTORY_AMBIENT_QUALITY` is **experimental**. `high` is the baseline (exactly the
+stand-ins that ran before the switch existed), and nothing measured so far justifies
+`medium`/`low`: the PR's whole-spot numbers were idle +2.0 % and drag +0.2 %, which is
+noise, and no visual-parity or per-pass GPU number was recorded. The low tier's 2x2
+store has a known artifact — its linear-depth guard rejects some pixels, which keeps the
+title's value and can leave a block half corrected, so thin geometry and silhouettes can
+show alternating corrected/uncorrected pixels — and pipeline-build tests cannot see it.
+A tier is a candidate only after the checks below pass; keep it opt-in until then.
+
+1. **Capture the same frame at each tier.** The tier is compiled into the stand-in
+   shaders and read once per run, so each tier is a separate title launch. Use the frame
+   recorder, which writes `frame-<n>.png` at the presented resolution (the full-size path;
+   `VICTORY_CAPTURE` and the F10 `VICTORY_MARK_FRAME_DIR` capture save at half size by
+   taking every other pixel and row, and that hides the guard's per-pixel result
+   entirely):
+
+   ```powershell
+   .\scripts\play.ps1 -Exe "C:\path\to\your\title.exe" -More @{ VICTORY_AMBIENT_QUALITY = 'high'; VICTORY_RECORD = 'D:\ambient\high'; VICTORY_RECORD_FRAMES = '1' }
+   New-Item D:\ambient\high\go          # or F1 -> Tools; the capture goes to D:\ambient\high\capture-<n>\
+   ```
+
+   Repeat with `VICTORY_AMBIENT_QUALITY = 'medium'` and `'low'` into separate folders, and
+   capture the same pose/frame in each (the capture's frame numbers and folder number vary
+   per run; use the `frame-<m>.png` the log names as saved). Put the folders outside the
+   repository. (Use the same `VICTORY_OUTPUT` and upscaler settings on all runs; a different
+   presented size cannot be diffed.)
+
+2. **Capture the scenes the tiers are risky in**, not a still of a wall: slow pans (so the
+   camera moves through the block grid) past railings and chain-link, foliage, doorways and
+   interior/exterior thresholds, and glass (windows, storefronts, vehicle glass). Add one
+   still of thin geometry against the sky or a lit interior for the same pattern without
+   motion, and one bright interior with dark silhouettes moving through it.
+
+3. **Diff the captures offline** (the same frame, `high` vs the tier) with the harness,
+   which is the ignored test `ambient::diff::tests::two_captures_from_pngs`:
+
+   ```powershell
+   $env:AMBIENT_DIFF_A = 'D:\ambient\high\capture-<n>\frame-<m>.png'
+   $env:AMBIENT_DIFF_B = 'D:\ambient\low\capture-<n>\frame-<m>.png'
+   cargo test -p victory-gpu --lib two_captures_from_pngs -- --ignored --nocapture
+   ```
+
+   It prints one parseable line:
+
+   ```
+   AMBIENT_DIFF size=2560x1440 mean=0.412 p99=6.000 gt2=9.37% gt8=1.02% gt16=0.11% gt32=0.00% mixed2x2=812 alt2x2=64 blocks2x2=921600 mixed4x4=203 alt4x4=11 blocks4x4=230400
+   ```
+
+   `mean`/`p99` are the mean absolute RGB delta and its 99th percentile (0–255); `gtN`
+   is the share of pixels whose delta is at least N/255; `mixed2x2` counts 2x2 blocks the
+   depth guard leaves partly corrected (1–3 of 4 pixels changed) and `alt2x2` its
+   diagonal-pair form; `mixed4x4` counts 4x4 blocks with a partly corrected sub-block and
+   `alt4x4` a checkerboard of corrected/uncorrected 2x2 sub-blocks. A tier that is
+   otherwise acceptable has these near zero outside genuine depth discontinuities; a large
+   `mean`/`p99` in a smooth region is visible shading loss, not a valid trade.
+
+4. **Time the affected passes at every tier** in the same ambient-heavy scene, with the
+   release-safe profiler and a log (`-Log`; the lines are info level):
+
+   ```powershell
+   .\scripts\play.ps1 -Exe "C:\path\to\your\title.exe" -Log -More @{ VICTORY_AMBIENT_QUALITY = 'low'; VICTORY_GPU_TIMINGS = '1' }
+   ```
+
+   Every 5 s it logs one line per ambient stand-in pass that ran in the window, with the
+   run's tier, `ms`/frame and `calls`/frame:
+
+   ```
+   AMBIENT_PASS_GPU_MS pass=ambient_resolve_gather tier=low ms=0.214 calls=1.0
+   AMBIENT_PASS_GPU_MS pass=ambient_resolve_raise tier=low ms=0.381 calls=1.0
+   ```
+
+   The tier-dependent passes are `ambient_resolve_prep` (AO taps), `ambient_resolve_gather`
+   (gather stride), `ambient_resolve_raise` (`raise_ext`/`raise`) and
+   `ambient_reflect_opaque`/`_glass`/`_water` (`mirror_ext`); compare each tier's number
+   against `high` in the same scene, not the whole-spot fps. This profiler writes
+   timestamps at pipeline transitions on the title's own lists and does **not** serialize
+   them, so the frame is representative; do not use the per-command `VICTORY_GPU_TIMING`
+   (singular) run for these numbers — that run records every list on its own and waits for
+   it, which is slow and not the frame the game plays.
+
+5. **Verdict:** a tier is a candidate only when (a) the ambient-heavy scene's per-pass
+   total saves more than frame-to-frame noise versus `high`, and (b) no scene shows
+   alternating blocks or a large mean/p99 delta outside real depth edges. Otherwise report
+   the numbers, keep the tier experimental, and do not change the default (which is
+   `high`).
+
 ---
 
 ## Logs, profiles, captures and troubleshooting
