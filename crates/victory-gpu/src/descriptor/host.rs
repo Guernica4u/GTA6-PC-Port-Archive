@@ -3022,12 +3022,84 @@ impl TextureShards {
 }
 
 /// Whether `view` is of a texture the title may fill itself: a texture it
-/// placed in memory, or a texture object.
+/// placed in memory, or a non-null texture object (a buffer or ray-tracing
+/// acceleration-structure view is no texture).
 pub(crate) fn is_texture_view(view: &View) -> bool {
     match view {
         View::Placed(false, resource, _) => resource[0] != 1,
-        View::Shader(r, _) => crate::resource::buffer_bytes(*r as crate::object::This).is_none(),
+        View::Shader(r, desc) => {
+            // The title's null view names no texture; a buffer
+            // (`D3D12_SRV_DIMENSION_BUFFER`, 1) or ray-tracing acceleration
+            // structure (`D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE`,
+            // 11) is no texture either, and names no resource to ask
+            // `buffer_bytes` about.
+            *r != 0
+                && !matches!(desc, Some(d) if matches!(d[1], 1 | 11))
+                && crate::resource::buffer_bytes(*r as crate::object::This).is_none()
+        }
         _ => false,
+    }
+}
+
+/// The resource description of a placed resource of `dimension`: 1 is a
+/// buffer, 2, 3 and 4 are 1D, 2D and 3D textures.
+#[cfg(test)]
+fn placed_resource(dimension: u32) -> [u32; 14] {
+    let mut resource = [0u32; 14];
+    resource[0] = dimension;
+    resource
+}
+
+/// A view description whose `D3D12_SRV_DIMENSION` is `dimension`.
+#[cfg(test)]
+fn view_desc(dimension: u32) -> Option<[u32; 10]> {
+    let mut desc = [0u32; 10];
+    desc[1] = dimension;
+    Some(desc)
+}
+
+/// `is_texture_view` asks what a slot shows: a placed texture of any
+/// dimension is a texture, while a placed buffer, a buffer view, the
+/// title's null view (resource 0) and a ray-tracing acceleration-structure
+/// view are not.
+#[cfg(test)]
+mod is_texture_view_tests {
+    use super::*;
+
+    /// `D3D12_SRV_DIMENSION_BUFFER`.
+    const BUFFER: u32 = 1;
+    /// `D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE`.
+    const STRUCTURE: u32 = 11;
+
+    #[test]
+    fn placed_textures_of_every_dimension_are_texture_views() {
+        for dimension in [2, 3, 4] {
+            assert!(
+                is_texture_view(&View::Placed(false, placed_resource(dimension), [0; 16])),
+                "a placed texture of dimension {dimension} is a texture"
+            );
+        }
+    }
+
+    #[test]
+    fn null_buffer_and_structure_views_are_not_texture_views() {
+        // The title's null view is no texture, whatever description it
+        // carries: resource 0 is not a texture object.
+        for desc in [None, view_desc(BUFFER), view_desc(3), view_desc(STRUCTURE)] {
+            assert!(!is_texture_view(&View::Shader(0, desc)), "a null view is not a texture");
+        }
+        // A placed buffer is no texture, and a placed unordered view is
+        // written by a shader, not filled by the title as a texture.
+        assert!(!is_texture_view(&View::Placed(false, placed_resource(BUFFER), [0; 16])));
+        assert!(!is_texture_view(&View::Placed(true, placed_resource(3), [0; 16])));
+        // A buffer or structure view names no resource to ask about (0 is
+        // the null view), and its dimension is checked before the resource:
+        // no lookup at a bogus address.
+        assert!(!is_texture_view(&View::Shader(0x1234_5670, view_desc(BUFFER))));
+        assert!(!is_texture_view(&View::Shader(0x1234_5670, view_desc(STRUCTURE))));
+        // Constant and unordered buffer views are no texture views either.
+        assert!(!is_texture_view(&View::Constant(0x1000, 256)));
+        assert!(!is_texture_view(&View::Unordered(0, 0, view_desc(BUFFER))));
     }
 }
 
