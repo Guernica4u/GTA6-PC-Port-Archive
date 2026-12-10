@@ -248,6 +248,30 @@ struct DlssContext {
 }
 
 static DLSS: OnceLock<DlssProvider> = OnceLock::new();
+/// The scene's scale when the title's profile has no quality mode of the SDK's
+/// own (ultra quality: 1/1.3, recorded as quality): [`ffxQuery`] answers the
+/// title's render-resolution queries with it, as the title sizes its scene.
+static RENDER_SCALE: OnceLock<f32> = OnceLock::new();
+
+/// Answers the title's render-resolution queries with `scale` of the display
+/// size in place of the SDK's ratio for the quality mode it records. Call
+/// before the title starts.
+pub fn use_render_scale(scale: f32) {
+    if RENDER_SCALE.set(scale).is_ok() {
+        tracing::info!(
+            scale,
+            "FidelityFX: render-resolution queries are answered with the profile's own scale"
+        );
+    }
+}
+
+/// `display` at `scale`, as the title sizes its scene (single precision, cut off).
+fn render_resolution_at(display_w: u32, display_h: u32, scale: f32) -> (u32, u32) {
+    (
+        (display_w as f32 * scale) as u32,
+        (display_h as f32 * scale) as u32,
+    )
+}
 static DLSS_CONTEXTS: Mutex<BTreeMap<usize, Arc<DlssContext>>> = Mutex::new(BTreeMap::new());
 static NEXT_DLSS_HANDLE: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0xD155_0001);
@@ -1154,6 +1178,24 @@ extern "C" fn ffxQuery(context: *mut *mut c_void, desc: *mut Header) -> u32 {
         query.device = host.device.as_raw();
         return unsafe { (host.query)(context, &mut query.header) };
     }
+    if kind == GET_RENDER_RESOLUTION
+        && let Some(&scale) = RENDER_SCALE.get()
+    {
+        // SAFETY: matches `ffxQueryDescUpscaleGetRenderResolutionFromQualityMode`.
+        let q = unsafe { *desc.cast::<GetRenderResolution>() };
+        let (rw, rh) = render_resolution_at(q.display_width, q.display_height, scale);
+        once!(info, display = ?[q.display_width, q.display_height], render = ?[rw, rh],
+            asked_mode = q.quality_mode, "FidelityFX: render resolution given from the profile's scale");
+        if !q.out_render_width.is_null() {
+            // SAFETY: the title's output pointer.
+            unsafe { *q.out_render_width = rw };
+        }
+        if !q.out_render_height.is_null() {
+            // SAFETY: as above.
+            unsafe { *q.out_render_height = rh };
+        }
+        return OK;
+    }
     // SAFETY: as above.
     let code = unsafe { (host.query)(context, desc) };
     if kind == GET_RENDER_RESOLUTION && code != OK {
@@ -1598,6 +1640,14 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_profile_scale_gives_the_titles_scene_size() {
+        // Ultra quality (1/1.3), as `fsr_4k::FsrPreset::render_size_for` gives it.
+        assert_eq!(render_resolution_at(3840, 2160, 1.0 / 1.3), (2953, 1661));
+        assert_eq!(render_resolution_at(2560, 1440, 1.0 / 1.3), (1969, 1107));
+        assert_eq!(render_resolution_at(3840, 2160, 2.0 / 3.0), (2560, 1440));
+    }
 
     #[test]
     fn validates_logical_rectangles_against_the_current_context() {

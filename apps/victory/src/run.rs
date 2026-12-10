@@ -120,6 +120,11 @@ fn use_fsr(
     if let Some(pages) = fsr_4k::alias_pages(console, scene) {
         fsr_4k::grow_alias_pool(prepared, console, pages)?;
     }
+    // AMD's library has no Ultra Quality mode: answer the title's
+    // render-size query from the scale patched in, not from mode 1's 1/1.5.
+    if preset == fsr_4k::FsrPreset::UltraQuality {
+        victory_hle::modules::fidelityfx::use_render_scale(preset.render_scale());
+    }
     if victory_hle::modules::fidelityfx::dlss_requested() {
         match victory_hle::modules::fidelityfx::use_dlss(cfg.streamline_dir.as_deref(), preset.mode()) {
             Ok(()) => {
@@ -206,6 +211,12 @@ pub fn run(
         fsr.is_some()
     };
     if fsr.is_none() && victory_hle::modules::fidelityfx::dlss_requested() {
+        fsr = Some(fsr_4k::FsrPreset::Quality);
+    }
+    // DLSS has no mode between DLAA and Quality: its render size follows the
+    // mode, so Ultra Quality's scene would not match what DLSS is told.
+    if fsr == Some(fsr_4k::FsrPreset::UltraQuality) && victory_hle::modules::fidelityfx::dlss_requested() {
+        tracing::warn!("NVIDIA DLSS has no Ultra Quality mode; using Quality (1/1.5 of the output) instead");
         fsr = Some(fsr_4k::FsrPreset::Quality);
     }
     // Series S mode: the output size it runs at, or why it cannot start

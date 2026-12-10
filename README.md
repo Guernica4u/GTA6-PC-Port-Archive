@@ -171,11 +171,12 @@ with `scripts\play.ps1` (enforced by unit tests). Navigate with `Q`/`E` (tabs), 
     borderless fullscreen, Series X / Series S profile, **HDR10 output** (on by default:
     follows Windows HDR) with an **HDR peak brightness** override, and a live 4-column
     **Active Output Summary** (`Output`, `Hor+ Patch`, `Render Target`, `HDR`).
-  - **Upscaling & Quality:** Upscaler tier (`Off`, `Native AA`, `Quality`, `Balanced`,
-    `Performance`, `Ultra Performance`), engine (`FSR 4`, `FSR 3.1`, and `NVIDIA DLSS` on
-    NVIDIA), frame generation (`FSR 4`, `FSR 3.1`, `DLSS FG 2x–6x` on NVIDIA), hardware
-    DXR 1.1 ray tracing (auto-armed in standby on DXR 1.1 GPUs for live `F5` toggling),
-    and Performance / PC High quality presets — synced live with the in-game `F1` drawer.
+  - **Upscaling & Quality:** Upscaler tier (`Off`, `Native AA`, `Ultra Quality`, `Quality`,
+    `Balanced`, `Performance`, `Ultra Performance`), engine (`FSR 4`, `FSR 3.1`, and
+    `NVIDIA DLSS` on NVIDIA), frame generation (`FSR 4`, `FSR 3.1`, `DLSS FG 2x–6x` on
+    NVIDIA), hardware DXR 1.1 ray tracing (auto-armed in standby on DXR 1.1 GPUs for live
+    `F5` toggling), and Performance / PC High quality presets — synced live with the
+    in-game `F1` drawer.
   - **Engine & Memory:** Fast / Safe / Defaults presets, worker thread scaling, expandable
     advanced toggles (fast renderer, streaming limits, software page table, extra GPU
     optimizations, in-place memory `ID3D12Device13`, extra diagnostic logging), live
@@ -209,7 +210,7 @@ in the `F1` menu).
 | `-Build diag\|release` | Choose `target\diag\victory.exe` (default) or `target\release\victory.exe` |
 | `-Log` | Write detailed logs to `%LOCALAPPDATA%\revictory\logs\play-*.log` |
 | `-Safe` | Disable newer fast-path optimizations (first thing to try when troubleshooting) |
-| `-Fsr4K <preset>` | PC FSR upscaler (`native`, `quality`, `balanced`, `performance`, `ultra-performance`); defaults to `-FsrVersion 4` (auto-falls back to FSR 3.1) |
+| `-Fsr4K <preset>` | PC FSR upscaler (`native`, `ultra-quality`, `quality`, `balanced`, `performance`, `ultra-performance`); defaults to `-FsrVersion 4` (auto-falls back to FSR 3.1) |
 | `-Fsr3 <preset>` | Force AMD FSR 3.1 explicitly (same presets; works in both Series X and Series S) |
 | `-FrameGen` | Enable AMD FSR frame generation alongside `-Fsr4K` / `-Fsr3` |
 | `-Dlss <preset>` | NVIDIA DLSS Super Resolution / DLAA (`native`, `quality`, `balanced`, `performance`, `ultra-performance`) |
@@ -465,8 +466,8 @@ Both **AMD FidelityFX SDK 2.4.0** (FSR 4 / FSR 3.1) and **NVIDIA Streamline SDK 
   **shown** frame rate, not the title's own, and costs GPU time and VRAM.
 - **Live changes (`F1`):** Frame generation on/off, the DLSS multiplier (2x–6x, while
   the run started with DLSS frame generation), FSR 3.1 ↔ 4, and frame cap apply
-  immediately; changing upscaler profile (`native`..`ultra-performance` or `off`) takes
-  effect on the next launch.
+  immediately; changing upscaler profile (`native`, `ultra-quality`..`ultra-performance`
+  or `off`) takes effect on the next launch.
 - **Native AA at 4K:** a scene larger than the console's own (Series X: 2560×1440)
   needs more render-target memory than the title ships with, so two of its pools are
   sized to the scene's pixels at start: the render-target pool, up to the 4095 MiB the
@@ -477,8 +478,14 @@ Both **AMD FidelityFX SDK 2.4.0** (FSR 4 / FSR 3.1) and **NVIDIA Streamline SDK 
   tracing and frame generation on, the render targets grow to about 6 GB and use passes
   13 GB. Then a 16 GB card goes over its budget once other programs take their share
   (about 17 fps instead of 25–30). Close programs that use the GPU, turn frame generation
-  off, or use Quality; with 12 GB or less, use Quality. Scenes up to native 4K are tested;
-  much larger ones (native 5K, Quality at 8K) are expected to run out of the 4095 MiB pool.
+  off, or use Ultra Quality or Quality; with 12 GB or less, use Quality. Scenes up to
+  native 4K are tested; much larger ones (native 5K, Quality at 8K) are expected to run
+  out of the 4095 MiB pool.
+- **Ultra Quality (FSR only):** 1/1.3 of the output (2953×1661 at 4K), between Native and
+  Quality: 1.33× Quality's pixels instead of Native's 2.25×, for an expected 1–1.5 GB
+  less VRAM than Native. AMD's FSR has no mode of that name, so the title's scale is
+  patched and FSR is told Quality with the scene's own size. DLSS has no such mode: with
+  DLSS it runs as Quality.
 - **Clean exit (`VICTORY_DLSS_TEARDOWN`, on by default):** before the process ends its
   other threads (Streamline's and its NGX plugins' workers are still alive then) and
   before the process's own DLLs are detached, DLSS Frame Generation is turned off, the

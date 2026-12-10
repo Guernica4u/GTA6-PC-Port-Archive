@@ -195,13 +195,15 @@ pub(super) struct Choices {
     pub extra: String,
 }
 
-pub(super) const PROFILES: [(&str, &str); 6] = [
+pub(super) const PROFILES: [(&str, &str); 7] = [
     ("off", "Game's own upscaler"),
     ("quality", "Quality (1440p to 4K)"),
     ("balanced", "Balanced (1270p to 4K)"),
     ("performance", "Performance (1080p to 4K)"),
     ("ultra-performance", "Ultra Performance (720p to 4K)"),
     ("native", "Native (100% Native AA)"),
+    // Last, so the saved indices above keep their place.
+    ("ultra-quality", "Ultra Quality (1661p to 4K)"),
 ];
 pub(super) const CAPS: [(&str, &str); 4] =
     [("33.333", "30 fps"), ("25.000", "40 fps"), ("16.667", "60 fps"), ("0.000", "Uncapped")];
@@ -876,6 +878,10 @@ mod tests {
         assert_eq!(amd.settings(false)["VICTORY_NVIDIA"], "0");
         assert_eq!(amd.settings(false)["VICTORY_DLSS"], "0");
         assert_eq!(amd.settings(false)["VICTORY_DLSS_FRAMEGEN"], "0");
+        // Ultra Quality is saved and passed on by name, like the others.
+        let ultra = Choices::read_for("", "fsr_profile=ultra-quality\n", Some(GpuVendor::Amd));
+        assert_eq!(ultra.fsr, 6);
+        assert_eq!(ultra.settings(false)["VICTORY_FSR_4K"], "ultra-quality");
     }
 
     #[test]

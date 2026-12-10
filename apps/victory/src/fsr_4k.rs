@@ -257,6 +257,9 @@ fn add_zeroed_section(image: &mut PreparedImage, name: [u8; 8], size: u32) -> Re
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum FsrPreset {
     Native,
+    /// 1/1.3 of the output: between Native and Quality, for cards that native
+    /// fills (a 16 GB card in a long session at 4K).
+    UltraQuality,
     Quality,
     Balanced,
     Performance,
@@ -272,7 +275,7 @@ impl FsrPreset {
                 .map(Some)
                 .with_context(|| {
                     format!(
-                        "VICTORY_FSR_4K={name}: expected native, quality, balanced, performance, ultra-performance or 0"
+                        "VICTORY_FSR_4K={name}: expected native, ultra-quality, quality, balanced, performance, ultra-performance or 0"
                     )
                 }),
             Err(error) => Err(error.into()),
@@ -289,6 +292,7 @@ impl FsrPreset {
     pub(super) fn from_name(name: &str) -> Option<Self> {
         match name {
             "native" | "nativeaa" | "native_aa" => Some(Self::Native),
+            "ultra-quality" | "ultra_quality" | "ultraquality" => Some(Self::UltraQuality),
             "quality" => Some(Self::Quality),
             "balanced" => Some(Self::Balanced),
             "performance" => Some(Self::Performance),
@@ -302,6 +306,7 @@ impl FsrPreset {
     pub(super) fn name(self) -> &'static str {
         match self {
             Self::Native => "native",
+            Self::UltraQuality => "ultra-quality",
             Self::Quality => "quality",
             Self::Balanced => "balanced",
             Self::Performance => "performance",
@@ -309,11 +314,14 @@ impl FsrPreset {
         }
     }
 
-    // AMD SDK FFX_UPSCALE_QUALITY_MODE values and ratios.
+    // AMD SDK FFX_UPSCALE_QUALITY_MODE values and ratios. The SDK has no
+    // ultra quality mode: that preset records Quality's, and the scene's size
+    // comes from its own scale (`render_scale`), which the render-resolution
+    // query is answered with (`fidelityfx::use_render_scale`).
     pub(super) fn mode(self) -> u8 {
         match self {
             Self::Native => 0,
-            Self::Quality => 1,
+            Self::UltraQuality | Self::Quality => 1,
             Self::Balanced => 2,
             Self::Performance => 3,
             Self::UltraPerformance => 4,
@@ -323,6 +331,7 @@ impl FsrPreset {
     pub(super) fn render_scale(self) -> f32 {
         match self {
             Self::Native => 1.0,
+            Self::UltraQuality => 1.0 / 1.3,
             Self::Quality => 2.0 / 3.0,
             Self::Balanced => 1.0 / 1.7,
             Self::Performance => 0.5,
@@ -448,6 +457,21 @@ mod tests {
             assert_eq!(FsrPreset::Balanced.render_size_for(output), balanced);
             assert_eq!(FsrPreset::Performance.render_size_for(output), performance);
         }
+        // Ultra quality: 1/1.3 of the output, recorded as the SDK's quality mode.
+        assert_eq!(
+            FsrPreset::from_name("ultra-quality"),
+            Some(FsrPreset::UltraQuality)
+        );
+        assert_eq!(FsrPreset::UltraQuality.name(), "ultra-quality");
+        assert_eq!(FsrPreset::UltraQuality.mode(), 1);
+        assert_eq!(
+            FsrPreset::UltraQuality.render_size_for([3840, 2160]),
+            [2953, 1661]
+        );
+        assert_eq!(
+            FsrPreset::UltraQuality.render_size_for([2560, 1440]),
+            [1969, 1107]
+        );
     }
 
     #[test]
@@ -481,6 +505,11 @@ mod tests {
         );
         // Series S native at 1920x1080.
         assert_eq!(render_pool_mb(s, [1920, 1080]), Some(2874));
+        // Ultra quality at 4K: 1.33 times Quality's pixels, under the ceiling.
+        assert_eq!(
+            render_pool_mb(x, FsrPreset::UltraQuality.render_size()),
+            Some((2199u64 * 2953 * 1661).div_ceil(2560 * 1440))
+        );
     }
 
     #[test]
@@ -504,6 +533,7 @@ mod tests {
         let bytes = std::fs::read(path).unwrap();
         for (preset, size) in [
             (FsrPreset::Native, [3840, 2160]),
+            (FsrPreset::UltraQuality, [2953, 1661]),
             (FsrPreset::Quality, [2560, 1440]),
             (FsrPreset::Balanced, [2258, 1270]),
             (FsrPreset::Performance, [1920, 1080]),
@@ -617,6 +647,13 @@ mod tests {
         assert!(u64::from(native) << 16 >= 0x50d4_0000);
         // Series S native at 1920x1080 fits the title's array.
         assert_eq!(alias_pages(s, [1920, 1080]), Some(10_692));
+        // Ultra quality at 4K: more pages than stock, still in the title's array.
+        let ultra = alias_pages(x, FsrPreset::UltraQuality.render_size()).unwrap();
+        assert_eq!(
+            u64::from(ultra),
+            (0x2c60u64 * 2953 * 1661).div_ceil(2560 * 1440)
+        );
+        assert!(ultra <= ALIAS_ARRAY_PAGES);
         // Never past what +0x1d488a0 turns into bytes in 32 bits.
         assert_eq!(alias_pages(s, [7680, 4320]), Some(MAX_ALIAS_PAGES));
         const { assert!((MAX_ALIAS_PAGES as u64) << 16 < 1 << 32) };

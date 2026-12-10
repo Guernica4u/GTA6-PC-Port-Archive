@@ -677,6 +677,7 @@ fn upscaler_render_size(profile_idx: usize, (w, h): (u32, u32)) -> Option<(u32, 
         3 => 0.5,
         4 => 1.0 / 3.0,
         5 => 1.0,
+        6 => 1.0 / 1.3,
         _ => return None,
     };
     Some(((w as f32 * scale) as u32, (h as f32 * scale) as u32))
@@ -721,6 +722,7 @@ fn values_for(what: What, c: &Choices, save_profiles: &[ProfileInfo]) -> (Vec<St
                         (3, Some((rw, rh))) => format!("Performance ({rw}\u{00d7}{rh})"),
                         (4, Some((rw, rh))) => format!("Ultra Performance ({rw}\u{00d7}{rh})"),
                         (5, Some((rw, rh))) => format!("Native ({rw}\u{00d7}{rh})"),
+                        (6, Some((rw, rh))) => format!("Ultra Quality ({rw}\u{00d7}{rh})"),
                         _ => (*fallback).to_owned(),
                     })
                     .collect();
@@ -1615,6 +1617,7 @@ fn draw_play_hub(c: &Canvas, s: &State, a: &Assets) {
                 3 => "Performance",
                 4 => "Ultra Performance",
                 5 => "Native",
+                6 => "Ultra Quality",
                 _ => "Performance",
             };
             let fg = if s.choices.framegen {
@@ -5496,6 +5499,8 @@ mod tests {
         // Ultra Performance tier renders at 1/3 scale.
         assert_eq!(upscaler_render_size(4, (3840, 2160)), Some((1280, 720)));
         assert_eq!(upscaler_render_size(4, (5120, 2160)), Some((1706, 720)));
+        // Ultra Quality renders at 1/1.3, as the title's patched scale does.
+        assert_eq!(upscaler_render_size(6, (3840, 2160)), Some((2953, 1661)));
     }
 
     #[test]
