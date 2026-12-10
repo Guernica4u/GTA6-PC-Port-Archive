@@ -433,6 +433,7 @@ impl Module {
         if passes & FOLD != 0 {
             self.narrow_barriers();
             self.mark_no_unroll_large_loops();
+            self.prevent_cold_loop_licm();
         }
         if passes & SINK != 0 {
             self.sink();
@@ -9012,6 +9013,37 @@ impl Module {
         changed
     }
 
+    /// Matches a two-arm shared-value nested select:
+    /// - `select(c, select(a, x, y), select(b, x, y))` -> `swapped = false`, `select(select(c, a, b), x, y)`
+    /// - `select(c, select(a, x, y), select(b, y, x))` -> `swapped = true`,  `select(select(c, a, !b), x, y)`
+    fn match_two_arm_nested_select(
+        insts: &[Inst],
+        op: &Op,
+    ) -> Option<(u32, u32, bool, V, V, V, V, V)> {
+        let Op::Select(c, V::Inst(ti), V::Inst(fi)) = *op else {
+            return None;
+        };
+        if ti == fi {
+            return None;
+        }
+        let Op::Select(a, tx, ty) = insts[ti as usize].op else {
+            return None;
+        };
+        let Op::Select(b, fx, fy) = insts[fi as usize].op else {
+            return None;
+        };
+        if tx == ty {
+            return None;
+        }
+        if tx == fx && ty == fy {
+            Some((ti, fi, false, c, a, b, tx, ty))
+        } else if tx == fy && ty == fx {
+            Some((ti, fi, true, c, a, b, tx, ty))
+        } else {
+            None
+        }
+    }
+
     /// Matches a nested shared-arm select `(inner_id, kind, c1, c2, nt, nf)`:
     /// - `kind 0`: `select(c1, select(c2, a, f), f)` -> `select(c1 & c2, a, f)`
     /// - `kind 1`: `select(c1, select(c2, f, b), f)` -> `select(c1 & !c2, b, f)`
@@ -9907,6 +9939,11 @@ impl Module {
                     Self::match_nested_select(&self.insts, &self.insts[id as usize].op)
                 {
                     collapsible_uses[inner_id as usize] += 1;
+                } else if let Some((ti, fi, ..)) =
+                    Self::match_two_arm_nested_select(&self.insts, &self.insts[id as usize].op)
+                {
+                    collapsible_uses[ti as usize] += 1;
+                    collapsible_uses[fi as usize] += 1;
                 }
             }
             if let Some(Term::CondBr(V::Inst(u), _, _)) = blk.term {
@@ -9976,6 +10013,42 @@ impl Module {
                     };
                     self.insts[id as usize].op = Op::Select(cond, nt, nf);
                     uses[inner_id as usize] = uses[inner_id as usize].saturating_sub(1);
+                    changed = true;
+                } else if let Some((ti, fi, swapped, c, a, b_cond, x, y)) =
+                    Self::match_two_arm_nested_select(&self.insts, &self.insts[id as usize].op)
+                        .filter(|&(ti, fi, ..)| {
+                            (ti as usize) < can_collapse.len()
+                                && (fi as usize) < can_collapse.len()
+                                && can_collapse[ti as usize]
+                                && can_collapse[fi as usize]
+                        })
+                {
+                    let i1_ty = self.type_of(c);
+                    let existing_nb = swapped.then(|| self.bool_not(b_cond)).flatten();
+                    let mut emit_i1 = |op: Op| -> V {
+                        let nid = self.insts.len() as u32;
+                        self.insts.push(Inst {
+                            ty: i1_ty,
+                            op,
+                            flags: 0,
+                            precise: false,
+                        });
+                        if let Some(nc) = &mut self.nonfinite_cache {
+                            nc.push(false);
+                        }
+                        uses.push(1);
+                        new_body.push(nid);
+                        V::Inst(nid)
+                    };
+                    let b_eff = if swapped {
+                        existing_nb.unwrap_or_else(|| emit_i1(Op::Bin(Bin::Xor, b_cond, yes)))
+                    } else {
+                        b_cond
+                    };
+                    let cond = emit_i1(Op::Select(c, a, b_eff));
+                    self.insts[id as usize].op = Op::Select(cond, x, y);
+                    uses[ti as usize] = uses[ti as usize].saturating_sub(1);
+                    uses[fi as usize] = uses[fi as usize].saturating_sub(1);
                     changed = true;
                 }
                 new_body.push(id);
@@ -10916,7 +10989,10 @@ impl Module {
                     }
                 }
                 Op::Call(f, args) => {
-                    let name = self.funcs[*f as usize].name.as_str();
+                    let Some(func) = self.funcs.get(*f as usize) else {
+                        return false;
+                    };
+                    let name = func.name.as_str();
                     let short = name.strip_prefix("dx.op.").unwrap_or(name);
                     if short.starts_with("groupId.") {
                         true
@@ -11002,260 +11078,6 @@ impl Module {
             }
         }
         uni
-    }
-
-    /// Eliminates `dx.op.waveReadLaneFirst.*(v)` when `v` is provably wave-uniform
-    /// at that point, and clears `nonUniformIndex` on `dx.op.createHandleFromHeap`
-    /// when its index is provably wave-uniform at that point.
-    ///
-    /// Locally-uniform values (e.g. `waveReadLaneFirst`, `waveActive*`) propagate
-    /// along dominator-tree edges `P -> B` ONLY when the CFG is reducible and
-    /// every natural loop containing `P` also contains `B` (`loop_set(P) ⊆ loop_set(B)`),
-    /// preventing values computed inside a divergent loop from leaking past a loop exit
-    /// where lanes reconverge from different iterations.
-    fn fold_uniform_wave_reads(&mut self) -> bool {
-        if self.blocks.is_empty() {
-            return false;
-        }
-        let global_uni = self.wave_uniform_set();
-        let tree = self.dominator_tree();
-        let n = self.blocks.len();
-        // Verify reducibility and compute per-block natural-loop membership sets.
-        let mut rpo_pos = vec![usize::MAX; n];
-        for (pos, &b) in tree.order.iter().enumerate() {
-            rpo_pos[b] = pos;
-        }
-        let mut reducible = true;
-        let mut loop_membership: Vec<Vec<usize>> = vec![Vec::new(); n];
-        let mut loop_id = 0usize;
-        for &b in &tree.order {
-            for &s in successors(self.blocks[b].term).iter() {
-                if s >= n || rpo_pos[s] == usize::MAX {
-                    continue;
-                }
-                if rpo_pos[s] <= rpo_pos[b] {
-                    if !Self::dominates(&tree.idom, s, b) {
-                        reducible = false;
-                        break;
-                    }
-                    let mut in_loop = vec![false; n];
-                    in_loop[s] = true;
-                    let mut work = Vec::new();
-                    if b != s {
-                        in_loop[b] = true;
-                        work.push(b);
-                    }
-                    while let Some(cur) = work.pop() {
-                        for &p in &tree.preds[cur] {
-                            if p < n && !in_loop[p] && Self::dominates(&tree.idom, s, p) {
-                                in_loop[p] = true;
-                                work.push(p);
-                            }
-                        }
-                    }
-                    for (blk_i, &inside) in in_loop.iter().enumerate() {
-                        if inside {
-                            loop_membership[blk_i].push(loop_id);
-                        }
-                    }
-                    loop_id += 1;
-                }
-            }
-            if !reducible {
-                break;
-            }
-        }
-        let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
-        let mut clear_nu: Vec<usize> = Vec::new();
-        let mut any_repl = false;
-        let mut local_uni: Vec<HashSet<u32>> = vec![HashSet::new(); n];
-
-        for &b in &tree.order {
-            let mut cur_uni = if reducible && b != 0 {
-                let p = tree.idom[b];
-                if p < n
-                    && loop_membership[p]
-                        .iter()
-                        .all(|l| loop_membership[b].contains(l))
-                {
-                    local_uni[p].clone()
-                } else {
-                    HashSet::new()
-                }
-            } else {
-                HashSet::new()
-            };
-            for &id in &self.blocks[b].body {
-                let is_u = |v: V, local: &HashSet<u32>| match v {
-                    V::Const(_) | V::Global(_) | V::Func(_) => true,
-                    V::Inst(u) => global_uni[u as usize] || local.contains(&u),
-                };
-                match &self.insts[id as usize].op {
-                    Op::Bin(_, a, b) | Op::Cmp(_, a, b) => {
-                        if is_u(*a, &cur_uni) && is_u(*b, &cur_uni) {
-                            cur_uni.insert(id);
-                        }
-                    }
-                    Op::Cast(_, v) | Op::Extract(v, _) => {
-                        if is_u(*v, &cur_uni) {
-                            cur_uni.insert(id);
-                        }
-                    }
-                    Op::Select(c, t, f) => {
-                        if is_u(*c, &cur_uni) && is_u(*t, &cur_uni) && is_u(*f, &cur_uni) {
-                            cur_uni.insert(id);
-                        }
-                    }
-                    Op::Gep(_, base, idx) => {
-                        if is_u(*base, &cur_uni) && idx.iter().all(|&v| is_u(v, &cur_uni)) {
-                            cur_uni.insert(id);
-                        }
-                    }
-                    Op::Load(ptr) => {
-                        if is_u(*ptr, &cur_uni) {
-                            let mut cur = *ptr;
-                            for _ in 0..4 {
-                                match cur {
-                                    V::Inst(j) => match &self.insts[j as usize].op {
-                                        Op::Gep(_, base, _) | Op::Cast(Cast::Bitcast, base) => cur = *base,
-                                        _ => break,
-                                    },
-                                    _ => break,
-                                }
-                            }
-                            if matches!(cur, V::Global(g) if {
-                                let gl = &self.globals[g as usize];
-                                gl.init.is_some() && !gl.writable
-                            }) {
-                                cur_uni.insert(id);
-                            }
-                        }
-                    }
-                    Op::Call(f, args) => {
-                        let name = self.funcs[*f as usize].name.as_str();
-                        let short = name.strip_prefix("dx.op.").unwrap_or(name);
-                        if short == "discard" {
-                            // Surviving lanes remain uniform for already-computed values,
-                            // but reset for conservatism if any downstream wave op runs.
-                        } else if name.starts_with("dx.op.waveReadLaneFirst.")
-                            && args.first().is_some_and(|&op| self.int_k(op) == Some((32, 118)))
-                        {
-                            if let Some(&arg) = args.get(1)
-                                && is_u(arg, &cur_uni)
-                            {
-                                repl[id as usize] = Some(arg);
-                                any_repl = true;
-                            }
-                            cur_uni.insert(id);
-                        } else if name == "dx.op.createHandleFromHeap" {
-                            if let Some(&idx) = args.get(1)
-                                && is_u(idx, &cur_uni)
-                            {
-                                if args
-                                    .get(3)
-                                    .is_some_and(|&nu| self.int_k(nu) == Some((1, 1)))
-                                {
-                                    clear_nu.push(id as usize);
-                                }
-                                cur_uni.insert(id);
-                            }
-                        } else if short.starts_with("waveActiveAllEqual.")
-                            || short.starts_with("waveActiveOp.")
-                            || short.starts_with("waveActiveBit.")
-                            || short == "waveAnyTrue"
-                            || short == "waveAllTrue"
-                            || short == "waveActiveBallot"
-                        {
-                            cur_uni.insert(id);
-                        } else if short.starts_with("waveReadLaneAt.") {
-                            if args.get(2).is_some_and(|&lane| is_u(lane, &cur_uni)) {
-                                cur_uni.insert(id);
-                            }
-                        } else if short == "annotateHandle" {
-                            if args.get(1).is_some_and(|&h| is_u(h, &cur_uni)) {
-                                cur_uni.insert(id);
-                            }
-                        } else if short == "getDimensions" {
-                            if args.get(1).is_some_and(|&h| is_u(h, &cur_uni))
-                                && args.get(2).is_none_or(|&mip| {
-                                    matches!(mip, V::Const(c) if matches!(self.consts[c as usize].1, Const::Undef))
-                                        || is_u(mip, &cur_uni)
-                                })
-                            {
-                                cur_uni.insert(id);
-                            }
-                        } else if short.starts_with("cbufferLoadLegacy.") {
-                            if args.get(1).is_some_and(|&h| is_u(h, &cur_uni))
-                                && args.get(2).is_some_and(|&row| is_u(row, &cur_uni))
-                            {
-                                cur_uni.insert(id);
-                            }
-                        } else if short.starts_with("rawBufferLoad.") || short.starts_with("bufferLoad.") {
-                            if self.raw_srv_key(id, 0).is_some()
-                                && args.get(1).is_some_and(|&h| is_u(h, &cur_uni))
-                                && args.get(2).is_some_and(|&idx| is_u(idx, &cur_uni))
-                                && args.get(3).is_none_or(|&off| {
-                                    matches!(
-                                        off,
-                                        V::Const(c) if matches!(self.consts[c as usize].1, Const::Undef)
-                                    ) || is_u(off, &cur_uni)
-                                })
-                            {
-                                cur_uni.insert(id);
-                            }
-                        } else if short.starts_with("textureLoad.")
-                            || short.starts_with("sampleLevel.")
-                            || short.starts_with("sampleCmpLevelZero.")
-                        {
-                            if self.tex_srv_key(id, 0).is_some()
-                                && args.iter().skip(1).all(|&a| {
-                                    matches!(a, V::Const(c) if matches!(self.consts[c as usize].1, Const::Undef))
-                                        || is_u(a, &cur_uni)
-                                })
-                            {
-                                cur_uni.insert(id);
-                            }
-                        } else if (short.starts_with("unary.")
-                            || short.starts_with("unaryBits.")
-                            || short.starts_with("binary.")
-                            || short.starts_with("tertiary.")
-                            || short.starts_with("isSpecialFloat.")
-                            || short == "legacyF16ToF32"
-                            || short == "legacyF32ToF16"
-                            || short == "fdot2"
-                            || short.starts_with("dot"))
-                            && args.iter().skip(1).all(|&a| is_u(a, &cur_uni))
-                        {
-                            cur_uni.insert(id);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            local_uni[b] = cur_uni;
-        }
-        if !any_repl && clear_nu.is_empty() {
-            return false;
-        }
-        if !clear_nu.is_empty() {
-            let f_false = self.bool(false);
-            for id in clear_nu {
-                if let Op::Call(_, ref mut args) = self.insts[id].op {
-                    args[3] = f_false;
-                }
-            }
-        }
-        if any_repl {
-            for inst in &mut self.insts {
-                map_operands(&mut inst.op, |v| resolve(&repl, v));
-            }
-            for blk in &mut self.blocks {
-                if let Some(Term::CondBr(c, t, f)) = blk.term {
-                    blk.term = Some(Term::CondBr(resolve(&repl, c), t, f));
-                }
-            }
-        }
-        true
     }
 
     /// Checks that `rlf_v`, after replacing `dx.op.waveReadLaneFirst(118, arg)`

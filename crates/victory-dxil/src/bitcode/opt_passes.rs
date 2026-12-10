@@ -1203,9 +1203,9 @@ impl Module {
         let dominates = |a: usize, b: usize| tin[a] != 0 && tin[a] <= tin[b] && tout[b] <= tout[a];
 
         // Map each block inside a natural loop to the innermost loop's unique
-        // preheader (if its header has a single non-backedge predecessor that
-        // dominates the header).
-        let mut loop_preheader: Vec<Option<(usize, u32)>> = vec![None; n_blk];
+        // `(preheader, header, depth)` and record each header's full loop body.
+        let mut loop_preheader: Vec<Option<(usize, usize, u32)>> = vec![None; n_blk];
+        let mut hdr_in_loop: HashMap<usize, Vec<bool>> = HashMap::new();
         for &latch in &tree.order {
             for &hdr in successors(self.blocks[latch].term).iter() {
                 if !dominates(hdr, latch) {
@@ -1245,11 +1245,13 @@ impl Module {
                     }
                 }
                 let depth = loop_depth[hdr];
+                let body_entry = hdr_in_loop.entry(hdr).or_insert_with(|| vec![false; n_blk]);
                 for (bi, &inside) in in_loop.iter().enumerate() {
-                    if inside
-                        && loop_preheader[bi].is_none_or(|(_, d)| depth > d)
-                    {
-                        loop_preheader[bi] = Some((pre, depth));
+                    if inside {
+                        body_entry[bi] = true;
+                        if loop_preheader[bi].is_none_or(|(_, _, d)| depth > d) {
+                            loop_preheader[bi] = Some((pre, hdr, depth));
+                        }
                     }
                 }
             }
@@ -1304,6 +1306,7 @@ impl Module {
         struct Chain {
             blk: usize,
             pre: usize,
+            hdr: usize,
             idx: V,
             tail_id: u32,
             default_val: V,
@@ -1312,7 +1315,7 @@ impl Module {
 
         let mut all_chains: Vec<Chain> = Vec::new();
         for &b in &tree.order {
-            let Some((pre, _)) = loop_preheader[b] else {
+            let Some((pre, hdr, _)) = loop_preheader[b] else {
                 continue;
             };
             // Find all `select(idx == k, val_k, prev)` links in block `b`.
@@ -1339,7 +1342,7 @@ impl Module {
                 let Some(&(idx, tail_k, _, _)) = link_info.get(&id) else {
                     continue;
                 };
-                if has_succ.contains(&id) || !(11..=23).contains(&tail_k) {
+                if has_succ.contains(&id) || !(11..=63).contains(&tail_k) {
                     continue;
                 }
                 // Walk backward checking contiguous `k, k-1, ..., 0` and single-use intermediates.
@@ -1384,6 +1387,7 @@ impl Module {
                 all_chains.push(Chain {
                     blk: b,
                     pre,
+                    hdr,
                     idx,
                     tail_id: id,
                     default_val,
@@ -1395,31 +1399,28 @@ impl Module {
             return false;
         }
 
-        // Group chains by `(blk, pre, idx)` and share a single read-only-in-loop
-        // `private_global` array among sibling chains that match a shifted slice
-        // with `<= 4` differing/loop-varying overlay slots.
+        // First cluster chains within each `(blk, pre, hdr, idx)` group into
+        // intra-loop base slices (`<= 4` overlay diffs), then share a single
+        // `private_global` across non-nested sibling loops whose base slices
+        // overlap by >= 50% (storing shared slots once in their LCA dominator
+        // and only per-loop differing slots in each loop's preheader). Keep
+        // total module `private_global` slots `<= 64` so VGPR pressure stays low.
         let i32_ty = self.int(32);
         let i1_ty = self.int(1);
         let zero_i32 = self.i32(0);
-        let umin_ty = self.func_ty(i32_ty, vec![i32_ty, i32_ty, i32_ty]);
-        let V::Func(umin_fn) =
-            self.function("dx.op.binary.i32", umin_ty, Some(Attr::ReadNone), false)
-        else {
-            unreachable!()
-        };
-        let op_umin = self.i32(40);
 
-        struct SharedArr {
-            glob: V,
-            arr_ty: Ty,
+        struct GroupSlice {
+            pre: usize,
+            hdr: usize,
             stored: Vec<V>,
+            /// `(chain_idx, offset_in_stored, overlays)`
+            uses: Vec<(usize, usize, Vec<(u32, V)>)>,
         }
-        let mut arrays: Vec<SharedArr> = Vec::new();
-        // Group indices by `(blk, pre, idx)` while keeping deterministic order.
-        let mut group_order: Vec<(usize, usize, V)> = Vec::new();
-        let mut groups: HashMap<(usize, usize, V), Vec<usize>> = HashMap::new();
+
+        let mut group_order: Vec<(usize, usize, usize, V)> = Vec::new();
+        let mut groups: HashMap<(usize, usize, usize, V), Vec<usize>> = HashMap::new();
         for (ci, ch) in all_chains.iter().enumerate() {
-            let key = (ch.blk, ch.pre, ch.idx);
+            let key = (ch.blk, ch.pre, ch.hdr, ch.idx);
             groups
                 .entry(key)
                 .or_insert_with(|| {
@@ -1429,13 +1430,9 @@ impl Module {
                 .push(ci);
         }
 
-        // Per block: instructions to splice right before `tail_id`.
-        let mut splice_before: HashMap<(usize, u32), Vec<u32>> = HashMap::new();
-        let mut next_glob_id = 0usize;
-
+        let mut slices: Vec<GroupSlice> = Vec::new();
         for key in group_order {
             let mut members = groups.remove(&key).unwrap_or_default();
-            // Process largest chains first so smaller sub-slices share the big array.
             members.sort_by(|&a, &b| {
                 all_chains[b]
                     .elems
@@ -1443,22 +1440,20 @@ impl Module {
                     .cmp(&all_chains[a].elems.len())
                     .then_with(|| all_chains[a].tail_id.cmp(&all_chains[b].tail_id))
             });
-            let mut local_arrays: Vec<usize> = Vec::new();
+            let slice_start = slices.len();
             for ci in members {
                 let ch = &all_chains[ci];
                 let lb = ch.elems.len();
-                // Try to match an existing array in this `(blk, pre, idx)` group.
-                let mut best_match: Option<(usize, usize, Vec<(u32, V)>)> = None;
-                for &ai in &local_arrays {
-                    let arr = &arrays[ai];
-                    let la = arr.stored.len();
+                let mut best: Option<(usize, usize, Vec<(u32, V)>)> = None;
+                for (si, s) in slices.iter().enumerate().skip(slice_start) {
+                    let la = s.stored.len();
                     if lb > la {
                         continue;
                     }
                     for off in 0..=(la - lb) {
                         let mut diffs = Vec::new();
                         for k in 0..lb {
-                            if ch.elems[k] != arr.stored[off + k] {
+                            if ch.elems[k] != s.stored[off + k] {
                                 diffs.push((k as u32, ch.elems[k]));
                                 if diffs.len() > 4 {
                                     break;
@@ -1466,23 +1461,17 @@ impl Module {
                             }
                         }
                         if diffs.len() <= 4
-                            && best_match
+                            && best
                                 .as_ref()
                                 .is_none_or(|(_, _, prev)| diffs.len() < prev.len())
                         {
-                            best_match = Some((ai, off, diffs));
+                            best = Some((si, off, diffs));
                         }
                     }
                 }
-                let (ai, off, overlays) = if let Some(m) = best_match {
-                    m
+                if let Some((si, off, diffs)) = best {
+                    slices[si].uses.push((ci, off, diffs));
                 } else {
-                    // Create a fresh `private_global [lb x i32]` populated in `ch.pre`.
-                    let arr_ty = self.array(lb as u32, i32_ty);
-                    let undef_arr = self.undef(arr_ty);
-                    let gname = format!("__movrel_{next_glob_id}");
-                    next_glob_id += 1;
-                    let glob = self.private_global(&gname, undef_arr);
                     let mut stored = Vec::with_capacity(lb);
                     let mut overlays = Vec::new();
                     for (k, &v) in ch.elems.iter().enumerate() {
@@ -1493,57 +1482,221 @@ impl Module {
                             overlays.push((k as u32, v));
                         }
                     }
-                    for (k, &sv) in stored.iter().enumerate() {
-                        let kk = self.i32(k as u32);
-                        let gep = self.element(ch.pre, glob, kk);
-                        self.store(ch.pre, gep, sv);
-                    }
-                    let ai = arrays.len();
-                    arrays.push(SharedArr {
-                        glob,
-                        arr_ty,
+                    slices.push(GroupSlice {
+                        pre: ch.pre,
+                        hdr: ch.hdr,
                         stored,
+                        uses: vec![(ci, 0, overlays)],
                     });
-                    local_arrays.push(ai);
-                    (ai, 0usize, overlays)
-                };
-
-                let glob = arrays[ai].glob;
-                let arr_ty = arrays[ai].arr_ty;
-                let ptr_i32 = self.ptr_in(i32_ty, 0);
-                let max_k = self.i32((lb - 1) as u32);
-                let koff = (off != 0).then(|| self.i32(off as u32));
-                let overlay_ks: Vec<(V, V)> = overlays
-                    .into_iter()
-                    .map(|(k, ov)| (self.i32(k), ov))
-                    .collect();
-                let klen = self.i32(lb as u32);
-                let mut emitted = Vec::new();
-                let mut push_inst = |ty: Ty, op: Op| -> V {
-                    let id = self.insts.len() as u32;
-                    self.insts.push(Inst {
-                        ty,
-                        op,
-                        flags: 0,
-                        precise: false,
-                    });
-                    emitted.push(id);
-                    V::Inst(id)
-                };
-                let clamped = push_inst(i32_ty, Op::Call(umin_fn, vec![op_umin, ch.idx, max_k]));
-                let arr_idx = match koff {
-                    None => clamped,
-                    Some(ko) => push_inst(i32_ty, Op::Bin(Bin::Add, clamped, ko)),
-                };
-                let gep = push_inst(ptr_i32, Op::Gep(arr_ty, glob, vec![zero_i32, arr_idx]));
-                let mut val = push_inst(i32_ty, Op::Load(gep));
-                for (kk, ov) in overlay_ks {
-                    let eq = push_inst(i1_ty, Op::Cmp(pred::EQ, ch.idx, kk));
-                    val = push_inst(i32_ty, Op::Select(eq, ov, val));
                 }
-                let in_range = push_inst(i1_ty, Op::Cmp(pred::IULT, ch.idx, klen));
-                self.insts[ch.tail_id as usize].op = Op::Select(in_range, val, ch.default_val);
-                splice_before.insert((ch.blk, ch.tail_id), emitted);
+            }
+        }
+
+        // Cluster `GroupSlice`s across non-nested sibling loops that share >= 50%
+        // identical preheader values (e.g. `764ca63d`'s 4 frustum-cull loops).
+        let mut slice_order: Vec<usize> = (0..slices.len()).collect();
+        slice_order.sort_by(|&a, &b| {
+            slices[b]
+                .stored
+                .len()
+                .cmp(&slices[a].stored.len())
+                .then_with(|| a.cmp(&b))
+        });
+
+        struct Cluster {
+            base_len: usize,
+            members: Vec<(usize, usize)>,
+        }
+        let mut clusters: Vec<Cluster> = Vec::new();
+        let loops_disjoint = |h1: usize, h2: usize| -> bool {
+            h1 != h2
+                && !hdr_in_loop.get(&h1).is_some_and(|m| m[h2])
+                && !hdr_in_loop.get(&h2).is_some_and(|m| m[h1])
+        };
+        for si in slice_order {
+            let s = &slices[si];
+            let lb = s.stored.len();
+            let mut joined = None;
+            for (cli, cl) in clusters.iter().enumerate() {
+                if lb > cl.base_len {
+                    continue;
+                }
+                if !cl
+                    .members
+                    .iter()
+                    .all(|&(other_si, _)| loops_disjoint(slices[other_si].hdr, s.hdr))
+                {
+                    continue;
+                }
+                let ref_s = &slices[cl.members[0].0];
+                let la = cl.base_len;
+                let mut best_off: Option<(usize, usize)> = None;
+                for off in 0..=(la - lb) {
+                    let matches = (0..lb)
+                        .filter(|&k| s.stored[k] == ref_s.stored[off + k])
+                        .count();
+                    if matches * 2 >= lb
+                        && lb - matches <= 16
+                        && best_off.is_none_or(|(_, bm)| matches > bm)
+                    {
+                        best_off = Some((off, matches));
+                    }
+                }
+                if let Some((off, _)) = best_off {
+                    joined = Some((cli, off));
+                    break;
+                }
+            }
+            if let Some((cli, off)) = joined {
+                clusters[cli].members.push((si, off));
+            } else {
+                clusters.push(Cluster {
+                    base_len: lb,
+                    members: vec![(si, 0)],
+                });
+            }
+        }
+
+        let cluster_score = |cl: &Cluster| -> (usize, usize) {
+            let chains: usize = cl.members.iter().map(|&(si, _)| slices[si].uses.len()).sum();
+            let selects: usize = cl
+                .members
+                .iter()
+                .flat_map(|&(si, _)| slices[si].uses.iter())
+                .map(|&(ci, _, _)| all_chains[ci].elems.len())
+                .sum();
+            (chains, selects)
+        };
+        clusters.sort_by(|a, b| cluster_score(b).1.cmp(&cluster_score(a).1));
+
+        let dom_lca = |mut a: usize, b: usize| -> usize {
+            while !dominates(a, b) {
+                let p = tree.idom[a];
+                if p == usize::MAX || p == a {
+                    return 0;
+                }
+                a = p;
+            }
+            a
+        };
+
+        let mut total_slots = 0usize;
+        let mut accepted: Vec<Cluster> = Vec::new();
+        for cl in clusters {
+            let (chains, _) = cluster_score(&cl);
+            if cl.base_len > 24 && chains < 2 {
+                continue;
+            }
+            if total_slots + cl.base_len > 64 {
+                continue;
+            }
+            total_slots += cl.base_len;
+            accepted.push(cl);
+        }
+        if accepted.is_empty() {
+            return false;
+        }
+
+        let umin_ty = self.func_ty(i32_ty, vec![i32_ty, i32_ty, i32_ty]);
+        let V::Func(umin_fn) =
+            self.function("dx.op.binary.i32", umin_ty, Some(Attr::ReadNone), false)
+        else {
+            unreachable!()
+        };
+        let op_umin = self.i32(40);
+        let ptr_i32 = self.ptr_in(i32_ty, 0);
+
+        let mut splice_before: HashMap<(usize, u32), Vec<u32>> = HashMap::new();
+        let mut next_glob_id = 0usize;
+
+        for cl in accepted {
+            let arr_ty = self.array(cl.base_len as u32, i32_ty);
+            let undef_arr = self.undef(arr_ty);
+            let gname = format!("__movrel_{next_glob_id}");
+            next_glob_id += 1;
+            let glob = self.private_global(&gname, undef_arr);
+
+            let mut common_dom = slices[cl.members[0].0].pre;
+            for &(si, _) in cl.members.iter().skip(1) {
+                common_dom = dom_lca(common_dom, slices[si].pre);
+            }
+
+            let mut is_immutable = vec![false; cl.base_len];
+            for (k, imm) in is_immutable.iter_mut().enumerate() {
+                let mut val: Option<V> = None;
+                let mut same = true;
+                for &(si, off) in &cl.members {
+                    let s = &slices[si];
+                    if k >= off && k < off + s.stored.len() {
+                        let v = s.stored[k - off];
+                        match val {
+                            None => val = Some(v),
+                            Some(prev) if prev == v => {}
+                            Some(_) => {
+                                same = false;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if same
+                    && let Some(v) = val
+                    && is_in_pre(v, common_dom)
+                {
+                    let kk = self.i32(k as u32);
+                    let gep = self.element(common_dom, glob, kk);
+                    self.store(common_dom, gep, v);
+                    *imm = true;
+                }
+            }
+            for &(si, off) in &cl.members {
+                let s = &slices[si];
+                for (j, &sv) in s.stored.iter().enumerate() {
+                    let k = off + j;
+                    if !is_immutable[k] {
+                        let kk = self.i32(k as u32);
+                        let gep = self.element(s.pre, glob, kk);
+                        self.store(s.pre, gep, sv);
+                    }
+                }
+                for &(ci, sub_off, ref overlays) in &s.uses {
+                    let ch = &all_chains[ci];
+                    let lb = ch.elems.len();
+                    let total_off = off + sub_off;
+                    let max_k = self.i32((lb - 1) as u32);
+                    let koff = (total_off != 0).then(|| self.i32(total_off as u32));
+                    let overlay_ks: Vec<(V, V)> = overlays
+                        .iter()
+                        .map(|&(k, ov)| (self.i32(k), ov))
+                        .collect();
+                    let klen = self.i32(lb as u32);
+                    let mut emitted = Vec::new();
+                    let mut push_inst = |ty: Ty, op: Op| -> V {
+                        let id = self.insts.len() as u32;
+                        self.insts.push(Inst {
+                            ty,
+                            op,
+                            flags: 0,
+                            precise: false,
+                        });
+                        emitted.push(id);
+                        V::Inst(id)
+                    };
+                    let clamped = push_inst(i32_ty, Op::Call(umin_fn, vec![op_umin, ch.idx, max_k]));
+                    let arr_idx = match koff {
+                        None => clamped,
+                        Some(ko) => push_inst(i32_ty, Op::Bin(Bin::Add, clamped, ko)),
+                    };
+                    let gep = push_inst(ptr_i32, Op::Gep(arr_ty, glob, vec![zero_i32, arr_idx]));
+                    let mut val = push_inst(i32_ty, Op::Load(gep));
+                    for (kk, ov) in overlay_ks {
+                        let eq = push_inst(i1_ty, Op::Cmp(pred::EQ, ch.idx, kk));
+                        val = push_inst(i32_ty, Op::Select(eq, ov, val));
+                    }
+                    let in_range = push_inst(i1_ty, Op::Cmp(pred::IULT, ch.idx, klen));
+                    self.insts[ch.tail_id as usize].op = Op::Select(in_range, val, ch.default_val);
+                    splice_before.insert((ch.blk, ch.tail_id), emitted);
+                }
             }
         }
 
@@ -2021,6 +2174,7 @@ impl Module {
                 .any(|(j, &(oh, _, _))| j != idx && oh != h && in_loop[oh]);
             if (has_inner && body_insts >= 80 && mem_ops >= 2)
                 || (body_insts >= 90 && mem_ops >= 3)
+                || body_insts >= 150
             {
                 if !self.blocks[latch].no_unroll {
                     self.blocks[latch].no_unroll = true;
@@ -2083,6 +2237,830 @@ impl Module {
                     changed = true;
                 }
             }
+        }
+        changed
+    }
+
+    /// Eliminates `dx.op.waveReadLaneFirst.*(v)` and pixel helper-lane wrappers
+    /// `select(isHelperLane(), x, waveReadLaneFirst(x))` when `v`/`x` is provably
+    /// wave-uniform at that point (including across nested `WaveActive*`-seeded
+    /// natural-loop PHIs whose divergent interior branches reconverge cleanly via
+    /// post-dominance before any exit), and clears `nonUniformIndex` on
+    /// `dx.op.createHandleFromHeap` when its index is provably wave-uniform.
+    pub(super) fn fold_uniform_wave_reads(&mut self) -> bool {
+        if self.blocks.is_empty() {
+            return false;
+        }
+        let global_uni = self.wave_uniform_set();
+        let tree = self.dominator_tree();
+        let n = self.blocks.len();
+        let mut rpo_pos = vec![usize::MAX; n];
+        for (pos, &b) in tree.order.iter().enumerate() {
+            rpo_pos[b] = pos;
+        }
+        let mut reducible = true;
+        let mut loop_membership: Vec<Vec<usize>> = vec![Vec::new(); n];
+        let mut loop_by_hdr: HashMap<usize, Vec<bool>> = HashMap::new();
+        let mut loop_id = 0usize;
+        for &b in &tree.order {
+            for &s in successors(self.blocks[b].term).iter() {
+                if s >= n || rpo_pos[s] == usize::MAX {
+                    continue;
+                }
+                if rpo_pos[s] <= rpo_pos[b] {
+                    if !Self::dominates(&tree.idom, s, b) {
+                        reducible = false;
+                        break;
+                    }
+                    let mut in_loop = vec![false; n];
+                    in_loop[s] = true;
+                    let mut work = Vec::new();
+                    if b != s {
+                        in_loop[b] = true;
+                        work.push(b);
+                    }
+                    while let Some(cur) = work.pop() {
+                        for &p in &tree.preds[cur] {
+                            if p < n && !in_loop[p] && Self::dominates(&tree.idom, s, p) {
+                                in_loop[p] = true;
+                                work.push(p);
+                            }
+                        }
+                    }
+                    let entry = loop_by_hdr.entry(s).or_insert_with(|| vec![false; n]);
+                    for (blk_i, &inside) in in_loop.iter().enumerate() {
+                        if inside {
+                            loop_membership[blk_i].push(loop_id);
+                            entry[blk_i] = true;
+                        }
+                    }
+                    loop_id += 1;
+                }
+            }
+            if !reducible {
+                break;
+            }
+        }
+        let is_helper_lane = |v: V| -> bool {
+            let V::Inst(i) = v else { return false };
+            matches!(
+                &self.insts[i as usize].op,
+                Op::Call(f, _) if self.funcs.get(*f as usize).is_some_and(|fn_| fn_.name == "dx.op.isHelperLane.i1")
+            )
+        };
+        let rlf_arg = |v: V| -> Option<V> {
+            let V::Inst(i) = v else { return None };
+            let Op::Call(f, args) = &self.insts[i as usize].op else {
+                return None;
+            };
+            let fn_ = self.funcs.get(*f as usize)?;
+            if fn_.name.starts_with("dx.op.waveReadLaneFirst.")
+                && args.first().is_some_and(|&op| self.int_k(op) == Some((32, 118)))
+            {
+                args.get(1).copied()
+            } else {
+                None
+            }
+        };
+        let inst_propagates_uni = |id: u32, is_u: &dyn Fn(V) -> bool| -> bool {
+            match &self.insts[id as usize].op {
+                Op::Bin(_, a, b) | Op::Cmp(_, a, b) => is_u(*a) && is_u(*b),
+                Op::Cast(_, v) | Op::Extract(v, _) => is_u(*v),
+                Op::Select(c, t, f) => {
+                    if is_u(*c) && is_u(*t) && is_u(*f) {
+                        true
+                    } else if is_helper_lane(*c) {
+                        (rlf_arg(*f) == Some(*t) && is_u(*t))
+                            || (rlf_arg(*t) == Some(*f) && is_u(*f))
+                    } else {
+                        false
+                    }
+                }
+                Op::Gep(_, base, idx) => is_u(*base) && idx.iter().all(|&v| is_u(v)),
+                Op::Load(ptr) => {
+                    is_u(*ptr) && {
+                        let mut cur = *ptr;
+                        for _ in 0..4 {
+                            match cur {
+                                V::Inst(j) => match &self.insts[j as usize].op {
+                                    Op::Gep(_, base, _) | Op::Cast(Cast::Bitcast, base) => cur = *base,
+                                    _ => break,
+                                },
+                                _ => break,
+                            }
+                        }
+                        matches!(cur, V::Global(g) if {
+                            let gl = &self.globals[g as usize];
+                            gl.init.is_some() && !gl.writable
+                        })
+                    }
+                }
+                Op::Call(f, args) => {
+                    let Some(func) = self.funcs.get(*f as usize) else {
+                        return false;
+                    };
+                    let name = func.name.as_str();
+                    let short = name.strip_prefix("dx.op.").unwrap_or(name);
+                    if short.starts_with("groupId.")
+                        || short.starts_with("waveReadLaneFirst.")
+                        || short.starts_with("waveActiveAllEqual.")
+                        || short.starts_with("waveActiveOp.")
+                        || short.starts_with("waveActiveBit.")
+                        || short == "waveAnyTrue"
+                        || short == "waveAllTrue"
+                        || short == "waveActiveBallot"
+                    {
+                        true
+                    } else if short.starts_with("waveReadLaneAt.") {
+                        args.get(2).is_some_and(|&lane| is_u(lane))
+                    } else if short == "createHandleFromBinding" {
+                        args.get(3).is_none_or(|&nu| self.int_k(nu) == Some((1, 0)))
+                            && args.get(2).is_none_or(|&idx| is_u(idx))
+                    } else if name == "dx.op.createHandleFromHeap" {
+                        args.get(1).is_some_and(|&idx| is_u(idx))
+                    } else if short == "annotateHandle" {
+                        args.get(1).is_some_and(|&h| is_u(h))
+                    } else if short == "getDimensions" {
+                        args.get(1).is_some_and(|&h| is_u(h))
+                            && args.get(2).is_none_or(|&mip| {
+                                matches!(mip, V::Const(c) if matches!(self.consts[c as usize].1, Const::Undef))
+                                    || is_u(mip)
+                            })
+                    } else if short.starts_with("cbufferLoadLegacy.") {
+                        args.get(1).is_some_and(|&h| is_u(h))
+                            && args.get(2).is_some_and(|&row| is_u(row))
+                    } else if short.starts_with("rawBufferLoad.") || short.starts_with("bufferLoad.") {
+                        self.raw_srv_key(id, 0).is_some()
+                            && args.get(1).is_some_and(|&h| is_u(h))
+                            && args.get(2).is_some_and(|&idx| is_u(idx))
+                            && args.get(3).is_none_or(|&off| {
+                                matches!(
+                                    off,
+                                    V::Const(c) if matches!(self.consts[c as usize].1, Const::Undef)
+                                ) || is_u(off)
+                            })
+                    } else if short.starts_with("textureLoad.")
+                        || short.starts_with("sampleLevel.")
+                        || short.starts_with("sampleCmpLevelZero.")
+                    {
+                        self.tex_srv_key(id, 0).is_some()
+                            && args.iter().skip(1).all(|&a| {
+                                matches!(a, V::Const(c) if matches!(self.consts[c as usize].1, Const::Undef))
+                                    || is_u(a)
+                            })
+                    } else if short.starts_with("unary.")
+                        || short.starts_with("unaryBits.")
+                        || short.starts_with("binary.")
+                        || short.starts_with("tertiary.")
+                        || short.starts_with("isSpecialFloat.")
+                        || short == "legacyF16ToF32"
+                        || short == "legacyF32ToF16"
+                        || short == "fdot2"
+                        || short.starts_with("dot")
+                    {
+                        args.iter().skip(1).all(|&a| is_u(a))
+                    } else {
+                        false
+                    }
+                }
+                _ => false,
+            }
+        };
+
+        // Checks that every active lane at `stop` either all take the edge out
+        // of `pred` together or none do: `pred`'s own branch must be uniform,
+        // and any divergent branch `x` in the backward slice `stop..pred` must
+        // strictly post-dominate-reconverge at an interior block `m` (`!= stop`)
+        // before any path from `x` can reach `pred`'s exit, leave the slice, or
+        // loop back to `stop`.
+        let edge_ctrl_uniform = |stop: usize, pred: usize, is_u: &dyn Fn(V) -> bool| -> bool {
+            if pred >= n || stop >= n || tree.idom[pred] == usize::MAX {
+                return false;
+            }
+            if matches!(self.blocks[pred].term, Some(Term::CondBr(c, _, _)) if !is_u(c)) {
+                return false;
+            }
+            if stop == pred {
+                return true;
+            }
+            let mut idx_of = vec![usize::MAX; n];
+            let mut region = Vec::new();
+            let mut stack = vec![pred];
+            idx_of[pred] = 0;
+            region.push(pred);
+            while let Some(x) = stack.pop() {
+                if x == stop {
+                    continue;
+                }
+                if x == 0 {
+                    return false;
+                }
+                for &p in &tree.preds[x] {
+                    if p < n && idx_of[p] == usize::MAX {
+                        idx_of[p] = region.len();
+                        region.push(p);
+                        stack.push(p);
+                    }
+                }
+            }
+            if idx_of[stop] == usize::MAX {
+                return false;
+            }
+            let k = region.len();
+            let mut div_nodes: Vec<usize> = Vec::new();
+            for (i, &u) in region.iter().enumerate() {
+                if u == pred {
+                    continue;
+                }
+                if let Some(Term::CondBr(c, _, _)) = self.blocks[u].term
+                    && !is_u(c)
+                {
+                    div_nodes.push(i);
+                }
+            }
+            if div_nodes.is_empty() {
+                return true;
+            }
+            // Build cut graph: `k = EXIT_PRED`, `k + 1 = EXIT_OUT`, `k + 2 = EXIT_ROOT`.
+            let exit_pred = k;
+            let exit_out = k + 1;
+            let exit_root = k + 2;
+            let total = k + 3;
+            let mut fwd: Vec<Vec<usize>> = vec![Vec::new(); total];
+            let mut rev: Vec<Vec<usize>> = vec![Vec::new(); total];
+            fwd[exit_pred].push(exit_root);
+            rev[exit_root].push(exit_pred);
+            fwd[exit_out].push(exit_root);
+            rev[exit_root].push(exit_out);
+            for (i, &u) in region.iter().enumerate() {
+                if u == pred {
+                    fwd[i].push(exit_pred);
+                    rev[exit_pred].push(i);
+                } else {
+                    let succs = successors(self.blocks[u].term);
+                    if succs.is_empty() {
+                        fwd[i].push(exit_out);
+                        rev[exit_out].push(i);
+                    } else {
+                        for &s in succs.iter() {
+                            let tgt = if s < n && idx_of[s] != usize::MAX && s != stop {
+                                idx_of[s]
+                            } else {
+                                exit_out
+                            };
+                            if !fwd[i].contains(&tgt) {
+                                fwd[i].push(tgt);
+                                rev[tgt].push(i);
+                            }
+                        }
+                    }
+                }
+            }
+            // Reverse-graph DFS from `exit_root` to obtain RPO for Cooper-Harvey-Kennedy ipdom.
+            let mut seen = vec![false; total];
+            let mut post = Vec::with_capacity(total);
+            let mut dfs_stk: Vec<(usize, usize)> = vec![(exit_root, 0)];
+            seen[exit_root] = true;
+            while let Some((u, next_i)) = dfs_stk.pop() {
+                if next_i < rev[u].len() {
+                    let v = rev[u][next_i];
+                    dfs_stk.push((u, next_i + 1));
+                    if !seen[v] {
+                        seen[v] = true;
+                        dfs_stk.push((v, 0));
+                    }
+                } else {
+                    post.push(u);
+                }
+            }
+            post.reverse();
+            let mut rev_rpo_pos = vec![usize::MAX; total];
+            for (pos, &u) in post.iter().enumerate() {
+                rev_rpo_pos[u] = pos;
+            }
+            let mut ipdom = vec![usize::MAX; total];
+            ipdom[exit_root] = exit_root;
+            let intersect = |mut a: usize, mut b: usize, ipdom: &[usize]| -> usize {
+                while a != b {
+                    while rev_rpo_pos[a] > rev_rpo_pos[b] {
+                        a = ipdom[a];
+                    }
+                    while rev_rpo_pos[b] > rev_rpo_pos[a] {
+                        b = ipdom[b];
+                    }
+                }
+                a
+            };
+            let mut changed_pd = true;
+            while changed_pd {
+                changed_pd = false;
+                for &u in &post {
+                    if u == exit_root {
+                        continue;
+                    }
+                    let mut new_pd = usize::MAX;
+                    for &s in &fwd[u] {
+                        if ipdom[s] != usize::MAX {
+                            new_pd = if new_pd == usize::MAX {
+                                s
+                            } else {
+                                intersect(new_pd, s, &ipdom)
+                            };
+                        }
+                    }
+                    if new_pd != ipdom[u] {
+                        ipdom[u] = new_pd;
+                        changed_pd = true;
+                    }
+                }
+            }
+            for i in div_nodes {
+                let m = ipdom[i];
+                if m >= k || region[m] == stop {
+                    return false;
+                }
+                if !fwd[i].iter().all(|&s| s < k && ipdom[s] != usize::MAX) {
+                    return false;
+                }
+            }
+            true
+        };
+
+        let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
+        let mut clear_nu: Vec<usize> = Vec::new();
+        let mut any_repl = false;
+        let mut local_uni: Vec<HashSet<u32>> = vec![HashSet::new(); n];
+
+        for &b in &tree.order {
+            let can_inherit = reducible && b != 0 && {
+                let p = tree.idom[b];
+                p < n
+                    && loop_membership[p]
+                        .iter()
+                        .all(|l| loop_membership[b].contains(l))
+            };
+            let mut cur_uni = if can_inherit {
+                local_uni[tree.idom[b]].clone()
+            } else {
+                HashSet::new()
+            };
+
+            // Solve uniform loop PHIs via optimistic greatest-fixpoint across
+            // `b`'s entire natural loop (including nested inner loops).
+            if can_inherit
+                && let Some(in_loop) = loop_by_hdr.get(&b)
+                && !self.blocks[b].phis.is_empty()
+            {
+                let mut non_back_preds: Vec<usize> = Vec::new();
+                let mut back_preds: Vec<usize> = Vec::new();
+                for &p in &tree.preds[b] {
+                    if p < n && Self::dominates(&tree.idom, b, p) {
+                        back_preds.push(p);
+                    } else if p < n {
+                        non_back_preds.push(p);
+                    }
+                }
+                if non_back_preds.len() == 1 && !back_preds.is_empty() {
+                    let pre = non_back_preds[0];
+                    if pre == tree.idom[b] {
+                        let loop_rpo: Vec<usize> = tree
+                            .order
+                            .iter()
+                            .copied()
+                            .filter(|&x| in_loop[x])
+                            .collect();
+                        let mut cand_phis: Vec<(usize, u32)> = Vec::new();
+                        let mut has_hdr_cand = false;
+                        for &lb in &loop_rpo {
+                            for &pid in &self.blocks[lb].phis {
+                                let Op::Phi(inc) = &self.insts[pid as usize].op else {
+                                    continue;
+                                };
+                                if lb == b {
+                                    let entry_ok = inc.iter().any(|&(v, from)| {
+                                        from == pre
+                                            && match v {
+                                                V::Const(_) | V::Global(_) | V::Func(_) => true,
+                                                V::Inst(u) => {
+                                                    global_uni[u as usize] || cur_uni.contains(&u)
+                                                }
+                                            }
+                                    });
+                                    if entry_ok {
+                                        cand_phis.push((lb, pid));
+                                        has_hdr_cand = true;
+                                    }
+                                } else {
+                                    cand_phis.push((lb, pid));
+                                }
+                            }
+                        }
+                        if has_hdr_cand {
+                            loop {
+                                let mut u_loop: HashSet<u32> = cur_uni.clone();
+                                for &(_, pid) in &cand_phis {
+                                    u_loop.insert(pid);
+                                }
+                                for &lb in &loop_rpo {
+                                    for &id in &self.blocks[lb].body {
+                                        let is_u = |v: V| match v {
+                                            V::Const(_) | V::Global(_) | V::Func(_) => true,
+                                            V::Inst(u) => {
+                                                global_uni[u as usize] || u_loop.contains(&u)
+                                            }
+                                        };
+                                        if inst_propagates_uni(id, &is_u) {
+                                            u_loop.insert(id);
+                                        }
+                                    }
+                                }
+                                let is_u_final = |v: V| match v {
+                                    V::Const(_) | V::Global(_) | V::Func(_) => true,
+                                    V::Inst(u) => global_uni[u as usize] || u_loop.contains(&u),
+                                };
+                                let outer_back_ok = back_preds
+                                    .iter()
+                                    .all(|&latch| edge_ctrl_uniform(b, latch, &is_u_final));
+                                if !outer_back_ok {
+                                    cand_phis.clear();
+                                    break;
+                                }
+                                let mut ctrl_cache: HashMap<(usize, usize), bool> = HashMap::new();
+                                let prev_len = cand_phis.len();
+                                cand_phis.retain(|&(lb, pid)| {
+                                    let Op::Phi(inc) = &self.insts[pid as usize].op else {
+                                        return false;
+                                    };
+                                    if lb == b {
+                                        inc.iter().all(|&(v, from)| from == pre || is_u_final(v))
+                                    } else {
+                                        inc.iter().all(|&(v, pred)| {
+                                            if !is_u_final(v) || pred >= n || !in_loop[pred] {
+                                                return false;
+                                            }
+                                            let stop = if Self::dominates(&tree.idom, lb, pred) {
+                                                lb
+                                            } else {
+                                                tree.idom[lb]
+                                            };
+                                            *ctrl_cache
+                                                .entry((stop, pred))
+                                                .or_insert_with(|| {
+                                                    edge_ctrl_uniform(stop, pred, &is_u_final)
+                                                })
+                                        })
+                                    }
+                                });
+                                if cand_phis.len() == prev_len
+                                    || !cand_phis.iter().any(|&(lb, _)| lb == b)
+                                {
+                                    break;
+                                }
+                            }
+                            for (lb, pid) in cand_phis {
+                                if lb == b {
+                                    cur_uni.insert(pid);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            for &id in &self.blocks[b].body {
+                let is_u = |repl: &[Option<V>], v: V, local: &HashSet<u32>| {
+                    let v = resolve(repl, v);
+                    match v {
+                        V::Const(_) | V::Global(_) | V::Func(_) => true,
+                        V::Inst(u) => global_uni[u as usize] || local.contains(&u),
+                    }
+                };
+                match &self.insts[id as usize].op {
+                    Op::Select(c, t, f) => {
+                        let rt = resolve(&repl, *t);
+                        let rf = resolve(&repl, *f);
+                        if rt == rf {
+                            repl[id as usize] = Some(rt);
+                            any_repl = true;
+                            if is_u(&repl, rt, &cur_uni) {
+                                cur_uni.insert(id);
+                            }
+                        } else if is_helper_lane(*c)
+                            && ((rlf_arg(*f).map(|a| resolve(&repl, a)) == Some(rt)
+                                && is_u(&repl, rt, &cur_uni))
+                                || (rlf_arg(*t).map(|a| resolve(&repl, a)) == Some(rf)
+                                    && is_u(&repl, rf, &cur_uni)))
+                        {
+                            let x = if rlf_arg(*f).map(|a| resolve(&repl, a)) == Some(rt) {
+                                rt
+                            } else {
+                                rf
+                            };
+                            repl[id as usize] = Some(x);
+                            any_repl = true;
+                            cur_uni.insert(id);
+                        } else if is_u(&repl, *c, &cur_uni)
+                            && is_u(&repl, *t, &cur_uni)
+                            && is_u(&repl, *f, &cur_uni)
+                        {
+                            cur_uni.insert(id);
+                        }
+                    }
+                    Op::Call(f, args) => {
+                        let Some(func) = self.funcs.get(*f as usize) else {
+                            continue;
+                        };
+                        let name = func.name.as_str();
+                        let short = name.strip_prefix("dx.op.").unwrap_or(name);
+                        if short == "discard" {
+                            // Surviving lanes remain uniform for already-computed values.
+                        } else if name.starts_with("dx.op.waveReadLaneFirst.")
+                            && args.first().is_some_and(|&op| self.int_k(op) == Some((32, 118)))
+                        {
+                            if let Some(&arg) = args.get(1)
+                                && is_u(&repl, arg, &cur_uni)
+                            {
+                                repl[id as usize] = Some(resolve(&repl, arg));
+                                any_repl = true;
+                            }
+                            cur_uni.insert(id);
+                        } else if name == "dx.op.createHandleFromHeap" {
+                            if let Some(&idx) = args.get(1)
+                                && is_u(&repl, idx, &cur_uni)
+                            {
+                                if args
+                                    .get(3)
+                                    .is_some_and(|&nu| self.int_k(nu) == Some((1, 1)))
+                                {
+                                    clear_nu.push(id as usize);
+                                }
+                                cur_uni.insert(id);
+                            }
+                        } else {
+                            let u_fn = |v: V| is_u(&repl, v, &cur_uni);
+                            if inst_propagates_uni(id, &u_fn) {
+                                cur_uni.insert(id);
+                            }
+                        }
+                    }
+                    _ => {
+                        let u_fn = |v: V| is_u(&repl, v, &cur_uni);
+                        if inst_propagates_uni(id, &u_fn) {
+                            cur_uni.insert(id);
+                        }
+                    }
+                }
+            }
+            local_uni[b] = cur_uni;
+        }
+        if !any_repl && clear_nu.is_empty() {
+            return false;
+        }
+        if !clear_nu.is_empty() {
+            let f_false = self.bool(false);
+            for id in clear_nu {
+                if let Op::Call(_, ref mut args) = self.insts[id].op {
+                    args[3] = f_false;
+                }
+            }
+        }
+        if any_repl {
+            for inst in &mut self.insts {
+                map_operands(&mut inst.op, |v| resolve(&repl, v));
+            }
+            for blk in &mut self.blocks {
+                if let Some(Term::CondBr(c, t, f)) = blk.term {
+                    blk.term = Some(Term::CondBr(resolve(&repl, c), t, f));
+                }
+            }
+        }
+        true
+    }
+
+    /// Blocks `amdxc64`'s speculative LLVM `LICM` from hoisting dozens of cold
+    /// constant-offset `rawBufferLoad`s out of huge compute loops (which overflows
+    /// RDNA4's 104-SGPR budget, causing 100-300 `v_writelane`/`v_readlane` SGPR
+    /// spills into VGPRs and dozens of preheader `s_wait_kmcnt 0` stalls).
+    ///
+    /// Adds a provably-zero loop-dependent scalar `zext(icmp eq (groupId + 0xFFFF0000),
+    /// (waveReadLaneFirst(iter_phi) & 0xFFFF))` (guaranteed `0` since D3D12 `groupId < 65536`)
+    /// so `amdxc64` keeps each cold load in its branch and folds the constant offset directly
+    /// into `s_buffer_load ... offset:k` without `s_cselect` bloat.
+    pub(super) fn prevent_cold_loop_licm(&mut self) -> bool {
+        let n_blk = self.blocks.len();
+        if n_blk < 32 || self.threads.is_none() {
+            return false;
+        }
+        let Some(gid) = self.blocks[0].body.iter().copied().find(|&id| {
+            matches!(
+                &self.insts[id as usize].op,
+                Op::Call(f, _) if self.funcs.get(*f as usize).is_some_and(|fn_| fn_.name == "dx.op.groupId.i32")
+            )
+        }) else {
+            return false;
+        };
+        let tree = self.dominator_tree();
+        let (tin, tout, _, _) = self.dfs_and_loop_depths(&tree);
+        let dominates = |a: usize, b: usize| tin[a] != 0 && tin[a] <= tin[b] && tout[b] <= tout[a];
+        let mut hdr_order: Vec<usize> = Vec::new();
+        let mut by_hdr: HashMap<usize, (Vec<bool>, Vec<usize>)> = HashMap::new();
+        for &latch in &tree.order {
+            for &h in successors(self.blocks[latch].term).iter() {
+                if !dominates(h, latch) {
+                    continue;
+                }
+                let (entry, latches) = by_hdr.entry(h).or_insert_with(|| {
+                    hdr_order.push(h);
+                    (vec![false; n_blk], Vec::new())
+                });
+                if !latches.contains(&latch) {
+                    latches.push(latch);
+                }
+                entry[h] = true;
+                let mut w = Vec::new();
+                if latch != h && !entry[latch] {
+                    entry[latch] = true;
+                    w.push(latch);
+                }
+                while let Some(cur) = w.pop() {
+                    for &p in &tree.preds[cur] {
+                        if !entry[p] && dominates(h, p) {
+                            entry[p] = true;
+                            w.push(p);
+                        }
+                    }
+                }
+            }
+        }
+        if hdr_order.is_empty() {
+            return false;
+        }
+        let global_uni = self.wave_uniform_set();
+        let i32_ty = self.int(32);
+        let i1_ty = self.int(1);
+        let mut gid_hi: Option<V> = None;
+        let mut rlf_fn: Option<u32> = None;
+        let mut touched_loads: HashSet<u32> = HashSet::new();
+        let mut changed = false;
+
+        hdr_order.sort_by_key(|&h| tin[h]);
+        for h in hdr_order {
+            let (in_loop, latches) = &by_hdr[&h];
+            let loop_blks = in_loop.iter().filter(|&&x| x).count();
+            if loop_blks < 32 {
+                continue;
+            }
+            let Some(iter_phi) = self.blocks[h]
+                .phis
+                .iter()
+                .copied()
+                .find(|&p| self.int_bits(self.insts[p as usize].ty) == Some(32))
+            else {
+                continue;
+            };
+            let mut uniq: HashSet<(V, u64, V)> = HashSet::new();
+            let mut targets: Vec<(usize, u32, V)> = Vec::new();
+            for (b, &inside) in in_loop.iter().enumerate() {
+                if !inside || b == h || latches.iter().all(|&l| dominates(b, l)) {
+                    continue;
+                }
+                for &id in &self.blocks[b].body {
+                    if touched_loads.contains(&id) {
+                        continue;
+                    }
+                    let Op::Call(f, args) = &self.insts[id as usize].op else {
+                        continue;
+                    };
+                    let Some(func) = self.funcs.get(*f as usize) else {
+                        continue;
+                    };
+                    if !func.name.starts_with("dx.op.rawBufferLoad.") {
+                        continue;
+                    }
+                    if self.raw_srv_key(id, 0).is_none() {
+                        continue;
+                    }
+                    let (Some(&hdl), Some(&idx_v)) = (args.get(1), args.get(2)) else {
+                        continue;
+                    };
+                    let Some((32, k)) = self.int_k(idx_v) else {
+                        continue;
+                    };
+                    let elem = args.get(3).copied().unwrap_or(V::Const(0));
+                    uniq.insert((hdl, k, elem));
+                    targets.push((b, id, idx_v));
+                }
+            }
+            if uniq.len() < 24 {
+                continue;
+            }
+            let gid_hi_v = *gid_hi.get_or_insert_with(|| {
+                let k_hi = self.i32(0xFFFF_0000);
+                let id = self.insts.len() as u32;
+                self.insts.push(Inst {
+                    ty: i32_ty,
+                    op: Op::Bin(Bin::Add, V::Inst(gid), k_hi),
+                    flags: 0,
+                    precise: false,
+                });
+                self.blocks[0].body.push(id);
+                V::Inst(id)
+            });
+            let mask16 = self.i32(0xFFFF);
+            let mut hdr_prefix = Vec::with_capacity(4);
+            let u_iter = if (iter_phi as usize) < global_uni.len() && global_uni[iter_phi as usize] {
+                V::Inst(iter_phi)
+            } else {
+                let f_id = *rlf_fn.get_or_insert_with(|| {
+                    let fty = self.func_ty(i32_ty, vec![i32_ty, i32_ty]);
+                    let V::Func(fid) = self.function(
+                        "dx.op.waveReadLaneFirst.i32",
+                        fty,
+                        Some(Attr::ReadNone),
+                        false,
+                    ) else {
+                        unreachable!()
+                    };
+                    fid
+                });
+                let op118 = self.i32(118);
+                let uid = self.insts.len() as u32;
+                self.insts.push(Inst {
+                    ty: i32_ty,
+                    op: Op::Call(f_id, vec![op118, V::Inst(iter_phi)]),
+                    flags: 0,
+                    precise: false,
+                });
+                hdr_prefix.push(uid);
+                V::Inst(uid)
+            };
+            let iter_lo = self.insts.len() as u32;
+            self.insts.push(Inst {
+                ty: i32_ty,
+                op: Op::Bin(Bin::And, u_iter, mask16),
+                flags: 0,
+                precise: false,
+            });
+            hdr_prefix.push(iter_lo);
+            let never = self.insts.len() as u32;
+            self.insts.push(Inst {
+                ty: i1_ty,
+                op: Op::Cmp(pred::EQ, gid_hi_v, V::Inst(iter_lo)),
+                flags: 0,
+                precise: false,
+            });
+            hdr_prefix.push(never);
+            let mask = self.insts.len() as u32;
+            self.insts.push(Inst {
+                ty: i32_ty,
+                op: Op::Cast(Cast::SExt, V::Inst(never)),
+                flags: 0,
+                precise: false,
+            });
+            hdr_prefix.push(mask);
+            let s_zero = self.insts.len() as u32;
+            self.insts.push(Inst {
+                ty: i32_ty,
+                op: Op::Bin(Bin::And, V::Inst(mask), u_iter),
+                flags: 0,
+                precise: false,
+            });
+            hdr_prefix.push(s_zero);
+            let old_hdr = std::mem::take(&mut self.blocks[h].body);
+            hdr_prefix.extend(old_hdr);
+            self.blocks[h].body = hdr_prefix;
+
+            let mut by_blk: HashMap<usize, Vec<(u32, V)>> = HashMap::new();
+            for (b, id, idx_v) in targets {
+                touched_loads.insert(id);
+                by_blk.entry(b).or_default().push((id, idx_v));
+            }
+            for (b, loads) in by_blk {
+                let mut add_before: HashMap<u32, u32> = HashMap::with_capacity(loads.len());
+                for (id, idx_v) in loads {
+                    let add_id = self.insts.len() as u32;
+                    self.insts.push(Inst {
+                        ty: i32_ty,
+                        op: Op::Bin(Bin::Add, V::Inst(s_zero), idx_v),
+                        flags: 0,
+                        precise: false,
+                    });
+                    if let Op::Call(_, ref mut args) = self.insts[id as usize].op {
+                        args[2] = V::Inst(add_id);
+                    }
+                    add_before.insert(id, add_id);
+                }
+                let old_body = std::mem::take(&mut self.blocks[b].body);
+                let mut new_body = Vec::with_capacity(old_body.len() + add_before.len());
+                for id in old_body {
+                    if let Some(aid) = add_before.remove(&id) {
+                        new_body.push(aid);
+                    }
+                    new_body.push(id);
+                }
+                self.blocks[b].body = new_body;
+            }
+            changed = true;
         }
         changed
     }

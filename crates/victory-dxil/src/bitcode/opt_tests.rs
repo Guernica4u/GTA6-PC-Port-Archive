@@ -5125,3 +5125,101 @@ fn bounded_fptoui_clamp_and_saturate_fmax_and_nonzero_fmax_divisor_fold() {
     k.m.write();
 }
 
+#[test]
+fn batch_l2_two_arm_select_and_reconvergent_uniform_loop_wave_reads() {
+    // 1. Two-arm shared-value nested select: `select(c, select(a, x, y), select(b, y, x))`
+    //    collapses into `select(select(c, a, !b), x, y)` so only one data select remains.
+    {
+        let mut k = kit();
+        let (k0, k1, k2, k3, k4) = (k.m.i32(0), k.m.i32(1), k.m.i32(2), k.m.i32(3), k.m.i32(4));
+        let x = k.m.call(k.b, k.reads, vec![k0]);
+        let y = k.m.call(k.b, k.reads, vec![k1]);
+        let rc = k.m.call(k.b, k.reads, vec![k2]);
+        let ra = k.m.call(k.b, k.reads, vec![k3]);
+        let rb = k.m.call(k.b, k.reads, vec![k4]);
+        let c = k.m.cmp(k.b, pred::NE, rc, k0);
+        let a = k.m.cmp(k.b, pred::NE, ra, k0);
+        let b = k.m.cmp(k.b, pred::NE, rb, k0);
+        let st = k.m.select(k.b, a, x, y);
+        let sf = k.m.select(k.b, b, y, x);
+        let out = k.m.select(k.b, c, st, sf);
+        k.m.call(k.b, k.writes, vec![out, k0]);
+        k.m.terminate(k.b, Term::Ret);
+        k.m.optimise(DEFAULT);
+        let i32_selects = k.m.blocks[k.b]
+            .body
+            .iter()
+            .filter(|&&id| {
+                matches!(k.m.insts[id as usize].op, Op::Select(..))
+                    && k.m.int_bits(k.m.insts[id as usize].ty) == Some(32)
+            })
+            .count();
+        assert_eq!(i32_selects, 1, "two-arm shared-value select must collapse to a single i32 select");
+        k.m.write();
+    }
+
+    // 2. Pixel `TL_PS_PBR` pattern: WaveActiveBit-seeded loop with divergent interior
+    //    branch that reconverges cleanly at the uniform exit block folds both
+    //    `waveReadLaneFirst(phi)` and `select(isHelperLane(), phi, rlf(phi))` to `phi`.
+    {
+        let mut k = kit();
+        let i32t = k.m.int(32);
+        let i1t = k.m.int(1);
+        let i8t = k.m.int(8);
+        let wab_ty = k.m.func_ty(i32t, vec![i32t, i32t, i8t]);
+        let wab_fn = k.m.function("dx.op.waveActiveBit.i32", wab_ty, Some(Attr::NoUnwind), false);
+        let rlf_ty = k.m.func_ty(i32t, vec![i32t, i32t]);
+        let rlf_fn = k.m.function("dx.op.waveReadLaneFirst.i32", rlf_ty, Some(Attr::ReadNone), false);
+        let hl_ty = k.m.func_ty(i1t, vec![i32t]);
+        let hl_fn = k.m.function("dx.op.isHelperLane.i1", hl_ty, Some(Attr::ReadNone), false);
+        let (k0, k1, k118, k120, k221) = (k.m.i32(0), k.m.i32(1), k.m.i32(118), k.m.i32(120), k.m.i32(221));
+        let op_or = k.m.int_const(i8t, 1);
+
+        let raw = k.m.call(k.b, k.reads, vec![k0]);
+        let seed = k.m.call(k.b, wab_fn, vec![k120, raw, op_or]);
+        let hdr = k.m.new_block();
+        let arm_t = k.m.new_block();
+        let arm_f = k.m.new_block();
+        let merge = k.m.new_block();
+        let exit = k.m.new_block();
+        k.m.terminate(k.b, Term::Br(hdr));
+
+        let mask_phi = k.m.phi(hdr, i32t);
+        let acc_phi = k.m.phi(hdr, i32t);
+        let rlf = k.m.call(hdr, rlf_fn, vec![k118, mask_phi]);
+        let hl = k.m.call(hdr, hl_fn, vec![k221]);
+        let umask = k.m.select(hdr, hl, mask_phi, rlf);
+        let div_and = k.m.bin(hdr, Bin::And, raw, umask);
+        let div_c = k.m.cmp(hdr, pred::NE, div_and, k0);
+        k.m.terminate(hdr, Term::CondBr(div_c, arm_t, arm_f));
+
+        let t_val = k.m.bin(arm_t, Bin::Add, acc_phi, umask);
+        k.m.terminate(arm_t, Term::Br(merge));
+        k.m.terminate(arm_f, Term::Br(merge));
+
+        let acc_next = k.m.phi(merge, i32t);
+        k.m.set_phi(acc_next, vec![(t_val, arm_t), (acc_phi, arm_f)]);
+        let next_mask = k.m.bin(merge, Bin::LShr, umask, k1);
+        let done = k.m.cmp(merge, pred::EQ, next_mask, k0);
+        k.m.terminate(merge, Term::CondBr(done, exit, hdr));
+
+        k.m.set_phi(mask_phi, vec![(seed, k.b), (next_mask, merge)]);
+        k.m.set_phi(acc_phi, vec![(k0, k.b), (acc_next, merge)]);
+
+        k.m.call(exit, k.writes, vec![acc_next, k0]);
+        k.m.terminate(exit, Term::Ret);
+        k.m.optimise(DEFAULT);
+
+        let rlf_left = k.m.blocks.iter().flat_map(|b| b.body.iter()).filter(|&&id| {
+            matches!(&k.m.insts[id as usize].op, Op::Call(f, _) if k.m.funcs[*f as usize].name == "dx.op.waveReadLaneFirst.i32")
+        }).count();
+        let hl_left = k.m.blocks.iter().flat_map(|b| b.body.iter()).filter(|&&id| {
+            matches!(&k.m.insts[id as usize].op, Op::Call(f, _) if k.m.funcs[*f as usize].name == "dx.op.isHelperLane.i1")
+        }).count();
+        assert_eq!(rlf_left, 0, "reconvergent uniform loop must eliminate waveReadLaneFirst");
+        assert_eq!(hl_left, 0, "reconvergent uniform loop must eliminate isHelperLane wrapper");
+        k.m.write();
+    }
+}
+
+
