@@ -44,6 +44,14 @@ struct Site {
 /// `xor eax, eax; nop; nop; nop` — replaces 5-byte `call sub_144FD8550`.
 const XOR_EAX_NOP3: &[u8] = &[0x31, 0xC0, 0x90, 0x90, 0x90];
 
+/// 5-byte `nop` — skips a 5-byte `call` to a void RT/shader-bin helper.
+const NOP5: &[u8] = &[0x90, 0x90, 0x90, 0x90, 0x90];
+
+/// 1-byte `ret` — returns immediately from a void pure-GPU BVH wrapper whose
+/// `XboxBvhBuilder` calls are stubbed in NoRT mode (avoiding dead NULL UAV
+/// `ResourceBarrier` full-pipe drains and command-list opens).
+const RET1: &[u8] = &[0xC3];
+
 /// Safe Tier 2 sites (15 total): zero-hit RT material-bin loops, WRC P1/P2/P3
 /// RT pipelines, and `deferred_tiled` RT → non-RT gather switch.
 const TIER2_SITES: &[Site] = &[
@@ -239,20 +247,321 @@ const TIER3_SITES: &[Site] = &[
     },
 ];
 
+/// Opt-in Tier 4 sites (`VICTORY_NORT_PRUNE=3`): remaining unpatched WRC RT
+/// passes (`sub_1435797D0`, `sub_143580E20`, `sub_143583000`, `sub_143584170`),
+/// Reflections RT pass (`sub_143598FE0`) + CPU hit readback (`sub_1455798B0`),
+/// and redundant ScreenProbe TLAS bind/unbind pairs (`sub_14356B6B0`,
+/// `sub_14356BD00`, `sub_14356F2B0`).
+const TIER4_SITES: &[Site] = &[
+    Site {
+        what: "wrc (tier4): sub_1435797D0 skip TLAS bind + pass +42",
+        verify_at: 0x357995b,
+        expected: &[
+            0x31, 0xC9, 0xE8, 0xEE, 0xEB, 0xA5, 0x01, 0x84, 0xC0, 0x0F, 0x84, 0x44, 0x03, 0x00, 0x00,
+        ],
+        patch_at: 0x357995d,
+        replacement: XOR_EAX_NOP3,
+    },
+    Site {
+        what: "wrc (tier4): sub_1435797D0 skip pass +61",
+        verify_at: 0x3579ccb,
+        expected: &[
+            0x31, 0xC9, 0xE8, 0x7E, 0xE8, 0xA5, 0x01, 0x84, 0xC0, 0x0F, 0x84, 0xD9, 0x02, 0x00, 0x00,
+        ],
+        patch_at: 0x3579ccd,
+        replacement: XOR_EAX_NOP3,
+    },
+    Site {
+        what: "wrc (tier4): sub_143580E20 skip passes +1584/+1608",
+        verify_at: 0x3580e31,
+        expected: &[0x31, 0xC9, 0xE8, 0x18, 0x77, 0xA5, 0x01, 0x84, 0xC0, 0x74, 0x09],
+        patch_at: 0x3580e33,
+        replacement: XOR_EAX_NOP3,
+    },
+    Site {
+        what: "wrc (tier4): sub_143583000 skip RT pass +1728",
+        verify_at: 0x358320c,
+        expected: &[
+            0xC1, 0xEB, 0x02, 0xE8, 0x3C, 0x53, 0xA5, 0x01, 0x84, 0xC0, 0x0F, 0x84, 0x5C, 0x03, 0x00, 0x00,
+        ],
+        patch_at: 0x358320f,
+        replacement: XOR_EAX_NOP3,
+    },
+    Site {
+        what: "wrc (tier4): sub_143584170 skip pass +1560",
+        verify_at: 0x3584191,
+        expected: &[
+            0x31, 0xC9, 0xE8, 0xB8, 0x43, 0xA5, 0x01, 0x84, 0xC0, 0x0F, 0x84, 0x24, 0x02, 0x00, 0x00,
+        ],
+        patch_at: 0x3584193,
+        replacement: XOR_EAX_NOP3,
+    },
+    Site {
+        what: "reflections (tier4): sub_143598FE0 skip TLAS + pass +744",
+        verify_at: 0x3598fee,
+        expected: &[
+            0x31, 0xC9, 0xE8, 0x5B, 0xF5, 0xA3, 0x01, 0x80, 0x3D, 0x10, 0x51, 0x1D, 0x05, 0x01,
+            0x0F, 0x85, 0xCB, 0x03, 0x00, 0x00,
+        ],
+        patch_at: 0x3598ff0,
+        replacement: XOR_EAX_NOP3,
+    },
+    Site {
+        what: "reflections (tier4): sub_1455798B0 skip RT hit readback",
+        verify_at: 0x55798e9,
+        expected: &[
+            0x31, 0xC9, 0xE8, 0x60, 0xEC, 0xA5, 0xFF, 0x84, 0xC0, 0x0F, 0x84, 0x10, 0x01, 0x00, 0x00,
+        ],
+        patch_at: 0x55798eb,
+        replacement: XOR_EAX_NOP3,
+    },
+    Site {
+        what: "screenprobe (tier4): sub_14356B6B0 skip redundant TLAS bind/unbind",
+        verify_at: 0x356b8d1,
+        expected: &[
+            0x31, 0xC9, 0xE8, 0x78, 0xCC, 0xA6, 0x01, 0x41, 0x89, 0xC6, 0x84, 0xC0, 0x74, 0x22,
+        ],
+        patch_at: 0x356b8d3,
+        replacement: XOR_EAX_NOP3,
+    },
+    Site {
+        what: "screenprobe (tier4): sub_14356BD00 skip redundant TLAS bind/unbind",
+        verify_at: 0x356c0c2,
+        expected: &[
+            0x31, 0xC9, 0xE8, 0x87, 0xC4, 0xA6, 0x01, 0x41, 0x89, 0xC6, 0x84, 0xC0, 0x74, 0x22,
+        ],
+        patch_at: 0x356c0c4,
+        replacement: XOR_EAX_NOP3,
+    },
+    Site {
+        what: "screenprobe (tier4): sub_14356F2B0 skip redundant TLAS bind/unbind",
+        verify_at: 0x356f37f,
+        expected: &[
+            0x31, 0xC9, 0xE8, 0xCA, 0x91, 0xA6, 0x01, 0x89, 0xC3, 0x84, 0xC0, 0x74, 0x22,
+        ],
+        patch_at: 0x356f381,
+        replacement: XOR_EAX_NOP3,
+    },
+    Site {
+        what: "reflections (tier4): sub_140A52D90 skip RT resource barriers",
+        verify_at: 0xa52d96,
+        expected: &[
+            0x31, 0xC9, 0xE8, 0xB3, 0x57, 0x58, 0x04, 0x80, 0x3D, 0x68, 0xB3, 0xD1, 0x07, 0x01,
+            0x0F, 0x85, 0x4D, 0x02, 0x00, 0x00,
+        ],
+        patch_at: 0xa52d98,
+        replacement: XOR_EAX_NOP3,
+    },
+    Site {
+        what: "screenprobe (tier4): sub_143567D20 skip redundant TLAS bind",
+        verify_at: 0x3567dd4,
+        expected: &[
+            0x31, 0xC9, 0xE8, 0x75, 0x07, 0xA7, 0x01, 0x89, 0xC3, 0x84, 0xC0, 0x74, 0x22,
+        ],
+        patch_at: 0x3567dd6,
+        replacement: XOR_EAX_NOP3,
+    },
+    Site {
+        what: "reflections (tier4): sub_14359A320 skip redundant TLAS bind/unbind #2",
+        verify_at: 0x359a3a1,
+        expected: &[
+            0x48, 0x8B, 0xB0, 0xA8, 0x12, 0x00, 0x00, 0xE8, 0xA3, 0xE1, 0xA3, 0x01, 0x89, 0xC3,
+            0x84, 0xC0, 0x74, 0x22,
+        ],
+        patch_at: 0x359a3a8,
+        replacement: XOR_EAX_NOP3,
+    },
+    Site {
+        what: "wrc (tier4): sub_14027FEC0 skip redundant TLAS bind",
+        verify_at: 0x27fec9,
+        expected: &[
+            0x31, 0xC9, 0x89, 0xD7, 0xE8, 0x7E, 0x86, 0xD5, 0x04, 0x84, 0xC0, 0x74, 0x19,
+        ],
+        patch_at: 0x27fecd,
+        replacement: XOR_EAX_NOP3,
+    },
+    Site {
+        what: "rt (tier4): sub_1404E69F0 skip RT context helper sub_1404E7570",
+        verify_at: 0x4e6c27,
+        expected: &[
+            0x31, 0xC9, 0xE8, 0x22, 0x19, 0xAF, 0x04, 0x84, 0xC0, 0x74, 0x19,
+        ],
+        patch_at: 0x4e6c29,
+        replacement: XOR_EAX_NOP3,
+    },
+    Site {
+        what: "screenprobe (tier4): sub_143571AA0 skip redundant TLAS bind",
+        verify_at: 0x3572247,
+        expected: &[
+            0x45, 0x31, 0xC0, 0x45, 0x31, 0xC9, 0x89, 0x44, 0x24, 0x20, 0xE8, 0x3A, 0x1F, 0xBE,
+            0x01,
+        ],
+        patch_at: 0x3572251,
+        replacement: NOP5,
+    },
+    // Reflections ray-binning (`sub_143598EF0` -> `sub_1435915A0`): force
+    // `bl = 0` so `CS_ClearRayBins`, `CS_GenerateRayBinOffsets`, and
+    // `CS_GenerateRayBins` are skipped and `CS_RayBudgeting_Cull` runs without
+    // dead ray-bin histogram writes (its sole consumer is the Tier-3-skipped
+    // post-SSR BVH trace; SSR, `CS_RayMiss`, and temporal resolve are untouched).
+    Site {
+        what: "reflections (tier4): sub_143598EF0 skip dead RayBinning passes (keep SSR + RayMiss)",
+        verify_at: 0x3598fa8,
+        expected: &[
+            0x83, 0xBF, 0xA0, 0x09, 0x00, 0x00, 0x03, 0x0F, 0x92, 0xC1, 0xE8, 0xE9, 0x85, 0xFF,
+            0xFF, 0x48,
+        ],
+        patch_at: 0x3598faf,
+        replacement: &[0x31, 0xC9, 0x90],
+    },
+    // Pure-GPU void `XboxBvhBuilder` compact/rehydrate wrappers (compute &
+    // graphics pairs): touch zero CPU globals and only emit stubbed BVH calls
+    // plus dead `ResourceBarrier(1, NULL UAV)` full-pipe GPU drains.
+    Site {
+        what: "bvh (tier4): sub_140BD96A0 skip dead compute compact BLAS + NULL UAV barrier",
+        verify_at: 0xbd96a0,
+        expected: &[
+            0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83,
+            0xEC, 0x58,
+        ],
+        patch_at: 0xbd96a0,
+        replacement: RET1,
+    },
+    Site {
+        what: "bvh (tier4): sub_1424908F0 skip dead graphics compact BLAS + NULL UAV barrier",
+        verify_at: 0x24908f0,
+        expected: &[
+            0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83,
+            0xEC, 0x58,
+        ],
+        patch_at: 0x24908f0,
+        replacement: RET1,
+    },
+    Site {
+        what: "bvh (tier4): sub_140EA6C60 skip dead compute rehydrate AS + NULL UAV barrier",
+        verify_at: 0xea6c60,
+        expected: &[
+            0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81,
+            0xEC, 0xE8,
+        ],
+        patch_at: 0xea6c60,
+        replacement: RET1,
+    },
+    Site {
+        what: "bvh (tier4): sub_142490A20 skip dead graphics rehydrate AS + NULL UAV barrier",
+        verify_at: 0x2490a20,
+        expected: &[
+            0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81,
+            0xEC, 0xE8,
+        ],
+        patch_at: 0x2490a20,
+        replacement: RET1,
+    },
+    // Compute & graphics BVH build wrappers (`sub_140FE4E50` / `sub_142490110`):
+    // jump straight to the stack-balanced epilogue (`0xfe5580` / `0x2490840`)
+    // on the BLAS path and immediately after the `bl == 0` ping-pong toggle on
+    // the TLAS path, eliminating stubbed `XboxBvhBuilder` calls, dead
+    // `CopyBufferRegion`s, and 5x `ResourceBarrier(1, NULL UAV)` full-pipe drains.
+    Site {
+        what: "bvh (tier4): sub_140FE4E50 BLAS path jump to epilogue (skip stub + NULL UAV barriers)",
+        verify_at: 0xfe4eb4,
+        expected: &[
+            0x84, 0xDB, 0x74, 0x39, 0x49, 0x8B, 0x4D, 0x48, 0x48, 0x85, 0xC9, 0x75, 0x14, 0x48,
+            0x83, 0xEC,
+        ],
+        patch_at: 0xfe4eb8,
+        replacement: &[0xE9, 0xC3, 0x06, 0x00, 0x00],
+    },
+    Site {
+        what: "bvh (tier4): sub_140FE4E50 TLAS post-toggle jump to epilogue (skip stub + NULL UAV barriers)",
+        verify_at: 0xfe4f09,
+        expected: &[
+            0x48, 0xC7, 0x04, 0xC1, 0x00, 0x00, 0x00, 0x00, 0x49, 0x8B, 0x45, 0x48, 0x48, 0x85,
+            0xC0, 0x75,
+        ],
+        patch_at: 0xfe4f11,
+        replacement: &[0xE9, 0x6A, 0x06, 0x00, 0x00],
+    },
+    Site {
+        what: "bvh (tier4): sub_142490110 BLAS path jump to epilogue (skip stub + NULL UAV barriers)",
+        verify_at: 0x2490174,
+        expected: &[
+            0x84, 0xDB, 0x74, 0x39, 0x49, 0x8B, 0x4D, 0x48, 0x48, 0x85, 0xC9, 0x75, 0x14, 0x48,
+            0x83, 0xEC,
+        ],
+        patch_at: 0x2490178,
+        replacement: &[0xE9, 0xC3, 0x06, 0x00, 0x00],
+    },
+    Site {
+        what: "bvh (tier4): sub_142490110 TLAS post-toggle jump to epilogue (skip stub + NULL UAV barriers)",
+        verify_at: 0x24901c9,
+        expected: &[
+            0x48, 0xC7, 0x04, 0xC1, 0x00, 0x00, 0x00, 0x00, 0x49, 0x8B, 0x45, 0x48, 0x48, 0x85,
+            0xC0, 0x75,
+        ],
+        patch_at: 0x24901d1,
+        replacement: &[0xE9, 0x6A, 0x06, 0x00, 0x00],
+    },
+    // Remaining TLAS descriptor bind/unbind helpers gated on `IsRtEnabled`:
+    // skip all TLAS SRV slot writes/clears across remaining callers.
+    Site {
+        what: "rt (tier4): sub_144FD8630 skip TLAS unbind helper",
+        verify_at: 0x4fd8638,
+        expected: &[
+            0x31, 0xC9, 0xE8, 0x11, 0xFF, 0xFF, 0xFF, 0x84, 0xC0, 0x74, 0x14, 0x48, 0x8B, 0x0D,
+            0x7E, 0xF7,
+        ],
+        patch_at: 0x4fd863a,
+        replacement: XOR_EAX_NOP3,
+    },
+    Site {
+        what: "rt (tier4): sub_144FD86A0 skip TLAS bind helper",
+        verify_at: 0x4fd86a9,
+        expected: &[
+            0x31, 0xC9, 0x89, 0xD6, 0xE8, 0x9E, 0xFE, 0xFF, 0xFF, 0x84, 0xC0, 0x74, 0x18, 0x48,
+            0x8B, 0x0D,
+        ],
+        patch_at: 0x4fd86ad,
+        replacement: XOR_EAX_NOP3,
+    },
+    Site {
+        what: "rt (tier4): sub_144FD8C10 skip TLAS slot clear helper (11 callers)",
+        verify_at: 0x4fd8c19,
+        expected: &[
+            0x89, 0xD1, 0x89, 0xD6, 0xE8, 0x2E, 0xF9, 0xFF, 0xFF, 0x84, 0xC0, 0x74, 0x18, 0x48,
+            0x8B, 0x0D,
+        ],
+        patch_at: 0x4fd8c1d,
+        replacement: XOR_EAX_NOP3,
+    },
+    Site {
+        what: "rt (tier4): sub_144FD8C50 skip TLAS slot unbind helper (16 callers)",
+        verify_at: 0x4fd8c56,
+        expected: &[
+            0x48, 0x89, 0xD6, 0x44, 0x89, 0xC2, 0xE8, 0x0F, 0xF9, 0xFF, 0xFF, 0x84, 0xC0, 0x74,
+            0x5C, 0x48,
+        ],
+        patch_at: 0x4fd8c5c,
+        replacement: XOR_EAX_NOP3,
+    },
+];
+
 /// Pruning tier parsed from `VICTORY_NORT_PRUNE`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
     Off,
     Tier2,
     Tier3,
+    Tier4,
 }
 
 /// Parses `VICTORY_NORT_PRUNE` (`0`/`off` → `Off`; `2`/`aggressive` → `Tier3`;
-/// unset/`1`/`on` → `Tier2`).
+/// `3`/`full` → `Tier4`; unset/`1`/`on` → `Tier2`).
 pub fn parse(value: Option<&str>) -> Mode {
     match value.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
         Some("0" | "off" | "false" | "no") => Mode::Off,
         Some("2" | "tier3" | "aggressive") => Mode::Tier3,
+        Some("3" | "tier4" | "full") => Mode::Tier4,
         _ => Mode::Tier2,
     }
 }
@@ -348,10 +657,15 @@ pub unsafe fn apply_asked(base: usize, size: usize, hash: &str, rt_active: bool)
     // SAFETY: caller's contract.
     let mut applied = unsafe { apply_sites(base, size, hash, TIER2_SITES) };
     let mut total = TIER2_SITES.len();
-    if mode == Mode::Tier3 {
+    if matches!(mode, Mode::Tier3 | Mode::Tier4) {
         // SAFETY: caller's contract.
         applied += unsafe { apply_sites(base, size, hash, TIER3_SITES) };
         total += TIER3_SITES.len();
+    }
+    if mode == Mode::Tier4 {
+        // SAFETY: caller's contract.
+        applied += unsafe { apply_sites(base, size, hash, TIER4_SITES) };
+        total += TIER4_SITES.len();
     }
     if applied > 0 {
         tracing::info!(
@@ -375,6 +689,8 @@ mod tests {
         assert_eq!(parse(Some("on")), Mode::Tier2);
         assert_eq!(parse(Some("2")), Mode::Tier3);
         assert_eq!(parse(Some("aggressive")), Mode::Tier3);
+        assert_eq!(parse(Some("3")), Mode::Tier4);
+        assert_eq!(parse(Some("full")), Mode::Tier4);
         for off in ["0", "off", "FALSE", " no "] {
             assert_eq!(parse(Some(off)), Mode::Off);
         }
@@ -384,7 +700,11 @@ mod tests {
     #[test]
     fn every_site_has_valid_window_and_call_rel32_hits_is_rt_enabled() {
         const IS_RT_ENABLED_RVA: i64 = 0x4fd8550;
-        for site in TIER2_SITES.iter().chain(TIER3_SITES.iter()) {
+        const RT_MGR_IS_RT_ENABLED_RVA: i64 = 0x4fd8570;
+        const KNOWN_VOID_RT_HELPERS: [i64; 1] = [
+            0x5154190, // TLAS bind
+        ];
+        for site in TIER2_SITES.iter().chain(TIER3_SITES.iter()).chain(TIER4_SITES.iter()) {
             assert!(site.patch_at >= site.verify_at, "{}", site.what);
             let rel = site.patch_at - site.verify_at;
             assert!(rel + site.replacement.len() <= site.expected.len(), "{}", site.what);
@@ -392,7 +712,34 @@ mod tests {
                 assert_eq!(site.expected[rel], 0xE8, "expected CALL opcode at {}", site.what);
                 let disp = i32::from_le_bytes(site.expected[rel + 1..rel + 5].try_into().unwrap());
                 let target = (site.patch_at as i64) + 5 + (disp as i64);
-                assert_eq!(target, IS_RT_ENABLED_RVA, "bad CALL target in {}", site.what);
+                assert!(
+                    target == IS_RT_ENABLED_RVA || target == RT_MGR_IS_RT_ENABLED_RVA,
+                    "bad CALL target {target:#x} in {}",
+                    site.what
+                );
+            } else if site.replacement == [0x31, 0xC9, 0x90] {
+                assert_eq!(&site.expected[rel..rel + 3], &[0x0F, 0x92, 0xC1], "expected setb cl in {}", site.what);
+            } else if site.replacement == NOP5 {
+                assert_eq!(site.expected[rel], 0xE8, "expected CALL opcode at {}", site.what);
+                let disp = i32::from_le_bytes(site.expected[rel + 1..rel + 5].try_into().unwrap());
+                let target = (site.patch_at as i64) + 5 + (disp as i64);
+                assert!(
+                    KNOWN_VOID_RT_HELPERS.contains(&target),
+                    "unexpected NOP5 CALL target {target:#x} in {}",
+                    site.what
+                );
+            } else if site.replacement == RET1 {
+                assert_eq!(site.patch_at, site.verify_at, "RET1 must patch function entry in {}", site.what);
+                assert!(site.expected.len() >= 16, "RET1 verify window too short in {}", site.what);
+            } else if site.replacement.len() == 5 && site.replacement[0] == 0xE9 {
+                const KNOWN_EPILOGUES: [i64; 2] = [0xfe5580, 0x2490840];
+                let disp = i32::from_le_bytes(site.replacement[1..5].try_into().unwrap());
+                let target = (site.patch_at as i64) + 5 + (disp as i64);
+                assert!(
+                    KNOWN_EPILOGUES.contains(&target),
+                    "unexpected JMP5 target {target:#x} in {}",
+                    site.what
+                );
             }
         }
     }
