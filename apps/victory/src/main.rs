@@ -653,6 +653,13 @@ fn main() -> Result<()> {
             console,
             title_args,
         } => {
+            // The config file's `[preset]` layer (`victory.toml`): the
+            // switches a run starts from. A value the run already has — the
+            // launcher's own switch, an environment variable — wins over it
+            // (an explicit value beats the preset). Applied before the title
+            // or any worker thread starts.
+            let cfg = victory_core::Config::load()?;
+            victory_core::config::preset::apply_environment(&cfg);
             victory_hle::runtime::set_title_args(title_args);
             run::run(&exe, unimplemented, strict, execute, console)
         }
@@ -762,6 +769,14 @@ fn show_config() -> Result<()> {
     println!("game_dir    : {}", status(&cfg.game_dir));
     println!("cache_dir   : {}", cfg.cache_dir.display());
     println!("data_dir    : {}", cfg.data_dir.display());
+    match &cfg.preset {
+        Some(preset) => println!(
+            "preset      : {} — {}",
+            preset.name.label(),
+            preset.name.summary()
+        ),
+        None => println!("preset      : (none; [preset] name = \"balanced\" in victory.toml)"),
+    }
     for t in &cfg.test_titles {
         println!("test_title  : {}", status(&Some(t.clone())));
     }

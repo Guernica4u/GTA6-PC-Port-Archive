@@ -2954,6 +2954,34 @@ fn reset_page(page: SidebarPage, state: &mut MenuState) {
 // Tab 1: Display (Framerate Cap Dropdown, Upscaler, Frame Gen, Live PostFX)
 // ============================================================================
 
+/// The named performance presets (Quality / Balanced / Performance /
+/// Latency): one click sets the upscaler for the next start, frame
+/// generation, ray tracing, the no-RT stand-in level and the frame cap. They
+/// are values, not a mode — every row below stays its own setting, and
+/// changing one afterwards makes the setup custom.
+fn performance_presets(ui: &mut egui::Ui) -> Option<victory_core::config::preset::Preset> {
+    use victory_core::config::preset::Preset;
+
+    section_label(ui, "Performance Presets");
+    let mut clicked = None;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 5.0;
+        for preset in Preset::ALL {
+            let response = chip_button(ui, preset.label(), false, true).on_hover_text(preset.summary());
+            if response.clicked() {
+                clicked = Some(preset);
+            }
+        }
+    });
+    note(
+        ui,
+        "One click sets the upscaler (next start), frame generation, ray tracing, the stand-in level and the frame cap. Every row below stays separately changeable afterwards.",
+        DIM,
+    );
+    ui.add_space(4.0);
+    clicked
+}
+
 fn display_tab(ui: &mut egui::Ui, stats: &Stats, state: &mut MenuState, inspector: &mut InspectorInfo) {
     let dlss_active = crate::dlss::dlss_ready();
     let active_upscaler = super::upscaler().unwrap_or_else(|| {
@@ -2970,6 +2998,19 @@ fn display_tab(ui: &mut egui::Ui, stats: &Stats, state: &mut MenuState, inspecto
         .get_or_insert_with(|| fsr_start().clone())
         .clone();
     let mut picked = (profile.clone(), version.clone());
+
+    if let Some(preset) = performance_presets(ui) {
+        let settings = super::presets::apply(preset);
+        state.fsr_next = Some((settings.upscaler.name().to_owned(), version.clone()));
+        *inspector = InspectorInfo {
+            title: format!("{} preset", preset.label()),
+            body: format!(
+                "{} — set from the Performance Presets row; every switch it set stays a separate setting.",
+                preset.summary()
+            ),
+            reset_entry: None,
+        };
+    }
 
     section_label(ui, "Performance & Frame Pacing");
 

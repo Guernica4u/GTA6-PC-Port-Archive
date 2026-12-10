@@ -24,6 +24,7 @@ pub mod modmenu;
 pub(crate) mod paint;
 pub mod picker;
 pub mod playtime;
+pub(crate) mod presets;
 #[cfg(all(test, feature = "diagnostics"))]
 mod shots;
 pub mod taa;

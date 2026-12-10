@@ -29,3 +29,39 @@ game_dir = 'D:\victory-data\game'
 # Other Xbox Series titles used to test platform-level code.
 # env: VICTORY_TEST_TITLES (separated by ';')
 test_titles = []
+
+# ---------------------------------------------------------------------------
+# Performance preset (optional; F1 > Game Settings > Performance Presets is
+# the same table as one click). Uncomment `[preset]` and `name` to start every
+# run from one.
+#
+# A preset is a base layer, never a mode. `[preset.overrides]` beats the
+# preset's own value, and a value the run is already started with (the
+# launcher's switches, a `VICTORY_*` environment variable) beats both: an
+# explicit value always wins. In the F1 menu a preset only writes each switch
+# once, so every row stays separately changeable afterwards.
+#
+#                        Quality    Balanced   Performance  Latency
+# upscaler (next start)  quality    quality    performance  performance
+# frame generation       off        on         on           off
+#   ... on async compute off        on         on           off
+# hardware ray tracing   on         off        off          off
+# stand-in level         1.00x      1.00x      0.50x        1.00x
+# frame cap              uncapped   60 fps     uncapped     uncapped
+#
+# The title's own graphics/geometry knobs are not part of a preset; use the
+# launcher's Performance / PC High presets or F1 > Game Settings for those.
+# Hardware ray tracing can only be switched live when the run was started
+# with Ray Tracing enabled in the launcher (or VICTORY_HW_RT=standby).
+#
+# [preset]
+# name = 'balanced'              # quality | balanced | performance | latency
+#
+# Individual values that beat the preset above; every key is optional.
+# [preset.overrides]
+# upscaler = 'quality'           # off | native | quality | balanced | performance | ultra-performance
+# frame_gen = false
+# frame_gen_async = true
+# ray_tracing = false
+# standin = 1.0                  # indirect-light and reflection stand-in level (0 leaves the title's own)
+# frame_cap_ms = 16.667          # 0 = uncapped

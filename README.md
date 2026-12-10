@@ -400,6 +400,39 @@ beside that file when you put one there (`<id>\t<points>\t<flags>\t<name>\t<abou
 the `sixmoon` layer's seven-field file is read too). `VICTORY_ACHIEVEMENTS=0` turns it off,
 and `VICTORY_ACHIEVEMENT_SOUND=0` keeps it silent.
 
+### Performance presets
+
+**F1 → Game Settings → Performance Presets** (or a `[preset]` table in `victory.toml`; see
+[`victory.example.toml`](victory.example.toml)) sets the switches below as one action. A preset is a
+base layer, not a mode: every value it sets stays the ordinary setting its own row changes, and an
+explicit value beats it — a launcher switch or `VICTORY_*` variable the run is started with, and
+`[preset.overrides]` in the config file. Changing a row after picking a preset makes the setup
+custom.
+
+| | Quality | Balanced | Performance | Latency |
+|---|---|---|---|---|
+| Upscaler (next start) | quality | quality | performance | performance |
+| Frame generation | off | on | on | off |
+| Frame generation on async compute | off | on | on | off |
+| Hardware ray tracing | on | off | off | off |
+| No-RT stand-in level (indirect light & reflections) | 1.00× | 1.00× | 0.50× | 1.00× |
+| Frame cap | uncapped | 60 fps | uncapped | uncapped |
+
+```toml
+# victory.toml: start every run from a preset...
+[preset]
+name = 'balanced'
+# ...with individual values that beat the table.
+[preset.overrides]
+upscaler = 'quality'
+frame_gen = false
+```
+
+The F1 row writes the values the menu's own rows save: the upscaler profile, frame generation and
+the frame cap are remembered in `overlay.txt` for the next start; ray tracing, the stand-in level
+and frame pacing apply live. Hardware ray tracing can only be switched live when the run was
+started with Ray Tracing enabled (or `VICTORY_HW_RT=standby`), as with the existing `F5` toggle.
+
 ### Keyboard & mouse bindings
 
 With `VICTORY_KBM_GTA=1` the keyboard and mouse drive the stand-in gamepad through

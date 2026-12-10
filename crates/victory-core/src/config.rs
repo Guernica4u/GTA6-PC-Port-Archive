@@ -11,6 +11,8 @@ use serde::Deserialize;
 
 use crate::policy::ensure_outside_repo;
 
+pub mod preset;
+
 #[derive(Debug, Default, Clone)]
 pub struct Config {
     /// The user's dump of the title.
@@ -28,6 +30,9 @@ pub struct Config {
     pub data_dir: PathBuf,
     /// Other titles used to exercise platform-level code.
     pub test_titles: Vec<PathBuf>,
+    /// The named performance preset a run starts from (`[preset]`): what it
+    /// sets and the individual values that beat it.
+    pub preset: Option<preset::PresetFile>,
     /// The config file that was read, if any.
     pub source: Option<PathBuf>,
 }
@@ -37,6 +42,8 @@ pub struct Config {
 struct FileConfig {
     #[serde(default)]
     paths: FilePaths,
+    #[serde(default)]
+    preset: Option<preset::PresetFile>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -78,11 +85,12 @@ impl Config {
             }
             None => (None, FileConfig::default()),
         };
-        Self::resolve(parsed.paths, source, |k| std::env::var_os(k))
+        Self::resolve(parsed.paths, parsed.preset, source, |k| std::env::var_os(k))
     }
 
     fn resolve(
         file: FilePaths,
+        preset: Option<preset::PresetFile>,
         source: Option<PathBuf>,
         env: impl Fn(&str) -> Option<std::ffi::OsString>,
     ) -> Result<Self> {
@@ -106,6 +114,7 @@ impl Config {
             cache_dir,
             data_dir,
             test_titles,
+            preset,
             source,
         })
     }
@@ -166,7 +175,7 @@ mod tests {
             ..Default::default()
         };
         let env = |k: &str| (k == "VICTORY_GAME_DIR").then(|| OsString::from("from-env"));
-        let cfg = Config::resolve(file, None, env).unwrap();
+        let cfg = Config::resolve(file, None, None, env).unwrap();
         assert_eq!(cfg.game_dir.unwrap(), PathBuf::from("from-env"));
         assert_eq!(cfg.cache_dir, PathBuf::from("cache-from-file"));
     }
@@ -178,7 +187,7 @@ mod tests {
             ..Default::default()
         };
         let env = |k: &str| (k == "VICTORY_GAME_DIR").then(OsString::new);
-        let cfg = Config::resolve(file, None, env).unwrap();
+        let cfg = Config::resolve(file, None, None, env).unwrap();
         assert_eq!(cfg.game_dir.unwrap(), PathBuf::from("from-file"));
     }
 
@@ -189,7 +198,7 @@ mod tests {
             ..Default::default()
         };
         let env = |k: &str| (k == "VICTORY_TEST_TITLES").then(OsString::new);
-        let cfg = Config::resolve(file, None, env).unwrap();
+        let cfg = Config::resolve(file, None, None, env).unwrap();
         assert_eq!(cfg.test_titles, vec![PathBuf::from("from-file")]);
     }
 
@@ -198,7 +207,7 @@ mod tests {
         let value = std::env::join_paths(["first", "second"]).unwrap();
         let file = FilePaths::default();
         let env = |k: &str| (k == "VICTORY_TEST_TITLES").then(|| value.clone());
-        let cfg = Config::resolve(file, None, env).unwrap();
+        let cfg = Config::resolve(file, None, None, env).unwrap();
         assert_eq!(
             cfg.test_titles,
             vec![PathBuf::from("first"), PathBuf::from("second")]
@@ -239,6 +248,28 @@ mod tests {
         let text = include_str!("../../../victory.example.toml");
         let parsed: FileConfig = toml::from_str(text).unwrap();
         assert!(parsed.paths.game_dir.is_some());
+        assert!(
+            parsed.preset.is_none(),
+            "the example's [preset] is documented but off"
+        );
+    }
+
+    #[test]
+    fn a_preset_section_is_read() {
+        let parsed: FileConfig = toml::from_str(
+            "[paths]\ngame_dir = 'D:\\\\victory-data\\\\game'\n[preset]\nname = \"latency\"\n[preset.overrides]\nframe_gen = true\n",
+        )
+        .unwrap();
+        let preset = parsed.preset.expect("[preset] parsed");
+        assert_eq!(preset.name, crate::config::preset::Preset::Latency);
+        assert_eq!(preset.overrides.frame_gen, Some(true));
+    }
+
+    #[test]
+    fn a_preset_with_an_unknown_name_is_refused() {
+        let text = "[preset]\nname = \"turbo\"\n";
+        let error = toml::from_str::<FileConfig>(text).unwrap_err().to_string();
+        assert!(error.contains("name") || error.contains("turbo"), "{error}");
     }
 
     #[test]
