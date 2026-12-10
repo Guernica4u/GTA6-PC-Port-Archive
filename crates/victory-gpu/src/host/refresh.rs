@@ -81,7 +81,27 @@ pub(super) static FLUSH_SHAPE: [std::sync::atomic::AtomicU64; 6] = [const { std:
 static SPARSE_STATS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 static REFRESH_SPAN_STATS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
+/// Since the last frame line, the two soft-page guard passes of
+/// [`Batch::refresh_spans`] (`VICTORY_REFRESH_SECOND_GUARD`, on by default): of
+/// the spans that reached the soft-page guard stage, the ranges the second
+/// pass saw (all of them when the switch is `0`), those the first pass's scope
+/// still covered (so it was not run on them), and those it did guard again.
+static SOFT_GUARD_STATS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
 pub(super) fn refresh_diag_stats() -> ([u64; 2], [u64; 3]) {
+    // Taken here (the frame log's line is beside the others in `host`): the
+    // counters say whether the second guard pass still had ranges to guard at
+    // all, which is what `VICTORY_REFRESH_SECOND_GUARD` trades for the first
+    // pass's coverage.
+    let [spans, second, still_covered, reguarded] =
+        [0, 1, 2, 3].map(|i| SOFT_GUARD_STATS[i].swap(0, Ordering::Relaxed));
+    if spans > 0 {
+        tracing::info!(
+            target: victory_core::logging::STATS_TARGET,
+            "soft-page guards since the last frame line: {spans} spans reached the guards; {second} ranges a second pass saw, {still_covered} still covered by the first pass's scope, {reguarded} guarded again (VICTORY_REFRESH_SECOND_GUARD={})",
+            if second_guard_on() { "on" } else { "off" },
+        );
+    }
     (
         [SPARSE_STATS[0].swap(0, Ordering::Relaxed), SPARSE_STATS[1].swap(0, Ordering::Relaxed)],
         [
@@ -551,6 +571,24 @@ pub(super) fn longest_first(refreshes: &mut [(std::sync::Arc<crate::shadow::Shad
     }
 }
 
+/// The ranges the second soft-page guard pass of [`Batch::refresh_spans`]
+/// guards: with `reuse` (`VICTORY_REFRESH_SECOND_GUARD`, on by default) only
+/// those the first pass's still-active scope no longer covers; off, every range
+/// `all` — the old double guard, unchanged.
+fn second_guard_ranges<'a>(reuse: bool, all: &'a [(usize, usize)], uncovered: &'a [(usize, usize)]) -> &'a [(usize, usize)] {
+    if reuse {
+        uncovered
+    } else {
+        all
+    }
+}
+
+/// Whether the second soft-page guard pass reuses the first pass's still valid
+/// coverage (`VICTORY_REFRESH_SECOND_GUARD`; on unless it is `0`).
+fn second_guard_on() -> bool {
+    crate::toggled!("VICTORY_REFRESH_SECOND_GUARD")
+}
+
 impl Batch {
     pub(super) fn add(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize) {
         let end = address + len;
@@ -836,6 +874,7 @@ impl Batch {
         // sorting, or waking refresh workers, then re-cull spans whose soft
         // pages were just settled with no new writes.
         let _soft_preguarded = if !work.is_empty() {
+            SOFT_GUARD_STATS[0].fetch_add(work.len() as u64, Ordering::Relaxed);
             let sr: Vec<(usize, usize)> = work.iter().filter(|r| crate::soft::any(r.1, r.2)).map(|r| (r.1, r.2)).collect();
             if !sr.is_empty() {
                 let guard = crate::soft::guard_views_ranges_scoped(&sr);
@@ -883,9 +922,23 @@ impl Batch {
             let ranges: Vec<(usize, usize)> = work.iter().filter(|r| r.0.asked_ahead()).map(|r| (r.1, r.2)).collect();
             crate::watch::ask_ahead(&ranges);
         }
-        let _soft_preguarded = if work.len() > 1 {
+        // The first pass's scope is still active here: `_soft_preguarded` is
+        // not shadowed, it is dropped with this function after the refreshes.
+        // So the ranges that scope still covers need no second
+        // `guard_soft_aliases_ranges` (`VICTORY_REFRESH_SECOND_GUARD`, on by
+        // default; `0` keeps the old double guard of every range).
+        let _soft_reguarded = if work.len() > 1 {
             let sr: Vec<(usize, usize)> = work.iter().filter(|r| crate::soft::any(r.1, r.2)).map(|r| (r.1, r.2)).collect();
-            (!sr.is_empty()).then(|| crate::soft::guard_views_ranges_scoped(&sr))
+            if sr.is_empty() {
+                None
+            } else {
+                SOFT_GUARD_STATS[1].fetch_add(sr.len() as u64, Ordering::Relaxed);
+                let (still_covered, uncovered) = crate::soft::preguarded_split(&sr);
+                SOFT_GUARD_STATS[2].fetch_add(still_covered as u64, Ordering::Relaxed);
+                let to_guard = second_guard_ranges(second_guard_on(), &sr, &uncovered);
+                SOFT_GUARD_STATS[3].fetch_add(to_guard.len() as u64, Ordering::Relaxed);
+                (!to_guard.is_empty()).then(|| crate::soft::guard_views_ranges_scoped(to_guard))
+            }
         } else {
             None
         };
@@ -1850,5 +1903,40 @@ mod read_sparse_tests {
 
         // SAFETY: releases our test reservation.
         unsafe { VirtualFree(base.cast(), 0, MEM_RELEASE) };
+    }
+}
+
+#[cfg(test)]
+mod second_guard_tests {
+    use super::second_guard_ranges;
+
+    /// Off (`VICTORY_REFRESH_SECOND_GUARD=0`, the old path): the second pass
+    /// guards every range again, whether or not the first pass covered it.
+    #[test]
+    fn off_guards_every_range_again() {
+        let all = [(0x1_0000usize, 0x2_0000usize), (0x3_0000usize, 0x4_0000usize)];
+        assert_eq!(second_guard_ranges(false, &all, &[]), all);
+        assert_eq!(second_guard_ranges(false, &all, &[all[1]]), all);
+    }
+
+    /// On (`VICTORY_REFRESH_SECOND_GUARD`, the default), the ranges the first
+    /// pass no longer covers are still guarded.
+    #[test]
+    fn on_guards_only_the_ranges_the_first_pass_lost() {
+        let all = [(0x1_0000usize, 0x2_0000usize), (0x3_0000usize, 0x4_0000usize)];
+        let uncovered = [all[1]];
+        let to_guard = second_guard_ranges(true, &all, &uncovered);
+        assert_eq!(to_guard, uncovered);
+        assert!(!to_guard.is_empty());
+    }
+
+    /// The reuse path still runs the second guard when its coverage was
+    /// invalidated (nothing uncovered to reuse): it must not be skipped.
+    #[test]
+    fn on_still_guards_when_coverage_was_invalidated() {
+        let all = [(0x1_0000usize, 0x2_0000usize), (0x3_0000usize, 0x4_0000usize)];
+        let to_guard = second_guard_ranges(true, &all, &all);
+        assert_eq!(to_guard, all);
+        assert!(!to_guard.is_empty());
     }
 }

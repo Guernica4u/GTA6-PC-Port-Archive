@@ -1332,16 +1332,46 @@ impl Drop for PreguardedGuard {
     }
 }
 
+/// Whether one of a scope's sorted, merged page ranges covers pages
+/// `[first, last)`.
+fn merged_covers(merged: &[(usize, usize)], first: usize, last: usize) -> bool {
+    let idx = merged.partition_point(|&(s, _)| s <= first);
+    idx > 0 && merged[idx - 1].1 >= last
+}
+
 fn is_preguarded(start: usize, end: usize) -> bool {
     if !PREGUARDED_ACTIVE.load(Ordering::Acquire) || start >= end {
         return false;
     }
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     let scopes = PREGUARDED.read().unwrap_or_else(|e| e.into_inner());
-    scopes.iter().any(|(_, merged)| {
-        let idx = merged.partition_point(|&(s, _)| s <= first);
-        idx > 0 && merged[idx - 1].1 >= last
-    })
+    scopes.iter().any(|(_, merged)| merged_covers(merged, first, last))
+}
+
+/// Of `ranges`, how many a still-active pre-guarded scope covers ([`is_preguarded`])
+/// and the ones no scope covers: a second guard pass must guard those again.
+/// A scope that is gone (its guard dropped: the caller's first pass no longer
+/// holds it) or that never held a range — a soft page was added to the table
+/// after it was made, or the first pass guarded nothing — leaves that range
+/// uncovered, so the second pass still runs on it.
+pub(crate) fn preguarded_split(ranges: &[(usize, usize)]) -> (usize, Vec<(usize, usize)>) {
+    if !PREGUARDED_ACTIVE.load(Ordering::Acquire) {
+        return (0, ranges.to_vec());
+    }
+    let scopes = PREGUARDED.read().unwrap_or_else(|e| e.into_inner());
+    let mut covered = 0usize;
+    let mut uncovered = Vec::new();
+    for &(start, end) in ranges {
+        if start < end {
+            let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+            if scopes.iter().any(|(_, merged)| merged_covers(merged, first, last)) {
+                covered += 1;
+                continue;
+            }
+        }
+        uncovered.push((start, end));
+    }
+    (covered, uncovered)
 }
 
 /// Bulk version of [`guard_views`] (`told = true`) over many `[start, end)`
@@ -1765,6 +1795,48 @@ mod preguarded_tests {
         assert!(!any(c, c + PAGE));
         assert!(stamp_of(b / PAGE).is_none());
         assert!(stamp_of(c / PAGE).is_none());
+    }
+
+    /// `preguarded_split`: a range a live scope covers is reused (the second
+    /// guard pass leaves it out), a range outside the scope still needs the
+    /// second pass.
+    #[test]
+    fn preguarded_split_reuses_covered_ranges_and_keeps_the_rest() {
+        let base = 0x7_4000_0000usize;
+        let id = PREGUARDED_ID.fetch_add(1, Ordering::Relaxed);
+        {
+            let mut scopes = PREGUARDED.write().unwrap_or_else(|e| e.into_inner());
+            scopes.push((id, vec![(base / PAGE, base / PAGE + 4)]));
+            PREGUARDED_ACTIVE.store(true, Ordering::Release);
+        }
+        let scope = PreguardedGuard(Some(id));
+        let covered = (base, base + 2 * PAGE);
+        let added = (base + 8 * PAGE, base + 9 * PAGE);
+        let (still_covered, uncovered) = preguarded_split(&[covered, added]);
+        assert_eq!(still_covered, 1);
+        assert_eq!(uncovered, [added], "a range the scope never held is guarded again");
+        drop(scope);
+    }
+
+    /// `preguarded_split`: once the first pass's scope is dropped, no range is
+    /// covered any more — the invalidated case, where the second guard must
+    /// run on all of them.
+    #[test]
+    fn preguarded_split_after_the_scope_is_dropped_covers_nothing() {
+        let base = 0x7_8000_0000usize;
+        let id = PREGUARDED_ID.fetch_add(1, Ordering::Relaxed);
+        {
+            let mut scopes = PREGUARDED.write().unwrap_or_else(|e| e.into_inner());
+            scopes.push((id, vec![(base / PAGE, base / PAGE + 2)]));
+            PREGUARDED_ACTIVE.store(true, Ordering::Release);
+        }
+        let scope = PreguardedGuard(Some(id));
+        let range = (base, base + PAGE);
+        assert_eq!(preguarded_split(&[range]).0, 1);
+        drop(scope);
+        let (still_covered, uncovered) = preguarded_split(&[range]);
+        assert_eq!(still_covered, 0);
+        assert_eq!(uncovered, [range], "no scope left: the second guard must run");
     }
 
     #[test]
