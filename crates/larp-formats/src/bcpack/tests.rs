@@ -352,6 +352,8 @@ fn verify_all_backends_lanes(
     #[cfg(target_arch = "x86_64")]
     if std::arch::is_x86_feature_detected!("avx2") {
         let mut rec_avx2 = vec![0x55u8; blocks * stride];
+        // SAFETY: AVX2 support was checked immediately above; `rec_avx2.len() == blocks * stride`
+        // and `widths`/`per` come from a valid BC format (12 or 16 lanes, widths in `3..=7`).
         let res_avx2 = unsafe { simd::lanes_avx2(t, widths, per, blocks, src, &mut rec_avx2) };
         assert_eq!(
             res_avx2, res_scalar,
@@ -685,6 +687,8 @@ fn bcpack_throughput_compare() {
                 {
                     median_mbs(out_mb, 5, || {
                         for _ in 0..iters {
+                            // SAFETY: `has_avx2` confirmed runtime AVX2 support; `rec.len() == blocks * stride`
+                            // and `widths`/`per` are valid for `bc`.
                             unsafe { simd::lanes_avx2(&t, widths, per, blocks, &src, &mut rec) }
                                 .unwrap();
                             std::hint::black_box(&rec);
