@@ -102,6 +102,13 @@ pub enum Role {
     Laser,
     /// Depth-buffer collision stand-in for GPU particles (`CS_CollisionRaytraced`).
     Particle,
+    /// World irradiance cache / Primary probe grid / LightMixer 56-byte L2 SH
+    /// probe buffer (`CS_Primary_PrefilterAndIntegrateIrradianceSH`,
+    /// `CS_IrradianceCache_IntegrateIrradianceSH`, `CS_LightMixer_SampleIrradianceCache`).
+    ProbeSH { slot: (u8, u32) },
+    /// Primary probe grid 2D octahedral irradiance atlas
+    /// (`CS_Primary_IntegrateIrradianceOcta`).
+    ProbeOcta,
 }
 
 impl Role {
@@ -119,7 +126,13 @@ impl Role {
             Self::RayMiss => Some(VIEW_RAYMISS),
             Self::Secondary => Some(VIEW_SECONDARY),
             Self::Lights => Some(VIEW_LIGHTS),
-            Self::Radiance | Self::Air | Self::Alpha | Self::Laser | Self::Particle => None,
+            Self::Radiance
+            | Self::Air
+            | Self::Alpha
+            | Self::Laser
+            | Self::Particle
+            | Self::ProbeSH { .. }
+            | Self::ProbeOcta => None,
         }
     }
 }
@@ -149,6 +162,14 @@ pub fn role(container: &[u8]) -> Option<Role> {
         Some(Role::Laser)
     } else if has(b"CS_CollisionRaytraced") {
         Some(Role::Particle)
+    } else if has(b"CS_Primary_PrefilterAndIntegrateIrradianceSH") {
+        Some(Role::ProbeSH { slot: PROBE_PRIMARY_SH })
+    } else if has(b"CS_IrradianceCache_IntegrateIrradianceSH")
+        || has(b"CS_LightMixer_SampleIrradianceCache")
+    {
+        Some(Role::ProbeSH { slot: PROBE_IRRAD_SH })
+    } else if has(b"CS_Primary_IntegrateIrradianceOcta") {
+        Some(Role::ProbeOcta)
     } else if has(b"CS_TemporalResolve2_Opaque") {
         Some(Role::Reflect(ReflectKind { target: ReflectTarget::Opaque, slots: REFLECTED, depth: REFLECT_DEPTH }))
     } else if has(b"CS_TemporalResolve1_Opaque") {
@@ -245,6 +266,11 @@ pub(crate) const LASER_OUT: (u8, u32) = (1, 16);
 pub(crate) const PARTICLE_COUNTS: (u8, u32) = (1, 16);
 pub(crate) const PARTICLE_EMITTERS: (u8, u32) = (1, 40);
 pub(crate) const PARTICLE_STATE: (u8, u32) = (1, 80);
+/// 56-byte L2 SH probe buffer UAV slots (`RWByteAddressBuffer`).
+pub(crate) const PROBE_PRIMARY_SH: (u8, u32) = (1, 8);
+pub(crate) const PROBE_IRRAD_SH: (u8, u32) = (1, 24);
+/// 2D octahedral irradiance atlas UAV slot (`CS_Primary_IntegrateIrradianceOcta`).
+pub(crate) const PROBE_PRIMARY_OCTA: (u8, u32) = (1, 8);
 /// Fallback `[near, tan_y]` when camera constants cannot be read.
 pub(crate) const FALLBACK_CAMERA: [f32; 2] = [0.1, 0.45];
 
@@ -673,6 +699,9 @@ struct Pass {
     cache_depth: ID3D12PipelineState,
     laser: ID3D12PipelineState,
     particle: ID3D12PipelineState,
+    probe_sh: ID3D12PipelineState,
+    probe_octa_f32: ID3D12PipelineState,
+    probe_octa_f16: ID3D12PipelineState,
     cells: ID3D12Resource,
     points: ID3D12Resource,
     stats: ID3D12Resource,
@@ -854,6 +883,9 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
             cache_depth,
             laser,
             particle,
+            probe_sh,
+            probe_octa_f32,
+            probe_octa_f16,
         ],
     ) = pipelines_from(device, SOURCE_EXT, [
         ("PLACE_EXT", s!("place_ext")),
@@ -873,6 +905,9 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
         ("CACHE_DEPTH", s!("cache_depth")),
         ("LASER", s!("march_laser")),
         ("PARTICLE", s!("collide_particles")),
+        ("PROBE_SH", s!("lift_probe_sh")),
+        ("PROBE_OCTA_F32", s!("lift_probe_octa_f32")),
+        ("PROBE_OCTA_F16", s!("lift_probe_octa_f16")),
     ])?;
     let made = |bytes| buffer(bytes).ok_or_else(windows::core::Error::empty);
     Ok(Pass {
@@ -905,6 +940,9 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
         cache_depth,
         laser,
         particle,
+        probe_sh,
+        probe_octa_f32,
+        probe_octa_f16,
         cells: made(CELL_BYTES)?,
         points: made(POINT_BYTES)?,
         stats: made(256)?,
@@ -1093,6 +1131,13 @@ pub fn after(list: &HostList, role: Role, views: &Views) -> bool {
         Role::Lights => lights > 0.0 && views.aux0.is_some() && views.aux1.is_some(),
         Role::Laser => laser_depth && DEPTH_CACHED.load(Ordering::Relaxed) && views.aux0.is_some(),
         Role::Particle => particle_depth && DEPTH_CACHED.load(Ordering::Relaxed) && views.aux0.is_some(),
+        Role::ProbeSH { .. } => lit && DEPTH_CACHED.load(Ordering::Relaxed) && views.size[0] > 0,
+        Role::ProbeOcta => {
+            lit && DEPTH_CACHED.load(Ordering::Relaxed)
+                && views.size[0] > 0
+                && views.size[1] > 0
+                && matches!(views.format, 26 | 10)
+        }
     };
     if !wanted {
         return false;
@@ -1107,6 +1152,8 @@ pub fn after(list: &HostList, role: Role, views: &Views) -> bool {
             | Role::Lights
             | Role::Laser
             | Role::Particle
+            | Role::ProbeSH { .. }
+            | Role::ProbeOcta
             | Role::Resolve { .. }
     ) && constant == 0.0
         && !kept
@@ -1324,6 +1371,31 @@ pub fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 sync_uavs(l, img_res, None, &[]);
                 return true;
             }
+            Role::ProbeSH { .. } => {
+                list.time_pipeline("ambient_probe_sh");
+                let mut words = [0u32; 16];
+                words[0] = level.max(1.0).to_bits();
+                words[6] = views.size[0];
+                let groups_x = views.size[0].div_ceil(64).min(65535);
+                sync_uavs(l, img_res, None, &[]);
+                bind_ext(&words, views.depth, views.depth, views.depth, views.image, views.image);
+                dispatch(&pass.probe_sh, groups_x, 1, 1);
+                sync_uavs(l, img_res, None, &[]);
+                return true;
+            }
+            Role::ProbeOcta => {
+                list.time_pipeline("ambient_probe_octa");
+                let mut words = [0u32; 16];
+                words[0] = level.max(1.0).to_bits();
+                words[6] = views.size[0];
+                words[7] = views.size[1];
+                let pso = if views.format == 10 { &pass.probe_octa_f16 } else { &pass.probe_octa_f32 };
+                sync_uavs(l, img_res, None, &[]);
+                bind_ext(&words, views.depth, views.depth, views.depth, views.image, views.image);
+                dispatch(pso, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
+                sync_uavs(l, img_res, None, &[]);
+                return true;
+            }
             _ => {}
         }
 
@@ -1385,7 +1457,9 @@ pub fn after(list: &HostList, role: Role, views: &Views) -> bool {
             | Role::Secondary
             | Role::Lights
             | Role::Laser
-            | Role::Particle => {
+            | Role::Particle
+            | Role::ProbeSH { .. }
+            | Role::ProbeOcta => {
                 unreachable!()
             }
             Role::Radiance => {
@@ -1694,6 +1768,22 @@ mod tests {
         assert_eq!(role(b"..CS_ShadowTileBalanceRTCost_7b2c3c1d.."), Some(Role::Lights));
         assert_eq!(role(b"..CS_LaserLightShadowRaytracing_32ed072b.."), Some(Role::Laser));
         assert_eq!(role(b"..CS_CollisionRaytraced_caf96a32.."), Some(Role::Particle));
+        assert_eq!(
+            role(b"..CS_Primary_PrefilterAndIntegrateIrradianceSH_0026badd_Wrapped.."),
+            Some(Role::ProbeSH { slot: PROBE_PRIMARY_SH })
+        );
+        assert_eq!(
+            role(b"..CS_IrradianceCache_IntegrateIrradianceSH_cb05754f_Wrapped.."),
+            Some(Role::ProbeSH { slot: PROBE_IRRAD_SH })
+        );
+        assert_eq!(
+            role(b"..CS_LightMixer_SampleIrradianceCache_72e643bc_Wrapped.."),
+            Some(Role::ProbeSH { slot: PROBE_IRRAD_SH })
+        );
+        assert_eq!(
+            role(b"..CS_Primary_IntegrateIrradianceOcta_87137203_Wrapped.."),
+            Some(Role::ProbeOcta)
+        );
         assert_eq!(role(b"CS_TemporalResolve"), None);
         assert_eq!(
             role(b"..CS_TemporalResolve2_Opaque_FrameStatistics_357e0818_Wrapped.."),
@@ -1801,6 +1891,9 @@ mod tests {
             ("CACHE_DEPTH", s!("cache_depth")),
             ("LASER", s!("march_laser")),
             ("PARTICLE", s!("collide_particles")),
+            ("PROBE_SH", s!("lift_probe_sh")),
+            ("PROBE_OCTA_F32", s!("lift_probe_octa_f32")),
+            ("PROBE_OCTA_F16", s!("lift_probe_octa_f16")),
         ] {
             crate::host::compile(&format!("#define {part}\n{SOURCE_EXT}"), entry, s!("cs_5_1"))
                 .unwrap_or_else(|e| panic!("EXT/{part}: {e}"));

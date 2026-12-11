@@ -5435,6 +5435,60 @@ impl State {
                     flags: 0,
                 });
             }
+            Role::ProbeSH { slot } => {
+                let Some((bytes, sh_h)) = self.table_buffer(t, true, ResourceType::Uav, slot).filter(|(b, _)| *b >= 56)
+                else {
+                    once!(?slot, "no SH probe buffer for irradiance stand-in: another table");
+                    return false;
+                };
+                let count = (bytes / 56).min(u64::from(u32::MAX)) as u32;
+                return crate::ambient::after(list, role, &Views {
+                    image: sh_h,
+                    image_res: None,
+                    depth: sh_h,
+                    aux0: None,
+                    aux1: None,
+                    stencil: None,
+                    normal: None,
+                    aux_uav: None,
+                    aux_uav_res: None,
+                    format: 0,
+                    size: [count, 1],
+                    slices: 1,
+                    probe: None,
+                    camera: None,
+                    flags: 0,
+                });
+            }
+            Role::ProbeOcta => {
+                let Some((of, octa_h, octa_res)) =
+                    entry_res(ResourceType::Uav, crate::ambient::PROBE_PRIMARY_OCTA).filter(|(d, _, _)| {
+                    d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+                        && matches!(d.Format.0, 26 | 10)
+                        && d.Width > 0
+                        && d.Height > 0
+                }) else {
+                    once!("no octa probe atlas for irradiance stand-in: another table");
+                    return false;
+                };
+                return crate::ambient::after(list, role, &Views {
+                    image: octa_h,
+                    image_res: Some(octa_res),
+                    depth: octa_h,
+                    aux0: None,
+                    aux1: None,
+                    stencil: None,
+                    normal: None,
+                    aux_uav: None,
+                    aux_uav_res: None,
+                    format: of.Format.0 as u32,
+                    size: [of.Width as u32, of.Height],
+                    slices: 1,
+                    probe: None,
+                    camera: None,
+                    flags: 0,
+                });
+            }
             _ => {}
         }
         let image = match role {
@@ -5452,7 +5506,9 @@ impl State {
             | Role::Secondary
             | Role::Lights
             | Role::Laser
-            | Role::Particle => unreachable!(),
+            | Role::Particle
+            | Role::ProbeSH { .. }
+            | Role::ProbeOcta => unreachable!(),
         };
         let depth = match role {
             Role::Resolve { .. } => entry(ResourceType::Srv, DEPTH),
@@ -5463,7 +5519,9 @@ impl State {
             | Role::Secondary
             | Role::Lights
             | Role::Laser
-            | Role::Particle => unreachable!(),
+            | Role::Particle
+            | Role::ProbeSH { .. }
+            | Role::ProbeOcta => unreachable!(),
         };
         let (Some((of, image, image_res)), Some((seen, depth))) = (image, depth) else {
             once!(?role, "no stand-in for the indirect light: other tables");

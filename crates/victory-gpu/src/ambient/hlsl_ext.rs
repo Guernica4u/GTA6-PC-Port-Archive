@@ -2590,4 +2590,96 @@ void collide_particles(uint3 at : SV_DispatchThreadID) {
     particle_state.Store(off + 76u, flags);
 }
 #endif
+
+#ifdef PROBE_SH
+// No-RT stand-in for GTA VI's 56-byte (28 x f16) L2 SH probe buffers written by
+// `CS_Primary_PrefilterAndIntegrateIrradianceSH` (1, 8),
+// `CS_IrradianceCache_IntegrateIrradianceSH` (1, 24), and
+// `CS_LightMixer_SampleIrradianceCache` (1, 24).
+// Layout verified from translated DXIL:
+// - dword[0] = f16(L0.r) | (f16(L0.g) << 16)
+// - dword[1] = f16(L0.b) | (f16(L1_0) << 16)
+// - dword[2..13] = remaining L1/L2 coefficients + pad
+RWByteAddressBuffer sh_buf : register(u0);
+
+[RootSignature(RS_EXT)]
+[numthreads(64, 1, 1)]
+void lift_probe_sh(uint3 at : SV_DispatchThreadID) {
+    uint idx = at.x;
+    if (idx >= width) return;
+
+    float indoor = stencil_cache_ready() ? smoothstep(0.08, 0.35, cam_indoor_share()) : 0.0;
+    if (indoor <= 0.001) return;
+
+    float4 slow = cells[CELLS];
+    float3 neutral = float3(0.16, 0.15, 0.14);
+    float3 base = slow.a > 0.0 ? lerp(clamp(room_bounce_base(), 0.03, 1.5), neutral, 0.25) : neutral;
+    // Constant isotropic radiance L projects onto orthonormal SH L0 as 2*sqrt(pi)*L = L / Y00.
+    static const float SH_L0_UNIT = 3.5449077;
+    float3 floor_l0 = base * level * indoor * SH_L0_UNIT;
+
+    uint off = idx * 56u;
+    uint dw0 = sh_buf.Load(off);
+    uint dw1 = sh_buf.Load(off + 4u);
+    float3 l0 = float3(
+        f16tof32(dw0 & 0xFFFFu),
+        f16tof32(dw0 >> 16u),
+        f16tof32(dw1 & 0xFFFFu)
+    );
+    if (!ok3(l0) || garbage(l0)) l0 = float3(0.0, 0.0, 0.0);
+
+    if (any(floor_l0 > l0)) {
+        float3 out_l0 = max(l0, floor_l0);
+        uint out_dw0 = (f32tof16(out_l0.r) & 0xFFFFu) | ((f32tof16(out_l0.g) & 0xFFFFu) << 16u);
+        uint out_dw1 = (f32tof16(out_l0.b) & 0xFFFFu) | (dw1 & 0xFFFF0000u);
+        sh_buf.Store(off, out_dw0);
+        sh_buf.Store(off + 4u, out_dw1);
+    }
+}
+#endif
+
+#ifdef PROBE_OCTA_F32
+RWTexture2D<float3> octa_f32 : register(u0);
+
+[RootSignature(RS_EXT)]
+[numthreads(8, 8, 1)]
+void lift_probe_octa_f32(uint3 at : SV_DispatchThreadID) {
+    if (at.x >= width || at.y >= height) return;
+    float indoor = stencil_cache_ready() ? smoothstep(0.08, 0.35, cam_indoor_share()) : 0.0;
+    if (indoor <= 0.001) return;
+    float4 slow = cells[CELLS];
+    float3 neutral = float3(0.16, 0.15, 0.14);
+    float3 base = slow.a > 0.0 ? lerp(clamp(room_bounce_base(), 0.03, 1.5), neutral, 0.25) : neutral;
+    float3 floor_v = base * level * indoor;
+    int2 p = int2(at.xy);
+    float3 was = max(octa_f32[p], 0.0);
+    if (!ok3(was) || garbage(was)) was = float3(0.0, 0.0, 0.0);
+    if (any(floor_v > was)) {
+        octa_f32[p] = max(was, floor_v);
+    }
+}
+#endif
+
+#ifdef PROBE_OCTA_F16
+RWTexture2D<float4> octa_f16 : register(u0);
+
+[RootSignature(RS_EXT)]
+[numthreads(8, 8, 1)]
+void lift_probe_octa_f16(uint3 at : SV_DispatchThreadID) {
+    if (at.x >= width || at.y >= height) return;
+    float indoor = stencil_cache_ready() ? smoothstep(0.08, 0.35, cam_indoor_share()) : 0.0;
+    if (indoor <= 0.001) return;
+    float4 slow = cells[CELLS];
+    float3 neutral = float3(0.16, 0.15, 0.14);
+    float3 base = slow.a > 0.0 ? lerp(clamp(room_bounce_base(), 0.03, 1.5), neutral, 0.25) : neutral;
+    float3 floor_v = base * level * indoor;
+    int2 p = int2(at.xy);
+    float4 was4 = octa_f16[p];
+    float3 was = max(was4.rgb, 0.0);
+    if (!ok3(was) || garbage(was)) was = float3(0.0, 0.0, 0.0);
+    if (any(floor_v > was)) {
+        octa_f16[p] = float4(max(was, floor_v), was4.a);
+    }
+}
+#endif
 "#;
