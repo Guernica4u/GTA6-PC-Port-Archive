@@ -237,12 +237,24 @@ impl<R> Stage<R> {
 /// the swap chain is occluded (`DXGI_STATUS_OCCLUDED`).
 static LAST_PRESENT_OK: AtomicBool = AtomicBool::new(true);
 
+/// Whether the most recent `IDXGISwapChain3::Present` returned a healthy
+/// status (`S_OK` or `DXGI_STATUS_OCCLUDED`), allowing depth-2 deferred
+/// pipelining to stay active across occluded windows without collapsing to
+/// depth-1 synchronous blocking.
+static LAST_PRESENT_HEALTHY: AtomicBool = AtomicBool::new(true);
+
 pub(super) fn last_present_ok() -> bool {
     LAST_PRESENT_OK.load(Ordering::Acquire)
 }
 
-pub(super) fn note_present_ok(ok: bool) {
-    LAST_PRESENT_OK.store(ok, Ordering::Release);
+pub(super) fn last_present_healthy() -> bool {
+    LAST_PRESENT_HEALTHY.load(Ordering::Acquire)
+}
+
+pub(super) fn note_present_status(status: windows::core::HRESULT) {
+    use windows::Win32::Foundation::{DXGI_STATUS_OCCLUDED, S_OK};
+    LAST_PRESENT_OK.store(status == S_OK, Ordering::Release);
+    LAST_PRESENT_HEALTHY.store(status == S_OK || status == DXGI_STATUS_OCCLUDED, Ordering::Release);
 }
 
 /// Since the last frame-rate line: presents run on `victory-send`,
@@ -359,7 +371,7 @@ fn run_present(job: Pending) -> Done {
     // `victory-send` runs no subsequent `ExecuteCommandLists` until `Present`
     // returns.
     let (status, finished_at, elapsed) = unsafe { present_now(&job.swap_chain, job.allow_tearing) };
-    note_present_ok(status == windows::Win32::Foundation::S_OK);
+    note_present_status(status);
     STATS[0].fetch_add(1, Ordering::Relaxed);
     STATS[1].fetch_add(elapsed.as_nanos() as u64, Ordering::Relaxed);
     Done {

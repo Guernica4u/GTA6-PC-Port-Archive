@@ -2339,6 +2339,46 @@ pub(crate) fn remapped(at: usize, len: usize) {
     ranges.push((start, end));
 }
 
+/// Batch version of [`remapped`] taking `REMAPPED` once for all overlapping runs.
+pub(crate) fn remapped_batch(spans: &[(usize, usize)]) {
+    use std::sync::atomic::Ordering::Relaxed;
+    const MOST: usize = 1 << 17;
+    let s0 = SPANNED[0].load(Relaxed);
+    let s1 = SPANNED[1].load(Relaxed);
+    let mut matching: Vec<(u64, u64)> = Vec::new();
+    for &(at, len) in spans {
+        if len == 0 {
+            continue;
+        }
+        let (start, end) = (at as u64, at.saturating_add(len) as u64);
+        if end <= s0 || start >= s1 {
+            continue;
+        }
+        matching.push((start, end));
+    }
+    if matching.is_empty() {
+        return;
+    }
+    let mut ranges = REMAPPED.lock().unwrap_or_else(|e| e.into_inner());
+    STALE[1].fetch_add(matching.len() as u64, Relaxed);
+    for (start, end) in matching {
+        if let Some(last) = ranges.last_mut()
+            && last.1 == start
+        {
+            last.1 = end;
+            continue;
+        }
+        if ranges.len() >= MOST {
+            join(&mut ranges);
+            if ranges.len() >= MOST {
+                STALE[2].fetch_add(ranges.len() as u64, Relaxed);
+                ranges.clear();
+            }
+        }
+        ranges.push((start, end));
+    }
+}
+
 /// Ranges of memory, those that touch made one (DexNom/VIctory 921d8d3b:
 /// several threads map and write, some 5,000 ranges a frame, the same
 /// textures' over and over, and each was looked up).

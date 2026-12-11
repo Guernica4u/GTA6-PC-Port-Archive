@@ -6584,12 +6584,38 @@ impl Shadow {
         }
         let began = std::time::Instant::now();
         let copied = self.update_in(from, to);
+        let elapsed = began.elapsed();
         if !self.window && !self.init_synced.load(Ordering::Relaxed) && from <= start && to >= end {
             self.init_synced.store(true, Ordering::Release);
         }
         crate::recomp_mem::mark_gpu_only_synced(from as u64, to as u64);
         if copied > 0 {
-            self.count_copy(copied, began.elapsed());
+            self.count_copy(copied, elapsed);
+        }
+        if crate::host::panel::log_hitches_on() && elapsed.as_micros() >= 2_000 {
+            let kind = if self.card.is_some() {
+                "card"
+            } else if self.window {
+                "window"
+            } else if self.mapped {
+                "mapped"
+            } else {
+                "host"
+            };
+            tracing::info!(
+                target: "victory_gpu::perf",
+                frame = crate::frame::current(),
+                start = format_args!("{:#x}", self.start),
+                len = self.len,
+                from = format_args!("{:#x}", from),
+                span = to - from,
+                kind,
+                watched = self.watched.load(Ordering::Relaxed),
+                soft = crate::soft::any(from, to),
+                copied_kb = copied >> 10,
+                copy_ms = format_args!("{:.1}", elapsed.as_secs_f64() * 1e3),
+                "SHADOW_SLOW"
+            );
         }
         copied
     }

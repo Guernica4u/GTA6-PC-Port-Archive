@@ -1340,6 +1340,258 @@ mod tests {
         writing(top, PAGE);
         title_memory_remapped(top, usize::MAX);
     }
+
+    #[test]
+    fn protect_here_skips_split_placeholders_and_splits_adjacent_views() {
+        let _one = crate::watch::one_test_at_a_time();
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::System::Memory::{
+            CreateFileMappingW, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, MapViewOfFile3, PAGE_READWRITE,
+            UnmapViewOfFile, VirtualFree,
+        };
+        const N: usize = 8;
+        let base = placeholder(N);
+        let first = base / BLOCK;
+        // Commit 2 views by replacing placeholders at blocks 6 and 7, leaving blocks 0..6 as split placeholders.
+        // SAFETY: fresh pagefile section owned by the test.
+        let view_section = unsafe {
+            CreateFileMappingW(
+                INVALID_HANDLE_VALUE,
+                std::ptr::null(),
+                PAGE_READWRITE,
+                0,
+                (2 * BLOCK) as u32,
+                std::ptr::null(),
+            )
+        };
+        assert!(!view_section.is_null());
+        for i in 0..2 {
+            let addr = base + (6 + i) * BLOCK;
+            // SAFETY: replacing our own split placeholder with an independent 64 KiB MapViewOfFile3 view.
+            let mapped = unsafe {
+                MapViewOfFile3(
+                    view_section,
+                    std::ptr::null_mut(),
+                    addr as *mut _,
+                    (i * BLOCK) as u64,
+                    BLOCK,
+                    MEM_REPLACE_PLACEHOLDER,
+                    PAGE_READWRITE,
+                    std::ptr::null_mut(),
+                    0,
+                )
+            };
+            assert_eq!(mapped.Value as usize, addr);
+            crate::inplace::title_memory_view(addr, BLOCK, view_section as usize, (i * BLOCK) as u64);
+        }
+
+        let before = super::vp_stats_peek();
+        {
+            let g = guards();
+            protect_here(&g, first, first + N);
+            for b in first..first + 6 {
+                assert!(g.absent.contains(b), "split placeholder block {b} must be absent");
+                assert!(!g.protected.contains(b));
+            }
+            for b in first + 6..first + N {
+                assert!(g.protected.contains(b), "mapped view block {b} must be protected");
+                assert!(g.clean.contains(b));
+            }
+            open(&g, base + 6 * BLOCK, base + N * BLOCK);
+            for b in first..first + 6 {
+                g.absent.remove(b);
+                g.held.remove(b);
+            }
+        }
+        let after = super::vp_stats_peek();
+        let here_calls = after[3] - before[3];
+        let fail_calls = after[4] - before[4];
+        // The 6 split placeholders fail once as a contiguous `[0..6)` slice (`fail_calls == 1`),
+        // and the 2 adjacent single-block views succeed directly (`2` calls, `0` bisection failures).
+        assert_eq!(fail_calls, 1, "expected 1 failed VirtualProtect across 6 split placeholders, got {fail_calls} (here_calls={here_calls})");
+        assert!(here_calls <= 3, "here_calls={here_calls}");
+
+        crate::inplace::views_gone(base + 6 * BLOCK, 2 * BLOCK);
+        for i in 0..2 {
+            // SAFETY: unmapping our view from MapViewOfFile3.
+            unsafe {
+                UnmapViewOfFile(windows_sys::Win32::System::Memory::MEMORY_MAPPED_VIEW_ADDRESS {
+                    Value: (base + (6 + i) * BLOCK) as *mut _,
+                });
+            }
+        }
+        for i in 0..6 {
+            // SAFETY: freeing split placeholders.
+            unsafe { VirtualFree((base + i * BLOCK) as *mut _, 0, MEM_RELEASE) };
+        }
+        // SAFETY: closing section created above.
+        unsafe {
+            CloseHandle(view_section);
+        }
+    }
+
+    #[test]
+    fn title_memory_soft_remapped_batch_clears_old_guards_and_marks_peer_aliased() {
+        let _one = crate::watch::one_test_at_a_time();
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::System::Memory::{CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile, PAGE_READWRITE, UnmapViewOfFile};
+        // SAFETY: two real views of a pagefile section for peer alias + old view cleanup.
+        let (section, peer_view, old_view) = unsafe {
+            let section = CreateFileMappingW(
+                INVALID_HANDLE_VALUE,
+                std::ptr::null(),
+                PAGE_READWRITE,
+                0,
+                (2 * BLOCK) as u32,
+                std::ptr::null(),
+            );
+            assert!(!section.is_null());
+            let a = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, BLOCK).Value as usize;
+            let b = MapViewOfFile(section, FILE_MAP_WRITE, 0, BLOCK as u32, BLOCK).Value as usize;
+            assert_ne!(a, 0);
+            assert_ne!(b, 0);
+            (section, a, b)
+        };
+        let peer_block = peer_view / BLOCK;
+        let old_block = old_view / BLOCK;
+        let soft_new = 0x7_b100_0000usize;
+        let soft_block = soft_new / BLOCK;
+        crate::inplace::title_memory_view(peer_view, BLOCK, section as usize, 0);
+        crate::inplace::title_memory_view(old_view, BLOCK, section as usize, BLOCK as u64);
+        assert!(guard(peer_view, peer_view + BLOCK).is_some());
+        assert!(guard(old_view, old_view + BLOCK).is_some());
+        assert!(PROTECTED.any(peer_block, peer_block + 1));
+        assert!(PROTECTED.any(old_block, old_block + 1));
+
+        title_memory_soft_remapped_batch(
+            &[(old_view, BLOCK)],
+            &[(soft_new, BLOCK, section as usize, 0)],
+        );
+
+        let g = guards_shared();
+        assert!(!PROTECTED.any(old_block, old_block + 1), "unmapped old block must be unprotected");
+        assert!(!g.protected.contains(old_block));
+        assert!(PROTECTED.any(peer_block, peer_block + 1), "surviving peer stays guarded");
+        assert!(g.aliased.contains(peer_block), "surviving peer must be marked aliased");
+        drop(g);
+
+        assert_eq!(crate::inplace::cover(soft_new, BLOCK), crate::inplace::Cover::Run(section as usize, 0));
+        assert_eq!(crate::inplace::cover(old_view, BLOCK), crate::inplace::Cover::None);
+
+        title_memory_soft_remapped_batch(&[(soft_new, BLOCK), (peer_view, BLOCK)], &[]);
+        let g = guards_shared();
+        assert!(!g.protected.contains(peer_block) && !g.aliased.contains(peer_block));
+        assert!(!g.absent.contains(soft_block));
+        drop(g);
+
+        // SAFETY: unmapping and closing test section.
+        unsafe {
+            UnmapViewOfFile(windows_sys::Win32::System::Memory::MEMORY_MAPPED_VIEW_ADDRESS {
+                Value: peer_view as *mut _,
+            });
+            UnmapViewOfFile(windows_sys::Win32::System::Memory::MEMORY_MAPPED_VIEW_ADDRESS {
+                Value: old_view as *mut _,
+            });
+            CloseHandle(section);
+        }
+    }
+
+    #[test]
+    fn protect_aliases_batch_skips_uncommitted_and_split_placeholders() {
+        let _one = crate::watch::one_test_at_a_time();
+        use windows_sys::Win32::System::Memory::{
+            MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, VirtualAlloc2,
+            VirtualFree,
+        };
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        const N: usize = 8;
+        // Reserve N blocks as one placeholder, then split 0..4 into 1-block placeholders
+        // so 4..8 stay a single 4-block uncommitted placeholder.
+        // SAFETY: fresh placeholder reservation owned and freed by this test.
+        let base = unsafe {
+            let p = VirtualAlloc2(
+                GetCurrentProcess(),
+                std::ptr::null(),
+                N * BLOCK,
+                MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+                PAGE_NOACCESS,
+                std::ptr::null_mut(),
+                0,
+            ) as usize;
+            assert_ne!(p, 0);
+            for k in 0..4 {
+                assert_ne!(
+                    VirtualFree((p + k * BLOCK) as *mut _, BLOCK, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER),
+                    0
+                );
+            }
+            p
+        };
+        let fake_section = 0xDEAD_E604usize;
+        for k in 0..4 {
+            crate::inplace::title_memory_view(base + k * BLOCK, BLOCK, fake_section, (k * BLOCK) as u64);
+        }
+        let first = base / BLOCK;
+        let blocks: Vec<usize> = (first..first + N).collect();
+        let before = super::vp_stats_peek();
+        let results = {
+            let g = guards_shared();
+            let mut claims = Claims::none();
+            protect_aliases_batch(&g, &blocks, Some(&mut claims))
+        };
+        let after = super::vp_stats_peek();
+        assert_eq!(results, vec![(false, false); N]);
+        assert!(!PROTECTED.any(first, first + N));
+        let fail_calls = after[4] - before[4];
+        assert!(fail_calls <= 2, "expected <= 2 failed VirtualProtect calls across 4 split + 4 contiguous placeholders, got {fail_calls}");
+
+        crate::inplace::views_gone(base, N * BLOCK);
+        for k in 0..4 {
+            // SAFETY: freeing individual split placeholders 0..4.
+            unsafe { VirtualFree((base + k * BLOCK) as *mut _, 0, MEM_RELEASE) };
+        }
+        // SAFETY: freeing coalesced placeholder 4..8.
+        unsafe { VirtualFree((base + 4 * BLOCK) as *mut _, 0, MEM_RELEASE) };
+    }
+
+    #[test]
+    fn protect_here_skips_adjacent_views_over_split_placeholders() {
+        let _one = crate::watch::one_test_at_a_time();
+        use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
+        const N: usize = 8;
+        let base = placeholder(N);
+        let first = base / BLOCK;
+        let fake_section = 0xDEAD_E605usize;
+        for k in 0..N {
+            crate::inplace::title_memory_view(base + k * BLOCK, BLOCK, fake_section, (k * BLOCK) as u64);
+        }
+        let blocks: Vec<usize> = (first..first + N).collect();
+        let before = super::vp_stats_peek();
+        {
+            let g = guards_shared();
+            let _claims = Claims::wait_for(&blocks);
+            protect_here(&g, first, first + N);
+            let holes = known_holes();
+            for &b in &blocks {
+                assert!(g.absent.contains(b), "split placeholder block {b} must be absent");
+                if holes {
+                    assert!(g.held.contains(b), "split placeholder block {b} must be held");
+                }
+                g.absent.remove(b);
+                g.held.remove(b);
+            }
+            assert!(!PROTECTED.any(first, first + N));
+        }
+        let after = super::vp_stats_peek();
+        let fail_calls = after[4] - before[4];
+        assert_eq!(fail_calls, 1, "expected 1 failed VirtualProtect across 8 split-placeholder adjacent views, got {fail_calls}");
+
+        crate::inplace::views_gone(base, N * BLOCK);
+        for k in 0..N {
+            // SAFETY: freeing individual split placeholders.
+            unsafe { VirtualFree((base + k * BLOCK) as *mut _, 0, MEM_RELEASE) };
+        }
+    }
 }
 
 #[cfg(test)]

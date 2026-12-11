@@ -1522,7 +1522,7 @@ fn tell_written(shown: Vec<(usize, usize)>) {
         #[cfg(all(windows, feature = "diagnostics"))]
         victory_gpu::title_memory_landed(at, bytes);
         if stream_notice() {
-            victory_gpu::kernel_will_write(at, bytes);
+            victory_gpu::pages_written_beside(at, bytes);
         } else {
             victory_gpu::title_memory_written(at, bytes, true);
         }

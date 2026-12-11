@@ -683,13 +683,20 @@ static STATS: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
 static WAITABLE_NS_TOTAL: AtomicU64 = AtomicU64::new(0);
 static SEND_PREP_NS_TOTAL: AtomicU64 = AtomicU64::new(0);
 static SEND_EXEC_NS_TOTAL: AtomicU64 = AtomicU64::new(0);
+static PRESENT_WAIT_IDLE_NS_TOTAL: AtomicU64 = AtomicU64::new(0);
 
-/// Monotonic cumulative `(waitable_ns, send_prep_ns, send_exec_ns)` for `SLOW_PRESENT`.
-pub(super) fn hitch_counters_ns() -> [u64; 3] {
+pub(super) fn record_waitable_ns(ns: u64) {
+    WAITABLE_NS_TOTAL.fetch_add(ns, Ordering::Relaxed);
+}
+
+/// Monotonic cumulative `(waitable_ns, send_prep_ns, send_exec_ns, present_wait_idle_ns)`
+/// for `SLOW_PRESENT`.
+pub(super) fn hitch_counters_ns() -> [u64; 4] {
     [
         WAITABLE_NS_TOTAL.load(Ordering::Relaxed),
         SEND_PREP_NS_TOTAL.load(Ordering::Relaxed),
         SEND_EXEC_NS_TOTAL.load(Ordering::Relaxed),
+        PRESENT_WAIT_IDLE_NS_TOTAL.load(Ordering::Relaxed),
     ]
 }
 
@@ -750,9 +757,41 @@ impl PresentWorker {
 
     fn wait_idle(&self) {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !st.busy {
+            return;
+        }
+        let began = std::time::Instant::now();
         while st.busy {
             st = self.idle.wait(st).unwrap_or_else(|e| e.into_inner());
         }
+        PRESENT_WAIT_IDLE_NS_TOTAL.fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
+
+    fn wait_idle_timeout(&self, max_wait: std::time::Duration) -> bool {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !st.busy {
+            return true;
+        }
+        let began = std::time::Instant::now();
+        let deadline = began + max_wait;
+        while st.busy {
+            let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                PRESENT_WAIT_IDLE_NS_TOTAL.fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                return false;
+            };
+            let (guard, res) = self.idle.wait_timeout(st, rem).unwrap_or_else(|e| e.into_inner());
+            st = guard;
+            if res.timed_out() && st.busy {
+                PRESENT_WAIT_IDLE_NS_TOTAL.fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                return false;
+            }
+        }
+        PRESENT_WAIT_IDLE_NS_TOTAL.fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        true
+    }
+
+    fn is_busy(&self) -> bool {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).busy
     }
 
     fn run_one(&self, job: Box<dyn FnOnce() + Send>) {
@@ -811,6 +850,31 @@ fn present_worker_wait_idle() {
     if let Some(Some(w)) = PRESENT_WORKER.get() {
         w.wait_idle();
     }
+}
+
+fn present_worker_wait_idle_timeout(max_wait: std::time::Duration) {
+    if let Some(Some(w)) = PRESENT_WORKER.get() {
+        let _ = w.wait_idle_timeout(max_wait);
+    }
+}
+
+fn present_worker_is_busy() -> bool {
+    PRESENT_WORKER
+        .get()
+        .and_then(|o| o.as_ref())
+        .is_some_and(|w| w.is_busy())
+}
+
+fn present_wait_budget() -> std::time::Duration {
+    static US: OnceLock<u64> = OnceLock::new();
+    let us = *US.get_or_init(|| {
+        std::env::var("VICTORY_PRESENT_WAIT_US")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(500)
+            .min(100_000)
+    });
+    std::time::Duration::from_micros(us)
 }
 
 /// Waits until every job handed so far is on the queue (and any deferred
@@ -927,10 +991,19 @@ fn worker() {
                 super::fail(format_args!("the send stage panicked preparing the submission of fence value {value} (VICTORY_SEND_STAGE=1)"));
             }
         };
-        // Strict FIFO barrier: wait for any prior frame's `Present(N-1)` to
-        // return BEFORE waiting for a trailing `present_copy(N)` or touching
-        // `IDXGISwapChain3`.
-        present_worker_wait_idle();
+        // Wait briefly for `Present(N-1)` so normal fast presents keep strict
+        // queue FIFO order with zero display-latency inflation; if `Present`
+        // stalls (e.g., DWM/DXGI wait), release non-swapchain Frame N+1 GPU
+        // batches once the budget expires so `victory-send` and `victory-relay`
+        // keep feeding the GPU instead of starving the title.
+        if ready.deferred_copy.is_some() || ready.post_present.is_some() {
+            present_worker_wait_idle();
+        } else {
+            let budget = present_wait_budget();
+            if !budget.is_zero() {
+                present_worker_wait_idle_timeout(budget);
+            }
+        }
         // Coalesce an already-queued trailing `present_copy` / `DeferredCopy`
         // onto Frame N's last graphics submission, fusing plain copies directly
         // onto `ready.open_tail` (0 extra command lists / `ExecuteCommandLists`
@@ -967,6 +1040,21 @@ fn worker() {
                 ready.post_present = next_job.post_present;
                 done_count += 1;
             }
+        }
+        // Unconditional swap-chain gate strictly after `can_coalesce_present()`:
+        // if a previous `Present` is still running, flush any pending offscreen
+        // graphics work first so the GPU stays busy, then wait for `Present(N-1)`
+        // before touching `IDXGISwapChain3` (`GetCurrentBackBufferIndex` / `Present`).
+        if ready.deferred_copy.is_some() || ready.post_present.is_some() {
+            if present_worker_is_busy()
+                && (!ready.lists.is_empty() || ready.deferred_pre.is_some() || ready.merged_pre.is_some())
+            {
+                if let Some(tc) = ready.open_tail.take() {
+                    close_open_tail(tc);
+                }
+                dispatch_prefix(host, &mut ready);
+            }
+            present_worker_wait_idle();
         }
         let dispatch_value = ready.value;
         // Phase 2 (`dispatch`): resolve deferred `present_copy` / open tail,

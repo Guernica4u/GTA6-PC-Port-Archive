@@ -1974,6 +1974,33 @@ pub(crate) fn note_our_write(at: usize, len: usize) {
     }
 }
 
+/// Coalesced [`note_our_write`] over multiple `spans` and pre-collected peer
+/// `alias_pages` under a single epoch increment.
+fn note_our_write_batch(spans: &[(usize, usize)], alias_pages: &[usize]) {
+    for &(at, len) in spans {
+        if len != 0 {
+            crate::finals::written(at, len);
+        }
+    }
+    if spans.is_empty() || !our_writes_noted() {
+        return;
+    }
+    let epoch = OUR_WRITE_NEXT.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+    for &(at, len) in spans {
+        if len == 0 {
+            continue;
+        }
+        let (first, last) = (at / PAGE, at.saturating_add(len).div_ceil(PAGE));
+        bump_write_buckets(&DIRECT_WRITE_BUCKET, first, last, epoch);
+        bump_write_buckets(&ANY_WRITE_BUCKET, first, last, epoch);
+    }
+    for &other in alias_pages {
+        let p = other / PAGE;
+        bump_write_buckets(&DIRECT_WRITE_BUCKET, p, p + 1, epoch);
+        bump_write_buckets(&ANY_WRITE_BUCKET, p, p + 1, epoch);
+    }
+}
+
 /// Notes that `landed_beside` wrote `spans` (and their aliases) via another
 /// view: `JOURNAL.notes` already has those pages, so only `ANY_WRITE_BUCKET`
 /// is bumped (invalidating early fills without forcing a kernel
@@ -3598,17 +3625,21 @@ pub(crate) const REGION_PLACEHOLDER: u32 = 1 << 8;
 /// and `protect_aliases_batch` for `prep breakdown per frame`.
 static VP_STATS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
-static VP_STATS_TOTAL: [std::sync::atomic::AtomicU64; 4] = [const {
+static VP_STATS_TOTAL: [std::sync::atomic::AtomicU64; 5] = [const {
     std::sync::atomic::AtomicU64::new(0)
-}; 4];
+}; 5];
 
 #[inline]
-fn record_vp_stat(vp_ns: u64, is_alias: bool) {
-    VP_STATS[0].fetch_add(vp_ns, std::sync::atomic::Ordering::Relaxed);
-    VP_STATS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    VP_STATS_TOTAL[0].fetch_add(vp_ns, std::sync::atomic::Ordering::Relaxed);
-    VP_STATS_TOTAL[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    VP_STATS_TOTAL[if is_alias { 2 } else { 3 }].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+fn record_vp_stat(vp_ns: u64, is_alias: bool, succeeded: bool) {
+    use std::sync::atomic::Ordering::Relaxed;
+    VP_STATS[0].fetch_add(vp_ns, Relaxed);
+    VP_STATS[1].fetch_add(1, Relaxed);
+    VP_STATS_TOTAL[0].fetch_add(vp_ns, Relaxed);
+    VP_STATS_TOTAL[1].fetch_add(1, Relaxed);
+    VP_STATS_TOTAL[if is_alias { 2 } else { 3 }].fetch_add(1, Relaxed);
+    if !succeeded {
+        VP_STATS_TOTAL[4].fetch_add(1, Relaxed);
+    }
 }
 
 pub(crate) fn vp_stats() -> [u64; 2] {
@@ -3618,15 +3649,16 @@ pub(crate) fn vp_stats() -> [u64; 2] {
     ]
 }
 
-/// Monotonic cumulative `(ns, total_calls, alias_calls, here_calls)` spent in
-/// `VirtualProtect`, for non-destructive frame-to-frame deltas in [`crate::host::panel`].
-pub(crate) fn vp_stats_peek() -> [u64; 4] {
+/// Monotonic cumulative `(ns, total_calls, alias_calls, here_calls, failed_calls)`
+/// spent in `VirtualProtect`, for non-destructive frame-to-frame deltas in [`crate::host::panel`].
+pub(crate) fn vp_stats_peek() -> [u64; 5] {
     use std::sync::atomic::Ordering::Relaxed;
     [
         VP_STATS_TOTAL[0].load(Relaxed),
         VP_STATS_TOTAL[1].load(Relaxed),
         VP_STATS_TOTAL[2].load(Relaxed),
         VP_STATS_TOTAL[3].load(Relaxed),
+        VP_STATS_TOTAL[4].load(Relaxed),
     ]
 }
 
@@ -5113,14 +5145,14 @@ fn protect_aliases_batch(g: &Guards, blocks: &[usize], mut claims: Option<&mut C
         }
         need_vp.push(pos);
     }
-    let protect_one = |pos: usize, results: &mut [(bool, bool)]| {
+    let protect_one = |pos: usize, results: &mut [(bool, bool)]| -> bool {
         let block = blocks[pos];
         let mut old = 0;
         let started = std::time::Instant::now();
         // SAFETY: title view memory; only its protection changes.
         let done = unsafe { VirtualProtect((block * BLOCK) as *const _, BLOCK, PAGE_READONLY, &mut old) } != 0;
         let vp_ns = started.elapsed().as_nanos() as u64;
-        record_vp_stat(vp_ns, true);
+        record_vp_stat(vp_ns, true, done);
         guard_class(block, 1);
         #[cfg(feature = "diagnostics")]
         {
@@ -5134,14 +5166,43 @@ fn protect_aliases_batch(g: &Guards, blocks: &[usize], mut claims: Option<&mut C
             #[cfg(feature = "diagnostics")]
             crate::faultbook::note(crate::faultbook::What::Alias, block, 0, 0);
             results[pos] = (true, false);
-            return;
+            return false;
         }
         if done {
             // SAFETY: as above; restore unexpected protection.
             unsafe { VirtualProtect((block * BLOCK) as *const _, BLOCK, old, &mut old) };
         }
         PROTECTED.clear(block);
+        !done
     };
+    let skip_uncommitted = |lo: &mut usize, hi: usize, uncommitted_until: &mut usize, force_probe: bool| -> usize {
+        let before = *lo;
+        while *lo < hi {
+            let block = blocks[need_vp[*lo]];
+            if block < *uncommitted_until {
+                PROTECTED.clear(block);
+                *lo += 1;
+                continue;
+            }
+            if !force_probe && !(block == *uncommitted_until && *uncommitted_until != 0) {
+                break;
+            }
+            let (end, _) = query_uncommitted(block);
+            #[cfg(feature = "diagnostics")]
+            tally(9, 1);
+            if end <= block {
+                *uncommitted_until = 0;
+                break;
+            }
+            *uncommitted_until = (*uncommitted_until).max(end);
+            while *lo < hi && blocks[need_vp[*lo]] < *uncommitted_until {
+                PROTECTED.clear(blocks[need_vp[*lo]]);
+                *lo += 1;
+            }
+        }
+        *lo - before
+    };
+    let mut uncommitted_until: usize = 0;
     let mut stack: Vec<(usize, usize)> = Vec::new();
     let mut i = 0;
     while i < need_vp.len() {
@@ -5149,11 +5210,27 @@ fn protect_aliases_batch(g: &Guards, blocks: &[usize], mut claims: Option<&mut C
         while j < need_vp.len() && blocks[need_vp[j]] == blocks[need_vp[j - 1]] + 1 {
             j += 1;
         }
-        stack.push((i, j));
-        while let Some((lo, hi)) = stack.pop() {
+        let base_block = blocks[need_vp[i]];
+        let sub_runs = crate::inplace::split_block_range_by_views(base_block, base_block + (j - i));
+        for &(sub_from, sub_to) in sub_runs.iter().rev() {
+            stack.push((i + (sub_from - base_block), i + (sub_to - base_block)));
+        }
+        while let Some((mut lo, hi)) = stack.pop() {
+            skip_uncommitted(&mut lo, hi, &mut uncommitted_until, false);
+            if lo >= hi {
+                continue;
+            }
             let run_len = hi - lo;
             if run_len == 1 {
-                protect_one(need_vp[lo], &mut results);
+                if protect_one(need_vp[lo], &mut results) {
+                    let block = blocks[need_vp[lo]];
+                    let (end, _) = query_uncommitted(block);
+                    #[cfg(feature = "diagnostics")]
+                    tally(9, 1);
+                    if end > block {
+                        uncommitted_until = uncommitted_until.max(end);
+                    }
+                }
                 continue;
             }
             let from = blocks[need_vp[lo]];
@@ -5169,7 +5246,7 @@ fn protect_aliases_batch(g: &Guards, blocks: &[usize], mut claims: Option<&mut C
                 ) != 0
             };
             let vp_ns = started.elapsed().as_nanos() as u64;
-            record_vp_stat(vp_ns, true);
+            record_vp_stat(vp_ns, true, done);
             #[cfg(feature = "diagnostics")]
             tally(8, vp_ns);
             if done && matches!(old, PAGE_READWRITE | PAGE_READONLY) {
@@ -5185,14 +5262,24 @@ fn protect_aliases_batch(g: &Guards, blocks: &[usize], mut claims: Option<&mut C
                     crate::faultbook::note(crate::faultbook::What::Alias, block, 0, 0);
                     results[pos] = (true, false);
                 }
-            } else {
-                if done {
-                    // SAFETY: restore unexpected protection before bisecting.
-                    unsafe {
-                        VirtualProtect((from * BLOCK) as *const _, run_len * BLOCK, old, &mut old);
-                    }
+            } else if done {
+                // SAFETY: restore unexpected protection before bisecting.
+                unsafe {
+                    VirtualProtect((from * BLOCK) as *const _, run_len * BLOCK, old, &mut old);
                 }
                 let mid = lo + run_len / 2;
+                stack.push((mid, hi));
+                stack.push((lo, mid));
+            } else {
+                let skipped = skip_uncommitted(&mut lo, hi, &mut uncommitted_until, true);
+                if lo >= hi {
+                    continue;
+                }
+                if skipped > 0 {
+                    stack.push((lo, hi));
+                    continue;
+                }
+                let mid = lo + (hi - lo) / 2;
                 stack.push((mid, hi));
                 stack.push((lo, mid));
             }
@@ -5934,7 +6021,7 @@ fn protect_here(g: &Guards, from: usize, to: usize) {
             done = false;
         }
         let vp_ns = started.elapsed().as_nanos() as u64;
-        record_vp_stat(vp_ns, false);
+        record_vp_stat(vp_ns, false, done);
         if done || to - from == 1 {
             guard_class(from, to - from);
             #[cfg(feature = "diagnostics")]
@@ -5948,14 +6035,75 @@ fn protect_here(g: &Guards, from: usize, to: usize) {
         g.protected.insert_all(from..to);
         g.clean.insert_all(from..to);
     };
-    let run = |from: usize, to: usize| {
+    let holes = known_holes();
+    let mut uncommitted_until: usize = 0;
+    let mut is_placeholder = false;
+    let run_range = |mut from: usize, to: usize, uncommitted_until: &mut usize, is_placeholder: &mut bool| {
+        if to - from > 1 {
+            for (mut sub_from, sub_to) in crate::inplace::split_block_range_by_views(from, to) {
+                skip_uncommitted_here(g, holes, &mut sub_from, sub_to, uncommitted_until, is_placeholder, false);
+                if sub_from >= sub_to {
+                    continue;
+                }
+                if set(sub_from, sub_to) {
+                    #[cfg(test)]
+                    in_flight(Step::ReadOnly);
+                    note(g, sub_from, sub_to);
+                } else {
+                    protect_each(g, sub_from, sub_to, &set, &note, uncommitted_until, is_placeholder);
+                }
+            }
+            return;
+        }
+        skip_uncommitted_here(g, holes, &mut from, to, uncommitted_until, is_placeholder, false);
+        if from >= to {
+            return;
+        }
         if set(from, to) {
             #[cfg(test)]
             in_flight(Step::ReadOnly);
             note(g, from, to);
             return;
         }
-        protect_each(g, from, to, &set, &note);
+        protect_each(g, from, to, &set, &note, uncommitted_until, is_placeholder);
+    };
+    let run = |from: usize, to: usize, uncommitted_until: &mut usize, is_placeholder: &mut bool| {
+        if !crate::soft::any(from * BLOCK, to * BLOCK) {
+            run_range(from, to, uncommitted_until, is_placeholder);
+            return;
+        }
+        let mut sub_from = from;
+        let mut block = from;
+        while block < to {
+            if crate::soft::any(block * BLOCK, (block + 1) * BLOCK) {
+                if sub_from < block {
+                    run_range(sub_from, block, uncommitted_until, is_placeholder);
+                }
+                #[cfg(test)]
+                in_flight(Step::Absent);
+                g.absent.insert(block);
+                if holes {
+                    g.held.insert(block);
+                }
+                PROTECTED.clear(block);
+                // Re-check against concurrent SeqCst `SOFT.set(page, false)` on
+                // a soft-page fault (`title_memory_soft_clear_bit` / `title_memory_soft_mapped`).
+                if !crate::soft::any(block * BLOCK, (block + 1) * BLOCK) {
+                    g.absent.remove(block);
+                    if holes {
+                        g.held.remove(block);
+                    }
+                    PROTECTED.set(block);
+                    sub_from = block;
+                } else {
+                    sub_from = block + 1;
+                }
+            }
+            block += 1;
+        }
+        if sub_from < to {
+            run_range(sub_from, to, uncommitted_until, is_placeholder);
+        }
     };
     // Ahead of the protection (`PROTECTED`).
     (from..to).for_each(|block| PROTECTED.set(block));
@@ -5966,7 +6114,7 @@ fn protect_here(g: &Guards, from: usize, to: usize) {
     let mut at = from;
     for (first, last) in left_alone_in(from, to) {
         if at < first {
-            run(at, first);
+            run(at, first, &mut uncommitted_until, &mut is_placeholder);
         }
         for block in first.max(at)..last {
             // (Unless it is read-only by now: guarded as another view's block
@@ -5979,8 +6127,60 @@ fn protect_here(g: &Guards, from: usize, to: usize) {
         at = at.max(last);
     }
     if at < to {
-        run(at, to);
+        run(at, to, &mut uncommitted_until, &mut is_placeholder);
     }
+}
+
+/// Skips known uncommitted or placeholder blocks at `[lo, hi)`, querying Windows
+/// across `uncommitted_until` boundaries when `force_probe` is set or `lo`
+/// reaches an adjacent region boundary (`lo == uncommitted_until`).
+fn skip_uncommitted_here(
+    g: &Guards,
+    holes: bool,
+    lo: &mut usize,
+    hi: usize,
+    uncommitted_until: &mut usize,
+    is_placeholder: &mut bool,
+    force_probe: bool,
+) -> usize {
+    let mark_absent = |block: usize, ph: bool| {
+        #[cfg(test)]
+        in_flight(Step::Absent);
+        g.absent.insert(block);
+        if holes && ph {
+            g.held.insert(block);
+        }
+        PROTECTED.clear(block);
+    };
+    let before = *lo;
+    while *lo < hi {
+        if *lo < *uncommitted_until {
+            let skip_to = hi.min(*uncommitted_until);
+            for block in *lo..skip_to {
+                mark_absent(block, *is_placeholder);
+            }
+            *lo = skip_to;
+            continue;
+        }
+        if !force_probe && !(*lo == *uncommitted_until && *uncommitted_until != 0) {
+            break;
+        }
+        let (end, ph) = query_uncommitted(*lo);
+        #[cfg(feature = "diagnostics")]
+        tally(9, 1);
+        if end <= *lo {
+            *uncommitted_until = 0;
+            break;
+        }
+        *uncommitted_until = end;
+        *is_placeholder = ph;
+        let skip_to = hi.min(end);
+        for block in *lo..skip_to {
+            mark_absent(block, *is_placeholder);
+        }
+        *lo = skip_to;
+    }
+    *lo - before
 }
 
 /// [`protect_here`] by binary bisection when a contiguous run fails to be made
@@ -5991,37 +6191,22 @@ fn protect_each(
     to: usize,
     set: &impl Fn(usize, usize) -> bool,
     note: &impl Fn(&Guards, usize, usize),
+    uncommitted_until: &mut usize,
+    is_placeholder: &mut bool,
 ) {
     if from >= to {
         return;
     }
-    let mut uncommitted_until = from;
-    let mut is_placeholder = false;
     let holes = known_holes();
-    let mark_absent = |block: usize, ph: bool| {
-        #[cfg(test)]
-        in_flight(Step::Absent);
-        g.absent.insert(block);
-        if holes && ph {
-            g.held.insert(block);
-        }
-        PROTECTED.clear(block);
-    };
     let mut stack: Vec<(usize, usize)> = Vec::new();
-    let (end, ph) = query_uncommitted(from);
-    #[cfg(feature = "diagnostics")]
-    tally(9, 1);
-    if end > from {
-        uncommitted_until = end;
-        is_placeholder = ph;
-        let skip_to = to.min(end);
-        for block in from..skip_to {
-            mark_absent(block, is_placeholder);
-        }
-        if skip_to >= to {
-            return;
-        }
-        stack.push((skip_to, to));
+    let mut start = from;
+    skip_uncommitted_here(g, holes, &mut start, to, uncommitted_until, is_placeholder, true);
+    if start >= to {
+        return;
+    }
+    if start > from {
+        // Skipped leading holes; the remaining suffix hasn't been attempted yet.
+        stack.push((start, to));
     } else if to - from == 1 {
         // `protect_here` already tried `set(from, from + 1)` and `lo` is committed.
         PROTECTED.clear(from);
@@ -6033,15 +6218,9 @@ fn protect_each(
         stack.push((from, mid));
     }
     while let Some((mut lo, hi)) = stack.pop() {
-        if lo < uncommitted_until {
-            let skip_to = hi.min(uncommitted_until);
-            for block in lo..skip_to {
-                mark_absent(block, is_placeholder);
-            }
-            lo = skip_to;
-            if lo >= hi {
-                continue;
-            }
+        skip_uncommitted_here(g, holes, &mut lo, hi, uncommitted_until, is_placeholder, false);
+        if lo >= hi {
+            continue;
         }
         if set(lo, hi) {
             #[cfg(test)]
@@ -6049,19 +6228,13 @@ fn protect_each(
             note(g, lo, hi);
             continue;
         }
-        let (end, ph) = query_uncommitted(lo);
-        #[cfg(feature = "diagnostics")]
-        tally(9, 1);
-        if end > lo {
-            uncommitted_until = end;
-            is_placeholder = ph;
-            let skip_to = hi.min(end);
-            for block in lo..skip_to {
-                mark_absent(block, is_placeholder);
-            }
-            if skip_to < hi {
-                stack.push((skip_to, hi));
-            }
+        let skipped = skip_uncommitted_here(g, holes, &mut lo, hi, uncommitted_until, is_placeholder, true);
+        if lo >= hi {
+            continue;
+        }
+        if skipped > 0 {
+            // Skipped one or more uncommitted blocks at `lo`; retry the remaining suffix as one run.
+            stack.push((lo, hi));
             continue;
         }
         if hi - lo == 1 {
@@ -6296,6 +6469,62 @@ pub fn writing(at: usize, len: usize) {
     }
     // A placed texture there changes with no descriptor written.
     crate::descriptor::host::remapped(at, len);
+}
+
+/// Completion notice for writes that landed into title memory `[at, at + len)`
+/// via an external section view (DirectStorage page-pool writes) or after
+/// releasing a `KernelWrite` span: updates `JOURNAL.notes`, `soft::bytes_changed`,
+/// `finals`, `recomp_mem`, and descriptor remapping while keeping guarded blocks
+/// `PAGE_READONLY` (mirroring [`landed_beside`], zero `VirtualProtect` syscalls).
+pub fn pages_written_beside(at: usize, len: usize) {
+    if len == 0 {
+        return;
+    }
+    let end = at.saturating_add(len);
+    crate::recomp_mem::invalidate_synced(at as u64, len as u64);
+    let elsewhere = elsewhere(at, len);
+    let first_kpage = at / KERNEL_PAGE;
+    let last_kpage = end.div_ceil(KERNEL_PAGE);
+    let mut blocks: Vec<(usize, u16)> = Vec::with_capacity((end.div_ceil(BLOCK)).saturating_sub(at / BLOCK));
+    for page in first_kpage..last_kpage {
+        let (block, part) = (page / PARTS, 1u16 << (page % PARTS));
+        match blocks.last_mut() {
+            Some((last, parts)) if *last == block => *parts |= part,
+            _ => blocks.push((block, part)),
+        }
+    }
+    if !blocks.is_empty() {
+        let others = || elsewhere.iter().flat_map(|(_, peers)| peers.iter().map(|other| other / PAGE));
+        if port_journal() {
+            let j = journal();
+            let mut held = j.notes.hold(shards_of_pages(blocks.iter().map(|b| b.0).chain(others())), true);
+            let now = next_asking();
+            for (block, parts) in blocks {
+                held.note(block, parts, now);
+            }
+            for other in others() {
+                held.note(other, WHOLE, now);
+            }
+            port7_count(P7_SHARED_NOTES, 1);
+        } else {
+            let mut j = journal_mut();
+            let now = next_asking();
+            for (block, parts) in blocks {
+                j.notes.note(block, parts, now);
+            }
+            for other in others() {
+                j.notes.note(other, WHOLE, now);
+            }
+        }
+    }
+    crate::soft::bytes_changed(at, len);
+    note_beside_write(&[(at, len)], &elsewhere);
+    crate::descriptor::host::remapped(at, len);
+    for other in elsewhere.into_iter().flat_map(|(_, peers)| peers) {
+        crate::finals::written(other, BLOCK);
+        crate::recomp_mem::invalidate_synced(other as u64, BLOCK as u64);
+        crate::descriptor::host::remapped(other, BLOCK);
+    }
 }
 
 /// The kernel writes title memory `[at, at + len)` until what this returns
@@ -6548,6 +6777,49 @@ pub(crate) fn views_mapped_ranges(ranges: Vec<(usize, usize)>) {
     #[cfg(feature = "diagnostics")]
     ALIASES[2].fetch_add(blocks.len() as u64, std::sync::atomic::Ordering::Relaxed);
     unguard(&g, &blocks);
+}
+
+/// Marks already-`PROTECTED` peer views in `ranges` as `aliased` for unmapped
+/// soft-table registrations (`mapped: false`, no writable OS view at the new
+/// address yet) without calling `unguard` / `VirtualProtect(PAGE_READWRITE)`.
+/// Whenever a soft page later faults into a writable OS view, `map_now()` calls
+/// `title_memory_soft_mapped` -> `views_mapped`.
+pub(crate) fn views_soft_aliased_ranges(ranges: Vec<(usize, usize)>) {
+    if !view_guard() || ranges.is_empty() {
+        return;
+    }
+    if !ranges.iter().any(|&(at, n)| PROTECTED.any(at / BLOCK, (at + n).div_ceil(BLOCK))) {
+        return;
+    }
+    if port_guard() {
+        mark_peers_aliased(&guards_shared(), &ranges, true);
+    } else {
+        mark_peers_aliased(&guards(), &ranges, false);
+    }
+}
+
+/// Marks surviving `g.protected` peer blocks in `ranges` as `aliased` after
+/// unmapped soft views register their section pages, claiming blocks first when
+/// holding [`GUARDS`] shared (`claim = true`).
+fn mark_peers_aliased(g: &Guards, ranges: &[(usize, usize)], claim: bool) {
+    let mut peers: Vec<usize> = ranges
+        .iter()
+        .filter(|&&(at, n)| PROTECTED.any(at / BLOCK, (at + n).div_ceil(BLOCK)))
+        .flat_map(|&(at, n)| PROTECTED.set_in(at / BLOCK, (at + n).div_ceil(BLOCK)))
+        .collect();
+    if peers.is_empty() {
+        return;
+    }
+    let _claims = claim.then(|| {
+        peers.sort_unstable();
+        peers.dedup();
+        Claims::wait_for(&peers)
+    });
+    for block in peers {
+        if g.protected.contains(block) {
+            g.aliased.insert(block);
+        }
+    }
 }
 
 /// The runtime is about to unmap a view of which it maps a part again at
@@ -7145,6 +7417,120 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
         g.clean.remove(block);
         PUBLISHED.clear(block);
         PROTECTED.clear(block);
+    }
+}
+
+/// Coalesced GPU-side notification for a soft-table batch that unmaps/remaps
+/// `unmapped_runs` and registers unmapped soft views `views` (`mapped: false`):
+/// replaces per-run `title_memory_unmapping` + `title_memory_remapped` +
+/// `title_memory_soft_views_batch` with one `VIEWS` lock, one `REMAPPED` lock,
+/// one write-bucket epoch, and one `GUARDS` lock.
+pub fn title_memory_soft_remapped_batch(
+    unmapped_runs: &[(usize, usize)],
+    views: &[(usize, usize, usize, u64)],
+) {
+    if unmapped_runs.is_empty() && views.is_empty() {
+        return;
+    }
+    for &(at, len) in unmapped_runs {
+        if len == 0 {
+            continue;
+        }
+        forget_watch_reservations(at, len);
+        crate::recomp_mem::invalidate_synced(at as u64, len as u64);
+        crate::texback::remapped(at, len);
+        #[cfg(windows)]
+        crate::hwrt::title_memory_freed(at, len);
+        #[cfg(windows)]
+        crate::resource::note_title_memory_unmapped(at, len);
+        crate::inplace::title_memory_freeing(at, len);
+        let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
+        forget_views(first, last);
+        note_changing_range(first, last);
+    }
+    let (old_alias_pages, peer_runs) = crate::inplace::replace_soft_views_batch(unmapped_runs, views);
+    note_our_write_batch(unmapped_runs, &old_alias_pages);
+    crate::descriptor::host::remapped_batch(unmapped_runs);
+    if port_guard() {
+        let g = guards_shared();
+        let mut aliased_to_clear: Vec<usize> = Vec::new();
+        let mut prot_to_clear: Vec<usize> = Vec::new();
+        for &(at, len) in unmapped_runs {
+            if len == 0 {
+                continue;
+            }
+            let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
+            guards_settled(&g, first, last);
+            let absent: Vec<usize> = g.absent.range(first..last).collect();
+            for block in absent {
+                g.absent.remove(block);
+                if g.held.remove(block) {
+                    PUBLISHED.clear(block);
+                }
+            }
+            let foreign: Vec<usize> = g.foreign.range(first..last).collect();
+            for block in foreign {
+                g.foreign.remove(block);
+            }
+            aliased_to_clear.extend(g.aliased.range(first..last));
+            prot_to_clear.extend(PROTECTED.set_in(first, last));
+            prot_to_clear.extend(g.protected.range(first..last));
+        }
+        if !aliased_to_clear.is_empty() {
+            aliased_to_clear.sort_unstable();
+            aliased_to_clear.dedup();
+            let _claims = Claims::wait_for(&aliased_to_clear);
+            for block in aliased_to_clear {
+                g.aliased.remove(block);
+            }
+        }
+        if !prot_to_clear.is_empty() {
+            prot_to_clear.sort_unstable();
+            prot_to_clear.dedup();
+            let _claims = Claims::wait_for(&prot_to_clear);
+            for block in prot_to_clear {
+                g.protected.remove(block);
+                g.clean.remove(block);
+                PUBLISHED.clear(block);
+                PROTECTED.clear(block);
+            }
+        }
+        if view_guard() && !peer_runs.is_empty() {
+            mark_peers_aliased(&g, &peer_runs, true);
+        }
+        return;
+    }
+    let g = guards();
+    for &(at, len) in unmapped_runs {
+        if len == 0 {
+            continue;
+        }
+        let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
+        let absent: Vec<usize> = g.absent.range(first..last).collect();
+        for block in absent {
+            g.absent.remove(block);
+            if g.held.remove(block) {
+                PUBLISHED.clear(block);
+            }
+        }
+        let foreign: Vec<usize> = g.foreign.range(first..last).collect();
+        for block in foreign {
+            g.foreign.remove(block);
+        }
+        let aliased: Vec<usize> = g.aliased.range(first..last).collect();
+        for block in aliased {
+            g.aliased.remove(block);
+        }
+        let blocks: Vec<usize> = g.protected.range(first..last).collect();
+        for block in blocks {
+            g.protected.remove(block);
+            g.clean.remove(block);
+            PUBLISHED.clear(block);
+            PROTECTED.clear(block);
+        }
+    }
+    if view_guard() && !peer_runs.is_empty() {
+        mark_peers_aliased(&g, &peer_runs, false);
     }
 }
 

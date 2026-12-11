@@ -512,6 +512,21 @@ pub(crate) fn quiet_lost(pages: &[usize]) {
     }
 }
 
+/// Clears [`QUIET`] for any page in `pages` currently shown by the soft table,
+/// using a single leading `SeqCst` fence for the batch.
+pub(crate) fn quiet_lost_if_soft(pages: &[usize]) {
+    if pages.is_empty() {
+        return;
+    }
+    std::sync::atomic::fence(Ordering::SeqCst);
+    for &page in pages {
+        if SOFT.get(page) {
+            let _lock = quiet_lock(page);
+            QUIET.set(page, false);
+        }
+    }
+}
+
 /// The guards opened view block `block`, which other views' guards counted
 /// on (noted aliased), with no write of the title's: a view of its physical
 /// page was mapped (`crate::watch`'s `views_mapped`), so it is writable

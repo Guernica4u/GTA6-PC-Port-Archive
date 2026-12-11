@@ -502,8 +502,27 @@ pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
 /// issues one coalesced [`crate::watch::views_mapped_ranges`] notification
 /// instead of taking `VIEWS` and `GUARDS` once per 64 KiB page.
 pub fn title_memory_views_batch(items: &[(usize, usize, usize, u64)]) {
+    let runs = register_views_batch(items, false);
+    if !runs.is_empty() {
+        crate::watch::views_mapped_ranges(runs);
+    }
+}
+
+/// Batched view registration for soft-table (`mapped: false`) batches where the
+/// newly added virtual addresses are still unmapped placeholders until a real
+/// CPU fault creates a writable OS view via [`title_memory_soft_mapped`].
+/// Registers every `(at, len, section, offset)` under one `VIEWS` write lock
+/// and marks already-`PROTECTED` peer views as `aliased` without unguarding them.
+pub fn title_memory_soft_views_batch(items: &[(usize, usize, usize, u64)]) {
+    let runs = register_views_batch(items, true);
+    if !runs.is_empty() {
+        crate::watch::views_soft_aliased_ranges(runs);
+    }
+}
+
+fn register_views_batch(items: &[(usize, usize, usize, u64)], peers_only: bool) -> Vec<(usize, usize)> {
     if items.is_empty() {
-        return;
+        return Vec::new();
     }
     let mut watch_pages: Vec<usize> = Vec::new();
     {
@@ -514,12 +533,17 @@ pub fn title_memory_views_batch(items: &[(usize, usize, usize, u64)]) {
             }
             v.views.insert(at, (len, section, offset));
             for k in 0..len.div_ceil(K64) {
+                let page_at = at + k * K64;
                 let page_off = offset + (k * K64) as u64;
                 let shown = v.pages.entry((section, page_off)).or_default();
-                shown.push(at + k * K64);
+                shown.push(page_at);
                 let twice = shown.len() == 2;
                 if shown.len() <= crate::watch::MANY_VIEWS {
-                    watch_pages.extend(shown.iter().copied());
+                    if peers_only {
+                        watch_pages.extend(shown.iter().copied().filter(|&p| p != page_at));
+                    } else {
+                        watch_pages.extend(shown.iter().copied());
+                    }
                 }
                 v.pages_twice += usize::from(twice);
             }
@@ -527,7 +551,7 @@ pub fn title_memory_views_batch(items: &[(usize, usize, usize, u64)]) {
         }
     }
     if watch_pages.is_empty() {
-        return;
+        return Vec::new();
     }
     watch_pages.sort_unstable();
     watch_pages.dedup();
@@ -538,7 +562,164 @@ pub fn title_memory_views_batch(items: &[(usize, usize, usize, u64)]) {
             _ => runs.push((page, K64)),
         }
     }
-    crate::watch::views_mapped_ranges(runs);
+    runs
+}
+
+/// Coalesced view-census update for soft-table remapping batches: under a single
+/// `VIEWS.write()` acquisition, collects old alias pages touching `unmapped_runs`
+/// (before removing those views), removes every view touching `unmapped_runs`,
+/// inserts new soft views `items`, clears affected `ALIASES` slots and `QUIET`
+/// bits before dropping `VIEWS.write()`, and returns `(old_alias_pages, peer_runs)`.
+pub(crate) fn replace_soft_views_batch(
+    unmapped_runs: &[(usize, usize)],
+    items: &[(usize, usize, usize, u64)],
+) -> (Vec<usize>, Vec<(usize, usize)>) {
+    if unmapped_runs.is_empty() && items.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    let mut old_alias_pages: Vec<usize> = Vec::new();
+    let mut peer_pages: Vec<usize> = Vec::new();
+    let mut forget_addrs: Vec<usize> = Vec::new();
+    {
+        let mut v = views_mut();
+        if !v.views.is_empty() {
+            let mut gone_bases: Vec<usize> = Vec::new();
+            for &(at, len) in unmapped_runs {
+                if len == 0 {
+                    continue;
+                }
+                let end = at.saturating_add(len);
+                let first = v.views.range(..=at).next_back().filter(|(base, view)| *base + view.0 > at).map(|(&base, &view)| (base, view));
+                let rest = v.views.range(at.saturating_add(1)..end).map(|(&base, &view)| (base, view));
+                for (base, (bytes, section, offset)) in first.into_iter().chain(rest) {
+                    gone_bases.push(base);
+                    if v.pages_twice != 0 {
+                        let from = at.max(base) & !(K64 - 1);
+                        let stop = end.min(base.saturating_add(bytes));
+                        for page in (from..stop).step_by(K64) {
+                            if let Some(shown) = v.pages.get(&(section, offset + (page - base) as u64))
+                                && (2..=crate::watch::MANY_VIEWS).contains(&shown.len())
+                            {
+                                old_alias_pages.extend(shown.iter().copied().filter(|&p| p != page));
+                            }
+                        }
+                    }
+                }
+            }
+            gone_bases.sort_unstable();
+            gone_bases.dedup();
+            for base in gone_bases {
+                let Some((bytes, section, offset)) = v.views.remove(&base) else {
+                    continue;
+                };
+                for k in 0..bytes.div_ceil(K64) {
+                    let page = base + k * K64;
+                    forget_addrs.push(page);
+                    let key = (section, offset + (k * K64) as u64);
+                    if let Some(pages) = v.pages.get_mut(&key) {
+                        forget_addrs.extend(pages.iter().copied());
+                        let before = pages.len();
+                        pages.retain(|&shown| shown != page);
+                        let after = pages.len();
+                        if after == 0 {
+                            v.pages.remove(&key);
+                        }
+                        v.pages_twice = v.pages_twice.saturating_sub(usize::from(before >= 2 && after < 2));
+                    }
+                }
+            }
+        }
+        for &(at, len, section, offset) in items {
+            if let Some(&(bytes, old_section, old_offset)) = v.views.get(&at) {
+                for k in 0..bytes.div_ceil(K64) {
+                    let page = at + k * K64;
+                    forget_addrs.push(page);
+                    if let Some(shown) = v.pages.get(&(old_section, old_offset + (k * K64) as u64)) {
+                        forget_addrs.extend(shown.iter().copied());
+                    }
+                }
+            }
+            v.views.insert(at, (len, section, offset));
+            for k in 0..len.div_ceil(K64) {
+                let page_at = at + k * K64;
+                let page_off = offset + (k * K64) as u64;
+                let shown = v.pages.entry((section, page_off)).or_default();
+                shown.push(page_at);
+                let twice = shown.len() == 2;
+                if shown.len() <= crate::watch::MANY_VIEWS {
+                    peer_pages.extend(shown.iter().copied().filter(|&p| p != page_at));
+                }
+                forget_addrs.push(page_at);
+                forget_addrs.extend(shown.iter().copied());
+                v.pages_twice += usize::from(twice);
+            }
+        }
+        if !forget_addrs.is_empty() {
+            forget_addrs.sort_unstable();
+            forget_addrs.dedup();
+            let mut forget_pages: Vec<usize> = Vec::with_capacity(forget_addrs.len());
+            for &addr in &forget_addrs {
+                let page = addr / K64;
+                if let Some(slot) = ALIASES.slot(page, false) {
+                    slot.store(0, Ordering::Release);
+                }
+                if forget_pages.last().copied() != Some(page) {
+                    forget_pages.push(page);
+                }
+            }
+            crate::soft::quiet_lost_if_soft(&forget_pages);
+        }
+    }
+    old_alias_pages.sort_unstable();
+    old_alias_pages.dedup();
+    if peer_pages.is_empty() {
+        return (old_alias_pages, Vec::new());
+    }
+    peer_pages.sort_unstable();
+    peer_pages.dedup();
+    let mut peer_runs: Vec<(usize, usize)> = Vec::with_capacity(peer_pages.len());
+    for page in peer_pages {
+        match peer_runs.last_mut() {
+            Some((first, bytes)) if *first + *bytes == page => *bytes += K64,
+            _ => peer_runs.push((page, K64)),
+        }
+    }
+    (old_alias_pages, peer_runs)
+}
+
+/// Splits contiguous 64 KiB block range `[from, to)` along registered
+/// `inplace::VIEWS` VAD boundaries so multi-block `VirtualProtect` calls never
+/// intentionally span multiple Windows `MapViewOfFile` regions.
+pub(crate) fn split_block_range_by_views(from: usize, to: usize) -> Vec<(usize, usize)> {
+    if from >= to {
+        return Vec::new();
+    }
+    if to - from <= 1 {
+        return vec![(from, to)];
+    }
+    let v = views();
+    if v.views.is_empty() {
+        return vec![(from, to)];
+    }
+    let mut out = Vec::new();
+    let mut cur = from;
+    while cur < to {
+        let addr = cur * K64;
+        let next = if let Some((&base, &(bytes, _, _))) = v.views.range(..=addr).next_back()
+            && addr < base.saturating_add(bytes)
+        {
+            let view_end = base.saturating_add(bytes).div_ceil(K64);
+            to.min(view_end.max(cur + 1))
+        } else if let Some((&next_base, _)) = v.views.range(addr.saturating_add(1)..).next() {
+            let next_view = next_base / K64;
+            to.min(next_view.max(cur + 1))
+        } else {
+            to
+        };
+        out.push((cur, next));
+        cur = next;
+    }
+    out
 }
 
 /// What `[at, at + len)` showed is gone ([`crate::title_memory_remapped`]):
@@ -1937,5 +2118,41 @@ pub(crate) mod tests {
             views_gone(view as usize, 3 * K64);
             mem::VirtualFree(base as *mut c_void, 0, mem::MEM_RELEASE);
         }
+    }
+
+    #[test]
+    fn replace_soft_views_batch_coalesces_unmaps_peers_and_aliases() {
+        let _one = crate::watch::one_test_at_a_time();
+        let peer = 0x7_a000_0000usize;
+        let old_a = 0x7_a100_0000usize;
+        let old_b = 0x7_a200_0000usize;
+        let new_a = 0x7_a300_0000usize;
+        title_memory_view(peer, K64, 91, 0);
+        title_memory_view(old_a, 2 * K64, 91, 0);
+        title_memory_view(old_b, K64, 91, K64 as u64);
+
+        // Prime `ALIASES` cache on `peer` and `old_a`.
+        assert_eq!(alias_of(peer), Alias::One(old_a));
+        assert_eq!(alias_of(old_a), Alias::One(peer));
+
+        let (old_aliases, peer_runs) = replace_soft_views_batch(
+            &[(old_a, K64), (old_b, K64)],
+            &[(new_a, K64, 91, 0), (old_b, K64, 91, 2 * K64 as u64)],
+        );
+        // `old_a` (even though part of a 2-page old view) and `old_b` had old aliases `peer` and `old_a + K64`.
+        assert!(old_aliases.contains(&peer), "old_aliases={old_aliases:#x?}");
+        assert!(old_aliases.contains(&(old_a + K64)), "old_aliases={old_aliases:#x?}");
+        // `new_a` shares physical offset 0 with `peer`, while `old_b`'s new offset 2*K64 has no peer.
+        assert_eq!(peer_runs, vec![(peer, K64)]);
+        // Old view `[old_a, old_a + 2*K64)` was removed; `peer` now pairs with `new_a`.
+        assert_eq!(alias_of(peer), Alias::One(new_a));
+        assert_eq!(alias_of(old_a + K64), Alias::Alone);
+        assert_eq!(cover(old_a, 2 * K64), Cover::None);
+        assert_eq!(cover(new_a, K64), Cover::Run(91, 0));
+        assert_eq!(cover(old_b, K64), Cover::Run(91, 2 * K64 as u64));
+
+        views_gone(peer, K64);
+        views_gone(new_a, K64);
+        views_gone(old_b, K64);
     }
 }

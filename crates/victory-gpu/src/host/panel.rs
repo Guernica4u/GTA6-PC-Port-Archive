@@ -435,7 +435,7 @@ pub(crate) fn log_hitches_on() -> bool {
 pub(super) struct Panel {
     log_hitches: bool,
     hitch_threshold: Duration,
-    previous_present: Option<(Instant, Counters, [u64; 21])>,
+    previous_present: Option<(Instant, Counters, [u64; 25])>,
     began: Instant,
     since: Instant,
     frames: u32,
@@ -640,20 +640,21 @@ impl Panel {
         let (mapped_us, resident_us, behind_us) = super::hitch_counters_us();
         let (thin_late_n, thin_late_us) = crate::list::thin::peek().map_or((0, 0), |(_, l)| (l[0], l[1]));
         let evicted = crate::vram::evicted_now();
-        let (pso_queued, pso_waiting, pso_done) = crate::pipeline::compile_progress();
+        let (pso_waiting, pso_queued, pso_done) = crate::pipeline::compile_progress();
         let phases = super::prep_phase_us();
-        let [vp_ns, _, vp_alias_n, vp_here_n] = crate::watch::vp_stats_peek();
+        let [vp_ns, _, vp_alias_n, vp_here_n, vp_fail_n] = crate::watch::vp_stats_peek();
         let present_us = super::present::present_us_total();
-        let [waitable_ns, send_prep_ns, send_exec_ns] = super::send_stage::hitch_counters_ns();
+        let [waitable_ns, send_prep_ns, send_exec_ns, present_wait_ns] = super::send_stage::hitch_counters_ns();
         let [stood_empty_us, stood_lists_us] = crate::queue::behind_stood_totals_us();
+        let soft_guard_us = super::refresh::soft_guard_us_total();
         let extra = [
             mapped_us, resident_us, behind_us, thin_late_us, evicted, pso_done,
             phases[0], phases[1], phases[2], phases[3], phases[4],
             vp_ns, vp_alias_n, vp_here_n, present_us,
             waitable_ns, send_prep_ns, send_exec_ns,
             stood_empty_us, stood_lists_us, pso_queued,
+            thin_late_n, soft_guard_us, present_wait_ns, vp_fail_n,
         ];
-        let _ = thin_late_n;
         if let Some((before, previous, prev_extra)) = self.previous_present.replace((now, counters, extra))
             && now.saturating_duration_since(before) >= self.hitch_threshold
         {
@@ -669,15 +670,18 @@ impl Panel {
                 submit_work_ms = format_args!("{:.1}", delta[0] / 1e3),
                 ask_ms = format_args!("{:.1}", d(6) as f64 / 1e3),
                 front_ms = format_args!("{:.1}", d(7) as f64 / 1e3),
+                soft_guard_ms = format_args!("{:.1}", d(22) as f64 / 1e3),
                 steps_ms = format_args!("{:.1}", d(8) as f64 / 1e3),
                 card_ms = format_args!("{:.1}", d(9) as f64 / 1e3),
                 heaps_ms = format_args!("{:.1}", d(10) as f64 / 1e3),
                 vp_ms = format_args!("{:.1}", d(11) as f64 / 1e6),
                 vp_alias_n = d(12),
                 vp_here_n = d(13),
+                vp_fail_n = d(24),
                 gpu_idle_ms = format_args!("{:.1}", delta[1] / 1e3),
                 behind_us_ms = format_args!("{:.1}", d(2) as f64 / 1e3),
                 present_ms = format_args!("{:.1}", d(14) as f64 / 1e3),
+                present_wait_ms = format_args!("{:.1}", d(23) as f64 / 1e6),
                 waitable_ms = format_args!("{:.1}", d(15) as f64 / 1e6),
                 send_prep_ms = format_args!("{:.1}", d(16) as f64 / 1e6),
                 send_exec_ms = format_args!("{:.1}", d(17) as f64 / 1e6),
@@ -685,6 +689,7 @@ impl Panel {
                 stood_lists_ms = format_args!("{:.1}", d(19) as f64 / 1e3),
                 buf_copy_ms = format_args!("{:.1}", delta[2] / 1e3),
                 tex_ms = format_args!("{:.1}", delta[3] / 1e3),
+                thin_late_n = d(21),
                 thin_late_ms = format_args!("{:.1}", d(3) as f64 / 1e3),
                 mapped_ms = format_args!("{:.1}", d(0) as f64 / 1e3),
                 resident_ms = format_args!("{:.1}", d(1) as f64 / 1e3),

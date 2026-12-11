@@ -14,6 +14,17 @@ pub(super) fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
 
 pub(super) const BUFFERS: u32 = 4;
 
+fn plain_swapchain_buffers() -> u32 {
+    static COUNT: OnceLock<u32> = OnceLock::new();
+    *COUNT.get_or_init(|| {
+        std::env::var("VICTORY_SWAPCHAIN_BUFFERS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .unwrap_or(6)
+            .clamp(4, 8)
+    })
+}
+
 /// Microseconds spent inside `IDXGISwapChain::Present` since the last meter
 /// tick (for diagnosing DWM / FFX / driver present stalls in release logs).
 static PRESENT_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -72,6 +83,7 @@ pub(super) struct Presenter {
     pub(super) width: u32,
     pub(super) height: u32,
     pub(super) format: DXGI_FORMAT,
+    pub(super) buffer_count: u32,
     pub(super) copy: HostList,
     /// With presents sent ahead ([`late_free_present`]): a list for each
     /// present in the air, and the submission it last flew as (it is used
@@ -915,8 +927,11 @@ impl Host {
                 && p.framegen.is_none()
                 && p.dlss_fg.is_none()
                 && (p.width, p.height, p.format) == (width, height, format)
-                && p.meter.last_present == windows::Win32::Foundation::S_OK
-                && present_stage::last_present_ok()
+                && matches!(
+                    p.meter.last_present,
+                    windows::Win32::Foundation::S_OK | windows::Win32::Foundation::DXGI_STATUS_OCCLUDED
+                )
+                && present_stage::last_present_healthy()
                 && p.hdr.cached_plan(p.hwnd, format, picture).is_some_and(|plan| !plan.tonemap);
             if plain_deferred_ok
                 && let Some(deferred_overlay) = p.panel.try_deferred_overlay(self, (width, height), format)
@@ -934,7 +949,11 @@ impl Host {
                     let _meter = crate::timeline::span("the frame meter");
                     let _ = finish_present(p, item.status, item.finished_at, item.generated, item.dlss_generated);
                 }
-                if p.meter.last_present == windows::Win32::Foundation::S_OK && present_stage::last_present_ok() {
+                if matches!(
+                    p.meter.last_present,
+                    windows::Win32::Foundation::S_OK | windows::Win32::Foundation::DXGI_STATUS_OCCLUDED
+                ) && present_stage::last_present_healthy()
+                {
                     let _ = self.execute_deferred_present(
                         send_stage::DeferredCopy {
                             texture: texture.clone(),
@@ -962,8 +981,10 @@ impl Host {
         if let Some(waitable) = p.waitable
             && p.meter.last_present == windows::Win32::Foundation::S_OK
         {
+            let wait_began = std::time::Instant::now();
             // SAFETY: live handle from `GetFrameLatencyWaitableObject`.
             unsafe { WaitForSingleObject(waitable, 100) };
+            send_stage::record_waitable_ns(wait_began.elapsed().as_nanos() as u64);
         }
         if want_composer && p.composer.is_none() {
             match crate::compose::Composer::new(self, format) {
@@ -1015,7 +1036,7 @@ impl Host {
             }
             let resized = unsafe {
                 p.swap_chain.ResizeBuffers(
-                    BUFFERS,
+                    p.buffer_count,
                     buffer_width,
                     buffer_height,
                     format,
@@ -1492,7 +1513,7 @@ impl Host {
             }
             let mut showing = crate::timeline::span("the host's Present");
             let (status, finished_at, _) = present_stage::present_now(&p.swap_chain, p.allow_tearing);
-            present_stage::note_present_ok(status == windows::Win32::Foundation::S_OK);
+            present_stage::note_present_status(status);
             showing.next("the frame meter");
             let presented = finish_present(p, status, finished_at, generated, dlss_generated);
             showing.end();
@@ -1592,22 +1613,28 @@ impl Host {
             // on an NVIDIA GPU, else AMD FFX when loaded, else plain DXGI.
             // (What the swap chain takes of the card is counted in the
             // ledger's line: `crate::ledger::measured`.)
+            let plain_buffers = plain_swapchain_buffers();
             let made = crate::ledger::measured("the swap chain (and frame generation's)", || {
                 if let Some((dlss_fg, swap_chain)) = crate::dlss::DlssSwap::create(&factory, hwnd, &desc, &self.queue) {
-                    return Ok::<_, windows::core::Error>((None, Some(dlss_fg), swap_chain, None));
+                    return Ok::<_, windows::core::Error>((None, Some(dlss_fg), swap_chain, None, BUFFERS));
                 }
                 Ok::<_, windows::core::Error>(match crate::framegen::Swap::create(&factory, hwnd, &desc, &self.queue) {
-                    Some((fg, swap_chain)) => (Some(fg), None, swap_chain, None),
+                    Some((fg, swap_chain)) => (Some(fg), None, swap_chain, None, BUFFERS),
                     None => {
                         let want_waitable = std::env::var_os("VICTORY_WAITABLE_SWAPCHAIN")
                             .as_deref()
                             .is_none_or(|v| v != "0");
                         let mut plain_desc = desc;
-                        if want_waitable {
-                            plain_desc.Flags |= DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0 as u32;
-                        }
+                        plain_desc.BufferCount = plain_buffers;
+                        let waitable_desc = if want_waitable {
+                            let mut d = plain_desc;
+                            d.Flags |= DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0 as u32;
+                            d
+                        } else {
+                            plain_desc
+                        };
                         let (sc, waitable) = match factory
-                            .CreateSwapChainForHwnd(&self.queue, hwnd, &plain_desc, None, None)
+                            .CreateSwapChainForHwnd(&self.queue, hwnd, &waitable_desc, None, None)
                             .and_then(|s| s.cast::<IDXGISwapChain3>())
                         {
                             Ok(sc) if want_waitable => {
@@ -1623,7 +1650,7 @@ impl Host {
                             Ok(sc) => (sc, None),
                             Err(_) if want_waitable => {
                                 let sc = factory
-                                    .CreateSwapChainForHwnd(&self.queue, hwnd, &desc, None, None)?
+                                    .CreateSwapChainForHwnd(&self.queue, hwnd, &plain_desc, None, None)?
                                     .cast::<IDXGISwapChain3>()?;
                                 (sc, None)
                             }
@@ -1632,11 +1659,11 @@ impl Host {
                         // When DLSS SR is active without DLSS-G, upgrade the swap chain so
                         // Streamline's `presentCommon()` runs every frame.
                         let sc = crate::dlss::upgrade_swap_chain(sc);
-                        (None, None, sc, waitable)
+                        (None, None, sc, waitable, plain_buffers)
                     }
                 })
             });
-            let (framegen, dlss_fg, swap_chain, waitable) = made?;
+            let (framegen, dlss_fg, swap_chain, waitable, buffer_count) = made?;
             // (HDR10, `VICTORY_HDR10`: the swap chain's color space is set
             // at each present by `Presenter::hdr`; SDR is left exactly as
             // Windows made it.)
@@ -1647,7 +1674,7 @@ impl Host {
                 width,
                 height,
                 format = format.0,
-                buffers = BUFFERS,
+                buffers = buffer_count,
                 allow_tearing,
                 waitable = waitable.is_some(),
                 "presenting to a window"
@@ -1659,6 +1686,7 @@ impl Host {
                 width,
                 height,
                 format,
+                buffer_count,
                 copy,
                 ahead: Vec::new(),
                 hwnd,
