@@ -17,7 +17,7 @@
 
 use std::sync::OnceLock;
 use std::sync::atomic::{
-    AtomicI64, AtomicU32, AtomicU64, AtomicUsize,
+    AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicUsize,
     Ordering::{AcqRel, Acquire, Relaxed, Release},
 };
 
@@ -503,6 +503,23 @@ pub static MPMC_PUSH_SPIN_COUNTERS: MpmcPushSpinCounters = MpmcPushSpinCounters 
     cas_lost: AtomicU64::new(0),
 };
 
+static MPMC_PUSH_INSTALLED: AtomicBool = AtomicBool::new(false);
+
+/// Whether the title's priority-push hook was successfully installed.
+pub fn mpmc_push_installed() -> bool {
+    MPMC_PUSH_INSTALLED.load(Relaxed)
+}
+
+pub(crate) fn log_mpmc_push_interval(queue_full: u64, cas_lost: u64, frames: f64) {
+    tracing::info!(
+        bounded = mpmc_spin_bound().is_some(),
+        queue_full,
+        cas_lost,
+        frames,
+        "MPMC_PUSH_SPIN"
+    );
+}
+
 /// The MPMC push retry counters since process start: queue-full retries first,
 /// then tail CAS collisions.
 pub fn mpmc_push_spin_snapshot() -> (u64, u64) {
@@ -975,18 +992,6 @@ pub(crate) fn init_base(base: usize) {
 pub(crate) unsafe fn apply(base: usize, size: usize, pool: &mut super::DetourPool) -> usize {
     init_base(base);
 
-    // State the MPMC push spin arm in the log so an A/B can prove which arm
-    // ran (the queue retry counters are read through `mpmc_push_spin_snapshot`).
-    match mpmc_spin_bound() {
-        Some(bound) => tracing::info!(
-            spins_before_yield = bound,
-            "surgical recomp [sync]: MPMC push spin bound on (queue-full waits yield the CPU; VICTORY_MPMC_SPIN_BOUND=0 restores the old unbounded spin)"
-        ),
-        None => tracing::info!(
-            "surgical recomp [sync]: MPMC push spin bound off (VICTORY_MPMC_SPIN_BOUND=0): queue-full waits spin unbounded, as before"
-        ),
-    }
-
     let targets = [
         FunctionTarget {
             name: "vic_CriticalSectionLock",
@@ -1074,6 +1079,14 @@ pub(crate) unsafe fn apply(base: usize, size: usize, pool: &mut super::DetourPoo
         match status {
             RecompStatus::Done => {
                 replaced += 1;
+                if t.offset == MPMC_PRIORITY_PUSH_RVA {
+                    MPMC_PUSH_INSTALLED.store(true, Relaxed);
+                    tracing::info!(
+                        bounded = mpmc_spin_bound().is_some(),
+                        spins_before_yield = ?mpmc_spin_bound(),
+                        "MPMC_PUSH_SPIN_INSTALLED"
+                    );
+                }
                 tracing::info!(
                     func = t.name,
                     offset = format_args!("{:#x}", t.offset),

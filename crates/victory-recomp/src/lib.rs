@@ -511,6 +511,20 @@ static LAST_PERIODIC: Mutex<StatsSnapshot> = Mutex::new(StatsSnapshot {
 /// periodic meter so telemetry appears even when the title exits via
 /// `ExitProcess`.
 pub fn log_periodic(frames: f64) {
+    if sync::mpmc_push_installed() {
+        static PREVIOUS: Mutex<(u64, u64)> = Mutex::new((0, 0));
+        let (queue_full, cas_lost) = {
+            let mut previous = PREVIOUS.lock().unwrap_or_else(|e| e.into_inner());
+            let current = sync::mpmc_push_spin_snapshot();
+            let delta = (
+                current.0.saturating_sub(previous.0),
+                current.1.saturating_sub(previous.1),
+            );
+            *previous = current;
+            delta
+        };
+        sync::log_mpmc_push_interval(queue_full, cas_lost, frames);
+    }
     let cur = stats_snapshot();
     let mut prev = LAST_PERIODIC.lock().unwrap_or_else(|e| e.into_inner());
     let d_gfx = cur.gfx_tables.saturating_sub(prev.gfx_tables);

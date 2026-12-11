@@ -511,7 +511,11 @@ pub fn run(
             victory_recomp::apply_asked(image.base(), size, marks, cbv_min_align, mem_cbs)
         };
         victory_hle::recomp_mem::set_mode(applied.readback_mode);
-        if applied.tables_active || applied.ring_replaced > 0 || applied.mem_active {
+        if applied.tables_active
+            || applied.ring_replaced > 0
+            || applied.mem_active
+            || victory_recomp::sync::mpmc_push_installed()
+        {
             victory_hle::recomp_mem::register_periodic_log(victory_recomp::log_periodic);
         }
         victory_gpu::hwrt::set_title_image(image.base(), size);
