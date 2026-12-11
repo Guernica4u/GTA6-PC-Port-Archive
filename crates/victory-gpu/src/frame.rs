@@ -83,7 +83,7 @@ pub(crate) extern "system" fn set_interval(
         us => Duration::from_micros(u64::from(us)),
     };
     TITLE_INTERVAL_US.store(asked_by_title.as_micros() as u64, Ordering::Relaxed);
-    let interval = ours().unwrap_or(asked_by_title);
+    let interval = effective(asked_by_title);
     tracing::info!(?interval, title = ?asked_by_title, "frame interval");
     restart(interval);
     S_OK
@@ -100,6 +100,81 @@ fn ours() -> Option<Duration> {
     }
     let ms = f64::from(crate::live::FRAME_INTERVAL_MS.get());
     (ms.is_finite() && (0.0..=1000.0).contains(&ms)).then(|| Duration::from_nanos((ms * 1e6).round() as u64))
+}
+
+/// The idle floor ([`crate::idle`]): the shortest interval the clock may tick
+/// at while the title shows its pause menu or a loading screen, or while the
+/// player is alt-tabbed. Microseconds, shifted left by two, with why
+/// in the low two bits ([`crate::idle::Held::code`]); 0: none.
+static IDLE_FLOOR: AtomicU64 = AtomicU64::new(0);
+
+/// The idle floor in microseconds (0: none).
+fn floor_us() -> u64 {
+    IDLE_FLOOR.load(Ordering::Relaxed) >> 2
+}
+
+/// The interval the clock ticks at: ours (the menu's cap) or the title's, and
+/// no shorter than the idle floor.
+fn effective(title: Duration) -> Duration {
+    floored(ours().unwrap_or(title), floor_us())
+}
+
+/// `interval`, no shorter than a floor of `floor_us` (0: none). A slower cap
+/// stays as it is.
+fn floored(interval: Duration, floor_us: u64) -> Duration {
+    interval.max(Duration::from_micros(floor_us))
+}
+
+/// Whether a floor of `floor_us` is what the clock ticks at, slower than
+/// `interval` (the cap or the title's) would be without it.
+fn floor_holds(interval: Duration, floor_us: u64) -> bool {
+    Duration::from_micros(floor_us) > interval
+}
+
+/// Why the clock is held to the idle floor now; `None` when it is not, or
+/// when the cap (or the title's own rate) is as slow anyway: a 30 cap is not
+/// a menu's lock.
+pub(crate) fn idle_hold() -> Option<crate::idle::Held> {
+    let packed = IDLE_FLOOR.load(Ordering::Relaxed);
+    let held = crate::idle::Held::from_code(packed & 3)?;
+    floor_holds(ours().unwrap_or(title_interval()), packed >> 2).then_some(held)
+}
+
+/// The title's interval (a sixtieth until it sets one).
+fn title_interval() -> Duration {
+    match TITLE_INTERVAL_US.load(Ordering::Relaxed) {
+        0 => SIXTIETH,
+        us => Duration::from_micros(us),
+    }
+}
+
+/// [`crate::idle`] holds the clock to `floor` at least (`None`: no floor),
+/// with why (said when it changes). Only our clock slows: the title's own
+/// rate (`overlay::frame_interval`, the loader's `set_rate`) stays what the
+/// menu's cap made it, so its limiter does not wait and its step follows the
+/// real time between frames.
+pub(crate) fn set_idle_floor(floor: Option<(Duration, crate::idle::Held)>) {
+    let packed = floor.map_or(0, |(d, why)| (d.as_micros() as u64) << 2 | why.code());
+    let before = IDLE_FLOOR.swap(packed, Ordering::Relaxed);
+    if before == packed {
+        return;
+    }
+    let interval = effective(title_interval());
+    match floor {
+        Some((floor, why)) => {
+            tracing::info!(
+                ?interval,
+                ?floor,
+                "frame interval: held while {}",
+                why.why()
+            );
+        }
+        None => tracing::info!(?interval, "frame interval: no longer held"),
+    }
+    // (Only why changed: the clock goes on as it was.)
+    if before >> 2 != packed >> 2 {
+        restart(interval);
+    }
 }
 
 /// A new interval from now, after the last tick handed out.
@@ -119,11 +194,8 @@ fn restart(interval: Duration) {
 /// The menu changed our interval: the clock ticks at it (or at the title's
 /// again) from now.
 pub(crate) fn interval_changed() {
-    let title = match TITLE_INTERVAL_US.load(Ordering::Relaxed) {
-        0 => SIXTIETH,
-        us => Duration::from_micros(us),
-    };
-    let interval = ours().unwrap_or(title);
+    let title = title_interval();
+    let interval = effective(title);
     tracing::info!(?interval, ?title, "frame interval (the overlay's menu)");
     restart(interval);
     // (The title's own rate is 30.)
@@ -181,7 +253,7 @@ fn next_tick(kind: u32) -> (u64, Duration) {
     let mut clock = clock();
     let c = clock.get_or_insert_with(|| Clock {
         start: Instant::now(),
-        interval: ours().unwrap_or(SIXTIETH),
+        interval: effective(SIXTIETH),
         first: 0,
     });
     if c.interval.is_zero() {
@@ -411,6 +483,38 @@ mod tests {
         assert_eq!(parse_ms("1001"), None);
         assert_eq!(parse_ms("NaN"), None);
         assert_eq!(parse_ms("fast"), None);
+    }
+
+    #[test]
+    fn the_idle_floor_only_slows_the_clock() {
+        // Uncapped (no wait) is held to the floor, 30 a second.
+        assert_eq!(
+            floored(Duration::ZERO, 33_333),
+            Duration::from_micros(33_333)
+        );
+        // A 60 cap too.
+        assert_eq!(
+            floored(Duration::from_micros(16_667), 33_333),
+            Duration::from_micros(33_333)
+        );
+        // A slower cap stays as it is.
+        assert_eq!(
+            floored(Duration::from_micros(50_000), 33_333),
+            Duration::from_micros(50_000)
+        );
+        // No floor: the interval as it was.
+        assert_eq!(floored(Duration::ZERO, 0), Duration::ZERO);
+        assert_eq!(
+            floored(Duration::from_micros(16_667), 0),
+            Duration::from_micros(16_667)
+        );
+        // The lock is told only where it is what slows the clock: not under
+        // a cap (or the title's rate) of 30 or slower.
+        assert!(floor_holds(Duration::ZERO, 33_333));
+        assert!(floor_holds(Duration::from_micros(16_667), 33_333));
+        assert!(!floor_holds(Duration::from_nanos(33_333_000), 33_333));
+        assert!(!floor_holds(Duration::from_micros(50_000), 33_333));
+        assert!(!floor_holds(Duration::ZERO, 0));
     }
 
     #[test]

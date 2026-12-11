@@ -344,6 +344,35 @@ pub(crate) static FRAME_INTERVAL_SET: LiveBool =
 pub(crate) static FRAME_INTERVAL_MS: LiveF32 = LiveF32::new("VICTORY_FRAME_INTERVAL_MS", || {
     crate::frame::asked().map_or(33.333, |d| d.as_secs_f32() * 1000.0)
 });
+/// The frame rates the pause menu and loading screens, and the game while
+/// alt-tabbed, are held to (`crate::idle`; the variable if set, else what the
+/// menu saved last; 30 by default, 0: not held).
+pub(crate) static MENU_FPS: LiveF32 = LiveF32::new("VICTORY_MENU_FPS", || {
+    idle_fps("VICTORY_MENU_FPS", "menu_fps")
+});
+pub(crate) static ALT_TAB_FPS: LiveF32 = LiveF32::new("VICTORY_ALT_TAB_FPS", || {
+    idle_fps("VICTORY_ALT_TAB_FPS", "alt_tab_fps")
+});
+
+fn idle_fps(var: &str, key: &str) -> f32 {
+    env_f32(var)
+        .or_else(|| {
+            crate::overlay::saved(key)?
+                .parse::<f32>()
+                .ok()
+                .filter(|v| v.is_finite())
+        })
+        .filter(|v| (0.0..=240.0).contains(v))
+        .map_or(30.0, f32::round)
+}
+
+fn menu_fps_changed() {
+    crate::overlay::save("menu_fps", &format!("{:.0}", MENU_FPS.get()));
+}
+
+fn alt_tab_fps_changed() {
+    crate::overlay::save("alt_tab_fps", &format!("{:.0}", ALT_TAB_FPS.get()));
+}
 /// The waiting for host pipelines allowed per title frame
 /// (`crate::pipeline` make, `VICTORY_PIPELINE_WAIT_MS`).
 /// Defaults to 4 ms so cached PSO library loads (0.2-2 ms) still land on the
@@ -1208,6 +1237,20 @@ pub(crate) fn entries() -> &'static [Entry] {
             description: "Our frame clock's interval: 16.667 ms is 60 fps, 33.333 is 30, 0 does not wait.",
             kind: number(&FRAME_INTERVAL_MS, 0.0, 100.0, 2, "ms"),
             apply: Some(frame_interval_changed),
+        },
+        Entry {
+            group: "Menu & alt-tab",
+            label: "Menu frame rate",
+            description: "The pause menu and loading screens are held to this rate, as the console shows them at 30; play is back at its full rate from its first frame. The F3 HUD says MENU LOCK while it holds, and it does not while this menu is open. Kept for later runs. 0: not held.",
+            kind: number(&MENU_FPS, 0.0, 120.0, 0, "fps"),
+            apply: Some(menu_fps_changed),
+        },
+        Entry {
+            group: "Menu & alt-tab",
+            label: "Alt-tab frame rate",
+            description: "While you are alt-tabbed out of the game (its window not in front, or minimized) for over a second, it is held to this rate; the full rate again as soon as you are back. The F3 HUD says ALT-TAB LOCK while it holds (seen on a second screen). Below 15 the game's own time runs slow if play goes on meanwhile. Kept for later runs. 0: not held.",
+            kind: number(&ALT_TAB_FPS, 0.0, 120.0, 0, "fps"),
+            apply: Some(alt_tab_fps_changed),
         },
         Entry {
             group: "Pipelines",

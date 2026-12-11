@@ -175,6 +175,8 @@ pub(super) struct Meter {
     pub(super) last_sub_gpu_us: u64,
     pub(super) last_pres_us: u64,
     pub(super) logged: std::time::Instant,
+    /// The menu and alt-tab frame rates ([`crate::idle`]).
+    idle: crate::idle::Watch,
 }
 
 impl Meter {
@@ -195,6 +197,7 @@ impl Meter {
             last_sub_gpu_us: SUBMISSION_US[1].load(Ordering::Relaxed),
             last_pres_us: PRESENT_US.load(Ordering::Relaxed),
             logged: now,
+            idle: crate::idle::Watch::new(),
         }
     }
 
@@ -224,6 +227,11 @@ impl Meter {
             tracing::warn!(?status, "swap chain did not present the frame");
         }
         self.last_present = status;
+        // Whatever became of it (a minimized window's frames are not shown):
+        // the menu and alt-tab frame rates.
+        // SAFETY: plain foreground window query on the presenting thread.
+        self.idle
+            .presented(now, || unsafe { GetForegroundWindow() } == hwnd);
         if status != S_OK {
             return false;
         }
@@ -300,6 +308,9 @@ impl Meter {
         let stats = victory_core::logging::stats_enabled();
         // SAFETY: plain foreground window query on the presenting thread.
         let focused = unsafe { GetForegroundWindow() } == hwnd;
+        // The menu's or the alt-tab frame rate holding the clock.
+        let held_note =
+            crate::frame::idle_hold().map_or(String::new(), |h| format!(" | held={}", h.key()));
         #[cfg(feature = "diagnostics")]
         let copy_stats_frames = if five && stats { std::mem::take(&mut self.copy_stats_frames) as f64 } else { 0.0 };
         meter_lines(move || {
@@ -354,7 +365,7 @@ impl Meter {
                     }
                 }
                 tracing::info!(
-                    "{fps:.1} fps | {ms:.1}ms (prep {cpu:.1}ms, gpu {gpu:.1}ms, present {present_ms:.1}ms, idle {idle_ms:.1}ms, thin {thin_ms:.1}ms, readback {back_ms:.1}ms) | focused={focused} | draws={draws:.0}{pipe_note}"
+                    "{fps:.1} fps | {ms:.1}ms (prep {cpu:.1}ms, gpu {gpu:.1}ms, present {present_ms:.1}ms, idle {idle_ms:.1}ms, thin {thin_ms:.1}ms, readback {back_ms:.1}ms) | focused={focused} | draws={draws:.0}{pipe_note}{held_note}"
                 );
             }
             super::gpu_timings::line(frames);

@@ -702,6 +702,7 @@ impl Panel {
         s.shader_cache = crate::shader_cache::counts();
         s.interval_ms = interval.map(|d| d.as_secs_f64() * 1e3);
         s.title_interval_ms = title_interval.map(|d| d.as_secs_f64() * 1e3);
+        s.held = crate::frame::idle_hold();
         s.history.clone_from(&self.history);
         s.now = t;
         self.fresh = true;

@@ -235,6 +235,7 @@ Useful `-More` overrides:
 | Setting | What it does |
 |---|---|
 | `VICTORY_FRAME_INTERVAL_MS = '0'` | Uncapped fps (`'16.667'` = 60 fps, `'25.000'` = 40 fps, `'33.333'` = 30 fps) |
+| `VICTORY_MENU_FPS = '30'` / `VICTORY_ALT_TAB_FPS = '30'` | Frame rate the pause menu and loading screens, and the game while alt-tabbed (window not in front, or minimized), are held to (30 each by default, `'0'` = not held; also F1 → Display, remembered). Play is back at full rate from its first frame; only ReVIctory's frame clock slows, not the game's own timing. The F3 HUD shows the rate in blue with `MENU LOCK` / `ALT-TAB LOCK` while held |
 | `VICTORY_OUTPUT = '2560x1440'` | Custom output resolution (or `'native'`; Series S caps at `1920x1080`) |
 | `VICTORY_SPLIT_UI_4K = '1'` | Opt in to the title's 4K interface plane at 1080p/720p: the scene stays at the output size, the interface is drawn at 3840x2160 and composed down by the host. Off by default (the root-size UI path is the default fix; 1440p stays on it) |
 | `VICTORY_ULTRAWIDE = '1'` | Force the Hor+ ultrawide aspect-ratio patch (auto-enabled for non-16:9 outputs) |

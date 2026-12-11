@@ -61,6 +61,8 @@ pub mod finals;
 pub mod frame;
 #[cfg(windows)]
 pub mod framegen;
+#[cfg(windows)]
+mod idle;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod book;
 #[cfg(windows)]

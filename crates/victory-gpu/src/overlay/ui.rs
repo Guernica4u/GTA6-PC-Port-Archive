@@ -334,6 +334,9 @@ pub(crate) struct Stats {
     /// Our frame clock's interval and the title's (ms).
     pub(crate) interval_ms: Option<f64>,
     pub(crate) title_interval_ms: Option<f64>,
+    /// Why the menu's or the alt-tab frame rate holds the clock now
+    /// (`crate::frame::idle_hold`): the HUD says so by the frame rate.
+    pub(crate) held: Option<crate::idle::Held>,
     /// Frame times (ms) and when (seconds since the overlay began).
     pub(crate) history: VecDeque<(f32, f32)>,
     pub(crate) now: f32,
@@ -598,6 +601,19 @@ fn fps_color(fps: f64) -> Color32 {
         AMBER
     } else {
         BAD
+    }
+}
+
+/// The HUD's badge of a held frame rate.
+const BLUE_SOFT: Color32 = rgba(111, 168, 232, 34);
+
+/// The HUD's frame rate: in blue while the menu's or the alt-tab frame
+/// rate holds it (a lock, not the card's speed), else by [`fps_color`].
+fn shown_rate_color(s: &Stats, fps: f64) -> Color32 {
+    if s.held.is_some() {
+        BLUE_ACCENT
+    } else {
+        fps_color(fps)
     }
 }
 
@@ -1043,7 +1059,7 @@ fn hud_identity_shadowed(ui: &mut egui::Ui, stats: &Stats, shadow_a: f32) {
 fn hud_frameless(ui: &mut egui::Ui, stats: &Stats, opacity: f32, show_graph: bool, show_cpu_ram: bool, show_dev: bool) {
     let shadow_a = (0.60 + 0.36 * opacity).clamp(0.50, 0.96);
     let (fps, real) = shown_rate(stats);
-    let fps_col = fps_color(fps);
+    let fps_col = shown_rate_color(stats, fps);
     let gpu_col = share_color(stats.card_busy, 90.0, 99.0);
     let vram_pct = stats.vram_local.map_or(0.0, |(u, b)| u as f64 * 100.0 / b.max(1) as f64);
     let vram_warn = crate::vram::warn_percent() as f64;
@@ -1066,11 +1082,12 @@ fn hud_frameless(ui: &mut egui::Ui, stats: &Stats, opacity: f32, show_graph: boo
         let ms_str = format!("{:.1} ms", stats.frame_ms);
         let r_ms = shadow_text(p, pos2(x, cy + 1.0), &ms_str, FontId::monospace(12.0), TEXT, shadow_a);
         x = r_ms.right() + 7.0;
-        let sub = match real {
-            Some(ref r_txt) => format!("· {r_txt}"),
-            None => format!("· 1% {:.0}", stats.low1_fps),
+        let (sub, tint) = match (stats.held, &real) {
+            (Some(held), _) => (format!("· {}", held.badge()), BLUE_ACCENT),
+            (None, Some(r_txt)) => (format!("· {r_txt}"), SUBTEXT),
+            (None, None) => (format!("· 1% {:.0}", stats.low1_fps), SUBTEXT),
         };
-        shadow_text(p, pos2(x, cy + 1.5), &sub, FontId::monospace(10.5), SUBTEXT, shadow_a);
+        shadow_text(p, pos2(x, cy + 1.5), &sub, FontId::monospace(10.5), tint, shadow_a);
 
         // Optional inline frameless sparkline.
         if show_graph {
@@ -1172,10 +1189,13 @@ fn hud_ticker(ui: &mut egui::Ui, stats: &Stats, opacity: f32, show_graph: bool, 
                 ui.spacing_mut().item_spacing.x = 9.0;
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
-                    ui.label(RichText::new(format!("{fps:.0}")).size(18.0).strong().monospace().color(fps_color(fps)));
+                    ui.label(RichText::new(format!("{fps:.0}")).size(18.0).strong().monospace().color(shown_rate_color(stats, fps)));
                     ui.label(RichText::new("FPS").size(10.0).strong().monospace().color(ROSE_TEXT));
                     if let Some(real) = real {
                         ui.label(RichText::new(format!("({real})")).size(10.0).monospace().color(DIM));
+                    }
+                    if let Some(held) = stats.held {
+                        pill_badge(ui, held.badge(), BLUE_SOFT, BLUE_ACCENT);
                     }
                 });
                 sep(ui);
@@ -1308,8 +1328,11 @@ fn hud_card(ui: &mut egui::Ui, stats: &Stats, opacity: f32, show_graph: bool, sh
                     ui.spacing_mut().item_spacing.y = 1.0;
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 5.0;
-                        ui.label(RichText::new(format!("{fps:.0}")).size(26.0).strong().monospace().color(fps_color(fps)));
+                        ui.label(RichText::new(format!("{fps:.0}")).size(26.0).strong().monospace().color(shown_rate_color(stats, fps)));
                         ui.label(RichText::new("FPS").size(10.0).strong().monospace().color(ROSE_TEXT));
+                        if let Some(held) = stats.held {
+                            pill_badge(ui, held.badge(), BLUE_SOFT, BLUE_ACCENT);
+                        }
                     });
                     let sub = real.unwrap_or_else(|| format!("1% {:.0} · {}p", stats.low1_fps, stats.size.1));
                     ui.label(RichText::new(sub).size(10.0).monospace().color(DIM));
@@ -1384,13 +1407,16 @@ fn hud_pill(ui: &mut egui::Ui, stats: &Stats, opacity: f32, show_graph: bool) {
                 ui.spacing_mut().item_spacing.x = 8.0;
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 3.0;
-                    ui.label(RichText::new(format!("{fps:.0}")).size(15.5).strong().monospace().color(fps_color(fps)));
+                    ui.label(RichText::new(format!("{fps:.0}")).size(15.5).strong().monospace().color(shown_rate_color(stats, fps)));
                     ui.label(RichText::new("FPS").size(9.5).strong().monospace().color(ROSE_TEXT));
                 });
                 if show_graph {
                     graph(ui, stats, 60.0, 15.0, false, false);
                 }
                 ui.label(RichText::new(format!("{:.1}ms", stats.frame_ms)).size(10.5).monospace().color(SUBTEXT));
+                if let Some(held) = stats.held {
+                    pill_badge(ui, held.badge(), BLUE_SOFT, BLUE_ACCENT);
+                }
                 if let Some((used, budget)) = stats.vram_local {
                     let pct = used as f64 * 100.0 / budget.max(1) as f64;
                     pill_badge(ui, &format!("VRAM {pct:.0}%"), ROSE_SOFT, ROSE_TEXT);
@@ -2743,7 +2769,12 @@ impl ResetItem {
 /// pages are laid out by hand, so this table mirrors the tab functions).
 fn page_entries(page: SidebarPage) -> impl Iterator<Item = &'static Entry> {
     let groups: &'static [&'static str] = match page {
-        SidebarPage::Display => &["Frame generation", "Post-processing", "Ray tracing"],
+        SidebarPage::Display => &[
+            "Menu & alt-tab",
+            "Frame generation",
+            "Post-processing",
+            "Ray tracing",
+        ],
         SidebarPage::Overlay => &["Overlay"],
         _ => &[],
     };
@@ -3010,6 +3041,15 @@ fn display_tab(ui: &mut egui::Ui, stats: &Stats, state: &mut MenuState, inspecto
             body: "Locks both ReVIctory's frame clock and the game's internal limiter to a single target rate — or Uncapped for maximum FPS. Remembered across launches.".to_owned(),
             reset_entry: None,
         };
+    }
+
+    // 1a. The rates the pause menu and the game alt-tabbed are held to.
+    let note = ("Off while this menu is open · 0 = never", DIM);
+    for e in crate::live::entries()
+        .iter()
+        .filter(|e| e.group == "Menu & alt-tab")
+    {
+        entry_row(ui, state, e, Some(note), inspector);
     }
 
     // 1b. AMD Anti-Lag 2 (AMD cards only).
@@ -8471,8 +8511,16 @@ pub(crate) mod tests {
                 assert!(!out.shapes.is_empty());
             }
         }
-        // Test all 4 F3 HUD layout modes directly.
-        for style in HudStyle::ALL {
+        // Test all 4 F3 HUD layout modes directly, also with the frame rate
+        // held by the menu's or the alt-tab lock.
+        use crate::idle::Held;
+        let holds = [None, Some(Held::Menu), Some(Held::AltTab)];
+        let cases = HudStyle::ALL.map(|s| holds.map(|h| (s, h)));
+        for (style, held) in cases.into_iter().flatten() {
+            let stats = Stats {
+                held,
+                ..stats.clone()
+            };
             let out = ctx.run(egui::RawInput::default(), |ctx| {
                 egui::Area::new(egui::Id::new(("test hud", style as u8))).show(ctx, |ui| match style {
                     HudStyle::Frameless => hud_frameless(ui, &stats, 0.85, true, true, true),
@@ -8483,6 +8531,12 @@ pub(crate) mod tests {
             });
             assert!(!out.shapes.is_empty());
         }
+        let menu = Stats {
+            held: Some(Held::Menu),
+            ..Stats::default()
+        };
+        assert_eq!(shown_rate_color(&menu, 30.0), BLUE_ACCENT);
+        assert_eq!(shown_rate_color(&Stats::default(), 30.0), TEAL);
         // Directly exercise Cheats, Tunables, and Dev tabs even when opt-in flags are off.
         let out = ctx.run(egui::RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
