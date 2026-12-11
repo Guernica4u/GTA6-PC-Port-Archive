@@ -1,5 +1,5 @@
 {
-  "updated": "2026-12-11T04:52:09.278Z",
+  "updated": "2026-12-11T08:04:32.030Z",
   "site": {
     "title": "PortWatch VI",
     "heroImage": "assets/img/hero-miami.jpg"
@@ -2604,7 +2604,7 @@
         "openIssues": 13,
         "createdAt": "2026-11-20T00:25:27Z",
         "pushedAt": "2026-12-04T08:43:16Z",
-        "commits7d": 4,
+        "commits7d": 1,
         "archived": false,
         "missing": false
       },
@@ -3703,7 +3703,7 @@
       "kind": "Curated list",
       "desc": "Running list of open-source GTA VI reverse-engineering tools and layers.",
       "stats": {
-        "stars": 1150,
+        "stars": 1151,
         "pushedAt": "2026-12-09T13:35:58Z"
       }
     },
@@ -3836,7 +3836,7 @@
       "language": "Rust",
       "stars": 25,
       "createdAt": "2026-11-24T21:56:08Z",
-      "pushedAt": "2026-12-05T12:29:06Z",
+      "pushedAt": "2026-12-11T07:53:03Z",
       "defaultBranch": "main",
       "sources": [
         "GitHub search"
@@ -3909,7 +3909,7 @@
       "name": "MiniVI",
       "description": "MiniXS (formerly MiniVI): minimal-footprint (lowest VRAM & RAM) NVIDIA & AMD Xbox Series / GDK Direct3D 12 compatibility runtime for Windows. Clean-room source-only repository (GPL-3.0-or-later).",
       "language": "Rust",
-      "stars": 339,
+      "stars": 343,
       "createdAt": "2026-11-26T15:13:55Z",
       "pushedAt": "2026-12-10T21:27:47Z",
       "defaultBranch": "main",
@@ -4034,7 +4034,7 @@
       "name": "openrage",
       "description": "OpenRage Cross platform App & Cli for GTA VI, GTA V, GTA V Enhanced, RDR 2",
       "language": "Rust",
-      "stars": 44,
+      "stars": 45,
       "createdAt": "2026-11-23T00:25:30Z",
       "pushedAt": "2026-12-08T05:12:13Z",
       "defaultBranch": "main",
@@ -4491,7 +4491,7 @@
       "language": "HLSL",
       "stars": 17,
       "createdAt": "2026-12-03T01:14:34Z",
-      "pushedAt": "2026-12-11T04:43:42Z",
+      "pushedAt": "2026-12-11T05:45:38Z",
       "defaultBranch": "main",
       "sources": [
         "GitHub search"
@@ -12032,26 +12032,42 @@
       "pushedAt": "2026-12-11T04:37:50Z"
     },
     {
-      "repo": "DinosaurPlanetRecomp/dino-recomp",
-      "reason": "off-topic (not about GTA VI or Xbox Series)",
-      "auto": true,
-      "seenAt": "2026-12-11",
-      "pushedAt": "2026-12-06T23:10:27Z"
-    },
-    {
       "repo": "gitlab.com/redhat/centos-stream/rpms/langtable",
       "reason": "no real README",
       "auto": true,
       "seenAt": "2026-12-11",
       "pushedAt": "2026-12-11T02:43:02.050Z"
+    },
+    {
+      "repo": "DevelopAway/VIctor",
+      "reason": "thin (substance 11)",
+      "auto": true,
+      "seenAt": "2026-12-11",
+      "pushedAt": "2026-12-11T06:48:49Z"
+    },
+    {
+      "repo": "gu1921859237-commits/gta6-port-cn",
+      "reason": "thin (substance 33)",
+      "auto": true,
+      "seenAt": "2026-12-11",
+      "pushedAt": "2026-12-11T06:46:47Z"
+    },
+    {
+      "repo": "cicicitroen/pascal-gtx10",
+      "reason": "off-topic (not about GTA VI or Xbox Series)",
+      "auto": true,
+      "seenAt": "2026-12-11",
+      "pushedAt": "2026-12-09T17:35:48Z"
+    },
+    {
+      "repo": "DinosaurPlanetRecomp/dino-recomp",
+      "reason": "off-topic (not about GTA VI or Xbox Series)",
+      "auto": true,
+      "seenAt": "2026-12-11",
+      "pushedAt": "2026-12-06T23:10:27Z"
     }
   ],
   "changes": [
-    {
-      "date": "2026-12-11",
-      "kind": "new",
-      "text": "Scout spotted So-AFK-So/AFK-VI (possible effort, substance 61)."
-    },
     {
       "date": "2026-12-11",
       "kind": "new",
@@ -12175,12 +12191,12 @@
     {
       "date": "2026-12-11",
       "kind": "new",
-      "text": "Scout spotted oliedevofc/WelcomeToVice (possible effort, substance 44)."
+      "text": "Scout spotted viper-community/viper (possible effort, substance 75)."
     },
     {
       "date": "2026-12-11",
       "kind": "new",
-      "text": "Scout spotted viper-community/viper (possible effort, substance 75)."
+      "text": "Scout spotted oliedevofc/WelcomeToVice (possible effort, substance 44)."
     },
     {
       "date": "2026-12-11",
@@ -12300,11 +12316,6 @@
     {
       "date": "2026-12-11",
       "kind": "new",
-      "text": "Scout spotted Utkar5hM/iron-biscuit (possible effort, substance 84)."
-    },
-    {
-      "date": "2026-12-11",
-      "kind": "new",
       "text": "Scout spotted spacexjr/Netherite (possible effort, substance 77)."
     },
     {
@@ -12406,6 +12417,16 @@
       "date": "2026-12-11",
       "kind": "new",
       "text": "Scout spotted edwardteach247/ButterCream (possible effort, substance 83)."
+    },
+    {
+      "date": "2026-12-11",
+      "kind": "new",
+      "text": "Scout spotted nogueiraaaabb/aura (possible effort, substance 62)."
+    },
+    {
+      "date": "2026-12-11",
+      "kind": "new",
+      "text": "Scout spotted letilav0/VISE (possible effort, substance 77)."
     },
     {
       "date": "2026-12-11",
@@ -12657,12 +12678,26 @@
       "xbox series emulator"
     ],
     "x": "(\"gta 6\" OR \"gta vi\" OR gta6) (recomp OR emulator OR \"pc port\" OR scarlett) github.com -is:retweet",
-    "lastRun": "2026-12-11T04:52:09.278Z",
-    "lastSummary": "17 refreshed, 0 READMEs changed, 170 new candidates, 0 flagged.",
-    "lastDmcaCheck": "2026-12-11T04:52:09.278Z",
+    "lastRun": "2026-12-11T08:04:32.030Z",
+    "lastSummary": "17 refreshed, 0 READMEs changed, 171 new candidates, 0 flagged.",
+    "lastDmcaCheck": "2026-12-11T08:04:32.030Z",
     "lastEditorRun": "2026-11-26T09:13:40.493Z"
   },
   "headlines": [
+    {
+      "title": "What PC do you need for GTA 6? Building a rig for a steady 60 FPS",
+      "outlet": "NEWS.am TECH",
+      "link": "https://news.google.com/rss/articles/CBMiSEFVX3lxTFBiaHFZNm1QZGhBVHVEYjI2RWQ0cE5jd2JZZzhncGQ2UzkyenZ2b3NqVUVKZm1SZ0tmWVZCMEktLXFGM2JVcW9fOQ?oc=5",
+      "date": "2026-12-11T06:30:00.000Z",
+      "via": "Google News"
+    },
+    {
+      "title": "GTA VI publisher reaches main PC fan port of the game via Cloudflare",
+      "outlet": "GameGPU",
+      "link": "https://news.google.com/rss/articles/CBMitgFBVV95cUxQR3ZOSnU1TGlhWlFERU1uN2FyX0FJUlhZeGxNSWtKT2dKRkVBWTA0RmgxcUNNRW44TkF1TmhRU0ozSGtxZkJCMlZiRzJqclRJYS1sZ2dZcTVObG90RkxxaVp5alRSbFlYRHIzSGtWYVlLQjN3Z1FFQ1hxSkpZX2J5Z2w2VVlJLUVVbGlrX0Q1ZnZOYXRmcDltSWJCcDFibXNVa0ZqejNybE9CNGNEamhtb3BONTlRUQ?oc=5",
+      "date": "2026-12-11T05:32:30.000Z",
+      "via": "Google News"
+    },
     {
       "title": "Rockstar Targets AI GTA 6 Clones Ahead of 2027 PC Release",
       "outlet": "Limapagi",
@@ -12858,20 +12893,6 @@
       "link": "https://www.gamespot.com/articles/gta-6-is-now-reportedly-one-of-the-top-10-best-selling-games-ever/",
       "date": "2026-12-10T06:30:00.000Z",
       "via": "Bing News"
-    },
-    {
-      "title": "The ‘GTA 6 Online’ Release Date Is Further Than You Think, Says Report",
-      "outlet": "Forbes",
-      "link": "https://www.forbes.com/sites/paultassi/2026/12/10/the-gta-6-online-release-date-is-further-than-you-think-says-report/",
-      "date": "2026-12-10T05:07:00.000Z",
-      "via": "Bing News"
-    },
-    {
-      "title": "GTA 6 PC Release Speculation Mounts After New Rockstar Steam Updates",
-      "outlet": "OpenCritic",
-      "link": "https://news.google.com/rss/articles/CBMipAFBVV95cUxOZEIzUGRUYl90QlgwMGIyTFJicm51NU9tUWZaLTZsWUJZNVl2YmNpdVRWX0lZeXFnN1lWV1E3MkdvYXpPc2FWZV9raGNsdUVkNDlZWWZOU0FldW1KWGlYa3lGUnhxbWVKZnlEOEdkdUVuQmROUmZUaGNva09VV2swSUlVRU1HaGthSnJfQmVGa21MLUZmcjNob1F1X3JPZUg0TktjVQ?oc=5",
-      "date": "2026-12-10T04:10:01.000Z",
-      "via": "Google News"
     }
   ],
   "dmca": [
