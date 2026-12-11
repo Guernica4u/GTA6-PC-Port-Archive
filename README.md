@@ -651,6 +651,9 @@ when the game cannot boot.
   `SAMPLER_FEEDBACK_BC7_UPLOAD_BASELINE` separately counts recorded mip-0 staging
   copies to mapped BC7 tiled textures, standard tiles and BC7 payload bytes.
   Enable the existing levels-on-demand policy to collect that upload baseline.
+  `SAMPLER_FEEDBACK_BC7_UPLOAD_ELIGIBILITY` logs cumulative qualifying copies
+  and copies skipped because they were GPU-written, untiled, packed-tail, or
+  unmapped. It also reports windows with zero qualifying copies.
   The shader translator also supports an explicit-LOD 2D pixel sample variant
   at a selected native instruction. The caller supplies the sampled descriptor
   and keeps its paired feedback UAV live through execution.

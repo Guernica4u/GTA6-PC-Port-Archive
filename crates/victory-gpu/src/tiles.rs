@@ -719,10 +719,30 @@ pub(crate) fn show_from(desc: &mut D3D12_SHADER_RESOURCE_VIEW_DESC, first: u32, 
 static BC7_UPLOADS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 #[cfg(feature = "diagnostics")]
-pub(crate) fn note_bc7_upload(tiled: &Tiled, width: u32, height: u32) {
-    let Some(&tiles) = tiled.standard.first() else { return };
-    let given = tiled.given.lock().unwrap_or_else(|e| e.into_inner());
-    if !given.levels[0] {
+static BC7_SKIP_GPU_WRITTEN: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "diagnostics")]
+static BC7_SKIP_UNTILED: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "diagnostics")]
+static BC7_SKIP_PACKED: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "diagnostics")]
+static BC7_SKIP_UNMAPPED: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(feature = "diagnostics")]
+pub(crate) fn note_bc7_upload(tiled: Option<&Tiled>, gpu_written: bool, width: u32, height: u32) {
+    if gpu_written {
+        BC7_SKIP_GPU_WRITTEN.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    let Some(tiled) = tiled else {
+        BC7_SKIP_UNTILED.fetch_add(1, Ordering::Relaxed);
+        return;
+    };
+    let Some(&tiles) = tiled.standard.first() else {
+        BC7_SKIP_PACKED.fetch_add(1, Ordering::Relaxed);
+        return;
+    };
+    if !tiled.given.lock().unwrap_or_else(|e| e.into_inner()).levels[0] {
+        BC7_SKIP_UNMAPPED.fetch_add(1, Ordering::Relaxed);
         return;
     }
     BC7_UPLOADS[0].fetch_add(1, Ordering::Relaxed);
@@ -737,8 +757,16 @@ pub(crate) fn note_bc7_upload(tiled: &Tiled, width: u32, height: u32) {
 /// the mapping calls cost since the line before.
 pub(crate) fn status() {
     #[cfg(feature = "diagnostics")]
-    {
+    if wanted() {
         let [copies, tiles, bytes] = BC7_UPLOADS.each_ref().map(|n| n.load(Ordering::Relaxed));
+        tracing::info!(
+            qualifying_copies = copies,
+            gpu_written = BC7_SKIP_GPU_WRITTEN.load(Ordering::Relaxed),
+            untiled = BC7_SKIP_UNTILED.load(Ordering::Relaxed),
+            packed_tail = BC7_SKIP_PACKED.load(Ordering::Relaxed),
+            unmapped = BC7_SKIP_UNMAPPED.load(Ordering::Relaxed),
+            "SAMPLER_FEEDBACK_BC7_UPLOAD_ELIGIBILITY"
+        );
         if copies != 0 {
             tracing::info!(copies, tiles, bytes, "SAMPLER_FEEDBACK_BC7_UPLOAD_BASELINE");
         }
