@@ -250,6 +250,20 @@ pub(crate) struct ControlMeta {
     pub(crate) default_text: &'static str,
 }
 
+impl ControlMeta {
+    /// Names in the order shared by input configuration and F10.
+    fn binding_names(&self) -> impl Iterator<Item = &'static str> {
+        let canonical_first =
+            matches!(self.key, "menu" | "view") || self.key.starts_with("flight_");
+        let first = canonical_first.then_some(self.key);
+        let last = (!canonical_first).then_some(self.key);
+        first
+            .into_iter()
+            .chain(self.aliases.iter().copied())
+            .chain(last)
+    }
+}
+
 /// Ordered list of controls editable live in `F10 -> Controls`.
 pub(crate) const CONTROLS: &[ControlMeta] = &[
     ControlMeta {
@@ -955,8 +969,11 @@ fn walk_keys(custom: &HashMap<String, String>) -> Vec<u8> {
 }
 
 /// `Some([])` is explicitly unbound; `None` uses the built-in binding.
-fn configured_keys(custom: &HashMap<String, String>, names: &[&str]) -> Option<Vec<u8>> {
-    for &name in names {
+fn configured_keys<'a>(
+    custom: &HashMap<String, String>,
+    names: impl IntoIterator<Item = &'a str>,
+) -> Option<Vec<u8>> {
+    for name in names {
         if let Some(raw) = custom.get(name) {
             let trimmed = raw.trim();
             if trimmed.eq_ignore_ascii_case("none") || trimmed.eq_ignore_ascii_case("unbound") {
@@ -978,46 +995,48 @@ fn configured_keys(custom: &HashMap<String, String>, names: &[&str]) -> Option<V
 }
 
 fn build_bindings(custom: &HashMap<String, String>) -> Bindings {
-    let key_for = |names: &[&str], default: u8| {
-        configured_keys(custom, names).unwrap_or_else(|| vec![default])
+    let configured = |key: &str| match CONTROLS.iter().find(|meta| meta.key == key) {
+        Some(meta) => configured_keys(custom, meta.binding_names()),
+        None => configured_keys(custom, [key]),
     };
+    let key_for = |key: &str, default: u8| configured(key).unwrap_or_else(|| vec![default]);
 
     // Supports both larp controls.ini names (sprint, jump, enter_vehicle, ...)
     // and Darner bindings.ini names (A, X, Y, B, LB, RB, LS, RS, Menu, View, DpadUp, MoveUp, ...),
     // including comma-separated multi-key binds (e.g. `A = Shift, Enter`).
     let mut buttons: Vec<(u8, u32)> = Vec::new();
-    let mut push_bind = |names: &[&str], default: u8, bit: u32| {
-        for vk in key_for(names, default) {
+    let mut push_bind = |key: &str, default: u8, bit: u32| {
+        for vk in key_for(key, default) {
             buttons.push((vk, bit));
         }
     };
-    push_bind(&["menu", "start"], 0x1B, MENU);
-    push_bind(&["pause"], b'P', MENU);
-    push_bind(&["view", "back", "select"], b'V', VIEW);
+    push_bind("menu", 0x1B, MENU);
+    push_bind("pause", b'P', MENU);
+    push_bind("view", b'V', VIEW);
     // Keep Modern's built-in M -> Menu default. Only an explicitly bound
     // `map` key is routed to View; `none` / `unbound` emit no key.
     let map_has_explicit_keys = custom
         .get("map")
         .is_some_and(|raw| raw.split(',').any(|part| parse_vk(part.trim()).is_some()));
     let map_bit = if map_has_explicit_keys { VIEW } else { MENU };
-    push_bind(&["map"], b'M', map_bit);
-    push_bind(&["a", "sprint"], 0x10, A);
-    push_bind(&["confirm"], 0x0D, A);
-    push_bind(&["x", "jump"], 0x20, X);
-    push_bind(&["b", "reload"], b'R', B);
-    push_bind(&["cancel"], 0x08, B);
-    push_bind(&["y", "enter_vehicle"], b'F', Y);
-    push_bind(&["interact"], b'E', RIGHT);
-    push_bind(&["lb", "weapon_wheel"], 0x09, LEFT_SHOULDER);
-    push_bind(&["rb", "cover"], b'Q', RIGHT_SHOULDER);
-    push_bind(&["ls", "crouch"], 0x11, LEFT_STICK);
-    push_bind(&["rs", "look_behind"], b'C', RIGHT_STICK);
-    push_bind(&["dpadup", "dpad_up"], 0x26, UP);
-    push_bind(&["dpaddown", "dpad_down"], 0x28, DOWN);
-    push_bind(&["dpadleft", "dpad_left"], 0x25, LEFT);
-    push_bind(&["dpadright", "dpad_right"], 0x27, RIGHT);
+    push_bind("map", b'M', map_bit);
+    push_bind("sprint", 0x10, A);
+    push_bind("confirm", 0x0D, A);
+    push_bind("jump", 0x20, X);
+    push_bind("reload", b'R', B);
+    push_bind("cancel", 0x08, B);
+    push_bind("enter_vehicle", b'F', Y);
+    push_bind("interact", b'E', RIGHT);
+    push_bind("weapon_wheel", 0x09, LEFT_SHOULDER);
+    push_bind("cover", b'Q', RIGHT_SHOULDER);
+    push_bind("crouch", 0x11, LEFT_STICK);
+    push_bind("look_behind", b'C', RIGHT_STICK);
+    push_bind("dpad_up", 0x26, UP);
+    push_bind("dpad_down", 0x28, DOWN);
+    push_bind("dpad_left", 0x25, LEFT);
+    push_bind("dpad_right", 0x27, RIGHT);
     // `melee`: more keys for X beside jump's, none by default.
-    for vk in key_for(&["melee"], 0) {
+    for vk in key_for("melee", 0) {
         if vk != 0 {
             buttons.push((vk, X));
         }
@@ -1027,60 +1046,51 @@ fn build_bindings(custom: &HashMap<String, String>) -> Bindings {
     buttons.push((b'3', LEFT));
     buttons.push((b'4', RIGHT));
 
-    let single_key = |names: &[&str], default: u8| -> u8 {
-        for &name in names {
-            if let Some(raw) = custom.get(name) {
-                let trimmed = raw.trim();
-                if trimmed.eq_ignore_ascii_case("none")
-                    || trimmed.eq_ignore_ascii_case("unbound")
-                {
-                    return 0;
-                }
-                if let Some(vk) = trimmed.split(',').find_map(|part| parse_vk(part.trim())) {
-                    return vk;
-                }
-            }
-        }
-        default
+    let single_key = |key: &str, default: u8| {
+        configured(key).map_or(default, |keys| keys.first().copied().unwrap_or(0))
     };
 
     // Keys that are unbound unless the file names them.
-    let optional_keys = |names: &[&str]| -> Vec<u8> {
-        key_for(names, 0).into_iter().filter(|&vk| vk != 0).collect()
+    let optional_keys = |key: &str| -> Vec<u8> {
+        configured(key)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|&vk| vk != 0)
+            .collect()
     };
 
     Bindings {
         buttons,
-        focus_vks: key_for(&["focus"], 0x14),
-        left_trigger_vk: single_key(&["lt", "aim_key"], b'Z'),
-        right_trigger_vk: single_key(&["rt", "shoot_key"], b'X'),
-        move_up: key_for(&["moveup", "move_up"], b'W'),
-        move_down: key_for(&["movedown", "move_down"], b'S'),
-        move_left: key_for(&["moveleft", "move_left"], b'A'),
-        move_right: key_for(&["moveright", "move_right"], b'D'),
-        handbrake_vk: single_key(&["handbrake"], 0x20),
-        right_stick_mouse_vk: single_key(&["rightstickmouse", "right_stick_mouse"], 0x12),
-        right_stick_up: key_for(&["rightstickup", "right_stick_up"], b'I'),
-        right_stick_down: key_for(&["rightstickdown", "right_stick_down"], b'K'),
-        right_stick_left: key_for(&["rightstickleft", "right_stick_left"], b'J'),
-        right_stick_right: key_for(&["rightstickright", "right_stick_right"], b'L'),
+        focus_vks: key_for("focus", 0x14),
+        left_trigger_vk: single_key("aim_key", b'Z'),
+        right_trigger_vk: single_key("shoot_key", b'X'),
+        move_up: key_for("move_up", b'W'),
+        move_down: key_for("move_down", b'S'),
+        move_left: key_for("move_left", b'A'),
+        move_right: key_for("move_right", b'D'),
+        handbrake_vk: single_key("handbrake", 0x20),
+        right_stick_mouse_vk: single_key("right_stick_mouse", 0x12),
+        right_stick_up: key_for("right_stick_up", b'I'),
+        right_stick_down: key_for("right_stick_down", b'K'),
+        right_stick_left: key_for("right_stick_left", b'J'),
+        right_stick_right: key_for("right_stick_right", b'L'),
         walk_vks: walk_keys(custom),
-        horn_vks: optional_keys(&["horn"]),
-        radio_vks: optional_keys(&["radio_wheel"]),
-        headlights_vks: optional_keys(&["headlights"]),
-        left_drag_vks: optional_keys(&["left_stick_drag"]),
-        right_drag_vks: optional_keys(&["right_stick_drag"]),
+        horn_vks: optional_keys("horn"),
+        radio_vks: optional_keys("radio_wheel"),
+        headlights_vks: optional_keys("headlights"),
+        left_drag_vks: optional_keys("left_stick_drag"),
+        right_drag_vks: optional_keys("right_stick_drag"),
         flight: FlightBinds {
-            throttle_up: optional_keys(&["flight_throttle_up", "flightthrottleup"]),
-            throttle_down: optional_keys(&["flight_throttle_down", "flightthrottledown"]),
-            yaw_left: optional_keys(&["flight_yaw_left", "flightyawleft"]),
-            yaw_right: optional_keys(&["flight_yaw_right", "flightyawright"]),
-            pitch_down: optional_keys(&["flight_pitch_down", "flightpitchdown"]),
-            pitch_up: optional_keys(&["flight_pitch_up", "flightpitchup"]),
-            roll_left: optional_keys(&["flight_roll_left", "flightrollleft"]),
-            roll_right: optional_keys(&["flight_roll_right", "flightrollright"]),
-            fire: optional_keys(&["flight_fire", "flightfire"]),
-            gear: optional_keys(&["flight_gear", "flightgear"]),
+            throttle_up: optional_keys("flight_throttle_up"),
+            throttle_down: optional_keys("flight_throttle_down"),
+            yaw_left: optional_keys("flight_yaw_left"),
+            yaw_right: optional_keys("flight_yaw_right"),
+            pitch_down: optional_keys("flight_pitch_down"),
+            pitch_up: optional_keys("flight_pitch_up"),
+            roll_left: optional_keys("flight_roll_left"),
+            roll_right: optional_keys("flight_roll_right"),
+            fire: optional_keys("flight_fire"),
+            gear: optional_keys("flight_gear"),
         },
     }
 }
@@ -1519,26 +1529,9 @@ pub(crate) fn format_binding(control_key: &str) -> String {
     let Some(meta) = CONTROLS.iter().find(|m| m.key == control_key) else {
         return "(unknown)".to_owned();
     };
-    let lookup = std::iter::once(meta.key)
-        .chain(meta.aliases.iter().copied())
-        .find_map(|k| guard.entries.get(k));
-    match lookup {
-        Some(raw) => {
-            let trimmed = raw.trim();
-            if trimmed.eq_ignore_ascii_case("none") || trimmed.eq_ignore_ascii_case("unbound") {
-                "(unbound)".to_owned()
-            } else {
-                let names: Vec<String> = trimmed
-                    .split(',')
-                    .filter_map(|p| parse_vk(p.trim()).map(vk_name))
-                    .collect();
-                if names.is_empty() {
-                    meta.default_text.to_owned()
-                } else {
-                    names.join(", ")
-                }
-            }
-        }
+    match configured_keys(&guard.entries, meta.binding_names()) {
+        Some(keys) if keys.is_empty() => "(unbound)".to_owned(),
+        Some(keys) => keys.into_iter().map(vk_name).collect::<Vec<_>>().join(", "),
         None if meta.key == "walk" => {
             let names: Vec<String> = guard.bindings.walk_vks.iter().map(|&vk| vk_name(vk)).collect();
             if names.is_empty() { "(unbound)".to_owned() } else { names.join(", ") }
@@ -1615,7 +1608,7 @@ pub(crate) fn binding_text(control_key: &str) -> Option<String> {
 }
 
 fn ini_only_binding_text(entries: &HashMap<String, String>, key: &str) -> String {
-    match configured_keys(entries, &[key]) {
+    match configured_keys(entries, [key]) {
         None => "default".to_owned(),
         Some(keys) if keys.is_empty() => "none".to_owned(),
         Some(keys) => keys.into_iter().map(vk_name).collect::<Vec<_>>().join(", "),
