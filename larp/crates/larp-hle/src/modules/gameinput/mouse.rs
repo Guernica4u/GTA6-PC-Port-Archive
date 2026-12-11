@@ -176,6 +176,47 @@ static VEHICLE_AUTO_CENTER_MODE: AtomicU8 = AtomicU8::new(AutoCenterMode::On as 
 static KEYBOARD_DRIVING: AtomicBool = AtomicBool::new(false);
 /// The capture was let go because the world map opened; taken back when it closes.
 static MAP_RELEASED: AtomicBool = AtomicBool::new(false);
+/// Remembers the last active device so a resting gamepad keeps map ownership.
+static PAD_LAST_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// Last uncaptured client position used to ignore stationary `WM_MOUSEMOVE` messages.
+static UNCAPTURED_MOUSE_XY: AtomicU32 = AtomicU32::new(0);
+static UNCAPTURED_MOUSE_XY_VALID: AtomicBool = AtomicBool::new(false);
+
+fn uncaptured_mouse_moved(lparam: isize) -> bool {
+    let x = (lparam as u16) as i16;
+    let y = ((lparam >> 16) as u16) as i16;
+    let packed = u32::from(x as u16) | (u32::from(y as u16) << 16);
+    if !UNCAPTURED_MOUSE_XY_VALID.swap(true, Ordering::Relaxed) {
+        UNCAPTURED_MOUSE_XY.store(packed, Ordering::Relaxed);
+        return false;
+    }
+    let previous = UNCAPTURED_MOUSE_XY.load(Ordering::Relaxed);
+    let previous_x = (previous as u16) as i16;
+    let previous_y = ((previous >> 16) as u16) as i16;
+    let dx = i32::from(x) - i32::from(previous_x);
+    let dy = i32::from(y) - i32::from(previous_y);
+    if dx.unsigned_abs().saturating_add(dy.unsigned_abs()) >= 4 {
+        UNCAPTURED_MOUSE_XY.store(packed, Ordering::Relaxed);
+        true
+    } else {
+        false
+    }
+}
+
+pub(super) fn pad_last_active() -> bool {
+    controls_mode() != ControlsMode::Mnk && PAD_LAST_ACTIVE.load(Ordering::Relaxed)
+}
+
+pub(super) fn note_kbm_activity() {
+    PAD_LAST_ACTIVE.store(false, Ordering::Relaxed);
+}
+
+pub(super) fn note_pad_activity() {
+    if controls_mode() != ControlsMode::Mnk {
+        PAD_LAST_ACTIVE.store(true, Ordering::Relaxed);
+        crate::mapmouse::on_pad_activity();
+    }
+}
 /// Capture handoff across the F10 settings menu open/close lifecycle (matching
 /// `MAP_RELEASED`): 0 = idle, 1 = F10 released capture before the 8 ms poll
 /// thread opened the menu, 2 = menu observed open (re-capture once it closes).
@@ -2906,13 +2947,48 @@ pub fn handle_window_message(
     }
 
     if on_map {
+        let pad_active = pad_last_active();
         let route = map_route(crate::mapmouse::wheel_only(), message);
-        if route.let_go && owns_capture(target) {
+        if route.let_go && owns_capture(target) && !pad_active {
             set_capture(hwnd, false);
             MAP_RELEASED.store(true, Ordering::Relaxed);
         }
+        if pad_active && owns_capture(target) {
+            if message == wm::WM_INPUT {
+                if os_raw_mouse_delta(lparam).is_some_and(|(dx, dy)| {
+                    dx.unsigned_abs().saturating_add(dy.unsigned_abs()) >= 4
+                }) {
+                    note_kbm_activity();
+                    set_capture(hwnd, false);
+                    MAP_RELEASED.store(true, Ordering::Relaxed);
+                }
+                return false;
+            }
+            if matches!(message, wm::WM_LBUTTONDOWN | wm::WM_RBUTTONDOWN | wm::WM_MBUTTONDOWN) {
+                // Reveal the cursor before forwarding a click whose position was hidden.
+                note_kbm_activity();
+                set_capture(hwnd, false);
+                MAP_RELEASED.store(true, Ordering::Relaxed);
+                return false;
+            }
+            if matches!(message, wm::WM_XBUTTONDOWN | wm::WM_MOUSEWHEEL) {
+                note_kbm_activity();
+                set_capture(hwnd, false);
+                MAP_RELEASED.store(true, Ordering::Relaxed);
+                if route.to_map {
+                    let _ = crate::mapmouse::on_message(hwnd, message, wparam, lparam);
+                }
+                return false;
+            }
+        }
         if route.to_map && owns_window_focus(capture_hwnd(), raw_input_hwnd(), target) {
-            crate::mapmouse::on_message(hwnd, message, wparam, lparam);
+            if crate::mapmouse::on_message(hwnd, message, wparam, lparam) {
+                note_kbm_activity();
+                if pad_active && owns_capture(target) {
+                    set_capture(hwnd, false);
+                    MAP_RELEASED.store(true, Ordering::Relaxed);
+                }
+            }
             return false;
         }
         // One pointer on the map: its ring, not the Windows arrow with it.
@@ -2929,6 +3005,11 @@ pub fn handle_window_message(
         || MENU_CAPTURE.load(Ordering::Relaxed) == MENU_CAP_OPEN)
         && matches!(message, wm::WM_MOUSEMOVE | wm::WM_INPUT)
         && !menu_open
+        && (!pad_last_active()
+            || (message == wm::WM_MOUSEMOVE && uncaptured_mouse_moved(lparam) && {
+                note_kbm_activity();
+                true
+            }))
         && owns_window_focus(capture_hwnd(), raw_input_hwnd(), target)
         && set_capture(hwnd, true)
     {
@@ -3067,6 +3148,7 @@ pub fn handle_window_message(
                 }
             }
             if owns_capture(target) {
+                note_kbm_activity();
                 if hi == 1 {
                     mouse_down(MB_X1);
                 } else if hi == 2 {
@@ -3088,6 +3170,7 @@ pub fn handle_window_message(
         }
         wm::WM_MOUSEWHEEL => {
             if owns_capture(target) {
+                note_kbm_activity();
                 let delta = ((wparam >> 16) as u16) as i16;
                 let signed = if WHEEL_INVERT.load(Ordering::Relaxed) {
                     -i32::from(delta)
@@ -3163,6 +3246,9 @@ pub fn handle_window_message(
             keep_clipped(hwnd, false);
             if let Some((dx, dy)) = os_raw_mouse_delta(lparam) {
                 // Relative motion
+                if dx.unsigned_abs().saturating_add(dy.unsigned_abs()) >= 4 {
+                    note_kbm_activity();
+                }
                 RAW_DX.fetch_add(dx, Ordering::Relaxed);
                 RAW_DY.fetch_add(dy, Ordering::Relaxed);
                 if dx != 0 || dy != 0 {
@@ -3877,11 +3963,11 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
 }
 
 #[cfg(test)]
-static MOUSE_TEST_LOCK: Mutex<()> = Mutex::new(());
+pub(crate) static INPUT_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 #[cfg(test)]
 pub(crate) fn test_lock() -> std::sync::MutexGuard<'static, ()> {
-    MOUSE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    INPUT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 #[cfg(test)]
@@ -4480,7 +4566,7 @@ mod tests {
 
     #[test]
     fn discard_motion_clears_armed_aiming_so_look_sensitivity_stays_at_the_base() {
-        let _guard = MOUSE_TEST_LOCK
+        let _guard = INPUT_TEST_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         ARMED_AIMING.store(true, Ordering::Relaxed);
@@ -4490,7 +4576,7 @@ mod tests {
 
     #[test]
     fn each_wheel_notch_is_a_press_of_its_own_and_a_long_scroll_is_cut_short() {
-        let _guard = MOUSE_TEST_LOCK
+        let _guard = INPUT_TEST_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         discard_motion();
@@ -4519,7 +4605,7 @@ mod tests {
 
     #[test]
     fn one_click_is_one_press_to_the_polls_in_every_order() {
-        let _guard = MOUSE_TEST_LOCK
+        let _guard = INPUT_TEST_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let saved = MOUSE_BUTTONS.swap(0, Ordering::Relaxed);
@@ -4582,7 +4668,7 @@ mod tests {
             if round % 2 == 0 { (d, 0) } else { (0, d) }
         }
 
-        let _guard = MOUSE_TEST_LOCK
+        let _guard = INPUT_TEST_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let saved = MOUSE_BUTTONS.swap(0, Ordering::Relaxed);
@@ -5452,6 +5538,9 @@ mod tests {
         mnk_live_enabled: bool,
         rebind_capturing: bool,
         map_released: bool,
+        pad_last_active: bool,
+        uncaptured_mouse_xy: u32,
+        uncaptured_mouse_xy_valid: bool,
         menu_open: bool,
         menu_capture: u8,
         mouse_buttons: u32,
@@ -5480,6 +5569,9 @@ mod tests {
                 mnk_live_enabled: MNK_LIVE_ENABLED.load(Ordering::Relaxed),
                 rebind_capturing: REBIND_CAPTURING.load(Ordering::Relaxed),
                 map_released: MAP_RELEASED.load(Ordering::Relaxed),
+                pad_last_active: PAD_LAST_ACTIVE.load(Ordering::Relaxed),
+                uncaptured_mouse_xy: UNCAPTURED_MOUSE_XY.load(Ordering::Relaxed),
+                uncaptured_mouse_xy_valid: UNCAPTURED_MOUSE_XY_VALID.load(Ordering::Relaxed),
                 menu_open: crate::settings::is_open(),
                 menu_capture: MENU_CAPTURE.load(Ordering::Relaxed),
                 mouse_buttons: MOUSE_BUTTONS.load(Ordering::Relaxed),
@@ -5491,6 +5583,8 @@ mod tests {
             MNK_LIVE_ENABLED.store(true, Ordering::Relaxed);
             REBIND_CAPTURING.store(false, Ordering::Relaxed);
             MAP_RELEASED.store(false, Ordering::Relaxed);
+            PAD_LAST_ACTIVE.store(false, Ordering::Relaxed);
+            UNCAPTURED_MOUSE_XY_VALID.store(false, Ordering::Relaxed);
             crate::settings::set_menu_open_for_test(false);
             MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
             CAPTURED.store(false, Ordering::Relaxed);
@@ -5520,6 +5614,9 @@ mod tests {
             MNK_LIVE_ENABLED.store(self.mnk_live_enabled, Ordering::Relaxed);
             REBIND_CAPTURING.store(self.rebind_capturing, Ordering::Relaxed);
             MAP_RELEASED.store(self.map_released, Ordering::Relaxed);
+            PAD_LAST_ACTIVE.store(self.pad_last_active, Ordering::Relaxed);
+            UNCAPTURED_MOUSE_XY.store(self.uncaptured_mouse_xy, Ordering::Relaxed);
+            UNCAPTURED_MOUSE_XY_VALID.store(self.uncaptured_mouse_xy_valid, Ordering::Relaxed);
             crate::settings::set_menu_open_for_test(self.menu_open);
             MENU_CAPTURE.store(self.menu_capture, Ordering::Relaxed);
             MOUSE_BUTTONS.store(self.mouse_buttons, Ordering::Relaxed);
@@ -5618,7 +5715,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn opening_settings_restores_the_stationary_pointer_after_releasing_capture() {
-        let _guard = MOUSE_TEST_LOCK
+        let _guard = INPUT_TEST_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let _mock = MockOsGuard::install();
@@ -5650,7 +5747,7 @@ mod tests {
     fn syskeydown_f10_releases_mouse_capture_without_releasing_on_other_syskeys() {
         use windows_sys::Win32::UI::WindowsAndMessaging as wm;
 
-        let _guard = MOUSE_TEST_LOCK
+        let _guard = INPUT_TEST_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let _mock = MockOsGuard::install();
@@ -5708,10 +5805,43 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn real_uncaptured_mouse_motion_reclaims_capture_after_pad_closed_menu() {
+        use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+
+        let _guard = INPUT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _mock = MockOsGuard::install();
+        let _reset = CaptureStateReset::save_and_reset(false);
+        let hwnd = 0x1001usize as windows_sys::Win32::Foundation::HWND;
+        assert!(set_capture(hwnd, true));
+        PAD_LAST_ACTIVE.store(true, Ordering::Relaxed);
+        assert!(!handle_window_message(hwnd, wm::WM_SYSKEYDOWN, 0x79, 0));
+        crate::settings::set_menu_open_for_test(true);
+        assert!(!handle_window_message(hwnd, wm::WM_MOUSEMOVE, 0, 0));
+        crate::settings::set_menu_open_for_test(false);
+        assert!(!crate::mapmouse::is_map_active());
+
+        // Stationary notifications do not switch ownership back to the mouse.
+        assert!(!handle_window_message(hwnd, wm::WM_MOUSEMOVE, 0, 0));
+        assert!(!mouse_captured());
+        assert!(pad_last_active());
+
+        // Sub-threshold movement keeps pad ownership; four client-pixel counts recapture.
+        assert!(!handle_window_message(hwnd, wm::WM_MOUSEMOVE, 0, 2));
+        assert!(!mouse_captured());
+        assert!(pad_last_active());
+        assert!(!handle_window_message(hwnd, wm::WM_MOUSEMOVE, 0, 4));
+        assert!(mouse_captured());
+        assert!(!pad_last_active());
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn presenter_hwnd_captures_retargets_raw_input_and_handles_f10_focus_and_teardown() {
         use windows_sys::Win32::UI::WindowsAndMessaging as wm;
 
-        let _guard = MOUSE_TEST_LOCK
+        let _guard = INPUT_TEST_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let _mock = MockOsGuard::install();
@@ -5960,7 +6090,7 @@ mod tests {
         use std::sync::mpsc::sync_channel;
         use windows_sys::Win32::UI::WindowsAndMessaging as wm;
 
-        let _guard = MOUSE_TEST_LOCK
+        let _guard = INPUT_TEST_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let _mock = MockOsGuard::install();
@@ -6136,7 +6266,7 @@ mod tests {
     fn raw_input_hwnd_serializes_concurrent_registrations_and_teardowns() {
         use std::sync::Barrier;
 
-        let _guard = MOUSE_TEST_LOCK
+        let _guard = INPUT_TEST_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let _mock = MockOsGuard::install();
@@ -6242,7 +6372,7 @@ mod tests {
     fn failed_raw_input_retarget_preserves_prior_capture_and_wm_input_ignores_non_owner() {
         use windows_sys::Win32::UI::WindowsAndMessaging as wm;
 
-        let _guard = MOUSE_TEST_LOCK
+        let _guard = INPUT_TEST_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let _mock = MockOsGuard::install();
@@ -6316,7 +6446,7 @@ mod tests {
     fn disabled_mnk_releases_capture_only_for_owning_hwnd() {
         use windows_sys::Win32::UI::WindowsAndMessaging as wm;
 
-        let _guard = MOUSE_TEST_LOCK
+        let _guard = INPUT_TEST_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let _mock = MockOsGuard::install();
@@ -6441,7 +6571,7 @@ mod tests {
 
     #[test]
     fn discard_motion_clears_drag_state_and_right_stick_mouse_flag() {
-        let _guard = MOUSE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = INPUT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         RIGHT_STICK_MOUSE_ACTIVE.store(true, Ordering::Relaxed);
         *DRAG.lock().unwrap_or_else(|e| e.into_inner()) = DragSticks {
             left: Some((0.5, -0.5)),
