@@ -1084,28 +1084,43 @@ fn hud_bytes(bytes: u64) -> String {
     }
 }
 
-fn hud_details(ui: &mut egui::Ui, stats: &Stats, width: f32, shadow: Option<f32>) {
+fn hud_detail_row(ui: &mut egui::Ui, width: f32, shadow: Option<f32>, label: &str, value: String, color: Color32) {
+    if let Some(shadow) = shadow {
+        let (r, _) = ui.allocate_exact_size(vec2(width, 14.0), Sense::hover());
+        let p = ui.painter();
+        let font = FontId::monospace(10.5);
+        let value_width = p.layout_no_wrap(value.clone(), font.clone(), color).size().x;
+        shadow_text(p, pos2(r.left() + 10.0, r.center().y), label, font.clone(), DIM, shadow);
+        shadow_text(p, pos2(r.right() - value_width, r.center().y), &value, font, color, shadow);
+    } else {
+        kv(ui, label, value, color);
+    }
+}
+
+fn hud_vram_breakdown(ui: &mut egui::Ui, detail: HudVram, budget: u64, width: f32, shadow: Option<f32>) {
+    let rows = detail.rows();
+    if budget != 0 {
+        memory_bar(ui, &rows.map(|(_, bytes, color)| (bytes, color)), budget);
+    }
+    for (label, bytes, color) in rows {
+        if bytes != 0 {
+            hud_detail_row(ui, width, shadow, label, hud_bytes(bytes), color);
+        }
+    }
+}
+
+fn hud_details(ui: &mut egui::Ui, stats: &Stats, width: f32, shadow: Option<f32>, inline_breakdown: bool) {
     ui.scope(|ui| {
         ui.set_width(width);
-        let row = |ui: &mut egui::Ui, label: &str, value: String, color: Color32| {
-            if let Some(shadow) = shadow {
-                let (r, _) = ui.allocate_exact_size(vec2(width, 14.0), Sense::hover());
-                let p = ui.painter();
-                let font = FontId::monospace(10.5);
-                let value_width = p.layout_no_wrap(value.clone(), font.clone(), color).size().x;
-                shadow_text(p, pos2(r.left() + 10.0, r.center().y), label, font.clone(), DIM, shadow);
-                shadow_text(p, pos2(r.right() - value_width, r.center().y), &value, font, color, shadow);
-            } else {
-                kv(ui, label, value, color);
-            }
-        };
+        let row = |ui: &mut egui::Ui, label, value, color| hud_detail_row(ui, width, shadow, label, value, color);
         for (label, ms) in ["1% low", "0.1% low", "Longest"].into_iter().zip(stats.frame_tails) {
-            let value = ms.map_or_else(|| "—".into(), |ms| format!("{:.0} fps · {ms:.0} ms", 1000.0 / ms));
-            row(ui, label, value, SUBTEXT);
+            if let Some(ms) = ms {
+                row(ui, label, format!("{:.0} fps · {ms:.0} ms", 1000.0 / ms), SUBTEXT);
+            }
         }
         row(ui, "Buffer copies", format!("{:.1} MiB/frame", stats.copy_bytes_per_frame / (1 << 20) as f64), SUBTEXT);
         if stats.commit > 0 {
-            row(ui, "Process commit", hud_bytes(stats.commit), TEXT);
+            row(ui, "Commit (RAM/page file)", hud_bytes(stats.commit), TEXT);
         }
         if let Some((used, budget)) = stats.vram_local {
             let col = if budget == 0 { SUBTEXT } else {
@@ -1114,16 +1129,8 @@ fn hud_details(ui: &mut egui::Ui, stats: &Stats, width: f32, shadow: Option<f32>
             let budget_label = gib_or(Some(budget).filter(|&b| b != 0));
             let capacity = gib_or(stats.vram_dedicated);
             row(ui, "VRAM", format!("{:.1} / {budget_label} / {capacity} GiB", gib(used)), col);
-            if let Some(detail) = stats.vram_detail {
-                let rows = detail.rows();
-                if budget != 0 {
-                    memory_bar(ui, &rows.map(|(_, bytes, color)| (bytes, color)), budget);
-                }
-                for (label, bytes, color) in rows {
-                    if bytes != 0 {
-                        row(ui, label, hud_bytes(bytes), color);
-                    }
-                }
+            if inline_breakdown && let Some(detail) = stats.vram_detail {
+                hud_vram_breakdown(ui, detail, budget, width, shadow);
             }
         }
         if let Some(used) = stats.vram_shared {
@@ -1138,6 +1145,19 @@ fn hud_details(ui: &mut egui::Ui, stats: &Stats, width: f32, shadow: Option<f32>
 /// accent ticks, crisp shadowed monospace telemetry, and unframed amber sparkline.
 fn hud_frameless(ui: &mut egui::Ui, stats: &Stats, opacity: f32, show_graph: bool, show_cpu_ram: bool, show_dev: bool) {
     let shadow_a = (0.60 + 0.36 * opacity).clamp(0.50, 0.96);
+    ui.horizontal_top(|ui| {
+        hud_frameless_meters(ui, stats, shadow_a, show_graph, show_cpu_ram, show_dev);
+        if let (Some((_, budget)), Some(detail)) = (stats.vram_local, stats.vram_detail) {
+            ui.vertical(|ui| {
+                ui.set_width(226.0);
+                ui.spacing_mut().item_spacing.y = 3.0;
+                hud_vram_breakdown(ui, detail, budget, 226.0, Some(shadow_a));
+            });
+        }
+    });
+}
+
+fn hud_frameless_meters(ui: &mut egui::Ui, stats: &Stats, shadow_a: f32, show_graph: bool, show_cpu_ram: bool, show_dev: bool) {
     let (fps, real) = shown_rate(stats);
     let fps_col = fps_color(fps);
     let gpu_col = share_color(stats.card_busy, 90.0, 99.0);
@@ -1197,12 +1217,12 @@ fn hud_frameless(ui: &mut egui::Ui, stats: &Stats, opacity: f32, show_graph: boo
             SUBTEXT,
         );
 
-        hud_details(ui, stats, 246.0, Some(shadow_a));
+        hud_details(ui, stats, 246.0, Some(shadow_a), false);
 
         if show_cpu_ram {
             let cpu_col = share_color(f64::from(stats.cpu_pct), 80.0, 95.0);
             let ram_str = if stats.ram_total > 0 {
-                format!("RAM {:.1}G", gib(stats.ram_used))
+                format!("RAM resident {:.1}G", gib(stats.ram_used))
             } else {
                 String::new()
             };
@@ -1412,7 +1432,7 @@ fn hud_card(ui: &mut egui::Ui, stats: &Stats, opacity: f32, show_graph: bool, sh
             let gpu_col = share_color(stats.card_busy, 90.0, 99.0);
             kv(ui, "GPU", format!("{:.0}% · {:.1} ms", stats.card_busy, stats.card_ms), gpu_col);
             bar(ui, stats.card_busy / 100.0, if stats.card_busy >= 90.0 { gpu_col } else { TEAL }, 2.5);
-            hud_details(ui, stats, 226.0, None);
+            hud_details(ui, stats, 226.0, None, true);
             if show_cpu_ram {
                 hairline(ui);
                 ui.horizontal(|ui| {
@@ -1421,7 +1441,7 @@ fn hud_card(ui: &mut egui::Ui, stats: &Stats, opacity: f32, show_graph: bool, sh
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if stats.ram_total > 0 {
                             ui.label(RichText::new(format!("{:.1}G", gib(stats.ram_used))).size(10.5).strong().monospace().color(TEXT));
-                            ui.label(RichText::new("RAM").size(10.5).color(DIM));
+                            ui.label(RichText::new("Resident RAM").size(10.5).color(DIM));
                         }
                     });
                 });
@@ -1497,14 +1517,14 @@ pub(crate) fn hud(ctx: &egui::Context, stats: &Stats) {
             HudStyle::Ticker => {
                 hud_ticker(ui, stats, opacity, show_graph, show_cpu_ram, show_dev);
                 if show_dev {
-                    hud_details(ui, stats, 246.0, Some(opacity));
+                    hud_details(ui, stats, 246.0, Some(opacity), true);
                 }
             }
             HudStyle::Card => hud_card(ui, stats, opacity, show_graph, show_cpu_ram, show_dev),
             HudStyle::Pill => {
                 hud_pill(ui, stats, opacity, show_graph);
                 if show_dev {
-                    hud_details(ui, stats, 246.0, Some(opacity));
+                    hud_details(ui, stats, 246.0, Some(opacity), true);
                 }
             }
         });
@@ -8549,6 +8569,42 @@ pub(crate) mod tests {
         let rows = binding_rows(&unnamed, None);
         let jump = rows.iter().find(|row| row.action == BindAction::Jump).unwrap();
         assert_eq!(jump.keys, "0x70");
+    }
+
+    #[test]
+    fn frameless_hud_keeps_vram_breakdown_near_the_top_at_1080p() {
+        let ctx = egui::Context::default();
+        apply_style(&ctx);
+        let mut stats = sample_stats();
+        stats.frame_tails[1] = None;
+        let mut shapes = Vec::new();
+        for _ in 0..2 {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0))),
+                ..Default::default()
+            };
+            shapes = ctx.run(input, |ctx| {
+                egui::Area::new(egui::Id::new("test frameless hud"))
+                    .anchor(Align2::LEFT_TOP, vec2(16.0, 16.0))
+                    .show(ctx, |ui| hud_frameless(ui, &stats, 0.85, true, true, true));
+            }).shapes;
+        }
+        let row = |label| shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.text() == label => Some(text.pos),
+            _ => None,
+        });
+        let gpu = row("GPU").expect("main meters");
+        for label in ["GPU scratch pools", "Descriptor heaps", "Other VRAM"] {
+            let pos = row(label).expect(label);
+            assert!(pos.x > gpu.x + 246.0, "{label} should be beside the main meters");
+            assert!(pos.y < 190.0, "{label} should stay near the top");
+        }
+        for label in ["Shared / budget", "Pipelines created"] {
+            assert!(row(label).expect(label).y < 240.0);
+        }
+        assert!(row("0.1% low").is_none());
+        assert!(row("Longest").is_some());
+        assert!(row("Commit (RAM/page file)").is_some());
     }
 
     /// Every HUD style and every drawer tab builds cleanly without panicking.

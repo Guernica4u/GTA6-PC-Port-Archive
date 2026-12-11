@@ -282,6 +282,10 @@ fn frame_percentiles(history: &VecDeque<(f32, f32)>, since: f32) -> [Option<f64>
     }
     times.sort_unstable_by(f32::total_cmp);
     [0.9, 0.99, 0.999, 1.0].map(|q| {
+        // With at most 1,000 samples p99.9 selects the same frame as the max.
+        if q == 0.999 && times.len() <= 1000 {
+            return None;
+        }
         let at = ((times.len() as f64 * q) as usize).min(times.len() - 1);
         Some(f64::from(times[at]))
     })
@@ -1123,10 +1127,11 @@ mod tests {
     #[test]
     fn quantiles_of_the_recent_frames() {
         let history: VecDeque<(f32, f32)> = (0..100).map(|i| (i as f32, i as f32 + 1.0)).collect();
-        assert_eq!(frame_percentiles(&history, 0.0), [Some(91.0), Some(100.0), Some(100.0), Some(100.0)]);
+        assert_eq!(frame_percentiles(&history, 0.0), [Some(91.0), Some(100.0), None, Some(100.0)]);
         assert_eq!(frame_percentiles(&history, 200.0), [None; 4]);
         let history: VecDeque<(f32, f32)> = (0..2000).map(|i| (i as f32, i as f32 + 1.0)).collect();
-        assert_eq!(frame_percentiles(&history, 1000.0), [Some(1901.0), Some(1991.0), Some(2000.0), Some(2000.0)]);
+        assert_eq!(frame_percentiles(&history, 1000.0), [Some(1901.0), Some(1991.0), None, Some(2000.0)]);
+        assert_eq!(frame_percentiles(&history, 999.0)[2], Some(1999.0));
         assert_eq!(frame_percentiles(&history, 0.0)[2], Some(1999.0));
     }
 
