@@ -248,25 +248,29 @@ function renderBuilds() {
     // One meter per RT mode; the one closest to counting (modeToGo, and not about a known issue) is outlined with
     // how many reports it still needs, so testers who can choose go where a report ranks the build soonest (as
     // on the homepage). A mode with its testers whose score still lacks a part shows a tick and one chip per
-    // missing part instead of "n/25".
+    // missing part instead of "n/25". A build already on the bar keeps the meters while its other mode is still
+    // short (owner, 2026-12-11: vodka's RT off had the best score but 19 of 25 testers, and nothing said so):
+    // reports there put that mode's score in the race.
     const count = (m) => modeTesters(entry, m);
     const noted = labNotice(b.id)?.mode;
-    const next = ['on', 'off'].filter((m) => m !== noted && count(m) > 0).sort((x, y) => modeToGo(entry, x) - modeToGo(entry, y) || count(y) - count(x))[0];
-    const needMeter = short ? `<div class="need-meters">${['on', 'off'].map((m) => {
+    const waits = (m) => count(m) > 0 && !modeCounts(entry, m);
+    const goal = (m) => (short ? "the build goes on the site's bar" : `its RT ${m} score counts in the race`);
+    const next = ['on', 'off'].filter((m) => m !== noted && waits(m)).sort((x, y) => modeToGo(entry, x) - modeToGo(entry, y) || count(y) - count(x))[0];
+    const needMeter = short || ['on', 'off'].some(waits) ? `<div class="need-meters">${['on', 'off'].map((m) => {
         const n = count(m);
         const missing = modeMissing(entry, m);
         const left = modeToGo(entry, m);
-        const toGo = m === next ? `<span class="need-next" title="${esc(`At least ${left} more ${left === 1 ? 'report' : 'reports'} and RT ${m} goes on the site's bar.`)}">${left} to go</span>` : '';
+        const toGo = m === next ? `<span class="need-next" title="${esc(`At least ${left} more ${left === 1 ? 'report' : 'reports'} with RT ${m} and ${goal(m)}.`)}">${left} to go</span>` : '';
         const lacks = missing.map((p) => PART_NAMES[p.part]).join(', ');
         if (n >= LAB_MIN_TESTERS) {
           const parts = missing.map((p) => `<span class="need-part" title="${esc(`${PART_NAMES[p.part]}: about ${p.need || 1} more ${(p.need || 1) === 1 ? 'report that measures' : 'reports that measure'} it${p.cards ? `, from at least ${p.cards} more kinds of graphics card` : ''}, and this part counts. Until then it counts as 0, so the score would show too low.`)}">${PART_ICON[p.part]}${esc(PART_SHORT[p.part])}${p.need ? `<b>${p.need}</b>` : ''}</span>`).join('');
           return `<div class="need-meter is-parts${m === next ? ' is-next' : ''}">
             <span class="need-mode">RT ${m}</span>
-            <span class="need-ok" title="${esc(`RT ${m}: ${n} testers, enough (it needs ${LAB_MIN_TESTERS}). What's left is part of its score.`)}">${ICON.check}${n}</span>
+            <span class="need-ok" title="${esc(missing.length ? `RT ${m}: ${n} testers, enough (it needs ${LAB_MIN_TESTERS}). What's left is part of its score.` : `RT ${m}: ${n} testers, its score counts on the site.`)}">${ICON.check}${n}</span>
             ${parts}${toGo}
           </div>`;
         }
-        return `<div class="need-meter${m === next ? ' is-next' : ''}" title="${esc(`RT ${m}: ${n} of ${LAB_MIN_TESTERS} testers${lacks ? `, and its score still lacks ${lacks}` : ''}. At least ${left} more ${left === 1 ? 'report' : 'reports'} and the build goes on the site's bar.`)}">
+        return `<div class="need-meter${m === next ? ' is-next' : ''}" title="${esc(`RT ${m}: ${n} of ${LAB_MIN_TESTERS} testers${lacks ? `, and its score still lacks ${lacks}` : ''}. At least ${left} more ${left === 1 ? 'report' : 'reports'} and ${goal(m)}.`)}">
           <span class="need-mode">RT ${m}</span>
           <span class="need-track"><i style="width:${Math.min(100, (n / LAB_MIN_TESTERS) * 100)}%"></i></span>
           <span><b>${n}</b>/${LAB_MIN_TESTERS}</span>${toGo}
@@ -287,7 +291,7 @@ function renderBuilds() {
     // Small by default (owner, 2026-12-09: "too much for my eyes, smaller cards with only the most important
     // info, click expands"): name, systems, score, furthest step, then one row of icon chips (fps, testers,
     // reports to go, a known issue) and the report button. A click anywhere else on the card opens the rest.
-    const toGo = short && next ? modeToGo(entry, next) : 0;
+    const toGo = next ? modeToGo(entry, next) : 0;
     const done = tested.has(b.id);
     const gone = b.status === 'retired';
     const note = labNotice(b.id);
@@ -296,7 +300,7 @@ function renderBuilds() {
       g.fps != null ? `<span class="chip" title="${esc(`${g.fps} fps on ${ref}`)}">${ICON.gauge}<b>${g.fps}</b>&nbsp;fps</span>` : '',
       `<span class="chip" title="${esc(`${r?.testers ?? b.testers ?? 0} testers`)}">${ICON.users}${r?.testers ?? b.testers ?? 0}</span>`,
       gone ? '<span class="chip retired-chip" title="Retired: far behind the others and no longer open for reports. Its reports still count.">Retired</span>' : '',
-      toGo && !gone ? `<span class="chip need-chip" title="${esc(`${toGo} more ${toGo === 1 ? 'report' : 'reports'} with RT ${next} and it goes on the site's bar`)}">${toGo} to go</span>` : '',
+      toGo && !gone ? `<span class="chip need-chip" title="${esc(`${toGo} more ${toGo === 1 ? 'report' : 'reports'} with RT ${next} and ${goal(next)}`)}">RT ${next}: ${toGo} to go</span>` : '',
       note ? `<span class="chip warn" title="${esc(note.text)}">${ICON.crash}Issue</span>` : '',
     ].join('');
     return `<article class="card bcard${short && !gone ? ' need' : ''}${done ? ' is-tested' : ''}${gone ? ' is-retired' : ''}" data-card="${esc(b.id)}">
