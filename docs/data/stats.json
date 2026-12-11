@@ -92,7 +92,7 @@
  "victory-xmem": {
   "issues": 345,
   "prs": 163,
-  "comments": 2063,
+  "comments": 2069,
   "updated": 1796958932
  },
  "revictory": {
@@ -108,10 +108,10 @@
   "updated": 1796307767
  },
  "larp": {
-  "issues": 3045,
+  "issues": 3052,
   "prs": 2414,
-  "comments": 24057,
-  "updated": 1796996867
+  "comments": 24237,
+  "updated": 1796999920
  },
  "revictory-rdna3": {
   "issues": 62,
