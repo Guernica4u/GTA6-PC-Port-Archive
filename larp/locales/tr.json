@@ -224,6 +224,7 @@
         "menu.page.untested": "Test edilmedi",
         "menu.page_about.picture": "Oyun kodunda doğrulanmış ayarlar.",
         "menu.page_about.untested": "Oyun tarafından okunur; bu sistemdeki etkisi bilinmiyor.",
+        "menu.playtime": "Oturum {0}   Toplam {1}",
         "menu.status.no_hooks": "Bu sürüm için hook yok: oyun ayarları değiştirilmiyor.",
         "menu.status.this_run": "Bu oturum: {0}.",
         "menu.title": "Ayarlar",

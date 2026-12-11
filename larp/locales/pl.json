@@ -223,6 +223,7 @@
         "menu.page.untested": "Nietestowane",
         "menu.page_about.picture": "Odczytane z kodu gry.",
         "menu.page_about.untested": "Odczytywane przez grę; ich działanie na tym komputerze jest nieznane.",
+        "menu.playtime": "Sesja {0}   Łącznie {1}",
         "menu.status.no_hooks": "Brak hooków dla tej wersji: ustawienia gry nie są zmieniane.",
         "menu.status.this_run": "Ta sesja: {0}.",
         "menu.title": "Ustawienia",

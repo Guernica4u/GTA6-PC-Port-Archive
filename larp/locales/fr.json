@@ -227,6 +227,7 @@
         "menu.page.untested": "Non testé",
         "menu.page_about.picture": "Vérifié dans le code du titre.",
         "menu.page_about.untested": "Lu par le titre ; effet exact sur cet hôte inconnu.",
+        "menu.playtime": "Session {0}   Total {1}",
         "menu.status.no_hooks": "Aucun hook pour cette version : les paramètres du titre ne sont pas modifiés.",
         "menu.status.this_run": "Cette session : {0}.",
         "menu.title": "Paramètres",

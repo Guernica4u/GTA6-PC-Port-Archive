@@ -221,6 +221,7 @@
     "menu.page.untested": "Прочие",
     "menu.page_about.picture": "Проверено в коде игры.",
     "menu.page_about.untested": "Читается игрой; эффект на этом ПК не проверен.",
+        "menu.playtime": "Сеанс {0}   Всего {1}",
     "menu.status.no_hooks": "Нет хуков для этого билда: настройки игры не меняются.",
     "menu.status.this_run": "Сейчас: {0}.",
     "menu.title": "Настройки",

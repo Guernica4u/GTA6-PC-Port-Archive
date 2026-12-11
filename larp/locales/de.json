@@ -227,6 +227,7 @@
         "menu.page.untested": "Ungetestet",
         "menu.page_about.picture": "Im Code des Titels geprüft.",
         "menu.page_about.untested": "Vom Titel gelesen; Wirkung auf diesem System unbekannt.",
+        "menu.playtime": "Sitzung {0}   Gesamt {1}",
         "menu.status.no_hooks": "Keine Hooks für diesen Build: Spieleinstellungen bleiben unverändert.",
         "menu.status.this_run": "Dieser Lauf: {0}.",
         "menu.title": "Einstellungen",

@@ -328,6 +328,7 @@ pub fn run(
     // SAFETY: imports are bound; from here on we run title code.
     let main =
         unsafe { image.clone().spawn_main(dlls, larp_hle::modules::placement::title_thread)? };
+    larp_hle::playtime::track(&main, settings.with_file_name("playtime.txt"));
     let code = main
         .join()
         .map_err(|_| anyhow::anyhow!("title main thread panicked"))??;

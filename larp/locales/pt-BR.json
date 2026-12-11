@@ -223,6 +223,7 @@
         "menu.page.untested": "Não testadas",
         "menu.page_about.picture": "Lidas no código do jogo.",
         "menu.page_about.untested": "O jogo as lê; o efeito delas neste host é desconhecido.",
+        "menu.playtime": "Sessão {0}   Total {1}",
         "menu.status.no_hooks": "Sem hooks nesta build: as configurações do jogo não são alteradas.",
         "menu.status.this_run": "Nesta execução: {0}.",
         "menu.title": "Configurações",

@@ -227,6 +227,7 @@
         "menu.page.untested": "未测试",
         "menu.page_about.picture": "已在游戏代码中核实效果。",
         "menu.page_about.untested": "游戏会读取，但在本机上的实际效果未知。",
+        "menu.playtime": "本次 {0}   总计 {1}",
         "menu.status.no_hooks": "当前版本无挂钩：不会更改游戏设置。",
         "menu.status.this_run": "本次运行：{0}。",
         "menu.title": "设置",
