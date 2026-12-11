@@ -1,0 +1,17 @@
+# VODKA GitHub export
+
+Issues, pull requests and comments from `skuza-oss/vodka`, exported from the GitHub REST API on 2026-11-30.
+
+Each file in `data/` is gzipped JSON Lines: one API object per line, unchanged.
+
+| File | Contents | Items |
+|---|---|---|
+| `issues_and_prs.jsonl.gz` | every issue and PR (title, body, labels, state, author) | 230 |
+| `pulls.jsonl.gz` | PR details (head and base branch, merge state) | 503 |
+| `issue_comments.jsonl.gz` | conversation comments on issues and PRs | 964 |
+| `review_comments.jsonl.gz` | inline code-review comments | 30 |
+| `labels.jsonl.gz` | labels | 17 |
+
+Not included: PR approval reviews and images attached to comments (only their links).
+
+`export.py` made these files (`python -I export.py`, needs the `gh` CLI signed in).

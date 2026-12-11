@@ -1,6 +1,6 @@
 # GTA6 PC Port Archive
 
-Archived copies of twenty open-source projects that work on running GTA VI on PC, first saved on 2026-11-23 and updated on 2026-11-24.
+Archived copies of twenty-one open-source projects that work on running GTA VI on PC, first saved on 2026-11-23 and updated on 2026-11-24.
 ZERO of Rockstars game assets, files, or leaked info is on this repo, NOTHING HERE IS BREAKING ANY LAW OR ANYONE'S TOS
 ## GTA VI Launcher
 
@@ -35,6 +35,7 @@ ZERO of Rockstars game assets, files, or leaked info is on this repo, NOTHING HE
 | [`foxhound/`](foxhound) | foxhound: a compatibility layer for Xbox Series executables on Windows, NVIDIA RTX first | `readmet3xt-lab/foxhound` | GPL-3.0 |
 | [`larp/`](larp) | LarpCity: a community fork of the larp build of VIctory, with Windows NVIDIA, Windows AMD and Linux releases | `larpcity/larp` (was `gamingwithhomie/larp`; own mirror at `git.larpcity.xyz/larpcity/larp`) | GPL-3.0 |
 | [`revictory-rdna3/`](revictory-rdna3) | ReVictory-RDNA3: ReVIctory tuned for AMD Radeon RX 7000 cards | `VGLALALA/ReVictory-RDNA3` | GPL-3.0 |
+| [`vodka/`](vodka) | VODKA: skuza's fork of larp built for frame rate on NVIDIA RTX cards | `skuza-oss/vodka` (own mirror at `git.gtahub.st/skuza/vodka`) | GPL-3.0 |
 | [`portwatch/`](portwatch) | PortWatch VI: 4lwayz's tracker site for the PC efforts (not a port). A copy of the site runs at [`/portwatch/`](https://guernica4u.github.io/GTA6-PC-Port-Archive/portwatch/) | `4lwayz/portwatch-vi` | none given |
 | [`github-export/`](github-export) | each project's issues, pull requests and comments | | |
 
@@ -45,7 +46,7 @@ Each project folder keeps its own license file. Leonida's (old and new) `third_p
 
 The old Leonida's branches keep their original `leonida/` names.
 
-`main` is a single snapshot of all twenty projects and PortWatch VI. Each project's original history, with its original commits, authors,
+`main` is a single snapshot of all twenty-one projects and PortWatch VI. Each project's original history, with its original commits, authors,
 hashes and file paths, is on its own branches:
 
 | Project | Code | Pull requests | Issues and comments |
@@ -70,6 +71,7 @@ hashes and file paths, is on its own branches:
 | foxhound | `foxhound/main`, other branches as `foxhound/branch/<name>` (1) | `foxhound/pr/<number>` (198) | `foxhound/github-export` |
 | LarpCity | `larp/main`, other branches as `larp/branch/<name>` (150) | `larp/pr/<number>` (2413) | `larp/github-export` |
 | ReVictory-RDNA3 | `revictory-rdna3/main`, other branches as `revictory-rdna3/branch/<name>` (3) | `revictory-rdna3/pr/<number>` (44) | `revictory-rdna3/github-export` |
+| VODKA | `vodka/main` | `vodka/pr/<number>` (151) | `vodka/github-export` |
 | PortWatch VI | `portwatch/main` | `portwatch/pr/<number>` (56) | `portwatch/github-export` |
 
 Get one project on its own:
