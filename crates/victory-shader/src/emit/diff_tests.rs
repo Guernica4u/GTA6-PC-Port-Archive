@@ -1105,7 +1105,7 @@ fn close(a: u32, b: u32) -> bool {
 #[test]
 fn translated_compute_matches_pc() {
     use super::host::{Dispatch, Stride, View};
-    use super::{SLOT_STRIDES, SLOT_STRIDES_BYTES, VIEW_INTEGER, VIEW_SIZES};
+    use super::{SLOT_STRIDES, SLOT_STRIDES_BYTES, VIEW_COUNTS, VIEW_INTEGER, VIEW_SIZES};
     let Some((console, pc)) = tools() else {
         eprintln!("no console or PC compiler; skipped");
         return;
@@ -1273,6 +1273,7 @@ fn translated_compute_matches_pc() {
                     };
                     data[index] = stride | kind;
                     data[VIEW_SIZES as usize / 4 + index] = words.len() as u32 * 4;
+                    data[VIEW_COUNTS as usize / 4 + index] = words.len() as u32 * 4 / stride;
                 }
                 roots.push((1 + n as u32, Root::View { srv, data }));
                 continue;

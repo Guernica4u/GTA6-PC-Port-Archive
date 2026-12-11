@@ -273,11 +273,11 @@ pub(crate) struct HostHeap {
     /// RAM shadow of title-slot entries in `strides` (`stride_kind`,
     /// `address`, `size`) so unchanged fields skip scattered WC
     /// `write_volatile` flushes across 0 / 8 MiB / 24 MiB offsets.
-    title_meta: Box<[(std::sync::atomic::AtomicU32, std::sync::atomic::AtomicU64, std::sync::atomic::AtomicU32)]>,
+    title_meta: Box<[(std::sync::atomic::AtomicU32, std::sync::atomic::AtomicU64, std::sync::atomic::AtomicU64)]>,
     /// Per dynamic slot, its entry in the table of view sizes
     /// ([`HostHeap::size_is`]): the table is memory the CPU only writes, and
     /// most slots are made again with a view of the same size.
-    sizes: Vec<std::sync::atomic::AtomicU32>,
+    sizes: Vec<std::sync::atomic::AtomicU64>,
     /// Title slots holding buffer views. Such a view gets its host slot
     /// (and its memory a host copy) only when something reads it: a draw
     /// through a table, or [`HostHeap::buffer_slots`] for shaders that pick
@@ -3626,12 +3626,12 @@ impl HostHeap {
                     (
                         std::sync::atomic::AtomicU32::new(0),
                         std::sync::atomic::AtomicU64::new(0),
-                        std::sync::atomic::AtomicU32::new(0),
+                        std::sync::atomic::AtomicU64::new(0),
                     )
                 })
                 .collect(),
             strides,
-            sizes: (0..if sampler { 0 } else { extra }).map(|_| std::sync::atomic::AtomicU32::new(0)).collect(),
+            sizes: (0..if sampler { 0 } else { extra }).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
             buffers: Slots::new(count as usize),
             changed: Slots::new(count as usize),
             textures: TextureShards::new(&marks),
@@ -5729,7 +5729,7 @@ impl HostHeap {
         let stride = view.and_then(view_stride);
         let kind = view.map_or(0, view_kind);
         let address = view.and_then(view_address).unwrap_or(0);
-        let size = view.map_or(0, view_size);
+        let size = view.map(ViewDimensions::of).unwrap_or_default();
         self.write_title_meta(index, stride.unwrap_or(0) | kind, address, size);
         let was = if stride.is_some() && !(tabled_read && self.copied_waits()) {
             self.buffers.put(index);
@@ -5747,7 +5747,7 @@ impl HostHeap {
     /// buffer only for fields that differ from our RAM shadow `self.title_meta`,
     /// avoiding redundant scattered WC bus flushes across 0 / 8 MiB / 24 MiB.
     #[inline]
-    fn write_title_meta(&self, index: u32, stride_kind: u32, address: u64, size: u32) {
+    fn write_title_meta(&self, index: u32, stride_kind: u32, address: u64, size: ViewDimensions) {
         let Some((_, _, data)) = &self.strides else {
             return;
         };
@@ -5755,10 +5755,10 @@ impl HostHeap {
             return;
         };
         use std::sync::atomic::Ordering::Relaxed;
-        use victory_shader::emit::{VIEW_ADDRESSES, VIEW_SIZES};
+        use victory_shader::emit::VIEW_ADDRESSES;
         const _: () = assert!(VIEW_ADDRESSES.is_multiple_of(8));
         // SAFETY: `index < title_meta.len() <= SLOT_STRIDES_COUNT`, so all
-        // three offsets lie within `SLOT_STRIDES_BYTES`; shaders read while we
+        // all metadata offsets lie within `SLOT_STRIDES_BYTES`; shaders read while we
         // write (each word is one the slot had or has).
         unsafe {
             if s_cached.load(Relaxed) != stride_kind {
@@ -5769,9 +5769,10 @@ impl HostHeap {
                 a_cached.store(address, Relaxed);
                 ((*data + VIEW_ADDRESSES as usize) as *mut u64).add(index as usize).write_volatile(address);
             }
-            if z_cached.load(Relaxed) != size {
-                z_cached.store(size, Relaxed);
-                ((*data + VIEW_SIZES as usize) as *mut u32).add(index as usize).write_volatile(size);
+            let previous = z_cached.load(Relaxed);
+            if previous != size.packed() {
+                z_cached.store(size.packed(), Relaxed);
+                size.write_changed(*data, index, previous);
             }
         }
     }
@@ -6161,7 +6162,7 @@ impl HostHeap {
                     .CreateShaderResourceView(None::<&ID3D12Resource>, Some(&desc), self.at(index));
             }
             self.put(index);
-            self.size_is(index, 0);
+            self.size_is(index, ViewDimensions::default());
             self.clear_twin(index);
             self.keep_tlas(index, kept, pin);
             return;
@@ -6182,7 +6183,7 @@ impl HostHeap {
             }
         };
         self.put(index);
-        self.size_is(index, shown_size(view, matches!(kept, Some(Some(_)))));
+        self.size_is(index, ViewDimensions::shown(view, matches!(kept, Some(Some(_)))));
         self.twin_made(index, kept.is_some() && twinned(view));
         self.keep(index, kept.flatten().or(stand));
     }
@@ -6209,7 +6210,7 @@ impl HostHeap {
         let emit_raw = |src: D3D12_CPU_DESCRIPTOR_HANDLE,
                         src_twin: D3D12_CPU_DESCRIPTOR_HANDLE,
                         twin: bool,
-                        size: u32,
+                        size: ViewDimensions,
                         kept: Option<&ID3D12Resource>,
                         held: Option<&mut Held>,
                         pending: &mut PendingCopies| {
@@ -6256,7 +6257,7 @@ impl HostHeap {
                             };
                             if valid {
                                 debug_assert!(!is_texture_view(view));
-                                let size = if kept.is_some() { meta.size } else { 0 };
+                                let size = if kept.is_some() { meta.size } else { ViewDimensions::default() };
                                 emit_raw(c.slot(*place), c.slot(*place + 1), *twin, size, kept.as_ref(), held.as_deref_mut(), pending);
                                 return Some(ListedSlot::Mirror(crate::draw::view_kind(view)));
                             }
@@ -6344,7 +6345,7 @@ impl HostHeap {
                     make_twinned(&view, cache.slot(place), Some(cache.slot(place + 1)))
                 })?;
                 let meta = BufferMeta::from_view(&view, (address, len));
-                let size = if kept.is_some() { meta.size } else { 0 };
+                let size = if kept.is_some() { meta.size } else { ViewDimensions::default() };
                 let kind = crate::draw::view_kind(&view);
                 emit_raw(cache.slot(place), cache.slot(place + 1), twin, size, kept.as_ref(), held.as_deref_mut(), pending);
                 cache
@@ -6390,7 +6391,7 @@ impl HostHeap {
                 ready: (0, 0, false),
                 tabled: None,
             };
-            let size = shown_size(&view, kept.is_some());
+            let size = ViewDimensions::shown(&view, kept.is_some());
             emit_raw(views.slot(at), views.slot(at + 1), twin, size, kept.as_ref(), held, pending);
             views.made.insert(words, ListView { view, at, twin, size, kept, listed });
             Some(ListedSlot::List(listed))
@@ -6430,23 +6431,25 @@ impl HostHeap {
     /// eyes, which other programs draw, did (capture-1 of 2026-11-28: with
     /// the size asked of the view, the same frame's face follows its
     /// controls). `VICTORY_TABLE_SIZES=0`: not entered, as before.
-    fn size_is(&self, index: u32, size: u32) {
+    fn size_is(&self, index: u32, size: ViewDimensions) {
         let Some(at) = index.checked_sub(self.count) else { return };
         let (Some(entered), Some((_, _, data))) = (self.sizes.get(at as usize), &self.strides) else {
             return;
         };
         if index >= victory_shader::emit::SLOT_STRIDES_COUNT
             || !table_sizes()
-            || entered.load(std::sync::atomic::Ordering::Relaxed) == size
         {
             return;
         }
-        entered.store(size, std::sync::atomic::Ordering::Relaxed);
-        let sizes = (*data + victory_shader::emit::VIEW_SIZES as usize) as *mut u32;
+        let previous = entered.load(std::sync::atomic::Ordering::Relaxed);
+        if previous == size.packed() {
+            return;
+        }
+        entered.store(size.packed(), std::sync::atomic::Ordering::Relaxed);
         // SAFETY: inside the mapping (`SLOT_STRIDES_BYTES`); the slot is the
         // caller's until its list is reset, and no list the card still runs
         // reads it.
-        unsafe { sizes.add(index as usize).write_volatile(size) };
+        unsafe { size.write_changed(*data, index, previous) };
     }
 
     /// Makes slot `index` read nothing: a null view, or a plain sampler.
@@ -6460,7 +6463,7 @@ impl HostHeap {
                 null_view_made(self.at(index));
                 self.put(index);
             }
-            self.size_is(index, 0);
+            self.size_is(index, ViewDimensions::default());
         }
         self.clear_twin(index);
         self.keep(index, None);
@@ -6774,7 +6777,7 @@ impl HostHeap {
             host.device.CreateConstantBufferView(Some(&desc), dst);
         }
         self.note_written(index);
-        self.size_is(index, desc.SizeInBytes);
+        self.size_is(index, ViewDimensions { bytes: desc.SizeInBytes, count: 0 });
         // A program that reads it as raw bytes reads its twin.
         let has_twin = desc.SizeInBytes > 0 && index < self.twins.len() as u32;
         if has_twin {
@@ -6864,7 +6867,7 @@ impl HostHeap {
         self.note_written(index);
         self.note_written(self.raw + index);
         self.twins[index as usize].store(true, std::sync::atomic::Ordering::Relaxed);
-        self.size_is(index, bytes as u32);
+        self.size_is(index, ViewDimensions { bytes: bytes as u32, count: 0 });
         match held {
             Some(held) if null_released() => hold(held, Some(buffer)),
             _ => self.keep(index, Some(buffer.clone())),
@@ -7055,7 +7058,7 @@ impl HostHeap {
             stride: None,
             kind: 0,
             address,
-            size,
+            size: ViewDimensions { bytes: size, count: 0 },
             stamp_range: (address, u64::from(size)),
         };
         self.note_buffer_meta(index, meta, true, true, true, true);
@@ -7134,7 +7137,7 @@ impl HostHeap {
             stride: None,
             kind: 0,
             address,
-            size,
+            size: ViewDimensions { bytes: size, count: 0 },
             stamp_range: (address, u64::from(size)),
         };
         self.note_buffer_meta(index, meta, true, true, true, true);
@@ -8270,11 +8273,54 @@ const fn table_sizes() -> bool {
     true
 }
 
-/// [`view_size`] of a view just made, 0 if what was made shows no resource
-/// (`shown`): `getDimensions` of a null view says 0, and the title takes
-/// another size to mean that there is a buffer.
-fn shown_size(view: &View, shown: bool) -> u32 {
-    if shown { view_size(view) } else { 0 }
+#[derive(Clone, Copy, Default)]
+struct ViewDimensions {
+    bytes: u32,
+    count: u32,
+}
+
+impl ViewDimensions {
+    fn of(view: &View) -> Self {
+        // SAFETY in each buffer case: the descriptor dimension selects the buffer union member.
+        let count = match view {
+            View::Shader(_, Some(d)) if d[1] == 1 => unsafe { srv_desc(d).Anonymous.Buffer.NumElements },
+            View::Unordered(_, _, Some(d)) if d[1] == 1 => unsafe { uav_desc(d).Anonymous.Buffer.NumElements },
+            View::Placed(unordered, resource, d) if resource[0] == 1 => {
+                let d = d[..10].try_into().expect("fixed descriptor words");
+                // SAFETY: this placed view refers to a buffer.
+                unsafe {
+                    if *unordered {
+                        uav_desc(d).Anonymous.Buffer.NumElements
+                    } else {
+                        srv_desc(d).Anonymous.Buffer.NumElements
+                    }
+                }
+            }
+            _ => 0,
+        };
+        Self { bytes: view_size(view), count }
+    }
+
+    fn shown(view: &View, shown: bool) -> Self {
+        if shown { Self::of(view) } else { Self::default() }
+    }
+
+    fn packed(self) -> u64 {
+        u64::from(self.bytes) | (u64::from(self.count) << 32)
+    }
+
+    unsafe fn write_changed(self, data: usize, index: u32, previous: u64) {
+        use victory_shader::emit::{VIEW_COUNTS, VIEW_SIZES};
+        // SAFETY: the caller holds the mapped descriptor metadata and checks the index.
+        unsafe {
+            if self.bytes != previous as u32 {
+                ((data + VIEW_SIZES as usize) as *mut u32).add(index as usize).write_volatile(self.bytes);
+            }
+            if self.count != (previous >> 32) as u32 {
+                ((data + VIEW_COUNTS as usize) as *mut u32).add(index as usize).write_volatile(self.count);
+            }
+        }
+    }
 }
 
 /// The bytes a buffer view spans, as `getDimensions` of the raw view the

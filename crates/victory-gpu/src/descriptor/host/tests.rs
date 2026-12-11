@@ -872,6 +872,8 @@ fn view_sizes_count_the_bytes_of_the_views_elements() {
     // SRV: format, dimension (buffer), mapping, pad, first element (two
     // words), count, stride, flags.
     let srv = |format, count, stride, flags| View::Shader(0, Some([format, 1, 0, 0, 3, 0, count, stride, flags, 0]));
+    let narrow = ViewDimensions::of(&srv(DXGI_FORMAT_R8_UINT.0 as u32, 3, 0, 0));
+    assert_eq!((narrow.bytes, narrow.count), (4, 3));
     assert_eq!(view_size(&srv(0, 100, 80, 0)), 8000, "structured");
     assert_eq!(view_size(&srv(0, 3, 6, 0)), 20, "structured, rounded up to dwords");
     assert_eq!(view_size(&srv(39, 256, 0, 1)), 1024, "raw (R32_TYPELESS)");
@@ -1064,8 +1066,8 @@ fn a_null_view_has_no_size_in_a_table() {
     (desc[6], desc[8]) = (100, 1);
     let view = View::Shader(0, Some(desc));
     assert_eq!(view_size(&view), 400);
-    assert_eq!(shown_size(&view, true), 400);
-    assert_eq!(shown_size(&view, false), 0);
+    assert_eq!(ViewDimensions::shown(&view, true).bytes, 400);
+    assert_eq!(ViewDimensions::shown(&view, false).bytes, 0);
 }
 
 /// What a slot is made as is made beside the heap and copied in whole: the

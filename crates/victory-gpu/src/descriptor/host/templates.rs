@@ -79,7 +79,7 @@ impl HostHeap {
             return;
         }
         for index in first..first + n {
-            self.size_is(index, 0);
+            self.size_is(index, ViewDimensions::default());
         }
         let (Some(host), Some((nulls, most))) = (host(), nulls()) else {
             return;
@@ -206,7 +206,7 @@ pub(super) struct ListView {
     pub(super) at: u32,
     pub(super) twin: bool,
     /// Its entry in the table of view sizes ([`HostHeap::size_is`]).
-    pub(super) size: u32,
+    pub(super) size: ViewDimensions,
     pub(super) kept: Kept,
     pub(super) listed: Listed,
 }
@@ -441,7 +441,7 @@ pub(super) struct BufferMeta {
     pub(super) stride: Option<u32>,
     pub(super) kind: u32,
     pub(super) address: u64,
-    pub(super) size: u32,
+    pub(super) size: ViewDimensions,
     pub(super) stamp_range: (u64, u64),
 }
 
@@ -451,7 +451,7 @@ impl BufferMeta {
             stride: view_stride(view),
             kind: view_kind(view),
             address: view_address(view).unwrap_or(0),
-            size: view_size(view),
+            size: ViewDimensions::of(view),
             stamp_range,
         }
     }

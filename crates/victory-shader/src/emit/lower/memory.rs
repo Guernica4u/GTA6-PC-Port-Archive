@@ -1397,21 +1397,23 @@ impl<'a> Lower<'a> {
         (first, props, image, uav, used)
         };
         let src = Source::Loaded { load: site, first };
-        // A raw buffer in the heap whose record count the code reads: its
-        // bytes from the host's table by heap slot, the view is not asked
-        // (`shader::size_from_table`). (Only then: the table is a root view
-        // the shader declares, and with it the host readies every buffer
-        // view of the heap.)
+        // Read heap buffer dimensions from the host table when the shader uses
+        // the descriptor count. Raw dimensions are bytes and typed dimensions
+        // are elements, including when a view ends in a partial dword.
         let counted = image.is_none()
             && inst
                 .write(Reg::S(code + first + 2))
                 .is_some_and(|v| self.read_as_number(v));
-        let table_bytes = if counted && props.0 & 0xFF == 11 && super::super::shader::size_from_table() {
-            self.slot_size(&src)?
+        let table_size = if counted && super::super::shader::size_from_table() {
+            match props.0 & 0xFF {
+                10 => self.slot_dword(&src, super::super::shader::VIEW_COUNTS)?,
+                11 => self.slot_size(&src)?,
+                _ => None,
+            }
         } else {
             None
         };
-        let d = match table_bytes {
+        let d = match table_size {
             Some(_) => None,
             None => {
                 let h = self.handle_for(site, &src, false, props, true)?;
@@ -1466,7 +1468,7 @@ impl<'a> Lower<'a> {
             }
             None => {
                 // A raw view counts bytes; the descriptor's record count is in elements.
-                let n = match table_bytes {
+                let n = match table_size {
                     Some(n) => n,
                     None => field(self, 0),
                 };

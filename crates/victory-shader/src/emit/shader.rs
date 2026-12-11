@@ -55,19 +55,22 @@ pub const VIEW_ADDRESSES: u32 = SLOT_STRIDES_COUNT * 4;
 /// raw view the host makes of it says, read instead of asking the view
 /// ([`size_from_table`]).
 pub const VIEW_SIZES: u32 = VIEW_ADDRESSES + SLOT_STRIDES_COUNT * 8;
+/// Byte offset of the exact typed-buffer element counts, one dword per slot.
+pub const VIEW_COUNTS: u32 = VIEW_SIZES + SLOT_STRIDES_COUNT * 4;
 /// Bytes of the whole [`SLOT_STRIDES`] buffer.
-pub const SLOT_STRIDES_BYTES: u32 = VIEW_SIZES + SLOT_STRIDES_COUNT * 4;
+pub const SLOT_STRIDES_BYTES: u32 = VIEW_COUNTS + SLOT_STRIDES_COUNT * 4;
 
-/// Whether the byte count of a raw buffer view a program picks from the
-/// view heap, read as its descriptor's record count, comes from the host's
-/// table by heap slot ([`VIEW_SIZES`]) instead of `getDimensions`
+/// Whether a heap-picked buffer view's size comes from host metadata
+/// (raw bytes or exact typed elements) instead of `getDimensions`
 /// (`VICTORY_SIZE_FROM_TABLE=0`: from `getDimensions`, as before). AMD's
 /// D3D12 compiler (amdxc64 32.0.32029, RX 9070 XT) crashes making the
 /// pipeline of a compute program that asks a heap-picked `ByteAddressBuffer`
 /// its size and then reads it at an offset computed from that size (the
 /// title's `bvh_skinning` and skinned-particle programs: `size / 80 - 1`
 /// elements in); a handle of its own for the query (`waveReadLaneFirst`)
-/// does not stop it, leaving the query out does. Part of the translation:
+/// does not stop it, leaving the query out does. The same compiler also
+/// crashes on the typed query in the descriptor-size compute differential.
+/// Part of the translation:
 /// the shader cache keys on it (its name is a `VICTORY_*` switch).
 pub fn size_from_table() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
