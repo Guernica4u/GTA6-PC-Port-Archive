@@ -498,6 +498,8 @@ fn display_choice(target: Target, text: &str) -> String {
         "1 level down" => Some("menu.choice.1_level_down"),
         "2 levels down" => Some("menu.choice.2_levels_down"),
         "auto" => Some("menu.choice.auto"),
+        "centered" => Some("menu.choice.centered"),
+        "screen edges" => Some("menu.choice.screen_edges"),
         _ => None,
     };
     key.map_or_else(|| text.to_owned(), |k| larp_core::i18n::text(k).to_owned())
@@ -1945,6 +1947,7 @@ mod tests {
         let shadow_med = opt_with_title("directional_shadow_quality", 1.0);
         let blur_on = opt_with_title("motion_blur", 1.0);
         let ssro_four = opt_with_title("ssro_sample_count", 4.0);
+        let hud = opt_with_title("hud_placement", 0.0);
 
         larp_core::i18n::set_language(Some("en"));
         assert_eq!(vol_custom.display_text(None), "title (custom)");
@@ -1952,6 +1955,10 @@ mod tests {
         assert_eq!(shadow_med.display_text(None), "title (medium)");
         assert_eq!(blur_on.display_text(None), "title (on)");
         assert_eq!(ssro_four.display_text(None), "title (4)");
+        // hud_placement: the layer default ("centered") and both offered choices.
+        assert_eq!(hud.display_text(None), "default (centered)");
+        assert_eq!(hud.display_text(Some(0)), "centered");
+        assert_eq!(hud.display_text(Some(1)), "screen edges");
 
         larp_core::i18n::set_language(Some("zh-CN"));
         assert_eq!(vol_custom.display_text(None), "游戏原值 (自定义)");
@@ -1959,5 +1966,8 @@ mod tests {
         assert_eq!(shadow_med.display_text(None), "游戏原值 (中)");
         assert_eq!(blur_on.display_text(None), "游戏原值 (开)");
         assert_eq!(ssro_four.display_text(None), "游戏原值 (4)");
+        assert_eq!(hud.display_text(None), "默认 (居中)");
+        assert_eq!(hud.display_text(Some(0)), "居中");
+        assert_eq!(hud.display_text(Some(1)), "屏幕边缘");
     }
 }
