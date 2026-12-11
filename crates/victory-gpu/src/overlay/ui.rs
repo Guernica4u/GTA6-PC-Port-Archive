@@ -2658,13 +2658,6 @@ fn entry_row(
     let key = e.name();
     let is_modified = e.changed();
     let active = glass_row(ui, state, key, e.label, subtitle, None, is_modified, |ui| {
-        if is_modified
-            && chip_button(ui, "↺", false, true)
-                .on_hover_text("Reset to default")
-                .clicked()
-        {
-            reset_clicked = true;
-        }
         match e.kind {
             Kind::Bool(b) => {
                 let mut on = b.get();
@@ -2694,6 +2687,16 @@ fn entry_row(
                     tracing::info!("menu: {} = {}", value.name, value.get());
                 }
             }
+        }
+        // After the control, so the right-to-left row puts it in front (to
+        // the left): appearing at the first change, it does not move the
+        // slider or toggle from under the pointer.
+        if is_modified
+            && chip_button(ui, "↺", false, true)
+                .on_hover_text("Reset to default")
+                .clicked()
+        {
+            reset_clicked = true;
         }
     });
     if reset_clicked {
