@@ -136,12 +136,9 @@ class Runtime
                 "$z=Join-Path $d 'larp-full.zip'; " +
                 "Write-Host 'Downloading the DLSS, FSR and D3D12 files from LarpCity v1.3.0 (133 MB)...'; " +
                 "Invoke-WebRequest -UseBasicParsing '" + LarpFull + "' -OutFile $z; " +
-                "$f=[IO.File]::OpenRead((Resolve-Path $z)); $h=-join ([Security.Cryptography.SHA256]::Create().ComputeHash($f) | ForEach-Object { $_.ToString('X2') }); $f.Dispose(); " +
-                "if ($h -ne '" + LarpFullSha + "') { Remove-Item $z; throw 'larp-full.zip is not the expected file' }; " +
-                "Add-Type -AssemblyName System.IO.Compression.FileSystem; $a=[IO.Compression.ZipFile]::OpenRead((Resolve-Path $z)); " +
-                "foreach ($e in $a.Entries) { if ($e.Name -and $e.FullName -match '^Larp/bin/(D3D12|dlss|fsr)/') { $t=Join-Path $d $e.FullName.Substring(9); " +
-                "New-Item -ItemType Directory -Force (Split-Path $t) | Out-Null; [IO.Compression.ZipFileExtensions]::ExtractToFile($e, $t, $true) } }; " +
-                "$a.Dispose(); Remove-Item $z\"";
+                "if ((Get-FileHash $z -Algorithm SHA256).Hash -ne '" + LarpFullSha + "') { Remove-Item $z; throw 'larp-full.zip is not the expected file' }; " +
+                "$x=Join-Path $d 'larp-full'; Expand-Archive $z $x -Force; " +
+                "foreach ($n in 'D3D12','dlss','fsr') { $t=Join-Path $d $n; New-Item -ItemType Directory -Force $t | Out-Null; Copy-Item (Join-Path $x ('Larp\\bin\\' + $n + '\\*')) $t -Force }; Remove-Item $x,$z -Recurse -Force\"";
             if (Key == "leonida-new") return "powershell -NoProfile -ExecutionPolicy Bypass -File d3d12\\scripts\\build-nvidia.ps1";
             // Its CLI, then its native engine (fetches its pinned VIctory, patches it, puts kelvaroq-engine.exe in target\release\native).
             if (Key == "kelvaroq") return "cargo build --release --locked && python scripts\\build_native.py";
