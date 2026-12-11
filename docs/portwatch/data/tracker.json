@@ -1,5 +1,5 @@
 {
-  "updated": "2026-12-11T10:53:07.292Z",
+  "updated": "2026-12-11T13:55:57.272Z",
   "site": {
     "title": "PortWatch VI",
     "heroImage": "assets/img/hero-miami.jpg"
@@ -2708,22 +2708,22 @@
         "forks": 3,
         "openIssues": 1,
         "createdAt": "2026-11-20T22:59:15Z",
-        "pushedAt": "2026-12-10T18:52:42Z",
-        "commits7d": 30,
+        "pushedAt": "2026-12-11T11:07:50Z",
+        "commits7d": 31,
         "archived": false,
         "missing": false,
         "missingStatus": 404
       },
       "assessedAt": "2026-11-22",
       "assessedBy": "claude",
-      "readmeSha": "9a6fc2c7b9bb2a3e5f76979ba4526344841b96559d472ae27dba2702bc8fe309",
+      "readmeSha": "668ed4ed709fe5f1d3c3a336fd5a161f2dda05a7e7be6e0f479214a9a4dfbb5a",
       "claims": [
         {
           "milestone": "playable",
           "text": "GTA VI is playable on the edupode engine: walking and driving in story mode, with saves, at about 23 rendered FPS on an RTX 5070 Ti Laptop GPU."
         }
       ],
-      "readmeChangedAt": "2026-12-10"
+      "readmeChangedAt": "2026-12-11"
     },
     {
       "id": "scarab",
@@ -3703,8 +3703,8 @@
       "kind": "Curated list",
       "desc": "Running list of open-source GTA VI reverse-engineering tools and layers.",
       "stats": {
-        "stars": 1153,
-        "pushedAt": "2026-12-09T13:35:58Z"
+        "stars": 1157,
+        "pushedAt": "2026-12-11T11:21:26Z"
       }
     },
     {
@@ -3909,7 +3909,7 @@
       "name": "MiniVI",
       "description": "MiniXS (formerly MiniVI): minimal-footprint (lowest VRAM & RAM) NVIDIA & AMD Xbox Series / GDK Direct3D 12 compatibility runtime for Windows. Clean-room source-only repository (GPL-3.0-or-later).",
       "language": "Rust",
-      "stars": 343,
+      "stars": 349,
       "createdAt": "2026-11-26T15:13:55Z",
       "pushedAt": "2026-12-11T08:43:19Z",
       "defaultBranch": "main",
@@ -9078,13 +9078,6 @@
       "pushedAt": "2026-11-30T04:33:38Z"
     },
     {
-      "repo": "eldavier888/gta6-port-check",
-      "reason": "no real README",
-      "auto": true,
-      "seenAt": "2026-11-30",
-      "pushedAt": "2026-11-30T04:00:42Z"
-    },
-    {
       "repo": "gitlab.com/grangedevgroup/TAK-Backend",
       "reason": "off-topic (not about GTA VI or Xbox Series)",
       "auto": true,
@@ -12074,6 +12067,27 @@
       "pushedAt": "2026-12-10T05:57:44Z"
     },
     {
+      "repo": "realTimexo/GTA6-webport",
+      "reason": "thin (substance 5)",
+      "auto": true,
+      "seenAt": "2026-12-11",
+      "pushedAt": "2026-12-11T12:40:25Z"
+    },
+    {
+      "repo": "eldavier888/gta6-port-check",
+      "reason": "no real README",
+      "auto": true,
+      "seenAt": "2026-12-11",
+      "pushedAt": "2026-12-01T01:45:59Z"
+    },
+    {
+      "repo": "Sylvester404/VICEHUSTLING",
+      "reason": "thin (substance 14)",
+      "auto": true,
+      "seenAt": "2026-12-11",
+      "pushedAt": "2026-12-11T04:24:11Z"
+    },
+    {
       "repo": "DinosaurPlanetRecomp/dino-recomp",
       "reason": "off-topic (not about GTA VI or Xbox Series)",
       "auto": true,
@@ -12082,11 +12096,6 @@
     }
   ],
   "changes": [
-    {
-      "date": "2026-12-11",
-      "kind": "new",
-      "text": "Scout spotted Rohitghosh14/gta6-review-sentiment (tool, substance 47)."
-    },
     {
       "date": "2026-12-11",
       "kind": "new",
@@ -12120,6 +12129,11 @@
     {
       "date": "2026-12-11",
       "kind": "new",
+      "text": "Scout spotted Caionickpi/KaynVI-Fork-GTA6 (possible effort, substance 38)."
+    },
+    {
+      "date": "2026-12-11",
+      "kind": "new",
       "text": "Scout spotted lukinhasnojento/gta6-port-knowledge (possible effort, substance 61)."
     },
     {
@@ -12130,12 +12144,7 @@
     {
       "date": "2026-12-11",
       "kind": "new",
-      "text": "Scout spotted Amaterasu-leox/portfolio-gta6 (tool, substance 51)."
-    },
-    {
-      "date": "2026-12-11",
-      "kind": "new",
-      "text": "Scout spotted Caionickpi/KaynVI-Fork-GTA6 (possible effort, substance 44)."
+      "text": "Scout spotted Amaterasu-leox/portfolio-gta6 (tool, substance 49)."
     },
     {
       "date": "2026-12-11",
@@ -12400,7 +12409,7 @@
     {
       "date": "2026-12-11",
       "kind": "new",
-      "text": "Scout spotted Tommy0412/forge9_gui (tool, substance 43)."
+      "text": "Scout spotted Tommy0412/forge9_gui (tool, substance 39)."
     },
     {
       "date": "2026-12-11",
@@ -12441,6 +12450,11 @@
       "date": "2026-12-11",
       "kind": "new",
       "text": "Scout spotted larpalpatin/LarpCeption (possible effort, substance 90)."
+    },
+    {
+      "date": "2026-12-11",
+      "kind": "new",
+      "text": "Scout spotted letilav0/VISE (possible effort, substance 77)."
     },
     {
       "date": "2026-12-11",
@@ -12692,9 +12706,9 @@
       "xbox series emulator"
     ],
     "x": "(\"gta 6\" OR \"gta vi\" OR gta6) (recomp OR emulator OR \"pc port\" OR scarlett) github.com -is:retweet",
-    "lastRun": "2026-12-11T10:53:07.292Z",
-    "lastSummary": "17 refreshed, 0 READMEs changed, 168 new candidates, 0 flagged, 1 errors.",
-    "lastDmcaCheck": "2026-12-11T10:53:07.292Z",
+    "lastRun": "2026-12-11T13:55:57.272Z",
+    "lastSummary": "17 refreshed, 1 READMEs changed, 170 new candidates, 0 flagged.",
+    "lastDmcaCheck": "2026-12-11T13:55:57.272Z",
     "lastEditorRun": "2026-11-26T09:13:40.493Z"
   },
   "headlines": [
