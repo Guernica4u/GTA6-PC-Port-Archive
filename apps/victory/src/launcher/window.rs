@@ -74,6 +74,9 @@ static SHADER_PACK_RESULT: Mutex<Option<Result<ShaderPackStats, String>>> = Mute
 const SHADER_PACK_UPDATE: u32 = WM_APP + 8;
 static SHADER_PACK_CHECKING: AtomicBool = AtomicBool::new(false);
 static SHADER_PACK_UPDATE_RESULT: Mutex<Option<ShaderPackRelease>> = Mutex::new(None);
+/// Background warm-state reset operation finished.
+const WARM_RESET_DONE: u32 = WM_APP + 9;
+static WARM_RESET_RESULT: Mutex<Option<WarmResetReport>> = Mutex::new(None);
 
 const RELEASES_PREFIX: &str = "https://github.com/ReTerryDavis/ReVIctory/releases/";
 const RELEASES_FALLBACK: &str = "https://github.com/ReTerryDavis/ReVIctory/releases/latest";
@@ -82,6 +85,13 @@ const MAX_RELEASE_BODY_BYTES: usize = 256 * 1024;
 struct CacheClearReport {
     freed_bytes: u64,
     failed: Vec<&'static str>,
+    config_error: Option<String>,
+}
+
+struct WarmResetReport {
+    removed_files: usize,
+    freed_bytes: u64,
+    failed: Vec<String>,
     config_error: Option<String>,
 }
 const MOUSE_LEAVE: u32 = 0x2a3;
@@ -289,6 +299,7 @@ enum What {
     Shaders,
     WarmAll,
     ShaderPack,
+    ResetWarm,
     ClearCaches,
     // Settings -> Launch Overrides
     OverrideAdd,
@@ -354,7 +365,7 @@ const fn button(what: What, scope: Scope, label: &'static str, at: [i32; 4], hel
     Widget { what, scope, kind: Kind::Button, label, help, at }
 }
 
-const WIDGETS: [Widget; 65] = [
+const WIDGETS: [Widget; 66] = [
     // --- Global top bar (46px high, sharp hairline-separated cells) ---
     Widget { what: What::TabPlay, scope: Scope::Global, kind: Kind::Tab, label: "PLAY", help: "Hero launch hub with quick profile switch, display summary, and launch controls.", at: [192, 0, 114, 46] },
     Widget { what: What::TabSettings, scope: Scope::Global, kind: Kind::Tab, label: "SETTINGS", help: "Display, upscaling, gameplay, engine cache, and custom launch overrides.", at: [306, 0, 124, 46] },
@@ -420,6 +431,7 @@ const WIDGETS: [Widget; 65] = [
     button(What::Shaders, Scope::Settings(SettingsSub::Engine), "TRANSLATE SHADERS", [276, 498, 164, 32], "Translates the game's shaders ahead of time. Run once after updates or renderer changes."),
     button(What::WarmAll, Scope::Settings(SettingsSub::Engine), "WARM ALL", [448, 498, 134, 32], "Compiles every known pipeline so gameplay does not stutter. Long the first time; resumes where it stopped."),
     button(What::ShaderPack, Scope::Settings(SettingsSub::Engine), "SHADER PACK", [590, 498, 148, 32], "Downloads the optimized DXIL shader pack (~77 MB) into shader-replace\\ beside victory.exe for higher GPU performance."),
+    button(What::ResetWarm, Scope::Settings(SettingsSub::Engine), "RESET WARM", [822, 498, 130, 32], "Clears only warmed pipeline state (warm-done, warm-bad and host pipeline caches) so Warm All can recompile fresh after a GPU driver update. Keeps known pipelines and translated shaders."),
     button(What::ClearCaches, Scope::Settings(SettingsSub::Engine), "CLEAR CACHES", [960, 498, 140, 32], "Deletes translated shaders, compiled pipelines and cached images. Saves, settings and profiles stay; the next launch rebuilds them."),
     // --- Settings -> Launch Overrides ---
     button(What::OverrideClearAll, Scope::Settings(SettingsSub::Overrides), "CLEAR ALL", [866, 58, 102, 28], "Removes all custom launch overrides from the list."),
@@ -972,7 +984,7 @@ fn usable(what: What, c: &Choices, cache: CacheHealth, has_progress: bool) -> bo
             (!BUSY.load(Ordering::Acquire) && !matches!(cache, CacheHealth::Checking)) || has_progress
         }
         What::Shaders | What::WarmAll | What::ShaderPack => !BUSY.load(Ordering::Acquire),
-        What::ClearCaches => !BUSY.load(Ordering::Acquire) && !matches!(cache, CacheHealth::Checking),
+        What::ResetWarm | What::ClearCaches => !BUSY.load(Ordering::Acquire) && !matches!(cache, CacheHealth::Checking),
         What::CheckUpdates => !UPDATE_CHECKING.load(Ordering::Acquire),
         What::OverrideClearAll => !overrides::parse_extra(&c.extra).is_empty(),
         _ => true,
@@ -4009,6 +4021,105 @@ fn clear_caches_worker() -> CacheClearReport {
     CacheClearReport { freed_bytes, failed, config_error: None }
 }
 
+/// True for a filename in `<cache_dir>/pipelines/` that holds only warmed or
+/// host-compiled pipeline state and can be cleared without losing the title's
+/// recorded `known-pipelines.bin`, `known-shaders.bin`, `early-pipelines.txt`,
+/// or `static-samplers.txt`.
+fn is_warm_state_file(name: &str) -> bool {
+    matches!(name, "warm-done.txt" | "warm-bad.txt" | "slow-pipelines.txt")
+        || (name.starts_with("host-pipelines-")
+            && (name.ends_with(".bin") || name.ends_with(".translator")))
+}
+
+/// Removes only the warmed pipeline state files inside `pipelines_dir`.
+fn reset_warm_in(pipelines_dir: &Path) -> WarmResetReport {
+    if let Result::Err(error) = victory_core::ensure_outside_repo(pipelines_dir) {
+        tracing::warn!(%error, "refusing to reset warm state inside repo");
+        return WarmResetReport {
+            removed_files: 0,
+            freed_bytes: 0,
+            failed: vec!["pipelines".to_owned()],
+            config_error: None,
+        };
+    }
+    let entries = match std::fs::read_dir(pipelines_dir) {
+        Result::Ok(entries) => entries,
+        Result::Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return WarmResetReport {
+                removed_files: 0,
+                freed_bytes: 0,
+                failed: Vec::new(),
+                config_error: None,
+            };
+        }
+        Result::Err(error) => {
+            tracing::warn!(%error, "could not read pipelines cache directory");
+            return WarmResetReport {
+                removed_files: 0,
+                freed_bytes: 0,
+                failed: vec!["pipelines".to_owned()],
+                config_error: None,
+            };
+        }
+    };
+    let mut removed_files = 0usize;
+    let mut freed_bytes = 0u64;
+    let mut failed = Vec::new();
+    for entry in entries.flatten() {
+        let Result::Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        if !kind.is_file() {
+            continue;
+        }
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !is_warm_state_file(name_str) {
+            continue;
+        }
+        let path = entry.path();
+        let size = entry.metadata().map(|meta| meta.len()).unwrap_or(0);
+        match std::fs::remove_file(&path) {
+            Result::Ok(()) => {
+                removed_files += 1;
+                freed_bytes = freed_bytes.saturating_add(size);
+            }
+            Result::Err(error) => {
+                tracing::warn!(%error, file = name_str, "warm state file not removed");
+                failed.push(name_str.to_owned());
+            }
+        }
+    }
+    WarmResetReport { removed_files, freed_bytes, failed, config_error: None }
+}
+
+/// Resets warmed pipeline state on a background worker thread while preserving
+/// known pipelines, translated shaders, cached images, saves and profiles.
+fn reset_warm(window: HWND) {
+    if BUSY.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    status(window, "Resetting warmed pipeline state...");
+    again(window);
+    let hwnd = window as usize;
+    std::thread::spawn(move || {
+        let report = match victory_core::Config::load() {
+            Result::Ok(cfg) => reset_warm_in(&cfg.cache_dir.join("pipelines")),
+            Result::Err(error) => WarmResetReport {
+                removed_files: 0,
+                freed_bytes: 0,
+                failed: Vec::new(),
+                config_error: Some(format!("{error:#}")),
+            },
+        };
+        *WARM_RESET_RESULT.lock().unwrap_or_else(|e| e.into_inner()) = Some(report);
+        // SAFETY: posting our completion message back to our own launcher window.
+        unsafe { PostMessageW(hwnd as HWND, WARM_RESET_DONE, 0, 0) };
+    });
+}
+
 /// Bytes of every file under `dir`.
 fn tree_bytes(dir: &Path) -> u64 {
     let Result::Ok(entries) = std::fs::read_dir(dir) else {
@@ -4273,6 +4384,25 @@ fn act(window: HWND, what: What) {
         }
         What::ToolsPagefile => {
             open_pagefile_helper(window);
+            return;
+        }
+        What::ResetWarm => {
+            if BUSY.load(Ordering::Acquire) {
+                return;
+            }
+            // SAFETY: standard Win32 Yes/No confirmation box over our window.
+            let go = unsafe {
+                MessageBoxW(
+                    window,
+                    wide("Reset warmed pipeline state (warm-done, warm-bad and host pipeline caches)?\n\nKnown pipelines, translated shaders, cached images, saves, settings and profiles are kept. Run Warm All afterward to recompile pipelines fresh (useful after a GPU driver update).").as_ptr(),
+                    wide("ReVIctory - Reset warm state").as_ptr(),
+                    MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
+                )
+            } == IDYES;
+            if !go {
+                return;
+            }
+            reset_warm(window);
             return;
         }
         What::ClearCaches => {
@@ -5038,6 +5168,45 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
                         window,
                         &format!(
                             "Caches cleared ({} MiB); the next launch rebuilds them.",
+                            report.freed_bytes >> 20
+                        ),
+                    );
+                }
+            }
+            refresh_cache(window);
+            again(window);
+            0
+        }
+        WARM_RESET_DONE => {
+            BUSY.store(false, Ordering::Release);
+            if let Some(report) = WARM_RESET_RESULT.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                if let Some(error) = report.config_error {
+                    status(window, "Could not reset warm state.");
+                    say(window, &format!("Could not load cache configuration: {error}"));
+                } else if !report.failed.is_empty() {
+                    let names = report.failed.join(", ");
+                    status(
+                        window,
+                        &format!(
+                            "Partially reset warm state ({} removed); could not remove: {names}.",
+                            report.removed_files
+                        ),
+                    );
+                    say(
+                        window,
+                        &format!(
+                            "Some warmed pipeline files could not be removed ({names}).\n\n\
+                             Close any running game or process using them and try again."
+                        ),
+                    );
+                } else if report.removed_files == 0 {
+                    status(window, "No warmed pipeline files to reset.");
+                } else {
+                    status(
+                        window,
+                        &format!(
+                            "Warm state reset ({} files, {} MiB); run Warm All to recompile.",
+                            report.removed_files,
                             report.freed_bytes >> 20
                         ),
                     );
@@ -6058,6 +6227,78 @@ mod tests {
             Some("https://github.com/ReTerryDavis/ReVIctory/releases/tag/v0.6.0")
         );
         assert_eq!(json_string_field(sample, "missing"), None);
+    }
+
+    #[test]
+    fn is_warm_state_file_classification() {
+        assert!(is_warm_state_file("warm-done.txt"));
+        assert!(is_warm_state_file("warm-bad.txt"));
+        assert!(is_warm_state_file("slow-pipelines.txt"));
+        assert!(is_warm_state_file("host-pipelines-1002-7550-002000007d1d07da.bin"));
+        assert!(is_warm_state_file("host-pipelines-1002-7550-002000007d1d07da.translator"));
+        assert!(is_warm_state_file("host-pipelines-1002-7550-002000007d1d07da-delta.bin"));
+
+        assert!(!is_warm_state_file("known-pipelines.bin"));
+        assert!(!is_warm_state_file("known-shaders.bin"));
+        assert!(!is_warm_state_file("early-pipelines.txt"));
+        assert!(!is_warm_state_file("static-samplers.txt"));
+        assert!(!is_warm_state_file("host-pipelines-notes.txt"));
+    }
+
+    #[test]
+    fn reset_warm_removes_only_warm_state_files() {
+        let dir = std::env::temp_dir().join(format!("revictory-reset-warm-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let removable = [
+            ("warm-done.txt", b"done".as_slice()),
+            ("warm-bad.txt", b"bad".as_slice()),
+            ("slow-pipelines.txt", b"slow".as_slice()),
+            ("host-pipelines-1002-7550.bin", b"blob-bytes".as_slice()),
+            ("host-pipelines-1002-7550.translator", b"hash".as_slice()),
+            ("host-pipelines-1002-7550-delta.bin", b"delta".as_slice()),
+        ];
+        let preserved = [
+            ("known-pipelines.bin", b"known-pipes".as_slice()),
+            ("known-shaders.bin", b"known-shaders".as_slice()),
+            ("early-pipelines.txt", b"early".as_slice()),
+            ("static-samplers.txt", b"samplers".as_slice()),
+        ];
+        let mut expected_bytes = 0u64;
+        for (name, body) in removable {
+            std::fs::write(dir.join(name), body).unwrap();
+            expected_bytes += body.len() as u64;
+        }
+        for (name, body) in preserved {
+            std::fs::write(dir.join(name), body).unwrap();
+        }
+
+        let report = reset_warm_in(&dir);
+        assert!(report.config_error.is_none());
+        assert!(report.failed.is_empty());
+        assert_eq!(report.removed_files, removable.len());
+        assert_eq!(report.freed_bytes, expected_bytes);
+
+        for (name, _) in removable {
+            assert!(!dir.join(name).exists(), "{name} should be removed");
+        }
+        for (name, body) in preserved {
+            assert_eq!(std::fs::read(dir.join(name)).unwrap(), body, "{name} should stay intact");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reset_warm_handles_missing_directory_cleanly() {
+        let dir = std::env::temp_dir().join(format!("revictory-reset-warm-missing-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let report = reset_warm_in(&dir);
+        assert!(report.config_error.is_none());
+        assert!(report.failed.is_empty());
+        assert_eq!(report.removed_files, 0);
+        assert_eq!(report.freed_bytes, 0);
     }
 }
 
