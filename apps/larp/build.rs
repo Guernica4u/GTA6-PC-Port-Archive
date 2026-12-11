@@ -50,7 +50,8 @@ fn source_commit() {
     };
     // A commit or a checkout moves HEAD's log (a linked worktree has its own).
     for file in ["HEAD", "logs/HEAD"] {
-        if let Some(path) = git(&["rev-parse", "--git-path", file]) {
+        // (Only a path that exists: a missing one makes cargo run this script at every build.)
+        if let Some(path) = git(&["rev-parse", "--git-path", file]).filter(|p| Path::new(p).exists()) {
             println!("cargo:rerun-if-changed={path}");
         }
     }
