@@ -576,6 +576,20 @@ fn emit_forms(
         }
     }
     let original = emit_program(c, native, p, st, io, res);
+    if native.stage == HwStage::Cs
+        && matches!(&original, Err(ShaderError::Unsupported { what, .. }) if *what == lower::IEEE_WAVE)
+    {
+        // A host lane cannot have its own MODE bit. Start from the original program and
+        // widen all its lane branches, including those choosing an SGPR written to MODE.
+        let wide: Vec<_> = lower::ieee_lane_branches(st).collect();
+        if !wide.is_empty() && wide.iter().all(|&b| st.wave_any[b].is_some()) {
+            let (shader, wave) = widen_with(c, native, p, false, wide, Some((st, io, res)))?;
+            if !(native.wave64 && host_uses_wave32() && wave == Some(64)) {
+                return Ok(shader);
+            }
+        }
+        return original.map(|(shader, _)| shader);
+    }
     // A console wave64 compute program on a host of 32-lane waves that
     // still needs 64 lanes, or whose cross-lane code sits where not every
     // lane runs: once more with its early-outs left out
