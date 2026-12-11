@@ -1,5 +1,5 @@
 {
-  "updated": "2026-12-11T01:56:54.190Z",
+  "updated": "2026-12-11T04:52:09.278Z",
   "site": {
     "title": "PortWatch VI",
     "heroImage": "assets/img/hero-miami.jpg"
@@ -1928,7 +1928,7 @@
         "drycheetah84/TomBox"
       ],
       "stats": {
-        "stars": 1820,
+        "stars": 1819,
         "forks": 117,
         "openIssues": 57,
         "createdAt": "2026-11-21T08:08:39Z",
@@ -2599,7 +2599,7 @@
       },
       "verification": "self-reported",
       "stats": {
-        "stars": 251,
+        "stars": 252,
         "forks": 16,
         "openIssues": 13,
         "createdAt": "2026-11-20T00:25:27Z",
@@ -2649,7 +2649,7 @@
       },
       "verification": "self-reported",
       "stats": {
-        "stars": 100,
+        "stars": 101,
         "forks": 15,
         "openIssues": 2,
         "createdAt": "2026-11-19T20:32:01Z",
@@ -3631,7 +3631,7 @@
       "kind": "Asset extractor",
       "desc": "CLI and desktop app: models to glTF, textures and map data from your own install.",
       "stats": {
-        "stars": 190,
+        "stars": 191,
         "pushedAt": "2026-12-10T22:33:29Z"
       }
     },
@@ -3703,7 +3703,7 @@
       "kind": "Curated list",
       "desc": "Running list of open-source GTA VI reverse-engineering tools and layers.",
       "stats": {
-        "stars": 1149,
+        "stars": 1150,
         "pushedAt": "2026-12-09T13:35:58Z"
       }
     },
@@ -3823,7 +3823,7 @@
       "kind": "Archive explorer",
       "desc": "OpenIV-style desktop explorer for the RPF9 archives of your own install; views models and catalogs data.",
       "stats": {
-        "stars": 81,
+        "stars": 82,
         "pushedAt": "2026-12-05T14:34:08Z"
       }
     }
@@ -3909,7 +3909,7 @@
       "name": "MiniVI",
       "description": "MiniXS (formerly MiniVI): minimal-footprint (lowest VRAM & RAM) NVIDIA & AMD Xbox Series / GDK Direct3D 12 compatibility runtime for Windows. Clean-room source-only repository (GPL-3.0-or-later).",
       "language": "Rust",
-      "stars": 332,
+      "stars": 339,
       "createdAt": "2026-11-26T15:13:55Z",
       "pushedAt": "2026-12-10T21:27:47Z",
       "defaultBranch": "main",
@@ -4491,7 +4491,7 @@
       "language": "HLSL",
       "stars": 17,
       "createdAt": "2026-12-03T01:14:34Z",
-      "pushedAt": "2026-12-11T01:51:14Z",
+      "pushedAt": "2026-12-11T04:43:42Z",
       "defaultBranch": "main",
       "sources": [
         "GitHub search"
@@ -10380,13 +10380,6 @@
       "pushedAt": "2026-12-04T14:48:28Z"
     },
     {
-      "repo": "appdoze/gta6-save-cli",
-      "reason": "thin (substance 34)",
-      "auto": true,
-      "seenAt": "2026-12-04",
-      "pushedAt": "2026-12-04T15:59:24Z"
-    },
-    {
       "repo": "Vicityy/Vicity-Gta6-port",
       "reason": "no real README",
       "auto": true,
@@ -12018,11 +12011,39 @@
       "pushedAt": "2026-12-10T19:39:23Z"
     },
     {
+      "repo": "wildesPepega/larp-rpc",
+      "reason": "thin (substance 7)",
+      "auto": true,
+      "seenAt": "2026-12-11",
+      "pushedAt": "2026-12-11T04:41:08Z"
+    },
+    {
+      "repo": "open-n-create/savegarage-gta6-personal",
+      "reason": "thin (substance 26)",
+      "auto": true,
+      "seenAt": "2026-12-11",
+      "pushedAt": "2026-12-09T00:45:38Z"
+    },
+    {
+      "repo": "youyouguoke/GTA6porttracker",
+      "reason": "no real README",
+      "auto": true,
+      "seenAt": "2026-12-11",
+      "pushedAt": "2026-12-11T04:37:50Z"
+    },
+    {
       "repo": "DinosaurPlanetRecomp/dino-recomp",
       "reason": "off-topic (not about GTA VI or Xbox Series)",
       "auto": true,
       "seenAt": "2026-12-11",
       "pushedAt": "2026-12-06T23:10:27Z"
+    },
+    {
+      "repo": "gitlab.com/redhat/centos-stream/rpms/langtable",
+      "reason": "no real README",
+      "auto": true,
+      "seenAt": "2026-12-11",
+      "pushedAt": "2026-12-11T02:43:02.050Z"
     }
   ],
   "changes": [
@@ -12049,11 +12070,6 @@
     {
       "date": "2026-12-11",
       "kind": "new",
-      "text": "Scout spotted alexec0de/GTA6OptimizationPort (possible effort, substance 37)."
-    },
-    {
-      "date": "2026-12-11",
-      "kind": "new",
       "text": "Scout spotted lukinhasnojento/gta6-port-knowledge (possible effort, substance 61)."
     },
     {
@@ -12075,6 +12091,11 @@
       "date": "2026-12-11",
       "kind": "new",
       "text": "Scout spotted Caionickpi/KaynVI-Fork-GTA6 (possible effort, substance 44)."
+    },
+    {
+      "date": "2026-12-11",
+      "kind": "new",
+      "text": "Scout spotted alexec0de/GTA6OptimizationPort (possible effort, substance 37)."
     },
     {
       "date": "2026-12-11",
@@ -12154,12 +12175,17 @@
     {
       "date": "2026-12-11",
       "kind": "new",
-      "text": "Scout spotted 9fm7w49b88-eng/macncheese (possible effort, substance 76)."
+      "text": "Scout spotted oliedevofc/WelcomeToVice (possible effort, substance 44)."
     },
     {
       "date": "2026-12-11",
       "kind": "new",
       "text": "Scout spotted viper-community/viper (possible effort, substance 75)."
+    },
+    {
+      "date": "2026-12-11",
+      "kind": "new",
+      "text": "Scout spotted 9fm7w49b88-eng/macncheese (possible effort, substance 76)."
     },
     {
       "date": "2026-12-11",
@@ -12279,12 +12305,7 @@
     {
       "date": "2026-12-11",
       "kind": "new",
-      "text": "Scout spotted MacAttack1/Lockhart-Nvidia (possible effort, substance 70)."
-    },
-    {
-      "date": "2026-12-11",
-      "kind": "new",
-      "text": "Scout spotted spacexjr/Netherite (possible effort, substance 71)."
+      "text": "Scout spotted spacexjr/Netherite (possible effort, substance 77)."
     },
     {
       "date": "2026-12-11",
@@ -12636,12 +12657,33 @@
       "xbox series emulator"
     ],
     "x": "(\"gta 6\" OR \"gta vi\" OR gta6) (recomp OR emulator OR \"pc port\" OR scarlett) github.com -is:retweet",
-    "lastRun": "2026-12-11T01:56:54.190Z",
-    "lastSummary": "17 refreshed, 0 READMEs changed, 169 new candidates, 0 flagged.",
-    "lastDmcaCheck": "2026-12-11T01:56:54.190Z",
+    "lastRun": "2026-12-11T04:52:09.278Z",
+    "lastSummary": "17 refreshed, 0 READMEs changed, 170 new candidates, 0 flagged.",
+    "lastDmcaCheck": "2026-12-11T04:52:09.278Z",
     "lastEditorRun": "2026-11-26T09:13:40.493Z"
   },
   "headlines": [
+    {
+      "title": "Rockstar Targets AI GTA 6 Clones Ahead of 2027 PC Release",
+      "outlet": "Limapagi",
+      "link": "https://news.google.com/rss/articles/CBMiZEFVX3lxTE1nQ0lkbnBKbFdfdkpfWGdYXzBBSnF6QWlrQno5Ri1ISFRJZl9DTVpaMUNzNmplMzBjaEdFWjdIRDYzRGtzc281VmhKTEZndnVHWFp6SlJfOGpuNXAyMWhPZzBkY20?oc=5",
+      "date": "2026-12-11T03:54:17.000Z",
+      "via": "Google News"
+    },
+    {
+      "title": "Rockstar Plans GTA VI PC Release for Q1 2027 Amid AI Clones",
+      "outlet": "BeritaJejaring.co.id",
+      "link": "https://news.google.com/rss/articles/CBMid0FVX3lxTFBuVGdTMHBpZm5VbXBlWlo1SEE5S3dLckx6LW05VWxoQjM2VWdTTmE4T0ZnZ0NpZi1tLUJxTjR0WElQXzYzMUVpY0F2eGxwbjBDY01WbFRIS3BtNTdCWFN5Q2JMaEZhSDJHSld3M0NQNEpGYUI0dXJz?oc=5",
+      "date": "2026-12-11T03:49:07.000Z",
+      "via": "Google News"
+    },
+    {
+      "title": "GitHub cheers a GTA 6-linked PS5 emulator, then hits delete, Kotaku reports",
+      "outlet": "Digg",
+      "link": "https://news.google.com/rss/articles/CBMiR0FVX3lxTFB1SjhxbGdOM21FMzZBTWFpOUpUV3VGd2xaN2JFMUtsdE9vY0piU2JRSUR5dTM2RU1mOHJnSzFKMUFzTmwyTzdB?oc=5",
+      "date": "2026-12-11T00:47:47.000Z",
+      "via": "Google News"
+    },
     {
       "title": "GTA 6 Leads Game Awards 2026 as KOTOR Remake Details Leak",
       "outlet": "Peradaban.id",
@@ -12671,10 +12713,24 @@
       "via": "Google News"
     },
     {
+      "title": "GTA 6 radio host rejected songs for his station because he actually “hates” the bands",
+      "outlet": "Dexerto",
+      "link": "https://news.google.com/rss/articles/CBMivAFBVV95cUxPZTRqNjhiY25aRmZ5emowMmFodFBvR2VwQm9Rb2JaRnE1amJsb21oSFFRV0pFdGV3dTh5emh6azJlYVRDTnRjVHoyRWZ2XzdROUt5amRTUjhHQ0F2d1NsdEVWRWx0STFLS0V0Zk44QXdvZlRwV0JSaEpfc0dkNkg5c3pFXzhzRFlGczNNajRWWmdzN2ZRNGVqQXN0VkRoZkx6enZjX3dNODlCd3B2Vy1jYnZLSm9rQi16TVVXTg?oc=5",
+      "date": "2026-12-10T18:37:04.000Z",
+      "via": "Google News"
+    },
+    {
       "title": "GTA 6 Online Report Leaks Multiplayer Release Date Window",
       "outlet": "PlayStation LifeStyle",
       "link": "https://news.google.com/rss/articles/CBMingFBVV95cUxPVkhYMHlHbDhNVTU3VVhDdkhRNkFmSnZFNjd2QW0zYndOcFpSbjVocVJ1V2F2bFI5T0JOS1dYOXQtQ3BQc1N3NEk2SFFDTVJ0TlZIT3Y0cDVmeFFwcEFOYXhrNDZDMmdZYjA3RmZyS1hzZW9yRHZRazluc19CaVVNWHdCaENWSmVZX083Z0ZRRHRWd0pJbzBoYkdNVXVmd9IBowFBVV95cUxQMkhMdy13dFY4dFhZRjNZSEZsXzZvWjN0SHhqUTFKdXFkNXJnYnFoS25RRDRHR3dQc3BRQmViTU4tWGw1LXpRbE80Y2gxY3htaE9zNmdlLUVXNVdPb3BySm91TGY3THlsT1J4b3lJWjhMaElaYVVNZUg1YjRBVjNEcjNMMGJPRzhkNkFSZ3RyM2N2UU1JbFJXNHdlMVJCd3cwWUNZ?oc=5",
       "date": "2026-12-10T17:16:10.000Z",
+      "via": "Google News"
+    },
+    {
+      "title": "GTA 6 Online Mode Release Window Leak Confirms We're In For A Long Wait",
+      "outlet": "IMDb",
+      "link": "https://news.google.com/rss/articles/CBMiTkFVX3lxTE11OG9MMUlPUWk1NkczUG1PWjRZV0ZsUHZZUS1ocktVVkxfWEp0REszdDdZbW16eDBTYWl0UTh4V1pQMG5kdzI3NXdmeUc4UQ?oc=5",
+      "date": "2026-12-10T16:19:54.000Z",
       "via": "Google News"
     },
     {
@@ -12699,13 +12755,6 @@
       "via": "Google News"
     },
     {
-      "title": "GTA 6 Online Mode Release Window Leak Confirms We're In For A Long Wait",
-      "outlet": "IMDb",
-      "link": "https://news.google.com/rss/articles/CBMiZ0FVX3lxTE1XNUpnUEJielE0WkZldHZDb0tpNDFrU2pmN2Y1dUZJck9CTkl6U1FUMjVKM2tiWGJ4MWh6bmR3UGZGQ0luSnRnM2RmM182emtFcF9qRzNId1hfUXg1YUFmUVM0R3F6ZFE?oc=5",
-      "date": "2026-12-10T13:44:19.000Z",
-      "via": "Google News"
-    },
-    {
       "title": "A leak points to another release date for GTA 6 Online: Is Rockstar losing its way in development?",
       "outlet": "MARCA",
       "link": "https://news.google.com/rss/articles/CBMi6wFBVV95cUxPYm5mTmFCLWJZUTdQMVhiUjJuYzJrVHNLZ1pmLVVxNlB1UEhKUWZJVHVkZGt6QjBaZW5kUmFMdGQwaHZCYnozbzlqdjNuN21wQ3I0SmdsVDhzcHo4eWpFaThvNDExamlRS01sRWdwZENxVUZKb0xOYk5PMTlIN2RCNGgyWGZNSkhYb1I0T1ZVU3NuOXJidXJHMVZ5QjlTbjloUTUwMFBiNllhWVN3RURGMHJ0a1NnQno3WGlkVk1MWVBoemZQMGZCdjhsUmQxWGNvd2ptRVhqbl84WFhFWmUydkJSUmpyRlNIZ0hn0gHrAUFVX3lxTE4tMjZXSnpLSjBqUEdiTU5nVUl0MmNOOFZ5VDlDdzRpbU9ieGh2VEZ2RElRYTI3eWFIOUFJX3UtajVycm94Q2hJclBrZmhnbjcySHQ3Y3I1UzZaTXFhaWhUYjlVTms5YzBhVEdfR0hUWV84RDJqWG96SHJhUzYxdVktclFFaHFTYWNIc2p1S0QzcjhMMTZYVmFGNWlRdHhmRGp5WndRYTZMNXJDSmNfSFZfMmc5N0ROZ1ZfVXJIR0xhUEhlNy1FV2xCb042Z19WcjI4UUlhaENCM0twLXZsMVB4VFN1amVIRF9wN1U?oc=5",
@@ -12717,13 +12766,6 @@
       "outlet": "Forbes",
       "link": "https://news.google.com/rss/articles/CBMiugFBVV95cUxPY3FpbGUyR0lGblFVOW5zZ3JSNzlzY2Y2YXJfY1NKMnZ5cXpDWHg4Ylo5SlBiNVRXc1BCb3ZNS1FRMjRBYkw5T0twZDJVN1BfSTFJclJqQUR3ajFlc2M3SVZxNk9veGRsMGRKYkl6bXQ1V3dpSTJRSVFhYXYtYTFySm5rT2FmcFhIQjZQRzFpbk9tQ25DRkI2S1FLX0xYREhfc2R5SzhjanF6b1dtTUR6dnZjNGcwUDRpNXc?oc=5",
       "date": "2026-12-10T13:07:30.000Z",
-      "via": "Google News"
-    },
-    {
-      "title": "GitHub cheers a GTA 6-linked PS5 emulator, then hits delete, Kotaku reports",
-      "outlet": "Digg",
-      "link": "https://news.google.com/rss/articles/CBMiR0FVX3lxTFB1SjhxbGdOM21FMzZBTWFpOUpUV3VGd2xaN2JFMUtsdE9vY0piU2JRSUR5dTM2RU1mOHJnSzFKMUFzTmwyTzdB?oc=5",
-      "date": "2026-12-10T12:30:35.000Z",
       "via": "Google News"
     },
     {
@@ -12753,6 +12795,13 @@
       "link": "https://www.techjuice.pk/new-rockstar-steamdb-updates-spark-speculation-about-gta-6-pc-release/",
       "date": "2026-12-10T09:17:00.000Z",
       "via": "Bing News"
+    },
+    {
+      "title": "Removal of Project Leonida - GTA 6 PC port and preservation",
+      "outlet": "virus.hr",
+      "link": "https://news.google.com/rss/articles/CBMijwFBVV95cUxNMy1GZTBkV3pSREdpalI5eEViTFpwS1k1MTB3QXpCbF9neFhEVVZmSzUweVZhVDU3RWVkbE9ZVy1MYnE4UGkwWnFNRnZSdzdhU3puYno0RUYwaGFDUmxDRnQ5QXk3YXJpazhvVDRtekdxTl90Q0d2TXRVLUdjNmVPVjBWanR6eXFQQzA5eVRNTQ?oc=5",
+      "date": "2026-12-10T09:00:00.000Z",
+      "via": "Google News"
     },
     {
       "title": "GTA 6 Online Launch Timeline Leaked: Here Is When It May Launch In India",
@@ -12822,34 +12871,6 @@
       "outlet": "OpenCritic",
       "link": "https://news.google.com/rss/articles/CBMipAFBVV95cUxOZEIzUGRUYl90QlgwMGIyTFJicm51NU9tUWZaLTZsWUJZNVl2YmNpdVRWX0lZeXFnN1lWV1E3MkdvYXpPc2FWZV9raGNsdUVkNDlZWWZOU0FldW1KWGlYa3lGUnhxbWVKZnlEOEdkdUVuQmROUmZUaGNva09VV2swSUlVRU1HaGthSnJfQmVGa21MLUZmcjNob1F1X3JPZUg0TktjVQ?oc=5",
       "date": "2026-12-10T04:10:01.000Z",
-      "via": "Google News"
-    },
-    {
-      "title": "GTA 6 PC Release: Rockstar SteamDB Listings Spark Talk",
-      "outlet": "destroy all fanboys!",
-      "link": "https://news.google.com/rss/articles/CBMiiwFBVV95cUxQSTMtbnpmeG5rRml1eExVYzBUcmxUUmxFcnhkUU9vVGZfbl9SaUlmaVBBRFRHUWFGUURRUHc5a0Q5aGtmem81UHFUcVdRVGNvWEluVEhvN3Vvc2xzN3JVcWk3dlNnNktUemYteWphLXVSUnEyVDdsSzJsSnRxUmtWX1AwZXFvMVFFTGNr?oc=5",
-      "date": "2026-12-10T03:47:23.000Z",
-      "via": "Google News"
-    },
-    {
-      "title": "Buzz builds over when the PC version of Grand Theft Auto 6 will arrive (TTWO:NASDAQ)",
-      "outlet": "Seeking Alpha",
-      "link": "https://news.google.com/rss/articles/CBMirAFBVV95cUxOM19zM2ozdFl6eDZ5ZEF4U0t2eklLTmNOVlBhbkRKTmtfNkRXNDZybXNqX0RraWVkcTY1NHZObVU1dlZHOHk4dUFGVENYbFNMOVNHdjZndC1CY3NjTTNTeU91NDc1Ml9IbjFrZkhIRFJpUzZYM0VkSHN5a2dXREFIUzYwRjlieWlNcWRYZndYdFZNUmpZVVpmSm9MSkpCelltUFlHQi1qcFoybUNC?oc=5",
-      "date": "2026-12-09T22:53:54.000Z",
-      "via": "Google News"
-    },
-    {
-      "title": "GTA 6 Online Reportedly Not Ready, Targets Summer 2027",
-      "outlet": "TechPowerUp",
-      "link": "https://news.google.com/rss/articles/CBMikgFBVV95cUxOeTN6QmVDdFJtd09ydUtCalpFMW9UTDFmU2d5SnMtYUVEczNpX1NZLTdsVlB1dVdUV1ppWVZxeFJ0VDluX0Y5SWhTQlVvbnBCdmhBVkRUOUNKUGJDaE9faTlLZU9oM2FTMTluYzdyczdoRmMzVXV4Y0Z2NWwyMHZ6bXlvYTIwWTFmQ203ejdnYmxKQdIBlwFBVV95cUxQdXlPdzBuVS13UVVqMnRiRHFQdlAtMF92cVkxX3VRd1FSamdCbHE2VU80MGs4eFByN1NNTUxrc0RoWHRYY2xVMkdhSEZwVy10U0lpSHUyTGFyYnl4b1hhNFlhcFVkTE5rYmgyMEwzVVdTd3hMTHdreFBMMFlVWG5JWi1tV1FaN1JYaEJ5OEFDb0RRMXBkcW13?oc=5",
-      "date": "2026-12-09T22:48:04.000Z",
-      "via": "Google News"
-    },
-    {
-      "title": "Does the New GTA 6 PC Report Back Up the Q1 2027 Release Window?",
-      "outlet": "GTA BOOM",
-      "link": "https://news.google.com/rss/articles/CBMivAFBVV95cUxQd25sSVl2NTBSV3kxQ3hzTlRPWk5QbEpDUUcxLTFTZUpXQmZxVVIzbVZ5M3dLRFJ6SDVSSFIxeW16NmZzOWZWSkowZU1XV1Zwd0U3dUlJaEwydDR2ZHJ4N3dWT2xDSFJ0OGwxN21abjgwOUQ4aHZBUEJjOVliWGxHUUxSdVdGTW5HWGJQd2x4TUs4d0dPZFl2Vkl0azhJa3ZVREt2aGFPZUhpOGdxMWo4UGh5SkJiUGZWR1k3Yw?oc=5",
-      "date": "2026-12-09T20:53:15.000Z",
       "via": "Google News"
     }
   ],
