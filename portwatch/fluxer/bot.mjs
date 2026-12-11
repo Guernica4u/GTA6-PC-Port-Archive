@@ -22,6 +22,8 @@
 //  - Banned words staff add with !banword (removed + a warning) or !censor (removed only), !unbanword and
 //    !bannedwords: kept in the Lab database, read every 2 minutes.
 //  - Developer role claims: !claim lead-dev|mod-dev posts a ticket for staff, who !approve or !deny it.
+//  - Modmail (modmail.mjs): a DM to the bot that isn't a command opens a ticket channel only staff see, and any
+//    moderator answers there; !close ends it with a transcript in #modmail-log. !tickets, !contact <@user>.
 //  - Staff commands: !open, !hold, !reject, !retire, !mod, !modcat, !untrust, !trust, !grant, !verify, !warn, !warnings,
 //    !clearwarns, !mute, !unmute, !banword, !censor, !unbanword, !bannedwords, !claims, !approve, !deny, !revoke, !moddev.
 //
@@ -33,13 +35,15 @@
 // (default: the channel named "results"), LAB_CLAIMS_CHANNEL (default: "role-claims"), LEAD_DEV_ROLE_ID,
 // MOD_DEV_ROLE_ID (default: the roles named "Lead Dev" and "Mod Dev"), LAB_BOTCMD_CHANNEL
 // (commands are answered only there and in DMs, staff excepted, so busy chat channels stay readable), and the
-// automod's (see automod.mjs): ANTHROPIC_API_KEY, AUTOMOD_DAILY_USD, LAB_RULES_CHANNEL, LAB_AUTOMOD_NOTES_CHANNEL.
+// automod's (see automod.mjs): ANTHROPIC_API_KEY, AUTOMOD_DAILY_USD, LAB_RULES_CHANNEL, LAB_AUTOMOD_NOTES_CHANNEL,
+// and modmail's (see modmail.mjs): LAB_MODMAIL_CATEGORY, LAB_MODMAIL_LOG, LAB_MODMAIL_PING.
 //
 // Fluxer's gateway is documented as Discord-like (docs.fluxer.com/gateway). The op codes below are
 // Discord's (0 dispatch, 1 heartbeat, 2 identify, 6 resume, 7 reconnect, 9 invalid session, 10 hello,
 // 11 ack); check them against the docs on first run, it logs every op it doesn't know.
 
 import { createAutomod } from './automod.mjs';
+import { createModmail } from './modmail.mjs';
 
 const env = process.env;
 const API = (env.FLUXER_API || 'https://fluxer.com/api/v1').replace(/\/$/, '');
@@ -66,6 +70,7 @@ const HELP = [
   'Never post or ask for download links, game files or executables: they\'re deleted and count as a warning (every third warning mutes you). Copies of builds are a common way to spread malware.',
   'Links unlock at Trusted Tester.',
   'Got a warning you think was a mistake? DM the bot `!appeal <case> <what you meant>` within 48 hours.',
+  'Need a moderator? DM the bot a message (not a command): it goes to the whole staff team as a ticket, and their answers come back to you there.',
 ].join('\n');
 // Most testers have 1440p or 1080p screens (#evidence, 2026-11-30: ~90% of screenshots), which can't output
 // 4K without driver supersampling. The same steps are on the Lab's report form under "No 4K screen?".
@@ -491,6 +496,7 @@ async function command(msg, member) {
     }
   }
   if (!staff) return;
+  if (await modmail.command(msg, cmd.toLowerCase(), args, reply)) return;
   // Staff only. Each one calls the Lab API with the admin token.
   const act = (body, done) => lab('/admin/action', { method: 'POST', body: JSON.stringify(body) }).then(() => reply(done)).catch((e) => reply(`Failed: ${e.message}`));
   const user = (s) => String(s || '').replace(/\D/g, '');
@@ -600,7 +606,7 @@ async function command(msg, member) {
       try { await mute(uid, null); } catch (e) { return reply(`Failed: ${e.message}`); }
       return reply('Unmuted.');
     }
-    case '!staffhelp': return reply('`!open <id> <owner/repo or -> <name>` · `!hold <id>` · `!reject <id>` · `!retire <id>` · `!mod <id> <list|hold|reject|wait>` · `!moddev <mod id> <@user> [remove|clear]` · `!modcat <id> <category> [more…]` · `!untrust <@user>` · `!trust <@user>` · `!grant <@user> <tester|trusted|veteran|lead|none>` · `!verify <reportId>` · `!delreport <reportId>`\nModeration: `!labban <@user> [reason]` · `!labunban <@user>` (the Lab site; a Fluxer ban also bans there) · `!warn <@user> <reason>` · `!warnings <@user>` · `!clearwarns <@user>` · `!mute <@user> [hours] [reason]` · `!unmute <@user>`\nBanned words: `!banword <word>` (removed + a warning) · `!censor <word>` (removed, no warning) · `!unbanword <word>` · `!bannedwords` (sent by DM). Whole words only; `word*` or `*word` also catches longer words. Every third warning in 30 days mutes automatically: 1 h, then 24 h, then a week.\nDeveloper roles: `!claims` (open tickets) · `!approve <@user> [lead-dev|mod-dev] [note]` · `!deny <@user> [lead-dev|mod-dev] <reason>` · `!revoke <@user> <lead-dev|mod-dev> [reason]`\nAutomod: `!automod` (what it did today and what it costs) · `!automod test <message>` (what the AI would do with it) · `!automod reload` (re-read #rules and #automod-notes now; edits there apply by themselves within seconds) · `!automod pause` / `resume` (the AI only) · `!case <id>` · `!undo <id>`, or react ↩️ on the case in #mod-log. Write extra guidance for the AI in #automod-notes, e.g. "Asking when a build will be playable is fine."');
+    case '!staffhelp': return reply('`!open <id> <owner/repo or -> <name>` · `!hold <id>` · `!reject <id>` · `!retire <id>` · `!mod <id> <list|hold|reject|wait>` · `!moddev <mod id> <@user> [remove|clear]` · `!modcat <id> <category> [more…]` · `!untrust <@user>` · `!trust <@user>` · `!grant <@user> <tester|trusted|veteran|lead|none>` · `!verify <reportId>` · `!delreport <reportId>`\nModeration: `!labban <@user> [reason]` · `!labunban <@user>` (the Lab site; a Fluxer ban also bans there) · `!warn <@user> <reason>` · `!warnings <@user>` · `!clearwarns <@user>` · `!mute <@user> [hours] [reason]` · `!unmute <@user>`\nBanned words: `!banword <word>` (removed + a warning) · `!censor <word>` (removed, no warning) · `!unbanword <word>` · `!bannedwords` (sent by DM). Whole words only; `word*` or `*word` also catches longer words. Every third warning in 30 days mutes automatically: 1 h, then 24 h, then a week.\nDeveloper roles: `!claims` (open tickets) · `!approve <@user> [lead-dev|mod-dev] [note]` · `!deny <@user> [lead-dev|mod-dev] <reason>` · `!revoke <@user> <lead-dev|mod-dev> [reason]`\nModmail: in a ticket channel, plain messages go to the member by DM under your name · `!anon <text>` as "PortWatch staff" · `// note` stays with staff · `!close [reason]` (transcript to #modmail-log). Anywhere: `!tickets` · `!contact <@user> [message]`\nAutomod: `!automod` (what it did today and what it costs) · `!automod test <message>` (what the AI would do with it) · `!automod reload` (re-read #rules and #automod-notes now; edits there apply by themselves within seconds) · `!automod pause` / `resume` (the AI only) · `!case <id>` · `!undo <id>`, or react ↩️ on the case in #mod-log. Write extra guidance for the AI in #automod-notes, e.g. "Asking when a build will be playable is fine."');
   }
 }
 
@@ -626,6 +632,12 @@ const automod = createAutomod({
   member: (uid) => memberOf({ author: { id: uid } }),
   staffRoles: [...STAFF],
 });
+const modmail = createModmail({
+  env, guildId: GUILD, rest, lab, log, upload,
+  isStaff: (m) => hasRole(m, STAFF),
+  member: (uid) => memberOf({ author: { id: uid } }),
+  staffRoles: [...STAFF],
+});
 
 // In the server, in order: spam behaviour (it sees every message, so copies are counted even when a hard rule takes
 // one), the hard rules, #evidence's screenshot check, commands, and last the AI, which reads whatever is left.
@@ -634,6 +646,8 @@ async function onMessage(msg) {
   const inGuild = msg.guild_id === GUILD;
   const member = inGuild ? await memberOf(msg) : null;
   if (inGuild && !member) return; // couldn't tell who this is: leave the message alone
+  if (inGuild && await modmail.onGuildMessage(msg, member)) return; // staff answering a ticket
+  if (!msg.guild_id && !msg.content?.trim().startsWith('!')) return modmail.onDM(msg); // a DM that isn't a command
   if (inGuild) {
     automod.observe(msg, member);
     const why = verdict(msg, member);
@@ -718,6 +732,7 @@ async function connect() {
         await onMessage(p.d);
       } else if (p.t === 'MESSAGE_UPDATE') { automod.touched(p.d?.channel_id); await onEdit(p.d); }
       else if (p.t === 'MESSAGE_DELETE' || p.t === 'MESSAGE_DELETE_BULK') automod.touched(p.d?.channel_id);
+      else if (p.t === 'CHANNEL_DELETE') modmail.forget(p.d?.id); // a ticket channel deleted by hand
       else if (p.t === 'MESSAGE_REACTION_ADD') await automod.onReaction(p.d); // ↩️ on a case in #mod-log undoes it
       else if (p.t === 'GUILD_MEMBER_ADD') await onMemberAdd(p.d);
       // A ban on Fluxer goes on the Lab's ban list at once, so they can't send anything on the site either
@@ -811,6 +826,14 @@ function boardEmbed(lb, { title = BOARD_TITLE, footer = 'Your points: !me in #bo
     footer: { text: footer },
     timestamp: at.toISOString(),
   };
+}
+// A message with one text file (modmail transcripts), Discord-style multipart. Direct only: the Lab route takes JSON.
+async function upload(channelId, content, filename, text) {
+  const fd = new FormData();
+  fd.append('payload_json', JSON.stringify({ content, allowed_mentions: { parse: [] }, attachments: [{ id: 0, filename }] }));
+  fd.append('files[0]', new Blob([text], { type: 'text/plain' }), filename);
+  const res = await fetch(`${apiBase}/channels/${channelId}/messages`, { method: 'POST', headers: { Authorization: `Bot ${TOKEN}`, 'User-Agent': 'PortWatchLabBot (portwatch-vi.xyz, 1.0)' }, body: fd, signal: AbortSignal.timeout(30000) });
+  if (!res.ok) throw new Error(`upload → ${res.status} ${(await res.text().catch(() => '')).slice(0, 200)}`);
 }
 const sendEmbed = (channelId, embed) => rest(`/channels/${channelId}/messages`, { method: 'POST', body: JSON.stringify({ embeds: [embed], allowed_mentions: { parse: [] } }) });
 const newestFirst = (a, b) => (BigInt(b.id) > BigInt(a.id) ? 1 : -1);

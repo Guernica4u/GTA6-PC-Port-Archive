@@ -49,6 +49,9 @@ Use `profile = classic`, `profile = modern` or `profile = custom` in `controls.i
 
 ### Vehicle Controls
 - **Keyboard driving** (on by default in Classic PC, configurable with `keyboard_driving` in `controls.ini`). At the wheel, `W` / `S` are gas / brake, `A` / `D` steer, `Space` is the handbrake, and `Shift` / `Ctrl` lean.
+  - **The handbrake key** is `handbrake` in `controls.ini` (default `SPACE`). In a car or on a bike it sends pad **A** and nothing else. On a boat, and in the Cinematic Camera, it keeps its on-foot button. Set `handbrake = N` (any free key) to keep the on-foot button of `Space` in cars as well.
+  - **Which button `Space` sends** depends on the layout: in Classic PC `sprint = SPACE` is **A**; in Modern PC, and in a layout saved from the launcher's Keyboard & Mouse page, `jump = SPACE` is **X**. If a prompt at the wheel shows `Space` in one of those, it asks for X: hold `Space` with `handbrake` on another key. If it shows `Shift`, it asks for A: hold `Enter` or the handbrake key, as `Shift` leans at the wheel.
+  - **Fixed at the wheel, not in `controls.ini`:** `Shift` / `Ctrl` lean, `LMB` is **RB** (the triggers again in the Cinematic Camera), `1`–`4` are the D-pad. Gas, brake, steering, handbrake, horn, radio and headlights follow the file. `F5` puts the on-foot bindings back at the wheel until it is pressed again.
 - **No vehicle camera auto-center** (`vehicle_auto_center = 0`, or `LARP_VEHICLE_AUTO_CENTER=0`): in a vehicle the camera stays where you left it.
 
 - **Horn / radio / headlights** (Classic PC binds `G`, `Q` and `H`). With keyboard driving enabled, these keys sound the horn, open the radio / vehicle menu, and toggle headlights.
@@ -72,6 +75,8 @@ With `LARP_PROMPTS=auto` (the default) key caps are chosen at start when `LARP_C
 ```powershell
 $env:LARP_PROMPTS = 'keys'
 ```
+
+A key cap is the key that sends the prompt's pad button **on foot**, read from `controls.ini` at start. It does not change at the wheel, so the keys in **Vehicle Controls** above that change role there (the handbrake key, `Shift`, `Ctrl`) can be drawn on a prompt they do not answer.
 
 ---
 

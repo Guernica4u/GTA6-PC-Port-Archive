@@ -337,7 +337,7 @@ pub(crate) const CONTROLS: &[ControlMeta] = &[
         key: "handbrake",
         aliases: &[],
         label: "Driving handbrake (A)",
-        about: "Vehicle handbrake when keyboard_driving=1 (yields to X in Cinematic Camera for Auto Drive).",
+        about: "Handbrake on land when keyboard_driving=1. On a boat and in Cinematic Camera the key keeps its on-foot button.",
         default_text: "Space",
     },
     ControlMeta {
@@ -2986,17 +2986,18 @@ fn eval_buttons(
     keys: &[KeyState],
     mb: u32,
     driving: bool,
-    cinematic: bool,
+    handbrake_yields: bool,
     direct_active: bool,
 ) -> u32 {
     // Horn / radio / headlights keys act only at the wheel; their on-foot action stays on foot.
     let in_vehicle = driving;
     // At the wheel Shift / Ctrl lean, and the configurable handbrake key (default
     // Space) acts as Xbox A handbrake instead of its on-foot binding — yielding
-    // back to its on-foot binding (Xbox X) in Cinematic Camera so holding Space
-    // enables/disables Auto Drive as prompted on screen.
+    // back to its on-foot binding in Cinematic Camera (so holding Space
+    // enables/disables Auto Drive as prompted on screen) and on a boat, which
+    // has no handbrake (`handbrake_yields`).
     let lean_key = |vk: u8| matches!(vk, 0x10 | 0x11 | 0xA0..=0xA3);
-    let handbrake_active = driving && !cinematic && cfg.handbrake_vk != 0;
+    let handbrake_active = driving && !handbrake_yields && cfg.handbrake_vk != 0;
     let mut buttons = cfg
         .buttons
         .iter()
@@ -3056,6 +3057,17 @@ fn eval_buttons(
         buttons |= RIGHT_SHOULDER;
     }
     buttons
+}
+
+/// Whether the keyboard drives from `seat` (gas / brake, lean, horn, ...).
+fn drives(keyboard_driving: bool, seat: crate::vehicle::Seat) -> bool {
+    use crate::vehicle::Seat;
+    keyboard_driving && matches!(seat, Seat::Driver | Seat::BoatDriver)
+}
+
+/// Whether the handbrake key keeps its on-foot binding at the wheel.
+fn handbrake_yields(seat: crate::vehicle::Seat, cinematic: bool) -> bool {
+    cinematic || seat == crate::vehicle::Seat::BoatDriver
 }
 
 fn apply_driving_overrides(
@@ -3295,7 +3307,7 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     } else {
         crate::vehicle::Seat::None
     };
-    let driving = crate::vehicle::keyboard_driving() && seat == crate::vehicle::Seat::Driver;
+    let driving = drives(crate::vehicle::keyboard_driving(), seat);
     let flying = cfg.flight.any() && seat == crate::vehicle::Seat::AircraftPilot;
     let flight_mouse = flying && captured && !map_open && FLIGHT_MOUSE.load(Ordering::Relaxed);
 
@@ -3324,7 +3336,7 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     let mut buttons = if flying {
         eval_flight_buttons(&cfg, keys, mb, direct_active)
     } else {
-        eval_buttons(&cfg, keys, mb, driving, cinematic, direct_active)
+        eval_buttons(&cfg, keys, mb, driving, handbrake_yields(seat, cinematic), direct_active)
     };
 
     let wheel = WHEEL_ACCUM.swap(0, Ordering::Relaxed);
@@ -4105,6 +4117,51 @@ mod tests {
         mb_cfg.handbrake_vk = 0x05;
         assert_eq!(eval_buttons(&mb_cfg, &[], MB_X1, false, false, false), LEFT_SHOULDER);
         assert_eq!(eval_buttons(&mb_cfg, &[], MB_X1, true, false, false), A);
+    }
+
+    /// `handbrake = N` in the file frees Space at the wheel: N is the
+    /// handbrake (A) and Space sends what it sends on foot.
+    #[test]
+    fn a_handbrake_key_of_its_own_gives_space_back_at_the_wheel() {
+        let at_wheel = |ini: &str, vk: u8| {
+            eval_buttons(&build_bindings(&parse_ini_text(ini)), &[ks(vk)], 0, true, false, false)
+        };
+        // `jump` is X: without a `handbrake` line Space is the handbrake's A.
+        let launcher = "sprint = SHIFT\njump = SPACE\n";
+        assert_eq!(at_wheel(launcher, 0x20), A);
+        let launcher_n = "sprint = SHIFT\njump = SPACE\nhandbrake = N\n";
+        assert_eq!(at_wheel(launcher_n, 0x20), X);
+        assert_eq!(at_wheel(launcher_n, b'N'), A);
+        // Shift leans at the wheel, so its A is not sent; Enter's always is.
+        assert_eq!(at_wheel(launcher_n, 0x10), 0);
+        assert_eq!(at_wheel(launcher_n, 0x0D), A);
+        // Classic PC: `sprint = SPACE` is A with or without the handbrake.
+        let classic_n = "sprint = SPACE\njump = B\nhandbrake = N\n";
+        assert_eq!(at_wheel(classic_n, 0x20), A);
+        // No handbrake key at all.
+        assert_eq!(at_wheel("jump = SPACE\nhandbrake = none\n", 0x20), X);
+    }
+
+    /// Space by seat, as `mnk_pad` works it out: the handbrake (A) in a car
+    /// only with keyboard driving on; on foot and on a boat, its own button (X).
+    #[test]
+    fn the_handbrake_key_keeps_its_on_foot_button_on_a_boat() {
+        use crate::vehicle::Seat;
+        let cfg = default_bindings();
+        let space = |keyboard_driving: bool, seat: Seat, cinematic: bool| {
+            let driving = drives(keyboard_driving, seat);
+            eval_buttons(&cfg, &[ks(0x20)], 0, driving, handbrake_yields(seat, cinematic), false)
+        };
+        assert_eq!(space(true, Seat::Driver, false), A);
+        assert_eq!(space(true, Seat::Driver, true), X);
+        assert_eq!(space(false, Seat::Driver, false), X);
+        for on in [true, false] {
+            assert_eq!(space(on, Seat::BoatDriver, false), X);
+            assert_eq!(space(on, Seat::None, false), X);
+            assert_eq!(space(on, Seat::Passenger, false), X);
+        }
+        // A boat is still driven with the keyboard.
+        assert!(drives(true, Seat::BoatDriver) && !drives(true, Seat::AircraftPilot));
     }
 
     #[test]
