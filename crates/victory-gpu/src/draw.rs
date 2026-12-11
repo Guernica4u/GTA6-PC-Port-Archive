@@ -4078,21 +4078,71 @@ impl State {
                 return;
             }
         }
-        // Fast path for exact decoration bakes (`Picks::These`): flip any
-        // already-completed upload-ahead slots non-blockingly and check if all
-        // sampled slots are already shown & up to date. Avoids blocking every
-        // bake draw on `texture_pass_here()` and `ahead::wait_idle()` (waiting
-        // for unrelated world texture uploads) when this draw's own slots are
-        // ready — which previously stacked up to 100+ ms inside a single list.
+        // Fast path for exact decoration bakes (`Picks::These`): `bake::named()`
+        // scrapes every 32-bit word `< heap.count()` (including `0u32`, small
+        // ints, and buffer SRV/CBV slots), so non-texture slots must be ignored
+        // here — otherwise `texture_slot_made_from` returns `false` on `0u32`
+        // and defeats the fast path on nearly every bake draw.
+        let is_title_texture = |h: u64| -> bool {
+            match crate::descriptor::view(h) {
+                Some(View::Placed(false, resource, _)) if resource[0] != 1 => true,
+                Some(View::Shader(object, _)) if object != 0 && crate::resource::title_fills(object as This) => true,
+                _ => false,
+            }
+        };
         let slots_ready = |slots: &[u32]| {
-            slots.iter().all(|&s| heap.handle(s).is_some_and(|h| host.texture_slot_made_from(s, h)))
+            slots.iter().all(|&s| match heap.handle(s) {
+                None => true,
+                Some(h) => host.texture_slot_made_from(s, h) || !is_title_texture(h),
+            })
+        };
+        let pending_serials = |slots: &[u32]| -> Vec<u64> {
+            slots
+                .iter()
+                .filter_map(|&s| {
+                    let h = heap.handle(s)?;
+                    if host.texture_slot_made_from(s, h) {
+                        return None;
+                    }
+                    let texture = match crate::descriptor::view(h)? {
+                        View::Placed(false, resource, desc) if resource[0] != 1 => {
+                            let address = u64::from(desc[10]) | (u64::from(desc[11]) << 32);
+                            crate::resource::placed_known(address, &resource)?
+                        }
+                        View::Shader(object, _)
+                            if object != 0 && crate::resource::title_fills(object as This) =>
+                        {
+                            object as This
+                        }
+                        _ => return None,
+                    };
+                    crate::resource::made_copy(texture).map(|c| c.serial)
+                })
+                .collect()
         };
         if let crate::bake::Picks::These(ref slots, _) = picks {
             host.texture_slots_flip();
-            if slots_ready(slots)
+            let mut ready_now = slots_ready(slots)
                 && host.texture_slots_due_of(slots, frame + BAKE_AHEAD[0]).is_empty()
-                && !host.texture_news_touches_slots(slots)
-            {
+                && !host.texture_news_touches_slots(slots);
+            // If only our own in-flight upload-ahead serials are missing,
+            // promote and wait for them BEFORE taking `TEXTURE_PASS.lock()` so
+            // we never stall behind unrelated world texture uploads.
+            if !ready_now && aside && bake {
+                let serials = pending_serials(slots);
+                if !serials.is_empty() {
+                    let until = began + std::time::Duration::from_millis(budget.0);
+                    let landed = crate::texture::ahead::wait_for_serials(&serials, until);
+                    host.texture_slots_flip();
+                    if !landed {
+                        once!("a draw of the title's decoration bake went on before every upload ahead had landed");
+                    }
+                    ready_now = slots_ready(slots)
+                        && host.texture_slots_due_of(slots, frame + BAKE_AHEAD[0]).is_empty()
+                        && !host.texture_news_touches_slots(slots);
+                }
+            }
+            if ready_now {
                 if let crate::bake::Picks::These(_, read) = picks {
                     list.defer_host(move || crate::bake::submitted(&read));
                 }
@@ -4116,28 +4166,7 @@ impl State {
             host.texture_slots_flip();
             match &picks {
                 crate::bake::Picks::These(slots, _) => {
-                    let serials: Vec<u64> = slots
-                        .iter()
-                        .filter_map(|&s| {
-                            let h = heap.handle(s)?;
-                            if host.texture_slot_made_from(s, h) {
-                                return None;
-                            }
-                            let texture = match crate::descriptor::view(h)? {
-                                View::Placed(false, resource, desc) if resource[0] != 1 => {
-                                    let address = u64::from(desc[10]) | (u64::from(desc[11]) << 32);
-                                    crate::resource::placed_known(address, &resource)?
-                                }
-                                View::Shader(object, _)
-                                    if object != 0 && crate::resource::title_fills(object as This) =>
-                                {
-                                    object as This
-                                }
-                                _ => return None,
-                            };
-                            crate::resource::made_copy(texture).map(|c| c.serial)
-                        })
-                        .collect();
+                    let serials = pending_serials(slots);
                     if !serials.is_empty() {
                         let until = began + std::time::Duration::from_millis(budget.0);
                         let landed = crate::texture::ahead::wait_for_serials(&serials, until);
@@ -7674,7 +7703,7 @@ impl State {
                 Some(f)
             } else if n < 32 {
                 const SLAB: u32 = 32;
-                if let Some(slab_first) = Self::take_dynamic(host, SLAB) {
+                if let Some(slab_first) = host.dynamic(SLAB) {
                     self.dynamic.push((heap_ptr, slab_first, SLAB));
                     if holds && crate::descriptor::host::null_released() {
                         self.nulled.push((heap_ptr, slab_first, SLAB));

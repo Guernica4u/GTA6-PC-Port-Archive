@@ -1231,6 +1231,10 @@ pub(crate) struct HostTexture {
     /// Pool block index cached once at creation (`None` for committed/reserved
     /// textures), avoiding 100k+ global `WHERE` mutex lookups during sweeps.
     block: Option<usize>,
+    /// Whether this resource was placed in either texture pool (`TEXTURES` or
+    /// `SMALL_TEXTURES`), cached once at creation so upload barrier recording
+    /// on `victory-submit` never locks `pool::WHERE` / `SMALL_WHERE`.
+    pub(crate) pooled: bool,
     /// Set when `let_go_idle` hands this copy to `host::retire` so `Drop`
     /// decrements [`RETIRED_TEXTURE_BYTES`].
     retired_counted: std::sync::atomic::AtomicBool,
@@ -2031,6 +2035,7 @@ fn reclaim_unmapped_placed() {
     const UNMAPPED_IDLE_MS: u64 = 250;
     const UNMAPPED_IDLE_FRAMES: u64 = 4;
     const MAX_RECLAIM_US: u128 = 1_500;
+    const MAX_RECLAIM_PER_TICK: u64 = 256;
     const MAX_DEFERRED: usize = 8_192;
     const INITIAL_RETRIES: u8 = 16;
 
@@ -2068,6 +2073,7 @@ fn reclaim_unmapped_placed() {
         .collect();
     let mut prune_index: Vec<(u64, usize)> = Vec::new();
     let mut keep_deferred: Vec<(u64, usize, u8)> = Vec::new();
+    let mut to_retire: Vec<std::sync::Arc<HostTexture>> = Vec::new();
     let (mut went, mut bytes, mut first) = (0u64, 0u64, None);
     let mut looked = 0usize;
     let began = std::time::Instant::now();
@@ -2081,7 +2087,9 @@ fn reclaim_unmapped_placed() {
         &candidates,
         |&(_, _, at, _)| at,
         |&(idx, va, at, tries)| {
-            if looked > 0 && (looked & 15) == 0 && began.elapsed().as_micros() >= MAX_RECLAIM_US {
+            if went >= MAX_RECLAIM_PER_TICK
+                || (looked > 0 && (looked & 15) == 0 && began.elapsed().as_micros() >= MAX_RECLAIM_US)
+            {
                 stopped_at = Some(idx);
                 return false;
             }
@@ -2158,12 +2166,15 @@ fn reclaim_unmapped_placed() {
                 if !host.retired_counted.swap(true, Relaxed) {
                     RETIRED_TEXTURE_BYTES.fetch_add(host.bytes, Relaxed);
                 }
-                crate::host::retire(host);
+                to_retire.push(host);
                 prune_index.push((va, at));
             }
             true
         },
     );
+    for host in to_retire {
+        crate::host::retire(host);
+    }
 
     // Re-queue any candidates not visited due to the 1.5 ms time budget.
     if let Some(from_idx) = stopped_at {
@@ -3915,7 +3926,10 @@ pub(crate) fn let_go_idle() {
             let pool = crate::pool::usage();
             let kept = crate::shadow::card_room_kept() + targets_room_kept();
             let percent = crate::vram::target_percent();
-            let pending = pool.pending.saturating_add(RETIRED_TEXTURE_BYTES.load(Relaxed));
+            let pending = pool
+                .pending
+                .saturating_add(pool.resting_partial)
+                .saturating_add(RETIRED_TEXTURE_BYTES.load(Relaxed));
             let mut plan = crate::vram::plan(budget, used, pool.usable, kept, pending, percent);
             if !plan.drain
                 && crate::vram::evacuate_on()
@@ -4099,8 +4113,19 @@ pub(crate) fn let_go_idle() {
     let from = if part == PART { FROM.load(Relaxed) } else { 0 };
     let mut looked = 0;
     let began = std::time::Instant::now();
-    let max_evict_per_tick: u64 = if drain { 4096 } else { 512 };
-    let max_sweep_us: u128 = if drain { 10_000 } else { 1_500 };
+    let high_pressure = memory.is_some_and(|[budget, used, ..]| {
+        budget > 0 && u128::from(used) * 100 >= u128::from(budget) * 90
+    });
+    let max_evict_per_tick: u64 = if drain && high_pressure { 2048 } else { 512 };
+    let max_sweep_us: u128 = if drain && high_pressure {
+        6_000
+    } else if drain {
+        3_000
+    } else {
+        1_500
+    };
+    let mut gone_placed: Vec<(u64, usize)> = Vec::new();
+    let mut to_retire: Vec<std::sync::Arc<HostTexture>> = Vec::new();
     let mut look = |at: usize, gives: Option<u64>| {
         let time_cap = if drain { went > 0 } else { went > 0 || looked >= 256 };
         if given >= most
@@ -4125,7 +4150,9 @@ pub(crate) fn let_go_idle() {
             return true;
         }
         let gone = {
-            let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+            let Ok(mut made) = r.host.made.try_lock() else {
+                return true;
+            };
             let idle = made.as_ref().is_some_and(|(host, _)| {
                 crate::host::long_ago(r.host.used.load(Relaxed), idle_ms, IDLE_FRAMES)
                     && std::sync::Arc::strong_count(host) == 1
@@ -4143,7 +4170,7 @@ pub(crate) fn let_go_idle() {
         };
         if let Some((host, _)) = gone {
             if r.host.placed.load(Relaxed) {
-                note_placed_host_gone(r.data() as u64, at);
+                gone_placed.push((r.data() as u64, at));
             }
             r.host.gone.store(true, Relaxed);
             #[cfg(feature = "diagnostics")]
@@ -4163,7 +4190,7 @@ pub(crate) fn let_go_idle() {
             if !host.retired_counted.swap(true, Relaxed) {
                 RETIRED_TEXTURE_BYTES.fetch_add(host.bytes, Relaxed);
             }
-            crate::host::retire(host);
+            to_retire.push(host);
         }
         true
     };
@@ -4171,6 +4198,12 @@ pub(crate) fn let_go_idle() {
         in_parts(&TEXTURES, &TEXTURES_WANTED, parts, from, part, |at| look(at, None));
     }
     in_parts_of(&TEXTURES, &TEXTURES_WANTED, parts, &by_age, |c| c.0, |&(at, gives)| look(at, gives));
+    for (va, at) in gone_placed {
+        note_placed_host_gone(va, at);
+    }
+    for host in to_retire {
+        crate::host::retire(host);
+    }
     SWEPT_US[0].fetch_add(1, Relaxed);
     SWEPT_US[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
     SWEPT_US[2].fetch_max(began.elapsed().as_micros() as u64, Relaxed);
@@ -4375,6 +4408,7 @@ impl HostTexture {
         let desc = unsafe { texture.GetDesc() };
         let flags = desc.Flags.0 as u32;
         let block = crate::pool::block_of(&texture);
+        let pooled = block.is_some() || crate::pool::is_pooled(&texture);
         HOST_TEXTURES[0].fetch_add(1, Relaxed);
         HOST_TEXTURES[1].fetch_add(bytes, Relaxed);
         HostTexture {
@@ -4398,6 +4432,7 @@ impl HostTexture {
             flags,
             gpu_written: crate::texture::GpuWritten::of(&desc),
             block,
+            pooled,
             retired_counted: std::sync::atomic::AtomicBool::new(false),
             castable_r9g9b9e5: false,
         }
@@ -4435,6 +4470,7 @@ impl HostTexture {
             flags,
             gpu_written: crate::texture::GpuWritten::of(&desc),
             block: None,
+            pooled: false,
             retired_counted: std::sync::atomic::AtomicBool::new(false),
             castable_r9g9b9e5: false,
         }

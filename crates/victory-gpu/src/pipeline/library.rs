@@ -766,6 +766,12 @@ pub(crate) fn trim() {
     {
         return;
     }
+    // Skip working-set trimming when ample physical RAM is free (>= 8 GiB):
+    // unlocking the pipeline library view only forces soft page faults during
+    // later gameplay `LoadPipeline` calls.
+    if crate::host::available_physical_ram().is_some_and(|avail| avail >= (8u64 << 30)) {
+        return;
+    }
     let quiet_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
     if crate::host::now_ms() < LOADED_AT.load(Ordering::Relaxed) + quiet_ms
         || TRIMMED.swap(true, Ordering::Relaxed)
@@ -1109,21 +1115,55 @@ pub(crate) fn pipeline(
 }
 
 /// Writes the library and the early list if pipelines were added since the
-/// last save and `SAVE_EVERY` has passed (or `now`).
+/// last save and `SAVE_EVERY` has passed (or `now`). Periodic (`now == false`)
+/// saves run asynchronously on a lowest-priority thread so they never block
+/// pipeline compile/screen workers or stall `LoadPipeline` / `StorePipeline`
+/// during gameplay.
 pub(crate) fn save(now: bool) {
     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
-    // Every minute instead of every 20 s: serialising a ~1 GB library and
-    // rewriting early/slow lists contends with streaming I/O, and shutdown
-    // always flushes everything (`save(true)`).
-    const SAVE_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
+    static SAVING_BG: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    // Every 3 minutes during gameplay (shutdown always flushes synchronously
+    // with `save(true)`).
+    const SAVE_EVERY: std::time::Duration = std::time::Duration::from_secs(180);
     let (Some(dir), Some(library)) = (DIR.get(), library()) else { return };
-    {
+    if !now {
+        // Fast lock-free check before taking `LAST` or `saving.write()`.
+        if library.added.load(Ordering::Relaxed) == 0 && !USED_CHANGED.load(Ordering::Relaxed) {
+            return;
+        }
         let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-        if !now && last.is_some_and(|t| t.elapsed() < SAVE_EVERY) {
+        if last.is_some_and(|t| t.elapsed() < SAVE_EVERY) {
+            return;
+        }
+        if SAVING_BG.swap(true, Ordering::AcqRel) {
             return;
         }
         *last = Some(std::time::Instant::now());
+        drop(last);
+        let spawned = std::thread::Builder::new()
+            .name("victory-pipe-save".into())
+            .spawn(move || {
+                // SAFETY: lowering our own background saver thread priority.
+                unsafe {
+                    use windows::Win32::System::Threading::*;
+                    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
+                }
+                save_sync(dir, library);
+                SAVING_BG.store(false, Ordering::Release);
+            });
+        if spawned.is_err() {
+            SAVING_BG.store(false, Ordering::Release);
+        }
+        return;
     }
+    {
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        *last = Some(std::time::Instant::now());
+    }
+    save_sync(dir, library);
+}
+
+fn save_sync(dir: &std::path::Path, library: &Library) {
     let _saving = crate::timeline::span("pipeline: save the library and early list");
     if let Err(e) = std::fs::create_dir_all(dir) {
         tracing::warn!(error = %e, "host pipeline library not saved");
@@ -1132,14 +1172,19 @@ pub(crate) fn save(now: bool) {
     let (base_file, base_next) = active_names();
     let (delta_file, delta_next) = delta_names(base_file);
     // When `base` is loaded, only serialize the small `delta` library instead
-    // of rewriting the entire 800 MB – 1.35 GB `base` file every minute.
+    // of rewriting the entire 800 MB – 1.35 GB `base` file every save.
     let (save_file, save_next): (&str, &str) = if library.base.is_some() {
         (&delta_file, &delta_next)
     } else {
         (base_file.as_str(), base_next.as_str())
     };
     let tmp = dir.join(save_file).with_extension("tmp");
-    let bytes = {
+    let bytes = if library.added.load(Ordering::Relaxed) == 0 {
+        if !USED_CHANGED.swap(false, Ordering::Relaxed) {
+            return;
+        }
+        0
+    } else {
         let _all = one_call();
         // No store between asking the size and writing; loads go on.
         let _alone = library.saving.write().unwrap_or_else(|e| e.into_inner());

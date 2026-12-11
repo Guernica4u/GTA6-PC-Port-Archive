@@ -425,10 +425,17 @@ impl CompileBannerState {
     }
 }
 
+static LOG_HITCHES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn log_hitches_on() -> bool {
+    LOG_HITCHES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// The panel of a presenter.
 pub(super) struct Panel {
     log_hitches: bool,
-    previous_present: Option<(Instant, Counters)>,
+    hitch_threshold: Duration,
+    previous_present: Option<(Instant, Counters, [u64; 21])>,
     began: Instant,
     since: Instant,
     frames: u32,
@@ -514,12 +521,23 @@ impl Panel {
 
     pub(super) fn new() -> Panel {
         let now = Instant::now();
+        let log_hitches = crate::switch::on("VICTORY_PANEL_LOG");
+        if log_hitches {
+            LOG_HITCHES.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         Panel {
             began: now,
             since: now,
             frames: 0,
             last: now,
-            log_hitches: crate::switch::on("VICTORY_PANEL_LOG"),
+            log_hitches,
+            hitch_threshold: Duration::from_millis(
+                std::env::var("VICTORY_PANEL_LOG_MS")
+                    .ok()
+                    .and_then(|v| v.trim().parse::<u64>().ok())
+                    .unwrap_or(150)
+                    .max(1),
+            ),
             previous_present: None,
             worst: 0.0,
             before: Counters::default(),
@@ -605,22 +623,75 @@ impl Panel {
         self.sample(host, now, elapsed);
     }
 
+    /// Logs a `SLOW_PRESENT` hitch when `VICTORY_PANEL_LOG=1` even if DXGI
+    /// returned `DXGI_STATUS_OCCLUDED` (zero cost when `log_hitches` is false).
+    pub(super) fn log_present_if_enabled(&mut self, now: Instant) {
+        if self.log_hitches {
+            self.log_present(now);
+        }
+    }
+
     fn log_present(&mut self, now: Instant) {
         let frame = crate::frame::current();
         if input::performance_mark() {
             tracing::info!(target: "victory_gpu::perf", frame, "PLAYER_MARK");
         }
         let counters = Counters::now();
-        if let Some((before, previous)) = self.previous_present.replace((now, counters))
-            && now.saturating_duration_since(before) >= Duration::from_millis(150)
+        let (mapped_us, resident_us, behind_us) = super::hitch_counters_us();
+        let (thin_late_n, thin_late_us) = crate::list::thin::peek().map_or((0, 0), |(_, l)| (l[0], l[1]));
+        let evicted = crate::vram::evicted_now();
+        let (pso_queued, pso_waiting, pso_done) = crate::pipeline::compile_progress();
+        let phases = super::prep_phase_us();
+        let [vp_ns, _, vp_alias_n, vp_here_n] = crate::watch::vp_stats_peek();
+        let present_us = super::present::present_us_total();
+        let [waitable_ns, send_prep_ns, send_exec_ns] = super::send_stage::hitch_counters_ns();
+        let [stood_empty_us, stood_lists_us] = crate::queue::behind_stood_totals_us();
+        let extra = [
+            mapped_us, resident_us, behind_us, thin_late_us, evicted, pso_done,
+            phases[0], phases[1], phases[2], phases[3], phases[4],
+            vp_ns, vp_alias_n, vp_here_n, present_us,
+            waitable_ns, send_prep_ns, send_exec_ns,
+            stood_empty_us, stood_lists_us, pso_queued,
+        ];
+        let _ = thin_late_n;
+        if let Some((before, previous, prev_extra)) = self.previous_present.replace((now, counters, extra))
+            && now.saturating_duration_since(before) >= self.hitch_threshold
         {
             let delta = counters.since(previous, 1.0);
+            let d = |i: usize| {
+                let (was, is) = (prev_extra[i], extra[i]);
+                if is >= was { is - was } else { is }
+            };
             tracing::info!(
                 target: "victory_gpu::perf",
                 frame,
-                interval_ms = now.saturating_duration_since(before).as_secs_f64() * 1e3,
-                submit_work_ms = delta[0] / 1e3,
-                gpu_idle_ms = delta[1] / 1e3,
+                interval_ms = format_args!("{:.1}", now.saturating_duration_since(before).as_secs_f64() * 1e3),
+                submit_work_ms = format_args!("{:.1}", delta[0] / 1e3),
+                ask_ms = format_args!("{:.1}", d(6) as f64 / 1e3),
+                front_ms = format_args!("{:.1}", d(7) as f64 / 1e3),
+                steps_ms = format_args!("{:.1}", d(8) as f64 / 1e3),
+                card_ms = format_args!("{:.1}", d(9) as f64 / 1e3),
+                heaps_ms = format_args!("{:.1}", d(10) as f64 / 1e3),
+                vp_ms = format_args!("{:.1}", d(11) as f64 / 1e6),
+                vp_alias_n = d(12),
+                vp_here_n = d(13),
+                gpu_idle_ms = format_args!("{:.1}", delta[1] / 1e3),
+                behind_us_ms = format_args!("{:.1}", d(2) as f64 / 1e3),
+                present_ms = format_args!("{:.1}", d(14) as f64 / 1e3),
+                waitable_ms = format_args!("{:.1}", d(15) as f64 / 1e6),
+                send_prep_ms = format_args!("{:.1}", d(16) as f64 / 1e6),
+                send_exec_ms = format_args!("{:.1}", d(17) as f64 / 1e6),
+                stood_empty_ms = format_args!("{:.1}", d(18) as f64 / 1e3),
+                stood_lists_ms = format_args!("{:.1}", d(19) as f64 / 1e3),
+                buf_copy_ms = format_args!("{:.1}", delta[2] / 1e3),
+                tex_ms = format_args!("{:.1}", delta[3] / 1e3),
+                thin_late_ms = format_args!("{:.1}", d(3) as f64 / 1e3),
+                mapped_ms = format_args!("{:.1}", d(0) as f64 / 1e3),
+                resident_ms = format_args!("{:.1}", d(1) as f64 / 1e3),
+                evicted = d(4),
+                pso_q = d(20),
+                pso_w = pso_waiting,
+                pso_done = d(5),
                 dropped_draws = delta[4] as u64,
                 "SLOW_PRESENT"
             );

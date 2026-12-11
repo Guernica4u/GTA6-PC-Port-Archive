@@ -27,6 +27,8 @@
 //! or interleaved) are still taken when asked for
 //! (`VICTORY_DSP_CONVOLUTION=samples`) or when a response is not blocks.
 
+use std::sync::{Arc, OnceLock};
+
 /// An in-place iterative radix-2 FFT over split real and imaginary parts.
 pub struct Fft {
     n: usize,
@@ -39,6 +41,17 @@ pub struct Fft {
 }
 
 impl Fft {
+    fn cached(n: usize) -> Arc<Fft> {
+        static FFT_1024: OnceLock<Arc<Fft>> = OnceLock::new();
+        static FFT_2048: OnceLock<Arc<Fft>> = OnceLock::new();
+        static FFT_4096: OnceLock<Arc<Fft>> = OnceLock::new();
+        match n {
+            1024 => FFT_1024.get_or_init(|| Arc::new(Fft::new(1024))).clone(),
+            2048 => FFT_2048.get_or_init(|| Arc::new(Fft::new(2048))).clone(),
+            4096 => FFT_4096.get_or_init(|| Arc::new(Fft::new(4096))).clone(),
+            _ => Arc::new(Fft::new(n)),
+        }
+    }
     pub fn new(n: usize) -> Fft {
         assert!(n.is_power_of_two() && n >= 2);
         let bits = n.trailing_zeros();
@@ -338,8 +351,11 @@ pub struct Analysis {
     pub blocks: Option<(usize, bool, f32)>,
 }
 
-/// Looks at `ir` (`channels` of them) for streams of `p`-frame blocks.
-pub fn analyse(ir: &[f32], channels: usize, p: usize) -> Analysis {
+/// Looks at `ir` (`channels` of them) for streams of `p`-frame blocks,
+/// returning both the summary [`Analysis`] and the decoded [`Taps`] (when any)
+/// so stream activation can construct a [`Convolver`] without running
+/// [`blocks_to_samples`] a second time.
+pub fn analyse_with_taps(ir: &[f32], channels: usize, p: usize) -> (Analysis, Option<Taps>) {
     let blocks = blocks_to_samples(ir, channels, p);
     let table = |i: usize| {
         let block = 2 * p;
@@ -374,13 +390,20 @@ pub fn analyse(ir: &[f32], channels: usize, p: usize) -> Analysis {
     } else {
         None
     };
-    Analysis {
+    let analysis = Analysis {
         finite,
         peak,
         peak_at,
         layout,
-        blocks: blocks.map(|b| (b.blocks, b.reduction, b.mismatch)),
-    }
+        blocks: blocks.as_ref().map(|b| (b.blocks, b.reduction, b.mismatch)),
+    };
+    (analysis, blocks)
+}
+
+/// Looks at `ir` (`channels` of them) for streams of `p`-frame blocks.
+#[cfg(test)]
+pub fn analyse(ir: &[f32], channels: usize, p: usize) -> Analysis {
+    analyse_with_taps(ir, channels, p).0
 }
 
 /// A response read back from blocks.
@@ -406,7 +429,7 @@ pub fn blocks_to_samples(ir: &[f32], channels: usize, p: usize) -> Option<Taps> 
     if p < 2 || !p.is_power_of_two() || per < block || !per.is_multiple_of(block) {
         return None;
     }
-    let fft = Fft::new(n);
+    let fft = Fft::cached(n);
     let (mut re, mut im) = (vec![0.0f32; n], vec![0.0f32; n]);
     let sign = |j: usize| if j.is_multiple_of(2) { 1.0f32 } else { -1.0 };
     let finite = |v: f32| if v.is_finite() { v } else { 0.0 };
@@ -524,7 +547,7 @@ fn looks_planar(ir: &[f32]) -> bool {
 /// One stream's convolution state.
 pub struct Convolver {
     p: usize,
-    fft: Fft,
+    fft: Arc<Fft>,
     /// Stream channels.
     channels: usize,
     /// Partitions per response channel.
@@ -543,6 +566,25 @@ pub struct Convolver {
 }
 
 impl Convolver {
+    /// Constructs a convolver directly from already-decoded [`Taps`], avoiding
+    /// a second [`blocks_to_samples`] pass.
+    pub fn from_taps(
+        taps: Taps,
+        ir_channels: usize,
+        p: usize,
+        channels: usize,
+        max_taps: usize,
+    ) -> Convolver {
+        Convolver::new(
+            &taps.samples,
+            ir_channels,
+            Layout::Samples { planar: true },
+            p,
+            channels,
+            max_taps,
+        )
+    }
+
     /// A convolver of `p`-frame blocks of `channels` channels with `ir`
     /// (`ir_channels` channels laid out as `layout`), keeping at most
     /// `max_taps` taps of each channel.
@@ -555,15 +597,16 @@ impl Convolver {
         max_taps: usize,
     ) -> Convolver {
         let n = 2 * p;
-        let fft = Fft::new(n);
         let bins = p + 1;
         let ir_channels = ir_channels.clamp(1, 2);
         let per_channel = ir.len() / ir_channels;
         let max_parts = max_taps.div_ceil(p).max(1);
         let (mut h_re, mut h_im) = (Vec::new(), Vec::new());
+        let fft;
         let parts;
         match layout {
             Layout::Samples { planar } => {
+                fft = Fft::cached(n);
                 let taps = per_channel.min(max_parts * p);
                 parts = taps.div_ceil(p).max(1);
                 // A truncated response fades out over its last partition.

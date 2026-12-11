@@ -582,10 +582,12 @@ fn resolve_deferred_present(host: &super::Host, ready: &mut ReadyJob) {
                 }
                 dispatch_prefix(host, ready);
             }
+            let wait_began = std::time::Instant::now();
             // SAFETY: live handle from `GetFrameLatencyWaitableObject`, kept alive by `Presenter`.
             unsafe {
                 windows::Win32::System::Threading::WaitForSingleObject(handle, 100);
             }
+            WAITABLE_NS_TOTAL.fetch_add(wait_began.elapsed().as_nanos() as u64, Ordering::Relaxed);
         }
     }
     // SAFETY: `present_worker_wait_idle()` has returned; swap chain is live and idle.
@@ -678,6 +680,18 @@ thread_local! {
 /// their nanoseconds; its waits for the round handed before a step writes a
 /// heap's memory ([`before_heap_write`]) and their nanoseconds.
 static STATS: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+static WAITABLE_NS_TOTAL: AtomicU64 = AtomicU64::new(0);
+static SEND_PREP_NS_TOTAL: AtomicU64 = AtomicU64::new(0);
+static SEND_EXEC_NS_TOTAL: AtomicU64 = AtomicU64::new(0);
+
+/// Monotonic cumulative `(waitable_ns, send_prep_ns, send_exec_ns)` for `SLOW_PRESENT`.
+pub(super) fn hitch_counters_ns() -> [u64; 3] {
+    [
+        WAITABLE_NS_TOTAL.load(Ordering::Relaxed),
+        SEND_PREP_NS_TOTAL.load(Ordering::Relaxed),
+        SEND_EXEC_NS_TOTAL.load(Ordering::Relaxed),
+    ]
+}
 
 fn sends() -> std::sync::MutexGuard<'static, Sends> {
     SENDS.lock().unwrap_or_else(|e| e.into_inner())
@@ -1397,16 +1411,18 @@ fn prepare(
     stage.next("send stage: slots that waited for a texture");
     let making = std::time::Instant::now();
     crate::descriptor::make_waiting_of(made);
-    STATS[2].fetch_add(making.elapsed().as_nanos() as u64, Ordering::Relaxed);
-    // Land copy-queue texture uploads during `prepare()` only when the graphics
-    // queue genuinely has `> 1` batch in flight (never treating `victory-present`
-    // backpressure as headroom), so best-effort anti-pop-in waits never starve
-    // the graphics queue.
+    let make_ns = making.elapsed().as_nanos() as u64;
+    STATS[2].fetch_add(make_ns, Ordering::Relaxed);
+    SEND_PREP_NS_TOTAL.fetch_add(waited.saturating_add(make_ns), Ordering::Relaxed);
+    // Land copy-queue texture uploads during `prepare()` only while the graphics
+    // queue genuinely has `> 1` batch in flight (re-checked every 250 us so
+    // best-effort anti-pop-in waits never starve the graphics queue).
     if ahead_seq > 0 {
-        // SAFETY: monotonic graphics fence query.
-        let gpu_headroom =
-            SENT_FENCE.load(Ordering::Acquire) > unsafe { host.fence.GetCompletedValue() }.saturating_add(1);
-        crate::texture::ahead::land_through_with_headroom(ahead_seq, gpu_headroom);
+        let sent = SENT_FENCE.load(Ordering::Acquire);
+        crate::texture::ahead::land_through_with_headroom(ahead_seq, || {
+            // SAFETY: monotonic graphics fence query.
+            sent > unsafe { host.fence.GetCompletedValue() }.saturating_add(1)
+        });
     }
     ReadyJob {
         queue,
@@ -1457,7 +1473,9 @@ fn dispatch(host: &super::Host, mut ready: ReadyJob) -> Option<super::present_st
     #[cfg(feature = "diagnostics")]
     crate::timeline::sent(sending, value, stamp);
     host.card_sent();
-    STATS[3].fetch_add(sending_began.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    let exec_ns = sending_began.elapsed().as_nanos() as u64;
+    STATS[3].fetch_add(exec_ns, Ordering::Relaxed);
+    SEND_EXEC_NS_TOTAL.fetch_add(exec_ns, Ordering::Relaxed);
     ready.post_present
 }
 

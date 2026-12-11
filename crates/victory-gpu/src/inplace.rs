@@ -497,6 +497,50 @@ pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
     crate::watch::views_mapped(section, offset, len);
 }
 
+/// Batched [`title_memory_view`] for scattered page-table updates: registers
+/// every `(at, len, section, offset)` under a single `VIEWS` write lock and
+/// issues one coalesced [`crate::watch::views_mapped_ranges`] notification
+/// instead of taking `VIEWS` and `GUARDS` once per 64 KiB page.
+pub fn title_memory_views_batch(items: &[(usize, usize, usize, u64)]) {
+    if items.is_empty() {
+        return;
+    }
+    let mut watch_pages: Vec<usize> = Vec::new();
+    {
+        let mut v = views_mut();
+        for &(at, len, section, offset) in items {
+            if let Some(&(bytes, old_section, old_offset)) = v.views.get(&at) {
+                forget_aliases(&v, at, bytes, old_section, old_offset);
+            }
+            v.views.insert(at, (len, section, offset));
+            for k in 0..len.div_ceil(K64) {
+                let page_off = offset + (k * K64) as u64;
+                let shown = v.pages.entry((section, page_off)).or_default();
+                shown.push(at + k * K64);
+                let twice = shown.len() == 2;
+                if shown.len() <= crate::watch::MANY_VIEWS {
+                    watch_pages.extend(shown.iter().copied());
+                }
+                v.pages_twice += usize::from(twice);
+            }
+            forget_aliases(&v, at, len, section, offset);
+        }
+    }
+    if watch_pages.is_empty() {
+        return;
+    }
+    watch_pages.sort_unstable();
+    watch_pages.dedup();
+    let mut runs: Vec<(usize, usize)> = Vec::with_capacity(watch_pages.len());
+    for page in watch_pages {
+        match runs.last_mut() {
+            Some((first, bytes)) if *first + *bytes == page => *bytes += K64,
+            _ => runs.push((page, K64)),
+        }
+    }
+    crate::watch::views_mapped_ranges(runs);
+}
+
 /// What `[at, at + len)` showed is gone ([`crate::title_memory_remapped`]):
 /// the views that touch it are forgotten (the runtime tells again those it
 /// maps anew).

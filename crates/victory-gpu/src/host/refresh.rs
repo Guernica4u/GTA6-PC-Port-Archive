@@ -317,6 +317,14 @@ pub(super) fn split_line(frames: f64) {
 /// spread over the threads kept for the snapshots (`crate::shadow::wide`).
 /// The write-watch journal and the guards are behind their own locks, as
 /// they are for the title's threads.
+fn should_wide_refresh(refreshes: &[(std::sync::Arc<crate::shadow::Shadow>, usize, usize)]) -> bool {
+    if !wide_refresh() || refreshes.len() < 2 {
+        return false;
+    }
+    let bytes: usize = refreshes.iter().map(|r| r.2.saturating_sub(r.1)).sum();
+    (refreshes.len() >= 4 && bytes >= (128 << 10)) || bytes >= (512 << 10)
+}
+
 pub(super) fn wide_refresh() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
@@ -1024,7 +1032,12 @@ impl Batch {
                     max.fetch_max(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
                 }
             });
-            let _soft_preguarded = crate::soft::guard_views_ranges_scoped_inline(&soft_sr);
+            let soft_bytes: usize = soft_sr.iter().map(|&(s, e)| e.saturating_sub(s)).sum();
+            let _soft_preguarded = if soft_sr.len() >= 16 || soft_bytes >= (4 << 20) {
+                crate::soft::guard_views_ranges_scoped(&soft_sr)
+            } else {
+                crate::soft::guard_views_ranges_scoped_inline(&soft_sr)
+            };
             #[cfg(feature = "diagnostics")]
             let before_recull = soft_work.len();
             // Re-cull only spans that were unsettled before guarding (`!check_per_page`
@@ -1299,14 +1312,16 @@ impl Batch {
             return;
         }
         let started = std::time::Instant::now();
-        if self.fills.len() < FEW {
+        let total_bytes: usize = self.fills.iter().map(|f| f.2).sum();
+        if total_bytes < (256 << 10) && (self.fills.len() < FEW || total_bytes < (64 << 10)) {
             for (dst, src, len) in self.fills.drain(..) {
                 copy_mapped(dst as *mut u8, src as *const u8, len, false);
             }
         } else {
             let fills = std::mem::take(&mut self.fills);
-            crate::shadow::wide_each(fills.len().div_ceil(PART), move |i| {
-                for &(dst, src, len) in fills.iter().skip(i * PART).take(PART) {
+            let part = fills.len().div_ceil(8).clamp(1, PART);
+            crate::shadow::wide_each(fills.len().div_ceil(part), move |i| {
+                for &(dst, src, len) in fills.iter().skip(i * part).take(part) {
                     copy_mapped(dst as *mut u8, src as *const u8, len, false);
                 }
             });
@@ -1409,7 +1424,8 @@ impl Batch {
             None
         };
         // Renderer port #6: looked at on the threads beside, below.
-        let beside = light && crate::watch::port_guard_plan() && wide_refresh() && self.refreshes.len() >= 4;
+        let go_wide = should_wide_refresh(&self.refreshes);
+        let beside = light && crate::watch::port_guard_plan() && go_wide;
         if light && self.refreshes.len() <= FEW && !beside {
             let started = std::time::Instant::now();
             #[cfg(feature = "diagnostics")]
@@ -1436,7 +1452,7 @@ impl Batch {
             crate::watch::ask_ahead(&ranges);
             PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
         }
-        if wide_refresh() && self.refreshes.len() >= 4 {
+        if go_wide {
             // Each copy on its own, several at a time: a copy's refresh
             // writes that copy and reads title memory, nothing of another's.
             // The time counted is the time it took, not the threads' sum.

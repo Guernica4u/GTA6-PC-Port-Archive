@@ -1483,8 +1483,9 @@ pub(crate) fn stale_pages(most: usize, say: &mut dyn FnMut(&Shadow, usize, usize
 /// many.
 pub(crate) fn copy_all(copies: Vec<(usize, usize, usize)>) {
     let bytes: usize = copies.iter().map(|c| c.2).sum();
-    if bytes > 4 << 20 {
-        wide(copy_jobs(copies));
+    if bytes > 512 << 10 {
+        let piece = WIDE_JOB.min((bytes / 4).max(128 << 10));
+        wide(copy_jobs_of(copies, piece));
         return;
     }
     for (src, dst, len) in copies {
@@ -2692,9 +2693,12 @@ impl Spawned {
             return;
         };
         let workers = workers();
-        loop {
+        while left.rem.load(Ordering::Acquire) != 0 {
             let item = {
                 let mut q = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
+                if left.rem.load(Ordering::Acquire) == 0 {
+                    break;
+                }
                 if let Some(item) = q.leaf.pop_front() {
                     workers.leaf_there.fetch_sub(1, Ordering::AcqRel);
                     Some(item)
@@ -2975,6 +2979,7 @@ pub(crate) fn take_snapshots() {
 
 /// `copies` (from, to, bytes) as pieces of work of about [`WIDE_JOB`]
 /// bytes each: long ones cut, short ones together.
+#[cfg(test)]
 fn copy_jobs(copies: Vec<(usize, usize, usize)>) -> Vec<Job> {
     copy_jobs_of(copies, WIDE_JOB)
 }
@@ -5268,31 +5273,27 @@ pub(crate) fn let_go_idle() {
         mapped_idle_evictable(s.gpu_only, s.written.load(Ordering::Acquire))
             || !crate::texture::committed(s.start as *const u8, 1)
     };
-    let has_idle = {
+    let candidate_keys: Vec<(u64, u64)> = {
         let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
-        map.iter().any(|(key, s)| idle(&map, key, s))
-    };
-    if has_idle {
-        let gone: Vec<Arc<Shadow>> = {
-            // Held from the look to the removal: `loose` hands a copy out
-            // under the same lock, so none is handed out in between.
-            let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
-            if map.is_empty() {
+        if map.is_empty() {
+            Vec::new()
+        } else {
+            let mut eligible: Vec<(bool, u64, (u64, u64), usize, u64)> = map
+                .iter()
+                .filter(|(key, s)| idle(&map, key, s))
+                .map(|(&key, s)| {
+                    (
+                        !(s.mapped || s.card.is_some()),
+                        s.used.load(Ordering::Relaxed),
+                        key,
+                        Arc::as_ptr(s) as usize,
+                        s.len,
+                    )
+                })
+                .collect();
+            if eligible.is_empty() {
                 Vec::new()
             } else {
-                let mut eligible: Vec<(bool, u64, (u64, u64), usize, u64)> = map
-                    .iter()
-                    .filter(|(key, s)| idle(&map, key, s))
-                    .map(|(&key, s)| {
-                        (
-                            !(s.mapped || s.card.is_some()),
-                            s.used.load(Ordering::Relaxed),
-                            key,
-                            Arc::as_ptr(s) as usize,
-                            s.len,
-                        )
-                    })
-                    .collect();
                 // Prioritize cold VRAM/ReBAR windows ahead of System RAM windows
                 // so `WINDOWS_A_TURN` never starves VRAM slot reclamation.
                 eligible.sort_unstable_by_key(|&(not_vram, used, _, _, _)| (not_vram, used));
@@ -5308,13 +5309,25 @@ pub(crate) fn let_go_idle() {
                         .collect();
                     window_victims(&entries, keep)
                 };
-                if !victims.is_empty() {
-                    LOOSE_GONE.fetch_add(1, Ordering::SeqCst);
-                    COPIES_EPOCH.fetch_add(1, Ordering::SeqCst);
-                }
-                let mut gone = Vec::with_capacity(victims.len());
-                for i in victims {
-                    let key = eligible[i].2;
+                victims.into_iter().map(|i| eligible[i].2).collect()
+            }
+        }
+    };
+    if !candidate_keys.is_empty() {
+        let gone: Vec<Arc<Shadow>> = {
+            // Re-validate only selected victim keys under `LOOSE.write()` so
+            // any window handed out by `loose()` in between stays live without
+            // holding the write lock across the full map or live `VirtualQuery`s.
+            let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+            if map.is_empty() {
+                Vec::new()
+            } else {
+                let mut picked = Vec::with_capacity(candidate_keys.len());
+                for key in candidate_keys {
+                    let still_idle = map.get(&key).is_some_and(|s| idle(&map, &key, s));
+                    if !still_idle {
+                        continue;
+                    }
                     let keys = match map.get(&key) {
                         Some(shadow) if window_reuse() => keys_of(&map, shadow),
                         Some(_) => vec![key],
@@ -5327,9 +5340,13 @@ pub(crate) fn let_go_idle() {
                             removed.get_or_insert(s);
                         }
                     }
-                    gone.extend(removed);
+                    picked.extend(removed);
                 }
-                gone
+                if !picked.is_empty() {
+                    LOOSE_GONE.fetch_add(1, Ordering::SeqCst);
+                    COPIES_EPOCH.fetch_add(1, Ordering::SeqCst);
+                }
+                picked
             }
         };
         if !gone.is_empty() {

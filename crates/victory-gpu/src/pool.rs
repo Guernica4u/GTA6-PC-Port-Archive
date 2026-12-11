@@ -118,17 +118,17 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
         if let Ok(mut pool) = TEXTURES.try_lock() {
             let retired = pool.reclaim(tick, limit, true);
             drop(pool);
-            drop(retired);
+            drop_heaps_later(retired);
         }
         if let Ok(mut pool) = SMALL_TEXTURES.try_lock() {
             let retired = pool.reclaim(tick, limit.min(SPARE), true);
             drop(pool);
-            drop(retired);
+            drop_heaps_later(retired);
         }
         if let Ok(mut pool) = STAGING.try_lock() {
             let retired = pool.reclaim(tick, usize::from(!pressed), true);
             drop(pool);
-            drop(retired);
+            crate::host::drop_later(retired);
         }
         return;
     }
@@ -137,23 +137,25 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
         if let Ok(mut pool) = STAGING.try_lock() {
             let retired = pool.reclaim(tick, staging_kept(), true);
             drop(pool);
-            drop(retired);
+            crate::host::drop_later(retired);
         }
         if let Ok(mut pool) = SMALL_TEXTURES.try_lock() {
             let retired = pool.reclaim(tick, SPARE, true);
             drop(pool);
-            drop(retired);
+            drop_heaps_later(retired);
         }
         if crate::vram::on() {
-            // (`VICTORY_VRAM_POLICY`: as many as half the room left under
-            // the line the policy aims for, and those past that let go now,
-            // not at the pool's next allocation.)
+            // (`VICTORY_VRAM_POLICY`: include `kept` headroom just as
+            // `vram::plan` does so empty blocks are released back to WDDM
+            // instead of pinning VRAM above `plan`'s drain line and causing an
+            // endless texture eviction loop.)
+            let kept = crate::shadow::card_room_kept() + crate::resource::targets_room_kept();
             if let Ok(mut pool) = TEXTURES.try_lock() {
-                let limit = spares_under(memory, crate::host::keep_freed(), pool.empty_blocks(), crate::vram::target_percent(), pool.size);
+                let limit = spares_under(memory, crate::host::keep_freed(), pool.empty_blocks(), kept, crate::vram::target_percent(), pool.size);
                 SPARES.store(limit, Ordering::Relaxed);
                 let retired = pool.reclaim(tick, limit, true);
                 drop(pool);
-                drop(retired);
+                drop_heaps_later(retired);
             }
             return;
         }
@@ -170,12 +172,12 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     if let Ok(mut pool) = TEXTURES.try_lock() {
         let retired = pool.reclaim(tick, limit, true);
         drop(pool);
-        drop(retired);
+        drop_heaps_later(retired);
     }
     if let Ok(mut pool) = SMALL_TEXTURES.try_lock() {
         let retired = pool.reclaim(tick, limit.min(SPARE), true);
         drop(pool);
-        drop(retired);
+        drop_heaps_later(retired);
     }
     if let Ok(mut pool) = STAGING.try_lock() {
         let staging_limit = if crate::residency::critical_commit() {
@@ -187,7 +189,7 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
         };
         let retired = pool.reclaim(tick, staging_limit, true);
         drop(pool);
-        drop(retired);
+        crate::host::drop_later(retired);
     }
 }
 
@@ -204,15 +206,27 @@ fn spares(memory: Option<[u64; 4]>, keep: bool) -> usize {
 /// least [`SPARE`] and at most [`SPARE_KEPT`]. The budget falls by 4 GB and
 /// more while the title runs (other programs take the card: 15.4 to 11.4 GB
 /// in session play-20261127-022645), and 64 empty blocks are 4 GiB of it.
-fn spares_under(memory: Option<[u64; 4]>, keep: bool, empty: usize, percent: u64, size: u64) -> usize {
+fn spares_under(memory: Option<[u64; 4]>, keep: bool, empty: usize, kept: u64, percent: u64, size: u64) -> usize {
     match memory {
         Some([budget, used, ..]) if keep && budget > 0 => {
             let line = budget / 100 * percent;
-            let ours = used.saturating_sub(empty as u64 * size);
+            let ours = used.saturating_add(kept).saturating_sub(empty as u64 * size);
             let room = line.saturating_sub(ours);
             ((room / 2 / size.max(1)) as usize).clamp(SPARE, spare_kept(size))
         }
         _ => SPARE,
+    }
+}
+
+struct SendHeap(#[allow(dead_code)] ID3D12Heap);
+// SAFETY: D3D12 heaps are free-threaded COM objects.
+unsafe impl Send for SendHeap {}
+
+/// Offloads retired texture heap releases off frame-critical threads onto the
+/// low-priority background dropper thread.
+fn drop_heaps_later(retired: Vec<ID3D12Heap>) {
+    if !retired.is_empty() {
+        crate::host::drop_later(retired.into_iter().map(SendHeap).collect());
     }
 }
 
@@ -410,6 +424,9 @@ pub(crate) struct Usage {
     pub(crate) live: u64,
     /// Pieces given back, not yet free.
     pub(crate) resting: u64,
+    /// Resting bytes in blocks that still hold live textures (so they are not
+    /// already counted in `pending`).
+    pub(crate) resting_partial: u64,
     /// Free in blocks that hold something: holes.
     pub(crate) holes: u64,
     /// Of those, in blocks under half full (which the policy drains).
@@ -457,6 +474,7 @@ impl Usage {
         self.small_block = small.block;
         self.live += small.live;
         self.resting += small.resting;
+        self.resting_partial += small.resting_partial;
         self.holes += small.holes;
         self.usable += small.usable;
         self.pending += small.pending;
@@ -807,7 +825,8 @@ impl<B: Clone> Pool<B> {
             let Some(b) = block else { continue };
             u.blocks += 1;
             u.live += l;
-            u.resting += b.held - l;
+            let rest = b.held - l;
+            u.resting += rest;
             if b.held == 0 {
                 u.empty += 1;
                 u.usable += self.size;
@@ -822,6 +841,8 @@ impl<B: Clone> Pool<B> {
             }
             if l == 0 {
                 u.pending += self.size;
+            } else {
+                u.resting_partial += rest;
             }
         }
         u.pending += u.empty.saturating_sub(spares) as u64 * self.size;
@@ -996,12 +1017,12 @@ pub(crate) fn staging(host: &crate::host::Host, bytes: u64) -> Option<(StagingPi
             pool.most = staging_kept();
             if let Some(hit) = pool.take_existing(bytes, 512, t, Ripe::ALL, &mut retired) {
                 drop(pool);
-                drop(retired);
+                crate::host::drop_later(retired);
                 return Some(finish_staging(hit, bytes));
             }
             t < pool.retry_growth_at
         };
-        drop(retired);
+        crate::host::drop_later(retired);
         if retry_blocked {
             return None;
         }
@@ -1522,9 +1543,10 @@ pub(crate) unsafe fn texture(
         let ripe = Ripe::now();
         let small_ripe = Ripe { ahead: ripe.ahead.min(1), ..ripe };
         let taken = pool.take_ripe(info.SizeInBytes, info.Alignment.max(1), now(), small_ripe, || small_texture_block(device), &mut retired);
-        if std::mem::take(&mut pool.wants_ahead) {
-            drop(pool);
-            drop(retired);
+        let want_ripen = std::mem::take(&mut pool.wants_ahead);
+        drop(pool);
+        drop_heaps_later(retired);
+        if want_ripen {
             ripen(device);
         }
         taken
@@ -1536,9 +1558,10 @@ pub(crate) unsafe fn texture(
         pool.grow_aside = ripener_on();
         pool.fullest = fullest_first();
         let taken = pool.take_ripe(info.SizeInBytes, info.Alignment.max(1), now(), Ripe::now(), || texture_block(device), &mut retired);
-        if std::mem::take(&mut pool.wants_ahead) {
-            drop(pool);
-            drop(retired);
+        let want_ripen = std::mem::take(&mut pool.wants_ahead);
+        drop(pool);
+        drop_heaps_later(retired);
+        if want_ripen {
             ripen(device);
         }
         taken
@@ -1667,16 +1690,20 @@ mod tests {
         const MB: u64 = 1 << 20;
         // 15,419 MB budget, 8,000 MB in use with 10 empty blocks: the line
         // is 13,877 MB, room 13,877 - 7,360 = 6,517 MB, half of it 50 blocks.
-        assert_eq!(spares_under(Some([15_419 * MB, 8_000 * MB, 0, 0]), true, 10, 90, BLOCK), 50);
+        assert_eq!(spares_under(Some([15_419 * MB, 8_000 * MB, 0, 0]), true, 10, 0, 90, BLOCK), 50);
         // Plenty of room: no more than before.
-        assert_eq!(spares_under(Some([24_000 * MB, 1_000 * MB, 0, 0]), true, 0, 90, BLOCK), SPARE_KEPT);
+        assert_eq!(spares_under(Some([24_000 * MB, 1_000 * MB, 0, 0]), true, 0, 0, 90, BLOCK), SPARE_KEPT);
         // The budget fell to 11,353 MB with 11,728 in use: the fewest.
-        assert_eq!(spares_under(Some([11_353 * MB, 11_728 * MB, 0, 0]), true, 0, 90, BLOCK), SPARE);
+        assert_eq!(spares_under(Some([11_353 * MB, 11_728 * MB, 0, 0]), true, 0, 0, 90, BLOCK), SPARE);
         // The empty blocks themselves are not what fills the card: 40 of
         // them (2,560 MB) at 11,000 MB in use leave 1,777 MB of room.
-        assert_eq!(spares_under(Some([11_353 * MB, 11_000 * MB, 0, 0]), true, 40, 90, BLOCK), 13);
-        assert_eq!(spares_under(Some([100, 10, 0, 0]), false, 0, 90, BLOCK), SPARE);
-        assert_eq!(spares_under(None, true, 0, 90, BLOCK), SPARE);
+        assert_eq!(spares_under(Some([11_353 * MB, 11_000 * MB, 0, 0]), true, 40, 0, 90, BLOCK), 13);
+        // Reserved `kept` headroom aligns with `vram::plan` so empty blocks are
+        // released when `used + kept` crosses the target line instead of pinning
+        // VRAM and causing an endless eviction loop.
+        assert_eq!(spares_under(Some([14_040 * MB, 11_397 * MB, 0, 0]), true, 13, 1_011 * MB, 85, 32 * MB), SPARE);
+        assert_eq!(spares_under(Some([100, 10, 0, 0]), false, 0, 0, 90, BLOCK), SPARE);
+        assert_eq!(spares_under(None, true, 0, 0, 90, BLOCK), SPARE);
     }
 
     /// Fills `n` blocks with pieces of `len`, gives back the pieces of
@@ -1923,7 +1950,7 @@ mod tests {
         assert_eq!(spare_kept(32 << 20), 2 * SPARE_KEPT);
         // The room kept as spares is bytes: twice the blocks of half the size.
         const MB: u64 = 1 << 20;
-        assert_eq!(spares_under(Some([15_419 * MB, 8_000 * MB, 0, 0]), true, 20, 90, 32 * MB), 101);
+        assert_eq!(spares_under(Some([15_419 * MB, 8_000 * MB, 0, 0]), true, 20, 0, 90, 32 * MB), 101);
     }
 
     #[test]

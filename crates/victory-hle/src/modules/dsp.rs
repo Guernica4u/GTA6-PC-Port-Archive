@@ -43,7 +43,7 @@ mod convolve;
 
 use std::cell::UnsafeCell;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Mutex, OnceLock};
 
@@ -160,6 +160,8 @@ pub struct Stream {
     id: u32,
     /// Commands run on our threads ([`asynchronous`]: convolution streams).
     asynchronous: bool,
+    /// Pending worker-side convolution initialization (`WorkerMsg::Init`).
+    init_pending: AtomicBool,
     /// Commands sent to our threads and not yet completed.
     in_flight: AtomicU32,
     engine: Mutex<Engine>,
@@ -216,19 +218,24 @@ struct Job {
     ticket: u32,
 }
 
-// SAFETY: the stream outlives its commands in flight (`XDspDeactivate`
-// waits for them); the output block is the title's, untouched by it until
-// the command completes, as on the console.
-unsafe impl Send for Job {}
+/// Messages handled on `victory-dsp` worker threads in FIFO per-stream order.
+enum WorkerMsg {
+    Init(*const Stream),
+    Command(Job),
+}
+
+// SAFETY: `Stream` outlives both `Init` and `Command` jobs (`XDspDeactivate`
+// waits on both `init_pending` and `in_flight`).
+unsafe impl Send for WorkerMsg {}
 
 /// The DSP threads, made at the first asynchronous stream; a stream's
 /// commands go to thread `id % threads`, so they run in order.
-fn workers() -> &'static [Mutex<Sender<Job>>] {
-    static WORKERS: OnceLock<Vec<Mutex<Sender<Job>>>> = OnceLock::new();
+fn workers() -> &'static [Mutex<Sender<WorkerMsg>>] {
+    static WORKERS: OnceLock<Vec<Mutex<Sender<WorkerMsg>>>> = OnceLock::new();
     WORKERS.get_or_init(|| {
         (0..threads())
             .map(|i| {
-                let (tx, rx) = channel::<Job>();
+                let (tx, rx) = channel::<WorkerMsg>();
                 std::thread::Builder::new()
                     .name(format!("victory-dsp-{i}"))
                     .spawn(move || {
@@ -240,8 +247,11 @@ fn workers() -> &'static [Mutex<Sender<Job>>] {
                         // Windows' class for sound threads on top, when the
                         // host has it (`audio_class`); reverted on exit.
                         let _class = crate::audio_class::join();
-                        while let Ok(job) = rx.recv() {
-                            run(job);
+                        while let Ok(msg) = rx.recv() {
+                            match msg {
+                                WorkerMsg::Init(stream) => run_init(stream),
+                                WorkerMsg::Command(job) => run(job),
+                            }
                         }
                     })
                     .expect("audio DSP thread");
@@ -251,10 +261,21 @@ fn workers() -> &'static [Mutex<Sender<Job>>] {
     })
 }
 
+/// Deferred convolution setup executed on `victory-dsp-{id % n}` ahead of block 1.
+struct PendingConvolve {
+    options: u32,
+    frames: u32,
+    channels: u32,
+    ir_floats: u32,
+    ir: Vec<f32>,
+    id: u32,
+}
+
 /// What a stream's commands do with their blocks.
 enum Work {
     Silence,
     Dry,
+    Pending(Box<PendingConvolve>),
     Convolve(Box<Convolver>),
 }
 
@@ -308,8 +329,20 @@ fn convolution_work(desc: &StreamDesc, id: u32) -> Work {
         // stereo response's channels one after the other.
         unsafe { std::slice::from_raw_parts(ir, ir_floats as usize * ir_channels) }
     };
+    convolution_work_slice(options, frames, channels, ir_floats, ir, id)
+}
+
+fn convolution_work_slice(
+    options: u32,
+    frames: u32,
+    channels: u32,
+    ir_floats: u32,
+    ir: &[f32],
+    id: u32,
+) -> Work {
+    let ir_channels = if options & STEREO_RESPONSE != 0 { 2 } else { 1 };
     let p = frames as usize;
-    let analysis = convolve::analyse(ir, ir_channels, p);
+    let (analysis, taps) = convolve::analyse_with_taps(ir, ir_channels, p);
     let mode = mode();
     let layout = match mode {
         Mode::Auto => analysis.layout,
@@ -322,6 +355,13 @@ fn convolution_work(desc: &StreamDesc, id: u32) -> Work {
     let max_taps = (max_ir_seconds() * RATE) as usize;
     let work = match (mode, layout) {
         (Mode::Silent, _) => Work::Silence,
+        (_, Some(Layout::Blocks)) if !ir.is_empty() => {
+            let conv = match taps {
+                Some(t) => Convolver::from_taps(t, ir_channels, p, channels as usize, max_taps),
+                None => Convolver::new(ir, ir_channels, Layout::Blocks, p, channels as usize, max_taps),
+            };
+            Work::Convolve(Box::new(conv))
+        }
         (_, Some(layout)) if !ir.is_empty() => Work::Convolve(Box::new(Convolver::new(
             ir,
             ir_channels,
@@ -336,7 +376,7 @@ fn convolution_work(desc: &StreamDesc, id: u32) -> Work {
     };
     let (what, partitions) = match &work {
         Work::Silence => ("silence", 0),
-        Work::Dry => ("dry", 0),
+        Work::Dry | Work::Pending(_) => ("dry", 0),
         Work::Convolve(c) => ("convolved", c.partitions()),
     };
     let head: Vec<f32> = ir.iter().take(6).copied().collect();
@@ -482,10 +522,34 @@ pub extern "system" fn XDspActivate(
         *active += 1;
     }
     let id = ACTIVATIONS.fetch_add(1, Ordering::Relaxed);
-    let work = if kind == CONVOLUTION {
-        convolution_work(desc, id)
+    let mode_now = mode();
+    let async_on = asynchronous();
+    let offload = kind == CONVOLUTION
+        && async_on
+        && !matches!(mode_now, Mode::Silent | Mode::Dry)
+        && !desc.ir.is_null()
+        && desc.ir_floats > 0;
+    let (work, is_async) = if offload {
+        let ir_channels = if options & STEREO_RESPONSE != 0 { 2 } else { 1 };
+        // SAFETY: title impulse response slice validated non-null and non-empty above.
+        let ir = unsafe { std::slice::from_raw_parts(desc.ir, desc.ir_floats as usize * ir_channels) }.to_vec();
+        (
+            Work::Pending(Box::new(PendingConvolve {
+                options,
+                frames,
+                channels,
+                ir_floats: desc.ir_floats,
+                ir,
+                id,
+            })),
+            true,
+        )
+    } else if kind == CONVOLUTION {
+        let work = convolution_work(desc, id);
+        let is_async = matches!(work, Work::Convolve(_)) && async_on;
+        (work, is_async)
     } else {
-        Work::Silence
+        (Work::Silence, false)
     };
     let samples = desc.frames as usize * desc.channels as usize;
     let new = Box::new(Stream {
@@ -500,7 +564,8 @@ pub extern "system" fn XDspActivate(
             result: S_OK,
         })),
         id,
-        asynchronous: matches!(work, Work::Convolve(_)) && asynchronous(),
+        asynchronous: is_async,
+        init_pending: AtomicBool::new(offload),
         in_flight: AtomicU32::new(0),
         engine: Mutex::new(Engine {
             work,
@@ -512,12 +577,42 @@ pub extern "system" fn XDspActivate(
         }),
         spare: Mutex::new(vec![vec![0.0f32; samples]]),
     });
+    let raw = Box::into_raw(new);
     // SAFETY: checked non-null.
     unsafe {
-        status.write(new.status.get().cast_const());
-        stream.write(Box::into_raw(new));
+        status.write((*raw).status.get().cast_const());
+        stream.write(raw);
+    }
+    if offload {
+        let sent = workers()[id as usize % workers().len()]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .send(WorkerMsg::Init(raw));
+        if let Err(back) = sent
+            && let WorkerMsg::Init(raw) = back.0
+        {
+            run_init(raw);
+        }
     }
     S_OK
+}
+
+fn resolve_pending(work: &mut Work) {
+    if matches!(work, Work::Pending(_))
+        && let Work::Pending(p) = std::mem::replace(work, Work::Silence)
+    {
+        *work = convolution_work_slice(p.options, p.frames, p.channels, p.ir_floats, &p.ir, p.id);
+    }
+}
+
+fn run_init(stream: *const Stream) {
+    // SAFETY: `XDspDeactivate` waits while `init_pending` is true.
+    let s = unsafe { &*stream };
+    {
+        let mut engine = s.engine.lock().unwrap_or_else(|e| e.into_inner());
+        resolve_pending(&mut engine.work);
+    }
+    s.init_pending.store(false, Ordering::Release);
 }
 
 pub extern "system" fn XDspDeactivate(stream: *mut Stream) -> HRESULT {
@@ -525,9 +620,9 @@ pub extern "system" fn XDspDeactivate(stream: *mut Stream) -> HRESULT {
         return E_INVALIDARG;
     }
     // SAFETY: made by `XDspActivate`; deactivated once.
-    let in_flight = unsafe { &(*stream).in_flight };
+    let s = unsafe { &*stream };
     let since = std::time::Instant::now();
-    while in_flight.load(Ordering::Acquire) != 0 {
+    while s.in_flight.load(Ordering::Acquire) != 0 || s.init_pending.load(Ordering::Acquire) {
         if since.elapsed() > std::time::Duration::from_secs(5) {
             tracing::warn!(
                 "audio DSP: a stream's commands still running after 5 s; the stream is left in place"
@@ -632,9 +727,11 @@ pub extern "system" fn XDspSubmitCommand(
         let sent = workers[s.id as usize % workers.len()]
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .send(job);
-        if let Err(back) = sent {
-            run(back.0);
+            .send(WorkerMsg::Command(job));
+        if let Err(back) = sent
+            && let WorkerMsg::Command(job) = back.0
+        {
+            run(job);
         }
     } else {
         run(job);
@@ -655,6 +752,7 @@ fn run(job: Job) {
     let s = unsafe { &*stream };
     {
         let mut engine = s.engine.lock().unwrap_or_else(|e| e.into_inner());
+        resolve_pending(&mut engine.work);
         if !output.is_null() {
             let frames = s.frames as usize;
             let samples = frames * s.channels as usize;

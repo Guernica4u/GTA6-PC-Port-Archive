@@ -486,6 +486,16 @@ pub(crate) fn behind_stood_ms(frames: f64, reset: bool) -> (f64, f64) {
     }
 }
 
+/// Monotonic cumulative `(stood_empty_us, stood_lists_us)` wait totals for `SLOW_PRESENT`.
+#[cfg(windows)]
+pub(crate) fn behind_stood_totals_us() -> [u64; 2] {
+    if behind::on() {
+        behind::stood_totals_us()
+    } else {
+        [0, 0]
+    }
+}
+
 /// Whether a queue may pass `wait`: memory holds the value, or, with
 /// submissions sent to the card without a wait (`crate::host::late`), it
 /// will once those in the air have run.

@@ -186,10 +186,11 @@ impl Front {
                 let _ready = held(&READY);
                 held(&URGENT).push_back(recording.clone());
                 URGENT_LEN.fetch_add(1, Relaxed);
+                notify_urgent();
             } else {
                 held(&READY).push_back(recording.clone());
+                READY_WORK.notify_one();
             }
-            WORK.notify_one();
         }
     }
 
@@ -437,11 +438,11 @@ pub(crate) fn help_one_matching(targets: &[Arc<Recording>], stop: &dyn Fn() -> b
     let picked = {
         let mut ready = held(&READY);
         let mut urgent = held(&URGENT);
-        if let Some(pos) = urgent.iter().position(|r| targets.iter().any(|t| Arc::ptr_eq(r, t))) {
+        if let Some(pos) = urgent.iter().position(|r| r.matches_any(targets)) {
             let r = urgent.remove(pos).unwrap();
             URGENT_LEN.fetch_sub(1, Relaxed);
             Some(r)
-        } else if let Some(pos) = ready.iter().position(|r| targets.iter().any(|t| Arc::ptr_eq(r, t))) {
+        } else if let Some(pos) = ready.iter().position(|r| r.matches_any(targets)) {
             ready.remove(pos)
         } else {
             None
@@ -471,6 +472,7 @@ fn hurry(recording: &Arc<Recording>) {
         held(&URGENT).push_back(r);
         URGENT_LEN.fetch_add(1, Relaxed);
         HURRIED.fetch_add(1, Relaxed);
+        notify_urgent();
     }
 }
 
@@ -480,6 +482,8 @@ static HURRIED: AtomicU64 = AtomicU64::new(0);
 std::thread_local! {
     /// This thread translates lists (one of [`start`]'s).
     static TRANSLATOR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// True on the dedicated fast-core URGENT-only translator threads.
+    static FAST_URGENT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Its number from 1 among them ([`lane`]); 0 on every other thread.
     static LANE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -705,7 +709,24 @@ fn costs_line(frames: f64) -> String {
     ));
     out
 }
-static WORK: Condvar = Condvar::new();
+/// Wakeup for normal workers (which drain `URGENT` then `READY`).
+static READY_WORK: Condvar = Condvar::new();
+/// Dedicated wakeup for fast-core `URGENT`-only workers so `READY` pushes never
+/// waste wakeups on urgent-only threads and `URGENT` pushes always wake an idle
+/// fast-core thread immediately.
+static URGENT_WORK: Condvar = Condvar::new();
+/// Number of fast-core `URGENT`-only workers currently sleeping on `URGENT_WORK`.
+static URGENT_IDLE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Wakes a fast-core urgent worker if one is idle; otherwise wakes both queues
+/// so any idle normal worker immediately helps drain `URGENT`.
+/// Call while holding `READY`.
+fn notify_urgent() {
+    URGENT_WORK.notify_one();
+    if URGENT_IDLE.load(Relaxed) == 0 {
+        READY_WORK.notify_one();
+    }
+}
 /// How long a translating thread waits for work before it lets go of what it
 /// holds and waits again.
 const IDLE: std::time::Duration = std::time::Duration::from_millis(250);
@@ -945,6 +966,21 @@ impl Recording {
         }
     }
 
+    /// Whether this recording (or an ancestor it was split from) is in `targets`.
+    fn matches_any(self: &Arc<Self>, targets: &[Arc<Self>]) -> bool {
+        if targets.iter().any(|t| Arc::ptr_eq(self, t)) {
+            return true;
+        }
+        let mut cur = self.parent.get().and_then(Weak::upgrade);
+        while let Some(p) = cur {
+            if targets.iter().any(|t| Arc::ptr_eq(&p, t)) {
+                return true;
+            }
+            cur = p.parent.get().and_then(Weak::upgrade);
+        }
+        false
+    }
+
     /// Claims exclusive R2 background-planning ownership of this recording's
     /// backing list (returns `false` if already claimed by an earlier submit).
     pub(crate) fn claim_prep(&self) -> bool {
@@ -1120,10 +1156,11 @@ impl Recording {
             let _ready = held(&READY);
             held(&URGENT).push_back(child);
             URGENT_LEN.fetch_add(1, Relaxed);
+            notify_urgent();
         } else {
             held(&READY).push_back(child);
+            READY_WORK.notify_one();
         }
-        WORK.notify_one();
     }
 
     /// One part of a split recording is translated to its end: with both,
@@ -1191,10 +1228,11 @@ impl Recording {
                         let _ready = held(&READY);
                         held(&URGENT).push_front(self.clone());
                         URGENT_LEN.fetch_add(1, Relaxed);
+                        notify_urgent();
                     } else {
                         held(&READY).push_back(self.clone());
+                        READY_WORK.notify_one();
                     }
-                    WORK.notify_one();
                     return;
                 }
                 if self.submitted_at.load(Relaxed) == 0
@@ -1203,7 +1241,26 @@ impl Recording {
                 {
                     drop(inner);
                     held(&READY).push_back(self.clone());
-                    WORK.notify_one();
+                    READY_WORK.notify_one();
+                    return;
+                }
+                // If a normal worker began translating a list before submission
+                // and a dedicated fast-core URGENT worker is currently idle,
+                // hand off remaining chunks so the blocking list finishes on a
+                // fast core.
+                if ran_any
+                    && !FAST_URGENT.get()
+                    && urgent_on()
+                    && self.submitted_at.load(Relaxed) != 0
+                    && URGENT_IDLE.load(Relaxed) > 0
+                    && URGENT_LEN.load(Relaxed) == 0
+                    && !inner.chunks.is_empty()
+                {
+                    drop(inner);
+                    let _ready = held(&READY);
+                    held(&URGENT).push_front(self.clone());
+                    URGENT_LEN.fetch_add(1, Relaxed);
+                    notify_urgent();
                     return;
                 }
                 // Pieces queued behind the one taken now.
@@ -1440,7 +1497,7 @@ fn start() {
                         match ready.pop_front() {
                             Some(r) => break r,
                             None => {
-                                let (r, waited) = WORK.wait_timeout(ready, IDLE).unwrap_or_else(|e| e.into_inner());
+                                let (r, waited) = READY_WORK.wait_timeout(ready, IDLE).unwrap_or_else(|e| e.into_inner());
                                 ready = r;
                                 // Nothing to do for a while: the copies this
                                 // thread holds (`crate::shadow::let_go_held`)
@@ -1476,6 +1533,7 @@ fn start() {
             crate::cores::keep_helper_on_fast_cores("urgent list translator");
             crate::queue::no_drain_here();
             TRANSLATOR.set(true);
+            FAST_URGENT.set(true);
             LANE.set(lane_idx);
             loop {
                 let recording = {
@@ -1485,7 +1543,9 @@ fn start() {
                             URGENT_LEN.fetch_sub(1, Relaxed);
                             break r;
                         }
-                        let (r, waited) = WORK.wait_timeout(ready, IDLE).unwrap_or_else(|e| e.into_inner());
+                        URGENT_IDLE.fetch_add(1, Relaxed);
+                        let (r, waited) = URGENT_WORK.wait_timeout(ready, IDLE).unwrap_or_else(|e| e.into_inner());
+                        URGENT_IDLE.fetch_sub(1, Relaxed);
                         ready = r;
                         if waited.timed_out() {
                             drop(ready);

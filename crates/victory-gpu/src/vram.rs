@@ -43,6 +43,11 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::IDXGIAdapter3;
 use windows::core::Interface;
 
+/// Current count of evicted textures since start (for per-frame hitch attribution).
+pub(crate) fn evicted_now() -> u64 {
+    LET_GO[0].load(Relaxed)
+}
+
 /// Whether the policy is on (`VICTORY_VRAM_POLICY`; `0`: off).
 pub(crate) const fn on() -> bool {
     true

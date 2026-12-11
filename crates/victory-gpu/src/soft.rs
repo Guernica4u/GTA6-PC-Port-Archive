@@ -1451,8 +1451,9 @@ fn guard_views_ranges_scoped_inner(ranges: &[(usize, usize)], parallel: bool) ->
     for &(first, last) in &page_ranges {
         waiting_all.extend(waiting(first, last));
     }
+    let merged_bytes: Vec<(usize, usize)> = page_ranges.iter().map(|&(a, b)| (a * PAGE, b * PAGE)).collect();
     let (mut done, mut open) = (Vec::new(), Vec::new());
-    for (page, opened, covered) in crate::watch::guard_soft_aliases_ranges_with(ranges, parallel) {
+    for (page, opened, covered) in crate::watch::guard_soft_aliases_ranges_with(&merged_bytes, parallel) {
         if opened {
             done.push(page / PAGE);
         }

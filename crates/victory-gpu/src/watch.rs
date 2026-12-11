@@ -2744,6 +2744,35 @@ thread_local! {
 /// ([`Claims`]).
 static BUSY: Bits = Bits::new();
 
+/// Striped parking table for contended [`Claims::wait_for`] so threads holding
+/// `GUARDS.read()` (including high-priority submit/fault threads) park instead
+/// of priority-inverting in an unbounded `yield_now()` spin loop.
+const CLAIM_STRIPES: usize = 64;
+struct ClaimStripe {
+    waiters: std::sync::atomic::AtomicUsize,
+    lock: Mutex<()>,
+    cv: std::sync::Condvar,
+}
+impl ClaimStripe {
+    const fn new() -> Self {
+        Self {
+            waiters: std::sync::atomic::AtomicUsize::new(0),
+            lock: Mutex::new(()),
+            cv: std::sync::Condvar::new(),
+        }
+    }
+}
+static CLAIM_PARK: [ClaimStripe; CLAIM_STRIPES] = [const { ClaimStripe::new() }; CLAIM_STRIPES];
+
+#[inline]
+fn claim_wake(block: usize) {
+    let stripe = &CLAIM_PARK[block & (CLAIM_STRIPES - 1)];
+    if stripe.waiters.load(std::sync::atomic::Ordering::Acquire) != 0 {
+        let _g = stripe.lock.lock().unwrap_or_else(|e| e.into_inner());
+        stripe.cv.notify_all();
+    }
+}
+
 /// Claims of blocks ([`BUSY`]), let go when dropped.
 struct Claims(Vec<usize>);
 
@@ -2764,8 +2793,20 @@ impl Claims {
                 if tries < 64 {
                     std::hint::spin_loop();
                 } else {
-                    // Another thread's `VirtualProtect` of the block.
-                    std::thread::yield_now();
+                    // Park on this block's stripe instead of busy-yielding at
+                    // high priority while another thread finishes `VirtualProtect`.
+                    let stripe = &CLAIM_PARK[block & (CLAIM_STRIPES - 1)];
+                    stripe.waiters.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let guard = stripe.lock.lock().unwrap_or_else(|e| e.into_inner());
+                    if BUSY.has(block) {
+                        let _ = stripe
+                            .cv
+                            .wait_timeout(guard, std::time::Duration::from_micros(250))
+                            .unwrap_or_else(|e| e.into_inner());
+                    } else {
+                        drop(guard);
+                    }
+                    stripe.waiters.fetch_sub(1, std::sync::atomic::Ordering::Release);
                 }
             }
         }
@@ -2799,6 +2840,7 @@ impl Claims {
         if self.0.last() == Some(&block) {
             self.0.pop();
             BUSY.clear(block);
+            claim_wake(block);
         }
     }
 }
@@ -2807,6 +2849,7 @@ impl Drop for Claims {
     fn drop(&mut self) {
         for &block in &self.0 {
             BUSY.clear(block);
+            claim_wake(block);
         }
     }
 }
@@ -3555,10 +3598,35 @@ pub(crate) const REGION_PLACEHOLDER: u32 = 1 << 8;
 /// and `protect_aliases_batch` for `prep breakdown per frame`.
 static VP_STATS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
+static VP_STATS_TOTAL: [std::sync::atomic::AtomicU64; 4] = [const {
+    std::sync::atomic::AtomicU64::new(0)
+}; 4];
+
+#[inline]
+fn record_vp_stat(vp_ns: u64, is_alias: bool) {
+    VP_STATS[0].fetch_add(vp_ns, std::sync::atomic::Ordering::Relaxed);
+    VP_STATS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    VP_STATS_TOTAL[0].fetch_add(vp_ns, std::sync::atomic::Ordering::Relaxed);
+    VP_STATS_TOTAL[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    VP_STATS_TOTAL[if is_alias { 2 } else { 3 }].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
 pub(crate) fn vp_stats() -> [u64; 2] {
     [
         VP_STATS[0].swap(0, std::sync::atomic::Ordering::Relaxed),
         VP_STATS[1].swap(0, std::sync::atomic::Ordering::Relaxed),
+    ]
+}
+
+/// Monotonic cumulative `(ns, total_calls, alias_calls, here_calls)` spent in
+/// `VirtualProtect`, for non-destructive frame-to-frame deltas in [`crate::host::panel`].
+pub(crate) fn vp_stats_peek() -> [u64; 4] {
+    use std::sync::atomic::Ordering::Relaxed;
+    [
+        VP_STATS_TOTAL[0].load(Relaxed),
+        VP_STATS_TOTAL[1].load(Relaxed),
+        VP_STATS_TOTAL[2].load(Relaxed),
+        VP_STATS_TOTAL[3].load(Relaxed),
     ]
 }
 
@@ -3998,6 +4066,18 @@ impl Opened {
     /// expire across many frames instead of triggering a synchronized
     /// `VirtualProtect` / TLB-shootdown spike.
     fn rest(&self, block: usize, rest: std::time::Duration) -> std::time::Duration {
+        self.rest_capped(block, rest, std::time::Duration::MAX)
+    }
+
+    /// Variant of [`Opened::rest`] that applies `cap` before phase jitter so
+    /// capped blocks (such as aliases under `alias_hot_cap`) spread expiry
+    /// across `[0.5, 1.5)` of `cap` rather than clumping on one tick.
+    fn rest_capped(
+        &self,
+        block: usize,
+        rest: std::time::Duration,
+        cap: std::time::Duration,
+    ) -> std::time::Duration {
         if self.hot == 0 || rest.is_zero() {
             return rest;
         }
@@ -4005,16 +4085,23 @@ impl Opened {
         if most.is_zero() {
             return rest;
         }
-        let base = rest.saturating_mul(1 << self.hot.min(16)).min(most.max(rest));
-        if base <= rest {
-            return base;
+        let uncapped = rest.saturating_mul(1 << self.hot.min(16)).min(most.max(rest));
+        let capped = uncapped.min(cap.max(rest));
+        if capped <= rest {
+            return capped;
         }
-        // Spread expiry uniformly across [0.75, 1.25) of `base` per 256 KiB
-        // super-block (`block >> 2`) so 4 contiguous 64 KiB hot pool blocks
-        // expire together and coalesce into one `VirtualProtect` TLB shootdown
-        // while keeping wide spread across a 16 MiB region (`> 32` distinct ms).
+        // Spread expiry uniformly per 256 KiB super-block (`block >> 2`) so 4
+        // contiguous 64 KiB hot pool blocks expire together and coalesce into
+        // one `VirtualProtect` TLB shootdown while keeping wide spread across
+        // a 16 MiB region (`> 32` distinct ms). When capped, spread over `[0.5, 1.5)`
+        // of `cap` (~9 frames at 150 ms) while keeping the mean equal to `cap`.
         let mix = ((block >> 2).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 56) as u128;
-        let scaled_us = (base.as_micros() * (192 + mix / 2)) / 256;
+        let num = if capped < uncapped {
+            128 + mix
+        } else {
+            192 + mix / 2
+        };
+        let scaled_us = (capped.as_micros() * num) / 256;
         std::time::Duration::from_micros(scaled_us as u64).max(rest)
     }
 }
@@ -4150,7 +4237,7 @@ impl Guards {
             Some(o) => {
                 let elapsed = o.at.elapsed();
                 let full_rest = o.rest(block, rest);
-                let longer = full_rest.min(cap.max(rest));
+                let longer = o.rest_capped(block, rest, cap).min(full_rest);
                 if elapsed >= rest && elapsed < longer {
                     port6_count(P6_RESTED_HOT, 1);
                 }
@@ -5033,8 +5120,7 @@ fn protect_aliases_batch(g: &Guards, blocks: &[usize], mut claims: Option<&mut C
         // SAFETY: title view memory; only its protection changes.
         let done = unsafe { VirtualProtect((block * BLOCK) as *const _, BLOCK, PAGE_READONLY, &mut old) } != 0;
         let vp_ns = started.elapsed().as_nanos() as u64;
-        VP_STATS[0].fetch_add(vp_ns, std::sync::atomic::Ordering::Relaxed);
-        VP_STATS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        record_vp_stat(vp_ns, true);
         guard_class(block, 1);
         #[cfg(feature = "diagnostics")]
         {
@@ -5056,17 +5142,21 @@ fn protect_aliases_batch(g: &Guards, blocks: &[usize], mut claims: Option<&mut C
         }
         PROTECTED.clear(block);
     };
+    let mut stack: Vec<(usize, usize)> = Vec::new();
     let mut i = 0;
     while i < need_vp.len() {
         let mut j = i + 1;
         while j < need_vp.len() && blocks[need_vp[j]] == blocks[need_vp[j - 1]] + 1 {
             j += 1;
         }
-        let run_len = j - i;
-        if run_len == 1 {
-            protect_one(need_vp[i], &mut results);
-        } else {
-            let from = blocks[need_vp[i]];
+        stack.push((i, j));
+        while let Some((lo, hi)) = stack.pop() {
+            let run_len = hi - lo;
+            if run_len == 1 {
+                protect_one(need_vp[lo], &mut results);
+                continue;
+            }
+            let from = blocks[need_vp[lo]];
             let mut old = 0;
             let started = std::time::Instant::now();
             // SAFETY: title view memory; only its protection changes.
@@ -5079,15 +5169,14 @@ fn protect_aliases_batch(g: &Guards, blocks: &[usize], mut claims: Option<&mut C
                 ) != 0
             };
             let vp_ns = started.elapsed().as_nanos() as u64;
-            VP_STATS[0].fetch_add(vp_ns, std::sync::atomic::Ordering::Relaxed);
-            VP_STATS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            record_vp_stat(vp_ns, true);
             #[cfg(feature = "diagnostics")]
             tally(8, vp_ns);
             if done && matches!(old, PAGE_READWRITE | PAGE_READONLY) {
                 guard_class(from, run_len);
                 #[cfg(feature = "diagnostics")]
                 tally(5, run_len as u64);
-                for &pos in &need_vp[i..j] {
+                for &pos in &need_vp[lo..hi] {
                     let block = blocks[pos];
                     #[cfg(test)]
                     in_flight(Step::AliasReadOnly);
@@ -5098,14 +5187,14 @@ fn protect_aliases_batch(g: &Guards, blocks: &[usize], mut claims: Option<&mut C
                 }
             } else {
                 if done {
-                    // SAFETY: restore unexpected protection before single-block fallback.
+                    // SAFETY: restore unexpected protection before bisecting.
                     unsafe {
                         VirtualProtect((from * BLOCK) as *const _, run_len * BLOCK, old, &mut old);
                     }
                 }
-                for &pos in &need_vp[i..j] {
-                    protect_one(pos, &mut results);
-                }
+                let mid = lo + run_len / 2;
+                stack.push((mid, hi));
+                stack.push((lo, mid));
             }
         }
         i = j;
@@ -5490,22 +5579,34 @@ pub(crate) fn guard_soft_aliases_ranges_with(ranges: &[(usize, usize)], parallel
             let mut skipped = 0u64;
             let before = GUARDS_ALONE.load(SeqCst);
             let run_free = try_free && before.is_multiple_of(2);
-            if parallel && merged.len() >= 16 {
-                let chunks = (crate::shadow::wide_threads_count() + 1).min(merged.len()).max(1);
-                let merged_arc = std::sync::Arc::new(merged.clone());
+            let total_blocks: usize = merged.iter().map(|&(s, e)| (e - s) / BLOCK).sum();
+            if parallel && (merged.len() >= 16 || total_blocks >= 256) {
+                const SLICE_BYTES: usize = 4 << 20;
+                let mut pieces: Vec<(usize, usize)> = Vec::with_capacity(merged.len());
+                for &(mut s, e) in &merged {
+                    while e - s > SLICE_BYTES {
+                        pieces.push((s, s + SLICE_BYTES));
+                        s += SLICE_BYTES;
+                    }
+                    if s < e {
+                        pieces.push((s, e));
+                    }
+                }
+                let chunks = (crate::shadow::wide_threads_count() + 1).min(pieces.len()).max(1);
+                let pieces_arc = std::sync::Arc::new(pieces);
                 let out: std::sync::Arc<Vec<Mutex<Option<(Vec<(usize, usize, usize)>, Vec<usize>, u64, u64, u64)>>>> =
                     std::sync::Arc::new((0..chunks).map(|_| Mutex::new(None)).collect());
                 let out_w = out.clone();
-                let chunk_len = merged_arc.len().div_ceil(chunks);
+                let chunk_len = pieces_arc.len().div_ceil(chunks);
                 crate::shadow::wide_each(chunks, move |c| {
                     let lo = c * chunk_len;
-                    let hi = (lo + chunk_len).min(merged_arc.len());
+                    let hi = (lo + chunk_len).min(pieces_arc.len());
                     if lo >= hi {
                         return;
                     }
                     let (mut lp, mut lo_vec) = (Vec::new(), Vec::new());
                     let (mut lq, mut ln, mut ls) = (0u64, 0u64, 0u64);
-                    for &(start, end) in &merged_arc[lo..hi] {
+                    for &(start, end) in &pieces_arc[lo..hi] {
                         let (q, n, s) = table_pages_unguarded_in(start, end, run_free, &mut lp, &mut lo_vec);
                         lq += q;
                         ln += n;
@@ -5833,8 +5934,7 @@ fn protect_here(g: &Guards, from: usize, to: usize) {
             done = false;
         }
         let vp_ns = started.elapsed().as_nanos() as u64;
-        VP_STATS[0].fetch_add(vp_ns, std::sync::atomic::Ordering::Relaxed);
-        VP_STATS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        record_vp_stat(vp_ns, false);
         if done || to - from == 1 {
             guard_class(from, to - from);
             #[cfg(feature = "diagnostics")]
@@ -5883,35 +5983,95 @@ fn protect_here(g: &Guards, from: usize, to: usize) {
     }
 }
 
-/// [`protect_here`] block by block, of a run that could not be made read-only
-/// as one; the blocks' bits are set.
-fn protect_each(g: &Guards, from: usize, to: usize, set: &impl Fn(usize, usize) -> bool, note: &impl Fn(&Guards, usize, usize)) {
+/// [`protect_here`] by binary bisection when a contiguous run fails to be made
+/// read-only as one; the blocks' bits are set.
+fn protect_each(
+    g: &Guards,
+    from: usize,
+    to: usize,
+    set: &impl Fn(usize, usize) -> bool,
+    note: &impl Fn(&Guards, usize, usize),
+) {
+    if from >= to {
+        return;
+    }
     let mut uncommitted_until = from;
     let mut is_placeholder = false;
     let holes = known_holes();
-    for block in from..to {
-        // (Not one question a block of a region that is not there.)
-        if block >= uncommitted_until && set(block, block + 1) {
-            note(g, block, block + 1);
-            continue;
+    let mark_absent = |block: usize, ph: bool| {
+        #[cfg(test)]
+        in_flight(Step::Absent);
+        g.absent.insert(block);
+        if holes && ph {
+            g.held.insert(block);
         }
-        if block >= uncommitted_until {
-            let (end, ph) = query_uncommitted(block);
-            uncommitted_until = end;
-            is_placeholder = ph;
-            #[cfg(feature = "diagnostics")]
-            tally(9, 1);
+        PROTECTED.clear(block);
+    };
+    let mut stack: Vec<(usize, usize)> = Vec::new();
+    let (end, ph) = query_uncommitted(from);
+    #[cfg(feature = "diagnostics")]
+    tally(9, 1);
+    if end > from {
+        uncommitted_until = end;
+        is_placeholder = ph;
+        let skip_to = to.min(end);
+        for block in from..skip_to {
+            mark_absent(block, is_placeholder);
         }
-        if block < uncommitted_until {
-            #[cfg(test)]
-            in_flight(Step::Absent);
-            g.absent.insert(block);
-            if holes && is_placeholder {
-                g.held.insert(block);
+        if skip_to >= to {
+            return;
+        }
+        stack.push((skip_to, to));
+    } else if to - from == 1 {
+        // `protect_here` already tried `set(from, from + 1)` and `lo` is committed.
+        PROTECTED.clear(from);
+        return;
+    } else {
+        // `protect_here` already tried `set(from, to)` and failed; bisect immediately.
+        let mid = from + (to - from) / 2;
+        stack.push((mid, to));
+        stack.push((from, mid));
+    }
+    while let Some((mut lo, hi)) = stack.pop() {
+        if lo < uncommitted_until {
+            let skip_to = hi.min(uncommitted_until);
+            for block in lo..skip_to {
+                mark_absent(block, is_placeholder);
+            }
+            lo = skip_to;
+            if lo >= hi {
+                continue;
             }
         }
-        // (After what was found is noted: [`guards_settled`].)
-        PROTECTED.clear(block);
+        if set(lo, hi) {
+            #[cfg(test)]
+            in_flight(Step::ReadOnly);
+            note(g, lo, hi);
+            continue;
+        }
+        let (end, ph) = query_uncommitted(lo);
+        #[cfg(feature = "diagnostics")]
+        tally(9, 1);
+        if end > lo {
+            uncommitted_until = end;
+            is_placeholder = ph;
+            let skip_to = hi.min(end);
+            for block in lo..skip_to {
+                mark_absent(block, is_placeholder);
+            }
+            if skip_to < hi {
+                stack.push((skip_to, hi));
+            }
+            continue;
+        }
+        if hi - lo == 1 {
+            // (After what was found is noted: [`guards_settled`].)
+            PROTECTED.clear(lo);
+        } else {
+            let mid = lo + (hi - lo) / 2;
+            stack.push((mid, hi));
+            stack.push((lo, mid));
+        }
     }
 }
 
@@ -6321,6 +6481,15 @@ pub(crate) fn views_mapped(section: usize, offset: u64, len: usize) {
         return;
     }
     let ranges = crate::inplace::views_of_section(section, offset, len);
+    views_mapped_ranges(ranges);
+}
+
+/// Coalesced [`views_mapped`] operating on pre-collected `(at, bytes)` ranges
+/// (used by [`crate::inplace::title_memory_views_batch`]).
+pub(crate) fn views_mapped_ranges(ranges: Vec<(usize, usize)>) {
+    if !view_guard() || ranges.is_empty() {
+        return;
+    }
     // (A block is noted in `PROTECTED` ahead of the look at its page's views
     // that did not find this one yet.)
     if !ranges.iter().any(|&(at, n)| PROTECTED.any(at / BLOCK, (at + n).div_ceil(BLOCK))) {

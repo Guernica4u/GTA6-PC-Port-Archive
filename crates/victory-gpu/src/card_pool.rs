@@ -52,6 +52,9 @@ struct Pool {
 }
 
 static POOL: Mutex<Option<Pool>> = Mutex::new(None);
+/// Serializes 4 MiB heap creation outside [`POOL`] so concurrent threads
+/// allocating from existing pools never block behind `CreateHeap`/`resident`.
+static GROW: Mutex<()> = Mutex::new(());
 
 /// Whether small buffers are placed here (`VICTORY_CARD_POOL=0`: no).
 pub(crate) fn on() -> bool {
@@ -88,55 +91,83 @@ impl Pool {
         })
     }
 
-    /// Room for `n` slots: in a block there, else after a reclaim, else in a
-    /// new block.
-    fn place(&mut self, device: &ID3D12Device, n: u32, caller: &'static std::panic::Location<'static>) -> Option<(usize, u32)> {
+    /// Reserves `n` contiguous free slots (marking them used while keeping a
+    /// heap handle) under `POOL.lock()`, reclaiming once if needed. Returns
+    /// `None` if a new 4 MiB heap must be created outside the mutex.
+    fn try_reserve(&mut self, n: u32) -> Option<(usize, u32, ID3D12Heap)> {
         if self.reclaimed.is_none_or(|t| t.elapsed() >= RECLAIM_EVERY) {
             self.reclaim();
         }
-        if let Some(at) = self.room(n) {
-            return Some(at);
+        if let Some((b, first)) = self.room(n) {
+            self.blocks[b].used |= mask(first, n);
+            return Some((b, first, self.blocks[b].heap.clone()));
         }
         self.reclaim();
-        if let Some(at) = self.room(n) {
-            return Some(at);
-        }
-        let desc = D3D12_HEAP_DESC {
-            SizeInBytes: BLOCK,
-            Properties: D3D12_HEAP_PROPERTIES {
-                Type: D3D12_HEAP_TYPE_DEFAULT,
-                ..Default::default()
-            },
-            Alignment: D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT as u64,
-            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS | crate::host::not_resident(),
-        };
-        let mut heap: Option<ID3D12Heap> = None;
-        // SAFETY: plain creation of a device-local heap.
-        if let Err(e) = unsafe { device.CreateHeap(&desc, &mut heap) } {
-            tracing::warn!(error = %e, "no heap for small buffers; committed ones are made");
-            return None;
-        }
-        let heap = heap?;
-        if let Err(e) = crate::host::resident(device, &heap).and_then(|()| crate::host::mapped_at(device, caller)) {
-            tracing::warn!(error = %e, "heap for small buffers could not be made resident; committed ones are made");
-            return None;
-        }
-        crate::ledger::note(&heap, crate::ledger::slot_at("card buffer pool", caller, true), BLOCK, || {
-            format!("a {} MB heap of small card buffers", BLOCK >> 20)
-        });
-        self.blocks.push(Block { heap, used: 0 });
-        if self.blocks.len() % 16 == 1 {
-            let used: u64 = self.blocks.iter().map(|b| u64::from(b.used.count_ones()) * SLOT).sum();
-            tracing::info!(
-                blocks = self.blocks.len(),
-                mb = (self.blocks.len() as u64 * BLOCK) >> 20,
-                used_mb = used >> 20,
-                buffers = self.live.len(),
-                "small device-local buffers: a heap more (VICTORY_CARD_POOL)"
-            );
-        }
-        Some((self.blocks.len() - 1, 0))
+        let (b, first) = self.room(n)?;
+        self.blocks[b].used |= mask(first, n);
+        Some((b, first, self.blocks[b].heap.clone()))
     }
+}
+
+fn reserve_or_grow(
+    device: &ID3D12Device,
+    n: u32,
+    caller: &'static std::panic::Location<'static>,
+) -> Option<(usize, u32, ID3D12Heap)> {
+    {
+        let mut guard = POOL.lock().unwrap_or_else(|e| e.into_inner());
+        let pool = guard.get_or_insert_with(Pool::default);
+        if let Some(hit) = pool.try_reserve(n) {
+            return Some(hit);
+        }
+    }
+    let _grow = GROW.lock().unwrap_or_else(|e| e.into_inner());
+    {
+        let mut guard = POOL.lock().unwrap_or_else(|e| e.into_inner());
+        let pool = guard.get_or_insert_with(Pool::default);
+        if let Some(hit) = pool.try_reserve(n) {
+            return Some(hit);
+        }
+    }
+    let desc = D3D12_HEAP_DESC {
+        SizeInBytes: BLOCK,
+        Properties: D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_DEFAULT,
+            ..Default::default()
+        },
+        Alignment: D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT as u64,
+        Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS | crate::host::not_resident(),
+    };
+    let mut heap: Option<ID3D12Heap> = None;
+    // SAFETY: plain creation of a device-local heap outside `POOL.lock()`.
+    if let Err(e) = unsafe { device.CreateHeap(&desc, &mut heap) } {
+        tracing::warn!(error = %e, "no heap for small buffers; committed ones are made");
+        return None;
+    }
+    let heap = heap?;
+    if let Err(e) = crate::host::resident(device, &heap).and_then(|()| crate::host::mapped_at(device, caller)) {
+        tracing::warn!(error = %e, "heap for small buffers could not be made resident; committed ones are made");
+        return None;
+    }
+    crate::ledger::note(&heap, crate::ledger::slot_at("card buffer pool", caller, true), BLOCK, || {
+        format!("a {} MB heap of small card buffers", BLOCK >> 20)
+    });
+    let mut guard = POOL.lock().unwrap_or_else(|e| e.into_inner());
+    let pool = guard.get_or_insert_with(Pool::default);
+    let block = pool.blocks.len();
+    let heap_out = heap.clone();
+    pool.blocks.push(Block { heap, used: mask(0, n) });
+    if pool.blocks.len() % 16 == 1 {
+        let used: u64 = pool.blocks.iter().map(|b| u64::from(b.used.count_ones()) * SLOT).sum();
+        tracing::info!(
+            blocks = pool.blocks.len(),
+            mb = (pool.blocks.len() as u64 * BLOCK) >> 20,
+            used_mb = used >> 20,
+            buffers = pool.live.len(),
+            "small device-local buffers: a heap more (VICTORY_CARD_POOL)"
+        );
+    }
+    Some((block, 0, heap_out))
 }
 
 /// A buffer of `size` bytes in the card's own memory that shaders may write
@@ -154,9 +185,7 @@ pub(crate) fn buffer(device: &ID3D12Device, size: u64) -> Option<ID3D12Resource>
     }
     let caller = std::panic::Location::caller();
     let n = size.div_ceil(SLOT) as u32;
-    let mut guard = POOL.lock().unwrap_or_else(|e| e.into_inner());
-    let pool = guard.get_or_insert_with(Pool::default);
-    let (block, first) = pool.place(device, n, caller)?;
+    let (block, first, heap) = reserve_or_grow(device, n, caller)?;
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
         Width: size,
@@ -169,11 +198,11 @@ pub(crate) fn buffer(device: &ID3D12Device, size: u64) -> Option<ID3D12Resource>
         ..Default::default()
     };
     let mut buffer: Option<ID3D12Resource> = None;
-    // SAFETY: a buffer at a 64 KiB multiple of a buffer heap, inside it, over
-    // slots no live buffer has.
+    // SAFETY: a buffer at a 64 KiB multiple of `heap`, inside it, over slots
+    // reserved exclusively under `POOL`.
     let made = unsafe {
         device.CreatePlacedResource(
-            &pool.blocks[block].heap,
+            &heap,
             u64::from(first) * SLOT,
             &desc,
             D3D12_RESOURCE_STATE_COMMON,
@@ -183,13 +212,29 @@ pub(crate) fn buffer(device: &ID3D12Device, size: u64) -> Option<ID3D12Resource>
     };
     if let Err(e) = made {
         tracing::warn!(error = %e, size, "no placed small buffer; a committed one is made");
+        let mut guard = POOL.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pool) = guard.as_mut()
+            && let Some(b) = pool.blocks.get_mut(block)
+        {
+            b.used &= !mask(first, n);
+        }
         return None;
     }
-    let buffer = buffer?;
+    let Some(buffer) = buffer else {
+        let mut guard = POOL.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pool) = guard.as_mut()
+            && let Some(b) = pool.blocks.get_mut(block)
+        {
+            b.used &= !mask(first, n);
+        }
+        return None;
+    };
     #[cfg(feature = "diagnostics")]
     crate::book::made(&buffer, || "a pooled unordered access buffer".into());
-    pool.blocks[block].used |= mask(first, n);
-    pool.live.insert(buffer.as_raw() as usize, (buffer.clone(), block, first, n));
+    let mut guard = POOL.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(pool) = guard.as_mut() {
+        pool.live.insert(buffer.as_raw() as usize, (buffer.clone(), block, first, n));
+    }
     Some(buffer)
 }
 

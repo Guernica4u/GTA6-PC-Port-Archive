@@ -337,10 +337,16 @@ pub(crate) fn not_resident() -> D3D12_HEAP_FLAGS {
     if wait_resident() { D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT } else { D3D12_HEAP_FLAG_NONE }
 }
 
+const MAPPED_SLOTS: usize = 8;
+
 /// A queue of its own that new memory is waited for with ([`mapped`]).
 struct Aside {
     queue: ID3D12CommandQueue,
-    list: ID3D12CommandList,
+    /// Ring of pre-recorded 16-byte copy lists and the fence value of each
+    /// slot's last flight so concurrent callers never serialize on a single
+    /// blocking wait inside `ASIDE`.
+    slots: [(ID3D12CommandList, u64); MAPPED_SLOTS],
+    next: usize,
     fence: ID3D12Fence,
     value: u64,
     _keep: (ID3D12CommandAllocator, [ID3D12Resource; 2]),
@@ -408,30 +414,41 @@ pub(crate) fn mapped_at(device: &ID3D12Device, caller: &'static std::panic::Loca
                 ..Default::default()
             })?;
             let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY)?;
-            let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &allocator, None)?;
-            list.CopyBufferRegion(&to, 0, &from, 0, 16);
-            list.Close()?;
+            let mut lists: Vec<(ID3D12CommandList, u64)> = Vec::with_capacity(MAPPED_SLOTS);
+            for i in 0..MAPPED_SLOTS {
+                let list: ID3D12GraphicsCommandList =
+                    device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &allocator, None)?;
+                let off = (i * 16) as u64;
+                list.CopyBufferRegion(&to, off, &from, off, 16);
+                list.Close()?;
+                lists.push((list.cast()?, 0));
+            }
+            let slots: [(ID3D12CommandList, u64); MAPPED_SLOTS] = lists
+                .try_into()
+                .map_err(|_| windows::core::Error::empty())?;
             *aside = Some(Aside {
                 queue,
-                list: list.cast()?,
+                slots,
+                next: 0,
                 fence: device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?,
                 value: 0,
                 _keep: (allocator, [from, to]),
             });
         }
         let Some(a) = aside.as_mut() else { return Ok(()) };
-        // This one recorded list is re-executed every time card memory is made.
-        // Handing the copy queue a list whose previous flight has not landed is
-        // what D3D12 rejects with "the command queue fence has not advanced"
-        // (id 553) and then removes the device for. A null event blocks until
-        // the fence reaches the value.
-        if a.value > 0 && a.fence.GetCompletedValue() < a.value {
-            // A null event waits instead of signalling; already inside this
-            // function's unsafe block.
-            a.fence.SetEventOnCompletion(a.value, windows::Win32::Foundation::HANDLE::default())?;
+        // Pick the oldest pre-recorded list in the ring. Handing the copy queue
+        // a list whose previous flight has not landed is rejected by D3D12 (id
+        // 553); with 8 slots, a slot only waits if 8 flights are simultaneously
+        // active instead of blocking every concurrent caller behind the prior one.
+        let slot_idx = a.next;
+        a.next = (a.next + 1) % MAPPED_SLOTS;
+        let last_flight = a.slots[slot_idx].1;
+        if last_flight > 0 && a.fence.GetCompletedValue() < last_flight {
+            a.fence.SetEventOnCompletion(last_flight, windows::Win32::Foundation::HANDLE::default())?;
         }
-        a.queue.ExecuteCommandLists(&[Some(a.list.clone())]);
+        a.queue.ExecuteCommandLists(&[Some(a.slots[slot_idx].0.clone())]);
         a.value += 1;
+        a.slots[slot_idx].1 = a.value;
         a.queue.Signal(&a.fence, a.value)?;
         (a.fence.clone(), a.value)
     }
@@ -518,6 +535,15 @@ pub(crate) fn resident(device: &ID3D12Device, object: &impl Interface) -> window
 
 /// Times, microseconds and the longest of [`resident`].
 static RESIDENT: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// Cumulative `(mapped_us, resident_us, card_idle_behind_us)` for per-frame hitch attribution.
+pub(super) fn hitch_counters_us() -> (u64, u64, u64) {
+    (
+        MAPPED[1].load(Ordering::Relaxed),
+        RESIDENT[1].load(Ordering::Relaxed),
+        CARD_CLOCK_US[1].load(Ordering::Relaxed),
+    )
+}
 
 /// Whether memory the card was given stays with it while there is room (on
 /// by default; `VICTORY_KEEP_FREED=0`: it is given back as before). A shader
@@ -706,17 +732,19 @@ fn sweep() {
     let now = now_ms();
     let last = LAST.load(Ordering::Relaxed);
     // (`VICTORY_VRAM_POLICY`: react within 250 ms when a WDDM budget drop leaves
-    // usage at >= 80% of the new budget; ignore harmless budget oscillations well
-    // below the target line so `sweep()` stays at 1 Hz instead of 10 Hz.)
+    // usage at >= `target_percent` (85%) of the new budget; ignore harmless
+    // budget oscillations below the target line so `sweep()` stays at 1 Hz
+    // instead of hammering eviction at 4 Hz.)
     let early_budget = now < last + 1000
         && now >= last + 250
         && now >= LAST_BUDGET_CHECK.load(Ordering::Relaxed) + 250
         && crate::vram::budget_changed()
         && {
             LAST_BUDGET_CHECK.store(now, Ordering::Relaxed);
+            let target = u128::from(crate::vram::target_percent());
             host()
                 .and_then(|h| h.video_memory_raw())
-                .is_none_or(|[budget, used, ..]| budget > 0 && u128::from(used) * 100 >= u128::from(budget) * 80)
+                .is_none_or(|[budget, used, ..]| budget > 0 && u128::from(used) * 100 >= u128::from(budget) * target)
         };
     let due = now >= last + 1000 || early_budget;
     if !due
@@ -967,9 +995,70 @@ fn bury(finished: u64) {
             }
             retired.drain(..n).collect()
         };
-        // (Thousands of references let go a frame: not on the thread that
-        // lands flights, which the title's fences wait for.)
-        later(move || drop(done));
+        // (Thousands of references let go a frame: drop paced on a dedicated
+        // lowest-priority thread so COM `Release()` bursts neither stall
+        // fence-landing nor contend with `victory-later` housekeeping or
+        // frame-critical pool locks.)
+        drop_later(done);
+    }
+}
+
+/// Drops a batch of retired GPU/host objects on a dedicated lowest-priority
+/// thread (`victory-drop`), pacing large batches in chunks of 64 so COM
+/// `Release()` storms never burst-stall rendering threads.
+pub(crate) fn drop_later<T: Send + 'static>(items: Vec<T>) {
+    if items.is_empty() {
+        return;
+    }
+    if !crate::toggled!("VICTORY_LATER") {
+        drop(items);
+        return;
+    }
+    type Job = Box<dyn FnOnce() + Send>;
+    static QUEUE: OnceLock<Option<std::sync::mpsc::Sender<Job>>> = OnceLock::new();
+    let sender = QUEUE.get_or_init(|| {
+        let (send, receive) = std::sync::mpsc::channel::<Job>();
+        std::thread::Builder::new()
+            .name("victory-drop".into())
+            .spawn(move || {
+                // SAFETY: lowering our own background dropper thread priority.
+                unsafe {
+                    use windows::Win32::System::Threading::*;
+                    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
+                }
+                while let Ok(job) = receive.recv() {
+                    job();
+                }
+            })
+            .ok()
+            .map(|_| send)
+    });
+    let job: Job = Box::new(move || {
+        const CHUNK: usize = 64;
+        if items.len() <= CHUNK {
+            drop(items);
+            return;
+        }
+        let mut iter = items.into_iter();
+        loop {
+            let mut n = 0;
+            for item in iter.by_ref().take(CHUNK) {
+                drop(item);
+                n += 1;
+            }
+            if n < CHUNK {
+                break;
+            }
+            std::thread::yield_now();
+        }
+    });
+    match sender {
+        Some(send) => {
+            if let Err(std::sync::mpsc::SendError(job)) = send.send(job) {
+                job();
+            }
+        }
+        None => job(),
     }
 }
 
@@ -1125,6 +1214,11 @@ static SUBMISSION_US: [std::sync::atomic::AtomicU64; 2] =
 /// `[2]` `run_deferred` + `batch.fill` + `batch.flush` + preludes,
 /// `[3]` snapshots + `card_before` + `picked`, `[4]` heaps wait.
 static PREP_PHASE_US: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
+/// Cumulative `Host::submit` sub-phase microseconds for per-frame hitch attribution.
+pub(super) fn prep_phase_us() -> [u64; 5] {
+    [0, 1, 2, 3, 4].map(|i| PREP_PHASE_US[i].load(Ordering::Relaxed))
+}
 
 pub(super) fn prep_phase_line(frames: f64) {
     let ms = [0, 1, 2, 3, 4].map(|i| PREP_PHASE_US[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames);
@@ -6602,7 +6696,7 @@ impl Host {
     /// behind them, and an idle stretch of the card, if one was under way,
     /// ends here ([`CARD_CLOCK_US`]).
     fn card_sent(&self) {
-        if !victory_core::logging::stats_enabled() {
+        if !victory_core::logging::stats_enabled() && !panel::log_hitches_on() {
             return;
         }
         let Some(clock) = self.card_clock() else {
@@ -8699,11 +8793,11 @@ impl Host {
         // one at every present).
         static SWEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         if !behind {
-            // (With the send stage: nothing in the air means every handed
-            // submission has run; this waits for the end of its thread's
-            // call, if it is still in it.)
-            send_stage::drain();
             if upcheck::on() {
+                // (With the send stage: nothing in the air means every handed
+                // submission has run; this waits for the end of its thread's
+                // call, if it is still in it.)
+                send_stage::drain();
                 upcheck::at_rest(self);
             }
             sweep();
@@ -11047,7 +11141,7 @@ impl HostList {
             let key = std::sync::Arc::as_ptr(copy) as usize;
             // A texture cut from a block may lie where another did: what the card
             // holds of that one is done with before the first upload into this one.
-            if *first_upload && crate::pool::is_pooled(&copy.texture) {
+            if *first_upload && copy.pooled {
                 aliasing.push(D3D12_RESOURCE_BARRIER {
                     Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
                     Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,

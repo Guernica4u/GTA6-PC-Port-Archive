@@ -183,8 +183,14 @@ pub(super) trait Work: Send {
 /// card's line (`crate::host`) counts all of it as the title not having
 /// submitted; this says how much of it was the translation of lists.
 static STOOD: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+static STOOD_TOTAL: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 const STOOD_EMPTY: usize = 0;
 const STOOD_LISTS: usize = 1;
+
+/// Monotonic cumulative `(stood_empty_us, stood_lists_us)` for `SLOW_PRESENT`.
+pub(crate) fn stood_totals_us() -> [u64; 2] {
+    [STOOD_TOTAL[0].load(Relaxed), STOOD_TOTAL[1].load(Relaxed)]
+}
 const STOOD_FENCE: usize = 2;
 const STOOD_VALUE: usize = 3;
 const STOOD_OTHER: usize = 4;
@@ -591,7 +597,11 @@ impl<W: Work> Lane<W> {
                     }
                 }
                 if let Some((why, since)) = standing {
-                    STOOD[why].fetch_add(since.elapsed().as_micros() as u64, Relaxed);
+                    let us = since.elapsed().as_micros() as u64;
+                    STOOD[why].fetch_add(us, Relaxed);
+                    if why < 2 {
+                        STOOD_TOTAL[why].fetch_add(us, Relaxed);
+                    }
                 }
                 (state.asked, state.next)
             };

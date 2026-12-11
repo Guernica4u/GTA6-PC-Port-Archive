@@ -17,9 +17,15 @@ pub(super) const BUFFERS: u32 = 4;
 /// Microseconds spent inside `IDXGISwapChain::Present` since the last meter
 /// tick (for diagnosing DWM / FFX / driver present stalls in release logs).
 static PRESENT_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PRESENT_US_TOTAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 pub(super) fn record_present_us(us: u64) {
     PRESENT_US.fetch_add(us, Ordering::Relaxed);
+    PRESENT_US_TOTAL.fetch_add(us, Ordering::Relaxed);
+}
+
+pub(super) fn present_us_total() -> u64 {
+    PRESENT_US_TOTAL.load(Ordering::Relaxed)
 }
 
 /// Appends a compact per-reason breakdown ` (reason=N, ...)` for non-zero
@@ -769,6 +775,8 @@ fn finish_present(
             p.panel.set_generation(fg.rate());
         }
         p.panel.frame(p.meter.line_due_at(finished_at), finished_at);
+    } else {
+        p.panel.log_present_if_enabled(finished_at);
     }
     p.meter.record_present_at(p.hwnd, status, finished_at)
 }

@@ -846,25 +846,37 @@ fn run_prep(prep: &SubmissionPrep) {
         let mut shadows_held = 0u64;
         let mut early_fills = Vec::new();
 
+        // Skip multi-megabyte buffers in R2 early copy so a background worker
+        // never holds `try_early_lock` across a huge upload while `victory-submit`
+        // stalls on `EARLY_WAIT`.
+        const MAX_R2_SPAN_BYTES: usize = 4 << 20;
         crate::watch::with_local_ahead(&covered, || {
+            if prep.stop.load(Ordering::Relaxed) {
+                return;
+            }
             // Pre-guard any eligible soft-table spans once for this R2 early-copy
             // batch so `shadow.update()` does not issue uncoalesced per-span
             // `guard_soft_aliases` / `VirtualProtect` calls.
             let soft_sr: Vec<(usize, usize)> = copy_spans
                 .iter()
                 .filter(|(shadow, from, to)| {
-                    !super::touches(&air, *from, *to)
+                    to.saturating_sub(*from) <= MAX_R2_SPAN_BYTES
+                        && !super::touches(&air, *from, *to)
                         && crate::soft::any(*from, *to)
                         && !shadow.nothing_new_fast(*from, *to - *from)
                 })
                 .map(|(_, from, to)| (*from, *to))
                 .collect();
-            let _soft_preguarded =
-                (!soft_sr.is_empty()).then(|| crate::soft::guard_views_ranges_scoped_inline(&soft_sr));
+            let _soft_preguarded = (!soft_sr.is_empty() && !prep.stop.load(Ordering::Relaxed))
+                .then(|| crate::soft::guard_views_ranges_scoped_inline(&soft_sr));
             // 3a. Buffer shadows that no active flight holds.
             for (shadow, from, to) in copy_spans {
                 if prep.stop.load(Ordering::Relaxed) {
                     break;
+                }
+                if to.saturating_sub(from) > MAX_R2_SPAN_BYTES {
+                    shadows_held += 1;
+                    continue;
                 }
                 if super::touches(&air, from, to) {
                     shadows_held += 1;

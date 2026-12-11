@@ -119,7 +119,10 @@ impl Pending {
             let _ = made.set(None);
         }
         Pending {
-            screen: graphics.as_ref().is_some_and(|g| g.screen_pass()),
+            // Mesh shaders always have empty vertex `inputs` even for heavy
+            // world-geometry passes, so never classify mesh PSOs as screen passes.
+            screen: !shaders.iter().any(|s| s.stage == "mesh")
+                && graphics.as_ref().is_some_and(|g| g.screen_pass()),
             record_used,
             shaders,
             graphics,
@@ -982,7 +985,9 @@ fn wait(p: &Pending, frame: u64) {
             shaders = ?p.shaders,
             "a pass over the screen was waited for (VICTORY_SCREEN_WAIT_MS=0: dropped past half a second a frame)"
         );
-    } else if waited >= Duration::from_millis(50) {
+    } else if waited >= Duration::from_millis(50)
+        || (crate::host::panel::log_hitches_on() && waited >= Duration::from_millis(15))
+    {
         tracing::info!(
             ms = waited.as_millis() as u64,
             kind = p.stall_kind(),
@@ -1210,7 +1215,11 @@ impl Queue {
     /// Queues an unrequested pipeline or promotes one queued at creation.
     /// Returns whether it is new to the queue, or `None` if nothing changed.
     fn push(&mut self, p: &Arc<Pending>, priority: u8) -> Option<bool> {
-        self.push_as(p, priority, slow_limit() != usize::MAX && super::library::slow(&p.key))
+        let is_slow = priority != REQUESTED
+            && !super::library::has_loaded_blob()
+            && slow_limit() != usize::MAX
+            && super::library::slow(&p.key);
+        self.push_as(p, priority, is_slow)
     }
 
     fn push_as(&mut self, p: &Arc<Pending>, priority: u8, slow: bool) -> Option<bool> {
@@ -1249,25 +1258,40 @@ impl Queue {
         list.push_front(p.clone());
     }
 
+    #[cfg(test)]
     fn pop(&mut self, screens_only: bool, slow_limit: usize) -> Option<Arc<Pending>> {
+        self.pop_with_kind(screens_only, slow_limit).map(|(p, _)| p)
+    }
+
+    /// Pops the next queued pipeline and reports whether it sits on the
+    /// critical frame path (`screen` or `requested` at bind/draw time).
+    fn pop_with_kind(&mut self, screens_only: bool, slow_limit: usize) -> Option<(Arc<Pending>, bool)> {
         // An early entry can have been promoted and claimed already.
         let unclaimed = |list: &mut VecDeque<Arc<Pending>>| {
             std::iter::from_fn(|| list.pop_front()).find(|p| p.queue_state.load(Ordering::Relaxed) == EARLY)
         };
+        let mut urgent = false;
         let mut p = self.screen.pop_front();
-        if p.is_none() && !screens_only {
-            p = self.requested.pop_front().or_else(|| unclaimed(&mut self.early));
-            if p.is_none() && self.slow_now < slow_limit {
-                p = unclaimed(&mut self.slow);
-                if let Some(p) = &p {
-                    p.was_slow.store(true, Ordering::Relaxed);
-                    self.slow_now += 1;
+        if p.is_some() {
+            urgent = true;
+        } else if !screens_only {
+            if let Some(req) = self.requested.pop_front() {
+                p = Some(req);
+                urgent = true;
+            } else {
+                p = unclaimed(&mut self.early);
+                if p.is_none() && self.slow_now < slow_limit {
+                    p = unclaimed(&mut self.slow);
+                    if let Some(p) = &p {
+                        p.was_slow.store(true, Ordering::Relaxed);
+                        self.slow_now += 1;
+                    }
                 }
             }
         }
         let p = p?;
         p.queue_state.store(MAKING, Ordering::Relaxed);
-        Some(p)
+        Some((p, urgent))
     }
 }
 
@@ -1331,7 +1355,7 @@ fn effective_slow_limit(base_limit: usize, _nvidia_mode: bool, has_loaded_blob: 
     if has_loaded_blob { usize::MAX } else { base_limit }
 }
 
-fn next(screens_only: bool) -> Arc<Pending> {
+fn next_with_kind(screens_only: bool) -> (Arc<Pending>, bool) {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     loop {
         let limit = effective_slow_limit(
@@ -1339,8 +1363,8 @@ fn next(screens_only: bool) -> Arc<Pending> {
             victory_shader::emit::nvidia_mode(),
             super::library::has_loaded_blob(),
         );
-        if let Some(p) = queue.pop(screens_only, limit) {
-            return p;
+        if let Some(item) = queue.pop_with_kind(screens_only, limit) {
+            return item;
         }
         queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
     }
@@ -1451,14 +1475,49 @@ fn spawn_worker(screens_only: bool) -> bool {
             // (Upstream `e168b47` raises the workers to normal while the title
             // is held at its menu; we have no such hold signal, so no raise.)
             let lowest = !screens_only && std::env::var_os("VICTORY_PIPELINE_LOWEST").is_none_or(|v| v != "0");
+            // During boot/loading (before 3D world rendering begins), run at
+            // `THREAD_PRIORITY_BELOW_NORMAL` so cached PSO preloads finish
+            // before gameplay rather than spilling `LoadPipeline` spikes into
+            // `spawn_idle`/`cruise_out`; drop to `THREAD_PRIORITY_LOWEST` once
+            // gameplay draws start.
+            let mut is_lowest = false;
+            let mut boosted = false;
             // SAFETY: a plain call on our own thread.
             unsafe {
                 use windows::Win32::System::Threading::*;
-                let priority = if lowest { THREAD_PRIORITY_LOWEST } else { THREAD_PRIORITY_BELOW_NORMAL };
-                let _ = SetThreadPriority(GetCurrentThread(), priority);
+                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
             }
             loop {
-                let p = next(screens_only);
+                let was_lowest = is_lowest;
+                if lowest && !is_lowest && crate::draw::drawn() >= 50_000 {
+                    is_lowest = true;
+                }
+                if boosted || (is_lowest && !was_lowest) {
+                    // SAFETY: a plain call on our own thread.
+                    unsafe {
+                        use windows::Win32::System::Threading::*;
+                        let base = if is_lowest {
+                            THREAD_PRIORITY_LOWEST
+                        } else {
+                            THREAD_PRIORITY_BELOW_NORMAL
+                        };
+                        let _ = SetThreadPriority(GetCurrentThread(), base);
+                    }
+                    boosted = false;
+                }
+                let (p, urgent) = next_with_kind(screens_only);
+                if urgent {
+                    // Temporarily restore normal priority for bind-critical
+                    // `SCREEN` / `REQUESTED` compiles (including cached
+                    // `LoadPipeline`) so low-priority background work never
+                    // starves them into a frame stall.
+                    // SAFETY: a plain call on our own thread.
+                    unsafe {
+                        use windows::Win32::System::Threading::*;
+                        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
+                    }
+                    boosted = true;
+                }
                 {
                     // (If the compiler crashes in here this thread never
                     // returns: `lost` does what follows for it.)

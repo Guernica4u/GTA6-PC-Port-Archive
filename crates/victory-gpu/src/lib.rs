@@ -216,7 +216,10 @@ pub fn bench_sample_end() -> Vec<f64> {
 #[cfg(windows)]
 pub use memory::ready_ahead as title_memory_ready_ahead;
 #[cfg(windows)]
-pub use inplace::{title_memory_freeing, title_memory_section, title_memory_section_gone, title_memory_view};
+pub use inplace::{
+    title_memory_freeing, title_memory_section, title_memory_section_gone, title_memory_view,
+    title_memory_views_batch,
+};
 #[cfg(windows)]
 pub use soft::{
     Coming, SOFT_BATCH_ABORTED, SoftHooks, soft_abort_on_coming, soft_counts, soft_pages_level,

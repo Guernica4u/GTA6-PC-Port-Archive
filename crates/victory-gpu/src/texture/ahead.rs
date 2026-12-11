@@ -292,19 +292,19 @@ fn land_left(most: u64, frame: u64, of: u64, spent: u64) -> u64 {
 /// the submission was prepared) within the frame's [`land_us`] budget, without
 /// stalling behind newer uploads enqueued by `victory-textures` after handoff.
 pub(crate) fn land_through(target_seq: u64) {
-    land_through_with_headroom(target_seq, true);
+    land_through_with_headroom(target_seq, || true);
 }
 
 /// Starvation-aware [`land_through`]: waits for copy-queue-submitted uploads
-/// with sequence `<= target_seq` only while the graphics GPU already has
-/// enough in-flight headroom (`gpu_has_headroom`) so `victory-send` never lets
-/// the GPU run dry while waiting for best-effort texture landings.
-pub(crate) fn land_through_with_headroom(target_seq: u64, gpu_has_headroom: bool) {
+/// with sequence `<= target_seq` in short 250 us slices, re-checking
+/// `has_headroom()` on each slice so `victory-send` never lets the graphics GPU
+/// run dry while waiting for best-effort texture landings.
+pub(crate) fn land_through_with_headroom(target_seq: u64, has_headroom: impl Fn() -> bool) {
     let most = land_us();
     if most == 0
-        || !gpu_has_headroom
         || target_seq == 0
         || SUBMITTED_COUNT.load(std::sync::atomic::Ordering::Acquire) == 0
+        || !has_headroom()
     {
         return;
     }
@@ -322,7 +322,7 @@ pub(crate) fn land_through_with_headroom(target_seq: u64, gpu_has_headroom: bool
     }
     let began = std::time::Instant::now();
     let _waits = crate::timeline::span("a submission waits for textures on their way");
-    let there = wait_through(target_seq, began + std::time::Duration::from_micros(left));
+    let there = wait_through(target_seq, began + std::time::Duration::from_micros(left), &has_headroom);
     let took = began.elapsed().as_micros() as u64;
     if SPENT[0].swap(frame, Relaxed) == frame {
         SPENT[1].fetch_add(took, Relaxed);
@@ -335,15 +335,18 @@ pub(crate) fn land_through_with_headroom(target_seq: u64, gpu_has_headroom: bool
 }
 
 /// Waits until every copy-queue-submitted job with sequence `<= target_seq` has
-/// completed, or until `until`; whether all such jobs completed.
-fn wait_through(target_seq: u64, until: std::time::Instant) -> bool {
+/// completed, `has_headroom()` turns false, or `until` is reached; returns
+/// whether all such jobs completed.
+fn wait_through(target_seq: u64, until: std::time::Instant, has_headroom: &dyn Fn() -> bool) -> bool {
+    const SLICE: std::time::Duration = std::time::Duration::from_micros(250);
     let mut out = OUT.0.lock().unwrap_or_else(|e| e.into_inner());
     while out.submitted_in_flight.first().is_some_and(|&min| min <= target_seq) {
         let now = std::time::Instant::now();
-        if now >= until {
+        if now >= until || !has_headroom() {
             return false;
         }
-        out = OUT.1.wait_timeout(out, until - now).unwrap_or_else(|e| e.into_inner()).0;
+        let step = (until - now).min(SLICE);
+        out = OUT.1.wait_timeout(out, step).unwrap_or_else(|e| e.into_inner()).0;
     }
     true
 }
@@ -362,6 +365,29 @@ pub(crate) fn wait_idle(until: std::time::Instant) -> bool {
     true
 }
 
+/// Promotes any queued upload jobs matching `serials` to the front of [`QUEUE`]
+/// so upload workers pick them up immediately ahead of unrelated world textures.
+fn promote_serials(serials: &[u64]) {
+    let mut queue = QUEUE.0.lock().unwrap_or_else(|e| e.into_inner());
+    if queue.len() > 1 {
+        let mut urgent = Vec::new();
+        let mut i = 0;
+        while i < queue.len() {
+            if serials.contains(&queue[i].copy.serial) {
+                if let Some(job) = queue.remove(i) {
+                    urgent.push(job);
+                }
+            } else {
+                i += 1;
+            }
+        }
+        for job in urgent.into_iter().rev() {
+            queue.push_front(job);
+        }
+        QUEUE.1.notify_all();
+    }
+}
+
 /// Waits only until the specific host-texture `serials` are no longer pending
 /// in [`ON_THEIR_WAY`] (promoting any still queued to the front of [`QUEUE`]),
 /// or until `until`. Avoids stalling an exact decoration bake behind up to
@@ -375,28 +401,7 @@ pub(crate) fn wait_for_serials(serials: &[u64], until: std::time::Instant) -> bo
         return true;
     }
     drop(way);
-    // Promote any matching queued jobs to the front so upload workers pick them
-    // up immediately ahead of unrelated world textures.
-    {
-        let mut queue = QUEUE.0.lock().unwrap_or_else(|e| e.into_inner());
-        if queue.len() > 1 {
-            let mut urgent = Vec::new();
-            let mut i = 0;
-            while i < queue.len() {
-                if serials.contains(&queue[i].copy.serial) {
-                    if let Some(job) = queue.remove(i) {
-                        urgent.push(job);
-                    }
-                } else {
-                    i += 1;
-                }
-            }
-            for job in urgent.into_iter().rev() {
-                queue.push_front(job);
-            }
-            QUEUE.1.notify_all();
-        }
-    }
+    promote_serials(serials);
     let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
     while way.iter().any(|(s, _)| serials.contains(s)) {
         let now = std::time::Instant::now();
@@ -416,10 +421,11 @@ pub(crate) fn listed(copy: &HostTexture) {
         return;
     }
     STATS[5].fetch_add(1, Relaxed);
+    promote_serials(&[copy.serial]);
     let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
     let started = std::time::Instant::now();
     while way.iter().any(|(serial, _)| *serial == copy.serial) && started.elapsed().as_millis() < 1000 {
-        way = LANDED.wait_timeout(way, std::time::Duration::from_millis(50)).unwrap_or_else(|e| e.into_inner()).0;
+        way = LANDED.wait_timeout(way, std::time::Duration::from_millis(5)).unwrap_or_else(|e| e.into_inner()).0;
     }
 }
 
@@ -569,8 +575,18 @@ impl Worker {
                 }
             }
             // CPU detile/refresh runs concurrently with any in-flight GPU copy
-            // batch on the other `CopySlot`.
+            // batch on the other `CopySlot`. Poll the previous batch's fence
+            // before each job so completed GPU copies are reaped immediately
+            // instead of staying stuck in `OUT.submitted_in_flight` across the
+            // entire multi-ms CPU detile loop.
             for job in &jobs {
+                if let Some(ref p) = pending {
+                    // SAFETY: live fence of this worker's copy slot.
+                    if unsafe { self.slots[p.slot].fence.GetCompletedValue() } >= p.value {
+                        let done = pending.take().unwrap();
+                        self.finish_pending(done);
+                    }
+                }
                 job.staging.refresh();
             }
             let (staged, unstaged): (Vec<_>, Vec<_>) = jobs
