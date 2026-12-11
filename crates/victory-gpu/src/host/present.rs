@@ -175,7 +175,16 @@ pub(super) struct Meter {
     pub(super) last_sub_gpu_us: u64,
     pub(super) last_pres_us: u64,
     pub(super) logged: std::time::Instant,
+    /// Frames of [`SLOW_FRAME_MS`] or more since the last frame-rate line.
+    pub(super) slow_frames: u32,
+    /// Whether a frame was counted yet (the first one's time runs from start-up).
+    pub(super) counted_any: bool,
 }
+
+/// A frame this long or longer is a hitch a player sees; the frame-rate line
+/// says how many there were since the line before (`slow100=`), so the
+/// launcher's last-run summary can count them without the stats log.
+const SLOW_FRAME_MS: f32 = 100.0;
 
 impl Meter {
     pub(super) fn new() -> Self {
@@ -195,6 +204,8 @@ impl Meter {
             last_sub_gpu_us: SUBMISSION_US[1].load(Ordering::Relaxed),
             last_pres_us: PRESENT_US.load(Ordering::Relaxed),
             logged: now,
+            slow_frames: 0,
+            counted_any: false,
         }
     }
 
@@ -245,6 +256,10 @@ impl Meter {
         crate::copystat::presented();
         let dt_ms = now.saturating_duration_since(self.last_frame).as_secs_f32() * 1000.0;
         self.last_frame = now;
+        if self.counted_any && dt_ms >= SLOW_FRAME_MS {
+            self.slow_frames = self.slow_frames.saturating_add(1);
+        }
+        self.counted_any = true;
         if victory_core::logging::stats_enabled() {
             let cur_drawn = crate::draw::drawn();
             let cur_cpu = SUBMISSION_US[0].load(Ordering::Relaxed);
@@ -294,6 +309,11 @@ impl Meter {
         // 3 ms each second there (run ask-1), and 30 ms each 5 s (lane2-0).
         // Their counters are taken there, a moment after the frames counted.
         let five = self.logged.elapsed() >= std::time::Duration::from_secs(5);
+        let slow_frames = if five {
+            std::mem::take(&mut self.slow_frames)
+        } else {
+            0
+        };
         if five {
             self.logged = std::time::Instant::now();
         }
@@ -354,7 +374,7 @@ impl Meter {
                     }
                 }
                 tracing::info!(
-                    "{fps:.1} fps | {ms:.1}ms (prep {cpu:.1}ms, gpu {gpu:.1}ms, present {present_ms:.1}ms, idle {idle_ms:.1}ms, thin {thin_ms:.1}ms, readback {back_ms:.1}ms) | focused={focused} | draws={draws:.0}{pipe_note}"
+                    "{fps:.1} fps | {ms:.1}ms (prep {cpu:.1}ms, gpu {gpu:.1}ms, present {present_ms:.1}ms, idle {idle_ms:.1}ms, thin {thin_ms:.1}ms, readback {back_ms:.1}ms) | focused={focused} | draws={draws:.0}{pipe_note} | slow100={slow_frames}"
                 );
             }
             super::gpu_timings::line(frames);
