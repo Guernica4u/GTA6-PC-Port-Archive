@@ -140,6 +140,10 @@ no book yet (no `-Fast`/`-Cbv` run before) nothing is asked. `-NoAutoWarm` plays
 `-Warm`/`-WarmAll`/`-Shaders` never recurse into it, and `VICTORY_BENCH` runs leave warming to
 the benchmark.
 
+| Switch | Default | Effect |
+|---|---|---|
+| `VICTORY_DECODE_SLOTS_LAZY` | On | Set to `0` to use the tree index when decoding console shaders. |
+
 **Tip:** Close GPU/RAM-heavy apps (many browser tabs, Discord hardware acceleration,
 screen recorders) before playing, and ensure no previous `victory.exe` instance is still
 running.

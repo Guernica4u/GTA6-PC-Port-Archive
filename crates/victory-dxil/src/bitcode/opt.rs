@@ -3766,13 +3766,17 @@ impl Module {
                     None
                 };
                 if let Some(key) = across {
-                    if let Some(&first) = known.get(&key) {
-                        repl[i as usize] = Some(first);
-                        changed = true;
-                        continue;
+                    match known.entry(key) {
+                        std::collections::hash_map::Entry::Occupied(entry) => {
+                            repl[i as usize] = Some(*entry.get());
+                            changed = true;
+                            continue;
+                        }
+                        std::collections::hash_map::Entry::Vacant(entry) => {
+                            added.push(entry.key().clone());
+                            entry.insert(V::Inst(i));
+                        }
                     }
-                    known.insert(key.clone(), V::Inst(i));
-                    added.push(key);
                 }
                 // Reads of memory, and wave operations (the same lanes run
                 // the whole block): the block's own earlier one.
