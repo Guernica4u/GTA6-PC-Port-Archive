@@ -146,6 +146,38 @@ running.
 
 ---
 
+## Validating a benchmark A/B
+
+Run one arm at a time with the same executable, route, starting save, and
+existing cache. For a short gate, use `-Runs 1 -WarmTries 0 -WarmMinRuns 0`.
+
+```powershell
+.\scripts\ab.ps1 -Exe 'D:\Games\GTAVI\Game\game_scarlett_master.exe' `
+    -Config 'D:\bench\steady_route.toml' -Tag 'mpmc-check' `
+    -A @{ VICTORY_MPMC_SPIN_BOUND = '0' } -B @{ VICTORY_MPMC_SPIN_BOUND = '1' } `
+    -Runs 1 -WarmTries 0 -WarmMinRuns 0 -TreatmentArm B `
+    -RequireEngagement 'MPMC_PUSH_SPIN\b.*\bqueue_full=[1-9]\d*\b' `
+    -MaxDrawDeltaPct 10
+```
+
+`-RequireEngagement` takes a PowerShell/.NET regex that should match a line
+showing actual treatment activity. The scorer looks for it in each completed
+spot in `-TreatmentArm` (B by default). `-MaxDrawDeltaPct` compares the mean
+of periodic frame-log draw samples with arm A as the reference. Choose a
+tolerance that fits the route. Draw samples are a workload check. Matching
+them cannot establish identical gameplay.
+
+When either check is enabled, only accepted A/B spot pairs contribute to the
+score. The table prefers the whole-spot p95 from the benchmark. The scorer
+writes counts and exclusion reasons to
+`runs/<tag>/spot-validation.json` and keeps the raw logs and scorecards. Use
+a fresh tag for a new run, or pass `-ParseOnly` with the same tag and validation
+options to reevaluate saved runs without launching the title. A validation run
+exits with code 1 when no spot pair passes.
+
+---
+
+
 ## The launcher
 
 <p align="center">

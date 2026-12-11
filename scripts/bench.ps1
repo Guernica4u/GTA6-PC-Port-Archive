@@ -1,4 +1,4 @@
-﻿<#
+<#
 .SYNOPSIS
     Automated multi-location benchmark runner, coordinate bookmarker, and log summary parser.
 
@@ -191,6 +191,7 @@ function Parse-BenchLog {
                 seconds  = $s.DurationS
                 frames   = $s.Frames
                 avg_fps  = $s.AvgFpsEnd
+                p95_ms   = $s.P95Ms
                 fps      = & $stats $s.Fps
                 frame_ms = & $stats $s.FrameMs
                 prep_ms  = & $stats $s.PrepMs

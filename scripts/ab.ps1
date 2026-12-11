@@ -53,6 +53,9 @@ param(
     [double]$NoisePct = 0.5,
     [switch]$SelfTest,
     [switch]$ParseOnly,
+    [string]$RequireEngagement,
+    [ValidateSet('A', 'B')][string]$TreatmentArm = 'B',
+    [ValidateRange(0, 100)][Nullable[double]]$MaxDrawDeltaPct,
     [string]$CacheDir,
     [string]$DataDir,
     [string]$LogDir,
@@ -88,17 +91,117 @@ function Get-RunHealth([string]$Text) {
         $scoped = $kept -join "`n"
     }
     $pipeMaking = 0
-    foreach ($m in [regex]::Matches($scoped, 'pipe_making=(\d+)')) {
-        $pipeMaking += [int]$m.Groups[1].Value
+    foreach ($m in [regex]::Matches($scoped, '\b(?:pipe_making=(\d+)|pipe=(\d+) making)\b')) {
+        $pipeMaking += [int]($m.Groups[1].Value + $m.Groups[2].Value)
     }
     $fresh = [regex]::Matches($Text, '(\d+) compiled fresh')
     [PSCustomObject]@{
         # -1: the log does not say (an older build; the other signs decide).
         Fresh         = if ($fresh.Count -gt 0) { [int]$fresh[$fresh.Count - 1].Groups[1].Value } else { -1 }
         PipeMaking    = $pipeMaking
+        MeasuredFresh = ([regex]::Matches($scoped, 'BENCH_SPOT_END.*\bfresh_compiles=[1-9]\d*\b')).Count
+        InvalidSpots  = ([regex]::Matches($Text, '\bBENCH_(?:SPOT_INVALID|ERROR)\b')).Count
         CompileWaits  = ([regex]::Matches($scoped, 'pipeline compile wait stalled frame')).Count
         SlowPipelines = ([regex]::Matches($scoped, 'host pipeline took long to make')).Count
         ScreenWaits   = ([regex]::Matches($scoped, 'a pass over the screen was waited for')).Count
+    }
+}
+
+# Keep only complete windows. Engagement in the title menu or during settling
+# cannot qualify a measured spot. A repeated spot name is ambiguous.
+function Get-SpotEvidence([string]$Text, [regex]$Engagement) {
+    $spots = @{}
+    $seen = @{}
+    $name = $null
+    foreach ($line in ($Text -split "`r?`n")) {
+        if ($line -match 'BENCH_SPOT_START.*?\bspot=(\S+)') {
+            $name = $Matches[1].Trim('"')
+            $engaged = $false
+            $draws = [System.Collections.Generic.List[double]]::new()
+            continue
+        }
+        if ($line -match 'BENCH_SPOT_END.*?\bspot=(\S+)') {
+            $end = $Matches[1].Trim('"')
+            if ($name -and $name -eq $end) {
+                if ($seen.ContainsKey($name)) {
+                    $spots.Remove($name)
+                } else {
+                    $seen[$name] = $true
+                    $spots[$name] = [PSCustomObject]@{
+                        Engaged = $engaged
+                        P95Ms = if ($line -match '\bp95_ms=([0-9.]+)') { [double]$Matches[1] }
+                        DrawSamples = $draws.Count
+                        MeanDraws = if ($draws.Count) { ($draws | Measure-Object -Average).Average } else { $null }
+                    }
+                }
+            }
+            $name = $null
+            continue
+        }
+        if (-not $name) { continue }
+        if ($Engagement -and $Engagement.IsMatch($line)) { $engaged = $true }
+        if ($line -match '\bfps\s*\|.*\bdraws=(\d+)') { $draws.Add([double]$Matches[1]) }
+    }
+    return $spots
+}
+
+function Test-SpotPair($A, $B, [string]$Treatment, [bool]$RequireActivity, [Nullable[double]]$DrawLimit) {
+    $why = @()
+    $drawDelta = $null
+    if ($null -eq $A -or $null -eq $B) {
+        $why += 'missing or ambiguous measured spot in one arm'
+    } else {
+        $candidate = if ($Treatment -eq 'A') { $A } else { $B }
+        if ($RequireActivity -and -not $candidate.Engaged) {
+            $why += "arm $Treatment had no matching engagement line in this spot"
+        }
+        if ($null -ne $DrawLimit) {
+            if ($A.MeanDraws -le 0 -or $B.MeanDraws -le 0) {
+                $why += 'missing positive draw samples in one arm'
+            } else {
+                $drawDelta = 100.0 * [math]::Abs($B.MeanDraws - $A.MeanDraws) / $A.MeanDraws
+                if ($drawDelta -gt $DrawLimit) {
+                    $why += ('draw counts differ by {0:F2}% (limit {1}%)' -f $drawDelta, $DrawLimit)
+                }
+            }
+        }
+    }
+    [PSCustomObject]@{ Ok = ($why.Count -eq 0); Reason = ($why -join '; '); DrawDeltaPct = $drawDelta }
+}
+
+function Get-PairChecks($Results, [string]$Treatment, [bool]$RequireActivity, [Nullable[double]]$DrawLimit) {
+    $runs = @($Results.A) + @($Results.B)
+    foreach ($pair in ($runs | Group-Object Pair)) {
+        $a = @($pair.Group | Where-Object Arm -eq 'A')
+        $b = @($pair.Group | Where-Object Arm -eq 'B')
+        if ([int]$pair.Name -lt 1 -or $a.Count -ne 1 -or $b.Count -ne 1 -or -not $a[0].Usable -or -not $b[0].Usable) {
+            $reason = 'missing, ambiguous, or unusable run in one arm'
+            $details = @($pair.Group | Where-Object Reason | ForEach-Object { "$($_.Arm): $($_.Reason)" })
+            if ($details.Count) { $reason += ' (' + ($details -join '; ') + ')' }
+            [PSCustomObject]@{ Pair = [int]$pair.Name; Spot = $null; Ok = $false; Reason = $reason }
+            continue
+        }
+        $aSpots = @($a[0].Scorecard.spots | ForEach-Object spot)
+        $bSpots = @($b[0].Scorecard.spots | ForEach-Object spot)
+        $names = @(($aSpots + $bSpots) | Where-Object { $_ } | Sort-Object -Unique)
+        if (-not $names.Count) {
+            [PSCustomObject]@{ Pair = [int]$pair.Name; Spot = $null; Ok = $false; Reason = 'scorecards contain no spots' }
+            continue
+        }
+        foreach ($name in $names) {
+            $aLog = if (@($aSpots | Where-Object { $_ -eq $name }).Count -eq 1) { $a[0].Evidence[$name] }
+            $bLog = if (@($bSpots | Where-Object { $_ -eq $name }).Count -eq 1) { $b[0].Evidence[$name] }
+            $check = Test-SpotPair $aLog $bLog $Treatment $RequireActivity $DrawLimit
+            [PSCustomObject]@{
+                Pair = [int]$pair.Name
+                Spot = $name
+                Ok = $check.Ok
+                Reason = $check.Reason
+                DrawDeltaPct = $check.DrawDeltaPct
+                A = $aLog
+                B = $bLog
+            }
+        }
     }
 }
 
@@ -107,6 +210,8 @@ function Test-RunMeasurable($Health, [int]$FreshLimit) {
     $freshOk = ($Health.Fresh -lt 0) -or ($Health.Fresh -le $FreshLimit)
     $why = @()
     if (-not $freshOk) { $why += "$($Health.Fresh) host pipelines compiled fresh (limit $FreshLimit)" }
+    if ($Health.MeasuredFresh -gt 0) { $why += 'pipeline compiles during measured spots' }
+    if ($Health.InvalidSpots -gt 0) { $why += 'benchmark reported an invalid spot or route error' }
     if ($Health.PipeMaking -gt 0) { $why += "pipe_making=$($Health.PipeMaking) in the log" }
     if ($Health.CompileWaits -gt 0) { $why += "$($Health.CompileWaits) pipeline compile wait(s)" }
     if ($Health.SlowPipelines -gt 0) { $why += "$($Health.SlowPipelines) slow host pipelines made" }
@@ -201,6 +306,63 @@ host pipeline took long to make (VICTORY_PIPELINE_SLOW_LOG_MS)
 host pipelines since the start: 3 compiled fresh
 '@
     $manyFresh = "host pipelines since the start, by where their code came from: 9 compiled fresh"
+
+    Add-SelfCheck $checks 'spot engagement and draws exclude startup, stutters and unfinished windows' {
+        $log = @"
+MPMC_PUSH_SPIN queue_full=99
+BENCH_SPOT_START spot=idle
+52.0 fps | 19ms | draws=1000
+stutter: frame=90ms | draws=7000
+MPMC_PUSH_SPIN queue_full=0
+BENCH_SPOT_END spot=idle
+BENCH_SPOT_START spot=walk
+MPMC_PUSH_SPIN queue_full=12
+48.0 fps | 20ms | draws=2000
+BENCH_SPOT_END spot=walk
+BENCH_SPOT_START spot=incomplete
+MPMC_PUSH_SPIN queue_full=12
+"@
+        $evidence = Get-SpotEvidence $log ([regex]'MPMC_PUSH_SPIN.*\bqueue_full=[1-9]\d*\b')
+        $evidence.Count -eq 2 -and -not $evidence.idle.Engaged -and $evidence.idle.MeanDraws -eq 1000 -and
+            $evidence.walk.Engaged -and $evidence.walk.DrawSamples -eq 1
+    }
+    Add-SelfCheck $checks 'duplicate completed spot names are ambiguous' {
+        $spot = "BENCH_SPOT_START spot=idle`nBENCH_SPOT_END spot=idle"
+        (Get-SpotEvidence "$spot`n$spot").Count -eq 0
+    }
+    Add-SelfCheck $checks 'only the requested arm can prove treatment engagement' {
+        $off = [PSCustomObject]@{ Engaged = $false; MeanDraws = 1000 }
+        $on = [PSCustomObject]@{ Engaged = $true; MeanDraws = 1050 }
+        (Test-SpotPair $on $off A $true 10).Ok -and
+            -not (Test-SpotPair $on $off B $true 10).Ok
+    }
+    Add-SelfCheck $checks 'draw tolerance rejects divergent or missing samples' {
+        $a = [PSCustomObject]@{ MeanDraws = 1000 }
+        $b = [PSCustomObject]@{ MeanDraws = 1100 }
+        $missing = [PSCustomObject]@{ MeanDraws = $null }
+        (Test-SpotPair $a $b B $false 10).Ok -and
+            -not (Test-SpotPair $a $b B $false 9.9).Ok -and
+            -not (Test-SpotPair $a $missing B $false 10).Ok
+    }
+    Add-SelfCheck $checks 'validation never borrows a control from another pair' {
+        $spot = [PSCustomObject]@{ spot = 'idle' }
+        $evidence = @{ idle = [PSCustomObject]@{ Engaged = $true; MeanDraws = 1000 } }
+        $a = [PSCustomObject]@{ Pair = 1; Arm = 'A'; Usable = $true; Scorecard = @{ spots = @($spot) }; Evidence = $evidence }
+        $b = [PSCustomObject]@{ Pair = 2; Arm = 'B'; Usable = $true; Scorecard = @{ spots = @($spot) }; Evidence = $evidence }
+        $results = @{ A = @($a); B = @($b) }
+        $leftOut = @(Get-PairChecks $results B $true 10)
+        $b.Pair = 1
+        $passed = @(Get-PairChecks $results B $true 10)
+        $leftOut.Count -eq 2 -and @($leftOut | Where-Object Ok).Count -eq 0 -and
+            $passed.Count -eq 1 -and $passed[0].Ok
+    }
+    Add-SelfCheck $checks 'frame-line pipe making, measured fresh compiles and invalid spots reject timing' {
+        $frame = Get-RunHealth "BENCH_SPOT_START spot=idle`nfps | pipe=2 making`nBENCH_SPOT_END spot=idle"
+        $fresh = Get-RunHealth "BENCH_SPOT_START spot=idle`nBENCH_SPOT_END spot=idle fresh_compiles=1"
+        $invalid = Get-RunHealth 'BENCH_SPOT_INVALID spot=idle'
+        $frame.PipeMaking -eq 2 -and -not (Test-RunMeasurable $fresh 5).Ok -and
+            -not (Test-RunMeasurable $invalid 5).Ok
+    }
 
     Add-SelfCheck $checks 'a clean run is measurable' {
         (Test-RunMeasurable (Get-RunHealth $clean) 5).Ok
@@ -326,7 +488,15 @@ $repo = Split-Path $PSScriptRoot -Parent
 $outDir = Join-Path $repo "runs\$Tag"
 New-Item -ItemType Directory -Force -Path $outDir | Out-Null
 $bench = Join-Path $PSScriptRoot 'bench.ps1'
+$engagement = if ($RequireEngagement) { [regex]::new($RequireEngagement, [Text.RegularExpressions.RegexOptions]::CultureInvariant, [TimeSpan]::FromSeconds(1)) }
+$validateSpots = $null -ne $engagement -or $null -ne $MaxDrawDeltaPct
 $common = @{}
+if ($validateSpots -and -not $ParseOnly) {
+    if (-not $LogDir) { $LogDir = Join-Path $outDir 'logs' }
+    New-Item -ItemType Directory -Force -Path $LogDir | Out-Null
+    $LogDir = (Resolve-Path -LiteralPath $LogDir).Path
+    $common['RUST_LOG'] = 'info'
+}
 if ($CacheDir) { $common['VICTORY_CACHE_DIR'] = $CacheDir }
 if ($DataDir) { $common['VICTORY_DATA_DIR'] = $DataDir }
 if ($LogDir) { $common['VICTORY_LOG_FILE'] = Join-Path $LogDir 'play-ab.log' }
@@ -336,12 +506,17 @@ function Invoke-Bench([hashtable]$more, [string]$name) {
     foreach ($k in $common.Keys) { $all[$k] = $common[$k] }
     foreach ($k in $more.Keys) { $all[$k] = $more[$k] }
     $logFile = if ($LogDir) { Join-Path $LogDir "play-ab-$name.log" } else { $null }
-    if ($logFile) { $all['VICTORY_LOG_FILE'] = $logFile }
+    if ($logFile) {
+        if ($validateSpots -and (Test-Path -LiteralPath $logFile)) {
+            throw "Log already exists: $logFile. Use a new -Tag or -LogDir."
+        }
+        $all['VICTORY_LOG_FILE'] = $logFile
+    }
     $out = Join-Path $outDir "$name.txt"
     $params = @{ Exe = $Exe; Build = $Build; Report = $true; More = $all }
     if ($Config) { $params['Config'] = $Config }
     if ($Gpu) { $params['Gpu'] = $Gpu }
-    & $bench @params *>&1 | Tee-Object -FilePath $out
+    & $bench @params *>&1 | Tee-Object -FilePath $out | Out-Host
     $text = Get-Content -Raw -LiteralPath $out
     $log = $null
     $score = $null
@@ -360,7 +535,8 @@ function Invoke-Bench([hashtable]$more, [string]$name) {
     $health = Get-RunHealth $logText
     $json = if ($score -and (Test-Path -LiteralPath $score)) { Get-Content -Raw -LiteralPath $score | ConvertFrom-Json } else { $null }
     if ($json) { $json | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $outDir "$name.scorecard.json") }
-    [PSCustomObject]@{ Name = $name; Fresh = $health.Fresh; Health = $health; Log = $log; Scorecard = $json }
+    $evidence = if ($validateSpots) { Get-SpotEvidence $logText $engagement }
+    [PSCustomObject]@{ Name = $name; Fresh = $health.Fresh; Health = $health; Log = $log; Scorecard = $json; Evidence = $evidence }
 }
 
 $results = @{}
@@ -385,7 +561,7 @@ if (-not $ParseOnly) {
             break
         }
     }
-    if (-not $settled) {
+    if ($WarmTries -gt 0 -and -not $settled) {
         Write-Host "Warm-up did not settle after $WarmTries runs; measured runs still building pipelines are left out of the table (raise -WarmTries or -FreshPipelines)" -ForegroundColor Yellow
     }
 
@@ -400,6 +576,7 @@ if (-not $ParseOnly) {
             $r | Add-Member -NotePropertyName Pair -NotePropertyValue ($i + 1)
             $r | Add-Member -NotePropertyName First -NotePropertyValue ($arm -eq $order[0])
             $r | Add-Member -NotePropertyName Usable -NotePropertyValue ($measure.Ok -and $null -ne $r.Scorecard)
+            $r | Add-Member -NotePropertyName Reason -NotePropertyValue $(if (-not $measure.Ok) { $measure.Reason } elseif (-not $r.Scorecard) { 'no scorecard' })
             if (-not $r.Usable) {
                 $why = if (-not $measure.Ok) { $measure.Reason } else { 'no scorecard' }
                 Write-Host "  left out of the table: $why" -ForegroundColor Yellow
@@ -421,22 +598,46 @@ if (-not $ParseOnly) {
             $health = Get-RunHealth $logText
             $measure = Test-RunMeasurable $health $FreshPipelines
             $name = $file.BaseName -replace '\.scorecard$', ''
+            $pair = if ($name -match '^run(\d+)-[AB]$') { [int]$Matches[1] } else { 0 }
             $results[$arm].Add([PSCustomObject]@{
                 Name      = $name
                 Fresh     = $health.Fresh
                 Health    = $health
+                Evidence  = if ($validateSpots) { Get-SpotEvidence $logText $engagement }
                 Log       = $log
                 Scorecard = $json
                 Arm       = $arm
-                Pair      = if ($name -match 'run(\d+)') { [int]$Matches[1] } else { 0 }
-                First     = $false
+                Pair      = $pair
+                First     = $pair -gt 0 -and (($pair % 2 -eq 1 -and $arm -eq 'A') -or ($pair % 2 -eq 0 -and $arm -eq 'B'))
                 Usable    = $measure.Ok
+                Reason    = $measure.Reason
             })
             if (-not $measure.Ok) {
                 Write-Host "  left out of the table: $name ($($measure.Reason))" -ForegroundColor Yellow
             }
         }
     }
+}
+
+$validatedSpots = @{}
+if ($validateSpots) {
+    $checks = @(Get-PairChecks $results $TreatmentArm ([bool]$engagement) $MaxDrawDeltaPct)
+    $checksPath = Join-Path $outDir 'spot-validation.json'
+    ConvertTo-Json -InputObject ([PSCustomObject]@{
+        TreatmentArm = $TreatmentArm
+        RequireEngagement = $RequireEngagement
+        MaxDrawDeltaPct = $MaxDrawDeltaPct
+        Checks = $checks
+    }) -Depth 6 | Set-Content -LiteralPath $checksPath
+    foreach ($check in $checks) {
+        if ($check.Ok) {
+            $validatedSpots["$($check.Pair)/$($check.Spot)"] = $true
+        } else {
+            Write-Host "Excluded pair $($check.Pair) $($check.Spot): $($check.Reason)" -ForegroundColor Yellow
+        }
+    }
+    if ($validatedSpots.Count -eq 0) { Write-Host 'No spot pairs passed validation.' -ForegroundColor Yellow }
+    Write-Host "Spot validation: $checksPath"
 }
 
 # Per spot: the mean fps and frame-time p95 of the usable runs of each arm,
@@ -447,6 +648,7 @@ foreach ($arm in @('A', 'B')) {
         if (-not $r.Usable -or -not $r.Scorecard) { continue }
         foreach ($spot in $r.Scorecard.spots) {
             $key = [string]$spot.spot
+            if ($validateSpots -and -not $validatedSpots.ContainsKey("$($r.Pair)/$key")) { continue }
             if (-not $agg[$arm].ContainsKey($key)) {
                 $agg[$arm][$key] = [PSCustomObject]@{
                     Fps = [System.Collections.Generic.List[double]]::new()
@@ -455,7 +657,10 @@ foreach ($arm in @('A', 'B')) {
             }
             $fpsVal = if ($null -ne $spot.avg_fps) { [double]$spot.avg_fps } else { [double]$spot.fps.avg }
             $agg[$arm][$key].Fps.Add($fpsVal)
-            $agg[$arm][$key].P95.Add([double]$spot.frame_ms.p95)
+            $p95 = $spot.p95_ms
+            if ($null -eq $p95 -and $validateSpots) { $p95 = $r.Evidence[$key].P95Ms }
+            if ($null -eq $p95) { $p95 = $spot.frame_ms.p95 }
+            if ($null -ne $p95) { $agg[$arm][$key].P95.Add([double]$p95) }
         }
     }
 }
@@ -474,8 +679,8 @@ foreach ($spot in ($agg['A'].Keys | Sort-Object)) {
         'A fps'  = [math]::Round($aFps, 2)
         'B fps'  = if ($hasB) { [math]::Round($bFps, 2) } else { '-' }
         'B-A %'  = if ($d) { '{0:+0.000;-0.000;0.000}' -f $d.DeltaPct } else { '-' }
-        'A p95'  = [math]::Round($aP95, 1)
-        'B p95'  = if ($hasB) { [math]::Round($bP95, 1) } else { '-' }
+        'A p95'  = if ($null -ne $aP95) { [math]::Round($aP95, 1) } else { '-' }
+        'B p95'  = if ($null -ne $bP95) { [math]::Round($bP95, 1) } else { '-' }
         'runs A' = $results['A'].Count
         'runs B' = $results['B'].Count
         'used A' = $agg['A'][$spot].Fps.Count
@@ -491,7 +696,15 @@ foreach ($r in $raw) {
     Write-Host ("raw {0}: A={1:F4} fps, B={2:F4} fps, B-A={3:+0.0000;-0.0000;0.0000} % -> {4}" -f $r.Spot, $r.A, $r.B, $r.DeltaPct, $r.Verdict)
 }
 
-$orderWarnings = Get-OrderWarning @($results['A'] + $results['B'])
+$allRuns = @($results.A) + @($results.B)
+$orderWarnings = if ($validateSpots) {
+    foreach ($row in $raw) {
+        $spotRuns = @($allRuns | Where-Object { $validatedSpots.ContainsKey("$($_.Pair)/$($row.Spot)") })
+        Get-OrderWarning $spotRuns | ForEach-Object { "$($row.Spot): $_" }
+    }
+} else {
+    Get-OrderWarning $allRuns
+}
 if ($orderWarnings.Count -gt 0) {
     Write-Host 'Run order / exclusions:' -ForegroundColor Yellow
     foreach ($w in $orderWarnings) { Write-Host "  $w" -ForegroundColor Yellow }
@@ -500,3 +713,4 @@ if ($orderWarnings.Count -gt 0) {
 $failed = @(@($results['A']) + @($results['B']) | Where-Object { -not $_.Scorecard })
 if ($failed.Count -gt 0) { Write-Host "Some runs produced no scorecard; see $outDir" -ForegroundColor Yellow }
 Write-Host "Scorecards and logs: $outDir"
+if ($validateSpots -and $raw.Count -eq 0) { exit 1 }
