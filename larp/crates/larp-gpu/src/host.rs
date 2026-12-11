@@ -1313,7 +1313,12 @@ pub(crate) fn d3d12_debug_on() -> bool {
 /// only with the debug layer on ([`d3d12_debug_on`]). Read once per run.
 pub(crate) fn d3d12_gbv_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| d3d12_debug_on() && larp_core::switch::on("LARP_D3D12_GBV"))
+    *ON.get_or_init(|| {
+        // Read `LARP_D3D12_GBV` first: behind `&&` it was never read (and
+        // never warned on an unknown word) when the debug layer was off.
+        let gbv = larp_core::switch::on("LARP_D3D12_GBV");
+        d3d12_debug_on() && gbv
+    })
 }
 
 /// `LARP_NOTE_BUFFERS=1`: whether host objects of 1 MiB or more are
@@ -2296,12 +2301,23 @@ fn busy_text(busy: Option<f64>) -> String {
     }
 }
 
-/// Of the preparing: title memory copies (microseconds, bytes), since the
-/// last frame-rate line.
+/// Of the preparing: title memory copies (nanoseconds, bytes), since the
+/// last frame-rate line. Nanoseconds: most copies' refreshes find nothing
+/// written and take well under a microsecond, so a sum of whole
+/// microseconds read 0.0 ms on every line.
 pub(crate) static PREPARING: [std::sync::atomic::AtomicU64; 2] = [
     std::sync::atomic::AtomicU64::new(0),
     std::sync::atomic::AtomicU64::new(0),
 ];
+
+/// Adds a wide flush's wall time to `counter`. A wide flush's jobs do not
+/// write this counter at all (their own nanoseconds go nowhere; only the
+/// flush's wall time counts), so an overlapping flush's increments and a
+/// frame-line swap to 0 in between are left alone: the flush adds
+/// exactly `wall`, once.
+fn count_wide_wall(counter: &std::sync::atomic::AtomicU64, wall: u64) {
+    counter.fetch_add(wall, Ordering::Relaxed);
+}
 
 /// Host buffers made since the start, as (count, bytes): in the upload heap
 /// (staging, list scratch), shared with the processor (host copies of title
@@ -4388,7 +4404,11 @@ fn aftermath_wanted() -> bool {
 pub(crate) fn names_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        dred_on() || aftermath_wanted() || larp_core::switch::on("LARP_NAME_OBJECTS")
+        // Read `LARP_NAME_OBJECTS` first: behind `||` it was never read
+        // (and never warned on an unknown word) when `dred_on` or Aftermath
+        // already named objects.
+        let named = larp_core::switch::on("LARP_NAME_OBJECTS");
+        dred_on() || aftermath_wanted() || named
     })
 }
 
@@ -13826,7 +13846,10 @@ impl HostList {
             // of a run's 2.3% of the submitting thread in the clock.
             let started = matches!(step, Step::Copy(..) | Step::Fill(..) | Step::Run(_) | Step::Host(_) | Step::HostRead(..))
                 .then(std::time::Instant::now);
-            let since = || started.map_or(0, |s| s.elapsed().as_micros() as u64);
+            let since = || started.map_or(0, |s| s.elapsed().as_nanos() as u64);
+            // A copy step's flush of the pending refreshes (`Batch::flush`),
+            // which counts its own time: left out of the step's.
+            let mut flushed = 0;
             let copied = match step {
                 &Step::Copy(dst, src, len, made) => {
                     #[cfg(feature = "diagnostics")]
@@ -13854,7 +13877,9 @@ impl HostList {
                         crate::safecopy::count_step(made, crate::safecopy::how::CARD, len);
                         continue;
                     }
+                    let flush = std::time::Instant::now();
                     batch.title_written();
+                    flushed = flush.elapsed().as_nanos() as u64;
                     let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::Steps);
                     let read = crate::safecopy::step();
                     copy_mapped(dst as *mut u8, src as *const u8, len, true);
@@ -13969,7 +13994,7 @@ impl HostList {
                     #[cfg(feature = "diagnostics")]
                     {
                         add(C::Runs, 1);
-                        add(C::RunUs, since());
+                        add(C::RunUs, since() / 1_000);
                     }
                     continue;
                 }
@@ -13995,7 +14020,7 @@ impl HostList {
                     continue;
                 }
             };
-            PREPARING[0].fetch_add(since(), Ordering::Relaxed);
+            PREPARING[0].fetch_add(since().saturating_sub(flushed), Ordering::Relaxed);
             PREPARING[1].fetch_add(copied as u64, Ordering::Relaxed);
         }
         had_deferred
@@ -14122,12 +14147,17 @@ impl Batch {
         if let Some(moved) = self.refreshes.get(at) {
             self.index.insert(std::sync::Arc::as_ptr(&moved.shadow) as usize, at);
         }
-        Self::update(gathered);
+        PREPARING[0].fetch_add(Self::update(gathered), Ordering::Relaxed);
     }
 
-    /// Brings what was gathered for a copy up to date, timed.
-    fn update(gathered: Gathered) {
+    /// Brings what was gathered for a copy up to date, timed. Returns the
+    /// nanoseconds it took, for the caller to count: the small flush adds
+    /// them, a wide flush discards them and counts its wall time instead
+    /// (see [`count_wide_wall`]), so this never writes `PREPARING[0]`
+    /// itself. The bytes copied still go in `PREPARING[1]`.
+    fn update(gathered: Gathered) -> u64 {
         let Gathered { shadow, from, to, .. } = &gathered;
+        let mut took_ns = 0u64;
         // (Plain refreshes there were: `from` is their lowest address.)
         if from <= to {
             // Why it asks (`crate::askwhy`).
@@ -14139,22 +14169,24 @@ impl Batch {
             }
             let started = std::time::Instant::now();
             let copied = shadow.update(*from, to - from);
-            let us = started.elapsed().as_micros() as u64;
+            let took = started.elapsed();
+            #[cfg(feature = "diagnostics")]
+            let us = took.as_micros() as u64;
             #[cfg(feature = "diagnostics")]
             if why {
                 crate::askwhy::end(shadow, *from, *to, &gathered.members, crate::askwhy::Unit::Update);
             }
             #[cfg(feature = "diagnostics")]
             crate::copystat::range(*from, to - from, us, 0);
-            PREPARING[0].fetch_add(us, Ordering::Relaxed);
+            took_ns += took.as_nanos() as u64;
             PREPARING[1].fetch_add(copied as u64, Ordering::Relaxed);
         }
         if !gathered.exact.is_empty() {
             let started = std::time::Instant::now();
             let (ranges, copied, busy) = shadow.take_exact(&gathered.exact);
-            let us = started.elapsed().as_micros() as u64;
+            let took = started.elapsed();
             #[cfg(feature = "diagnostics")]
-            crate::rootsize::taken_exact(ranges, copied as u64, busy as u64, us);
+            crate::rootsize::taken_exact(ranges, copied as u64, busy as u64, took.as_micros() as u64);
             #[cfg(not(feature = "diagnostics"))]
             let _ = (ranges, busy);
             #[cfg(feature = "diagnostics")]
@@ -14163,9 +14195,10 @@ impl Batch {
                 let high = gathered.exact.iter().map(|r| r.1).max().unwrap_or(0);
                 crate::askwhy::end(shadow, low, high, &gathered.exact_members, crate::askwhy::Unit::Exact);
             }
-            PREPARING[0].fetch_add(us, Ordering::Relaxed);
+            took_ns += took.as_nanos() as u64;
             PREPARING[1].fetch_add(copied as u64, Ordering::Relaxed);
         }
+        took_ns
     }
 
     /// Before a step that writes title memory: pending refreshes are done
@@ -14194,16 +14227,19 @@ impl Batch {
                 .map(|r| (r.from, r.to))
                 .collect();
             crate::watch::ask_ahead(&ranges);
-            PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+            PREPARING[0].fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
         }
         if self.refreshes.len() >= WIDE_FROM {
             // Each copy on its own, several at a time: a copy's refresh
             // writes that copy and reads title memory, nothing of another's.
             // The time counted is the time it took, not the threads' sum.
             let started = std::time::Instant::now();
-            let before = PREPARING[0].load(Ordering::Relaxed);
             // Diagnostics ([`WIDE_REFRESH`]): each job's time, the longest,
-            // and the submitting thread's own share.
+            // and the submitting thread's own share. The jobs' own
+            // nanoseconds are discarded (`update` returns them; a wide
+            // flush counts only its wall time, added once below through
+            // [`count_wide_wall`]), so overlapping flushes cannot rewrite
+            // each other's increments in `PREPARING[0]`.
             let me = std::thread::current().id();
             let times = std::sync::Arc::new([const { std::sync::atomic::AtomicU64::new(0) }; 3]);
             let n = self.refreshes.len() as u64;
@@ -14214,7 +14250,7 @@ impl Batch {
                     let times = times.clone();
                     Box::new(move || {
                         let at = std::time::Instant::now();
-                        Self::update(gathered);
+                        let _ = Self::update(gathered);
                         let us = at.elapsed().as_micros() as u64;
                         times[0].fetch_add(us, Ordering::Relaxed);
                         times[1].fetch_max(us, Ordering::Relaxed);
@@ -14232,11 +14268,10 @@ impl Batch {
             {
                 WIDE_REFRESH[i].fetch_add(v, Ordering::Relaxed);
             }
-            let summed = PREPARING[0].load(Ordering::Relaxed).saturating_sub(before);
-            PREPARING[0].fetch_sub(summed.saturating_sub(started.elapsed().as_micros() as u64), Ordering::Relaxed);
+            count_wide_wall(&PREPARING[0], started.elapsed().as_nanos() as u64);
         } else {
             for gathered in self.refreshes.drain(..) {
-                Self::update(gathered);
+                PREPARING[0].fetch_add(Self::update(gathered), Ordering::Relaxed);
             }
         }
         if ahead {
@@ -15213,7 +15248,7 @@ impl Plots {
         larp_tracy::plot!("submissions", d[3]);
         larp_tracy::plot!("submissions: preparing ms", d[4] / 1e3);
         larp_tracy::plot!("submissions: waiting for the card ms", d[5] / 1e3);
-        larp_tracy::plot!("copies ms", d[6] / 1e3);
+        larp_tracy::plot!("copies ms", d[6] / 1e6);
         larp_tracy::plot!("copies MB", d[7] / 1e6);
         larp_tracy::plot!("copying back ms", d[8] / 1e3);
         larp_tracy::plot!("copying back MB", d[9] / 1e6);
@@ -15390,10 +15425,7 @@ impl Meter {
         let [cpu, gpu] = [0, 1].map(|i| {
             SUBMISSION_US[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames
         });
-        let [copy_ms, copy_mb] = [0, 1].map(|i| {
-            let scale = if i % 2 == 0 { 1e3 } else { 1e6 };
-            PREPARING[i].swap(0, Ordering::Relaxed) as f64 / scale / frames
-        });
+        let [copy_ms, copy_mb] = [0, 1].map(|i| PREPARING[i].swap(0, Ordering::Relaxed) as f64 / 1e6 / frames);
         let [back_ms, back_mb] = [0, 1].map(|i| {
             COPY_BACK[i].swap(0, Ordering::Relaxed) as f64 / [1e3, 1e6][i] / frames
         });
@@ -15788,6 +15820,54 @@ mod headline_tests {
         h.add(1.0, 60.0, [0.0; HEADLINE_FIGURES], None);
         assert_eq!(h.figures().3, None);
         assert!((h.figures().0 - 60.0).abs() < 1e-9);
+    }
+}
+
+#[cfg(test)]
+mod preparing_tests {
+    use super::count_wide_wall;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, Barrier};
+
+    /// Two wide flushes overlap, and the frame line swaps the counter to
+    /// 0 between their jobs finishing and their wall times being counted.
+    /// Each flush's jobs sum above or below its wall time (900 ns over
+    /// 250 ns; 40 ns under 120 ns) and that sum goes nowhere: only the
+    /// wall time is added, once, and neither flush loses or rewrites the
+    /// other's. This test pins `count_wide_wall`'s half of that: the
+    /// interleaving a snapshot-and-replace of the global counter got
+    /// wrong, where both flushes read the same `before`, so the second
+    /// replaced the first's wall time instead of adding to it.
+    #[test]
+    fn overlapping_wide_flushes_each_add_only_their_wall_time() {
+        let counter = Arc::new(AtomicU64::new(1_000));
+        // Two barriers: `jobs_done` releases the swap once both flushes
+        // have summed their jobs, `swapped` releases the wall times once
+        // the frame line has taken its snapshot.
+        let jobs_done = Arc::new(Barrier::new(3));
+        let swapped = Arc::new(Barrier::new(3));
+        let flush = |summed_ns: u64, wall: u64| {
+            let counter = counter.clone();
+            let jobs_done = jobs_done.clone();
+            let swapped = swapped.clone();
+            std::thread::spawn(move || {
+                let summed = AtomicU64::new(0);
+                summed.fetch_add(summed_ns, Ordering::Relaxed);
+                assert_eq!(summed.load(Ordering::Relaxed), summed_ns);
+                jobs_done.wait();
+                swapped.wait();
+                count_wide_wall(&counter, wall);
+            })
+        };
+        let a = flush(900, 250);
+        let b = flush(40, 120);
+        jobs_done.wait();
+        // The frame line: takes the pre-swap interval (1,000) in full.
+        assert_eq!(counter.swap(0, Ordering::Relaxed), 1_000);
+        swapped.wait();
+        a.join().unwrap();
+        b.join().unwrap();
+        assert_eq!(counter.load(Ordering::Relaxed), 250 + 120);
     }
 }
 
@@ -19926,17 +20006,34 @@ pub(crate) mod wait_test_support;
 
 #[cfg(test)]
 mod switch_tests {
+    use std::sync::{Arc, Mutex};
+
+    use tracing::span::{Attributes, Id, Record};
+
     /// Set in the process [`child`] starts, to what that process expects
-    /// the switches to read as: `on` or `off`.
-    const EXPECT: &str = "LARP_SWITCH_TEST_EXPECT";
+    /// each switch to read as: `on` or `off`.
+    const EXPECT_DRED: &str = "LARP_SWITCH_TEST_EXPECT_DRED";
+    const EXPECT_NAMES: &str = "LARP_SWITCH_TEST_EXPECT_NAMES";
 
-    /// The switches under test: read once per process, so each value is
-    /// tried in a process of its own.
-    const SWITCHES: [&str; 2] = ["LARP_D3D12_DRED", "LARP_NAME_OBJECTS"];
+    /// Set in the process [`child_warn`] starts, to the case it runs:
+    /// `names` or `gbv`.
+    const WARN_CASE: &str = "LARP_SWITCH_TEST_WARN_CASE";
 
-    /// Starts this test binary again for this test, with every switch set to
-    /// `value`, and returns what it printed if it passed.
-    fn child(value: &str, expect: &str) -> Result<(), String> {
+    /// Starts this test binary again for this test, with `LARP_D3D12_DRED`
+    /// set to `dred` and `LARP_NAME_OBJECTS` to `name` (each read once per
+    /// process, so each value is tried in a process of its own), expecting
+    /// `dred_on` and `names_on` to read as `expect_dred` and
+    /// `expect_names`, and returns what it printed if it passed.
+    ///
+    /// The two switches are forced independently: with both set to the
+    /// same value, `names_on` read `on` from `dred_on` alone and never
+    /// proved `LARP_NAME_OBJECTS` was read.
+    fn child(
+        dred: &str,
+        name: &str,
+        expect_dred: &str,
+        expect_names: &str,
+    ) -> Result<(), String> {
         let mut command =
             std::process::Command::new(std::env::current_exe().expect("this test binary"));
         command
@@ -19945,9 +20042,143 @@ mod switch_tests {
                 "host::switch_tests::set_switches_read_by_their_words",
                 "--test-threads=1",
             ])
-            .env(EXPECT, expect);
-        for name in SWITCHES {
-            command.env(name, value);
+            .env(EXPECT_DRED, expect_dred)
+            .env(EXPECT_NAMES, expect_names)
+            .env_remove(WARN_CASE)
+            .env("LARP_D3D12_DRED", dred)
+            .env("LARP_NAME_OBJECTS", name);
+        let out = command.output().expect("the test binary started again");
+        let said = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        // One test run: a name that matches none passes with 0.
+        if out.status.success() && said.contains("1 passed;") {
+            Ok(())
+        } else {
+            Err(said)
+        }
+    }
+
+    /// `=0`, `off`, `false`, `no` and an empty value leave a switch off,
+    /// as unset does, where they once turned them on for any value; `=1`
+    /// and `on` turn them on. Each switch is tried with the other forced
+    /// off, so `LARP_NAME_OBJECTS=on` is proved with `LARP_D3D12_DRED`
+    /// off -- `names_on` cannot borrow its `on` from `dred_on`.
+    #[test]
+    fn set_switches_read_by_their_words() {
+        match (
+            std::env::var(EXPECT_DRED).as_deref(),
+            std::env::var(EXPECT_NAMES).as_deref(),
+        ) {
+            (Ok(dred), Ok(names)) => {
+                let want = |expect: &str| match expect {
+                    "on" => true,
+                    "off" => false,
+                    other => panic!("expect is {other:?}"),
+                };
+                assert_eq!(super::dred_on(), want(dred), "LARP_D3D12_DRED");
+                assert_eq!(super::names_on(), want(names), "LARP_NAME_OBJECTS");
+            }
+            (Err(_), Err(_)) => {
+                for value in ["0", "off", "false", "no", ""] {
+                    child(value, "0", "off", "off").unwrap_or_else(|said| {
+                        panic!("LARP_D3D12_DRED={value:?} (LARP_NAME_OBJECTS=0) not off:\n{said}")
+                    });
+                    child("0", value, "off", "off").unwrap_or_else(|said| {
+                        panic!("LARP_NAME_OBJECTS={value:?} (LARP_D3D12_DRED=0) not off:\n{said}")
+                    });
+                }
+                for value in ["1", "on"] {
+                    // Names on through DRED alone (NAME_OBJECTS off).
+                    child(value, "0", "on", "on").unwrap_or_else(|said| {
+                        panic!("LARP_D3D12_DRED={value:?} (LARP_NAME_OBJECTS=0) not on:\n{said}")
+                    });
+                    // Names on through NAME_OBJECTS alone (DRED off): the
+                    // case two equal values could not discriminate.
+                    child("0", value, "off", "on").unwrap_or_else(|said| {
+                        panic!("LARP_NAME_OBJECTS={value:?} (LARP_D3D12_DRED=0) not on:\n{said}")
+                    });
+                }
+            }
+            _ => panic!("only one of {EXPECT_DRED}, {EXPECT_NAMES} is set"),
+        }
+    }
+
+    /// Keeps every line logged at warning level or above, as `Lines` in
+    /// `meter_tests` keeps a thread's: a test binary installs no other
+    /// subscriber, so a switch's unknown-word warning is otherwise
+    /// unobserved there.
+    struct WarnLines(Arc<Mutex<Vec<String>>>);
+
+    impl tracing::Subscriber for WarnLines {
+        fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+            *metadata.level() <= tracing::Level::WARN
+        }
+
+        fn new_span(&self, _: &Attributes<'_>) -> Id {
+            Id::from_u64(1)
+        }
+
+        fn record(&self, _: &Id, _: &Record<'_>) {}
+
+        fn record_follows_from(&self, _: &Id, _: &Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            struct Text(String);
+            impl tracing::field::Visit for Text {
+                fn record_debug(
+                    &mut self,
+                    field: &tracing::field::Field,
+                    value: &dyn std::fmt::Debug,
+                ) {
+                    self.0.push_str(&format!("{}={value:?} ", field.name()));
+                }
+            }
+            let mut text = Text(String::new());
+            event.record(&mut text);
+            self.0.lock().unwrap_or_else(|e| e.into_inner()).push(text.0);
+        }
+
+        fn enter(&self, _: &Id) {}
+
+        fn exit(&self, _: &Id) {}
+    }
+
+    /// Runs `read` with [`WarnLines`] as the subscriber, returning its
+    /// result and every warning it logged.
+    fn warned(read: impl FnOnce() -> bool) -> (bool, Vec<String>) {
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let got = tracing::subscriber::with_default(WarnLines(lines.clone()), read);
+        let lines = lines.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        (got, lines)
+    }
+
+    /// Starts this test binary again for the warn test, with the case's
+    /// switches set so an earlier operand decides the answer (see
+    /// [`unknown_words_warn_even_when_another_switch_decides`]), and
+    /// returns what it printed if it passed.
+    fn child_warn(case: &str) -> Result<(), String> {
+        let mut command =
+            std::process::Command::new(std::env::current_exe().expect("this test binary"));
+        command
+            .args([
+                "--exact",
+                "host::switch_tests::unknown_words_warn_even_when_another_switch_decides",
+                "--test-threads=1",
+            ])
+            .env(WARN_CASE, case)
+            .env_remove(EXPECT_DRED)
+            .env_remove(EXPECT_NAMES);
+        match case {
+            "names" => {
+                command.env("LARP_D3D12_DRED", "1").env("LARP_NAME_OBJECTS", "banana");
+            }
+            "gbv" => {
+                command.env("LARP_D3D12_DEBUG", "0").env("LARP_D3D12_GBV", "banana");
+            }
+            other => panic!("warn case is {other:?}"),
         }
         let out = command.output().expect("the test binary started again");
         let said = format!(
@@ -19963,29 +20194,41 @@ mod switch_tests {
         }
     }
 
-    /// `=0`, `off`, `false`, `no` and an empty value leave the switches
-    /// off, as unset does, where they once turned them on for any value;
-    /// `=1` and `on` turn them on.
+    /// An unknown switch word reads as on, with a warning -- even when an
+    /// earlier operand already decides the answer the switch feeds:
+    /// `LARP_NAME_OBJECTS` behind `dred_on` in `names_on`, and
+    /// `LARP_D3D12_GBV` behind `d3d12_debug_on` in `d3d12_gbv_on`. Behind
+    /// `||`/`&&` those reads never happened, so no warning was logged.
     #[test]
-    fn set_switches_read_by_their_words() {
-        match std::env::var(EXPECT).as_deref() {
-            Ok("on") => {
-                assert!(super::dred_on(), "LARP_D3D12_DRED");
-                assert!(super::names_on(), "LARP_NAME_OBJECTS");
+    fn unknown_words_warn_even_when_another_switch_decides() {
+        let warned_unknown =
+            |lines: &[String], name: &str| {
+                lines
+                    .iter()
+                    .any(|line| line.contains(name) && line.contains("is not a switch word"))
+            };
+        match std::env::var(WARN_CASE).as_deref() {
+            Ok("names") => {
+                let (names, lines) = warned(super::names_on);
+                assert!(names, "LARP_NAME_OBJECTS=banana reads as on (DRED=1 names in any case)");
+                assert!(
+                    warned_unknown(&lines, "LARP_NAME_OBJECTS"),
+                    "LARP_NAME_OBJECTS unknown word warned: {lines:?}"
+                );
             }
-            Ok("off") => {
-                assert!(!super::dred_on(), "LARP_D3D12_DRED");
-                assert!(!super::names_on(), "LARP_NAME_OBJECTS");
+            Ok("gbv") => {
+                let (gbv, lines) = warned(super::d3d12_gbv_on);
+                assert!(!gbv, "LARP_D3D12_GBV gates behind LARP_D3D12_DEBUG=0");
+                assert!(
+                    warned_unknown(&lines, "LARP_D3D12_GBV"),
+                    "LARP_D3D12_GBV unknown word warned: {lines:?}"
+                );
             }
-            Ok(other) => panic!("{EXPECT} is {other:?}"),
+            Ok(other) => panic!("{WARN_CASE} is {other:?}"),
             Err(_) => {
-                for value in ["0", "off", "false", "no", ""] {
-                    child(value, "off")
-                        .unwrap_or_else(|said| panic!("{value:?} did not read as off:\n{said}"));
-                }
-                for value in ["1", "on"] {
-                    child(value, "on")
-                        .unwrap_or_else(|said| panic!("{value:?} did not read as on:\n{said}"));
+                for case in ["names", "gbv"] {
+                    child_warn(case)
+                        .unwrap_or_else(|said| panic!("{case} unknown word did not warn:\n{said}"));
                 }
             }
         }
