@@ -1105,6 +1105,7 @@ fn close(a: u32, b: u32) -> bool {
 #[test]
 fn translated_compute_matches_pc() {
     use super::host::{Dispatch, Stride, View};
+    use super::{SLOT_STRIDES, SLOT_STRIDES_BYTES, VIEW_INTEGER, VIEW_SIZES};
     let Some((console, pc)) = tools() else {
         eprintln!("no console or PC compiler; skipped");
         return;
@@ -1254,6 +1255,28 @@ fn translated_compute_matches_pc() {
         root_views.extend(cs_c.root_srvs.iter().map(|&s| (s, true)));
         root_views.sort_unstable();
         for (n, (slot, srv)) in root_views.into_iter().enumerate() {
+            if srv && slot == SLOT_STRIDES {
+                let mut data = vec![0; SLOT_STRIDES_BYTES as usize / 4];
+                for (index, view) in views.iter().enumerate() {
+                    let View::Buffer { data: words, stride } = view else { continue };
+                    let (stride, kind) = match *stride {
+                        Stride::Raw => (1, 0),
+                        Stride::Typed => (16, 0),
+                        Stride::Structured(bytes) => (bytes, 0),
+                        Stride::Format(format, bytes) => {
+                            let kind = match format {
+                                DXGI_FORMAT_R8G8B8A8_UINT | DXGI_FORMAT_R16G16B16A16_UINT => VIEW_INTEGER,
+                                _ => 0,
+                            };
+                            (bytes, kind)
+                        }
+                    };
+                    data[index] = stride | kind;
+                    data[VIEW_SIZES as usize / 4 + index] = words.len() as u32 * 4;
+                }
+                roots.push((1 + n as u32, Root::View { srv, data }));
+                continue;
+            }
             assert_eq!(slot, 4 + u8::from(srv), "{name}: root view");
             let data = if srv {
                 root_srv.clone()
