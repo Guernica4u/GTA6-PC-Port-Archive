@@ -25,7 +25,7 @@ using System.Xml;
 [assembly: AssemblyTitle("GTA VI Launcher")]
 [assembly: AssemblyDescription("Runs your game dump through the PC port runtimes")]
 [assembly: AssemblyProduct("GTA VI Launcher")]
-[assembly: AssemblyVersion("1.12.0.0")]
+[assembly: AssemblyVersion("1.13.0.0")]
 [assembly: AssemblyFileVersion("1.12.0.0")]
 
 // One runtime project, as the archive's site describes it.
@@ -113,6 +113,9 @@ class Runtime
     // Pulls the archive's newest copy of its branch into its folder and rebuilds it there.
     public string Update { get { return "cd /d \"" + Dir + "\" && git fetch --depth 1 origin " + Branch + "/main && git reset -q --hard FETCH_HEAD && " + Build; } }
 
+    public const string LarpFull = "https://github.com/larpcity/larp/releases/download/v1.3.0/larp-v1.3.0-windows-FULL.zip";
+    public const string LarpFullSha = "4B8E5AA91FEB90FF199679624EFEF402DC9864D11773533FC7D075D734873BE7";
+
     public string Build
     {
         get
@@ -124,7 +127,21 @@ class Runtime
             if (Key == "cool-fox" || Key == "victory-nvidia" || Key == "foxhound") return "cargo build --release --locked -p victory";
             if (Key == "revictory") return "cargo build --locked --release -p victory"; // its play.ps1 -Build release
             // larp builds its replacement shaders into target\shader-replace too, where target\release\larp.exe finds them.
-            if (Key == "larp" || Key == "revictory-rdna3") return "cargo build --release -p larp";
+            if (Key == "revictory-rdna3") return "cargo build --release -p larp";
+            // Then, once, the redistributable DLLs a source build lacks (Agility D3D12, DLSS, FSR), from LarpCity's own FULL package,
+            // hash-checked: Series S on NVIDIA with no dlss\ can leave the 3D scene black (larp #81).
+            if (Key == "larp") return "cargo build --release -p larp && powershell -NoProfile -ExecutionPolicy Bypass -Command \"" +
+                "$ErrorActionPreference='Stop'; $ProgressPreference='SilentlyContinue'; [Net.ServicePointManager]::SecurityProtocol='Tls12'; " +
+                "$d='target\\release'; if (-not (@('D3D12\\D3D12Core.dll','dlss\\nvngx_dlss.dll','fsr\\amd_fidelityfx_loader_dx12.dll') | ? { -not (Test-Path (Join-Path $d $_)) })) { exit 0 }; " +
+                "$z=Join-Path $d 'larp-full.zip'; " +
+                "Write-Host 'Downloading the DLSS, FSR and D3D12 files from LarpCity v1.3.0 (133 MB)...'; " +
+                "Invoke-WebRequest -UseBasicParsing '" + LarpFull + "' -OutFile $z; " +
+                "$f=[IO.File]::OpenRead((Resolve-Path $z)); $h=-join ([Security.Cryptography.SHA256]::Create().ComputeHash($f) | ForEach-Object { $_.ToString('X2') }); $f.Dispose(); " +
+                "if ($h -ne '" + LarpFullSha + "') { Remove-Item $z; throw 'larp-full.zip is not the expected file' }; " +
+                "Add-Type -AssemblyName System.IO.Compression.FileSystem; $a=[IO.Compression.ZipFile]::OpenRead((Resolve-Path $z)); " +
+                "foreach ($e in $a.Entries) { if ($e.Name -and $e.FullName -match '^Larp/bin/(D3D12|dlss|fsr)/') { $t=Join-Path $d $e.FullName.Substring(9); " +
+                "New-Item -ItemType Directory -Force (Split-Path $t) | Out-Null; [IO.Compression.ZipFileExtensions]::ExtractToFile($e, $t, $true) } }; " +
+                "$a.Dispose(); Remove-Item $z\"";
             if (Key == "leonida-new") return "powershell -NoProfile -ExecutionPolicy Bypass -File d3d12\\scripts\\build-nvidia.ps1";
             // Its CLI, then its native engine (fetches its pinned VIctory, patches it, puts kelvaroq-engine.exe in target\release\native).
             if (Key == "kelvaroq") return "cargo build --release --locked && python scripts\\build_native.py";
@@ -143,7 +160,8 @@ class Runtime
         // victory-play.exe's flags; not victory-play itself, which forces saves into target\release\state inside the repo and victory refuses that.
         if (Key == "dexnom") return exe + "run \"" + game + "\" --execute --console series-x --unimplemented trap";
         // Its play.ps1 sets the tuned VICTORY_* switches and keeps our paths; exit with victory's code so a failure stays readable.
-        if (Key == "larp") return exe + "run \"" + game + "\" --execute --console series-x";
+        // As LarpCity's own series-s.cmd: Series S (1080p, DLSS/FSR from the dlss\ fsr\ folders beside larp.exe) suits 8 GB cards; -skipToIIS skips the intro movies.
+        if (Key == "larp") return exe + "run \"" + game + "\" --execute --console series-s -- -skipToIIS";
         if (Key == "revictory-rdna3") // its play.ps1 sets larp's switches and its data folder, as its own launcher's Play
             return "powershell -NoProfile -ExecutionPolicy Bypass -Command \"& '" + Path.Combine(Dir, @"scripts\play.ps1") + "' -Exe '" + game + "'; exit $LASTEXITCODE\"";
         if (Key == "leonida-new")
@@ -418,11 +436,12 @@ static class Launcher
             !all.First(r => r.Key == "kelvaroq").Update.EndsWith("git fetch --depth 1 origin kelvaroq/main && git reset -q --hard FETCH_HEAD && " + all.First(r => r.Key == "kelvaroq").Build)) return 16;
         // The new tools: how each is built and started; VIctory xmem is Linux only.
         var chosen = Choose(ParseArchive(Builtin)); Func<string, Runtime> rk = k => chosen.First(r => r.Key == k);
-        if (!rk("larp").Exe.EndsWith(@"target\release\larp.exe") || !rk("larp").Run(@"C:\g\game.exe").EndsWith(@"run ""C:\g\game.exe"" --execute --console series-x") ||
+        if (!rk("larp").Exe.EndsWith(@"target\release\larp.exe") || !rk("larp").Run(@"C:\g\game.exe").EndsWith(@"run ""C:\g\game.exe"" --execute --console series-s -- -skipToIIS") ||
             !rk("revictory-rdna3").Exe.EndsWith("ReVictory-RDNA3.exe") || !rk("revictory-rdna3").Run(@"C:\g\game.exe").Contains(@"scripts\play.ps1' -Exe 'C:\g\game.exe'") ||
             !rk("revictory").Run(@"C:\g\game.exe").Contains("-Build release") || !rk("foxhound").Run(@"C:\g\game.exe").Contains("play-foxhound.ps1") ||
             !rk("leonida-new").Run(@"C:\g\game.exe").Contains(@"play-d3d12.ps1' -Game 'C:\g'") || !rk("leonida-new").Build.Contains("build-nvidia.ps1") ||
-            rk("victory-xmem").Install != null || !rk("victory-xmem").LinuxOnly || rk("larp").Name != "LarpCity") return 17;
+            rk("victory-xmem").Install != null || !rk("victory-xmem").LinuxOnly || rk("larp").Name != "LarpCity" ||
+            !rk("larp").Build.Contains(Runtime.LarpFullSha) || rk("revictory-rdna3").Build.Contains(Runtime.LarpFullSha)) return 17;
         // Every runtime says which cards it's made for: the site's gpu, else the launcher's own list.
         if (string.Join(",", Choose(ParseArchive(Builtin)).Select(r => r.Key + ":" + r.Gpu).ToArray()) !=
             "larp:nvidia amd,revictory-rdna3:nvidia amd,victory-xmem:amd,revictory:amd,leonida-new:amd nvidia,foxhound:nvidia amd,cool-fox:amd,victory-nvidia:nvidia,kelvaroq:nvidia,hyphenn:nvidia,victory-7900xtx:amd,ztrx:nvidia,belobug:amd,victory:amd,xcl:amd") return 14;
