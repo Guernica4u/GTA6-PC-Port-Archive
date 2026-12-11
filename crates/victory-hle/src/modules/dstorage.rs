@@ -1275,7 +1275,7 @@ impl Lanes {
                 reads.as_mut_slices().0[from..].sort_by_key(|(_, r)| std::cmp::Reverse(cost(&r.request)));
             }
         };
-        for command in std::mem::take(&mut lane.unsubmitted) {
+        for command in lane.unsubmitted.drain(..) {
             let seq = self.next_seq;
             self.next_seq += 1;
             match command {

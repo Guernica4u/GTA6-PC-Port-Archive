@@ -252,6 +252,34 @@ fn statuses_complete_in_order_with_the_first_failure() {
 }
 
 #[test]
+fn submit_reuses_the_pending_buffer_and_keeps_read_order() {
+    let mut lanes = lanes(32 << 20);
+    lanes.lanes.insert(1, Lane::new(0, 8));
+    let pending = &mut lanes.lanes.get_mut(&1).unwrap().unsubmitted;
+    pending.reserve(4);
+    let capacity = pending.capacity();
+    let allocation = pending.as_ptr();
+
+    for tags in [0..4, 4..8, 8..8] {
+        let count = tags.len();
+        let pending = &mut lanes.lanes.get_mut(&1).unwrap().unsubmitted;
+        for tag in tags {
+            let mut r = request(0, std::ptr::null_mut(), 16, std::ptr::null(), 0, 16);
+            r.tag = tag as u64;
+            pending.push(Command::Read(Read { request: r, note: Note::default() }));
+        }
+        assert_eq!(lanes.submit(1, false), count);
+        let pending = &lanes.lanes[&1].unsubmitted;
+        assert!(pending.is_empty());
+        assert_eq!(pending.capacity(), capacity);
+        assert_eq!(pending.as_ptr(), allocation);
+    }
+
+    let reads: Vec<_> = lanes.lanes[&1].reads.iter().map(|(seq, read)| (*seq, read.request.tag)).collect();
+    assert_eq!(reads, (0..8).map(|id| (id, id)).collect::<Vec<_>>());
+}
+
+#[test]
 fn half_a_queue_waits_for_the_submit() {
     use crate::modules::xmem;
     // Two pages the title owns: the one its list still names from
