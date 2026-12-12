@@ -1262,6 +1262,104 @@ fn take_due(waiting: &mut VecDeque<(Instant, Shown)>, now: Instant) -> Option<(S
     None
 }
 
+/// From 4× up (three or more pictures waiting), shifting every pending
+/// deadline can consume the entire gap before the next render. Fit them
+/// between the first generated frame and the original title-frame deadline
+/// instead. The title frame never moves later: when the first generated frame
+/// is ready only after its deadline, the generated ones are clamped to it and
+/// `take_due` skips them. 2× and 3× keep the uniform shift.
+fn anchor_deadlines(waiting: &mut VecDeque<(Instant, Shown)>, start: Instant, shift: Duration) {
+    let n = waiting.len() as u32;
+    if n >= 3 {
+        let last = waiting.back().unwrap().0;
+        let first = (start + shift).min(last);
+        let span = last.saturating_duration_since(first);
+        for (i, (at, _)) in waiting.iter_mut().enumerate() {
+            *at = first + span * (i as u32 + 1) / n;
+        }
+    } else {
+        for (at, _) in waiting {
+            *at += shift;
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn four_x_anchor_preserves_the_title_deadline() {
+    let start = Instant::now();
+    let at = |ms| start + Duration::from_millis(ms);
+    let times = |q: &VecDeque<(Instant, Shown)>| q.iter().map(|(at, _)| *at).collect::<Vec<_>>();
+    let mut pending = VecDeque::from([
+        (at(8), Shown::Generated(1)),
+        (at(16), Shown::Generated(2)),
+        (at(24), Shown::Kept),
+    ]);
+    anchor_deadlines(&mut pending, start, Duration::from_millis(6));
+    assert_eq!(times(&pending), [at(12), at(18), at(24)]);
+
+    // 5× and 6×: the title's own deadline stays, the generated ones are fitted before it.
+    let mut five_x = VecDeque::from([
+        (at(10), Shown::Generated(1)),
+        (at(20), Shown::Generated(2)),
+        (at(30), Shown::Generated(3)),
+        (at(40), Shown::Kept),
+    ]);
+    anchor_deadlines(&mut five_x, start, Duration::from_millis(8));
+    assert_eq!(times(&five_x), [at(16), at(24), at(32), at(40)]);
+    let mut six_x = VecDeque::from([
+        (at(8), Shown::Generated(1)),
+        (at(16), Shown::Generated(2)),
+        (at(24), Shown::Generated(3)),
+        (at(32), Shown::Generated(4)),
+        (at(40), Shown::Kept),
+    ]);
+    anchor_deadlines(&mut six_x, start, Duration::from_millis(5));
+    assert_eq!(times(&six_x), [at(12), at(19), at(26), at(33), at(40)]);
+
+    // 2× and 3× keep the uniform shift.
+    let mut two_x = VecDeque::from([(at(16), Shown::Kept)]);
+    anchor_deadlines(&mut two_x, start, Duration::from_millis(6));
+    assert_eq!(times(&two_x), [at(22)]);
+    let mut three_x = VecDeque::from([(at(10), Shown::Generated(1)), (at(20), Shown::Kept)]);
+    anchor_deadlines(&mut three_x, start, Duration::from_millis(6));
+    assert_eq!(times(&three_x), [at(16), at(26)]);
+
+    // A first frame made after the title's deadline keeps the title at 24 ms;
+    // the late generated frames are clamped to it and skipped.
+    let mut late = VecDeque::from([
+        (at(8), Shown::Generated(1)),
+        (at(16), Shown::Generated(2)),
+        (at(24), Shown::Kept),
+    ]);
+    anchor_deadlines(&mut late, start, Duration::from_millis(30));
+    assert_eq!(times(&late), [at(24), at(24), at(24)]);
+    assert!(take_due(&mut late, at(24)) == Some((Shown::Kept, 2)));
+    assert!(late.is_empty());
+}
+
+#[cfg(test)]
+#[test]
+fn four_x_wake_past_the_cap_keeps_the_title_deadline() {
+    // The pacer's own path at 4x: a 32 ms title interval, a fence wake at
+    // 25 ms, the shift capped by `anchor_wait_cap` (7 ms).
+    let start = Instant::now();
+    let at = |ms| start + Duration::from_millis(ms);
+    let most = anchor_wait_cap(Duration::from_millis(32), 3);
+    assert_eq!(most, Duration::from_millis(7));
+    let took = Duration::from_millis(25);
+    let mut pending = VecDeque::from([
+        (at(8), Shown::Generated(1)),
+        (at(16), Shown::Generated(2)),
+        (at(24), Shown::Kept),
+    ]);
+    anchor_deadlines(&mut pending, start, took.min(most));
+    assert_eq!(pending.back().map(|&(at, _)| at), Some(at(24)));
+    // A uniform shift would leave `Kept` due at 31 ms and show `Generated(2)` at 25.
+    assert!(take_due(&mut pending, start + took) == Some((Shown::Kept, 2)));
+    assert!(pending.is_empty());
+}
+
 #[cfg(test)]
 #[test]
 fn late_pacer_skips_only_superseded_generated_pictures() {
@@ -1724,9 +1822,30 @@ fn make_ngx(list: &ID3D12GraphicsCommandList, picture: (u32, u32, i32), render: 
             render = format_args!("{}x{}", render[0], render[1]),
             "DLSS frame generation: the feature could not be made; the title's frames are presented as they are"
         );
+        if refused_at_any_size(result) {
+            give_up(
+                Generator::Dlss,
+                format_args!("NGX would not make the feature ({})", result_text(result)),
+                || {
+                    to_try(
+                        Generator::Dlss,
+                        crate::dlss::model_folder().is_some(),
+                        dlssg_version,
+                    )
+                },
+            );
+        }
         return None;
     }
     Some(NgxFeature { handle: handle as usize, params: params as usize })
+}
+
+/// Whether NGX's `result` for making the frame generation feature says this
+/// system cannot run it at any size or format (`FeatureNotSupported`,
+/// `FeatureNotFound`): then it is given up for the run, where other refusals
+/// are kept for the pictures they were for, as other ones may be made.
+fn refused_at_any_size(result: u32) -> bool {
+    matches!(result, 0xBAD0_0001 | 0xBAD0_0004)
 }
 
 /// What one of NGX's evaluations is told, besides its index.
@@ -1914,8 +2033,27 @@ fn to_try(
 #[cfg(test)]
 mod give_up_tests {
     use super::{
-        FAILURES_TO_GIVE_UP, Generator, failures_in_a_row, give_up_line, gives_up, to_try,
+        FAILURES_TO_GIVE_UP, Generator, failures_in_a_row, give_up_line, gives_up,
+        refused_at_any_size, result_text, to_try,
     };
+
+    #[test]
+    fn dlss_is_given_up_only_where_ngx_refuses_the_feature_at_any_size() {
+        for (result, name) in [
+            (0xBAD0_0001, "FeatureNotSupported"),
+            (0xBAD0_0004, "FeatureNotFound"),
+        ] {
+            assert!(refused_at_any_size(result), "{name}");
+            assert!(
+                result_text(result).contains(&format!("({name}: ")),
+                "{name}"
+            );
+        }
+        // A success, and refusals of a picture's size, format or memory.
+        for result in [0x1, 0xBAD0_0000, 0xBAD0_0005, 0xBAD0_000D, 0xBAD0_000E] {
+            assert!(!refused_at_any_size(result), "{}", result_text(result));
+        }
+    }
 
     #[test]
     fn a_generator_is_given_up_at_the_eighth_failure_in_a_row() {
@@ -2652,6 +2790,8 @@ fn pacer() {
         // (`interval / (each + 1) - margin`), so the title's own picture
         // (`Kept`, queued at `interval * each / (each + 1)`) always stays
         // strictly ahead of its next present across 2x, 3x, and 4x.
+        // From 4x up, `anchor_deadlines` keeps `Kept` at its own time
+        // and fits the generated pictures before it.
         if let Some(p) = presenting.as_mut()
             && let Some((value, since)) = p.anchor
         {
@@ -2663,10 +2803,7 @@ fn pacer() {
             if made || took >= most {
                 p.anchor = None;
                 p.meter.anchored(made, since, took);
-                let shift = took.min(most);
-                for (at, _) in p.waiting.iter_mut() {
-                    *at += shift;
-                }
+                anchor_deadlines(&mut p.waiting, since, took.min(most));
             } else {
                 presenting = WAITING
                     .wait_timeout(presenting, Duration::from_micros(500))

@@ -7,8 +7,8 @@
 **English** · [简体中文](README.zh-CN.md)
 
 Runs the Xbox Series version of the game on a Windows PC from **your own copy** of it, **tuned for
-AMD Radeon RX 7000 cards (RDNA 3)**. It is built on [larp](https://github.com/gamingwithhomie/larp)
-v1.3.0: larp's engine with ReVictory's launcher, overlay, cheats, tools and AMD performance work on
+AMD Radeon RX 7000 cards (RDNA 3)**. It is built on [larp](https://github.com/larpcity/larp)
+v1.3.1: larp's engine with ReVictory's launcher, overlay, cheats, tools and AMD performance work on
 top, in **one program, `ReVictory-RDNA3.exe`**. Releases from v3 on are built on larp; ReVictory's own
 engine is the v1 and v2 releases.
 
@@ -82,13 +82,13 @@ the upscaler's render size matter most.
   - larp's F10 menu and panels are drawn in the same look.
 - **Co-op** (new in v3.8.1): play in one lobby with friends, see them on a radar and in name tags,
   chat, teleport to them, and see copies of their cars. See [Co-op](#co-op).
-- Everything larp v1.3.0 has: FSR 4 / 3.1 and DLSS upscaling and frame generation, hardware
+- Everything larp v1.3.1 has: FSR 4 / 3.1 and DLSS upscaling and frame generation, hardware
   ray tracing, streaming memory, mouse and keyboard, DualSense / DualShock, button prompts,
   HDR10, the phone-call audio fix, reverb, 7 languages and more ([larp's README](docs/larp-README.md)).
 
 ## What we changed in larp
 
-The engine is larp v1.3.0 (AMD). Our changes to larp's own files are small and kept apart, so larp's
+The engine is larp v1.3.1 (AMD). Our changes to larp's own files are small and kept apart, so larp's
 updates still merge in.
 
 ### Speed
@@ -420,7 +420,7 @@ command lists (about 2.3 ms a frame), and `victory-recomp` / `victory-replay` on
 
 ## Credits
 
-- **[larp](https://github.com/gamingwithhomie/larp)** by gamingwithhomie and contributors
+- **[larp](https://github.com/larpcity/larp)** by gamingwithhomie and contributors
   (GPL-3.0-or-later): the engine this is built on.
 - **[VIctory](https://github.com/Marvisak/VIctory)** by Marvisak and contributors
   (GPL-3.0-or-later), which larp and ReVictory come from.

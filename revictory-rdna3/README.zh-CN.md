@@ -8,7 +8,7 @@
 
 用**你自己的游戏副本**，在 Windows PC 上运行这款游戏的 Xbox Series 版本，专门针对 AMD Radeon RX 7000 显卡（RDNA 3）调优。
 
-本项目建立在 [larp](https://github.com/gamingwithhomie/larp) v1.1.6 之上：
+本项目建立在 [larp](https://github.com/larpcity/larp) v1.3.1 之上：
 
 - **来自 larp：** 图形层、着色器翻译器、流式内存、光线追踪和替换着色器。
 - **来自 ReVictory：** 启动器、游戏内菜单、作弊和工具。
@@ -328,7 +328,7 @@ cargo build --release -p larp
 
 ## 致谢
 
-- **[larp](https://github.com/gamingwithhomie/larp)**：gamingwithhomie 及贡献者（GPL-3.0-or-later），本项目所基于的引擎。
+- **[larp](https://github.com/larpcity/larp)**：gamingwithhomie 及贡献者（GPL-3.0-or-later），本项目所基于的引擎。
 - **[VIctory](https://github.com/Marvisak/VIctory)**：Marvisak 及贡献者（GPL-3.0-or-later），larp 和 ReVictory 都源自它。
 - **[Darner](https://github.com/tyr0nsur/Darner)** 和 **[XCL](https://github.com/ivall/xcl)**，按 larp 的致谢。
 - ReVictory 的贡献者，以及报告问题的测试者。

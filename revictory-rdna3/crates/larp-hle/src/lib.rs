@@ -29,8 +29,10 @@ macro_rules! assert_layout {
 }
 
 pub mod firstperson;
+pub mod fov;
 mod host;
 pub mod mousehook;
+pub mod screenfx;
 pub mod modules;
 pub mod inputnames;
 mod registry;
@@ -40,6 +42,7 @@ pub mod runtime;
 pub mod rv;
 pub mod mapmouse;
 pub mod settings;
+pub mod weather;
 pub mod spatial_fallback;
 pub mod vehicle;
 
@@ -59,6 +62,7 @@ pub use larp_gpu::console;
 pub use larp_gpu::copyback;
 pub use larp_gpu::descriptor::translate_as_host;
 pub use larp_gpu::reflex;
+pub use larp_gpu::{fence::wait_on_address, opt_fence_wait};
 pub use larp_gpu::antilag;
 pub use modules::xmem::alias_pool_pages;
 pub use larp_gpu::title_wc_heap;

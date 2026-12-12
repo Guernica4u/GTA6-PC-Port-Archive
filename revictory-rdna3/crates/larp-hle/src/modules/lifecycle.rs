@@ -450,10 +450,16 @@ fn hide_cursor() -> bool {
     *HIDE.get_or_init(|| std::env::var_os("LARP_HIDE_CURSOR").is_some_and(|v| v == "1"))
 }
 
+static ENDING: AtomicBool = AtomicBool::new(false);
+
+/// Whether final shutdown has started, including the title's suspend callbacks.
+pub fn title_ending() -> bool {
+    ENDING.load(Ordering::Acquire)
+}
+
 /// Suspends the title as the console does when it ends it, runs `then`
 /// (once), then ends the process. Returns at once; later calls do nothing.
 pub(crate) fn end_title(why: &'static str, then: Box<dyn FnOnce() + Send>) {
-    static ENDING: AtomicBool = AtomicBool::new(false);
     if ENDING.swap(true, Ordering::SeqCst) {
         return;
     }
