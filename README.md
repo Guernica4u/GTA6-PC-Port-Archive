@@ -148,6 +148,15 @@ running.
 
 ## The launcher
 
+If a game launch ends with an error, the launcher offers one retry using Safe
+Mode or the last launch settings that reached a playable scene for the selected
+executable and save profile. A Safe Mode retry skips custom launch overrides.
+Retry choices apply to that run and are stored separately from your regular settings.
+
+| Switch | Default | Effect |
+|---|---|---|
+| `VICTORY_LAUNCHER_PLAYABLE_PROBE` | Set by the launcher | Enables the read-only player-in-world check used to record the last playable settings. |
+
 <p align="center">
   <img src=".github/assets/launcher-overview.svg" alt="ReVIctory Tactical Slate Launcher v0.9.0 Layout" width="880" />
 </p>

@@ -1025,12 +1025,13 @@ mod title {
     /// Reads the current player world position & heading, plus whether the
     /// player is currently in a vehicle. Returns `None` while loading / in menus.
     pub(super) fn read_player_pose(base: usize) -> Option<(WorldPos, bool)> {
-        if base == 0 {
+        if base == 0 || !VERIFIED.get().is_some_and(|v| v.player_ok) {
             return None;
         }
-        if !VERIFIED.get().is_some_and(|v| v.player_ok) {
-            return None;
-        }
+        read_verified_player_pose(base)
+    }
+
+    fn read_verified_player_pose(base: usize) -> Option<(WorldPos, bool)> {
         let ped = peek(base + PLAYER_PED, 8)? as usize;
         if ped == 0 {
             return None;
@@ -1779,9 +1780,37 @@ mod title {
         );
     }
 
+    fn watch_playable_scene(base: usize) {
+        let _ = std::thread::Builder::new().name("victory-playable".into()).spawn(move || {
+            // Validate just the read path. No benchmark inputs or title writes.
+            let Some(check) = CHECKS.iter().find(|c| c.what == "player world pos") else { return };
+            if !check_one(base, check) {
+                return;
+            }
+            let mut first_frame = None;
+            loop {
+                if read_verified_player_pose(base).is_some_and(|(position, _)| position.x.hypot(position.y) >= 1.0) {
+                    let frame = victory_gpu::frames_begun();
+                    if first_frame.is_some_and(|first| frame >= first + 2) {
+                        use std::io::Write;
+                        let _ = writeln!(std::io::stderr().lock(), "VICTORY_PLAYABLE_SCENE");
+                        return;
+                    }
+                    first_frame.get_or_insert(frame);
+                } else {
+                    first_frame = None;
+                }
+                std::thread::sleep(Duration::from_millis(250));
+            }
+        });
+    }
+
     pub(super) fn start(base: usize) {
         if base == 0 {
             return;
+        }
+        if std::env::var_os("VICTORY_LAUNCHER_PLAYABLE_PROBE").is_some_and(|v| v == "1") {
+            watch_playable_scene(base);
         }
         let bench_env = std::env::var("VICTORY_BENCH").ok().filter(|v| !v.trim().is_empty());
         let coords_env = std::env::var("VICTORY_BENCH_COORDS").ok().as_deref() == Some("1");

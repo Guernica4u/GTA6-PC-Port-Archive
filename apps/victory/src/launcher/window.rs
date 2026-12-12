@@ -3395,9 +3395,32 @@ pub(super) fn hide(window: HWND) {
     unsafe { ShowWindow(window, SW_HIDE) };
 }
 
-pub(super) fn done(window: HWND, code: u32, job: Job) {
+const PLAY_RETRY_AVAILABLE: LPARAM = -1;
+
+pub(super) fn done(window: HWND, code: u32, job: Job, offer_retry: bool) {
+    let kind = if offer_retry { PLAY_RETRY_AVAILABLE } else { job as LPARAM };
     // SAFETY: a message to our window (gone: not delivered).
-    unsafe { PostMessageW(window, DONE, code as WPARAM, job as LPARAM) };
+    unsafe { PostMessageW(window, DONE, code as WPARAM, kind) };
+}
+
+fn offer_play_retry(window: HWND, current: Choices, code: u32) {
+    let last = home().ok().and_then(|path| super::retry::last_playable(&path, &current));
+    let reason = format!("The game exited with {code:#010X}.");
+    let (text, buttons) = if last.is_some() {
+        (format!("{reason}\n\nRetry once with the last settings that reached a playable scene?\n\nYes: Last playable settings\nNo: Safe Mode without custom overrides\nCancel: Return to the launcher"), MB_YESNOCANCEL | MB_DEFBUTTON3)
+    } else {
+        (format!("{reason}\n\nRetry once in Safe Mode without custom overrides?"), MB_YESNO | MB_DEFBUTTON2)
+    };
+    // SAFETY: our window and two NUL-terminated strings valid for this modal call.
+    let answer = unsafe {
+        MessageBoxW(window, wide(&text).as_ptr(), wide("ReVIctory - Retry game").as_ptr(), buttons | MB_ICONWARNING)
+    };
+    let choices = match (answer, last) {
+        (IDYES, Some(last)) => last,
+        (IDNO, Some(_)) | (IDYES, None) => super::retry::safe_mode(current),
+        _ => return,
+    };
+    super::start_retry(window, choices);
 }
 
 fn chosen(window: HWND) -> Choices {
@@ -4260,8 +4283,7 @@ fn act(window: HWND, what: What) {
         What::Safe => {
             with(|s| {
                 let c = &mut s.choices;
-                (c.fast, c.stream, c.soft, c.gpu_opt, c.pc_quality, c.performance_mode, c.inplace) =
-                    (false, false, false, false, false, false, 0);
+                c.apply_safe_mode();
                 s.status = "Applied Safe Mode preset.".to_owned();
             });
             refresh_cache(window);
@@ -5106,8 +5128,9 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
             0
         }
         DONE => {
-            let (code, play) = (w as u32, l == Job::Play as LPARAM);
-            show(window, kept());
+            let (code, play) = (w as u32, l == Job::Play as LPARAM || l == PLAY_RETRY_AVAILABLE);
+            let current = kept();
+            show(window, current.clone());
             refresh_profiles(window);
             refresh_cache(window);
             // SAFETY: our window.
@@ -5121,6 +5144,9 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, w: WPARAM, l: LP
                 CANCELLED_CODE => status(window, "Cancelled."),
                 u32::MAX => status(window, "Not started."),
                 _ => status(window, &format!("Ended with {code:#010X}. Check logs: launcher-output.txt and the newest play log.")),
+            }
+            if l == PLAY_RETRY_AVAILABLE {
+                offer_play_retry(window, current, code);
             }
             0
         }

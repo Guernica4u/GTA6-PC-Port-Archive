@@ -8,6 +8,7 @@ mod achievements;
 mod agility;
 mod choices;
 mod last_run;
+mod retry;
 mod overrides;
 mod pagefile;
 mod profile_dialog;
@@ -753,6 +754,14 @@ fn run_with_progress(
 
 /// Does `jobs` one after the other, up to the first that fails.
 fn start(window: HWND, jobs: Vec<Job>, c: Choices) {
+    start_jobs(window, jobs, c, false);
+}
+
+fn start_retry(window: HWND, choices: Choices) {
+    start_jobs(window, vec![Job::Play], choices, true);
+}
+
+fn start_jobs(window: HWND, jobs: Vec<Job>, c: Choices, retrying: bool) {
     if BUSY.swap(true, Ordering::AcqRel) {
         return;
     }
@@ -786,7 +795,7 @@ fn start(window: HWND, jobs: Vec<Job>, c: Choices) {
                 window::progress(target as HWND, None);
             }
             window::status(target as HWND, &format!("{} ...", job.name()));
-            match one(job, prep_idx, prep_steps, &c, target as HWND) {
+            match one(job, prep_idx, prep_steps, &c, target as HWND, retrying) {
                 Ok(0) => {}
                 Ok(failed) => {
                     code = failed;
@@ -801,7 +810,7 @@ fn start(window: HWND, jobs: Vec<Job>, c: Choices) {
         }
         window::progress(target as HWND, None);
         BUSY.store(false, Ordering::Release);
-        window::done(target as HWND, code, last);
+        window::done(target as HWND, code, last, retry::offer(code, last == Job::Play, retrying));
     });
 }
 
@@ -810,7 +819,7 @@ fn starts_again(code: u32) -> bool {
     code == victory_core::restart::AGAIN as u32
 }
 
-fn one(job: Job, step: usize, steps: usize, c: &Choices, window: HWND) -> Result<u32> {
+fn one(job: Job, step: usize, steps: usize, c: &Choices, window: HWND, retrying: bool) -> Result<u32> {
     let game = Path::new(&c.exe);
     let dir = game.parent().filter(|p| p.is_dir()).context("The game's executable was not found.")?;
     let home = home()?;
@@ -835,10 +844,20 @@ fn one(job: Job, step: usize, steps: usize, c: &Choices, window: HWND) -> Result
             let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs();
             let env = job_env(job, c, dir, &home, &here, stamp)?;
             let mut cmd = play_command(c, game, &env, &here)?;
+            cmd.env("VICTORY_LAUNCHER_PLAYABLE_PROBE", "1");
             let out = std::fs::File::create(&log_path)?;
             cmd.stdin(Stdio::null()).stdout(out.try_clone()?).stderr(out).creation_flags(CREATE_NO_WINDOW);
             let mut child = cmd.spawn().with_context(|| format!("{} could not be started", job.name()))?;
             let code = child.wait()?.code().unwrap_or(-1) as u32;
+            if retry::reached_scene(&log_path)
+                && let Err(error) = retry::remember(&home, c)
+            {
+                tracing::warn!(%error, "could not remember playable launcher settings");
+            }
+            // An explicit restart during a one-run retry returns to the launcher.
+            if retrying && starts_again(code) {
+                return Ok(0);
+            }
             // The in-game menu's "Restart game" leaves this code: start again.
             if !starts_again(code) {
                 return Ok(code);

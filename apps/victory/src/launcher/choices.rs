@@ -696,6 +696,11 @@ impl Choices {
         out
     }
 
+    pub(super) fn apply_safe_mode(&mut self) {
+        (self.fast, self.stream, self.soft, self.gpu_opt, self.pc_quality, self.performance_mode, self.inplace) =
+            (false, false, false, false, false, false, 0);
+    }
+
     pub(super) fn safe(&self) -> bool {
         !self.fast && !self.stream && !self.soft && !self.gpu_opt
     }
