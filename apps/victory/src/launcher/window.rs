@@ -273,6 +273,7 @@ enum What {
     Log,
     LogStats,
     ToolsLogs,
+    RunHistory,
     CheckUpdates,
     // Settings -> Engine & Cache
     PresetFast,
@@ -354,7 +355,7 @@ const fn button(what: What, scope: Scope, label: &'static str, at: [i32; 4], hel
     Widget { what, scope, kind: Kind::Button, label, help, at }
 }
 
-const WIDGETS: [Widget; 65] = [
+const WIDGETS: [Widget; 66] = [
     // --- Global top bar (46px high, sharp hairline-separated cells) ---
     Widget { what: What::TabPlay, scope: Scope::Global, kind: Kind::Tab, label: "PLAY", help: "Hero launch hub with quick profile switch, display summary, and launch controls.", at: [192, 0, 114, 46] },
     Widget { what: What::TabSettings, scope: Scope::Global, kind: Kind::Tab, label: "SETTINGS", help: "Display, upscaling, gameplay, engine cache, and custom launch overrides.", at: [306, 0, 124, 46] },
@@ -404,6 +405,7 @@ const WIDGETS: [Widget; 65] = [
     button(What::ToolsLogs, Scope::Settings(SettingsSub::Game), "OPEN FOLDER", [894, 413, 114, 28], "Opens the folder where run logs and launcher output are kept."),
     game_row(What::Log, Kind::Switch, "Write run logs", 404, "Saves a log of each run in %LOCALAPPDATA%\\revictory\\logs."),
     game_row(What::LogStats, Kind::Switch, "Extra diagnostic logging", 450, "Enables VICTORY_STATS_LOG=1 and VICTORY_MEM_BREAKDOWN=1: logs per-second frame pacing (p50/p95/p99/1% low), >50ms stutter spikes, GPU timings, queue stalls, VRAM and memory breakdown."),
+    button(What::RunHistory, Scope::Settings(SettingsSub::Game), "RUN HISTORY", [790, 516, 140, 30], "Opens the latest 20 Play sessions with launch settings and frame pacing."),
     button(What::CheckUpdates, Scope::Settings(SettingsSub::Game), "CHECK FOR UPDATES", [944, 516, 156, 30], "Asks GitHub for the newest release and opens its page when there is one newer than this build."),
     // --- Settings -> Engine & Cache (Single-column engine rows + unified bottom Cache strip) ---
     button(What::PresetFast, Scope::Settings(SettingsSub::Engine), "FAST (REC.)", [728, 117, 104, 28], "Enables the recommended fast renderer, expanded streaming limits, software page table, and GPU optimizations."),
@@ -3739,6 +3741,31 @@ fn open_logs_folder(window: HWND) {
     open_folder_in_explorer(window, &logs, "logs");
 }
 
+fn open_run_history(window: HWND) {
+    let path = match home().map(|home| super::run_history::path(&home)) {
+        Result::Ok(path) => path,
+        Err(e) => {
+            say(window, &format!("Could not locate run history: {e:#}"));
+            return;
+        }
+    };
+    if !path.is_file() {
+        status(window, "Run history appears after a launcher Play session ends.");
+        return;
+    }
+    let path = path.to_string_lossy().replace('/', "\\");
+    let target = wide(path.strip_prefix(r"\\?\").unwrap_or(&path));
+    let verb = wide("open");
+    // SAFETY: the target and verb are NUL-terminated for the shell call.
+    let rc = unsafe {
+        let _ = CoInitializeEx(null(), (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32);
+        ShellExecuteW(window, verb.as_ptr(), target.as_ptr(), null(), null(), SW_SHOWNORMAL) as isize
+    };
+    if rc <= 32 {
+        say(window, &format!("Could not open run history ({path}, ShellExecuteW={rc})."));
+    }
+}
+
 fn refresh_profiles(window: HWND) {
     let exe = with(|s| s.choices.exe.clone()).unwrap_or_default();
     let (title_dir, list) = load_save_profiles(&exe);
@@ -4269,6 +4296,10 @@ fn act(window: HWND, what: What) {
         }
         What::ToolsLogs => {
             open_logs_folder(window);
+            return;
+        }
+        What::RunHistory => {
+            open_run_history(window);
             return;
         }
         What::ToolsPagefile => {

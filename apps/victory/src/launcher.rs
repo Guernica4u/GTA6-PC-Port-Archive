@@ -11,12 +11,14 @@ mod last_run;
 mod overrides;
 mod pagefile;
 mod profile_dialog;
+mod run_history;
 mod shader_pack;
 mod support;
 mod window;
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write as _};
+use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -28,6 +30,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use anyhow::{Context, Result};
 use choices::Choices;
 use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND};
+use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation, SetInformationJobObject,
@@ -835,10 +838,20 @@ fn one(job: Job, step: usize, steps: usize, c: &Choices, window: HWND) -> Result
             let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs();
             let env = job_env(job, c, dir, &home, &here, stamp)?;
             let mut cmd = play_command(c, game, &env, &here)?;
-            let out = std::fs::File::create(&log_path)?;
-            cmd.stdin(Stdio::null()).stdout(out.try_clone()?).stderr(out).creation_flags(CREATE_NO_WINDOW);
+            // Readers can inspect the log, while another writer cannot truncate
+            // this session's output before it is added to history.
+            let out = std::fs::OpenOptions::new()
+                .read(true).write(true).create(true).truncate(true).share_mode(FILE_SHARE_READ)
+                .open(&log_path)?;
+            cmd.stdin(Stdio::null()).stdout(out.try_clone()?).stderr(out.try_clone()?).creation_flags(CREATE_NO_WINDOW);
+            let started = std::time::Instant::now();
+            let started_utc = run_history::utc_now();
             let mut child = cmd.spawn().with_context(|| format!("{} could not be started", job.name()))?;
             let code = child.wait()?.code().unwrap_or(-1) as u32;
+            let run = run_history::Run { started_utc: &started_utc, elapsed: started.elapsed(), code, series_s: c.series_s, env: &env };
+            if let Err(e) = run_history::record(&home, run, out) {
+                tracing::warn!("Could not save launcher run history: {e}");
+            }
             // The in-game menu's "Restart game" leaves this code: start again.
             if !starts_again(code) {
                 return Ok(code);

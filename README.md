@@ -157,6 +157,11 @@ Running `victory.exe` with no arguments opens the frameless **Tactical Slate** l
 with `scripts\play.ps1` (enforced by unit tests). Navigate with `Q`/`E` (tabs), `Enter`
 (launch), and `Esc` (return to Play or close).
 
+**Settings → Gameplay & Startup → Run History** opens a local report for the latest
+20 completed launcher Play sessions. It records the launch settings after overrides,
+the exit code, and frame-time context from the session's focused gameplay windows
+when available. It works with **Write run logs** off and caps the report at 256 KiB.
+
 - **Top command bar:** Displays `v0.9.0`, the 3 primary tabs (**Play**, **Settings**,
   **Profiles**), and a clickable **GPU selector pill** that auto-detects AMD vs NVIDIA,
   hides NVIDIA-only DLSS options on AMD, defaults **≤ 8 GB VRAM GPUs to Series S**, and

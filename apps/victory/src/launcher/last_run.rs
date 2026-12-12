@@ -7,6 +7,7 @@
 //! Only windows of play are counted: the game window had the focus and the
 //! title drew a scene (loading screens and menus draw far less).
 
+use std::io::{self, BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
 /// Windows with fewer draws than this are loading screens or menus.
@@ -53,25 +54,31 @@ pub(super) fn newest_play_log(logs: &Path) -> Option<PathBuf> {
 
 /// Reads `path` and summarizes it; `None` when it has no window of play.
 pub(super) fn summarize_file(path: &Path) -> Option<RunSummary> {
-    let bytes = std::fs::read(path).ok()?;
-    summarize(&String::from_utf8_lossy(&bytes))
+    summarize_reader(BufReader::new(std::fs::File::open(path).ok()?)).ok().flatten()
 }
 
-/// Summarizes the presenter's fps lines in a play log.
-pub(super) fn summarize(log: &str) -> Option<RunSummary> {
-    let mut fps: Vec<f64> = log.lines().filter_map(play_window_fps).collect();
+/// Summarizes the presenter's fps lines without retaining the rest of the log.
+pub(super) fn summarize_reader(mut reader: impl BufRead) -> io::Result<Option<RunSummary>> {
+    let mut fps = Vec::new();
+    let mut line = Vec::new();
+    while reader.read_until(b'\n', &mut line)? != 0 {
+        if let Some(value) = play_window_fps(&String::from_utf8_lossy(&line)) {
+            fps.push(value);
+        }
+        line.clear();
+    }
     if fps.is_empty() {
-        return None;
+        return Ok(None);
     }
     fps.sort_by(f64::total_cmp);
     let n = fps.len();
     let dips = fps.iter().filter(|&&f| f < DIP_FPS).count();
-    Some(RunSummary {
+    Ok(Some(RunSummary {
         windows: n,
         median_fps: fps[n / 2],
         p10_fps: fps[n / 10],
         dip_percent: dips as f64 * 100.0 / n as f64,
-    })
+    }))
 }
 
 /// The fps of one presenter line, if it is a window of play.
@@ -90,12 +97,17 @@ fn play_window_fps(line: &str) -> Option<f64> {
     if draws < MIN_PLAY_DRAWS {
         return None;
     }
-    head.rsplit(' ').next()?.parse().ok()
+    let fps: f64 = head.rsplit(' ').next()?.parse().ok()?;
+    (fps.is_finite() && fps > 0.0).then_some(fps)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn summarize(log: &str) -> Option<RunSummary> {
+        summarize_reader(log.as_bytes()).unwrap()
+    }
 
     fn line(fps: f64, focused: bool, draws: u32) -> String {
         format!(
