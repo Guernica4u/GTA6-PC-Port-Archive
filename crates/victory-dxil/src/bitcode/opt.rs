@@ -32,12 +32,66 @@
 //! Which passes run is `emit::shader_opt()` (`VICTORY_SHADER_OPT`), part of
 //! the translation and so of the shader cache's key.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap as StdHashMap, HashSet as StdHashSet};
+use std::hash::{BuildHasherDefault, Hasher};
 
 use super::{
     Attr, Bin, Cast, Const, Func, Inst, MdDef, Module, Op, Term, Ty, TypeDef, V, for_each_operand,
     pred, successors,
 };
+
+/// The optimizer's maps are keyed by small integers, short operand lists and
+/// instruction keys; SipHash dominated the merge walk (as it did in
+/// `victory-shader`'s structure builder), so they use FxHash's
+/// multiply-rotate step instead.
+#[derive(Default)]
+struct Fx(u64);
+
+impl Fx {
+    fn add(&mut self, n: u64) {
+        self.0 = (self.0.rotate_left(5) ^ n).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+}
+
+impl Hasher for Fx {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        let mut rest = bytes;
+        while let Some((chunk, tail)) = rest.split_first_chunk::<8>() {
+            self.add(u64::from_ne_bytes(*chunk));
+            rest = tail;
+        }
+        let mut tail = [0u8; 8];
+        tail[..rest.len()].copy_from_slice(rest);
+        self.add(u64::from_ne_bytes(tail) ^ rest.len() as u64);
+    }
+
+    fn write_u8(&mut self, n: u8) {
+        self.add(u64::from(n));
+    }
+
+    fn write_u16(&mut self, n: u16) {
+        self.add(u64::from(n));
+    }
+
+    fn write_u32(&mut self, n: u32) {
+        self.add(u64::from(n));
+    }
+
+    fn write_u64(&mut self, n: u64) {
+        self.add(n);
+    }
+
+    fn write_usize(&mut self, n: usize) {
+        self.add(n as u64);
+    }
+}
+
+type HashMap<K, V> = StdHashMap<K, V, BuildHasherDefault<Fx>>;
+type HashSet<T> = StdHashSet<T, BuildHasherDefault<Fx>>;
 
 /// Space and root SRV slots populated by the host runtime (`SLOT_MEMORY_VAS`,
 /// `SLOT_MEMORY`, `SLOT_STRIDES` in `victory-shader`): read-only tables never
@@ -3631,9 +3685,9 @@ impl Module {
         }
         // The values every path to the block being walked has computed
         // (those of the blocks above it in the tree, and its own so far).
-        let mut known: HashMap<Key, V> = HashMap::new();
+        let mut known: HashMap<Key, V> = HashMap::default();
         // The reads of the block being walked since its last store.
-        let mut read: HashMap<Key, V> = HashMap::new();
+        let mut read: HashMap<Key, V> = HashMap::default();
         let mut facts = Facts::default();
         let (yes, no) = (self.bool(true), self.bool(false));
         enum Step {
@@ -3691,7 +3745,7 @@ impl Module {
             read.clear();
             // Two joins of the same values from the same blocks are one.
             if passes & REUSE != 0 && self.blocks[b].phis.len() > 1 {
-                let mut joins: HashMap<Vec<(usize, V)>, V> = HashMap::new();
+                let mut joins: HashMap<Vec<(usize, V)>, V> = HashMap::default();
                 for &p in &self.blocks[b].phis {
                     if repl[p as usize].is_some() {
                         continue;
@@ -4311,7 +4365,7 @@ impl Module {
         let tree = self.dominator_tree();
         let effects = self.effects();
         let global_uni = self.wave_uniform_set();
-        let mut headers: HashMap<usize, Vec<usize>> = HashMap::new();
+        let mut headers: HashMap<usize, Vec<usize>> = HashMap::default();
         for &h in &tree.order {
             for &p in &tree.preds[h] {
                 if Self::dominates(&tree.idom, h, p) {
@@ -4495,7 +4549,7 @@ impl Module {
                     continue;
                 };
                 let mut stack = vec![(t, true), (f, false)];
-                let mut seen = HashSet::new();
+                let mut seen = HashSet::default();
                 while let Some((val, want)) = stack.pop() {
                     let V::Inst(u) = val else {
                         continue;
@@ -4911,7 +4965,7 @@ impl Module {
                 }
             }
 
-            let mut index_by_key: HashMap<Key, usize> = HashMap::new();
+            let mut index_by_key: HashMap<Key, usize> = HashMap::default();
             let mut groups: Vec<Vec<(usize, u32)>> = Vec::new();
             for &b in &tree.order {
                 if b == 0 {
@@ -5243,7 +5297,7 @@ impl Module {
         let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
         let mut clear_nu: Vec<usize> = Vec::new();
         let mut any_repl = false;
-        let mut local_uni: HashSet<u32> = HashSet::new();
+        let mut local_uni: HashSet<u32> = HashSet::default();
 
         for (b, blk) in self.blocks.iter().enumerate() {
             if !reached[b] {
