@@ -21,12 +21,15 @@ from victory_launcher.core.commands import (
     HostCommand,
     git_command,
     host_access_granted,
+    host_session_env_probe_command,
     list_active_scopes_command,
     open_path_command,
     parse_active_scopes,
     parse_distrobox_list,
+    parse_missing_host_session_env,
     stop_scopes_command,
     which_command,
+    with_extra_env,
 )
 from victory_launcher.core.hardware import (
     HardwareProfile,
@@ -97,8 +100,40 @@ def probe_host_access() -> bool:
         return host_access_granted(error_name)
     except Exception:
         # Fallback smoke test if GI bus probe is unavailable.
-        res = run_sync(HostCommand(argv=("true",)), timeout=5)
+        res = run_sync(HostCommand(argv=("true",)), timeout=5, inject_session_env=False)
         return res.returncode == 0
+
+
+_SESSION_ENV_LOCK = threading.Lock()
+_SESSION_ENV_CACHE: dict[str, str] | None = None
+
+
+def reset_host_session_env_cache() -> None:
+    """Clear the cached Flatpak host display-env fallback (used by tests)."""
+    global _SESSION_ENV_CACHE
+    with _SESSION_ENV_LOCK:
+        _SESSION_ENV_CACHE = None
+
+
+def query_missing_host_session_env(*, refresh: bool = False) -> dict[str, str]:
+    """Inside Flatpak, fetch live host display vars missing from flatpak-session-helper.
+
+    Queries `systemctl --user show-environment` on the host so values are never
+    sandbox-remapped (e.g. `:99.0` or `/run/flatpak/Xauthority`). Returns only
+    variables that are absent from `flatpak-spawn --host`'s inherited environment.
+    """
+    global _SESSION_ENV_CACHE
+    if not in_flatpak():
+        return {}
+    if not refresh:
+        with _SESSION_ENV_LOCK:
+            if _SESSION_ENV_CACHE is not None:
+                return dict(_SESSION_ENV_CACHE)
+    res = run_sync(host_session_env_probe_command(), timeout=3.0, inject_session_env=False)
+    missing = parse_missing_host_session_env(res.stdout) if res.returncode == 0 else {}
+    with _SESSION_ENV_LOCK:
+        _SESSION_ENV_CACHE = dict(missing)
+    return missing
 
 
 @dataclass(frozen=True)
@@ -110,17 +145,26 @@ class CommandResult:
     stderr: str
 
 
-def run_sync(cmd: HostCommand, *, timeout: float = 15.0) -> CommandResult:
+def run_sync(
+    cmd: HostCommand,
+    *,
+    timeout: float = 15.0,
+    inject_session_env: bool = True,
+) -> CommandResult:
     """Run a short host command synchronously and capture stdout/stderr."""
     flatpak = in_flatpak()
-    argv = cmd.to_spawn_argv(in_flatpak=flatpak)
+    effective_cmd = cmd
+    if flatpak and inject_session_env:
+        extra = query_missing_host_session_env(refresh=False)
+        effective_cmd = with_extra_env(cmd, extra)
+    argv = effective_cmd.to_spawn_argv(in_flatpak=flatpak)
     env = None
     cwd = None
     if not flatpak:
-        cwd = str(cmd.cwd) if cmd.cwd is not None else None
-        if cmd.env:
+        cwd = str(effective_cmd.cwd) if effective_cmd.cwd is not None else None
+        if effective_cmd.env:
             env = dict(os.environ)
-            env.update(cmd.env)
+            env.update(effective_cmd.env)
     try:
         proc = subprocess.run(
             argv,
@@ -154,29 +198,63 @@ class StreamingTask:
         self._on_line = on_line
         self._on_exit = on_exit
         self._proc: subprocess.Popen[str] | None = None
+        self._started = False
+        self._finished = False
+        self._terminate_requested = False
         self._lock = threading.Lock()
         self._thread: threading.Thread | None = None
 
     @property
     def is_running(self) -> bool:
         with self._lock:
-            return self._proc is not None and self._proc.poll() is None
+            return self._started and not self._finished
 
     def start(self) -> None:
+        with self._lock:
+            if self._started:
+                return
+            self._started = True
         self._thread = threading.Thread(target=self._run, name=f"task-{self.label}", daemon=True)
         self._thread.start()
 
+    @staticmethod
+    def _terminate_proc(proc: subprocess.Popen[str], *, flatpak: bool) -> None:
+        if proc.poll() is not None:
+            return
+        try:
+            if not flatpak:
+                os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+            else:
+                proc.terminate()
+        except OSError:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+
     def _run(self) -> None:
         flatpak = in_flatpak()
-        argv = self.cmd.to_spawn_argv(in_flatpak=flatpak)
+        effective_cmd = self.cmd
+        if flatpak:
+            extra = query_missing_host_session_env(refresh=True)
+            effective_cmd = with_extra_env(self.cmd, extra)
+        cancelled = False
+        with self._lock:
+            if self._terminate_requested:
+                self._finished = True
+                cancelled = True
+        if cancelled:
+            self._on_exit(143)
+            return
+        argv = effective_cmd.to_spawn_argv(in_flatpak=flatpak)
         env = None
         cwd = None
         start_new_session = not flatpak
         if not flatpak:
-            cwd = str(self.cmd.cwd) if self.cmd.cwd is not None else None
-            if self.cmd.env:
+            cwd = str(effective_cmd.cwd) if effective_cmd.cwd is not None else None
+            if effective_cmd.env:
                 env = dict(os.environ)
-                env.update(self.cmd.env)
+                env.update(effective_cmd.env)
         try:
             proc = subprocess.Popen(
                 argv,
@@ -190,12 +268,17 @@ class StreamingTask:
                 start_new_session=start_new_session,
             )
         except OSError as exc:
+            with self._lock:
+                self._finished = True
             self._on_line(f"[launcher] Failed to start {self.label}: {exc}\n")
             self._on_exit(127)
             return
 
         with self._lock:
             self._proc = proc
+            should_terminate = self._terminate_requested
+        if should_terminate:
+            self._terminate_proc(proc, flatpak=flatpak)
 
         assert proc.stdout is not None
         try:
@@ -206,29 +289,22 @@ class StreamingTask:
         code = proc.wait()
         with self._lock:
             self._proc = None
+            self._finished = True
         self._on_exit(code)
 
     def terminate(self) -> None:
         """Ask the spawned process (or its process group) to terminate cleanly."""
         with self._lock:
+            self._terminate_requested = True
             proc = self._proc
-        if proc is None or proc.poll() is not None:
+        if proc is None:
             return
-        try:
-            if not in_flatpak():
-                os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
-            else:
-                proc.terminate()
-        except OSError:
-            try:
-                proc.terminate()
-            except OSError:
-                pass
+        self._terminate_proc(proc, flatpak=in_flatpak())
 
 
 def query_active_scopes() -> list[str]:
     """Return active `um-*.scope` systemd user units on the host."""
-    res = run_sync(list_active_scopes_command(), timeout=5.0)
+    res = run_sync(list_active_scopes_command(), timeout=5.0, inject_session_env=False)
     if res.returncode != 0:
         return []
     return parse_active_scopes(res.stdout)
@@ -239,7 +315,7 @@ def stop_active_scopes(units: list[str] | None = None) -> tuple[bool, str]:
     target = units if units is not None else query_active_scopes()
     if not target:
         return True, "No active VIctory scope running."
-    res = run_sync(stop_scopes_command(target), timeout=15.0)
+    res = run_sync(stop_scopes_command(target), timeout=15.0, inject_session_env=False)
     if res.returncode == 0:
         return True, f"Stopped {', '.join(target)}"
     return False, res.stderr.strip() or f"systemctl stop exited with {res.returncode}"

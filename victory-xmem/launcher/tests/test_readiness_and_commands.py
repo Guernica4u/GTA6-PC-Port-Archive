@@ -9,20 +9,28 @@ import shlex
 import struct
 import subprocess
 import tempfile
+import threading
 import unittest
 from pathlib import Path
+from unittest import mock
 
+from victory_launcher import host as launcher_host
 from victory_launcher.core.commands import (
     HELPER_REJECTED_ARGS,
     PROFILE_DIR_REL,
     build_script_command,
+    command_uses_wine_scope,
+    git_command,
     host_access_granted,
+    host_session_env_probe_command,
     open_path_command,
     parse_active_scopes,
     parse_distrobox_list,
+    parse_missing_host_session_env,
     profile_dir_path,
     run_script_command,
     setup_script_command,
+    with_extra_env,
     wrap_nix_shell,
     HostCommand,
     stop_scopes_command,
@@ -1008,6 +1016,173 @@ class ReadinessAndCommandsTests(unittest.TestCase):
                 detect_hwrt_shader_log_mtime(repo, expected_source=h_unstable, hwrt_mode="hwrt"),
                 0.0,
             )
+
+    def test_parse_missing_host_session_env_fills_only_missing_safe_keys(self) -> None:
+        probe_out = "\n".join(
+            [
+                "CUR:WAYLAND_DISPLAY=wayland-1",
+                "---SYSTEMD---",
+                "DISPLAY=:0",
+                "WAYLAND_DISPLAY=wayland-0",
+                "XAUTHORITY='/run/user/1000/xauth_abc 1'",
+                "XDG_SESSION_TYPE=wayland",
+                "XDG_CURRENT_DESKTOP=KDE",
+                "PATH=/usr/bin",
+                "UNRELATED=secret",
+            ]
+        )
+        missing = parse_missing_host_session_env(probe_out)
+        self.assertEqual(
+            missing,
+            {
+                "DISPLAY": ":0",
+                "XAUTHORITY": "/run/user/1000/xauth_abc 1",
+                "XDG_SESSION_TYPE": "wayland",
+                "XDG_CURRENT_DESKTOP": "KDE",
+            },
+        )
+        # Sandbox-local Flatpak Xauthority paths must never be forwarded to the host.
+        sandbox_out = "---SYSTEMD---\nDISPLAY=:0\nXAUTHORITY=/run/flatpak/Xauthority\n"
+        self.assertEqual(parse_missing_host_session_env(sandbox_out), {"DISPLAY": ":0"})
+
+    def test_with_extra_env_preserves_explicit_command_env(self) -> None:
+        cmd = HostCommand(argv=("vulkaninfo", "--summary"), env={"DISPLAY": ":2"})
+        merged = with_extra_env(cmd, {"DISPLAY": ":0", "WAYLAND_DISPLAY": "wayland-0"})
+        self.assertEqual(merged.env, {"DISPLAY": ":2", "WAYLAND_DISPLAY": "wayland-0"})
+        self.assertIs(with_extra_env(cmd, {"DISPLAY": ":0"}), cmd)
+
+    def test_command_uses_wine_scope_detects_run_sh_and_nix_wrappers(self) -> None:
+        repo = Path("/tmp/VIctory-xmem")
+        self.assertTrue(command_uses_wine_scope(run_script_command(repo, "play")))
+        self.assertTrue(command_uses_wine_scope(run_script_command(repo, "shaders")))
+        self.assertTrue(command_uses_wine_scope(run_script_command(repo, "warm")))
+        self.assertTrue(
+            command_uses_wine_scope(wrap_nix_shell(run_script_command(repo, "play"), "shell.nix"))
+        )
+        self.assertTrue(command_uses_wine_scope(HostCommand(argv=("true",)), step_id="shaders"))
+        self.assertFalse(command_uses_wine_scope(setup_script_command(repo, ["mesa"]), step_id="mesa"))
+        self.assertFalse(command_uses_wine_scope(build_script_command(repo), step_id="build"))
+        self.assertFalse(command_uses_wine_scope(git_command(repo, "status")))
+
+    def test_flatpak_run_sync_injects_missing_host_display_env_once(self) -> None:
+        launcher_host.reset_host_session_env_cache()
+        calls: list[list[str]] = []
+
+        def _fake_run(argv, **kwargs):
+            calls.append(list(argv))
+            if len(calls) == 1:
+                return subprocess.CompletedProcess(
+                    argv, 0, "CUR:WAYLAND_DISPLAY=wayland-0\n---SYSTEMD---\nDISPLAY=:0\nWAYLAND_DISPLAY=wayland-0\n", ""
+                )
+            return subprocess.CompletedProcess(argv, 0, "ok\n", "")
+
+        try:
+            with (
+                mock.patch.object(launcher_host, "in_flatpak", return_value=True),
+                mock.patch.object(launcher_host.subprocess, "run", side_effect=_fake_run),
+            ):
+                res1 = launcher_host.run_sync(HostCommand(argv=("vulkaninfo", "--summary")))
+                res2 = launcher_host.run_sync(HostCommand(argv=("vulkaninfo", "--summary")))
+                self.assertEqual(res1.returncode, 0)
+                self.assertEqual(res2.returncode, 0)
+                # First call probes session env; second and third calls reuse cached fallback.
+                self.assertEqual(len(calls), 3)
+                self.assertEqual(calls[0], host_session_env_probe_command().to_spawn_argv(in_flatpak=True))
+                self.assertIn("--env=DISPLAY=:0", calls[1])
+                self.assertNotIn("--env=WAYLAND_DISPLAY=wayland-0", calls[1])
+                self.assertIn("--env=DISPLAY=:0", calls[2])
+        finally:
+            launcher_host.reset_host_session_env_cache()
+
+    def test_streaming_task_is_running_immediately_and_honors_early_terminate(self) -> None:
+        # 1. `is_running` must already be True synchronously after `start()`, before Popen finishes.
+        popen_entered = threading.Event()
+        release_popen = threading.Event()
+        exited = threading.Event()
+        exit_codes: list[int] = []
+
+        class _FakeProc:
+            pid = 99999
+            stdout = iter(["hello\n"])
+
+            def poll(self):
+                return None
+
+            def wait(self):
+                return 0
+
+            def terminate(self):
+                pass
+
+        def _slow_popen(*args, **kwargs):
+            popen_entered.set()
+            release_popen.wait(timeout=5.0)
+            return _FakeProc()
+
+        with (
+            mock.patch.object(launcher_host, "in_flatpak", return_value=False),
+            mock.patch.object(launcher_host.subprocess, "Popen", side_effect=_slow_popen),
+        ):
+            task = launcher_host.StreamingTask(
+                "Test",
+                HostCommand(argv=("echo", "hello")),
+                on_line=lambda _l: None,
+                on_exit=lambda c: (exit_codes.append(c), exited.set()),
+            )
+            self.assertFalse(task.is_running)
+            task.start()
+            self.assertTrue(task.is_running)
+            self.assertTrue(popen_entered.wait(timeout=2.0))
+            self.assertTrue(task.is_running)
+            release_popen.set()
+            self.assertTrue(exited.wait(timeout=2.0))
+            self.assertFalse(task.is_running)
+            self.assertEqual(exit_codes, [0])
+
+        # 2. Calling `terminate()` before Popen finishes terminates the spawned process cleanly.
+        terminated = threading.Event()
+        exited2 = threading.Event()
+        exit_codes2: list[int] = []
+        popen_entered2 = threading.Event()
+        release_popen2 = threading.Event()
+
+        class _TermProc:
+            pid = 99998
+            stdout = iter([])
+
+            def poll(self):
+                return None
+
+            def wait(self):
+                return 143
+
+            def terminate(self):
+                terminated.set()
+
+        def _slow_popen2(*args, **kwargs):
+            popen_entered2.set()
+            release_popen2.wait(timeout=5.0)
+            return _TermProc()
+
+        with (
+            mock.patch.object(launcher_host, "in_flatpak", return_value=True),
+            mock.patch.object(launcher_host, "query_missing_host_session_env", return_value={}),
+            mock.patch.object(launcher_host.subprocess, "Popen", side_effect=_slow_popen2),
+        ):
+            task2 = launcher_host.StreamingTask(
+                "EarlyTerm",
+                HostCommand(argv=("sleep", "10")),
+                on_line=lambda _l: None,
+                on_exit=lambda c: (exit_codes2.append(c), exited2.set()),
+            )
+            task2.start()
+            self.assertTrue(popen_entered2.wait(timeout=2.0))
+            task2.terminate()
+            release_popen2.set()
+            self.assertTrue(terminated.wait(timeout=2.0))
+            self.assertTrue(exited2.wait(timeout=2.0))
+            self.assertFalse(task2.is_running)
+            self.assertEqual(exit_codes2, [143])
 
 
 if __name__ == "__main__":

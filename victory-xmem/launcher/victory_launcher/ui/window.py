@@ -33,6 +33,7 @@ from victory_launcher.core.cache_status import CacheReport, format_bytes, inspec
 from victory_launcher.core.commands import (
     HostCommand,
     build_script_command,
+    command_uses_wine_scope,
     git_command,
     profile_dir_path,
     run_script_command,
@@ -183,6 +184,8 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
 
         self._active_task: host.StreamingTask | None = None
         self._active_step_id: str = ""
+        self._launch_pending: bool = False
+        self._launch_pending_label: str = ""
         self._pending_transition_toast: str = ""
         self._queued_steps: list[str] = []
         self._external_scopes: list[str] = []
@@ -662,16 +665,23 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
     # --- Start / Stop Game & Prepare Workflows ---
 
     def _is_anything_running(self) -> bool:
-        return (self._active_task is not None and self._active_task.is_running) or bool(self._external_scopes)
+        return (
+            self._launch_pending
+            or (self._active_task is not None and self._active_task.is_running)
+            or bool(self._external_scopes)
+        )
 
     def _sync_running_ui(self) -> None:
         task_running = self._active_task is not None and self._active_task.is_running
-        any_running = task_running or bool(self._external_scopes)
-        label = (
-            self._active_task.label
-            if task_running and self._active_task is not None
-            else ("Game running" if self._external_scopes else "")
-        )
+        any_running = self._launch_pending or task_running or bool(self._external_scopes)
+        if task_running and self._active_task is not None:
+            label = self._active_task.label
+        elif self._launch_pending:
+            label = self._launch_pending_label or "Starting"
+        elif self._external_scopes:
+            label = "Game running"
+        else:
+            label = ""
 
         self._dashboard.set_running_state(
             running=any_running,
@@ -682,7 +692,7 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
         self._cache.set_game_running(any_running)
         self._benchmark.set_running_state(
             any_running=any_running,
-            benchmark_running=self._benchmark_active and task_running,
+            benchmark_running=self._benchmark_active and (task_running or self._launch_pending),
         )
 
         for cls in ("pill-running", "pill-neutral"):
@@ -694,12 +704,15 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
             self.running_badge.set_label("Stopped")
             self.running_badge.add_css_class("pill-neutral")
 
-    def _on_scope_poll_tick(self) -> bool:
+    def _poll_scopes_once(self) -> None:
         def _worker() -> None:
             scopes = host.query_active_scopes()
             GLib.idle_add(self._apply_polled_scopes, scopes)
 
         threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_scope_poll_tick(self) -> bool:
+        self._poll_scopes_once()
         return GLib.SOURCE_CONTINUE
 
     def _apply_polled_scopes(self, scopes: list[str]) -> bool:
@@ -726,6 +739,63 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
         if self._cfg.nix_shell_file and step_id:
             cmd = wrap_nix_shell(cmd, self._cfg.nix_shell_file)
 
+        if command_uses_wine_scope(cmd, step_id):
+            self._launch_pending = True
+            self._launch_pending_label = label
+            self._sync_running_ui()
+
+            def _preflight() -> None:
+                scopes = host.query_active_scopes()
+                GLib.idle_add(
+                    self._finish_preflight_launch,
+                    label,
+                    cmd,
+                    on_finished,
+                    step_id,
+                    scopes,
+                )
+
+            threading.Thread(target=_preflight, name=f"preflight-{label}", daemon=True).start()
+            return
+
+        self._launch_streaming_task_now(label, cmd, on_finished=on_finished, step_id=step_id)
+
+    def _finish_preflight_launch(
+        self,
+        label: str,
+        cmd: HostCommand,
+        on_finished: object,
+        step_id: str,
+        scopes: list[str],
+    ) -> bool:
+        self._launch_pending = False
+        self._launch_pending_label = ""
+        if scopes:
+            self._external_scopes = scopes
+            self._queued_steps.clear()
+            if self._benchmark_active and on_finished == self._on_benchmark_finished:
+                self._benchmark_active = False
+            self._sync_running_ui()
+            listed = ", ".join(scopes)
+            notice = f"[launcher] Cannot start {label}: active scope(s) still running ({listed}).\n"
+            self._dashboard.append_log(notice)
+            self._prepare.append_log(notice)
+            self.toast(f"A VIctory session is still active ({listed}). Stop it first.")
+            return GLib.SOURCE_REMOVE
+        if self._is_anything_running():
+            self._sync_running_ui()
+            return GLib.SOURCE_REMOVE
+        self._launch_streaming_task_now(label, cmd, on_finished=on_finished, step_id=step_id)
+        return GLib.SOURCE_REMOVE
+
+    def _launch_streaming_task_now(
+        self,
+        label: str,
+        cmd: HostCommand,
+        *,
+        on_finished: object = None,
+        step_id: str = "",
+    ) -> None:
         self._active_step_id = step_id
         self._task_install_first = []
         banner = f"\n=== Starting {label} ===\n"
@@ -760,6 +830,7 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
         self._active_step_id = ""
         self._active_task = None
         self._sync_running_ui()
+        self._poll_scopes_once()
 
         if self._task_install_first:
             self._missing_programs = parse_install_first(self._task_install_first)
@@ -1086,11 +1157,15 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
                 msg = stop_msg if ok else f"Stop warning: {stop_msg}"
             if task is not None:
                 task.terminate()
-            GLib.idle_add(self._after_stop_requested, msg)
+            remaining = host.query_active_scopes()
+            GLib.idle_add(self._after_stop_requested, msg, remaining)
 
         threading.Thread(target=_worker, name="stop-game", daemon=True).start()
 
-    def _after_stop_requested(self, msg: str) -> bool:
+    def _after_stop_requested(self, msg: str, remaining_scopes: list[str] | None = None) -> bool:
+        if remaining_scopes is not None:
+            self._external_scopes = remaining_scopes
+            self._sync_running_ui()
         self.toast(msg)
         self._dashboard.append_log(f"[launcher] {msg}\n")
         return GLib.SOURCE_REMOVE

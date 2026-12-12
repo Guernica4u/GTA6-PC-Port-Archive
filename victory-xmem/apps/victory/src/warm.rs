@@ -287,8 +287,11 @@ pub fn run(
                 let _ = writeln!(lock(&done_out), "{} {}", stamp(n), keys[n]);
             }
         },
-        |n, why| {
+        |n, why, stderr| {
             println!("pipeline {n} {}: {why}", keys[n]);
+            if let Some(detail) = stderr {
+                println!("pipeline {n} {} stderr: {detail}", keys[n]);
+            }
             // The title leaves out what `warm-bad.txt` names for good, so only
             // a crash or a hang counts toward poisoning. After `POISON_STRIKES`
             // compiler-ending crashes across runs on the same `(revision, key)`,
@@ -525,7 +528,7 @@ fn run_batches(
     jobs: usize,
     start: impl Fn(&[usize]) -> Result<Child> + Sync,
     each: impl Fn(usize, f64, bool) + Sync,
-    bad: impl Fn(usize, String) + Sync,
+    bad: impl Fn(usize, String, Option<String>) + Sync,
 ) -> Result<()> {
     let chunks: Vec<&[usize]> = all.chunks(256).collect();
     let next = AtomicUsize::new(0);
@@ -545,13 +548,13 @@ fn run_batches(
                             .context("could not start warm worker")
                             .and_then(|process| child(process, &each));
                         match outcome {
-                            Ok(Some((made, why))) => {
+                            Ok(Some(WorkerFailure { made, why, stderr })) => {
                                 let remaining = &rest[made.min(rest.len())..];
                                 let Some((&n, after)) = remaining.split_first() else {
                                     break;
                                 };
                                 if again == Some(n) {
-                                    bad(n, why);
+                                    bad(n, why, stderr);
                                     rest = after;
                                 } else {
                                     again = Some(n);
@@ -576,6 +579,75 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WorkerFailure {
+    made: usize,
+    why: String,
+    stderr: Option<String>,
+}
+
+const STDERR_TAIL_BYTES: usize = 16 * 1024;
+const STDERR_EXCERPT_LINES: usize = 4;
+const STDERR_EXCERPT_CHARS: usize = 512;
+
+fn is_mesa_env_noise(line: &str) -> bool {
+    line.starts_with("ATTENTION: default value of option ")
+}
+
+fn is_routine_info(line: &str) -> bool {
+    line.contains("  INFO ")
+}
+
+/// Extract a compact single-line diagnostic excerpt from the tail of a failed
+/// warm worker's stderr, stripping noisy Mesa option overrides and preferring
+/// assertion/error/warning lines over startup `INFO` lines.
+fn summarize_stderr(raw: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(raw);
+    let kept: Vec<String> = text
+        .lines()
+        .map(|l| {
+            l.trim()
+                .chars()
+                .map(|c| if c.is_control() { ' ' } else { c })
+                .collect::<String>()
+        })
+        .filter(|l| !l.is_empty() && !is_mesa_env_noise(l))
+        .collect();
+    if kept.is_empty() {
+        return None;
+    }
+    let non_info: Vec<&str> = kept
+        .iter()
+        .map(String::as_str)
+        .filter(|l| !is_routine_info(l))
+        .collect();
+    let (pool, max_lines): (Vec<&str>, usize) = if !non_info.is_empty() {
+        (non_info, STDERR_EXCERPT_LINES)
+    } else {
+        (kept.iter().map(String::as_str).collect(), 2)
+    };
+    let mut chosen: Vec<&str> = Vec::new();
+    let mut chars = 0usize;
+    for &line in pool.iter().rev().take(max_lines) {
+        let sep = if chosen.is_empty() { 0 } else { 3 };
+        let len = line.chars().count();
+        if !chosen.is_empty() && chars + sep + len > STDERR_EXCERPT_CHARS {
+            break;
+        }
+        chosen.push(line);
+        chars += sep + len;
+    }
+    chosen.reverse();
+    let joined = chosen.join(" | ");
+    if joined.chars().count() <= STDERR_EXCERPT_CHARS {
+        Some(joined)
+    } else {
+        let mut out: String = joined.chars().take(STDERR_EXCERPT_CHARS - 3).collect();
+        out.push_str("...");
+        Some(out)
+    }
+}
+
 fn start_worker(these: &[usize]) -> Result<Child> {
     use std::os::windows::process::CommandExt;
     const IDLE_PRIORITY_CLASS: u32 = 0x40;
@@ -586,7 +658,7 @@ fn start_worker(these: &[usize]) -> Result<Child> {
         .env("VICTORY_WARM_WORKER", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .creation_flags(IDLE_PRIORITY_CLASS)
         .spawn()
         .with_context(|| format!("could not spawn {}", exe.display()))
@@ -599,7 +671,7 @@ fn start_worker(these: &[usize]) -> Result<Child> {
 fn checkpoint_worker(
     worker: Child,
     each: impl FnMut(usize, f64, bool),
-) -> Result<Option<(usize, String)>> {
+) -> Result<Option<WorkerFailure>> {
     checkpoint_worker_within(worker, each, STARTING, LONGEST)
 }
 
@@ -608,7 +680,7 @@ fn checkpoint_worker_within(
     mut each: impl FnMut(usize, f64, bool),
     starting: Duration,
     longest: Duration,
-) -> Result<Option<(usize, String)>> {
+) -> Result<Option<WorkerFailure>> {
     use std::ffi::c_void;
     use std::io::Read;
     use std::os::windows::io::AsRawHandle;
@@ -623,18 +695,62 @@ fn checkpoint_worker_within(
             left: *mut u32,
         ) -> i32;
     }
+    let drain_stderr = |err: &mut Option<std::process::ChildStderr>,
+                        buf: &mut [u8],
+                        tail: &mut Vec<u8>| {
+        let Some(pipe) = err.as_mut() else {
+            return false;
+        };
+        let mut read_any = false;
+        let mut budget = 64 * 1024usize;
+        while budget > 0 {
+            let mut available = 0u32;
+            // SAFETY: stderr stays live while borrowed; only one DWORD is requested.
+            let open = unsafe {
+                PeekNamedPipe(
+                    pipe.as_raw_handle(),
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null_mut(),
+                    &mut available,
+                    std::ptr::null_mut(),
+                )
+            } != 0;
+            if !open || available == 0 {
+                break;
+            }
+            let len = buf.len().min(available as usize).min(budget);
+            let Ok(n) = pipe.read(&mut buf[..len]) else {
+                break;
+            };
+            if n == 0 {
+                break;
+            }
+            read_any = true;
+            budget -= n;
+            tail.extend_from_slice(&buf[..n]);
+            if tail.len() > STDERR_TAIL_BYTES {
+                let drop = tail.len() - STDERR_TAIL_BYTES;
+                tail.drain(..drop);
+            }
+        }
+        read_any
+    };
     let mut out = worker
         .stdout
         .take()
         .context("warm worker stdout unavailable")?;
+    let mut err = worker.stderr.take();
     let mut bytes = [0; 8192];
     let mut line = Vec::new();
+    let mut err_tail = Vec::new();
     let mut made = 0;
     let mut last = Instant::now();
     // Whether the worker has named a pipeline: until then it is starting.
     let mut heard = false;
     let mut status = None;
     loop {
+        let drained_err = drain_stderr(&mut err, &mut bytes, &mut err_tail);
         let mut available = 0u32;
         // SAFETY: stdout stays live, the only requested output is one DWORD.
         let open = unsafe {
@@ -680,13 +796,22 @@ fn checkpoint_worker_within(
                 line.clear();
             }
         } else if let Some(exit) = status {
-            // Checked for buffered reports again *after* observing exit.
+            // Checked for buffered stdout and stderr again *after* observing exit.
+            for _ in 0..8 {
+                if !drain_stderr(&mut err, &mut bytes, &mut err_tail) {
+                    break;
+                }
+            }
             let exit: std::process::ExitStatus = exit;
-            return Ok((!exit.success()).then(|| (made, exit.to_string())));
+            return Ok((!exit.success()).then(|| WorkerFailure {
+                made,
+                why: exit.to_string(),
+                stderr: summarize_stderr(&err_tail),
+            }));
         } else if let Some(exit) = worker.try_wait()? {
             status = Some(exit);
             continue;
-        } else {
+        } else if !drained_err {
             std::thread::sleep(Duration::from_millis(10));
         }
         if last.elapsed() >= if heard { longest } else { starting } {
@@ -695,21 +820,28 @@ fn checkpoint_worker_within(
             if worker.try_wait()?.is_none() {
                 worker.kill().context("stopping unresponsive warm worker")?;
             }
-            anyhow::ensure!(
-                heard,
-                "a warm worker did not start in {} s",
-                starting.as_secs()
-            );
-            return Ok(Some((
+            let _ = drain_stderr(&mut err, &mut bytes, &mut err_tail);
+            let detail = summarize_stderr(&err_tail);
+            if !heard {
+                if let Some(detail) = detail {
+                    anyhow::bail!(
+                        "a warm worker did not start in {} s ({detail})",
+                        starting.as_secs()
+                    );
+                }
+                anyhow::bail!("a warm worker did not start in {} s", starting.as_secs());
+            }
+            return Ok(Some(WorkerFailure {
                 made,
-                format!("unresponsive for {} s", longest.as_secs()),
-            )));
+                why: format!("unresponsive for {} s", longest.as_secs()),
+                stderr: detail,
+            }));
         }
     }
 }
 
 /// On abnormal exit, return the number of reports before the failure and the exit reason.
-fn child(process: Child, each: impl FnMut(usize, f64, bool)) -> Result<Option<(usize, String)>> {
+fn child(process: Child, each: impl FnMut(usize, f64, bool)) -> Result<Option<WorkerFailure>> {
     checkpoint_worker(process, each)
 }
 
@@ -744,15 +876,19 @@ mod tests {
     use super::*;
     use std::os::windows::process::CommandExt;
 
-    fn fake_child(script: &str, stdout: Stdio) -> Result<Child> {
+    fn fake_child_io(script: &str, stdout: Stdio, stderr: Stdio) -> Result<Child> {
         let cmd = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join(r"System32\cmd.exe");
         Ok(Command::new(cmd)
             .args(["/d", "/c"])
             .raw_arg(script)
             .stdin(Stdio::null())
             .stdout(stdout)
-            .stderr(Stdio::null())
+            .stderr(stderr)
             .spawn()?)
+    }
+
+    fn fake_child(script: &str, stdout: Stdio) -> Result<Child> {
+        fake_child_io(script, stdout, Stdio::null())
     }
 
     #[test]
@@ -771,7 +907,7 @@ mod tests {
                 Ok(Command::new(&missing).spawn()?)
             },
             |n, _, _| lock(&done).push(n),
-            |n, _| lock(&bad).push(n),
+            |n, _, _| lock(&bad).push(n),
         );
         assert_eq!(starts.load(Ordering::Relaxed), 1);
         assert!(lock(&done).is_empty());
@@ -791,7 +927,7 @@ mod tests {
             1,
             |_| fake_child("exit /b 0", Stdio::null()),
             |_, _, _| panic!("unexpected completion"),
-            |_, _| panic!("unexpected bad pipeline"),
+            |_, _, _| panic!("unexpected bad pipeline"),
         )
         .unwrap_err();
         assert!(format!("{error:#}").contains("stdout"));
@@ -816,7 +952,14 @@ mod tests {
         let hung = "echo at 7&ping -n 4 127.0.0.1 >nul";
         let worker = fake_child(hung, Stdio::piped()).unwrap();
         let ended = checkpoint_worker_within(worker, |_, _, _| (), 30 * SECOND, SECOND);
-        assert_eq!(ended.unwrap(), Some((0, "unresponsive for 1 s".into())));
+        assert_eq!(
+            ended.unwrap(),
+            Some(WorkerFailure {
+                made: 0,
+                why: "unresponsive for 1 s".into(),
+                stderr: None,
+            })
+        );
 
         let worker = fake_child(slow, Stdio::piped()).unwrap();
         let ended = checkpoint_worker_within(worker, |_, _, _| (), SECOND, 30 * SECOND);
@@ -837,7 +980,7 @@ mod tests {
                 _ => panic!("unexpected batch {rest:?}"),
             },
             |n, ms, there| lock(&done).push((n, ms, there)),
-            |n, why| lock(&bad).push((n, why)),
+            |n, why, stderr| lock(&bad).push((n, why, stderr)),
         )
         .unwrap();
         assert_eq!(*lock(&done), [(7, 3.5, true), (9, 2.0, false)]);
@@ -845,6 +988,81 @@ mod tests {
         assert_eq!(bad.len(), 1);
         assert_eq!(bad[0].0, 8);
         assert!(!bad[0].1.is_empty());
+        assert_eq!(bad[0].2, None);
+    }
+
+    #[test]
+    fn worker_exit_captures_stderr_and_keeps_exit_reason_clean() {
+        let bad = Mutex::new(Vec::new());
+        run_batches(
+            &[42],
+            1,
+            |_| {
+                fake_child_io(
+                    "echo ATTENTION: default value of option radv_disable_dcc_stores overridden by environment. 1>&2&echo Assertion failed: bad cfg, file dxil_converter.cpp, line 123 1>&2&exit /b 3",
+                    Stdio::piped(),
+                    Stdio::piped(),
+                )
+            },
+            |_, _, _| panic!("unexpected completion"),
+            |n, why, stderr| lock(&bad).push((n, why, stderr)),
+        )
+        .unwrap();
+        let bad = lock(&bad);
+        assert_eq!(bad.len(), 1);
+        assert_eq!(bad[0].0, 42);
+        assert_eq!(bad[0].1, "exit code: 3");
+        assert!(!known::ends_compiler(&bad[0].1));
+        assert_eq!(
+            bad[0].2.as_deref(),
+            Some("Assertion failed: bad cfg, file dxil_converter.cpp, line 123")
+        );
+    }
+
+    #[test]
+    fn heavy_stderr_is_drained_without_deadlocking_healthy_worker() {
+        let done = Mutex::new(Vec::new());
+        // Emit >64 KiB of stderr while reporting a completed pipeline so an
+        // undrained pipe buffer would block cmd.exe before exiting.
+        let script = "(for /L %i in (1,1,400) do @echo 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef 1>&2)&echo at 5&echo made 5 1.2 1";
+        let worker = fake_child_io(script, Stdio::piped(), Stdio::piped()).unwrap();
+        let ended = checkpoint_worker_within(
+            worker,
+            |n, _, _| lock(&done).push(n),
+            Duration::from_secs(15),
+            Duration::from_secs(15),
+        )
+        .unwrap();
+        assert_eq!(ended, None);
+        assert_eq!(*lock(&done), [5]);
+    }
+
+    #[test]
+    fn summarize_stderr_filters_mesa_noise_and_prefers_errors_over_info() {
+        assert_eq!(
+            summarize_stderr(
+                b"ATTENTION: default value of option radv_gfx12_hiz_wa overridden by environment.\n"
+            ),
+            None
+        );
+        let mixed = concat!(
+            "ATTENTION: default value of option radv_disable_dcc_stores overridden by environment.\n",
+            "2026-12-12T12:13:00Z  INFO victory_gpu::host: host D3D12 device ready\n",
+            "Assertion failed: foo, file bar.cpp, line 9\n",
+        );
+        assert_eq!(
+            summarize_stderr(mixed.as_bytes()).as_deref(),
+            Some("Assertion failed: foo, file bar.cpp, line 9")
+        );
+        let info_only = concat!(
+            "2026-12-12T12:13:00Z  INFO victory_gpu::host: one\n",
+            "2026-12-12T12:13:00Z  INFO victory_gpu::host: two\n",
+            "2026-12-12T12:13:00Z  INFO victory_gpu::host: three\n",
+        );
+        assert_eq!(
+            summarize_stderr(info_only.as_bytes()).as_deref(),
+            Some("2026-12-12T12:13:00Z  INFO victory_gpu::host: two | 2026-12-12T12:13:00Z  INFO victory_gpu::host: three")
+        );
     }
 
     #[test]

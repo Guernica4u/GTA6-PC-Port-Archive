@@ -18,6 +18,17 @@ from pathlib import Path
 # Reaching the helper proves `--talk-name=org.freedesktop.Flatpak` is granted.
 HELPER_REJECTED_ARGS = "org.freedesktop.DBus.Error.InvalidArgs"
 
+# Host desktop session variables that flatpak-session-helper can miss when
+# started before Xwayland or the compositor imported them into systemd --user.
+HOST_SESSION_ENV_KEYS: tuple[str, ...] = (
+    "DISPLAY",
+    "WAYLAND_DISPLAY",
+    "XAUTHORITY",
+    "XDG_SESSION_TYPE",
+    "XDG_CURRENT_DESKTOP",
+)
+_SESSION_ENV_SPLIT_MARKER = "---SYSTEMD---"
+
 
 @dataclass(frozen=True)
 class HostCommand:
@@ -39,6 +50,96 @@ class HostCommand:
         out.append("--")
         out.extend(self.argv)
         return out
+
+
+def with_extra_env(cmd: HostCommand, extra_env: Mapping[str, str]) -> HostCommand:
+    """Return `cmd` with fallback `extra_env` entries added (explicit `cmd.env` wins)."""
+    if not extra_env:
+        return cmd
+    additions = {k: v for k, v in extra_env.items() if k not in cmd.env and v}
+    if not additions:
+        return cmd
+    merged = dict(additions)
+    merged.update(cmd.env)
+    return HostCommand(argv=cmd.argv, cwd=cmd.cwd, env=merged)
+
+
+def host_session_env_probe_command() -> HostCommand:
+    """Compare flatpak-session-helper's display env against `systemctl --user show-environment`."""
+    keys = " ".join(HOST_SESSION_ENV_KEYS)
+    script = (
+        f"for k in {keys}; do "
+        'v=$(printenv "$k" 2>/dev/null || true); '
+        '[ -n "$v" ] && printf "CUR:%s=%s\\n" "$k" "$v"; '
+        "done; "
+        f'printf "%s\\n" "{_SESSION_ENV_SPLIT_MARKER}"; '
+        "command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment 2>/dev/null || true"
+    )
+    return HostCommand(argv=("sh", "-c", script))
+
+
+def _unquote_systemd_env_value(raw: str) -> str:
+    value = raw.strip()
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in {"'", '"'}:
+        try:
+            parts = shlex.split(value)
+            if len(parts) == 1:
+                return parts[0]
+        except ValueError:
+            pass
+    return value
+
+
+def parse_missing_host_session_env(output: str) -> dict[str, str]:
+    """Return host display/session vars present in systemd --user but missing in flatpak-spawn."""
+    allowed = set(HOST_SESSION_ENV_KEYS)
+    present: set[str] = set()
+    missing: dict[str, str] = {}
+    in_systemd = False
+    for raw in output.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        if line == _SESSION_ENV_SPLIT_MARKER:
+            in_systemd = True
+            continue
+        if not in_systemd:
+            if line.startswith("CUR:") and "=" in line:
+                key, val = line[4:].split("=", 1)
+                if key in allowed and val:
+                    present.add(key)
+            continue
+        if "=" not in line:
+            continue
+        key, raw_val = line.split("=", 1)
+        if key not in allowed or key in present:
+            continue
+        val = _unquote_systemd_env_value(raw_val)
+        if not val:
+            continue
+        if key == "XAUTHORITY" and val.startswith("/run/flatpak/"):
+            continue
+        missing[key] = val
+    return missing
+
+
+def command_uses_wine_scope(cmd: HostCommand, step_id: str = "") -> bool:
+    """Return True when `cmd` runs `./run.sh` (which shares the Wine prefix and `um-*.scope`)."""
+    if step_id in {"play", "shaders", "warm", "benchmark"}:
+        return True
+    for token in cmd.argv:
+        if token == "run.sh" or token.endswith("/run.sh"):
+            return True
+    # `wrap_nix_shell` packs the command into `nix-shell <file> --run <script>`.
+    if len(cmd.argv) >= 4 and cmd.argv[0] == "nix-shell" and cmd.argv[2] == "--run":
+        try:
+            inner = shlex.split(cmd.argv[3])
+        except ValueError:
+            inner = cmd.argv[3].split()
+        for token in inner:
+            if token == "run.sh" or token.endswith("/run.sh"):
+                return True
+    return False
 
 
 def wrap_nix_shell(cmd: HostCommand, shell_file: str) -> HostCommand:

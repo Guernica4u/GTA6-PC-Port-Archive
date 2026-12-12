@@ -52,6 +52,11 @@
   <releases>
     <release version="@VERSION@" date="2026-12-12">
       <description>
+        <p>Forward missing host display and session environment variables from systemd user sessions into Flatpak host commands, fix a task startup race that allowed overlapping Wine launches, and check active um-*.scope units before starting Play, Translate Shaders, Warm Pipelines, or Benchmarks.</p>
+      </description>
+    </release>
+    <release version="0.3.2" date="2026-12-12">
+      <description>
         <p>Improve diagnostic crash reports to highlight startup hang-watch and title watchdog aborts, prefer underlying exception or watchdog lines over generic Wine exit wrappers in issue titles, and keep full title crash addresses visible.</p>
       </description>
     </release>
