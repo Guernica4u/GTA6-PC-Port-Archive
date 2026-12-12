@@ -20147,7 +20147,7 @@ mod color_output_tests {
 }
 
 #[cfg(test)]
-mod int_image_load_tests {
+pub(in crate::emit) mod int_image_load_tests {
     use crate::native::{
         ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
     };
@@ -20893,7 +20893,10 @@ mod int_image_load_tests {
     /// Calls `record` with the enclosing block's id, the code and the operands of
     /// every record of a DXIL bitcode stream produced by `emit::bitcode::Module`
     /// (unabbreviated LLVM 3.7 records).
-    pub(super) fn dxil_records(dxil: &[u8], mut record: impl FnMut(Option<u64>, u64, &[u64])) {
+    pub(in crate::emit) fn dxil_records(
+        dxil: &[u8],
+        mut record: impl FnMut(Option<u64>, u64, &[u64]),
+    ) {
         // Bitcode begins at the `BC\xc0\xde` magic inside the DXIL part.
         let start = dxil
             .windows(4)
@@ -21009,7 +21012,7 @@ mod int_image_load_tests {
 
     /// Extract symbol and named-struct strings from a DXIL bitcode stream
     /// ([`dxil_records`]).
-    fn dxil_names(dxil: &[u8]) -> Vec<String> {
+    pub(in crate::emit) fn dxil_names(dxil: &[u8]) -> Vec<String> {
         let mut names = Vec::new();
         dxil_records(dxil, |blk, code, ops| {
             if blk == Some(14) && code == 1 && ops.len() > 1 {

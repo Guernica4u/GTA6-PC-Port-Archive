@@ -54,6 +54,11 @@ use std::path::{Path, PathBuf};
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
 
+fn open_shader_replacements() -> Result<()> {
+    let built = include_str!(concat!(env!("OUT_DIR"), "/shader-replacements.txt"));
+    larp_gpu::shader_replace::open(built).map_err(anyhow::Error::msg)
+}
+
 /// The process's allocator: mimalloc v3 (3.3.2, as the `mimalloc` crate
 /// bundles it with its default features), whose per-thread heaps keep the
 /// translation workers and the recording threads from queueing on the

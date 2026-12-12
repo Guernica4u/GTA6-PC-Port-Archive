@@ -17,7 +17,7 @@ use super::{VIEW_TAG, View, view_at};
 use crate::host::host;
 
 mod stripes;
-use stripes::Stripes;
+use stripes::{Stripes, mode_from};
 
 #[repr(align(64))]
 struct MadeStripe(Mutex<()>);
@@ -571,10 +571,7 @@ impl HostHeap {
         let slots_end = if sampler { count } else { dynamic_base + SINGLES + STAGED };
         // The dynamic slots that are never handed out.
         let fixed = if cfg!(feature = "diagnostics") && larp_shader::emit::loop_report() { 2 } else { 1 };
-        let mode = std::env::var("LARP_DESCRIPTOR_STRIPES")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(0);
+        let mode = mode_from(std::env::var("LARP_DESCRIPTOR_STRIPES").ok().as_deref());
         let stripes = Stripes::new(count as usize, mode);
         let h = HostHeap {
             heap,

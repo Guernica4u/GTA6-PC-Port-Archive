@@ -129,7 +129,7 @@ pub fn fine() -> bool {
         static FINE: AtomicU8 = AtomicU8::new(0);
         match FINE.load(Relaxed) {
             0 => {
-                let on = std::env::var_os("LARP_TRACY_FINE").is_some_and(|v| v == "1");
+                let on = std::env::var_os("LARP_TRACY_FINE").is_some_and(|v| v.to_str().is_some_and(|s| s.trim() == "1"));
                 FINE.store(if on { 2 } else { 1 }, Relaxed);
                 on
             }
