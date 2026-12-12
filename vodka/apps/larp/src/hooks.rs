@@ -1142,7 +1142,11 @@ pub fn render_phases_create(blake3_hex: &str, base: usize) {
     // SAFETY: the table is for this exact image (its hash), mapped at
     // `base`, and no title code runs yet.
     match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, phases_created as *const () as usize, &PHASES_CREATE) } {
-        Ok(()) => tracing::debug!("hook: frame_render_phases_create at title+{:#x} (held until every pipeline is made)", f.rva),
+        Ok(()) => {
+            // Only a successfully installed loading barrier can replace the menu input hold.
+            larp_gpu::pipeline::render_phase_wait_installed();
+            tracing::info!("pipelines: menu input enabled during startup, waiting at render phases");
+        }
         Err(e) => tracing::warn!("hook: frame_render_phases_create at title+{:#x} not placed: {e}; {WITHOUT}", f.rva),
     }
 }
@@ -1815,9 +1819,8 @@ extern "system" fn reset_sizes() {
 /// Series S the function gives the output size, which no state of the
 /// title's own renders at (its own upscaler renders at 0.6667 of the output
 /// on both consoles, its Series S branch here too).
-/// The render size on the path DLSS or FSR answers is the part of the output size
-/// the settings ask for, to the nearest pixel for DLSS (`larp_gpu::dlss`
-/// `render_size`); the title's own on its consoles is 0.6667, DLSS Quality.
+/// Scaled sizes use whole 16-pixel tiles. Native DLAA uses the exact
+/// output size (see `larp_gpu::dlss::render_size`).
 /// Series S DLAA is gated on the confirmed render pools and output above.
 /// A break at +0x2219650 can also happen at lower scales (issue #485).
 extern "system" fn fsr_render_size(fsr: usize, width: *mut i32, height: *mut i32, out_width: i32, out_height: i32) -> i32 {

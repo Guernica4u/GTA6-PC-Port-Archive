@@ -98,7 +98,7 @@ static RENDER_THREAD: AtomicBool = AtomicBool::new(false);
 /// Why neither DLSS nor FSR answers in this run, where neither can.
 static NOT_USED: OnceLock<String> = OnceLock::new();
 
-/// Preserve the title's 16-pixel tile alignment for FSR and XeSS.
+/// Tile edge used by the title's spatial filters and sixteenth-size targets.
 const GRID: i32 = 16;
 
 /// Whether `upscaler` can answer in this run.
@@ -376,7 +376,10 @@ pub fn render_size(width: i32, height: i32) -> (i32, i32) {
 }
 
 fn scaled_size(width: i32, height: i32, scale: f32, backend: u32) -> (i32, i32) {
-    let unit = if backend == DLSS { 1 } else { GRID };
+    // Scaled render targets must agree with the number of full 16x16 tiles.
+    // For example, 3440x1440 Balanced rounded to 1995x835 in 0.6.2 (#807).
+    // Native DLAA uses the output rectangle itself, including 1080-line modes.
+    let unit = if backend == DLSS && scale == 1.0 { 1 } else { GRID };
     let side = |output: i32| {
         let lines = (f64::from(output) * f64::from(scale) / f64::from(unit)).round() as i32;
         lines.min(output / unit).max(1) * unit
@@ -1987,10 +1990,10 @@ mod tests {
     };
 
     #[test]
-    fn exact_dlss_sizes_and_ngx_modes_do_not_depend_on_capacity() {
+    fn aligned_dlss_sizes_and_ngx_modes_do_not_depend_on_capacity() {
         for (scale, expected, mode) in [
-            (1.0, (1920, 1080), 5), (0.77, (1478, 832), 2), (QUALITY, (1280, 720), 2),
-            (0.58, (1114, 626), 1), (0.5, (960, 540), 0), (1.0 / 3.0, (640, 360), 3),
+            (1.0, (1920, 1080), 5), (0.77, (1472, 832), 2), (QUALITY, (1280, 720), 2),
+            (0.58, (1120, 624), 1), (0.5, (960, 544), 0), (1.0 / 3.0, (640, 368), 3),
         ] {
             let (w, h) = scaled_size(1920, 1080, scale, DLSS);
             assert_eq!((w, h), expected);
@@ -2002,6 +2005,21 @@ mod tests {
         }
         for backend in [FSR, XESS] {
             assert_eq!(scaled_size(1920, 1080, 0.5, backend), (960, 544));
+        }
+    }
+
+    #[test]
+    fn scaled_reflection_buffers_have_no_partial_tiles() {
+        assert_eq!(scaled_size(3440, 1440, 0.58, DLSS), (2000, 832));
+        assert_eq!(scaled_size(2560, 1440, 0.58, DLSS), (1488, 832));
+        assert_eq!(scaled_size(3440, 1440, 0.6003, DLSS), (2064, 864));
+        for (width, height) in [(1920, 1080), (2560, 1440), (3440, 1440), (3840, 2160)] {
+            for scale in [0.77, QUALITY, 0.58, 0.5, 1.0 / 3.0] {
+                let (w, h) = scaled_size(width, height, scale, DLSS);
+                assert_eq!((w % 16, h % 16), (0, 0));
+                assert!(w <= width && h <= height);
+            }
+            assert_eq!(scaled_size(width, height, 1.0, DLSS), (width, height));
         }
     }
 
