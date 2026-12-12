@@ -559,6 +559,9 @@ fn apply_archive(archive_file: File, install_dir: &Path) -> Result<(Option<Vec<u
             "Archive member {} exceeded size limit",
             rel.display()
         );
+        if rel == Path::new("vodka.exe") || rel == Path::new("larp.exe") || rel == Path::new("vodka-launcher.exe") {
+            ensure!(!bytes.is_empty(), "Empty executable in update: {}", rel.display());
+        }
         if rel == Path::new("vodka-launcher.exe") {
             launcher_bytes = Some(bytes);
         } else {
@@ -570,21 +573,28 @@ fn apply_archive(archive_file: File, install_dir: &Path) -> Result<(Option<Vec<u
     }
 
     ensure!(
-        !entries.is_empty() || launcher_bytes.is_some(),
-        "Downloaded release archive contained no VODKA files"
+        installed_vodka_exe || entries.iter().any(|(path, _)| path == Path::new("larp.exe")),
+        "Downloaded release archive is missing the core executable"
+    );
+    ensure!(
+        !installed_vodka_exe || launcher_bytes.is_some(),
+        "Downloaded VODKA release is missing vodka-launcher.exe"
     );
 
     // Replace vodka.exe first so if an external game process holds a lock we abort cleanly
     // before touching shader-replace/ or the launcher executable.
-    entries.sort_by_key(|(rel, _)| if rel == Path::new("vodka.exe") { 0 } else { 1 });
+    let core = if installed_vodka_exe { "vodka.exe" } else { "larp.exe" };
+    entries.sort_by_key(|(rel, _)| rel != Path::new(core));
 
     // Track shipped shader-replace/ files so retired .dxil/.views files left over from
     // older releases are pruned once the new release is written.
     let mut new_shader_files = std::collections::HashSet::new();
     for (rel, bytes) in entries {
         if let Ok(inner) = rel.strip_prefix("shader-replace") {
-            if let Some(name) = inner.file_name() {
-                new_shader_files.insert(name.to_ascii_lowercase());
+            if let Some(name) = inner.file_name().map(|name| name.to_ascii_lowercase())
+                && name.to_str().is_some_and(crate::pcsetup::release_shader_name)
+            {
+                new_shader_files.insert(name);
             }
         }
         let dest = install_dir.join(&rel);
@@ -595,8 +605,10 @@ fn apply_archive(archive_file: File, install_dir: &Path) -> Result<(Option<Vec<u
         if let Ok(read_dir) = fs::read_dir(&shader_dir) {
             for entry in read_dir.flatten() {
                 let path = entry.path();
+                let name = entry.file_name().to_ascii_lowercase();
                 if path.is_file()
-                    && !new_shader_files.contains(&entry.file_name().to_ascii_lowercase())
+                    && name.to_str().is_some_and(crate::pcsetup::release_shader_name)
+                    && !new_shader_files.contains(&name)
                 {
                     let _ = fs::remove_file(&path);
                 }
@@ -725,8 +737,58 @@ mod tests {
     }
 
     #[test]
+    fn incomplete_release_does_not_touch_installed_files() {
+        for (core, launcher) in [
+            (None, Some("launcher")),
+            (Some(""), Some("launcher")),
+            (Some("new"), Some("")),
+            (Some("new"), None),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let exe = dir.path().join("vodka.exe");
+            let readme = dir.path().join("README.md");
+            fs::write(&exe, b"installed").unwrap();
+            fs::write(&readme, b"original").unwrap();
+            let zip = tempfile::tempfile().unwrap();
+            let mut writer = zip::ZipWriter::new(zip);
+            let options = SimpleFileOptions::default();
+            writer.start_file("README.md", options).unwrap();
+            writer.write_all(b"update").unwrap();
+            if let Some(bytes) = launcher {
+                writer.start_file("vodka-launcher.exe", options).unwrap();
+                writer.write_all(bytes.as_bytes()).unwrap();
+            }
+            if let Some(bytes) = core {
+                writer.start_file("vodka.exe", options).unwrap();
+                writer.write_all(bytes.as_bytes()).unwrap();
+            }
+            assert!(apply_archive(writer.finish().unwrap(), dir.path()).is_err());
+            assert_eq!(fs::read(&exe).unwrap(), b"installed");
+            assert_eq!(fs::read(&readme).unwrap(), b"original");
+        }
+    }
+
+    #[test]
+    fn legacy_core_archive_still_installs() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut writer = zip::ZipWriter::new(tempfile::tempfile().unwrap());
+        writer.start_file("larp.exe", SimpleFileOptions::default()).unwrap();
+        writer.write_all(b"legacy").unwrap();
+        let (launcher, migrated) = apply_archive(writer.finish().unwrap(), dir.path()).unwrap();
+        assert!(launcher.is_none() && !migrated);
+        assert_eq!(fs::read(dir.path().join("larp.exe")).unwrap(), b"legacy");
+    }
+
+    #[test]
     fn archive_extraction_updates_release_files_and_preserves_user_data() {
         let dir = tempfile::tempdir().unwrap();
+        let shaders = dir.path().join("shader-replace");
+        fs::create_dir(&shaders).unwrap();
+        let retired = ["adc5c689b0552cc2.mesh.dxil", "adc5c689b0552cc2.mesh.views", "adc5c689b0552cc2.mesh.interface"];
+        let custom = ["notes.txt", "custom.dxil", "0123456789abcdef.pixel.dxil.bak", "not-a-valid-hash.pixel.dxil"];
+        for name in retired.into_iter().chain(custom) {
+            fs::write(shaders.join(name), b"old").unwrap();
+        }
         let data_dir = dir.path().join("data");
         fs::create_dir_all(&data_dir).unwrap();
         let save_file = data_dir.join("settings.ini");
@@ -762,6 +824,12 @@ mod tests {
             b"SHADER"
         );
         // User data untouched!
+        for name in custom {
+            assert_eq!(fs::read(shaders.join(name)).unwrap(), b"old", "{name}");
+        }
+        for name in retired {
+            assert!(!shaders.join(name).exists(), "{name}");
+        }
         assert_eq!(fs::read(&save_file).unwrap(), b"heat_haze=off\n");
         assert!(!dir.path().parent().unwrap().join("escape.txt").exists());
     }
