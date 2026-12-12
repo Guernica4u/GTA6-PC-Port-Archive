@@ -50,7 +50,8 @@ profile, frame generation off), the standardized 6-minute `downtown` route on `m
 optimizations bring that same 6-minute ray-traced route to **49.0–49.3 fps average / 31.2–31.9 fps 1% low** (and native
 4K without FSR to **26.7 fps average / 21.2 fps 1% low** on a 2-minute check). Full results, hardware stack and PR
 benchmark instructions live in [`benchmarks/`](benchmarks/README.md) and under
-[How it runs here](#how-it-runs-here-2026-12-11). An RX 6900 XT (RDNA 2) runs it well too.
+[How it runs here](#how-it-runs-here-2026-12-11). Community benchmarks also cover RX 9070 XT (RDNA 4), RX 6900 XT
+(RDNA 2), RX 7600 8 GB (RDNA 3), and a CPU-limited Core i5-10400 + RX 9060 XT setup below.
 
 VIctory xmem supports every AMD RDNA generation: RDNA 2 (RX 6000), RDNA 3 (RX 7000) and RDNA 4 (RX 9000). lobomfz
 created it on an RX 9070 XT (RDNA 4); it is now developed and measured on an RX 7900 XT (RDNA 3), and a change stays
@@ -575,6 +576,23 @@ The command behind the 1440p FSR 4 Quality runs above:
 ```
 
 Swap `VICTORY_BENCH=nort` for ray tracing off.
+
+### Community benchmarks on other hardware
+
+Contributors have also shared 6-minute (`330 s`) `downtown` runs across other RDNA 2, RDNA 3, and RDNA 4 setups (full stacks, settings, and tuning notes are in [`benchmarks/results/2026-12-12-community-hardware.md`](benchmarks/results/2026-12-12-community-hardware.md)):
+
+| GPU (generation) | CPU & RAM | Profile & mode | Avg FPS | 1% / 0.1% low | Median / max ms | Peak VRAM | Report |
+|---|---|---|---:|---|---|---|---|
+| RX 9070 XT 16 GB (RDNA 4) | Ryzen 9 7900X3D, 32 GB | 1440p FSR 4.1.2 Quality, HWRT on (stock BuildWatch) | 54.2 to 55.4 | min 1s 35.4 | 18.7 / 72.9 (63.2) | 12.6 to 12.9 GB | [@ModifyMe (#1092)](https://github.com/lobomfz/VIctory-xmem/issues/1092) |
+| RX 9070 XT 16 GB (RDNA 4) | Ryzen 9 7900X3D, 32 GB | 1440p tuned + Direct MLFG 4.0.2, HWRT on (full horizon) | 49.8 base (~99.6 disp) | 29.3 / 21.7 base | 19.8 / 73.3 | 12.8 GB | [@ModifyMe (#1092)](https://github.com/lobomfz/VIctory-xmem/issues/1092) |
+| RX 6900 XT 16 GB (RDNA 2) | Ryzen 9 7900X, 64 GB | 1440p FSR 4 Quality, HWRT on (BuildWatch, `4c130877`) | 41.8 | 30.1 / 21.9 | 24.3 / 57.8 | 12.7 GB | [@DrArroway (#1029)](https://github.com/lobomfz/VIctory-xmem/issues/1029) |
+| RX 7600 8 GB (RDNA 3) | Ryzen 7 5700X, 32 GB | 1080p Series S, FSR 4 Host, HWRT on (`MIP_DROP=1`, `fb940ae`) | 34.7 | 21.1 / 15.7 | 28.1 / 76.0 | 8.00 GB | [@rianterra2005129-dotcom (#996)](https://github.com/lobomfz/VIctory-xmem/issues/996) |
+| RX 9060 XT 16 GB (RDNA 4) | Core i5-10400, 16 GB | 1080p FSR 4 Quality, HWRT on / RT off (CPU-bound watcher) | 21.4 / 22.5 | 10.7 / 8.5 (RT) | 45.9 / 139.8 (RT) | 12.6 GB | [#1036](https://github.com/lobomfz/VIctory-xmem/issues/1036) |
+
+- On RX 9070 XT, [@ModifyMe](https://github.com/ModifyMe) also ran a clean full-horizon tuned No-FG lap (`53.2` avg, `31.4` 1% low, `22.6` 0.1% low, `0` frames over `100 ms`), confirmed `VICTORY_CROSS_QUEUE_JOIN=0` as the biggest RDNA 4 gain, and confirmed that Direct MLFG `4.0.2` needs `VKD3D_SWAPCHAIN_LATENCY_FRAMES=6` (the default) to avoid present stalls.
+- On RX 6900 XT, [@DrArroway](https://github.com/DrArroway) also completed a continuous 76-minute Act 1 soak at native `2560x1440` with HWRT on (`36.8` median FPS, `0` crashes, `0` GPUVM faults, `0` HWRT losses across `1.145B` BLAS lookups) and confirmed `VICTORY_VRS=off` beats `opaque_1x2` by `+2.5` FPS on RDNA 2 HWRT.
+- On RX 7600 (8 GB), [@rianterra2005129-dotcom](https://github.com/rianterra2005129-dotcom) completed the full 330 s HWRT lap with `0` crashes and `0` spikes over `100 ms` using `CONSOLE=series-s` and `VICTORY_MIP_DROP=1`, and held a flat `30.0` FPS (`0` hitches, `6.5 / 7.0 GB` VRAM) with RT off and a 30 FPS cap.
+- The Core i5-10400 + RX 9060 XT watcher stays around `66 to 68%` GPU load (`39 to 40 W`), showing how an older 6-core CPU limits frame rate even with 16 GB of RDNA 4 VRAM.
 
 ## What has been measured on this card
 

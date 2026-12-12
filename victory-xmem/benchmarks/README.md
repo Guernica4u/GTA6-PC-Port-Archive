@@ -44,6 +44,18 @@ HWRT + `REUSE` + `DEMOTE` by default and verified both `rt` (`20261210-005003-rt
 low, `14.9 GB` VRAM on a 90 s check) and `nort` (`20261210-005311-nort-buildwatch`: `49.4` avg / `33.7` 1% low,
 `15.1 GB` VRAM) on the unified `b4563215859f0126` pipeline cache.
 
+## Community hardware results
+
+Community contributors have shared standardized 6-minute (`330 s`) `downtown` benchmarks across RDNA 2, RDNA 3 (8 GB), and RDNA 4. Full hardware stacks, `run.conf` settings, and per-card notes live in [`results/2026-12-12-community-hardware.md`](results/2026-12-12-community-hardware.md).
+
+| GPU (generation) | CPU & RAM | Profile & mode | Build | Avg FPS | 1% low | 0.1% low | Median / max ms | Peak VRAM | Source |
+|---|---|---|---|---:|---:|---:|---|---|---|
+| RX 9070 XT 16 GB (RDNA 4) | Ryzen 9 7900X3D, 32 GB | 1440p FSR 4.1.2 Quality, HWRT on (BuildWatch) | `fea0f4e` + PRs | **54.2 to 55.4** | (min 1s 35.4) | n/a | 18.7 / 72.9 (63.2) | 12.6 to 12.9 GB | [@ModifyMe (#1092)](https://github.com/lobomfz/VIctory-xmem/issues/1092) |
+| RX 9070 XT 16 GB (RDNA 4) | Ryzen 9 7900X3D, 32 GB | 1440p tuned + Direct MLFG 4.0.2, HWRT on | `unstable` + PRs | **49.8 base (~99.6 disp)** | **29.3 base** | 21.7 base | 19.8 / 73.3 | 12.8 GB | [@ModifyMe (#1092)](https://github.com/lobomfz/VIctory-xmem/issues/1092) |
+| RX 6900 XT 16 GB (RDNA 2) | Ryzen 9 7900X, 64 GB | 1440p FSR 4 Quality, HWRT on (BuildWatch) | `unstable` (`4c130877`) | **41.8** | **30.1** | 21.9 | 24.3 / 57.8 | 12.7 GB | [@DrArroway (#1029)](https://github.com/lobomfz/VIctory-xmem/issues/1029) |
+| RX 7600 8 GB (RDNA 3) | Ryzen 7 5700X, 32 GB | 1080p Series S, FSR 4 Host, HWRT on (`MIP_DROP=1`) | `main` (`fb940ae`) | **34.7** | **21.1** | 15.7 | 28.1 / 76.0 | 8.00 GB | [@rianterra2005129-dotcom (#996)](https://github.com/lobomfz/VIctory-xmem/issues/996) |
+| RX 9060 XT 16 GB (RDNA 4, CPU-bound) | Core i5-10400, 16 GB | 1080p FSR 4 Quality, HWRT on / RT off | `unstable` (`f5dd478`) | **21.4 / 22.5** | **10.7 / 11.2** | 8.5 / 8.8 | 45.9 / 139.8 (RT) | 12.6 / 12.5 GB | [#1036](https://github.com/lobomfz/VIctory-xmem/issues/1036) |
+
 ## How to Run a Standardized Benchmark
 
 All comparable benchmarks use the built-in deterministic **`downtown`** route (`VICTORY_BENCH_ROUTE=downtown`): a 2400 m noclip lap around the city (`-2600, -1000`) at fixed 12:00 sunny weather, no wanted level, and 30 m/s. One full lap takes ~5 min 20 s plus a 30 s warm-up skip, so always use **`VICTORY_BENCH_MINUTES=6`** (330 s measured).
