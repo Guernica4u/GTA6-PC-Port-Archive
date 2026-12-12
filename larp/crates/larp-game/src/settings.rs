@@ -407,7 +407,14 @@ pub const SETTINGS: &[Setting] = &[
         // target interval and the game timer's least step from it at
         // every apply.
         target: field(0x660, Kind::U32),
-        choices: &[c("30", 30.0), c("40", 40.0), c("60", 60.0)],
+        choices: &[
+            c("15", 15.0),
+            c("20", 20.0),
+            c("25", 25.0),
+            c("30", 30.0),
+            c("40", 40.0),
+            c("60", 60.0),
+        ],
         when: When::Now,
         env: Some("LARP_FRAME_RATE"),
     },
@@ -962,6 +969,30 @@ mod renamed_tests {
             let tail = tail.trim_matches('_');
             assert_eq!(s.key, format!("texture_distance_{tail}"), "{}", s.label);
         }
+    }
+
+    #[test]
+    fn frame_rate_offers_low_power_caps() {
+        let setting = SETTINGS
+            .iter()
+            .find(|setting| setting.key == "frame_rate")
+            .unwrap();
+        assert_eq!(setting.env, Some("LARP_FRAME_RATE"));
+        assert_eq!(
+            setting
+                .choices
+                .iter()
+                .map(|choice| (choice.text, choice.value))
+                .collect::<Vec<_>>(),
+            [
+                ("15", 15.0),
+                ("20", 20.0),
+                ("25", 25.0),
+                ("30", 30.0),
+                ("40", 40.0),
+                ("60", 60.0),
+            ]
+        );
     }
 
     #[test]

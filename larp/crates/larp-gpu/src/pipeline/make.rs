@@ -3410,6 +3410,21 @@ fn has_strike(listed: &str, key: &str, fingerprint: &str) -> bool {
     })
 }
 
+/// Appends `line` to the list at `path` as a line of its own, in one write.
+/// A run that ended while it wrote can leave the last line without its end;
+/// joined onto a strike, which is a comment, an entry would be no entry.
+fn append_line(path: &std::path::Path, line: &str) -> std::io::Result<()> {
+    use std::io::{Read, Seek, SeekFrom, Write};
+    let mut file = std::fs::OpenOptions::new().create(true).read(true).append(true).open(path)?;
+    let mut last = [b'\n'];
+    if file.metadata()?.len() > 0 {
+        file.seek(SeekFrom::End(-1))?;
+        file.read_exact(&mut last)?;
+    }
+    let before = if last == [b'\n'] { "" } else { "\n" };
+    file.write_all(format!("{before}{line}\n").as_bytes())
+}
+
 fn bad_keys<R>(f: impl FnOnce(&mut HashSet<String>) -> R) -> R {
     let mut keys = BAD_KEYS.lock().unwrap_or_else(|e| e.into_inner());
     let keys = keys.get_or_insert_with(|| {
@@ -3700,7 +3715,6 @@ fn lost(slot: usize) {
     if !known
         && let Some(dir) = super::blobs::dir()
     {
-        use std::io::Write;
         let path = dir.join(WARM_BAD_FILE);
         let fingerprint = warm_fingerprint();
         // These crashes depend on load and do not hit the same pipelines
@@ -3714,8 +3728,8 @@ fn lost(slot: usize) {
         } else {
             strike_line(&p.key, &fingerprint, &format!("{:?}", p.shaders))
         };
-        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
-            let _ = writeln!(f, "{line}");
+        if let Err(e) = append_line(&path, &line) {
+            tracing::warn!(error = %e, path = %path.display(), "pipelines: the crash could not be noted for later runs");
         }
     }
     let _ = p.made.set(None);
@@ -4462,6 +4476,31 @@ mod tests {
             parse_bad_keys(&text, "ffffffffffffffff"),
             HashSet::from([k_legacy, k_bare, "manual-skip-key".to_owned(), k_bad_tag,])
         );
+    }
+
+    #[test]
+    fn a_warm_bad_line_cut_off_mid_write_does_not_swallow_the_next() {
+        let path = std::env::temp_dir().join(format!("larp-warm-bad-{}.txt", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let fp = "8899aabbccddeeff";
+        let (cut, listed, after) = ("a".repeat(32), "b".repeat(32), "c".repeat(32));
+
+        // The first line of a new file has nothing before it.
+        append_line(&path, &strike_line(&listed, fp, "[ps]")).unwrap();
+        let first = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(first, format!("{}\n", strike_line(&listed, fp, "[ps]")));
+
+        // A strike cut off before its line's end, then two entries.
+        std::fs::write(&path, format!("{first}# strike {cut} fp=8899")).unwrap();
+        append_line(&path, &format_bad_entry(&listed, fp, "ended the compiler in two runs")).unwrap();
+        append_line(&path, &format_bad_entry(&after, fp, "ended the compiler in two runs")).unwrap();
+
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(parse_bad_keys(&text, fp), HashSet::from([listed.clone(), after]));
+        assert!(has_strike(&text, &listed, fp));
+        assert!(!has_strike(&text, &cut, fp));
+        assert_eq!(text.lines().count(), 4, "no empty line is left between entries: {text:?}");
     }
 
     #[test]
