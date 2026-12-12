@@ -614,6 +614,55 @@ pub(crate) struct CopyRef<'a> {
 struct Spans(std::collections::BTreeMap<u64, u64>);
 
 impl Spans {
+    /// Add the bytes only if later writes do not already cover all of them.
+    /// Reuse the predecessor found by the coverage check. A touching range
+    /// on the left can usually grow in place.
+    fn add_if_uncovered(&mut self, from: u64, mut to: u64, scratch: &mut Vec<u64>) -> bool {
+        use std::ops::Bound::{Excluded, Included};
+
+        let mut extended = None;
+        if let Some((&left, end)) = self.0.range_mut(..=from).next_back() {
+            if *end >= to {
+                return false;
+            }
+            if *end >= from {
+                *end = to;
+                extended = Some(left);
+            }
+        }
+        // The predecessor already accounts for a key at `from`. Existing
+        // spans never touch, so absorbing a successor cannot reach another.
+        scratch.clear();
+        scratch.extend(self.0.range((Excluded(from), Included(to))).map(|(&a, _)| a));
+        if extended.is_some() && scratch.is_empty() {
+            return true;
+        }
+        for &a in scratch.iter() {
+            to = to.max(self.0.remove(&a).unwrap());
+        }
+        self.0.insert(extended.unwrap_or(from), to);
+        true
+    }
+
+    /// A conflicting write starts a new run. Leave this run untouched on
+    /// failure. Otherwise only the two immediate neighbours can touch.
+    fn try_add_disjoint(&mut self, from: u64, mut to: u64) -> bool {
+        let start = match self.0.range(..to).next_back() {
+            Some((_, &end)) if end > from => return false,
+            Some((&left, &end)) if end == from => left,
+            _ => from,
+        };
+        if let Some(right) = self.0.remove(&to) {
+            to = right;
+        }
+        self.0.insert(start, to);
+        true
+    }
+}
+
+// Keep the straightforward, independent operations for the reference planner.
+#[cfg(test)]
+impl Spans {
     /// Whether one range holds all of `[from, to)`.
     fn covers(&self, from: u64, to: u64) -> bool {
         self.0.range(..=from).next_back().is_some_and(|(_, &end)| end >= to)
@@ -799,8 +848,7 @@ fn copy_runs_core(n: usize, get: impl Fn(usize) -> (usize, u64, u64)) -> Vec<Vec
                 let mut survivors = 0usize;
                 let mut last_survivor = 0usize;
                 for &(_, at, end_at, idx) in cluster.iter() {
-                    if !cluster_spans.covers(at, end_at) {
-                        cluster_spans.add(at, end_at, scratch);
+                    if cluster_spans.add_if_uncovered(at, end_at, scratch) {
                         survivors += 1;
                         last_survivor = idx as usize;
                     } else {
@@ -843,41 +891,34 @@ fn copy_runs_core(n: usize, get: impl Fn(usize) -> (usize, u64, u64)) -> Vec<Vec
             run_map.clear();
             *gen_ctr = 1;
         }
-        let mut cur_gen = *gen_ctr;
-        let mut runs: Vec<Vec<usize>> = Vec::new();
+        // At least one copy survived pass 1.
+        let mut runs = vec![Vec::new()];
         for i in 0..n {
             let st = state[i];
             if st == 0 {
                 continue;
             }
-            if st == 1 {
-                if runs.is_empty() {
+            if st == 2 {
+                let (to, at, len) = get(i);
+                let end_at = at.saturating_add(len);
+                let entry = run_map.entry(to).or_default();
+                if entry.gen_id != *gen_ctr {
+                    entry.spans.0.clear();
+                    entry.gen_id = *gen_ctr;
+                }
+                if !entry.spans.try_add_disjoint(at, end_at) {
                     runs.push(Vec::new());
+                    *gen_ctr = gen_ctr.wrapping_add(1);
+                    if *gen_ctr == 0 {
+                        run_map.clear();
+                        *gen_ctr = 1;
+                    }
+                    let first = run_map.entry(to).or_default();
+                    first.gen_id = *gen_ctr;
+                    first.spans.0.clear();
+                    first.spans.0.insert(at, end_at);
                 }
-                runs.last_mut().unwrap().push(i);
-                continue;
             }
-            let (to, at, len) = get(i);
-            let end_at = at + len;
-            let conflict = runs.is_empty()
-                || run_map
-                    .get(&to)
-                    .is_some_and(|g| g.gen_id == cur_gen && g.spans.meets(at, end_at));
-            if conflict {
-                runs.push(Vec::new());
-                *gen_ctr = gen_ctr.wrapping_add(1);
-                if *gen_ctr == 0 {
-                    run_map.clear();
-                    *gen_ctr = 1;
-                }
-                cur_gen = *gen_ctr;
-            }
-            let entry = run_map.entry(to).or_default();
-            if entry.gen_id != cur_gen {
-                entry.spans.0.clear();
-                entry.gen_id = cur_gen;
-            }
-            entry.spans.add(at, end_at, scratch);
             runs.last_mut().unwrap().push(i);
         }
         if run_map.capacity().saturating_mul(std::mem::size_of::<(usize, GenSpans)>()) > KEEP_BYTES {
@@ -1022,6 +1063,21 @@ mod copy_runs_tests {
             zero_pieces(100, 2 * ZEROS_LEN + 7).collect::<Vec<_>>(),
             [(100, ZEROS_LEN), (100 + ZEROS_LEN, ZEROS_LEN), (100 + 2 * ZEROS_LEN, 7)]
         );
+    }
+
+    #[test]
+    fn copy_spans_bridge_neighbours_and_reject_conflicts_without_mutating() {
+        let mut spans = Spans::default();
+        let mut scratch = Vec::new();
+        for start in [0, 8, 16, 24] {
+            assert!(spans.try_add_disjoint(start, start + 4));
+        }
+        assert!(spans.try_add_disjoint(4, 8));
+        assert!(!spans.try_add_disjoint(11, 16));
+        assert_eq!(spans.0, [(0, 12), (16, 20), (24, 28)].into());
+        assert!(spans.add_if_uncovered(10, 24, &mut scratch));
+        assert!(!spans.add_if_uncovered(0, 28, &mut scratch));
+        assert_eq!(spans.0, [(0, 28)].into());
     }
 
     #[test]
@@ -4744,6 +4800,69 @@ const SCRATCH_CHUNK: u64 = 4 << 20;
 /// lists put a few constants or a rectangle's corners there, and every
 /// list that did took 4 MiB of the PC's memory for it.
 const SCRATCH_FIRST: u64 = 256 << 10;
+const SCRATCH_MIDDLE: u64 = 1 << 20;
+
+/// A list can grow through one intermediate chunk before taking full-sized
+/// chunks. The caller handles requests larger than SCRATCH_CHUNK separately.
+fn scratch_chunk_size(previous: Option<u64>, len: u64) -> u64 {
+    if previous.is_none() && len <= SCRATCH_FIRST {
+        SCRATCH_FIRST
+    } else if previous.unwrap_or(0) < SCRATCH_MIDDLE && len <= SCRATCH_MIDDLE {
+        SCRATCH_MIDDLE
+    } else {
+        SCRATCH_CHUNK
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn scratch_chunks_grow_without_undersizing_a_request() {
+    assert_eq!(scratch_chunk_size(None, SCRATCH_FIRST), SCRATCH_FIRST);
+    assert_eq!(scratch_chunk_size(None, SCRATCH_FIRST + 256), SCRATCH_MIDDLE);
+    assert_eq!(
+        scratch_chunk_size(Some(SCRATCH_FIRST), SCRATCH_MIDDLE),
+        SCRATCH_MIDDLE,
+    );
+    assert_eq!(scratch_chunk_size(Some(SCRATCH_MIDDLE), 256), SCRATCH_CHUNK);
+    assert_eq!(scratch_chunk_size(None, SCRATCH_MIDDLE + 256), SCRATCH_CHUNK);
+    assert_eq!(
+        scratch_chunk_size(Some(SCRATCH_FIRST), SCRATCH_MIDDLE + 1),
+        SCRATCH_CHUNK,
+    );
+    assert_eq!(scratch_chunk_size(Some(SCRATCH_CHUNK), 256), SCRATCH_CHUNK);
+}
+
+#[cfg(test)]
+#[test]
+fn scratch_middle_tier_tradeoff_is_visible_for_escalating_lists() {
+    // One 256 KiB request, then two 1 MiB requests. The second 1 MiB
+    // request forces a 4 MiB chunk after the intermediate chunk fills.
+    let first = scratch_chunk_size(None, SCRATCH_FIRST);
+    let middle = scratch_chunk_size(Some(first), SCRATCH_MIDDLE);
+    let last = scratch_chunk_size(Some(middle), SCRATCH_MIDDLE);
+    assert_eq!(
+        [first, middle, last],
+        [SCRATCH_FIRST, SCRATCH_MIDDLE, SCRATCH_CHUNK],
+    );
+
+    // If the list stops after this growth, the 1 MiB tier retains 3 MiB
+    // less than the previous 4 MiB allocation.
+    let one_growth_with_middle = first + middle;
+    let one_growth_without_middle = SCRATCH_FIRST + SCRATCH_CHUNK;
+    assert_eq!(one_growth_with_middle, 5 * (1 << 18));
+    assert_eq!(
+        one_growth_without_middle - one_growth_with_middle,
+        3 * (1 << 20),
+    );
+
+    let with_middle = first + middle + last;
+    // Before the intermediate tier, both 1 MiB requests shared one 4 MiB
+    // chunk. This documents the 1 MiB worst-case increase for this pattern.
+    let without_middle = SCRATCH_FIRST + SCRATCH_CHUNK;
+    assert_eq!(with_middle, 5 * (1 << 20) + (1 << 18));
+    assert_eq!(without_middle, 4 * (1 << 20) + (1 << 18));
+    assert_eq!(with_middle - without_middle, SCRATCH_MIDDLE);
+}
 
 #[inline]
 fn scratch_span<const ALIGN: u64>(used: u64, len: u64) -> std::ops::Range<u64> {
@@ -13861,11 +13980,7 @@ impl HostList {
             span = 0..len;
         }
         if s.current == s.chunks.len() {
-            let size = if s.chunks.is_empty() && len <= SCRATCH_FIRST {
-                SCRATCH_FIRST
-            } else {
-                SCRATCH_CHUNK
-            };
+            let size = scratch_chunk_size(s.chunks.last().map(|(_, size)| *size), len);
             let chunk = take_chunk(host, size)?;
             s.chunks.push((chunk, size));
             s.used = 0;
