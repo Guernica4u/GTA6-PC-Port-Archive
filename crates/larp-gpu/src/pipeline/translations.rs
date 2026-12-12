@@ -356,8 +356,12 @@ impl<K: Copy + Eq + Hash, V> Cache<K, V> {
         if self.capacity == 0 {
             return;
         }
+        // Snapshot the scan limit before the loop: `entries.len()` shrinks as
+        // entries are evicted, and comparing `scanned` against the shrinking
+        // length stops the loop early, leaving the cache over budget.
+        let limit = EVICT_SCAN.min(self.entries.len());
         let mut scanned = 0;
-        while self.bytes > self.capacity && scanned < EVICT_SCAN && scanned < self.entries.len() {
+        while self.bytes > self.capacity && scanned < limit {
             let Some((stamp, key)) = self.lru.pop_first() else {
                 break;
             };
@@ -622,6 +626,32 @@ mod tests {
         assert_eq!(stats.misses, 1);
         // 1 was evicted for 2, then 2 for the reloaded 1.
         assert_eq!(stats.evictions, 2);
+    }
+
+    #[test]
+    fn the_eviction_scan_limit_is_snapshotted_before_the_loop() {
+        // 100 unleased 1-byte entries fill a 100-byte budget exactly. The
+        // protected 100-byte entry pushes it over; eviction must keep going
+        // until the budget fits, not stop when `scanned` catches up with the
+        // shrinking `entries.len()`. The old loop compared `scanned` against
+        // the shrinking length and stopped at 50 entries / 149 bytes.
+        let mut cache = Cache::new(100);
+        for key in 1u32..=100 {
+            let lease = cache.insert(key, value(key as u8, 1), 1);
+            drop(lease);
+        }
+        let protected = cache.insert(101u32, value(0, 100), 100);
+        // The protected entry stays (its caller holds the lease) and every
+        // unleased entry is gone: 1 entry, exactly the budget.
+        let stats = cache.stats();
+        assert_eq!(stats.entries, 1, "{stats:?}");
+        assert_eq!(stats.bytes, 100, "{stats:?}");
+        assert_eq!(stats.evictions, 100, "{stats:?}");
+        assert!(cache.contains(101));
+        assert!(!cache.contains(1));
+        assert!(!cache.contains(100));
+        assert_eq!(protected.len(), 100);
+        drop(protected);
     }
 
     #[test]
