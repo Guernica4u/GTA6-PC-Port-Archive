@@ -61,6 +61,9 @@ pub struct Bools {
     nodes: Vec<(u32, Bool, Bool)>,
     unique: Map<(u32, Bool, Bool), Bool>,
     memo: Map<(Bool, Bool, Bool), Bool>,
+    and_memo: Map<(Bool, Bool), Bool>,
+    or_memo: Map<(Bool, Bool), Bool>,
+    not_memo: Map<Bool, Bool>,
     atoms: Vec<Atom>,
     /// Reverse-postorder index of the block that defines each atom.
     born: Vec<usize>,
@@ -123,6 +126,9 @@ impl Bools {
             ],
             unique: Map::default(),
             memo: Map::default(),
+            and_memo: Map::default(),
+            or_memo: Map::default(),
+            not_memo: Map::default(),
             atoms: Vec::new(),
             born: Vec::new(),
             ids: Map::default(),
@@ -145,14 +151,16 @@ impl Bools {
     }
 
     fn vars(&self, b: Bool) -> Vec<u32> {
-        let (mut seen, mut vars, mut stack) = (Vec::new(), Vec::new(), vec![b]);
+        let mut seen: Map<Bool, ()> = Map::default();
+        let mut vars: Vec<u32> = Vec::new();
+        let mut var_seen: Map<u32, ()> = Map::default();
+        let mut stack = vec![b];
         while let Some(b) = stack.pop() {
             let (v, lo, hi) = self.nodes[b.0 as usize];
-            if v == TERMINAL || seen.contains(&b) {
+            if v == TERMINAL || seen.insert(b, ()).is_some() {
                 continue;
             }
-            seen.push(b);
-            if !vars.contains(&v) {
+            if var_seen.insert(v, ()).is_none() {
                 vars.push(v);
             }
             stack.extend([lo, hi]);
@@ -219,15 +227,66 @@ impl Bools {
     }
 
     fn and(&mut self, a: Bool, b: Bool) -> Bool {
-        self.ite(a, b, Bool::FALSE)
+        if a == Bool::FALSE || b == Bool::FALSE {
+            return Bool::FALSE;
+        }
+        if a == Bool::TRUE {
+            return b;
+        }
+        if b == Bool::TRUE || a == b {
+            return a;
+        }
+        let key = if a.0 <= b.0 { (a, b) } else { (b, a) };
+        if let Some(&r) = self.and_memo.get(&key) {
+            return r;
+        }
+        let v = self.nodes[a.0 as usize].0.min(self.nodes[b.0 as usize].0);
+        let ((a0, a1), (b0, b1)) = (self.split(a, v), self.split(b, v));
+        let lo = self.and(a0, b0);
+        let hi = self.and(a1, b1);
+        let r = self.mk(v, lo, hi);
+        self.and_memo.insert(key, r);
+        r
     }
 
     fn or(&mut self, a: Bool, b: Bool) -> Bool {
-        self.ite(a, Bool::TRUE, b)
+        if a == Bool::TRUE || b == Bool::TRUE {
+            return Bool::TRUE;
+        }
+        if a == Bool::FALSE {
+            return b;
+        }
+        if b == Bool::FALSE || a == b {
+            return a;
+        }
+        let key = if a.0 <= b.0 { (a, b) } else { (b, a) };
+        if let Some(&r) = self.or_memo.get(&key) {
+            return r;
+        }
+        let v = self.nodes[a.0 as usize].0.min(self.nodes[b.0 as usize].0);
+        let ((a0, a1), (b0, b1)) = (self.split(a, v), self.split(b, v));
+        let lo = self.or(a0, b0);
+        let hi = self.or(a1, b1);
+        let r = self.mk(v, lo, hi);
+        self.or_memo.insert(key, r);
+        r
     }
 
     fn not(&mut self, a: Bool) -> Bool {
-        self.ite(a, Bool::FALSE, Bool::TRUE)
+        if a == Bool::TRUE {
+            return Bool::FALSE;
+        }
+        if a == Bool::FALSE {
+            return Bool::TRUE;
+        }
+        if let Some(&r) = self.not_memo.get(&a) {
+            return r;
+        }
+        let (v, lo, hi) = self.nodes[a.0 as usize];
+        let (lo, hi) = (self.not(lo), self.not(hi));
+        let r = self.mk(v, lo, hi);
+        self.not_memo.insert(a, r);
+        r
     }
 
     fn xor(&mut self, a: Bool, b: Bool) -> Bool {
@@ -380,13 +439,20 @@ impl Bools {
 
     /// `b` with each atom that `known` decides replaced by its value.
     fn given(&mut self, mut b: Bool, known: Bool) -> Bool {
+        // Every lane reaching the block runs it: nothing to substitute.
+        if known == Bool::TRUE {
+            return b;
+        }
+        let mut memo = Map::default();
         for v in self.vars(b) {
             let x = self.mk(v, Bool::FALSE, Bool::TRUE);
             let nx = self.not(x);
             if self.implies(known, x) {
-                b = self.restrict(b, v, true, &mut Map::default());
+                memo.clear();
+                b = self.restrict(b, v, true, &mut memo);
             } else if self.implies(known, nx) {
-                b = self.restrict(b, v, false, &mut Map::default());
+                memo.clear();
+                b = self.restrict(b, v, false, &mut memo);
             }
         }
         b
@@ -824,7 +890,7 @@ impl<'a> Lanes<'a> {
             .map(|(n, block)| {
                 // Reachability is fixed within the block. Vector instructions
                 // with the same EXEC therefore need the same guard.
-                let mut last_guard = None;
+                let mut cached: Map<Bool, Option<Bool>> = Map::default();
                 block
                     .insts
                     .iter()
@@ -835,13 +901,15 @@ impl<'a> Lanes<'a> {
                             None
                         }
                         (&Some(e), _) => {
-                            if let Some((prev, guard)) = last_guard
-                                && prev == e
-                            {
+                            // Every lane that reaches the block runs it: no guard.
+                            if e == cond[n] {
+                                return None;
+                            }
+                            if let Some(&guard) = cached.get(&e) {
                                 return guard;
                             }
                             let guard = (!b.implies(cond[n], e)).then(|| b.given(e, cond[n]));
-                            last_guard = Some((e, guard));
+                            cached.insert(e, guard);
                             guard
                         }
                     })
