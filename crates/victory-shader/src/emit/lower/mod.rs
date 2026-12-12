@@ -212,6 +212,24 @@ fn counted_in_threads(parts: &Parts) -> bool {
         && !parts.p.blocks.iter().flat_map(|b| &b.insts).any(|i| i.name() == "s_barrier")
 }
 
+/// Every leaf of a resource source, without building the intermediate
+/// vectors `Source::leaves` allocates.
+fn walk_leaves<'s>(source: &'s Source, f: &mut impl FnMut(&'s Source)) {
+    match source {
+        Source::Phi { args, .. } | Source::Select { args, .. } | Source::Lanes { args, .. } => {
+            for a in args {
+                walk_leaves(a, f);
+            }
+        }
+        Source::LanePhi { args, .. } => {
+            for a in args.iter().flatten() {
+                walk_leaves(a, f);
+            }
+        }
+        leaf => f(leaf),
+    }
+}
+
 /// [`lower`]; `counted`: the lanes past a dispatch's count of threads leave
 /// at once (`shader.rs` `USER_DISPATCH_THREADS_X`; after DexNom/VIctory
 /// bc3cd4b0, which does so for two of the programs by their digests).
@@ -551,6 +569,19 @@ struct Lower<'a> {
     user_reads: BTreeMap<u32, UserData>,
     samplers: Vec<[u32; 4]>,
     descriptors: HashMap<(Site, bool), &'a Source>,
+    /// First user of each descriptor-load site (see [`Self::descriptor_use_non_smem`]).
+    descriptor_use: HashMap<Site, (Site, u8)>,
+    /// First user of each descriptor-load site that is not itself a scalar
+    /// memory load: what tells the descriptor's kind when there is one.
+    descriptor_use_non_smem: HashMap<Site, (Site, u8)>,
+    /// Load sites of sampler descriptors.
+    sampler_use: HashSet<Site>,
+    /// Values some scalar/vector instruction (or a join) reads as a number
+    /// ([`Self::read_as_number`]), indexed once per program.
+    reads_as_number: HashSet<Value>,
+    /// Values computed with, not only moved or compared
+    /// ([`Self::computed_with`]), indexed once per program.
+    computed: HashSet<Value>,
     /// The scalar loads of cube array descriptors ([`Lower::cube_array`]),
     /// found at the first image access that asks.
     cube_arrays: Option<HashSet<Site>>,
@@ -1252,6 +1283,81 @@ impl<'a> Lower<'a> {
                 writes: geometry.writes.iter().copied().collect(),
             });
         }
+        // One pass over the used resources: every descriptor load's first
+        // user, preferring a user that is not itself a scalar memory load
+        // (`descriptor_data` asked this of every load, over every descriptor).
+        let mut descriptor_use: HashMap<Site, (Site, u8)> = HashMap::new();
+        let mut descriptor_use_non_smem: HashMap<Site, (Site, u8)> = HashMap::new();
+        let mut sampler_use: HashSet<Site> = HashSet::new();
+        for d in &x.res.descriptors {
+            let non_smem_user = !matches!(p.blocks[d.site.0].insts[d.site.1].fields, Fields::Smem { .. });
+            walk_leaves(&d.source, &mut |leaf| {
+                let Source::Loaded { load, first } = *leaf else {
+                    return;
+                };
+                match d.role {
+                    Role::Sampler => {
+                        sampler_use.insert(load);
+                    }
+                    Role::Resource => {
+                        descriptor_use.entry(load).or_insert((d.site, first));
+                        if non_smem_user {
+                            descriptor_use_non_smem.entry(load).or_insert((d.site, first));
+                        }
+                    }
+                }
+            });
+        }
+        // One pass over the program: every value some scalar/vector
+        // instruction or join reads as a number.
+        let mut reads_as_number: HashSet<Value> = HashSet::new();
+        for block in &p.blocks {
+            for phi in &block.phis {
+                reads_as_number.extend(phi.args.iter().copied());
+            }
+            for inst in &block.insts {
+                if matches!(inst.fields, Fields::Sop { .. } | Fields::Valu(_)) {
+                    reads_as_number.extend(inst.reads.iter().map(|r| r.1));
+                }
+            }
+        }
+        // [`Self::computed_with`] at the depth its caller uses: a value
+        // scalar/vector arithmetic computes with, following at most six
+        // moves (`s_mov_b32` and the like) to the value computed with.
+        let mut computed: HashSet<Value> = HashSet::new();
+        let moves = |name: &str| {
+            matches!(
+                name,
+                "s_mov_b32"
+                    | "s_mov_b64"
+                    | "v_mov_b32"
+                    | "v_readfirstlane_b32"
+                    | "v_readlane_b32"
+                    | "v_writelane_b32"
+                    | "v_cndmask_b32"
+            )
+        };
+        let arith = |i: &Inst| matches!(i.fields, Fields::Sop { .. } | Fields::Valu(_));
+        for block in &p.blocks {
+            for inst in &block.insts {
+                let name = inst.name();
+                if arith(inst) && !moves(name) && !(name.starts_with("v_cmp") || name.starts_with("s_cmp")) {
+                    computed.extend(inst.reads.iter().map(|r| r.1));
+                }
+            }
+        }
+        for _ in 0..6 {
+            for block in &p.blocks {
+                for inst in &block.insts {
+                    if arith(inst)
+                        && moves(inst.name())
+                        && inst.writes.iter().any(|w| computed.contains(&w.1))
+                    {
+                        computed.extend(inst.reads.iter().map(|r| r.1));
+                    }
+                }
+            }
+        }
         Lower {
             s,
             x,
@@ -1290,6 +1396,11 @@ impl<'a> Lower<'a> {
                 .iter()
                 .map(|d| ((d.site, d.role == Role::Sampler), &d.source))
                 .collect(),
+            descriptor_use,
+            descriptor_use_non_smem,
+            sampler_use,
+            reads_as_number,
+            computed,
             cube_arrays: None,
             scalar: x.res.scalar.iter().copied().collect(),
             exports: x.io.exports.iter().map(|e| (e.site, e)).collect(),
@@ -2692,13 +2803,7 @@ impl<'a> Lower<'a> {
     /// Whether some instruction reads `v` as a number (or may, through a
     /// join), rather than in a descriptor operand.
     fn read_as_number(&self, v: Value) -> bool {
-        self.x.p.blocks.iter().any(|b| {
-            b.phis.iter().any(|p| p.args.contains(&v))
-                || b.insts.iter().any(|i| {
-                    matches!(i.fields, Fields::Sop { .. } | Fields::Valu(_))
-                        && i.reads.iter().any(|r| r.1 == v)
-                })
-        })
+        self.reads_as_number.contains(&v)
     }
 
     /// Whether some instruction computes with `v` (scalar or vector
@@ -2707,31 +2812,8 @@ impl<'a> Lower<'a> {
     /// waterfall loop keeps a descriptor's dwords per lane, reads the first
     /// lane's back and compares the lanes' with them.
     fn computed_with(&self, v: Value, depth: u32) -> bool {
-        self.x.p.blocks.iter().flat_map(|b| &b.insts).any(|i| {
-            if !i.reads.iter().any(|r| r.1 == v) {
-                return false;
-            }
-            let name = i.name();
-            let moves = matches!(
-                name,
-                "s_mov_b32"
-                    | "s_mov_b64"
-                    | "v_mov_b32"
-                    | "v_readfirstlane_b32"
-                    | "v_readlane_b32"
-                    | "v_writelane_b32"
-                    | "v_cndmask_b32"
-            );
-            match &i.fields {
-                Fields::Sop { .. } | Fields::Valu(_) if moves => {
-                    depth > 0 && i.writes.iter().any(|w| self.computed_with(w.1, depth - 1))
-                }
-                Fields::Sop { .. } | Fields::Valu(_) => {
-                    !(name.starts_with("v_cmp") || name.starts_with("s_cmp"))
-                }
-                _ => false,
-            }
-        })
+        debug_assert_eq!(depth, 6, "the index is built for the caller's depth");
+        self.computed.contains(&v)
     }
 
     /// Whether the image `src` names is one of 32-bit integers (one channel):
