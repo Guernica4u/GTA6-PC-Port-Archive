@@ -3736,7 +3736,7 @@ pub(super) fn lane_uniform(p: &Program, st: &Structured, all: &[bool]) -> HashSe
                         name,
                         "v_fmac_f32" | "v_mac_f32" | "v_fmac_f16" | "v_mac_f16" | "v_swap_b32" | "v_swap_b16"
                     ) || name.starts_with("v_dot");
-                    let mut ops = v.src.clone();
+                    let mut ops = v.src.to_vec();
                     if reads_dst && let Some(dst) = v.dst {
                         ops.push(dst);
                     }
@@ -4066,9 +4066,9 @@ pub(super) fn wave_local(p: &Program, st: &Structured) -> Result<(), (usize, &'s
             _ => None,
         };
         let ops: Vec<Operand> = match &inst.fields {
-            Fields::Valu(v) => v.src.clone(),
+            Fields::Valu(v) => v.src.to_vec(),
             Fields::Sop { dst, src, .. } => {
-                let mut o = src.clone();
+                let mut o = src.to_vec();
                 if matches!(name, "s_addk_i32" | "s_mulk_i32") {
                     o.extend(dst.iter().copied());
                 }
@@ -4077,7 +4077,7 @@ pub(super) fn wave_local(p: &Program, st: &Structured) -> Result<(), (usize, &'s
             Fields::Buffer { data, .. } if name.contains("_atomic_") || name.contains("_store_") => {
                 data.iter().copied().collect()
             }
-            Fields::Ds { data, .. } if name == "ds_add_rtn_u32" && lds_counter => data.clone(),
+            Fields::Ds { data, .. } if name == "ds_add_rtn_u32" && lds_counter => data.to_vec(),
             _ => Vec::new(),
         };
         let kinds: Vec<Wave> = ops.iter().map(|o| of(kind, val(o))).collect();
