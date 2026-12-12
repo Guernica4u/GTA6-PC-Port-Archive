@@ -43,6 +43,7 @@ use super::choices::{
 use super::overrides::{self, OverrideSpec};
 use super::pagefile::{self, PagefileHealth, PagefileInfo};
 use super::profile_dialog;
+use super::preview_dialog;
 use super::shader_pack::{self, InstallStats as ShaderPackStats, ReleaseInfo as ShaderPackRelease};
 use super::{
     BUSY, CANCELLED, CANCELLED_CODE, CacheHealth, Job, Progress, TITLE, cancel, detected_gpus, fmt_num, home, keep,
@@ -290,6 +291,9 @@ enum What {
     WarmAll,
     ShaderPack,
     ClearCaches,
+    /// Show exactly what the next start will use (build, profile, renderer,
+    /// and the resolved environment).
+    PreviewLaunch,
     // Settings -> Launch Overrides
     OverrideAdd,
     OverrideClearAll,
@@ -354,7 +358,7 @@ const fn button(what: What, scope: Scope, label: &'static str, at: [i32; 4], hel
     Widget { what, scope, kind: Kind::Button, label, help, at }
 }
 
-const WIDGETS: [Widget; 65] = [
+const WIDGETS: [Widget; 66] = [
     // --- Global top bar (46px high, sharp hairline-separated cells) ---
     Widget { what: What::TabPlay, scope: Scope::Global, kind: Kind::Tab, label: "PLAY", help: "Hero launch hub with quick profile switch, display summary, and launch controls.", at: [192, 0, 114, 46] },
     Widget { what: What::TabSettings, scope: Scope::Global, kind: Kind::Tab, label: "SETTINGS", help: "Display, upscaling, gameplay, engine cache, and custom launch overrides.", at: [306, 0, 124, 46] },
@@ -421,6 +425,7 @@ const WIDGETS: [Widget; 65] = [
     button(What::WarmAll, Scope::Settings(SettingsSub::Engine), "WARM ALL", [448, 498, 134, 32], "Compiles every known pipeline so gameplay does not stutter. Long the first time; resumes where it stopped."),
     button(What::ShaderPack, Scope::Settings(SettingsSub::Engine), "SHADER PACK", [590, 498, 148, 32], "Downloads the optimized DXIL shader pack (~77 MB) into shader-replace\\ beside victory.exe for higher GPU performance."),
     button(What::ClearCaches, Scope::Settings(SettingsSub::Engine), "CLEAR CACHES", [960, 498, 140, 32], "Deletes translated shaders, compiled pipelines and cached images. Saves, settings and profiles stay; the next launch rebuilds them."),
+button(What::PreviewLaunch, Scope::Settings(SettingsSub::Engine), "PREVIEW LAUNCH", [744, 498, 196, 32], "Shows exactly what the next start will use: the title build (BLAKE3 and known label), the save profile, the renderer choices, and every VICTORY_* environment variable, including custom overrides."),
     // --- Settings -> Launch Overrides ---
     button(What::OverrideClearAll, Scope::Settings(SettingsSub::Overrides), "CLEAR ALL", [866, 58, 102, 28], "Removes all custom launch overrides from the list."),
     button(What::OverrideAdd, Scope::Settings(SettingsSub::Overrides), "+ ADD OVERRIDE", [976, 58, 140, 28], "Search known VICTORY_* flags or add a custom launch override."),
@@ -4321,6 +4326,12 @@ fn act(window: HWND, what: What) {
                 refresh_cache(window);
                 again(window);
             }
+            return;
+        }
+        What::PreviewLaunch => {
+            let choices = with(|s| s.choices.clone()).unwrap_or_default();
+            let text = super::launch_preview(&choices);
+            preview_dialog::show(window, "ReVIctory launch preview", &text);
             return;
         }
         What::Shaders => vec![Job::Shaders],

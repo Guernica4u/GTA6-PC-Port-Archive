@@ -10,6 +10,8 @@ mod choices;
 mod last_run;
 mod overrides;
 mod pagefile;
+mod preview;
+mod preview_dialog;
 mod profile_dialog;
 mod shader_pack;
 mod support;
@@ -498,6 +500,34 @@ pub(super) fn load_save_profiles(exe: &str) -> (Option<PathBuf>, Vec<victory_hle
         }],
     };
     (title_dir, profiles)
+}
+
+/// The text of the launch preview: the title build (its BLAKE3 and known
+/// label), the save profile, the renderer choices, and the exact `VICTORY_*`
+/// environment the next start gets — built from the same [`Choices`] and
+/// [`job_env`] a start uses, without starting anything.
+pub(in crate::launcher) fn launch_preview(c: &Choices) -> String {
+    let build = preview::build_info(&c.exe);
+    let (_, profiles) = load_save_profiles(&c.exe);
+    let active = profiles
+        .iter()
+        .find(|p| p.name == victory_hle::profiles::display_name(&c.save_profile));
+    let (env, error) = match preview_env(c) {
+        Ok(env) => (env, None),
+        Err(e) => (BTreeMap::new(), Some(format!("{e:#}"))),
+    };
+    preview::render(c, &build, active, &env, error.as_deref())
+}
+
+/// The environment a play start would get, without starting anything.
+fn preview_env(c: &Choices) -> Result<BTreeMap<String, (String, String)>> {
+    let game = Path::new(&c.exe);
+    let dir = game
+        .parent()
+        .filter(|p| p.is_dir())
+        .context("The game's executable was not found.")?;
+    let home = home()?;
+    job_env(Job::Play, c, dir, &home, &here(), 0)
 }
 
 /// Quotes one Windows command-line argument per `CommandLineToArgvW` rules.
