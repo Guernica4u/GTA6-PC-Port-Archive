@@ -2410,6 +2410,7 @@ pub(super) fn discard_motion() {
     RIGHT_STICK_MOUSE_ACTIVE.store(false, Ordering::Relaxed);
     *DRAG.lock().unwrap_or_else(|e| e.into_inner()) = DragSticks::default();
     crate::mousehook::clear_motion();
+    clear_radial_wheel();
     reset_look_filter();
 }
 
@@ -3922,6 +3923,115 @@ fn advance_drags(d: &mut DragSticks, left_held: bool, right_held: bool, dx: f32,
     )
 }
 
+/// Positional unit-disc mouse selector for the radial weapon / equipment / radio
+/// wheel (`hud_quick_select`, #3172). Unlike `smooth_mouse_stick` (velocity
+/// filtered with a 40 ms decay to center), this holds the pointer's position on
+/// the unit circle while the mouse rests and lets circular sweeps glide around
+/// all slots without fighting velocity tangents.
+const RADIAL_WHEEL_BASE_COUNTS: f32 = 140.0;
+const RADIAL_WHEEL_DEADZONE: f32 = 0.20;
+const RADIAL_WHEEL_STICK_MIN: f32 = 0.35;
+
+static RADIAL_WHEEL_ACTIVE: AtomicBool = AtomicBool::new(false);
+static RADIAL_WHEEL_GEN: AtomicU64 = AtomicU64::new(0);
+static RADIAL_WHEEL: Mutex<Option<(f32, f32)>> = Mutex::new(None);
+
+fn poll_radial_wheel(active: bool, clear_gen: u64, dx: f32, dy: f32) -> (Option<(f32, f32)>, bool) {
+    poll_radial_wheel_with_hook(active, clear_gen, dx, dy, || {})
+}
+
+fn poll_radial_wheel_with_hook(
+    active: bool,
+    clear_gen: u64,
+    dx: f32,
+    dy: f32,
+    before_lock: impl FnOnce(),
+) -> (Option<(f32, f32)>, bool) {
+    if !active && !RADIAL_WHEEL_ACTIVE.load(Ordering::Acquire) {
+        return (None, false);
+    }
+    let range = if active {
+        radial_wheel_range(look_sensitivity())
+    } else {
+        RADIAL_WHEEL_BASE_COUNTS
+    };
+    before_lock();
+    let mut w = RADIAL_WHEEL.lock().unwrap_or_else(|e| e.into_inner());
+    if active && RADIAL_WHEEL_GEN.load(Ordering::Acquire) != clear_gen {
+        // A concurrent `clear_radial_wheel()` ran after the caller snapshotted
+        // `active = true`; refuse to resurrect the selector from stale state.
+        return (None, false);
+    }
+    let (stick, just_closed) = advance_radial_wheel(&mut w, active, dx, dy, range);
+    RADIAL_WHEEL_ACTIVE.store(w.is_some(), Ordering::Release);
+    (stick, just_closed)
+}
+
+fn clear_radial_wheel() {
+    // Always acquire `RADIAL_WHEEL` before clearing and bump `RADIAL_WHEEL_GEN`
+    // while holding the lock: `discard_motion()` can run on `WndProc`
+    // concurrently with `poll_radial_wheel()` on the input polling thread, so
+    // both in-flight activations and polls carrying a pre-clear `active = true`
+    // snapshot are serialized and cannot resurrect `Some`/true after a clear.
+    let mut w = RADIAL_WHEEL.lock().unwrap_or_else(|e| e.into_inner());
+    RADIAL_WHEEL_GEN.fetch_add(1, Ordering::AcqRel);
+    *w = None;
+    RADIAL_WHEEL_ACTIVE.store(false, Ordering::Release);
+}
+
+fn radial_wheel_range(sens: f32) -> f32 {
+    (RADIAL_WHEEL_BASE_COUNTS / sens.clamp(0.2, 5.0)).clamp(35.0, 500.0)
+}
+
+fn radial_wheel_output(pos: (f32, f32)) -> (f32, f32) {
+    let len = pos.0.hypot(pos.1);
+    if len < RADIAL_WHEEL_DEADZONE {
+        return (0.0, 0.0);
+    }
+    let frac = ((len - RADIAL_WHEEL_DEADZONE) / (1.0 - RADIAL_WHEEL_DEADZONE)).min(1.0);
+    let out = RADIAL_WHEEL_STICK_MIN + (1.0 - RADIAL_WHEEL_STICK_MIN) * frac;
+    (pos.0 / len * out, pos.1 / len * out)
+}
+
+fn radial_wheel_selector_active(
+    wheel_open: bool,
+    captured: bool,
+    map_open: bool,
+    right_drag_held: bool,
+    left_drag_held: bool,
+    flight_mouse: bool,
+    rs_mouse_held: bool,
+) -> bool {
+    wheel_open
+        && captured
+        && !map_open
+        && !right_drag_held
+        && !left_drag_held
+        && !flight_mouse
+        && !rs_mouse_held
+}
+
+/// Advances the radial wheel selector: while `active`, starts at center `(0, 0)`
+/// and integrates raw mouse counts `(dx, -dy)` (never Y-inverted) onto the unit
+/// circle; when `active` becomes `false`, resets to `None` and reports whether
+/// the wheel just closed so callers can clear stale look motion.
+fn advance_radial_wheel(
+    slot: &mut Option<(f32, f32)>,
+    active: bool,
+    dx: f32,
+    dy: f32,
+    range: f32,
+) -> (Option<(f32, f32)>, bool) {
+    if !active {
+        let was_active = slot.take().is_some();
+        return (None, was_active);
+    }
+    let cur = slot.unwrap_or((0.0, 0.0));
+    let pos = normalize_unit_circle(cur.0 + dx / range, cur.1 - dy / range);
+    *slot = Some(pos);
+    (Some(radial_wheel_output(pos)), false)
+}
+
 fn drag_range() -> f32 {
     match DRAG_RANGE_BITS.load(Ordering::Relaxed) {
         0 => DEFAULT_DRAG_RANGE,
@@ -4115,6 +4225,11 @@ fn is_armed_aiming(on_foot: bool, wheel_open: bool, unarmed: Option<bool>, left_
 pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     let cfg = load_config();
 
+    // Snapshot the clear generation before reading `CAPTURED` / `wheel_open`:
+    // `clear_radial_wheel()` bumps `RADIAL_WHEEL_GEN` after `CAPTURED` drops on
+    // capture loss / F10 transitions, so a stale `wheel_active = true` snapshot
+    // cannot resurrect the selector after a concurrent clear.
+    let wheel_gen = RADIAL_WHEEL_GEN.load(Ordering::Acquire);
     let direct_active = crate::mousehook::active();
     let captured = CAPTURED.load(Ordering::Relaxed);
     let map_open = crate::mapmouse::is_map_active();
@@ -4265,9 +4380,28 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         let mut d = DRAG.lock().unwrap_or_else(|e| e.into_inner());
         advance_drags(&mut d, left_drag_held, right_drag_held, dx, dy, drag_range(), invert_y)
     };
+    let wheel_active = radial_wheel_selector_active(
+        wheel_open,
+        captured,
+        map_open,
+        right_drag_held,
+        left_drag_held,
+        flight_mouse,
+        rs_mouse_held,
+    );
+    let (wheel_stick, wheel_just_closed) = poll_radial_wheel(wheel_active, wheel_gen, dx, dy);
+    if wheel_just_closed {
+        crate::mousehook::clear_motion();
+        let mut f = LOOK_FILTER.lock().unwrap_or_else(|e| e.into_inner());
+        f.vx = 0.0;
+        f.vy = 0.0;
+        f.last = None;
+        f.last_motion = None;
+    }
     // With the direct camera (LARP_MOUSE_CAMERA=direct) live, the mouse turns the camera
-    // itself (`mousehook`), not the stick; in menus, the map, the weapon wheel, and while
-    // holding `right_stick_mouse` (Alt) for minigames it stays here.
+    // itself (`mousehook`), not the stick; on the radial wheel a positional unit-disc
+    // selector holds the chosen slot without snapping back to center (#3172); in menus,
+    // the map, and while holding `right_stick_mouse` (Alt) for minigames it uses the stick.
     let (mut rx, mut ry) = if let Some(r) = right_drag {
         r
     } else if left_drag.is_some() {
@@ -4277,6 +4411,8 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         left_x = stronger(left_x, mx);
         left_y = stronger(left_y, my);
         (0.0, 0.0)
+    } else if let Some(w) = wheel_stick {
+        w
     } else if !rs_mouse_held && crate::mousehook::camera_live() {
         (0.0, 0.0)
     } else if crate::mapmouse::wheel_only() && MAP_OPEN_HINT.load(Ordering::Relaxed) {
@@ -7238,5 +7374,210 @@ mod tests {
 
         let off = build_bindings(&parse_ini_text("soft_trigger = none\n"));
         assert!(off.soft_trigger_vks.is_empty());
+    }
+
+    #[test]
+    fn radial_wheel_holds_sector_when_mouse_rests_and_never_snaps_to_center() {
+        let mut slot = None;
+        let range = radial_wheel_range(1.0);
+
+        // Opening the wheel with no motion stays centered inside deadzone.
+        let (out, closed) = advance_radial_wheel(&mut slot, true, 0.0, 0.0, range);
+        assert_eq!(out, Some((0.0, 0.0)));
+        assert!(!closed);
+
+        // Micro-jitter inside RADIAL_WHEEL_DEADZONE stays centered.
+        let (out, _) = advance_radial_wheel(&mut slot, true, 10.0, -5.0, range);
+        assert_eq!(out, Some((0.0, 0.0)));
+
+        // Flicking up-right selects the NE sector (mouse up = -dy -> +ry).
+        let (out, _) = advance_radial_wheel(&mut slot, true, 120.0, -120.0, range);
+        let (rx, ry) = out.expect("active wheel stick");
+        assert!(rx > 0.5 && ry > 0.5, "expected NE sector, got ({rx}, {ry})");
+        let len = rx.hypot(ry);
+        assert!(len >= RADIAL_WHEEL_STICK_MIN && len <= 1.001, "len={len}");
+
+        // Resting the mouse across many polls keeps the exact sector (no 40 ms snap-back).
+        for _ in 0..50 {
+            let (held, closed) = advance_radial_wheel(&mut slot, true, 0.0, 0.0, range);
+            assert_eq!(held, Some((rx, ry)));
+            assert!(!closed);
+        }
+
+        // Closing the wheel resets cleanly and signals `just_closed` once.
+        let (out, closed) = advance_radial_wheel(&mut slot, false, 0.0, 0.0, range);
+        assert_eq!(out, None);
+        assert!(closed);
+        assert_eq!(slot, None);
+        let (out, closed) = advance_radial_wheel(&mut slot, false, 0.0, 0.0, range);
+        assert_eq!(out, None);
+        assert!(!closed);
+    }
+
+    #[test]
+    fn radial_wheel_circular_sweep_glides_through_all_four_quadrants() {
+        let mut slot = None;
+        let range = radial_wheel_range(1.0);
+
+        // Start at East (+x, 0)
+        let (out, _) = advance_radial_wheel(&mut slot, true, range, 0.0, range);
+        let (rx, ry) = out.unwrap();
+        assert!(rx > 0.95 && ry.abs() < 0.05, "East: ({rx}, {ry})");
+
+        // Sweep counter-clockwise: up -> North (0, +y)
+        let (out, _) = advance_radial_wheel(&mut slot, true, -range, -range, range);
+        let (rx, ry) = out.unwrap();
+        assert!(rx.abs() < 0.05 && ry > 0.95, "North: ({rx}, {ry})");
+
+        // Sweep to West (-x, 0)
+        let (out, _) = advance_radial_wheel(&mut slot, true, -range, range, range);
+        let (rx, ry) = out.unwrap();
+        assert!(rx < -0.95 && ry.abs() < 0.05, "West: ({rx}, {ry})");
+
+        // Sweep to South (0, -y)
+        let (out, _) = advance_radial_wheel(&mut slot, true, range, range, range);
+        let (rx, ry) = out.unwrap();
+        assert!(rx.abs() < 0.05 && ry < -0.95, "South: ({rx}, {ry})");
+    }
+
+    #[test]
+    fn radial_wheel_range_scales_inversely_with_sensitivity_and_clamps() {
+        assert!((radial_wheel_range(1.0) - RADIAL_WHEEL_BASE_COUNTS).abs() < 0.01);
+        assert!(radial_wheel_range(2.0) < radial_wheel_range(1.0));
+        assert!(radial_wheel_range(0.5) > radial_wheel_range(1.0));
+        assert!(radial_wheel_range(100.0) >= 35.0);
+        assert!(radial_wheel_range(0.01) <= 500.0);
+    }
+
+    #[test]
+    fn radial_wheel_selector_yields_to_flight_mouse_and_rs_mouse_override() {
+        assert!(radial_wheel_selector_active(true, true, false, false, false, false, false));
+        assert!(!radial_wheel_selector_active(true, true, false, false, false, true, false));
+        assert!(!radial_wheel_selector_active(true, true, false, false, false, false, true));
+        assert!(!radial_wheel_selector_active(false, true, false, false, false, false, false));
+        assert!(!radial_wheel_selector_active(true, false, false, false, false, false, false));
+        assert!(!radial_wheel_selector_active(true, true, true, false, false, false, false));
+    }
+
+    static RADIAL_WHEEL_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn radial_wheel_inactive_fast_path_skips_mutex_and_clears_once_on_close() {
+        let _test_guard = RADIAL_WHEEL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        clear_radial_wheel();
+        assert!(!RADIAL_WHEEL_ACTIVE.load(Ordering::Acquire));
+
+        // Hold the mutex on this thread: if the inactive fast path attempted to
+        // lock `RADIAL_WHEEL`, this call would deadlock.
+        let clear_gen = RADIAL_WHEEL_GEN.load(Ordering::Acquire);
+        {
+            let _held = RADIAL_WHEEL.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(poll_radial_wheel(false, clear_gen, 12.0, -8.0), (None, false));
+        }
+
+        // Activating with a current generation acquires the mutex and sets the active flag.
+        let (stick, closed) = poll_radial_wheel(true, clear_gen, 100.0, 0.0);
+        assert!(stick.is_some());
+        assert!(!closed);
+        assert!(RADIAL_WHEEL_ACTIVE.load(Ordering::Acquire));
+
+        // First inactive poll clears state once, reports `just_closed`, and resets the flag.
+        assert_eq!(poll_radial_wheel(false, clear_gen, 0.0, 0.0), (None, true));
+        assert!(!RADIAL_WHEEL_ACTIVE.load(Ordering::Acquire));
+
+        // Subsequent inactive polls stay lock-free again.
+        {
+            let _held = RADIAL_WHEEL.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(poll_radial_wheel(false, clear_gen, 0.0, 0.0), (None, false));
+        }
+    }
+
+    #[test]
+    fn radial_wheel_concurrent_clear_prevents_stale_poll_resurrection() {
+        use std::sync::{Arc, Barrier};
+
+        let _test_guard = RADIAL_WHEEL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        clear_radial_wheel();
+        let stale_gen = RADIAL_WHEEL_GEN.load(Ordering::Acquire);
+
+        let paused_before_lock = Arc::new(Barrier::new(2));
+        let cleared = Arc::new(Barrier::new(2));
+        let paused_worker = Arc::clone(&paused_before_lock);
+        let cleared_worker = Arc::clone(&cleared);
+
+        let worker = std::thread::spawn(move || {
+            poll_radial_wheel_with_hook(true, stale_gen, 120.0, 0.0, || {
+                // Simulate `mnk_pad` having snapshotted `active = true` and `stale_gen`,
+                // then pausing before acquiring `RADIAL_WHEEL`.
+                paused_worker.wait();
+                cleared_worker.wait();
+            })
+        });
+
+        // Wait until the poller has passed the fast path and is paused before locking,
+        // then run a concurrent `clear_radial_wheel()` from another thread.
+        paused_before_lock.wait();
+        clear_radial_wheel();
+        cleared.wait();
+
+        let (stick, just_closed) = worker.join().expect("poller thread panicked");
+        assert_eq!((stick, just_closed), (None, false));
+        assert!(!RADIAL_WHEEL_ACTIVE.load(Ordering::Acquire));
+        assert!(RADIAL_WHEEL.lock().unwrap_or_else(|e| e.into_inner()).is_none());
+
+        // A subsequent poll with the post-clear generation still activates normally.
+        let fresh_gen = RADIAL_WHEEL_GEN.load(Ordering::Acquire);
+        let (stick, closed) = poll_radial_wheel(true, fresh_gen, 120.0, 0.0);
+        assert!(stick.is_some());
+        assert!(!closed);
+        assert!(RADIAL_WHEEL_ACTIVE.load(Ordering::Acquire));
+        clear_radial_wheel();
+    }
+
+    #[test]
+    #[ignore = "microbenchmark: run in --release with -- --ignored --nocapture"]
+    fn bench_radial_wheel_inactive_path() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let _test_guard = RADIAL_WHEEL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        clear_radial_wheel();
+        const ITERS: u64 = 10_000_000;
+
+        let t0 = Instant::now();
+        let mut acc_before = 0usize;
+        for _ in 0..ITERS {
+            let mut w = RADIAL_WHEEL.lock().unwrap_or_else(|e| e.into_inner());
+            let (stick, closed) = advance_radial_wheel(
+                &mut w,
+                black_box(false),
+                black_box(0.0),
+                black_box(0.0),
+                radial_wheel_range(look_sensitivity()),
+            );
+            acc_before += usize::from(stick.is_some()) + usize::from(closed);
+        }
+        let before_ns = t0.elapsed().as_nanos() as f64 / ITERS as f64;
+
+        let t1 = Instant::now();
+        let mut acc_after = 0usize;
+        for _ in 0..ITERS {
+            let clear_gen = RADIAL_WHEEL_GEN.load(Ordering::Acquire);
+            let (stick, closed) = poll_radial_wheel(
+                black_box(false),
+                black_box(clear_gen),
+                black_box(0.0),
+                black_box(0.0),
+            );
+            acc_after += usize::from(stick.is_some()) + usize::from(closed);
+        }
+        let after_ns = t1.elapsed().as_nanos() as f64 / ITERS as f64;
+
+        assert_eq!(acc_before, 0);
+        assert_eq!(acc_after, 0);
+        println!(
+            "radial_wheel inactive path ({ITERS} iters): before={before_ns:.2} ns/poll (mutex+sensitivity), after={after_ns:.2} ns/poll (atomic fast path), speedup={:.1}x",
+            before_ns / after_ns.max(0.001)
+        );
     }
 }

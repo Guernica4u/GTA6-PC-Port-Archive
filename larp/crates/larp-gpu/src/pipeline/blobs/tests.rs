@@ -481,6 +481,19 @@ fn retained_cap_reads_megabytes_with_a_default() {
     assert_eq!(retained_cap(Some(" 16 ")), 16 << 20);
     assert_eq!(retained_cap(Some("0")), 0);
     assert_eq!(retained_cap(Some(&u64::MAX.to_string())), u64::MAX);
+    // Past `u64` megabytes: saturates to `u64::MAX` like the valid huge
+    // value above (effectively unbounded), not the default a failed
+    // `u64` parse gave.
+    let over_u64_mb = (u128::from(u64::MAX) + 1).to_string();
+    assert_eq!(retained_cap(Some(&over_u64_mb)), u64::MAX);
+    // Past `u128::MAX`: still a positive overflow, so it saturates to
+    // `u64::MAX` bytes instead of reading as the default (`u128::MAX + 1`).
+    assert_eq!(retained_cap(Some(&u128::MAX.to_string())), u64::MAX);
+    assert_eq!(
+        retained_cap(Some("340282366920938463463374607431768211456")),
+        u64::MAX
+    );
+    assert_eq!(retained_cap(Some("-1")), RETAINED_MB_DEFAULT << 20);
 }
 
 #[test]

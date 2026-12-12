@@ -303,30 +303,133 @@ pub fn defer_pixel_discards() -> bool {
     *ENABLED.get_or_init(|| larp_core::switch::on("LARP_DEFER_DISCARDS"))
 }
 
+/// The digits of a `LARP_SHADER_OPT` / `LARP_SHADER_LOOP_LIMIT` value and
+/// their radix: the `0x` prefix is case-insensitive, and a leading `+`
+/// may precede it (decimal parsing already accepts a leading `+`).
+fn shader_number_digits(value: Option<&str>) -> Option<(&str, u32)> {
+    let v = value?.trim();
+    let unsigned = v.strip_prefix('+').unwrap_or(v);
+    if let Some(hex) = unsigned
+        .strip_prefix("0x")
+        .or_else(|| unsigned.strip_prefix("0X"))
+    {
+        Some((hex, 16))
+    } else {
+        Some((unsigned, 10))
+    }
+}
+
+/// A `LARP_SHADER_OPT` / `LARP_SHADER_LOOP_LIMIT` number, saturating at
+/// `u128::MAX` so a value past `u32::MAX` (or past `u128::MAX`) reaches
+/// the caller's clamp instead of failing to parse and reading as the
+/// fallback. Malformed values (empty, negative, non-digit) are `None`.
+fn parse_shader_number(value: Option<&str>) -> Option<u128> {
+    let (digits, radix) = shader_number_digits(value)?;
+    if digits.is_empty() {
+        return None;
+    }
+    let radix128 = u128::from(radix);
+    let mut acc: u128 = 0;
+    for c in digits.chars() {
+        let d = c.to_digit(radix)?;
+        acc = acc.saturating_mul(radix128).saturating_add(u128::from(d));
+    }
+    Some(acc)
+}
+
 /// `LARP_SHADER_OPT`'s value; the established passes when it is unset or
 /// unreadable. Handle hoisting remains opt-in pending isolated runtime A/B.
+/// The bitmask is folded in `u32` (wrapping), so a bitmask past `u32::MAX`
+/// keeps its low pass bits -- the documented contract in
+/// `docs/environment-variables.md` -- instead of falling back to the
+/// established passes, at any width (a past-`u128::MAX` value truncates
+/// the same way, rather than saturating to all-ones).
 fn parse_shader_opt(value: Option<&str>) -> u32 {
-    let parsed = value
-        .map(str::trim)
-        .and_then(|v| match v.strip_prefix("0x") {
-            Some(hex) => u32::from_str_radix(hex, 16).ok(),
-            None => v.parse().ok(),
-        });
-    parsed.map_or(bitcode::opt::DEFAULT, |n| n & bitcode::opt::ALL)
+    let Some((digits, radix)) = shader_number_digits(value) else {
+        return bitcode::opt::DEFAULT;
+    };
+    if digits.is_empty() {
+        return bitcode::opt::DEFAULT;
+    }
+    let mut low: u32 = 0;
+    for c in digits.chars() {
+        let Some(d) = c.to_digit(radix) else {
+            return bitcode::opt::DEFAULT;
+        };
+        low = low.wrapping_mul(radix).wrapping_add(d);
+    }
+    low & bitcode::opt::ALL
 }
 
 /// `LARP_SHADER_LOOP_LIMIT`'s value; the default when it is unset,
-/// unreadable or 0.
+/// unreadable or 0. A value past `u32::MAX` clamps to `u32::MAX`, like
+/// that valid huge value, instead of reading as the default; the
+/// saturating parse above makes that hold past `u128::MAX` too.
 fn parse_loop_limit(value: Option<&str>) -> u32 {
-    let parsed = value
-        .map(str::trim)
-        .and_then(|v| match v.strip_prefix("0x") {
-            Some(hex) => u32::from_str_radix(hex, 16).ok(),
-            None => v.parse().ok(),
-        });
-    match parsed {
-        Some(n) if n > 0 => n,
+    match parse_shader_number(value) {
+        Some(n) if n > 0 => n.min(u128::from(u32::MAX)) as u32,
         _ => lower::LOOP_LIMIT,
+    }
+}
+
+#[cfg(test)]
+mod shader_env_tests {
+    use super::bitcode::opt::{ALL, DEFAULT};
+    use super::{DEFAULT_LOOP_LIMIT, parse_loop_limit, parse_shader_opt};
+
+    #[test]
+    fn shader_opt_accepts_uppercase_hex_and_a_leading_plus() {
+        for value in ["16", "+16", "0x10", "0X10", "+0x10", "+0X10"] {
+            assert_eq!(parse_shader_opt(Some(value)), 16, "{value:?}");
+        }
+        assert_eq!(parse_shader_opt(Some("0X1F")), 0x1F);
+    }
+
+    #[test]
+    fn shader_opt_overflow_masks_instead_of_the_fallback() {
+        // `2^32`: the low pass bits are clear, so the mask is 0 -- not the
+        // fallback a failed `u32` parse used to read as.
+        assert_eq!(parse_shader_opt(Some("4294967296")), 0);
+        assert_eq!(parse_shader_opt(Some("4294967312")), 16);
+        assert_eq!(parse_shader_opt(Some("0x100000010")), 16);
+        assert_eq!(parse_shader_opt(Some("4294967295")), ALL);
+        assert_eq!(parse_shader_opt(None), DEFAULT);
+        assert_eq!(parse_shader_opt(Some("junk")), DEFAULT);
+        // Past `u128::MAX` (`2^128`): the low 32 bits are still the low
+        // pass bits, so truncation is the same at this width -- not the
+        // fallback, and not a saturating all-ones mask.
+        assert_eq!(
+            parse_shader_opt(Some("340282366920938463463374607431768211456")),
+            0
+        );
+        assert_eq!(
+            parse_shader_opt(Some("340282366920938463463374607431768211472")),
+            16
+        );
+        let hex_over_u128 = format!("0x1{}", "0".repeat(32));
+        assert_eq!(parse_shader_opt(Some(&hex_over_u128)), 0);
+    }
+
+    #[test]
+    fn loop_limit_accepts_uppercase_hex_and_clamps_overflow_to_u32_max() {
+        for value in ["16", "+16", "0x10", "0X10", "+0x10", "+0X10"] {
+            assert_eq!(parse_loop_limit(Some(value)), 16, "{value:?}");
+        }
+        assert_eq!(parse_loop_limit(Some("+0X1F")), 0x1F);
+        assert_eq!(parse_loop_limit(Some("4294967295")), u32::MAX);
+        assert_eq!(parse_loop_limit(Some("4294967296")), u32::MAX);
+        assert_eq!(parse_loop_limit(Some("0x100000000")), u32::MAX);
+        // Past `u128::MAX` (`2^128`): saturates, then clamps like any
+        // other too-large value, instead of reading as the default.
+        assert_eq!(
+            parse_loop_limit(Some("340282366920938463463374607431768211456")),
+            u32::MAX
+        );
+        let hex_over_u128 = format!("0x1{}", "0".repeat(32));
+        assert_eq!(parse_loop_limit(Some(&hex_over_u128)), u32::MAX);
+        assert_eq!(parse_loop_limit(Some("0")), DEFAULT_LOOP_LIMIT);
+        assert_eq!(parse_loop_limit(None), DEFAULT_LOOP_LIMIT);
+        assert_eq!(parse_loop_limit(Some("junk")), DEFAULT_LOOP_LIMIT);
     }
 }
 

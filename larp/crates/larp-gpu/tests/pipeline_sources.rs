@@ -41,6 +41,7 @@ const NON_DESCRIPTOR_MODULES: &[(&str, &str)] = &[
     ("pickwatch", "diagnostics-only shader/view pick watchpoints"),
     ("pieces", "buffer sub-piece placement tracking"),
     ("pix", "PIX marker emission and DLL detection (also hashed via `dir`)"),
+    ("placedrt", "optional placed render-target heap allocation; resource descriptions are unchanged"),
     ("poolheap", "pooled heap sub-allocator"),
     ("query", "timestamp/occlusion query heap management"),
     ("queue", "command queue submission wrapper"),

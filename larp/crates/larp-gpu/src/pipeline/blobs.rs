@@ -49,6 +49,10 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
+/// The saturating decimal parser shared with the other numeric env
+/// readers.
+use larp_core::config::parse_saturating_u128;
+
 #[cfg(test)]
 #[path = "blobs/hardware_test.rs"]
 mod hardware_test;
@@ -123,12 +127,21 @@ const RETAINED_MB_DEFAULT: u64 = 1024;
 /// (`LARP_PIPELINE_BLOBS_MEMORY_MB`, [`RETAINED_MB_DEFAULT`] if unset or
 /// not a number; 0 retains none). Unbounded, a run of 94,000 pipelines
 /// kept 4.9 GB of blobs it would mostly never read again.
+///
+/// No upper bound is documented for an explicit value, and the
+/// `saturating_mul` this already had makes an enormous one saturate to
+/// `u64::MAX` bytes -- effectively unbounded, which the explicit value
+/// asked for. Parsed as `u128` and capped there, so such a value past
+/// `u64` megabytes saturates the same way instead of reading as the
+/// default.
 fn retained_cap(value: Option<&str>) -> u64 {
-    value
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .unwrap_or(RETAINED_MB_DEFAULT)
-        .saturating_mul(1 << 20)
+    let mb = value
+        .and_then(parse_saturating_u128)
+        .unwrap_or(u128::from(RETAINED_MB_DEFAULT));
+    mb.saturating_mul(1 << 20).min(u128::from(u64::MAX)) as u64
 }
+
+
 
 fn retained_cap_now() -> u64 {
     static CAP: OnceLock<u64> = OnceLock::new();

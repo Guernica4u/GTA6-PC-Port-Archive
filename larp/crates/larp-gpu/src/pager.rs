@@ -165,13 +165,12 @@ pub fn install(title: Title, in_flight: fn(usize, usize) -> bool, budget: Option
     ASKED.store(budget.unwrap_or(0), Relaxed);
 }
 
-/// The pool budget to lower the title's to: the launch's own where it asked
-/// for one, else — on a card whose dedicated memory is under 10 GiB — a
-/// third of the smaller of that and the process's current card budget,
-/// else none (the title's stands). The classification is by the adapter's
-/// physical memory, not the process budget (which moves with other
-/// processes and `--card-budget`): a large card under pressure is not a
-/// small card. The title's budgets are sized for a console's memory and
+/// Automatic pool budget, or zero to keep the title's. The 10 GiB gate
+/// uses dedicated memory on discrete cards. On UMA that can be just a
+/// reservation, so use the WDDM local budget before --card-budget instead.
+/// The process share uses the capped budget from the same sample.
+///
+/// The title's budgets are sized for a console's memory and
 /// it asks the system nothing, so on an 8 GB card the unasked-for budget
 /// streams past what the card can hold beside the title's other memory
 /// and the layer's own heaps; a third leaves that memory its room while
@@ -186,22 +185,33 @@ pub fn install(title: Title, in_flight: fn(usize, usize) -> bool, budget: Option
 /// 2500 MB ran 14 and 31 minutes without that crash, with the card's use
 /// past its budget by some hundreds of MB, which the system places in the
 /// PC's memory. [`lower_budget`] still only ever lowers.
-fn auto_stream_budget(asked: u64, process_budget: u64, physical: u64) -> u64 {
-    if asked != 0 {
-        return asked;
+fn auto_stream_budget_for_adapter(
+    figures: Option<crate::cardmem::Figures>,
+    dedicated: u64,
+    uma: Option<bool>,
+) -> u64 {
+    let (Some(figures), Some(uma)) = (figures, uma) else {
+        return 0;
+    };
+    // A reported zero on UMA means exhaustion, even if the system budget
+    // is also zero or above the gate. Missing telemetry was handled above.
+    if uma && figures.budget == 0 {
+        return AUTO_FLOOR;
     }
-    if physical == 0 || physical >= (10 << 30) {
+    let limit = if uma { figures.system } else { dedicated };
+    if limit == 0 || limit >= (10 << 30) {
         return 0;
     }
-    let third = (process_budget.min(physical) / 3) & !0xFFFF;
-    if third == 0 {
+    let third = (figures.budget.min(limit) / 3) & !0xFFFF;
+    // Keep the discrete policy. On UMA even a sub-page share needs the
+    // floor, since returning zero would leave the entire title pool intact.
+    if !uma && third == 0 {
         return 0;
     }
     third.max(AUTO_FLOOR)
 }
 
-/// The least pool budget [`auto_stream_budget`] lowers the title's to
-/// (a multiple of 64 KiB).
+/// The least automatic pool budget (a multiple of 64 KiB).
 const AUTO_FLOOR: u64 = 2400 << 20;
 
 /// Where the title's pool budget came from: [`BUDGET_TITLES`] until
@@ -220,11 +230,13 @@ fn budget_from(from: u8) -> &'static str {
     }
 }
 
-/// The budget the launch asked for (`larp run --stream-budget`) takes
-/// the place of the title's, with the category budgets lowered in its
-/// ratio. Where the launch asked for none and the adapter's dedicated
-/// memory is under 10 GiB, a third of the smaller of that and the
-/// process's card budget is asked for instead ([`auto_stream_budget`]).
+/// Only lower a nonempty pool when a smaller, nonzero budget was selected.
+fn lower_pool_budget(own: u64, asked: u64) -> Option<u64> {
+    (asked != 0 && asked < own).then_some(asked)
+}
+
+/// The launch's explicit --stream-budget takes precedence over automatic
+/// sizing. Lower the category budgets in the same ratio as the pool.
 ///
 /// The title's budgets are constants its graphics init sets by the console
 /// it sees (`xmem_set_stream_budgets`: the pool's and one for each
@@ -244,19 +256,28 @@ fn budget_from(from: u8) -> &'static str {
 /// refused where the use equals the budget). Only lower: one at or above
 /// the title's leaves the title's.
 fn lower_budget() {
-    let asked = ASKED.load(Relaxed) & !0xFFFF;
-    let from = if asked != 0 { BUDGET_ASKED } else { BUDGET_AUTO };
-    let source = if asked != 0 { "--stream-budget" } else { "auto for this card's memory" };
-    let physical = crate::host::host().map_or(0, |h| h.adapter_memory());
-    let process = crate::cardmem::figures().map_or(0, |f| f.budget);
-    let asked = auto_stream_budget(asked, process, physical);
-    if asked == 0 {
-        return;
-    }
+    let requested = ASKED.load(Relaxed) & !0xFFFF;
+    let (asked, from, source) = if requested != 0 {
+        (requested, BUDGET_ASKED, "--stream-budget")
+    } else {
+        let Some(host) = crate::host::host() else { return };
+        let uma = host.uma_classification();
+        let dedicated = if uma == Some(false) { host.adapter_memory() } else { 0 };
+        let asked = auto_stream_budget_for_adapter(crate::cardmem::figures(), dedicated, uma);
+        if asked == 0 {
+            return;
+        }
+        let source = if uma == Some(true) {
+            "auto for this UMA adapter's WDDM memory budget"
+        } else {
+            "auto for this card's memory"
+        };
+        (asked, BUDGET_AUTO, source)
+    };
     let t = title();
     // SAFETY: the title's pool budget, eight bytes in its mapped image.
     let own = unsafe { (t.budget as *const u64).read_volatile() };
-    if own == 0 || asked >= own {
+    let Some(asked) = lower_pool_budget(own, asked) else {
         tracing::warn!(
             asked_mb = asked >> 20,
             title_mb = own >> 20,
@@ -264,7 +285,7 @@ fn lower_budget() {
             source
         );
         return;
-    }
+    };
     let mut categories = [[0u64; 2]; CATEGORIES];
     for (i, c) in categories.iter_mut().enumerate() {
         let at = (t.categories + i * 8) as *mut u64;
@@ -1470,32 +1491,82 @@ mod tests {
     use super::*;
     use std::time::{Duration, Instant};
 
+    fn sample(system: u64, budget: u64) -> Option<crate::cardmem::Figures> {
+        Some(crate::cardmem::Figures { system, budget, used: 0 })
+    }
+
     #[test]
-    fn auto_stream_budget_only_lowers_small_cards_without_an_asked_budget() {
+    fn uma_gate_uses_uncapped_local_budget_and_share_uses_process_cap() {
+        let uma = |system, budget| {
+            auto_stream_budget_for_adapter(sample(system, budget), 128 << 20, Some(true))
+        };
+        assert_eq!(uma(6 << 30, 6 << 30), AUTO_FLOOR);
+        assert_eq!(uma(9 << 30, 9 << 30), 3 << 30);
+        assert_eq!(uma(10 << 30, 6 << 30), 0);
+        assert_eq!(uma(12 << 30, 6 << 30), 0);
+        assert_eq!(uma(12 << 30, 1), 0);
+        // Exhaustion overrides the gate. The live zero sample has both fields zero.
+        assert_eq!(uma(12 << 30, 0), AUTO_FLOOR);
+        assert_eq!(uma(0, 0), AUTO_FLOOR);
+    }
+
+    #[test]
+    fn uma_budget_floors_shares_that_round_to_zero() {
+        for budget in [0, 1, 196_607, 196_608] {
+            let figures = sample(8 << 30, budget);
+            let asked = auto_stream_budget_for_adapter(figures, 128 << 20, Some(true));
+            assert_eq!(asked, AUTO_FLOOR, "budget = {budget}");
+            assert_eq!(lower_pool_budget(4 << 30, asked), Some(AUTO_FLOOR));
+        }
+    }
+
+    #[test]
+    fn uma_ignores_the_dedicated_reservation_with_and_without_a_cap() {
         const MIB: u64 = 1 << 20;
-        // An asked-for budget always stands, whatever the card.
-        assert_eq!(auto_stream_budget(2000 * MIB, 8 << 30, 8 << 30), 2000 * MIB);
-        assert_eq!(auto_stream_budget(2000 * MIB, 16 << 30, 16 << 30), 2000 * MIB);
-        // No ask: a third of the smaller of process budget and the adapter's
-        // physical memory, gated on the physical size being under 10 GiB.
-        assert_eq!(auto_stream_budget(0, 8 << 30, 8 << 30), ((8 << 30) / 3) & !0xFFFF);
-        // A third under the floor is raised to it: a 6 GB card's process
-        // budget (5226 MB) would give 1742 MB, which the title cannot fit
-        // in (#3080); an asked-for budget under it still stands.
-        assert_eq!(auto_stream_budget(0, 6 << 30, 8 << 30), AUTO_FLOOR);
-        assert_eq!(auto_stream_budget(0, 5226 * MIB, 6 << 30), AUTO_FLOOR);
-        assert_eq!(auto_stream_budget(1500 * MIB, 5226 * MIB, 6 << 30), 1500 * MIB);
+        let uma = |process| {
+            auto_stream_budget_for_adapter(sample(9_240 * MIB, process), 4_002 * MIB, Some(true))
+        };
+        assert_eq!(uma(9_240 * MIB), 3_080 * MIB);
+        // 8,924 MiB / 3, rounded down to 64 KiB, is 2,974.625 MiB.
+        assert_eq!(uma(8_924 * MIB), 2_974 * MIB + 640 * 1024);
+    }
+
+    #[test]
+    fn missing_figures_or_unknown_architecture_keeps_the_title_pool() {
+        for uma in [Some(false), Some(true)] {
+            assert_eq!(auto_stream_budget_for_adapter(None, 8 << 30, uma), 0);
+        }
+        let figures = sample(8 << 30, 4 << 30);
+        assert_eq!(auto_stream_budget_for_adapter(figures, 8 << 30, None), 0);
+        assert_eq!(auto_stream_budget_for_adapter(figures, 8 << 30, Some(false)), AUTO_FLOOR);
+    }
+
+    #[test]
+    fn discrete_budget_keeps_the_dedicated_gate_and_zero_share_policy() {
+        let discrete = |dedicated, budget| {
+            auto_stream_budget_for_adapter(sample(9 << 30, budget), dedicated, Some(false))
+        };
+        for budget in [0, 1, 196_607] {
+            assert_eq!(discrete(8 << 30, budget), 0, "budget = {budget}");
+        }
+        assert_eq!(discrete(8 << 30, 196_608), AUTO_FLOOR);
+        assert_eq!(discrete(0, 8 << 30), 0);
+        assert_eq!(discrete(10 << 30, 8 << 30), 0);
+        assert_eq!(discrete(16 << 30, 4 << 30), 0);
+        assert_eq!(discrete(8 << 30, 9 << 30), 43_690 << 16);
+        assert_eq!(discrete(9 << 30, 8 << 30), 43_690 << 16);
+        assert_eq!(discrete(6 << 30, 5226 << 20), AUTO_FLOOR);
         assert_eq!(AUTO_FLOOR & 0xFFFF, 0);
-        // A larger adapter whose process budget currently sits below the
-        // gate (pressure, or a low --card-budget) is not a small card.
-        assert_eq!(auto_stream_budget(0, 8 << 30, 16 << 30), 0);
-        assert_eq!(auto_stream_budget(0, 4 << 30, 16 << 30), 0);
-        // At and above the physical gate, and with either figure unknown,
-        // nothing is asked for.
-        assert_eq!(auto_stream_budget(0, 10 << 30, 10 << 30), 0);
-        assert_eq!(auto_stream_budget(0, 16 << 30, 16 << 30), 0);
-        assert_eq!(auto_stream_budget(0, 0, 0), 0);
-        assert_eq!(auto_stream_budget(0, 8 << 30, 0), 0);
+    }
+
+    #[test]
+    fn explicit_budget_can_be_below_the_floor_but_never_raises_the_pool() {
+        let explicit = 1500 << 20;
+        assert_eq!(lower_pool_budget(4 << 30, explicit), Some(explicit));
+        assert_eq!(lower_pool_budget(0, explicit), None);
+        assert_eq!(lower_pool_budget(explicit, AUTO_FLOOR), None);
+        assert_eq!(lower_pool_budget(AUTO_FLOOR, AUTO_FLOOR), None);
+        assert_eq!(lower_pool_budget(4 << 30, 0), None);
     }
 
     fn refused(budget: u64, budget_bytes: u64, room: u64, room_bytes: u64) -> Refused {
