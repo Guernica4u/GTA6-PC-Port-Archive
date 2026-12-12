@@ -56,6 +56,7 @@ try {
         try {
             $env:COREPACK_ENABLE_AUTO_PIN = '0'
             Invoke-Check $pnpm.Source ($prefix + @('install', '--frozen-lockfile'))
+            Invoke-Check $pnpm.Source ($prefix + @('run', 'test'))
             # Tauri embeds this output. Reject a skipped build even on a warm checkout.
             $index = Join-Path $PWD 'dist\index.html'
             $previous = [IO.File]::GetLastWriteTimeUtc($index)

@@ -317,7 +317,17 @@ fn entry(hash: &str, stage: &str) -> Option<&'static File> {
 /// the wide heap (`LARP_VIEW_HEAP=uncapped`) only a `heap-2097152` build is
 /// usable: without one the program is the translation's.
 fn pick_heap_variant<'a>(hash: &str, stage: &str, file: &'a File) -> Option<&'a File> {
-    if larp_shader::emit::view_heap_limit() == (1 << 21) - 1 {
+    pick_for_heap(wide_heap(), hash, stage, file)
+}
+
+/// Whether the host's view heap is the wide one (2M slots, `LARP_VIEW_HEAP=uncapped`).
+fn wide_heap() -> bool {
+    larp_shader::emit::view_heap_limit() == (1 << 21) - 1
+}
+
+/// [`pick_heap_variant`] for a heap known to be wide (2M slots) or not.
+fn pick_for_heap<'a>(wide_heap: bool, hash: &str, stage: &str, file: &'a File) -> Option<&'a File> {
+    if wide_heap {
         if file.wide.is_none() {
             let lighting = needs_wide_lighting_variant(hash);
             tracing::debug!(hash, stage, lighting, "shader replacement: no wide-heap build, the translation is used");
@@ -325,6 +335,15 @@ fn pick_heap_variant<'a>(hash: &str, stage: &str, file: &'a File) -> Option<&'a 
         return file.wide.as_deref();
     }
     Some(file)
+}
+
+/// The `-O3` build to use for `base` on a heap known to be wide or not: its
+/// counters variant for that heap when it has one (only a diagnostics build
+/// loads those), else the plain build for that heap. A counters variant that
+/// can't serve the heap is skipped, so the pick logs only when nothing can.
+fn o3_for_heap<'a>(wide_heap: bool, hash: &str, stage: &str, base: &'a File) -> Option<&'a File> {
+    let counted = base.counted.as_deref().filter(|c| !wide_heap || c.wide.is_some());
+    pick_for_heap(wide_heap, hash, stage, counted.unwrap_or(base))
 }
 
 /// The usable file for program `hash` of `stage`.
@@ -621,6 +640,18 @@ fn compact(
 /// A variant inherits the portable file's interface and structure views.
 /// Only installed replacements qualify, so removing one also removes its variant.
 fn attach_variants(dir: &Path, files: &mut HashMap<(String, &'static str), File>, refused: &mut u64) {
+    attach_variants_with(dir, files, refused, cfg!(feature = "diagnostics"), load_variant);
+}
+
+/// [`attach_variants`] for a build known to be a diagnostics build or not,
+/// reading each variant file through `load_variant`.
+fn attach_variants_with(
+    dir: &Path,
+    files: &mut HashMap<(String, &'static str), File>,
+    refused: &mut u64,
+    diagnostics: bool,
+    mut load_variant: impl FnMut(&Path, &File, &str, &mut u64) -> Option<File>,
+) {
     for file in files.values_mut() {
         let fname = file
             .path
@@ -640,7 +671,7 @@ fn attach_variants(dir: &Path, files: &mut HashMap<(String, &'static str), File>
         }
         // The counters only a diagnostics build reads (`crate::rt`, positions):
         // a plain build leaves the folder alone.
-        if cfg!(feature = "diagnostics")
+        if diagnostics
             && let Some(mut counted) =
                 load_variant(&dir.join("rt-counts").join(&fname), file, "counters", refused)
         {
@@ -1149,11 +1180,7 @@ fn initialized_nvidia_shadow_info<T>(
 pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static Path> {
     let base = entry(hash, stage)?;
     // A diagnostics build's counters variant, when it has one for the heap in use.
-    let o3_variant = base
-        .counted
-        .as_deref()
-        .and_then(|f| pick_heap_variant(hash, stage, f))
-        .or_else(|| pick_heap_variant(hash, stage, base));
+    let o3_variant = o3_for_heap(wide_heap(), hash, stage, base);
     let od_variant = base.od.as_deref().and_then(|f| pick_heap_variant(hash, stage, f));
     let env = std::env::var("LARP_NVIDIA_SHADOW_REPLACE").ok();
     let file = if stage == "compute" && hash == "191ecaed66eea3b1" {
@@ -1490,7 +1517,91 @@ pub(crate) fn report() {
 
 #[cfg(test)]
 mod tests {
-    use super::{NvidiaShadowPolicy, nvidia_shadow_policy};
+    use super::{File, NvidiaShadowPolicy, attach_variants_with, nvidia_shadow_policy, o3_for_heap};
+
+    use std::collections::{HashMap, HashSet};
+    use std::path::{Path, PathBuf};
+
+    fn plain_file(path: PathBuf) -> File {
+        File {
+            path,
+            bytes: Vec::new(),
+            digest_set: false,
+            bindings: Vec::new(),
+            native_16bit: false,
+            views: Vec::new(),
+            heap: false,
+            interface: None,
+            wide: None,
+            od: None,
+            counted: None,
+        }
+    }
+
+    const NAME: &str = "191ecaed66eea3b1.compute.dxil";
+
+    /// Attaches the variants of one replacement whose folder holds the files
+    /// `present` (paths relative to the folder). Returns the file with its
+    /// variants and every path the attach tried to read.
+    fn attached(diagnostics: bool, present: &[&str]) -> (File, Vec<PathBuf>) {
+        let dir = Path::new("shader-replace");
+        let present: HashSet<PathBuf> = present.iter().map(|p| dir.join(p)).collect();
+        let mut files = HashMap::new();
+        files.insert(("191ecaed66eea3b1".to_owned(), "compute"), plain_file(dir.join(NAME)));
+        let mut read = Vec::new();
+        attach_variants_with(dir, &mut files, &mut 0, diagnostics, |path, _base, _label, _refused| {
+            read.push(path.to_owned());
+            present.contains(path).then(|| plain_file(path.to_owned()))
+        });
+        (files.into_values().next().unwrap(), read)
+    }
+
+    const ALL: [&str; 3] = [
+        "heap-2097152/191ecaed66eea3b1.compute.dxil",
+        "rt-counts/191ecaed66eea3b1.compute.dxil",
+        "rt-counts/heap-2097152/191ecaed66eea3b1.compute.dxil",
+    ];
+
+    fn same(a: Option<&File>, b: &File) -> bool {
+        a.is_some_and(|a| std::ptr::eq(a, b))
+    }
+
+    #[test]
+    fn a_diagnostics_build_uses_the_counters_variant_in_place_of_the_plain_file() {
+        let (file, _) = attached(true, &ALL);
+        let counted = file.counted.as_deref().expect("a diagnostics build loads rt-counts/");
+        let counted_wide = counted.wide.as_deref().expect("and its heap-2097152 build");
+        assert!(counted.path.ends_with("rt-counts/191ecaed66eea3b1.compute.dxil"));
+        assert!(same(o3_for_heap(false, "191ecaed66eea3b1", "compute", &file), counted));
+        assert!(same(o3_for_heap(true, "191ecaed66eea3b1", "compute", &file), counted_wide));
+    }
+
+    #[test]
+    fn a_plain_build_never_reads_rt_counts_and_uses_the_plain_file() {
+        let (file, read) = attached(false, &ALL);
+        assert!(file.counted.is_none());
+        assert!(read.iter().all(|p| !p.components().any(|c| c.as_os_str() == "rt-counts")), "read {read:?}");
+        let wide = file.wide.as_deref().expect("the plain heap-2097152 build is still read");
+        assert!(same(o3_for_heap(false, "191ecaed66eea3b1", "compute", &file), &file));
+        assert!(same(o3_for_heap(true, "191ecaed66eea3b1", "compute", &file), wide));
+    }
+
+    #[test]
+    fn a_missing_wide_counters_variant_falls_back_to_the_plain_wide_file() {
+        let (file, _) = attached(true, &[ALL[0], ALL[1]]);
+        let counted = file.counted.as_deref().expect("the 1M-slot counters variant is there");
+        assert!(counted.wide.is_none());
+        let wide = file.wide.as_deref().expect("the plain wide file is there");
+        assert!(same(o3_for_heap(true, "191ecaed66eea3b1", "compute", &file), wide));
+        // The 1M-slot heap still gets the counters variant.
+        assert!(same(o3_for_heap(false, "191ecaed66eea3b1", "compute", &file), counted));
+    }
+
+    #[test]
+    fn a_wide_heap_without_any_wide_build_uses_the_translation() {
+        let (file, _) = attached(true, &[ALL[1]]);
+        assert!(o3_for_heap(true, "191ecaed66eea3b1", "compute", &file).is_none());
+    }
 
     #[test]
     fn launcher_paths_to_the_packaged_folder_are_checked() {
