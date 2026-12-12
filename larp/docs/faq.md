@@ -127,3 +127,15 @@ The title's streamer upgrades only a limited number of texture detail levels per
 In one matched live test (v1.3.0, RTX 3090, 3440×1440, Series X, same street view and camera), the foliage and facades at the default stayed coarse until about **35–45 s** after gameplay began; with **40** the same view was sharp by about **20 s**. So a higher value can shorten the low-detail phase, but how much depends on the scene and how many textures are pending, and moving into a new area starts the newly seen assets coarse again.
 
 Cautions: higher values use more card memory and GPU time. The frame-rate cost was not cleanly measured here (run-to-run scene and order differences), so treat it as "small but real", not free. On a smaller card, try **10** and watch the VRAM row in F9 rather than raising it blind; if the pager is already near its budget, a higher value can push streaming into eviction. This is the title's per-frame cap, not `stream_budget`; if VRAM is full, lower `stream_budget` or **Texture Detail** instead. If detail is low only while pipelines are still compiling at launch, that is the one-time pipeline warm-up, not this setting. If it returns after leaving and re-entering an area, that is a retention issue, not the per-frame cap.
+
+---
+
+### 17. How do I reset LarpCity settings on Windows without losing my saves?
+
+If F10 is unavailable, you can reset the saved settings from File Explorer.
+
+1. Close LarpCity and open the title's data folder. With the bundled Windows launchers, this is usually `Larp\data\7952987A\`. With a custom launcher, check `LARP_DATA_DIR` or the `title` line in `play.log`; the title's data folder is the parent of the `storage` path shown there.
+2. Move `settings.ini` and `menu_style.ini` from that folder to a separate backup folder. Keep `saves\` and `storage\` in place.
+3. Launch the same profile again. LarpCity uses defaults for the missing settings files. If an old value returns, check `Larp\options.ini` and any `LARP_*` variables set by your launcher. To undo the reset, close LarpCity and restore the original files, replacing any copies created since the reset.
+
+This does not reset key bindings, which are kept in `controls.ini`. The `loaded custom controls.ini` line in `play.log` shows which file is in use. To reset the keys too, move each loaded file to a distinct backup filename or a separate backup subfolder, and record its original path. Do not put multiple copies with the same name into one backup folder: one can overwrite the other and make it unclear which original path to restore. Restart and recheck the log; if a different fallback `controls.ini` is loaded, back up that copy separately as well. LarpCity uses default bindings only when no readable `controls.ini` candidate remains; see the `LARP_CONTROLS_INI` entry in [Environment Variables](environment-variables.md) for the search order.
