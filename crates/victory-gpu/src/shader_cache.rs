@@ -1039,7 +1039,9 @@ fn encode(s: &HostShader, source: &str) -> Vec<u8> {
 /// (`ray_queries.lifted() > 0`) so RayQuery handle-reuse, DXIL RayQuery
 /// CSE/DOM_LOADS, and `Proceed()` cap improvements refresh only those ~16 RT
 /// compute shaders without invalidating the 450k-entry packed cache.
-const RQ_OPT_REV: u32 = 0x5251_0003;
+/// (`0x5251_0004`: the committed hit's object-to-world matrix read with its
+/// own DXIL op, 188, not the candidate's world-to-object one, 187.)
+const RQ_OPT_REV: u32 = 0x5251_0004;
 
 /// The shader and the build of the translator that made it.
 fn decode(bytes: &[u8]) -> Option<(HostShader, Vec<u8>)> {

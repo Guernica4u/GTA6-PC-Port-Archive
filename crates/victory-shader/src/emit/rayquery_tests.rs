@@ -240,6 +240,21 @@ fn a_ray_query_program_declares_inline_ray_tracing() {
     assert_ne!(features & 0x10_0000, 0, "SFI0 declares Raytracing_Tier_1_1");
 }
 
+/// The matrix getters as DXIL numbers them (`DxilConstants.h`, `OpCode`;
+/// what `dxc` emits for `CandidateObjectToWorld3x4()` and the others):
+/// candidate object-to-world, candidate world-to-object, committed
+/// object-to-world, committed world-to-object. With 187 and 188 the other
+/// way round, a hit's object-to-world rows were read with the candidate's
+/// world-to-object getter after the traversal ended, and an RX 9070 XT
+/// lost the device on a page fault in `CS_RaytraceVBuffer_*` within seconds.
+#[test]
+fn the_matrix_getters_have_dxils_numbers() {
+    assert_eq!(rq_op::CANDIDATE_OBJ_TO_WORLD_3X4, 186);
+    assert_eq!(rq_op::CANDIDATE_WORLD_TO_OBJ_3X4, 187);
+    assert_eq!(rq_op::COMMITTED_OBJ_TO_WORLD_3X4, 188);
+    assert_eq!(rq_op::COMMITTED_WORLD_TO_OBJ_3X4, 189);
+}
+
 #[test]
 #[ignore = "needs a D3D12 device (WARP with DXR 1.1)"]
 fn a_ray_query_program_validates_and_makes_a_pipeline_on_warp() {
